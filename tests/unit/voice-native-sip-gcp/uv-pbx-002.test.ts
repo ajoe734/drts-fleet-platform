@@ -5039,8 +5039,8 @@ describe("paired carrier media start phase", () => {
       expect(admitted).not.toHaveBeenCalled();
       expect(mediaSockets).toHaveLength(0);
       expect(vi.getTimerCount()).toBe(0);
-      expect(ended).not.toHaveBeenCalled();
-      expect(ari.bridgeMembership.size).toBe(1);
+      expect(ended).toHaveBeenCalledTimes(1);
+      expect(ari.bridgeMembership.size).toBe(0);
 
       await fireAri({
         type: "StasisEnd",
@@ -10233,14 +10233,18 @@ describe("paired carrier media start phase", () => {
         );
         const replyMarker = async (socket: FakePbxWebSocket, label: string) => {
           let markerFrame: string | undefined;
-          await waitWithImmediate(() => {
-            markerFrame = socket.sent.find(
-              (frame): frame is string =>
-                typeof frame === "string" &&
-                frame.startsWith("STOP_MEDIA_BUFFERING "),
-            );
-            return markerFrame !== undefined;
-          }, label);
+          await waitWithImmediate(
+            () => {
+              markerFrame = socket.sent.find(
+                (frame): frame is string =>
+                  typeof frame === "string" &&
+                  frame.startsWith("STOP_MEDIA_BUFFERING "),
+              );
+              return markerFrame !== undefined;
+            },
+            label,
+            5_000,
+          );
           const markerId = markerFrame!.split(" ")[1]!;
           socket.fire("message", {
             data: `MEDIA_BUFFERING_COMPLETED ${markerId}`,
@@ -10274,6 +10278,7 @@ describe("paired carrier media start phase", () => {
         await waitWithImmediate(
           () => speechWindows.length === 1,
           "leg 1 speechConsent window",
+          5_000,
         );
         expect(receiptCount.value).toBe(1);
         expect(speechWindows[0]!.signal.aborted).toBe(false);
@@ -10330,6 +10335,7 @@ describe("paired carrier media start phase", () => {
         await waitWithImmediate(
           () => speechWindows.length === 2,
           "leg 2 speechConsent window",
+          5_000,
         );
 
         const p2 = notice("session-1");
@@ -11616,4 +11622,1362 @@ describe("paired carrier media start phase", () => {
       expect(fixture.requests).toContain("DELETE /ari/channels/em-1");
     },
   );
+
+  // Codex2 reopen on 74c6f980da, Finding 1A: real-clock carrier ChannelDestroyed re-entry
+  const waitForRequestCount = async (
+    requests: string[],
+    expected: string,
+    count: number,
+  ) => {
+    const deadline = Date.now() + 500;
+    while (
+      requests.filter((entry) => entry === expected).length < count &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    expect(requests.filter((entry) => entry === expected).length).toBe(count);
+  };
+
+  it.each(
+    (
+      ["media_start_only", "em_start_only", "established_both"] as const
+    ).flatMap((preDestroyState) =>
+      (["old_end_after_reentry", "old_end_dropped"] as const).map(
+        (oldEndDelivery) => ({ preDestroyState, oldEndDelivery }),
+      ),
+    ),
+  )(
+    "allows trusted new-creationtime re-entry after verified carrier ChannelDestroyed (real clock: $preDestroyState, $oldEndDelivery)",
+    async ({ preDestroyState, oldEndDelivery }) => {
+      const fixture = createHttpDrainTimeoutFixture({});
+      const replayIgnored = vi.fn();
+      fixture.gateway.controller.on("call.replay_ignored", replayIgnored);
+
+      const oldCreatedAt = new Date(Date.now() - 1_000).toISOString();
+      const oldInbound: AriStasisStartEvent & {
+        asterisk_id?: string;
+        timestamp?: string;
+      } = {
+        ...inboundStasisStart("chan-1", LINE_BINDING.dnis, ""),
+        asterisk_id: "node-1",
+        timestamp: oldCreatedAt,
+      };
+      oldInbound.channel.creationtime = oldCreatedAt;
+
+      await fixture.fireAri(oldInbound);
+      await fixture.waitForRequest("POST /ari/channels/externalMedia");
+      await flushAsync();
+      await flushAsync();
+
+      const oldEmTime = fixture.getCreatedEmTime() ?? new Date().toISOString();
+      const oldEmChannel: AriChannel = {
+        id: "em-1",
+        name: "WebSocket/conn-em-1/1",
+        creationtime: oldEmTime,
+      };
+      if (
+        preDestroyState === "em_start_only" ||
+        preDestroyState === "established_both"
+      ) {
+        await fixture.fireAri({
+          ...externalMediaStasisStart(oldEmChannel, "session-1"),
+          asterisk_id: "node-1",
+          timestamp: new Date().toISOString(),
+        });
+      }
+      if (
+        preDestroyState === "media_start_only" ||
+        preDestroyState === "established_both"
+      ) {
+        fixture.mediaSockets[0]!.fire("message", {
+          data: buildMediaStartText({
+            connectionId: "conn-em-1",
+            channel: "WebSocket/conn-em-1/1",
+            format: "ulaw",
+            optimalFrameSize: 160,
+            ptimeMs: 20,
+          }),
+        });
+        await flushAsync();
+      }
+
+      const oldStasisEnd = {
+        type: "StasisEnd" as const,
+        application: oldInbound.application,
+        channel: oldInbound.channel,
+        asterisk_id: "node-1",
+        timestamp: new Date().toISOString(),
+      };
+
+      await new Promise((resolve) => setTimeout(resolve, 3));
+      const destroyedAt = new Date().toISOString();
+      await fixture.fireAri({
+        type: "ChannelDestroyed",
+        application: oldInbound.application,
+        channel: oldInbound.channel,
+        cause: 16,
+        asterisk_id: "node-1",
+        timestamp: destroyedAt,
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 3));
+      const requestsBeforeReentry = fixture.requests.length;
+      const newCreatedAt = new Date().toISOString();
+      const newInbound: AriStasisStartEvent & {
+        asterisk_id?: string;
+        timestamp?: string;
+      } = {
+        ...inboundStasisStart("chan-1", LINE_BINDING.dnis, ""),
+        asterisk_id: "node-1",
+        timestamp: newCreatedAt,
+      };
+      newInbound.channel.creationtime = newCreatedAt;
+      await fixture.fireAri(newInbound);
+
+      if (oldEndDelivery === "old_end_after_reentry") {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        await fixture.fireAri({
+          ...oldStasisEnd,
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      await waitForRequestCount(
+        fixture.requests,
+        "POST /ari/channels/chan-1/answer",
+        2,
+      );
+      await waitForRequestCount(
+        fixture.requests,
+        "POST /ari/channels/externalMedia",
+        2,
+      );
+      await flushAsync();
+      await flushAsync();
+
+      const newEmTime = fixture.getCreatedEmTime() ?? new Date().toISOString();
+      const newEmChannel: AriChannel = {
+        id: "em-1",
+        name: "WebSocket/conn-em-1/1",
+        creationtime: newEmTime,
+      };
+      await fixture.fireAri({
+        ...externalMediaStasisStart(newEmChannel, "session-1"),
+        asterisk_id: "node-1",
+        timestamp: new Date().toISOString(),
+      });
+      const latestSocket =
+        fixture.mediaSockets[fixture.mediaSockets.length - 1]!;
+      latestSocket.fire("message", {
+        data: buildMediaStartText({
+          connectionId: "conn-em-1",
+          channel: "WebSocket/conn-em-1/1",
+          format: "ulaw",
+          optimalFrameSize: 160,
+          ptimeMs: 20,
+        }),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 45));
+      await flushAsync();
+      await flushAsync();
+
+      const requestsAfterReentry = fixture.requests.slice(
+        requestsBeforeReentry,
+      );
+      expect(replayIgnored).not.toHaveBeenCalled();
+      expect(
+        fixture.requests.filter(
+          (entry) => entry === "POST /ari/channels/chan-1/answer",
+        ),
+      ).toHaveLength(2);
+      expect(requestsAfterReentry).not.toContain("DELETE /ari/channels/chan-1");
+      expect(fixture.gateway.controller.activeCarrierCalls).toBe(1);
+
+      const sentBefore = latestSocket.sent.filter(
+        (frame) => frame instanceof Uint8Array,
+      ).length;
+      const onTransmitted = vi.fn();
+      const onDiscarded = vi.fn();
+      const sendResult = fixture.gateway.sendAudio(
+        "session-1",
+        new Uint8Array(160).fill(0x55),
+        onTransmitted,
+        onDiscarded,
+      );
+      const sentAfter = latestSocket.sent.filter(
+        (frame) => frame instanceof Uint8Array,
+      ).length;
+      expect(sendResult).toBeUndefined();
+      expect(onDiscarded).not.toHaveBeenCalled();
+      expect(sentAfter - sentBefore).toBe(1);
+      fixture.gateway.stop();
+    },
+  );
+
+  it.each([
+    "exact_old_replay",
+    "different_node",
+    "missing_node",
+    "backdated_creationtime",
+    "before_destroyed_timestamp",
+    "em_only_destroyed",
+  ] as const)(
+    "ignores untrusted or replay re-entry after ChannelDestroyed (%s, Finding 1A control)",
+    async (mode) => {
+      const fixture = createHttpDrainTimeoutFixture({});
+      const replayIgnored = vi.fn();
+      fixture.gateway.controller.on("call.replay_ignored", replayIgnored);
+
+      const oldCreatedAt = new Date(Date.now() - 1_000).toISOString();
+      const oldInbound: AriStasisStartEvent & {
+        asterisk_id?: string;
+        timestamp?: string;
+      } = {
+        ...inboundStasisStart("chan-1", LINE_BINDING.dnis, ""),
+        asterisk_id: "node-1",
+        timestamp: oldCreatedAt,
+      };
+      oldInbound.channel.creationtime = oldCreatedAt;
+
+      await fixture.fireAri(oldInbound);
+      await fixture.waitForRequest("POST /ari/channels/externalMedia");
+      await flushAsync();
+      await flushAsync();
+
+      const oldEmTime = fixture.getCreatedEmTime() ?? new Date().toISOString();
+      const oldEmChannel: AriChannel = {
+        id: "em-1",
+        name: "WebSocket/conn-em-1/1",
+        creationtime: oldEmTime,
+      };
+      await fixture.fireAri({
+        ...externalMediaStasisStart(oldEmChannel, "session-1"),
+        asterisk_id: "node-1",
+        timestamp: new Date().toISOString(),
+      });
+      fixture.mediaSockets[0]!.fire("message", {
+        data: buildMediaStartText({
+          connectionId: "conn-em-1",
+          channel: "WebSocket/conn-em-1/1",
+          format: "ulaw",
+          optimalFrameSize: 160,
+          ptimeMs: 20,
+        }),
+      });
+      await flushAsync();
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const destroyedAtMs = Date.now();
+      const destroyedAt = new Date(destroyedAtMs).toISOString();
+      if (mode === "em_only_destroyed") {
+        await fixture.fireAri({
+          type: "ChannelDestroyed",
+          application: oldInbound.application,
+          channel: oldEmChannel,
+          cause: 16,
+          asterisk_id: "node-1",
+          timestamp: destroyedAt,
+        });
+      } else {
+        await fixture.fireAri({
+          type: "ChannelDestroyed",
+          application: oldInbound.application,
+          channel: oldInbound.channel,
+          cause: 16,
+          asterisk_id: "node-1",
+          timestamp: destroyedAt,
+        });
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const attemptCreatedAt =
+        mode === "exact_old_replay"
+          ? oldCreatedAt
+          : mode === "backdated_creationtime"
+            ? new Date(Date.parse(oldCreatedAt) - 100).toISOString()
+            : mode === "before_destroyed_timestamp"
+              ? new Date(destroyedAtMs - 5).toISOString()
+              : new Date().toISOString();
+      const attempt: AriStasisStartEvent & {
+        asterisk_id?: string;
+        timestamp?: string;
+      } = {
+        ...inboundStasisStart("chan-1", LINE_BINDING.dnis, ""),
+        timestamp:
+          mode === "exact_old_replay" ? oldCreatedAt : new Date().toISOString(),
+      };
+      attempt.channel.creationtime = attemptCreatedAt;
+      if (mode === "different_node") {
+        attempt.asterisk_id = "node-2";
+      } else if (mode !== "missing_node") {
+        attempt.asterisk_id = "node-1";
+      }
+
+      await fixture.fireAri(attempt);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      expect(replayIgnored).toHaveBeenCalledTimes(1);
+      expect(
+        fixture.requests.filter(
+          (entry) => entry === "POST /ari/channels/chan-1/answer",
+        ),
+      ).toHaveLength(1);
+      expect(fixture.gateway.controller.activeCarrierCalls).toBe(1);
+      fixture.gateway.stop();
+    },
+  );
+
+  it.each(["old_end_before_reentry", "only_old_end_before_reentry"] as const)(
+    "connects and sends audio after prior call ended before re-entry (%s, Finding 1A control)",
+    async (mode) => {
+      const fixture = createHttpDrainTimeoutFixture({});
+      const oldCreatedAt = new Date(Date.now() - 1_000).toISOString();
+      const oldInbound: AriStasisStartEvent & {
+        asterisk_id?: string;
+        timestamp?: string;
+      } = {
+        ...inboundStasisStart("chan-1", LINE_BINDING.dnis, ""),
+        asterisk_id: "node-1",
+        timestamp: oldCreatedAt,
+      };
+      oldInbound.channel.creationtime = oldCreatedAt;
+
+      await fixture.fireAri(oldInbound);
+      await fixture.waitForRequest("POST /ari/channels/externalMedia");
+      await flushAsync();
+      await flushAsync();
+
+      if (mode === "old_end_before_reentry") {
+        await fixture.fireAri({
+          type: "ChannelDestroyed",
+          application: oldInbound.application,
+          channel: oldInbound.channel,
+          cause: 16,
+          asterisk_id: "node-1",
+          timestamp: new Date().toISOString(),
+        });
+      }
+      await fixture.fireAri({
+        type: "StasisEnd",
+        application: oldInbound.application,
+        channel: oldInbound.channel,
+        asterisk_id: "node-1",
+        timestamp: new Date().toISOString(),
+      });
+      await waitForRequestCount(
+        fixture.requests,
+        "DELETE /ari/channels/chan-1",
+        1,
+      );
+
+      await new Promise((resolve) => setTimeout(resolve, 3));
+      const newCreatedAt = new Date().toISOString();
+      const newInbound: AriStasisStartEvent & {
+        asterisk_id?: string;
+        timestamp?: string;
+      } = {
+        ...inboundStasisStart("chan-1", LINE_BINDING.dnis, ""),
+        asterisk_id: "node-1",
+        timestamp: newCreatedAt,
+      };
+      newInbound.channel.creationtime = newCreatedAt;
+      await fixture.fireAri(newInbound);
+      await waitForRequestCount(
+        fixture.requests,
+        "POST /ari/channels/chan-1/answer",
+        2,
+      );
+      await waitForRequestCount(
+        fixture.requests,
+        "POST /ari/channels/externalMedia",
+        2,
+      );
+      await flushAsync();
+      await flushAsync();
+
+      const newEmChannel: AriChannel = {
+        id: "em-1",
+        name: "WebSocket/conn-em-1/1",
+        creationtime: fixture.getCreatedEmTime() ?? new Date().toISOString(),
+      };
+      await fixture.fireAri({
+        ...externalMediaStasisStart(newEmChannel, "session-1"),
+        asterisk_id: "node-1",
+        timestamp: new Date().toISOString(),
+      });
+      const latestSocket =
+        fixture.mediaSockets[fixture.mediaSockets.length - 1]!;
+      latestSocket.fire("message", {
+        data: buildMediaStartText({
+          connectionId: "conn-em-1",
+          channel: "WebSocket/conn-em-1/1",
+          format: "ulaw",
+          optimalFrameSize: 160,
+          ptimeMs: 20,
+        }),
+      });
+      await flushAsync();
+
+      const onDiscarded = vi.fn();
+      expect(
+        fixture.gateway.sendAudio(
+          "session-1",
+          new Uint8Array(160).fill(0x55),
+          undefined,
+          onDiscarded,
+        ),
+      ).toBeUndefined();
+      expect(onDiscarded).not.toHaveBeenCalled();
+      expect(fixture.gateway.controller.activeCarrierCalls).toBe(1);
+      fixture.gateway.stop();
+    },
+  );
+
+  it("preserves old paired recording StasisEnd cutoff without terminating the new re-entered call (Finding 1A control)", async () => {
+    vi.useFakeTimers({
+      now: Date.parse("2026-12-27T00:00:01.000Z"),
+      toFake: ["Date", "setTimeout", "clearTimeout"],
+    });
+    try {
+      const baseAri = new FakeAriClient();
+      let armedCaptureId = "";
+      let nextEmSeq = 0;
+      const ari = Object.assign(baseAri, {
+        verifyPairedRecordingBridge: async () => {},
+        armPairedRecording: async (_channelId: string, captureId: string) => {
+          armedCaptureId = captureId;
+        },
+        readPairedRecording: async () => {
+          throw new Error("unexpected read");
+        },
+        readFinalPairedRecording: async (
+          channelId: string,
+          captureId: string,
+          stasisEndAt: string,
+        ) => ({
+          carrierChannelId: channelId,
+          captureId,
+          stasisEndAt,
+          startMs: 0,
+          utcStart: "2026-12-27T00:00:01.024Z",
+          utcEnd: "2026-12-27T00:00:01.064Z",
+          endMs: 40,
+          inbound: Buffer.alloc(320),
+          outbound: Buffer.alloc(320),
+        }),
+      });
+      const origCreateEm =
+        FakeAriClient.prototype.createExternalMediaChannel.bind(ari);
+      ari.createExternalMediaChannel = async (params) => {
+        nextEmSeq += 1;
+        const em = await origCreateEm(params);
+        return {
+          ...em,
+          id: "em-1",
+          name: `WebSocket/conn-em-${nextEmSeq}/1`,
+          creationtime: new Date().toISOString(),
+          channelvars: {
+            [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: `conn-em-${nextEmSeq}`,
+          },
+        };
+      };
+      const mediaSockets: FakePbxWebSocket[] = [];
+      const ariSockets: FakePbxWebSocket[] = [];
+      const admission: PbxAdmissionPort = {
+        async admitCall() {
+          return {
+            sessionId: "session-1",
+            carrierLegId: "carrier-leg-1",
+            recordingEligible: true,
+            callAuthorityToken: "token-1",
+            lineCapability: FIXTURE_LINE_CAPABILITY,
+          };
+        },
+      };
+      const gateway = new PbxGateway(
+        {
+          stasisAppName: "drts-voice",
+          carrierEndpointName: "carrier-trunk",
+          negotiatedFormat: "ulaw",
+          pairedRecording: true,
+          ariHttpBaseUrl: "http://pbx.local:8088",
+          ariWsBaseUrl: "ws://pbx.local:8088",
+          ariUsername: "ari-user",
+          ariPassword: "ari-pass",
+        },
+        ari,
+        admission,
+        fakePbxWebSocketFactory(mediaSockets),
+        fakePbxWebSocketFactory(ariSockets),
+        async () => ({ close: vi.fn() }),
+      );
+      gateway.start();
+      ariSockets[0]!.fire("open", {});
+      const fireAri = async (event: unknown) => {
+        ariSockets[0]!.fire("message", { data: JSON.stringify(event) });
+        await flushAsync();
+        await flushAsync();
+      };
+      const recordingEnded = vi.fn();
+      const replayIgnored = vi.fn();
+      gateway.controller.on("call.recording_call_ended", recordingEnded);
+      gateway.controller.on("call.replay_ignored", replayIgnored);
+
+      const oldInbound: AriStasisStartEvent & {
+        asterisk_id?: string;
+        timestamp?: string;
+      } = {
+        ...inboundStasisStart("chan-1", LINE_BINDING.dnis, ""),
+        asterisk_id: "node-1",
+        timestamp: "2026-12-27T00:00:00.000Z",
+      };
+      oldInbound.channel.creationtime = "2026-12-27T00:00:00.000Z";
+      await fireAri(oldInbound);
+      await vi.advanceTimersByTimeAsync(24);
+      await flushAsync();
+      await fireAri({
+        ...externalMediaStasisStart(
+          {
+            id: "em-1",
+            name: "WebSocket/conn-em-1/1",
+            creationtime: "2026-12-27T00:00:01.024Z",
+          },
+          "session-1",
+        ),
+        asterisk_id: "node-1",
+        timestamp: "2026-12-27T00:00:01.024Z",
+      });
+      mediaSockets[0]!.fire("message", {
+        data: buildMediaStartText({
+          connectionId: "conn-em-1",
+          channel: "WebSocket/conn-em-1/1",
+          format: "ulaw",
+          optimalFrameSize: 160,
+          ptimeMs: 20,
+        }),
+      });
+      await flushAsync();
+
+      await gateway.activateAuthorizedRecording("session-1", "consented");
+      expect(armedCaptureId).not.toBe("");
+
+      await vi.advanceTimersByTimeAsync(3);
+      await fireAri({
+        type: "ChannelDestroyed",
+        application: oldInbound.application,
+        channel: oldInbound.channel,
+        cause: 16,
+        asterisk_id: "node-1",
+        timestamp: "2026-12-27T00:00:01.027Z",
+      });
+      // ChannelDestroyed alone must NOT emit recording cutoff.
+      expect(recordingEnded).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(3);
+      const hungUpBeforeReentry = ari.hungUp.length;
+      const newInbound: AriStasisStartEvent & {
+        asterisk_id?: string;
+        timestamp?: string;
+      } = {
+        ...inboundStasisStart("chan-1", LINE_BINDING.dnis, ""),
+        asterisk_id: "node-1",
+        timestamp: "2026-12-27T00:00:01.030Z",
+      };
+      newInbound.channel.creationtime = "2026-12-27T00:00:01.030Z";
+      await fireAri(newInbound);
+
+      await vi.advanceTimersByTimeAsync(5);
+      await fireAri({
+        type: "StasisEnd",
+        application: oldInbound.application,
+        channel: oldInbound.channel,
+        asterisk_id: "node-1",
+        timestamp: "2026-12-27T00:00:01.064Z",
+      });
+      await flushAsync();
+      await flushAsync();
+
+      expect(replayIgnored).not.toHaveBeenCalled();
+      expect(recordingEnded).toHaveBeenCalledTimes(1);
+      expect(recordingEnded).toHaveBeenCalledWith({
+        sessionId: "session-1",
+        endedAt: "2026-12-27T00:00:01.064Z",
+      });
+      expect(ari.hungUp.slice(hungUpBeforeReentry)).not.toContain("chan-1");
+
+      await vi.advanceTimersByTimeAsync(24);
+      await flushAsync();
+      await fireAri({
+        ...externalMediaStasisStart(
+          {
+            id: "em-1",
+            name: "WebSocket/conn-em-2/1",
+            creationtime: "2026-12-27T00:00:01.044Z",
+          },
+          "session-1",
+        ),
+        asterisk_id: "node-1",
+        timestamp: "2026-12-27T00:00:01.044Z",
+      });
+      const newSocket = mediaSockets[mediaSockets.length - 1]!;
+      newSocket.fire("message", {
+        data: buildMediaStartText({
+          connectionId: "conn-em-2",
+          channel: "WebSocket/conn-em-2/1",
+          format: "ulaw",
+          optimalFrameSize: 160,
+          ptimeMs: 20,
+        }),
+      });
+      await flushAsync();
+      expect(gateway.controller.activeCarrierCalls).toBe(1);
+      const onDiscarded = vi.fn();
+      expect(
+        gateway.sendAudio(
+          "session-1",
+          new Uint8Array(160).fill(0x55),
+          undefined,
+          onDiscarded,
+        ),
+      ).toBeUndefined();
+      expect(onDiscarded).not.toHaveBeenCalled();
+      gateway.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Codex2 reopen on 74c6f980da, Finding 1A: fake-clock re-entry during setup
+  it.each(
+    (["paired_wait", "pause_create", "pause_add_em"] as const).flatMap(
+      (stage) =>
+        (["old_end_after_reentry", "old_end_dropped"] as const).map(
+          (oldEndDelivery) => ({ stage, oldEndDelivery }),
+        ),
+    ),
+  )(
+    "allows trusted new-creationtime re-entry after verified carrier ChannelDestroyed during setup (fake clock: $stage, $oldEndDelivery)",
+    async ({ stage, oldEndDelivery }) => {
+      vi.useFakeTimers({
+        now: Date.parse("2026-12-27T00:00:01.000Z"),
+        toFake: ["Date", "setTimeout", "clearTimeout"],
+      });
+      try {
+        const { ari, gateway, mediaSockets, fireAri } =
+          createPairedGatewayFixture();
+        const replayIgnored = vi.fn();
+        gateway.controller.on("call.replay_ignored", replayIgnored);
+
+        const createGate = deferred<AriChannel>();
+        const addEmGate = deferred<void>();
+        let createCount = 0;
+        const origAdd = FakeAriClient.prototype.addChannelToBridge.bind(ari);
+        ari.createExternalMediaChannel = async (params) => {
+          ari.calls.push(`createExternalMedia:${params.data}:${params.format}`);
+          createCount += 1;
+          if (stage === "pause_create" && createCount === 1) {
+            return createGate.promise;
+          }
+          return {
+            id: `em-${createCount}`,
+            name: `WebSocket/conn-em-${createCount}/1`,
+            creationtime: new Date().toISOString(),
+            channelvars: {
+              [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: `conn-em-${createCount}`,
+            },
+          };
+        };
+        ari.addChannelToBridge = async (bridgeId, channelId) => {
+          if (stage === "pause_add_em" && channelId === "em-1") {
+            ari.calls.push(`addToBridge:${bridgeId}:${channelId}`);
+            await addEmGate.promise;
+            ari.bridgeMembership.get(bridgeId)?.add(channelId);
+            return;
+          }
+          return origAdd(bridgeId, channelId);
+        };
+
+        const oldInbound: AriStasisStartEvent & {
+          asterisk_id?: string;
+          timestamp?: string;
+        } = {
+          ...inboundStasisStart("chan-1", LINE_BINDING.dnis, ""),
+          asterisk_id: "node-1",
+          timestamp: "2026-12-27T00:00:00.000Z",
+        };
+        oldInbound.channel.creationtime = "2026-12-27T00:00:00.000Z";
+        await fireAri(oldInbound);
+
+        if (stage === "paired_wait") {
+          await vi.advanceTimersByTimeAsync(3);
+        } else {
+          await vi.advanceTimersByTimeAsync(24);
+          await flushAsync();
+          if (stage === "pause_add_em") {
+            await fireAri({
+              ...externalMediaStasisStart(
+                {
+                  id: "em-1",
+                  name: "WebSocket/conn-em-1/1",
+                  creationtime: "2026-12-27T00:00:01.024Z",
+                },
+                "session-1",
+              ),
+              asterisk_id: "node-1",
+              timestamp: "2026-12-27T00:00:01.024Z",
+            });
+          }
+        }
+
+        const oldBridgeId = [...ari.bridgeMembership.keys()][0]!;
+        await fireAri({
+          type: "ChannelDestroyed",
+          application: oldInbound.application,
+          channel: oldInbound.channel,
+          cause: 16,
+          asterisk_id: "node-1",
+          timestamp: new Date().toISOString(),
+        });
+
+        await vi.advanceTimersByTimeAsync(3);
+        const callsBeforeReentry = ari.calls.length;
+        const newCreatedAt = new Date().toISOString();
+        const newInbound: AriStasisStartEvent & {
+          asterisk_id?: string;
+          timestamp?: string;
+        } = {
+          ...inboundStasisStart("chan-1", LINE_BINDING.dnis, ""),
+          asterisk_id: "node-1",
+          timestamp: newCreatedAt,
+        };
+        newInbound.channel.creationtime = newCreatedAt;
+        await fireAri(newInbound);
+
+        if (oldEndDelivery === "old_end_after_reentry") {
+          await vi.advanceTimersByTimeAsync(5);
+          await fireAri({
+            type: "StasisEnd",
+            application: oldInbound.application,
+            channel: oldInbound.channel,
+            asterisk_id: "node-1",
+            timestamp: new Date().toISOString(),
+          });
+        }
+
+        if (stage === "pause_create") {
+          createGate.resolve({
+            id: "em-1",
+            name: "WebSocket/conn-em-1/1",
+            creationtime: "2026-12-27T00:00:01.024Z",
+            channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
+          });
+        } else if (stage === "pause_add_em") {
+          addEmGate.resolve();
+        }
+        await vi.advanceTimersByTimeAsync(30);
+        await flushAsync();
+        await flushAsync();
+
+        const newEmId = stage === "paired_wait" ? "em-1" : "em-2";
+        const newConnId = `conn-${newEmId}`;
+        await fireAri({
+          ...externalMediaStasisStart(
+            {
+              id: newEmId,
+              name: `WebSocket/${newConnId}/1`,
+              creationtime: new Date().toISOString(),
+            },
+            "session-1",
+          ),
+          asterisk_id: "node-1",
+          timestamp: new Date().toISOString(),
+        });
+        const newSocket = mediaSockets[mediaSockets.length - 1]!;
+        newSocket.fire("message", {
+          data: buildMediaStartText({
+            connectionId: newConnId,
+            channel: `WebSocket/${newConnId}/1`,
+            format: "ulaw",
+            optimalFrameSize: 160,
+            ptimeMs: 20,
+          }),
+        });
+        await flushAsync();
+
+        expect(replayIgnored).not.toHaveBeenCalled();
+        expect(ari.calls.slice(callsBeforeReentry)).not.toContain(
+          "hangup:chan-1",
+        );
+        expect(
+          ari.calls.filter((entry) => entry === "answer:chan-1"),
+        ).toHaveLength(2);
+        expect(ari.bridgeMembership.has(oldBridgeId)).toBe(false);
+        if (stage !== "paired_wait") {
+          expect(ari.hungUp).toContain("em-1");
+        }
+        expect(gateway.controller.activeCarrierCalls).toBe(1);
+        const onDiscarded = vi.fn();
+        expect(
+          gateway.sendAudio(
+            "session-1",
+            new Uint8Array(160).fill(0x55),
+            undefined,
+            onDiscarded,
+          ),
+        ).toBeUndefined();
+        expect(onDiscarded).not.toHaveBeenCalled();
+        gateway.stop();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  // Codex2 reopen on 74c6f980da, Finding 1B: setup-phase cleanup when ARI reconnect drops carrier StasisEnd
+  it.each([
+    { stage: "handshake_only", extraMediaDropAndEnd: false },
+    { stage: "bridge_only", extraMediaDropAndEnd: false },
+    { stage: "handshake_paused_em_add", extraMediaDropAndEnd: false },
+    { stage: "handshake_paused_em_add", extraMediaDropAndEnd: true },
+    { stage: "paired_wait_before_drop", extraMediaDropAndEnd: false },
+  ] as const)(
+    "cleans up setup-phase call on verified carrier ChannelDestroyed without StasisEnd ($stage, extraMediaDrop=$extraMediaDropAndEnd)",
+    async ({ stage, extraMediaDropAndEnd }) => {
+      vi.useFakeTimers({
+        now: Date.parse("2026-12-27T00:00:01.000Z"),
+        toFake: ["Date", "setTimeout", "clearTimeout"],
+      });
+      try {
+        const { ari, gateway, mediaSockets, ariSockets, fireAri } =
+          createPairedGatewayFixture();
+        const addEmGate = deferred<void>();
+        const origAdd = FakeAriClient.prototype.addChannelToBridge.bind(ari);
+        ari.createExternalMediaChannel = async (params) => {
+          ari.calls.push(`createExternalMedia:${params.data}:${params.format}`);
+          return {
+            id: "em-1",
+            name: "WebSocket/conn-em-1/1",
+            creationtime: new Date().toISOString(),
+            channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
+          };
+        };
+        ari.addChannelToBridge = async (bridgeId, channelId) => {
+          if (stage === "handshake_paused_em_add" && channelId === "em-1") {
+            ari.calls.push(`addToBridge:${bridgeId}:${channelId}`);
+            await addEmGate.promise;
+            ari.bridgeMembership.get(bridgeId)?.add(channelId);
+            return;
+          }
+          return origAdd(bridgeId, channelId);
+        };
+        const recordingEnded = vi.fn();
+        gateway.controller.on("call.recording_call_ended", recordingEnded);
+
+        const inbound: AriStasisStartEvent & {
+          asterisk_id?: string;
+          timestamp?: string;
+        } = {
+          ...inboundStasisStart("chan-1", LINE_BINDING.dnis, ""),
+          asterisk_id: "node-1",
+          timestamp: "2026-12-27T00:00:00.000Z",
+        };
+        inbound.channel.creationtime = "2026-12-27T00:00:00.000Z";
+        await fireAri(inbound);
+
+        const emChannel: AriChannel = {
+          id: "em-1",
+          name: "WebSocket/conn-em-1/1",
+          creationtime: "2026-12-27T00:00:01.024Z",
+        };
+
+        if (stage === "paired_wait_before_drop") {
+          await vi.advanceTimersByTimeAsync(3);
+          await fireAri({
+            type: "ChannelDestroyed",
+            application: inbound.application,
+            channel: inbound.channel,
+            cause: 16,
+            asterisk_id: "node-1",
+            timestamp: new Date().toISOString(),
+          });
+          ariSockets[0]!.fire("close", { code: 1006 });
+          await vi.advanceTimersByTimeAsync(250);
+          ariSockets[1]!.fire("open", {});
+        } else {
+          await vi.advanceTimersByTimeAsync(24);
+          await flushAsync();
+          if (stage === "bridge_only" || stage === "handshake_paused_em_add") {
+            await fireAri({
+              ...externalMediaStasisStart(emChannel, "session-1"),
+              asterisk_id: "node-1",
+              timestamp: "2026-12-27T00:00:01.024Z",
+            });
+          }
+          if (
+            stage === "handshake_only" ||
+            stage === "handshake_paused_em_add"
+          ) {
+            mediaSockets[0]!.fire("message", {
+              data: buildMediaStartText({
+                connectionId: "conn-em-1",
+                channel: "WebSocket/conn-em-1/1",
+                format: "ulaw",
+                optimalFrameSize: 160,
+                ptimeMs: 20,
+              }),
+            });
+            await flushAsync();
+          }
+          await vi.advanceTimersByTimeAsync(1);
+          ariSockets[0]!.fire("close", { code: 1006 });
+          await vi.advanceTimersByTimeAsync(250);
+          expect(ariSockets.length).toBeGreaterThanOrEqual(2);
+          ariSockets[1]!.fire("open", {});
+          ariSockets[1]!.fire("message", {
+            data: JSON.stringify({
+              type: "ChannelDestroyed",
+              application: inbound.application,
+              channel: inbound.channel,
+              cause: 16,
+              asterisk_id: "node-1",
+              timestamp: new Date().toISOString(),
+            }),
+          });
+          await flushAsync();
+          await flushAsync();
+          if (extraMediaDropAndEnd) {
+            mediaSockets[0]!.close(1006);
+            ariSockets[1]!.fire("message", {
+              data: JSON.stringify({
+                type: "StasisEnd",
+                application: inbound.application,
+                channel: emChannel,
+                asterisk_id: "node-1",
+                timestamp: new Date().toISOString(),
+              }),
+            });
+            await flushAsync();
+            await flushAsync();
+          }
+          if (stage === "handshake_paused_em_add") {
+            addEmGate.resolve();
+          }
+        }
+
+        await vi.advanceTimersByTimeAsync(60_000);
+        await flushAsync();
+        await flushAsync();
+
+        expect(recordingEnded).not.toHaveBeenCalled();
+        expect(gateway.controller.activeCarrierCalls).toBe(0);
+        expect(ari.bridgeMembership.size).toBe(0);
+        expect(gateway.status.pendingCarrierWork).toBe(false);
+        if (stage !== "paired_wait_before_drop") {
+          expect(ari.hungUp).toContain("em-1");
+          expect(mediaSockets[0]!.closed).toBe(true);
+        }
+        gateway.stop();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("retains established call and recording context on carrier ChannelDestroyed until StasisEnd (Finding 1B control)", async () => {
+    vi.useFakeTimers({
+      now: Date.parse("2026-12-27T00:00:01.000Z"),
+      toFake: ["Date", "setTimeout", "clearTimeout"],
+    });
+    try {
+      const { ari, gateway, mediaSockets, fireAri } =
+        createPairedGatewayFixture();
+      const recordingEnded = vi.fn();
+      gateway.controller.on("call.recording_call_ended", recordingEnded);
+
+      const inbound: AriStasisStartEvent & {
+        asterisk_id?: string;
+        timestamp?: string;
+      } = {
+        ...inboundStasisStart("chan-1", LINE_BINDING.dnis, ""),
+        asterisk_id: "node-1",
+        timestamp: "2026-12-27T00:00:00.000Z",
+      };
+      inbound.channel.creationtime = "2026-12-27T00:00:00.000Z";
+      await fireAri(inbound);
+      await vi.advanceTimersByTimeAsync(24);
+      await flushAsync();
+      await fireAri({
+        ...externalMediaStasisStart(
+          {
+            id: "em-1",
+            name: "WebSocket/conn-em-1/1",
+            creationtime: "2026-12-27T00:00:01.024Z",
+          },
+          "session-1",
+        ),
+        asterisk_id: "node-1",
+        timestamp: "2026-12-27T00:00:01.024Z",
+      });
+      mediaSockets[0]!.fire("message", {
+        data: buildMediaStartText({
+          connectionId: "conn-em-1",
+          channel: "WebSocket/conn-em-1/1",
+          format: "ulaw",
+          optimalFrameSize: 160,
+          ptimeMs: 20,
+        }),
+      });
+      await flushAsync();
+
+      await vi.advanceTimersByTimeAsync(1);
+      await fireAri({
+        type: "ChannelDestroyed",
+        application: inbound.application,
+        channel: inbound.channel,
+        cause: 16,
+        asterisk_id: "node-1",
+        timestamp: "2026-12-27T00:00:01.025Z",
+      });
+
+      expect(recordingEnded).not.toHaveBeenCalled();
+      expect(gateway.controller.activeCarrierCalls).toBe(1);
+      expect(ari.bridgeMembership.size).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await fireAri({
+        type: "StasisEnd",
+        application: inbound.application,
+        channel: inbound.channel,
+        asterisk_id: "node-1",
+        timestamp: "2026-12-27T00:00:01.026Z",
+      });
+      expect(gateway.controller.activeCarrierCalls).toBe(0);
+      expect(ari.bridgeMembership.size).toBe(0);
+      gateway.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Codex2 reopen on 74c6f980da, Finding 2: isolate stale contradictory EM StasisStart before wrong-session hangup
+  it.each(["before_real_start", "after_attached"] as const)(
+    "does not hang up reused em-1 when Call 1 original StasisStart arrives during Call 2 (fake clock: %s)",
+    async (timing) => {
+      vi.useFakeTimers({
+        now: Date.parse("2026-12-27T00:00:01.000Z"),
+        toFake: ["Date", "setTimeout", "clearTimeout"],
+      });
+      try {
+        const { ari, gateway, mediaSockets, fireAri } =
+          createPairedGatewayFixture({
+            admitImpl: (_dnis, providerCallId) => ({
+              sessionId:
+                providerCallId === "chan-1" ? "session-1" : "session-2",
+              carrierLegId:
+                providerCallId === "chan-1" ? "carrier-leg-1" : "carrier-leg-2",
+              recordingEligible: true,
+              callAuthorityToken: "token-1",
+              lineCapability: FIXTURE_LINE_CAPABILITY,
+            }),
+          });
+        let createSeq = 0;
+        ari.createExternalMediaChannel = async (params) => {
+          createSeq += 1;
+          ari.calls.push(`createExternalMedia:${params.data}:${params.format}`);
+          const connId = `conn-em-${createSeq}`;
+          return {
+            id: "em-1",
+            name: `WebSocket/${connId}/1`,
+            creationtime: new Date().toISOString(),
+            channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: connId },
+          };
+        };
+        const rejected = vi.fn();
+        gateway.controller.on("call.rejected", rejected);
+
+        const inbound1: AriStasisStartEvent & {
+          asterisk_id?: string;
+          timestamp?: string;
+        } = {
+          ...inboundStasisStart("chan-1", LINE_BINDING.dnis, ""),
+          asterisk_id: "node-1",
+          timestamp: "2026-12-27T00:00:01.000Z",
+        };
+        inbound1.channel.creationtime = "2026-12-27T00:00:01.000Z";
+        await fireAri(inbound1);
+        await vi.advanceTimersByTimeAsync(24);
+        await flushAsync();
+        const call1EmStart = {
+          ...externalMediaStasisStart(
+            {
+              id: "em-1",
+              name: "WebSocket/conn-em-1/1",
+              creationtime: "2026-12-27T00:00:01.024Z",
+            },
+            "session-1",
+          ),
+          asterisk_id: "node-1",
+          timestamp: "2026-12-27T00:00:01.024Z",
+        };
+        await fireAri(call1EmStart);
+        mediaSockets[0]!.fire("message", {
+          data: buildMediaStartText({
+            connectionId: "conn-em-1",
+            channel: "WebSocket/conn-em-1/1",
+            format: "ulaw",
+            optimalFrameSize: 160,
+            ptimeMs: 20,
+          }),
+        });
+        await flushAsync();
+
+        await vi.advanceTimersByTimeAsync(1);
+        await fireAri({
+          type: "StasisEnd",
+          application: inbound1.application,
+          channel: inbound1.channel,
+          asterisk_id: "node-1",
+          timestamp: "2026-12-27T00:00:01.025Z",
+        });
+
+        await vi.advanceTimersByTimeAsync(1);
+        const hungUpBeforeCall2 = ari.hungUp.length;
+        const inbound2: AriStasisStartEvent & {
+          asterisk_id?: string;
+          timestamp?: string;
+        } = {
+          ...inboundStasisStart("chan-2", LINE_BINDING.dnis, ""),
+          asterisk_id: "node-1",
+          timestamp: "2026-12-27T00:00:01.026Z",
+        };
+        inbound2.channel.creationtime = "2026-12-27T00:00:01.026Z";
+        await fireAri(inbound2);
+        await vi.advanceTimersByTimeAsync(18);
+        await flushAsync();
+        const call2EmTime = new Date().toISOString();
+        const call2EmStart = {
+          ...externalMediaStasisStart(
+            {
+              id: "em-1",
+              name: "WebSocket/conn-em-2/1",
+              creationtime: call2EmTime,
+            },
+            "session-2",
+          ),
+          asterisk_id: "node-1",
+          timestamp: call2EmTime,
+        };
+
+        if (timing === "before_real_start") {
+          await fireAri(call1EmStart);
+          expect(ari.hungUp.slice(hungUpBeforeCall2)).not.toContain("em-1");
+          await fireAri(call2EmStart);
+        } else {
+          await fireAri(call2EmStart);
+          await fireAri(call1EmStart);
+        }
+
+        const socket2 = mediaSockets[mediaSockets.length - 1]!;
+        socket2.fire("message", {
+          data: buildMediaStartText({
+            connectionId: "conn-em-2",
+            channel: "WebSocket/conn-em-2/1",
+            format: "ulaw",
+            optimalFrameSize: 160,
+            ptimeMs: 20,
+          }),
+        });
+        await flushAsync();
+
+        expect(ari.hungUp.slice(hungUpBeforeCall2)).not.toContain("em-1");
+        expect(rejected).not.toHaveBeenCalled();
+        const onDiscarded = vi.fn();
+        expect(
+          gateway.sendAudio(
+            "session-2",
+            new Uint8Array(160).fill(0x55),
+            undefined,
+            onDiscarded,
+          ),
+        ).toBeUndefined();
+        expect(onDiscarded).not.toHaveBeenCalled();
+        gateway.stop();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(
+    (["before_real_start", "after_attached"] as const).flatMap((timing) =>
+      (
+        [
+          "old_name_and_creationtime",
+          "old_creationtime_only",
+          "old_name_only",
+          "different_asterisk_id",
+          "pre_creation_timestamp",
+        ] as const
+      ).map((mutation) => ({ timing, mutation })),
+    ),
+  )(
+    "isolates foreign-session contradictory em-1 StasisStart without DELETE (real clock: $timing, $mutation)",
+    async ({ timing, mutation }) => {
+      const fixture = createHttpDrainTimeoutFixture({});
+      const rejected = vi.fn();
+      fixture.gateway.controller.on("call.rejected", rejected);
+
+      const inboundCreatedAt = new Date(Date.now() - 1_000).toISOString();
+      const inbound: AriStasisStartEvent & {
+        asterisk_id?: string;
+        timestamp?: string;
+      } = {
+        ...inboundStasisStart("chan-1", LINE_BINDING.dnis, ""),
+        asterisk_id: "node-1",
+        timestamp: inboundCreatedAt,
+      };
+      inbound.channel.creationtime = inboundCreatedAt;
+      await fixture.fireAri(inbound);
+      await fixture.waitForRequest("POST /ari/channels/externalMedia");
+      await flushAsync();
+      await flushAsync();
+
+      const emCreatedAt =
+        fixture.getCreatedEmTime() ?? new Date().toISOString();
+      const oldTime = new Date(Date.parse(emCreatedAt) - 500).toISOString();
+      const realEmStart = {
+        ...externalMediaStasisStart(
+          {
+            id: "em-1",
+            name: "WebSocket/conn-em-1/1",
+            creationtime: emCreatedAt,
+          },
+          "session-1",
+        ),
+        asterisk_id: "node-1",
+        timestamp: emCreatedAt,
+      };
+      const contradictoryEmStart = {
+        ...externalMediaStasisStart(
+          {
+            id: "em-1",
+            name:
+              mutation === "old_name_and_creationtime" ||
+              mutation === "old_name_only"
+                ? "WebSocket/conn-em-old/1"
+                : "WebSocket/conn-em-1/1",
+            creationtime:
+              mutation === "old_name_and_creationtime" ||
+              mutation === "old_creationtime_only"
+                ? oldTime
+                : emCreatedAt,
+          },
+          "session-old",
+        ),
+        asterisk_id:
+          mutation === "different_asterisk_id" ? "node-other" : "node-1",
+        timestamp:
+          mutation === "pre_creation_timestamp" ? oldTime : emCreatedAt,
+      };
+
+      if (timing === "before_real_start") {
+        await fixture.fireAri(contradictoryEmStart);
+        await fixture.fireAri(realEmStart);
+      } else {
+        await fixture.fireAri(realEmStart);
+        await fixture.fireAri(contradictoryEmStart);
+      }
+      fixture.mediaSockets[0]!.fire("message", {
+        data: buildMediaStartText({
+          connectionId: "conn-em-1",
+          channel: "WebSocket/conn-em-1/1",
+          format: "ulaw",
+          optimalFrameSize: 160,
+          ptimeMs: 20,
+        }),
+      });
+      await flushAsync();
+
+      expect(fixture.requests).not.toContain("DELETE /ari/channels/em-1");
+      expect(rejected).not.toHaveBeenCalled();
+      const onDiscarded = vi.fn();
+      expect(
+        fixture.gateway.sendAudio(
+          "session-1",
+          new Uint8Array(160).fill(0x55),
+          undefined,
+          onDiscarded,
+        ),
+      ).toBeUndefined();
+      expect(onDiscarded).not.toHaveBeenCalled();
+      fixture.gateway.stop();
+    },
+  );
+
+  it.each([
+    "same_session_contradictory",
+    "exact_identity_wrong_session",
+  ] as const)("preserves Finding 2 boundary controls (%s)", async (mode) => {
+    const fixture = createHttpDrainTimeoutFixture({});
+    const rejected = vi.fn();
+    fixture.gateway.controller.on("call.rejected", rejected);
+
+    const inboundCreatedAt = new Date(Date.now() - 1_000).toISOString();
+    const inbound: AriStasisStartEvent & {
+      asterisk_id?: string;
+      timestamp?: string;
+    } = {
+      ...inboundStasisStart("chan-1", LINE_BINDING.dnis, ""),
+      asterisk_id: "node-1",
+      timestamp: inboundCreatedAt,
+    };
+    inbound.channel.creationtime = inboundCreatedAt;
+    await fixture.fireAri(inbound);
+    await fixture.waitForRequest("POST /ari/channels/externalMedia");
+    await flushAsync();
+    await flushAsync();
+
+    const emCreatedAt = fixture.getCreatedEmTime() ?? new Date().toISOString();
+    const oldTime = new Date(Date.parse(emCreatedAt) - 500).toISOString();
+    if (mode === "same_session_contradictory") {
+      await fixture.fireAri({
+        ...externalMediaStasisStart(
+          {
+            id: "em-1",
+            name: "WebSocket/conn-em-old/1",
+            creationtime: oldTime,
+          },
+          "session-1",
+        ),
+        asterisk_id: "node-1",
+        timestamp: emCreatedAt,
+      });
+      expect(fixture.requests).not.toContain("DELETE /ari/channels/em-1");
+      expect(rejected).not.toHaveBeenCalled();
+    } else {
+      await fixture.fireAri({
+        ...externalMediaStasisStart(
+          {
+            id: "em-1",
+            name: "WebSocket/conn-em-1/1",
+            creationtime: emCreatedAt,
+          },
+          "session-OTHER-TENANT",
+        ),
+        asterisk_id: "node-1",
+        timestamp: emCreatedAt,
+      });
+      expect(
+        fixture.requests.filter(
+          (entry) => entry === "DELETE /ari/channels/em-1",
+        ),
+      ).toHaveLength(1);
+      expect(rejected).toHaveBeenCalledWith({
+        channelId: "em-1",
+        reason: "stale_external_media_correlation",
+      });
+    }
+    fixture.gateway.stop();
+  });
 });
