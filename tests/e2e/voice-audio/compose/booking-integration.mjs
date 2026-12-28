@@ -14,7 +14,7 @@ import {
 } from "../evidence/format.mjs";
 import { canonical } from "../faults/isolated/provider-peer.mjs";
 import { wholeRecords } from "../faults/isolated/media.mjs";
-import { readUdpDatagrams } from "../rtp/pbx-capture.mjs";
+import { readCall, readUdpDatagrams } from "../rtp/pbx-capture.mjs";
 import { decodeRtpPacket } from "../sip-to-llm-sim/sip-rtp-ua.mjs";
 
 function need(value, code) {
@@ -134,6 +134,25 @@ export function contiguousPlayback(packets, audio) {
   return received;
 }
 
+// Check the actual request and decision on the carrier, even on refusal.
+// RTCP and RFC 4733 are not audio. A break inside a clip still fails the
+// sequence/timestamp checks. No UA or API clock conversion is needed here.
+export function checkTurns(packets, request, readback, decision, reply) {
+  const leg = (direction) =>
+    packets.filter((p) => p.direction === direction && p.payloadType === 0);
+  const sent = leg("caller"),
+    heard = leg("callee");
+  const turns = [
+    contiguousPlayback(sent, request),
+    contiguousPlayback(heard, readback),
+    contiguousPlayback(sent, decision),
+  ];
+  if (reply) turns.push(contiguousPlayback(heard, reply));
+  for (let i = 1; i < turns.length; i++)
+    need(turns[i - 1].at(-1).atUs < turns[i][0].atUs, "booking_turn_order");
+  return turns[3];
+}
+
 export function completedPlayback({
   pcap,
   wire,
@@ -179,6 +198,7 @@ export function completedPlayback({
   const window = contiguousPlayback(incoming, reference);
   return {
     received,
+    marker: render.renderedPcmu,
     observation: {
       phase: "completed",
       speechId: end.id,
@@ -376,6 +396,8 @@ export async function archiveDiagnostic(parent, directory, scope, entry, pbx) {
     return artifactRef(sha);
   };
   const load = (name, expected) => {
+    if (name !== "dispatch.json")
+      need(/^[a-f0-9]{64}$/u.test(expected), "archive_digest");
     const path = join(directory, name);
     const stat = lstatSync(path);
     need(
@@ -391,7 +413,6 @@ export async function archiveDiagnostic(parent, directory, scope, entry, pbx) {
   };
   const dispatchRef = load("dispatch.json");
   const dispatch = JSON.parse(files.get("dispatch.json"));
-  need(/^[a-f0-9]{64}$/u.test(dispatch.bookingSha256), "archive_digest");
   const bookingRef = load("booking.json", dispatch.bookingSha256);
   const booking = JSON.parse(files.get("booking.json"));
   need(confirmedBooking(booking, dispatch), "archive_booking");
@@ -433,6 +454,25 @@ export async function archiveDiagnostic(parent, directory, scope, entry, pbx) {
       );
     });
   });
+  const markers = [
+    load("readback.pcmu", booking.readbackSha256),
+    load("reply.pcmu", booking.reply.pcmuSha256),
+  ];
+  const marker = files.get("readback.pcmu");
+  const reply = checkTurns(
+    readCall(files.get("booking.pcap")).packets,
+    files.get("utt_b01_01.pcmu"),
+    marker,
+    files.get("utt_b01_02.pcmu"),
+    files.get("reply.pcmu"),
+  );
+  need(
+    marker.length === booking.receivedFrames * 160 &&
+      reply.length === booking.reply.frames &&
+      reply[0].atUs >= (booking.returnProof.transport.api_ms + 2) * 1000 &&
+      reply.at(-1).atUs < booking.returnProof.transport.speech_end_ms * 1000,
+    "archive_playback",
+  );
   add("modules.json", pbx, scope.pbxModuleManifest.sha256);
   const executionRef = add(
     "vm.json",
@@ -511,6 +551,7 @@ export async function archiveDiagnostic(parent, directory, scope, entry, pbx) {
         ...inputs.map((ref) => checkpoint("RTP_INGRESS", ref)),
         ...[
           ...tracks,
+          ...markers,
           ...recorded,
           heard(answer.speech_id, answer.heard_sha256),
           heard(booking.reply.id, booking.reply.sha256),

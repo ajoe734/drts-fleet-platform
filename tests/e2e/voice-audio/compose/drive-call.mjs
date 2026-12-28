@@ -1,7 +1,7 @@
 import { bookingMaterials } from "./booking-caller.mjs";
 import {
   completedPlayback,
-  contiguousPlayback,
+  checkTurns,
   saveRecording,
   monotonicMs,
   observeDuplexReadback,
@@ -1307,7 +1307,7 @@ async function runBooking({
       state.notes.some((n) => n.type === "heard" && n.clip === script.request),
       "unheard_request",
     );
-    const { received, observation } = completedPlayback({
+    const { received, observation, marker } = completedPlayback({
       pcap,
       wire,
       notes: state.notes,
@@ -1479,7 +1479,8 @@ async function runBooking({
     await finish(capture);
     capture = undefined;
     const bytes = readFileSync(pcap),
-      media = readBookingCapture(bytes);
+      media = readBookingCapture(bytes),
+      captureData = readCall(bytes);
     requireCheck(
       media.event.digit === consent.digit &&
         media.event.durationMs === consent.durationMs &&
@@ -1488,10 +1489,24 @@ async function runBooking({
           .filter((e) => e.type === "ChannelDtmfReceived").length === 1 &&
         media.callId === callId &&
         media.hangupCause === 16 &&
-        !readCall(bytes).afterBye,
+        !captureData.afterBye,
       "booking_hangup",
     );
     trace.pcap = digestBytes(bytes);
+    const verify = (reply) =>
+      checkTurns(
+        captureData.packets,
+        clips[0].ulaw,
+        marker,
+        answerClip.ulaw,
+        reply,
+      );
+    trace.readbackSha256 = digestBytes(marker);
+    writeFileSync(directory + "/readback.pcmu", marker, {
+      flag: "wx",
+      mode: 0o600,
+    });
+    if (rejected) verify();
     if (!rejected) {
       // Match the entire peer reply on this leg, in addition to DEV-35's
       // independent UA segmentation, echo, API and post-confirmation checks.
@@ -1502,10 +1517,11 @@ async function runBooking({
         reply.length === 1 && reply[0].prompt === "booked",
         "unexpected_booking_response",
       );
-      const packets = contiguousPlayback(
-        readCall(bytes).packets.filter((p) => p.direction === "callee"),
-        reply[0].audio,
-      );
+      const packets = verify(reply[0].audio);
+      writeFileSync(directory + "/reply.pcmu", reply[0].audio, {
+        flag: "wx",
+        mode: 0o600,
+      });
       trace.reply.pcmuSha256 = digestBytes(reply[0].audio);
       trace.reply.frames = packets.length;
       const checker = createBookingReturnCheck({

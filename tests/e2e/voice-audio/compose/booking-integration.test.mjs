@@ -4,6 +4,7 @@ import { digestBytes, DETERMINISTIC } from "../evidence/format.mjs";
 import { voice } from "../faults/isolated/provider-peer.mjs";
 import {
   checkSameBooking,
+  checkTurns,
   contiguousPlayback,
   observeDuplexReadback,
   replyComplete,
@@ -31,6 +32,28 @@ test("no summing matching packets around gaps or joining two readbacks", () => {
     packets.with(50, { ...packets[50], payloadType: 101 }),
   ])
     assert.throws(() => contiguousPlayback(edit, audio));
+});
+
+test("the original PCMU turns must each occur once in wire order on the right leg", () => {
+  const turns = [1, 2, 3, 4].map((byte, i) => ({
+    ...packets[i],
+    direction: i % 2 ? "callee" : "caller",
+    payload: Buffer.alloc(160, byte),
+    atUs: i * 20000,
+  }));
+  const bytes = turns.map((p) => p.payload);
+  const check = (input) => checkTurns(input, ...bytes);
+  assert.deepEqual(check(turns), turns.slice(-1));
+  assert.equal(checkTurns(turns.slice(0, 3), ...bytes.slice(0, 3)), undefined);
+  for (const edit of [
+    turns.with(1, { ...turns[1], atUs: 40000 }),
+    turns.with(2, { ...turns[2], direction: "callee" }),
+    turns.with(3, { ...turns[3], payload: turns[2].payload }),
+    [...turns, turns[0]],
+    turns.slice(1),
+    turns.slice(0, 3),
+  ])
+    assert.throws(() => check(edit));
 });
 
 function wire() {
