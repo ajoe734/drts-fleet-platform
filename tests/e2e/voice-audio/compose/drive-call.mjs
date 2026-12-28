@@ -1,3 +1,10 @@
+import {
+  readBookingCapture,
+  readPairedRecording,
+  bookingDisclosure,
+  readRecordingEvidence,
+  completeDtmf,
+} from "./booking-consent.mjs";
 // Real PJSUA2 dialogs through the staged PBX and the image's main().
 // Synthetic external boundaries are identity, geocoding and native sockets.
 import { createServer as createHttpServer } from "node:http";
@@ -9,6 +16,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
 import { readCapture } from "../asterisk/isolated/capture.mjs";
 import { startIdentityServer } from "../asterisk/isolated/google-identity.mjs";
 import { ENTITY_ID } from "../asterisk/isolated/staging.mjs";
@@ -195,11 +203,18 @@ function completedTools({ events, failures }) {
   return names;
 }
 
-function checkBookingCounts(counts, hasJob) {
+// Job creation and the offer commit separately. Assignment and task
+// commit together, so a half offer, even during a lease, is invalid.
+function checkBookingCounts(counts, hasJob, workStatus) {
+  const awaitingOffer =
+    ["pending", "leased"].includes(workStatus) &&
+    counts?.assignments === 0 &&
+    counts?.tasks === 0;
   for (const name of effectNames) {
-    const expected = ["jobs", "assignments", "tasks"].includes(name)
-      ? Number(hasJob)
-      : 1;
+    let expected = 1;
+    if (name === "jobs") expected = Number(hasJob);
+    if (name === "assignments" || name === "tasks")
+      expected = Number(hasJob && !awaitingOffer);
     requireCheck(counts?.[name] === expected, "unexpected_booking");
   }
 }
@@ -223,6 +238,57 @@ async function pollSettlement(signal, limit, read) {
     await delay(Math.min(250, remaining), undefined, { signal });
   } while (performance.now() < deadline);
   return missingRecording;
+}
+
+// Bind the saved evidence to this call's ARI event. Recompute the same
+// identity as StasisCallController.handleDtmf using the original creation
+// string and the normalized end timestamp. The duration is not in that hash.
+function pinRecording(channel, session, { events, proof } = {}) {
+  const { consent, disclosure } = proof ?? {};
+  const starts = events?.filter(
+    (e) => e.type === "StasisStart" && e.channel?.id === channel,
+  );
+  const tones = events?.filter((e) => e.type === "ChannelDtmfReceived");
+  const start = starts?.[0];
+  const tone = tones?.[0];
+  const created = start?.channel.creationtime;
+  const at = Date.parse(tone?.timestamp);
+  const origin = Date.parse(disclosure?.captureStartedAt);
+  requireCheck(
+    starts?.length === 1 &&
+      tones?.length === 1 &&
+      Number.isFinite(Date.parse(created)) &&
+      tone.channel?.id === channel &&
+      tone.asterisk_id === start.asterisk_id &&
+      tone.digit === "1" &&
+      tone.duration_ms === 160 &&
+      Number.isFinite(at) &&
+      consent?.voiceSessionId === session &&
+      consent.channelId === channel &&
+      consent.asteriskId === start.asterisk_id &&
+      consent.digit === tone.digit &&
+      consent.durationMs === tone.duration_ms &&
+      consent.occurredAt === new Date(at).toISOString() &&
+      consent.sourceEventId ===
+        "asterisk-dtmf:" +
+          digestBytes(
+            JSON.stringify([
+              session,
+              channel,
+              created,
+              consent.occurredAt,
+              tone.digit,
+            ]),
+          ) &&
+      disclosure?.consentSourceEventId === consent.sourceEventId &&
+      consent.carrierLegId &&
+      consent.carrierLegId === disclosure.carrierLegId &&
+      origin >= at &&
+      Number.isSafeInteger(disclosure.endMs) &&
+      disclosure.endMs > 0,
+    "unbound_pbx_consent",
+  );
+  return { leg: consent.carrierLegId, origin, through: disclosure.endMs };
 }
 
 // The C04 store reads the current run's database. Keep the original
@@ -285,9 +351,10 @@ export function bookingReadback(run, fixture, store, tools) {
         closure.scope.legId === legId &&
         closure.scope.recordingId ===
           digestBytes(JSON.stringify([armed.session, legId])) &&
-        Number.isFinite(Date.parse(endedAt)) &&
+        pinned.recording.leg === legId &&
         Number.isSafeInteger(endMs) &&
-        endMs > 0 &&
+        endMs >= pinned.recording.through &&
+        Date.parse(endedAt) - pinned.recording.origin === endMs &&
         (!accepted.close || isDeepStrictEqual(accepted.close, close)),
       "unbound_recording",
     );
@@ -306,7 +373,7 @@ export function bookingReadback(run, fixture, store, tools) {
     return { ...state, close };
   }
   return Object.freeze({
-    async beforeAnswer(channel, armed) {
+    async beforeAnswer(channel, armed, evidence) {
       const names = completedTools(tools);
       requireCheck(
         !pinned &&
@@ -322,10 +389,17 @@ export function bookingReadback(run, fixture, store, tools) {
           ),
         "invalid_booking_sequence",
       );
+      const recording = pinRecording(channel, armed.session, evidence);
       const slot = await store.readSlot(run, fixture, channel);
       const presentation = await store.capturePresentation(run, slot, armed);
       await effects(0);
-      pinned = structuredClone({ channel, armed, presentation, names });
+      pinned = structuredClone({
+        channel,
+        armed,
+        presentation,
+        names,
+        recording,
+      });
     },
     async booking(answer) {
       if (!pinned) {
@@ -420,9 +494,13 @@ export function bookingReadback(run, fixture, store, tools) {
       if (snapshot.dispatchWorkStatus === "pending" && !job)
         store.assertAwaitingFirstDispatch(snapshot);
       const counts = await store.effects(run);
-      // The runner can commit just after the snapshot. An early result
-      // still needs a full set of effects and a later offer verification.
-      checkBookingCounts(counts, Boolean(job || counts.jobs));
+      // A runner may start or finish the first offer after this snapshot.
+      // Only dispatch() can award credit for a verified offer.
+      checkBookingCounts(
+        counts,
+        Boolean(job || counts.jobs),
+        snapshot.dispatchWorkStatus,
+      );
       accepted = structuredClone({
         presentation,
         job,
@@ -440,8 +518,25 @@ export function bookingReadback(run, fixture, store, tools) {
       trace.command = digestBytes(accepted.receipt);
       trace.work = digestBytes(accepted.work);
       return pollSettlement(signal, limit, async () => {
-        const { close } = await settlement(trace);
-        if (close) return { status: "passed" };
+        const { close, report, evidenceRef } = await settlement(trace);
+        // Closure records the cutoff. Finalization and the order binding
+        // commit later. Keep the existing deadline while waiting for both.
+        if (
+          !close ||
+          report.recording !== "completed" ||
+          report.recording_error != null ||
+          report.order_bound !== true ||
+          typeof evidenceRef !== "string" ||
+          !evidenceRef.trim()
+        )
+          return;
+        requireCheck(
+          !accepted.recordingRef || accepted.recordingRef === evidenceRef,
+          "lost_recording",
+        );
+        accepted.recordingRef = evidenceRef;
+        trace.recordingRefSha256 = digestBytes(evidenceRef);
+        return { status: "passed" };
       });
     },
     async dispatch(signal, limit = 38_000, trace = {}) {
@@ -452,6 +547,16 @@ export function bookingReadback(run, fixture, store, tools) {
       const { order, presentation, receipt, work } = accepted;
       return pollSettlement(signal, limit, async () => {
         const { close, report, evidenceRef } = await settlement(trace);
+        if (accepted.recordingRef !== undefined) {
+          requireCheck(
+            evidenceRef === accepted.recordingRef &&
+              report.recording === "completed" &&
+              report.recording_error == null &&
+              report.order_bound === true,
+            "lost_recording",
+          );
+          trace.recordingRefSha256 = digestBytes(evidenceRef);
+        }
         const s = await reread();
         requireCheck(
           s.order_id === order &&
@@ -476,7 +581,14 @@ export function bookingReadback(run, fixture, store, tools) {
           "dispatch_mismatch",
         );
         trace.effects = await store.effects(run);
-        checkBookingCounts(trace.effects, Boolean(trace.effects.jobs));
+        // Pin even a job first observed under lease. A later poll must
+        // reconcile the same job, receipt and work, including the offer.
+        if (s.job_id) accepted.job ??= s.job_id;
+        checkBookingCounts(
+          trace.effects,
+          Boolean(accepted.job || trace.effects.jobs),
+          rows[0].status,
+        );
         // A commit may land between reads. Re-read until the work, slot and
         // settlement agree, then use the transactional offer verifier.
         if (
@@ -485,16 +597,21 @@ export function bookingReadback(run, fixture, store, tools) {
           Boolean(s.job_id) !== Boolean(trace.effects.jobs)
         )
           return;
-        if (s.job_id) accepted.job ??= s.job_id;
         if (
           !close ||
-          !evidenceRef ||
+          typeof evidenceRef !== "string" ||
+          !evidenceRef.trim() ||
           report.recording !== "completed" ||
-          !report.order_bound ||
+          report.recording_error != null ||
+          report.order_bound !== true ||
+          report.dispatch_error != null ||
           report.dispatch !== "completed" ||
           !s.job_id
         )
           return;
+        // A late finalization cannot retroactively pass a blocked step 2.
+        // Still check the original command, work and all effects above.
+        if (!accepted.recordingRef) return missingRecording;
         const offer = await store.offered(run, fixture, s, presentation, close);
         requireCheck(
           offer.order_sha256 === digestBytes(order) &&
@@ -689,7 +806,7 @@ export async function openCall({
         requireCheck(!booking && closing, "unexpected_dialog");
         booking = await runBooking({
           run,
-          fixture: api.fixture,
+          fixture: api.bookingFixture,
           modules,
           current,
           system,
@@ -834,7 +951,7 @@ export async function openCall({
   }
 }
 
-// A deterministic SIP result can cover the first step only.
+// The first three steps use the same stack and a recorded synthetic booking.
 export async function driveCall({
   step,
   resources,
@@ -922,12 +1039,26 @@ async function runBooking({
     clock,
     onFrame: (frame) => frames.push(frame),
   });
+  const [notice, disclosure] = Array.from(
+    current.notices,
+    ([sha256, audio]) => ({ sha256, audio }),
+  );
+  const requireApi = createRequire(
+    new URL("../../../../apps/api/package.json", import.meta.url),
+  );
+  const { voicePbxRecordedDisclosureSchema: schema } =
+    requireApi("@drts/contracts");
+  let observedNotice,
+    disclosed,
+    disclosureFailed = false,
+    removeObserver;
   let peer,
     capture,
     started = false,
     hangup = false;
   try {
     peer = await listenBooking({
+      hasDisclosure: () => Boolean(disclosed && !disclosureFailed),
       key: current.workerEnv.VOICE_MEDIA_INTERNAL_KEY,
       clips,
       script,
@@ -952,6 +1083,7 @@ async function runBooking({
           requireCheck(
             !state.failed &&
               !current.gap &&
+              !disclosureFailed &&
               !frames.some((f) => f.type === "malformed"),
             "booking_interrupted",
           );
@@ -970,10 +1102,14 @@ async function runBooking({
       state.failed = true;
     });
     await wait(() => listening, "capture_timeout", 2000);
-    ua.dial(callId);
+    ua.dial(callId, { pairedClock: true });
     started = true;
     await wait(
-      () => state.ready && frames.some((f) => f.type === "answered"),
+      () =>
+        frames.some((f) => f.type === "answered") &&
+        current.events
+          .slice(offset)
+          .filter((e) => e.type === "ChannelEnteredBridge").length >= 2,
       "booking_setup",
     );
     const links = checkBridge(current.events.slice(offset), callId);
@@ -982,8 +1118,41 @@ async function runBooking({
       modules.readSlot(run, fixture, links.caller, presented);
     const play = (clip) =>
       ua.play({ transcoded_sha256: clip.sha256, overlays: [] });
-    const heard = () => frames.filter((f) => f.type === "speech_ended");
-    await wait(() => callerRtp(pcap).packets.length >= 3, "booking_no_rtp");
+    const observe = () => readRecordingEvidence(run, fixture, links.caller);
+    removeObserver = current.observer.onDisclosure(async (exchange) => {
+      try {
+        const proof = await observe();
+        const pinned = proof.disclosure;
+        const received = bookingDisclosure(exchange, pinned, schema);
+        requireCheck(
+          !disclosed &&
+            received?.applied === true &&
+            received.deduped === false &&
+            pinned?.audioSha256 === disclosure.sha256 &&
+            isDeepStrictEqual(proof.notice, observedNotice) &&
+            proof.notice?.audioSha256 === notice.sha256 &&
+            proof.consent?.digit === "1" &&
+            proof.consent?.channelId === links.caller,
+          "booking_disclosure",
+        );
+        disclosed = proof;
+      } catch (error) {
+        disclosureFailed = true;
+        throw error;
+      }
+    });
+    await wait(() => {
+      const { port, packets } = callerRtp(pcap);
+      if (packets.length < 3) return false;
+      return (
+        readUdpDatagrams(wholeRecords(readFileSync(pcap))).filter(
+          (d) =>
+            d.from === port &&
+            d.to === 16000 &&
+            decodeRtpPacket(d.payload)?.payloadType === 0,
+        ).length >= 3
+      );
+    }, "booking_no_rtp");
     requireCheck(
       isDeepStrictEqual(
         packetProfile(
@@ -994,6 +1163,29 @@ async function runBooking({
       ),
       "booking_codec",
     );
+    const consent = await completeDtmf({
+      ua,
+      callId,
+      frames,
+      wait,
+      events: current.events,
+      channelId: links.caller,
+      notice: {
+        ...notice,
+        read: async () => {
+          observedNotice = (await observe()).notice;
+          return observedNotice;
+        },
+      },
+      disclosure,
+      signal,
+    });
+    trace.consent = consent;
+    await wait(() => disclosed && state.ready, "business_session", 10000);
+    const heard = () =>
+      frames.filter(
+        (f) => f.type === "speech_ended" && !consent.speechIds.includes(f.id),
+      );
     play(clips[0]);
     const slot = await wait(
       async () => {
@@ -1017,6 +1209,11 @@ async function runBooking({
     const receivedFrames = heardUpToNow(pcap, playback).length;
     requireCheck(receivedFrames >= 0.8 * playback.frames, "unheard_readback");
     trace.receivedFrames = receivedFrames;
+    requireCheck(
+      slot.voice_session_id === disclosed.notice.voiceSessionId &&
+        slot.call_id === disclosed.notice.callId,
+      "recording_session",
+    );
     trace.session = digestBytes(slot.voice_session_id);
     const exchanges = current.observer.exchanges;
     const [ack, ...others] = exchanges.filter(
@@ -1035,7 +1232,10 @@ async function runBooking({
       sequence: ack.data.playback_sequence ?? ack.data.playbackSequence,
       generation: ack.data.playback_generation ?? ack.data.playbackGeneration,
     };
-    await readback.beforeAnswer(links.caller, armed);
+    await readback.beforeAnswer(links.caller, armed, {
+      events: current.events.slice(offset),
+      proof: disclosed,
+    });
     trace.before = await modules.effects(run);
     signal.throwIfAborted();
     play(clips[1]);
@@ -1116,9 +1316,14 @@ async function runBooking({
     await finish(capture);
     capture = undefined;
     const bytes = readFileSync(pcap),
-      media = readCapture(bytes);
+      media = readBookingCapture(bytes);
     requireCheck(
-      media.callId === callId &&
+      media.event.digit === consent.digit &&
+        media.event.durationMs === consent.durationMs &&
+        current.events
+          .slice(offset)
+          .filter((e) => e.type === "ChannelDtmfReceived").length === 1 &&
+        media.callId === callId &&
         media.hangupCause === 16 &&
         !readCall(bytes).afterBye,
       "booking_hangup",
@@ -1150,18 +1355,54 @@ async function runBooking({
           : confirmation.status === "passed"),
       "booking_interrupted",
     );
+    const readPair = async (receipt) =>
+      readPairedRecording({
+        modules,
+        objects: current.recordingStore.objects,
+        journal: await new modules.VoiceBookingRepository(
+          run.database,
+        ).readRecordingContinuation(armed.session),
+        brandId: fixture.brandId,
+        disclosure: disclosed.disclosure,
+        audio: disclosure.audio,
+        recordingRefSha256: receipt.recordingRefSha256,
+        closureSha256: receipt.closure,
+      });
+    if (booked.status === "passed") {
+      const ends = current.events
+        .slice(offset)
+        .filter(
+          (e) => e.type === "StasisEnd" && e.channel?.id === links.caller,
+        );
+      trace.paired = await readPair(trace);
+      requireCheck(
+        ends.length === 1 &&
+          ends[0].asterisk_id === disclosed.consent.asteriskId &&
+          Date.parse(ends[0].timestamp) >=
+            Date.parse(disclosed.disclosure.captureStartedAt) +
+              trace.paired.durationMs,
+        "recording_stasis_end",
+      );
+    }
     trace.booking = booked.status;
     trace.effects = await modules.effects(run);
     return {
       booked,
       async verifyDispatch(dispatchSignal) {
-        const dispatchTrace = {};
+        const dispatchTrace = { call: trace.call, session: trace.session };
         try {
           const result = await readback.dispatch(
             dispatchSignal,
-            undefined,
+            booked.status === "passed" ? undefined : 0,
             dispatchTrace,
           );
+          if (result.status === "passed") {
+            dispatchTrace.paired = await readPair(dispatchTrace);
+            requireCheck(
+              isDeepStrictEqual(dispatchTrace.paired, trace.paired),
+              "lost_recording",
+            );
+          }
           dispatchTrace.result = result;
           return result;
         } finally {
@@ -1194,6 +1435,7 @@ async function runBooking({
         outcome: n.output?.outcome,
       }));
     }
+    removeObserver?.();
     if (started && !hangup) ua.hangup();
     const releases = await Promise.allSettled([
       started ? ua.exited : null,
@@ -1216,6 +1458,7 @@ async function runBooking({
 export async function observeBookingApi({ baseUrl, candidateSha, port }) {
   const { createApiObserverCore, classifyVoiceApiEndpoint } =
     await import("../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs");
+  let checkDisclosure;
   const exchanges = [];
   const admissions = [];
   const requests = [];
@@ -1268,6 +1511,8 @@ export async function observeBookingApi({ baseUrl, candidateSha, port }) {
           data,
         });
       }
+      if (checkDisclosure && path.endsWith("/pbx-recorded-disclosure"))
+        await checkDisclosure({ method: req.method, path, body, reply });
       res.writeHead(reply.statusCode, reply.headers);
       res.end(reply.body);
     } catch {
@@ -1279,6 +1524,16 @@ export async function observeBookingApi({ baseUrl, candidateSha, port }) {
   return {
     port: server.address().port,
     exchanges,
+    onDisclosure(check) {
+      requireCheck(
+        !checkDisclosure && typeof check === "function",
+        "duplicate_disclosure_observer",
+      );
+      checkDisclosure = check;
+      return () => {
+        checkDisclosure = undefined;
+      };
+    },
     // The first dialog owns this observer from admission through teardown.
     // Check the entire window before opening B01, without filtering by ID.
     async readonly() {
