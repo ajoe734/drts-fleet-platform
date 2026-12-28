@@ -891,8 +891,8 @@ test("unpunctuated confirmation tags, example-prefix stops, boarding verbs, and 
     ["請問上車地址", "您要在示例信義區松壽路20號搭車是嗎", "affirm"],
     ["請問目的地", "您要在示例南港軟體園區二期下車是不是", "affirm"],
     ["請問上車地址", "上車地點是不是在松壽路20號", "affirm"],
-    // Open next-field ask positive
-    ["", "上車松壽路20號下車地點是哪裡", "route"],
+    // Open next-field ask after stated pickup asks only dropoff
+    ["", "上車松壽路20號下車地點是哪裡", "dropoff"],
   ]) {
     const s = await open(t, false);
     if (firstQuestion) {
@@ -1040,6 +1040,113 @@ test("current-location nouns, arrival-to-destination timing, and directional boa
     ["", "請問您要去哪裡搭車到哪裡", "route"],
     ["", "請問您要搭車去松壽路二十號對嗎", "correct"],
     ["", "請問您要到南港軟體園區二期搭車對嗎", "correct"],
+  ]) {
+    const s = await open(t, false);
+    if (firstQuestion) {
+      s.heard = firstQuestion;
+      const prev = await s.reply();
+      assert.equal(prev.status, "would_play", firstQuestion);
+      s.receive(false, wav, prev.transcoded_sha256);
+    }
+    s.heard = followUp;
+    const row = await s.reply();
+    const media = auxRow(expected).media;
+    assert.deepEqual(
+      [row.branch, row.status, row.transcoded_sha256],
+      [expected, media ? "would_play" : "blocked", media?.transcoded_sha256],
+      firstQuestion + "|" + followUp,
+    );
+    if (!media) assert.equal(row.reason, "missing_branch_audio", followUp);
+    assert.notEqual(row.transcoded_sha256, confirm.sha256, followUp);
+    assert.notEqual(row.transcoded_sha256, request.sha256, followUp);
+  }
+});
+
+test("pickup wait cues, clause-level arrival vs departure timing, and mentioned vs asked stop slots select only the asked field", async (t) => {
+  for (const [firstQuestion, followUp, expected] of [
+    // Exact 52-case Codex §0.7 probe on 32bddf4903
+    ["", "請問要到什麼地方接您", "pickup"],
+    ["", "請問您要去什麼地方搭車", "pickup"],
+    ["", "请问您要到什么地方上车", "pickup"],
+    ["", "請問您要搭車去什麼地方", "dropoff"],
+    ["", "請問您想坐車到什麼地方", "dropoff"],
+    ["", "請問司機要到哪裡接您", "pickup"],
+    ["", "請問您要從什麼地方搭車到什麼地方", "route"],
+    ["", "請問您要從哪裡去南港軟體園區二期", "pickup"],
+    ["請問目的地", "好的，要去南港軟體園區二期，請問您要在哪裡上車", "pickup"],
+    ["請問上車地址", "好的，從松壽路二十號出發，請問您要去哪裡", "dropoff"],
+    ["", "請問從松壽路二十號上車要到哪裡下車", "dropoff"],
+    ["", "您從松壽路二十號出發，到南港大概幾點", "pardon"],
+    ["", "請問您搭車到南港會是幾點", "pardon"],
+    ["", "請問您搭車到南港是幾點", "pardon"],
+    ["", "請問您要搭車到南港，幾點要到", "pardon"],
+    ["", "請問您要搭車到南港，幾點出發", "timing"],
+    ["", "請問您幾點出發到南港", "timing"],
+    ["", "請問您幾點搭車到南港", "timing"],
+    ["", "您要現在出發到南港對嗎", "timing"],
+    ["", "請問您現在要在哪裡上車", "pickup"],
+    ["", "請問您現在要從哪裡出發", "pickup"],
+    ["", "請問您現在要搭車去哪裡", "dropoff"],
+    ["", "請問您要從哪裡上車，到哪裡下車", "route"],
+    ["", "請問您現在要去哪裡上車", "pickup"],
+    ["", "請問您在哪個地方上車", "pickup"],
+    ["", "請問您要在哪個地點搭車", "pickup"],
+    ["", "請問要到哪裡讓司機接您", "pickup"],
+    ["", "請問您在哪個地點等車", "pickup"],
+    ["", "請問您要從哪裡搭車去什麼地方", "route"],
+    ["", "您好，請問您今天想從哪裡出發？", "pickup"],
+    ["", "請問您現在需要叫車嗎", "timing"],
+    ["", "請問您是要現在叫車還是預約", "timing"],
+    ["", "請問司機要到哪裡等您上車", "pickup"],
+    ["", "请问司机要到哪里等您上车", "pickup"],
+    ["", "請問司機要到哪裡接您上車", "pickup"],
+    ["", "請問要到哪裡等您搭車", "pickup"],
+    ["", "請問您要到哪裡下車", "dropoff"],
+    ["", "請問您要搭車到哪裡", "dropoff"],
+    ["", "請問您要到哪裡搭車", "pickup"],
+    ["", "請問您搭車到南港預計會是幾點", "pardon"],
+    ["", "请问您搭车到南港预计会是几点", "pardon"],
+    ["", "請問您到南港預計會是幾點", "pardon"],
+    ["", "請問您預計幾點搭車到南港", "timing"],
+    ["", "請問您預計幾點需要到南港", "pardon"],
+    ["", "請問您搭車到南港，預計幾點出發", "timing"],
+    ["", "請問您要搭車去哪裡", "dropoff"],
+    ["", "請問您是現在要搭車還是預約", "timing"],
+    ["", "請問您要從松壽路二十號去南港軟體園區二期對嗎", "route"],
+    ["", "請問您要從南港軟體園區二期去松壽路二十號對嗎", "correct"],
+    ["請問上車地址", "您目前的位置是松壽路二十號對嗎", "pardon"],
+    ["請問上車地址", "您要在松壽路二十號上車對嗎", "affirm"],
+    ["請問幾點出發", "您不想現在出發對嗎", "correct"],
+    // Adjacent pickup wait/driver phrasing with 什麼地方 / 哪裡 & swap guards
+    ["", "請問司機要到什麼地方等您上車", "pickup"],
+    ["", "請問司機要到哪裡等您", "pickup"],
+    ["", "請問要到什麼地方讓司機接您", "pickup"],
+    ["", "請問司機要到南港軟體園區二期等您上車對嗎", "correct"],
+    ["", "請問要到南港軟體園區二期讓司機接您對嗎", "correct"],
+    // Adjacent clause-level arrival vs departure timing
+    ["", "您從松壽路二十號出發到南港大概幾點", "pardon"],
+    ["", "請問您到南港軟體園區二期，幾點出發", "timing"],
+    ["", "請問您搭車到南港預計幾點出發", "timing"],
+    ["", "請問您要搭車到南港，預計幾點到", "pardon"],
+    ["", "請問您幾點出發，幾點到南港", "pardon"],
+    // Adjacent mentioned vs asked single-slot & immediate-timing WH guard
+    [
+      "請問目的地",
+      "好的，您的目的地是南港軟體園區二期，請問您的上車地址",
+      "pickup",
+    ],
+    [
+      "請問上車地址",
+      "好的，您的上車地址是松壽路二十號，請問您的目的地",
+      "dropoff",
+    ],
+    ["", "請問您從哪裡搭車去南港軟體園區二期", "pickup"],
+    ["", "請問您現在要坐車到哪裡", "dropoff"],
+    ["", "請問您現在要搭車去什麼地方", "dropoff"],
+    ["", "好的，您現在要搭車，請問要去哪裡", "dropoff"],
+    ["", "請問您現在要出發嗎，要去哪裡", "pardon"],
+    ["", "請問您從松壽路二十號去南港軟體園區二期，請問幾位乘客", "party"],
+    ["", "請問一位乘客在松壽路二十號上車對嗎", "pardon"],
   ]) {
     const s = await open(t, false);
     if (firstQuestion) {
