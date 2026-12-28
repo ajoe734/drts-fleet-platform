@@ -860,7 +860,10 @@ export class StasisCallController extends EventEmitter {
   }
   async handleEvent(event: ControllerAriEvent): Promise<void> {
     if (this.stopped) return;
-    if ("channel" in event) this.noteChannelNews(event.channel, event);
+    if ("channel" in event) {
+      this.noteChannelNews(event.channel, event);
+      this.recheckLiveCaller(event);
+    }
     if (this.agentLegs.observe(event)) return;
     switch (event.type) {
       case "StasisStart":
@@ -1299,13 +1302,8 @@ export class StasisCallController extends EventEmitter {
       }
       this.sessionIdToCall.set(admission.sessionId, channelId);
 
-      if (call.pairedRecordingBridge) {
-        // chan_websocket starts a relative timer at allocation. The paired
-        // mixer reads on UTC 20 ms boundaries. Start the request early in
-        // that period to leave room for the first frame to reach the mixer.
-        const ready = await this.waitForPairedMediaStartWindow(call);
-        if (
-          !ready ||
+      const canAskForMedia = () =>
+        !(
           this.stopped ||
           this.calls.get(channelId) !== call ||
           call.phase !== "bridging" ||
@@ -1314,9 +1312,18 @@ export class StasisCallController extends EventEmitter {
           this.sessionIdToCall.get(admission.sessionId) !== channelId ||
           call.bridgeLegDestroyed ||
           call.externalMediaChannelId !== undefined
-        ) {
-          return;
-        }
+        );
+      if (call.pairedRecordingBridge) {
+        // chan_websocket starts a relative timer at allocation. The paired
+        // mixer reads on UTC 20 ms boundaries. Start the request early in
+        // that period to leave room for the first frame to reach the mixer.
+        const ready = await this.waitForPairedMediaStartWindow(call);
+        if (!ready || !canAskForMedia()) return;
+      }
+      // Or since then.
+      if (call.caller.claimed) {
+        await this.requireCaller(call, hasEnded);
+        if (!canAskForMedia()) return;
       }
 
       call.phase = "awaiting_media";
@@ -1851,7 +1858,10 @@ export class StasisCallController extends EventEmitter {
       !call.sessionSuperseded &&
       !call.mediaSetupFailed &&
       (await this.tryAddToBridge(call.bridgeId!, emChannelId)) &&
-      // PBX may have named another channel while it was adding this one.
+      // PBX may have named a later caller since it was asked for this leg, or
+      // another channel while it was adding this one.
+      (!call.caller.claimed ||
+        (await this.lookUp(call.caller)) === "present") &&
       (!leg.claimed || (await this.isExternalMediaCurrent(leg, call)));
     const stillInCalls = this.calls.get(inboundChannelId) === call;
     const supersededOrStopped =
@@ -4426,12 +4436,7 @@ export class StasisCallController extends EventEmitter {
       }
     }
     if (node !== undefined && typeof node !== "string") return;
-    const news: ChannelNews = {
-      channelId: channel.id,
-      channel: this.channelIdentity(channel),
-      timestamp,
-      asteriskId: node?.toLowerCase(),
-    };
+    const news = this.channelNews(channel, timestamp, node);
     for (const { requests } of this.openExternalMedia.values()) {
       for (const { lost, named } of requests) {
         if (lost) continue;
@@ -4476,19 +4481,72 @@ export class StasisCallController extends EventEmitter {
     }
   }
 
-  /** Another channel had the id of this leg. Unless it is known to be an older
-   * one, PBX gave it the id after the leg ended. */
-  private noteMediaLegNews(leg: HeldChannel, news: ChannelNews): void {
-    const createdAt = earliestEnd(leg);
-    if (
-      news.channelId === leg.channelId &&
-      isSameNode(news, leg) &&
-      !isSameChannel(leg.channel, news.channel) &&
+  private channelNews(
+    channel: AriChannel,
+    timestamp?: string,
+    node?: string,
+  ): ChannelNews {
+    return {
+      channelId: channel.id,
+      channel: this.channelIdentity(channel),
+      timestamp,
+      asteriskId: node?.toLowerCase(),
+    };
+  }
+
+  /** Another channel had the id of this one. Unless it is known to be an older
+   * one, PBX gave it the id after this one ended. */
+  private isAboutLaterHolder(news: ChannelNews, held: HeldChannel): boolean {
+    const createdAt = earliestEnd(held);
+    return (
+      news.channelId === held.channelId &&
+      isSameNode(news, held) &&
+      !isSameChannel(held.channel, news.channel) &&
       !isEarlier(news.channel.creationtime, createdAt) &&
       !isEarlier(news.timestamp, createdAt)
+    );
+  }
+
+  private noteMediaLegNews(leg: HeldChannel, news: ChannelNews): void {
+    if (this.isAboutLaterHolder(news, leg)) leg.claimed = true;
+  }
+
+  /** PBX named another channel under the id of a call. No other event has to
+   * follow, so ask at once whether the call still has its caller. Until the
+   * caller is bridged, the setup asks. */
+  private recheckLiveCaller(
+    event: Exclude<
+      ControllerAriEvent,
+      AriRecordingFinishedEvent | AriRecordingFailedEvent
+    >,
+  ): void {
+    const call = this.calls.get(event.channel.id);
+    const { timestamp, asterisk_id: node } = event as {
+      timestamp?: string;
+      asterisk_id?: unknown;
+    };
+    if (
+      !call ||
+      !this.ariClient.getChannel ||
+      call.phase === "admitting" ||
+      call.phase === "bridging" ||
+      call.bridgeLegDestroyed ||
+      (node !== undefined && typeof node !== "string") ||
+      !this.isAboutLaterHolder(
+        this.channelNews(event.channel, timestamp, node),
+        call.caller,
+      ) ||
+      // Read back when the later caller is admitted.
+      (event.type === "StasisStart" &&
+        this.isCarrierTrunkChannelName(event.channel.name) &&
+        this.canClaimIdOfLiveCaller(call, event))
     ) {
-      leg.claimed = true;
+      return;
     }
+    void this.lookUp(call.caller).then((state) => {
+      // Unreadable: keep the call. Overtaken: that news is read back, too.
+      if (state === "gone") void this.endLostCall(call);
+    });
   }
 
   private isContradictoryToPendingExternalMediaStart(
