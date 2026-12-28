@@ -515,7 +515,6 @@ export function bookingReadback(run, fixture, store, tools) {
         await effects(0);
         return { status: "blocked", reason: "booking_rejected" };
       }
-      accepted.awaitedRecording = true;
       trace.command = digestBytes(accepted.receipt);
       trace.work = digestBytes(accepted.work);
       return pollSettlement(signal, limit, async () => {
@@ -531,6 +530,10 @@ export function bookingReadback(run, fixture, store, tools) {
           !evidenceRef.trim()
         )
           return;
+        requireCheck(
+          !accepted.recordingRef || accepted.recordingRef === evidenceRef,
+          "lost_recording",
+        );
         accepted.recordingRef = evidenceRef;
         trace.recordingRefSha256 = digestBytes(evidenceRef);
         return { status: "passed" };
@@ -608,8 +611,7 @@ export function bookingReadback(run, fixture, store, tools) {
           return;
         // A late finalization cannot retroactively pass a blocked step 2.
         // Still check the original command, work and all effects above.
-        if (accepted.awaitedRecording && !accepted.recordingRef)
-          return missingRecording;
+        if (!accepted.recordingRef) return missingRecording;
         const offer = await store.offered(run, fixture, s, presentation, close);
         requireCheck(
           offer.order_sha256 === digestBytes(order) &&

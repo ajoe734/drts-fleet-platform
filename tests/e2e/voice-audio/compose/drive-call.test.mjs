@@ -475,6 +475,10 @@ test("C04 follows the same receipt from pending through recorder closure and a l
     }
     return b.settlement;
   };
+  assert.equal(
+    (await b.readback.afterHangup(undefined, {}, 1500)).status,
+    "passed",
+  );
   assert.deepEqual(await b.readback.dispatch(undefined, 1500), {
     status: "passed",
   });
@@ -504,6 +508,10 @@ test("C04 checks the ended carrier, journal, confirmed order, receipt and work e
     await b.present();
     b.confirm();
     await b.readback.booking(b.answer);
+    assert.equal(
+      (await b.readback.afterHangup(undefined, {}, 1500)).status,
+      "passed",
+    );
     corrupt(b);
     await assert.rejects(
       b.readback.dispatch(undefined, 0),
@@ -583,6 +591,10 @@ test("C04 accepts a job that first appears between BYE and the first dispatch re
   b.confirm();
   b.dispatchJob(false);
   await b.readback.booking(b.answer);
+  assert.equal(
+    (await b.readback.afterHangup(undefined, {}, 1500)).status,
+    "passed",
+  );
   b.dispatchJob(true);
   assert.deepEqual(await b.readback.dispatch(undefined, 0), {
     status: "passed",
@@ -610,6 +622,10 @@ async function leasedDispatch() {
   b.confirm();
   b.dispatchJob(false);
   await b.readback.booking(b.answer);
+  assert.equal(
+    (await b.readback.afterHangup(undefined, {}, 1500)).status,
+    "passed",
+  );
   // The dispatch job is visible before the offer transaction commits.
   b.slot.job_id = "job";
   b.counts.jobs = 1;
@@ -703,6 +719,10 @@ test("C04 checks job-only booking snapshots without granting offer credit", asyn
       continue;
     }
     assert.equal((await b.readback.booking(b.answer)).status, "passed");
+    assert.equal(
+      (await b.readback.afterHangup(undefined, {}, 1500)).status,
+      "passed",
+    );
     assert.equal((await b.readback.dispatch(undefined, 0)).status, "blocked");
     b.dispatchJob(true);
     assert.equal((await b.readback.dispatch(undefined, 0)).status, "passed");
@@ -884,4 +904,20 @@ test("a late recording after step 2 timed out cannot promote step 3", async () =
   assert.equal((await b.readback.dispatch(undefined, 0)).status, "blocked");
   b.slot.order_id = "unrelated";
   await assert.rejects(b.readback.dispatch(undefined, 0), /dispatch_mismatch/u);
+});
+
+test("step 3 requires the recording receipt already verified by step 2", async () => {
+  const b = await pendingFinalization();
+  assert.equal((await b.readback.dispatch(undefined, 0)).status, "blocked");
+  const receipt = {};
+  assert.equal(
+    (await b.readback.afterHangup(undefined, receipt, 0)).status,
+    "passed",
+  );
+  const result = {};
+  assert.equal(
+    (await b.readback.dispatch(undefined, 0, result)).status,
+    "passed",
+  );
+  assert.equal(result.recordingRefSha256, receipt.recordingRefSha256);
 });
