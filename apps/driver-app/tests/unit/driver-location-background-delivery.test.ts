@@ -676,6 +676,12 @@ describe("driver App in the background", () => {
     expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
     expect(server.stored.map(placeOf)).toEqual(["place 1", "place 2", "place 3"]);
     expect(rowsOnPhone()).toEqual([]);
+
+    // Android can stop the process before it returns to the foreground.
+    vi.resetModules();
+    const restarted = await import("@/lib/api-client");
+    await restarted.initializeDriverIdentity();
+    expect(restarted.getProvisionedSession()).toMatchObject(session(2));
   });
 
   it("keeps the latest rotation through repeated save failures and foreground reads", async () => {
@@ -1251,6 +1257,30 @@ describe("session switch and refresh isolation across drivers", () => {
       },
     };
   }
+
+  it("does not count a pending save of the rejected token as a new refresh", async () => {
+    const { driver } = await startTrip();
+    const entered = createDeferred<void>();
+    const release = createDeferred<void>();
+    phone.onSetItem = async (key, value, commit) => {
+      if (key === "drts.driver.session" && value.includes("access-2")) {
+        entered.resolve();
+        await release.promise;
+      }
+      commit();
+    };
+    server.tokenGeneration = 2;
+    const saving = driver.refreshDriverSessionSingleFlight();
+    await entered.promise;
+    server.tokenGeneration = 3;
+    const request = driver.getDriverClient().get(TASKS_PATH);
+    await settle();
+    release.resolve();
+    await saving;
+    await expect(request).resolves.toEqual({ items: [] });
+    expect([...server.consumedRefreshTokens]).toEqual(["refresh-1", "refresh-2"]);
+    expect(driver.getProvisionedSession()).toMatchObject(session(3));
+  });
 
   it.each(["running", "restarted"])(
     "recovers a future driver switch after clock correction (%s)",

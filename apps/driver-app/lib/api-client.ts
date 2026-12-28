@@ -1035,14 +1035,21 @@ async function saveRotatedSession(
   scope: DriverSessionScope,
 ): Promise<void> {
   const serialized = JSON.stringify(session);
-  sessionStorageWritesInFlight += 1;
-  try {
-    const saved = await driverStorage.setItemAsync(DRIVER_SESSION_KEY, serialized).then(
+  const isCurrent = () =>
+    matchesSessionScope(scope) && provisionedSession === session;
+  const write = () =>
+    driverStorage.setItemAsync(DRIVER_SESSION_KEY, serialized).then(
       () => true,
       () => false,
     );
+  sessionStorageWritesInFlight += 1;
+  try {
+    // Retry a transient failure once before the OS can stop this process.
+    // If the store stays locked, foreground hydration will try again.
+    let saved = await write();
+    if (!saved && isCurrent()) saved = await write();
     // A foreground retry can finish after another rotation of this binding.
-    if (!matchesSessionScope(scope) || provisionedSession !== session) {
+    if (!isCurrent()) {
       await reconcileStaleSessionStorage(serialized);
       return;
     }
@@ -1578,7 +1585,7 @@ function createDriverClientProxy(): ApiClient {
         let refreshed = false;
         for (;;) {
           const requestClient = client;
-          const token = provisionedSession?.accessToken;
+          const requestSession = provisionedSession;
           const method = (requestClient as any)[prop];
           try {
             return await method.apply(requestClient, args);
@@ -1595,15 +1602,22 @@ function createDriverClientProxy(): ApiClient {
 
             // A delayed 401 can predate another request's rotation. Try that
             // token once without spending this request's single refresh.
-            const rotated = token !== provisionedSession.accessToken;
+            const rotated =
+              requestSession?.accessToken !== provisionedSession.accessToken;
             const refreshing =
-              activeRefresh && isSameSessionScope(activeRefresh.scope, requestScope);
+              activeRefresh &&
+              isSameSessionScope(activeRefresh.scope, requestScope);
             if (rotated && !triedNewerToken && !refreshing) {
               triedNewerToken = true;
               continue;
             }
             if (!refreshed) {
-              await refreshDriverSessionForScope(requestScope);
+              const result = await refreshDriverSessionForScope(requestScope);
+              // A request using the just-issued token can join the tail of
+              // its own storage write. That wait supplied no replacement.
+              if (result === requestSession && result === provisionedSession) {
+                await refreshDriverSessionForScope(requestScope);
+              }
               if (!matchesSessionScope(requestScope) || !client) {
                 throw error;
               }
