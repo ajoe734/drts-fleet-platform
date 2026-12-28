@@ -11639,6 +11639,22 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                 with self.assertRaises(github_bus.GitHubBusOffline):
                     classify(obs, {**replies, source: github_bus.GitHubBusOffline("offline")})
 
+    def test_dev_pr_number_cannot_override_conflicting_head_or_base(self) -> None:
+        obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        obs.update(state="MERGED", mergedAt="2026-12-26T17:45:00Z", mergeCommit={"oid": self.SHA2},
+                   workflowRuns=runs)
+        link = {"number": self.PR, "head": {"sha": self.SHA1, "ref": self.BRANCH}, "base": {"ref": "dev"}}
+        for run in runs:
+            run["pull_requests"] = [link]
+        self.assertEqual(github_bus.candidate_ci_status(obs, merged_pr_repo=self.REPO)[0], "success")
+        for side, field, value in (("head", "sha", self.SHA2), ("head", "ref", "other"), ("base", "ref", "main")):
+            with self.subTest(side=side, field=field):
+                bad = copy.deepcopy(link)
+                bad[side][field] = value
+                runs[0]["pull_requests"] = [bad]
+                # An explicit conflict may not fall back to the gate logs.
+                self.assertEqual(github_bus.candidate_ci_status(obs, merged_pr_repo=self.REPO)[0], "running")
+
     def test_merged_pr_does_not_combine_partial_workflows_or_trust_previous_green(self) -> None:
         obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
         obs.update(state="MERGED", mergedAt="2026-12-26T17:45:00Z", mergeCommit={"oid": self.SHA2})

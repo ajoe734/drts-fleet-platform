@@ -3257,6 +3257,24 @@ def _merged_run_pr_checks(
     return set(verified) if _gate_confirms_pr(log.stdout, expected) else set()
 
 
+def _matches_dev_pr_link(links: list[Any], observation: dict[str, Any]) -> bool:
+    """GitHub can return just the PR number. Any supplied refs must agree too."""
+    matching = [
+        pr for pr in links if isinstance(pr, dict) and type(pr.get("number")) is int
+        and pr["number"] == observation["number"]
+    ]
+    if len(matching) != 1:
+        return False
+    head = matching[0].get("head", {})
+    base = matching[0].get("base", {})
+    return (
+        isinstance(head, dict) and isinstance(base, dict)
+        and ("sha" not in head or head["sha"] == observation.get("headRefOid"))
+        and ("ref" not in head or head["ref"] == observation.get("headRefName"))
+        and ("ref" not in base or base["ref"] == "dev")
+    )
+
+
 def _missing_mandatory_dev_checks(
     observation: dict[str, Any],
     resolved_checks: list[dict[str, Any]],
@@ -3281,10 +3299,7 @@ def _missing_mandatory_dev_checks(
             if run.get("event") == "pull_request" and run.get("head_sha") == head_sha
             and run.get("head_branch") == target_branch and _matches_workflow_spec(run, wf, path)
             and isinstance(run.get("pull_requests"), list)
-            and ((merged and not run["pull_requests"]) or any(
-                isinstance(pr, dict) and type(pr.get("number")) is int and pr["number"] == pr_number
-                for pr in run["pull_requests"]
-            ))
+            and ((merged and not run["pull_requests"]) or _matches_dev_pr_link(run["pull_requests"], observation))
         ]
         if len(sources) != 1:
             continue
@@ -4570,11 +4585,15 @@ def reconcile_candidate_lifecycle(
         excluded_run_ids = _excluded_pre_trigger_run_ids(bus_state, task, observation)
         waiting_on: list[dict[str, Any]] = []
         failed_attempts: set[str] = set()
+        verify_merged_pr = (
+            observation.get("state") == "MERGED" and candidate_approved_for_full_ci(task)
+            and task.get("pr_url") == observation.get("url") and task_branch == observation.get("headRefName")
+        )
         ci_status, ci_run_url = candidate_ci_status(
             observation, preferred_url=str(task.get("ci_run_url") or ""), waiting_on=waiting_on,
             failed_attempts=failed_attempts,
             require_dev_checks=_requires_dev_mandatory_checks(config, observation),
-            merged_pr_repo=repo if candidate_approved_for_full_ci(task) and task.get("pr_url") == observation.get("url") else "",
+            merged_pr_repo=repo if verify_merged_pr else "",
             excluded_run_ids=excluded_run_ids)
         if observation.get("workflowRunLookupFailed"):
             # Isolate it exactly like any other single-candidate read
