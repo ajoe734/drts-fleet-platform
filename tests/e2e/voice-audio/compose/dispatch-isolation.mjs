@@ -141,8 +141,7 @@ export async function openBookingDatabase({
   }
 }
 
-// The scalar query recovers private identifiers for an exact, already-ended
-// carrier. It is not the row count check. Compare the hashes from the UA,
+// Recover private identifiers for the ended carrier. Compare hashes from the UA,
 // the ARI bridge, the observed session and the original dispatch receipt
 // before submitting identifiers to the full-table verifier.
 export async function readIsolatedCall({
@@ -226,6 +225,8 @@ export async function readIsolatedCall({
   }
   const call = {
     callBinding,
+    crmClosed: row.closed,
+    orderLinks: row.links,
     voiceSessionId: row.session,
     callId: row.call,
     providerCallId: row.provider,
@@ -344,10 +345,12 @@ export async function withBookingPair(
   const { effects } = product.loadCallModules();
   const prepare = async (run) => ({
     run,
-    fixture: await seedVoiceAudioRun(run, policy(), {
-      providerAccountId: "spike-endpoint",
-      isolatedDnis: bookingLine(candidateSha),
-    }),
+    fixture: Object.freeze(
+      await seedVoiceAudioRun(run, policy(), {
+        providerAccountId: "spike-endpoint",
+        isolatedDnis: bookingLine(candidateSha),
+      }),
+    ),
     callBinding: randomUUID() + "@compose",
   });
   return withPairDatabases(
@@ -481,8 +484,8 @@ export async function withBookingPair(
             runSha256: booking.run,
             namespace: booking.namespace,
             bookingSha256: dispatch.bookingSha256,
-            crmClosed: true,
-            orderLinks: Number(expectedOutcome === "consent"),
+            crmClosed: call.crmClosed,
+            orderLinks: call.orderLinks,
           };
         }
         for (const field of [

@@ -1,8 +1,3 @@
-import {
-  bookingLine,
-  readBookingInput,
-  openBookingDatabase,
-} from "./dispatch-isolation.mjs";
 // VOICE-E2E-COMPOSE-001-DEV-27 under VOICE-E2E-COMPOSE-001. What the `api_db`,
 // `asterisk` and `worker` stage factories need to run in Docker on one loopback
 // interface: how each process is started and stopped, and the readers that say
@@ -12,6 +7,11 @@ import {
 // The deadlines, the order and the verdicts stay with the three stage modules.
 // The settings, limits and sources are in README.md, "Isolated wiring".
 
+import {
+  bookingLine,
+  readBookingInput,
+  openBookingDatabase,
+} from "./dispatch-isolation.mjs";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { EventEmitter, once } from "node:events";
@@ -593,7 +593,6 @@ function stageNotices(current) {
     });
   }
 }
-/** Seeds the run's own database and starts the API on it. */
 // A second instance of the same immutable API image owns the separate
 // booking database. The caller uses the same Asterisk, Worker and provider.
 const BOOKING_API_PORT = 18083;
@@ -612,6 +611,7 @@ async function stopApis(system, current, failed = false) {
   }
 }
 
+/** Seeds the run's own database and starts the API on it. */
 async function startApi(
   system,
   current,
