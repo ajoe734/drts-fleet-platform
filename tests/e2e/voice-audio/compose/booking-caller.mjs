@@ -1453,6 +1453,191 @@ function isExactAffirmativeProposition(norm, field) {
   return matchesAffirmCore(core, field);
 }
 
+const B01_PICKUP_VALUE =
+  "(?:示例市?)?(?:(?:信義區)?松壽路(?:(?:20|二十)號)?|信義區)";
+const B01_DROPOFF_VALUE =
+  "(?:示例市?)?(?:(?:南港區)?(?:(?:示例)?南港軟[體件]園區(?:(?:2|二)期)?|園區街(?:(?:3|三)號)?)|南港區|南港)";
+const POLAR_LEAD =
+  /^(?:您好|你好|好的|好|了解|明白|收到|謝謝|感謝|那|那麼|所以|另外|還有|請問|想請問|再請問|麻煩|請|再|再次|先|這邊|我|跟您|跟你|向您|向你|幫您|幫你|替您|替你|核對|確認|一下)*/u;
+const POLAR_TAIL =
+  /(?:喔|哦|呢|吧|啊|呀)?(?:(?:這樣|這|是|都)?(?:對嗎|正確嗎|沒錯嗎|沒錯吧|對不對|對吧|是嗎|是不是|是否正確)|嗎|呢|吧|對|沒錯|正確)?$/u;
+const POLAR_AGENT_REMARK_TAIL_RE = new RegExp(
+  AGENT_REMARK_BOUNDARY_RE.source +
+    "(?:安排(?:接送|派車|叫車|司機|師傅|車輛|車子)?|派(?:車|遣|司機|師傅)|叫(?:車|司機|師傅)|處理|服務|下單|訂車|建單|接送|過來|過去|前來|前往|來接|去接|接您|接你|載您|載你)?(?:(?:喔|哦|呢|吧|啊|呀)?(?:(?:這樣|這|是|都)?(?:對嗎|正確嗎|沒錯嗎|沒錯吧|對不對|對吧|是嗎|是不是|是否正確)|嗎|呢|吧))?$",
+  "u",
+);
+const POLAR_SUBJ_MODAL =
+  "(?:(?:您|你|司機|師傅|駕駛|車子?|計程車)(?:這邊|這趟|這次|本次)?(?:是不是|是否|是)?(?:確定)?(?:要|想|想要|希望|打算|準備|需要|可以|會)?|(?:是不是|是否|是)?(?:確定)?(?:要|想|想要|希望|打算|準備|需要)?)";
+const POLAR_PICKUP_POST_ACTION =
+  "(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|來|直接)?(?:上車|出發|搭車|乘車|坐車|搭乘|接客|載客|接(?:您|你|乘客)(?:上車|搭車)?|載(?:您|你|乘客)|讓(?:您|你|乘客)(?:上車|搭車|乘車|坐車|搭乘)|等(?:候|待)?(?:您|你|乘客)(?:上車|搭車)?|等(?:候|待)?(?:司機|師傅|車子?|計程車|駕駛)(?:來接(?:您|你|乘客))?)";
+const POLAR_DROPOFF_POST_ACTION =
+  "(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|來|直接)?(?:(?<!上)下車|抵達|到達|讓(?:您|你|乘客)(?<!上)下車|等(?:候|待)?(?:您|你|乘客)(?<!上)下車)";
+const POLAR_PICKUP_SCHEMAS = [
+  new RegExp(
+    "^(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:的)?)?" +
+      PICKUP_ROLE_NOUN +
+      "(?:這邊|這裡)?" +
+      STOP_LINK_PARTICLE +
+      B01_PICKUP_VALUE +
+      "(?:這邊|這裡)?(?:上車|出發|搭車|乘車|坐車|搭乘)?$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      POLAR_SUBJ_MODAL +
+      "(?:上車|出發|接客|載客|搭車|乘車|坐車|搭乘)(?:這邊|這裡)?(?:" +
+      STOP_LINK_PARTICLE +
+      ")?" +
+      B01_PICKUP_VALUE +
+      "(?:這邊|這裡)?$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      POLAR_SUBJ_MODAL +
+      "(?:從|由)" +
+      B01_PICKUP_VALUE +
+      "(?:這邊|這裡)?(?:" +
+      POLAR_PICKUP_POST_ACTION +
+      ")?$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      POLAR_SUBJ_MODAL +
+      "(?:在|到)?" +
+      B01_PICKUP_VALUE +
+      "(?:這邊|這裡)?" +
+      POLAR_PICKUP_POST_ACTION +
+      "$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      B01_PICKUP_VALUE +
+      "(?:是不是|是否為?|就是|是|為)(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:要|想)?(?:的)?)?" +
+      PICKUP_ROLE_NOUN +
+      "$",
+    "u",
+  ),
+];
+const POLAR_DROPOFF_SCHEMAS = [
+  new RegExp(
+    "^(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:的)?)?" +
+      DROPOFF_ROLE_NOUN +
+      "(?:這邊|這裡)?" +
+      STOP_LINK_PARTICLE +
+      B01_DROPOFF_VALUE +
+      "(?:這邊|這裡)?(?:(?<!上)下車|抵達|到達)?$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      POLAR_SUBJ_MODAL +
+      "(?<!上)下車(?:這邊|這裡)?(?:" +
+      STOP_LINK_PARTICLE +
+      ")?" +
+      B01_DROPOFF_VALUE +
+      "(?:這邊|這裡)?$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      POLAR_SUBJ_MODAL +
+      "(?:搭車|乘車|坐車|搭乘)?(?:去|去到|到|前往|開往|開去|送到|送去|載到|載去|抵達|到達)" +
+      B01_DROPOFF_VALUE +
+      "(?:這邊|這裡)?(?:" +
+      POLAR_DROPOFF_POST_ACTION +
+      ")?$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      POLAR_SUBJ_MODAL +
+      "(?:搭車|乘車|坐車|搭乘)?在?" +
+      B01_DROPOFF_VALUE +
+      "(?:這邊|這裡)?" +
+      POLAR_DROPOFF_POST_ACTION +
+      "$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      B01_DROPOFF_VALUE +
+      "(?:是不是|是否為?|就是|是|為)(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:要|想)?(?:的)?)?" +
+      DROPOFF_ROLE_NOUN +
+      "$",
+    "u",
+  ),
+];
+const POLAR_PARTY_SCHEMA =
+  /^(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:的)?(?:乘客(?:人數|數)?|搭車(?:人數|數)?|人數)(?:是不是|是否|總共|一共|共|只有|僅有|就是|是|為|有)*|(?:您|你)(?:這邊|這趟|這次|本次)?(?:是不是|是否|總共|一共|共|只有|僅有|就|是|為|有)*|(?:是不是|是否|總共|一共|共|只有|僅有|就|是|為|有)*)(?:(?:您|你)?(?:1|一)(?:位|名|個?人)(?:乘客)?|單獨(?:1|一)(?:位|名|個?人))(?:乘客)?(?:(?:要|想|想要|打算|準備)?(?:搭車|乘車|搭乘|出發|上車|坐車))?$/u;
+const POLAR_TIMING_SCHEMAS = [
+  new RegExp(
+    "^" +
+      SUBJ_MODAL +
+      "(?:現在|馬上|立即|立刻|即時)(?:是不是|是否)?(?:馬上|立即|立刻|就|要|就要|想|打算|準備|需要|可以|就可以)*(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接送|接您|接你|載您|載你)(?:(?:去|去到|到|往|前往)" +
+      B01_DROPOFF_VALUE +
+      ")?$",
+    "u",
+  ),
+  new RegExp("^" + SUBJ_MODAL + "(?:現在|馬上|立即|立刻|即時)的?$", "u"),
+  /^(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:的)?)?(?:出發|上車|用車|搭車|叫車|派車|接送)?時間(?:是不是|是否|就是|是|為)(?:現在|馬上|立即|立刻|即時)(?:出發|上車|叫車|用車|搭車)?$/u,
+];
+const IMMEDIATE_CHOICE_PROPOSITION_RE = new RegExp(
+  "^" +
+    SUBJ_MODAL +
+    "(?:(?:現在|馬上|立即|立刻|即時)(?:就|要|就要|想|打算|準備|需要)?(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘)?(?:還是|或者|或是|或)(?:預約|預定)(?:叫車|用車|出發|上車|搭車)?|(?:預約|預定)(?:叫車|用車|出發|上車|搭車)?(?:還是|或者|或是|或)(?:現在|馬上|立即|立刻|即時)(?:就|要|就要|想|打算|準備|需要)?(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘)?)$",
+  "u",
+);
+function stripPolarFrame(clause) {
+  const withoutRemark = AGENT_REMARK_START_RE.test(clause)
+    ? clause
+    : clause.replace(POLAR_AGENT_REMARK_TAIL_RE, "");
+  return withoutRemark.replace(POLAR_LEAD, "").replace(POLAR_TAIL, "");
+}
+function matchesPolarCore(core, field) {
+  if (!core) return false;
+  if (field === "pickup")
+    return POLAR_PICKUP_SCHEMAS.some((re) => re.test(core));
+  if (field === "dropoff")
+    return POLAR_DROPOFF_SCHEMAS.some((re) => re.test(core));
+  if (field === "party") return POLAR_PARTY_SCHEMA.test(core);
+  if (field === "timing")
+    return POLAR_TIMING_SCHEMAS.some((re) => re.test(core));
+  if (field === "route") {
+    for (let i = 1; i < core.length; i++) {
+      const left = core.slice(0, i);
+      const right = core.slice(i).replace(/^(?:和|與|跟|再|然後|接著|並)/u, "");
+      if (
+        (matchesPolarCore(left, "pickup") &&
+          matchesPolarCore(right, "dropoff")) ||
+        (matchesPolarCore(left, "dropoff") && matchesPolarCore(right, "pickup"))
+      )
+        return true;
+    }
+    return false;
+  }
+  return false;
+}
+function isPolarB01Clause(clause, field) {
+  if (OPEN_WH_CUE_RE.test(clause) || AGENT_REMARK_START_RE.test(clause))
+    return false;
+  return matchesPolarCore(stripPolarFrame(clause), field);
+}
+const BARE_PROMPT_LEAD =
+  "^(?:您好|你好|好的|好|了解|明白|收到|謝謝|感謝|那|那麼|所以|另外|還有)*" +
+  "(?:我(?:們|這邊)?(?:不|還沒)?知道|我(?:們|這邊)?想(?:要)?(?:知道|了解|瞭解|確認|核對|問)|" +
+  "(?:麻煩|請|再|再次|重新|先|幫我|跟您|跟你|向您|向你|我)*(?:想|再)?(?:請問|問一下|提供|告知|告訴我?|說明|確認|核對|再說(?:一次)?|重說(?:一次)?))*" +
+  "(?:一下)?(?:您|你)?(?:這邊|這趟|這次|本次)?(?:要|想)?(?:的)?";
+const BARE_PROMPT_TAIL =
+  "(?:這邊|這裡|的話)?(?:(?:是|為|在)?(?:呢|喔|哦|吧|啊|呀))?$";
+const POLITE_OR_ACK_ONLY_RE =
+  /^(?:您好|你好|哈囉|喂|不好意思|抱歉|對不起|好的|好|了解|明白|收到|謝謝|感謝|明白了|了解了|知道了|收到了|請問|想請問|再請問|麻煩(?:您|你)?(?:一下)?|那|那麼|所以|另外|還有)+$/u;
+const EXPLICIT_POLAR_MARKER_RE = /(?:嗎|對不對|對吧|沒錯吧|是不是|是否)/u;
+const WH_CONFLICT_POLAR_RE =
+  /(?:嗎|對不對|有沒有|可不可以|需不需要|願不願意|方不方便|打不打算)/u;
+
 function questionBranch(text, history) {
   const norm = foldText(text);
   const unclearCue = UNCLEAR_CUE_RE;
@@ -1842,8 +2027,9 @@ function questionBranch(text, history) {
   );
   const OPEN_WH_TOKEN_RE = /哪|什麼|甚麼|啥|怎麼|怎樣|幾|多少|何時|誰/gu;
   const jointRouteWhRe = new RegExp(
-    JOINT_ROUTE_RE.source +
-      "(?:這邊|這裡)?(?:的話)?(?:(?:是不是|是否|要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於))?(?:" +
+    "(?:" +
+      JOINT_ROUTE_RE.source +
+      ")(?:這邊|這裡)?(?:的話)?(?:(?:是不是|是否|要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於))?(?:" +
       WH_PLACE +
       "|(?:什麼|甚麼)" +
       SAFE_WHAT_FOLLOW +
@@ -1860,16 +2046,54 @@ function questionBranch(text, history) {
       "|(?:什麼|甚麼|哪一?個?)的?(?:日期|時段)|幾[號日])",
     "gu",
   );
-  const openPartyAskRe =
-    /(?:幾(?:位|名|個?人)|人數|多少人|幾個人搭|乘客(?:幾位|數|人數))/u;
-  const partyMentionRe =
-    /(?:(?<![哪這那每任第])(?:1|一)(?:位(?!子)|名|個?人)|乘客(?<![哪這那每任第])(?:1|一)位)/u;
-  const partyQuestionRe =
-    /(?:(?:是不是|是否)(?:總共|一共|共|只有|僅有|就|是|為|有)?(?:(?<![哪這那每任第])(?:1|一)(?:位(?!子)|名|個?人)|乘客(?<![哪這那每任第])(?:1|一)位)|(?:(?<![哪這那每任第])(?:1|一)(?:位(?!子)|名|個?人)|乘客(?<![哪這那每任第])(?:1|一)位)(?:乘客)?(?:搭車|乘車|坐車|搭乘|出發|上車)?(?:這樣|是|都)?(?:對嗎|正確嗎|沒錯嗎|對不對|是嗎|嗎))/u;
+  const barePickupPromptRe = new RegExp(
+    BARE_PROMPT_LEAD + pickupBareNounRe.source + BARE_PROMPT_TAIL,
+    "u",
+  );
+  const bareDropoffPromptRe = new RegExp(
+    BARE_PROMPT_LEAD + DROPOFF_ROLE_NOUN + BARE_PROMPT_TAIL,
+    "u",
+  );
+  const bareRoutePromptRe = new RegExp(
+    BARE_PROMPT_LEAD +
+      "(?:" +
+      JOINT_ROUTE_RE.source +
+      "|" +
+      pickupBareNounRe.source +
+      "(?:和|與|跟|及|以及)(?:(?:您|你)?(?:這邊|這趟|這次|本次)?(?:的)?)?" +
+      DROPOFF_ROLE_NOUN +
+      "|" +
+      DROPOFF_ROLE_NOUN +
+      "(?:和|與|跟|及|以及)(?:(?:您|你)?(?:這邊|這趟|這次|本次)?(?:的)?)?" +
+      pickupBareNounRe.source +
+      ")" +
+      BARE_PROMPT_TAIL,
+    "u",
+  );
+  const jointRouteWhAskRe = new RegExp(
+    BARE_PROMPT_LEAD +
+      "(?:" +
+      JOINT_ROUTE_RE.source +
+      ")(?:這邊|這裡|的話)?(?:(?:是不是|是否|要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於))?(?:" +
+      WH_PLACE +
+      "|(?:什麼|甚麼)" +
+      SAFE_WHAT_FOLLOW +
+      ")(?:呢|喔|哦|吧|啊|呀)?$",
+    "u",
+  );
+  const barePartyPromptRe = new RegExp(
+    BARE_PROMPT_LEAD + "(?:(?:乘客|搭車|乘車)?人數|乘客數)" + BARE_PROMPT_TAIL,
+    "u",
+  );
+  const bareTimingPromptRe = new RegExp(
+    BARE_PROMPT_LEAD +
+      "(?:上車|出發|用車|搭車|叫車|派車|接送)?時間" +
+      BARE_PROMPT_TAIL,
+    "u",
+  );
+  const openPartyAskRe = /(?:幾(?:位|名|個?人)|多少人|幾個人搭|乘客幾位)/u;
   const explicitTimingAskRe =
-    /幾點|幾時|什麼時候|何時|(?:上車|出發|用車|搭車|叫車|派車|預約|預定|接送|什麼|哪一?個?|確認|請問.{0,3})時間|時間(?:是|為|要|嗎|呢|對嗎|正確嗎|怎麼|如何)|(?:現在|馬上|立即|即時).{0,6}(?:還是|或).{0,6}(?:預約|預定)|(?:預約|預定).{0,6}(?:還是|或).{0,6}(?:現在|馬上|立即|即時)|(?:預約|預定)(?:還是|或|嗎|對嗎|正確嗎|是嗎|叫車|用車|出發|上車|時間)/u;
-  const immediateTimingCueRe =
-    /(?:現在|馬上|立即|即時)(?:馬上|立即|立刻|就|要|就要|可以|就可以|需要|想|打算|準備)*(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)|(?:是|要|請問)(?:現在|馬上|立即|即時)的?(?:嗎|對嗎|正確嗎|是嗎)/u;
+    /(?:幾點|幾時|什麼時候|何時|(?:什麼|哪一?個?)時間|時間(?:怎麼|怎樣|如何))/u;
   const immediateTimingPolarClauseRe =
     /(?:是不是|是否)(?:現在|馬上|立即|即時)(?:馬上|立即|立刻|就|要|就要|可以|就可以|需要|想|打算|準備)*(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)|(?:現在|馬上|立即|即時)(?:是不是|是否)(?:要|想|打算|準備)?(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)/u;
   const explicitFullRepeat =
@@ -1887,53 +2111,62 @@ function questionBranch(text, history) {
     const dropoffNonWhMatches = c.isAck
       ? []
       : [...c.clause.matchAll(dropoffNonWhPlaceCueRe)];
-    c.asksRoute = !c.isAck && JOINT_ROUTE_RE.test(c.clause);
+    c.asksRoute =
+      !c.isAck &&
+      (bareRoutePromptRe.test(c.clause) || jointRouteWhAskRe.test(c.clause));
     c.openPickup =
       !c.isAck &&
       (c.wh.pickup ||
         pickupNonWhMatches.length > 0 ||
-        (!c.hasPickupPlace && pickupBareNounRe.test(c.clause)));
+        (!c.hasPickupPlace && barePickupPromptRe.test(c.clause)));
     c.openDropoff =
       !c.isAck &&
       (c.wh.dropoff ||
         dropoffNonWhMatches.length > 0 ||
-        (!c.hasDropoffPlace && DROPOFF_ROLE_NOUN_RE.test(c.clause)));
-    c.openParty = openPartyAskRe.test(c.clause);
-    c.partyQuestion = partyQuestionRe.test(c.clause);
+        (!c.hasDropoffPlace && bareDropoffPromptRe.test(c.clause)));
+    c.openParty =
+      openPartyAskRe.test(c.clause) || barePartyPromptRe.test(c.clause);
     c.explicitTiming =
-      explicitTimingAskRe.test(c.clause) || c.hasDateTimeslotWithDep;
-    c.immediateTimingQuestion =
+      explicitTimingAskRe.test(c.clause) ||
+      c.hasDateTimeslotWithDep ||
+      bareTimingPromptRe.test(c.clause) ||
       (!openWhCue.test(c.clause) &&
-        immediateTimingCueRe.test(c.clause) &&
-        /(?:嗎|對不對|是不是|是否)/u.test(c.clause)) ||
-      immediateTimingPolarClauseRe.test(c.clause);
-    c.statedParty = partyMentionRe.test(c.clause);
-    c.statedTiming =
-      !openWhCue.test(c.clause) &&
-      !AGENT_REMARK_START_RE.test(c.clause) &&
-      immediateTimingCueRe.test(c.clause);
-    c.statedPickup = !c.isAck && c.hasPickupPlace && c.roles.pickup;
-    c.statedDropoff = !c.isAck && c.hasDropoffPlace && c.roles.dropoff;
+        IMMEDIATE_CHOICE_PROPOSITION_RE.test(stripPolarFrame(c.clause)));
+    c.polarRoute = !c.isAck && isPolarB01Clause(c.clause, "route");
+    c.polarPickup =
+      !c.isAck && !c.polarRoute && isPolarB01Clause(c.clause, "pickup");
+    c.polarDropoff =
+      !c.isAck && !c.polarRoute && isPolarB01Clause(c.clause, "dropoff");
+    c.polarParty = !c.isAck && isPolarB01Clause(c.clause, "party");
+    c.polarTiming = !c.isAck && isPolarB01Clause(c.clause, "timing");
+    c.hasPolarMarker = EXPLICIT_POLAR_MARKER_RE.test(c.clause);
+    c.isPoliteOrAckOnly = POLITE_OR_ACK_ONLY_RE.test(c.clause);
     c.isBareConfirm = BARE_CONFIRM_CLAUSE_RE.test(c.clause);
     c.isAgentRemarkConfirm = isAgentRemarkConfirmClause(c.clause);
     c.isQuestion =
       !c.isBareConfirm &&
       !c.isAgentRemarkConfirm &&
+      !c.isPoliteOrAckOnly &&
       QUESTION_OR_ASK_CLAUSE_RE.test(c.clause);
     c.resolvesAnyB01 =
       c.asksRoute ||
       c.openPickup ||
       c.openDropoff ||
       c.openParty ||
-      c.partyQuestion ||
       c.explicitTiming ||
-      c.immediateTimingQuestion ||
-      c.statedParty ||
-      c.statedTiming ||
-      c.statedPickup ||
-      c.statedDropoff;
+      c.polarRoute ||
+      c.polarPickup ||
+      c.polarDropoff ||
+      c.polarParty ||
+      c.polarTiming;
     if (c.openPickup) hasOpenPickupAsk = true;
     if (c.openDropoff) hasOpenDropoffAsk = true;
+    if (
+      openWhCue.test(c.clause) &&
+      (WH_CONFLICT_POLAR_RE.test(c.clause) ||
+        immediateTimingPolarClauseRe.test(c.clause))
+    )
+      hasUnresolvedOpenWh = true;
     const resolvedSpans = [];
     if (!c.isAck) {
       resolvedSpans.push(...c.wh.resolvedSpans);
@@ -1964,23 +2197,34 @@ function questionBranch(text, history) {
   const nonAckClauses = clauseMeta.filter((c) => !c.isAck);
   const isSingleRepeat =
     clauses.length === 1 && (explicitFullRepeat || bareRepeat);
+  const hasAnyOpenAsk = clauseMeta.some(
+    (c) =>
+      c.asksRoute ||
+      c.openPickup ||
+      c.openDropoff ||
+      c.openParty ||
+      c.explicitTiming,
+  );
   const hasUnresolvedQuestionClause =
     !isSingleRepeat &&
     clauseMeta.some((c) => c.isQuestion && !c.resolvesAnyB01);
-  if (hasUnresolvedOpenWh || hasUnresolvedQuestionClause) return "pardon";
-
-  const hasOpenPartyAsk = clauseMeta.some((c) => c.openParty);
-  const hasPartyQuestionClause = clauseMeta.some((c) => c.partyQuestion);
-  const hasExplicitTimingAsk = clauseMeta.some((c) => c.explicitTiming);
-  const hasImmediateTimingQuestionClause = clauseMeta.some(
-    (c) => c.immediateTimingQuestion,
-  );
-  const hasExplicitOtherAsk =
-    hasJointRouteAsk ||
-    hasOpenPickupAsk ||
-    hasOpenDropoffAsk ||
-    hasOpenPartyAsk ||
-    hasPartyQuestionClause;
+  const hasUnresolvedSubstantiveClause =
+    !isSingleRepeat &&
+    !hasAnyOpenAsk &&
+    clauseMeta.some(
+      (c) =>
+        !c.isAck &&
+        !c.isBareConfirm &&
+        !c.isAgentRemarkConfirm &&
+        !c.isPoliteOrAckOnly &&
+        !c.resolvesAnyB01,
+    );
+  if (
+    hasUnresolvedOpenWh ||
+    hasUnresolvedQuestionClause ||
+    hasUnresolvedSubstantiveClause
+  )
+    return "pardon";
 
   // When an utterance combines a prior declarative restatement (e.g. "好的您是一位乘客")
   // with an explicit new question clause (e.g. "請問您要在松壽路二十號上車嗎"),
@@ -1989,7 +2233,11 @@ function questionBranch(text, history) {
   const questionClauses = clauseMeta.filter((c) => c.isQuestion);
   const hasDeclarativeNonAck = clauseMeta.some(
     (c) =>
-      !c.isAck && !c.isQuestion && !c.isBareConfirm && !c.isAgentRemarkConfirm,
+      !c.isAck &&
+      !c.isQuestion &&
+      !c.isBareConfirm &&
+      !c.isAgentRemarkConfirm &&
+      !c.isPoliteOrAckOnly,
   );
   const hasAckRestatement = clauseMeta.some(
     (c, idx) =>
@@ -2009,36 +2257,61 @@ function questionBranch(text, history) {
       ? questionClauses
       : nonAckClauses;
 
-  const hasImmediateTimingClause = statedClauses.some((c) => c.statedTiming);
+  const hasOpenRouteAsk = clauseMeta.some((c) => c.asksRoute);
+  const hasOpenPartyAsk = clauseMeta.some((c) => c.openParty);
+  const hasExplicitTimingAsk = clauseMeta.some((c) => c.explicitTiming);
+  const hasExplicitPolarRoute = clauseMeta.some(
+    (c) => c.isQuestion && c.hasPolarMarker && c.polarRoute,
+  );
+  const hasExplicitPolarParty = clauseMeta.some(
+    (c) => c.isQuestion && c.hasPolarMarker && c.polarParty,
+  );
+  const hasExplicitPolarTiming = clauseMeta.some(
+    (c) => c.isQuestion && c.hasPolarMarker && c.polarTiming,
+  );
+  const hasExplicitPolarPickup = clauseMeta.some(
+    (c) => c.isQuestion && c.hasPolarMarker && c.polarPickup,
+  );
+  const hasExplicitPolarDropoff = clauseMeta.some(
+    (c) => c.isQuestion && c.hasPolarMarker && c.polarDropoff,
+  );
+  const hasRouteAsk =
+    hasOpenRouteAsk ||
+    (hasAnyOpenAsk
+      ? hasExplicitPolarRoute
+      : statedClauses.some((c) => c.polarRoute));
   const hasTimingAsk =
     hasExplicitTimingAsk ||
-    hasImmediateTimingQuestionClause ||
-    (!hasExplicitOtherAsk && hasImmediateTimingClause);
-  const hasAnyExplicitAsk = hasExplicitOtherAsk || hasTimingAsk;
+    hasExplicitPolarTiming ||
+    (!hasAnyOpenAsk && statedClauses.some((c) => c.polarTiming));
   const hasPartyAsk =
     hasOpenPartyAsk ||
-    hasPartyQuestionClause ||
-    (!hasAnyExplicitAsk && statedClauses.some((c) => c.statedParty));
+    hasExplicitPolarParty ||
+    (!hasAnyOpenAsk && statedClauses.some((c) => c.polarParty));
   const hasPickupAsk =
     hasOpenPickupAsk ||
-    (!hasAnyExplicitAsk && statedClauses.some((c) => c.statedPickup));
+    (hasAnyOpenAsk
+      ? hasExplicitPolarPickup
+      : statedClauses.some((c) => c.polarPickup));
   const hasDropoffAsk =
     hasOpenDropoffAsk ||
-    (!hasAnyExplicitAsk && statedClauses.some((c) => c.statedDropoff));
+    (hasAnyOpenAsk
+      ? hasExplicitPolarDropoff
+      : statedClauses.some((c) => c.polarDropoff));
 
   // Resolve unique field, keeping affirm/clarification guards strict.
   let field = null;
   if (
-    (hasJointRouteAsk || (hasPickupAsk && hasDropoffAsk)) &&
+    (hasRouteAsk || (hasPickupAsk && hasDropoffAsk)) &&
     !hasPartyAsk &&
     !hasTimingAsk
   ) {
     field = "route";
   } else {
     const active = [
-      hasJointRouteAsk && "route",
-      !hasJointRouteAsk && hasPickupAsk && "pickup",
-      !hasJointRouteAsk && hasDropoffAsk && "dropoff",
+      hasRouteAsk && "route",
+      !hasRouteAsk && hasPickupAsk && "pickup",
+      !hasRouteAsk && hasDropoffAsk && "dropoff",
       hasPartyAsk && "party",
       hasTimingAsk && "timing",
     ].filter(Boolean);
