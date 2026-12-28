@@ -2237,6 +2237,11 @@ export class StasisCallController extends EventEmitter {
     if (node !== undefined && typeof node !== "string") return;
     const destroyedAt = parseAriTime(timestamp);
     if (timestamp !== undefined && !Number.isFinite(destroyedAt)) return;
+    if (this.isExternalMediaChannelName(channel.name)) {
+      // Even when the id now belongs to a newer channel: the older request
+      // may still be waiting for its response.
+      this.noteExternalMediaDestroyed(channel, timestamp, node);
+    }
     const owner = this.externalMediaChannelToCall.get(channel.id);
     const call = this.calls.get(owner ?? channel.id);
     if (!call) {
@@ -2247,7 +2252,6 @@ export class StasisCallController extends EventEmitter {
           timestamp,
           node,
         );
-        this.noteExternalMediaDestroyed(channel, timestamp, node);
       }
       return;
     }
@@ -2275,7 +2279,6 @@ export class StasisCallController extends EventEmitter {
       ) {
         return;
       }
-      this.noteExternalMediaDestroyed(channel, timestamp, node);
       if (this.isExternalMediaAwaitingEstablishment(call)) {
         const shouldFailNow = this.handleKnownExternalMediaSetupTerminal(
           call,
@@ -3070,24 +3073,47 @@ export class StasisCallController extends EventEmitter {
     return false;
   }
 
+  /** A live call holds this id for a channel that is not older than `media`
+   * and still exists, so `media` itself no longer does. */
   private isExternalMediaOwnedByLiveCall(
-    emChannelId: string,
+    media: ExternalMediaRef,
     excludingCall?: CallState,
-    ignorePendingStarts = false,
+    ignoreParked = false,
   ): boolean {
-    const directCall = this.calls.get(emChannelId);
-    if (directCall !== undefined && directCall !== excludingCall) return true;
-    const mapped = this.externalMediaChannelToCall.get(emChannelId);
-    if (mapped !== undefined) {
-      const mappedCall = this.calls.get(mapped);
-      if (mappedCall !== undefined && mappedCall !== excludingCall) return true;
-    }
-    for (const liveCall of this.calls.values()) {
-      if (liveCall === excludingCall) continue;
+    const { channelId } = media;
+    const createdAt = media.channel?.creationtime;
+    for (const call of this.calls.values()) {
+      if (call === excludingCall) continue;
+      if (call.channelId === channelId) return true;
+      const held: { channel?: CarrierChannelIdentity; asteriskId?: string }[] =
+        [];
+      if (call.externalMediaChannelId === channelId) {
+        held.push(
+          call.externalMediaIdentity
+            ? { channel: call.externalMediaIdentity }
+            : {},
+        );
+      }
+      if (!ignoreParked) {
+        held.push(...(call.pendingExternalMediaStarts?.get(channelId) ?? []));
+      }
       if (
-        liveCall.externalMediaChannelId === emChannelId ||
-        (!ignorePendingStarts &&
-          liveCall.pendingExternalMediaStarts?.has(emChannelId))
+        held.some(
+          (other) =>
+            this.getExternalMediaRelease({
+              channelId,
+              channel: other.channel,
+              asteriskId: other.asteriskId ?? call.asteriskId,
+            })?.state !== "gone" &&
+            !(
+              createdAt !== undefined &&
+              other.channel &&
+              precedesCarrierCreation(
+                { name: "", creationtime: createdAt },
+                other.channel.creationtime,
+              )
+            ),
+        )
       ) {
         return true;
       }
@@ -3542,11 +3568,7 @@ export class StasisCallController extends EventEmitter {
     const { channelId } = media;
     const isGone = () =>
       this.getExternalMediaRelease(media)?.state === "gone" ||
-      this.isExternalMediaOwnedByLiveCall(
-        channelId,
-        excludingCall,
-        ignoreParked,
-      );
+      this.isExternalMediaOwnedByLiveCall(media, excludingCall, ignoreParked);
     for (let attempt = 1; ; attempt++) {
       let phase: "verify" | "hangup" = "verify";
       try {
@@ -3711,7 +3733,7 @@ export class StasisCallController extends EventEmitter {
         if (
           ownsMedia &&
           this.getExternalMediaRelease(media)?.state !== "gone" &&
-          !this.isExternalMediaOwnedByLiveCall(media.channelId, call)
+          !this.isExternalMediaOwnedByLiveCall(media, call)
         ) {
           await this.safeRemoveFromBridge(call.bridgeId, media.channelId);
         }
