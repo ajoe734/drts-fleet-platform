@@ -2927,12 +2927,12 @@ export class StasisCallController extends EventEmitter {
   private async handleHangupRequest(
     event: AriChannelHangupRequestEvent,
   ): Promise<void> {
+    this.noteLostCarrierEnd(event);
     const call = this.isExternalMediaChannelName(event.channel.name)
       ? undefined
       : this.calls.get(event.channel.id);
     if (!call) {
       if (event.application !== this.options.stasisAppName) return;
-      this.noteLostCarrierEnd(event);
       const inboundChannelId = this.externalMediaOwner(
         event.channel,
         event.timestamp,

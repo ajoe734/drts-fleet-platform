@@ -22369,6 +22369,8 @@ describe("paired carrier media start phase", () => {
           await f.fireAri(start);
         }
         await pause();
+        if (isOurs)
+          await f.waitForCondition(() => f.mediaAttachedEvents.length === 1);
         const isAsked = isOurs || before === "bridged";
         expect(asked).toEqual(isAsked ? [em1.name] : []);
         expect(f.mediaAttachedEvents).toHaveLength(isOurs ? 1 : 0);
@@ -22532,12 +22534,15 @@ describe("paired carrier media start phase", () => {
             f.makeEmStart("em-1", "conn-em-1", "session-1", em1Time),
           );
         }
-        await pause();
+        await f.waitForCondition(() =>
+          isFirst
+            ? f.mediaAttachedEvents.length === 1
+            : f.gateway.controller.activeCarrierCalls === 0,
+        );
         expect(f.mediaAttachedEvents).toHaveLength(isFirst ? 1 : 0);
         expect(f.getCreateSeq()).toBe(
           during !== "start_window" || isFirst ? 1 : 0,
         );
-        expect(f.gateway.controller.activeCarrierCalls).toBe(isFirst ? 1 : 0);
         if (isFirst) await endLeg(f, first.channel);
         await settled(f);
         expect(deletesOf(f, "chan-1")).toBe(isFirst ? 1 : 0);
@@ -23096,7 +23101,16 @@ describe("paired carrier media start phase", () => {
         }
         script.rest = asHeld;
         // The event that tells when the caller left still counts, once.
-        await endLeg(f, first.channel, "ChannelHangupRequest");
+        const leftAt = f.nextIso(1);
+        await f.fireAri({
+          type: "ChannelHangupRequest",
+          application: "drts-voice",
+          channel: first.channel,
+          cause: 16,
+          asterisk_id: "node-1",
+          timestamp: leftAt,
+        });
+        await pause();
         await endLeg(f, first.channel);
         await endLeg(f, first.channel, "ChannelDestroyed");
         await f.waitForCondition(() => f.endedEvents.length === 1);
@@ -23105,6 +23119,7 @@ describe("paired carrier media start phase", () => {
             expect.objectContaining({
               sessionId: "session-1",
               carrierChannelId: "chan-1",
+              occurredAt: leftAt,
             }),
           ],
         ]);
@@ -23122,6 +23137,48 @@ describe("paired carrier media start phase", () => {
         await f.waitForCondition(() => pbx.held.size === 0);
         expect(f.bridgeMembers.size).toBe(0);
       } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(["in_time", "after_30_s", "session_has_next_caller"] as const)(
+    "tells the late end of a lost call only while it matters (%s)",
+    async (when) => {
+      const pbx = scriptedPbx();
+      const f = createReusedEmHttpFixture({
+        paired: true,
+        ...pbx.options,
+        sessionOf: () => "session-1",
+      });
+      const carrierEnded = vi.fn();
+      f.gateway.controller.on("call.handoff_carrier_ended", carrierEnded);
+      const clock = vi.spyOn(Date, "now");
+      try {
+        const { inbound: first } = await openHeldCall1(f, pbx);
+        const second = nextCaller(f);
+        pbx.held.set("chan-1", second.channel);
+        await pressKey(f, second.channel);
+        await f.waitForCondition(() => f.endedEvents.length === 1);
+        if (when === "session_has_next_caller") {
+          await f.fireAri(second);
+          await connect(f, pbx, 2, "session-1");
+        }
+        if (when === "after_30_s") {
+          const now = Date.now();
+          clock.mockReturnValue(now + 30_000);
+        }
+        await endLeg(f, first.channel);
+        expect(carrierEnded).toHaveBeenCalledTimes(when === "in_time" ? 1 : 0);
+        clock.mockRestore();
+        if (when === "session_has_next_caller") {
+          expect(secondFrameIsSent(f, "session-1")).toBe(true);
+          await endLeg(f, second.channel);
+        }
+        await settled(f);
+        expect(f.bridgeMembers.size).toBe(0);
+      } finally {
+        clock.mockRestore();
         f.cleanup();
       }
     },
