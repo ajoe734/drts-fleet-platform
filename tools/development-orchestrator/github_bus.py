@@ -12,7 +12,7 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from common import parse_iso_utc as _parse_iso
-from typing import Any
+from typing import Any, NamedTuple
 
 from common import (
     ROOT,
@@ -33,7 +33,21 @@ from common import (
     write_json,
 )
 from github_command_parser import GitHubCommand, parse_command
-from github_job_reconciliation import reconcile_contradictory_action_checks
+from github_job_reconciliation import (
+    _CHECK_RUN_API_URL_RE,
+    _JOB_API_URL_RE,
+    _RUN_API_URL_RE,
+    _is_positive_int,
+    _merge_repo_identity,
+    _non_empty_str,
+    _parse_github_actions_check_url,
+    _parse_iso_utc,
+    _parse_positive_int_str,
+    _validate_attempt_jobs_payload,
+    _validate_run_identity,
+    _validate_run_timestamps,
+    reconcile_contradictory_action_checks,
+)
 from control_plane.domain.chair_policy import (
     candidate_ci_blockers_recoverable, candidate_ci_recovery_identity, github_actions_run_id, retained_ci_retry,
 )
@@ -896,24 +910,21 @@ def _pre_approval_run_ids_for(entry: dict[str, Any], pr_number: int, head_sha: s
 def _excluded_pre_trigger_run_ids(
     bus_state: dict[str, Any], task: dict[str, Any], observation: dict[str, Any],
 ) -> set[int]:
-    """Return run IDs observed before this approved generation triggered full CI."""
+    """Exclude known pre-approval evidence from the merged PR even if no ready transition was needed."""
     entry = (bus_state.get("tasks") or {}).get(str(task.get("id"))) or {}
-    trigger = entry.get("full_ci_trigger")
-    if not isinstance(trigger, dict):
-        return set()
     pr_number = observation.get("number")
     head_sha = str(observation.get("headRefOid") or "").strip()
-    generation = str(task.get("candidate_generation") or "")
+    excluded: set[int] = set()
+    if str(observation.get("state") or "").upper() == "MERGED" and observation.get("baseRefName") == "dev":
+        excluded = _pre_approval_run_ids_for(entry, pr_number, head_sha)
+    trigger = entry.get("full_ci_trigger")
     if (
-        trigger.get("pr") != pr_number
-        or trigger.get("head_sha") != head_sha
-        or str(trigger.get("candidate_generation") or "") != generation
+        isinstance(trigger, dict) and trigger.get("pr") == pr_number and trigger.get("head_sha") == head_sha
+        and str(trigger.get("candidate_generation") or "") == str(task.get("candidate_generation") or "")
+        and isinstance(trigger.get("pre_existing_run_ids"), list)
     ):
-        return set()
-    raw = trigger.get("pre_existing_run_ids")
-    if not isinstance(raw, list):
-        return set()
-    return {rid for rid in raw if isinstance(rid, int) and not isinstance(rid, bool)}
+        excluded.update(rid for rid in trigger["pre_existing_run_ids"] if type(rid) is int)
+    return excluded
 
 
 def _post_full_ci_approval_attestation(
@@ -1600,10 +1611,15 @@ CANDIDATE_SYNC_DEFERRED_STALL_THRESHOLD = 4
 # job always changes some check or run before this much time has passed.
 CANDIDATE_CI_UNCHANGED_STALL_SECONDS = 60 * 60
 CANDIDATE_CI_WAITING_LIMIT = 10
-GATE_FAILURE_RECOVERY_SPECS: tuple[tuple[str, str, str, frozenset[str]], ...] = (
-    ("CI", ".github/workflows/ci.yml", "Change scope", frozenset({"Change scope", "Commit trailers", "Runtime mirror guard", "Smoke acceptance"})),
-    ("CI (integration trunk)", ".github/workflows/ci-integ.yml", "candidate", frozenset({"candidate", "ci-integ"})),
+# The approval gate identifies the PR. Only its workflow's required jobs
+# can satisfy the dev checks. Gate failure recovery uses the same boundary.
+DEV_CI_WORKFLOWS = (
+    ("CI", ".github/workflows/ci.yml", "Change scope", ("Commit trailers", "Runtime mirror guard", "Smoke acceptance")),
+    ("CI (integration trunk)", UI_E2E_WORKFLOW, "candidate", ("ci-integ",)),
 )
+MANDATORY_DEV_CHECK_WORKFLOWS = {
+    name: (wf, path) for wf, path, _, required in DEV_CI_WORKFLOWS for name in required
+}
 MAX_GATE_RERUN_PROPAGATION_POLLS = 6
 
 
@@ -1715,12 +1731,13 @@ def _recover_failed_approval_gate_runs(
         if not (is_completed_failure or is_settling):
             return False, False
         matched_spec = next(
-            (spec for spec in GATE_FAILURE_RECOVERY_SPECS if _matches_workflow_spec(run, spec[0], spec[1])),
+            (spec for spec in DEV_CI_WORKFLOWS if _matches_workflow_spec(run, spec[0], spec[1])),
             None,
         )
         if matched_spec is None:
             return False, False
-        _, _, gate_job_name, allowed_failed_names = matched_spec
+        _, _, gate_job_name, required_names = matched_spec
+        allowed_failed_names = {gate_job_name, *required_names}
         run_checks = checks_by_run.get(rid) or []
         gate_failed = any(
             c.get("name") == gate_job_name
@@ -2178,7 +2195,7 @@ MERGE_STALL_CODE_PREFIX = "merge:"
 
 
 def _running_stall_reason(
-    observation: dict[str, Any], *, awaiting_review: bool = False,
+    observation: dict[str, Any], *, awaiting_review: bool = False, waiting_on: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str] | None:
     """Return a structured, de-identified stall (code, detail) when CI remains
     ``running`` for a non-ordinary reason rather than genuinely in-flight work.
@@ -2198,9 +2215,24 @@ def _running_stall_reason(
             "unresolved contradictory job status (" + "; ".join(parts) + ")",
         )
     if str(observation.get("state") or "").upper() == "MERGED":
+        missing = [
+            f"{name} ({path})" for name, (_, path) in MANDATORY_DEV_CHECK_WORKFLOWS.items()
+            if any(row.get("name") == name for row in waiting_on or [])
+        ]
+        gates = [
+            f"run {rid} requires {gate} PR evidence"
+            for _, _, gate, required in DEV_CI_WORKFLOWS
+            for rid in sorted({
+                row["unverified_pr_run"] for row in waiting_on or []
+                if row.get("name") in required and type(row.get("unverified_pr_run")) is int
+            })
+        ]
+        detail = ", ".join(missing + gates)
         return (
-            "merged_without_mandatory_dev_ci",
-            "PR is merged without verified mandatory dev CI checks; awaiting verifiable CI evidence before recording merge",
+            f"merged_without_mandatory_dev_ci:{detail}",
+            "PR is merged without verified mandatory dev CI checks"
+            + (f" for {detail}" if detail else "")
+            + "; awaiting successful jobs and matching pull_request evidence before recording merge",
         )
     if awaiting_review:
         return None
@@ -2360,7 +2392,7 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
             "--repo",
             repo,
             "--json",
-            "url,state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,autoMergeRequest,statusCheckRollup",
+            "url,state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,mergedAt,autoMergeRequest,statusCheckRollup",
         ]
     )
     if not isinstance(data, dict):
@@ -2512,6 +2544,14 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
                     and run["head_branch"] != target_branch
                 }
                 if foreign_run_ids and isinstance(data.get("statusCheckRollup"), list):
+                    if data.get("baseRefName") == "dev" and str(data.get("state")).upper() == "MERGED":
+                        # Foreign results cannot vote on this PR. Retain only
+                        # their job IDs to detect a second owner after filtering.
+                        data["foreignBranchJobIds"] = [
+                            job_id for check in checks
+                            if isinstance(check, dict) and action_run_id(check) in foreign_run_ids
+                            and (job_id := _merged_rollup_job_id(check)) is not None
+                        ]
                     data["statusCheckRollup"] = [
                         check for check in data["statusCheckRollup"]
                         if not isinstance(check, dict) or action_run_id(check) not in foreign_run_ids
@@ -3035,13 +3075,7 @@ INTEG_FULL_CI_INDICATOR_NAMES = frozenset(
         "cross-surface-e2e",
     }
 ) | UI_E2E_JOB_NAMES
-MANDATORY_SUCCESS_CHECK_NAMES = frozenset({FULL_CI_CHECK_NAME}) | REQUIRED_CI_CHECK_NAMES
-MANDATORY_DEV_CHECK_WORKFLOWS: dict[str, tuple[str, str]] = {
-    "Commit trailers": ("CI", ".github/workflows/ci.yml"),
-    "Runtime mirror guard": ("CI", ".github/workflows/ci.yml"),
-    "Smoke acceptance": ("CI", ".github/workflows/ci.yml"),
-    "ci-integ": ("CI (integration trunk)", ".github/workflows/ci-integ.yml"),
-}
+MANDATORY_SUCCESS_CHECK_NAMES = frozenset(MANDATORY_DEV_CHECK_WORKFLOWS)
 
 
 def _check_conclusion_passed(check: dict[str, Any]) -> bool:
@@ -3147,53 +3181,338 @@ def _requires_dev_mandatory_checks(config: dict[str, Any] | None, observation: d
     return isinstance(raw, str) and raw.strip() == "dev"
 
 
+class _ReadyEvent(NamedTuple):
+    updated_at: datetime
+    test_merge_sha: str
+
+
+def _verified_ready_event(log: str, expected: dict[str, str]) -> _ReadyEvent | None:
+    """Read the ready event time and test merge SHA only from the verified first gate."""
+    # Both dev workflows run their approval gate first. Never search later
+    # output (which can include arbitrary text from the candidate's tests).
+    rows = (
+        line.partition(" ")[2] for line in log.splitlines()
+        if re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z ", line)
+    )
+    if not any(row.startswith("##[group]Run ") for row in rows):
+        return None
+    for row in rows:
+        if row == "env:":
+            break
+        if row.startswith(("##[endgroup]", "##[group]")):
+            return None
+    else:
+        return None
+    found = {}
+    for row in rows:
+        if row == "##[endgroup]":
+            break
+        if not row.startswith("  "):
+            return None
+        key, _, value = row[2:].partition(": ")
+        if key in expected or key in ("PR_UPDATED_AT", "GITHUB_SHA"):
+            if key in found:
+                return None
+            found[key] = value
+    ready_at = _parse_iso_utc(found.pop("PR_UPDATED_AT", None))
+    test_merge_sha = found.pop("GITHUB_SHA", "")
+    if not ready_at or not re.fullmatch(r"[0-9a-f]{40}", test_merge_sha):
+        return None
+    if found != expected or next(rows, "") != (
+        f"Same-SHA approval verified for PR #{expected['PR_NUMBER']} head {expected['PR_HEAD_SHA']}: running full CI."
+    ):
+        return None
+    return _ReadyEvent(ready_at, test_merge_sha)
+
+
+def _unverified_merged_workflows(
+    repo: str, observation: dict[str, Any], selected: dict[str, dict[str, Any]],
+) -> set[str]:
+    """Check the selected Actions runs before reading either attempt's jobs."""
+    invalid: set[str] = set()
+    repo_identity: dict[str, Any] = {}
+    shared: dict[str, Any] = {}
+    distinct: set[tuple[str, Any]] = set()
+    for wf, run in selected.items():
+        # A missing link can be proved by the gate. An explicit association
+        # with multiple PRs does not uniquely identify this candidate.
+        links = run["pull_requests"]
+        if (
+            len(links) > 1
+            or not all(_is_positive_int(run.get(key)) for key in ("id", "run_attempt", "workflow_id"))
+            or run.get("html_url") != f"https://github.com/{repo}/actions/runs/{run['id']}"
+        ):
+            invalid.add(wf)
+            continue
+        error, meta = _validate_run_identity(
+            run, repo_slug=repo, head_sha=observation["headRefOid"], head_branch=observation["headRefName"],
+            pr_number=observation["number"], run_id=run["id"], run_attempt=run["run_attempt"],
+            workflow_id=run["workflow_id"], require_html_url=True,
+        )
+        if error:
+            invalid.add(wf)
+            continue
+
+        # The two workflow files have separate runs and check suites, but
+        # must describe the same repository, head commit and pull request.
+        if not _merge_repo_identity(repo_identity, meta["repo_identity"]):
+            return set(selected)
+        run_keys = {("workflow_id", run["workflow_id"])}
+        run_keys.update(
+            (key, meta[key]) for key in ("node_id", "check_suite_id", "check_suite_node_id") if meta[key] is not None
+        )
+        if distinct.intersection(run_keys):
+            return set(selected)
+        distinct.update(run_keys)
+        pr = links[0] if links else {}
+        pr_node, base_sha = pr.get("node_id"), pr.get("base", {}).get("sha")
+        if any(value is not None and not _non_empty_str(value) for value in (pr_node, base_sha)):
+            invalid.add(wf)
+            continue
+        for key, value in (
+            ("tree", meta["head_commit_tree_id"]), ("pr_id", meta["pr_ids"].get(observation["number"])),
+            ("pr_node", pr_node), ("base_sha", base_sha),
+        ):
+            if value is not None and shared.setdefault(key, value) != value:
+                return set(selected)
+    return invalid
+
+
+def _merged_job_identity_matches(repo: str, run_id: int, job: dict[str, Any]) -> bool:
+    # Attempt lists can omit steps and optional API links. Apply the same
+    # URL rules as _validate_job_payload to every link that is present.
+    for field, pattern, group, expected in (
+        ("url", _JOB_API_URL_RE, "job_id", job["id"]),
+        ("check_run_url", _CHECK_RUN_API_URL_RE, "job_id", job["id"]),
+        ("run_url", _RUN_API_URL_RE, "run_id", run_id),
+    ):
+        url = job.get(field)
+        if url is None:
+            continue
+        match = pattern.fullmatch(url.strip()) if isinstance(url, str) else None
+        if not match or match["repo"] != repo or _parse_positive_int_str(match[group]) != expected:
+            return False
+    return job.get("node_id") is None or _non_empty_str(job["node_id"]) is not None
+
+
+def _merged_rollup_job_id(row: dict[str, Any]) -> int | None:
+    """Identify a claim on a job, even if the link cannot itself prove success."""
+    url = row.get("detailsUrl")
+    if not isinstance(url, str):
+        return None
+    url = url.strip()
+    api = _JOB_API_URL_RE.fullmatch(url) or _CHECK_RUN_API_URL_RE.fullmatch(url)
+    if api:
+        return _parse_positive_int_str(api["job_id"])
+    parsed = _parse_github_actions_check_url(url)
+    return parsed["job_id"] if parsed else None
+
+
+def _merged_job_snapshots(observation: dict[str, Any]) -> dict[int, list[dict[str, Any]]]:
+    """Index the original rollup independently of name, draft and retry selection."""
+    snapshots: dict[int, list[dict[str, Any]]] = {}
+    foreign_ids = set(observation.get("foreignBranchJobIds", ()))
+    for row in observation.get("statusCheckRollup") or []:
+        job_id = _merged_rollup_job_id(row)
+        # A job claimed by a filtered branch has no unambiguous source.
+        # Group all other claims by ID regardless of their repo or run.
+        if job_id is not None and job_id not in foreign_ids:
+            snapshots.setdefault(job_id, []).append(row)
+    return snapshots
+
+
+def _merged_run_pr_checks(
+    repo: str, observation: dict[str, Any], run: dict[str, Any], gate: str | None,
+    checks: dict[str, dict[str, Any]], job_claims: dict[int | str, bool],
+    snapshots: dict[int, list[dict[str, Any]]],
+) -> tuple[dict[str, int], _ReadyEvent | None]:
+    """Bind each rollup job to this attempt. A PR link alone does not identify its jobs."""
+    rid, attempt = run["id"], run.get("run_attempt")
+    created, started, finished, error = _validate_run_timestamps(run)
+    merged = _parse_iso_utc(observation.get("mergedAt"))
+    run_url = f"https://github.com/{repo}/actions/runs/{rid}"
+    if (
+        error or not created or not finished or not merged or finished > merged
+        or not checks or (gate and gate not in checks)
+    ):
+        return {}, None
+    try:
+        payload = gh_json([
+            "api", f"repos/{repo}/actions/runs/{rid}/attempts/{attempt}/jobs?per_page=100",
+            "--paginate", "--slurp",
+        ])
+        _, jobs, error = _validate_attempt_jobs_payload(payload)
+        if error or not jobs:
+            return {}, None
+        seen: set[str] = set()
+        verified: dict[str, int] = {}
+        for job in jobs:
+            name = job.get("name")
+            if not isinstance(name, str) or name in seen or name in ALL_DRAFT_CHECK_NAMES:
+                return {}, None
+            # Numeric IDs and opaque node IDs identify jobs across both
+            # attempts. Even an unused job cannot also own a required ID.
+            for identity in (job["id"], _non_empty_str(job.get("node_id"))):
+                if identity is None:
+                    continue
+                if identity in job_claims and (job_claims[identity] or name in checks):
+                    return {}, None
+                job_claims[identity] = name in checks
+            if name not in checks:
+                continue
+            seen.add(name)
+            url = f"{run_url}/job/{job['id']}"
+            job_start = _parse_iso_utc(job.get("started_at"))
+            job_end = _parse_iso_utc(job.get("completed_at"))
+            if not job_start or not job_end or not (started or created) <= job_start <= job_end <= finished:
+                continue
+            if job.get("created_at") is not None:
+                job_created = _parse_iso_utc(job["created_at"])
+                if not job_created or not created <= job_created <= job_start:
+                    continue
+            if (
+                type(job.get("run_id")) is not int or job["run_id"] != rid
+                or type(job.get("run_attempt")) is not int or job["run_attempt"] != attempt
+                or job.get("head_sha") != run["head_sha"] or job.get("head_branch") != run["head_branch"]
+                or job.get("workflow_name") != run["name"]
+                or job.get("html_url") != url or checks[name].get("detailsUrl") != url
+                or not _merged_job_identity_matches(repo, rid, job)
+                or job.get("status") != "completed" or job.get("conclusion") != "success"
+            ):
+                continue
+            # A retry can supersede a different job, never another snapshot
+            # of this job. Every such row must agree with the attempt.
+            rows = snapshots.get(job["id"])
+            if not rows or any(
+                row.get("__typename") != "CheckRun" or row.get("state") is not None
+                or row.get("detailsUrl") != url or row.get("workflowName") != run["name"]
+                or row.get("name") != name or str(row.get("status")).upper() != "COMPLETED"
+                or str(row.get("conclusion")).upper() != "SUCCESS"
+                or _parse_iso_utc(row.get("startedAt")) != job_start
+                or _parse_iso_utc(row.get("completedAt")) != job_end
+                for row in rows
+            ):
+                continue
+            verified[name] = job["id"]
+        if not gate:
+            return verified, None
+        if gate not in verified:
+            return {}, None
+        # gh captures stdout privately. Never print, persist or forward log contents.
+        log = run_gh(["api", f"repos/{repo}/actions/jobs/{verified[gate]}/logs", "--allow-escape-sequences"])
+    except GitHubBusOffline:
+        raise GitHubBusOffline("GitHub Actions attempt evidence unavailable") from None
+    except GitHubBusError:
+        return {}, None
+    expected = {
+        "EVENT_NAME": "pull_request", "EVENT_ACTION": "ready_for_review", "BASE_REF": "dev",
+        "PR_DRAFT": "false", "PR_NUMBER": str(observation["number"]),
+        "PR_HEAD_SHA": run["head_sha"], "PR_HEAD_REF": run["head_branch"], "PR_HEAD_REPO": repo,
+        "REPO": repo, "RUN_ID": str(rid), "RUN_ATTEMPT": str(attempt), "CURRENT_WORKFLOW_PATH": run["path"],
+    }
+    event = _verified_ready_event(log.stdout, expected)
+    if event is None or event.updated_at > created:
+        return {}, None
+    return verified, event
+
+
+def _matches_dev_pr_link(links: list[Any], observation: dict[str, Any]) -> bool:
+    """GitHub can return just the PR number. Any supplied refs must agree too."""
+    matching = [
+        pr for pr in links if isinstance(pr, dict) and type(pr.get("number")) is int
+        and pr["number"] == observation["number"]
+    ]
+    if len(matching) != 1:
+        return False
+    head = matching[0].get("head", {})
+    base = matching[0].get("base", {})
+    return (
+        isinstance(head, dict) and isinstance(base, dict)
+        and ("sha" not in head or head["sha"] == observation.get("headRefOid"))
+        and ("ref" not in head or head["ref"] == observation.get("headRefName"))
+        and ("ref" not in base or base["ref"] == "dev")
+    )
+
+
 def _missing_mandatory_dev_checks(
     observation: dict[str, Any],
     resolved_checks: list[dict[str, Any]],
     runs_by_id: dict[int, dict[str, Any]],
+    *,
+    merged_pr_repo: str = "",
+    unverified_pr_runs: dict[str, int] | None = None,
 ) -> list[str]:
-    """Return mandatory dev checks lacking COMPLETED/SUCCESS from the expected PR workflow run."""
+    """Require one complete, PR-bound source per workflow after draft and run selection."""
     pr_number = observation.get("number")
     head_sha = observation.get("headRefOid")
     target_branch = observation.get("headRefName")
-    missing: list[str] = []
-    for check_name, (expected_wf_name, expected_wf_path) in MANDATORY_DEV_CHECK_WORKFLOWS.items():
-        satisfied = False
-        for check in resolved_checks:
-            if check.get("name") != check_name:
-                continue
-            if str(check.get("status") or "").upper() != "COMPLETED":
-                continue
-            if str(check.get("conclusion") or "").upper() != "SUCCESS":
-                continue
-            check_wf = str(check.get("workflowName") or "").strip()
-            if check_wf and check_wf != expected_wf_name:
-                continue
-            run_id = action_run_id(check)
-            if not isinstance(run_id, int) or run_id not in runs_by_id:
-                continue
-            run = runs_by_id[run_id]
-            if str(run.get("status") or "").upper() != "COMPLETED":
-                continue
-            if str(run.get("conclusion") or "").upper() != "SUCCESS":
-                continue
-            if run.get("head_sha") != head_sha or run.get("head_branch") != target_branch:
-                continue
-            if run.get("event") != "pull_request":
-                continue
-            prs = run.get("pull_requests")
-            if not (
-                isinstance(pr_number, int)
-                and isinstance(prs, list)
-                and any(isinstance(pr, dict) and pr.get("number") == pr_number for pr in prs)
-            ):
-                continue
-            if _matches_workflow_spec(run, expected_wf_name, expected_wf_path):
-                satisfied = True
-                break
-        if not satisfied:
-            missing.append(check_name)
-    return missing
+    merged = str(observation.get("state") or "").upper() == "MERGED"
+    if type(pr_number) is not int or pr_number < 1:
+        return list(MANDATORY_DEV_CHECK_WORKFLOWS)
+    if merged and (
+        not merged_pr_repo or observation.get("url") != f"https://github.com/{merged_pr_repo}/pull/{pr_number}"
+        or observation.get("baseRefName") != "dev" or observation.get("isDraft") is not False
+    ):
+        return list(MANDATORY_DEV_CHECK_WORKFLOWS)
+    selected = {}
+    for wf, path, _, _ in DEV_CI_WORKFLOWS:
+        # A surviving linked run and one with an empty PR list have different
+        # supersession contexts. Never splice their jobs or pick a stale pass.
+        sources = [
+            run for run in runs_by_id.values()
+            if run.get("event") == "pull_request" and run.get("head_sha") == head_sha
+            and run.get("head_branch") == target_branch and _matches_workflow_spec(run, wf, path)
+            and isinstance(run.get("pull_requests"), list)
+            and ((merged and not run["pull_requests"]) or _matches_dev_pr_link(run["pull_requests"], observation))
+        ]
+        if len(sources) == 1:
+            run = sources[0]
+            if str(run.get("status")).upper() == "COMPLETED" and str(run.get("conclusion")).upper() == "SUCCESS":
+                selected[wf] = run
+
+    # If either PR link disappeared, both workflows must prove the ready event.
+    # With both links intact, only the attempt job lists are needed after merge.
+    if merged:
+        invalid = _unverified_merged_workflows(merged_pr_repo, observation, selected)
+        if invalid or len(selected) != len(DEV_CI_WORKFLOWS):
+            return [name for name, (wf, _) in MANDATORY_DEV_CHECK_WORKFLOWS.items() if wf not in selected or wf in invalid]
+        snapshots = _merged_job_snapshots(observation)
+    recover_links = any(not run["pull_requests"] for run in selected.values())
+    ready_events: set[_ReadyEvent] = set()
+    satisfied: set[str] = set()
+    job_claims: dict[int | str, bool] = {}
+    for wf, path, gate, required in DEV_CI_WORKFLOWS:
+        run = selected.get(wf)
+        if not run:
+            continue
+        names = {gate, *required} if recover_links else set(required)
+        checks = {
+            check["name"]: check for check in resolved_checks
+            if check.get("name") in names and action_run_id(check) == run["id"]
+            and str(check.get("status")).upper() == "COMPLETED" and str(check.get("conclusion")).upper() == "SUCCESS"
+            and str(check.get("workflowName") or "").strip() in ("", wf)
+        }
+        if not merged:
+            satisfied.update(name for name in required if name in checks)
+            continue
+        if run.get("path") != path or run.get("name") != wf:
+            continue
+        verified, event = _merged_run_pr_checks(
+            merged_pr_repo, observation, run, gate if recover_links else None, checks, job_claims, snapshots,
+        )
+        if event:
+            ready_events.add(event)
+        if recover_links and gate not in verified and unverified_pr_runs is not None:
+            unverified_pr_runs.update({name: run["id"] for name in required if name in checks})
+        satisfied.update(verified)
+    # A sibling retry keeps the original event but has its own run ID and attempt.
+    if len(ready_events) > 1:
+        if unverified_pr_runs is not None:
+            unverified_pr_runs.update({
+                name: selected[wf]["id"] for name, (wf, _) in MANDATORY_DEV_CHECK_WORKFLOWS.items()
+            })
+        return list(MANDATORY_DEV_CHECK_WORKFLOWS)
+    return [name for name in MANDATORY_DEV_CHECK_WORKFLOWS if name not in satisfied]
 
 
 def _is_draft_checkpoint_check(check: Any) -> bool:
@@ -3303,7 +3622,7 @@ def _is_inflight_workflow_run(run: dict[str, Any] | None) -> bool:
 def candidate_ci_status(
     observation: dict[str, Any], *, preferred_url: str = "", waiting_on: list[dict[str, Any]] | None = None,
     failed_attempts: set[str] | None = None, require_dev_checks: bool = False,
-    excluded_run_ids: set[int] | None = None,
+    excluded_run_ids: set[int] | None = None, merged_pr_repo: str = "",
 ) -> tuple[str, str]:
     """Map GitHub's check rollup to the small lifecycle vocabulary.
 
@@ -3314,6 +3633,10 @@ def candidate_ci_status(
     `failed_attempts`, when given, collects "run id:attempt" for every failure
     behind a "failure" result. A rerun keeps the run id, so the id alone cannot
     tell a new failure from the previous one.
+
+    Only reconciliation of an approved, bound candidate supplies `merged_pr_repo`.
+    It enables read-only verification of the merged PR's attempt jobs and,
+    when Actions loses a PR link, the two workflows' approval gates.
 
     `preferred_url`: the caller's own already-recorded `ci_run_url` for this
     exact candidate head, if any. When the candidate still resolves to
@@ -3525,16 +3848,19 @@ def candidate_ci_status(
     if waiting_on is not None:
         # Finished runs without a single check row are still missing evidence.
         waiting_on.extend(waiting or ([] if checks else workflow_runs))
-    if enforce_dev_checks and checks and not waiting and not draft_only:
+    if enforce_dev_checks and checks and not waiting and (not draft_only or state == "MERGED"):
         non_draft_runs_by_id = {rid: run for rid, run in runs_by_id.items() if rid not in draft_run_ids}
-        missing_mandatory = [
-            {"name": name, "status": "MISSING", "conclusion": None}
-            for name in _missing_mandatory_dev_checks(observation, non_draft_resolved_checks, non_draft_runs_by_id)
-        ]
-        if missing_mandatory:
-            waiting.extend(missing_mandatory)
+        unverified_pr_runs: dict[str, int] = {}
+        for name in _missing_mandatory_dev_checks(
+            observation, non_draft_resolved_checks, non_draft_runs_by_id,
+            merged_pr_repo=merged_pr_repo, unverified_pr_runs=unverified_pr_runs,
+        ):
+            missing = {"name": name, "status": "MISSING", "conclusion": None}
+            if name in unverified_pr_runs:
+                missing["unverified_pr_run"] = unverified_pr_runs[name]
+            waiting.append(missing)
             if waiting_on is not None:
-                waiting_on.extend(missing_mandatory)
+                waiting_on.append(missing)
     if failed_attempts is not None:
         failed_attempts.update(
             f"{run_id}:{(runs_by_id.get(run_id) or {}).get('run_attempt')}" for run_id in failures)
@@ -4447,10 +4773,16 @@ def reconcile_candidate_lifecycle(
         excluded_run_ids = _excluded_pre_trigger_run_ids(bus_state, task, observation)
         waiting_on: list[dict[str, Any]] = []
         failed_attempts: set[str] = set()
+        is_merged = str(observation.get("state") or "").upper() == "MERGED"
+        verify_merged_pr = (
+            is_merged and candidate_approved_for_full_ci(task)
+            and task.get("pr_url") == observation.get("url") and task_branch == observation.get("headRefName")
+        )
         ci_status, ci_run_url = candidate_ci_status(
             observation, preferred_url=str(task.get("ci_run_url") or ""), waiting_on=waiting_on,
             failed_attempts=failed_attempts,
             require_dev_checks=_requires_dev_mandatory_checks(config, observation),
+            merged_pr_repo=repo if verify_merged_pr else "",
             excluded_run_ids=excluded_run_ids)
         if observation.get("workflowRunLookupFailed"):
             # Isolate it exactly like any other single-candidate read
@@ -4553,7 +4885,6 @@ def reconcile_candidate_lifecycle(
         # either straight through as `merge_sha` let `command_reconcile_candidate`
         # record the task `done` with a fabricated merge SHA before any real
         # merge happened (DEV-FIX-1992273A4B060926).
-        is_merged = str(observation.get("state") or "").upper() == "MERGED"
         merge_sha = merge_oid if is_merged and re.fullmatch(r"[0-9a-f]{40}", merge_oid) else ""
         if is_merged and not merge_sha:
             # `candidate_ci_status` maps any MERGED state straight to
@@ -4639,7 +4970,9 @@ def reconcile_candidate_lifecycle(
                 task.get("status") == "review"
                 and str(task.get("reviewed_sha") or "").strip() != candidate_sha
             )
-            running_stall = _running_stall_reason(observation, awaiting_review=awaiting_review) or unchanged_stall
+            running_stall = _running_stall_reason(
+                observation, awaiting_review=awaiting_review, waiting_on=waiting_on,
+            ) or unchanged_stall
         else:
             entry.pop("ci_unchanged", None)
             running_stall = None
