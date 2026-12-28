@@ -989,6 +989,79 @@ test("role-constrained stop selection, presence-only prompts, and 幾點鐘 arri
   }
 });
 
+test("current-location nouns, arrival-to-destination timing, and directional boarding questions select the asked slot", async (t) => {
+  for (const [firstQuestion, followUp, expected] of [
+    // Exact 20-case Codex2 §0.7 probe on d9c683ad64
+    ["請問上車地址", "您的目前位置是松壽路二十號對嗎", "pardon"],
+    ["請問上車地址", "松壽路二十號是您的目前位置對嗎", "pardon"],
+    ["", "您的目前位置是松壽路二十號對嗎", "pardon"],
+    ["", "請問您幾點需要到南港", "pardon"],
+    ["", "请问您几点需要到南港", "pardon"],
+    ["", "請問您要搭車去哪裡", "dropoff"],
+    ["", "請問您想坐車到哪裡", "dropoff"],
+    ["", "請問您要去哪裡搭車", "pickup"],
+    ["", "請問您要到哪裡坐車", "pickup"],
+    ["請問上車地址", "您的上車位置是松壽路二十號對嗎", "affirm"],
+    ["請問上車地址", "您目前在松壽路二十號對嗎", "pardon"],
+    ["請問上車地址", "您要在松壽路二十號上車對嗎", "affirm"],
+    ["", "請問您幾點需要上車", "timing"],
+    ["", "請問您幾點需要出發到南港", "timing"],
+    ["", "請問您幾點到南港", "pardon"],
+    ["", "請問您要去哪裡", "dropoff"],
+    ["", "請問您要從哪裡搭車到哪裡", "route"],
+    ["", "您要搭車去南港軟體園區二期對嗎", "dropoff"],
+    ["", "請問您目前在松壽路二十號對嗎", "pardon"],
+    ["", "您要在松壽路二十號上車對嗎", "pickup"],
+    // Adjacent current-location cases
+    ["請問上車地址", "您的現在位置是松壽路二十號對嗎", "pardon"],
+    ["請問上車地址", "请问您的当前位置是松寿路二十号对吗", "pardon"],
+    ["請問上車地址", "您的所在地是松壽路二十號對嗎", "pardon"],
+    ["", "請確認您的目前位置", "pardon"],
+    ["", "您的目前位置是南港軟體園區二期對嗎", "pardon"],
+    ["請問上車地址", "您的目前位置就是上車地點對嗎", "pardon"],
+    // Adjacent arrival-time vs departure-time cases
+    ["", "請問您幾點前需要到南港", "pardon"],
+    ["", "請問您幾點打算到目的地", "pardon"],
+    ["", "請問您幾點需要到園區街三號", "pardon"],
+    ["", "請問您幾點需要下車", "pardon"],
+    ["", "請問您搭車幾點需要到南港", "pardon"],
+    ["", "請問您幾點要搭車到南港", "timing"],
+    ["", "請問您幾點需要出發", "timing"],
+    // Adjacent directional boarding/origin/destination & swap cases
+    ["", "請問您搭車要去哪裡", "dropoff"],
+    ["", "請問您坐車要到哪裡", "dropoff"],
+    ["", "請問您要乘車去哪裡", "dropoff"],
+    ["", "請問您要出發去哪裡", "dropoff"],
+    ["", "請問您要搭車去什麼地方", "dropoff"],
+    ["", "請問您要去哪個地方搭車", "pickup"],
+    ["", "請問您要到哪邊坐車", "pickup"],
+    ["", "請問您搭車要在哪裡", "pickup"],
+    ["", "請問您要在哪裡搭車去哪裡", "route"],
+    ["", "請問您要去哪裡搭車到哪裡", "route"],
+    ["", "請問您要搭車去松壽路二十號對嗎", "correct"],
+    ["", "請問您要到南港軟體園區二期搭車對嗎", "correct"],
+  ]) {
+    const s = await open(t, false);
+    if (firstQuestion) {
+      s.heard = firstQuestion;
+      const prev = await s.reply();
+      assert.equal(prev.status, "would_play", firstQuestion);
+      s.receive(false, wav, prev.transcoded_sha256);
+    }
+    s.heard = followUp;
+    const row = await s.reply();
+    const media = auxRow(expected).media;
+    assert.deepEqual(
+      [row.branch, row.status, row.transcoded_sha256],
+      [expected, media ? "would_play" : "blocked", media?.transcoded_sha256],
+      firstQuestion + "|" + followUp,
+    );
+    if (!media) assert.equal(row.reason, "missing_branch_audio", followUp);
+    assert.notEqual(row.transcoded_sha256, confirm.sha256, followUp);
+    assert.notEqual(row.transcoded_sha256, request.sha256, followUp);
+  }
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",
