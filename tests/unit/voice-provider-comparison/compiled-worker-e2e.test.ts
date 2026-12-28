@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  readSync,
   readdirSync,
   rmSync,
   writeFileSync,
@@ -37,6 +38,7 @@ import {
   buildCleanWorkerForCandidate,
   createLiveVoiceComparisonDriver,
   handleWorkerUsageIpcMessage,
+  sendComparisonWorkerIpc,
   resolveRepoCandidateSha,
   verifyCompiledWorkerProvenance,
   // @ts-expect-error -- untyped harness module
@@ -97,6 +99,83 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
     );
     buildCleanWorkerForCandidate(REPO_ROOT);
   }, 180_000);
+
+  it("force-close IPC delivery handles a child that exits before the write callback without changing metering", async () => {
+    for (const premature of [false, true]) {
+      const callId = `offline-ipc-${premature}`;
+      const meter = new CostMeter({
+        provider: "openai_realtime", modelId: "gpt-realtime-2.1", capUsd: 5, maxCalls: 1,
+      });
+      const child = spawn(process.execPath, ["-e", `
+        const stop = () => { process.disconnect(); require('fs').writeSync(4, 'X'); };
+        if (!${premature}) process.once('message', msg => {
+          if (msg.kind === 'force_close_provider_connections') stop();
+        });
+        process.send({kind:'provider_connection_open', connection_id:'stub'});
+        process.send({kind:'provider_connection_close', connection_id:'stub'}, () => {
+          if (${premature}) stop();
+        });
+      `], { env: {}, stdio: ["ignore", "ignore", "inherit", "ipc", "pipe"] });
+      const errors: string[] = [];
+      child.on("error", (err: NodeJS.ErrnoException) => errors.push(err.code ?? String(err)));
+      const closed = new Promise<number | null>(resolve => child.once("close", resolve));
+      const pending: Promise<boolean>[] = [];
+      let connectedAtSend = false;
+      expect(meter.beginCall(callId, {
+        onForceHangup: (reason: string) => {
+          pending.push(sendComparisonWorkerIpc(child, {
+            kind: "force_close_provider_connections", reason,
+          }, { teardown: true }));
+        },
+      }).ok).toBe(true);
+      meter.recordUsageEvent(callId, { input_tokens: 90, output_tokens: 10, total_tokens: 100 });
+      child.on("message", (msg: Record<string, unknown>) => {
+        if (msg.kind === "provider_connection_close") {
+          if (premature) {
+            const gate = (child.stdio[4] as NodeJS.ReadableStream & { _handle: { fd: number; setBlocking(v: boolean): void } })._handle;
+            gate.setBlocking(true);
+            const buf = Buffer.alloc(1);
+            expect(readSync(gate.fd, buf, 0, 1, null)).toBe(1);
+            expect(buf.toString()).toBe("X");
+          }
+          connectedAtSend = child.connected;
+        }
+        handleWorkerUsageIpcMessage(child, msg, {
+          activeCallId: callId,
+          recordObservation: (obs: Record<string, unknown>) => meter.recordProviderObservation(callId, obs),
+        });
+      });
+      try {
+        expect(await closed).toBe(0);
+        await Promise.all(pending);
+        const spentBeforeEnd = meter.spentUsd;
+        const end = meter.endCall(callId, { connectedToProvider: true });
+        expect({ connectedAtSend, errors, stopped: meter.stopped,
+          reason: meter.stopReason, spentBeforeEnd, spentAfterEnd: meter.spentUsd,
+          unmetered: end.callSummary.unmetered_connections,
+        }).toEqual({ connectedAtSend: true, errors: [], stopped: true,
+          reason: "unmetered_provider_connection", spentBeforeEnd: 0.05352,
+          spentAfterEnd: 0.05352, unmetered: 1,
+        });
+      } finally {
+        if (child.exitCode === null) child.kill("SIGKILL");
+      }
+    }
+  });
+
+  it("IPC delivery does not hide unrelated errors or a write failure on a live channel", async () => {
+    for (const code of ["EACCES", "EPIPE"]) {
+      const fake = {
+        connected: true, exitCode: null, signalCode: null,
+        send(_msg: unknown, cb: (err: Error) => void) {
+          cb(Object.assign(new Error("unexpected IPC write"), { code }));
+        },
+        once() { return this; }, off() { return this; },
+      };
+      await expect(sendComparisonWorkerIpc(fake, { kind: "force_close_provider_connections" },
+        { teardown: true })).rejects.toThrow("unexpected IPC write");
+    }
+  });
 
   it("F1+F3: runs compiled worker against local fake providers for both OpenAI and Gemini with zero paid calls and forwards real usage via preload IPC", async () => {
     const dir = makeTempDir("drts-vpc-e2e-");
@@ -1391,18 +1470,12 @@ FakeSocket.instances = [];
           googleLedger,
         });
         const callId = "CALL_R6_1";
+        const pendingSends: Promise<boolean>[] = [];
         const beginRes = meter.beginCall(callId, {
           onForceHangup: (reason: string) => {
-            if (child?.connected) {
-              try {
-                child.send({
-                  kind: "force_close_provider_connections",
-                  reason,
-                });
-              } catch {
-                // ignore
-              }
-            }
+            if (child) pendingSends.push(sendComparisonWorkerIpc(child, {
+              kind: "force_close_provider_connections", reason,
+            }, { teardown: true }));
           },
         });
         expect(beginRes.ok).toBe(true);
@@ -1477,32 +1550,28 @@ FakeSocket.instances = [];
             ipcBehavior === "bad_conn_reply" &&
             rec.kind === "provider_transcription_reserve"
           ) {
-            if (child?.connected) {
-              child.send({
-                kind: "provider_transcription_reserve_decision",
-                request_id: rec.request_id,
-                connection_id: "conn-mismatch",
-                call_id: callId,
-                ok: true,
-                reason: null,
-              });
-            }
+            if (child) pendingSends.push(sendComparisonWorkerIpc(child, {
+              kind: "provider_transcription_reserve_decision",
+              request_id: rec.request_id,
+              connection_id: "conn-mismatch",
+              call_id: callId,
+              ok: true,
+              reason: null,
+            }));
             return;
           }
           if (
             ipcBehavior === "missing_call_id_reply" &&
             rec.kind === "provider_transcription_reserve"
           ) {
-            if (child?.connected) {
-              child.send({
-                kind: "provider_transcription_reserve_decision",
-                request_id: rec.request_id,
-                connection_id: rec.connection_id,
-                call_id: null,
-                ok: true,
-                reason: null,
-              });
-            }
+            if (child) pendingSends.push(sendComparisonWorkerIpc(child, {
+              kind: "provider_transcription_reserve_decision",
+              request_id: rec.request_id,
+              connection_id: rec.connection_id,
+              call_id: null,
+              ok: true,
+              reason: null,
+            }));
             return;
           }
           handleWorkerUsageIpcMessage(child, rec, {
@@ -1516,6 +1585,7 @@ FakeSocket.instances = [];
           child?.once("exit", (code) => resolve(code));
         });
         expect(exitCode).toBe(0);
+        await Promise.all(pendingSends);
 
         const endRes = meter.endCall(callId, { connectedToProvider: true });
         const ledgerState = handle.getState();
@@ -2059,16 +2129,9 @@ function emit(sock, payload) {
         callDriver: {
           forceHangup: async (_callId: string, reason: string) => {
             forceHangupCount += 1;
-            if (activeChild?.connected) {
-              try {
-                activeChild.send({
-                  kind: "force_close_provider_connections",
-                  reason,
-                });
-              } catch {
-                // ignore
-              }
-            }
+            if (activeChild) await sendComparisonWorkerIpc(activeChild, {
+              kind: "force_close_provider_connections", reason,
+            }, { teardown: true });
           },
           runCallGroup: async ({
             provider,

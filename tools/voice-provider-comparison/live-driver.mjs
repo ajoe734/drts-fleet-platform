@@ -1668,6 +1668,39 @@ export async function startVoiceApiAccountingProxy({
  * so commits remain fail-closed unless locked reservation succeeded for the
  * matching call and connection.
  */
+// IPC send callbacks receive write errors asynchronously; connected is only a snapshot.
+// A failed teardown write is harmless ONLY once the child actually disconnected/exited.
+export async function sendComparisonWorkerIpc(worker, message, { teardown = false } = {}) {
+  if (!worker?.connected) {
+    if (teardown && worker && (worker.connected === false || worker.exitCode !== null)) return false;
+    throw new Error("comparison_worker_ipc_unavailable");
+  }
+  try {
+    await new Promise((resolve, reject) => {
+      worker.send(message, (err) => err ? reject(err) : resolve());
+    });
+    return true;
+  } catch (err) {
+    if (!teardown || !["EPIPE", "ERR_IPC_CHANNEL_CLOSED", "ERR_IPC_DISCONNECTED"].includes(err?.code)) throw err;
+    if (worker.connected && worker.exitCode === null && worker.signalCode === null) {
+      await new Promise((resolve) => {
+        const finish = () => { clearTimeout(timer); worker.off("disconnect", finish); worker.off("exit", finish); resolve(); };
+        const timer = setTimeout(finish, 200);
+        worker.once("disconnect", finish);
+        worker.once("exit", finish);
+      });
+    }
+    if (worker.connected && worker.exitCode === null && worker.signalCode === null) throw err;
+    return false;
+  }
+}
+
+// An unawaitable synchronous meter/proxy callback must never turn an unexpected
+// IPC write failure into a successful comparison or a silent CI green.
+function reportComparisonIpcFailure(err) {
+  queueMicrotask(() => { throw err; });
+}
+
 export function handleWorkerUsageIpcMessage(
   worker,
   msg,
@@ -1715,26 +1748,20 @@ export function handleWorkerUsageIpcMessage(
       (activeCallId === null || decisionCallId === activeCallId) &&
       (decision.connection_id === undefined ||
         decision.connection_id === msg.connection_id);
-    if (worker?.connected && typeof worker.send === "function") {
-      try {
-        worker.send(
-          {
-            kind: "provider_transcription_reserve_decision",
-            request_id: msg.request_id ?? null,
-            connection_id: msg.connection_id ?? null,
-            call_id: decisionCallId,
-            ok: approved,
-            reason: approved
-              ? null
-              : typeof decision?.reason === "string" && decision.reason
-                ? decision.reason
-                : "budget_exhausted_before_transcription",
-          },
-          () => {},
-        );
-      } catch {
-        // Child disconnected; preload fails closed on disconnect/timeout.
-      }
+    if (worker) {
+      void sendComparisonWorkerIpc(worker, {
+        kind: "provider_transcription_reserve_decision",
+        request_id: msg.request_id ?? null,
+        connection_id: msg.connection_id ?? null,
+        call_id: decisionCallId,
+        ok: approved,
+        reason: approved
+          ? null
+          : typeof decision?.reason === "string" && decision.reason
+            ? decision.reason
+            : "budget_exhausted_before_transcription",
+      }, { teardown: true }).catch(reportComparisonIpcFailure);
+      // Preload fails closed on confirmed disconnect/timeout; no retry.
     }
     return true;
   }
@@ -1878,18 +1905,15 @@ export function createLiveVoiceComparisonDriver({
         }
       };
       rt.worker.on("message", onAck);
-      try {
-        rt.worker.send({
-          kind: "set_provider_egress_blocked",
-          blocked: Boolean(blocked),
-          reason: reason ?? "s7_kill_switch_zero_egress",
-        });
-      } catch (err) {
+      void sendComparisonWorkerIpc(rt.worker, {
+        kind: "set_provider_egress_blocked",
+        blocked: Boolean(blocked),
+        reason: reason ?? "s7_kill_switch_zero_egress",
+      }, { teardown: !blocked }).catch((err) => {
         clearTimeout(timer);
         rt.worker.off("message", onAck);
-        if (blocked) reject(err);
-        else resolve();
-      }
+        reject(err);
+      });
     });
   }
 
@@ -1909,16 +1933,12 @@ export function createLiveVoiceComparisonDriver({
       }
       activeChannelId = null;
     }
-    if (runtime?.worker?.connected) {
-      try {
-        runtime.worker.send({
-          kind: "force_close_provider_connections",
-          call_id: activeCallId,
-          reason,
-        });
-      } catch {
-        // ignore
-      }
+    if (runtime?.worker) {
+      void sendComparisonWorkerIpc(runtime.worker, {
+        kind: "force_close_provider_connections",
+        call_id: activeCallId,
+        reason,
+      }, { teardown: true }).catch(reportComparisonIpcFailure);
     }
   }
 
@@ -2179,16 +2199,10 @@ export function createLiveVoiceComparisonDriver({
     if (!runtime) return;
     const r = runtime;
     runtime = null;
-    try {
-      if (r.worker.connected) {
-        r.worker.send({
-          kind: "force_close_provider_connections",
-          reason: "runtime_shutdown",
-        });
-      }
-    } catch {
-      // Ignore IPC teardown errors.
-    }
+    await sendComparisonWorkerIpc(r.worker, {
+      kind: "force_close_provider_connections",
+      reason: "runtime_shutdown",
+    }, { teardown: true });
     try {
       if (r.worker.exitCode === null && !r.worker.killed) {
         r.worker.kill("SIGTERM");
@@ -2375,16 +2389,12 @@ export function createLiveVoiceComparisonDriver({
         }
         activeChannelId = null;
       }
-      if (runtime?.worker?.connected) {
-        try {
-          runtime.worker.send({
-            kind: "force_close_provider_connections",
-            call_id: callId,
-            reason,
-          });
-        } catch {
-          // ignore
-        }
+      if (runtime?.worker) {
+        await sendComparisonWorkerIpc(runtime.worker, {
+          kind: "force_close_provider_connections",
+          call_id: callId,
+          reason,
+        }, { teardown: true });
       }
     },
     async forceTerminate() {
