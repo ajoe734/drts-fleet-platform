@@ -974,3 +974,30 @@ test("step 3 requires the recording receipt already verified by step 2", async (
   );
   assert.equal(result.recordingRefSha256, receipt.recordingRefSha256);
 });
+
+test("the refused batch line still needs its own stable recording and zero dispatch", async () => {
+  const b = exampleBooking();
+  await b.present();
+  b.reject();
+  const read = (trace = {}) =>
+    b.readback.verifyRefusalRecording(undefined, trace, 0);
+  await assert.rejects(read(), /missing_refusal/);
+  await b.readback.booking(b.answer);
+  b.settlement.report.order_bound = null;
+  b.settlement.report.dispatch = null;
+  const trace = {};
+  await read(trace);
+  assert.equal(trace.recordingRefSha256, digestBytes("manifest"));
+  assert.match(trace.closure, /^[a-f0-9]{64}$/u);
+  b.settlement.report.dispatch = "pending";
+  await assert.rejects(read(), /unexpected_booking/);
+  b.settlement.report.dispatch = null;
+  b.settlement.evidenceRef = "another";
+  await assert.rejects(read(), /lost_recording/);
+  b.settlement.evidenceRef = "manifest";
+  b.counts.orders = 1;
+  await assert.rejects(read(), /unexpected_booking/);
+  b.counts.orders = 0;
+  b.journal.length = 0;
+  await assert.rejects(read(), /lost_recording/);
+});

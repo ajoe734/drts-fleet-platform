@@ -3,6 +3,7 @@
 // the HTTP answers and the PBX package are doubles, so nothing real is started.
 // The real run is isolated-check.mjs.
 import assert from "node:assert/strict";
+import { batchLine } from "./booking-integration.mjs";
 import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
@@ -267,7 +268,7 @@ function world(behaviour = {}, limits = {}) {
     withTransaction: (use) => use("transaction"),
   };
   const fixture = {
-    dnis: "700200000001",
+    dnis: behaviour.dnis ?? "700200000001",
     lineBindingId: "booking-line",
     providerAccountId: "spike-endpoint",
     tenantId: "tenant",
@@ -1559,4 +1560,55 @@ test("a different value stops the comparison at api_db", async () => {
   assert.equal(result.firstFailure.error.reason, "dataSha256_mismatch");
   assert.deepEqual(reached, []);
   assertNothingLeft(outside);
+});
+
+test("the measurement and both batches stage the same numbered local extensions", async () => {
+  const lines = [0, 1, 2].map((i) => batchLine(candidateSha, i));
+  const outside = world({ dnis: lines[0] });
+  Object.assign(outside.system.environment, {
+    VOICE_COMPOSE_LOCAL_CONCURRENT: "1",
+    VOICE_ISOLATED_CANDIDATE_SHA: candidateSha,
+  });
+  let config;
+  const result = await runStages(outside, {
+    whileReady: () => {
+      config = readFileSync(
+        join(outside.work, "pbx/etc/extensions.conf"),
+        "utf8",
+      );
+    },
+  });
+  assertNothingLeft(outside);
+  assert.equal(result.status, "ready");
+  for (const [slot, dnis] of lines.entries()) {
+    const extension = "media-spike" + (slot ? "-" + slot : "");
+    assert.equal(
+      config.split(
+        "exten => " +
+          extension +
+          ",1,Stasis(media-spike," +
+          dnis +
+          ",+886900000123)",
+      ).length,
+      2,
+    );
+  }
+  assert.ok(
+    config.includes(
+      "exten => media-spike/+886900000123,1,Stasis(media-spike,701" +
+        lines[0].slice(3),
+    ),
+  );
+});
+test("a malformed batch never falls back to a single booking", async () => {
+  const outside = world();
+  Object.assign(outside.system.environment, {
+    VOICE_COMPOSE_LOCAL_CONCURRENT: "1",
+    VOICE_ISOLATED_CANDIDATE_SHA: candidateSha,
+    VOICE_COMPOSE_PRIVATE_BATCH: JSON.stringify({ inputs: [] }),
+  });
+  const result = await runStages(outside);
+  assertNothingLeft(outside);
+  assert.equal(result.firstFailure.stageId, "api_db");
+  assert.equal(outside.seen.started.length, 0);
 });

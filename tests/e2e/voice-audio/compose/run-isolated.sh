@@ -11,6 +11,11 @@ if (( $# < 3 || $# > 4 )); then
   echo "Usage: $0 NEW_PRIVATE_EVIDENCE_DIRECTORY PBX_PACKAGE BUILD_DIRECTORY [BUILDX_BUILDER]" >&2
   exit 2
 fi
+concurrent=${VOICE_COMPOSE_LOCAL_CONCURRENT:-0}
+case "$concurrent" in
+  0|1) ;;
+  *) echo "Invalid local concurrent diagnostic selection." >&2; exit 2 ;;
+esac
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 voice=tests/e2e/voice-audio
 evidence=$1
@@ -207,6 +212,7 @@ docker exec \
   --env VOICE_COMPOSE_SOURCE="$build/$voice" \
   --env VOICE_COMPOSE_WORK=/work \
   --env VOICE_COMPOSE_WORK_SOURCE="$work/pbx-work" \
+  --env VOICE_COMPOSE_LOCAL_CONCURRENT="$concurrent" \
   --env VOICE_COMPOSE_LOGS=/evidence/logs \
   "$run" timeout -k 5s 900s bash -euo pipefail -c '
     if [[ $(ls /sys/class/net) != lo || -n $(ip route) ]]; then

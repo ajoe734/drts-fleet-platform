@@ -14,12 +14,17 @@ import { bookingInput } from "./dispatch-isolation.mjs";
 import { bookingBarrier } from "./drive-call.mjs";
 import { loadSmokePlan, SMOKE_STEP_IDS } from "./smoke-plan.mjs";
 import {
+  artifactRef,
+  fixtureSha256,
   digestBytes,
   manifestSha256,
   DETERMINISTIC,
 } from "../evidence/format.mjs";
 import { voice } from "../faults/isolated/provider-peer.mjs";
 import {
+  batchScopes,
+  verifyBatchPair,
+  saveBatchEvents,
   batchLine,
   readBookingBatch,
   withBatchDatabases,
@@ -525,7 +530,7 @@ test("a batch frees all three leases on a mid-call error", async () => {
   assert.deepEqual(finished, opened);
   await assert.rejects(withBatchDatabases(create, {}, () => {}, 4));
 });
-test("only a fully released blocked report for the same candidate has local credit", () => {
+function localReport() {
   const candidateSha = "9".repeat(40);
   const entry = {
     status: "blocked",
@@ -556,6 +561,11 @@ test("only a fully released blocked report for the same candidate has local cred
   entry.cleanup = entry.stages
     .map((s) => ({ ...s, status: "released" }))
     .reverse();
+  return entry;
+}
+test("only a fully released blocked report for the same candidate has local credit", () => {
+  const entry = localReport();
+  const { candidateSha } = entry;
   batchEntry(entry, candidateSha);
   for (const change of [
     (r) => (r.runId = null),
@@ -916,3 +926,182 @@ for (const failure of [1, 2, 3]) {
     },
   );
 }
+
+function testScope() {
+  return {
+    candidateSha: localReport().candidateSha,
+    candidateIdHash: digestBytes("sha"),
+    apiImageDigest: "sha256:" + digestBytes("api"),
+    workerImageDigest: "sha256:" + digestBytes("worker"),
+    pbxPackageDigest: "sha256:" + digestBytes("asterisk"),
+    pbxModuleManifest: artifactRef(digestBytes("modules")),
+    schemaVersion: "1",
+    migrationSha256: digestBytes("schema"),
+    fixtureSha256,
+    dataSha256: digestBytes("data"),
+    configSha256: digestBytes("config"),
+    corpusSha256: digestBytes("corpus"),
+    promptSha256: digestBytes("prompt"),
+    toolSchemaSha256: digestBytes("tools"),
+    environment: "isolated_hosted",
+    runNamespaceHash: digestBytes("measurement"),
+    evidenceClass: DETERMINISTIC,
+    provider: "deterministic",
+    model: "scripted",
+    region: "offline",
+    protocol: "ga",
+    profile: "media_only_deterministic",
+    audioProfile: {
+      codec: "PCMU",
+      sampleRateHz: 8000,
+      channels: 1,
+      packetizationMs: 20,
+    },
+    costCeilingUsdMicros: 0,
+  };
+}
+test("same build, corpus and resource scope for both batches before SIP", () => {
+  const measured = testScope();
+  const ns = [digestBytes("first"), digestBytes("second")];
+  const scopes = batchScopes(measured, ns);
+  const restore = (scope) => ({
+    ...scope,
+    runNamespaceHash: measured.runNamespaceHash,
+  });
+  assert.deepEqual(scopes.map(restore), [measured, measured]);
+  for (const bad of [
+    { region: "live" },
+    { costCeilingUsdMicros: 1 },
+    { provider: "openai_realtime" },
+    { corpusSha256: "" },
+    { workerImageDigest: "latest" },
+  ])
+    assert.throws(() => batchScopes({ ...measured, ...bad }, ns));
+  for (const ids of [
+    [ns[0]],
+    [ns[0], ns[0]],
+    [measured.runNamespaceHash, ns[0]],
+  ])
+    assert.throws(() => batchScopes(measured, ids));
+});
+test("two successful summaries cannot be spliced across builds, calls or scopes", () => {
+  const scopes = batchScopes(testScope(), [
+    digestBytes("first"),
+    digestBytes("second"),
+  ]);
+  const results = scopes.map((scope, i) => {
+    const target = i + 2;
+    const fields = (names) =>
+      Object.fromEntries(
+        names.map((k) => [k + "Sha256", digestBytes(randomUUID())]),
+      );
+    return {
+      entry: localReport(),
+      namespace: scope.runNamespaceHash,
+      scopeSha256: manifestSha256(scope),
+      totals: {
+        candidateSha: scope.candidateSha,
+        batchId: randomUUID(),
+        clockId: "same",
+        target,
+        consent: i + 1,
+        refusal: 1,
+        overlapUs: 15,
+        livePasses: 0,
+        totals: Object.fromEntries(
+          [
+            "orders",
+            "jobs",
+            "assignments",
+            "tasks",
+            "dispatch",
+            "receipts",
+            "consumed",
+          ].map((k) => [k, i + 1]),
+        ),
+      },
+      calls: Array.from({ length: target }, (_, slot) => ({
+        pre: fields([
+          "runId",
+          "scopeId",
+          "driverId",
+          "vehicleId",
+          "databaseName",
+          "databaseOid",
+          "callBinding",
+          "allowlist",
+        ]),
+        observed: {
+          ...fields([
+            "callId",
+            "voiceSessionId",
+            "recordingId",
+            "confirmationId",
+            "proposalId",
+            "intentId",
+            "manifest",
+            "orderId",
+            "dispatchJobId",
+            "assignmentId",
+            "taskId",
+          ]),
+          decision: slot === i + 1 ? "refusal" : "consent",
+        },
+      })),
+    };
+  });
+  assert.equal(verifyBatchPair(scopes, results), true);
+  assert.throws(() => verifyBatchPair(scopes, results.slice(0, 1)));
+  for (const bad of [
+    { corpusSha256: digestBytes("new") },
+    { apiImageDigest: "sha256:" + digestBytes("other") },
+    { candidateSha: "b".repeat(40) },
+  ]) {
+    const mixed = [scopes[0], { ...scopes[1], ...bad }];
+    assert.throws(() =>
+      verifyBatchPair(mixed, [
+        results[0],
+        { ...results[1], scopeSha256: manifestSha256(mixed[1]) },
+      ]),
+    );
+  }
+  for (const alter of [
+    ([a, b]) => (b.entry.runId = a.entry.runId),
+    ([a, b]) => (b.totals.batchId = a.totals.batchId),
+    ([a, b]) => (b.calls[0].pre = a.calls[0].pre),
+    ([a, b]) =>
+      (b.calls[0].observed.recordingIdSha256 =
+        a.calls[0].observed.recordingIdSha256),
+    ([a, b]) =>
+      (b.calls[0].observed.orderIdSha256 = a.calls[0].observed.orderIdSha256),
+    ([, b]) => (b.totals.clockId = "other"),
+    ([, b]) => (b.totals.totals.tasks = 1),
+    ([, b]) => (b.totals.overlapUs = 0),
+    ([, b]) => b.calls.pop(),
+  ]) {
+    const copy = structuredClone(results);
+    alter(copy);
+    assert.throws(() => verifyBatchPair(scopes, copy));
+  }
+});
+test("raw UA microseconds are private and must belong to that exact slot", (t) => {
+  const { batch } = armedBatch(t);
+  const events = batch.lines.map(({ input }, i) => [
+    { type: "calling", call_id: input.callBinding, at_us: 1 + i },
+    { type: "answered", status: 200, at_us: 4 + i },
+    { type: "ended", at_us: 9 + i },
+  ]);
+  const pbx = { channels: 0, calls: 0, bridges: 0 };
+  for (const invalid of [
+    events.toReversed(),
+    events.slice(0, 1),
+    events.with(0, events[1]),
+    events.with(0, events[0].toReversed()),
+  ])
+    assert.throws(() => saveBatchEvents(batch, invalid, pbx));
+  saveBatchEvents(batch, events, pbx);
+  const path = join(batch.folder, "events.json");
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(readFileSync(path)).events, events);
+  assert.throws(() => saveBatchEvents(batch, events, pbx), /EEXIST/u);
+});

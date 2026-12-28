@@ -35,6 +35,7 @@ import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
+  scopeShape,
   artifactRef,
   digestBytes,
   DETERMINISTIC,
@@ -184,6 +185,7 @@ export function checkTurns(packets, request, readback, decision, reply) {
 
 export function completedPlayback({
   pcap,
+  rtp = 16000,
   wire,
   notes,
   frames,
@@ -213,9 +215,9 @@ export function completedPlayback({
   );
   const render = wire.rendered(slot.confirmation_id, notes);
   const datagrams = readUdpDatagrams(wholeRecords(readFileSync(pcap)));
-  const port = datagrams.find((d) => d.from === 16000)?.to;
+  const port = datagrams.find((d) => d.from === rtp)?.to;
   const incoming = datagrams
-    .filter((d) => d.to === 16000 && d.from === port)
+    .filter((d) => d.to === rtp && d.from === port)
     .map((d) => decodeRtpPacket(d.payload));
   const received = contiguousPlayback(incoming, render.renderedPcmu);
   // The marker is active right up to both edges. A UA frame straddling
@@ -1305,4 +1307,93 @@ export async function withBookingBatch(
       })),
     })),
   };
+}
+
+// The namespace is the only scope field allowed to vary. Freeze both
+// requests before either call group can acquire an API or a PBX.
+export function batchScopes(measured, namespaces) {
+  scopeShape(measured, "batch");
+  need(
+    namespaces.length === 2 &&
+      new Set([measured.runNamespaceHash, ...namespaces]).size === 3 &&
+      namespaces.every(key) &&
+      measured.provider === "deterministic" &&
+      measured.environment === "isolated_hosted" &&
+      measured.evidenceClass === DETERMINISTIC &&
+      measured.costCeilingUsdMicros === 0 &&
+      measured.profile === "media_only_deterministic" &&
+      measured.region === "offline" &&
+      !measured.executionAuthorization &&
+      !measured.budgetReservation,
+    "unmeasured_batch",
+  );
+  return Object.freeze(
+    namespaces.map((runNamespaceHash) =>
+      Object.freeze({ ...measured, runNamespaceHash }),
+    ),
+  );
+}
+
+export function verifyBatchPair(scopes, results) {
+  need(scopes.length === 2 && results.length === 2, "missing_batch");
+  const seen = new Set();
+  const unique = (name, value) => {
+    need(value && !seen.has(name + value), "reused_batch_identity");
+    seen.add(name + value);
+  };
+  const { runNamespaceHash: first, ...reference } = scopes[0];
+  need(key(first), "invalid_batch");
+  for (const [i, scope] of scopes.entries()) {
+    const { runNamespaceHash, ...other } = scope;
+    scopeShape(scope, "batch");
+    const { entry, totals, calls, namespace, scopeSha256 } = results[i];
+    batchEntry(entry, scope.candidateSha);
+    need(
+      isDeepStrictEqual(reference, other) &&
+        key(namespace) &&
+        namespace === runNamespaceHash &&
+        scopeSha256 === manifestSha256(scope) &&
+        totals.candidateSha === scope.candidateSha &&
+        totals.clockId === results[0].totals.clockId &&
+        totals.target === i + 2 &&
+        totals.consent === i + 1 &&
+        totals.refusal === 1 &&
+        totals.overlapUs > 0 &&
+        totals.livePasses === 0 &&
+        calls.length === totals.target,
+      "batch_mismatch",
+    );
+    need(
+      calls.filter((c) => c.observed.decision === "consent").length ===
+        totals.consent &&
+        calls.filter((c) => c.observed.decision === "refusal").length === 1 &&
+        effectNames.every((k) => totals.totals[k] === totals.consent),
+      "batch_mismatch",
+    );
+    unique("namespace", namespace);
+    unique("run", entry.runId);
+    unique("batch", totals.batchId);
+    for (const call of calls) {
+      for (const k of singleHashes) unique(k, call.pre[k]);
+      for (const k of [
+        "callIdSha256",
+        "voiceSessionIdSha256",
+        "recordingIdSha256",
+        "confirmationIdSha256",
+        "proposalIdSha256",
+        "intentIdSha256",
+        "manifestSha256",
+      ])
+        unique(k, call.observed[k]);
+      if (call.observed.decision === "consent")
+        for (const k of [
+          "orderIdSha256",
+          "dispatchJobIdSha256",
+          "assignmentIdSha256",
+          "taskIdSha256",
+        ])
+          unique(k, call.observed[k]);
+    }
+  }
+  return true;
 }

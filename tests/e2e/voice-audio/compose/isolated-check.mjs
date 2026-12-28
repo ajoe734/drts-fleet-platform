@@ -13,6 +13,9 @@ import {
 } from "../evidence/format.mjs";
 import { withBookingPair } from "./dispatch-isolation.mjs";
 import {
+  batchScopes,
+  verifyBatchPair,
+  withBookingBatch,
   archiveDiagnostic,
   checkSameBooking,
   checkRefusalRun,
@@ -277,7 +280,12 @@ async function runStages(approvedScope) {
 }
 
 /** The real entry point with a request that is valid in every other way. */
-async function runEntryPoint(approvedScope, variant = "", pairInput = "") {
+async function runEntryPoint(
+  approvedScope,
+  variant = "",
+  pairInput = "",
+  batchInput = "",
+) {
   const path = variant ? `${variant}-scope.json` : "scope.json";
   save(path, approvedScope);
   const outcome = await run(
@@ -291,6 +299,7 @@ async function runEntryPoint(approvedScope, variant = "", pairInput = "") {
     {
       env: {
         ...env,
+        VOICE_COMPOSE_PRIVATE_BATCH: batchInput,
         VOICE_COMPOSE_DISPATCH_PAIR: pairInput,
         VOICE_COMPOSE_FAULT: variant === "cut" ? "cut_return" : "",
         VOICE_COMPOSE_REJECTION_DIAGNOSTIC: variant === "refusal" ? "1" : "",
@@ -300,7 +309,7 @@ async function runEntryPoint(approvedScope, variant = "", pairInput = "") {
     ({ stdout }) => ({ exitCode: 0, stdout }),
     ({ code, stdout }) => ({ exitCode: code, stdout }),
   );
-  return { exitCode: outcome.exitCode, ...JSON.parse(outcome.stdout) };
+  return { ...JSON.parse(outcome.stdout), exitCode: outcome.exitCode };
 }
 
 /** Where each pinned field stands. A value is only ever one that was read. */
@@ -482,7 +491,7 @@ if (Object.values(checks).every(Boolean)) {
 }
 checks.dispatchIsolation =
   isolation?.candidateSha === candidateSha && Boolean(isolation);
-const after = await inventory();
+const afterSingle = await inventory();
 const media =
   entryPoint && `${env.VOICE_COMPOSE_LOGS}/call-${entryPoint.runId}/media.json`;
 checks.pinned =
@@ -557,7 +566,7 @@ try {
   refusalFailure = error.code ?? "missing_refusal_evidence";
 }
 checks.nothingWrittenToStdout = stdoutWrites === 0;
-checks.nothingLeftAtTheEnd = isDeepStrictEqual(before, after);
+checks.nothingLeftAtTheEnd = isDeepStrictEqual(before, afterSingle);
 checks.noSecretInEvidence = filesWithSecrets(evidence).length === 0;
 let diagnosticArchive = null;
 let archiveFailure = null;
@@ -586,9 +595,77 @@ if (Object.values(checks).every(Boolean)) {
   }
 }
 checks.privateDiagnostic = Boolean(diagnosticArchive);
+// Preserve all three original diagnostics and their archive. Recheck the
+// same 19 pins through run.mjs for each independent batch.
+const batches = [];
+let batchFailure;
+if (env.VOICE_COMPOSE_LOCAL_CONCURRENT === "1") {
+  checks.concurrent = false;
+  try {
+    if (
+      !frozen ||
+      !checks.dispatchIsolation ||
+      !checks.nothingLeftAtTheEnd ||
+      !checks.privateDiagnostic
+    )
+      throw new Error("missing_controls");
+    const scopes = batchScopes(frozen, [
+      randomBytes(32).toString("hex"),
+      randomBytes(32).toString("hex"),
+    ]);
+    const results = [];
+    for (const [i, scope] of scopes.entries()) {
+      const size = i + 2;
+      const record = { size, namespace: scope.runNamespaceHash };
+      batches.push(record);
+      try {
+        if (!isDeepStrictEqual(before, await inventory()))
+          throw new Error("dirty_batch");
+        const result = await withBookingBatch(
+          {
+            scope,
+            product: isolatedSystem.loadProduct(),
+            environment: env,
+            policy: () => recordingPolicy({}),
+            size,
+            inventory,
+          },
+          async (wire) => {
+            const entry = await runEntryPoint(scope, "batch-" + size, "", wire);
+            save("batch-" + size + "-entry.json", entry);
+            record.runId = entry.runId;
+            return entry;
+          },
+        );
+        save("batch-" + size + ".json", result);
+        record.totals = result.totals;
+        results.push(result);
+      } catch (error) {
+        record.failure = batchReason(error);
+      }
+      record.after = await inventory();
+      if (!isDeepStrictEqual(before, record.after))
+        throw new Error("cleanup_incomplete");
+    }
+    checks.concurrent = verifyBatchPair(scopes, results);
+  } catch (error) {
+    batchFailure = batchReason(error);
+  }
+}
+function batchReason(error) {
+  const slug = (v) =>
+    typeof v === "string" && /^[a-z_]{1,64}$/u.test(v) ? v : undefined;
+  return slug(error?.code) ?? slug(error?.message) ?? "batch_failed";
+}
+const after = batches.length ? await inventory() : afterSingle;
+checks.nothingLeftAtTheEnd &&= isDeepStrictEqual(before, after);
+checks.nothingWrittenToStdout &&= stdoutWrites === 0;
 checks.noSecretInEvidence &&= filesWithSecrets(evidence).length === 0;
 save("receipt.json", {
   diagnosticArchive,
+  ...(env.VOICE_COMPOSE_LOCAL_CONCURRENT === "1"
+    ? { batches, batchFailure }
+    : {}),
   archiveFailure,
   startedAt,
   finishedAt: new Date().toISOString(),
@@ -610,6 +687,7 @@ console.log(
   JSON.stringify(
     {
       failed,
+      batchFailure,
       archiveFailure,
       isolationFailure,
       missing,
