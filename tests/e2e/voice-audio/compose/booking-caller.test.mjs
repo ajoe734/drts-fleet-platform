@@ -1351,6 +1351,101 @@ test("clause-local pickup/dropoff follow actions, road WH-forms, and newline pau
   }
 });
 
+test("agent follow-up remarks, unpunctuated new questions, and ambiguous directional WH tails never substitute pickup or dropoff", async (t) => {
+  for (const [firstQuestion, followUp, expected] of [
+    // Exact Codex 35-case focused regression probe from PR #4923 rework (31ad476fea)
+    ["", "請問您要去哪裡", "dropoff"],
+    ["", "請問您要去哪裡我幫您叫車", "dropoff"],
+    ["", "請問您要去哪裡我直接幫您叫車", "dropoff"],
+    ["", "請問您要去哪裡，我直接幫您叫車", "dropoff"],
+    ["", "请问 您 要 去 哪里\n我 直接 帮 您 叫车", "dropoff"],
+    ["", "請問您要去哪裡我直接幫您安排", "dropoff"],
+    ["", "請問您要到哪裡我幫您安排接送", "dropoff"],
+    ["", "請問您上車後要去哪裡我直接幫您安排", "dropoff"],
+    ["請問幾位乘客", "請問您要去哪裡我直接幫您叫車", "dropoff"],
+    ["請問要去哪裡", "請問您要去哪裡我直接幫您叫車", "dropoff"],
+    ["", "請問司機要到哪裡比較方便接您", "pickup"],
+    ["", "請問到哪裡方便您下車", "dropoff"],
+    ["", "請問您要到哪條路上車", "pickup"],
+    ["", "請問您要到哪條路下車", "dropoff"],
+    ["", "请问 您 要 到 哪 条 路上 上去", "pardon"],
+    ["", "請問您現在在哪裡我直接幫您叫車", "pardon"],
+    ["", "請問您要到哪裡下車我直接幫您叫車", "dropoff"],
+    ["", "請問您要去南港軟體園區二期我直接幫您安排對嗎", "dropoff"],
+    ["", "請問您要去松壽路二十號我直接幫您安排對嗎", "correct"],
+    ["", "請問您要去松壽路二十號對嗎", "correct"],
+    ["", "請問您要去南港軟體園區二期對嗎", "dropoff"],
+    ["", "請問您要去哪裡我可以直接安排司機到松壽路二十號接您", "dropoff"],
+    ["", "請問您要去哪裡我可以安排司機到松壽路二十號接您", "dropoff"],
+    ["", "請問您要去哪裡我會請司機來接您", "dropoff"],
+    ["", "請問您要到哪個入口上車", "entrance"],
+    ["", "請問您有帶行李嗎", "needs"],
+    ["", "請問您的聯絡電話", "contact"],
+    ["請問幾位乘客", "一位乘客對嗎", "affirm"],
+    ["", "請問您要去哪裡搭車", "pickup"],
+    ["", "請問您要去哪裡讓司機直接接您上車", "pickup"],
+    ["", "好的目的地是南港請問上車地址是什麼", "pickup"],
+    ["", "好的目的地是南港請問上車地址是哪裡", "pickup"],
+    ["", "請問您要去哪裡\n上車地點是哪裡", "route"],
+    ["", "請問您希望幾點\n到南港", "pardon"],
+    ["", "請問您希望幾點\n出發", "timing"],
+    // Adjacent agent follow-up remarks (unpunctuated, comma, newline)
+    ["", "請問您要去哪裡我直接為您安排", "dropoff"],
+    ["", "請問您要去哪裡我直接幫你安排", "dropoff"],
+    ["", "請問您要去哪裡我馬上幫您叫車", "dropoff"],
+    ["", "請問您要去哪裡我們會請司機來接您", "dropoff"],
+    ["", "請問您要去哪裡這邊幫您安排", "dropoff"],
+    ["", "請問您要去哪裡，我會請司機來接您", "dropoff"],
+    ["", "請問您要去哪裡\n我會請司機來接您", "dropoff"],
+    // Explicit place + agent remarks (consistent and swapped)
+    ["", "請問您要去哪裡我可以直接安排司機到南港軟體園區二期接您", "correct"],
+    ["", "請問您要在松壽路二十號上車我直接幫您安排對嗎", "pickup"],
+    ["", "請問您要在南港軟體園區二期上車我直接幫您安排對嗎", "correct"],
+    ["", "請問您要去南港軟體園區二期\n我直接幫您安排對嗎", "dropoff"],
+    ["", "請問您要去松壽路二十號，我直接幫您安排對嗎", "correct"],
+    // Multi-turn with agent remarks
+    ["請問目的地", "請問您要去南港軟體園區二期我直接幫您安排對嗎", "pardon"],
+    ["請問上車地址", "請問您要去松壽路二十號我直接幫您安排對嗎", "correct"],
+    ["請問目的地", "好的目的地是南港請問上車地址是什麼", "pickup"],
+    // Unpunctuated new-question boundaries & immediate-timing remark guard
+    ["", "好的目的地是南港上車地址是什麼", "pickup"],
+    ["", "好的目的地是南港那請問上車地址是什麼", "pickup"],
+    ["", "好的上車地址是松壽路二十號請問目的地是什麼", "dropoff"],
+    ["", "請問您要去哪裡上車地址是什麼", "route"],
+    ["", "請問您現在在哪裡我馬上幫您叫車", "pardon"],
+    ["", "請問您現在在哪裡\n我直接幫您叫車", "pardon"],
+    // Ambiguous directional WH tails and clean positives
+    ["", "請問您要到哪條路上", "pardon"],
+    ["", "請問您要到哪裡上去", "pardon"],
+    ["", "請問您要去哪裡大車", "pardon"],
+    ["", "請問您要去哪裡呢", "dropoff"],
+    ["", "請問您要到哪個上車點", "pickup"],
+    ["", "請問您要到哪個下車點", "dropoff"],
+    ["", "請問司機要到哪裡直接接您上車", "pickup"],
+    ["", "請問您要到哪裡接一下", "pickup"],
+    ["", "請問您這邊要叫車去哪裡", "dropoff"],
+  ]) {
+    const s = await open(t, false);
+    if (firstQuestion) {
+      s.heard = firstQuestion;
+      const prev = await s.reply();
+      assert.equal(prev.status, "would_play", firstQuestion);
+      s.receive(false, wav, prev.transcoded_sha256);
+    }
+    s.heard = followUp;
+    const row = await s.reply();
+    const media = auxRow(expected).media;
+    assert.deepEqual(
+      [row.branch, row.status, row.transcoded_sha256],
+      [expected, media ? "would_play" : "blocked", media?.transcoded_sha256],
+      firstQuestion + "|" + followUp,
+    );
+    if (!media) assert.equal(row.reason, "missing_branch_audio", followUp);
+    assert.notEqual(row.transcoded_sha256, confirm.sha256, followUp);
+    assert.notEqual(row.transcoded_sha256, request.sha256, followUp);
+  }
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",

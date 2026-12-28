@@ -424,6 +424,11 @@ function splitClauses(text) {
       return merged;
     })
     .flatMap((part) => part.split(/(?<=(?:嗎|對不對))/u))
+    .flatMap((part) =>
+      part.split(
+        /(?<=.)(?=(?:(?:那|那麼|另外|還有)?(?:麻煩)?(?:想|再)?請問))(?<!(?:那|那麼|另外|還有|麻煩|想|再))/u,
+      ),
+    )
     .filter(Boolean);
 }
 function words(text) {
@@ -618,6 +623,21 @@ const DROPOFF_ROLE_NOUN =
   "(?:(?<!上)下車(?:的?" +
   STOP_NOUN_HEAD +
   ")|目的地(?:點|址)?|終點|(?:(?:要|想)?去|前往|抵達|到達)的(?:地點|地址|位置|地方|處))";
+const AGENT_REMARK_MOD =
+  "(?:這邊|這裡|這就|直接|先|再|就|現在|馬上|立即|立刻|稍後|待會兒?|等一?下|將會|將|會|可以|能夠|能|要|也|都)*";
+const AGENT_REMARK_BOUNDARY_RE = new RegExp(
+  "(?:(?:那|那麼)?" +
+    "(?:(?:我(?:們|這邊)?|(?<!您|你)這邊|客服|[系係]統)" +
+    AGENT_REMARK_MOD +
+    "(?:(?:幫|為|替)(?:您|你|乘客)|安排|派(?:車|遣|司機|師傅)|叫(?:車|司機|師傅)|(?:請|讓|叫|通知)(?:司機|師傅|車子?|駕駛)|處理|服務|下單|訂車|建單|送(?:您|你|乘客)|接送)" +
+    "|(?:直接|先|再|馬上|立即|立刻|稍後|待會兒?|等一?下|會|可以|能夠|能|就|這就)*(?:幫|為|替)(?:您|你|乘客)" +
+    "|(?:稍後|待會兒?|等一?下)(?:這邊)?會(?:幫|為|替|安排|派|請|叫|通知)))",
+  "u",
+);
+const AGENT_REMARK_START_RE = new RegExp(
+  "^" + AGENT_REMARK_BOUNDARY_RE.source,
+  "u",
+);
 const NEWLINE_HARD_END_RE = /(?:嗎|對不對|呢)$/u;
 const NEWLINE_PARTICLE_ONLY_RE =
   /^(?:嗎|呢|吧|喔|哦|對嗎|是嗎|沒錯嗎|正確嗎|對不對|是不是)$/u;
@@ -626,6 +646,8 @@ const NEWLINE_DANGLING_END_RE =
 const NEWLINE_NEW_CLAUSE_START_RE = new RegExp(
   "^(?:" +
     "(?:請問|想請問|再請問|另外|還有|那請問|那麻煩|麻煩(?:再|請問|確認|提供|告知)|好的|了解|明白|收到)" +
+    "|" +
+    AGENT_REMARK_BOUNDARY_RE.source +
     "|(?:幾點(?:鐘|幾分|半)?|幾時|什麼時候|何時|幾位|幾名|幾個?人|多少人|人數)" +
     "|(?:(?:是不是|是否)?(?:現在|馬上|立即|立刻|即時)(?:是不是|是否)?(?:要|想|打算|準備|需要|就)?(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘))" +
     "|(?:" +
@@ -660,12 +682,25 @@ const STRONG_DROPOFF_PRE_RE =
   /(?:前往|開往|開去|(?:送|載)(?:您|你|乘客)?(?:到|去))$/u;
 const ORIGIN_PRE_RE = /(?:從|由)$/u;
 const PICKUP_ACTION_RE =
-  /(?:接(?!著|續|下來|近|收|受|聽|通)|載(?!到|去)|等(?:候|待)?(?:您|你|乘客)(?!.{0,2}(?<!上)下車)|等(?:候|待)?(?:司機|師傅|車子?|計程車|駕駛)|等(?:客|車)|候車|上車|出發|搭車|乘車|坐車|搭乘)/u;
-const DROPOFF_ACTION_RE = /(?<!上)下車|抵達|到達|送到|送去|載到|載去/u;
+  /(?:(?<![直間轉連銜交承外內迎])接(?:客|人|載(?!(?:您|你|乘客)?(?:到|去|往|前往|過[去來]))|您|你|乘客|各位|大家|上車|走|一下|(?=$|[嗎呢吧喔哦對是]|比較|方便|才|最|會))|載(?:客|人|您|你|乘客)(?!(?:到|去|往|前往|過[去來]))|等(?:候|待)?(?:您|你|乘客)(?!.{0,2}(?<!上)下車)|等(?:候|待)?(?:司機|師傅|車子?|計程車|駕駛)|等(?:客|車)|候車|上車|出發|搭車|乘車|坐車|搭乘)/u;
+const DROPOFF_ACTION_RE =
+  /(?<!上)下車|抵達|到達|(?:送|載)(?:您|你|乘客)?(?:到|去)/u;
 const WH_SPATIAL_MODIFIER_RE =
   /(?:斜?對面|對街|旁邊|一旁|隔壁|附近|周邊|周圍|一帶|轉角|交叉口|路口|方向)/u;
 const AMBIGUOUS_DIRECTION_LEFT_RE = /(?:司機|師傅|駕駛)/u;
 const AMBIGUOUS_DIRECTION_FOLLOW_RE = /(?:方便|停靠|停車|臨停|好停|等)/u;
+const NEW_QUESTION_BOUNDARY_RE =
+  /(?:(?:那|那麼|另外|還有)?(?:麻煩)?(?:想|再)?請問|另外|還有|麻煩(?:提供|告知|確認|告訴我))/u;
+const PARTY_QUERY_BOUNDARY_RE = /(?:幾(?:位|名|個?人)|多少人|人數)/u;
+const NEW_STOP_ROLE_NOUN_RE = new RegExp(
+  "(?:(?:那|那麼|還有|另外|然後|以及|和|與|跟)?(?:(?:您|你)(?:這邊|這趟|這次|本次)?的?)?(?:" +
+    PICKUP_ROLE_NOUN +
+    "|" +
+    DROPOFF_ROLE_NOUN +
+    "))",
+  "u",
+);
+const SAFE_BARE_DIRECTION_FOLLOW_RE = /^(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
 const TRAILING_NEXT_STOP_CONNECTOR_RE = new RegExp(
   "(?:(?:再|然後|接著|並)?(?:前往|開往|開去|(?:送|載)(?:您|你|乘客)?(?:到|去)|抵達|到達|要去|去到|去|要到|到|往|從|由)|(?:" +
     PICKUP_ROLE_NOUN +
@@ -676,7 +711,7 @@ const TRAILING_NEXT_STOP_CONNECTOR_RE = new RegExp(
     STOP_LINK_PARTICLE +
     ")?|(?:(?<!上)下車|上車|出發|搭車|乘車|坐車|搭乘)(?:這邊|這裡|那邊|那裡)?" +
     STOP_LINK_PARTICLE +
-    ")$",
+    "|(?:那|那麼|然後|接著|並|還有|另外))$",
   "u",
 );
 const PRE_PICKUP_WH_RE = new RegExp(
@@ -701,19 +736,30 @@ function sliceFollowSegment(text, startIdx) {
   const rest = text.slice(startIdx);
   let endRel = rest.length;
   let bounded = false;
-  const placeMatch = PLACE_TOKEN_FIRST_RE.exec(rest);
-  if (placeMatch && placeMatch.index < endRel) {
-    endRel = placeMatch.index;
-    bounded = true;
+  for (const re of [
+    PLACE_TOKEN_FIRST_RE,
+    WH_PLACE_FIRST_RE,
+    TIME_QUERY_BOUNDARY_RE,
+    AGENT_REMARK_BOUNDARY_RE,
+    NEW_QUESTION_BOUNDARY_RE,
+    PARTY_QUERY_BOUNDARY_RE,
+  ]) {
+    const match = re.exec(rest);
+    if (match && match.index < endRel) {
+      endRel = match.index;
+      bounded = true;
+    }
   }
-  const whMatch = WH_PLACE_FIRST_RE.exec(rest);
-  if (whMatch && whMatch.index < endRel) {
-    endRel = whMatch.index;
-    bounded = true;
-  }
-  const timeMatch = TIME_QUERY_BOUNDARY_RE.exec(rest);
-  if (timeMatch && timeMatch.index < endRel) {
-    endRel = timeMatch.index;
+  const roleMatch = NEW_STOP_ROLE_NOUN_RE.exec(rest);
+  if (
+    roleMatch &&
+    roleMatch.index < endRel &&
+    !(
+      roleMatch.index > 0 &&
+      /^(?:一?[個處])(?:的)?$/u.test(rest.slice(0, roleMatch.index))
+    )
+  ) {
+    endRel = roleMatch.index;
     bounded = true;
   }
   const seg = rest.slice(0, endRel);
@@ -780,7 +826,8 @@ function scanWhPlaceAsks(clause) {
     if (DIRECTIONAL_PRE_RE.test(left)) {
       if (
         AMBIGUOUS_DIRECTION_LEFT_RE.test(left) ||
-        AMBIGUOUS_DIRECTION_FOLLOW_RE.test(follow)
+        AMBIGUOUS_DIRECTION_FOLLOW_RE.test(follow) ||
+        !SAFE_BARE_DIRECTION_FOLLOW_RE.test(follow)
       )
         ambiguous = true;
       else {
@@ -901,7 +948,7 @@ function hasSwappedStopRole(clauses) {
     "u",
   );
   const nextFieldRoleAskRe = new RegExp(
-    "^(?:" +
+    "^(?:(?:那|那麼|另外|還有)?(?:麻煩)?(?:想|再)?請問)?(?:(?:您|你)(?:這邊|這趟|這次|本次)?的?)?(?:" +
       PICKUP_ROLE_NOUN +
       "|" +
       DROPOFF_ROLE_NOUN +
@@ -1515,7 +1562,9 @@ function questionBranch(text, history) {
   const hasExplicitTimingAsk = explicitTimingAskRe.test(norm);
   const hasImmediateTimingClause = clauseMeta.some(
     ({ clause }) =>
-      !openWhCue.test(clause) && immediateTimingCueRe.test(clause),
+      !openWhCue.test(clause) &&
+      !AGENT_REMARK_START_RE.test(clause) &&
+      immediateTimingCueRe.test(clause),
   );
   const hasImmediateTimingQuestionClause = clauseMeta.some(
     ({ clause }) =>
