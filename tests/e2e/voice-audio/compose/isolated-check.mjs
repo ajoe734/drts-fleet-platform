@@ -1,5 +1,5 @@
-// Measure the isolated build once, then invoke the real CLI against those
-// measurements in a fresh database. Neither run grants hosted/live credit.
+// Measure the isolated build once, then invoke the real CLI in a fresh
+// database for each diagnostic. None grants hosted or live credit.
 import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -11,6 +11,8 @@ import {
   digestBytes,
   manifestSha256,
 } from "../evidence/format.mjs";
+import { confirmedBooking } from "./booking-consent.mjs";
+import { verifyRejection } from "./rejection-call.mjs";
 import { SMOKE_STEP_IDS } from "./smoke-plan.mjs";
 import { wiring } from "../run.mjs";
 import {
@@ -42,6 +44,14 @@ const text = async (file, args) =>
 const secrets = [new URL(env.VOICE_AUDIO_PG_CONTROL_URL).password];
 let starts = 0;
 const system = {
+  async startRecordingStore() {
+    const store = await isolatedSystem.startRecordingStore();
+    secrets.push(
+      store.environment.VOICE_RECORDING_S3_ACCESS_KEY_ID,
+      store.environment.VOICE_RECORDING_S3_SECRET_ACCESS_KEY,
+    );
+    return store;
+  },
   secret(encoding) {
     const value = isolatedSystem.secret(encoding);
     secrets.push(value);
@@ -260,8 +270,8 @@ async function runStages(approvedScope) {
 }
 
 /** The real entry point with a request that is valid in every other way. */
-async function runEntryPoint(approvedScope, cut = false) {
-  const path = cut ? "cut-scope.json" : "scope.json";
+async function runEntryPoint(approvedScope, variant = "") {
+  const path = variant ? `${variant}-scope.json` : "scope.json";
   save(path, approvedScope);
   const outcome = await run(
     process.execPath,
@@ -271,7 +281,13 @@ async function runEntryPoint(approvedScope, cut = false) {
       ...["--control", `${evidence}/control.json`],
       ...["--scope", `${evidence}/${path}`],
     ],
-    { env: { ...env, VOICE_COMPOSE_FAULT: cut ? "cut_return" : "" } },
+    {
+      env: {
+        ...env,
+        VOICE_COMPOSE_FAULT: variant === "cut" ? "cut_return" : "",
+        VOICE_COMPOSE_REJECTION_DIAGNOSTIC: variant === "refusal" ? "1" : "",
+      },
+    },
   ).then(
     ({ stdout }) => ({ exitCode: 0, stdout }),
     ({ code, stdout }) => ({ exitCode: code, stdout }),
@@ -363,6 +379,7 @@ const checks = {
 };
 let entryPoint = null;
 let negative = null;
+let rejection = null;
 if (Object.values(checks).every(Boolean)) {
   const measured = Object.fromEntries(
     Object.entries(fields).map(([name, field]) => [name, field.value]),
@@ -388,8 +405,17 @@ if (Object.values(checks).every(Boolean)) {
   ) {
     negative = await runEntryPoint(
       { ...frozen, runNamespaceHash: randomBytes(32).toString("hex") },
-      true,
+      "cut",
     );
+    if (
+      negative.cleanup.length === 4 &&
+      negative.cleanup.every((s) => s.status === "released")
+    ) {
+      rejection = await runEntryPoint(
+        { ...frozen, runNamespaceHash: randomBytes(32).toString("hex") },
+        "refusal",
+      );
+    }
   }
 }
 const after = await inventory();
@@ -400,28 +426,18 @@ checks.pinned =
   entryPoint.stages.every((s) => s.status === "acquired") &&
   entryPoint.cleanup.length === 4 &&
   entryPoint.cleanup.every((s) => s.status === "released");
-const bookingLog = (name) => {
+const bookingLog = (name, run = entryPoint) => {
   const path =
-    entryPoint &&
-    `${env.VOICE_COMPOSE_LOGS}/call-${entryPoint.runId}/${name}.json`;
+    run && `${env.VOICE_COMPOSE_LOGS}/call-${run.runId}/${name}.json`;
   return path && existsSync(path) ? JSON.parse(read(path)) : null;
 };
 const booking = bookingLog("booking");
 const dispatch = bookingLog("dispatch");
-const recorded = booking?.booking === "passed";
-const offered = dispatch?.result?.status === "passed";
-const passed = [SMOKE_STEP_IDS[0]];
-if (recorded) passed.push(SMOKE_STEP_IDS[1]);
-if (offered) passed.push(SMOKE_STEP_IDS[2]);
-const blocked = SMOKE_STEP_IDS.filter((id) => !passed.includes(id)).map(
-  (id) => ({
-    id,
-    reason:
-      SMOKE_STEP_IDS.indexOf(id) < 3
-        ? "missing_recording_proof"
-        : "live_not_authorized",
-  }),
-);
+const passed = SMOKE_STEP_IDS.slice(0, 3);
+const blocked = SMOKE_STEP_IDS.slice(3).map((id) => ({
+  id,
+  reason: "live_not_authorized",
+}));
 checks.diagnostic =
   entryPoint?.exitCode === 2 &&
   entryPoint.status === "blocked" &&
@@ -436,60 +452,43 @@ checks.diagnostic =
   ) &&
   existsSync(media) &&
   JSON.parse(read(media)).runId === entryPoint.runId;
-const effects = {
-  orders: 1,
-  jobs: Number(offered),
-  assignments: Number(offered),
-  tasks: Number(offered),
-  dispatch: 1,
-  receipts: 1,
-  consumed: 1,
-};
-// A blocked diagnostic must still show the original pending request.
-// A pass needs the actual offer and closure verified on that receipt.
-const offer = dispatch?.offer;
-checks.confirmedBooking = Boolean(
-  booking?.receivedFrames > 0 &&
-  booking.decision === "confirm" &&
-  booking.receipt === "succeeded" &&
-  booking.command &&
-  booking.work &&
-  booking.uaToPbx?.lostPackets === 0 &&
-  booking.pbxToUa?.lostPackets === 0 &&
-  Object.keys(effects).every((key) => booking.before?.[key] === 0) &&
-  isDeepStrictEqual(dispatch?.effects, effects) &&
-  (recorded
-    ? booking.closure && dispatch.closure === booking.closure
-    : booking.booking === "blocked") &&
-  (offered
-    ? dispatch.closure &&
-      dispatch.settlement?.recording === "completed" &&
-      dispatch.settlement.dispatch === "completed" &&
-      dispatch.settlement.order_bound &&
-      offer?.receipt_sha256 === booking.command &&
-      offer.work_sha256 === booking.work &&
-      offer.order_sha256 === booking.order &&
-      offer.confirmation_sha256 === booking.confirmation &&
-      offer.job_sha256 &&
-      offer.task_sha256 &&
-      offer.assignment_sha256
-    : dispatch.result?.status === "blocked" &&
-      dispatch.result.reason === "missing_recording_proof" &&
-      dispatch.settlement?.dispatch === "pending" &&
-      !offer),
-);
+checks.confirmedBooking = confirmedBooking(booking, dispatch);
 const cutMedia =
   negative && `${env.VOICE_COMPOSE_LOGS}/call-${negative.runId}/media.json`;
 checks.truncated =
   negative?.exitCode === 1 &&
   negative.runId !== entryPoint.runId &&
   negative.candidateSha === candidateSha &&
+  !negative.liveAuthorized &&
+  negative.livePasses === 0 &&
   negative.firstFailure?.stepId === "sip_basic" &&
   negative.firstFailure.error?.code === "return_truncated" &&
   negative.cleanup.length === 4 &&
   negative.cleanup.every((s) => s.status === "released") &&
   existsSync(cutMedia) &&
   JSON.parse(read(cutMedia)).cutReturn === true;
+// The refusal has its own run namespace and full lifecycle. It can never
+// satisfy the positive call or change the number of live smoke passes.
+checks.rejection = false;
+let refusalFailure = null;
+try {
+  const { utterances } = JSON.parse(
+    read("tests/fixtures/voice-audio-e2e/manifest.json"),
+  );
+  checks.rejection = verifyRejection({
+    candidate: candidateSha,
+    refusalSha256: utterances.find(
+      (t) => t.case_id === "VA-C12" && t.turn_id === "utt_c12_01",
+    )?.transcoded.sha256,
+    positive: { ...entryPoint, booking },
+    control: negative,
+    run: rejection,
+    booking: bookingLog("booking", rejection),
+    dispatch: bookingLog("dispatch", rejection),
+  });
+} catch (error) {
+  refusalFailure = error.code ?? "missing_refusal_evidence";
+}
 checks.nothingWrittenToStdout = stdoutWrites === 0;
 checks.nothingLeftAtTheEnd = isDeepStrictEqual(before, after);
 checks.noSecretInEvidence = filesWithSecrets(evidence).length === 0;
@@ -504,6 +503,8 @@ save("receipt.json", {
   inventory: { before, afterLifecycle, after },
   entryPoint,
   negative,
+  rejection,
+  refusalFailure,
 });
 const failed = Object.keys(checks).filter((name) => !checks[name]);
 console.log(
@@ -514,6 +515,7 @@ console.log(
       acquire: lifecycle.firstFailure,
       formal: entryPoint?.firstFailure,
       cut: negative?.firstFailure,
+      refusal: rejection?.firstFailure ?? refusalFailure,
     },
     null,
     2,

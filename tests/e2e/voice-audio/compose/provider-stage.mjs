@@ -292,7 +292,10 @@ export async function listenBooking({
   profile,
   checkSession,
   listenPort = port,
+  hasDisclosure,
 }) {
+  if (typeof hasDisclosure !== "function")
+    throw Error("missing_disclosure_observer");
   const { startProviderPeer } =
     await import("../faults/isolated/provider-peer.mjs");
   const notes = [];
@@ -302,6 +305,19 @@ export async function listenBooking({
     script,
     now,
     onNote: (note) => notes.push(note),
+  });
+  // A DTMF response may win before the separate speech-consent connection
+  // opens. Neither socket order nor the model or instructions identify it.
+  // This peer has no booking corpus and contributes no business observations.
+  const consent = await startProviderPeer({
+    port: 0,
+    clips: [],
+    script: {},
+    now,
+    onNote: () => {},
+  }).catch(async (error) => {
+    await peer.close();
+    throw error;
   });
   const sockets = new Map();
   const tools = { events: [], failures: [] };
@@ -313,12 +329,24 @@ export async function listenBooking({
   };
   const server = createServer((socket) => {
     if (state.failed) return socket.destroy();
+    // Freeze the role at accept, including if hello or the update is delayed.
+    let early;
+    try {
+      early = hasDisclosure() !== true;
+    } catch {
+      fail();
+      return socket.destroy();
+    }
+    if (early && state.opened) {
+      fail();
+      return socket.destroy();
+    }
     sockets.set(socket, null);
     const collector = makeTools();
     const observe = (direction, frame) => {
       const at = collector.events.length;
       collector.hook(direction, frame);
-      tools.events.push(...collector.events.slice(at));
+      if (!early) tools.events.push(...collector.events.slice(at));
       if (collector.failures.length) fail();
     };
     let ws,
@@ -327,6 +355,7 @@ export async function listenBooking({
       main = false;
     socket.on("error", fail);
     socket.once("close", () => {
+      if (main) state.ready = false;
       observe("close");
       ws?.close();
       sockets.delete(socket);
@@ -334,7 +363,17 @@ export async function listenBooking({
     createInterface({ input: socket }).on("line", (data) => {
       try {
         if (state.failed) return;
+        if (!early && hasDisclosure() !== true) return fail();
         if (ws) {
+          if (
+            early &&
+            ![
+              "session.update",
+              "input_audio_buffer.append",
+              "input_audio_buffer.clear",
+            ].includes(JSON.parse(data).type)
+          )
+            return fail();
           observe("sent", data);
           return ws.send(data);
         }
@@ -346,9 +385,9 @@ export async function listenBooking({
           !profile.matchesProtocol("ga")
         )
           return fail();
-        main = !state.opened;
-        state.opened = true;
-        ws = new WebSocket(peer.url, {
+        main = !early && !state.opened;
+        if (!early) state.opened = true;
+        ws = new WebSocket(early ? consent.url : peer.url, {
           headers: { authorization: "Bearer scripted" },
         });
         sockets.set(socket, ws);
@@ -361,6 +400,7 @@ export async function listenBooking({
         ws.onmessage = ({ data: frame }) => {
           try {
             if (state.failed) return;
+            if (!early && hasDisclosure() !== true) return fail();
             const event = JSON.parse(frame);
             if (event.type === "session.updated") {
               const update = event.session;
@@ -369,6 +409,7 @@ export async function listenBooking({
               // socket. It must never become a dialogue or supply its tools.
               if (transcription) return fail();
               if (
+                !early &&
                 !main &&
                 !first &&
                 input?.turn_detection === null &&
@@ -390,11 +431,11 @@ export async function listenBooking({
                 const session = dialogueSession(update, first);
                 checkSession(session);
                 first ??= session;
-                if (main) state.ready = true;
+                if (main && !socket.destroyed) state.ready = true;
               }
             }
             if (
-              (!first || transcription) &&
+              (early || !first || transcription) &&
               event.type === "response.function_call_arguments.done"
             )
               return fail();
@@ -413,19 +454,19 @@ export async function listenBooking({
     server.listen(listenPort, host);
     await once(server, "listening");
   } catch (error) {
-    await peer.close();
+    await Promise.all([peer.close(), consent.close()]);
     throw error;
   }
   return {
     port: server.address().port,
     state,
-    open: () => sockets.size + peer.open(),
+    open: () => sockets.size + peer.open() + consent.open(),
     async close() {
       // Closing the WebSocket server can resolve before the upgraded sockets'
       // close handlers. Wait for both sides before reporting cleanup.
       const closed = [
         ...sockets.keys(),
-        ...peer.sessions
+        ...[...peer.sessions, ...consent.sessions]
           .filter((session) => !session.closed)
           .map((session) => session.connection.socket),
       ].map(
@@ -435,6 +476,7 @@ export async function listenBooking({
       await Promise.all([
         ...closed,
         peer.close(),
+        consent.close(),
         new Promise((resolve) => server.close(resolve)),
       ]);
     },

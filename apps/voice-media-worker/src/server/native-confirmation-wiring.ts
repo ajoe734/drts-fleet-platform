@@ -331,9 +331,10 @@ async function sendCarrierFrame(
   frame: Uint8Array,
   signal: AbortSignal,
   onTransmitted?: (frame: Uint8Array) => void,
+  fence?: PbxPlaybackFence,
 ): Promise<boolean> {
   if (signal.aborted) return false;
-  return await new Promise<boolean>((resolve) => {
+  return await new Promise<boolean>((resolve, reject) => {
     let settled = false;
     const finish = (ok: boolean) => {
       if (settled) return;
@@ -353,12 +354,23 @@ async function sendCarrierFrame(
     };
     const onAbort = () => finish(false);
     signal.addEventListener("abort", onAbort, { once: true });
-    const status = pbxGateway.sendAudio(
-      sessionId,
-      frame,
-      () => finish(true),
-      () => finish(false),
-    );
+    let status: void | "queued";
+    try {
+      status = pbxGateway.sendAudio(
+        sessionId,
+        frame,
+        () => finish(true),
+        () => finish(false),
+        fence,
+      );
+    } catch (error) {
+      if (!settled) {
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+      }
+      reject(error);
+      return;
+    }
     if (status !== "queued") {
       finish(true);
     }
@@ -417,6 +429,7 @@ export function createPbxConfirmationReadbackAudioPlayer(
       Pick<
         PbxGateway,
         | "capturePlaybackFence"
+        | "releasePlaybackFence"
         | "awaitPlaybackBoundary"
         | "isRecordingNoticeCurrent"
       >
@@ -489,33 +502,68 @@ export function createPbxConfirmationReadbackAudioPlayer(
       }
     }
 
-    for (const frame of frames) {
-      const sent = await sendCarrierFrame(
-        pbxGateway,
-        sessionId,
-        frame,
-        signal,
-        onTransmitted,
-      );
-      if (!sent) return false;
-    }
-
-    if (fence && typeof pbxGateway.awaitPlaybackBoundary === "function") {
-      try {
-        await pbxGateway.awaitPlaybackBoundary(sessionId, fence, signal);
-      } catch {
-        return false;
-      }
-      if (signal.aborted) return false;
+    let fenceReleased = false;
+    const releaseFence = () => {
       if (
-        typeof pbxGateway.isRecordingNoticeCurrent === "function" &&
-        !pbxGateway.isRecordingNoticeCurrent(sessionId, fence)
+        fenceReleased ||
+        !fence ||
+        typeof pbxGateway.releasePlaybackFence !== "function"
       ) {
-        return false;
+        return;
       }
+      fenceReleased = true;
+      try {
+        pbxGateway.releasePlaybackFence(sessionId, fence);
+      } catch {
+        // Best-effort release of an uncompleted playback reservation.
+      }
+    };
+    const onFenceAbort = () => releaseFence();
+    if (fence) {
+      signal.addEventListener("abort", onFenceAbort, { once: true });
     }
 
-    return !signal.aborted;
+    let completed = false;
+    try {
+      if (signal.aborted) return false;
+      for (const frame of frames) {
+        const sent = await sendCarrierFrame(
+          pbxGateway,
+          sessionId,
+          frame,
+          signal,
+          onTransmitted,
+          fence,
+        );
+        if (!sent) return false;
+      }
+
+      if (fence && typeof pbxGateway.awaitPlaybackBoundary === "function") {
+        try {
+          await pbxGateway.awaitPlaybackBoundary(sessionId, fence, signal);
+        } catch {
+          return false;
+        }
+        if (signal.aborted) return false;
+        if (
+          typeof pbxGateway.isRecordingNoticeCurrent === "function" &&
+          !pbxGateway.isRecordingNoticeCurrent(sessionId, fence)
+        ) {
+          return false;
+        }
+      }
+
+      if (signal.aborted) return false;
+      completed = true;
+      return true;
+    } finally {
+      if (fence) {
+        signal.removeEventListener("abort", onFenceAbort);
+      }
+      if (!completed) {
+        releaseFence();
+      }
+    }
   };
 }
 
@@ -576,6 +624,7 @@ export function createNativeDuplexConfirmationReadbackAudioPlayer(
       Pick<
         PbxGateway,
         | "capturePlaybackFence"
+        | "releasePlaybackFence"
         | "awaitPlaybackBoundary"
         | "isRecordingNoticeCurrent"
       >
@@ -606,177 +655,212 @@ export function createNativeDuplexConfirmationReadbackAudioPlayer(
       }
     }
 
-    const readbackSessionId = `${sessionId}:readback:${confirmationId}`;
-    const localFence = new VoiceMediaOutputFence({
-      sessionId: readbackSessionId,
-      scopeId: sessionId,
-      maxBufferedAudioMs: maxAudioMs,
-      sink: { clear: () => undefined, write: () => undefined },
-    });
-    const duplexSession = createDuplexSession(readbackSessionId, localFence);
-
-    const audioChunks: Uint8Array[] = [];
-    let totalBytes = 0;
-
-    let resolveReady!: () => void;
-    let rejectReady!: (error: Error) => void;
-    let readySettled = false;
-    const readyPromise = new Promise<void>((resolve, reject) => {
-      resolveReady = () => {
-        if (readySettled) return;
-        readySettled = true;
-        resolve();
-      };
-      rejectReady = (error: Error) => {
-        if (readySettled) return;
-        readySettled = true;
-        reject(error);
-      };
-    });
-    // Attach a no-op rejection handler so aborting/failing before awaiting
-    // `readyPromise` (or when `isConnected()` skips awaiting it) never triggers
-    // Node.js `unhandledRejection`.
-    readyPromise.catch(() => undefined);
-
-    let resolveCompleted!: () => void;
-    let rejectCompleted!: (error: Error) => void;
-    let completedSettled = false;
-    const completedPromise = new Promise<void>((resolve, reject) => {
-      resolveCompleted = () => {
-        if (completedSettled) return;
-        completedSettled = true;
-        resolve();
-      };
-      rejectCompleted = (error: Error) => {
-        if (completedSettled) return;
-        completedSettled = true;
-        reject(error);
-      };
-    });
-    // Attach a no-op rejection handler so rejecting during connect/ready never
-    // leaves `completedPromise` unhandled before `await completedPromise`.
-    completedPromise.catch(() => undefined);
-
-    const onAbort = () => {
-      const err = new Error("confirmation_readback_aborted");
-      rejectReady(err);
-      rejectCompleted(err);
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-
-    const unsubscribe = duplexSession.onEvent((event) => {
-      switch (event.kind) {
-        case "session_ready":
-          resolveReady();
-          return;
-        case "audio_output":
-          if (event.audio.byteLength > 0) {
-            totalBytes += event.audio.byteLength;
-            if (totalBytes > maxBytes) {
-              rejectCompleted(
-                new Error("confirmation_readback_audio_limit_exceeded"),
-              );
-              return;
-            }
-            audioChunks.push(event.audio);
-          }
-          return;
-        case "response_terminal":
-          if (event.status === "completed") {
-            resolveCompleted();
-          } else {
-            rejectCompleted(new Error(`confirmation_readback_${event.status}`));
-          }
-          return;
-        case "cancelled":
-        case "ended":
-        case "error": {
-          const err = new Error(`confirmation_readback_${event.kind}`);
-          rejectReady(err);
-          rejectCompleted(err);
-          return;
-        }
-        default:
-          return;
-      }
-    });
-
-    try {
-      // Abort must reach finally even if the isolated socket never opens.
-      // terminate() there also settles the outstanding connect attempt.
-      await Promise.race([duplexSession.connect(), readyPromise]);
-      if (signal.aborted) return false;
-      if (!duplexSession.isConnected()) {
-        await readyPromise;
-      }
-      if (signal.aborted) return false;
-      if (typeof duplexSession.appendApplicationEvent !== "function") {
-        return false;
-      }
-      duplexSession.appendApplicationEvent({
-        event_ref: `evt_rb_req_${confirmationId.slice(0, 16)}`,
-        session_ref: sessionId,
-        event_sequence: 0,
-        event_type: "confirmation_readback_request",
-        public_projection: {
-          confirmation_id: confirmationId,
-          authoritative_readback: trimmed,
-          verbatim_only: true,
-        },
-        occurred_at: new Date().toISOString(),
-      });
-      duplexSession.requestResponse();
-      await completedPromise;
-    } catch {
-      return false;
-    } finally {
-      signal.removeEventListener("abort", onAbort);
-      unsubscribe();
-      try {
-        duplexSession.terminate("closed_by_caller");
-      } catch {
-        // Best-effort teardown of isolated readback synthesis session.
-      }
-    }
-
-    if (signal.aborted || totalBytes === 0) return false;
-    const frames = splitMuLawCarrierFrames(audioChunks);
-    if (frames.length === 0) return false;
-
-    if (
-      fence &&
-      typeof pbxGateway.isRecordingNoticeCurrent === "function" &&
-      !pbxGateway.isRecordingNoticeCurrent(sessionId, fence)
-    ) {
-      return false;
-    }
-
-    for (const frame of frames) {
-      const sent = await sendCarrierFrame(
-        pbxGateway,
-        sessionId,
-        frame,
-        signal,
-        onTransmitted,
-      );
-      if (!sent) return false;
-    }
-
-    if (fence && typeof pbxGateway.awaitPlaybackBoundary === "function") {
-      try {
-        await pbxGateway.awaitPlaybackBoundary(sessionId, fence, signal);
-      } catch {
-        return false;
-      }
-      if (signal.aborted) return false;
+    let fenceReleased = false;
+    const releaseFence = () => {
       if (
+        fenceReleased ||
+        !fence ||
+        typeof pbxGateway.releasePlaybackFence !== "function"
+      ) {
+        return;
+      }
+      fenceReleased = true;
+      try {
+        pbxGateway.releasePlaybackFence(sessionId, fence);
+      } catch {
+        // Best-effort release of an uncompleted playback reservation.
+      }
+    };
+    const onFenceAbort = () => releaseFence();
+    if (fence) {
+      signal.addEventListener("abort", onFenceAbort, { once: true });
+    }
+
+    let completed = false;
+    try {
+      if (signal.aborted) return false;
+      const readbackSessionId = `${sessionId}:readback:${confirmationId}`;
+      const localFence = new VoiceMediaOutputFence({
+        sessionId: readbackSessionId,
+        scopeId: sessionId,
+        maxBufferedAudioMs: maxAudioMs,
+        sink: { clear: () => undefined, write: () => undefined },
+      });
+      const duplexSession = createDuplexSession(readbackSessionId, localFence);
+
+      const audioChunks: Uint8Array[] = [];
+      let totalBytes = 0;
+
+      let resolveReady!: () => void;
+      let rejectReady!: (error: Error) => void;
+      let readySettled = false;
+      const readyPromise = new Promise<void>((resolve, reject) => {
+        resolveReady = () => {
+          if (readySettled) return;
+          readySettled = true;
+          resolve();
+        };
+        rejectReady = (error: Error) => {
+          if (readySettled) return;
+          readySettled = true;
+          reject(error);
+        };
+      });
+      // Attach a no-op rejection handler so aborting/failing before awaiting
+      // `readyPromise` (or when `isConnected()` skips awaiting it) never triggers
+      // Node.js `unhandledRejection`.
+      readyPromise.catch(() => undefined);
+
+      let resolveCompleted!: () => void;
+      let rejectCompleted!: (error: Error) => void;
+      let completedSettled = false;
+      const completedPromise = new Promise<void>((resolve, reject) => {
+        resolveCompleted = () => {
+          if (completedSettled) return;
+          completedSettled = true;
+          resolve();
+        };
+        rejectCompleted = (error: Error) => {
+          if (completedSettled) return;
+          completedSettled = true;
+          reject(error);
+        };
+      });
+      // Attach a no-op rejection handler so rejecting during connect/ready never
+      // leaves `completedPromise` unhandled before `await completedPromise`.
+      completedPromise.catch(() => undefined);
+
+      const onAbort = () => {
+        const err = new Error("confirmation_readback_aborted");
+        rejectReady(err);
+        rejectCompleted(err);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+
+      const unsubscribe = duplexSession.onEvent((event) => {
+        switch (event.kind) {
+          case "session_ready":
+            resolveReady();
+            return;
+          case "audio_output":
+            if (event.audio.byteLength > 0) {
+              totalBytes += event.audio.byteLength;
+              if (totalBytes > maxBytes) {
+                rejectCompleted(
+                  new Error("confirmation_readback_audio_limit_exceeded"),
+                );
+                return;
+              }
+              audioChunks.push(event.audio);
+            }
+            return;
+          case "response_terminal":
+            if (event.status === "completed") {
+              resolveCompleted();
+            } else {
+              rejectCompleted(new Error(`confirmation_readback_${event.status}`));
+            }
+            return;
+          case "cancelled":
+          case "ended":
+          case "error": {
+            const err = new Error(`confirmation_readback_${event.kind}`);
+            rejectReady(err);
+            rejectCompleted(err);
+            return;
+          }
+          default:
+            return;
+        }
+      });
+
+      try {
+        // Abort must reach finally even if the isolated socket never opens.
+        // terminate() there also settles the outstanding connect attempt.
+        await Promise.race([duplexSession.connect(), readyPromise]);
+        if (signal.aborted) return false;
+        if (!duplexSession.isConnected()) {
+          await readyPromise;
+        }
+        if (signal.aborted) return false;
+        if (typeof duplexSession.appendApplicationEvent !== "function") {
+          return false;
+        }
+        duplexSession.appendApplicationEvent({
+          event_ref: `evt_rb_req_${confirmationId.slice(0, 16)}`,
+          session_ref: sessionId,
+          event_sequence: 0,
+          event_type: "confirmation_readback_request",
+          public_projection: {
+            confirmation_id: confirmationId,
+            authoritative_readback: trimmed,
+            verbatim_only: true,
+          },
+          occurred_at: new Date().toISOString(),
+        });
+        duplexSession.requestResponse();
+        await completedPromise;
+      } catch {
+        return false;
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+        unsubscribe();
+        try {
+          duplexSession.terminate("closed_by_caller");
+        } catch {
+          // Best-effort teardown of isolated readback synthesis session.
+        }
+      }
+
+      if (signal.aborted || totalBytes === 0) return false;
+      const frames = splitMuLawCarrierFrames(audioChunks);
+      if (frames.length === 0) return false;
+
+      if (
+        fence &&
         typeof pbxGateway.isRecordingNoticeCurrent === "function" &&
         !pbxGateway.isRecordingNoticeCurrent(sessionId, fence)
       ) {
         return false;
       }
-    }
 
-    return !signal.aborted;
+      for (const frame of frames) {
+        const sent = await sendCarrierFrame(
+          pbxGateway,
+          sessionId,
+          frame,
+          signal,
+          onTransmitted,
+          fence,
+        );
+        if (!sent) return false;
+      }
+
+      if (fence && typeof pbxGateway.awaitPlaybackBoundary === "function") {
+        try {
+          await pbxGateway.awaitPlaybackBoundary(sessionId, fence, signal);
+        } catch {
+          return false;
+        }
+        if (signal.aborted) return false;
+        if (
+          typeof pbxGateway.isRecordingNoticeCurrent === "function" &&
+          !pbxGateway.isRecordingNoticeCurrent(sessionId, fence)
+        ) {
+          return false;
+        }
+      }
+
+      if (signal.aborted) return false;
+      completed = true;
+      return true;
+    } finally {
+      if (fence) {
+        signal.removeEventListener("abort", onFenceAbort);
+      }
+      if (!completed) {
+        releaseFence();
+      }
+    }
   };
 }

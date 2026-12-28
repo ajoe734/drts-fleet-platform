@@ -85,6 +85,17 @@ export interface NativePbxAudioPort {
    * the leg cannot currently confirm the flush (e.g. already closed) --
    * mirrors `VoiceMediaOutputSink.clear()`'s own contract. */
   flush(sessionId: string): void;
+  /** Marks the end of one response's audio (`complete`) or its cancellation
+   * (`discard`) so any buffered sub-frame tail is either padded to a whole
+   * frame on the wire or discarded without leaking into the next response. */
+  endAudioSegment?(sessionId: string, mode: "complete" | "discard"): void;
+  /** When the leg re-frames outbound speech into fixed carrier frames, returns
+   * the carrier frame size and the current segment's pending partial-frame
+   * bytes so wire settlement can be accounted per transmitted whole frame vs
+   * unsent tail. */
+  getOutboundFrameLayout?(
+    sessionId: string,
+  ): { frameSize: number; pendingTailBytes: number } | undefined;
 }
 
 export interface NativeVoiceToolCallMeta {
@@ -301,6 +312,35 @@ function audibleLevel(pcm: Int16Array): number {
   }
   const n = pcm.length || 1;
   return Math.sqrt(Math.max(0, power - (sum * sum) / n) / n);
+}
+
+function splitOutboundAudioForWireAccounting(
+  chunk: Uint8Array,
+  layout: { frameSize: number; pendingTailBytes: number } | undefined,
+): Uint8Array[] {
+  if (!layout || chunk.byteLength === 0) return [chunk];
+  const { frameSize, pendingTailBytes } = layout;
+  if (!Number.isSafeInteger(frameSize) || frameSize <= 0) return [chunk];
+  const pieces: Uint8Array[] = [];
+  let offset = 0;
+  const carry =
+    Number.isSafeInteger(pendingTailBytes) && pendingTailBytes > 0
+      ? pendingTailBytes % frameSize
+      : 0;
+  if (carry > 0) {
+    const toComplete = frameSize - carry;
+    if (chunk.byteLength <= toComplete) return [chunk];
+    pieces.push(chunk.subarray(0, toComplete));
+    offset = toComplete;
+  }
+  while (chunk.byteLength - offset >= frameSize) {
+    pieces.push(chunk.subarray(offset, offset + frameSize));
+    offset += frameSize;
+  }
+  if (offset < chunk.byteLength) {
+    pieces.push(chunk.subarray(offset));
+  }
+  return pieces.length ? pieces : [chunk];
 }
 
 /** The API marks the receipt of an operation which an earlier answer stored. */
@@ -976,12 +1016,18 @@ export class NativeVoiceCallRoute {
   // The readback players report their own transmissions. Ordinary responses
   // go through this sink, including queued frames drained after response.done.
   // Capture their identity on admission and audio only at wire settlement.
+  private discardRejectedWrite = false;
+
   private readonly writePbxAudio: VoiceMediaOutputSink["write"] = (
     chunk,
     access,
     onTransmitted,
     onDiscarded,
   ) => {
+    if (this.discardRejectedWrite) {
+      onDiscarded?.();
+      return "queued";
+    }
     const connection = this.toolConnection.signal;
     const readback = this.completedReadback;
     const responseId = this.activeResponseId;
@@ -1760,6 +1806,7 @@ export class NativeVoiceCallRoute {
     // settled. Only retire the tracking if it still points at the exact
     // response this barge-in was cancelling.
     if (this.activeResponseId === responseId) {
+      this.endPbxAudioSegment("discard");
       this.activeResponseId = null;
     }
     try {
@@ -1991,6 +2038,12 @@ export class NativeVoiceCallRoute {
         this.receiveNativeTranscript(event.itemId, event.transcript);
         return;
       case "response_started":
+        if (
+          this.activeResponseId &&
+          this.activeResponseId !== event.responseId
+        ) {
+          this.endPbxAudioSegment("discard");
+        }
         this.responseConnectionGeneration = this.providerGeneration();
         this.activeResponseId = event.responseId;
         if (
@@ -2078,10 +2131,10 @@ export class NativeVoiceCallRoute {
         const release =
           typeof reservation === "function" ? reservation : undefined;
         this.activeItemId = event.itemId;
-        const durationMs =
+        const totalDurationMs =
           (event.audio.length / this.options.outputSampleRateHz) * 1_000;
         this.modelAudioEnd =
-          Math.max(Date.now(), this.modelAudioEnd) + durationMs;
+          Math.max(Date.now(), this.modelAudioEnd) + totalDurationMs;
         const question = this.repeatedQuestion;
         if (
           question &&
@@ -2096,22 +2149,78 @@ export class NativeVoiceCallRoute {
           (watch?.responseId && watch.responseId !== event.responseId)
         )
           this.stopConfirmationWatch();
-        const admitted = this.fence.writeEncoded(
-          access,
-          event.responseId,
+        const pieces = splitOutboundAudioForWireAccounting(
           event.audio,
-          durationMs,
-          (transmitted) => {
-            release?.();
-            if (transmitted && this.activeResponseId === event.responseId) {
-              this.confirmedSentAudioMs += durationMs;
-            }
-          },
+          this.options.pbx.getOutboundFrameLayout?.(this.options.sessionId),
         );
-        if (!admitted) {
-          release?.();
-          if (question?.responseId === event.responseId)
-            this.repeatedQuestion = undefined;
+        let pieceReleases: (undefined | (() => void))[] = [];
+        if (release) {
+          if (pieces.length === 1) {
+            pieceReleases = [release];
+          } else {
+            release();
+            let allReserved = true;
+            for (const piece of pieces) {
+              const pieceReservation = this.echoReference?.reserveFollowUp(
+                event.responseId,
+                piece.length,
+              );
+              if (typeof pieceReservation === "function") {
+                pieceReleases.push(pieceReservation);
+              } else {
+                allReserved = false;
+                break;
+              }
+            }
+            if (!allReserved) {
+              for (const pieceRelease of pieceReleases) pieceRelease?.();
+              pieceReleases = [];
+              this.releaseConfirmationReadback(event.responseId);
+            }
+          }
+        }
+        for (let i = 0; i < pieces.length; i++) {
+          const piece = pieces[i]!;
+          const pieceRelease = pieceReleases[i];
+          const pieceDurationMs =
+            (piece.length / this.options.outputSampleRateHz) * 1_000;
+          const admitted = this.fence.writeEncoded(
+            access,
+            event.responseId,
+            piece,
+            pieceDurationMs,
+            (transmitted) => {
+              pieceRelease?.();
+              if (transmitted && this.activeResponseId === event.responseId) {
+                this.confirmedSentAudioMs += pieceDurationMs;
+              }
+            },
+          );
+          if (!admitted) {
+            for (let j = i; j < pieces.length; j++) pieceReleases[j]?.();
+            if (question?.responseId === event.responseId)
+              this.repeatedQuestion = undefined;
+            let remainingBytes = 0;
+            for (let j = i + 1; j < pieces.length; j++) {
+              remainingBytes += pieces[j]!.length;
+            }
+            if (remainingBytes > 0) {
+              const remainingDurationMs =
+                (remainingBytes / this.options.outputSampleRateHz) * 1_000;
+              this.discardRejectedWrite = true;
+              try {
+                this.fence.writeEncoded(
+                  access,
+                  event.responseId,
+                  new Uint8Array(0),
+                  remainingDurationMs,
+                );
+              } finally {
+                this.discardRejectedWrite = false;
+              }
+            }
+            break;
+          }
         }
         return;
       }
@@ -2143,6 +2252,9 @@ export class NativeVoiceCallRoute {
       }
       case "response_terminal":
         if (event.responseId === this.activeResponseId) {
+          this.endPbxAudioSegment(
+            event.status === "completed" ? "complete" : "discard",
+          );
           this.activeResponseId = null;
           this.activeItemId = null;
           // Its audio may have ended early, although it is reported as done.
@@ -2174,6 +2286,7 @@ export class NativeVoiceCallRoute {
         return;
       case "cancelled":
         if (event.responseId === this.activeResponseId) {
+          this.endPbxAudioSegment("discard");
           this.abortPendingNativeOutput();
           this.activeResponseId = null;
           this.activeItemId = null;
@@ -2242,6 +2355,16 @@ export class NativeVoiceCallRoute {
     this.toolConnection = new AbortController();
   }
 
+  private endPbxAudioSegment(mode: "complete" | "discard"): void {
+    if (this.options.outputAuthority) return;
+    try {
+      this.options.pbx.endAudioSegment?.(this.options.sessionId, mode);
+    } catch {
+      // ExternalMediaSocket discards carry on wire failure; never abort
+      // response lifecycle cleanup when the leg is closing.
+    }
+  }
+
   private retireConnection(flush = true): void {
     this.clearSilenceHoldTimer();
     this.clearRecentOutput();
@@ -2259,6 +2382,7 @@ export class NativeVoiceCallRoute {
     this.activeReadPromises.clear();
     this.readyConnectionGeneration = 0;
     this.responseConnectionGeneration = undefined;
+    if (this.activeResponseId) this.endPbxAudioSegment("discard");
     this.activeResponseId = null;
     this.activeItemId = null;
     this.confirmedSentAudioMs = 0;
