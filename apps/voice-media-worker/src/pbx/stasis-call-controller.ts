@@ -3989,6 +3989,7 @@ export class StasisCallController extends EventEmitter {
       );
     const canVerify =
       !!this.ariClient.getChannel && refs.every((ref) => ref.channel);
+    let claimed = refs.some((ref) => this.externalMediaReleaseKey(ref));
     for (let attempt = 1; ; attempt++) {
       let phase: "verify" | "hangup" = "verify";
       try {
@@ -4000,6 +4001,10 @@ export class StasisCallController extends EventEmitter {
           settle("gone");
           return;
         }
+        // Only the readback tells which channel a response without a creation
+        // time named. Another cleanup may already be hanging it up.
+        claimed ||= refs.some((ref) => this.claimExternalMediaRelease(ref));
+        if (!claimed) return;
         phase = "hangup";
         await this.ariClient.hangupChannel(channelId);
         settle("gone");

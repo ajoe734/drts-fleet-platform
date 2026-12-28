@@ -17842,6 +17842,52 @@ describe("paired carrier media start phase", () => {
 
   it.each(
     ([true, false] as const).flatMap((paired) =>
+      (["call_cleanup_first", "response_cleanup_first"] as const).map(
+        (first) => ({ paired, first }),
+      ),
+    ),
+  )(
+    "hangs up em-1 once when its call ended before a response without creation time (paired=$paired, $first)",
+    async ({ paired, first }) => {
+      const readbacks: ReturnType<typeof deferredWithReject<void>>[] = [];
+      const f = createReusedEmHttpFixture({
+        paired,
+        handleGetChannel: async (channelId) => {
+          const gate = deferredWithReject<void>();
+          readbacks.push(gate);
+          await gate.promise;
+          const held = f.pbxMedia.get(channelId);
+          return held && f.jsonResponse(200, held);
+        },
+      });
+      try {
+        const inbound = f.makeInbound("chan-1");
+        await f.fireAri(inbound);
+        await f.waitForCreateCount(1);
+        await f.fireAri(
+          f.makeEmStart("em-1", "conn-em-1", "session-1", f.getCall1EmTime()),
+        );
+        await endLeg(f, inbound.channel);
+        await f.waitForCondition(() => readbacks.length === 1);
+        respondEm(f, 1, "em-1", undefined);
+        await f.waitForCondition(() => readbacks.length === 2);
+        // Both cleanups learn that em-1 is still there before either hangs up.
+        for (const at of first === "call_cleanup_first" ? [0, 1] : [1, 0]) {
+          readbacks[at]!.resolve();
+        }
+        await settled(f);
+        expect(deletesOf(f, "em-1")).toBe(1);
+        expect(f.pbxMedia.size).toBe(0);
+        expect(f.bridgeMembers.size).toBe(0);
+        expect(f.cleanupFailedEvents).toHaveLength(0);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
       (
         [
           "cleanup_waits",
