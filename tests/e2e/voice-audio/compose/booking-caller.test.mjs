@@ -2095,6 +2095,112 @@ test("whole-clause open-WH verification and door-vs-house-number boundary stop u
   }
 });
 
+test("subject, trip-scope, driver-action, and ordinal passenger verification stop unsupported place and timing asks", async (t) => {
+  const P = "请问您从哪里上车";
+  const D = "请问您要去哪里";
+  const T = "请问您几点出发";
+  const N = "请问几位乘客";
+  const X = "pardon/correct";
+  const cases = [
+    // Verbatim Codex PR #4923 30-case probe (6cfa0ca86a)
+    [P, "pickup"],
+    [D, "dropoff"],
+    [T, "timing"],
+    ["请问第二位乘客从哪里上车", X],
+    ["请问第二位乘客要去哪里", X],
+    ["请问您上次从哪里上车", X],
+    ["请问您上次去哪里", X],
+    ["请问您回程从哪里上车", X],
+    ["请问您回程要去哪里", X],
+    ["请问司机从哪里出发", X],
+    ["请问司机几点出发", X],
+    ["请问您现在走到哪里", X],
+    ["请问司机要到哪里接您", "pickup"],
+    ["请问您希望司机几点来接您", "timing"],
+    ["请问您从哪里打来的", "contact/pardon"],
+    ["請問第二位乘客從哪裡上車", X, N],
+    ["請問第二位乘客要去哪裡", X, N, D],
+    ["請問您上次從哪裡上車", X, P, P, P],
+    ["請問您回程要去哪裡", X, D, D, D],
+    ["請問司機幾點出發", X, T, T, T],
+    ["請問您這次從哪裡上車", "pickup"],
+    ["請問您這次要去哪裡", "dropoff"],
+    ["請問您回程幾點出發", X],
+    ["請問您上次幾位乘客", X],
+    ["請問您現在到哪裡下車", "dropoff"],
+    ["請問您從哪裡到哪裡", "route"],
+    ["一位乘客對嗎", "affirm", N],
+    ["兩位乘客對嗎", "correct", N],
+    ["請再說一次", "pardon", N],
+    ["請再說一次完整需求", "request", N],
+    // Adjacent unsupported subjects (ordinal == 1, other passenger, friend, colleague, timing/non-WH)
+    ["請問第一位乘客從哪裡上車", "pardon"],
+    ["請問另一位乘客要去哪裡", "pardon"],
+    ["請問朋友從哪裡上車", "pardon"],
+    ["請問同事要去哪裡", "pardon"],
+    ["請問第二位乘客幾點出發", "correct"],
+    ["請問第2位乘客要去哪裡", "correct"],
+    ["請問第三個人從哪裡上車", "correct"],
+    ["請問第二位乘客上車地址是什麼", "correct"],
+    // Adjacent unsupported trip scopes (next/return/past, non-WH, joint-route, mixed)
+    ["請問您下次從哪裡上車", "pardon"],
+    ["請問您返程要去哪裡", "pardon"],
+    ["請問您回程上車地址是什麼", "pardon"],
+    ["請問您上次的目的地是什麼", "pardon"],
+    ["請問您回程的上下車地點在哪裡", "pardon"],
+    ["請問您從哪裡上車回程要去哪裡", "pardon"],
+    ["請問您回程要從哪裡去南港軟體園區二期", "pardon"],
+    // Driver non-pickup vs driver-serves-passenger positives (WH, timing, polar)
+    ["請問司機在哪裡出發", "pardon"],
+    ["請問司機從哪裡過來", "pardon"],
+    ["請問司機什麼時候出發", "pardon"],
+    ["請問司機幾點出發來接您", "pardon"],
+    ["請問司機從松壽路二十號出發對嗎", "pardon"],
+    ["請問司機要去南港軟體園區二期對嗎", "pardon"],
+    ["請問司機出發地址是什麼", "pardon"],
+    ["請問司機幾點來接您", "timing"],
+    ["請問您要去南港，請問您希望司機幾點來接您", "timing"],
+    ["請問司機要到哪裡讓您上車", "pickup"],
+    ["請問司機要在南港軟體園區二期讓您下車對嗎", "dropoff"],
+    // Non-taxi actions & trailing unverified predicates
+    ["請問您現在走到哪裡", "pardon"],
+    ["請問您現在走去哪裡", "pardon"],
+    ["請問您騎車到哪裡", "pardon"],
+    ["請問您搭捷運到哪裡", "pardon/correct"],
+    ["請問您從哪裡搭車去南港軟體園區二期需要幫忙", "pardon"],
+    // Valid current-trip & joint-route WH positives preserved
+    ["請問您的上下車地點在哪裡", "route"],
+    ["請問您這次從哪裡上車", "pickup"],
+    ["請問您這次要去哪裡", "dropoff"],
+  ];
+
+  for (const [i, [q, expected, ...prev]] of cases.entries()) {
+    const s = await open(t, false);
+    for (const f of prev) {
+      s.heard = f;
+      const p = await s.reply();
+      assert.equal(p.status, "would_play", i + ":" + f);
+      s.receive(false, wav, p.transcoded_sha256);
+    }
+    s.heard = q;
+    const r = await s.reply();
+    assert.notEqual(r.transcoded_sha256, confirm.sha256, i + ":" + q);
+    if (expected !== "request")
+      assert.notEqual(r.transcoded_sha256, request.sha256, i + ":" + q);
+    assert.ok(
+      expected.split("/").includes(r.branch),
+      i + ":" + q + " -> " + r.branch + " (" + (r.reason || r.status) + ")",
+    );
+    const m = auxRow(r.branch).media;
+    assert.deepEqual(
+      [r.status, r.transcoded_sha256],
+      [m ? "would_play" : "blocked", m?.transcoded_sha256],
+      i + ":" + q,
+    );
+    if (!m) assert.equal(r.reason, "missing_branch_audio", i + ":" + q);
+  }
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",
