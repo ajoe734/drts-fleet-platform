@@ -29,8 +29,8 @@ import type {
 import {
   DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE,
   OpenAiRealtimeDuplexSession,
-  type OpenAiRealtimeGaServerEvent,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
+import type { OpenAiRealtimeGaServerEvent } from "../../../apps/voice-media-worker/src/providers/native-voice/types";
 import { wavToMuLawCarrierFrames } from "../../../apps/voice-media-worker/src/server/native-booking-output";
 import {
   createNativeConfirmationReadbackPlayer,
@@ -94,7 +94,7 @@ afterAll(async () => {
 class Wire extends EventEmitter {
   readonly sent: (string | Uint8Array)[] = [];
   // Requesting WebSocket close and receiving the peer's close event are distinct.
-  readonly close = vi.fn();
+  close = vi.fn();
   addEventListener(type: string, listener: (event: PbxWebSocketEvent) => void) {
     this.on(type, listener);
   }
@@ -1296,7 +1296,7 @@ describe("DEV-41: native-voice-route segment boundaries and XOFF/readback safety
     const providerEvents: { type: string; audioEndMs?: number }[] = [];
     const bridge = attachNativeVoiceCallBridge(gateway, {
       decision: { enabled: true, reason: "test" },
-      createDuplexSession: (_sessionId, fence) => ({
+      createDuplexSession: (_sessionId: string, fence: VoiceMediaOutputFence) => ({
         supportsInputTranscript: false,
         connect: async () => {
           emitEvent?.({ kind: "session_ready" });
@@ -2268,10 +2268,10 @@ describe("DEV-41: leg invalidation, carrier-frame XOFF cap, and rejected generat
           getSession: async () => ({ session: scope }),
           issueCapability: async () => ({ token: "fixture" }),
           markConfirmationReadbackCompleted: async (
-            _id,
-            _token,
-            confirmationId,
-            input,
+            _id: string,
+            _token: string,
+            confirmationId: string,
+            input: { playbackSequence: number; playbackGeneration: number },
           ) => {
             acks.push({
               valid: gateway.controller.isMediaConnectionCurrent(
@@ -2705,7 +2705,8 @@ function createFakeReadbackDuplexSession(options: {
     truncate: async (itemId, audioEndMs) => ({
       itemId,
       audioEndMs,
-      responseId: "resp-rb",
+      truncatedAt: new Date(0).toISOString(),
+      reason: "caller_barge_in",
     }),
     terminate: () => {
       terminated = true;
@@ -3325,7 +3326,9 @@ describe("releasePlaybackFence discards queued frames owned by the released fenc
     vi.useFakeTimers({
       toFake: ["setTimeout", "clearTimeout", "performance"],
     });
-    onTestFinished(() => vi.useRealTimers());
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
 
     const media = new Wire();
     const socket = new ExternalMediaSocket(
@@ -3642,7 +3645,7 @@ describe("long confirmation readback barge-in sends zero stale queued bytes for 
           wire.serverEvent({
             type: "response.done",
             event_id: `end-${id}`,
-            response: { id, status },
+            response: { id, status, output: [] },
           });
         provider.serverEvent({
           event_id: "evt_resp_created_resp_call_1",
@@ -3654,6 +3657,7 @@ describe("long confirmation readback barge-in sends zero stale queued bytes for 
           event_id: "evt-present",
           response_id: "resp_call_1",
           item_id: "item_fc_1",
+          output_index: 0,
           call_id: "call_present_1",
           name: "present_confirmation",
           arguments: JSON.stringify({ proposal_ref: "prop_wire_1" }),
