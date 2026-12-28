@@ -20054,6 +20054,78 @@ describe("paired carrier media start phase", () => {
     }
   });
 
+  it.each([[1, 2] as const, [2, 1] as const])(
+    "connects a call that re-enters its session only after both requests to destroy the earlier bridge have ended (request %i first, then %i)",
+    async (first, second) => {
+      const f = createReusedEmHttpFixture({ paired: false });
+      const createBridge = f.ari.createBridge.bind(f.ari);
+      const destroyBridge = f.ari.destroyBridge.bind(f.ari);
+      const created = deferredWithReject<void>();
+      const sent = [deferredWithReject<void>(), deferredWithReject<void>()];
+      let creations = 0;
+      let destructions = 0;
+      f.ari.createBridge = async (bridgeId) => {
+        if (++creations === 1) await created.promise;
+        return createBridge(bridgeId);
+      };
+      f.ari.destroyBridge = async (bridgeId) => {
+        await sent[destructions++]?.promise;
+        return destroyBridge(bridgeId);
+      };
+      const enter = async (n: number) => {
+        const inbound = f.makeInbound("chan-1");
+        inbound.channel.name = `PJSIP/carrier-trunk-0000000${n}`;
+        await f.fireAri(inbound);
+        return inbound;
+      };
+      try {
+        // Call 1 ends while PBX creates its bridge. Call 2 gets it and ends
+        // too. Then the answer for Call 1 arrives.
+        const inbound1 = await enter(1);
+        await f.waitForCondition(() => creations === 1);
+        await endLeg(f, inbound1.channel);
+        const inbound2 = await enter(2);
+        await f.waitForCreateCount(1);
+        await endLeg(f, inbound2.channel);
+        await f.waitForCondition(() => destructions === 1);
+        respondEm(f, 1, "em-1", f.nextIso(1));
+        created.resolve();
+        await f.waitForCondition(() => destructions === 2);
+
+        sent[first - 1]!.resolve();
+        await flushAsync();
+        const inbound3 = await enter(3);
+        await flushAsync();
+        expect(creations).toBe(2);
+        sent[second - 1]!.resolve();
+        await f.waitForCreateCount(2);
+        const em2Time = f.nextIso(1);
+        f.createGates[1]!.resolve({
+          ...mediaLeg(2, "em-2", em2Time),
+          channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-2" },
+        });
+        await f.waitForMediaSocket(1);
+        await f.fireAri(
+          f.makeEmStart("em-2", "conn-em-2", "session-1", em2Time),
+        );
+        f.sendMediaStart(0, "conn-em-2");
+        await f.waitForCondition(() => f.mediaAttachedEvents.length === 1);
+        expect([...f.bridgeMembers]).toEqual([
+          ["bridge-session-1", new Set(["chan-1", "em-2"])],
+        ]);
+        expect(f.rejectedEvents).toEqual([]);
+        await endLeg(f, inbound3.channel);
+        await settled(f);
+        expect(destructions).toBe(3);
+        expect(f.bridgeMembers.size).toBe(0);
+      } finally {
+        created.resolve();
+        for (const request of sent) request.resolve();
+        f.cleanup();
+      }
+    },
+  );
+
   it("keeps Call 2's media leg in the bridge that both calls of one session use when it got the id of Call 1's caller", async () => {
     const pbx = pbxHolds();
     const f = createReusedEmHttpFixture({

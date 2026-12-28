@@ -4552,16 +4552,21 @@ export class StasisCallController extends EventEmitter {
   }
 
   private async safeDestroyBridge(bridgeId: string): Promise<void> {
+    // Two earlier calls of one session can each have a request on its way.
+    const earlier = this.bridgeDestructions.get(bridgeId);
     const destruction = (async () => {
       try {
         await this.ariClient.destroyBridge(bridgeId);
       } catch {
         // Already destroyed/gone -- cleanup must still proceed.
       }
+      await earlier;
     })();
     this.bridgeDestructions.set(bridgeId, destruction);
     await destruction;
-    this.bridgeDestructions.delete(bridgeId);
+    if (this.bridgeDestructions.get(bridgeId) === destruction) {
+      this.bridgeDestructions.delete(bridgeId);
+    }
   }
 
   /**
