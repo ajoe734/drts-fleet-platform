@@ -1314,6 +1314,108 @@ describe("session switch and refresh isolation across drivers", () => {
     status: "on_trip",
   };
 
+  it.each([
+    ["signed out", "running"],
+    ["B saved", "running"],
+    ["B writes rejected", "running"],
+    ["B writes rejected", "restarted"],
+    ["B writes rejected", "tracking starts late"],
+    ["logout and B writes rejected", "running"],
+    ["logout and B writes rejected", "tracking starts late"],
+    ["signed out", "restarted"],
+  ] as const)(
+    "keeps fixes from A's signed-out interval out of cache, watch and background delivery (%s, %s)",
+    async (interval, activation) => {
+      const ctrl = serveBothDrivers();
+      const { driver, heartbeat } = await setupMultiDriver();
+      const key = "drts.driver.locationSampleBoundary";
+      const rejectBoundaryWrite = (name: string, _value: string, commit: () => void) => {
+        if (name === key) throw new Error("Boundary storage unavailable");
+        commit();
+      };
+      await arriveAt(1);
+      vi.setSystemTime(START + 41_000);
+      if (interval === "logout and B writes rejected") phone.onSetItem = rejectBoundaryWrite;
+      await driver.revokeDriverDeviceBinding();
+      const savedA = phone.secureStore.get(key)!;
+      if (interval !== "logout and B writes rejected") {
+        expect(JSON.parse(savedA)).toMatchObject({
+          priorDriverIdBeforeLogout: "drv-a",
+          priorDriverEndedAtMs: Date.now(),
+        });
+      }
+
+      const t = START + 100_000;
+      const unowned = sampleAt(2, t);
+      if (interval !== "signed out") {
+        if (interval === "B writes rejected") phone.onSetItem = rejectBoundaryWrite;
+        vi.setSystemTime(START + 60_000);
+        await driver.activateDriverDevice("activate-b");
+        expect((await heartbeat.syncDriverLocationHeartbeat(tripB)).status).toBe("active");
+        await arriveAt(2);
+        expect(ctrl.stored.at(-1)).toMatchObject({
+          owner: "drv-b",
+          item: { taskId: "task-b", lng: unowned.coords.longitude, recordedAt: new Date(t).toISOString() },
+        });
+        vi.setSystemTime(t + 1_000);
+        await driver.revokeDriverDeviceBinding();
+        if (interval !== "B saved") expect(phone.secureStore.get(key)).toBe(savedA);
+      }
+      expect(phone.secureStore.has("drts.driver.session")).toBe(false);
+      const priorDeliveries = ctrl.batchCalls.length;
+      phone.onSetItem = undefined;
+      vi.setSystemTime(t + 4_000);
+      vi.resetModules();
+      const active = await import("@/lib/api-client");
+      if (activation !== "tracking starts late") await import("../../lib/driver-location-heartbeat");
+      await active.initializeDriverIdentity();
+      ctrl.setNextRegisterSession(
+        makeDriverSession("drv-a", "binding-a-2", "access-a-relogin-1", "refresh-a-relogin-1"),
+      );
+      vi.setSystemTime(t + 7_000);
+      expect(await active.activateDriverDevice("activate-a")).toBe("activated");
+      const fresh = sampleAt(3, Date.now());
+      if (activation !== "running") {
+        vi.setSystemTime(t + 9_000);
+        await active.refreshDriverSessionSingleFlight();
+        vi.resetModules();
+        vi.setSystemTime(t + 11_000);
+        await (await import("@/lib/api-client")).initializeDriverIdentity();
+      }
+
+      phone.lastKnown = unowned;
+      const tracking = await import("../../lib/driver-location-heartbeat");
+      const result = await tracking.syncDriverLocationHeartbeat({
+        driverId: "drv-a",
+        taskId: "task-a-2",
+        status: "on_trip",
+      });
+      await settle();
+      expect(result.status).toBe("active");
+      expect.soft(result.latestUpdate).toBeNull();
+      phone.onWatch!(sampleAt(4, fresh.timestamp - 1));
+      expect.soft(tracking.getLatestDriverLocationUpdate()).toBeNull();
+      await phone.onLocations!({ data: { locations: [unowned] } });
+      await settle();
+      expect.soft(tracking.getLatestDriverLocationUpdate()).toBeNull();
+      expect.soft(ctrl.batchCalls.slice(priorDeliveries)).toEqual([]);
+      expect(rowsOnPhone()).toEqual([]);
+
+      // The exact activation instant is valid, even before refresh and restart.
+      await phone.onLocations!({ data: { locations: [fresh, unowned] } });
+      await settle();
+      expect(ctrl.stored.at(-1)).toMatchObject({
+        owner: "drv-a",
+        item: {
+          taskId: "task-a-2",
+          lng: fresh.coords.longitude,
+          recordedAt: new Date(fresh.timestamp).toISOString(),
+        },
+      });
+      expect(rowsOnPhone()).toEqual([]);
+    },
+  );
+
   it.each(["running", "restarted"])(
     "keeps A's fixes out of B's watch and delayed batches when the corrected clock catches up (%s)",
     async (processState) => {

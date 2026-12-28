@@ -3478,14 +3478,14 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     }
   });
 
-  it("P1-1a cross-process control: preserves same-driver last-known fix, delayed task event, and offline replay across restart and re-login", async () => {
+  async function verifySameDriverReplay(fixOffsetMs: number) {
     const startTime = Date.parse("2026-12-28T01:44:21.255Z");
     vi.useFakeTimers({ now: startTime, toFake: ["Date"] });
     const { DatabaseSync } = await import("node:sqlite");
     const sharedStore = new Map<string, string>();
     const sharedDb = new DatabaseSync(":memory:");
     let offline = true;
-    const deliveredLngs: number[] = [];
+    const delivered: Array<Record<string, unknown>> = [];
 
     const makeOptions = (signedInAs?: "a" | "b") => ({
       signedInAs,
@@ -3494,10 +3494,13 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
       sharedStore,
       sharedSqliteDb: sharedDb,
       onRegister: () => "a" as const,
-      getLastKnownPositionAsync: async () => ({
-        coords: { latitude: 25.033, longitude: 121.56, accuracy: 5 },
-        timestamp: startTime,
-      }),
+      getLastKnownPositionAsync: async () => {
+        const offset = Date.now() >= startTime + 15_000 ? fixOffsetMs : 0;
+        return {
+          coords: { latitude: 25.033, longitude: offset ? 121.563 : 121.56, accuracy: 5 },
+          timestamp: startTime + offset,
+        };
+      },
       getCurrentPositionAsync: async () => null,
       onTasks: () =>
         new Response(
@@ -3524,9 +3527,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
           );
         }
         const items = body.items ?? [];
-        for (const item of items) {
-          deliveredLngs.push(Number(item.lng));
-        }
+        delivered.push(...items);
         return new Response(
           JSON.stringify({
             data: {
@@ -3549,6 +3550,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
       const env1 = await mountRealSessionBootstrapApp(makeOptions("a"));
       await env1.settleReal();
       expect(env1.getSqliteRows()).toHaveLength(1);
+      const original = JSON.parse(String(env1.getSqliteRows()[0]!.payload_json));
       await env1.cleanup();
       mounted.pop()?.unmount();
 
@@ -3560,7 +3562,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
         recordedAt: new Date(startTime).toISOString(),
       });
 
-      // 2) Logout -> restart -> same driver A re-login keeps cached last-known, delayed fix, and replays offline queue.
+      // 2) A is signed out from +7s until +15s. Android's cache survives both restarts.
       vi.setSystemTime(startTime + 7_000);
       await env2.api.revokeDriverDeviceBinding();
       await env2.cleanup();
@@ -3575,17 +3577,30 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
         await env3.settleReal();
         vi.setSystemTime(startTime + 30_000);
         await env3.offlineQueue!.flushDriverLocationQueue();
-        expect(env3.heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
-          longitude: 121.56,
-          recordedAt: new Date(startTime).toISOString(),
-        });
         expect(env3.getSqliteRows()).toHaveLength(0);
-        expect(deliveredLngs).toContain(121.56);
+        expect(delivered).toContainEqual(original);
+        const latest = env3.heartbeat.getLatestDriverLocationUpdate();
+        if (fixOffsetMs >= 7_000 && fixOffsetMs < 15_000) {
+          expect.soft(latest).toBeNull();
+          expect(delivered.map((item) => item.lng)).not.toContain(121.563);
+        } else {
+          const longitude = fixOffsetMs ? 121.563 : 121.56;
+          const recordedAt = new Date(startTime + fixOffsetMs).toISOString();
+          expect(latest).toMatchObject({ longitude, recordedAt });
+          expect(delivered).toContainEqual(
+            expect.objectContaining({ driverId: "drv-a", taskId: "task-a", lng: longitude, recordedAt }),
+          );
+        }
       } finally {
         await env3.cleanup();
       }
     } finally {
       sharedDb.close();
     }
-  });
+  }
+
+  it.each([0, 6_999, 7_000, 10_000, 14_999, 15_000])(
+    "P1-1a cross-process control: replays A's offline event and checks last-known at +%i ms across same-driver re-login",
+    verifySameDriverReplay,
+  );
 });
