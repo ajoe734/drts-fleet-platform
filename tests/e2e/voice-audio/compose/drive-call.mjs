@@ -1,6 +1,7 @@
 import { bookingMaterials } from "./booking-caller.mjs";
 import {
   completedPlayback,
+  contiguousPlayback,
   saveRecording,
   monotonicMs,
   observeDuplexReadback,
@@ -1492,6 +1493,21 @@ async function runBooking({
     );
     trace.pcap = digestBytes(bytes);
     if (!rejected) {
+      // Match the entire peer reply on this leg, in addition to DEV-35's
+      // independent UA segmentation, echo, API and post-confirmation checks.
+      const reply = state.notes
+        .slice(answerOffset)
+        .filter((n) => n.type === "spoke");
+      requireCheck(
+        reply.length === 1 && reply[0].prompt === "booked",
+        "unexpected_booking_response",
+      );
+      const packets = contiguousPlayback(
+        readCall(bytes).packets.filter((p) => p.direction === "callee"),
+        reply[0].audio,
+      );
+      trace.reply.pcmuSha256 = digestBytes(reply[0].audio);
+      trace.reply.frames = packets.length;
       const checker = createBookingReturnCheck({
         run,
         fixture,
@@ -1514,6 +1530,9 @@ async function runBooking({
       trace.returnProof = await checker.inspectWindow(bytes);
       requireCheck(
         trace.returnProof.reason === "transport_only" &&
+          packets[0].atUs >= (trace.returnProof.transport.api_ms + 2) * 1000 &&
+          packets.at(-1).atUs <
+            trace.returnProof.transport.speech_end_ms * 1000 &&
           trace.returnProof.transport.ua_sha256 === trace.reply.sha256 &&
           trace.returnProof.transport.order_sha256 === trace.order &&
           trace.returnProof.transport.proposal_sha256 === trace.proposal &&
@@ -1644,7 +1663,7 @@ async function runBooking({
     // A line number in this pinned checkout locates failed invariants
     // without exporting a stack, a database value or a provider payload.
     trace.failedAt =
-      /\/(drive-call\.mjs|rejection-call\.mjs|readback\.ts|database\.ts):(\d+):/u
+      /\/(drive-call\.mjs|booking-integration\.mjs|rejection-call\.mjs|readback\.ts|database\.ts):(\d+):/u
         .exec(error?.stack)
         ?.slice(1);
     throw error;
@@ -1662,10 +1681,35 @@ async function runBooking({
     removeObserver?.();
     if (started && !hangup) ua.hangup();
     const releases = await Promise.allSettled([
-      started ? ua.exited : null,
-      finish(capture),
-      peer?.close(),
+      started
+        ? ua.exited.then((result) =>
+            requireCheck(result.code === 0, "booking_ua_failed"),
+          )
+        : null,
+      (async () => {
+        try {
+          // Keep capturing the BYE on failure too. Let the Worker close its
+          // socket before tearing down the peer to avoid a TCP reset.
+          if (started && peer)
+            await waitFor(
+              () => !peer.open(),
+              "booking_peer_open",
+              undefined,
+              2500,
+            );
+        } finally {
+          await peer?.close();
+        }
+      })(),
+      (async () => {
+        try {
+          if (capture && started) await ua.exited;
+        } finally {
+          await finish(capture);
+        }
+      })(),
     ]);
+    trace.cleanup = releases.map((r) => r.status);
     writeFileSync(directory + "/booking.json", JSON.stringify(trace, null, 2), {
       flag: "wx",
       mode: 0o600,

@@ -170,6 +170,13 @@ export function completedPlayback({
     .filter((d) => d.to === 16000 && d.from === port)
     .map((d) => decodeRtpPacket(d.payload));
   const received = contiguousPlayback(incoming, render.renderedPcmu);
+  // The marker is active right up to both edges. A UA frame straddling
+  // either edge also records the PBX's idle samples. Require one whole
+  // *observed*, sequential silence packet on each side. No padding of the
+  // capture or WAV and no change to the marker count used by the refusal.
+  const quiet = Buffer.alloc(160, 0xff);
+  const reference = Buffer.concat([quiet, render.renderedPcmu, quiet]);
+  const window = contiguousPlayback(incoming, reference);
   return {
     received,
     observation: {
@@ -184,9 +191,10 @@ export function completedPlayback({
       playbackGeneration:
         ack.data.playback_generation ?? ack.data.playbackGeneration,
       readback: {
-        ...render,
+        scriptSha256: render.scriptSha256,
+        renderedPcmu: reference,
         playbackId: present.data.data.readback_playback_id,
-        receivedPcmu: Buffer.concat(received.map((p) => p.payload)),
+        receivedPcmu: Buffer.concat(window.map((p) => p.payload)),
       },
     },
   };
