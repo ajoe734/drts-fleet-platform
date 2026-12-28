@@ -4444,6 +4444,21 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self._assert_exhausted(self.api_scripts, path, "`gh api` for")
         self.api_scripts[path] = list(payloads)
 
+    def attempt_jobs(self, obs, run):
+        """Snapshot the Actions jobs separately before varying the PR rollup."""
+        jobs = [
+            {
+                "id": int(row["detailsUrl"].rsplit("/", 1)[1]), "name": row["name"],
+                "run_id": run["id"], "run_attempt": run["run_attempt"], "workflow_name": run["name"],
+                "started_at": row["startedAt"], "completed_at": row["completedAt"],
+                "head_branch": run["head_branch"], "head_sha": run["head_sha"],
+                "status": row["status"].lower(), "conclusion": row["conclusion"].lower(), "html_url": row["detailsUrl"],
+            }
+            for row in obs["statusCheckRollup"] if row["detailsUrl"].startswith(run["html_url"] + "/job/")
+        ]
+        path = f"repos/{self.REPO}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"
+        return path, [{"total_count": len(jobs), "jobs": jobs}]
+
     def _respond(self, args: list[str], payload: Any) -> subprocess.CompletedProcess[str]:
         if isinstance(payload, BaseException):
             raise payload
@@ -9765,7 +9780,13 @@ class RequestedMergeOutcomeTests(unittest.TestCase):
         waiting = self._view(autoMergeRequest=self.AUTO_MERGE_ON)
         for _ in range(2):
             self._sync(waiting, waiting, required=self.REQUIRED)
-        merged = self._view(state="MERGED", mergeStateStatus="UNKNOWN", mergeCommit={"oid": "c" * 40})
+        merged = self._view(state="MERGED", mergeStateStatus="UNKNOWN", mergeCommit={"oid": "c" * 40},
+                            mergedAt="2026-12-24T20:05:00Z")
+        for run in self.runs:
+            if run["id"] in (9101, self.FULL_RUN):
+                run["path"] = ".github/workflows/ci.yml" if run["id"] == 9101 else github_bus.UI_E2E_WORKFLOW
+                run["updated_at"] = "2026-12-24T15:23:00Z"
+                self.harness.queue_api(*self.harness.attempt_jobs(merged, run))
 
         # The first reconciliation pass completes the task, so nothing reads it again.
         task = self._sync(merged)
@@ -11372,6 +11393,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                     state="MERGED",
                     baseRefName="dev",
                     mergeCommit={"oid": self.SHA2},
+                    mergedAt="2026-12-26T17:45:00Z",
                     mergeStateStatus="UNKNOWN",
                 )
                 if kind == "empty":
@@ -11388,6 +11410,9 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                     for run in runs:
                         if run["id"] == 9202:
                             run["conclusion"] = "cancelled"
+                else:
+                    for run in runs:
+                        self.harness.queue_api(*self.harness.attempt_jobs(obs, run))
                 sibling_obs = self.harness.observation(
                     url=sibling_url, branch=sibling_branch, head=self.SHA2, ci="success",
                 )
@@ -11440,7 +11465,11 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
             [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
         )
         merged_obs = copy.deepcopy(open_obs)
-        merged_obs.update(state="MERGED", mergeCommit={"oid": self.SHA2}, mergeStateStatus="UNKNOWN")
+        merged_obs.update(state="MERGED", mergeCommit={"oid": self.SHA2}, mergeStateStatus="UNKNOWN",
+                          mergedAt="2026-12-26T17:45:00Z")
+        for run in full_runs:
+            if run["conclusion"] == "success":
+                self.harness.queue_api(*self.harness.attempt_jobs(merged_obs, run))
         self.harness.queue_view(self.PR, *([copy.deepcopy(merged_obs)] * 2))
         self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(full_runs)}] * 2))
         self.harness.sync()
@@ -11461,20 +11490,9 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                 "startedAt": run.get("run_started_at", run["created_at"]), "completedAt": "2026-12-26T17:11:00Z",
                 "detailsUrl": f"{run['html_url']}/job/{job_id}",
             })
-            jobs = [
-                {
-                    "id": int(row["detailsUrl"].rsplit("/", 1)[1]), "name": row["name"],
-                    "run_id": rid, "run_attempt": attempt, "workflow_name": run["name"],
-                    "started_at": row["startedAt"], "completed_at": row["completedAt"],
-                    "head_branch": self.BRANCH, "head_sha": self.SHA1,
-                    "status": "completed", "conclusion": "success", "html_url": row["detailsUrl"],
-                }
-                for row in obs["statusCheckRollup"] if row["detailsUrl"].startswith(run["html_url"] + "/job/")
-            ]
             prefix = f"repos/{self.REPO}/actions"
-            replies[f"{prefix}/runs/{rid}/attempts/{attempt}/jobs?per_page=100"] = [
-                {"total_count": len(jobs), "jobs": jobs}
-            ]
+            path, payload = self.harness.attempt_jobs(obs, run)
+            replies[path] = payload
             lines = [
                 "##[group]Run if ...", "env:", "  EVENT_NAME: pull_request",
                 "  EVENT_ACTION: ready_for_review", "  BASE_REF: dev", "  PR_DRAFT: false",
@@ -11802,6 +11820,7 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         link = {"number": self.PR, "head": {"sha": self.SHA1, "ref": self.BRANCH}, "base": {"ref": "dev"}}
         for run in runs:
             run["pull_requests"] = [link]
+            self.harness.queue_api(*self.harness.attempt_jobs(obs, run))
         self.assertEqual(github_bus.candidate_ci_status(obs, merged_pr_repo=self.REPO)[0], "success")
         for side, field, value in (("head", "sha", self.SHA2), ("head", "ref", "other"), ("base", "ref", "main")):
             with self.subTest(side=side, field=field):
