@@ -11449,6 +11449,106 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         self.assertEqual(card["ci_status"], "success")
         self.assertEqual(card["merge_sha"], self.SHA2)
 
+    def _merged_gate_evidence(self, obs, runs):
+        """Project the two first-step runner headers and attempt jobs, without log bodies."""
+        replies = {}
+        for run, gate, job_id in zip(runs, ("Change scope", "candidate"), (3001, 3002)):
+            rid = run["id"]
+            run["pull_requests"] = []
+            obs["statusCheckRollup"].append({
+                "__typename": "CheckRun", "name": gate, "workflowName": run["name"],
+                "status": "COMPLETED", "conclusion": "SUCCESS",
+                "detailsUrl": f"{run['html_url']}/job/{job_id}",
+            })
+            jobs = [
+                {
+                    "id": int(row["detailsUrl"].rsplit("/", 1)[1]), "name": row["name"],
+                    "run_id": rid, "run_attempt": 1, "workflow_name": run["name"],
+                    "head_branch": self.BRANCH, "head_sha": self.SHA1,
+                    "status": "completed", "conclusion": "success", "html_url": row["detailsUrl"],
+                }
+                for row in obs["statusCheckRollup"] if row["detailsUrl"].startswith(run["html_url"] + "/job/")
+            ]
+            prefix = f"repos/{self.REPO}/actions"
+            replies[f"{prefix}/runs/{rid}/attempts/1/jobs?per_page=100"] = [
+                {"total_count": len(jobs), "jobs": jobs}
+            ]
+            lines = [
+                "##[group]Run if ...", "env:", "  EVENT_NAME: pull_request",
+                "  EVENT_ACTION: ready_for_review", "  BASE_REF: dev", "  PR_DRAFT: false",
+                f"  PR_NUMBER: {self.PR}", f"  PR_HEAD_SHA: {self.SHA1}", f"  PR_HEAD_REF: {self.BRANCH}",
+                f"  PR_HEAD_REPO: {self.REPO}", f"  REPO: {self.REPO}", f"  RUN_ID: {rid}",
+                "  RUN_ATTEMPT: 1", f"  CURRENT_WORKFLOW_PATH: {run['path']}", "##[endgroup]",
+                f"Same-SHA approval verified for PR #{self.PR} head {self.SHA1}: running full CI.",
+            ]
+            header = "".join(f"2026-12-26T17:10:00.0000000Z {line}\n" for line in lines)
+            replies[f"{prefix}/jobs/{job_id}/logs"] = subprocess.CompletedProcess([], 0, header, "")
+        return replies
+
+    def test_merged_dev_pr_recovers_explicit_run_association_once_after_restart(self) -> None:
+        # #4898 had successful draft checks. In #4924 the cancelled draft
+        # aggregate never acquired its final name. Both lost pull_requests
+        # on the same four run records after merge.
+        for cancelled in (False, True):
+            with self.subTest(cancelled_draft=cancelled):
+                h = self.harness
+                h.view_scripts.clear()
+                h.actions_scripts.clear()
+                h.api_scripts.clear()
+                h.bus_state_path.unlink(missing_ok=True)
+                h.merge_calls.clear()
+                h.write_tasks([self._task(status="integrating", reviewed_sha=self.SHA1,
+                                          required_acceptance=["same_sha_independent_review_ci_dev_merge"])])
+                draft, earlier = self._draft_fast_ci(self.SHA1)
+                if cancelled:
+                    earlier[1]["conclusion"] = "cancelled"
+                    draft["statusCheckRollup"][-1].update(name="unresolved job expression", conclusion="CANCELLED")
+                obs, full = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+                obs["statusCheckRollup"] += draft["statusCheckRollup"]
+                runs = earlier + full
+                state = github_bus.default_bus_state()
+                state["tasks"][self.TASK] = {"full_ci_trigger": {
+                    "pr": self.PR, "head_sha": self.SHA1, "candidate_generation": "gen-1",
+                    "pre_existing_run_ids": [9101, 9102],
+                }}
+                github_bus.save_bus_state(h.config, state)
+                h.queue_view(self.PR, *([obs] * 4))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": runs}] * 4))
+                h.sync()
+                self.assertEqual(h.read_task(self.TASK)["ci_status"], "success")
+                self.assertEqual(len(h.merge_calls), 1)
+
+                obs.update(state="MERGED", mergeCommit={"oid": self.SHA2}, mergeStateStatus="UNKNOWN")
+                for run in earlier:
+                    run["pull_requests"] = []
+                replies = self._merged_gate_evidence(obs, full)
+                raw = {**obs, "workflowRuns": runs}
+                checks, latest = github_bus.latest_workflow_checks(raw)
+                self.assertEqual(
+                    {github_bus.action_run_id(c) for c in checks if c["name"] in github_bus.MANDATORY_SUCCESS_CHECK_NAMES},
+                    {9201, 9202},
+                )
+                self.assertEqual(github_bus._missing_mandatory_dev_checks(raw, checks, {r["id"]: r for r in latest}),
+                                 ["Commit trailers", "Runtime mirror guard", "Smoke acceptance", "ci-integ"])
+                self.assertEqual(github_bus.candidate_ci_status(raw, require_dev_checks=True)[0], "running")
+                for path, payload in replies.items():
+                    h.queue_api(path, payload)
+                h.queue_view(self.PR, *([obs] * 3))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": runs}] * 3))
+                start = len(h.read_logs())
+                # Each sync loads the persisted board and bus from disk. No
+                # in-memory observation survives the first or later rounds.
+                for _ in range(3):
+                    h.sync()
+                    card = h.read_task(self.TASK)
+                    self.assertEqual((card["status"], card["ci_status"], card.get("merge_sha")),
+                                     ("acceptance", "success", self.SHA2))
+                    self.assertEqual(card["ci_sha"], self.SHA1)
+                receipts = [row for row in h.read_logs()[start:] if row.get("type") == "candidate_reconciled"]
+                self.assertEqual([row["merge_sha"] for row in receipts], [self.SHA2])
+                self.assertEqual(len(h.merge_calls), 1)
+                self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls)
+
     def test_approved_ready_dev_pr_with_synchronize_fast_checks_triggers_full_ci_once(self) -> None:
         sync_obs, sync_runs, sync_meta = self._event_checks_from_real_workflows(
             self.SHA1, event_action="synchronize", is_draft=False,
