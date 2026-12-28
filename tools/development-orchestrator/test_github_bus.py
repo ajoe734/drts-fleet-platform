@@ -11453,24 +11453,26 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         """Project the two first-step runner headers and attempt jobs, without log bodies."""
         replies = {}
         for run, gate, job_id in zip(runs, ("Change scope", "candidate"), (3001, 3002)):
-            rid = run["id"]
+            rid, attempt = run["id"], run["run_attempt"]
             run["pull_requests"] = []
             obs["statusCheckRollup"].append({
                 "__typename": "CheckRun", "name": gate, "workflowName": run["name"],
                 "status": "COMPLETED", "conclusion": "SUCCESS",
+                "startedAt": run.get("run_started_at", run["created_at"]), "completedAt": "2026-12-26T17:11:00Z",
                 "detailsUrl": f"{run['html_url']}/job/{job_id}",
             })
             jobs = [
                 {
                     "id": int(row["detailsUrl"].rsplit("/", 1)[1]), "name": row["name"],
-                    "run_id": rid, "run_attempt": 1, "workflow_name": run["name"],
+                    "run_id": rid, "run_attempt": attempt, "workflow_name": run["name"],
+                    "started_at": row["startedAt"], "completed_at": row["completedAt"],
                     "head_branch": self.BRANCH, "head_sha": self.SHA1,
                     "status": "completed", "conclusion": "success", "html_url": row["detailsUrl"],
                 }
                 for row in obs["statusCheckRollup"] if row["detailsUrl"].startswith(run["html_url"] + "/job/")
             ]
             prefix = f"repos/{self.REPO}/actions"
-            replies[f"{prefix}/runs/{rid}/attempts/1/jobs?per_page=100"] = [
+            replies[f"{prefix}/runs/{rid}/attempts/{attempt}/jobs?per_page=100"] = [
                 {"total_count": len(jobs), "jobs": jobs}
             ]
             lines = [
@@ -11478,7 +11480,8 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                 "  EVENT_ACTION: ready_for_review", "  BASE_REF: dev", "  PR_DRAFT: false",
                 f"  PR_NUMBER: {self.PR}", f"  PR_HEAD_SHA: {self.SHA1}", f"  PR_HEAD_REF: {self.BRANCH}",
                 f"  PR_HEAD_REPO: {self.REPO}", f"  REPO: {self.REPO}", f"  RUN_ID: {rid}",
-                "  RUN_ATTEMPT: 1", f"  CURRENT_WORKFLOW_PATH: {run['path']}", "##[endgroup]",
+                "  PR_UPDATED_AT: 2026-12-26T17:09:58Z", f"  GITHUB_SHA: {'a' * 40}",
+                f"  RUN_ATTEMPT: {attempt}", f"  CURRENT_WORKFLOW_PATH: {run['path']}", "##[endgroup]",
                 f"Same-SHA approval verified for PR #{self.PR} head {self.SHA1}: running full CI.",
             ]
             header = "".join(f"2026-12-26T17:10:00.0000000Z {line}\n" for line in lines)
@@ -11558,6 +11561,85 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         github_bus.save_bus_state(h.config, state)
         obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
         self._assert_merged_receipt(obs, runs, self._merged_gate_evidence(obs, runs), accepted=True)
+
+    def _approved_merged_inputs(self, *, linked=(), ci_attempt=1):
+        self._reset_harness()
+        self.harness.write_tasks([self._task(
+            status="integrating", reviewed_sha=self.SHA1, required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+        )])
+        obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        runs[0]["run_attempt"] = ci_attempt
+        replies = self._merged_gate_evidence(obs, runs)
+        for index in linked:
+            runs[index]["pull_requests"] = [{
+                "number": self.PR, "head": {"sha": self.SHA1, "ref": self.BRANCH}, "base": {"ref": "dev"},
+            }]
+        return obs, runs, replies
+
+    def test_merged_pr_mixed_links_require_each_job_from_the_correct_attempt(self) -> None:
+        prefix = f"repos/{self.REPO}/actions"
+        for linked in ((0,), (1,)):
+            with self.subTest(linked=linked, valid=True):
+                obs, runs, replies = self._approved_merged_inputs(linked=linked)
+                self._assert_merged_receipt(obs, runs, replies, accepted=True)
+        for problem in ("foreign repo", "shared job", "run only", "swapped jobs", "wrong attempt", "missing job"):
+            with self.subTest(problem=problem):
+                obs, runs, replies = self._approved_merged_inputs(linked=(0,))
+                trailers, mirror = obs["statusCheckRollup"][:2]
+                jobs = replies[f"{prefix}/runs/9201/attempts/1/jobs?per_page=100"][0]
+                if problem == "foreign repo":
+                    trailers["detailsUrl"] = trailers["detailsUrl"].replace(self.REPO, "other/repo")
+                elif problem == "shared job":
+                    trailers["detailsUrl"] = mirror["detailsUrl"]
+                elif problem == "run only":
+                    trailers["detailsUrl"] = runs[0]["html_url"]
+                elif problem == "swapped jobs":
+                    trailers["detailsUrl"], mirror["detailsUrl"] = mirror["detailsUrl"], trailers["detailsUrl"]
+                elif problem == "wrong attempt":
+                    jobs["jobs"][0]["run_attempt"] = 2
+                else:
+                    jobs["jobs"].pop(0)
+                    jobs["total_count"] -= 1
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_checks_run_job_and_rollup_times_before_merge(self) -> None:
+        late = "2026-12-26T17:49:00Z"
+        for problem in ("both late", "job late", "rollup late", "gate late", "reversed", "before attempt",
+                        "after run", "inconsistent", "late retry"):
+            with self.subTest(problem=problem):
+                retry = problem == "late retry"
+                obs, runs, replies = self._approved_merged_inputs(linked=(0,) if retry else (), ci_attempt=2 if retry else 1)
+                jobs = next(response[0]["jobs"] for path, response in replies.items() if "/runs/9201/" in path)
+                job, check = jobs[0], obs["statusCheckRollup"][0]
+                if problem in ("both late", "job late"):
+                    job["completed_at"] = late
+                if problem in ("both late", "rollup late"):
+                    check["completedAt"] = late
+                if problem == "gate late":
+                    jobs[-1]["completed_at"] = late
+                if problem == "reversed":
+                    job["started_at"] = check["startedAt"] = "2026-12-26T17:39:01Z"
+                if problem == "before attempt":
+                    runs[0]["run_started_at"] = "2026-12-26T17:20:00Z"
+                if problem == "after run":
+                    job["completed_at"] = check["completedAt"] = "2026-12-26T17:41:00Z"
+                if problem == "inconsistent":
+                    job["completed_at"] = "2026-12-26T17:38:00Z"
+                if retry:
+                    runs[0].update(run_started_at="2026-12-26T17:47:00Z", updated_at=late)
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_gates_must_identify_one_ready_event_even_on_retry(self) -> None:
+        for linked in ((), (0,), (1,)):
+            for field in ("unchanged", "PR_UPDATED_AT", "GITHUB_SHA", "both"):
+                with self.subTest(linked=linked, field=field):
+                    obs, runs, replies = self._approved_merged_inputs(linked=linked, ci_attempt=2)
+                    log = replies[f"repos/{self.REPO}/actions/jobs/3001/logs"]
+                    if field in ("both", "PR_UPDATED_AT"):
+                        log.stdout = log.stdout.replace("17:09:58Z", "17:09:01Z")
+                    if field in ("both", "GITHUB_SHA"):
+                        log.stdout = log.stdout.replace("GITHUB_SHA: " + "a" * 40, "GITHUB_SHA: " + "b" * 40)
+                    self._assert_merged_receipt(obs, runs, replies, accepted=field == "unchanged")
 
     def test_merged_dev_pr_recovers_explicit_run_association_once_after_restart(self) -> None:
         # #4898 had successful draft checks. In #4924 the cancelled draft
