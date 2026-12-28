@@ -881,7 +881,7 @@ const WH_TAXI_RIDE_VERB =
   "(?:(?:搭|坐|乘)(?:計程車|專車|車)|搭乘|叫車|用車|出發)";
 const WH_TAXI_CLAUSE_MOD =
   WH_PASSENGER_MODAL + "(?:" + WH_TAXI_RIDE_VERB + WH_PASSENGER_MODAL + ")?";
-const STATED_PICKUP_PREFIX =
+const STATED_PASSENGER_PICKUP_PREFIX =
   "(?:(?:從|由|在)" +
   B01_PICKUP_VALUE +
   "(?:這邊|這裡)?(?:上車|出發|搭車|乘車|坐車|搭乘)?(?:之?後)?|(?:" +
@@ -892,7 +892,11 @@ const STATED_PICKUP_PREFIX =
   STOP_LINK_PARTICLE +
   ")?)" +
   B01_PICKUP_VALUE +
-  "(?:這邊|這裡)?(?:上車|出發|搭車|乘車|坐車|搭乘)?(?:之?後)?|(?:上車|搭車|乘車|坐車|搭乘|出發|接(?:到)?(?:您|你|乘客))(?:之)?後)";
+  "(?:這邊|這裡)?(?:上車|出發|搭車|乘車|坐車|搭乘)?(?:之?後)?|(?:上車|搭車|乘車|坐車|搭乘|出發)(?:之)?後)";
+const STATED_SERVICE_PICKUP_PREFIX =
+  "(?:(?:在|到)" +
+  B01_PICKUP_VALUE +
+  "(?:這邊|這裡)?)?接(?:到)?(?:您|你)(?:上車|搭車|乘車|坐車|搭乘)?(?:之)?後";
 const WH_NO_PASSENGER_SUBJ =
   "(?:(?:這趟|這次|本次)(?:叫車|搭車|乘車|坐車|搭乘)?(?:的)?)?";
 const WH_HAS_EXPLICIT_PASSENGER_SUBJ_RE = /^(?:您|你)/u;
@@ -937,7 +941,7 @@ const ANCHORED_PASSENGER_STRONG_DROPOFF_LEFT_RE = new RegExp(
     WH_PASSENGER_SUBJ +
     WH_CURRENT_TIME +
     "(?:" +
-    STATED_PICKUP_PREFIX +
+    STATED_PASSENGER_PICKUP_PREFIX +
     "(?:再|就|大概|大約|預計|預估)?" +
     WH_PASSENGER_MODAL +
     "(?:去|去到|到|往|前往|開往|開去)|" +
@@ -945,8 +949,13 @@ const ANCHORED_PASSENGER_STRONG_DROPOFF_LEFT_RE = new RegExp(
     "(?:前往|開往|開去))|" +
     WH_NO_PASSENGER_SUBJ +
     WH_CURRENT_TIME +
+    "(?:" +
+    STATED_SERVICE_PICKUP_PREFIX +
+    "(?:(?:您|你)(?:這邊|這趟|這次|本次)?)?(?:再|就|大概|大約|預計|預估)?" +
     WH_PASSENGER_MODAL +
-    "(?:送|載)(?:您|你)(?:到|去|前往|往))$",
+    "(?:去|去到|到|往|前往|開往|開去)|" +
+    WH_PASSENGER_MODAL +
+    "(?:送|載)(?:您|你)(?:到|去|前往|往)))$",
   "u",
 );
 const ANCHORED_PASSENGER_PRE_PICKUP_LEFT_RE = new RegExp(
@@ -963,12 +972,17 @@ const ANCHORED_PASSENGER_PRE_PICKUP_LEFT_RE = new RegExp(
   "u",
 );
 const ANCHORED_PASSENGER_PRE_DROPOFF_LEFT_RE = new RegExp(
-  "^" +
+  "^(?:" +
     WH_PASSENGER_SUBJ +
     WH_CURRENT_TIME +
     "(?:" +
-    STATED_PICKUP_PREFIX +
-    ")?(?:的)?" +
+    STATED_PASSENGER_PICKUP_PREFIX +
+    ")?|" +
+    WH_NO_PASSENGER_SUBJ +
+    WH_CURRENT_TIME +
+    STATED_SERVICE_PICKUP_PREFIX +
+    "(?:(?:您|你)(?:這邊|這趟|這次|本次)?)?" +
+    ")(?:的)?" +
     PRE_DROPOFF_WH_CORE +
     "$",
   "u",
@@ -981,8 +995,11 @@ const ANCHORED_DRIVER_CARRY_DROPOFF_LEFT_RE = new RegExp(
   "^" +
     WH_DRIVER_SUBJ +
     WH_CURRENT_TIME +
+    "(?:" +
+    STATED_SERVICE_PICKUP_PREFIX +
+    "(?:再|就)?)?" +
     WH_DRIVER_MODAL +
-    "(?:送|載)(?:您|你|乘客)(?:到|去|前往|往)$",
+    "(?:送|載)(?:您|你)(?:到|去|前往|往)$",
   "u",
 );
 const ANCHORED_DRIVER_SERVE_LEFT_RE = new RegExp(
@@ -1028,7 +1045,7 @@ const DROPOFF_NON_WH_CORE =
   ")";
 const PICKUP_NON_WH_HEAD_RE = new RegExp("^" + PICKUP_NON_WH_CORE, "u");
 const DROPOFF_NON_WH_HEAD_RE = new RegExp("^" + DROPOFF_NON_WH_CORE, "u");
-const ANCHORED_PASSENGER_NON_WH_PREFIX_RE = new RegExp(
+const ANCHORED_PASSENGER_PICKUP_NON_WH_PREFIX_RE = new RegExp(
   "^" +
     WH_PASSENGER_SUBJ +
     WH_CURRENT_TIME +
@@ -1039,10 +1056,22 @@ const ANCHORED_PASSENGER_NON_WH_PREFIX_RE = new RegExp(
     STOP_LINK_PARTICLE +
     ")?|(?:要|想)?(?:搭車|乘車|坐車|搭乘|出發)?(?:去|到|前往|往))" +
     B01_DROPOFF_VALUE +
-    "(?:這邊|這裡)?(?:(?<!上)下車)?" +
-    "|" +
-    STATED_PICKUP_PREFIX +
-    ")?(?:的)?$",
+    "(?:這邊|這裡)?(?:(?<!上)下車)?)?(?:的)?$",
+  "u",
+);
+const ANCHORED_PASSENGER_DROPOFF_NON_WH_PREFIX_RE = new RegExp(
+  "^(?:" +
+    WH_PASSENGER_SUBJ +
+    WH_CURRENT_TIME +
+    WH_PASSENGER_MODAL +
+    "(?:" +
+    STATED_PASSENGER_PICKUP_PREFIX +
+    ")?|" +
+    WH_NO_PASSENGER_SUBJ +
+    WH_CURRENT_TIME +
+    STATED_SERVICE_PICKUP_PREFIX +
+    "(?:(?:您|你)(?:這邊|這趟|這次|本次)?)?" +
+    ")(?:的)?$",
   "u",
 );
 const WH_BRIDGE_CONNECTOR_RE = /^(?:之?後)?(?:再|然後|接著|並|和|與|跟|以及)?/u;
@@ -1125,11 +1154,11 @@ function classifyFollowAction(segment) {
   return "none";
 }
 const STRICT_PASSENGER_ORIGIN_FOLLOW_RE =
-  /^(?:(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|直接|先|再)*(?:候車|上車|出發|搭車|乘車|坐車|搭乘)(?:上車|搭車|乘車|坐車|搭乘|出發)?)(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
+  /^(?:(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接|先|再)*(?:候車|上車|出發|搭車|乘車|坐車|搭乘)(?:上車|搭車|乘車|坐車|搭乘|出發)?)(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
 const STRICT_PASSENGER_PICKUP_FOLLOW_RE =
-  /^(?:(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|直接|先|再)*(?:候車|等車|上車|出發|搭車|乘車|坐車|搭乘)(?:上車|搭車|乘車|坐車|搭乘|出發)?|(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*等(?:候|待)?(?:司機|師傅|車子?|計程車|駕駛)(?:(?:來|去|過來|過去)?(?:接(?:您|你|乘客)|上車|搭車|乘車|坐車|搭乘))?|(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|直接|先|再)*(?:讓|請|叫|給|派)?(?:司機|師傅|駕駛|車子?|計程車)(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|來|去|過來|過去|這邊|這裡)*(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|來|去|直接|先|再)*(?:接(?:您|你|乘客)(?:上車|搭車|乘車|坐車|搭乘)?|載(?:您|你|乘客)|等(?:候|待)?(?:您|你|乘客)(?:上車|搭車|乘車|坐車|搭乘)?|(?:讓|請|給)(?:您|你|乘客)(?:直接|先|再)?(?:上車|搭車|乘車|坐車|搭乘))|(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接|先|再)*接一下)(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
+  /^(?:(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接|先|再)*(?:候車|等車|上車|出發|搭車|乘車|坐車|搭乘)(?:上車|搭車|乘車|坐車|搭乘|出發)?|(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*等(?:候|待)?(?:司機|師傅|車子?|計程車|駕駛)(?:(?:來|去|過來|過去)?(?:接(?:您|你)|上車|搭車|乘車|坐車|搭乘))?|(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接|先|再)*(?:讓|請|叫|給|派)?(?:司機|師傅|駕駛|車子?|計程車)(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|來|去|過來|過去|這邊|這裡)*(?:(?:比較)?方便(?:您|你)?|才能|可以|會|來|去|直接|先|再)*(?:接(?:您|你)(?:上車|搭車|乘車|坐車|搭乘)?|載(?:您|你)|等(?:候|待)?(?:您|你)(?:上車|搭車|乘車|坐車|搭乘)?|(?:讓|請|給)(?:您|你)(?:直接|先|再)?(?:上車|搭車|乘車|坐車|搭乘)))(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
 const STRICT_SERVICE_PICKUP_FOLLOW_RE =
-  /^(?:(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|直接|先|再)*(?:接(?:您|你)(?:上車|搭車|乘車|坐車|搭乘)?|載(?:您|你)|等(?:候|待)?(?:您|你)(?:上車|搭車|乘車|坐車|搭乘)?|(?:讓|請|給)(?:您|你)(?:直接|先|再)?(?:上車|搭車|乘車|坐車|搭乘)))(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
+  /^(?:(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接|先|再)*(?:接(?:您|你)(?:上車|搭車|乘車|坐車|搭乘)?|載(?:您|你)|等(?:候|待)?(?:您|你)(?:上車|搭車|乘車|坐車|搭乘)?|(?:讓|請|給)(?:您|你)(?:直接|先|再)?(?:上車|搭車|乘車|坐車|搭乘))|(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接|先|再)*接一下)(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
 function matchesPassengerWhPickupFollow(follow, hasExplicitPassengerSubj) {
   return (
     STRICT_PASSENGER_PICKUP_FOLLOW_RE.test(follow) ||
@@ -1137,9 +1166,9 @@ function matchesPassengerWhPickupFollow(follow, hasExplicitPassengerSubj) {
   );
 }
 const STRICT_PASSENGER_DROPOFF_FOLLOW_RE =
-  /^(?:(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|直接|先|再)*(?:(?<!上)下車|抵達|到達)|(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|直接|先|再)*(?:讓|請|叫|給|派)?(?:司機|師傅|駕駛|車子?|計程車)(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|來|去|過來|過去|這邊|這裡)*(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|直接|先|再)*(?:讓|請|給|等(?:候|待)?|送|載)(?:您|你|乘客)(?:直接|先|再)?(?<!上)下車)(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
+  /^(?:(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接|先|再)*(?:(?<!上)下車|抵達|到達)|(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接|先|再)*(?:讓|請|叫|給|派)?(?:司機|師傅|駕駛|車子?|計程車)(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|來|去|過來|過去|這邊|這裡)*(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接|先|再)*(?:讓|請|給|等(?:候|待)?|送|載)(?:您|你)(?:直接|先|再)?(?<!上)下車)(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
 const STRICT_SERVICE_DROPOFF_FOLLOW_RE =
-  /^(?:(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|直接|先|再)*(?:讓|請|叫|給|派|等(?:候|待)?)(?:您|你)(?:直接|先|再)?(?:(?<!上)下車|抵達|到達))(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
+  /^(?:(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接|先|再)*(?:讓|請|叫|給|派|等(?:候|待)?)(?:您|你)(?:直接|先|再)?(?:(?<!上)下車|抵達|到達))(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
 function matchesPassengerWhDropoffFollow(follow, hasExplicitPassengerSubj) {
   return (
     STRICT_PASSENGER_DROPOFF_FOLLOW_RE.test(follow) ||
@@ -1147,9 +1176,9 @@ function matchesPassengerWhDropoffFollow(follow, hasExplicitPassengerSubj) {
   );
 }
 const STRICT_DRIVER_WH_PICKUP_FOLLOW_RE =
-  /^(?:(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|直接|先|再)*(?:接(?:您|你|乘客|上車|一下)|載(?:您|你|乘客)|等(?:候|待)?(?:您|你|乘客)(?:上車|搭車|乘車|坐車|搭乘)?|(?:讓|請|給)(?:您|你|乘客)(?:直接|先|再)?(?:上車|搭車|乘車|坐車|搭乘))(?:上車|搭車|乘車|坐車|搭乘)?)(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
+  /^(?:(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接|先|再)*(?:接(?:您|你|上車|一下)|載(?:您|你)|等(?:候|待)?(?:您|你)(?:上車|搭車|乘車|坐車|搭乘)?|(?:讓|請|給)(?:您|你)(?:直接|先|再)?(?:上車|搭車|乘車|坐車|搭乘))(?:上車|搭車|乘車|坐車|搭乘)?)(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
 const STRICT_DRIVER_WH_DROPOFF_FOLLOW_RE =
-  /^(?:(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|直接|先|再)*(?:讓|請|給|等(?:候|待)?|送|載)(?:您|你|乘客)(?:直接|先|再)?(?<!上)下車)(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
+  /^(?:(?:會|可以|能夠|能|要|想|想要|打算|準備|需要|才|才能|比較|最|直接|先|再|這邊|這裡)*(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接|先|再)*(?:讓|請|給|等(?:候|待)?|送|載)(?:您|你)(?:直接|先|再)?(?<!上)下車)(?:這邊|這裡|的話)?(?:呢|啊|呀|喔|哦|吧|嗎)?$/u;
 const ORIGIN_DEST_CONTINUATION_RE = new RegExp(
   "^(?:再|然後|接著|並)?(?:前往|開往|開去|要去|去到|去|要到|到|往)(?:" +
     WH_PLACE +
@@ -1820,17 +1849,17 @@ const POLAR_NO_SUBJ_MODAL =
 const POLAR_DRIVER_SUBJ_MODAL =
   "(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:希望|要|想|需要)?(?:讓|請|叫|給|派)?)?(?:司機|師傅|駕駛|專車|計程車|車子?)(?:這邊|這趟|這次|本次)?(?:是不是|是否|是)?(?:確定)?(?:會|要|想|想要|希望|打算|準備|需要|可以|能|能夠)*";
 const POLAR_PASSENGER_PICKUP_POST_ACTION =
-  "(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|直接)?(?:上車|出發|搭車|乘車|坐車|搭乘|等(?:候|待)?(?:司機|師傅|車子?|計程車|駕駛)(?:(?:來|過來)?接(?:您|你|乘客))?|(?:讓|請|叫|給|派)(?:司機|師傅|駕駛|車子?|計程車)(?:直接|先|再|來|過來)?(?:接(?:您|你|乘客)(?:上車|搭車)?|載(?:您|你|乘客)))";
+  "(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接)?(?:上車|出發|搭車|乘車|坐車|搭乘|等(?:候|待)?(?:司機|師傅|車子?|計程車|駕駛)(?:(?:來|過來)?接(?:您|你))?|(?:讓|請|叫|給|派)(?:司機|師傅|駕駛|車子?|計程車)(?:直接|先|再|來|過來)?(?:接(?:您|你)(?:上車|搭車)?|載(?:您|你)))";
 const POLAR_NO_SUBJ_PICKUP_POST_ACTION =
-  "(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|直接)?(?:接(?:您|你)(?:上車|搭車)?|載(?:您|你)|(?:讓|請|給)(?:您|你)(?:上車|搭車|乘車|坐車|搭乘)|等(?:候|待)?(?:您|你)(?:上車|搭車)?)";
+  "(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接)?(?:接(?:您|你)(?:上車|搭車)?|載(?:您|你)|(?:讓|請|給)(?:您|你)(?:上車|搭車|乘車|坐車|搭乘)|等(?:候|待)?(?:您|你)(?:上車|搭車)?)";
 const POLAR_PASSENGER_DROPOFF_POST_ACTION =
-  "(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|直接)?(?:(?<!上)下車|抵達|到達)";
+  "(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接)?(?:(?<!上)下車|抵達|到達)";
 const POLAR_NO_SUBJ_DROPOFF_POST_ACTION =
-  "(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|直接)?(?:讓(?:您|你)(?<!上)下車|等(?:候|待)?(?:您|你)(?<!上)下車)";
+  "(?:(?:比較)?方便(?:您|你)?|才能|可以|會|直接)?(?:讓(?:您|你)(?<!上)下車|等(?:候|待)?(?:您|你)(?<!上)下車)";
 const POLAR_DRIVER_PICKUP_POST_ACTION =
-  "(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|來|直接)?(?:接(?:您|你|乘客|上車|一下)|載(?:您|你|乘客)|等(?:候|待)?(?:您|你|乘客)(?:上車|搭車|乘車|坐車|搭乘)?|(?:讓|請|給)(?:您|你|乘客)(?:直接|先|再|來)?(?:上車|搭車|乘車|坐車|搭乘))(?:上車|搭車|乘車|坐車|搭乘)?";
+  "(?:(?:比較)?方便(?:您|你)?|才能|可以|會|來|直接)?(?:接(?:您|你|上車|一下)|載(?:您|你)|等(?:候|待)?(?:您|你)(?:上車|搭車|乘車|坐車|搭乘)?|(?:讓|請|給)(?:您|你)(?:直接|先|再|來)?(?:上車|搭車|乘車|坐車|搭乘))(?:上車|搭車|乘車|坐車|搭乘)?";
 const POLAR_DRIVER_DROPOFF_POST_ACTION =
-  "(?:(?:比較)?方便(?:您|你|乘客)?|才能|可以|會|來|直接)?(?:(?:讓|請|給|等(?:候|待)?)(?:您|你|乘客)(?:直接|先|再|來)?(?<!上)下車)";
+  "(?:(?:比較)?方便(?:您|你)?|才能|可以|會|來|直接)?(?:(?:讓|請|給|等(?:候|待)?)(?:您|你)(?:直接|先|再|來)?(?<!上)下車)";
 const POLAR_PICKUP_SCHEMAS = [
   new RegExp(
     "^(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:的)?)?" +
@@ -1975,7 +2004,7 @@ const POLAR_DROPOFF_SCHEMAS = [
   new RegExp(
     "^" +
       POLAR_DRIVER_SUBJ_MODAL +
-      "(?:送|載)(?:您|你|乘客)(?:到|去|前往|往)" +
+      "(?:送|載)(?:您|你)(?:到|去|前往|往)" +
       B01_DROPOFF_VALUE +
       "(?:這邊|這裡)?(?:(?<!上)下車|抵達|到達)?$",
     "u",
@@ -2064,7 +2093,13 @@ const POLITE_OR_ACK_ONLY_RE =
 const EXPLICIT_POLAR_MARKER_RE = /(?:嗎|對不對|對吧|沒錯吧|是不是|是否)/u;
 const WH_CONFLICT_POLAR_RE =
   /(?:嗎|對不對|有沒有|可不可以|需不需要|願不願意|方不方便|打不打算)/u;
-const OPEN_WH_LEAD_RE = new RegExp(BARE_PROMPT_LEAD, "u");
+const OPEN_WH_LEAD_RE = new RegExp(
+  "^(?:您好|你好|好的|好|了解|明白|收到|謝謝|感謝|那|那麼|所以|另外|還有)*" +
+    "(?:我(?:們|這邊)?(?:不|還沒)?知道|我(?:們|這邊)?想(?:要)?(?:知道|了解|瞭解|確認|核對|問)|" +
+    "(?:麻煩|請|再|再次|重新|先|幫我|跟您|跟你|向您|向你|我)*(?:想|再)?(?:請問|問一下|提供|告知|告訴我?|說明|確認|核對|再說(?:一次)?|重說(?:一次)?))*" +
+    "(?:一下)?",
+  "u",
+);
 const OPEN_WH_TAIL_RE = /(?:呢|喔|哦|吧|啊|呀)?$/u;
 function stripOpenWhFrame(clause) {
   const withoutRemark = AGENT_REMARK_START_RE.test(clause)
@@ -2076,7 +2111,7 @@ function stripOpenWhFrame(clause) {
 }
 const OPEN_PARTY_SCHEMAS = [
   /^(?:(?:您|你)們?(?:這邊|這趟|這次|本次)?(?:的)?|(?:這趟|這次|本次)(?:叫車|搭車|乘車|坐車|搭乘)?(?:的)?)?(?:乘客(?:這邊)?(?:總共|一共|共|大概|大約|預計|預估|會|要|想|想要|打算|準備|是|為|有)*|(?:總共|一共|共|大概|大約|預計|預估|會|要|想|想要|打算|準備|是|為|有)*)(?:幾(?:位|名|個?人)|多少(?:位|名|個?人))(?:乘客|客人|旅客)?(?:(?:要|想|想要|打算|準備|需要|會|來)?(?:搭車|乘車|坐車|搭乘|上車|出發|同行|搭|坐|乘))?$/u,
-  /^(?:(?:您|你)們?(?:這邊|這趟|這次|本次)?(?:的)?|(?:這趟|這次|本次)(?:叫車|搭車|乘車|坐車|搭乘)?(?:的)?)?(?:(?:乘客|搭車|乘車|坐車|搭乘)?人數|乘客數)(?:這邊|這裡|的話)?(?:大概|大約|預計|預估|總共|一共|共|會|要|想|是|為|有)*(?:幾(?:位|名|個?人)?|多少(?:位|名|個?人)?)$/u,
+  /^(?:(?:您|你)們?(?:這邊|這趟|這次|本次)?(?:的)?|(?:這趟|這次|本次)(?:叫車|搭車|乘車|坐車|搭乘)?(?:的)?)?(?:要|想)?(?:的)?(?:(?:乘客|搭車|乘車|坐車|搭乘)?人數|乘客數)(?:這邊|這裡|的話)?(?:大概|大約|預計|預估|總共|一共|共|會|要|想|是|為|有)*(?:幾(?:位|名|個?人)?|多少(?:位|名|個?人)?)$/u,
 ];
 function isOpenPartyClause(clause) {
   if (AGENT_REMARK_START_RE.test(clause) || WH_CONFLICT_POLAR_RE.test(clause))
@@ -2092,18 +2127,23 @@ const OPEN_TIMING_WH_NON_BARE_DAY =
   "(?:幾點(?:鐘|幾分|半)?|幾時|(?:什麼|甚麼)時候|何時|(?:什麼|甚麼|哪一?個?)的?(?:時間|時段|日期)|" +
   DATE_TIMESLOT_TOKEN +
   ")";
-const OPEN_TIMING_DEP_VERB =
-  "(?:出發|上車|搭車|乘車|坐車|搭乘|用車|叫車|派車|接送)";
-const OPEN_TIMING_DEP_NOUN =
-  "(?:出發|上車|搭車|乘車|坐車|搭乘|用車|叫車|派車|接送)";
+const OPEN_TIMING_PASSENGER_DEP_VERB =
+  "(?:出發|上車|搭車|乘車|坐車|搭乘|用車|叫車)";
+const OPEN_TIMING_PASSENGER_DEP_NOUN =
+  "(?:出發|上車|搭車|乘車|坐車|搭乘|用車|叫車)";
+const OPEN_TIMING_SERVICE_DEP_NOUN = "(?:派車|接送)";
 const OPEN_TIMING_SUBJ_LEAD =
   "(?:(?:您|你)(?:這邊|這趟|這次|本次)?(?:今天)?(?:的)?|(?:這趟|這次|本次)(?:叫車|搭車|乘車|坐車|搭乘)?(?:的)?|(?:今天)?)";
 const OPEN_TIMING_NO_PASSENGER_SUBJ_LEAD =
   "(?:(?:這趟|這次|本次)(?:叫車|搭車|乘車|坐車|搭乘)?(?:的)?|(?:今天)?)";
-const OPEN_TIMING_PRE_MOD =
-  "(?:大概|大約|預計|預估|最晚|最慢|希望|打算|準備|計劃|計畫|需要|想要|想|要|會|能|能夠|可以|是|在|於)*";
-const OPEN_TIMING_POST_MOD =
-  "(?:以前|之前|前|左右|前後|以內|內|大概|大約|預計|預估|最晚|最慢|會|要|想|想要|需要|打算|準備|計劃|計畫|希望|可以|能夠|能|必須|得|才|是)*";
+const OPEN_TIMING_PASSENGER_PRE_MOD =
+  "(?:大概|大約|預計|預估|希望|打算|準備|計劃|計畫|需要|想要|想|要|會|能|能夠|可以|是|在|於)*";
+const OPEN_TIMING_PASSENGER_POST_MOD =
+  "(?:以前|之前|前|左右|前後|以內|內|大概|大約|預計|預估|會|要|想|想要|需要|打算|準備|計劃|計畫|希望|可以|能夠|能|必須|得|才|是)*";
+const OPEN_TIMING_SERVICE_PRE_MOD = "(?:希望|需要|想要|想|要|是|在|於)*";
+const OPEN_TIMING_SERVICE_POST_MOD = "(?:要|想|想要|需要|希望|是)*";
+const OPEN_TIMING_DRIVER_PRE_MOD = "(?:要|是|在|於)*";
+const OPEN_TIMING_DRIVER_POST_MOD = "(?:要|是)*";
 const OPEN_TIMING_DEST_TAIL =
   "(?:(?:要去|去到|去|要到|到|往|前往|到達|抵達)" + B01_DROPOFF_VALUE + ")?";
 const OPEN_TIMING_DEST_LEAD =
@@ -2111,16 +2151,16 @@ const OPEN_TIMING_DEST_LEAD =
   B01_DROPOFF_VALUE +
   ")?";
 const OPEN_TIMING_DRIVER_PICKUP_VERB =
-  "(?:(?:來|過來)?(?:接(?:您|你|乘客|送|上車)|載(?:您|你|乘客))|讓(?:您|你|乘客)(?:上車|搭車|乘車|坐車|搭乘)|等(?:候|待)?(?:您|你|乘客)(?:上車|搭車)?|派車)";
+  "(?:(?:來|過來)?(?:接(?:您|你|上車)|載(?:您|你))|讓(?:您|你)(?:上車|搭車|乘車|坐車|搭乘)|等(?:候|待)?(?:您|你)(?:上車|搭車)?|派車)";
 const OPEN_TIMING_SCHEMAS = [
   new RegExp(
     "^" +
       OPEN_TIMING_SUBJ_LEAD +
       OPEN_TIMING_DEST_LEAD +
-      OPEN_TIMING_PRE_MOD +
+      OPEN_TIMING_PASSENGER_PRE_MOD +
       OPEN_TIMING_WH_CORE +
-      OPEN_TIMING_POST_MOD +
-      OPEN_TIMING_DEP_VERB +
+      OPEN_TIMING_PASSENGER_POST_MOD +
+      OPEN_TIMING_PASSENGER_DEP_VERB +
       OPEN_TIMING_DEST_TAIL +
       "$",
     "u",
@@ -2129,10 +2169,10 @@ const OPEN_TIMING_SCHEMAS = [
     "^" +
       OPEN_TIMING_NO_PASSENGER_SUBJ_LEAD +
       OPEN_TIMING_DEST_LEAD +
-      OPEN_TIMING_PRE_MOD +
+      OPEN_TIMING_SERVICE_PRE_MOD +
       OPEN_TIMING_WH_CORE +
-      OPEN_TIMING_POST_MOD +
-      "(?:來|過來)?(?:接您|接你|載您|載你)" +
+      OPEN_TIMING_SERVICE_POST_MOD +
+      "(?:(?:來|過來)?(?:接您|接你|載您|載你)|派車|接送)" +
       OPEN_TIMING_DEST_TAIL +
       "$",
     "u",
@@ -2141,10 +2181,30 @@ const OPEN_TIMING_SCHEMAS = [
     "^" +
       OPEN_TIMING_SUBJ_LEAD +
       OPEN_TIMING_DEST_LEAD +
-      "(?:希望|要|想|需要|請|讓|叫)?(?:司機|師傅|駕駛|專車|計程車|車子?)" +
-      OPEN_TIMING_PRE_MOD +
+      "(?:(?:希望|想要|需要)" +
+      OPEN_TIMING_SERVICE_PRE_MOD +
       OPEN_TIMING_WH_CORE +
-      OPEN_TIMING_POST_MOD +
+      OPEN_TIMING_SERVICE_POST_MOD +
+      "(?:(?:來|過來)?(?:接您|接你|載您|載你)|派車|接送)|(?:想|要)" +
+      OPEN_TIMING_SERVICE_PRE_MOD +
+      OPEN_TIMING_WH_CORE +
+      OPEN_TIMING_SERVICE_POST_MOD +
+      "(?:派車|接送))" +
+      OPEN_TIMING_DEST_TAIL +
+      "$",
+    "u",
+  ),
+  new RegExp(
+    "^(?:" +
+      OPEN_TIMING_SUBJ_LEAD +
+      OPEN_TIMING_DEST_LEAD +
+      "(?:希望|想要|想|需要|要|請|讓|叫)(?:請|讓|叫)?|" +
+      OPEN_TIMING_NO_PASSENGER_SUBJ_LEAD +
+      OPEN_TIMING_DEST_LEAD +
+      ")(?:司機|師傅|駕駛|專車|計程車|車子?)" +
+      OPEN_TIMING_DRIVER_PRE_MOD +
+      OPEN_TIMING_WH_CORE +
+      OPEN_TIMING_DRIVER_POST_MOD +
       OPEN_TIMING_DRIVER_PICKUP_VERB +
       OPEN_TIMING_DEST_TAIL +
       "$",
@@ -2153,9 +2213,9 @@ const OPEN_TIMING_SCHEMAS = [
   new RegExp(
     "^" +
       OPEN_TIMING_SUBJ_LEAD +
-      "(?:預計|預估|大概|大約|希望|打算|準備|計劃|計畫|要|想)?" +
-      OPEN_TIMING_DEP_NOUN +
-      "(?:的?(?:時間|日期|時段))(?:這邊|這裡|的話)?(?:大概|大約|預計|預估|最晚|最慢|會|要|是|為|在|於)*" +
+      "(?:預計|預估|大概|大約|希望|打算|準備|計劃|計畫|要|想)?(?:的)?" +
+      OPEN_TIMING_PASSENGER_DEP_NOUN +
+      "(?:的?(?:時間|日期|時段))(?:這邊|這裡|的話)?(?:大概|大約|預計|預估|會|要|是|為|在|於)*" +
       OPEN_TIMING_WH_CORE +
       "(?:以前|之前|前|左右|前後|以內|內)?$",
     "u",
@@ -2163,11 +2223,31 @@ const OPEN_TIMING_SCHEMAS = [
   new RegExp(
     "^" +
       OPEN_TIMING_SUBJ_LEAD +
-      "(?:預計|預估|大概|大約|希望|打算|準備|計劃|計畫|要|想)?" +
-      OPEN_TIMING_DEP_NOUN +
-      "(?:這邊|這裡|的話)?(?:大概|大約|預計|預估|最晚|最慢|會|要|是|為|在|於)*" +
+      "(?:預計|預估|大概|大約|希望|打算|準備|計劃|計畫|要|想)?(?:的)?" +
+      OPEN_TIMING_PASSENGER_DEP_NOUN +
+      "(?:這邊|這裡|的話)?(?:大概|大約|預計|預估|會|要|是|為|在|於)*" +
       OPEN_TIMING_WH_NON_BARE_DAY +
       "(?:以前|之前|前|左右|前後|以內|內)?$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      OPEN_TIMING_SUBJ_LEAD +
+      "(?:希望|需要|要|想)?(?:的)?" +
+      OPEN_TIMING_SERVICE_DEP_NOUN +
+      "(?:的?(?:時間|日期|時段))(?:這邊|這裡|的話)?(?:要|是|為|在|於)*" +
+      OPEN_TIMING_WH_CORE +
+      "$",
+    "u",
+  ),
+  new RegExp(
+    "^" +
+      OPEN_TIMING_SUBJ_LEAD +
+      "(?:希望|需要|要|想)?(?:的)?" +
+      OPEN_TIMING_SERVICE_DEP_NOUN +
+      "(?:這邊|這裡|的話)?(?:要|是|為|在|於)*" +
+      OPEN_TIMING_WH_NON_BARE_DAY +
+      "$",
     "u",
   ),
 ];
@@ -2600,8 +2680,12 @@ function questionBranch(text, history) {
         WH_HAS_EXPLICIT_PASSENGER_SUBJ_RE.test(leftCore)
       )
         return false;
+      const prefixRe =
+        re === pickupNonWhPlaceCueRe
+          ? ANCHORED_PASSENGER_PICKUP_NON_WH_PREFIX_RE
+          : ANCHORED_PASSENGER_DROPOFF_NON_WH_PREFIX_RE;
       const validLeft =
-        ANCHORED_PASSENGER_NON_WH_PREFIX_RE.test(leftCore) ||
+        prefixRe.test(leftCore) ||
         (!c.wh.ambiguous &&
           c.wh.coveredEnd > 0 &&
           m.index >= c.wh.coveredEnd &&

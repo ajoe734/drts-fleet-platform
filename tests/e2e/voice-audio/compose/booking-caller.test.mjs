@@ -1422,7 +1422,8 @@ test("agent follow-up remarks, unpunctuated new questions, and ambiguous directi
     ["", "請問您要到哪個上車點", "pickup"],
     ["", "請問您要到哪個下車點", "dropoff"],
     ["", "請問司機要到哪裡直接接您上車", "pickup"],
-    ["", "請問您要到哪裡接一下", "pickup"],
+    ["", "請問要到哪裡接一下", "pickup"],
+    ["", "請問您要到哪裡接一下", "pardon"],
     ["", "請問您這邊要叫車去哪裡", "dropoff"],
   ]) {
     const s = await open(t, false);
@@ -2284,6 +2285,108 @@ test("driver origin with pickup purpose, passenger pickup-other, and standalone 
     ["請問司機要載您到哪裡", "dropoff"],
     ["請問您要到哪裡等司機來接您", "pickup"],
     ["請問您希望司機幾點來接您", "timing"],
+  ];
+
+  for (const [i, [q, expected, ...prev]] of cases.entries()) {
+    const s = await open(t, false);
+    for (const f of prev) {
+      s.heard = f;
+      const p = await s.reply();
+      assert.equal(p.status, "would_play", i + ":" + f);
+      s.receive(false, wav, p.transcoded_sha256);
+    }
+    s.heard = q;
+    const r = await s.reply();
+    assert.notEqual(r.transcoded_sha256, confirm.sha256, i + ":" + q);
+    if (expected !== "request")
+      assert.notEqual(r.transcoded_sha256, request.sha256, i + ":" + q);
+    assert.ok(
+      expected.split("/").includes(r.branch),
+      i + ":" + q + " -> " + r.branch + " (" + (r.reason || r.status) + ")",
+    );
+    const m = auxRow(r.branch).media;
+    assert.deepEqual(
+      [r.status, r.transcoded_sha256],
+      [m ? "would_play" : "blocked", m?.transcoded_sha256],
+      i + ":" + q,
+    );
+    if (!m) assert.equal(r.reason, "missing_branch_audio", i + ":" + q);
+  }
+});
+
+test("stated pickup prefix roles and driver ETA predictions never substitute B01 dropoff or timing", async (t) => {
+  const P = "请问您从哪里上车";
+  const D = "请问您要去哪里";
+  const T = "请问您几点出发";
+  const X = "pardon/correct";
+  const Q = "请问您接到乘客后要去哪里";
+  const cases = [
+    // Verbatim Codex PR #4923 28-row probe (c40c3923b5)
+    [Q, X],
+    ["请问您接到乘客之后要去哪里", X],
+    ["请问您接到乘客后要开往哪里", X],
+    ["请问您接到乘客后目的地是哪里", X],
+    ["请问您接到乘客后要去什么地方", X],
+    ["请问您接到乘客后要到哪里", X],
+    ["请问您要去哪里接乘客", X],
+    ["请问您上车后要去哪里", "dropoff"],
+    ["请问接到您后要去哪里", "dropoff"],
+    [D, "dropoff"],
+    ["請問您接到乘客後要去哪裡", X, P],
+    [Q, X, D, D, D],
+    ["請問您接到乘客後下車地址在哪裡", X, D],
+    ["請問您接到乘客後目的地是什麼", X],
+    ["請問您接到乘客後要去哪個區", X],
+    ["請問您接到乘客後要去哪一條路", X],
+    ["請問您接到乘客後要到哪裡接人", X],
+    ["請問您上車後目的地是哪裡", "dropoff"],
+    ["請問司機要載您到哪裡", "dropoff"],
+    ["請問您上車後要去什麼地方", "dropoff"],
+    ["您去南港軟體園區二期對嗎", "affirm", D],
+    ["請再說一次", "pardon", D],
+    ["請再說一次完整需求", "request", D],
+    ["請問司機預計幾點會來接您", X],
+    ["請問司機最晚幾點會來接您", X, T, T, T],
+    ["請問司機預計幾點會到", X],
+    ["請問您希望司機幾點來接您", "timing"],
+    ["請問您預計幾點出發", "timing"],
+    // Adjacent stated-pickup-prefix & object-role negatives
+    ["請問接到乘客後要去哪裡", X],
+    ["請問您接到人後要去哪裡", X],
+    ["請問您接到您後要去哪裡", X],
+    ["請問您要去哪裡接一下", X],
+    ["請問您要到哪裡讓司機接乘客", X],
+    ["請問您要讓司機載乘客到哪裡", X],
+    ["請問您希望司機幾點來接乘客", X],
+    ["請問司機要在松壽路二十號接乘客對嗎", X],
+    // Adjacent driver/service ETA timing negatives
+    ["請問司機預計幾點來接您", X],
+    ["請問司機最晚幾點來接您", X],
+    ["請問司機幾點會來接您", X],
+    ["請問司機大概幾點來接您", X],
+    ["請問司機能幾點來接您", X],
+    ["請問司機幾點可以來接您", X],
+    ["請問司機幾點前會來接您", X],
+    ["請問預計幾點會來接您", X],
+    ["請問最晚幾點會來接您", X],
+    ["請問幾點會來接您", X],
+    ["請問預計幾點會派車", X],
+    ["請問司機預計幾點派車", X],
+    ["請問派車時間最晚是幾點", X],
+    ["請問您幾點來接您", X],
+    // Adjacent positives preserved
+    ["請問您上車後要去哪裡", "dropoff"],
+    ["請問您上車後目的地是什麼", "dropoff"],
+    ["請問接到您後要去哪裡", "dropoff"],
+    ["請問接到您之後要去哪裡", "dropoff"],
+    ["請問接到您後目的地是哪裡", "dropoff"],
+    ["請問接到您後目的地是什麼", "dropoff"],
+    ["請問司機接到您後要載您到哪裡", "dropoff"],
+    ["請問司機幾點來接您", "timing"],
+    ["請問幾點來接您", "timing"],
+    ["請問您希望幾點來接您", "timing"],
+    ["請問您希望司機幾點來接您", "timing"],
+    ["請問您預計幾點出發", "timing"],
   ];
 
   for (const [i, [q, expected, ...prev]] of cases.entries()) {
