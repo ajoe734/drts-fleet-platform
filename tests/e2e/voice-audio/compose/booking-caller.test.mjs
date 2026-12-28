@@ -1257,6 +1257,100 @@ test("shared pickup follow cues, unpunctuated/multi-question timing, and stated 
   }
 });
 
+test("clause-local pickup/dropoff follow actions, road WH-forms, and newline pauses vs second questions", async (t) => {
+  for (const [firstQuestion, followUp, expected] of [
+    // Exact Codex 33-case probe from PR #4923 rework (f7a764584e)
+    ["", "請問司機要到哪裡讓您上車", "pickup"],
+    ["", "请问 司机 要 到 哪里\n让 您 上车", "pickup"],
+    ["", "請問司機要到哪裡讓您下車", "dropoff"],
+    ["", "请问 司机 要 到 哪里\n让 您 下车", "dropoff"],
+    ["", "请问 您 要 到 哪里\n等 司机 来 接 您", "pickup"],
+    ["", "請問您要到哪裡等司機來接您", "pickup"],
+    ["", "請問您幾點出發\n幾點到南港", "pardon"],
+    ["", "請問您幾點出發幾點\n到南港", "pardon"],
+    ["", "请问 您 希望 几点 到 南港", "pardon"],
+    ["", "请问 您 希望 几点\n到 南港", "pardon"],
+    ["", "请问 您 希望 几点\n下车", "pardon"],
+    ["", "请问 您 希望 几点\n出发", "timing"],
+    ["", "請問您希望幾點出發到達南港軟體園區二期", "timing"],
+    ["", "請問您現在要出發嗎要去哪裡", "pardon"],
+    ["請問幾位乘客", "好的，您是一位乘客，請問要去哪裡", "dropoff"],
+    ["請問幾位乘客", "好的，一位乘客對嗎", "affirm"],
+    ["", "請問司機要到哪裡比較方便接您", "pickup"],
+    ["", "請問司機要到哪裡才能接您上車", "pickup"],
+    ["", "請問您要到哪條路上車", "pickup"],
+    ["", "請問到哪裡方便您上車", "pickup"],
+    ["", "請問到哪裡方便您下車", "dropoff"],
+    ["請問上車地址", "請問到哪裡方便您上車", "pickup"],
+    ["", "請問您要到哪個入口上車", "entrance"],
+    ["", "請問您要到哪裡上車", "pickup"],
+    ["", "請問您要到哪裡\n上車", "pickup"],
+    ["", "請問司機要到南港軟體園區二期讓您上車對嗎", "correct"],
+    ["", "請問司機要到南港軟體園區二期\n讓您上車對嗎", "correct"],
+    ["", "請問司機要到松壽路二十號讓您上車對嗎", "pickup"],
+    ["", "請問司機要到松壽路二十號\n讓您上車對嗎", "pickup"],
+    ["", "請問您要到南港軟體園區二期等司機來接您對嗎", "correct"],
+    ["", "請問您要到南港軟體園區二期\n等司機來接您對嗎", "correct"],
+    ["請問幾點出發", "請問您幾點到南港", "pardon"],
+    ["請問幾點出發", "請問您幾點\n到南港", "pardon"],
+    // Adjacent intervening-word, road/street, and ambiguous-direction checks
+    ["", "请问 您 要 到 哪 条 路 上车", "pickup"],
+    ["", "請問您要到哪條路下車", "dropoff"],
+    ["", "請問您要在哪條路上車", "pickup"],
+    ["", "請問您要到哪條大道上車", "pickup"],
+    ["", "請問司機要到哪裡比較方便讓您上車", "pickup"],
+    ["", "請問司機要到哪裡比較方便讓您下車", "dropoff"],
+    ["", "請問到哪裡比較方便", "pardon"],
+    ["", "請問司機要到哪裡", "pardon"],
+    ["", "請問司機要到哪裡比較方便", "pardon"],
+    ["", "請問司機要載您到哪裡", "dropoff"],
+    ["", "請問您要到哪個路口上車", "pardon"],
+    ["", "請問司機要到南港軟體園區二期比較方便接您對嗎", "correct"],
+    ["", "請問司機要到松壽路二十號比較方便接您對嗎", "pickup"],
+    ["", "請問到松壽路二十號方便您下車對嗎", "correct"],
+    ["", "請問到南港軟體園區二期方便您下車對嗎", "dropoff"],
+    ["", "請問您要搭計程車去哪裡", "dropoff"],
+    // Adjacent newline mid-clause pause vs genuine second-question checks
+    ["", "請問司機要到哪裡\n比較方便接您", "pickup"],
+    ["", "請問到哪裡\n方便您上車", "pickup"],
+    ["", "請問到哪裡\n方便您下車", "dropoff"],
+    ["", "請問您要到哪條路\n上車", "pickup"],
+    ["", "請問您要到哪裡上車\n請問您要到哪裡下車", "route"],
+    ["", "請問您要到哪裡上車\n現在要出發嗎", "pardon"],
+    ["", "請問您現在要出發嗎\n要去哪裡", "pardon"],
+    ["請問幾位乘客", "好的\n您是一位乘客\n請問要去哪裡", "dropoff"],
+    ["請問幾位乘客", "好的\n一位乘客對嗎", "affirm"],
+    ["", "請問您希望\n幾點\n到南港", "pardon"],
+    ["", "請問您希望\n幾點\n出發", "timing"],
+    ["", "請問您幾點出發\n請問您幾點\n到南港", "pardon"],
+    ["", "請問您搭車到南港\n出發時間是幾點", "timing"],
+    ["", "請問您搭車到南港\n會是幾點", "pardon"],
+    ["", "請問您要到南港軟體園區二期\n在松壽路二十號上車對嗎", "route"],
+    ["", "請問您從松壽路二十號出發到達南港軟體園區二期", "route"],
+    ["", "請問司機要到南港軟體園區二期\n比較方便接您對嗎", "correct"],
+    ["", "請問司機要到松壽路二十號\n比較方便接您對嗎", "pickup"],
+  ]) {
+    const s = await open(t, false);
+    if (firstQuestion) {
+      s.heard = firstQuestion;
+      const prev = await s.reply();
+      assert.equal(prev.status, "would_play", firstQuestion);
+      s.receive(false, wav, prev.transcoded_sha256);
+    }
+    s.heard = followUp;
+    const row = await s.reply();
+    const media = auxRow(expected).media;
+    assert.deepEqual(
+      [row.branch, row.status, row.transcoded_sha256],
+      [expected, media ? "would_play" : "blocked", media?.transcoded_sha256],
+      firstQuestion + "|" + followUp,
+    );
+    if (!media) assert.equal(row.reason, "missing_branch_audio", followUp);
+    assert.notEqual(row.transcoded_sha256, confirm.sha256, followUp);
+    assert.notEqual(row.transcoded_sha256, request.sha256, followUp);
+  }
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",

@@ -383,6 +383,14 @@ const variants = {
   暂: "暫",
   较: "較",
   续: "續",
+  条: "條",
+  办: "辦",
+  适: "適",
+  顺: "順",
+  标: "標",
+  闸: "閘",
+  厦: "廈",
+  图: "圖",
 };
 function normalizeChars(text) {
   return text.normalize("NFKC").replace(/./gu, (c) => variants[c] ?? c);
@@ -392,11 +400,30 @@ function foldText(text) {
 }
 function splitClauses(text) {
   return normalizeChars(text)
-    .split(/[。，、！？,.!?;；\r\n]+/u)
-    .flatMap((part) => {
-      const compact = part.replace(/[\s：:()]/gu, "");
-      return compact ? compact.split(/(?<=(?:嗎|對不對))/u) : [];
+    .split(/[。，、！？,.!?;；]+/u)
+    .flatMap((segment) => {
+      const lines = segment
+        .split(/[\r\n]+/u)
+        .map((line) => line.replace(/[\s：:()]/gu, ""))
+        .filter(Boolean);
+      const merged = [];
+      for (const line of lines) {
+        if (!merged.length) {
+          merged.push(line);
+          continue;
+        }
+        const prev = merged[merged.length - 1];
+        const shouldSplit =
+          !NEWLINE_PARTICLE_ONLY_RE.test(line) &&
+          (NEWLINE_HARD_END_RE.test(prev) ||
+            (!NEWLINE_DANGLING_END_RE.test(prev) &&
+              NEWLINE_NEW_CLAUSE_START_RE.test(line)));
+        if (shouldSplit) merged.push(line);
+        else merged[merged.length - 1] = prev + line;
+      }
+      return merged;
     })
+    .flatMap((part) => part.split(/(?<=(?:嗎|對不對))/u))
     .filter(Boolean);
 }
 function words(text) {
@@ -591,47 +618,186 @@ const DROPOFF_ROLE_NOUN =
   "(?:(?<!上)下車(?:的?" +
   STOP_NOUN_HEAD +
   ")|目的地(?:點|址)?|終點|(?:(?:要|想)?去|前往|抵達|到達)的(?:地點|地址|位置|地方|處))";
+const NEWLINE_HARD_END_RE = /(?:嗎|對不對|呢)$/u;
+const NEWLINE_PARTICLE_ONLY_RE =
+  /^(?:嗎|呢|吧|喔|哦|對嗎|是嗎|沒錯嗎|正確嗎|對不對|是不是)$/u;
+const NEWLINE_DANGLING_END_RE =
+  /(?:請問|麻煩|想問|要|想|想要|希望|打算|準備|預計|預估|會|能|能夠|可以|必須|得|才|在|到|去|從|由|往|是|為|於|讓|請|叫|派|給|幫|等|您|你|我|司機|師傅|乘客|(?<!上|下|搭|乘|坐|候|等|叫|用|派)車子?|計程車|駕駛|這邊|這裡|那邊|那裡|比較|方便|一下|再|先|直接|的|幾點(?:鐘|幾分|半)?|幾時|什麼時候|何時)$/u;
+const NEWLINE_NEW_CLAUSE_START_RE = new RegExp(
+  "^(?:" +
+    "(?:請問|想請問|再請問|另外|還有|那請問|那麻煩|麻煩(?:再|請問|確認|提供|告知)|好的|了解|明白|收到)" +
+    "|(?:幾點(?:鐘|幾分|半)?|幾時|什麼時候|何時|幾位|幾名|幾個?人|多少人|人數)" +
+    "|(?:(?:是不是|是否)?(?:現在|馬上|立即|立刻|即時)(?:是不是|是否)?(?:要|想|打算|準備|需要|就)?(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘))" +
+    "|(?:" +
+    PICKUP_ROLE_NOUN +
+    "|" +
+    DROPOFF_ROLE_NOUN +
+    "|(?:出發|上車|派車|叫車|用車|搭車|接送|抵達|到達|下車)時間)" +
+    ")",
+  "u",
+);
 const STOP_LINK_PARTICLE =
   "(?:(?:是不是|是否)(?:(?:確定)?(?:要|想|想要|打算|準備|預計)?(?:是在?|在|為|於))?|是?(?:確定)?(?:要|想|想要|希望|打算|準備|預計|會|就|也|定|約|安排)(?:是在?|在|為|於)|是在|就是|是|在|為|於)";
 const PICKUP_ROLE_NOUN_RE = new RegExp(PICKUP_ROLE_NOUN, "u");
 const DROPOFF_ROLE_NOUN_RE = new RegExp(DROPOFF_ROLE_NOUN, "u");
 const WH_PLACE_TAIL_OPT =
-  "(?:[裡邊兒]|(?:一?個)?(?:地點|位置|地址|地方|處|門牌))?";
+  "(?:[裡邊兒]|(?:一?[個條段處])?(?:地點|位置|地址|地方|處|門牌|路段|路(?!線|程|況|口)|街|大道))?";
 const WH_PLACE =
   "(?:哪" +
   WH_PLACE_TAIL_OPT +
-  "|(?:什麼|甚麼)(?:地點|地址|位置|地方|處|門牌))";
-const PICKUP_FOLLOW_PREFIX =
-  "(?:來|去|幫您|幫你|為您|為你|要|想|需要|打算|準備|先|直接|(?:讓|請|叫|派|給)(?:您|你|乘客|司機|師傅|車子?|計程車|駕駛)?)*";
-const PICKUP_FOLLOW_ACTION =
-  "(?:接(?!著|續|下來)|載(?!到|去)|等(?:候|待)?(?:您|你|乘客)(?!.{0,2}(?<!上)下車)|等(?:候|待)?(?:司機|師傅|車子?|計程車|駕駛)|等(?:客|車)|候車|上車|出發|搭車|乘車|坐車|搭乘)";
-const WH_PICKUP_FOLLOW = PICKUP_FOLLOW_PREFIX + PICKUP_FOLLOW_ACTION;
-const DROPOFF_FOLLOW_PREFIX =
-  "(?:來|去|幫您|幫你|為您|為你|要|想|需要|打算|準備|先|直接|(?:讓|請|叫|給)(?:您|你|乘客)?)*";
+  "|(?:什麼|甚麼)(?:地點|地址|位置|地方|處|門牌|路段|路(?!線|程|況|口)|街|大道))";
+const WH_PLACE_RE = new RegExp(WH_PLACE, "gu");
+const WH_PLACE_ANCHORED_RE = new RegExp("^" + WH_PLACE, "u");
+const WH_PLACE_FIRST_RE = new RegExp(WH_PLACE, "u");
+const TIME_QUERY_BOUNDARY_RE = /(?:幾點(?:鐘|幾分|半)?|幾時|什麼時候|何時)/u;
 const PLACE_TOKEN_CORE =
   "(?:示例市?)?(?:(?:信義區)?松壽路(?:(?:\\d+|[零〇一二兩三四五六七八九十百千廿]+)號)?|信義區|(?:南港區)?園區街(?:(?:\\d+|[零〇一二兩三四五六七八九十百千廿]+)號)?|(?:南港區)?(?:示例)?南港軟[體件]園區(?:(?:\\d+|[零〇一二兩三四五六七八九十百千廿]+)期)?|南港區|南港)";
 const PLACE_TOKEN_RE = new RegExp(PLACE_TOKEN_CORE, "gu");
 const PLACE_TOKEN_ANCHORED_RE = new RegExp("^" + PLACE_TOKEN_CORE, "u");
-const POST_PICKUP_FOLLOW_RE = new RegExp(
-  "^(?:這邊|這裡|那邊|那裡)?" + WH_PICKUP_FOLLOW,
+const PLACE_TOKEN_FIRST_RE = new RegExp(PLACE_TOKEN_CORE, "u");
+const DIRECTIONAL_PRE_RE = /(?:要去|去到|去|要到|到|往)$/u;
+const STRONG_DROPOFF_PRE_RE =
+  /(?:前往|開往|開去|(?:送|載)(?:您|你|乘客)?(?:到|去))$/u;
+const ORIGIN_PRE_RE = /(?:從|由)$/u;
+const PICKUP_ACTION_RE =
+  /(?:接(?!著|續|下來|近|收|受|聽|通)|載(?!到|去)|等(?:候|待)?(?:您|你|乘客)(?!.{0,2}(?<!上)下車)|等(?:候|待)?(?:司機|師傅|車子?|計程車|駕駛)|等(?:客|車)|候車|上車|出發|搭車|乘車|坐車|搭乘)/u;
+const DROPOFF_ACTION_RE = /(?<!上)下車|抵達|到達|送到|送去|載到|載去/u;
+const WH_SPATIAL_MODIFIER_RE =
+  /(?:斜?對面|對街|旁邊|一旁|隔壁|附近|周邊|周圍|一帶|轉角|交叉口|路口|方向)/u;
+const AMBIGUOUS_DIRECTION_LEFT_RE = /(?:司機|師傅|駕駛)/u;
+const AMBIGUOUS_DIRECTION_FOLLOW_RE = /(?:方便|停靠|停車|臨停|好停|等)/u;
+const TRAILING_NEXT_STOP_CONNECTOR_RE = new RegExp(
+  "(?:(?:再|然後|接著|並)?(?:前往|開往|開去|(?:送|載)(?:您|你|乘客)?(?:到|去)|抵達|到達|要去|去到|去|要到|到|往|從|由)|(?:" +
+    PICKUP_ROLE_NOUN +
+    "|" +
+    DROPOFF_ROLE_NOUN +
+    ")(?:" +
+    "(?:這邊|這裡|那邊|那裡)?" +
+    STOP_LINK_PARTICLE +
+    ")?|(?:(?<!上)下車|上車|出發|搭車|乘車|坐車|搭乘)(?:這邊|這裡|那邊|那裡)?" +
+    STOP_LINK_PARTICLE +
+    ")$",
   "u",
 );
-const EXPLICIT_DROPOFF_WH_RE = new RegExp(
-  "(?:要去|去到|去|要到|到|往)(?:哪(?!" +
-    WH_PLACE_TAIL_OPT +
-    WH_PICKUP_FOLLOW +
-    ")|(?:什麼|甚麼)(?:地點|地址|位置|地方|處|門牌)(?!" +
-    WH_PICKUP_FOLLOW +
-    "))",
+const PRE_PICKUP_WH_RE = new RegExp(
+  "(?:" +
+    "(?:上車|出發|搭車|乘車|坐車|搭乘|接客|載客|接您|接你|載您|載你)(?:這邊|這裡)?(?:的話)?(?:要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於)" +
+    "|" +
+    PICKUP_ROLE_NOUN +
+    "(?:這邊|這裡)?(?:的話)?(?:(?:是不是|是否|要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於))?" +
+    ")$",
   "u",
 );
+const PRE_DROPOFF_WH_RE = new RegExp(
+  "(?:" +
+    "(?<!上)下車(?:這邊|這裡)?(?:的話)?(?:要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於)" +
+    "|" +
+    DROPOFF_ROLE_NOUN +
+    "(?:這邊|這裡)?(?:的話)?(?:(?:是不是|是否|要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於))?" +
+    ")$",
+  "u",
+);
+function sliceFollowSegment(text, startIdx) {
+  const rest = text.slice(startIdx);
+  let endRel = rest.length;
+  let bounded = false;
+  const placeMatch = PLACE_TOKEN_FIRST_RE.exec(rest);
+  if (placeMatch && placeMatch.index < endRel) {
+    endRel = placeMatch.index;
+    bounded = true;
+  }
+  const whMatch = WH_PLACE_FIRST_RE.exec(rest);
+  if (whMatch && whMatch.index < endRel) {
+    endRel = whMatch.index;
+    bounded = true;
+  }
+  const timeMatch = TIME_QUERY_BOUNDARY_RE.exec(rest);
+  if (timeMatch && timeMatch.index < endRel) {
+    endRel = timeMatch.index;
+    bounded = true;
+  }
+  const seg = rest.slice(0, endRel);
+  return bounded ? seg.replace(TRAILING_NEXT_STOP_CONNECTOR_RE, "") : seg;
+}
+function classifyFollowAction(segment) {
+  const hasPickup = PICKUP_ACTION_RE.test(segment);
+  const hasDropoff = DROPOFF_ACTION_RE.test(segment);
+  if (hasPickup && hasDropoff) return "ambiguous";
+  if (hasPickup) return "pickup";
+  if (hasDropoff) return "dropoff";
+  return "none";
+}
+function scanWhPlaceAsks(clause) {
+  const matches = [...clause.matchAll(WH_PLACE_RE)];
+  let pickup = false;
+  let dropoff = false;
+  let explicitDropoffDirection = false;
+  let ambiguous = false;
+  let prevEnd = 0;
+  for (const m of matches) {
+    const left = clause.slice(prevEnd, m.index);
+    const follow = sliceFollowSegment(clause, m.index + m[0].length);
+    prevEnd = m.index + m[0].length;
+    const followAction = classifyFollowAction(follow);
+    if (followAction === "ambiguous" || WH_SPATIAL_MODIFIER_RE.test(follow)) {
+      ambiguous = true;
+      continue;
+    }
+    if (ORIGIN_PRE_RE.test(left)) {
+      if (followAction === "dropoff") ambiguous = true;
+      else pickup = true;
+      continue;
+    }
+    if (STRONG_DROPOFF_PRE_RE.test(left)) {
+      if (followAction === "pickup") ambiguous = true;
+      else {
+        dropoff = true;
+        explicitDropoffDirection = true;
+      }
+      continue;
+    }
+    if (followAction === "pickup") {
+      if (PRE_DROPOFF_WH_RE.test(left)) ambiguous = true;
+      else pickup = true;
+      continue;
+    }
+    if (followAction === "dropoff") {
+      if (PRE_PICKUP_WH_RE.test(left)) ambiguous = true;
+      else {
+        dropoff = true;
+        if (DIRECTIONAL_PRE_RE.test(left)) explicitDropoffDirection = true;
+      }
+      continue;
+    }
+    if (PRE_PICKUP_WH_RE.test(left)) {
+      pickup = true;
+      continue;
+    }
+    if (PRE_DROPOFF_WH_RE.test(left)) {
+      dropoff = true;
+      continue;
+    }
+    if (DIRECTIONAL_PRE_RE.test(left)) {
+      if (
+        AMBIGUOUS_DIRECTION_LEFT_RE.test(left) ||
+        AMBIGUOUS_DIRECTION_FOLLOW_RE.test(follow)
+      )
+        ambiguous = true;
+      else {
+        dropoff = true;
+        explicitDropoffDirection = true;
+      }
+    }
+  }
+  return { pickup, dropoff, explicitDropoffDirection, ambiguous };
+}
 function hasExplicitDropoffDirection(text) {
-  if (EXPLICIT_DROPOFF_WH_RE.test(text)) return true;
+  if (scanWhPlaceAsks(text).explicitDropoffDirection) return true;
   for (const m of text.matchAll(PLACE_TOKEN_RE)) {
     const left = text.slice(0, m.index);
-    if (!/(?:要去|去到|去|要到|到|往)$/u.test(left)) continue;
-    const right = text.slice(m.index + m[0].length);
-    if (!POST_PICKUP_FOLLOW_RE.test(right)) return true;
+    if (!DIRECTIONAL_PRE_RE.test(left)) continue;
+    const follow = sliceFollowSegment(text, m.index + m[0].length);
+    if (classifyFollowAction(follow) !== "pickup") return true;
   }
   return false;
 }
@@ -696,13 +862,6 @@ function hasSwappedStopRole(clauses) {
   );
   const barePrePickupRe = new RegExp(pickupVerb + "$", "u");
   const barePreDropoffRe = /(?:(?<!上)下車|要去|去到|去|要到|到|往)$/u;
-  const postMod =
-    "(?:的?(?:斜?對面|對街|旁邊|一旁|隔壁|附近|周邊|周圍|一帶|前面|後面|左邊|右邊|這邊|這裡|那邊|那裡))?(?:要|先|直接)?";
-  const postPickupActionRe = new RegExp("^" + postMod + WH_PICKUP_FOLLOW, "u");
-  const postDropoffActionRe = new RegExp(
-    "^" + postMod + DROPOFF_FOLLOW_PREFIX + "(?:" + dropoffVerb + "|抵達|到達)",
-    "u",
-  );
   const postPickupEqRe = new RegExp(
     "^(?:是不是|是否為?|就是|是|為)(?:(?:您|你)?(?:這邊|這趟|這次|本次)?(?:要|想)?(?:的)?)?" +
       PICKUP_ROLE_NOUN,
@@ -790,6 +949,25 @@ function hasSwappedStopRole(clauses) {
         i + 1 === matches.length &&
         (nextFieldRoleAskRe.test(rightGap) ||
           (hasPre && nextFieldVerbAskRe.test(rightGap)));
+      const isExactBoundary =
+        i + 1 < matches.length &&
+        (verbAtBoundaryRe.test(rightGap) ||
+          nextFieldLabelForNextPlaceRe.test(rightGap) ||
+          bareBoundaryVerbRe.test(rightGap));
+      let postPickupAction = false;
+      let postDropoffAction = false;
+      if (!suppressTerminalPostAction) {
+        if (isExactBoundary) {
+          postPickupAction =
+            /^(?:上車|出發|接客|載客|搭車|乘車|坐車|搭乘)/u.test(rightGap);
+          postDropoffAction = /^(?:(?<!上)下車|抵達|到達)/u.test(rightGap);
+        } else {
+          const follow = sliceFollowSegment(clause, m.index + token.length);
+          const action = classifyFollowAction(follow);
+          postPickupAction = action === "pickup" || action === "ambiguous";
+          postDropoffAction = action === "dropoff" || action === "ambiguous";
+        }
+      }
       return {
         isPickupPlace: /松壽路|信義區/u.test(token),
         isDropoffPlace: /南港|園區街/u.test(token),
@@ -799,12 +977,8 @@ function hasSwappedStopRole(clauses) {
         strongPreDropoff,
         barePrePickup,
         barePreDropoff,
-        postPickup:
-          (!suppressTerminalPostAction && postPickupActionRe.test(rightGap)) ||
-          postPickupEq,
-        postDropoff:
-          (!suppressTerminalPostAction && postDropoffActionRe.test(rightGap)) ||
-          postDropoffEq,
+        postPickup: postPickupAction || postPickupEq,
+        postDropoff: postDropoffAction || postDropoffEq,
         postPickupEq,
         postDropoffEq,
       };
@@ -1077,6 +1251,7 @@ function questionBranch(text, history) {
   const clauseMeta = clauses.map((clause) => ({
     clause,
     roles: stopRoleFlags(clause),
+    wh: scanWhPlaceAsks(clause),
     hasPickupPlace: /松壽路|信義區/u.test(clause),
     hasDropoffPlace: /南港|園區街/u.test(clause),
   }));
@@ -1176,7 +1351,6 @@ function questionBranch(text, history) {
     "(?:(?:示例市?)?(?:南港區?)?(?:(?:示例)?南港軟[體件]園區(?:(?:2|二)期)?|園區街(?:(?:3|三)號)?|南港區?)|目的地|終點|那裡|那邊|現場)";
   const DEST_LEFT_RE = new RegExp(DEST_REF_STR + ".{0,10}$", "u");
   const DEST_CLAUSE_RE = new RegExp("(?:去|到|往|前往)" + DEST_REF_STR, "u");
-  const WH_PLACE_ANCHORED_RE = new RegExp("^" + WH_PLACE, "u");
   const hasArrivalDaoRight = (right) => {
     const daoMatch = DAO_BEFORE_DEP_RE.exec(right);
     if (!daoMatch) return false;
@@ -1184,8 +1358,8 @@ function questionBranch(text, history) {
     if (WH_PLACE_ANCHORED_RE.test(afterDao)) return false;
     const placeMatch = PLACE_TOKEN_ANCHORED_RE.exec(afterDao);
     if (placeMatch) {
-      const afterPlace = afterDao.slice(placeMatch[0].length);
-      if (POST_PICKUP_FOLLOW_RE.test(afterPlace)) return false;
+      const follow = sliceFollowSegment(afterDao, placeMatch[0].length);
+      if (classifyFollowAction(follow) === "pickup") return false;
     }
     return true;
   };
@@ -1278,17 +1452,15 @@ function questionBranch(text, history) {
       )
     )
       return "pardon";
+    if (clauseMeta.some((c) => c.wh.ambiguous)) return "pardon";
   }
-  const pickupWhCueRe = new RegExp(
+  const pickupNonWhPlaceCueRe = new RegExp(
     "(?:" +
-      "(?:從|由)(?:哪|什麼|甚麼)" +
-      "|" +
-      WH_PLACE +
-      WH_PICKUP_FOLLOW +
-      "|(?:上車|出發|搭車|乘車|坐車|搭乘|接客|載客|接您|接你|載您|載你)(?:(?:這邊|這裡)?(?:的話)?(?:要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於)(?:哪|什麼|甚麼|幾號)|的?(?:門牌|幾號))" +
+      "(?:從|由)(?:什麼|甚麼)" +
+      "|(?:上車|出發|搭車|乘車|坐車|搭乘|接客|載客|接您|接你|載您|載你)(?:(?:這邊|這裡)?(?:的話)?(?:要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於)(?:什麼|甚麼|幾號)|的?(?:門牌|幾號))" +
       "|" +
       PICKUP_ROLE_NOUN +
-      "(?:這邊|這裡)?(?:的話)?(?:(?:是不是|是否|要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於))?(?:哪|什麼|甚麼|幾號)" +
+      "(?:這邊|這裡)?(?:的話)?(?:(?:是不是|是否|要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於))?(?:什麼|甚麼|幾號)" +
       "|幾號(?:上車|出發|搭車|乘車|坐車|搭乘)" +
       ")",
     "u",
@@ -1301,35 +1473,27 @@ function questionBranch(text, history) {
       "))",
     "u",
   );
-  const dropoffWhCueRe = new RegExp(
+  const dropoffNonWhPlaceCueRe = new RegExp(
     "(?:" +
-      "(?:去|到|往)(?:哪(?!" +
-      WH_PLACE_TAIL_OPT +
-      WH_PICKUP_FOLLOW +
-      ")|(?:什麼|甚麼)(?:地點|地址|位置|地方|處|門牌)(?!" +
-      WH_PICKUP_FOLLOW +
-      "))" +
-      "|(?:前往|開往|開去|送到|送去|載到|載去)(?:哪|什麼|甚麼)" +
-      "|(?<!上)下車(?:(?:這邊|這裡)?(?:的話)?(?:要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於)(?:哪|什麼|甚麼|幾號)|的?(?:門牌|幾號))" +
-      "|" +
-      WH_PLACE +
-      DROPOFF_FOLLOW_PREFIX +
-      "(?:等(?:候|待)?(?:您|你|乘客))?(?<!上)下車" +
+      "(?:前往|開往|開去|送到|送去|載到|載去)(?:什麼|甚麼)" +
+      "|(?<!上)下車(?:(?:這邊|這裡)?(?:的話)?(?:要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於)(?:什麼|甚麼|幾號)|的?(?:門牌|幾號))" +
       "|" +
       DROPOFF_ROLE_NOUN +
-      "(?:這邊|這裡)?(?:的話)?(?:(?:是不是|是否|要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於))?(?:哪|什麼|甚麼|幾號)" +
+      "(?:這邊|這裡)?(?:的話)?(?:(?:是不是|是否|要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於))?(?:什麼|甚麼|幾號)" +
       "|幾號(?<!上)下車" +
       ")",
     "u",
   );
   const hasOpenPickupAsk = clauseMeta.some(
-    ({ clause, hasPickupPlace }) =>
-      pickupWhCueRe.test(clause) ||
+    ({ clause, wh, hasPickupPlace }) =>
+      wh.pickup ||
+      pickupNonWhPlaceCueRe.test(clause) ||
       (!hasPickupPlace && pickupBareNounRe.test(clause)),
   );
   const hasOpenDropoffAsk = clauseMeta.some(
-    ({ clause, hasDropoffPlace }) =>
-      dropoffWhCueRe.test(clause) ||
+    ({ clause, wh, hasDropoffPlace }) =>
+      wh.dropoff ||
+      dropoffNonWhPlaceCueRe.test(clause) ||
       (!hasDropoffPlace && DROPOFF_ROLE_NOUN_RE.test(clause)),
   );
   const hasOpenPartyAsk =
