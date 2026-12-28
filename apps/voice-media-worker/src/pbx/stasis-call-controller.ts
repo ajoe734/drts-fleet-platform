@@ -342,6 +342,8 @@ interface CallState {
    * lifetime of this call, for `getAvailableVerificationMethods`. */
   availableVerificationMethods?: readonly VoiceVerificationMethod[];
   bridgeId?: string;
+  /** Requested, but PBX has not answered yet. */
+  pendingBridgeId?: string;
   pairedRecordingBridge?: true;
   externalMediaChannelId?: string;
   externalMediaIdentity?: CarrierChannelIdentity;
@@ -1100,8 +1102,21 @@ export class StasisCallController extends EventEmitter {
           });
         }
       }
-      if (!call.pairedRecordingBridge)
-        await this.ariClient.createBridge(bridgeId);
+      if (!call.pairedRecordingBridge) {
+        // A call that re-enters the same session uses this id again. An
+        // earlier call must not destroy the bridge while this one waits.
+        call.pendingBridgeId = bridgeId;
+        try {
+          await this.ariClient.createBridge(bridgeId);
+        } catch (error) {
+          if (!this.isBridgeOwnedByLiveCall(bridgeId, call)) {
+            await this.safeDestroyBridge(bridgeId);
+          }
+          throw error;
+        } finally {
+          delete call.pendingBridgeId;
+        }
+      }
       const liveCall = this.calls.get(channelId);
       if (this.stopped || liveCall !== call || call.sessionSuperseded) {
         // Teardown could not claim the bridge while its creation was pending.
@@ -3083,9 +3098,18 @@ export class StasisCallController extends EventEmitter {
     return live !== undefined && live !== excludingCall;
   }
 
-  private isBridgeOwnedByLiveCall(bridgeId: string): boolean {
+  private isBridgeOwnedByLiveCall(
+    bridgeId: string,
+    excludingCall?: CallState,
+  ): boolean {
     for (const liveCall of this.calls.values()) {
-      if (liveCall.bridgeId === bridgeId) return true;
+      if (
+        liveCall !== excludingCall &&
+        (liveCall.bridgeId === bridgeId ||
+          liveCall.pendingBridgeId === bridgeId)
+      ) {
+        return true;
+      }
     }
     return false;
   }

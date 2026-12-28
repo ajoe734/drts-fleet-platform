@@ -17319,4 +17319,75 @@ describe("paired carrier media start phase", () => {
       }
     },
   );
+
+  it.each(["new_bridge_created", "new_bridge_fails"] as const)(
+    "keeps the bridge a re-entered call is still creating when the first call's response arrives late (%s)",
+    async (outcome) => {
+      const f = createReusedEmHttpFixture({ paired: false });
+      const createBridge = f.ari.createBridge.bind(f.ari);
+      const responses: Array<ReturnType<typeof deferredWithReject<void>>> = [];
+      f.ari.createBridge = async (...args) => {
+        const created = await createBridge(...args);
+        const response = deferredWithReject<void>();
+        responses.push(response);
+        await response.promise;
+        return created;
+      };
+      const end = async (channel: AriChannel) =>
+        f.fireAri({
+          type: "StasisEnd",
+          application: "drts-voice",
+          channel,
+          asterisk_id: "node-1",
+          timestamp: f.nextIso(1),
+        });
+      try {
+        const inbound1 = f.makeInbound("chan-1");
+        await f.fireAri(inbound1);
+        await f.waitForCondition(() => responses.length === 1);
+        await end(inbound1.channel);
+        const inbound2 = f.makeInbound("chan-1");
+        inbound2.channel.name = "PJSIP/carrier-trunk-00000002";
+        await f.fireAri(inbound2);
+        await f.waitForCondition(() => responses.length === 2);
+
+        responses[0]!.resolve();
+        await flushAsync();
+        await flushAsync();
+        expect([...f.bridgeMembers.keys()]).toEqual(["bridge-session-1"]);
+
+        if (outcome === "new_bridge_created") {
+          responses[1]!.resolve();
+          await f.waitForCreateCount(1);
+          const emTime = f.getCall1EmTime();
+          f.createGates[0]!.resolve({
+            id: "em-1",
+            name: "WebSocket/conn-em-1/1",
+            creationtime: emTime,
+            channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-1" },
+          });
+          await f.waitForMediaSocket(1);
+          await f.fireAri(
+            f.makeEmStart("em-1", "conn-em-1", "session-1", emTime),
+          );
+          await f.waitForCondition(() => f.mediaAttachedEvents.length === 1);
+          expect(f.bridgeMembers.get("bridge-session-1")).toEqual(
+            new Set(["chan-1", "em-1"]),
+          );
+          await end(inbound2.channel);
+        } else {
+          responses[1]!.reject(new Error("Call 2 bridge response lost"));
+        }
+        await f.waitForCondition(
+          () =>
+            f.gateway.controller.activeCarrierCalls === 0 &&
+            !f.gateway.controller.hasPendingDrainWork,
+        );
+        expect(f.bridgeMembers.size).toBe(0);
+        expect(f.pbxMedia.size).toBe(0);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
 });
