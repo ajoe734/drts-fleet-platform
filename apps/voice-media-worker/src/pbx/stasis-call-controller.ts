@@ -1190,7 +1190,7 @@ export class StasisCallController extends EventEmitter {
       call.bridgeId = bridgeId;
       const caller = this.carrierRef(call);
       const callerIsGone =
-        this.laterLegs(caller).length > 0 &&
+        this.mediaLegsWithIdOf(caller).length > 0 &&
         !(await this.isCarrierPresent(caller));
       if (
         this.stopped ||
@@ -2425,10 +2425,7 @@ export class StasisCallController extends EventEmitter {
     const owner = isMedia
       ? this.externalMediaOwner(channel, timestamp, node)
       : undefined;
-    const call =
-      owner === undefined && isMedia
-        ? undefined
-        : this.calls.get(owner ?? channel.id);
+    const call = this.calls.get(owner ?? channel.id);
     if (!call) {
       if (owner === undefined && isMedia) {
         this.recordEarlyExternalMediaTerminal(
@@ -3475,20 +3472,14 @@ export class StasisCallController extends EventEmitter {
   ): void {
     const { channel } = media;
     if (!channel || channel.creationtime !== undefined) return;
-    const starts = (
-      call.pendingExternalMediaStarts?.get(media.channelId) ?? []
-    ).filter(
-      (entry) =>
-        entry.channel.creationtime !== undefined &&
-        this.isVerifiedExternalMediaStart(call, channel, entry),
-    );
-    const [first] = starts;
-    if (
-      first &&
-      starts.every((s) => s.channel.creationtime === first.channel.creationtime)
-    ) {
-      this.learnCreationTime(channel, first.channel);
-    }
+    const start = call.pendingExternalMediaStarts
+      ?.get(media.channelId)
+      ?.find(
+        (entry) =>
+          entry.channel.creationtime !== undefined &&
+          this.isVerifiedExternalMediaStart(call, channel, entry),
+      );
+    if (start) this.learnCreationTime(channel, start.channel);
   }
 
   private learnCreationTime(
@@ -3716,20 +3707,8 @@ export class StasisCallController extends EventEmitter {
     excludingCall?: CallState,
   ): boolean {
     const carrier = this.calls.get(media.channelId);
+    if (carrier && carrier !== excludingCall) return true;
     const createdAt = media.channel?.creationtime;
-    if (
-      carrier &&
-      carrier !== excludingCall &&
-      !(
-        media.channel &&
-        precedesCarrierCreation(
-          media.channel,
-          carrier.carrierChannel.creationtime,
-        )
-      )
-    ) {
-      return true;
-    }
     return this.liveExternalMedia(media.channelId, excludingCall).some(
       (other) =>
         !(
@@ -4497,23 +4476,19 @@ export class StasisCallController extends EventEmitter {
         // Unreadable: judge by what this controller knows.
       }
     }
-    return !this.laterLegs(caller).some((leg) =>
+    return !this.mediaLegsWithIdOf(caller).some((leg) =>
       isEarlier(caller.channel?.creationtime, earliestEnd(leg)),
     );
   }
 
-  /** The media legs that can have got this caller's id after it ended. */
-  private laterLegs(caller: ExternalMediaRef): ExternalMediaRef[] {
+  /** The media legs known under this caller's id. */
+  private mediaLegsWithIdOf(caller: ExternalMediaRef): ExternalMediaRef[] {
     return [
       ...this.liveExternalMedia(caller.channelId),
       ...[...this.externalMediaReleases].filter(
         (release) => release.channelId === caller.channelId,
       ),
-    ].filter(
-      (leg) =>
-        isSameNode(leg, caller) &&
-        !isEarlier(leg.channel?.creationtime, caller.channel?.creationtime),
-    );
+    ].filter((leg) => isSameNode(leg, caller));
   }
 
   /** Reports an admission failure (the port itself threw, or its response
@@ -4586,9 +4561,7 @@ export class StasisCallController extends EventEmitter {
     })();
     this.bridgeDestructions.set(bridgeId, destruction);
     await destruction;
-    if (this.bridgeDestructions.get(bridgeId) === destruction) {
-      this.bridgeDestructions.delete(bridgeId);
-    }
+    this.bridgeDestructions.delete(bridgeId);
   }
 
   /**

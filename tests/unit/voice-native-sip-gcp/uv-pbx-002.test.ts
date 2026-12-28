@@ -17912,6 +17912,7 @@ describe("paired carrier media start phase", () => {
         [
           "cleanup_waits",
           "cleanup_waits_without_creation_time",
+          "cleanup_waits_unreadable",
           "cleanup_failed",
         ] as const
       ).flatMap((ended) =>
@@ -17926,12 +17927,18 @@ describe("paired carrier media start phase", () => {
     "does not bridge em-1 for Call 1 while the ended Call 2 still has a leg under that id (paired=$paired, $ended, Call 1 response with creation time: $withTime)",
     async ({ paired, ended, withTime }) => {
       const removal = deferredWithReject<void>();
+      let readable = true;
       const f = createReusedEmHttpFixture({
         paired,
         beforeRemoveChannel: (_bridgeId, channelId) =>
           channelId === "chan-2" && ended !== "cleanup_failed"
             ? removal.promise
             : undefined,
+        handleGetChannel: (channelId) => {
+          if (!readable) return f.jsonResponse(503, { message: "busy" });
+          const held = f.pbxMedia.get(channelId);
+          return held && f.jsonResponse(200, held);
+        },
         handleDeleteChannel: (channelId) =>
           channelId === "em-1" && ended === "cleanup_failed"
             ? f.jsonResponse(503, { message: "busy" })
@@ -17975,6 +17982,7 @@ describe("paired carrier media start phase", () => {
         );
         const deletes = deletesOf(f, "em-1");
 
+        readable = ended !== "cleanup_waits_unreadable";
         respondEm(f, 1, "em-1", withTime ? em1Time : undefined);
         await f.waitForCondition(() =>
           f.rejectedEvents.some((e) => e.channelId === "chan-1"),
@@ -17983,6 +17991,7 @@ describe("paired carrier media start phase", () => {
         expect(f.mediaSockets).toHaveLength(1);
         expect(deletesOf(f, "em-1")).toBe(deletes);
 
+        readable = true;
         removal.resolve();
         await settled(f);
         if (ended === "cleanup_failed") {
@@ -17990,7 +17999,10 @@ describe("paired carrier media start phase", () => {
         } else {
           expect(deletesOf(f, "em-1")).toBe(1);
           expect(f.pbxMedia.size).toBe(0);
-          expect(f.cleanupFailedEvents).toHaveLength(0);
+          // Call 1's own leg could not be read back either.
+          expect(f.cleanupFailedEvents).toHaveLength(
+            ended === "cleanup_waits_unreadable" ? 3 : 0,
+          );
         }
         expect(f.bridgeMembers.size).toBe(0);
       } finally {
@@ -19322,7 +19334,12 @@ describe("paired carrier media start phase", () => {
   it.each(
     ([true, false] as const).flatMap((paired) =>
       (
-        ["call_2_live", "call_2_live_unreadable", "call_2_ended"] as const
+        [
+          "call_2_live",
+          "call_2_live_unreadable",
+          "call_2_ended",
+          "call_2_ended_unreadable",
+        ] as const
       ).flatMap((state) =>
         ([true, false] as const).flatMap((timed) =>
           ([true, false] as const).map((started) => ({
@@ -19337,6 +19354,7 @@ describe("paired carrier media start phase", () => {
   )(
     "never bridges em-1 for Call 1 after PBX gave that id to the caller of Call 2 (paired=$paired, $state, response with creation time: $timed, StasisStart: $started)",
     async ({ paired, state, timed, started }) => {
+      const ended = state.startsWith("call_2_ended");
       const pbx = pbxHolds();
       const asked: string[] = [];
       const f = createReusedEmHttpFixture({
@@ -19363,7 +19381,7 @@ describe("paired carrier media start phase", () => {
         await f.fireAri(inbound2);
         await f.waitForCreateCount(2);
         await attachCall2(f, pbx, "em-2");
-        if (state === "call_2_ended") {
+        if (ended) {
           pbx.held.delete("em-1");
           await endLeg(f, inbound2.channel);
           await endLeg(f, inbound2.channel, "ChannelDestroyed");
@@ -19371,26 +19389,24 @@ describe("paired carrier media start phase", () => {
             () => f.gateway.controller.activeCarrierCalls === 1,
           );
         }
-        if (state === "call_2_live_unreadable") pbx.setReadable(false);
+        pbx.setReadable(!state.endsWith("unreadable"));
 
         respondEm(f, 1, "em-1", timed ? em1Time : undefined);
         await f.waitForCondition(
-          () =>
-            f.gateway.controller.activeCarrierCalls ===
-            (state === "call_2_ended" ? 0 : 1),
+          () => f.gateway.controller.activeCarrierCalls === (ended ? 0 : 1),
         );
         expect(addsTo(f, asked, 1, "em-1")).toEqual([]);
         expect(f.mediaSockets).toHaveLength(1);
         expect(f.mediaAttachedEvents).toHaveLength(1);
+        pbx.setReadable(true);
         expect(deletesOf(f, "em-1")).toBe(0);
-        if (state !== "call_2_ended") {
+        if (!ended) {
           expect(secondFrameIsSent(f, "session-2")).toBe(true);
-          pbx.setReadable(true);
           await endLeg(f, inbound2.channel);
         }
         await settled(f);
         // Only the end of Call 2 hangs up its caller.
-        expect(deletesOf(f, "em-1")).toBe(state === "call_2_ended" ? 0 : 1);
+        expect(deletesOf(f, "em-1")).toBe(ended ? 0 : 1);
         expect(deletesOf(f, "em-2")).toBe(1);
         expect(deletesOf(f, "chan-1")).toBe(1);
         expect(pbx.held.size).toBe(0);
@@ -19719,6 +19735,230 @@ describe("paired carrier media start phase", () => {
       }
     },
   );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (["StasisEnd", "ChannelHangupRequest", "ChannelDestroyed"] as const).map(
+        (endType) => ({ paired, endType }),
+      ),
+    ),
+  )(
+    "ends the setup of Call 2 when its media leg ends while Call 1 still lists that id as its caller (paired=$paired, $endType)",
+    async ({ paired, endType }) => {
+      const pbx = pbxHolds();
+      const f = createReusedEmHttpFixture({ paired, ...pbx.options });
+      try {
+        const inbound1 = f.makeInbound("chan-1");
+        pbx.held.set("chan-1", inbound1.channel);
+        await f.fireAri(inbound1);
+        await f.waitForCreateCount(1);
+        pbx.held.set("em-1", emLeg(1, f.getCall1EmTime()));
+        await attachCall(f, 1, f.getCall1EmTime());
+        await reconnectAri(f);
+
+        const inbound2 = f.makeInbound("chan-2");
+        pbx.held.set("chan-2", inbound2.channel);
+        await f.fireAri(inbound2);
+        await f.waitForCreateCount(2);
+        await attachCall2(f, pbx, "chan-1", "response_only");
+        const leg2 = pbx.held.get("chan-1")!;
+        if (endType === "ChannelDestroyed") pbx.held.delete("chan-1");
+        await endLeg(f, leg2, endType);
+        await f.waitForCondition(() =>
+          f.rejectedEvents.some(
+            (event) =>
+              // The rejection names the media leg.
+              event.channelId === "chan-1" &&
+              event.reason === "media_setup_failed",
+          ),
+        );
+        expect(
+          f.gateway.controller.isMediaConnectionCurrent(
+            "session-1",
+            "conn-em-1",
+          ),
+        ).toBe(true);
+
+        await endLeg(f, inbound1.channel);
+        await settled(f);
+        expect(deletesOf(f, "chan-1")).toBe(
+          endType === "ChannelDestroyed" ? 0 : 1,
+        );
+        expect(deletesOf(f, "em-1")).toBe(1);
+        expect(deletesOf(f, "chan-2")).toBe(1);
+        expect(pbx.held.size).toBe(0);
+        expect(f.bridgeMembers.size).toBe(0);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it("hangs up Call 1's caller when PBX cannot be read and only a media leg on another node has its id", async () => {
+    const pbx = pbxHolds();
+    const f = createReusedEmHttpFixture({ paired: false, ...pbx.options });
+    try {
+      const inbound1 = f.makeInbound("chan-1");
+      pbx.held.set("chan-1", inbound1.channel);
+      await f.fireAri(inbound1);
+      await f.waitForCreateCount(1);
+      pbx.held.set("em-1", emLeg(1, f.getCall1EmTime()));
+      await attachCall(f, 1, f.getCall1EmTime());
+      const inbound2 = { ...f.makeInbound("chan-2"), asterisk_id: "node-2" };
+      await f.fireAri(inbound2);
+      await f.waitForCreateCount(2);
+      await f.fireAri({
+        ...f.makeEmStart(
+          "chan-1",
+          "conn-em-2",
+          "session-2",
+          f.getCall2EmTime(),
+        ),
+        asterisk_id: "node-2",
+      });
+
+      pbx.setReadable(false);
+      await endLeg(f, inbound1.channel);
+      await f.waitForCondition(() =>
+        f.endedEvents.some((event) => event.channelId === "chan-1"),
+      );
+      expect(deletesOf(f, "chan-1")).toBe(1);
+      expect(pbx.held.has("chan-1")).toBe(false);
+      pbx.setReadable(true);
+      f.createGates[1]!.reject(new AriHttpError(400, "refused"));
+      await settled(f);
+      expect(deletesOf(f, "chan-1")).toBe(1);
+      expect(f.bridgeMembers.size).toBe(0);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it.each([
+    { timed: true, leaves: "while PBX is asked" },
+    { timed: true, leaves: "later" },
+    { timed: false, leaves: "later" },
+  ] as const)(
+    "bridges a caller that got the id of an ended media leg only while its call goes on (creation time: $timed, caller leaves $leaves)",
+    async ({ timed, leaves }) => {
+      const pbx = pbxHolds();
+      const added: string[] = [];
+      const answer = deferredWithReject<void>();
+      let asked: "not_yet" | "next" | "waiting" = "not_yet";
+      const f = createReusedEmHttpFixture({
+        paired: false,
+        ...pbx.options,
+        beforeAddChannel: (_bridgeId, id) => added.push(id),
+        handleGetChannel: async (channelId) => {
+          const held = pbx.options.handleGetChannel(channelId);
+          if (channelId === "chan-1" && asked === "next") {
+            asked = "waiting";
+            await answer.promise;
+          }
+          return held;
+        },
+      });
+      try {
+        // Call 2 comes first here. Its media leg has the id chan-1.
+        const inbound2 = f.makeInbound("chan-2");
+        pbx.held.set("chan-2", inbound2.channel);
+        await f.fireAri(inbound2);
+        await f.waitForCreateCount(1);
+        const leg = mediaLeg(2, "chan-1", f.getCall1EmTime());
+        pbx.held.set("chan-1", leg);
+        f.createGates[0]!.resolve({
+          ...leg,
+          channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-2" },
+        });
+        await f.waitForMediaSocket(1);
+        await endLeg(f, inbound2.channel);
+        await settled(f);
+        expect(deletesOf(f, "chan-1")).toBe(1);
+
+        asked = "next";
+        const inbound1 = f.makeInbound("chan-1");
+        pbx.held.set("chan-1", { ...inbound1.channel });
+        if (!timed) delete inbound1.channel.creationtime;
+        await f.fireAri(inbound1);
+        await f.waitForCondition(() => asked === "waiting");
+        if (leaves === "later") {
+          answer.resolve();
+          await f.waitForCreateCount(2);
+          expect(added.filter((id) => id === "chan-1")).toHaveLength(1);
+          f.createGates[1]!.reject(new AriHttpError(400, "refused"));
+        }
+        await endLeg(f, inbound1.channel);
+        answer.resolve();
+        await settled(f);
+        if (leaves !== "later") expect(added).not.toContain("chan-1");
+        expect(f.gateway.controller.activeCarrierCalls).toBe(0);
+        expect(deletesOf(f, "chan-1")).toBe(2);
+        expect(pbx.held.size).toBe(0);
+        expect(f.bridgeMembers.size).toBe(0);
+      } finally {
+        answer.resolve();
+        f.cleanup();
+      }
+    },
+  );
+
+  it("does not hang up Call 2's media leg that got the id of a caller refused after the earlier call was cleaned up", async () => {
+    const pbx = pbxHolds();
+    const removal = deferredWithReject<void>();
+    const f = createReusedEmHttpFixture({
+      paired: false,
+      ...pbx.options,
+      beforeRemoveChannel: (_bridgeId, channelId) =>
+        channelId === "chan-1" ? removal.promise : undefined,
+    });
+    try {
+      const inbound1 = f.makeInbound("chan-1");
+      pbx.held.set("chan-1", inbound1.channel);
+      await f.fireAri(inbound1);
+      await f.waitForCreateCount(1);
+      pbx.held.set("em-1", emLeg(1, f.getCall1EmTime()));
+      await attachCall(f, 1, f.getCall1EmTime());
+      const inbound2 = f.makeInbound("chan-2");
+      pbx.held.set("chan-2", inbound2.channel);
+      await f.fireAri(inbound2);
+      await f.waitForCreateCount(2);
+
+      pbx.held.delete("chan-1");
+      await endLeg(f, inbound1.channel, "ChannelDestroyed");
+      const refused = f.makeInbound("chan-1");
+      refused.channel.name = "PJSIP/carrier-trunk-00000003";
+      refused.args = ["", ""];
+      await f.fireAri(refused);
+      await f.waitForCondition(() =>
+        f.requests.some((request) => request.endsWith("/removeChannel")),
+      );
+      // The refused caller hangs up by itself. Its end event is lost.
+      pbx.held.set("chan-1", mediaLeg(2, "chan-1", f.nextIso(1)));
+      const leg2 = pbx.held.get("chan-1")!;
+      await f.fireAri(
+        f.makeEmStart("chan-1", "conn-em-2", "session-2", leg2.creationtime!),
+      );
+      removal.resolve();
+      await f.waitForCondition(() =>
+        f.rejectedEvents.some((event) => event.reason === "missing_dnis"),
+      );
+      await flushAsync();
+      await flushAsync();
+      expect(deletesOf(f, "chan-1")).toBe(0);
+      expect(pbx.held.get("chan-1")).toBe(leg2);
+
+      respondEm(f, 2, "chan-1", leg2.creationtime);
+      await f.waitForMediaSocket(2);
+      await endLeg(f, inbound2.channel);
+      await settled(f);
+      expect(deletesOf(f, "chan-1")).toBe(1);
+      expect(pbx.held.size).toBe(0);
+      expect(f.bridgeMembers.size).toBe(0);
+    } finally {
+      removal.resolve();
+      f.cleanup();
+    }
+  });
 
   it.each([true, false])(
     "neither opens a socket nor bridges em-1 that left Stasis while PBX was asked for it (paired=%s)",
