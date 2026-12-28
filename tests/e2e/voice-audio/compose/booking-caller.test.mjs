@@ -687,6 +687,66 @@ test("multi-turn verification separates contradictory values, negation, open cla
   }
 });
 
+test("place-action swapped stops, wrong landmarks, choice prompts, and unclear confirmations never play opposite fields or affirm", async (t) => {
+  for (const [firstQuestion, followUp, expected] of [
+    // Exact 16-case Codex2 §0.7 probe on d8873d0472
+    ["", "您要在南港軟體園區二期上車對嗎", "correct"],
+    ["", "您要在松壽路二十號下車對嗎", "correct"],
+    ["請問目的地", "您要在南港軟體園區二期上車對嗎", "correct"],
+    ["請問上車地址", "您要在松壽路二十號下車對嗎", "correct"],
+    ["請問目的地", "請確認，目的地是南港公園對嗎", "correct"],
+    ["請問幾點出發", "請確認您要現在出發還是預約", "pardon"],
+    ["請問幾位乘客", "我沒聽懂，請確認是一位乘客對嗎", "pardon"],
+    ["請問上車地址", "請確認上車地點是松壽路二十號還是其他地方", "pardon"],
+    ["請問目的地", "請確認，您要在南港軟體園區二期下車對嗎", "affirm"],
+    ["請問上車地址", "您要在松壽路二十號上車對嗎", "affirm"],
+    ["請問幾點出發", "請確認您要現在出發對嗎", "affirm"],
+    ["請問幾位乘客", "請確認是一位乘客對嗎", "affirm"],
+    ["", "上車地點是南港軟體園區二期對嗎", "correct"],
+    ["", "下車地點是松壽路二十號對嗎", "correct"],
+    ["", "請問您要現在出發還是預約", "timing"],
+    ["", "您好，請問您今天想從哪裡出發？", "pickup"],
+    // Simplified-character equivalents
+    ["", "您要在南港软件园区二期上车对吗", "correct"],
+    ["", "您要在松寿路二十号下车对吗", "correct"],
+    ["請問目的地", "请确认，目的地是南港公园对吗", "correct"],
+    ["請問幾位乘客", "我没听懂，请确认是一位乘客对吗", "pardon"],
+    ["請問幾點出發", "请确认您要现在出发还是预约", "pardon"],
+    ["請問上車地址", "请确认上车地点是松寿路二十号还是其他地方", "pardon"],
+    // Action-before-place and preposition variants
+    ["", "上車的地點是南港軟體園區二期對嗎", "correct"],
+    ["", "下車的地點是松壽路二十號對嗎", "correct"],
+    ["", "您要去松壽路二十號對嗎", "correct"],
+    ["", "在南港軟體園區二期上車，松壽路二十號下車對嗎", "correct"],
+    // Direction-consistent positives
+    ["", "在松壽路二十號上車，南港軟體園區二期下車對嗎", "route"],
+    ["請問上車地址", "到松壽路二十號接您對嗎", "affirm"],
+    // Vague or modified location multi-turn confirmation and negation-like unclear hearing
+    ["請問目的地", "請確認，目的地是南港對嗎", "pardon"],
+    ["請問上車地址", "請確認上車地址是松壽路20號對面對嗎", "pardon"],
+    ["請問幾位乘客", "我沒有聽懂，請確認是一位乘客對嗎", "pardon"],
+  ]) {
+    const s = await open(t, false);
+    if (firstQuestion) {
+      s.heard = firstQuestion;
+      const prev = await s.reply();
+      assert.equal(prev.status, "would_play", firstQuestion);
+      s.receive(false, wav, prev.transcoded_sha256);
+    }
+    s.heard = followUp;
+    const row = await s.reply();
+    const media = auxRow(expected).media;
+    assert.deepEqual(
+      [row.branch, row.status, row.transcoded_sha256],
+      [expected, media ? "would_play" : "blocked", media?.transcoded_sha256],
+      firstQuestion + "|" + followUp,
+    );
+    if (!media) assert.equal(row.reason, "missing_branch_audio", followUp);
+    assert.notEqual(row.transcoded_sha256, confirm.sha256, followUp);
+    assert.notEqual(row.transcoded_sha256, request.sha256, followUp);
+  }
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",

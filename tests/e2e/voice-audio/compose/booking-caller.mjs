@@ -321,6 +321,31 @@ const variants = {
   县: "縣",
   万: "萬",
   谢: "謝",
+  补: "補",
+  处: "處",
+  广: "廣",
+  饭: "飯",
+  学: "學",
+  国: "國",
+  动: "動",
+  购: "購",
+  贸: "貿",
+  业: "業",
+  芦: "蘆",
+  庄: "莊",
+  银: "銀",
+  邮: "郵",
+  诊: "診",
+  戏: "戲",
+  杂: "雜",
+  讯: "訊",
+  断: "斷",
+  识: "識",
+  讲: "講",
+  选: "選",
+  择: "擇",
+  湾: "灣",
+  邻: "鄰",
 };
 function foldText(text) {
   return text
@@ -530,7 +555,7 @@ function questionBranch(text, history) {
   // 2. Wrong place, edit intent, propositional negation, wrong house number /
   //    park phase / district / street / count / swapped stops / reservation -> correct.
   if (
-    /中壢|中山路|中央路|松山機場|桃園機場|台北車站|板橋|東三門|西門町|仁愛路|文華路|展覽館|車站|高鐵|捷運站|機場|轉運站|科學園區|工業區|101|更正|改成|改為|修改|改去|改到|換成|換到|(?<!要)不要|(?<!是)不是|(?<!對)不對|(?<!在)不在|(?<!去)不去|(?<!到)不到|(?<!用)不用|(?<!有)沒有(?!聽)|不從|不往|不搭|不叫|不再|並非|沒在|沒去|沒到|沒要|取消|不正確|有誤|不符/u.test(
+    /中壢|中山路|中央路|松山機場|桃園機場|台北車站|板橋|東三門|西門町|仁愛路|文華路|展覽館|車站|高鐵|捷運站?|機場|轉運站|科學園區|工業區|101|公園|廣場|商場|百貨|飯店|旅館|酒店|醫院|診所|學校|大學|高中|高工|國中|國小|市政府|市府|區公所|公所|郵局|銀行|市場|夜市|影城|戲院|威秀|微風|新光三越|誠品|博物館|美術館|圖書館|體育館|紀念館|大樓|大廈|派出所|分局|加油站|世貿|經貿(?:園區)?|科技園區|生技園區|(?:運動|活動|文化|購物|商業|金融|會議|展覽|醫療|保健|轉運)中心|更正|改成|改為|修改|改去|改到|換成|換到|(?<!要)不要|(?<!是)不是|(?<!對)不對|(?<!在)不在|(?<!去)不去|(?<!到)不到|(?<!用)不用|(?<!有)沒有(?!聽)|不從|不往|不搭|不叫|不再|並非|沒在|沒去|沒到|沒要|取消|不正確|有誤|不符/u.test(
       norm,
     )
   )
@@ -561,12 +586,44 @@ function questionBranch(text, history) {
   if (
     /(?:松壽路|園區街).{0,6}[段巷弄]|(?:松壽路(?:20|二十)號|園區街(?:3|三)號)之|\d+-\d+號/u.test(
       norm,
-    ) ||
-    /(?:從|上車(?:地點|地址)?(?:是|在)|起點(?:是|在)|出發地(?:是|在)).{0,4}(?:南港|園區街)|(?:下車(?:地點|地址)?(?:是|在)|目的地(?:是|在)|終點(?:是|在)).{0,4}(?:松壽路|信義區)/u.test(
-      norm,
     )
   )
     return "correct";
+  const placeTokenRe =
+    /(?:示例市)?(?:(?:信義區)?松壽路(?:(?:\d+|[零〇一二兩三四五六七八九十百千廿]+)號)?|信義區|(?:南港區)?園區街(?:(?:\d+|[零〇一二兩三四五六七八九十百千廿]+)號)?|(?:南港區)?(?:示例)?南港軟[體件]園區(?:(?:\d+|[零〇一二兩三四五六七八九十百千廿]+)期)?|南港區|南港)/gu;
+  for (const m of norm.matchAll(placeTokenRe)) {
+    const token = m[0];
+    const isPickupPlace = /松壽路|信義區/u.test(token);
+    const isDropoffPlace = /南港|園區街/u.test(token);
+    const before = norm.slice(0, m.index);
+    const after = norm.slice(m.index + token.length);
+    const postPickup =
+      /^(?:這邊|這裡|那邊|那裡)?(?:要|先|直接)?(?:上車|出發|接客|接您|接你|載您|載你)/u.test(
+        after,
+      );
+    const postDropoff =
+      /^(?:這邊|這裡|那邊|那裡)?(?:要|先|直接)?(?:(?<!上)下車|抵達|到達)/u.test(
+        after,
+      );
+    const prePickup =
+      /(?:從|由|(?:上車(?:的?(?:地點|地址|位置))?|起點|出發地(?:點|址)?|接客(?:地點|地址|位置)?)(?:是在|是|在|為))$/u.test(
+        before,
+      ) ||
+      (!postDropoff &&
+        /(?:上車(?:的?(?:地點|地址|位置))?|起點|出發地(?:點|址)?|接客(?:地點|地址|位置)?)$/u.test(
+          before,
+        ));
+    const preDropoff =
+      /(?:(?:(?<!上)下車(?:的?(?:地點|地址|位置))?|目的地|終點)(?:是在|是|在|為)|前往|開往|開去|送到|送去|載到|載去|到達|抵達)$/u.test(
+        before,
+      ) ||
+      (!postPickup &&
+        /(?:(?<!上)下車(?:的?(?:地點|地址|位置))?|目的地|終點|要去|去到|去|要到|到)$/u.test(
+          before,
+        ));
+    if (isPickupPlace && (preDropoff || postDropoff)) return "correct";
+    if (isDropoffPlace && (prePickup || postPickup)) return "correct";
+  }
   const mentionsPickup = /上車|起點|出發地|信義區|松壽路/u.test(norm);
   const mentionsDropoff = /下車|目的地|終點|南港|園區街/u.test(norm);
   for (const m of norm.matchAll(
@@ -598,7 +655,7 @@ function questionBranch(text, history) {
     if (parseZhInt(m[1]) !== 1) return "correct";
   }
   if (
-    /(?:明天|後天|下週|今晚)|(?:預約.{0,6}(?:對嗎|正確嗎|是嗎))|(?:\d+|[兩二三四五六七八九十]|十一|十二)點|(?:早上|上午|中午|下午|晚上|傍晚|凌晨)(?:1|一)點|(?:1|一)點(?:半|\d+分|[一二三四五]十分)|(?:半小時|(?:\d+|[一二兩三四五六七八九十]+)(?:分鐘|小時))後/u.test(
+    /(?:明天|後天|下週|今晚)|(?:(?:預約|預定).{0,6}(?:對嗎|正確嗎|是嗎|對不對|沒錯嗎))|(?:\d+|[兩二三四五六七八九十]|十一|十二)點|(?:早上|上午|中午|下午|晚上|傍晚|凌晨)(?:1|一)點|(?:1|一)點(?:半|\d+分|[一二三四五]十分)|(?:半小時|(?:\d+|[一二兩三四五六七八九十]+)(?:分鐘|小時))後/u.test(
       norm,
     )
   )
@@ -631,7 +688,9 @@ function questionBranch(text, history) {
   // 4. Classify on B01's actual question cues rather than policy.mjs coarse slots.
   const confirmPhrasing = /確認|正確|核對|對嗎|是嗎|沒錯嗎|對不對|是不是/u;
   const unclearCue =
-    /不太?清楚|不太?確定|不太?明白|不太?懂|聽不太?清楚|聽不懂|沒聽清楚|沒聽到|不知道|澄清|請說明|請再說明|請補充/u;
+    /不太?清楚|不太?確定|不太?明白|不太?懂|聽不太?清(?:楚)?|聽不太?懂|聽不太?明白|聽不清(?:楚)?|聽不懂|聽不明白|沒有?聽清(?:楚)?|沒有?聽懂|沒有?聽明白|沒有?聽到|沒有?聽見|無法確認|無法確定|無法辨識|沒辦法確認|沒辦法確定|辨識不清|不知道|雜訊|斷訊|收訊不(?:良|好|佳)|澄清|請說明|請再說明|請補充|講慢一點|說慢一點/u;
+  const choiceCue =
+    /還是|或者|或是|(?<!不)或(?!者|是)|抑或|其他(?:地方|地點|地址|位置|時間|人數)?|別(?:的|處|的地方)|另外/u;
   const openWhCue = /哪|什麼|甚麼|啥|怎麼|怎樣|幾|多少|何時|誰/u;
   const hasTimingAsk =
     /幾點|什麼時候|何時|(?:上車|出發|用車|搭車|叫車|派車|預約|預定|接送|什麼|哪一?個?|確認|請問.{0,3})時間|時間(?:是|為|要|嗎|呢|對嗎|正確嗎|怎麼|如何)|(?:現在|馬上|立即|即時)(?:就|要|就要|可以|就可以|需要)?(?:出發|上車|叫車|用車|搭車|派車|安排|接您|接你)(?!的)|(?:現在|馬上|立即|即時).{0,4}(?:還是|或).{0,4}(?:預約|預定)|(?:預約|預定).{0,4}(?:還是|或).{0,4}(?:現在|馬上|立即|即時)|(?:是|要|請問)(?:現在|馬上|立即|即時)的?(?:嗎|對嗎|正確嗎|是嗎)|(?:預約|預定)(?:還是|或|嗎|對嗎|正確嗎|是嗎|叫車|用車|出發|上車|時間)/u.test(
@@ -680,16 +739,21 @@ function questionBranch(text, history) {
     if (active.length === 1) field = active[0];
   }
 
+  const exactPickupValue =
+    /松壽路(?:20|二十)號(?!對面|旁邊|隔壁|附近|旁|前|後|左|右|口|巷|弄|段|樓|之)/u;
+  const exactDropoffValue =
+    /(?:南港軟體園區(?:2|二)期|園區街(?:3|三)號)(?!對面|旁邊|隔壁|附近|旁|前|後|左|右|口|巷|弄|段|樓|之)/u;
   const hasConsistentValue = (f) => {
-    if (f === "pickup") return /松壽路|信義區/u.test(norm);
-    if (f === "dropoff") return /南港|園區街/u.test(norm);
+    if (f === "pickup") return exactPickupValue.test(norm);
+    if (f === "dropoff") return exactDropoffValue.test(norm);
     if (f === "party")
       return /(?:^|[^0-9零〇一二兩三四五六七八九十百千廿第])(?:1|一)(?:位(?!子)|名|個?人)/u.test(
         norm,
       );
-    if (f === "timing") return /現在|馬上|立即|即時/u.test(norm);
+    if (f === "timing")
+      return /現在|馬上|立即|即時/u.test(norm) && !/預約|預定/u.test(norm);
     if (f === "route")
-      return /松壽路|信義區/u.test(norm) && /南港|園區街/u.test(norm);
+      return exactPickupValue.test(norm) && exactDropoffValue.test(norm);
     return false;
   };
   if (field) {
@@ -697,6 +761,7 @@ function questionBranch(text, history) {
       if (
         unclearCue.test(norm) ||
         openWhCue.test(norm) ||
+        choiceCue.test(norm) ||
         !hasConsistentValue(field)
       )
         return "pardon";
