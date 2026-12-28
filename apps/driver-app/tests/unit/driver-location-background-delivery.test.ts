@@ -156,6 +156,7 @@ class DriverServer {
     | Promise<{ status: number; body: string }>
     | { status: number; body: string };
   refreshes = 0;
+  readonly consumedRefreshTokens = new Set<string>();
   tokenGeneration = 1;
   open = 0;
   mostOpenLocationRequests = 0;
@@ -170,9 +171,13 @@ class DriverServer {
     this.bodies.push(body);
     if (requestPath === REFRESH_PATH) {
       const { refreshToken } = JSON.parse(body) as { refreshToken: string };
-      if (refreshToken !== `refresh-${this.tokenGeneration - 1}`) {
+      if (
+        this.consumedRefreshTokens.has(refreshToken) ||
+        refreshToken !== `refresh-${this.tokenGeneration - 1}`
+      ) {
         return this.error(401, "DRIVER_DEVICE_REUSE_DETECTED");
       }
+      this.consumedRefreshTokens.add(refreshToken);
       this.refreshes += 1;
       return this.data(session(this.tokenGeneration));
     }
@@ -648,6 +653,53 @@ describe("driver App in the background", () => {
     expect(server.locationRequests).toEqual([["place 1"], ["place 2"]]);
     expect(rowsOnPhone()).toEqual([]);
     expect(driver.isDriverIdentityProvisioned()).toBe(true);
+  });
+
+  it("delivers all three positions when saving the rotated session fails once", async () => {
+    const { driver, heartbeat } = await startTrip();
+    server.tokenGeneration = 2;
+    let failures = 0;
+    phone.onSetItem = (key, _value, commit) => {
+      if (key === "drts.driver.session" && !failures) {
+        failures += 1;
+        throw new Error("Device locked");
+      }
+      commit();
+    };
+
+    await arriveAt(1);
+    await arriveAt(2);
+    await arriveAt(3);
+    expect(failures).toBe(1);
+    expect(server.paths.filter((path) => path === REFRESH_PATH)).toHaveLength(1);
+    expect(driver.getProvisionedSession()).toMatchObject(session(2));
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+    expect(server.stored.map(placeOf)).toEqual(["place 1", "place 2", "place 3"]);
+    expect(rowsOnPhone()).toEqual([]);
+  });
+
+  it("keeps the latest rotation through repeated save failures and foreground reads", async () => {
+    const { driver } = await startTrip();
+    const key = "drts.driver.session";
+    const epoch = driver.getDriverSessionEpoch();
+    phone.onSetItem = (name, _value, commit) => {
+      if (name === key) throw new Error("Device locked");
+      commit();
+    };
+    const tasks = () => driver.getDriverClient().get("/api/driver/tasks");
+    for (const generation of [2, 2, 3]) {
+      server.tokenGeneration = generation;
+      await expect(tasks()).resolves.toEqual({ items: [] });
+      await driver.initializeDriverIdentity();
+      expect(driver.getProvisionedSession()).toMatchObject(session(generation));
+    }
+    expect(phone.secureStore.get(key)).toBe(JSON.stringify(session(1)));
+    phone.onSetItem = undefined;
+    await driver.initializeDriverIdentity();
+    await expect(tasks()).resolves.toEqual({ items: [] });
+    expect(phone.secureStore.get(key)).toBe(JSON.stringify(session(3)));
+    expect([...server.consumedRefreshTokens]).toEqual(["refresh-1", "refresh-2"]);
+    expect(driver.getDriverSessionEpoch()).toBe(epoch);
   });
 
   it("gives up an unanswered refresh too, so later positions still arrive", async () => {
@@ -1199,6 +1251,36 @@ describe("session switch and refresh isolation across drivers", () => {
       },
     };
   }
+
+  it.each([2, 3])(
+    "handles a delayed 401 after another request rotated the token (current generation %i)",
+    async (generation) => {
+      const { driver } = await startTrip();
+      const entered = createDeferred<void>();
+      const release = createDeferred<void>();
+      const latePath = "/api/driver/shifts";
+      server.tokenGeneration = 2;
+      server.answerAsync = async (url, authorization, body) => {
+        const reply = server.answer(url, authorization, body);
+        if (url.endsWith(latePath) && authorization === "Bearer access-1") {
+          entered.resolve();
+          await release.promise;
+        }
+        return reply;
+      };
+
+      const client = driver.getDriverClient();
+      const late = client.get(latePath);
+      await entered.promise;
+      await client.get(TASKS_PATH);
+      expect(server.refreshes).toBe(1);
+      server.tokenGeneration = generation;
+      release.resolve();
+      await expect(late).resolves.toEqual({ items: [] });
+      expect(server.refreshes).toBe(generation - 1);
+      expect(driver.getProvisionedSession()).toMatchObject(session(generation));
+    },
+  );
 
   it("ignores delayed 401 on A's batch POST after switching to B without refreshing B or cross-sending A's row", async () => {
     const ctrl = createMultiDriverController();
