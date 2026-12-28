@@ -1006,7 +1006,15 @@ import {
     controlSequence: 5,
     sessionVersion: 8,
   };
-  const expected = { ...binding, voiceSessionId: id(4), callId: id(5) };
+  const expected = {
+    ...binding,
+    voiceSessionId: id(4),
+    callId: id(5),
+    captureStartedAt: "2026-12-25T00:00:00.000Z",
+    playbackCompletedAt: "2026-12-25T00:00:01.000Z",
+    startMs: 100,
+    endMs: 1000,
+  };
   const path =
     "/callcenter/voice/sessions/" + id(4) + "/pbx-recorded-disclosure";
   const request = {
@@ -1108,6 +1116,7 @@ import {
       { appliedThroughSequence: 10 },
       { session: { ...session, sessionVersion: 10 } },
       { applied: false },
+      { deduped: true },
       { applied: 1 },
       { deduped: "true" },
       { applied_through_sequence: 7 },

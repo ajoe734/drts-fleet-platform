@@ -871,3 +871,17 @@ test("recording finalization does not outlive cancellation", async () => {
     name: "AbortError",
   });
 });
+
+test("a late recording after step 2 timed out cannot promote step 3", async () => {
+  const b = await pendingFinalization();
+  b.settlement.report.recording = "leased";
+  assert.equal(
+    (await b.readback.afterHangup(undefined, {}, 0)).status,
+    "blocked",
+  );
+  b.settlement.report.recording = "completed";
+  b.store.offered = async () => assert.fail("missing step 2 recording receipt");
+  assert.equal((await b.readback.dispatch(undefined, 0)).status, "blocked");
+  b.slot.order_id = "unrelated";
+  await assert.rejects(b.readback.dispatch(undefined, 0), /dispatch_mismatch/u);
+});

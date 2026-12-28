@@ -774,6 +774,10 @@ export function bookingDisclosure(exchange, expected, schema) {
     input.mediaEpoch !== 0 ||
     input.controlSequence !== expected.controlSequence ||
     input.sessionVersion !== expected.sessionVersion ||
+    input.captureStartedAt !== expected.captureStartedAt ||
+    input.playbackCompletedAt !== expected.playbackCompletedAt ||
+    input.startMs !== expected.startMs ||
+    input.endMs !== expected.endMs ||
     input.startMs >= input.endMs ||
     !(
       Date.parse(input.captureStartedAt) + input.endMs <=
@@ -784,7 +788,7 @@ export function bookingDisclosure(exchange, expected, schema) {
     Object.keys(session ?? {}).some((key) => /[A-Z]/u.test(key)) ||
     typeof result.applied !== "boolean" ||
     typeof result.deduped !== "boolean" ||
-    !(result.applied || result.deduped) ||
+    result.applied === result.deduped ||
     result.applied_through_sequence !== next ||
     session?.voice_session_id !== expected.voiceSessionId ||
     session.call_id !== expected.callId ||

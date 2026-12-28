@@ -515,6 +515,7 @@ export function bookingReadback(run, fixture, store, tools) {
         await effects(0);
         return { status: "blocked", reason: "booking_rejected" };
       }
+      accepted.awaitedRecording = true;
       trace.command = digestBytes(accepted.receipt);
       trace.work = digestBytes(accepted.work);
       return pollSettlement(signal, limit, async () => {
@@ -605,6 +606,10 @@ export function bookingReadback(run, fixture, store, tools) {
           !s.job_id
         )
           return;
+        // A late finalization cannot retroactively pass a blocked step 2.
+        // Still check the original command, work and all effects above.
+        if (accepted.awaitedRecording && !accepted.recordingRef)
+          return missingRecording;
         const offer = await store.offered(run, fixture, s, presentation, close);
         requireCheck(
           offer.order_sha256 === digestBytes(order) &&
@@ -1041,7 +1046,8 @@ async function runBooking({
   );
   const { voicePbxRecordedDisclosureSchema: schema } =
     requireApi("@drts/contracts");
-  let disclosed,
+  let observedNotice,
+    disclosed,
     disclosureFailed = false,
     removeObserver;
   let peer,
@@ -1121,19 +1127,12 @@ async function runBooking({
             received?.applied === true &&
             received.deduped === false &&
             pinned?.audioSha256 === disclosure.sha256 &&
+            isDeepStrictEqual(proof.notice, observedNotice) &&
             proof.notice?.audioSha256 === notice.sha256 &&
             proof.consent?.digit === "1" &&
             proof.consent?.channelId === links.caller,
           "booking_disclosure",
         );
-        const body = JSON.parse(exchange.body);
-        for (const field of [
-          "captureStartedAt",
-          "playbackCompletedAt",
-          "startMs",
-          "endMs",
-        ])
-          requireCheck(pinned[field] === body[field], "booking_window");
         disclosed = proof;
       } catch (error) {
         disclosureFailed = true;
@@ -1169,7 +1168,13 @@ async function runBooking({
       wait,
       events: current.events,
       channelId: links.caller,
-      notice: { ...notice, read: async () => (await observe()).notice },
+      notice: {
+        ...notice,
+        read: async () => {
+          observedNotice = (await observe()).notice;
+          return observedNotice;
+        },
+      },
       disclosure,
       signal,
     });
@@ -1384,13 +1389,9 @@ async function runBooking({
       async verifyDispatch(dispatchSignal) {
         const dispatchTrace = { call: trace.call, session: trace.session };
         try {
-          if (booked.status !== "passed") {
-            dispatchTrace.result = booked;
-            return booked;
-          }
           const result = await readback.dispatch(
             dispatchSignal,
-            undefined,
+            booked.status === "passed" ? undefined : 0,
             dispatchTrace,
           );
           if (result.status === "passed") {
