@@ -11,6 +11,14 @@ if (( $# < 3 || $# > 4 )); then
   echo "Usage: $0 NEW_PRIVATE_EVIDENCE_DIRECTORY PBX_PACKAGE BUILD_DIRECTORY [BUILDX_BUILDER]" >&2
   exit 2
 fi
+concurrent=${VOICE_COMPOSE_LOCAL_CONCURRENT:-0}
+case "$concurrent" in
+  0) total_limit=900s ;;
+  # Allow for two more CLI invocations, including five fresh migrations.
+  # No per-stage, speech or call deadline changes.
+  1) total_limit=2100s ;;
+  *) echo "Invalid local concurrent diagnostic selection." >&2; exit 2 ;;
+esac
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 voice=tests/e2e/voice-audio
 evidence=$1
@@ -21,6 +29,18 @@ root=$(git -C "$here" rev-parse --show-toplevel)
 if [[ -n $(git -C "$root" status --porcelain) ]]; then
   echo "Commit the candidate before running it." >&2
   exit 2
+fi
+# Check the same read-only transport module mounted in the Worker before
+# building images or provisioning databases. Never route by socket order.
+if [[ $concurrent == 1 ]]; then
+  node --input-type=module -e '
+    import { pathToFileURL } from "node:url";
+    const provider = await import(pathToFileURL(process.argv[1]));
+    if (typeof provider.isolatedSessionTransport !== "function") {
+      console.error("Concurrent calls require isolatedSessionTransport in provider-stage.mjs.");
+      process.exitCode = 2;
+    }
+  ' "$here/provider-stage.mjs"
 fi
 # 20 GiB must stay free on the development VM. The build needs up to 6 GiB for a while.
 if (( $(df -BM --output=avail / | tail -n 1 | tr -dc 0-9) < 26 * 1024 )); then
@@ -96,6 +116,20 @@ trap clean_up EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Docker can lose the ID lookup if another build moves the last local
+# tag between stages. Keep our own reference and launch by ID throughout.
+pin_runner() {
+  runner_image=$(docker image inspect --format '{{.Id}}' "$1")
+  [[ "$runner_image" =~ ^sha256:[0-9a-f]{64}$ ]]
+  images+=("$run-pbx:isolated")
+  docker image tag "$runner_image" "$run-pbx:isolated"
+  printf '%s\n' "$runner_image" >"$evidence/runner-image-id.txt"
+}
+if [[ -n ${VOICE_COMPOSE_RUNNER_ID:-} ]]; then
+  [[ "$VOICE_COMPOSE_RUNNER_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+  pin_runner "$VOICE_COMPOSE_RUNNER_ID"
+fi
+
 if [[ ! -e $build ]]; then
   git clone --quiet --shared --no-checkout -- "$git_dir" "$build"
 fi
@@ -139,7 +173,7 @@ build_image() {
 }
 # The Docker driver also creates tags while pushing. Track them before
 # the first build so an interrupted second build leaves neither tag.
-images=("$registry/drts-api:$sha" "$registry/drts-voice-media-worker:$sha")
+images+=("$registry/drts-api:$sha" "$registry/drts-voice-media-worker:$sha")
 build_image voice-media-worker
 # One after the other, so that both caches are never on the disk together.
 if [[ -n $own_builder ]]; then
@@ -164,22 +198,17 @@ for image in "$api_image" "$worker_image"; do
 done
 
 # The same two images as asterisk/isolated/run-isolated.sh.
-if [[ -n ${VOICE_COMPOSE_RUNNER_ID:-} ]]; then
-  [[ "$VOICE_COMPOSE_RUNNER_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
-  runner_image=$(docker image inspect --format '{{.Id}}' "$VOICE_COMPOSE_RUNNER_ID")
-  printf '%s\n' "$runner_image" >"$evidence/runner-image-id.txt"
-else
-  runner_image=drts-voice-asterisk:local
+if [[ -z ${VOICE_COMPOSE_RUNNER_ID:-} ]]; then
 docker build --quiet --tag drts-sip-ua-spike:local - \
   <"$here/../sip-ua-spike/Dockerfile.isolated-tools" >"$evidence/spike-image-id.txt"
 docker build --quiet --tag drts-voice-asterisk:local --build-arg "RUN_UID=$(id -u)" - \
-  >"$evidence/runner-image-id.txt" <<'DOCKERFILE'
+  >"$work/runner-id" <<'DOCKERFILE'
 FROM drts-sip-ua-spike:local
 RUN apt-get update && apt-get install -y --no-install-recommends postgresql-16 postgresql-16-postgis-3
 ARG RUN_UID
 RUN getent passwd "$RUN_UID" || useradd --uid "$RUN_UID" runner
 DOCKERFILE
-
+  pin_runner "$(cat "$work/runner-id")"
 fi
 mkdir -- "$work/pbx-work"
 socket=/var/run/docker.sock
@@ -207,8 +236,9 @@ docker exec \
   --env VOICE_COMPOSE_SOURCE="$build/$voice" \
   --env VOICE_COMPOSE_WORK=/work \
   --env VOICE_COMPOSE_WORK_SOURCE="$work/pbx-work" \
+  --env VOICE_COMPOSE_LOCAL_CONCURRENT="$concurrent" \
   --env VOICE_COMPOSE_LOGS=/evidence/logs \
-  "$run" timeout -k 5s 900s bash -euo pipefail -c '
+  "$run" timeout -k 5s "$total_limit" bash -euo pipefail -c '
     if [[ $(ls /sys/class/net) != lo || -n $(ip route) ]]; then
       echo "Expected a namespace with only loopback and no route." >&2
       exit 1

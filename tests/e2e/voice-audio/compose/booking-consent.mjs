@@ -13,7 +13,7 @@ import {
 import { REPLY_HZ } from "../asterisk/isolated/provider-double.mjs";
 import {
   PBX_SIP_PORT,
-  UA_SIP_PORT,
+  loopbackCallerPorts,
   readCall,
   readUdpDatagrams,
   requireValue as check,
@@ -63,15 +63,15 @@ function eventType(sdp) {
   return pt;
 }
 
-function negotiate(datagrams, call) {
+function negotiate(datagrams, call, sipPort) {
   let offer, answer, bye;
   for (const { from, to, payload, atUs } of datagrams) {
-    if (from !== UA_SIP_PORT && from !== PBX_SIP_PORT) continue;
+    if (from !== sipPort && from !== PBX_SIP_PORT) continue;
     const sip = parseSipMessage(payload);
-    const outbound = from === UA_SIP_PORT;
+    const outbound = from === sipPort;
     check(
       sip.headers["call-id"] === call.callId &&
-        to === (outbound ? PBX_SIP_PORT : UA_SIP_PORT),
+        to === (outbound ? PBX_SIP_PORT : sipPort),
       "booking_dialog",
     );
     if (sip.method === "INVITE") {
@@ -230,10 +230,13 @@ function track(rows, ulawBytes, jitterUs, pauses, pausedSamples, eventSamples) {
 }
 
 /** Preserve the original packet capture. Only export hashed call identifiers. */
-export function readBookingCapture(bytes) {
-  const call = readCall(bytes);
+export function readBookingCapture(bytes, callerSlot) {
+  const call = readCall(bytes, callerSlot);
+  const { sip } = loopbackCallerPorts(
+    callerSlot === undefined ? 0 : callerSlot,
+  );
   check(call.callId && !call.afterBye, "booking_dialog");
-  const pt = negotiate(readUdpDatagrams(bytes), call);
+  const pt = negotiate(readUdpDatagrams(bytes), call, sip);
   const { before, after, event } = readEvent(direction(call, "caller"), pt);
   const incoming = direction(call, "callee");
   check(

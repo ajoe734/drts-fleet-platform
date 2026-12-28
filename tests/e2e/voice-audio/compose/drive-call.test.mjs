@@ -72,6 +72,24 @@ test("no packet pin from fewer than three frames, foreign dialog, clock, payload
   assert.equal(packetProfile(packets(), "another"), undefined);
 });
 
+test("each batch checks the fixed SIP and RTP pair, including the first caller", () => {
+  const expected = packetProfile(packets(), "dialog");
+  for (const [slot, rtp] of [16000, 16002, 16006].entries()) {
+    const leg = packets();
+    leg[0].from = leg[1].to = 15061 + slot;
+    const offer = leg[0].payload.toString();
+    const move = (port) => {
+      leg[0].payload = Buffer.from(offer.replace("16000", String(port)));
+      for (const packet of leg.slice(2)) packet.from = port;
+    };
+    move(rtp);
+    assert.deepEqual(packetProfile(leg, "dialog", slot), expected);
+    assert.equal(packetProfile(leg, "dialog", (slot + 1) % 3), undefined);
+    move(16004);
+    assert.equal(packetProfile(leg, "dialog", slot), undefined);
+  }
+});
+
 test("Stasis and both sides of a single ExternalMedia bridge must identify this SIP dialog", () => {
   const events = ["PJSIP/spike-endpoint-0001", "WebSocket/media"].flatMap(
     (name, i) => {
@@ -973,4 +991,31 @@ test("step 3 requires the recording receipt already verified by step 2", async (
     "passed",
   );
   assert.equal(result.recordingRefSha256, receipt.recordingRefSha256);
+});
+
+test("the refused batch line still needs its own stable recording and zero dispatch", async () => {
+  const b = exampleBooking();
+  await b.present();
+  b.reject();
+  const read = (trace = {}) =>
+    b.readback.verifyRefusalRecording(undefined, trace, 0);
+  await assert.rejects(read(), /missing_refusal/);
+  await b.readback.booking(b.answer);
+  b.settlement.report.order_bound = null;
+  b.settlement.report.dispatch = null;
+  const trace = {};
+  await read(trace);
+  assert.equal(trace.recordingRefSha256, digestBytes("manifest"));
+  assert.match(trace.closure, /^[a-f0-9]{64}$/u);
+  b.settlement.report.dispatch = "pending";
+  await assert.rejects(read(), /unexpected_booking/);
+  b.settlement.report.dispatch = null;
+  b.settlement.evidenceRef = "another";
+  await assert.rejects(read(), /lost_recording/);
+  b.settlement.evidenceRef = "manifest";
+  b.counts.orders = 1;
+  await assert.rejects(read(), /unexpected_booking/);
+  b.counts.orders = 0;
+  b.journal.length = 0;
+  await assert.rejects(read(), /lost_recording/);
 });
