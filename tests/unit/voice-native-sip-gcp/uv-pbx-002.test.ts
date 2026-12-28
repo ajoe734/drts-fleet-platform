@@ -19844,6 +19844,7 @@ describe("paired carrier media start phase", () => {
       const pbx = pbxHolds();
       const added: string[] = [];
       const answer = deferredWithReject<void>();
+      const hangup = deferredWithReject<void>();
       let asked: "not_yet" | "next" | "waiting" = "not_yet";
       const f = createReusedEmHttpFixture({
         paired: false,
@@ -19856,6 +19857,11 @@ describe("paired carrier media start phase", () => {
             await answer.promise;
           }
           return held;
+        },
+        handleDeleteChannel: async (channelId) => {
+          // PBX still lists the caller until its hangup is through.
+          if (asked === "waiting" && leaves !== "later") await hangup.promise;
+          return pbx.options.handleDeleteChannel(channelId);
         },
       });
       try {
@@ -19885,18 +19891,29 @@ describe("paired carrier media start phase", () => {
           answer.resolve();
           await f.waitForCreateCount(2);
           expect(added.filter((id) => id === "chan-1")).toHaveLength(1);
+          // What PBX told about the caller must not hide that it ends.
+          await endLeg(f, inbound1.channel);
+          await f.waitForCondition(() =>
+            f.endedEvents.some((event) => event.channelId === "chan-1"),
+          );
           f.createGates[1]!.reject(new AriHttpError(400, "refused"));
+        } else {
+          await endLeg(f, inbound1.channel);
+          await f.waitForCondition(() => deletesOf(f, "chan-1") === 2);
+          answer.resolve();
+          await flushAsync();
+          await flushAsync();
+          expect(added).not.toContain("chan-1");
+          hangup.resolve();
         }
-        await endLeg(f, inbound1.channel);
-        answer.resolve();
         await settled(f);
-        if (leaves !== "later") expect(added).not.toContain("chan-1");
         expect(f.gateway.controller.activeCarrierCalls).toBe(0);
         expect(deletesOf(f, "chan-1")).toBe(2);
         expect(pbx.held.size).toBe(0);
         expect(f.bridgeMembers.size).toBe(0);
       } finally {
         answer.resolve();
+        hangup.resolve();
         f.cleanup();
       }
     },
