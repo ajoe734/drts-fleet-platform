@@ -585,8 +585,8 @@ The API still verifies the Google identity and serves the actual tool results.
   Worker’s echo-filtered utterance against the original caller leg, source
   reference, provider response and call, playback generation and sequence.
   After BYE require the corresponding inbound leg to have ended and the ARI
-  channel and bridge inventories to be empty. Without handoff or recording
-  the API intentionally keeps the session open for a late handoff.
+  channel and bridge inventories to be empty. The API closes the session
+  with the leg, also without handoff or recording, and refuses a late handoff.
 - Bind the subsequent caller frames and the API's accepted decision to
   that playback. Before BYE, `booking` pins the original presentation,
   command, order, dispatch work and any existing job. A refusal requires
@@ -596,8 +596,8 @@ The API still verifies the Google identity and serves the actual tool results.
   closure. It reads the original inbound carrier and the Worker's recording
   journal. The closure must match the session, call, brand, recording and
   leg. Its actual `endedAt` and `endMs` supply C04's `recorderClose`.
-  The carrier can end while the dialogue remains open. Missing closure
-  blocks the booking step. `booking.json` contains the receipt hashes.
+  The hangup closes the session but does not finalize the recording. A missing
+  closure blocks the booking step. `booking.json` contains the receipt hashes.
 - Step 3 has its own cancellation signal and allows up to 38 seconds for
   recording finalization and the same dispatch work to complete. A job
   may first appear after BYE. `offered` verifies the job, assignment and

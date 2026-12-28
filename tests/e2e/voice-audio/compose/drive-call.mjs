@@ -136,9 +136,8 @@ async function boundSession(run, fixture, readSlot, channel) {
   return slot;
 }
 
-// With neither a pending handoff nor an active recorder, the production
-// closePbxHandoffCarrier records only the inbound leg's end. The session
-// remains available for a racing enqueue. Never infer closure from BYE.
+// The production closePbxHandoffCarrier ends the inbound leg and closes the
+// session in one transaction. Never infer closure from BYE.
 async function inboundCarrier(run, fixture, channel, session) {
   const { rows } = await run.database.query(
     `SELECT leg_id, ended_at IS NOT NULL AND ended_at >= started_at AS ended
@@ -253,7 +252,7 @@ export function bookingReadback(run, fixture, store, tools) {
     );
     return s;
   }
-  // Ordinary PBX hangup ends the carrier but can leave the session open.
+  // Ordinary PBX hangup closes the session but leaves the recording alone.
   // Use the Worker's persisted recorder cutoff, never the BYE time or the
   // length of our packet capture. C04 verifies it again in createdBooking.
   async function recorderClose(legId) {

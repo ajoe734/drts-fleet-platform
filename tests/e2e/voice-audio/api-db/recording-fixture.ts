@@ -272,6 +272,10 @@ export function recordingFixture(
       expect(p).toEqual([scope.callId]);
       return rows({ record: call });
     }
+    if (sql.startsWith("UPDATE crm.phase1_call_sessions c")) {
+      expect(p).toEqual([scope.callId, sid, scope.legId]);
+      return rows();
+    }
     if (sql.startsWith("UPDATE crm.phase1_call_sessions")) {
       Object.assign(call, JSON.parse(String(p[1])));
       return rows();

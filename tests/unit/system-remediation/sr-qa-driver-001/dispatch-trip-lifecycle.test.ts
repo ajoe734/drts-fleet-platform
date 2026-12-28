@@ -337,13 +337,11 @@ describe("SR-QA-DRIVER-001 C054: trip state machine (illegal jumps, idempotent r
 });
 
 describe("SR-QA-DRIVER-001 C055: completion proof (missing-photo gate, signoff)", () => {
-  it("blocks completion when photos fall short of the order's minPhotoCount and moves the task to proof_pending -- this exact path (MIN_PHOTO_COUNT_NOT_MET) has no coverage in owned-mobility.service.test.ts as of this SHA", async () => {
+  it("keeps order and task proof gates aligned with dispatch until both photos and signoff are supplied", async () => {
     const { service } = createService();
-    // createTenantBooking defaults minPhotoCount to 1 for business-dispatch
-    // orders (apps/api/src/modules/owned-mobility/owned-mobility.service.ts
-    // proofRequirements default), so submitting zero photos must fail closed.
     const { booking, assignment } = await bookAndAssign(service, {
       minPhotoCount: 2,
+      signoffRequired: true,
     });
 
     await service.acceptDriverTask(assignment.taskId, {
@@ -359,35 +357,81 @@ describe("SR-QA-DRIVER-001 C055: completion proof (missing-photo gate, signoff)"
       startedAt: "2026-05-01T09:25:00.000Z",
     });
 
-    await expect(
+    function expectProof(
+      missingItems: string[],
+      evidenceState: "missing" | "submitted" | "verified",
+    ) {
+      const pending = missingItems.length > 0;
+      const [trace] = service.listDispatchTrace(booking.orderId);
+      expect(trace?.eventType).toBe(
+        pending ? "driver.proof_pending" : "driver.completed_trip",
+      );
+      expect(trace?.details?.missingItems ?? []).toEqual(missingItems);
+
+      for (const row of [
+        service.getOrder(booking.orderId),
+        service.getDriverTask(assignment.taskId),
+        service.listDriverTasks().find((t) => t.taskId === assignment.taskId),
+      ]) {
+        expect(row?.status).toBe(pending ? "proof_pending" : "completed");
+        const gate = row?.complianceGates?.find((g) => g.gateType === "proof");
+        expect(gate).toMatchObject({
+          state: pending ? "blocked" : "clear",
+          blocking: pending,
+          evidenceState,
+          missingItems,
+          impacts: expect.arrayContaining([
+            expect.objectContaining({
+              stage: "completion",
+              effect: pending ? "blocked" : "clear",
+            }),
+            expect.objectContaining({
+              stage: "settlement",
+              effect: pending ? "review_required" : "clear",
+            }),
+          ]),
+        });
+      }
+    }
+
+    const photos = [SAMPLE_PROOF_PHOTO, "cHJvb2YtcGhvdG8tMDAy"];
+    const signatureId = "receipt-qa";
+    const complete = (photos: string[], signatureId: string | null = null) =>
       service.completeDriverTask(assignment.taskId, {
         completedAt: "2026-05-01T09:45:00.000Z",
         actualDistanceKm: 12.4,
         actualDurationSec: 1200,
-        proof: { photos: [SAMPLE_PROOF_PHOTO] }, // only 1 of the required 2
-      }),
-    ).rejects.toMatchObject({
+        proof: { photos, signatureId },
+      });
+
+    await expect(complete([])).rejects.toMatchObject({
       code: "MIN_PHOTO_COUNT_NOT_MET",
     });
+    expectProof(["photos>=2", "signature"], "missing");
 
-    // The order and task must be durably parked in proof_pending -- not
-    // silently completed, and not stuck showing "on_trip" with no way for
-    // the driver to resume and add the missing photo (offline resubmit path).
-    expect(service.getOrder(booking.orderId).status).toBe("proof_pending");
-    expect(
-      service.listDriverTasks().find((t) => t.taskId === assignment.taskId),
-    ).toMatchObject({ status: "proof_pending" });
+    for (const partial of [[], [SAMPLE_PROOF_PHOTO]]) {
+      await expect(complete(partial, signatureId)).rejects.toMatchObject({
+        code: "MIN_PHOTO_COUNT_NOT_MET",
+      });
+      expectProof(["photos>=2"], "submitted");
+    }
 
-    // The offline-resubmit path: completing again with enough photos from
-    // proof_pending must succeed (this transition IS in DRIVER_TASK_TRANSITIONS).
-    const completed = await service.completeDriverTask(assignment.taskId, {
-      completedAt: "2026-05-01T09:50:00.000Z",
-      actualDistanceKm: 12.4,
-      actualDurationSec: 1200,
-      proof: { photos: [SAMPLE_PROOF_PHOTO, SAMPLE_PROOF_PHOTO] },
+    await expect(complete([SAMPLE_PROOF_PHOTO])).rejects.toMatchObject({
+      code: "MIN_PHOTO_COUNT_NOT_MET",
     });
-    expect(completed.status).toBe("completed");
-    expect(service.getOrder(booking.orderId).status).toBe("completed");
+    expectProof(["photos>=2", "signature"], "submitted");
+
+    await expect(complete(photos)).rejects.toMatchObject({
+      code: "PROOF_REQUIRED",
+    });
+    expectProof(["signature"], "submitted");
+
+    const completed = await complete(photos, signatureId);
+    expect(completed).toMatchObject({
+      status: "completed",
+      proof: { photos, signatureId },
+    });
+    expectProof([], "verified");
   });
 
   it("rejects a completion proof photo that is not valid base64 payload (malformed offline-queued upload)", async () => {

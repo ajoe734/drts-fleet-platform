@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { resolveStandaloneFallbackEntry } from "../../../../apps/referral-embed-web/lib/embed-fallback-entry";
+import {
+  resolveStandaloneFallbackEntry,
+  resolveTransportEntryHost,
+} from "../../../../apps/referral-embed-web/lib/embed-fallback-entry";
 
 // SR-REFERRAL-001 (R07 / C021): the referral embed's fallback screen used to
 // "recover" by linking back into the same /embed/<entrySlug> route via
@@ -125,5 +128,120 @@ describe("SR-REFERRAL-001: referral embed fallback entry resolution", () => {
     expect(entry).not.toBeNull();
     const url = new URL(entry!.url);
     expect(url.searchParams.has("ref_entry_host")).toBe(false);
+  });
+
+  it.each([
+    "unknown-host",
+    "UNKNOWN-HOST",
+    "   ",
+    "not a host",
+    "https://partner.example/path",
+    "user:pass@partner.example",
+  ])("omits ref_entry_host for placeholder or invalid host '%s'", (badHost) => {
+    process.env.REFERRAL_EMBED_STANDALONE_URL =
+      "https://ride.drts.com.tw/login";
+
+    const entry = resolveStandaloneFallbackEntry({
+      entrySlug: "yuhe-residence",
+      entryHost: badHost,
+      currentHost: "refer.smarttransport.tw",
+    });
+
+    expect(entry).not.toBeNull();
+    const url = new URL(entry!.url);
+    expect(url.searchParams.get("ref_source")).toBe("referral_embed_fallback");
+    expect(url.searchParams.get("ref_entry_slug")).toBe("yuhe-residence");
+    expect(url.searchParams.has("ref_entry_host")).toBe(false);
+  });
+
+  it.each([
+    ["localhost:37519", "localhost:37519"],
+    ["App.Fabrikam-Living.Example", "app.fabrikam-living.example"],
+    ["  https://App.Fabrikam-Living.Example  ", "app.fabrikam-living.example"],
+  ])("normalizes valid entry host '%s' to '%s'", (rawHost, expectedHost) => {
+    process.env.REFERRAL_EMBED_STANDALONE_URL =
+      "https://ride.drts.com.tw/login";
+
+    const entry = resolveStandaloneFallbackEntry({
+      entrySlug: "yuhe-residence",
+      entryHost: rawHost,
+      currentHost: "refer.smarttransport.tw",
+    });
+
+    expect(entry).not.toBeNull();
+    const url = new URL(entry!.url);
+    expect(url.searchParams.get("ref_entry_host")).toBe(expectedHost);
+  });
+});
+
+describe("F06 resolveTransportEntryHost precedence and placeholder exclusion", () => {
+  it("follows requestedEntryHost > sessionEntryHost > registeredEntryHost and normalizes casing", () => {
+    expect(
+      resolveTransportEntryHost({
+        requestedEntryHost: "  Explicit.Partner.Example  ",
+        sessionEntryHost: "session.partner.example",
+        registeredEntryHost: "registered.partner.example",
+      }),
+    ).toBe("explicit.partner.example");
+
+    expect(
+      resolveTransportEntryHost({
+        requestedEntryHost: null,
+        sessionEntryHost: "Session.Partner.Example",
+        registeredEntryHost: "registered.partner.example",
+      }),
+    ).toBe("session.partner.example");
+
+    expect(
+      resolveTransportEntryHost({
+        requestedEntryHost: null,
+        sessionEntryHost: null,
+        registeredEntryHost: "Registered.Partner.Example",
+      }),
+    ).toBe("registered.partner.example");
+  });
+
+  it("falls through placeholder, blank, and invalid higher-precedence hosts", () => {
+    expect(
+      resolveTransportEntryHost({
+        requestedEntryHost: "unknown-host",
+        sessionEntryHost: "session.partner.example",
+        registeredEntryHost: "registered.partner.example",
+      }),
+    ).toBe("session.partner.example");
+
+    expect(
+      resolveTransportEntryHost({
+        requestedEntryHost: "   ",
+        sessionEntryHost: "UNKNOWN-HOST",
+        registeredEntryHost: "localhost:37519",
+      }),
+    ).toBe("localhost:37519");
+
+    expect(
+      resolveTransportEntryHost({
+        requestedEntryHost: "https://partner.example/path",
+        sessionEntryHost: "user:pass@partner.example",
+        registeredEntryHost: "registered.partner.example",
+      }),
+    ).toBe("registered.partner.example");
+  });
+
+  it("returns null when all host sources are missing, placeholder, or invalid", () => {
+    expect(
+      resolveTransportEntryHost({
+        requestedEntryHost: null,
+        sessionEntryHost: undefined,
+        registeredEntryHost: null,
+      }),
+    ).toBeNull();
+
+    expect(
+      resolveTransportEntryHost({
+        requestedEntryHost: "unknown-host",
+        sessionEntryHost: "UNKNOWN-HOST",
+        registeredEntryHost: "not a host",
+      }),
+    ).toBeNull();
   });
 });
