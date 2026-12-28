@@ -2991,7 +2991,10 @@ export class NativeVoiceCallRoute {
       )
         return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
     }
-    if (this.armedConfirmationProposalRef === proposalRef)
+    if (
+      this.pendingConfirmation?.proposalRef === proposalRef ||
+      this.armedConfirmationProposalRef === proposalRef
+    )
       return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
     const readback = liveReadback;
     if (readback?.proposalRef !== proposalRef) return undefined;
@@ -3383,6 +3386,7 @@ export class NativeVoiceCallRoute {
       !preemptsIsolatedConfirmation &&
       !workerCall &&
       (this.duplexSession.candidateId === "gemini_live" ||
+        this.duplexSession.candidateId === "openai_realtime" ||
         this.completedReadback?.discardNotice?.phase === "limit") &&
       event.proposal.name === "present_confirmation";
     const deferPresentGate = checksPresentGate && hasPendingChange;
@@ -3698,6 +3702,7 @@ export class NativeVoiceCallRoute {
             }
             const deferredPresentInstruction =
               this.duplexSession.candidateId === "gemini_live" ||
+              this.duplexSession.candidateId === "openai_realtime" ||
               this.completedReadback?.discardNotice?.phase === "limit"
                 ? this.presentConfirmationGate(admittedPresentProposalRef)
                 : undefined;

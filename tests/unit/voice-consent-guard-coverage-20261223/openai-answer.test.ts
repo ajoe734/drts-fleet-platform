@@ -486,3 +486,155 @@ describe("the transcript of an OpenAI answer", () => {
     expect(decisions(calls)).toEqual([]);
   });
 });
+
+describe("OpenAI active response queuing and duplicate present_confirmation guard", () => {
+  it("cancels an active main response and waits for response.done before sending confirmation response.create", async () => {
+    const calls = await start();
+    const beforeCreates = call.requested("confirmation_request_id").length;
+
+    // Caller speaks, then an uncancelled main response arrives just before
+    // the trailing silence triggers requestConfirmationDecision().
+    call.inbound(callerFrames(Array(14).fill(2_000)));
+    call.main.message({
+      type: "response.created",
+      response: { id: "resp_main_busy", status: "in_progress" },
+    });
+    call.silence(16);
+    await pass(200);
+
+    // Must cancel the active response and hold off sending response.create until response.done.
+    expect(call.main.sent.some((m) => m.type === "response.cancel")).toBe(true);
+    expect(call.requested("confirmation_request_id")).toHaveLength(
+      beforeCreates,
+    );
+
+    call.main.message({
+      type: "response.done",
+      response: { id: "resp_main_busy", status: "cancelled", output: [] },
+    });
+    await pass(100);
+
+    const reqs = call.requested("confirmation_request_id");
+    expect(reqs).toHaveLength(beforeCreates + 1);
+    const req = reqs.at(-1)!.response;
+    const callId = call.respond(req.metadata, {
+      name: "respond_to_confirmation",
+      args: { proposal_ref: PROPOSAL, decision: "confirm" },
+    });
+    call.wires[1]!.open();
+    call.wires[1]!.message({
+      type: "input_audio_buffer.committed",
+      item_id: "tx_busy_1",
+    });
+    call.wires[1]!.message({
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: "tx_busy_1",
+      content_index: 0,
+      transcript: "好的沒問題",
+    });
+    await pass(100);
+
+    expect(decisions(calls)).toEqual(["confirm"]);
+    expect(attested(calls)).toHaveLength(1);
+    expect(call.output(callId)).toMatchObject({
+      outcome: "ok",
+      data: { receipt_status: "succeeded" },
+    });
+  });
+
+  it("retries confirmation response.create once on conversation_already_has_active_response", async () => {
+    const calls = await start();
+    call.say();
+    await pass(100);
+
+    const reqsBefore = call.requested("confirmation_request_id");
+    expect(reqsBefore).toHaveLength(1);
+    const eventId = reqsBefore[0]!.event_id;
+
+    // Simulate a server-side active response racing ahead of our confirmation response.create.
+    call.main.message({
+      type: "response.created",
+      response: { id: "resp_race", status: "in_progress" },
+    });
+    call.main.message({
+      type: "error",
+      error: {
+        code: "conversation_already_has_active_response",
+        type: "invalid_request_error",
+        message: "Conversation already has an active response",
+        event_id: eventId,
+      },
+    });
+    await pass(50);
+
+    expect(call.main.sent.some((m) => m.type === "response.cancel")).toBe(true);
+    expect(call.requested("confirmation_request_id")).toHaveLength(1);
+
+    call.main.message({
+      type: "response.done",
+      response: { id: "resp_race", status: "cancelled", output: [] },
+    });
+    await pass(100);
+
+    const reqsAfter = call.requested("confirmation_request_id");
+    expect(reqsAfter).toHaveLength(2);
+    expect(reqsAfter[1]!.response.metadata.confirmation_request_id).toBe(
+      reqsBefore[0]!.response.metadata.confirmation_request_id,
+    );
+
+    const callId = call.respond(reqsAfter[1]!.response.metadata, {
+      name: "respond_to_confirmation",
+      args: { proposal_ref: PROPOSAL, decision: "confirm" },
+    });
+    call.wires[1]!.open();
+    call.wires[1]!.message({
+      type: "input_audio_buffer.committed",
+      item_id: "tx_race_1",
+    });
+    call.wires[1]!.message({
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: "tx_race_1",
+      content_index: 0,
+      transcript: "好",
+    });
+    await pass(100);
+
+    expect(decisions(calls)).toEqual(["confirm"]);
+    expect(attested(calls)).toHaveLength(1);
+    expect(call.output(callId)).toMatchObject({
+      outcome: "ok",
+      data: { receipt_status: "succeeded" },
+    });
+  });
+
+  it("short-circuits duplicate present_confirmation on openai_realtime while freshly armed without clearing the readback", async () => {
+    const calls = await start();
+    const presentCallsBefore = calls.filter(
+      (c) => c.toolCall.name === "present_confirmation",
+    ).length;
+    expect(presentCallsBefore).toBe(1);
+
+    const dupCallId = call.respond(undefined, {
+      name: "present_confirmation",
+      args: { proposal_ref: PROPOSAL },
+    });
+    await pass(100);
+
+    expect(
+      calls.filter((c) => c.toolCall.name === "present_confirmation"),
+    ).toHaveLength(1);
+    expect(call.output(dupCallId)).toMatchObject({
+      outcome: "ok",
+      data: {
+        readback_instruction: expect.stringContaining(
+          "不要再呼叫 present_confirmation",
+        ),
+      },
+    });
+
+    // The freshly armed readback must still accept a real caller confirmation.
+    await openAiAnswer(call, "confirm", "好");
+    expect(decisions(calls)).toEqual(["confirm"]);
+    expect(attested(calls)).toHaveLength(1);
+  });
+});
