@@ -1,4 +1,4 @@
-import { spawn, ChildProcess } from "node:child_process";
+import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -74,6 +74,10 @@ import {
 } from "../../../tools/voice-provider-comparison/scenarios.mjs";
 
 const REPO_ROOT = path.resolve(__dirname, "../../..");
+const OPENAI_ENTRY = {
+  provider: "openai_realtime",
+  modelId: "gpt-realtime-2.1",
+};
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix: string): string {
@@ -88,6 +92,100 @@ afterEach(() => {
     if (dir) rmSync(dir, { recursive: true, force: true });
   }
 });
+
+type IpcSend = (
+  msg: Record<string, unknown>,
+  cb?: (err: Error | null) => void,
+) => boolean;
+
+/**
+ * Routes parent -> child IPC writes of newly spawned children through
+ * `intercept`. Returning undefined lets the real write happen.
+ */
+function interceptChildSends(
+  intercept: (
+    child: ChildProcess,
+    msg: Record<string, unknown>,
+    cb: (err: Error | null) => void,
+  ) => boolean | undefined,
+) {
+  // Node's ChildProcess prototype has a runtime spawn hook not declared in @types/node.
+  const prototype = ChildProcess.prototype as unknown as {
+    spawn: (this: ChildProcess, options: unknown) => unknown;
+  };
+  const originalSpawn = prototype.spawn;
+  const children: ChildProcess[] = [];
+  prototype.spawn = function (options) {
+    const result = originalSpawn.call(this, options);
+    if (typeof this.send === "function") {
+      children.push(this);
+      const originalSend = this.send as unknown as IpcSend;
+      const send: IpcSend = (msg, cb) =>
+        intercept(this, msg, (err) => cb?.(err)) ??
+        originalSend.call(this, msg, cb);
+      this.send = send as unknown as typeof this.send;
+    }
+    return result;
+  };
+  return {
+    children,
+    restore: () => {
+      prototype.spawn = originalSpawn;
+    },
+  };
+}
+
+function ipcError(code: string): Error {
+  return Object.assign(new Error("injected IPC boundary failure"), { code });
+}
+
+/** Real compiled worker driver with loopback fakes only. */
+async function startOfflineDriver(dbOverrides: Record<string, unknown> = {}) {
+  const audioDir = path.join(makeTempDir("drts-vpc-ipc-fail-"), "audio");
+  generateOfflineFixtureAudioPack(audioDir);
+  const fakeApi = await startLocalFakeVoiceApiServer();
+  const fakeTts = await startLocalFakeTtsServer();
+  const fakeProvider = await startLocalFakeProviderWsServer({
+    provider: "openai_realtime",
+    mode: "normal",
+  });
+  const flags: boolean[] = [];
+  const driver = createLiveVoiceComparisonDriver({
+    repoRoot: REPO_ROOT,
+    audioDir,
+    apiBaseUrl: fakeApi.baseUrl,
+    dbAdapter: {
+      ...fakeApi,
+      getAdmissionFlagState: () => ({ existed: true, enabled: false }),
+      setGlobalKillSwitch: (enabled: boolean) => {
+        flags.push(enabled);
+        fakeApi.setGlobalKillSwitch(enabled);
+      },
+      ...dbOverrides,
+    },
+    openaiSecretVersion: "2",
+    timeouts: {
+      media_ws_connect_ms: 15_000,
+      silence_settle_ms: 100,
+      turn_reply_ms: 200,
+      hangup_settle_ms: 100,
+    },
+    localFakeEndpoints: {
+      openai_realtime: fakeProvider.wsUrl,
+      ttsUrl: fakeTts.url,
+    },
+  });
+  return {
+    driver,
+    flags,
+    connectionsOpened: () => fakeProvider.getStats().connectionsOpened,
+    closeFakes: async () => {
+      await fakeProvider.close();
+      await fakeTts.close();
+      await fakeApi.close();
+    },
+  };
+}
 
 describe("voice provider comparison compiled-worker end-to-end (offline loopback)", () => {
   beforeAll(() => {
@@ -104,10 +202,22 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
     for (const premature of [false, true]) {
       const callId = `offline-ipc-${premature}`;
       const meter = new CostMeter({
-        provider: "openai_realtime", modelId: "gpt-realtime-2.1", capUsd: 5, maxCalls: 1,
+        provider: "openai_realtime",
+        modelId: "gpt-realtime-2.1",
+        capUsd: 5,
+        maxCalls: 1,
       });
-      const child = spawn(process.execPath, ["-e", `
-        const stop = () => { process.disconnect(); require('fs').writeSync(4, 'X'); };
+      const child = spawn(
+        process.execPath,
+        [
+          "-e",
+          `
+        // Release the parent only after the channel is really closed, so the
+        // premature case always writes to a gone reader (EPIPE).
+        const stop = () => {
+          process.once('disconnect', () => require('fs').writeSync(4, 'X'));
+          process.disconnect();
+        };
         if (!${premature}) process.once('message', msg => {
           if (msg.kind === 'force_close_provider_connections') stop();
         });
@@ -115,31 +225,60 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
         process.send({kind:'provider_connection_close', connection_id:'stub'}, () => {
           if (${premature}) stop();
         });
-      `], { env: {}, stdio: ["ignore", "ignore", "inherit", "ipc", "pipe"] });
+      `,
+        ],
+        { env: {}, stdio: ["ignore", "ignore", "inherit", "ipc", "pipe"] },
+      );
       const errors: string[] = [];
-      child.on("error", (err: NodeJS.ErrnoException) => errors.push(err.code ?? String(err)));
-      const closed = new Promise<number | null>(resolve => child.once("close", resolve));
+      child.on("error", (err: NodeJS.ErrnoException) =>
+        errors.push(err.code ?? String(err)),
+      );
+      const closed = new Promise<number | null>((resolve) =>
+        child.once("close", resolve),
+      );
       const pending: Promise<boolean>[] = [];
       let forceCount = 0;
       let sendCount = 0;
       let connectedAtSend = false;
-      expect(meter.beginCall(callId, {
-        onForceHangup: (reason: string) => {
-          forceCount += 1;
-          sendCount += 1;
-          pending.push(sendComparisonWorkerIpc(child, {
-            kind: "force_close_provider_connections", reason,
-          }, { teardown: true }).catch((err: NodeJS.ErrnoException) => {
-            errors.push(err.code ?? String(err));
-            return false;
-          }));
-        },
-      }).ok).toBe(true);
-      meter.recordUsageEvent(callId, { input_tokens: 90, output_tokens: 10, total_tokens: 100 });
+      const originalSend = child.send.bind(child) as unknown as IpcSend;
+      const countedSend: IpcSend = (msg, cb) => {
+        sendCount += 1;
+        return originalSend(msg, cb);
+      };
+      child.send = countedSend as unknown as typeof child.send;
+      expect(
+        meter.beginCall(callId, {
+          onForceHangup: (reason: string) => {
+            forceCount += 1;
+            pending.push(
+              sendComparisonWorkerIpc(
+                child,
+                {
+                  kind: "force_close_provider_connections",
+                  reason,
+                },
+                { teardown: true },
+              ).catch((err: NodeJS.ErrnoException) => {
+                errors.push(err.code ?? String(err));
+                return false;
+              }),
+            );
+          },
+        }).ok,
+      ).toBe(true);
+      meter.recordUsageEvent(callId, {
+        input_tokens: 90,
+        output_tokens: 10,
+        total_tokens: 100,
+      });
       child.on("message", (msg: Record<string, unknown>) => {
         if (msg.kind === "provider_connection_close") {
           if (premature) {
-            const gate = (child.stdio[4] as unknown as { _handle: { fd: number; setBlocking(v: boolean): void } })._handle;
+            const gate = (
+              child.stdio[4] as unknown as {
+                _handle: { fd: number; setBlocking(v: boolean): void };
+              }
+            )._handle;
             gate.setBlocking(true);
             const buf = Buffer.alloc(1);
             expect(readSync(gate.fd, buf, 0, 1, null)).toBe(1);
@@ -149,20 +288,39 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
         }
         handleWorkerUsageIpcMessage(child, msg, {
           activeCallId: callId,
-          recordObservation: (obs: Record<string, unknown>) => meter.recordProviderObservation(callId, obs),
+          recordObservation: (obs: Record<string, unknown>) =>
+            meter.recordProviderObservation(callId, obs),
         });
       });
       try {
         expect(await closed).toBe(0);
-        await Promise.all(pending);
+        const delivered = await Promise.all(pending);
         const spentBeforeEnd = meter.spentUsd;
         const end = meter.endCall(callId, { connectedToProvider: true });
-        expect({ connectedAtSend, errors, forceCount, sendCount, stopped: meter.stopped,
-          reason: meter.stopReason, spentBeforeEnd, spentAfterEnd: meter.spentUsd,
+        expect({
+          premature,
+          connectedAtSend,
+          delivered,
+          errors,
+          forceCount,
+          sendCount,
+          stopped: meter.stopped,
+          reason: meter.stopReason,
+          spentBeforeEnd,
+          spentAfterEnd: meter.spentUsd,
           unmetered: end.callSummary.unmetered_connections,
-        }).toEqual({ connectedAtSend: true, errors: [], forceCount: 1, sendCount: 1,
-          stopped: true, reason: "unmetered_provider_connection", spentBeforeEnd: 0.05352,
-          spentAfterEnd: 0.05352, unmetered: 1,
+        }).toEqual({
+          premature,
+          connectedAtSend: true,
+          delivered: [!premature],
+          errors: [],
+          forceCount: 1,
+          sendCount: 1,
+          stopped: true,
+          reason: "unmetered_provider_connection",
+          spentBeforeEnd: 0.05352,
+          spentAfterEnd: 0.05352,
+          unmetered: 1,
         });
       } finally {
         if (child.exitCode === null) child.kill("SIGKILL");
@@ -171,51 +329,96 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
   });
 
   it("IPC delivery does not hide unrelated errors or a write failure on a live channel", async () => {
-    for (const code of ["EACCES", "EPIPE"]) {
+    for (const { code, childLeaves } of [
+      { code: "EACCES", childLeaves: false },
+      { code: "EPIPE", childLeaves: false },
+      { code: "EACCES", childLeaves: true },
+    ]) {
       const fake = {
-        connected: true, exitCode: null, signalCode: null,
+        connected: true,
+        exitCode: null,
+        signalCode: null,
         send(_msg: unknown, cb: (err: Error) => void) {
-          cb(Object.assign(new Error("unexpected IPC write"), { code }));
+          if (childLeaves) this.connected = false;
+          cb(ipcError(code));
         },
-        once() { return this; }, off() { return this; },
+        once() {
+          return this;
+        },
+        off() {
+          return this;
+        },
       };
-      await expect(sendComparisonWorkerIpc(fake, { kind: "force_close_provider_connections" },
-        { teardown: true })).rejects.toThrow("unexpected IPC write");
+      await expect(
+        sendComparisonWorkerIpc(
+          fake,
+          { kind: "force_close_provider_connections" },
+          { teardown: true },
+        ),
+        `${code} childLeaves=${childLeaves}`,
+      ).rejects.toThrow("injected IPC boundary failure");
     }
   });
 
   it("bounded IPC teardown rejects a stalled connected channel without retrying", async () => {
     let sends = 0;
     const worker = {
-      connected: true, exitCode: null, signalCode: null,
-      send() { sends++; return false; },
+      connected: true,
+      exitCode: null,
+      signalCode: null,
+      send() {
+        sends++;
+        return false;
+      },
     };
     const started = Date.now();
-    await expect(sendComparisonWorkerIpc(worker, { kind: "force_close_provider_connections" },
-      { teardown: true })).rejects.toThrow("comparison_worker_ipc_delivery_timeout");
+    await expect(
+      sendComparisonWorkerIpc(
+        worker,
+        { kind: "force_close_provider_connections" },
+        { teardown: true },
+      ),
+    ).rejects.toThrow("comparison_worker_ipc_delivery_timeout");
     expect(Date.now() - started).toBeLessThan(1_000);
     expect(sends).toBe(1);
   });
 
   it("SIGSTOP and IPC backpressure cannot hold forced shutdown forever", async () => {
     if (process.platform === "win32") return;
-    const child = spawn(process.execPath, ["-e", "process.send('ready'); setInterval(() => {}, 1000)"],
-      { env: {}, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+    const child = spawn(
+      process.execPath,
+      ["-e", "process.send('ready'); setInterval(() => {}, 1000)"],
+      { env: {}, stdio: ["ignore", "ignore", "ignore", "ipc"] },
+    );
     try {
-      await new Promise<void>((resolve) => child.once("message", () => resolve()));
+      await new Promise<void>((resolve) =>
+        child.once("message", () => resolve()),
+      );
       process.kill(child.pid!, "SIGSTOP");
       let backpressured = false;
       for (let n = 0; n < 64; n++) {
-        if (!child.send({ kind: "padding", data: "x".repeat(16 * 1024) }, () => {})) backpressured = true;
+        if (
+          !child.send(
+            { kind: "padding", data: "x".repeat(16 * 1024) },
+            () => {},
+          )
+        )
+          backpressured = true;
       }
       expect(backpressured).toBe(true);
       const started = Date.now();
-      await expect(sendComparisonWorkerIpc(child,
-        { kind: "force_close_provider_connections", reason: "offline_stop" },
-        { teardown: true })).rejects.toThrow("comparison_worker_ipc_delivery_timeout");
+      await expect(
+        sendComparisonWorkerIpc(
+          child,
+          { kind: "force_close_provider_connections", reason: "offline_stop" },
+          { teardown: true },
+        ),
+      ).rejects.toThrow("comparison_worker_ipc_delivery_timeout");
       child.kill("SIGTERM");
-      const closed = new Promise(resolve => child.once("close", resolve));
-      setTimeout(() => { if (child.exitCode === null) child.kill("SIGKILL"); }, 500).unref();
+      const closed = new Promise((resolve) => child.once("close", resolve));
+      setTimeout(() => {
+        if (child.exitCode === null) child.kill("SIGKILL");
+      }, 500).unref();
       await closed;
       expect(Date.now() - started).toBeLessThan(2_000);
     } finally {
@@ -223,146 +426,375 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
     }
   });
 
-  it("runner settles the meter before surfacing async forceHangup and forceTerminate errors", async () => {
-    for (const terminate of [false, true]) {
-      const meter = new CostMeter({ provider: "openai_realtime", modelId: "gpt-realtime-2.1",
-        capUsd: 5, maxCallDurationMs: 30_000 });
+  it("driver shuts a stalled or crashed worker down in bounded time and keeps the failure visible", async () => {
+    if (process.platform === "win32") return;
+    for (const mode of ["stalled", "crashed"] as const) {
+      let forceMessages = 0;
+      const hook = interceptChildSends((_child, msg) => {
+        if (msg.kind === "force_close_provider_connections") forceMessages += 1;
+        return undefined;
+      });
+      const offline = await startOfflineDriver();
+      try {
+        await offline.driver.prepareRuntime(OPENAI_ENTRY);
+        const worker = hook.children.at(-1)!;
+        const exited = new Promise((resolve) => worker.once("exit", resolve));
+        if (mode === "stalled") {
+          process.kill(worker.pid!, "SIGSTOP");
+          const padding = { kind: "noop", data: "x".repeat(16 * 1024) };
+          let writes = 0;
+          while (worker.send(padding, () => {}) && writes < 64) writes += 1;
+          expect(writes).toBeLessThan(64);
+        } else {
+          process.kill(worker.pid!, "SIGKILL");
+          await exited;
+        }
+        const started = Date.now();
+        const outcome = await offline.driver.forceTerminate().then(
+          () => "stopped",
+          (err: Error) => err.message,
+        );
+        await exited;
+        expect(Date.now() - started).toBeLessThan(2_500);
+        expect({ mode, outcome, forceMessages }).toEqual({
+          mode,
+          outcome:
+            mode === "stalled"
+              ? "comparison_worker_ipc_delivery_timeout"
+              : "stopped",
+          forceMessages: mode === "stalled" ? 1 : 0,
+        });
+        expect(worker.signalCode).toBe("SIGKILL");
+      } finally {
+        hook.restore();
+        await offline.driver.close();
+        await offline.closeFakes();
+      }
+    }
+  }, 60_000);
+
+  it("runner stops at once and settles the meter before surfacing forceHangup and forceTerminate errors", async () => {
+    for (const mode of [
+      "hangup_rejects",
+      "hangup_throws",
+      "terminate_rejects",
+    ] as const) {
+      const terminate = mode === "terminate_rejects";
+      const meter = new CostMeter({
+        provider: "openai_realtime",
+        modelId: "gpt-realtime-2.1",
+        capUsd: 5,
+        maxCallDurationMs: 30_000,
+      });
       let forceCount = 0;
+      let forceCountAtStop = -1;
       let runCount = 0;
       const pending = runComparisonForProvider({
-        provider: "openai_realtime", modelId: "gpt-realtime-2.1",
-        condition: buildSameConditionDescriptor({ candidateSha: "a".repeat(40),
-          audioPackSha256: "b".repeat(64), initialDbStateSha256: "c".repeat(64) }),
-        authorization: { mode: "live", executePaid: true, userConsentRecorded: true,
-          openaiKeyVerifiedFree: true, approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
-          approvedMaxCallsPerProvider: 1, providers: ["openai_realtime"],
-          openaiModelId: "gpt-realtime-2.1", openaiSecretVersion: "2", ledgerLoaded: true,
-          executionStage: "openai-trial", openaiTrialVerified: false },
-        costMeter: meter, forceHangupGraceMs: 20,
+        provider: "openai_realtime",
+        modelId: "gpt-realtime-2.1",
+        condition: buildSameConditionDescriptor({
+          candidateSha: "a".repeat(40),
+          audioPackSha256: "b".repeat(64),
+          initialDbStateSha256: "c".repeat(64),
+        }),
+        authorization: {
+          mode: "live",
+          executePaid: true,
+          userConsentRecorded: true,
+          openaiKeyVerifiedFree: true,
+          approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          approvedMaxCallsPerProvider: 1,
+          providers: ["openai_realtime"],
+          openaiModelId: "gpt-realtime-2.1",
+          openaiSecretVersion: "2",
+          ledgerLoaded: true,
+          executionStage: "openai-trial",
+          openaiTrialVerified: false,
+        },
+        costMeter: meter,
+        forceHangupGraceMs: 20,
         resetDbState: async () => ({ initialDbStateSha256: "c".repeat(64) }),
         callDriver: {
-          forceHangup: async () => {
-            forceCount++;
-            if (!terminate) throw Object.assign(new Error("injected IPC write"), { code: "EACCES" });
+          forceHangup: () => {
+            forceCount += 1;
+            if (mode === "hangup_throws") throw ipcError("EACCES");
+            return mode === "hangup_rejects"
+              ? Promise.reject(ipcError("EACCES"))
+              : Promise.resolve();
           },
           forceTerminate: async () => {
-            throw Object.assign(new Error("injected IPC termination"), { code: "EACCES" });
+            throw ipcError("EACCES");
           },
-          runCallGroup: async ({ recordProviderObservation }: {
+          runCallGroup: async ({
+            recordProviderObservation,
+          }: {
             recordProviderObservation: (o: Record<string, unknown>) => unknown;
           }) => {
-            runCount++;
-            recordProviderObservation({ kind: "provider_connection_open", connection_id: "c1" });
-            recordProviderObservation({ kind: "provider_connection_close", connection_id: "c1" });
-            if (terminate) await new Promise(resolve => setTimeout(resolve, 100));
+            runCount += 1;
+            recordProviderObservation({
+              kind: "provider_connection_open",
+              connection_id: "c1",
+            });
+            recordProviderObservation({
+              kind: "provider_connection_close",
+              connection_id: "c1",
+            });
+            // The stop must start before any later message of the same turn.
+            forceCountAtStop = forceCount;
+            if (terminate) await new Promise((r) => setTimeout(r, 100));
             return { connectedToProvider: true, observationsByScenario: {} };
           },
         },
       });
-      await expect(pending).rejects.toThrow(terminate ? "injected IPC termination" : "injected IPC write");
-      expect(forceCount).toBe(1);
-      expect(runCount).toBe(1);
-      expect(meter.activeCall).toBeNull();
-      expect(meter.stopReason).toBe("unmetered_provider_connection");
+      await expect(pending, mode).rejects.toThrow(
+        "injected IPC boundary failure",
+      );
+      expect({
+        mode,
+        forceCount,
+        forceCountAtStop,
+        runCount,
+        activeCall: meter.activeCall,
+        stopReason: meter.stopReason,
+      }).toEqual({
+        mode,
+        forceCount: 1,
+        forceCountAtStop: 1,
+        runCount: 1,
+        activeCall: null,
+        stopReason: "unmetered_provider_connection",
+      });
       expect(meter.spentUsd).toBeGreaterThan(0);
     }
   });
 
   it("S7 restores the previous admission flag even if unblock and shutdown IPC both fail", async () => {
-    const dir = makeTempDir("drts-vpc-s7-ipc-fail-");
-    const audioDir = path.join(dir, "audio");
-    generateOfflineFixtureAudioPack(audioDir);
-    const fakeApi = await startLocalFakeVoiceApiServer();
-    const fakeTts = await startLocalFakeTtsServer();
-    const fakeProvider = await startLocalFakeProviderWsServer({
-      provider: "openai_realtime", mode: "normal",
+    const hook = interceptChildSends((_child, msg, cb) => {
+      const isUnblock =
+        msg.kind === "set_provider_egress_blocked" && msg.blocked === false;
+      if (!isUnblock && msg.reason !== "runtime_shutdown") return undefined;
+      process.nextTick(cb, ipcError("EACCES"));
+      return false;
     });
-    const flags: boolean[] = [];
-    const driver = createLiveVoiceComparisonDriver({
-      repoRoot: REPO_ROOT, audioDir, apiBaseUrl: fakeApi.baseUrl,
-      dbAdapter: { ...fakeApi,
-        getAdmissionFlagState: () => ({ existed: true, enabled: false }),
-        setGlobalKillSwitch: (enabled: boolean) => {
-          flags.push(enabled);
-          fakeApi.setGlobalKillSwitch(enabled);
-        },
-      },
-      openaiSecretVersion: "2",
-      timeouts: { media_ws_connect_ms: 15_000, silence_settle_ms: 100,
-        turn_reply_ms: 200, hangup_settle_ms: 100 },
-      localFakeEndpoints: { openai_realtime: fakeProvider.wsUrl, ttsUrl: fakeTts.url },
-    });
-    // Node's ChildProcess prototype has a runtime spawn hook not declared in @types/node.
-    const childPrototype = ChildProcess.prototype as unknown as ChildProcess & {
-      spawn: (options: unknown) => ChildProcess;
-    };
-    const originalSpawn = childPrototype.spawn;
-    childPrototype.spawn = function (this: ChildProcess, options: unknown) {
-      const result = originalSpawn.call(this, options);
-      const originalSend = this.send as (msg: unknown, cb?: (err: Error | null) => void) => boolean;
-      this.send = function (this: ChildProcess, msg: unknown, cb?: (err: Error | null) => void) {
-        const rec = msg as Record<string, unknown>;
-        if ((rec.kind === "set_provider_egress_blocked" && rec.blocked === false) ||
-            (rec.kind === "force_close_provider_connections" && rec.reason === "runtime_shutdown")) {
-          process.nextTick(() => cb?.(Object.assign(new Error("injected IPC write"), { code: "EACCES" })));
-          return false;
-        }
-        return originalSend.call(this, msg, cb);
-      } as typeof this.send;
-      return result;
-    };
+    const offline = await startOfflineDriver();
     try {
-      await driver.prepareRuntime({ provider: "openai_realtime", modelId: "gpt-realtime-2.1" });
-      await expect(driver.runS7KillSwitch({ provider: "openai_realtime", modelId: "gpt-realtime-2.1" }))
-        .rejects.toThrow("s7_cleanup_failed");
-      expect(flags).toEqual([true, false]);
-      expect(fakeProvider.getStats().connectionsOpened).toBe(0);
+      await offline.driver.prepareRuntime(OPENAI_ENTRY);
+      const error = await offline.driver
+        .runS7KillSwitch(OPENAI_ENTRY)
+        .catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(AggregateError);
+      expect((error as AggregateError).errors.map(String)).toEqual([
+        "Error: s7_cleanup_failed",
+        "Error: injected IPC boundary failure",
+        "Error: injected IPC boundary failure",
+      ]);
+      expect(offline.flags).toEqual([true, false]);
+      expect(offline.connectionsOpened()).toBe(0);
     } finally {
-      childPrototype.spawn = originalSpawn;
-      await driver.close();
-      await fakeProvider.close();
-      await fakeTts.close();
-      await fakeApi.close();
+      hook.restore();
+      await offline.driver.close();
+      await offline.closeFakes();
+    }
+  }, 60_000);
+
+  it("S7 accepts a worker that is confirmed gone when the unblock is written, without waiting for its ack", async () => {
+    let unblockFailedAt = 0;
+    const hook = interceptChildSends((child, msg, cb) => {
+      if (msg.kind !== "set_provider_egress_blocked" || msg.blocked !== false) {
+        return undefined;
+      }
+      child.once("exit", () => {
+        unblockFailedAt = Date.now();
+        cb(ipcError("EPIPE"));
+      });
+      child.kill("SIGKILL");
+      return false;
+    });
+    const offline = await startOfflineDriver();
+    try {
+      await offline.driver.prepareRuntime(OPENAI_ENTRY);
+      const result = await offline.driver.runS7KillSwitch(OPENAI_ENTRY);
+      expect(unblockFailedAt).toBeGreaterThan(0);
+      expect(Date.now() - unblockFailedAt).toBeLessThan(1_500);
+      expect(result).toMatchObject({
+        admission_rejected: true,
+        connected_to_provider: false,
+      });
+      expect(offline.flags).toEqual([true, false]);
+    } finally {
+      hook.restore();
+      await offline.driver.close();
+      await offline.closeFakes();
+    }
+  }, 60_000);
+
+  it("driver keeps an unexpected reservation reply error visible behind a call error and dials nothing after it", async () => {
+    const reserve = {
+      kind: "provider_transcription_reserve",
+      request_id: "req-1",
+      connection_id: "conn-1",
+      provider: "openai_realtime",
+      model: "gpt-transcribe",
+      audio_bytes: 3200,
+    };
+    let replies = 0;
+    const hook = interceptChildSends((_child, msg, cb) => {
+      if (msg.kind !== "provider_transcription_reserve_decision") {
+        return undefined;
+      }
+      replies += 1;
+      process.nextTick(cb, ipcError("EACCES"));
+      return false;
+    });
+    const offline = await startOfflineDriver({
+      // First step of the call: the child asks for a reservation, then it fails.
+      getOrdersSnapshot: () => {
+        hook.children.at(-1)?.emit("message", reserve);
+        throw new Error("orders_snapshot_failed");
+      },
+    });
+    const runCall = () =>
+      offline.driver.runCallGroup({
+        ...OPENAI_ENTRY,
+        callGroup: CALL_GROUPS[0],
+        hangupSignal: new AbortController().signal,
+        recordUsage: () => ({ ok: true }),
+        recordProviderObservation: () => ({ ok: true }),
+      });
+    try {
+      await offline.driver.prepareRuntime(OPENAI_ENTRY);
+      const error = await runCall().catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(AggregateError);
+      expect((error as AggregateError).message).toBe(
+        "orders_snapshot_failed; cleanup:injected IPC boundary failure",
+      );
+
+      // Neither the warm-up nor a direct call may start after the failure.
+      const connectionsBefore = offline.connectionsOpened();
+      await expect(offline.driver.prepareRuntime(OPENAI_ENTRY)).rejects.toThrow(
+        "injected IPC boundary failure",
+      );
+      await expect(runCall()).rejects.toThrow("injected IPC boundary failure");
+      expect(offline.connectionsOpened()).toBe(connectionsBefore);
+      expect(replies).toBe(1);
+      await expect(offline.driver.close()).rejects.toThrow(
+        "injected IPC boundary failure",
+      );
+      expect(
+        hook.children.at(-1)?.exitCode ?? hook.children.at(-1)?.signalCode,
+      ).not.toBeNull();
+    } finally {
+      hook.restore();
+      await offline.driver.close().catch(() => {});
+      await offline.closeFakes();
     }
   }, 60_000);
 
   it("reservation reply callback errors are reported without crashing or bypassing meter settlement", async () => {
     const meter = new CostMeter({
-      provider: "openai_realtime", modelId: "gpt-realtime-2.1", capUsd: 5,
-      maxCallDurationMs: 30_000, nextCallUpperBoundUsd: 0.2,
+      provider: "openai_realtime",
+      modelId: "gpt-realtime-2.1",
+      capUsd: 5,
+      maxCallDurationMs: 30_000,
+      nextCallUpperBoundUsd: 0.2,
     });
-    const failures: Error[] = [];
+    let deliveries: PromiseSettledResult<unknown>[] = [];
     const pending: Promise<unknown>[] = [];
     const callId = "CALL_1_S1_S2";
     expect(meter.beginCall(callId).ok).toBe(true);
-    meter.recordUsageEvent(callId, { input_tokens: 90, output_tokens: 10, total_tokens: 100 });
+    meter.recordUsageEvent(callId, {
+      input_tokens: 90,
+      output_tokens: 10,
+      total_tokens: 100,
+    });
     const worker = {
-      connected: true, exitCode: null, signalCode: null,
+      connected: true,
+      exitCode: null,
+      signalCode: null,
       send(_msg: unknown, cb: (err: Error) => void) {
-        process.nextTick(() => cb(Object.assign(new Error("injected IPC boundary failure"), { code: "EACCES" })));
+        process.nextTick(() =>
+          cb(
+            Object.assign(new Error("injected IPC boundary failure"), {
+              code: "EACCES",
+            }),
+          ),
+        );
         return false;
       },
     };
     try {
-      const recordObservation = (obs: Record<string, unknown>) => meter.recordProviderObservation(callId, obs);
-      handleWorkerUsageIpcMessage(worker, {
-        kind: "provider_connection_open", connection_id: "conn-1", provider: "openai_realtime",
-      }, { activeCallId: callId, recordObservation });
-      handleWorkerUsageIpcMessage(worker, {
-        kind: "provider_transcription_reserve", request_id: "req-1", connection_id: "conn-1",
-        provider: "openai_realtime", model: "gpt-transcribe", audio_bytes: 3200,
-      }, { activeCallId: callId, recordObservation,
-        onIpcSend: (p: Promise<unknown>) => pending.push(p),
-        onIpcFailure: (err: Error) => failures.push(err),
-      });
-      await Promise.allSettled(pending);
+      const recordObservation = (obs: Record<string, unknown>) =>
+        meter.recordProviderObservation(callId, obs);
+      handleWorkerUsageIpcMessage(
+        worker,
+        {
+          kind: "provider_connection_open",
+          connection_id: "conn-1",
+          provider: "openai_realtime",
+        },
+        { activeCallId: callId, recordObservation },
+      );
+      handleWorkerUsageIpcMessage(
+        worker,
+        {
+          kind: "provider_transcription_reserve",
+          request_id: "req-1",
+          connection_id: "conn-1",
+          provider: "openai_realtime",
+          model: "gpt-transcribe",
+          audio_bytes: 3200,
+        },
+        {
+          activeCallId: callId,
+          recordObservation,
+          onIpcSend: (p: Promise<unknown>) => pending.push(p),
+        },
+      );
+      deliveries = await Promise.allSettled(pending);
     } finally {
       meter.endCall(callId, { connectedToProvider: true });
     }
-    expect(failures.map((err) => (err as NodeJS.ErrnoException).code)).toEqual(["EACCES"]);
+    expect(deliveries).toEqual([
+      {
+        status: "rejected",
+        reason: expect.objectContaining({ code: "EACCES" }),
+      },
+    ]);
     expect(meter.activeCall).toBeNull();
     expect(meter.spentUsd).toBeGreaterThan(0);
   });
+
+  it("a reservation reply error without an owner ends the process visibly for approved and refused replies", async () => {
+    const driverHref = pathToFileURL(
+      path.join(REPO_ROOT, "tools/voice-provider-comparison/live-driver.mjs"),
+    ).href;
+    const run = (approved: boolean, code: string | null) => {
+      const script = `
+        const { handleWorkerUsageIpcMessage } = await import(${JSON.stringify(driverHref)});
+        const worker = { connected: true, exitCode: null, signalCode: null,
+          send(msg, cb) {
+            console.log("reply ok=" + msg.ok);
+            process.nextTick(cb, ${code ? `Object.assign(new Error("injected"), { code: "${code}" })` : "null"});
+          } };
+        handleWorkerUsageIpcMessage(worker,
+          { kind: "provider_transcription_reserve", request_id: "r", connection_id: "c" },
+          { activeCallId: "CALL", recordObservation: () => ({ ok: ${approved}, reason: null }) });
+      `;
+      return spawnSync(
+        process.execPath,
+        ["--input-type=module", "-e", script],
+        { env: {}, encoding: "utf8", timeout: 20_000 },
+      );
+    };
+    for (const approved of [true, false]) {
+      const delivered = run(approved, null);
+      expect(delivered.status, delivered.stderr).toBe(0);
+      const failed = run(approved, "EACCES");
+      expect(failed.stdout).toContain(`reply ok=${approved}`);
+      expect(failed.status).toBe(1);
+      expect(failed.stderr).toContain("EACCES");
+    }
+  }, 60_000);
 
   it("F1+F3: runs compiled worker against local fake providers for both OpenAI and Gemini with zero paid calls and forwards real usage via preload IPC", async () => {
     const dir = makeTempDir("drts-vpc-e2e-");
@@ -1660,16 +2092,26 @@ FakeSocket.instances = [];
         const pendingSends: Promise<boolean>[] = [];
         const sendErrors: unknown[] = [];
         const trackSend = (promise: Promise<boolean>) => {
-          pendingSends.push(promise.catch(err => {
-            sendErrors.push(err);
-            return false;
-          }));
+          pendingSends.push(
+            promise.catch((err) => {
+              sendErrors.push(err);
+              return false;
+            }),
+          );
         };
         const beginRes = meter.beginCall(callId, {
           onForceHangup: (reason: string) => {
-            if (child) trackSend(sendComparisonWorkerIpc(child, {
-              kind: "force_close_provider_connections", reason,
-            }, { teardown: true }));
+            if (child)
+              trackSend(
+                sendComparisonWorkerIpc(
+                  child,
+                  {
+                    kind: "force_close_provider_connections",
+                    reason,
+                  },
+                  { teardown: true },
+                ),
+              );
           },
         });
         expect(beginRes.ok).toBe(true);
@@ -1744,34 +2186,41 @@ FakeSocket.instances = [];
             ipcBehavior === "bad_conn_reply" &&
             rec.kind === "provider_transcription_reserve"
           ) {
-            if (child) trackSend(sendComparisonWorkerIpc(child, {
-              kind: "provider_transcription_reserve_decision",
-              request_id: rec.request_id,
-              connection_id: "conn-mismatch",
-              call_id: callId,
-              ok: true,
-              reason: null,
-            }));
+            if (child)
+              trackSend(
+                sendComparisonWorkerIpc(child, {
+                  kind: "provider_transcription_reserve_decision",
+                  request_id: rec.request_id,
+                  connection_id: "conn-mismatch",
+                  call_id: callId,
+                  ok: true,
+                  reason: null,
+                }),
+              );
             return;
           }
           if (
             ipcBehavior === "missing_call_id_reply" &&
             rec.kind === "provider_transcription_reserve"
           ) {
-            if (child) trackSend(sendComparisonWorkerIpc(child, {
-              kind: "provider_transcription_reserve_decision",
-              request_id: rec.request_id,
-              connection_id: rec.connection_id,
-              call_id: null,
-              ok: true,
-              reason: null,
-            }));
+            if (child)
+              trackSend(
+                sendComparisonWorkerIpc(child, {
+                  kind: "provider_transcription_reserve_decision",
+                  request_id: rec.request_id,
+                  connection_id: rec.connection_id,
+                  call_id: null,
+                  ok: true,
+                  reason: null,
+                }),
+              );
             return;
           }
           handleWorkerUsageIpcMessage(child, rec, {
             activeCallId: callId,
             recordObservation: (obs: Record<string, unknown>) =>
               meter.recordProviderObservation(callId, obs),
+            onIpcSend: trackSend,
           });
         });
 
@@ -2324,9 +2773,15 @@ function emit(sock, payload) {
         callDriver: {
           forceHangup: async (_callId: string, reason: string) => {
             forceHangupCount += 1;
-            if (activeChild) await sendComparisonWorkerIpc(activeChild, {
-              kind: "force_close_provider_connections", reason,
-            }, { teardown: true });
+            if (activeChild)
+              await sendComparisonWorkerIpc(
+                activeChild,
+                {
+                  kind: "force_close_provider_connections",
+                  reason,
+                },
+                { teardown: true },
+              );
           },
           runCallGroup: async ({
             provider,

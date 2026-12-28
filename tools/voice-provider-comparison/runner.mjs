@@ -517,20 +517,29 @@ export async function runComparisonForProvider({
       const forceOperations = [];
       let forceError = null;
       const trackForceOperation = (operation) => {
-        // The meter callback and grace timer cannot await a driver. Keep its
-        // rejection until after endCall; never treat an IPC write error as a
-        // successful cost stop or an unhandled process exception.
-        const settled = Promise.resolve().then(operation).catch((err) => {
-          forceError ??= err;
-        });
-        forceOperations.push(settled);
+        // The meter callback and grace timer cannot await a driver. Start the
+        // stop at once, and keep a rejection until after endCall: an IPC write
+        // error is neither a successful cost stop nor an unhandled exception.
+        let started;
+        try {
+          started = Promise.resolve(operation());
+        } catch (err) {
+          started = Promise.reject(err);
+        }
+        forceOperations.push(
+          started.catch((err) => {
+            forceError ??= err;
+          }),
+        );
       };
 
       const onForceHangup = (reason) => {
         forcedHangupReason = reason;
         abortController.abort(new Error(reason));
         if (typeof callDriver.forceHangup === "function") {
-          trackForceOperation(() => callDriver.forceHangup(group.call_id, reason));
+          trackForceOperation(() =>
+            callDriver.forceHangup(group.call_id, reason),
+          );
         }
         // EVERY hangup reason (including max_responses_per_call_reached) must
         // carry a bounded force-termination deadline so a stuck driver can
@@ -693,8 +702,8 @@ export async function runComparisonForProvider({
         interruptionReason: driverError || forcedHangupReason,
       });
       if (forceOperations.length > 0) {
-        // A custom driver may itself stall. Do not let the diagnostic path
-        // defeat the bounded forced-stop deadline or skip meter settlement.
+        // The meter is already settled. The live driver needs up to about 1 s
+        // to stop a stalled worker; a driver that itself stalls stays bounded.
         let settlementTimer;
         try {
           await Promise.race([
@@ -702,7 +711,7 @@ export async function runComparisonForProvider({
             new Promise((_, reject) => {
               settlementTimer = setTimeout(
                 () => reject(new Error("force_shutdown_settlement_timeout")),
-                1_000,
+                3_000,
               );
             }),
           ]);
