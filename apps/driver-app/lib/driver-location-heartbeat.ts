@@ -149,7 +149,12 @@ type PersistedLocationSampleBoundary = {
 };
 
 type PreHydrationBoundaryEvent =
-  | { type: "transition"; driverId: string | null; atMs: number }
+  | {
+      type: "transition";
+      driverId: string | null;
+      atMs: number;
+      registeredAtMs: number | null;
+    }
   | { type: "sample"; driverId: string; sample: SampleKey };
 
 type LocationSampleBoundaryStorage = {
@@ -308,6 +313,7 @@ function beginDriverSwitch(atMs: number, previousMax: number | null) {
 function applySessionDriverTransitionInMemory(
   rawNextDriverId: string | null,
   atMs: number,
+  registeredAtMs: number | null,
 ): boolean {
   const nextDriverId = rawNextDriverId?.trim() || null;
   if (nextDriverId === null) {
@@ -319,6 +325,9 @@ function applySessionDriverTransitionInMemory(
       lastObservedSampleTimestampMs = null;
       return true;
     }
+    // An explicit signed-out session differs from the initial, unhydrated
+    // state. A missing boundary gives no owner for pre-activation OS fixes.
+    if (priorDriverIdBeforeLogout === null) requireFreshSampleOnSignIn = true;
     return false;
   }
 
@@ -350,10 +359,12 @@ function applySessionDriverTransitionInMemory(
   }
 
   if (lastObservedDriverId === null) {
-    if (requireFreshSampleOnSignIn) {
-      driverSwitchMinSampleTimestampMs = atMs;
-      requireFreshSampleOnSignIn = false;
-    }
+    // A restored session may have valid fixes from before this process.
+    // Use its original local registration if available, never a token refresh.
+    driverSwitchMinSampleTimestampMs = requireFreshSampleOnSignIn
+      ? atMs
+      : registeredAtMs;
+    requireFreshSampleOnSignIn = false;
     lastObservedDriverId = nextDriverId;
     return true;
   }
@@ -477,6 +488,7 @@ function ensureLocationSampleBoundaryLoaded(): Promise<void> {
         const changed = applySessionDriverTransitionInMemory(
           event.driverId,
           event.atMs,
+          event.registeredAtMs,
         );
         if (correctFutureDriverSwitch(event.atMs) || changed) {
           changedAfterLoad = true;
@@ -508,16 +520,25 @@ async function flushLocationSampleBoundaryPersistence(): Promise<void> {
 function noteSessionDriverTransition(rawNextDriverId: string | null) {
   const nextDriverId = rawNextDriverId?.trim() || null;
   const atMs = Date.now();
+  const registeredAtMs =
+    nextDriverId && "getDriverRegistrationTimeMs" in driverApiClient
+      ? driverApiClient.getDriverRegistrationTimeMs(nextDriverId)
+      : null;
   if (!boundaryHydrated) {
     preHydrationBoundaryEvents.push({
       type: "transition",
       driverId: nextDriverId,
       atMs,
+      registeredAtMs,
     });
     void ensureLocationSampleBoundaryLoaded();
     return;
   }
-  const changed = applySessionDriverTransitionInMemory(nextDriverId, atMs);
+  const changed = applySessionDriverTransitionInMemory(
+    nextDriverId,
+    atMs,
+    registeredAtMs,
+  );
   if (correctFutureDriverSwitch(atMs) || changed) {
     persistLocationSampleBoundaryNow();
   }

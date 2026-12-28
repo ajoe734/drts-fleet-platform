@@ -103,6 +103,12 @@ export const driverStorage = {
 
 const publicClient = createPublicClient(API_URL, driverClientOptions);
 
+// Device time belongs to this registration. The server's issuedAt changes
+// on token refresh and cannot date a handoff in the phone's location clock.
+type StoredDriverSession = DriverDeviceProvisioningSession & {
+  localRegisteredAtMs?: number;
+};
+
 type DriverSessionScope = {
   epoch: number;
   mutationId: number;
@@ -121,12 +127,12 @@ let driverClientProxy: ApiClient | null = null;
 let hydrated = false;
 let hydrationPromise: Promise<void> | null = null;
 let activeRefresh: ActiveRefreshEntry | null = null;
-let provisionedSession: DriverDeviceProvisioningSession | null = null;
+let provisionedSession: StoredDriverSession | null = null;
 let rotationNeedsSave = false;
 let driverIdentityIssue: string | null = null;
 let driverSessionEpoch = 0;
 let activeSessionMutationId = 0;
-let pendingCommitSession: DriverDeviceProvisioningSession | null = null;
+let pendingCommitSession: StoredDriverSession | null = null;
 let sessionStorageWritesInFlight = 0;
 const apiErrorSessionScopes = new WeakMap<object, DriverSessionScope>();
 const errorsThatClearedSession = new WeakSet<object>();
@@ -246,6 +252,12 @@ export function getDriverSessionEpoch(): number {
   return driverSessionEpoch;
 }
 
+export function getDriverRegistrationTimeMs(driverId: string): number | null {
+  if (provisionedSession?.driverId !== driverId) return null;
+  const ms = provisionedSession.localRegisteredAtMs;
+  return typeof ms === "number" && Number.isSafeInteger(ms) && ms > 0 ? ms : null;
+}
+
 const driverSessionEpochListeners = new Set<() => void>();
 
 /** Notifies on sign-in, sign-out and driver change, but not on token refresh. */
@@ -300,7 +312,7 @@ function createLocalId(prefix: string): string {
 }
 
 function applySession(
-  session: DriverDeviceProvisioningSession | null,
+  session: StoredDriverSession | null,
   options?: { resetEpoch?: boolean },
 ) {
   const previousEpoch = driverSessionEpoch;
@@ -997,8 +1009,14 @@ async function clearPendingDriverTaskCompletion(
 }
 
 async function persistRegisteredSession(
-  session: DriverDeviceProvisioningSession,
+  registration: DriverDeviceProvisioningSession,
 ): Promise<boolean> {
+  // Save this even if the separate location boundary cannot be written,
+  // or tracking starts for the first time in a later process.
+  const session: StoredDriverSession = {
+    ...registration,
+    localRegisteredAtMs: Date.now(),
+  };
   const serialized = JSON.stringify(session);
   const myMutationId = ++activeSessionMutationId;
   pendingCommitSession = session;
@@ -1108,11 +1126,11 @@ export async function initializeDriverIdentity(): Promise<void> {
       return;
     }
 
-    let storedSession: DriverDeviceProvisioningSession;
+    let storedSession: StoredDriverSession;
     try {
       storedSession = JSON.parse(
         storedSessionJson,
-      ) as DriverDeviceProvisioningSession;
+      ) as StoredDriverSession;
     } catch {
       if (
         driverSessionEpoch !== startEpoch ||
@@ -1182,14 +1200,14 @@ async function refreshDriverSessionForScope(
 
   entry.promise = (async () => {
     try {
-      const refreshedSession = await publicClient.refreshDriverDeviceSession({
+      const replacement = await publicClient.refreshDriverDeviceSession({
         refreshToken: sessionToRefresh.refreshToken,
         deviceId: sessionToRefresh.deviceId,
       });
 
       if (
         !matchesSessionScope(expectedScope) ||
-        !belongsToBinding(refreshedSession, expectedScope)
+        !belongsToBinding(replacement, expectedScope)
       ) {
         const staleError = createStaleSessionError();
         tagErrorWithSessionScope(staleError, expectedScope);
@@ -1198,6 +1216,10 @@ async function refreshDriverSessionForScope(
 
       // The server has consumed the old token. Keep its replacement even if
       // SecureStore is locked, and await the write before releasing waiters.
+      const refreshedSession: StoredDriverSession = {
+        ...replacement,
+        localRegisteredAtMs: sessionToRefresh.localRegisteredAtMs,
+      };
       applySession(refreshedSession);
       await saveRotatedSession(refreshedSession, expectedScope);
       if (!matchesSessionScope(expectedScope)) {
