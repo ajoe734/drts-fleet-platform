@@ -34,9 +34,14 @@ from common import (
 )
 from github_command_parser import GitHubCommand, parse_command
 from github_job_reconciliation import (
+    _CHECK_RUN_API_URL_RE,
+    _JOB_API_URL_RE,
+    _RUN_API_URL_RE,
     _is_positive_int,
     _merge_repo_identity,
+    _non_empty_str,
     _parse_iso_utc,
+    _parse_positive_int_str,
     _validate_attempt_jobs_payload,
     _validate_run_identity,
     _validate_run_timestamps,
@@ -3260,10 +3265,27 @@ def _unverified_merged_workflows(
     return invalid
 
 
+def _merged_job_identity_matches(repo: str, run_id: int, job: dict[str, Any]) -> bool:
+    # Attempt lists can omit steps and optional API links. Apply the same
+    # URL rules as _validate_job_payload to every link that is present.
+    for field, pattern, group, expected in (
+        ("url", _JOB_API_URL_RE, "job_id", job["id"]),
+        ("check_run_url", _CHECK_RUN_API_URL_RE, "job_id", job["id"]),
+        ("run_url", _RUN_API_URL_RE, "run_id", run_id),
+    ):
+        url = job.get(field)
+        if url is None:
+            continue
+        match = pattern.fullmatch(url.strip()) if isinstance(url, str) else None
+        if not match or match["repo"] != repo or _parse_positive_int_str(match[group]) != expected:
+            return False
+    return job.get("node_id") is None or _non_empty_str(job["node_id"]) is not None
+
+
 def _merged_run_pr_checks(
     repo: str, observation: dict[str, Any], run: dict[str, Any], gate: str | None,
     checks: dict[str, dict[str, Any]],
-) -> tuple[dict[str, int], _ReadyEvent | None]:
+) -> tuple[dict[str, dict[str, Any]], _ReadyEvent | None]:
     """Bind each rollup job to this attempt. A PR link alone does not identify its jobs."""
     rid, attempt = run["id"], run.get("run_attempt")
     created, started, finished, error = _validate_run_timestamps(run)
@@ -3283,7 +3305,7 @@ def _merged_run_pr_checks(
         if error or not jobs:
             return {}, None
         seen: set[str] = set()
-        verified: dict[str, int] = {}
+        verified: dict[str, dict[str, Any]] = {}
         for job in jobs:
             name = job.get("name")
             if not isinstance(name, str) or name in seen or name in ALL_DRAFT_CHECK_NAMES:
@@ -3308,18 +3330,19 @@ def _merged_run_pr_checks(
                 or job.get("workflow_name") != run["name"] or check.get("workflowName") != run["name"]
                 or check.get("__typename") != "CheckRun"
                 or job.get("html_url") != url or check.get("detailsUrl") != url
+                or not _merged_job_identity_matches(repo, rid, job)
                 or job.get("status") != "completed" or job.get("conclusion") != "success"
                 or _parse_iso_utc(check.get("startedAt")) != job_start
                 or _parse_iso_utc(check.get("completedAt")) != job_end
             ):
                 continue
-            verified[name] = job["id"]
+            verified[name] = job
         if not gate:
             return verified, None
         if gate not in verified:
             return {}, None
         # gh captures stdout privately. Never print, persist or forward log contents.
-        log = run_gh(["api", f"repos/{repo}/actions/jobs/{verified[gate]}/logs", "--allow-escape-sequences"])
+        log = run_gh(["api", f"repos/{repo}/actions/jobs/{verified[gate]['id']}/logs", "--allow-escape-sequences"])
     except GitHubBusOffline:
         raise GitHubBusOffline("GitHub Actions attempt evidence unavailable") from None
     except GitHubBusError:
@@ -3400,6 +3423,7 @@ def _missing_mandatory_dev_checks(
     ready_events: set[_ReadyEvent] = set()
     satisfied: set[str] = set()
     job_ids: set[int] = set()
+    job_nodes: set[str] = set()
     for wf, path, gate, required in DEV_CI_WORKFLOWS:
         run = selected.get(wf)
         if not run:
@@ -3421,9 +3445,13 @@ def _missing_mandatory_dev_checks(
             ready_events.add(event)
         if recover_links and gate not in verified and unverified_pr_runs is not None:
             unverified_pr_runs.update({name: run["id"] for name in required if name in checks})
-        if job_ids.intersection(verified.values()):
-            return list(MANDATORY_DEV_CHECK_WORKFLOWS)
-        job_ids.update(verified.values())
+        for job in verified.values():
+            node = _non_empty_str(job.get("node_id"))
+            if job["id"] in job_ids or node in job_nodes:
+                return list(MANDATORY_DEV_CHECK_WORKFLOWS)
+            job_ids.add(job["id"])
+            if node:
+                job_nodes.add(node)
         satisfied.update(verified)
     # A sibling retry keeps the original event but has its own run ID and attempt.
     if len(ready_events) > 1:
