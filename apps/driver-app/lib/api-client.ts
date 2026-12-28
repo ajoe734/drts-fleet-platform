@@ -126,6 +126,7 @@ let driverIdentityIssue: string | null = null;
 let driverSessionEpoch = 0;
 let activeSessionMutationId = 0;
 let pendingCommitSession: DriverDeviceProvisioningSession | null = null;
+let sessionStorageWritesInFlight = 0;
 const apiErrorSessionScopes = new WeakMap<object, DriverSessionScope>();
 const errorsThatClearedSession = new WeakSet<object>();
 
@@ -217,43 +218,26 @@ function createStaleSessionError(
   return new Error(message);
 }
 
-async function reconcileStaleSessionStorageWrite(
-  staleSerialized: string,
+async function reconcileStaleSessionStorage(
+  staleValue: string | null,
 ): Promise<void> {
   try {
-    const currentStored = await driverStorage.getItemAsync(DRIVER_SESSION_KEY);
-    if (currentStored !== staleSerialized) {
-      return;
-    }
-    const authoritative = pendingCommitSession ?? provisionedSession;
-    if (authoritative) {
-      await driverStorage.setItemAsync(
-        DRIVER_SESSION_KEY,
-        JSON.stringify(authoritative),
-      );
-    } else {
-      await driverStorage.deleteItemAsync(DRIVER_SESSION_KEY);
-    }
-  } catch {
-    // Best-effort storage repair after a late stale write.
-  }
-}
-
-async function reconcileStaleSessionStorageDelete(): Promise<void> {
-  try {
-    const authoritative = pendingCommitSession ?? provisionedSession;
-    if (!authoritative) {
-      return;
-    }
-    const currentStored = await driverStorage.getItemAsync(DRIVER_SESSION_KEY);
-    if (currentStored === null) {
-      await driverStorage.setItemAsync(
-        DRIVER_SESSION_KEY,
-        JSON.stringify(authoritative),
-      );
+    // Repair only our own late result. A sign-in, logout or token rotation can
+    // also finish while the native store is processing the repair itself.
+    while ((await driverStorage.getItemAsync(DRIVER_SESSION_KEY)) === staleValue) {
+      const session = pendingCommitSession ?? provisionedSession;
+      const desired = session ? JSON.stringify(session) : null;
+      if (desired === staleValue) return;
+      if (desired === null) {
+        await driverStorage.deleteItemAsync(DRIVER_SESSION_KEY);
+      } else {
+        await driverStorage.setItemAsync(DRIVER_SESSION_KEY, desired);
+      }
+      if (session === (pendingCommitSession ?? provisionedSession)) return;
+      staleValue = desired;
     }
   } catch {
-    // Best-effort storage repair after a late stale delete.
+    // A native storage failure must not apply a stale session in memory.
   }
 }
 
@@ -914,20 +898,26 @@ async function clearStoredSession(
 
   activeSessionMutationId += 1;
   const myMutationId = activeSessionMutationId;
+  pendingCommitSession = null;
   if (options.issueMessage !== undefined) {
     setDriverIdentityIssue(options.issueMessage);
   }
-  applySession(null, { resetEpoch: true });
-  const clearedEpoch = driverSessionEpoch;
-  await driverStorage.deleteItemAsync(DRIVER_SESSION_KEY);
-  if (
-    activeSessionMutationId !== myMutationId ||
-    driverSessionEpoch !== clearedEpoch
-  ) {
-    await reconcileStaleSessionStorageDelete();
-    return false;
+  sessionStorageWritesInFlight += 1;
+  try {
+    applySession(null, { resetEpoch: true });
+    const clearedEpoch = driverSessionEpoch;
+    await driverStorage.deleteItemAsync(DRIVER_SESSION_KEY);
+    if (
+      activeSessionMutationId !== myMutationId ||
+      driverSessionEpoch !== clearedEpoch
+    ) {
+      await reconcileStaleSessionStorage(null);
+      return false;
+    }
+  } finally {
+    sessionStorageWritesInFlight -= 1;
   }
-  await clearProtectedCachedData(options, clearedEpoch);
+  await clearProtectedCachedData(options, driverSessionEpoch);
   return true;
 }
 
@@ -1030,12 +1020,13 @@ async function persistSession(
     pendingCommitSession = session;
   }
 
+  sessionStorageWritesInFlight += 1;
   try {
     await driverStorage.setItemAsync(DRIVER_SESSION_KEY, serialized);
 
     if (expectedScope) {
       if (!matchesSessionScope(expectedScope)) {
-        await reconcileStaleSessionStorageWrite(serialized);
+        await reconcileStaleSessionStorage(serialized);
         return false;
       }
       applySession(session, { resetEpoch: false });
@@ -1043,13 +1034,14 @@ async function persistSession(
     }
 
     if (myMutationId !== null && activeSessionMutationId !== myMutationId) {
-      await reconcileStaleSessionStorageWrite(serialized);
+      await reconcileStaleSessionStorage(serialized);
       return false;
     }
 
     applySession(session, { resetEpoch: options?.resetEpoch });
     return true;
   } finally {
+    sessionStorageWritesInFlight -= 1;
     if (myMutationId !== null && pendingCommitSession === session) {
       pendingCommitSession = null;
     }
@@ -1065,12 +1057,19 @@ export function isDriverIdentityHydrated(): boolean {
 }
 
 export async function initializeDriverIdentity(): Promise<void> {
+  // An older native write can briefly expose another driver's session before
+  // its completion handler restores the current value. Keep the live identity
+  // throughout that window, including the signed-out state during deletion.
+  if (sessionStorageWritesInFlight > 0) {
+    return;
+  }
   if (hydrationPromise) {
     return hydrationPromise;
   }
 
   const startEpoch = driverSessionEpoch;
   const startMutationId = activeSessionMutationId;
+  const startSession = provisionedSession;
 
   const promise = (async () => {
     if (DEV_DRIVER_ID) {
@@ -1084,7 +1083,9 @@ export async function initializeDriverIdentity(): Promise<void> {
       await driverStorage.getItemAsync(DRIVER_SESSION_KEY);
     if (
       driverSessionEpoch !== startEpoch ||
-      activeSessionMutationId !== startMutationId
+      activeSessionMutationId !== startMutationId ||
+      provisionedSession !== startSession ||
+      sessionStorageWritesInFlight > 0
     ) {
       hydrated = true;
       return;

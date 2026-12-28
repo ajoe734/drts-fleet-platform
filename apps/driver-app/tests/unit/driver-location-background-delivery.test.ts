@@ -1679,7 +1679,49 @@ describe("session switch and refresh isolation across drivers", () => {
     );
   });
 
-  it("keeps B in memory and repairs SecureStore when driver switches while A's refreshed session write is paused", async () => {
+  it("keeps a delayed sign-out delete from restoring A or clearing B during foreground hydration", async () => {
+    const ctrl = createMultiDriverController();
+    server.answerAsync = async (url, authorization, body) =>
+      ctrl.handleCommon(url.slice(API.length), authorization, body) ??
+      jsonErr(404, "NOT_FOUND");
+    const { driver, heartbeat } = await setupMultiDriver();
+    const entered = createDeferred<void>();
+    const allowDelete = createDeferred<void>();
+    const remove = driver.driverStorage.deleteItemAsync;
+    const deletion = vi
+      .spyOn(driver.driverStorage, "deleteItemAsync")
+      .mockImplementationOnce(async (key) => {
+        entered.resolve();
+        await allowDelete.promise;
+        await remove(key);
+        await driver.initializeDriverIdentity();
+      });
+    const logout = driver.clearDriverProvisioning();
+    try {
+      await entered.promise;
+      expect(driver.isDriverIdentityProvisioned()).toBe(false);
+      expect(await driver.activateDriverDevice("activate-b")).toBe("activated");
+      await heartbeat.syncDriverLocationHeartbeat({
+        taskId: "task-b",
+        driverId: "drv-b",
+        vehicleId: "VEH-b",
+        status: "on_trip",
+      });
+    } finally {
+      allowDelete.resolve();
+      await logout;
+      deletion.mockRestore();
+    }
+    expect(driver.getDriverId()).toBe("drv-b");
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-b");
+    const stored = JSON.parse(phone.secureStore.get("drts.driver.session")!);
+    expect(stored).toMatchObject({
+      driverId: "drv-b",
+      accessToken: "access-b-1",
+    });
+  });
+
+  async function checkLateRefreshWrite(overlap: string) {
     const ctrl = createMultiDriverController();
     const writePaused = createDeferred<void>();
     const releaseWrite = createDeferred<void>();
@@ -1695,6 +1737,10 @@ describe("session switch and refresh isolation across drivers", () => {
         writePaused.resolve();
         await releaseWrite.promise;
         commit();
+        if (overlap === "foreground") {
+          // A screen mounts before the native write promise resolves.
+          await driver.initializeDriverIdentity();
+        }
         return;
       }
       commit();
@@ -1729,8 +1775,26 @@ describe("session switch and refresh isolation across drivers", () => {
     });
 
     // Release A's stale storage write after B has committed.
+    if (overlap === "logout during repair") {
+      phone.onSetItem = async (key, value, commit) => {
+        if (key === "drts.driver.session" && value.includes("access-b-1")) {
+          await driver.clearDriverProvisioning();
+        }
+        commit();
+      };
+    }
     releaseWrite.resolve();
     await settle();
+
+    if (overlap === "logout during repair") {
+      expect(driver.isDriverIdentityProvisioned()).toBe(false);
+      expect(phone.secureStore.has("drts.driver.session")).toBe(false);
+      vi.resetModules();
+      const restartedDriver = await import("@/lib/api-client");
+      await restartedDriver.initializeDriverIdentity();
+      expect(restartedDriver.isDriverIdentityProvisioned()).toBe(false);
+      return;
+    }
 
     expect(driver.isDriverIdentityProvisioned()).toBe(true);
     expect(driver.getDriverId()).toBe("drv-b");
@@ -1756,7 +1820,12 @@ describe("session switch and refresh isolation across drivers", () => {
     expect(ctrl.stored.map((s) => `${s.owner}:${placeOf(s.item)}`)).toEqual([
       "drv-b:place 2",
     ]);
-  });
+  }
+
+  it.each(["none", "foreground", "logout during repair"])(
+    "keeps B's session or logout intact when A's refresh write finishes late (overlap: %s)",
+    checkLateRefreshWrite,
+  );
 
   it("does not share A's in-flight refresh with B and prevents A's finally from clearing B's refresh", async () => {
     const ctrl = createMultiDriverController();
