@@ -1104,6 +1104,9 @@ async function runApplyHeartbeatTracking(
  */
 export async function syncDriverLocationHeartbeat(
   task: HeartbeatAssignment | null,
+  options?: {
+    requestPermissions?: boolean;
+  },
 ): Promise<HeartbeatSyncResult> {
   const nextTaskStatus = task?.status?.trim() || (task ? "on_trip" : null);
   if (!task || !shouldTrackTask(nextTaskStatus)) {
@@ -1120,7 +1123,7 @@ export async function syncDriverLocationHeartbeat(
     vehicleId: task.vehicleId ?? null,
     taskStatus: nextTaskStatus,
     requireBackground: false,
-    mayRequestPermissions: true,
+    mayRequestPermissions: options?.requestPermissions ?? true,
   });
 }
 

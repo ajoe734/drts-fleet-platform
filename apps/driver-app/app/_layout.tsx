@@ -226,6 +226,7 @@ function DriverHeartbeatBootstrap({ children }: { children: ReactNode }) {
       try {
         const outcome = await syncDriverIdentityBootstrap({
           trigger,
+          requestPermissions: false,
           allowUnprovisionedRoute: () =>
             allowUnprovisionedDriverRoute(segmentsRef.current),
           cancelled: () =>

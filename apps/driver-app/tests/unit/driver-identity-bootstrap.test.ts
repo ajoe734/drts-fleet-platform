@@ -193,12 +193,15 @@ describe("syncDriverIdentityBootstrap", () => {
 
     expect(result).toBe("synced");
     expect(listDriverTasks).toHaveBeenCalledTimes(1);
-    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith({
-      taskId: "task-001",
-      driverId: "driver-001",
-      vehicleId: null,
-      status: "on_trip",
-    });
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(
+      {
+        taskId: "task-001",
+        driverId: "driver-001",
+        vehicleId: null,
+        status: "on_trip",
+      },
+      { requestPermissions: false },
+    );
     expect(resetDriverAppToOnboarding).not.toHaveBeenCalled();
   });
 
@@ -287,12 +290,15 @@ it("forwards the active task's actual vehicle instead of a queued task's vehicle
     syncDriverLocationHeartbeat,
   });
 
-  expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith({
-    taskId: "active-context-task",
-    driverId: "driver-context",
-    vehicleId: "active-context-vehicle",
-    status: "accepted",
-  });
+  expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(
+    {
+      taskId: "active-context-task",
+      driverId: "driver-context",
+      vehicleId: "active-context-vehicle",
+      status: "accepted",
+    },
+    { requestPermissions: false },
+  );
 });
 
 it("restores the cold session before reading and forwarding the active vehicle", async () => {
@@ -328,12 +334,15 @@ it("restores the cold session before reading and forwarding the active vehicle",
   expect(result).toBe("synced");
   expect(order).toEqual(["identity", "tasks", "heartbeat"]);
   expect(resetDriverAppToOnboarding).not.toHaveBeenCalled();
-  expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith({
-    taskId: "restored-context-task",
-    driverId: "driver-context",
-    vehicleId: "restored-context-vehicle",
-    status: "on_trip",
-  });
+  expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(
+    {
+      taskId: "restored-context-task",
+      driverId: "driver-context",
+      vehicleId: "restored-context-vehicle",
+      status: "on_trip",
+    },
+    { requestPermissions: false },
+  );
 });
 
 describe("syncDriverIdentityBootstrap shift availability tracking", () => {
@@ -636,12 +645,15 @@ describe("syncDriverIdentityBootstrap shift availability tracking", () => {
 
     expect(result).toBe("synced");
     expect(listDriverShifts).not.toHaveBeenCalled();
-    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith({
-      taskId: "task-99",
-      driverId: "driver-1",
-      vehicleId: null,
-      status: "on_trip",
-    });
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(
+      {
+        taskId: "task-99",
+        driverId: "driver-1",
+        vehicleId: null,
+        status: "on_trip",
+      },
+      { requestPermissions: false },
+    );
   });
 
   it("F2a: does not apply available tracking when a task starts while listDriverShifts is pending", async () => {
@@ -776,7 +788,9 @@ describe("syncDriverIdentityBootstrap shift availability tracking", () => {
       expect(evaluateTrackingRecovery).toHaveBeenCalledWith({
         activeAssignment: { taskId: "T1", driverId: "driver-1" },
       });
-      expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t1);
+      expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t1, {
+        requestPermissions: false,
+      });
     }
   });
 
@@ -816,7 +830,9 @@ describe("syncDriverIdentityBootstrap shift availability tracking", () => {
     expect(evaluateTrackingRecovery).toHaveBeenCalledWith({
       activeAssignment: { taskId: "T1", driverId: "driver-1" },
     });
-    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t1);
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t1, {
+      requestPermissions: false,
+    });
   });
 
   it("H1: falls back to first active task when previously tracked task is no longer active", async () => {
@@ -854,7 +870,9 @@ describe("syncDriverIdentityBootstrap shift availability tracking", () => {
     expect(evaluateTrackingRecovery).toHaveBeenCalledWith({
       activeAssignment: { taskId: "T2", driverId: "driver-1" },
     });
-    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t2);
+    expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(t2, {
+      requestPermissions: false,
+    });
   });
 
   it("exits without routing or querying tasks when cancelled during unprovisioned heartbeat stop", async () => {
@@ -883,5 +901,46 @@ describe("syncDriverIdentityBootstrap shift availability tracking", () => {
     expect(syncDriverLocationHeartbeat).toHaveBeenCalledWith(null);
     expect(resetDriverAppToOnboarding).not.toHaveBeenCalled();
     expect(listDriverTasks).not.toHaveBeenCalled();
+  });
+
+  it("F3: propagates requestPermissions=false by default for startup/foreground/periodic and forwards explicit true", async () => {
+    const task = {
+      taskId: "task-f3-bootstrap",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    };
+    const syncDriverLocationHeartbeat = vi.fn().mockResolvedValue(undefined);
+
+    for (const trigger of ["startup", "foreground", "periodic"] as const) {
+      await syncDriverIdentityBootstrap({
+        trigger,
+        getDriverIdentityIssue: () => null,
+        initializeDriverIdentity: async () => {},
+        isDriverIdentityProvisioned: () => true,
+        listDriverTasks: async () => [task],
+        resetDriverAppToOnboarding: vi.fn(),
+        router: createRouter(),
+        syncDriverLocationHeartbeat,
+      });
+    }
+    await syncDriverIdentityBootstrap({
+      trigger: "startup",
+      requestPermissions: true,
+      getDriverIdentityIssue: () => null,
+      initializeDriverIdentity: async () => {},
+      isDriverIdentityProvisioned: () => true,
+      listDriverTasks: async () => [task],
+      resetDriverAppToOnboarding: vi.fn(),
+      router: createRouter(),
+      syncDriverLocationHeartbeat,
+    });
+
+    expect(syncDriverLocationHeartbeat.mock.calls).toEqual([
+      [task, { requestPermissions: false }],
+      [task, { requestPermissions: false }],
+      [task, { requestPermissions: false }],
+      [task, { requestPermissions: true }],
+    ]);
   });
 });

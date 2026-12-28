@@ -29,10 +29,17 @@ type DriverIdentityBootstrapDeps = {
   listDriverShifts?: () => Promise<readonly DriverShiftStatusLike[]>;
   availabilityTrackingDeps?: DriverAvailabilityTrackingDeps;
   onWarning?: (error: unknown) => void;
+  /**
+   * Controls whether tracking reconciliation may display an OS permission prompt.
+   * Defaults to read-only (`false`) for automatic startup/foreground/periodic
+   * triggers inside `reconcileDriverTracking`.
+   */
+  requestPermissions?: boolean;
   resetDriverAppToOnboarding: (router: DriverOnboardingRouter) => void;
   router: DriverOnboardingRouter;
   syncDriverLocationHeartbeat: (
     assignment: DriverHeartbeatAssignment,
+    options?: { requestPermissions?: boolean },
   ) => Promise<unknown>;
   /**
    * Restart-recovery hook (MOB-APP-004). Runs after the active task is resolved
@@ -95,6 +102,7 @@ export async function syncDriverIdentityBootstrap(
 
     const result = await reconcileDriverTracking({
       trigger: deps.trigger ?? "startup",
+      requestPermissions: deps.requestPermissions,
       isProvisioned: deps.isDriverIdentityProvisioned,
       cancelled: deps.cancelled,
       listTasks: deps.listDriverTasks,
@@ -110,7 +118,8 @@ export async function syncDriverIdentityBootstrap(
       },
       deps: {
         ...deps.availabilityTrackingDeps,
-        syncTaskHeartbeat: (task) => deps.syncDriverLocationHeartbeat(task),
+        syncTaskHeartbeat: (task, options) =>
+          deps.syncDriverLocationHeartbeat(task, options),
         stopHeartbeat:
           deps.availabilityTrackingDeps?.stopHeartbeat ??
           (deps.listDriverShifts

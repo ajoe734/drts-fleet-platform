@@ -277,6 +277,10 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     const requestBackgroundPermissionsAsync = vi.fn(async () => ({
       granted: state.backgroundGranted,
     }));
+    const startLocationUpdatesAsync = vi.fn(async () => {
+      state.osUpdatesRunning = true;
+    });
+    const watchPositionAsync = vi.fn(async () => ({ remove: vi.fn() }));
     const enqueueDriverLocationEvent = vi.fn(
       async (event: Record<string, unknown>) => {
         state.enqueued.push(event);
@@ -320,15 +324,13 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
       }),
       requestBackgroundPermissionsAsync,
       hasStartedLocationUpdatesAsync: async () => state.osUpdatesRunning,
-      startLocationUpdatesAsync: vi.fn(async () => {
-        state.osUpdatesRunning = true;
-      }),
+      startLocationUpdatesAsync,
       stopLocationUpdatesAsync: vi.fn(async () => {
         state.osUpdatesRunning = false;
       }),
       getLastKnownPositionAsync: async () => null,
       getCurrentPositionAsync: async () => null,
-      watchPositionAsync: vi.fn(async () => ({ remove: vi.fn() })),
+      watchPositionAsync,
     }));
 
     vi.doMock("expo-task-manager", () => ({
@@ -433,6 +435,8 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
       resetDriverAppToOnboarding,
       requestForegroundPermissionsAsync,
       requestBackgroundPermissionsAsync,
+      startLocationUpdatesAsync,
+      watchPositionAsync,
       enqueueDriverLocationEvent,
       onPushSync,
       onPushIdentitySynced,
@@ -805,6 +809,156 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     expect(deniedApp.requestBackgroundPermissionsAsync).not.toHaveBeenCalled();
     await advanceTimerMs(120_000);
     expect(deniedApp.listDriverTasks).toHaveBeenCalledTimes(1);
+  });
+
+  it("F3: keeps automatic retries and foreground callbacks read-only when background permission is denied", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
+
+    let taskCallCount = 0;
+    const app = await mountRealBootstrapApp({
+      foregroundGranted: true,
+      backgroundGranted: false,
+      listDriverTasks: async () => {
+        taskCallCount += 1;
+        if (taskCallCount === 1) {
+          throw new Error("Network request failed");
+        }
+        return [
+          {
+            taskId: "task-f3",
+            driverId: "sim-driver-android-1",
+            vehicleId: "VEH-F3",
+            status: "on_trip",
+          },
+        ];
+      },
+    });
+
+    let bgRequestCount = 0;
+    app.requestBackgroundPermissionsAsync.mockImplementation(async () => {
+      bgRequestCount += 1;
+      if (bgRequestCount <= 4) {
+        for (const listener of [...app.state.appStateListeners]) {
+          listener("background");
+        }
+        for (const listener of [...app.state.appStateListeners]) {
+          listener("active");
+        }
+      }
+      return { granted: false };
+    });
+
+    await advanceTimerMs(5_000);
+
+    expect({
+      taskCalls: app.listDriverTasks.mock.calls.length,
+      fgCalls: app.requestForegroundPermissionsAsync.mock.calls.length,
+      bgCalls: app.requestBackgroundPermissionsAsync.mock.calls.length,
+    }).toEqual({
+      taskCalls: 2,
+      fgCalls: 0,
+      bgCalls: 0,
+    });
+    expect(app.heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+    expect(app.heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-f3");
+    expect(app.watchPositionAsync).toHaveBeenCalled();
+    expect(app.startLocationUpdatesAsync).not.toHaveBeenCalled();
+
+    // Explicit foreground callback stays read-only and does not trigger prompts or retry loops.
+    await app.emitForeground();
+    await advanceTimerMs(120_000);
+
+    expect({
+      taskCalls: app.listDriverTasks.mock.calls.length,
+      fgCalls: app.requestForegroundPermissionsAsync.mock.calls.length,
+      bgCalls: app.requestBackgroundPermissionsAsync.mock.calls.length,
+    }).toEqual({
+      taskCalls: 3,
+      fgCalls: 0,
+      bgCalls: 0,
+    });
+    expect(app.heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+    expect(app.startLocationUpdatesAsync).not.toHaveBeenCalled();
+  });
+
+  it("F3: keeps automatic bootstrap read-only when foreground permission is denied on an active task", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
+
+    const app = await mountRealBootstrapApp({
+      foregroundGranted: false,
+      backgroundGranted: false,
+      listDriverTasks: async () => [
+        {
+          taskId: "task-f3-no-fg",
+          driverId: "sim-driver-android-1",
+          vehicleId: "VEH-F3",
+          status: "on_trip",
+        },
+      ],
+    });
+
+    await advanceTimerMs(120_000);
+
+    expect({
+      taskCalls: app.listDriverTasks.mock.calls.length,
+      fgCalls: app.requestForegroundPermissionsAsync.mock.calls.length,
+      bgCalls: app.requestBackgroundPermissionsAsync.mock.calls.length,
+    }).toEqual({
+      taskCalls: 1,
+      fgCalls: 0,
+      bgCalls: 0,
+    });
+    expect(app.heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
+    expect(app.watchPositionAsync).not.toHaveBeenCalled();
+    expect(app.startLocationUpdatesAsync).not.toHaveBeenCalled();
+  });
+
+  it("F3: explicit active authorization still prompts once without looping on AppState pause/resume", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
+
+    const task = {
+      taskId: "task-f3-explicit",
+      driverId: "sim-driver-android-1",
+      vehicleId: "VEH-F3",
+      status: "on_trip",
+    };
+    const app = await mountRealBootstrapApp({
+      foregroundGranted: true,
+      backgroundGranted: false,
+      listDriverTasks: async () => [task],
+    });
+
+    expect(app.requestBackgroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(app.heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+
+    app.requestBackgroundPermissionsAsync.mockImplementation(async () => {
+      for (const listener of [...app.state.appStateListeners]) {
+        listener("background");
+      }
+      for (const listener of [...app.state.appStateListeners]) {
+        listener("active");
+      }
+      return { granted: false };
+    });
+
+    await act(async () => {
+      const result = await app.heartbeat.syncDriverLocationHeartbeat(task);
+      expect(result.status).toBe("active");
+      await flushAsync();
+    });
+    await advanceTimerMs(5_000);
+
+    expect(app.requestBackgroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(app.requestForegroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(app.heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+    expect(app.watchPositionAsync).toHaveBeenCalled();
+    expect(app.startLocationUpdatesAsync).not.toHaveBeenCalled();
   });
 
   async function mountRealSessionBootstrapApp(options: {
