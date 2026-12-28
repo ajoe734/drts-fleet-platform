@@ -1026,41 +1026,96 @@ export function batchCleanup(before, after, pbx) {
   return cleanup;
 }
 
+function releasedLocalRun(report, candidateSha) {
+  return Boolean(
+    report?.candidateSha === candidateSha &&
+    report.profile === "media_only_deterministic" &&
+    report.unsettledStepId === null &&
+    report.lateArrivals?.length === 0 &&
+    report.smokePlanSha256 === manifestSha256(loadSmokePlan()) &&
+    report.livePasses === 0 &&
+    report.liveAuthorized === false &&
+    isDeepStrictEqual(
+      report.stages?.map((s) => s.id),
+      REQUIRED_STAGE_IDS,
+    ) &&
+    report.stages.every((s) => s.status === "acquired") &&
+    isDeepStrictEqual(
+      report.cleanup?.map((s) => s.id),
+      REQUIRED_STAGE_IDS.toReversed(),
+    ) &&
+    report.cleanup.every((s) => s.status === "released") &&
+    id(report.runId),
+  );
+}
+
+// An isolated readback timeout can be reproduced under load only after
+// both controls fully released their stages. It can never earn a pass.
+export function canReproduceTimeout(positive, refusal, candidateSha) {
+  const controls = [positive, refusal];
+  return (
+    controls.every((r) => releasedLocalRun(r, candidateSha)) &&
+    positive.runId !== refusal.runId &&
+    controls.some((r) => r.firstFailure) &&
+    controls.every((r) => {
+      if (r.firstFailure === null) {
+        const passCount = r === positive ? 3 : 1;
+        const reasons =
+          r === positive ? [] : ["booking_rejected", "missing_booking_receipt"];
+        return (
+          r.exitCode === 2 &&
+          r.status === "blocked" &&
+          r.results?.failed?.length === 0 &&
+          r.results?.not_run?.length === 0 &&
+          isDeepStrictEqual(
+            r.results.passed?.map((s) => s.id),
+            SMOKE_STEP_IDS.slice(0, passCount),
+          ) &&
+          isDeepStrictEqual(
+            r.results.blocked,
+            SMOKE_STEP_IDS.slice(passCount).map((id, i) => ({
+              id,
+              reason: reasons[i] ?? "live_not_authorized",
+            })),
+          )
+        );
+      }
+      return (
+        r.status === "failed" &&
+        r.exitCode === 1 &&
+        r.firstFailure?.phase === "call" &&
+        r.firstFailure.stepId === "booking_happy_path" &&
+        r.firstFailure.reason === "call_rejected" &&
+        r.firstFailure.error?.code === "readback_timeout" &&
+        isDeepStrictEqual(
+          r.results?.passed?.map((s) => s.id),
+          ["sip_basic"],
+        ) &&
+        isDeepStrictEqual(r.results?.failed, [
+          { id: "booking_happy_path", reason: "call_rejected" },
+        ])
+      );
+    })
+  );
+}
+
 export function batchEntry(report, candidateSha) {
   const steps = SMOKE_STEP_IDS;
-  const passes = steps.slice(0, 3);
   need(
-    report?.status === "blocked" &&
+    releasedLocalRun(report, candidateSha) &&
+      report.status === "blocked" &&
       report.exitCode === 2 &&
-      report.candidateSha === candidateSha &&
-      report.profile === "media_only_deterministic" &&
       report.firstFailure === null &&
-      report.unsettledStepId === null &&
-      report.lateArrivals?.length === 0 &&
-      report.smokePlanSha256 === manifestSha256(loadSmokePlan()) &&
       report.results?.failed?.length === 0 &&
       report.results?.not_run?.length === 0 &&
-      report.livePasses === 0 &&
-      report.liveAuthorized === false &&
       isDeepStrictEqual(
         report.results?.passed?.map((s) => s.id),
-        passes,
+        steps.slice(0, 3),
       ) &&
       isDeepStrictEqual(
         report.results?.blocked,
         steps.slice(3).map((id) => ({ id, reason: "live_not_authorized" })),
-      ) &&
-      isDeepStrictEqual(
-        report.stages?.map((s) => s.id),
-        REQUIRED_STAGE_IDS,
-      ) &&
-      report.stages.every((s) => s.status === "acquired") &&
-      isDeepStrictEqual(
-        report.cleanup?.map((s) => s.id),
-        REQUIRED_STAGE_IDS.toReversed(),
-      ) &&
-      report.cleanup.every((s) => s.status === "released") &&
-      id(report.runId),
+      ),
     "incomplete_batch",
   );
 }

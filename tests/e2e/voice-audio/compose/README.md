@@ -525,6 +525,13 @@ steps. Each line needs the full readback, UA speech end, server acknowledgement
 and database `awaiting_answer` within 17.5 seconds. A partial marker count in
 a failure log is diagnostic only.
 
+If a single booking times out during readback, the same entry can reproduce
+that failure under load after the controls have released all stages. This
+requires matching resource pins, the expected truncated-return result,
+clean inventories and no live access. The control failure remains in the
+receipt, the concurrent check stays false and the script exits nonzero
+even if both additional batches succeed.
+
 Read `receipt.json` and the private `batch-2` and `batch-3` JSON files together.
 The common interval runs from the latest SIP answer to the earliest hangup
 on the same monotonic clock. It must be positive. Every line needs its own

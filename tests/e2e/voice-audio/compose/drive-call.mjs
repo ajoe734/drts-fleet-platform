@@ -1418,31 +1418,26 @@ async function runBooking({
     await send(clips[0]);
     const start = monotonicMs();
     const timing = {};
-    if (leg) trace.readbackTiming = timing;
+    trace.readbackTiming = timing;
     const slot = await wait(
       async () => {
         const speech = heard();
-        if (!leg && !speech.length) return false;
+        if (leg) current.batch.router.guard();
+        if (speech.length) timing.speechEndedMs ??= speech[0].atMs - start;
+        const ack = observer.exchanges.find(
+          (e) =>
+            e.kind === "confirmation_readback" &&
+            e.session_id === initial.voice_session_id &&
+            e.data?.armed === true,
+        );
+        if (ack) timing.ackMs ??= ack.completedMs - start;
+        // No answer can be armed until the Worker has completed playback.
+        // Do not poll PostGIS on every tick of the 12 s incoming request.
+        if (!speech.length || (leg && !ack)) return false;
         const s = await read();
-        if (leg) {
-          current.batch.router.guard();
-          if (speech.length) timing.speechEndedMs ??= speech[0].atMs - start;
-          const ack = observer.exchanges.find(
-            (e) =>
-              e.kind === "confirmation_readback" &&
-              e.session_id === initial.voice_session_id &&
-              e.data?.armed === true,
-          );
-          if (ack) timing.ackMs ??= ack.completedMs - start;
-          if (s?.state === "awaiting_answer")
-            timing.awaitingMs ??= monotonicMs() - start;
-          if (
-            !ack ||
-            !speech.length ||
-            monotonicMs() - start >= readbackLimitMs
-          )
-            return false;
-        }
+        if (s?.state === "awaiting_answer")
+          timing.awaitingMs ??= monotonicMs() - start;
+        if (leg && monotonicMs() - start >= readbackLimitMs) return false;
         return s?.state === "awaiting_answer" && s;
       },
       "readback_timeout",
@@ -1890,9 +1885,9 @@ async function runBooking({
         }
       })(),
     ]);
+    if (trace.readbackTiming && trace.receivedFrames === undefined)
+      trace.readbackTiming.prefixFrames = failedReadbackFrames(pcap, rtp);
     if (leg) {
-      if (trace.readbackTiming && trace.receivedFrames === undefined)
-        trace.readbackTiming.prefixFrames = failedReadbackFrames(pcap, rtp);
       trace.lifecycle = leg.caller.map(({ at_us, type, status }) => ({
         at_us,
         type,

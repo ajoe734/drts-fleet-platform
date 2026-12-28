@@ -29,6 +29,7 @@ import {
   readBookingBatch,
   withBatchDatabases,
   batchEntry,
+  canReproduceTimeout,
   batchCleanup,
   saveBatchPresentation,
   readBatchPresentation,
@@ -1138,4 +1139,50 @@ test("raw UA microseconds are private and must belong to that exact slot", (t) =
   assert.equal(statSync(path).mode & 0o777, 0o600);
   assert.deepEqual(JSON.parse(readFileSync(path)).events, events);
   assert.throws(() => saveBatchEvents(batch, events, pbx), /EEXIST/u);
+});
+
+test("a released readback timeout allows diagnosis but is never an accepted entry", () => {
+  const good = localReport();
+  const late = localReport();
+  const { candidateSha } = good;
+  late.exitCode = 1;
+  late.status = "failed";
+  late.firstFailure = {
+    phase: "call",
+    stepId: "booking_happy_path",
+    reason: "call_rejected",
+    error: { code: "readback_timeout" },
+  };
+  late.results.passed = late.results.passed.slice(0, 1);
+  late.results.failed = [{ id: "booking_happy_path", reason: "call_rejected" }];
+  late.results.not_run = SMOKE_STEP_IDS.slice(2).map((id) => ({
+    id,
+    reason: null,
+  }));
+  late.results.blocked = [];
+  assert.equal(canReproduceTimeout(good, late, candidateSha), true);
+  good.results.passed = good.results.passed.slice(0, 1);
+  good.results.blocked.unshift(
+    { id: "booking_happy_path", reason: "booking_rejected" },
+    { id: "dispatch_readback", reason: "missing_booking_receipt" },
+  );
+  assert.equal(canReproduceTimeout(late, good, candidateSha), true);
+  assert.throws(() => batchEntry(late, candidateSha), /incomplete_batch/);
+  for (const mutate of [
+    (r) => (r.firstFailure.error.code = "different_failure"),
+    (r) => (r.liveAuthorized = true),
+    (r) => (r.livePasses = 1),
+    (r) => (r.runId = good.runId),
+    (r) => r.cleanup.pop(),
+    (r) => (r.cleanup[0].status = "failed"),
+    (r) => r.stages.pop(),
+    (r) => (r.candidateSha = "b".repeat(40)),
+    (r) => (r.smokePlanSha256 = "other"),
+    (r) => r.results.failed.push({}),
+  ]) {
+    const wrong = structuredClone(late);
+    mutate(wrong);
+    assert.equal(canReproduceTimeout(wrong, good, candidateSha), false);
+  }
+  assert.equal(canReproduceTimeout(late, null, candidateSha), false);
 });

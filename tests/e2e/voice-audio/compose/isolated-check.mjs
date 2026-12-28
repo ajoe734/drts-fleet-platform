@@ -14,6 +14,7 @@ import {
 import { withBookingPair } from "./dispatch-isolation.mjs";
 import {
   batchScopes,
+  canReproduceTimeout,
   verifyBatchPair,
   withBookingBatch,
   archiveDiagnostic,
@@ -600,15 +601,21 @@ checks.privateDiagnostic = Boolean(diagnosticArchive);
 const batches = [];
 let batchFailure;
 if (env.VOICE_COMPOSE_LOCAL_CONCURRENT === "1") {
+  const controlsPassed = Object.values(checks).every(Boolean);
   checks.concurrent = false;
   try {
     if (
       !frozen ||
-      !checks.dispatchIsolation ||
+      !checks.pinned ||
+      !checks.truncated ||
       !checks.nothingLeftAtTheEnd ||
-      !checks.privateDiagnostic
+      !checks.nothingWrittenToStdout ||
+      !checks.noSecretInEvidence ||
+      (!controlsPassed &&
+        !canReproduceTimeout(entryPoint, rejection, candidateSha))
     )
       throw new Error("missing_controls");
+    if (!controlsPassed) batchFailure = "control_readback_timeout";
     const scopes = batchScopes(frozen, [
       randomBytes(32).toString("hex"),
       randomBytes(32).toString("hex"),
@@ -647,9 +654,9 @@ if (env.VOICE_COMPOSE_LOCAL_CONCURRENT === "1") {
       if (!isDeepStrictEqual(before, record.after))
         throw new Error("cleanup_incomplete");
     }
-    checks.concurrent = verifyBatchPair(scopes, results);
+    checks.concurrent = verifyBatchPair(scopes, results) && controlsPassed;
   } catch (error) {
-    batchFailure = batchReason(error);
+    batchFailure ??= batchReason(error);
   }
 }
 function batchReason(error) {
