@@ -1,6 +1,16 @@
+import {
+  identifyBridge,
+  validateBatchLegs,
+  callerFilter,
+} from "./concurrent-calls.mjs";
 import { positionBeforeCall } from "./dispatch-isolation.mjs";
 import { bookingMaterials } from "./booking-caller.mjs";
 import {
+  saveBatchPresentation,
+  saveBatchEvents,
+  failedReadbackFrames,
+  readbackLimitMs,
+  requireBatchReadback,
   completedPlayback,
   checkTurns,
   saveRecording,
@@ -29,7 +39,7 @@ import { createServer as createHttpServer } from "node:http";
 import { randomBytes, randomUUID } from "node:crypto";
 import { createCorrelationHasher } from "../evidence/validate.mjs";
 import { isDeepStrictEqual } from "node:util";
-import { wholeRecords, callerRtp } from "../faults/isolated/media.mjs";
+import { wholeRecords } from "../faults/isolated/media.mjs";
 import { once } from "node:events";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -44,7 +54,11 @@ import {
   createReadonlyTools,
   readonlyReceipt,
 } from "./readonly-observation.mjs";
-import { readCall, readUdpDatagrams } from "../rtp/pbx-capture.mjs";
+import {
+  loopbackCallerPorts,
+  readCall,
+  readUdpDatagrams,
+} from "../rtp/pbx-capture.mjs";
 import {
   decodeRtpPacket,
   parseSipMessage,
@@ -77,15 +91,18 @@ async function waitFor(check, code, signal, limit = 8000) {
 
 // PT 0 is the static PCMU/8000/1 binding. Verify that the SDP ports and
 // Call-ID match, then derive ptime from consecutive packets, not the config.
-export function packetProfile(datagrams, callId) {
+export function packetProfile(datagrams, callId, callerSlot) {
+  const { sip: sipPort, rtp } = loopbackCallerPorts(
+    callerSlot === undefined ? 0 : callerSlot,
+  );
   let ua, pbx;
   for (const { from, to, payload } of datagrams) {
-    if (![15060, 15061].includes(from)) continue;
+    if (![15060, sipPort].includes(from)) continue;
     const sip = parseSipMessage(payload);
     if (!callId || sip.headers["call-id"] !== callId) return;
     if (!sip.headers.cseq?.endsWith(" INVITE")) continue;
-    const offer = from === 15061 && to === 15060 && sip.method === "INVITE";
-    const answer = from === 15060 && to === 15061 && sip.statusCode === 200;
+    const offer = from === sipPort && to === 15060 && sip.method === "INVITE";
+    const answer = from === 15060 && to === sipPort && sip.statusCode === 200;
     if (!offer && !answer) continue;
     if (
       !/^m=audio \d+ RTP\/AVP (?:\d+ )*0(?: |\r?$)/mu.test(sip.body) ||
@@ -96,7 +113,8 @@ export function packetProfile(datagrams, callId) {
     if (offer) ua = port;
     else pbx = port;
   }
-  if (!ua || !pbx || ua === pbx) return;
+  if (!ua || !pbx || ua === pbx || (callerSlot !== undefined && ua !== rtp))
+    return;
   const frames = datagrams
     .filter((d) => d.from === ua && d.to === pbx)
     .map((d) => decodeRtpPacket(d.payload));
@@ -349,7 +367,7 @@ export function bookingReadback(run, fixture, store, tools) {
     ).readRecordingContinuation(armed.session);
     const [closure, ...others] = journal.filter((e) => e.kind === "closure");
     if (!closure) {
-      requireCheck(!accepted.close, "lost_recording");
+      requireCheck(!pinned.close, "lost_recording");
       return;
     }
     const { endedAt, endMs } = closure.payload;
@@ -371,10 +389,10 @@ export function bookingReadback(run, fixture, store, tools) {
         Number.isSafeInteger(endMs) &&
         endMs >= pinned.recording.through &&
         Date.parse(endedAt) - pinned.recording.origin === endMs &&
-        (!accepted.close || isDeepStrictEqual(accepted.close, close)),
+        (!pinned.close || isDeepStrictEqual(pinned.close, close)),
       "unbound_recording",
     );
-    accepted.close = close;
+    pinned.close = close;
     return close;
   }
 
@@ -416,6 +434,32 @@ export function bookingReadback(run, fixture, store, tools) {
         names,
         recording,
       });
+      return presentation;
+    },
+    // A refusal still needs the original recording. It must never acquire
+    // a command, an order binding or dispatch work during finalization.
+    async verifyRefusalRecording(signal, trace, limit = 8000) {
+      requireCheck(pinned && !accepted && pinned.rejected, "missing_refusal");
+      const result = await pollSettlement(signal, limit, async () => {
+        const { close, report, evidenceRef } = await settlement(trace);
+        requireCheck(
+          report.order_bound == null && report.dispatch == null,
+          "unexpected_booking",
+        );
+        if (!close || report.recording !== "completed") return;
+        requireCheck(
+          report.recording_error == null &&
+            typeof evidenceRef === "string" &&
+            evidenceRef.trim() &&
+            (!pinned.recordingRef || pinned.recordingRef === evidenceRef),
+          "lost_recording",
+        );
+        await effects(0);
+        pinned.recordingRef = evidenceRef;
+        trace.recordingRefSha256 = digestBytes(evidenceRef);
+        return true;
+      });
+      requireCheck(result === true, "missing_recording_proof");
     },
     async booking(answer) {
       if (!pinned) {
@@ -453,6 +497,7 @@ export function bookingReadback(run, fixture, store, tools) {
             !s.active_confirmation_id,
           "invalid_rejection",
         );
+        pinned.rejected = true;
         return { status: "blocked", reason: "booking_rejected" };
       }
       const attestation = answer.utterance;
@@ -669,13 +714,15 @@ async function finish(child, command) {
   requireCheck(child.exitCode === 0, "child_failed");
 }
 
-function startCapture(system, pcap) {
+function startCapture(system, pcap, callerSlot) {
   return system.spawn(
     "tcpdump",
     [
       ..."-n -U --immediate-mode -B 32768 -s 0 -i lo -w".split(" "),
       pcap,
-      "ip and src host 127.0.0.1 and dst host 127.0.0.1 and udp and (port 15060 or port 15061 or portrange 16000-16019)",
+      callerSlot !== undefined
+        ? callerFilter(callerSlot)
+        : "ip and src host 127.0.0.1 and dst host 127.0.0.1 and udp and (port 15060 or port 15061 or portrange 16000-16019)",
     ],
     { stdio: ["ignore", "ignore", "pipe"] },
   );
@@ -821,6 +868,20 @@ export async function openCall({
       close,
       async book(signal) {
         requireCheck(!booking && closing, "unexpected_dialog");
+        if (current.batch) {
+          booking = await batchDialogs({
+            runId,
+            candidateSha,
+            modules,
+            current,
+            system,
+            directory,
+            profile,
+            baseline,
+            signal,
+          });
+          return booking.booked;
+        }
         if (current.bookingPair) await current.useBookingApi(signal);
         booking = await runBooking({
           runId,
@@ -998,6 +1059,7 @@ export async function driveCall({
 // A new SIP dialog on the same PBX and Worker. Paired diagnostics switch to
 // the pre-seeded database only after the read-only smoke has ended.
 async function runBooking({
+  leg,
   runId,
   candidateSha,
   run,
@@ -1026,7 +1088,18 @@ async function runBooking({
     consent: "utt_b01_02",
     stops: { pickup: "松壽路20號", dropoff: "南港軟體園區二期" },
   };
-  const rejecting = useRefusal(system.environment, candidateSha);
+  const rejecting = useRefusal(
+    leg
+      ? {
+          ...system.environment,
+          VOICE_COMPOSE_REJECTION_DIAGNOSTIC:
+            leg.outcome === "refusal" ? "1" : "",
+        }
+      : system.environment,
+    candidateSha,
+  );
+  const observer = leg?.observer ?? current.observer;
+  const { rtp } = loopbackCallerPorts(leg?.slot ?? 0);
   const clips = [script.request, script.consent].map((id) => {
     const { case_id, transcoded } = playbackAssets.find(
       (t) => t.turn_id === id && t.case_id === "VA-B01",
@@ -1053,7 +1126,9 @@ async function runBooking({
     fromMonotonicUs: (us) => Math.floor(us / 1000),
   };
   const callId =
-    current.bookingPair?.input.callBinding ?? randomUUID() + "@compose";
+    leg?.input.callBinding ??
+    current.bookingPair?.input.callBinding ??
+    randomUUID() + "@compose";
   const offset = current.events.length;
   const frames = [];
   const pcap = directory + "/booking.pcap";
@@ -1074,6 +1149,13 @@ async function runBooking({
     database: digestBytes(run.runId),
   };
   const ua = createUaCaller({
+    ...(leg
+      ? {
+          callerSlot: leg.slot,
+          numberedLine: leg.slot !== 0,
+          onLifecycle: (event) => leg.caller.push(event),
+        }
+      : {}),
     directory,
     playbackAssets,
     assetRoot,
@@ -1099,6 +1181,7 @@ async function runBooking({
     hangup = false;
   try {
     peer = await listenBooking({
+      ...(leg ? { listenPort: 0 } : {}),
       hasDisclosure: () => Boolean(disclosed && !disclosureFailed),
       key: current.workerEnv.VOICE_MEDIA_INTERNAL_KEY,
       clips,
@@ -1136,7 +1219,7 @@ async function runBooking({
         signal,
         limit,
       );
-    capture = startCapture(system, pcap);
+    capture = startCapture(system, pcap, leg?.slot);
     let listening = false;
     capture.stderr.on("data", (chunk) => {
       if (chunk.toString().includes("listening on lo")) listening = true;
@@ -1145,7 +1228,7 @@ async function runBooking({
       state.failed = true;
     });
     await wait(() => listening, "capture_timeout", 2000);
-    if (current.bookingPair) {
+    if (current.bookingPair || leg) {
       trace.position = await positionBeforeCall({
         run,
         fixture,
@@ -1153,23 +1236,39 @@ async function runBooking({
       });
       signal.throwIfAborted();
     }
+    if (leg) await leg.dialTogether(leg, peer);
     ua.dial(callId, { pairedClock: true });
     started = true;
-    await wait(
-      () =>
-        frames.some((f) => f.type === "answered") &&
-        current.events
+    let links;
+    await wait(() => {
+      if (!frames.some((f) => f.type === "answered")) return false;
+      const events = current.events.slice(offset);
+      if (leg) links = identifyBridge(events, callId, checkBridge);
+      else if (
+        events.filter((e) => e.type === "ChannelEnteredBridge").length >= 2
+      )
+        links = checkBridge(events, callId);
+      return Boolean(links);
+    }, "booking_setup");
+    // The relay appends new events after the initial bridge is known.
+    if (leg) {
+      leg.links = links;
+      leg.events.push(
+        ...current.events
           .slice(offset)
-          .filter((e) => e.type === "ChannelEnteredBridge").length >= 2,
-      "booking_setup",
-    );
-    const links = checkBridge(current.events.slice(offset), callId);
+          .filter(
+            (e) =>
+              e.channel?.id === links.caller || e.channel?.id === links.media,
+          ),
+      );
+    }
+    const ownEvents = () => (leg ? leg.events : current.events.slice(offset));
     trace.channel = digestBytes(links.caller);
     const read = (presented) =>
       modules.readSlot(run, fixture, links.caller, presented);
 
     const observe = () => readRecordingEvidence(run, fixture, links.caller);
-    removeObserver = current.observer.onDisclosure(async (exchange) => {
+    removeObserver = observer.onDisclosure(async (exchange) => {
       try {
         const proof = await observe();
         const pinned = proof.disclosure;
@@ -1192,13 +1291,17 @@ async function runBooking({
       }
     });
     await wait(() => {
-      const { port, packets } = callerRtp(pcap);
-      if (packets.length < 3) return false;
+      const packets = readUdpDatagrams(wholeRecords(readFileSync(pcap)));
+      const outgoing = packets.filter(
+        (d) => d.from === rtp && decodeRtpPacket(d.payload)?.payloadType === 0,
+      );
+      const port = outgoing.at(-1)?.to;
+      if (outgoing.length < 3) return false;
       return (
-        readUdpDatagrams(wholeRecords(readFileSync(pcap))).filter(
+        packets.filter(
           (d) =>
             d.from === port &&
-            d.to === 16000 &&
+            d.to === rtp &&
             decodeRtpPacket(d.payload)?.payloadType === 0,
         ).length >= 3
       );
@@ -1208,6 +1311,7 @@ async function runBooking({
         packetProfile(
           readUdpDatagrams(wholeRecords(readFileSync(pcap))),
           callId,
+          leg?.slot,
         ),
         baseline.audioProfile,
       ),
@@ -1218,7 +1322,7 @@ async function runBooking({
       callId,
       frames,
       wait,
-      events: current.events,
+      events: leg?.events ?? current.events,
       channelId: links.caller,
       notice: {
         ...notice,
@@ -1257,7 +1361,7 @@ async function runBooking({
       channel: links.caller,
       sessionId: initial.voice_session_id,
       dbCallId: initial.call_id,
-      observer: current.observer,
+      observer: observer,
       currentPlayback() {
         const last = frames.findLast(
           (f) => f.type === "speech_started" || f.type === "speech_ended",
@@ -1282,15 +1386,22 @@ async function runBooking({
       readback: {
         async beforeAnswer(channel, armed) {
           requireCheck(
-            current.events
-              .slice(offset)
-              .filter((e) => e.type === "ChannelEnteredBridge").length === 2,
+            ownEvents().filter((e) => e.type === "ChannelEnteredBridge")
+              .length === 2,
             "booking_bridge",
           );
-          await readback.beforeAnswer(channel, armed, {
-            events: current.events.slice(offset),
+          const presentation = await readback.beforeAnswer(channel, armed, {
+            events: ownEvents(),
             proof: disclosed,
           });
+          if (leg)
+            trace.presentation = saveBatchPresentation(
+              current.batch,
+              leg.slot,
+              callId,
+              armed,
+              presentation,
+            );
           trace.before = await modules.effects(run);
           checkEffects(trace.before, 0);
         },
@@ -1305,14 +1416,32 @@ async function runBooking({
       );
     };
     await send(clips[0]);
+    const start = monotonicMs();
+    const timing = {};
+    trace.readbackTiming = timing;
     const slot = await wait(
       async () => {
-        if (!heard().length) return false;
+        const speech = heard();
+        if (leg) current.batch.router.guard();
+        if (speech.length) timing.speechEndedMs ??= speech[0].atMs - start;
+        const ack = observer.exchanges.find(
+          (e) =>
+            e.kind === "confirmation_readback" &&
+            e.session_id === initial.voice_session_id &&
+            e.data?.armed === true,
+        );
+        if (ack) timing.ackMs ??= ack.completedMs - start;
+        // No answer can be armed until the Worker has completed playback.
+        // Do not poll PostGIS on every tick of the 12 s incoming request.
+        if (!speech.length || (leg && !ack)) return false;
         const s = await read();
+        if (s?.state === "awaiting_answer")
+          timing.awaitingMs ??= monotonicMs() - start;
+        if (leg && monotonicMs() - start >= readbackLimitMs) return false;
         return s?.state === "awaiting_answer" && s;
       },
       "readback_timeout",
-      17500,
+      readbackLimitMs,
     );
     requireCheck(
       state.notes.some((n) => n.type === "heard" && n.clip === script.request),
@@ -1320,21 +1449,24 @@ async function runBooking({
     );
     const { received, observation, marker } = completedPlayback({
       pcap,
+      rtp,
       wire,
       notes: state.notes,
       frames,
       slot,
-      exchanges: current.observer.exchanges,
+      exchanges: observer.exchanges,
     });
     const receivedFrames = received.length;
     if (rejecting) checkRefusalPlayback(received);
     trace.receivedFrames = receivedFrames;
+    if (leg) requireBatchReadback(trace);
     requireCheck(
       slot.voice_session_id === disclosed.notice.voiceSessionId &&
         slot.call_id === disclosed.notice.callId,
       "recording_session",
     );
     trace.session = digestBytes(slot.voice_session_id);
+    if (leg) leg.sessionHash = trace.session;
     trace.apiCall = digestBytes(slot.call_id);
     const hash = createCorrelationHasher(randomBytes(32));
     trace.identity = {
@@ -1347,7 +1479,7 @@ async function runBooking({
         channelIdHash: hash("channel", links.caller),
       },
     };
-    const exchanges = current.observer.exchanges;
+    const exchanges = observer.exchanges;
     const [ack, ...others] = exchanges.filter(
       (e) =>
         e.kind === "confirmation_readback" &&
@@ -1490,14 +1622,13 @@ async function runBooking({
     await finish(capture);
     capture = undefined;
     const bytes = readFileSync(pcap),
-      media = readBookingCapture(bytes),
-      captureData = readCall(bytes);
+      media = readBookingCapture(bytes, leg?.slot),
+      captureData = readCall(bytes, leg?.slot);
     requireCheck(
       media.event.digit === consent.digit &&
         media.event.durationMs === consent.durationMs &&
-        current.events
-          .slice(offset)
-          .filter((e) => e.type === "ChannelDtmfReceived").length === 1 &&
+        ownEvents().filter((e) => e.type === "ChannelDtmfReceived").length ===
+          1 &&
         media.callId === callId &&
         media.hangupCause === 16 &&
         !captureData.afterBye,
@@ -1539,6 +1670,7 @@ async function runBooking({
         run,
         fixture,
         modules: { ...modules, readBookingCapture },
+        callerSlot: leg?.slot,
         runId,
         candidateSha,
         signal,
@@ -1551,8 +1683,8 @@ async function runBooking({
         confirm: answerClip,
         frames,
         directory,
-        ari: current.events.slice(offset),
-        readApi: () => current.observer.readonly(),
+        ari: ownEvents(),
+        readApi: () => observer.readonly(),
       });
       trace.returnProof = await checker.inspectWindow(bytes);
       requireCheck(
@@ -1581,7 +1713,7 @@ async function runBooking({
       async () =>
         !peer.open() &&
         (await carrierEnded(run, fixture, links.caller, armed.session)) &&
-        (await current.emptyPbx(signal)),
+        (leg || (await current.emptyPbx(signal))),
       "booking_not_closed",
     );
     const booked = await readback.afterHangup(signal, trace);
@@ -1612,7 +1744,15 @@ async function runBooking({
       if (receipt === trace) saveRecording(directory, journal, objects, paired);
       return paired;
     };
-    if (booked.status === "passed") {
+    if (leg) {
+      trace.recordingIdSha256 = digestBytes(
+        digestBytes(
+          JSON.stringify([armed.session, disclosed.consent.carrierLegId]),
+        ),
+      );
+      if (rejected) await readback.verifyRefusalRecording(signal, trace);
+    }
+    if (booked.status === "passed" || (leg && rejected)) {
       const ends = current.events
         .slice(offset)
         .filter(
@@ -1665,7 +1805,12 @@ async function runBooking({
               "late_refusal_change",
             );
           }
-          if (result.status === "passed") {
+          if (leg && rejected)
+            await readback.verifyRefusalRecording(
+              dispatchSignal,
+              dispatchTrace,
+            );
+          if (result.status === "passed" || (leg && rejected)) {
             dispatchTrace.paired = await readPair(dispatchTrace);
             requireCheck(
               isDeepStrictEqual(dispatchTrace.paired, trace.paired),
@@ -1689,6 +1834,14 @@ async function runBooking({
   } catch (error) {
     // A line number in this pinned checkout locates failed invariants
     // without exporting a stack, a database value or a provider payload.
+    if (leg) leg.stopBatch(error);
+    if (/^[a-z_]{1,64}$/u.test(error?.code)) trace.failedGate = error.code;
+    if (error?.code === "business_session")
+      trace.business = {
+        disclosed: Boolean(disclosed),
+        disclosureFailed,
+        ready: Boolean(peer?.state.ready),
+      };
     trace.failedAt =
       /\/(drive-call\.mjs|booking-integration\.mjs|rejection-call\.mjs|readback\.ts|database\.ts):(\d+):/u
         .exec(error?.stack)
@@ -1736,6 +1889,20 @@ async function runBooking({
         }
       })(),
     ]);
+    if (trace.readbackTiming && trace.receivedFrames === undefined)
+      trace.readbackTiming.prefixFrames = failedReadbackFrames(pcap, rtp);
+    if (leg) {
+      trace.lifecycle = leg.caller.map(({ at_us, type, status }) => ({
+        at_us,
+        type,
+        status,
+      }));
+      trace.speech = frames
+        .filter((f) =>
+          ["speech_started", "speech_ended", "played"].includes(f.type),
+        )
+        .map(({ atMs, type, id }) => ({ atMs, type, id }));
+    }
     trace.cleanup = releases.map((r) => r.status);
     writeFileSync(directory + "/booking.json", JSON.stringify(trace, null, 2), {
       flag: "wx",
@@ -1750,7 +1917,12 @@ async function runBooking({
 
 // The Worker keeps the original audience. The observer only forwards API
 // requests in this network, with the existing upstream SHA check enabled.
-export async function observeBookingApi({ baseUrl, candidateSha, port }) {
+export async function observeBookingApi({
+  baseUrl,
+  candidateSha,
+  port,
+  inline = false,
+}) {
   const { createApiObserverCore, classifyVoiceApiEndpoint } =
     await import("../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs");
   let checkDisclosure;
@@ -1758,8 +1930,37 @@ export async function observeBookingApi({ baseUrl, candidateSha, port }) {
   const admissions = [];
   const requests = [];
   const executions = [];
+  const lifetime = new AbortController();
+  if (inline) {
+    const target = new URL(baseUrl);
+    requireCheck(
+      port === 0 &&
+        target.protocol === "http:" &&
+        target.hostname === "127.0.0.1" &&
+        Number(target.port) > 0 &&
+        target.pathname === "/api" &&
+        !target.search &&
+        !target.hash &&
+        !target.username &&
+        !target.password,
+      "invalid_batch_upstream",
+    );
+  }
   const core = createApiObserverCore({
     upstreamBaseUrl: baseUrl,
+    ...(inline
+      ? {
+          fetchImpl: (url, options) =>
+            fetch(url, {
+              ...options,
+              redirect: "error",
+              signal: AbortSignal.any([
+                lifetime.signal,
+                AbortSignal.timeout(10000),
+              ]),
+            }),
+        }
+      : {}),
     expectedCandidateSha: candidateSha,
     onRequest(request) {
       // Count even attempts that never obtain a usable upstream response.
@@ -1772,55 +1973,67 @@ export async function observeBookingApi({ baseUrl, candidateSha, port }) {
         executions.push({ ...row, atMs: Math.floor(performance.now()) });
     },
   });
-  const server = createHttpServer(async (req, res) => {
-    try {
-      const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
-      const body = Buffer.concat(chunks);
-      const path = new URL(req.url, baseUrl).pathname;
-      const endpoint = classifyVoiceApiEndpoint(req.method, path);
-      const requestedMs = monotonicMs();
-      const reply = await core.handleRequest({
-        method: req.method,
-        url: req.url,
-        headers: req.headers,
-        body,
+  // A concurrent call uses the same observer and the same API as a
+  // single call. The shared listener has already read the request body.
+  async function forward(req, body) {
+    lifetime.signal.throwIfAborted();
+    const path = new URL(req.url, baseUrl).pathname;
+    const endpoint = classifyVoiceApiEndpoint(req.method, path);
+    const requestedMs = monotonicMs();
+    const reply = await core.handleRequest({
+      method: req.method,
+      url: req.url,
+      headers: req.headers,
+      body,
+    });
+    if (
+      ["tool_execution", "confirmation_readback"].includes(endpoint.kind) &&
+      reply.statusCode >= 200 &&
+      reply.statusCode < 300
+    ) {
+      const request = JSON.parse(body);
+      const { data, meta } = JSON.parse(reply.body);
+      exchanges.push({
+        requestedMs,
+        completedMs: monotonicMs(),
+        ...endpoint,
+        statusCode: reply.statusCode,
+        requestIdHash: meta?.request_id && digestBytes(meta.request_id),
+        argumentsHash:
+          request.toolCall?.name === "search_service_knowledge"
+            ? manifestSha256(request.toolCall.args)
+            : undefined,
+        name: request.toolCall?.name,
+        decision: request.toolCall?.args?.decision,
+        context: request.trustedContext,
+        data,
       });
-      if (
-        ["tool_execution", "confirmation_readback"].includes(endpoint.kind) &&
-        reply.statusCode >= 200 &&
-        reply.statusCode < 300
-      ) {
-        const request = JSON.parse(body);
-        const { data, meta } = JSON.parse(reply.body);
-        exchanges.push({
-          ...endpoint,
-          requestedMs,
-          completedMs: monotonicMs(),
-          statusCode: reply.statusCode,
-          requestIdHash: meta?.request_id && digestBytes(meta.request_id),
-          argumentsHash:
-            request.toolCall?.name === "search_service_knowledge"
-              ? manifestSha256(request.toolCall.args)
-              : undefined,
-          name: request.toolCall?.name,
-          decision: request.toolCall?.args?.decision,
-          context: request.trustedContext,
-          data,
-        });
-      }
-      if (checkDisclosure && path.endsWith("/pbx-recorded-disclosure"))
-        await checkDisclosure({ method: req.method, path, body, reply });
-      res.writeHead(reply.statusCode, reply.headers);
-      res.end(reply.body);
-    } catch {
-      res.destroy();
     }
-  });
-  server.listen(port, "127.0.0.1");
-  await once(server, "listening");
+    if (checkDisclosure && path.endsWith("/pbx-recorded-disclosure"))
+      await checkDisclosure({ method: req.method, path, body, reply });
+    return reply;
+  }
+  const server = inline
+    ? undefined
+    : createHttpServer(async (req, res) => {
+        try {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          const body = Buffer.concat(chunks);
+          const reply = await forward(req, body);
+          res.writeHead(reply.statusCode, reply.headers);
+          res.end(reply.body);
+        } catch {
+          res.destroy();
+        }
+      });
+  if (server) {
+    server.listen(port, "127.0.0.1");
+    await once(server, "listening");
+  }
   return {
-    port: server.address().port,
+    port: server ? server.address().port : Number(new URL(baseUrl).port),
+    ...(inline ? { forward } : {}),
     exchanges,
     onDisclosure(check) {
       requireCheck(
@@ -1845,11 +2058,173 @@ export async function observeBookingApi({ baseUrl, candidateSha, port }) {
       };
     },
     async close() {
-      const done = once(server, "close");
-      server.close();
-      server.closeAllConnections();
-      await done;
+      lifetime.abort();
+      if (server) {
+        const done = once(server, "close");
+        server.close();
+        server.closeAllConnections();
+        await done;
+      } else {
+        await core.waitForIdle();
+      }
       requireCheck(!core.getShaStatus().sha_mismatch_detected, "api_sha_drift");
+    },
+  };
+}
+
+// Notify every line before cleanup closes the peer. Otherwise a socket
+// error during shutdown can conceal the failure that stopped the call.
+export function bookingBarrier(signal, routes, guard) {
+  const abort = new AbortController(),
+    both = AbortSignal.any([signal, abort.signal]);
+  const gate = Promise.withResolvers();
+  const cancel = () => gate.reject(both.reason);
+  gate.promise.catch(() => {});
+  if (both.aborted) cancel();
+  else both.addEventListener("abort", cancel, { once: true });
+  const ready = new Set();
+  return {
+    signal: both,
+    stopBatch(error) {
+      abort.abort(error);
+    },
+    async dialTogether(leg, peer) {
+      try {
+        both.throwIfAborted();
+        requireCheck(
+          routes.slots[leg.slot] === leg && !ready.has(leg.slot),
+          "invalid_batch_participant",
+        );
+        routes.register(leg.slot, peer.port);
+        ready.add(leg.slot);
+        if (ready.size === routes.slots.length) {
+          both.removeEventListener("abort", cancel);
+          gate.resolve();
+        }
+        await gate.promise;
+        both.throwIfAborted();
+        guard();
+      } catch (error) {
+        abort.abort(error);
+        throw error;
+      }
+    },
+    async finishAll(work) {
+      const settled = await Promise.allSettled(work);
+      both.throwIfAborted();
+      const failed = settled.find((r) => r.status === "rejected");
+      if (failed) throw failed.reason;
+      return settled.map((r) => r.value);
+    },
+  };
+}
+
+async function batchDialogs({
+  runId,
+  candidateSha,
+  modules,
+  current,
+  system,
+  directory,
+  profile,
+  baseline,
+  signal,
+}) {
+  const batch = current.batch;
+  await current.useBookingApi(signal);
+  const { guard, routes } = batch.router;
+  const offset = current.events.length;
+  const legs = routes.slots;
+  const {
+    dialTogether,
+    stopBatch,
+    finishAll,
+    signal: both,
+  } = bookingBarrier(signal, routes, guard);
+  const dialogs = await finishAll(
+    legs.map(async (leg) => {
+      try {
+        const dir = directory + "/line-" + leg.slot;
+        mkdirSync(dir, { mode: 0o700 });
+        const config = batch.lines[leg.slot];
+        Object.assign(leg, {
+          caller: [],
+          events: [],
+          outcome: config.expectedOutcome,
+          dialTogether,
+          stopBatch,
+        });
+        return await runBooking({
+          leg,
+          runId,
+          candidateSha,
+          modules,
+          current,
+          system,
+          profile,
+          baseline,
+          run: config.run,
+          fixture: leg.input.fixture,
+          directory: dir,
+          signal: both,
+        });
+      } catch (error) {
+        stopBatch(error);
+        throw error;
+      }
+    }),
+  );
+  guard();
+  routes.verify();
+  const validate = () =>
+    validateBatchLegs(current.events.slice(offset), legs, checkBridge);
+  validate();
+  const expected = (r, i, dispatch) => {
+    const consent = legs[i].outcome === "consent";
+    requireCheck(
+      consent
+        ? r?.status === "passed"
+        : r?.status === "blocked" &&
+            r.reason ===
+              (dispatch ? "missing_booking_receipt" : "booking_rejected"),
+      "batch_decision",
+    );
+  };
+  dialogs.forEach((d, i) => expected(d.booked, i, false));
+  const positive = legs.findIndex((l) => l.outcome === "consent");
+  requireCheck(positive >= 0, "missing_consent");
+  const final = await waitFor(
+    async () => {
+      const status = await current.pbxInventory(signal);
+      return status?.channels === 0 && status.bridges === 0 && status;
+    },
+    "batch_still_active",
+    signal,
+  );
+  const calls = legs.filter(
+    (leg) => !leg.caller.some((event) => event.type === "ended"),
+  ).length;
+  requireCheck(calls === 0, "live_caller");
+  saveBatchEvents(
+    batch,
+    legs.map((l) => l.caller),
+    { ...final, calls },
+  );
+  return {
+    booked: dialogs[positive].booked,
+    async verifyDispatch(dispatchSignal) {
+      const results = await finishAll(
+        dialogs.map((d) => d.verifyDispatch(dispatchSignal)),
+      );
+      results.forEach((r, i) => expected(r, i, true));
+      guard();
+      routes.verify();
+      validate();
+      requireCheck(
+        !current.gap && (await current.emptyPbx(dispatchSignal)),
+        "batch_cleanup",
+      );
+      return results[positive];
     },
   };
 }
