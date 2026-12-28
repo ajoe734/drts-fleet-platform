@@ -2531,6 +2531,7 @@ test("B01 known fields, polite passenger subjects, service scope and Vosk ambigu
     T = "請問您幾點出發",
     N = "請問幾位乘客";
 
+  const known = "我已經確認您的上車地址了";
   const rows = [
     // Positive knowledge is not a request. Only an actual question can select audio.
     ["我知道您的上車地點", "pardon"],
@@ -2550,6 +2551,16 @@ test("B01 known fields, polite passenger subjects, service scope and Vosk ambigu
     ["我已经记下您的目的地了请问您从哪里上车", "pickup"],
     ["我不知道您的目的地", "dropoff"],
     ["我想知道您的上車地點", "pickup"],
+    [known, "pardon"],
+    ["我已經確認您的目的地", "pardon"],
+    ["我已經確認您這次的出發時間了", "pardon"],
+    ["我已經確認您的乘客人數了", "pardon"],
+    [known + D, "dropoff", D],
+    [known + T, "timing", T],
+    [known + N, "party", N],
+    ["我已經確認您的目的地了" + P, "pickup", P],
+    [known + "您去南港軟體園區二期對嗎", "pardon", D],
+    ["請確認", "repeat"],
     // Keep the passenger subject even when the question starts with 請 or 麻煩.
     ["麻煩您要到哪裡接一下", "pardon"],
     ["請您到哪裡接一下", "pardon", P, P, P],
@@ -2572,6 +2583,9 @@ test("B01 known fields, polite passenger subjects, service scope and Vosk ambigu
     ["我幫您叫計程車，" + P, "pickup"],
     ["我幫您叫車，" + D, "dropoff"],
     ["請問您要去哪裡司機會來接您", "dropoff"],
+    ["請完整重述這次的叫車需求", "request"],
+    ["請完整重述上車地址", "pardon"],
+    ["請完整重述回程的訂單", "pardon"],
     ["請再說一次", "pardon"],
     ["請再說一次完整需求", "request"],
     ["請再說一次", "pardon", "請再說一次完整需求"],
@@ -2610,6 +2624,34 @@ test("B01 known fields, polite passenger subjects, service scope and Vosk ambigu
       q,
     );
   }
+});
+
+test("unresolved Vosk vehicle wording exhausts only the clarification limit, never the requested fields", async (t) => {
+  const s = await open(t, false);
+  for (const heard of [
+    "我 帮 您 轿车 请问 您 从 哪里 上车",
+    "我 帮 您 轿车 请问 您 要 去哪里",
+  ]) {
+    s.heard = heard;
+    const r = await s.reply();
+    assert.equal(r.transcoded_sha256, auxRow("pardon").media.transcoded_sha256);
+    s.receive(false, wav, r.transcoded_sha256);
+  }
+  s.heard = "我帮您叫车请问您要去哪里";
+  const recovered = await s.reply();
+  assert.equal(
+    recovered.transcoded_sha256,
+    auxRow("dropoff").media.transcoded_sha256,
+  );
+  s.receive(false, wav, recovered.transcoded_sha256);
+  s.heard = "我 帮 您 轿车 请问 您 要 去哪里";
+  const stopped = await s.reply();
+  assert.deepEqual(
+    [stopped.status, stopped.reason, stopped.transcoded_sha256],
+    ["blocked", "branch_limit", undefined],
+  );
+  assert.equal((await s.reply()).reason, "stopped");
+  assert.deepEqual([s.pins, s.exchanges.length, s.plays.length], [0, 0, 0]);
 });
 
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {

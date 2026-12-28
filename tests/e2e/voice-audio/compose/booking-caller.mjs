@@ -2864,7 +2864,7 @@ function questionBranch(text, history) {
   const immediateTimingPolarClauseRe =
     /(?:是不是|是否)(?:現在|馬上|立即|即時)(?:馬上|立即|立刻|就|要|就要|可以|就可以|需要|想|打算|準備)*(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)|(?:現在|馬上|立即|即時)(?:是不是|是否)(?:要|想|打算|準備)?(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)/u;
   const explicitFullRepeat =
-    /^(?:不好意思|抱歉)?(?:(?:請|麻煩)(?:您|你)?)?(?:再說一次(?:完整|全部|整段)(?:叫車)?(?:需求|訂單|內容)|(?:完整|全部|整段)(?:叫車)?(?:需求|訂單|內容)?再說一次)$/u.test(
+    /^(?:不好意思|抱歉)?(?:(?:請|麻煩)(?:您|你)?)?(?:再說一次(?:完整|全部|整段)(?:叫車)?(?:需求|訂單|內容)|(?:完整|全部|整段)(?:叫車)?(?:需求|訂單|內容)?再說一次|完整重述(?:(?:這次|這趟|本次)的?)?(?:叫車)?(?:需求|訂單|內容))$/u.test(
       norm,
     );
   // Repeating the last sound is ambiguous even immediately after request.
@@ -2874,7 +2874,6 @@ function questionBranch(text, history) {
   let hasOpenDropoffAsk = false;
   let hasUnresolvedOpenWh = false;
   const matchAnchoredNonWh = (c, re) => {
-    if (c.isAck) return [];
     return [...c.clause.matchAll(re)].filter((m) => {
       const leftRaw = c.clause.slice(0, m.index);
       const leftCore = leftRaw.replace(WH_PLACE_FRAME_LEAD_RE, "");
@@ -2903,22 +2902,22 @@ function questionBranch(text, history) {
       );
     });
   };
-  for (const c of clauseMeta) {
+  // Keep all clauses for trip, role and contradiction checks above. Once
+  // verified, statements such as 已經確認… are neither asks nor assent cues.
+  const nonAckClauses = clauseMeta.filter((c) => !c.isAck);
+  for (const c of nonAckClauses) {
     const pickupNonWhMatches = matchAnchoredNonWh(c, pickupNonWhPlaceCueRe);
     const dropoffNonWhMatches = matchAnchoredNonWh(c, dropoffNonWhPlaceCueRe);
     c.asksRoute =
-      !c.isAck &&
-      (bareRoutePromptRe.test(c.clause) || jointRouteWhAskRe.test(c.clause));
+      bareRoutePromptRe.test(c.clause) || jointRouteWhAskRe.test(c.clause);
     c.openPickup =
-      !c.isAck &&
-      (c.wh.pickup ||
-        pickupNonWhMatches.length > 0 ||
-        (!c.hasPickupPlace && barePickupPromptRe.test(c.clause)));
+      c.wh.pickup ||
+      pickupNonWhMatches.length > 0 ||
+      (!c.hasPickupPlace && barePickupPromptRe.test(c.clause));
     c.openDropoff =
-      !c.isAck &&
-      (c.wh.dropoff ||
-        dropoffNonWhMatches.length > 0 ||
-        (!c.hasDropoffPlace && bareDropoffPromptRe.test(c.clause)));
+      c.wh.dropoff ||
+      dropoffNonWhMatches.length > 0 ||
+      (!c.hasDropoffPlace && bareDropoffPromptRe.test(c.clause));
     c.isOpenPartyWh = isOpenPartyClause(c.clause);
     c.openParty = c.isOpenPartyWh || barePartyPromptRe.test(c.clause);
     c.isOpenTimingWh = isOpenTimingClause(c.clause);
@@ -2927,13 +2926,11 @@ function questionBranch(text, history) {
       bareTimingPromptRe.test(c.clause) ||
       (!openWhCue.test(c.clause) &&
         IMMEDIATE_CHOICE_PROPOSITION_RE.test(stripPolarFrame(c.clause)));
-    c.polarRoute = !c.isAck && isPolarB01Clause(c.clause, "route");
-    c.polarPickup =
-      !c.isAck && !c.polarRoute && isPolarB01Clause(c.clause, "pickup");
-    c.polarDropoff =
-      !c.isAck && !c.polarRoute && isPolarB01Clause(c.clause, "dropoff");
-    c.polarParty = !c.isAck && isPolarB01Clause(c.clause, "party");
-    c.polarTiming = !c.isAck && isPolarB01Clause(c.clause, "timing");
+    c.polarRoute = isPolarB01Clause(c.clause, "route");
+    c.polarPickup = !c.polarRoute && isPolarB01Clause(c.clause, "pickup");
+    c.polarDropoff = !c.polarRoute && isPolarB01Clause(c.clause, "dropoff");
+    c.polarParty = isPolarB01Clause(c.clause, "party");
+    c.polarTiming = isPolarB01Clause(c.clause, "timing");
     c.hasPolarMarker = EXPLICIT_POLAR_MARKER_RE.test(c.clause);
     c.isPoliteOrAckOnly = POLITE_OR_ACK_ONLY_RE.test(c.clause);
     c.isBareConfirm = BARE_CONFIRM_CLAUSE_RE.test(c.clause);
@@ -2962,15 +2959,12 @@ function questionBranch(text, history) {
         immediateTimingPolarClauseRe.test(c.clause))
     )
       hasUnresolvedOpenWh = true;
-    const resolvedSpans = [];
-    if (!c.isAck) {
-      resolvedSpans.push(...c.wh.resolvedSpans);
-      for (const m of pickupNonWhMatches)
-        resolvedSpans.push([m.index, m.index + m[0].length]);
-      for (const m of dropoffNonWhMatches)
-        resolvedSpans.push([m.index, m.index + m[0].length]);
-      if (c.asksRoute) resolvedSpans.push([0, c.clause.length]);
-    }
+    const resolvedSpans = [...c.wh.resolvedSpans];
+    for (const m of pickupNonWhMatches)
+      resolvedSpans.push([m.index, m.index + m[0].length]);
+    for (const m of dropoffNonWhMatches)
+      resolvedSpans.push([m.index, m.index + m[0].length]);
+    if (c.asksRoute) resolvedSpans.push([0, c.clause.length]);
     if (c.isOpenPartyWh) resolvedSpans.push([0, c.clause.length]);
     if (c.isOpenTimingWh) resolvedSpans.push([0, c.clause.length]);
     for (const m of c.clause.matchAll(OPEN_WH_TOKEN_RE)) {
@@ -2982,8 +2976,7 @@ function questionBranch(text, history) {
       }
     }
   }
-  const nonAckClauses = clauseMeta.filter((c) => !c.isAck);
-  const hasAnyOpenAsk = clauseMeta.some(
+  const hasAnyOpenAsk = nonAckClauses.some(
     (c) =>
       c.asksRoute ||
       c.openPickup ||
@@ -2991,12 +2984,11 @@ function questionBranch(text, history) {
       c.openParty ||
       c.explicitTiming,
   );
-  const hasUnresolvedQuestionClause = clauseMeta.some(
+  const hasUnresolvedQuestionClause = nonAckClauses.some(
     (c) => c.isQuestion && !c.resolvesAnyB01,
   );
-  const hasUnresolvedSubstantiveClause = clauseMeta.some(
+  const hasUnresolvedSubstantiveClause = nonAckClauses.some(
     (c) =>
-      !c.isAck &&
       !c.isBareConfirm &&
       !c.isAgentRemarkConfirm &&
       !c.isPoliteOrAckOnly &&
@@ -3006,7 +2998,7 @@ function questionBranch(text, history) {
     hasUnresolvedOpenWh ||
     hasUnresolvedQuestionClause ||
     hasUnresolvedSubstantiveClause ||
-    clauseMeta.some((c) => !c.asksRoute && c.wh.ambiguous)
+    nonAckClauses.some((c) => !c.asksRoute && c.wh.ambiguous)
   )
     return "pardon";
 
@@ -3014,10 +3006,9 @@ function questionBranch(text, history) {
   // with an explicit new question clause (e.g. "請問您要在松壽路二十號上車嗎"),
   // evaluate stated-field confirmation only on the asked question clause(s).
   // Keep coordinated two-stop confirmations like "在松壽路二十號上車，南港軟體園區二期下車對嗎" intact.
-  const questionClauses = clauseMeta.filter((c) => c.isQuestion);
-  const hasDeclarativeNonAck = clauseMeta.some(
+  const questionClauses = nonAckClauses.filter((c) => c.isQuestion);
+  const hasDeclarativeNonAck = nonAckClauses.some(
     (c) =>
-      !c.isAck &&
       !c.isQuestion &&
       !c.isBareConfirm &&
       !c.isAgentRemarkConfirm &&
@@ -3041,22 +3032,22 @@ function questionBranch(text, history) {
       ? questionClauses
       : nonAckClauses;
 
-  const hasOpenRouteAsk = clauseMeta.some((c) => c.asksRoute);
-  const hasOpenPartyAsk = clauseMeta.some((c) => c.openParty);
-  const hasExplicitTimingAsk = clauseMeta.some((c) => c.explicitTiming);
-  const hasExplicitPolarRoute = clauseMeta.some(
+  const hasOpenRouteAsk = nonAckClauses.some((c) => c.asksRoute);
+  const hasOpenPartyAsk = nonAckClauses.some((c) => c.openParty);
+  const hasExplicitTimingAsk = nonAckClauses.some((c) => c.explicitTiming);
+  const hasExplicitPolarRoute = nonAckClauses.some(
     (c) => c.isQuestion && c.hasPolarMarker && c.polarRoute,
   );
-  const hasExplicitPolarParty = clauseMeta.some(
+  const hasExplicitPolarParty = nonAckClauses.some(
     (c) => c.isQuestion && c.hasPolarMarker && c.polarParty,
   );
-  const hasExplicitPolarTiming = clauseMeta.some(
+  const hasExplicitPolarTiming = nonAckClauses.some(
     (c) => c.isQuestion && c.hasPolarMarker && c.polarTiming,
   );
-  const hasExplicitPolarPickup = clauseMeta.some(
+  const hasExplicitPolarPickup = nonAckClauses.some(
     (c) => c.isQuestion && c.hasPolarMarker && c.polarPickup,
   );
-  const hasExplicitPolarDropoff = clauseMeta.some(
+  const hasExplicitPolarDropoff = nonAckClauses.some(
     (c) => c.isQuestion && c.hasPolarMarker && c.polarDropoff,
   );
   const hasRouteAsk =
@@ -3103,8 +3094,11 @@ function questionBranch(text, history) {
     if (active.length === 1) field = active[0];
   }
 
+  const asksToConfirm = nonAckClauses.some((c) =>
+    confirmPhrasing.test(c.clause),
+  );
   if (field) {
-    if (confirmPhrasing.test(norm) && history.includes(field)) {
+    if (asksToConfirm && history.includes(field)) {
       if (
         unclearCue.test(norm) ||
         openWhCue.test(norm) ||
@@ -3128,7 +3122,8 @@ function questionBranch(text, history) {
     mentionsDropoffPlace
   )
     return "pardon";
-  if (confirmPhrasing.test(norm)) return "repeat";
+  if (asksToConfirm && nonAckClauses.some((c) => c.isBareConfirm))
+    return "repeat";
   return "pardon";
 }
 
