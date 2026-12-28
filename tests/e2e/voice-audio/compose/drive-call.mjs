@@ -137,7 +137,11 @@ export function checkBridge(events, callId) {
     .id;
   requireCheck(
     bridge &&
-      entries.length === 2 &&
+      entries.filter(
+        (e) =>
+          e.channel.id === caller.channel.id ||
+          e.channel.id === media.channel.id,
+      ).length === 2 &&
       caller.channel.id !== media.channel.id &&
       entries.some(
         (e) => e.channel.id === media.channel.id && e.bridge.id === bridge,
@@ -1262,6 +1266,12 @@ async function runBooking({
       intent: () => (rejecting ? "reject" : "confirm"),
       readback: {
         async beforeAnswer(channel, armed) {
+          requireCheck(
+            current.events
+              .slice(offset)
+              .filter((e) => e.type === "ChannelEnteredBridge").length === 2,
+            "booking_bridge",
+          );
           await readback.beforeAnswer(channel, armed, {
             events: current.events.slice(offset),
             proof: disclosed,
