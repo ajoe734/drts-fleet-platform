@@ -1,6 +1,7 @@
 import { bookingMaterials } from "./booking-caller.mjs";
 import {
   completedPlayback,
+  saveRecording,
   monotonicMs,
   observeDuplexReadback,
   replyComplete,
@@ -23,7 +24,8 @@ import {
 // Real PJSUA2 dialogs through the staged PBX and the image's main().
 // Synthetic external boundaries are identity, geocoding and native sockets.
 import { createServer as createHttpServer } from "node:http";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { createCorrelationHasher } from "../evidence/validate.mjs";
 import { isDeepStrictEqual } from "node:util";
 import { wholeRecords, callerRtp } from "../faults/isolated/media.mjs";
 import { once } from "node:events";
@@ -1055,6 +1057,7 @@ async function runBooking({
   const trace = {
     candidateSha,
     run: digestBytes(runId),
+    namespace: current.runNamespaceHash,
     uncovered: material.rows
       .filter((row) => !row.media)
       .map((row) => row.branch),
@@ -1321,6 +1324,17 @@ async function runBooking({
     );
     trace.session = digestBytes(slot.voice_session_id);
     trace.apiCall = digestBytes(slot.call_id);
+    const hash = createCorrelationHasher(randomBytes(32));
+    trace.identity = {
+      runIdHash: hash("run", runId),
+      collectorIdHash: hash("collector", "compose-vm"),
+      correlation: {
+        attemptIdHash: hash("attempt", runId),
+        callIdHash: hash("sip_call", callId),
+        workerSessionIdHash: hash("worker_session", slot.voice_session_id),
+        channelIdHash: hash("channel", links.caller),
+      },
+    };
     const exchanges = current.observer.exchanges;
     const [ack, ...others] = exchanges.filter(
       (e) =>
@@ -1534,19 +1548,24 @@ async function runBooking({
           : confirmation.status === "passed"),
       "booking_interrupted",
     );
-    const readPair = async (receipt) =>
-      readPairedRecording({
+    const readPair = async (receipt) => {
+      const journal = await new modules.VoiceBookingRepository(
+        run.database,
+      ).readRecordingContinuation(armed.session);
+      const objects = current.recordingStore.objects;
+      const paired = await readPairedRecording({
         modules,
-        objects: current.recordingStore.objects,
-        journal: await new modules.VoiceBookingRepository(
-          run.database,
-        ).readRecordingContinuation(armed.session),
+        objects,
+        journal,
         brandId: fixture.brandId,
         disclosure: disclosed.disclosure,
         audio: disclosure.audio,
         recordingRefSha256: receipt.recordingRefSha256,
         closureSha256: receipt.closure,
       });
+      if (receipt === trace) saveRecording(directory, journal, objects, paired);
+      return paired;
+    };
     if (booked.status === "passed") {
       const ends = current.events
         .slice(offset)
@@ -1575,7 +1594,14 @@ async function runBooking({
     return {
       booked,
       async verifyDispatch(dispatchSignal) {
-        const dispatchTrace = { call: trace.call, session: trace.session };
+        const dispatchTrace = {
+          call: trace.call,
+          session: trace.session,
+          run: trace.run,
+          candidateSha,
+          namespace: trace.namespace,
+          bookingSha256: digestBytes(readFileSync(directory + "/booking.json")),
+        };
         try {
           const result = await readback.dispatch(
             dispatchSignal,

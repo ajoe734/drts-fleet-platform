@@ -1,8 +1,17 @@
 // Local COMPOSE only. Observe the isolated socket without changing either
 // direction. The peer represents speech with markers, so even a byte-exact
 // match is transport evidence only. No transcript or live credit is inferred.
-import { readFileSync } from "node:fs";
-import { digestBytes } from "../evidence/format.mjs";
+import { readFileSync, writeFileSync, lstatSync, realpathSync } from "node:fs";
+import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import {
+  artifactRef,
+  digestBytes,
+  DETERMINISTIC,
+  manifestSha256,
+  VERSION,
+} from "../evidence/format.mjs";
 import { canonical } from "../faults/isolated/provider-peer.mjs";
 import { wholeRecords } from "../faults/isolated/media.mjs";
 import { readUdpDatagrams } from "../rtp/pbx-capture.mjs";
@@ -218,4 +227,350 @@ export function replyComplete(frames, notes, offset, sha256) {
     "unexpected_booking_response",
   );
   return speech[1];
+}
+
+// The versioned recording store is removed with the Worker. Retain just
+// the two tracks checked by readPairedRecording, never arbitrary objects.
+export function saveRecording(directory, journal, objects, paired) {
+  for (const direction of ["inbound", "outbound"]) {
+    const segments = journal
+      .filter((e) => e.kind === "segment" && e.payload.channel === direction)
+      .map((e) => e.payload)
+      .sort((a, b) => a.startMs - b.startMs);
+    const pcm = Buffer.concat(
+      segments.map((s) => {
+        const versions = objects.filter(
+          (o) => o.key === s.objectKey && o.versionId === s.objectVersion,
+        );
+        need(versions.length === 1, "recording_version");
+        return versions[0].body;
+      }),
+    );
+    need(
+      pcm.length === paired.durationMs * 16 &&
+        digestBytes(pcm) === paired[direction + "Sha256"],
+      "recording_track",
+    );
+    writeFileSync(join(directory, direction + ".pcm"), pcm, {
+      flag: "wx",
+      mode: 0o600,
+    });
+  }
+}
+
+export function checkSameBooking(scope, entry, booking, dispatch) {
+  const run = digestBytes(entry.runId);
+  const proof = booking.returnProof;
+  const t = proof?.transport;
+  const [request, answer] = booking.caller;
+  need(
+    scope.provider === "deterministic" &&
+      scope.evidenceClass === DETERMINISTIC &&
+      scope.profile === entry.profile &&
+      scope.candidateSha === entry.candidateSha &&
+      entry.status === "blocked" &&
+      entry.liveAuthorized === false &&
+      entry.livePasses === 0 &&
+      entry.firstFailure === null &&
+      !entry.unsettledStepId &&
+      entry.lateArrivals.length === 0 &&
+      isDeepStrictEqual(
+        entry.cleanup,
+        ["provider", "worker", "asterisk", "api_db"].map((id) => ({
+          id,
+          status: "released",
+        })),
+      ),
+    "unclean_booking_run",
+  );
+  need(
+    [booking, dispatch].every(
+      (x) =>
+        x.run === run &&
+        x.namespace === scope.runNamespaceHash &&
+        x.candidateSha === scope.candidateSha,
+    ) &&
+      booking.liveAuthorized === false &&
+      booking.livePasses === 0 &&
+      proof?.status === "blocked" &&
+      proof.caseResult === null &&
+      proof.livePasses === 0 &&
+      proof.reason === "transport_only" &&
+      proof.missing.includes("independent_recognition") &&
+      t?.candidateSha === scope.candidateSha &&
+      t.run_sha256 === run &&
+      t.call_sha256 === booking.call &&
+      t.session_sha256 === booking.session &&
+      t.confirmation_sha256 === booking.confirmation &&
+      t.order_sha256 === booking.order &&
+      t.proposal_sha256 === booking.proposal &&
+      dispatch.offer.proposal_sha256 === booking.proposal &&
+      t.pcap_sha256 === booking.pcap &&
+      t.caller_sha256 === booking.uaToPbx.sha256 &&
+      t.callee_sha256 === booking.pbxToUa.sha256 &&
+      t.ua_sha256 === booking.reply.sha256 &&
+      t.api_ms < t.speech_start_ms &&
+      t.speech_start_ms < t.speech_end_ms &&
+      t.speech_end_ms * 1000 < t.bye_us,
+    "cross_run_return",
+  );
+  need(
+    booking.caller.length === 2 &&
+      request.branch === "request" &&
+      answer.branch === "confirm" &&
+      booking.caller.every(
+        (r, i) =>
+          r.status === "sent" &&
+          !r.simulation &&
+          r.call_sha256 === booking.call &&
+          r.channel_sha256 === booking.channel &&
+          r.session_sha256 === booking.session &&
+          r.db_call_sha256 === booking.apiCall &&
+          r.transcoded_sha256 === booking.clips[i],
+      ) &&
+      answer.played_sha256 === request.transcoded_sha256 &&
+      answer.confirmation_sha256 === booking.confirmation &&
+      answer.proposal_sha256 === booking.proposal &&
+      answer.received_sha256 === answer.rendered_sha256 &&
+      request.at_ms <= answer.presented_ms &&
+      answer.presented_ms <= answer.started_ms &&
+      answer.started_ms < answer.completed_ms &&
+      answer.completed_ms <= answer.armed_ms &&
+      answer.armed_ms <= answer.at_ms &&
+      answer.ended_ms <= answer.at_ms &&
+      answer.speech_id !== booking.reply.id,
+    "cross_run_caller",
+  );
+}
+
+// Keep the technical snapshot separate from DEV-36's signed LIVE store.
+// The runner calls this only after the entry point and both controls have
+// finished cleanup. The manifest reader and 86-case report verify the bytes.
+export async function archiveDiagnostic(parent, directory, scope, entry, pbx) {
+  const { publishBundle, readBundle } = await import("../evidence/store.mjs");
+  const { runReport } =
+    await import("../../../unit/voice-audio-report/run-report.mjs");
+  const { confirmedBooking, readBookingCapture } =
+    await import("./booking-consent.mjs");
+  const files = new Map();
+  const add = (name, bytes, expected) => {
+    const sha = digestBytes(bytes);
+    need(!files.has(name) && (!expected || sha === expected), "archive_digest");
+    files.set(name, bytes);
+    return artifactRef(sha);
+  };
+  const load = (name, expected) => {
+    const path = join(directory, name);
+    const stat = lstatSync(path);
+    need(
+      realpathSync(path) === path &&
+        stat.isFile() &&
+        stat.nlink === 1 &&
+        stat.uid === process.getuid() &&
+        stat.size > 0 &&
+        stat.size < 16 * 1024 * 1024,
+      "archive_source",
+    );
+    return add(name, readFileSync(path), expected);
+  };
+  const dispatchRef = load("dispatch.json");
+  const dispatch = JSON.parse(files.get("dispatch.json"));
+  const bookingRef = load("booking.json", dispatch.bookingSha256);
+  const booking = JSON.parse(files.get("booking.json"));
+  need(confirmedBooking(booking, dispatch), "archive_booking");
+  checkSameBooking(scope, entry, booking, dispatch);
+  const capture = load("booking.pcap", booking.pcap);
+  const media = readBookingCapture(files.get("booking.pcap"));
+  need(
+    digestBytes(media.callId) === booking.call &&
+      media.event.digit === booking.consent.digit &&
+      media.event.durationMs === booking.consent.durationMs,
+    "archive_dialog",
+  );
+  const [request, answer] = booking.caller;
+  const heard = (id, hash) => {
+    need(Number.isSafeInteger(id) && id > 0, "archive_speech");
+    return load("heard-" + id + ".wav", hash);
+  };
+  const tracks = ["uaToPbx", "pbxToUa"].map((k) => {
+    need(digestBytes(media[k].wav) === booking[k].sha256, "archive_track");
+    return load("booking-" + k + ".wav", booking[k].sha256);
+  });
+  const recorded = ["inbound", "outbound"].map((k) =>
+    load(k + ".pcm", booking.paired[k + "Sha256"]),
+  );
+  const corpus = new URL("../../../fixtures/voice-audio-e2e/", import.meta.url);
+  const manifest = JSON.parse(readFileSync(new URL("manifest.json", corpus)));
+  need(manifestSha256(manifest) === scope.corpusSha256, "archive_corpus");
+  const inputs = [request, answer].flatMap((row, i) => {
+    const id = ["utt_b01_01", "utt_b01_02"][i];
+    const source = manifest.utterances.find(
+      (t) => t.case_id === "VA-B01" && t.turn_id === id,
+    );
+    return ["original", "transcoded"].map((k) => {
+      need(row[k + "_sha256"] === source[k].sha256, "archive_clip");
+      return add(
+        id + (k === "original" ? ".wav" : ".pcmu"),
+        readFileSync(new URL(source[k].location, corpus)),
+        source[k].sha256,
+      );
+    });
+  });
+  add("modules.json", pbx, scope.pbxModuleManifest.sha256);
+  const executionRef = add(
+    "vm.json",
+    Buffer.from(
+      JSON.stringify({
+        environment: "isolated development VM",
+        run: booking.run,
+        candidateSha: entry.candidateSha,
+        smokePlanSha256: entry.smokePlanSha256,
+        results: entry.results,
+        cleanup: entry.cleanup,
+        liveAuthorized: false,
+        livePasses: 0,
+      }),
+    ),
+  );
+  const { runIdHash, collectorIdHash, correlation } = booking.identity;
+  const plan = {
+    version: VERSION,
+    cases: [
+      {
+        caseId: "VA-B01",
+        audioSource: "synthetic_tts",
+        tools: [
+          "resolve_location",
+          "prepare_booking",
+          "present_confirmation",
+          "respond_to_confirmation",
+        ].map((name) => ({ name, outcome: "succeeded" })),
+        geo: true,
+        dispatch: "assignment",
+        handoff: "none",
+        minIndependentRaters: 1,
+      },
+    ],
+  };
+  const pins = {
+    scopeSha256: manifestSha256(scope),
+    planSha256: manifestSha256(plan),
+  };
+  const endedAt = new Date().toISOString();
+  // These are file verification checkpoints. No synthetic speech is marked
+  // as a semantic pass. SIP times come from the capture itself.
+  const atMs = Date.parse(endedAt) - media.inviteMs;
+  const checkpoint = (stage, trace) => ({ stage, atMs, result: "pass", trace });
+  const record = {
+    version: VERSION,
+    scopeSha256: pins.scopeSha256,
+    runIdHash,
+    caseId: "VA-B01",
+    status: "blocked",
+    blocker: {
+      stage: "DIALOGUE_SEMANTICS",
+      reason: "missing_evidence",
+      unblockEvidence: bookingRef,
+    },
+    execution: {
+      startedAt: new Date(media.inviteMs).toISOString(),
+      endedAt,
+      collectorIdHash,
+      correlation,
+      hostedExecution: executionRef,
+      observed: {
+        sip: {
+          source: "sip_ua",
+          callIdHash: correlation.callIdHash,
+          inviteMs: 0,
+          answeredMs: media.answeredMs - media.inviteMs,
+          answerStatus: 200,
+          endedMs: media.endedMs - media.inviteMs,
+          hangupCause: media.hangupCause,
+          trace: capture,
+        },
+      },
+      checkpoints: [
+        ...inputs.map((ref) => checkpoint("RTP_INGRESS", ref)),
+        ...[
+          ...tracks,
+          ...recorded,
+          heard(answer.speech_id, answer.heard_sha256),
+          heard(booking.reply.id, booking.reply.sha256),
+        ].map((ref) => checkpoint("PBX_MEDIA", ref)),
+        checkpoint("TRANSACTION_RECEIPT", bookingRef),
+        checkpoint("DISPATCH", dispatchRef),
+      ],
+    },
+  };
+  const run = {
+    version: VERSION,
+    runIdHash,
+    scope,
+    planSha256: pins.planSha256,
+    cases: [{ caseId: record.caseId, caseSha256: manifestSha256(record) }],
+  };
+  const staging = await mkdtemp(join(parent, ".diagnostic-"));
+  try {
+    const store = join(staging, "manifests");
+    const { runSha256 } = await publishBundle(
+      store,
+      { run, plan, cases: [record] },
+      pins,
+    );
+    const stored = await readBundle(store, runSha256, pins);
+    const bundle = { run: stored.run, plan: stored.plan, cases: stored.cases };
+    const artifacts = [];
+    const write = (name, bytes) =>
+      writeFile(join(staging, name), bytes, { flag: "wx", mode: 0o600 });
+    for (const [file, bytes] of files) {
+      const sha256 = digestBytes(bytes);
+      artifacts.push({ file, sha256, immutable_ref: artifactRef(sha256).uri });
+      await write(file, bytes);
+    }
+    const index = {
+      version: 1,
+      artifacts,
+      audioAttempts: [
+        {
+          bundle,
+          pins,
+          runSha256,
+          attemptedAt: endedAt,
+          profile: scope.profile,
+          candidateSha: scope.candidateSha,
+        },
+      ],
+    };
+    await write("index.json", JSON.stringify(index));
+    const report = await runReport([staging]);
+    need(report.status === 0, "diagnostic_report");
+    const result = JSON.parse(report.stdout);
+    const scopes = result.cases.find((c) => c.caseId === "VA-B01").byScope;
+    const attempt = scopes[0]?.attempts[0];
+    need(
+      result.denominator === 86 &&
+        result.liveAuthorized === false &&
+        result.livePasses === 0 &&
+        scopes.length === 1 &&
+        scopes[0].attempts.length === 1 &&
+        attempt.artifactsVerified === true &&
+        attempt.runIdHash === runIdHash &&
+        attempt.formalStatus === "blocked" &&
+        attempt.blockerStage === "DIALOGUE_SEMANTICS",
+      "diagnostic_status",
+    );
+    await write("report.json", report.stdout);
+    await rename(staging, join(parent, "diagnostic"));
+    return {
+      runSha256,
+      files: files.size,
+      reportSha256: digestBytes(report.stdout),
+      liveAuthorized: false,
+      livePasses: 0,
+    };
+  } catch (error) {
+    await rm(staging, { recursive: true, force: true });
+    throw error;
+  }
 }

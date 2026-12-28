@@ -11,6 +11,7 @@ import {
   digestBytes,
   manifestSha256,
 } from "../evidence/format.mjs";
+import { archiveDiagnostic } from "./booking-integration.mjs";
 import { confirmedBooking } from "./booking-consent.mjs";
 import { verifyRejection } from "./rejection-call.mjs";
 import { SMOKE_STEP_IDS } from "./smoke-plan.mjs";
@@ -377,6 +378,7 @@ const checks = {
   measuredAll: Object.keys(fields).length === 19 && !missing.length,
   cleanAfterMeasurement: isDeepStrictEqual(before, afterLifecycle),
 };
+let frozen;
 let entryPoint = null;
 let negative = null;
 let rejection = null;
@@ -384,7 +386,7 @@ if (Object.values(checks).every(Boolean)) {
   const measured = Object.fromEntries(
     Object.entries(fields).map(([name, field]) => [name, field.value]),
   );
-  const frozen = {
+  frozen = {
     ...scope,
     ...measured,
     runNamespaceHash: randomBytes(32).toString("hex"),
@@ -492,7 +494,37 @@ try {
 checks.nothingWrittenToStdout = stdoutWrites === 0;
 checks.nothingLeftAtTheEnd = isDeepStrictEqual(before, after);
 checks.noSecretInEvidence = filesWithSecrets(evidence).length === 0;
+let diagnosticArchive = null;
+let archiveFailure = null;
+if (Object.values(checks).every(Boolean)) {
+  try {
+    const { stdout: pbx } = await run(
+      "tar",
+      [
+        "-xzOf",
+        env.VOICE_COMPOSE_PBX_PACKAGE,
+        "opt/drts-pbx/share/drts-build.json",
+      ],
+      { encoding: "buffer", timeout: 10000 },
+    );
+    diagnosticArchive = await archiveDiagnostic(
+      evidence,
+      `${env.VOICE_COMPOSE_LOGS}/call-${entryPoint.runId}`,
+      frozen,
+      entryPoint,
+      pbx,
+    );
+  } catch (error) {
+    archiveFailure = /^[a-z_]+$/u.test(error?.code)
+      ? error.code
+      : "archive_failed";
+  }
+}
+checks.privateDiagnostic = Boolean(diagnosticArchive);
+checks.noSecretInEvidence &&= filesWithSecrets(evidence).length === 0;
 save("receipt.json", {
+  diagnosticArchive,
+  archiveFailure,
   startedAt,
   finishedAt: new Date().toISOString(),
   candidateSha,
@@ -511,6 +543,7 @@ console.log(
   JSON.stringify(
     {
       failed,
+      archiveFailure,
       missing,
       acquire: lifecycle.firstFailure,
       formal: entryPoint?.firstFailure,
