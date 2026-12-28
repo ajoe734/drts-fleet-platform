@@ -4871,6 +4871,7 @@ describe("paired carrier media start phase", () => {
 
   function createPairedGatewayFixture(options?: {
     paired?: boolean;
+    deferSocketClose?: boolean;
     admitImpl?: (dnis: string, providerCallId: string) => PbxCallAdmission;
   }) {
     const baseAri = new FakeAriClient();
@@ -4886,6 +4887,21 @@ describe("paired carrier media start phase", () => {
     });
     const mediaSockets: FakePbxWebSocket[] = [];
     const ariSockets: FakePbxWebSocket[] = [];
+    const mediaSocketFactory: PbxWebSocketFactory = options?.deferSocketClose
+      ? (url: string) => {
+          class DeferredCloseWebSocket extends FakePbxWebSocket {
+            override close(code?: number, reason?: string): void {
+              this.closed = true;
+              this.closeCode = code;
+              this.closeReason = reason;
+            }
+          }
+          const socket = new DeferredCloseWebSocket();
+          socket.url = url;
+          mediaSockets.push(socket);
+          return socket;
+        }
+      : fakePbxWebSocketFactory(mediaSockets);
     const admission: PbxAdmissionPort = {
       async admitCall(input) {
         if (options?.admitImpl) {
@@ -4916,7 +4932,7 @@ describe("paired carrier media start phase", () => {
       },
       ari,
       admission,
-      fakePbxWebSocketFactory(mediaSockets),
+      mediaSocketFactory,
       fakePbxWebSocketFactory(ariSockets),
     );
     gateway.start();
@@ -5371,6 +5387,327 @@ describe("paired carrier media start phase", () => {
         ),
       ).toBeUndefined();
       expect(discarded).not.toHaveBeenCalled();
+      expect(countBinaryFrames(mediaSockets[1]!)).toBe(2);
+      gateway.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Reopen Finding 2 (DEV-41 integrated): late close/error/binary on superseded socket
+  it.each([
+    { trigger: "close" as const, deferSocketClose: false },
+    { trigger: "close" as const, deferSocketClose: true },
+    { trigger: "error" as const, deferSocketClose: false },
+    { trigger: "error" as const, deferSocketClose: true },
+  ])(
+    "isolates late socket $trigger (deferSocketClose=$deferSocketClose) after same-ID paired re-entry without closing replacement or emitting media.closed",
+    async ({ trigger, deferSocketClose }) => {
+      vi.useFakeTimers({
+        now: Date.parse("2026-12-27T00:00:01.000Z"),
+        toFake: ["Date", "setTimeout", "clearTimeout"],
+      });
+      try {
+        const {
+          ari,
+          gateway,
+          mediaSockets,
+          fireAri,
+          sendMediaStart,
+          countBinaryFrames,
+        } = createPairedGatewayFixture({ deferSocketClose });
+        const mediaClosed = vi.fn();
+        gateway.on("media.closed", mediaClosed);
+
+        const first = inboundStasisStart("chan-1", LINE_BINDING.dnis, "");
+        first.channel.creationtime = "2026-12-27T00:00:00.000Z";
+        await fireAri(first);
+        await vi.advanceTimersByTimeAsync(24);
+        await flushAsync();
+        expect(mediaSockets).toHaveLength(1);
+        await fireAri(
+          externalMediaStasisStart(
+            { id: "em-1", name: "WebSocket/conn-em-1/1" },
+            "session-1",
+          ),
+        );
+        sendMediaStart(mediaSockets[0]!, "conn-em-1");
+
+        const removeGate = deferred<void>();
+        const origRemove =
+          FakeAriClient.prototype.removeChannelFromBridge.bind(ari);
+        let gated = true;
+        ari.removeChannelFromBridge = async (bridgeId, channelId) => {
+          if (gated && channelId === "chan-1") {
+            gated = false;
+            ari.calls.push(`removeFromBridge:${bridgeId}:${channelId}`);
+            await removeGate.promise;
+            ari.bridgeMembership.get(bridgeId)?.delete(channelId);
+            return;
+          }
+          return origRemove(bridgeId, channelId);
+        };
+
+        await vi.advanceTimersByTimeAsync(6);
+        await fireAri({
+          type: "StasisEnd",
+          application: first.application,
+          channel: first.channel,
+          timestamp: "2026-12-27T00:00:01.030Z",
+        });
+
+        await vi.advanceTimersByTimeAsync(1);
+        const second = inboundStasisStart("chan-1", LINE_BINDING.dnis, "");
+        second.channel.creationtime = "2026-12-27T00:00:01.031Z";
+        await fireAri(second);
+        await vi.advanceTimersByTimeAsync(13);
+        await flushAsync();
+        expect(mediaSockets).toHaveLength(2);
+        await fireAri(
+          externalMediaStasisStart(
+            { id: "em-2", name: "WebSocket/conn-em-2/1" },
+            "session-1",
+          ),
+        );
+        sendMediaStart(mediaSockets[1]!, "conn-em-2");
+
+        const discarded = vi.fn();
+        expect(
+          gateway.sendAudio(
+            "session-1",
+            new Uint8Array(160).fill(1),
+            undefined,
+            discarded,
+          ),
+        ).toBeUndefined();
+        expect(discarded).not.toHaveBeenCalled();
+        expect(countBinaryFrames(mediaSockets[1]!)).toBe(1);
+
+        removeGate.resolve();
+        await flushAsync();
+        await flushAsync();
+
+        if (trigger === "close") {
+          mediaSockets[0]!.close(1000);
+          if (deferSocketClose) {
+            mediaSockets[0]!.fire("close", { code: 1000 });
+          }
+        } else {
+          mediaSockets[0]!.fire("error");
+        }
+
+        expect(mediaClosed).not.toHaveBeenCalled();
+        expect(mediaSockets[0]!.closed).toBe(true);
+        expect(mediaSockets[0]!.sent).toContain("HANGUP");
+        expect(mediaSockets[1]!.closed).toBe(false);
+        expect(
+          gateway.controller.isMediaConnectionCurrent("session-1", "conn-em-2"),
+        ).toBe(true);
+        expect(
+          gateway.sendAudio(
+            "session-1",
+            new Uint8Array(160).fill(2),
+            undefined,
+            discarded,
+          ),
+        ).toBeUndefined();
+        expect(discarded).not.toHaveBeenCalled();
+        expect(countBinaryFrames(mediaSockets[1]!)).toBe(2);
+        gateway.stop();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([false, true] as const)(
+    "drops late binary audio from superseded socket (deferSocketClose=%s) after same-ID paired re-entry",
+    async (deferSocketClose) => {
+      vi.useFakeTimers({
+        now: Date.parse("2026-12-27T00:00:01.000Z"),
+        toFake: ["Date", "setTimeout", "clearTimeout"],
+      });
+      try {
+        const {
+          ari,
+          gateway,
+          mediaSockets,
+          fireAri,
+          sendMediaStart,
+          countBinaryFrames,
+        } = createPairedGatewayFixture({ deferSocketClose });
+        const inboundAudio = vi.fn();
+        const mediaClosed = vi.fn();
+        gateway.on("audio.inbound", inboundAudio);
+        gateway.on("media.closed", mediaClosed);
+
+        const first = inboundStasisStart("chan-1", LINE_BINDING.dnis, "");
+        first.channel.creationtime = "2026-12-27T00:00:00.000Z";
+        await fireAri(first);
+        await vi.advanceTimersByTimeAsync(24);
+        await flushAsync();
+        await fireAri(
+          externalMediaStasisStart(
+            { id: "em-1", name: "WebSocket/conn-em-1/1" },
+            "session-1",
+          ),
+        );
+        sendMediaStart(mediaSockets[0]!, "conn-em-1");
+
+        const removeGate = deferred<void>();
+        const origRemove =
+          FakeAriClient.prototype.removeChannelFromBridge.bind(ari);
+        let gated = true;
+        ari.removeChannelFromBridge = async (bridgeId, channelId) => {
+          if (gated && channelId === "chan-1") {
+            gated = false;
+            ari.calls.push(`removeFromBridge:${bridgeId}:${channelId}`);
+            await removeGate.promise;
+            ari.bridgeMembership.get(bridgeId)?.delete(channelId);
+            return;
+          }
+          return origRemove(bridgeId, channelId);
+        };
+
+        await vi.advanceTimersByTimeAsync(6);
+        await fireAri({
+          type: "StasisEnd",
+          application: first.application,
+          channel: first.channel,
+          timestamp: "2026-12-27T00:00:01.030Z",
+        });
+
+        await vi.advanceTimersByTimeAsync(1);
+        const second = inboundStasisStart("chan-1", LINE_BINDING.dnis, "");
+        second.channel.creationtime = "2026-12-27T00:00:01.031Z";
+        await fireAri(second);
+        await vi.advanceTimersByTimeAsync(13);
+        await flushAsync();
+        await fireAri(
+          externalMediaStasisStart(
+            { id: "em-2", name: "WebSocket/conn-em-2/1" },
+            "session-1",
+          ),
+        );
+        sendMediaStart(mediaSockets[1]!, "conn-em-2");
+
+        const discarded = vi.fn();
+        expect(
+          gateway.sendAudio(
+            "session-1",
+            new Uint8Array(160).fill(1),
+            undefined,
+            discarded,
+          ),
+        ).toBeUndefined();
+        expect(countBinaryFrames(mediaSockets[1]!)).toBe(1);
+
+        removeGate.resolve();
+        await flushAsync();
+        await flushAsync();
+
+        mediaSockets[0]!.fire("message", {
+          data: new Uint8Array(160).fill(0xaa),
+        });
+        mediaSockets[1]!.fire("message", {
+          data: new Uint8Array(160).fill(0x55),
+        });
+
+        expect(mediaClosed).not.toHaveBeenCalled();
+        expect(inboundAudio).toHaveBeenCalledTimes(1);
+        expect(inboundAudio).toHaveBeenCalledWith({
+          sessionId: "session-1",
+          chunk: new Uint8Array(160).fill(0x55),
+        });
+        expect(
+          gateway.sendAudio(
+            "session-1",
+            new Uint8Array(160).fill(2),
+            undefined,
+            discarded,
+          ),
+        ).toBeUndefined();
+        expect(discarded).not.toHaveBeenCalled();
+        expect(countBinaryFrames(mediaSockets[1]!)).toBe(2);
+        gateway.stop();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("delivers both frames on replacement socket when prior socket closes before re-entry (Finding 2 control)", async () => {
+    vi.useFakeTimers({
+      now: Date.parse("2026-12-27T00:00:01.000Z"),
+      toFake: ["Date", "setTimeout", "clearTimeout"],
+    });
+    try {
+      const {
+        gateway,
+        mediaSockets,
+        fireAri,
+        sendMediaStart,
+        countBinaryFrames,
+      } = createPairedGatewayFixture();
+      const mediaClosed = vi.fn();
+      gateway.on("media.closed", mediaClosed);
+
+      const first = inboundStasisStart("chan-1", LINE_BINDING.dnis, "");
+      first.channel.creationtime = "2026-12-27T00:00:00.000Z";
+      await fireAri(first);
+      await vi.advanceTimersByTimeAsync(24);
+      await flushAsync();
+      await fireAri(
+        externalMediaStasisStart(
+          { id: "em-1", name: "WebSocket/conn-em-1/1" },
+          "session-1",
+        ),
+      );
+      sendMediaStart(mediaSockets[0]!, "conn-em-1");
+
+      await vi.advanceTimersByTimeAsync(6);
+      mediaSockets[0]!.close(1000);
+      await fireAri({
+        type: "StasisEnd",
+        application: first.application,
+        channel: first.channel,
+        timestamp: "2026-12-27T00:00:01.030Z",
+      });
+      const priorClosedCount = mediaClosed.mock.calls.length;
+
+      await vi.advanceTimersByTimeAsync(1);
+      const second = inboundStasisStart("chan-1", LINE_BINDING.dnis, "");
+      second.channel.creationtime = "2026-12-27T00:00:01.031Z";
+      await fireAri(second);
+      await vi.advanceTimersByTimeAsync(13);
+      await flushAsync();
+      await fireAri(
+        externalMediaStasisStart(
+          { id: "em-2", name: "WebSocket/conn-em-2/1" },
+          "session-1",
+        ),
+      );
+      sendMediaStart(mediaSockets[1]!, "conn-em-2");
+
+      const discarded = vi.fn();
+      expect(
+        gateway.sendAudio(
+          "session-1",
+          new Uint8Array(160).fill(7),
+          undefined,
+          discarded,
+        ),
+      ).toBeUndefined();
+      expect(
+        gateway.sendAudio(
+          "session-1",
+          new Uint8Array(160).fill(8),
+          undefined,
+          discarded,
+        ),
+      ).toBeUndefined();
+      expect(discarded).not.toHaveBeenCalled();
+      expect(mediaClosed).toHaveBeenCalledTimes(priorClosedCount);
       expect(countBinaryFrames(mediaSockets[1]!)).toBe(2);
       gateway.stop();
     } finally {
@@ -6234,8 +6571,14 @@ describe("paired carrier media start phase", () => {
         toFake: ["Date", "setTimeout", "clearTimeout"],
       });
       try {
-        const { ari, gateway, mediaSockets, fireAri, sendMediaStart } =
-          createPairedGatewayFixture();
+        const {
+          ari,
+          gateway,
+          mediaSockets,
+          fireAri,
+          sendMediaStart,
+          countBinaryFrames,
+        } = createPairedGatewayFixture();
         const em1BridgeGate = deferred<void>();
         if (mode === "delayed_add_to_bridge") {
           ari.addToBridgeGate = {
@@ -6246,9 +6589,11 @@ describe("paired carrier media start phase", () => {
         const attached = vi.fn();
         const mediaStarted = vi.fn();
         const mediaReady = vi.fn();
+        const mediaClosed = vi.fn();
         gateway.on("call.media_attached", attached);
         gateway.on("media.started", mediaStarted);
         gateway.on("media.ready", mediaReady);
+        gateway.on("media.closed", mediaClosed);
 
         const first = inboundStasisStart("chan-1", LINE_BINDING.dnis, "");
         first.channel.creationtime = "2026-12-27T00:00:00.000Z";
@@ -6300,8 +6645,8 @@ describe("paired carrier media start phase", () => {
           await flushAsync();
           await flushAsync();
         }
-        // Directly exercise controller text frame handling so we don't trip
-        // DEV-41's pbx-gateway.ts onClosed callback isolation bug.
+        // Exercise full socket-level late MEDIA_START as well as direct controller check.
+        sendMediaStart(mediaSockets[0]!, "conn-em-1");
         expect(
           gateway.controller.handleExternalMediaTextFrame(
             "conn-em-1",
@@ -6315,12 +6660,24 @@ describe("paired carrier media start phase", () => {
           ),
         ).toEqual({ kind: "rejected", reason: "unknown_connection_id" });
 
+        expect(mediaClosed).not.toHaveBeenCalled();
         expect(attached).toHaveBeenCalledTimes(1);
         expect(mediaStarted).toHaveBeenCalledTimes(1);
         expect(mediaReady).toHaveBeenCalledTimes(1);
         expect(
           gateway.controller.isMediaConnectionCurrent("session-1", "conn-em-2"),
         ).toBe(true);
+        const discarded = vi.fn();
+        expect(
+          gateway.sendAudio(
+            "session-1",
+            new Uint8Array(160).fill(3),
+            undefined,
+            discarded,
+          ),
+        ).toBeUndefined();
+        expect(discarded).not.toHaveBeenCalled();
+        expect(countBinaryFrames(mediaSockets[1]!)).toBe(1);
         expect(ari.hungUp).toContain("em-1");
         gateway.stop();
       } finally {
@@ -6383,8 +6740,8 @@ describe("paired carrier media start phase", () => {
     }
   });
 
-  // Reopen Finding 4A (controller half): stop() cancels paired wait and reclaims late create response
-  it("cancels paired wait and never creates ExternalMedia after controller.stop()", async () => {
+  // Reopen Finding 4A (DEV-41 integrated): gateway.stop() cancels paired wait and reclaims late create response
+  it("cancels paired wait and never creates ExternalMedia after gateway.stop()", async () => {
     vi.useFakeTimers({
       now: Date.parse("2026-12-27T00:00:01.000Z"),
       toFake: ["Date", "setTimeout", "clearTimeout"],
@@ -6401,9 +6758,11 @@ describe("paired carrier media start phase", () => {
       await vi.advanceTimersByTimeAsync(3);
       expect(vi.getTimerCount()).toBe(1);
 
-      gateway.controller.beginDrain();
-      gateway.controller.stop();
+      const timedOut = await gateway.drain(0, () => false);
+      expect(timedOut).toBe(true);
       gateway.stop();
+      expect(gateway.status.ariConnected).toBe(false);
+      expect(gateway.controller.isStopped).toBe(true);
       expect(vi.getTimerCount()).toBe(0);
 
       await vi.advanceTimersByTimeAsync(30);
@@ -6420,7 +6779,7 @@ describe("paired carrier media start phase", () => {
     }
   });
 
-  it("reclaims late createExternalMediaChannel response without opening a socket after controller.stop()", async () => {
+  it("reclaims late createExternalMediaChannel response without opening a socket after gateway.stop()", async () => {
     vi.useFakeTimers({
       now: Date.parse("2026-12-27T00:00:01.000Z"),
       toFake: ["Date", "setTimeout", "clearTimeout"],
@@ -6444,9 +6803,11 @@ describe("paired carrier media start phase", () => {
         ari.calls.filter((c) => c.startsWith("createExternalMedia:")),
       ).toEqual(["createExternalMedia:session-1:ulaw"]);
 
-      gateway.controller.beginDrain();
-      gateway.controller.stop();
+      const timedOut = await gateway.drain(0, () => false);
+      expect(timedOut).toBe(true);
       gateway.stop();
+      expect(gateway.status.ariConnected).toBe(false);
+      expect(gateway.controller.isStopped).toBe(true);
 
       createGate.resolve({
         id: "em-1",
@@ -6465,9 +6826,9 @@ describe("paired carrier media start phase", () => {
     }
   });
 
-  // Reopen Finding 4B (real timers, controller half): drain(25) times out -> stop() -> release gate
+  // Reopen Finding 4B (real timers, DEV-41 integrated): drain(25) times out -> gateway.stop() -> release gate
   it.each(["carrier_add", "create_external_media"] as const)(
-    "blocks orphan media under real timers when drain(25) times out and controller.stop() runs before %s resolves",
+    "blocks orphan media under real timers when drain(25) times out and gateway.stop() runs before %s resolves",
     async (pauseAt) => {
       const { ari, gateway, mediaSockets, fireAri } =
         createPairedGatewayFixture({
@@ -6496,8 +6857,9 @@ describe("paired carrier media start phase", () => {
 
       const timedOut = await gateway.drain(25, () => false);
       expect(timedOut).toBe(true);
-      gateway.controller.stop();
       gateway.stop();
+      expect(gateway.status.ariConnected).toBe(false);
+      expect(gateway.controller.isStopped).toBe(true);
 
       if (pauseAt === "carrier_add") {
         addGate.resolve();
