@@ -1317,6 +1317,7 @@ describe("session switch and refresh isolation across drivers", () => {
   it.each([
     ["signed out", "running"],
     ["B saved", "running"],
+    ["B saved", "tracking starts late"],
     ["B writes rejected", "running"],
     ["B writes rejected", "restarted"],
     ["B writes rejected", "tracking starts late"],
@@ -1329,13 +1330,18 @@ describe("session switch and refresh isolation across drivers", () => {
       const ctrl = serveBothDrivers();
       const { driver, heartbeat } = await setupMultiDriver();
       const key = "drts.driver.locationSampleBoundary";
-      const rejectBoundaryWrite = (name: string, _value: string, commit: () => void) => {
+      const rejectBoundaryWrite = (
+        name: string,
+        _value: string,
+        commit: () => void,
+      ) => {
         if (name === key) throw new Error("Boundary storage unavailable");
         commit();
       };
       await arriveAt(1);
       vi.setSystemTime(START + 41_000);
-      if (interval === "logout and B writes rejected") phone.onSetItem = rejectBoundaryWrite;
+      if (interval === "logout and B writes rejected")
+        phone.onSetItem = rejectBoundaryWrite;
       await driver.revokeDriverDeviceBinding();
       const savedA = phone.secureStore.get(key)!;
       if (interval !== "logout and B writes rejected") {
@@ -1351,11 +1357,17 @@ describe("session switch and refresh isolation across drivers", () => {
         if (interval === "B writes rejected") phone.onSetItem = rejectBoundaryWrite;
         vi.setSystemTime(START + 60_000);
         await driver.activateDriverDevice("activate-b");
-        expect((await heartbeat.syncDriverLocationHeartbeat(tripB)).status).toBe("active");
+        expect((await heartbeat.syncDriverLocationHeartbeat(tripB)).status).toBe(
+          "active",
+        );
         await arriveAt(2);
         expect(ctrl.stored.at(-1)).toMatchObject({
           owner: "drv-b",
-          item: { taskId: "task-b", lng: unowned.coords.longitude, recordedAt: new Date(t).toISOString() },
+          item: {
+            taskId: "task-b",
+            lng: unowned.coords.longitude,
+            recordedAt: new Date(t).toISOString(),
+          },
         });
         vi.setSystemTime(t + 1_000);
         await driver.revokeDriverDeviceBinding();
@@ -1367,10 +1379,16 @@ describe("session switch and refresh isolation across drivers", () => {
       vi.setSystemTime(t + 4_000);
       vi.resetModules();
       const active = await import("@/lib/api-client");
-      if (activation !== "tracking starts late") await import("../../lib/driver-location-heartbeat");
+      if (activation !== "tracking starts late")
+        await import("../../lib/driver-location-heartbeat");
       await active.initializeDriverIdentity();
       ctrl.setNextRegisterSession(
-        makeDriverSession("drv-a", "binding-a-2", "access-a-relogin-1", "refresh-a-relogin-1"),
+        makeDriverSession(
+          "drv-a",
+          "binding-a-2",
+          "access-a-relogin-1",
+          "refresh-a-relogin-1",
+        ),
       );
       vi.setSystemTime(t + 7_000);
       expect(await active.activateDriverDevice("activate-a")).toBe("activated");
@@ -1415,6 +1433,70 @@ describe("session switch and refresh isolation across drivers", () => {
       expect(rowsOnPhone()).toEqual([]);
     },
   );
+
+  it("keeps both gaps closed after two same-driver logins starting with a legacy logout record", async () => {
+    const ctrl = serveBothDrivers();
+    const { driver } = await setupMultiDriver();
+    await arriveAt(1);
+    const t = Date.now();
+    vi.setSystemTime(t + 1_000);
+    await driver.revokeDriverDeviceBinding();
+    const key = "drts.driver.locationSampleBoundary";
+    const legacy = JSON.parse(phone.secureStore.get(key)!);
+    delete legacy.registrationTimeMs;
+    delete legacy.previousSessions;
+    delete legacy.observedSamples;
+    phone.secureStore.set(key, JSON.stringify(legacy));
+
+    vi.resetModules();
+    const active = await import("@/lib/api-client");
+    await import("../../lib/driver-location-heartbeat");
+    await active.initializeDriverIdentity();
+    for (const [binding, offset] of [
+      ["binding-a-2", 3_000],
+      ["binding-a-3", 6_000],
+    ] as const) {
+      ctrl.setNextRegisterSession(
+        makeDriverSession(
+          "drv-a",
+          binding,
+          "access-a-relogin-1",
+          "refresh-a-relogin-1",
+        ),
+      );
+      vi.setSystemTime(t + offset);
+      await active.activateDriverDevice("activate-a");
+      if (binding === "binding-a-2") {
+        vi.setSystemTime(t + 4_000);
+        await active.revokeDriverDeviceBinding();
+      }
+    }
+    await settle();
+
+    vi.resetModules();
+    vi.setSystemTime(t + 8_000);
+    await (await import("@/lib/api-client")).initializeDriverIdentity();
+    const tracking = await import("../../lib/driver-location-heartbeat");
+    const trip = { driverId: "drv-a", taskId: "task-a-3", status: "on_trip" };
+    expect((await tracking.syncDriverLocationHeartbeat(trip)).status).toBe("active");
+    const gaps = [sampleAt(2, t + 2_000), sampleAt(4, t + 5_000)];
+    await phone.onLocations!({ data: { locations: gaps } });
+    expect(tracking.getLatestDriverLocationUpdate()).toBeNull();
+    // Neither delayed fix had been delivered to the App before logout.
+    for (const fix of [sampleAt(3, t + 500), sampleAt(5, t + 3_500)]) {
+      await phone.onLocations!({ data: { locations: [fix, ...gaps] } });
+      await settle();
+      expect(tracking.getLatestDriverLocationUpdate()?.longitude).toBe(
+        fix.coords.longitude,
+      );
+    }
+    expect(ctrl.stored.map(({ item }) => placeOf(item))).toEqual([
+      "place 1",
+      "place 3",
+      "place 5",
+    ]);
+    expect(rowsOnPhone()).toEqual([]);
+  });
 
   it.each(["running", "restarted"])(
     "keeps A's fixes out of B's watch and delayed batches when the corrected clock catches up (%s)",

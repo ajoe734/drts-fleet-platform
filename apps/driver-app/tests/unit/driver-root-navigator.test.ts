@@ -3478,7 +3478,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     }
   });
 
-  async function verifySameDriverReplay(fixOffsetMs: number) {
+  async function verifySameDriverReplay(fixOffsetMs: number, owned: boolean) {
     const startTime = Date.parse("2026-12-28T01:44:21.255Z");
     vi.useFakeTimers({ now: startTime, toFake: ["Date"] });
     const { DatabaseSync } = await import("node:sqlite");
@@ -3497,7 +3497,11 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
       getLastKnownPositionAsync: async () => {
         const offset = Date.now() >= startTime + 15_000 ? fixOffsetMs : 0;
         return {
-          coords: { latitude: 25.033, longitude: offset ? 121.563 : 121.56, accuracy: 5 },
+          coords: {
+            latitude: 25.033,
+            longitude: offset ? 121.563 : 121.56,
+            accuracy: 5,
+          },
           timestamp: startTime + offset,
         };
       },
@@ -3580,7 +3584,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
         expect(env3.getSqliteRows()).toHaveLength(0);
         expect(delivered).toContainEqual(original);
         const latest = env3.heartbeat.getLatestDriverLocationUpdate();
-        if (fixOffsetMs >= 7_000 && fixOffsetMs < 15_000) {
+        if (!owned) {
           expect.soft(latest).toBeNull();
           expect(delivered.map((item) => item.lng)).not.toContain(121.563);
         } else {
@@ -3588,7 +3592,12 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
           const recordedAt = new Date(startTime + fixOffsetMs).toISOString();
           expect(latest).toMatchObject({ longitude, recordedAt });
           expect(delivered).toContainEqual(
-            expect.objectContaining({ driverId: "drv-a", taskId: "task-a", lng: longitude, recordedAt }),
+            expect.objectContaining({
+              driverId: "drv-a",
+              taskId: "task-a",
+              lng: longitude,
+              recordedAt,
+            }),
           );
         }
       } finally {
@@ -3599,8 +3608,15 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     }
   }
 
-  it.each([0, 6_999, 7_000, 10_000, 14_999, 15_000])(
-    "P1-1a cross-process control: replays A's offline event and checks last-known at +%i ms across same-driver re-login",
+  it.each([
+    [0, true],
+    [6_999, true],
+    [7_000, false],
+    [10_000, false],
+    [14_999, false],
+    [15_000, true],
+  ] as const)(
+    "P1-1a cross-process control: replays A's offline event and checks last-known at +%i ms (owned: %s)",
     verifySameDriverReplay,
   );
 });
