@@ -11676,6 +11676,50 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                         )
                 self._assert_merged_receipt(obs, runs, replies, accepted=True)
 
+    @staticmethod
+    def _merged_jobs_by_name(replies):
+        return {
+            job["name"]: job for path, pages in replies.items() if "/runs/" in path
+            for job in pages[0]["jobs"]
+        }
+
+    def test_merged_pr_job_identity_includes_api_links_for_required_jobs_and_used_gates(self) -> None:
+        api = f"https://api.github.com/repos/{self.REPO}"
+        conflicts = {
+            "url": f"{api}/actions/jobs/2002",
+            "run_url": f"{api}/actions/runs/9202",
+            "check_run_url": f"{api}/check-runs/2002",
+        }
+        for linked in ((), (0,), (0, 1)):
+            # The CI gate is used even when only its sibling has lost its PR link.
+            names = ("Commit trailers",) if len(linked) == 2 else ("Commit trailers", "Change scope")
+            for name, field in itertools.product(names, conflicts):
+                with self.subTest(linked=linked, job=name, field=field):
+                    obs, runs, replies = self._approved_merged_inputs(linked=linked)
+                    self._merged_jobs_by_name(replies)[name][field] = conflicts[field]
+                    self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+        for name, field, value in (
+            ("Runtime mirror guard", "url", "https://api.github.com/repos/other/repo/actions/jobs/2002"),
+            ("Smoke acceptance", "run_url", f"{api}/actions/runs/9201/attempts/2"),
+            ("ci-integ", "check_run_url", f"{api}/actions/jobs/2004"),
+            ("candidate", "run_url", f"{api}/actions/runs/9201"),
+            ("candidate", "url", 3002),
+            ("ci-integ", "node_id", ""),
+        ):
+            with self.subTest(job=name, field=field):
+                obs, runs, replies = self._approved_merged_inputs(linked=(1,))
+                self._merged_jobs_by_name(replies)[name][field] = value
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_job_identity_rejects_a_reused_job_node_with_distinct_job_ids(self) -> None:
+        for other in ("Runtime mirror guard", "ci-integ", "Change scope", "candidate"):
+            with self.subTest(other=other):
+                obs, runs, replies = self._approved_merged_inputs()
+                jobs = self._merged_jobs_by_name(replies)
+                jobs["Commit trailers"]["node_id"] = jobs[other]["node_id"] = "same-job"
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
     def test_merged_pr_mixed_links_require_each_job_from_the_correct_attempt(self) -> None:
         prefix = f"repos/{self.REPO}/actions"
         for linked in ((0,), (1,), (0, 1)):
