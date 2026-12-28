@@ -1,4 +1,10 @@
 import {
+  useRefusal,
+  rejectionClip,
+  checkSpokenRefusal,
+  refusalSnapshot,
+} from "./rejection-call.mjs";
+import {
   readBookingCapture,
   readPairedRecording,
   bookingDisclosure,
@@ -426,6 +432,19 @@ export function bookingReadback(run, fixture, store, tools) {
       );
       const s = await reread();
       requireCheck(s.input_epoch === answer.inputEpoch, "stale_epoch");
+      if (answer.decision === "reject") {
+        await checkSpokenRefusal(run, s, answer, pinned.armed);
+        await effects(0);
+        requireCheck(
+          s.state === "invalidated" &&
+            s.decision === "reject" &&
+            s.confirmation_state === "invalidated" &&
+            !s.order_id &&
+            !s.active_confirmation_id,
+          "invalid_rejection",
+        );
+        return { status: "blocked", reason: "booking_rejected" };
+      }
       const attestation = answer.utterance;
       requireCheck(
         attestation?.echoFiltered === true &&
@@ -441,18 +460,6 @@ export function bookingReadback(run, fixture, store, tools) {
           answer.sourceUtteranceRefs[0],
         "unconfirmed_booking",
       );
-      if (answer.decision === "reject") {
-        await effects(0);
-        requireCheck(
-          s.state === "invalidated" &&
-            s.decision === "reject" &&
-            s.confirmation_state === "invalidated" &&
-            !s.order_id &&
-            !s.active_confirmation_id,
-          "invalid_rejection",
-        );
-        return { status: "blocked", reason: "booking_rejected" };
-      }
       requireCheck(
         answer.decision === "confirm" &&
           s.state === "consumed" &&
@@ -805,6 +812,7 @@ export async function openCall({
       async book(signal) {
         requireCheck(!booking && closing, "unexpected_dialog");
         booking = await runBooking({
+          candidateSha,
           run,
           fixture: api.bookingFixture,
           modules,
@@ -978,6 +986,7 @@ export async function driveCall({
 // A new SIP dialog for B01, in the same staged PBX, Worker, fixture and
 // database as the read-only smoke. The sole input is the two validated clips.
 async function runBooking({
+  candidateSha,
   run,
   fixture,
   modules,
@@ -1007,8 +1016,7 @@ async function runBooking({
     consent: "utt_b01_02",
     stops: { pickup: "松壽路20號", dropoff: "南港軟體園區二期" },
   };
-  // GAP2 can select a validated refusal turn here. Never translate unclear
-  // speech or a missing receipt into a rejection.
+  const rejecting = useRefusal(system.environment, candidateSha);
   const clips = [script.request, script.consent].map((id) => {
     const { case_id, transcoded } = playbackAssets.find(
       (t) => t.turn_id === id && t.case_id === "VA-B01",
@@ -1020,6 +1028,16 @@ async function runBooking({
       ulaw: current.corpus.files[transcoded.location],
     };
   });
+  if (rejecting) {
+    const clip = rejectionClip(
+      playbackAssets,
+      current.corpus.files,
+      audioTurns,
+    );
+    script.reject = clip.id;
+    clips.push(clip);
+  }
+  const answerClip = rejecting ? clips[2] : clips[1];
   const clock = {
     now: () => Math.floor(system.now()),
     fromMonotonicUs: (us) => Math.floor(us / 1000),
@@ -1029,7 +1047,8 @@ async function runBooking({
   const frames = [];
   const pcap = directory + "/booking.pcap";
   const trace = {
-    clips: clips.map((c) => c.sha256),
+    clips: [clips[0], answerClip].map((c) => c.sha256),
+    answer: answerClip.id,
     call: digestBytes(callId),
   };
   const ua = createUaCaller({
@@ -1238,10 +1257,31 @@ async function runBooking({
     });
     trace.before = await modules.effects(run);
     signal.throwIfAborted();
-    play(clips[1]);
+    const answerOffset = state.notes.length;
+    play(answerClip);
     const result = await wait(
       async () => {
         const s = await read(armed.confirmation);
+        // The database commit may become visible before the observer
+        // receives the HTTP response. Keep the original deadline.
+        if (
+          !exchanges.some(
+            (e) =>
+              e.name === "respond_to_confirmation" &&
+              e.session_id === armed.session,
+          )
+        )
+          return false;
+        if (
+          !state.notes
+            .slice(answerOffset)
+            .some(
+              (n) =>
+                n.type === "result" &&
+                n.call?.name === "respond_to_confirmation",
+            )
+        )
+          return false;
         if (s?.state === "invalidated" && s.decision === "reject") return s;
         return s?.state === "consumed" && s.receipt_status === "succeeded" && s;
       },
@@ -1252,7 +1292,8 @@ async function runBooking({
     const rejected = result.state === "invalidated";
     requireCheck(
       !extra.length &&
-        decision?.clip === clips[1].id &&
+        rejected === rejecting &&
+        decision?.clip === answerClip.id &&
         decision.decision === (rejected ? "reject" : "confirm") &&
         result.decision === decision.decision &&
         (rejected ? !result.order_id : result.order_id) &&
@@ -1277,22 +1318,28 @@ async function runBooking({
         called.call.args.proposal_ref === slot.proposal_ref &&
         called.call.done.call_id === context.providerCallId &&
         called.call.done.response_id === context.providerResponseId &&
-        heardByWorker?.providerCallId === context.providerCallId &&
-        heardByWorker?.providerResponseId === context.providerResponseId &&
-        heardByWorker?.confirmationId === armed.confirmation &&
-        heardByWorker.playbackGeneration === armed.generation &&
-        heardByWorker.startedAfterPlaybackSeq === armed.sequence &&
-        context.sourceUtteranceRefs?.length === 1 &&
-        context.sourceUtteranceRefs[0] === heardByWorker.sourceUtteranceRef,
+        ((rejecting && heardByWorker === undefined) ||
+          (heardByWorker?.providerCallId === context.providerCallId &&
+            heardByWorker?.providerResponseId === context.providerResponseId &&
+            heardByWorker?.confirmationId === armed.confirmation &&
+            heardByWorker.playbackGeneration === armed.generation &&
+            heardByWorker.startedAfterPlaybackSeq === armed.sequence &&
+            context.sourceUtteranceRefs?.length === 1 &&
+            context.sourceUtteranceRefs[0] ===
+              heardByWorker.sourceUtteranceRef)),
       "decision_drift",
     );
     if (!rejected) trace.order = digestBytes(result.order_id);
+    trace.proposal = digestBytes(slot.proposal_ref);
     trace.confirmation = digestBytes(armed.confirmation);
     trace.receipt = result.receipt_status;
     trace.decision = result.decision;
     trace.effects = await modules.effects(run);
-    if (rejected) checkEffects(trace.effects, 0);
-    else
+    if (rejected) {
+      checkEffects(trace.effects, 0);
+      trace.afterAnswer = { ...trace.effects };
+      refusalSnapshot(slot, result, trace.afterAnswer);
+    } else
       await wait(() => heard().length >= 2, "booking_response_timeout", 7000);
     const answer = {
       session: armed.session,
@@ -1301,6 +1348,9 @@ async function runBooking({
       orderId: result.order_id,
       receivedFrames,
       inputEpoch: result.input_epoch,
+      ...(rejecting
+        ? { refusal: { exchange, events: state.notes.slice(answerOffset) } }
+        : {}),
       utterance: heardByWorker,
       principalId: "isolated-voice-media-worker",
       sourceUtteranceRefs: context.sourceUtteranceRefs,
@@ -1386,6 +1436,13 @@ async function runBooking({
     }
     trace.booking = booked.status;
     trace.effects = await modules.effects(run);
+    if (rejected) {
+      trace.rejected = refusalSnapshot(
+        slot,
+        await read(armed.confirmation),
+        trace.effects,
+      );
+    }
     return {
       booked,
       async verifyDispatch(dispatchSignal) {
@@ -1396,6 +1453,17 @@ async function runBooking({
             booked.status === "passed" ? undefined : 0,
             dispatchTrace,
           );
+          if (rejected) {
+            dispatchTrace.rejected = refusalSnapshot(
+              slot,
+              await read(armed.confirmation),
+              await modules.effects(run),
+            );
+            requireCheck(
+              isDeepStrictEqual(dispatchTrace.rejected, trace.rejected),
+              "late_refusal_change",
+            );
+          }
           if (result.status === "passed") {
             dispatchTrace.paired = await readPair(dispatchTrace);
             requireCheck(
