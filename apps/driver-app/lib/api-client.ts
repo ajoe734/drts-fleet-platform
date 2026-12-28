@@ -1574,72 +1574,57 @@ function createDriverClientProxy(): ApiClient {
           );
         }
         const requestScope = captureSessionScope();
-        const initialAccessToken = provisionedSession?.accessToken ?? null;
-        const initialClient = client;
-        const currentMethod = (initialClient as any)[prop];
+        let triedNewerToken = false;
+        let refreshed = false;
+        for (;;) {
+          const requestClient = client;
+          const token = provisionedSession?.accessToken;
+          const method = (requestClient as any)[prop];
+          try {
+            return await method.apply(requestClient, args);
+          } catch (error) {
+            tagErrorWithSessionScope(error, requestScope);
+            if (
+              isForbidden403Error(error) ||
+              !isUnauthorized401Error(error) ||
+              !provisionedSession ||
+              !matchesSessionScope(requestScope)
+            ) {
+              throw error;
+            }
 
-        // 1. Initial invocation
-        try {
-          return await currentMethod.apply(initialClient, args);
-        } catch (error) {
-          tagErrorWithSessionScope(error, requestScope);
+            // A delayed 401 can predate another request's rotation. Try that
+            // token once without spending this request's single refresh.
+            const rotated = token !== provisionedSession.accessToken;
+            const refreshing =
+              activeRefresh && isSameSessionScope(activeRefresh.scope, requestScope);
+            if (rotated && !triedNewerToken && !refreshing) {
+              triedNewerToken = true;
+              continue;
+            }
+            if (!refreshed) {
+              await refreshDriverSessionForScope(requestScope);
+              if (!matchesSessionScope(requestScope) || !client) {
+                throw error;
+              }
+              refreshed = true;
+              continue;
+            }
 
-          // If 403 Forbidden: never refresh, never logout, surface permission error
-          if (isForbidden403Error(error)) {
+            // Never invalidate a newer token that this request hasn't used.
+            if (rotated || refreshing) {
+              throw createStaleSessionError();
+            }
+            const cleared = await clearStoredSession({
+              keepUndeliveredSos: true,
+              expectedScope: requestScope,
+              issueMessage: getDriverIdentityIssueMessage(error),
+            });
+            if (cleared) {
+              markErrorClearedSession(error);
+            }
             throw error;
           }
-
-          // If 401 Unauthorized: single-flight refresh and retry once within origin scope
-          if (isUnauthorized401Error(error)) {
-            if (DEV_DRIVER_ID && !provisionedSession) {
-              throw error;
-            }
-            if (!matchesSessionScope(requestScope)) {
-              throw error;
-            }
-
-            const hasSameScopeInFlightRefresh =
-              activeRefresh !== null &&
-              isSameSessionScope(activeRefresh.scope, requestScope);
-            const alreadyRotatedInSameScope = Boolean(
-              provisionedSession?.accessToken &&
-                initialAccessToken &&
-                provisionedSession.accessToken !== initialAccessToken,
-            );
-            if (hasSameScopeInFlightRefresh || !alreadyRotatedInSameScope) {
-              await refreshDriverSessionForScope(requestScope);
-            }
-
-            if (!matchesSessionScope(requestScope) || !client) {
-              throw error;
-            }
-
-            // Retry once with new token in the same session scope
-            const retryClient = client;
-            const retryMethod = (retryClient as any)[prop];
-            try {
-              return await retryMethod.apply(retryClient, args);
-            } catch (retryError) {
-              tagErrorWithSessionScope(retryError, requestScope);
-              // Second 401 in the same scope: clear session, logout, set issue
-              if (
-                isUnauthorized401Error(retryError) &&
-                matchesSessionScope(requestScope)
-              ) {
-                const cleared = await clearStoredSession({
-                  keepUndeliveredSos: true,
-                  expectedScope: requestScope,
-                  issueMessage: getDriverIdentityIssueMessage(retryError),
-                });
-                if (cleared) {
-                  markErrorClearedSession(retryError);
-                }
-              }
-              throw retryError;
-            }
-          }
-
-          throw error;
         }
       };
     },
