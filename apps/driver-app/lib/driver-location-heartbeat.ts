@@ -22,6 +22,7 @@ const DRIVER_LOCATION_TASK_NAME = "drts-driver-location-heartbeat";
 const LOCATION_SAMPLE_BOUNDARY_KEY = "drts.driver.locationSampleBoundary";
 // Keep both sides of a handoff small enough for a single SecureStore value.
 const RECENT_SAMPLE_LIMIT = 16;
+const PREVIOUS_SESSION_LIMIT = 8;
 const HEARTBEAT_INTERVAL_MS = 15_000;
 const TRACKED_TASK_STATUSES = new Set([
   "accepted",
@@ -134,6 +135,7 @@ let protectedCacheClearUnregister: (() => void) | null = null;
 let sessionEpochUnsubscribe: (() => void) | null = null;
 
 type SampleKey = [timestampMs: number, coordinateTag: number];
+type SampleWindow = [fromMs: number, untilMs: number];
 
 type PersistedLocationSampleBoundary = {
   lastObservedDriverId: string | null;
@@ -144,6 +146,8 @@ type PersistedLocationSampleBoundary = {
   driverSwitchMinSampleTimestampMs: number | null;
   driverSwitchPriorSampleMaxTimestampMs: number | null;
   driverSwitchClockCorrected?: boolean;
+  registrationTimeMs?: number | null;
+  previousSessions?: SampleWindow[];
   observedSamples?: SampleKey[];
   priorSamples?: SampleKey[];
 };
@@ -170,6 +174,9 @@ let priorDriverLastSampleTimestampMs: number | null = null;
 let driverSwitchMinSampleTimestampMs: number | null = null;
 let driverSwitchPriorSampleMaxTimestampMs: number | null = null;
 let driverSwitchClockCorrected = false;
+let registrationTimeMs: number | null = null;
+let previousSessions: SampleWindow[] = [];
+let sessionConfirmedInProcess = false;
 let observedSamples: SampleKey[] = [];
 let priorSamples: SampleKey[] = [];
 let boundaryHydrated = false;
@@ -206,6 +213,8 @@ function snapshotLocationSampleBoundary(): PersistedLocationSampleBoundary {
     driverSwitchMinSampleTimestampMs,
     driverSwitchPriorSampleMaxTimestampMs,
     driverSwitchClockCorrected,
+    registrationTimeMs,
+    previousSessions,
     observedSamples,
     priorSamples,
   };
@@ -262,6 +271,20 @@ function isValidSampleBoundary(
     saved.priorDriverEndedAtMs !== null;
   return (
     (signedIn || signedOut) &&
+    (saved.registrationTimeMs == null ||
+      (Number.isSafeInteger(saved.registrationTimeMs) && saved.registrationTimeMs > 0)) &&
+    (saved.previousSessions === undefined ||
+      (Array.isArray(saved.previousSessions) &&
+        saved.previousSessions.length <= PREVIOUS_SESSION_LIMIT &&
+        saved.previousSessions.every(
+          (window) =>
+            Array.isArray(window) &&
+            window.length === 2 &&
+            Number.isSafeInteger(window[0]) &&
+            Number.isSafeInteger(window[1]) &&
+            window[0] >= 0 &&
+            window[0] < window[1],
+        ))) &&
     validSampleKeys(saved.observedSamples) &&
     validSampleKeys(saved.priorSamples) &&
     (saved.driverSwitchClockCorrected === undefined ||
@@ -296,13 +319,24 @@ function correctFutureDriverSwitch(now: number): boolean {
   // just because the old maximum is still in the future.
   driverSwitchMinSampleTimestampMs = now;
   driverSwitchClockCorrected = true;
+  previousSessions = [];
   return true;
 }
 
-function beginDriverSwitch(atMs: number, previousMax: number | null) {
-  driverSwitchMinSampleTimestampMs = atMs;
+function rememberCompletedSession(endedAtMs: number) {
+  const fromMs = driverSwitchMinSampleTimestampMs ?? 0;
+  if (fromMs >= endedAtMs) return;
+  previousSessions.unshift([fromMs, endedAtMs]);
+  // Evict entire windows, never join two sessions across a signed-out gap.
+  if (previousSessions.length > PREVIOUS_SESSION_LIMIT) previousSessions.pop();
+}
+
+function beginDriverSwitch(activatedAtMs: number, previousMax: number | null) {
+  driverSwitchMinSampleTimestampMs = activatedAtMs;
   driverSwitchPriorSampleMaxTimestampMs = previousMax;
-  driverSwitchClockCorrected = false;
+  driverSwitchClockCorrected =
+    (priorDriverEndedAtMs ?? 0) > activatedAtMs || (previousMax ?? 0) > activatedAtMs;
+  previousSessions = [];
   priorSamples = [...observedSamples, ...priorSamples].slice(
     0,
     RECENT_SAMPLE_LIMIT,
@@ -318,6 +352,10 @@ function applySessionDriverTransitionInMemory(
   const nextDriverId = rawNextDriverId?.trim() || null;
   if (nextDriverId === null) {
     if (lastObservedDriverId !== null) {
+      // A stale signed-in record and an empty session on startup do not
+      // establish that the driver owned the phone until this process began.
+      if (sessionConfirmedInProcess) rememberCompletedSession(atMs);
+      sessionConfirmedInProcess = false;
       priorDriverIdBeforeLogout = lastObservedDriverId;
       priorDriverEndedAtMs = atMs;
       priorDriverLastSampleTimestampMs = lastObservedSampleTimestampMs;
@@ -331,8 +369,13 @@ function applySessionDriverTransitionInMemory(
     return false;
   }
 
+  sessionConfirmedInProcess = true;
+  const activatedAtMs = registeredAtMs ?? atMs;
+  const newRegistration = registeredAtMs !== null && registeredAtMs !== registrationTimeMs;
+  registrationTimeMs = registeredAtMs;
+
   if (lastObservedDriverId !== null && lastObservedDriverId !== nextDriverId) {
-    beginDriverSwitch(atMs, lastObservedSampleTimestampMs);
+    beginDriverSwitch(activatedAtMs, lastObservedSampleTimestampMs);
     priorDriverIdBeforeLogout = null;
     priorDriverEndedAtMs = null;
     priorDriverLastSampleTimestampMs = null;
@@ -343,13 +386,15 @@ function applySessionDriverTransitionInMemory(
 
   if (lastObservedDriverId === null && priorDriverIdBeforeLogout !== null) {
     if (priorDriverIdBeforeLogout !== nextDriverId) {
-      beginDriverSwitch(
-        Math.max(priorDriverEndedAtMs ?? 0, atMs),
-        priorDriverLastSampleTimestampMs,
-      );
+      beginDriverSwitch(activatedAtMs, priorDriverLastSampleTimestampMs);
       lastObservedSampleTimestampMs = null;
     } else {
       lastObservedSampleTimestampMs = priorDriverLastSampleTimestampMs;
+      driverSwitchMinSampleTimestampMs = activatedAtMs;
+      if ((priorDriverEndedAtMs ?? 0) > activatedAtMs) {
+        previousSessions = [];
+        driverSwitchClockCorrected = true;
+      }
     }
     priorDriverIdBeforeLogout = null;
     priorDriverEndedAtMs = null;
@@ -362,10 +407,17 @@ function applySessionDriverTransitionInMemory(
     // A restored session may have valid fixes from before this process.
     // Use its original local registration if available, never a token refresh.
     driverSwitchMinSampleTimestampMs = requireFreshSampleOnSignIn
-      ? atMs
+      ? activatedAtMs
       : registeredAtMs;
     requireFreshSampleOnSignIn = false;
     lastObservedDriverId = nextDriverId;
+    return true;
+  }
+
+  // The old logout may never have reached storage. A later registration
+  // still starts a new window, even if the driver ID hasn't changed.
+  if (newRegistration) {
+    driverSwitchMinSampleTimestampMs = activatedAtMs;
     return true;
   }
 
@@ -467,9 +519,16 @@ function ensureLocationSampleBoundaryLoaded(): Promise<void> {
           driverSwitchMinSampleTimestampMs,
           driverSwitchPriorSampleMaxTimestampMs,
           driverSwitchClockCorrected = false,
+          registrationTimeMs = null,
+          previousSessions = [],
           observedSamples = [],
           priorSamples = [],
         } = saved);
+        // Older signed-out records already have both ends of the last
+        // session, but no list of completed windows.
+        if (saved.previousSessions === undefined && priorDriverEndedAtMs !== null) {
+          rememberCompletedSession(priorDriverEndedAtMs);
+        }
         lastPersistedBoundaryJson = JSON.stringify(
           snapshotLocationSampleBoundary(),
         );
@@ -595,7 +654,9 @@ function isLocationObjectAllowedForCurrentDriver(
 
   if (
     driverSwitchMinSampleTimestampMs !== null &&
-    ts < driverSwitchMinSampleTimestampMs
+    ts < driverSwitchMinSampleTimestampMs &&
+    !previousSessions.some(([from, until]) => from <= ts && ts < until) &&
+    !observedSamples.some(([ms, tag]) => ms === ts && tag === coordinateTag(location.coords))
   ) {
     return false;
   }
