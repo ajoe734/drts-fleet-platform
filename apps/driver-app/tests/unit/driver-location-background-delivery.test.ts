@@ -1252,6 +1252,61 @@ describe("session switch and refresh isolation across drivers", () => {
     };
   }
 
+  it.each(["running", "restarted"])(
+    "recovers a future driver switch after clock correction (%s)",
+    async (processState) => {
+      const ctrl = createMultiDriverController();
+      server.answerAsync = (url, authorization, body) => {
+        const path = url.slice(API.length);
+        if (path === LOCATION_PATH) return ctrl.handleBatch(authorization, body);
+        return ctrl.handleCommon(path, authorization, body) ?? jsonErr(404, "NOT_FOUND");
+      };
+      const skew = 86_400_000;
+      vi.setSystemTime(START + skew);
+      const { driver, heartbeat } = await setupMultiDriver();
+      await arriveAt(1);
+      const previousFix = Date.now();
+      const target = { driverId: "drv-b", taskId: "task-b", vehicleId: "VEH-b" };
+      await switchDriver(driver, heartbeat, { ...target, token: "activate-b" });
+      const corrected = Date.now() - skew;
+      vi.setSystemTime(corrected);
+      const key = "drts.driver.locationSampleBoundary";
+      const boundary = () => JSON.parse(phone.secureStore.get(key)!);
+
+      if (processState === "restarted") {
+        vi.resetModules();
+        const restarted = await import("@/lib/api-client");
+        const tracking = await import("../../lib/driver-location-heartbeat");
+        await restarted.initializeDriverIdentity();
+        await tracking.syncDriverLocationHeartbeat({ ...target, status: "on_trip" });
+        await settle();
+        expect(boundary().driverSwitchMinSampleTimestampMs).toBe(corrected);
+      }
+
+      // Neither an old fix from the original clock nor a pre-switch fix
+      // from the corrected clock belongs to B.
+      for (const timestamp of [previousFix, corrected - 1]) {
+        await phone.onLocations?.({
+          data: {
+            locations: [
+              { coords: { latitude: 25.033, longitude: 121.503, accuracy: 8 }, timestamp },
+            ],
+          },
+        });
+        await settle();
+      }
+      await arriveAt(2, 0);
+      await arriveAt(3, 60);
+      expect(ctrl.stored.map(({ owner, item }) => [owner, placeOf(item)])).toEqual([
+        ["drv-a", "place 1"],
+        ["drv-b", "place 2"],
+        ["drv-b", "place 3"],
+      ]);
+      expect(boundary().driverSwitchMinSampleTimestampMs).toBe(corrected);
+      expect(rowsOnPhone()).toEqual([]);
+    },
+  );
+
   it.each([2, 3])(
     "handles a delayed 401 after another request rotated the token (current generation %i)",
     async (generation) => {
