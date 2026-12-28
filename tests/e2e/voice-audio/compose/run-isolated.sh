@@ -116,6 +116,20 @@ trap clean_up EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Docker can lose the ID lookup if another build moves the last local
+# tag between stages. Keep our own reference and launch by ID throughout.
+pin_runner() {
+  runner_image=$(docker image inspect --format '{{.Id}}' "$1")
+  [[ "$runner_image" =~ ^sha256:[0-9a-f]{64}$ ]]
+  images+=("$run-pbx:isolated")
+  docker image tag "$runner_image" "$run-pbx:isolated"
+  printf '%s\n' "$runner_image" >"$evidence/runner-image-id.txt"
+}
+if [[ -n ${VOICE_COMPOSE_RUNNER_ID:-} ]]; then
+  [[ "$VOICE_COMPOSE_RUNNER_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+  pin_runner "$VOICE_COMPOSE_RUNNER_ID"
+fi
+
 if [[ ! -e $build ]]; then
   git clone --quiet --shared --no-checkout -- "$git_dir" "$build"
 fi
@@ -159,7 +173,7 @@ build_image() {
 }
 # The Docker driver also creates tags while pushing. Track them before
 # the first build so an interrupted second build leaves neither tag.
-images=("$registry/drts-api:$sha" "$registry/drts-voice-media-worker:$sha")
+images+=("$registry/drts-api:$sha" "$registry/drts-voice-media-worker:$sha")
 build_image voice-media-worker
 # One after the other, so that both caches are never on the disk together.
 if [[ -n $own_builder ]]; then
@@ -184,22 +198,17 @@ for image in "$api_image" "$worker_image"; do
 done
 
 # The same two images as asterisk/isolated/run-isolated.sh.
-if [[ -n ${VOICE_COMPOSE_RUNNER_ID:-} ]]; then
-  [[ "$VOICE_COMPOSE_RUNNER_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
-  runner_image=$(docker image inspect --format '{{.Id}}' "$VOICE_COMPOSE_RUNNER_ID")
-  printf '%s\n' "$runner_image" >"$evidence/runner-image-id.txt"
-else
-  runner_image=drts-voice-asterisk:local
+if [[ -z ${VOICE_COMPOSE_RUNNER_ID:-} ]]; then
 docker build --quiet --tag drts-sip-ua-spike:local - \
   <"$here/../sip-ua-spike/Dockerfile.isolated-tools" >"$evidence/spike-image-id.txt"
 docker build --quiet --tag drts-voice-asterisk:local --build-arg "RUN_UID=$(id -u)" - \
-  >"$evidence/runner-image-id.txt" <<'DOCKERFILE'
+  >"$work/runner-id" <<'DOCKERFILE'
 FROM drts-sip-ua-spike:local
 RUN apt-get update && apt-get install -y --no-install-recommends postgresql-16 postgresql-16-postgis-3
 ARG RUN_UID
 RUN getent passwd "$RUN_UID" || useradd --uid "$RUN_UID" runner
 DOCKERFILE
-
+  pin_runner "$(cat "$work/runner-id")"
 fi
 mkdir -- "$work/pbx-work"
 socket=/var/run/docker.sock
