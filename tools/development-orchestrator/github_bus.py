@@ -40,6 +40,7 @@ from github_job_reconciliation import (
     _is_positive_int,
     _merge_repo_identity,
     _non_empty_str,
+    _parse_github_actions_check_url,
     _parse_iso_utc,
     _parse_positive_int_str,
     _validate_attempt_jobs_payload,
@@ -3286,9 +3287,25 @@ def _merged_job_identity_matches(repo: str, run_id: int, job: dict[str, Any]) ->
     return job.get("node_id") is None or _non_empty_str(job["node_id"]) is not None
 
 
+def _merged_job_snapshots(observation: dict[str, Any]) -> dict[int, list[dict[str, Any]]]:
+    """Index the rollup before name, draft and retry selection can hide a conflicting row."""
+    snapshots: dict[int, list[dict[str, Any]]] = {}
+    for row in observation.get("statusCheckRollup") or []:
+        url = row.get("detailsUrl")
+        if not isinstance(url, str):
+            continue
+        parsed = _parse_github_actions_check_url(url.strip())
+        if parsed and parsed["job_id"] is not None:
+            # Group by job ID alone. A different repo or run claiming the same
+            # ID must be checked against the attempt's canonical URL too.
+            snapshots.setdefault(parsed["job_id"], []).append(row)
+    return snapshots
+
+
 def _merged_run_pr_checks(
     repo: str, observation: dict[str, Any], run: dict[str, Any], gate: str | None,
     checks: dict[str, dict[str, Any]], job_claims: dict[int | str, bool],
+    snapshots: dict[int, list[dict[str, Any]]],
 ) -> tuple[dict[str, int], _ReadyEvent | None]:
     """Bind each rollup job to this attempt. A PR link alone does not identify its jobs."""
     rid, attempt = run["id"], run.get("run_attempt")
@@ -3325,7 +3342,6 @@ def _merged_run_pr_checks(
             if name not in checks:
                 continue
             seen.add(name)
-            check = checks[name]
             url = f"{run_url}/job/{job['id']}"
             job_start = _parse_iso_utc(job.get("started_at"))
             job_end = _parse_iso_utc(job.get("completed_at"))
@@ -3339,13 +3355,23 @@ def _merged_run_pr_checks(
                 type(job.get("run_id")) is not int or job["run_id"] != rid
                 or type(job.get("run_attempt")) is not int or job["run_attempt"] != attempt
                 or job.get("head_sha") != run["head_sha"] or job.get("head_branch") != run["head_branch"]
-                or job.get("workflow_name") != run["name"] or check.get("workflowName") != run["name"]
-                or check.get("__typename") != "CheckRun" or check.get("state") is not None
-                or job.get("html_url") != url or check.get("detailsUrl") != url
+                or job.get("workflow_name") != run["name"]
+                or job.get("html_url") != url or checks[name].get("detailsUrl") != url
                 or not _merged_job_identity_matches(repo, rid, job)
                 or job.get("status") != "completed" or job.get("conclusion") != "success"
-                or _parse_iso_utc(check.get("startedAt")) != job_start
-                or _parse_iso_utc(check.get("completedAt")) != job_end
+            ):
+                continue
+            # A retry can supersede a different job, never another snapshot
+            # of this job. Every such row must agree with the attempt.
+            rows = snapshots.get(job["id"])
+            if not rows or any(
+                row.get("__typename") != "CheckRun" or row.get("state") is not None
+                or row.get("detailsUrl") != url or row.get("workflowName") != run["name"]
+                or row.get("name") != name or str(row.get("status")).upper() != "COMPLETED"
+                or str(row.get("conclusion")).upper() != "SUCCESS"
+                or _parse_iso_utc(row.get("startedAt")) != job_start
+                or _parse_iso_utc(row.get("completedAt")) != job_end
+                for row in rows
             ):
                 continue
             verified[name] = job["id"]
@@ -3431,6 +3457,7 @@ def _missing_mandatory_dev_checks(
         invalid = _unverified_merged_workflows(merged_pr_repo, observation, selected)
         if invalid or len(selected) != len(DEV_CI_WORKFLOWS):
             return [name for name, (wf, _) in MANDATORY_DEV_CHECK_WORKFLOWS.items() if wf not in selected or wf in invalid]
+        snapshots = _merged_job_snapshots(observation)
     recover_links = any(not run["pull_requests"] for run in selected.values())
     ready_events: set[_ReadyEvent] = set()
     satisfied: set[str] = set()
@@ -3452,7 +3479,7 @@ def _missing_mandatory_dev_checks(
         if run.get("path") != path or run.get("name") != wf:
             continue
         verified, event = _merged_run_pr_checks(
-            merged_pr_repo, observation, run, gate if recover_links else None, checks, job_claims,
+            merged_pr_repo, observation, run, gate if recover_links else None, checks, job_claims, snapshots,
         )
         if event:
             ready_events.add(event)
