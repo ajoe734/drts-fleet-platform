@@ -13,6 +13,10 @@
 - `validate.mjs` 已將所有已登錄輔助音檔的 WAV 與 PCMU SHA-256 加入 `seedDigests`，冒充真人（含僅改 WAV 封裝）會被 `human_audio_matches_synthetic` 拒絕。
 - 所有輔助語音的 `forbids_confirmation` 皆為 `true`；任何追問、澄清、更正或 `affirm` 都不得觸發訂單確認。
 
+### 原始輪次與 UA 播放
+
+`bookingMaterials` 以 `validateCorpus` 的原始素材編譯時間線，再把核准的輔助音檔加入 UA 的 `playbackAssets`。UA 按轉碼雜湊取檔。輔助音檔在這份清單用 `source_turn_id` 標明依據，只有原語料使用時間線索引鍵 `turn_id`。清單原檔、分支資料與播放證據仍保留核准的 `turn_id` 和適用事件。缺少首句或覆誦後確認時，即使有 `pardon` 或 `unclear`，原案仍會停止。
+
 ## 16 分支完整狀態（3 原案例 + 7 已登錄輔助 + 2 未達門檻缺口 + 4 明確拒絕）
 
 | 分支       | 起源 (`origin`)          | 原案關係                  | 允許階段                        | 狀態 / 結果                                     |

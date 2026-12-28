@@ -798,6 +798,11 @@ const AGENT_REMARK_SAFE_TIME_LEAD =
 const AGENT_REMARK_LEAD_OPT = "(?:好的|好|了解|明白|收到|那|那麼|所以)?";
 const AGENT_REMARK_SUBJ = "(?:我(?:們|這邊)?|(?<!您|你)這邊|客服|[系係]統)";
 const AGENT_REMARK_BEN = "(?:(?:幫|為|替)(?:您|你))";
+const BOOKING_ACTION =
+  "(?:安排|派(?:遣)?|叫|處理|服務|下單|訂車|建單|叫車|派車|接送)";
+const DISPATCH_DRIVER =
+  "(?:安排|派(?:遣)?|請|讓|叫|通知|找|聯絡|聯繫|連絡|配對|媒合)" +
+  AGENT_REMARK_DRIVER_SUBJ;
 // 再 may qualify a question or confirmation. When it qualifies dispatch
 // (on either side of 幫您), the single B01 booking cannot supply the facts.
 const ADDITIONAL_DISPATCH_RE = new RegExp(
@@ -808,8 +813,11 @@ const ADDITIONAL_DISPATCH_RE = new RegExp(
     "(?:" +
     AGENT_REMARK_BEN +
     AGENT_REMARK_MOD +
-    ")?" +
-    "(?:叫|派|安排|訂車|下單|建單|找司機|請司機|一[台臺輛部]車)",
+    ")?(?:" +
+    BOOKING_ACTION +
+    "|" +
+    DISPATCH_DRIVER +
+    "|一[台臺輛部]車)",
   "u",
 );
 const AGENT_REMARK_CURRENT_TRIP_OBJ =
@@ -839,11 +847,12 @@ const COMPLETE_B01_AGENT_REMARK_CORE =
   AGENT_REMARK_BEN +
   AGENT_REMARK_MOD +
   ")(?:" +
-  "(?:安排|派(?:遣)?|叫|處理|服務|下單|訂車|建單|叫車|派車|接送)(?:" +
+  BOOKING_ACTION +
+  "(?:" +
   AGENT_REMARK_CURRENT_TRIP_OBJ +
   ")?" +
-  "|(?:安排|派(?:遣)?|請|讓|叫|通知|找|聯絡|聯繫|連絡|配對|媒合)" +
-  AGENT_REMARK_DRIVER_SUBJ +
+  "|" +
+  DISPATCH_DRIVER +
   "(?:" +
   AGENT_REMARK_MOD +
   AGENT_REMARK_DRIVER_PICKUP_TAIL +
@@ -866,7 +875,8 @@ const COMPLETE_B01_AGENT_REMARK_CORE =
   "|" +
   AGENT_REMARK_BEN +
   AGENT_REMARK_MOD +
-  "(?:安排|派(?:遣)?|叫|處理|服務|下單|訂車|建單|叫車|派車|接送)(?:" +
+  BOOKING_ACTION +
+  "(?:" +
   AGENT_REMARK_CURRENT_TRIP_OBJ +
   ")?" +
   "|(?:安排|派(?:遣)?|請|叫|通知|找|聯絡|聯繫|連絡)" +
@@ -1283,7 +1293,7 @@ const ANCHORED_PASSENGER_DROPOFF_NON_WH_PREFIX_RE = new RegExp(
 );
 const WH_BRIDGE_CONNECTOR_RE = /^(?:之?後)?(?:再|然後|接著|並|和|與|跟|以及)?/u;
 const NEXT_STOP_RE = new RegExp(
-  "(?:還有|再|(?:然後|接著)(?:請問)?)(?:您|你)?(?:要|想)?(?:從|由|在|去|到|往|前往)?(?:" +
+  "(?:再|(?:然後|接著)(?:請問)?)(?:您|你)?(?:要|想|想要)?(?:從|由|在|去|到|往|前往)?(?:" +
     WH_PLACE +
     "|" +
     PICKUP_ROLE_NOUN +
@@ -2331,10 +2341,10 @@ function stripOpenWhFrame(clause) {
     .replace(OPEN_WH_LEAD_RE, "")
     .replace(OPEN_WH_TAIL_RE, "");
 }
-// Test the unstripped turn. 還有幾位 asks for an additional group,
+// Test the unstripped turn. 另外幾位 asks for an additional group,
 // whereas 另外請問幾位 and 再請問幾位 still ask for the total.
 const ADDITIONAL_PASSENGER_RE =
-  /(?:還有|另外|另有|額外|再加|多加|多|再)(?:有|加上?|要|是)?(?:(?:幾|多少|1|一)(?:位|名|個?人)(?!座)|(?:乘客|搭車|乘車)?人數|乘客數)/u;
+  /(?:另外|另有|額外|再加|多加|多|再)(?:有|加上?|要|是)?(?:乘客)?(?:(?:幾|多少|1|一)(?:位|名|個?人)(?!座)|(?:搭車|乘車)?人數|乘客數)/u;
 const OPEN_PARTY_SCHEMAS = [
   /^(?:(?:您|你)們?(?:這邊|這趟|這次|本次)?(?:的)?|(?:這趟|這次|本次)(?:叫車|搭車|乘車|坐車|搭乘)?(?:的)?)?(?:乘客(?:這邊)?(?:總共|一共|共|大概|大約|預計|預估|會|要|想|想要|打算|準備|是|為|有)*|(?:總共|一共|共|大概|大約|預計|預估|會|要|想|想要|打算|準備|是|為|有)*)(?:幾(?:位|名|個?人)|多少(?:位|名|個?人))(?:乘客|客人|旅客)?(?:(?:要|想|想要|打算|準備|需要|會|來)?(?:搭車|乘車|坐車|搭乘|上車|出發|同行|搭|坐|乘))?$/u,
   /^(?:(?:您|你)們?(?:這邊|這趟|這次|本次)?(?:的)?|(?:這趟|這次|本次)(?:叫車|搭車|乘車|坐車|搭乘)?(?:的)?)?(?:要|想)?(?:的)?(?:(?:乘客|搭車|乘車|坐車|搭乘)?人數|乘客數)(?:這邊|這裡|的話)?(?:大概|大約|預計|預估|總共|一共|共|會|要|想|是|為|有)*(?:幾(?:位|名|個?人)?|多少(?:位|名|個?人)?)$/u,
@@ -3028,6 +3038,15 @@ function questionBranch(text, history) {
   }
   const hasOpenPickupAsk = nonAckClauses.some((c) => c.openPickup);
   const hasOpenDropoffAsk = nonAckClauses.some((c) => c.openDropoff);
+  const hasOpenPartyAsk = nonAckClauses.some((c) => c.openParty);
+  // The polite lead patterns can consume 還有 before the subject or in
+  // its own clause. Never treat an additional group or stop as the original.
+  if (
+    (hasPassenger && hasOpenPartyAsk) ||
+    (norm.includes("還有") &&
+      (pickupCount || dropoffCount || hasPassenger || hasOpenPartyAsk))
+  )
+    return "pardon";
   const nextStop = NEXT_STOP_RE.exec(norm);
   if (nextStop && (hasOpenPickupAsk || hasOpenDropoffAsk)) {
     const before = norm.slice(0, nextStop.index);
@@ -3091,8 +3110,6 @@ function questionBranch(text, history) {
       : nonAckClauses;
 
   const hasOpenRouteAsk = nonAckClauses.some((c) => c.asksRoute);
-  const hasOpenPartyAsk = nonAckClauses.some((c) => c.openParty);
-  if (hasPassenger && hasOpenPartyAsk) return "pardon";
   const hasExplicitTimingAsk = nonAckClauses.some((c) => c.explicitTiming);
   const hasExplicitPolarRoute = nonAckClauses.some(
     (c) => c.isQuestion && c.hasPolarMarker && c.polarRoute,
