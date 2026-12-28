@@ -16,6 +16,7 @@ import { pathToFileURL } from "node:url";
 import { scanObjectForDeniedPatterns } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
 import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
+import { compileAllCases, indexPlaybackAssets } from "../scenario/timeline.mjs";
 import { bookingMaterials } from "./booking-caller.mjs";
 import {
   B01_CONTEXT_SHA256,
@@ -107,6 +108,8 @@ test("loads checked-in B01 auxiliary response catalog with strict provenance and
       (a) => a.utterance_id === entry.media.utterance_id,
     );
     assert.ok(asset, branch);
+    assert.equal(asset.source_turn_id, spec.turn_id);
+    assert.equal(Object.hasOwn(asset, "turn_id"), false);
     for (const forbidden of [
       "approved_text",
       "transcript",
@@ -459,6 +462,37 @@ test("verifies approved text and required_terms SHA-256 across all approved and 
     "timing",
     "unclear",
   ]);
+});
+
+test("B01 auxiliary media cannot replace or supply an original timeline turn", async () => {
+  const compile = (assets) => compileAllCases(indexPlaybackAssets(assets));
+  for (const missing of [
+    [],
+    ["utt_b01_01"],
+    ["utt_b01_02"],
+    ["utt_b01_01", "utt_b01_02"],
+  ]) {
+    const manifest = structuredClone(corpusManifest);
+    manifest.utterances = manifest.utterances.filter(
+      (u) => !missing.includes(u.turn_id),
+    );
+    const original = await validateCorpus(manifest);
+    const materials = await bookingMaterials(manifest);
+    const plans = compile(materials.playbackAssets);
+    assert.deepEqual(plans, compile(original.playbackAssets));
+    assert.equal(
+      plans.find((p) => p.case_id === "VA-B01").readiness,
+      missing.length ? "blocked" : "ready",
+    );
+    for (const row of materials.rows.filter((r) => r.media)) {
+      assert.ok(
+        materials.playbackAssets.some(
+          (a) => a.transcoded.sha256 === row.media.transcoded_sha256,
+        ),
+        row.branch,
+      );
+    }
+  }
 });
 
 test("rejects mismatched criteria hashes and cross-manifest utterance_id collisions in both loader and bookingMaterials", async () => {

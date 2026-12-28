@@ -637,10 +637,12 @@ export async function loadBookingResponses({
       throw new Error("clip_transcode_mismatch");
     }
 
+    // The UA selects by PCMU digest. A turn_id here would also register
+    // this clip as a replacement for an original turn in indexPlaybackAssets.
     const playbackAsset = freezeDeep({
       utterance_id: clip.utterance_id,
       case_id: clip.case_id,
-      turn_id: clip.turn_id,
+      source_turn_id: clip.turn_id,
       source_type: clip.source_type,
       partition: clip.partition,
       original: { ...clip.original },
