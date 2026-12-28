@@ -3225,8 +3225,12 @@ def _unverified_merged_workflows(
     shared: dict[str, Any] = {}
     distinct: set[tuple[str, Any]] = set()
     for wf, run in selected.items():
+        # A missing link can be proved by the gate. An explicit association
+        # with multiple PRs does not uniquely identify this candidate.
+        links = run["pull_requests"]
         if (
-            not all(_is_positive_int(run.get(key)) for key in ("id", "run_attempt", "workflow_id"))
+            len(links) > 1
+            or not all(_is_positive_int(run.get(key)) for key in ("id", "run_attempt", "workflow_id"))
             or run.get("html_url") != f"https://github.com/{repo}/actions/runs/{run['id']}"
         ):
             invalid.add(wf)
@@ -3244,23 +3248,23 @@ def _unverified_merged_workflows(
         # must describe the same repository, head commit and pull request.
         if not _merge_repo_identity(repo_identity, meta["repo_identity"]):
             return set(selected)
-        for key in ("workflow_id", "node_id", "check_suite_id", "check_suite_node_id"):
-            value = run["workflow_id"] if key == "workflow_id" else meta[key]
-            if value is not None:
-                if (key, value) in distinct:
-                    return set(selected)
-                distinct.add((key, value))
-        pr = next((p for p in run["pull_requests"] if p["number"] == observation["number"]), {})
+        run_keys = {("workflow_id", run["workflow_id"])}
+        run_keys.update(
+            (key, meta[key]) for key in ("node_id", "check_suite_id", "check_suite_node_id") if meta[key] is not None
+        )
+        if distinct.intersection(run_keys):
+            return set(selected)
+        distinct.update(run_keys)
+        pr = links[0] if links else {}
+        pr_node, base_sha = pr.get("node_id"), pr.get("base", {}).get("sha")
+        if any(value is not None and not _non_empty_str(value) for value in (pr_node, base_sha)):
+            invalid.add(wf)
+            continue
         for key, value in (
-            ("tree", meta["head_commit_tree_id"]), ("pr_id", pr.get("id")),
-            ("pr_node", pr.get("node_id")), ("base_sha", pr.get("base", {}).get("sha")),
+            ("tree", meta["head_commit_tree_id"]), ("pr_id", meta["pr_ids"].get(observation["number"])),
+            ("pr_node", pr_node), ("base_sha", base_sha),
         ):
-            if value is None:
-                continue
-            if key != "pr_id" and (not isinstance(value, str) or not value.strip()):
-                invalid.add(wf)
-                continue
-            if shared.setdefault(key, value) != value:
+            if value is not None and shared.setdefault(key, value) != value:
                 return set(selected)
     return invalid
 
@@ -3284,8 +3288,8 @@ def _merged_job_identity_matches(repo: str, run_id: int, job: dict[str, Any]) ->
 
 def _merged_run_pr_checks(
     repo: str, observation: dict[str, Any], run: dict[str, Any], gate: str | None,
-    checks: dict[str, dict[str, Any]],
-) -> tuple[dict[str, dict[str, Any]], _ReadyEvent | None]:
+    checks: dict[str, dict[str, Any]], job_claims: dict[int | str, bool],
+) -> tuple[dict[str, int], _ReadyEvent | None]:
     """Bind each rollup job to this attempt. A PR link alone does not identify its jobs."""
     rid, attempt = run["id"], run.get("run_attempt")
     created, started, finished, error = _validate_run_timestamps(run)
@@ -3305,11 +3309,19 @@ def _merged_run_pr_checks(
         if error or not jobs:
             return {}, None
         seen: set[str] = set()
-        verified: dict[str, dict[str, Any]] = {}
+        verified: dict[str, int] = {}
         for job in jobs:
             name = job.get("name")
             if not isinstance(name, str) or name in seen or name in ALL_DRAFT_CHECK_NAMES:
                 return {}, None
+            # Numeric IDs and opaque node IDs identify jobs across both
+            # attempts. Even an unused job cannot also own a required ID.
+            for identity in (job["id"], _non_empty_str(job.get("node_id"))):
+                if identity is None:
+                    continue
+                if identity in job_claims and (job_claims[identity] or name in checks):
+                    return {}, None
+                job_claims[identity] = name in checks
             if name not in checks:
                 continue
             seen.add(name)
@@ -3328,7 +3340,7 @@ def _merged_run_pr_checks(
                 or type(job.get("run_attempt")) is not int or job["run_attempt"] != attempt
                 or job.get("head_sha") != run["head_sha"] or job.get("head_branch") != run["head_branch"]
                 or job.get("workflow_name") != run["name"] or check.get("workflowName") != run["name"]
-                or check.get("__typename") != "CheckRun"
+                or check.get("__typename") != "CheckRun" or check.get("state") is not None
                 or job.get("html_url") != url or check.get("detailsUrl") != url
                 or not _merged_job_identity_matches(repo, rid, job)
                 or job.get("status") != "completed" or job.get("conclusion") != "success"
@@ -3336,13 +3348,13 @@ def _merged_run_pr_checks(
                 or _parse_iso_utc(check.get("completedAt")) != job_end
             ):
                 continue
-            verified[name] = job
+            verified[name] = job["id"]
         if not gate:
             return verified, None
         if gate not in verified:
             return {}, None
         # gh captures stdout privately. Never print, persist or forward log contents.
-        log = run_gh(["api", f"repos/{repo}/actions/jobs/{verified[gate]['id']}/logs", "--allow-escape-sequences"])
+        log = run_gh(["api", f"repos/{repo}/actions/jobs/{verified[gate]}/logs", "--allow-escape-sequences"])
     except GitHubBusOffline:
         raise GitHubBusOffline("GitHub Actions attempt evidence unavailable") from None
     except GitHubBusError:
@@ -3422,8 +3434,7 @@ def _missing_mandatory_dev_checks(
     recover_links = any(not run["pull_requests"] for run in selected.values())
     ready_events: set[_ReadyEvent] = set()
     satisfied: set[str] = set()
-    job_ids: set[int] = set()
-    job_nodes: set[str] = set()
+    job_claims: dict[int | str, bool] = {}
     for wf, path, gate, required in DEV_CI_WORKFLOWS:
         run = selected.get(wf)
         if not run:
@@ -3440,18 +3451,13 @@ def _missing_mandatory_dev_checks(
             continue
         if run.get("path") != path or run.get("name") != wf:
             continue
-        verified, event = _merged_run_pr_checks(merged_pr_repo, observation, run, gate if recover_links else None, checks)
+        verified, event = _merged_run_pr_checks(
+            merged_pr_repo, observation, run, gate if recover_links else None, checks, job_claims,
+        )
         if event:
             ready_events.add(event)
         if recover_links and gate not in verified and unverified_pr_runs is not None:
             unverified_pr_runs.update({name: run["id"] for name in required if name in checks})
-        for job in verified.values():
-            node = _non_empty_str(job.get("node_id"))
-            if job["id"] in job_ids or node in job_nodes:
-                return list(MANDATORY_DEV_CHECK_WORKFLOWS)
-            job_ids.add(job["id"])
-            if node:
-                job_nodes.add(node)
         satisfied.update(verified)
     # A sibling retry keeps the original event but has its own run ID and attempt.
     if len(ready_events) > 1:
