@@ -561,6 +561,16 @@ of spoken content, model comprehension, production Geo or live D2/D3.
    compare `dispatch.json` with `booking.json`. No second order or receipt
    may appear. See [diagnostic assertions](./isolated-check.mjs).
 
+The first development VM run on 2026-12-28 at
+`04d6fb480d3cb2a6be810d7483c98b05d30f7dc0` used Asterisk 22.12.0.
+The PBX received the digit 861 ms after the first notice. The recording
+covered 26,440 ms. Step 2 observed one order and a pending dispatch.
+Step 3 observed completion with one job, one assignment and one driver
+task. Steps 1–3 passed. Steps 4–10 returned `live_not_authorized` and
+`livePasses` stayed zero. The control failed at `return_truncated`.
+All four stages released in both runs. The private receipt's SHA-256 was
+`501bcf55acdad2c46c7f3a98b5d35b05e672da499849c16e1ce878ef80f4c5fb`.
+
 For a repeat on the development VM, run the command above twice on a clean
 commit with different private evidence directories and the same build
 checkout. Verify each `SHA256SUMS` and empty `left-behind.txt`. Retain
