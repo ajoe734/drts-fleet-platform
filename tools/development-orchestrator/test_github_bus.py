@@ -11624,17 +11624,34 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                 self._assert_merged_receipt(obs, runs, replies, accepted=False)
 
     def test_merged_pr_rejects_a_second_owner_of_the_same_rollup_job_id(self) -> None:
-        for name, other, first in itertools.product(("Commit trailers", "Change scope"), (
-            "https://github.com/other/repo/actions/runs/9201",
-            "https://github.com/example/repo/actions/runs/9202",
-        ), (True, False)):
-            with self.subTest(name=name, other=other, first=first):
+        api = f"https://api.github.com/repos/{self.REPO}"
+        aliases = (
+            "https://github.com/other/repo/actions/runs/9201/job/",
+            f"https://github.com/{self.REPO}/actions/runs/9202/job/",
+            f"{api}/actions/jobs/",
+            f"{api}/check-runs/",
+        )
+        for name, prefix, first in itertools.product(("Commit trailers", "Change scope"), aliases, (True, False)):
+            with self.subTest(name=name, prefix=prefix, first=first):
                 obs, runs, replies = self._approved_merged_inputs()
                 rows = obs["statusCheckRollup"]
                 row = next(check for check in rows if check["name"] == name)
-                url = row["detailsUrl"].replace(runs[0]["html_url"], other)
+                url = prefix + row["detailsUrl"].rsplit("/", 1)[1]
                 rows.insert(0 if first else len(rows), dict(row, detailsUrl=url, name="other job"))
                 self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_foreign_branch_cannot_claim_a_selected_job_id(self) -> None:
+        for name, collision in itertools.product(("ci-integ", "candidate"), (True, False)):
+            with self.subTest(name=name, collision=collision):
+                obs, runs, replies = self._approved_merged_inputs(linked=(1,))
+                url = f"https://github.com/{self.REPO}/actions/runs/9302"
+                runs.append(dict(runs[1], id=9302, head_branch="another-branch", html_url=url,
+                                 pull_requests=[{"number": self.PR + 1}]))
+                rows = obs["statusCheckRollup"]
+                row = next(check for check in rows if check["name"] == name)
+                job_id = row["detailsUrl"].rsplit("/", 1)[1] if collision else "9303"
+                rows.append(dict(row, detailsUrl=f"{url}/job/{job_id}"))
+                self._assert_merged_receipt(obs, runs, replies, accepted=not collision)
 
     def test_merged_pr_accepts_consistent_snapshots_and_distinct_jobs_on_retry(self) -> None:
         for linked, first in itertools.product(((), (0,), (1,), (0, 1)), (True, False)):
