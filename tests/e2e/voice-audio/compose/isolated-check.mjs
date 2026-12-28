@@ -1,5 +1,5 @@
-// Measure the isolated build once, then invoke the real CLI against those
-// measurements in a fresh database. Neither run grants hosted/live credit.
+// Measure the isolated build once, then invoke the real CLI in a fresh
+// database for each diagnostic. None grants hosted or live credit.
 import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -12,6 +12,7 @@ import {
   manifestSha256,
 } from "../evidence/format.mjs";
 import { confirmedBooking } from "./booking-consent.mjs";
+import { verifyRejection } from "./rejection-call.mjs";
 import { SMOKE_STEP_IDS } from "./smoke-plan.mjs";
 import { wiring } from "../run.mjs";
 import {
@@ -269,8 +270,8 @@ async function runStages(approvedScope) {
 }
 
 /** The real entry point with a request that is valid in every other way. */
-async function runEntryPoint(approvedScope, cut = false) {
-  const path = cut ? "cut-scope.json" : "scope.json";
+async function runEntryPoint(approvedScope, variant = "") {
+  const path = variant ? `${variant}-scope.json` : "scope.json";
   save(path, approvedScope);
   const outcome = await run(
     process.execPath,
@@ -280,7 +281,13 @@ async function runEntryPoint(approvedScope, cut = false) {
       ...["--control", `${evidence}/control.json`],
       ...["--scope", `${evidence}/${path}`],
     ],
-    { env: { ...env, VOICE_COMPOSE_FAULT: cut ? "cut_return" : "" } },
+    {
+      env: {
+        ...env,
+        VOICE_COMPOSE_FAULT: variant === "cut" ? "cut_return" : "",
+        VOICE_COMPOSE_REJECTION_DIAGNOSTIC: variant === "refusal" ? "1" : "",
+      },
+    },
   ).then(
     ({ stdout }) => ({ exitCode: 0, stdout }),
     ({ code, stdout }) => ({ exitCode: code, stdout }),
@@ -372,6 +379,7 @@ const checks = {
 };
 let entryPoint = null;
 let negative = null;
+let rejection = null;
 if (Object.values(checks).every(Boolean)) {
   const measured = Object.fromEntries(
     Object.entries(fields).map(([name, field]) => [name, field.value]),
@@ -397,8 +405,17 @@ if (Object.values(checks).every(Boolean)) {
   ) {
     negative = await runEntryPoint(
       { ...frozen, runNamespaceHash: randomBytes(32).toString("hex") },
-      true,
+      "cut",
     );
+    if (
+      negative.cleanup.length === 4 &&
+      negative.cleanup.every((s) => s.status === "released")
+    ) {
+      rejection = await runEntryPoint(
+        { ...frozen, runNamespaceHash: randomBytes(32).toString("hex") },
+        "refusal",
+      );
+    }
   }
 }
 const after = await inventory();
@@ -409,10 +426,9 @@ checks.pinned =
   entryPoint.stages.every((s) => s.status === "acquired") &&
   entryPoint.cleanup.length === 4 &&
   entryPoint.cleanup.every((s) => s.status === "released");
-const bookingLog = (name) => {
+const bookingLog = (name, run = entryPoint) => {
   const path =
-    entryPoint &&
-    `${env.VOICE_COMPOSE_LOGS}/call-${entryPoint.runId}/${name}.json`;
+    run && `${env.VOICE_COMPOSE_LOGS}/call-${run.runId}/${name}.json`;
   return path && existsSync(path) ? JSON.parse(read(path)) : null;
 };
 const booking = bookingLog("booking");
@@ -451,6 +467,28 @@ checks.truncated =
   negative.cleanup.every((s) => s.status === "released") &&
   existsSync(cutMedia) &&
   JSON.parse(read(cutMedia)).cutReturn === true;
+// The refusal has its own run namespace and full lifecycle. It can never
+// satisfy the positive call or change the number of live smoke passes.
+checks.rejection = false;
+let refusalFailure = null;
+try {
+  const { utterances } = JSON.parse(
+    read("tests/fixtures/voice-audio-e2e/manifest.json"),
+  );
+  checks.rejection = verifyRejection({
+    candidate: candidateSha,
+    refusalSha256: utterances.find(
+      (t) => t.case_id === "VA-C12" && t.turn_id === "utt_c12_01",
+    )?.transcoded.sha256,
+    positive: { ...entryPoint, booking },
+    control: negative,
+    run: rejection,
+    booking: bookingLog("booking", rejection),
+    dispatch: bookingLog("dispatch", rejection),
+  });
+} catch (error) {
+  refusalFailure = error.code ?? "missing_refusal_evidence";
+}
 checks.nothingWrittenToStdout = stdoutWrites === 0;
 checks.nothingLeftAtTheEnd = isDeepStrictEqual(before, after);
 checks.noSecretInEvidence = filesWithSecrets(evidence).length === 0;
@@ -465,6 +503,8 @@ save("receipt.json", {
   inventory: { before, afterLifecycle, after },
   entryPoint,
   negative,
+  rejection,
+  refusalFailure,
 });
 const failed = Object.keys(checks).filter((name) => !checks[name]);
 console.log(
@@ -475,6 +515,7 @@ console.log(
       acquire: lifecycle.firstFailure,
       formal: entryPoint?.firstFailure,
       cut: negative?.firstFailure,
+      refusal: rejection?.firstFailure ?? refusalFailure,
     },
     null,
     2,

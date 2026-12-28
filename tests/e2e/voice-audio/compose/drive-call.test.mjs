@@ -306,6 +306,10 @@ function exampleBooking() {
   const run = {
     database: {
       query: async (sql, args) => {
+        if (sql.includes("source_utterance_refs")) {
+          assert.deepEqual(args, ["session", "id", "play", 4, 3]);
+          return { rows: [{ refs: ["recent"] }] };
+        }
         if (sql.includes("voice.call_leg")) {
           assert.deepEqual(args, ["session", "account", "channel"]);
           return { rows: [carrier] };
@@ -369,6 +373,41 @@ function exampleBooking() {
       append("respond_to_confirmation");
       answer.decision = "reject";
       delete answer.orderId;
+      delete answer.utterance;
+      answer.sourceUtteranceRefs = ["recent"];
+      const call = {
+        name: "respond_to_confirmation",
+        args: { decision: "reject", proposal_ref: "ref" },
+        done: { call_id: "provider-call", response_id: "response" },
+      };
+      const data = {
+        outcome: "ok",
+        data: {
+          decision_status: "rejected",
+          proposal_ref: "ref",
+          confirmation_id: "id",
+        },
+      };
+      answer.refusal = {
+        exchange: {
+          name: call.name,
+          decision: "reject",
+          session_id: "session",
+          statusCode: 201,
+          data,
+          context: {
+            voiceSessionId: "session",
+            providerCallId: call.done.call_id,
+            providerResponseId: call.done.response_id,
+            sourceUtteranceRefs: ["recent"],
+          },
+        },
+        events: [
+          { type: "judged", clip: "utt_c12_01", heard: 1, decision: "reject" },
+          { type: "called", call },
+          { type: "result", call, output: data },
+        ],
+      };
       Object.assign(slot, {
         decision: "reject",
         state: "invalidated",
@@ -434,6 +473,16 @@ test("C04 rejects a missing query, crossed tool outputs, a premature write or a 
   const b = exampleBooking();
   b.counts.receipts++;
   await assert.rejects(b.readback.booking(), /unexpected_booking/u);
+});
+
+test("a refusal cannot borrow the affirmative utterance in place of spoken evidence", async () => {
+  const b = exampleBooking();
+  await b.present();
+  const { utterance, sourceUtteranceRefs } = b.answer;
+  b.reject();
+  Object.assign(b.answer, { utterance, sourceUtteranceRefs });
+  delete b.answer.refusal;
+  await assert.rejects(b.readback.booking(b.answer));
 });
 
 test("a refusal requires the invalidated slot and zero effects, and cannot grant dispatch credit", async () => {

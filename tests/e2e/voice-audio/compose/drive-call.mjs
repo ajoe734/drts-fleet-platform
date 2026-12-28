@@ -1,4 +1,12 @@
 import {
+  useRefusal,
+  rejectionClip,
+  effectNames,
+  checkRefusalPlayback,
+  checkSpokenRefusal,
+  refusalSnapshot,
+} from "./rejection-call.mjs";
+import {
   readBookingCapture,
   readPairedRecording,
   bookingDisclosure,
@@ -160,15 +168,6 @@ export async function carrierEnded(run, fixture, channel, session) {
   return (await inboundCarrier(run, fixture, channel, session))?.ended === true;
 }
 
-const effectNames = [
-  "orders",
-  "jobs",
-  "assignments",
-  "tasks",
-  "dispatch",
-  "receipts",
-  "consumed",
-];
 function checkEffects(counts, expected) {
   requireCheck(
     effectNames.every((name) => counts?.[name] === expected),
@@ -426,6 +425,19 @@ export function bookingReadback(run, fixture, store, tools) {
       );
       const s = await reread();
       requireCheck(s.input_epoch === answer.inputEpoch, "stale_epoch");
+      if (answer.decision === "reject") {
+        await checkSpokenRefusal(run, s, answer, pinned.armed);
+        await effects(0);
+        requireCheck(
+          s.state === "invalidated" &&
+            s.decision === "reject" &&
+            s.confirmation_state === "invalidated" &&
+            !s.order_id &&
+            !s.active_confirmation_id,
+          "invalid_rejection",
+        );
+        return { status: "blocked", reason: "booking_rejected" };
+      }
       const attestation = answer.utterance;
       requireCheck(
         attestation?.echoFiltered === true &&
@@ -441,18 +453,6 @@ export function bookingReadback(run, fixture, store, tools) {
           answer.sourceUtteranceRefs[0],
         "unconfirmed_booking",
       );
-      if (answer.decision === "reject") {
-        await effects(0);
-        requireCheck(
-          s.state === "invalidated" &&
-            s.decision === "reject" &&
-            s.confirmation_state === "invalidated" &&
-            !s.order_id &&
-            !s.active_confirmation_id,
-          "invalid_rejection",
-        );
-        return { status: "blocked", reason: "booking_rejected" };
-      }
       requireCheck(
         answer.decision === "confirm" &&
           s.state === "consumed" &&
@@ -805,6 +805,7 @@ export async function openCall({
       async book(signal) {
         requireCheck(!booking && closing, "unexpected_dialog");
         booking = await runBooking({
+          candidateSha,
           run,
           fixture: api.bookingFixture,
           modules,
@@ -978,6 +979,7 @@ export async function driveCall({
 // A new SIP dialog for B01, in the same staged PBX, Worker, fixture and
 // database as the read-only smoke. The sole input is the two validated clips.
 async function runBooking({
+  candidateSha,
   run,
   fixture,
   modules,
@@ -1007,8 +1009,7 @@ async function runBooking({
     consent: "utt_b01_02",
     stops: { pickup: "松壽路20號", dropoff: "南港軟體園區二期" },
   };
-  // GAP2 can select a validated refusal turn here. Never translate unclear
-  // speech or a missing receipt into a rejection.
+  const rejecting = useRefusal(system.environment, candidateSha);
   const clips = [script.request, script.consent].map((id) => {
     const { case_id, transcoded } = playbackAssets.find(
       (t) => t.turn_id === id && t.case_id === "VA-B01",
@@ -1020,6 +1021,16 @@ async function runBooking({
       ulaw: current.corpus.files[transcoded.location],
     };
   });
+  if (rejecting) {
+    const clip = rejectionClip(
+      playbackAssets,
+      current.corpus.files,
+      audioTurns,
+    );
+    script.reject = clip.id;
+    clips.push(clip);
+  }
+  const answerClip = rejecting ? clips[2] : clips[1];
   const clock = {
     now: () => Math.floor(system.now()),
     fromMonotonicUs: (us) => Math.floor(us / 1000),
@@ -1029,8 +1040,10 @@ async function runBooking({
   const frames = [];
   const pcap = directory + "/booking.pcap";
   const trace = {
-    clips: clips.map((c) => c.sha256),
+    clips: [clips[0], answerClip].map((c) => c.sha256),
+    answer: answerClip.id,
     call: digestBytes(callId),
+    database: digestBytes(run.runId),
   };
   const ua = createUaCaller({
     directory,
@@ -1206,8 +1219,10 @@ async function runBooking({
         ),
       "unheard_request",
     );
-    const receivedFrames = heardUpToNow(pcap, playback).length;
+    const received = heardUpToNow(pcap, playback);
+    const receivedFrames = received.length;
     requireCheck(receivedFrames >= 0.8 * playback.frames, "unheard_readback");
+    if (rejecting) checkRefusalPlayback(received);
     trace.receivedFrames = receivedFrames;
     requireCheck(
       slot.voice_session_id === disclosed.notice.voiceSessionId &&
@@ -1215,6 +1230,7 @@ async function runBooking({
       "recording_session",
     );
     trace.session = digestBytes(slot.voice_session_id);
+    trace.apiCall = digestBytes(slot.call_id);
     const exchanges = current.observer.exchanges;
     const [ack, ...others] = exchanges.filter(
       (e) =>
@@ -1237,10 +1253,27 @@ async function runBooking({
       proof: disclosed,
     });
     trace.before = await modules.effects(run);
+    checkEffects(trace.before, 0);
     signal.throwIfAborted();
-    play(clips[1]);
+    const answerOffset = state.notes.length;
+    const responseForSession = (e) =>
+      e.name === "respond_to_confirmation" && e.session_id === armed.session;
+    play(answerClip);
     const result = await wait(
       async () => {
+        // The database commit may become visible before the observer
+        // receives the HTTP response. Keep the original deadline.
+        if (
+          !exchanges.some(responseForSession) ||
+          !state.notes
+            .slice(answerOffset)
+            .some(
+              (n) =>
+                n.type === "result" &&
+                n.call?.name === "respond_to_confirmation",
+            )
+        )
+          return false;
         const s = await read(armed.confirmation);
         if (s?.state === "invalidated" && s.decision === "reject") return s;
         return s?.state === "consumed" && s.receipt_status === "succeeded" && s;
@@ -1252,17 +1285,15 @@ async function runBooking({
     const rejected = result.state === "invalidated";
     requireCheck(
       !extra.length &&
-        decision?.clip === clips[1].id &&
+        rejected === rejecting &&
+        decision?.clip === answerClip.id &&
         decision.decision === (rejected ? "reject" : "confirm") &&
         result.decision === decision.decision &&
         (rejected ? !result.order_id : result.order_id) &&
         result.voice_session_id === armed.session,
       "unbound_answer",
     );
-    const [exchange, ...duplicates] = exchanges.filter(
-      (e) =>
-        e.name === "respond_to_confirmation" && e.session_id === armed.session,
-    );
+    const [exchange, ...duplicates] = exchanges.filter(responseForSession);
     const context = exchange?.context;
     const heardByWorker = context?.confirmationUtterance;
     const called = state.notes.find(
@@ -1277,22 +1308,30 @@ async function runBooking({
         called.call.args.proposal_ref === slot.proposal_ref &&
         called.call.done.call_id === context.providerCallId &&
         called.call.done.response_id === context.providerResponseId &&
-        heardByWorker?.providerCallId === context.providerCallId &&
-        heardByWorker?.providerResponseId === context.providerResponseId &&
-        heardByWorker?.confirmationId === armed.confirmation &&
-        heardByWorker.playbackGeneration === armed.generation &&
-        heardByWorker.startedAfterPlaybackSeq === armed.sequence &&
-        context.sourceUtteranceRefs?.length === 1 &&
-        context.sourceUtteranceRefs[0] === heardByWorker.sourceUtteranceRef,
+        (rejected
+          ? heardByWorker === undefined
+          : heardByWorker?.providerCallId === context.providerCallId &&
+            heardByWorker?.providerResponseId === context.providerResponseId &&
+            heardByWorker?.confirmationId === armed.confirmation &&
+            heardByWorker.playbackGeneration === armed.generation &&
+            heardByWorker.startedAfterPlaybackSeq === armed.sequence &&
+            context.sourceUtteranceRefs?.length === 1 &&
+            context.sourceUtteranceRefs[0] ===
+              heardByWorker.sourceUtteranceRef),
       "decision_drift",
     );
     if (!rejected) trace.order = digestBytes(result.order_id);
+    trace.providerCall = digestBytes(context.providerCallId);
+    trace.providerResponse = digestBytes(context.providerResponseId);
+    trace.proposal = digestBytes(slot.proposal_ref);
     trace.confirmation = digestBytes(armed.confirmation);
     trace.receipt = result.receipt_status;
     trace.decision = result.decision;
     trace.effects = await modules.effects(run);
-    if (rejected) checkEffects(trace.effects, 0);
-    else
+    if (rejected) {
+      trace.afterAnswer = trace.effects;
+      refusalSnapshot(slot, result, trace.afterAnswer);
+    } else
       await wait(() => heard().length >= 2, "booking_response_timeout", 7000);
     const answer = {
       session: armed.session,
@@ -1301,6 +1340,9 @@ async function runBooking({
       orderId: result.order_id,
       receivedFrames,
       inputEpoch: result.input_epoch,
+      ...(rejecting
+        ? { refusal: { exchange, events: state.notes.slice(answerOffset) } }
+        : {}),
       utterance: heardByWorker,
       principalId: "isolated-voice-media-worker",
       sourceUtteranceRefs: context.sourceUtteranceRefs,
@@ -1308,6 +1350,11 @@ async function runBooking({
     trace.armedEpoch = slot.input_epoch;
     trace.answerEpoch = result.input_epoch;
     const confirmation = await readback.booking(answer);
+    if (rejected) {
+      trace.apiStatus = exchange.statusCode;
+      trace.decisionStatus = exchange.data.data.decision_status;
+      trace.recognizedShare = decision.heard;
+    }
     ua.hangup();
     hangup = true;
     await wait(() => frames.some((f) => f.type === "closed"), "ua_not_closed");
@@ -1386,6 +1433,13 @@ async function runBooking({
     }
     trace.booking = booked.status;
     trace.effects = await modules.effects(run);
+    if (rejected) {
+      trace.rejected = refusalSnapshot(
+        slot,
+        await read(armed.confirmation),
+        trace.effects,
+      );
+    }
     return {
       booked,
       async verifyDispatch(dispatchSignal) {
@@ -1396,6 +1450,17 @@ async function runBooking({
             booked.status === "passed" ? undefined : 0,
             dispatchTrace,
           );
+          if (rejected) {
+            dispatchTrace.rejected = refusalSnapshot(
+              slot,
+              await read(armed.confirmation),
+              await modules.effects(run),
+            );
+            requireCheck(
+              isDeepStrictEqual(dispatchTrace.rejected, trace.rejected),
+              "late_refusal_change",
+            );
+          }
           if (result.status === "passed") {
             dispatchTrace.paired = await readPair(dispatchTrace);
             requireCheck(
@@ -1420,9 +1485,10 @@ async function runBooking({
   } catch (error) {
     // A line number in this pinned checkout locates failed invariants
     // without exporting a stack, a database value or a provider payload.
-    trace.failedAt = /\/(drive-call\.mjs|readback\.ts|database\.ts):(\d+):/u
-      .exec(error?.stack)
-      ?.slice(1);
+    trace.failedAt =
+      /\/(drive-call\.mjs|rejection-call\.mjs|readback\.ts|database\.ts):(\d+):/u
+        .exec(error?.stack)
+        ?.slice(1);
     throw error;
   } finally {
     if (peer) {
