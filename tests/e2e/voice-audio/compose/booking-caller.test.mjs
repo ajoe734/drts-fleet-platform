@@ -1169,6 +1169,94 @@ test("pickup wait cues, clause-level arrival vs departure timing, and mentioned 
   }
 });
 
+test("shared pickup follow cues, unpunctuated/multi-question timing, and stated party mentions route only the asked slot", async (t) => {
+  for (const [firstQuestion, followUp, expected] of [
+    // Exact 44-case Codex §0.7 probe on 0637012179
+    ["", "請問司機要到哪裡讓您上車", "pickup"],
+    ["", "请问 司机 要 到 哪里 让 您 上车", "pickup"],
+    ["", "請問司機要到哪裡讓您下車", "dropoff"],
+    ["", "請問司機要到哪裡等您上車", "pickup"],
+    ["", "請問您要到哪裡讓司機接您", "pickup"],
+    ["", "請問您要到哪裡等司機來接您", "pickup"],
+    ["", "请问 您 要 到 哪里 等 司机 来 接 您", "pickup"],
+    ["", "請問司機要到哪裡讓您搭車", "pickup"],
+    ["", "請問司機要到南港軟體園區二期讓您上車對嗎", "correct"],
+    ["", "請問要到南港軟體園區二期等司機來接您對嗎", "correct"],
+    ["", "請問司機要到松壽路二十號讓您上車對嗎", "pickup"],
+    ["", "請問您幾點出發，幾點到南港", "pardon"],
+    ["", "請問您幾點出發幾點到南港", "pardon"],
+    ["", "请问 您 几点 出发 几点 到 南港", "pardon"],
+    ["", "請問您幾點出發\n幾點到南港", "pardon"],
+    ["", "請問您幾點出發到南港", "timing"],
+    ["", "請問您幾點出發", "timing"],
+    ["", "請問您幾點到南港", "pardon"],
+    ["", "請問您搭車到南港會是幾點", "pardon"],
+    ["", "請問您搭車到南港，會是幾點", "pardon"],
+    ["", "請問您搭車到南港，預計幾點出發", "timing"],
+    ["", "請問您現在要出發嗎，要去哪裡", "pardon"],
+    ["", "请问 您 现在 要 出发 吗 要 去 哪里", "pardon"],
+    ["", "請問您現在要搭車去哪裡", "dropoff"],
+    ["請問幾位乘客", "好的，您是一位乘客，請問要去哪裡", "dropoff"],
+    ["請問幾位乘客", "好的，您是一位乘客，請問要在哪裡上車", "pickup"],
+    ["請問幾位乘客", "好的，您是一位乘客，請問幾點出發", "timing"],
+    ["請問幾位乘客", "好的，一位乘客對嗎", "affirm"],
+    ["請問幾位乘客", "好的，您是兩位乘客，請問要去哪裡", "correct"],
+    ["", "請問幾位乘客要去哪裡", "pardon"],
+    ["", "請問一位乘客在松壽路二十號上車對嗎", "pardon"],
+    ["", "請問您要從松壽路二十號去南港軟體園區二期對嗎", "route"],
+    ["", "請問您要從南港軟體園區二期去松壽路二十號對嗎", "correct"],
+    ["", "請問要到哪裡讓您上車", "pickup"],
+    ["", "請問司機要去哪裡讓您上車", "pickup"],
+    ["", "請問您希望幾點出發到達南港軟體園區二期", "timing"],
+    ["", "請問您到南港軟體園區二期，預計會是幾點", "pardon"],
+    ["", "請問您幾點出發幾點到", "pardon"],
+    ["", "好的，您是一位乘客，請問要去哪裡", "dropoff"],
+    ["", "好的，您是一位乘客，請問要在哪裡上車", "pickup"],
+    ["", "好的，您是一位乘客，請問幾點出發", "timing"],
+    ["", "請問您現在要出發嗎要去哪裡", "pardon"],
+    ["", "請問您要到哪裡等司機", "pickup"],
+    ["", "請問您想在哪裡等司機", "pickup"],
+    // Adjacent stated-party, pickup/dropoff follow, and per-question timing checks
+    ["", "好 的 您 是 一 位 乘客 请问 要 去 哪里", "dropoff"],
+    ["", "好的您是一位乘客請問您現在要出發嗎", "timing"],
+    ["", "請問一位乘客對嗎要去哪裡", "pardon"],
+    ["", "請問司機要在哪裡讓您下車", "dropoff"],
+    ["", "請問司機要到哪裡等您下車", "dropoff"],
+    ["", "請問司機要在哪裡讓您上車", "pickup"],
+    ["", "請問要到松壽路二十號等司機對嗎", "pickup"],
+    ["", "請問要到南港軟體園區二期等司機對嗎", "correct"],
+    ["", "請問司機要在松壽路二十號讓您下車對嗎", "correct"],
+    ["", "請問您想在什麼地方等司機", "pickup"],
+    ["", "請問您搭車到南港，出發時間是幾點", "timing"],
+    ["", "請問您幾點出發，幾點到達南港軟體園區二期", "pardon"],
+    ["", "請問您幾點出發幾點到達", "pardon"],
+    ["", "請問您幾點到達南港軟體園區二期", "pardon"],
+    ["", "請問您到南港軟體園區二期\n預計會是幾點", "pardon"],
+    ["", "請問您現在要出發對不對要去哪裡", "pardon"],
+    ["", "請問您是不是現在要出發要去哪裡", "pardon"],
+    ["", "好的，您是一位乘客，請問您現在要出發嗎", "timing"],
+  ]) {
+    const s = await open(t, false);
+    if (firstQuestion) {
+      s.heard = firstQuestion;
+      const prev = await s.reply();
+      assert.equal(prev.status, "would_play", firstQuestion);
+      s.receive(false, wav, prev.transcoded_sha256);
+    }
+    s.heard = followUp;
+    const row = await s.reply();
+    const media = auxRow(expected).media;
+    assert.deepEqual(
+      [row.branch, row.status, row.transcoded_sha256],
+      [expected, media ? "would_play" : "blocked", media?.transcoded_sha256],
+      firstQuestion + "|" + followUp,
+    );
+    if (!media) assert.equal(row.reason, "missing_branch_audio", followUp);
+    assert.notEqual(row.transcoded_sha256, confirm.sha256, followUp);
+    assert.notEqual(row.transcoded_sha256, request.sha256, followUp);
+  }
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",
