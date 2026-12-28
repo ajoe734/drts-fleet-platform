@@ -52,6 +52,13 @@ type Location = {
 const phone = vi.hoisted(() => ({
   documentsDir: "",
   secureStore: new Map<string, string>(),
+  onSetItem: undefined as
+    | ((
+        key: string,
+        value: string,
+        commit: () => void,
+      ) => Promise<void> | void)
+    | undefined,
   onLocations: undefined as
     | ((body: { data: { locations: unknown[] } }) => Promise<void>)
     | undefined,
@@ -64,7 +71,14 @@ vi.mock("expo-constants", () => ({
 vi.mock("expo-secure-store", () => ({
   getItemAsync: async (key: string) => phone.secureStore.get(key) ?? null,
   setItemAsync: async (key: string, value: string) => {
-    phone.secureStore.set(key, value);
+    const commit = () => {
+      phone.secureStore.set(key, value);
+    };
+    if (phone.onSetItem) {
+      await phone.onSetItem(key, value, commit);
+      return;
+    }
+    commit();
   },
   deleteItemAsync: async (key: string) => {
     phone.secureStore.delete(key);
@@ -134,6 +148,13 @@ class DriverServer {
   readonly stored: DriverLocationHeartbeatEnvelope[] = [];
   readonly paths: string[] = [];
   readonly bodies: string[] = [];
+  answerAsync?: (
+    url: string,
+    authorization: string | undefined,
+    body: string,
+  ) =>
+    | Promise<{ status: number; body: string }>
+    | { status: number; body: string };
   refreshes = 0;
   tokenGeneration = 1;
   open = 0;
@@ -246,7 +267,10 @@ function exchange(
     const authorization = Object.entries(headers).find(
       ([name]) => name.toLowerCase() === "authorization",
     )?.[1];
-    const answer = server.answer(url, authorization, body);
+    const answer = server.answerAsync
+      ? await server.answerAsync(url, authorization, body)
+      : server.answer(url, authorization, body);
+    if (!open) return;
     if (network === "silent") return;
     on.head(answer.status);
     if (network === "silent-body") return;
@@ -498,6 +522,7 @@ beforeEach(() => {
   server = new DriverServer();
   phone.documentsDir = mkdtempSync(path.join(tmpdir(), "drv-background-"));
   phone.onLocations = undefined;
+  phone.onSetItem = undefined;
   phone.secureStore.clear();
   phone.secureStore.set("drts.driver.deviceId", "device-001");
   phone.secureStore.set("drts.driver.session", JSON.stringify(session(1)));
@@ -815,7 +840,15 @@ describe("which fetch each App uses", () => {
     platform = "web";
     const driver = await import("@/lib/api-client");
     await driver.initializeDriverIdentity();
-    const browserFetch = answered();
+    const browserFetch = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(
+      async (url) =>
+        new Response(
+          JSON.stringify({
+            data: url.endsWith(REFRESH_PATH) ? session(2) : { ok: true },
+          }),
+          { status: 200 },
+        ),
+    );
     vi.stubGlobal("fetch", browserFetch);
 
     await driver.getDriverClient().get("/api/driver/tasks");
@@ -877,5 +910,1082 @@ describe("which fetch each App uses", () => {
       true,
     );
     expect(globalFetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("session switch and refresh isolation across drivers", () => {
+  const REGISTER_PATH = "/api/auth/driver/device/register";
+  const REVOKE_PATH = "/api/auth/driver/device/revoke";
+  const TASKS_PATH = "/api/driver/tasks";
+
+  type Deferred<T> = {
+    promise: Promise<T>;
+    resolve: (value: T) => void;
+    reject: (reason?: unknown) => void;
+  };
+
+  function createDeferred<T>(): Deferred<T> {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function makeDriverSession(
+    driverId: string,
+    bindingId: string,
+    accessToken: string,
+    refreshToken: string,
+  ) {
+    return {
+      driverId,
+      deviceId: "device-001",
+      bindingId,
+      accessToken,
+      refreshToken,
+      tokenType: "Bearer" as const,
+      expiresIn: "900",
+      refreshExpiresIn: "2592000",
+      issuedAt: new Date().toISOString(),
+      identity: {
+        actorType: "driver_user" as const,
+        actorId: driverId,
+        tenantId: "tnt-demo-001",
+        realm: "driver" as const,
+        authMode: "jwt_bearer" as const,
+        roleFamilies: ["driver"],
+        roles: ["driver"],
+        scopes: ["driver:read", "driver:write"],
+        supportedExecutionModes: ["supervisor_managed_execution"],
+      },
+    };
+  }
+
+  function jsonOk(data: unknown, status = 200) {
+    return { status, body: JSON.stringify({ data }) };
+  }
+
+  function jsonErr(status: number, code: string, message = code) {
+    return {
+      status,
+      body: JSON.stringify({
+        error: { code, message, retryable: false, traceId: "trace" },
+      }),
+    };
+  }
+
+  function detailedRowsOnPhone(): Array<{
+    status: string;
+    eventId: string;
+    driverId: string;
+    taskId: string | null;
+    place: string;
+  }> {
+    const database = new DatabaseSync(
+      path.join(phone.documentsDir, "drts-driver-location-queue.db"),
+    );
+    try {
+      return database
+        .prepare(
+          "SELECT event_id, status, payload_json FROM pending_location_events ORDER BY sequence_no",
+        )
+        .all()
+        .map((row) => {
+          const payload = JSON.parse(
+            String(row.payload_json),
+          ) as DriverLocationHeartbeatEnvelope;
+          return {
+            status: String(row.status),
+            eventId: String(row.event_id),
+            driverId: payload.driverId,
+            taskId: payload.taskId,
+            place: placeOf(payload),
+          };
+        });
+    } finally {
+      database.close();
+    }
+  }
+
+  async function setupMultiDriver() {
+    phone.secureStore.set(
+      "drts.driver.session",
+      JSON.stringify(
+        makeDriverSession("drv-a", "binding-a-1", "access-a-1", "refresh-a-1"),
+      ),
+    );
+    const driver = await import("@/lib/api-client");
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const queue = await import("../../lib/driver-location-offline-queue");
+    await driver.initializeDriverIdentity();
+
+    const syncResult = await heartbeat.syncDriverLocationHeartbeat({
+      taskId: "task-a",
+      driverId: "drv-a",
+      vehicleId: "VEH-a",
+      status: "on_trip",
+    });
+    expect(syncResult.status).toBe("active");
+    await settle();
+
+    return { driver, heartbeat, queue };
+  }
+
+  async function switchDriver(
+    driver: typeof import("@/lib/api-client"),
+    heartbeat: typeof import("../../lib/driver-location-heartbeat"),
+    target: { driverId: string; taskId: string; vehicleId: string; token: string },
+  ) {
+    await driver.revokeDriverDeviceBinding();
+    await settle();
+    expect(driver.isDriverIdentityProvisioned()).toBe(false);
+
+    vi.setSystemTime(Date.now() + 10_000);
+    await driver.activateDriverDevice(target.token);
+    await settle();
+    expect(driver.getDriverId()).toBe(target.driverId);
+
+    const result = await heartbeat.syncDriverLocationHeartbeat({
+      taskId: target.taskId,
+      driverId: target.driverId,
+      vehicleId: target.vehicleId,
+      status: "on_trip",
+    });
+    expect(result.status).toBe("active");
+    await settle();
+  }
+
+  function createMultiDriverController() {
+    const tokenOwners = new Map<string, string>([
+      ["Bearer access-a-1", "drv-a"],
+      ["Bearer access-a-2", "drv-a"],
+      ["Bearer access-a-relogin-1", "drv-a"],
+      ["Bearer access-a-relogin-2", "drv-a"],
+      ["Bearer access-b-1", "drv-b"],
+      ["Bearer access-b-2", "drv-b"],
+    ]);
+    const refreshCalls: Array<{ refreshToken: string }> = [];
+    const batchCalls: Array<{
+      owner: string | null;
+      auth: string | undefined;
+      items: DriverLocationHeartbeatEnvelope[];
+      status: number;
+      errorCode?: string;
+    }> = [];
+    const stored: Array<{ owner: string; item: DriverLocationHeartbeatEnvelope }> =
+      [];
+
+    let nextRegisterSession = makeDriverSession(
+      "drv-b",
+      "binding-b-1",
+      "access-b-1",
+      "refresh-b-1",
+    );
+
+    const handleBatch = (
+      authorization: string | undefined,
+      body: string,
+      statusOverride?: { status: number; code: string },
+    ) => {
+      const owner = (authorization && tokenOwners.get(authorization)) ?? null;
+      const { items } = JSON.parse(body) as DriverLocationHeartbeatBatchRequest;
+      if (statusOverride) {
+        batchCalls.push({
+          owner,
+          auth: authorization,
+          items,
+          status: statusOverride.status,
+          errorCode: statusOverride.code,
+        });
+        return jsonErr(statusOverride.status, statusOverride.code);
+      }
+      if (!owner) {
+        batchCalls.push({
+          owner: null,
+          auth: authorization,
+          items,
+          status: 401,
+          errorCode: "JWT_INVALID",
+        });
+        return jsonErr(401, "JWT_INVALID");
+      }
+      if (items.some((item) => item.driverId !== owner)) {
+        batchCalls.push({
+          owner,
+          auth: authorization,
+          items,
+          status: 403,
+          errorCode: "DRIVER_IDENTITY_MISMATCH",
+        });
+        return jsonErr(403, "DRIVER_IDENTITY_MISMATCH");
+      }
+      batchCalls.push({ owner, auth: authorization, items, status: 200 });
+      return jsonOk({
+        items: items.map((item) => {
+          const duplicate = stored.some((entry) => entry.item.eventId === item.eventId);
+          if (!duplicate) stored.push({ owner, item });
+          return {
+            eventId: item.eventId,
+            accepted: true,
+            duplicate,
+            currentLocationUpdated: !duplicate,
+            serverReceivedAt: new Date().toISOString(),
+          };
+        }),
+      });
+    };
+
+    const defaultRefresh = (refreshToken: string) => {
+      if (refreshToken === "refresh-a-1") {
+        return jsonOk(
+          makeDriverSession("drv-a", "binding-a-1", "access-a-2", "refresh-a-2"),
+        );
+      }
+      if (refreshToken === "refresh-a-relogin-1") {
+        return jsonOk(
+          makeDriverSession(
+            "drv-a",
+            "binding-a-2",
+            "access-a-relogin-2",
+            "refresh-a-relogin-2",
+          ),
+        );
+      }
+      if (refreshToken === "refresh-b-1") {
+        return jsonOk(
+          makeDriverSession("drv-b", "binding-b-1", "access-b-2", "refresh-b-2"),
+        );
+      }
+      return jsonErr(401, "DRIVER_DEVICE_REFRESH_INVALID");
+    };
+
+    return {
+      tokenOwners,
+      refreshCalls,
+      batchCalls,
+      stored,
+      setNextRegisterSession(
+        s: ReturnType<typeof makeDriverSession>,
+      ) {
+        nextRegisterSession = s;
+      },
+      handleBatch,
+      defaultRefresh,
+      handleCommon(
+        requestPath: string,
+        authorization: string | undefined,
+        body: string,
+      ): { status: number; body: string } | null {
+        if (requestPath === REGISTER_PATH) {
+          return jsonOk(nextRegisterSession, 201);
+        }
+        if (requestPath === REVOKE_PATH) {
+          return jsonOk({ revoked: true });
+        }
+        if (requestPath === REFRESH_PATH) {
+          const { refreshToken } = JSON.parse(body) as { refreshToken: string };
+          refreshCalls.push({ refreshToken });
+          return defaultRefresh(refreshToken);
+        }
+        if (requestPath === TASKS_PATH) {
+          const owner = (authorization && tokenOwners.get(authorization)) ?? null;
+          if (!owner) return jsonErr(401, "JWT_INVALID");
+          return jsonOk({ owner, items: [] });
+        }
+        return null;
+      },
+    };
+  }
+
+  it("ignores delayed 401 on A's batch POST after switching to B without refreshing B or cross-sending A's row", async () => {
+    const ctrl = createMultiDriverController();
+    const delayedBatchA = createDeferred<{ status: number; body: string }>();
+    const batchAStarted = createDeferred<void>();
+    let pausedFirstBatch = false;
+
+    server.answerAsync = async (url, authorization, body) => {
+      const requestPath = url.slice(API.length);
+      if (requestPath === LOCATION_PATH) {
+        if (!pausedFirstBatch) {
+          pausedFirstBatch = true;
+          batchAStarted.resolve();
+          return delayedBatchA.promise;
+        }
+        return ctrl.handleBatch(authorization, body);
+      }
+      return (
+        ctrl.handleCommon(requestPath, authorization, body) ??
+        jsonErr(404, "NOT_FOUND")
+      );
+    };
+
+    const { driver, heartbeat, queue } = await setupMultiDriver();
+    await arriveAt(1);
+    await batchAStarted.promise;
+
+    await switchDriver(driver, heartbeat, {
+      driverId: "drv-b",
+      taskId: "task-b",
+      vehicleId: "VEH-b",
+      token: "activate-b",
+    });
+
+    // Release A's delayed 401 after B is already active.
+    delayedBatchA.resolve(jsonErr(401, "DRIVER_DEVICE_SESSION_INVALID"));
+    await settle();
+
+    // B sends its own position cleanly.
+    await arriveAt(2, 40);
+
+    expect(ctrl.refreshCalls).toEqual([]);
+    expect(ctrl.batchCalls.filter((c) => c.status === 403)).toEqual([]);
+    expect(ctrl.batchCalls.filter((c) => c.owner === "drv-b").flatMap((c) => c.items.map((i) => i.driverId))).toEqual(["drv-b"]);
+    expect(driver.isDriverIdentityProvisioned()).toBe(true);
+    expect(driver.getDriverId()).toBe("drv-b");
+    expect(driver.getDriverIdentityIssue()).toBeNull();
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-b");
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+    expect(ctrl.stored.map((s) => `${s.owner}:${placeOf(s.item)}`)).toEqual([
+      "drv-b:place 2",
+    ]);
+    expect(detailedRowsOnPhone()).toEqual([
+      expect.objectContaining({
+        driverId: "drv-a",
+        taskId: "task-a",
+        place: "place 1",
+        status: "pending",
+      }),
+    ]);
+
+    // Switching back to A flushes A's preserved row cleanly.
+    ctrl.setNextRegisterSession(
+      makeDriverSession(
+        "drv-a",
+        "binding-a-2",
+        "access-a-relogin-1",
+        "refresh-a-relogin-1",
+      ),
+    );
+    await switchDriver(driver, heartbeat, {
+      driverId: "drv-a",
+      taskId: "task-a",
+      vehicleId: "VEH-a",
+      token: "activate-a-2",
+    });
+    await queue.flushDriverLocationQueue();
+    await settle();
+
+    expect(ctrl.batchCalls.filter((c) => c.status === 403)).toEqual([]);
+    expect(ctrl.stored.map((s) => `${s.owner}:${placeOf(s.item)}`)).toEqual([
+      "drv-b:place 2",
+      "drv-a:place 1",
+    ]);
+    expect(detailedRowsOnPhone()).toEqual([]);
+  });
+
+  it("ignores delayed refresh 401 for A after switching to B without logging out B", async () => {
+    const ctrl = createMultiDriverController();
+    const refreshAStarted = createDeferred<void>();
+    const delayedRefreshA = createDeferred<{ status: number; body: string }>();
+    let pausedRefresh = false;
+
+    server.answerAsync = async (url, authorization, body) => {
+      const requestPath = url.slice(API.length);
+      if (requestPath === LOCATION_PATH) {
+        if (authorization === "Bearer access-a-1") {
+          return ctrl.handleBatch(authorization, body, {
+            status: 401,
+            code: "JWT_INVALID",
+          });
+        }
+        return ctrl.handleBatch(authorization, body);
+      }
+      if (requestPath === REFRESH_PATH && !pausedRefresh) {
+        pausedRefresh = true;
+        const { refreshToken } = JSON.parse(body) as { refreshToken: string };
+        ctrl.refreshCalls.push({ refreshToken });
+        refreshAStarted.resolve();
+        return delayedRefreshA.promise;
+      }
+      return (
+        ctrl.handleCommon(requestPath, authorization, body) ??
+        jsonErr(404, "NOT_FOUND")
+      );
+    };
+
+    const { driver, heartbeat } = await setupMultiDriver();
+    await arriveAt(1);
+    await refreshAStarted.promise;
+
+    await switchDriver(driver, heartbeat, {
+      driverId: "drv-b",
+      taskId: "task-b",
+      vehicleId: "VEH-b",
+      token: "activate-b",
+    });
+
+    delayedRefreshA.resolve(jsonErr(401, "DRIVER_DEVICE_REFRESH_INVALID"));
+    await settle();
+
+    await arriveAt(2, 40);
+
+    expect(ctrl.refreshCalls).toEqual([{ refreshToken: "refresh-a-1" }]);
+    expect(driver.isDriverIdentityProvisioned()).toBe(true);
+    expect(driver.getDriverId()).toBe("drv-b");
+    expect(driver.getDriverIdentityIssue()).toBeNull();
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-b");
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+    expect(ctrl.stored.map((s) => `${s.owner}:${placeOf(s.item)}`)).toEqual([
+      "drv-b:place 2",
+    ]);
+    expect(detailedRowsOnPhone()).toEqual([
+      expect.objectContaining({
+        driverId: "drv-a",
+        taskId: "task-a",
+        place: "place 1",
+        status: "pending",
+      }),
+    ]);
+  });
+
+  it("ignores delayed refresh 200 for A after switching to B without overwriting B's session", async () => {
+    const ctrl = createMultiDriverController();
+    const refreshAStarted = createDeferred<void>();
+    const delayedRefreshA = createDeferred<{ status: number; body: string }>();
+    let pausedRefresh = false;
+
+    server.answerAsync = async (url, authorization, body) => {
+      const requestPath = url.slice(API.length);
+      if (requestPath === LOCATION_PATH) {
+        if (authorization === "Bearer access-a-1") {
+          return ctrl.handleBatch(authorization, body, {
+            status: 401,
+            code: "JWT_INVALID",
+          });
+        }
+        return ctrl.handleBatch(authorization, body);
+      }
+      if (requestPath === REFRESH_PATH && !pausedRefresh) {
+        pausedRefresh = true;
+        const { refreshToken } = JSON.parse(body) as { refreshToken: string };
+        ctrl.refreshCalls.push({ refreshToken });
+        refreshAStarted.resolve();
+        return delayedRefreshA.promise;
+      }
+      return (
+        ctrl.handleCommon(requestPath, authorization, body) ??
+        jsonErr(404, "NOT_FOUND")
+      );
+    };
+
+    const { driver, heartbeat } = await setupMultiDriver();
+    await arriveAt(1);
+    await refreshAStarted.promise;
+
+    await switchDriver(driver, heartbeat, {
+      driverId: "drv-b",
+      taskId: "task-b",
+      vehicleId: "VEH-b",
+      token: "activate-b",
+    });
+
+    delayedRefreshA.resolve(
+      jsonOk(
+        makeDriverSession("drv-a", "binding-a-1", "access-a-2", "refresh-a-2"),
+      ),
+    );
+    await settle();
+
+    await arriveAt(2, 40);
+
+    expect(driver.isDriverIdentityProvisioned()).toBe(true);
+    expect(driver.getDriverId()).toBe("drv-b");
+    expect(driver.getProvisionedSession()?.accessToken).toBe("access-b-1");
+    const persisted = JSON.parse(
+      phone.secureStore.get("drts.driver.session") ?? "null",
+    ) as { driverId: string; accessToken: string } | null;
+    expect(persisted).toMatchObject({
+      driverId: "drv-b",
+      accessToken: "access-b-1",
+    });
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-b");
+    expect(ctrl.batchCalls.filter((c) => c.status === 403)).toEqual([]);
+    expect(ctrl.stored.map((s) => `${s.owner}:${placeOf(s.item)}`)).toEqual([
+      "drv-b:place 2",
+    ]);
+    expect(detailedRowsOnPhone()).toEqual([
+      expect.objectContaining({
+        driverId: "drv-a",
+        taskId: "task-a",
+        place: "place 1",
+        status: "pending",
+      }),
+    ]);
+  });
+
+  it("isolates A -> B -> A re-login from stale A batch 401, stale refresh 401, and stale refresh 200", async () => {
+    const scenarios = ["batch-401", "refresh-401", "refresh-200"] as const;
+    for (const scenario of scenarios) {
+      await (await import("../../lib/driver-location-offline-queue")).__resetDriverLocationOfflineQueueForTests();
+      vi.resetModules();
+      phone.documentsDir = mkdtempSync(path.join(tmpdir(), "drv-relogin-"));
+      phone.secureStore.clear();
+      phone.secureStore.set("drts.driver.deviceId", "device-001");
+      phone.onLocations = undefined;
+      phone.onSetItem = undefined;
+
+      try {
+        const ctrl = createMultiDriverController();
+        const staleStarted = createDeferred<void>();
+        const staleRelease = createDeferred<{ status: number; body: string }>();
+        let paused = false;
+
+        server.answerAsync = async (url, authorization, body) => {
+          const requestPath = url.slice(API.length);
+          if (requestPath === LOCATION_PATH) {
+            if (scenario === "batch-401" && !paused) {
+              paused = true;
+              staleStarted.resolve();
+              return staleRelease.promise;
+            }
+            if (authorization === "Bearer access-a-1") {
+              return ctrl.handleBatch(authorization, body, {
+                status: 401,
+                code: "JWT_INVALID",
+              });
+            }
+            return ctrl.handleBatch(authorization, body);
+          }
+          if (
+            requestPath === REFRESH_PATH &&
+            scenario !== "batch-401" &&
+            !paused
+          ) {
+            paused = true;
+            const { refreshToken } = JSON.parse(body) as { refreshToken: string };
+            ctrl.refreshCalls.push({ refreshToken });
+            staleStarted.resolve();
+            return staleRelease.promise;
+          }
+          return (
+            ctrl.handleCommon(requestPath, authorization, body) ??
+            jsonErr(404, "NOT_FOUND")
+          );
+        };
+
+        const { driver, heartbeat, queue } = await setupMultiDriver();
+        await arriveAt(1);
+        await staleStarted.promise;
+
+        // A -> B
+        ctrl.setNextRegisterSession(
+          makeDriverSession("drv-b", "binding-b-1", "access-b-1", "refresh-b-1"),
+        );
+        await switchDriver(driver, heartbeat, {
+          driverId: "drv-b",
+          taskId: "task-b",
+          vehicleId: "VEH-b",
+          token: "activate-b",
+        });
+
+        // B -> A (new binding & tokens, same driverId)
+        ctrl.setNextRegisterSession(
+          makeDriverSession(
+            "drv-a",
+            "binding-a-2",
+            "access-a-relogin-1",
+            "refresh-a-relogin-1",
+          ),
+        );
+        await switchDriver(driver, heartbeat, {
+          driverId: "drv-a",
+          taskId: "task-a-2",
+          vehicleId: "VEH-a",
+          token: "activate-a-relogin",
+        });
+
+        const refreshCountBeforeRelease = ctrl.refreshCalls.length;
+        if (scenario === "batch-401") {
+          staleRelease.resolve(jsonErr(401, "DRIVER_DEVICE_SESSION_INVALID"));
+        } else if (scenario === "refresh-401") {
+          staleRelease.resolve(jsonErr(401, "DRIVER_DEVICE_REFRESH_INVALID"));
+        } else {
+          staleRelease.resolve(
+            jsonOk(
+              makeDriverSession(
+                "drv-a",
+                "binding-a-1",
+                "access-a-2",
+                "refresh-a-2",
+              ),
+            ),
+          );
+        }
+        await settle();
+
+        expect(driver.isDriverIdentityProvisioned(), scenario).toBe(true);
+        expect(driver.getDriverIdentityIssue(), scenario).toBeNull();
+        expect(driver.getProvisionedSession()?.bindingId, scenario).toBe(
+          "binding-a-2",
+        );
+        expect(driver.getProvisionedSession()?.accessToken, scenario).toBe(
+          "access-a-relogin-1",
+        );
+        const persisted = JSON.parse(
+          phone.secureStore.get("drts.driver.session") ?? "null",
+        ) as { bindingId: string; accessToken: string } | null;
+        expect(persisted, scenario).toMatchObject({
+          bindingId: "binding-a-2",
+          accessToken: "access-a-relogin-1",
+        });
+        expect(ctrl.refreshCalls.length, scenario).toBe(
+          refreshCountBeforeRelease,
+        );
+
+        await queue.flushDriverLocationQueue();
+        await settle();
+        expect(ctrl.batchCalls.filter((c) => c.status === 403), scenario).toEqual(
+          [],
+        );
+        expect(ctrl.stored.map((s) => placeOf(s.item)), scenario).toEqual([
+          "place 1",
+        ]);
+        expect(detailedRowsOnPhone(), scenario).toEqual([]);
+      } finally {
+        rmSync(phone.documentsDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("ignores a second 401 on A's retry after switching to B", async () => {
+    const ctrl = createMultiDriverController();
+    const retryStarted = createDeferred<void>();
+    const delayedRetry401 = createDeferred<{ status: number; body: string }>();
+
+    server.answerAsync = async (url, authorization, body) => {
+      const requestPath = url.slice(API.length);
+      if (requestPath === LOCATION_PATH) {
+        if (authorization === "Bearer access-a-1") {
+          return ctrl.handleBatch(authorization, body, {
+            status: 401,
+            code: "JWT_INVALID",
+          });
+        }
+        if (authorization === "Bearer access-a-2") {
+          retryStarted.resolve();
+          return delayedRetry401.promise;
+        }
+        return ctrl.handleBatch(authorization, body);
+      }
+      return (
+        ctrl.handleCommon(requestPath, authorization, body) ??
+        jsonErr(404, "NOT_FOUND")
+      );
+    };
+
+    const { driver, heartbeat } = await setupMultiDriver();
+    await arriveAt(1);
+    await retryStarted.promise;
+
+    await switchDriver(driver, heartbeat, {
+      driverId: "drv-b",
+      taskId: "task-b",
+      vehicleId: "VEH-b",
+      token: "activate-b",
+    });
+
+    delayedRetry401.resolve(jsonErr(401, "UNAUTHORIZED"));
+    await settle();
+
+    expect(driver.isDriverIdentityProvisioned()).toBe(true);
+    expect(driver.getDriverId()).toBe("drv-b");
+    expect(driver.getDriverIdentityIssue()).toBeNull();
+    expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-b");
+    expect(detailedRowsOnPhone()).toEqual([
+      expect.objectContaining({
+        driverId: "drv-a",
+        place: "place 1",
+        status: "pending",
+      }),
+    ]);
+  });
+
+  it("ignores a second 401 on A's retry after A -> B -> A re-login", async () => {
+    const ctrl = createMultiDriverController();
+    const retryStarted = createDeferred<void>();
+    const delayedRetry401 = createDeferred<{ status: number; body: string }>();
+
+    server.answerAsync = async (url, authorization, body) => {
+      const requestPath = url.slice(API.length);
+      if (requestPath === LOCATION_PATH) {
+        if (authorization === "Bearer access-a-1") {
+          return ctrl.handleBatch(authorization, body, {
+            status: 401,
+            code: "JWT_INVALID",
+          });
+        }
+        if (authorization === "Bearer access-a-2") {
+          retryStarted.resolve();
+          return delayedRetry401.promise;
+        }
+        return ctrl.handleBatch(authorization, body);
+      }
+      return (
+        ctrl.handleCommon(requestPath, authorization, body) ??
+        jsonErr(404, "NOT_FOUND")
+      );
+    };
+
+    const { driver, heartbeat } = await setupMultiDriver();
+    await arriveAt(1);
+    await retryStarted.promise;
+
+    ctrl.setNextRegisterSession(
+      makeDriverSession("drv-b", "binding-b-1", "access-b-1", "refresh-b-1"),
+    );
+    await switchDriver(driver, heartbeat, {
+      driverId: "drv-b",
+      taskId: "task-b",
+      vehicleId: "VEH-b",
+      token: "activate-b",
+    });
+
+    ctrl.setNextRegisterSession(
+      makeDriverSession(
+        "drv-a",
+        "binding-a-2",
+        "access-a-relogin-1",
+        "refresh-a-relogin-1",
+      ),
+    );
+    await switchDriver(driver, heartbeat, {
+      driverId: "drv-a",
+      taskId: "task-a-2",
+      vehicleId: "VEH-a",
+      token: "activate-a-relogin",
+    });
+
+    delayedRetry401.resolve(jsonErr(401, "UNAUTHORIZED"));
+    await settle();
+
+    expect(driver.isDriverIdentityProvisioned()).toBe(true);
+    expect(driver.getDriverIdentityIssue()).toBeNull();
+    expect(driver.getProvisionedSession()?.bindingId).toBe("binding-a-2");
+    expect(driver.getProvisionedSession()?.accessToken).toBe(
+      "access-a-relogin-1",
+    );
+  });
+
+  it("keeps B in memory and repairs SecureStore when driver switches while A's refreshed session write is paused", async () => {
+    const ctrl = createMultiDriverController();
+    const writePaused = createDeferred<void>();
+    const releaseWrite = createDeferred<void>();
+    let pausedWrite = false;
+
+    phone.onSetItem = async (key, value, commit) => {
+      if (
+        !pausedWrite &&
+        key === "drts.driver.session" &&
+        value.includes("access-a-2")
+      ) {
+        pausedWrite = true;
+        writePaused.resolve();
+        await releaseWrite.promise;
+        commit();
+        return;
+      }
+      commit();
+    };
+
+    server.answerAsync = async (url, authorization, body) => {
+      const requestPath = url.slice(API.length);
+      if (requestPath === LOCATION_PATH) {
+        if (authorization === "Bearer access-a-1") {
+          return ctrl.handleBatch(authorization, body, {
+            status: 401,
+            code: "JWT_INVALID",
+          });
+        }
+        return ctrl.handleBatch(authorization, body);
+      }
+      return (
+        ctrl.handleCommon(requestPath, authorization, body) ??
+        jsonErr(404, "NOT_FOUND")
+      );
+    };
+
+    const { driver, heartbeat } = await setupMultiDriver();
+    await arriveAt(1);
+    await writePaused.promise;
+
+    await switchDriver(driver, heartbeat, {
+      driverId: "drv-b",
+      taskId: "task-b",
+      vehicleId: "VEH-b",
+      token: "activate-b",
+    });
+
+    // Release A's stale storage write after B has committed.
+    releaseWrite.resolve();
+    await settle();
+
+    expect(driver.isDriverIdentityProvisioned()).toBe(true);
+    expect(driver.getDriverId()).toBe("drv-b");
+    expect(driver.getProvisionedSession()?.accessToken).toBe("access-b-1");
+    const persisted = JSON.parse(
+      phone.secureStore.get("drts.driver.session") ?? "null",
+    ) as { driverId: string; accessToken: string } | null;
+    expect(persisted).toMatchObject({
+      driverId: "drv-b",
+      accessToken: "access-b-1",
+    });
+
+    // Simulated cold restart must still load B.
+    vi.resetModules();
+    const restartedDriver = await import("@/lib/api-client");
+    await restartedDriver.initializeDriverIdentity();
+    expect(restartedDriver.getDriverId()).toBe("drv-b");
+    expect(restartedDriver.getProvisionedSession()?.accessToken).toBe(
+      "access-b-1",
+    );
+
+    await arriveAt(2, 40);
+    expect(ctrl.stored.map((s) => `${s.owner}:${placeOf(s.item)}`)).toEqual([
+      "drv-b:place 2",
+    ]);
+  });
+
+  it("does not share A's in-flight refresh with B and prevents A's finally from clearing B's refresh", async () => {
+    const ctrl = createMultiDriverController();
+    const refreshAStarted = createDeferred<void>();
+    const releaseRefreshA = createDeferred<{ status: number; body: string }>();
+    const refreshBStarted = createDeferred<void>();
+    const releaseRefreshB = createDeferred<{ status: number; body: string }>();
+
+    server.answerAsync = async (url, authorization, body) => {
+      const requestPath = url.slice(API.length);
+      if (requestPath === TASKS_PATH && authorization === "Bearer access-b-1") {
+        return jsonErr(401, "JWT_INVALID");
+      }
+      if (requestPath === REFRESH_PATH) {
+        const { refreshToken } = JSON.parse(body) as { refreshToken: string };
+        ctrl.refreshCalls.push({ refreshToken });
+        if (refreshToken === "refresh-a-1") {
+          refreshAStarted.resolve();
+          return releaseRefreshA.promise;
+        }
+        if (refreshToken === "refresh-b-1") {
+          refreshBStarted.resolve();
+          return releaseRefreshB.promise;
+        }
+      }
+      return (
+        ctrl.handleCommon(requestPath, authorization, body) ??
+        jsonErr(404, "NOT_FOUND")
+      );
+    };
+
+    const { driver, heartbeat } = await setupMultiDriver();
+    const aRefresh = driver
+      .refreshDriverSessionSingleFlight()
+      .catch((error: unknown) => error);
+    await refreshAStarted.promise;
+
+    await switchDriver(driver, heartbeat, {
+      driverId: "drv-b",
+      taskId: "task-b",
+      vehicleId: "VEH-b",
+      token: "activate-b",
+    });
+
+    // B's two concurrent 401 requests must start B's own single-flight refresh.
+    const bReq1 = driver.getDriverClient().get(TASKS_PATH);
+    const bReq2 = driver.getDriverClient().get(TASKS_PATH);
+    await refreshBStarted.promise;
+
+    // Resolve A's stale refresh so A's finally executes while B's refresh is still active.
+    releaseRefreshA.resolve(
+      jsonOk(
+        makeDriverSession("drv-a", "binding-a-1", "access-a-2", "refresh-a-2"),
+      ),
+    );
+    await aRefresh;
+    await settle();
+
+    // A 3rd concurrent B request MUST join B's active refresh, not trigger a 2nd B refresh.
+    const bReq3 = driver.getDriverClient().get(TASKS_PATH);
+    await settle();
+
+    releaseRefreshB.resolve(
+      jsonOk(
+        makeDriverSession("drv-b", "binding-b-1", "access-b-2", "refresh-b-2"),
+      ),
+    );
+
+    const [r1, r2, r3] = await Promise.all([bReq1, bReq2, bReq3]);
+    expect([r1, r2, r3]).toEqual([
+      { owner: "drv-b", items: [] },
+      { owner: "drv-b", items: [] },
+      { owner: "drv-b", items: [] },
+    ]);
+    expect(ctrl.refreshCalls).toEqual([
+      { refreshToken: "refresh-a-1" },
+      { refreshToken: "refresh-b-1" },
+    ]);
+    expect(driver.getDriverId()).toBe("drv-b");
+    expect(driver.getProvisionedSession()?.accessToken).toBe("access-b-2");
+  });
+
+  it("guards recoverDriverSessionFromApiError and revokeDriverDeviceBinding finally against stale callers", async () => {
+    const ctrl = createMultiDriverController();
+    const revokeAStarted = createDeferred<void>();
+    const releaseRevokeA = createDeferred<{ status: number; body: string }>();
+    const tasksAStarted = createDeferred<void>();
+    const releaseTasksA = createDeferred<{ status: number; body: string }>();
+
+    server.answerAsync = async (url, authorization, body) => {
+      const requestPath = url.slice(API.length);
+      if (requestPath === TASKS_PATH && authorization === "Bearer access-a-1") {
+        tasksAStarted.resolve();
+        return releaseTasksA.promise;
+      }
+      if (requestPath === REVOKE_PATH) {
+        revokeAStarted.resolve();
+        return releaseRevokeA.promise;
+      }
+      if (requestPath === LOCATION_PATH) {
+        return ctrl.handleBatch(authorization, body);
+      }
+      return (
+        ctrl.handleCommon(requestPath, authorization, body) ??
+        jsonErr(404, "NOT_FOUND")
+      );
+    };
+
+    const { driver, heartbeat } = await setupMultiDriver();
+    // Start an in-flight A request whose delayed 401 resolves after B signs in.
+    const staleTaskA = driver
+      .getDriverClient()
+      .get(TASKS_PATH)
+      .catch((error: unknown) => error);
+    await tasksAStarted.promise;
+
+    // Start A's remote revoke whose finally resolves after B signs in.
+    const staleRevoke = driver.revokeDriverDeviceBinding();
+    await revokeAStarted.promise;
+
+    // Complete local switch to B while A's remote revoke HTTP call is still in flight.
+    await driver.clearDriverProvisioning();
+    await driver.activateDriverDevice("activate-b");
+    await heartbeat.syncDriverLocationHeartbeat({
+      taskId: "task-b",
+      driverId: "drv-b",
+      vehicleId: "VEH-b",
+      status: "on_trip",
+    });
+    await settle();
+
+    // Release A's delayed 401 to capture the tagged stale error from A.
+    releaseTasksA.resolve(jsonErr(401, "UNAUTHORIZED"));
+    const staleErrorA = await staleTaskA;
+
+    // Release A's remote revoke so its finally executes after B is active.
+    releaseRevokeA.resolve(jsonOk({ revoked: true }));
+    await staleRevoke;
+    await settle();
+
+    expect(driver.isDriverIdentityProvisioned()).toBe(true);
+    expect(driver.getDriverId()).toBe("drv-b");
+
+    // Passing A's tagged 401 error to recoverDriverSessionFromApiError must NOT log out B.
+    const recovered = await driver.recoverDriverSessionFromApiError(staleErrorA);
+    expect(recovered).toBe(false);
+    expect(driver.isDriverIdentityProvisioned()).toBe(true);
+    expect(driver.getDriverId()).toBe("drv-b");
+    expect(driver.getDriverIdentityIssue()).toBeNull();
+  });
+
+  it("preserves same-generation single refresh, second 401 logout, and 403 non-logout controls", async () => {
+    const ctrl = createMultiDriverController();
+    let mode: "refresh-ok" | "second-401" | "forbidden-403" = "refresh-ok";
+
+    server.answerAsync = async (url, authorization, body) => {
+      const requestPath = url.slice(API.length);
+      if (requestPath === LOCATION_PATH) {
+        if (mode === "refresh-ok" && authorization === "Bearer access-a-1") {
+          return ctrl.handleBatch(authorization, body, {
+            status: 401,
+            code: "JWT_INVALID",
+          });
+        }
+        if (mode === "second-401") {
+          return ctrl.handleBatch(authorization, body, {
+            status: 401,
+            code: "UNAUTHORIZED",
+          });
+        }
+        return ctrl.handleBatch(authorization, body);
+      }
+      if (requestPath === TASKS_PATH && mode === "forbidden-403") {
+        return jsonErr(403, "DRIVER_AUTH_SUSPENDED");
+      }
+      return (
+        ctrl.handleCommon(requestPath, authorization, body) ??
+        jsonErr(404, "NOT_FOUND")
+      );
+    };
+
+    const { driver, heartbeat } = await setupMultiDriver();
+
+    // Control 1: same driver 401 -> single refresh -> single retry -> acked.
+    await arriveAt(1);
+    expect(ctrl.refreshCalls).toEqual([{ refreshToken: "refresh-a-1" }]);
+    expect(driver.isDriverIdentityProvisioned()).toBe(true);
+    expect(driver.getProvisionedSession()?.accessToken).toBe("access-a-2");
+    expect(ctrl.stored.map((s) => `${s.owner}:${placeOf(s.item)}`)).toEqual([
+      "drv-a:place 1",
+    ]);
+    expect(detailedRowsOnPhone()).toEqual([]);
+
+    // Control 2: same driver 403 -> 0 refreshes, stays provisioned.
+    mode = "forbidden-403";
+    await expect(driver.getDriverClient().get(TASKS_PATH)).rejects.toThrow(
+      "API error 403",
+    );
+    expect(ctrl.refreshCalls).toHaveLength(1);
+    expect(driver.isDriverIdentityProvisioned()).toBe(true);
+
+    // Control 3: same driver second 401 -> clears A, leaves unsent row in SQLite.
+    mode = "second-401";
+    const fresh = makeDriverSession(
+      "drv-a",
+      "binding-a-1",
+      "access-a-1",
+      "refresh-a-1",
+    );
+    phone.secureStore.set("drts.driver.session", JSON.stringify(fresh));
+    await driver.clearDriverProvisioning();
+    phone.secureStore.set("drts.driver.session", JSON.stringify(fresh));
+    await driver.initializeDriverIdentity();
+    const resynced = await heartbeat.syncDriverLocationHeartbeat({
+      taskId: "task-a",
+      driverId: "drv-a",
+      vehicleId: "VEH-a",
+      status: "on_trip",
+    });
+    expect(resynced.status).toBe("active");
+    await arriveAt(2, 40);
+
+    expect(driver.isDriverIdentityProvisioned()).toBe(false);
+    expect(driver.getDriverIdentityIssue()).toBeTruthy();
+    expect(detailedRowsOnPhone()).toEqual([
+      expect.objectContaining({
+        driverId: "drv-a",
+        place: "place 2",
+      }),
+    ]);
   });
 });
