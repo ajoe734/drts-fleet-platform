@@ -51,13 +51,18 @@ import {
   validateMediaStartAgainstCarrierContract,
 } from "./external-media-protocol";
 
+export type AriStasisStartEnvelope = AriStasisStartEvent & {
+  timestamp?: string;
+};
+
 export type AriChannelDestroyedEnvelope = AriChannelDestroyedEvent & {
   asterisk_id?: string;
   timestamp?: string;
 };
 
 export type ControllerAriEvent =
-  | Exclude<AriEvent, AriChannelDestroyedEvent>
+  | Exclude<AriEvent, AriStasisStartEvent | AriChannelDestroyedEvent>
+  | AriStasisStartEnvelope
   | AriChannelDestroyedEnvelope;
 
 /** The trusted admission facts this controller derives from Asterisk's own
@@ -219,6 +224,12 @@ interface PendingRecordingEnd {
   pairedCaptureId?: string;
 }
 
+interface PendingExternalMediaStart {
+  channel: CarrierChannelIdentity;
+  timestamp?: string;
+  asteriskId?: string;
+}
+
 interface EarlyExternalMediaTerminal {
   type: "StasisEnd" | "ChannelDestroyed" | "ChannelHangupRequest";
   channel: CarrierChannelIdentity;
@@ -300,15 +311,15 @@ interface CallState {
   disclosedCaptureId?: string;
   recordingActivationPending?: boolean;
   pendingNoticeClock?: PendingNoticeClock;
-  /** ExternalMedia `StasisStart` channel ids that arrived claiming this
+  /** ExternalMedia `StasisStart` candidates that arrived claiming this
    * call's sessionId correlator before `createExternalMediaChannel`'s own
-   * response resolved -- parked, unconfirmed, until that response's own
-   * returned channel id either confirms exactly one of them or refutes
-   * all of them. A SET, not a single slot: an unrelated/bogus early event
-   * must never be able to displace a genuinely-early legitimate one (or
-   * vice versa) just by arriving in some order -- every candidate that
-   * showed up before the response is checked against it individually. */
-  pendingExternalMediaChannelIds?: Set<string> | undefined;
+   * response resolved -- parked, unconfirmed, with their available identity
+   * metadata until that response's own returned channel confirms or refutes
+   * them. Keyed by channel id in a bounded Map so an unrelated/contradictory
+   * early event never displaces a legitimate one. */
+  pendingExternalMediaStarts?:
+    | Map<string, PendingExternalMediaStart[]>
+    | undefined;
   pendingExternalMediaTerminals?:
     | Map<string, EarlyExternalMediaTerminal[]>
     | undefined;
@@ -706,7 +717,9 @@ export class StasisCallController extends EventEmitter {
     return name.startsWith(`PJSIP/${this.options.carrierEndpointName}-`);
   }
 
-  private async handleStasisStart(event: AriStasisStartEvent): Promise<void> {
+  private async handleStasisStart(
+    event: AriStasisStartEnvelope,
+  ): Promise<void> {
     if (this.stopped) return;
     const channelId = event.channel.id;
     const channelName = event.channel.name;
@@ -893,6 +906,7 @@ export class StasisCallController extends EventEmitter {
       return;
 
     call.setupInFlight = true;
+    this.pendingDrainOperations++;
     try {
       await this.ariClient.answerChannel(channelId);
       if (
@@ -1084,7 +1098,7 @@ export class StasisCallController extends EventEmitter {
         // response returned) while this create call was still in flight --
         // the channel ARI just created for us is now an orphan; hang it up
         // rather than registering bookkeeping or opening a media socket.
-        call.pendingExternalMediaChannelIds?.delete(externalMediaChannel.id);
+        call.pendingExternalMediaStarts?.delete(externalMediaChannel.id);
         if (
           this.stopped ||
           !this.isExternalMediaOwnedByLiveCall(externalMediaChannel.id)
@@ -1132,8 +1146,10 @@ export class StasisCallController extends EventEmitter {
       // returned by ARI for the channel it created -- can confirm or
       // refute each candidate; a channel id that merely claims the right
       // sessionId first is not evidence it is the real one.
-      const confirmedEarlyEvent = Boolean(
-        call.pendingExternalMediaChannelIds?.delete(externalMediaChannel.id),
+      const confirmedEarlyEvent = this.consumeConfirmedEarlyExternalMediaStart(
+        call,
+        externalMediaChannel.id,
+        externalMediaIdentity,
       );
 
       call.externalMediaChannelId = externalMediaChannel.id;
@@ -1209,6 +1225,7 @@ export class StasisCallController extends EventEmitter {
       return;
     } finally {
       call.setupInFlight = false;
+      this.pendingDrainOperations--;
     }
 
     if (
@@ -1224,8 +1241,32 @@ export class StasisCallController extends EventEmitter {
   }
 
   private async handleExternalMediaStasisStart(
-    event: AriStasisStartEvent,
+    event: AriStasisStartEnvelope,
   ): Promise<void> {
+    if (event.application !== this.options.stasisAppName) return;
+    const rawNode = (event as { asterisk_id?: unknown }).asterisk_id;
+    if (rawNode !== undefined && typeof rawNode !== "string") return;
+    const normalizedNode =
+      typeof rawNode === "string" ? rawNode.toLowerCase() : undefined;
+    const timestamp =
+      typeof event.timestamp === "string" ? event.timestamp : undefined;
+    const candidateIdentity: CarrierChannelIdentity = {
+      name: event.channel.name,
+      ...(event.channel.creationtime !== undefined
+        ? { creationtime: event.channel.creationtime }
+        : {}),
+    };
+    const candidate: {
+      application?: string;
+      channel: CarrierChannelIdentity;
+      timestamp?: string;
+      asteriskId?: string;
+    } = {
+      application: event.application,
+      channel: candidateIdentity,
+      ...(timestamp !== undefined ? { timestamp } : {}),
+      ...(normalizedNode !== undefined ? { asteriskId: normalizedNode } : {}),
+    };
     const emChannelId = event.channel.id;
     const sessionId = event.args[0];
 
@@ -1322,15 +1363,18 @@ export class StasisCallController extends EventEmitter {
         return;
       }
       // The authoritative channel id for this call is not known yet (its
-      // `createExternalMediaChannel` response has not resolved) -- this
-      // event's own channel id cannot be verified against anything real
-      // yet. Park it rather than trusting it outright; only that
-      // response's own returned channel id can confirm or refute it (see
-      // that continuation's own doc). Collected in a SET: an unrelated
-      // early event must never displace (or be displaced by) a different
-      // one that also arrived early -- every candidate is checked
-      // independently once the response resolves.
-      (call.pendingExternalMediaChannelIds ??= new Set()).add(emChannelId);
+      // `createExternalMediaChannel` response has not resolved) -- ignore
+      // any event already contradicting this call's node/app/creation time,
+      // and park the remaining candidates with their identity metadata so
+      // only the real response confirms or refutes them.
+      if (this.isContradictoryExternalMediaStartForCall(call, candidate)) {
+        return;
+      }
+      this.recordPendingExternalMediaStart(call, emChannelId, {
+        channel: candidateIdentity,
+        ...(timestamp !== undefined ? { timestamp } : {}),
+        ...(normalizedNode !== undefined ? { asteriskId: normalizedNode } : {}),
+      });
       return;
     }
 
@@ -1346,6 +1390,19 @@ export class StasisCallController extends EventEmitter {
         reason: "stale_external_media_correlation",
       });
       await this.safeHangup(emChannelId);
+      return;
+    }
+
+    if (
+      call.externalMediaIdentity &&
+      !this.isVerifiedExternalMediaStart(
+        call,
+        call.externalMediaIdentity,
+        candidate,
+      )
+    ) {
+      // Stale or contradictory event claiming the live media channel's id --
+      // ignore it without attaching, rejecting, or hanging up the real leg.
       return;
     }
 
@@ -1384,7 +1441,9 @@ export class StasisCallController extends EventEmitter {
     call.externalMediaChannelId = emChannelId;
     this.externalMediaChannelToCall.set(emChannelId, inboundChannelId);
 
-    await this.attachExternalMediaChannel(call, inboundChannelId, emChannelId);
+    await this.trackDrainOperation(() =>
+      this.attachExternalMediaChannel(call, inboundChannelId, emChannelId),
+    );
   }
 
   /** The single place that actually bridges a verified ExternalMedia leg
@@ -1438,7 +1497,7 @@ export class StasisCallController extends EventEmitter {
             (liveCall) =>
               liveCall !== call &&
               (liveCall.externalMediaChannelId === emChannelId ||
-                liveCall.pendingExternalMediaChannelIds?.has(emChannelId)),
+                liveCall.pendingExternalMediaStarts?.has(emChannelId)),
           )
         ) {
           await this.safeHangup(emChannelId);
@@ -2574,7 +2633,7 @@ export class StasisCallController extends EventEmitter {
     for (const liveCall of this.calls.values()) {
       if (
         liveCall.externalMediaChannelId === emChannelId ||
-        liveCall.pendingExternalMediaChannelIds?.has(emChannelId)
+        liveCall.pendingExternalMediaStarts?.has(emChannelId)
       ) {
         return true;
       }
@@ -2674,15 +2733,119 @@ export class StasisCallController extends EventEmitter {
     return false;
   }
 
+  private isContradictoryExternalMediaStartForCall(
+    call: CallState,
+    candidate: {
+      application?: string;
+      channel: CarrierChannelIdentity;
+      timestamp?: string;
+      asteriskId?: string;
+    },
+  ): boolean {
+    if (
+      candidate.application !== undefined &&
+      candidate.application !== this.options.stasisAppName
+    ) {
+      return true;
+    }
+    if (
+      candidate.asteriskId !== undefined &&
+      call.asteriskId !== undefined &&
+      candidate.asteriskId !== call.asteriskId
+    ) {
+      return true;
+    }
+    if (
+      precedesCarrierCreation(call.carrierChannel, candidate.timestamp) ||
+      precedesCarrierCreation(
+        call.carrierChannel,
+        candidate.channel.creationtime,
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private isVerifiedExternalMediaStart(
+    call: CallState,
+    expected: CarrierChannelIdentity,
+    candidate: {
+      application?: string;
+      channel: CarrierChannelIdentity;
+      timestamp?: string;
+      asteriskId?: string;
+    },
+  ): boolean {
+    if (this.isContradictoryExternalMediaStartForCall(call, candidate)) {
+      return false;
+    }
+    if (candidate.channel.name !== expected.name) {
+      return false;
+    }
+    if (
+      expected.creationtime !== undefined &&
+      candidate.channel.creationtime !== undefined &&
+      candidate.channel.creationtime !== expected.creationtime
+    ) {
+      return false;
+    }
+    if (precedesCarrierCreation(expected, candidate.timestamp)) {
+      return false;
+    }
+    return true;
+  }
+
+  private recordPendingExternalMediaStart(
+    call: CallState,
+    channelId: string,
+    entry: PendingExternalMediaStart,
+  ): void {
+    let pending = call.pendingExternalMediaStarts;
+    if (!pending) {
+      pending = new Map();
+      call.pendingExternalMediaStarts = pending;
+    }
+    let entries = pending.get(channelId);
+    if (!entries) {
+      if (pending.size >= MAX_PENDING_EARLY_MEDIA_TERMINAL_CHANNELS) {
+        const oldest = pending.keys().next().value;
+        if (oldest !== undefined) pending.delete(oldest);
+      }
+      entries = [];
+      pending.set(channelId, entries);
+    }
+    if (entries.length >= MAX_PENDING_EARLY_MEDIA_TERMINAL_EVENTS) {
+      entries.shift();
+    }
+    entries.push(entry);
+  }
+
+  private consumeConfirmedEarlyExternalMediaStart(
+    call: CallState,
+    externalMediaChannelId: string,
+    externalMediaIdentity: CarrierChannelIdentity,
+  ): boolean {
+    const entries = call.pendingExternalMediaStarts?.get(
+      externalMediaChannelId,
+    );
+    call.pendingExternalMediaStarts?.delete(externalMediaChannelId);
+    return Boolean(
+      entries?.some((entry) =>
+        this.isVerifiedExternalMediaStart(call, externalMediaIdentity, entry),
+      ),
+    );
+  }
+
   private async hangupPendingExternalMedia(
     call: CallState,
     excludeChannelId?: string,
     options?: { emitRejectedWhenLive?: () => boolean },
   ): Promise<void> {
-    const pending = call.pendingExternalMediaChannelIds;
+    const pending = call.pendingExternalMediaStarts;
     if (!pending) return;
     while (pending.size > 0) {
-      const nextId = pending.values().next().value;
+      const nextId = pending.keys().next().value;
       if (nextId === undefined) break;
       pending.delete(nextId);
       if (
@@ -2699,8 +2862,8 @@ export class StasisCallController extends EventEmitter {
       }
       await this.safeHangup(nextId);
     }
-    if (pending.size === 0 && call.pendingExternalMediaChannelIds === pending) {
-      call.pendingExternalMediaChannelIds = undefined;
+    if (pending.size === 0 && call.pendingExternalMediaStarts === pending) {
+      call.pendingExternalMediaStarts = undefined;
     }
   }
 
@@ -2939,7 +3102,7 @@ export class StasisCallController extends EventEmitter {
       reason: "admission_denied",
       error,
     });
-    await this.safeHangup(channelId);
+    await this.trackDrainOperation(() => this.safeHangup(channelId));
   }
 
   /** Returns `false` (never throws) on an ARI rejection -- the caller
