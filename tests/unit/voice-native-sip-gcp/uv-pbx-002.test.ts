@@ -15100,33 +15100,30 @@ describe("paired carrier media start phase", () => {
     }
   });
 
-  it("keeps endedExternalMediaChannels bounded at 1024 without holding hasPendingDrainWork (Finding #1 control)", async () => {
+  it("bounds the ExternalMedia release records at 1024 without holding hasPendingDrainWork (Finding #1 control)", async () => {
     const f = createReusedEmHttpFixture({ paired: false });
     try {
-      const controller = f.gateway.controller as unknown as {
-        recordEndedExternalMediaChannel: (
-          channelId: string,
-          channel: { name: string; creationtime?: string },
-          sessionId?: string,
-          asteriskId?: string,
-          hungUp?: boolean,
-        ) => void;
-        endedExternalMediaChannels: Map<string, unknown>;
+      const { controller } = f.gateway;
+      const { externalMediaReleases } = controller as unknown as {
+        externalMediaReleases: Map<string, unknown>;
       };
-      const ts = new Date().toISOString();
+      const timestamp = new Date().toISOString();
       for (let i = 0; i < 1_050; i += 1) {
-        controller.recordEndedExternalMediaChannel(
-          `em-${i}`,
-          { name: `WebSocket/conn-${i}/1`, creationtime: ts },
-          `session-${i}`,
-          "node-1",
-          true,
-        );
+        await f.fireAri({
+          type: "ChannelDestroyed",
+          application: "drts-voice",
+          channel: {
+            id: `em-${i}`,
+            name: `WebSocket/conn-${i}/1`,
+            creationtime: timestamp,
+          },
+          cause: 16,
+          asterisk_id: "node-1",
+          timestamp,
+        });
       }
-      expect(controller.endedExternalMediaChannels.size).toBeLessThanOrEqual(
-        1_024,
-      );
-      expect(f.gateway.controller.hasPendingDrainWork).toBe(false);
+      expect(externalMediaReleases.size).toBe(1_024);
+      expect(controller.hasPendingDrainWork).toBe(false);
     } finally {
       f.cleanup();
     }
@@ -16303,7 +16300,7 @@ describe("paired carrier media start phase", () => {
             "em_start_carrier_end_late_http_no_replay",
             "em_start_carrier_end_late_http_with_replay",
             "carrier_end_late_http_then_start",
-            "multi_failure_recovered_on_late_signal",
+            "two_failures_then_success",
           ] as const
         ).map((seq) => ({ paired, failureKind, seq })),
       ),
@@ -16312,8 +16309,7 @@ describe("paired carrier media start phase", () => {
     "remediates failed DELETE em-1 with identity check and visible error (paired=$paired, failureKind=$failureKind, seq=$seq)",
     async ({ paired, failureKind, seq }) => {
       const channels = new Map<string, AriChannel>();
-      const failFirst =
-        seq === "multi_failure_recovered_on_late_signal" ? 2 : 1;
+      const failFirst = seq === "two_failures_then_success" ? 2 : 1;
       const f = createReusedEmHttpFixture({
         paired,
         handleGetChannel: (channelId) => {
@@ -16383,16 +16379,6 @@ describe("paired carrier media start phase", () => {
               f.gateway.controller.activeCarrierCalls === 0 &&
               f.cleanupFailedEvents.length === failFirst,
           );
-          if (seq === "multi_failure_recovered_on_late_signal") {
-            expect(f.getDeleteEmCount()).toBe(2);
-            expect(f.cleanupFailedEvents).toHaveLength(2);
-            const stillPresent = await f.ari.getChannel(
-              "em-1",
-              new AbortController().signal,
-            );
-            expect(stillPresent.name).toBe("WebSocket/conn-em-1/1");
-            expect(stillPresent.creationtime).toBe(call1EmTime);
-          }
           f.createGates[0]!.resolve(call1EmChannel);
           if (seq === "em_start_carrier_end_late_http_with_replay") {
             await f.fireAri(call1EmStart);
@@ -16406,7 +16392,7 @@ describe("paired carrier media start phase", () => {
         await expect(
           f.ari.getChannel("em-1", new AbortController().signal),
         ).rejects.toMatchObject({ status: 404 });
-        expect(f.cleanupFailedEvents.length).toBeGreaterThanOrEqual(failFirst);
+        expect(f.cleanupFailedEvents).toHaveLength(failFirst);
         expect(f.gatewayCleanupFailedEvents.length).toBe(
           f.cleanupFailedEvents.length,
         );
@@ -16456,21 +16442,21 @@ describe("paired carrier media start phase", () => {
         await f.waitForCondition(
           () =>
             f.gateway.controller.activeCarrierCalls === 0 &&
-            f.getDeleteEmCount() === 2,
+            f.getDeleteEmCount() === 3,
         );
         f.createGates[0]!.resolve(ch1);
         await f.waitForCondition(
-          () =>
-            f.getDeleteEmCount() === 3 &&
-            !f.gateway.controller.hasPendingDrainWork,
+          () => !f.gateway.controller.hasPendingDrainWork,
         );
         await f.fireAri(em1Start);
         await flushAsync();
         expect(f.getDeleteEmCount()).toBe(3);
         expect(f.gateway.controller.hasPendingDrainWork).toBe(false);
-        expect(f.cleanupFailedEvents.some((e) => e.exhausted === true)).toBe(
+        expect(f.cleanupFailedEvents.map((e) => e.exhausted)).toEqual([
+          false,
+          false,
           true,
-        );
+        ]);
       } finally {
         f.cleanup();
       }
@@ -16620,39 +16606,6 @@ describe("paired carrier media start phase", () => {
         await expect(
           f.ari.getChannel("em-1", new AbortController().signal),
         ).rejects.toMatchObject({ status: 404 });
-      } finally {
-        f.cleanup();
-      }
-    }
-
-    // 5. destroyedExternalMediaChannels cache bounded at 1024 without holding drain
-    {
-      const f = createReusedEmHttpFixture({ paired: false });
-      try {
-        const controller = f.gateway.controller as unknown as {
-          noteConfirmedDestroyedExternalMedia: (
-            channel: AriChannel,
-            timestamp: string | undefined,
-            node: unknown,
-          ) => void;
-          destroyedExternalMediaChannels: Map<string, unknown>;
-        };
-        const ts = new Date().toISOString();
-        for (let i = 0; i < 1_050; i += 1) {
-          controller.noteConfirmedDestroyedExternalMedia(
-            {
-              id: `em-${i}`,
-              name: `WebSocket/conn-${i}/1`,
-              creationtime: ts,
-            },
-            ts,
-            "node-1",
-          );
-        }
-        expect(
-          controller.destroyedExternalMediaChannels.size,
-        ).toBeLessThanOrEqual(1_024);
-        expect(f.gateway.controller.hasPendingDrainWork).toBe(false);
       } finally {
         f.cleanup();
       }
