@@ -1677,7 +1677,19 @@ export async function sendComparisonWorkerIpc(worker, message, { teardown = fals
   }
   try {
     await new Promise((resolve, reject) => {
-      worker.send(message, (err) => err ? reject(err) : resolve());
+      // A connected child may stop draining IPC. Bound delivery before shutdown
+      // proceeds to SIGTERM/SIGKILL; a late callback cannot retry the write.
+      const timer = setTimeout(() => reject(new Error("comparison_worker_ipc_delivery_timeout")), 200);
+      try {
+        worker.send(message, (err) => {
+          clearTimeout(timer);
+          if (err) reject(err);
+          else resolve();
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        reject(err);
+      }
     });
     return true;
   } catch (err) {
@@ -1695,16 +1707,15 @@ export async function sendComparisonWorkerIpc(worker, message, { teardown = fals
   }
 }
 
-// An unawaitable synchronous meter/proxy callback must never turn an unexpected
-// IPC write failure into a successful comparison or a silent CI green.
-function reportComparisonIpcFailure(err) {
-  queueMicrotask(() => { throw err; });
-}
+// Callback-originated sends report through the caller's error channel, not an
+// uncaught microtask that could bypass cost settlement and finally cleanup.
 
 export function handleWorkerUsageIpcMessage(
   worker,
   msg,
-  { activeCallId = null, recordObservation = null, recordUsage = null } = {},
+  { activeCallId = null, recordObservation = null, recordUsage = null, onIpcFailure = null, onIpcSend = null } = {},
+
+
 ) {
   if (!msg || typeof msg !== "object") return false;
   if (msg.kind === "provider_transcription_reserve") {
@@ -1749,7 +1760,7 @@ export function handleWorkerUsageIpcMessage(
       (decision.connection_id === undefined ||
         decision.connection_id === msg.connection_id);
     if (worker) {
-      void sendComparisonWorkerIpc(worker, {
+      const delivery = sendComparisonWorkerIpc(worker, {
         kind: "provider_transcription_reserve_decision",
         request_id: msg.request_id ?? null,
         connection_id: msg.connection_id ?? null,
@@ -1760,7 +1771,11 @@ export function handleWorkerUsageIpcMessage(
           : typeof decision?.reason === "string" && decision.reason
             ? decision.reason
             : "budget_exhausted_before_transcription",
-      }, { teardown: true }).catch(reportComparisonIpcFailure);
+      }, { teardown: true });
+      if (typeof onIpcSend === "function") onIpcSend(delivery);
+      void delivery.catch((err) => {
+        if (typeof onIpcFailure === "function") onIpcFailure(err);
+      });
       // Preload fails closed on confirmed disconnect/timeout; no retry.
     }
     return true;
@@ -1917,6 +1932,16 @@ export function createLiveVoiceComparisonDriver({
     }
   }
 
+  let ipcFailure = null;
+  const pendingIpcSends = new Set();
+  function noteIpcFailure(err) {
+    ipcFailure ??= err;
+  }
+  function trackIpcSend(delivery) {
+    pendingIpcSends.add(delivery);
+    void delivery.catch(noteIpcFailure).finally(() => pendingIpcSends.delete(delivery));
+  }
+
   function triggerProxyBudgetStop(reason) {
     if (typeof activeRecordObservation === "function") {
       try {
@@ -1934,11 +1959,11 @@ export function createLiveVoiceComparisonDriver({
       activeChannelId = null;
     }
     if (runtime?.worker) {
-      void sendComparisonWorkerIpc(runtime.worker, {
+      trackIpcSend(sendComparisonWorkerIpc(runtime.worker, {
         kind: "force_close_provider_connections",
         call_id: activeCallId,
         reason,
-      }, { teardown: true }).catch(reportComparisonIpcFailure);
+      }, { teardown: true }));
     }
   }
 
@@ -2161,6 +2186,8 @@ export function createLiveVoiceComparisonDriver({
         activeCallId,
         recordObservation: activeRecordObservation,
         recordUsage: activeRecordUsage,
+        onIpcFailure: noteIpcFailure,
+        onIpcSend: trackIpcSend,
       });
     });
 
@@ -2414,6 +2441,7 @@ export function createLiveVoiceComparisonDriver({
       recordUsage,
       recordProviderObservation,
     }) {
+      ipcFailure = null;
       activeCallId = callGroup.call_id;
       activeRecordUsage = recordUsage;
       activeRecordObservation = recordProviderObservation;
@@ -2702,7 +2730,9 @@ export function createLiveVoiceComparisonDriver({
         }
         activeRecordObservation = null;
         activeRecordUsage = null;
+        await Promise.allSettled([...pendingIpcSends]);
       }
+      if (ipcFailure) throw ipcFailure;
 
       return {
         connectedToProvider: true,
@@ -2728,6 +2758,7 @@ export function createLiveVoiceComparisonDriver({
           ? dbAdapter.getAdmissionFlagState()
           : null;
       s7EgressBlocked = true;
+      let s7Error = null;
       try {
         await setWorkerProviderEgressBlocked(
           rt,
@@ -2807,13 +2838,22 @@ export function createLiveVoiceComparisonDriver({
               }
             : {}),
         };
+      } catch (err) {
+        s7Error = err;
+        throw err;
       } finally {
         s7EgressBlocked = false;
         activeRecordObservation = null;
+        const cleanupErrors = [];
         try {
           await setWorkerProviderEgressBlocked(rt, false, null);
-        } catch {
-          await closeRuntime();
+        } catch (err) {
+          cleanupErrors.push(err);
+          try {
+            await closeRuntime();
+          } catch (closeErr) {
+            cleanupErrors.push(closeErr);
+          }
         }
         try {
           if (prevFlag?.existed) {
@@ -2827,8 +2867,15 @@ export function createLiveVoiceComparisonDriver({
               "Restore fail-closed after S7 test",
             );
           }
-        } catch {
-          // ignore
+        } catch (err) {
+          cleanupErrors.push(err);
+        }
+        if (cleanupErrors.length > 0) {
+          if (s7Error) cleanupErrors.unshift(s7Error);
+          // Cleanup failure must remain visible even when the S7 body returns.
+          // eslint-disable-next-line no-unsafe-finally
+          throw cleanupErrors.length === 1 ? cleanupErrors[0] :
+            new AggregateError(cleanupErrors, "s7_cleanup_failed");
         }
       }
     },

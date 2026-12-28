@@ -184,6 +184,57 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
     }
   });
 
+  it("bounded IPC teardown rejects a stalled connected channel without retrying", async () => {
+    let sends = 0;
+    const worker = {
+      connected: true, exitCode: null, signalCode: null,
+      send() { sends++; return false; },
+    };
+    const started = Date.now();
+    await expect(sendComparisonWorkerIpc(worker, { kind: "force_close_provider_connections" },
+      { teardown: true })).rejects.toThrow("comparison_worker_ipc_delivery_timeout");
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(sends).toBe(1);
+  });
+
+  it("reservation reply callback errors are reported without crashing or bypassing meter settlement", async () => {
+    const meter = new CostMeter({
+      provider: "openai_realtime", modelId: "gpt-realtime-2.1", capUsd: 5,
+      maxCallDurationMs: 30_000, nextCallUpperBoundUsd: 0.2,
+    });
+    const failures: Error[] = [];
+    const pending: Promise<unknown>[] = [];
+    const callId = "CALL_1_S1_S2";
+    expect(meter.beginCall(callId).ok).toBe(true);
+    meter.recordUsageEvent(callId, { input_tokens: 90, output_tokens: 10, total_tokens: 100 });
+    const worker = {
+      connected: true, exitCode: null, signalCode: null,
+      send(_msg: unknown, cb: (err: Error) => void) {
+        process.nextTick(() => cb(Object.assign(new Error("injected IPC boundary failure"), { code: "EACCES" })));
+        return false;
+      },
+    };
+    try {
+      const recordObservation = (obs: Record<string, unknown>) => meter.recordProviderObservation(callId, obs);
+      handleWorkerUsageIpcMessage(worker, {
+        kind: "provider_connection_open", connection_id: "conn-1", provider: "openai_realtime",
+      }, { activeCallId: callId, recordObservation });
+      handleWorkerUsageIpcMessage(worker, {
+        kind: "provider_transcription_reserve", request_id: "req-1", connection_id: "conn-1",
+        provider: "openai_realtime", model: "gpt-transcribe", audio_bytes: 3200,
+      }, { activeCallId: callId, recordObservation,
+        onIpcSend: (p: Promise<unknown>) => pending.push(p),
+        onIpcFailure: (err: Error) => failures.push(err),
+      });
+      await Promise.allSettled(pending);
+    } finally {
+      meter.endCall(callId, { connectedToProvider: true });
+    }
+    expect(failures.map((err) => (err as NodeJS.ErrnoException).code)).toEqual(["EACCES"]);
+    expect(meter.activeCall).toBeNull();
+    expect(meter.spentUsd).toBeGreaterThan(0);
+  });
+
   it("F1+F3: runs compiled worker against local fake providers for both OpenAI and Gemini with zero paid calls and forwards real usage via preload IPC", async () => {
     const dir = makeTempDir("drts-vpc-e2e-");
     const audioDir = path.join(dir, "audio");
