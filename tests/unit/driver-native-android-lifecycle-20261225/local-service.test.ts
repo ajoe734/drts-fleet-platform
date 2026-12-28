@@ -1251,8 +1251,11 @@ const WRONG: [scenario: string, what: string, problem: string, Change][] = [
     "second queued row lng overwritten with first row lng while POST stays normal",
     "no queued position from place ",
     (_log, own) => {
-      const rows = queued(own, "before_stop");
-      rows[1]!.lng = rows[0]!.lng;
+      const [first, second] = queued(own, "before_stop");
+      if (typeof first?.lng !== "number" || typeof second?.lng !== "number")
+        throw new Error("Expected two numeric longitudes before the stop");
+      expect(second.lng).not.toBe(first.lng);
+      second.lng = first.lng;
     },
   ],
   [
