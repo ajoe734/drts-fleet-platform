@@ -2201,6 +2201,118 @@ test("subject, trip-scope, driver-action, and ordinal passenger verification sto
   }
 });
 
+test("driver origin with pickup purpose, passenger pickup-other, and standalone agent subject never substitute B01 facts or affirm", async (t) => {
+  const P = "请问您从哪里上车";
+  const D = "请问您要去哪里";
+  const T = "请问您几点出发";
+  const N = "请问几位乘客";
+  const X = "pardon/correct";
+  const Q = "请问司机从哪里过来接您";
+  const cases = [
+    // Verbatim Codex PR #4923 28-row probe (e9361ca133)
+    [Q, X],
+    ["请问司机从哪个区过来接您", X],
+    ["请问司机从哪条路过来接您", X],
+    ["请问司机从哪里来接您", X],
+    ["请问您要去哪里接人", X],
+    ["请问您要去哪里接乘客", X],
+    ["请问司机要到哪里接您", "pickup"],
+    [P, "pickup"],
+    [D, "dropoff"],
+    ["请问司机从哪里过来", X],
+    ["請問司機從哪裡過來接您", X, P],
+    [Q, X, P, P, P],
+    ["請問您要先到哪裡接人", X, D],
+    ["請問您幾點去接客", X],
+    ["請問您幾點去載客", X, T, T, T],
+    ["您在松壽路二十號接客對嗎", X, P],
+    ["我現在出發對嗎", X, T],
+    ["我去南港軟體園區二期對嗎", X, D],
+    ["您在松壽路二十號上車對嗎", "affirm", P],
+    ["您現在出發對嗎", "affirm", T],
+    ["您去南港軟體園區二期對嗎", "affirm", D],
+    ["請問司機在哪裡接您上車", "pickup"],
+    ["請問您希望司機幾點來接您", "timing"],
+    ["請問您要到哪裡等司機來接您", "pickup"],
+    ["請問司機要載您到哪裡", "dropoff"],
+    ["請問司機從哪裡出發", X],
+    ["請再說一次", "pardon", P],
+    ["請再說一次完整需求", "request", P],
+    // Adjacent driver-origin negatives
+    ["請問司機由哪裡過來接您", X],
+    ["請問司機哪裡過來接您", X],
+    ["請問司機哪裡來接您", X],
+    ["請問您希望司機從哪裡過來接您", X],
+    ["請問從哪裡過來接您", X],
+    ["請問師傅從哪裡來接您", X],
+    ["請問司機從松壽路二十號過來接您對嗎", X],
+    ["請問司機從哪裡接您", X],
+    // Adjacent passenger-picks-up-others negatives
+    ["請問您要去哪裡接客", X],
+    ["請問您要去哪裡載客", X],
+    ["請問您在哪裡接人", X],
+    ["請問您從哪裡接人", X],
+    ["請問您幾點接客", X],
+    ["請問您幾點去接人", X],
+    ["請問幾點去接客", X],
+    ["請問您要載乘客到哪裡", X],
+    ["請問您的接客地點在哪裡", X],
+    ["請問您接客是在哪裡", X],
+    ["您在松壽路二十號接客對嗎", X],
+    ["您在松壽路二十號接乘客對嗎", X, P],
+    ["請問您要到哪裡讓乘客下車", X],
+    ["您在南港軟體園區二期讓乘客下車對嗎", X, D],
+    // Adjacent standalone 我 / 我們 agent subject negatives
+    ["我現在出發對嗎", X],
+    ["我去南港軟體園區二期對嗎", X],
+    ["我在松壽路二十號上車對嗎", X],
+    ["我在松壽路二十號上車對嗎", X, P],
+    ["我從松壽路二十號出發對嗎", X, P],
+    ["我是一位乘客對嗎", X, N],
+    ["我們現在出發對嗎", X],
+    ["我們去南港軟體園區二期對嗎", X],
+    ["請確認我現在出發對嗎", X],
+    ["我跟您確認，我去南港軟體園區二期對嗎", X],
+    // Adjacent positives preserved
+    ["我跟您確認一下，您在松壽路二十號上車對嗎", "affirm", P],
+    ["我幫您核對一下，您現在出發對嗎", "affirm", T],
+    ["這邊幫您確認一下，您去南港軟體園區二期對嗎", "affirm", D],
+    ["請問幾點來接您", "timing"],
+    ["請問要到哪裡接您", "pickup"],
+    ["請問司機要到哪裡接您", "pickup"],
+    ["請問司機在哪裡接您上車", "pickup"],
+    ["請問司機要載您到哪裡", "dropoff"],
+    ["請問您要到哪裡等司機來接您", "pickup"],
+    ["請問您希望司機幾點來接您", "timing"],
+  ];
+
+  for (const [i, [q, expected, ...prev]] of cases.entries()) {
+    const s = await open(t, false);
+    for (const f of prev) {
+      s.heard = f;
+      const p = await s.reply();
+      assert.equal(p.status, "would_play", i + ":" + f);
+      s.receive(false, wav, p.transcoded_sha256);
+    }
+    s.heard = q;
+    const r = await s.reply();
+    assert.notEqual(r.transcoded_sha256, confirm.sha256, i + ":" + q);
+    if (expected !== "request")
+      assert.notEqual(r.transcoded_sha256, request.sha256, i + ":" + q);
+    assert.ok(
+      expected.split("/").includes(r.branch),
+      i + ":" + q + " -> " + r.branch + " (" + (r.reason || r.status) + ")",
+    );
+    const m = auxRow(r.branch).media;
+    assert.deepEqual(
+      [r.status, r.transcoded_sha256],
+      [m ? "would_play" : "blocked", m?.transcoded_sha256],
+      i + ":" + q,
+    );
+    if (!m) assert.equal(r.reason, "missing_branch_audio", i + ":" + q);
+  }
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",
