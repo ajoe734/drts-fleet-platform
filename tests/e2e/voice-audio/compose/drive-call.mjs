@@ -1750,7 +1750,12 @@ async function runBooking({
 
 // The Worker keeps the original audience. The observer only forwards API
 // requests in this network, with the existing upstream SHA check enabled.
-export async function observeBookingApi({ baseUrl, candidateSha, port }) {
+export async function observeBookingApi({
+  baseUrl,
+  candidateSha,
+  port,
+  inline = false,
+}) {
   const { createApiObserverCore, classifyVoiceApiEndpoint } =
     await import("../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs");
   let checkDisclosure;
@@ -1758,8 +1763,37 @@ export async function observeBookingApi({ baseUrl, candidateSha, port }) {
   const admissions = [];
   const requests = [];
   const executions = [];
+  const lifetime = new AbortController();
+  if (inline) {
+    const target = new URL(baseUrl);
+    requireCheck(
+      port === 0 &&
+        target.protocol === "http:" &&
+        target.hostname === "127.0.0.1" &&
+        Number(target.port) > 0 &&
+        target.pathname === "/api" &&
+        !target.search &&
+        !target.hash &&
+        !target.username &&
+        !target.password,
+      "invalid_batch_upstream",
+    );
+  }
   const core = createApiObserverCore({
     upstreamBaseUrl: baseUrl,
+    ...(inline
+      ? {
+          fetchImpl: (url, options) =>
+            fetch(url, {
+              ...options,
+              redirect: "error",
+              signal: AbortSignal.any([
+                lifetime.signal,
+                AbortSignal.timeout(10000),
+              ]),
+            }),
+        }
+      : {}),
     expectedCandidateSha: candidateSha,
     onRequest(request) {
       // Count even attempts that never obtain a usable upstream response.
@@ -1772,55 +1806,67 @@ export async function observeBookingApi({ baseUrl, candidateSha, port }) {
         executions.push({ ...row, atMs: Math.floor(performance.now()) });
     },
   });
-  const server = createHttpServer(async (req, res) => {
-    try {
-      const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
-      const body = Buffer.concat(chunks);
-      const path = new URL(req.url, baseUrl).pathname;
-      const endpoint = classifyVoiceApiEndpoint(req.method, path);
-      const requestedMs = monotonicMs();
-      const reply = await core.handleRequest({
-        method: req.method,
-        url: req.url,
-        headers: req.headers,
-        body,
+  // A concurrent call uses the same observer and the same API as a
+  // single call. The shared listener has already read the request body.
+  async function forward(req, body) {
+    lifetime.signal.throwIfAborted();
+    const path = new URL(req.url, baseUrl).pathname;
+    const endpoint = classifyVoiceApiEndpoint(req.method, path);
+    const requestedMs = monotonicMs();
+    const reply = await core.handleRequest({
+      method: req.method,
+      url: req.url,
+      headers: req.headers,
+      body,
+    });
+    if (
+      ["tool_execution", "confirmation_readback"].includes(endpoint.kind) &&
+      reply.statusCode >= 200 &&
+      reply.statusCode < 300
+    ) {
+      const request = JSON.parse(body);
+      const { data, meta } = JSON.parse(reply.body);
+      exchanges.push({
+        requestedMs,
+        completedMs: monotonicMs(),
+        ...endpoint,
+        statusCode: reply.statusCode,
+        requestIdHash: meta?.request_id && digestBytes(meta.request_id),
+        argumentsHash:
+          request.toolCall?.name === "search_service_knowledge"
+            ? manifestSha256(request.toolCall.args)
+            : undefined,
+        name: request.toolCall?.name,
+        decision: request.toolCall?.args?.decision,
+        context: request.trustedContext,
+        data,
       });
-      if (
-        ["tool_execution", "confirmation_readback"].includes(endpoint.kind) &&
-        reply.statusCode >= 200 &&
-        reply.statusCode < 300
-      ) {
-        const request = JSON.parse(body);
-        const { data, meta } = JSON.parse(reply.body);
-        exchanges.push({
-          ...endpoint,
-          requestedMs,
-          completedMs: monotonicMs(),
-          statusCode: reply.statusCode,
-          requestIdHash: meta?.request_id && digestBytes(meta.request_id),
-          argumentsHash:
-            request.toolCall?.name === "search_service_knowledge"
-              ? manifestSha256(request.toolCall.args)
-              : undefined,
-          name: request.toolCall?.name,
-          decision: request.toolCall?.args?.decision,
-          context: request.trustedContext,
-          data,
-        });
-      }
-      if (checkDisclosure && path.endsWith("/pbx-recorded-disclosure"))
-        await checkDisclosure({ method: req.method, path, body, reply });
-      res.writeHead(reply.statusCode, reply.headers);
-      res.end(reply.body);
-    } catch {
-      res.destroy();
     }
-  });
-  server.listen(port, "127.0.0.1");
-  await once(server, "listening");
+    if (checkDisclosure && path.endsWith("/pbx-recorded-disclosure"))
+      await checkDisclosure({ method: req.method, path, body, reply });
+    return reply;
+  }
+  const server = inline
+    ? undefined
+    : createHttpServer(async (req, res) => {
+        try {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          const body = Buffer.concat(chunks);
+          const reply = await forward(req, body);
+          res.writeHead(reply.statusCode, reply.headers);
+          res.end(reply.body);
+        } catch {
+          res.destroy();
+        }
+      });
+  if (server) {
+    server.listen(port, "127.0.0.1");
+    await once(server, "listening");
+  }
   return {
-    port: server.address().port,
+    port: server ? server.address().port : Number(new URL(baseUrl).port),
+    ...(inline ? { forward } : {}),
     exchanges,
     onDisclosure(check) {
       requireCheck(
@@ -1845,10 +1891,15 @@ export async function observeBookingApi({ baseUrl, candidateSha, port }) {
       };
     },
     async close() {
-      const done = once(server, "close");
-      server.close();
-      server.closeAllConnections();
-      await done;
+      lifetime.abort();
+      if (server) {
+        const done = once(server, "close");
+        server.close();
+        server.closeAllConnections();
+        await done;
+      } else {
+        await core.waitForIdle();
+      }
       requireCheck(!core.getShaStatus().sha_mismatch_detected, "api_sha_drift");
     },
   };
