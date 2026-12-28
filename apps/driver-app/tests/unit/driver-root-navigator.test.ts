@@ -2992,7 +2992,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     }
   });
 
-  it("P1-1a cross-process (logout -> restart -> activate B): rejects Driver A's cached OS last-known position and falls back to fresh B fix", async () => {
+  async function verifySampleBoundaryAfterRestart(boundary: string) {
     const startTime = Date.parse("2026-12-28T01:44:21.255Z");
     vi.useFakeTimers({ now: startTime, toFake: ["Date"] });
     const { DatabaseSync } = await import("node:sqlite");
@@ -3079,13 +3079,43 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
 
       // Simulate cold restart (+6s) with shared SecureStore, SQLite, and OS cache.
       vi.setSystemTime(startTime + 6_000);
-      const env2 = await mountRealSessionBootstrapApp(makeOptions());
+      const env2 = await mountRealSessionBootstrapApp({
+        ...makeOptions(),
+        onSecureStoreGet: async (key, value) => {
+          if (key !== "drts.driver.locationSampleBoundary") return value;
+          if (boundary === "unreadable") {
+            throw new Error("SecureStore unavailable");
+          }
+          if (boundary === "malformed") return "{";
+          if (boundary === "partial") return "{}";
+          if (boundary === "invalid time") {
+            return JSON.stringify({
+              ...JSON.parse(value!),
+              priorDriverEndedAtMs: "bad",
+            });
+          }
+          return value;
+        },
+      });
       try {
         vi.setSystemTime(startTime + 10_000);
         const outcome = await env2.api.activateDriverDevice("simulated");
         expect(outcome).toBe("activated");
         await env2.settleReal();
 
+        expect(env2.heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+        // A native callback can be sampled after restart but before sign-in.
+        await env2.getTaskHandler()!({
+          data: {
+            locations: [
+              {
+                coords: { latitude: 25.033, longitude: 121.561, accuracy: 5 },
+                timestamp: startTime + 8_000,
+              },
+            ],
+          },
+        });
+        await env2.settleReal();
         expect(env2.heartbeat.getLatestDriverLocationUpdate()).toBeNull();
         expect(
           batchCalls
@@ -3133,7 +3163,12 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     } finally {
       sharedDb.close();
     }
-  });
+  }
+
+  it.each(["valid", "unreadable", "malformed", "partial", "invalid time"])(
+    "P1-1a cross-process (logout -> restart -> activate B): rejects old fixes and accepts B's fresh fix (boundary: %s)",
+    verifySampleBoundaryAfterRestart,
+  );
 
   it("P1-1a cross-process (logout -> activate B -> restart): keeps rejecting A's cache while preserving B's own +4s sample", async () => {
     const startTime = Date.parse("2026-12-28T01:44:21.255Z");

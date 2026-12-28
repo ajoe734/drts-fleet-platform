@@ -157,6 +157,7 @@ let priorDriverLastSampleTimestampMs: number | null = null;
 let driverSwitchMinSampleTimestampMs: number | null = null;
 let driverSwitchPriorSampleMaxTimestampMs: number | null = null;
 let boundaryHydrated = false;
+let requireFreshSampleOnSignIn = false;
 let boundaryHydrationPromise: Promise<void> | null = null;
 let preHydrationBoundaryEvents: PreHydrationBoundaryEvent[] = [];
 let boundaryPersistPromise: Promise<void> | null = null;
@@ -179,20 +180,6 @@ function resolveDriverStorage(): LocationSampleBoundaryStorage | null {
   }
 }
 
-function parseBoundaryDriverId(value: unknown): string | null {
-  if (typeof value !== "string") {
-    return null;
-  }
-  const trimmed = value.trim();
-  return trimmed ? trimmed : null;
-}
-
-function parseBoundaryTimestamp(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value > 0
-    ? value
-    : null;
-}
-
 function snapshotLocationSampleBoundary(): PersistedLocationSampleBoundary {
   return {
     lastObservedDriverId,
@@ -205,25 +192,37 @@ function snapshotLocationSampleBoundary(): PersistedLocationSampleBoundary {
   };
 }
 
-function applyPersistedBoundaryState(
-  parsed: Partial<PersistedLocationSampleBoundary>,
-): void {
-  lastObservedDriverId = parseBoundaryDriverId(parsed.lastObservedDriverId);
-  lastObservedSampleTimestampMs = parseBoundaryTimestamp(
-    parsed.lastObservedSampleTimestampMs,
-  );
-  priorDriverIdBeforeLogout = parseBoundaryDriverId(
-    parsed.priorDriverIdBeforeLogout,
-  );
-  priorDriverEndedAtMs = parseBoundaryTimestamp(parsed.priorDriverEndedAtMs);
-  priorDriverLastSampleTimestampMs = parseBoundaryTimestamp(
-    parsed.priorDriverLastSampleTimestampMs,
-  );
-  driverSwitchMinSampleTimestampMs = parseBoundaryTimestamp(
-    parsed.driverSwitchMinSampleTimestampMs,
-  );
-  driverSwitchPriorSampleMaxTimestampMs = parseBoundaryTimestamp(
-    parsed.driverSwitchPriorSampleMaxTimestampMs,
+function isValidSampleBoundary(
+  value: unknown,
+): value is PersistedLocationSampleBoundary {
+  if (!value || typeof value !== "object") return false;
+  const saved = value as Partial<PersistedLocationSampleBoundary>;
+  const validId = (id: unknown) =>
+    typeof id === "string" && id.length > 0 && id.trim() === id;
+  const signedIn =
+    validId(saved.lastObservedDriverId) &&
+    saved.priorDriverIdBeforeLogout === null &&
+    saved.priorDriverEndedAtMs === null &&
+    saved.priorDriverLastSampleTimestampMs === null;
+  const signedOut =
+    saved.lastObservedDriverId === null &&
+    saved.lastObservedSampleTimestampMs === null &&
+    validId(saved.priorDriverIdBeforeLogout) &&
+    saved.priorDriverEndedAtMs !== null;
+  return (
+    (signedIn || signedOut) &&
+    (saved.driverSwitchPriorSampleMaxTimestampMs === null ||
+      saved.driverSwitchMinSampleTimestampMs !== null) &&
+    [
+      saved.lastObservedSampleTimestampMs,
+      saved.priorDriverEndedAtMs,
+      saved.priorDriverLastSampleTimestampMs,
+      saved.driverSwitchMinSampleTimestampMs,
+      saved.driverSwitchPriorSampleMaxTimestampMs,
+    ].every(
+      (ms) =>
+        ms === null || (typeof ms === "number" && Number.isFinite(ms) && ms > 0),
+    )
   );
 }
 
@@ -272,6 +271,10 @@ function applySessionDriverTransitionInMemory(
   }
 
   if (lastObservedDriverId === null) {
+    if (requireFreshSampleOnSignIn) {
+      driverSwitchMinSampleTimestampMs = atMs;
+      requireFreshSampleOnSignIn = false;
+    }
     lastObservedDriverId = nextDriverId;
     return true;
   }
@@ -351,40 +354,38 @@ function ensureLocationSampleBoundaryLoaded(): Promise<void> {
     return boundaryHydrationPromise;
   }
   const storage = resolveDriverStorage();
-  if (!storage) {
-    boundaryHydrated = true;
-    preHydrationBoundaryEvents = [];
-    return Promise.resolve();
-  }
   boundaryHydrationPromise = (async () => {
-    let loadedRaw: string | null = null;
     try {
-      loadedRaw = await storage.getItemAsync(LOCATION_SAMPLE_BOUNDARY_KEY);
-    } catch {
-      loadedRaw = null;
-    }
-
-    let hydratedFromStorage = false;
-    if (loadedRaw) {
-      try {
-        const parsed = JSON.parse(
-          loadedRaw,
-        ) as Partial<PersistedLocationSampleBoundary> | null;
-        if (parsed && typeof parsed === "object") {
-          applyPersistedBoundaryState(parsed);
-          hydratedFromStorage = true;
-          lastPersistedBoundaryJson = JSON.stringify(
-            snapshotLocationSampleBoundary(),
-          );
+      const raw = storage
+        ? await storage.getItemAsync(LOCATION_SAMPLE_BOUNDARY_KEY)
+        : null;
+      if (raw !== null) {
+        const saved: unknown = JSON.parse(raw);
+        if (!isValidSampleBoundary(saved)) {
+          throw new Error("Invalid driver location sample boundary");
         }
-      } catch {
-        // Ignore malformed persisted boundary; replay buffered events safely.
+        ({
+          lastObservedDriverId,
+          lastObservedSampleTimestampMs,
+          priorDriverIdBeforeLogout,
+          priorDriverEndedAtMs,
+          priorDriverLastSampleTimestampMs,
+          driverSwitchMinSampleTimestampMs,
+          driverSwitchPriorSampleMaxTimestampMs,
+        } = saved);
+        lastPersistedBoundaryJson = JSON.stringify(
+          snapshotLocationSampleBoundary(),
+        );
       }
+    } catch {
+      // Ownership is unknown. Sign-in can occur well after process startup.
+      // Discard older OS samples while keeping the driver's queued events.
+      requireFreshSampleOnSignIn = true;
     }
 
     const queuedEvents = preHydrationBoundaryEvents;
     preHydrationBoundaryEvents = [];
-    let changedAfterLoad = !hydratedFromStorage && loadedRaw !== null;
+    let changedAfterLoad = false;
     for (const event of queuedEvents) {
       if (event.type === "transition") {
         if (applySessionDriverTransitionInMemory(event.driverId, event.atMs)) {
@@ -417,7 +418,6 @@ async function flushLocationSampleBoundaryPersistence(): Promise<void> {
 function noteSessionDriverTransition(rawNextDriverId: string | null) {
   const nextDriverId = rawNextDriverId?.trim() || null;
   const atMs = Date.now();
-  const changed = applySessionDriverTransitionInMemory(nextDriverId, atMs);
   if (!boundaryHydrated) {
     preHydrationBoundaryEvents.push({
       type: "transition",
@@ -427,7 +427,7 @@ function noteSessionDriverTransition(rawNextDriverId: string | null) {
     void ensureLocationSampleBoundaryLoaded();
     return;
   }
-  if (changed) {
+  if (applySessionDriverTransitionInMemory(nextDriverId, atMs)) {
     persistLocationSampleBoundaryNow();
   }
 }
@@ -440,7 +440,6 @@ function noteObservedDriverSample(
   if (!normalizedOwner || !Number.isFinite(recordedAtMs) || recordedAtMs <= 0) {
     return;
   }
-  const changed = applyObservedSampleInMemory(normalizedOwner, recordedAtMs);
   if (!boundaryHydrated) {
     preHydrationBoundaryEvents.push({
       type: "sample",
@@ -450,7 +449,7 @@ function noteObservedDriverSample(
     void ensureLocationSampleBoundaryLoaded();
     return;
   }
-  if (changed) {
+  if (applyObservedSampleInMemory(normalizedOwner, recordedAtMs)) {
     persistLocationSampleBoundaryNow();
   }
 }
