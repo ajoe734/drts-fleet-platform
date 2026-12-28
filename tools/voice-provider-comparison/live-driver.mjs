@@ -1993,7 +1993,9 @@ export function createLiveVoiceComparisonDriver({
       if (typeof timer.unref === "function") timer.unref();
       onAck = (msg) => {
         if (msg?.kind !== "provider_egress_block_ack") return;
-        if (Boolean(msg.blocked) === blocked) resolve(true);
+        // The worker reports a boolean. A missing or other value proves nothing
+        // about its guard, so it is refused in both directions.
+        if (msg.blocked === blocked) resolve(true);
         else reject(new Error(`s7_egress_${step}_not_acknowledged`));
       };
       onDisconnect = () => resolve(false);

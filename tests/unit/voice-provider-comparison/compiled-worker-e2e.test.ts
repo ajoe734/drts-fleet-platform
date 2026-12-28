@@ -718,6 +718,75 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
     }
   }, 60_000);
 
+  it("S7 refuses an egress ack whose state is missing or not the requested boolean", async () => {
+    for (const { step, blocked } of [
+      // The guard was never set, so no call may start.
+      { step: "block", blocked: "false" },
+      { step: "block", blocked: "true" },
+      { step: "block", blocked: 1 },
+      { step: "block", blocked: undefined },
+      // The guard is still set, so the worker may not be used again.
+      { step: "unblock", blocked: undefined },
+      { step: "unblock", blocked: null },
+      { step: "unblock", blocked: 0 },
+      { step: "unblock", blocked: "false" },
+    ]) {
+      const label = `${step} ack: ${JSON.stringify(blocked) ?? "missing"}`;
+      const blocking = step === "block";
+      const hook = interceptChildSends((child, msg, cb) => {
+        if (
+          msg.kind !== "set_provider_egress_blocked" ||
+          msg.blocked !== blocking
+        ) {
+          return undefined;
+        }
+        process.nextTick(() => {
+          cb(null);
+          child.emit("message", {
+            kind: "provider_egress_block_ack",
+            ...(blocked === undefined ? {} : { blocked }),
+          });
+        });
+        return true;
+      });
+      // The kill switch has no effect here: a call that starts would connect.
+      const flags: boolean[] = [];
+      const offline = await startOfflineDriver({
+        db: { setGlobalKillSwitch: (enabled: boolean) => flags.push(enabled) },
+      });
+      try {
+        await offline.driver.prepareRuntime(OPENAI_ENTRY);
+        const worker = hook.children.at(-1)!;
+        const error = await offline.driver
+          .runS7KillSwitch(OPENAI_ENTRY)
+          .catch((err: unknown) => err);
+        expect(error, label).toBeInstanceOf(Error);
+        expect(
+          {
+            errors: ((error as AggregateError).errors ?? [error]).map(
+              (err: Error) => err.message,
+            ),
+            flags,
+            connections: offline.connectionsOpened(),
+            workerStopped: (worker.exitCode ?? worker.signalCode) !== null,
+          },
+          label,
+        ).toEqual({
+          errors: blocking
+            ? ["s7_egress_block_not_acknowledged"]
+            : ["s7_cleanup_failed", "s7_egress_unblock_not_acknowledged"],
+          flags: blocking ? [false] : [true, false],
+          connections: 0,
+          workerStopped: !blocking,
+        });
+      } finally {
+        hook.restore();
+        await offline.driver.close();
+        await offline.closeFakes();
+      }
+    }
+  }, 60_000);
+
   it("S7 accepts a worker that is confirmed gone when the unblock is written, without waiting for its ack", async () => {
     let unblockFailedAt = 0;
     const hook = interceptChildSends((child, msg, cb) => {
