@@ -1706,6 +1706,89 @@ test("place vs date/timeslot, vehicle-type, person-identity asks and acknowledge
   }
 });
 
+test("district WH place asks, acknowledged-clause isolation, and unresolved open-WH pardon guards stay accurate", async (t) => {
+  const P = "請問上車地址";
+  const D = "您要去哪裡";
+  const N = "請問幾位乘客";
+  const cases = [
+    // Verbatim Codex PR #4923 25-case probe (f5675d4916)
+    ["您要去南港請問您從哪裡上車", "pickup"],
+    ["您要去南港請問您從哪一區上車", "pickup"],
+    ["您要去南港请问您从哪一区上车", "pickup"],
+    ["您的目的地是南港軟體園區二期，請問您從哪一區上車", "pickup", D],
+    ["我知道您的目的地是南港了，請問您從哪一區上車", "pickup", D],
+    ["從松壽路上車要去哪裡", "dropoff"],
+    ["從松壽路上車要去哪一區", "dropoff"],
+    ["上車地點是松壽路二十號，請問您想去哪一區", "dropoff", P],
+    ["好的您是一位乘客請問您從哪裡上車", "pickup", N],
+    ["好的您是一位乘客請問您從哪個區上車", "pickup", N],
+    ["好的您是一位乘客請問您要去哪個區", "dropoff", N],
+    ["好的您要現在出發請問您從哪個區上車", "pickup"],
+    ["請問您從哪裡上車要去哪裡", "route"],
+    ["請問您從哪一區上車要去哪裡", "route"],
+    ["請問您從哪裡上車要去哪一區", "route"],
+    ["請問您從哪個地標上車要去哪裡", "pardon"],
+    ["好的您是一位乘客請問您要去哪一站", "pardon", N],
+    ["好的您是一位乘客請問您從哪個城市出發", "pardon", N],
+    ["請問您從哪一區上車", "pickup"],
+    ["請問您要在哪一天上車", "timing"],
+    ["請問您要哪一種車來接您", "needs"],
+    ["請問您希望哪位司機來接您", "pardon"],
+    ["好的我知道您的上車地點了請問您要去哪裡", "dropoff", P],
+    ["請問您要在哪個入口上車", "entrance"],
+    ["您要去南港請問您從哪一區上車", "pickup", D, D, D],
+    // District and road-segment variants
+    ["請問您從哪個行政區上車", "pickup"],
+    ["請問您從哪一行政區出發", "pickup"],
+    ["請問您從什麼區上車", "pickup"],
+    ["請問您從甚麼區上車", "pickup"],
+    ["請問您從哪一段路上車", "pickup"],
+    ["請問上車在哪一區", "pickup"],
+    ["請問目的地是哪一區", "dropoff"],
+    ["請問您從哪一區上車要去哪一區", "route"],
+    ["請問您從哪裡上車要去哪個行政區", "route"],
+    ["請問是在信義區哪一區或哪一段路附近呢", "pardon"],
+    // Unresolved open WH with stated/acknowledged fields & two-stop prompts
+    ["好的您是一位乘客請問您要去哪個城市", "pardon", N],
+    ["好的您是一位乘客請問您從哪個城市出發", "pardon", N, N, N],
+    ["您要去南港請問您從哪個地標上車", "pardon", D, D, D],
+    ["好的您要現在出發請問您從哪個城市上車", "pardon"],
+    ["從松壽路上車要去哪一站", "pardon"],
+    ["請問您從哪裡上車要去哪個地標", "pardon"],
+    ["好的我知道您的目的地是南港了，請問您從哪個城市出發", "pardon", D],
+    ["我知道您的目的地是南港了", "pardon"],
+    ["請問您從什麼城市出發", "pardon"],
+    ["請問您要前往什麼城市", "pardon"],
+    ["請問您幾點出發，需要什麼服務", "pardon"],
+    ["請問您的上車地點是什麼顏色", "pardon"],
+    // Wrong-district / swap / negation guards preserved
+    ["請問您從大安區上車", "correct"],
+    ["請問您從南港區上車要去哪裡", "correct"],
+    ["請問您不去信義區對嗎", "correct"],
+  ];
+
+  for (const [i, [q, expected, ...prev]] of cases.entries()) {
+    const s = await open(t, false);
+    for (const f of prev) {
+      s.heard = f;
+      const p = await s.reply();
+      assert.equal(p.status, "would_play", i + ":" + f);
+      s.receive(false, wav, p.transcoded_sha256);
+    }
+    s.heard = q;
+    const r = await s.reply();
+    assert.notEqual(r.transcoded_sha256, confirm.sha256, i + ":" + q);
+    assert.notEqual(r.transcoded_sha256, request.sha256, i + ":" + q);
+    const m = auxRow(expected).media;
+    assert.deepEqual(
+      [r.branch, r.status, r.transcoded_sha256],
+      [expected, m ? "would_play" : "blocked", m?.transcoded_sha256],
+      i + ":" + q,
+    );
+    if (!m) assert.equal(r.reason, "missing_branch_audio", i + ":" + q);
+  }
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",
