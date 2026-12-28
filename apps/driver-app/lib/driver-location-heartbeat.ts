@@ -727,7 +727,9 @@ function safeGetDriverId(): string | null {
 
 function readCurrentSessionIdentity(): DriverSessionIdentity | null {
   const driverId = safeGetDriverId();
-  return driverId ? { driverId, sessionEpoch: safeGetDriverSessionEpoch() } : null;
+  return driverId
+    ? { driverId, sessionEpoch: safeGetDriverSessionEpoch() }
+    : null;
 }
 
 function isSameSessionIdentity(
@@ -739,6 +741,21 @@ function isSameSessionIdentity(
     a.sessionEpoch === b.sessionEpoch &&
     a.driverId === b.driverId
   );
+}
+
+function idleHeartbeatResult(
+  session: DriverSessionIdentity | null = null,
+): HeartbeatSyncResult {
+  // A permission check or native stop can finish after another sign-in.
+  // The trip screen also reads latestUpdate on an idle result.
+  return {
+    status: "idle",
+    message: null,
+    latestUpdate:
+      session && isSameSessionIdentity(session, readCurrentSessionIdentity())
+        ? latestUpdate
+        : null,
+  };
 }
 
 function resolveProtectedCacheClearRegistrar():
@@ -1000,13 +1017,13 @@ function shouldQueueHeartbeat(
 
 function emitLocationUpdate(
   update: HeartbeatLocationUpdate,
-  ownerDriverId: string | null = activeTrackingSession?.driverId ?? safeGetDriverId(),
+  ownerDriverId: string | null = activeTrackingSession?.driverId ??
+    safeGetDriverId(),
 ) {
+  if (!ownerDriverId) return;
   latestUpdate = update;
   latestUpdateOwnerDriverId = ownerDriverId;
-  if (ownerDriverId !== null) {
-    noteObservedDriverSample(ownerDriverId, update);
-  }
+  noteObservedDriverSample(ownerDriverId, update);
 
   for (const listener of listeners) {
     listener(update);
@@ -1521,7 +1538,7 @@ async function resolveSupersededApplyResult(
       latestUpdate,
     };
   }
-  return { status: "idle", message: null, latestUpdate };
+  return idleHeartbeatResult(target.session);
 }
 
 /**
@@ -1877,12 +1894,12 @@ export async function syncDriverLocationHeartbeat(
     requestPermissions?: boolean;
   },
 ): Promise<HeartbeatSyncResult> {
+  const session = readCurrentSessionIdentity();
   if (task) {
     // A trip screen can retry after sign-out or a driver switch. Check the
     // live session before starting a trip or stopping one for a completed task.
-    const session = readCurrentSessionIdentity();
     if (!session || task.driverId?.trim() !== session.driverId) {
-      return { status: "idle", message: null, latestUpdate: null };
+      return idleHeartbeatResult();
     }
     const taskStatus = task.status?.trim() || "on_trip";
     if (shouldTrackTask(taskStatus)) {
@@ -1898,7 +1915,7 @@ export async function syncDriverLocationHeartbeat(
   }
 
   await stopDriverLocationHeartbeat();
-  return { status: "idle", message: null, latestUpdate };
+  return idleHeartbeatResult(session);
 }
 
 /**
@@ -1912,7 +1929,7 @@ export async function syncDriverOnlineAvailableHeartbeat(options?: {
   requestPermissions?: boolean;
 }): Promise<HeartbeatSyncResult> {
   const session = readCurrentSessionIdentity();
-  if (!session) return { status: "idle", message: null, latestUpdate: null };
+  if (!session) return idleHeartbeatResult();
   return applyHeartbeatTracking({
     session,
     taskId: null,

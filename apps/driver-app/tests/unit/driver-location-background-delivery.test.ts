@@ -1329,8 +1329,14 @@ describe("session switch and refresh isolation across drivers", () => {
       const result = await (target === "trip"
         ? heartbeat.syncDriverLocationHeartbeat(tripA)
         : heartbeat.syncDriverOnlineAvailableHeartbeat());
-      expect.soft(result).toEqual({ status: "idle", message: null, latestUpdate: null });
-      expect.soft(heartbeat.getTrackedOrPendingDriverHeartbeatWorkState()).toBeNull();
+      expect.soft(result).toEqual({
+        status: "idle",
+        message: null,
+        latestUpdate: null,
+      });
+      expect
+        .soft(heartbeat.getTrackedOrPendingDriverHeartbeatWorkState())
+        .toBeNull();
       expect.soft(phone.onWatch).toBeUndefined();
       const watchFix = sampleAt(1, Date.now());
       priorWatch(watchFix);
@@ -1393,7 +1399,9 @@ describe("session switch and refresh isolation across drivers", () => {
       await settle();
       expect(started.status).toBe("active");
       expect.soft(started.latestUpdate).toBeNull();
-      expect.soft(ctrl.stored.map(({ item }) => placeOf(item))).toEqual(["place 1"]);
+      expect.soft(ctrl.stored.map(({ item }) => placeOf(item))).toEqual([
+        "place 1",
+      ]);
       expect.soft(ctrl.batchCalls).toHaveLength(1);
       expect(rowsOnPhone()).toEqual([]);
 

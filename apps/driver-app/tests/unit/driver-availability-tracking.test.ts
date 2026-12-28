@@ -5094,7 +5094,8 @@ describe("trip completion that the server finished but the phone never heard abo
       return serve(input, init);
     });
     const read = driver.driverStorage.getItemAsync;
-    const storage = vi.spyOn(driver.driverStorage, "getItemAsync")
+    const storage = vi
+      .spyOn(driver.driverStorage, "getItemAsync")
       .mockImplementation(async (key) => {
         if (key === "drts.driver.sos.activeCase") {
           readingSos.resolve();
@@ -5105,7 +5106,9 @@ describe("trip completion that the server finished but the phone never heard abo
 
     const t = Date.now();
     vi.setSystemTime(t + 1_000);
-    const tasks = expect(driver.getDriverClient().listDriverTasks()).rejects.toThrow();
+    const tasks = expect(
+      driver.getDriverClient().listDriverTasks(),
+    ).rejects.toThrow();
     await refreshStarted.promise;
     expect(driver.isDriverIdentityProvisioned()).toBe(true);
     getForegroundPermissionsAsync.mockResolvedValue({ granted: true });

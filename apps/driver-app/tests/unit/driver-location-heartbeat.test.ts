@@ -160,8 +160,10 @@ it.each([null, "", "  "])(
     const heartbeat = await import("../../lib/driver-location-heartbeat");
     const task = { driverId: "driver-001", taskId: "task-001" };
     const epoch = heartbeat.getDriverHeartbeatMutationEpoch();
-    expect.soft((await heartbeat.syncDriverLocationHeartbeat(task)).status).toBe("idle");
-    expect.soft((await heartbeat.syncDriverOnlineAvailableHeartbeat()).status).toBe("idle");
+    const trip = await heartbeat.syncDriverLocationHeartbeat(task);
+    const available = await heartbeat.syncDriverOnlineAvailableHeartbeat();
+    expect.soft(trip.status).toBe("idle");
+    expect.soft(available.status).toBe("idle");
     expect(heartbeat.getDriverHeartbeatMutationEpoch()).toBe(epoch);
     expect(getForegroundPermissionsAsync).not.toHaveBeenCalled();
     expect(watchPositionAsync).not.toHaveBeenCalled();
@@ -850,20 +852,30 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
     return { promise, resolve };
   }
 
-  it.each(["driver-1", "driver-2"])(
-    "keeps the next login's position out of a retry awaiting permissions (%s)",
-    async (nextDriverId) => {
+  it.each([
+    ["driver-1", "on_trip"],
+    ["driver-2", "on_trip"],
+    ["driver-2", "completed"],
+  ] as const)(
+    "keeps the next login's position out of a pending tracking request (%s, %s)",
+    async (nextDriverId, status) => {
       const driver = await import("@/lib/api-client");
       const heartbeat = await import("../../lib/driver-location-heartbeat");
       const checking = deferred<void>();
-      const permission = deferred<{ granted: boolean }>();
-      getForegroundPermissionsAsync.mockImplementationOnce(() => {
+      const release = deferred<void>();
+      const check =
+        status === "completed"
+          ? hasStartedLocationUpdatesAsync
+          : getForegroundPermissionsAsync;
+      check.mockImplementationOnce(async () => {
         checking.resolve();
-        return permission.promise;
+        await release.promise;
+        return status === "completed" ? false : { granted: true };
       });
       const retry = heartbeat.syncDriverLocationHeartbeat({
         driverId: "driver-1",
         taskId: "task-1",
+        status,
       });
       await checking.promise;
       await driver.clearDriverProvisioning();
@@ -877,13 +889,15 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
       expect(current.status).toBe("active");
       expect(current.latestUpdate?.longitude).toBe(fresh.coords.longitude);
 
-      permission.resolve({ granted: true });
+      release.resolve();
       expect(await retry).toEqual({
         status: "idle",
         message: null,
         latestUpdate: null,
       });
-      expect(heartbeat.getLatestDriverLocationUpdate()).toEqual(current.latestUpdate);
+      expect(heartbeat.getLatestDriverLocationUpdate()).toEqual(
+        current.latestUpdate,
+      );
       expect(startLocationUpdatesAsync).toHaveBeenCalledTimes(1);
     },
   );
