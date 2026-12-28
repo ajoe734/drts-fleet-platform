@@ -540,6 +540,33 @@ describe("driver location offline queue", () => {
     expect(store.snapshot()).toHaveLength(0);
   });
 
+  it.each([false, true])(
+    "P1-1b: rejects a draft for A before reserving a sequence if the device is signed out or belongs to B (provisioned: %s)",
+    async (provisioned) => {
+      const queue = await import("../../lib/driver-location-offline-queue");
+      const reserve = vi.spyOn(store, "reserveSequenceNo");
+      isDriverIdentityProvisioned.mockReturnValue(provisioned);
+      getDriverId.mockReturnValue("drv-b");
+      await expect(
+        queue.enqueueDriverLocationEvent({
+          driverId: "drv-a",
+          taskId: "task-a",
+          recordedAt: now.toISOString(),
+          lat: 25.033,
+          lng: 121.563,
+          accuracyM: 5,
+          workState: "on_trip",
+          appState: "background",
+          transportMode: "background",
+          networkType: "unknown",
+        }),
+      ).rejects.toThrow(/identity/i);
+      expect(reserve).not.toHaveBeenCalled();
+      expect(store.snapshot()).toHaveLength(0);
+      expect(recordDriverLocationBatch).not.toHaveBeenCalled();
+    },
+  );
+
   it("P1-1c: isolates flush batches across session switch, markSending, stale 401, and late 200", async () => {
     const queueModule = await import("../../lib/driver-location-offline-queue");
     let currentDriver = "drv-a";

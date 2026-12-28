@@ -1681,6 +1681,12 @@ export async function syncDriverLocationHeartbeat(
     requestPermissions?: boolean;
   },
 ): Promise<HeartbeatSyncResult> {
+  // A trip screen can finish loading after another driver has signed in.
+  // Even a completed task from that screen must not stop the new driver's trip.
+  const sessionDriverId = safeGetDriverId();
+  if (task && sessionDriverId && task.driverId?.trim() !== sessionDriverId) {
+    return { status: "idle", message: null, latestUpdate: null };
+  }
   const nextTaskStatus = task?.status?.trim() || (task ? "on_trip" : null);
   if (!task || !shouldTrackTask(nextTaskStatus)) {
     await stopDriverLocationHeartbeat();
@@ -1692,7 +1698,7 @@ export async function syncDriverLocationHeartbeat(
   }
 
   return applyHeartbeatTracking({
-    driverId: task.driverId ?? safeGetDriverId(),
+    driverId: sessionDriverId ?? task.driverId,
     taskId: task.taskId,
     vehicleId: task.vehicleId ?? null,
     taskStatus: nextTaskStatus,

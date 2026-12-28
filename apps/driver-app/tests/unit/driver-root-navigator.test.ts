@@ -2771,6 +2771,24 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
         }),
       ]);
 
+      // A delayed trip screen must not replace B's tracking or expose B's fix.
+      await vi.waitFor(() => {
+        expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-b");
+      });
+      const staleTask = {
+        taskId: "task-a",
+        driverId: "drv-a",
+        vehicleId: "VEH-a",
+      };
+      for (const status of ["on_trip", "completed"]) {
+        const stale = await env.heartbeat.syncDriverLocationHeartbeat({
+          ...staleTask,
+          status,
+        });
+        expect(stale.latestUpdate).toBeNull();
+        expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-b");
+      }
+
       // B delivers its own fresh point cleanly.
       await taskHandler!({
         data: {
@@ -2795,6 +2813,13 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
           lng: 121.563,
         }),
       ]);
+
+      const staleResult = await env.heartbeat.syncDriverLocationHeartbeat({
+        ...staleTask,
+        status: "on_trip",
+      });
+      expect(staleResult.latestUpdate).toBeNull();
+      expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-b");
 
       // Switching back to A replays A's preserved point cleanly.
       await env.api.revokeDriverDeviceBinding();

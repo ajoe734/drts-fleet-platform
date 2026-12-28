@@ -142,22 +142,24 @@ function isSameQueueIdentity(
 }
 
 function resolveEnqueueDriverId(explicitDriverId?: string | null): string {
-  if (explicitDriverId !== undefined) {
-    const trimmed =
-      typeof explicitDriverId === "string" ? explicitDriverId.trim() : "";
-    if (!trimmed) {
-      throw new Error(
-        "Driver identity is missing. Cannot enqueue location event without a driverId.",
-      );
-    }
-    return trimmed;
+  const requested =
+    typeof explicitDriverId === "string" ? explicitDriverId.trim() : "";
+  if (explicitDriverId !== undefined && !requested) {
+    throw new Error(
+      "Driver identity is missing. Cannot enqueue location event without a driverId.",
+    );
   }
 
+  // Pin ownership before the first await. A task can confirm the signed-in
+  // driver, but cannot select a different owner for a new location.
   const currentDriverId = readProvisionedDriverId();
   if (!currentDriverId) {
     throw new Error(
       "Driver identity is not provisioned. Cannot enqueue location event without a driverId.",
     );
+  }
+  if (requested && requested !== currentDriverId) {
+    throw new Error("Location event does not match the signed-in driver identity.");
   }
   return currentDriverId;
 }
