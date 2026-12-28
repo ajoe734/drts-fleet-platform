@@ -1403,6 +1403,47 @@ describe("session switch and refresh isolation across drivers", () => {
     },
   );
 
+  it("uses registration time after a second restart with a missing boundary, even across token refresh", async () => {
+    const ctrl = serveBothDrivers();
+    phone.onSetItem = (key, _value, commit) => {
+      if (key === "drts.driver.locationSampleBoundary") throw new Error("Locked");
+      commit();
+    };
+    const { driver } = await setupMultiDriver();
+    await arriveAt(1);
+    const cached = sampleAt(1, Date.now());
+    await driver.revokeDriverDeviceBinding();
+    vi.resetModules();
+    vi.setSystemTime(cached.timestamp + 5_000);
+    const signedOut = await import("@/lib/api-client");
+    await signedOut.initializeDriverIdentity();
+    await signedOut.registerDriverDevice("012345", "0912345678");
+    const ownFix = sampleAt(2, Date.now() + 1_000);
+    vi.setSystemTime(cached.timestamp + 8_000);
+    await signedOut.refreshDriverSessionSingleFlight();
+    expect(phone.secureStore.has("drts.driver.locationSampleBoundary")).toBe(false);
+
+    vi.resetModules();
+    vi.setSystemTime(cached.timestamp + 10_000);
+    phone.onSetItem = undefined;
+    phone.lastKnown = cached;
+    const active = await import("@/lib/api-client");
+    await active.initializeDriverIdentity();
+    const tracking = await import("../../lib/driver-location-heartbeat");
+    expect((await tracking.syncDriverLocationHeartbeat(tripB)).status).toBe("active");
+    await settle();
+    expect.soft(tracking.getLatestDriverLocationUpdate()).toBeNull();
+    expect(ctrl.batchCalls.filter(({ owner }) => owner === "drv-b")).toEqual([]);
+    // B's fix predates both refresh and restart but follows registration.
+    await phone.onLocations!({ data: { locations: [ownFix] } });
+    await settle();
+    expect(ctrl.stored.map(({ owner, item }) => [owner, placeOf(item)])).toEqual([
+      ["drv-a", "place 1"],
+      ["drv-b", "place 2"],
+    ]);
+    expect(rowsOnPhone()).toEqual([]);
+  });
+
   it.each(["running", "restarted"])(
     "recovers a future driver switch after clock correction (%s)",
     async (processState) => {
