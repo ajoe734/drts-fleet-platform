@@ -9,6 +9,29 @@ import { createInterface } from "node:readline";
 const host = "127.0.0.1";
 const port = 18094;
 export function isolatedTransport(url) {
+  return openPeer(url);
+}
+
+// The native confirmation player opens a fenced child session. Only the
+// parent admission identifies a line on the private switch. Never use a
+// second argument to isolatedTransport here (it may carry provider headers).
+export function isolatedSessionTransport(sessionId) {
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
+  const parts = typeof sessionId === "string" ? sessionId.split(":") : [];
+  const [parent, kind, confirmation] = parts;
+  if (
+    !uuid.test(parent) ||
+    !(
+      parts.length === 1 ||
+      (parts.length === 3 && kind === "readback" && uuid.test(confirmation))
+    )
+  ) {
+    throw new Error("invalid_voice_session");
+  }
+  return (url) => openPeer(url, parent);
+}
+
+function openPeer(url, sessionId) {
   const listeners = new Map();
   const emit = (type, event = {}) => {
     for (const fn of listeners.get(type) ?? []) fn(event);
@@ -22,6 +45,7 @@ export function isolatedTransport(url) {
       JSON.stringify({
         key: process.env.VOICE_MEDIA_INTERNAL_KEY,
         model: new URL(url).searchParams.get("model"),
+        ...(sessionId && { sessionId }),
       }),
     );
   });

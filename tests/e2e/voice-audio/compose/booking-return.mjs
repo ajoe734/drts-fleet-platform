@@ -752,7 +752,7 @@ function segment(frames, pin) {
 function mediaEvidence(source, pin, bytes, api, window, native) {
   const { callId, channel, media } = pin;
   need(Buffer.isBuffer(bytes) && bytes.length, "window_pcap");
-  const call = readCall(bytes);
+  const call = readCall(bytes, source.callerSlot);
   const events = source.ari;
   const links = checkBridge(events, callId);
   // The shared reader proves both legs joined. A third leg could supply
@@ -770,12 +770,30 @@ function mediaEvidence(source, pin, bytes, api, window, native) {
   );
   const reader = source.modules?.readBookingCapture;
   need(reader || source.simulation !== undefined || !native, "consent_reader");
-  const tracks = (reader ?? readCapture)(bytes);
+  const tracks = reader ? reader(bytes, source.callerSlot) : readCapture(bytes);
   const { dial, answered, played, start, end } = segment(source.frames, pin);
   const utc = (f) => f.atMs + window.offset;
   const playedFrom = played.startedAtMs + window.offset;
   const asked = native?.turn.args.at_ms ?? api.lower;
   const answeredFrom = native?.turn.response.at_ms ?? api.cut;
+  // Retain only clock readings for a failed local diagnostic. Never infer
+  // an event or adjust the allowed interval to fit the capture.
+  if (!native)
+    window.boundaries = {
+      offsetMs: window.offset,
+      dialMs: utc(dial),
+      inviteUs: call.inviteUs,
+      answerUs: call.answeredUs,
+      answeredMs: utc(answered),
+      playedFromMs: playedFrom,
+      playedMs: utc(played),
+      apiMs: api.lower,
+      apiCutMs: api.cut,
+      startMs: utc(start),
+      endMs: utc(end),
+      byeUs: call.byeUs,
+      endedMs: utc(source.frames.at(-2)),
+    };
   need(
     ordered(
       utc(dial),
@@ -1155,10 +1173,13 @@ export function createBookingReturnCheck(source) {
       signal?.throwIfAborted();
       return { ...blocked("transport_only", missing), transport: receipt };
     } catch (e) {
-      return blocked(e instanceof Gap ? e.message : "window_unavailable", [
-        ...missing,
-        "transport",
-      ]);
+      const result = blocked(
+        e instanceof Gap ? e.message : "window_unavailable",
+        [...missing, "transport"],
+      );
+      if (result.reason === "speech_window" && !control && window.boundaries)
+        result.boundaries = window.boundaries;
+      return result;
     }
   }
   async function stage(step, fn) {
