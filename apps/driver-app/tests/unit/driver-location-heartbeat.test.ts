@@ -102,6 +102,21 @@ async function flushHeartbeatQueue() {
   await Promise.resolve();
 }
 
+async function restoreSession(driverId: string) {
+  const store = await import("expo-secure-store");
+  const driver = await import("@/lib/api-client");
+  vi.mocked(store.getItemAsync).mockResolvedValueOnce(
+    JSON.stringify({
+      driverId,
+      deviceId: "device-1",
+      bindingId: "binding-1",
+      accessToken: "access-1",
+      refreshToken: "refresh-1",
+    }),
+  );
+  await driver.initializeDriverIdentity();
+}
+
 beforeEach(() => {
   taskDefined = false;
   taskHandler = null;
@@ -131,13 +146,34 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
   if (taskDefined) {
     const heartbeatModule = await import("../../lib/driver-location-heartbeat");
     await heartbeatModule.stopDriverLocationHeartbeat();
   }
 });
 
+it.each([null, "", "  "])(
+  "leaves native tracking idle without a usable session driver (%s)",
+  async (driverId) => {
+    if (driverId !== null) await restoreSession(driverId);
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const task = { driverId: "driver-001", taskId: "task-001" };
+    const epoch = heartbeat.getDriverHeartbeatMutationEpoch();
+    expect.soft((await heartbeat.syncDriverLocationHeartbeat(task)).status).toBe("idle");
+    expect.soft((await heartbeat.syncDriverOnlineAvailableHeartbeat()).status).toBe("idle");
+    expect(heartbeat.getDriverHeartbeatMutationEpoch()).toBe(epoch);
+    expect(getForegroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(watchPositionAsync).not.toHaveBeenCalled();
+    expect(startLocationUpdatesAsync).not.toHaveBeenCalled();
+    expect(getLastKnownPositionAsync).not.toHaveBeenCalled();
+    expect(enqueueDriverLocationEvent).not.toHaveBeenCalled();
+  },
+);
+
 describe("driver location heartbeat transport", () => {
+  beforeEach(() => restoreSession("driver-001"));
+
   it("keeps foreground updates for trip metrics while background transport owns heartbeats", async () => {
     const heartbeatModule = await import("../../lib/driver-location-heartbeat");
 
@@ -358,6 +394,8 @@ describe("driver location heartbeat transport", () => {
 });
 
 describe("driver online_available continuous tracking", () => {
+  beforeEach(() => restoreSession("driver-001"));
+
   it("emits background heartbeats at the 30s / 100m online_available cadence", async () => {
     const heartbeatModule = await import("../../lib/driver-location-heartbeat");
 
@@ -465,6 +503,8 @@ describe("driver online_available continuous tracking", () => {
 });
 
 describe("driver heartbeat task and vehicle context", () => {
+  beforeEach(() => restoreSession("driver-context"));
+
   it.each([
     ["foreground", false],
     ["background", true],
@@ -647,6 +687,8 @@ describe("driver heartbeat task and vehicle context", () => {
 });
 
 describe("normal foreground-service notification language", () => {
+  beforeEach(() => restoreSession("driver-notification-001"));
+
   it.each([
     {
       workState: "available",
@@ -735,7 +777,10 @@ describe("normal foreground-service notification language", () => {
 });
 
 describe("F3a logout and session clear integration", () => {
+  beforeEach(() => restoreSession("driver-001"));
+
   it("stops online_available heartbeat immediately when revokeDriverDeviceBinding runs", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("offline")));
     let osUpdatesRunning = false;
     hasStartedLocationUpdatesAsync.mockImplementation(
       async () => osUpdatesRunning,
@@ -795,6 +840,8 @@ describe("F3a logout and session clear integration", () => {
 });
 
 describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries", () => {
+  beforeEach(() => restoreSession("driver-1"));
+
   function deferred<T>() {
     let resolve!: (value: T) => void;
     const promise = new Promise<T>((r) => {
@@ -1092,6 +1139,7 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
       formatDriverError: () => "location port error",
       sanitizeLogMessage: (value: string) => value,
       isDriverIdentityProvisioned: () => true,
+      getDriverId: () => "driver-1",
     }));
     try {
       const heartbeat = await import("../../lib/driver-location-heartbeat");
@@ -1302,7 +1350,7 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
     const heartbeat = await import("../../lib/driver-location-heartbeat");
     const task = {
       taskId: "task-f3-1",
-      driverId: "driver-f3",
+      driverId: "driver-1",
       vehicleId: "veh-f3-1",
       status: "on_trip",
     };
@@ -1372,7 +1420,7 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
     const heartbeat = await import("../../lib/driver-location-heartbeat");
     const task = {
       taskId: "task-f3-concurrent-1",
-      driverId: "driver-f3",
+      driverId: "driver-1",
       vehicleId: "veh-f3-1",
       status: "on_trip",
     };
@@ -1417,7 +1465,7 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
     const heartbeat = await import("../../lib/driver-location-heartbeat");
     const task = {
       taskId: "task-f3-concurrent-2",
-      driverId: "driver-f3",
+      driverId: "driver-1",
       vehicleId: "veh-f3-2",
       status: "on_trip",
     };
@@ -1602,7 +1650,7 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
     const heartbeat = await import("../../lib/driver-location-heartbeat");
     const task = {
       taskId: "task-settings-opt",
-      driverId: "driver-settings",
+      driverId: "driver-1",
       vehicleId: "veh-settings",
       status: "on_trip",
     };
