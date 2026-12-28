@@ -11485,6 +11485,80 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
             replies[f"{prefix}/jobs/{job_id}/logs"] = subprocess.CompletedProcess([], 0, header, "")
         return replies
 
+    def _assert_merged_receipt(self, obs, runs, replies, *, accepted: bool) -> None:
+        h = self.harness
+        start = len(h.read_logs())
+        obs.update(state="MERGED", mergeCommit={"oid": self.SHA2}, mergeStateStatus="UNKNOWN",
+                   mergedAt="2026-12-26T17:45:00Z")
+        h.queue_view(self.PR, *([obs] * 3))
+        h.queue_actions_runs(self.SHA1, *([{"workflow_runs": runs}] * 3))
+        for path, payload in replies.items():
+            h.queue_api(path, payload, payload)
+        h.sync()
+        self.assertIsNone(github_bus.load_bus_state(h.config)["last_error"])
+        card = h.read_task(self.TASK)
+        receipts = [
+            row["merge_sha"] for row in h.read_logs()[start:]
+            if row.get("type") == "candidate_reconciled" and row.get("merge_sha")
+        ]
+        self.assertEqual(
+            (card["status"], card["ci_status"], card.get("merge_sha"), receipts),
+            ("acceptance", "success", self.SHA2, [self.SHA2]) if accepted else ("integrating", "running", None, []),
+        )
+        self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
+    def test_merged_pr_excludes_runs_seen_before_approval_even_without_a_matching_trigger(self) -> None:
+        h = self.harness
+        for generation in (None, "gen-0", "gen-1"):
+            with self.subTest(trigger_generation=generation):
+                self._reset_harness()
+                h.write_tasks([self._task(required_acceptance=["same_sha_independent_review_ci_dev_merge"])])
+                pending, running = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+                for run in running:
+                    run.update(status="in_progress", conclusion=None)
+                for check in pending["statusCheckRollup"]:
+                    check.update(status="IN_PROGRESS", conclusion=None, completedAt=None)
+                # Already ready. Approval while these same runs are in progress
+                # does not require a draft transition or create a trigger.
+                h.queue_view(self.PR, *([pending] * 7))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": running}] * 7))
+                h.sync()
+                self.assertIsNone(github_bus.load_bus_state(h.config)["last_error"])
+                self.assertEqual(h.read_task(self.TASK)["status"], "review")
+                h.queue_reviews(self.PR, [{
+                    "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+                }])
+                h.queue_api(f"repos/{self.REPO}/actions/runs/9202/pending_deployments", [], [])
+                h.sync()
+                self.assertEqual(h.read_task(self.TASK)["reviewed_sha"], self.SHA1)
+                state = github_bus.load_bus_state(h.config)
+                self.assertIsNone(state["last_error"])
+                entry = state["tasks"][self.TASK]
+                self.assertEqual(entry["pre_approval_run_ids"][f"{self.PR}:{self.SHA1}"], [9201, 9202])
+                self.assertNotIn("full_ci_trigger", entry)
+                if generation:
+                    entry["full_ci_trigger"] = {
+                        "pr": self.PR, "head_sha": self.SHA1, "candidate_generation": generation,
+                        "pre_existing_run_ids": [9101, 9102],
+                    }
+                    github_bus.save_bus_state(h.config, state)
+                obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+                self._assert_merged_receipt(obs, runs, self._merged_gate_evidence(obs, runs), accepted=False)
+
+    def test_merged_pr_accepts_fresh_runs_for_this_pr_and_head(self) -> None:
+        h = self.harness
+        h.write_tasks([self._task(status="integrating", reviewed_sha=self.SHA1,
+                                  required_acceptance=["same_sha_independent_review_ci_dev_merge"])])
+        state = github_bus.default_bus_state()
+        state["tasks"][self.TASK] = {"pre_approval_run_ids": {
+            f"{self.PR}:{self.SHA1}": [9101, 9102],
+            f"{self.PR}:{self.SHA2}": [9201],
+            f"{self.PR + 1}:{self.SHA1}": [9202],
+        }}
+        github_bus.save_bus_state(h.config, state)
+        obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        self._assert_merged_receipt(obs, runs, self._merged_gate_evidence(obs, runs), accepted=True)
+
     def test_merged_dev_pr_recovers_explicit_run_association_once_after_restart(self) -> None:
         # #4898 had successful draft checks. In #4924 the cancelled draft
         # aggregate never acquired its final name. Both lost pull_requests
