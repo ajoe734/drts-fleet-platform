@@ -42,6 +42,14 @@ const text = async (file, args) =>
 const secrets = [new URL(env.VOICE_AUDIO_PG_CONTROL_URL).password];
 let starts = 0;
 const system = {
+  async startRecordingStore() {
+    const store = await isolatedSystem.startRecordingStore();
+    secrets.push(
+      store.environment.VOICE_RECORDING_S3_ACCESS_KEY_ID,
+      store.environment.VOICE_RECORDING_S3_SECRET_ACCESS_KEY,
+    );
+    return store;
+  },
   secret(encoding) {
     const value = isolatedSystem.secret(encoding);
     secrets.push(value);

@@ -21,7 +21,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
+import { pcm16LeToUlaw } from "../sip-to-llm-sim/audio-synth.mjs";
+import { startObjectStore } from "../provider/full-booking/object-store.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -60,7 +62,12 @@ const IDENTITY = "http://127.0.0.1:18093";
 const EMAIL = "voice-media-worker@isolated.invalid";
 const APP = "media-spike";
 const ENDPOINT = "spike-endpoint";
-const PORTS = Object.freeze({ api: 18080, ari: 18088, worker: 18091 });
+const PORTS = Object.freeze({
+  api: 18080,
+  ari: 18088,
+  worker: 18091,
+  recording: 18096,
+});
 const at = (port) => `127.0.0.1:${port}`;
 
 export const STAGE_LABEL = "drts.voice-e2e.stage";
@@ -101,8 +108,61 @@ const LOOPBACK_REGISTRY = /^127\.0\.0\.1:\d+\//u;
 
 const run = promisify(execFile);
 
+// The Worker settings are measured from its actual process, including the
+// endpoint. Keep that endpoint fixed in the runner's private network namespace.
+// The underlying versioned S3 test server still allocates a fresh bucket,
+// credentials and ephemeral port on each run.
+async function startRecordingStore() {
+  const bucket = await startObjectStore();
+  const peers = new Set();
+  const { port } = new URL(bucket.environment.VOICE_RECORDING_S3_ENDPOINT);
+  const server = createServer((client) => {
+    const upstream = createConnection({
+      host: "127.0.0.1",
+      port: Number(port),
+    });
+    const drop = () => {
+      client.destroy();
+      upstream.destroy();
+    };
+    for (const socket of [client, upstream]) {
+      peers.add(socket);
+      socket.on("error", drop);
+      socket.once("close", () => {
+        peers.delete(socket);
+        drop();
+      });
+    }
+    client.pipe(upstream).pipe(client);
+  });
+  try {
+    server.listen(PORTS.recording, "127.0.0.1");
+    await once(server, "listening");
+  } catch (error) {
+    await bucket.close();
+    throw error;
+  }
+  return {
+    environment: {
+      ...bucket.environment,
+      VOICE_RECORDING_S3_ENDPOINT: "http://" + at(PORTS.recording),
+    },
+    async close() {
+      try {
+        const closed = once(server, "close");
+        server.close();
+        for (const socket of peers) socket.destroy();
+        await closed;
+      } finally {
+        await bucket.close();
+      }
+    },
+  };
+}
+
 /** The outside world. Tests replace single entries. */
 export const isolatedSystem = Object.freeze({
+  startRecordingStore,
   startAriRelay,
   limits: LIMITS,
   environment: process.env,
@@ -359,6 +419,16 @@ async function stopApi(system, container) {
   }
 }
 
+// VoiceLocationService joins locality, road/landmark and description with
+// spaces. Accept only complete B01 queries, including repeated correct clues.
+const bookingQueries = (districts, clues, stops) =>
+  ["", ...districts].flatMap((district) =>
+    ["", ...clues].flatMap((clue) =>
+      stops.map((stop) => [district, clue, stop].filter(Boolean).join(" ")),
+    ),
+  );
+const park = ["南港軟體園區二期", "示例南港軟體園區二期"];
+
 const apiEnvironment = (system, connectionString, fixture) => ({
   NODE_ENV: "test",
   DRTS_CANDIDATE_SHA: system.environment.VOICE_ISOLATED_CANDIDATE_SHA,
@@ -366,13 +436,27 @@ const apiEnvironment = (system, connectionString, fixture) => ({
   VOICE_FAULT_PLACES: JSON.stringify([
     {
       placeId: "audio-pickup",
-      words: "松壽路20號",
+      queries: bookingQueries(
+        ["信義區", "示例信義區", "示例市信義區"],
+        ["松壽路"],
+        [
+          "松壽路20號",
+          "松壽路 20號",
+          "信義區松壽路20號",
+          "示例信義區松壽路20號",
+          "示例市信義區松壽路20號",
+        ],
+      ),
       address: "示例市信義區松壽路20號",
       point: fixture.pickup,
     },
     {
       placeId: "audio-dropoff",
-      words: "南港軟體園區",
+      queries: bookingQueries(
+        ["南港區", "示例南港區", "示例市南港區"],
+        park,
+        park,
+      ),
       address: "示例市南港區園區街3號",
       point: fixture.dropoff,
     },
@@ -432,6 +516,47 @@ async function apiAnswers(system) {
   }
 }
 
+// The booking fixture binds recording to its own synthetic inbound line.
+// Step 1 uses a different line with the same endpoint and resource scope.
+function basicNumber(dnis) {
+  if (!/^700[0-9]{1,39}$/u.test(dnis))
+    throw new Error("Invalid synthetic booking line");
+  return "701" + dnis.slice(3);
+}
+
+function recordingPolicy(current) {
+  current.notices = new Map();
+  const marker = (hz) => {
+    const pcm = Buffer.alloc(16000);
+    for (let i = 0; i < 8000; i++)
+      pcm.writeInt16LE(
+        Math.round(10000 * Math.sin((2 * Math.PI * hz * i) / 8000)),
+        2 * i,
+      );
+    const ulaw = Buffer.from(pcm16LeToUlaw(pcm));
+    const sha256 = digestBytes(ulaw);
+    current.notices.set(sha256, ulaw);
+    return { sha256, format: "ulaw" };
+  };
+  return {
+    consentEvidenceRef: "synthetic-spike-consent-v1",
+    disclosureTextVersion: "disclosure-v1",
+    noticeAudio: { ...marker(520), expectedDigit: "1" },
+    pairedDisclosureAudio: marker(740),
+  };
+}
+
+function stageNotices(current) {
+  const directory = current.settings.work + "/notice";
+  mkdirSync(directory, { mode: 0o700 });
+  current.noticeDirectory = directory;
+  for (const [hash, audio] of current.notices) {
+    writeFileSync(directory + "/" + hash + ".ulaw", audio, {
+      flag: "wx",
+      mode: 0o600,
+    });
+  }
+}
 /** Seeds the run's own database and starts the API on it. */
 async function startApi(
   system,
@@ -442,23 +567,39 @@ async function startApi(
   // An answer from another process could otherwise pass for this run's.
   for (const port of Object.values(PORTS)) await system.claimPort(port);
   const { seedVoiceAudioRun, VoicePolicyService } = system.loadProduct();
-  const fixture = await seedVoiceAudioRun({ runId: dbRunId, database });
-  // The Worker reports its PJSIP endpoint as the provider account.
+  const fixture = await seedVoiceAudioRun(
+    { runId: dbRunId, database },
+    recordingPolicy(current),
+    { providerAccountId: ENDPOINT },
+  );
+  if (fixture.providerAccountId !== ENDPOINT || !fixture.lineBindingId)
+    throw new Error("Missing recording line");
+  const basicDnis = basicNumber(fixture.dnis);
   const line = await database.withTransaction((tx) =>
     new VoicePolicyService(undefined, database).upsertLineBindingDurable(tx, {
       providerAccountId: ENDPOINT,
-      dnis: fixture.dnis,
+      dnis: basicDnis,
       brandId: fixture.brandId,
       operatingProfileId: "ordinary_taxi",
       queueId: fixture.queueId,
     }),
   );
-
+  if (!line.lineBindingId || line.lineBindingId === fixture.lineBindingId)
+    throw new Error("Overlapping isolated lines");
+  // The API finalizes this run's recordings through the same Worker that
+  // admitted them. The environment is passed by name, never on the CLI.
+  current.mediaKey = system.secret();
   const container = startContainer(system, current, {
     name: current.nameOf("api_db"),
     stage: "api_db",
     image: current.settings.apiImage,
-    environment: apiEnvironment(system, connectionString, fixture),
+    environment: {
+      ...apiEnvironment(system, connectionString, fixture),
+      VOICE_BACKGROUND_RUNNER_ENABLED: "true",
+      VOICE_BOOKING_RESULT_DELIVERY: "simulation",
+      VOICE_MEDIA_WORKER_BASE_URL: `http://${at(PORTS.worker)}`,
+      VOICE_MEDIA_INTERNAL_KEY: current.mediaKey,
+    },
     options: [
       "--volume",
       `${current.settings.source}/asterisk/isolated/google-identity.mjs:/identity.mjs:ro`,
@@ -490,9 +631,10 @@ async function startApi(
   }
   return Object.freeze({
     baseUrl: `http://${at(PORTS.api)}/api`,
+    bookingFixture: Object.freeze(fixture),
     fixture: Object.freeze({
       ...fixture,
-      providerAccountId: ENDPOINT,
+      dnis: basicDnis,
       lineBindingId: line.lineBindingId,
     }),
   });
@@ -556,8 +698,18 @@ function stagePbx(system, stage, archive, dnis, password) {
       path,
       amendTemplate(
         readFileSync(path, "utf8"),
-        "${CALLERID(num)}",
-        "+886900000123",
+        "exten => media-spike,1,Stasis(media-spike," +
+          dnis +
+          ",${CALLERID(num)})",
+        [
+          "exten => media-spike/+886900000123,1,Stasis(media-spike," +
+            basicNumber(dnis) +
+            ",+886900000123)",
+          " same => n,Hangup()",
+          "exten => media-spike,1,Stasis(media-spike," +
+            dnis +
+            ",+886900000123)",
+        ].join("\n"),
       ),
     );
   } finally {
@@ -835,7 +987,23 @@ export function createIsolatedStageFactories({
         try {
           await current.relay?.close();
         } finally {
-          await current.observer?.close();
+          try {
+            await current.observer?.close();
+          } finally {
+            const store = current.recordingStore;
+            current.recordingStore = null;
+            try {
+              await store?.close();
+            } finally {
+              if (current.noticeDirectory) {
+                rmSync(current.noticeDirectory, {
+                  recursive: true,
+                  force: true,
+                });
+                current.noticeDirectory = null;
+              }
+            }
+          }
         }
       }
     }
@@ -911,8 +1079,8 @@ export function createIsolatedStageFactories({
         driver({ resources }) {
           current.ariPassword = system.secret();
           current.corpus = loadCorpus();
-          const { fixture } = resources.get("api_db").api;
-          return pbxDriver(system, current, fixture.dnis);
+          const { bookingFixture } = resources.get("api_db").api;
+          return pbxDriver(system, current, bookingFixture.dnis);
         },
         observeResources: current.readback.asterisk,
         timeoutMs: system.limits.asteriskStage,
@@ -937,7 +1105,7 @@ export function createIsolatedStageFactories({
         },
         secrets: () => ({
           ariPassword: current.ariPassword,
-          internalKey: system.secret(),
+          internalKey: current.mediaKey,
         }),
         async startWorker({ env }) {
           current.emptyPbx = async (signal) => {
@@ -958,13 +1126,21 @@ export function createIsolatedStageFactories({
               (items) => Array.isArray(items) && items.length === 0,
             );
           };
+          stageNotices(current);
+          current.recordingStore = await system.startRecordingStore();
           const proxy = 18095;
           current.observer = await system.observeBookingApi({
             baseUrl: env.VOICE_API_BASE_URL,
             candidateSha: current.candidateSha,
             port: proxy,
           });
-          env = { ...env, VOICE_API_BASE_URL: "http://" + at(proxy) + "/api" };
+          env = {
+            ...env,
+            ...current.recordingStore.environment,
+            VOICE_PBX_PAIRED_RECORDING: "true",
+            VOICE_PBX_RECORDING_NOTICE_DIR: "/notice",
+            VOICE_API_BASE_URL: "http://" + at(proxy) + "/api",
+          };
           current.workerEnv = env;
           current.events = [];
           current.relay = await system.startAriRelay({
@@ -993,6 +1169,8 @@ export function createIsolatedStageFactories({
               `${source}/asterisk/isolated/google-identity.mjs:/identity.mjs:ro`,
               "--volume",
               `${source}/compose/provider-stage.mjs:/provider.mjs:ro`,
+              "--volume",
+              current.settings.workSource + "/notice:/notice:ro",
             ],
             command: [
               "node",
