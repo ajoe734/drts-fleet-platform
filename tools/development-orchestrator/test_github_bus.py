@@ -11665,15 +11665,12 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                         pr.update(url=f"{api}/pulls/{self.PR}", html_url=self.pr_url, id=555)
                         pr["head"]["repo"] = {"url": api, "id": 77}
                 runs[0]["previous_attempt_url"] = f"{api}/actions/runs/9201/attempts/1"
-                for path, response in replies.items():
-                    if "/runs/" not in path:
-                        continue
-                    for job in response[0]["jobs"]:
-                        job.update(
-                            url=f"{api}/actions/jobs/{job['id']}", node_id=f"job-{job['id']}",
-                            check_run_url=f"{api}/check-runs/{job['id']}",
-                            run_url=f"{api}/actions/runs/{job['run_id']}",
-                        )
+                for job in self._merged_jobs_by_name(replies).values():
+                    job.update(
+                        url=f"{api}/actions/jobs/{job['id']}", node_id=f"job-{job['id']}",
+                        check_run_url=f"{api}/check-runs/{job['id']}",
+                        run_url=f"{api}/actions/runs/{job['run_id']}",
+                    )
                 self._assert_merged_receipt(obs, runs, replies, accepted=True)
 
     @staticmethod
@@ -11718,6 +11715,36 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                 obs, runs, replies = self._approved_merged_inputs()
                 jobs = self._merged_jobs_by_name(replies)
                 jobs["Commit trailers"]["node_id"] = jobs[other]["node_id"] = "same-job"
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_rejects_ambiguous_pr_and_check_identities(self) -> None:
+        for linked in ((0,), (0, 1)):
+            with self.subTest(linked=linked):
+                obs, runs, replies = self._approved_merged_inputs(linked=linked)
+                runs[0]["pull_requests"].append({"number": self.PR + 1, "id": 555})
+                if len(linked) == 2:
+                    runs[1]["pull_requests"][0]["id"] = 555
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+        for name in ("Commit trailers", "candidate"):
+            with self.subTest(check=name):
+                obs, runs, replies = self._approved_merged_inputs()
+                row = next(c for c in obs["statusCheckRollup"] if c["name"] == name)
+                row["state"] = "FAILURE"  # StatusContext field on an otherwise successful CheckRun.
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_job_identity_cannot_also_belong_to_an_unused_sibling_job(self) -> None:
+        # Both PR links survive. A gate is not needed as evidence, but its
+        # job identity cannot simultaneously belong to a required check.
+        for field, required in itertools.product(("id", "node_id"), ("Commit trailers", "ci-integ")):
+            with self.subTest(field=field, required=required):
+                obs, runs, replies = self._approved_merged_inputs(linked=(0, 1))
+                jobs = self._merged_jobs_by_name(replies)
+                unused = jobs["candidate" if required == "Commit trailers" else "Change scope"]
+                if field == "id":
+                    unused["id"] = jobs[required]["id"]
+                    unused["html_url"] = unused["html_url"].rsplit("/", 1)[0] + f"/{unused['id']}"
+                else:
+                    unused["node_id"] = jobs[required]["node_id"] = "same-job"
                 self._assert_merged_receipt(obs, runs, replies, accepted=False)
 
     def test_merged_pr_mixed_links_require_each_job_from_the_correct_attempt(self) -> None:
