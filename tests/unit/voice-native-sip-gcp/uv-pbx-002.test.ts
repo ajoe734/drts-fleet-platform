@@ -19720,6 +19720,100 @@ describe("paired carrier media start phase", () => {
     },
   );
 
+  it.each([true, false])(
+    "neither opens a socket nor bridges em-1 that left Stasis while PBX was asked for it (paired=%s)",
+    async (paired) => {
+      const pbx = pbxHolds();
+      const answer = deferredWithReject<void>();
+      let asked = 0;
+      const f = createReusedEmHttpFixture({
+        paired,
+        ...pbx.options,
+        handleGetChannel: async (channelId) => {
+          const held = pbx.options.handleGetChannel(channelId);
+          if (channelId === "em-1" && ++asked === 1) await answer.promise;
+          return held;
+        },
+      });
+      try {
+        const inbound = f.makeInbound("chan-1");
+        pbx.held.set("chan-1", inbound.channel);
+        await f.fireAri(inbound);
+        await f.waitForCreateCount(1);
+        const em1 = emLeg(1, f.getCall1EmTime());
+        pbx.held.set("em-1", em1);
+        await f.fireAri(
+          f.makeEmStart("em-1", "conn-em-1", "session-1", em1.creationtime!),
+        );
+        respondEm(f, 1, "em-1", em1.creationtime);
+        await f.waitForCondition(() => asked === 1);
+        // The channel itself still exists, so PBX goes on naming it.
+        await endLeg(f, em1);
+        answer.resolve();
+        await settled(f);
+        expect(f.rejectedEvents).toContainEqual(
+          expect.objectContaining({ reason: "media_setup_failed" }),
+        );
+        expect(f.mediaSockets).toHaveLength(0);
+        expect(f.addEmCounts.size).toBe(0);
+        expect(deletesOf(f, "em-1")).toBe(1);
+        expect(deletesOf(f, "chan-1")).toBe(1);
+        expect(pbx.held.size).toBe(0);
+        expect(f.bridgeMembers.size).toBe(0);
+      } finally {
+        answer.resolve();
+        f.cleanup();
+      }
+    },
+  );
+
+  it("connects a call that re-enters its session while the request to destroy the earlier bridge is on its way", async () => {
+    const f = createReusedEmHttpFixture({ paired: false });
+    const destroyBridge = f.ari.destroyBridge.bind(f.ari);
+    const sent = deferredWithReject<void>();
+    const destroyed: string[] = [];
+    f.ari.destroyBridge = async (bridgeId) => {
+      destroyed.push(bridgeId);
+      if (destroyed.length === 1) await sent.promise;
+      return destroyBridge(bridgeId);
+    };
+    try {
+      const inbound1 = f.makeInbound("chan-1");
+      await f.fireAri(inbound1);
+      await f.waitForCreateCount(1);
+      await attachCall(f, 1, f.getCall1EmTime());
+      await endLeg(f, inbound1.channel);
+      await f.waitForCondition(() => destroyed.length === 1);
+      const inbound2 = f.makeInbound("chan-1");
+      inbound2.channel.name = "PJSIP/carrier-trunk-00000002";
+      await f.fireAri(inbound2);
+      sent.resolve();
+
+      await f.waitForCreateCount(2);
+      const em2Time = f.nextIso(1);
+      f.createGates[1]!.resolve({
+        ...mediaLeg(2, "em-2", em2Time),
+        channelvars: { [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: "conn-em-2" },
+      });
+      await f.waitForMediaSocket(2);
+      await f.fireAri(f.makeEmStart("em-2", "conn-em-2", "session-1", em2Time));
+      f.sendMediaStart(1, "conn-em-2");
+      await f.waitForCondition(() => f.mediaAttachedEvents.length === 2);
+      expect([...f.bridgeMembers]).toEqual([
+        ["bridge-session-1", new Set(["chan-1", "em-2"])],
+      ]);
+      expect(f.rejectedEvents).toEqual([]);
+      await endLeg(f, inbound2.channel);
+      await settled(f);
+      expect(destroyed).toEqual(["bridge-session-1", "bridge-session-1"]);
+      expect(f.bridgeMembers.size).toBe(0);
+      expect(f.pbxMedia.size).toBe(0);
+    } finally {
+      sent.resolve();
+      f.cleanup();
+    }
+  });
+
   it("keeps Call 2's media leg in the bridge that both calls of one session use when it got the id of Call 1's caller", async () => {
     const pbx = pbxHolds();
     const f = createReusedEmHttpFixture({

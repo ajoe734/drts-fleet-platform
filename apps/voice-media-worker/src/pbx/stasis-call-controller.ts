@@ -504,6 +504,7 @@ export class StasisCallController extends EventEmitter {
     overtaken: boolean;
   }>();
   private readonly openExternalMedia = new Map<string, OpenExternalMedia>();
+  private readonly bridgeDestructions = new Map<string, Promise<void>>();
   private readonly pendingCarrierRejections = new Map<
     string,
     Set<PendingCarrierRejection>
@@ -1157,9 +1158,12 @@ export class StasisCallController extends EventEmitter {
       }
       if (!call.pairedRecordingBridge) {
         // A call that re-enters the same session uses this id again. An
-        // earlier call must not destroy the bridge while this one waits.
+        // earlier call must not destroy the bridge while this one waits, and
+        // its request to do so must not arrive after this one's.
         call.pendingBridgeId = bridgeId;
         try {
+          const destruction = this.bridgeDestructions.get(bridgeId);
+          if (destruction) await destruction;
           await this.ariClient.createBridge(bridgeId);
         } catch (error) {
           if (!this.isBridgeOwnedByLiveCall(bridgeId, call)) {
@@ -3540,7 +3544,6 @@ export class StasisCallController extends EventEmitter {
           open.requests.some((request) => request.call !== call),
       );
     for (let attempt = 1; ; attempt++) {
-      if (media.channel?.creationtime !== undefined && isGone()) return false;
       let present: boolean | undefined;
       if (this.ariClient.getChannel && media.channel) {
         present = await this.isChannelPresent(media.channelId, [
@@ -4574,10 +4577,17 @@ export class StasisCallController extends EventEmitter {
   }
 
   private async safeDestroyBridge(bridgeId: string): Promise<void> {
-    try {
-      await this.ariClient.destroyBridge(bridgeId);
-    } catch {
-      // Already destroyed/gone -- cleanup must still proceed.
+    const destruction = (async () => {
+      try {
+        await this.ariClient.destroyBridge(bridgeId);
+      } catch {
+        // Already destroyed/gone -- cleanup must still proceed.
+      }
+    })();
+    this.bridgeDestructions.set(bridgeId, destruction);
+    await destruction;
+    if (this.bridgeDestructions.get(bridgeId) === destruction) {
+      this.bridgeDestructions.delete(bridgeId);
     }
   }
 
