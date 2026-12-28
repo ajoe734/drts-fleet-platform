@@ -1285,7 +1285,8 @@ export class StasisCallController extends EventEmitter {
         format: this.options.negotiatedFormat,
       });
 
-      await this.hangupPendingExternalMedia(call, 
+      await this.hangupPendingExternalMedia(
+        call,
         () =>
           !this.stopped &&
           this.calls.get(channelId) === call &&

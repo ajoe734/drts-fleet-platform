@@ -16484,6 +16484,7 @@ describe("paired carrier media start phase", () => {
   it("caps permanent 503 retries, aborts retry on reused ID, handles lost-response 404, and preserves 204/404 controls (Finding #3 controls)", async () => {
     // 1. Permanent 503: bounded max 3 attempts, exhausted=true, hasPendingDrainWork=false
     {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       const channels = new Map<string, AriChannel>();
       const f = createReusedEmHttpFixture({
         paired: true,
@@ -16535,7 +16536,10 @@ describe("paired carrier media start phase", () => {
           false,
           true,
         ]);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn.mock.calls[0]![0]).toContain("em-1 could not be hung up");
       } finally {
+        warn.mockRestore();
         f.cleanup();
       }
     }

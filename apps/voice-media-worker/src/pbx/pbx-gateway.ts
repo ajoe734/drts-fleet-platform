@@ -331,6 +331,16 @@ export class PbxGateway extends EventEmitter {
       });
     }
 
+    this.controller.on(
+      "call.external_media_cleanup_failed",
+      (failure: { channelId: string; exhausted: boolean; error: string }) => {
+        if (!failure.exhausted) return;
+        console.warn(
+          `[voice-media-worker] ExternalMedia channel ${failure.channelId} could not be hung up: ${failure.error}`,
+        );
+      },
+    );
+
     this.eventStream = new AriEventStreamClient(
       {
         wsBaseUrl: config.ariWsBaseUrl,
