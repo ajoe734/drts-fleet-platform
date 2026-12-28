@@ -129,6 +129,90 @@ let inFlightApply: InFlightApply | null = null;
 let lastSettledApply: SettledApply | null = null;
 let protectedCacheClearUnregister: (() => void) | null = null;
 let sessionEpochUnsubscribe: (() => void) | null = null;
+let lastObservedDriverId: string | null = null;
+let lastObservedSampleTimestampMs: number | null = null;
+let priorDriverIdBeforeLogout: string | null = null;
+let priorDriverEndedAtMs: number | null = null;
+let priorDriverLastSampleTimestampMs: number | null = null;
+let driverSwitchMinSampleTimestampMs: number | null = null;
+let driverSwitchPriorSampleMaxTimestampMs: number | null = null;
+
+function noteSessionDriverTransition(rawNextDriverId: string | null) {
+  const nextDriverId = rawNextDriverId?.trim() || null;
+  if (nextDriverId === null) {
+    if (lastObservedDriverId !== null) {
+      priorDriverIdBeforeLogout = lastObservedDriverId;
+      priorDriverEndedAtMs = Date.now();
+      priorDriverLastSampleTimestampMs = lastObservedSampleTimestampMs;
+      lastObservedDriverId = null;
+      lastObservedSampleTimestampMs = null;
+    }
+    return;
+  }
+
+  if (lastObservedDriverId !== null && lastObservedDriverId !== nextDriverId) {
+    driverSwitchMinSampleTimestampMs = Date.now();
+    driverSwitchPriorSampleMaxTimestampMs = lastObservedSampleTimestampMs;
+    priorDriverIdBeforeLogout = null;
+    priorDriverEndedAtMs = null;
+    priorDriverLastSampleTimestampMs = null;
+    lastObservedDriverId = nextDriverId;
+    lastObservedSampleTimestampMs = null;
+    return;
+  }
+
+  if (lastObservedDriverId === null && priorDriverIdBeforeLogout !== null) {
+    if (priorDriverIdBeforeLogout !== nextDriverId) {
+      driverSwitchMinSampleTimestampMs = Math.max(
+        priorDriverEndedAtMs ?? 0,
+        Date.now(),
+      );
+      driverSwitchPriorSampleMaxTimestampMs = priorDriverLastSampleTimestampMs;
+    }
+    priorDriverIdBeforeLogout = null;
+    priorDriverEndedAtMs = null;
+    priorDriverLastSampleTimestampMs = null;
+    lastObservedDriverId = nextDriverId;
+    lastObservedSampleTimestampMs = null;
+    return;
+  }
+
+  if (lastObservedDriverId === null) {
+    lastObservedDriverId = nextDriverId;
+  }
+}
+
+function isLocationObjectAllowedForCurrentDriver(
+  location: Location.LocationObject,
+): boolean {
+  if (
+    driverSwitchMinSampleTimestampMs === null &&
+    driverSwitchPriorSampleMaxTimestampMs === null
+  ) {
+    return true;
+  }
+
+  const ts = location.timestamp;
+  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) {
+    return false;
+  }
+
+  if (
+    driverSwitchMinSampleTimestampMs !== null &&
+    ts < driverSwitchMinSampleTimestampMs
+  ) {
+    return false;
+  }
+
+  if (
+    driverSwitchPriorSampleMaxTimestampMs !== null &&
+    ts <= driverSwitchPriorSampleMaxTimestampMs
+  ) {
+    return false;
+  }
+
+  return true;
+}
 
 function safeIsDriverIdentityProvisioned(): boolean {
   try {
@@ -209,6 +293,7 @@ function resolveSessionEpochSubscriber():
 }
 
 function resetLocationStateForSessionChange() {
+  noteSessionDriverTransition(readCurrentSessionIdentity().driverId);
   sessionLocationGeneration += 1;
   latestUpdate = null;
   latestUpdateOwnerDriverId = null;
@@ -219,6 +304,12 @@ function resetLocationStateForSessionChange() {
 }
 
 function ensureProtectedCacheClearRegistration() {
+  if (lastObservedDriverId === null) {
+    const initialDriverId = safeGetDriverId();
+    if (initialDriverId) {
+      lastObservedDriverId = initialDriverId;
+    }
+  }
   if (!sessionEpochUnsubscribe) {
     const subscribe = resolveSessionEpochSubscriber();
     if (subscribe) {
@@ -439,6 +530,15 @@ function emitLocationUpdate(
 ) {
   latestUpdate = update;
   latestUpdateOwnerDriverId = ownerDriverId;
+  if (ownerDriverId !== null && ownerDriverId === lastObservedDriverId) {
+    const recordedAtMs = Date.parse(update.recordedAt);
+    if (!Number.isNaN(recordedAtMs)) {
+      lastObservedSampleTimestampMs =
+        lastObservedSampleTimestampMs === null
+          ? recordedAtMs
+          : Math.max(lastObservedSampleTimestampMs, recordedAtMs);
+    }
+  }
 
   for (const listener of listeners) {
     listener(update);
@@ -642,9 +742,19 @@ if (!TaskManager.isTaskDefined(DRIVER_LOCATION_TASK_NAME)) {
         return;
       }
 
-      const update = toHeartbeatLocationUpdate(
-        taskLocations[taskLocations.length - 1],
-      );
+      let selectedLocation: Location.LocationObject | null = null;
+      for (let index = taskLocations.length - 1; index >= 0; index -= 1) {
+        const candidate = taskLocations[index];
+        if (candidate && isLocationObjectAllowedForCurrentDriver(candidate)) {
+          selectedLocation = candidate;
+          break;
+        }
+      }
+      if (!selectedLocation) {
+        return;
+      }
+
+      const update = toHeartbeatLocationUpdate(selectedLocation);
       emitLocationUpdate(update, activeDriverId);
       queueHeartbeat(update, "background");
     },
@@ -834,7 +944,10 @@ async function seedLatestLocation(
     return;
   }
 
-  if (knownLocation) {
+  if (
+    knownLocation &&
+    isLocationObjectAllowedForCurrentDriver(knownLocation)
+  ) {
     emitLocationUpdate(
       toHeartbeatLocationUpdate(knownLocation),
       options?.ownerDriverId,
@@ -851,7 +964,10 @@ async function seedLatestLocation(
     return;
   }
 
-  if (currentLocation) {
+  if (
+    currentLocation &&
+    isLocationObjectAllowedForCurrentDriver(currentLocation)
+  ) {
     emitLocationUpdate(
       toHeartbeatLocationUpdate(currentLocation),
       options?.ownerDriverId,
@@ -1109,6 +1225,7 @@ async function runApplyHeartbeatTracking(
     activeTaskId = target.taskId;
     activeVehicleId = target.vehicleId;
     activeTaskStatus = target.taskStatus;
+    noteSessionDriverTransition(resolvedDriverId);
     activeDriverId = resolvedDriverId;
     activeTrackingSession = applySession;
     activeTrackingSessionGeneration = applySessionGeneration;
@@ -1123,7 +1240,7 @@ async function runApplyHeartbeatTracking(
         mayShowUserSettingsDialog: target.mayRequestPermissions,
       },
       (position) => {
-        if (isStaleApply()) {
+        if (isStaleApply() || !isLocationObjectAllowedForCurrentDriver(position)) {
           return;
         }
         const update = toHeartbeatLocationUpdate(position);

@@ -1639,4 +1639,124 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
       expect.objectContaining({ mayShowUserSettingsDialog: true }),
     );
   });
+
+  it("P1-1a: enforces cross-driver sample boundary across task, watch, and seed while preserving same-driver fixes", async () => {
+    vi.useFakeTimers();
+    const startTime = Date.parse("2026-12-28T01:44:21.255Z");
+    vi.setSystemTime(startTime);
+
+    vi.resetModules();
+    let provisioned = true;
+    let driverId = "drv-a";
+    let sessionEpoch = 1;
+    const epochListeners = new Set<() => void>();
+    vi.doMock("@/lib/api-client", () => ({
+      formatDriverError: (error: unknown, fallback: string) =>
+        error instanceof Error ? error.message : fallback,
+      sanitizeLogMessage: (value: string | undefined) => value ?? null,
+      isDriverIdentityProvisioned: () => provisioned,
+      getDriverId: () => driverId,
+      getDriverSessionEpoch: () => sessionEpoch,
+      subscribeDriverSessionEpoch: (listener: () => void) => {
+        epochListeners.add(listener);
+        return () => epochListeners.delete(listener);
+      },
+      registerProtectedCacheClearHandler: () => () => undefined,
+    }));
+
+    try {
+      const heartbeat = await import("../../lib/driver-location-heartbeat");
+
+      // Driver A starts and emits an initial cold-start last-known position (same-driver allowed).
+      getLastKnownPositionAsync.mockResolvedValueOnce(
+        createLocation(startTime - 5_000, 25.033, 121.559),
+      );
+      await heartbeat.syncDriverLocationHeartbeat({
+        taskId: "task-a",
+        driverId: "drv-a",
+        vehicleId: "VEH-a",
+        status: "on_trip",
+      });
+      expect(heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+        longitude: 121.559,
+      });
+
+      // Same driver A receives a delayed 30s background fix -> accepted.
+      vi.setSystemTime(startTime + 30_000);
+      await taskHandler?.({
+        data: {
+          locations: [createLocation(startTime, 25.033, 121.56)],
+        },
+      });
+      await flushHeartbeatQueue();
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(2);
+
+      // Logout A at +31s, login B at +40s.
+      vi.setSystemTime(startTime + 31_000);
+      provisioned = false;
+      sessionEpoch = 2;
+      for (const listener of [...epochListeners]) listener();
+
+      vi.setSystemTime(startTime + 40_000);
+      provisioned = true;
+      driverId = "drv-b";
+      sessionEpoch = 3;
+      for (const listener of [...epochListeners]) listener();
+
+      // B's seed receives A's cached last-known fix -> rejected and falls through to getCurrentPositionAsync.
+      getLastKnownPositionAsync.mockResolvedValueOnce(
+        createLocation(startTime, 25.033, 121.56),
+      );
+      getCurrentPositionAsync.mockResolvedValueOnce(
+        createLocation(startTime + 40_000, 25.033, 121.563),
+      );
+      await heartbeat.syncDriverLocationHeartbeat(
+        {
+          taskId: "task-b",
+          driverId: "drv-b",
+          vehicleId: "VEH-b",
+          status: "on_trip",
+        },
+        { requestPermissions: false },
+      );
+      await flushHeartbeatQueue();
+      expect(heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+        longitude: 121.563,
+        recordedAt: new Date(startTime + 40_000).toISOString(),
+      });
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(3);
+
+      // B's watch & task callbacks receive pre-switch A locations -> rejected.
+      watchCallback?.(createLocation(startTime + 10_000, 25.033, 121.561));
+      await taskHandler?.({
+        data: {
+          locations: [createLocation(startTime + 20_000, 25.033, 121.562)],
+        },
+      });
+      await flushHeartbeatQueue();
+      expect(heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+        longitude: 121.563,
+      });
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(3);
+
+      // Post-switch batch containing [old A, fresh B] picks only fresh B.
+      await taskHandler?.({
+        data: {
+          locations: [
+            createLocation(startTime + 10_000, 25.033, 121.561),
+            createLocation(startTime + 60_000, 25.033, 121.565),
+          ],
+        },
+      });
+      await flushHeartbeatQueue();
+      expect(heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+        longitude: 121.565,
+      });
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+      vi.doUnmock("@/lib/api-client");
+      vi.resetModules();
+    }
+  });
 });
