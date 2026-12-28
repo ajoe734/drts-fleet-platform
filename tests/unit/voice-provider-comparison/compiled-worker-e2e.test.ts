@@ -139,7 +139,7 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
       child.on("message", (msg: Record<string, unknown>) => {
         if (msg.kind === "provider_connection_close") {
           if (premature) {
-            const gate = (child.stdio[4] as NodeJS.ReadableStream & { _handle: { fd: number; setBlocking(v: boolean): void } })._handle;
+            const gate = (child.stdio[4] as unknown as { _handle: { fd: number; setBlocking(v: boolean): void } })._handle;
             gate.setBlocking(true);
             const buf = Buffer.alloc(1);
             expect(readSync(gate.fd, buf, 0, 1, null)).toBe(1);
@@ -292,11 +292,15 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
         turn_reply_ms: 200, hangup_settle_ms: 100 },
       localFakeEndpoints: { openai_realtime: fakeProvider.wsUrl, ttsUrl: fakeTts.url },
     });
-    const originalSpawn = ChildProcess.prototype.spawn;
-    ChildProcess.prototype.spawn = function (this: ChildProcess, ...args: Parameters<typeof originalSpawn>) {
-      const result = originalSpawn.apply(this, args);
-      const originalSend = this.send;
-      this.send = function (this: ChildProcess, msg: unknown, cb?: (err: Error) => void) {
+    // Node's ChildProcess prototype has a runtime spawn hook not declared in @types/node.
+    const childPrototype = ChildProcess.prototype as unknown as ChildProcess & {
+      spawn: (options: unknown) => ChildProcess;
+    };
+    const originalSpawn = childPrototype.spawn;
+    childPrototype.spawn = function (this: ChildProcess, options: unknown) {
+      const result = originalSpawn.call(this, options);
+      const originalSend = this.send as (msg: unknown, cb?: (err: Error | null) => void) => boolean;
+      this.send = function (this: ChildProcess, msg: unknown, cb?: (err: Error | null) => void) {
         const rec = msg as Record<string, unknown>;
         if ((rec.kind === "set_provider_egress_blocked" && rec.blocked === false) ||
             (rec.kind === "force_close_provider_connections" && rec.reason === "runtime_shutdown")) {
@@ -304,9 +308,9 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
           return false;
         }
         return originalSend.call(this, msg, cb);
-      } as typeof originalSend;
+      } as typeof this.send;
       return result;
-    } as typeof originalSpawn;
+    };
     try {
       await driver.prepareRuntime({ provider: "openai_realtime", modelId: "gpt-realtime-2.1" });
       await expect(driver.runS7KillSwitch({ provider: "openai_realtime", modelId: "gpt-realtime-2.1" }))
@@ -314,7 +318,7 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
       expect(flags).toEqual([true, false]);
       expect(fakeProvider.getStats().connectionsOpened).toBe(0);
     } finally {
-      ChildProcess.prototype.spawn = originalSpawn;
+      childPrototype.spawn = originalSpawn;
       await driver.close();
       await fakeProvider.close();
       await fakeTts.close();
