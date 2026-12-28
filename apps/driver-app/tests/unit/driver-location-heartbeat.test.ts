@@ -850,6 +850,44 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
     return { promise, resolve };
   }
 
+  it.each(["driver-1", "driver-2"])(
+    "keeps the next login's position out of a retry awaiting permissions (%s)",
+    async (nextDriverId) => {
+      const driver = await import("@/lib/api-client");
+      const heartbeat = await import("../../lib/driver-location-heartbeat");
+      const checking = deferred<void>();
+      const permission = deferred<{ granted: boolean }>();
+      getForegroundPermissionsAsync.mockImplementationOnce(() => {
+        checking.resolve();
+        return permission.promise;
+      });
+      const retry = heartbeat.syncDriverLocationHeartbeat({
+        driverId: "driver-1",
+        taskId: "task-1",
+      });
+      await checking.promise;
+      await driver.clearDriverProvisioning();
+      await restoreSession(nextDriverId);
+      const fresh = createLocation(Date.now());
+      getLastKnownPositionAsync.mockResolvedValueOnce(fresh);
+      const current = await heartbeat.syncDriverLocationHeartbeat({
+        driverId: nextDriverId,
+        taskId: nextDriverId === "driver-1" ? "task-1" : "task-2",
+      });
+      expect(current.status).toBe("active");
+      expect(current.latestUpdate?.longitude).toBe(fresh.coords.longitude);
+
+      permission.resolve({ granted: true });
+      expect(await retry).toEqual({
+        status: "idle",
+        message: null,
+        latestUpdate: null,
+      });
+      expect(heartbeat.getLatestDriverLocationUpdate()).toEqual(current.latestUpdate);
+      expect(startLocationUpdatesAsync).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("coalesces concurrent calls for the exact same task while waiting on GPS fix", async () => {
     const gpsGate = deferred<MockLocationObject | null>();
     getCurrentPositionAsync.mockImplementationOnce(() => gpsGate.promise);
