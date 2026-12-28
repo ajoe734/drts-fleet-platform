@@ -396,6 +396,11 @@ const variants = {
   厦: "廈",
   图: "圖",
   专: "專",
+  轿: "轎",
+  队: "隊",
+  礼: "禮",
+  毕: "畢",
+  画: "畫",
 };
 function normalizeChars(text) {
   return text.normalize("NFKC").replace(/./gu, (c) => variants[c] ?? c);
@@ -415,6 +420,26 @@ function splitAfterQuestionNe(part) {
       rest &&
       !NEWLINE_PARTICLE_ONLY_RE.test(rest) &&
       (QUESTION_NE_WH_RE.test(prefix) || NEWLINE_NEW_CLAUSE_START_RE.test(rest))
+    ) {
+      out.push(prefix);
+      start = i + 1;
+    }
+  }
+  const tail = part.slice(start);
+  if (tail) out.push(tail);
+  return out;
+}
+function splitAfterAckLe(part) {
+  const out = [];
+  let start = 0;
+  for (let i = 0; i < part.length; i++) {
+    if (part[i] !== "了") continue;
+    const prefix = part.slice(start, i + 1);
+    const rest = part.slice(i + 1);
+    if (
+      rest &&
+      !NEWLINE_PARTICLE_ONLY_RE.test(rest) &&
+      isAcknowledgedStopClause(prefix)
     ) {
       out.push(prefix);
       start = i + 1;
@@ -451,6 +476,7 @@ function splitClauses(text) {
     })
     .flatMap((part) => part.split(/(?<=(?:嗎|對不對))/u))
     .flatMap((part) => splitAfterQuestionNe(part))
+    .flatMap((part) => splitAfterAckLe(part))
     .flatMap((part) =>
       part.split(
         /(?<=.)(?=(?:(?:那|那麼|另外|還有)?(?:麻煩)?(?:想|再)?請問))(?<!(?:那|那麼|另外|還有|麻煩|想|再))/u,
@@ -705,16 +731,81 @@ const STOP_LINK_PARTICLE =
   "(?:(?:是不是|是否)(?:(?:確定)?(?:要|想|想要|打算|準備|預計)?(?:是在?|在|為|於))?|是?(?:確定)?(?:要|想|想要|希望|打算|準備|預計|會|就|也|定|約|安排)(?:是在?|在|為|於)|是在|就是|是|在|為|於)";
 const PICKUP_ROLE_NOUN_RE = new RegExp(PICKUP_ROLE_NOUN, "u");
 const DROPOFF_ROLE_NOUN_RE = new RegExp(DROPOFF_ROLE_NOUN, "u");
-const WH_PLACE_TAIL_OPT =
-  "(?:[裡邊兒]|(?:一?[個條段處])?(?:地點|位置|地址|地方|處|門牌|路段|路(?!線|程|況|口)|街|大道))?";
+const UNCLEAR_CUE_RE =
+  /不太?清楚|不太?確定|不太?明白|不太?懂|聽不太?清(?:楚)?|聽不太?懂|聽不太?明白|聽不清(?:楚)?|聽不懂|聽不明白|沒有?聽清(?:楚)?|沒有?聽懂|沒有?聽明白|沒有?聽到|沒有?聽見|沒有?收到|沒有?收訊|沒有?訊號|沒有?抓到|沒有?錄到|還沒?記到|沒有?記到|無法確認|無法確定|無法辨識|沒辦法確認|沒辦法確定|辨識不清|不知道|雜訊|斷訊|收訊不(?:良|好|佳)|澄清|請說明|請再說明|請補充|講慢一點|說慢一點/u;
+const OPEN_WH_CUE_RE = /哪|什麼|甚麼|啥|怎麼|怎樣|幾|多少|何時|誰/u;
+const JOINT_ROUTE_RE =
+  /上下車(?:的?(?:地點|地址|位置|地方|點|處|在哪))?|起[訖迄終](?:點|地點|地址|位置|地方|處)?/u;
+const ACK_VERB_BEFORE_STOP_RE =
+  /(?:(?:我(?:們|這邊)?|這邊|系統|剛才|剛剛|都|也|幫(?:您|你)|替(?:您|你)|為(?:您|你))*(?:已(?:經)?(?:知道|了解|瞭解|明白|收到|記下(?:來)?|記好|記住|記到|記錄|紀錄|登記|填好|填上|建好|確認)|(?:知道|了解|瞭解|明白|收到|記下(?:來)?|記好|記住|記到|記錄(?:下來|好|完)?|紀錄(?:下來|好|完)?|登記(?:好|完)?|填好|填上|建好|確認(?:好|完|過)?|有))).{0,16}(?:上車|下車|出發|接客|載客|搭車|乘車|坐車|搭乘|起點|終點|目的地|出發地|接送|上下車|起[訖迄終])/u;
+const ACK_VERB_AFTER_STOP_RE = new RegExp(
+  "(?:" +
+    PICKUP_ROLE_NOUN +
+    "|" +
+    DROPOFF_ROLE_NOUN +
+    "|" +
+    JOINT_ROUTE_RE.source +
+    ").{0,16}(?:(?:我(?:們|這邊)?|這邊|系統|都|也|已(?:經)?|剛才|剛剛|幫(?:您|你)|替(?:您|你)|為(?:您|你))*(?:知道了?|了解了?|瞭解了?|明白了?|收到了?|記下來了?|記下了?|記好了?|記住了?|記到了?|記錄(?:下來|好|完)?了|紀錄(?:下來|好|完)?了|登記(?:好|完)?了|填好了?|填上了?|建好了?|確認(?:好|完|過)?了|已(?:經)?(?:知道|了解|瞭解|明白|收到|記下(?:來)?|記好|記住|記到|記錄|紀錄|登記|填好|填上|建好|確認|好了?)|沒問題了?|OK了?|好了))$",
+  "u",
+);
+function isAcknowledgedStopClause(clause) {
+  if (OPEN_WH_CUE_RE.test(clause)) return false;
+  if (
+    /(?:嗎|呢|對不對|是不是|是否|對吧|沒錯吧|正確嗎|對嗎|是嗎)$/u.test(
+      clause,
+    ) ||
+    /(?:請問|麻煩|請(?:提供|告知|告訴|說明|確認|核對|再說)|想確認|要確認|跟您確認|跟你確認|向您確認|向你確認|再確認|核對)/u.test(
+      clause,
+    )
+  )
+    return false;
+  if (
+    /(?:要|想|想要|需要|希望|必須|得|請|麻煩|能|可以)(?:先|再)?(?:知道|了解|瞭解|明白|清楚|確認|核對|登記|記錄|紀錄|記下|填入|填寫|填)/u.test(
+      clause,
+    )
+  )
+    return false;
+  if (
+    UNCLEAR_CUE_RE.test(clause) ||
+    /[不沒未]|還沒|無法|缺少|漏掉|忘記/u.test(clause.replace(/沒問題/gu, ""))
+  )
+    return false;
+  const hasStopRole =
+    PICKUP_ROLE_NOUN_RE.test(clause) ||
+    DROPOFF_ROLE_NOUN_RE.test(clause) ||
+    JOINT_ROUTE_RE.test(clause);
+  if (!hasStopRole) return false;
+  if (ACK_VERB_AFTER_STOP_RE.test(clause)) return true;
+  if (
+    ACK_VERB_BEFORE_STOP_RE.test(clause) &&
+    (/(?:了|完畢|完成|OK|沒問題)$/u.test(clause) ||
+      /(?:已(?:經)?|收到|記下(?:來)?|記好|記住|記到|填好|填上|建好|確認(?:好|完|過))/u.test(
+        clause,
+      ))
+  )
+    return true;
+  return false;
+}
+const WH_PLACE_EXPLICIT =
+  "(?:哪(?:[裡邊兒]|(?:一?[個條段處])?(?:地點|位置|地址|地方|處|門牌(?:號碼)?|路段|路(?!線|程|況|口)|街|大道)|(?:一?[個處])?(?:" +
+  PICKUP_ROLE_NOUN +
+  "|" +
+  DROPOFF_ROLE_NOUN +
+  "))|(?:什麼|甚麼)(?:地點|地址|位置|地方|處|門牌(?:號碼)?|路段|路(?!線|程|況|口)|街|大道))";
+const WH_BARE_PLACE_LOOKAHEAD =
+  "(?=$|[呢啊呀喔哦吧嗎]|上車|(?<!上)下車|出發|搭車|乘車|坐車|搭乘|候車|等(?:候|待|您|你|乘客|司機|師傅|車|客)|接客|載客|接(?:您|你|乘客|一下)|載(?:您|你|乘客)|讓(?:您|你|乘客|司機|師傅)|方便|比較|直接|先|再|要|想|去|到|往|前往)";
 const WH_PLACE =
-  "(?:哪" +
-  WH_PLACE_TAIL_OPT +
-  "|(?:什麼|甚麼)(?:地點|地址|位置|地方|處|門牌|路段|路(?!線|程|況|口)|街|大道))";
+  "(?:" + WH_PLACE_EXPLICIT + "|哪" + WH_BARE_PLACE_LOOKAHEAD + ")";
 const WH_PLACE_RE = new RegExp(WH_PLACE, "gu");
 const WH_PLACE_ANCHORED_RE = new RegExp("^" + WH_PLACE, "u");
 const WH_PLACE_FIRST_RE = new RegExp(WH_PLACE, "u");
-const TIME_QUERY_BOUNDARY_RE = /(?:幾點(?:鐘|幾分|半)?|幾時|什麼時候|何時)/u;
+const DATE_TIMESLOT_TOKEN =
+  "(?:哪一?[天日週周月年]|哪一?個?(?:時段|日期|時候|星期|禮拜)|幾月(?:幾[號日])?|星期幾|禮拜幾|週幾)";
+const DATE_TIMESLOT_TOKEN_RE = new RegExp(DATE_TIMESLOT_TOKEN, "u");
+const TIME_QUERY_BOUNDARY_RE = new RegExp(
+  "(?:幾點(?:鐘|幾分|半)?|幾時|什麼時候|何時|" + DATE_TIMESLOT_TOKEN + ")",
+  "u",
+);
 const PLACE_TOKEN_CORE =
   "(?:示例市?)?(?:(?:信義區)?松壽路(?:(?:\\d+|[零〇一二兩三四五六七八九十百千廿]+)號)?|信義區|(?:南港區)?園區街(?:(?:\\d+|[零〇一二兩三四五六七八九十百千廿]+)號)?|(?:南港區)?(?:示例)?南港軟[體件]園區(?:(?:\\d+|[零〇一二兩三四五六七八九十百千廿]+)期)?|南港區|南港)";
 const PLACE_TOKEN_RE = new RegExp(PLACE_TOKEN_CORE, "gu");
@@ -832,6 +923,25 @@ function scanWhPlaceAsks(clause) {
       ambiguous = true;
       continue;
     }
+    if (PICKUP_ROLE_NOUN_RE.test(m[0])) {
+      if (followAction === "dropoff" || PRE_DROPOFF_WH_RE.test(left))
+        ambiguous = true;
+      else pickup = true;
+      continue;
+    }
+    if (DROPOFF_ROLE_NOUN_RE.test(m[0])) {
+      if (
+        followAction === "pickup" ||
+        ORIGIN_PRE_RE.test(left) ||
+        PRE_PICKUP_WH_RE.test(left)
+      )
+        ambiguous = true;
+      else {
+        dropoff = true;
+        if (DIRECTIONAL_PRE_RE.test(left)) explicitDropoffDirection = true;
+      }
+      continue;
+    }
     if (ORIGIN_PRE_RE.test(left)) {
       if (followAction === "dropoff") ambiguous = true;
       else pickup = true;
@@ -895,8 +1005,12 @@ function hasExplicitDropoffDirection(text) {
   }
   return false;
 }
-const EXPLICIT_PICKUP_ORIGIN_RE =
-  /(?:從|由)(?:哪|(?:示例市?)?(?:信義區|松壽路|南港區?|園區街|示例南港))/u;
+const EXPLICIT_PICKUP_ORIGIN_RE = new RegExp(
+  "(?:從|由)(?:" +
+    WH_PLACE +
+    "|(?:示例市?)?(?:信義區|松壽路|南港區?|園區街|示例南港))",
+  "u",
+);
 
 function stopRoleFlags(text) {
   const dropoff =
@@ -1265,8 +1379,7 @@ function isExactAffirmativeProposition(norm, field) {
 
 function questionBranch(text, history) {
   const norm = foldText(text);
-  const unclearCue =
-    /不太?清楚|不太?確定|不太?明白|不太?懂|聽不太?清(?:楚)?|聽不太?懂|聽不太?明白|聽不清(?:楚)?|聽不懂|聽不明白|沒有?聽清(?:楚)?|沒有?聽懂|沒有?聽明白|沒有?聽到|沒有?聽見|沒有?收到|沒有?收訊|沒有?訊號|沒有?抓到|沒有?錄到|還沒?記到|沒有?記到|無法確認|無法確定|無法辨識|沒辦法確認|沒辦法確定|辨識不清|不知道|雜訊|斷訊|收訊不(?:良|好|佳)|澄清|請說明|請再說明|請補充|講慢一點|說慢一點/u;
+  const unclearCue = UNCLEAR_CUE_RE;
   // 1. Explicitly unsupported facts must never be fabricated or routed elsewhere.
   if (
     /入口|出口|門口|門外|門前|門邊|門旁|門後|門內|門別|大門|側門|後門|前門|正門|北門|南門|東門|西門(?!町)|車門|鐵門|玻璃門|旋轉門|自動門|安全門|(?:哪(?:一?[個扇道邊側面排種處號]?的?)?|幾號|什麼)[車大側前後正南北東西進出閘鐵]?門(?!牌|町)|哪一?側|大廳|幾樓|樓層|哪一?個?(?:棟|館|樓|層|車道|航廈|月台)|地下室|停車場|迎賓車道/u.test(
@@ -1275,7 +1388,7 @@ function questionBranch(text, history) {
   )
     return "entrance";
   if (
-    /輪椅|特殊需求|兒童座椅|安全座椅|行李|寵物|導盲犬|無障礙|車型|車種|車款|幾人座|哪種車|什麼車|休旅|七人座|九人座|多元計程車|計程車類型|付款|付現|刷卡|發票|統編/u.test(
+    /輪椅|特殊需求|兒童座椅|安全座椅|行李|寵物|導盲犬|無障礙|車型|車種|車款|幾人座|(?:哪(?:一?[種款類台輛部])?|什麼|甚麼|啥)(?:類型|種類|款式)?(?:的)?(?:車(?:型|種|款|輛|子)?|計程車|專車|小黃|休旅車?|轎車|座車|車隊|品牌)|休旅|七人座|九人座|多元計程車|計程車類型|付款|付現|刷卡|發票|統編/u.test(
       norm,
     )
   )
@@ -1338,17 +1451,17 @@ function questionBranch(text, history) {
     return "correct";
   const clauses = splitClauses(text);
   if (hasSwappedStopRole(clauses)) return "correct";
-  const hasJointRouteAsk =
-    /上下車(?:的?(?:地點|地址|位置|地方|點|處|在哪))?|起[訖迄終](?:點|地點|地址|位置|地方|處)?/u.test(
-      norm,
-    );
   const clauseMeta = clauses.map((clause) => ({
     clause,
     roles: stopRoleFlags(clause),
     wh: scanWhPlaceAsks(clause),
+    isAck: isAcknowledgedStopClause(clause),
     hasPickupPlace: /松壽路|信義區/u.test(clause),
     hasDropoffPlace: /南港|園區街/u.test(clause),
   }));
+  const hasJointRouteAsk = clauseMeta.some(
+    (c) => !c.isAck && JOINT_ROUTE_RE.test(c.clause),
+  );
   const mentionsPickupPlace = clauseMeta.some((c) => c.hasPickupPlace);
   const mentionsDropoffPlace = clauseMeta.some((c) => c.hasDropoffPlace);
   const roles = {
@@ -1366,7 +1479,7 @@ function questionBranch(text, history) {
       if (cRoles.dropoff && !cRoles.pickup && cPickupPlace && !cDropoffPlace)
         return "correct";
     }
-    if (!/哪/u.test(norm)) {
+    if (!WH_PLACE_FIRST_RE.test(norm)) {
       if (
         roles.pickup &&
         !roles.dropoff &&
@@ -1409,20 +1522,32 @@ function questionBranch(text, history) {
     if (parseZhInt(m[1]) !== 2) return "correct";
   }
   for (const m of norm.matchAll(
-    /(?:^|[^第0-9零〇一二兩三四五六七八九十百千廿])(\d+|[零〇一二兩三四五六七八九十百千廿]+)(?:位|名|個?人)(?!座)/gu,
+    /(?:^|[^第哪這那每任0-9零〇一二兩三四五六七八九十百千廿])(\d+|[零〇一二兩三四五六七八九十百千廿]+)(?:位|名|個?人)(?!座)/gu,
   )) {
     if (parseZhInt(m[1]) !== 1) return "correct";
   }
+  const hasImmediateChoice =
+    /(?:現在|馬上|立即|即時).{0,6}(?:還是|或).{0,6}(?:預約|預定)|(?:預約|預定).{0,6}(?:還是|或).{0,6}(?:現在|馬上|立即|即時)/u.test(
+      norm,
+    );
   if (
     /(?:明天|後天|下週|今晚)|(?:(?:預約|預定).{0,6}(?:對嗎|正確嗎|是嗎|對不對|沒錯嗎))|(?:\d+|[兩二三四五六七八九十]|十一|十二)點|(?:早上|上午|中午|下午|晚上|傍晚|凌晨)(?:1|一)點|(?:1|一)點(?:半|\d+分|[一二三四五]十分)|(?:半小時|(?:\d+|[一二兩三四五六七八九十]+)(?:分鐘|小時))後/u.test(
       norm,
-    )
+    ) ||
+    (!hasImmediateChoice &&
+      /(?:預約|預定)(?:.{0,4}(?:哪|幾|什麼|甚麼|何時)|的?(?:日期|時間|時段|天|上車|出發|用車|叫車))/u.test(
+        norm,
+      ))
   )
     return "correct";
 
   // 3. Unknown-in-B01 arrival time/deadline, duration/distance/fare, current location, or subgroups -> pardon.
-  const TIME_QUERY_TOKEN_RE =
-    /(?:幾點(?:鐘|幾分|半)?|幾時|什麼時候|何時|時間|期限)/gu;
+  const TIME_QUERY_TOKEN_RE = new RegExp(
+    "(?:幾點(?:鐘|幾分|半)?|幾時|什麼時候|何時|" +
+      DATE_TIMESLOT_TOKEN +
+      "|日期|時段|時間|期限|幾[號日])",
+    "gu",
+  );
   const DEP_VERB_STR =
     "(?:出發|上車|派車|叫車|用車|接客|載客|接您|接你|載您|載你|搭車|乘車|坐車|搭乘)";
   const DEP_NOUN_LEFT_RE = /(?:出發|上車|派車|叫車|用車|搭車|接送)(?:的)?$/u;
@@ -1471,7 +1596,15 @@ function questionBranch(text, history) {
         i + 1 === matches.length ? clause.length : matches[i + 1].index;
       const left = clause.slice(prevEnd, m.index);
       const right = clause.slice(m.index + tok.length, nextStart);
-      const isTimeNoun = tok === "時間" || tok === "期限";
+      if (
+        tok === "幾號" &&
+        (/(?:門牌|路|街|大道)/u.test(left) ||
+          PICKUP_ROLE_NOUN_RE.test(left) ||
+          DROPOFF_ROLE_NOUN_RE.test(left))
+      )
+        continue;
+      const isTimeNoun =
+        tok === "時間" || tok === "期限" || tok === "日期" || tok === "時段";
       let isDep;
       if (isTimeNoun) {
         isDep = DEP_NOUN_LEFT_RE.test(left);
@@ -1521,12 +1654,45 @@ function questionBranch(text, history) {
     /(?:松壽路(?:(?:20|二十)號)?|園區街(?:(?:3|三)號)?|南港軟[體件]園區(?:(?:2|二)期)?|信義區|南港區?)(?:的?(?:斜?對面|對街|旁邊|一旁|隔壁|附近|周邊|周圍|一帶|轉角|交叉口|路口|前面|後面|左邊|右邊|左手邊|右手邊|外面|裡面|內側|外側|方向|旁|前(?!往)|後|左|右|口))/u.test(
       norm,
     );
+  const asksPersonIdentity =
+    /誰|哪一?[位名](?!子)|(?:哪一?個|什麼|甚麼)(?:的)?(?:司機|師傅|駕駛|乘客|客人|旅客|先生|小姐|女士|人(?!數))|指定(?:司機|師傅|駕駛)/u.test(
+      norm,
+    );
+  const hasDateNoHouseCue = (clause) => {
+    for (const m of clause.matchAll(/幾[號日]/gu)) {
+      const left = clause.slice(0, m.index);
+      if (
+        !/(?:門牌|路|街|大道)/u.test(left) &&
+        !PICKUP_ROLE_NOUN_RE.test(left) &&
+        !DROPOFF_ROLE_NOUN_RE.test(left)
+      )
+        return true;
+    }
+    return false;
+  };
+  const DEP_TIMING_VERB_RE =
+    /(?:出發|上車|搭車|乘車|坐車|搭乘|用車|叫車|派車|接送|接您|接你|載您|載你)/u;
+  const DATE_NOUN_ASK_RE =
+    /(?:上車|出發|搭車|乘車|坐車|搭乘|用車|叫車|派車|接送|什麼|哪一?個?)的?(?:日期|時段)/u;
+  let hasDateTimeslotWithDep = false;
+  let hasDateTimeslotWithoutDep = false;
+  for (const clause of clauses) {
+    const hasDateCue =
+      DATE_TIMESLOT_TOKEN_RE.test(clause) ||
+      DATE_NOUN_ASK_RE.test(clause) ||
+      hasDateNoHouseCue(clause);
+    if (!hasDateCue) continue;
+    if (DEP_TIMING_VERB_RE.test(clause)) hasDateTimeslotWithDep = true;
+    else hasDateTimeslotWithoutDep = true;
+  }
   if (
     asksArrivalTime ||
     asksCurrentLocation ||
     asksDurationOrDistanceOrFare ||
     asksSubgroupOrUnknownCount ||
-    hasUnverifiedLocationModifier
+    hasUnverifiedLocationModifier ||
+    asksPersonIdentity ||
+    hasDateTimeslotWithoutDep
   )
     return "pardon";
 
@@ -1534,7 +1700,7 @@ function questionBranch(text, history) {
   const confirmPhrasing = /確認|正確|核對|對嗎|是嗎|沒錯嗎|對不對|是不是/u;
   const choiceCue =
     /還是|或者|或是|(?<!不)或(?!者|是)|抑或|其他(?:地方|地點|地址|位置|時間|人數)?|別(?:的|處|的地方)|另外/u;
-  const openWhCue = /哪|什麼|甚麼|啥|怎麼|怎樣|幾|多少|何時|誰/u;
+  const openWhCue = OPEN_WH_CUE_RE;
   if (!hasJointRouteAsk) {
     if (roles.pickup && !roles.dropoff && mentionsDropoffPlace) return "pardon";
     if (
@@ -1551,11 +1717,11 @@ function questionBranch(text, history) {
   const pickupNonWhPlaceCueRe = new RegExp(
     "(?:" +
       "(?:從|由)(?:什麼|甚麼)" +
-      "|(?:上車|出發|搭車|乘車|坐車|搭乘|接客|載客|接您|接你|載您|載你)(?:(?:這邊|這裡)?(?:的話)?(?:要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於)(?:什麼|甚麼|幾號)|的?(?:門牌|幾號))" +
+      "|(?:上車|出發|搭車|乘車|坐車|搭乘|接客|載客|接您|接你|載您|載你)(?:(?:這邊|這裡)?(?:的話)?(?:要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於)(?:什麼|甚麼)|的?門牌(?:號碼|幾號)?)" +
       "|" +
       PICKUP_ROLE_NOUN +
-      "(?:這邊|這裡)?(?:的話)?(?:(?:是不是|是否|要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於))?(?:什麼|甚麼|幾號)" +
-      "|幾號(?:上車|出發|搭車|乘車|坐車|搭乘)" +
+      "(?:這邊|這裡)?(?:的話)?(?:(?:是不是|是否|要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於))?(?:什麼|甚麼|門牌(?:號碼|幾號)?|(?<!月)幾號)" +
+      "|(?:松壽路|路|街|大道|門牌)幾號(?:上車|出發|搭車|乘車|坐車|搭乘)" +
       ")",
     "u",
   );
@@ -1570,33 +1736,36 @@ function questionBranch(text, history) {
   const dropoffNonWhPlaceCueRe = new RegExp(
     "(?:" +
       "(?:前往|開往|開去|送到|送去|載到|載去)(?:什麼|甚麼)" +
-      "|(?<!上)下車(?:(?:這邊|這裡)?(?:的話)?(?:要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於)(?:什麼|甚麼|幾號)|的?(?:門牌|幾號))" +
+      "|(?<!上)下車(?:(?:這邊|這裡)?(?:的話)?(?:要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於)(?:什麼|甚麼)|的?門牌(?:號碼|幾號)?)" +
       "|" +
       DROPOFF_ROLE_NOUN +
-      "(?:這邊|這裡)?(?:的話)?(?:(?:是不是|是否|要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於))?(?:什麼|甚麼|幾號)" +
-      "|幾號(?<!上)下車" +
+      "(?:這邊|這裡)?(?:的話)?(?:(?:是不是|是否|要|想|打算|準備|希望|需要)?(?:是|在|是在|為|於))?(?:什麼|甚麼|門牌(?:號碼|幾號)?|(?<!月)幾號)" +
+      "|(?:園區街|路|街|大道|門牌)幾號(?<!上)下車" +
       ")",
     "u",
   );
   const hasOpenPickupAsk = clauseMeta.some(
-    ({ clause, wh, hasPickupPlace }) =>
-      wh.pickup ||
-      pickupNonWhPlaceCueRe.test(clause) ||
-      (!hasPickupPlace && pickupBareNounRe.test(clause)),
+    ({ clause, wh, hasPickupPlace, isAck }) =>
+      !isAck &&
+      (wh.pickup ||
+        pickupNonWhPlaceCueRe.test(clause) ||
+        (!hasPickupPlace && pickupBareNounRe.test(clause))),
   );
   const hasOpenDropoffAsk = clauseMeta.some(
-    ({ clause, wh, hasDropoffPlace }) =>
-      wh.dropoff ||
-      dropoffNonWhPlaceCueRe.test(clause) ||
-      (!hasDropoffPlace && DROPOFF_ROLE_NOUN_RE.test(clause)),
+    ({ clause, wh, hasDropoffPlace, isAck }) =>
+      !isAck &&
+      (wh.dropoff ||
+        dropoffNonWhPlaceCueRe.test(clause) ||
+        (!hasDropoffPlace && DROPOFF_ROLE_NOUN_RE.test(clause))),
   );
   const hasOpenPartyAsk =
     /(?:幾(?:位|名|個?人)|人數|多少人|幾個人搭|乘客(?:幾位|數|人數))/u.test(
       norm,
     );
-  const partyMentionRe = /(?:(?:1|一)(?:位(?!子)|名|個?人)|乘客(?:1|一)位)/u;
+  const partyMentionRe =
+    /(?:(?<![哪這那每任第])(?:1|一)(?:位(?!子)|名|個?人)|乘客(?<![哪這那每任第])(?:1|一)位)/u;
   const partyQuestionRe =
-    /(?:(?:是不是|是否)(?:總共|一共|共|只有|僅有|就|是|為|有)?(?:(?:1|一)(?:位(?!子)|名|個?人)|乘客(?:1|一)位)|(?:(?:1|一)(?:位(?!子)|名|個?人)|乘客(?:1|一)位)(?:乘客)?(?:搭車|乘車|坐車|搭乘|出發|上車)?(?:這樣|是|都)?(?:對嗎|正確嗎|沒錯嗎|對不對|是嗎|嗎))/u;
+    /(?:(?:是不是|是否)(?:總共|一共|共|只有|僅有|就|是|為|有)?(?:(?<![哪這那每任第])(?:1|一)(?:位(?!子)|名|個?人)|乘客(?<![哪這那每任第])(?:1|一)位)|(?:(?<![哪這那每任第])(?:1|一)(?:位(?!子)|名|個?人)|乘客(?<![哪這那每任第])(?:1|一)位)(?:乘客)?(?:搭車|乘車|坐車|搭乘|出發|上車)?(?:這樣|是|都)?(?:對嗎|正確嗎|沒錯嗎|對不對|是嗎|嗎))/u;
   const hasPartyQuestionClause = clauseMeta.some(({ clause }) =>
     partyQuestionRe.test(clause),
   );
@@ -1606,7 +1775,8 @@ function questionBranch(text, history) {
     /(?:現在|馬上|立即|即時)(?:馬上|立即|立刻|就|要|就要|可以|就可以|需要|想|打算|準備)*(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)|(?:是|要|請問)(?:現在|馬上|立即|即時)的?(?:嗎|對嗎|正確嗎|是嗎)/u;
   const immediateTimingPolarClauseRe =
     /(?:是不是|是否)(?:現在|馬上|立即|即時)(?:馬上|立即|立刻|就|要|就要|可以|就可以|需要|想|打算|準備)*(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)|(?:現在|馬上|立即|即時)(?:是不是|是否)(?:要|想|打算|準備)?(?:出發|上車|叫車|用車|搭車|乘車|坐車|搭乘|派車|安排|接您|接你|載您|載你)(?!的|點|地點|地址|位置|處)/u;
-  const hasExplicitTimingAsk = explicitTimingAskRe.test(norm);
+  const hasExplicitTimingAsk =
+    explicitTimingAskRe.test(norm) || hasDateTimeslotWithDep;
   const hasImmediateTimingClause = clauseMeta.some(
     ({ clause }) =>
       !openWhCue.test(clause) &&

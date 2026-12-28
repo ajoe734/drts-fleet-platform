@@ -1577,6 +1577,135 @@ test("question-final 呢, independent driver remarks, and caller-local B01 branc
   assert.equal(afterLimits.pins, 1);
 });
 
+test("place vs date/timeslot, vehicle-type, person-identity asks and acknowledged stop statements stay accurate", async (t) => {
+  const cases = [
+    // Verbatim Codex PR #4923 33-case probe (9b5285a078)
+    ["請問您要在哪裡上車", "pickup"],
+    ["請問您要在哪一個地點搭車", "pickup"],
+    ["請問您要在哪一天上車", "timing"],
+    ["请问您要在哪一天上车", "timing"],
+    ["請問您要哪天出發", "timing"],
+    ["請問要預約哪一天上車", "correct"],
+    ["請問您要在哪一個時段搭車", "timing"],
+    ["請問您計劃哪一天下車", "pardon"],
+    ["請問您是幾月幾號上車", "timing"],
+    ["請問您要哪種車來接您", "needs"],
+    ["請問您要哪一種車來接您", "needs"],
+    ["請問您要哪種計程車來接您", "needs"],
+    ["請問您希望哪位司機來接您", "pardon"],
+    ["請問是哪一位乘客要搭車", "pardon"],
+    ["請問您要哪一種車來接您", "needs", "請問您的上車地點"],
+    ["請問您要哪天出發", "timing", "請問您的上車地點"],
+    ["請問您幾點上車", "timing"],
+    ["請問您要在哪裡下車", "dropoff"],
+    ["請問您要在哪條路上車", "pickup"],
+    ["請問您哪裡上車要去哪裡", "route"],
+    ["好的我知道您的上車地點了請問您要去哪裡", "dropoff", "請問您的上車地點"],
+    ["好的我知道了請問您要去哪裡", "dropoff", "請問您的上車地點"],
+    ["上車地址我知道了，請問目的地是哪裡", "dropoff", "請問您的上車地點"],
+    [
+      "您的上車地點我已經記下來了，請問您要去哪裡",
+      "dropoff",
+      "請問您的上車地點",
+    ],
+    ["好的我知道目的地了請問上車地點", "pickup", "請問您要去哪裡"],
+    ["好的我知道了請問上車地點", "pickup", "請問您要去哪裡"],
+    ["我已經知道您的目的地了，請問您要在哪裡上車", "pickup", "請問您要去哪裡"],
+    ["請問您的上車地點和目的地", "route"],
+    ["請問您要預約哪天出發", "correct"],
+    ["請問您要在哪個門上車", "entrance"],
+    [
+      "請問您要哪一種車來接您",
+      "needs",
+      "請問上車地址",
+      "請問您的上車地點",
+      "請問您要在哪裡上車",
+    ],
+    ["請問您上車後要去哪裡呢司機會來接您", "dropoff"],
+    ["請問您要去哪裡呢司機會來接您", "dropoff"],
+    // Adjacent vehicle-type variants
+    ["請問您要哪一款車來接您", "needs"],
+    ["請問您要哪種專車", "needs"],
+    ["請問您要哪台車來接您", "needs"],
+    ["請問您要什麼計程車", "needs"],
+    // Adjacent person-identity variants
+    ["請問是哪位要搭車", "pardon"],
+    ["請問誰要搭車", "pardon"],
+    ["請問是哪個司機來接您", "pardon"],
+    ["請問是哪一個乘客", "pardon"],
+    ["請問現在的聯絡人是誰", "contact"],
+    // Adjacent date/timeslot & house-number boundary variants
+    ["請問您幾號上車", "timing"],
+    ["請問您幾號下車", "pardon"],
+    ["請問您哪一天到達南港", "pardon"],
+    ["請問今天幾月幾號", "pardon"],
+    ["請問您要哪天去南港", "pardon"],
+    ["請問您哪一天要去哪裡", "pardon"],
+    ["請問您哪一天要在哪裡上車", "pardon"],
+    ["請問松壽路幾號上車", "pickup"],
+    ["請問上車地址是幾號", "pickup"],
+    ["請問上車的門牌幾號", "pickup"],
+    ["請問從哪上車", "pickup"],
+    ["請問您要預約幾點上車", "correct"],
+    ["請問您要現在出發還是預約", "timing"],
+    // Acknowledged-field statement vs open-ask / negation / contradiction guards
+    ["好的我知道您的上車地點了您要去哪裡", "dropoff", "請問您的上車地點"],
+    ["上車地址我知道了目的地是哪裡", "dropoff", "請問您的上車地點"],
+    ["好的我知道目的地了上車地點是哪裡", "pickup", "請問您要去哪裡"],
+    [
+      "好的 我 知道 您 的 上车 地点 了 请问 您 要 去 哪里",
+      "dropoff",
+      "請問您的上車地點",
+    ],
+    [
+      "您 的 上车 地点 我 已经 记 下来 了 请问 您 要 去 哪里",
+      "dropoff",
+      "請問您的上車地點",
+    ],
+    [
+      "我 已经 知道 您 的 目的地 了 请问 您 要 在 哪里 上车",
+      "pickup",
+      "請問您要去哪裡",
+    ],
+    ["好的，您的上車地點和目的地我都記下來了，請問幾位乘客", "party"],
+    ["我不知道您的上車地點，請問您要去哪裡", "route", "請問您的上車地點"],
+    ["您的上車地點我還沒記下來，請問您要去哪裡", "correct", "請問您的上車地點"],
+    ["我想知道您的上車地點，請問您要去哪裡", "route", "請問您的上車地點"],
+    ["好的，請確認您的上車地點，請問您要去哪裡", "route", "請問您的上車地點"],
+    [
+      "好的我知道您的上車地點在南港了，請問您要去哪裡",
+      "correct",
+      "請問您的上車地點",
+    ],
+    [
+      "好的我知道您的上車地點了，請問您要去松壽路二十號對嗎",
+      "correct",
+      "請問您的上車地點",
+    ],
+  ];
+
+  for (const [i, [q, expected, ...prev]] of cases.entries()) {
+    const s = await open(t, false);
+    for (const f of prev) {
+      s.heard = f;
+      const p = await s.reply();
+      assert.equal(p.status, "would_play", i + ":" + f);
+      s.receive(false, wav, p.transcoded_sha256);
+    }
+    s.heard = q;
+    const r = await s.reply();
+    assert.notEqual(r.transcoded_sha256, confirm.sha256, i + ":" + q);
+    assert.notEqual(r.transcoded_sha256, request.sha256, i + ":" + q);
+    const m = auxRow(expected).media;
+    assert.deepEqual(
+      [r.branch, r.status, r.transcoded_sha256],
+      [expected, m ? "would_play" : "blocked", m?.transcoded_sha256],
+      i + ":" + q,
+    );
+    if (!m) assert.equal(r.reason, "missing_branch_audio", i + ":" + q);
+  }
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",
