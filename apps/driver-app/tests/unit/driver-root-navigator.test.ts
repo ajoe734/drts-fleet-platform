@@ -2357,7 +2357,10 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     }
   });
 
-  it("P1-1a (OS last-known cache): rejects Driver A's cached last-known position after +10s activateDriverDevice", async () => {
+  async function verifyCachedSampleAfterActivation(
+    clockAdjustmentMs: number,
+    taskDelayMs: number,
+  ) {
     const startTime = Date.parse("2026-12-28T01:44:21.255Z");
     vi.useFakeTimers({ now: startTime, toFake: ["Date"] });
 
@@ -2374,8 +2377,12 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
         timestamp: startTime,
       }),
       getCurrentPositionAsync: async () => null,
-      onTasks: (auth) =>
-        new Response(
+      onTasks: (auth) => {
+        if (auth === "Bearer access-b") {
+          // The clock catches up to A's timestamp during B's task request.
+          vi.setSystemTime(Date.now() + taskDelayMs);
+        }
+        return new Response(
           JSON.stringify({
             data:
               auth === "Bearer access-a"
@@ -2397,7 +2404,8 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
                   ],
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
+        );
+      },
       onLocationBatch: (auth, body) => {
         const items = body.items ?? [];
         batchCalls.push({ auth, items });
@@ -2420,6 +2428,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
 
     try {
       await env.settleReal();
+      await waitForLocationBatch(batchCalls, "a");
       const aItems = batchCalls
         .filter((c) => c.auth === "Bearer access-a")
         .flatMap((c) => c.items);
@@ -2433,21 +2442,29 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
       vi.setSystemTime(startTime + 1_000);
       await env.api.revokeDriverDeviceBinding();
 
-      vi.setSystemTime(startTime + 10_000);
+      vi.setSystemTime(startTime + 10_000 - clockAdjustmentMs);
       const outcome = await env.api.activateDriverDevice("simulated");
       expect(outcome).toBe("activated");
       await env.settleReal();
 
-      expect(env.heartbeat.getLatestDriverLocationUpdate()).toBeNull();
-      expect(
-        batchCalls
-          .filter((c) => c.auth === "Bearer access-b")
-          .flatMap((c) => c.items),
-      ).toHaveLength(0);
+      expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-b");
+      expect(Date.now()).toBe(startTime + 10_000 - clockAdjustmentMs + taskDelayMs);
+      expect.soft(env.heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+      expect(batchCalls.filter((c) => c.auth === "Bearer access-b")).toEqual([]);
+      expect(env.getSqliteRows()).toEqual([]);
     } finally {
       await env.cleanup();
     }
-  });
+  }
+
+  it.each([
+    [0, 0],
+    [0, 3_000],
+    [12_000, 3_000],
+  ])(
+    "P1-1a (OS last-known cache): rejects A's point after B activates (clock moved back %i ms, task delay %i ms)",
+    verifyCachedSampleAfterActivation,
+  );
 
   async function waitForLocationBatch(
     calls: ReadonlyArray<{ auth: string | null }>,
@@ -3130,6 +3147,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
         ...makeOptions(),
         onSecureStoreGet: async (key, value) => {
           if (key !== "drts.driver.locationSampleBoundary") return value;
+          if (boundary === "missing") return null;
           if (boundary === "unreadable") {
             throw new Error("SecureStore unavailable");
           }
@@ -3216,7 +3234,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
     }
   }
 
-  it.each(["valid", "unreadable", "malformed", "partial", "invalid time"])(
+  it.each(["valid", "missing", "unreadable", "malformed", "partial", "invalid time"])(
     "P1-1a cross-process (logout -> restart -> activate B): rejects old fixes and accepts B's fresh fix (boundary: %s)",
     verifySampleBoundaryAfterRestart,
   );

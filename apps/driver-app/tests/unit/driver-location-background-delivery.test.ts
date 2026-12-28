@@ -52,6 +52,8 @@ type Location = {
 const phone = vi.hoisted(() => ({
   documentsDir: "",
   secureStore: new Map<string, string>(),
+  lastKnown: null as Location | null,
+  onWatch: undefined as ((position: Location) => void) | undefined,
   onSetItem: undefined as
     | ((
         key: string,
@@ -104,9 +106,16 @@ vi.mock("expo-location", () => {
     hasStartedLocationUpdatesAsync: async () => false,
     startLocationUpdatesAsync: async () => undefined,
     stopLocationUpdatesAsync: async () => undefined,
-    getLastKnownPositionAsync: async () => null,
+    getLastKnownPositionAsync: async () => phone.lastKnown,
     getCurrentPositionAsync: async () => null,
-    watchPositionAsync: async () => ({ remove: () => undefined }),
+    watchPositionAsync: async (_options: unknown, callback: typeof phone.onWatch) => {
+      phone.onWatch = callback;
+      return {
+        remove: () => {
+          if (phone.onWatch === callback) phone.onWatch = undefined;
+        },
+      };
+    },
   };
 });
 
@@ -437,17 +446,21 @@ function rowsOnPhone(): string[] {
   }
 }
 
-/** The driver reaches a place; without `seconds` 40 s after the last one. */
-async function arriveAt(place: number, seconds = 40) {
-  vi.setSystemTime(Date.now() + seconds * 1000);
-  const location: Location = {
+function sampleAt(place: number, timestamp: number): Location {
+  return {
     coords: {
       latitude: 25.033,
       longitude: 121.5 + place * 0.003,
       accuracy: 8,
     },
-    timestamp: Date.now(),
+    timestamp,
   };
+}
+
+/** The driver reaches a place; without `seconds` 40 s after the last one. */
+async function arriveAt(place: number, seconds = 40) {
+  vi.setSystemTime(Date.now() + seconds * 1000);
+  const location = sampleAt(place, Date.now());
   await phone.onLocations?.({ data: { locations: [location] } });
   await settle();
 }
@@ -526,6 +539,8 @@ beforeEach(() => {
 
   server = new DriverServer();
   phone.documentsDir = mkdtempSync(path.join(tmpdir(), "drv-background-"));
+  phone.lastKnown = null;
+  phone.onWatch = undefined;
   phone.onLocations = undefined;
   phone.onSetItem = undefined;
   phone.secureStore.clear();
@@ -1282,15 +1297,116 @@ describe("session switch and refresh isolation across drivers", () => {
     expect(driver.getProvisionedSession()).toMatchObject(session(3));
   });
 
+  function serveBothDrivers() {
+    const ctrl = createMultiDriverController();
+    server.answerAsync = (url, authorization, body) => {
+      const path = url.slice(API.length);
+      if (path === LOCATION_PATH) return ctrl.handleBatch(authorization, body);
+      return ctrl.handleCommon(path, authorization, body) ?? jsonErr(404, "NOT_FOUND");
+    };
+    return ctrl;
+  }
+
+  const tripB = {
+    driverId: "drv-b",
+    taskId: "task-b",
+    vehicleId: "VEH-b",
+    status: "on_trip",
+  };
+
+  it.each(["running", "restarted"])(
+    "keeps A's fixes out of B's watch and delayed batches when the corrected clock catches up (%s)",
+    async (processState) => {
+      const ctrl = serveBothDrivers();
+      const { driver } = await setupMultiDriver();
+      await arriveAt(1);
+      const first = sampleAt(1, Date.now());
+      await arriveAt(2, 1);
+      const last = sampleAt(2, Date.now());
+      expect(ctrl.stored.map(({ item }) => placeOf(item))).toEqual(["place 1", "place 2"]);
+
+      vi.setSystemTime(last.timestamp + 1_000);
+      await driver.revokeDriverDeviceBinding();
+      vi.setSystemTime(last.timestamp - 2_000);
+      expect(await driver.activateDriverDevice("activate-b")).toBe("activated");
+      await settle();
+      if (processState === "restarted") vi.resetModules();
+      vi.setSystemTime(last.timestamp + 1_000);
+      const active = await import("@/lib/api-client");
+      const tracking = await import("../../lib/driver-location-heartbeat");
+      await active.initializeDriverIdentity();
+      expect((await tracking.syncDriverLocationHeartbeat(tripB)).status).toBe("active");
+      phone.onWatch!(last);
+      expect.soft(tracking.getLatestDriverLocationUpdate()).toBeNull();
+      for (const sample of [last, first]) {
+        await phone.onLocations!({ data: { locations: [sample] } });
+        await settle();
+        expect.soft(tracking.getLatestDriverLocationUpdate()).toBeNull();
+      }
+      expect(ctrl.batchCalls.filter(({ owner }) => owner === "drv-b")).toEqual([]);
+      expect(rowsOnPhone()).toEqual([]);
+
+      // B can have a different fix at the same wall-clock instant. A late
+      // duplicate at the end of a native batch must not hide it.
+      const fresh = sampleAt(3, last.timestamp);
+      await phone.onLocations!({ data: { locations: [fresh, last] } });
+      await settle();
+      expect(ctrl.stored.map(({ owner, item }) => [owner, placeOf(item)])).toEqual([
+        ["drv-a", "place 1"],
+        ["drv-a", "place 2"],
+        ["drv-b", "place 3"],
+      ]);
+      expect(rowsOnPhone()).toEqual([]);
+    },
+  );
+
+  it.each(["saved", "writes rejected"])(
+    "rejects pre-activation cache on a signed-out restart (A's boundary %s)",
+    async (storage) => {
+      const ctrl = serveBothDrivers();
+      const key = "drts.driver.locationSampleBoundary";
+      if (storage === "writes rejected") {
+        phone.onSetItem = (name, _value, commit) => {
+          if (name === key) throw new Error("Boundary storage unavailable");
+          commit();
+        };
+      }
+      const { driver } = await setupMultiDriver();
+      await arriveAt(1);
+      const cached = sampleAt(1, Date.now());
+      expect(ctrl.stored.map(({ owner }) => owner)).toEqual(["drv-a"]);
+      vi.setSystemTime(cached.timestamp + 1_000);
+      await driver.revokeDriverDeviceBinding();
+      expect(phone.secureStore.has("drts.driver.session")).toBe(false);
+      expect(phone.secureStore.has(key)).toBe(storage === "saved");
+
+      vi.setSystemTime(cached.timestamp + 6_000);
+      vi.resetModules();
+      phone.onSetItem = undefined;
+      phone.lastKnown = cached;
+      const active = await import("@/lib/api-client");
+      const tracking = await import("../../lib/driver-location-heartbeat");
+      await active.initializeDriverIdentity();
+      expect(active.isDriverIdentityProvisioned()).toBe(false);
+      vi.setSystemTime(cached.timestamp + 10_000);
+      expect(await active.activateDriverDevice("activate-b")).toBe("activated");
+      expect((await tracking.syncDriverLocationHeartbeat(tripB)).status).toBe("active");
+      await settle();
+      expect.soft(tracking.getLatestDriverLocationUpdate()).toBeNull();
+      expect(ctrl.batchCalls.filter(({ owner }) => owner === "drv-b")).toEqual([]);
+      expect(rowsOnPhone()).toEqual([]);
+      await arriveAt(2, 0);
+      expect(ctrl.stored.map(({ owner, item }) => [owner, placeOf(item)])).toEqual([
+        ["drv-a", "place 1"],
+        ["drv-b", "place 2"],
+      ]);
+    },
+  );
+
   it.each(["running", "restarted"])(
     "recovers a future driver switch after clock correction (%s)",
     async (processState) => {
-      const ctrl = createMultiDriverController();
-      server.answerAsync = (url, authorization, body) => {
-        const path = url.slice(API.length);
-        if (path === LOCATION_PATH) return ctrl.handleBatch(authorization, body);
-        return ctrl.handleCommon(path, authorization, body) ?? jsonErr(404, "NOT_FOUND");
-      };
+      const ctrl = serveBothDrivers();
       const skew = 86_400_000;
       vi.setSystemTime(START + skew);
       const { driver, heartbeat } = await setupMultiDriver();
