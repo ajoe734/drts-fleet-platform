@@ -286,10 +286,8 @@ export function saveRecording(directory, journal, objects, paired) {
   }
 }
 
-export function checkSameBooking(scope, entry, booking, dispatch) {
+function checkBookingRun(scope, entry, booking, dispatch, decision) {
   const run = digestBytes(entry.runId);
-  const proof = booking.returnProof;
-  const t = proof?.transport;
   const [request, answer] = booking.caller;
   need(
     scope.provider === "deterministic" &&
@@ -326,32 +324,13 @@ export function checkSameBooking(scope, entry, booking, dispatch) {
       booking.playbackSource === "deterministic_peer_marker" &&
       booking.liveAuthorized === false &&
       booking.livePasses === 0 &&
-      proof?.status === "blocked" &&
-      proof.caseResult === null &&
-      proof.livePasses === 0 &&
-      proof.reason === "transport_only" &&
-      proof.missing.includes("independent_recognition") &&
-      t?.candidateSha === scope.candidateSha &&
-      t.run_sha256 === run &&
-      t.call_sha256 === booking.call &&
-      t.session_sha256 === booking.session &&
-      t.confirmation_sha256 === booking.confirmation &&
-      t.order_sha256 === booking.order &&
-      t.proposal_sha256 === booking.proposal &&
-      dispatch.offer.proposal_sha256 === booking.proposal &&
-      t.pcap_sha256 === booking.pcap &&
-      t.caller_sha256 === booking.uaToPbx.sha256 &&
-      t.callee_sha256 === booking.pbxToUa.sha256 &&
-      t.ua_sha256 === booking.reply.sha256 &&
-      t.api_ms < t.speech_start_ms &&
-      t.speech_start_ms < t.speech_end_ms &&
-      t.speech_end_ms * 1000 < t.bye_us,
-    "cross_run_return",
+      booking.decision === decision,
+    "cross_run_booking",
   );
   need(
     booking.caller.length === 2 &&
       request.branch === "request" &&
-      answer.branch === "confirm" &&
+      answer.branch === decision &&
       booking.caller.every(
         (r, i) =>
           r.status === "sent" &&
@@ -373,9 +352,51 @@ export function checkSameBooking(scope, entry, booking, dispatch) {
       answer.completed_ms <= answer.armed_ms &&
       answer.armed_ms <= answer.at_ms &&
       answer.ended_ms > answer.started_ms &&
-      answer.ended_ms <= answer.at_ms &&
-      answer.speech_id !== booking.reply.id,
+      answer.ended_ms <= answer.at_ms,
     "cross_run_caller",
+  );
+}
+
+export function checkRefusalRun(scope, entry, bytes, dispatch) {
+  const booking = JSON.parse(bytes);
+  checkBookingRun(scope, entry, booking, dispatch, "reject");
+  need(
+    digestBytes(bytes) === dispatch.bookingSha256 &&
+      booking.caller[1].source_turn_id === "utt_c12_01" &&
+      !booking.reply &&
+      !booking.returnProof,
+    "cross_run_refusal",
+  );
+  return booking;
+}
+
+export function checkSameBooking(scope, entry, booking, dispatch) {
+  checkBookingRun(scope, entry, booking, dispatch, "confirm");
+  const proof = booking.returnProof;
+  const t = proof?.transport;
+  need(
+    booking.caller[1].speech_id !== booking.reply.id &&
+      proof?.status === "blocked" &&
+      proof.caseResult === null &&
+      proof.livePasses === 0 &&
+      proof.reason === "transport_only" &&
+      proof.missing.includes("independent_recognition") &&
+      t?.candidateSha === scope.candidateSha &&
+      t.run_sha256 === booking.run &&
+      t.call_sha256 === booking.call &&
+      t.session_sha256 === booking.session &&
+      t.confirmation_sha256 === booking.confirmation &&
+      t.order_sha256 === booking.order &&
+      t.proposal_sha256 === booking.proposal &&
+      dispatch.offer.proposal_sha256 === booking.proposal &&
+      t.pcap_sha256 === booking.pcap &&
+      t.caller_sha256 === booking.uaToPbx.sha256 &&
+      t.callee_sha256 === booking.pbxToUa.sha256 &&
+      t.ua_sha256 === booking.reply.sha256 &&
+      t.api_ms < t.speech_start_ms &&
+      t.speech_start_ms < t.speech_end_ms &&
+      t.speech_end_ms * 1000 < t.bye_us,
+    "cross_run_return",
   );
 }
 

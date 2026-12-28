@@ -4,6 +4,7 @@ import { digestBytes, DETERMINISTIC } from "../evidence/format.mjs";
 import { voice } from "../faults/isolated/provider-peer.mjs";
 import {
   checkSameBooking,
+  checkRefusalRun,
   checkTurns,
   contiguousPlayback,
   observeDuplexReadback,
@@ -234,6 +235,7 @@ function joined() {
     clips,
     cleanup: Array(3).fill("fulfilled"),
     playbackSource: "deterministic_peer_marker",
+    decision: "confirm",
     returnProof: {
       status: "blocked",
       caseResult: null,
@@ -273,6 +275,32 @@ function joined() {
     answer: booking.caller[1],
   };
 }
+
+test("a refusal binds a separate C12 recording and its exact receipt, with no booked return", () => {
+  const { booking, scope, entry, answer, dispatch } = joined();
+  const reply = booking.reply;
+  delete booking.reply;
+  delete booking.returnProof;
+  booking.decision = answer.branch = "reject";
+  answer.source_turn_id = "utt_c12_01";
+  const check = () => {
+    const bytes = Buffer.from(JSON.stringify(booking));
+    dispatch.bookingSha256 = digestBytes(bytes);
+    return checkRefusalRun(scope, entry, bytes, dispatch);
+  };
+  assert.deepEqual(check(), booking);
+  assert.throws(() =>
+    checkRefusalRun(scope, entry, JSON.stringify(booking, null, 2), dispatch),
+  );
+  booking.reply = reply;
+  assert.throws(check);
+  delete booking.reply;
+  answer.source_turn_id = "utt_b01_02";
+  assert.throws(check);
+  answer.source_turn_id = "utt_c12_01";
+  dispatch.namespace = digestBytes("another call");
+  assert.throws(check);
+});
 
 for (const [name, change] of [
   [

@@ -11,7 +11,7 @@ import {
   digestBytes,
   manifestSha256,
 } from "../evidence/format.mjs";
-import { archiveDiagnostic } from "./booking-integration.mjs";
+import { archiveDiagnostic, checkRefusalRun } from "./booking-integration.mjs";
 import { confirmedBooking } from "./booking-consent.mjs";
 import { verifyRejection } from "./rejection-call.mjs";
 import { SMOKE_STEP_IDS } from "./smoke-plan.mjs";
@@ -379,6 +379,7 @@ const checks = {
   cleanAfterMeasurement: isDeepStrictEqual(before, afterLifecycle),
 };
 let frozen;
+let refusalScope;
 let entryPoint = null;
 let negative = null;
 let rejection = null;
@@ -413,10 +414,11 @@ if (Object.values(checks).every(Boolean)) {
       negative.cleanup.length === 4 &&
       negative.cleanup.every((s) => s.status === "released")
     ) {
-      rejection = await runEntryPoint(
-        { ...frozen, runNamespaceHash: randomBytes(32).toString("hex") },
-        "refusal",
-      );
+      refusalScope = {
+        ...frozen,
+        runNamespaceHash: randomBytes(32).toString("hex"),
+      };
+      rejection = await runEntryPoint(refusalScope, "refusal");
     }
   }
 }
@@ -477,6 +479,7 @@ try {
   const { utterances } = JSON.parse(
     read("tests/fixtures/voice-audio-e2e/manifest.json"),
   );
+  const refusedDispatch = bookingLog("dispatch", rejection);
   checks.rejection = verifyRejection({
     candidate: candidateSha,
     refusalSha256: utterances.find(
@@ -485,8 +488,15 @@ try {
     positive: { ...entryPoint, booking },
     control: negative,
     run: rejection,
-    booking: bookingLog("booking", rejection),
-    dispatch: bookingLog("dispatch", rejection),
+    booking:
+      rejection &&
+      checkRefusalRun(
+        refusalScope,
+        rejection,
+        read(`${env.VOICE_COMPOSE_LOGS}/call-${rejection.runId}/booking.json`),
+        refusedDispatch,
+      ),
+    dispatch: refusedDispatch,
   });
 } catch (error) {
   refusalFailure = error.code ?? "missing_refusal_evidence";
