@@ -822,6 +822,71 @@ describe("post-login return destination", () => {
     await acceptConsent();
   }
 
+  it.each(["phone", "email", "google", "facebook", "line"] as const)(
+    "keeps the standalone referral source on the booking home after %s login",
+    async (provider) => {
+      const source = new URLSearchParams({
+        ref_source: "referral_embed_fallback",
+        ref_entry_slug: "yuhe-residence",
+        ref_entry_host: "property.example.test",
+      });
+      navigation.query = source;
+      if (provider === "phone" || provider === "email") {
+        await completeOtpLogin(provider);
+      } else {
+        render(<LoginPage />);
+        const label = { google: "Google", facebook: "Facebook", line: "LINE" };
+        fireEvent.click(
+          await screen.findByRole("button", { name: label[provider] }),
+        );
+        await waitFor(() => expect(navigation.external).toHaveBeenCalledOnce());
+        const state = new URL(
+          navigation.external.mock.calls[0]![0],
+        ).searchParams.get("state")!;
+        cleanup();
+        navigation.provider = provider;
+        navigation.query = new URLSearchParams({
+          state,
+          code: "provider-code",
+        });
+        render(<CallbackPage />);
+        await screen.findByText("歡迎加入，請同意服務條款");
+        await acceptConsent();
+      }
+      await waitFor(() => expect(navigation.push).toHaveBeenCalledOnce());
+      expect(navigation.push.mock.calls[0]![0]).toBe("/?" + source.toString());
+      expect(sessionStorage.getItem("pax.auth.referral_source")).toBeNull();
+    },
+  );
+
+  it("keeps a standalone entry without a host separate from the next login", async () => {
+    const source = new URLSearchParams({
+      ref_source: "referral_embed_fallback",
+      ref_entry_slug: "yuhe-residence",
+    });
+    navigation.query = source;
+    await completeOtpLogin("phone");
+    await waitFor(() => expect(navigation.push).toHaveBeenCalledOnce());
+    expect(navigation.push.mock.calls[0]![0]).toBe("/?" + source.toString());
+    cleanup();
+    navigation.push.mockClear();
+    navigation.query = new URLSearchParams();
+    await completeOtpLogin("email");
+    await waitFor(() => expect(navigation.push.mock.calls).toEqual([["/"]]));
+  });
+
+  it("keeps returnTo=rides ahead of standalone referral source after phone OTP login", async () => {
+    navigation.query = new URLSearchParams({
+      returnTo: "rides",
+      ref_source: "referral_embed_fallback",
+      ref_entry_slug: "yuhe-residence",
+      ref_entry_host: "property.example.test",
+    });
+    await completeOtpLogin("phone");
+    await waitFor(() => expect(navigation.push).toHaveBeenCalledWith("/rides"));
+    expect(sessionStorage.getItem("pax.auth.referral_source")).toBeNull();
+  });
+
   it("navigates from /account-deletion login link back to /account after phone OTP and consent, revealing delete account entry", async () => {
     render(<AccountDeletionPage />);
     const href = screen

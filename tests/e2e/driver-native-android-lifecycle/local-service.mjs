@@ -92,7 +92,22 @@ const SHIFTS = "/api/shift-attendance/shifts";
 
 /* ------------------------------------------------------------ reading a log */
 
+function hasCoords(item) {
+  return (
+    item != null &&
+    typeof item.lat === "number" &&
+    typeof item.lng === "number" &&
+    Number.isFinite(item.lat) &&
+    Number.isFinite(item.lng) &&
+    item.lat >= -90 &&
+    item.lat <= 90 &&
+    item.lng >= -180 &&
+    item.lng <= 180
+  );
+}
+
 function distanceM(from, to) {
+  if (!hasCoords(from) || !hasCoords(to)) return Number.POSITIVE_INFINITY;
   const rad = Math.PI / 180;
   const x =
     (to.lng - from.lng) * rad * Math.cos(((from.lat + to.lat) / 2) * rad);
@@ -127,10 +142,13 @@ export function deliveries(log) {
 const counted = (log) => deliveries(log).filter((item) => !item.duplicate);
 
 function nearestPoint(position, points) {
+  if (!hasCoords(position)) return null;
   let best = null;
   for (const point of points) {
+    if (!hasCoords(point)) continue;
     const metres = distanceM(position, point);
-    if (!best || metres < best.metres) best = { index: point.index, metres };
+    if (Number.isFinite(metres) && (!best || metres < best.metres))
+      best = { index: point.index, metres };
   }
   return best;
 }
@@ -164,7 +182,7 @@ export function orderProblems(log, positions) {
         `position ${item.sequenceNo} was recorded before position ${track[i - 1].sequenceNo}`,
       );
     const near = nearestPoint(item, points);
-    if (!near || near.metres > ON_ROUTE_M)
+    if (!near || !Number.isFinite(near.metres) || near.metres > ON_ROUTE_M)
       problems.push(`position ${item.sequenceNo} is not on the route`);
     else if (near.index < furthest)
       problems.push(
@@ -250,8 +268,13 @@ function reader(name, log) {
 /** The places without a position. Each place is passed only once. */
 const missingPlaces = (points, positions) =>
   points
-    .filter((point) =>
-      positions.every((item) => distanceM(item, point) > AT_POINT_M),
+    .filter(
+      (point) =>
+        !hasCoords(point) ||
+        positions.every((item) => {
+          const metres = distanceM(item, point);
+          return !Number.isFinite(metres) || metres > AT_POINT_M;
+        }),
     )
     .map((point) => point.index);
 
@@ -575,6 +598,7 @@ function checkForceStopped(run) {
   const remembered = inside.every(
     (item) =>
       last &&
+      hasCoords(item) &&
       distanceM(item, last) <= AT_POINT_M &&
       time(item.recordedAt) >= time(last.at) - CLOCK_TOLERANCE_MS &&
       item.recordedAt === inside[0].recordedAt,
@@ -583,9 +607,102 @@ function checkForceStopped(run) {
     remembered,
     `${inside.length} positions claim to be from while the App was stopped`,
   );
+  const beforePoints = run.between(offline, before).filter(isFact("point"));
+  run.need(
+    beforePoints.length >= 2,
+    `the emulator moved ${beforePoints.length} times offline before the stop, not 2`,
+  );
+  const beforeRows = before?.rows ?? [];
   const ids = queuedIds(before);
   run.need(ids.length >= 1, "nothing was waiting when the App was stopped");
-  run.order(run.allCounted(ids, "positions waiting before the stop"));
+  const isValidQueuedRow = (row) =>
+    typeof row?.eventId === "string" &&
+    row.eventId.length > 0 &&
+    hasCoords(row);
+  const invalidRows = beforeRows.filter((row) => !isValidQueuedRow(row));
+  run.need(
+    invalidRows.length === 0,
+    `queued positions before the stop had invalid coordinates: ${list(invalidRows.map((row) => row?.eventId ?? "unknown"))}`,
+  );
+  const uniqueIds = [...new Set(ids)];
+  run.need(
+    uniqueIds.length === ids.length,
+    "duplicate eventId in the phone's queue before the stop",
+  );
+  const validRows = beforeRows.filter(isValidQueuedRow);
+  const eligibleBeforeRows = validRows.filter((row) => {
+    if (!offline || !before) return false;
+    const recordedAtMs = time(row.recordedAt);
+    return (
+      Number.isFinite(recordedAtMs) &&
+      recordedAtMs >= time(offline.at) - CLOCK_TOLERANCE_MS &&
+      recordedAtMs <= time(before.at) + CLOCK_TOLERANCE_MS
+    );
+  });
+  const usedQueuedIds = new Set();
+  const matchedBeforeRows = [];
+  const missingQueuedBefore = [];
+  for (const point of beforePoints) {
+    const match = eligibleBeforeRows.find(
+      (row) =>
+        !usedQueuedIds.has(row.eventId) && distanceM(row, point) <= AT_POINT_M,
+    );
+    if (!match) {
+      missingQueuedBefore.push(point.index);
+    } else {
+      usedQueuedIds.add(match.eventId);
+      matchedBeforeRows.push({ point, row: match });
+    }
+  }
+  run.need(
+    missingQueuedBefore.length === 0,
+    `no queued position from place ${list(missingQueuedBefore)}, passed offline before the stop`,
+  );
+  const beforePositions = run.allCounted(
+    uniqueIds,
+    "positions waiting before the stop",
+  );
+  const deliveredById = new Map(
+    beforePositions.map((item) => [item.eventId, item]),
+  );
+  const mismatchedDelivered = [];
+  for (const row of validRows) {
+    const delivered = deliveredById.get(row.eventId);
+    if (!delivered) continue;
+    const sameRecordedAt =
+      typeof row.recordedAt !== "string" ||
+      row.recordedAt.length === 0 ||
+      delivered.recordedAt === row.recordedAt;
+    if (
+      !hasCoords(delivered) ||
+      Math.abs(delivered.lat - row.lat) > 1e-6 ||
+      Math.abs(delivered.lng - row.lng) > 1e-6 ||
+      !sameRecordedAt
+    ) {
+      mismatchedDelivered.push(row.eventId);
+    }
+  }
+  run.need(
+    mismatchedDelivered.length === 0,
+    `positions delivered after the stop did not match the phone's queue: ${list(mismatchedDelivered)}`,
+  );
+  const matchedDelivered = [];
+  for (const { point, row } of matchedBeforeRows) {
+    const delivered = deliveredById.get(row.eventId);
+    if (!delivered) continue;
+    if (!opening || delivered.seq <= opening.seq) {
+      run.problems.push(
+        `position ${row.eventId} for place ${point.index} was delivered before the App was opened again`,
+      );
+    }
+    matchedDelivered.push(delivered);
+  }
+  const missingBefore = missingPlaces(beforePoints, matchedDelivered);
+  run.need(
+    missingBefore.length === 0,
+    `no position from place ${list(missingBefore)}, passed offline before the stop`,
+  );
+  run.order(beforePositions);
   run.step("the App showed its home", isMark("home_shown"), reopened);
   run.need(
     reopened &&

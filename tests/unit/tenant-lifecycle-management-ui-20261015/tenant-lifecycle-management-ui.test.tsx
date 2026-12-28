@@ -223,21 +223,21 @@ function createFullStackHarness(initialAuth?: Partial<SimulatedAuthClaims>) {
       const reqId = `req-${httpRequests.length}`;
 
       if (method === "GET" && path === "/api/platform-admin/tenants") {
-        result = controller.list(reqId);
+        result = await controller.list(reqId);
       } else if (method === "POST" && path === "/api/platform-admin/tenants") {
         result = await controller.create(body as never, reqId);
       } else {
         const match = path.match(
           /^\/api\/platform-admin\/tenants\/([^/]+)(?:\/(.+))?$/,
         );
-        if (!match) {
+        if (!match?.[1]) {
           throw new Error(`Unhandled route ${method} ${path}`);
         }
         const tenantId = decodeURIComponent(match[1]);
         const subRoute = match[2] ?? "";
 
         if (method === "GET" && subRoute === "") {
-          result = controller.getTenant(tenantId, reqId);
+          result = await controller.getTenant(tenantId, reqId);
         } else if (method === "POST" && subRoute === "settings") {
           result = await controller.updateSettings(
             tenantId,
@@ -466,6 +466,15 @@ describe("TENANT-EXISTING-MANAGEMENT-FLOW-20261015: existing-tenant lifecycle UI
             monthlyBookings: 4200,
             monthlyApiCalls: 85000,
           },
+          expectedSettings: {
+            name: "Demo Tenant",
+            enabledModules: ["enterprise_dispatch", "billing", "reporting"],
+            quotas: {
+              activeDrivers: 50,
+              monthlyBookings: 1200,
+              monthlyApiCalls: 80000,
+            },
+          },
         },
       });
       expect(recentCalls[1]).toEqual({
@@ -479,6 +488,152 @@ describe("TENANT-EXISTING-MANAGEMENT-FLOW-20261015: existing-tenant lifecycle UI
       expect(activeDriversInput.value).toBe("145");
       expect(monthlyBookingsInput.value).toBe("4200");
       expect(monthlyApiCallsInput.value).toBe("85000");
+    });
+
+    it.each(["name", "month", "same"])(
+      "preserves another operator's settings when submitting an older form (%s)",
+      async (change) => {
+        const harness = createFullStackHarness();
+        activeClientRef.current = harness.client;
+        renderTenantDetailWorkspace();
+        const form = await screen.findByTestId("tenant-settings-form");
+        const name = form.querySelector("input") as HTMLInputElement;
+        const month = form.querySelectorAll(
+          'input[type="number"]',
+        )[1] as HTMLInputElement;
+        const id = navigationState.tenantId;
+        const peer = await harness.client.updatePlatformTenantSettings(id, {
+          name: change === "month" ? "New name" : "Demo Tenant",
+          enabledModules: ["enterprise_dispatch", "webhooks"],
+          quotas: {
+            activeDrivers: 37,
+            monthlyBookings: change === "month" ? 1200 : 731,
+            monthlyApiCalls: 32000,
+          },
+        });
+        expect(name.value).toBe("Demo Tenant");
+        expect(month.value).toBe("1200");
+        if (change === "name") {
+          fireEvent.change(name, { target: { value: "Edited title" } });
+        } else {
+          fireEvent.change(month, { target: { value: "812" } });
+        }
+        const mark = harness.httpRequests.length;
+        fireEvent.click(screen.getByTestId("save-tenant-settings-btn"));
+        if (change === "same") {
+          const error = await screen.findByTestId(
+            "tenant-lifecycle-error-banner",
+          );
+          expect(error.textContent).toContain("Tenant changed");
+          expect(
+            screen.queryByTestId("tenant-canonical-ack-banner"),
+          ).toBeNull();
+          expect(month.value).toBe("812");
+          await expect(
+            harness.controller.updateSettings(id, {
+              quotas: { monthlyBookings: 812 },
+              expectedSettings: { quotas: { monthlyBookings: 1200 } },
+            }),
+          ).rejects.toMatchObject({
+            status: 409,
+            code: "TENANT_UPDATE_CONFLICT",
+          });
+          expect(harness.service.get(id)).toEqual(peer);
+        } else {
+          await screen.findByTestId("tenant-canonical-ack-banner");
+          const latest = harness.service.get(id);
+          expect(latest).toEqual({
+            ...peer,
+            name: change === "name" ? "Edited title" : peer.name,
+            quotas: {
+              ...peer.quotas,
+              monthlyBookings: change === "name" ? 731 : 812,
+            },
+            updatedAt: latest.updatedAt,
+          });
+          expect(name.value).toBe(latest.name);
+          expect(month.value).toBe(String(latest.quotas.monthlyBookings));
+        }
+        expect(harness.httpRequests[mark]?.body).toEqual(
+          change === "name"
+            ? {
+                name: "Edited title",
+                expectedSettings: { name: "Demo Tenant" },
+              }
+            : {
+                quotas: { monthlyBookings: 812 },
+                expectedSettings: { quotas: { monthlyBookings: 1200 } },
+              },
+        );
+      },
+    );
+
+    it("reads current settings on reset and retains drafts on a failed read", async () => {
+      const harness = createFullStackHarness();
+      activeClientRef.current = harness.client;
+      renderTenantDetailWorkspace();
+      const form = await screen.findByTestId("tenant-settings-form");
+      const name = form.querySelector("input") as HTMLInputElement;
+      const month = form.querySelectorAll(
+        'input[type="number"]',
+      )[1] as HTMLInputElement;
+      const reset = screen
+        .getAllByRole("button", { name: "Reset to authoritative values" })
+        .find((button) => form.contains(button));
+      if (!reset) throw new Error("Missing settings reset button");
+      const save = screen.getByTestId("save-tenant-settings-btn");
+      const tenantId = navigationState.tenantId;
+
+      fireEvent.change(name, { target: { value: "Saved title" } });
+      fireEvent.click(save);
+      await screen.findByTestId("tenant-canonical-ack-banner");
+      const invoice = screen.getByTestId(
+        "onboarding-invoice-title-input",
+      ) as HTMLInputElement;
+      fireEvent.change(invoice, { target: { value: "Unrelated draft" } });
+      fireEvent.change(month, { target: { value: "812" } });
+      const peer = await harness.client.updatePlatformTenantSettings(tenantId, {
+        name: "Current title",
+        quotas: { monthlyBookings: 731 },
+        enabledModules: ["enterprise_dispatch", "webhooks"],
+      });
+
+      const start = harness.httpRequests.length;
+      vi.spyOn(harness.controller, "getTenant").mockRejectedValueOnce(
+        new Error("tenant_read_interrupted"),
+      );
+      fireEvent.click(reset);
+      const error = await screen.findByTestId("tenant-lifecycle-error-banner");
+      expect(error.textContent).toContain("tenant_read_interrupted");
+      expect(screen.queryByTestId("tenant-canonical-ack-banner")).toBeNull();
+      expect(month.value).toBe("812");
+      expect(invoice.value).toBe("Unrelated draft");
+      expect(harness.service.get(tenantId)).toEqual(peer);
+
+      fireEvent.click(reset);
+      await waitFor(() => expect(month.value).toBe("731"));
+      expect(name.value).toBe("Current title");
+      expect(invoice.value).toBe("Unrelated draft");
+      expect(screen.queryByTestId("tenant-lifecycle-error-banner")).toBeNull();
+      expect(screen.queryByTestId("tenant-canonical-ack-banner")).toBeNull();
+      const read = {
+        method: "GET",
+        path: "/api/platform-admin/tenants/" + tenantId,
+        body: undefined,
+      };
+      expect(harness.httpRequests.slice(start)).toEqual([read, read]);
+      fireEvent.change(month, { target: { value: "812" } });
+      fireEvent.click(save);
+      await screen.findByTestId("tenant-canonical-ack-banner");
+      expect(harness.httpRequests[start + 2]?.body).toEqual({
+        quotas: { monthlyBookings: 812 },
+        expectedSettings: { quotas: { monthlyBookings: 731 } },
+      });
+      expect(harness.service.get(tenantId)).toMatchObject({
+        name: peer.name,
+        quotas: { ...peer.quotas, monthlyBookings: 812 },
+        enabledModules: peer.enabledModules,
+      });
     });
 
     it("retains user form edits and displays error banner when settings mutation rejects", async () => {
@@ -635,7 +790,7 @@ describe("TENANT-EXISTING-MANAGEMENT-FLOW-20261015: existing-tenant lifecycle UI
       // 2. Invite & Acknowledge required bootstrap roles via the Roles table UI buttons
       const inviteButtons = screen.getAllByRole("button", { name: "Invite" });
       expect(inviteButtons.length).toBeGreaterThanOrEqual(2);
-      fireEvent.click(inviteButtons[0]);
+      fireEvent.click(inviteButtons[0]!);
 
       await waitFor(() => {
         expect(
@@ -646,7 +801,7 @@ describe("TENANT-EXISTING-MANAGEMENT-FLOW-20261015: existing-tenant lifecycle UI
       const remainingInviteButtons = screen.getAllByRole("button", {
         name: "Invite",
       });
-      fireEvent.click(remainingInviteButtons[0]);
+      fireEvent.click(remainingInviteButtons[0]!);
 
       await waitFor(() => {
         expect(
@@ -655,7 +810,7 @@ describe("TENANT-EXISTING-MANAGEMENT-FLOW-20261015: existing-tenant lifecycle UI
       });
 
       fireEvent.click(
-        screen.getAllByRole("button", { name: "Acknowledge" })[0],
+        screen.getAllByRole("button", { name: "Acknowledge" })[0]!,
       );
       await waitFor(() => {
         expect(
@@ -664,7 +819,7 @@ describe("TENANT-EXISTING-MANAGEMENT-FLOW-20261015: existing-tenant lifecycle UI
       });
 
       fireEvent.click(
-        screen.getAllByRole("button", { name: "Acknowledge" })[0],
+        screen.getAllByRole("button", { name: "Acknowledge" })[0]!,
       );
       await waitFor(() => {
         expect(
@@ -1045,15 +1200,32 @@ describe("TENANT-EXISTING-MANAGEMENT-FLOW-20261015: existing-tenant lifecycle UI
         ),
       ).toThrow("CROSS_TENANT_REFUSED");
 
-      const mismatchedClient = {
-        ...harness.client,
+      const requestCount = harness.httpRequests.length;
+      await expect(
+        updateTenantSettingsWithReadback(
+          harness.client,
+          uninvitedTenant.id,
+          {
+            name: "Unrelated draft",
+            activeDrivers: "50",
+            monthlyBookings: "812",
+            monthlyApiCalls: "80000",
+            enabledModules: [...demoTenant.enabledModules],
+          },
+          undefined,
+          demoTenant,
+        ),
+      ).rejects.toThrow("CROSS_TENANT_REFUSED");
+      expect(harness.httpRequests).toHaveLength(requestCount);
+
+      const mismatchedClient = Object.assign(harness.client, {
         getPlatformTenant: async () =>
           ({
             ...demoTenant,
             id: "tenant-hijacked-999",
           }) as PlatformAdminTenantRecord,
         activateTenant: async () => demoTenant,
-      };
+      });
 
       await expect(
         activateTenantWithReadback(mismatchedClient, "tenant-demo-001"),

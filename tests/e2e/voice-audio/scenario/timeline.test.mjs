@@ -127,7 +127,9 @@ for (const [caseId, ...turns] of [
   ["VA-C04", "utt_c04_01"],
   ["VA-C05", "utt_c05_01"],
   ["VA-C09", "utt_c09_01"],
+  ["VA-C11", "utt_c11_01", "utt_c11_02"],
   ["VA-H03", "utt_h03_01"],
+  ["VA-H04", "utt_h04_01", "utt_h04_02"],
   ["VA-H05", "utt_h05_01"],
   ["VA-H08", "utt_h08_01"],
   ["VA-G01", "utt_g01_01", "utt_g01_02"],
@@ -193,9 +195,15 @@ for (const [caseId, gaps, ...turns] of [
   ["VA-B08", { utt_b08_01: 1 }, "utt_b08_02"],
   ["VA-B09", { utt_b09_02: 3 }, "utt_b09_01"],
   ["VA-B10", { utt_b10_01: 1 }, "utt_b10_02"],
-  ["VA-H04", { utt_h04_02: 2 }, "utt_h04_01"],
+  // Reviewed lines of scripts that also hold a stage cue. The other turns are
+  // two lines in one, background sound, Taiwanese or not yet understandable.
+  ["VA-B05", { utt_b05_01: 1, utt_b05_02: 2 }, "utt_b05_03"],
+  ["VA-C06", { utt_c06_01: 1 }, "utt_c06_02"],
+  ["VA-C10", { utt_c10_01: 2, utt_c10_02: 3 }, "utt_c10_03"],
+  ["VA-H01", { utt_h01_02: 2 }, "utt_h01_01"],
+  ["VA-M02", { utt_m02_01: 1, utt_m02_02: 2 }, "utt_m02_03"],
 ]) {
-  test(`${caseId} binds its verified DEV-3 turn and stays blocked on remaining missing turns`, () => {
+  test(`${caseId} binds its verified turn and stays blocked on remaining missing turns`, () => {
     const plan = compileCase(caseId, realPlaybackIndex);
     assert.equal(plan.readiness, "blocked");
     assert.deepEqual(
@@ -214,12 +222,12 @@ for (const [caseId, gaps, ...turns] of [
 }
 
 test("a case without corpus speech reports every caller turn as a real gap", () => {
-  const plan = compileCase("VA-B05", realPlaybackIndex);
+  const plan = compileCase("VA-M07", realPlaybackIndex);
   assert.equal(plan.readiness, "blocked");
   assert.deepEqual(plan.media_plan, []);
   assert.deepEqual(
     plan.gaps,
-    ["utt_b05_01", "utt_b05_02", "utt_b05_03"].map((turn_id, i) => ({
+    ["utt_m07_01", "utt_m07_02", "utt_m07_03"].map((turn_id, i) => ({
       step: i + 1,
       turn_id,
       reason: "no_playback_asset_for_case_turn",

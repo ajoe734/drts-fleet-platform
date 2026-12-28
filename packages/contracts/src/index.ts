@@ -7821,6 +7821,11 @@ export interface UpdatePlatformTenantSettingsCommand {
   name?: string;
   enabledModules?: PlatformTenantModule[];
   quotas?: Partial<PlatformTenantQuotaSummary>;
+  /** Original values for fields changed in an existing settings form. */
+  expectedSettings?: Pick<
+    UpdatePlatformTenantSettingsCommand,
+    "name" | "enabledModules" | "quotas"
+  >;
 }
 
 export type PlatformAdminUserRole =

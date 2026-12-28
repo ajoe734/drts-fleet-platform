@@ -3040,6 +3040,16 @@ export class VoiceBookingController {
       );
       const result = await gateway.executeToolCall(body);
       return toApiSuccessEnvelope(result, requestId);
+    } catch (error) {
+      // Expected once the caller has hung up, so say it. A plain Error becomes
+      // a 500 without a reason, like any fault of the server.
+      if (error instanceof Error && error.message === "voice_session_not_owner")
+        throw new ApiRequestError(
+          409,
+          "VOICE_SESSION_NOT_OWNER",
+          "voice_session_not_owner: this call has ended or has another owner.",
+        );
+      throw error;
     } finally {
       cleanup();
     }

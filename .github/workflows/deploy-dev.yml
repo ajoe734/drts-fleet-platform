@@ -1893,6 +1893,28 @@ jobs:
             --max-instances 1 \
             --project "${{ needs.prepare.outputs.project_id }}"
 
+      - name: Resolve Referral standalone passenger entry
+        id: referral_standalone
+        run: |
+          set -euo pipefail
+          # Use the current passenger service for public dev or its browser
+          # front door for private dev. Leave the fallback unset until available.
+          passenger_app_cloud_run_origin="$(gcloud run services describe "${{ needs.prepare.outputs.passenger_app_service }}" \
+            --region "${{ needs.prepare.outputs.region }}" \
+            --project "${{ needs.prepare.outputs.project_id }}" \
+            --format='value(status.url)' 2>/dev/null || true)"
+          referral_passenger_origin=""
+          if [[ "${{ needs.prepare.outputs.passenger_app_exposure_flag }}" == "--allow-unauthenticated" ]]; then
+            referral_passenger_origin="$passenger_app_cloud_run_origin"
+          elif [[ -n "${DEV_PAX_BUREAU_ENTRY_HOST:-}" ]]; then
+            referral_passenger_origin="https://${DEV_PAX_BUREAU_ENTRY_HOST}"
+          fi
+          if [[ -n "$referral_passenger_origin" && ! "$referral_passenger_origin" =~ ^https://[a-z0-9.-]+$ ]]; then
+            echo "::error::Referral standalone passenger origin must be a bare HTTPS origin: $referral_passenger_origin"
+            exit 1
+          fi
+          echo "env=${referral_passenger_origin:+@REFERRAL_EMBED_STANDALONE_URL=${referral_passenger_origin}/login}" >> "$GITHUB_OUTPUT"
+
       - name: Deploy — referral-embed-web
         run: |
           IMAGE="${{ needs.prepare.outputs.registry }}/referral-embed-web:${{ needs.build-push.outputs.image_tag }}"
@@ -1904,7 +1926,7 @@ jobs:
             --ingress all \
             --service-account "${{ needs.prepare.outputs.runtime_service_account }}" \
             --set-secrets "${{ steps.api_secrets.outputs.referral_embed }}" \
-            --set-env-vars "${{ steps.web_env.outputs.vars }}@REFERRAL_EMBED_DEMO=true@REFERRAL_EMBED_DEFAULT_ENTRY_SLUG=${{ needs.prepare.outputs.referral_embed_entry_slug }}@REFERRAL_EMBED_ALLOWED_HOSTS=app.fabrikam-living.example app-stg.fabrikam-living.example ${{ steps.referral_entry_host.outputs.host }}" \
+            --set-env-vars "${{ steps.web_env.outputs.vars }}@REFERRAL_EMBED_DEMO=true@REFERRAL_EMBED_DEFAULT_ENTRY_SLUG=${{ needs.prepare.outputs.referral_embed_entry_slug }}${{ steps.referral_standalone.outputs.env }}@REFERRAL_EMBED_ALLOWED_HOSTS=app.fabrikam-living.example app-stg.fabrikam-living.example ${{ steps.referral_entry_host.outputs.host }}" \
             --allow-unauthenticated \
             --cpu 1 \
             --concurrency 80 \

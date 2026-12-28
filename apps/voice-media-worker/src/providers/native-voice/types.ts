@@ -27,6 +27,26 @@ export const OPENAI_REALTIME_PROTOCOL_VERSION = "v1" as const;
  * that interface was retired (see `OPENAI_REALTIME_MODEL_ID` doc comment). */
 export const OPENAI_REALTIME_GA_MODEL_ID = "gpt-realtime" as const;
 
+/** Replacement GA Realtime model id per `OPENAI_REALTIME_DEPRECATIONS_REF`
+ * (`gpt-realtime` scheduled deprecation 2027-01-20). */
+export const OPENAI_REALTIME_2_1_MODEL_ID = "gpt-realtime-2.1" as const;
+
+export const SUPPORTED_OPENAI_REALTIME_GA_MODEL_IDS = [
+  OPENAI_REALTIME_GA_MODEL_ID,
+  OPENAI_REALTIME_2_1_MODEL_ID,
+] as const;
+
+export type OpenAiRealtimeGaModelId =
+  (typeof SUPPORTED_OPENAI_REALTIME_GA_MODEL_IDS)[number];
+
+export function isSupportedOpenAiRealtimeGaModelId(
+  value: string,
+): value is OpenAiRealtimeGaModelId {
+  return (SUPPORTED_OPENAI_REALTIME_GA_MODEL_IDS as readonly string[]).includes(
+    value,
+  );
+}
+
 export type NativeVoiceCandidateId = "openai_realtime" | "gemini_live";
 export type NativeVoiceAudioFormat = "g711_ulaw" | "g711_alaw" | "pcm16";
 
@@ -41,7 +61,7 @@ export interface NativeVoiceTurnDetection {
 export interface NativeVoiceProfile {
   candidateId: "openai_realtime";
   provider: "openai";
-  modelId: typeof OPENAI_REALTIME_MODEL_ID | typeof OPENAI_REALTIME_GA_MODEL_ID;
+  modelId: typeof OPENAI_REALTIME_MODEL_ID | OpenAiRealtimeGaModelId;
   /** `"ga"` marks the current protocol (`openai-realtime-duplex-session.ts`);
    * the retired `"v1"` beta value is kept only for the UV-EXEC-026 fixture
    * adapter's profile. Neither value is sent as a header for GA sessions. */
@@ -282,7 +302,7 @@ export interface RealtimeResponseDoneEvent {
     status_details?: Record<string, unknown>;
     output: Array<{
       id: string;
-      type: "message" | "function_call";
+      type: "message" | "function_call" | "reasoning";
       role?: "assistant";
       name?: string;
       call_id?: string;
@@ -296,6 +316,12 @@ export interface RealtimeResponseDoneEvent {
         cached_tokens: number;
         text_tokens: number;
         audio_tokens: number;
+        cached_tokens_details?: {
+          text_tokens?: number;
+          audio_tokens?: number;
+          image_tokens?: number;
+        };
+        image_tokens?: number;
       };
       output_token_details?: {
         text_tokens: number;
@@ -403,6 +429,9 @@ export interface OpenAiRealtimeGaSessionConfig {
   tool_choice?: "auto" | "none" | "required" | { type: "function"; name: string };
   temperature?: number;
   max_output_tokens?: number | "inf";
+  reasoning?: {
+    effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
+  };
   audio?: {
     input?: OpenAiRealtimeGaSessionAudioInput;
     output?: OpenAiRealtimeGaSessionAudioOutput;
@@ -456,6 +485,7 @@ export interface OpenAiRealtimeGaSessionResponseMetadata {
   id?: string;
   object?: "realtime.session";
   expires_at?: number;
+  model?: string;
 }
 
 export interface OpenAiRealtimeGaSessionCreatedEvent {

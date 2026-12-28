@@ -233,6 +233,12 @@
       "status": "active"
     },
     {
+      "id": "voice-provider-comparison",
+      "pattern": "^tools/voice-provider-comparison/",
+      "classification": "test_only",
+      "status": "active"
+    },
+    {
       "id": "dev-ops-enablement-tools",
       "pattern": "^tools/dev-ops-enablement/",
       "classification": "development_tool",

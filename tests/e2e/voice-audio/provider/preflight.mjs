@@ -63,15 +63,28 @@ const controllerShape = shape({
 // passes the same region to both the Cloud Run Job and the Gemini endpoint.
 export const PRICED_JOB_REGION = "us-central1";
 
-function pricedProfile({ provider, model, protocol, region }) {
-  if (region !== PRICED_JOB_REGION) return false;
-  return (
-    (provider === "gemini_live" &&
-      model === "gemini-live-2.5-flash-native-audio" &&
-      protocol === "v1beta1") ||
-    (provider === "openai_realtime" &&
-      model === "gpt-realtime" &&
-      protocol === "ga")
+export const PINNED_PRICED_PROFILES = Object.freeze([
+  Object.freeze({
+    provider: "gemini_live",
+    model: "gemini-live-2.5-flash-native-audio",
+    protocol: "v1beta1",
+    region: PRICED_JOB_REGION,
+  }),
+  Object.freeze({
+    provider: "openai_realtime",
+    model: "gpt-realtime",
+    protocol: "ga",
+    region: PRICED_JOB_REGION,
+  }),
+]);
+
+export function isPricedProfile(scope) {
+  if (!scope || scope.region !== PRICED_JOB_REGION) return false;
+  return PINNED_PRICED_PROFILES.some(
+    (profile) =>
+      scope.provider === profile.provider &&
+      scope.model === profile.model &&
+      scope.protocol === profile.protocol,
   );
 }
 
@@ -84,7 +97,7 @@ function estimate({ scope, cases }) {
   if (cap <= 0 || cap > MAX_DISPATCH_BUDGET_USD * 1_000_000) {
     return denied("invalid_cost_ceiling");
   }
-  if (scope.pricingSha256 !== pricingSha256 || !pricedProfile(scope)) {
+  if (scope.pricingSha256 !== pricingSha256 || !isPricedProfile(scope)) {
     return denied("budget_unverified");
   }
   // dry_run prices compute alone. This pure calculator must price the
