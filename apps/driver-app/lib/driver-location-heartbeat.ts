@@ -138,6 +138,7 @@ type PersistedLocationSampleBoundary = {
   priorDriverLastSampleTimestampMs: number | null;
   driverSwitchMinSampleTimestampMs: number | null;
   driverSwitchPriorSampleMaxTimestampMs: number | null;
+  driverSwitchClockCorrected?: boolean;
 };
 
 type PreHydrationBoundaryEvent =
@@ -156,6 +157,7 @@ let priorDriverEndedAtMs: number | null = null;
 let priorDriverLastSampleTimestampMs: number | null = null;
 let driverSwitchMinSampleTimestampMs: number | null = null;
 let driverSwitchPriorSampleMaxTimestampMs: number | null = null;
+let driverSwitchClockCorrected = false;
 let boundaryHydrated = false;
 let requireFreshSampleOnSignIn = false;
 let boundaryHydrationPromise: Promise<void> | null = null;
@@ -189,6 +191,7 @@ function snapshotLocationSampleBoundary(): PersistedLocationSampleBoundary {
     priorDriverLastSampleTimestampMs,
     driverSwitchMinSampleTimestampMs,
     driverSwitchPriorSampleMaxTimestampMs,
+    driverSwitchClockCorrected,
   };
 }
 
@@ -211,6 +214,8 @@ function isValidSampleBoundary(
     saved.priorDriverEndedAtMs !== null;
   return (
     (signedIn || signedOut) &&
+    (saved.driverSwitchClockCorrected === undefined ||
+      typeof saved.driverSwitchClockCorrected === "boolean") &&
     (saved.driverSwitchPriorSampleMaxTimestampMs === null ||
       saved.driverSwitchMinSampleTimestampMs !== null) &&
     [
@@ -224,6 +229,28 @@ function isValidSampleBoundary(
         ms === null || (typeof ms === "number" && Number.isFinite(ms) && ms > 0),
     )
   );
+}
+
+function correctFutureDriverSwitch(now: number): boolean {
+  if (
+    (driverSwitchMinSampleTimestampMs === null ||
+      driverSwitchMinSampleTimestampMs <= now) &&
+    (driverSwitchPriorSampleMaxTimestampMs === null ||
+      driverSwitchPriorSampleMaxTimestampMs <= now)
+  ) {
+    return false;
+  }
+  // The old clock can no longer order samples across this switch. Start at
+  // now (inclusive), keeping a real prior fix at that same instant excluded.
+  driverSwitchMinSampleTimestampMs = now;
+  if (
+    driverSwitchPriorSampleMaxTimestampMs !== null &&
+    driverSwitchPriorSampleMaxTimestampMs > now
+  ) {
+    driverSwitchPriorSampleMaxTimestampMs = null;
+  }
+  driverSwitchClockCorrected = true;
+  return true;
 }
 
 function applySessionDriverTransitionInMemory(
@@ -246,6 +273,7 @@ function applySessionDriverTransitionInMemory(
   if (lastObservedDriverId !== null && lastObservedDriverId !== nextDriverId) {
     driverSwitchMinSampleTimestampMs = atMs;
     driverSwitchPriorSampleMaxTimestampMs = lastObservedSampleTimestampMs;
+    driverSwitchClockCorrected = false;
     priorDriverIdBeforeLogout = null;
     priorDriverEndedAtMs = null;
     priorDriverLastSampleTimestampMs = null;
@@ -261,6 +289,7 @@ function applySessionDriverTransitionInMemory(
         atMs,
       );
       driverSwitchPriorSampleMaxTimestampMs = priorDriverLastSampleTimestampMs;
+      driverSwitchClockCorrected = false;
     }
     priorDriverIdBeforeLogout = null;
     priorDriverEndedAtMs = null;
@@ -372,6 +401,7 @@ function ensureLocationSampleBoundaryLoaded(): Promise<void> {
           priorDriverLastSampleTimestampMs,
           driverSwitchMinSampleTimestampMs,
           driverSwitchPriorSampleMaxTimestampMs,
+          driverSwitchClockCorrected = false,
         } = saved);
         lastPersistedBoundaryJson = JSON.stringify(
           snapshotLocationSampleBoundary(),
@@ -399,7 +429,7 @@ function ensureLocationSampleBoundaryLoaded(): Promise<void> {
     }
 
     boundaryHydrated = true;
-    if (changedAfterLoad) {
+    if (correctFutureDriverSwitch(Date.now()) || changedAfterLoad) {
       persistLocationSampleBoundaryNow();
     }
   })().finally(() => {
@@ -427,7 +457,8 @@ function noteSessionDriverTransition(rawNextDriverId: string | null) {
     void ensureLocationSampleBoundaryLoaded();
     return;
   }
-  if (applySessionDriverTransitionInMemory(nextDriverId, atMs)) {
+  const changed = applySessionDriverTransitionInMemory(nextDriverId, atMs);
+  if (correctFutureDriverSwitch(atMs) || changed) {
     persistLocationSampleBoundaryNow();
   }
 }
@@ -464,8 +495,17 @@ function isLocationObjectAllowedForCurrentDriver(
     return true;
   }
 
+  const now = Date.now();
+  if (correctFutureDriverSwitch(now)) {
+    persistLocationSampleBoundaryNow();
+  }
   const ts = location.timestamp;
   if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) {
+    return false;
+  }
+
+  // A cached fix from the previous driver can still carry the old clock.
+  if (driverSwitchClockCorrected && ts > now) {
     return false;
   }
 
