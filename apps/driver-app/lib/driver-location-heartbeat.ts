@@ -71,16 +71,15 @@ type HeartbeatTrackingContext = {
 };
 
 type TrackingTarget = HeartbeatTrackingContext & {
-  driverId: string | null;
+  session: DriverSessionIdentity;
   requireBackground: boolean;
   /** False for automatic checks: they read the permission but never ask. */
   mayRequestPermissions: boolean;
 };
 
 type DriverSessionIdentity = {
-  provisioned: boolean;
   sessionEpoch: number | null;
-  driverId: string | null;
+  driverId: string;
 };
 
 type PermissionSnapshot = {
@@ -115,7 +114,6 @@ const listeners = new Set<HeartbeatListener>();
 let activeTaskId: string | null = null;
 let activeVehicleId: string | null = null;
 let activeTaskStatus: string | null = null;
-let activeDriverId: string | null = null;
 let latestUpdate: HeartbeatLocationUpdate | null = null;
 let latestUpdateOwnerDriverId: string | null = null;
 let heartbeatQueue = Promise.resolve();
@@ -720,29 +718,24 @@ function safeGetDriverId(): string | null {
     if (!safeIsDriverIdentityProvisioned()) {
       return null;
     }
-    return typeof driverApiClient.getDriverId === "function"
-      ? driverApiClient.getDriverId()
-      : null;
+    const driverId = driverApiClient.getDriverId();
+    return driverId.trim() || null;
   } catch {
     return null;
   }
 }
 
-function readCurrentSessionIdentity(): DriverSessionIdentity {
-  const provisioned = safeIsDriverIdentityProvisioned();
-  return {
-    provisioned,
-    sessionEpoch: safeGetDriverSessionEpoch(),
-    driverId: provisioned ? safeGetDriverId() : null,
-  };
+function readCurrentSessionIdentity(): DriverSessionIdentity | null {
+  const driverId = safeGetDriverId();
+  return driverId ? { driverId, sessionEpoch: safeGetDriverSessionEpoch() } : null;
 }
 
 function isSameSessionIdentity(
   a: DriverSessionIdentity,
-  b: DriverSessionIdentity,
+  b: DriverSessionIdentity | null,
 ): boolean {
   return (
-    a.provisioned === b.provisioned &&
+    b !== null &&
     a.sessionEpoch === b.sessionEpoch &&
     a.driverId === b.driverId
   );
@@ -774,7 +767,7 @@ function resolveSessionEpochSubscriber():
 }
 
 function resetLocationStateForSessionChange() {
-  noteSessionDriverTransition(readCurrentSessionIdentity().driverId);
+  noteSessionDriverTransition(safeGetDriverId());
   sessionLocationGeneration += 1;
   latestUpdate = null;
   latestUpdateOwnerDriverId = null;
@@ -1007,7 +1000,7 @@ function shouldQueueHeartbeat(
 
 function emitLocationUpdate(
   update: HeartbeatLocationUpdate,
-  ownerDriverId: string | null = activeDriverId ?? safeGetDriverId(),
+  ownerDriverId: string | null = activeTrackingSession?.driverId ?? safeGetDriverId(),
 ) {
   latestUpdate = update;
   latestUpdateOwnerDriverId = ownerDriverId;
@@ -1094,8 +1087,8 @@ function queueHeartbeat(
   }
 
   const expectedSessionGeneration = sessionLocationGeneration;
-  const expectedSession = readCurrentSessionIdentity();
-  const expectedDriverId = activeDriverId ?? expectedSession.driverId;
+  const expectedSession = activeTrackingSession ?? readCurrentSessionIdentity();
+  if (!expectedSession) return;
   lastHeartbeatQueuedAtMs = recordedAtMs;
   lastHeartbeatQueuedCoord = {
     latitude: update.latitude,
@@ -1113,7 +1106,7 @@ function queueHeartbeat(
         return;
       }
       await enqueueDriverLocationEvent({
-        ...(expectedDriverId ? { driverId: expectedDriverId } : {}),
+        driverId: expectedSession.driverId,
         taskId,
         vehicleId,
         recordedAt: update.recordedAt,
@@ -1168,7 +1161,6 @@ function resetHeartbeatContext(options?: { clearLatestUpdate?: boolean }) {
   activeTaskId = null;
   activeVehicleId = null;
   activeTaskStatus = null;
-  activeDriverId = null;
   activeTrackingSession = null;
   activeTrackingSessionGeneration = 0;
   transportMode = "none";
@@ -1236,7 +1228,7 @@ if (!TaskManager.isTaskDefined(DRIVER_LOCATION_TASK_NAME)) {
       }
 
       const update = toHeartbeatLocationUpdate(selectedLocation);
-      emitLocationUpdate(update, activeDriverId);
+      emitLocationUpdate(update, activeTrackingSession.driverId);
       queueHeartbeat(update, "background");
     },
   );
@@ -1487,7 +1479,7 @@ export async function stopDriverLocationHeartbeat(options?: {
 
 function isSameTrackingTarget(a: TrackingTarget, b: TrackingTarget): boolean {
   return (
-    a.driverId === b.driverId &&
+    isSameSessionIdentity(a.session, b.session) &&
     a.taskId === b.taskId &&
     a.vehicleId === b.vehicleId &&
     a.taskStatus === b.taskStatus &&
@@ -1500,7 +1492,7 @@ function isCompatibleReplacementTarget(
   replacement: TrackingTarget,
 ): boolean {
   return (
-    previous.driverId === replacement.driverId &&
+    isSameSessionIdentity(previous.session, replacement.session) &&
     previous.taskId === replacement.taskId &&
     previous.requireBackground === replacement.requireBackground
   );
@@ -1581,9 +1573,8 @@ async function runApplyHeartbeatTracking(
   applyEpoch: number,
   entry: InFlightApply,
 ): Promise<HeartbeatSyncResult> {
-  const applySession = readCurrentSessionIdentity();
+  const applySession = target.session;
   const applySessionGeneration = sessionLocationGeneration;
-  const resolvedDriverId = target.driverId ?? applySession.driverId;
   const isStaleApply = () =>
     applyEpoch !== trackingMutationEpoch ||
     applySessionGeneration !== sessionLocationGeneration ||
@@ -1614,6 +1605,8 @@ async function runApplyHeartbeatTracking(
       activeTaskId = target.taskId;
       activeVehicleId = target.vehicleId;
       activeTaskStatus = target.taskStatus;
+      activeTrackingSession = applySession;
+      activeTrackingSessionGeneration = applySessionGeneration;
       transportMode = "foreground";
       stopForegroundLocationSubscription();
       installReviewLocationProducer();
@@ -1690,8 +1683,7 @@ async function runApplyHeartbeatTracking(
       permissionResult.message === null ? "background" : "foreground";
     if (
       latestUpdateOwnerDriverId !== null &&
-      resolvedDriverId !== null &&
-      latestUpdateOwnerDriverId !== resolvedDriverId
+      latestUpdateOwnerDriverId !== applySession.driverId
     ) {
       latestUpdate = null;
       latestUpdateOwnerDriverId = null;
@@ -1710,8 +1702,6 @@ async function runApplyHeartbeatTracking(
     activeTaskId = target.taskId;
     activeVehicleId = target.vehicleId;
     activeTaskStatus = target.taskStatus;
-    noteSessionDriverTransition(resolvedDriverId);
-    activeDriverId = resolvedDriverId;
     activeTrackingSession = applySession;
     activeTrackingSessionGeneration = applySessionGeneration;
     transportMode = nextTransportMode;
@@ -1729,7 +1719,7 @@ async function runApplyHeartbeatTracking(
           return;
         }
         const update = toHeartbeatLocationUpdate(position);
-        emitLocationUpdate(update, resolvedDriverId);
+        emitLocationUpdate(update, applySession.driverId);
         queueHeartbeat(update, "foreground");
       },
     );
@@ -1811,7 +1801,7 @@ async function runApplyHeartbeatTracking(
 
     await seedLatestLocation(isStaleApply, {
       mayShowUserSettingsDialog: target.mayRequestPermissions,
-      ownerDriverId: resolvedDriverId,
+      ownerDriverId: applySession.driverId,
     });
     if (isStaleApply()) {
       return resolveSupersededApplyResult(target);
@@ -1887,30 +1877,28 @@ export async function syncDriverLocationHeartbeat(
     requestPermissions?: boolean;
   },
 ): Promise<HeartbeatSyncResult> {
-  // A trip screen can finish loading after another driver has signed in.
-  // Even a completed task from that screen must not stop the new driver's trip.
-  const sessionDriverId = safeGetDriverId();
-  if (task && sessionDriverId && task.driverId?.trim() !== sessionDriverId) {
-    return { status: "idle", message: null, latestUpdate: null };
-  }
-  const nextTaskStatus = task?.status?.trim() || (task ? "on_trip" : null);
-  if (!task || !shouldTrackTask(nextTaskStatus)) {
-    await stopDriverLocationHeartbeat();
-    return {
-      status: "idle",
-      message: null,
-      latestUpdate,
-    };
+  if (task) {
+    // A trip screen can retry after sign-out or a driver switch. Check the
+    // live session before starting a trip or stopping one for a completed task.
+    const session = readCurrentSessionIdentity();
+    if (!session || task.driverId?.trim() !== session.driverId) {
+      return { status: "idle", message: null, latestUpdate: null };
+    }
+    const taskStatus = task.status?.trim() || "on_trip";
+    if (shouldTrackTask(taskStatus)) {
+      return applyHeartbeatTracking({
+        session,
+        taskId: task.taskId,
+        vehicleId: task.vehicleId ?? null,
+        taskStatus,
+        requireBackground: false,
+        mayRequestPermissions: options?.requestPermissions ?? true,
+      });
+    }
   }
 
-  return applyHeartbeatTracking({
-    driverId: sessionDriverId ?? task.driverId,
-    taskId: task.taskId,
-    vehicleId: task.vehicleId ?? null,
-    taskStatus: nextTaskStatus,
-    requireBackground: false,
-    mayRequestPermissions: options?.requestPermissions ?? true,
-  });
+  await stopDriverLocationHeartbeat();
+  return { status: "idle", message: null, latestUpdate };
 }
 
 /**
@@ -1923,8 +1911,10 @@ export async function syncDriverLocationHeartbeat(
 export async function syncDriverOnlineAvailableHeartbeat(options?: {
   requestPermissions?: boolean;
 }): Promise<HeartbeatSyncResult> {
+  const session = readCurrentSessionIdentity();
+  if (!session) return { status: "idle", message: null, latestUpdate: null };
   return applyHeartbeatTracking({
-    driverId: safeGetDriverId(),
+    session,
     taskId: null,
     vehicleId: null,
     taskStatus: null,
