@@ -9,7 +9,9 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, after } from "node:test";
-import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { geocode } from "../faults/isolated/api-preload.mjs";
+import { bookingGeoEnvironment, isolatedSystem } from "./isolated-wiring.mjs";
 import {
   encodeWavPcm16,
   linear16SampleToUlaw,
@@ -19,6 +21,8 @@ import { readCapture } from "../asterisk/isolated/capture.mjs";
 import { encodeRtpPacket } from "../sip-to-llm-sim/sip-rtp-ua.mjs";
 import {
   readBookingCapture,
+  readPairedRecording,
+  confirmedBooking,
   bookingDisclosure,
   readRecordingEvidence,
   completeDtmf,
@@ -857,110 +861,47 @@ import {
     ],
   ];
 
-  // The production SELECT runs unchanged. SQLite only simulates xmin, the
-  // database name, JSONB decoding, bigint strings, booleans and timestamps.
+  // Exercise row validation separately. The actual joins, transaction IDs
+  // and session state are exercised on migrated PostgreSQL by run-isolated.
   async function sample(count, edit = () => {}, channel = channelId) {
-    const db = new DatabaseSync(":memory:");
-    try {
-      db.function(
-        "current_database",
-        () => "voice_audio_" + fixture.runId.replaceAll("-", ""),
-      );
-      db.exec(`ATTACH ':memory:' AS voice; ATTACH ':memory:' AS crm;
-      CREATE TABLE voice.session (voice_session_id, call_id, provider_account_id, provider_call_id, resource_scope_id, line_binding_id, route_profile_id, route_profile_version, session_version, last_applied_control_sequence, lease_epoch, control_owner, dialog_state, media_state, xmin);
-      CREATE TABLE crm.phase1_call_sessions(call_id);
-      CREATE TABLE voice.call_leg (voice_session_id, leg_id, provider_account_id, provider_leg_id, media_epoch, leg_role, started_at, ended_at);
-      CREATE TABLE voice.route_profile (profile_id, version, recording_policy);
-      CREATE TABLE voice.session_event (voice_session_id, leg_id, provider_account_id, media_epoch, lease_epoch, source, event_type, source_event_id, occurred_at, sequence, payload, xmin);`);
-      const add = (table, ...values) =>
-        db
-          .prepare(
-            "INSERT INTO " +
-              table +
-              " VALUES (" +
-              values.map(() => "?").join() +
-              ")",
-          )
-          .run(...values);
-      add(
-        "voice.session",
-        id(5),
-        "crm",
-        "spike-endpoint",
-        channelId,
-        id(2),
-        id(3),
-        id(4),
-        1,
-        10 + count,
-        4 + count,
-        2,
-        "ai",
-        "admitted",
-        "active",
-        count,
-      );
-      add("crm.phase1_call_sessions", "crm");
-      add(
-        "voice.call_leg",
-        id(5),
-        id(6),
-        "spike-endpoint",
-        channelId,
-        0,
-        "inbound_carrier",
-        ts(0),
-        null,
-      );
-      add("voice.route_profile", id(4), 1, JSON.stringify(policy));
-      const items = structuredClone(events.slice(0, count));
-      items.forEach(([type, key, payload], i) =>
-        add(
-          "voice.session_event",
-          id(5),
-          id(6),
-          "spike-endpoint",
-          0,
-          2,
-          "voice_pbx_recording",
-          type,
-          key,
-          ts(i + 1),
-          5 + i,
-          JSON.stringify(payload),
-          i + 1,
-        ),
-      );
-      edit(db);
-      const database = {
-        async query(sql, params) {
-          const args = Object.fromEntries(
-            params.map((v, i) => ["$" + (i + 1), v]),
-          );
-          return {
-            rows: db
-              .prepare(sql)
-              .all(args)
-              .map((r) => ({
-                ...r,
-                payload: JSON.parse(r.payload),
-                recording_policy: JSON.parse(r.recording_policy),
-                bound: r.bound === 1,
-                same_write: r.same_write === 1,
-                occurred_at: new Date(r.occurred_at),
-                sequence: String(r.sequence),
-              })),
-          };
-        },
-      };
-      return await readRecordingEvidence(
-        { database, runId: fixture.runId },
-        fixture,
-        channel,
-      );
-    } finally {
-      db.close();
-    }
+    const rows = events
+      .slice(0, count)
+      .map(([event_type, source_event_id, payload], i) => ({
+        event_type,
+        source_event_id,
+        payload: structuredClone(payload),
+        recording_policy: structuredClone(policy),
+        voice_session_id: id(5),
+        call_id: "crm",
+        provider_call_id: channelId,
+        leg_id: id(6),
+        session_version: 10 + count,
+        last_applied_control_sequence: 4 + count,
+        bound: true,
+        same_write: i + 1 === count,
+        occurred_at: new Date(ts(i + 1)),
+        sequence: String(5 + i),
+      }));
+    edit(rows);
+    const database = {
+      async query(_sql, args) {
+        assert.deepEqual(args, [
+          fixture.providerAccountId,
+          channel,
+          fixture.scopeId,
+          fixture.lineBindingId,
+          fixture.routeProfileId,
+          fixture.routeProfileVersion,
+          "voice_audio_" + fixture.runId.replaceAll("-", ""),
+        ]);
+        return { rows: channel === channelId ? rows : [] };
+      },
+    };
+    return readRecordingEvidence(
+      { database, runId: fixture.runId },
+      fixture,
+      channel,
+    );
   }
 
   for (const count of [0, 1, 2, 3]) {
@@ -1025,37 +966,25 @@ import {
       sessionVersion: 13,
     });
   });
-  for (const [name, sql] of Object.entries({
-    stale: "UPDATE voice.session SET xmin=42,session_version=14",
-    advanced: "UPDATE voice.session SET last_applied_control_sequence=8",
-    missing: "DELETE FROM voice.session_event WHERE sequence=6",
-    duplicate:
-      "INSERT INTO voice.session_event SELECT * FROM voice.session_event WHERE sequence=5",
-    wrong_leg: "UPDATE voice.session_event SET leg_id='other' WHERE sequence=6",
-    wrong_epoch:
-      "UPDATE voice.session_event SET media_epoch=1 WHERE sequence=5",
-    wrong_lease:
-      "UPDATE voice.session_event SET lease_epoch=1 WHERE sequence=7",
-    wrong_source:
-      "UPDATE voice.session_event SET source='fake' WHERE sequence=7",
-    wrong_marker:
-      "UPDATE voice.session_event SET source_event_id='other' WHERE sequence=7",
-    early_tone:
-      "UPDATE voice.session_event SET payload=json_set(payload,'$.durationMs',1000) WHERE sequence=6",
-    wrong_digit:
-      "UPDATE voice.session_event SET payload=json_set(payload,'$.digit','0') WHERE sequence=6",
-    switch_changed:
-      "UPDATE voice.session_event SET payload=json_set(payload,'$.asteriskId','other') WHERE sequence=7",
-    late_playback:
-      "UPDATE voice.session_event SET payload=json_set(payload,'$.recordingWindow.endMs',1001) WHERE sequence=7",
-    unapproved_asset:
-      "UPDATE voice.route_profile SET recording_policy=json_set(recording_policy,'$.pairedDisclosureAudio.sha256','other')",
+  for (const [name, edit] of Object.entries({
+    stale: (r) => (r[2].same_write = false),
+    advanced: (r) => (r[2].last_applied_control_sequence = 8),
+    missing: (r) => r.splice(1, 1),
+    duplicate: (r) => r.push(r[0]),
+    wrong_leg: (r) => (r[1].leg_id = "other"),
+    wrong_call: (r) => (r[2].call_id = "other"),
+    wrong_session: (r) => (r[1].voice_session_id = id(8)),
+    wrong_source_or_epoch: (r) => (r[2].bound = false),
+    wrong_marker: (r) => (r[2].source_event_id = "other"),
+    early_tone: (r) => (r[1].payload.durationMs = 1000),
+    wrong_digit: (r) => (r[1].payload.digit = "0"),
+    switch_changed: (r) => (r[2].payload.asteriskId = "other"),
+    late_playback: (r) => (r[2].payload.recordingWindow.endMs = 1001),
+    unapproved_asset: (r) =>
+      (r[0].recording_policy.pairedDisclosureAudio.sha256 = "other"),
   })) {
     test("reject " + name, async () =>
-      assert.rejects(
-        sample(3, (db) => db.exec(sql)),
-        /invalid_recording_evidence/,
-      ),
+      assert.rejects(sample(3, edit), /invalid_recording_evidence/),
     );
   }
 }
@@ -1202,3 +1131,355 @@ import {
       );
   });
 }
+
+const digest = (value) => createHash("sha256").update(value).digest("hex");
+
+// Only the storage boundary is a double. Seal the fixture through the
+// Worker's own segment metadata and final manifest writers.
+async function pairedFixture() {
+  const modules = isolatedSystem.loadProduct().loadCallModules();
+  const objects = [];
+  const now = "2026-12-26T00:00:02.000Z";
+  const store = new modules.ObjectStoreRecorderObjectStore({
+    async putObjectVersion(key, body, metadata) {
+      const versionId = "v" + objects.length;
+      const headers = Object.fromEntries(
+        Object.entries(metadata).map(([k, v]) => [
+          "x-amz-meta-" + k.toLowerCase(),
+          v,
+        ]),
+      );
+      objects.push({
+        key,
+        body: Buffer.from(body),
+        versionId,
+        metadata: headers,
+        storedAt: Date.parse(now),
+      });
+      return { versionId, storedAt: now };
+    },
+    async getObjectVersion(key, versionId) {
+      const obj = objects.find(
+        (o) => o.key === key && o.versionId === versionId,
+      );
+      const metadata = Object.fromEntries(
+        Object.entries(obj.metadata).map(([k, v]) => [
+          k.slice("x-amz-meta-".length),
+          v,
+        ]),
+      );
+      return { ...obj, metadata, storedAt: now };
+    },
+  });
+  const scope = {
+    brandId: "brand",
+    callId: "call",
+    legId: "leg",
+    recordingId: digest(JSON.stringify(["session", "leg"])),
+  };
+  const audio = Buffer.alloc(8000, 49);
+  const disclosure = {
+    voiceSessionId: "session",
+    carrierLegId: scope.legId,
+    callId: scope.callId,
+    captureId: "capture",
+    captureStartedAt: "2026-12-26T00:00:00.000Z",
+    audioSha256: digest(audio),
+    startMs: 200,
+    endMs: 1200,
+  };
+  const closure = {
+    closedEventId: "end",
+    endedAt: now,
+    endMs: 2000,
+    checkpointRefs: [],
+  };
+  const segments = [];
+  for (const channel of ["inbound", "outbound"]) {
+    const bytes = Buffer.alloc(32000);
+    if (channel === "outbound")
+      Buffer.from(ulawToPcm16Le(audio)).copy(bytes, 3200);
+    const metadata = {
+      ...scope,
+      channel,
+      source: "recording_fork",
+      startMs: 0,
+      endMs: closure.endMs,
+      utcStart: disclosure.captureStartedAt,
+      utcEnd: now,
+      checksum: digest(bytes),
+      byteLength: bytes.length,
+    };
+    const ref = await store.putRecordingImmutable(metadata, bytes);
+    delete metadata.source;
+    segments.push({ ...metadata, ...ref });
+  }
+  const manifestRef = await new modules.FinalRecordingManifests(
+    new modules.ImmutableRecordingManifests(store),
+    { resolve: async () => closure },
+  ).seal("synthetic", scope, segments);
+  const final = {
+    scope,
+    recordingId: scope.recordingId,
+    manifestRef,
+    coverage: {
+      startMs: 0,
+      endMs: 2000,
+      channels: ["inbound", "outbound"],
+      closedEventId: "end",
+      endedAt: now,
+    },
+  };
+  return {
+    modules,
+    objects,
+    brandId: scope.brandId,
+    disclosure,
+    audio,
+    recordingRefSha256: digest(manifestRef.objectKey),
+    closureSha256: digest(
+      JSON.stringify({
+        voiceSessionId: "session",
+        pbxCarrierLegId: "leg",
+        endedAt: now,
+        endMs: 2000,
+      }),
+    ),
+    journal: [
+      ...segments.map((payload) => ({ kind: "segment", scope, payload })),
+      { kind: "closure", eventKey: "closure", scope, payload: closure },
+      { kind: "finalized", eventKey: "finalized", scope, payload: final },
+    ],
+  };
+}
+
+test("B01 reads back the actual versions of both tracks, including the exact recorded disclosure", async () => {
+  const { modules, ...fixture } = await pairedFixture();
+  const proof = await readPairedRecording({ modules, ...fixture });
+  assert.equal(proof.durationMs, 2000);
+  assert.equal(proof.inboundSha256, digest(fixture.objects[0].body));
+  assert.equal(proof.outboundSha256, digest(fixture.objects[1].body));
+  assert.equal(proof.manifestSha256, digest(fixture.objects[2].body));
+  for (const change of [
+    (x) => x.objects.shift(),
+    (x) => x.objects.splice(1, 1),
+    (x) => (x.objects[1].versionId = "other"),
+    (x) => (x.objects[0].body[1] ^= 1),
+    (x) => (x.objects[1].metadata["x-amz-meta-legid"] = "other"),
+    (x) => (x.objects[2].body[1] ^= 1),
+    (x) => x.journal.splice(0, 1),
+    (x) => x.journal.pop(),
+    (x) => x.journal.push(x.journal.at(-1)),
+    (x) => (x.journal[0].scope.legId = "other"),
+    (x) => (x.disclosure.callId = "other"),
+    (x) => (x.disclosure.voiceSessionId = "other"),
+    (x) => x.disclosure.startMs++,
+    (x) => x.journal.at(-1).payload.coverage.endMs--,
+    (x) => (x.closureSha256 = digest("other")),
+    (x) => (x.recordingRefSha256 = digest("other")),
+  ]) {
+    const copy = structuredClone(fixture);
+    change(copy);
+    await assert.rejects(
+      readPairedRecording({ modules, ...copy }),
+      undefined,
+      String(change),
+    );
+  }
+});
+
+test("the isolated diagnostic needs all three steps on the same recording and one completed dispatch", () => {
+  const before = {
+    orders: 0,
+    jobs: 0,
+    assignments: 0,
+    tasks: 0,
+    dispatch: 0,
+    receipts: 0,
+    consumed: 0,
+  };
+  const common = {
+    call: digest("caller"),
+    session: digest("session"),
+    closure: digest("closure"),
+    recordingRefSha256: digest("manifest"),
+    paired: {
+      durationMs: 2000,
+      captureSha256: digest("capture"),
+      manifestSha256: digest("manifest body"),
+      versionSha256: digest("version"),
+      inboundSha256: digest("in"),
+      outboundSha256: digest("out"),
+    },
+    settlement: {
+      recording: "completed",
+      recording_error: null,
+      order_bound: true,
+      dispatch: "pending",
+    },
+  };
+  const booking = {
+    ...common,
+    booking: "passed",
+    decision: "confirm",
+    receipt: "succeeded",
+    receivedFrames: 100,
+    uaToPbx: { lostPackets: 0 },
+    pbxToUa: { lostPackets: 0 },
+    before,
+    command: digest("command"),
+    work: digest("work"),
+    order: digest("order"),
+    confirmation: digest("confirmation"),
+    consent: {
+      speechIds: [1, 2],
+      noticeSha256: digest("notice"),
+      disclosureSha256: digest("disclosure"),
+      digit: "1",
+      durationMs: 160,
+      pbxGapMs: 50,
+    },
+  };
+  const dispatch = {
+    ...structuredClone(common),
+    result: { status: "passed" },
+    settlement: {
+      ...common.settlement,
+      dispatch: "completed",
+      dispatch_error: null,
+    },
+    effects: Object.fromEntries(Object.keys(before).map((k) => [k, 1])),
+    offer: {
+      work: "completed",
+      receipt_sha256: booking.command,
+      work_sha256: booking.work,
+      order_sha256: booking.order,
+      confirmation_sha256: booking.confirmation,
+      job_sha256: digest("job"),
+      task_sha256: digest("task"),
+      assignment_sha256: digest("assignment"),
+    },
+  };
+  assert.equal(confirmedBooking(booking, dispatch), true);
+  for (const change of [
+    (b) => delete b.consent,
+    (b) => (b.consent.pbxGapMs = 0),
+    (b) => (b.booking = "blocked"),
+    (b) => b.before.orders++,
+    (b) => delete b.paired,
+    (b) => (b.settlement.recording = "leased"),
+    (_, d) => (d.result.status = "blocked"),
+    (_, d) => (d.settlement.dispatch = "pending"),
+    (_, d) => (d.paired.versionSha256 = digest("other")),
+    (_, d) => (d.recordingRefSha256 = digest("other")),
+    (_, d) => (d.call = digest("other")),
+    (_, d) => (d.offer.order_sha256 = digest("other")),
+    (_, d) => (d.offer.receipt_sha256 = digest("other")),
+    (_, d) => (d.offer.work_sha256 = digest("other")),
+    (_, d) => d.effects.dispatch++,
+    (_, d) => d.effects.jobs++,
+    (_, d) => delete d.offer.task_sha256,
+  ]) {
+    const pair = structuredClone([booking, dispatch]);
+    change(...pair);
+    assert.equal(confirmedBooking(...pair), false, String(change));
+  }
+});
+
+test("B01 checks the complete address and landmark through the API location service", async () => {
+  isolatedSystem.loadProduct();
+  const env = bookingGeoEnvironment({
+    pickup: { lat: 24.92, lng: 121.23 },
+    dropoff: { lat: 24.93, lng: 121.24 },
+  });
+  const places = JSON.parse(env.VOICE_FAULT_PLACES);
+  const queries = [];
+  const fetcher = async (input) => {
+    const url = new URL(input.url ?? input);
+    assert.equal(
+      url.origin + url.pathname,
+      "https://maps.googleapis.com/maps/api/geocode/json",
+    );
+    queries.push(url.searchParams.get("place_id"));
+    return Response.json(geocode(url.searchParams, places));
+  };
+  const api = new URL("../../../../apps/api/", import.meta.url);
+  const requireApi = createRequire(new URL("package.json", api));
+  const load = (name) =>
+    requireApi("tsx/cjs/api").require(
+      fileURLToPath(new URL("src/modules/geo/" + name + ".ts", api)),
+      fileURLToPath(import.meta.url),
+    );
+  const { GoogleGeoProvider } = load("google-geo.provider");
+  const { GeoProviderConfigService } = load("geo-provider-config.service");
+  const { GeoService } = load("geo.service");
+  const { VoiceLocationService } = load("voice-location.service");
+  const geo = new GeoService(
+    new GoogleGeoProvider(fetcher, env),
+    new GeoProviderConfigService(env),
+  );
+  const voice = new VoiceLocationService(geo);
+
+  const park = "南港軟體園區二期";
+  for (const [field, description, clues, valid] of [
+    ["pickup", "松壽路20號", undefined, true],
+    ["pickup", "示例信義區松壽路20號", undefined, true],
+    ["pickup", "20號", { road_names: ["松壽路"], locality: "信義區" }, true],
+    ["dropoff", park, undefined, true],
+    ["dropoff", park, { landmark: park, locality: "南港區" }, true],
+    ["dropoff", "示例南港軟體園區二期", { landmark: park }, true],
+    ["pickup", "松壽路20號之1"],
+    ["pickup", "松壽路20號", { locality: "中壢區" }],
+    ["pickup", "松壽路20號", { road_names: ["中山路"] }],
+    ["dropoff", "南港軟體園區"],
+    ["dropoff", "南港軟體園區一期"],
+    ["dropoff", "南港軟體園區十二期"],
+    ["dropoff", "南港軟體園區一期", { landmark: park }],
+    ["dropoff", park, { landmark: "南港軟體園區一期" }],
+    ["dropoff", park, { locality: "信義區" }],
+  ]) {
+    queries.length = 0;
+    let state;
+    const store = {
+      async findLocationTaskByRef(ref) {
+        assert.equal(ref, state.locationTaskRef);
+        return state;
+      },
+      async upsertLocationTask(row) {
+        assert.equal(row.expectedVersion, state?.resolutionVersion);
+        state = {
+          ...row,
+          resolutionVersion: (state?.resolutionVersion ?? 0) + 1,
+        };
+        return state;
+      },
+    };
+    const execute = (input) =>
+      voice.executeConversationalResolve({
+        voiceSessionId: "synthetic-B01",
+        store,
+        input: { field, ...input },
+      });
+    const { data } = await execute({ mode: "search", description, clues });
+    assert.equal(data.candidates.length, Number(Boolean(valid)), description);
+    if (!valid) {
+      assert.equal(data.resolution_state, "collecting_clues");
+      assert.deepEqual(queries, [null]);
+      continue;
+    }
+    const selected = await execute({
+      mode: "select",
+      location_task_ref: data.location_task_ref,
+      expected_resolution_version: data.resolution_version,
+      candidate_ref: data.candidates[0].candidate_ref,
+    });
+    assert.equal(selected.outcome, "ok");
+    const stop = await voice.revalidateCommitted({
+      ...state.resolvedLocation,
+      pickupPlan: state.pickupPlan,
+    });
+    const id = "audio-" + field;
+    assert.equal(stop.address.placeId, id);
+    assert.deepEqual(queries, [null, id, id]);
+  }
+});

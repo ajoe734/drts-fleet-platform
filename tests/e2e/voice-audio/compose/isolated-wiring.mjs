@@ -442,10 +442,7 @@ const bookingQueries = (districts, clues, stops) =>
   );
 const park = ["南港軟體園區二期", "示例南港軟體園區二期"];
 
-const apiEnvironment = (system, connectionString, fixture) => ({
-  NODE_ENV: "test",
-  DRTS_CANDIDATE_SHA: system.environment.VOICE_ISOLATED_CANDIDATE_SHA,
-  AUTH_MODE: "test",
+export const bookingGeoEnvironment = (fixture) => ({
   VOICE_FAULT_PLACES: JSON.stringify([
     {
       placeId: "audio-pickup",
@@ -480,6 +477,13 @@ const apiEnvironment = (system, connectionString, fixture) => ({
   GOOGLE_MAPS_DESTINATIONS_ENABLED: "false",
   GOOGLE_MAPS_GEOCODING_API_KEY: "synthetic",
   GOOGLE_MAPS_ROUTES_API_KEY: "synthetic",
+});
+
+const apiEnvironment = (system, connectionString, fixture) => ({
+  NODE_ENV: "test",
+  DRTS_CANDIDATE_SHA: system.environment.VOICE_ISOLATED_CANDIDATE_SHA,
+  AUTH_MODE: "test",
+  ...bookingGeoEnvironment(fixture),
   VOICE_ISOLATED_IDENTITY_ORIGIN: IDENTITY,
   WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS: JSON.stringify([
     {
