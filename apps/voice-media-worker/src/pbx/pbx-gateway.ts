@@ -161,6 +161,7 @@ export class PbxGateway extends EventEmitter {
   private readonly eventStream: AriEventStreamClient;
   private readonly mediaSockets = new Map<string, ExternalMediaSocket>();
   private readonly sessionToConnection = new Map<string, string>();
+  private readonly unendedSessionChannels = new Map<string, string>();
   private readonly boundCarrierConnections = new Set<string>();
   private readonly controllerBackedConnections = new Set<string>();
   private readonly startedCarrierMedia = new Map<string, StartedCarrierMedia>();
@@ -201,7 +202,28 @@ export class PbxGateway extends EventEmitter {
 
     this.controller.on(
       "media.connection_ready",
-      (payload: { sessionId: string; connectionId: string }) => {
+      (payload: {
+        channelId?: string;
+        sessionId: string;
+        connectionId: string;
+      }) => {
+        const previousChannelId = this.unendedSessionChannels.get(
+          payload.sessionId,
+        );
+        if (
+          this.sessionToConnection.has(payload.sessionId) ||
+          previousChannelId !== undefined
+        ) {
+          this.retireSupersededSessionMedia(
+            payload.sessionId,
+            previousChannelId ?? payload.channelId ?? "",
+          );
+          if (this.controller.isStopped) return;
+        }
+        this.unendedSessionChannels.set(
+          payload.sessionId,
+          payload.channelId ?? "",
+        );
         this.controllerBackedConnections.add(payload.connectionId);
         this.openMediaSocket(payload.sessionId, payload.connectionId);
       },
@@ -210,7 +232,10 @@ export class PbxGateway extends EventEmitter {
       this.controller.on(
         name,
         (payload: { sessionId?: string; channelId: string; reason: string }) => {
-          if (payload.sessionId) this.closeMediaSocket(payload.sessionId);
+          if (payload.sessionId) {
+            this.unendedSessionChannels.delete(payload.sessionId);
+            this.closeMediaSocket(payload.sessionId);
+          }
           // UV-REC-002: re-emitted verbatim (same convention
           // `call.media_attached`/`media.started` below already use) so a
           // real `RecordingContinuationSource`
@@ -313,6 +338,42 @@ export class PbxGateway extends EventEmitter {
       },
       (error) => this.emit("ari_stream.error", error),
     );
+  }
+
+  private retireSupersededSessionMedia(
+    sessionId: string,
+    channelId: string,
+  ): void {
+    const previousConnectionId = this.sessionToConnection.get(sessionId);
+    const previousSocket = previousConnectionId
+      ? this.mediaSockets.get(previousConnectionId)
+      : undefined;
+    if (previousConnectionId) {
+      this.closeHandoffMediaForCarrier(previousConnectionId);
+      this.carrierHandoff.delete(previousConnectionId);
+      this.startedCarrierMedia.delete(previousConnectionId);
+      this.boundCarrierConnections.delete(previousConnectionId);
+      this.controllerBackedConnections.delete(previousConnectionId);
+      this.carrierRecoveryTracked.delete(previousConnectionId);
+      if (this.mediaSockets.get(previousConnectionId) === previousSocket) {
+        this.mediaSockets.delete(previousConnectionId);
+      }
+      if (this.sessionToConnection.get(sessionId) === previousConnectionId) {
+        this.sessionToConnection.delete(sessionId);
+        this.heldDials.delete(sessionId);
+        this.retiringAgentChannels.delete(sessionId);
+      }
+    }
+    this.unendedSessionChannels.delete(sessionId);
+    // Close after detaching from mediaSockets/sessionToConnection so onClosed
+    // sees ownsConnection === false and never emits media.closed for the
+    // superseded leg.
+    previousSocket?.close();
+    this.emit("call.ended", {
+      channelId,
+      sessionId,
+      reason: "session_superseded",
+    });
   }
 
   private reconcileInvalidatedMediaSockets(): void {
@@ -1769,6 +1830,7 @@ export class PbxGateway extends EventEmitter {
     for (const socket of this.mediaSockets.values()) socket.close();
     this.mediaSockets.clear();
     this.sessionToConnection.clear();
+    this.unendedSessionChannels.clear();
     this.startedCarrierMedia.clear();
     this.controllerBackedConnections.clear();
     this.carrierHandoff.clear();

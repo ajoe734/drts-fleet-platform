@@ -452,6 +452,18 @@ export class StasisCallController extends EventEmitter {
     this.draining = true;
   }
 
+  private isCallMediaEstablished(call: CallState): boolean {
+    return call.phase === "media_attached" && call.mediaStartConsumed === true;
+  }
+
+  private isExternalMediaAwaitingEstablishment(call: CallState): boolean {
+    return (
+      call.phase === "awaiting_media" ||
+      call.phase === "attaching" ||
+      (call.phase === "media_attached" && !call.mediaStartConsumed)
+    );
+  }
+
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
@@ -461,7 +473,7 @@ export class StasisCallController extends EventEmitter {
       call.cancelPairedMediaStart?.();
       call.pendingNoticeClock?.reject(new Error("pbx_notice_clock_stopped"));
       call.pendingExternalMediaTerminals = undefined;
-      if (call.phase !== "media_attached") {
+      if (!this.isCallMediaEstablished(call)) {
         void this.trackDrainOperation(() => this.teardownCall(call));
       }
     }
@@ -469,7 +481,7 @@ export class StasisCallController extends EventEmitter {
 
   get hasUnattachedSetupCalls(): boolean {
     for (const call of this.calls.values()) {
-      if (call.phase !== "media_attached") return true;
+      if (!this.isCallMediaEstablished(call)) return true;
     }
     return false;
   }
@@ -477,7 +489,7 @@ export class StasisCallController extends EventEmitter {
   abortUnattachedCallsForDrain(): Promise<void> {
     const teardowns: Promise<void>[] = [];
     for (const call of [...this.calls.values()]) {
-      if (call.phase === "media_attached") continue;
+      if (this.isCallMediaEstablished(call)) continue;
       call.cancelPairedMediaStart?.();
       call.pendingNoticeClock?.reject(new Error("pbx_notice_clock_stopped"));
       call.pendingExternalMediaTerminals = undefined;
@@ -695,7 +707,7 @@ export class StasisCallController extends EventEmitter {
         await this.handleStasisEnd(event);
         return;
       case "ChannelDestroyed":
-        this.noteDestroyedBridgeLeg(event);
+        await this.noteDestroyedBridgeLeg(event);
         return;
       case "ChannelHangupRequest":
         await this.handleHangupRequest(event);
@@ -888,7 +900,7 @@ export class StasisCallController extends EventEmitter {
         }
         other.sessionSuperseded = true;
         other.cancelPairedMediaStart?.();
-        if (other.phase !== "media_attached") {
+        if (!this.isCallMediaEstablished(other)) {
           supersededSetupCalls.push(other);
         }
       }
@@ -1033,7 +1045,7 @@ export class StasisCallController extends EventEmitter {
         if (previousCall) {
           previousCall.sessionSuperseded = true;
           previousCall.cancelPairedMediaStart?.();
-          if (previousCall.phase !== "media_attached") {
+          if (!this.isCallMediaEstablished(previousCall)) {
             previousSetupToTeardown = previousCall;
           }
         }
@@ -1220,6 +1232,18 @@ export class StasisCallController extends EventEmitter {
           channelId,
           externalMediaChannel.id,
         );
+        if (
+          call.mediaSetupFailed &&
+          !this.stopped &&
+          this.calls.get(channelId) === call &&
+          !call.bridgeLegDestroyed &&
+          !call.sessionSuperseded &&
+          this.sessionIdToCall.get(admission.sessionId) === channelId
+        ) {
+          throw new Error(
+            "ExternalMedia channel terminated before media handshake completed",
+          );
+        }
       }
     } catch (err) {
       if (
@@ -2074,7 +2098,9 @@ export class StasisCallController extends EventEmitter {
 
   // A ChannelDestroyed may precede StasisEnd. Mark only the exact call so
   // the later carrier StasisEnd still owns the recording cutoff.
-  private noteDestroyedBridgeLeg(event: AriChannelDestroyedEnvelope): void {
+  private async noteDestroyedBridgeLeg(
+    event: AriChannelDestroyedEnvelope,
+  ): Promise<void> {
     if (event.application !== this.options.stasisAppName) return;
     const { channel, timestamp, asterisk_id: node } = event;
     const owner = this.externalMediaChannelToCall.get(channel.id);
@@ -2114,18 +2140,18 @@ export class StasisCallController extends EventEmitter {
       ) {
         return;
       }
-      if (call.phase === "awaiting_media" || call.phase === "attaching") {
+      if (this.isExternalMediaAwaitingEstablishment(call)) {
         const shouldFailNow = this.handleKnownExternalMediaSetupTerminal(
           call,
           owner,
           channel.id,
         );
         if (shouldFailNow) {
-          void this.failMediaSetup(
+          await this.failMediaSetup(
             call,
             channel.id,
             "media_setup_failed",
-            "ExternalMedia channel destroyed before bridge attach",
+            "ExternalMedia channel destroyed before media handshake",
           );
         }
         return;
@@ -2182,14 +2208,18 @@ export class StasisCallController extends EventEmitter {
       this.connectionIdToCall.delete(emCall.externalMediaConnectionId);
     }
     if (
-      (emCall.phase === "awaiting_media" || emCall.phase === "attaching") &&
+      this.isExternalMediaAwaitingEstablishment(emCall) &&
       !emCall.bridgeLegDestroyed &&
       !emCall.sessionSuperseded &&
       emCall.sessionId !== undefined &&
       this.sessionIdToCall.get(emCall.sessionId) === inboundChannelId
     ) {
       emCall.mediaSetupFailed = true;
-      return emCall.phase === "awaiting_media" && !emCall.setupInFlight;
+      return (
+        (emCall.phase === "awaiting_media" ||
+          (emCall.phase === "media_attached" && !emCall.mediaStartConsumed)) &&
+        !emCall.setupInFlight
+      );
     }
     return false;
   }
@@ -2275,10 +2305,7 @@ export class StasisCallController extends EventEmitter {
       ) {
         return;
       }
-      if (
-        emCall &&
-        (emCall.phase === "awaiting_media" || emCall.phase === "attaching")
-      ) {
+      if (emCall && this.isExternalMediaAwaitingEstablishment(emCall)) {
         const shouldFailNow = this.handleKnownExternalMediaSetupTerminal(
           emCall,
           inboundChannelId,
@@ -2289,7 +2316,7 @@ export class StasisCallController extends EventEmitter {
             emCall,
             channelId,
             "media_setup_failed",
-            "ExternalMedia channel left Stasis before bridge attach",
+            "ExternalMedia channel left Stasis before media handshake",
           );
         }
         return;
@@ -2338,7 +2365,7 @@ export class StasisCallController extends EventEmitter {
             event.timestamp,
             (event as { asterisk_id?: unknown }).asterisk_id,
           ) &&
-          (emCall.phase === "awaiting_media" || emCall.phase === "attaching")
+          this.isExternalMediaAwaitingEstablishment(emCall)
         ) {
           const shouldFailNow = this.handleKnownExternalMediaSetupTerminal(
             emCall,
@@ -2350,7 +2377,7 @@ export class StasisCallController extends EventEmitter {
               emCall,
               event.channel.id,
               "media_setup_failed",
-              "ExternalMedia channel received hangup request before bridge attach",
+              "ExternalMedia channel received hangup request before media handshake",
             );
           }
         }
