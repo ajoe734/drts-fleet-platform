@@ -3164,8 +3164,8 @@ def _requires_dev_mandatory_checks(config: dict[str, Any] | None, observation: d
     return isinstance(raw, str) and raw.strip() == "dev"
 
 
-def _gate_confirms_pr(log: str, expected: dict[str, str]) -> bool:
-    """Read only the runner's first step header and the gate's own decision, before checkout."""
+def _verified_ready_event(log: str, expected: dict[str, str]) -> tuple[datetime, str] | None:
+    """Read the ready event time and test merge SHA only from the verified first gate."""
     # Both dev workflows run their approval gate first. Never search later
     # output (which can include arbitrary text from the candidate's tests).
     rows = (
@@ -3173,34 +3173,40 @@ def _gate_confirms_pr(log: str, expected: dict[str, str]) -> bool:
         if re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z ", line)
     )
     if not any(row.startswith("##[group]Run ") for row in rows):
-        return False
+        return None
     for row in rows:
         if row == "env:":
             break
         if row.startswith(("##[endgroup]", "##[group]")):
-            return False
+            return None
     else:
-        return False
+        return None
     found = {}
     for row in rows:
         if row == "##[endgroup]":
             break
         if not row.startswith("  "):
-            return False
+            return None
         key, _, value = row[2:].partition(": ")
-        if key in expected:
+        if key in expected or key in ("PR_UPDATED_AT", "GITHUB_SHA"):
             if key in found:
-                return False
+                return None
             found[key] = value
-    return found == expected and next(rows, "") == (
+    ready_at = _parse_iso_utc(found.pop("PR_UPDATED_AT", None))
+    test_merge_sha = found.pop("GITHUB_SHA", "")
+    if not ready_at or not re.fullmatch(r"[0-9a-f]{40}", test_merge_sha):
+        return None
+    if found != expected or next(rows, "") != (
         f"Same-SHA approval verified for PR #{expected['PR_NUMBER']} head {expected['PR_HEAD_SHA']}: running full CI."
-    )
+    ):
+        return None
+    return ready_at, test_merge_sha
 
 
 def _merged_run_pr_checks(
     repo: str, observation: dict[str, Any], run: dict[str, Any], gate: str | None,
     checks: dict[str, dict[str, Any]],
-) -> dict[str, int]:
+) -> tuple[dict[str, int], tuple[datetime, str] | None]:
     """Bind each rollup job to this attempt. A PR link alone does not identify its jobs."""
     rid, attempt = run["id"], run.get("run_attempt")
     created, started, finished, error = _validate_run_timestamps(run)
@@ -3213,7 +3219,7 @@ def _merged_run_pr_checks(
         or error or not created or not finished or not merged or finished > merged
         or not checks or (gate and gate not in checks)
     ):
-        return {}
+        return {}, None
     try:
         payload = gh_json([
             "api", f"repos/{repo}/actions/runs/{rid}/attempts/{attempt}/jobs?per_page=100",
@@ -3221,12 +3227,12 @@ def _merged_run_pr_checks(
         ])
         _, jobs, error = _validate_attempt_jobs_payload(payload)
         if error or not jobs:
-            return {}
+            return {}, None
         verified = {}
         for job in jobs:
             name = job.get("name")
             if not isinstance(name, str) or name in verified or name in ALL_DRAFT_CHECK_NAMES:
-                return {}
+                return {}, None
             if name not in checks:
                 continue
             check = checks[name]
@@ -3245,25 +3251,28 @@ def _merged_run_pr_checks(
                 or _parse_iso_utc(check.get("startedAt")) != job_start
                 or _parse_iso_utc(check.get("completedAt")) != job_end
             ):
-                return {}
+                return {}, None
             verified[name] = job["id"]
         if not gate:
-            return verified
+            return verified, None
         if gate not in verified:
-            return {}
+            return {}, None
         # gh captures stdout privately. Never print, persist or forward log contents.
         log = run_gh(["api", f"repos/{repo}/actions/jobs/{verified[gate]}/logs", "--allow-escape-sequences"])
     except GitHubBusOffline:
         raise GitHubBusOffline("GitHub Actions attempt evidence unavailable") from None
     except GitHubBusError:
-        return {}
+        return {}, None
     expected = {
         "EVENT_NAME": "pull_request", "EVENT_ACTION": "ready_for_review", "BASE_REF": "dev",
         "PR_DRAFT": "false", "PR_NUMBER": str(observation["number"]),
         "PR_HEAD_SHA": run["head_sha"], "PR_HEAD_REF": run["head_branch"], "PR_HEAD_REPO": repo,
         "REPO": repo, "RUN_ID": str(rid), "RUN_ATTEMPT": str(attempt), "CURRENT_WORKFLOW_PATH": run["path"],
     }
-    return verified if _gate_confirms_pr(log.stdout, expected) else {}
+    event = _verified_ready_event(log.stdout, expected)
+    if event is None or event[0] > created:
+        return {}, None
+    return verified, event
 
 
 def _matches_dev_pr_link(links: list[Any], observation: dict[str, Any]) -> bool:
@@ -3322,7 +3331,10 @@ def _missing_mandatory_dev_checks(
 
     # If either PR link disappeared, both workflows must prove the ready event.
     # With both links intact, only the attempt job lists are needed after merge.
+    if merged and len(selected) != len(DEV_CI_WORKFLOWS):
+        return [name for name, (wf, _) in MANDATORY_DEV_CHECK_WORKFLOWS.items() if wf not in selected]
     recover_links = any(not run["pull_requests"] for run in selected.values())
+    ready_events: set[tuple[datetime, str]] = set()
     satisfied: set[str] = set()
     job_ids: set[int] = set()
     for wf, path, gate, required in DEV_CI_WORKFLOWS:
@@ -3339,15 +3351,22 @@ def _missing_mandatory_dev_checks(
         if not merged:
             satisfied.update(name for name in required if name in checks)
             continue
-        if len(selected) != len(DEV_CI_WORKFLOWS) or run.get("path") != path or run.get("name") != wf:
+        if run.get("path") != path or run.get("name") != wf:
             continue
-        verified = _merged_run_pr_checks(merged_pr_repo, observation, run, gate if recover_links else None, checks)
+        verified, event = _merged_run_pr_checks(merged_pr_repo, observation, run, gate if recover_links else None, checks)
+        if event:
+            ready_events.add(event)
         if recover_links and gate not in verified and unverified_pr_runs is not None:
             unverified_pr_runs.update({name: run["id"] for name in required if name in checks})
         if job_ids.intersection(verified.values()):
             return list(MANDATORY_DEV_CHECK_WORKFLOWS)
         job_ids.update(verified.values())
         satisfied.update(verified)
+    # A sibling retry keeps the original event but has its own run ID and attempt.
+    if len(ready_events) > 1:
+        if unverified_pr_runs is not None:
+            unverified_pr_runs.update({name: selected[wf]["id"] for name, (wf, _) in MANDATORY_DEV_CHECK_WORKFLOWS.items()})
+        return list(MANDATORY_DEV_CHECK_WORKFLOWS)
     return [name for name in MANDATORY_DEV_CHECK_WORKFLOWS if name not in satisfied]
 
 
