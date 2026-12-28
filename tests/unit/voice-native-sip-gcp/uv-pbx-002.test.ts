@@ -16177,6 +16177,84 @@ describe("paired carrier media start phase", () => {
     },
   );
 
+  it("does not hang up Call 2's em-1 when its HTTP response beats Call 1's own ChannelDestroyed (Finding #2)", async () => {
+    const removeEntered = deferredWithReject<void>();
+    const removeGate = deferredWithReject<void>();
+    const f = createReusedEmHttpFixture({
+      paired: false,
+      beforeRemoveChannel: async (_bridgeId, channelId) => {
+        if (channelId !== "chan-1") return;
+        removeEntered.resolve();
+        await removeGate.promise;
+      },
+    });
+    const connect = async (call: 1 | 2, creationtime: string) => {
+      f.createGates[call - 1]!.resolve({
+        id: "em-1",
+        name: `WebSocket/conn-em-${call}/1`,
+        creationtime,
+        channelvars: {
+          [MEDIA_WEBSOCKET_CONNECTION_ID_VAR]: `conn-em-${call}`,
+        },
+      });
+      await f.waitForMediaSocket(call);
+      f.sendMediaStart(call - 1, `conn-em-${call}`);
+    };
+    try {
+      const inbound1 = f.makeInbound("chan-1");
+      await f.fireAri(inbound1);
+      await f.waitForCreateCount(1);
+      const em1 = f.makeEmStart(
+        "em-1",
+        "conn-em-1",
+        "session-1",
+        f.getCall1EmTime(),
+      );
+      await connect(1, f.getCall1EmTime());
+      await f.fireAri(em1);
+      await f.waitForCondition(() => f.mediaAttachedEvents.length === 1);
+
+      const inbound2 = f.makeInbound("chan-2");
+      await f.fireAri(inbound2);
+      await f.waitForCreateCount(2);
+      const end1 = {
+        application: inbound1.application,
+        asterisk_id: "node-1",
+      };
+      await f.fireAri({
+        ...end1,
+        type: "StasisEnd",
+        channel: inbound1.channel,
+        timestamp: f.nextIso(1),
+      });
+      await removeEntered.promise;
+      await connect(2, f.getCall2EmTime());
+      removeGate.resolve();
+      await f.waitForCondition(() =>
+        f.endedEvents.some((e) => e.channelId === "chan-1"),
+      );
+      expect(f.getDeleteEmCount()).toBe(0);
+
+      await f.fireAri({
+        ...end1,
+        type: "ChannelDestroyed",
+        channel: em1.channel,
+        cause: 16,
+        timestamp: f.nextIso(1),
+      });
+      await f.fireAri(
+        f.makeEmStart("em-1", "conn-em-2", "session-2", f.getCall2EmTime()),
+      );
+      await f.waitForCondition(() =>
+        f.gateway.controller.isMediaConnectionCurrent("session-2", "conn-em-2"),
+      );
+      expect(f.getDeleteEmCount()).toBe(0);
+    } finally {
+      removeGate.resolve();
+      f.cleanup();
+    }
+  });
+
   it("preserves Call 1 paired recording cutoff and consent gating when old em-1 is destroyed during removeChannel pause (Finding #2 control)", async () => {
     const removeEntered = deferredWithReject<void>();
     const removeGate = deferredWithReject<void>();
