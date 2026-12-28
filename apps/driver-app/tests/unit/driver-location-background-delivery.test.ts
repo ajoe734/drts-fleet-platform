@@ -1687,6 +1687,10 @@ describe("session switch and refresh isolation across drivers", () => {
     const { driver, heartbeat } = await setupMultiDriver();
     const entered = createDeferred<void>();
     const allowDelete = createDeferred<void>();
+    const cleared = vi.fn(() => driver.isDriverIdentityProvisioned());
+    const unregister = driver.registerProtectedCacheClearHandler(() => {
+      cleared();
+    });
     const remove = driver.driverStorage.deleteItemAsync;
     const deletion = vi
       .spyOn(driver.driverStorage, "deleteItemAsync")
@@ -1710,8 +1714,11 @@ describe("session switch and refresh isolation across drivers", () => {
     } finally {
       allowDelete.resolve();
       await logout;
+      unregister();
       deletion.mockRestore();
     }
+    expect(cleared).toHaveBeenCalledTimes(1);
+    expect(cleared).toHaveReturnedWith(false);
     expect(driver.getDriverId()).toBe("drv-b");
     expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-b");
     const stored = JSON.parse(phone.secureStore.get("drts.driver.session")!);

@@ -1800,6 +1800,14 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
       },
     });
 
+    // A screen registered after the native heartbeat must clear A's data
+    // before B can sign in, even while Android is still stopping updates.
+    const clearedUnder: Array<string | null> = [];
+    const unregister = env.api.registerProtectedCacheClearHandler(() => {
+      clearedUnder.push(
+        env.api.isDriverIdentityProvisioned() ? env.api.getDriverId() : null,
+      );
+    });
     try {
       const revoking = env.api.revokeDriverDeviceBinding();
       await stopCheckReady;
@@ -1810,6 +1818,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
 
       resolveStopCheck(false);
       await revoking;
+      expect(clearedUnder).toEqual([null]);
 
       resolveFirstTasks(
         new Response(
@@ -1861,6 +1870,7 @@ describe("RootLayout bootstrap offline cold-start retry", () => {
       expect(env.heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-b");
       expect(env.heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
     } finally {
+      unregister();
       await env.cleanup();
     }
   });

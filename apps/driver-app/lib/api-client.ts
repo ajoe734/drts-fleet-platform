@@ -774,6 +774,11 @@ async function clearProtectedCachedData(
     keptUndeliveredSos: keepSosCase,
   });
   clearDriverJobsSnapshot({ advanceEpoch: true });
+  const event: ProtectedCacheClearEvent = {
+    reason: options.keepUndeliveredSos ? "session_ended" : "logout",
+  };
+  // Start every subscriber in this signed-out epoch. Waiting on a native
+  // location stop first could deliver A's logout to screens now owned by B.
   await Promise.allSettled([
     // A kept SOS is flagged on the device, so the sign-in screen still warns
     // after the app restarts (the in-memory note does not survive that).
@@ -782,18 +787,8 @@ async function clearProtectedCachedData(
       : clearStoredDriverSosActiveCase(),
     driverStorage.deleteItemAsync("drts.safetyOperator.queue"),
     driverStorage.deleteItemAsync("drts.driver.trackingSessionMarker"),
+    ...Array.from(protectedCacheClearHandlers, async (handler) => handler(event)),
   ]);
-
-  const event: ProtectedCacheClearEvent = {
-    reason: options.keepUndeliveredSos ? "session_ended" : "logout",
-  };
-  for (const handler of Array.from(protectedCacheClearHandlers)) {
-    try {
-      await handler(event);
-    } catch {
-      // Swallow error during cache invalidation
-    }
-  }
 }
 
 export function getDriverAuthState(): DriverAuthState {
@@ -906,7 +901,10 @@ async function clearStoredSession(
   try {
     applySession(null, { resetEpoch: true });
     const clearedEpoch = driverSessionEpoch;
-    await driverStorage.deleteItemAsync(DRIVER_SESSION_KEY);
+    await Promise.all([
+      driverStorage.deleteItemAsync(DRIVER_SESSION_KEY),
+      clearProtectedCachedData(options, clearedEpoch),
+    ]);
     if (
       activeSessionMutationId !== myMutationId ||
       driverSessionEpoch !== clearedEpoch
@@ -917,7 +915,6 @@ async function clearStoredSession(
   } finally {
     sessionStorageWritesInFlight -= 1;
   }
-  await clearProtectedCachedData(options, driverSessionEpoch);
   return true;
 }
 
