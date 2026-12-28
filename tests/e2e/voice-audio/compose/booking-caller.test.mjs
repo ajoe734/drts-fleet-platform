@@ -1446,6 +1446,137 @@ test("agent follow-up remarks, unpunctuated new questions, and ambiguous directi
   }
 });
 
+test("question-final 呢, independent driver remarks, and caller-local B01 branch limits stay accurate", async (t) => {
+  const A = ["您的聲音有點小", "我沒有聽清楚"];
+  const B = ["請問上車地址", "請問您的上車地點", "請問您要在哪裡上車"];
+  const C = ["請問幾位乘客", "請問乘客人數", "幾位乘客"];
+  const D = ["請再說一次完整需求", "請再說一次完整需求"];
+  const Q = "請問您上車後要去哪裡呢";
+  const R = "請問您要去哪裡呢";
+  const S = "司機會來接您";
+  const d = "dropoff";
+  const pUp = "pickup";
+  const tm = "timing";
+
+  const cases = [
+    // Codex PR #4923 36-case probe (verbatim)
+    [Q, d],
+    [Q + "，" + S, d],
+    [Q + "\n" + S, d],
+    [Q + S, d],
+    ["请问 您 上车后 要 去 哪里 呢 司机 会 来 接 你", d],
+    [Q + S, d, "請問在哪裡上車"],
+    [Q + S, d, "請問幾位乘客"],
+    [R + S, d],
+    [R + "稍後會有司機來接您", d],
+    [R + "我會找司機來接您", d],
+    [R + "我會請司機來接您", d],
+    ["請問您上車後要去哪裡" + S, d],
+    ["請問您從松壽路二十號出發要去哪裡呢" + S, d],
+    ["請問您要去哪裡讓司機來接您", pUp],
+    ["請問您要到哪裡等司機來接您", pUp],
+    ["請問要到哪裡接您上車", pUp],
+    ["請問您要去哪裡下車", d],
+    ["請問您的上下車地點", "route"],
+    ["請問要去松壽路二十號對嗎", "correct"],
+    ["請問您要在哪個門上車", "entrance"],
+    ["請問您要去哪裡我直接幫您安排", d],
+    ["请问 你 要 到 哪 条 路上 上去", "pardon"],
+    ["請問您什麼時候出發", tm, ...A],
+    ["請問您幾點出發", tm, ...A],
+    ["請問您要在哪裡搭車", pUp, ...A],
+    ["請問您要在哪裡上車", pUp, ...A],
+    ["請問您要在哪個門上車", "entrance", ...A],
+    ["請問您的聲音怎麼了", "stop", ...A],
+    ["請問您幾點上車", tm, ...B],
+    ["請問您幾點出發", tm, ...B],
+    ["請問您要在哪個門上車", "entrance", ...B],
+    ["請問您的上車地點", "stop", ...B],
+    ["請問您有行李嗎", "needs", ...C],
+    ["請問乘客人數", "stop", ...C],
+    ["請再說一次完整需求", "stop", ...D],
+    ["請再說一次目的地", d, ...D],
+    // Additional edge cases
+    ["請問您上車後要去哪裡讓司機來接您", "pardon"],
+    ["請問您上車後要去哪裡等司機", "pardon"],
+    ["請問您從松壽路二十號出發要去哪裡司機會來接您", d],
+    ["請問您要去哪裡司機會來接您", d],
+    ["請問您要去哪裡待會司機會來接您", d],
+    ["請問您要去哪裡稍後會有司機來接您", d],
+    ["請問您要去哪裡我會找司機來接您", d],
+    ["請問您要去哪裡呢司機要到哪裡接您", "route"],
+    ["請問您現在在哪裡呢司機會馬上接您", "pardon"],
+    ["請問司機呢要到哪裡", "pardon"],
+    ["請問您要到哪裡司機會比較方便接您", pUp],
+    ["請問您要去哪裡司機會到南港軟體園區二期接您", "correct"],
+    ["請問您要去哪裡司機會到松壽路二十號接您", d],
+    ["請再說一次您要什麼時候出發", tm, ...D],
+  ];
+
+  for (const [i, [q, expected, ...prev]] of cases.entries()) {
+    const s = await open(t, false);
+    for (const f of prev) {
+      s.heard = f;
+      const p = await s.reply();
+      assert.equal(p.status, "would_play", i + ":" + f);
+      s.receive(false, wav, p.transcoded_sha256);
+    }
+    s.heard = q;
+    const r = await s.reply();
+    assert.notEqual(r.transcoded_sha256, confirm.sha256, i + ":" + q);
+    if (expected === "stop") {
+      assert.equal(r.status, "blocked", i + ":" + q);
+      assert.match(r.reason, /^(branch_limit|no_branch)$/u, i + ":" + q);
+      continue;
+    }
+    const m = auxRow(expected).media;
+    assert.deepEqual(
+      [r.branch, r.status, r.transcoded_sha256],
+      [expected, m ? "would_play" : "blocked", m?.transcoded_sha256],
+      i + ":" + q,
+    );
+    if (!m) assert.equal(r.reason, "missing_branch_audio", i + ":" + q);
+  }
+
+  // Total maxTurns (10) limit: 1 request + 3 pickup + 3 dropoff + 3 party = 10 turns.
+  const maxTurnCall = await open(t, false);
+  for (const q of [
+    ...B,
+    "請問您要去哪裡",
+    "請問目的地是哪裡",
+    "請問要在哪裡下車",
+    ...C,
+  ]) {
+    maxTurnCall.heard = q;
+    const p = await maxTurnCall.reply();
+    assert.equal(p.status, "would_play", q);
+    maxTurnCall.receive(false, wav, p.transcoded_sha256);
+  }
+  maxTurnCall.heard = "請問您幾點出發";
+  const overLimit = await maxTurnCall.reply();
+  assert.equal(overLimit.status, "blocked");
+  assert.equal(overLimit.reason, "branch_limit");
+
+  // Valid armed summary after 2 pardon + 3 pickup (6 turns < maxTurns) still confirms.
+  const afterLimits = await open(t, false);
+  const preReadback = [...A, ...B];
+  for (const [i, q] of preReadback.entries()) {
+    afterLimits.heard = q;
+    const p = await afterLimits.reply();
+    assert.equal(p.status, "would_play", q);
+    afterLimits.receive(i === preReadback.length - 1, wav, p.transcoded_sha256);
+  }
+  afterLimits.pinned.armedAtInputEpoch = afterLimits.slot.input_epoch;
+  afterLimits.heard =
+    "即时叫车 上车 示例市信义区松寿路二十号 下车 示例市南港区园区街三号 乘客一位 预估费率依跳表计费 请问正确吗";
+  const confirmed = await afterLimits.reply();
+  assert.equal(confirmed.status, "would_play");
+  assert.equal(confirmed.branch, "confirm");
+  assert.equal(confirmed.origin, "original_case_turn");
+  assert.equal(confirmed.transcoded_sha256, confirm.sha256);
+  assert.equal(afterLimits.pins, 1);
+});
+
 test("explicit refusal, correction, unclear or affirm intent cannot select B01 consent", async (t) => {
   for (const answer of [
     "reject",

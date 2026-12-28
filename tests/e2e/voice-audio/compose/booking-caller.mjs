@@ -6,7 +6,11 @@ import { inspectWav } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import { digestBytes } from "../evidence/format.mjs";
 import { canonical } from "../faults/isolated/provider-peer.mjs";
 import { startListening } from "../provider/full-booking/caller.mjs";
-import { nextTurn } from "../provider/full-booking/policy.mjs";
+import {
+  maxTurns,
+  nextTurn,
+  pardonLimit,
+} from "../provider/full-booking/policy.mjs";
 import {
   computeUlawRms,
   pcm16LeToUlaw,
@@ -391,12 +395,34 @@ const variants = {
   闸: "閘",
   厦: "廈",
   图: "圖",
+  专: "專",
 };
 function normalizeChars(text) {
   return text.normalize("NFKC").replace(/./gu, (c) => variants[c] ?? c);
 }
 function foldText(text) {
   return normalizeChars(text).replace(/[\s。，、！？：,.!?:()；;]/gu, "");
+}
+const QUESTION_NE_WH_RE = /(?:哪|什麼|甚麼|啥|幾|多少|怎麼|怎樣|何時|誰)/u;
+function splitAfterQuestionNe(part) {
+  const out = [];
+  let start = 0;
+  for (let i = 0; i < part.length; i++) {
+    if (part[i] !== "呢") continue;
+    const prefix = part.slice(start, i + 1);
+    const rest = part.slice(i + 1);
+    if (
+      rest &&
+      !NEWLINE_PARTICLE_ONLY_RE.test(rest) &&
+      (QUESTION_NE_WH_RE.test(prefix) || NEWLINE_NEW_CLAUSE_START_RE.test(rest))
+    ) {
+      out.push(prefix);
+      start = i + 1;
+    }
+  }
+  const tail = part.slice(start);
+  if (tail) out.push(tail);
+  return out;
 }
 function splitClauses(text) {
   return normalizeChars(text)
@@ -424,6 +450,7 @@ function splitClauses(text) {
       return merged;
     })
     .flatMap((part) => part.split(/(?<=(?:嗎|對不對))/u))
+    .flatMap((part) => splitAfterQuestionNe(part))
     .flatMap((part) =>
       part.split(
         /(?<=.)(?=(?:(?:那|那麼|另外|還有)?(?:麻煩)?(?:想|再)?請問))(?<!(?:那|那麼|另外|還有|麻煩|想|再))/u,
@@ -623,15 +650,31 @@ const DROPOFF_ROLE_NOUN =
   "(?:(?<!上)下車(?:的?" +
   STOP_NOUN_HEAD +
   ")|目的地(?:點|址)?|終點|(?:(?:要|想)?去|前往|抵達|到達)的(?:地點|地址|位置|地方|處))";
+const AGENT_REMARK_TIME_LEAD =
+  "(?:稍後|待會兒?|等一?下|等會兒?|等等|之後|晚點|馬上|立即|立刻|現在|這就)";
+const AGENT_REMARK_DRIVER_SUBJ = "(?:司機|師傅|駕駛|專車|計程車|車輛|車子)";
 const AGENT_REMARK_MOD =
-  "(?:這邊|這裡|這就|直接|先|再|就|現在|馬上|立即|立刻|稍後|待會兒?|等一?下|將會|將|會|可以|能夠|能|要|也|都)*";
+  "(?:這邊|這裡|這就|直接|先|再|就|現在|馬上|立即|立刻|稍後|待會兒?|等一?下|等會兒?|等等|很快|將會|將|會|可以|能夠|能|要|也|都)*";
 const AGENT_REMARK_BOUNDARY_RE = new RegExp(
   "(?:(?:那|那麼)?" +
-    "(?:(?:我(?:們|這邊)?|(?<!您|你)這邊|客服|[系係]統)" +
+    "(?:(?:" +
+    AGENT_REMARK_TIME_LEAD +
+    ")?(?:我(?:們|這邊)?|(?<!您|你)這邊|客服|[系係]統)" +
     AGENT_REMARK_MOD +
-    "(?:(?:幫|為|替)(?:您|你|乘客)|安排|派(?:車|遣|司機|師傅)|叫(?:車|司機|師傅)|(?:請|讓|叫|通知)(?:司機|師傅|車子?|駕駛)|處理|服務|下單|訂車|建單|送(?:您|你|乘客)|接送)" +
-    "|(?:直接|先|再|馬上|立即|立刻|稍後|待會兒?|等一?下|會|可以|能夠|能|就|這就)*(?:幫|為|替)(?:您|你|乘客)" +
-    "|(?:稍後|待會兒?|等一?下)(?:這邊)?會(?:幫|為|替|安排|派|請|叫|通知)))",
+    "(?:(?:幫|為|替)(?:您|你|乘客)|安排|派(?:車|遣|司機|師傅)|叫(?:車|司機|師傅)|(?:請|讓|叫|通知|找|聯絡|聯繫|連絡|配對|媒合)(?:司機|師傅|車子?|計程車|專車|駕駛)|有(?:司機|師傅|車子?|計程車|專車|駕駛)|處理|服務|下單|訂車|建單|送(?:您|你|乘客)|接送)" +
+    "|(?:直接|先|再|馬上|立即|立刻|稍後|待會兒?|等一?下|等會兒?|等等|很快|將會|將|會|可以|能夠|能|就|這就)*(?:幫|為|替)(?:您|你|乘客)" +
+    "|(?:" +
+    AGENT_REMARK_TIME_LEAD +
+    ")?(?:這邊)?(?:就)?(?:將會|將|會)(?:有" +
+    AGENT_REMARK_DRIVER_SUBJ +
+    "|(?:幫|為|替)(?:您|你|乘客)|安排|派(?:車|遣|司機|師傅)|(?:請|叫|通知|找|聯絡|聯繫|連絡)(?:司機|師傅|車子?|計程車|專車|駕駛))" +
+    "|(?<![讓等候待請叫給派找便])" +
+    AGENT_REMARK_DRIVER_SUBJ +
+    "(?:這邊|這裡|也|都|就)*(?:將會|將|會|稍後|待會兒?|等一?下|等會兒?|等等|馬上|立即|立刻|現在|很快|這就)(?:這邊|這裡|直接|稍後|待會兒?|等一?下|等會兒?|等等|馬上|立即|立刻|很快|將|會|就|再|先)*(?:過來|過去|前來|前往|來|去|幫|為|替|接|載|送|到|抵達)" +
+    "|" +
+    AGENT_REMARK_TIME_LEAD +
+    AGENT_REMARK_DRIVER_SUBJ +
+    "(?:這邊|這裡|直接|將會|將|會|就|再|先)*(?:過來|過去|前來|前往|來接|去接|來載|去載|來送|去送|幫|為|替)))",
   "u",
 );
 const AGENT_REMARK_START_RE = new RegExp(
@@ -679,7 +722,7 @@ const PLACE_TOKEN_ANCHORED_RE = new RegExp("^" + PLACE_TOKEN_CORE, "u");
 const PLACE_TOKEN_FIRST_RE = new RegExp(PLACE_TOKEN_CORE, "u");
 const DIRECTIONAL_PRE_RE = /(?:要去|去到|去|要到|到|往)$/u;
 const STRONG_DROPOFF_PRE_RE =
-  /(?:前往|開往|開去|(?:送|載)(?:您|你|乘客)?(?:到|去))$/u;
+  /(?:前往|開往|開去|(?:送|載)(?:您|你|乘客)?(?:到|去)|(?:上車|搭車|乘車|坐車|搭乘|出發|接(?:到)?(?:您|你|乘客))(?:之)?後(?:再|就|大概)?(?:要|想|想要|打算|準備|預計)?(?:去|去到|到|往|前往)|(?:從|由)(?:(?!哪)[^，。！？]){1,24}(?:上車|出發|搭車|乘車|坐車|搭乘)(?:之?後)?(?:再|就|大概)?(?:要|想|想要|打算|準備|預計)?(?:去|去到|到|往|前往))$/u;
 const ORIGIN_PRE_RE = /(?:從|由)$/u;
 const PICKUP_ACTION_RE =
   /(?:(?<![直間轉連銜交承外內迎])接(?:客|人|載(?!(?:您|你|乘客)?(?:到|去|往|前往|過[去來]))|您|你|乘客|各位|大家|上車|走|一下|(?=$|[嗎呢吧喔哦對是]|比較|方便|才|最|會))|載(?:客|人|您|你|乘客)(?!(?:到|去|往|前往|過[去來]))|等(?:候|待)?(?:您|你|乘客)(?!.{0,2}(?<!上)下車)|等(?:候|待)?(?:司機|師傅|車子?|計程車|駕駛)|等(?:客|車)|候車|上車|出發|搭車|乘車|坐車|搭乘)/u;
@@ -795,7 +838,11 @@ function scanWhPlaceAsks(clause) {
       continue;
     }
     if (STRONG_DROPOFF_PRE_RE.test(left)) {
-      if (followAction === "pickup") ambiguous = true;
+      if (
+        followAction === "pickup" ||
+        (followAction === "none" && !SAFE_BARE_DIRECTION_FOLLOW_RE.test(follow))
+      )
+        ambiguous = true;
       else {
         dropoff = true;
         explicitDropoffDirection = true;
@@ -1910,20 +1957,43 @@ function bind(
       return "pending_confirmation";
     const armed = armedBy(playback.ack);
     let branch;
-    try {
-      branch = nextTurn({
-        scenario: answer === "reject" ? "B01-reject" : "B01",
-        history,
-        session: slot,
-        ready: playback.ready,
-        drained: playback.drained,
-        question,
-        armed,
-      });
-    } catch {
-      return "branch_limit";
+    if (first || summary) {
+      try {
+        branch = nextTurn({
+          scenario: answer === "reject" ? "B01-reject" : "B01",
+          history,
+          session: slot,
+          ready: playback.ready,
+          drained: playback.drained,
+          question,
+          armed,
+        });
+      } catch {
+        return "branch_limit";
+      }
+      if (!branch) return "no_branch";
+    } else {
+      if (history.length >= maxTurns) return "branch_limit";
+      if (
+        !slot ||
+        slot.control_owner !== "ai" ||
+        slot.dialog_state === "closed" ||
+        !playback.ready ||
+        !playback.drained ||
+        history.some((t) => t === "confirm" || t === "reject") ||
+        slot.confirmation_state !== "absent" ||
+        question == null
+      )
+        return "no_branch";
+      branch = questionBranch(question, history);
+      if (!branch) return "no_branch";
+      if (
+        (branch === "pardon" &&
+          history.filter((t) => t === "pardon").length >= pardonLimit) ||
+        history.filter((t) => t === branch).length >= 3
+      )
+        return "branch_limit";
     }
-    if (!branch) return "no_branch";
     if (sent && sent.intent !== "confirm" && answer === "confirm")
       return "changed_intent";
     if (summary) {
@@ -1971,14 +2041,6 @@ function bind(
       }
       if (answer !== branch)
         branch = answer === "correct" ? "correct" : "unclear";
-    } else if (!first) {
-      branch = questionBranch(question, history);
-      if (
-        (branch === "pardon" &&
-          history.filter((t) => t === "pardon").length >= 2) ||
-        history.filter((t) => t === branch).length >= 3
-      )
-        return "branch_limit";
     }
 
     const stage = first ? "first" : summary ? "post_readback" : "pre_readback";
