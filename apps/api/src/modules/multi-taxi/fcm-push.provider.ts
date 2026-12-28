@@ -38,6 +38,7 @@ export class FcmFirstPartyPushProvider implements FirstPartyPushProvider {
     if (typeof validateBeforeSend !== "function")
       return { kind: "configuration_blocked" };
     const projectId = process.env.PASSENGER_PUSH_FCM_PROJECT_ID!;
+    const notification = message.notification;
     const data = message.data;
     return sendFcmV1Message({
       projectId,
@@ -50,7 +51,10 @@ export class FcmFirstPartyPushProvider implements FirstPartyPushProvider {
       buildPayload: ({ ttlSeconds, expiresAtEpochSeconds }) => ({
         message: {
           token: target.token,
-          notification: { title: "乘車通知", body: "請查看最新乘車資訊" },
+          notification: {
+            title: notification.title,
+            body: notification.body,
+          },
           data: {
             notification_id: data.notification_id,
             event: data.event,

@@ -573,8 +573,12 @@ describe("Agency portal server and component rendering in zh and en", () => {
     expect(zhListHtml).toContain("完單起訖與里程摘要");
     expect(zhListHtml).toContain("已授權待請款");
     expect(zhListHtml).toContain("保全中");
+    // The export has no legalHold filter, so this list offers none.
+    expect(zhListHtml).toContain("匯出不支援「法律保全」條件");
+    expect(zhListHtml).not.toContain("匯出目前篩選範圍 CSV");
+    expect(zhListHtml).not.toContain('href="/trip-records/exports?');
     expect(zhListHtml).toContain(
-      'href="/trip-records/exports?month=2026-11&amp;plateNo=BKR-2208"',
+      'href="/trip-records?month=2026-11&amp;plateNo=BKR-2208"',
     );
 
     // R11 TripRecordsPage in en
@@ -596,7 +600,8 @@ describe("Agency portal server and component rendering in zh and en", () => {
     );
     expect(enListHtml).toContain("Trip Records");
     expect(enListHtml).toContain("Query results: 1 matching trip records");
-    expect(enListHtml).toContain("Export Current Filter Scope CSV");
+    expect(enListHtml).toContain("Exports do not support the Legal Hold filter");
+    expect(enListHtml).not.toContain("Export Current Filter Scope CSV");
     expect(enListHtml).toContain(
       "Pickup/dropoff &amp; distance summary",
     );

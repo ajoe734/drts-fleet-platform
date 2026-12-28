@@ -1,0 +1,3490 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import type {
+  NativeVoiceTransportEvent,
+  NativeVoiceTransportFactory,
+  NativeVoiceTransportLike,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
+import type {
+  HostedNativeVoiceAccess,
+  HostedNativeVoiceTarget,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket";
+import {
+  generateOfflineFixtureAudioPack,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/audio-pack.mjs";
+import {
+  createPersistentLedgerHandle,
+  initLedgerFile,
+  loadLedgerFile,
+  recordOpenAiTrialVerification,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/ledger-store.mjs";
+import {
+  BUILD_PROVENANCE_FILENAME,
+  buildCleanWorkerForCandidate,
+  createLiveVoiceComparisonDriver,
+  handleWorkerUsageIpcMessage,
+  resolveRepoCandidateSha,
+  verifyCompiledWorkerProvenance,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/live-driver.mjs";
+import {
+  startLocalFakeProviderWsServer,
+  startLocalFakeTtsServer,
+  startLocalFakeVoiceApiServer,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/local-fake-servers.mjs";
+import {
+  CostMeter,
+  UNMETERED_RESPONSE_UPPER_BOUND_USD,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/pricing-and-budget.mjs";
+import {
+  assertSafeComparisonReport,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/privacy-sanitizer.mjs";
+import {
+  installUsageObserverOnTransportFactory,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/provider-usage-preload.mjs";
+import {
+  runComparisonForProvider,
+  runSameConditionComparison,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/runner.mjs";
+import {
+  buildSameConditionDescriptor,
+  CALL_GROUPS,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/scenarios.mjs";
+
+const REPO_ROOT = path.resolve(__dirname, "../../..");
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("voice provider comparison compiled-worker end-to-end (offline loopback)", () => {
+  beforeAll(() => {
+    // Plant a stale incremental cache file to verify no-cache clean build removes it.
+    writeFileSync(
+      path.join(REPO_ROOT, "apps/voice-media-worker/tsconfig.tsbuildinfo"),
+      "{}",
+      "utf8",
+    );
+    buildCleanWorkerForCandidate(REPO_ROOT);
+  }, 180_000);
+
+  it("F1+F3: runs compiled worker against local fake providers for both OpenAI and Gemini with zero paid calls and forwards real usage via preload IPC", async () => {
+    const dir = makeTempDir("drts-vpc-e2e-");
+    const audioDir = path.join(dir, "audio");
+    const manifest = generateOfflineFixtureAudioPack(audioDir);
+    const ledgerPath = path.join(dir, "ledger.json");
+    initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+
+    const fakeApi = await startLocalFakeVoiceApiServer();
+    const fakeTts = await startLocalFakeTtsServer();
+    const fakeOpenAi = await startLocalFakeProviderWsServer({
+      provider: "openai_realtime",
+      mode: "normal",
+    });
+    const fakeGemini = await startLocalFakeProviderWsServer({
+      provider: "gemini_live",
+      mode: "normal",
+    });
+
+    const repoSha = resolveRepoCandidateSha(REPO_ROOT);
+    const initDb = await fakeApi.resetDbState();
+    const fastTimeouts = {
+      call_max_ms: 20_000,
+      turn_reply_ms: 2_500,
+      confirm_reply_ms: 2_500,
+      media_ws_connect_ms: 25_000,
+      post_setup_settle_ms: 400,
+      audible_rms_threshold: 0.015,
+      silence_settle_ms: 400,
+      hangup_settle_ms: 200,
+    };
+    const condition = buildSameConditionDescriptor({
+      candidateSha: repoSha,
+      audioPackSha256: manifest.audio_pack_sha256,
+      initialDbStateSha256: initDb.initialDbStateSha256,
+      timeouts: fastTimeouts,
+    });
+
+    const ledgerHandle = createPersistentLedgerHandle(ledgerPath);
+    const googleLedger = ledgerHandle.createGoogleSharedLedger();
+    const driver = createLiveVoiceComparisonDriver({
+      repoRoot: REPO_ROOT,
+      audioDir,
+      apiBaseUrl: fakeApi.baseUrl,
+      dbAdapter: fakeApi,
+      openaiSecretVersion: "2",
+      timeouts: fastTimeouts,
+      frameIntervalMs: 5,
+      googleLedger,
+      localFakeEndpoints: {
+        openai_realtime: fakeOpenAi.wsUrl,
+        gemini_live: fakeGemini.wsUrl,
+        ttsUrl: fakeTts.url,
+      },
+    });
+
+    try {
+      // Stage 1: OpenAI 1-call trial run (enforces strict 1-call limit).
+      const trialReport = await runSameConditionComparison({
+        condition,
+        authorization: {
+          mode: "live",
+          executePaid: true,
+          userConsentRecorded: true,
+          openaiKeyVerifiedFree: true,
+          approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          approvedMaxCallsPerProvider: 1,
+          providers: ["openai_realtime"],
+          openaiModelId: "gpt-realtime-2.1",
+          openaiSecretVersion: "2",
+          ledgerLoaded: true,
+          executionStage: "openai-trial",
+          openaiTrialVerified: false,
+        },
+        googleLedger,
+        providers: [
+          { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+        ],
+        createCostMeter: ({
+          provider,
+          modelId,
+        }: {
+          provider: string;
+          modelId: string;
+        }) =>
+          ledgerHandle.createProviderCostMeter({
+            provider,
+            modelId,
+            maxCallDurationMs: 15_000,
+            maxCalls: 1,
+            openaiSecretVersion: "2",
+            googleLedger,
+          }),
+        callDriver: driver,
+        resetDbState: () => fakeApi.resetDbState(),
+      });
+
+      expect(trialReport.same_condition_parity_verified).toBe(true);
+      expect(trialReport.providers.openai_realtime.secret_version).toBe("2");
+      expect(trialReport.providers.openai_realtime.cost_ledger.call_count).toBe(
+        1,
+      );
+      expect(
+        trialReport.providers.openai_realtime.cost_ledger.totals.total_tokens,
+      ).toBeGreaterThan(0);
+      expect(
+        trialReport.providers.openai_realtime.cost_ledger.spent_usd,
+      ).toBeGreaterThan(0);
+      expect(fakeOpenAi.getStats().receivedAudioFrames).toBeGreaterThan(0);
+      expect(
+        fakeOpenAi
+          .getStats()
+          .requestedEndpoints.some((u: string) =>
+            u.includes("gpt-realtime-2.1"),
+          ),
+      ).toBe(true);
+
+      // Verify trial then run Gemini through the exact same compiled worker & audio pack.
+      recordOpenAiTrialVerification(ledgerPath, {
+        verifiedBy: "offline-e2e-test",
+        note: "verified loopback fake usage",
+      });
+      const handle2 = createPersistentLedgerHandle(ledgerPath);
+      const googleLedger2 = handle2.createGoogleSharedLedger();
+      const geminiReport = await runSameConditionComparison({
+        condition,
+        authorization: {
+          mode: "live",
+          executePaid: true,
+          userConsentRecorded: true,
+          openaiKeyVerifiedFree: true,
+          approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          approvedMaxCallsPerProvider: 1,
+          providers: ["gemini_live"],
+          geminiModelId: "gemini-live-2.5-flash-native-audio",
+          ledgerLoaded: true,
+          executionStage: "full",
+          openaiTrialVerified: handle2.isOpenAiTrialVerified(),
+        },
+        googleLedger: googleLedger2,
+        providers: [
+          {
+            provider: "gemini_live",
+            modelId: "gemini-live-2.5-flash-native-audio",
+          },
+        ],
+        createCostMeter: ({
+          provider,
+          modelId,
+        }: {
+          provider: string;
+          modelId: string;
+        }) =>
+          handle2.createProviderCostMeter({
+            provider,
+            modelId,
+            maxCallDurationMs: 15_000,
+            maxCalls: 1,
+            googleLedger: googleLedger2,
+          }),
+        callDriver: driver,
+        resetDbState: () => fakeApi.resetDbState(),
+      });
+
+      expect(geminiReport.same_condition_parity_verified).toBe(true);
+      expect(geminiReport.providers.gemini_live.cost_ledger.call_count).toBe(1);
+      // Fake Gemini emits real run32 shape: prompt 261 + response 40 + thoughts 112 = 413 ($0.002607)
+      expect(
+        geminiReport.providers.gemini_live.cost_ledger.totals.total_tokens,
+      ).toBeGreaterThanOrEqual(413);
+      expect(
+        geminiReport.providers.gemini_live.cost_ledger.spent_usd,
+      ).toBeGreaterThanOrEqual(0.002607);
+      expect(fakeGemini.getStats().receivedAudioFrames).toBeGreaterThan(0);
+    } finally {
+      await driver.close();
+      await fakeOpenAi.close();
+      await fakeGemini.close();
+      await fakeTts.close();
+      await fakeApi.close();
+    }
+  }, 60_000);
+
+  it("F1: rejects candidate SHA mismatch and runtime audio tampering before passing comparison", async () => {
+    const dir = makeTempDir("drts-vpc-reject-");
+    const audioDir = path.join(dir, "audio");
+    const manifest = generateOfflineFixtureAudioPack(audioDir);
+    const fakeApi = await startLocalFakeVoiceApiServer();
+    const fakeOpenAi = await startLocalFakeProviderWsServer({
+      provider: "openai_realtime",
+      mode: "normal",
+    });
+    const fakeTts = await startLocalFakeTtsServer();
+
+    const initDb = await fakeApi.resetDbState();
+    const wrongSha = "0000000000000000000000000000000000000000";
+    const driver = createLiveVoiceComparisonDriver({
+      repoRoot: REPO_ROOT,
+      audioDir,
+      apiBaseUrl: fakeApi.baseUrl,
+      dbAdapter: fakeApi,
+      openaiSecretVersion: "2",
+      timeouts: {
+        call_max_ms: 20_000,
+        turn_reply_ms: 2_000,
+        confirm_reply_ms: 2_000,
+        media_ws_connect_ms: 25_000,
+        post_setup_settle_ms: 300,
+        audible_rms_threshold: 0.015,
+        silence_settle_ms: 300,
+        hangup_settle_ms: 200,
+      },
+      frameIntervalMs: 5,
+      localFakeEndpoints: {
+        openai_realtime: fakeOpenAi.wsUrl,
+        ttsUrl: fakeTts.url,
+      },
+    });
+
+    try {
+      const wrongCondition = buildSameConditionDescriptor({
+        candidateSha: wrongSha,
+        audioPackSha256: manifest.audio_pack_sha256,
+        initialDbStateSha256: initDb.initialDbStateSha256,
+      });
+      await expect(
+        runComparisonForProvider({
+          provider: "openai_realtime",
+          modelId: "gpt-realtime-2.1",
+          condition: wrongCondition,
+          authorization: {
+            mode: "live",
+            executePaid: true,
+            userConsentRecorded: true,
+            openaiKeyVerifiedFree: true,
+            approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+            approvedMaxCallsPerProvider: 1,
+            providers: ["openai_realtime"],
+            openaiModelId: "gpt-realtime-2.1",
+            openaiSecretVersion: "2",
+            ledgerLoaded: true,
+            executionStage: "full",
+            openaiTrialVerified: true,
+          },
+          costMeter: new CostMeter({
+            provider: "openai_realtime",
+            modelId: "gpt-realtime-2.1",
+            capUsd: 5,
+          }),
+          callDriver: driver,
+          resetDbState: () => fakeApi.resetDbState(),
+        }),
+      ).rejects.toThrow(/candidate_sha_mismatch/);
+
+      // Tamper with an audio file on disk AFTER driver loaded manifest -> must reject on send!
+      const repoSha = resolveRepoCandidateSha(REPO_ROOT);
+      const realCondition = buildSameConditionDescriptor({
+        candidateSha: repoSha,
+        audioPackSha256: manifest.audio_pack_sha256,
+        initialDbStateSha256: initDb.initialDbStateSha256,
+      });
+      writeFileSync(
+        path.join(audioDir, "UTT_S1_BOOK.ulaw"),
+        Buffer.from("tampered-after-load"),
+      );
+      const tamperReport = await runComparisonForProvider({
+        provider: "openai_realtime",
+        modelId: "gpt-realtime-2.1",
+        condition: realCondition,
+        authorization: {
+          mode: "live",
+          executePaid: true,
+          userConsentRecorded: true,
+          openaiKeyVerifiedFree: true,
+          approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          approvedMaxCallsPerProvider: 1,
+          providers: ["openai_realtime"],
+          openaiModelId: "gpt-realtime-2.1",
+          openaiSecretVersion: "2",
+          ledgerLoaded: true,
+          executionStage: "full",
+          openaiTrialVerified: true,
+        },
+        costMeter: new CostMeter({
+          provider: "openai_realtime",
+          modelId: "gpt-realtime-2.1",
+          capUsd: 5,
+        }),
+        callDriver: driver,
+        resetDbState: () => fakeApi.resetDbState(),
+      });
+      expect(tamperReport.cost_ledger.stopped).toBe(true);
+      expect(tamperReport.scenarios[0].status).toBe("fail");
+      expect(tamperReport.scenarios[0].reason).toContain(
+        "audio_pack_runtime_mismatch",
+      );
+
+      // Stale dist provenance check: wrong candidate_sha MUST be rejected.
+      const provPath = path.join(
+        REPO_ROOT,
+        "apps/voice-media-worker/dist",
+        BUILD_PROVENANCE_FILENAME,
+      );
+      const origProv = JSON.stringify(
+        verifyCompiledWorkerProvenance(REPO_ROOT).provenance,
+        null,
+        2,
+      );
+      try {
+        const fakeProv = JSON.parse(origProv);
+        fakeProv.candidate_sha = wrongSha;
+        writeFileSync(provPath, JSON.stringify(fakeProv, null, 2) + "\n");
+        expect(() => verifyCompiledWorkerProvenance(REPO_ROOT)).toThrow(
+          /stale_or_unverified_worker_dist:candidate_sha_mismatch/,
+        );
+      } finally {
+        writeFileSync(provPath, origProv + "\n");
+      }
+    } finally {
+      await driver.close();
+      await fakeOpenAi.close();
+      await fakeTts.close();
+      await fakeApi.close();
+    }
+  }, 60_000);
+
+  it("F5: force-closes compiled worker provider WebSocket when fake provider stalls past call_max_ms", async () => {
+    const dir = makeTempDir("drts-vpc-stall-");
+    const audioDir = path.join(dir, "audio");
+    const manifest = generateOfflineFixtureAudioPack(audioDir);
+    const fakeApi = await startLocalFakeVoiceApiServer();
+    const fakeTts = await startLocalFakeTtsServer();
+    const stallingProvider = await startLocalFakeProviderWsServer({
+      provider: "openai_realtime",
+      mode: "stall_forever",
+    });
+
+    const repoSha = resolveRepoCandidateSha(REPO_ROOT);
+    const initDb = await fakeApi.resetDbState();
+    const timeouts = {
+      call_max_ms: 6_000,
+      turn_reply_ms: 20_000,
+      confirm_reply_ms: 20_000,
+      media_ws_connect_ms: 25_000,
+      post_setup_settle_ms: 300,
+      audible_rms_threshold: 0.015,
+      silence_settle_ms: 300,
+      hangup_settle_ms: 200,
+    };
+    const condition = buildSameConditionDescriptor({
+      candidateSha: repoSha,
+      audioPackSha256: manifest.audio_pack_sha256,
+      initialDbStateSha256: initDb.initialDbStateSha256,
+      timeouts,
+    });
+    const driver = createLiveVoiceComparisonDriver({
+      repoRoot: REPO_ROOT,
+      audioDir,
+      apiBaseUrl: fakeApi.baseUrl,
+      dbAdapter: fakeApi,
+      openaiSecretVersion: "2",
+      timeouts,
+      frameIntervalMs: 5,
+      localFakeEndpoints: {
+        openai_realtime: stallingProvider.wsUrl,
+        ttsUrl: fakeTts.url,
+      },
+    });
+
+    try {
+      const startMs = Date.now();
+      const report = await runComparisonForProvider({
+        provider: "openai_realtime",
+        modelId: "gpt-realtime-2.1",
+        condition,
+        authorization: {
+          mode: "live",
+          executePaid: true,
+          userConsentRecorded: true,
+          openaiKeyVerifiedFree: true,
+          approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          approvedMaxCallsPerProvider: 5,
+          providers: ["openai_realtime"],
+          openaiModelId: "gpt-realtime-2.1",
+          openaiSecretVersion: "2",
+          ledgerLoaded: true,
+          executionStage: "full",
+          openaiTrialVerified: true,
+        },
+        costMeter: new CostMeter({
+          provider: "openai_realtime",
+          modelId: "gpt-realtime-2.1",
+          capUsd: 5,
+          maxCallDurationMs: 6_000,
+          nextCallUpperBoundUsd: 0.2,
+        }),
+        forceHangupGraceMs: 400,
+        callDriver: driver,
+        resetDbState: () => fakeApi.resetDbState(),
+      });
+      const elapsedMs = Date.now() - startMs;
+      expect(elapsedMs).toBeLessThan(15_000);
+      expect(report.cost_ledger.stopped).toBe(true);
+      expect(report.cost_ledger.stop_reason).toBe("call_duration_exceeded");
+      expect(stallingProvider.getStats().connectionsOpened).toBeGreaterThan(0);
+      // Confirm socket really closed on the provider server side!
+      await new Promise((r) => setTimeout(r, 300));
+      expect(stallingProvider.getStats().allClosed).toBe(true);
+    } finally {
+      await driver.close();
+      await stallingProvider.close();
+      await fakeTts.close();
+      await fakeApi.close();
+    }
+  }, 60_000);
+
+  it("F1 (R3): no-cache clean build leaves no .tsbuildinfo cache and passes provenance verification", () => {
+    const workerPkgDir = path.join(REPO_ROOT, "apps/voice-media-worker");
+    const tsBuildInfoFiles = readdirSync(workerPkgDir).filter((f) =>
+      f.endsWith(".tsbuildinfo"),
+    );
+    expect(tsBuildInfoFiles).toEqual([]);
+    expect(existsSync(path.join(workerPkgDir, "dist/server.js"))).toBe(true);
+    const verified = verifyCompiledWorkerProvenance(REPO_ROOT);
+    expect(verified.provenance.candidate_sha).toBe(
+      resolveRepoCandidateSha(REPO_ROOT),
+    );
+  });
+
+  it("F6 (R3): blocks S7 provider WebSocket connection BEFORE connect even if kill-switch fails, and records S7 fail without billing", async () => {
+    const dir = makeTempDir("drts-vpc-s7-block-");
+    const audioDir = path.join(dir, "audio");
+    const manifest = generateOfflineFixtureAudioPack(audioDir);
+    const fakeApi = await startLocalFakeVoiceApiServer();
+    const fakeTts = await startLocalFakeTtsServer();
+    const fakeOpenAi = await startLocalFakeProviderWsServer({
+      provider: "openai_realtime",
+      mode: "normal",
+    });
+
+    const repoSha = resolveRepoCandidateSha(REPO_ROOT);
+    const initDb = await fakeApi.resetDbState();
+    const fastTimeouts = {
+      call_max_ms: 20_000,
+      turn_reply_ms: 2_000,
+      confirm_reply_ms: 2_000,
+      media_ws_connect_ms: 25_000,
+      post_setup_settle_ms: 300,
+      audible_rms_threshold: 0.015,
+      silence_settle_ms: 400,
+      hangup_settle_ms: 200,
+    };
+    const condition = buildSameConditionDescriptor({
+      candidateSha: repoSha,
+      audioPackSha256: manifest.audio_pack_sha256,
+      initialDbStateSha256: initDb.initialDbStateSha256,
+      timeouts: fastTimeouts,
+      maxResponsesPerCall: 1,
+    });
+
+    const runFiveCallsPlusS7 = async ({
+      breakKillSwitch,
+    }: {
+      breakKillSwitch: boolean;
+    }) => {
+      const ledgerPath = path.join(
+        dir,
+        breakKillSwitch ? "ledger-broken.json" : "ledger-working.json",
+      );
+      initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+      const handle = createPersistentLedgerHandle(ledgerPath);
+      const dbAdapter = {
+        ...fakeApi,
+        setGlobalKillSwitch: (active: boolean, reason?: string) => {
+          if (breakKillSwitch) {
+            // Simulate broken kill-switch that fails to pause admission!
+            return;
+          }
+          fakeApi.setGlobalKillSwitch(active, reason);
+        },
+      };
+      const driver = createLiveVoiceComparisonDriver({
+        repoRoot: REPO_ROOT,
+        audioDir,
+        apiBaseUrl: fakeApi.baseUrl,
+        dbAdapter,
+        openaiSecretVersion: "2",
+        timeouts: fastTimeouts,
+        frameIntervalMs: 5,
+        localFakeEndpoints: {
+          openai_realtime: fakeOpenAi.wsUrl,
+          ttsUrl: fakeTts.url,
+        },
+      });
+      let s7Invoked = false;
+      try {
+        const report = await runComparisonForProvider({
+          provider: "openai_realtime",
+          modelId: "gpt-realtime-2.1",
+          condition,
+          authorization: {
+            mode: "live",
+            executePaid: true,
+            userConsentRecorded: true,
+            openaiKeyVerifiedFree: true,
+            approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+            approvedMaxCallsPerProvider: 5,
+            providers: ["openai_realtime"],
+            openaiModelId: "gpt-realtime-2.1",
+            openaiSecretVersion: "2",
+            ledgerLoaded: true,
+            executionStage: "full",
+            openaiTrialVerified: true,
+          },
+          costMeter: handle.createProviderCostMeter({
+            provider: "openai_realtime",
+            modelId: "gpt-realtime-2.1",
+            maxCallDurationMs: 20_000,
+            maxResponsesPerCall: 1,
+            maxCalls: 5,
+            openaiSecretVersion: "2",
+          }),
+          resetDbState: () => dbAdapter.resetDbState(),
+          runS7KillSwitch: async (ctx: {
+            provider: string;
+            modelId: string;
+          }) => {
+            s7Invoked = true;
+            return driver.runS7KillSwitch(ctx);
+          },
+          callDriver: {
+            getObservedCondition: () => driver.getObservedCondition(),
+            runCallGroup: async ({
+              recordUsage,
+            }: {
+              recordUsage: (u: Record<string, unknown>) => unknown;
+            }) => {
+              recordUsage({
+                input_tokens: 90,
+                output_tokens: 10,
+                total_tokens: 100,
+              });
+              return { connectedToProvider: true, observationsByScenario: {} };
+            },
+          },
+        });
+        return { report, s7Invoked, ledger: handle.getState() };
+      } finally {
+        await driver.close();
+      }
+    };
+
+    try {
+      // 1. Working kill-switch: 0 WS connections, S7 passes, ledger stays at 5 calls.
+      const working = await runFiveCallsPlusS7({ breakKillSwitch: false });
+      expect(working.s7Invoked).toBe(true);
+      expect(working.report.cost_ledger.call_count).toBe(5);
+      expect(working.ledger.openai_realtime.calls_dialed).toBe(5);
+      expect(fakeOpenAi.getStats().connectionsOpened).toBe(0);
+      const workingS7 = working.report.scenarios.find(
+        (s: { scenario_id: string }) =>
+          s.scenario_id === "S7_OPS_GLOBAL_PAUSE_KILL_SWITCH",
+      );
+      expect(workingS7.status).toBe("pass");
+
+      // 2. Broken kill-switch: pre-connect egress guard blocks WS BEFORE opening
+      //    (connectionsOpened stays 0!), records S7 fail, ledger stays at 5 calls.
+      const broken = await runFiveCallsPlusS7({ breakKillSwitch: true });
+      expect(broken.s7Invoked).toBe(true);
+      expect(broken.report.cost_ledger.call_count).toBe(5);
+      expect(broken.ledger.openai_realtime.calls_dialed).toBe(5);
+      expect(fakeOpenAi.getStats().connectionsOpened).toBe(0);
+      const brokenS7 = broken.report.scenarios.find(
+        (s: { scenario_id: string }) =>
+          s.scenario_id === "S7_OPS_GLOBAL_PAUSE_KILL_SWITCH",
+      );
+      expect(brokenS7.status).toBe("fail");
+      expect(brokenS7.reason).toBe("s7_provider_egress_blocked_before_connect");
+      expect(broken.report.hard_stopped).toBe(true);
+      expect(broken.ledger.global_hard_stop.stopped).toBe(true);
+    } finally {
+      await fakeOpenAi.close();
+      await fakeTts.close();
+      await fakeApi.close();
+    }
+  }, 60_000);
+
+  it("R5-1: meters and prices compiled OpenAiRealtimeDuplexSession confirmation transcription child connections across both completion orders, deduplicates, and fails closed", async () => {
+    const req = createRequire(import.meta.url);
+    const hostedWsMod = req(
+      path.join(
+        REPO_ROOT,
+        "apps/voice-media-worker/dist/providers/native-voice/hosted-native-websocket.js",
+      ),
+    );
+    const { OpenAiRealtimeDuplexSession, createOpenAiRealtimeDuplexProfile } =
+      req(
+        path.join(
+          REPO_ROOT,
+          "apps/voice-media-worker/dist/providers/native-voice/openai-realtime-duplex-session.js",
+        ),
+      );
+
+    class FakeSocket extends EventTarget {
+      static instances: FakeSocket[] = [];
+      readyState = 0;
+      bufferedAmount = 0;
+      binaryType = "arraybuffer";
+      sent: Array<Record<string, unknown>> = [];
+      closed = false;
+      constructor() {
+        super();
+        FakeSocket.instances.push(this);
+      }
+      send(data: string | Uint8Array) {
+        if (this.closed) return;
+        this.sent.push(
+          typeof data === "string"
+            ? (JSON.parse(data) as Record<string, unknown>)
+            : { binary: true },
+        );
+      }
+      close(code = 1000, reason = "") {
+        if (this.closed) return;
+        this.closed = true;
+        this.readyState = 3;
+        const ev = new Event("close") as Event & {
+          code: number;
+          reason: string;
+        };
+        ev.code = code;
+        ev.reason = reason;
+        this.dispatchEvent(ev);
+      }
+      serverOpen() {
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+      }
+      serverMessage(obj: Record<string, unknown>) {
+        if (this.closed) return;
+        this.dispatchEvent(
+          new MessageEvent("message", { data: JSON.stringify(obj) }),
+        );
+      }
+    }
+
+    const VALID_SHA = "a".repeat(40);
+    const VALID_AUDIO_SHA = "b".repeat(64);
+    const VALID_DB_SHA = "c".repeat(64);
+
+    const runCase = async ({
+      order = "judgment_first" as "judgment_first" | "transcription_first",
+      transcriptionModel = "gpt-transcribe",
+      includeTranscriptionUsage = true,
+      duplicateEvents = false,
+      disconnectChildBeforeCompleted = false,
+      priorSpentUsd = 0,
+    } = {}) => {
+      FakeSocket.instances = [];
+      const dir = makeTempDir("drts-vpc-r5-tx-");
+      const ledgerPath = path.join(dir, "ledger.json");
+      initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+      if (priorSpentUsd > 0) {
+        const st = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
+          openai_realtime: { spent_usd: number };
+        };
+        st.openai_realtime.spent_usd = priorSpentUsd;
+        writeFileSync(ledgerPath, JSON.stringify(st, null, 2) + "\n");
+      }
+
+      let activeObserver: ((obs: Record<string, unknown>) => unknown) | null =
+        null;
+      const restore = installUsageObserverOnTransportFactory({
+        hostedWebsocketModule: hostedWsMod,
+        report: (obs: Record<string, unknown>) => activeObserver?.(obs),
+      });
+
+      try {
+        const handle = createPersistentLedgerHandle(ledgerPath);
+        const googleLedger = handle.createGoogleSharedLedger();
+        const cond = buildSameConditionDescriptor({
+          candidateSha: VALID_SHA,
+          audioPackSha256: VALID_AUDIO_SHA,
+          initialDbStateSha256: VALID_DB_SHA,
+        });
+
+        let confirmTranscript: string | undefined;
+        let childCommitSentCount = 0;
+
+        const report = await runSameConditionComparison({
+          condition: cond,
+          providers: [
+            { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+          ],
+          authorization: {
+            mode: "live",
+            executePaid: true,
+            userConsentRecorded: true,
+            openaiKeyVerifiedFree: true,
+            approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+            approvedMaxCallsPerProvider: 1,
+            providers: ["openai_realtime"],
+            openaiModelId: "gpt-realtime-2.1",
+            openaiSecretVersion: "2",
+            ledgerLoaded: true,
+            executionStage: "openai-trial",
+            openaiTrialVerified: false,
+          },
+          googleLedger,
+          createCostMeter: ({
+            provider,
+            modelId,
+          }: {
+            provider: string;
+            modelId: string;
+          }) =>
+            handle.createProviderCostMeter({
+              provider,
+              modelId,
+              capUsd: 5,
+              maxCalls: 1,
+              openaiSecretVersion: "2",
+              googleLedger,
+            }),
+          resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+          callDriver: {
+            runCallGroup: async ({
+              recordProviderObservation,
+            }: {
+              recordProviderObservation: (
+                obs: Record<string, unknown>,
+              ) => unknown;
+            }) => {
+              activeObserver = recordProviderObservation;
+              const ac = new AbortController();
+              const factory =
+                hostedWsMod.createHostedNativeVoiceTransportFactory(
+                  { provider: "openai", modelId: "gpt-realtime-2.1" },
+                  {
+                    expiresAt: Date.now() + 60_000,
+                    signal: ac.signal,
+                    allowsTarget: () => true,
+                  },
+                  FakeSocket,
+                );
+              const session = new OpenAiRealtimeDuplexSession(
+                factory,
+                "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+                "local-fake-token",
+                createOpenAiRealtimeDuplexProfile("gpt-realtime-2.1"),
+              );
+              const events: Array<{ kind: string; callId?: string }> = [];
+              session.onEvent((e: { kind: string; callId?: string }) =>
+                events.push(e),
+              );
+
+              const connectP = session.connect();
+              const mainWs = FakeSocket.instances[0]!;
+              mainWs.serverOpen();
+              await connectP;
+
+              mainWs.serverMessage({
+                event_id: "evt_sc",
+                type: "session.created",
+                session: {
+                  type: "realtime",
+                  id: "sess_1",
+                },
+              });
+              mainWs.serverMessage({
+                event_id: "evt_su",
+                type: "session.updated",
+                session: {
+                  type: "realtime",
+                  audio: {
+                    input: {
+                      format: { type: "audio/pcmu" },
+                      transcription: {
+                        model: transcriptionModel,
+                        languages: ["zh"],
+                      },
+                    },
+                  },
+                },
+              });
+
+              mainWs.serverMessage({
+                event_id: "evt_rc1",
+                type: "response.created",
+                response: { id: "resp_1", status: "in_progress" },
+              });
+              const done1 = {
+                event_id: "evt_rd1",
+                type: "response.done",
+                response: {
+                  id: "resp_1",
+                  status: "completed",
+                  output: [],
+                  usage: {
+                    input_tokens: 90,
+                    output_tokens: 10,
+                    total_tokens: 100,
+                  },
+                },
+              };
+              mainWs.serverMessage(done1);
+              if (duplicateEvents) mainWs.serverMessage(done1);
+
+              const confAc = new AbortController();
+              session.requestConfirmationDecision(
+                {
+                  requestId: "req_1",
+                  audio: Buffer.alloc(320, 0x7f),
+                  instructions: "judge confirm",
+                },
+                confAc.signal,
+              );
+              const childWs = FakeSocket.instances[1] ?? null;
+
+              const sendMainJudgment = () => {
+                const confArgs = JSON.stringify({
+                  proposal_ref: "prop_1",
+                  decision: "confirm",
+                });
+                mainWs.serverMessage({
+                  event_id: "evt_rc2",
+                  type: "response.created",
+                  response: {
+                    id: "resp_2",
+                    status: "in_progress",
+                    metadata: { confirmation_request_id: "req_1" },
+                  },
+                });
+                mainWs.serverMessage({
+                  event_id: "evt_fc2",
+                  type: "response.function_call_arguments.done",
+                  response_id: "resp_2",
+                  item_id: "item_fc2",
+                  output_index: 1,
+                  call_id: "call_c1",
+                  name: "respond_to_confirmation",
+                  arguments: confArgs,
+                });
+                const done2 = {
+                  event_id: "evt_rd2",
+                  type: "response.done",
+                  response: {
+                    id: "resp_2",
+                    status: "completed",
+                    metadata: { confirmation_request_id: "req_1" },
+                    output: [
+                      { id: "item_r2", type: "reasoning" },
+                      {
+                        id: "item_fc2",
+                        type: "function_call",
+                        name: "respond_to_confirmation",
+                        call_id: "call_c1",
+                        arguments: confArgs,
+                      },
+                    ],
+                    usage: {
+                      input_tokens: 90,
+                      output_tokens: 10,
+                      total_tokens: 100,
+                    },
+                  },
+                };
+                mainWs.serverMessage(done2);
+                if (duplicateEvents) mainWs.serverMessage(done2);
+              };
+
+              const sendChildTranscription = () => {
+                if (!childWs) return;
+                childWs.serverOpen();
+                childCommitSentCount = childWs.sent.filter(
+                  (f) => f.type === "input_audio_buffer.commit",
+                ).length;
+                if (childCommitSentCount === 0) {
+                  childWs.close(1000, "blocked");
+                  return;
+                }
+                childWs.serverMessage({
+                  type: "session.created",
+                  session: { id: "transcription" },
+                });
+                childWs.serverMessage({
+                  type: "input_audio_buffer.committed",
+                  item_id: "i",
+                });
+                if (disconnectChildBeforeCompleted) {
+                  childWs.close(1006, "drop");
+                  return;
+                }
+                const completed = {
+                  type: "conversation.item.input_audio_transcription.completed",
+                  item_id: "i",
+                  content_index: 0,
+                  transcript: "好",
+                  ...(includeTranscriptionUsage
+                    ? {
+                        usage: {
+                          type: "tokens",
+                          input_tokens: 12,
+                          output_tokens: 3,
+                          total_tokens: 15,
+                          input_token_details: {
+                            audio_tokens: 12,
+                            text_tokens: 0,
+                          },
+                        },
+                      }
+                    : {}),
+                };
+                if (duplicateEvents) {
+                  const origClose = childWs.close.bind(childWs);
+                  childWs.close = () => {};
+                  childWs.serverMessage(completed);
+                  childWs.serverMessage(completed);
+                  childWs.close = origClose;
+                  origClose(1000, "done");
+                } else {
+                  childWs.serverMessage(completed);
+                }
+              };
+
+              if (order === "judgment_first") {
+                sendMainJudgment();
+                sendChildTranscription();
+              } else {
+                sendChildTranscription();
+                sendMainJudgment();
+              }
+
+              if (
+                events.some(
+                  (e) => e.kind === "tool_proposal" && e.callId === "call_c1",
+                )
+              ) {
+                confirmTranscript =
+                  await session.confirmationTranscript("call_c1");
+              }
+
+              session.terminate();
+              ac.abort();
+              return { connectedToProvider: true, observationsByScenario: {} };
+            },
+          },
+        });
+
+        const ledgerState = handle.getState();
+        let verifyError: string | null = null;
+        try {
+          recordOpenAiTrialVerification(ledgerPath, {
+            verifiedBy: "r5-test",
+            note: "r5",
+          });
+        } catch (err) {
+          verifyError = err instanceof Error ? err.message : String(err);
+        }
+
+        const serialized = JSON.stringify(report) + JSON.stringify(ledgerState);
+        return {
+          report,
+          ledgerState,
+          call: report.providers.openai_realtime.cost_ledger.calls[0],
+          confirmTranscript,
+          childCommitSentCount,
+          verifyError,
+          hasTranscriptLeak:
+            serialized.includes('"transcript"') || serialized.includes("好"),
+        };
+      } finally {
+        restore();
+      }
+    };
+
+    // Order A (judgment first) & Order B (transcription first) & duplicate events.
+    for (const opts of [
+      { order: "judgment_first" as const },
+      { order: "transcription_first" as const },
+      { order: "judgment_first" as const, duplicateEvents: true },
+    ]) {
+      const res = await runCase(opts);
+      expect(res.confirmTranscript).toBe("好");
+      expect(res.childCommitSentCount).toBe(1);
+      expect(res.call.tokens.total_tokens).toBe(215);
+      expect(res.call.tokens.input_tokens).toBe(192);
+      expect(res.call.tokens.output_tokens).toBe(23);
+      expect(res.call.usage_event_count).toBe(2);
+      expect(res.call.transcription_usage_count).toBe(1);
+      expect(res.call.usage_status).toBe("reported");
+      expect(res.call.missing_usage_responses).toBe(0);
+      expect(res.call.unmetered_connections).toBe(0);
+      expect(res.report.providers.openai_realtime.cost_ledger.spent_usd).toBe(
+        0.007142,
+      );
+      expect(res.ledgerState.openai_realtime.unsettled_reserved_usd).toBe(0);
+      expect(res.ledgerState.openai_realtime.trial_call.completed).toBe(true);
+      expect(res.verifyError).toBeNull();
+      expect(res.hasTranscriptLeak).toBe(false);
+    }
+
+    // Missing transcription usage: fails closed, charges $0.05 once, rejects verification.
+    const missing = await runCase({ includeTranscriptionUsage: false });
+    expect(missing.call.tokens.total_tokens).toBe(200);
+    expect(missing.call.usage_status).toBe("partial_missing");
+    expect(missing.call.missing_usage_responses).toBe(1);
+    expect(missing.call.unmetered_connections).toBe(0);
+    expect(missing.report.providers.openai_realtime.cost_ledger.spent_usd).toBe(
+      0.05704,
+    );
+    expect(missing.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(missing.verifyError).toMatch(/partial_missing_transcription_usage/);
+
+    // Child disconnects after commit without completed event.
+    const disconnected = await runCase({
+      disconnectChildBeforeCompleted: true,
+    });
+    expect(disconnected.call.usage_status).toBe("partial_missing");
+    expect(disconnected.call.missing_usage_responses).toBe(1);
+    expect(disconnected.call.unmetered_connections).toBe(0);
+    expect(
+      disconnected.report.providers.openai_realtime.cost_ledger.stop_reason,
+    ).toBe("unreconciled_in_flight_transcription");
+    expect(disconnected.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+
+    // Unknown transcription model: blocked BEFORE commit frame is ever sent.
+    const unknownModel = await runCase({
+      transcriptionModel: "gpt-transcribe-unknown",
+    });
+    expect(unknownModel.childCommitSentCount).toBe(0);
+    expect(unknownModel.call.unmetered_connections).toBe(0);
+    expect(
+      unknownModel.report.providers.openai_realtime.cost_ledger.stopped,
+    ).toBe(true);
+    expect(
+      unknownModel.report.providers.openai_realtime.cost_ledger.stop_reason,
+    ).toMatch(/pricing_unavailable_for_transcription_model/);
+    expect(unknownModel.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+
+    // Insufficient OpenAI budget BEFORE commit (transcription_first so main call is still healthy).
+    const lowBudget = await runCase({
+      order: "transcription_first",
+      priorSpentUsd: 4.52,
+    });
+    expect(lowBudget.childCommitSentCount).toBe(0);
+    expect(lowBudget.call.unmetered_connections).toBe(0);
+    expect(lowBudget.report.providers.openai_realtime.cost_ledger.stopped).toBe(
+      true,
+    );
+    expect(
+      lowBudget.report.providers.openai_realtime.cost_ledger.stop_reason,
+    ).toBe("budget_exhausted_before_transcription");
+    expect(
+      lowBudget.report.providers.openai_realtime.cost_ledger.spent_usd,
+    ).toBeLessThanOrEqual(5.0);
+    expect(lowBudget.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+  }, 60_000);
+
+  it("R6-1 + R6-2: gates OpenAI transcription commits via real child-process IPC reservation and charges unpriceable transcription usage strictly once across close/endCall", async () => {
+    const workerEntry = path.join(
+      REPO_ROOT,
+      "apps/voice-media-worker/dist/server.js",
+    );
+    const preloadPath = path.join(
+      REPO_ROOT,
+      "tools/voice-provider-comparison/provider-usage-preload.mjs",
+    );
+    const preloadHref = pathToFileURL(preloadPath).href;
+
+    const childCode = `
+const path = require("node:path");
+const workerEntry = process.argv[1];
+const workerDist = path.dirname(workerEntry);
+const mode = process.env.R6_CASE;
+const order = process.env.R6_ORDER || "transcription_first";
+
+const hostedWs = require(path.join(workerDist, "providers/native-voice/hosted-native-websocket.js"));
+const txMod = require(path.join(workerDist, "providers/native-voice/openai-answer-transcript.js"));
+
+class FakeSocket extends EventTarget {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+  constructor(url, options) {
+    super();
+    this.url = url;
+    this.options = options;
+    this.readyState = FakeSocket.CONNECTING;
+    this.bufferedAmount = 0;
+    this.binaryType = "arraybuffer";
+    this.sent = [];
+    this.closed = false;
+    this.commitCount = 0;
+    FakeSocket.instances.push(this);
+    setTimeout(() => {
+      if (this.closed) return;
+      this.readyState = FakeSocket.OPEN;
+      this.dispatchEvent(new Event("open"));
+    }, 10);
+  }
+  send(data) {
+    if (this.readyState !== FakeSocket.OPEN) {
+      throw new Error("socket not open");
+    }
+    const parsed = typeof data === "string" ? JSON.parse(data) : null;
+    if (!parsed) return;
+    this.sent.push(parsed);
+    if (parsed.type !== "input_audio_buffer.commit") return;
+    this.commitCount += 1;
+    setImmediate(() => {
+      if (this.closed) return;
+      if (
+        mode === "low_budget" ||
+        mode === "ipc_disconnect" ||
+        mode === "ipc_timeout" ||
+        mode === "bad_conn_reply" ||
+        mode === "missing_call_id_reply"
+      ) {
+        return;
+      }
+      this.dispatchEvent(
+        new MessageEvent("message", {
+          data: JSON.stringify({ type: "input_audio_buffer.committed", item_id: "i" }),
+        }),
+      );
+      setImmediate(() => {
+        if (this.closed) return;
+        const completed = {
+          type: "conversation.item.input_audio_transcription.completed",
+          item_id: "i",
+          content_index: 0,
+          transcript: "好",
+        };
+        if (mode === "malformed_usage") {
+          completed.usage = {
+            type: "tokens",
+            input_tokens: 12,
+            output_tokens: 3,
+            total_tokens: 10,
+            input_token_details: { audio_tokens: 12, text_tokens: 0 },
+          };
+        } else if (mode === "unknown_model") {
+          completed.model = "unknown";
+          completed.usage = {
+            type: "tokens",
+            input_tokens: 12,
+            output_tokens: 3,
+            total_tokens: 15,
+            input_token_details: { audio_tokens: 12, text_tokens: 0 },
+          };
+        } else if (mode === "valid_usage") {
+          completed.usage = {
+            type: "tokens",
+            input_tokens: 12,
+            output_tokens: 3,
+            total_tokens: 15,
+            input_token_details: { audio_tokens: 12, text_tokens: 0 },
+          };
+        }
+        this.dispatchEvent(
+          new MessageEvent("message", { data: JSON.stringify(completed) }),
+        );
+      });
+    });
+  }
+  close(code = 1000, reason = "") {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyState = FakeSocket.CLOSED;
+    this.dispatchEvent(new CloseEvent("close", { code, reason }));
+  }
+}
+FakeSocket.instances = [];
+
+(async () => {
+  const ac = new AbortController();
+  const factory = hostedWs.createHostedNativeVoiceTransportFactory(
+    { provider: "openai", modelId: "gpt-realtime-2.1" },
+    { expiresAt: Date.now() + 60000, signal: ac.signal, allowsTarget: () => true },
+    FakeSocket,
+  );
+  if (order === "judgment_first") {
+    const mainWs = factory(
+      "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+      { Authorization: "Bearer local-fake-token" },
+    );
+    await new Promise((resolve) => mainWs.addEventListener("open", resolve, { once: true }));
+    FakeSocket.instances[0].dispatchEvent(
+      new MessageEvent("message", {
+        data: JSON.stringify({
+          type: "response.done",
+          response: {
+            id: "resp_j1",
+            usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+          },
+        }),
+      }),
+    );
+    mainWs.close(1000, "done");
+  }
+  const txAc = new AbortController();
+  const transcript = await txMod.transcribeAnswer(
+    () =>
+      factory(
+        "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+        { Authorization: "Bearer local-fake-token" },
+      ),
+    new Uint8Array(320).fill(0x7f),
+    { model: "gpt-transcribe", languages: ["zh"] },
+    txAc.signal,
+  );
+  await new Promise((r) => setTimeout(r, 80));
+  const sock = FakeSocket.instances.at(-1);
+  process.stdout.write(
+    JSON.stringify({
+      transcript: transcript ?? null,
+      commitCount: sock ? sock.commitCount : 0,
+    }) + "\\n",
+  );
+  ac.abort();
+  process.exit(0);
+})();
+`;
+
+    type IpcCaseMode =
+      | "valid_usage"
+      | "low_budget"
+      | "ipc_disconnect"
+      | "ipc_timeout"
+      | "bad_conn_reply"
+      | "missing_call_id_reply"
+      | "malformed_usage"
+      | "unknown_model"
+      | "omitted_usage";
+
+    type IpcOrder = "judgment_first" | "transcription_first";
+
+    type IpcBehavior =
+      | "normal"
+      | "disconnect_on_reserve"
+      | "drop_reserve"
+      | "bad_conn_reply"
+      | "missing_call_id_reply";
+
+    interface IpcCaseOptions {
+      mode: IpcCaseMode;
+      order?: IpcOrder;
+      priorSpentUsd?: number;
+      ipcBehavior?: IpcBehavior;
+      reserveTimeoutMs?: number | null;
+      emitMainUsageFromParent?: boolean;
+    }
+
+    const runIpcCase = async ({
+      mode,
+      order = "transcription_first",
+      priorSpentUsd = 0,
+      ipcBehavior = "normal",
+      reserveTimeoutMs = null,
+      emitMainUsageFromParent = true,
+    }: IpcCaseOptions) => {
+      const dir = makeTempDir("drts-vpc-r6-ipc-");
+      const ledgerPath = path.join(dir, "ledger.json");
+      let child: ChildProcess | null = null;
+      try {
+        initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+        if (priorSpentUsd > 0) {
+          const st = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
+            openai_realtime: { spent_usd: number };
+          };
+          st.openai_realtime.spent_usd = priorSpentUsd;
+          writeFileSync(ledgerPath, JSON.stringify(st, null, 2) + "\n");
+        }
+        const handle = createPersistentLedgerHandle(ledgerPath);
+        const googleLedger = handle.createGoogleSharedLedger();
+        const meter = handle.createProviderCostMeter({
+          provider: "openai_realtime",
+          modelId: "gpt-realtime-2.1",
+          capUsd: 5,
+          maxCalls: 1,
+          openaiSecretVersion: "2",
+          googleLedger,
+        });
+        const callId = "CALL_R6_1";
+        const beginRes = meter.beginCall(callId, {
+          onForceHangup: (reason: string) => {
+            if (child?.connected) {
+              try {
+                child.send({
+                  kind: "force_close_provider_connections",
+                  reason,
+                });
+              } catch {
+                // ignore
+              }
+            }
+          },
+        });
+        expect(beginRes.ok).toBe(true);
+        if (emitMainUsageFromParent) {
+          meter.recordUsageEvent(callId, {
+            input_tokens: 90,
+            output_tokens: 10,
+            total_tokens: 100,
+          });
+        }
+
+        const ipcMessages: Array<Record<string, unknown>> = [];
+        const env: NodeJS.ProcessEnv = {
+          PATH: process.env.PATH,
+          VOICE_COMPARE_USAGE_OBSERVE: "1",
+          VOICE_COMPARE_LOCAL_FAKE_MODE: "1",
+          VOICE_COMPARE_LOCAL_PROVIDER_WS_URL: "ws://127.0.0.1:1",
+          R6_CASE: mode,
+          R6_ORDER: order,
+          ...(reserveTimeoutMs
+            ? {
+                VOICE_COMPARE_TRANSCRIPTION_RESERVE_TIMEOUT_MS:
+                  String(reserveTimeoutMs),
+              }
+            : {}),
+        };
+
+        child = spawn(
+          process.execPath,
+          [
+            `--import=${preloadHref}`,
+            "--input-type=commonjs",
+            "-e",
+            childCode,
+            workerEntry,
+          ],
+          { env, stdio: ["ignore", "pipe", "pipe", "ipc"] },
+        );
+
+        let stdout = "";
+        child.stdout?.on("data", (d) => {
+          stdout += String(d);
+        });
+        child.on("message", (msg: unknown) => {
+          if (!msg || typeof msg !== "object") return;
+          const rec = msg as Record<string, unknown>;
+          if (
+            rec.kind === "worker_runtime_identity" ||
+            rec.kind === "provider_egress_block_ack"
+          ) {
+            return;
+          }
+          ipcMessages.push(rec);
+          if (
+            ipcBehavior === "disconnect_on_reserve" &&
+            rec.kind === "provider_transcription_reserve"
+          ) {
+            try {
+              child?.disconnect();
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          if (
+            ipcBehavior === "drop_reserve" &&
+            rec.kind === "provider_transcription_reserve"
+          ) {
+            return;
+          }
+          if (
+            ipcBehavior === "bad_conn_reply" &&
+            rec.kind === "provider_transcription_reserve"
+          ) {
+            if (child?.connected) {
+              child.send({
+                kind: "provider_transcription_reserve_decision",
+                request_id: rec.request_id,
+                connection_id: "conn-mismatch",
+                call_id: callId,
+                ok: true,
+                reason: null,
+              });
+            }
+            return;
+          }
+          if (
+            ipcBehavior === "missing_call_id_reply" &&
+            rec.kind === "provider_transcription_reserve"
+          ) {
+            if (child?.connected) {
+              child.send({
+                kind: "provider_transcription_reserve_decision",
+                request_id: rec.request_id,
+                connection_id: rec.connection_id,
+                call_id: null,
+                ok: true,
+                reason: null,
+              });
+            }
+            return;
+          }
+          handleWorkerUsageIpcMessage(child, rec, {
+            activeCallId: callId,
+            recordObservation: (obs: Record<string, unknown>) =>
+              meter.recordProviderObservation(callId, obs),
+          });
+        });
+
+        const exitCode = await new Promise<number | null>((resolve) => {
+          child?.once("exit", (code) => resolve(code));
+        });
+        expect(exitCode).toBe(0);
+
+        const endRes = meter.endCall(callId, { connectedToProvider: true });
+        const ledgerState = handle.getState();
+        let verifyError: string | null = null;
+        try {
+          recordOpenAiTrialVerification(ledgerPath, {
+            verifiedBy: "r6-e2e",
+            note: mode,
+          });
+        } catch (err) {
+          verifyError = err instanceof Error ? err.message : String(err);
+        }
+        const childOut = JSON.parse(stdout.trim().split("\n").at(-1)!) as {
+          transcript: string | null;
+          commitCount: number;
+        };
+        const persistedSerialized =
+          JSON.stringify(endRes.callSummary) +
+          JSON.stringify(ledgerState) +
+          JSON.stringify(ipcMessages);
+        return {
+          childOut,
+          endRes,
+          summary: endRes.callSummary,
+          spentUsd: meter.spentUsd,
+          stopped: meter.stopped,
+          stopReason: meter.stopReason,
+          ledgerState,
+          verifyError,
+          ipcMessages,
+          hasTranscriptLeak:
+            persistedSerialized.includes('"transcript"') ||
+            persistedSerialized.includes("好"),
+        };
+      } finally {
+        if (child && child.exitCode === null) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+
+    // 1. Sufficient budget in BOTH orders (transcription_first & judgment_first).
+    const okTxFirst = await runIpcCase({
+      mode: "valid_usage",
+      order: "transcription_first",
+    });
+    expect(okTxFirst.childOut.commitCount).toBe(1);
+    expect(okTxFirst.childOut.transcript).toBe("好");
+    expect(okTxFirst.summary.usage_status).toBe("reported");
+    expect(okTxFirst.summary.transcription_usage_count).toBe(1);
+    expect(okTxFirst.summary.unmetered_connections).toBe(0);
+    expect(okTxFirst.spentUsd).toBe(0.003622);
+    expect(okTxFirst.ledgerState.openai_realtime.unsettled_reserved_usd).toBe(
+      0,
+    );
+    expect(okTxFirst.ledgerState.openai_realtime.trial_call.completed).toBe(
+      true,
+    );
+    expect(okTxFirst.verifyError).toBeNull();
+    expect(okTxFirst.hasTranscriptLeak).toBe(false);
+
+    const okJudgmentFirst = await runIpcCase({
+      mode: "valid_usage",
+      order: "judgment_first",
+      emitMainUsageFromParent: false,
+    });
+    expect(okJudgmentFirst.childOut.commitCount).toBe(1);
+    expect(okJudgmentFirst.childOut.transcript).toBe("好");
+    expect(okJudgmentFirst.summary.usage_status).toBe("reported");
+    expect(okJudgmentFirst.summary.transcription_usage_count).toBe(1);
+    expect(okJudgmentFirst.summary.unmetered_connections).toBe(0);
+    expect(okJudgmentFirst.spentUsd).toBe(0.003622);
+    expect(okJudgmentFirst.verifyError).toBeNull();
+    expect(okJudgmentFirst.hasTranscriptLeak).toBe(false);
+
+    // 2. Insufficient budget (Codex2 minimal repro): ZERO commit frames sent!
+    const lowBudget = await runIpcCase({
+      mode: "low_budget",
+      priorSpentUsd: 4.52,
+    });
+    expect(lowBudget.childOut.commitCount).toBe(0);
+    expect(lowBudget.childOut.transcript).toBeNull();
+    expect(lowBudget.summary.usage_status).toBe("reported");
+    expect(lowBudget.summary.transcription_usage_count).toBe(0);
+    expect(lowBudget.summary.unmetered_connections).toBe(0);
+    expect(lowBudget.spentUsd).toBe(4.52352);
+    expect(lowBudget.stopped).toBe(true);
+    expect(lowBudget.stopReason).toBe("budget_exhausted_before_transcription");
+    expect(lowBudget.ledgerState.global_hard_stop.stopped).toBe(true);
+    expect(lowBudget.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(lowBudget.verifyError).toMatch(
+      /budget_exhausted_before_transcription/,
+    );
+
+    // 3. IPC disconnect before reply: ZERO commits, fail-closed stop, no retry.
+    const ipcDisc = await runIpcCase({
+      mode: "ipc_disconnect",
+      ipcBehavior: "disconnect_on_reserve",
+    });
+    expect(ipcDisc.childOut.commitCount).toBe(0);
+    expect(ipcDisc.stopped).toBe(true);
+    expect(ipcDisc.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+
+    // 4. IPC timeout: ZERO commits, blocks with transcription_reservation_timeout.
+    const ipcTimeout = await runIpcCase({
+      mode: "ipc_timeout",
+      ipcBehavior: "drop_reserve",
+      reserveTimeoutMs: 200,
+    });
+    expect(ipcTimeout.childOut.commitCount).toBe(0);
+    expect(ipcTimeout.stopped).toBe(true);
+    expect(ipcTimeout.stopReason).toBe("transcription_reservation_timeout");
+    expect(
+      ipcTimeout.ipcMessages.some(
+        (m) =>
+          m.kind === "provider_transcription_blocked" &&
+          m.reason === "transcription_reservation_timeout",
+      ),
+    ).toBe(true);
+    expect(ipcTimeout.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+
+    // 5. Mismatched connection_id and missing call_id replies: ZERO commits.
+    const badConn = await runIpcCase({
+      mode: "bad_conn_reply",
+      ipcBehavior: "bad_conn_reply",
+      reserveTimeoutMs: 200,
+    });
+    expect(badConn.childOut.commitCount).toBe(0);
+    expect(badConn.stopped).toBe(true);
+
+    const missingCallId = await runIpcCase({
+      mode: "missing_call_id_reply",
+      ipcBehavior: "missing_call_id_reply",
+      reserveTimeoutMs: 200,
+    });
+    expect(missingCallId.childOut.commitCount).toBe(0);
+    expect(missingCallId.stopped).toBe(true);
+
+    // 6. Malformed usage (12/3/10) across close + endCall: charged $0.05 ONCE!
+    const malformed = await runIpcCase({ mode: "malformed_usage" });
+    expect(malformed.childOut.commitCount).toBe(1);
+    expect(malformed.summary.usage_status).toBe("partial_missing");
+    expect(malformed.summary.upper_bound_charged_usd).toBe(0.05);
+    expect(malformed.summary.unmetered_connections).toBe(0);
+    expect(malformed.spentUsd).toBe(0.05352);
+    expect(malformed.stopped).toBe(true);
+    expect(malformed.stopReason).toBe("invalid_usage_report");
+    expect(malformed.ledgerState.global_hard_stop.stopped).toBe(true);
+    expect(malformed.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(malformed.verifyError).toMatch(/invalid_usage_report/);
+    expect(malformed.hasTranscriptLeak).toBe(false);
+
+    // 7. Unknown completed.model (12/3/15) across close + endCall: charged $0.05 ONCE!
+    const unknownModel = await runIpcCase({ mode: "unknown_model" });
+    expect(unknownModel.childOut.commitCount).toBe(1);
+    expect(unknownModel.summary.usage_status).toBe("partial_missing");
+    expect(unknownModel.summary.upper_bound_charged_usd).toBe(0.05);
+    expect(unknownModel.summary.unmetered_connections).toBe(0);
+    expect(unknownModel.spentUsd).toBe(0.05352);
+    expect(unknownModel.stopped).toBe(true);
+    expect(unknownModel.stopReason).toBe(
+      "pricing_unavailable_for_transcription_model:unknown",
+    );
+    expect(unknownModel.ledgerState.global_hard_stop.stopped).toBe(true);
+    expect(unknownModel.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(unknownModel.verifyError).toMatch(
+      /pricing_unavailable_for_transcription_model:unknown/,
+    );
+    expect(unknownModel.hasTranscriptLeak).toBe(false);
+
+    // 8. Control: omitted usage charges $0.05 once, partial_missing, unmetered_connections 0.
+    const omitted = await runIpcCase({ mode: "omitted_usage" });
+    expect(omitted.childOut.commitCount).toBe(1);
+    expect(omitted.summary.usage_status).toBe("partial_missing");
+    expect(omitted.summary.upper_bound_charged_usd).toBe(0.05);
+    expect(omitted.summary.unmetered_connections).toBe(0);
+    expect(omitted.spentUsd).toBe(0.05352);
+    expect(omitted.stopped).toBe(true);
+    expect(omitted.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+  }, 60_000);
+
+  it("R7-1: hard-stops and rejects trial verification via real child-process IPC when OpenAI response.done fails with credit_balance_exhausted alongside usage (0/0/0 or 5/0/5), while preserving cancelled/completed flows", async () => {
+    const workerEntry = path.join(
+      REPO_ROOT,
+      "apps/voice-media-worker/dist/server.js",
+    );
+    const preloadPath = path.join(
+      REPO_ROOT,
+      "tools/voice-provider-comparison/provider-usage-preload.mjs",
+    );
+    const preloadHref = pathToFileURL(preloadPath).href;
+    const VALID_SHA = "f4a3ba7fe9b911c47856e3eb9785654929089121";
+    const VALID_AUDIO_SHA = "a".repeat(64);
+    const VALID_DB_SHA = "b".repeat(64);
+
+    const childCode = `
+const path = require("node:path");
+const workerEntry = process.argv[1];
+const workerDist = path.dirname(workerEntry);
+const variant = process.env.R7_VARIANT;
+const checkBlock = process.env.R7_CHECK_BLOCK === "1";
+
+const hostedWs = require(path.join(workerDist, "providers/native-voice/hosted-native-websocket.js"));
+
+class FakeSocket extends EventTarget {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+  constructor(url, options) {
+    super();
+    this.url = url;
+    this.options = options;
+    this.readyState = FakeSocket.CONNECTING;
+    this.bufferedAmount = 0;
+    this.binaryType = "arraybuffer";
+    this.sent = [];
+    this.closed = false;
+    FakeSocket.instances.push(this);
+    setTimeout(() => {
+      if (this.closed) return;
+      this.readyState = FakeSocket.OPEN;
+      this.dispatchEvent(new Event("open"));
+    }, 10);
+  }
+  send(data) {
+    if (this.readyState !== FakeSocket.OPEN) {
+      throw new Error("socket not open");
+    }
+    this.sent.push(data);
+  }
+  close(code = 1000, reason = "") {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyState = FakeSocket.CLOSED;
+    this.dispatchEvent(new CloseEvent("close", { code, reason }));
+  }
+}
+FakeSocket.instances = [];
+
+function emit(sock, payload) {
+  sock.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
+}
+
+(async () => {
+  const ac = new AbortController();
+  const factory = hostedWs.createHostedNativeVoiceTransportFactory(
+    { provider: "openai", modelId: "gpt-realtime-2.1" },
+    { expiresAt: Date.now() + 60000, signal: ac.signal, allowsTarget: () => true },
+    FakeSocket,
+  );
+  const ws = factory(
+    "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+    { Authorization: "Bearer local-fake-token" },
+  );
+  await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+  const sock = FakeSocket.instances[0];
+
+  emit(sock, { type: "response.created", event_id: "e0", response: { id: "r1" } });
+  emit(sock, {
+    type: "response.done",
+    event_id: "e1",
+    response: {
+      id: "r1",
+      status: "completed",
+      output: [],
+      usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+    },
+  });
+
+  emit(sock, { type: "response.created", event_id: "e1b", response: { id: "r2" } });
+  if (variant === "failed_usage_0" || variant === "failed_usage_5" || variant === "failed_missing_usage") {
+    const usage =
+      variant === "failed_usage_0"
+        ? { input_tokens: 0, output_tokens: 0, total_tokens: 0 }
+        : variant === "failed_usage_5"
+          ? { input_tokens: 5, output_tokens: 0, total_tokens: 5 }
+          : null;
+    emit(sock, {
+      type: "response.done",
+      event_id: "e2",
+      response: {
+        id: "r2",
+        status: "failed",
+        status_details: {
+          type: "failed",
+          error: {
+            type: "insufficient_quota",
+            code: "credit_balance_exhausted",
+            message: "synthetic sk-1234567890abcdef123456 0912345678",
+          },
+        },
+        output: [],
+        usage,
+      },
+    });
+  } else if (variant === "top_level_error") {
+    emit(sock, {
+      type: "error",
+      event_id: "e2",
+      error: {
+        type: "insufficient_quota",
+        code: "credit_balance_exhausted",
+        message: "synthetic sk-1234567890abcdef123456 0912345678",
+      },
+    });
+  } else if (variant === "completed_normal") {
+    emit(sock, {
+      type: "response.done",
+      event_id: "e2",
+      response: {
+        id: "r2",
+        status: "completed",
+        output: [],
+        usage: { input_tokens: 5, output_tokens: 0, total_tokens: 5 },
+      },
+    });
+  } else if (variant === "cancelled_normal") {
+    emit(sock, {
+      type: "response.done",
+      event_id: "e2",
+      response: {
+        id: "r2",
+        status: "cancelled",
+        status_details: { type: "cancelled", reason: "turn_detected" },
+        output: [],
+        usage: { input_tokens: 5, output_tokens: 0, total_tokens: 5 },
+      },
+    });
+  }
+
+  let sendBlockedError = null;
+  let reconnectBlockedError = null;
+  if (checkBlock) {
+    try {
+      ws.send(JSON.stringify({ type: "response.create" }));
+    } catch (err) {
+      sendBlockedError = err && err.message ? err.message : String(err);
+    }
+    try {
+      factory(
+        "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+        { Authorization: "Bearer local-fake-token" },
+      );
+    } catch (err) {
+      reconnectBlockedError = err && err.message ? err.message : String(err);
+    }
+  }
+
+  await new Promise((r) => setTimeout(r, 40));
+  ws.close(1000, "done");
+  await new Promise((r) => setTimeout(r, 30));
+  process.stdout.write(JSON.stringify({ sendBlockedError, reconnectBlockedError, sentCount: sock.sent.length }) + "\\n");
+  ac.abort();
+  process.exit(0);
+})();
+`;
+
+    type Variant =
+      | "failed_usage_0"
+      | "failed_usage_5"
+      | "failed_missing_usage"
+      | "top_level_error"
+      | "completed_normal"
+      | "cancelled_normal";
+
+    const runChild = async ({
+      variant,
+      callId,
+      recordObservation,
+      recordUsage,
+      onChildRef,
+      checkBlock = false,
+    }: {
+      variant: Variant;
+      callId: string;
+      recordObservation: (o: Record<string, unknown>) => unknown;
+      recordUsage: (u: Record<string, unknown>) => unknown;
+      onChildRef?: (c: ChildProcess) => void;
+      checkBlock?: boolean;
+    }) => {
+      const child = spawn(
+        process.execPath,
+        [
+          `--import=${preloadHref}`,
+          "--input-type=commonjs",
+          "-e",
+          childCode,
+          workerEntry,
+        ],
+        {
+          env: {
+            PATH: process.env.PATH,
+            VOICE_COMPARE_USAGE_OBSERVE: "1",
+            VOICE_COMPARE_LOCAL_FAKE_MODE: "1",
+            VOICE_COMPARE_LOCAL_PROVIDER_WS_URL: "ws://127.0.0.1:1",
+            R7_VARIANT: variant,
+            R7_CHECK_BLOCK: checkBlock ? "1" : "0",
+          },
+          stdio: ["ignore", "pipe", "pipe", "ipc"],
+        },
+      );
+      onChildRef?.(child);
+      let stdout = "";
+      child.stdout?.on("data", (d) => {
+        stdout += String(d);
+      });
+      child.on("message", (msg: unknown) => {
+        if (!msg || typeof msg !== "object") return;
+        const rec = msg as Record<string, unknown>;
+        if (
+          rec.kind === "worker_runtime_identity" ||
+          rec.kind === "provider_egress_block_ack" ||
+          rec.kind === "provider_connections_force_closed"
+        ) {
+          return;
+        }
+        handleWorkerUsageIpcMessage(child, rec, {
+          activeCallId: callId,
+          recordObservation,
+          recordUsage,
+        });
+      });
+      const exitCode = await new Promise<number | null>((resolve) =>
+        child.once("exit", resolve),
+      );
+      const parsed = JSON.parse(stdout.trim().split("\n").pop() || "{}") as {
+        sendBlockedError: string | null;
+        reconnectBlockedError: string | null;
+        sentCount: number;
+      };
+      return { exitCode, ...parsed };
+    };
+
+    const runScenario = async (
+      stage: "openai-trial" | "full",
+      variant: Variant,
+    ) => {
+      const dir = makeTempDir(`drts-vpc-r7-${stage}-${variant}-`);
+      const ledgerPath = path.join(dir, "ledger.json");
+      initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+      const handle = createPersistentLedgerHandle(ledgerPath);
+      const googleLedger = handle.createGoogleSharedLedger();
+
+      if (stage === "full") {
+        const trialMeter = handle.createProviderCostMeter({
+          provider: "openai_realtime",
+          modelId: "gpt-realtime-2.1",
+          capUsd: 5,
+          maxCalls: 1,
+          openaiSecretVersion: "2",
+          googleLedger,
+        });
+        expect(trialMeter.beginCall("TRIAL_CALL").ok).toBe(true);
+        trialMeter.recordUsageEvent("TRIAL_CALL", {
+          input_tokens: 90,
+          output_tokens: 10,
+          total_tokens: 100,
+        });
+        expect(
+          trialMeter.endCall("TRIAL_CALL", { connectedToProvider: true }).ok,
+        ).toBe(true);
+        recordOpenAiTrialVerification(ledgerPath, {
+          verifiedBy: "r7-e2e",
+          note: "seed",
+        });
+      }
+
+      let openaiCalls = 0;
+      let geminiCalls = 0;
+      let forceHangupCount = 0;
+      let activeChild: ChildProcess | null = null;
+      const providers =
+        stage === "openai-trial"
+          ? [{ provider: "openai_realtime", modelId: "gpt-realtime-2.1" }]
+          : [
+              { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+              {
+                provider: "gemini_live",
+                modelId: "gemini-live-2.5-flash-native-audio",
+              },
+            ];
+      const maxCalls = stage === "openai-trial" ? 1 : 3;
+      const report = await runSameConditionComparison({
+        condition: buildSameConditionDescriptor({
+          candidateSha: VALID_SHA,
+          audioPackSha256: VALID_AUDIO_SHA,
+          initialDbStateSha256: VALID_DB_SHA,
+          maxResponsesPerCall: 5,
+          mapsDestinationsEnabled: false,
+        }),
+        providers,
+        authorization: {
+          mode: "live",
+          executePaid: true,
+          userConsentRecorded: true,
+          openaiKeyVerifiedFree: true,
+          openaiSecretVersion: "2",
+          approvedMaxCallsPerProvider: maxCalls,
+          approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          providers: providers.map((p) => p.provider),
+          executionStage: stage,
+          ledgerLoaded: true,
+          openaiTrialVerified: stage === "full",
+          persistentLedgerPath: ledgerPath,
+        },
+        createCostMeter: ({
+          provider,
+          modelId,
+        }: {
+          provider: string;
+          modelId: string;
+        }) =>
+          handle.createProviderCostMeter({
+            provider,
+            modelId,
+            capUsd: provider === "openai_realtime" ? 5 : 2,
+            maxCalls,
+            maxCallDurationMs: 30_000,
+            maxResponsesPerCall: 5,
+            openaiSecretVersion: provider === "openai_realtime" ? "2" : null,
+            googleLedger,
+          }),
+        resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+        callDriver: {
+          forceHangup: async (_callId: string, reason: string) => {
+            forceHangupCount += 1;
+            if (activeChild?.connected) {
+              try {
+                activeChild.send({
+                  kind: "force_close_provider_connections",
+                  reason,
+                });
+              } catch {
+                // ignore
+              }
+            }
+          },
+          runCallGroup: async ({
+            provider,
+            callGroup,
+            recordProviderObservation,
+            recordUsage,
+          }: {
+            provider: string;
+            callGroup: { call_id: string };
+            recordProviderObservation: (o: Record<string, unknown>) => unknown;
+            recordUsage: (u: Record<string, unknown>) => unknown;
+          }) => {
+            if (provider === "openai_realtime") {
+              openaiCalls += 1;
+              if (openaiCalls === 1) {
+                const res = await runChild({
+                  variant,
+                  callId: callGroup.call_id,
+                  recordObservation: recordProviderObservation,
+                  recordUsage,
+                  onChildRef: (c) => {
+                    activeChild = c;
+                  },
+                });
+                expect(res.exitCode).toBe(0);
+                activeChild = null;
+                return {
+                  connectedToProvider: true,
+                  observationsByScenario: {},
+                };
+              }
+              recordUsage({
+                input_tokens: 90,
+                output_tokens: 10,
+                total_tokens: 100,
+              });
+              return { connectedToProvider: true, observationsByScenario: {} };
+            }
+            geminiCalls += 1;
+            recordProviderObservation({
+              kind: "provider_usage",
+              provider: "gemini_live",
+              usage: {
+                promptTokenCount: 261,
+                responseTokenCount: 40,
+                totalTokenCount: 413,
+              },
+            });
+            return { connectedToProvider: true, observationsByScenario: {} };
+          },
+        },
+      });
+
+      assertSafeComparisonReport(report);
+      let verifyError: string | null = null;
+      if (stage === "openai-trial") {
+        try {
+          recordOpenAiTrialVerification(ledgerPath, {
+            verifiedBy: "r7-e2e",
+            note: "post-trial",
+          });
+        } catch (err) {
+          verifyError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      const ledgerState = loadLedgerFile(ledgerPath);
+      const leakedText = JSON.stringify(ledgerState) + JSON.stringify(report);
+      expect(leakedText).not.toContain("synthetic");
+      expect(leakedText).not.toContain("sk-123456");
+      expect(leakedText).not.toContain("0912345678");
+      return {
+        report,
+        ledgerState,
+        openaiCalls,
+        geminiCalls,
+        forceHangupCount,
+        verifyError,
+      };
+    };
+
+    // openai-trial matrix
+    const trialFail0 = await runScenario("openai-trial", "failed_usage_0");
+    expect(trialFail0.forceHangupCount).toBe(1);
+    expect(
+      trialFail0.report.providers.openai_realtime.cost_ledger.calls[0]
+        .usage_status,
+    ).toBe("reported");
+    expect(trialFail0.ledgerState.openai_realtime.spent_usd).toBe(0.00352);
+    expect(trialFail0.ledgerState.openai_realtime.unsettled_reserved_usd).toBe(
+      0,
+    );
+    expect(trialFail0.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(trialFail0.ledgerState.global_hard_stop.stopped).toBe(true);
+    expect(trialFail0.ledgerState.global_hard_stop.reason).toBe(
+      "provider_error:credit_balance_exhausted",
+    );
+    expect(trialFail0.verifyError).toBe(
+      "ledger_globally_hard_stopped:provider_error:credit_balance_exhausted",
+    );
+
+    const trialFail5 = await runScenario("openai-trial", "failed_usage_5");
+    expect(trialFail5.forceHangupCount).toBe(1);
+    expect(
+      trialFail5.report.providers.openai_realtime.cost_ledger.calls[0]
+        .usage_status,
+    ).toBe("reported");
+    expect(trialFail5.ledgerState.openai_realtime.spent_usd).toBe(0.00368);
+    expect(trialFail5.ledgerState.openai_realtime.unsettled_reserved_usd).toBe(
+      0,
+    );
+    expect(trialFail5.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(trialFail5.ledgerState.global_hard_stop.reason).toBe(
+      "provider_error:credit_balance_exhausted",
+    );
+    expect(trialFail5.verifyError).toBe(
+      "ledger_globally_hard_stopped:provider_error:credit_balance_exhausted",
+    );
+
+    const trialMissing = await runScenario(
+      "openai-trial",
+      "failed_missing_usage",
+    );
+    expect(trialMissing.forceHangupCount).toBe(1);
+    expect(
+      trialMissing.report.providers.openai_realtime.cost_ledger.calls[0]
+        .usage_status,
+    ).toBe("partial_missing");
+    expect(trialMissing.ledgerState.openai_realtime.spent_usd).toBe(0.18352);
+    expect(trialMissing.ledgerState.global_hard_stop.reason).toBe(
+      "provider_error:credit_balance_exhausted",
+    );
+    expect(trialMissing.verifyError).toBe(
+      "ledger_globally_hard_stopped:provider_error:credit_balance_exhausted",
+    );
+
+    const trialTopErr = await runScenario("openai-trial", "top_level_error");
+    expect(trialTopErr.forceHangupCount).toBe(1);
+    expect(trialTopErr.ledgerState.global_hard_stop.reason).toBe(
+      "provider_error:credit_balance_exhausted",
+    );
+    expect(trialTopErr.verifyError).toBe(
+      "ledger_globally_hard_stopped:provider_error:credit_balance_exhausted",
+    );
+
+    for (const okVariant of ["completed_normal", "cancelled_normal"] as const) {
+      const trialOk = await runScenario("openai-trial", okVariant);
+      expect(trialOk.forceHangupCount).toBe(0);
+      expect(trialOk.ledgerState.openai_realtime.trial_call.completed).toBe(
+        true,
+      );
+      expect(trialOk.ledgerState.global_hard_stop.stopped).toBe(false);
+      expect(trialOk.verifyError).toBeNull();
+    }
+
+    // full matrix (prior verified trial, max 3 calls/provider, OpenAI + Gemini)
+    for (const [variant, expectedSpent] of [
+      ["failed_usage_0", 0.00704],
+      ["failed_usage_5", 0.0072],
+      ["failed_missing_usage", 0.18704],
+      ["top_level_error", 0.18704],
+    ] as const) {
+      const fullFail = await runScenario("full", variant);
+      expect(fullFail.openaiCalls).toBe(1);
+      expect(fullFail.geminiCalls).toBe(0);
+      expect(fullFail.forceHangupCount).toBe(1);
+      expect(fullFail.ledgerState.openai_realtime.spent_usd).toBe(
+        expectedSpent,
+      );
+      expect(fullFail.ledgerState.openai_realtime.unsettled_reserved_usd).toBe(
+        0,
+      );
+      expect(fullFail.ledgerState.google_shared.vertex_spent_usd).toBe(0);
+      expect(fullFail.ledgerState.global_hard_stop.stopped).toBe(true);
+      expect(fullFail.ledgerState.global_hard_stop.reason).toBe(
+        "provider_error:credit_balance_exhausted",
+      );
+      expect(
+        fullFail.report.providers.openai_realtime.status_counts.not_run,
+      ).toBe(5);
+      expect(fullFail.report.providers.gemini_live.status_counts.not_run).toBe(
+        7,
+      );
+    }
+
+    for (const okVariant of ["completed_normal", "cancelled_normal"] as const) {
+      const fullOk = await runScenario("full", okVariant);
+      expect(fullOk.openaiCalls).toBe(2);
+      expect(fullOk.geminiCalls).toBe(3);
+      expect(fullOk.forceHangupCount).toBe(0);
+      expect(fullOk.ledgerState.openai_realtime.spent_usd).toBe(0.01072);
+      expect(fullOk.ledgerState.google_shared.vertex_spent_usd).toBe(0.007821);
+      expect(fullOk.ledgerState.global_hard_stop.stopped).toBe(false);
+    }
+
+    // Verify child-side outgoing send and reconnect are immediately blocked after failed response.done.
+    for (const variant of ["failed_usage_0", "failed_usage_5"] as const) {
+      const blockCheck = await runChild({
+        variant,
+        callId: "CALL_BLOCK_CHECK",
+        checkBlock: true,
+        recordObservation: () => ({}),
+        recordUsage: () => ({}),
+      });
+      expect(blockCheck.exitCode).toBe(0);
+      expect(blockCheck.sentCount).toBe(0);
+      expect(blockCheck.sendBlockedError).toBe(
+        "provider_error:credit_balance_exhausted",
+      );
+      expect(blockCheck.reconnectBlockedError).toBe(
+        "provider_egress_blocked:provider_error:credit_balance_exhausted",
+      );
+    }
+  }, 90_000);
+
+  it("R8-1: realistic tool-output sequences complete across all 6 combinations through compiled OpenAiRealtimeDuplexSession.requestResponse and preload wrapper while adversarial inputs stay blocked", async () => {
+    const req = createRequire(
+      path.join(REPO_ROOT, "apps/voice-media-worker/dist/server.js"),
+    );
+    const { OpenAiRealtimeDuplexSession, createOpenAiRealtimeDuplexProfile } =
+      req("./providers/native-voice/openai-realtime-duplex-session.js") as {
+        OpenAiRealtimeDuplexSession: new (
+          factory: NativeVoiceTransportFactory,
+          url: string,
+          token: string,
+          profile: unknown,
+          opts: Record<string, unknown>,
+        ) => {
+          connect(sessionId: string): Promise<void>;
+          requestResponse(): void;
+          sendFunctionOutput(callId: string, output: unknown): void;
+        };
+        createOpenAiRealtimeDuplexProfile: (modelId: string) => unknown;
+      };
+
+    // Realistic API tool-result payloads (synthetic locations, 1 vs 3 candidates per stop).
+    const buildToolBodies = (
+      candidateCount: 1 | 3,
+    ): Record<string, unknown> => {
+      const pickupCandidates =
+        candidateCount === 1
+          ? [
+              {
+                candidate_ref: "cand_150edb51-6",
+                label: "台北車站",
+                region: "台北市中正區北平西路3號",
+                location_kind: "street_address",
+              },
+            ]
+          : [
+              {
+                candidate_ref: "cand_01476c2f-1",
+                label: "台北車站",
+                region: "台北市中正區北平西路3號",
+                location_kind: "street_address",
+              },
+              {
+                candidate_ref: "cand_25c6ecd3-2",
+                label: "台北車站東三門",
+                region: "台北市中正區忠孝西路一段49號",
+                location_kind: "street_address",
+              },
+              {
+                candidate_ref: "cand_5d2f3d4e-7",
+                label: "台北車站捷運站",
+                region: "台北市中正區忠孝西路一段47號",
+                location_kind: "street_address",
+              },
+            ];
+      const dropoffCandidates =
+        candidateCount === 1
+          ? [
+              {
+                candidate_ref: "cand_a0aa5658-8",
+                label: "松山機場第一航廈",
+                region: "台北市松山區敦化北路340之9號",
+                location_kind: "street_address",
+              },
+            ]
+          : [
+              {
+                candidate_ref: "cand_4c389c01-1",
+                label: "松山機場第一航廈",
+                region: "台北市松山區敦化北路340之9號",
+                location_kind: "street_address",
+              },
+              {
+                candidate_ref: "cand_550b550f-1",
+                label: "松山機場第二航廈",
+                region: "台北市松山區敦化北路340之10號",
+                location_kind: "street_address",
+              },
+              {
+                candidate_ref: "cand_317e7021-d",
+                label: "松山機場捷運站",
+                region: "台北市松山區敦化北路338號",
+                location_kind: "street_address",
+              },
+            ];
+      const bookingReadback =
+        "請確認本次即時叫車：上車地點 台北市中正區北平西路3號，下車地點 台北市松山區敦化北路340之9號，乘客 1 位。如果資料正確請告訴我確認。";
+      const cancelReadback =
+        "請確認是否取消訂單 F A 4 3 F 3 3 3：尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。";
+      const discriminatingQ =
+        candidateCount === 3
+          ? [
+              "請問是在 台北市中正區北平西路3號、台北市中正區忠孝西路一段49號、台北市中正區忠孝西路一段47號 哪一區或哪一段路附近呢？",
+            ]
+          : [];
+      const dropoffDiscriminatingQ =
+        candidateCount === 3
+          ? [
+              "請問是在 台北市松山區敦化北路340之9號、台北市松山區敦化北路340之10號、台北市松山區敦化北路338號 哪一區或哪一段路附近呢？",
+            ]
+          : [];
+      return {
+        "resolve_location:search:pickup": {
+          tool: "resolve_location",
+          outcome: "needs_input",
+          data: {
+            task_ref: "task_1070533a-776",
+            location_task_ref: "loc_pickup_eb728151-972",
+            field: "pickup",
+            resolution_version: 1,
+            current_clues: [],
+            resolution_state:
+              candidateCount === 3 ? "selection_required" : "candidates",
+            candidates: pickupCandidates,
+            discriminating_questions: discriminatingQ,
+            operational_status: "not_checked",
+            unresolved_constraints: [
+              "landmark_selection",
+              "pickup_point_selection",
+            ],
+            expires_at: "2026-12-27T08:58:17.415Z",
+          },
+          suggested_next_actions: ["resolve_location"],
+          correlation_ref: "exec_call_e58fee72-53a",
+        },
+        "resolve_location:select:pickup": {
+          tool: "resolve_location",
+          outcome: "ok",
+          data: {
+            task_ref: "task_1070533a-776",
+            location_task_ref: "loc_pickup_eb728151-972",
+            field: "pickup",
+            resolution_version: 2,
+            current_clues: [],
+            resolution_state: "operationally_validated",
+            location_ref: "locref_c7ae53a7-2c3",
+            location_kind: "street_address",
+            pickup_point_options: [],
+            operational_status: "eligible",
+            unresolved_constraints: [],
+            expires_at: "2026-12-27T08:58:17.467Z",
+          },
+          correlation_ref: "exec_call_0046dc50-d5c",
+        },
+        "resolve_location:search:dropoff": {
+          tool: "resolve_location",
+          outcome: "needs_input",
+          data: {
+            task_ref: "task_53487fe3-8fd",
+            location_task_ref: "loc_dropoff_f587247e-699",
+            field: "dropoff",
+            resolution_version: 1,
+            current_clues: [],
+            resolution_state:
+              candidateCount === 3 ? "selection_required" : "candidates",
+            candidates: dropoffCandidates,
+            discriminating_questions: dropoffDiscriminatingQ,
+            operational_status: "not_checked",
+            unresolved_constraints: [
+              "landmark_selection",
+              "pickup_point_selection",
+            ],
+            expires_at: "2026-12-27T08:58:17.512Z",
+          },
+          suggested_next_actions: ["resolve_location"],
+          correlation_ref: "exec_call_fa607204-ab9",
+        },
+        "resolve_location:select:dropoff": {
+          tool: "resolve_location",
+          outcome: "ok",
+          data: {
+            task_ref: "task_53487fe3-8fd",
+            location_task_ref: "loc_dropoff_f587247e-699",
+            field: "dropoff",
+            resolution_version: 2,
+            current_clues: [],
+            resolution_state: "operationally_validated",
+            location_ref: "locref_cf5d6662-859",
+            location_kind: "street_address",
+            pickup_point_options: [],
+            operational_status: "eligible",
+            unresolved_constraints: [],
+            expires_at: "2026-12-27T08:58:17.580Z",
+          },
+          correlation_ref: "exec_call_0c548c09-c7c",
+        },
+        prepare_booking: {
+          tool: "prepare_booking",
+          outcome: "ok",
+          data: {
+            task_ref: "task_7de7d3f4b686",
+            operation_ref: "op_book_7bae29f1f44e",
+            proposal_ref: "prop_abb83898ce7a",
+            effect: "create_booking",
+            timing_mode: "on_demand",
+            authoritative_readback: bookingReadback,
+            expires_at: "2026-12-27T08:59:17.637Z",
+          },
+          suggested_next_actions: ["present_confirmation"],
+          correlation_ref: "exec_call_8aefca85-f22",
+        },
+        present_confirmation: {
+          tool: "present_confirmation",
+          outcome: "ok",
+          data: {
+            confirmation_id: "9ce06ec0-0978-49f9-bcaa-7aff63a40f95",
+            readback_playback_id: "26d99fb6-2c1a-4f31-9171-052201903df6",
+            proposal_ref: "prop_abb83898ce7a",
+            proposal_version: 1,
+            effect: "create_booking",
+            authoritative_readback: bookingReadback,
+            expires_at: "2026-12-27T08:59:17.637Z",
+          },
+          suggested_next_actions: ["respond_to_confirmation"],
+          correlation_ref: "exec_call_f522ebc2-da6",
+        },
+        respond_to_confirmation: {
+          tool: "respond_to_confirmation",
+          outcome: "ok",
+          data: {
+            effect: "create_booking",
+            booking_ref: "ord_v_4b1fa43f-333",
+            operation_ref: "op_book_7bae29f1f44e",
+            task_ref: "task_7de7d3f4b686",
+            status: "created",
+            receipt_status: "succeeded",
+          },
+          correlation_ref: "exec_r03_call_2",
+        },
+        list_bookings: {
+          tool: "list_bookings",
+          outcome: "ok",
+          data: {
+            bookings: [
+              {
+                booking_ref: "ord_v_4b1fa43f-333",
+                status: "created",
+                dispatch_announcement: null,
+                pickup_address: "台北市中正區北平西路3號",
+                dropoff_address: "台北市松山區敦化北路340之9號",
+                timing_mode: "on_demand",
+                requested_at: "2026-12-27T08:56:17.885Z",
+              },
+            ],
+          },
+          correlation_ref: "exec_call_edea6022-040",
+        },
+        get_operation_status: {
+          tool: "get_operation_status",
+          outcome: "ok",
+          data: {
+            operation_ref: "op_book_7bae29f1f44e",
+            task_ref: "task_7de7d3f4b686",
+            effect: "create_booking",
+            status: "succeeded",
+            resource_ref: "ord_v_4b1fa43f-333",
+          },
+          correlation_ref: "exec_call_d5e04086-daa",
+        },
+        prepare_booking_cancellation: {
+          tool: "prepare_booking_cancellation",
+          outcome: "ok",
+          data: {
+            task_ref: "task_cancel_f8839160994c",
+            operation_ref: "op_cancel_7e2a0a932e13",
+            proposal_ref: "prop_cb6bf81cf857",
+            effect: "cancel_booking",
+            booking_ref: "ord_v_4b1fa43f-333",
+            fee_minor: null,
+            fee_known: false,
+            currency: "TWD",
+            policy_note:
+              "尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。",
+            authoritative_readback: cancelReadback,
+            expires_at: "2026-12-27T08:59:17.958Z",
+          },
+          suggested_next_actions: ["present_confirmation"],
+          correlation_ref: "exec_call_121b6744-09a",
+        },
+        "present_confirmation:cancel": {
+          tool: "present_confirmation",
+          outcome: "ok",
+          data: {
+            confirmation_id: "50397781-5913-4e2e-8ddc-13cc9edac570",
+            readback_playback_id: "7f5dddf0-c73e-444c-8099-61e5b653e6bb",
+            proposal_ref: "prop_cb6bf81cf857",
+            proposal_version: 1,
+            effect: "cancel_booking",
+            authoritative_readback: cancelReadback,
+            expires_at: "2026-12-27T08:59:17.958Z",
+          },
+          suggested_next_actions: ["respond_to_confirmation"],
+          correlation_ref: "exec_call_e4fa9a7d-243",
+        },
+        rejected: {
+          outcome: "rejected",
+          error_code: "RESOURCE_NOT_ACCESSIBLE",
+          data: {
+            reason:
+              "Location task reference is missing or bound to a different task/field.",
+          },
+        },
+      };
+    };
+
+    const fullBookingCancelOrder = [
+      "resolve_location:search:pickup",
+      "resolve_location:select:pickup",
+      "resolve_location:search:dropoff",
+      "resolve_location:select:dropoff",
+      "prepare_booking",
+      "present_confirmation",
+      "respond_to_confirmation",
+      "list_bookings",
+      "get_operation_status",
+      "prepare_booking_cancellation",
+      "present_confirmation:cancel",
+    ];
+    const okUsage = () => ({
+      total_tokens: 4000,
+      input_tokens: 3900,
+      output_tokens: 100,
+      input_token_details: {
+        cached_tokens: 3000,
+        text_tokens: 3700,
+        audio_tokens: 200,
+        cached_tokens_details: { text_tokens: 3000, audio_tokens: 0 },
+      },
+      output_token_details: { text_tokens: 20, audio_tokens: 80 },
+    });
+
+    const runWrappedSession = async ({
+      toolOutputs,
+      report,
+      hangupSignal,
+      adversarial,
+    }: {
+      toolOutputs: unknown[];
+      report: (obs: Record<string, unknown>) => void;
+      hangupSignal?: AbortSignal;
+      adversarial?: "single_40k" | "cum_2x2k";
+    }) => {
+      const listeners: Record<
+        string,
+        Array<(ev: NativeVoiceTransportEvent) => void>
+      > = {};
+      const sentFrames: Array<Record<string, unknown>> = [];
+      let blocked: string | null = null;
+      const rawSock: NativeVoiceTransportLike = {
+        addEventListener: (type, fn) => {
+          (listeners[type] ??= []).push(fn);
+        },
+        send: (payload) => {
+          if (typeof payload === "string") {
+            sentFrames.push(JSON.parse(payload) as Record<string, unknown>);
+          }
+        },
+        close: () => {},
+      };
+      const hostedWebsocketModule: {
+        createHostedNativeVoiceTransportFactory: (
+          target: HostedNativeVoiceTarget,
+          access: HostedNativeVoiceAccess,
+        ) => NativeVoiceTransportFactory;
+      } = {
+        createHostedNativeVoiceTransportFactory: () => () => rawSock,
+      };
+      const restore = installUsageObserverOnTransportFactory({
+        hostedWebsocketModule,
+        report,
+        isEgressBlocked: () => blocked,
+        onProviderFailure: (reason: string) => {
+          blocked ??= reason;
+        },
+      });
+      try {
+        const accessAc = new AbortController();
+        const factory =
+          hostedWebsocketModule.createHostedNativeVoiceTransportFactory(
+            { provider: "openai", modelId: "gpt-realtime-2.1" },
+            {
+              expiresAt: Date.now() + 60_000,
+              signal: accessAc.signal,
+              allowsTarget: () => true,
+            },
+          );
+        const session = new OpenAiRealtimeDuplexSession(
+          factory,
+          "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+          "local-fake-token",
+          createOpenAiRealtimeDuplexProfile("gpt-realtime-2.1"),
+          { fence: {}, availableVerificationMethods: [] },
+        );
+        const emit = (msg: Record<string, unknown>) => {
+          for (const fn of listeners.message ?? []) {
+            fn({ data: JSON.stringify(msg) });
+          }
+        };
+        const connectP = session.connect("s");
+        await Promise.resolve();
+        for (const fn of listeners.open ?? []) fn({});
+        emit({
+          type: "session.updated",
+          event_id: "s",
+          session: { type: "realtime" },
+        });
+        await Promise.race([
+          connectP,
+          new Promise((resolve) => setTimeout(resolve, 30)),
+        ]);
+
+        let respIdx = 0;
+        const respond = () => {
+          session.requestResponse();
+          respIdx += 1;
+          emit({
+            type: "response.created",
+            event_id: `c${respIdx}`,
+            response: { id: `r${respIdx}` },
+          });
+          emit({
+            type: "response.done",
+            event_id: `d${respIdx}`,
+            response: {
+              id: `r${respIdx}`,
+              status: "completed",
+              output: [],
+              usage: okUsage(),
+            },
+          });
+        };
+
+        if (adversarial === "single_40k") {
+          const wrappedWs = factory(
+            "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+            {},
+          );
+          wrappedWs.send(
+            JSON.stringify({
+              type: "session.update",
+              session: {
+                type: "realtime",
+                instructions: "中".repeat(1_279),
+                tools: [{ name: "t", description: "a".repeat(10_662) }],
+              },
+            }),
+          );
+          let thrown: Error | null = null;
+          try {
+            wrappedWs.send(
+              JSON.stringify({
+                type: "conversation.item.create",
+                item: {
+                  type: "message",
+                  role: "user",
+                  content: [{ type: "input_text", text: "中".repeat(40_000) }],
+                },
+              }),
+            );
+          } catch (err) {
+            thrown = err as Error;
+          }
+          return { thrown, blocked, sentFrames };
+        }
+
+        if (adversarial === "cum_2x2k") {
+          const wrappedWs = factory(
+            "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+            {},
+          );
+          const setupFrame = sentFrames.find(
+            (f) => f.type === "session.update",
+          );
+          expect(setupFrame).toBeDefined();
+          wrappedWs.send(JSON.stringify(setupFrame));
+          wrappedWs.send(
+            JSON.stringify({
+              type: "conversation.item.create",
+              item: {
+                type: "message",
+                role: "user",
+                content: [{ type: "input_text", text: "中".repeat(2_000) }],
+              },
+            }),
+          );
+          let secondError: Error | null = null;
+          try {
+            wrappedWs.send(
+              JSON.stringify({
+                type: "conversation.item.create",
+                item: {
+                  type: "message",
+                  role: "user",
+                  content: [{ type: "input_text", text: "中".repeat(2_000) }],
+                },
+              }),
+            );
+          } catch (err) {
+            secondError = err as Error;
+          }
+          return { thrown: secondError, blocked, sentFrames };
+        }
+
+        respond();
+        for (const body of toolOutputs) {
+          if (hangupSignal?.aborted) break;
+          session.sendFunctionOutput(`c${respIdx}`, body);
+          respond();
+        }
+        for (const fn of listeners.close ?? []) fn({});
+        return { thrown: null, blocked, sentFrames };
+      } finally {
+        restore();
+      }
+    };
+
+    // 1. All 6 combinations of the 3 real 12/26 tool sequences x {1, 3} candidates.
+    const cancel = [
+      "prepare_booking_cancellation",
+      "present_confirmation:cancel",
+      "respond_to_confirmation",
+    ];
+    const N = "resolve_location:search:pickup";
+    const K = "resolve_location:select:pickup";
+    const X = "rejected";
+    const rest = [
+      "prepare_booking",
+      "present_confirmation",
+      "respond_to_confirmation",
+    ];
+    const sequences: Record<string, string[]> = {
+      "full-scenarios S1 + cancel": [N, N, N, K, X, X, K, ...rest, ...cancel],
+      "full-scenarios S4 (10 tools)": [N, N, N, N, N, K, K, ...rest],
+      "order-lifecycle-verified S1+S2": [N, N, N, ...rest, ...cancel],
+    };
+
+    for (const [label, seq] of Object.entries(sequences)) {
+      for (const candidateCount of [1, 3] as const) {
+        const bodies = buildToolBodies(candidateCount);
+        const observations: Array<Record<string, unknown>> = [];
+        const res = await runWrappedSession({
+          toolOutputs: seq.map((name) => bodies[name]),
+          report: (obs) => observations.push(obs),
+        });
+        expect(res.thrown, `${label} c=${candidateCount}`).toBeNull();
+        expect(res.blocked, `${label} c=${candidateCount}`).toBeNull();
+        expect(
+          observations.filter(
+            (o) =>
+              o.kind === "provider_error" ||
+              String(o.error_code ?? "").includes(
+                "openai_input_text_ceiling_exceeded",
+              ),
+          ),
+          `${label} c=${candidateCount}`,
+        ).toHaveLength(0);
+        expect(
+          res.sentFrames.filter((f) => f.type === "conversation.item.create")
+            .length,
+          `${label} c=${candidateCount}`,
+        ).toBe(seq.length);
+        expect(
+          res.sentFrames.filter((f) => f.type === "response.create").length,
+          `${label} c=${candidateCount}`,
+        ).toBe(seq.length + 1);
+      }
+    }
+
+    // 2. Adversarial inputs remain blocked through the formal preload wrapper.
+    const advObsSingle: Array<Record<string, unknown>> = [];
+    const single40k = await runWrappedSession({
+      toolOutputs: [],
+      report: (obs) => advObsSingle.push(obs),
+      adversarial: "single_40k",
+    });
+    expect(single40k.thrown?.message).toContain(
+      "openai_input_text_ceiling_exceeded",
+    );
+    expect(
+      advObsSingle.some(
+        (o) =>
+          o.kind === "provider_error" &&
+          o.error_code === "openai_input_text_ceiling_exceeded" &&
+          o.error_type === "input_ceiling_exceeded",
+      ),
+    ).toBe(true);
+
+    const advObsCum: Array<Record<string, unknown>> = [];
+    const cum2x2k = await runWrappedSession({
+      toolOutputs: [],
+      report: (obs) => advObsCum.push(obs),
+      adversarial: "cum_2x2k",
+    });
+    expect(cum2x2k.thrown?.message).toContain(
+      "openai_input_text_ceiling_exceeded",
+    );
+    expect(
+      advObsCum.some(
+        (o) =>
+          o.kind === "provider_error" &&
+          o.error_code === "openai_input_text_ceiling_exceeded" &&
+          o.error_type === "input_ceiling_exceeded",
+      ),
+    ).toBe(true);
+
+    // 3. Formal runner + persistent ledger + preload wrapper + compiled session:
+    //    3 candidates/stop completes trial (1 call) -> verified -> full (5 OpenAI + 5 Gemini).
+    const dir = makeTempDir("drts-vpc-r8-runner-");
+    const ledgerPath = path.join(dir, "ledger.json");
+    initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+    const handle = createPersistentLedgerHandle(ledgerPath);
+    const VALID_SHA = "a".repeat(40);
+    const VALID_AUDIO_SHA = "b".repeat(64);
+    const VALID_DB_SHA = "c".repeat(64);
+    const cond = buildSameConditionDescriptor({
+      candidateSha: VALID_SHA,
+      audioPackSha256: VALID_AUDIO_SHA,
+      initialDbStateSha256: VALID_DB_SHA,
+    });
+    const bodies3 = buildToolBodies(3);
+    const steps3 = fullBookingCancelOrder.map((name) => bodies3[name]);
+
+    const runStage = async (
+      stage: "openai-trial" | "full",
+      providers: Array<"openai_realtime" | "gemini_live">,
+    ) => {
+      const maxCalls = stage === "openai-trial" ? 1 : 6;
+      const dialed: Record<string, number> = {};
+      const googleLedger = handle.createGoogleSharedLedger({ capUsd: 2 });
+      await runSameConditionComparison({
+        condition: cond,
+        providers: providers.map((p) => ({
+          provider: p,
+          modelId:
+            p === "openai_realtime"
+              ? "gpt-realtime-2.1"
+              : "gemini-live-2.5-flash-native-audio",
+          ...(p === "openai_realtime" ? { openaiSecretVersion: "2" } : {}),
+        })),
+        authorization: {
+          mode: "live",
+          executePaid: true,
+          userConsentRecorded: true,
+          openaiKeyVerifiedFree: true,
+          approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          approvedMaxCallsPerProvider: maxCalls,
+          providers,
+          openaiModelId: "gpt-realtime-2.1",
+          geminiModelId: "gemini-live-2.5-flash-native-audio",
+          openaiSecretVersion: "2",
+          ledgerLoaded: true,
+          executionStage: stage,
+          openaiTrialVerified: handle.isOpenAiTrialVerified(),
+        },
+        googleLedger,
+        createCostMeter: (e: {
+          provider: string;
+          modelId: string;
+          approvedCapUsd: number;
+        }) =>
+          handle.createProviderCostMeter({
+            provider: e.provider,
+            modelId: e.modelId,
+            capUsd: e.approvedCapUsd,
+            maxCallDurationMs: 180_000,
+            maxCalls,
+            openaiSecretVersion: e.provider === "openai_realtime" ? "2" : null,
+            googleLedger,
+          }),
+        callDriver: {
+          forceHangup: () => {},
+          runCallGroup: async ({
+            provider,
+            callGroup,
+            recordUsage,
+            recordProviderObservation,
+            hangupSignal,
+          }: {
+            provider: string;
+            callGroup: { call_id: string; scenario_ids: string[] };
+            recordUsage: (u: Record<string, unknown>) => unknown;
+            recordProviderObservation: (o: Record<string, unknown>) => unknown;
+            hangupSignal: AbortSignal;
+          }) => {
+            dialed[provider] = (dialed[provider] ?? 0) + 1;
+            const idx = CALL_GROUPS.findIndex(
+              (x: { call_id: string }) => x.call_id === callGroup.call_id,
+            );
+            let completed = true;
+            if (provider === "openai_realtime") {
+              const res = await runWrappedSession({
+                toolOutputs:
+                  idx === 0 ? steps3 : idx === 2 ? steps3.slice(0, 7) : [],
+                report: (obs) => recordProviderObservation(obs),
+                hangupSignal,
+              });
+              completed =
+                res.thrown === null &&
+                res.blocked === null &&
+                !hangupSignal.aborted;
+            } else {
+              for (let k = 0; k < 14; k += 1) {
+                if (hangupSignal.aborted) break;
+                recordUsage({
+                  totalTokenCount: 2100,
+                  promptTokenCount: 2000,
+                  responseTokenCount: 100,
+                });
+              }
+            }
+            const observationsByScenario: Record<
+              string,
+              Record<string, unknown>
+            > = {};
+            for (const sid of callGroup.scenario_ids) {
+              observationsByScenario[sid] = {
+                orders_created_count: idx === 0 ? 1 : 0,
+                has_s1_order: true,
+                target_order_status_after: completed ? "cancelled" : "assigned",
+                outbound_audio_packets: 50,
+                has_active_order: true,
+                active_order_status_after: "assigned",
+                hypothetical_reply_audible: true,
+                reply_audible: true,
+                orders_modified_count: 0,
+              };
+            }
+            return { connectedToProvider: true, observationsByScenario };
+          },
+        },
+        resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+        runS7KillSwitch: async () => ({
+          admission_rejected: true,
+          session_created: false,
+          connected_to_provider: false,
+          admission_http_status: 503,
+        }),
+      });
+      return dialed;
+    };
+
+    const trialDialed = await runStage("openai-trial", ["openai_realtime"]);
+    expect(trialDialed).toEqual({ openai_realtime: 1 });
+    expect(() =>
+      recordOpenAiTrialVerification(ledgerPath, { verifiedBy: "unit-test" }),
+    ).not.toThrow();
+
+    const fullDialed = await runStage("full", [
+      "openai_realtime",
+      "gemini_live",
+    ]);
+    expect(fullDialed).toEqual({ openai_realtime: 5, gemini_live: 5 });
+    const finalState = handle.getState();
+    expect(finalState.global_hard_stop.stopped).toBe(false);
+    expect(finalState.global_hard_stop.reason).toBeNull();
+  }, 60_000);
+
+  it("handles OpenAI top-level response_cancel_not_active race non-fatally across real child-process IPC while keeping failed same-code and unsettled missing-usage hard-stopped", async () => {
+    const workerEntry = path.join(
+      REPO_ROOT,
+      "apps/voice-media-worker/dist/server.js",
+    );
+    const preloadPath = path.join(
+      REPO_ROOT,
+      "tools/voice-provider-comparison/provider-usage-preload.mjs",
+    );
+    const preloadHref = pathToFileURL(preloadPath).href;
+    const VALID_SHA = "f4a3ba7fe9b911c47856e3eb9785654929089121";
+    const VALID_AUDIO_SHA = "a".repeat(64);
+    const VALID_DB_SHA = "b".repeat(64);
+
+    const childCode = `
+const path = require("node:path");
+const workerEntry = process.argv[1];
+const workerDist = path.dirname(workerEntry);
+const variant = process.env.CANCEL_RACE_VARIANT;
+
+const hostedWs = require(path.join(workerDist, "providers/native-voice/hosted-native-websocket.js"));
+
+class FakeSocket extends EventTarget {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+  constructor(url, options) {
+    super();
+    this.url = url;
+    this.options = options;
+    this.readyState = FakeSocket.CONNECTING;
+    this.bufferedAmount = 0;
+    this.binaryType = "arraybuffer";
+    this.sent = [];
+    this.closed = false;
+    FakeSocket.instances.push(this);
+    setTimeout(() => {
+      if (this.closed) return;
+      this.readyState = FakeSocket.OPEN;
+      this.dispatchEvent(new Event("open"));
+    }, 10);
+  }
+  send(data) {
+    if (this.readyState !== FakeSocket.OPEN) {
+      throw new Error("socket not open");
+    }
+    this.sent.push(data);
+  }
+  close(code = 1000, reason = "") {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyState = FakeSocket.CLOSED;
+    this.dispatchEvent(new CloseEvent("close", { code, reason }));
+  }
+}
+FakeSocket.instances = [];
+
+function emit(sock, payload) {
+  sock.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
+}
+
+(async () => {
+  const ac = new AbortController();
+  const factory = hostedWs.createHostedNativeVoiceTransportFactory(
+    { provider: "openai", modelId: "gpt-realtime-2.1" },
+    { expiresAt: Date.now() + 60000, signal: ac.signal, allowsTarget: () => true },
+    FakeSocket,
+  );
+  const ws = factory(
+    "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+    { Authorization: "Bearer local-fake-token" },
+  );
+  await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+  const sock = FakeSocket.instances[0];
+
+  emit(sock, { type: "response.created", event_id: "e0", response: { id: "r1" } });
+  emit(sock, {
+    type: "response.done",
+    event_id: "e1",
+    response: {
+      id: "r1",
+      status: "completed",
+      output: [],
+      usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+    },
+  });
+
+  let sendAfterError = null;
+  let reconnectAfterError = null;
+
+  if (variant === "cancel_race_continues") {
+    emit(sock, { type: "response.created", event_id: "e2", response: { id: "r2" } });
+    ws.send(JSON.stringify({ type: "response.cancel", response_id: "r2" }));
+    emit(sock, {
+      type: "response.done",
+      event_id: "e3",
+      response: {
+        id: "r2",
+        status: "completed",
+        output: [],
+        usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+      },
+    });
+    emit(sock, {
+      type: "error",
+      event_id: "e4",
+      error: {
+        type: "invalid_request_error",
+        code: "response_cancel_not_active",
+        message: "synthetic sk-1234567890abcdef123456 0912345678",
+      },
+    });
+    try {
+      ws.send(JSON.stringify({ type: "response.create" }));
+    } catch (err) {
+      sendAfterError = err.message;
+    }
+    emit(sock, { type: "response.created", event_id: "e5", response: { id: "r3" } });
+    emit(sock, {
+      type: "response.done",
+      event_id: "e6",
+      response: {
+        id: "r3",
+        status: "completed",
+        output: [],
+        usage: { input_tokens: 90, output_tokens: 10, total_tokens: 100 },
+      },
+    });
+    emit(sock, { type: "response.created", event_id: "e7", response: { id: "r4" } });
+    emit(sock, {
+      type: "response.done",
+      event_id: "e8",
+      response: {
+        id: "r4",
+        status: "cancelled",
+        status_details: { type: "cancelled", reason: "turn_detected" },
+        output: [],
+        usage: { input_tokens: 5, output_tokens: 0, total_tokens: 5 },
+      },
+    });
+    ws.close(1000, "done");
+  } else if (variant === "response_done_failed_same_code") {
+    emit(sock, { type: "response.created", event_id: "e2", response: { id: "r2" } });
+    emit(sock, {
+      type: "response.done",
+      event_id: "e3",
+      response: {
+        id: "r2",
+        status: "failed",
+        status_details: {
+          type: "failed",
+          error: {
+            type: "invalid_request_error",
+            code: "response_cancel_not_active",
+            message: "synthetic sk-1234567890abcdef123456 0912345678",
+          },
+        },
+        output: [],
+        usage: { input_tokens: 5, output_tokens: 0, total_tokens: 5 },
+      },
+    });
+    try {
+      ws.send(JSON.stringify({ type: "response.create" }));
+    } catch (err) {
+      sendAfterError = err.message;
+    }
+    try {
+      factory(
+        "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1",
+        { Authorization: "Bearer local-fake-token" },
+      );
+    } catch (err) {
+      reconnectAfterError = err.message;
+    }
+  } else if (variant === "cancel_race_unsettled_missing_usage") {
+    emit(sock, { type: "response.created", event_id: "e2", response: { id: "r2" } });
+    ws.send(JSON.stringify({ type: "response.cancel", response_id: "r2" }));
+    emit(sock, {
+      type: "error",
+      event_id: "e3",
+      error: {
+        type: "invalid_request_error",
+        code: "response_cancel_not_active",
+        message: "synthetic sk-1234567890abcdef123456 0912345678",
+      },
+    });
+    ws.close(1000, "closed_without_r2_done");
+  }
+
+  console.log(JSON.stringify({
+    sentCount: sock.sent.length,
+    sendAfterError,
+    reconnectAfterError,
+  }));
+  process.exit(0);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`;
+
+    const runChild = async ({
+      variant,
+      callId,
+      recordObservation,
+      recordUsage,
+    }: {
+      variant: string;
+      callId: string;
+      recordObservation: (obs: Record<string, unknown>) => unknown;
+      recordUsage: (usage: Record<string, unknown>) => unknown;
+    }) => {
+      const child = spawn(
+        process.execPath,
+        ["--import", preloadHref, "-e", childCode, workerEntry],
+        {
+          env: {
+            ...process.env,
+            VOICE_COMPARE_USAGE_OBSERVE: "1",
+            CANCEL_RACE_VARIANT: variant,
+          },
+          stdio: ["ignore", "pipe", "pipe", "ipc"],
+        },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout?.on("data", (d) => {
+        stdout += String(d);
+      });
+      child.stderr?.on("data", (d) => {
+        stderr += String(d);
+      });
+      child.on("message", (msg: Record<string, unknown>) => {
+        if (
+          msg.kind === "worker_runtime_identity" ||
+          msg.kind === "provider_egress_block_ack"
+        ) {
+          return;
+        }
+        handleWorkerUsageIpcMessage(child, msg, {
+          activeCallId: callId,
+          recordObservation,
+          recordUsage,
+        });
+      });
+      const exitCode = await new Promise<number | null>((resolve) =>
+        child.once("exit", resolve),
+      );
+      const line = stdout.trim().split("\n").at(-1) ?? "{}";
+      return {
+        exitCode,
+        stderr,
+        ...JSON.parse(line),
+      } as {
+        exitCode: number | null;
+        stderr: string;
+        sentCount: number;
+        sendAfterError: string | null;
+        reconnectAfterError: string | null;
+      };
+    };
+
+    const runTrial = async (variant: string) => {
+      const d = makeTempDir(`drts-vpc-e2e-cancel-${variant}-`);
+      const ledgerPath = path.join(d, "ledger.json");
+      initLedgerFile(ledgerPath, { openaiCapUsd: 5, googleCapUsd: 2 });
+      const handle = createPersistentLedgerHandle(ledgerPath);
+      const googleLedger = handle.createGoogleSharedLedger();
+      let forceHangupCount = 0;
+      const captured: {
+        childRes: Awaited<ReturnType<typeof runChild>> | null;
+      } = { childRes: null };
+      const report = await runSameConditionComparison({
+        condition: buildSameConditionDescriptor({
+          candidateSha: VALID_SHA,
+          audioPackSha256: VALID_AUDIO_SHA,
+          initialDbStateSha256: VALID_DB_SHA,
+          maxCallSeconds: 180,
+          maxResponsesPerCall: 10,
+          mapsDestinationsEnabled: false,
+        }),
+        providers: [
+          { provider: "openai_realtime", modelId: "gpt-realtime-2.1" },
+        ],
+        authorization: {
+          mode: "live",
+          executePaid: true,
+          userConsentRecorded: true,
+          openaiKeyVerifiedFree: true,
+          approvedCapsUsd: { openai_realtime: 5, gemini_live: 2 },
+          approvedMaxCallsPerProvider: 1,
+          providers: ["openai_realtime"],
+          openaiModelId: "gpt-realtime-2.1",
+          openaiSecretVersion: "2",
+          ledgerLoaded: true,
+          executionStage: "openai-trial",
+          openaiTrialVerified: false,
+        },
+        createCostMeter: ({
+          provider,
+          modelId,
+        }: {
+          provider: string;
+          modelId: string;
+        }) =>
+          handle.createProviderCostMeter({
+            provider,
+            modelId,
+            capUsd: 5,
+            maxCalls: 1,
+            maxResponsesPerCall: 10,
+            googleLedger,
+            openaiSecretVersion: "2",
+          }),
+        callDriver: {
+          forceHangup: () => {
+            forceHangupCount += 1;
+          },
+          runCallGroup: async ({
+            callGroup,
+            recordProviderObservation,
+            recordUsage,
+          }: {
+            callGroup: { call_id: string; scenario_ids: string[] };
+            recordProviderObservation: (
+              obs: Record<string, unknown>,
+            ) => unknown;
+            recordUsage: (usage: Record<string, unknown>) => unknown;
+          }) => {
+            captured.childRes = await runChild({
+              variant,
+              callId: callGroup.call_id,
+              recordObservation: recordProviderObservation,
+              recordUsage,
+            });
+            const observationsByScenario: Record<
+              string,
+              Record<string, unknown>
+            > = {};
+            for (const sid of callGroup.scenario_ids) {
+              observationsByScenario[sid] = {
+                orders_created_count: 1,
+                has_s1_order: true,
+                target_order_status_after: "cancelled",
+                outbound_audio_packets: 10,
+              };
+            }
+            return { connectedToProvider: true, observationsByScenario };
+          },
+        },
+        resetDbState: async () => ({ initialDbStateSha256: VALID_DB_SHA }),
+        runS7KillSwitch: async () => ({
+          admission_rejected: true,
+          session_created: false,
+          connected_to_provider: false,
+          admission_http_status: 503,
+        }),
+      });
+      let verifyError: string | null = null;
+      try {
+        recordOpenAiTrialVerification(ledgerPath, {
+          verifiedBy: "cancel-race-e2e",
+          note: variant,
+        });
+      } catch (err) {
+        verifyError = err instanceof Error ? err.message : String(err);
+      }
+      const ledgerState = loadLedgerFile(ledgerPath);
+      const serialized = JSON.stringify(ledgerState) + JSON.stringify(report);
+      expect(serialized).not.toContain("synthetic");
+      expect(serialized).not.toContain("sk-123456");
+      expect(serialized).not.toContain("0912345678");
+      return {
+        report,
+        ledgerState,
+        forceHangupCount,
+        childRes: captured.childRes,
+        verifyError,
+      };
+    };
+
+    // 1. Benign cancel race continues through r3 completed + r4 cancelled and verifies trial
+    const okRun = await runTrial("cancel_race_continues");
+    expect(okRun.childRes?.exitCode).toBe(0);
+    expect(okRun.childRes?.sendAfterError).toBeNull();
+    expect(okRun.childRes?.sentCount).toBe(2);
+    expect(okRun.forceHangupCount).toBe(0);
+    const okCall = okRun.report.providers.openai_realtime.cost_ledger.calls[0];
+    expect(okCall.usage_status).toBe("reported");
+    expect(okCall.nonfatal_diagnostic_count).toBe(1);
+    expect(okCall.nonfatal_diagnostics[0].error_code).toBe(
+      "response_cancel_not_active",
+    );
+    expect(okRun.ledgerState.openai_realtime.spent_usd).toBe(0.01072);
+    expect(okRun.ledgerState.global_hard_stop.stopped).toBe(false);
+    expect(okRun.ledgerState.openai_realtime.trial_call.completed).toBe(true);
+    expect(okRun.verifyError).toBeNull();
+
+    // 2. response.done(status=failed, status_details.error.code=response_cancel_not_active) stays blocked & hard-stopped
+    const failRun = await runTrial("response_done_failed_same_code");
+    expect(failRun.childRes?.exitCode).toBe(0);
+    expect(failRun.childRes?.sentCount).toBe(0);
+    expect(failRun.childRes?.sendAfterError).toBe(
+      "provider_error:response_cancel_not_active",
+    );
+    expect(failRun.childRes?.reconnectAfterError).toBe(
+      "provider_egress_blocked:provider_error:response_cancel_not_active",
+    );
+    expect(failRun.forceHangupCount).toBe(1);
+    expect(failRun.ledgerState.global_hard_stop.stopped).toBe(true);
+    expect(failRun.ledgerState.global_hard_stop.reason).toBe(
+      "provider_error:response_cancel_not_active",
+    );
+    expect(failRun.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(failRun.verifyError).toBe(
+      "ledger_globally_hard_stopped:provider_error:response_cancel_not_active",
+    );
+
+    // 3. Unsettled response before cancel race stays unreconciled and charges upper bound
+    const unsettledRun = await runTrial("cancel_race_unsettled_missing_usage");
+    expect(unsettledRun.childRes?.exitCode).toBe(0);
+    expect(unsettledRun.forceHangupCount).toBe(1);
+    const unsettledCall =
+      unsettledRun.report.providers.openai_realtime.cost_ledger.calls[0];
+    expect(unsettledCall.usage_status).toBe("partial_missing");
+    expect(unsettledCall.nonfatal_diagnostic_count).toBe(1);
+    expect(unsettledCall.upper_bound_charged_usd).toBe(
+      UNMETERED_RESPONSE_UPPER_BOUND_USD.openai_realtime,
+    );
+    expect(unsettledRun.ledgerState.global_hard_stop.stopped).toBe(true);
+    expect(unsettledRun.ledgerState.global_hard_stop.reason).toBe(
+      "unreconciled_in_flight_response",
+    );
+    expect(unsettledRun.ledgerState.openai_realtime.trial_call.completed).toBe(
+      false,
+    );
+    expect(unsettledRun.verifyError).toBe(
+      "ledger_globally_hard_stopped:unreconciled_in_flight_response",
+    );
+  }, 60_000);
+});

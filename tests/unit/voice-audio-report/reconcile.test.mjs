@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { transcodeWavToPcmu } from "../../fixtures/voice-audio-e2e/wav.mjs";
 import {
   artifactRef,
   DETERMINISTIC,
@@ -295,6 +296,7 @@ function passRecord({ runKey }) {
     const volume = index < 400 * 8 ? 1_980 : 2_940;
     return index % 24 < 12 ? volume : -volume;
   };
+  const sourceWav = wav(467, callerSample);
   const track = (direction) => ({
     channelIdHash,
     source: direction === "caller" ? "ua_to_pbx_rtp" : "pbx_to_ua_rtp",
@@ -368,8 +370,8 @@ function passRecord({ runKey }) {
       inputs: [
         {
           source: "synthetic_tts",
-          wav: trace(`${runKey}-input`),
-          transcoded: trace(`${runKey}-pcmu`),
+          wav: artifact(sourceWav),
+          transcoded: artifact(transcodeWavToPcmu(sourceWav).bytes),
           provenance: trace(`${runKey}-provenance`),
           encoding: "PCMU_8000_MONO_20MS",
           transcodeProfileSha256: hash(`${runKey}-transcode`),

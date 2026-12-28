@@ -1,5 +1,6 @@
 import "reflect-metadata";
 import { randomUUID } from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import { Module, type INestApplicationContext } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
 import {
@@ -1414,7 +1415,10 @@ describe.skipIf(!REAL_DATABASE_URL)(
     const databases: DatabaseService[] = [];
     let pushes: Array<{ driverId: string; sent: any; latest: any }>;
     let offers: Array<{ sent: any; latest: any }>;
-    let beforeOfferRead: () => Promise<unknown>;
+    /** Every offer send, recorded when the product asks for it. */
+    let offerSends: Array<Promise<void>>;
+    let beforeOfferRead: (sent: any) => Promise<unknown>;
+    let afterOfferRead: (sent: any) => void;
 
     async function replica() {
       const { Pool } = await vi.importActual<typeof import("pg")>("pg");
@@ -1449,9 +1453,14 @@ describe.skipIf(!REAL_DATABASE_URL)(
                 latest: latest.instruction,
               });
             },
-            sendTaskOffer: async ({ resolveLatestOffer, ...sent }: any) => {
-              await beforeOfferRead();
-              offers.push({ sent, latest: await resolveLatestOffer() });
+            sendTaskOffer: ({ resolveLatestOffer, ...sent }: any) => {
+              const send = (async () => {
+                await beforeOfferRead(sent);
+                offers.push({ sent, latest: await resolveLatestOffer() });
+                afterOfferRead(sent);
+              })();
+              offerSends.push(send);
+              return send;
             },
           } as never,
           repository,
@@ -1463,7 +1472,9 @@ describe.skipIf(!REAL_DATABASE_URL)(
     beforeEach(() => {
       pushes = [];
       offers = [];
+      offerSends = [];
       beforeOfferRead = async () => undefined;
+      afterOfferRead = () => undefined;
     });
 
     it.each(TERMINALS)(
@@ -1565,46 +1576,68 @@ describe.skipIf(!REAL_DATABASE_URL)(
       }
     });
 
-    it("gives concurrent broadcasts their own rounds and keeps the last one open", async () => {
-      const mirrorOrderId = randomUUID();
-      const replicas = [await replica(), await replica()] as const;
-      const [{ repository, database }] = replicas;
-      try {
-        await repository.persistChanges({
-          forwardedOrders: [
-            seedOrder({
-              mirrorOrderId,
-              externalOrderId: mirrorOrderId,
-              status: "received",
-              candidateDriverIds: [],
-              offerEpoch: 0,
-            }),
-          ],
-        });
-        for (const { forwarder } of replicas) await forwarder.onModuleInit();
-        await Promise.all(
-          replicas.map(({ forwarder }) =>
-            forwarder.broadcastOrder(mirrorOrderId, {
-              candidateDriverIds: [A, B],
-            }),
-          ),
-        );
-        await vi.waitFor(() => expect(offers).toHaveLength(4));
-        const round = (epoch: number) =>
-          offers.filter(
-            ({ sent }) => sent.assignmentId === `${mirrorOrderId}:${epoch}`,
+    // Each driver is sent to without waiting for the other, so either stored
+    // offer may be read first. Both orders are forced here.
+    it.each([
+      [A, B],
+      [B, A],
+    ])(
+      "gives concurrent broadcasts their own rounds and keeps the last one open when %s is read before %s",
+      async (first, second) => {
+        const mirrorOrderId = randomUUID();
+        const replicas = [await replica(), await replica()] as const;
+        const [{ repository, database }] = replicas;
+        const reads = new EventEmitter();
+        beforeOfferRead = async ({ driverId, assignmentId }) => {
+          if (driverId === second) await once(reads, assignmentId);
+        };
+        afterOfferRead = ({ driverId, assignmentId }) => {
+          if (driverId === first) reads.emit(assignmentId);
+        };
+        try {
+          await repository.persistChanges({
+            forwardedOrders: [
+              seedOrder({
+                mirrorOrderId,
+                externalOrderId: mirrorOrderId,
+                status: "received",
+                candidateDriverIds: [],
+                offerEpoch: 0,
+              }),
+            ],
+          });
+          for (const { forwarder } of replicas) await forwarder.onModuleInit();
+          await Promise.all(
+            replicas.map(({ forwarder }) =>
+              forwarder.broadcastOrder(mirrorOrderId, {
+                candidateDriverIds: [A, B],
+              }),
+            ),
           );
-        expect(round(1).map(({ sent }) => sent.driverId)).toEqual([A, B]);
-        expect(round(2).map(({ sent }) => sent.driverId)).toEqual([A, B]);
-        for (const { sent, latest } of round(2)) expect(sent).toEqual(latest);
-      } finally {
-        await database.query(
-          "DELETE FROM ops.phase1_forwarded_orders WHERE mirror_order_id = $1",
-          [mirrorOrderId],
-        );
-        for (const item of databases.splice(0)) await item.onModuleDestroy();
-      }
-    }, 20_000);
+          // Sends start before the broadcast answers, so none can follow later.
+          expect(offerSends).toHaveLength(4);
+          await Promise.all(offerSends);
+          const round = (epoch: number) =>
+            offers.filter(
+              ({ sent }) => sent.assignmentId === `${mirrorOrderId}:${epoch}`,
+            );
+          const recipients = (epoch: number) =>
+            round(epoch)
+              .map(({ sent }) => sent.driverId)
+              .sort();
+          expect(recipients(1)).toEqual([A, B]);
+          expect(recipients(2)).toEqual([A, B]);
+          for (const { sent, latest } of round(2)) expect(sent).toEqual(latest);
+        } finally {
+          await database.query(
+            "DELETE FROM ops.phase1_forwarded_orders WHERE mirror_order_id = $1",
+            [mirrorOrderId],
+          );
+          for (const item of databases.splice(0)) await item.onModuleDestroy();
+        }
+      },
+      20_000,
+    );
 
     it("keeps the offer open for the others after one driver rejects", async () => {
       const mirrorOrderId = randomUUID();

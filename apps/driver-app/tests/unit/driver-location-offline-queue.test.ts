@@ -394,6 +394,46 @@ describe("driver location offline queue", () => {
     expect(lastErr ?? "").toContain("[REDACTED]");
   });
 
+  it("reports a send the phone database refused and sends with the next event", async () => {
+    const queueModule = await import("../../lib/driver-location-offline-queue");
+    const consoleError = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    const enqueue = (second: number) =>
+      queueModule.enqueueDriverLocationEvent({
+        taskId: "task-001",
+        recordedAt: `2026-06-20T08:00:0${second}.000Z`,
+        lat: 25.03,
+        lng: 121.56,
+        accuracyM: 8,
+        workState: "on_trip",
+        appState: "background",
+        transportMode: "background",
+        networkType: "unknown",
+      });
+
+    vi.spyOn(store, "getReadyBatch").mockRejectedValueOnce(
+      new Error("database is locked"),
+    );
+    await enqueue(1);
+    await vi.waitFor(() =>
+      expect(consoleError).toHaveBeenCalledExactlyOnceWith(
+        "Driver location queue flush failed",
+        "database is locked",
+      ),
+    );
+    expect(store.snapshot().map((row) => row.status)).toEqual(["pending"]);
+
+    await enqueue(2);
+    await vi.waitFor(() => expect(store.snapshot()).toHaveLength(0));
+    expect(
+      recordDriverLocationBatch.mock.calls.map(([request]) =>
+        request.items.map((item) => item.sequenceNo),
+      ),
+    ).toEqual([[1, 2]]);
+    consoleError.mockRestore();
+  });
+
   it("compresses oversized queues while preserving key state changes and minute samples", async () => {
     const queueModule = await import("../../lib/driver-location-offline-queue");
     recordDriverLocationBatch.mockImplementation(() => new Promise(() => {}));

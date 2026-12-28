@@ -107,6 +107,9 @@ function parseBody(body) {
  * @param readReceipt Reads the durable receipt of one operation and returns
  * `{ operationRef, receiptId }`. It must be bounded: the Worker's reply waits
  * for it. Without it no receipt is recorded, even if a response claims success.
+ * @param readPendingBooking Bounded independent lookup by this call's ARI
+ * channel. Returns the CallRow from faults/isolated/database.ts. Required
+ * only to bind a pending-operation hangup, never to complete its audit.
  * @param handoff `{ queueId, ringTimeoutMs }` of this run's pinned setup.
  */
 export function createCallSource({
@@ -118,6 +121,7 @@ export function createCallSource({
   ua,
   selectTurn,
   readReceipt,
+  readPendingBooking,
   handoff,
   maxBargeInDelayMs = 20,
   wallNow = Date.now,
@@ -148,9 +152,12 @@ export function createCallSource({
   const usedRefs = new Map();
   function emit(type, fields = {}, sourceAtMs) {
     const used = usedRefs.get(type) ?? 0;
-    // Only an operation can satisfy an accepted-operation reference.
+    // Keep every observed operation. Only a witnessed pending command
+    // may release R09's hangup before the terminal reply.
     const eventRef =
-      type === "tool_call_completed" && !fields.operationIdHash
+      type === "tool_call_completed" &&
+      (!fields.operationIdHash ||
+        (caseId === "VA-R09" && !fields.pendingCommandIdHash))
         ? undefined
         : refs.events.get(type)?.[used];
     const event = Object.fromEntries(
@@ -166,6 +173,7 @@ export function createCallSource({
     recording.push(event);
     const verdict = observer?.event(structuredClone(event));
     if (verdict && eventRef) usedRefs.set(type, used + 1);
+    return verdict;
   }
 
   // The feeds are independent, so a stage can be seen before the one it
@@ -187,7 +195,7 @@ export function createCallSource({
   }
   function during(...event) {
     if (stage < STAGES.length) heldEvents.push(event);
-    else emit(...event);
+    else return emit(...event);
   }
 
   // ---- identity: SIP Call-ID -> caller channel -> admitted session --------
@@ -443,6 +451,82 @@ export function createCallSource({
       : undefined,
   });
 
+  let preparedBooking;
+
+  function currentWire(exchange) {
+    const { identity } = exchange.tool;
+    return (
+      identity.origin === "provider_wire" &&
+      present(providerSessionIdHash) &&
+      identity.providerSessionIdHash === providerSessionIdHash &&
+      identity.workerSessionIdHash === sessionIdHash() &&
+      exchange.body.trustedContext.voiceSessionId === sessionId()
+    );
+  }
+
+  // Check the readback at the request boundary, not just after the API
+  // responds. A later acknowledgement cannot authorize an early decision.
+  function heardProposal() {
+    if (
+      !confirmation?.armed ||
+      confirmation.booking !== preparedBooking ||
+      !preparedBooking ||
+      preparedBooking.proposalRef !== confirmation.proposalRef ||
+      preparedBooking.connection !== providerSessionIdHash ||
+      live?.bound !== confirmation ||
+      live.phase !== "completed" ||
+      live.startedAtMs < confirmation.presentedAtMs ||
+      confirmation.playbackGeneration !== generation ||
+      !(clock.now() < confirmation.expiresMs)
+    )
+      return;
+    return confirmation;
+  }
+
+  async function pendingCommand(exchange, result) {
+    const { decision, proposalRef } = exchange.tool;
+    const offered = exchange.heard;
+    const data = result?.data;
+    if (
+      !offered ||
+      offered !== heardProposal() ||
+      !currentWire(exchange) ||
+      decision !== "confirm" ||
+      proposalRef !== offered.proposalRef ||
+      result.tool !== "respond_to_confirmation" ||
+      result.outcome !== "pending" ||
+      !present(data?.operation_ref) ||
+      data.operation_ref !== offered.booking.operationRef ||
+      !["pending", "unknown"].includes(data.receipt_status) ||
+      data.idempotent_replay === true ||
+      data.booking_ref != null ||
+      receipts.has(data.operation_ref)
+    )
+      return;
+    if (!readPendingBooking) {
+      missing.add("pending_booking_readback");
+      return;
+    }
+    const row = await readPendingBooking({ channelId: callerChannelId });
+    if (
+      !observer ||
+      offered !== heardProposal() ||
+      !currentWire(exchange) ||
+      receipts.has(data.operation_ref) ||
+      row?.sessionId !== sessionId() ||
+      row.proposalRef !== proposalRef ||
+      row.operationRef !== data.operation_ref ||
+      row.confirmationId !== offered.confirmationId ||
+      row.playbackId !== offered.playbackId ||
+      row.playbackGeneration !== offered.playbackGeneration ||
+      row.receiptStatus !== "pending" ||
+      row.orderId !== null ||
+      !present(row.receiptId)
+    )
+      return;
+    return hashId("command", row.receiptId);
+  }
+
   function toolStarted(exchange) {
     const { toolCall = {}, trustedContext = {} } = exchange.body ?? {};
     const { name, args = {} } = toolCall;
@@ -470,6 +554,11 @@ export function createCallSource({
         origin: wireCall && "provider_wire",
       },
     };
+    if (caseId === "VA-R09") {
+      if (name === "prepare_booking") preparedBooking = undefined;
+      if (name === "respond_to_confirmation" && currentWire(exchange))
+        exchange.heard = heardProposal();
+    }
     during("tool_call_started", {
       ...exchange.tool.identity,
       name,
@@ -494,6 +583,22 @@ export function createCallSource({
         : undefined;
     let extra = {};
 
+    if (
+      caseId === "VA-R09" &&
+      name === "prepare_booking" &&
+      succeeded &&
+      currentWire(exchange) &&
+      result.tool === name &&
+      data.effect === "create_booking" &&
+      present(data.operation_ref) &&
+      present(data.proposal_ref)
+    )
+      preparedBooking = {
+        operationRef: data.operation_ref,
+        proposalRef: data.proposal_ref,
+        connection: providerSessionIdHash,
+      };
+
     if (name === "prepare_booking" && succeeded)
       extra = {
         preparedProposal: {
@@ -505,6 +610,14 @@ export function createCallSource({
       };
     if (name === "present_confirmation" && succeeded) {
       confirmation = {
+        booking:
+          caseId === "VA-R09" &&
+          currentWire(exchange) &&
+          result.tool === name &&
+          proposalRef === data.proposal_ref
+            ? preparedBooking
+            : undefined,
+        playbackId: data.readback_playback_id,
         confirmationId: data.confirmation_id,
         proposalRef: data.proposal_ref,
         proposalIdHash: hashId("proposal", data.proposal_ref),
@@ -531,7 +644,8 @@ export function createCallSource({
         ["confirm", "reject", "correct"].includes(decision) &&
         outcome !== "replayed" &&
         (succeeded || (outcome === "pending" && operationIdHash));
-      if (decided)
+      const applied =
+        decided &&
         during("confirmation_decided", {
           ...(proposalFields(answered) ?? {
             proposalIdHash: hashId("proposal", String(proposalRef)),
@@ -543,6 +657,15 @@ export function createCallSource({
       if (decided && decision === "confirm" && operationIdHash)
         confirmedOperations.set(data.operation_ref, answered);
       extra = { confirmationDecision: decision };
+      if (
+        caseId === "VA-R09" &&
+        applied &&
+        operationIdHash &&
+        outcome === "pending"
+      ) {
+        const command = await pendingCommand(exchange, result);
+        if (command) extra.pendingCommandIdHash = command;
+      }
     }
     if (succeeded && outcome !== "replayed")
       await receiptCommitted(name, data, identity.requestIdHash);
@@ -783,6 +906,9 @@ export function createCallSource({
         };
       },
       currentPlayback: (id) => (id === callIdHash ? snapshot : null),
+      /** Also of speech that nobody judged, which has no snapshot. */
+      lastSpeechStartedAtMs: (id) =>
+        id === callIdHash ? live?.startedAtMs : undefined,
     },
     send(command) {
       if (command.type === "hangup") return ua.hangup();

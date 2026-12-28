@@ -327,12 +327,23 @@ function toParameterSummary(job: ReportJobRecord, t: Translate) {
     entries.push(t("reports.param.costCenter", { value: costCenterCode }));
   }
 
-  const passengerUserId =
-    typeof job.filters.passengerUserId === "string"
-      ? job.filters.passengerUserId
-      : null;
-  if (passengerUserId) {
-    entries.push(t("reports.param.passenger", { value: passengerUserId }));
+  if (job.jobType === "monthly_trip_report") {
+    const ids = [
+      job.filters.passengerUserId,
+      job.filters.passengerId,
+      job.filters.passenger_user_id,
+      job.filters.passenger_id,
+    ].flatMap((id) => (typeof id === "string" && id.trim() ? [id.trim()] : []));
+    for (const value of new Set(ids)) {
+      entries.push(t("reports.param.passengerId", { value }));
+    }
+  } else if (
+    typeof job.filters.passengerUserId === "string" &&
+    job.filters.passengerUserId
+  ) {
+    entries.push(
+      t("reports.param.passenger", { value: job.filters.passengerUserId }),
+    );
   }
 
   const tenantId =
@@ -495,6 +506,7 @@ export function ReportsManager({
     passengerUserId: "",
   });
 
+  const monthlyTrip = draft.jobType === "monthly_trip_report";
   const reportTypeOptions = getReportTypeOptions(t);
   const statusFilterOptions = getStatusFilterOptions(t);
 
@@ -1105,7 +1117,11 @@ export function ReportsManager({
               <CanvasField
                 theme={th}
                 label={t("reports.create.period")}
-                hint={t("reports.create.periodHint")}
+                hint={t(
+                  monthlyTrip
+                    ? "reports.create.tripMonthHint"
+                    : "reports.create.periodHint",
+                )}
               >
                 <input
                   value={draft.period}
@@ -1134,15 +1150,25 @@ export function ReportsManager({
 
               <CanvasField
                 theme={th}
-                label={t("reports.create.passenger")}
-                hint={t("reports.create.passengerHint")}
+                label={t(
+                  monthlyTrip
+                    ? "reports.create.passengerId"
+                    : "reports.create.passenger",
+                )}
+                hint={t(
+                  monthlyTrip
+                    ? "reports.create.passengerIdHint"
+                    : "reports.create.passengerHint",
+                )}
               >
                 <input
                   value={draft.passengerUserId}
                   onChange={(event) =>
                     setDraftField("passengerUserId", event.target.value)
                   }
-                  placeholder="usr_passenger_102"
+                  placeholder={
+                    monthlyTrip ? "passenger-demo-001" : "usr_passenger_102"
+                  }
                   style={monoInputStyle}
                 />
               </CanvasField>

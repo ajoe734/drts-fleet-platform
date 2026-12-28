@@ -231,12 +231,91 @@ function assertResponse(
     strictEqual(followup_ref, result.progress.pendingEvent.eventRef);
     strictEqual(followup_status, "pending");
     strictEqual(message, result.response.message);
-  } else if (!replay)
-    deepStrictEqual(
-      rows.events[0]?.public_projection,
-      data,
-      "recorded response",
+  } else if (!replay) {
+    // Completion events are written inside onConfirmed before post-commit
+    // tracking runs (#4268 / voice-rebook-followup.ts:119-136).
+    const {
+      original_booking_ref,
+      original_status,
+      cancellation_operation_ref,
+      replacement_operation_ref,
+      replacement_status,
+      followup_ref,
+      followup_status,
+      message,
+      ...recorded
+    } = data;
+    const trackingFields = [
+      "original_booking_ref",
+      "original_status",
+      "cancellation_operation_ref",
+      "replacement_operation_ref",
+      "replacement_status",
+      "followup_ref",
+      "followup_status",
+      "message",
+    ] as const;
+    const projection = rows.events[0]?.public_projection;
+    ok(
+      projection && typeof projection === "object",
+      "missing recorded projection",
     );
+    for (const field of trackingFields)
+      ok(
+        !(field in projection),
+        `unexpected tracking field in event: ${field}`,
+      );
+    deepStrictEqual(projection, recorded, "recorded response");
+    if (trackingFields.some((field) => field in data)) {
+      const { progress } = result;
+      ok(progress.kind !== "undetermined", "undetermined tracking progress");
+      const expectedTracking = {
+        original_booking_ref: keys.originalOrderId,
+        original_status: "cancelled",
+        cancellation_operation_ref: keys.cancellation.operationRef,
+        replacement_operation_ref: keys.replacement.operationRef,
+        replacement_status: progress.creation?.state ?? "unknown",
+        followup_status: progress.resolvedEvent
+          ? "resolved"
+          : progress.pendingEvent
+            ? "pending"
+            : progress.kind === "not_needed"
+              ? "not_needed"
+              : "unknown",
+        message: result.response.message,
+      } as const;
+      const actualTracking = {
+        original_booking_ref,
+        original_status,
+        cancellation_operation_ref,
+        replacement_operation_ref,
+        replacement_status,
+        followup_status,
+        message,
+      };
+      for (const field of Object.keys(
+        expectedTracking,
+      ) as (keyof typeof expectedTracking)[]) {
+        ok(field in data, `missing tracking field: ${field}`);
+        strictEqual(
+          actualTracking[field],
+          expectedTracking[field],
+          `tracking ${field}`,
+        );
+      }
+      strictEqual(replacement_status, "succeeded", "tracking replacement");
+      if (progress.pendingEvent) {
+        ok("followup_ref" in data, "missing tracking field: followup_ref");
+        strictEqual(
+          followup_ref,
+          progress.pendingEvent.eventRef,
+          "tracking followup_ref",
+        );
+      } else {
+        ok(!("followup_ref" in data), "unexpected followup_ref");
+      }
+    }
+  }
   if (expected.state === "failed") {
     strictEqual(response.outcome, "rejected", "business refusal");
     strictEqual(response.error_code, expected.errorCode, "refusal code");

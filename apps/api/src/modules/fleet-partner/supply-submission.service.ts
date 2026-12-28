@@ -2,15 +2,21 @@ import { randomUUID } from "node:crypto";
 
 import { HttpStatus, Injectable, OnModuleInit, Optional } from "@nestjs/common";
 
+import {
+  mapServiceProductCodesToBuckets,
+  PHASE1_SERVICE_BUCKETS,
+} from "@drts/contracts";
 import type {
   AuditLogRecord,
   DriverSupplyDraft,
+  Phase1ServiceBucket,
   SupplyDocumentRecord,
   SupplyReadinessReasonCode,
   SupplyReadinessRecord,
   SupplySubmissionRecord,
   SupplySubmissionStatus,
   VehicleFleetAffiliationRecord,
+  VehicleRegistryRecord,
   VehicleSupplyDraft,
 } from "@drts/contracts";
 
@@ -68,6 +74,12 @@ const RENEWAL_SUBMISSION_TYPES: readonly SupplyRenewalSubmissionType[] = [
   "contract_update",
   "profile_correction",
 ];
+
+/** The fleet form's own option for each category. */
+const SERVICE_CODE_OF_BUCKET: Readonly<Record<Phase1ServiceBucket, string>> = {
+  standard_taxi: "taxi_realtime",
+  business_dispatch: "business_dispatch",
+};
 
 const EDITABLE_STATUSES: readonly SupplySubmissionStatus[] = [
   "draft",
@@ -356,10 +368,10 @@ export class SupplySubmissionService implements OnModuleInit {
             seatCount: latestDraft?.seatCount ?? 4,
             luggageCapacity: latestDraft?.luggageCapacity ?? 2,
             businessArea: latestDraft?.businessArea ?? "台北市",
-            supportedServiceProductCodes: latestDraft
-              ?.supportedServiceProductCodes?.length
-              ? [...latestDraft.supportedServiceProductCodes]
-              : ["taxi_realtime"],
+            supportedServiceProductCodes: this.officialServiceCodes(
+              fleetPartnerId,
+              vehicle,
+            ),
             airportTransferEligible:
               latestDraft?.airportTransferEligible ?? false,
             fixedFareAllowed: latestDraft?.fixedFareAllowed ?? false,
@@ -720,9 +732,7 @@ export class SupplySubmissionService implements OnModuleInit {
         "台北市",
       supportedServiceProductCodes:
         command.vehicleDraft?.supportedServiceProductCodes ??
-        (latestVehicleDraft?.supportedServiceProductCodes?.length
-          ? [...latestVehicleDraft.supportedServiceProductCodes]
-          : ["taxi_realtime"]),
+        this.officialServiceCodes(fleetPartnerId, canonicalVehicle),
       airportTransferEligible:
         command.vehicleDraft?.airportTransferEligible ??
         latestVehicleDraft?.airportTransferEligible ??
@@ -1763,7 +1773,16 @@ export class SupplySubmissionService implements OnModuleInit {
     fleetPartnerId: string,
     canonicalVehicleId: string,
   ): VehicleSupplyDraft | undefined {
-    const approvedSubs = this.submissions
+    return this.listApprovedVehicleDrafts(fleetPartnerId, canonicalVehicleId)[0]
+      ?.draft;
+  }
+
+  /** Newest approval first. */
+  private listApprovedVehicleDrafts(
+    fleetPartnerId: string,
+    canonicalVehicleId: string,
+  ) {
+    return this.submissions
       .filter(
         (sub) =>
           sub.fleetPartnerId === fleetPartnerId &&
@@ -1775,16 +1794,46 @@ export class SupplySubmissionService implements OnModuleInit {
         (right.reviewedAt ?? right.updatedAt).localeCompare(
           left.reviewedAt ?? left.updatedAt,
         ),
-      );
-    for (const sub of approvedSubs) {
-      const draft = this.vehicleDrafts.find(
-        (candidate) => candidate.submissionId === sub.submissionId,
-      );
-      if (draft) {
-        return draft;
-      }
+      )
+      .flatMap(({ submissionId, submissionType }) => {
+        const draft = this.vehicleDrafts.find(
+          (candidate) => candidate.submissionId === submissionId,
+        );
+        return draft ? [{ submissionType, draft }] : [];
+      });
+  }
+
+  /**
+   * The services a vehicle renewal starts from, and keeps when it names none.
+   * Approving a contract renewal writes them to the vehicle, so they must cover
+   * exactly the categories the official vehicle has now. The newest approved
+   * draft that does so supplies the exact codes. Insurance renewals do not
+   * decide services, whatever their drafts name, so they are never a source.
+   */
+  private officialServiceCodes(
+    fleetPartnerId: string,
+    vehicle: VehicleRegistryRecord,
+  ): string[] {
+    const official = PHASE1_SERVICE_BUCKETS.filter((bucket) =>
+      vehicle.supportedServiceBuckets.includes(bucket),
+    );
+    const source = this.listApprovedVehicleDrafts(
+      fleetPartnerId,
+      vehicle.vehicleId,
+    ).find(
+      ({ submissionType, draft }) =>
+        submissionType !== "insurance_update" &&
+        draft.supportedServiceProductCodes.length > 0 &&
+        mapServiceProductCodesToBuckets(
+          draft.supportedServiceProductCodes,
+        ).join() === official.join(),
+    );
+    if (source) {
+      return [...source.draft.supportedServiceProductCodes];
     }
-    return undefined;
+    return official.length > 0
+      ? official.map((bucket) => SERVICE_CODE_OF_BUCKET[bucket])
+      : ["taxi_realtime"];
   }
 
   private assertDriverIdentityAvailable(

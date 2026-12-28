@@ -1,0 +1,5667 @@
+import { AriLoopbackProtocolCore } from "../../../../../tools/voice-d2-live-provider/ari-loopback-leg.mjs";
+import { paceReturnAudio } from "./playback.mjs";
+
+import test from "node:test";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { publishReadback } from "./readback-ipc.mjs";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { EventEmitter, once } from "node:events";
+import { PassThrough } from "node:stream";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
+import hosting from "../../../../../apps/voice-media-worker/src/providers/native-voice/hosted-native-websocket.ts";
+import echo from "../../../../../apps/voice-media-worker/src/media/confirmation-echo-reference.ts";
+import {
+  observeReadback,
+  validReadbackStats,
+} from "./readback-observation.mjs";
+import gemini from "../../../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session.ts";
+import routes from "../../../../../apps/voice-media-worker/src/server/native-voice-route.ts";
+import wiring from "../../../../../apps/voice-media-worker/src/server/native-confirmation-wiring.ts";
+import apiClient from "../../../../../apps/voice-media-worker/src/server/voice-api-client.ts";
+import contracts from "../../../../../packages/contracts/src/voice-agent-tools.ts";
+import { setImmediate as drain } from "node:timers/promises";
+
+import {
+  connectionCounts,
+  judgmentRows,
+  observeVertex,
+  providerDiagnostics,
+  trackConsent,
+  transcriptShape,
+} from "./provider-trace.mjs";
+import { createApiObserverCore } from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
+import {
+  profile,
+  phrases,
+  authorizeBudget,
+  callCost,
+  callLimitMicros,
+  callerVoices,
+  cases,
+  nextTurn,
+  answerQuestion,
+  usageSample,
+  maxCallMs,
+  maxTurns,
+  maxConnections,
+  maxRepeatedAnswers,
+  stopMicros,
+  pardonLimit,
+  maxConsentConnections,
+  unmeteredConsentMicros,
+  unmeteredJudgmentMicros,
+} from "./policy.mjs";
+import { checkHistory, priorSpend as priceHistory } from "./prior-spend.mjs";
+import { heardText, scriptsFrom } from "./walkthrough/receipt-script.mjs";
+import {
+  README_PATH,
+  needsIsolatedCall,
+  checkChangeScope,
+} from "./change-scope.mjs";
+import { geocode } from "./maps.mjs";
+import { capture, readbackSpeech, SYNTHETIC_CALLER_NUMBER } from "./media.mjs";
+import {
+  encodeWavPcm16,
+  ulawToPcm16Le,
+} from "../../sip-to-llm-sim/audio-synth.mjs";
+import output from "../../../../../apps/voice-media-worker/src/server/native-booking-output.ts";
+import composition from "../../../../../apps/voice-media-worker/src/server/provider-composition.ts";
+import eligibility from "../../../../../apps/api/src/modules/vehicle-eligibility/runtime-eligibility-evaluator.service.ts";
+import wire from "../../../../../apps/api/src/common/snake-case.interceptor.ts";
+import { heartbeatMs, startDriverApp } from "./driver-app.mjs";
+import { checkClips, intelligible, startListening } from "./caller.mjs";
+import {
+  answerWaitMs,
+  converse,
+  verdict,
+  until,
+  stallCode,
+} from "./conversation.mjs";
+import db from "./database.ts";
+import { encodeRtpPacket } from "../../sip-to-llm-sim/sip-rtp-ua.mjs";
+import { formatSafeStructuredLog } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import geo from "../../../../../apps/api/src/modules/geo/google-geo.provider.ts";
+import locations from "../../../../../apps/api/src/modules/geo/voice-location.service.ts";
+import services from "../../../../../apps/api/src/modules/geo/geo.service.ts";
+import configs from "../../../../../apps/api/src/modules/geo/geo-provider-config.service.ts";
+import profiles from "../worker-profile.ts";
+import clients from "../../../../../apps/voice-media-worker/src/server/workload-identity-token-source.ts";
+import sessions from "../../../../../apps/api/src/modules/voice-booking/voice-session.repository.ts";
+import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
+import maps from "../../../../../apps/api/src/common/map-provider/map-provider-config.ts";
+import snapshots from "../../../../../apps/api/src/modules/voice-booking/voice-dialogue-snapshot-crypto.ts";
+import {
+  answerStartObserver,
+  answerSummary,
+  apiEnvironment,
+  checkApiAuth,
+  collectReadback,
+  expireCall,
+  followPrompts,
+  watchReadback,
+  ingressOptions,
+  observeChild,
+  projectLocationDiagnostics,
+  workerMessages,
+} from "./runtime.mjs";
+
+// The gate reads receipt bytes. Synthetic histories below build objects.
+const priorSpend = (env, runs, receiptFor, jobsFor) =>
+  priceHistory(
+    env,
+    runs,
+    (run) => {
+      const receipt = receiptFor(run);
+      return receipt == null ? null : JSON.stringify(receipt);
+    },
+    jobsFor,
+  );
+
+const apiArgs = {
+  run: { runId: "unit", connectionString: "isolated" },
+  fixture: { routeProfileVersion: 1 },
+  report: { candidate_sha: "a".repeat(40) },
+  principal: "unit-principal",
+  audience: "https://voice-api.invalid/unit",
+  mediaKey: "unit-media-key",
+};
+
+test("isolated API passes both production startup validators with fresh keys", () => {
+  const env = apiEnvironment(apiArgs);
+  const diagnostics = { codes: [], issues: [] };
+  checkApiAuth(env, diagnostics);
+  assert.deepEqual(diagnostics, { codes: [], issues: [] });
+  const { environment, config } = auth.validateAuthStartupConfig(env);
+  assert.equal(environment, "local");
+  assert.equal(env.AUTH_MODE, "explicit");
+  assert.equal(config.oidc.mockModeEnabled, false);
+  assert.equal(config.internalKey.enforced, true);
+  assert.equal(env.ALLOW_INSECURE_DEV_AUTH, undefined);
+  assert.equal(env.DRTS_DEV_MFA_WAIVED, undefined);
+  const [principal] = JSON.parse(
+    env.WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS,
+  );
+  assert.deepEqual(principal.allowedTokenAudiences, [apiArgs.audience]);
+  assert.equal(principal.serviceAccountEmail, apiArgs.principal);
+  assert.equal(
+    maps.resolveMapProviderRuntimeConfig(env).effectiveBackend,
+    "google",
+  );
+  assert.equal(
+    new configs.GeoProviderConfigService(env).getHealth().provider,
+    "google",
+  );
+  assert.ok(snapshots.resolveDialogueSnapshotEncryptionKey(env));
+  // Without both, the API would never ask the worker to finalize a recording.
+  assert.equal(env.VOICE_MEDIA_WORKER_BASE_URL, "http://127.0.0.1:13002");
+  assert.equal(env.VOICE_MEDIA_INTERNAL_KEY, apiArgs.mediaKey);
+  const other = apiEnvironment(apiArgs);
+  const keys = new Set();
+  for (const name of [
+    "JWT_SECRET",
+    "COOKIE_SECRET",
+    "CSRF_SECRET",
+    "SESSION_SECRET",
+    "DRTS_INTERNAL_KEY",
+    "PASSENGER_SUBJECT_PEPPER",
+    "PASSENGER_RIDE_TOKEN_PEPPER",
+    "VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY",
+  ]) {
+    for (const value of [env[name], other[name]]) {
+      assert.ok(value?.length >= 32 && !auth.isWeakSecret(value));
+      assert.ok(!keys.has(value));
+      keys.add(value);
+    }
+  }
+});
+
+test("API boot errors expose only issue codes and controls, even when messages contain values", () => {
+  for (const [mode, code] of [
+    [undefined, "MISSING_CONTROL"],
+    ["private-input", "INVALID_FORMAT"],
+  ]) {
+    const env = { ...apiEnvironment(apiArgs), AUTH_MODE: mode };
+    const diagnostics = { codes: [], issues: [] };
+    assert.throws(
+      () => auth.validateAuthStartupConfig(env),
+      auth.AuthConfigurationError,
+    );
+    assert.throws(
+      () => checkApiAuth(env, diagnostics),
+      /^Error: AuthConfigurationError$/,
+    );
+    assert.deepEqual(JSON.parse(formatSafeStructuredLog({ diagnostics })), {
+      diagnostics: {
+        codes: ["AUTH_CONFIGURATION_ERROR"],
+        issues: [{ code, control: "AUTH_MODE" }],
+      },
+    });
+  }
+});
+
+test("child diagnostics keep complete reason codes without log context", async () => {
+  const diagnostics = { codes: [] };
+  const stream = new PassThrough();
+  const done = once(observeChild(stream, diagnostics), "close");
+  stream.write("[AUTH_GOOGLE_WORKLOAD_IDENTITY_FALLBACK_DENIED] rea");
+  stream.write("son=UNKNOWN_ERR");
+  stream.write("OR route=POST /private/unit?reason=PATH_VALUE\r\n");
+  stream.write("reason=UNKNOWN_ERROR email=private@example.invalid\n");
+  stream.write("message=private reason=PRIVATE_MESSAGE\n");
+  stream.write("reason=WORKLOAD_ISSUER_MISMATCH\u001b[0m\n");
+  stream.write("reason=WORKLOAD_ISSUER_MISMATCH route=GET /private\n");
+  stream.write("reason=PRIVATE");
+  stream.write(
+    "@example.invalid\nreason=PRIVATE/path\nreason=PRIVATE.data.signature\n",
+  );
+  stream.write(
+    "reason=Mixed_Case\nreason=OTP123456\nreason=" + "X".repeat(65) + "\n",
+  );
+  stream.end("reason=WORKLOAD_ASSERTION_MISSING");
+  await done;
+  assert.deepEqual(JSON.parse(formatSafeStructuredLog(diagnostics)), {
+    codes: [
+      "UNKNOWN_ERROR",
+      "WORKLOAD_ISSUER_MISMATCH",
+      "WORKLOAD_ASSERTION_MISSING",
+    ],
+  });
+});
+
+test("D2 keeps API error codes on their own failures without changing response bytes", async () => {
+  const report = {
+    ...apiArgs.report,
+    failures: [],
+    api: [],
+    diagnostics: { codes: [] },
+  };
+  const responses = new Map();
+  const core = createApiObserverCore(
+    ingressOptions({}, report, async (url) => {
+      return new Response(responses.get(new URL(url).pathname), {
+        status: 401,
+        headers: { "x-drts-candidate-sha": report.candidate_sha },
+      });
+    }),
+  );
+  const routes = [
+    ["pbx/admissions", "pbx_admission", "JWT_INVALID"],
+    ["pbx-carrier-recovery", "recovery", "INTERNAL_KEY_REQUIRED"],
+    ["capabilities", "capability", "AUTH_REQUIRED"],
+    ["sessions/private/tool-executions", "tool_execution", "JWT_INVALID"],
+  ];
+  const submit = async (path, body) => {
+    const url = "/callcenter/voice/" + path;
+    responses.set("/api" + url, body);
+    const result = await core.handleRequest({
+      url,
+      method: "POST",
+      body: "{}",
+    });
+    assert.equal(result.statusCode, 401);
+    assert.ok(result.body.toString() === body);
+  };
+  const envelope = (code) =>
+    JSON.stringify({
+      error: {
+        code,
+        message: "PRIVATE_MESSAGE",
+        details: { route: "/private", reason: "PRIVATE_DETAIL" },
+      },
+    });
+  for (const [path, , code] of routes) await submit(path, envelope(code));
+  const safe = JSON.parse(formatSafeStructuredLog(report));
+  assert.deepEqual(
+    safe.failures,
+    routes.map(([, route, error_code]) => ({ route, status: 401, error_code })),
+  );
+  assert.deepEqual(safe.diagnostics.codes, [
+    "JWT_INVALID",
+    "INTERNAL_KEY_REQUIRED",
+    "AUTH_REQUIRED",
+  ]);
+  assert.equal(safe.api.at(-1).error_code, "JWT_INVALID");
+  for (const value of [
+    "PRIVATE/path",
+    "PRIVATE@unit.invalid",
+    "PRIVATE.data.signature",
+    "PRIVATE message",
+    "PRIVATE1234",
+    "Private",
+    ["PRIVATE"],
+    null,
+  ])
+    await submit("sessions/private/tool-executions", envelope(value));
+  await submit("pbx/admissions", "PRIVATE non-JSON response");
+  const log = formatSafeStructuredLog(report);
+  assert.doesNotMatch(log, /private/i);
+  assert.deepEqual(JSON.parse(log).diagnostics, safe.diagnostics);
+  assert.ok(report.failures.slice(routes.length).every((f) => !f.error_code));
+});
+
+test("location diagnostics project only integers, booleans and fixed enums, never raw refs or addresses", () => {
+  const refs = new Set();
+  assert.deepEqual(
+    projectLocationDiagnostics(
+      "resolve_location",
+      { mode: "search", field: "pickup" },
+      {
+        candidates: [
+          { label: "私密地址一" },
+          { label: "私密地址二" },
+          { label: "私密地址三" },
+        ],
+        resolution_state: "selection_required",
+      },
+      refs,
+      true,
+    ),
+    {
+      tool: "resolve_location",
+      mode: "search",
+      field: "pickup",
+      candidates: 3,
+      resolution_state: "selection_required",
+      has_location_ref: false,
+    },
+  );
+  assert.deepEqual(
+    projectLocationDiagnostics(
+      "resolve_location",
+      { mode: "select", field: "dropoff", candidate_ref: "cand_1" },
+      {
+        candidates: [],
+        resolution_state: "resolved",
+        location_ref: "loc_private_ref",
+      },
+      refs,
+      true,
+    ),
+    {
+      tool: "resolve_location",
+      mode: "select",
+      field: "dropoff",
+      candidates: 0,
+      resolution_state: "resolved",
+      has_location_ref: true,
+    },
+  );
+  assert.deepEqual([...refs], ["dropoff:loc_private_ref", "dropoff:cand_1"]);
+  assert.deepEqual(
+    projectLocationDiagnostics(
+      "prepare_booking",
+      {
+        pickup_location_ref: "loc_never_selected",
+        dropoff_location_ref: "loc_private_ref",
+      },
+      undefined,
+      refs,
+      true,
+    ),
+    {
+      tool: "prepare_booking",
+      succeeded: true,
+      pickup_ref_selected: false,
+      dropoff_ref_selected: true,
+      pickup_selected_by_server: false,
+      dropoff_selected_by_server: false,
+    },
+  );
+  // The model sent search results. The server either finds the selection made
+  // from them or makes the only possible one itself, and then says so.
+  const prepare = (data, succeeded = true, known = refs) => {
+    const call = projectLocationDiagnostics(
+      "prepare_booking",
+      { pickup_location_ref: "task_private", dropoff_location_ref: "cand_1" },
+      data,
+      known,
+      succeeded,
+    );
+    assert.ok(!/private|cand_1/.test(JSON.stringify(call)));
+    return [
+      call.pickup_ref_selected,
+      call.dropoff_ref_selected,
+      call.pickup_selected_by_server,
+      call.dropoff_selected_by_server,
+    ];
+  };
+  const chosen = { field: "pickup", location_ref: "loc_private_server" };
+  const completed = { selected_locations: [chosen] };
+  assert.deepEqual(prepare(completed), [false, true, true, false]);
+  assert.deepEqual(prepare(completed, false), [false, true, false, false]);
+  for (const selected_locations of [
+    undefined,
+    "pickup",
+    [null],
+    [{ ...chosen, field: "桃園市" }],
+    [{ field: "pickup" }],
+    [{ ...chosen, location_ref: "" }],
+  ])
+    assert.deepEqual(prepare({ selected_locations }), [
+      false,
+      true,
+      false,
+      false,
+    ]);
+  assert.deepEqual(prepare({}, true, new Set()), [false, false, false, false]);
+  assert.deepEqual(prepare({}, true, new Set(["dropoff:task_private"])), [
+    false,
+    false,
+    false,
+    false,
+  ]);
+  for (const [mode, succeeded] of [
+    ["search", true],
+    ["select", false],
+  ]) {
+    projectLocationDiagnostics(
+      "resolve_location",
+      { mode, field: "pickup" },
+      { location_ref: "unselected" },
+      refs,
+      succeeded,
+    );
+    assert.equal(refs.size, 2);
+  }
+  assert.equal(
+    projectLocationDiagnostics(
+      "prepare_booking",
+      { pickup_location_ref: "loc_private_ref" },
+      null,
+      refs,
+      true,
+    ).pickup_ref_selected,
+    false,
+  );
+  // Unmapped or injected values can never leave this function as free text.
+  const sanitized = projectLocationDiagnostics(
+    "resolve_location",
+    { mode: "'; DROP TABLE", field: "桃園市中壢區" },
+    { candidates: "not-an-array", resolution_state: "made_up_state" },
+    new Set(),
+    false,
+  );
+  assert.deepEqual(sanitized, {
+    tool: "resolve_location",
+    mode: "unknown",
+    field: "unknown",
+    candidates: 0,
+    resolution_state: "unknown",
+    has_location_ref: false,
+  });
+  assert.ok(!JSON.stringify(sanitized).includes("桃園"));
+});
+
+test("location diagnostics reach the receipt through the real ingress without leaking the response body", async () => {
+  const report = {
+    ...apiArgs.report,
+    failures: [],
+    api: [],
+    diagnostics: { codes: [] },
+  };
+  const privateLabel = "桃園市中壢區機密地標九十九號";
+  const responses = new Map();
+  const core = createApiObserverCore(
+    ingressOptions({}, report, async (url) => {
+      return new Response(responses.get(new URL(url).pathname), {
+        status: 200,
+        headers: { "x-drts-candidate-sha": report.candidate_sha },
+      });
+    }),
+  );
+  const submit = async (toolCall, resBody) => {
+    responses.set(
+      "/api/callcenter/voice/sessions/s/tool-executions",
+      JSON.stringify(resBody),
+    );
+    const result = await core.handleRequest({
+      url: "/callcenter/voice/sessions/s/tool-executions",
+      method: "POST",
+      body: JSON.stringify({ toolCall }),
+    });
+    assert.equal(result.statusCode, 200);
+  };
+  await submit(
+    {
+      id: "c1",
+      name: "resolve_location",
+      args: { mode: "search", field: "pickup" },
+    },
+    {
+      data: {
+        outcome: "needs_input",
+        data: {
+          candidates: [{ label: privateLabel }, {}],
+          resolution_state: "selection_required",
+        },
+      },
+    },
+  );
+  await submit(
+    {
+      id: "c2",
+      name: "resolve_location",
+      args: { mode: "select", field: "pickup" },
+    },
+    {
+      data: {
+        outcome: "ok",
+        data: {
+          candidates: [],
+          resolution_state: "resolved",
+          location_ref: "loc_secret",
+        },
+      },
+    },
+  );
+  await submit(
+    {
+      id: "c3",
+      name: "prepare_booking",
+      args: {
+        pickup_location_ref: "loc_secret",
+        dropoff_location_ref: "loc_other",
+      },
+    },
+    {
+      data: {
+        outcome: "ok",
+        data: {
+          selected_locations: [{ field: "dropoff", location_ref: "loc_new" }],
+        },
+      },
+    },
+  );
+  assert.deepEqual(report.diagnostics.location_calls, [
+    {
+      tool: "resolve_location",
+      mode: "search",
+      field: "pickup",
+      candidates: 2,
+      resolution_state: "selection_required",
+      has_location_ref: false,
+    },
+    {
+      tool: "resolve_location",
+      mode: "select",
+      field: "pickup",
+      candidates: 0,
+      resolution_state: "resolved",
+      has_location_ref: true,
+    },
+    {
+      tool: "prepare_booking",
+      succeeded: true,
+      pickup_ref_selected: true,
+      dropoff_ref_selected: false,
+      pickup_selected_by_server: false,
+      dropoff_selected_by_server: true,
+    },
+  ]);
+  const log = formatSafeStructuredLog(report);
+  assert.doesNotMatch(log, /桃園|loc_secret|loc_other|loc_new/);
+});
+
+const pending = {
+  history: ["request", "route"],
+  scenario: "B01",
+  drained: true,
+  ready: true,
+  session: {
+    voice_session_id: "session",
+    control_owner: "ai",
+    confirmation_state: "awaiting_answer",
+    active_confirmation_id: "ticket",
+    state: "awaiting_answer",
+    effect: "create_booking",
+    timing: "on_demand",
+    route_matches: true,
+    playback_generation: 1,
+    armed_after_playback_seq: "42",
+  },
+  armed: {
+    session: "session",
+    confirmation: "ticket",
+    sequence: 42,
+    generation: 1,
+  },
+};
+
+test("branch on actual question, never on a verbal request to confirm alone", () => {
+  assert.equal(answerQuestion("请 问 您 在 哪 上 车", []), "pickup");
+  assert.equal(answerQuestion("您的目的地是哪裡", []), "dropoff");
+  assert.equal(answerQuestion("乘客有幾位", []), "party");
+  assert.equal(answerQuestion("要預約嗎", []), "timing");
+  assert.equal(answerQuestion("請確認", []), "repeat");
+  const session = { ...pending.session, confirmation_state: "absent" };
+  const args = { ...pending, session, question: "上車在哪裡" };
+  assert.equal(nextTurn(args), "pickup");
+  assert.throws(
+    () => nextTurn({ ...args, history: ["pickup", "pickup", "pickup"] }),
+    /loop/,
+  );
+  assert.throws(
+    () => nextTurn({ ...args, history: Array(maxTurns).fill("request") }),
+    /turn_limit/,
+  );
+});
+
+test("an unmapped question earns at most pardonLimit retries, never on silence", () => {
+  assert.equal(answerQuestion(" ", []), null);
+  assert.equal(answerQuestion("", []), null);
+  for (let used = 0; used < pardonLimit; used++)
+    assert.equal(
+      answerQuestion("今天天氣真好", Array(used).fill("pardon")),
+      "pardon",
+    );
+  assert.equal(
+    answerQuestion("今天天氣真好", Array(pardonLimit).fill("pardon")),
+    null,
+  );
+  // A pardon never leaks into the final decision or masks a real field.
+  assert.equal(answerQuestion("上車在哪裡", ["pardon", "pardon"]), "pickup");
+});
+
+test("affirm only follows an already-given answer that names no contradicting street", () => {
+  // Already gave this field, and the readback names only the fixed street.
+  assert.equal(
+    answerQuestion("上車地中山路一百號對嗎", ["request", "pickup"]),
+    "affirm",
+  );
+  assert.equal(
+    answerQuestion("從中山路一百號上車到中央路二十號下車對嗎", [
+      "request",
+      "route",
+    ]),
+    "affirm",
+  );
+  // A readback that names a different street must be corrected, not affirmed.
+  assert.equal(
+    answerQuestion("上車地中正路一百號對嗎", ["request", "pickup"]),
+    "pickup",
+  );
+  assert.equal(
+    answerQuestion("到中正路二十號下車對嗎", ["request", "dropoff"]),
+    "dropoff",
+  );
+  // Nothing has been said yet, so a confirm-style question still recites.
+  assert.equal(answerQuestion("上車地中山路一百號對嗎", []), "pickup");
+  // A generic confirm with no identifiable field is still a full repeat.
+  assert.equal(answerQuestion("請確認", ["request", "pickup"]), "repeat");
+  const session = { ...pending.session, confirmation_state: "absent" };
+  assert.equal(
+    nextTurn({
+      ...pending,
+      session,
+      history: ["request", "pickup"],
+      question: "上車地中山路一百號對嗎",
+    }),
+    "affirm",
+  );
+});
+
+test("affirm never leaks into the proposal readback stage", () => {
+  const args = {
+    ...pending,
+    history: ["request", "pickup"],
+    session: { ...pending.session, confirmation_state: "readback_playing" },
+  };
+  assert.equal(nextTurn({ ...args, question: "上車地中山路一百號對嗎" }), null);
+  assert.equal(nextTurn({ ...args, question: "對，沒錯" }), null);
+});
+
+test("same slot, playback watermark and generation gate both decisions", () => {
+  for (const scenario of ["B01", "B01-reject"]) {
+    const args = { ...pending, scenario };
+    assert.equal(nextTurn(args), scenario === "B01" ? "confirm" : "reject");
+    for (const change of [
+      { drained: false },
+      { ready: false },
+      { armed: null },
+      { history: ["request", "reject"] },
+    ]) {
+      assert.equal(nextTurn({ ...args, ...change }), null);
+    }
+    for (const change of [
+      { session: "different" },
+      { sequence: 43 },
+      { generation: 2 },
+      { confirmation: "stale" },
+    ]) {
+      assert.equal(
+        nextTurn({ ...args, armed: { ...pending.armed, ...change } }),
+        null,
+      );
+    }
+    for (const change of [
+      { control_owner: "human" },
+      { state: "readback_playing" },
+      { effect: "cancel_booking" },
+      { timing: "scheduled" },
+      { route_matches: false },
+      { confirmation_state: "readback_playing" },
+    ]) {
+      assert.equal(
+        nextTurn({ ...args, session: { ...pending.session, ...change } }),
+        null,
+      );
+    }
+  }
+});
+
+test("both Vertex sockets share the call stop and leave room for delayed usage", async (t) => {
+  const trace = diagnostics();
+  const { normal, confirmation } = localVertex(t, trace.wrap);
+  const child = await confirmation();
+  const charge = (socket, tokens) =>
+    socket.frame({
+      usageMetadata: { promptTokenCount: tokens, totalTokenCount: tokens },
+    });
+  // Input is priced at three micros per token. Cross the threshold on
+  // the isolated socket with the smallest possible input-only sample.
+  charge(normal, 199_999);
+  await drain();
+  assert.ok(!trace.messages.some((msg) => msg.stop));
+  charge(child, 1);
+  await drain();
+  assert.equal(trace.messages.at(-1).stop, true);
+  const usage = trace.messages
+    .filter((msg) => msg.usage)
+    .map(({ socket, usage }) => ({ socket, ...usage }));
+  const cost = callCost({ connections: 2, usage, geo_micros: 0 });
+  assert.equal(cost.cost_micros, 600_000);
+  assert.equal(cost.cost_micros, stopMicros);
+  assert.equal(callLimitMicros - stopMicros, 150_000);
+});
+
+test("both calls fit the authorized duration and existing budget gate", () => {
+  assert.equal(maxCallMs, 235_000);
+  assert.ok(maxCallMs < 4 * 60_000);
+  assert.deepEqual(cases, ["B01", "B01-reject"]);
+  assert.equal(authorizeBudget(19, 1, 2_510_598), 2_510_598);
+  assert.throws(() => authorizeBudget(19, 2, 2_510_598), /budget_exhausted/);
+});
+
+test("the US$8 task cap admits both calls of run 33 at the verified cumulative spend and rejects beyond it", () => {
+  // 4,462,085 through run 31 plus 31,080 for run 32. Both pending calls
+  // (2 * callLimitMicros = 1,500,000) must fit under 8,000,000 - 500,000.
+  assert.equal(authorizeBudget(33, 1, 4_493_165), 4_493_165);
+  assert.throws(() => authorizeBudget(33, 2, 4_493_165), /budget_exhausted/);
+  assert.throws(() => authorizeBudget(33, 1, 6_000_001), /budget_exhausted/);
+});
+
+test("budget covers failures across runs, never retries or unpriced samples", () => {
+  assert.equal(authorizeBudget("4", "1", "0"), 0);
+  // US$8 task cap: threshold is 8e6 - 500_000 = 7_500_000; two calls at
+  // callLimitMicros=750_000 reserve 1_500_000, so the boundary prior is
+  // 6_000_000 (unchanged formula, raised cap per TASK_MAX_BUDGET_USD).
+  assert.equal(authorizeBudget("5", "1", "6000000"), 6000000);
+  for (const n of [0, -1, NaN, undefined, "01"])
+    assert.throws(() => authorizeBudget(n, "1", 0));
+  for (const cost of [6000001, 7000000, -1, "", undefined, "0.1"])
+    assert.throws(() => authorizeBudget(4, 1, cost));
+  assert.throws(() => authorizeBudget(1, 2, 0));
+  assert.equal(
+    usageSample({
+      promptTokenCount: 100,
+      totalTokenCount: 120,
+      responseTokenCount: 15,
+    }).micros,
+    540,
+  );
+  assert.throws(() =>
+    usageSample({
+      promptTokenCount: 100,
+      totalTokenCount: 101,
+      candidatesTokenCount: 5,
+    }),
+  );
+  assert.throws(() => usageSample({ totalTokenCount: 123 }));
+  const env = {
+    VOICE_NATIVE_PROVIDER: profile.provider,
+    VOICE_NATIVE_ROUTE_ENABLED: "true",
+    VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
+    VOICE_NATIVE_GEMINI_PROJECT: profile.project,
+    VOICE_NATIVE_GEMINI_USE_METADATA_TOKEN: "true",
+    VOICE_NATIVE_GEMINI_MODEL_ID: profile.model,
+  };
+  assert.equal(
+    profiles.checkWorkerProfileConsistency(profile, env).reason,
+    "protocol_unconfirmed",
+  );
+  assert.equal(
+    profiles.checkWorkerProfileConsistency(profile, {
+      ...env,
+      VOICE_NATIVE_GEMINI_LOCATION: "elsewhere",
+    }).reason,
+    "region_mismatch",
+  );
+});
+
+test("measured usage covers every socket and Geo, including calls that fail", () => {
+  const empty = { connections: 0, usage: [], geo_micros: 0 };
+  assert.deepEqual(callCost(empty), { usage_upper_micros: 0, cost_micros: 0 });
+  assert.equal(callCost({ ...empty, geo_micros: 125 }).cost_micros, 125);
+  const sample = usageSample({ promptTokenCount: 100, totalTokenCount: 120 });
+  const first = { socket: 1, ...sample };
+  const second = { socket: 2, ...sample };
+  const paid = {
+    connections: 2,
+    usage: [first, first, second],
+    geo_micros: 125,
+  };
+  assert.deepEqual(callCost(paid), {
+    usage_upper_micros: 1620,
+    cost_micros: 1745,
+  });
+  // Only a socket known to be an isolated judgment has a bounded price.
+  const judged = (...sockets) => ({
+    diagnostics: { judgments: sockets.map((socket) => ({ socket })) },
+  });
+  assert.equal(
+    callCost({ ...paid, usage: [first], ...judged(2) }).cost_micros,
+    540 + unmeteredJudgmentMicros + 125,
+  );
+  assert.equal(callCost({ ...paid, ...judged(2) }).cost_micros, 1745);
+  assert.equal(
+    callCost({ ...paid, connections: maxConnections, ...judged(2, 3, 4) })
+      .cost_micros,
+    1745 + 2 * unmeteredJudgmentMicros,
+  );
+  // Its audio is never sent, so the consent connection may report nothing.
+  const consent = { connections: 1, usage: [] };
+  assert.equal(
+    callCost({ ...paid, consent }).cost_micros,
+    1745 + unmeteredConsentMicros,
+  );
+  assert.equal(
+    callCost({ ...paid, consent: { ...consent, usage: [sample] } }).cost_micros,
+    1745 + sample.micros,
+  );
+  for (const change of [
+    { connections: maxConsentConnections + 1 },
+    { connections: 0, usage: [sample] },
+    { connections: undefined },
+    { usage: undefined },
+    { usage: [{ ...sample, micros: 1 }] },
+  ])
+    assert.throws(() =>
+      callCost({ ...paid, consent: { ...consent, ...change } }),
+    );
+  for (const change of [
+    { usage: [second], ...judged(2) },
+    { usage: [], ...judged(1, 2) },
+    { usage: [first], ...judged(3) },
+    { connections: 3, ...judged(2) },
+    { connections: maxConnections + 1, ...judged(2, 3, 4, 5) },
+    { connections: 0 },
+    { connections: 3 },
+    { usage: [] },
+    { usage: [first] },
+    { usage: [first, { ...second, micros: 0 }] },
+    { geo_micros: -1 },
+    { geo_micros: null },
+  ])
+    assert.throws(() => callCost({ ...paid, ...change }));
+});
+
+test("history charges failed calls by measured usage, accepts any owner prefix for the task branch, and refuses gaps or unverified receipts", () => {
+  const env = {
+    GITHUB_RUN_NUMBER: "4",
+    GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_HEAD_REF: "claude2/task",
+  };
+  const run = {
+    number: 1,
+    databaseId: 49442290474,
+    headSha: "15b9c0f333cf2a15ba082cc9872790b0b3fc7128",
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+    headBranch: "codex/task",
+    conclusion: "failure",
+  };
+  const boot = {
+    ...run,
+    number: 2,
+    databaseId: 2,
+    headSha: "a".repeat(40),
+    headBranch: "gemini/task",
+  };
+  const paid = {
+    ...run,
+    number: 3,
+    databaseId: 3,
+    headSha: "b".repeat(40),
+    headBranch: "claude2/task",
+  };
+  const history = [paid, boot, run];
+  const receipt = (r) => ({
+    sim_channel: "full_booking",
+    run_id: String(r.databaseId),
+    candidate_sha: r.headSha,
+    stage: "finished",
+    passed: false,
+    cumulative_reserved_micros: 4500000,
+    calls: ["B01", "B01-reject"].map((scenario) => ({
+      ...profile,
+      scenario,
+      candidate_sha: r.headSha,
+      geo_micros: 0,
+      connections: 0,
+      usage: [],
+    })),
+  });
+  assert.equal(priorSpend(env, history, receipt), 0);
+  const billed = receipt(paid);
+  Object.assign(billed.calls[0], {
+    connections: 1,
+    usage: [
+      {
+        socket: 1,
+        ...usageSample({ promptTokenCount: 100, totalTokenCount: 120 }),
+      },
+    ],
+    geo_micros: 55,
+  });
+  assert.equal(
+    priorSpend(env, history, (r) => (r === paid ? billed : receipt(r))),
+    595,
+  );
+  for (const bad of [
+    { run_id: "wrong" },
+    { candidate_sha: boot.headSha },
+    { stage: "budget_stop" },
+    { calls: [] },
+    { calls: [billed.calls[0], { ...billed.calls[1], connections: 1 }] },
+  ])
+    assert.throws(() =>
+      priorSpend(env, history, (r) =>
+        r === paid ? { ...billed, ...bad } : receipt(r),
+      ),
+    );
+  for (const bad of [
+    [run, paid],
+    [run, boot, boot],
+    [run, boot, { ...paid, attempt: 2 }],
+    [run, boot, { ...paid, status: "queued" }],
+    [run, boot, { ...paid, headBranch: "other" }],
+    [run, boot, { ...paid, headBranch: "claude2/other-task" }],
+  ])
+    assert.throws(() => priorSpend(env, bad, receipt));
+});
+
+test("a run with no receipt counts as zero spend only when GitHub job data proves gcloud never ran, otherwise it fails closed", () => {
+  const env = {
+    GITHUB_RUN_NUMBER: "2",
+    GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_HEAD_REF: "claude2/task",
+  };
+  const run = {
+    number: 1,
+    databaseId: 999,
+    headSha: "c".repeat(40),
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+    headBranch: "codex/task",
+    conclusion: "skipped",
+  };
+  const history = [run];
+  const receiptFor = () => null;
+  const jobName = "B01 and refusal (ARI loopback, Vertex and private PostGIS)";
+  const createStep = "Create a private one-task job from the image digest";
+  const executeStep = "Run both calls without retry";
+  // Whole job skipped (branch guard or fork PR mismatch) -> zero cost.
+  assert.equal(
+    priorSpend(env, history, receiptFor, () => [
+      { name: jobName, conclusion: "skipped", steps: [] },
+    ]),
+    0,
+  );
+  // An earlier step (the budget gate) failed first, so both the job-create
+  // and job-execute steps were skipped before any gcloud call -> zero cost.
+  assert.equal(
+    priorSpend(env, history, receiptFor, () => [
+      {
+        name: jobName,
+        conclusion: "failure",
+        steps: [
+          { name: createStep, conclusion: "skipped" },
+          { name: executeStep, conclusion: "skipped" },
+        ],
+      },
+    ]),
+    0,
+  );
+  for (const jobs of [
+    null,
+    [],
+    [{ name: "some other job", conclusion: "skipped", steps: [] }],
+    [{ name: jobName, conclusion: "failure", steps: [] }],
+    [
+      {
+        name: jobName,
+        conclusion: "failure",
+        steps: [{ name: createStep, conclusion: "skipped" }],
+      },
+    ],
+    [
+      {
+        name: jobName,
+        conclusion: "failure",
+        steps: [
+          { name: createStep, conclusion: "success" },
+          { name: executeStep, conclusion: "failure" },
+        ],
+      },
+    ],
+  ])
+    assert.throws(() => priorSpend(env, history, receiptFor, () => jobs));
+});
+
+test("the real voice-full-booking-sim history (owner handoff mid-run plus a job-skipped and a step-skipped run) prices only the runs that actually called gcloud", () => {
+  const env = {
+    GITHUB_RUN_NUMBER: "9",
+    GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_HEAD_REF: "claude2/voice-e2e-live-provider-001-dev-4",
+  };
+  const codexBranch = "codex/voice-e2e-live-provider-001-dev-4";
+  const claude2Branch = "claude2/voice-e2e-live-provider-001-dev-4";
+  const base = { attempt: 1, status: "completed", event: "pull_request" };
+  const history = [
+    {
+      ...base,
+      number: 1,
+      databaseId: 49442290474,
+      headSha: "15b9c0f333cf2a15ba082cc9872790b0b3fc7128",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 2,
+      databaseId: 49445262508,
+      headSha: "02efbbe6df537bee06421b4052ecfeb580c511e8",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 3,
+      databaseId: 49450363819,
+      headSha: "b489f69a8e170be4912ff79276d69da479a2fa6a",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 4,
+      databaseId: 49520633316,
+      headSha: "5c47e8f1820e49e7547274d8a216127bde0d5339",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 5,
+      databaseId: 49530499165,
+      headSha: "cd53fc9c2362e7fab07ba340b0c69034ad4d7107",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 6,
+      databaseId: 49551311968,
+      headSha: "67b48b43c60c03f5812c67f03bba98f2d043d86a",
+      headBranch: codexBranch,
+      conclusion: "failure",
+    },
+    {
+      ...base,
+      number: 7,
+      databaseId: 49679720491,
+      headSha: "9c2105d95be7de2b7354b593637523bfb7a5fe31",
+      headBranch: claude2Branch,
+      conclusion: "skipped",
+    },
+    {
+      ...base,
+      number: 8,
+      databaseId: 49689432532,
+      headSha: "7466417ce11ed12e8c9b0367bb2f4a77e3d192ef",
+      headBranch: claude2Branch,
+      conclusion: "failure",
+    },
+  ];
+  const receiptedRuns = new Set([2, 3, 4, 5, 6]);
+  const receiptFor = (run) => {
+    if (!receiptedRuns.has(run.number)) return null;
+    const billed = run.number === 2;
+    return {
+      sim_channel: "full_booking",
+      run_id: String(run.databaseId),
+      candidate_sha: run.headSha,
+      stage: "finished",
+      calls: cases.map((scenario, i) => ({
+        ...profile,
+        scenario,
+        candidate_sha: run.headSha,
+        geo_micros: billed && i === 0 ? 55 : 0,
+        connections: billed && i === 0 ? 1 : 0,
+        usage:
+          billed && i === 0
+            ? [
+                {
+                  socket: 1,
+                  ...usageSample({
+                    promptTokenCount: 100,
+                    totalTokenCount: 120,
+                  }),
+                },
+              ]
+            : [],
+      })),
+    };
+  };
+  const jobName = "B01 and refusal (ARI loopback, Vertex and private PostGIS)";
+  const createStep = "Create a private one-task job from the image digest";
+  const executeStep = "Run both calls without retry";
+  const jobsFor = (run) => {
+    if (run.number === 7)
+      return [{ name: jobName, conclusion: "skipped", steps: [] }];
+    if (run.number === 8)
+      return [
+        {
+          name: jobName,
+          conclusion: "failure",
+          steps: [
+            {
+              name: "Check immutable head, approved target and cumulative budget before authentication",
+              conclusion: "failure",
+            },
+            { name: createStep, conclusion: "skipped" },
+            { name: executeStep, conclusion: "skipped" },
+          ],
+        },
+      ];
+    assert.fail("jobsFor should only be consulted for runs without a receipt");
+  };
+  assert.equal(priorSpend(env, history, receiptFor, jobsFor), 595);
+  // Run 7's job data alone no longer shows the whole-job skip.
+  assert.throws(() =>
+    priorSpend(env, history, receiptFor, (run) =>
+      run.number === 7 ? [] : jobsFor(run),
+    ),
+  );
+  // Run 8's execute step is missing from the job data entirely.
+  assert.throws(() =>
+    priorSpend(env, history, receiptFor, (run) =>
+      run.number === 8
+        ? [
+            {
+              name: jobName,
+              conclusion: "failure",
+              steps: [{ name: createStep, conclusion: "skipped" }],
+            },
+          ]
+        : jobsFor(run),
+    ),
+  );
+  // The job API call itself failed for run 7 (no data to prove zero cost).
+  assert.throws(() =>
+    priorSpend(env, history, receiptFor, (run) =>
+      run.number === 7 ? null : jobsFor(run),
+    ),
+  );
+  // Same 8 runs, but the current branch's task suffix no longer matches.
+  assert.throws(() =>
+    priorSpend(
+      { ...env, GITHUB_HEAD_REF: "claude2/other-task" },
+      history,
+      receiptFor,
+      jobsFor,
+    ),
+  );
+});
+
+// Exactly what GitHub returned for runs 1 to 32, and the preserved receipts.
+const github = JSON.parse(
+  readFileSync(new URL("receipts/github-history.json", import.meta.url)),
+);
+const run33 = {
+  GITHUB_RUN_NUMBER: "33",
+  GITHUB_RUN_ATTEMPT: "1",
+  GITHUB_HEAD_REF: "claude2/voice-e2e-live-provider-001-dev-4",
+  GITHUB_REPOSITORY: "owner/repository",
+};
+const unbilled = [1, 7, 8, 12, 19, 22, 24, 25];
+const receipted = github.runs
+  .map((run) => run.number)
+  .filter((number) => !unbilled.includes(number));
+const original = (run) =>
+  gunzipSync(
+    readFileSync(
+      new URL(`receipts/${run.databaseId}.json.gz`, import.meta.url),
+    ),
+  );
+const live = (run) => (unbilled.includes(run.number) ? null : original(run));
+const jobsOf = (run) => github.jobs[run.number] ?? null;
+const expired = () => null;
+const edit = (number, change) =>
+  github.runs.map((run) => (run.number === number ? change(run) : run));
+
+test("run 33 prices the real history at US$4.493165 whether its artifacts are live or all expired", () => {
+  assert.equal(github.runs.length, 32);
+  assert.equal(priceHistory(run33, github.runs, live, jobsOf), 4_493_165);
+  assert.equal(priceHistory(run33, github.runs, expired, jobsOf), 4_493_165);
+  // A live receipt decides alone. The preserved copy is not even read.
+  assert.equal(
+    priceHistory(run33, github.runs, live, jobsOf, () =>
+      assert.fail("a live receipt must not consult the copy"),
+    ),
+    4_493_165,
+  );
+  // Exactly the receipted runs need a copy once everything has expired.
+  const read = [];
+  priceHistory(run33, github.runs, expired, jobsOf, (run) => {
+    read.push(run.number);
+    return original(run);
+  });
+  assert.deepEqual(read, receipted);
+  // Any other run number or branch must bring its own evidence.
+  for (const [number, runs] of [
+    ["32", github.runs.slice(0, 31)],
+    ["34", [...github.runs, { ...github.runs[31], number: 33 }]],
+  ])
+    assert.throws(() =>
+      priceHistory(
+        { ...run33, GITHUB_RUN_NUMBER: number },
+        runs,
+        expired,
+        jobsOf,
+      ),
+    );
+  assert.throws(() =>
+    priceHistory(
+      {
+        ...run33,
+        GITHUB_HEAD_REF: "codex/voice-e2e-live-provider-001-dev-4",
+      },
+      github.runs,
+      expired,
+      jobsOf,
+    ),
+  );
+});
+
+test("run 33 rejects any altered, swapped, missing or unexpected receipt, live or preserved", () => {
+  const reject = (receiptFor, savedFor, runs = github.runs, jobs = jobsOf) =>
+    assert.throws(
+      () => priceHistory(run33, runs, receiptFor, jobs, savedFor),
+      /budget_(receipt|history)_invalid/,
+    );
+  for (const number of receipted) {
+    const at = (value, otherwise) => (run) =>
+      run.number === number ? value(run) : otherwise(run);
+    const reformatted = (run) => JSON.stringify(JSON.parse(original(run)));
+    const cheaper = (run) => {
+      const receipt = JSON.parse(original(run));
+      receipt.calls = receipt.calls.slice(1);
+      return JSON.stringify(receipt);
+    };
+    const swapped = () =>
+      original(github.runs[receipted.find((other) => other !== number) - 1]);
+    for (const altered of [reformatted, cheaper, swapped]) {
+      // An intact copy never rescues a live receipt that does not match.
+      reject(at(altered, live), original);
+      reject(expired, at(altered, original));
+    }
+    reject(expired, at(expired, original));
+    // Job data showing execution is never enough without the receipt.
+    reject(expired, at(expired, original), github.runs, () => [
+      { ...github.jobs[7][0] },
+    ]);
+  }
+  for (const number of unbilled) {
+    // A receipt that should not exist, or no proof that nothing was created.
+    reject(
+      (run) => (run.number === number ? original(github.runs[1]) : live(run)),
+      original,
+    );
+    for (const jobs of [
+      null,
+      [],
+      github.jobs[8].map((job) => ({
+        ...job,
+        steps: job.steps.map((step) => ({ ...step, conclusion: "success" })),
+      })),
+    ])
+      reject(expired, original, github.runs, (run) =>
+        run.number === number ? jobs : jobsOf(run),
+      );
+  }
+});
+
+test("run 33 rejects a history with any run missing, extra, repeated or different", () => {
+  const reject = (runs) =>
+    assert.throws(
+      () => priceHistory(run33, runs, expired, jobsOf),
+      /budget_history_(invalid|missing)/,
+    );
+  for (const { number } of github.runs) {
+    const without = github.runs.filter((run) => run.number !== number);
+    const run = github.runs[number - 1];
+    reject(without);
+    reject([...github.runs, run]);
+    reject([...without, github.runs[number % 32]]);
+    for (const change of [
+      { databaseId: run.databaseId + 1 },
+      { headSha: "d".repeat(40) },
+      { headBranch: "gemini2/voice-e2e-live-provider-001-dev-4" },
+      { headBranch: "claude2/other-task" },
+      { conclusion: "cancelled" },
+      { attempt: 2 },
+      { status: "in_progress" },
+      { event: "workflow_dispatch" },
+    ])
+      reject(edit(number, (value) => ({ ...value, ...change })));
+  }
+  reject([...github.runs, { ...github.runs[27], number: 0 }]);
+});
+
+test("the history gate treats an artifact as expired only when GitHub's own list says so", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "voice-history-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.mock.method(Atomics, "wait", () => "timed-out");
+  const env = { ...run33, RUNNER_TEMP: root };
+  const byId = new Map(github.runs.map((run) => [run.databaseId, run]));
+  const nameOf = (run) => `full-booking-${run.databaseId}-${run.headSha}`;
+  const lively = new Set([15, 16, 17, 18, 20, 21, 23, 26]);
+  const peer = ({ listed, artifacts, download, flaky } = {}) => {
+    const calls = [];
+    const failed = new Set();
+    const gh = (...args) => {
+      calls.push(args);
+      // The download directory differs on every attempt.
+      const key = args.slice(0, 3).join(" ");
+      if (flaky && !failed.has(key)) {
+        failed.add(key);
+        throw Error("synthetic outage");
+      }
+      if (args[0] === "run" && args[1] === "list")
+        return JSON.stringify(github.runs);
+      if (args[0] === "run" && args[1] === "download") {
+        const run = byId.get(Number(args[2]));
+        assert.equal(args[4], nameOf(run));
+        if (download) return download(run, args[6]);
+        writeFileSync(join(args[6], "receipt.json"), original(run));
+        return "";
+      }
+      assert.equal(args[0], "api");
+      const [, id, kind] =
+        /^repos\/owner\/repository\/actions\/runs\/(\d+)\/(artifacts|jobs)/.exec(
+          args[1],
+        );
+      const run = byId.get(Number(id));
+      if (kind === "jobs") return JSON.stringify({ jobs: jobsOf(run) });
+      const list =
+        artifacts?.(run) ??
+        ((listed ?? lively).has(run.number)
+          ? [{ name: nameOf(run), expired: false }]
+          : []);
+      return JSON.stringify({ total_count: list.length, artifacts: list });
+    };
+    return { gh, calls };
+  };
+  const downloads = ({ calls }) =>
+    calls.filter((args) => args[1] === "download").length;
+  const today = peer();
+  assert.equal(checkHistory(env, today.gh), 4_493_165);
+  assert.equal(downloads(today), 8);
+  const later = peer({ listed: new Set() });
+  assert.equal(checkHistory(env, later.gh), 4_493_165);
+  assert.equal(downloads(later), 0);
+  const flagged = peer({
+    artifacts: (run) =>
+      receipted.includes(run.number)
+        ? [{ name: nameOf(run), expired: true }]
+        : [],
+  });
+  assert.equal(checkHistory(env, flagged.gh), 4_493_165);
+  assert.equal(downloads(flagged), 0);
+  // One failure per request recovers. A lasting one is not expiry.
+  assert.equal(checkHistory(env, peer({ flaky: true }).gh), 4_493_165);
+  const refuse = () => {
+    throw Error("synthetic outage");
+  };
+  for (const bad of [
+    { download: refuse },
+    { download: (_run, dir) => writeFileSync(join(dir, "receipt.json"), "{}") },
+    { download: () => "" },
+    { artifacts: refuse },
+    { artifacts: () => [{ name: "unexpected", expired: false }] },
+    {
+      artifacts: (run) => [
+        { name: nameOf(run), expired: false },
+        { name: nameOf(run), expired: false },
+      ],
+    },
+  ])
+    assert.throws(() => checkHistory(env, peer(bad).gh));
+});
+
+test("a receipt stuck at synthesis or caller_check before any call counts as zero spend only when calls are empty and the budget gate's own figures match history, otherwise it fails closed", () => {
+  const base = {
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+    headBranch: "claude2/task",
+    conclusion: "failure",
+  };
+  const paid = {
+    ...base,
+    number: 1,
+    databaseId: 1,
+    headSha: "a".repeat(40),
+  };
+  const billedCall = {
+    ...profile,
+    scenario: cases[0],
+    candidate_sha: paid.headSha,
+    geo_micros: 55,
+    connections: 1,
+    usage: [
+      {
+        socket: 1,
+        ...usageSample({ promptTokenCount: 100, totalTokenCount: 120 }),
+      },
+    ],
+  };
+  const freeCall = {
+    ...profile,
+    scenario: cases[1],
+    candidate_sha: paid.headSha,
+    geo_micros: 0,
+    connections: 0,
+    usage: [],
+  };
+  const paidMicros =
+    callCost(billedCall).cost_micros + callCost(freeCall).cost_micros;
+  const paidReceipt = {
+    sim_channel: "full_booking",
+    run_id: String(paid.databaseId),
+    candidate_sha: paid.headSha,
+    stage: "finished",
+    calls: [billedCall, freeCall],
+  };
+  const stopped = {
+    ...base,
+    number: 2,
+    databaseId: 2,
+    headSha: "b".repeat(40),
+  };
+  const history = [paid, stopped];
+  const env = {
+    GITHUB_RUN_NUMBER: "3",
+    GITHUB_RUN_ATTEMPT: "1",
+    GITHUB_HEAD_REF: "claude2/task",
+  };
+  const zeroSpend = (stage) => ({
+    sim_channel: "full_booking",
+    run_id: String(stopped.databaseId),
+    candidate_sha: stopped.headSha,
+    stage,
+    calls: [],
+    run_micros: 0,
+    prior_micros: paidMicros,
+    cumulative_micros: paidMicros,
+  });
+  const receiptFor = (stoppedReceipt) => (r) =>
+    r === paid ? paidReceipt : stoppedReceipt;
+  for (const stage of ["synthesis", "caller_check"])
+    assert.equal(
+      priorSpend(env, history, receiptFor(zeroSpend(stage))),
+      paidMicros,
+    );
+  for (const bad of [
+    { calls: [freeCall] },
+    { run_micros: 1 },
+    { run_micros: null },
+    { cumulative_micros: paidMicros + 1 },
+    { prior_micros: paidMicros - 1, cumulative_micros: paidMicros - 1 },
+    { stage: "calls" },
+    { stage: "budget_stop" },
+    { stage: "authorization" },
+  ])
+    assert.throws(() =>
+      priorSpend(
+        env,
+        history,
+        receiptFor({ ...zeroSpend("synthesis"), ...bad }),
+      ),
+    );
+});
+
+test("RTP identity covers headers, WAV identity covers decoded audio and detects packet loss", () => {
+  const a = capture(),
+    b = capture();
+  const pkt = (n) =>
+    encodeRtpPacket({
+      sequenceNumber: n,
+      timestamp: n * 160,
+      ssrc: 4,
+      payload: Buffer.alloc(160, 55),
+    });
+  a.append(pkt(1));
+  b.append(pkt(2));
+  assert.notEqual(a.summary().rtp_sha256, b.summary().rtp_sha256);
+  assert.equal(a.summary().wav_sha256, b.summary().wav_sha256);
+  a.append(pkt(3));
+  assert.equal(a.summary().lost, true);
+  assert.equal(a.summary().audible, 2);
+});
+
+test("a burst of 1246 readback packets still takes 24.92 seconds to play before either answer", (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const rx = capture();
+  for (let i = 0; i < 1246; i++)
+    rx.append(
+      encodeRtpPacket({
+        sequenceNumber: i,
+        timestamp: i * 160,
+        ssrc: 4,
+        payload: Buffer.alloc(160, 55),
+      }),
+    );
+  for (const [scenario, answer] of [
+    ["B01", "confirm"],
+    ["B01-reject", "reject"],
+  ]) {
+    const choose = () =>
+      nextTurn({ ...pending, scenario, drained: rx.drained });
+    now = 24919;
+    assert.equal(choose(), null);
+    now = 24920;
+    assert.equal(choose(), answer);
+  }
+});
+
+test("offline Maps boundary feeds the real Google adapter and rejects unrelated queries", async () => {
+  const fixture = {
+    pickup: { lat: 24.92, lng: 121.23 },
+    dropoff: { lat: 24.921, lng: 121.231 },
+  };
+  const config = new configs.GeoProviderConfigService({
+    DRTS_ENV: "development",
+    MAP_PROVIDER_MODE: "external",
+    MAP_PROVIDER_NAME: "google",
+    GOOGLE_MAPS_GEOCODING_API_KEY: "synthetic",
+    GOOGLE_MAPS_ROUTES_API_KEY: "synthetic",
+    GOOGLE_MAPS_DESTINATIONS_ENABLED: "false",
+  });
+  const adapter = new geo.GoogleGeoProvider(
+    async (url) => Response.json(geocode(new URL(url).searchParams, fixture)),
+    {
+      GOOGLE_MAPS_GEOCODING_API_KEY: "synthetic",
+      GOOGLE_MAPS_DESTINATIONS_ENABLED: "false",
+    },
+  );
+  assert.equal((await adapter.search({ q: "別的地方" })).candidates.length, 0);
+  const resolver = new locations.VoiceLocationService(
+    new services.GeoService(adapter, config),
+  );
+  assert.equal(
+    (await adapter.search({ q: "中央路200號" })).candidates.length,
+    0,
+  );
+  for (const [q, role] of [
+    ["中山路一百號", "pickup"],
+    ["中央路20號", "dropoff"],
+  ]) {
+    const [candidate] = (await adapter.search({ q })).candidates;
+    const { address } = await adapter.resolve({
+      placeId: candidate.placeId,
+      addressText: q,
+    });
+    assert.equal(address.placeId, "audio-" + role);
+    assert.equal(address.lat, fixture[role].lat);
+    assert.equal(address.geocodeConfidence, "exact");
+    // Only the store is in-memory in this unit probe. Require an actual
+    // selection and an eligible snapshot from the production resolver.
+    let task;
+    const store = {
+      findLocationTaskByRef: async (ref) =>
+        task?.locationTaskRef === ref ? task : null,
+      upsertLocationTask: async (input) =>
+        (task = {
+          ...input,
+          resolutionVersion: (task?.resolutionVersion ?? 0) + 1,
+        }),
+    };
+    const resolve = (input) =>
+      resolver.executeConversationalResolve({
+        voiceSessionId: "unit",
+        store,
+        input,
+      });
+    const search = await resolve({
+      mode: "search",
+      field: role,
+      description: q,
+    });
+    assert.equal(search.outcome, "needs_input");
+    const select = {
+      mode: "select",
+      field: role,
+      location_task_ref: search.data.location_task_ref,
+      expected_resolution_version: search.data.resolution_version,
+      candidate_ref: search.data.candidates[0].candidate_ref,
+    };
+    assert.equal(
+      (await resolve({ ...select, candidate_ref: "wrong" })).outcome,
+      "rejected",
+    );
+    const chosen = await resolve(select);
+    assert.equal(chosen.outcome, "ok");
+    assert.equal(chosen.data.operational_status, "eligible");
+    assert.equal(task.resolvedLocation.address.placeId, address.placeId);
+  }
+});
+
+test("session projections exclude free text, identifiers and exception content", () => {
+  const secret = "private caller utterance";
+  const summary = db.publicState({
+    ...pending.session,
+    transcript: secret,
+    raw: secret,
+  });
+  assert.ok(!JSON.stringify(summary).includes(secret));
+  assert.equal(summary.session_sha256.length, 64);
+  assert.ok(
+    !formatSafeStructuredLog({ nested: { transcript: secret } }).includes(
+      secret,
+    ),
+  );
+});
+
+test("only a successful decision arriving after caller speech can bind to this playback", async () => {
+  const requestId = "00000000-0000-4000-8000-000000000001";
+  const evidence = {
+    requestId,
+    providerCallId: "confirmation_" + requestId,
+    providerResponseId: "response",
+    providerItemId: "item",
+    sourceUtteranceRef: "private-utterance",
+    callerLegId: "session",
+    confirmationId: "ticket",
+    startedAfterPlaybackSeq: 42,
+    playbackGeneration: 1,
+    echoFiltered: true,
+  };
+  // In-process HTTP boundary only. No network, model, worker or tool execution.
+  async function observe({
+    replaced = false,
+    spoken = true,
+    branch = "confirm",
+    decision = branch,
+    outcome = "ok",
+    proposal = "private-proposal",
+    change = {},
+    context = {},
+  } = {}) {
+    const live = {
+      now: () => 77,
+      answer: {
+        armed: pending.armed,
+        branch,
+        proposalRef: "private-proposal",
+        hasSpoken: () => spoken,
+      },
+    };
+    const report = {
+      ...apiArgs.report,
+      api: [],
+      failures: [],
+      diagnostics: { codes: [] },
+    };
+    const core = createApiObserverCore(
+      ingressOptions(live, report, async () => {
+        // By response time the caller may have spoken even for an early request.
+        spoken = true;
+        if (replaced)
+          live.answer = { ...live.answer, armed: { ...pending.armed } };
+        return Response.json(
+          {
+            data: {
+              outcome,
+              ...(outcome === "rejected"
+                ? {
+                    error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+                    error_message: "private-details",
+                  }
+                : {}),
+            },
+          },
+          {
+            status: 201,
+            headers: { "x-drts-candidate-sha": report.candidate_sha },
+          },
+        );
+      }),
+    );
+    await core.handleRequest({
+      url: "/callcenter/voice/sessions/session/tool-executions",
+      method: "POST",
+      body: JSON.stringify({
+        toolCall: {
+          name: "respond_to_confirmation",
+          args: { proposal_ref: proposal, decision },
+        },
+        trustedContext: apiClient.buildTrustedExecutionContext({
+          voiceSessionId: "session",
+          resourceScopeId: "scope",
+          sessionVersion: 1,
+          routeProfileVersion: 1,
+          leaseEpoch: 1,
+          providerCallId: evidence.providerCallId,
+          providerResponseId: evidence.providerResponseId,
+          sourceUtteranceRefs: [evidence.sourceUtteranceRef],
+          confirmationUtterance: { ...evidence, ...change },
+          ...context,
+        }),
+      }),
+    });
+    assert.equal(report.api.length, 1);
+    assert.equal(report.api[0].tool_name, "respond_to_confirmation");
+    assert.equal(report.api[0].status_code, 201);
+    assert.equal(
+      report.api[0].error_code,
+      outcome === "rejected" ? "CONFIRMATION_SOURCE_AMBIGUOUS" : undefined,
+    );
+    assert.equal(report.api[0].outcome, outcome);
+    assert.doesNotMatch(
+      formatSafeStructuredLog(report),
+      /private-|confirmation_0000/,
+    );
+    if (live.decision)
+      assert.equal(live.decision.callHash, report.api[0].call_id_sha256);
+    [observed] = report.diagnostics.decisions;
+    return live.decision;
+  }
+  let observed;
+  const bound = await observe();
+  assert.equal(bound.role, "confirmation");
+  assert.deepEqual(bound.sourceUtteranceRefs, ["private-utterance"]);
+  assert.deepEqual(observed, {
+    ms: 77,
+    role: "confirmation",
+    decision: "confirm",
+    attested: true,
+    source_count: 1,
+    status: 201,
+    outcome: "ok",
+    error_code: null,
+  });
+  // The worker lowered the model's confirm. It is recorded, never credited.
+  assert.equal(
+    await observe({
+      decision: "unclear",
+      context: { confirmationUtterance: undefined },
+    }),
+    undefined,
+  );
+  assert.equal(observed.decision, "unclear");
+  assert.equal(observed.attested, false);
+  await observe({ outcome: "rejected" });
+  assert.equal(observed.error_code, "CONFIRMATION_SOURCE_AMBIGUOUS");
+  const isolatedRejection = await observe({
+    branch: "reject",
+    context: { confirmationUtterance: undefined, sourceUtteranceRefs: [] },
+  });
+  assert.equal(isolatedRejection.role, "confirmation");
+  const main = {
+    providerCallId: "1:main",
+    confirmationUtterance: undefined,
+    sourceUtteranceRefs: [],
+  };
+  assert.equal(
+    (await observe({ branch: "reject", context: main })).role,
+    "dialogue",
+  );
+  // The worker takes back a summary it could not play. Nobody refused it.
+  const withdrawn = { ...main, providerCallId: "readback_withdrawn_unit" };
+  assert.equal(
+    await observe({ branch: "reject", context: withdrawn }),
+    undefined,
+  );
+  assert.equal(observed.role, "worker");
+  // It looks up a confirm whose reply was lost. Nobody answered anything.
+  const lookup = { ...main, providerCallId: "receipt_unit" };
+  assert.equal(
+    await observe({ decision: "unclear", context: lookup }),
+    undefined,
+  );
+  assert.equal(observed.role, "worker");
+  for (const bad of [
+    { replaced: true },
+    { spoken: false },
+    { spoken: false, branch: "reject", context: main },
+    { outcome: "rejected" },
+    { decision: "reject" },
+    { proposal: "other" },
+    { context: main },
+    { context: { voiceSessionId: "other" } },
+    { context: { sourceUtteranceRefs: ["other"] } },
+    { change: { echoFiltered: false } },
+    { change: { confirmationId: "other" } },
+    { change: { startedAfterPlaybackSeq: 41 } },
+    { change: { playbackGeneration: 2 } },
+  ])
+    assert.equal(await observe(bad), undefined);
+});
+
+test("the ingress keeps who asked for a human and the summary's text, and only the former is reported", async () => {
+  const live = { now: () => 5 };
+  const report = { ...apiArgs.report, api: [], failures: [], diagnostics: {} };
+  const replies = [];
+  const core = createApiObserverCore(
+    ingressOptions(live, report, async () =>
+      Response.json(
+        { data: replies.shift() },
+        {
+          status: 201,
+          headers: { "x-drts-candidate-sha": report.candidate_sha },
+        },
+      ),
+    ),
+  );
+  const run = (name, args, providerCallId, reply) => {
+    replies.push(reply);
+    return core.handleRequest({
+      url: "/callcenter/voice/sessions/session/tool-executions",
+      method: "POST",
+      body: JSON.stringify({
+        toolCall: { name, args },
+        trustedContext: { providerCallId },
+      }),
+    });
+  };
+  await run("present_confirmation", { proposal_ref: "p" }, "1:a", {
+    outcome: "ok",
+    data: { authoritative_readback: privateMarker },
+  });
+  assert.equal(live.summary, privateMarker);
+  const human = { reason_summary: privateMarker, customer_goal: "unit" };
+  for (const [id, outcome] of [
+    ["1:b", "rejected"],
+    ["handoff_readback_unit", "ok"],
+    ["handoff_silence_unit", privateMarker],
+    ["provider_lost_unit", "unavailable"],
+  ])
+    await run("request_handoff", human, id, { outcome });
+  assert.deepEqual(report.diagnostics.handoff_requests, [
+    { ms: 5, by: "model", outcome: "rejected" },
+    { ms: 5, by: "handoff_readback", outcome: "ok" },
+    { ms: 5, by: "handoff_silence", outcome: null },
+    { ms: 5, by: "provider_lost", outcome: "unavailable" },
+  ]);
+  assert(!JSON.stringify(report.diagnostics).includes(privateMarker));
+});
+
+test("offered passes the original playback epoch and utterance to the D1 reader before checking order ownership", async () => {
+  // Only the PG rows are synthetic. Stop at the real authorization check
+  // by deliberately returning no receipt, grant or order link.
+  const fixture = {
+    runId: "run",
+    scopeId: "scope",
+    brandId: "brand",
+    providerAccountId: "provider",
+    lineBindingId: "line",
+    routeProfileId: "route",
+    routeProfileVersion: 1,
+  };
+  const now = new Date();
+  const slot = {
+    created_at: now,
+    updated_at: now,
+    expires_at: now,
+    voice_session_id: "session",
+    call_id: "call",
+    resource_scope_id: "scope",
+    scope_id: "scope",
+    brand_id: "brand",
+    provider_account_id: "provider",
+    line_binding_id: "line",
+    route_profile_id: "route",
+    route_profile_version: 1,
+    intent_id: "intent",
+    task_ref: "task",
+    operation_ref: "op",
+    proposal_ref: "ref",
+    confirmation_id: "ticket",
+    proposal_id: "proposal",
+    proposal_version: 1,
+    confirmation_purpose: "create_booking",
+    effect: "create_booking",
+    input_epoch: 0,
+    readback_playback_id: "play",
+    playback_generation: 1,
+    armed_after_playback_seq: "42",
+    timing: "on_demand",
+    route_matches: true,
+  };
+  const proposal = {
+    ...slot,
+    status: "awaiting_confirmation",
+    payload: {},
+    payload_hash: "digest",
+    readback_version: "v1",
+    authoritative_readback: "synthetic",
+    policy_version: "policy",
+  };
+  const confirmation = {
+    ...slot,
+    state: "consumed",
+    decision: "confirm",
+    action: slot.effect,
+    confirmation_method: "speech_llm",
+    confirmed_at: now,
+    snapshot_hash: "digest",
+    draft_version: 1,
+    source_utterance_refs: ["utterance"],
+    evidence: {
+      proposalRef: "ref",
+      proposalVersion: 1,
+      effect: slot.effect,
+      readbackVersion: "v1",
+      authoritativeReadback: "synthetic",
+      armedAtInputEpoch: 0,
+    },
+  };
+  const rows = {
+    session: slot,
+    line_binding: { ...slot, enabled: true },
+    resource_scope: { ...slot, status: "active" },
+    phase1_service_products: {
+      record: { serviceProductId: "product", updatedAt: "2026-01-02" },
+    },
+    runtime_profile_service_product_policies: {
+      record: {
+        runtimeProfileCode: "ordinary_taxi",
+        serviceProductCode: "taxi_realtime",
+        updatedAt: "2026-01-01",
+      },
+    },
+    intent: {
+      ...slot,
+      current_draft_version: 1,
+      action: "create_owned_order",
+      status: "committed",
+      bound_order_id: "order",
+      target_resource_ref: "order",
+    },
+    proposal,
+    confirmation,
+  };
+  const database = {
+    isEnabled: () => true,
+    withTransaction: (read) => read(database),
+    async query(sql) {
+      const row = rows[/FROM (?:voice|ops)\.(\w+)/.exec(sql)?.[1]];
+      return { rows: row ? [structuredClone(row)] : [] };
+    },
+  };
+  const run = { database, runId: fixture.runId };
+  const waiting = {
+    ...slot,
+    active_confirmation_id: "ticket",
+    state: "awaiting_answer",
+  };
+  const pinned = await db.capturePresentation(run, waiting, pending.armed);
+  assert.equal(pinned.armedAtInputEpoch, 0);
+  assert.deepEqual(pinned.catalog, {
+    runtimePolicyUpdatedAt: "2026-01-01",
+    serviceProductUpdatedAt: "2026-01-02",
+  });
+  for (const table of [
+    "phase1_service_products",
+    "runtime_profile_service_product_policies",
+  ]) {
+    const kept = rows[table];
+    delete rows[table];
+    await assert.rejects(
+      db.capturePresentation(run, waiting, pending.armed),
+      /unbound_catalog/,
+    );
+    rows[table] = kept;
+  }
+  await assert.rejects(
+    db.capturePresentation(
+      run,
+      { ...waiting, input_epoch: null },
+      pending.armed,
+    ),
+    /unbound_readback/,
+  );
+  await assert.rejects(
+    db.capturePresentation(
+      run,
+      { ...waiting, proposal_id: "other" },
+      pending.armed,
+    ),
+    /unbound_proposal/,
+  );
+  proposal.status = "consumed";
+  const presentation = {
+    ...pinned,
+    principalId: "voice-media-worker",
+    sourceUtteranceRefs: ["utterance"],
+  };
+  const read = (change) =>
+    db.offered(
+      run,
+      fixture,
+      { ...slot, order_id: "order", job_id: "job" },
+      { ...presentation, ...change },
+      {
+        voiceSessionId: "session",
+        pbxCarrierLegId: "leg",
+        endedAt: now.toISOString(),
+        endMs: 1000,
+      },
+    );
+  await assert.rejects(read(), { code: "VOICE_RESOURCE_NOT_ACCESSIBLE" });
+  await assert.rejects(
+    read({ armedAtInputEpoch: 1 }),
+    /durable confirmation evidence/,
+  );
+  for (const change of [
+    { playbackGeneration: 2 },
+    { playbackSequence: 43 },
+    { sourceUtteranceRefs: ["other"] },
+    { playbackId: "stale" },
+  ])
+    await assert.rejects(read(change), /differs from the presented proposal/);
+});
+
+test("no booking, unlinked dispatch and silence can never pass", () => {
+  const names = [
+    "resolve_location",
+    "prepare_booking",
+    "present_confirmation",
+    "respond_to_confirmation",
+  ];
+  const counts = {
+    orders: 1,
+    jobs: 1,
+    assignments: 1,
+    tasks: 1,
+    dispatch: 1,
+    receipts: 1,
+    consumed: 1,
+  };
+  const ids = {
+    confirmation_sha256: "ticket-hash",
+    proposal_sha256: "proposal-hash",
+  };
+  const confirmation = {
+    tool: "respond_to_confirmation",
+    role: "confirmation",
+    socket: 2,
+    decision: "confirm",
+    accepted: true,
+  };
+  const r = {
+    scenario: "B01",
+    turns: [{}, { branch: "confirm", after_rx_packets: 6 }],
+    tx: { audible: 5 },
+    rx: { audible: 6, packets: 7 },
+    invite: 200,
+    bye: 200,
+    forwarded: 7,
+    booking: ids,
+    session: { session_sha256: "s" },
+    protocol_observed: true,
+    playback: { ...ids, received_frames: 6 },
+    decision: { role: "confirmation", source_count: 1 },
+    answers: { given: 1, handoffs: 0, handoffs_unavailable: 0 },
+    final_session: { handoff_queued: false },
+    connections: 2,
+    diagnostics: {
+      connections_by_role: { dialogue: 1, confirmation: 1 },
+      tool_calls: [confirmation],
+      location_calls: [
+        {
+          tool: "prepare_booking",
+          pickup_ref_selected: true,
+          dropoff_ref_selected: true,
+          succeeded: true,
+        },
+      ],
+    },
+    recording: { verified: true },
+    settlement: {
+      recording: "completed",
+      dispatch: "completed",
+      order_bound: true,
+    },
+    consent: { connections: 1, usage: [] },
+    collector_errors: 0,
+    usage: [{}],
+    tools: names.map((toolName) => ({ kind: "tool_call", toolName })),
+    api: [
+      { kind: "pbx_admission", status_code: 201 },
+      ...names.map((tool_name) => ({
+        tool_name,
+        outcome: "ok",
+        session_sha256: "s",
+      })),
+    ],
+    counts,
+  };
+  assert.equal(verdict(r), true);
+  // Each stop was selected, by the model or by the server for it.
+  const [prepared] = r.diagnostics.location_calls;
+  const selection = (change, search = "ok") =>
+    verdict({
+      ...r,
+      api: r.api.map((e) =>
+        e.tool_name === "resolve_location" ? { ...e, outcome: search } : e,
+      ),
+      diagnostics: {
+        ...r.diagnostics,
+        location_calls: [{ ...prepared, ...change }],
+      },
+    });
+  for (const stop of ["pickup", "dropoff"]) {
+    const missed = { [stop + "_ref_selected"]: false };
+    const byServer = { ...missed, [stop + "_selected_by_server"]: true };
+    assert.equal(selection(missed), false);
+    assert.equal(selection(byServer), true);
+    assert.equal(selection({ ...byServer, succeeded: false }), false);
+  }
+  // As in run 26: two searches, no select. The server completes both stops.
+  const missed = { pickup_ref_selected: false, dropoff_ref_selected: false };
+  const completed = {
+    ...missed,
+    pickup_selected_by_server: true,
+    dropoff_selected_by_server: true,
+  };
+  assert.equal(selection(completed, "needs_input"), true);
+  assert.equal(selection(missed, "needs_input"), false);
+  for (const outcome of ["rejected", "unavailable", null])
+    assert.equal(selection(completed, outcome), false);
+  for (const name of names.slice(1)) {
+    const api = r.api.map((e) =>
+      e.tool_name === name ? { ...e, outcome: "needs_input" } : e,
+    );
+    assert.equal(verdict({ ...r, api }), false);
+  }
+  // The same answer again, settled by the judgment of the last one.
+  const again = {
+    turns: [
+      {},
+      { branch: "confirm", after_rx_packets: 3 },
+      { branch: "confirm", after_rx_packets: 6 },
+    ],
+    answers: { ...r.answers, given: 2 },
+    connections: 3,
+    diagnostics: {
+      ...r.diagnostics,
+      connections_by_role: { dialogue: 1, confirmation: 2 },
+      tool_calls: [
+        { ...confirmation, decision: "unclear" },
+        { ...confirmation, socket: 3 },
+      ],
+    },
+  };
+  assert.equal(verdict({ ...r, ...again }), true);
+  for (const change of [
+    {
+      turns: [
+        {},
+        { branch: "reject", after_rx_packets: 3 },
+        { branch: "confirm", after_rx_packets: 6 },
+      ],
+    },
+    { answers: { ...again.answers, given: 1 } },
+    { answers: { ...again.answers, given: 2 + maxRepeatedAnswers } },
+    { answers: { ...again.answers, handoffs: 1 } },
+    { answers: { ...again.answers, handoffs_unavailable: 1 } },
+    { final_session: { handoff_queued: true } },
+    {
+      diagnostics: {
+        ...again.diagnostics,
+        handoff_requests: [{ ms: 1, by: "handoff_silence", outcome: null }],
+      },
+    },
+    { connections: 2 },
+    {
+      diagnostics: {
+        ...again.diagnostics,
+        tool_calls: [confirmation, { ...confirmation, decision: "unclear" }],
+      },
+    },
+  ])
+    assert.equal(verdict({ ...r, ...again, ...change }), false);
+  for (const change of [
+    { answers: undefined },
+    { final_session: undefined },
+    { booking: null },
+    { booking: { ...ids, confirmation_sha256: "different" } },
+    { booking: { ...ids, proposal_sha256: "different" } },
+    { playback: { ...ids, received_frames: 7 } },
+    { decision: null },
+    { decision: { role: "confirmation", source_count: 0 } },
+    { connections: 1 },
+    {
+      diagnostics: {
+        ...r.diagnostics,
+        connections_by_role: { dialogue: 2, confirmation: 0 },
+      },
+    },
+    {
+      diagnostics: {
+        ...r.diagnostics,
+        tool_calls: [{ ...confirmation, socket: 1 }],
+      },
+    },
+    {
+      diagnostics: {
+        ...r.diagnostics,
+        tool_calls: [{ ...confirmation, decision: "reject" }],
+      },
+    },
+    { diagnostics: { ...r.diagnostics, location_calls: [] } },
+    { counts: { ...counts, orders: 0 } },
+    { tools: [] },
+    { usage: [] },
+    { playback: null },
+    { bye: 0 },
+    { rx: { audible: 0 } },
+    { session: { session_sha256: "other" } },
+    { recording: undefined },
+    { recording: { verified: false } },
+    { settlement: undefined },
+    { settlement: { ...r.settlement, recording: "pending" } },
+    { settlement: { ...r.settlement, dispatch: "failed" } },
+    { settlement: { ...r.settlement, order_bound: false } },
+    { consent: { connections: 2, usage: [] } },
+  ])
+    assert.equal(verdict({ ...r, ...change }), false);
+  const refusal = {
+    ...r,
+    scenario: "B01-reject",
+    decision: { role: "confirmation", source_count: 0 },
+    diagnostics: {
+      ...r.diagnostics,
+      tool_calls: [{ ...confirmation, decision: "reject" }],
+    },
+    turns: [{}, { branch: "reject", after_rx_packets: 6 }],
+    rejection: true,
+    booking: null,
+    settlement: { recording: "completed", dispatch: null, order_bound: null },
+    counts: Object.fromEntries(Object.keys(counts).map((k) => [k, 0])),
+  };
+  assert.equal(verdict(refusal), true);
+  // A refused call is recorded and stored like any other.
+  assert.equal(verdict({ ...refusal, recording: { verified: false } }), false);
+  assert.equal(
+    verdict({
+      ...refusal,
+      settlement: { ...refusal.settlement, recording: "failed" },
+    }),
+    false,
+  );
+  // The worker also lets the dialogue itself take a refusal.
+  const mainRejection = {
+    ...refusal,
+    decision: { role: "dialogue", source_count: 3 },
+    answers: { ...refusal.answers, answers: [{ start_ms: 100 }] },
+    diagnostics: {
+      ...refusal.diagnostics,
+      decisions: [
+        { ms: 101, role: "dialogue", decision: "reject", outcome: "ok" },
+      ],
+      tool_calls: [
+        { ...confirmation, decision: "reject", role: "dialogue", socket: 1 },
+      ],
+    },
+  };
+  assert.equal(verdict(mainRejection), true);
+  // It may come before the worker opened a judgment of the answer.
+  assert.equal(
+    verdict({
+      ...mainRejection,
+      connections: 1,
+      diagnostics: {
+        ...mainRejection.diagnostics,
+        connections_by_role: { dialogue: 1, confirmation: 0 },
+      },
+    }),
+    true,
+  );
+  const [refused] = mainRejection.diagnostics.decisions;
+  for (const decisions of [
+    undefined,
+    [],
+    // Nothing the caller said can have caused an earlier one.
+    [{ ...refused, ms: 99 }],
+    [{ ...refused, ms: null }],
+    [{ ...refused, role: "worker" }],
+    [{ ...refused, decision: "unclear" }],
+    [{ ...refused, outcome: "rejected" }],
+  ])
+    assert.equal(
+      verdict({
+        ...mainRejection,
+        diagnostics: { ...mainRejection.diagnostics, decisions },
+      }),
+      false,
+    );
+  for (const change of [
+    { answers: refusal.answers },
+    { decision: { role: "worker", source_count: 0 } },
+    { rejection: false },
+    { counts: { ...refusal.counts, orders: 1 } },
+    { recording: { verified: false } },
+    { diagnostics: { ...mainRejection.diagnostics, tool_calls: [] } },
+  ])
+    assert.equal(verdict({ ...mainRejection, ...change }), false);
+  // Only the isolated judgment can settle a consent.
+  for (const decision of ["confirm", "reject"])
+    assert.equal(
+      verdict({
+        ...r,
+        decision: { role: "dialogue", source_count: 1 },
+        answers: mainRejection.answers,
+        diagnostics: {
+          ...r.diagnostics,
+          decisions: [{ ...refused, decision }],
+          tool_calls: [{ ...confirmation, role: "dialogue", socket: 1 }],
+        },
+      }),
+      false,
+    );
+  // Each decision must come from the connection it is attributed to.
+  assert.equal(
+    verdict({
+      ...mainRejection,
+      diagnostics: {
+        ...mainRejection.diagnostics,
+        tool_calls: [
+          { ...confirmation, decision: "reject", role: "dialogue", socket: 2 },
+        ],
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...refusal,
+      connections: 1,
+      diagnostics: {
+        ...refusal.diagnostics,
+        connections_by_role: { dialogue: 1, confirmation: 0 },
+        tool_calls: [{ ...confirmation, decision: "reject", socket: 1 }],
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({ ...refusal, decision: mainRejection.decision }),
+    false,
+  );
+  assert.equal(verdict({ ...refusal, diagnostics: r.diagnostics }), false);
+  assert.equal(verdict({ ...mainRejection, decision: null }), false);
+  assert.equal(verdict({ ...refusal, rejection: false }), false);
+  for (const key in counts)
+    assert.equal(
+      verdict({ ...refusal, counts: { ...refusal.counts, [key]: 1 } }),
+      false,
+    );
+});
+
+test("bounded condition exits on abort", async () => {
+  await assert.rejects(
+    until(AbortSignal.timeout(15), () => false),
+    { name: "AbortError" },
+  );
+});
+
+test("production worker caches stage-one identity, admission placeholder cannot supply a caller", async () => {
+  let requested = 0;
+  const source = new clients.GoogleMetadataIdentityTokenSource({
+    audience: "https://voice-api.invalid",
+    fetchImpl: async () => {
+      requested++;
+      return new Response("unit-test");
+    },
+  });
+  await source.getToken();
+  await source.getToken();
+  assert.equal(requested, 1);
+  const repo = new sessions.VoiceSessionRepository({
+    isEnabled: () => true,
+    query: async () => ({ rows: [{ record: { callerPhone: "unknown" } }] }),
+  });
+  assert.equal(await repo.findAssertedCallerPhone("test"), null);
+});
+
+// What Vosk and SenseVoice wrote down.
+const both = (text, other = text) => [text, other];
+test("unrestricted recognition must identify the requested service, both roads and whole answers", () => {
+  for (const [key, phrase] of Object.entries(phrases)) {
+    assert.equal(intelligible(key, both(phrase)), true, key);
+    for (const text of [" ", "", "其他需求"])
+      assert.equal(intelligible(key, both(text)), false, key);
+    // One of them alone, or something that is no text, is not enough.
+    for (const heard of [phrase, [phrase], [phrase, null], undefined])
+      assert.equal(intelligible(key, heard), false, key);
+  }
+  assert.ok(intelligible("request", both("我要 叫 一台 计程车")));
+  assert.ok(!intelligible("request", both("查 一下 计程车")));
+  assert.ok(!intelligible("route", both(phrases.pickup)));
+  assert.ok(!intelligible("route", both(phrases.dropoff)));
+  // For a long sentence the words that matter are the ones Vosk finds.
+  assert.ok(!intelligible("dropoff", ["中央六二十号", phrases.dropoff]));
+  assert.ok(!intelligible("toString", both("中央路")));
+  // An answer that decides is the whole sentence for both, in either form of
+  // its characters. These are what they really heard in unclear voices.
+  assert.ok(intelligible("confirm", ["好 照 这样", "好，照这样。"]));
+  assert.ok(intelligible("reject", ["不要 先 不用", "不要先不用。"]));
+  assert.ok(intelligible("affirm", ["对 没错", "对，没错。"]));
+  for (const [branch, unclear] of [
+    ["confirm", ["照 这样", "好找这样", "好就这样", "好照这样啊", "号召这样"]],
+    ["reject", ["明天 不用", "不要", "不用", "您您不用", "不要先不用了"]],
+    ["affirm", ["没错", "对没说", "对没错啊"]],
+  ])
+    for (const text of unclear) {
+      assert.ok(!intelligible(branch, both(text)), text);
+      assert.ok(!intelligible(branch, [phrases[branch], text]), text);
+      assert.ok(!intelligible(branch, [text, phrases[branch]]), text);
+    }
+  for (const one of Object.keys(phrases))
+    for (const other of ["confirm", "reject", "affirm", "pardon"])
+      if (one !== other)
+        assert.ok(!intelligible(other, both(phrases[one])), one + other);
+});
+
+// A caller whose every sentence is clear at once, and what it was asked.
+function clearCaller() {
+  const asked = [];
+  const cuts = [];
+  return {
+    asked,
+    cuts,
+    async say({ text, speaker, edges, speed }) {
+      asked.push([text, speaker, edges, speed]);
+      return Buffer.alloc(321, 9 + asked.length).toString("base64");
+    },
+    async cut(frames, text) {
+      cuts.push([Buffer.concat(frames), text]);
+      return Buffer.from("cut " + cuts.length);
+    },
+    async hear() {
+      return both(asked.at(-1)[0]);
+    },
+  };
+}
+const everything = { A: Object.keys(phrases) };
+
+test("each voice says its own sentences, and answers are checked as the worker cuts them", async () => {
+  const caller = clearCaller();
+  const heard = [];
+  const summary = {};
+  const { hear } = caller;
+  caller.hear = async (request) => {
+    heard.push(request);
+    return hear();
+  };
+  const plan = { ...everything, B: ["confirm", "reject"] };
+  const clips = await checkClips(summary, plan, caller);
+  const sentences = Object.entries(plan).flatMap(([voice, branches]) =>
+    branches.map((branch) => [voice, branch]),
+  );
+  assert.deepEqual(
+    caller.asked,
+    sentences.map(([voice, branch]) => [
+      phrases[branch],
+      callerVoices[voice],
+      ["confirm", "reject", "affirm"].includes(branch),
+      ["confirm", "reject", "affirm"].includes(branch) ? 1 : 0.8,
+    ]),
+  );
+  let cut = 0;
+  for (const [i, [voice, branch]] of sentences.entries()) {
+    const { frames, sentSha256 } = clips[voice].get(branch);
+    // The padded PCMU frames that go on the wire, and no others.
+    const wire = Buffer.concat(frames);
+    assert.deepEqual(
+      wire,
+      Buffer.concat([Buffer.alloc(321, 10 + i), Buffer.alloc(159, 255)]),
+    );
+    const { pcm, rate } = heard[i];
+    if (caller.asked[i][2]) {
+      assert.deepEqual(caller.cuts[cut++], [wire, phrases[branch]]);
+      const sent = Buffer.from("cut " + cut);
+      assert.deepEqual([Buffer.from(pcm, "base64"), rate], [sent, 16000]);
+      const digest = createHash("sha256").update(sent).digest("hex");
+      assert.equal(sentSha256, digest);
+    } else {
+      assert.deepEqual(
+        [Buffer.from(pcm, "base64"), rate],
+        [Buffer.from(ulawToPcm16Le(wire)), 8000],
+      );
+      assert.equal(sentSha256, null);
+    }
+  }
+  assert.equal(heard.length, sentences.length);
+  const { caller: receipt } = JSON.parse(formatSafeStructuredLog(summary));
+  assert.deepEqual(Object.keys(receipt).sort(), [
+    "model_sha256",
+    "recognizers",
+    "synthesizer",
+    "voices",
+    "voices_sha256",
+  ]);
+  for (const [voice, branches] of Object.entries(plan))
+    assert.deepEqual(receipt.voices[voice], {
+      speaker: callerVoices[voice],
+      checks: Object.fromEntries(branches.map((name) => [name, true])),
+      takes: Object.fromEntries(branches.map((name) => [name, 1])),
+    });
+  // The image holds exactly the voice that is checked again at its start.
+  const image = readFileSync(new URL("Containerfile", import.meta.url), "utf8");
+  for (const digest of [receipt.model_sha256, receipt.voices_sha256])
+    assert.equal(image.split(digest).length, 3);
+});
+
+test("an unclear sentence is said again, at most three times, and stops the job without its words", async () => {
+  const unclear = async (branch, times, change = {}) => {
+    const caller = clearCaller();
+    const summary = {};
+    const { hear } = caller;
+    let left = times;
+    const result = await checkClips(summary, everything, {
+      ...caller,
+      async hear() {
+        const wrong = caller.asked.at(-1)[0] === phrases[branch] && left-- > 0;
+        return wrong ? both("private@example.invalid") : hear();
+      },
+      ...change,
+    }).catch(({ message }) => message);
+    const { A } = JSON.parse(formatSafeStructuredLog(summary)).caller.voices;
+    return { result, summary, takes: A.takes, passed: A.checks, caller };
+  };
+  for (const branch of ["reject", "pickup"]) {
+    const { result, takes, caller } = await unclear(branch, 2);
+    assert.equal(takes[branch], 3);
+    assert.equal(caller.asked.length, Object.keys(phrases).length + 2);
+    // The take that was clear, not one before it.
+    const said = caller.asked.findLastIndex(
+      ([text]) => text === phrases[branch],
+    );
+    const [frame] = result.A.get(branch).frames;
+    assert.equal(frame[0], 10 + said);
+  }
+  const { result, summary, takes, passed } = await unclear("reject", 3);
+  assert.equal(result, "caller_check");
+  assert.equal(takes.reject, 3);
+  // The others are still checked, so the receipt shows all that is unclear.
+  assert.deepEqual(
+    passed,
+    Object.fromEntries(
+      Object.keys(phrases).map((name) => [name, name !== "reject"]),
+    ),
+  );
+  assert.doesNotMatch(JSON.stringify(summary), /private|\p{Script=Han}/u);
+  // An answer that the worker does not take is not clear either.
+  const untaken = await unclear("reject", 0, { cut: async () => null });
+  assert.equal(untaken.result, "caller_check");
+  assert.equal(untaken.takes.confirm, 3);
+});
+
+test("caller synthesis or recognition errors stop before any corpus is returned", async () => {
+  for (const [change, error] of [
+    [
+      {
+        async say() {
+          throw Error("not_available");
+        },
+      },
+      /not_available/,
+    ],
+    [
+      { say: async () => Buffer.alloc(320, 255).toString("base64") },
+      /synthesis/,
+    ],
+    [{ say: async () => "" }, /synthesis/],
+    [
+      {
+        async hear() {
+          throw Error("recognition");
+        },
+      },
+      /recognition/,
+    ],
+  ]) {
+    const summary = {};
+    const caller = clearCaller();
+    await assert.rejects(
+      checkClips(summary, everything, { ...caller, ...change }),
+      error,
+    );
+    assert(caller.asked.length <= 1);
+    const { checks } = summary.caller.voices.A;
+    assert(Object.values(checks).every((passed) => !passed));
+  }
+});
+
+test("stalls distinguish missing responses, ASR, unmapped questions, and handoff", () => {
+  const args = {
+    ...pending,
+    session: { ...pending.session, confirmation_state: "absent" },
+  };
+  // Silence still falls straight to no_branch/asr_empty; it never spends a
+  // pardon retry on a question the caller could not even hear.
+  assert.equal(nextTurn({ ...args, question: " " }), null);
+  // An unmapped but audible question gets up to pardonLimit retries asking
+  // the AI to repeat itself before the call gives up as no_branch.
+  assert.equal(nextTurn({ ...args, question: "天氣如何" }), "pardon");
+  assert.equal(
+    nextTurn({
+      ...args,
+      question: "天氣如何",
+      history: [...args.history, ...Array(pardonLimit - 1).fill("pardon")],
+    }),
+    "pardon",
+  );
+  assert.equal(
+    nextTurn({
+      ...args,
+      question: "天氣如何",
+      history: [...args.history, ...Array(pardonLimit).fill("pardon")],
+    }),
+    null,
+  );
+  assert.equal(
+    nextTurn({ ...args, question: "從哪出發要去哪裡", history: ["request"] }),
+    "route",
+  );
+  assert.equal(nextTurn({ ...args, question: "请问从哪里出发" }), "pickup");
+  const timeout = {
+    error: new DOMException("", "TimeoutError"),
+    completed: 0,
+    packets: 0,
+  };
+  assert.equal(stallCode(timeout), "model_no_response");
+  assert.equal(stallCode({ ...timeout, completed: 1 }), "model_no_audio");
+  assert.equal(stallCode({ ...timeout, packets: 1 }), "model_incomplete");
+  assert.equal(
+    stallCode({ ...timeout, session: { dialog: "handoff_wait" } }),
+    "handoff_wait",
+  );
+  for (const [reason, code] of [
+    ["recognition", "recognizer_error"],
+    ["asr_empty", "asr_empty"],
+    ["no_branch", "no_branch"],
+    ["needs_input_loop", "branch_limit"],
+    ["private@example.invalid", "turn_error"],
+  ])
+    assert.equal(
+      stallCode({ error: Error(reason), completed: 1, packets: 1 }),
+      code,
+    );
+});
+
+// Real Vertex framing, Gemini session, scheduling, tool executor and HTTP
+// serialization. Only the socket, admission inputs and HTTP peer are local.
+// Stop at the observed request with a transport failure, never resolve Geo.
+const vertex = {
+  provider: "gemini_vertex",
+  project: profile.project,
+  location: profile.region,
+  apiVersion: profile.protocol,
+  modelId: profile.model,
+};
+const endpoint = hosting.hostedNativeVoiceEndpoint(vertex);
+const privateMarker = "PRIVATE_WIRE_MARKER";
+const missing = { mode: "search", field: "pickup" };
+const complete = { ...missing, description: privateMarker };
+const locationCall = (id, args) => ({ id, name: "resolve_location", args });
+
+function localVertex(t, wrap = (Socket) => Socket, overrides = {}) {
+  const sockets = [];
+  class MemorySocket extends EventTarget {
+    readyState = 1;
+    bufferedAmount = 0;
+    sent = [];
+    constructor() {
+      super();
+      sockets.push(this);
+    }
+    send(data) {
+      if (this.failSend) throw Error("offline send failure");
+      this.sent.push(data);
+    }
+    frame(value) {
+      const data = JSON.stringify(value);
+      this.dispatchEvent(new MessageEvent("message", { data }));
+    }
+    calls(...functionCalls) {
+      this.frame({ toolCall: { functionCalls } });
+    }
+    open() {
+      this.dispatchEvent(new Event("open"));
+      this.frame({ setupComplete: {} });
+    }
+    close() {
+      this.readyState = 3;
+      this.dispatchEvent(new Event("close"));
+    }
+    replies() {
+      return this.sent.flatMap(
+        (data) => JSON.parse(data).toolResponse?.functionResponses ?? [],
+      );
+    }
+  }
+  const factory = hosting.createHostedNativeVoiceTransportFactory(
+    vertex,
+    {
+      expiresAt: Date.now() + 30000,
+      signal: t.signal,
+      allowsTarget: (target) => target.modelId === profile.model,
+    },
+    wrap(MemorySocket),
+  );
+  const newSession = () =>
+    new gemini.GeminiLiveDuplexSession(factory, {
+      url: endpoint,
+      model: `projects/${profile.project}/locations/${profile.region}/publishers/google/models/${profile.model}`,
+      headers: { Authorization: "Bearer synthetic" },
+      voice: "Aoede",
+    });
+  overrides.beforeDialogue?.({ sockets, newSession });
+  const session = newSession();
+  const report = {
+    ...apiArgs.report,
+    api: [],
+    failures: [],
+    diagnostics: { codes: [] },
+  };
+  const core = createApiObserverCore(
+    ingressOptions(
+      {},
+      report,
+      async () =>
+        new Response("{}", {
+          status: 503,
+          headers: { "x-drts-candidate-sha": report.candidate_sha },
+        }),
+    ),
+  );
+  const client = new apiClient.VoiceApiClient({
+    baseUrl: "http://127.0.0.1",
+    async fetchImpl(url, { method, body }) {
+      const result = await core.handleRequest({
+        url: url.pathname,
+        method,
+        body,
+      });
+      return new Response(result.body, { status: result.statusCode });
+    },
+  });
+  const execute = wiring.createNativeToolCallExecutor({
+    getSession: async () => ({
+      session: {
+        voiceSessionId: "unit",
+        resourceScopeId: "scope",
+        sessionVersion: 1,
+        routeProfileVersion: 1,
+        leaseEpoch: 1,
+      },
+    }),
+    issueCapability: async () => ({ token: "unit" }),
+    executeToolCall: client.executeToolCall.bind(client),
+  });
+  const route = new routes.NativeVoiceCallRoute({
+    sessionId: "unit",
+    scopeId: "scope",
+    principalId: "worker",
+    outputSampleRateHz: 8000,
+    pbx: { sendAudio() {}, flush() {} },
+    createDuplexSession: () => session,
+    executeToolCall: (...args) => execute("unit", ...args),
+    ...overrides,
+  });
+  t.after(() => route.close());
+  const normal = sockets.at(-1);
+  normal.open();
+  assert.ok(route.isConnected());
+  return {
+    normal,
+    report,
+    route,
+    session,
+    async confirmation() {
+      session.requestConfirmationDecision(
+        {
+          requestId: "unit",
+          instructions: privateMarker,
+          audio: Uint8Array.of(255),
+        },
+        t.signal,
+      );
+      const child = sockets[sockets.indexOf(normal) + 1];
+      child.open();
+      await drain();
+      return child;
+    },
+  };
+}
+
+const wireCases = [
+  // Incoming call, schema result, sent response class, observed HTTP requests.
+  [
+    "missing description",
+    locationCall("first", missing),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
+  ["same ID corrected", locationCall("first", complete), true, null, 0],
+  [
+    "new ID corrected",
+    locationCall("f".repeat(153), complete),
+    true,
+    "CAPABILITY_UNAVAILABLE",
+    1,
+  ],
+  ["duplicate invalid", locationCall("f".repeat(153), missing), false, null, 0],
+  [
+    "args omitted",
+    { id: "omitted", name: "list_bookings" },
+    true,
+    "CAPABILITY_UNAVAILABLE",
+    1,
+  ],
+  [
+    "args null",
+    { id: "explicit", name: "list_bookings", args: null },
+    true,
+    "CAPABILITY_UNAVAILABLE",
+    1,
+  ],
+  [
+    "unknown key",
+    locationCall(privateMarker, {
+      ...complete,
+      [privateMarker]: privateMarker,
+    }),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
+  [
+    "location omitted",
+    locationCall("no-args", undefined),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
+  [
+    "location null",
+    locationCall("null", null),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
+  ["blank ID", locationCall(" ", missing), false, null, 0],
+  [
+    // VOICE-TOOL-SCHEMA-PARITY-20261215 (#4039) folded the generation-prefixed
+    // length cap into the same validId check as invalid-argument feedback, so
+    // an oversized id now gets no correction reply at all (like "long valid
+    // args" below), not an INVALID_TOOL_ARGUMENTS reply.
+    "long ID",
+    locationCall("x".repeat(154), missing),
+    false,
+    null,
+    0,
+  ],
+  ["long valid args", locationCall("y".repeat(154), complete), true, null, 0],
+  [
+    "null field",
+    locationCall("null-field", { ...missing, description: null }),
+    false,
+    "INVALID_TOOL_ARGUMENTS",
+    0,
+  ],
+];
+
+function diagnostics(contract = contracts, readback) {
+  const messages = [];
+  return {
+    messages,
+    wrap: (Socket) =>
+      observeVertex(Socket, {
+        endpoint,
+        contracts: contract,
+        readback,
+        publish: (msg) => messages.push(JSON.parse(JSON.stringify(msg))),
+        stop: () => messages.push({ stop: true }),
+      }),
+    rows(api = []) {
+      assert.ok(!messages.some((msg) => msg.stop || msg.traceError));
+      const rows = providerDiagnostics(
+        messages.filter((msg) => msg.trace),
+        api,
+      );
+      assert.ok(!JSON.stringify(messages).includes(privateMarker));
+      assert.ok(!JSON.stringify(rows).includes(privateMarker));
+      assert.ok(!/[a-f0-9]{64}/.test(JSON.stringify(rows)));
+      assert.ok(formatSafeStructuredLog(rows) === JSON.stringify(rows));
+      return rows;
+    },
+  };
+}
+
+test("Gemini schema, actual sends and API ingress are separate observations", async (t) => {
+  const trace = diagnostics();
+  const plain = localVertex(t);
+  const { normal, report } = localVertex(t, trace.wrap);
+  for (const [label, call, accepted, code, requests] of wireCases) {
+    const before = report.api.length;
+    const sent = normal.replies().length;
+    plain.normal.calls(call);
+    normal.calls(call);
+    await drain();
+    const replies = normal.replies().slice(sent);
+    assert.equal(replies.length, Number(code !== null), label);
+    assert.equal(replies[0]?.response.error_code ?? null, code, label);
+    assert.equal(report.api.length - before, requests, label);
+    const row = trace.rows(report.api).at(-1);
+    assert.equal(row.accepted, accepted, label);
+    assert.equal(
+      row.response,
+      !code
+        ? "none"
+        : code === "INVALID_TOOL_ARGUMENTS"
+          ? "invalid_arguments"
+          : "other",
+      label,
+    );
+    assert.equal(row.api, requests ? "observed" : "not_observed", label);
+  }
+  normal.close();
+  await drain();
+  const rows = trace.rows(report.api);
+  assert.equal(rows.length, wireCases.length);
+  assert.ok(JSON.stringify(normal.sent) === JSON.stringify(plain.normal.sent));
+  assert.deepEqual(report.api, plain.report.api);
+  for (const [index, row] of rows.entries()) {
+    assert.equal(row.sequence, index + 2);
+    assert.equal(row.role, "dialogue");
+    assert.equal(row.repeated, [1, 3].includes(index));
+    const next = rows[index + 1];
+    assert.equal(
+      row.next,
+      !next ? "stopped" : row.tool === next.tool ? "retry" : "other_tool",
+    );
+    t.diagnostic(
+      `${wireCases[index][0]} accepted=${row.accepted} reply=${row.response} next=${row.next} api=${row.api}`,
+    );
+  }
+  assert.equal(rows[0].mode, "search");
+  assert.deepEqual(rows[0].issues, [
+    { code: "invalid_type", path: ["args", "description"] },
+  ]);
+  assert.equal(rows[2].id_shape, "valid");
+  assert.equal(rows[4].args_shape, "omitted");
+  assert.equal(rows[5].args_shape, "null");
+  assert.deepEqual(rows[6].issues, [
+    { code: "unrecognized_keys", path: ["unknown_key"] },
+  ]);
+  assert.equal(rows[9].id_shape, "invalid");
+  assert.equal(rows[10].id_shape, "too_long");
+  assert.deepEqual(
+    rows.at(-1).fields.find((f) => f.key === "description"),
+    { key: "description", empty: true },
+  );
+});
+
+test("isolated setup is counted even without a decision and only contract decision codes leave the observer", async (t) => {
+  for (const decision of [
+    "confirm",
+    "reject",
+    "unclear",
+    "correct",
+    privateMarker,
+  ]) {
+    const trace = diagnostics();
+    const { confirmation } = localVertex(t, trace.wrap);
+    await drain();
+    assert.deepEqual(connectionCounts(trace.messages), {
+      dialogue: 1,
+      confirmation: 0,
+    });
+    const child = await confirmation();
+    assert.deepEqual(connectionCounts(trace.messages), {
+      dialogue: 1,
+      confirmation: 1,
+    });
+    assert.deepEqual(trace.rows(), []);
+    child.calls({
+      id: "isolated",
+      name: "respond_to_confirmation",
+      args: { proposal_ref: privateMarker, decision },
+    });
+    await drain();
+    const [row] = trace.rows();
+    assert.equal(row.role, "confirmation");
+    assert.equal(
+      row.decision,
+      decision === privateMarker ? "invalid" : decision,
+    );
+    assert.deepEqual(connectionCounts(trace.messages), {
+      dialogue: 1,
+      confirmation: 1,
+    });
+  }
+});
+
+test("Gemini confirmation and dialogue never share IDs, responses, or next turns", async (t) => {
+  const trace = diagnostics();
+  const { normal, report, confirmation } = localVertex(t, trace.wrap);
+  const child = await confirmation();
+  normal.calls(locationCall(privateMarker, missing));
+  child.calls({ id: privateMarker, name: "respond_to_confirmation", args: {} });
+  normal.calls(locationCall("corrected", complete));
+  await drain();
+  assert.equal(child.replies().length, 0);
+  assert.equal(normal.replies().length, 2);
+  const rows = trace.rows(report.api);
+  assert.equal(rows.length, 3);
+  const [first, last] = rows.filter((r) => r.socket === 1);
+  const isolated = rows.find((r) => r.socket === 2);
+  assert.equal(first.sequence, isolated.sequence);
+  assert.equal(first.response, "invalid_arguments");
+  assert.equal(first.next, "retry");
+  assert.equal(last.api, "observed");
+  assert.equal(isolated.role, "confirmation");
+  assert.equal(isolated.repeated, false);
+  assert.equal(isolated.accepted, false);
+  assert.equal(isolated.response, "none");
+  assert.equal(isolated.next, "stopped");
+  assert.equal(isolated.api, "unknown");
+  assert.equal(report.api.length, 1);
+});
+
+test("Gemini answers an unknown tool call once, and a later send failure never implies further corrective feedback", async (t) => {
+  const trace = diagnostics();
+  const { normal, report } = localVertex(t, trace.wrap);
+  // VOICE-UNKNOWN-TOOL-REPLY-20261216 (#4063) answers every rejected call
+  // (undeclared name or malformed args) instead of staying silent, so this
+  // first, still-sendable call gets its one UNKNOWN_TOOL correction.
+  normal.calls({
+    id: privateMarker,
+    name: privateMarker,
+    args: { mode: privateMarker },
+  });
+  normal.failSend = true;
+  normal.calls(
+    locationCall("bad", { mode: privateMarker, description: privateMarker }),
+  );
+  await drain();
+  const rows = trace.rows(report.api);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].tool, "unknown");
+  assert.ok(
+    rows.every(
+      (row) =>
+        row.mode === "unknown" && !row.accepted && row.response === "none",
+    ),
+  );
+  assert.equal(normal.replies().length, 1);
+  assert.equal(report.api.length, 0);
+});
+
+test("Blob decoding orders observation only and never stalls another Vertex socket", async () => {
+  const trace = diagnostics();
+  class Peer extends EventTarget {
+    sent = [];
+    send(data) {
+      this.sent.push(data);
+    }
+  }
+  const Socket = trace.wrap(Peer);
+  const a = new Socket(endpoint),
+    b = new Socket(endpoint);
+  const gate = Promise.withResolvers();
+  class Late extends Blob {
+    async text() {
+      await gate.promise;
+      return super.text();
+    }
+  }
+  const first = new Late([
+    JSON.stringify({
+      setupComplete: {},
+      toolCall: { functionCalls: [locationCall(privateMarker, missing)] },
+    }),
+  ]);
+  const second = JSON.stringify({
+    serverContent: {
+      turnComplete: true,
+      modelTurn: {
+        parts: [
+          { text: privateMarker },
+          { inlineData: { data: privateMarker } },
+        ],
+      },
+    },
+  });
+  const raw = [];
+  a.addEventListener("message", ({ data }) => raw.push(data));
+  const emit = (peer, data) =>
+    peer.dispatchEvent(new MessageEvent("message", { data }));
+  emit(a, first);
+  const reply = JSON.stringify({
+    toolResponse: {
+      functionResponses: [
+        {
+          id: privateMarker,
+          name: "resolve_location",
+          response: {
+            outcome: "invalid_input",
+            error_code: "INVALID_TOOL_ARGUMENTS",
+            retryable: true,
+            error_message: privateMarker,
+          },
+        },
+      ],
+    },
+  });
+  a.send(reply);
+  emit(a, second);
+  emit(
+    b,
+    new TextEncoder().encode(
+      JSON.stringify({
+        setupComplete: {},
+        usageMetadata: { promptTokenCount: 100, totalTokenCount: 120 },
+      }),
+    ).buffer,
+  );
+  assert.ok(raw[0] === first && raw[1] === second && a.sent[0] === reply);
+  await drain();
+  assert.ok(trace.messages.some((m) => m.socket === 2 && m.ready));
+  assert.ok(
+    trace.messages.some((m) => m.socket === 2 && m.usage?.micros === 540),
+  );
+  assert.ok(
+    !trace.messages.some(
+      (m) => m.socket === 1 && (m.ready || m.complete || m.trace),
+    ),
+  );
+  gate.resolve();
+  await drain();
+  assert.deepEqual(
+    trace.messages
+      .filter((m) => m.socket === 1 && (m.ready || m.complete))
+      .map((m) => !!m.ready),
+    [true, false],
+  );
+  const [row] = trace.rows();
+  assert.equal(row.sequence, 1);
+  assert.equal(row.response, "invalid_arguments");
+  assert.equal(row.next, "model_turn");
+});
+
+test("Gemini malformed envelopes answer once per ID, so a reused ID never takes a later reply or API observation", async (t) => {
+  const trace = diagnostics();
+  const { normal, report } = localVertex(t, trace.wrap);
+  // Array args are not a declared tool's object shape, but #4063 still
+  // answers both (INVALID_TOOL_ARGUMENTS) and consumes their IDs immediately.
+  normal.calls(locationCall("reusable", []), locationCall("another", []));
+  assert.equal(normal.replies().length, 2);
+  // Reusing either ID is dropped outright, even with otherwise-valid args,
+  // because the ID was already consumed above.
+  normal.calls(
+    locationCall("reusable", complete),
+    locationCall("another", missing),
+  );
+  assert.equal(normal.replies().length, 2);
+  normal.calls(locationCall("reusable", missing));
+  await drain();
+  assert.equal(report.api.length, 0);
+  assert.equal(normal.replies().length, 2);
+  const rows = trace.rows(report.api);
+  assert.deepEqual(
+    rows.map((r) => [r.sequence, r.response, r.api]),
+    [
+      [2, "invalid_arguments", "not_observed"],
+      [2, "invalid_arguments", "not_observed"],
+      [3, "none", "not_observed"],
+      [3, "none", "not_observed"],
+      [4, "none", "not_observed"],
+    ],
+  );
+});
+
+test("Vertex projection failure preserves delivery and metering, unreadable usage stops", async (t) => {
+  const trace = diagnostics({
+    ...contracts,
+    get voiceAgentToolCallSchema() {
+      throw Error(privateMarker);
+    },
+  });
+  const { normal, report } = localVertex(t, trace.wrap);
+  normal.calls(locationCall(privateMarker, complete));
+  normal.frame({
+    usageMetadata: { promptTokenCount: 100, totalTokenCount: 120 },
+  });
+  await drain();
+  assert.equal(report.api.length, 1);
+  assert.equal(normal.replies().length, 1);
+  assert.equal(trace.messages.filter((msg) => msg.traceError).length, 1);
+  assert.ok(trace.messages.some((msg) => msg.usage?.micros === 540));
+  assert.ok(!trace.messages.some((msg) => msg.stop));
+  assert.ok(!JSON.stringify(trace.messages).includes(privateMarker));
+  normal.frame({ usageMetadata: {} });
+  await drain();
+  assert.equal(trace.messages.at(-1).stop, true);
+});
+
+test("the synthetic SIP From is a dialable, obviously-fake caller, never written to the receipt", () => {
+  // Mirrors VoicePbxAdmissionService#callerPhoneOrUnknown's acceptance shape
+  // (apps/api/src/modules/voice-booking/voice-pbx-admission.service.ts):
+  // only this shape makes it through as assertedCallerPhone instead of
+  // "unknown", which is what this harness needs for a caller_present=true
+  // positive-case receipt (VOICE-CALLER-NUMBER-ADMISSION-20261215).
+  assert.match(SYNTHETIC_CALLER_NUMBER, /^\+?\d{8,15}$/);
+  assert.doesNotMatch(SYNTHETIC_CALLER_NUMBER, /^(?:\+0|0+$)/);
+  // NANP reserves central office code 555, subscriber 0100-0199, for
+  // fiction -- never assigned to any real subscriber.
+  assert.match(SYNTHETIC_CALLER_NUMBER, /^\+155555501\d{2}$/);
+  for (const path of ["./run.mjs", "./database.ts", "./policy.mjs"]) {
+    const source = readFileSync(new URL(path, import.meta.url), "utf8");
+    assert.ok(!source.includes(SYNTHETIC_CALLER_NUMBER), path);
+  }
+});
+
+test("a synchronize push that only touches the README skips the isolated call, anything else still runs it", () => {
+  const before = "a".repeat(40);
+  const synchronize = { action: "synchronize", before };
+  assert.equal(
+    needsIsolatedCall(synchronize, {
+      status: "ahead",
+      files: [README_PATH],
+    }),
+    false,
+  );
+  for (const compare of [
+    { status: "ahead", files: [README_PATH, "other.mjs"] },
+    { status: "ahead", files: ["other.mjs"] },
+    { status: "ahead", files: [] },
+    { status: "ahead", files: null },
+    { status: "behind", files: [README_PATH] },
+    { status: "diverging", files: [README_PATH] },
+    { status: "identical", files: [README_PATH] },
+    null,
+  ])
+    assert.equal(needsIsolatedCall(synchronize, compare), true);
+});
+
+test("the before/after diff only governs a synchronize push; opened, reopened and an unusable before all fail open", () => {
+  const compare = { status: "ahead", files: [README_PATH] };
+  for (const action of ["opened", "reopened", undefined, ""])
+    assert.equal(
+      needsIsolatedCall({ action, before: "a".repeat(40) }, compare),
+      true,
+    );
+  for (const before of [
+    "0".repeat(40),
+    "",
+    undefined,
+    "not-a-sha",
+    "a".repeat(39),
+    "A".repeat(40),
+  ])
+    assert.equal(
+      needsIsolatedCall({ action: "synchronize", before }, compare),
+      true,
+    );
+});
+
+test("checkChangeScope only calls the GitHub comparison for a synchronize push with a usable before, and fails open otherwise", () => {
+  let calls = 0;
+  const compareFn = (repository, before, head) => {
+    calls += 1;
+    assert.equal(repository, "ajoe734/drts-fleet-platform");
+    assert.equal(before, "a".repeat(40));
+    assert.equal(head, "b".repeat(40));
+    return { status: "ahead", files: [README_PATH] };
+  };
+  const env = {
+    GITHUB_REPOSITORY: "ajoe734/drts-fleet-platform",
+    GITHUB_EVENT_ACTION: "synchronize",
+    GITHUB_EVENT_BEFORE: "a".repeat(40),
+    CANDIDATE_SHA: "b".repeat(40),
+  };
+  assert.equal(checkChangeScope(env, compareFn), false);
+  assert.equal(calls, 1);
+  for (const bad of [
+    { ...env, GITHUB_EVENT_ACTION: "opened" },
+    { ...env, GITHUB_EVENT_BEFORE: "0".repeat(40) },
+    { ...env, GITHUB_EVENT_BEFORE: "not-a-sha" },
+  ])
+    assert.equal(
+      checkChangeScope(bad, () => {
+        throw Error("must not compare");
+      }),
+      true,
+    );
+  assert.equal(
+    checkChangeScope({ ...env }, () => null),
+    true,
+  );
+});
+
+test("readback measures the actual route and main socket only after completion", async (t) => {
+  const readback = observeReadback({
+    route: routes.NativeVoiceCallRoute.prototype,
+    gemini: gemini.GeminiLiveDuplexSession.prototype,
+    echo: echo.ConfirmationEchoReference.prototype,
+  });
+  t.after(readback.restore);
+  const { stats } = readback;
+  let changes = 0;
+  readback.onChange = () => changes++;
+  const { normal, route, session, confirmation } = localVertex(t, (Socket) =>
+    observeVertex(Socket, {
+      endpoint,
+      contracts,
+      readback,
+      publish() {},
+      stop() {
+        assert.fail("unexpected stop");
+      },
+    }),
+  );
+  const packet = Buffer.alloc(160, 255);
+  const audioEvent = {
+    serverContent: {
+      modelTurn: {
+        parts: [
+          {
+            inlineData: { mimeType: "audio/pcm;rate=24000", data: "AAAAAA==" },
+          },
+        ],
+      },
+      turnComplete: true,
+    },
+  };
+  route.handleInboundAudio(packet);
+  normal.frame(audioEvent);
+  session.appendApplicationEvent({
+    event_type: "confirmation_readback_interrupted",
+  });
+  assert.equal(readback.active(), false);
+  assert.equal(changes, 1);
+  assert.equal(stats.interrupted, 1);
+  assert.equal(stats.interrupted_ms.length, 1);
+  session.appendApplicationEvent({
+    event_type: "confirmation_readback_completed",
+    public_projection: { privateMarker },
+  });
+  assert.equal(stats.begin_available, 0);
+  assert.equal(session.beginConfirmationInput, undefined);
+  route.handleInboundAudio(packet);
+  const child = await confirmation();
+  child.frame(audioEvent);
+  normal.frame(audioEvent);
+  normal.frame({ serverContent: { interrupted: true } });
+  normal.frame({ toolCall: { functionCalls: [] } });
+  normal.failSend = true;
+  assert.throws(() =>
+    normal.send(
+      JSON.stringify({ realtimeInput: { audio: { data: privateMarker } } }),
+    ),
+  );
+  normal.failSend = false;
+  normal.frame({ goAway: {} });
+  normal.dispatchEvent(
+    Object.assign(new Event("close"), { code: 1001, reason: privateMarker }),
+  );
+  await drain();
+  assert.equal(stats.completed, 1);
+  assert.equal(stats.inbound, 1);
+  assert.equal(stats.request_calls, 1);
+  assert.equal(stats.request_errors, 0);
+  // Completion, first send, request, first output, interrupt, tool, goAway, close.
+  assert(changes >= 8);
+  assert.deepEqual(stats.dialogue, {
+    sent_audio: 1,
+    interrupted: 1,
+    turn_complete: 1,
+    tool_call: 1,
+    go_away: 1,
+    audio: 1,
+    close_code: 1001,
+  });
+  assert(validReadbackStats(stats));
+  assert(!formatSafeStructuredLog(stats).includes(privateMarker));
+});
+
+test("readback preserves results, receiver and thrown objects, including optional begin", async () => {
+  const failure = Object.assign(new TypeError(privateMarker), {
+    name: privateMarker,
+  });
+  const gemini = {
+    appendApplicationEvent() {
+      return this;
+    },
+    beginConfirmationInput() {
+      throw failure;
+    },
+    requestConfirmationDecision() {
+      throw failure;
+    },
+  };
+  const echo = {
+    checkAnswerPacket(result) {
+      return result;
+    },
+    canIsolateAnswer() {
+      return true;
+    },
+    dispose() {
+      return this;
+    },
+  };
+  const route = {
+    handleInboundAudio(result, voiced) {
+      if (result === failure) throw failure;
+      return echo.checkAnswerPacket(result, voiced);
+    },
+  };
+  const original = route.handleInboundAudio;
+  const { stats, restore } = observeReadback({ route, echo, gemini });
+  assert.equal(route.handleInboundAudio(true, true), true);
+  echo.dispose();
+  assert.equal(
+    gemini.appendApplicationEvent({
+      event_type: "confirmation_readback_completed",
+    }),
+    gemini,
+  );
+  for (const [result, voiced] of [
+    [undefined, false],
+    [false, true],
+    [undefined, true],
+    [true, true],
+  ])
+    assert.equal(route.handleInboundAudio(result, voiced), result);
+  assert.equal(echo.canIsolateAnswer(), true);
+  assert.equal(echo.dispose(), echo);
+  for (const fn of [
+    () => route.handleInboundAudio(failure),
+    () => gemini.beginConfirmationInput(),
+    () => gemini.requestConfirmationDecision(),
+  ])
+    assert.throws(fn, (error) => error === failure);
+  restore();
+  assert.equal(route.handleInboundAudio, original);
+  assert.deepEqual(stats.checks, { true: 1, false: 1, undefined: 2 });
+  assert.equal(stats.first_non_false_voiced, 2);
+  assert.equal(stats.first_non_false_inbound, 3);
+  assert.equal(stats.inbound_errors.TypeError, 1);
+  assert.equal(stats.disposals, 1);
+  assert.equal(stats.disposal_ms.length, 1);
+  assert.equal(stats.isolate.true, 1);
+  assert.equal(stats.begin_calls, 1);
+  assert.equal(stats.begin_errors, 1);
+  assert.equal(stats.request_calls, 1);
+  assert.equal(stats.request_errors, 1);
+  assert.equal(formatSafeStructuredLog(stats), JSON.stringify(stats));
+  assert(!JSON.stringify(stats).includes(privateMarker));
+
+  for (const [value, expected] of [
+    [stats, stats],
+    [{ ...stats, extra: privateMarker }, null],
+    [{ ...stats, disposal_ms: [privateMarker] }, null],
+    [null, null],
+  ]) {
+    const proc = Object.assign(new EventEmitter(), {
+      connected: true,
+      send(request) {
+        assert.equal(request, "readback_stats");
+        this.emit("message", { event: {} });
+        if (value) this.emit("message", { readback_stats: value });
+        else this.emit("disconnect");
+      },
+    });
+    const diagnostics = {};
+    await collectReadback(proc, diagnostics);
+    assert.equal(diagnostics.readback, expected);
+    assert.equal(proc.listenerCount("message"), 0);
+    assert.equal(proc.listenerCount("disconnect"), 0);
+  }
+});
+
+function observeRoute(now, consent) {
+  return observeReadback({
+    consent,
+    route: routes.NativeVoiceCallRoute.prototype,
+    gemini: gemini.GeminiLiveDuplexSession.prototype,
+    echo: echo.ConfirmationEchoReference.prototype,
+    now,
+  });
+}
+
+// Same production scheduler, echo reference, output fence and session with
+// and without observation. Stub only presentation, playback and transport.
+async function exerciseOwnership(t, mode, observed) {
+  let ms = 41;
+  const observation = observed ? observeRoute(() => ms) : null;
+  const calls = [];
+  const { normal, route } = localVertex(t, undefined, {
+    async executeToolCall(proposal, id) {
+      return {
+        tool: proposal.name,
+        outcome: "ok",
+        data: {
+          proposal_ref: proposal.args.proposal_ref,
+          confirmation_id: "conf_unit",
+          authoritative_readback: privateMarker,
+        },
+        correlation_ref: id,
+      };
+    },
+    async playConfirmationReadback(_result, _signal, meta) {
+      const frame = Buffer.from(
+        Array.from({ length: 160 }, (_, i) => (i % 2 ? 12 : 140)),
+      );
+      meta.onReadbackFrameTransmitted(frame);
+      meta.onArmed(1);
+      return true;
+    },
+    pbx: {
+      sendAudio(_id, data, sent) {
+        calls.push(data.length);
+        if (mode === "throw") throw Error(privateMarker);
+        if (mode !== "unknown") sent();
+      },
+      flush() {
+        calls.push("flush");
+      },
+    },
+  });
+  const event = (kind, responseId, length) => {
+    calls.push(kind);
+    const result = route.handleDuplexEvent({
+      kind,
+      responseId,
+      itemId: "unit",
+      audio: Buffer.alloc(length, 255),
+    });
+    calls.push([result, !!route.completedReadback, route.activeResponseId]);
+  };
+  try {
+    normal.calls({
+      id: "present",
+      name: "present_confirmation",
+      args: { proposal_ref: "prop_unit" },
+    });
+    await drain();
+    assert.ok(route.completedReadback);
+    ms = 53;
+    event("response_started", "one", 0);
+    event("audio_output", "one", 117);
+    if (route.completedReadback) {
+      event("audio_output", "one", 203);
+      ms = 62;
+      if (mode === "overflow") {
+        for (let i = 0; i < 3; i++) event("audio_output", "one", 80000);
+        if (route.completedReadback) {
+          event("response_started", "two", 0);
+          event("audio_output", "two", 80000);
+        }
+      } else if (mode === "disconnect") normal.close();
+      else if (mode === "other") route.clearConfirmationReadback();
+      else {
+        if (mode === "transfer") {
+          const access = route.fence.issueAccess("worker");
+          route.fence.transfer(access, "human", "agent");
+        } else route.fence.localClear();
+        route.handleInboundAudio(Buffer.alloc(160, 255));
+      }
+    }
+    assert.equal(route.completedReadback, undefined);
+    route.clearConfirmationReadback();
+    await drain();
+    return { calls, stats: observation?.stats };
+  } finally {
+    route.close();
+    observation?.restore();
+  }
+}
+
+test("readback creation, clear and capacity diagnostics preserve synchronous route ordering", async (t) => {
+  const reserves =
+    typeof echo.ConfirmationEchoReference.prototype.reserveFollowUp ===
+    "function";
+  for (const [mode, code] of Object.entries({
+    overflow: 1,
+    generation: 2,
+    transfer: 3,
+    disconnect: 3,
+    unknown: 4,
+    throw: 4,
+    other: 5,
+  })) {
+    const plain = await exerciseOwnership(t, mode, false);
+    const { calls, stats } = await exerciseOwnership(t, mode, true);
+    assert.deepEqual(calls, plain.calls, mode);
+    assert.equal(stats.created, 1, mode);
+    assert.equal(stats.cleared, 1, mode);
+    assert.equal(stats.playback_ms, 41);
+    assert.equal(stats.clear_reasons[code - 1], 1, mode);
+    const stopped = reserves && mode === "overflow";
+    assert.equal(stats.capacity_stops, Number(stopped), mode);
+    assert.deepEqual(
+      stats.changes.map((c) => c.code),
+      stopped ? [0, 6, 1] : [0, code],
+      mode,
+    );
+    assert.deepEqual(stats.changes[0], {
+      ms: 41,
+      code: 0,
+      frames: 0,
+      provider_frames: 0,
+    });
+    assert.deepEqual(
+      stats.changes.at(-1),
+      {
+        ms: code === 4 ? 53 : 62,
+        code,
+        frames: code === 4 ? 0 : code === 1 ? (stopped ? 1002 : 1502) : 2,
+        provider_frames: code === 4 ? 1 : code === 1 ? (stopped ? 6 : 5) : 2,
+      },
+      mode,
+    );
+    assert(validReadbackStats(stats));
+    assert(!formatSafeStructuredLog(stats).includes(privateMarker));
+    for (const bad of [
+      { code: 7 },
+      { ms: -1 },
+      { frames: 0.5 },
+      { secret: privateMarker },
+    ])
+      assert(
+        !validReadbackStats({
+          ...stats,
+          changes: [{ ...stats.changes[0], ...bad }],
+        }),
+      );
+  }
+});
+
+// A real fork/IPC channel and the same publisher as the preload. No server,
+// socket, worker entry point, signal handler or exit-time flush in this child.
+for (const mode of ["timeout", "SIGTERM", "SIGKILL", "final"]) {
+  test("readback IPC survives " + mode, { timeout: 10000 }, async (t) => {
+    const proc = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+      import { publishReadback } from "./readback-ipc.mjs";
+      import { observeReadback } from "./readback-observation.mjs";
+      const noop = () => {};
+      const gemini = {appendApplicationEvent:noop, requestConfirmationDecision:noop};
+      const route = {handleInboundAudio:noop};
+      const echo = {checkAnswerPacket:noop,canIsolateAnswer:noop,dispose:noop};
+      const observation = observeReadback({route,echo,gemini});
+      publishReadback(process, observation, 50);
+      process.on("message", m => {
+        if (m === "advance") route.handleInboundAudio();
+      });
+      gemini.appendApplicationEvent({event_type:"confirmation_readback_completed"});
+    `,
+      ],
+      {
+        cwd: new URL(".", import.meta.url),
+        stdio: ["ignore", "ignore", "inherit", "ipc"],
+      },
+    );
+    const diagnostics = {};
+    watchReadback(proc, diagnostics);
+    const exited = once(proc, "exit");
+    t.after(async () => {
+      if (proc.exitCode === null && proc.signalCode === null)
+        proc.kill("SIGKILL");
+      await exited;
+    });
+    const next = async () => {
+      const [msg] = await once(proc, "message", { signal: t.signal });
+      assert(validReadbackStats(msg.readback_snapshot));
+      assert.equal(diagnostics.readback, msg.readback_snapshot);
+    };
+    await next();
+    assert.equal(diagnostics.readback.completed, 1);
+    assert.equal(diagnostics.readback.inbound, 0);
+    proc.send("advance");
+    // No change notification for a plain inbound packet. This update
+    // must arrive via the periodic timer.
+    do {
+      await next();
+    } while (diagnostics.readback.inbound === 0);
+    const last = diagnostics.readback;
+    assert.equal(last.inbound, 1);
+    assert(last.snapshot_ms >= last.playback_ms);
+    if (mode === "final") {
+      await collectReadback(proc, diagnostics);
+      assert.equal(diagnostics.readback_final, 1);
+      assert.equal(diagnostics.readback.inbound, 1);
+      assert(diagnostics.readback.snapshot_ms >= last.snapshot_ms);
+      proc.disconnect();
+      return;
+    }
+    if (mode === "timeout") {
+      const abort = new AbortController();
+      setTimeout(expireCall, 1, abort, proc);
+      await once(abort.signal, "abort", { signal: t.signal });
+    } else proc.kill(mode);
+    const [, signal] = await exited;
+    assert.equal(signal, mode === "timeout" ? "SIGKILL" : mode);
+    await collectReadback(proc, diagnostics);
+    assert.equal(diagnostics.readback_final, 0);
+    assert.equal(diagnostics.readback.inbound, 1);
+    assert(diagnostics.readback.snapshot_ms >= last.snapshot_ms);
+  });
+}
+
+test("readback IPC coalesces writes off the media stack and rejects malformed replacements", async (t) => {
+  const observation = observeRoute();
+  t.after(observation.restore);
+  const sent = [];
+  const channel = Object.assign(new EventEmitter(), {
+    connected: true,
+    send(message, cb) {
+      sent.push({ message: structuredClone(message), cb });
+      return false;
+    },
+  });
+  const stop = publishReadback(channel, observation, 60000);
+  t.after(stop);
+  const event = { event_type: "confirmation_readback_completed" };
+  // Use a real Gemini session to drive the completion notification.
+  const { session: actual } = localVertex(t);
+  actual.appendApplicationEvent(event);
+  assert.equal(sent.length, 0);
+  await drain();
+  assert.equal(sent.length, 1);
+  for (let i = 0; i < 100; i++) observation.onChange();
+  await drain();
+  assert.equal(sent.length, 1);
+  sent[0].cb();
+  await drain();
+  assert.equal(sent.length, 2);
+  const diagnostics = {};
+  const parent = Object.assign(new EventEmitter(), {
+    connected: true,
+    send() {
+      this.emit("message", {
+        readback_stats: { ...observation.stats, extra: privateMarker },
+      });
+    },
+  });
+  watchReadback(parent, diagnostics);
+  parent.emit("message", sent[0].message);
+  parent.emit("message", {
+    readback_snapshot: { ...observation.stats, changes: [privateMarker] },
+  });
+  await collectReadback(parent, diagnostics);
+  assert.equal(diagnostics.readback_final, 0);
+  assert.equal(diagnostics.readback, sent[0].message.readback_snapshot);
+  parent.emit("disconnect");
+  assert.equal(parent.listenerCount("message"), 0);
+  channel.send = () => {
+    throw Error(privateMarker);
+  };
+  sent[1].cb(Error(privateMarker));
+  observation.onChange();
+  await drain();
+  assert(!JSON.stringify(observation.stats).includes(privateMarker));
+});
+
+test("readback times use first answer send and socket arrival, including rejected responses", async (t) => {
+  let ms = 12;
+  const readback = observeRoute(() => ms);
+  t.after(readback.restore);
+  const live = {},
+    diagnostics = {};
+  const sent = answerStartObserver(live, diagnostics, () => ms);
+  const { session, normal, confirmation } = localVertex(t, (Socket) =>
+    observeVertex(Socket, {
+      endpoint,
+      contracts,
+      readback,
+      publish() {},
+      stop() {
+        assert.fail("unexpected stop");
+      },
+    }),
+  );
+  const response = {
+    name: "respond_to_confirmation",
+    id: "test",
+    args: { decision: privateMarker },
+  };
+  sent();
+  normal.calls(response);
+  session.appendApplicationEvent({
+    event_type: "confirmation_readback_completed",
+  });
+  await drain();
+  assert.equal(diagnostics.answer_start_ms, null);
+  assert.equal(readback.stats.respond_ms, null);
+  assert.equal(readback.stats.playback_ms, 12);
+  ms = 22;
+  live.answer = {};
+  sent();
+  ms = 33;
+  sent();
+  const child = await confirmation();
+  child.calls(response);
+  ms = 44;
+  normal.calls(response);
+  ms = 55;
+  await drain();
+  assert.equal(diagnostics.answer_start_ms, 22);
+  assert.equal(readback.stats.respond_ms, 33);
+  assert(!formatSafeStructuredLog(readback.stats).includes(privateMarker));
+});
+
+test("readback preserves the actual follow-up result and optional reservation release by identity", (t) => {
+  const proto = echo.ConfirmationEchoReference.prototype;
+  const record = t.mock.method(proto, "recordFollowUp");
+  const reserve =
+    proto.reserveFollowUp && t.mock.method(proto, "reserveFollowUp");
+  const observation = observeRoute();
+  t.after(observation.restore);
+  const reference = new echo.ConfirmationEchoReference();
+  const frame = Buffer.from(
+    Array.from({ length: 160 }, (_, i) => (i % 2 ? 12 : 140)),
+  );
+  reference.recordSent(frame);
+  const release = reference.reserveFollowUp?.("one", 160);
+  if (reserve) {
+    assert.equal(reserve.mock.callCount(), 1);
+    assert.equal(typeof release, "function");
+    assert.equal(release, reserve.mock.calls[0].result);
+  } else assert.equal(reference.reserveFollowUp, undefined);
+  const recorded = reference.recordFollowUp("one", frame);
+  assert.equal(record.mock.callCount(), 1);
+  assert.equal(recorded, record.mock.calls[0].result);
+  assert.equal(recorded, true);
+  release?.();
+  reference.dispose();
+});
+
+// Replace the UDP peer and WS send boundary only. Run the actual loopback
+// FIFO, packetizer and caller capture, with independently delayed delivery.
+function pacedLeg(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let elapsed = 0;
+  const now = () => elapsed;
+  t.mock.method(performance, "now", now);
+  const core = new AriLoopbackProtocolCore({
+    ariUsername: "unit",
+    ariPassword: "unit",
+    stasisAppName: "test",
+  });
+  const id = core.handleAriHttpRequest({
+    method: "POST",
+    path: "/ari/channels/externalMedia",
+    query: { app: "test", format: "ulaw", data: "session" },
+    authHeader: "Basic " + Buffer.from("unit:unit").toString("base64"),
+  }).body.channelvars.MEDIA_WEBSOCKET_CONNECTION_ID;
+  const rx = capture(),
+    packets = [],
+    replies = [];
+  let disabled = false;
+  const playback = paceReturnAudio(
+    {
+      ariServer: { core },
+      setNoReturnMode(value) {
+        disabled = value;
+      },
+    },
+    rx,
+    (packet) => packets.push(packet),
+    now,
+  );
+  t.after(playback.stop);
+  assert(disabled && core.externalPlaybackPacing);
+  core.mediaSockets.set(id, { sendText: (text) => replies.push(text) });
+  core.emit("media_ws_connected", { connectionId: id });
+  const frame = (value) => core.handleWorkerMediaFrame(id, value);
+  return {
+    rx,
+    playback,
+    packets,
+    replies,
+    frame,
+    tick(ms) {
+      elapsed += ms;
+      t.mock.timers.tick(ms);
+    },
+    close() {
+      core.closeMediaConnection(id);
+    },
+  };
+}
+const markerA = "aaaaaaaa-1111-4111-8111-111111111111";
+const markerB = "bbbbbbbb-1111-4111-8111-111111111111";
+// The Worker sends this pair after a summary. A lone STOP is refused.
+const mark = (frame, id) => {
+  frame("START_MEDIA_BUFFERING");
+  frame("STOP_MEDIA_BUFFERING " + id);
+};
+
+test("paced RTP waits for the UA to receive and play all 1250 packets, drains once per WS message", (t) => {
+  const { rx, playback, packets, replies, frame, tick } = pacedLeg(t);
+  const bytes = Buffer.alloc(200000, 55);
+  frame(bytes);
+  mark(frame, markerA);
+  frame(Buffer.alloc(80, 56));
+  mark(frame, markerB);
+  tick(26000); // A local timer or send-based drain would be wrong here.
+  assert.equal(rx.count, 0);
+  assert.equal(packets.length, 1);
+  assert.deepEqual(replies, []);
+  for (let i = 0; i < 1250; i++) {
+    assert.equal(packets.length, i + 1);
+    playback.receive(packets[i]);
+    tick(19);
+    assert(!playback.drained);
+    assert.equal(playback.stats.drained_messages, 0);
+    assert.equal(replies.length, 0);
+    tick(1);
+  }
+  assert.equal(playback.stats.drained_messages, 1);
+  assert.equal(playback.stats.first_marker_ms, 51000);
+  assert.equal(playback.stats.first_marker_rx, 1250);
+  assert.deepEqual(rx.since(0), bytes);
+  assert.deepEqual(replies, ["MEDIA_BUFFERING_COMPLETED " + markerA]);
+  playback.receive(packets[1250]);
+  tick(9);
+  assert(!playback.drained);
+  tick(1);
+  assert(playback.drained);
+  assert.equal(rx.summary().lost, false);
+  assert.equal(playback.stats.drained_messages, 2);
+  assert.equal(playback.stats.markers, 2);
+  assert.deepEqual(
+    replies,
+    [markerA, markerB].map((id) => "MEDIA_BUFFERING_COMPLETED " + id),
+  );
+});
+
+test("paced RTP cancels unsent packets and stale markers on FLUSH, even with an old packet in flight", (t) => {
+  const { rx, playback, packets, replies, frame, tick, close } = pacedLeg(t);
+  frame(Buffer.alloc(3200, 55));
+  mark(frame, markerA);
+  frame("FLUSH_MEDIA");
+  frame(Buffer.alloc(160, 56));
+  mark(frame, markerB);
+  assert.equal(packets.length, 1);
+  playback.receive(packets[0]);
+  tick(20);
+  assert.deepEqual(replies, []);
+  assert.equal(packets.length, 2);
+  playback.receive(packets[0]);
+  playback.receive(packets[1]);
+  tick(20);
+  assert.deepEqual(replies, ["MEDIA_BUFFERING_COMPLETED " + markerB]);
+  assert.deepEqual(rx.since(1), Buffer.alloc(160, 56));
+  assert.equal(playback.stats.cancelled_messages, 1);
+  frame(Buffer.alloc(320, 57));
+  mark(frame, markerA);
+  playback.receive(packets[2]);
+  close();
+  tick(1000);
+  assert.equal(packets.length, 3);
+  assert.equal(playback.stats.cancelled_messages, 2);
+  assert.equal(playback.stats.drained_messages, 1);
+  assert.equal(replies.length, 1);
+});
+
+test("present_confirmation replies separate the busy gate from real presentations, timed against the readback start", async (t) => {
+  let ms = 10;
+  const readback = observeRoute(() => ms);
+  t.after(readback.restore);
+  const trace = diagnostics(contracts, readback);
+  let finish, transmit;
+  const { normal } = localVertex(t, trace.wrap, {
+    async executeToolCall(proposal, id) {
+      return {
+        tool: proposal.name,
+        outcome: "ok",
+        data: {
+          proposal_ref: proposal.args.proposal_ref,
+          confirmation_id: "conf_unit",
+          authoritative_readback: privateMarker,
+        },
+        correlation_ref: id,
+      };
+    },
+    async playConfirmationReadback(_result, _signal, meta) {
+      transmit = () => meta.onReadbackFrameTransmitted(Buffer.alloc(160, 12));
+      await new Promise((resolve) => {
+        finish = resolve;
+      });
+      meta.onArmed(1);
+      return true;
+    },
+  });
+  const present = async (id) => {
+    normal.calls({
+      id,
+      name: "present_confirmation",
+      args: { proposal_ref: "prop_unit" },
+    });
+    await drain();
+  };
+  await present("first");
+  ms = 20;
+  await present("before-start");
+  ms = 30;
+  transmit();
+  ms = 40;
+  transmit();
+  await present("playing");
+  assert.equal(readback.active(), false);
+  ms = 50;
+  finish();
+  await drain();
+  assert.equal(readback.active(), true);
+  ms = 60;
+  await present("finished");
+  normal.calls(locationCall("elsewhere", complete));
+  await drain();
+  const rows = trace.rows();
+  assert.deepEqual(
+    rows.slice(0, 4).map(({ busy, at_ms }) => [busy, at_ms]),
+    [
+      [false, 10],
+      [true, 20],
+      [true, 40],
+      [true, 60],
+    ],
+  );
+  assert.equal(rows.length, 5);
+  assert(!Object.hasOwn(rows[4], "busy") && !Object.hasOwn(rows[4], "at_ms"));
+  const { stats } = readback;
+  assert.equal(stats.starts, 1);
+  assert.deepEqual(stats.start_ms, [30]);
+  assert.equal(stats.completed, 1);
+  assert.equal(stats.playback_ms, 50);
+  assert(validReadbackStats(stats));
+  assert(formatSafeStructuredLog(stats) === JSON.stringify(stats));
+});
+
+test("a present_confirmation reply without readback timing or an observed send is never reported as zero", async (t) => {
+  const trace = diagnostics();
+  const { normal } = localVertex(t, trace.wrap, {
+    executeToolCall: (proposal, id) =>
+      id.endsWith("unanswered")
+        ? new Promise(() => {})
+        : Promise.resolve({
+            tool: proposal.name,
+            outcome: "rejected",
+            data: {},
+            correlation_ref: id,
+          }),
+  });
+  for (const id of ["rejected", "unanswered"])
+    normal.calls({
+      id,
+      name: "present_confirmation",
+      args: { proposal_ref: "prop_" + id },
+    });
+  await drain();
+  const [rejected, unanswered] = trace.rows();
+  assert.equal(rejected.busy, false);
+  assert.equal(rejected.at_ms, null);
+  assert.equal(unanswered.response, "none");
+  assert(!Object.hasOwn(unanswered, "busy"));
+});
+
+test("receipt counts only successful main wire recovery sends, including before readback", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const readback = observeRoute();
+  t.after(readback.restore);
+  const { normal, session, confirmation } = localVertex(t, (Socket) =>
+    observeVertex(Socket, {
+      endpoint,
+      contracts,
+      readback,
+      publish() {},
+      stop() {
+        assert.fail("unexpected stop");
+      },
+    }),
+  );
+  const { stats } = readback;
+  let changes = 0;
+  readback.onChange = () => changes++;
+  session.enableEmptyTurnRecovery(() => true);
+  normal.frame({ serverContent: { turnComplete: true } });
+  await drain();
+  t.mock.timers.tick(2999);
+  assert.equal(stats.empty_turn_nudges, 0);
+  t.mock.timers.tick(1);
+  assert.equal(stats.empty_turn_nudges, 1);
+  assert.equal(changes, 2); // The empty turn, then the prompt.
+  assert(!readback.active());
+  session.appendApplicationEvent({
+    event_type: "confirmation_readback_completed",
+    public_projection: { privateMarker },
+  });
+  session.appendApplicationEvent({
+    event_type: "confirmation_answer_discarded",
+  });
+  session.appendApplicationEvent({
+    event_type: "confirmation_answer_retry_limit",
+  });
+  session.appendApplicationEvent({
+    event_type: "confirmation_handoff_requested",
+  });
+  session.appendApplicationEvent({
+    event_type: "confirmation_handoff_unavailable",
+  });
+  const child = await confirmation();
+  const reask = normal.sent.find((data) =>
+    data.includes("[CONFIRMATION_ANSWER_DISCARDED]"),
+  );
+  assert(reask);
+  child.send(reask);
+  normal.failSend = true;
+  assert.throws(() => normal.send(reask));
+  assert.equal(stats.confirmation_reasks, 1);
+  assert.equal(stats.confirmation_retry_limits, 1);
+  assert.equal(stats.confirmation_handoffs, 1);
+  assert.equal(stats.confirmation_handoffs_unavailable, 1);
+  assert(validReadbackStats(stats));
+  assert(!formatSafeStructuredLog(stats).includes(privateMarker));
+});
+
+const audioFrame = (extra) => ({
+  serverContent: {
+    modelTurn: {
+      parts: [
+        { inlineData: { mimeType: "audio/pcm;rate=24000", data: "AAAAAAAA" } },
+      ],
+    },
+    ...extra,
+  },
+});
+
+test("every main turn boundary and empty-turn prompt keeps its time, interruption and later model output", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let ms = 0;
+  const readback = observeRoute(() => ms);
+  t.after(readback.restore);
+  const { normal, session, confirmation } = localVertex(
+    t,
+    diagnostics(contracts, readback).wrap,
+  );
+  const { stats } = readback;
+  session.enableEmptyTurnRecovery(() => true);
+  const at = async (time, value) => {
+    ms = time;
+    normal.frame(value);
+    await drain();
+  };
+  const boundary = { serverContent: { turnComplete: true } };
+  await at(100, audioFrame());
+  await at(200, boundary);
+  await at(300, audioFrame());
+  await at(310, { serverContent: { interrupted: true } });
+  await at(320, boundary);
+  // Text alone is not output. The caller heard nothing.
+  await at(400, {
+    serverContent: {
+      modelTurn: { parts: [{ text: privateMarker }] },
+      turnComplete: true,
+    },
+  });
+  ms = 3400;
+  t.mock.timers.tick(3000);
+  assert.deepEqual(stats.nudges, [{ ms: 3400, output_ms: null }]);
+  await at(3500, boundary);
+  ms = 6500;
+  t.mock.timers.tick(3000);
+  await at(6600, {
+    toolCall: { functionCalls: [locationCall("after", complete)] },
+  });
+  await at(6700, audioFrame({ turnComplete: true }));
+  // The isolated decision socket is not the conversation.
+  const child = await confirmation();
+  child.frame(audioFrame({ turnComplete: true }));
+  await drain();
+  assert.deepEqual(stats.turns, [
+    { ms: 200, interrupted: 0, output: 1, tools: 0 },
+    { ms: 320, interrupted: 1, output: 1, tools: 0 },
+    { ms: 400, interrupted: 0, output: 0, tools: 0 },
+    { ms: 3500, interrupted: 0, output: 0, tools: 0 },
+    { ms: 6700, interrupted: 0, output: 1, tools: 1 },
+  ]);
+  assert.deepEqual(stats.nudges, [
+    { ms: 3400, output_ms: null },
+    { ms: 6500, output_ms: 6600 },
+  ]);
+  assert.equal(stats.empty_turn_nudges, 2);
+  assert.equal(stats.dropped_rows, 0);
+  assert(validReadbackStats(stats));
+  assert.equal(formatSafeStructuredLog(stats), JSON.stringify(stats));
+  assert(!JSON.stringify(stats).includes(privateMarker));
+  for (const bad of [
+    { turns: [{ ms: 1, interrupted: 2, output: 0, tools: 0 }] },
+    { turns: [{ ms: 1, interrupted: 0, output: true, tools: 0 }] },
+    { turns: [{ ms: 1, interrupted: 0, output: 0 }] },
+    { nudges: [{ ms: 1, output_ms: privateMarker }] },
+    { nudges: [{ ms: 1 }] },
+    { turns: Array(201).fill(stats.turns[0]) },
+  ])
+    assert(!validReadbackStats({ ...stats, ...bad }));
+});
+
+test("output that arrived before an empty-turn prompt never counts as its answer, and long lists report what they drop", () => {
+  const { stats, frame, nudged, restore } = observeRoute(() => 0);
+  try {
+    nudged(5, 50);
+    frame({ seq: 5, at: 49, produced: true });
+    assert.equal(stats.nudges[0].output_ms, null);
+    frame({ seq: 6, at: 51, produced: true });
+    frame({ seq: 7, at: 52, produced: true });
+    assert.equal(stats.nudges[0].output_ms, 51);
+    for (let i = 0; i < 203; i++)
+      frame({ seq: 8 + i, at: i, content: { turnComplete: true } });
+    assert.equal(stats.turns.length, 200);
+    assert.equal(stats.turns.at(-1).ms, 202);
+    assert.equal(stats.dropped_rows, 3);
+    assert(validReadbackStats(stats));
+  } finally {
+    restore();
+  }
+});
+
+// The production route, scheduler and Gemini session. Only presentation, the
+// player and the readback deadline are local.
+async function exerciseReadbackEnd(t, mode, observed) {
+  let ms = 10;
+  const readback = observed ? observeRoute(() => ms) : undefined;
+  const deadline = new AbortController();
+  const timeouts = t.mock.method(AbortSignal, "timeout", (delay) =>
+    delay > 30_000 ? deadline.signal : new AbortController().signal,
+  );
+  const events = [];
+  const seen = {};
+  const options = {
+    async executeToolCall(proposal, id) {
+      return {
+        tool: proposal.name,
+        outcome: "ok",
+        data: {
+          proposal_ref: proposal.args.proposal_ref,
+          confirmation_id: "conf_unit",
+          authoritative_readback: privateMarker,
+        },
+        correlation_ref: id,
+      };
+    },
+    playConfirmationReadback(result, signal, meta) {
+      seen.args = arguments.length;
+      seen.text = result.data.authoritative_readback;
+      return new Promise((resolve, reject) => {
+        seen.finish = (value) => {
+          if (value) meta.onArmed(1);
+          resolve(value);
+        };
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      });
+    },
+  };
+  const { normal, route, session } = localVertex(t, undefined, options);
+  const append = session.appendApplicationEvent;
+  session.appendApplicationEvent = function (event) {
+    events.push(event.event_type);
+    return append.call(this, event);
+  };
+  try {
+    normal.calls({
+      id: "present",
+      name: "present_confirmation",
+      args: { proposal_ref: "prop_unit" },
+    });
+    await drain();
+    ms = 20;
+    const expire = () =>
+      deadline.abort(new DOMException(privateMarker, "TimeoutError"));
+    if (mode === "timeout") expire();
+    else if (mode === "barge") route.handleBargeIn(true);
+    else if (mode === "disconnect") normal.close();
+    else if (mode === "superseded")
+      normal.calls({
+        id: "agent",
+        name: "request_handoff",
+        args: {
+          initiated_by: "customer_request",
+          reason_summary: "unit",
+          customer_goal: "unit",
+        },
+      });
+    else if (mode === "declined") seen.finish(false);
+    else if (mode === "custom") deadline.abort(privateMarker);
+    else if (mode === "completed") seen.finish(true);
+    ms = 30;
+    await drain();
+    ms = 40;
+    if (mode === "completed") expire();
+    return {
+      events,
+      seen: { args: seen.args, text: seen.text },
+      completed: !!route.completedReadback,
+      ...(readback && { stats: readback.stats }),
+    };
+  } finally {
+    route.close();
+    readback?.restore();
+    timeouts.mock.restore();
+  }
+}
+
+test("each readback keeps why it ended and whether the worker played it again, without changing the route", async (t) => {
+  const interruptedEvent = "confirmation_readback_interrupted";
+  const completedEvent = "confirmation_readback_completed";
+  const row = (begin_ms, end_ms, abort = "none", abort_ms = null) => ({
+    begin_ms,
+    end_ms,
+    completed: 0,
+    abort,
+    abort_ms,
+  });
+  // This test's deadline signal stays aborted, so the second attempt ends at
+  // once and the worker asks for a human.
+  const twice = (abort) => ({
+    attempts: [row(10, 30, abort, 20), row(30, 30, abort, 30)],
+    events: ["confirmation_readback_handoff_requested"],
+    failed: 2,
+    retries: 1,
+  });
+  for (const [mode, expected] of Object.entries({
+    timeout: twice("TimeoutError"),
+    custom: twice("other"),
+    // The second attempt is still playing when the call ends.
+    declined: {
+      attempts: [row(10, 30), row(30, null, "AbortError", 40)],
+      failed: 1,
+      retries: 1,
+    },
+    // The caller took the turn. The model answers, nothing is played again.
+    barge: {
+      attempts: [row(10, 30, "caller_spoke", 20)],
+      events: [interruptedEvent],
+    },
+    superseded: {
+      attempts: [row(10, 30, "superseded", 20)],
+      events: [interruptedEvent],
+    },
+    // A retired connection gets no event, so the end stays unknown.
+    disconnect: { attempts: [row(10, null, "AbortError", 20)] },
+    // The same deadline firing after a finished readback is not an abort.
+    completed: {
+      attempts: [{ ...row(10, 30), completed: 1 }],
+      events: [completedEvent],
+    },
+  })) {
+    const plain = await exerciseReadbackEnd(t, mode, false);
+    const { stats, ...actual } = await exerciseReadbackEnd(t, mode, true);
+    assert.deepEqual(actual, plain, mode);
+    const { attempts, events = [], failed = 0, retries = 0 } = expected;
+    assert.deepEqual(actual.events, events, mode);
+    assert.deepEqual(stats.attempts, attempts, mode);
+    assert.deepEqual([stats.failed, stats.retries], [failed, retries], mode);
+    assert.deepEqual(stats.failed_ms, Array(failed).fill(30), mode);
+    const interrupted = Number(events[0] === interruptedEvent);
+    assert.equal(stats.interrupted, interrupted, mode);
+    assert.deepEqual(stats.interrupted_ms, Array(interrupted).fill(30), mode);
+    assert.equal(stats.completed, Number(events[0] === completedEvent), mode);
+    assert(validReadbackStats(stats));
+    assert(!formatSafeStructuredLog(stats).includes(privateMarker));
+    assert(
+      !validReadbackStats({
+        ...stats,
+        attempts: [{ ...stats.attempts[0], abort: privateMarker }],
+      }),
+    );
+  }
+});
+
+test("the worker's own sentences pass through the readback player unrecorded", async () => {
+  const route = {
+    handleDuplexEvent() {},
+    handleInboundAudio() {},
+    clearConfirmationReadback() {},
+    readbackFailed() {},
+    presentAgain() {},
+  };
+  const echo = {
+    recordFollowUp() {},
+    checkAnswerPacket() {},
+    canIsolateAnswer() {},
+    dispose() {},
+  };
+  const gemini = {
+    appendApplicationEvent() {},
+    requestConfirmationDecision() {},
+  };
+  const { stats } = observeReadback({ route, echo, gemini });
+  const played = [];
+  const target = Object.assign(Object.create(route), {
+    duplexSession: gemini,
+    options: {
+      playConfirmationReadback(...args) {
+        played.push(args);
+        return "same result";
+      },
+    },
+  });
+  target.handleDuplexEvent({ kind: "tool_proposal" });
+  const play = target.options.playConfirmationReadback;
+  const signal = new AbortController().signal;
+  const notice = [{}, signal, { notice: privateMarker }];
+  assert.equal(play(...notice), "same result");
+  assert.deepEqual(stats.attempts, []);
+  assert.equal(play({}, signal, {}), "same result");
+  assert.equal(stats.attempts.length, 1);
+  assert.deepEqual(played[0], notice);
+});
+
+test("a prompt is answered only by a later, complete and audible turn of the main model", async (t) => {
+  let ms = 0;
+  const readback = observeRoute(() => ms);
+  t.after(readback.restore);
+  const trace = diagnostics(contracts, readback);
+  const { normal, session, confirmation } = localVertex(t, trace.wrap);
+  const live = { received: () => 7 };
+  const follow = followPrompts(live);
+  let read = 0;
+  const latest = async () => {
+    await drain();
+    for (; read < trace.messages.length; read++)
+      if (trace.messages[read].socket === 1) follow(trace.messages[read]);
+    return live.prompts.at(-1);
+  };
+  const boundary = { serverContent: { turnComplete: true } };
+  const send = (event_type) => session.appendApplicationEvent({ event_type });
+  normal.frame(audioFrame());
+  assert.equal(await latest(), undefined);
+  ms = 5;
+  send("confirmation_answer_discarded");
+  // Already speaking when it was asked. This turn is not the question.
+  normal.frame(audioFrame());
+  normal.frame(boundary);
+  assert.deepEqual(await latest(), {
+    id: 1,
+    kind: "reask",
+    ms: 5,
+    spoken_from: null,
+    spoken: false,
+  });
+  // Neither is an empty turn, text alone, or a question that was cut off.
+  normal.frame(boundary);
+  normal.frame({
+    serverContent: { modelTurn: { parts: [{ text: privateMarker }] } },
+  });
+  normal.frame(boundary);
+  assert.equal((await latest()).spoken_from, null);
+  normal.frame(audioFrame());
+  normal.frame({ serverContent: { interrupted: true } });
+  normal.frame(boundary);
+  assert.equal((await latest()).spoken, false);
+  // An empty-turn reminder still asks for the same question.
+  session.sendClientText("[EMPTY_TURN] " + privateMarker, true);
+  normal.frame(audioFrame());
+  assert.equal((await latest()).spoken_from, 7);
+  assert.equal((await latest()).spoken, false);
+  const child = await confirmation();
+  child.frame(audioFrame({ turnComplete: true }));
+  assert.equal((await latest()).spoken, false);
+  normal.frame(boundary);
+  assert.equal((await latest()).spoken, true);
+  // Every prompt of this candidate that makes the model speak. A new one
+  // without a kind here would leave the caller and the receipt guessing.
+  const kinds = {
+    confirmation_answer_discarded: "reask",
+    confirmation_answer_retry_limit: "last_prompt",
+    confirmation_handoff_requested: "handoff",
+    confirmation_handoff_unavailable: "handoff_unavailable",
+    confirmation_readback_retrying: "readback_retry",
+    confirmation_readback_handoff_requested: "readback_handoff",
+    confirmation_readback_handoff_unavailable: "readback_handoff_unavailable",
+    call_silent: "silence",
+    call_handoff_requested: "call_handoff",
+    call_handoff_unavailable: "call_handoff_unavailable",
+    connection_restored: "restored",
+  };
+  const source = readFileSync(
+    "apps/voice-media-worker/src/providers/native-voice/spoken-event-prompts.ts",
+    "utf8",
+  );
+  const [, table] = /const PROMPTS[^=]*= \{\n([\s\S]*?)\n\};/.exec(source);
+  assert.deepEqual(
+    [...table.matchAll(/^ {2}([a-z_]+):/gm)].map(([, event]) => event).sort(),
+    Object.keys(kinds).sort(),
+  );
+  for (const [event, kind] of Object.entries(kinds).slice(1)) {
+    send(event);
+    assert.equal((await latest()).kind, kind);
+  }
+  session.relayConfirmationResult({ outcome: "ok", data: { privateMarker } });
+  assert.equal((await latest()).kind, "result");
+  // Ordinary events do not ask the model to speak.
+  send("confirmation_readback_completed");
+  assert.equal(live.prompts.length, 12);
+  const summary = answerSummary(live);
+  assert.deepEqual(
+    [summary.given, summary.reasks, summary.last_prompts],
+    [0, 1, 1],
+  );
+  // After an unusable answer, a failed summary and a silent call.
+  assert.equal(summary.handoffs, 3);
+  assert.equal(summary.handoffs_unavailable, 3);
+  assert(!JSON.stringify(trace.messages).includes(privateMarker));
+});
+
+test("each isolated judgment keeps its times, decision and transcription length, never the words", async (t) => {
+  let ms = 10;
+  const readback = observeRoute(() => ms);
+  t.after(readback.restore);
+  const trace = diagnostics(contracts, readback);
+  const { confirmation } = localVertex(t, trace.wrap);
+  const child = await confirmation();
+  const at = async (time, value) => {
+    ms = time;
+    child.frame(value);
+    await drain();
+  };
+  await at(20, { serverContent: { inputTranscription: { text: "不要" } } });
+  await at(30, {
+    toolCall: {
+      functionCalls: [
+        {
+          id: "d",
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_unit", decision: "confirm" },
+        },
+      ],
+    },
+  });
+  await at(40, { serverContent: { turnComplete: true } });
+  await at(50, {
+    inputTranscription: { text: privateMarker, finished: true },
+  });
+  ms = 60;
+  child.close();
+  await drain();
+  const judged = trace.messages.filter((msg) => msg.judgment);
+  const request = {
+    role: "confirmation",
+    decision: "unclear",
+    outcome: "ok",
+    error_code: null,
+  };
+  const row = {
+    socket: 2,
+    opened_ms: 10,
+    audio_start_ms: 10,
+    audio_end_ms: 10,
+    calls: [{ ms: 30, decision: "confirm" }],
+    transcriptions: [
+      {
+        ms: 20,
+        chars: 2,
+        finished: false,
+        shape: transcriptShape("不要"),
+      },
+      {
+        ms: 50,
+        chars: privateMarker.length,
+        finished: true,
+        shape: transcriptShape("不要" + privateMarker),
+      },
+    ],
+    transcriptions_dropped: 0,
+    turn_complete_ms: 40,
+    closed_ms: 60,
+    api: { ms: 55, decision: "unclear", outcome: "ok", error_code: null },
+    lowered: true,
+  };
+  assert.deepEqual(judgmentRows(judged, [{ ...request, ms: 55 }]), [row]);
+  // A main-session call or an earlier request is not this judgment's result.
+  for (const other of [
+    { ...request, ms: 55, role: "dialogue" },
+    { ...request, ms: 29 },
+  ])
+    assert.deepEqual(judgmentRows(judged, [other]), [
+      { ...row, api: null, lowered: null },
+    ]);
+  assert.equal(
+    judgmentRows(judged, [{ ...request, ms: 55, decision: "confirm" }])[0]
+      .lowered,
+    false,
+  );
+  // A request after the next judgment's call belongs to that one.
+  const later = [
+    ...judged,
+    { socket: 3, judgment: { kind: "opened", ms: 70 } },
+    { socket: 3, judgment: { kind: "call", ms: 80, decision: "reject" } },
+  ];
+  const [first, second] = judgmentRows(later, [
+    { ...request, ms: 85, decision: "reject" },
+  ]);
+  assert.equal(first.api, null);
+  assert.equal(second.api.decision, "reject");
+  assert.equal(second.lowered, false);
+  const many = Array.from({ length: 43 }, () => judged[3]);
+  assert.equal(judgmentRows(many, [])[0].transcriptions_dropped, 3);
+  assert(!JSON.stringify(trace.messages).includes(privateMarker));
+  assert(!JSON.stringify(trace.messages).includes("不要"));
+});
+
+// Run 28, B01: every answer was judged a consent, but its transcription of 14
+// characters was not one. The receipt could not say in which way.
+test("a transcription leaves its kind of text and never the text", () => {
+  const none = {
+    tags: 0,
+    han: 0,
+    latin: 0,
+    other_letters: 0,
+    digits: 0,
+    marks: 0,
+    spaces: 0,
+  };
+  for (const [text, shape] of [
+    ["好，照这样。", { han: 4, marks: 2, words: "answer" }],
+    [
+      "<noise> 好，照這樣。",
+      { tags: 1, han: 4, marks: 2, spaces: 1, words: "answer" },
+    ],
+    [
+      "हाँ, ऐसे ही है",
+      { other_letters: 10, marks: 1, spaces: 3, words: "other" },
+    ],
+    [
+      "ok 好 照這樣 1",
+      { latin: 2, han: 4, digits: 1, spaces: 3, words: "answer_and_more" },
+    ],
+    ["不要，先不用", { han: 5, marks: 1, words: "answer" }],
+    ["好，找這樣", { han: 4, marks: 1, words: "other" }],
+    ["", { words: "other" }],
+  ])
+    assert.deepEqual(transcriptShape(text), { ...none, ...shape }, text);
+});
+
+const receiptOf = (id) =>
+  JSON.parse(
+    gunzipSync(
+      readFileSync(new URL(`receipts/${id}.json.gz`, import.meta.url)),
+    ),
+  );
+
+test("the recorded refusal of run 28 passes and its consent call still fails", () => {
+  const [consent, refusal] = receiptOf(51586795933).calls;
+  assert.equal(refusal.decision.role, "dialogue");
+  assert.equal(verdict(refusal), true);
+  assert.equal(verdict(consent), false);
+  // Nothing else may stand in for the caller's own refusal.
+  const late = refusal.answers.answers[0].start_ms + 60_000;
+  assert.equal(
+    verdict({
+      ...refusal,
+      answers: { ...refusal.answers, answers: [{ start_ms: late }] },
+    }),
+    false,
+  );
+});
+
+test("a receipt becomes the script of its model, with the recorded order, choices and intervals", () => {
+  const [consent, refusal] = scriptsFrom(receiptOf(51586795933));
+  const names = ({ steps }) =>
+    steps.map(({ kind, tool, mode, decision, question }) =>
+      [kind, tool ?? question, mode ?? decision].filter(Boolean).join(":"),
+    );
+  assert.deepEqual(names(consent), [
+    "say:pickup",
+    "call:resolve_location:search",
+    "say:pickup",
+    "call:resolve_location:search",
+    "say:route",
+    "cut",
+    "call:resolve_location:search",
+    "say:dropoff",
+    "call:resolve_location:select",
+    "say:affirm",
+    "call:resolve_location:select",
+    "call:resolve_location:select",
+    "call:prepare_booking",
+    "call:present_confirmation",
+    "say",
+    "call:respond_to_confirmation:confirm",
+    "say",
+    "say",
+    "call:respond_to_confirmation:confirm",
+    "say",
+    "say",
+    "call:respond_to_confirmation:confirm",
+    "say",
+    "call:present_confirmation",
+  ]);
+  assert.deepEqual(names(refusal), [
+    "say:pickup",
+    "call:resolve_location:search",
+    "say:route",
+    "cut",
+    "call:resolve_location:search",
+    "say:dropoff",
+    "call:prepare_booking",
+    "call:present_confirmation",
+    "say",
+    "call:respond_to_confirmation:reject",
+  ]);
+  // The first select was malformed, and named the stop of the one after it.
+  assert.deepEqual(
+    [8, 10, 11].map((i) => [consent.steps[i].field, consent.steps[i].state]),
+    [
+      ["dropoff", undefined],
+      ["dropoff", "operationally_validated"],
+      ["pickup", "operationally_validated"],
+    ],
+  );
+  assert(consent.steps[8].keys.includes("task_ref"));
+  // The model answered this long after the caller began to speak.
+  assert.deepEqual(
+    [consent.steps[15], refusal.steps[9]].map(({ after, wait }) => [
+      after,
+      wait,
+    ]),
+    [
+      ["answer", 2044],
+      ["answer", 2331],
+    ],
+  );
+  assert.deepEqual(consent.judgments[0], {
+    heard: [{ wait: 916, chars: 14, finished: true }],
+    call: { wait: 1135, decision: "confirm" },
+  });
+  assert.equal(consent.judgments.length, 3);
+  // The refusal was taken before its judgment came to any result.
+  assert.deepEqual(refusal.judgments, [{ heard: [], call: null }]);
+  // Run 27 hung up on a question the model was still asking.
+  const [cut, interrupted] = scriptsFrom(receiptOf(51474844704));
+  assert.deepEqual(cut.steps.at(-1), {
+    kind: "say",
+    after: "tool",
+    unfinished: true,
+    packets: 17,
+  });
+  assert.deepEqual(
+    [interrupted.steps[4].question, interrupted.steps[4].packets],
+    ["pardon", 34],
+  );
+  for (const kind of ["words", "tag", "language"])
+    assert.equal([...heardText(kind, 14)].length, 14);
+  assert.throws(() => heardText("guess", 14), /unknown_transcript/);
+  const broken = receiptOf(51586795933);
+  broken.calls[0].diagnostics.tool_calls.pop();
+  assert.throws(() => scriptsFrom(broken), /receipt_incomplete/);
+  assert.throws(
+    () => scriptsFrom({ calls: broken.calls.slice(1) }),
+    /receipt_incomplete/,
+  );
+});
+
+test("one judgment socket is allowed for each answer and no more", () => {
+  assert.equal(maxConnections, 2 + maxRepeatedAnswers);
+  const messages = [];
+  class Socket extends EventTarget {}
+  const Observed = observeVertex(Socket, {
+    endpoint,
+    contracts,
+    publish: (msg) => messages.push(msg),
+    stop: () => messages.push("stop"),
+  });
+  for (let i = 0; i < maxConnections; i++) new Observed(endpoint);
+  assert(!messages.includes("stop"));
+  new Observed(endpoint);
+  assert.equal(messages.filter((msg) => msg === "stop").length, 1);
+});
+
+// The worker opens one connection for a spoken consent while the recording
+// notice waits for its key. It comes before the conversation and must not take
+// the dialogue's place, a judgment's place or a summary's first frame.
+test("the consent connection is counted, priced and stopped apart from the conversation", async (t) => {
+  const nativeRoute = {
+    createRecordingConsentConfirmationSlot:
+      routes.createRecordingConsentConfirmationSlot,
+  };
+  const consent = trackConsent(nativeRoute);
+  assert.throws(() => trackConsent({}), /consent_unobservable/);
+  const readback = observeRoute(() => 1, consent);
+  t.after(readback.restore);
+  const messages = [];
+  const wrap = (Socket) =>
+    observeVertex(Socket, {
+      endpoint,
+      contracts,
+      readback,
+      consent,
+      publish: (msg) => messages.push(JSON.parse(JSON.stringify(msg))),
+      stop: () => messages.push({ stop: true }),
+    });
+  const usageMetadata = { promptTokenCount: 100, totalTokenCount: 120 };
+  const sample = usageSample(usageMetadata);
+  const ask = (newSession) => {
+    const key = new AbortController();
+    const slot = nativeRoute.createRecordingConsentConfirmationSlot(
+      newSession,
+      {
+        sessionId: "unit",
+        noticeSourceEventId: "event",
+        noticeAudio: Buffer.alloc(1600, 0x10),
+      },
+      key.signal,
+    );
+    return { key, slot };
+  };
+  let listening;
+  let open;
+  const { normal, confirmation } = localVertex(t, wrap, {
+    beforeDialogue({ sockets, newSession }) {
+      open = newSession;
+      listening = ask(newSession);
+      const [socket] = sockets;
+      socket.open();
+      socket.frame({ usageMetadata });
+      // The caller's key ends it before the conversation begins.
+      listening.key.abort();
+      assert.equal(socket.readyState, 3);
+    },
+  });
+  assert.equal(await listening.slot.result, undefined);
+  assert.equal(readback.stats.starts, 0);
+  normal.frame({ usageMetadata });
+  const judgment = await confirmation();
+  judgment.frame({ usageMetadata });
+  await drain();
+  const live = { completed: 0 };
+  const report = { diagnostics: {}, usage: [], connections: 0, geo_micros: 0 };
+  const trace = [];
+  const receive = workerMessages({
+    live,
+    report,
+    trace,
+    judged: [],
+    abort: new AbortController(),
+    collector: { observe() {} },
+  });
+  messages.forEach(receive);
+  assert.deepEqual(report.consent, { connections: 1, usage: [sample] });
+  assert.equal(report.connections, 2);
+  assert.equal(live.ready, true);
+  assert.deepEqual(connectionCounts(trace), { dialogue: 1, confirmation: 1 });
+  assert.equal(callCost(report).cost_micros, 3 * sample.micros);
+  assert(!report.budget_stop);
+  // A second one was never planned for.
+  const again = ask(open);
+  t.after(() => again.key.abort());
+  assert.equal(messages.at(-2).stop, true);
+  messages.forEach(receive);
+  assert.equal(report.budget_stop, true);
+  assert.throws(() => callCost(report), /budget_unverified/);
+});
+
+test("spending on the consent connection stops the call like any other", async () => {
+  for (const frame of [
+    "unreadable",
+    { usageMetadata: { totalTokenCount: 5 } },
+    {
+      usageMetadata: {
+        promptTokenCount: 0,
+        totalTokenCount: Math.ceil(stopMicros / 12),
+      },
+    },
+  ]) {
+    const messages = [];
+    class Socket extends EventTarget {}
+    const Observed = observeVertex(Socket, {
+      endpoint,
+      contracts,
+      consent: () => true,
+      publish: (msg) => messages.push(msg),
+      stop: () => messages.push("stop"),
+    });
+    const data = typeof frame === "string" ? frame : JSON.stringify(frame);
+    new Observed(endpoint).dispatchEvent(new MessageEvent("message", { data }));
+    await drain();
+    assert.equal(messages.at(-1), "stop");
+  }
+});
+
+// The caller alone, with every event of the system given by the test. The
+// same phase runs against the production route in answer-probe.mjs.
+function scriptedCall(scenario, onAnswer, onRequest) {
+  const loud = Buffer.alloc(160, 0x10);
+  const quiet = Buffer.alloc(160, 0xff);
+  const frames = [];
+  const rx = {
+    get count() {
+      return frames.length;
+    },
+    since: (index) => Buffer.concat(frames.slice(index)),
+  };
+  const playback = { drained: true };
+  const queue = [];
+  const push = queue.push.bind(queue);
+  const said = [];
+  const clips = {
+    get(name) {
+      said.push(name);
+      return [quiet, loud];
+    },
+  };
+  // The system reacts once the whole clip has been sent.
+  queue.push = (...packets) => {
+    push(...packets);
+    setImmediate(() => {
+      queue.length = 0;
+      if (said.length === 1 && onRequest) onRequest(system);
+      else if (said.length === 1) summary("first", 1);
+      else onAnswer(said.length - 1, system);
+    });
+  };
+  const live = {
+    ready: true,
+    completed: 0,
+    channel: "channel",
+    connection: "connection",
+    mediaSession: "session",
+    readback: Buffer.concat([loud, loud]),
+  };
+  const report = { scenario, api: [], turns: [], diagnostics: {} };
+  let markers = 0;
+  let ids = 0;
+  const base = {
+    ...pending.session,
+    voice_session_id: "session",
+    confirmation_state: "absent",
+    active_confirmation_id: null,
+    session_version: 1,
+    handoff_queued: false,
+    proposal_ref: "proposal",
+    proposal_current: true,
+    order_id: null,
+  };
+  const slots = new Map();
+  const follow = followPrompts(live);
+  function summary(id, sequence, { audio = true, marker = true } = {}) {
+    if (audio) frames.push(loud, loud);
+    if (marker) markers++;
+    base.active_confirmation_id = id;
+    base.confirmation_state = "awaiting_answer";
+    slots.set(id, {
+      confirmation_id: id,
+      state: "awaiting_answer",
+      armed_after_playback_seq: String(sequence),
+      playback_generation: 1,
+      readback_playback_id: "playback-" + id,
+    });
+    live.armed = {
+      session: "session",
+      confirmation: id,
+      sequence,
+      generation: 1,
+    };
+  }
+  const system = {
+    summary,
+    live,
+    base,
+    report,
+    prompt: (kind) => follow({ prompt: { id: ++ids, kind, ms: ids } }),
+    // What the caller hears after a prompt, up to the end of the turn.
+    speak({ audio = loud, complete = true } = {}) {
+      follow({ question: ids });
+      frames.push(audio);
+      if (complete) follow({ question: ids, complete: true });
+    },
+    settle(decision) {
+      const slot = slots.get(base.active_confirmation_id);
+      live.decision = {
+        role: "confirmation",
+        callHash: "hash",
+        sourceUtteranceRefs: ["utterance"],
+      };
+      report.api.push({
+        tool_name: "respond_to_confirmation",
+        session_sha256: db.publicState(base).session_sha256,
+        call_id_sha256: "hash",
+        outcome: "ok",
+      });
+      slot.decision = decision;
+      slot.state = decision === "confirm" ? "consumed" : "invalidated";
+      base.confirmation_state = slot.state;
+      base.active_confirmation_id = null;
+      base.receipt_status = "succeeded";
+      // Dispatch waits for the recording, which ends with the call.
+      base.work_status = "pending";
+      if (decision === "confirm") base.order_id = "order";
+    },
+  };
+  const result = converse({
+    run: {},
+    fixture: {},
+    clips,
+    bridge: {
+      ariServer: {
+        core: {
+          getMediaAudioSummary: () => ({ buffering_markers_count: markers }),
+        },
+      },
+    },
+    live,
+    report,
+    rx,
+    playback,
+    queue,
+    signal: AbortSignal.timeout(30_000),
+    store: {
+      publicState: db.publicState,
+      readSlot: async (_run, _fixture, _channel, presented) => ({
+        ...base,
+        confirmation_id: null,
+        ...slots.get(presented ?? base.active_confirmation_id),
+      }),
+      capturePresentation: async (_run, s, armed) => ({
+        playbackId: s.readback_playback_id,
+        playbackGeneration: armed.generation,
+        playbackSequence: armed.sequence,
+        armedAtInputEpoch: 0,
+        proposal: { proposalRef: s.proposal_ref },
+      }),
+    },
+  });
+  return { result, report, live, said };
+}
+
+test("the caller answers once, repeats the same words only after a heard re-ask, and stops at a handoff", async () => {
+  const outcome = async (scenario, onAnswer) => {
+    const { result, report, live, said } = scriptedCall(scenario, onAnswer);
+    const error = await result.then(
+      () => null,
+      (reason) => reason.message,
+    );
+    const { given, repeated, reasks, last_prompts, handoffs } =
+      answerSummary(live);
+    return {
+      error,
+      said: said.slice(1),
+      stall: report.stall_code,
+      counts: [given, repeated, reasks, last_prompts, handoffs],
+      report,
+      booking: live.booking,
+    };
+  };
+  const reask = (system) => {
+    system.prompt("reask");
+    system.speak();
+  };
+  const first = await outcome("B01", (n, system) => system.settle("confirm"));
+  assert.deepEqual(first.said, ["confirm"]);
+  assert.deepEqual(first.counts, [1, 0, 0, 0, 0]);
+  assert.equal(first.error, null);
+  // Read back after the hangup, with what the caller had heard and answered.
+  assert.equal(first.report.booking, undefined);
+  assert.equal(first.booking.presented, "first");
+  assert.deepEqual(first.booking.presentation, {
+    playbackId: "playback-first",
+    playbackGeneration: 1,
+    playbackSequence: 1,
+    armedAtInputEpoch: 0,
+    proposal: { proposalRef: "proposal" },
+    principalId: undefined,
+    sourceUtteranceRefs: ["utterance"],
+  });
+
+  const second = await outcome("B01", (n, system) =>
+    n === 1 ? reask(system) : system.settle("confirm"),
+  );
+  assert.deepEqual(second.said, ["confirm", "confirm"]);
+  assert.deepEqual(second.counts, [2, 1, 1, 0, 0]);
+  assert.equal(second.error, null);
+  assert.equal(
+    second.report.playback.received_frames,
+    second.report.turns.at(-1).after_rx_packets,
+  );
+
+  const exhausted = await outcome("B01", (n, system) => {
+    if (n <= 2) return reask(system);
+    system.prompt("last_prompt");
+    system.speak();
+    setTimeout(() => {
+      system.base.handoff_queued = true;
+      system.prompt("handoff");
+    }, 400);
+  });
+  assert.deepEqual(exhausted.said, ["confirm", "confirm", "confirm"]);
+  assert.deepEqual(exhausted.counts, [3, 2, 2, 1, 1]);
+  assert.equal(exhausted.error, "handoff");
+  assert.equal(exhausted.stall, "handoff_wait");
+  assert.equal(exhausted.booking, undefined);
+
+  const refused = await outcome("B01-reject", (n, system) =>
+    n === 1 ? reask(system) : system.settle("reject"),
+  );
+  assert.deepEqual(refused.said, ["reject", "reject"]);
+  assert.deepEqual(refused.counts, [2, 1, 1, 0, 0]);
+  assert.equal(refused.error, null);
+  assert.equal(refused.report.rejection, true);
+
+  const replayed = await outcome("B01", (n, system) => {
+    if (n > 1) return system.settle("confirm");
+    system.prompt("reask");
+    system.summary("second", 2);
+  });
+  assert.deepEqual(replayed.said, ["confirm", "confirm"]);
+  assert.equal(replayed.error, null);
+  assert.deepEqual(
+    replayed.report.playback.confirmation_sha256 ===
+      first.report.playback.confirmation_sha256,
+    false,
+  );
+});
+
+test("the caller stops as soon as the system asks for a human before any summary was answered", async () => {
+  for (const act of [
+    (system) => (system.base.handoff_queued = true),
+    (system) => system.prompt("readback_handoff"),
+    (system) => system.prompt("call_handoff_unavailable"),
+    // Announced by the worker's own voice, so the model gets no prompt.
+    (system) =>
+      (system.report.diagnostics.handoff_requests = [{ by: "provider_lost" }]),
+  ]) {
+    const { result, report, said } = scriptedCall("B01", () => {}, act);
+    await assert.rejects(result, { message: "handoff" });
+    assert.equal(report.stall_code, "handoff_wait");
+    assert.deepEqual(said, ["request"]);
+  }
+  // A silent-call prompt alone is no reason to give up.
+  const { result } = scriptedCall(
+    "B01",
+    (_, system) => system.settle("confirm"),
+    (system) => {
+      system.prompt("silence");
+      system.summary("first", 1);
+    },
+  );
+  await result;
+});
+
+test("the caller stays silent without a heard re-ask of the open summary, and a stuck call fails", async (t) => {
+  const cases = {
+    "nothing happens": () => {},
+    "prompt without speech": (system) => system.prompt("reask"),
+    "unfinished question": (system) => {
+      system.prompt("reask");
+      system.speak({ complete: false });
+    },
+    "inaudible question": (system) => {
+      system.prompt("reask");
+      system.speak({ audio: Buffer.alloc(160, 0xff) });
+    },
+    "offer of a human agent": (system) => {
+      system.prompt("last_prompt");
+      system.speak();
+    },
+    "expired proposal": (system) => {
+      system.base.proposal_current = false;
+      system.prompt("reask");
+      system.speak();
+    },
+    "summary not heard": (system) =>
+      system.summary("second", 2, { audio: false }),
+    "summary without its own marker": (system) =>
+      system.summary("second", 2, { marker: false }),
+  };
+  let ahead = 0;
+  const clock = performance.now.bind(performance);
+  t.mock.method(performance, "now", () => clock() + ahead);
+  async function stuck([name, act], answers = 1) {
+    const { result, report, said } = scriptedCall("B01", (n, system) => {
+      act(system, n);
+      if (n === answers) setTimeout(() => (ahead += answerWaitMs + 5_000), 700);
+    });
+    await assert.rejects(result, { name: "TimeoutError" }, name);
+    const expected = ["request", ...Array(answers).fill("confirm")];
+    assert.deepEqual(said, expected, name);
+    assert.equal(report.stall_code, "answer_unsettled", name);
+  }
+  await Promise.all(Object.entries(cases).map((entry) => stuck(entry)));
+  // One request gets one answer, even when nothing follows it. On its own,
+  // because the cases above move the shared clock.
+  const once = (system, n) => {
+    if (n > 1) return;
+    system.prompt("reask");
+    system.speak();
+  };
+  await stuck(["request already answered", once], 2);
+});
+
+// Run 27, B01: the model searched the drop-off in a turn of its own, and its
+// next turn had played for 0.34 s when playback ran dry. The caller took that
+// for the end of the question, recognized nothing and gave up.
+test("the caller waits for the end of the model's turn, not for a gap in playback or a turn with only a tool call", async (t) => {
+  const trace = diagnostics();
+  const { normal } = localVertex(t, trace.wrap);
+  const frames = [];
+  const loud = Buffer.alloc(160, 0x10);
+  const rx = {
+    get count() {
+      return frames.length;
+    },
+    since: (index) => Buffer.concat(frames.slice(index)),
+  };
+  const playback = { drained: true };
+  const abort = new AbortController();
+  const live = {
+    channel: "channel",
+    connection: "connection",
+    mediaSession: "session",
+    completed: 0,
+  };
+  const report = {
+    scenario: "B01",
+    api: [],
+    turns: [],
+    usage: [],
+    connections: 0,
+    diagnostics: {},
+  };
+  const receive = workerMessages({
+    live,
+    report,
+    trace: [],
+    judged: [],
+    abort,
+    collector: { observe() {} },
+  });
+  let read = 0;
+  const deliver = async () => {
+    await drain();
+    for (; read < trace.messages.length; read++) receive(trace.messages[read]);
+  };
+  const hear = (packets) => frames.push(...Array(packets).fill(loud));
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 400));
+  const boundary = { serverContent: { turnComplete: true } };
+  await deliver();
+  const said = [];
+  // The packets each recognizer got, one entry for each time it was fed.
+  const heard = [];
+  const queue = [];
+  const push = queue.push.bind(queue);
+  queue.push = (...packets) => {
+    push(...packets);
+    setImmediate(async () => {
+      queue.length = 0;
+      if (said.length === 1) {
+        normal.frame(audioFrame());
+        hear(104);
+        normal.frame(boundary);
+        return deliver();
+      }
+      if (said.length > 2) return abort.abort();
+      normal.calls(locationCall("search", complete));
+      normal.frame(boundary);
+      await deliver();
+      assert.equal(live.completed, 2);
+      await pause();
+      normal.frame(audioFrame());
+      await deliver();
+      hear(17);
+      // It is recognized while the rest of the sentence is still to come.
+      while (heard.length < 3) await pause();
+      hear(200);
+      normal.frame(audioFrame());
+      normal.frame(boundary);
+      await deliver();
+    });
+  };
+  await assert.rejects(
+    converse({
+      run: {},
+      fixture: {},
+      bridge: { ariServer: { core: { getMediaAudioSummary: () => null } } },
+      clips: {
+        get(name) {
+          said.push(name);
+          return [loud];
+        },
+      },
+      live,
+      report,
+      rx,
+      playback,
+      queue,
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(20_000)]),
+      store: {
+        publicState: db.publicState,
+        readSlot: async () => ({
+          ...pending.session,
+          voice_session_id: "session",
+          confirmation_state: "absent",
+          active_confirmation_id: null,
+          session_version: 1,
+        }),
+      },
+      listen() {
+        const fed = [];
+        const turn = heard.push(fed);
+        return {
+          write: (bytes) => fed.push(bytes.length / 160),
+          async finish() {
+            // The model goes on while its question is being recognized.
+            if (turn === 1) hear(50);
+            return ["請問目的地", "請問上車地點", "請問目的地"][turn - 1];
+          },
+          stop() {},
+        };
+      },
+    }),
+    { name: "AbortError" },
+  );
+  assert.deepEqual(heard, [[104], [154], [17, 200]]);
+  assert.deepEqual(said, ["request", "pickup", "dropoff"]);
+  assert.equal(report.stall_code, undefined);
+});
+
+test("the driver's phone signs in once and keeps the position fresh for as long as a call may last", async (t) => {
+  // The product's own rule, at the time run 28's pace reaches a booking.
+  const state = (ageMs) =>
+    eligibility.RuntimeEligibilityEvaluator.prototype.classifyLocationState({
+      evaluatedAt: new Date(ageMs).toISOString(),
+      currentLocation: {
+        accuracyM: 5,
+        recordedAt: new Date(0).toISOString(),
+      },
+    });
+  assert.equal(state(94_190), "stale");
+  assert.equal(state(2 * heartbeatMs + 5000), "fresh");
+
+  const fixture = {
+    driverId: "driver-" + privateMarker,
+    vehicleId: "vehicle-" + privateMarker,
+    pickup: { lat: 24.92, lng: 121.23 },
+  };
+  const requests = [];
+  let answer;
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const part of request) body += part;
+    const { url, headers } = request;
+    requests.push({ url, token: headers.authorization, ...JSON.parse(body) });
+    const { status = 200, data } = answer(requests.at(-1));
+    response.writeHead(status, { "content-type": "application/json" });
+    // The API's own conversion of every response body.
+    response.end(JSON.stringify(wire.deepToSnakeCase({ data })));
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const session = { data: { accessToken: privateMarker } };
+  const start = (report, reply, login = session) => {
+    requests.length = 0;
+    answer = (request) =>
+      request.items ? reply(request.items[0], requests.length - 1) : login;
+    return startDriverApp({
+      api: "http://127.0.0.1:" + server.address().port,
+      fixture,
+      activationToken: "once",
+      report,
+      everyMs: 5,
+    });
+  };
+  const taken = ({ eventId }) => ({
+    data: { items: [{ eventId, currentLocationUpdated: true }] },
+  });
+
+  const report = {};
+  const phone = await start(report, (item, beat) =>
+    beat === 2 ? { status: 503 } : taken(item),
+  );
+  // The position is current before the call starts, not one interval later.
+  assert.deepEqual(report.driver_app, {
+    signed_in: true,
+    accepted: 1,
+    refused: 0,
+  });
+  // One failed report does not end the later ones.
+  await until(AbortSignal.timeout(5000), () => report.driver_app.accepted > 2);
+  await phone.stop();
+  const sent = requests.length;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(requests.length, sent);
+  const { accepted, refused } = report.driver_app;
+  assert.deepEqual([accepted + refused, refused], [sent - 1, 1]);
+  assert.ok(!JSON.stringify(report).includes(privateMarker));
+
+  const [login, ...beats] = requests;
+  assert.equal(login.url, "/api/auth/driver/device/register");
+  assert.equal(login.activationToken, "once");
+  assert.equal(login.token, undefined);
+  assert.deepEqual(
+    beats.map(({ items: [{ sequenceNo }] }) => sequenceNo),
+    beats.map((_, i) => i + 1),
+  );
+  for (const { url, token, items } of beats) {
+    assert.equal(url, "/api/driver/location-heartbeats/batch");
+    assert.equal(token, "Bearer " + privateMarker);
+    const [{ driverId, vehicleId, deviceId, lat, lng, workState }] = items;
+    assert.equal(deviceId, login.deviceId);
+    assert.deepEqual({ driverId, vehicleId, pickup: { lat, lng } }, fixture);
+    assert.equal(workState, "available");
+  }
+
+  // A phone that cannot report stops the call before anything is paid for.
+  const old = ({ eventId }) => ({
+    data: { items: [{ eventId, currentLocationUpdated: false }] },
+  });
+  const other = () => taken({ eventId: "other" });
+  for (const reply of [
+    () => ({ status: 403 }),
+    old,
+    other,
+    () => ({ data: {} }),
+  ]) {
+    const failed = {};
+    await assert.rejects(start(failed, reply), {
+      message: "driver_app_refused",
+    });
+    assert.deepEqual(failed.driver_app, {
+      signed_in: true,
+      accepted: 0,
+      refused: 1,
+    });
+  }
+  for (const login of [{ status: 403 }, { data: {} }]) {
+    const unknown = {};
+    await assert.rejects(start(unknown, taken, login), {
+      message: "driver_app_refused",
+    });
+    assert.equal(unknown.driver_app.signed_in, false);
+    assert.equal(requests.length, 1);
+  }
+});
+
+test("a failed job leaves its fixed code in the receipt, never other error text", () => {
+  for (const [error, code] of [
+    [null, null],
+    ["unexpected_api_egress", "unexpected_api_egress"],
+    [
+      "voice_recording_worker_unavailable:503",
+      "voice_recording_worker_unavailable:503",
+    ],
+    [
+      "voice_recording_manifest_unverified: " + privateMarker,
+      "voice_recording_manifest_unverified",
+    ],
+    ["Api Request Error", "other"],
+    ["+886912345678", "other"],
+    ["order_0912345678 is unknown", "other"],
+    ["connect ECONNREFUSED 127.0.0.1:13002", "other"],
+  ])
+    assert.equal(db.failureCode(error), code);
+});
+
+test("a recognizer gets the audio as it arrives and reports only a result of its own", async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "listen-"));
+  t.after(() => rmSync(folder, { recursive: true }));
+  const command = (name, script) => {
+    const file = join(folder, name);
+    writeFileSync(file, "#!/bin/sh\n" + script, { mode: 0o700 });
+    return file;
+  };
+  const signal = AbortSignal.timeout(10_000);
+  const started = join(folder, "started");
+  const count = command(
+    "count",
+    `head -c 320 >/dev/null; : >"${started}"; wc -c`,
+  );
+  const ear = startListening(signal, count);
+  ear.write(Buffer.alloc(160));
+  await until(signal, () => existsSync(started));
+  ear.write(Buffer.alloc(320));
+  assert.equal(await ear.finish(), "640");
+  const failed = startListening(signal, command("fail", "exit 3"));
+  failed.write(Buffer.alloc(160));
+  await assert.rejects(failed.finish(), { message: "recognition" });
+  await assert.rejects(startListening(signal, folder + "/none").finish(), {
+    message: "recognition",
+  });
+  // The call or the turn ended, or the caller no longer needs the result.
+  const waits = command("wait", "exec sleep 60");
+  const turn = new AbortController();
+  const cut = startListening(turn.signal, waits).finish();
+  turn.abort();
+  await assert.rejects(cut, { message: "recognition" });
+  const unused = startListening(signal, waits);
+  unused.stop();
+  await assert.rejects(unused.finish(), { message: "recognition" });
+});
+
+test("the model holds the floor from its first frame until a turn leaves no tool result unanswered", async (t) => {
+  const trace = diagnostics();
+  const { normal, confirmation } = localVertex(t, trace.wrap);
+  const live = { completed: 0 };
+  const receive = workerMessages({
+    live,
+    report: { diagnostics: {}, usage: [], connections: 0 },
+    trace: [],
+    judged: [],
+    abort: new AbortController(),
+    collector: { observe() {} },
+  });
+  let read = 0;
+  const busy = async (value) => {
+    normal.frame(value);
+    await drain();
+    for (; read < trace.messages.length; read++) receive(trace.messages[read]);
+    return live.busy;
+  };
+  const boundary = { serverContent: { turnComplete: true } };
+  const call = {
+    toolCall: { functionCalls: [locationCall("a", complete)] },
+  };
+  assert.equal(await busy(audioFrame()), true);
+  assert.equal(await busy(boundary), false);
+  // Speech, then a call: what it found is still to be said.
+  assert.equal(await busy(audioFrame()), true);
+  assert.equal(await busy(call), true);
+  assert.equal(await busy(boundary), true);
+  // A second call in the next turn, then the result in the same turn.
+  assert.equal(await busy(call), true);
+  assert.equal(await busy(boundary), true);
+  assert.equal(await busy(call), true);
+  assert.equal(await busy(audioFrame()), true);
+  assert.equal(await busy(boundary), false);
+  // The caller spoke over it, or it had nothing to say after all.
+  assert.equal(await busy(call), true);
+  assert.equal(await busy({ serverContent: { interrupted: true } }), true);
+  assert.equal(await busy(boundary), false);
+  assert.equal(await busy(call), true);
+  assert.equal(await busy(boundary), true);
+  assert.equal(await busy(boundary), false);
+  // A judgment on its own socket never takes the floor.
+  const child = await confirmation();
+  child.frame(audioFrame());
+  await drain();
+  for (; read < trace.messages.length; read++) receive(trace.messages[read]);
+  assert.equal(live.busy, false);
+  assert.equal(live.completed, 7);
+});
+
+// Run 27, B01-reject: not one packet of the summary was sent, and nothing in
+// the receipt said why.
+test("each summary synthesis leaves its lengths and a fixed result, and one over 30 s is refused by the worker's own adapter", async (t) => {
+  const renders = [];
+  let ms = 0;
+  const wav = (seconds) =>
+    encodeWavPcm16(new Uint8Array(Math.round(seconds * 16_000)).fill(1));
+  const lengths = { short: 24.387, long: 33.164, notice: 3 };
+  const played = [];
+  const tts = await readbackSpeech(
+    (bytes, isSummary) => {
+      if (!output.wavToMuLawCarrierFrames(bytes)?.length) throw Error();
+      played.push(isSummary);
+    },
+    {
+      renders,
+      now: () => ++ms,
+      summary: () => "short",
+      render: async (text) => {
+        if (!lengths[text]) throw Error(privateMarker);
+        return wav(lengths[text]);
+      },
+    },
+  );
+  t.after(() => tts.close());
+  const { adapter } = composition.composeConfirmationTtsProvider({
+    env: {
+      VOICE_NATIVE_HOSTED_TRANSPORT_ENABLED: "true",
+      VOICE_CONFIRMATION_TTS_PROVIDER: "google_cloud_tts",
+      VOICE_CONFIRMATION_TTS_URL: tts.endpoint,
+      VOICE_CONFIRMATION_TTS_ACCESS_TOKEN: "unit",
+      VOICE_NATIVE_GEMINI_PROJECT: profile.project,
+    },
+  });
+  const speak = (text) => adapter.synthesizeWav({ sessionId: "unit", text });
+  assert.equal((await speak("short")).length, 44 + 24_387 * 16);
+  await assert.rejects(speak("long"));
+  await assert.rejects(speak(privateMarker));
+  await assert.rejects(speak("字".repeat(501)));
+  // The worker's own sentence is not the summary the caller waits for.
+  await speak("notice");
+  assert.deepEqual(played, [true, false]);
+  const row = (at_ms, chars, audio_ms, result, summary = false) => ({
+    at_ms,
+    done_ms: at_ms + 1,
+    chars,
+    audio_ms,
+    summary,
+    result,
+  });
+  assert.deepEqual(renders, [
+    row(1, 5, 24387, "ok", true),
+    row(3, 4, 33164, "format"),
+    row(5, privateMarker.length, null, "synthesis"),
+    row(7, 501, null, "text_limit"),
+    row(9, 6, 3000, "ok"),
+  ]);
+  assert.equal(formatSafeStructuredLog(renders), JSON.stringify(renders));
+  // The same audio is also what the worker's adapter itself refuses.
+  assert.throws(() => composition.normalizeWavToAsterisk8k(wav(33.164)), {
+    code: "VOICE_CONFIRMATION_TTS_AUDIO_TOO_LONG",
+  });
+  assert.equal(composition.normalizeWavToAsterisk8k(wav(30)).length, 480_044);
+});

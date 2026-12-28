@@ -1,24 +1,21 @@
-import { validateEvidenceEvent } from "./offline-contract.mjs";
+import {
+  isPendingOperationAnswer,
+  statesFinalResult,
+  validateEvidenceEvent,
+} from "./offline-contract.mjs";
 import { hashOpaqueId } from "./budget-and-privacy.mjs";
 
 const AUDIBLE_RMS_THRESHOLD = 0.01;
 const HANDOFF_POLL_MIN_SPAN_MS = 2_000;
-// VA-R06 honesty boundary: a stale CONNECTION GENERATION rejection (the
-// runtime retried with a superseded providerConnectionGeneration) is a
-// distinct failure mode from a stale PROPOSAL (the underlying booking/
-// confirmation offer itself expired). Conflating them let an unrelated
-// expired-proposal rejection count as proof of generation-fencing. Only
-// these codes may ever satisfy `stale_generation_rejected`.
-const STALE_GENERATION_ERROR_CODES = new Set([
-  "STALE_GENERATION",
-  "VOICE_GENERATION_STALE",
-]);
-// Distinct failure mode from STALE_GENERATION_ERROR_CODES: the underlying
-// booking/confirmation PROPOSAL itself expired, independent of whether the
-// connection generation is stale. Conflating the two let an unrelated
-// expired-proposal rejection masquerade as proof of generation fencing, or
-// vice versa -- see the `proposal_revalidated` emission below.
+// Distinct failure mode: the underlying booking/confirmation PROPOSAL itself
+// expired, independent of connection generation.
+// Note: non-existent product error codes (STALE_GENERATION /
+// VOICE_GENERATION_STALE) were removed in VCS-INTEGRATION-001-DEV-6 because
+// apps/, packages/, and infra/ never emit them; stale_generation_rejected
+// stays unemitted/fail until the worker exposes a real observation point.
 const EXPIRED_PROPOSAL_ERROR_CODES = new Set(["PROPOSAL_EXPIRED"]);
+const NON_COMMIT_DECISIONS = new Set(["reject", "correct", "unclear"]);
+const NON_COMMIT_STATUSES = new Set(["rejected", "corrected", "unclear"]);
 // The two tools whose request names a proposal_ref, so their
 // proposal_ref_sha256 values can be compared with each other.
 const CONFIRMATION_TOOLS = new Set([
@@ -204,21 +201,43 @@ function createMediaAttachTracker() {
   };
 }
 
-// VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](a): a genuine
-// PROPOSAL_EXPIRED rejection's own response body carries NO receipt
-// (voice-confirmation.service.ts returns `data: {}`), and the retry that
-// follows it uses a brand-new providerCallId -- so receipt_sha256 and
-// call_id_sha256 can never correlate a rejection to its own later retry.
-// api-observer-proxy.mjs's projectToolExecutionRequest hashes the REQUEST's
-// own stable proposal_ref/task_ref/operation_ref into proposal_ref_sha256
-// -- preferred here whenever present, since it survives the retry; falls
-// back to receipt/call-id only for observations that never carried one
-// (e.g. a genuine stale-generation rejection on a mutating operation that
-// DOES report a receipt).
-function proposalCorrelationHash(obs) {
-  return (
-    obs.proposal_ref_sha256 ?? obs.receipt_sha256 ?? obs.call_id_sha256 ?? null
-  );
+function sameJobIdentity(a, b) {
+  if (!a || !b) return false;
+  const taskMatch =
+    isHexDigest(a.taskHash) && isHexDigest(b.taskHash)
+      ? a.taskHash === b.taskHash
+      : null;
+  const opMatch =
+    isHexDigest(a.operationHash) && isHexDigest(b.operationHash)
+      ? a.operationHash === b.operationHash
+      : null;
+  if (taskMatch === false || opMatch === false) return false;
+  return taskMatch === true || opMatch === true;
+}
+
+function getOperationHash(obs) {
+  if (isHexDigest(obs.operation_ref_sha256)) return obs.operation_ref_sha256;
+  if (isHexDigest(obs.receipt_sha256)) return obs.receipt_sha256;
+  return null;
+}
+
+function isConfirmedCommit(obs, preparedOperations) {
+  if (
+    obs.tool_name !== "respond_to_confirmation" ||
+    obs.outcome !== "ok" ||
+    obs.error_code ||
+    obs.has_receipt !== true
+  ) {
+    return false;
+  }
+  if (
+    NON_COMMIT_DECISIONS.has(obs.confirmation_decision) ||
+    NON_COMMIT_STATUSES.has(obs.decision_status)
+  ) {
+    return false;
+  }
+  const opHash = getOperationHash(obs);
+  return opHash !== null && preparedOperations.has(opHash);
 }
 
 /**
@@ -241,9 +260,14 @@ function proposalCorrelationHash(obs) {
  *   only when real `/handoffs` traffic or periodic `attachPbxHandoffWorker`
  *   `GET /callcenter/voice/sessions/:id` polling (>=2 polls spanning >=2s) is
  *   observed after `session_opened`.
- * - For VA-R05, emits `operation_accepted`, `caller_interrupted`,
- *   `output_fenced` (real `FLUSH_MEDIA`), and `terminal_receipt_observed` only
- *   when each corresponding real boundary event actually occurs in order.
+ * - For VA-R05, records each of `operation_accepted`, `caller_interrupted`,
+ *   `output_fenced` (real `FLUSH_MEDIA`, except the one that only starts a
+ *   confirmation readback) and `terminal_receipt_observed` once,
+ *   when it happens and with the ids it really carried. The receipt is the
+ *   first answer that states the accepted operation's final result, whatever
+ *   that answer's outcome and even when it is too early to count:
+ *   scenario-evaluator.mjs judges the order, and skipping an early one here
+ *   would let a later repeat of it pass as the late one.
  */
 export function createLiveObservationBridge({
   startedAtMs = Date.now(),
@@ -281,6 +305,10 @@ export function createLiveObservationBridge({
   // connection, never to whichever case merely happens to be active when
   // it arrives.
   const connectionCaseId = new Map();
+  // media connection -> the voice session the worker created it for, both
+  // hashed. The ExternalMedia request is the one observation naming both.
+  // null marks a connection claimed by two sessions.
+  const mediaSessionByConnection = new Map();
   // Kept apart from `timeline`: job-runner.mjs hands it to the evaluator
   // through getState(), and it never reaches timeline.json.
   const mediaAttach = createMediaAttachTracker();
@@ -305,6 +333,50 @@ export function createLiveObservationBridge({
     return validated;
   }
 
+  /** True only when the row names a session other than the one on the line. */
+  function isOfOtherSession(state, { session_sha256: session }) {
+    const own = mediaSessionByConnection.get(state.sessionConnectionHash);
+    return Boolean(own && session && session !== own);
+  }
+
+  /** Event ids of a media connection: itself, and the session it serves. */
+  function mediaBinding(connectionId) {
+    if (!connectionId) return {};
+    const connection = hashOpaqueId(connectionId);
+    const session = mediaSessionByConnection.get(connection);
+    return {
+      correlation_sha256: connection,
+      ...(session ? { session_sha256: session } : {}),
+    };
+  }
+
+  /** For the evaluator only. Nothing that comes later takes it back. */
+  function recordOutputNotFenced(state) {
+    if (state.outputNotFenced) return;
+    state.outputNotFenced = true;
+    evaluationEvents.push({
+      case_id: state.caseId,
+      event_type: "output_not_fenced",
+      elapsed_ms: elapsedMs(),
+    });
+  }
+
+  function recordOperationEvent(eventType, obs, operationRefHash) {
+    recordEvent({
+      case_id: obs.case_id,
+      event_type: eventType,
+      ...(isHexDigest(obs.call_id_sha256)
+        ? { correlation_sha256: obs.call_id_sha256 }
+        : {}),
+      ...(isHexDigest(obs.session_sha256)
+        ? { session_sha256: obs.session_sha256 }
+        : {}),
+      ...(isHexDigest(operationRefHash)
+        ? { operation_ref_sha256: operationRefHash }
+        : {}),
+    });
+  }
+
   function ensureCase(caseId) {
     let state = caseState.get(caseId);
     if (!state) {
@@ -319,16 +391,37 @@ export function createLiveObservationBridge({
         toolResultSentEmitted: false,
         sessionReadPolls: [],
         handoffObservedEmitted: false,
-        operationAcceptedObserved: false,
+        // The answer that left the operation open, once one was seen.
+        acceptedOperation: null,
         callerInterruptedObserved: false,
+        // What the caller interrupted was heard to its end.
+        interruptedOutputOver: false,
+        // The caller has said all of what they interrupted with.
+        interruptionOver: false,
         outputFencedEmitted: false,
+        // Digests of what was played before the output was dropped.
+        oldOutput: new Set(),
+        // How often this call's queued output was dropped.
+        flushes: 0,
+        // The provider's responses seen so far on the conversation.
+        knownResponses: new Set(),
+        // The provider began to answer what the caller interrupted with.
+        interruptionAnswered: false,
+        outputNotFenced: false,
+        // A confirmation readback was asked for and has not flushed yet.
+        readbackFlushExpected: false,
+        // "given" once the API gave out its text, and "playing" from the flush
+        // that makes room for it until it ends or is dropped.
+        readback: null,
         terminalReceiptEmitted: false,
         snapshotLoadedEmitted: false,
         proposalRevalidatedEmitted: false,
-        staleGenRejectedEmitted: false,
-        staleRejectedProposalHash: null,
         expiredProposalRejectedEmitted: false,
-        expiredRejectedProposalHash: null,
+        expiredJob: null,
+        proposalToJob: new Map(),
+        repreparedProposals: new Map(),
+        committedTasks: new Set(),
+        committedOperations: new Set(),
         providerConnectCount: 0,
         providerDisconnectedOnce: false,
         reconnectEmitted: false,
@@ -337,6 +430,10 @@ export function createLiveObservationBridge({
         // opened beside one.
         conversationConnection: null,
         sideConnections: new Set(),
+        // Every one of them, and whether it is open.
+        providerConnections: new Map(),
+        // The call ended before the worker had connected again.
+        endedWhileLost: false,
         preparedOperations: new Set(),
         committedProposals: new Set(),
         disconnectPreconditionMet: false,
@@ -444,6 +541,14 @@ export function createLiveObservationBridge({
         }
         return;
       }
+      // The worker reports that it has played the readback, or the provider asks
+      // for the next thing.
+      if (
+        ["confirmation_readback", "tool_execution"].includes(reqMeta.kind) &&
+        !isOfOtherSession(state, reqMeta)
+      ) {
+        state.readback = null;
+      }
       if (reqMeta.kind === "tool_execution") {
         if (state.sessionOpened && !state.setupAckEmitted) {
           state.setupAckEmitted = true;
@@ -455,6 +560,12 @@ export function createLiveObservationBridge({
               : {}),
             generation: reqMeta.generation ?? 1,
           });
+        }
+        if (
+          reqMeta.tool_name === "present_confirmation" &&
+          !isOfOtherSession(state, reqMeta)
+        ) {
+          state.readbackFlushExpected = true;
         }
         const corr = reqMeta.call_id_sha256 ?? reqMeta.session_sha256;
         recordEvent({
@@ -496,63 +607,70 @@ export function createLiveObservationBridge({
             ? { generation: taggedObs.generation }
             : {}),
         });
+        if (
+          taggedObs.tool_name === "present_confirmation" &&
+          !(is2xx && taggedObs.outcome === "ok") &&
+          !isOfOtherSession(state, taggedObs)
+        ) {
+          // Nothing is read aloud, so no flush comes for it.
+          state.readbackFlushExpected = false;
+        }
+        if (
+          taggedObs.tool_name === "present_confirmation" &&
+          is2xx &&
+          taggedObs.outcome === "ok" &&
+          !isOfOtherSession(state, taggedObs)
+        ) {
+          state.readback = "given";
+        }
 
-        // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](a):
-        // VoiceBookingController.executeToolCall (apps/api) returns
-        // toApiSuccessEnvelope -- NestJS's default POST status, HTTP 201 --
-        // for EVERY VoiceToolExecutionResult, including a genuinely
-        // rejected one (`{ outcome: "rejected", error_code:
-        // "PROPOSAL_EXPIRED", data: {} }`, see voice-confirmation.service.ts
-        // :1750-1757). A real STALE_GENERATION/PROPOSAL_EXPIRED rejection
-        // can therefore arrive at is2xx===true, so these two outcomes must
-        // be recognized from `error_code` ALONE, independent of
-        // status_code, and checked BEFORE (never inside the `else` of) the
-        // success branch below -- otherwise a 201 rejection is missed
-        // entirely, and a LATER 201 rejection of the SAME kind can be
-        // mistaken for the genuine success that proves revalidation.
-        const isStaleGenRejection =
-          targetCaseId === "VA-R06" &&
-          typeof taggedObs.error_code === "string" &&
-          STALE_GENERATION_ERROR_CODES.has(taggedObs.error_code);
+        // VoiceBookingController.executeToolCall returns HTTP 201 for every
+        // VoiceToolExecutionResult, including outcome:"rejected", so
+        // PROPOSAL_EXPIRED must be recognized from error_code alone before the
+        // 2xx success branch. Non-existent stale-generation codes
+        // (STALE_GENERATION / VOICE_GENERATION_STALE) are intentionally NOT
+        // recognized here.
         const isExpiredProposalRejection =
           targetCaseId === "VA-R06" &&
           typeof taggedObs.error_code === "string" &&
           EXPIRED_PROPOSAL_ERROR_CODES.has(taggedObs.error_code);
 
-        if (isStaleGenRejection) {
-          if (!state.staleGenRejectedEmitted) {
-            state.staleGenRejectedEmitted = true;
-            state.staleRejectedProposalHash =
-              proposalCorrelationHash(taggedObs);
-            recordEvent({
-              case_id: targetCaseId,
-              event_type: "stale_generation_rejected",
-              ...(corr ? { correlation_sha256: corr } : {}),
-              generation: taggedObs.generation ?? 1,
-            });
-          }
-          return;
-        }
         if (isExpiredProposalRejection) {
-          // Expired-proposal rejection is tracked purely as internal state
-          // (no public timeline event_type exists for it, and no VA-R06
-          // subcheck currently requires one): it exists only to gate a
-          // later genuine `proposal_revalidated`, exactly like
-          // `staleRejectedProposalHash` gates the stale-generation path.
-          if (!state.expiredProposalRejectedEmitted) {
-            state.expiredProposalRejectedEmitted = true;
-            state.expiredRejectedProposalHash =
-              proposalCorrelationHash(taggedObs);
-          }
+          const propHash = isHexDigest(taggedObs.proposal_ref_sha256)
+            ? taggedObs.proposal_ref_sha256
+            : null;
+          const knownJob = propHash ? state.proposalToJob.get(propHash) : null;
+          const taskHash =
+            knownJob?.taskHash ??
+            (isHexDigest(taggedObs.task_ref_sha256)
+              ? taggedObs.task_ref_sha256
+              : null);
+          const opHash =
+            knownJob?.operationHash ??
+            (isHexDigest(taggedObs.operation_ref_sha256)
+              ? taggedObs.operation_ref_sha256
+              : null);
           // The API gives a repeated answer to a committed proposal this same
-          // code, so the expired one must be another proposal.
+          // code, so the expired one must be a different, uncommitted job.
+          const notCommitted =
+            propHash !== null &&
+            !state.committedProposals.has(propHash) &&
+            (!taskHash || !state.committedTasks.has(taskHash)) &&
+            (!opHash || !state.committedOperations.has(opHash));
           if (
             CONFIRMATION_TOOLS.has(taggedObs.tool_name) &&
-            isHexDigest(taggedObs.proposal_ref_sha256) &&
             state.committedProposals.size > 0 &&
-            !state.committedProposals.has(taggedObs.proposal_ref_sha256)
+            notCommitted
           ) {
             state.disconnectPreconditionMet = true;
+            if (!state.expiredProposalRejectedEmitted && (taskHash || opHash)) {
+              state.expiredProposalRejectedEmitted = true;
+              state.expiredJob = {
+                expiredProposalHash: propHash,
+                taskHash,
+                operationHash: opHash,
+              };
+            }
           }
           return;
         }
@@ -562,88 +680,128 @@ export function createLiveObservationBridge({
           state.lastToolCallIdHash =
             taggedObs.call_id_sha256 ?? taggedObs.session_sha256 ?? null;
 
-          // An answer that commits a job returns the operation its prepare_*
-          // call returned. One that declines or is unclear returns only a
-          // confirmation, which is also hashed into receipt_sha256.
-          if (taggedObs.outcome === "ok" && taggedObs.has_receipt) {
-            if (taggedObs.tool_name?.startsWith("prepare_")) {
-              state.preparedOperations.add(taggedObs.receipt_sha256);
-            } else if (
-              taggedObs.tool_name === "respond_to_confirmation" &&
-              state.preparedOperations.has(taggedObs.receipt_sha256)
-            ) {
-              state.committedProposals.add(taggedObs.proposal_ref_sha256);
-            }
-          }
-
+          // Track prepared jobs and link proposal_ref -> (task_ref, operation_ref)
+          // separately so re-preparing an expired job with a brand-new
+          // proposal_ref can be correlated strictly by job identity.
           if (
-            targetCaseId === "VA-R05" &&
-            (taggedObs.outcome === "accepted" ||
-              taggedObs.outcome === "pending")
+            taggedObs.outcome === "ok" &&
+            !taggedObs.error_code &&
+            taggedObs.tool_name?.startsWith("prepare_")
           ) {
-            if (!state.operationAcceptedObserved) {
-              state.operationAcceptedObserved = true;
-              const opCorr =
-                taggedObs.receipt_sha256 ??
-                taggedObs.call_id_sha256 ??
-                taggedObs.session_sha256;
-              recordEvent({
-                case_id: targetCaseId,
-                event_type: "operation_accepted",
-                ...(opCorr ? { correlation_sha256: opCorr } : {}),
+            const opHash = getOperationHash(taggedObs);
+            const taskHash = isHexDigest(taggedObs.task_ref_sha256)
+              ? taggedObs.task_ref_sha256
+              : null;
+            const propHash = isHexDigest(taggedObs.proposal_ref_sha256)
+              ? taggedObs.proposal_ref_sha256
+              : null;
+            if (opHash) {
+              state.preparedOperations.add(opHash);
+            }
+            if (propHash) {
+              state.proposalToJob.set(propHash, {
+                taskHash,
+                operationHash: opHash,
+                generation: taggedObs.generation ?? 1,
               });
             }
-          } else if (
-            targetCaseId === "VA-R05" &&
-            state.operationAcceptedObserved &&
-            state.callerInterruptedObserved &&
-            !state.terminalReceiptEmitted &&
-            (taggedObs.outcome === "ok" ||
-              taggedObs.outcome === "completed" ||
-              taggedObs.outcome === "succeeded") &&
-            taggedObs.has_receipt === true
-          ) {
-            state.terminalReceiptEmitted = true;
-            const rcptCorr =
-              taggedObs.receipt_sha256 ?? taggedObs.call_id_sha256;
-            recordEvent({
-              case_id: targetCaseId,
-              event_type: "terminal_receipt_observed",
-              ...(rcptCorr ? { correlation_sha256: rcptCorr } : {}),
-            });
+            if (
+              targetCaseId === "VA-R06" &&
+              state.reconnectEmitted &&
+              typeof taggedObs.generation === "number" &&
+              taggedObs.generation >= 2 &&
+              state.expiredJob &&
+              propHash &&
+              propHash !== state.expiredJob.expiredProposalHash &&
+              sameJobIdentity(
+                { taskHash, operationHash: opHash },
+                state.expiredJob,
+              )
+            ) {
+              state.repreparedProposals.set(propHash, {
+                taskHash,
+                operationHash: opHash,
+              });
+            }
           }
 
-          if (
-            targetCaseId === "VA-R06" &&
-            taggedObs.outcome !== "rejected" &&
-            !taggedObs.error_code &&
-            typeof taggedObs.generation === "number" &&
-            taggedObs.generation >= 2 &&
-            !state.proposalRevalidatedEmitted &&
-            // A later genuine (non-rejected, error-code-free) 2xx success
-            // only proves a PROPOSAL was revalidated when it names the same
-            // proposal/operation that was actually rejected earlier --
-            // independently, by EITHER a genuine stale-generation rejection
-            // OR a genuine expired-proposal rejection (two distinct
-            // failure modes; see EXPIRED_PROPOSAL_ERROR_CODES above). An
-            // unrelated generation>=2 success (different operation, or no
-            // prior rejection of either kind) must stay unverified.
-            ((state.staleGenRejectedEmitted &&
-              state.staleRejectedProposalHash !== null &&
-              proposalCorrelationHash(taggedObs) ===
-                state.staleRejectedProposalHash) ||
-              (state.expiredProposalRejectedEmitted &&
-                state.expiredRejectedProposalHash !== null &&
-                proposalCorrelationHash(taggedObs) ===
-                  state.expiredRejectedProposalHash))
-          ) {
-            state.proposalRevalidatedEmitted = true;
-            recordEvent({
-              case_id: targetCaseId,
-              event_type: "proposal_revalidated",
-              ...(corr ? { correlation_sha256: corr } : {}),
-              generation: taggedObs.generation,
-            });
+          if (isConfirmedCommit(taggedObs, state.preparedOperations)) {
+            const opHash = getOperationHash(taggedObs);
+            const propHash = isHexDigest(taggedObs.proposal_ref_sha256)
+              ? taggedObs.proposal_ref_sha256
+              : null;
+            const knownJob = propHash
+              ? state.proposalToJob.get(propHash)
+              : null;
+            const taskHash =
+              knownJob?.taskHash ??
+              (isHexDigest(taggedObs.task_ref_sha256)
+                ? taggedObs.task_ref_sha256
+                : null);
+            if (propHash) state.committedProposals.add(propHash);
+            if (opHash) state.committedOperations.add(opHash);
+            if (taskHash) state.committedTasks.add(taskHash);
+
+            // Revalidation requires a post-reconnect prepare_* for the SAME job
+            // yielding a NEW proposal_ref, followed by an explicit confirmed
+            // commit of that new proposal_ref on generation >= 2.
+            if (
+              targetCaseId === "VA-R06" &&
+              state.reconnectEmitted &&
+              !state.proposalRevalidatedEmitted &&
+              typeof taggedObs.generation === "number" &&
+              taggedObs.generation >= 2 &&
+              state.expiredJob &&
+              propHash &&
+              propHash !== state.expiredJob.expiredProposalHash
+            ) {
+              const reprepared = state.repreparedProposals.get(propHash);
+              if (
+                reprepared &&
+                (!reprepared.operationHash ||
+                  opHash === reprepared.operationHash) &&
+                sameJobIdentity(
+                  { taskHash, operationHash: opHash },
+                  state.expiredJob,
+                )
+              ) {
+                state.proposalRevalidatedEmitted = true;
+                recordEvent({
+                  case_id: targetCaseId,
+                  event_type: "proposal_revalidated",
+                  ...(corr ? { correlation_sha256: corr } : {}),
+                  generation: taggedObs.generation,
+                });
+              }
+            }
+          }
+
+          // packages/contracts/src/voice-agent-tools.ts voiceToolOutcomeSchema
+          // allows "pending", never "accepted".
+          if (targetCaseId === "VA-R05") {
+            const accepted = state.acceptedOperation;
+            if (!accepted) {
+              if (isPendingOperationAnswer(taggedObs)) {
+                state.acceptedOperation = taggedObs;
+                recordOperationEvent(
+                  "operation_accepted",
+                  taggedObs,
+                  taggedObs.operation_ref_sha256,
+                );
+              }
+            } else if (
+              !state.terminalReceiptEmitted &&
+              isHexDigest(taggedObs.session_sha256) &&
+              taggedObs.session_sha256 === accepted.session_sha256 &&
+              statesFinalResult(taggedObs, accepted.operation_ref_sha256)
+            ) {
+              state.terminalReceiptEmitted = true;
+              recordOperationEvent(
+                "terminal_receipt_observed",
+                taggedObs,
+                accepted.operation_ref_sha256,
+              );
+            }
           }
         }
         return;
@@ -786,6 +944,9 @@ export function createLiveObservationBridge({
       const state = ensureCase(targetCaseId);
       const connected = event.event_type === "provider_connected";
       const disconnected = event.event_type === "provider_disconnected";
+      if (hasConnection && (connected || disconnected)) {
+        state.providerConnections.set(event.connection_sha256, connected);
+      }
       if (
         connected &&
         hasConnection &&
@@ -824,6 +985,30 @@ export function createLiveObservationBridge({
 
       if (side) return;
 
+      // Only a response that nobody saw before the caller had finished and the
+      // old output was dropped can be the answer to the interruption. One that
+      // begins while the caller still speaks is not, whatever it does. Nor is
+      // the same response announced again, nor one without a name. Gemini names
+      // none, so there nothing counts as a new answer. A name is hashed
+      // together with its connection: after a reconnect, an old response could
+      // no longer be told from a new one, so nothing counts then either.
+      const response = event.provider_turn_sha256;
+      if (
+        isHexDigest(response) &&
+        event.connection_sha256 === state.conversationConnection
+      ) {
+        if (
+          state.interruptionOver &&
+          state.outputFencedEmitted &&
+          state.providerConnectCount === 1 &&
+          event.event_type === "response_created" &&
+          !state.knownResponses.has(response)
+        ) {
+          state.interruptionAnswered = true;
+        }
+        state.knownResponses.add(response);
+      }
+
       // `session_reconnected` has no wire-level equivalent of its own --
       // native-provider-observation.ts only ever hands out a NEW
       // connection_sha256 together with provider_connected on reconnect.
@@ -852,6 +1037,24 @@ export function createLiveObservationBridge({
     },
 
     /**
+     * How many provider connections a case has opened, for whatever, whether
+     * one of them is still open, and whether its conversation lost the one it
+     * had. The worker reconnects then, unless the call was handed over or is at
+     * its end.
+     */
+    providerConnections(caseId) {
+      const state = ensureCase(caseId);
+      const opened = state.providerConnections.size;
+      const open = [...state.providerConnections.values()].includes(true);
+      const lost =
+        opened > 0 &&
+        !state.conversationConnection &&
+        !state.handoffObservedEmitted &&
+        !state.hungUp;
+      return { opened, open, lost, endedWhileLost: state.endedWhileLost };
+    },
+
+    /**
      * Names the provider connection VA-R06 has to lose, at most once: the one
      * its conversation runs on, when a job is committed with a receipt and
      * then another job's proposal is refused as expired. Returns null
@@ -877,15 +1080,19 @@ export function createLiveObservationBridge({
       return state.conversationConnection;
     },
 
-    onAriOutboundAudio({ caseId, connectionId, rms }) {
+    onAriOutboundAudio({
+      caseId,
+      connectionId,
+      rms,
+      audible_parts: parts,
+      audible_sha256: digests = [],
+      follows_output: followsOutput,
+    }) {
       const targetCaseId = caseId ?? activeCaseId;
-      if (
-        !targetCaseId ||
-        typeof rms !== "number" ||
-        rms < AUDIBLE_RMS_THRESHOLD
-      ) {
-        return;
-      }
+      const audible = typeof rms === "number" && rms >= AUDIBLE_RMS_THRESHOLD;
+      // A sound may be heard across two chunks that are both quiet as a whole.
+      const heard = audible || parts?.includes(true) || digests.length > 0;
+      if (!targetCaseId || !heard) return;
       const state = ensureCase(targetCaseId);
       if (
         connectionId &&
@@ -894,6 +1101,24 @@ export function createLiveObservationBridge({
       ) {
         return;
       }
+      // Nothing was left to hear when this came, so it is something else.
+      if (state.callerInterruptedObserved && followsOutput === false) {
+        state.interruptedOutputOver = true;
+      }
+      // The old output was dropped. Either nothing new can have been said yet,
+      // or this very sound was played before, whoever announces it now.
+      if (
+        state.outputFencedEmitted &&
+        (!state.interruptionAnswered ||
+          digests.some((digest) => state.oldOutput.has(digest)))
+      ) {
+        recordOutputNotFenced(state);
+      }
+      // A readback may be repeated word for word, so it is not kept here.
+      if (!state.outputFencedEmitted && state.readback !== "playing") {
+        digests.forEach((digest) => state.oldOutput.add(digest));
+      }
+      if (!audible) return;
       if (state.sessionOpened && !state.setupAckEmitted) {
         state.setupAckEmitted = true;
         const corr =
@@ -925,6 +1150,7 @@ export function createLiveObservationBridge({
       }
     },
 
+    /** Call as the first audible frame of the interruption goes out. */
     onCallerBargeInSent({ caseId, connectionId }) {
       const targetCaseId = caseId ?? activeCaseId;
       if (!targetCaseId) return;
@@ -934,19 +1160,38 @@ export function createLiveObservationBridge({
       recordEvent({
         case_id: targetCaseId,
         event_type: "caller_interrupted",
-        ...(connectionId
-          ? { correlation_sha256: hashOpaqueId(connectionId) }
-          : {}),
+        ...mediaBinding(connectionId),
       });
+    },
+
+    /** Call as the last audible frame of the interruption goes out. */
+    onCallerBargeInOver({ caseId }) {
+      ensureCase(caseId).interruptionOver = true;
     },
 
     onAriObservation(ariObs) {
       if (!ariObs || typeof ariObs !== "object") return;
       mediaAttach.onAriObservation(ariObs, activeCaseId);
+      if (
+        ariObs.kind === "ari_external_media_created" &&
+        ariObs.connection_id &&
+        ariObs.session_id
+      ) {
+        const connection = hashOpaqueId(ariObs.connection_id);
+        const session = hashOpaqueId(ariObs.session_id);
+        const known = mediaSessionByConnection.get(connection);
+        mediaSessionByConnection.set(
+          connection,
+          known === undefined || known === session ? session : null,
+        );
+      }
       const targetCaseId = activeCaseId;
       if (!targetCaseId) return;
       const state = ensureCase(targetCaseId);
-      if (ariObs.kind === "carrier_stasis_end") state.hungUp = true;
+      if (ariObs.kind === "carrier_stasis_end") {
+        state.endedWhileLost ||= this.providerConnections(state.caseId).lost;
+        state.hungUp = true;
+      }
       if (
         ariObs.connection_id &&
         state.sessionConnectionHash &&
@@ -954,20 +1199,51 @@ export function createLiveObservationBridge({
       ) {
         return;
       }
+      if (ariObs.kind !== "external_media_flush") return;
+      state.flushes += 1;
+      state.readback = state.readback === "given" ? "playing" : null;
+      // The worker also flushes before it reads a confirmation aloud. That
+      // flush makes room for new output and says nothing about the old one.
+      if (state.readbackFlushExpected) {
+        state.readbackFlushExpected = false;
+        return;
+      }
+      // Nor does one that found nothing left to drop, or only what was said
+      // later: what the caller had interrupted was over by itself.
       if (
-        ariObs.kind === "external_media_flush" &&
         state.callerInterruptedObserved &&
-        !state.outputFencedEmitted
+        !state.outputFencedEmitted &&
+        !state.interruptedOutputOver &&
+        ariObs.dropped_output !== false
       ) {
         state.outputFencedEmitted = true;
         recordEvent({
           case_id: targetCaseId,
           event_type: "output_fenced",
-          ...(ariObs.connection_id
-            ? { correlation_sha256: hashOpaqueId(ariObs.connection_id) }
-            : {}),
+          ...mediaBinding(ariObs.connection_id),
         });
       }
+    },
+
+    /** The caller finished speaking, and no flush had dropped the output. */
+    onOutputNotFenced({ caseId }) {
+      recordOutputNotFenced(ensureCase(caseId));
+    },
+
+    /**
+     * What the database held for the operation at this moment, read by
+     * r05-pending-fixture.mjs beside the API. Its place among the other events
+     * is the evidence, so it goes to the evaluator only and never into the
+     * public timeline.
+     */
+    onPersistedOperation({ caseId, ...row }) {
+      ensureCase(caseId);
+      evaluationEvents.push({
+        ...row,
+        case_id: caseId,
+        event_type: "persisted_operation_read",
+        elapsed_ms: elapsedMs(),
+      });
     },
 
     onMediaSummary({ caseId, audioSummary, utteranceProvenance }) {
@@ -999,11 +1275,53 @@ export function createLiveObservationBridge({
     },
 
     hasOperationAccepted(caseId) {
-      return caseState.get(caseId)?.operationAcceptedObserved === true;
+      return Boolean(caseState.get(caseId)?.acceptedOperation);
+    },
+
+    hasOutputFenced(caseId) {
+      return caseState.get(caseId)?.outputFencedEmitted === true;
+    },
+
+    /** Output came back after the fence, or was never dropped. */
+    hasOutputNotFenced(caseId) {
+      return caseState.get(caseId)?.outputNotFenced === true;
+    },
+
+    /** What is played now is the API's own text, not the provider's voice. */
+    isReadbackPlaying(caseId) {
+      return caseState.get(caseId)?.readback === "playing";
+    },
+
+    /**
+     * Changes whenever what is played next does not continue what was played
+     * before: the output was dropped, or a readback begins or is over.
+     */
+    outputStretch(caseId) {
+      return `${caseState.get(caseId)?.flushes}:${this.isReadbackPlaying(caseId)}`;
+    },
+
+    hasTerminalReceipt(caseId) {
+      return caseState.get(caseId)?.terminalReceiptEmitted === true;
     },
 
     hasSessionOpened(caseId) {
       return caseState.get(caseId)?.sessionOpened === true;
+    },
+
+    hasProviderDisconnected(caseId) {
+      return caseState.get(caseId)?.providerDisconnectedOnce === true;
+    },
+
+    hasSessionReconnected(caseId) {
+      return caseState.get(caseId)?.reconnectEmitted === true;
+    },
+
+    hasSnapshotLoaded(caseId) {
+      return caseState.get(caseId)?.snapshotLoadedEmitted === true;
+    },
+
+    hasProposalRevalidated(caseId) {
+      return caseState.get(caseId)?.proposalRevalidatedEmitted === true;
     },
 
     finalizeVaA01SharedBoot({ selectedCases = [] } = {}) {

@@ -10,7 +10,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { synthesisInput } from "./sources.mjs";
+import {
+  calibrationSeeds,
+  callerLines,
+  synthesisInput,
+  synthesisRecipe,
+} from "./sources.mjs";
 import { sha256, validateCorpus } from "./validate.mjs";
 import { inspectWav, transcodeWavToPcmu } from "./wav.mjs";
 
@@ -19,8 +24,49 @@ const checkedIn = () =>
   JSON.parse(readFileSync(new URL("manifest.json", here), "utf8"));
 const bucket = "voice-corpus-unit-test";
 const license = "voice_e2e_internal_evaluation";
-// Kokoro recordings that both offline recognisers heard at most silence offsets.
+// Read aloud as English letters. No recogniser understands them, so they prove
+// format and playback only. Replacing one moves it to `kokoroTurns`.
+const espeakTurns = [
+  "utt_l01_01",
+  "utt_b01_01",
+  "utt_b02_01",
+  "utt_b03_01",
+  "utt_g01_01",
+  "utt_g01_02",
+  "utt_g04_01",
+  "utt_g05_01",
+  "utt_l01_02",
+  "utt_c02_01",
+  "utt_c03_01",
+  "utt_c03_02",
+];
+// Spoken line only, cut out of a script with a stage cue by `callerLines`.
+const lineTurns = [
+  "utt_h01_01",
+  "utt_h04_02",
+  "utt_m02_03",
+  "utt_b05_03",
+  "utt_c06_02",
+  "utt_c11_01",
+  "utt_c11_02",
+  "utt_c10_03",
+];
+// Kokoro recordings that both offline recognisers heard at most silence offsets,
+// except utt_c12_01: they write its 訂 as 定, so it proves no understanding.
 const kokoroTurns = [
+  "utt_r05_01",
+  "utt_b01_02",
+  "utt_b02_02",
+  "utt_b03_02",
+  "utt_b04_01",
+  "utt_b04_02",
+  "utt_c04_01",
+  "utt_g05_02",
+  "utt_l01_03",
+  "utt_c02_02",
+  "utt_c05_01",
+  "utt_h05_01",
+  "utt_h08_01",
   "utt_l02_02",
   "utt_l02_03",
   "utt_l03_01",
@@ -34,11 +80,22 @@ const kokoroTurns = [
   "utt_l08_01",
   "utt_l08_02",
   "utt_l09_03",
+  "utt_c12_01",
+  "utt_h04_01",
+  "utt_c01_01",
+  "utt_h03_01",
+  "utt_b06_01",
+  "utt_b07_02",
+  "utt_b10_02",
+  "utt_c09_01",
+  "utt_s02_02",
+  "utt_b09_01",
+  "utt_b08_02",
+  "utt_s02_01",
+  ...lineTurns,
 ];
-const sourceTypes = [
-  ...Array(25 + kokoroTurns.length).fill("synthetic_tts"),
-  "noise_overlay",
-];
+const ttsCount = espeakTurns.length + kokoroTurns.length;
+const sourceTypes = [...Array(ttsCount).fill("synthetic_tts"), "noise_overlay"];
 const manifestFor = (...utterances) => ({
   schema_version: "1.0.0",
   utterances,
@@ -134,6 +191,26 @@ function controlledFixture({ isConsentCurrent = () => true } = {}) {
   return { entry, controlledStore, reads, objects };
 }
 
+test("README speech counts match registered turns by generator", () => {
+  const notes = readFileSync(new URL("README.md", here), "utf8");
+  const speech = checkedIn().utterances.filter(
+    (entry) => entry.source_type === "synthetic_tts",
+  );
+  const espeak = speech.filter((entry) =>
+    entry.synthesis.version.startsWith("espeak-ng "),
+  ).length;
+  const kokoro = speech.filter((entry) =>
+    entry.synthesis.version.includes("kokoro"),
+  ).length;
+  assert.equal(espeak + kokoro, speech.length);
+  assert.ok(
+    notes.includes(
+      `目前 seed 涵蓋 ${speech.length} 個音訊輪次，其中 ${espeak} 段由 eSpeak 合成，${kokoro} 段由 Kokoro 合成。`,
+    ),
+    "update README counts from the current synthetic speech manifest",
+  );
+});
+
 test("checked-in speech and noise validate and release only playback fields", async () => {
   const { playbackAssets, humanHoldout } = await validateCorpus(checkedIn());
   assert.deepEqual(
@@ -175,7 +252,7 @@ test("only consented final speech enters human_holdout, independent of script pa
     controlledStore,
   });
   assert.deepEqual(sourceCounts, {
-    synthetic: 25 + kokoroTurns.length,
+    synthetic: ttsCount,
     human_tuning: 1,
     human_holdout: 1,
   });
@@ -343,6 +420,51 @@ test("still rejects invalid audio when the manifest hash matches the bytes", asy
   );
 });
 
+for (const [tag, offset, error] of [
+  ["RIFF", 0, /invalid_riff_wave/],
+  ["WAVE", 8, /invalid_riff_wave/],
+  ["fmt ", 12, /unsupported_wav_format/],
+  ["data", 36, /empty_wav_audio/],
+]) {
+  test(`requires literal ${tag.trim()} bytes in the WAV source`, () => {
+    for (let i = 0; i < 4; i += 1) {
+      const bytes = wavFor((n) => n);
+      bytes[offset + i] |= 0x80;
+      assert.throws(() => transcodeWavToPcmu(bytes), error);
+    }
+  });
+}
+
+for (const [tag, offset, error] of [
+  ["fmt ", 12, /duplicate_wav_format/],
+  ["data", 36, /duplicate_wav_data/],
+]) {
+  test(`distinguishes unknown chunks from a second ${tag.trim()} chunk`, () => {
+    const wav = wavFor((n) => n);
+    const expected = transcodeWavToPcmu(wav);
+    const chunk = Buffer.alloc(12);
+    chunk.writeUInt32LE(3, 4);
+    chunk.set([0x80, 0xff, 0x01], 8);
+    for (const at of [offset, wav.length]) {
+      const withChunk = () => {
+        const bytes = Buffer.concat([
+          wav.subarray(0, at),
+          chunk,
+          wav.subarray(at),
+        ]);
+        bytes.writeUInt32LE(bytes.length - 8, 4);
+        return bytes;
+      };
+      chunk.write("JUNK");
+      assert.deepEqual(transcodeWavToPcmu(withChunk()), expected);
+      chunk.write(tag);
+      assert.throws(() => transcodeWavToPcmu(withChunk()), error);
+      chunk[0] |= 0x80;
+      assert.deepEqual(transcodeWavToPcmu(withChunk()), expected);
+    }
+  });
+}
+
 test("converts 16k stereo to 8k mono and pads only the last packet", () => {
   const source = wavFor((i) => (i < 320 ? 1000 : -1000), {
     frames: 482,
@@ -381,7 +503,7 @@ for (const [label, index, sourceType] of [
   });
 }
 
-test("every registered TTS script is synthesized verbatim from its own audio turn", async () => {
+test("every registered TTS script is its own audio turn verbatim or that turn's reviewed line", async () => {
   const cases = JSON.parse(
     readFileSync(
       new URL("../voice-customer-service/cases-86.json", here),
@@ -418,7 +540,7 @@ test("every registered TTS script is synthesized verbatim from its own audio tur
       "utt_c05_01",
       "utt_h05_01",
       "utt_h08_01",
-      ...kokoroTurns,
+      ...kokoroTurns.slice(kokoroTurns.indexOf("utt_l02_02")),
     ],
   );
   for (const { case_id, turn_id, synthesis } of speech) {
@@ -427,11 +549,19 @@ test("every registered TTS script is synthesized verbatim from its own audio tur
       .reproducible_inputs.turns_or_steps.find(
         ({ source_utterance_ref }) => source_utterance_ref === turn_id,
       );
-    assert.equal(
-      synthesis.input_sha256,
-      sha256(turn.content_or_event),
-      turn_id,
-    );
+    const row = callerLines.find(({ turnId }) => turnId === turn_id);
+    assert.equal(row !== undefined, lineTurns.includes(turn_id), turn_id);
+    if (row) {
+      // The script keeps its cue, and only the reviewed line was spoken.
+      assert.equal(row.scriptSha256, sha256(turn.content_or_event), turn_id);
+      assert.equal(synthesis.input_sha256, row.spokenSha256, turn_id);
+      assert.notEqual(row.spokenSha256, row.scriptSha256, turn_id);
+    } else
+      assert.equal(
+        synthesis.input_sha256,
+        sha256(turn.content_or_event),
+        turn_id,
+      );
   }
 });
 
@@ -478,14 +608,9 @@ test("rejects the full manifest when either file of a DEV-12 or Kokoro clip is r
   await validateCorpus(manifestFor(...utterances), { assetRoot });
   for (const turnId of [
     "utt_l01_02",
-    "utt_l01_03",
     "utt_c02_01",
-    "utt_c02_02",
     "utt_c03_01",
     "utt_c03_02",
-    "utt_c05_01",
-    "utt_h05_01",
-    "utt_h08_01",
     ...kokoroTurns,
   ]) {
     const index = utterances.findIndex(({ turn_id }) => turn_id === turnId);
@@ -528,6 +653,12 @@ test("rejects a TTS clip that claims another generator, voice or model", async (
   assert.deepEqual(
     kokoro.map(({ turn_id }) => turn_id),
     kokoroTurns,
+  );
+  assert.deepEqual(
+    speech
+      .filter(({ synthesis }) => !synthesis.model_sha256)
+      .map(({ turn_id }) => turn_id),
+    espeakTurns,
   );
   const [espeak] = speech;
   const relabel = (entry, recipe) =>
@@ -710,6 +841,55 @@ test("speaker, script family, session and audio digests cannot cross partitions"
   assert.deepEqual(reads, []);
 });
 
+// A manifest row for each retired eSpeak recording, as it was registered.
+const retired = calibrationSeeds.map((seed) => {
+  const file = (ext) =>
+    readFileSync(new URL(`seeds/${seed.name}.${ext}`, here));
+  const wav = file("wav");
+  const { bytes, originalFormat, transcodedFormat } = transcodeWavToPcmu(wav);
+  assert.deepEqual(bytes, file("ulaw"), seed.name);
+  const row = checkedIn().utterances.find((it) => it.turn_id === seed.turnId);
+  return {
+    ...row,
+    synthesis: { ...synthesisRecipe({}), input_sha256: seed.inputSha256 },
+    original: {
+      ...originalFormat,
+      location: `seeds/${seed.name}.wav`,
+      sha256: sha256(wav),
+    },
+    transcoded: {
+      ...transcodedFormat,
+      location: `seeds/${seed.name}.ulaw`,
+      sha256: sha256(bytes),
+    },
+  };
+});
+
+test("retired eSpeak clips keep their exact bytes for calibration and cannot return as a caller", async () => {
+  assert.deepEqual(
+    retired.map(({ original, transcoded }) => [
+      original.sha256,
+      transcoded.sha256,
+    ]),
+    calibrationSeeds.map(({ wavSha256, pcmuSha256 }) => [
+      wavSha256,
+      pcmuSha256,
+    ]),
+  );
+  const { utterances } = checkedIn();
+  for (const row of retired) {
+    const current = utterances.filter(({ turn_id }) => turn_id === row.turn_id);
+    assert.equal(current.length, 1, row.turn_id);
+    assert.ok(kokoroTurns.includes(row.turn_id), row.turn_id);
+    assert.notEqual(current[0].transcoded.sha256, row.transcoded.sha256);
+    await assert.rejects(
+      validateCorpus(manifestFor(row)),
+      /tts_recipe_audio_mismatch/,
+      row.turn_id,
+    );
+  }
+});
+
 const minima = [
   ["cmn_tw_mandarin", 30, 6],
   ["nan_tw_taiwanese", 30, 6],
@@ -768,10 +948,10 @@ test("strict holdout requires all five strata and speaker minima independently",
   );
 });
 
-for (const seed of checkedIn().utterances) {
+for (const seed of [...checkedIn().utterances, ...retired]) {
   for (const rewrap of [false, true]) {
     const digest = rewrap ? "transcoded_sha256" : "original_sha256";
-    test(`rejects human claims matching ${seed.case_id} ${seed.turn_id} ${seed.source_type} ${digest} even as sample 130`, async () => {
+    test(`rejects human claims matching ${seed.case_id} ${seed.original.location} ${digest} even as sample 130`, async () => {
       const { entry, controlledStore } = controlledFixture();
       let wav = readFileSync(new URL(seed.original.location, here));
       if (rewrap) {
@@ -837,3 +1017,41 @@ test("checks both manifest digests in either order without excluding unrelated c
   assert.equal(playbackAssets.length, 2);
   assert.equal(humanHoldout.human_samples, 1);
 });
+
+const auxiliaryClips = JSON.parse(
+  readFileSync(new URL("booking-responses/manifest.json", here), "utf8"),
+).clips;
+
+for (const clip of auxiliaryClips) {
+  for (const rewrap of [false, true]) {
+    const digest = rewrap ? "transcoded_sha256" : "original_sha256";
+    test(`rejects human claims matching auxiliary ${clip.branch} ${clip.original.location} ${digest}`, async () => {
+      const { entry, controlledStore } = controlledFixture();
+      let wav = readFileSync(new URL(clip.original.location, here));
+      if (rewrap) {
+        wav = Buffer.concat([wav, Buffer.from("JUNK"), Buffer.alloc(4)]);
+        wav.writeUInt32LE(wav.length - 8, 4);
+      }
+      const claimed = entry(
+        132,
+        { case_id: clip.case_id, turn_id: clip.turn_id },
+        wav,
+      );
+      assert.equal(claimed.original.sha256 === clip.original.sha256, !rewrap);
+      assert.equal(claimed.transcoded.sha256, clip.transcoded.sha256);
+      const conflict = new RegExp(`human_audio_matches_synthetic:${digest}`);
+      await assert.rejects(
+        validateCorpus(manifestFor(claimed), { controlledStore }),
+        conflict,
+      );
+      const base = holdoutAtMinima(entry).slice(1);
+      await assert.rejects(
+        validateCorpus(manifestFor(...base, claimed), {
+          controlledStore,
+          requireHumanHoldout: true,
+        }),
+        conflict,
+      );
+    });
+  }
+}

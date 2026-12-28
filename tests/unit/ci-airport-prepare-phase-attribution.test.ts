@@ -63,18 +63,23 @@ const seedStart = airport.steps.findIndex(
 const phases = airport.steps.slice(prepareStart, seedStart);
 
 function aggregate(job: Job, values: Record<string, string>) {
-  const script = job.steps[0]!.run!.replace(
-    /\$\{\{\s*(needs\.[\w.-]+)\s*\}\}/g,
-    (_, key: string) => {
+  const expand = (text: string) =>
+    text.replace(/\$\{\{\s*(needs\.[\w.-]+)\s*\}\}/g, (_, key: string) => {
       if (key in values) return values[key]!;
       if (key.endsWith(".result")) return "success";
       throw new Error(`Missing aggregate context: ${key}`);
-    },
-  );
+    });
+  const step = job.steps[0] as unknown as {
+    run: string;
+    env?: Record<string, string>;
+  };
+  const env: Record<string, string> = { PATH: process.env.PATH ?? "" };
+  for (const [k, v] of Object.entries(step.env ?? {})) env[k] = expand(String(v));
   // Execute only the real gate shell. No product, database or browser starts.
-  return spawnSync("bash", ["-e", "-c", script], {
+  return spawnSync("bash", ["-e", "-c", expand(step.run)], {
     encoding: "utf8",
     timeout: 5_000,
+    env,
   });
 }
 
@@ -95,9 +100,9 @@ describe("normal airport hosted Prepare attribution", () => {
     expect(commands(phases.map((step) => step.run).join("\n"))).toBe(
       phaseCommands.join("\n"),
     );
-    expect(airport.needs).toEqual(["candidate", "changes"]);
+    expect(airport.needs).toEqual(["candidate", "approval-bridge", "changes"]);
     expect(airport.if).toBe(
-      "needs.candidate.outputs.run_full_ci == 'true' && needs.changes.outputs.e2e == 'true'",
+      "${{ !failure() && !cancelled() && needs.candidate.result == 'success' && needs.changes.result == 'success' && (needs.candidate.outputs.run_full_ci == 'true' || (needs.approval-bridge.result == 'success' && needs.approval-bridge.outputs.run_full_ci == 'true')) && needs.changes.outputs.e2e == 'true' }}",
     );
     expect(airport["timeout-minutes"]).toBe(40);
     expect(airport["continue-on-error"]).toBeUndefined();
@@ -131,26 +136,60 @@ describe("normal airport hosted Prepare attribution", () => {
     );
   });
 
-  it.each(["success", "failure", "cancelled", "timed_out"])(
-    "retains the actual E2E and ci-integ aggregate behavior for airport %s",
-    (result) => {
-      expect(jobs.e2e!.needs).toContain("ui-airport-shared-order-e2e");
-      expect(jobs["ci-integ"]!.needs).toContain("e2e");
-      const e2e = aggregate(jobs.e2e!, {
-        "needs.candidate.outputs.run_full_ci": "true",
-        "needs.ui-airport-shared-order-e2e.result": result,
-      });
-      expect(e2e.error).toBeUndefined();
-      expect(e2e.status).toBe(result === "success" ? 0 : 1);
-      const ci = aggregate(jobs["ci-integ"]!, {
-        "needs.candidate.outputs.run_full_ci": "true",
-        "needs.changes.outputs.product": "true",
-        "needs.changes.outputs.orchestrator": "false",
-        "needs.changes.outputs.scope": "product",
-        "needs.e2e.result": e2e.status === 0 ? "success" : "failure",
-      });
-      expect(ci.error).toBeUndefined();
-      expect(ci.status).toBe(result === "success" ? 0 : 1);
+  const paths = {
+    direct: {
+      "needs.candidate.outputs.run_full_ci": "true",
+      "needs.candidate.outputs.needs_approval_wait": "false",
+      "needs.candidate.outputs.approval_verified": "true",
+      "needs.approval-bridge.result": "skipped",
+      "needs.approval-bridge.outputs.run_full_ci": "",
     },
-  );
+    "approval-bridge": {
+      "needs.candidate.outputs.run_full_ci": "false",
+      "needs.candidate.outputs.needs_approval_wait": "false",
+      "needs.candidate.outputs.approval_verified": "true",
+      "needs.approval-bridge.result": "success",
+      "needs.approval-bridge.outputs.run_full_ci": "true",
+    },
+  } as const;
+  describe.each(Object.entries(paths))("full-CI path %s", (_name, base) => {
+    it.each(["success", "failure", "cancelled", "timed_out"])(
+      "retains the actual E2E and ci-integ aggregate behavior for airport %s",
+      (result) => {
+        expect(jobs.e2e!.needs).toContain("ui-airport-shared-order-e2e");
+        expect(jobs["ci-integ"]!.needs).toContain("e2e");
+        const e2e = aggregate(jobs.e2e!, {
+          ...base,
+          "needs.changes.outputs.e2e": "true",
+          "needs.ui-airport-shared-order-e2e.result": result,
+        });
+        expect(e2e.error).toBeUndefined();
+        expect(e2e.status).toBe(result === "success" ? 0 : 1);
+        const ci = aggregate(jobs["ci-integ"]!, {
+          ...base,
+          "needs.changes.outputs.product": "true",
+          "needs.changes.outputs.orchestrator": "false",
+          "needs.changes.outputs.scope": "product",
+          "needs.e2e.result": e2e.status === 0 ? "success" : "failure",
+        });
+        expect(ci.error).toBeUndefined();
+        expect(ci.status).toBe(result === "success" ? 0 : 1);
+      },
+    );
+  });
+
+  it("fails closed when full CI never ran and no approval was verified", () => {
+    const ci = aggregate(jobs["ci-integ"]!, {
+      "needs.candidate.outputs.run_full_ci": "false",
+      "needs.candidate.outputs.needs_approval_wait": "true",
+      "needs.candidate.outputs.approval_verified": "false",
+      "needs.approval-bridge.result": "skipped",
+      "needs.approval-bridge.outputs.run_full_ci": "",
+      "needs.changes.outputs.product": "true",
+      "needs.changes.outputs.orchestrator": "false",
+      "needs.changes.outputs.scope": "product",
+      "needs.e2e.result": "success",
+    });
+    expect(ci.status).toBe(1);
+  });
 });

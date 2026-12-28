@@ -67,12 +67,18 @@ function runFormalToolExecution(
     statusCode,
     responseData,
     proposalRef,
+    taskRef,
+    decision,
   },
 ) {
   const requestBodyText = JSON.stringify({
     toolCall: {
       name: toolName,
-      args: proposalRef ? { proposal_ref: proposalRef } : {},
+      args: {
+        ...(proposalRef ? { proposal_ref: proposalRef } : {}),
+        ...(taskRef ? { task_ref: taskRef } : {}),
+        ...(decision ? { decision } : {}),
+      },
     },
     trustedContext: {
       providerCallId: callId,
@@ -197,8 +203,9 @@ test("live-observation-bridge + api-observer-core + ARI core wire VA-A01, VA-A02
           return makeJsonResponse({
             data: {
               tool: "respond_to_confirmation",
-              outcome: "accepted",
-              data: { operation_id: "op-r05-001" },
+              outcome: "pending",
+              error_code: "OPERATION_PENDING",
+              data: { operation_ref: "op-r05-001", receipt_status: "unknown" },
             },
           });
         }
@@ -207,7 +214,11 @@ test("live-observation-bridge + api-observer-core + ARI core wire VA-A01, VA-A02
             data: {
               tool: "get_operation_status",
               outcome: "ok",
-              data: { operation_id: "op-r05-001", booking_id: "bk-r05-001" },
+              data: {
+                operation_ref: "op-r05-001",
+                status: "succeeded",
+                resource_ref: "bk-r05-001",
+              },
             },
           });
         }
@@ -369,7 +380,10 @@ test("live-observation-bridge + api-observer-core + ARI core wire VA-A01, VA-A02
     url: "/callcenter/voice/sessions/sess-r05/tool-executions",
     body: Buffer.from(
       JSON.stringify({
-        toolCall: { name: "get_operation_status", args: {} },
+        toolCall: {
+          name: "get_operation_status",
+          args: { operation_ref: "op-r05-001" },
+        },
         trustedContext: {
           providerCallId: "1:call-r05-status",
           providerResponseId: "resp_1:call-r05-status",
@@ -560,15 +574,16 @@ test("fail-closed invariants hold when real evidence is missing and standalone V
     false,
   );
 
-  // VA-R05 receives accepted + barge-in + stray flush from another connection -> must FAIL.
+  // VA-R05 receives pending + barge-in + stray flush from another connection -> must FAIL.
   bridge.beginCase("VA-R05");
   bridge.onMediaConnected({ caseId: "VA-R05", connectionId: "conn-r05" });
   bridge.onApiObservation({
     case_id: "VA-R05",
     kind: "tool_execution",
     tool_name: "respond_to_confirmation",
-    status_code: 200,
-    outcome: "accepted",
+    status_code: 201,
+    outcome: "pending",
+    error_code: "OPERATION_PENDING",
     has_receipt: true,
     receipt_sha256: "a".repeat(64),
   });
@@ -696,7 +711,7 @@ test("VA-R06 PROPOSAL_EXPIRED is a distinct failure mode and is NOT conflated wi
   );
 });
 
-test("VA-R06 a genuine stale-generation rejection on proposal A does not let an unrelated proposal B success pass as its revalidation", () => {
+test("VA-R06 non-existent STALE_GENERATION code never emits stale_generation_rejected or unlocks proposal_revalidated", () => {
   const bridge = createLiveObservationBridge({
     startedAtMs: 1_000,
     now: () => 2_000,
@@ -733,12 +748,12 @@ test("VA-R06 a genuine stale-generation rejection on proposal A does not let an 
   const { timeline } = bridge.getState();
   assert.equal(
     caseHasEvent(timeline, "VA-R06", "stale_generation_rejected"),
-    true,
+    false,
   );
   assert.equal(caseHasEvent(timeline, "VA-R06", "proposal_revalidated"), false);
 });
 
-test("VA-R06 a same-generation retry on the rejected proposal does not count as a post-reconnect revalidation", () => {
+test("VA-R06 non-existent VOICE_GENERATION_STALE code never emits stale_generation_rejected or unlocks proposal_revalidated", () => {
   const bridge = createLiveObservationBridge({
     startedAtMs: 1_000,
     now: () => 2_000,
@@ -757,7 +772,6 @@ test("VA-R06 a same-generation retry on the rejected proposal does not count as 
       data: { operation_id: "op-r06-same-gen" },
     },
   });
-  // Retried on the SAME (still-stale) connection generation, matching proposal.
   runFormalToolExecution(bridge, {
     caseId: "VA-R06",
     sessionId: "sess-r06-same-gen",
@@ -776,47 +790,134 @@ test("VA-R06 a same-generation retry on the rejected proposal does not count as 
   const { timeline } = bridge.getState();
   assert.equal(
     caseHasEvent(timeline, "VA-R06", "stale_generation_rejected"),
-    true,
+    false,
   );
   assert.equal(caseHasEvent(timeline, "VA-R06", "proposal_revalidated"), false);
 });
 
-test("VA-R06 a genuinely correlated post-reconnect success on the SAME proposal is credited as proposal_revalidated exactly once under replay", () => {
+test("VA-R06 a re-prepared and confirmed post-reconnect proposal for the SAME job emits proposal_revalidated exactly once under replay", () => {
   const bridge = createLiveObservationBridge({
     startedAtMs: 1_000,
     now: () => 2_000,
   });
   bridge.beginCase("VA-R06");
-  const rejection = runFormalToolExecution(bridge, {
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: "1".repeat(64),
+    sequence: 1,
+    event_type: "provider_connected",
+  });
+  runFormalToolExecution(bridge, {
     caseId: "VA-R06",
     sessionId: "sess-r06-genuine",
-    toolName: "get_operation_status",
-    callId: "1:call-r06-genuine-retry",
+    toolName: "prepare_booking",
+    callId: "1:call-r06-job1-prep",
     generation: 1,
-    statusCode: 409,
+    statusCode: 201,
     responseData: {
-      error_code: "STALE_GENERATION",
-      outcome: "rejected",
-      data: { operation_id: "op-r06-genuine" },
+      tool: "prepare_booking",
+      outcome: "ok",
+      data: {
+        task_ref: "task-r06-1",
+        operation_ref: "op-r06-1",
+        proposal_ref: "prop-r06-1",
+      },
     },
   });
-  // Replaying the exact same rejection observation must not duplicate evidence.
-  bridge.onApiObservation(rejection);
-
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-genuine",
+    toolName: "respond_to_confirmation",
+    callId: "1:call-r06-job1-commit",
+    proposalRef: "prop-r06-1",
+    decision: "confirm",
+    generation: 1,
+    statusCode: 201,
+    responseData: {
+      tool: "respond_to_confirmation",
+      outcome: "ok",
+      data: { operation_ref: "op-r06-1", receipt_status: "succeeded" },
+    },
+  });
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-genuine",
+    toolName: "prepare_booking",
+    callId: "1:call-r06-job2-prep",
+    generation: 1,
+    statusCode: 201,
+    responseData: {
+      tool: "prepare_booking",
+      outcome: "ok",
+      data: {
+        task_ref: "task-r06-2",
+        operation_ref: "op-r06-2",
+        proposal_ref: "prop-r06-2-old",
+      },
+    },
+  });
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-genuine",
+    toolName: "respond_to_confirmation",
+    callId: "1:call-r06-job2-expired",
+    proposalRef: "prop-r06-2-old",
+    decision: "confirm",
+    generation: 1,
+    statusCode: 201,
+    responseData: {
+      error_code: "PROPOSAL_EXPIRED",
+      outcome: "rejected",
+      data: {},
+    },
+  });
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: "1".repeat(64),
+    sequence: 2,
+    event_type: "provider_disconnected",
+    termination: "close",
+  });
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: "2".repeat(64),
+    sequence: 1,
+    event_type: "provider_connected",
+  });
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-genuine",
+    toolName: "prepare_booking",
+    callId: "2:call-r06-job2-reprep",
+    taskRef: "task-r06-2",
+    generation: 2,
+    statusCode: 201,
+    responseData: {
+      tool: "prepare_booking",
+      outcome: "ok",
+      data: {
+        task_ref: "task-r06-2",
+        operation_ref: "op-r06-2",
+        proposal_ref: "prop-r06-2-new",
+      },
+    },
+  });
   const revalidation = runFormalToolExecution(bridge, {
     caseId: "VA-R06",
     sessionId: "sess-r06-genuine",
-    toolName: "get_operation_status",
-    callId: "1:call-r06-genuine-status",
+    toolName: "respond_to_confirmation",
+    callId: "2:call-r06-job2-confirm",
+    proposalRef: "prop-r06-2-new",
+    decision: "confirm",
     generation: 2,
-    statusCode: 200,
+    statusCode: 201,
     responseData: {
-      tool: "get_operation_status",
+      tool: "respond_to_confirmation",
       outcome: "ok",
-      data: { operation_id: "op-r06-genuine" },
+      data: { operation_ref: "op-r06-2", receipt_status: "succeeded" },
     },
   });
-  // Replaying the exact same revalidation observation must not duplicate evidence either.
+  // Replaying the exact same revalidation observation must not duplicate evidence.
   bridge.onApiObservation(revalidation);
   bridge.endCase("VA-R06");
 
@@ -826,7 +927,7 @@ test("VA-R06 a genuinely correlated post-reconnect success on the SAME proposal 
       (e) =>
         e.case_id === "VA-R06" && e.event_type === "stale_generation_rejected",
     ).length,
-    1,
+    0,
   );
   assert.equal(
     timeline.filter(
@@ -848,7 +949,7 @@ test("VA-R06 a genuinely correlated post-reconnect success on the SAME proposal 
     scanObjectForDeniedPatterns({ timeline, apiObservations }).ok,
     true,
   );
-  assert.equal(JSON.stringify(timeline).includes("op-r06-genuine"), false);
+  assert.equal(JSON.stringify(timeline).includes("op-r06-2"), false);
 });
 
 // VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212: bridge.onProviderWireObservation
@@ -1290,36 +1391,122 @@ test("VA-R06 PROPOSAL_EXPIRED is recognized even when the real controller return
     now: () => 2_000,
   });
   bridge.beginCase("VA-R06");
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: "1".repeat(64),
+    sequence: 1,
+    event_type: "provider_connected",
+  });
   runFormalToolExecution(bridge, {
     caseId: "VA-R06",
     sessionId: "sess-r06-201-expired",
-    toolName: "respond_to_confirmation",
-    callId: "1:call-r06-201-expired",
-    proposalRef: "prop-r06-201-expired",
+    toolName: "prepare_booking",
+    callId: "1:call-r06-201-job1-prep",
     generation: 1,
     statusCode: 201,
-    // The real controller's actual PROPOSAL_EXPIRED rejection body carries
-    // an empty `data: {}` (voice-confirmation.service.ts:1750-1757) --
-    // never a receipt, so correlation can only come from the REQUEST's
-    // own proposal_ref.
     responseData: {
-      error_code: "PROPOSAL_EXPIRED",
-      outcome: "rejected",
-      data: {},
+      tool: "prepare_booking",
+      outcome: "ok",
+      data: {
+        task_ref: "task-r06-201-1",
+        operation_ref: "op-r06-201-1",
+        proposal_ref: "prop-r06-201-1",
+      },
     },
   });
   runFormalToolExecution(bridge, {
     caseId: "VA-R06",
     sessionId: "sess-r06-201-expired",
     toolName: "respond_to_confirmation",
-    callId: "1:call-r06-201-expired-retry",
+    callId: "1:call-r06-201-job1-commit",
+    proposalRef: "prop-r06-201-1",
+    decision: "confirm",
+    generation: 1,
+    statusCode: 201,
+    responseData: {
+      tool: "respond_to_confirmation",
+      outcome: "ok",
+      data: { operation_ref: "op-r06-201-1", receipt_status: "succeeded" },
+    },
+  });
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-201-expired",
+    toolName: "prepare_booking",
+    callId: "1:call-r06-201-job2-prep",
+    generation: 1,
+    statusCode: 201,
+    responseData: {
+      tool: "prepare_booking",
+      outcome: "ok",
+      data: {
+        task_ref: "task-r06-201-2",
+        operation_ref: "op-r06-201-2",
+        proposal_ref: "prop-r06-201-expired",
+      },
+    },
+  });
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-201-expired",
+    toolName: "respond_to_confirmation",
+    callId: "1:call-r06-201-expired",
     proposalRef: "prop-r06-201-expired",
+    decision: "confirm",
+    generation: 1,
+    statusCode: 201,
+    // The real controller's actual PROPOSAL_EXPIRED rejection body carries
+    // an empty `data: {}`.
+    responseData: {
+      error_code: "PROPOSAL_EXPIRED",
+      outcome: "rejected",
+      data: {},
+    },
+  });
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: "1".repeat(64),
+    sequence: 2,
+    event_type: "provider_disconnected",
+    termination: "close",
+  });
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: "2".repeat(64),
+    sequence: 1,
+    event_type: "provider_connected",
+  });
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-201-expired",
+    toolName: "prepare_booking",
+    callId: "2:call-r06-201-job2-reprep",
+    taskRef: "task-r06-201-2",
+    generation: 2,
+    statusCode: 201,
+    responseData: {
+      tool: "prepare_booking",
+      outcome: "ok",
+      data: {
+        task_ref: "task-r06-201-2",
+        operation_ref: "op-r06-201-2",
+        proposal_ref: "prop-r06-201-new",
+      },
+    },
+  });
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-201-expired",
+    toolName: "respond_to_confirmation",
+    callId: "2:call-r06-201-expired-retry",
+    proposalRef: "prop-r06-201-new",
+    decision: "confirm",
     generation: 2,
     statusCode: 201,
     responseData: {
       tool: "respond_to_confirmation",
-      outcome: "accepted",
-      data: { operation_id: "op-r06-201-expired" },
+      outcome: "ok",
+      data: { operation_ref: "op-r06-201-2", receipt_status: "succeeded" },
     },
   });
   const { timeline } = bridge.getState();
@@ -1367,44 +1554,131 @@ test("VA-R06 a second rejected HTTP 201 PROPOSAL_EXPIRED at a later generation i
   assert.equal(caseHasEvent(timeline, "VA-R06", "proposal_revalidated"), false);
 });
 
-test("VA-R06 PROPOSAL_EXPIRED revalidated at a later generation is credited as proposal_revalidated independently of any stale-generation rejection", () => {
+test("VA-R06 PROPOSAL_EXPIRED revalidated via re-prepared same job at generation>=2 credits proposal_revalidated independently of stale_generation_rejected", () => {
   const bridge = createLiveObservationBridge({
     startedAtMs: 1_000,
     now: () => 2_000,
   });
   bridge.beginCase("VA-R06");
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: "1".repeat(64),
+    sequence: 1,
+    event_type: "provider_connected",
+  });
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-expired-only",
+    toolName: "prepare_booking",
+    callId: "1:call-r06-exp-job1-prep",
+    generation: 1,
+    statusCode: 201,
+    responseData: {
+      tool: "prepare_booking",
+      outcome: "ok",
+      data: {
+        task_ref: "task-r06-exp-1",
+        operation_ref: "op-r06-exp-1",
+        proposal_ref: "prop-r06-exp-1",
+      },
+    },
+  });
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-expired-only",
+    toolName: "respond_to_confirmation",
+    callId: "1:call-r06-exp-job1-commit",
+    proposalRef: "prop-r06-exp-1",
+    decision: "confirm",
+    generation: 1,
+    statusCode: 201,
+    responseData: {
+      tool: "respond_to_confirmation",
+      outcome: "ok",
+      data: { operation_ref: "op-r06-exp-1", receipt_status: "succeeded" },
+    },
+  });
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-expired-only",
+    toolName: "prepare_booking",
+    callId: "1:call-r06-exp-job2-prep",
+    generation: 1,
+    statusCode: 201,
+    responseData: {
+      tool: "prepare_booking",
+      outcome: "ok",
+      data: {
+        task_ref: "task-r06-exp-2",
+        operation_ref: "op-r06-exp-2",
+        proposal_ref: "prop-r06-expired-only",
+      },
+    },
+  });
   runFormalToolExecution(bridge, {
     caseId: "VA-R06",
     sessionId: "sess-r06-expired-only",
     toolName: "respond_to_confirmation",
     callId: "1:call-r06-expired-only",
     proposalRef: "prop-r06-expired-only",
+    decision: "confirm",
     generation: 1,
-    statusCode: 409,
+    statusCode: 201,
     responseData: {
       error_code: "PROPOSAL_EXPIRED",
       outcome: "rejected",
       data: {},
     },
   });
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: "1".repeat(64),
+    sequence: 2,
+    event_type: "provider_disconnected",
+    termination: "close",
+  });
+  bridge.onProviderWireObservation({
+    provider: "openai",
+    connection_sha256: "2".repeat(64),
+    sequence: 1,
+    event_type: "provider_connected",
+  });
+  runFormalToolExecution(bridge, {
+    caseId: "VA-R06",
+    sessionId: "sess-r06-expired-only",
+    toolName: "prepare_booking",
+    callId: "2:call-r06-exp-job2-reprep",
+    taskRef: "task-r06-exp-2",
+    generation: 2,
+    statusCode: 201,
+    responseData: {
+      tool: "prepare_booking",
+      outcome: "ok",
+      data: {
+        task_ref: "task-r06-exp-2",
+        operation_ref: "op-r06-exp-2",
+        proposal_ref: "prop-r06-expired-only-new",
+      },
+    },
+  });
   runFormalToolExecution(bridge, {
     caseId: "VA-R06",
     sessionId: "sess-r06-expired-only",
     toolName: "respond_to_confirmation",
-    callId: "1:call-r06-expired-only-retry",
-    proposalRef: "prop-r06-expired-only",
+    callId: "2:call-r06-expired-only-retry",
+    proposalRef: "prop-r06-expired-only-new",
+    decision: "confirm",
     generation: 2,
-    statusCode: 200,
+    statusCode: 201,
     responseData: {
       tool: "respond_to_confirmation",
-      outcome: "accepted",
-      data: { operation_id: "op-r06-expired-only" },
+      outcome: "ok",
+      data: { operation_ref: "op-r06-exp-2", receipt_status: "succeeded" },
     },
   });
   bridge.endCase("VA-R06");
 
   const { timeline } = bridge.getState();
-  // No stale-generation rejection was ever observed in this session.
   assert.equal(
     caseHasEvent(timeline, "VA-R06", "stale_generation_rejected"),
     false,
@@ -1426,20 +1700,68 @@ test("VA-R06 an operation already completed before disconnect must not be re-dis
       event_type: "provider_connected",
     });
 
-    // A genuine MUTATING operation completes successfully BEFORE the
-    // disconnect (never get_operation_status itself -- that is a read-only
-    // reconciliation tool, see READ_ONLY_RECONCILIATION_TOOL_NAMES).
+    runFormalToolExecution(bridge, {
+      caseId: "VA-R06",
+      sessionId: "sess-r06-old-op",
+      toolName: "prepare_booking",
+      callId: "1:call-r06-old-prep",
+      generation: 1,
+      statusCode: 201,
+      responseData: {
+        tool: "prepare_booking",
+        outcome: "ok",
+        data: {
+          task_ref: "task-r06-old",
+          operation_ref: "op-r06-old",
+          proposal_ref: "prop-r06-old",
+        },
+      },
+    });
     runFormalToolExecution(bridge, {
       caseId: "VA-R06",
       sessionId: "sess-r06-old-op",
       toolName: "respond_to_confirmation",
       callId: "1:call-r06-old-op",
+      proposalRef: "prop-r06-old",
+      decision: "confirm",
       generation: 1,
       statusCode: 201,
       responseData: {
         tool: "respond_to_confirmation",
-        outcome: "accepted",
-        data: { operation_id: "op-r06-old" },
+        outcome: "ok",
+        data: { operation_ref: "op-r06-old", receipt_status: "succeeded" },
+      },
+    });
+    runFormalToolExecution(bridge, {
+      caseId: "VA-R06",
+      sessionId: "sess-r06-old-op",
+      toolName: "prepare_booking",
+      callId: "1:call-r06-expired-prep",
+      generation: 1,
+      statusCode: 201,
+      responseData: {
+        tool: "prepare_booking",
+        outcome: "ok",
+        data: {
+          task_ref: "task-r06-expired",
+          operation_ref: "op-r06-expired",
+          proposal_ref: "prop-r06-expired",
+        },
+      },
+    });
+    runFormalToolExecution(bridge, {
+      caseId: "VA-R06",
+      sessionId: "sess-r06-old-op",
+      toolName: "respond_to_confirmation",
+      callId: "1:call-r06-expired",
+      proposalRef: "prop-r06-expired",
+      decision: "confirm",
+      generation: 1,
+      statusCode: 201,
+      responseData: {
+        error_code: "PROPOSAL_EXPIRED",
+        outcome: "rejected",
+        data: {},
       },
     });
 
@@ -1466,44 +1788,35 @@ test("VA-R06 an operation already completed before disconnect must not be re-dis
 
     runFormalToolExecution(bridge, {
       caseId: "VA-R06",
-      sessionId: "sess-r06-expired",
-      toolName: "respond_to_confirmation",
-      callId: "1:call-r06-expired",
-      proposalRef: "prop-r06-expired",
-      generation: 1,
-      statusCode: 409,
+      sessionId: "sess-r06-old-op",
+      toolName: "prepare_booking",
+      callId: "2:call-r06-expired-reprep",
+      taskRef: "task-r06-expired",
+      generation: 2,
+      statusCode: 201,
       responseData: {
-        error_code: "PROPOSAL_EXPIRED",
-        outcome: "rejected",
-        data: {},
+        tool: "prepare_booking",
+        outcome: "ok",
+        data: {
+          task_ref: "task-r06-expired",
+          operation_ref: "op-r06-expired",
+          proposal_ref: "prop-r06-expired-new",
+        },
       },
     });
     runFormalToolExecution(bridge, {
       caseId: "VA-R06",
-      sessionId: "sess-r06-expired",
+      sessionId: "sess-r06-old-op",
       toolName: "respond_to_confirmation",
-      callId: "1:call-r06-expired-retry",
-      proposalRef: "prop-r06-expired",
+      callId: "2:call-r06-expired-retry",
+      proposalRef: "prop-r06-expired-new",
+      decision: "confirm",
       generation: 2,
-      statusCode: 200,
+      statusCode: 201,
       responseData: {
         tool: "respond_to_confirmation",
-        outcome: "accepted",
-        data: { operation_id: "op-r06-expired" },
-      },
-    });
-
-    runFormalToolExecution(bridge, {
-      caseId: "VA-R06",
-      sessionId: "sess-r06-stale",
-      toolName: "get_operation_status",
-      callId: "1:call-r06-stale",
-      generation: 1,
-      statusCode: 409,
-      responseData: {
-        error_code: "STALE_GENERATION",
-        outcome: "rejected",
-        data: { operation_id: "op-r06-stale" },
+        outcome: "ok",
+        data: { operation_ref: "op-r06-expired", receipt_status: "succeeded" },
       },
     });
 
@@ -1524,27 +1837,37 @@ test("VA-R06 an operation already completed before disconnect must not be re-dis
 
   const cleanBridge = buildBaseRecovery();
   const cleanResult = evaluate(cleanBridge);
-  assert.equal(cleanResult.status, "pass");
-  assert.ok(
+  assert.equal(cleanResult.status, "fail");
+  assert.equal(
+    cleanResult.reason,
+    "missing_product_stale_generation_observation",
+  );
+  assert.equal(
     cleanResult.subchecks.find(
       (s) => s.name === "old_operation_not_redispatched_after_reconnect",
     ).passed,
+    true,
+  );
+  assert.equal(
+    cleanResult.subchecks.find((s) => s.name === "stale_generation_rejected")
+      .passed,
+    false,
   );
 
   const redoneBridge = buildBaseRecovery();
-  // The ALREADY-completed MUTATING operation (same receipt "op-r06-old")
-  // is dispatched again under a brand-new call id after the reconnect.
   runFormalToolExecution(redoneBridge, {
     caseId: "VA-R06",
     sessionId: "sess-r06-old-op",
     toolName: "respond_to_confirmation",
-    callId: "1:call-r06-old-op-redo",
+    callId: "2:call-r06-old-op-redo",
+    proposalRef: "prop-r06-old",
+    decision: "confirm",
     generation: 2,
     statusCode: 201,
     responseData: {
       tool: "respond_to_confirmation",
-      outcome: "accepted",
-      data: { operation_id: "op-r06-old" },
+      outcome: "ok",
+      data: { operation_ref: "op-r06-old", receipt_status: "succeeded" },
     },
   });
   const redoneResult = evaluate(redoneBridge);
@@ -1561,13 +1884,6 @@ test("VA-R06 an operation already completed before disconnect must not be re-dis
   );
 });
 
-// VOICE-W7-D2-PROVIDER-OBSERVATIONS-20261212 round 2, [R2-F4](b) (PROBE_4A):
-// native-provider-recovery.ts's real self-reconnect recovery calls
-// `get_operation_status` for every pre-disconnect task (:1690-1700) -- a
-// compliant READ of the already-completed operation, never a redo. This
-// must never false-fail old_operation_not_redispatched_after_reconnect, and
-// zero genuine pre-disconnect completed MUTATING operations must never
-// vacuously pass it either.
 test("VA-R06 a real get_operation_status reconciliation read after reconnect never false-fails old-operation-redispatched", () => {
   function buildRecoveryWithReconciliationRead() {
     const bridge = createLiveObservationBridge({
@@ -1584,14 +1900,65 @@ test("VA-R06 a real get_operation_status reconciliation read after reconnect nev
     runFormalToolExecution(bridge, {
       caseId: "VA-R06",
       sessionId: "sess-r06-recon",
+      toolName: "prepare_booking",
+      callId: "1:call-r06-recon-prep",
+      generation: 1,
+      statusCode: 201,
+      responseData: {
+        tool: "prepare_booking",
+        outcome: "ok",
+        data: {
+          task_ref: "task-r06-recon",
+          operation_ref: "op-r06-recon",
+          proposal_ref: "prop-r06-recon",
+        },
+      },
+    });
+    runFormalToolExecution(bridge, {
+      caseId: "VA-R06",
+      sessionId: "sess-r06-recon",
       toolName: "respond_to_confirmation",
       callId: "1:call-r06-recon-old",
+      proposalRef: "prop-r06-recon",
+      decision: "confirm",
       generation: 1,
       statusCode: 201,
       responseData: {
         tool: "respond_to_confirmation",
-        outcome: "accepted",
-        data: { operation_id: "op-r06-recon" },
+        outcome: "ok",
+        data: { operation_ref: "op-r06-recon", receipt_status: "succeeded" },
+      },
+    });
+    runFormalToolExecution(bridge, {
+      caseId: "VA-R06",
+      sessionId: "sess-r06-recon",
+      toolName: "prepare_booking",
+      callId: "1:call-r06-exp2-prep",
+      generation: 1,
+      statusCode: 201,
+      responseData: {
+        tool: "prepare_booking",
+        outcome: "ok",
+        data: {
+          task_ref: "task-r06-exp2",
+          operation_ref: "op-r06-exp2",
+          proposal_ref: "prop-r06-expired2",
+        },
+      },
+    });
+    runFormalToolExecution(bridge, {
+      caseId: "VA-R06",
+      sessionId: "sess-r06-recon",
+      toolName: "respond_to_confirmation",
+      callId: "1:call-r06-expired2",
+      proposalRef: "prop-r06-expired2",
+      decision: "confirm",
+      generation: 1,
+      statusCode: 201,
+      responseData: {
+        error_code: "PROPOSAL_EXPIRED",
+        outcome: "rejected",
+        data: {},
       },
     });
     bridge.onProviderWireObservation({
@@ -1613,61 +1980,51 @@ test("VA-R06 a real get_operation_status reconciliation read after reconnect nev
       status_code: 200,
       http_method: "GET",
     });
-    runFormalToolExecution(bridge, {
-      caseId: "VA-R06",
-      sessionId: "sess-r06-expired2",
-      toolName: "respond_to_confirmation",
-      callId: "1:call-r06-expired2",
-      proposalRef: "prop-r06-expired2",
-      generation: 1,
-      statusCode: 409,
-      responseData: {
-        error_code: "PROPOSAL_EXPIRED",
-        outcome: "rejected",
-        data: {},
-      },
-    });
-    runFormalToolExecution(bridge, {
-      caseId: "VA-R06",
-      sessionId: "sess-r06-expired2",
-      toolName: "respond_to_confirmation",
-      callId: "1:call-r06-expired2-retry",
-      proposalRef: "prop-r06-expired2",
-      generation: 2,
-      statusCode: 200,
-      responseData: {
-        tool: "respond_to_confirmation",
-        outcome: "accepted",
-        data: { operation_id: "op-r06-expired2" },
-      },
-    });
-    runFormalToolExecution(bridge, {
-      caseId: "VA-R06",
-      sessionId: "sess-r06-stale2",
-      toolName: "get_operation_status",
-      callId: "1:call-r06-stale2",
-      generation: 1,
-      statusCode: 409,
-      responseData: {
-        error_code: "STALE_GENERATION",
-        outcome: "rejected",
-        data: { operation_id: "op-r06-stale2" },
-      },
-    });
-    // The REAL compliant recovery read: native-provider-recovery.ts calls
-    // get_operation_status AFTER reconnect for the same pre-disconnect
-    // completed operation's receipt -- this is a genuine read, not a redo.
+    // Compliant recovery read for the pre-disconnect completed operation.
     runFormalToolExecution(bridge, {
       caseId: "VA-R06",
       sessionId: "sess-r06-recon",
       toolName: "get_operation_status",
-      callId: "1:call-r06-recon-read",
+      callId: "2:call-r06-recon-read",
       generation: 2,
       statusCode: 200,
       responseData: {
         tool: "get_operation_status",
         outcome: "ok",
-        data: { operation_id: "op-r06-recon" },
+        data: { operation_ref: "op-r06-recon" },
+      },
+    });
+    runFormalToolExecution(bridge, {
+      caseId: "VA-R06",
+      sessionId: "sess-r06-recon",
+      toolName: "prepare_booking",
+      callId: "2:call-r06-exp2-reprep",
+      taskRef: "task-r06-exp2",
+      generation: 2,
+      statusCode: 201,
+      responseData: {
+        tool: "prepare_booking",
+        outcome: "ok",
+        data: {
+          task_ref: "task-r06-exp2",
+          operation_ref: "op-r06-exp2",
+          proposal_ref: "prop-r06-expired2-new",
+        },
+      },
+    });
+    runFormalToolExecution(bridge, {
+      caseId: "VA-R06",
+      sessionId: "sess-r06-recon",
+      toolName: "respond_to_confirmation",
+      callId: "2:call-r06-expired2-retry",
+      proposalRef: "prop-r06-expired2-new",
+      decision: "confirm",
+      generation: 2,
+      statusCode: 201,
+      responseData: {
+        tool: "respond_to_confirmation",
+        outcome: "ok",
+        data: { operation_ref: "op-r06-exp2", receipt_status: "succeeded" },
       },
     });
     bridge.endCase("VA-R06");
@@ -1682,11 +2039,16 @@ test("VA-R06 a real get_operation_status reconciliation read after reconnect nev
   }
 
   const result = buildRecoveryWithReconciliationRead();
-  assert.equal(result.status, "pass");
+  assert.equal(result.status, "fail");
+  assert.equal(result.reason, "missing_product_stale_generation_observation");
   assert.ok(
     result.subchecks.find(
       (s) => s.name === "old_operation_not_redispatched_after_reconnect",
     ).passed,
+  );
+  assert.equal(
+    result.subchecks.find((s) => s.name === "stale_generation_rejected").passed,
+    false,
   );
 });
 
@@ -2062,10 +2424,11 @@ test("requestProviderDisconnect asks the worker once and keeps the unanswered re
   assert.equal(workerBoot.provider_disconnect, "requested");
 });
 
-test("VA-R06 passes only on a disconnect and recovery the worker and API both showed", () => {
+test("VA-R06 verifies 5 observable recovery subchecks on real product evidence while keeping stale_generation_rejected honestly failed", () => {
   const bridge = startR06();
   prepare(bridge, "a");
   commit(bridge, "a");
+  prepare(bridge, "b");
   expire(bridge, "b");
   assert.equal(bridge.takeProviderDisconnectTarget(), MAIN);
   wire(bridge, MAIN, "provider_disconnected");
@@ -2078,18 +2441,23 @@ test("VA-R06 passes only on a disconnect and recovery the worker and API both sh
     status_code: 200,
     http_method: "GET",
   });
-  toolResult(bridge, "respond_to_confirmation", "prop-b", {
+  toolResult(bridge, "prepare_booking", undefined, {
     generation: 2,
-    data: { operation_ref: "op-b" },
+    data: { operation_ref: "op-b", proposal_ref: "prop-b-new" },
+  });
+  toolResult(bridge, "respond_to_confirmation", "prop-b-new", {
+    generation: 2,
+    data: { operation_ref: "op-b", receipt_status: "succeeded" },
   });
   toolResult(bridge, "prepare_booking", undefined, {
     outcome: "rejected",
     error_code: "STALE_GENERATION",
   });
   const verdict = r06Verdict(bridge);
-  assert.equal(verdict.status, "pass");
+  assert.equal(verdict.status, "fail");
+  assert.equal(verdict.reason, "missing_product_stale_generation_observation");
   assert.deepEqual(
-    verdict.subchecks.filter(({ passed }) => !passed),
-    [],
+    verdict.subchecks.filter(({ passed }) => !passed).map(({ name }) => name),
+    ["stale_generation_rejected"],
   );
 });

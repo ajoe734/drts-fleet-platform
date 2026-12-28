@@ -1,0 +1,184 @@
+name: Shared Dev Finish-Line Acceptance (F11/F14/F18)
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_runtime_sha:
+        description: "Optional 40-char SHA expected on shared dev"
+        required: false
+        type: string
+  push:
+    branches:
+      - finish-line/shared-dev-f11-f14-f18-20261226
+    paths:
+      - .github/workflows/shared-dev-finish-line-acceptance.yml
+      - tests/e2e/finish-line-20261226/**
+      - tests/unit/finish-line-20261226/**
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+
+concurrency:
+  group: shared-dev-finish-line-acceptance
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CI: true
+      DEV_GCP_PROJECT_ID: ${{ vars.DEV_GCP_PROJECT_ID }}
+      DRTS_DEV_API_ORIGIN: ${{ vars.DEV_CONTROL_PLANE_API_ORIGIN }}
+      DRTS_DEV_BANK_CONSOLE_ORIGIN: https://drts-dev-bank-console-web-r6ykdme3wa-uc.a.run.app
+      DRTS_DEV_CHANNEL_PARTNER_ORIGIN: ${{ vars.DEV_CHANNEL_PARTNER_PORTAL_ORIGIN }}
+      DRTS_DEV_OPS_CONSOLE_ORIGIN: ${{ vars.DEV_OPS_CONSOLE_ORIGIN }}
+      DRTS_DEV_PLATFORM_ADMIN_ORIGIN: ${{ vars.DEV_PLATFORM_ADMIN_ORIGIN }}
+      DRTS_DEV_BANK_CODE: acme
+      EXPECTED_RUNTIME_SHA: ${{ github.event.inputs.expected_runtime_sha || '' }}
+      FINISH_LINE_OUT_DIR: .artifacts/finish-line-20261226
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run offline unit tests
+        run: pnpm exec vitest run tests/unit/finish-line-20261226/run-finish-line-acceptance.test.ts
+
+      - name: Refuse overlap with active dev deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for status in requested waiting pending queued in_progress; do
+            count="$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/deploy-dev.yml/runs?status=${status}&per_page=1" --jq '.workflow_runs | arrays | length')"
+            if [[ "$count" != "0" ]]; then
+              echo "::error::deploy-dev.yml has a run with status ${status}; aborting."
+              exit 1
+            fi
+          done
+
+      - name: Authenticate via dev WIF
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+
+      - name: Collect non-secret Secret Manager names
+        run: |
+          set -euo pipefail
+          gcloud secrets list --project="$DEV_GCP_PROJECT_ID" --format="value(name)" | sort > "$RUNNER_TEMP/secret-names.txt"
+          echo "SECRET_NAMES_FILE=$RUNNER_TEMP/secret-names.txt" >> "$GITHUB_ENV"
+
+      - name: Mint Cloud Run ID token — api
+        id: tok_api
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: ${{ vars.DEV_CONTROL_PLANE_API_ORIGIN }}
+          id_token_include_email: true
+
+      - name: Mint Cloud Run ID token — bank console
+        id: tok_bank
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: https://drts-dev-bank-console-web-r6ykdme3wa-uc.a.run.app
+          id_token_include_email: true
+
+      - name: Mint Cloud Run ID token — channel partner portal
+        id: tok_channel
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: ${{ vars.DEV_CHANNEL_PARTNER_PORTAL_ORIGIN }}
+          id_token_include_email: true
+
+      - name: Mint Cloud Run ID token — ops console
+        id: tok_ops
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+          token_format: id_token
+          id_token_audience: ${{ vars.DEV_OPS_CONSOLE_ORIGIN }}
+          id_token_include_email: true
+
+      - name: Exchange tenant admin and ops sessions
+        env:
+          GOOGLE_ID_TOKEN: ${{ steps.tok_api.outputs.id_token }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$GOOGLE_ID_TOKEN"
+          for pair in "TENANT_ADMIN_SESSION_TOKEN:10000000-0000-0000-0000-000000000901" "TENANT_OPS_SESSION_TOKEN:10000000-0000-0000-0000-000000000902"; do
+            env_name="${pair%%:*}"
+            actor_id="${pair##*:}"
+            resp="$(curl --silent --show-error --write-out '\n%{http_code}' \
+              --request POST "${DRTS_DEV_API_ORIGIN}/api/auth/token" \
+              --header 'content-type: application/json' \
+              --header "x-drts-google-id-token: ${GOOGLE_ID_TOKEN}" \
+              --header 'x-actor-type: tenant_admin' \
+              --header "x-actor-id: ${actor_id}" \
+              --header 'x-realm: tenant' \
+              --header 'x-tenant-id: 10000000-0000-0000-0000-000000000201' \
+              --data '{}')"
+            code="$(echo "$resp" | tail -n 1)"
+            body="$(echo "$resp" | sed '$d')"
+            if [[ "$code" -lt 200 || "$code" -ge 300 ]]; then
+              echo "::warning::Session exchange for ${env_name} returned HTTP ${code}"
+              continue
+            fi
+            tok="$(jq -r '.token // empty' <<<"$body")"
+            if [[ -n "$tok" ]]; then
+              echo "::add-mask::$tok"
+              printf '%s=%s\n' "$env_name" "$tok" >> "$GITHUB_ENV"
+            fi
+          done
+
+      - name: Run consolidated shared-dev finish-line acceptance
+        env:
+          API_ID_TOKEN: ${{ steps.tok_api.outputs.id_token }}
+          BANK_ID_TOKEN: ${{ steps.tok_bank.outputs.id_token }}
+          CHANNEL_ID_TOKEN: ${{ steps.tok_channel.outputs.id_token }}
+          OPS_ID_TOKEN: ${{ steps.tok_ops.outputs.id_token }}
+          DRIVER_SESSION_TOKEN: ${{ secrets.DRTS_OPERATIONAL_DRIVER_SESSION_TOKEN }}
+        run: node tests/e2e/finish-line-20261226/run-finish-line-acceptance.mjs
+
+      - name: Upload sanitized receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: finish-line-shared-dev-receipt-${{ github.run_id }}
+          path: .artifacts/finish-line-20261226/
+          if-no-files-found: warn
+          retention-days: 30

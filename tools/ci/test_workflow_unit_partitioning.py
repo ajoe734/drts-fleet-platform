@@ -146,13 +146,15 @@ class CiFeatUnitPartitioningTests(unittest.TestCase):
 
 
 class RootUnitDelegationTests(unittest.TestCase):
-    """CI-DEDUPE-ROOT-UNIT-20261111: the root unit suite runs once per
-    non-draft PR to dev -- in ci-integ "Unit tests" -- instead of in both
-    workflows. ci.yml keeps it for PRs to main, drafts and pushes."""
+    """CI-DEDUPE-ROOT-UNIT-20261111 + CI-FULL-RUN-AFTER-REVIEW-20261226:
+    the root unit suite runs once per non-draft PR to dev -- in ci-integ
+    "Unit tests" -- instead of in both workflows. Draft PRs run fast checks
+    only (`run_full_ci == 'false'`). ci.yml keeps it for PRs to main, pushes
+    and workflow_dispatch."""
 
+    FULL_CI_GUARD = "needs.scope.outputs.run_full_ci == 'true'"
     DEV_PR_SKIP = (
-        "github.event_name != 'pull_request' || github.base_ref != 'dev' "
-        "|| github.event.pull_request.draft"
+        "github.event_name != 'pull_request' || github.base_ref != 'dev'"
     )
     GATES = (
         "tools/ci/verify_partner_notification_postgres_gate.py unit-test-results.json",
@@ -165,9 +167,15 @@ class RootUnitDelegationTests(unittest.TestCase):
         self.feat = CI_FEAT.read_text(encoding="utf-8")
         self.integ = CI_INTEG.read_text(encoding="utf-8")
 
-    def test_ci_feat_root_unit_skips_only_non_draft_dev_prs(self) -> None:
+    def test_ci_feat_root_unit_skips_drafts_and_non_draft_dev_prs(self) -> None:
         block = job_block(self.feat, "product_root_unit")
+        self.assertIn(self.FULL_CI_GUARD, block)
         self.assertIn(self.DEV_PR_SKIP, block)
+
+    def test_ci_feat_api_and_smoke_gate_on_run_full_ci(self) -> None:
+        for job in ("product_api_unit", "product_smoke_acceptance"):
+            with self.subTest(job=job):
+                self.assertIn(self.FULL_CI_GUARD, job_block(self.feat, job))
 
     def test_ci_feat_smoke_still_runs_and_checks_the_delegated_result(self) -> None:
         block = job_block(self.feat, "product_smoke_acceptance")

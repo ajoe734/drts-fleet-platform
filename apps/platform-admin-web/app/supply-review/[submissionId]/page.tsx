@@ -29,6 +29,8 @@ import {
   buildDocumentRows,
   buildSideBySideDiff,
   classifySupplyReviewError,
+  filterDiffRows,
+  getDiffRowState,
   getReasonCodes,
   mapSubmissionToTypeZh,
   type DiffRow,
@@ -250,12 +252,10 @@ export default function SupplyReviewDetailPage() {
     ],
   );
 
-  const displayedDiffRows = useMemo(() => {
-    if (onlyDiff) {
-      return diffRows.filter((r) => r.changed);
-    }
-    return diffRows;
-  }, [diffRows, onlyDiff]);
+  const displayedDiffRows = useMemo(
+    () => (onlyDiff ? filterDiffRows(diffRows) : diffRows),
+    [diffRows, onlyDiff],
+  );
 
   // VQ-2 Documents table generated strictly from server payload
   const docRows: DocumentRow[] = useMemo(
@@ -653,54 +653,62 @@ export default function SupplyReviewDetailPage() {
                   {t("supplyReview.detail.colCanonical")}
                 </div>
 
-                {displayedDiffRows.map((r, i) => (
-                  <React.Fragment key={i}>
-                    <div
-                      style={{
-                        padding: "9px 10px",
-                        borderBottom: `1px solid ${theme.border}`,
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                      }}
-                    >
-                      {r.changed && (
-                        <span
-                          style={{
-                            width: 6,
-                            height: 6,
-                            borderRadius: 3,
-                            backgroundColor: theme.accent,
-                          }}
-                        />
-                      )}
-                      {r.label}
-                    </div>
-                    <div
-                      style={{
-                        padding: "9px 10px",
-                        borderBottom: `1px solid ${theme.border}`,
-                        fontFamily: theme.monoFamily,
-                        backgroundColor: r.changed
-                          ? theme.accentBg
-                          : "transparent",
-                        fontWeight: r.changed ? 700 : 400,
-                      }}
-                    >
-                      {r.submitted}
-                    </div>
-                    <div
-                      style={{
-                        padding: "9px 10px",
-                        borderBottom: `1px solid ${theme.border}`,
-                        fontFamily: theme.monoFamily,
-                        color: theme.textMuted,
-                      }}
-                    >
-                      {r.canonical}
-                    </div>
-                  </React.Fragment>
-                ))}
+                {displayedDiffRows.map((r, i) => {
+                  const state = getDiffRowState(r);
+                  const isDifferent = state === "different";
+                  return (
+                    <React.Fragment key={i}>
+                      <div
+                        data-diff-state={state}
+                        style={{
+                          padding: "9px 10px",
+                          borderBottom: `1px solid ${theme.border}`,
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                        }}
+                      >
+                        {isDifferent && (
+                          <span
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: 3,
+                              backgroundColor: theme.accent,
+                            }}
+                          />
+                        )}
+                        {r.label}
+                      </div>
+                      <div
+                        style={{
+                          padding: "9px 10px",
+                          borderBottom: `1px solid ${theme.border}`,
+                          fontFamily: theme.monoFamily,
+                          backgroundColor: isDifferent
+                            ? theme.accentBg
+                            : "transparent",
+                          fontWeight: isDifferent ? 700 : 400,
+                        }}
+                      >
+                        {r.submitted}
+                      </div>
+                      <div
+                        style={{
+                          padding: "9px 10px",
+                          borderBottom: `1px solid ${theme.border}`,
+                          fontFamily:
+                            state === "not_provided"
+                              ? "inherit"
+                              : theme.monoFamily,
+                          color: theme.textMuted,
+                        }}
+                      >
+                        {r.canonical}
+                      </div>
+                    </React.Fragment>
+                  );
+                })}
               </div>
             )}
           </CanvasCard>

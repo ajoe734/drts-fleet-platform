@@ -28,6 +28,16 @@ export function getDriverEarningsStatement(
   );
 }
 
+// Preserve the signed path and query byte for byte.
+export function driverStatementDownloadUrl(
+  url: string,
+  apiBase: string,
+): string {
+  if (!/^\/(?:api\/)?downloads\/report\//.test(url)) return url;
+  const base = apiBase.trim().replace(/\/+$/, "").replace(/\/api$/, "");
+  return base + (url.startsWith("/api/") ? url : "/api" + url);
+}
+
 export type DriverStatementDownload =
   | { state: "ready"; url: string }
   | { state: "missing" | "expired" | "unavailable"; url: null };

@@ -3,6 +3,7 @@ import {
   clearDriverJobsSnapshot,
   setDriverJobsCacheSession,
 } from "./driver-jobs-cache";
+import { driverClientOptions } from "./driver-fetch";
 /**
  * Driver App API client factory and token lifecycle authority.
  *
@@ -25,7 +26,9 @@ import type {
   DriverForwardedOrderRejectCommand,
   DriverTaskRecord,
   ForwardedDriverActionResponse,
+  UiRefreshMetadata,
   UnifiedDriverTaskListResponse,
+  UnifiedDriverTaskView,
 } from "@drts/contracts";
 
 import {
@@ -98,7 +101,7 @@ export const driverStorage = {
   },
 };
 
-const publicClient = createPublicClient(API_URL);
+const publicClient = createPublicClient(API_URL, driverClientOptions);
 
 let client: ApiClient | null = null;
 let driverClientProxy: ApiClient | null = null;
@@ -144,6 +147,8 @@ export type PendingDriverTaskCompletion = {
   command: DriverCompleteTaskCommand;
   createdAt: string;
   updatedAt: string;
+  /** Who completed the trip. Missing on records saved by older app versions. */
+  driverId?: string;
 };
 
 export type DriverAuthState =
@@ -177,9 +182,13 @@ function applySession(
   }
   provisionedSession = session;
   client = session
-    ? createDriverBearerClient(API_URL, session.accessToken)
+    ? createDriverBearerClient(
+        API_URL,
+        session.accessToken,
+        driverClientOptions,
+      )
     : DEV_DRIVER_ID
-      ? createDriverClient(API_URL, DEV_DRIVER_ID)
+      ? createDriverClient(API_URL, DEV_DRIVER_ID, driverClientOptions)
       : null;
   setDriverLocaleOwner(nextDriverId);
   setDriverJobsCacheSession(nextDriverId, options);
@@ -725,13 +734,40 @@ async function clearStoredSession(
   await clearProtectedCachedData(options);
 }
 
+// Storing a completion and removing one run one after the other, so a removal
+// never deletes a completion that was stored after it looked.
+let pendingCompletionWrite: Promise<unknown> = Promise.resolve();
+
+function runPendingCompletionWrite<T>(write: () => Promise<T>): Promise<T> {
+  const result = pendingCompletionWrite.then(write);
+  pendingCompletionWrite = result.catch(() => undefined);
+  return result;
+}
+
 async function persistPendingDriverTaskCompletion(
   pending: PendingDriverTaskCompletion,
 ): Promise<void> {
-  await driverStorage.setItemAsync(
-    DRIVER_PENDING_TASK_COMPLETION_KEY,
-    JSON.stringify(pending),
+  await runPendingCompletionWrite(() =>
+    driverStorage.setItemAsync(
+      DRIVER_PENDING_TASK_COMPLETION_KEY,
+      JSON.stringify(pending),
+    ),
   );
+}
+
+function parsePendingDriverTaskCompletion(
+  raw: string,
+): PendingDriverTaskCompletion | null {
+  try {
+    const pending = JSON.parse(raw) as PendingDriverTaskCompletion | null;
+    return pending?.taskId?.trim() &&
+      pending.requestId?.trim() &&
+      pending.command?.completedAt
+      ? pending
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 async function loadPendingDriverTaskCompletion(): Promise<PendingDriverTaskCompletion | null> {
@@ -742,25 +778,36 @@ async function loadPendingDriverTaskCompletion(): Promise<PendingDriverTaskCompl
     return null;
   }
 
-  try {
-    const pending = JSON.parse(raw) as PendingDriverTaskCompletion;
-    if (
-      !pending.taskId?.trim() ||
-      !pending.requestId?.trim() ||
-      !pending.command?.completedAt
-    ) {
-      throw new Error("Pending driver task completion payload is incomplete.");
-    }
-
-    return pending;
-  } catch {
-    await driverStorage.deleteItemAsync(DRIVER_PENDING_TASK_COMPLETION_KEY);
-    return null;
+  const pending = parsePendingDriverTaskCompletion(raw);
+  if (!pending) {
+    await runPendingCompletionWrite(async () => {
+      const stored = await driverStorage.getItemAsync(
+        DRIVER_PENDING_TASK_COMPLETION_KEY,
+      );
+      if (stored === raw) {
+        await driverStorage.deleteItemAsync(DRIVER_PENDING_TASK_COMPLETION_KEY);
+      }
+    });
   }
+  return pending;
 }
 
-async function clearPendingDriverTaskCompletion(): Promise<void> {
-  await driverStorage.deleteItemAsync(DRIVER_PENDING_TASK_COMPLETION_KEY);
+/** Removes this completion only. Another task's or a newer one stays stored. */
+async function clearPendingDriverTaskCompletion(
+  settled: Pick<PendingDriverTaskCompletion, "taskId" | "requestId">,
+): Promise<void> {
+  await runPendingCompletionWrite(async () => {
+    const raw = await driverStorage.getItemAsync(
+      DRIVER_PENDING_TASK_COMPLETION_KEY,
+    );
+    const stored = raw ? parsePendingDriverTaskCompletion(raw) : null;
+    if (
+      stored?.taskId === settled.taskId &&
+      stored.requestId === settled.requestId
+    ) {
+      await driverStorage.deleteItemAsync(DRIVER_PENDING_TASK_COMPLETION_KEY);
+    }
+  });
 }
 
 async function persistSession(
@@ -940,7 +987,11 @@ export async function revokeDriverDeviceBinding(): Promise<void> {
 
   try {
     const session = provisionedSession;
-    const bearerClient = createDriverBearerClient(API_URL, session.accessToken);
+    const bearerClient = createDriverBearerClient(
+      API_URL,
+      session.accessToken,
+      driverClientOptions,
+    );
     await bearerClient.revokeDriverDeviceBinding({
       bindingId: session.bindingId,
       deviceId: session.deviceId,
@@ -959,6 +1010,74 @@ export async function getPendingDriverTaskCompletion(): Promise<PendingDriverTas
   return loadPendingDriverTaskCompletion();
 }
 
+export type DriverTaskCompletionReadback = {
+  /** The stored completion as it was before the task read started. */
+  pending: PendingDriverTaskCompletion;
+  /** The driver the tasks were read for. */
+  driverId: string | null;
+  /** Tasks from a successful server read, never from the saved list. */
+  tasks: ReadonlyArray<DriverTaskRecord | UnifiedDriverTaskView>;
+  refresh?: UiRefreshMetadata | null;
+};
+
+function isLiveServerRead(refresh: UiRefreshMetadata | null | undefined) {
+  return (
+    !refresh ||
+    (refresh.dataFreshness === "fresh" &&
+      refresh.source !== "cache" &&
+      refresh.source !== "static")
+  );
+}
+
+function readbackConfirmsCompletion({
+  pending,
+  driverId,
+  tasks,
+  refresh,
+}: DriverTaskCompletionReadback): boolean {
+  if (
+    !driverId ||
+    !isDriverIdentityProvisioned() ||
+    getDriverId() !== driverId ||
+    (pending.driverId && pending.driverId !== driverId) ||
+    !isLiveServerRead(refresh)
+  ) {
+    return false;
+  }
+  return tasks.some((task) => {
+    if (task.taskId !== pending.taskId || !isLiveServerRead(task.refresh)) {
+      return false;
+    }
+    // The unified list carries no driver id: the server returns the signed-in
+    // driver's tasks only.
+    return "orderDomain" in task
+      ? task.orderDomain === "owned" && task.localStatus === "completed"
+      : task.driverId === driverId &&
+          (!task.sourcePlatform || task.sourcePlatform === "drts") &&
+          task.status === "completed";
+  });
+}
+
+/**
+ * The server can complete a trip whose reply never arrives. Once a later read
+ * shows that task completed, the stored completion has nothing left to send
+ * and is removed without another request. Returns what still waits to be sent.
+ */
+export async function settlePendingDriverTaskCompletion(
+  readback: DriverTaskCompletionReadback,
+): Promise<PendingDriverTaskCompletion | null> {
+  if (!readbackConfirmsCompletion(readback)) {
+    return readback.pending;
+  }
+  try {
+    await clearPendingDriverTaskCompletion(readback.pending);
+    return await loadPendingDriverTaskCompletion();
+  } catch {
+    // Storage is unavailable. The next read tries again.
+    return readback.pending;
+  }
+}
+
 let pendingCompletionInFlight: {
   requestId: string;
   promise: Promise<DriverTaskRecord>;
@@ -975,7 +1094,7 @@ async function postPendingDriverTaskCompletion(
         headers: getReplayHeaders(pending.requestId),
       },
     );
-    await clearPendingDriverTaskCompletion();
+    await clearPendingDriverTaskCompletion(pending);
     return task;
   } catch (error) {
     if (await recoverDriverSessionFromApiError(error)) {
@@ -983,7 +1102,7 @@ async function postPendingDriverTaskCompletion(
     }
 
     if (isTerminalDriverCompletionError(error)) {
-      await clearPendingDriverTaskCompletion();
+      await clearPendingDriverTaskCompletion(pending);
     }
 
     throw error;
@@ -1096,6 +1215,7 @@ export async function submitDriverTaskCompletion(
     command,
     createdAt: now,
     updatedAt: now,
+    ...(isDriverIdentityProvisioned() ? { driverId: getDriverId() } : {}),
   };
   await persistPendingDriverTaskCompletion(pending);
 

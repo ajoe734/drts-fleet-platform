@@ -1,9 +1,40 @@
+import { normalizeHost } from "./embed-security";
+
 export type FallbackEntry = {
   url: string;
   hostLabel: string;
 };
 
 const STANDALONE_FALLBACK_URL_ENV = "REFERRAL_EMBED_STANDALONE_URL";
+const UNKNOWN_ENTRY_HOST_PLACEHOLDER = "unknown-host";
+
+export function normalizeFallbackEntryHost(
+  value: string | null | undefined,
+): string | null {
+  const trimmed = value?.trim();
+  if (!trimmed || trimmed.includes("@")) {
+    return null;
+  }
+
+  const normalized = normalizeHost(trimmed);
+  if (!normalized || normalized === UNKNOWN_ENTRY_HOST_PLACEHOLDER) {
+    return null;
+  }
+
+  return normalized;
+}
+
+export function resolveTransportEntryHost(input: {
+  requestedEntryHost?: string | null | undefined;
+  sessionEntryHost?: string | null | undefined;
+  registeredEntryHost?: string | null | undefined;
+}): string | null {
+  return (
+    normalizeFallbackEntryHost(input.requestedEntryHost) ??
+    normalizeFallbackEntryHost(input.sessionEntryHost) ??
+    normalizeFallbackEntryHost(input.registeredEntryHost)
+  );
+}
 
 // The fallback screen only makes sense if it can actually leave this host — a
 // destination that resolves back to the current embed host would recreate the
@@ -35,8 +66,9 @@ export function resolveStandaloneFallbackEntry(input: {
 
   parsed.searchParams.set("ref_source", "referral_embed_fallback");
   parsed.searchParams.set("ref_entry_slug", input.entrySlug);
-  if (input.entryHost) {
-    parsed.searchParams.set("ref_entry_host", input.entryHost);
+  const entryHost = normalizeFallbackEntryHost(input.entryHost);
+  if (entryHost) {
+    parsed.searchParams.set("ref_entry_host", entryHost);
   }
 
   return { url: parsed.toString(), hostLabel: parsed.host };

@@ -60,7 +60,7 @@
     "test:security:iam-negative-matrix": "./tests/security/run-iam-negative-matrix.sh",
     "test:unit": "vitest run --exclude tests/integration/unattended-voice-postgres.integration.test.ts --exclude \"tests/integration/system-remediation/sr-leave-be-001/**\" --exclude tests/e2e/system-remediation/sr-host-fe-001/host-api-sql-acceptance.test.ts",
     "typecheck": "pnpm typecheck:root && turbo run typecheck --concurrency=${DRTS_TURBO_CONCURRENCY:-2}",
-    "typecheck:root": "tsc -p tsconfig.json --noEmit",
+    "typecheck:root": "node --max-old-space-size=6144 ./node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
     "verify:internal-key-exceptions": "python3 operations/security/verify-internal-key-exceptions.py"
   },
   "lint-staged": {

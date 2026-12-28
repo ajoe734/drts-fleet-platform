@@ -782,3 +782,286 @@ describe("UV-EXEC-029-DEV: single-field counterexamples through both entry point
     });
   });
 });
+
+const DRILLS = [
+  { field: "staffing_callback_drill_evidence", label: "STAFFING_CALLBACK_DRILL" },
+  { field: "kill_switch_rollback_drill_evidence", label: "KILL_SWITCH_ROLLBACK_DRILL" },
+] as const;
+
+describe.each(DRILLS)("UV-EXEC-029-DEV-3: calendar dates of $field", ({ field, label }) => {
+  const NOW = "2026-03-03T00:00:00Z";
+  const MAX_DRILL_AGE_HOURS = 720;
+  const INVALID = [`${label}_DATE_MISSING_OR_INVALID`];
+
+  /** Failures of validateDrills when only this drill's date changes; the other drill stays compliant. */
+  function failuresFor(drillDate: unknown, now = NOW) {
+    const clock = new Date(now);
+    const compliantDate = new Date(clock.getTime() - 24 * 3600_000).toISOString();
+    const evidence: any = buildValidEvidence();
+    for (const drill of DRILLS) evidence[drill.field].drill_date = compliantDate;
+    expect(validateDrills(evidence, MAX_DRILL_AGE_HOURS, clock)).toEqual([]);
+    evidence[field].drill_date = drillDate;
+    return validateDrills(evidence, MAX_DRILL_AGE_HOURS, clock);
+  }
+
+  it.each([
+    "2026-02-29T12:00:00Z",
+    "2026-02-30T12:00:00Z",
+    "2026-02-31T12:00:00Z",
+    "2026-02-30",
+    "2026-02-30T12:00:00",
+    "2026-02-30T12:00:00.500Z",
+    "2026-02-30T12:00:00+0800",
+    "2026-02-30 12:00:00+08:00",
+    // The UTC instant of this one is 2026-02-28T18:00:00Z, but the day it names does not exist.
+    "2026-02-29T02:00:00+08:00",
+  ])("rejects the nonexistent day in %s", (drillDate) => {
+    expect(failuresFor(drillDate)).toEqual(INVALID);
+  });
+
+  it.each([
+    ["2026-04-31", "2026-05-02"],
+    ["2026-06-31", "2026-07-02"],
+    ["2026-09-31", "2026-10-02"],
+    ["2026-11-31", "2026-12-02"],
+    ["2027-02-29", "2027-03-02"],
+    ["2028-02-30", "2028-03-02"],
+    ["2100-02-29", "2100-03-02"],
+  ])("rejects the invalid month end %s", (day, nowDay) => {
+    expect(failuresFor(`${day}T12:00:00Z`, `${nowDay}T00:00:00Z`)).toEqual(INVALID);
+  });
+
+  it.each([
+    ["2026-01-31", "2026-02-01"],
+    ["2026-02-28", "2026-03-01"],
+    ["2026-03-31", "2026-04-01"],
+    ["2026-04-30", "2026-05-01"],
+    ["2026-05-31", "2026-06-01"],
+    ["2026-06-30", "2026-07-01"],
+    ["2026-07-31", "2026-08-01"],
+    ["2026-08-31", "2026-09-01"],
+    ["2026-09-30", "2026-10-01"],
+    ["2026-10-31", "2026-11-01"],
+    ["2026-11-30", "2026-12-01"],
+    ["2026-12-31", "2027-01-01"],
+    ["2028-02-29", "2028-03-01"],
+    ["2000-02-29", "2000-03-01"],
+  ])("accepts the last day of the month %s", (day, nextDay) => {
+    expect(failuresFor(`${day}T12:00:00Z`, `${nextDay}T00:00:00Z`)).toEqual([]);
+  });
+
+  it.each([
+    "2026-02-28",
+    "2026-02-28T12:00Z",
+    "2026-02-28T12:00:00",
+    "2026-02-28T12:00:00.123456Z",
+    "2026-02-28t12:00:00z",
+    "2026-02-28T12:00:00+0800",
+    "2026-02-28 12:00:00+08:00",
+    "2026-02-28T24:00:00Z",
+  ])("still accepts the ISO-8601 form %s", (drillDate) => {
+    expect(failuresFor(drillDate)).toEqual([]);
+  });
+
+  it.each([
+    ["a missing date", undefined],
+    ["null", null],
+    ["an empty string", ""],
+    ["a number", Date.parse("2026-02-28T12:00:00Z")],
+    ["day zero", "2026-02-00T12:00:00Z"],
+    ["day 32", "2026-01-32T12:00:00Z"],
+    ["month 13", "2025-13-01T12:00:00Z"],
+    ["hour 25", "2026-02-28T25:00:00Z"],
+    ["an offset of 99:99", "2026-02-28T12:00:00+99:99"],
+    // Date.parse accepts everything below and may read another day than the one written.
+    ["an offset of 24 hours after a space", "2026-02-28 12:00:00+24:00"],
+    ["an offset of 60 minutes after a space", "2026-02-28 12:00:00+0860"],
+    ["a nonexistent day without zero padding", "2026-2-30"],
+    ["a nonexistent day with slashes", "2026/02/30"],
+    ["a nonexistent day in English", "Feb 30 2026 12:00:00 GMT"],
+    ["text before the date", "around 2026-02-30"],
+    ["a month name after the date", "2026-02-28 Mar"],
+  ])("rejects %s", (_name, drillDate) => {
+    expect(failuresFor(drillDate)).toEqual(INVALID);
+  });
+
+  it.each([
+    {
+      verdict: "in range",
+      instant: "2026-02-28T18:00:00.000Z",
+      forms: ["2026-02-28T18:00:00Z", "2026-03-01T02:00:00+08:00", "2026-02-28T13:00:00-05:00", "2026-03-01T02:00:00+0800"],
+      failures: [],
+    },
+    {
+      verdict: "exactly at the age limit",
+      instant: "2026-02-01T00:00:00.000Z",
+      forms: ["2026-02-01T00:00:00Z", "2026-02-01T08:00:00+08:00", "2026-01-31T19:00:00-05:00", "2026-01-31T24:00:00Z"],
+      failures: [],
+    },
+    {
+      verdict: "one millisecond past the age limit",
+      instant: "2026-01-31T23:59:59.999Z",
+      forms: ["2026-01-31T23:59:59.999Z", "2026-02-01T07:59:59.999+08:00", "2026-01-31T18:59:59.999-05:00"],
+      failures: [`${label}_STALE:age_hours=720.0:max_age_hours=720`],
+    },
+    {
+      verdict: "one hour past the age limit",
+      instant: "2026-01-31T23:00:00.000Z",
+      forms: ["2026-01-31T23:00:00Z", "2026-02-01T07:00:00+08:00", "2026-01-31T18:00:00-05:00"],
+      failures: [`${label}_STALE:age_hours=721.0:max_age_hours=720`],
+    },
+    {
+      verdict: "exactly now",
+      instant: "2026-03-03T00:00:00.000Z",
+      forms: ["2026-03-03T00:00:00Z", "2026-03-03T08:00:00+08:00", "2026-03-02T19:00:00-05:00"],
+      failures: [],
+    },
+    {
+      verdict: "one millisecond in the future",
+      instant: "2026-03-03T00:00:00.001Z",
+      forms: ["2026-03-03T00:00:00.001Z", "2026-03-03T08:00:00.001+08:00", "2026-03-02T19:00:00.001-05:00"],
+      failures: [`${label}_DATE_IN_FUTURE`],
+    },
+  ])("gives every form of one instant the same verdict: $verdict", ({ instant, forms, failures }) => {
+    for (const form of forms) {
+      expect(new Date(form).toISOString()).toBe(instant);
+      expect({ form, failures: failuresFor(form) }).toEqual({ form, failures });
+    }
+  });
+});
+
+describe("UV-EXEC-029-DEV-3: nonexistent days through the gate and the command line", () => {
+  const NOW = new Date("2026-03-03T00:00:00Z");
+  // The command line always uses the real clock, so these limits keep the fixed 2026 records in range.
+  const NO_AGE_LIMIT = ["--max-age-hours", "1000000", "--max-drill-age-hours", "1000000"];
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "uv-exec-029-dev-3-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  /** Synthetic records at fixed times: approvals -> drills -> cohort window -> submission. */
+  function buildFixedEvidence(): any {
+    const evidence = buildCohortEvidence();
+    evidence.pilot_operational_authorization.approved_at = "2026-02-25T12:00:00Z";
+    for (const signoff of evidence.language_route_model_profile_signoff) signoff.approved_at = "2026-02-25T12:00:00Z";
+    for (const { field } of DRILLS) evidence[field].drill_date = "2026-02-28T12:00:00Z";
+    evidence.cohort.window_start = "2026-02-27T12:00:00Z";
+    evidence.cohort.window_end = "2026-03-02T06:00:00Z";
+    evidence.submitted_at = "2026-03-02T18:00:00Z";
+    return evidence;
+  }
+
+  function runBoth(evidence: unknown) {
+    const evidencePath = path.join(tempDir, "evidence.json");
+    const manifestPath = path.join(tempDir, "manifest.json");
+    const outputPath = path.join(tempDir, "report.json");
+    fs.writeFileSync(evidencePath, JSON.stringify(evidence), "utf-8");
+    fs.writeFileSync(manifestPath, JSON.stringify(FIXTURE_MANIFEST), "utf-8");
+    fs.rmSync(outputPath, { force: true });
+    const gate = runPilotAcceptanceGate({ evidencePath, manifestPath, expectedSha: EXPECTED_SHA, now: NOW });
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      [
+        GATE_SCRIPT,
+        ...["--evidence", evidencePath, "--manifest", manifestPath],
+        ...["--expected-sha", EXPECTED_SHA, "--output", outputPath],
+        ...NO_AGE_LIMIT,
+      ],
+      { encoding: "utf-8" },
+    );
+    return { gate, cli: { status, stdout, stderr, output: JSON.parse(fs.readFileSync(outputPath, "utf-8")) } };
+  }
+
+  function expectPass(evidence: unknown) {
+    const { gate, cli } = runBoth(evidence);
+    expect(gate.failures).toEqual([]);
+    expect(gate.ok).toBe(true);
+    expect(cli.output.failures).toEqual([]);
+    expect(cli.status).toBe(0);
+    expect(cli.stdout).toContain(PASS_LINE);
+  }
+
+  it("accepts the fixed bundle, and a leap day in another year", () => {
+    const evidence = buildFixedEvidence();
+    expectPass(evidence);
+
+    evidence.pilot_operational_authorization.approved_at = "2024-02-29T12:00:00+08:00";
+    expectPass(evidence);
+  });
+
+  it.each([
+    ...DRILLS.flatMap(({ field, label }) =>
+      ["2026-02-29T12:00:00Z", "2026-02-30T12:00:00Z"].map((day) => ({
+        name: `${field}.drill_date`,
+        day,
+        change: (e: any) => (e[field].drill_date = day),
+        failures: [`${label}_DATE_MISSING_OR_INVALID`],
+        failedKeys: [field as string],
+      })),
+    ),
+    {
+      name: "submitted_at",
+      day: "2026-02-30T18:00:00Z",
+      change: (e: any) => (e.submitted_at = "2026-02-30T18:00:00Z"),
+      failures: ["EVIDENCE_SUBMITTED_AT_MISSING_OR_INVALID", "COHORT_WINDOW_UNVERIFIABLE_WITHOUT_SUBMITTED_AT"],
+      failedKeys: ["human_exception_rate_full_cohort"],
+    },
+    {
+      name: "cohort.window_start",
+      day: "2026-02-29T12:00:00Z",
+      change: (e: any) => (e.cohort.window_start = "2026-02-29T12:00:00Z"),
+      failures: ["COHORT_WINDOW_START_MISSING_OR_INVALID", "AUTHORIZATION_UNVERIFIABLE_WITHOUT_COHORT_WINDOW_START"],
+      failedKeys: ["human_exception_rate_full_cohort", "pilot_operational_authorization"],
+    },
+    {
+      name: "cohort.window_end",
+      day: "2026-02-30T06:00:00Z",
+      change: (e: any) => (e.cohort.window_end = "2026-02-30T06:00:00Z"),
+      failures: ["COHORT_WINDOW_END_MISSING_OR_INVALID"],
+      failedKeys: ["human_exception_rate_full_cohort"],
+    },
+    {
+      name: "pilot_operational_authorization.approved_at",
+      day: "2025-11-31T12:00:00Z",
+      change: (e: any) => (e.pilot_operational_authorization.approved_at = "2025-11-31T12:00:00Z"),
+      failures: ["AUTHORIZATION_APPROVED_AT_MISSING_OR_INVALID"],
+      failedKeys: ["pilot_operational_authorization"],
+    },
+    {
+      name: "language_route_model_profile_signoff[2].approved_at",
+      day: "2026-02-30T12:00:00Z",
+      change: (e: any) => (e.language_route_model_profile_signoff[2].approved_at = "2026-02-30T12:00:00Z"),
+      failures: [
+        `SIGNOFF_ENTRY_INCOMPLETE:${JSON.stringify({
+          language: "nan-TW",
+          route: "airport-express",
+          model_profile: "twm_llm_twm",
+          approver: "ops-lead@example.com",
+          approved_at: "2026-02-30T12:00:00Z",
+        })}`,
+      ],
+      failedKeys: ["language_route_model_profile_signoff"],
+    },
+  ])("rejects $day in $name", ({ change, failures, failedKeys }) => {
+    const evidence = buildFixedEvidence();
+    expectPass(evidence);
+
+    change(evidence);
+
+    const { gate, cli } = runBoth(evidence);
+    expect(cli.status).toBe(1);
+    expect(cli.stdout).not.toContain(PASS_LINE);
+    for (const failure of failures) expect(cli.stderr).toContain(`[FAIL] ${failure}`);
+    for (const result of [gate, cli.output]) {
+      expect(result.ok).toBe(false);
+      expect(result.failures).toEqual(failures);
+      const { required_acceptance: keys } = result.report;
+      expect(Object.keys(keys).filter((key) => !keys[key]).sort()).toEqual([...failedKeys].sort());
+    }
+  });
+});

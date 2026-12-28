@@ -1,0 +1,25 @@
+{
+  "family": "Plangothic P1",
+  "release": "V2.9.5795",
+  "license": "OFL-1.1",
+  "modified": false,
+  "copyright": "Copyright (c) 2024 by Fitzgerald P. Köeingsegg. All rights reserved.",
+  "archive": {
+    "url": "https://github.com/Fitzgerald-Porthmouth-Koenigsegg/Plangothic_Project/releases/download/V2.9.5795/Plangothic-OTF-V2.9.5795.zip",
+    "sha256": "52ae1a041bee7b680504573da10f2f5eebb9dd0f93022e50223f49df401c6b9a"
+  },
+  "files": [
+    {
+      "file": "PlangothicP1-Regular.otf",
+      "entry": "Plangothic-OTF-V2.9.5795/PlangothicP1-Regular.otf",
+      "bytes": 18228520,
+      "sha256": "4ebc57d7f49007edbbae623c9ecbd664d95825cd3dd8d75aee4d86da05cfbbd3"
+    },
+    {
+      "file": "PlangothicP1-OFL.txt",
+      "url": "https://raw.githubusercontent.com/Fitzgerald-Porthmouth-Koenigsegg/Plangothic_Project/V2.9.5795/LICENSE-OFL.txt",
+      "bytes": 4302,
+      "sha256": "e564f06d018e7b95bc3594c96a17f1d41865af4038c375e7aa974dd69df38602"
+    }
+  ]
+}

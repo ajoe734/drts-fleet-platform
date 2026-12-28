@@ -85,6 +85,17 @@ export interface NativePbxAudioPort {
    * the leg cannot currently confirm the flush (e.g. already closed) --
    * mirrors `VoiceMediaOutputSink.clear()`'s own contract. */
   flush(sessionId: string): void;
+  /** Marks the end of one response's audio (`complete`) or its cancellation
+   * (`discard`) so any buffered sub-frame tail is either padded to a whole
+   * frame on the wire or discarded without leaking into the next response. */
+  endAudioSegment?(sessionId: string, mode: "complete" | "discard"): void;
+  /** When the leg re-frames outbound speech into fixed carrier frames, returns
+   * the carrier frame size and the current segment's pending partial-frame
+   * bytes so wire settlement can be accounted per transmitted whole frame vs
+   * unsent tail. */
+  getOutboundFrameLayout?(
+    sessionId: string,
+  ): { frameSize: number; pendingTailBytes: number } | undefined;
 }
 
 export interface NativeVoiceToolCallMeta {
@@ -303,12 +314,53 @@ function audibleLevel(pcm: Int16Array): number {
   return Math.sqrt(Math.max(0, power - (sum * sum) / n) / n);
 }
 
+function splitOutboundAudioForWireAccounting(
+  chunk: Uint8Array,
+  layout: { frameSize: number; pendingTailBytes: number } | undefined,
+): Uint8Array[] {
+  if (!layout || chunk.byteLength === 0) return [chunk];
+  const { frameSize, pendingTailBytes } = layout;
+  if (!Number.isSafeInteger(frameSize) || frameSize <= 0) return [chunk];
+  const pieces: Uint8Array[] = [];
+  let offset = 0;
+  const carry =
+    Number.isSafeInteger(pendingTailBytes) && pendingTailBytes > 0
+      ? pendingTailBytes % frameSize
+      : 0;
+  if (carry > 0) {
+    const toComplete = frameSize - carry;
+    if (chunk.byteLength <= toComplete) return [chunk];
+    pieces.push(chunk.subarray(0, toComplete));
+    offset = toComplete;
+  }
+  while (chunk.byteLength - offset >= frameSize) {
+    pieces.push(chunk.subarray(offset, offset + frameSize));
+    offset += frameSize;
+  }
+  if (offset < chunk.byteLength) {
+    pieces.push(chunk.subarray(offset));
+  }
+  return pieces.length ? pieces : [chunk];
+}
+
 /** The API marks the receipt of an operation which an earlier answer stored. */
 function isRepeatedReceipt(result: VoiceToolExecutionResult): boolean {
   return (
     result.tool === "respond_to_confirmation" &&
     result.outcome === "ok" &&
     result.data.idempotent_replay === true
+  );
+}
+
+/** Production `voice-domain-tool-ports.ts` spreads `res.unsubmitted` into
+ * `result.data` (`submitted: false`, `receipt_status: "rejected"`) when a
+ * rebook replacement is abandoned, whereas a normal reject returns only
+ * `decision_status: "rejected"` and returns the proposal to `prepared`. */
+function isAbandonedRejection(data: Record<string, unknown>): boolean {
+  return (
+    data.submitted === false ||
+    data.receipt_status === "rejected" ||
+    data.unsubmitted !== undefined
   );
 }
 
@@ -415,7 +467,9 @@ function mainDialogueResult(
     ) {
       // Replacement prechecks may require another prepare step first.
       data.readback_instruction =
-        "確認摘要由系統播放。請立即呼叫 present_confirmation，不要自行朗讀摘要。";
+        result.tool === "prepare_booking_cancellation"
+          ? "確認摘要由系統播放，不要自行朗讀摘要。若乘客只是詢問取消費用或取消條件，請依 policy_note 與費用欄位回答並等待乘客決定，不要呼叫 present_confirmation；只有在乘客明確表示要取消時，才呼叫 present_confirmation。"
+          : "確認摘要由系統播放。請立即呼叫 present_confirmation，不要自行朗讀摘要。";
     }
   }
   return { ...result, data };
@@ -451,6 +505,11 @@ interface CompletedReadback {
   // same proposal is a legitimate re-presentation, not the model re-calling
   // a tool that nothing has happened on yet.
   answerAttempted: boolean;
+  expiresAt?: number;
+  /** Set once the API definitively rejects a judged answer for this exact
+   * readback (e.g. CONFIRMATION_NOT_ARMED / CONFIRMATION_EXPIRED) without
+   * expiring the proposal itself, allowing a fresh re-presentation. */
+  replayAllowed?: boolean;
 }
 
 // A judged answer can fail this often per proposal, across every replay of
@@ -520,6 +579,38 @@ const CONFIRMATION_READBACK_BUSY_INSTRUCTION =
 const CONFIRMATION_REPLAY_EXHAUSTED_INSTRUCTION =
   "已重播達上限。請直接詢問來電者是否確認，或詢問是否要轉真人客服，不要再呼叫 present_confirmation。";
 
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeValue);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) out[key] = canonicalizeValue(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+function canonicalPrepareSignature(
+  proposal: NativeVoiceToolProposalEvent["proposal"],
+): string | undefined {
+  if (!proposal.name.startsWith("prepare_")) return undefined;
+  const rawArgs = proposal.args as Record<string, unknown>;
+  const argsWithoutTaskRef: Record<string, unknown> = {};
+  for (const key of Object.keys(rawArgs).sort()) {
+    if (key === "task_ref") continue;
+    const entry = rawArgs[key];
+    if (entry !== undefined) {
+      argsWithoutTaskRef[key] = canonicalizeValue(entry);
+    }
+  }
+  return JSON.stringify({
+    name: proposal.name,
+    args: argsWithoutTaskRef,
+  });
+}
+
 // VOICE-SILENT-CALL-GUARD-20261224: whatever the cause, a caller is never left
 // on a silent line. See the README of that task for every path and its owner.
 /** Nobody has been heard for this long. A reply normally starts 1 to 3 s after
@@ -534,6 +625,24 @@ const MODEL_REPLY_WAIT_MS = 5_000;
 const MAX_SILENCE_DEFERRAL_MS = CALL_SILENCE_LIMIT_MS + MODEL_REPLY_WAIT_MS;
 /** Prompts without a single packet of speech before a human is involved. */
 const MAX_SILENT_PROMPTS = 2;
+/** Maximum silence allowed from the last audible sound on the line across
+ * tools, API calls, readback synthesis, retries and handoff announcement
+ * (13 s max deferral + 2 x 5 s prompt waits = 23 s; 0.5 s polling margin
+ * stays inside the 23.5 s call bound). */
+const MAX_CALL_SILENCE_MS =
+  MAX_SILENCE_DEFERRAL_MS + MAX_SILENT_PROMPTS * MODEL_REPLY_WAIT_MS;
+const NOTICE_START_MS = 5_000;
+/** Time reserved inside `MAX_CALL_SILENCE_MS` for `request_handoff` API,
+ * notice synthesis, and PBX framing so the first voiced packet stays within
+ * the 23.5 s bound even when notice synthesis uses its full `NOTICE_START_MS`. */
+const HANDOFF_NOTICE_RESERVE_MS = NOTICE_START_MS;
+/** Emit a neutral hold notice once the line reaches `MAX_CALL_SILENCE_MS -
+ * HOLD_NOTICE_MARGIN_MS` so queued tools or slow handoff API calls never push
+ * notice synthesis past the 23.5 s bound. */
+const HOLD_NOTICE_MARGIN_MS = NOTICE_START_MS;
+/** Brief grace period so a fast (0 ms) handoff can announce its authoritative
+ * result directly without emitting a redundant hold notice first. */
+const HOLD_SETTLE_GRACE_MS = 50;
 const SILENCE_POLL_MS = 250;
 /** After this much silence the caller is asked to wait before the readback is
  * tried again. A quick failure is simply retried. */
@@ -541,7 +650,12 @@ const READBACK_HOLD_AFTER_MS = 4_000;
 /** A readback may stay silent up to the limit above, which counts from the
  * last sound on the line. The synthesis always gets at least this long. */
 const MIN_READBACK_START_MS = 5_000;
-const NOTICE_START_MS = 5_000;
+/** Headroom reserved for a retry's `present_confirmation` API call before
+ * synthesis starts, so a positive but too-small remaining budget still waits
+ * via neutral hold notice instead of aborting a normal retry mid-flight. */
+const READBACK_API_HEADROOM_MS = 2_000;
+const MIN_READBACK_ATTEMPT_BUDGET_MS =
+  MIN_READBACK_START_MS + READBACK_API_HEADROOM_MS;
 /** After its last sound. A lost marker must not hold back the next sentence. */
 const NOTICE_MARKER_WAIT_MS = 2_000;
 const MAX_STRANDED_HANDOFFS = 3;
@@ -557,6 +671,7 @@ export const READBACK_STALLED = "confirmation_readback_stalled";
  * of them states anything about a particular request. */
 const NOTICES = {
   hold: "系統連線正在恢復，請稍候。",
+  pleaseWait: "系統正在為您處理，請稍候。",
   handoffRequested: "已為您登記由專人協助，請在線上稍候。",
   handoffUnavailable:
     "很抱歉，系統目前無法繼續服務，也暫時無法轉接專人。還沒有確認的需求不會成立，請稍後再撥。",
@@ -798,6 +913,53 @@ export class NativeVoiceCallRoute {
   // proposal_ref of the readback currently being armed/played by
   // `activeReadbackCancel` -- cleared everywhere that cancel is cleared.
   private armedConfirmationProposalRef: string | undefined;
+  // call_id and proposal_ref of an admitted `present_confirmation` currently
+  // queued or executing (before `armedConfirmationProposalRef` is set) --
+  // closes the race where back-to-back Gemini tool calls slip past the gate.
+  // Keyed by call_id so an outer settle() cannot clobber a same-proposal retry.
+  private pendingConfirmation:
+    | { callId: string; proposalRef: string; cancel: AbortController }
+    | undefined;
+  // Maps prepared `proposal_ref` -> canonical `prepare_*` signature plus task
+  // and operation identity so duplicate `prepare_*` calls emitted by Gemini
+  // Live while that exact proposal's confirmation is active can be
+  // short-circuited without blocking genuine replacements on the same task or
+  // operation.
+  private preparedProposals = new Map<
+    string,
+    {
+      readonly signature?: string;
+      readonly taskRef: string | undefined;
+      readonly operationRef: string | undefined;
+    }
+  >();
+  // Proposals confirmed invalidated, expired, superseded, or settled locally
+  // (whether recovery mode is enabled or not). A proposal in this set must
+  // never occupy `pendingConfirmation`, clear a newer valid confirmation, or
+  // retire an active isolated judgment belonging to another proposal.
+  private readonly invalidatedProposals = new Set<string>();
+  // Tracks in-flight mutations (prepare/reject/correct/handoff) so queued
+  // prepare/present calls re-evaluate confirmation gates after the mutation
+  // settles instead of short-circuiting against a soon-to-be-invalidated ref.
+  // Same-ref `present_confirmation` calls admitted by the main session and not
+  // yet settled, including ones deferred behind a pending mutation. A later
+  // present for the same ref in this window is a resend (e.g. after a queued
+  // reject), never a new request, and must not re-arm that proposal.
+  private readonly queuedPresentRefs = new Map<
+    string,
+    { proposalRef: string; bargeInSeq: number }
+  >();
+  private pendingConfirmationChanges = new Map<
+    string,
+    | {
+        readonly kind: "invalidate";
+        readonly proposalRef: string;
+        readonly hadActiveConfirmation: boolean;
+      }
+    | { readonly kind: "prepare"; readonly taskRef: string | undefined }
+    | { readonly kind: "handoff" }
+  >();
+  private bargeInSeq = 0;
   // Survives a replay's own clear-and-recreate of `completedReadback`; reset
   // only when a genuinely different proposal is presented.
   private confirmationReplay:
@@ -806,6 +968,8 @@ export class NativeVoiceCallRoute {
   /** Set only where this route can prompt the model and reach the API. */
   private readonly guardsSilence: boolean;
   private silenceTimer: ReturnType<typeof setTimeout> | undefined;
+  private silenceHoldTimer: ReturnType<typeof setTimeout> | undefined;
+  private activeHoldNotice: Promise<boolean> | undefined;
   private replacementTimer: ReturnType<typeof setTimeout> | undefined;
   /** On the clock of `Date.now()`: the estimated end of our voice on the leg,
    * and when the caller was last heard. */
@@ -822,7 +986,9 @@ export class NativeVoiceCallRoute {
   /** What to say if nobody tells the caller about a queued transfer. */
   private unannounced: string | undefined;
   private notice: AbortController | undefined;
-  private readbackFailures: { proposalRef: string; count: number } | undefined;
+  private readbackFailures:
+    | { proposalRef: string; count: number; workerHeld?: boolean }
+    | undefined;
   private readbackRetry:
     | { proposalRef: string; timer: ReturnType<typeof setTimeout> | undefined }
     | undefined;
@@ -850,12 +1016,18 @@ export class NativeVoiceCallRoute {
   // The readback players report their own transmissions. Ordinary responses
   // go through this sink, including queued frames drained after response.done.
   // Capture their identity on admission and audio only at wire settlement.
+  private discardRejectedWrite = false;
+
   private readonly writePbxAudio: VoiceMediaOutputSink["write"] = (
     chunk,
     access,
     onTransmitted,
     onDiscarded,
   ) => {
+    if (this.discardRejectedWrite) {
+      onDiscarded?.();
+      return "queued";
+    }
     const connection = this.toolConnection.signal;
     const readback = this.completedReadback;
     const responseId = this.activeResponseId;
@@ -1220,6 +1392,14 @@ export class NativeVoiceCallRoute {
         this.recordCallerUtteranceRef(ref);
         if (
           startsUtterance &&
+          readback &&
+          readback === this.completedReadback &&
+          this.isReadbackExpired(readback)
+        ) {
+          if (readback.discardNotice) this.retryConfirmation(readback);
+          else this.invalidateProposalConfirmation(readback.proposalRef);
+        } else if (
+          startsUtterance &&
           assessment.echoChecked &&
           readback &&
           readback === this.completedReadback &&
@@ -1562,9 +1742,12 @@ export class NativeVoiceCallRoute {
       if (!startsUtterance && notice?.phase === "pending")
         notice.phase = "idle";
     }
+    this.bargeInSeq += 1;
     this.activeReadbackCancel?.abort(READBACK_CALLER_SPOKE);
     this.activeReadbackCancel = undefined;
     this.armedConfirmationProposalRef = undefined;
+    this.pendingConfirmation?.cancel.abort(READBACK_CALLER_SPOKE);
+    this.pendingConfirmation = undefined;
     this.notice?.abort();
     // The caller took the turn. The model answers, as after an interruption.
     if (this.readbackRetry) {
@@ -1623,6 +1806,7 @@ export class NativeVoiceCallRoute {
     // settled. Only retire the tracking if it still points at the exact
     // response this barge-in was cancelling.
     if (this.activeResponseId === responseId) {
+      this.endPbxAudioSegment("discard");
       this.activeResponseId = null;
     }
     try {
@@ -1854,6 +2038,12 @@ export class NativeVoiceCallRoute {
         this.receiveNativeTranscript(event.itemId, event.transcript);
         return;
       case "response_started":
+        if (
+          this.activeResponseId &&
+          this.activeResponseId !== event.responseId
+        ) {
+          this.endPbxAudioSegment("discard");
+        }
         this.responseConnectionGeneration = this.providerGeneration();
         this.activeResponseId = event.responseId;
         if (
@@ -1941,10 +2131,10 @@ export class NativeVoiceCallRoute {
         const release =
           typeof reservation === "function" ? reservation : undefined;
         this.activeItemId = event.itemId;
-        const durationMs =
+        const totalDurationMs =
           (event.audio.length / this.options.outputSampleRateHz) * 1_000;
         this.modelAudioEnd =
-          Math.max(Date.now(), this.modelAudioEnd) + durationMs;
+          Math.max(Date.now(), this.modelAudioEnd) + totalDurationMs;
         const question = this.repeatedQuestion;
         if (
           question &&
@@ -1959,22 +2149,78 @@ export class NativeVoiceCallRoute {
           (watch?.responseId && watch.responseId !== event.responseId)
         )
           this.stopConfirmationWatch();
-        const admitted = this.fence.writeEncoded(
-          access,
-          event.responseId,
+        const pieces = splitOutboundAudioForWireAccounting(
           event.audio,
-          durationMs,
-          (transmitted) => {
-            release?.();
-            if (transmitted && this.activeResponseId === event.responseId) {
-              this.confirmedSentAudioMs += durationMs;
-            }
-          },
+          this.options.pbx.getOutboundFrameLayout?.(this.options.sessionId),
         );
-        if (!admitted) {
-          release?.();
-          if (question?.responseId === event.responseId)
-            this.repeatedQuestion = undefined;
+        let pieceReleases: (undefined | (() => void))[] = [];
+        if (release) {
+          if (pieces.length === 1) {
+            pieceReleases = [release];
+          } else {
+            release();
+            let allReserved = true;
+            for (const piece of pieces) {
+              const pieceReservation = this.echoReference?.reserveFollowUp(
+                event.responseId,
+                piece.length,
+              );
+              if (typeof pieceReservation === "function") {
+                pieceReleases.push(pieceReservation);
+              } else {
+                allReserved = false;
+                break;
+              }
+            }
+            if (!allReserved) {
+              for (const pieceRelease of pieceReleases) pieceRelease?.();
+              pieceReleases = [];
+              this.releaseConfirmationReadback(event.responseId);
+            }
+          }
+        }
+        for (let i = 0; i < pieces.length; i++) {
+          const piece = pieces[i]!;
+          const pieceRelease = pieceReleases[i];
+          const pieceDurationMs =
+            (piece.length / this.options.outputSampleRateHz) * 1_000;
+          const admitted = this.fence.writeEncoded(
+            access,
+            event.responseId,
+            piece,
+            pieceDurationMs,
+            (transmitted) => {
+              pieceRelease?.();
+              if (transmitted && this.activeResponseId === event.responseId) {
+                this.confirmedSentAudioMs += pieceDurationMs;
+              }
+            },
+          );
+          if (!admitted) {
+            for (let j = i; j < pieces.length; j++) pieceReleases[j]?.();
+            if (question?.responseId === event.responseId)
+              this.repeatedQuestion = undefined;
+            let remainingBytes = 0;
+            for (let j = i + 1; j < pieces.length; j++) {
+              remainingBytes += pieces[j]!.length;
+            }
+            if (remainingBytes > 0) {
+              const remainingDurationMs =
+                (remainingBytes / this.options.outputSampleRateHz) * 1_000;
+              this.discardRejectedWrite = true;
+              try {
+                this.fence.writeEncoded(
+                  access,
+                  event.responseId,
+                  new Uint8Array(0),
+                  remainingDurationMs,
+                );
+              } finally {
+                this.discardRejectedWrite = false;
+              }
+            }
+            break;
+          }
         }
         return;
       }
@@ -2006,6 +2252,9 @@ export class NativeVoiceCallRoute {
       }
       case "response_terminal":
         if (event.responseId === this.activeResponseId) {
+          this.endPbxAudioSegment(
+            event.status === "completed" ? "complete" : "discard",
+          );
           this.activeResponseId = null;
           this.activeItemId = null;
           // Its audio may have ended early, although it is reported as done.
@@ -2037,6 +2286,7 @@ export class NativeVoiceCallRoute {
         return;
       case "cancelled":
         if (event.responseId === this.activeResponseId) {
+          this.endPbxAudioSegment("discard");
           this.abortPendingNativeOutput();
           this.activeResponseId = null;
           this.activeItemId = null;
@@ -2097,7 +2347,7 @@ export class NativeVoiceCallRoute {
     this.completedReadback = undefined;
     this.answerLead = undefined;
     this.stopConfirmationWatch();
-    this.retireConfirmationInput();
+    this.retireConfirmationInput(false, reason);
   }
 
   private resetAfterReconnect(): void {
@@ -2105,9 +2355,24 @@ export class NativeVoiceCallRoute {
     this.toolConnection = new AbortController();
   }
 
+  private endPbxAudioSegment(mode: "complete" | "discard"): void {
+    if (this.options.outputAuthority) return;
+    try {
+      this.options.pbx.endAudioSegment?.(this.options.sessionId, mode);
+    } catch {
+      // ExternalMediaSocket discards carry on wire failure; never abort
+      // response lifecycle cleanup when the leg is closing.
+    }
+  }
+
   private retireConnection(flush = true): void {
+    this.clearSilenceHoldTimer();
     this.clearRecentOutput();
     this.toolConnection.abort();
+    this.pendingConfirmation?.cancel.abort();
+    this.pendingConfirmation = undefined;
+    this.preparedProposals.clear();
+    this.pendingConfirmationChanges.clear();
     this.activeToolExecutions = 0;
     this.responseTriggerPending = false;
     // An abandoned read or mutation can ignore its abort forever. Its
@@ -2117,6 +2382,7 @@ export class NativeVoiceCallRoute {
     this.activeReadPromises.clear();
     this.readyConnectionGeneration = 0;
     this.responseConnectionGeneration = undefined;
+    if (this.activeResponseId) this.endPbxAudioSegment("discard");
     this.activeResponseId = null;
     this.activeItemId = null;
     this.confirmedSentAudioMs = 0;
@@ -2145,6 +2411,40 @@ export class NativeVoiceCallRoute {
     return Number.isSafeInteger(generation) && generation > 0 ? generation : 0;
   }
 
+  private isReadbackExpired(
+    readback: CompletedReadback | undefined = this.completedReadback,
+  ): boolean {
+    const expiresAt = readback?.expiresAt ?? readback?.discardNotice?.expiresAt;
+    return (
+      expiresAt !== undefined &&
+      Number.isFinite(expiresAt) &&
+      Date.now() >= expiresAt
+    );
+  }
+
+  private clearSilenceHoldTimer(): void {
+    clearTimeout(this.silenceHoldTimer);
+    this.silenceHoldTimer = undefined;
+  }
+
+  private startSilenceHoldNotice(): Promise<boolean> | undefined {
+    if (
+      this.closed ||
+      !this.ownsCall() ||
+      !this.options.playConfirmationReadback ||
+      this.notice ||
+      this.activeHoldNotice
+    )
+      return this.activeHoldNotice;
+    const noticePromise = this.speakNotice(NOTICES.pleaseWait).finally(() => {
+      if (this.activeHoldNotice === noticePromise) {
+        this.activeHoldNotice = undefined;
+      }
+    });
+    this.activeHoldNotice = noticePromise;
+    return noticePromise;
+  }
+
   private expireStaleReadback(): void {
     this.checkOutputEpoch();
     const readback = this.completedReadback;
@@ -2166,16 +2466,16 @@ export class NativeVoiceCallRoute {
   }
 
   /** Whatever the caller said in it stays unjudged, unless the API settled it. */
-  private retireConfirmationInput(settled = false): void {
+  private retireConfirmationInput(settled = false, reason?: string): void {
     if (!settled && (this.callerSegment || this.confirmationDecision))
       this.unjudgedSpeechAt = performance.now();
     if (this.callerSegment) this.echoReference?.resetAnswer();
-    this.callerSegment?.cancel.abort();
+    this.callerSegment?.cancel.abort(reason);
     this.callerSegment?.audio.fill(0);
     this.callerSegment = undefined;
     const previous = this.confirmationDecision;
     this.confirmationDecision = undefined;
-    previous?.cancel.abort();
+    previous?.cancel.abort(reason);
   }
 
   // Every repeated question is watched: a caller or model that stays silent
@@ -2316,6 +2616,8 @@ export class NativeVoiceCallRoute {
     if (!(Date.now() < notice.expiresAt)) {
       // Another answer to this summary cannot succeed any more.
       delete readback.discardNotice;
+      this.markProposalInvalidated(proposalRef);
+      this.clearConfirmationReadback();
       this.relayConfirmationResult({
         tool: "respond_to_confirmation",
         outcome: "rejected",
@@ -2324,7 +2626,13 @@ export class NativeVoiceCallRoute {
         data: { proposal_ref: proposalRef, revalidation_required: true },
         correlation_ref: `expired_${randomUUID()}`,
       });
-      this.watchConfirmation(readback, true);
+      this.startConfirmationWatch({
+        proposalRef,
+        readback: undefined,
+        relayed: true,
+        limitReached: true,
+        responseId: undefined,
+      });
       return;
     }
     readback.answerAttempted = true;
@@ -2574,21 +2882,28 @@ export class NativeVoiceCallRoute {
   private claimConfirmation(
     event: NativeVoiceToolProposalEvent,
   ): ConfirmationDecision | undefined {
+    const isGeminiLive = this.duplexSession.candidateId === "gemini_live";
     if (
-      event.proposal.name === "request_handoff" ||
-      event.proposal.name === "present_confirmation"
+      (event.proposal.name === "request_handoff" &&
+        !this.recovery?.tasks.rejection(event.proposal, "validity_check")) ||
+      (event.proposal.name === "present_confirmation" && !isGeminiLive)
     ) {
+      this.pendingConfirmation?.cancel.abort(READBACK_SUPERSEDED);
+      this.pendingConfirmation = undefined;
       this.clearConfirmationReadback(READBACK_SUPERSEDED);
     }
     if (event.proposal.name !== "respond_to_confirmation") return;
+    const proposalRef = event.proposal.args.proposal_ref;
+    const locallyInvalid = this.isLocallyInvalidProposal(event.proposal);
     // A main-session rejection/correction now owns the next response. The
     // preemptive wait reply bypasses this method. An isolated decision keeps
     // the retry budget until its result is known. So does a confirm without
-    // one, which the API refuses.
+    // one, which the API refuses. An invalidated proposal never touches a
+    // newer active readback or judgment.
     if (
-      this.completedReadback?.proposalRef ===
-        event.proposal.args.proposal_ref &&
+      this.completedReadback?.proposalRef === proposalRef &&
       !event.confirmationRequestId &&
+      !locallyInvalid &&
       event.proposal.args.decision !== "unclear" &&
       event.proposal.args.decision !== "confirm"
     ) {
@@ -2596,11 +2911,35 @@ export class NativeVoiceCallRoute {
       this.stopConfirmationWatch();
     }
     const decision = this.confirmationDecision;
+    if (!decision) {
+      if (
+        !isGeminiLive ||
+        (!event.confirmationRequestId &&
+          this.completedReadback?.proposalRef === proposalRef &&
+          !locallyInvalid)
+      ) {
+        this.retireConfirmationInput();
+      }
+      return;
+    }
     if (
-      !decision ||
+      isGeminiLive &&
+      event.confirmationRequestId &&
+      event.confirmationRequestId !== decision.requestId
+    ) {
+      return;
+    }
+    if (
+      isGeminiLive &&
+      !event.confirmationRequestId &&
+      proposalRef !== decision.readback.proposalRef
+    ) {
+      return;
+    }
+    if (
       decision.claimed ||
       event.confirmationRequestId !== decision.requestId ||
-      event.proposal.args.proposal_ref !== decision.readback.proposalRef ||
+      proposalRef !== decision.readback.proposalRef ||
       !event.responseId ||
       !event.itemId ||
       !event.callId
@@ -2632,21 +2971,30 @@ export class NativeVoiceCallRoute {
   // normal present/clear/replay flow.
   private presentConfirmationGate(proposalRef: string): string | undefined {
     this.expireStaleReadback();
+    const liveReadback =
+      this.completedReadback && !this.isReadbackExpired(this.completedReadback)
+        ? this.completedReadback
+        : undefined;
+    if (this.duplexSession.candidateId === "gemini_live") {
+      if (
+        this.pendingConfirmation !== undefined ||
+        this.armedConfirmationProposalRef !== undefined ||
+        this.readbackRetry !== undefined ||
+        this.hasPendingActiveInvalidate(proposalRef)
+      )
+        return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
+      if (
+        liveReadback &&
+        ((this.callerSegment && !this.callerSegment.signal.aborted) ||
+          (this.confirmationDecision &&
+            !this.confirmationDecision.signal.aborted))
+      )
+        return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
+    }
     if (this.armedConfirmationProposalRef === proposalRef)
       return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
-    const readback = this.completedReadback;
+    const readback = liveReadback;
     if (readback?.proposalRef !== proposalRef) return undefined;
-    // A collecting caller segment, a pending/claimed isolated decision, or
-    // any already-claimed answer attempt (any outcome) means something is
-    // actively happening or already happened for this exact readback --
-    // every existing recovery/replace flow for those stays unbounded and
-    // unchanged (not this gate's concern).
-    if (
-      this.callerSegment ||
-      this.confirmationDecision ||
-      readback.answerAttempted
-    )
-      return undefined;
     if (this.confirmationReplay?.proposalRef !== proposalRef)
       this.confirmationReplay = undefined;
     // Otherwise nothing has happened since this readback finished (or it is
@@ -2663,7 +3011,218 @@ export class NativeVoiceCallRoute {
       }
       return CONFIRMATION_REPLAY_EXHAUSTED_INSTRUCTION;
     }
+    if (readback.replayAllowed) return undefined;
+    if (
+      this.duplexSession.candidateId !== "gemini_live" &&
+      (this.callerSegment ||
+        this.confirmationDecision ||
+        readback.answerAttempted)
+    )
+      return undefined;
     return CONFIRMATION_READBACK_BUSY_INSTRUCTION;
+  }
+
+  private activeConfirmationProposalRef(): string | undefined {
+    return (
+      this.pendingConfirmation?.proposalRef ??
+      this.armedConfirmationProposalRef ??
+      this.readbackRetry?.proposalRef ??
+      this.completedReadback?.proposalRef
+    );
+  }
+
+  private hasPendingActiveInvalidate(proposalRef: string): boolean {
+    for (const change of this.pendingConfirmationChanges.values()) {
+      if (
+        change.kind === "invalidate" &&
+        change.hadActiveConfirmation &&
+        change.proposalRef === proposalRef
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private hasPendingConfirmationChange(
+    proposalRef: string | undefined,
+    incomingProposal?: NativeVoiceToolProposalEvent["proposal"],
+  ): boolean {
+    if (!proposalRef || this.pendingConfirmationChanges.size === 0)
+      return false;
+    const presentingSameProposal =
+      incomingProposal?.name === "present_confirmation" &&
+      incomingProposal.args.proposal_ref === proposalRef;
+    if (
+      presentingSameProposal &&
+      this.hasPendingActiveInvalidate(proposalRef)
+    ) {
+      return false;
+    }
+    const rec = this.preparedProposals.get(proposalRef);
+    for (const change of this.pendingConfirmationChanges.values()) {
+      if (change.kind === "handoff") return true;
+      if (
+        change.kind === "invalidate" &&
+        change.proposalRef === proposalRef &&
+        !presentingSameProposal
+      )
+        return true;
+      if (
+        change.kind === "prepare" &&
+        (!change.taskRef || !rec?.taskRef || change.taskRef === rec.taskRef)
+      )
+        return true;
+    }
+    return false;
+  }
+
+  private markProposalInvalidated(proposalRef: string): void {
+    this.preparedProposals.delete(proposalRef);
+    this.invalidatedProposals.delete(proposalRef);
+    this.invalidatedProposals.add(proposalRef);
+    if (this.invalidatedProposals.size > 64) {
+      const oldest = this.invalidatedProposals.values().next().value;
+      if (oldest !== undefined) this.invalidatedProposals.delete(oldest);
+    }
+  }
+
+  private isLocallyInvalidProposal(
+    proposal: NativeVoiceToolProposalEvent["proposal"],
+  ): boolean {
+    if (
+      (proposal.name === "present_confirmation" ||
+        proposal.name === "respond_to_confirmation") &&
+      this.invalidatedProposals.has(proposal.args.proposal_ref)
+    ) {
+      return true;
+    }
+    return (
+      this.recovery?.tasks.rejection(proposal, "validity_check") !== undefined
+    );
+  }
+
+  private clearProposalConfirmation(
+    proposalRef: string,
+    reason?: string,
+  ): void {
+    if (this.pendingConfirmation?.proposalRef === proposalRef) {
+      this.pendingConfirmation.cancel.abort(reason);
+      this.pendingConfirmation = undefined;
+    }
+    if (this.readbackRetry?.proposalRef === proposalRef)
+      this.cancelReadbackRetry();
+    if (this.readbackFailures?.proposalRef === proposalRef)
+      this.readbackFailures = undefined;
+    if (this.confirmationFailures?.proposalRef === proposalRef)
+      this.confirmationFailures = undefined;
+    if (this.confirmationReplay?.proposalRef === proposalRef)
+      this.confirmationReplay = undefined;
+    if (this.unplayedProposalRef === proposalRef)
+      this.unplayedProposalRef = undefined;
+    if (this.confirmationWatch?.proposalRef === proposalRef)
+      this.stopConfirmationWatch();
+    if (
+      this.armedConfirmationProposalRef === proposalRef ||
+      this.completedReadback?.proposalRef === proposalRef
+    ) {
+      this.clearConfirmationReadback(reason);
+    }
+  }
+
+  private invalidateProposalConfirmation(
+    proposalRef: string,
+    reason?: string,
+  ): void {
+    this.markProposalInvalidated(proposalRef);
+    this.clearProposalConfirmation(proposalRef, reason);
+  }
+
+  private invalidateSupersededConfirmation(
+    newProposalRef: string,
+    taskRef: string | undefined,
+    operationRef: string | undefined,
+    preservedProposalRef?: string,
+  ): void {
+    const superseded = new Set<string>();
+    for (const [oldRef, rec] of this.preparedProposals) {
+      if (oldRef === newProposalRef) continue;
+      if (
+        preservedProposalRef !== undefined &&
+        oldRef === preservedProposalRef &&
+        (operationRef === undefined ||
+          rec.operationRef === undefined ||
+          rec.operationRef !== operationRef)
+      ) {
+        continue;
+      }
+      const sameTask =
+        taskRef !== undefined &&
+        rec.taskRef !== undefined &&
+        rec.taskRef === taskRef;
+      const sameOperation =
+        operationRef !== undefined &&
+        rec.operationRef !== undefined &&
+        rec.operationRef === operationRef;
+      if (sameTask || sameOperation) superseded.add(oldRef);
+    }
+    for (const activeRef of [
+      this.pendingConfirmation?.proposalRef,
+      this.armedConfirmationProposalRef,
+      this.completedReadback?.proposalRef,
+    ]) {
+      if (
+        activeRef &&
+        activeRef !== newProposalRef &&
+        activeRef !== preservedProposalRef &&
+        !superseded.has(activeRef) &&
+        this.recovery?.tasks.rejection(
+          { name: "present_confirmation", args: { proposal_ref: activeRef } },
+          "superseded_check",
+        )
+      ) {
+        superseded.add(activeRef);
+      }
+    }
+    for (const oldRef of superseded) {
+      this.invalidateProposalConfirmation(oldRef, READBACK_SUPERSEDED);
+    }
+  }
+
+  private duplicatePrepareGate(
+    proposal: NativeVoiceToolProposalEvent["proposal"],
+  ): string | undefined {
+    if (this.duplexSession.candidateId !== "gemini_live") return undefined;
+    const signature = canonicalPrepareSignature(proposal);
+    if (!signature) return undefined;
+    this.expireStaleReadback();
+    const activeReadback =
+      this.completedReadback &&
+      !this.isReadbackExpired(this.completedReadback) &&
+      !this.completedReadback.replayAllowed
+        ? this.completedReadback
+        : undefined;
+    const activeProposalRef =
+      this.pendingConfirmation?.proposalRef ??
+      this.armedConfirmationProposalRef ??
+      this.readbackRetry?.proposalRef ??
+      activeReadback?.proposalRef;
+    if (!activeProposalRef) return undefined;
+    const rec = this.preparedProposals.get(activeProposalRef);
+    if (rec?.signature !== signature) return undefined;
+    const rawTaskRef = (proposal.args as Record<string, unknown>).task_ref;
+    const incomingTaskRef =
+      typeof rawTaskRef === "string" && rawTaskRef.length > 0
+        ? rawTaskRef
+        : undefined;
+    if (
+      incomingTaskRef !== undefined &&
+      rec.taskRef !== undefined &&
+      incomingTaskRef !== rec.taskRef
+    ) {
+      return undefined;
+    }
+    return activeProposalRef;
   }
 
   /**
@@ -2736,8 +3295,30 @@ export class NativeVoiceCallRoute {
     this.submittedToolCallIds.set(callId, {
       generation: providerConnectionGeneration,
     });
+    const locallyInvalidAtEnqueue = this.isLocallyInvalidProposal(
+      event.proposal,
+    );
+    const mismatchedRespondAtEnqueue =
+      event.proposal.name === "respond_to_confirmation" &&
+      !event.confirmationRequestId &&
+      ((this.completedReadback !== undefined &&
+        this.completedReadback.proposalRef !==
+          event.proposal.args.proposal_ref) ||
+        (this.confirmationDecision !== undefined &&
+          this.confirmationDecision.readback.proposalRef !==
+            event.proposal.args.proposal_ref) ||
+        (this.pendingConfirmation !== undefined &&
+          this.pendingConfirmation.proposalRef !==
+            event.proposal.args.proposal_ref) ||
+        (this.armedConfirmationProposalRef !== undefined &&
+          this.armedConfirmationProposalRef !==
+            event.proposal.args.proposal_ref) ||
+        (this.readbackRetry !== undefined &&
+          this.readbackRetry.proposalRef !== event.proposal.args.proposal_ref));
     if (
       !requestedDecision &&
+      !locallyInvalidAtEnqueue &&
+      !mismatchedRespondAtEnqueue &&
       this.confirmationWatch &&
       (this.confirmationWatch.relayed || !this.confirmationWatch.readback)
     )
@@ -2765,17 +3346,27 @@ export class NativeVoiceCallRoute {
       this.expireStaleReadback();
       const proposalRef = event.proposal.args.proposal_ref;
       const hasActiveReadback =
-        this.completedReadback?.proposalRef === proposalRef;
+        this.completedReadback?.proposalRef === proposalRef &&
+        !this.isReadbackExpired(this.completedReadback);
+      const hasPendingOrRetryReadback =
+        this.pendingConfirmation?.proposalRef === proposalRef ||
+        this.armedConfirmationProposalRef === proposalRef ||
+        this.readbackRetry?.proposalRef === proposalRef;
       const hasActiveCallerSegment =
         !!this.callerSegment &&
         !this.callerSegment.signal.aborted &&
-        this.completedReadback?.proposalRef === proposalRef;
+        this.completedReadback?.proposalRef === proposalRef &&
+        !this.isReadbackExpired(this.completedReadback);
       const hasActiveDecision =
         !!this.confirmationDecision &&
         !this.confirmationDecision.signal.aborted &&
-        this.confirmationDecision.readback.proposalRef === proposalRef;
+        this.confirmationDecision.readback.proposalRef === proposalRef &&
+        !this.isReadbackExpired(this.confirmationDecision.readback);
       preemptsIsolatedConfirmation =
-        hasActiveReadback || hasActiveCallerSegment || hasActiveDecision;
+        hasActiveReadback ||
+        hasPendingOrRetryReadback ||
+        hasActiveCallerSegment ||
+        hasActiveDecision;
     }
 
     // VOICE-READBACK-REPRESENT-IDEMPOTENT-20261222: the DEV-4 spam pattern
@@ -2783,12 +3374,69 @@ export class NativeVoiceCallRoute {
     // proposal every ~0.8s) is specific to Gemini Live's isolated-decision
     // wiring. Elsewhere it only bounds the replays which the last prompt of
     // the retry budget invites.
-    const duplicatePresentInstruction =
+    const activeProposalRefAtEnqueue = this.activeConfirmationProposalRef();
+    const hasPendingChange = this.hasPendingConfirmationChange(
+      activeProposalRefAtEnqueue,
+      event.proposal,
+    );
+    const checksPresentGate =
       !preemptsIsolatedConfirmation &&
+      !workerCall &&
       (this.duplexSession.candidateId === "gemini_live" ||
         this.completedReadback?.discardNotice?.phase === "limit") &&
+      event.proposal.name === "present_confirmation";
+    const deferPresentGate = checksPresentGate && hasPendingChange;
+    const presentProposalRef =
       event.proposal.name === "present_confirmation"
+        ? event.proposal.args.proposal_ref
+        : undefined;
+    const queuedDuplicatePresent =
+      checksPresentGate &&
+      presentProposalRef !== undefined &&
+      [...this.queuedPresentRefs.values()].some(
+        (q) =>
+          q.proposalRef === presentProposalRef &&
+          q.bargeInSeq === this.bargeInSeq,
+      );
+    const duplicatePresentInstruction = queuedDuplicatePresent
+      ? CONFIRMATION_READBACK_BUSY_INSTRUCTION
+      : checksPresentGate &&
+          !hasPendingChange &&
+          event.proposal.name === "present_confirmation"
         ? this.presentConfirmationGate(event.proposal.args.proposal_ref)
+        : undefined;
+    if (
+      checksPresentGate &&
+      !duplicatePresentInstruction &&
+      event.proposal.name === "present_confirmation"
+    ) {
+      this.queuedPresentRefs.set(callId, {
+        proposalRef: event.proposal.args.proposal_ref,
+        bargeInSeq: this.bargeInSeq,
+      });
+    }
+    const checksPrepareGate =
+      this.duplexSession.candidateId === "gemini_live" &&
+      !preemptsIsolatedConfirmation &&
+      !workerCall &&
+      !duplicatePresentInstruction &&
+      event.proposal.name.startsWith("prepare_");
+    const deferPrepareGate = checksPrepareGate && hasPendingChange;
+    const duplicatePrepareProposalRef =
+      checksPrepareGate && !hasPendingChange
+        ? this.duplicatePrepareGate(event.proposal)
+        : undefined;
+    const admittedPresentProposalRef =
+      !preemptsIsolatedConfirmation &&
+      !duplicatePresentInstruction &&
+      !locallyInvalidAtEnqueue &&
+      event.proposal.name === "present_confirmation"
+        ? event.proposal.args.proposal_ref
+        : undefined;
+    const admittedBargeInSeq = this.bargeInSeq;
+    let pendingConfirmationCancel =
+      admittedPresentProposalRef !== undefined && !deferPresentGate
+        ? new AbortController()
         : undefined;
     const preemptedReadback = this.completedReadback;
     const judgedReadback = this.confirmationDecision?.readback;
@@ -2796,9 +3444,60 @@ export class NativeVoiceCallRoute {
     const decision =
       preemptsIsolatedConfirmation ||
       duplicatePresentInstruction ||
+      duplicatePrepareProposalRef ||
+      deferPresentGate ||
       receiptLookup
         ? undefined
         : this.claimConfirmation(event);
+    if (
+      admittedPresentProposalRef !== undefined &&
+      pendingConfirmationCancel &&
+      !deferPresentGate
+    ) {
+      this.pendingConfirmation = {
+        callId,
+        proposalRef: admittedPresentProposalRef,
+        cancel: pendingConfirmationCancel,
+      };
+    }
+    const shortCircuited =
+      preemptsIsolatedConfirmation ||
+      !!duplicatePresentInstruction ||
+      !!duplicatePrepareProposalRef;
+    const tracksPendingChange = !shortCircuited;
+    if (tracksPendingChange) {
+      if (event.proposal.name === "request_handoff") {
+        this.pendingConfirmationChanges.set(callId, { kind: "handoff" });
+      } else if (
+        event.proposal.name === "respond_to_confirmation" &&
+        !locallyInvalidAtEnqueue &&
+        (event.proposal.args.decision === "correct" ||
+          event.proposal.args.decision === "reject")
+      ) {
+        const targetRef = event.proposal.args.proposal_ref;
+        const hadActiveConfirmation =
+          this.pendingConfirmation?.proposalRef === targetRef ||
+          this.armedConfirmationProposalRef === targetRef ||
+          this.readbackRetry?.proposalRef === targetRef ||
+          (this.completedReadback?.proposalRef === targetRef &&
+            !this.isReadbackExpired(this.completedReadback));
+        this.pendingConfirmationChanges.set(callId, {
+          kind: "invalidate",
+          proposalRef: targetRef,
+          hadActiveConfirmation,
+        });
+      } else if (
+        event.proposal.name.startsWith("prepare_") &&
+        !locallyInvalidAtEnqueue
+      ) {
+        const rawTaskRef = (event.proposal.args as Record<string, unknown>)
+          .task_ref;
+        this.pendingConfirmationChanges.set(callId, {
+          kind: "prepare",
+          taskRef: typeof rawTaskRef === "string" ? rawTaskRef : undefined,
+        });
+      }
+    }
     const confirming =
       event.proposal.name === "respond_to_confirmation" &&
       event.proposal.args.decision === "confirm";
@@ -2820,6 +3519,7 @@ export class NativeVoiceCallRoute {
         !decision.signal.aborted &&
         decision === this.confirmationDecision &&
         decision.readback === this.completedReadback &&
+        !this.isReadbackExpired(decision.readback) &&
         decision.readback.leaseEpoch === leaseEpoch &&
         !this.closed &&
         (event.isConfirmationCurrent?.() ?? true)
@@ -2827,595 +3527,1055 @@ export class NativeVoiceCallRoute {
     };
     const def = VOICE_AGENT_TOOL_REGISTRY[event.proposal.name];
     const isMutation = def?.concurrency !== "parallel_read";
+    const nonCancellingMainRespond =
+      event.proposal.name === "respond_to_confirmation" &&
+      !event.confirmationRequestId &&
+      (event.proposal.args.decision === "confirm" ||
+        event.proposal.args.decision === "unclear");
     // The model acts on the task itself. Its own call decides what follows.
-    if (isMutation && !workerCall) this.cancelReadbackRetry();
+    if (
+      isMutation &&
+      !workerCall &&
+      !preemptsIsolatedConfirmation &&
+      !duplicatePresentInstruction &&
+      !duplicatePrepareProposalRef &&
+      !deferPresentGate &&
+      !deferPrepareGate &&
+      !locallyInvalidAtEnqueue &&
+      !mismatchedRespondAtEnqueue &&
+      !nonCancellingMainRespond
+    )
+      this.cancelReadbackRetry();
+    let handoffHoldTimer: ReturnType<typeof setTimeout> | undefined;
+    if (
+      this.guardsSilence &&
+      this.options.playConfirmationReadback &&
+      workerCall &&
+      "handoff" in workerCall &&
+      workerCall.handoff === "silence"
+    ) {
+      const holdDelayMs = Math.max(
+        HOLD_SETTLE_GRACE_MS,
+        this.lastHeardAt() +
+          MAX_CALL_SILENCE_MS -
+          HOLD_NOTICE_MARGIN_MS -
+          Date.now(),
+      );
+      this.clearSilenceHoldTimer();
+      handoffHoldTimer = setTimeout(() => {
+        if (this.silenceHoldTimer === handoffHoldTimer) {
+          this.silenceHoldTimer = undefined;
+        }
+        this.startSilenceHoldNotice();
+      }, holdDelayMs);
+      this.silenceHoldTimer = handoffHoldTimer;
+    }
     this.activeToolExecutions += 1;
     this.responseTriggerPending = true;
 
     const runOne = async () => {
-      if (!isConnectionCurrent()) return;
-      if (preemptsIsolatedConfirmation) {
-        // Fixed, non-PII reply: wait for the caller's response and the
-        // worker-verified isolated confirmation judgment; never retire the
-        // armed readback, collecting callerSegment, or in-flight isolated
-        // decision, and never call executeToolCall.
-        // Read at delivery time: the 300 ms boundary may have passed
-        // while this tool call was queued. Never promise an isolated
-        // result for a discarded answer or issue a second application event.
-        const notice =
-          preemptedReadback === this.completedReadback
-            ? preemptedReadback?.discardNotice
-            : undefined;
-        const phase =
-          notice && Date.now() < notice.expiresAt ? notice.phase : "idle";
-        const result: VoiceToolExecutionResult = {
-          tool: "respond_to_confirmation",
-          outcome: "rejected",
-          error_code: "CONFIRMATION_NOT_ARMED",
-          error_message: PREEMPTED_CONFIRMATION_MESSAGES[phase],
-          retryable: false,
-          data: {},
-          correlation_ref: callId,
-        };
-        try {
-          this.duplexSession.submitToolResult?.(callId, result);
-        } catch {
-          // Session may have closed while this short-circuit result was pending.
-        }
-        return;
-      }
-      if (duplicatePresentInstruction) {
-        // Fixed, non-PII reply: the armed/completed readback for this exact
-        // proposal is left untouched (no abort, no clear, no replay, no
-        // `executeToolCall`) -- see `presentConfirmationGate`.
-        const result: VoiceToolExecutionResult = {
-          tool: "present_confirmation",
-          outcome: "ok",
-          data: { readback_instruction: duplicatePresentInstruction },
-          correlation_ref: callId,
-        };
-        try {
-          this.duplexSession.submitToolResult?.(callId, result);
-        } catch {
-          // Session may have closed while this short-circuit result was pending.
-        }
-        return;
-      }
-      const timeout = AbortSignal.timeout(10_000);
-      const signal = localDecision
-        ? timeout
-        : AbortSignal.any([connection, timeout]);
-      const answered =
-        event.proposal.name === "respond_to_confirmation"
-          ? event.proposal
-          : undefined;
-      const refused = this.recovery?.tasks.rejection(event.proposal, callId);
-      const evidence =
-        confirming &&
-        !refused &&
-        decision &&
-        isConfirmationCurrent(decision.readback.leaseEpoch)
-          ? {
-              requestId: decision.requestId,
-              providerResponseId: responseId,
-              providerItemId: event.itemId,
-              providerCallId: callId,
-              sourceUtteranceRef: decision.sourceUtteranceRef,
-              callerLegId: this.options.sessionId,
-              confirmationId: decision.readback.confirmationId,
-              startedAfterPlaybackSeq: decision.readback.sequence,
-              playbackGeneration: decision.readback.generation,
-              echoFiltered: true,
-            }
-          : undefined;
-      const confirmationSignal =
-        evidence && decision
-          ? event.confirmationSignal
-            ? AbortSignal.any([decision.signal, event.confirmationSignal])
-            : decision.signal
-          : undefined;
-      let waitingForHandoff = false;
-      const toolMeta: NativeVoiceToolCallMeta = {
-        onDispatch: () => {
-          if (evidence && answered)
-            this.maybeStored.add(answered.args.proposal_ref);
-          this.recovery?.trackPreparation(
-            event.proposal,
-            callId,
-            providerConnectionGeneration,
-          );
-        },
-        checkSession: (session) => {
-          this.recovery?.checkToolSession(session);
-          waitingForHandoff = session.conversationMode === "handoff_wait";
-          if (isConnectionCurrent())
-            this.dialogueActive =
-              session.conversationMode === undefined ||
-              session.conversationMode === "active";
-        },
-        providerConnectionGeneration,
-        isConnectionCurrent,
-        ...(hasWireResponse ? { providerResponseId: responseId } : {}),
-        ...(isolatedDecision ? { isolatedConfirmation: true } : {}),
-        sourceUtteranceRefs:
-          confirming || receiptLookup
-            ? evidence
-              ? [evidence.sourceUtteranceRef]
-              : []
-            : [...this.recentCallerUtteranceRefs],
-        ...(evidence
-          ? {
-              confirmationUtterance: evidence,
-              isConfirmationCurrent,
-              ...(confirmationSignal ? { confirmationSignal } : {}),
-              confirmationTranscript: async () => {
-                if (!decision || decision.uncertain) return undefined;
-                const heard =
-                  await this.duplexSession.confirmationTranscript?.(callId);
-                // The caller may have gone on quietly meanwhile.
-                return decision.uncertain ? undefined : heard;
-              },
-            }
-          : {}),
-        playbackGeneration: this.fence.getGeneration(),
-        playbackSequence: this.readbackPlaybackSeq,
-      };
-      let result: VoiceToolExecutionResult;
       try {
-        const execute = (
-          proposal: typeof event.proposal,
-          meta: NativeVoiceToolCallMeta,
-        ) => untilAborted(executeFn(proposal, callId, signal, meta), signal);
-        result = refused ?? (await execute(event.proposal, toolMeta));
+        if (!isConnectionCurrent()) return;
         if (
-          answered &&
-          this.maybeStored.has(answered.args.proposal_ref) &&
-          (refused ||
-            ((answered.args.decision === "reject" ||
-              answered.args.decision === "correct") &&
-              result.error_code === "CONFIRMATION_NOT_ARMED"))
+          isolatedDecision &&
+          decision &&
+          (decision.readback !== this.completedReadback ||
+            (decision.signal.aborted &&
+              decision.signal.reason === READBACK_SUPERSEDED))
         ) {
-          // Refused, but it can already be stored. `unclear` lets the API
-          // return the receipt and nothing else.
-          const stored = await execute(
-            {
-              name: "respond_to_confirmation",
-              args: { ...answered.args, decision: "unclear" },
-            },
-            { ...toolMeta, sourceUtteranceRefs: [] },
-          );
-          // The refusal is true if there is none. It may not be repeated to
-          // the caller while that is unknown.
-          if (
-            isRepeatedReceipt(stored) ||
-            stored.outcome === "unavailable" ||
-            stored.outcome === "pending" ||
-            stored.error_code === "OPERATION_PENDING"
-          )
-            result = stored;
+          return;
         }
-      } catch (err) {
-        if (
-          confirming &&
-          evidence &&
-          confirmationSignal?.aborted &&
-          !signal.aborted
-        ) {
-          result = {
-            tool: event.proposal.name,
-            outcome: "pending",
-            error_code: "OPERATION_PENDING",
-            error_message:
-              "Confirmation decision was superseded while in flight; reconcile operation status via get_operation_status instead of assuming rollback.",
-            retryable: true,
-            suggested_next_actions: ["get_operation_status"],
-            data: {
-              ...(event.proposal.name === "respond_to_confirmation"
-                ? { proposal_ref: event.proposal.args.proposal_ref }
-                : {}),
-              status: "unknown",
-              recovery_required: true,
-            },
-            correlation_ref: callId,
-          };
-        } else {
-          result = {
-            tool: event.proposal.name,
-            outcome: "unavailable",
-            error_code: "CAPABILITY_UNAVAILABLE",
-            error_message:
-              err instanceof Error ? err.message : "Tool execution failed.",
+        if (preemptsIsolatedConfirmation) {
+          // Fixed, non-PII reply: wait for the caller's response and the
+          // worker-verified isolated confirmation judgment; never retire the
+          // armed readback, collecting callerSegment, or in-flight isolated
+          // decision, and never call executeToolCall.
+          // Read at delivery time: the 300 ms boundary may have passed
+          // while this tool call was queued. Never promise an isolated
+          // result for a discarded answer or issue a second application event.
+          const notice =
+            preemptedReadback === this.completedReadback
+              ? preemptedReadback?.discardNotice
+              : undefined;
+          const phase =
+            notice && Date.now() < notice.expiresAt ? notice.phase : "idle";
+          const result: VoiceToolExecutionResult = {
+            tool: "respond_to_confirmation",
+            outcome: "rejected",
+            error_code: "CONFIRMATION_NOT_ARMED",
+            error_message: PREEMPTED_CONFIRMATION_MESSAGES[phase],
+            retryable: false,
             data: {},
             correlation_ref: callId,
           };
+          try {
+            this.duplexSession.submitToolResult?.(callId, result);
+          } catch {
+            // Session may have closed while this short-circuit result was pending.
+          }
+          return;
         }
-      }
-      if (!isConnectionCurrent()) return;
-      if (
-        connection.aborted &&
-        result.outcome !== "rejected" &&
-        result.outcome !== "pending"
-      )
-        return;
-      if (
-        this.completedReadback?.discardNotice &&
-        ((result.outcome === "ok" &&
-          event.proposal.name.startsWith("prepare_") &&
-          typeof result.data.proposal_ref === "string" &&
-          result.data.proposal_ref !== this.completedReadback.proposalRef) ||
-          (event.proposal.name === "respond_to_confirmation" &&
-            event.proposal.args.proposal_ref ===
-              this.completedReadback.proposalRef &&
-            (result.error_code === "PROPOSAL_EXPIRED" ||
-              result.error_code === "CONFIRMATION_NOT_ARMED")))
-      )
-        delete this.completedReadback.discardNotice;
-      // A confirm the executor lowered to unclear was never accepted. Keep
-      // the outcome of the call that was actually executed.
-      const unclear =
-        event.proposal.name === "respond_to_confirmation" &&
-        result.outcome === "ok" &&
-        (result.data.decision_status === "unclear" ||
-          (event.proposal.args.decision === "unclear" &&
-            result.data.effect === undefined &&
-            result.data.receipt_status === undefined));
-      // A receipt settles the confirm that stored the request, whatever the
-      // caller answered this time.
-      const receipt = isRepeatedReceipt(result);
-      const executed =
-        answered && (unclear || receipt)
-          ? {
-              ...answered,
-              args: {
-                ...answered.args,
-                decision: unclear ? ("unclear" as const) : ("confirm" as const),
+        if (duplicatePresentInstruction) {
+          // Fixed, non-PII reply: the armed/completed readback for this exact
+          // proposal is left untouched (no abort, no clear, no replay, no
+          // `executeToolCall`) -- see `presentConfirmationGate`.
+          const result: VoiceToolExecutionResult = {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: { readback_instruction: duplicatePresentInstruction },
+            correlation_ref: callId,
+          };
+          try {
+            this.duplexSession.submitToolResult?.(callId, result);
+          } catch {
+            // Session may have closed while this short-circuit result was pending.
+          }
+          return;
+        }
+        if (duplicatePrepareProposalRef) {
+          const result: VoiceToolExecutionResult = {
+            tool: event.proposal.name,
+            outcome: "ok",
+            data: {
+              proposal_ref: duplicatePrepareProposalRef,
+              readback_instruction: CONFIRMATION_READBACK_BUSY_INSTRUCTION,
+            },
+            correlation_ref: callId,
+          };
+          try {
+            this.duplexSession.submitToolResult?.(callId, result);
+          } catch {
+            // Session may have closed while this short-circuit result was pending.
+          }
+          return;
+        }
+        if (deferPrepareGate) {
+          const deferredDupRef = this.duplicatePrepareGate(event.proposal);
+          if (deferredDupRef) {
+            const result: VoiceToolExecutionResult = {
+              tool: event.proposal.name,
+              outcome: "ok",
+              data: {
+                proposal_ref: deferredDupRef,
+                readback_instruction: CONFIRMATION_READBACK_BUSY_INSTRUCTION,
               },
+              correlation_ref: callId,
+            };
+            try {
+              this.duplexSession.submitToolResult?.(callId, result);
+            } catch {
+              // Session may have closed while this short-circuit result was pending.
             }
-          : event.proposal;
-      if (
-        answered &&
-        evidence &&
-        (unclear ||
-          (result.outcome === "rejected" &&
-            result.error_code !== "OPERATION_PENDING"))
-      )
-        this.maybeStored.delete(answered.args.proposal_ref);
-      if (this.recovery) {
-        try {
-          const changed = this.recovery.recordToolResult(
-            executed,
-            callId,
-            result,
-            waitingForHandoff,
-          );
-          if (changed) {
-            const settled = await this.recovery.persistTask(changed, signal);
-            if (!isConnectionCurrent()) return;
-            // A repeated receipt is told like any other result.
-            if (settled && result.outcome !== "ok") {
-              if (requestedDecision && this.repeatsQuestions) {
-                this.finishRequestedDecision(
-                  callId,
-                  judgedReadback,
-                  decision,
-                  settled,
-                  false,
-                );
-                return;
+            return;
+          }
+          if (!this.isLocallyInvalidProposal(event.proposal)) {
+            this.cancelReadbackRetry();
+          }
+        }
+        if (deferPresentGate && admittedPresentProposalRef !== undefined) {
+          if (!this.isLocallyInvalidProposal(event.proposal)) {
+            if (this.bargeInSeq !== admittedBargeInSeq) {
+              const result: VoiceToolExecutionResult = {
+                tool: "present_confirmation",
+                outcome: "ok",
+                data: {
+                  proposal_ref: admittedPresentProposalRef,
+                  readback_interrupted: true,
+                  readback_instruction:
+                    "來電者已插話或確認流程已變更，本次確認念回已取消，請依最新對話回應來電者。",
+                },
+                correlation_ref: callId,
+              };
+              try {
+                this.duplexSession.submitToolResult?.(callId, result);
+              } catch {
+                // Session may have closed while this short-circuit result was pending.
               }
-              if (!workerCall) {
-                try {
-                  this.duplexSession.submitToolResult?.(callId, result);
-                } catch {
-                  // Ignore if session closed while waiting for tool execution.
-                }
+              if (isConnectionCurrent()) {
+                this.reportReadback(false, admittedPresentProposalRef, null);
               }
-              this.tellStored(String(settled.data.proposal_ref), settled);
               return;
             }
-            this.followReplacement();
-            if (
-              changed.status === "prepared" &&
-              event.proposal.name !== "resolve_location" &&
-              event.proposal.name !== "cancel_handoff"
-            )
-              this.submittedToolCallIds.set(callId, {
-                generation: providerConnectionGeneration,
-                preparedTask: changed.taskRef,
-              });
-          }
-        } catch {
-          this.giveUp();
-          return;
-        }
-      }
-      // The AI can still own the PBX fence while a human is being dialled.
-      // Only the API result (including a minimal request acknowledgement)
-      // can change the dialogue mode observed at tool admission.
-      if (result.outcome === "ok") {
-        const mode = result.data.conversation_mode;
-        if (typeof mode === "string") this.dialogueActive = mode === "active";
-        else if (event.proposal.name === "request_handoff")
-          this.dialogueActive = false;
-        else if (result.data.replaced_handoff_ref) this.dialogueActive = true;
-        if (event.proposal.name === "request_handoff") {
-          this.unannounced = NOTICES.handoffRequested;
-          // The API invalidated it together with the transfer.
-          this.unplayedProposalRef = undefined;
-        }
-      }
-      if (workerCall && "handoff" in workerCall) {
-        const requested = result.outcome === "ok";
-        await this.announceHandoff(workerCall.handoff, requested);
-        if (!requested) await this.withdrawUnplayed(executeFn);
-        return;
-      }
-      if (workerCall && "otherwise" in workerCall) {
-        if (receipt && answered)
-          this.tellStored(
-            answered.args.proposal_ref,
-            mainDialogueResult(result),
-          );
-        else {
-          // The prompt or the transfer decides what is said.
-          this.responseTriggerPending = false;
-          workerCall.otherwise();
-        }
-        return;
-      }
-      if (this.repeatsQuestions && requestedDecision) {
-        this.finishRequestedDecision(
-          callId,
-          judgedReadback,
-          decision,
-          mainDialogueResult(result, answered?.args.decision),
-          unclear,
-        );
-        return;
-      }
-      if (workerCall) {
-        if (result.outcome !== "ok") {
-          this.readbackNotPresented(event.proposal, result);
-          return;
-        }
-      } else
-        try {
-          this.duplexSession.submitToolResult?.(
-            callId,
-            mainDialogueResult(result, answered?.args.decision),
-          );
-        } catch {
-          // Ignore if session closed while waiting for tool execution.
-        }
-      if (!isConnectionCurrent()) return;
-      if (
-        receipt &&
-        this.completedReadback?.proposalRef === answered?.args.proposal_ref
-      ) {
-        // Nothing is left to confirm. The next words belong to the dialogue.
-        this.clearConfirmationReadback();
-      } else if (decision && decision === this.confirmationDecision) {
-        this.retireConfirmationInput();
-        if (confirming && result.outcome === "ok" && !unclear)
-          this.clearConfirmationReadback();
-      } else if (
-        confirming &&
-        result.outcome === "ok" &&
-        !unclear &&
-        decision &&
-        decision.readback === this.completedReadback
-      ) {
-        this.clearConfirmationReadback();
-      }
-      if (
-        event.proposal.name === "present_confirmation" &&
-        result.outcome === "ok" &&
-        this.options.playConfirmationReadback
-      ) {
-        this.suppressProviderAudioForReadback = true;
-        this.fence.localClear();
-        // R03 F02: this confirmation's readback is about to play -- any
-        // utterance ref recorded before now (e.g. an unrelated earlier "好"
-        // still sitting in the last-8 cache) must never be forwarded as this
-        // confirmation's evidence once it arms. A genuine local-VAD barge-in
-        // during playback re-populates this list via `handleBargeIn`'s own
-        // `recordCallerUtteranceRef` call and always cancels this exact
-        // readback (see below), so clearing here never discards evidence a
-        // later, still-live proposal would need.
-        this.recentCallerUtteranceRefs.length = 0;
-        this.clearConfirmationReadback();
-        this.checkOutputEpoch();
-        const history = (this.recentOutput ??= new RecentCarrierAudio());
-        const reference = history.beginReadback();
-        this.echoReference = reference;
-        const readbackSequence = ++this.readbackPlaybackSeq;
-        const readbackGeneration = this.fence.getGeneration();
-        const readbackCancel = new AbortController();
-        this.idleLine = { levels: [], sorted: false };
-        this.activeReadbackCancel = readbackCancel;
-        this.armedConfirmationProposalRef = event.proposal.args.proposal_ref;
-        this.unplayedProposalRef = event.proposal.args.proposal_ref;
-        const readbackSignal = AbortSignal.any([
-          connection,
-          readbackCancel.signal,
-          AbortSignal.timeout(NATIVE_READBACK_DEADLINE_MS),
-        ]);
-        let armedLease: number | undefined;
-        let started = false;
-        const readbackMeta: NativeConfirmationReadbackMeta = {
-          onArmed: (leaseEpoch) => {
-            armedLease = leaseEpoch;
-          },
-          playbackGeneration: readbackGeneration,
-          playbackSequence: readbackSequence,
-          onReadbackFrameTransmitted: (frame) => {
-            this.noteVoice(frame.length);
-            if (
-              this.activeReadbackCancel === readbackCancel &&
-              history === this.recentOutput &&
-              !readbackSignal.aborted &&
-              this.fence.getGeneration() === readbackGeneration &&
-              this.readbackPlaybackSeq === readbackSequence
-            ) {
-              // The real playback loop hands every frame of the readback
-              // to the PBX leg back to back, far faster than the leg
-              // actually plays them out. Stamp each frame with its
-              // estimated playout start -- not this hand-off instant --
-              // on the SAME timeline `history` uses for every other chunk
-              // (VOICE-ECHO-PLAYOUT-CLOCK-20261221), so the near-field (2s)
-              // echo window sees this readback's trailing frames as
-              // recently played, not as sent a whole readback ago.
-              const sentAt = history.estimatePlayoutStart(frame.length);
-              if (!started) {
-                // The summary asks anew. Nothing heard while it was still
-                // being synthesized can answer it, least of all line noise.
-                started = true;
-                this.answerLead = undefined;
-                this.unjudgedSpeechAt = undefined;
-                this.repeatedQuestion = undefined;
-                this.strayPackets = 0;
+            const deferredPresentInstruction =
+              this.duplexSession.candidateId === "gemini_live" ||
+              this.completedReadback?.discardNotice?.phase === "limit"
+                ? this.presentConfirmationGate(admittedPresentProposalRef)
+                : undefined;
+            if (deferredPresentInstruction) {
+              const result: VoiceToolExecutionResult = {
+                tool: "present_confirmation",
+                outcome: "ok",
+                data: { readback_instruction: deferredPresentInstruction },
+                correlation_ref: callId,
+              };
+              try {
+                this.duplexSession.submitToolResult?.(callId, result);
+              } catch {
+                // Session may have closed while this short-circuit result was pending.
               }
-              this.outputEnd = sentAt + frame.length / 8;
-              reference.recordSent(frame, sentAt);
-              history.recordSent(readbackSequence, frame, sentAt);
+              return;
             }
-          },
-        };
-        // The estimated clock position right before this readback's first
-        // frame is handed off. `awaitPlaybackBoundary` (inside
-        // `playConfirmationReadback`) is the one authoritative signal that
-        // playout genuinely finished; if that real boundary lands later
-        // than every `estimatePlayoutStart` hand-off assumed (e.g. the PBX
-        // leg delayed the actual start of audible playout), everything
-        // stamped since this baseline was estimated too early, which would
-        // shrink the near-field window around it. Reconcile forward, never
-        // back (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F1).
-        const readbackPlayoutBaseline = history.estimatePlayoutStart(0);
-        let completed = false;
-        const stopStallCheck = this.guardsSilence
-          ? this.abortStalledReadback(readbackCancel)
-          : undefined;
-        try {
-          completed = await untilAborted(
-            this.options.playConfirmationReadback(
-              result,
-              readbackSignal,
-              readbackMeta,
-            ),
-            readbackSignal,
-          );
-          if (completed) {
-            const delta = history.reconcilePlayoutBoundary(
-              readbackPlayoutBaseline,
-              performance.now(),
-            );
-            if (delta > 0)
-              reference.shiftSentAtFrom(readbackPlayoutBaseline, delta);
-            this.outputEnd = Math.max(this.outputEnd, performance.now());
+            this.claimConfirmation(event);
+            pendingConfirmationCancel = new AbortController();
+            this.pendingConfirmation = {
+              callId,
+              proposalRef: admittedPresentProposalRef,
+              cancel: pendingConfirmationCancel,
+            };
+            this.cancelReadbackRetry();
+          }
+        } else if (
+          pendingConfirmationCancel &&
+          this.isLocallyInvalidProposal(event.proposal)
+        ) {
+          if (this.pendingConfirmation?.callId === callId) {
+            this.pendingConfirmation = undefined;
+          }
+          pendingConfirmationCancel = undefined;
+        }
+        if (
+          pendingConfirmationCancel?.signal.aborted &&
+          pendingConfirmationCancel.signal.reason === READBACK_CALLER_SPOKE &&
+          admittedPresentProposalRef !== undefined
+        ) {
+          if (!workerCall) {
+            const result: VoiceToolExecutionResult = {
+              tool: "present_confirmation",
+              outcome: "ok",
+              data: {
+                proposal_ref: admittedPresentProposalRef,
+                readback_interrupted: true,
+                readback_instruction:
+                  "來電者已插話或確認流程已變更，本次確認念回已取消，請依最新對話回應來電者。",
+              },
+              correlation_ref: callId,
+            };
+            try {
+              this.duplexSession.submitToolResult?.(callId, result);
+            } catch {
+              // Session may have closed while this short-circuit result was pending.
+            }
+          }
+          if (isConnectionCurrent()) {
+            this.reportReadback(false, admittedPresentProposalRef, null);
+          }
+          return;
+        }
+        if (
+          workerCall &&
+          "retry" in workerCall &&
+          this.guardsSilence &&
+          event.proposal.name === "present_confirmation"
+        ) {
+          const retryProposalRef = event.proposal.args.proposal_ref;
+          const cancelRetryBeforeDispatch = () => {
+            if (this.pendingConfirmation?.callId === callId) {
+              this.pendingConfirmation = undefined;
+            }
+            if (
+              isConnectionCurrent() &&
+              (pendingConfirmationCancel?.signal.aborted ||
+                this.bargeInSeq !== admittedBargeInSeq)
+            ) {
+              this.reportReadback(
+                false,
+                admittedPresentProposalRef ?? null,
+                null,
+              );
+            }
+          };
+          const isRetryCancelled = () =>
+            !isConnectionCurrent() ||
+            !this.ownsCall() ||
+            !this.dialogueActive ||
+            pendingConfirmationCancel?.signal.aborted ||
+            this.bargeInSeq !== admittedBargeInSeq ||
+            (!locallyInvalidAtEnqueue &&
+              this.isLocallyInvalidProposal(event.proposal)) ||
+            this.readbackFailures?.proposalRef !== retryProposalRef;
+          if (this.activeHoldNotice) {
+            if (this.readbackFailures?.proposalRef === retryProposalRef) {
+              this.readbackFailures.workerHeld = true;
+            }
+            await this.activeHoldNotice;
+          }
+          if (isRetryCancelled()) {
+            cancelRetryBeforeDispatch();
+            return;
           }
           if (
-            readbackSignal.aborted ||
-            this.echoReference !== reference ||
-            this.fence.getGeneration() !== readbackGeneration ||
-            this.closed
+            this.silenceBudgetRemainingMs() < MIN_READBACK_ATTEMPT_BUDGET_MS
           ) {
-            completed = false;
+            if (
+              this.silentPrompts < MAX_SILENT_PROMPTS &&
+              this.options.playConfirmationReadback
+            ) {
+              if (this.readbackFailures?.proposalRef === retryProposalRef) {
+                this.readbackFailures.workerHeld = true;
+              }
+              const holdPromise = this.startSilenceHoldNotice();
+              const heard = holdPromise ? await holdPromise : false;
+              if (isRetryCancelled()) {
+                cancelRetryBeforeDispatch();
+                return;
+              }
+              if (!heard) {
+                if (this.pendingConfirmation?.callId === callId) {
+                  this.pendingConfirmation = undefined;
+                }
+                this.readbackFailures = undefined;
+                this.handOver("silence");
+                return;
+              }
+            } else {
+              if (this.pendingConfirmation?.callId === callId) {
+                this.pendingConfirmation = undefined;
+              }
+              this.readbackFailures = undefined;
+              this.handOver("silence");
+              return;
+            }
           }
-        } catch {
-          completed = false;
-        } finally {
-          stopStallCheck?.();
-          if (this.activeReadbackCancel === readbackCancel) {
-            this.activeReadbackCancel = undefined;
-            this.armedConfirmationProposalRef = undefined;
+        }
+        const toolTimeoutMs =
+          this.guardsSilence && event.proposal.name === "present_confirmation"
+            ? Math.max(1, Math.min(10_000, this.silenceBudgetRemainingMs()))
+            : 10_000;
+        const timeout = AbortSignal.timeout(toolTimeoutMs);
+        const signal = localDecision
+          ? timeout
+          : AbortSignal.any([connection, timeout]);
+        const answered =
+          event.proposal.name === "respond_to_confirmation"
+            ? event.proposal
+            : undefined;
+        const refused = this.recovery?.tasks.rejection(event.proposal, callId);
+        if (
+          !refused &&
+          locallyInvalidAtEnqueue &&
+          event.proposal.name.startsWith("prepare_") &&
+          !workerCall &&
+          !preemptsIsolatedConfirmation &&
+          !duplicatePresentInstruction &&
+          !duplicatePrepareProposalRef &&
+          !deferPresentGate &&
+          !deferPrepareGate
+        ) {
+          this.cancelReadbackRetry();
+          if (
+            !requestedDecision &&
+            this.confirmationWatch &&
+            (this.confirmationWatch.relayed || !this.confirmationWatch.readback)
+          ) {
+            this.stopConfirmationWatch();
           }
-          if (!connection.aborted)
-            this.suppressProviderAudioForReadback = false;
+        }
+        const evidence =
+          confirming &&
+          !refused &&
+          decision &&
+          isConfirmationCurrent(decision.readback.leaseEpoch)
+            ? {
+                requestId: decision.requestId,
+                providerResponseId: responseId,
+                providerItemId: event.itemId,
+                providerCallId: callId,
+                sourceUtteranceRef: decision.sourceUtteranceRef,
+                callerLegId: this.options.sessionId,
+                confirmationId: decision.readback.confirmationId,
+                startedAfterPlaybackSeq: decision.readback.sequence,
+                playbackGeneration: decision.readback.generation,
+                echoFiltered: true,
+              }
+            : undefined;
+        const confirmationSignal =
+          evidence && decision
+            ? event.confirmationSignal
+              ? AbortSignal.any([decision.signal, event.confirmationSignal])
+              : decision.signal
+            : undefined;
+        let waitingForHandoff = false;
+        const toolMeta: NativeVoiceToolCallMeta = {
+          onDispatch: () => {
+            if (evidence && answered)
+              this.maybeStored.add(answered.args.proposal_ref);
+            this.recovery?.trackPreparation(
+              event.proposal,
+              callId,
+              providerConnectionGeneration,
+            );
+          },
+          checkSession: (session) => {
+            this.recovery?.checkToolSession(session);
+            waitingForHandoff = session.conversationMode === "handoff_wait";
+            if (isConnectionCurrent())
+              this.dialogueActive =
+                session.conversationMode === undefined ||
+                session.conversationMode === "active";
+          },
+          providerConnectionGeneration,
+          isConnectionCurrent,
+          ...(hasWireResponse ? { providerResponseId: responseId } : {}),
+          ...(isolatedDecision ? { isolatedConfirmation: true } : {}),
+          sourceUtteranceRefs:
+            confirming || receiptLookup
+              ? evidence
+                ? [evidence.sourceUtteranceRef]
+                : []
+              : [...this.recentCallerUtteranceRefs],
+          ...(evidence
+            ? {
+                confirmationUtterance: evidence,
+                isConfirmationCurrent,
+                ...(confirmationSignal ? { confirmationSignal } : {}),
+                confirmationTranscript: async () => {
+                  if (!decision || decision.uncertain) return undefined;
+                  const heard =
+                    await this.duplexSession.confirmationTranscript?.(callId);
+                  // The caller may have gone on quietly meanwhile.
+                  return decision.uncertain ? undefined : heard;
+                },
+              }
+            : {}),
+          playbackGeneration: this.fence.getGeneration(),
+          playbackSequence: this.readbackPlaybackSeq,
+        };
+        let result: VoiceToolExecutionResult;
+        try {
+          const execute = (
+            proposal: typeof event.proposal,
+            meta: NativeVoiceToolCallMeta,
+          ) => untilAborted(executeFn(proposal, callId, signal, meta), signal);
+          result = refused ?? (await execute(event.proposal, toolMeta));
+          if (
+            answered &&
+            this.maybeStored.has(answered.args.proposal_ref) &&
+            (refused ||
+              ((answered.args.decision === "reject" ||
+                answered.args.decision === "correct") &&
+                result.error_code === "CONFIRMATION_NOT_ARMED"))
+          ) {
+            // Refused, but it can already be stored. `unclear` lets the API
+            // return the receipt and nothing else.
+            const stored = await execute(
+              {
+                name: "respond_to_confirmation",
+                args: { ...answered.args, decision: "unclear" },
+              },
+              { ...toolMeta, sourceUtteranceRefs: [] },
+            );
+            // The refusal is true if there is none. It may not be repeated to
+            // the caller while that is unknown.
+            if (
+              isRepeatedReceipt(stored) ||
+              stored.outcome === "unavailable" ||
+              stored.outcome === "pending" ||
+              stored.error_code === "OPERATION_PENDING"
+            )
+              result = stored;
+          }
+        } catch (err) {
+          if (
+            confirming &&
+            evidence &&
+            confirmationSignal?.aborted &&
+            !signal.aborted
+          ) {
+            result = {
+              tool: event.proposal.name,
+              outcome: "pending",
+              error_code: "OPERATION_PENDING",
+              error_message:
+                "Confirmation decision was superseded while in flight; reconcile operation status via get_operation_status instead of assuming rollback.",
+              retryable: true,
+              suggested_next_actions: ["get_operation_status"],
+              data: {
+                ...(event.proposal.name === "respond_to_confirmation"
+                  ? { proposal_ref: event.proposal.args.proposal_ref }
+                  : {}),
+                status: "unknown",
+                recovery_required: true,
+              },
+              correlation_ref: callId,
+            };
+          } else {
+            result = {
+              tool: event.proposal.name,
+              outcome: "unavailable",
+              error_code: "CAPABILITY_UNAVAILABLE",
+              error_message:
+                err instanceof Error ? err.message : "Tool execution failed.",
+              data: {},
+              correlation_ref: callId,
+            };
+          }
         }
         if (!isConnectionCurrent()) return;
-        if (completed) {
-          this.unplayedProposalRef = undefined;
-          this.readbackFailures = undefined;
-          // R03 F02: drop any ref that might have raced in right at the
-          // tail of playback (e.g. a late, unfiltered provider transcript
-          // event arriving the instant `suppressProviderAudioForReadback`
-          // cleared above) -- only genuinely post-readback caller speech may
-          // ever arm this confirmation's evidence. A playback that was
-          // instead interrupted by a real barge-in never reaches here: that
-          // branch's own fresh utterance ref must survive for the next
-          // proposal to use.
-          this.recentCallerUtteranceRefs.length = 0;
-          const confirmationId = result.data.confirmation_id;
-          const summary =
-            result.data.authoritative_readback ?? result.data.readback_summary;
-          if (
-            typeof confirmationId === "string" &&
-            confirmationId.length > 0 &&
-            typeof summary === "string" &&
-            summary.trim() &&
-            armedLease !== undefined
-          ) {
-            this.completedReadback = {
-              confirmationId,
-              summary,
-              leaseEpoch: armedLease,
-              proposalRef: event.proposal.args.proposal_ref,
-              sequence: readbackSequence,
-              generation: readbackGeneration,
-              currentGeneration: readbackGeneration,
-              stoppedForCapacity: false,
-              answerAttempted: false,
-            };
-            if (
-              this.repeatsQuestions &&
-              typeof result.data.expires_at === "string" &&
-              result.data.proposal_ref === event.proposal.args.proposal_ref
-            ) {
-              this.completedReadback.discardNotice = {
-                expiresAt: Date.parse(result.data.expires_at),
-                phase: "idle",
-                sent: 0,
-              };
+        if (
+          connection.aborted &&
+          result.outcome !== "rejected" &&
+          result.outcome !== "pending"
+        )
+          return;
+        if (
+          this.completedReadback?.discardNotice &&
+          ((result.outcome === "ok" &&
+            event.proposal.name.startsWith("prepare_") &&
+            typeof result.data.proposal_ref === "string" &&
+            result.data.proposal_ref !== this.completedReadback.proposalRef) ||
+            (event.proposal.name === "respond_to_confirmation" &&
+              event.proposal.args.proposal_ref ===
+                this.completedReadback.proposalRef &&
+              (result.error_code === "PROPOSAL_EXPIRED" ||
+                result.error_code === "CONFIRMATION_NOT_ARMED")))
+        )
+          delete this.completedReadback.discardNotice;
+        // A confirm the executor lowered to unclear was never accepted. Keep
+        // the outcome of the call that was actually executed.
+        const unclear =
+          event.proposal.name === "respond_to_confirmation" &&
+          result.outcome === "ok" &&
+          (result.data.decision_status === "unclear" ||
+            (event.proposal.args.decision === "unclear" &&
+              result.data.effect === undefined &&
+              result.data.receipt_status === undefined));
+        // A receipt settles the confirm that stored the request, whatever the
+        // caller answered this time.
+        const receipt = isRepeatedReceipt(result);
+        const executed =
+          answered && (unclear || receipt)
+            ? {
+                ...answered,
+                args: {
+                  ...answered.args,
+                  decision: unclear
+                    ? ("unclear" as const)
+                    : ("confirm" as const),
+                },
+              }
+            : event.proposal;
+        if (
+          answered &&
+          evidence &&
+          (unclear ||
+            (result.outcome === "rejected" &&
+              result.error_code !== "OPERATION_PENDING"))
+        )
+          this.maybeStored.delete(answered.args.proposal_ref);
+        if (this.recovery) {
+          try {
+            const changed = this.recovery.recordToolResult(
+              executed,
+              callId,
+              result,
+              waitingForHandoff,
+            );
+            if (changed) {
+              const settled = await this.recovery.persistTask(changed, signal);
+              if (!isConnectionCurrent()) return;
+              // A repeated receipt is told like any other result.
+              if (settled && result.outcome !== "ok") {
+                if (requestedDecision && this.repeatsQuestions) {
+                  this.finishRequestedDecision(
+                    callId,
+                    judgedReadback,
+                    decision,
+                    settled,
+                    false,
+                    answered?.args.proposal_ref,
+                  );
+                  return;
+                }
+                if (!workerCall) {
+                  try {
+                    this.duplexSession.submitToolResult?.(callId, result);
+                  } catch {
+                    // Ignore if session closed while waiting for tool execution.
+                  }
+                }
+                this.tellStored(String(settled.data.proposal_ref), settled);
+                return;
+              }
+              this.followReplacement();
+              if (
+                changed.status === "prepared" &&
+                event.proposal.name !== "resolve_location" &&
+                event.proposal.name !== "cancel_handoff"
+              )
+                this.submittedToolCallIds.set(callId, {
+                  generation: providerConnectionGeneration,
+                  preparedTask: changed.taskRef,
+                });
             }
-            // A summary repeated after a failed answer may not wait in
-            // silence either.
-            if (
-              this.confirmationFailures?.proposalRef ===
-              event.proposal.args.proposal_ref
-            )
-              this.watchConfirmation(this.completedReadback);
+          } catch {
+            this.giveUp();
+            return;
           }
         }
-        if (!this.completedReadback && this.echoReference === reference) {
+        // The AI can still own the PBX fence while a human is being dialled.
+        // Only the API result (including a minimal request acknowledgement)
+        // can change the dialogue mode observed at tool admission.
+        if (
+          result.outcome === "rejected" &&
+          result.error_code === "PROPOSAL_EXPIRED" &&
+          (event.proposal.name === "present_confirmation" ||
+            event.proposal.name === "respond_to_confirmation")
+        ) {
+          this.markProposalInvalidated(event.proposal.args.proposal_ref);
+        }
+        if (result.outcome === "ok") {
+          const mode = result.data.conversation_mode;
+          if (typeof mode === "string") this.dialogueActive = mode === "active";
+          else if (event.proposal.name === "request_handoff")
+            this.dialogueActive = false;
+          else if (result.data.replaced_handoff_ref) this.dialogueActive = true;
+          if (event.proposal.name === "request_handoff") {
+            this.unannounced = NOTICES.handoffRequested;
+            // The API invalidated it together with the transfer.
+            for (const ref of this.preparedProposals.keys()) {
+              this.markProposalInvalidated(ref);
+            }
+            const activeRef = this.activeConfirmationProposalRef();
+            if (activeRef) this.markProposalInvalidated(activeRef);
+            if (this.unplayedProposalRef) {
+              this.markProposalInvalidated(this.unplayedProposalRef);
+            }
+            this.unplayedProposalRef = undefined;
+            this.preparedProposals.clear();
+          }
+          if (
+            event.proposal.name === "present_confirmation" &&
+            typeof result.data.proposal_ref === "string" &&
+            !this.preparedProposals.has(result.data.proposal_ref)
+          ) {
+            const ref = result.data.proposal_ref;
+            const taskRef =
+              typeof result.data.task_ref === "string"
+                ? result.data.task_ref
+                : undefined;
+            const operationRef =
+              typeof result.data.operation_ref === "string"
+                ? result.data.operation_ref
+                : undefined;
+            if (taskRef !== undefined || operationRef !== undefined) {
+              this.preparedProposals.set(ref, { taskRef, operationRef });
+            }
+          }
+          if (
+            event.proposal.name.startsWith("prepare_") &&
+            typeof result.data.proposal_ref === "string"
+          ) {
+            const newProposalRef = result.data.proposal_ref;
+            this.invalidatedProposals.delete(newProposalRef);
+            const rawArgTaskRef = (
+              event.proposal.args as Record<string, unknown>
+            ).task_ref;
+            const taskRef =
+              typeof result.data.task_ref === "string"
+                ? result.data.task_ref
+                : typeof rawArgTaskRef === "string"
+                  ? rawArgTaskRef
+                  : undefined;
+            const operationRef =
+              typeof result.data.operation_ref === "string"
+                ? result.data.operation_ref
+                : undefined;
+            const preservedProposalRef =
+              typeof result.data.replacement_proposal_ref === "string"
+                ? result.data.replacement_proposal_ref
+                : undefined;
+            this.invalidateSupersededConfirmation(
+              newProposalRef,
+              taskRef,
+              operationRef,
+              preservedProposalRef,
+            );
+            const signature = canonicalPrepareSignature(event.proposal);
+            if (signature) {
+              this.preparedProposals.set(newProposalRef, {
+                signature,
+                taskRef,
+                operationRef,
+              });
+              if (this.preparedProposals.size > 32) {
+                const oldest = this.preparedProposals.keys().next().value;
+                if (oldest !== undefined) this.preparedProposals.delete(oldest);
+              }
+            }
+          }
+        }
+        if (workerCall && "handoff" in workerCall) {
+          if (this.silenceHoldTimer === handoffHoldTimer) {
+            this.clearSilenceHoldTimer();
+          }
+          const pendingHold = this.activeHoldNotice;
+          if (pendingHold) await pendingHold;
+          if (this.closed) return;
+          const requested = result.outcome === "ok";
+          await this.announceHandoff(workerCall.handoff, requested);
+          if (!requested) await this.withdrawUnplayed(executeFn);
+          return;
+        }
+        if (workerCall && "otherwise" in workerCall) {
+          if (receipt && answered)
+            this.tellStored(
+              answered.args.proposal_ref,
+              mainDialogueResult(result),
+            );
+          else {
+            // The prompt or the transfer decides what is said.
+            this.responseTriggerPending = false;
+            workerCall.otherwise();
+          }
+          return;
+        }
+        if (this.repeatsQuestions && requestedDecision) {
+          this.finishRequestedDecision(
+            callId,
+            judgedReadback,
+            decision,
+            mainDialogueResult(result, answered?.args.decision),
+            unclear,
+            answered?.args.proposal_ref,
+          );
+          return;
+        }
+        if (workerCall) {
+          if (result.outcome !== "ok") {
+            if (this.pendingConfirmation?.callId === callId) {
+              this.pendingConfirmation = undefined;
+            }
+            if (pendingConfirmationCancel?.signal.aborted) {
+              this.reportReadback(
+                false,
+                admittedPresentProposalRef ?? null,
+                null,
+              );
+              return;
+            }
+            this.readbackNotPresented(event.proposal, result);
+            return;
+          }
+        } else
+          try {
+            this.duplexSession.submitToolResult?.(
+              callId,
+              mainDialogueResult(result, answered?.args.decision),
+            );
+          } catch {
+            // Ignore if session closed while waiting for tool execution.
+          }
+        if (!isConnectionCurrent()) return;
+        if (
+          result.outcome === "rejected" &&
+          result.error_code === "PROPOSAL_EXPIRED" &&
+          (event.proposal.name === "present_confirmation" ||
+            event.proposal.name === "respond_to_confirmation")
+        ) {
+          this.invalidateProposalConfirmation(event.proposal.args.proposal_ref);
+        } else if (
+          answered &&
+          result.outcome === "ok" &&
+          !unclear &&
+          answered.args.decision === "correct" &&
+          result.data.decision_status === "corrected"
+        ) {
+          this.invalidateProposalConfirmation(answered.args.proposal_ref);
+        } else if (
+          answered &&
+          result.outcome === "ok" &&
+          !unclear &&
+          answered.args.decision === "reject" &&
+          result.data.decision_status === "rejected"
+        ) {
+          if (isAbandonedRejection(result.data)) {
+            this.invalidateProposalConfirmation(answered.args.proposal_ref);
+          } else {
+            this.clearProposalConfirmation(answered.args.proposal_ref);
+          }
+        } else if (
+          receipt &&
+          this.completedReadback?.proposalRef === answered?.args.proposal_ref
+        ) {
+          // Nothing is left to confirm. The next words belong to the dialogue.
+          if (answered)
+            this.markProposalInvalidated(answered.args.proposal_ref);
+          this.clearConfirmationReadback();
+        } else if (decision && decision === this.confirmationDecision) {
+          this.retireConfirmationInput();
+          if (confirming && result.outcome === "ok" && !unclear) {
+            if (answered)
+              this.markProposalInvalidated(answered.args.proposal_ref);
+            this.clearConfirmationReadback();
+          }
+        } else if (
+          confirming &&
+          result.outcome === "ok" &&
+          !unclear &&
+          decision &&
+          decision.readback === this.completedReadback
+        ) {
+          if (answered)
+            this.markProposalInvalidated(answered.args.proposal_ref);
           this.clearConfirmationReadback();
         }
-        const { reason } = readbackCancel.signal;
         if (
-          completed ||
-          !this.guardsSilence ||
-          reason === READBACK_CALLER_SPOKE ||
-          reason === READBACK_SUPERSEDED ||
-          !this.dialogueActive ||
-          !this.ownsCall()
-        )
-          this.reportReadback(
-            completed,
-            result.data.proposal_ref ?? null,
-            result.data.confirmation_id ?? null,
-          );
-        else this.readbackFailed(event.proposal.args.proposal_ref);
+          event.proposal.name === "present_confirmation" &&
+          result.outcome === "ok" &&
+          !this.options.playConfirmationReadback &&
+          !pendingConfirmationCancel?.signal.aborted
+        ) {
+          this.clearConfirmationReadback(READBACK_SUPERSEDED);
+        }
+        if (
+          event.proposal.name === "present_confirmation" &&
+          result.outcome === "ok" &&
+          this.options.playConfirmationReadback
+        ) {
+          if (
+            pendingConfirmationCancel?.signal.aborted ||
+            this.bargeInSeq !== admittedBargeInSeq
+          ) {
+            this.unplayedProposalRef = event.proposal.args.proposal_ref;
+            this.reportReadback(
+              false,
+              result.data.proposal_ref ?? null,
+              result.data.confirmation_id ?? null,
+            );
+            return;
+          }
+          this.suppressProviderAudioForReadback = true;
+          this.fence.localClear();
+          // R03 F02: this confirmation's readback is about to play -- any
+          // utterance ref recorded before now (e.g. an unrelated earlier "好"
+          // still sitting in the last-8 cache) must never be forwarded as this
+          // confirmation's evidence once it arms. A genuine local-VAD barge-in
+          // during playback re-populates this list via `handleBargeIn`'s own
+          // `recordCallerUtteranceRef` call and always cancels this exact
+          // readback (see below), so clearing here never discards evidence a
+          // later, still-live proposal would need.
+          this.recentCallerUtteranceRefs.length = 0;
+          this.clearConfirmationReadback(READBACK_SUPERSEDED);
+          this.checkOutputEpoch();
+          const history = (this.recentOutput ??= new RecentCarrierAudio());
+          const reference = history.beginReadback();
+          this.echoReference = reference;
+          const readbackSequence = ++this.readbackPlaybackSeq;
+          const readbackGeneration = this.fence.getGeneration();
+          const readbackCancel = new AbortController();
+          this.idleLine = { levels: [], sorted: false };
+          this.activeReadbackCancel = readbackCancel;
+          this.armedConfirmationProposalRef = event.proposal.args.proposal_ref;
+          this.unplayedProposalRef = event.proposal.args.proposal_ref;
+          const readbackSignal = AbortSignal.any([
+            connection,
+            readbackCancel.signal,
+            AbortSignal.timeout(NATIVE_READBACK_DEADLINE_MS),
+          ]);
+          let armedLease: number | undefined;
+          let started = false;
+          const readbackMeta: NativeConfirmationReadbackMeta = {
+            onArmed: (leaseEpoch) => {
+              armedLease = leaseEpoch;
+            },
+            playbackGeneration: readbackGeneration,
+            playbackSequence: readbackSequence,
+            onReadbackFrameTransmitted: (frame) => {
+              this.noteVoice(frame.length);
+              if (
+                this.activeReadbackCancel === readbackCancel &&
+                history === this.recentOutput &&
+                !readbackSignal.aborted &&
+                this.fence.getGeneration() === readbackGeneration &&
+                this.readbackPlaybackSeq === readbackSequence
+              ) {
+                // The real playback loop hands every frame of the readback
+                // to the PBX leg back to back, far faster than the leg
+                // actually plays them out. Stamp each frame with its
+                // estimated playout start -- not this hand-off instant --
+                // on the SAME timeline `history` uses for every other chunk
+                // (VOICE-ECHO-PLAYOUT-CLOCK-20261221), so the near-field (2s)
+                // echo window sees this readback's trailing frames as
+                // recently played, not as sent a whole readback ago.
+                const sentAt = history.estimatePlayoutStart(frame.length);
+                if (!started) {
+                  // The summary asks anew. Nothing heard while it was still
+                  // being synthesized can answer it, least of all line noise.
+                  started = true;
+                  this.answerLead = undefined;
+                  this.unjudgedSpeechAt = undefined;
+                  this.repeatedQuestion = undefined;
+                  this.strayPackets = 0;
+                }
+                this.outputEnd = sentAt + frame.length / 8;
+                reference.recordSent(frame, sentAt);
+                history.recordSent(readbackSequence, frame, sentAt);
+              }
+            },
+          };
+          // The estimated clock position right before this readback's first
+          // frame is handed off. `awaitPlaybackBoundary` (inside
+          // `playConfirmationReadback`) is the one authoritative signal that
+          // playout genuinely finished; if that real boundary lands later
+          // than every `estimatePlayoutStart` hand-off assumed (e.g. the PBX
+          // leg delayed the actual start of audible playout), everything
+          // stamped since this baseline was estimated too early, which would
+          // shrink the near-field window around it. Reconcile forward, never
+          // back (VOICE-ECHO-PLAYOUT-CLOCK-20261221 F1).
+          const readbackPlayoutBaseline = history.estimatePlayoutStart(0);
+          let completed = false;
+          const stopStallCheck = this.guardsSilence
+            ? this.abortStalledReadback(readbackCancel)
+            : undefined;
+          try {
+            completed = await untilAborted(
+              this.options.playConfirmationReadback(
+                result,
+                readbackSignal,
+                readbackMeta,
+              ),
+              readbackSignal,
+            );
+            if (completed) {
+              const delta = history.reconcilePlayoutBoundary(
+                readbackPlayoutBaseline,
+                performance.now(),
+              );
+              if (delta > 0)
+                reference.shiftSentAtFrom(readbackPlayoutBaseline, delta);
+              this.outputEnd = Math.max(this.outputEnd, performance.now());
+            }
+            if (
+              readbackSignal.aborted ||
+              this.echoReference !== reference ||
+              this.fence.getGeneration() !== readbackGeneration ||
+              this.closed
+            ) {
+              completed = false;
+            }
+          } catch {
+            completed = false;
+          } finally {
+            stopStallCheck?.();
+            if (this.activeReadbackCancel === readbackCancel) {
+              this.activeReadbackCancel = undefined;
+              this.armedConfirmationProposalRef = undefined;
+            }
+            if (!connection.aborted)
+              this.suppressProviderAudioForReadback = false;
+          }
+          if (!isConnectionCurrent()) return;
+          if (completed) {
+            this.unplayedProposalRef = undefined;
+            this.readbackFailures = undefined;
+            // R03 F02: drop any ref that might have raced in right at the
+            // tail of playback (e.g. a late, unfiltered provider transcript
+            // event arriving the instant `suppressProviderAudioForReadback`
+            // cleared above) -- only genuinely post-readback caller speech may
+            // ever arm this confirmation's evidence. A playback that was
+            // instead interrupted by a real barge-in never reaches here: that
+            // branch's own fresh utterance ref must survive for the next
+            // proposal to use.
+            this.recentCallerUtteranceRefs.length = 0;
+            const confirmationId = result.data.confirmation_id;
+            const summary =
+              result.data.authoritative_readback ??
+              result.data.readback_summary;
+            if (
+              typeof confirmationId === "string" &&
+              confirmationId.length > 0 &&
+              typeof summary === "string" &&
+              summary.trim() &&
+              armedLease !== undefined
+            ) {
+              const parsedExpiresAt =
+                typeof result.data.expires_at === "string"
+                  ? Date.parse(result.data.expires_at)
+                  : NaN;
+              this.completedReadback = {
+                confirmationId,
+                summary,
+                leaseEpoch: armedLease,
+                proposalRef: event.proposal.args.proposal_ref,
+                sequence: readbackSequence,
+                generation: readbackGeneration,
+                currentGeneration: readbackGeneration,
+                stoppedForCapacity: false,
+                answerAttempted: false,
+                ...(Number.isFinite(parsedExpiresAt)
+                  ? { expiresAt: parsedExpiresAt }
+                  : {}),
+              };
+              if (
+                this.repeatsQuestions &&
+                Number.isFinite(parsedExpiresAt) &&
+                result.data.proposal_ref === event.proposal.args.proposal_ref
+              ) {
+                this.completedReadback.discardNotice = {
+                  expiresAt: parsedExpiresAt,
+                  phase: "idle",
+                  sent: 0,
+                };
+              }
+              // A summary repeated after a failed answer may not wait in
+              // silence either.
+              if (
+                this.confirmationFailures?.proposalRef ===
+                event.proposal.args.proposal_ref
+              )
+                this.watchConfirmation(this.completedReadback);
+            }
+          }
+          if (!this.completedReadback && this.echoReference === reference) {
+            this.clearConfirmationReadback();
+          }
+          const { reason } = readbackCancel.signal;
+          if (
+            completed ||
+            !this.guardsSilence ||
+            reason === READBACK_CALLER_SPOKE ||
+            reason === READBACK_SUPERSEDED ||
+            !this.dialogueActive ||
+            !this.ownsCall()
+          )
+            this.reportReadback(
+              completed,
+              result.data.proposal_ref ?? null,
+              result.data.confirmation_id ?? null,
+            );
+          else {
+            if (this.pendingConfirmation?.callId === callId) {
+              this.pendingConfirmation = undefined;
+            }
+            this.readbackFailed(event.proposal.args.proposal_ref);
+          }
+        }
+      } finally {
+        this.pendingConfirmationChanges.delete(callId);
       }
     };
 
     const settle = (task: Promise<void>) =>
       task.finally(() => {
+        if (handoffHoldTimer && this.silenceHoldTimer === handoffHoldTimer) {
+          this.clearSilenceHoldTimer();
+        }
+        this.pendingConfirmationChanges.delete(callId);
+        this.queuedPresentRefs.delete(callId);
+        if (this.pendingConfirmation?.callId === callId) {
+          this.pendingConfirmation = undefined;
+        }
         if (connection.aborted || !isConnectionCurrent()) return;
         this.toolsEndedAt = Date.now();
         this.activeToolExecutions = Math.max(0, this.activeToolExecutions - 1);
         this.requestPendingResponse();
       });
 
-    if (preemptsIsolatedConfirmation || duplicatePresentInstruction) {
+    if (
+      preemptsIsolatedConfirmation ||
+      duplicatePresentInstruction ||
+      duplicatePrepareProposalRef
+    ) {
       // Pure non-mutating short-circuit: do not block behind an in-flight
       // isolated executeToolCall mutation (F2), so the main Gemini session
       // receives its toolResponse immediately before [CONFIRMATION_RESULT]
@@ -3455,7 +4615,12 @@ export class NativeVoiceCallRoute {
     decision: ConfirmationDecision | undefined,
     result: VoiceToolExecutionResult,
     unclear: boolean,
+    answeredProposalRef?: string,
   ): void {
+    const mismatchedTarget =
+      !!readback &&
+      !!answeredProposalRef &&
+      answeredProposalRef !== readback.proposalRef;
     // A newer answer may already be collected or judged. It decides then.
     // A call for another proposal never claimed this decision.
     const live = decision
@@ -3474,28 +4639,69 @@ export class NativeVoiceCallRoute {
       unclear ||
       (result.outcome === "rejected" &&
         REASKABLE_CONFIRMATION_ERRORS.has(result.error_code ?? ""));
-    if (!retry) this.promptedAt = Date.now();
+    const relay =
+      !retry &&
+      (live || accepted || (settled && readback === this.completedReadback));
+    if (relay) this.promptedAt = Date.now();
     try {
-      if (this.gemini) this.gemini.submitToolResult(callId, result, !retry);
+      if (this.gemini) this.gemini.submitToolResult(callId, result, relay);
       // The call is part of the main conversation there and needs its output.
       else this.duplexSession.submitToolResult?.(callId, result);
     } catch {
       // The provider withdrew its socket during the API call. The caller
       // cannot supply this outcome again, so the main dialogue still needs it.
-      if (!retry && (live || accepted)) this.relayConfirmationResult(result);
+      if (relay) this.relayConfirmationResult(result);
     }
     if (live) this.retireConfirmationInput(settled);
+    if (
+      result.outcome === "rejected" &&
+      result.error_code === "PROPOSAL_EXPIRED"
+    ) {
+      const targetRef = answeredProposalRef ?? readback?.proposalRef;
+      if (targetRef) this.invalidateProposalConfirmation(targetRef);
+      if (!mismatchedTarget) {
+        if (live && readback) {
+          this.startConfirmationWatch({
+            proposalRef: readback.proposalRef,
+            readback: undefined,
+            relayed: true,
+            limitReached: true,
+            responseId: undefined,
+          });
+        }
+        return;
+      }
+    }
+    const proposalInvalidated =
+      settled &&
+      (accepted ||
+        result.data.decision_status === "corrected" ||
+        (result.data.decision_status === "rejected" &&
+          isAbandonedRejection(result.data)));
+    if (proposalInvalidated) {
+      const targetRef = answeredProposalRef ?? readback?.proposalRef;
+      if (targetRef) this.markProposalInvalidated(targetRef);
+    }
     if (!readback || readback !== this.completedReadback) return;
     if (settled) {
       this.confirmationFailures = undefined;
+      if (this.readbackFailures?.proposalRef === readback.proposalRef)
+        this.readbackFailures = undefined;
+      if (this.readbackRetry?.proposalRef === readback.proposalRef)
+        this.cancelReadbackRetry();
+      if (this.confirmationReplay?.proposalRef === readback.proposalRef)
+        this.confirmationReplay = undefined;
       delete readback.discardNotice;
       this.stopConfirmationWatch();
-      if (accepted) this.clearConfirmationReadback();
+      this.clearConfirmationReadback();
     } else if (retry) {
       // The prompt, the transfer or the newer answer decides what is said.
       this.responseTriggerPending = false;
       if (live) this.retryConfirmation(readback);
-    } else if (live) this.watchConfirmation(readback, true);
+    } else if (live) {
+      if (result.outcome === "rejected") readback.replayAllowed = true;
+      this.watchConfirmation(readback, true);
+    }
   }
 
   /** The reply to a confirm that replaces the wait was lost, and the API may
@@ -3610,17 +4816,46 @@ export class NativeVoiceCallRoute {
     }
   }
 
+  /** Hard silence deadline on the `Date.now()` clock: never later than
+   * `lastHeardAt() + MAX_CALL_SILENCE_MS - HANDOFF_NOTICE_RESERVE_MS`
+   * (18 s), reserving room for handoff API, notice synthesis, and PBX
+   * framing inside the 23.5 s call bound; and once the model has already
+   * ignored MAX_SILENT_PROMPTS prompts, never later than the handoff due time
+   * already scheduled by the silence guard. */
+  private silenceDeadlineAt(
+    silentPrompts = this.silentPrompts,
+    promptedAt = this.promptedAt,
+  ): number {
+    const heardAt = this.lastHeardAt();
+    const budgetEnd = heardAt + MAX_CALL_SILENCE_MS - HANDOFF_NOTICE_RESERVE_MS;
+    if (silentPrompts >= MAX_SILENT_PROMPTS) {
+      return Math.min(
+        budgetEnd,
+        Math.max(
+          heardAt + CALL_SILENCE_LIMIT_MS,
+          promptedAt + MODEL_REPLY_WAIT_MS,
+        ),
+      );
+    }
+    return budgetEnd;
+  }
+
+  private silenceBudgetRemainingMs(now = Date.now()): number {
+    return this.silenceDeadlineAt() - now;
+  }
+
   /** Ends a readback once the line has been silent for too long: the synthesis
    * hangs, the leg takes no packets, its marker or the API answer is lost. */
   private abortStalledReadback(readback: AbortController): () => void {
     const startedAt = Date.now();
     let timer: ReturnType<typeof setTimeout>;
     const check = () => {
-      const left =
-        Math.max(
-          this.lastHeardAt() + CALL_SILENCE_LIMIT_MS,
-          startedAt + MIN_READBACK_START_MS,
-        ) - Date.now();
+      const heardLimit = this.lastHeardAt() + CALL_SILENCE_LIMIT_MS;
+      const deadline = Math.min(
+        Math.max(heardLimit, startedAt + MIN_READBACK_START_MS),
+        this.silenceDeadlineAt(),
+      );
+      const left = deadline - Date.now();
       if (left <= 0) readback.abort(READBACK_STALLED);
       else timer = setTimeout(check, left);
     };
@@ -3634,14 +4869,86 @@ export class NativeVoiceCallRoute {
   private readbackFailed(proposalRef: string): void {
     if (this.readbackFailures?.proposalRef !== proposalRef)
       this.readbackFailures = { proposalRef, count: 0 };
+    const askedAt = Date.now();
+    const heardAt = this.lastHeardAt();
+    const remaining = this.silenceBudgetRemainingMs(askedAt);
     if (++this.readbackFailures!.count > 1) {
+      const workerHeld = this.readbackFailures!.workerHeld === true;
       this.readbackFailures = undefined;
-      this.handOver("readback");
+      const modelIgnoredPrompt =
+        this.silentPrompts > 0 &&
+        heardAt <= this.promptedAt &&
+        askedAt >= this.promptedAt + MODEL_REPLY_WAIT_MS;
+      const modelSilent =
+        this.silentPrompts >= MAX_SILENT_PROMPTS ||
+        modelIgnoredPrompt ||
+        workerHeld ||
+        remaining < MODEL_REPLY_WAIT_MS;
+      this.handOver(modelSilent ? "silence" : "readback");
       return;
     }
-    const askedAt = Date.now();
-    if (askedAt - this.lastHeardAt() < READBACK_HOLD_AFTER_MS)
+    if (
+      askedAt - heardAt < READBACK_HOLD_AFTER_MS &&
+      remaining >= MIN_READBACK_ATTEMPT_BUDGET_MS
+    )
       return this.presentAgain(proposalRef);
+    const remainingAfterPrompt =
+      this.silenceDeadlineAt(this.silentPrompts + 1, askedAt) - askedAt;
+    if (
+      remaining < MIN_READBACK_ATTEMPT_BUDGET_MS ||
+      remainingAfterPrompt < MIN_READBACK_ATTEMPT_BUDGET_MS
+    ) {
+      if (
+        this.silentPrompts < MAX_SILENT_PROMPTS &&
+        this.options.playConfirmationReadback
+      ) {
+        this.readbackFailures!.workerHeld = true;
+        const retry: NonNullable<typeof this.readbackRetry> = {
+          proposalRef,
+          timer: undefined,
+        };
+        this.readbackRetry = retry;
+        const holdPromise = this.startSilenceHoldNotice();
+        if (holdPromise) {
+          void holdPromise.then((heard) => {
+            if (this.readbackRetry !== retry) return;
+            if (
+              !this.closed &&
+              this.isConnected() &&
+              this.ownsCall() &&
+              this.dialogueActive &&
+              heard
+            ) {
+              this.presentAgain(proposalRef);
+              return;
+            }
+            this.cancelReadbackRetry();
+            if (
+              !this.closed &&
+              this.isConnected() &&
+              this.ownsCall() &&
+              this.dialogueActive
+            ) {
+              this.readbackFailures = undefined;
+              this.handOver("silence");
+            }
+          });
+          return;
+        }
+        this.cancelReadbackRetry();
+      }
+      this.readbackFailures = undefined;
+      this.handOver("silence");
+      return;
+    }
+    const maxSilentWait =
+      this.silentPrompts >= MAX_SILENT_PROMPTS
+        ? 0
+        : Math.min(
+            MODEL_REPLY_WAIT_MS,
+            Math.max(0, remainingAfterPrompt - MIN_READBACK_ATTEMPT_BUDGET_MS),
+          );
+    if (maxSilentWait <= 0) return this.presentAgain(proposalRef);
     // Let the model ask the caller to wait, and let it finish.
     this.promptModel("confirmation_readback_retrying");
     const retry: NonNullable<typeof this.readbackRetry> = {
@@ -3652,14 +4959,23 @@ export class NativeVoiceCallRoute {
     const check = () => {
       const now = Date.now();
       const spoken = this.voiceEnd > askedAt;
+      const silentDeadline = Math.min(
+        askedAt + maxSilentWait,
+        this.silenceDeadlineAt() - MIN_READBACK_ATTEMPT_BUDGET_MS,
+      );
       if (
         spoken
           ? (now >= this.voiceEnd && !this.activeResponseId) ||
             now >= askedAt + 2 * MODEL_REPLY_WAIT_MS
-          : now >= askedAt + MODEL_REPLY_WAIT_MS
+          : now >= silentDeadline
       )
         this.presentAgain(proposalRef);
-      else retry.timer = setTimeout(check, SILENCE_POLL_MS);
+      else {
+        const delay = spoken
+          ? SILENCE_POLL_MS
+          : Math.min(SILENCE_POLL_MS, Math.max(0, silentDeadline - now));
+        retry.timer = setTimeout(check, delay);
+      }
     };
     check();
   }
@@ -3693,9 +5009,10 @@ export class NativeVoiceCallRoute {
   ): void {
     if (proposal.name !== "present_confirmation") return;
     // Only the model can prepare the task again.
-    if (result.error_code === "PROPOSAL_EXPIRED")
+    if (result.error_code === "PROPOSAL_EXPIRED") {
+      this.invalidateProposalConfirmation(proposal.args.proposal_ref);
       this.relayConfirmationResult(result);
-    else this.readbackFailed(proposal.args.proposal_ref);
+    } else this.readbackFailed(proposal.args.proposal_ref);
   }
 
   private noteVoice(bytes: number): void {
@@ -3707,6 +5024,7 @@ export class NativeVoiceCallRoute {
     this.noteVoice(bytes);
     this.silentPrompts = 0;
     this.unannounced = undefined;
+    if (this.readbackFailures) this.readbackFailures.workerHeld = false;
   }
 
   /** The end of our voice, which may lie ahead, or of the caller's. */
@@ -3753,13 +5071,35 @@ export class NativeVoiceCallRoute {
       (this.confirmationWatch && !this.silentPrompts) ||
       (this.callerSegment && !this.callerSegment.signal.aborted) ||
       (this.confirmationDecision && !this.confirmationDecision.signal.aborted)
-    )
+    ) {
+      if (
+        this.activeToolExecutions > 0 &&
+        !this.suppressProviderAudioForReadback &&
+        !this.readbackRetry &&
+        !this.notice &&
+        !this.activeHoldNotice &&
+        !this.callerSegment &&
+        !this.confirmationDecision &&
+        this.isConnected() &&
+        now >=
+          heardAt +
+            MAX_CALL_SILENCE_MS -
+            HOLD_NOTICE_MARGIN_MS +
+            HOLD_SETTLE_GRACE_MS
+      ) {
+        this.startSilenceHoldNotice();
+      }
       return SILENCE_POLL_MS;
+    }
     const latest = heardAt + MAX_SILENCE_DEFERRAL_MS;
     if (this.queuedVoice && now < latest) return SILENCE_POLL_MS;
-    const promptAt = Math.max(
-      this.promptedAt + MODEL_REPLY_WAIT_MS,
-      Math.min(this.toolsEndedAt + MODEL_REPLY_WAIT_MS, latest),
+    const budgetEnd = this.silenceDeadlineAt();
+    const promptAt = Math.min(
+      budgetEnd,
+      Math.max(
+        this.promptedAt + MODEL_REPLY_WAIT_MS,
+        Math.min(this.toolsEndedAt + MODEL_REPLY_WAIT_MS, latest),
+      ),
     );
     return Math.max(0, promptAt - now);
   }
@@ -3779,14 +5119,20 @@ export class NativeVoiceCallRoute {
       void this.speakNotice(NOTICES.hold);
       return;
     }
-    if (this.silentPrompts >= MAX_SILENT_PROMPTS) {
+    this.expireStaleReadback();
+    const readback = this.completedReadback;
+    const discardExpired =
+      !!readback?.discardNotice &&
+      !(Date.now() < readback.discardNotice.expiresAt);
+    if (
+      this.silentPrompts >= MAX_SILENT_PROMPTS ||
+      (Date.now() >= this.silenceDeadlineAt() && !discardExpired)
+    ) {
       this.clearConfirmationReadback();
       this.stopConfirmationWatch();
       this.handOver("silence");
       return;
     }
-    this.expireStaleReadback();
-    const readback = this.completedReadback;
     if (readback?.discardNotice) {
       // Only the question itself may be asked while its answer can confirm.
       this.retryConfirmation(readback);
@@ -4055,8 +5401,14 @@ export class NativeVoiceCallRoute {
   private shutDown(): void {
     if (this.closed) return;
     this.closed = true;
+    this.pendingConfirmation?.cancel.abort();
+    this.pendingConfirmation = undefined;
+    this.preparedProposals.clear();
+    this.invalidatedProposals.clear();
+    this.pendingConfirmationChanges.clear();
     clearTimeout(this.silenceTimer);
     this.silenceTimer = undefined;
+    this.clearSilenceHoldTimer();
     clearTimeout(this.replacementTimer);
     this.cancelReadbackRetry();
     this.options.providerRecovery?.signal.removeEventListener(
