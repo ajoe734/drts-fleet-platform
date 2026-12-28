@@ -2249,6 +2249,46 @@ export class StasisCallController extends EventEmitter {
     await this.trackDrainOperation(() => this.teardownCall(call));
   }
 
+  handleExternalMediaSocketClosed(
+    sessionId: string,
+    connectionId: string,
+    reason: string,
+  ): (() => Promise<void>) | undefined {
+    if (this.stopped) return undefined;
+    const inboundChannelId = this.connectionIdToCall.get(connectionId);
+    if (!inboundChannelId) return undefined;
+    const call = this.calls.get(inboundChannelId);
+    if (
+      !call ||
+      call.sessionId !== sessionId ||
+      call.sessionSuperseded ||
+      call.bridgeLegDestroyed ||
+      this.sessionIdToCall.get(sessionId) !== inboundChannelId ||
+      call.externalMediaConnectionId !== connectionId
+    ) {
+      return undefined;
+    }
+    if (!this.isExternalMediaAwaitingEstablishment(call)) {
+      return undefined;
+    }
+    const emChannelId = call.externalMediaChannelId;
+    if (!emChannelId) return undefined;
+    const shouldFailNow = this.handleKnownExternalMediaSetupTerminal(
+      call,
+      inboundChannelId,
+      emChannelId,
+    );
+    call.mediaStartConsumed = false;
+    if (!shouldFailNow) return undefined;
+    return () =>
+      this.failMediaSetup(
+        call,
+        emChannelId,
+        "media_setup_failed",
+        `ExternalMedia socket closed before media establishment (${reason})`,
+      );
+  }
+
   private async handleStasisEnd(event: AriStasisEndEvent): Promise<void> {
     const channelId = event.channel.id;
     const call = this.calls.get(channelId);
