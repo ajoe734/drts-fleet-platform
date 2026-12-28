@@ -2304,9 +2304,15 @@ describe.skipIf(!connectionString)(
               return Response.json({ id, bridge_type: "mixing", channels });
             }
             if (init?.method === "GET") {
-              const live = [agent, relay, { ...carrier, state: "Up" }].find(
-                (channel) => path === `/channels/${channel?.id}`,
-              );
+              const live = [
+                agent,
+                relay,
+                { ...carrier, state: "Up" },
+                {
+                  id: "carrier-media-channel",
+                  name: `WebSocket/${carrierMediaId}/1`,
+                },
+              ].find((channel) => path === `/channels/${channel?.id}`);
               return live && !deleted.includes(path)
                 ? Response.json(live)
                 : new Response(null, { status: 404 });
