@@ -11,7 +11,12 @@ import {
   digestBytes,
   manifestSha256,
 } from "../evidence/format.mjs";
-import { archiveDiagnostic, checkRefusalRun } from "./booking-integration.mjs";
+import { withBookingPair } from "./dispatch-isolation.mjs";
+import {
+  archiveDiagnostic,
+  checkSameBooking,
+  checkRefusalRun,
+} from "./booking-integration.mjs";
 import { confirmedBooking } from "./booking-consent.mjs";
 import { verifyRejection } from "./rejection-call.mjs";
 import { SMOKE_STEP_IDS } from "./smoke-plan.mjs";
@@ -19,6 +24,7 @@ import { wiring } from "../run.mjs";
 import {
   createIsolatedStageFactories,
   isolatedSystem,
+  recordingPolicy,
   STAGE_LABEL,
 } from "./isolated-wiring.mjs";
 import { runLifecycle } from "./lifecycle.mjs";
@@ -271,7 +277,7 @@ async function runStages(approvedScope) {
 }
 
 /** The real entry point with a request that is valid in every other way. */
-async function runEntryPoint(approvedScope, variant = "") {
+async function runEntryPoint(approvedScope, variant = "", pairInput = "") {
   const path = variant ? `${variant}-scope.json` : "scope.json";
   save(path, approvedScope);
   const outcome = await run(
@@ -285,6 +291,7 @@ async function runEntryPoint(approvedScope, variant = "") {
     {
       env: {
         ...env,
+        VOICE_COMPOSE_DISPATCH_PAIR: pairInput,
         VOICE_COMPOSE_FAULT: variant === "cut" ? "cut_return" : "",
         VOICE_COMPOSE_REJECTION_DIAGNOSTIC: variant === "refusal" ? "1" : "",
       },
@@ -380,6 +387,13 @@ const checks = {
 };
 let frozen;
 let refusalScope;
+const bookingLog = (name, run) => {
+  const path =
+    run && `${env.VOICE_COMPOSE_LOGS}/call-${run.runId}/${name}.json`;
+  return path && existsSync(path) ? JSON.parse(read(path)) : null;
+};
+let isolation = null;
+let isolationFailure = null;
 let entryPoint = null;
 let negative = null;
 let rejection = null;
@@ -400,28 +414,74 @@ if (Object.values(checks).every(Boolean)) {
     candidateSha,
   });
   save("control.json", control);
-  entryPoint = await runEntryPoint(frozen);
-  save("positive.json", entryPoint);
-  if (
-    entryPoint.results.passed.some((s) => s.id === "sip_basic") &&
-    entryPoint.cleanup.every((s) => s.status === "released")
-  ) {
-    negative = await runEntryPoint(
-      { ...frozen, runNamespaceHash: randomBytes(32).toString("hex") },
-      "cut",
+  try {
+    isolation = await withBookingPair(
+      {
+        candidateSha,
+        product: isolatedSystem.loadProduct(),
+        environment: env,
+        root: env.VOICE_COMPOSE_WORK,
+        policy: () => recordingPolicy({}),
+      },
+      async (input) => {
+        entryPoint = await runEntryPoint(
+          frozen,
+          "",
+          input("consent", frozen.runNamespaceHash),
+        );
+        save("positive.json", entryPoint);
+        if (
+          entryPoint.results.passed.some((s) => s.id === "sip_basic") &&
+          entryPoint.cleanup.every((s) => s.status === "released")
+        ) {
+          negative = await runEntryPoint(
+            { ...frozen, runNamespaceHash: randomBytes(32).toString("hex") },
+            "cut",
+          );
+          if (
+            negative.cleanup.length === 4 &&
+            negative.cleanup.every((s) => s.status === "released")
+          ) {
+            refusalScope = {
+              ...frozen,
+              runNamespaceHash: randomBytes(32).toString("hex"),
+            };
+            rejection = await runEntryPoint(
+              refusalScope,
+              "refusal",
+              input("refusal", refusalScope.runNamespaceHash),
+            );
+          }
+        }
+        const trace = (entry, scope, consent) => {
+          if (!entry) return;
+          const bytes = read(
+            `${env.VOICE_COMPOSE_LOGS}/call-${entry.runId}/booking.json`,
+          );
+          const dispatch = bookingLog("dispatch", entry);
+          const booking = consent
+            ? JSON.parse(bytes)
+            : checkRefusalRun(scope, entry, bytes, dispatch);
+          if (consent) {
+            if (!confirmedBooking(booking, dispatch)) return;
+            checkSameBooking(scope, entry, booking, dispatch);
+          }
+          return { entry, bytes, booking, dispatch };
+        };
+        return {
+          consent: trace(entryPoint, frozen, true),
+          refusal: trace(rejection, refusalScope, false),
+        };
+      },
     );
-    if (
-      negative.cleanup.length === 4 &&
-      negative.cleanup.every((s) => s.status === "released")
-    ) {
-      refusalScope = {
-        ...frozen,
-        runNamespaceHash: randomBytes(32).toString("hex"),
-      };
-      rejection = await runEntryPoint(refusalScope, "refusal");
-    }
+  } catch (error) {
+    isolationFailure = /^[a-z_]{1,64}$/u.test(error?.code ?? "")
+      ? error.code
+      : "unverified";
   }
 }
+checks.dispatchIsolation =
+  isolation?.candidateSha === candidateSha && Boolean(isolation);
 const after = await inventory();
 const media =
   entryPoint && `${env.VOICE_COMPOSE_LOGS}/call-${entryPoint.runId}/media.json`;
@@ -430,13 +490,8 @@ checks.pinned =
   entryPoint.stages.every((s) => s.status === "acquired") &&
   entryPoint.cleanup.length === 4 &&
   entryPoint.cleanup.every((s) => s.status === "released");
-const bookingLog = (name, run = entryPoint) => {
-  const path =
-    run && `${env.VOICE_COMPOSE_LOGS}/call-${run.runId}/${name}.json`;
-  return path && existsSync(path) ? JSON.parse(read(path)) : null;
-};
-const booking = bookingLog("booking");
-const dispatch = bookingLog("dispatch");
+const booking = bookingLog("booking", entryPoint);
+const dispatch = bookingLog("dispatch", entryPoint);
 const passed = SMOKE_STEP_IDS.slice(0, 3);
 const blocked = SMOKE_STEP_IDS.slice(3).map((id) => ({
   id,
@@ -545,6 +600,8 @@ save("receipt.json", {
   inventory: { before, afterLifecycle, after },
   entryPoint,
   negative,
+  isolation,
+  isolationFailure,
   rejection,
   refusalFailure,
 });
@@ -554,6 +611,7 @@ console.log(
     {
       failed,
       archiveFailure,
+      isolationFailure,
       missing,
       acquire: lifecycle.firstFailure,
       formal: entryPoint?.firstFailure,

@@ -543,6 +543,43 @@ release fails the check. See `receipt.json` for `checks.rejection`, the
 CLI report under `rejection` and any `refusalFailure`. Keep the PCAP and
 WAV files private.
 
+#### DEV-38 dispatch isolation for UV-EXEC-028 and VOICE-E2E-COMPOSE-001
+
+The same isolated command also checks [§10.6](../../../../docs/04-uat/unattended-voice-live-telephony-evidence.md#106-缺件).
+After measurement, [the pair owner](./dispatch-isolation.mjs) seeds two
+fresh databases and uses the [existing verifier](../api-db/dispatch-isolation.md)
+to freeze each scope, driver, vehicle and SIP Call-ID before dialing. The
+private files stay outside the evidence directory. Each child receives only
+its own binding. The synthetic extension is stable for the revision so the
+cold dialplan and seed measurements still match.
+
+Step 1 keeps its own database. Once its carrier has left and the PBX is
+empty, the Worker observer switches to a second instance of the same API
+image on loopback. Before INVITE, the stationary driver reports its position
+once through the registry repository. The normal radius and freshness
+checks apply. No session is removed to make a database appear empty.
+
+After both CLI runs have stopped their APIs, the owner verifies the matching
+carrier, session, closed CRM record, end time, close flag and durable order
+link. The verifier scans all four business tables and all three registries.
+Only after those reads does the owner release the files and databases.
+Check `receipt.json` for `checks.dispatchIsolation`, the two `isolation`
+entries, the unchanged inventory and the original ten steps. Each entry
+includes pre-call and post-call digests, DB times and seven effect counts.
+
+| Post-call control | Consent outside scope / driver / vehicle | Refusal outside scope / driver / vehicle | Other scopes / drivers / vehicles on either call |
+| ----------------- | ---------------------------------------- | ---------------------------------------- | ------------------------------------------------ |
+| own               | 0 / 0 / 0                                | 0 / 0 / 0                                | 0 / 0 / 0                                        |
+| swapScope         | 4 / 0 / 0                                | 0 / 0 / 0                                | 1 / 0 / 0                                        |
+| swapDriver        | 0 / 2 / 0                                | 0 / 0 / 0                                | 0 / 1 / 0                                        |
+| swapVehicle       | 0 / 0 / 2                                | 0 / 0 / 0                                | 0 / 0 / 1                                        |
+| swapAll           | 4 / 2 / 2                                | 0 / 0 / 0                                | 1 / 1 / 1                                        |
+
+Every control must retain one order, job, assignment and driver task on
+consent and zero on refusal. The private diagnostic contributes internal
+evidence only. The deterministic marker proves transport, and the refusal
+cannot earn dispatch credit. Hosted and PSTN obligations remain open.
+
 #### Positive booking
 
 The VA-B01 call uses the staged Asterisk and the Worker image's `main()`.
