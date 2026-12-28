@@ -1600,10 +1600,15 @@ CANDIDATE_SYNC_DEFERRED_STALL_THRESHOLD = 4
 # job always changes some check or run before this much time has passed.
 CANDIDATE_CI_UNCHANGED_STALL_SECONDS = 60 * 60
 CANDIDATE_CI_WAITING_LIMIT = 10
-GATE_FAILURE_RECOVERY_SPECS: tuple[tuple[str, str, str, frozenset[str]], ...] = (
-    ("CI", ".github/workflows/ci.yml", "Change scope", frozenset({"Change scope", "Commit trailers", "Runtime mirror guard", "Smoke acceptance"})),
-    ("CI (integration trunk)", ".github/workflows/ci-integ.yml", "candidate", frozenset({"candidate", "ci-integ"})),
+# The approval gate identifies the PR. Only its workflow's required jobs
+# can satisfy the dev checks. Gate failure recovery uses the same boundary.
+DEV_CI_WORKFLOWS = (
+    ("CI", ".github/workflows/ci.yml", "Change scope", ("Commit trailers", "Runtime mirror guard", "Smoke acceptance")),
+    ("CI (integration trunk)", UI_E2E_WORKFLOW, "candidate", ("ci-integ",)),
 )
+MANDATORY_DEV_CHECK_WORKFLOWS = {
+    name: (wf, path) for wf, path, _, required in DEV_CI_WORKFLOWS for name in required
+}
 MAX_GATE_RERUN_PROPAGATION_POLLS = 6
 
 
@@ -1715,12 +1720,13 @@ def _recover_failed_approval_gate_runs(
         if not (is_completed_failure or is_settling):
             return False, False
         matched_spec = next(
-            (spec for spec in GATE_FAILURE_RECOVERY_SPECS if _matches_workflow_spec(run, spec[0], spec[1])),
+            (spec for spec in DEV_CI_WORKFLOWS if _matches_workflow_spec(run, spec[0], spec[1])),
             None,
         )
         if matched_spec is None:
             return False, False
-        _, _, gate_job_name, allowed_failed_names = matched_spec
+        _, _, gate_job_name, required_names = matched_spec
+        allowed_failed_names = {gate_job_name, *required_names}
         run_checks = checks_by_run.get(rid) or []
         gate_failed = any(
             c.get("name") == gate_job_name
@@ -2202,7 +2208,15 @@ def _running_stall_reason(
             f"{name} ({path})" for name, (_, path) in MANDATORY_DEV_CHECK_WORKFLOWS.items()
             if any(row.get("name") == name for row in waiting_on or [])
         ]
-        detail = ", ".join(missing)
+        gates = [
+            f"run {rid} requires {gate} PR evidence"
+            for _, _, gate, required in DEV_CI_WORKFLOWS
+            for rid in sorted({
+                row["unverified_pr_run"] for row in waiting_on or []
+                if row.get("name") in required and type(row.get("unverified_pr_run")) is int
+            })
+        ]
+        detail = ", ".join(missing + gates)
         return (
             f"merged_without_mandatory_dev_ci:{detail}",
             "PR is merged without verified mandatory dev CI checks"
@@ -3042,13 +3056,7 @@ INTEG_FULL_CI_INDICATOR_NAMES = frozenset(
         "cross-surface-e2e",
     }
 ) | UI_E2E_JOB_NAMES
-MANDATORY_SUCCESS_CHECK_NAMES = frozenset({FULL_CI_CHECK_NAME}) | REQUIRED_CI_CHECK_NAMES
-MANDATORY_DEV_CHECK_WORKFLOWS: dict[str, tuple[str, str]] = {
-    "Commit trailers": ("CI", ".github/workflows/ci.yml"),
-    "Runtime mirror guard": ("CI", ".github/workflows/ci.yml"),
-    "Smoke acceptance": ("CI", ".github/workflows/ci.yml"),
-    "ci-integ": ("CI (integration trunk)", ".github/workflows/ci-integ.yml"),
-}
+MANDATORY_SUCCESS_CHECK_NAMES = frozenset(MANDATORY_DEV_CHECK_WORKFLOWS)
 
 
 def _check_conclusion_passed(check: dict[str, Any]) -> bool:
@@ -3158,8 +3166,10 @@ def _gate_confirms_pr(log: str, expected: dict[str, str]) -> bool:
     """Read only the runner's first step header and the gate's own decision, before checkout."""
     # Both dev workflows run their approval gate first. Never search later
     # output (which can include arbitrary text from the candidate's tests).
-    rows = (line.partition(" ")[2] for line in log.splitlines()
-            if re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z ", line))
+    rows = (
+        line.partition(" ")[2] for line in log.splitlines()
+        if re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z ", line)
+    )
     if not any(row.startswith("##[group]Run ") for row in rows):
         return False
     for row in rows:
@@ -3195,7 +3205,9 @@ def _merged_run_pr_checks(
     merged = _parse_iso(observation.get("mergedAt"))
     run_url = f"https://github.com/{repo}/actions/runs/{rid}"
     if (
-        type(attempt) is not int or attempt < 1 or run.get("html_url") != run_url
+        type(rid) is not int or rid < 1 or type(attempt) is not int or attempt < 1
+        or run.get("html_url") != run_url
+        or type(run.get("workflow_id")) is not int or run["workflow_id"] < 1
         or not created or not finished or not merged or not created <= finished <= merged
         or gate not in checks
     ):
@@ -3222,6 +3234,7 @@ def _merged_run_pr_checks(
                 or type(job.get("run_attempt")) is not int or job["run_attempt"] != attempt
                 or job.get("head_sha") != run["head_sha"] or job.get("head_branch") != run["head_branch"]
                 or job.get("workflow_name") != run["name"] or check.get("workflowName") != run["name"]
+                or check.get("__typename") != "CheckRun"
                 or job.get("html_url") != url or check.get("detailsUrl") != url
                 or job.get("status") != "completed" or job.get("conclusion") != "success"
             ):
@@ -3232,7 +3245,7 @@ def _merged_run_pr_checks(
         # gh captures stdout privately. Never print, persist or forward log contents.
         log = run_gh(["api", f"repos/{repo}/actions/jobs/{verified[gate]}/logs", "--allow-escape-sequences"])
     except GitHubBusOffline:
-        raise
+        raise GitHubBusOffline("GitHub Actions attempt evidence unavailable") from None
     except GitHubBusError:
         return set()
     expected = {
@@ -3250,6 +3263,7 @@ def _missing_mandatory_dev_checks(
     runs_by_id: dict[int, dict[str, Any]],
     *,
     merged_pr_repo: str = "",
+    unverified_pr_runs: dict[str, int] | None = None,
 ) -> list[str]:
     """Require one complete, PR-bound source per workflow after draft and run selection."""
     pr_number = observation.get("number")
@@ -3259,8 +3273,7 @@ def _missing_mandatory_dev_checks(
         return list(MANDATORY_DEV_CHECK_WORKFLOWS)
     merged = observation.get("state") == "MERGED"
     satisfied: set[str] = set()
-    for wf, path, gate, _ in GATE_FAILURE_RECOVERY_SPECS:
-        required = {name for name, spec in MANDATORY_DEV_CHECK_WORKFLOWS.items() if spec == (wf, path)}
+    for wf, path, gate, required in DEV_CI_WORKFLOWS:
         # A surviving linked run and one with an empty PR list have different
         # supersession contexts. Never splice their jobs or pick a stale pass.
         sources = [
@@ -3278,20 +3291,24 @@ def _missing_mandatory_dev_checks(
         run = sources[0]
         if str(run.get("status")).upper() != "COMPLETED" or str(run.get("conclusion")).upper() != "SUCCESS":
             continue
+        names = {gate, *required}
         checks = {
             check["name"]: check for check in resolved_checks
-            if check.get("name") in required | {gate} and action_run_id(check) == run["id"]
+            if check.get("name") in names and action_run_id(check) == run["id"]
             and str(check.get("status")).upper() == "COMPLETED" and str(check.get("conclusion")).upper() == "SUCCESS"
             and str(check.get("workflowName") or "").strip() in ("", wf)
         }
         if run["pull_requests"]:
-            satisfied.update(required.intersection(checks))
+            satisfied.update(name for name in required if name in checks)
         elif (
             merged_pr_repo and observation.get("url") == f"https://github.com/{merged_pr_repo}/pull/{pr_number}"
             and observation.get("baseRefName") == "dev" and observation.get("isDraft") is False
             and run.get("path") == path and run.get("name") == wf
         ):
-            satisfied.update(_merged_run_pr_checks(merged_pr_repo, observation, run, gate, checks) & required)
+            verified = _merged_run_pr_checks(merged_pr_repo, observation, run, gate, checks)
+            if gate not in verified and unverified_pr_runs is not None:
+                unverified_pr_runs.update({name: run["id"] for name in required if name in checks})
+            satisfied.update(verified)
     return [name for name in MANDATORY_DEV_CHECK_WORKFLOWS if name not in satisfied]
 
 
@@ -3413,6 +3430,10 @@ def candidate_ci_status(
     `failed_attempts`, when given, collects "run id:attempt" for every failure
     behind a "failure" result. A rerun keeps the run id, so the id alone cannot
     tell a new failure from the previous one.
+
+    Only reconciliation of an approved, bound candidate supplies `merged_pr_repo`.
+    It enables read-only attempt verification when Actions drops the PR link
+    after merge. An ordinary rollup with no such evidence stays unverified.
 
     `preferred_url`: the caller's own already-recorded `ci_run_url` for this
     exact candidate head, if any. When the candidate still resolves to
@@ -3624,18 +3645,19 @@ def candidate_ci_status(
     if waiting_on is not None:
         # Finished runs without a single check row are still missing evidence.
         waiting_on.extend(waiting or ([] if checks else workflow_runs))
-    if enforce_dev_checks and checks and not waiting and not draft_only:
+    if enforce_dev_checks and checks and not waiting and (not draft_only or state == "MERGED"):
         non_draft_runs_by_id = {rid: run for rid, run in runs_by_id.items() if rid not in draft_run_ids}
-        missing_mandatory = [
-            {"name": name, "status": "MISSING", "conclusion": None}
-            for name in _missing_mandatory_dev_checks(
-                observation, non_draft_resolved_checks, non_draft_runs_by_id, merged_pr_repo=merged_pr_repo,
-            )
-        ]
-        if missing_mandatory:
-            waiting.extend(missing_mandatory)
+        unverified_pr_runs: dict[str, int] = {}
+        for name in _missing_mandatory_dev_checks(
+            observation, non_draft_resolved_checks, non_draft_runs_by_id,
+            merged_pr_repo=merged_pr_repo, unverified_pr_runs=unverified_pr_runs,
+        ):
+            missing = {"name": name, "status": "MISSING", "conclusion": None}
+            if name in unverified_pr_runs:
+                missing["unverified_pr_run"] = unverified_pr_runs[name]
+            waiting.append(missing)
             if waiting_on is not None:
-                waiting_on.extend(missing_mandatory)
+                waiting_on.append(missing)
     if failed_attempts is not None:
         failed_attempts.update(
             f"{run_id}:{(runs_by_id.get(run_id) or {}).get('run_attempt')}" for run_id in failures)

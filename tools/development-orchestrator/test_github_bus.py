@@ -11550,6 +11550,128 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                 self.assertEqual(len(h.merge_calls), 1)
                 self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls)
 
+    def test_merged_pr_requires_each_current_job_and_its_own_approval_gate(self) -> None:
+        obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        obs.update(state="MERGED", mergedAt="2026-12-26T17:45:00Z", mergeCommit={"oid": self.SHA2})
+        replies = self._merged_gate_evidence(obs, runs)
+        obs["workflowRuns"] = runs
+        prefix = f"repos/{self.REPO}/actions"
+        ci_jobs = f"{prefix}/runs/9201/attempts/1/jobs?per_page=100"
+        ci_gate = f"{prefix}/jobs/3001/logs"
+
+        def classify(view, responses, excluded=None):
+            self.harness.api_scripts.clear()
+            for path, payload in responses.items():
+                self.harness.queue_api(path, payload)
+            return github_bus.candidate_ci_status(
+                view, require_dev_checks=True, merged_pr_repo=self.REPO, excluded_run_ids=excluded,
+            )[0]
+
+        self.assertEqual(classify(obs, replies), "success")
+        self.assertEqual(classify(obs, replies, {9201}), "running")
+        self.assertEqual(classify({**obs, "state": "OPEN"}, {}), "running")
+        self.assertEqual(classify({**obs, "baseRefName": "main"}, {}), "running")
+        self.assertEqual(classify({**obs, "isDraft": True}, {}), "running")
+        self.assertEqual(classify({**obs, "mergedAt": None}, {}), "running")
+        # A successful retry must stand on its own. A successful job from
+        # attempt 1 cannot fill a hole in the attempt 2 jobs list.
+        retry, second = copy.deepcopy((obs, replies))
+        retry["workflowRuns"][0]["run_attempt"] = 2
+        retry_path = ci_jobs.replace("/attempts/1/", "/attempts/2/")
+        second[retry_path] = second.pop(ci_jobs)
+        self.assertEqual(classify(retry, second), "running")
+        for job in second[retry_path][0]["jobs"]:
+            job["run_attempt"] = 2
+        self.assertEqual(classify(retry, second), "running")
+        second[ci_gate].stdout = second[ci_gate].stdout.replace("RUN_ATTEMPT: 1", "RUN_ATTEMPT: 2")
+        self.assertEqual(classify(retry, second), "success")
+        for name in ("Commit trailers", "Runtime mirror guard", "Smoke acceptance", "ci-integ"):
+            for source in ("rollup", "attempt"):
+                with self.subTest(missing=name, source=source):
+                    view, evidence = copy.deepcopy((obs, replies))
+                    if source == "rollup":
+                        view["statusCheckRollup"] = [c for c in view["statusCheckRollup"] if c["name"] != name]
+                    else:
+                        for response in evidence.values():
+                            if isinstance(response, list):
+                                page = response[0]
+                                page["jobs"] = [j for j in page["jobs"] if j["name"] != name]
+                                page["total_count"] = len(page["jobs"])
+                    self.assertEqual(classify(view, evidence), "running")
+
+        for field, bad in (
+            ("run_id", 9101), ("run_attempt", 2), ("run_attempt", True), ("head_sha", self.SHA2),
+            ("head_branch", "dev"), ("workflow_name", "unrelated"), ("conclusion", "skipped"),
+            ("status", "in_progress"), ("html_url", "https://github.com/foreign/repo/actions/runs/9201/job/2001"),
+        ):
+            with self.subTest(job_field=field, value=bad):
+                evidence = copy.deepcopy(replies)
+                evidence[ci_jobs][0]["jobs"][0][field] = bad
+                self.assertEqual(classify(obs, evidence), "running")
+        for field, bad in (
+            ("pull_requests", [{"number": self.PR + 1}]), ("event", "push"), ("event", "workflow_dispatch"),
+            ("path", ".github/workflows/other.yml"), ("path", None), ("run_attempt", None),
+            ("head_branch", "dev"), ("head_sha", self.SHA2), ("updated_at", "2026-12-26T17:49:00Z"),
+        ):
+            with self.subTest(run_field=field, value=bad):
+                view = copy.deepcopy(obs)
+                view["workflowRuns"][0][field] = bad
+                self.assertEqual(classify(view, replies), "running")
+        for old, new in (
+            ("PR_NUMBER: 7001", "PR_NUMBER: 7002"), ("head " + self.SHA1, "head " + self.SHA2),
+            ("PR_HEAD_REF: " + self.BRANCH, "PR_HEAD_REF: dev"), ("PR_HEAD_REPO: example/repo", "PR_HEAD_REPO: fork/repo"),
+            ("BASE_REF: dev", "BASE_REF: main"), ("RUN_ATTEMPT: 1", "RUN_ATTEMPT: 2"),
+            ("RUN_ID: 9201", "RUN_ID: 9101"), ("PR_DRAFT: false", "PR_DRAFT: true"),
+            ("ready_for_review", "synchronize"), ("ci.yml", "ci-integ.yml"),
+            ("Same-SHA approval verified", "Unapproved"),
+        ):
+            with self.subTest(header=old):
+                evidence = copy.deepcopy(replies)
+                header = evidence[ci_gate].stdout
+                self.assertIn(old, header)
+                # A later step printing an apparently valid header is not the gate.
+                evidence[ci_gate].stdout = header.replace(old, new) + header
+                self.assertEqual(classify(obs, evidence), "running")
+
+        for source in (ci_gate, ci_jobs):
+            with self.subTest(unavailable=source):
+                self.assertEqual(classify(obs, {**replies, source: github_bus.GitHubBusError("missing")}), "running")
+                with self.assertRaises(github_bus.GitHubBusOffline):
+                    classify(obs, {**replies, source: github_bus.GitHubBusOffline("offline")})
+
+    def test_merged_pr_does_not_combine_partial_workflows_or_trust_previous_green(self) -> None:
+        obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        obs.update(state="MERGED", mergedAt="2026-12-26T17:45:00Z", mergeCommit={"oid": self.SHA2})
+        replies = self._merged_gate_evidence(obs, runs)
+        # The old CI run still has its link while the newer one lost it.
+        # Neither can supply the other's missing required job.
+        stale = dict(runs[0], id=9101, pull_requests=[{"number": self.PR}],
+                     created_at="2026-12-26T17:01:00Z")
+        mixed = copy.deepcopy(obs)
+        row = mixed["statusCheckRollup"][0]
+        row["detailsUrl"] = row["detailsUrl"].replace("/9201/", "/9101/")
+        mixed["workflowRuns"] = [stale, runs[0], dict(runs[1], pull_requests=[{"number": self.PR}])]
+        self.assertEqual(github_bus.candidate_ci_status(mixed, merged_pr_repo=self.REPO)[0], "running")
+
+        # Cold read of an already merged, approved PR. A missing attempt log
+        # must name the unverified workflow, even if earlier CI was green.
+        h = self.harness
+        h.write_tasks([self._task(status="integrating", reviewed_sha=self.SHA1, ci_sha=self.SHA1, ci_status="success")])
+        h.queue_view(self.PR, *([obs] * 3))
+        h.queue_actions_runs(self.SHA1, *([{"workflow_runs": runs}] * 3))
+        for path, payload in replies.items():
+            if path.endswith("/3002/logs"):
+                payload = github_bus.GitHubBusError("expired")
+            h.queue_api(path, payload, payload)
+        h.sync()
+        card = h.read_task(self.TASK)
+        self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+        self.assertNotIn("merge_sha", card)
+        self.assertIn("ci-integ (.github/workflows/ci-integ.yml)", card["next"])
+        self.assertIn("run 9202 requires candidate PR evidence", card["next"])
+        self.assertNotIn("Commit trailers", card["next"])
+        self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
     def test_approved_ready_dev_pr_with_synchronize_fast_checks_triggers_full_ci_once(self) -> None:
         sync_obs, sync_runs, sync_meta = self._event_checks_from_real_workflows(
             self.SHA1, event_action="synchronize", is_draft=False,
