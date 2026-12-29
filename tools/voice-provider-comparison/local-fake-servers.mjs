@@ -2,6 +2,11 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { upgradeLoopbackWebSocket } from "../voice-d2-live-provider/loopback-ws.mjs";
 import { computeOrdersSnapshotSha256 } from "./live-driver.mjs";
+import {
+  computeUlawRms,
+  linear16SampleToUlaw,
+} from "../voice-d2-live-provider/synthetic-audio.mjs";
+import { bookingProtocol, executeBookingTool } from "./offline-booking.mjs";
 
 function makeAudiblePcm16Base64(sampleRateHz = 24000, durationMs = 200) {
   const sampleCount = Math.floor((sampleRateHz * durationMs) / 1000);
@@ -48,6 +53,7 @@ function makeMinimalWavBase64(sampleRateHz = 8000, durationMs = 100) {
  */
 export async function startLocalFakeVoiceApiServer({
   googleDestinationsEnabled = false,
+  booking = false,
 } = {}) {
   let orders = [];
   let killSwitchEnabled = false;
@@ -194,6 +200,22 @@ export async function startLocalFakeVoiceApiServer({
         const sessionId = decodeURIComponent(sessionMatch[1]);
         const sub = sessionMatch[2] ?? "";
         const session = sessions.get(sessionId);
+        const sessionView = () => ({
+          voiceSessionId: session.voiceSessionId,
+          resourceScopeId: session.resourceScopeId,
+          providerAccountId: session.providerAccountId,
+          routeProfileVersion: session.routeProfileVersion,
+          leaseEpoch: session.leaseEpoch,
+          sessionVersion: session.sessionVersion,
+          controlOwner: "ai",
+          callId: session.callId,
+          dialogState: "collecting",
+          mediaState: "active",
+          inputEpoch: 1,
+          pendingInput: false,
+          lastAppliedControlSequence: 0,
+          state: "active",
+        });
 
         if (req.method === "GET" && sub === "") {
           if (!session) {
@@ -205,21 +227,7 @@ export async function startLocalFakeVoiceApiServer({
           res.end(
             JSON.stringify({
               data: {
-                session: {
-                  voiceSessionId: session.voiceSessionId,
-                  resourceScopeId: session.resourceScopeId,
-                  providerAccountId: session.providerAccountId,
-                  routeProfileVersion: session.routeProfileVersion,
-                  leaseEpoch: session.leaseEpoch,
-                  sessionVersion: session.sessionVersion,
-                  controlOwner: "ai",
-                  dialogState: "active",
-                  mediaState: "attached",
-                  inputEpoch: 1,
-                  pendingInput: false,
-                  lastAppliedControlSequence: 0,
-                  state: "active",
-                },
+                session: sessionView(),
                 recordingContext: {
                   brandId: session.brandId,
                   callId: session.callId,
@@ -231,6 +239,11 @@ export async function startLocalFakeVoiceApiServer({
         }
 
         if (sub.endsWith("/tool-executions")) {
+          if (booking) {
+            const data = executeBookingTool(session, orders, body);
+            res.end(JSON.stringify({ data }));
+            return;
+          }
           const toolName = body?.toolCall?.name ?? body?.toolName ?? "unknown";
           res.statusCode = 200;
           res.end(
@@ -248,6 +261,15 @@ export async function startLocalFakeVoiceApiServer({
         }
 
         if (sub.endsWith("/readback-completed")) {
+          if (booking) {
+            const confirmationId = sub.split("/").at(-2);
+            const armed = session.proposal?.id === confirmationId;
+            if (armed) session.proposal.armed = body;
+            res.end(
+              JSON.stringify({ data: { ...body, confirmationId, armed } }),
+            );
+            return;
+          }
           res.statusCode = 200;
           res.end(
             JSON.stringify({
@@ -283,33 +305,34 @@ export async function startLocalFakeVoiceApiServer({
           return;
         }
 
+        if (sub.endsWith("/input-resolutions")) {
+          session.sessionVersion++;
+          res.end(JSON.stringify({ data: { session: sessionView() } }));
+          return;
+        }
         if (sub.endsWith("/dialogue-snapshot")) {
-          res.statusCode = 200;
+          if (req.method === "POST") {
+            session.snapshot = {
+              snapshotId: randomUUID(),
+              voiceSessionId: sessionId,
+              sessionVersion: session.sessionVersion,
+              inputEpoch: body.inputEpoch,
+              mediaEpoch: body.mediaEpoch,
+              turnId: body.turnId,
+              content: body.content,
+              retentionExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+            };
+          }
           res.end(
             JSON.stringify({
               data: {
-                snapshot: null,
-                version: 1,
-                session: {
-                  voiceSessionId: sessionId,
-                  resourceScopeId:
-                    session?.resourceScopeId ?? "scope-local-fake",
-                  routeProfileVersion: session?.routeProfileVersion ?? 1,
-                  leaseEpoch: session?.leaseEpoch ?? 1,
-                  sessionVersion: session?.sessionVersion ?? 1,
-                  controlOwner: "ai",
-                  dialogState: "active",
-                  mediaState: "attached",
-                  inputEpoch: 1,
-                  pendingInput: false,
-                  lastAppliedControlSequence: 0,
-                },
+                snapshot: session.snapshot ?? null,
+                session: sessionView(),
               },
             }),
           );
           return;
         }
-
         res.statusCode = 200;
         res.end(JSON.stringify({ data: { ok: true } }));
         return;
@@ -325,7 +348,7 @@ export async function startLocalFakeVoiceApiServer({
 
   return {
     baseUrl: `http://127.0.0.1:${port}/api`,
-    getOrdersSnapshot: () => [...orders],
+    getOrdersSnapshot: () => orders.map((o) => ({ ...o })),
     getRequestsReceived: () => requestsReceived,
     setGlobalKillSwitch: (active, description = "local_fake_kill_switch") => {
       killSwitchEnabled = Boolean(active);
@@ -350,8 +373,8 @@ export async function startLocalFakeVoiceApiServer({
 /**
  * Local loopback Google Cloud TTS fake server returning a valid WAV response.
  */
-export async function startLocalFakeTtsServer() {
-  const wavBase64 = makeMinimalWavBase64(8000, 100);
+export async function startLocalFakeTtsServer({ durationMs = 100 } = {}) {
+  const wavBase64 = makeMinimalWavBase64(8000, durationMs);
   let requestCount = 0;
   let totalChars = 0;
 
@@ -394,7 +417,9 @@ export async function startLocalFakeProviderWsServer({
   provider,
   mode = "normal",
 }) {
-  const audiblePcm24k = makeAudiblePcm16Base64(24000, 220);
+  const booking = mode === "booking" || mode === "hypothetical";
+  const audiblePcm24k = makeAudiblePcm16Base64(24000, booking ? 800 : 220);
+  const bookingStats = { callerTurns: 0, decisions: 0 };
   let connectionsOpened = 0;
   let connectionsClosed = 0;
   let activeSockets = new Set();
@@ -417,7 +442,6 @@ export async function startLocalFakeProviderWsServer({
     connectionsOpened += 1;
     activeSockets.add(ws);
     let sessionReady = false;
-    let repliedForTurn = false;
     let turnTimer = null;
 
     ws.on("close", () => {
@@ -431,92 +455,133 @@ export async function startLocalFakeProviderWsServer({
       }
     });
 
-    const emitOpenAiReply = () => {
-      if (ws.closed || mode === "stall_forever") return;
-      responsesSent += 1;
-      const respId = `resp_fake_${responsesSent}`;
+    const openai = provider === "openai_realtime";
+    const send = (message) =>
       ws.sendText(
-        JSON.stringify({
-          type: "response.created",
-          response: { id: respId, status: "in_progress", output: [] },
-        }),
+        JSON.stringify(
+          openai ? { event_id: randomUUID(), ...message } : message,
+        ),
       );
-      ws.sendText(
-        JSON.stringify({
-          type: "response.output_audio.delta",
-          response_id: respId,
-          delta: audiblePcm24k,
-        }),
-      );
-      const omitUsage = mode === "partial_missing_usage" && responsesSent >= 2;
-      ws.sendText(
-        JSON.stringify({
-          type: "response.done",
-          response: {
-            id: respId,
-            status: "completed",
-            output: [],
-            ...(omitUsage
-              ? { usage: null }
-              : {
-                  usage: {
-                    total_tokens: 1000,
-                    input_tokens: 600,
-                    output_tokens: 400,
-                  },
-                }),
-          },
-        }),
-      );
-    };
+    const audio = Buffer.from(audiblePcm24k, "base64");
+    const ulaw = Buffer.alloc(audio.length / 6);
+    for (let i = 0; i < ulaw.length; i++)
+      ulaw[i] = linear16SampleToUlaw(audio.readInt16LE(i * 6));
 
-    const emitGeminiReply = () => {
+    function reply(calls = [], metadata) {
       if (ws.closed || mode === "stall_forever") return;
-      responsesSent += 1;
+      responsesSent++;
       const omitUsage = mode === "partial_missing_usage" && responsesSent >= 2;
-      ws.sendText(
-        JSON.stringify({
-          serverContent: {
-            modelTurn: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: "audio/pcm;rate=24000",
-                    data: audiblePcm24k,
-                  },
-                },
-              ],
+      if (!openai) {
+        if (calls.length)
+          send({
+            toolCall: {
+              functionCalls: calls.map(({ name, args }) => ({
+                id: randomUUID(),
+                name,
+                args,
+              })),
             },
-            generationComplete: true,
-          },
-        }),
-      );
-      ws.sendText(
-        JSON.stringify({
+          });
+        else
+          send({
+            serverContent: {
+              modelTurn: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: "audio/pcm;rate=24000",
+                      data: audiblePcm24k,
+                    },
+                  },
+                ],
+              },
+              generationComplete: true,
+            },
+          });
+        send({
           serverContent: { turnComplete: true },
-          ...(omitUsage
-            ? {}
+          usageMetadata: omitUsage
+            ? undefined
             : {
-                usageMetadata: {
-                  promptTokenCount: 261,
-                  responseTokenCount: 40,
-                  thoughtsTokenCount: 112,
-                  totalTokenCount: 413,
-                },
-              }),
-        }),
-      );
-    };
-
-    if (provider === "openai_realtime") {
-      ws.sendText(
-        JSON.stringify({
-          type: "session.created",
-          session: { id: `sess_fake_${connectionsOpened}` },
-        }),
-      );
+                promptTokenCount: 261,
+                responseTokenCount: 40,
+                thoughtsTokenCount: 112,
+                totalTokenCount: 413,
+              },
+        });
+        return;
+      }
+      const id = randomUUID();
+      send({
+        type: "response.created",
+        response: { id, metadata, status: "in_progress", output: [] },
+      });
+      const output = calls.map(({ name, args }, output_index) => {
+        const item = {
+          id: randomUUID(),
+          type: "function_call",
+          status: "completed",
+          call_id: randomUUID(),
+          name,
+          arguments: JSON.stringify(args),
+        };
+        send({
+          type: "response.function_call_arguments.done",
+          response_id: id,
+          item_id: item.id,
+          output_index,
+          call_id: item.call_id,
+          name,
+          arguments: item.arguments,
+        });
+        return item;
+      });
+      if (!calls.length) {
+        const item_id = randomUUID();
+        send({
+          type: "response.output_audio.delta",
+          response_id: id,
+          item_id,
+          output_index: 0,
+          content_index: 0,
+          delta: ulaw.toString("base64"),
+        });
+        send({
+          type: "response.output_audio.done",
+          response_id: id,
+          item_id,
+          output_index: 0,
+          content_index: 0,
+        });
+      }
+      send({
+        type: "response.done",
+        response: {
+          id,
+          status: "completed",
+          metadata,
+          output,
+          usage: omitUsage
+            ? null
+            : { total_tokens: 1000, input_tokens: 600, output_tokens: 400 },
+        },
+      });
     }
 
+    if (openai)
+      send({
+        type: "session.created",
+        session: { id: `sess_fake_${connectionsOpened}` },
+      });
+    const script =
+      booking &&
+      bookingProtocol({
+        provider,
+        send,
+        reply,
+        stats: bookingStats,
+        hypothetical: mode === "hypothetical",
+      });
     ws.on("message", (raw) => {
       if (typeof raw !== "string") return;
       let msg;
@@ -526,52 +591,31 @@ export async function startLocalFakeProviderWsServer({
         return;
       }
 
-      if (provider === "openai_realtime") {
-        if (!sessionReady && msg.type === "session.update") {
-          sessionReady = true;
-          ws.sendText(
-            JSON.stringify({
-              type: "session.updated",
-              session: msg.session ?? {},
-            }),
-          );
-          return;
-        }
-        if (msg.type === "input_audio_buffer.append") {
-          receivedAudioFrames += 1;
-          if (receivedAudioFrames === 1 || !turnTimer) {
-            repliedForTurn = false;
-          }
-          if (!repliedForTurn && !turnTimer && mode !== "stall_forever") {
-            turnTimer = setTimeout(() => {
-              turnTimer = null;
-              repliedForTurn = true;
-              emitOpenAiReply();
-            }, 120);
-            if (typeof turnTimer.unref === "function") turnTimer.unref();
-          }
-        }
-      } else {
-        if (!sessionReady && msg.setup) {
-          sessionReady = true;
-          ws.sendText(
-            JSON.stringify({
-              setupComplete: { sessionId: `gem_fake_${connectionsOpened}` },
-            }),
-          );
-          return;
-        }
-        if (msg.realtimeInput?.mediaChunks || msg.realtimeInput?.audio) {
-          receivedAudioFrames += 1;
-          if (!turnTimer && mode !== "stall_forever") {
-            turnTimer = setTimeout(() => {
-              turnTimer = null;
-              emitGeminiReply();
-            }, 120);
-            if (typeof turnTimer.unref === "function") turnTimer.unref();
-          }
-        }
+      const encoded = openai
+        ? msg.audio
+        : (msg.realtimeInput?.audio?.data ??
+          msg.realtimeInput?.mediaChunks?.[0]?.data);
+      if (encoded) receivedAudioFrames++;
+      if (script) return script(msg);
+      if (!sessionReady && (msg.type === "session.update" || msg.setup)) {
+        sessionReady = true;
+        send(
+          openai
+            ? { type: "session.updated", session: msg.session ?? {} }
+            : { setupComplete: { sessionId: `gem_fake_${connectionsOpened}` } },
+        );
+        return;
       }
+      if (!encoded || turnTimer || mode === "stall_forever") return;
+      // Continuous carrier silence is not a request for a new response.
+      const bytes = Buffer.from(encoded, "base64");
+      if (openai ? computeUlawRms(bytes) < 0.01 : !bytes.some((b) => b !== 0))
+        return;
+      turnTimer = setTimeout(() => {
+        turnTimer = null;
+        reply();
+      }, 120);
+      turnTimer.unref?.();
     });
   });
 
@@ -586,6 +630,7 @@ export async function startLocalFakeProviderWsServer({
       activeConnections: activeSockets.size,
       receivedAudioFrames,
       responsesSent,
+      ...(booking ? bookingStats : {}),
       requestedEndpoints: [...requestedEndpoints],
       allClosed: connectionsOpened > 0 && activeSockets.size === 0,
     }),

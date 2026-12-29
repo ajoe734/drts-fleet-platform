@@ -216,6 +216,7 @@ export function evaluateScenarioOutcome(scenarioId, obs = {}) {
       ? obs.outbound_audio_packets
       : null,
     tools_called: Array.isArray(obs.tools_called) ? obs.tools_called : [],
+    tool_errors: Array.isArray(obs.tool_errors) ? obs.tool_errors : [],
     readback_armed:
       typeof obs.readback_armed === "boolean" ? obs.readback_armed : null,
     orders_created_count: isNonNegativeInt(obs.orders_created_count)
