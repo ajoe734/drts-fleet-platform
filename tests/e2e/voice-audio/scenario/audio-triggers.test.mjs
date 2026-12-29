@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
 import {
   copyFileSync,
+  cpSync,
+  mkdtempSync,
   readFileSync,
   renameSync,
+  rmSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createUaCaller } from "./ua-caller.mjs";
 import { loadCaseMap } from "../case-map/case-map.mjs";
 import {
@@ -177,9 +181,30 @@ test("the recordings of this module are what they say they are", async () => {
     );
 });
 
-test("what cannot be spoken is named by case and role", async () => {
-  // Without a corpus recording, whose hashes and results have other owners.
+test("what cannot be spoken is named by case and role", async (t) => {
+  // The real recordings without the five that are missing today. They are taken
+  // out here, so that this keeps its meaning once they have been recorded.
+  const absent = ["VA-R03/main", "VA-R06/requestFirst", "VA-R06/requestSecond"];
+  const directory = mkdtempSync(join(tmpdir(), "voice-triggers-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const real = new URL("./trigger-audio/", import.meta.url);
+  cpSync(fileURLToPath(real), directory, { recursive: true });
+  const manifest = JSON.parse(readFileSync(new URL("manifest.json", real)));
+  manifest.clips = manifest.clips.filter(
+    ({ case_id, turn }) =>
+      case_id !== "VA-H10" && !absent.includes(`${case_id}/${turn}`),
+  );
+  for (const [digest, { turn }] of Object.entries(manifest.corpus_listening))
+    if (turn === "utt_b01_01") delete manifest.corpus_listening[digest];
+  writeFileSync(join(directory, "manifest.json"), JSON.stringify(manifest));
+  const { prepare } = await loadTriggers({
+    audioRoot: pathToFileURL(`${directory}/`),
+    env: {},
+  });
+
   const expected = {
+    "VA-H06": {},
+    "VA-H07": {},
     "VA-C07": {
       first: "authorization_required",
       followUp: "authorization_required",
@@ -201,22 +226,21 @@ test("what cannot be spoken is named by case and role", async () => {
     "VA-A05": {},
   };
   for (const [id, reasons] of Object.entries(expected)) {
-    const plan = await library.prepare(id);
+    const plan = await prepare(id);
     assert.deepEqual(reasonsOf(plan), reasons, id);
     for (const turn of plan.turns)
       assert.equal(turn.role in reasons, turn.media === undefined, id);
   }
-  assert.deepEqual(
-    reasonsOf(await library.prepare("VA-H11")).requestCallback,
-    "clip_missing",
-  );
-  // The one sentence of B01 that no recogniser understands stops a run with a
-  // real provider, and only an isolated one may say that it does not matter.
-  assert.match(
-    reasonsOf(await library.prepare("VA-R09")).request,
-    /^clip_not_(?:measured|recognisable)$/u,
-  );
-  const isolated = await library.prepare("VA-R09", { transportOnly: true });
+  assert.deepEqual(reasonsOf(await prepare("VA-H11")), {
+    requestCallback: "clip_missing",
+  });
+  // The first sentence of B01 stops a run with a real provider, and only an
+  // isolated one may say that it does not matter whether anyone understands it.
+  for (const id of ["VA-H09", "VA-R09", "VA-S05", TIMEOUT_VARIANT])
+    assert.deepEqual(reasonsOf(await prepare(id)), {
+      request: "clip_not_measured",
+    });
+  const isolated = await prepare("VA-R09", { transportOnly: true });
   assert.deepEqual(isolated.missing, []);
   assert.equal(isolated.transport_only, true);
   assert.equal(isolated.turns[0].recognisable, false);

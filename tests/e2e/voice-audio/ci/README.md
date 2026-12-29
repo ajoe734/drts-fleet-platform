@@ -4,7 +4,7 @@
 
 ## COMPOSE 接線
 
-離線階段只有一個入口 [run-offline.mjs](run-offline.mjs)。COMPOSE 在候選的乾淨 checkout 執行它，以退出碼擋關，不再自行拼接收集、建計畫或核對步驟。正式工作流程 [voice-audio-e2e.yml](../../../../.github/workflows/voice-audio-e2e.yml) 的 `offline` 工作就是這樣呼叫，觸發條件與路徑依據見[已接線的離線工作](hosted-plan.md#已接線的離線工作)。手動 `d2` 工作只做[核准與預算預檢](hosted-plan.md#手動-d2-預檢)，不影響離線清單。
+離線階段只有一個入口 [run-offline.mjs](run-offline.mjs)。COMPOSE 在候選的乾淨 checkout 執行它，以退出碼擋關，不再自行拼接收集、建計畫或核對步驟。正式工作流程 [voice-audio-e2e.yml](../../../../.github/workflows/voice-audio-e2e.yml) 的 `offline` 工作就是這樣呼叫，觸發條件與路徑依據見[已接線的離線工作](hosted-plan.md#已接線的離線工作)。手動 `d2` 工作只做[核准與預算預檢](hosted-plan.md#手動-d2-預檢)。只有受保護 main 的預檢步驟能讀取[獨立證據](d2-sources.md)，離線清單不使用這些設定。
 
 ```sh
 pnpm install --frozen-lockfile

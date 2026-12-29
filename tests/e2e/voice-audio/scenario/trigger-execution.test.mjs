@@ -1,15 +1,35 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import { createCorrelationHasher } from "../evidence/validate.mjs";
 import {
+  PACKET_BYTES,
   TIMEOUT_VARIANT,
   TRIGGER_ROWS,
   loadTriggers,
+  sha256,
+  triggerText,
 } from "./audio-triggers.mjs";
 import { createCallSource } from "./call-source.mjs";
 import { formalReply } from "./formal-wire.mjs";
-import { standInAudio, standInGrant } from "./trigger-audio/stand-ins.mjs";
+import {
+  standInAudio,
+  standInGrant,
+  toneWav,
+} from "./trigger-audio/stand-ins.mjs";
 import {
   EXTERNAL_OBSERVATIONS,
   HANGUP_BASES,
@@ -18,11 +38,13 @@ import {
   createTriggerRun,
   executeTriggers,
 } from "./trigger-execution.mjs";
+import { createUaCaller } from "./ua-caller.mjs";
 import { detectForbiddenInjections } from "./verification.mjs";
 
 // Offline only. The clock, UA, PBX, provider, database and API replies are
-// stand-ins, and most clips are tones. createCallSource, the timeline and the
-// API's response serializer are the real ones. Nothing here proves a call.
+// stand-ins. createCallSource, the timeline and the API's response serializer are
+// the real ones. Most clips are tones, except under "The published recordings".
+// Nothing here proves a call.
 
 const CALL = "trigger-call@127.0.0.1";
 const CARRIER = "1766480000.1";
@@ -80,6 +102,7 @@ async function harness(t, id, options = {}) {
   const controller = new AbortController();
   const ua = { dialed: 0, played: [], hangups: 0 };
   const plan = options.plan ?? (await planOf(t, id));
+  const { caller } = options; // Of observedUa, when the commands matter too.
   const line = createCallSource({
     caseId: plan.reference_case_id,
     callId: CALL,
@@ -87,9 +110,18 @@ async function harness(t, id, options = {}) {
     clock,
     wallNow: () => START + clock.now(),
     ua: {
-      dial: () => ua.dialed++,
-      play: (media) => ua.played.push(media.transcoded_sha256),
-      hangup: () => ua.hangups++,
+      dial: (...input) => {
+        ua.dialed++;
+        caller?.dial(...input);
+      },
+      play: (media) => {
+        ua.played.push(media.transcoded_sha256);
+        caller?.play(media);
+      },
+      hangup: () => {
+        ua.hangups++;
+        caller?.hangup();
+      },
     },
     selectTurn: ({ audio }) => ({ turnId: audio.asks ?? null }),
     readReceipt: async ({ operationRef }) => ({
@@ -131,6 +163,9 @@ async function harness(t, id, options = {}) {
     hashId,
     ...options.run,
   });
+  caller?.exited.then(() =>
+    line.observeUa({ type: "closed", atMs: clock.now() }),
+  );
 
   let reply;
   const voiceApi = line.observeFetch(async () => {
@@ -1598,3 +1633,580 @@ test("a grant that ended before its place in the order releases nothing", async 
     );
   }
 });
+
+// ---- The published recordings ------------------------------------------------------------
+
+const OWN = new URL("./trigger-audio/", import.meta.url);
+const CORPUS = new URL("../../../fixtures/voice-audio-e2e/", import.meta.url);
+const manifestOf = (root) =>
+  JSON.parse(readFileSync(new URL("manifest.json", root), "utf8"));
+const published = await loadTriggers({ env: {} });
+
+// The real ua_caller.py loads and checks each clip that it is told to play, on an
+// empty stand-in for the PJSUA2 library, which has no wheel in CI. It reports the
+// command with what it loaded, and leaves as the real one does over a clip that
+// is not the approved one. It opens no socket and plays nothing.
+const OBSERVER = `#!/usr/bin/env python3
+import importlib.util, json, sys, types
+
+class Absent(types.ModuleType):
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return type(name, (), {})
+
+sys.dont_write_bytecode = True
+sys.modules["pjsua2"] = Absent("pjsua2")
+spec = importlib.util.spec_from_file_location("ua_caller", sys.argv[2])
+ua = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ua)
+for line in sys.stdin:
+    command = json.loads(line)
+    if command["type"] == "hangup":
+        break
+    try:
+        samples = len(ua.load_clip(command)) // 2
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))
+    print(json.dumps({**command, "samples": samples, "call_id": sys.argv[4], "at_us": 0}), flush=True)
+`;
+
+/** createUaCaller itself, with what reached its process in `sent`. */
+function observedUa(t, { playbackAssets }) {
+  const directory = mkdtempSync(join(tmpdir(), "trigger-ua-"));
+  const python = join(directory, "observe");
+  writeFileSync(python, OBSERVER, { mode: 0o700 });
+  const sent = [];
+  let dialed = false;
+  const ua = createUaCaller({
+    directory,
+    playbackAssets,
+    assetRoot: "file:///nowhere/", // Every location is absolute.
+    clock: { fromMonotonicUs: () => 0 },
+    python,
+    onFrame: (frame) => frame.type !== "closed" && sent.push(frame),
+  });
+  t.after(async () => {
+    if (dialed) {
+      ua.hangup();
+      await ua.exited;
+    }
+    rmSync(directory, { recursive: true, force: true });
+  });
+  return {
+    ...ua,
+    dial(...input) {
+      dialed = true;
+      ua.dial(...input);
+    },
+    /** Everything that was sent, once the process has read all of it. */
+    async left() {
+      ua.hangup();
+      return { ...(await ua.exited), sent };
+    },
+  };
+}
+
+/** What the two manifests themselves say about one role, without the library. */
+function recordOf(source, { own, corpus, audioRoot, corpusRoot }) {
+  if (source.kind === "granted") return { reason: "authorization_required" };
+  const borrowed = source.kind === "corpus";
+  const entry = borrowed
+    ? corpus.utterances.find(
+        ({ case_id, turn_id, source_type }) =>
+          case_id === source.case_id &&
+          turn_id === source.turn &&
+          source_type === "synthetic_tts",
+      )
+    : own.clips.find(
+        ({ case_id, turn }) =>
+          case_id === source.case_id && turn === source.turn,
+      );
+  if (!entry) return { reason: "clip_missing" };
+  const file = borrowed ? entry.transcoded : entry.pcmu;
+  const heard = borrowed ? own.corpus_listening[file.sha256] : entry.listening;
+  if (!heard) return { reason: "clip_not_measured" };
+  if (Math.min(heard.paraformer, heard.sense_voice) < 8)
+    return { reason: "clip_not_recognisable" };
+  return {
+    path: fileURLToPath(
+      new URL(file.location, borrowed ? corpusRoot : audioRoot),
+    ),
+    sha256: file.sha256,
+    samples: borrowed ? file.frame_count : file.packets * PACKET_BYTES,
+  };
+}
+
+/** R06 needs more than walk() knows: its own events, in their order. */
+async function walkR06(h) {
+  for (const name of ["first", "second", "expires", "drops", "returns"]) {
+    h.step();
+    await steps[name](h);
+  }
+  await h.heard("VA-R06/resumeAfterReconnect");
+  await h.readback("p3");
+}
+
+/**
+ * Runs all 17 rows as a run with a real provider would pick them: the default
+ * conditions, no grant and the recordings of `roots`. Returns the rows that spoke.
+ */
+async function speakAll(t, { audioRoot = OWN, corpusRoot = CORPUS } = {}) {
+  const library = await loadTriggers({ audioRoot, corpusRoot, env: {} });
+  const files = {
+    own: manifestOf(audioRoot),
+    corpus: manifestOf(corpusRoot),
+    audioRoot,
+    corpusRoot,
+  };
+  const spoke = await Promise.all(
+    library.rows.map(async ({ id }) => {
+      const records = TRIGGER_ROWS[id].roles.map(({ role, source }) => ({
+        role,
+        ...recordOf(source, files),
+      }));
+      const gaps = records
+        .filter(({ reason }) => reason)
+        .map(({ role, reason }) => ({ case_id: id, role, reason }));
+      const plan = await library.prepare(id);
+      assert.equal(plan.transport_only, false);
+      assert.deepEqual(plan.missing, gaps, id);
+      const caller = observedUa(t, library);
+      const h = await harness(t, id, { plan, caller });
+      if (gaps.length) {
+        const result = await h.ends(0);
+        assert.equal(result.reason, "missing_material", id);
+        assert.deepEqual(result.gaps, gaps);
+        assert.deepEqual([result.commands, h.ua.dialed], [[], 0], id);
+        return null;
+      }
+      await (id === "VA-R06" ? walkR06(h) : walk(h));
+      // What the ending needs is tested above. Here it is only the clips.
+      if (plan.ending) h.controller.abort();
+      const { reason, commands } = await h.ends(0);
+      assert.equal(reason, plan.ending ? "cancelled" : "triggers_complete", id);
+      const { sent, code, stderr } = await caller.left();
+      assert.deepEqual([code, stderr], [0, ""], id);
+      // Each role, in the order of the plan, with the very file of its manifest.
+      assert.deepEqual(
+        commands.map(({ role }, at) => ({ role, ...sent[at] })),
+        plan.turns.map(({ role }) => {
+          const {
+            path,
+            sha256: digest,
+            samples,
+          } = records.find((record) => record.role === role);
+          const bytes = readFileSync(path);
+          assert.equal(sha256(bytes), digest);
+          // Whole 20 ms packets, so the UA had nothing to pad.
+          assert.equal(bytes.length, samples);
+          assert.equal(samples % PACKET_BYTES, 0);
+          return {
+            role,
+            type: "play",
+            path,
+            sha256: digest,
+            overlays: [],
+            samples,
+            callId: CALL,
+            atMs: 0,
+          };
+        }),
+        id,
+      );
+      assert.equal(sent.length, commands.length);
+      return id;
+    }),
+  );
+  return spoke.filter(Boolean).sort();
+}
+
+/** The real recordings in a directory of their own, of which some are altered. */
+function realCopy(t, alter = () => {}) {
+  const directory = mkdtempSync(join(tmpdir(), "trigger-real-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const audio = join(directory, "own");
+  const seeds = join(directory, "corpus");
+  cpSync(fileURLToPath(OWN), audio, { recursive: true });
+  // The two sentences of H06 and nothing else of the corpus, which is large.
+  const corpus = manifestOf(CORPUS);
+  corpus.utterances = corpus.utterances.filter(({ turn_id }) =>
+    ["utt_h08_01", "utt_h05_01"].includes(turn_id),
+  );
+  for (const { original, transcoded } of corpus.utterances)
+    for (const { location } of [original, transcoded]) {
+      mkdirSync(dirname(join(seeds, location)), { recursive: true });
+      cpSync(fileURLToPath(new URL(location, CORPUS)), join(seeds, location));
+    }
+  const own = manifestOf(OWN);
+  alter({ own, corpus, audio, seeds });
+  writeFileSync(join(audio, "manifest.json"), JSON.stringify(own));
+  writeFileSync(join(seeds, "manifest.json"), JSON.stringify(corpus));
+  return {
+    audioRoot: pathToFileURL(`${audio}/`),
+    corpusRoot: pathToFileURL(`${seeds}/`),
+  };
+}
+const turnIn = ({ utterances }, turn) =>
+  utterances.find(({ turn_id }) => turn_id === turn);
+
+// The other rows wait for a recording or an approval. They join on their own
+// once they have it, so neither their number nor their names are fixed here.
+const READY = [
+  "VA-A01",
+  "VA-A02",
+  "VA-A04",
+  "VA-A05",
+  "VA-H06",
+  "VA-H07",
+  "VA-R01",
+];
+const CONTROLLED = ["VA-C07", "VA-G08", "VA-G11"];
+
+test("every row with all its recordings sends those files, and no other row dials", async (t) => {
+  const spoke = await speakAll(t);
+  // One that could be spoken before must not get lost.
+  assert.deepEqual(
+    READY.filter((id) => !spoke.includes(id)),
+    [],
+  );
+  for (const id of CONTROLLED) assert.equal(spoke.includes(id), false, id);
+});
+
+/** The recordings of this module, with another manifest and some more files. */
+function ownCopy(t, change) {
+  const directory = mkdtempSync(join(tmpdir(), "trigger-real-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  cpSync(fileURLToPath(OWN), directory, { recursive: true });
+  const own = manifestOf(OWN);
+  change(own, directory);
+  writeFileSync(join(directory, "manifest.json"), JSON.stringify(own));
+  return pathToFileURL(`${directory}/`);
+}
+const pcmuOf = (turn) => turnIn(manifestOf(CORPUS), turn).transcoded.sha256;
+const passed = { paddings: 11, paraformer: 8, sense_voice: 8 };
+
+test("a sentence that is recorded and understood later is spoken without another change", async (t) => {
+  const audioRoot = ownCopy(t, (own, directory) => {
+    own.corpus_listening[pcmuOf("utt_b01_01")] = passed;
+    // Tones in place of what is still to be recorded. The rest is real.
+    const sources = Object.values(TRIGGER_ROWS)
+      .flatMap(({ roles }) => roles.map(({ source }) => source))
+      .filter(({ kind }) => ["authored", "case_text"].includes(kind));
+    for (const source of sources) {
+      const { case_id, turn } = source;
+      if (
+        own.clips.some((clip) => clip.case_id === case_id && clip.turn === turn)
+      )
+        continue;
+      const number = own.clips.length;
+      const wav = toneWav(5 + number, 1 + number);
+      const pcmu = transcodeWavToPcmu(wav).bytes;
+      const file = (bytes, extension) => {
+        const location = `later-${number}.${extension}`;
+        writeFileSync(join(directory, location), bytes);
+        return { location, sha256: sha256(bytes) };
+      };
+      own.clips.push({
+        ...own.clips[0],
+        case_id,
+        turn,
+        text_sha256: sha256(triggerText(source)),
+        wav: file(wav, "wav"),
+        pcmu: { ...file(pcmu, "ulaw"), packets: pcmu.length / PACKET_BYTES },
+        listening: passed,
+      });
+    }
+  });
+  // Only the three that need an approval are left.
+  assert.deepEqual(
+    await speakAll(t, { audioRoot }),
+    Object.keys(TRIGGER_ROWS)
+      .filter((id) => !CONTROLLED.includes(id))
+      .sort(),
+  );
+});
+
+test("a sentence that is no longer understood stops every row that needs it", async (t) => {
+  const audioRoot = ownCopy(t, (own) => {
+    own.corpus_listening[pcmuOf("utt_h08_01")] = { ...passed, paraformer: 7 };
+  });
+  const spoke = await speakAll(t, { audioRoot });
+  assert.deepEqual(
+    READY.filter((id) => !spoke.includes(id)),
+    ["VA-H06", "VA-H07"],
+  );
+});
+
+test("H06 does not dial when only its second sentence is missing", async (t) => {
+  const digest = ({ corpus }) => turnIn(corpus, "utt_h05_01").transcoded.sha256;
+  for (const [reason, alter] of [
+    [undefined, () => {}],
+    [
+      "clip_missing",
+      ({ corpus }) => (corpus.utterances = [turnIn(corpus, "utt_h08_01")]),
+    ],
+    [
+      "clip_not_measured",
+      (files) => delete files.own.corpus_listening[digest(files)],
+    ],
+    [
+      "clip_not_recognisable",
+      (files) => (files.own.corpus_listening[digest(files)].sense_voice = 7),
+    ],
+  ]) {
+    const library = await loadTriggers({ ...realCopy(t, alter), env: {} });
+    const plan = await library.prepare("VA-H06");
+    const h = await harness(t, "VA-H06", { plan });
+    if (reason) {
+      const result = await h.ends(0);
+      assert.deepEqual(result.gaps, [
+        { case_id: "VA-H06", role: "withdrawHandoff", reason },
+      ]);
+      assert.equal(result.reason, "missing_material");
+    } else h.controller.abort();
+    assert.equal(h.ua.dialed, reason ? 0 : 1, reason);
+    // H07 needs the first sentence only.
+    assert.deepEqual((await library.prepare("VA-H07")).missing, []);
+  }
+});
+
+test("an approval alone does not send a controlled case to a real provider", async (t) => {
+  for (const id of CONTROLLED) {
+    // Approved words with recordings of them that nobody has listened to.
+    const plan = await (await loadTriggers(standInGrant(t, id))).prepare(id);
+    const h = await harness(t, id, { plan });
+    const { reason, gaps } = await h.ends(0);
+    assert.equal(reason, "missing_material");
+    assert.deepEqual(
+      gaps.map((gap) => [gap.role, gap.reason]),
+      [
+        ["first", "clip_not_measured"],
+        ["followUp", "clip_not_measured"],
+      ],
+    );
+    assert.equal(h.ua.dialed, 0);
+  }
+});
+
+const WITHDRAW = "VA-H06/withdrawHandoff";
+/** The transfer of this call: the tool, then the reservation of a seat. */
+const transfers = (h) => h.callsAgent();
+const asksToWithdraw = (h) => h.heard(WITHDRAW);
+const reserves = (h, session, handoffId = "handoff-1") =>
+  h.api(
+    `sessions/${session}/pbx-handoff-reservation`,
+    {},
+    {
+      reservation: {
+        handoffId,
+        agentId: "agent-1",
+        expectedBridgeAttempt: 1,
+        leaseEpoch: 1,
+      },
+    },
+  );
+const requestsAgent = (h, more) =>
+  h.tool("request_handoff", {}, { handoff_ref: "handoff-1" }, more);
+/** What the call source reports of a transfer, for whichever call. */
+const reported = (h, callIdHash) =>
+  h.passes({
+    type: "handoff_requested",
+    callIdHash,
+    attemptIdHash: "handoff_attempt#handoff-1/1",
+    queueIdHash: "queue#queue-1",
+    leaseIdHash: "lease#handoff-1/1/1",
+    ownerIdHash: "owner#agent-1",
+    deadlineMs: h.clock.now() + 20_000,
+  });
+
+for (const [name, script, clips, reason = "event_timeout"] of [
+  ["the transfer, then the question", [transfers, asksToWithdraw], 2],
+  // Both are there, and the question is still the last word.
+  ["the question, then the transfer", [asksToWithdraw, transfers], 2],
+  ["no transfer", [asksToWithdraw], 1],
+  ["no question", [transfers], 1],
+  ["a transfer without a seat", [requestsAgent, asksToWithdraw], 1],
+  [
+    "a transfer that was denied",
+    [
+      (h) => requestsAgent(h, { outcome: "denied", status: 403 }),
+      (h) => h.claimed(),
+      asksToWithdraw,
+    ],
+    1,
+  ],
+  [
+    "the seat before the transfer was requested",
+    [(h) => h.claimed(), requestsAgent, asksToWithdraw],
+    1,
+  ],
+  [
+    "the seat of another transfer",
+    [requestsAgent, (h) => reserves(h, SESSION, "handoff-2"), asksToWithdraw],
+    1,
+  ],
+  [
+    "the seat in another session",
+    [requestsAgent, (h) => reserves(h, "voice-session-2"), asksToWithdraw],
+    1,
+  ],
+  [
+    "the transfer of this very call",
+    [(h) => reported(h, h.line.callIdHash), asksToWithdraw],
+    2,
+  ],
+  [
+    "the same transfer of another call",
+    [(h) => reported(h, "call#other"), asksToWithdraw],
+    1,
+  ],
+  [
+    "a question that the assistant moved on from",
+    [asksToWithdraw, (h) => h.heard(null), transfers],
+    1,
+  ],
+  ["a reply that nobody could place", [transfers, (h) => h.heard(null)], 1],
+  [
+    "the question of another case",
+    [transfers, (h) => h.heard("VA-H11/requestCallback")],
+    1,
+    "unavailable_branch",
+  ],
+  [
+    "a readback instead of the question",
+    [transfers, (h) => h.readback("p1")],
+    1,
+    "unexpected_readback",
+  ],
+  [
+    "the end of the call before the question",
+    [transfers, (h) => h.uaFrame("ended", { status: 200 }), asksToWithdraw],
+    1,
+    "call_ended",
+  ],
+])
+  test(`H06 withdraws only a transfer of this call that it was asked about: ${name}`, async (t) => {
+    const plan = await published.prepare("VA-H06");
+    assert.deepEqual(plan.missing, []);
+    const caller = observedUa(t, published);
+    const h = await harness(t, "VA-H06", { plan, caller });
+    await h.session();
+    for (const act of script) await act(h);
+    const result = await h.ends();
+    assert.equal(result.reason, clips === 2 ? "triggers_complete" : reason);
+    const { sent, code } = await caller.left();
+    assert.equal(code, 0);
+    assert.deepEqual(
+      sent.map(({ sha256: digest }) => digest),
+      plan.turns.slice(0, clips).map(({ pcmu_sha256 }) => pcmu_sha256),
+    );
+    assert.deepEqual(
+      result.commands.map(({ role }) => role),
+      ["requestHandoff", "withdrawHandoff"].slice(0, clips),
+    );
+  });
+
+test("a greeting that already asks H06's question is no reply to its request", async (t) => {
+  const plan = await published.prepare("VA-H06");
+  assert.deepEqual(plan.missing, []);
+  const h = await harness(t, "VA-H06", { plan });
+  await h.session(() => {
+    h.uaFrame("speech_started", { id: 70 });
+    h.step();
+  });
+  await transfers(h);
+  h.uaFrame("speech_ended", { id: 70, audio: { sha256: "g", asks: WITHDRAW } });
+  await settle();
+  assert.equal((await h.ends()).reason, "event_timeout");
+  assert.equal(h.ua.played.length, 1);
+});
+
+const changes = {
+  "other sound of the same length": (path) => {
+    const bytes = readFileSync(path);
+    bytes[bytes.length >> 1] ^= 1;
+    writeFileSync(path, bytes);
+  },
+  "cut by one packet": (path) =>
+    writeFileSync(path, readFileSync(path).subarray(0, -PACKET_BYTES)),
+  gone: (path) => unlinkSync(path),
+};
+
+test("a real recording that changed before the run is not dialed", async (t) => {
+  for (const [name, change] of Object.entries(changes)) {
+    // One of this module stops its own row.
+    const library = await loadTriggers({
+      ...realCopy(t, ({ audio }) => change(join(audio, "a02.ulaw"))),
+      env: {},
+    });
+    const plan = await library.prepare("VA-A02");
+    const h = await harness(t, "VA-A02", { plan });
+    const { reason, gaps } = await h.ends(0);
+    assert.equal(reason, "missing_material", name);
+    assert.equal(
+      gaps[0].reason,
+      name === "gone" ? "clip_missing" : "clip_hash_mismatch",
+    );
+    assert.equal(h.ua.dialed, 0);
+    assert.deepEqual((await library.prepare("VA-A01")).missing, []);
+    // One of the corpus stops everything, because the corpus is one release.
+    await assert.rejects(
+      loadTriggers({
+        ...realCopy(t, ({ corpus, seeds }) =>
+          change(join(seeds, turnIn(corpus, "utt_h05_01").transcoded.location)),
+        ),
+        env: {},
+      }),
+      name === "gone" ? /asset_unavailable/u : /asset_sha256_mismatch/u,
+    );
+  }
+});
+
+test("a real recording that changed after it was approved is not played", async (t) => {
+  for (const [name, change] of Object.entries(changes))
+    for (const turn of ["utt_h08_01", "utt_h05_01"]) {
+      const roots = realCopy(t);
+      const library = await loadTriggers({ ...roots, env: {} });
+      const plan = await library.prepare("VA-H06");
+      assert.deepEqual(plan.missing, []);
+      const { location } = turnIn(
+        manifestOf(roots.corpusRoot),
+        turn,
+      ).transcoded;
+      change(fileURLToPath(new URL(location, roots.corpusRoot)));
+      const caller = observedUa(t, library);
+      const h = await harness(t, "VA-H06", { plan, caller });
+      await h.session();
+      const first = turn === "utt_h08_01";
+      if (!first) await walkOn(h);
+      // The UA refuses the file and is gone, which ends the call.
+      const { sent, code, stderr } = await caller.left();
+      assert.equal(code, 1, name);
+      assert.match(
+        stderr,
+        name === "gone" ? /No such file/u : /does not match its SHA-256/u,
+      );
+      assert.deepEqual(
+        sent.map(({ sha256: digest }) => digest),
+        first ? [] : [plan.turns[0].pcmu_sha256],
+        name,
+      );
+      await settle();
+      if (first) await walkOn(h);
+      const result = await h.ends(0);
+      // The run knows what it asked for. Only the UA's own report of a clip, which
+      // never comes here, makes it a played one: see countPlays above.
+      assert.equal(
+        result.reason,
+        first ? "missing_event" : "triggers_complete",
+      );
+      assert.equal(result.commands.length, first ? 1 : 2);
+    }
+});
+
+/** H06 from its first clip on. */
+async function walkOn(h) {
+  await transfers(h);
+  await asksToWithdraw(h);
+}

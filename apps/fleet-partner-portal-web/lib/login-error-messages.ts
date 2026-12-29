@@ -7,10 +7,12 @@ const zh = {
   AUTH_LOGIN_FAILED: "請再試一次。若仍無法登入，請聯絡車行管理者。",
   AUTH_STATE_EXPIRED: "登入已逾時或登入狀態已遺失，請重新登入。",
   AUTH_CALLBACK_UNAVAILABLE: "登入服務暫時無法使用，請稍後再試。",
-  // The API answers an unbound account, a disabled one and a spent invitation
-  // alike. This text covers them all and must not say which one it was.
+  // Differentiate the flow the visitor started, never the account's status.
   AUTH_SESSION_EXCHANGE_DENIED:
-    "這次登入未通過驗證。請重新登入，並選擇車行管理者邀請的 Google 帳號。若您是從邀請連結進來，邀請可能已使用、已過期或已撤回，請聯絡邀請您的管理者重新寄送。",
+    "請選擇已綁定車行的 Google 帳號。若是第一次登入，請先開啟邀請信中的連結，接受車行邀請。",
+  INVITATION_LOGIN_RETRY:
+    "請選擇收到邀請信的 Google 帳號。若已選對仍無法登入，請聯絡車行管理者。也可從原邀請信設定車行密碼，但設定後就無法再用這份邀請綁定 Google。",
+  INVITATION_RESTART_REQUIRED: "這次邀請登入已逾時，請重新開啟邀請信中的連結。",
   INVITATION_INVALID:
     "無法接受此邀請，邀請可能已使用、已過期或已撤回。請聯絡邀請您的管理者重新寄送。",
   FLEET_SELECTOR_REQUIRED: "此登入入口尚未設定完成，請聯絡車行管理者。",
@@ -28,7 +30,11 @@ const en: Record<LoginErrorCode, string> = {
   AUTH_CALLBACK_UNAVAILABLE:
     "The sign-in service is temporarily unavailable. Please try again later.",
   AUTH_SESSION_EXCHANGE_DENIED:
-    "This sign-in could not be verified. Sign in again with the Google account your fleet administrator invited. If you came from an invitation link, the invitation may have been used, expired or withdrawn. Ask the administrator who invited you to send a new one.",
+    "Choose the Google account linked to your fleet. If this is your first sign-in, open the link in your invitation email to accept it first.",
+  INVITATION_LOGIN_RETRY:
+    "Choose the Google account that received the invitation. If that account still fails, contact your fleet administrator. You can also set a fleet password from the original email. This uses the invitation, so you cannot use it again to link Google.",
+  INVITATION_RESTART_REQUIRED:
+    "This sign-in attempt has expired. Reopen the link in your invitation email.",
   INVITATION_INVALID:
     "This invitation cannot be accepted. It may have been used, expired or withdrawn. Ask the administrator who invited you to send a new one.",
   FLEET_SELECTOR_REQUIRED:

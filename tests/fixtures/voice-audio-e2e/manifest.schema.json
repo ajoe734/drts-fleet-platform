@@ -358,7 +358,7 @@
       "properties": {
         "command": {
           "type": "string",
-          "pattern": "^sherpa-onnx-offline-tts --kokoro-model=model\\.onnx --kokoro-voices=voices\\.bin --kokoro-tokens=tokens\\.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en\\.txt,lexicon-zh\\.txt( --tts-rule-fsts=phone-zh\\.fst,date-zh\\.fst,number-zh\\.fst)?( --kokoro-length-scale=1\\.1)? --num-threads=1 --sid=([3-9]|[1-9][0-9]|10[0-2]) --output-filename=<output\\.wav> <script>$"
+          "pattern": "^sherpa-onnx-offline-tts --kokoro-model=model\\.onnx --kokoro-voices=voices\\.bin --kokoro-tokens=tokens\\.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en\\.txt,lexicon-zh\\.txt(,zh-tw-location\\.txt)?( --tts-rule-fsts=phone-zh\\.fst,date-zh\\.fst,number-zh\\.fst)?( --kokoro-length-scale=1\\.1)? --num-threads=1 --sid=([3-9]|[1-9][0-9]|10[0-2]) --output-filename=<output\\.wav> <script>$"
         },
         "version": {
           "const": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1"
@@ -379,6 +379,16 @@
             },
             "number-zh.fst": {
               "const": "743f402181fcfebf76cc2f0546b71fa26476e626fbe4e460fb7b4c3a7a8bd5bd"
+            }
+          }
+        },
+        "lexicon_files": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["zh-tw-location.txt"],
+          "properties": {
+            "zh-tw-location.txt": {
+              "const": "c7312a48163ccc84c2f879149d36e71f6d0e31e11b27fa18fbbdbeffb67538a1"
             }
           }
         },
