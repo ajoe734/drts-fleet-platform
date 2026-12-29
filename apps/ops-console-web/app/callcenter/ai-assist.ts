@@ -56,6 +56,7 @@ export interface AssistTranscriptLine {
 
 export interface AuthoritativeReceiptView {
   operationRef: string;
+  receiptVersion?: number;
   taskRef?: string;
   effect: string;
   status: string;
@@ -106,6 +107,61 @@ export function isReceiptConfirmedSuccess(
   receipt: Pick<AuthoritativeReceiptView, "status">,
 ): boolean {
   return receipt.status === "succeeded";
+}
+
+function isFinalReceipt({ status }: AuthoritativeReceiptView): boolean {
+  return status === "succeeded" || status === "failed" || status === "rejected";
+}
+
+/** getDraft reads receipts separately. Only compare versions for the same
+ * operation, never against the draft version or the order of GETs. */
+export function reconcileAssistDraft(
+  current: AssistDraftView | null,
+  incoming: AssistDraftView,
+  acceptSnapshot: boolean,
+): AssistDraftView {
+  if (!current || current.callId !== incoming.callId) return incoming;
+
+  const snapshot = acceptSnapshot ? incoming : current;
+  const other = acceptSnapshot ? current : incoming;
+  const byOperation = new Map(
+    other.authoritativeReceipts?.map((r) => [r.operationRef, r]),
+  );
+  if (!snapshot.authoritativeReceipts || !byOperation.size) return snapshot;
+
+  const authoritativeReceipts = snapshot.authoritativeReceipts.map(
+    (receipt) => {
+      const match = byOperation.get(receipt.operationRef);
+      if (!match) return receipt;
+      const previous = acceptSnapshot ? match : receipt;
+      const next = acceptSnapshot ? receipt : match;
+      const before = previous.receiptVersion;
+      const after = next.receiptVersion;
+
+      if (isFinalReceipt(previous) && !isFinalReceipt(next)) return previous;
+      if (before !== undefined && after !== undefined && before !== after) {
+        return after > before ? next : previous;
+      }
+      // Equal versions can progress from pending to final. Legacy responses
+      // have no version to compare, so keep an established final result.
+      if (isFinalReceipt(previous)) {
+        return before === undefined &&
+          after !== undefined &&
+          previous.status === next.status
+          ? next
+          : previous;
+      }
+      if (
+        before !== undefined &&
+        after === undefined &&
+        !isFinalReceipt(next)
+      ) {
+        return previous;
+      }
+      return receipt;
+    },
+  );
+  return { ...snapshot, authoritativeReceipts };
 }
 
 export function isMediaHandoffConfirmed(
@@ -201,7 +257,12 @@ export function resolveHandoffCallbackConflict(
   liveHandoffActive: boolean;
   callbackActive: boolean;
   mutuallyExclusiveConflict: boolean;
-  activeChannel: "live_handoff" | "callback" | "conflict" | "assistant" | "closed";
+  activeChannel:
+    | "live_handoff"
+    | "callback"
+    | "conflict"
+    | "assistant"
+    | "closed";
 } {
   const mode = draft.conversationMode;
   const liveHandoffActive =
