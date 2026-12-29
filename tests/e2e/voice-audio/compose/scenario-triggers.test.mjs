@@ -725,6 +725,8 @@ test("isolated acceptance rejects a spliced H06 attempt, different session, swap
     released: true,
     sessionIdHash: trace.commands[0].sessionIdHash,
     channel: digestBytes("ch"),
+    seatChannel: digestBytes("operator"),
+    recording: { manifestSha256: digestBytes("archive") },
     bridge: digestBytes("br"),
     consent: { digit: "1" },
     prompt: digestBytes("prompt"),
@@ -739,6 +741,8 @@ test("isolated acceptance rejects a spliced H06 attempt, different session, swap
   checkTriggerPlayback(plan, trace);
   for (const change of [
     (t) => (t.transfer.attempt = digestBytes("a different transfer")),
+    (t) => (t.seatChannel = t.channel),
+    (t) => (t.recording = undefined),
     (t) => (t.commands[1].sessionIdHash = digestBytes("a different session")),
     (t) => t.plays.clips.reverse(),
     (t) => t.transfer.withdrawn++,

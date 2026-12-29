@@ -2338,11 +2338,20 @@ async function observeTransfer({
 }) {
   const { plan, trace, hashId } = context;
   const notes = peer.state.notes;
-  const heard = async (turn) =>
-    wait(
+  const heard = async (turn) => {
+    // The reservation can precede the end of the assistant's prompt. Wait
+    // for this clip to finish before starting the peer's silence window.
+    await wait(
+      () =>
+        line.diagnostics().played.some((p) => p.sha256 === turn.pcmu_sha256),
+      "trigger_not_played",
+      18_000,
+    );
+    return wait(
       () => notes.find((n) => n.type === "heard" && n.clip === turn.key),
       "trigger_unheard",
     );
+  };
   const first = await heard(plan.turns[0]);
   const session = first.session;
   session.call("request_handoff", {

@@ -489,7 +489,7 @@ export function triggerApi({
               trigger.commands().at(-1)?.proposalIdHash,
           "unbound_trigger_receipt",
         );
-        resend = forward;
+        resend = { forward, operation: row.operationRef, order: row.orderId };
         if (plan.ending === "lost_reply") {
           const { rows } = await query(
             `SELECT r.xmin::text receipt, c.xmin::text confirmation, a.xmin::text audit,
@@ -542,12 +542,15 @@ export function triggerApi({
       const once = resend;
       resend = undefined;
       check(once, "no_trigger_replay");
-      const reply = await once();
+      const reply = await once.forward();
       const { data } = JSON.parse(reply.body);
       check(
         reply.statusCode >= 200 &&
           reply.statusCode < 300 &&
           data?.outcome === "ok" &&
+          data.tool === "respond_to_confirmation" &&
+          data.data?.operation_ref === once.operation &&
+          data.data?.booking_ref === once.order &&
           data.data?.idempotent_replay === true,
         "trigger_replay_refused",
       );
@@ -622,6 +625,8 @@ export async function verifyTriggerDiagnostics({
   runNamespaceHash,
 }) {
   const { readBookingCapture } = await import("./booking-consent.mjs");
+  const { contiguousPlayback } = await import("./booking-integration.mjs");
+  const { readCall } = await import("../rtp/pbx-capture.mjs");
   const library = await loadScenarioTriggers({ candidateSha, env: {} });
   const refused = [];
   const calls = new Set();
@@ -670,6 +675,15 @@ export async function verifyTriggerDiagnostics({
     );
     calls.add(captured.callId);
     checkTriggerPlayback(plan, trace);
+    const packets = readCall(bytes, 0).packets.filter(
+      (p) => p.direction === "caller" && p.payloadType === 0,
+    );
+    let last = 0;
+    for (const { ulaw } of triggerClips(plan, library.playbackAssets)) {
+      const range = contiguousPlayback(packets, ulaw);
+      check(range[0].atUs > last, "trigger_packet_order");
+      last = range.at(-1).atUs;
+    }
     played += trace.plays.played;
   }
   return {
@@ -720,6 +734,9 @@ export function checkTriggerPlayback(plan, trace) {
     const withdraw = event("handoff_withdrawn");
     check(
       transfer?.ringing === true &&
+        hash(trace.seatChannel) &&
+        trace.seatChannel !== trace.channel &&
+        hash(trace.recording?.manifestSha256) &&
         hash(transfer.attempt) &&
         hash(transfer.lease) &&
         request?.attemptIdHash === transfer.attempt &&
