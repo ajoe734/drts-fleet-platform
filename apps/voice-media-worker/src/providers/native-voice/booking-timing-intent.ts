@@ -10,9 +10,17 @@ export interface BookingTimingTrackerSnapshot {
   readonly escalationRequired: boolean;
 }
 
+export interface BookingTimingSpeechMetadata {
+  readonly audioStartMs?: number;
+  readonly audioEndMs?: number;
+  readonly startOrder?: number;
+  readonly stopOrder?: number;
+}
+
 export interface BookingTimingUtteranceOptions {
   readonly epoch?: number;
   readonly positioned?: boolean;
+  readonly speechTiming?: BookingTimingSpeechMetadata;
 }
 
 export const CLARIFICATION_ESCALATION_THRESHOLD = 3;
@@ -32,6 +40,7 @@ const TIMING_MODE_MISMATCH_ESCALATION_ERROR_MESSAGE =
 const MAX_UTTERANCE_BUFFER_CHARS = 4096;
 const UTTERANCE_OVERLAP_CHARS = 128;
 const UTTERANCE_BOUNDARY_LOOKAHEAD_CHARS = 64;
+const MAX_VARIANT_COMBINATIONS = 256;
 
 // Minimal simplified-to-traditional mapping for R1/R3 fixed-list tokens.
 const SIMPLIFIED_TO_TRADITIONAL: Readonly<Record<string, string>> = {
@@ -169,8 +178,13 @@ export class BookingTimingIntentTracker {
   private readonly decisiveUtterances = new Map<number, "clue" | "unlock">();
   private readonly utteranceOrder = new Map<number, number>();
   private readonly utteranceEpoch = new Map<number, number>();
+  private readonly utteranceTiming = new Map<
+    number,
+    BookingTimingSpeechMetadata
+  >();
   private readonly unpositionedUtterances = new Set<number>();
-  private readonly utteranceParts = new Map<number, Map<number, string>>();
+  private readonly utteranceParts = new Map<number, Map<number, Set<string>>>();
+  private readonly utteranceClueObserved = new Set<number>();
   private readonly utteranceFailedParts = new Map<number, Set<number>>();
   private inProgressChunkHasClue = false;
   private currentUtterance = "";
@@ -273,10 +287,15 @@ export class BookingTimingIntentTracker {
     const partIndex = this.normalizePartIndex(contentIndex);
     let parts = this.utteranceParts.get(seq);
     if (!parts) {
-      parts = new Map<number, string>();
+      parts = new Map<number, Set<string>>();
       this.utteranceParts.set(seq, parts);
     }
-    parts.set(partIndex, transcript);
+    let variants = parts.get(partIndex);
+    if (!variants) {
+      variants = new Set<string>();
+      parts.set(partIndex, variants);
+    }
+    variants.add(transcript);
     const failedParts = this.utteranceFailedParts.get(seq);
     if (failedParts) {
       failedParts.delete(partIndex);
@@ -378,6 +397,57 @@ export class BookingTimingIntentTracker {
       : 0;
   }
 
+  updateUtteranceTiming(
+    utteranceSeq: number,
+    speechTiming: BookingTimingSpeechMetadata,
+    epoch?: number,
+  ): void {
+    if (!Number.isSafeInteger(utteranceSeq) || utteranceSeq <= 0) {
+      return;
+    }
+    if (utteranceSeq > this.highestSeq) {
+      this.highestSeq = utteranceSeq;
+    }
+    const sanitized = this.sanitizeSpeechTiming(speechTiming);
+    this.utteranceTiming.set(utteranceSeq, sanitized);
+    this.unpositionedUtterances.delete(utteranceSeq);
+    if (
+      typeof epoch === "number" &&
+      Number.isSafeInteger(epoch) &&
+      epoch >= 0
+    ) {
+      this.utteranceEpoch.set(utteranceSeq, epoch);
+    }
+    this.recomputeNeedsClarification();
+  }
+
+  private sanitizeSpeechTiming(
+    speechTiming: BookingTimingSpeechMetadata,
+  ): BookingTimingSpeechMetadata {
+    return {
+      ...(typeof speechTiming.audioStartMs === "number" &&
+      Number.isFinite(speechTiming.audioStartMs) &&
+      speechTiming.audioStartMs >= 0
+        ? { audioStartMs: speechTiming.audioStartMs }
+        : {}),
+      ...(typeof speechTiming.audioEndMs === "number" &&
+      Number.isFinite(speechTiming.audioEndMs) &&
+      speechTiming.audioEndMs >= 0
+        ? { audioEndMs: speechTiming.audioEndMs }
+        : {}),
+      ...(typeof speechTiming.startOrder === "number" &&
+      Number.isSafeInteger(speechTiming.startOrder) &&
+      speechTiming.startOrder > 0
+        ? { startOrder: speechTiming.startOrder }
+        : {}),
+      ...(typeof speechTiming.stopOrder === "number" &&
+      Number.isSafeInteger(speechTiming.stopOrder) &&
+      speechTiming.stopOrder > 0
+        ? { stopOrder: speechTiming.stopOrder }
+        : {}),
+    };
+  }
+
   private recordUtterancePositionMetadata(
     seq: number,
     options?: BookingTimingUtteranceOptions,
@@ -389,8 +459,16 @@ export class BookingTimingIntentTracker {
     ) {
       this.utteranceEpoch.set(seq, options.epoch);
     }
+    if (options?.speechTiming !== undefined) {
+      this.utteranceTiming.set(
+        seq,
+        this.sanitizeSpeechTiming(options.speechTiming),
+      );
+      this.unpositionedUtterances.delete(seq);
+      return;
+    }
     if (options?.positioned === false) {
-      if (!this.utteranceOrder.has(seq)) {
+      if (!this.utteranceOrder.has(seq) && !this.utteranceTiming.has(seq)) {
         this.unpositionedUtterances.add(seq);
       }
     } else if (options?.positioned === true) {
@@ -405,22 +483,38 @@ export class BookingTimingIntentTracker {
       return;
     }
     const sortedParts = [...parts.entries()].sort((a, b) => a[0] - b[0]);
+    const hasConflict = sortedParts.some(([, variants]) => variants.size > 1);
+    if (hasConflict) {
+      const isClue =
+        this.utteranceClueObserved.has(seq) ||
+        this.hasClueInPartVariants(sortedParts);
+      if (isClue) {
+        this.utteranceClueObserved.add(seq);
+        this.decisiveUtterances.set(seq, "clue");
+      } else {
+        this.decisiveUtterances.delete(seq);
+      }
+      return;
+    }
     const maxPartIndex = sortedParts[sortedParts.length - 1]![0];
     const hasGap = sortedParts.length !== maxPartIndex + 1;
     const failedParts = this.utteranceFailedParts.get(seq);
     const hasFailedPart = failedParts !== undefined && failedParts.size > 0;
     let merged = "";
     let prevIndex = -1;
-    for (const [idx, text] of sortedParts) {
+    for (const [idx, variants] of sortedParts) {
       if (prevIndex >= 0 && idx !== prevIndex + 1) {
         merged += "\n";
       }
-      merged += text;
+      merged += variants.values().next().value!;
       prevIndex = idx;
     }
     const isUnlock =
       !hasGap && !hasFailedPart && isExplicitImmediateUnlock(merged);
     const isClue = hasFutureTimingClue(merged);
+    if (isClue) {
+      this.utteranceClueObserved.add(seq);
+    }
     if (isUnlock) {
       this.decisiveUtterances.set(seq, "unlock");
     } else if (isClue) {
@@ -428,6 +522,69 @@ export class BookingTimingIntentTracker {
     } else {
       this.decisiveUtterances.delete(seq);
     }
+  }
+
+  private hasClueInPartVariants(
+    sortedParts: ReadonlyArray<readonly [number, Set<string>]>,
+  ): boolean {
+    const runs: string[][][] = [];
+    let currentRun: string[][] = [];
+    let prevIndex = -1;
+    for (const [idx, variants] of sortedParts) {
+      const list = [...variants];
+      if (prevIndex >= 0 && idx !== prevIndex + 1) {
+        if (currentRun.length > 0) runs.push(currentRun);
+        currentRun = [];
+      }
+      currentRun.push(list);
+      prevIndex = idx;
+    }
+    if (currentRun.length > 0) runs.push(currentRun);
+
+    for (const run of runs) {
+      for (const variants of run) {
+        for (const text of variants) {
+          if (hasFutureTimingClue(text)) return true;
+        }
+      }
+      if (run.length < 2) continue;
+      if (hasFutureTimingClue(run.map((v) => v[0]!).join(""))) return true;
+      if (hasFutureTimingClue(run.map((v) => v[v.length - 1]!).join(""))) {
+        return true;
+      }
+
+      let visited = 0;
+      let hitCap = false;
+      const dfs = (pos: number, acc: string): boolean => {
+        if (pos === run.length) {
+          visited += 1;
+          return hasFutureTimingClue(acc);
+        }
+        for (const text of run[pos]!) {
+          if (visited >= MAX_VARIANT_COMBINATIONS) {
+            hitCap = true;
+            return false;
+          }
+          if (dfs(pos + 1, acc + text)) return true;
+        }
+        return false;
+      };
+      if (dfs(0, "")) return true;
+
+      if (hitCap) {
+        let pairChecks = 0;
+        for (let i = 0; i < run.length - 1; i += 1) {
+          for (const a of run[i]!) {
+            for (const b of run[i + 1]!) {
+              if (pairChecks >= MAX_VARIANT_COMBINATIONS) return false;
+              pairChecks += 1;
+              if (hasFutureTimingClue(a + b)) return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
   }
 
   private isAfter(laterSeq: number, earlierSeq: number): boolean {
@@ -442,12 +599,57 @@ export class BookingTimingIntentTracker {
     ) {
       return false;
     }
+    const laterTiming = this.utteranceTiming.get(laterSeq);
+    const earlierTiming = this.utteranceTiming.get(earlierSeq);
+    if (laterTiming !== undefined || earlierTiming !== undefined) {
+      if (laterTiming === undefined || earlierTiming === undefined) {
+        return false;
+      }
+      return this.isSpeechTimingAfter(laterTiming, earlierTiming);
+    }
     const laterOrder = this.utteranceOrder.get(laterSeq) ?? laterSeq;
     const earlierOrder = this.utteranceOrder.get(earlierSeq) ?? earlierSeq;
     return (
       laterOrder > earlierOrder ||
       (laterOrder === earlierOrder && laterSeq > earlierSeq)
     );
+  }
+
+  private isSpeechTimingAfter(
+    later: BookingTimingSpeechMetadata,
+    earlier: BookingTimingSpeechMetadata,
+  ): boolean {
+    const startTimeCmp =
+      later.audioStartMs !== undefined && earlier.audioStartMs !== undefined
+        ? Math.sign(later.audioStartMs - earlier.audioStartMs)
+        : undefined;
+    const endTimeCmp =
+      later.audioEndMs !== undefined && earlier.audioEndMs !== undefined
+        ? Math.sign(later.audioEndMs - earlier.audioEndMs)
+        : undefined;
+    const stopOrderCmp =
+      later.stopOrder !== undefined && earlier.stopOrder !== undefined
+        ? Math.sign(later.stopOrder - earlier.stopOrder)
+        : undefined;
+
+    if (startTimeCmp !== undefined && endTimeCmp !== undefined) {
+      if (startTimeCmp < 0 || endTimeCmp < 0) return false;
+      if (startTimeCmp > 0 || endTimeCmp > 0) return true;
+      return stopOrderCmp !== undefined && stopOrderCmp > 0;
+    }
+    if (startTimeCmp !== undefined) {
+      if (startTimeCmp < 0) return false;
+      if (startTimeCmp > 0) {
+        return stopOrderCmp === undefined || stopOrderCmp > 0;
+      }
+      return stopOrderCmp !== undefined && stopOrderCmp > 0;
+    }
+    if (endTimeCmp !== undefined) {
+      if (endTimeCmp < 0) return false;
+      if (endTimeCmp > 0) return true;
+      return stopOrderCmp !== undefined && stopOrderCmp > 0;
+    }
+    return stopOrderCmp !== undefined && stopOrderCmp > 0;
   }
 
   private recomputeNeedsClarification(): void {
@@ -489,8 +691,10 @@ export class BookingTimingIntentTracker {
     this.decisiveUtterances.clear();
     this.utteranceOrder.clear();
     this.utteranceEpoch.clear();
+    this.utteranceTiming.clear();
     this.unpositionedUtterances.clear();
     this.utteranceParts.clear();
+    this.utteranceClueObserved.clear();
     this.utteranceFailedParts.clear();
     this.endUtterance();
   }

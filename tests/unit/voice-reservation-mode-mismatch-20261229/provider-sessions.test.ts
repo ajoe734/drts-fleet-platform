@@ -2928,4 +2928,496 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: OpenAiRealtimeDuplexSession 
       reconnFail.session.terminate();
     }
   });
+
+  it("retains clues and negations across conflicting same-item same-index OpenAI redeliveries (Codex f36587593a Finding 1)", async () => {
+    const startAt = (
+      rig: ReturnType<typeof createOpenAiRig>,
+      wire: WireDouble,
+      itemId: string,
+      audioStartMs: number,
+    ) => {
+      rig.sendServer(wire, {
+        type: "input_audio_buffer.speech_started",
+        audio_start_ms: audioStartMs,
+        item_id: itemId,
+      });
+    };
+    const stopAt = (
+      rig: ReturnType<typeof createOpenAiRig>,
+      wire: WireDouble,
+      itemId: string,
+      audioEndMs: number,
+    ) => {
+      rig.sendServer(wire, {
+        type: "input_audio_buffer.speech_stopped",
+        audio_end_ms: audioEndMs,
+        item_id: itemId,
+      });
+    };
+
+    // Primary repro + overwrite variants (neutral, empty string, immediate)
+    for (const [label, second] of [
+      ["neutral", "從台北車站上車"],
+      ["empty", ""],
+      ["immediate", "現在就要"],
+    ] as const) {
+      const rig = createOpenAiRig(true);
+      try {
+        const wire = await rig.connect(`oai-f365-1-${label}`);
+        startAt(rig, wire, "u1", 0);
+        stopAt(rig, wire, "u1", 1000);
+        rig.transcribe(wire, "u1", "明天", 0);
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        rig.transcribe(wire, "u1", second, 0);
+        expect(
+          rig.session
+            .getLatestUtteranceRefs()
+            .map((r) => [r.inputItemId, r.inputSequence]),
+          label,
+        ).toEqual([["u1", 1]]);
+        rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        rig.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        startAt(rig, wire, "u2", 2000);
+        stopAt(rig, wire, "u2", 3000);
+        rig.transcribe(wire, "u2", "現在就要", 0);
+        rig.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+        expect(
+          rig.proposals().map((p) => p.callId),
+          label,
+        ).toEqual(["c4"]);
+        expect(
+          rig.functionOutputs(wire).map((o) => [o.call_id, o.response.outcome]),
+          label,
+        ).toEqual([
+          ["c1", "needs_input"],
+          ["c2", "needs_input"],
+          ["c3", "needs_input"],
+        ]);
+      } finally {
+        rig.session.terminate();
+      }
+    }
+
+    // Both completed before c1
+    const bothBefore = createOpenAiRig(true);
+    try {
+      const wire = await bothBefore.connect("oai-f365-1-both-before");
+      startAt(bothBefore, wire, "u1", 0);
+      stopAt(bothBefore, wire, "u1", 1000);
+      bothBefore.transcribe(wire, "u1", "明天", 0);
+      bothBefore.transcribe(wire, "u1", "從台北車站上車", 0);
+      bothBefore.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      bothBefore.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      bothBefore.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(bothBefore, wire, "u2", 2000);
+      stopAt(bothBefore, wire, "u2", 3000);
+      bothBefore.transcribe(wire, "u2", "現在就要", 0);
+      bothBefore.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(bothBefore.proposals().map((p) => p.callId)).toEqual(["c4"]);
+      expect(
+        bothBefore
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+      ]);
+    } finally {
+      bothBefore.session.terminate();
+    }
+
+    // Split clue overwrite (part 1 and part 0)
+    for (const [label, idx] of [
+      ["part1", 1],
+      ["part0", 0],
+    ] as const) {
+      const split = createOpenAiRig(true);
+      try {
+        const wire = await split.connect(`oai-f365-1-split-${label}`);
+        startAt(split, wire, "u1", 0);
+        stopAt(split, wire, "u1", 1000);
+        split.transcribe(wire, "u1", "明", 0);
+        split.transcribe(wire, "u1", "天", 1);
+        split.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        split.transcribe(wire, "u1", "好", idx);
+        split.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        split.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        startAt(split, wire, "u2", 2000);
+        stopAt(split, wire, "u2", 3000);
+        split.transcribe(wire, "u2", "現在就要", 0);
+        split.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+        expect(
+          split.proposals().map((p) => p.callId),
+          label,
+        ).toEqual(["c4"]);
+        expect(
+          split
+            .functionOutputs(wire)
+            .map((o) => [o.call_id, o.response.outcome]),
+          label,
+        ).toEqual([
+          ["c1", "needs_input"],
+          ["c2", "needs_input"],
+          ["c3", "needs_input"],
+        ]);
+      } finally {
+        split.session.terminate();
+      }
+    }
+
+    // Reverse late clue on u1 (neutral/immediate -> "明天")
+    for (const [label, first] of [
+      ["neutral-first", "從台北車站上車"],
+      ["immediate-first", "現在就要"],
+    ] as const) {
+      const revClue = createOpenAiRig(true);
+      try {
+        const wire = await revClue.connect(`oai-f365-1-rev-${label}`);
+        startAt(revClue, wire, "u1", 0);
+        stopAt(revClue, wire, "u1", 1000);
+        revClue.transcribe(wire, "u1", first, 0);
+        revClue.transcribe(wire, "u1", "明天", 0);
+        revClue.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        revClue.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        revClue.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        startAt(revClue, wire, "u2", 2000);
+        stopAt(revClue, wire, "u2", 3000);
+        revClue.transcribe(wire, "u2", "現在就要", 0);
+        revClue.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+        expect(
+          revClue.proposals().map((p) => p.callId),
+          label,
+        ).toEqual(["c4"]);
+      } finally {
+        revClue.session.terminate();
+      }
+    }
+
+    // Post-clue negation overwrite on u2
+    const negOverwrite = createOpenAiRig(true);
+    try {
+      const wire = await negOverwrite.connect("oai-f365-1-neg");
+      startAt(negOverwrite, wire, "u1", 0);
+      stopAt(negOverwrite, wire, "u1", 1000);
+      negOverwrite.transcribe(wire, "u1", "明天", 0);
+      negOverwrite.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(negOverwrite, wire, "u2", 2000);
+      stopAt(negOverwrite, wire, "u2", 3000);
+      negOverwrite.transcribe(wire, "u2", "不是要你馬上派車", 0);
+      negOverwrite.transcribe(wire, "u2", "馬上派車", 0);
+      negOverwrite.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      negOverwrite.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(negOverwrite, wire, "u3", 4000);
+      stopAt(negOverwrite, wire, "u3", 5000);
+      negOverwrite.transcribe(wire, "u3", "現在就要", 0);
+      negOverwrite.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(negOverwrite.proposals().map((p) => p.callId)).toEqual(["c4"]);
+      expect(
+        negOverwrite
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+      ]);
+    } finally {
+      negOverwrite.session.terminate();
+    }
+
+    // Controls: identical content redelivery, same event_id, cross-index, failed->complete, no-clue neutral conflict
+    const controls = createOpenAiRig(true);
+    try {
+      const wire = await controls.connect("oai-f365-1-ctrl-same-id");
+      startAt(controls, wire, "u1", 0);
+      stopAt(controls, wire, "u1", 1000);
+      wire.message({
+        event_id: "fixed_evt_1",
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "u1",
+        content_index: 0,
+        transcript: "明天",
+      });
+      wire.message({
+        event_id: "fixed_evt_1",
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "u1",
+        content_index: 0,
+        transcript: "從台北車站上車",
+      });
+      controls.transcribe(wire, "u1", "明天", 0);
+      controls.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(controls, wire, "u2", 2000);
+      stopAt(controls, wire, "u2", 3000);
+      controls.transcribe(wire, "u2", "現在就要", 0);
+      controls.transcribe(wire, "u2", "現在就要", 0);
+      controls.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(controls.proposals().map((p) => p.callId)).toEqual(["c2"]);
+      expect(
+        controls
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([["c1", "needs_input"]]);
+    } finally {
+      controls.session.terminate();
+    }
+
+    const crossIdx = createOpenAiRig(true);
+    try {
+      const wire = await crossIdx.connect("oai-f365-1-ctrl-cross");
+      startAt(crossIdx, wire, "u1", 0);
+      stopAt(crossIdx, wire, "u1", 1000);
+      crossIdx.transcribe(wire, "u1", "明天", 0);
+      crossIdx.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(crossIdx, wire, "u2", 2000);
+      stopAt(crossIdx, wire, "u2", 3000);
+      crossIdx.transcribe(wire, "u2", "不要", 0);
+      crossIdx.transcribe(wire, "u2", "預約，現在就要", 1);
+      crossIdx.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(crossIdx.proposals().map((p) => p.callId)).toEqual(["c2"]);
+    } finally {
+      crossIdx.session.terminate();
+    }
+
+    const failThenFill = createOpenAiRig(true);
+    try {
+      const wire = await failThenFill.connect("oai-f365-1-ctrl-fail");
+      startAt(failThenFill, wire, "u1", 0);
+      stopAt(failThenFill, wire, "u1", 1000);
+      failThenFill.transcribe(wire, "u1", "明天", 0);
+      failThenFill.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(failThenFill, wire, "u2", 2000);
+      stopAt(failThenFill, wire, "u2", 3000);
+      failThenFill.sendServer(wire, {
+        type: "conversation.item.input_audio_transcription.failed",
+        item_id: "u2",
+        content_index: 1,
+        error: { type: "server_error", message: "asr failed" },
+      });
+      failThenFill.transcribe(wire, "u2", "現在", 0);
+      failThenFill.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      failThenFill.transcribe(wire, "u2", "就要", 1);
+      failThenFill.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(failThenFill.proposals().map((p) => p.callId)).toEqual(["c3"]);
+    } finally {
+      failThenFill.session.terminate();
+    }
+
+    const neutralCtrl = createOpenAiRig(true);
+    try {
+      const wire = await neutralCtrl.connect("oai-f365-1-ctrl-neutral");
+      startAt(neutralCtrl, wire, "u1", 0);
+      stopAt(neutralCtrl, wire, "u1", 1000);
+      neutralCtrl.transcribe(wire, "u1", "從台北車站上車", 0);
+      neutralCtrl.transcribe(wire, "u1", "到松山機場", 0);
+      neutralCtrl.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(neutralCtrl.proposals().map((p) => p.callId)).toEqual(["c1"]);
+    } finally {
+      neutralCtrl.session.terminate();
+    }
+  });
+
+  it("compares OpenAI speech timing on shared basis without mixing audioStartMs and audioEndMs (Codex f36587593a Finding 2)", async () => {
+    const audio160 = Buffer.alloc(160, 0x7f).toString("base64");
+    const startAt = (
+      rig: ReturnType<typeof createOpenAiRig>,
+      wire: WireDouble,
+      itemId: string,
+      audioStartMs: number,
+    ) => {
+      rig.sendServer(wire, {
+        type: "input_audio_buffer.speech_started",
+        audio_start_ms: audioStartMs,
+        item_id: itemId,
+      });
+    };
+    const stopAt = (
+      rig: ReturnType<typeof createOpenAiRig>,
+      wire: WireDouble,
+      itemId: string,
+      audioEndMs: number,
+    ) => {
+      rig.sendServer(wire, {
+        type: "input_audio_buffer.speech_stopped",
+        audio_end_ms: audioEndMs,
+        item_id: itemId,
+      });
+    };
+
+    // Primary repro (without and with model audio): stop(u1,1000) -> start(u2,900) -> stop(u2,2000)
+    for (const withAudio of [false, true]) {
+      const rig = createOpenAiRig(true);
+      try {
+        const wire = await rig.connect(`oai-f365-2-fwd-${withAudio}`);
+        stopAt(rig, wire, "u1", 1000);
+        startAt(rig, wire, "u2", 900);
+        stopAt(rig, wire, "u2", 2000);
+        rig.transcribe(wire, "u2", "明天");
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        if (withAudio) rig.playModelAudio(wire, audio160);
+        expect(
+          rig.session
+            .getLatestUtteranceRefs()
+            .map((r) => [r.inputItemId, r.inputSequence]),
+        ).toEqual([
+          ["u1", 1],
+          ["u2", 2],
+        ]);
+        rig.transcribe(wire, "u1", "現在就要");
+        rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        startAt(rig, wire, "u1", 0);
+        rig.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        startAt(rig, wire, "u3", 4000);
+        stopAt(rig, wire, "u3", 5000);
+        rig.transcribe(wire, "u3", "現在就要");
+        rig.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals().map((p) => p.callId)).toEqual(["c4"]);
+        expect(
+          rig.functionOutputs(wire).map((o) => [o.call_id, o.response.outcome]),
+        ).toEqual([
+          ["c1", "needs_input"],
+          ["c2", "needs_input"],
+          ["c3", "needs_input"],
+        ]);
+      } finally {
+        rig.session.terminate();
+      }
+    }
+
+    // Reverse 900..2000: u1="明天" -> c1 -> u2="現在就要" -> c2 allowed immediately
+    const revOverlap = createOpenAiRig(true);
+    try {
+      const wire = await revOverlap.connect("oai-f365-2-rev");
+      stopAt(revOverlap, wire, "u1", 1000);
+      startAt(revOverlap, wire, "u2", 900);
+      stopAt(revOverlap, wire, "u2", 2000);
+      revOverlap.transcribe(wire, "u1", "明天");
+      revOverlap.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      revOverlap.transcribe(wire, "u2", "現在就要");
+      revOverlap.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(revOverlap.proposals().map((p) => p.callId)).toEqual(["c2"]);
+      expect(
+        revOverlap
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([["c1", "needs_input"]]);
+    } finally {
+      revOverlap.session.terminate();
+    }
+
+    // Equal-timestamp 0/1000 repro (forward + reverse)
+    const tieFwd = createOpenAiRig(true);
+    try {
+      const wire = await tieFwd.connect("oai-f365-2-tie-fwd");
+      tieFwd.speechStop(wire, "u1");
+      tieFwd.speechStart(wire, "u2");
+      tieFwd.speechStop(wire, "u2");
+      tieFwd.transcribe(wire, "u2", "明天");
+      tieFwd.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      tieFwd.transcribe(wire, "u1", "現在就要");
+      tieFwd.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      tieFwd.speechStart(wire, "u1");
+      tieFwd.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      tieFwd.speechStart(wire, "u3");
+      tieFwd.speechStop(wire, "u3");
+      tieFwd.transcribe(wire, "u3", "現在就要");
+      tieFwd.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(tieFwd.proposals().map((p) => p.callId)).toEqual(["c4"]);
+      expect(
+        tieFwd
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+      ]);
+    } finally {
+      tieFwd.session.terminate();
+    }
+
+    const tieRev = createOpenAiRig(true);
+    try {
+      const wire = await tieRev.connect("oai-f365-2-tie-rev");
+      tieRev.speechStop(wire, "u1");
+      tieRev.speechStart(wire, "u2");
+      tieRev.speechStop(wire, "u2");
+      tieRev.transcribe(wire, "u1", "明天");
+      tieRev.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      tieRev.transcribe(wire, "u2", "現在就要");
+      tieRev.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(tieRev.proposals().map((p) => p.callId)).toEqual(["c2"]);
+      expect(
+        tieRev
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([["c1", "needs_input"]]);
+    } finally {
+      tieRev.session.terminate();
+    }
+
+    // Controls: start(u1,0) sent first, and u2=2000..3000
+    const startFirst = createOpenAiRig(true);
+    try {
+      const wire = await startFirst.connect("oai-f365-2-start-first");
+      startAt(startFirst, wire, "u1", 0);
+      stopAt(startFirst, wire, "u1", 1000);
+      startAt(startFirst, wire, "u2", 900);
+      stopAt(startFirst, wire, "u2", 2000);
+      startFirst.transcribe(wire, "u2", "明天");
+      startFirst.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      startFirst.transcribe(wire, "u1", "現在就要");
+      startFirst.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      startFirst.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(startFirst, wire, "u3", 4000);
+      stopAt(startFirst, wire, "u3", 5000);
+      startFirst.transcribe(wire, "u3", "現在就要");
+      startFirst.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(startFirst.proposals().map((p) => p.callId)).toEqual(["c4"]);
+    } finally {
+      startFirst.session.terminate();
+    }
+
+    const disjoint = createOpenAiRig(true);
+    try {
+      const wire = await disjoint.connect("oai-f365-2-disjoint");
+      stopAt(disjoint, wire, "u1", 1000);
+      startAt(disjoint, wire, "u2", 2000);
+      stopAt(disjoint, wire, "u2", 3000);
+      disjoint.transcribe(wire, "u2", "明天");
+      disjoint.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      disjoint.transcribe(wire, "u1", "現在就要");
+      disjoint.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(disjoint, wire, "u1", 0);
+      disjoint.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(disjoint, wire, "u3", 4000);
+      stopAt(disjoint, wire, "u3", 5000);
+      disjoint.transcribe(wire, "u3", "現在就要");
+      disjoint.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(disjoint.proposals().map((p) => p.callId)).toEqual(["c4"]);
+    } finally {
+      disjoint.session.terminate();
+    }
+
+    // Disjoint partial timing: stop(u1,1000) + start(u2,900|2000) stays uncertain in both directions until shared basis arrives
+    for (const u2Start of [900, 2000]) {
+      const partialRev = createOpenAiRig(true);
+      try {
+        const wire = await partialRev.connect(`oai-f365-2-partial-${u2Start}`);
+        stopAt(partialRev, wire, "u1", 1000);
+        startAt(partialRev, wire, "u2", u2Start);
+        partialRev.transcribe(wire, "u1", "明天");
+        partialRev.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        partialRev.transcribe(wire, "u2", "現在就要");
+        partialRev.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        expect(partialRev.proposals()).toHaveLength(0);
+        stopAt(partialRev, wire, "u2", u2Start + 1000);
+        partialRev.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        expect(partialRev.proposals().map((p) => p.callId)).toEqual(["c3"]);
+      } finally {
+        partialRev.session.terminate();
+      }
+    }
+  });
 });

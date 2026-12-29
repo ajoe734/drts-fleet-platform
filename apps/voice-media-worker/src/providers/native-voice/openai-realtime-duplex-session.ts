@@ -5,7 +5,10 @@ import {
   type VoiceVerificationMethod,
 } from "@drts/contracts";
 import { VoiceMediaProviderError } from "../../media-provider";
-import { BookingTimingIntentTracker } from "./booking-timing-intent";
+import {
+  BookingTimingIntentTracker,
+  type BookingTimingSpeechMetadata,
+} from "./booking-timing-intent";
 import {
   buildMainDialogueSystemInstructions,
   type VoiceClock,
@@ -1201,42 +1204,36 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     return entry;
   }
 
-  private syncTimingUtteranceOrder(): void {
-    const timed: Array<{
-      seq: number;
-      audioStartMs?: number;
-      audioEndMs?: number;
-      startOrder?: number;
-      stopOrder?: number;
-    }> = [];
-    for (const entry of this.timingUtterancesByItem.values()) {
-      if (entry.startOrder !== undefined || entry.stopOrder !== undefined) {
-        timed.push(entry);
-      }
-    }
-    if (timed.length === 0) return;
-    timed.sort((a, b) => {
-      const aPrimary =
-        a.audioStartMs ?? a.audioEndMs ?? Number.POSITIVE_INFINITY;
-      const bPrimary =
-        b.audioStartMs ?? b.audioEndMs ?? Number.POSITIVE_INFINITY;
-      if (aPrimary !== bPrimary) return aPrimary - bPrimary;
-      const aEnd = a.audioEndMs ?? Number.POSITIVE_INFINITY;
-      const bEnd = b.audioEndMs ?? Number.POSITIVE_INFINITY;
-      if (aEnd !== bEnd) return aEnd - bEnd;
-      const aStop = a.stopOrder ?? Number.POSITIVE_INFINITY;
-      const bStop = b.stopOrder ?? Number.POSITIVE_INFINITY;
-      if (aStop !== bStop) return aStop - bStop;
-      const aStart = a.startOrder ?? Number.POSITIVE_INFINITY;
-      const bStart = b.startOrder ?? Number.POSITIVE_INFINITY;
-      if (aStart !== bStart) return aStart - bStart;
-      return a.seq - b.seq;
-    });
-    const updates: Array<readonly [number, number]> = timed.map(
-      (entry, index) => [entry.seq, index + 1],
-    );
-    this.bookingTimingIntent.updateUtteranceOrders(
-      updates,
+  private toSpeechTiming(entry: {
+    audioStartMs?: number;
+    audioEndMs?: number;
+    startOrder?: number;
+    stopOrder?: number;
+  }): BookingTimingSpeechMetadata {
+    return {
+      ...(entry.audioStartMs !== undefined
+        ? { audioStartMs: entry.audioStartMs }
+        : {}),
+      ...(entry.audioEndMs !== undefined
+        ? { audioEndMs: entry.audioEndMs }
+        : {}),
+      ...(entry.startOrder !== undefined
+        ? { startOrder: entry.startOrder }
+        : {}),
+      ...(entry.stopOrder !== undefined ? { stopOrder: entry.stopOrder } : {}),
+    };
+  }
+
+  private syncTimingUtterance(entry: {
+    seq: number;
+    audioStartMs?: number;
+    audioEndMs?: number;
+    startOrder?: number;
+    stopOrder?: number;
+  }): void {
+    this.bookingTimingIntent.updateUtteranceTiming(
+      entry.seq,
+      this.toSpeechTiming(entry),
       this.connectGeneration,
     );
   }
@@ -1481,17 +1478,19 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           typeof event.item_id === "string" && event.item_id.length > 0
             ? this.ensureTimingUtterance(event.item_id)
             : undefined;
-        const positioned =
-          timing !== undefined &&
-          (timing.startOrder !== undefined || timing.stopOrder !== undefined);
         this.bookingTimingIntent.recordUtterance(
           event.transcript,
           timing?.seq,
           event.content_index,
-          {
-            epoch: this.connectGeneration,
-            positioned,
-          },
+          timing !== undefined
+            ? {
+                epoch: this.connectGeneration,
+                speechTiming: this.toSpeechTiming(timing),
+              }
+            : {
+                epoch: this.connectGeneration,
+                positioned: false,
+              },
         );
         this.emit({
           kind: "input_transcript",
@@ -1512,9 +1511,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
             event.content_index,
             {
               epoch: this.connectGeneration,
-              positioned:
-                timing.startOrder !== undefined ||
-                timing.stopOrder !== undefined,
+              speechTiming: this.toSpeechTiming(timing),
             },
           );
         }
@@ -1652,7 +1649,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           ) {
             timing.audioStartMs = event.audio_start_ms;
           }
-          this.syncTimingUtteranceOrder();
+          this.syncTimingUtterance(timing);
         }
         this.emit({ kind: "input_speech_started", itemId: event.item_id });
         return;
@@ -1670,7 +1667,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           ) {
             timing.audioEndMs = event.audio_end_ms;
           }
-          this.syncTimingUtteranceOrder();
+          this.syncTimingUtterance(timing);
         }
         this.recordUtteranceRef(event.item_id);
         this.emit({ kind: "input_speech_stopped", itemId: event.item_id });

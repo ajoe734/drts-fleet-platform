@@ -1056,4 +1056,321 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker (
     resetTracker.recordUtterance("現在", 2, 0);
     expect(resetTracker.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
   });
+
+  it("retains clues and negations across conflicting same-index redeliveries (Codex f36587593a Finding 1)", () => {
+    // Primary overwrite variants: neutral, empty string, immediate
+    for (const [label, second] of [
+      ["neutral", "從台北車站上車"],
+      ["empty", ""],
+      ["immediate", "現在就要"],
+    ] as const) {
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance("明天", 1, 0);
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome, label).toBe(
+        "needs_input",
+      );
+      tracker.recordUtterance(second, 1, 0);
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome, label).toBe(
+        "needs_input",
+      );
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome, label).toBe(
+        "needs_input",
+      );
+      tracker.recordUtterance("現在就要", 2, 0);
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c4"), label).toBeNull();
+    }
+
+    // Both completed before c1
+    const bothBefore = new BookingTimingIntentTracker();
+    bothBefore.recordUtterance("明天", 1, 0);
+    bothBefore.recordUtterance("從台北車站上車", 1, 0);
+    expect(bothBefore.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(bothBefore.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    bothBefore.recordUtterance("現在就要", 2, 0);
+    expect(bothBefore.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
+
+    // Split clue overwrite (replace part 1 or part 0 with "好")
+    for (const [label, idx] of [
+      ["overwrite part 1", 1],
+      ["overwrite part 0", 0],
+    ] as const) {
+      const split = new BookingTimingIntentTracker();
+      split.recordUtterance("明", 1, 0);
+      split.recordUtterance("天", 1, 1);
+      split.recordUtterance("好", 1, idx);
+      expect(split.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome, label).toBe(
+        "needs_input",
+      );
+      expect(split.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome, label).toBe(
+        "needs_input",
+      );
+      split.recordUtterance("現在就要", 2, 0);
+      expect(split.checkToolCall(ON_DEMAND_CALL, "c4"), label).toBeNull();
+    }
+
+    // Reverse late single-index clue
+    for (const [label, first] of [
+      ["neutral then clue", "從台北車站上車"],
+      ["immediate then clue", "現在就要"],
+    ] as const) {
+      const revClue = new BookingTimingIntentTracker();
+      revClue.recordUtterance(first, 1, 0);
+      revClue.recordUtterance("明天", 1, 0);
+      expect(revClue.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome, label).toBe(
+        "needs_input",
+      );
+      expect(revClue.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome, label).toBe(
+        "needs_input",
+      );
+      revClue.recordUtterance("現在就要", 2, 0);
+      expect(revClue.checkToolCall(ON_DEMAND_CALL, "c4"), label).toBeNull();
+    }
+
+    // Reverse late split clue
+    const revSplitClue = new BookingTimingIntentTracker();
+    revSplitClue.recordUtterance("明", 1, 0);
+    revSplitClue.recordUtterance("好", 1, 1);
+    expect(revSplitClue.checkToolCall(ON_DEMAND_CALL, "c0")).toBeNull();
+    revSplitClue.recordUtterance("天", 1, 1);
+    expect(revSplitClue.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    revSplitClue.recordUtterance("現在就要", 2, 0);
+    expect(revSplitClue.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
+
+    // Gap control: (0,"明") + (2,"天") + (0,"好") must NOT fuse across missing index 1
+    const gapCtrl = new BookingTimingIntentTracker();
+    gapCtrl.recordUtterance("明", 1, 0);
+    gapCtrl.recordUtterance("天", 1, 2);
+    gapCtrl.recordUtterance("好", 1, 0);
+    expect(gapCtrl.checkToolCall(ON_DEMAND_CALL, "c1")).toBeNull();
+
+    // Post-clue negation overwrite on u2
+    const negOverwrite = new BookingTimingIntentTracker();
+    negOverwrite.recordUtterance("明天", 1, 0);
+    expect(negOverwrite.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    negOverwrite.recordUtterance("不是要你馬上派車", 2, 0);
+    negOverwrite.recordUtterance("馬上派車", 2, 0);
+    expect(negOverwrite.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(negOverwrite.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+    negOverwrite.recordUtterance("現在就要", 3, 0);
+    expect(negOverwrite.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
+
+    // Reverse negation on u2: immediate then negated immediate
+    const negRev = new BookingTimingIntentTracker();
+    negRev.recordUtterance("明天", 1, 0);
+    negRev.recordUtterance("馬上派車", 2, 0);
+    expect(negRev.checkToolCall(ON_DEMAND_CALL, "c1")).toBeNull();
+    negRev.recordUtterance("不是要你馬上派車", 2, 0);
+    expect(negRev.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    negRev.recordUtterance("現在就要", 3, 0);
+    expect(negRev.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
+
+    // Split negation overwrite on u2
+    const splitNeg = new BookingTimingIntentTracker();
+    splitNeg.recordUtterance("明天", 1, 0);
+    splitNeg.recordUtterance("不是要你", 2, 0);
+    splitNeg.recordUtterance("馬上派車", 2, 1);
+    splitNeg.recordUtterance("好", 2, 0);
+    expect(splitNeg.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(splitNeg.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+    splitNeg.recordUtterance("現在就要", 3, 0);
+    expect(splitNeg.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
+
+    // Controls: identical content redeliveries stay idempotent (clue locks, unlock still unlocks)
+    const dupUnlock = new BookingTimingIntentTracker();
+    dupUnlock.recordUtterance("明天", 1, 0);
+    dupUnlock.recordUtterance("明天", 1, 0);
+    expect(dupUnlock.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    dupUnlock.recordUtterance("現在就要", 2, 0);
+    dupUnlock.recordUtterance("現在就要", 2, 0);
+    expect(dupUnlock.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+
+    const dupExc = new BookingTimingIntentTracker();
+    dupExc.recordUtterance("明天", 1, 0);
+    dupExc.recordUtterance("不要預約，現在就要", 2, 0);
+    dupExc.recordUtterance("不要預約，現在就要", 2, 0);
+    expect(dupExc.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+
+    // Reverse non-conflicting exception unlock must still work
+    const revExc = new BookingTimingIntentTracker();
+    revExc.recordUtterance("明天", 1, 0);
+    revExc.recordUtterance("預約，現在就要", 2, 1);
+    expect(revExc.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    revExc.recordUtterance("不要", 2, 0);
+    expect(revExc.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+
+    // No-clue conflicting neutral does not intervene
+    const neutralConflict = new BookingTimingIntentTracker();
+    neutralConflict.recordUtterance("從台北車站上車", 1, 0);
+    neutralConflict.recordUtterance("到松山機場", 1, 0);
+    expect(neutralConflict.checkToolCall(ON_DEMAND_CALL, "c1")).toBeNull();
+
+    // Reset clears variant and observed-clue state
+    const resetConflict = new BookingTimingIntentTracker();
+    resetConflict.recordUtterance("明天", 1, 0);
+    resetConflict.recordUtterance("從台北車站上車", 1, 0);
+    expect(resetConflict.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    resetConflict.reset();
+    resetConflict.recordUtterance("從台北車站上車", 1, 0);
+    expect(resetConflict.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+  });
+
+  it("compares speech timing on shared basis via updateUtteranceTiming (Codex f36587593a Finding 2)", () => {
+    // stop(u1,1000) vs start(u2,900)+stop(u2,2000): forward stays blocked, reverse unlocks
+    const fwd = new BookingTimingIntentTracker();
+    fwd.recordUtterance("明天", 2, 0, {
+      epoch: 1,
+      speechTiming: {
+        audioStartMs: 900,
+        audioEndMs: 2000,
+        startOrder: 1,
+        stopOrder: 2,
+      },
+    });
+    fwd.recordUtterance("現在就要", 1, 0, {
+      epoch: 1,
+      speechTiming: { audioEndMs: 1000, stopOrder: 1 },
+    });
+    expect(fwd.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    fwd.updateUtteranceTiming(
+      1,
+      { audioStartMs: 0, audioEndMs: 1000, startOrder: 2, stopOrder: 1 },
+      1,
+    );
+    expect(fwd.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+
+    const rev = new BookingTimingIntentTracker();
+    rev.recordUtterance("明天", 1, 0, {
+      epoch: 1,
+      speechTiming: { audioEndMs: 1000, stopOrder: 1 },
+    });
+    rev.recordUtterance("現在就要", 2, 0, {
+      epoch: 1,
+      speechTiming: {
+        audioStartMs: 900,
+        audioEndMs: 2000,
+        startOrder: 1,
+        stopOrder: 2,
+      },
+    });
+    expect(rev.checkToolCall(ON_DEMAND_CALL, "c1")).toBeNull();
+
+    // Contradictory nested overlap (u1=0..2000, u2=900..1500) stays uncertain in both directions
+    const nestedFwd = new BookingTimingIntentTracker();
+    nestedFwd.recordUtterance("明天", 2, 0, {
+      epoch: 1,
+      speechTiming: {
+        audioStartMs: 900,
+        audioEndMs: 1500,
+        startOrder: 2,
+        stopOrder: 1,
+      },
+    });
+    nestedFwd.recordUtterance("現在就要", 1, 0, {
+      epoch: 1,
+      speechTiming: {
+        audioStartMs: 0,
+        audioEndMs: 2000,
+        startOrder: 1,
+        stopOrder: 2,
+      },
+    });
+    expect(nestedFwd.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    const nestedRev = new BookingTimingIntentTracker();
+    nestedRev.recordUtterance("明天", 1, 0, {
+      epoch: 1,
+      speechTiming: {
+        audioStartMs: 0,
+        audioEndMs: 2000,
+        startOrder: 1,
+        stopOrder: 2,
+      },
+    });
+    nestedRev.recordUtterance("現在就要", 2, 0, {
+      epoch: 1,
+      speechTiming: {
+        audioStartMs: 900,
+        audioEndMs: 1500,
+        startOrder: 2,
+        stopOrder: 1,
+      },
+    });
+    expect(nestedRev.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Equal audioStartMs=0 without shared stopOrder stays uncertain (never uses startOrder as tie-breaker)
+    const eqStartNoStop = new BookingTimingIntentTracker();
+    eqStartNoStop.recordUtterance("明天", 1, 0, {
+      epoch: 1,
+      speechTiming: { audioStartMs: 0, startOrder: 1 },
+    });
+    eqStartNoStop.recordUtterance("現在就要", 2, 0, {
+      epoch: 1,
+      speechTiming: { audioStartMs: 0, startOrder: 2 },
+    });
+    expect(eqStartNoStop.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Cross-epoch unlock still clears prior-epoch uncertain clue
+    eqStartNoStop.recordUtterance("現在就要", 3, 0, {
+      epoch: 2,
+      speechTiming: {
+        audioStartMs: 0,
+        audioEndMs: 1000,
+        startOrder: 1,
+        stopOrder: 1,
+      },
+    });
+    expect(eqStartNoStop.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+
+    // Reset clears utteranceTiming
+    const resetTiming = new BookingTimingIntentTracker();
+    resetTiming.recordUtterance("明天", 1, 0, {
+      epoch: 1,
+      speechTiming: { audioStartMs: 0, startOrder: 1 },
+    });
+    resetTiming.recordUtterance("現在就要", 2, 0, {
+      epoch: 1,
+      speechTiming: { audioStartMs: 0, startOrder: 2 },
+    });
+    expect(resetTiming.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    resetTiming.reset();
+    resetTiming.recordUtterance("明天", 1, 0);
+    resetTiming.recordUtterance("現在就要", 2, 0);
+    expect(resetTiming.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+  });
 });
