@@ -202,6 +202,8 @@ for (const [caseId, gaps, ...turns] of [
   ["VA-C10", { utt_c10_01: 2, utt_c10_02: 3 }, "utt_c10_03"],
   ["VA-H01", { utt_h01_02: 2 }, "utt_h01_01"],
   ["VA-M02", { utt_m02_01: 1, utt_m02_02: 2 }, "utt_m02_03"],
+  // Two calls: the taxi one has no recording, so the shuttle one waits too.
+  ["VA-G09", { utt_g09_01: 1 }, "utt_g09_02"],
 ]) {
   test(`${caseId} binds its verified turn and stays blocked on remaining missing turns`, () => {
     const plan = compileCase(caseId, realPlaybackIndex);
