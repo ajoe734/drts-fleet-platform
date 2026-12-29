@@ -146,7 +146,7 @@ export function createNativeToolCallExecutor(
     // only ever lowers a confirm. Every other decision passes unchanged.
     let consented = true;
     if (heard) {
-      consented = isExplicitConsent(await heard);
+      consented = isExplicitConsent(await heard, meta?.confirmationEffect);
       requireCurrentConnection();
     }
     // Zero marks an unknown transport generation. Playback has its own fence.
