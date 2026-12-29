@@ -176,6 +176,7 @@ export async function prepareScenario({
   library,
   id,
   feeds,
+  callback,
   clock = createRunClock(),
 }) {
   const plan = await library.prepare(id);
@@ -189,6 +190,7 @@ export async function prepareScenario({
     clock,
     hashId,
   );
+  if (id === "VA-H11") observations.callback = callback;
   const gaps = scenarioGaps(plan, observations);
   const trace = {
     case_id: id,
@@ -345,6 +347,8 @@ export function createScenarioCall(
             command.case_id === plan.case_id,
           "foreign_trigger_command",
         );
+        if (command.role === "confirmCallback")
+          observations.callback.armedReadback(command);
         line.send(command);
       },
     });
@@ -480,7 +484,9 @@ export function triggerApi({
       // observeFetch has already joined the request to ARI admission and
       // the provider wire. A foreign tool must not reach the product API.
       healthy();
-      reply = await forward();
+      reply = context.observations?.callback
+        ? await context.observations.callback.raceBarrier(url, request, forward)
+        : await forward();
       if (
         url.endsWith("/pbx-handoff-reservation") &&
         reply.statusCode >= 200 &&

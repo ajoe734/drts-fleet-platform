@@ -37,6 +37,7 @@ import { promisify } from "node:util";
 import { createAsteriskDriver } from "../asterisk/asterisk-driver.mjs";
 import { startAriRelay } from "../asterisk/isolated/ari-relay.mjs";
 import { createProviderStageFactory } from "./provider-stage.mjs";
+import { originalContactFixture } from "./callback-race.mjs";
 import { openCall, observeBookingApi } from "./drive-call.mjs";
 import {
   amendTemplate,
@@ -216,6 +217,10 @@ export const isolatedSystem = Object.freeze({
           .DatabaseService,
         Pool: requireApi("pg").Pool,
       }),
+      loadContactCrypto: () =>
+        load(
+          "../../../../apps/api/src/modules/voice-booking/voice-dialogue-snapshot-crypto.ts",
+        ),
       loadCallModules: () => ({
         stationaryDriver: (database) => ({
           registry: new (load(
@@ -761,12 +766,18 @@ async function startApi(
   // admitted them. The environment is passed by name, never on the CLI.
   current.mediaKey = system.secret();
   const launch = async (stage, port, lineFixture, url) => {
+    const environment = apiEnvironment(system, url, lineFixture);
+    if (stage === "api_db" && !current.batch) {
+      const crypto = system.loadProduct().loadContactCrypto?.();
+      if (crypto)
+        current.originalContact = originalContactFixture(crypto, environment);
+    }
     const container = startContainer(system, current, {
       name: current.nameOf(stage),
       stage,
       image: current.settings.apiImage,
       environment: {
-        ...apiEnvironment(system, url, lineFixture),
+        ...environment,
         API_PORT: String(port),
         VOICE_BACKGROUND_RUNNER_ENABLED: "true",
         VOICE_BOOKING_RESULT_DELIVERY: "simulation",

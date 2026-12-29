@@ -1166,9 +1166,9 @@ async function sharedTriggerFixture(onTrigger, options = {}) {
             seen.push("dispatch");
             return { status: "passed" };
           },
-          triggerScenario(id, signal) {
+          triggerScenario(id, signal, race) {
             signal.throwIfAborted();
-            seen.push(id);
+            seen.push(race ? id + "/" + race : id);
             return onTrigger(id, signal);
           },
         }),
@@ -1178,7 +1178,7 @@ async function sharedTriggerFixture(onTrigger, options = {}) {
   return { fixture, seen, result: await runHarness(fixture.options) };
 }
 
-test("the shared SIP driver visits each trigger once after smoke, without changing any smoke verdict", async () => {
+test("the shared SIP driver runs all three H11 races and each other trigger once after smoke, without changing any smoke verdict", async () => {
   const { triggerRows } = await import("../scenario/audio-triggers.mjs");
   const { fixture, seen, result } = await sharedTriggerFixture(() => ({
     status: "passed",
@@ -1188,7 +1188,15 @@ test("the shared SIP driver visits each trigger once after smoke, without changi
     "sip",
     "book",
     "dispatch",
-    ...triggerRows().map((row) => row.id),
+    ...triggerRows().flatMap(({ id }) =>
+      id === "VA-H11"
+        ? [
+            "VA-H11/callback_first",
+            "VA-H11/agent_first",
+            "VA-H11/withdrawal_failed",
+          ]
+        : [id],
+    ),
   ]);
   assert.equal(result.status, "blocked");
   assert.deepEqual(ids(result.results.passed), SMOKE_STEP_IDS.slice(0, 3));

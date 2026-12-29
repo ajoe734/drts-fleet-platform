@@ -1,0 +1,652 @@
+// Only for the loopback PBX and its per-run migrated database. The caller
+// asks to replace a queue. There is no callback dialler in this adapter.
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { digestBytes } from "../evidence/format.mjs";
+import { matchesHeardNoticeAudio } from "../scenario/ua-caller.mjs";
+import { observeDuplexReadback } from "./booking-integration.mjs";
+
+export const RACES = Object.freeze([
+  "callback_first",
+  "agent_first",
+  "withdrawal_failed",
+]);
+export function diagnostics(rows) {
+  return rows.flatMap(({ id }) =>
+    id === "VA-H11"
+      ? RACES.map((race) => ({ id, race, file: id + "-" + race }))
+      : [{ id, file: id }],
+  );
+}
+
+function check(ok, code) {
+  if (!ok) throw Object.assign(Error(code), { code });
+}
+const ok = (reply) => reply.statusCode >= 200 && reply.statusCode < 300;
+const syntheticAni = "+886900000123";
+
+// VA-H11 starts with a call-scoped callback contact. Seed just that fixture
+// through the production repository, never a proposal, decision or receipt.
+export function originalContactFixture(crypto, environment) {
+  const key = crypto.resolveDialogueSnapshotEncryptionKey(environment);
+  if (key?.version !== "isolated") return;
+  return async (repo, { sessionId, callerPhone }) => {
+    check(callerPhone === syntheticAni, "trigger_foreign_ani");
+    const contactRef = "cref_" + randomUUID();
+    const maskedDestination =
+      callerPhone.slice(0, 4) + "***" + callerPhone.slice(-3);
+    const sealed = crypto.encryptDialogueSnapshotContent(
+      { contactRef, phone: callerPhone },
+      key,
+      sessionId + ":" + contactRef,
+    );
+    const grant = await repo.createIdentityGrant({
+      grantRef: "grant_" + randomUUID(),
+      voiceSessionId: sessionId,
+      purpose: "callback_contact",
+      subjectRef: null,
+      actorRole: "callback_recipient",
+      contactRef,
+      maskedDestination,
+      verifiedMethod: "isolated_original_ani",
+      accountVerified: false,
+      allowedResourceRefs: [],
+      expiresAt: new Date(Date.now() + 180000).toISOString(),
+    });
+    const eventRef = "evt_" + randomUUID();
+    await repo.appendApplicationEvent({
+      eventRef,
+      voiceSessionId: sessionId,
+      operationRef: contactRef,
+      causationRef: "isolated_h11",
+      eventType: "identity_verification_contact_verified",
+      publicProjection: {
+        contact_ref: contactRef,
+        masked_destination: maskedDestination,
+        sealed_payload: {
+          keyVersion: sealed.keyVersion,
+          nonce: sealed.nonce.toString("base64"),
+          ciphertext: sealed.ciphertext.toString("base64"),
+          authTag: sealed.authTag.toString("base64"),
+        },
+      },
+      occurredAt: new Date().toISOString(),
+    });
+    return {
+      contactRef,
+      grantRef: grant.grantRef,
+      maskedDestination,
+      eventRef,
+    };
+  };
+}
+
+// Wait for BOTH real Worker requests at the SHA-checking proxy before either
+// reaches the API. Keep the second in flight until the first transaction has
+// finished. No assumption about socket arrival order or wall-clock sleeps.
+export function createBarrier(race, wait, answer, log) {
+  check(RACES.includes(race), "trigger_unknown_race");
+  const first = race === "agent_first" ? "agent" : "callback";
+  const arrived = new Set();
+  let released = false;
+  return async (side, forward) => {
+    check(
+      ["agent", "callback"].includes(side) && !arrived.has(side),
+      "trigger_duplicate_contender",
+    );
+    arrived.add(side);
+    log.push(side + "_ready");
+    if (side === "callback") answer();
+    await wait(
+      () => arrived.size === 2 && (side === first || released),
+      "trigger_barrier_timeout",
+      4000,
+    );
+    log.push(side + "_sent");
+    const reply = await forward();
+    log.push(side + "_returned");
+    if (side === first) released = true;
+    return reply;
+  };
+}
+
+// A failed UPDATE must roll back the confirmation, contact binding and task.
+// A sequence is nontransactional so we can distinguish a real withdrawal fault
+// from an unrelated 5xx. Only this run's throwaway PG database owns the probe.
+async function failWithdrawal(db, handoff) {
+  check(/^[0-9a-f-]{36}$/u.test(handoff), "trigger_invalid_handoff");
+  await db.query(`CREATE SEQUENCE voice.h11_fault;
+    CREATE FUNCTION voice.h11_stop() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM nextval('voice.h11_fault');
+        RAISE EXCEPTION 'isolated_h11_withdrawal';
+      END $$;
+    CREATE TRIGGER h11_stop BEFORE UPDATE ON voice.handoff FOR EACH ROW
+      WHEN (OLD.handoff_id='${handoff}' AND NEW.queue_status='cancelled')
+      EXECUTE FUNCTION voice.h11_stop()`);
+  return async () => {
+    await db.query(`DROP TRIGGER h11_stop ON voice.handoff;
+      DROP FUNCTION voice.h11_stop(); DROP SEQUENCE voice.h11_fault`);
+  };
+}
+
+function nextWindow() {
+  const start = new Date();
+  // 14:00 to 16:00 in Taipei, at the next occurrence.
+  start.setUTCHours(6, 0, 0, 0);
+  if (+start <= Date.now()) start.setUTCDate(start.getUTCDate() + 1);
+  return [start.toISOString(), new Date(+start + 7200000).toISOString()];
+}
+
+export async function callbackAdapter({ run, modules, current, race }) {
+  const db = run.database;
+  const fixture = current.triggerFixture;
+  if (!RACES.includes(race) || !db?.query || current.batch) return;
+  const {
+    rows: [pre],
+  } = await db.query(`SELECT current_database() AS name,
+    inet_server_addr()=inet '127.0.0.1' AS isolated,
+    (SELECT count(*)::int FROM voice.callback_task) AS tasks,
+    (SELECT count(*)::int FROM voice.callback_attempt) AS attempts`);
+  if (
+    !pre.isolated ||
+    pre.name !== "voice_audio_" + run.runId.replaceAll("-", "")
+  )
+    return;
+  const repo = new modules.VoiceBookingRepository(db);
+  const wire = observeDuplexReadback();
+  let runtime,
+    arm,
+    contact,
+    handoff,
+    sessionId,
+    prepared,
+    presented,
+    seatLease,
+    barrier,
+    receipt,
+    cleanup;
+  const window = nextWindow();
+  const audit = { race, order: [] };
+  const adapter = {
+    wire,
+    reservation:
+      fixture?.agentEndpoint &&
+      fixture.handoffQueueTarget &&
+      modules.VoiceHandoffQueueService &&
+      function (seat, event) {
+        const { trace, hashId } = runtime.context;
+        const key = handoff + "/" + seat?.expected_bridge_attempt;
+        seatLease = seat?.lease_epoch;
+        check(
+          seat?.voice_session_id === sessionId &&
+            seat.handoff_id === handoff &&
+            seat.agent_id === fixture.agentId &&
+            Number.isSafeInteger(seatLease) &&
+            seatLease > 0 &&
+            event.attemptIdHash === hashId("handoff_attempt", key) &&
+            event.leaseIdHash === hashId("lease", key + "/" + seatLease),
+          "trigger_callback_lease",
+        );
+        audit.lease = seatLease;
+        audit.attempt = seat.expected_bridge_attempt;
+        audit.handoff = hashId("handoff", handoff);
+        trace.callback = audit;
+      },
+    originalContact:
+      current.originalContact &&
+      repo.createIdentityGrant &&
+      repo.appendApplicationEvent &&
+      async function (row) {
+        sessionId = row.sessionId;
+        contact = await current.originalContact(repo, row);
+      },
+    pairedRecording:
+      current.recordingStore?.objects &&
+      modules.readSettlement &&
+      repo.readRecordingContinuation &&
+      function (recording) {
+        check(
+          recording?.durationMs > 0 &&
+            recording.inboundSha256 &&
+            recording.outboundSha256 &&
+            recording.inboundSha256 !== recording.outboundSha256,
+          "trigger_callback_recording",
+        );
+      },
+    armedReadback:
+      repo.findConfirmationById &&
+      repo.findProposalByRef &&
+      function (command) {
+        const {
+          frames,
+          context: { hashId },
+        } = runtime;
+        const end = frames.findLast((f) => f.type === "speech_ended");
+        check(
+          arm &&
+            !audit.readback &&
+            command.proposalIdHash ===
+              hashId("proposal", prepared.proposal_ref) &&
+            command.playbackIdHash ===
+              hashId("playback", presented.readback_playback_id) &&
+            command.playbackGeneration === arm.playbackGeneration &&
+            end?.audio &&
+            end.atMs <= command.atMs,
+          "trigger_callback_unarmed",
+        );
+        const received = readFileSync(end.audio.path);
+        check(
+          digestBytes(received) === end.audio.sha256 &&
+            matchesHeardNoticeAudio(received, arm.renderedPcmu).matched,
+          "trigger_partial_callback_readback",
+        );
+        audit.readback = {
+          proposal: command.proposalIdHash,
+          playback: command.playbackIdHash,
+          generation: command.playbackGeneration,
+          confirmation: hashId("confirmation", presented.confirmation_id),
+          script: arm.scriptSha256,
+          audio: end.audio.sha256,
+          marker: digestBytes(arm.renderedPcmu),
+          ended: end.atMs,
+        };
+      },
+    callbackReceipt: async function (input) {
+      check(
+        receipt &&
+          input.sessionId === sessionId &&
+          input.proposalRef === prepared.proposal_ref &&
+          input.confirmationId === presented.confirmation_id &&
+          input.operationRef === prepared.operation_ref &&
+          input.data.callback_ref === receipt.task_id,
+        "trigger_foreign_callback_receipt",
+      );
+      return {
+        receiptId: receipt.create_command_id,
+        operationRef: input.operationRef,
+      };
+    },
+    raceBarrier:
+      current.observer?.onVoice &&
+      current.emptyPbx &&
+      async function (url, request, forward) {
+        const tool =
+          url.endsWith("/tool-executions") && JSON.parse(request.body).toolCall;
+        const takeover = url.endsWith("/pbx-takeover");
+        const answering = tool?.name === "respond_to_confirmation";
+        if (answering || takeover) {
+          const {
+            seat,
+            peer,
+            context: { plan, hashId },
+            session,
+          } = runtime;
+          check(
+            barrier &&
+              audit.readback &&
+              seat.seen("ringing") &&
+              url.includes("/sessions/" + sessionId + "/"),
+            "trigger_early_contender",
+          );
+          if (takeover)
+            check(
+              url.endsWith("/handoffs/" + handoff + "/pbx-takeover") &&
+                JSON.parse(request.body).agentId === fixture.agentId &&
+                seat.seen("answered"),
+              "trigger_foreign_takeover",
+            );
+          else {
+            const judged = peer.state.notes.filter((n) => n.type === "judged");
+            check(
+              judged.length === 1 &&
+                judged[0].session === session &&
+                judged[0].decision === "confirm" &&
+                judged[0].clip === plan.turns[2].key &&
+                tool.args.decision === "confirm" &&
+                tool.args.proposal_ref === prepared.proposal_ref,
+              "trigger_foreign_callback_answer",
+            );
+            audit.request = hashId(
+              "request",
+              new Headers(request.headers).get("x-request-id"),
+            );
+          }
+          const reply = await barrier(takeover ? "agent" : "callback", forward);
+          const body = JSON.parse(reply.body);
+          const code = body.error?.code ?? body.data?.error_code;
+          if (takeover) {
+            audit.takeover = ok(reply) ? body.data.rebound_lease_epoch : code;
+            check(
+              race === "callback_first"
+                ? !ok(reply) && code === "VOICE_HANDOFF_INVALID_STATE"
+                : ok(reply) && audit.takeover === seatLease + 1,
+              "trigger_takeover_outcome",
+            );
+          } else {
+            audit.response = {
+              status: reply.statusCode,
+              code,
+              outcome: body.data?.outcome,
+            };
+            if (race === "callback_first") {
+              const result = body.data?.data;
+              check(
+                ok(reply) &&
+                  body.data?.outcome === "ok" &&
+                  result?.effect === "schedule_callback" &&
+                  result.receipt_status === "succeeded" &&
+                  result.replaced_handoff_ref === handoff &&
+                  result.operation_ref === prepared.operation_ref &&
+                  result.callback_ref &&
+                  !result.idempotent_replay,
+                "trigger_callback_refused",
+              );
+              receipt = await readState(result.callback_ref);
+              audit.receipt = hashId("receipt", receipt.create_command_id);
+              audit.task = hashId("callback", receipt.task_id);
+            } else {
+              if (race === "withdrawal_failed") {
+                const {
+                  rows: [fault],
+                } = await db.query(
+                  "SELECT is_called,last_value FROM voice.h11_fault",
+                );
+                check(
+                  fault.is_called &&
+                    Number(fault.last_value) === 1 &&
+                    reply.statusCode === 500,
+                  "trigger_withdrawal_not_failed",
+                );
+                audit.withdrawalFailed = true;
+              } else
+                check(
+                  [
+                    "VOICE_SESSION_NOT_OWNER",
+                    "OWNER_CHANGED",
+                    "TOO_LATE_CONNECTING",
+                  ].includes(code),
+                  "trigger_callback_not_fenced",
+                );
+              check(
+                body.data?.outcome !== "ok" && !body.data?.data?.callback_ref,
+                "trigger_rejected_success",
+              );
+              await readState();
+            }
+          }
+          return reply;
+        }
+        const reply = await forward();
+        if (tool && tool.name !== "request_handoff") {
+          const result = JSON.parse(reply.body).data;
+          check(
+            ok(reply) && result?.tool === tool.name && result.outcome === "ok",
+            "trigger_refused_" + tool.name,
+          );
+          const data = result.data;
+          if (tool.name === "get_handoff_status") {
+            check(
+              data.handoff_ref === handoff &&
+                data.can_cancel &&
+                !data.media_acked &&
+                data.conversation_mode === "handoff_wait",
+              "trigger_callback_not_waiting",
+            );
+            audit.waiting = data.status;
+          } else if (tool.name === "prepare_callback") {
+            check(
+              !prepared &&
+                tool.args.contact_ref === contact.contactRef &&
+                tool.args.replace_handoff_ref === handoff &&
+                data.effect === "schedule_callback" &&
+                data.proposal_ref &&
+                data.operation_ref,
+              "trigger_foreign_callback_proposal",
+            );
+            prepared = data;
+          } else if (tool.name === "present_confirmation") {
+            check(
+              prepared &&
+                !presented &&
+                data.proposal_ref === prepared.proposal_ref &&
+                tool.args.proposal_ref === prepared.proposal_ref &&
+                data.effect === "schedule_callback" &&
+                data.authoritative_readback === prepared.authoritative_readback,
+              "trigger_foreign_presentation",
+            );
+            presented = data;
+          } else check(false, "trigger_unexpected_callback_tool");
+        }
+        if (url.endsWith("/readback-completed")) {
+          const ack = JSON.parse(reply.body).data;
+          check(
+            presented &&
+              !arm &&
+              ok(reply) &&
+              ack.armed &&
+              url.endsWith(
+                "/confirmations/" +
+                  presented.confirmation_id +
+                  "/readback-completed",
+              ),
+            "trigger_callback_ack",
+          );
+          const proposal = await repo.findProposalByRef(prepared.proposal_ref);
+          const c = await repo.findConfirmationById(presented.confirmation_id);
+          const rendered = wire.rendered(
+            c.confirmationId,
+            runtime.peer.state.notes.filter((n) => n.prompt === "readback"),
+          );
+          check(
+            proposal.voiceSessionId === sessionId &&
+              proposal.effect === "schedule_callback" &&
+              proposal.operationRef === prepared.operation_ref &&
+              proposal.identityGrantRef === contact.grantRef &&
+              proposal.payload.contactRef === contact.contactRef &&
+              proposal.payload.verificationEventRef === contact.eventRef &&
+              proposal.payload.maskedDestination ===
+                contact.maskedDestination &&
+              proposal.payload.callbackWindow === window.join("..") &&
+              proposal.payload.replaceHandoffRef === handoff &&
+              proposal.payload.waitingLeaseEpoch === seatLease &&
+              proposal.authoritativeReadback.includes(
+                contact.maskedDestination,
+              ) &&
+              proposal.authoritativeReadback.includes("取消目前專員排隊等候") &&
+              rendered.scriptSha256 ===
+                digestBytes(proposal.authoritativeReadback) &&
+              c.voiceSessionId === sessionId &&
+              c.proposalId === proposal.proposalId &&
+              c.state === "awaiting_answer" &&
+              c.confirmationPurpose === "schedule_callback" &&
+              c.readbackPlaybackId === presented.readback_playback_id &&
+              c.playbackGeneration === ack.playback_generation &&
+              c.leaseEpoch === seatLease &&
+              c.armedAfterPlaybackSeq != null,
+            "trigger_callback_binding",
+          );
+          await readState();
+          arm = { ...rendered, playbackGeneration: c.playbackGeneration };
+        }
+        return reply;
+      },
+    async run(input) {
+      runtime = input;
+      const {
+        session,
+        peer,
+        context,
+        seat,
+        wait,
+        line,
+        request,
+        reserved,
+        heard,
+        reservation,
+      } = input;
+      const { trace, plan } = context;
+      handoff = request.handoff_ref;
+      adapter.reservation(reservation, reserved);
+      const asked = await heard(plan.turns[1]);
+      check(
+        asked.session === session &&
+          asked.atMs >= reserved.atMs &&
+          !seat.seen("answered"),
+        "trigger_foreign_callback_request",
+      );
+      if (race === "withdrawal_failed")
+        cleanup = await failWithdrawal(db, handoff);
+      barrier = createBarrier(race, wait, () => seat.answer(), audit.order);
+
+      // The synthetic peer supplies only model turns. It waits for the actual
+      // tool result before choosing its next call. The Worker's separate
+      // readback and answer sessions keep the peer's own audio recognizer.
+      const dialogue = session.asDialogue();
+      dialogue.next = (metadata) => {
+        const last = peer.state.notes.findLast(
+          (n) => n.session === session && n.type === "result",
+        );
+        if (
+          last?.call?.name === "get_handoff_status" &&
+          audit.waiting &&
+          !prepared
+        )
+          return session.call(
+            "prepare_callback",
+            {
+              contact_ref: contact.contactRef,
+              callback_window: window.join(".."),
+              pending_goal: "Synthetic route assistance",
+              replace_handoff_ref: handoff,
+            },
+            metadata,
+          );
+        if (last?.call?.name === "prepare_callback" && prepared && !presented)
+          return session.call(
+            "present_confirmation",
+            { proposal_ref: prepared.proposal_ref },
+            metadata,
+          );
+        return session.respond(metadata, () => []);
+      };
+      session.call("get_handoff_status", { handoff_ref: handoff });
+      await wait(
+        () => audit.response && audit.takeover,
+        "trigger_callback_not_settled",
+        15000,
+      );
+      const winner = race === "callback_first";
+      await wait(
+        () =>
+          winner
+            ? seat.seen("ended")
+            : line.recording().some((e) => e.type === "handoff_media_ack"),
+        "trigger_callback_media_not_settled",
+      );
+      const state = await readState(receipt?.task_id);
+      check(
+        winner
+          ? state.control_owner === "ai" &&
+              state.lease_epoch === seatLease &&
+              !state.media_ack_at
+          : state.control_owner === "human" &&
+              state.lease_epoch > seatLease &&
+              state.media_ack_at &&
+              state.agent_id === fixture.agentId &&
+              state.handoff_status === "connected" &&
+              state.queue_status === "connected" &&
+              state.state === "active",
+        "trigger_callback_media_conflict",
+      );
+      trace.transfer.queue = state.queue_status;
+      audit.finalLease = state.lease_epoch;
+      audit.owner = state.control_owner;
+      audit.acked = Boolean(state.media_ack_at);
+      audit.answered = seat.seen("answered");
+      audit.scheduled = Number(Boolean(receipt));
+      check(
+        peer.state.notes
+          .filter((n) => n.type === "spoke")
+          .map((n) => n.prompt)
+          .join(",") === "other,readback",
+        "trigger_conflicting_speech",
+      );
+    },
+    async closed() {
+      const state = await readState(receipt?.task_id);
+      check(
+        !["queued", "claimed", "active"].includes(state.state) &&
+          !["connecting", "connected"].includes(state.handoff_status),
+        "trigger_callback_still_active",
+      );
+      audit.closed = state.queue_status;
+    },
+    dispose: async () => cleanup?.(),
+  };
+  return adapter;
+
+  async function readState(task) {
+    const { rows } = await db.query(
+      `SELECT h.handoff_id,h.queue_status,h.handoff_status,h.state,h.agent_id,
+        h.bridge_attempts,h.media_ack_at,s.control_owner,s.lease_epoch,
+        c.state AS confirmation,c.confirmation_id,c.decision,p.proposal_ref,p.operation_ref,
+        t.task_id,t.create_command_id,t.create_action_key,t.create_payload_hash,t.status,t.resource_scope_id,
+        t.scheduled_at,t.due_at,b.task_id AS bound,i.target_resource_ref,
+        h.xmin=t.xmin AND c.xmin=t.xmin AND p.xmin=t.xmin AND b.xmin=t.xmin AS atomic,
+        (SELECT count(*)::int FROM voice.callback_task) AS tasks,
+        (SELECT count(*)::int FROM voice.callback_attempt) AS attempts
+      FROM voice.session s JOIN voice.handoff h USING (voice_session_id)
+      JOIN voice.confirmation c ON c.voice_session_id=s.voice_session_id
+      JOIN voice.proposal p ON p.proposal_id=c.proposal_id AND p.voice_session_id=s.voice_session_id
+      JOIN voice.intent i ON i.intent_id=p.intent_id AND i.voice_session_id=s.voice_session_id
+      LEFT JOIN voice.callback_task t ON t.voice_session_id=s.voice_session_id
+      LEFT JOIN voice.callback_task_contact_binding b ON b.task_id=t.task_id AND b.voice_session_id=s.voice_session_id
+      WHERE s.voice_session_id=$1`,
+      [sessionId],
+    );
+    const [r] = rows;
+    check(
+      rows.length === 1 &&
+        r.handoff_id === handoff &&
+        r.bridge_attempts === audit.attempt &&
+        r.confirmation_id === presented.confirmation_id &&
+        r.proposal_ref === prepared.proposal_ref &&
+        r.operation_ref === prepared.operation_ref &&
+        r.attempts === pre.attempts &&
+        r.tasks === pre.tasks + Number(Boolean(task)),
+      "trigger_callback_count",
+    );
+    if (task) {
+      check(
+        r.task_id === task &&
+          r.status === "pending" &&
+          r.create_command_id &&
+          r.create_payload_hash &&
+          r.resource_scope_id === fixture.scopeId &&
+          r.bound === task &&
+          r.target_resource_ref === task &&
+          r.create_action_key ===
+            sessionId + ":create_callback:" + prepared.operation_ref &&
+          new Date(r.scheduled_at).toISOString() === window[0] &&
+          new Date(r.due_at).toISOString() === window[1] &&
+          r.confirmation === "consumed" &&
+          r.decision === "confirm" &&
+          r.queue_status === "cancelled" &&
+          r.handoff_status === "cancelled" &&
+          r.state === "abandoned" &&
+          !r.agent_id &&
+          !r.media_ack_at &&
+          r.atomic &&
+          (!receipt || r.create_command_id === receipt.create_command_id),
+        "trigger_nonatomic_callback",
+      );
+      audit.atomic = true;
+    } else
+      check(
+        !r.task_id && r.confirmation !== "consumed" && r.decision !== "confirm",
+        "trigger_unexpected_callback",
+      );
+    return r;
+  }
+}

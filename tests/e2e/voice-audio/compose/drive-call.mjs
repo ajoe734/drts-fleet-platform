@@ -3,6 +3,7 @@ import {
   validateBatchLegs,
   callerFilter,
 } from "./concurrent-calls.mjs";
+import { callbackAdapter, RACES } from "./callback-race.mjs";
 import { positionBeforeCall } from "./dispatch-isolation.mjs";
 import { bookingMaterials } from "./booking-caller.mjs";
 import {
@@ -862,7 +863,7 @@ export async function openCall({
     const state = peer.state;
     const baseline = { content: state.content, audioProfile: negotiated };
     let booking, library;
-    async function triggerScenario(id, signal) {
+    async function triggerScenario(id, signal, race) {
       requireCheck(
         booking &&
           closing &&
@@ -884,12 +885,18 @@ export async function openCall({
         });
         await current.useTriggerApi(signal);
       }
+      const callback =
+        id === "VA-H11"
+          ? await callbackAdapter({ run, modules, current, race })
+          : undefined;
       const context = await prepareScenario({
+        callback,
         library,
         id,
         feeds: system.triggerFeeds,
       });
       const trace = context.trace;
+      if (race) trace.race = race;
       trace.candidateSha = candidateSha;
       trace.runNamespaceHash = current.runNamespaceHash;
       try {
@@ -913,7 +920,7 @@ export async function openCall({
         throw error;
       } finally {
         writeFileSync(
-          directory + "/trigger-" + id + ".json",
+          directory + "/trigger-" + id + (race ? "-" + race : "") + ".json",
           JSON.stringify(trace, null, 2),
           { mode: 0o600, flag: "wx" },
         );
@@ -1099,6 +1106,7 @@ export async function driveCall({
   step,
   profile,
   scenarioId,
+  race,
   resources,
   runId,
   candidateSha,
@@ -1115,11 +1123,12 @@ export async function driveCall({
       !step &&
         profile === "media_only_deterministic" &&
         triggerRows().some((row) => row.id === scenarioId) &&
+        (scenarioId === "VA-H11" ? RACES.includes(race) : race === undefined) &&
         typeof call.triggerScenario === "function",
       "invalid_trigger",
     );
     signal.throwIfAborted();
-    await call.triggerScenario(scenarioId, signal);
+    await call.triggerScenario(scenarioId, signal, race);
     return { status: "not_run" };
   }
   requireCheck(SMOKE_STEP_IDS[step.order - 1] === step.id, "step_mismatch");
@@ -2335,6 +2344,8 @@ async function observeTransfer({
   seat,
   proof,
   wait,
+  api,
+  frames,
 }) {
   const { plan, trace, hashId } = context;
   const notes = peer.state.notes;
@@ -2424,6 +2435,20 @@ async function observeTransfer({
     ringing: true,
     queue: ringing.status,
   };
+  if (plan.case_id === "VA-H11")
+    return context.observations.callback.run({
+      context,
+      request,
+      reserved,
+      reservation: api.reservation(),
+      heard,
+      session,
+      peer,
+      seat,
+      wait,
+      line,
+      frames,
+    });
   if (plan.case_id === "VA-H06") {
     const withdrawal = await heard(plan.turns[1]);
     requireCheck(
@@ -2473,8 +2498,10 @@ async function runTriggerDialog({
   const { startSeat } = await import("../scenario/api-seat.mjs");
   const { matchesHeardNoticeAudio } = await import("../scenario/ua-caller.mjs");
   const { plan, clock, callId, hashId, trace } = context;
-  const transfer = ["VA-H06", "VA-H07"].includes(plan.case_id);
-  const root = directory + "/" + plan.case_id;
+  const callback = context.observations.callback;
+  const transfer = ["VA-H06", "VA-H07", "VA-H11"].includes(plan.case_id);
+  const root =
+    directory + "/" + plan.case_id + (trace.race ? "-" + trace.race : "");
   mkdirSync(root, { mode: 0o700 });
   const pcap = root + "/call.pcap";
   const events = [];
@@ -2551,7 +2578,16 @@ async function runTriggerDialog({
       operationRef,
       proposalRef,
       confirmationId,
+      data,
     }) {
+      if (callback)
+        return callback.callbackReceipt({
+          sessionId,
+          operationRef,
+          proposalRef,
+          confirmationId,
+          data,
+        });
       const row = await readRow();
       if (
         row.sessionId === sessionId &&
@@ -2569,7 +2605,7 @@ async function runTriggerDialog({
       const marker = peer.state.notes.find(
         (n) => n.type === "spoke" && n.prompt === "other",
       );
-      if (!marker || plan.case_id !== "VA-H06") return;
+      if (!marker || (!callback && plan.case_id !== "VA-H06")) return;
       const bytes = readFileSync(audio.path);
       requireCheck(
         digestBytes(bytes) === audio.sha256 &&
@@ -2577,7 +2613,7 @@ async function runTriggerDialog({
         "unknown_trigger_prompt",
       );
       trace.prompt = audio.sha256;
-      return "VA-H06/withdrawHandoff";
+      return callback ? "VA-H11/requestCallback" : "VA-H06/withdrawHandoff";
     },
   });
   const { line, ua, frames, clips } = dialog;
@@ -2646,21 +2682,24 @@ async function runTriggerDialog({
       key: current.workerEnv.VOICE_MEDIA_INTERNAL_KEY,
       profile,
       clips,
-      script: plan.ending
-        ? {
-            request: plan.turns[0].key,
-            consent: plan.turns[1].key,
-            stops: { pickup: "松壽路20號", dropoff: "南港軟體園區二期" },
-          }
-        : {},
+      script: callback
+        ? { consent: plan.turns[2].key }
+        : plan.ending
+          ? {
+              request: plan.turns[0].key,
+              consent: plan.turns[1].key,
+              stops: { pickup: "松壽路20號", dropoff: "南港軟體園區二期" },
+            }
+          : {},
       now: clock.now,
       makeTools() {
         const main = proof && !business;
         if (main) business = true;
-        const collector = modules.createNativeToolEvidenceConnection(
+        const source = modules.createNativeToolEvidenceConnection(
           "openai",
           clock.now,
         );
+        const collector = callback ? callback.wire.attach(source) : source;
         const project = modules.createNativeProviderProjection(
           "openai",
           (event) => {
@@ -2766,6 +2805,7 @@ async function runTriggerDialog({
         !initial.orderId,
       "trigger_session_binding",
     );
+    if (callback) await callback.originalContact(initial);
     line.observeProvider(connected);
     const first = trigger.commands()[0];
     requireCheck(
@@ -2785,6 +2825,8 @@ async function runTriggerDialog({
         peer,
         seat,
         proof: proof.disclosure,
+        api,
+        frames,
         wait,
       });
     const result = await trigger.done;
@@ -2799,7 +2841,13 @@ async function runTriggerDialog({
       await wait(
         () =>
           clips.every((c) =>
-            peer.state.notes.some((n) => n.type === "heard" && n.clip === c.id),
+            peer.state.notes.some(
+              (n) =>
+                n.type ===
+                  (callback && c.id === plan.turns[2].key
+                    ? "judged"
+                    : "heard") && n.clip === c.id,
+            ),
           ),
         "trigger_unheard",
       );
@@ -2867,6 +2915,10 @@ async function runTriggerDialog({
       return { callIdHash: line.callIdHash, archived: true };
     }
     if (transfer) await readRecording();
+    if (callback) {
+      callback.pairedRecording(trace.recording);
+      await callback.closed();
+    }
     if (plan.ending) {
       const readers = triggerReaders({
         context,
@@ -2891,7 +2943,10 @@ async function runTriggerDialog({
       await auditScenario(context, result, readers);
     } else
       requireCheck(
-        isDeepStrictEqual(await modules.effects(run), trace.before),
+        isDeepStrictEqual(await modules.effects(run), {
+          ...trace.before,
+          consumed: trace.before.consumed + (trace.callback?.scheduled ?? 0),
+        }),
         "trigger_unexpected_effect",
       );
   } catch (error) {
@@ -2925,6 +2980,7 @@ async function runTriggerDialog({
         ?.close()
         .then((exit) => requireCheck(exit.code === 0, "trigger_seat_exit")),
       peer?.close(),
+      callback?.dispose(),
       capture ? finish(capture) : null,
     ]);
     detach?.();

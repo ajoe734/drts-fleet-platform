@@ -337,7 +337,7 @@ export async function runHarness({
     return result();
   }
 
-  async function call(step, stepId, limitMs = timeouts.callMs) {
+  async function call(step, stepId, limitMs = timeouts.callMs, race) {
     const controller = new AbortController();
     const deadlineMs = scheduler.now() + limitMs;
     const work = (async () =>
@@ -345,7 +345,7 @@ export async function runHarness({
         runId,
         candidateSha,
         profile,
-        ...(step ? { step } : { scenarioId: stepId }),
+        ...(step ? { step } : { scenarioId: stepId, race }),
         resources: lifecycle.resources,
         signal: controller.signal,
         now: () => scheduler.now(),
@@ -440,7 +440,8 @@ export async function runHarness({
         )
     ) {
       const { triggerRows } = await import("../scenario/audio-triggers.mjs");
-      for (const { id } of triggerRows()) {
+      const { diagnostics } = await import("./callback-race.mjs");
+      for (const { id, race } of diagnostics(triggerRows())) {
         const left = callBudgetEnd - scheduler.now();
         if (cancellation.cancelled || left <= 0) {
           fail(
@@ -452,7 +453,12 @@ export async function runHarness({
           );
           break;
         }
-        const result = await call(null, id, Math.min(left, timeouts.callMs));
+        const result = await call(
+          null,
+          id,
+          Math.min(left, timeouts.callMs),
+          race,
+        );
         if (result.status !== "not_run") {
           fail("call", result.reason ?? "invalid_diagnostic_result", {
             stepId: id,
