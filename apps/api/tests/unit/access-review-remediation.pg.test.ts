@@ -55,7 +55,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
     const databases: DatabaseService[] = [];
     const principalIds = new Set<string>();
     const campaignIds = new Set<string>();
-    const restores: Array<() => Promise<void>> = [];
+    const restores: Array<(client: PoolClient) => Promise<void>> = [];
     let runId = "";
 
     beforeEach(() => {
@@ -71,14 +71,20 @@ describe.skipIf(!process.env.DATABASE_URL)(
       vi.unstubAllGlobals();
       const cleanup = new DatabaseService();
       try {
+        // Drain the instances' startup writes before restoring seeded accounts.
+        await Promise.all(
+          databases.splice(0).map((database) => database.onModuleDestroy()),
+        );
         // Rows are found by campaign and principal, never by a broad filter:
         // other suites share this database.
         await cleanup.query(
           "DELETE FROM iam.access_review_campaigns WHERE campaign_id = ANY($1::text[])",
           [[...campaignIds]],
         );
-        // Accounts that existed before this suite go back exactly as they were.
-        for (const restore of restores.splice(0).reverse()) await restore();
+        // A concurrent bootstrap must never see a deleted membership or role
+        // between the delete and insert that restore the original account.
+        for (const restore of restores.splice(0).reverse())
+          await cleanup.withTransaction(restore);
         const scope = [[...principalIds]];
         const memberships =
           "SELECT membership_id FROM iam.identity_memberships WHERE principal_id = ANY($1::text[])";
@@ -99,9 +105,6 @@ describe.skipIf(!process.env.DATABASE_URL)(
         campaignIds.clear();
         vi.unstubAllEnvs();
         await cleanup.onModuleDestroy();
-        await Promise.all(
-          databases.splice(0).map((database) => database.onModuleDestroy()),
-        );
       }
     });
 
@@ -1171,19 +1174,14 @@ describe.skipIf(!process.env.DATABASE_URL)(
           RETURNING membership_id`,
           [keep],
         );
-        restores.push(async () => {
-          const cleanup = new DatabaseService();
-          try {
-            await cleanup.query(
-              `UPDATE iam.identity_memberships
-                  SET membership_status = 'active',
-                      record = jsonb_set(record, '{status}', '"active"')
-                WHERE membership_id = ANY($1::text[])`,
-              [others.rows.map((row) => row.membership_id)],
-            );
-          } finally {
-            await cleanup.onModuleDestroy();
-          }
+        restores.push(async (client) => {
+          await client.query(
+            `UPDATE iam.identity_memberships
+                SET membership_status = 'active',
+                    record = jsonb_set(record, '{status}', '"active"')
+              WHERE membership_id = ANY($1::text[])`,
+            [others.rows.map((row) => row.membership_id)],
+          );
         });
       }
 
@@ -1514,29 +1512,24 @@ describe.skipIf(!process.env.DATABASE_URL)(
         const roles = await read<Record<string, unknown>>(
           "SELECT to_jsonb(b) AS row FROM iam.identity_role_bindings b JOIN iam.identity_memberships m USING (membership_id) WHERE m.principal_id = $1",
         );
-        restores.push(async () => {
-          const cleanup = new DatabaseService();
-          try {
-            await cleanup.query(
-              "DELETE FROM iam.identity_role_bindings WHERE membership_id IN (SELECT membership_id FROM iam.identity_memberships WHERE principal_id = $1)",
-              [principalId],
-            );
-            await cleanup.query(
-              "DELETE FROM iam.identity_memberships WHERE principal_id = $1",
-              [principalId],
-            );
-            for (const [table, rows] of [
-              ["iam.identity_memberships", memberships],
-              ["iam.identity_role_bindings", roles],
-            ] as const)
-              for (const row of rows)
-                await cleanup.query(
-                  `INSERT INTO ${table} SELECT * FROM jsonb_populate_record(NULL::${table}, $1::jsonb)`,
-                  [JSON.stringify(row)],
-                );
-          } finally {
-            await cleanup.onModuleDestroy();
-          }
+        restores.push(async (client) => {
+          await client.query(
+            "DELETE FROM iam.identity_role_bindings WHERE membership_id IN (SELECT membership_id FROM iam.identity_memberships WHERE principal_id = $1)",
+            [principalId],
+          );
+          await client.query(
+            "DELETE FROM iam.identity_memberships WHERE principal_id = $1",
+            [principalId],
+          );
+          for (const [table, rows] of [
+            ["iam.identity_memberships", memberships],
+            ["iam.identity_role_bindings", roles],
+          ] as const)
+            for (const row of rows)
+              await client.query(
+                `INSERT INTO ${table} SELECT * FROM jsonb_populate_record(NULL::${table}, $1::jsonb)`,
+                [JSON.stringify(row)],
+              );
         });
       }
 
