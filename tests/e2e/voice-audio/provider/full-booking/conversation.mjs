@@ -214,6 +214,10 @@ export async function converse({
     return s;
   };
   const quiet = () => !queue.length && playback.drained;
+  // #4920 continuously clocks idle 0xff ulaw silence frames on an authorized
+  // leg. Check for actual audible frames rather than raw packet counts.
+  const hasAudibleSince = (index) =>
+    rx.count > index && audible(rx.since(index));
   // Nobody answers a human handoff with a scripted sentence.
   const stopAtHandoff = (s) => {
     if (
@@ -303,9 +307,10 @@ export async function converse({
     if (
       live.armed !== armed ||
       !playback.drained ||
-      rx.count !== report.playback.received_frames
+      hasAudibleSince(report.playback.received_frames)
     )
       return;
+    report.playback.received_frames = rx.count;
     markers = marker;
     presentation = pinned;
     presented = armed.confirmation;
@@ -422,7 +427,11 @@ export async function converse({
       if (dialogueOpen(s) && history.length) {
         // Playback can run dry in the middle of a sentence. The caller only
         // takes the floor once the model has finished what it had to say.
-        if (live.busy || live.completed <= completed || rx.count <= baseline)
+        if (
+          live.busy ||
+          live.completed <= completed ||
+          !hasAudibleSince(baseline)
+        )
           return;
         if (
           phase === "c01_preview" &&
@@ -441,7 +450,7 @@ export async function converse({
             latest?.session_version !== s.session_version ||
             live.busy ||
             !playback.drained ||
-            rx.count !== count
+            hasAudibleSince(count)
           )
             return;
           const preview = await store.readCancelPreviewSnapshot(run, fixture, {
@@ -478,7 +487,7 @@ export async function converse({
           latest?.session_version !== s.session_version ||
           live.busy ||
           !playback.drained ||
-          rx.count !== count
+          hasAudibleSince(count)
         )
           return;
       }

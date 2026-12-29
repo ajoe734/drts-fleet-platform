@@ -4101,6 +4101,27 @@ test("paced RTP cancels unsent packets and stale markers on FLUSH, even with an 
   assert.equal(replies.length, 1);
 });
 
+test("paced RTP treats #4920 idle-clock 0xff silence frames as drained while blocking on audible frames", (t) => {
+  const { rx, playback, packets, frame, tick } = pacedLeg(t);
+  const idleSilence = Buffer.alloc(160, 0xff);
+  const speech = Buffer.alloc(160, 55);
+  frame(idleSilence);
+  assert.equal(playback.drained, true);
+  playback.receive(packets[0]);
+  tick(20);
+  assert.equal(playback.drained, true);
+  frame(speech);
+  assert.equal(playback.drained, false);
+  playback.receive(packets[1]);
+  tick(19);
+  assert.equal(playback.drained, false);
+  tick(1);
+  assert.equal(playback.drained, true);
+  frame(idleSilence);
+  assert.equal(playback.drained, true);
+  assert.equal(rx.count, 2);
+});
+
 test("present_confirmation replies separate the busy gate from real presentations, timed against the readback start", async (t) => {
   let ms = 10;
   const readback = observeRoute(() => ms);
@@ -6503,7 +6524,10 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
         core: { getMediaAudioSummary: () => ({ buffering_markers_count: 1 }) },
       },
     };
-    const rx = { count: 0, since: () => silence };
+    const rx = {
+      count: 0,
+      since: (from) => (from === 0 && rx.count > 0 ? tone : silence),
+    };
     const playback = { drained: true };
     const queue = [];
     const timer = setInterval(() => {
@@ -7419,7 +7443,10 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
         core: { getMediaAudioSummary: () => ({ buffering_markers_count: 1 }) },
       },
     };
-    const rx = { count: 0, since: () => silence };
+    const rx = {
+      count: 0,
+      since: (from) => (from === 0 && rx.count > 0 ? tone : silence),
+    };
     const playback = { drained: true };
     const queue = [];
     const timer = setInterval(() => {
