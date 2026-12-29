@@ -500,6 +500,190 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: GeminiLiveDuplexSession even
     }
   });
 
+  it("Finding 1 (41f424b717): keeps late tail blocked after interrupted=true and across reconnect on Gemini", async () => {
+    // Interrupted=true before late tail.
+    const interrupted = createGeminiRig();
+    try {
+      const wire = await interrupted.connect("gem-int-1");
+      interrupted.say(wire, "我要預約明天早上六點半", false);
+      interrupted.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      interrupted.playModelAudio(wire);
+      wire.message({ serverContent: { interrupted: true } });
+      interrupted.say(wire, "的一般計程車", true);
+      wire.message({ serverContent: { turnComplete: true } });
+      interrupted.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      interrupted.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(interrupted.proposals()).toHaveLength(0);
+      expect(interrupted.toolResponses(wire)).toHaveLength(3);
+      for (const [idx, callId] of ["1:c1", "1:c2", "1:c3"].entries()) {
+        expectClarificationPayload(
+          interrupted.toolResponses(wire)[idx]!.response,
+          callId,
+        );
+      }
+
+      // Genuine new reply unlocks c4.
+      interrupted.say(wire, "對", true);
+      interrupted.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(interrupted.proposals()).toHaveLength(1);
+      expect(interrupted.proposals()[0]!.callId).toBe("1:c4");
+    } finally {
+      interrupted.session.terminate();
+    }
+
+    // Reconnect before late tail arrives on new wire.
+    const reconn = createGeminiRig();
+    try {
+      const wire1 = await reconn.connect("gem-rec-1");
+      reconn.say(wire1, "我要預約明天早上六點半", false);
+      reconn.callTool(wire1, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(reconn.proposals()).toHaveLength(0);
+      expect(reconn.toolResponses(wire1)).toHaveLength(1);
+      expectClarificationPayload(
+        reconn.toolResponses(wire1)[0]!.response,
+        "1:c1",
+      );
+
+      const wire2 = await reconn.reconnect("gem-rec-2");
+      reconn.say(wire2, "的一般計程車", true);
+      reconn.callTool(wire2, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      reconn.callTool(wire2, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(reconn.proposals()).toHaveLength(0);
+      expect(reconn.toolResponses(wire2)).toHaveLength(2);
+      expectClarificationPayload(
+        reconn.toolResponses(wire2)[0]!.response,
+        "2:c2",
+      );
+      expectClarificationPayload(
+        reconn.toolResponses(wire2)[1]!.response,
+        "2:c3",
+      );
+
+      reconn.say(wire2, "現在就要", true);
+      reconn.callTool(wire2, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(reconn.proposals()).toHaveLength(1);
+      expect(reconn.proposals()[0]!.callId).toBe("2:c4");
+    } finally {
+      reconn.session.terminate();
+    }
+
+    // After reconnect + late tail: "對" unlocks, reiterated reservation still blocks.
+    const reconnBrief = createGeminiRig();
+    try {
+      const wire1 = await reconnBrief.connect("gem-rec-b1");
+      reconnBrief.say(wire1, "我要預約明天早上六點半", false);
+      reconnBrief.callTool(wire1, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      const wire2 = await reconnBrief.reconnect("gem-rec-b2");
+      reconnBrief.say(wire2, "的一般計程車", true);
+      reconnBrief.say(wire2, "對", true);
+      reconnBrief.callTool(wire2, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(reconnBrief.proposals()).toHaveLength(1);
+      expect(reconnBrief.proposals()[0]!.callId).toBe("2:c2");
+
+      reconnBrief.say(wire2, "還是要預約明天早上七點", true);
+      reconnBrief.callTool(wire2, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(reconnBrief.proposals()).toHaveLength(1);
+      expectClarificationPayload(
+        reconnBrief.toolResponses(wire2)[0]!.response,
+        "2:c3",
+      );
+    } finally {
+      reconnBrief.session.terminate();
+    }
+  });
+
+  it("Finding 3 (41f424b717): blocks negated immediate, 預約司機, and relative day/鐘頭 phrases on Gemini while preserving counter-examples", async () => {
+    // Two-turn negated immediate replies after full reservation.
+    for (const reply of ["不是現在", "不要現在"]) {
+      const rig = createGeminiRig();
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, "我要預約明天早上六點半的一般計程車");
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        rig.say(wire, reply);
+        rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        rig.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), reply).toHaveLength(0);
+        expect(rig.toolResponses(wire), reply).toHaveLength(3);
+        expectClarificationPayload(
+          rig.toolResponses(wire)[0]!.response,
+          "1:c1",
+        );
+        expectClarificationPayload(
+          rig.toolResponses(wire)[1]!.response,
+          "1:c2",
+        );
+        expectClarificationPayload(
+          rig.toolResponses(wire)[2]!.response,
+          "1:c3",
+        );
+        rig.callTool(wire, "c4", "prepare_booking", SCHEDULED_ARGS);
+        expect(rig.proposals(), reply).toHaveLength(1);
+        expect(rig.proposals()[0]!.callId).toBe("1:c4");
+      } finally {
+        rig.session.terminate();
+      }
+    }
+
+    // Unlock counter-examples after clarification still work.
+    for (const reply of ["現在就要", "不要預約，現在就要", "對"]) {
+      const rig = createGeminiRig();
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, "我要預約明天早上六點半的一般計程車");
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        rig.say(wire, reply);
+        rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), reply).toHaveLength(1);
+        expect(rig.proposals()[0]!.callId).toBe("1:c2");
+      } finally {
+        rig.session.terminate();
+      }
+    }
+
+    // Single-turn negated immediate + new reservation with 司機 + relative day/鐘頭.
+    for (const phrase of [
+      "我要預約明天早上六點半，不是要馬上出發",
+      "明天早上六點半，不要現在馬上出發",
+      "請問可以預約司機明天早上六點半來接我嗎",
+      "請三天後來接我",
+      "半個鐘頭後來接我",
+    ]) {
+      const rig = createGeminiRig();
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, phrase);
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), phrase).toHaveLength(0);
+        expect(rig.toolResponses(wire), phrase).toHaveLength(2);
+        expectClarificationPayload(
+          rig.toolResponses(wire)[0]!.response,
+          "1:c1",
+        );
+        expectClarificationPayload(
+          rig.toolResponses(wire)[1]!.response,
+          "1:c2",
+        );
+      } finally {
+        rig.session.terminate();
+      }
+    }
+
+    // Existing-booking driver inquiries remain allowed.
+    for (const inquiry of ["請問我預約的司機到了嗎", "請問我預約的司機在哪"]) {
+      const rig = createGeminiRig();
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, inquiry);
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), inquiry).toHaveLength(1);
+      } finally {
+        rig.session.terminate();
+      }
+    }
+  });
+
   it("blocks late tails, empty finish, and exact replays; unlocks on prompt boundary + new ambiguous or immediate reply", async () => {
     const rig = createGeminiRig();
     try {
@@ -769,6 +953,98 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: OpenAiRealtimeDuplexSession 
       expect(poi.proposals()).toHaveLength(1);
     } finally {
       poi.session.terminate();
+    }
+  });
+
+  it("Finding 3 (41f424b717): blocks negated immediate, 預約司機, and relative day/鐘頭 phrases on OpenAI while preserving counter-examples", async () => {
+    // Two-turn negated immediate replies after full reservation.
+    for (const reply of ["不是現在", "不要現在"]) {
+      const rig = createOpenAiRig(true);
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, "u1", "我要預約明天早上六點半的一般計程車");
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        rig.say(wire, "u2", reply);
+        rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        rig.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), reply).toHaveLength(0);
+        expect(rig.functionOutputs(wire), reply).toHaveLength(3);
+        expectClarificationPayload(
+          rig.functionOutputs(wire)[0]!.response,
+          "c1",
+        );
+        expectClarificationPayload(
+          rig.functionOutputs(wire)[1]!.response,
+          "c2",
+        );
+        expectClarificationPayload(
+          rig.functionOutputs(wire)[2]!.response,
+          "c3",
+        );
+        rig.callTool(wire, "c4", "prepare_booking", SCHEDULED_ARGS);
+        expect(rig.proposals(), reply).toHaveLength(1);
+        expect(rig.proposals()[0]!.callId).toBe("c4");
+      } finally {
+        rig.session.terminate();
+      }
+    }
+
+    // Unlock counter-examples after clarification still work.
+    for (const reply of ["現在就要", "不要預約，現在就要", "對"]) {
+      const rig = createOpenAiRig(true);
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, "u1", "我要預約明天早上六點半的一般計程車");
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        rig.say(wire, "u2", reply);
+        rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), reply).toHaveLength(1);
+        expect(rig.proposals()[0]!.callId).toBe("c2");
+      } finally {
+        rig.session.terminate();
+      }
+    }
+
+    // Single-turn negated immediate + new reservation with 司機 + relative day/鐘頭.
+    for (const phrase of [
+      "我要預約明天早上六點半，不是要馬上出發",
+      "明天早上六點半，不要現在馬上出發",
+      "請問可以預約司機明天早上六點半來接我嗎",
+      "請三天後來接我",
+      "半個鐘頭後來接我",
+    ]) {
+      const rig = createOpenAiRig(true);
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, "u1", phrase);
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), phrase).toHaveLength(0);
+        expect(rig.functionOutputs(wire), phrase).toHaveLength(2);
+        expectClarificationPayload(
+          rig.functionOutputs(wire)[0]!.response,
+          "c1",
+        );
+        expectClarificationPayload(
+          rig.functionOutputs(wire)[1]!.response,
+          "c2",
+        );
+      } finally {
+        rig.session.terminate();
+      }
+    }
+
+    // Existing-booking driver inquiries remain allowed.
+    for (const inquiry of ["請問我預約的司機到了嗎", "請問我預約的司機在哪"]) {
+      const rig = createOpenAiRig(true);
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, "u1", inquiry);
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), inquiry).toHaveLength(1);
+      } finally {
+        rig.session.terminate();
+      }
     }
   });
 

@@ -39,6 +39,9 @@ const TRANSCRIPT_LIMIT_MS = 2_500;
 const TRANSCRIPT_PAUSE_MS = 800;
 const TRANSCRIPT_FINISHED_PAUSE_MS = 200;
 const MAX_TRANSCRIPT_CHARS = 500;
+const INBOUND_AUDIO_SPEECH_RMS_THRESHOLD = 400;
+const INBOUND_AUDIO_MIN_SPEECH_MS = 60;
+const INBOUND_AUDIO_TURN_GAP_MS = 300;
 
 type JsonObject = Record<string, unknown>;
 
@@ -110,6 +113,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   private nudgeHeld = false;
   private consecutiveNudges = 0;
   private previousInput: number | undefined;
+  private inboundAudioInSpeech = false;
+  private inboundAudioSpeechMs = 0;
+  private inboundAudioSilenceMs = INBOUND_AUDIO_TURN_GAP_MS;
   private outputSum = 0;
   private outputCount = 0;
   // Only a fresh, single-input Live connection can resolve a confirmation.
@@ -254,6 +260,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   sendAudioFrame(frame: Uint8Array): void {
     if (!frame.length) return;
     const samples = muLawToPcm16(frame);
+    if (!this.isolatedInstructions) {
+      this.observeInboundAudioSpeech(samples, frame.byteLength);
+    }
     const data = Buffer.alloc(samples.length * 4);
     let offset = 0;
     let previousInput = this.previousInput;
@@ -326,6 +335,39 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   noteCallerSpeechEnded(): void {
     if (this.isolatedInstructions) return;
     this.bookingTimingIntent.noteSpeechStopped();
+  }
+
+  private resetInboundAudioSpeechState(): void {
+    this.inboundAudioInSpeech = false;
+    this.inboundAudioSpeechMs = 0;
+    this.inboundAudioSilenceMs = INBOUND_AUDIO_TURN_GAP_MS;
+  }
+
+  private observeInboundAudioSpeech(
+    samples: Int16Array,
+    byteLength: number,
+  ): void {
+    const frameDurationMs = (byteLength / 8_000) * 1_000;
+    if (audibleLevel(samples) >= INBOUND_AUDIO_SPEECH_RMS_THRESHOLD) {
+      this.inboundAudioSilenceMs = 0;
+      if (!this.inboundAudioInSpeech) {
+        this.inboundAudioSpeechMs += frameDurationMs;
+        if (this.inboundAudioSpeechMs >= INBOUND_AUDIO_MIN_SPEECH_MS) {
+          this.inboundAudioInSpeech = true;
+          this.bookingTimingIntent.noteInboundAudioSpeechStarted();
+        }
+      }
+    } else {
+      this.inboundAudioSilenceMs += frameDurationMs;
+      if (this.inboundAudioInSpeech) {
+        if (this.inboundAudioSilenceMs >= INBOUND_AUDIO_TURN_GAP_MS) {
+          this.inboundAudioInSpeech = false;
+          this.inboundAudioSpeechMs = 0;
+        }
+      } else {
+        this.inboundAudioSpeechMs = 0;
+      }
+    }
   }
 
   private cancelEmptyTurnNudge(): void {
@@ -589,6 +631,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   terminate(reason: NativeVoiceEndedReason = "closed_by_caller"): void {
     if (this.terminated) return;
     this.terminated = true;
+    this.resetInboundAudioSpeechState();
     this.bookingTimingIntent.reset();
     this.disconnect(reason);
   }
@@ -723,8 +766,6 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       else if (inputTranscription)
         this.receiveMainDialogueTranscript(inputTranscription);
       if (content?.interrupted === true) {
-        if (!this.isolatedInstructions)
-          this.bookingTimingIntent.noteProviderInterrupted();
         this.muteCurrentTurn();
       }
       const calls = asObject(message.toolCall)?.functionCalls;
@@ -1027,6 +1068,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     this.pendingConnect = null;
     this.connection = null;
     this.resetTurn();
+    this.resetInboundAudioSpeechState();
     this.bookingTimingIntent.noteConnectionReset();
     this.previousInput = undefined;
     this.toolCalls.clear();
@@ -1067,4 +1109,15 @@ function asObject(value: unknown): JsonObject | null {
 
 function isTokenCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function audibleLevel(pcm: Int16Array): number {
+  let sum = 0;
+  let power = 0;
+  for (const sample of pcm) {
+    sum += sample;
+    power += sample * sample;
+  }
+  const n = pcm.length || 1;
+  return Math.sqrt(Math.max(0, power - (sum * sum) / n) / n);
 }

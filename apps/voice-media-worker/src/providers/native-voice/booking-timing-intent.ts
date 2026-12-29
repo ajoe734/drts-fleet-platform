@@ -92,6 +92,8 @@ const SIMPLIFIED_TO_TRADITIONAL: Readonly<Record<string, string>> = {
   状: "狀",
   态: "態",
   牌: "牌",
+  头: "頭",
+  几: "幾",
 };
 
 const CLAUSE_SPLIT_RE = /[，,、。！？!?;；\n]+/u;
@@ -101,7 +103,7 @@ const STRIP_PARTICLES_RE = /[嗯恩啊喔哦對是好啦吧了的\s]+/gu;
 // Must NOT match new-booking requests such as "我要預約...", "幫我預約...",
 // or polite "請問可以幫我預約...".
 const EXISTING_BOOKING_INQUIRY_RE =
-  /(?:查|查詢|幫我查|幫我看|看一下).*(?:預約單|預約的|預約|訂單|那(?:一)?(?:筆|趟|台)|剛(?:剛|才)預|之前預|原本預|既有)|確認一下.*(?:預約單|預約的那(?:一)?(?:筆|趟|台)|剛(?:剛|才)預|之前預|原本預|既有|訂單)|(?:預約單|既有的預約|之前的預約|原本的預約|本來的預約|剛(?:剛|才)預約(?:的|了)?|已經預約(?:了|的)?|預約的那(?:一)?(?:筆|趟|台)|(?:預約|訂單)(?:編號|狀態|紀錄|記錄|進度))|(?:我有(?:一筆|一個)?|請問|想問|要問|詢問).*(?:預約單|預約的那(?:一)?(?:筆|趟|台)|剛(?:剛|才)(?:的)?預約|之前(?:的)?預約|原本(?:的)?預約|已經預約)|(?:我(?:有(?:一筆|一個)?)?.*)?預約(?:單)?.*(?:司機|車牌|狀態|到了嗎|到了沒|在哪|派車了嗎|派車了沒)/u;
+  /(?:查|查詢|幫我查|幫我看|看一下).*(?:預約單|預約的|預約|訂單|那(?:一)?(?:筆|趟|台)|剛(?:剛|才)預|之前預|原本預|既有)|確認一下.*(?:預約單|預約的那(?:一)?(?:筆|趟|台)|剛(?:剛|才)預|之前預|原本預|既有|訂單)|(?:預約單|既有的預約|之前的預約|原本的預約|本來的預約|剛(?:剛|才)預約(?:的|了)?|已經預約(?:了|的)?|預約的那(?:一)?(?:筆|趟|台)|(?:預約|訂單)(?:編號|狀態|紀錄|記錄|進度))|(?:我有(?:一筆|一個)?|請問|想問|要問|詢問).*(?:預約單|預約的那(?:一)?(?:筆|趟|台)|剛(?:剛|才)(?:的)?預約|之前(?:的)?預約|原本(?:的)?預約|已經預約)|(?:我(?:有(?:一筆|一個)?)?.*)?預約(?:單|的)?.*(?:司機(?:到了|來了|在哪|是誰|幾點到|還有多久|電話|聯絡)|車牌|狀態|到了嗎|到了沒|來了嗎|來了沒|在哪|派(?:車|司機)了?(?:嗎|沒)|出車了?(?:嗎|沒))/u;
 
 const EXISTING_BOOKING_MUTATION_RE =
   /(?:取消|退掉|刪掉|改單|修改|更改|變更).*(?:預約|訂單|那(?:一)?(?:筆|趟)|明天|後天|這筆)|(?:預約|訂單).*(?:要取消|想取消|幫我取消|要改|想改|幫我改|改成|改到|改期|延後|提前)/u;
@@ -117,7 +119,12 @@ const CONTRASTIVE_RESERVATION_PIVOT_RE =
   /(?:而是|改(?:成|為|約|訂|預約)|換(?:成|為)|是要|是(?:預約|預訂|預定)|要(?:預約|預訂|預定))/u;
 
 const IMMEDIATE_NEGATION_PREFIX_RE =
-  /(?:不要|不用|不是|別|不必|不需(?:要)?|非|免|並非|不想|不打算|不用再|\bnot(?:\s+right)?\s*|\bdon'?t\s+(?:want|need|send(?:\s+it)?)\s*)\s*(?:幫我|給我)?$/u;
+  /(?:(?:並|也|都)?(?:不要|不用再|不用|不是|別|不必|不需(?:要)?|非|免|並非|不想|不打算)|先(?:不要|不用)|暫時(?:不要|不用)|\bnot(?:\s+(?:for\s+)?right)?\s*|\bdon'?t\s+(?:want(?:\s+to)?|need(?:\s+to)?|send(?:\s+it)?)\s*)(?:要|想|打算|幫我|給我|說|指|叫|派|就|還|先|現在|馬上|立刻|立即|即刻|即時|直接|\s)*$/u;
+
+const BARE_IMMEDIATE_FOR_NEGATION_RE = /(?:現在(?!在)|即時|\bnow\b)/gu;
+
+const POSTFIX_NEGATED_NOW_RE =
+  /現在\s*(?:先|還)?(?:不要|不用再?|不需要|不必|不想|別)(?:\s*(?:叫車|派車|出發|要車|搭車|來接|過來|上車|走|要|啦|喔|哦|啊|吧|了))?$/u;
 
 // Strong immediate-departure cues (excluding "馬上幫我預約" style requests).
 const STRONG_IMMEDIATE_RE =
@@ -185,13 +192,15 @@ const SELF_CORRECTION_RE =
 const BARE_CLOCK_TEMPORAL_FOLLOW_RE =
   /^(?:左右|前後|之前|以前|之後|以後|前|後|整|準時|再|要(?:出發|搭車|上車|叫車|派車|去|走)|出發|來接|過來|上車|搭車)/u;
 
-const ZH_RELATIVE_MINUTES =
+const ZH_RELATIVE_COUNT =
   "(?:[1-9][0-9]*|(?:[二三四五六七八九]?十[一二三四五六七八九]?|[一二兩三四五六七八九]))";
-const ZH_RELATIVE_HOURS =
-  "(?:半個?小時|[0-9]+(?:\\.[0-9]+)?(?:個)?小時|[一二兩三四五六七八九十]+(?:個半|個)?小時)";
+const ZH_HOUR_UNIT = "(?:小時|鐘頭)";
+const ZH_RELATIVE_HOURS = `(?:半個?${ZH_HOUR_UNIT}|[0-9]+(?:\\.[0-9]+)?(?:個半|個)?${ZH_HOUR_UNIT}|[一二兩三四五六七八九十]+(?:個半|個)?${ZH_HOUR_UNIT})`;
+const ZH_RELATIVE_DAYS_OR_WKS = `(?:${ZH_RELATIVE_COUNT}(?:天|日|(?:個)?(?:週|星期|禮拜)))`;
+const ZH_RELATIVE_OFFSET = `(?:${ZH_RELATIVE_DAYS_OR_WKS}|${ZH_RELATIVE_HOURS}|${ZH_RELATIVE_COUNT}分鐘|一刻鐘)`;
 
 const FUTURE_TIME_OF_DAY_OR_OFFSET_RE = new RegExp(
-  `(?:今晚|今天晚上|今天下午|今天中午|今天傍晚)|(?:過|再過)?(?:${ZH_RELATIVE_HOURS}|${ZH_RELATIVE_MINUTES}分鐘|一刻鐘)(?:後|以後|之後)|(?:過|再過)(?:${ZH_RELATIVE_HOURS}|${ZH_RELATIVE_MINUTES}分鐘|一刻鐘)(?:再)?(?:出發|叫車|派車|搭車|過來|來接|去|走)?|(?:晚點|晚一點|稍後|等一下再|等會兒再|過一陣子再)(?:出發|叫車|派車|搭車|過來|來接|去|走)|\\bin\\s+(?:an?\\s+hour|half\\s+an\\s+hour|[1-9][0-9]*\\s*(?:min(?:ute)?s?|hours?|hrs?))\\b`,
+  `(?:今晚|今天晚上|今天下午|今天中午|今天傍晚)|(?:過|再過)?${ZH_RELATIVE_OFFSET}(?:後|以後|之後)|(?:過|再過)${ZH_RELATIVE_OFFSET}(?:再)?(?:出發|叫車|派車|搭車|過來|來接|去|走)?|(?:晚點|晚一點|稍後|等一下再|等會兒再|過一陣子再)(?:出發|叫車|派車|搭車|過來|來接|去|走)|\\bin\\s+(?:an?\\s+(?:hour|day|week)|half\\s+an\\s+hour|[1-9][0-9]*\\s*(?:min(?:ute)?s?|hours?|hrs?|days?|weeks?))\\b`,
   "u",
 );
 
@@ -262,7 +271,11 @@ function findImmediateMatchIndex(clause: string): number {
 }
 
 function hasNegatedImmediate(clause: string): boolean {
-  for (const pattern of [STRONG_IMMEDIATE_RE, NOW_DEPARTURE_RE]) {
+  for (const pattern of [
+    STRONG_IMMEDIATE_RE,
+    NOW_DEPARTURE_RE,
+    BARE_IMMEDIATE_FOR_NEGATION_RE,
+  ]) {
     for (const match of clause.matchAll(pattern)) {
       const start = match.index;
       if (start === undefined) continue;
@@ -271,7 +284,7 @@ function hasNegatedImmediate(clause: string): boolean {
       }
     }
   }
-  return false;
+  return POSTFIX_NEGATED_NOW_RE.test(clause);
 }
 
 function findScheduledMatchIndex(
@@ -499,6 +512,8 @@ export class BookingTimingIntentTracker {
   private usesExternalSpeechBoundaries = false;
   private speechTurnSeq = 0;
   private clarifiedAtSpeechTurnSeq = 0;
+  private inboundAudioTurnSeq = 0;
+  private clarifiedAtInboundAudioTurnSeq = 0;
   private speechInProgress = false;
 
   private pendingFragment = "";
@@ -526,10 +541,26 @@ export class BookingTimingIntentTracker {
     this.usesExternalSpeechBoundaries = true;
   }
 
+  // Provider turn interruption never proves a new post-clarification caller
+  // utterance and must not clear pre-clarification fragment attribution or
+  // advance utteranceSeq.
   noteProviderInterrupted(): void {
+    // Intentionally retained as a no-op for caller compatibility.
+  }
+
+  // Tracks inbound caller speech starts on Gemini Live without marking
+  // postClarificationSpeechObserved (no-transcript unlocking remains owned
+  // by VOICE-RESERVATION-SPEECH-BOUNDARY-20261229).
+  noteInboundAudioSpeechStarted(): void {
     if (this.usesExternalSpeechBoundaries) return;
-    this.endUtterance();
-    this.utteranceSeq += 1;
+    this.inboundAudioTurnSeq += 1;
+    if (
+      this.awaitingClarification &&
+      this.inboundAudioTurnSeq > this.clarifiedAtInboundAudioTurnSeq &&
+      this.fragmentBelongsToPreClarification
+    ) {
+      this.endUtterance();
+    }
   }
 
   noteSpeechStarted(itemId?: string): void {
@@ -583,6 +614,13 @@ export class BookingTimingIntentTracker {
         this.usesExternalSpeechBoundaries &&
         this.awaitingClarification &&
         this.speechTurnSeq <= this.clarifiedAtSpeechTurnSeq;
+      const preClarificationByInboundAudio =
+        !this.usesExternalSpeechBoundaries &&
+        this.inboundAudioTurnSeq > 0 &&
+        this.awaitingClarification &&
+        this.inboundAudioTurnSeq <= this.clarifiedAtInboundAudioTurnSeq;
+      const preClarificationBySpeech =
+        preClarificationByExternalSpeech || preClarificationByInboundAudio;
       if (this.pendingFragment.length === 0) {
         const candidateNormalized = normalizeText(text);
         if (
@@ -602,9 +640,8 @@ export class BookingTimingIntentTracker {
         if (!this.usesExternalSpeechBoundaries) {
           this.utteranceSeq += 1;
         }
-        this.fragmentBelongsToPreClarification =
-          preClarificationByExternalSpeech;
-      } else if (preClarificationByExternalSpeech) {
+        this.fragmentBelongsToPreClarification = preClarificationBySpeech;
+      } else if (preClarificationBySpeech) {
         this.fragmentBelongsToPreClarification = true;
       }
       this.pendingFragment = (this.pendingFragment + text).slice(
@@ -736,7 +773,9 @@ export class BookingTimingIntentTracker {
   }
 
   noteConnectionReset(): void {
-    this.endUtterance();
+    if (!this.fragmentBelongsToPreClarification) {
+      this.endUtterance();
+    }
     this.speechInProgress = false;
     this.itemUtteranceSeqs.clear();
     this.completedItemIds.clear();
@@ -758,6 +797,8 @@ export class BookingTimingIntentTracker {
     this.postClarificationSpeechObserved = false;
     this.speechTurnSeq = 0;
     this.clarifiedAtSpeechTurnSeq = 0;
+    this.inboundAudioTurnSeq = 0;
+    this.clarifiedAtInboundAudioTurnSeq = 0;
     this.speechInProgress = false;
     this.lastUtteranceDigest = null;
     this.clarifiedUtteranceDigest = null;
@@ -802,6 +843,7 @@ export class BookingTimingIntentTracker {
       this.awaitingClarification = true;
       this.clarifiedAtUtteranceSeq = this.utteranceSeq;
       this.clarifiedAtSpeechTurnSeq = this.speechTurnSeq;
+      this.clarifiedAtInboundAudioTurnSeq = this.inboundAudioTurnSeq;
       this.clarifiedUtteranceDigest = this.lastUtteranceDigest;
     }
     if (this.pendingFragment.length > 0) {

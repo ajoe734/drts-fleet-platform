@@ -723,4 +723,121 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker &
       expect(payload).not.toContain("明天早上七點半");
     }
   });
+
+  it("classifies negated immediate, 預約司機, and relative day/week/鐘頭 offsets as scheduled while preserving counter-examples (41f424b717)", () => {
+    const scheduledCases = [
+      "不是現在",
+      "不要現在",
+      "不用現在",
+      "現在不要",
+      "現在先不要",
+      "不是即時",
+      "not now",
+      "not right now",
+      "我要預約明天早上六點半，不是要馬上出發",
+      "明天早上六點半，不要現在馬上出發",
+      "請問可以預約司機明天早上六點半來接我嗎",
+      "請三天後來接我",
+      "3天後出發",
+      "兩週後來接我",
+      "半個鐘頭後來接我",
+      "半个钟头后来接我",
+      "兩個鐘頭後出發",
+      "in 3 days",
+      "in a week",
+    ];
+    for (const phrase of scheduledCases) {
+      expect(classifyCallerTimingUtterance(phrase), phrase).toBe("scheduled");
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance(phrase);
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "c_41f_sched")?.outcome,
+        phrase,
+      ).toBe("needs_input");
+    }
+
+    expect(classifyCallerTimingUtterance("現在就要")).toBe("immediate");
+    expect(classifyCallerTimingUtterance("不要預約，現在就要")).toBe(
+      "immediate",
+    );
+    expect(classifyCallerTimingUtterance("不要預約現在就要")).toBe("immediate");
+    expect(classifyCallerTimingUtterance("不好意思現在就要")).toBe("immediate");
+    expect(classifyCallerTimingUtterance("對")).toBe("neutral");
+    expect(classifyCallerTimingUtterance("我現在在台北車站")).toBe("neutral");
+    expect(classifyCallerTimingUtterance("我現在不在家")).toBe("neutral");
+    expect(classifyCallerTimingUtterance("請問我預約的司機到了嗎")).toBe(
+      "existing_booking_reference",
+    );
+    expect(classifyCallerTimingUtterance("請問我預約的司機在哪")).toBe(
+      "existing_booking_reference",
+    );
+    expect(classifyCallerTimingUtterance("請問我之前的預約司機來了嗎")).toBe(
+      "existing_booking_reference",
+    );
+    expect(classifyCallerTimingUtterance("我想查我明天的預約單")).toBe(
+      "existing_booking_reference",
+    );
+    expect(classifyCallerTimingUtterance("取消三天後的預約")).toBe(
+      "existing_booking_reference",
+    );
+    expect(classifyCallerTimingUtterance("不要預約明天早上六點半")).toBe(
+      "negated_reservation",
+    );
+    expect(classifyCallerTimingUtterance("不是明天也不是後天")).toBe(
+      "negated_reservation",
+    );
+  });
+
+  it("gates late neutral transcripts via inbound audio turns and preserves pre-clarification attribution across interruption and reset (41f424b717)", () => {
+    // Pre-clarification u2 late neutral transcript stays blocked until inbound turn 3.
+    const inbound = new BookingTimingIntentTracker();
+    inbound.noteInboundAudioSpeechStarted();
+    inbound.recordChunk("我要預約明天早上六點半的一般計程車", true);
+    inbound.noteInboundAudioSpeechStarted();
+    expect(inbound.checkToolCall(onDemandBookingCall, "i1")?.outcome).toBe(
+      "needs_input",
+    );
+    inbound.recordChunk("從台北車站上車", true);
+    expect(inbound.checkToolCall(onDemandBookingCall, "i2")?.outcome).toBe(
+      "needs_input",
+    );
+    // Inbound turn 3 without transcript still stays blocked (split ruling: no auto-unlock without transcript).
+    inbound.noteInboundAudioSpeechStarted();
+    expect(inbound.checkToolCall(onDemandBookingCall, "i3")?.outcome).toBe(
+      "needs_input",
+    );
+    // Once turn 3 delivers a transcript, it unlocks.
+    inbound.recordChunk("對", true);
+    expect(inbound.checkToolCall(onDemandBookingCall, "i4")).toBeNull();
+
+    // noteProviderInterrupted() does not clear pre-clarification fragment attribution even without external speech boundaries.
+    const interrupted = new BookingTimingIntentTracker();
+    interrupted.recordChunk("我要預約明天早上六點半", false);
+    expect(interrupted.checkToolCall(onDemandBookingCall, "p1")?.outcome).toBe(
+      "needs_input",
+    );
+    interrupted.noteProviderInterrupted();
+    interrupted.recordChunk("的一般計程車", true);
+    expect(interrupted.checkToolCall(onDemandBookingCall, "p2")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(interrupted.checkToolCall(onDemandBookingCall, "p3")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // noteConnectionReset() preserves unfinished pre-clarification fragment attribution across reconnect.
+    const reset = new BookingTimingIntentTracker();
+    reset.recordChunk("我要預約明天早上六點半", false);
+    expect(reset.checkToolCall(onDemandBookingCall, "r1")?.outcome).toBe(
+      "needs_input",
+    );
+    reset.noteConnectionReset();
+    reset.recordChunk("的一般計程車", true);
+    expect(reset.checkToolCall(onDemandBookingCall, "r2")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(reset.checkToolCall(onDemandBookingCall, "r3")?.outcome).toBe(
+      "needs_input",
+    );
+  });
 });
