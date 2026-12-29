@@ -465,7 +465,18 @@ function matchesFields(
   return remaining.size === 0;
 }
 
-const ackInputs = new Set(["api", "gate", "session", "handoff", "capability"]);
+// The probe supplies api and gate. The remaining names in the request come
+// from signal's parameters or globals, never from the probe's caller.
+const signalInputs = new Set([
+  "session",
+  "handoff",
+  "capability",
+  "fetch",
+  "encodeURIComponent",
+  "AbortSignal",
+  "JSON",
+]);
+const ackInputs = new Set(["api", "gate", ...signalInputs]);
 
 // Follow the target of a write, not keys or default values read from it.
 // Both a declaration and a destructuring assignment can replace an input.
@@ -478,10 +489,7 @@ function targetsAckInput(target: ts.Node): boolean {
   if (ts.isBinaryExpression(target)) return targetsAckInput(target.left);
   if (
     ts.isPropertyAccessExpression(target) ||
-    ts.isElementAccessExpression(target) ||
-    ts.isParenthesizedExpression(target) ||
-    ts.isSpreadElement(target) ||
-    ts.isSpreadAssignment(target)
+    ts.isElementAccessExpression(target)
   )
     return targetsAckInput(target.expression);
   return !!ts.forEachChild(target, targetsAckInput);
@@ -511,6 +519,8 @@ function changesAckInput(node: ts.Node, nested = false): boolean {
     targetsAckInput(node.initializer)
   )
     return true;
+  if (ts.isDeleteExpression(node) && targetsAckInput(node.expression))
+    return true;
   if (
     (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
     (node.operator === ts.SyntaxKind.PlusPlusToken ||
@@ -529,6 +539,8 @@ function seatProbeBindings(signal: ts.FunctionDeclaration) {
     !ts.isBlock(block) ||
     !ts.isFunctionDeclaration(probe) ||
     probe.name?.text !== "createSeatProbe" ||
+    probe.asteriskToken ||
+    ts.getCombinedModifierFlags(probe) !== ts.ModifierFlags.Export ||
     !ts.isSourceFile(probe.parent) ||
     probe.parameters.length !== 1
   )
@@ -549,6 +561,7 @@ function seatProbeBindings(signal: ts.FunctionDeclaration) {
       field.propertyName ||
       field.initializer ||
       field.dotDotDotToken ||
+      signalInputs.has(field.name.text) ||
       names.has(field.name.text)
     )
       return false;
