@@ -532,7 +532,22 @@ if (checks.diagnostic) {
       candidateSha,
       runNamespaceHash: frozen.runNamespaceHash,
     });
-    checks.scenarioTriggers = true;
+    // Missing observations must prevent a dial. They cannot count as
+    // evidence of a successful H11 diagnostic on the isolated positive run.
+    checks.scenarioTriggers =
+      scenarioTriggers.formalPasses === 0 &&
+      isDeepStrictEqual(
+        scenarioTriggers.races.map(({ race, owner, scheduled }) => [
+          race,
+          owner,
+          scheduled,
+        ]),
+        [
+          ["callback_first", "ai", 1],
+          ["agent_first", "human", 0],
+          ["withdrawal_failed", "human", 0],
+        ],
+      );
   } catch (error) {
     scenarioTriggers = {
       failure: /^trigger_[a-z_]+$/u.test(error?.code)

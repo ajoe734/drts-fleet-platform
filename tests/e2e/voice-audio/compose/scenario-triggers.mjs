@@ -298,6 +298,7 @@ export function createScenarioCall(
         signal.throwIfAborted();
         check(
           !trace.dialed &&
+            !scenarioGaps(plan, observations).length &&
             id === callId &&
             library.playbackAssets.every((asset) => assets.includes(asset)),
           "invalid_trigger_dial",
