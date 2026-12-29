@@ -314,11 +314,15 @@ interface ExternalMediaRelease extends ExternalMediaRef {
   expiresAt: number;
 }
 
-/** What PBX answered about a channel when it was asked who has an id. Kept as
- * long as an older answer, or an event or a request that names this channel, can
- * still come: the call or cleanup it belongs to may not have started yet. */
+/** What PBX answered about a channel when it was asked who has an id, or told of
+ * its end. Kept as long as an older answer, or an event or a request that names
+ * this channel, can still come: the call or cleanup it belongs to may not have
+ * started yet, or be over already. */
 interface AnsweredChannel extends ExternalMediaRef {
   channel: CarrierChannelIdentity;
+  /** PBX told, last at `endedAt`, that it left Stasis, is ending or is
+   * destroyed, and has not confirmed since that it has the id. */
+  end?: "leaving" | "destroyed" | undefined;
   /** PBX destroyed it, or named another one or none although this one was known
    * before PBX was asked. Otherwise PBX named it as the holder, or did not say
    * whether it hung it up. */
@@ -4763,6 +4767,13 @@ export class StasisCallController extends EventEmitter {
       if (!readback.overtaken && gaps === this.eventGaps) {
         // Whoever else was known under this id lost it.
         this.noteChannelNews(observed, refs[0]!);
+        for (const told of this.answeredUnder(channelId)) {
+          if (
+            isSameNode(told, refs[0]!) &&
+            isSameChannel(told.channel, observed)
+          )
+            delete told.end;
+        }
         if (held) this.settleDoubt(held);
         return act();
       }
@@ -4938,6 +4949,7 @@ export class StasisCallController extends EventEmitter {
     const earlier = this.answeredChannels.get(key);
     this.answeredChannels.delete(key);
     this.answeredChannels.set(key, {
+      ...earlier,
       channelId,
       channel: { ...channel },
       asteriskId,
@@ -4954,6 +4966,23 @@ export class StasisCallController extends EventEmitter {
         break;
       this.answeredChannels.delete(oldKey);
     }
+  }
+
+  /** Not only on those that are held: the end of a channel can be told before
+   * its `StasisStart`, or after everything that held it. */
+  private recordEnd(
+    { timestamp, ...ref }: ChannelNews,
+    end: NonNullable<AnsweredChannel["end"]>,
+  ): void {
+    // Whoever hears of this channel only now, or again, must not take it for
+    // one that is still there. Without a creation time it can be another one.
+    this.recordAnswer(
+      ref,
+      end === "destroyed" && ref.channel.creationtime !== undefined,
+    );
+    const told = this.answeredChannels.get(this.nodeChannelKey(ref))!;
+    if (told.end !== "destroyed") told.end = end;
+    if (!isEarlier(timestamp, told.endedAt)) told.endedAt = timestamp;
   }
 
   /** Whether PBX told that this channel no longer has its id. `maybe`: it told
@@ -4996,12 +5025,25 @@ export class StasisCallController extends EventEmitter {
     ) {
       held.claimed = true;
     }
+    for (const { end, endedAt, ...told } of this.answeredUnder(
+      held.channelId,
+    )) {
+      if (
+        !end ||
+        !isSameNode(told, held) ||
+        !isSameChannel(told.channel, held.channel) ||
+        // PBX sent the event that names this one later.
+        isEarlier(endedAt, held.aliveAt ?? held.channel.creationtime)
+      )
+        continue;
+      held.endUnanswered = true;
+      if (end === "destroyed") held.claimed = true;
+    }
     for (const left of this.heldUnder(held.channelId)) {
       if (!isSameNode(left, held) || !isSameChannel(left.channel, held.channel))
         continue;
       if (left.claimed) held.claimed = true;
       if (left.eventsMissed) held.eventsMissed = true;
-      if (left.endUnanswered) held.endUnanswered = true;
     }
     return held;
   }
@@ -5037,14 +5079,11 @@ export class StasisCallController extends EventEmitter {
       event?.type === "StasisEnd" ||
       event?.type === "ChannelDestroyed" ||
       event?.type === "ChannelHangupRequest";
-    if (
-      event?.type === "ChannelDestroyed" &&
-      channel.creationtime !== undefined &&
-      !precedesCarrierCreation(channel, timestamp)
-    ) {
-      // Whoever hears of this channel only now, or again, must not take it for
-      // one that is still there.
-      this.recordAnswer(news, true);
+    if (ended && !precedesCarrierCreation(channel, timestamp)) {
+      this.recordEnd(
+        news,
+        event.type === "ChannelDestroyed" ? "destroyed" : "leaving",
+      );
     }
     for (const readback of this.openReadbacks) {
       const about = readback.refs.filter(

@@ -31391,4 +31391,210 @@ describe("paired carrier media start phase", () => {
       f.cleanup();
     }
   });
+
+  /** Who tells when he was created: his `StasisStart`, his end, PBX's
+   * answers. */
+  const knownTimes = [
+    { start: true, end: true, answer: true },
+    { start: false, end: false, answer: false },
+    { start: false, end: false, answer: true },
+    { start: true, end: false, answer: true },
+    { start: false, end: true, answer: true },
+  ];
+  const timedOrNot = (channel: AriChannel, isTimed: boolean): AriChannel => {
+    const { creationtime, ...untimed } = channel;
+    expect(creationtime).toBeDefined();
+    return isTimed ? channel : untimed;
+  };
+  const toldEnds = [
+    "StasisEnd",
+    "ChannelHangupRequest",
+    "ChannelDestroyed",
+  ] as const;
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      toldEnds.flatMap((type) => [
+        ...(
+          [
+            "before his StasisStart",
+            "while PBX is asked who he is",
+            "while PBX is asked to hang him up",
+            "after that failed",
+          ] as const
+        ).flatMap((when) =>
+          refusedEntries.map((refusal) => ({ paired, refusal, type, when })),
+        ),
+        {
+          paired,
+          refusal: "he leaves before he is answered" as const,
+          type,
+          when: "before his StasisStart" as const,
+        },
+      ]),
+    ),
+  )(
+    "keeps the end of a refused caller under em-1 until his StasisStart comes again: Call 1's leg can have his id (paired=$paired, $refusal, $type told $when)",
+    async ({ paired, refusal, type, when }) => {
+      const run = async (timed: (typeof knownTimes)[number]) => {
+        const pbxHas: { delete?: (id: string) => Response } = {};
+        const failure = deferred<void>();
+        const isHungUp = when.includes("hang") || when.includes("failed");
+        let failing = isHungUp;
+        const t = await refuseWhileCall1Waits(
+          {
+            paired,
+            handleDeleteChannel: async (id) => {
+              if (id !== "em-1" || !failing) return pbxHas.delete!(id);
+              failing = false;
+              if (when !== "after that failed") await failure.promise;
+              return new Response(null, { status: 503 });
+            },
+          },
+          refusal,
+        );
+        const { f, pbx, slow } = t;
+        pbxHas.delete = pbx.options.handleDeleteChannel;
+        const old = {
+          ...t.old,
+          channel: timedOrNot(t.old.channel, timed.start),
+        };
+        const end = timedOrNot(t.old.channel, timed.end);
+        pbx.held.set("em-1", timedOrNot(t.old.channel, timed.answer));
+        try {
+          if (when !== "before his StasisStart") {
+            if (!isHungUp) slow.slow.add("em-1");
+            const asked = slow.nextAsked("em-1");
+            void f.fireAri(old);
+            if (isHungUp)
+              await f.waitForCondition(() => deletesOf(f, "em-1") === 1);
+            else await asked;
+            if (when === "after that failed") await pause();
+          }
+          await endLeg(f, end, type);
+          const leg = t.giveAway();
+          t.setUnreadable(true);
+          slow.releaseAll();
+          failure.resolve();
+          await pause();
+          for (let again = 0; again < 2; again++) {
+            await f.fireAri(old);
+            await pause();
+          }
+          if (pbx.held.get("em-1") !== leg) return "Call 1's leg is hung up";
+          t.setUnreadable(false);
+          await t.connect(leg);
+          return deletesOf(f, "em-1") - (isHungUp ? 1 : 0);
+        } finally {
+          t.cleanup();
+        }
+      };
+      expect(await Promise.all(knownTimes.map(run))).toEqual(
+        knownTimes.map(() => 1),
+      );
+    },
+  );
+
+  it.each(
+    refusedEntries.flatMap((refusal) =>
+      (
+        [
+          "PBX still has him",
+          "nobody waits for a leg",
+          "a call on another PBX waits for a leg",
+          "it was the end of an earlier one of his name",
+          "it was the end of one of another PBX",
+          "PBX sent his StasisStart after it",
+          "PBX confirmed him since",
+        ] as const
+      ).flatMap((but) =>
+        toldEnds.flatMap((type) =>
+          // PBX destroyed him, or somebody of his name.
+          type === "ChannelDestroyed" && but.includes("waits for a leg")
+            ? []
+            : { refusal, but, type },
+        ),
+      ),
+    ),
+  )(
+    "hangs up a refused caller under em-1 whose StasisStart follows his end, but $but ($refusal, $type)",
+    async ({ refusal, but, type }) => {
+      const run = async (timed: (typeof knownTimes)[number]) => {
+        const pbxHas: { delete?: (id: string) => Response } = {};
+        let failing = but === "PBX confirmed him since";
+        const t = await refuseWhileCall1Waits(
+          {
+            paired: false,
+            handleDeleteChannel: (id) => {
+              if (id !== "em-1" || !failing) return pbxHas.delete!(id);
+              failing = false;
+              return new Response(null, { status: 503 });
+            },
+          },
+          refusal,
+        );
+        const { f, pbx } = t;
+        pbxHas.delete = pbx.options.handleDeleteChannel;
+        const old = {
+          ...t.old,
+          channel: timedOrNot(t.old.channel, timed.start),
+        };
+        let end = timedOrNot(t.old.channel, timed.end);
+        pbx.held.set("em-1", timedOrNot(t.old.channel, timed.answer));
+        try {
+          if (but.includes("waits for a leg")) {
+            f.createGates[0]!.reject(new AriHttpError(400, "refused"));
+            await settled(f);
+          }
+          if (but === "a call on another PBX waits for a leg") {
+            const other = { ...f.makeInbound("chan-2"), asterisk_id: "node-2" };
+            pbx.held.set("chan-2", other.channel);
+            await f.fireAri(other);
+            await f.waitForCreateCount(2);
+          }
+          if (but === "it was the end of an earlier one of his name")
+            end = {
+              ...end,
+              creationtime: new Date(
+                Date.parse(t.old.channel.creationtime!) - 5_000,
+              ).toISOString(),
+            };
+          if (but === "it was the end of one of another PBX")
+            await f.fireAri({
+              type,
+              application: "drts-voice",
+              channel: end,
+              cause: 16,
+              asterisk_id: "node-2",
+              timestamp: f.nextIso(1),
+            });
+          else await endLeg(f, end, type);
+          if (but === "PBX sent his StasisStart after it")
+            old.timestamp = f.nextIso(1);
+          if (but === "PBX confirmed him since") {
+            await f.fireAri(old);
+            await f.waitForCondition(() => deletesOf(f, "em-1") === 1);
+            await pause();
+          }
+          t.setUnreadable(but !== "PBX still has him");
+          await f.fireAri(old);
+          await pause();
+          return pbx.held.has("em-1") ? "he is left on the line" : "hung up";
+        } finally {
+          t.cleanup();
+        }
+      };
+      const cases = knownTimes.filter(({ start, end }) =>
+        but === "it was the end of an earlier one of his name"
+          ? start && end
+          : // Him, by his creation time: PBX has nobody to hang up.
+            type !== "ChannelDestroyed" ||
+            !end ||
+            but === "it was the end of one of another PBX",
+      );
+      expect(await Promise.all(cases.map(run))).toEqual(
+        cases.map(() => "hung up"),
+      );
+    },
+  );
 });
