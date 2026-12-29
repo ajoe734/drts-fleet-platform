@@ -169,6 +169,8 @@ const NON_UNLOCK_FOLLOWUPS = [
   "不要預約",
   "不要預約，不是現在",
   "不要預約，現在不行",
+  "不要預訂，現在就要",
+  "不要預定，現在就要",
   "不要預約明天早上六點半，現在就要",
   "明天不要預約，現在就要",
   "不是預約明天是後天早上六點半",
@@ -250,14 +252,14 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker (
       const second = tracker.checkToolCall(ON_DEMAND_CALL, "c2");
       expect(second?.data.clarification_count, sentence).toBe(1);
 
-      // Connection reset keeps lock and count.
-      tracker.noteConnectionReset();
+      // Unfinished neutral chunk and follow-up keep lock and count intact.
+      tracker.recordChunk("對，", false);
       const third = tracker.checkToolCall(ON_DEMAND_CALL, "c3");
       expect(third?.outcome, sentence).toBe("needs_input");
       expect(third?.data.clarification_count, sentence).toBe(1);
 
       // Neutral follow-up never unlocks.
-      tracker.recordUtterance("對，從台北車站上車");
+      tracker.recordUtterance("從台北車站上車");
       expect(tracker.checkToolCall(ON_DEMAND_CALL, "c4")?.outcome).toBe(
         "needs_input",
       );
@@ -303,6 +305,156 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker (
     freshException.recordChunk("不要預約", false);
     freshException.recordChunk("，現在就要", true);
     expect(freshException.checkToolCall(ON_DEMAND_CALL, "c_fresh")).toBeNull();
+  });
+
+  it("does not unlock on unfinished immediate chunks until finished=true (Finding 2)", () => {
+    const tracker = new BookingTimingIntentTracker();
+    tracker.recordUtterance("明天");
+    expect(tracker.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    tracker.recordChunk("現在", false);
+    expect(tracker.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    tracker.recordChunk("不行", true);
+    expect(tracker.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Controls: finished empty / punctuation tail finalizes pending "現在"
+    const emptyTail = new BookingTimingIntentTracker();
+    emptyTail.recordUtterance("明天");
+    emptyTail.recordChunk("現在", false);
+    expect(emptyTail.checkToolCall(ON_DEMAND_CALL, "e1")?.outcome).toBe(
+      "needs_input",
+    );
+    emptyTail.recordChunk("", true);
+    expect(emptyTail.checkToolCall(ON_DEMAND_CALL, "e2")).toBeNull();
+
+    const punctTail = new BookingTimingIntentTracker();
+    punctTail.recordUtterance("明天");
+    punctTail.recordChunk("現在", false);
+    expect(punctTail.checkToolCall(ON_DEMAND_CALL, "p1")?.outcome).toBe(
+      "needs_input",
+    );
+    punctTail.recordChunk("。", true);
+    expect(punctTail.checkToolCall(ON_DEMAND_CALL, "p2")).toBeNull();
+
+    // Controls: completed single-chunk immediate & chunked sole exception
+    for (const phrase of ["現在", "現在就要"]) {
+      const done = new BookingTimingIntentTracker();
+      done.recordUtterance("明天");
+      done.recordChunk(phrase, true);
+      expect(done.checkToolCall(ON_DEMAND_CALL, "d1"), phrase).toBeNull();
+    }
+
+    const exc = new BookingTimingIntentTracker();
+    exc.recordUtterance("明天");
+    exc.recordChunk("不要預約", false);
+    expect(exc.checkToolCall(ON_DEMAND_CALL, "x1")?.outcome).toBe(
+      "needs_input",
+    );
+    exc.recordChunk("，現在就要", true);
+    expect(exc.checkToolCall(ON_DEMAND_CALL, "x2")).toBeNull();
+  });
+
+  it("orders decisive utterances by utteranceSeq when transcripts arrive out of order (Finding 3)", () => {
+    // Forward stale immediate: u2="明天" arrives before u1="現在就要"
+    const staleImmediate = new BookingTimingIntentTracker();
+    staleImmediate.recordUtterance("明天", 2);
+    staleImmediate.recordUtterance("現在就要", 1);
+    expect(staleImmediate.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Reverse late older clue: u2="現在就要出發" arrives before u1="明天"
+    const lateOlderClue = new BookingTimingIntentTracker();
+    lateOlderClue.recordUtterance("現在就要出發", 2);
+    lateOlderClue.recordUtterance("明天", 1);
+    expect(lateOlderClue.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+
+    // Newer clue after reverse unlock re-locks
+    lateOlderClue.recordUtterance("改後天早上八點", 3);
+    expect(lateOlderClue.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Neutral out-of-order: u2="從台北車站上車" arrives before u1="明天"
+    const neutralOoo = new BookingTimingIntentTracker();
+    neutralOoo.recordUtterance("從台北車站上車", 2);
+    neutralOoo.recordUtterance("明天", 1);
+    expect(neutralOoo.checkToolCall(ON_DEMAND_CALL, "c4")?.outcome).toBe(
+      "needs_input",
+    );
+  });
+
+  it("preserves punctuation-separated clue chunks and evaluates text beyond 500 chars (Finding 4)", () => {
+    const timeSplit = new BookingTimingIntentTracker();
+    timeSplit.recordChunk("6", false);
+    timeSplit.recordChunk(":", false);
+    timeSplit.recordChunk("30 am", true);
+    expect(timeSplit.checkToolCall(ON_DEMAND_CALL, "t1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    const dateSplit = new BookingTimingIntentTracker();
+    dateSplit.recordChunk("2026", false);
+    dateSplit.recordChunk("-", false);
+    dateSplit.recordChunk("12", false);
+    dateSplit.recordChunk("-", false);
+    dateSplit.recordChunk("30", true);
+    expect(dateSplit.checkToolCall(ON_DEMAND_CALL, "d1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    for (const prefixLen of [499, 4500]) {
+      const clueUtterance = new BookingTimingIntentTracker();
+      clueUtterance.recordUtterance(`${"好".repeat(prefixLen)}明天`);
+      expect(
+        clueUtterance.checkToolCall(ON_DEMAND_CALL, `lu_${prefixLen}`)?.outcome,
+        `recordUtterance prefix=${prefixLen}`,
+      ).toBe("needs_input");
+
+      const clueChunk = new BookingTimingIntentTracker();
+      clueChunk.recordChunk(`${"好".repeat(prefixLen)}明天`, true);
+      expect(
+        clueChunk.checkToolCall(ON_DEMAND_CALL, `lc_${prefixLen}`)?.outcome,
+        `recordChunk prefix=${prefixLen}`,
+      ).toBe("needs_input");
+    }
+
+    for (const padLen of [500, 4500]) {
+      const lateNeg = new BookingTimingIntentTracker();
+      lateNeg.recordUtterance("明天");
+      lateNeg.recordUtterance(`現在就要${"好".repeat(padLen)}不行`);
+      expect(
+        lateNeg.checkToolCall(ON_DEMAND_CALL, `ln_${padLen}`)?.outcome,
+        `late negation pad=${padLen}`,
+      ).toBe("needs_input");
+
+      const lateUnlock = new BookingTimingIntentTracker();
+      lateUnlock.recordUtterance("明天");
+      lateUnlock.recordUtterance(`${"好".repeat(padLen)}現在就要`);
+      expect(
+        lateUnlock.checkToolCall(ON_DEMAND_CALL, `lk_${padLen}`),
+        `late unlock pad=${padLen}`,
+      ).toBeNull();
+    }
+
+    const clueThenLongUnlock = new BookingTimingIntentTracker();
+    clueThenLongUnlock.recordUtterance(`明天${"好".repeat(4500)}現在就要`);
+    expect(
+      clueThenLongUnlock.checkToolCall(ON_DEMAND_CALL, "c_long_clue")?.outcome,
+    ).toBe("needs_input");
+
+    const excLongUnlock = new BookingTimingIntentTracker();
+    excLongUnlock.recordUtterance("明天");
+    excLongUnlock.recordUtterance(`不要預約${"好".repeat(4500)}現在就要`);
+    expect(
+      excLongUnlock.checkToolCall(ON_DEMAND_CALL, "c_long_exc"),
+    ).toBeNull();
   });
 
   it("re-locks when a new clue appears after unlocking", () => {

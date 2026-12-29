@@ -898,13 +898,13 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       if (!samples.length) continue;
       if (!this.emittedAudio) {
         this.noteModelOutput();
-        if (!this.isolatedInstructions) {
-          this.bookingTimingIntent.noteModelAudio();
-        }
       }
       const responseId = this.startTurn();
       if (this.connection !== connection || this.mutedTurn) return;
       this.emittedAudio = true;
+      if (!this.isolatedInstructions) {
+        this.bookingTimingIntent.noteModelAudio();
+      }
       this.emit({
         kind: "audio_output",
         responseId,
@@ -941,9 +941,6 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
 
   private muteCurrentTurn(): void {
     if (this.mutedTurn) return;
-    if (!this.isolatedInstructions && this.emittedAudio) {
-      this.bookingTimingIntent.endUtterance();
-    }
     this.holdEmptyTurnNudge();
     this.mutedTurn = true;
     this.turnToolCallIds.clear();
@@ -956,9 +953,6 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     const responseId = this.responseId;
     const muted = this.mutedTurn;
     const emittedAudio = this.emittedAudio;
-    if (!this.isolatedInstructions && emittedAudio) {
-      this.bookingTimingIntent.endUtterance();
-    }
     const empty = !emittedAudio && !this.receivedToolCall;
     this.finishAudio();
     const openedThisTurn = new Set(this.turnToolCallIds);
@@ -1019,7 +1013,6 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     this.pendingConnect = null;
     this.connection = null;
     this.resetTurn();
-    this.bookingTimingIntent.noteConnectionReset();
     this.previousInput = undefined;
     this.toolCalls.clear();
     if (connection) {

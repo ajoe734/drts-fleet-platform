@@ -7,6 +7,7 @@ import type {
   NativeVoiceTransportLike,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session";
+import { OpenAiRealtimeDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
 import {
   TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
   TIMING_MODE_MISMATCH_ESCALATION_ACTION,
@@ -119,6 +120,10 @@ class ProviderWire implements NativeVoiceTransportLike {
     this.message({ setupComplete: {} });
   }
 
+  listenersOpen() {
+    this.listeners.get("open")?.({});
+  }
+
   message(event: object) {
     this.listeners.get("message")?.({ data: JSON.stringify(event) });
   }
@@ -128,6 +133,7 @@ class CarrierWire {
   private readonly listeners = new Map<string, Listener>();
   private playedUntil = 0;
   private queueGeneration = 0;
+  sentAudioBytes = 0;
 
   addEventListener(type: string, listener: (event: PbxWebSocketEvent) => void) {
     this.listeners.set(type, listener as Listener);
@@ -135,6 +141,7 @@ class CarrierWire {
 
   send(data: string | Uint8Array) {
     if (typeof data !== "string") {
+      this.sentAudioBytes += data.byteLength;
       this.playedUntil =
         Math.max(this.playedUntil, performance.now()) + data.byteLength / 8;
       return;
@@ -263,7 +270,212 @@ function setup() {
 
   const primary = sockets[0]!;
   primary.open();
-  return { primary, route, tools };
+  return { primary, route, tools, carrier };
+}
+
+function setupOpenAi() {
+  const carrier = new CarrierWire();
+  const media = new ExternalMediaSocket(
+    "conn-oai-1",
+    carrier as never,
+    {
+      handleExternalMediaTextFrame: (_connectionId: string, text: string) =>
+        text === "MEDIA_START"
+          ? { kind: "media_start", sessionId: SESSION, optimalFrameSize: 160 }
+          : {
+              kind: "media_buffering_completed",
+              sessionId: SESSION,
+              markerId: text.split(" ")[1],
+            },
+    } as never,
+  );
+  carrier.receive("MEDIA_START");
+
+  const pbx = {
+    sendAudio: (
+      _session: string,
+      chunk: Uint8Array,
+      sent?: () => void,
+      dropped?: () => void,
+    ) => media.sendAudio(chunk, sent, dropped),
+    flush: () => media.flush(),
+    capturePlaybackFence: () => media.capturePlaybackFence(),
+    awaitPlaybackBoundary: (
+      _session: string,
+      fence: Parameters<typeof media.awaitPlaybackBoundary>[0],
+      signal: AbortSignal,
+    ) => media.awaitPlaybackBoundary(fence, signal),
+    isRecordingNoticeCurrent: (
+      _session: string,
+      fence: Parameters<typeof media.isPlaybackFenceCurrent>[0],
+    ) => media.isPlaybackFenceCurrent(fence),
+  };
+
+  const tools: string[] = [];
+  const client = {
+    getSession: async () => ({
+      session: {
+        voiceSessionId: SESSION,
+        resourceScopeId: "scope",
+        routeProfileVersion: 1,
+        leaseEpoch: 1,
+        sessionVersion: 1,
+        controlOwner: "ai",
+        conversationMode: "active",
+      },
+    }),
+    issueCapability: async () => ({ token: "capability" }),
+    executeToolCall: async (
+      _session: string,
+      _token: string,
+      request: { toolCall: { name: string; args: Record<string, unknown> } },
+    ): Promise<VoiceToolExecutionResult> => {
+      const { name } = request.toolCall;
+      tools.push(name);
+      return {
+        tool: name,
+        outcome: "ok",
+        data: {},
+        correlation_ref: "test",
+      } as VoiceToolExecutionResult;
+    },
+    markConfirmationReadbackCompleted: vi.fn(),
+  } as unknown as VoiceApiClient;
+
+  const sockets: ProviderWire[] = [];
+  const execute = createNativeToolCallExecutor(client);
+  let seq = 0;
+  let respSeq = 0;
+  const route = new NativeVoiceCallRoute({
+    sessionId: SESSION,
+    scopeId: "scope",
+    principalId: "native_voice_provider",
+    pbx,
+    outputSampleRateHz: 8_000,
+    createDuplexSession: () => {
+      const session = new OpenAiRealtimeDuplexSession(
+        () => {
+          const socket = new ProviderWire();
+          sockets.push(socket);
+          return socket;
+        },
+        "wss://fixture.invalid/openai",
+        "offline-test-token",
+        undefined,
+        { now: () => new Date("2026-12-29T05:00:00Z") },
+      );
+      session.configureInputTranscription("whisper-1");
+      return session;
+    },
+    executeToolCall: (proposal, callId, signal, meta) =>
+      execute(SESSION, proposal, callId, signal, meta),
+    playConfirmationReadback: async () => ({
+      completed: true,
+      armed: false,
+      interrupted: false,
+    }),
+  });
+
+  const primary = sockets[0]!;
+  const sendServer = (event: Record<string, unknown>) => {
+    primary.message({ event_id: `oai_evt_${++seq}`, ...event });
+  };
+  const speechStart = (itemId: string) =>
+    sendServer({
+      type: "input_audio_buffer.speech_started",
+      audio_start_ms: 0,
+      item_id: itemId,
+    });
+  const speechStop = (itemId: string) =>
+    sendServer({
+      type: "input_audio_buffer.speech_stopped",
+      audio_end_ms: 1000,
+      item_id: itemId,
+    });
+  const transcribe = (itemId: string, transcript: string) =>
+    sendServer({
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: itemId,
+      content_index: 0,
+      transcript,
+    });
+  const say = (itemId: string, transcript: string) => {
+    speechStart(itemId);
+    speechStop(itemId);
+    transcribe(itemId, transcript);
+  };
+  const playModelAudio = () => {
+    const responseId = `oai_resp_audio_${++respSeq}`;
+    sendServer({
+      type: "response.created",
+      response: { id: responseId, status: "in_progress" },
+    });
+    sendServer({
+      type: "response.output_audio.delta",
+      response_id: responseId,
+      item_id: `item_${responseId}`,
+      output_index: 0,
+      content_index: 0,
+      delta: Buffer.from(Uint8Array.of(0x7f, 0x7e)).toString("base64"),
+    });
+    sendServer({
+      type: "response.done",
+      response: { id: responseId, status: "completed", output: [] },
+    });
+  };
+  const callTool = (callId: string, name: string, args: object) => {
+    const responseId = `oai_resp_${++respSeq}`;
+    sendServer({
+      type: "response.created",
+      response: { id: responseId, status: "in_progress" },
+    });
+    sendServer({
+      type: "response.function_call_arguments.done",
+      response_id: responseId,
+      item_id: `item_${callId}`,
+      output_index: 0,
+      call_id: callId,
+      name,
+      arguments: JSON.stringify(args),
+    });
+    sendServer({
+      type: "response.done",
+      response: { id: responseId, status: "completed", output: [] },
+    });
+  };
+  const functionOutputs = () =>
+    primary.sent
+      .filter(
+        (frame) =>
+          frame.type === "conversation.item.create" &&
+          (frame.item as { type?: string } | undefined)?.type ===
+            "function_call_output",
+      )
+      .map((frame) => {
+        const item = frame.item as { call_id: string; output: string };
+        return {
+          call_id: item.call_id,
+          response: JSON.parse(item.output) as Record<string, unknown>,
+        };
+      });
+
+  primary.listenersOpen();
+  sendServer({
+    type: "session.created",
+    session: { id: "oai-route-1", type: "realtime" },
+  });
+  return {
+    primary,
+    route,
+    tools,
+    speechStart,
+    speechStop,
+    transcribe,
+    say,
+    playModelAudio,
+    callTool,
+    functionOutputs,
+  };
 }
 
 async function caller(route: NativeVoiceCallRoute, ms: number, speech = false) {
@@ -652,5 +864,314 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: NativeVoiceCallRoute (R1-R4)
       "prepare_booking_cancellation",
       "request_handoff",
     ]);
+  });
+
+  it("blocks Gemini negated tail across turnComplete and interrupted turns, allowing genuine new immediate (Finding 1)", async () => {
+    for (const mode of ["turnComplete", "interrupted"] as const) {
+      call = setup();
+      await caller(call.route, 400, true);
+      await caller(call.route, 1040, false);
+      call.primary.message({
+        serverContent: {
+          inputTranscription: {
+            text: "我要預約明天早上六點半，不是要你",
+            finished: false,
+          },
+        },
+      });
+      callTool(call.primary, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      speakAudioOnly(call.primary);
+      if (mode === "interrupted") {
+        call.primary.message({ serverContent: { interrupted: true } });
+        call.primary.message({
+          serverContent: {
+            inputTranscription: { text: "馬上派車", finished: true },
+          },
+        });
+        call.primary.message({ serverContent: { turnComplete: true } });
+      } else {
+        call.primary.message({ serverContent: { turnComplete: true } });
+        call.primary.message({
+          serverContent: {
+            inputTranscription: { text: "馬上派車", finished: true },
+          },
+        });
+      }
+      callTool(call.primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      callTool(call.primary, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(call.tools, mode).toEqual([]);
+      expect(toolResponses(call.primary), mode).toHaveLength(3);
+
+      await caller(call.route, 400, true);
+      await caller(call.route, 1040, false);
+      call.primary.message({
+        serverContent: {
+          inputTranscription: { text: "現在就要", finished: true },
+        },
+      });
+      callTool(call.primary, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(call.tools, `${mode} -> genuine new immediate`).toEqual([
+        "prepare_booking",
+      ]);
+
+      call.route.close();
+      call = undefined;
+    }
+  });
+
+  it("blocks unfinished '現在' before '不行' and allows completed immediate controls (Finding 2)", async () => {
+    call = setup();
+    await caller(call.route, 400, true);
+    await caller(call.route, 1040, false);
+    call.primary.message({
+      serverContent: { inputTranscription: { text: "明天", finished: true } },
+    });
+    callTool(call.primary, "c1", "prepare_booking", ON_DEMAND_ARGS);
+    speakAudioOnly(call.primary);
+    call.primary.message({ serverContent: { turnComplete: true } });
+    await caller(call.route, 400, true);
+    await caller(call.route, 1040, false);
+    call.primary.message({
+      serverContent: { inputTranscription: { text: "現在", finished: false } },
+    });
+    callTool(call.primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
+    call.primary.message({
+      serverContent: { inputTranscription: { text: "不行", finished: true } },
+    });
+    callTool(call.primary, "c3", "prepare_booking", ON_DEMAND_ARGS);
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(call.tools).toEqual([]);
+    expect(toolResponses(call.primary)).toHaveLength(3);
+    call.route.close();
+    call = undefined;
+
+    for (const seq of [
+      [{ text: "現在", finished: true }],
+      [
+        { text: "現在", finished: false },
+        { text: "", finished: true },
+      ],
+      [{ text: "現在就要", finished: true }],
+      [{ text: "不要預約，現在就要", finished: true }],
+    ]) {
+      call = setup();
+      call.primary.message({
+        serverContent: { inputTranscription: { text: "明天", finished: true } },
+      });
+      callTool(call.primary, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      speakAudioOnly(call.primary);
+      call.primary.message({ serverContent: { turnComplete: true } });
+      for (const chunk of seq) {
+        call.primary.message({
+          serverContent: { inputTranscription: chunk },
+        });
+      }
+      callTool(call.primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(call.tools, JSON.stringify(seq)).toEqual(["prepare_booking"]);
+      call.route.close();
+      call = undefined;
+    }
+  });
+
+  it("orders OpenAI out-of-order transcripts by inputSequence in NativeVoiceCallRoute (Finding 3)", async () => {
+    // Forward stale immediate: u1="現在就要" arrives after u2="明天"
+    let oai = setupOpenAi();
+    try {
+      oai.speechStart("u1");
+      oai.speechStop("u1");
+      oai.say("u2", "明天");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      oai.playModelAudio();
+      oai.transcribe("u1", "現在就要");
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual([]);
+      expect(oai.functionOutputs()).toHaveLength(3);
+    } finally {
+      oai.route.close();
+    }
+
+    // In-order control: u1="現在就要", u2="明天" -> blocked
+    oai = setupOpenAi();
+    try {
+      oai.say("u1", "現在就要");
+      oai.say("u2", "明天");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual([]);
+      expect(oai.functionOutputs()).toHaveLength(1);
+    } finally {
+      oai.route.close();
+    }
+
+    // Reverse late older clue: u2="現在就要出發" arrives before u1="明天"
+    oai = setupOpenAi();
+    try {
+      oai.speechStart("u1");
+      oai.speechStop("u1");
+      oai.speechStart("u2");
+      oai.speechStop("u2");
+      oai.transcribe("u2", "現在就要出發");
+      oai.transcribe("u1", "明天");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual(["prepare_booking"]);
+    } finally {
+      oai.route.close();
+    }
+
+    // Neutral out-of-order: u2="從台北車站上車" arrives before u1="我要預約明天早上六點半"
+    oai = setupOpenAi();
+    try {
+      oai.speechStart("u1");
+      oai.speechStop("u1");
+      oai.say("u2", "從台北車站上車");
+      oai.transcribe("u1", "我要預約明天早上六點半");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual([]);
+      expect(oai.functionOutputs()).toHaveLength(2);
+    } finally {
+      oai.route.close();
+    }
+  });
+
+  it("blocks split punctuation time clues and >500-char clues on Gemini NativeVoiceCallRoute (Finding 4)", async () => {
+    call = setup();
+    call.primary.message({
+      serverContent: { inputTranscription: { text: "6", finished: false } },
+    });
+    call.primary.message({
+      serverContent: { inputTranscription: { text: ":", finished: false } },
+    });
+    call.primary.message({
+      serverContent: { inputTranscription: { text: "30 am", finished: true } },
+    });
+    callTool(call.primary, "c1", "prepare_booking", ON_DEMAND_ARGS);
+    callTool(call.primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
+    callTool(call.primary, "c3", "prepare_booking", ON_DEMAND_ARGS);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(call.tools).toEqual([]);
+    expect(toolResponses(call.primary)).toHaveLength(3);
+    call.route.close();
+    call = undefined;
+
+    call = setup();
+    call.primary.message({
+      serverContent: {
+        inputTranscription: {
+          text: `${"好".repeat(499)}明天`,
+          finished: true,
+        },
+      },
+    });
+    callTool(call.primary, "c1", "prepare_booking", ON_DEMAND_ARGS);
+    callTool(call.primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
+    callTool(call.primary, "c3", "prepare_booking", ON_DEMAND_ARGS);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(call.tools).toEqual([]);
+    expect(toolResponses(call.primary)).toHaveLength(3);
+  });
+
+  it("counts R4 clarifications when Gemini emits audio between calls in the same turn (Finding 5)", async () => {
+    call = setup();
+    call.primary.message({
+      serverContent: { inputTranscription: { text: "明天", finished: true } },
+    });
+    call.primary.message({
+      toolCall: {
+        functionCalls: [
+          { id: "c1", name: "prepare_booking", args: ON_DEMAND_ARGS },
+        ],
+      },
+    });
+    await vi.advanceTimersByTimeAsync(140);
+    const bytesBeforeC1 = call.carrier.sentAudioBytes;
+
+    for (let i = 0; i < 5; i += 1) speakAudioOnly(call.primary);
+    await vi.advanceTimersByTimeAsync(140);
+    const bytesBeforeC2 = call.carrier.sentAudioBytes;
+    call.primary.message({
+      toolCall: {
+        functionCalls: [
+          { id: "c2", name: "prepare_booking", args: ON_DEMAND_ARGS },
+        ],
+      },
+    });
+
+    for (let i = 0; i < 5; i += 1) speakAudioOnly(call.primary);
+    await vi.advanceTimersByTimeAsync(140);
+    const bytesBeforeC3 = call.carrier.sentAudioBytes;
+    call.primary.message({
+      toolCall: {
+        functionCalls: [
+          { id: "c3", name: "prepare_booking", args: ON_DEMAND_ARGS },
+        ],
+      },
+    });
+    call.primary.message({ serverContent: { turnComplete: true } });
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect([bytesBeforeC1, bytesBeforeC2, bytesBeforeC3]).toEqual([
+      0, 800, 1600,
+    ]);
+    expect(call.tools).toEqual([]);
+    const resps = toolResponses(call.primary);
+    expect(resps).toHaveLength(3);
+    expectTimingMismatchClarification(resps[0]!, "c1", 1);
+    expectTimingMismatchClarification(resps[1]!, "c2", 2);
+    expect(resps[2]!.response).toMatchObject({
+      outcome: "needs_input",
+      suggested_next_actions: ["prepare_booking", "request_handoff"],
+      data: {
+        clarification_count: 3,
+        escalation_recommended: true,
+        action_required: TIMING_MODE_MISMATCH_ESCALATION_ACTION,
+      },
+    });
+    call.route.close();
+    call = undefined;
+
+    // Control: no audio between c1/c2/c3 stays at 1/1/1
+    call = setup();
+    call.primary.message({
+      serverContent: { inputTranscription: { text: "明天", finished: true } },
+    });
+    call.primary.message({
+      toolCall: {
+        functionCalls: [
+          { id: "c1", name: "prepare_booking", args: ON_DEMAND_ARGS },
+        ],
+      },
+    });
+    call.primary.message({
+      toolCall: {
+        functionCalls: [
+          { id: "c2", name: "prepare_booking", args: ON_DEMAND_ARGS },
+        ],
+      },
+    });
+    call.primary.message({
+      toolCall: {
+        functionCalls: [
+          { id: "c3", name: "prepare_booking", args: ON_DEMAND_ARGS },
+        ],
+      },
+    });
+    call.primary.message({ serverContent: { turnComplete: true } });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(call.tools).toEqual([]);
+    const noAudioResps = toolResponses(call.primary);
+    expect(noAudioResps).toHaveLength(3);
+    expectTimingMismatchClarification(noAudioResps[0]!, "c1", 1);
+    expectTimingMismatchClarification(noAudioResps[1]!, "c2", 1);
+    expectTimingMismatchClarification(noAudioResps[2]!, "c3", 1);
   });
 });

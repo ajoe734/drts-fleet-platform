@@ -514,7 +514,6 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.correctionAttempted = false;
     this.utteranceRefs.length = 0;
     this.pendingUtteranceStarts.clear();
-    this.bookingTimingIntent.noteConnectionReset();
     // Event IDs (including session.created) belong to one socket. Response
     // and submitted call replay fences remain session-wide.
     this.seenEventIds.length = 0;
@@ -667,7 +666,6 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           this.interruptedResponseId = null;
           this.transcription?.abort();
           this.pendingUtteranceStarts.clear();
-          this.bookingTimingIntent.noteConnectionReset();
           this.emit({ kind: "ended", reason: "closed_by_provider" });
           return;
         }
@@ -713,7 +711,6 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.interruptedResponseId = null;
     this.transcription?.abort();
     this.pendingUtteranceStarts.clear();
-    this.bookingTimingIntent.noteConnectionReset();
     try {
       transport.close(1000, "transport_error");
     } catch {
@@ -1163,6 +1160,17 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     }
   }
 
+  private resolveUtteranceSequence(itemId: string): number | undefined {
+    const expectedRef = `utt_${this.connectGeneration}_${itemId}`;
+    for (let i = this.utteranceRefs.length - 1; i >= 0; i -= 1) {
+      const ref = this.utteranceRefs[i]!;
+      if (ref.inputItemId === itemId && ref.utteranceRef === expectedRef) {
+        return ref.inputSequence;
+      }
+    }
+    return undefined;
+  }
+
   private handleRawMessage(data: unknown): void {
     if (typeof data !== "string") return;
     let event: OpenAiRealtimeGaServerEvent;
@@ -1394,7 +1402,10 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       }
       case "conversation.item.input_audio_transcription.completed": {
         if (!this.supportsInputTranscript) return;
-        this.bookingTimingIntent.recordUtterance(event.transcript);
+        this.bookingTimingIntent.recordUtterance(
+          event.transcript,
+          this.resolveUtteranceSequence(event.item_id),
+        );
         this.emit({
           kind: "input_transcript",
           itemId: event.item_id,

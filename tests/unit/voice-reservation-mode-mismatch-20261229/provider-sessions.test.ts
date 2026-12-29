@@ -541,6 +541,161 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: GeminiLiveDuplexSession (R1-
       reconnected.session.terminate();
     }
 
+    // Negated tail split across model audio, interrupted turn, and reconnect (Finding 1)
+    const negTail = createGeminiRig();
+    try {
+      const wire = await negTail.connect("gem-neg-tail");
+      negTail.say(wire, "我要預約明天早上六點半，不是要你", false);
+      negTail.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      negTail.playModelAudio(wire);
+      negTail.say(wire, "馬上派車", true);
+      negTail.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      negTail.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(negTail.proposals()).toHaveLength(0);
+      expect(negTail.toolResponses(wire)).toHaveLength(3);
+
+      negTail.say(wire, "現在就要", true);
+      negTail.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(negTail.proposals()).toHaveLength(1);
+    } finally {
+      negTail.session.terminate();
+    }
+
+    const negInterrupted = createGeminiRig();
+    try {
+      const wire = await negInterrupted.connect("gem-neg-int");
+      negInterrupted.say(wire, "我要預約明天早上六點半，不是要你", false);
+      negInterrupted.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      wire.message({
+        serverContent: {
+          modelTurn: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: "audio/pcm;rate=24000",
+                  data: Buffer.from(
+                    Int16Array.of(500, 500, 500).buffer,
+                  ).toString("base64"),
+                },
+              },
+            ],
+          },
+          interrupted: true,
+        },
+      });
+      negInterrupted.say(wire, "馬上派車", true);
+      wire.message({ serverContent: { turnComplete: true } });
+      negInterrupted.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      negInterrupted.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(negInterrupted.proposals()).toHaveLength(0);
+      expect(negInterrupted.toolResponses(wire)).toHaveLength(3);
+
+      negInterrupted.say(wire, "現在就要", true);
+      negInterrupted.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(negInterrupted.proposals()).toHaveLength(1);
+    } finally {
+      negInterrupted.session.terminate();
+    }
+
+    const negReconnected = createGeminiRig();
+    try {
+      const w1 = await negReconnected.connect("gem-neg-r1");
+      negReconnected.say(w1, "我要預約明天早上六點半，不是要你", false);
+      negReconnected.callTool(w1, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      const w2 = await negReconnected.reconnect("gem-neg-r2");
+      negReconnected.say(w2, "馬上派車", true);
+      negReconnected.callTool(w2, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      negReconnected.callTool(w2, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(negReconnected.proposals()).toHaveLength(0);
+      expect(negReconnected.toolResponses(w2)).toHaveLength(2);
+
+      negReconnected.say(w2, "現在就要", true);
+      negReconnected.callTool(w2, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(negReconnected.proposals()).toHaveLength(1);
+      expect(negReconnected.proposals()[0]!.callId).toBe("2:c4");
+    } finally {
+      negReconnected.session.terminate();
+    }
+
+    // Unfinished "現在" before "不行" must not unlock early (Finding 2)
+    const unfinishedNow = createGeminiRig();
+    try {
+      const wire = await unfinishedNow.connect("gem-unfinished-now");
+      unfinishedNow.say(wire, "明天", true);
+      unfinishedNow.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      unfinishedNow.playModelAudio(wire);
+      unfinishedNow.say(wire, "現在", false);
+      unfinishedNow.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      unfinishedNow.say(wire, "不行", true);
+      unfinishedNow.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(unfinishedNow.proposals()).toHaveLength(0);
+      expect(unfinishedNow.toolResponses(wire)).toHaveLength(3);
+
+      unfinishedNow.playModelAudio(wire);
+      unfinishedNow.say(wire, "現在", false);
+      unfinishedNow.say(wire, "", true);
+      unfinishedNow.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(unfinishedNow.proposals()).toHaveLength(1);
+    } finally {
+      unfinishedNow.session.terminate();
+    }
+
+    // Punctuation-separated time and >500-char transcript (Finding 4)
+    const chunkedTime = createGeminiRig();
+    try {
+      const wire = await chunkedTime.connect("gem-chunked-time");
+      chunkedTime.say(wire, "6", false);
+      chunkedTime.say(wire, ":", false);
+      chunkedTime.say(wire, "30 am", true);
+      chunkedTime.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      chunkedTime.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      chunkedTime.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(chunkedTime.proposals()).toHaveLength(0);
+      expect(chunkedTime.toolResponses(wire)).toHaveLength(3);
+    } finally {
+      chunkedTime.session.terminate();
+    }
+
+    const longGem = createGeminiRig();
+    try {
+      const wire = await longGem.connect("gem-long");
+      longGem.say(wire, `${"好".repeat(499)}明天`, true);
+      longGem.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(longGem.proposals()).toHaveLength(0);
+
+      longGem.playModelAudio(wire);
+      longGem.say(wire, `現在就要${"好".repeat(500)}不行`, true);
+      longGem.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(longGem.proposals()).toHaveLength(0);
+
+      longGem.playModelAudio(wire);
+      longGem.say(wire, `${"好".repeat(500)}現在就要`, true);
+      longGem.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(longGem.proposals()).toHaveLength(1);
+    } finally {
+      longGem.session.terminate();
+    }
+
+    // R3 literal exception excludes 不要預訂，現在就要
+    const literalExc = createGeminiRig();
+    try {
+      const wire = await literalExc.connect("gem-exc");
+      literalExc.say(wire, "明天", true);
+      literalExc.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      literalExc.playModelAudio(wire);
+      literalExc.say(wire, "不要預訂，現在就要", true);
+      literalExc.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      literalExc.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(literalExc.proposals()).toHaveLength(0);
+
+      literalExc.playModelAudio(wire);
+      literalExc.say(wire, "不要預約，現在就要", true);
+      literalExc.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(literalExc.proposals()).toHaveLength(1);
+    } finally {
+      literalExc.session.terminate();
+    }
+
     // Split chunks: reiterated reservation and negated "現在" + "不行"
     const split = createGeminiRig();
     try {
@@ -600,7 +755,7 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: GeminiLiveDuplexSession (R1-
       const rig = createGeminiRig();
       try {
         const wire = await rig.connect("gem-unlock");
-        rig.say(wire, clue, false);
+        rig.say(wire, clue, true);
         rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
         expect(rig.proposals(), clue).toHaveLength(0);
 
@@ -666,6 +821,53 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: GeminiLiveDuplexSession (R1-
       expect(rig.proposals()).toHaveLength(5);
     } finally {
       rig.session.terminate();
+    }
+
+    // Same-turn audio chunks without turnComplete still increment R4 count (Finding 5)
+    const sameTurn = createGeminiRig();
+    try {
+      const wire = await sameTurn.connect("gem-r4-same-turn");
+      sameTurn.say(wire, "明天", true);
+      sameTurn.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      const sendAudioChunk = () =>
+        wire.message({
+          serverContent: {
+            modelTurn: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: "audio/pcm;rate=24000",
+                    data: Buffer.from(
+                      Int16Array.of(500, 500, 500).buffer,
+                    ).toString("base64"),
+                  },
+                },
+              ],
+            },
+          },
+        });
+      sendAudioChunk();
+      sameTurn.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      sendAudioChunk();
+      sameTurn.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      wire.message({ serverContent: { turnComplete: true } });
+
+      expect(sameTurn.proposals()).toHaveLength(0);
+      const resps = sameTurn.toolResponses(wire);
+      expect(resps).toHaveLength(3);
+      expectStandardClarification(resps[0]!.response, "1:c1", 1);
+      expectStandardClarification(resps[1]!.response, "1:c2", 2);
+      expect(resps[2]!.response).toMatchObject({
+        outcome: "needs_input",
+        suggested_next_actions: ["prepare_booking", "request_handoff"],
+        data: {
+          clarification_count: 3,
+          escalation_recommended: true,
+          action_required: TIMING_MODE_MISMATCH_ESCALATION_ACTION,
+        },
+      });
+    } finally {
+      sameTurn.session.terminate();
     }
   });
 
@@ -808,6 +1010,116 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: OpenAiRealtimeDuplexSession 
       } finally {
         rig.session.terminate();
       }
+    }
+
+    // Forward stale immediate u1="現在就要" arriving after u2="明天" (Finding 3)
+    const staleNow = createOpenAiRig(true);
+    try {
+      const wire = await staleNow.connect("oai-stale-now");
+      staleNow.speechStart(wire, "u1");
+      staleNow.speechStop(wire, "u1");
+      staleNow.say(wire, "u2", "明天");
+      staleNow.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      staleNow.playModelAudio(wire);
+      staleNow.transcribe(wire, "u1", "現在就要");
+      staleNow.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      staleNow.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        staleNow.session
+          .getLatestUtteranceRefs()
+          .map((r) => [r.inputItemId, r.inputSequence]),
+      ).toEqual([
+        ["u1", 1],
+        ["u2", 2],
+      ]);
+      expect(staleNow.proposals()).toHaveLength(0);
+      expect(staleNow.functionOutputs(wire)).toHaveLength(3);
+    } finally {
+      staleNow.session.terminate();
+    }
+
+    // In-order control: u1="現在就要", u2="明天" -> blocked
+    const inOrderBlock = createOpenAiRig(true);
+    try {
+      const wire = await inOrderBlock.connect("oai-inorder-block");
+      inOrderBlock.say(wire, "u1", "現在就要");
+      inOrderBlock.say(wire, "u2", "明天");
+      inOrderBlock.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      inOrderBlock.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      inOrderBlock.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(inOrderBlock.proposals()).toHaveLength(0);
+      expect(inOrderBlock.functionOutputs(wire)).toHaveLength(3);
+    } finally {
+      inOrderBlock.session.terminate();
+    }
+
+    // Reverse late older clue: u2="現在就要出發" arrives before u1="明天" (Finding 3)
+    const lateClue = createOpenAiRig(true);
+    try {
+      const wire = await lateClue.connect("oai-late-clue");
+      lateClue.speechStart(wire, "u1");
+      lateClue.speechStop(wire, "u1");
+      lateClue.speechStart(wire, "u2");
+      lateClue.speechStop(wire, "u2");
+      lateClue.transcribe(wire, "u2", "現在就要出發");
+      lateClue.transcribe(wire, "u1", "明天");
+      lateClue.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(lateClue.proposals()).toHaveLength(1);
+    } finally {
+      lateClue.session.terminate();
+    }
+
+    // In-order control: u1="明天", u2="現在就要出發" -> allowed
+    const inOrderAllow = createOpenAiRig(true);
+    try {
+      const wire = await inOrderAllow.connect("oai-inorder-allow");
+      inOrderAllow.say(wire, "u1", "明天");
+      inOrderAllow.say(wire, "u2", "現在就要出發");
+      inOrderAllow.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(inOrderAllow.proposals()).toHaveLength(1);
+    } finally {
+      inOrderAllow.session.terminate();
+    }
+
+    // >500-char transcript (Finding 4)
+    const longOai = createOpenAiRig(true);
+    try {
+      const wire = await longOai.connect("oai-long");
+      longOai.say(wire, "u1", `${"好".repeat(499)}明天`);
+      longOai.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(longOai.proposals()).toHaveLength(0);
+
+      longOai.playModelAudio(wire);
+      longOai.say(wire, "u2", `現在就要${"好".repeat(500)}不行`);
+      longOai.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(longOai.proposals()).toHaveLength(0);
+
+      longOai.playModelAudio(wire);
+      longOai.say(wire, "u3", `${"好".repeat(500)}現在就要`);
+      longOai.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(longOai.proposals()).toHaveLength(1);
+    } finally {
+      longOai.session.terminate();
+    }
+
+    // R3 literal exception excludes 不要預訂，現在就要
+    const literalExc = createOpenAiRig(true);
+    try {
+      const wire = await literalExc.connect("oai-exc");
+      literalExc.say(wire, "u1", "明天");
+      literalExc.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      literalExc.playModelAudio(wire);
+      literalExc.say(wire, "u2", "不要預訂，現在就要");
+      literalExc.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      literalExc.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(literalExc.proposals()).toHaveLength(0);
+
+      literalExc.playModelAudio(wire);
+      literalExc.say(wire, "u3", "不要預約，現在就要");
+      literalExc.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(literalExc.proposals()).toHaveLength(1);
+    } finally {
+      literalExc.session.terminate();
     }
 
     const reconnected = createOpenAiRig(true);

@@ -24,8 +24,9 @@ const TIMING_MODE_MISMATCH_ERROR_MESSAGE =
 const TIMING_MODE_MISMATCH_ESCALATION_ERROR_MESSAGE =
   "Caller timing has been clarified three times without an explicit request to depart right now. Do not call prepare_booking with timing.mode=on_demand. Ask the caller to state a specific date and time, or offer to transfer to a human agent (request_handoff).";
 
-const MAX_FRAGMENT_CHARS = 500;
-const MEANINGFUL_TEXT_RE = /[\p{L}\p{N}]/u;
+const MAX_UTTERANCE_BUFFER_CHARS = 4096;
+const UTTERANCE_OVERLAP_CHARS = 128;
+const UTTERANCE_BOUNDARY_LOOKAHEAD_CHARS = 64;
 
 // Minimal simplified-to-traditional mapping for R1/R3 fixed-list tokens.
 const SIMPLIFIED_TO_TRADITIONAL: Readonly<Record<string, string>> = {
@@ -84,28 +85,42 @@ const FUTURE_TIMING_CLUE_PATTERNS: readonly RegExp[] = [
 ];
 
 // R3: Sole negation exception before checking negation chars and future clues.
-const NEGATED_RESERVATION_EXCEPTION_RE =
-  /(?:不要|不用|不是)\s*(?:預約|預訂|預定)/gu;
+const NEGATED_RESERVATION_EXCEPTION_RE = /(?:不要|不用|不是)\s*預約/gu;
 const NEGATION_CHAR_RE = /[不別沒勿非]/u;
 const EXPLICIT_IMMEDIATE_RE =
   /(?:現在(?:就|要|出發|叫車|派車|來|走)|就是現在|馬上|立刻|立即|即時|盡快)/u;
 const PUNCT_AND_SPACE_RE = /[\p{P}\p{S}\s]+/gu;
 
-function normalizeText(raw: string): string {
+function normalizeFragment(raw: string): string {
   return raw
     .normalize("NFKC")
     .toLowerCase()
-    .replace(/./gu, (ch) => SIMPLIFIED_TO_TRADITIONAL[ch] ?? ch)
-    .trim();
+    .replace(/./gu, (ch) => SIMPLIFIED_TO_TRADITIONAL[ch] ?? ch);
+}
+
+function normalizeText(raw: string): string {
+  return normalizeFragment(raw).trim();
+}
+
+function hasNormalizedClue(normalized: string): boolean {
+  return FUTURE_TIMING_CLUE_PATTERNS.some((pattern) =>
+    pattern.test(normalized),
+  );
+}
+
+function stripNegatedReservationExceptionPreservingLength(
+  normalized: string,
+): string {
+  return normalized.replace(NEGATED_RESERVATION_EXCEPTION_RE, (match) =>
+    " ".repeat(match.length),
+  );
 }
 
 /** R1: Returns true when the text contains any fixed reservation or future-time clue. */
 export function hasFutureTimingClue(text: string): boolean {
   const normalized = normalizeText(text);
   if (!normalized) return false;
-  return FUTURE_TIMING_CLUE_PATTERNS.some((pattern) =>
-    pattern.test(normalized),
-  );
+  return hasNormalizedClue(normalized);
 }
 
 /**
@@ -118,7 +133,7 @@ export function isExplicitImmediateUnlock(text: string): boolean {
   if (!normalized) return false;
   const effective = normalized.replace(NEGATED_RESERVATION_EXCEPTION_RE, " ");
   if (NEGATION_CHAR_RE.test(effective)) return false;
-  if (FUTURE_TIMING_CLUE_PATTERNS.some((pattern) => pattern.test(effective))) {
+  if (hasNormalizedClue(effective)) {
     return false;
   }
   if (EXPLICIT_IMMEDIATE_RE.test(effective)) return true;
@@ -145,8 +160,14 @@ export class BookingTimingIntentTracker {
   private needsClarification = false;
   private clarificationCount = 0;
   private modelSpokeSinceClarification = true;
+  private highestSeq = 0;
+  private lastDecisiveSeq = 0;
   private currentUtterance = "";
-  private baseNeedsClarification: boolean | null = null;
+  private prefixOverflowed = false;
+  private prefixHadRawClue = false;
+  private prefixHadEffectiveClue = false;
+  private prefixHadEffectiveNegation = false;
+  private prefixHadExplicitImmediate = false;
 
   getSnapshot(): BookingTimingTrackerSnapshot {
     return {
@@ -158,50 +179,107 @@ export class BookingTimingIntentTracker {
   }
 
   recordChunk(text: string, finished = false): void {
-    if (typeof text === "string" && MEANINGFUL_TEXT_RE.test(text)) {
-      if (this.currentUtterance.length === 0) {
-        this.baseNeedsClarification = this.needsClarification;
+    if (typeof text === "string" && text.length > 0) {
+      this.currentUtterance += normalizeFragment(text);
+      if (this.currentUtterance.length > MAX_UTTERANCE_BUFFER_CHARS) {
+        let cut = this.currentUtterance.length - UTTERANCE_OVERLAP_CHARS;
+        const code = this.currentUtterance.charCodeAt(cut);
+        if (code >= 0xdc00 && code <= 0xdfff) {
+          cut -= 1;
+        }
+        const effective = stripNegatedReservationExceptionPreservingLength(
+          this.currentUtterance,
+        );
+        const headEnd = Math.min(
+          this.currentUtterance.length,
+          cut + UTTERANCE_BOUNDARY_LOOKAHEAD_CHARS,
+        );
+        this.prefixOverflowed = true;
+        this.prefixHadRawClue =
+          this.prefixHadRawClue || hasNormalizedClue(this.currentUtterance);
+        this.prefixHadEffectiveClue =
+          this.prefixHadEffectiveClue ||
+          hasNormalizedClue(effective.slice(0, headEnd));
+        this.prefixHadEffectiveNegation =
+          this.prefixHadEffectiveNegation ||
+          NEGATION_CHAR_RE.test(effective.slice(0, cut));
+        this.prefixHadExplicitImmediate =
+          this.prefixHadExplicitImmediate ||
+          EXPLICIT_IMMEDIATE_RE.test(effective.slice(0, headEnd));
+        this.currentUtterance = effective.slice(cut);
       }
-      this.currentUtterance = (this.currentUtterance + text).slice(
-        0,
-        MAX_FRAGMENT_CHARS,
-      );
-      const base = this.baseNeedsClarification ?? this.needsClarification;
-      if (isExplicitImmediateUnlock(this.currentUtterance)) {
-        this.needsClarification = false;
-      } else if (hasFutureTimingClue(this.currentUtterance)) {
+      if (this.prefixHadRawClue || hasNormalizedClue(this.currentUtterance)) {
         this.needsClarification = true;
-      } else {
-        this.needsClarification = base;
       }
     }
     if (finished) {
+      if (this.prefixOverflowed || this.currentUtterance.length > 0) {
+        const effectiveTail = this.currentUtterance.replace(
+          NEGATED_RESERVATION_EXCEPTION_RE,
+          " ",
+        );
+        const hasRawClue =
+          this.prefixHadRawClue || hasNormalizedClue(this.currentUtterance);
+        const hasEffectiveClue =
+          this.prefixHadEffectiveClue || hasNormalizedClue(effectiveTail);
+        const hasEffectiveNegation =
+          this.prefixHadEffectiveNegation ||
+          NEGATION_CHAR_RE.test(effectiveTail);
+        const hasExplicitImmediate =
+          this.prefixHadExplicitImmediate ||
+          EXPLICIT_IMMEDIATE_RE.test(effectiveTail) ||
+          (!this.prefixOverflowed &&
+            effectiveTail.replace(PUNCT_AND_SPACE_RE, "") === "現在");
+        const isUnlock =
+          !hasEffectiveNegation && !hasEffectiveClue && hasExplicitImmediate;
+        if (isUnlock || hasRawClue) {
+          this.highestSeq += 1;
+          this.lastDecisiveSeq = this.highestSeq;
+          this.needsClarification = !isUnlock;
+        }
+      }
       this.endUtterance();
     }
   }
 
-  recordUtterance(transcript: string): void {
+  recordUtterance(transcript: string, utteranceSeq?: number): void {
     this.endUtterance();
-    this.recordChunk(transcript, true);
+    const seq =
+      typeof utteranceSeq === "number" &&
+      Number.isSafeInteger(utteranceSeq) &&
+      utteranceSeq > 0
+        ? utteranceSeq
+        : this.highestSeq + 1;
+    if (seq > this.highestSeq) {
+      this.highestSeq = seq;
+    }
+    const isUnlock = isExplicitImmediateUnlock(transcript);
+    const isClue = hasFutureTimingClue(transcript);
+    if (!isUnlock && !isClue) return;
+    if (seq < this.lastDecisiveSeq) return;
+    this.needsClarification = !isUnlock;
+    this.lastDecisiveSeq = seq;
   }
 
   noteModelAudio(): void {
     this.modelSpokeSinceClarification = true;
   }
 
-  noteConnectionReset(): void {
-    this.endUtterance();
-  }
-
-  endUtterance(): void {
+  private endUtterance(): void {
     this.currentUtterance = "";
-    this.baseNeedsClarification = null;
+    this.prefixOverflowed = false;
+    this.prefixHadRawClue = false;
+    this.prefixHadEffectiveClue = false;
+    this.prefixHadEffectiveNegation = false;
+    this.prefixHadExplicitImmediate = false;
   }
 
   reset(): void {
     this.needsClarification = false;
     this.clarificationCount = 0;
     this.modelSpokeSinceClarification = true;
+    this.highestSeq = 0;
+    this.lastDecisiveSeq = 0;
     this.endUtterance();
   }
 
