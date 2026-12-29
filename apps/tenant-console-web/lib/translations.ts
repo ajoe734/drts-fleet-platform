@@ -2499,6 +2499,7 @@ const en = {
   "reports.param.period": "Period {value}",
   "reports.param.costCenter": "Cost center {value}",
   "reports.param.passenger": "Passenger {value}",
+  "reports.param.passengerId": "Passenger ID {value}",
   "reports.param.tenant": "Tenant {value}",
   "reports.param.defaultScope": "Default tenant scope",
   "reports.empty.not_provisioned.title":
@@ -2598,6 +2599,11 @@ const en = {
   "reports.create.costCenter": "Cost center",
   "reports.create.costCenterHint":
     "Optional scope refinement, e.g. CC-FIN-001.",
+  "reports.create.tripMonthHint":
+    "Use YYYY-MM in Taipei time. Trips without a reservation use the order creation date.",
+  "reports.create.passengerId": "Passenger ID",
+  "reports.create.passengerIdHint":
+    "Optional. Enter the ID from this tenant’s passenger directory.",
   "reports.create.passenger": "Passenger",
   "reports.create.passengerHint":
     "Optional passenger drill-down for scoped export.",
@@ -4246,7 +4252,17 @@ const en = {
   "login.title": "Tenant Console Sign-In",
   "login.subtitle":
     "Sign in with your organization's managed OIDC identity to access tenant operations, billing, and fulfillment controls.",
-  "login.error.title": "Authentication Error:",
+  "login.error.stateMismatch":
+    "This sign-in does not match the one you started. Please sign in again.",
+  "login.error.stateExpired":
+    "The sign-in expired or its state was lost. Please sign in again.",
+  "login.error.cancelled":
+    "Google sign-in was cancelled. Sign in again to continue.",
+  "login.error.unavailable":
+    "The sign-in service is temporarily unavailable. Please try again later.",
+  "login.error.exchangeDenied":
+    "Google sign-in could not be completed. Check that you are using the Google account that was invited, then try again. If your invitation link has expired or was already used, ask your administrator to send a new one.",
+  "login.error.default": "Sign-in failed. Please try again.",
   "login.tenantIdLabel": "Tenant ID / Hint (Optional)",
   "login.tenantIdPlaceholder": "e.g. tenant-acme-001",
   "login.submit": "Sign in with OIDC",
@@ -6733,6 +6749,7 @@ const zh: Record<keyof typeof en, string> = {
   "reports.param.period": "期別 {value}",
   "reports.param.costCenter": "成本中心 {value}",
   "reports.param.passenger": "乘客 {value}",
+  "reports.param.passengerId": "乘客主檔 ID {value}",
   "reports.param.tenant": "租戶 {value}",
   "reports.param.defaultScope": "預設租戶範圍",
   "reports.empty.not_provisioned.title": "此租戶尚未開通報表能力",
@@ -6822,6 +6839,10 @@ const zh: Record<keyof typeof en, string> = {
   "reports.create.periodHint": "月報通常使用 YYYY-MM。",
   "reports.create.costCenter": "成本中心",
   "reports.create.costCenterHint": "選填的範圍細化，例如 CC-FIN-001。",
+  "reports.create.tripMonthHint":
+    "請填 YYYY-MM，以台北時間的預約月份為準。無預約時間時採訂單建立月份。",
+  "reports.create.passengerId": "乘客主檔 ID",
+  "reports.create.passengerIdHint": "選填，請輸入本企業乘客主檔中的 ID。",
   "reports.create.passenger": "乘客",
   "reports.create.passengerHint": "選填的乘客下鑽，用於範圍匯出。",
   "reports.create.submit": "排入報表佇列",
@@ -8361,7 +8382,13 @@ const zh: Record<keyof typeof en, string> = {
   "login.title": "租戶後台登入",
   "login.subtitle":
     "使用貴組織的受控 OIDC 身分登入，以存取租戶營運、帳單與履約控制。",
-  "login.error.title": "驗證錯誤：",
+  "login.error.stateMismatch": "登入狀態不符，請重新登入。",
+  "login.error.stateExpired": "登入已逾時或登入狀態已遺失，請重新登入。",
+  "login.error.cancelled": "您已取消 Google 登入。如要繼續，請重新登入。",
+  "login.error.unavailable": "登入服務暫時無法使用，請稍後再試。",
+  "login.error.exchangeDenied":
+    "無法完成 Google 登入。請確認使用的是受邀的 Google 帳號後再試一次；若邀請連結已失效或已使用過，請聯絡管理員重新寄送邀請。",
+  "login.error.default": "登入失敗，請重新嘗試。",
   "login.tenantIdLabel": "租戶 ID / 提示（選填）",
   "login.tenantIdPlaceholder": "例如 tenant-acme-001",
   "login.submit": "透過 OIDC 登入",

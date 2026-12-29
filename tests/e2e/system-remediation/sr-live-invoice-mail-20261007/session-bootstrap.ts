@@ -1,526 +1,578 @@
 /**
- * SR-LIVE-MAIL-001: mints a real, deployment-issued tenant_admin session for
- * the live invitation-mail acceptance profile.
+ * SR-LIVE-INVOICE-MAIL-20261007: prepares everything the live invoice mail run
+ * needs, in this order: primary tenant_admin session, authorized recipient,
+ * primary invoice, read-only account.
  *
- * This is not a fixture/bootstrap-mode login (`POST tenant/bootstrap-session`
- * is dev-fixture-only and is deliberately never used here). It mints a real
- * Google-signed OIDC identity token for the CI deployer service account
- * (`google-github-actions/auth`, audience = the deployed API origin), then
- * exchanges it at `POST auth/token` via the "CI tenant actor" grant
- * (`WORKLOAD_IDENTITY_CI_TENANT_ACTOR_ENABLED=true`,
- * `google-workload-identity.adapter.ts:508-531` `isCiTenantActorGateEnabled`/
- * `resolveCiTenantActorGrant`) for a specific, pre-registered
- * (tenantId, "tenant_admin", actorId) tuple -- never general tenant
- * impersonation. The resulting session is verified live via `auth/session`,
- * then used to obtain a `tenant:users:create` step-up proof
- * (`identity/step-up-proofs`, `step-up.policy.ts:410-416`) up front, since
- * `POST tenant/users` requires a fresh one
- * (`step-up-proof.service.ts:213-` `assertRequestSatisfied`) and the same
- * proof can be reused for every subsequent call in this run (it is deleted
- * only on expiry, not on first use).
+ * The cross-tenant check needs nothing from here but the invoice id: its login
+ * comes from shared-dev-second-tenant/second-tenant-session.ts.
  *
- * This file never contacts a network itself when imported for tests:
- * `main()` is the only place real fetch/gcloud calls happen.
+ * Session minting, target validation and alias derivation are imported from
+ * SR-LIVE-MAIL-001. The primary tenant and the API origin come from that
+ * card's variables; the authorization to send invoice mail does not.
+ *
+ * The +invite account belongs to SR-LIVE-MAIL-001. No function here accepts it.
+ *
+ * Nothing here contacts a network when imported: `main()` is the only place
+ * real gcloud and Google calls are wired in.
  */
-import { appendFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { resolve } from "node:path";
 import { execFileSync } from "node:child_process";
-import { writeFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
-  validateTarget,
-  verifyDeployedCandidate,
-} from "../sr-live-mail-001/preflight";
+  APPROVER_DISPLAY_NAME,
+  APPROVER_ROLE_CODE,
+  generateEphemeralPassword,
+} from "../sr-live-mail-001/approval-profile";
 import { googleAssertionSource } from "../sr-live-mail-001/fresh-assertion";
+import {
+  realPollDeliveryReceipt,
+  type MailRunnerConfig,
+} from "../sr-live-mail-001/mail-acceptance-runner";
+import { observeMailbox } from "../sr-live-mail-001/mailbox-observer";
+import { verifyDeployedCandidate } from "../sr-live-mail-001/preflight";
+import {
+  AssertionReplayError,
+  deriveAliasRecipient,
+  mintTenantAdminSession,
+  validateMailSessionInputs,
+  type MailSessionConfig,
+} from "../sr-live-mail-001/session-bootstrap";
+import {
+  ARTIFACTS_DIR,
+  InvoiceFixtureError,
+  SESSION_KEYS,
+  asMailEnv,
+  check,
+  must,
+  portalOrigin,
+  privateStatePath,
+  readPrivateState,
+  recipientHmac,
+  retry,
+  savePrivateState,
+  selectInvoice,
+  sleep,
+  stepUpProof,
+  type FixtureApi,
+  type InvoiceMailEnv,
+  type RestoreResult,
+  type SelectedInvoice,
+} from "./invoice-fixture";
 
-export class MailSessionInputError extends Error {}
-export class AssertionReplayError extends Error {}
-export class MailMailboxInputError extends Error {}
-
-export type MailBootstrapStage =
-  | "input-validation"
-  | "candidate-preflight"
-  | "environment-path"
-  | "assertion-configuration"
-  | "assertion-mint"
-  | "assertion-validation"
-  | "token-exchange"
-  | "token-validation"
-  | "session-export"
-  | "session-request"
-  | "session-validation"
-  | "step-up-request"
-  | "step-up-validation"
-  | "step-up-export"
-  | "mailbox-read"
-  | "alias-derivation"
-  | "recipient-export";
-
-// Never print an upstream message, stack, name, command, stderr or cause. Even
-// Error.name can contain credential data; report only fixed local class names.
-function safeErrorClass(error: unknown): string {
-  if (error instanceof MailMailboxInputError) return "MailMailboxInputError";
-  if (error instanceof MailSessionInputError) return "MailSessionInputError";
-  if (error instanceof AssertionReplayError) return "AssertionReplayError";
-  if (error instanceof SyntaxError) return "SyntaxError";
-  if (error instanceof TypeError) return "TypeError";
-  if (error instanceof Error) return "Error";
-  return "UnknownThrownValue";
-}
-
-export class MailBootstrapError extends Error {
-  readonly stage: MailBootstrapStage;
-  constructor(
-    stage: MailBootstrapStage,
-    error: unknown,
-  ) {
+/** `code` is always one of this directory's fixed strings, never upstream text. */
+export class InvoiceBootstrapError extends Error {
+  readonly stage: string;
+  readonly code: string;
+  constructor(stage: string, error: unknown) {
+    const code =
+      error instanceof InvoiceFixtureError ? error.code : "stage_failed";
     super(
-      `Mail session bootstrap failed; stage=${stage}; error_class=${safeErrorClass(error)}; credential details omitted.`,
+      `Invoice mail bootstrap failed; stage=${stage}; code=${code}; details omitted.`,
     );
     this.stage = stage;
+    this.code = code;
   }
 }
 
-export interface MailSessionConfig {
-  apiOrigin: string;
-  candidateSha: string;
+export const validateInvoiceMailInputs = (
+  env: InvoiceMailEnv,
+): MailSessionConfig => validateMailSessionInputs(asMailEnv(env));
+
+export interface AssertionSource {
+  next(): Promise<string>;
+}
+
+/** Recorded as issued; an unreadable token has no claims and fails the gate. */
+export function observedSession(exportKey: string, token: string) {
+  const claims = tokenClaims(token);
+  return {
+    exportKey,
+    observed_roles: claims.roles,
+    observed_scopes: claims.scopes,
+    observed_actor_id: claims.sub,
+    observed_tenant_id: claims.tenantId,
+  };
+}
+
+export async function mintAdminSession(
+  config: MailSessionConfig,
+  assertions: AssertionSource,
+  mask: (value: string) => void,
+  onSessionIssued: (token: string) => void,
+  onStage: (stage: string) => void = () => {},
+): Promise<string> {
+  for (let attempt = 1; ; attempt++) {
+    onStage("assertion-mint");
+    const assertion = await assertions.next();
+    try {
+      const { sessionToken } = await mintTenantAdminSession(config, {
+        fetch,
+        mask,
+        readGoogleIdToken: () => assertion,
+        onSessionIssued,
+        onStage,
+      });
+      return sessionToken;
+    } catch (error) {
+      if (!(error instanceof AssertionReplayError) || attempt >= 3) throw error;
+    }
+  }
+}
+
+// -------------------------------------------------------- read-only account
+
+export const VIEWER_ROLE_CODE = "tenant_viewer";
+
+interface TenantUser {
+  userId: string;
   tenantId: string;
-  actorId: string;
-  stepUpActionId: string;
-  gcpProjectId: string;
+  email: string;
+  displayName: string;
+  roleCode: string;
+  status: string;
 }
 
-export type MailSessionEnv = Record<string, string | undefined>;
-
-function requireString(value: string | undefined, name: string): string {
-  const trimmed = value?.trim();
-  if (!trimmed) {
-    throw new MailSessionInputError(
-      `${name} is required and must be non-empty.`,
-    );
-  }
-  return trimmed;
+interface ApproveState {
+  tenantId: string;
+  email: string;
+  /** null: the account did not exist and may or may not have been created. */
+  userId: string | null;
 }
 
-export function createInvoiceMailEnvAdapter(env: MailSessionEnv): MailSessionEnv {
-  return {
-    ...env,
-    DRTS_LIVE_MAIL_TEST_AUTHORIZED: env.DRTS_LIVE_INVOICE_MAIL_TEST_AUTHORIZED,
-    DRTS_LIVE_MAIL_API_ORIGIN: env.DRTS_LIVE_INVOICE_MAIL_API_ORIGIN,
-    DRTS_LIVE_MAIL_ALLOWED_TARGETS: env.DRTS_LIVE_INVOICE_MAIL_ALLOWED_TARGETS,
-    DRTS_LIVE_MAIL_TEST_TENANT_ID: env.DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID,
-    DRTS_LIVE_MAIL_TENANT_ACTOR_ID: env.DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID,
-  };
+function checkApproveAlias(email: string): void {
+  check(/^[^@+\s]+\+approve@[^@\s]+$/.test(email), "approve_alias_invalid");
 }
 
-export function validateMailSessionInputs(
-  env: MailSessionEnv,
-): MailSessionConfig {
-  try {
-    validateTarget(createInvoiceMailEnvAdapter(env));
-  } catch (error) {
-    throw new MailSessionInputError(
-      error instanceof Error ? error.message : "Invalid mail target",
-    );
-  }
-  return {
-    apiOrigin: requireString(
-      env.DRTS_LIVE_INVOICE_MAIL_API_ORIGIN,
-      "DRTS_LIVE_INVOICE_MAIL_API_ORIGIN",
-    ).replace(/\/$/, ""),
-    candidateSha: requireString(env.DRTS_CANDIDATE_SHA, "DRTS_CANDIDATE_SHA"),
-    tenantId: requireString(
-      env.DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID,
-      "DRTS_LIVE_INVOICE_MAIL_TEST_TENANT_ID",
-    ),
-    actorId: requireString(
-      env.DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID,
-      "DRTS_LIVE_INVOICE_MAIL_TENANT_ACTOR_ID",
-    ),
-    stepUpActionId:
-      env.DRTS_LIVE_INVOICE_MAIL_STEP_UP_ACTION_ID?.trim() ||
-      "tenant:users:create",
-    gcpProjectId: requireString(env.DEV_GCP_PROJECT_ID, "DEV_GCP_PROJECT_ID"),
-  };
+/** The only lookup here, so every later change is bound to the +approve row. */
+async function findApproveAccount(
+  api: FixtureApi,
+  email: string,
+  roles: string[],
+): Promise<TenantUser | null> {
+  checkApproveAlias(email);
+  const { items } = await must(
+    api,
+    "tenant/users",
+    "approve_directory_unavailable",
+  );
+  check(Array.isArray(items), "approve_directory_unavailable");
+  const matches = (items as TenantUser[]).filter(
+    (user) => user?.email?.toLowerCase() === email.toLowerCase(),
+  );
+  check(matches.length <= 1, "approve_account_ambiguous");
+  const user = matches[0];
+  if (!user) return null;
+  check(
+    user.tenantId === api.tenantId &&
+      user.displayName === APPROVER_DISPLAY_NAME &&
+      /^tenant_user_[a-f0-9-]{36}$/.test(user.userId),
+    "approve_account_not_owned",
+  );
+  check(
+    roles.includes(user.roleCode) &&
+      ["active", "invited"].includes(user.status),
+    "approve_account_unexpected_state",
+  );
+  return user;
 }
 
-export interface MailSessionFetchDeps {
-  fetch: typeof fetch;
-  readGoogleIdToken: () => string;
+async function updateRole(
+  api: FixtureApi,
+  userId: string,
+  change: { roleCode: string; status?: string },
+): Promise<void> {
+  const stepUp = await stepUpProof(api, "tenant:users:role:update");
+  await must(
+    api,
+    `tenant/users/${encodeURIComponent(userId)}/role`,
+    "approve_role_update_failed",
+    { body: change, stepUp },
+  );
+}
+
+export interface ViewerSession {
+  token: string;
+  userId: string;
+  role: string;
+  scopes: string[];
+}
+
+export interface ViewerDeps {
   mask: (value: string) => void;
-  onSessionIssued?: (token: string) => void;
-  onStage?: (stage: MailBootstrapStage) => void;
-}
-
-export interface MintedMailSession {
-  sessionToken: string;
-  stepUpReference: string;
-}
-
-async function request(
-  config: MailSessionConfig,
-  deps: MailSessionFetchDeps,
-  path: string,
-  init: RequestInit,
-  checkCandidateSha: boolean,
-): Promise<{
-  data?: Record<string, unknown>;
-  token?: string;
-  expiresIn?: string;
-}> {
-  const response = await deps.fetch(`${config.apiOrigin}/api/${path}`, {
-    ...init,
-    redirect: "error",
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!response.ok) {
-    if (path === "auth/token" && response.status === 409) {
-      const body = (await response.json()) as { error?: { code?: string } };
-      if (body.error?.code === "WORKLOAD_ASSERTION_REPLAYED")
-        throw new AssertionReplayError("Google assertion already consumed");
-    }
-    throw new Error(
-      `${path} returned HTTP ${response.status} (no credential details retained).`,
-    );
-  }
-  if (checkCandidateSha) {
-    const deployedSha = response.headers.get("x-drts-candidate-sha");
-    if (deployedSha !== config.candidateSha) {
-      throw new Error(
-        `Deployed candidate SHA header reported "${deployedSha ?? "(missing)"}", expected "${config.candidateSha}".`,
-      );
-    }
-  }
-  return (await response.json()) as {
-    data?: Record<string, unknown>;
-    token?: string;
-    expiresIn?: string;
-  };
-}
-
-export async function mintTenantSession(
-  config: MailSessionConfig,
-  deps: MailSessionFetchDeps,
-  actorType: string = "tenant_admin",
-  expectedRole: string = "tenant_admin",
-  expectedScopes: string[] = [],
-  forbiddenScopes: string[] = [],
-): Promise<MintedMailSession> {
-  deps.onStage?.("assertion-validation");
-  const idToken = deps.readGoogleIdToken().trim();
-  if (!idToken || /[\r\n]/.test(idToken)) {
-    throw new Error(
-      "Google identity token for session minting is missing or malformed.",
-    );
-  }
-  deps.mask(idToken);
-
-  deps.onStage?.("token-exchange");
-  const issued = await request(
-    config,
-    deps,
-    "auth/token",
-    {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-drts-google-id-token": idToken,
-        "x-actor-type": actorType,
-        "x-actor-id": config.actorId,
-        "x-realm": "tenant",
-        "x-tenant-id": config.tenantId,
-      },
-      body: "{}",
-    },
-    true,
-  );
-  deps.onStage?.("token-validation");
-  const sessionToken = issued.token;
-  if (
-    typeof sessionToken !== "string" ||
-    !sessionToken ||
-    /\s/.test(sessionToken)
-  ) {
-    throw new Error("auth/token did not return a usable session token.");
-  }
-  deps.mask(sessionToken);
-  // Retain the cleanup handle even if identity/proof verification later fails.
-  deps.onStage?.("session-export");
-  deps.onSessionIssued?.(sessionToken);
-
-  deps.onStage?.("session-request");
-  const session = await request(
-    config,
-    deps,
-    "auth/session",
-    { headers: { authorization: `Bearer ${sessionToken}` } },
-    true,
-  );
-  deps.onStage?.("session-validation");
-  const identity = session.data?.identity as
-    | {
-        realm?: string;
-        actor_type?: string;
-        actor_id?: string;
-        tenant_id?: string;
-        roles?: string[];
-        scopes?: string[];
-      }
-    | undefined;
-  if (
-    session.data?.active !== true ||
-    identity?.realm !== "tenant" ||
-    identity?.actor_type !== actorType ||
-    identity?.actor_id !== config.actorId ||
-    identity?.tenant_id !== config.tenantId ||
-    !Array.isArray(identity.roles) ||
-    !identity.roles?.includes(expectedRole) ||
-    (expectedScopes.length > 0 && (!Array.isArray(identity.scopes) || !expectedScopes.every(s => identity.scopes!.includes(s)))) ||
-    (forbiddenScopes.length > 0 && Array.isArray(identity.scopes) && forbiddenScopes.some(s => identity.scopes!.includes(s)))
-  ) {
-    throw new Error(
-      "Minted session failed live verification via auth/session.",
-    );
-  }
-
-  deps.onStage?.("step-up-request");
-  const proof = await request(
-    config,
-    deps,
-    "identity/step-up-proofs",
-    {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${sessionToken}`,
-      },
-      body: JSON.stringify({ actionId: config.stepUpActionId }),
-    },
-    true,
-  );
-  deps.onStage?.("step-up-validation");
-  const proofData = proof.data as
-    | {
-        required?: boolean;
-        step_up_reference?: string | null;
-        action_id?: string;
-      }
-    | undefined;
-  if (
-    proofData?.required !== true ||
-    typeof proofData.step_up_reference !== "string" ||
-    !proofData.step_up_reference ||
-    /\s/.test(proofData.step_up_reference) ||
-    proofData.action_id !== config.stepUpActionId
-  ) {
-    throw new Error(
-      `Step-up proof for action "${config.stepUpActionId}" was not issued (required=${proofData?.required}); the minted session may lack a trusted MFA assertion.`,
-    );
-  }
-  deps.mask(proofData.step_up_reference);
-
-  return { sessionToken, stepUpReference: proofData.step_up_reference };
+  /** Called before any check, so a rejected session is still cleaned up. */
+  onSessionIssued: (token: string) => void;
+  observeMailbox?: typeof observeMailbox;
+  pollReceipt?: typeof realPollDeliveryReceipt;
+  wait?: (ms: number) => Promise<void>;
 }
 
 /**
- * Derives the dedicated Gmail/Workspace mailbox's plus-addressing alias.
- * Supervisor's integration_notes describe: the authorized test mailbox is
- * the dedicated SMTP sender mailbox itself, and the recipient allowlist
- * (`drts-dev-smtp-recipient-allowlist` version 2) adds that mailbox's own
- * `+invite`/`+approve` aliases rather than a separate inbox. The base
- * address comes from the real `drts-dev-smtp-username` secret at run time
- * (masked immediately); it is never derived from a fixture or hardcoded.
+ * Turns the +approve test account into a real tenant_viewer for this run: new
+ * invitation, real mail, one-time password, password login.
  */
-export function deriveAliasRecipient(baseEmail: string, tag: string): string {
-  const [local = "", domain = "", ...extra] = baseEmail.split("@");
-  const labels = domain.split(".");
-  const recipient = `${local}+${tag}@${domain}`;
-  if (
-    extra.length > 0 ||
-    /\s/.test(baseEmail) ||
-    !/^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+$/.test(local) ||
-    local.startsWith(".") ||
-    local.endsWith(".") ||
-    local.includes("..") ||
-    local.length + tag.length + 1 > 64 ||
-    recipient.length > 254 ||
-    /(?:^|[.-])(?:fixture|demo|example)(?:[.-]|$)/i.test(domain) ||
-    /\.(?:invalid|test|localhost)$/i.test(domain) ||
-    labels.length < 2 ||
-    !labels.every((label) =>
-      /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(label),
-    ) ||
-    !["invoice"].includes(tag)
-  ) {
-    throw new MailMailboxInputError(
-      "Cannot derive an authorized alias from a malformed base mailbox address or unsupported tag.",
+export async function provisionViewer(
+  api: FixtureApi,
+  statePath: string,
+  email: string,
+  deps: ViewerDeps,
+): Promise<ViewerSession> {
+  const existing = await findApproveAccount(api, email, [APPROVER_ROLE_CODE]);
+  const state: ApproveState = {
+    tenantId: api.tenantId,
+    email,
+    userId: existing?.userId ?? null,
+  };
+  savePrivateState(statePath, state, "approve_original_not_saved");
+
+  let userId: string;
+  let deliveryId: string;
+  if (existing) {
+    userId = existing.userId;
+    await updateRole(api, userId, {
+      roleCode: VIEWER_ROLE_CODE,
+      status: "invited",
+    });
+    const invitation = await must(
+      api,
+      `tenant/users/${encodeURIComponent(userId)}/invitation/resend`,
+      "viewer_invitation_failed",
+      { body: {} },
     );
+    deliveryId = invitation.deliveryId;
+  } else {
+    const created = await must(
+      api,
+      "tenant/users",
+      "viewer_invitation_failed",
+      {
+        body: {
+          email,
+          displayName: APPROVER_DISPLAY_NAME,
+          roleCode: VIEWER_ROLE_CODE,
+        },
+        stepUp: await stepUpProof(api, "tenant:users:create"),
+      },
+    );
+    userId = created.userId;
+    deliveryId = created.invitation?.deliveryId;
   }
-  return recipient;
+  check(userId && deliveryId, "viewer_invitation_failed");
+
+  // Only the fields these two SR-LIVE-MAIL-001 helpers read are meaningful.
+  const mailConfig = {
+    apiOrigin: api.apiOrigin,
+    candidateSha: api.candidateSha,
+    tenantId: api.tenantId,
+    roleSessionToken: api.token,
+    pollTimeoutMs: 60_000,
+    pollIntervalMs: 3_000,
+  } as MailRunnerConfig;
+  const receipt = await (deps.pollReceipt ?? realPollDeliveryReceipt)(
+    mailConfig,
+    deliveryId,
+  ).catch(() => null);
+  check(receipt?.status === "sent", "viewer_invitation_not_sent");
+
+  const password = generateEphemeralPassword();
+  deps.mask(password);
+  const accepted = await (deps.observeMailbox ?? observeMailbox)(
+    mailConfig,
+    deliveryId,
+    {
+      flow: "approve",
+      subject: "You're invited to join your DRTS tenant workspace",
+      required_text: [
+        "You have been invited to join a DRTS tenant workspace.",
+        "This invitation expires at",
+      ],
+      acceptance: "accepted",
+      user_id: userId,
+      acceptance_password: password,
+    },
+  ).catch(() => null);
+  check(accepted?.acceptance === "accepted", "viewer_invitation_not_accepted");
+
+  // Asked again after a lost response: only a returned token names the
+  // principal whose sessions cleanup has to verify.
+  const login = await retry(
+    () =>
+      must(api, "auth/tenant/password-login", "viewer_login_failed", {
+        body: { email, password, tenantId: api.tenantId },
+        token: null,
+      }),
+    deps.wait,
+  );
+  const token = login.accessToken;
+  check(token && !/\s/.test(token), "viewer_login_failed");
+  deps.mask(token);
+  deps.onSessionIssued(token);
+
+  const session = await must(api, "auth/session", "viewer_session_invalid", {
+    token,
+  });
+  const identity = session.identity;
+  check(
+    session.active === true &&
+      identity?.realm === "tenant" &&
+      identity.tenantId === api.tenantId &&
+      identity.actorId === userId &&
+      identity.roles?.length === 1 &&
+      identity.roles[0] === VIEWER_ROLE_CODE &&
+      identity.scopes?.includes("tenant:billing:read") &&
+      !identity.scopes.includes("tenant:billing:write"),
+    "viewer_session_invalid",
+  );
+  return {
+    token,
+    userId,
+    role: identity.roles[0],
+    scopes: identity.scopes,
+  };
 }
 
-export interface MailBootstrapDeps {
-  fetch: typeof fetch;
-  mask: (value: string) => void;
+/** Claims are only read here; the API already verified the token it issued. */
+export function tokenClaims(token: string): Record<string, unknown> {
+  try {
+    return {
+      ...JSON.parse(
+        Buffer.from(token.split(".")[1]!, "base64url").toString("utf8"),
+      ),
+    };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * The role comes back first: that also makes a pending viewer invitation
+ * unusable and lets the product revoke every session of the account.
+ *
+ * The session inventory names a principal, which cannot be derived from the
+ * user id, so it is read from this run's viewer token. Without a token there
+ * was no login to verify and `activeSessions` stays null.
+ */
+export async function restoreApproveAccount(
+  api: FixtureApi,
+  statePath: string,
+  viewerToken?: string,
+  wait = sleep,
+): Promise<RestoreResult & { role?: string; activeSessions?: number | null }> {
+  const state = readPrivateState<ApproveState>(
+    statePath,
+    api.tenantId,
+    "approve_original_unreadable",
+  );
+  const roles = [VIEWER_ROLE_CODE, APPROVER_ROLE_CODE];
+  return retry(async () => {
+    let user = await findApproveAccount(api, state.email, roles);
+    if (!user) {
+      // The create request never reached the API, so there is nothing to undo.
+      check(state.userId === null, "approve_account_missing");
+      return { status: "not_changed" as const };
+    }
+    const userId = user.userId;
+    check(
+      state.userId === null || state.userId === userId,
+      "approve_account_replaced",
+    );
+    if (user.roleCode !== APPROVER_ROLE_CODE) {
+      await updateRole(api, userId, { roleCode: APPROVER_ROLE_CODE });
+      user = await findApproveAccount(api, state.email, roles);
+    }
+    check(user?.roleCode === APPROVER_ROLE_CODE, "approve_role_not_restored");
+    return {
+      status: "restored" as const,
+      role: user.roleCode,
+      activeSessions: viewerToken
+        ? await revokeViewerSessions(api, userId, viewerToken)
+        : null,
+    };
+  }, wait);
+}
+
+async function revokeViewerSessions(
+  api: FixtureApi,
+  userId: string,
+  viewerToken: string,
+): Promise<number> {
+  const { sub, principalId } = tokenClaims(viewerToken);
+  check(sub === userId && principalId, "approve_sessions_unreadable");
+  const active = async (): Promise<string[]> => {
+    const { items } = await must(
+      api,
+      "tenant/sessions",
+      "approve_sessions_unreadable",
+    );
+    check(Array.isArray(items), "approve_sessions_unreadable");
+    const own = items.filter((session) => session?.principalId === principalId);
+    // Revoked sessions stay listed. An inventory without this run's login
+    // would prove nothing about it.
+    check(own.length > 0, "approve_sessions_unreadable");
+    return own
+      .filter((session) => session.status === "active")
+      .map((session) => session.sessionId);
+  };
+  for (const sessionId of await active())
+    await must(
+      api,
+      `tenant/sessions/${encodeURIComponent(sessionId)}/revoke`,
+      "approve_session_revoke_failed",
+      { body: { reason: "sr_live_invoice_mail_cleanup" } },
+    );
+  const remaining = await active();
+  check(remaining.length === 0, "approve_sessions_still_active");
+  return remaining.length;
+}
+
+// --------------------------------------------------------------- bootstrap
+
+export interface InvoiceBootstrapDeps extends Omit<
+  ViewerDeps,
+  "onSessionIssued"
+> {
   appendEnvironment: (path: string, value: string) => void;
-  onSessionIssued?: (token: string, tokenExportKey: string) => void;
   readMailbox: (config: MailSessionConfig) => string;
-  assertions: (config: MailSessionConfig) => { next(): Promise<string> };
+  assertions: (config: MailSessionConfig) => AssertionSource;
+  now?: Date;
 }
 
-/** Same entry point as the hosted CLI; tests replace only cloud/IO boundaries. */
-export async function bootstrapMailSession(
-  env: MailSessionEnv,
-  deps: MailBootstrapDeps,
+const publicSelection = (invoice: SelectedInvoice) => ({
+  tenant_id: invoice.tenantId,
+  invoice_id: invoice.invoiceId,
+  manifest_hash: invoice.manifestHash,
+  source: invoice.source,
+  tenant_invoice_ids: invoice.tenantInvoiceIds,
+});
+
+export async function bootstrapInvoiceMail(
+  env: InvoiceMailEnv,
+  deps: InvoiceBootstrapDeps,
   preflightOnly = false,
 ): Promise<void> {
-  let stage: MailBootstrapStage = "input-validation";
+  let stage = "input-validation";
+  const evidence = {
+    runId: env.GITHUB_RUN_ID,
+    candidateSha: env.DRTS_CANDIDATE_SHA,
+    completed: false,
+    failure: null as { stage: string; code: string } | null,
+    issued_sessions: [] as ReturnType<typeof observedSession>[],
+    recipient_hmac: null as string | null,
+    primary_invoice: null as ReturnType<typeof publicSelection> | null,
+    viewer: null as { user_id: string; role: string; scopes: string[] } | null,
+  };
+  let writeEvidence = () => {};
   try {
-    const config = validateMailSessionInputs(env);
-    const issuedSessions: any[] = [];
+    const config = validateInvoiceMailInputs(env);
+    portalOrigin(env);
     if (env.GITHUB_ACTIONS !== "true")
       throw new Error("Hosted runner required");
     stage = "candidate-preflight";
-    await verifyDeployedCandidate(
-      config.apiOrigin,
-      config.candidateSha,
-      deps.fetch,
-    );
+    await verifyDeployedCandidate(config.apiOrigin, config.candidateSha);
     if (preflightOnly) return;
-    stage = "environment-path";
+
+    stage = "runner-environment";
     const envPath = env.GITHUB_ENV;
-    if (!envPath) {
-      throw new Error(
-        "GITHUB_ENV is required to export the minted session to later workflow steps.",
+    if (!envPath) throw new Error("GITHUB_ENV is required");
+    const approveState = privateStatePath(env, "approve-account");
+    mkdirSync(ARTIFACTS_DIR, { recursive: true });
+    writeEvidence = () =>
+      writeFileSync(
+        join(ARTIFACTS_DIR, "evidence-bootstrap.json"),
+        JSON.stringify(evidence, null, 2),
       );
-    }
-    stage = "assertion-configuration";
-    const assertions = deps.assertions(config);
+    const exportValue = (name: string, value: string) =>
+      deps.appendEnvironment(envPath, `${name}=${value}\n`);
+    // Exported before any later check, so cleanup always knows the token. The
+    // evidence is also kept here, in case the step is killed later on.
+    const recordSession = (exportKey: string) => (token: string) => {
+      exportValue(exportKey, token);
+      evidence.issued_sessions.push(observedSession(exportKey, token));
+      writeEvidence();
+    };
+    const primary: FixtureApi = {
+      apiOrigin: config.apiOrigin,
+      candidateSha: config.candidateSha,
+      tenantId: config.tenantId,
+      token: await mintAdminSession(
+        config,
+        deps.assertions(config),
+        deps.mask,
+        recordSession(SESSION_KEYS.primary),
+        (step) => (stage = `primary-session/${step}`),
+      ),
+    };
 
-    const artifactsDir = resolve(".artifacts", "live-invoice-mail-acceptance");
-    mkdirSync(artifactsDir, { recursive: true });
-    const bootstrapEvPath = resolve(artifactsDir, "evidence-bootstrap.json");
+    stage = "recipient";
+    const mailbox = deps.readMailbox(config).trim();
+    deps.mask(mailbox);
+    const recipient = deriveAliasRecipient(mailbox, "approve");
+    deps.mask(recipient);
+    const allowlist = (env.DRTS_LIVE_INVOICE_MAIL_EFFECTIVE_ALLOWLIST ?? "")
+      .split(",")
+      .map((entry) => entry.trim().toLowerCase());
+    const address = recipient.toLowerCase();
+    if (
+      !allowlist.some(
+        (entry) => entry === address || entry === address.split("@")[1],
+      )
+    )
+      throw new InvoiceFixtureError("recipient_not_allowlisted");
+    exportValue("DRTS_LIVE_INVOICE_MAIL_AUTHORIZED_RECIPIENT", recipient);
+    evidence.recipient_hmac = recipientHmac(primary.token, recipient);
 
-    function writeManifest() {
-       writeFileSync(bootstrapEvPath, JSON.stringify({
-          runId: env.GITHUB_RUN_ID,
-          candidateSha: env.DRTS_CANDIDATE_SHA,
-          issued_sessions_count: issuedSessions.length,
-          issued_sessions: issuedSessions
-       }, null, 2));
-    }
+    stage = "primary-invoice";
+    const primaryInvoice = await selectInvoice(primary, deps.now);
+    evidence.primary_invoice = publicSelection(primaryInvoice);
+    exportValue("DRTS_LIVE_INVOICE_MAIL_INVOICE_ID", primaryInvoice.invoiceId);
+    writeEvidence();
 
-    async function tryMint(cfg: MailSessionConfig, actType: string, tokenExportKey: string, expRole: string = "tenant_admin", expectedScopes: string[] = [], forbiddenScopes: string[] = []) {
-        for (let attempt = 0; attempt < 3; attempt++) {
-            stage = "assertion-mint";
-            const assertion = await assertions.next();
-            try {
-                const res = await mintTenantSession(cfg, {
-                    fetch: deps.fetch,
-                    mask: deps.mask,
-                    onStage: (value) => { stage = value; },
-                    readGoogleIdToken: () => assertion,
-                    onSessionIssued: (token) => {
-                        deps.appendEnvironment(envPath!, `${tokenExportKey}=${token}\n`);
-                        let payload: any = {};
-                        try {
-                           const parts = token.split('.');
-                           if (parts.length >= 2 && parts[1]) {
-                               payload = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf8'));
-                           }
-                        } catch {
-                           payload = {};
-                        }
-                        issuedSessions.push({
-                           exportKey: tokenExportKey,
-                           observed_role: (payload.roles && payload.roles[0]) || payload.role,
-                           observed_scopes: payload.scopes || [],
-                           observed_actor_id: payload.actorId || payload.actor_id || payload.sub,
-                           observed_tenant_id: payload.tenantId || payload.tenant_id
-                        });
-                        writeManifest();
-                        deps.onSessionIssued?.(token, tokenExportKey);
-                    }
-                }, actType, expRole, expectedScopes, forbiddenScopes);
-                return res;
-            } catch (error) {
-                if (!(error instanceof AssertionReplayError)) throw error;
-            }
-        }
-        throw new Error("Assertion collisions exhausted bounded retries for " + actType);
-    }
-
-    const mintedSession = await tryMint(config, "tenant_admin", "DRTS_LIVE_INVOICE_MAIL_ROLE_SESSION_TOKEN", "tenant_admin", ["tenant:billing:read", "tenant:billing:write"], []);
-    stage = "step-up-export";
-    deps.appendEnvironment(envPath!, `DRTS_LIVE_INVOICE_MAIL_STEP_UP_REFERENCE=${mintedSession.stepUpReference}\n`);
-
-    if (env.DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TENANT_ID && env.DRTS_LIVE_INVOICE_MAIL_READ_ONLY_ACTOR_ID) {
-      const roConfig = { ...config, tenantId: env.DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TENANT_ID, actorId: env.DRTS_LIVE_INVOICE_MAIL_READ_ONLY_ACTOR_ID };
-      await tryMint(roConfig, "tenant_admin", "DRTS_LIVE_INVOICE_MAIL_READ_ONLY_TOKEN", "tenant_viewer", ["tenant:billing:read"], ["tenant:billing:write"]);
-    }
-
-    if (env.DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_TENANT_ID && env.DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_ACTOR_ID) {
-      const naConfig = { ...config, tenantId: env.DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_TENANT_ID, actorId: env.DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_ACTOR_ID };
-      await tryMint(naConfig, "tenant_admin", "DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_TOKEN", "tenant_admin", ["tenant:billing:read", "tenant:billing:write"], []);
-    }
-
-    stage = "mailbox-read";
-    const baseMailbox = deps.readMailbox(config).trim();
-    deps.mask(baseMailbox);
-    stage = "alias-derivation";
-    const authorizedRecipient = deriveAliasRecipient(baseMailbox, "invoice");
-    deps.mask(authorizedRecipient);
-    stage = "recipient-export";
-    const effectiveAllowlist = env.DRTS_LIVE_INVOICE_MAIL_EFFECTIVE_ALLOWLIST || "";
-    const allowedEntries = effectiveAllowlist.split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
-    const authLower = authorizedRecipient.toLowerCase();
-    const domain = authLower.split("@")[1] || "";
-    if (!allowedEntries.includes(authLower) && !allowedEntries.includes(domain)) {
-      throw new Error("Derived recipient is not present in the observed effective allowlist.");
-    }
-    deps.appendEnvironment(
-      envPath,
-      `DRTS_LIVE_INVOICE_MAIL_AUTHORIZED_RECIPIENT=${authorizedRecipient}\n`,
-    );
-    deps.appendEnvironment(
-      envPath,
-      `DRTS_LIVE_INVOICE_MAIL_READ_ONLY_RECIPIENT=${authorizedRecipient}\n`,
-    );
-    // Reserved TLD; production transport must record an allowlist rejection.
-    deps.appendEnvironment(
-      envPath,
-      "DRTS_LIVE_INVOICE_MAIL_NON_ALLOWLISTED_RECIPIENT=sr-live-invoice-mail-negative@reserved.invalid\n",
-    );
-
+    // Last: it is the first change this run makes to a shared account.
+    stage = "read-only-account";
+    const viewer = await provisionViewer(primary, approveState, recipient, {
+      ...deps,
+      onSessionIssued: recordSession(SESSION_KEYS.readOnly),
+    });
+    evidence.viewer = {
+      user_id: viewer.userId,
+      role: viewer.role,
+      scopes: viewer.scopes,
+    };
+    evidence.completed = true;
+    writeEvidence();
   } catch (error) {
-    throw new MailBootstrapError(stage, error);
+    const failure = new InvoiceBootstrapError(stage, error);
+    evidence.failure = { stage: failure.stage, code: failure.code };
+    writeEvidence();
+    throw failure;
   }
 }
 
+export const maskInActionsLog = (value: string): void =>
+  console.log(
+    `::add-mask::${value.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A")}`,
+  );
+
+/** Shared with cleanup, which needs a session of its own after a long run. */
+export const hostedAssertions = (
+  env: InvoiceMailEnv,
+  config: MailSessionConfig,
+): AssertionSource =>
+  googleAssertionSource(
+    config.apiOrigin,
+    env.DRTS_LIVE_INVOICE_MAIL_WIF_SERVICE_ACCOUNT ?? "",
+    env.DRTS_LIVE_INVOICE_MAIL_WIF_FEDERATED_TOKEN ?? "",
+    maskInActionsLog,
+  );
+
 async function main(): Promise<void> {
-  const mask = (value: string) =>
-    console.log(
-      `::add-mask::${value.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A")}`,
-    );
-  await bootstrapMailSession(
+  const preflightOnly = process.argv.includes("--preflight");
+  await bootstrapInvoiceMail(
     process.env,
     {
-      fetch,
-      mask,
+      mask: maskInActionsLog,
       appendEnvironment: appendFileSync,
-      assertions: (config) =>
-        googleAssertionSource(
-          config.apiOrigin,
-          requireString(
-            process.env.DRTS_LIVE_INVOICE_MAIL_WIF_SERVICE_ACCOUNT,
-            "WIF service account",
-          ),
-          requireString(
-            process.env.DRTS_LIVE_INVOICE_MAIL_WIF_FEDERATED_TOKEN,
-            "WIF federated token",
-          ),
-          mask,
-        ),
+      assertions: (config) => hostedAssertions(process.env, config),
       readMailbox: (config) =>
         execFileSync(
           "gcloud",
@@ -535,27 +587,24 @@ async function main(): Promise<void> {
           { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
         ),
     },
-    process.argv.includes("--preflight"),
+    preflightOnly,
   );
-
   console.log(
-    process.argv.includes("--preflight")
-      ? "Mail session bootstrap: authorization and deployed SHA verified."
-      : "Mail session bootstrap: minted and verified a live tenant_admin session, and derived the authorized test recipient.",
+    preflightOnly
+      ? "Invoice mail bootstrap: authorization and deployed SHA verified."
+      : "Invoice mail bootstrap: sessions, invoice and read-only account are ready.",
   );
 }
 
-const invokedDirectly =
+if (
   process.argv[1] !== undefined &&
-  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
-
-if (invokedDirectly) {
+  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
+)
   main().catch((error: unknown) => {
     console.error(
-      error instanceof MailBootstrapError
+      error instanceof InvoiceBootstrapError
         ? error.message
-        : "Mail session bootstrap failed; stage=entrypoint; error_class=Unknown; credential details omitted.",
+        : "Invoice mail bootstrap failed; stage=entrypoint; details omitted.",
     );
     process.exitCode = 1;
   });
-}

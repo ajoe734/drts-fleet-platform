@@ -73,7 +73,7 @@ function createAndActivateAuthorization(service: MultiTaxiService) {
     serviceAreaCodes: ["TPE"],
     activeFareVersionId: "fare-001",
     effectiveFrom: "2026-01-01T00:00:00.000Z",
-    effectiveUntil: "2027-01-01T00:00:00.000Z",
+    effectiveUntil: "2036-12-31T23:59:59.000Z",
   });
   return service.activateAuthorization(authorization.authorizationId);
 }
@@ -237,7 +237,7 @@ describe("MultiTaxiService operating authority", () => {
     service.addAuthorizedVehicle(authorization.authorizationId, {
       vehicleId: "veh-demo-001",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
     });
     service.queueCheckIn(command);
     expect(ownedMobilityService.queueCheckInMultiTaxi).toHaveBeenCalledWith(
@@ -757,7 +757,7 @@ describe("MultiTaxiService rating governance reads", () => {
       driverId: "driver-001",
       tripOrOrder: "MTX-001",
       from: "2026-01-01",
-      to: "2026-12-31",
+      to: "2036-12-31",
     });
     const readOnlyDetail = await service.getPassengerRatingReview(
       rating.ratingId,
@@ -1309,7 +1309,7 @@ describe("MultiTaxiService trip operational records", () => {
           reasonNote: "Hold under deletion exception",
           requestedByActorId: "admin-1",
           requestedAt: "2025-12-01T00:00:00.000Z",
-          expiresAt: "2027-01-01T00:00:00.000Z",
+          expiresAt: "2036-12-31T23:59:59.000Z",
           status: "active",
         },
       ],

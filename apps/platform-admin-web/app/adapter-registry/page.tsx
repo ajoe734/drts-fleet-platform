@@ -18,6 +18,7 @@ import {
   Environment,
   FinanceAuthorityMode,
   RolloutStatus,
+  type CredentialExpiryWarningState,
   type PlatformAdapter,
   type UpdatePlatformAdapterCommand,
 } from "@drts/contracts";
@@ -468,6 +469,63 @@ function credentialTone(
   }
 }
 
+function resolveCredentialExpiryState(
+  adapter: PlatformAdapter,
+): CredentialExpiryWarningState {
+  return adapter.credentialExpiryWarning?.state ?? "unknown";
+}
+
+function credentialExpiryTone(
+  state: CredentialExpiryWarningState,
+): CanvasTone {
+  switch (state) {
+    case "expired":
+      return "danger";
+    case "warning":
+      return "warn";
+    case "ok":
+      return "info";
+    default:
+      return "neutral";
+  }
+}
+
+function attentionBannerTone(
+  adapter: PlatformAdapter,
+): Exclude<CanvasTone, "neutral"> {
+  const expiryState = resolveCredentialExpiryState(adapter);
+  if (
+    expiryState === "expired" ||
+    adapter.credentialStatus === "EXPIRED" ||
+    adapter.credentialStatus === "INVALID" ||
+    adapter.healthStatus.status === "UNHEALTHY"
+  ) {
+    return "danger";
+  }
+  return "warn";
+}
+
+function shouldShowRegistryCredentialStatus(
+  adapter: PlatformAdapter,
+): boolean {
+  const expiryState = resolveCredentialExpiryState(adapter);
+  if (adapter.credentialStatus === "VALID") {
+    return false;
+  }
+  if (expiryState === "expired" && adapter.credentialStatus === "EXPIRED") {
+    return false;
+  }
+  return true;
+}
+
+function formatRegistryCredentialStatusLabel(
+  locale: LabelLocale,
+  t: (key: string, params?: Record<string, string | number>) => string,
+  status: PlatformAdapter["credentialStatus"],
+): string {
+  return `${t("adapterRegistry.title")} (${t("cmp.label.record")}) · ${t("adapterRegistry.modal.credentialStatus")}: ${formatPlatformCodeLabel(locale, status)}`;
+}
+
 function adapterKindTone(adapter: PlatformAdapter): CanvasTone {
   if (adapter.isForwarded) {
     return "info";
@@ -487,18 +545,20 @@ function booleanTone(value: boolean): CanvasTone {
   return value ? "success" : "neutral";
 }
 
-function isCredentialExpiryConcerning(adapter: PlatformAdapter) {
-  const state = adapter.credentialExpiryWarning?.state;
-  return state === "warning" || state === "expired";
-}
-
 function findAttentionAdapter(adapters: PlatformAdapter[]) {
-  return adapters.find(
-    (adapter) =>
-      adapter.credentialStatus !== "VALID" ||
-      adapter.healthStatus.status !== "HEALTHY" ||
-      adapter.warn === true ||
-      isCredentialExpiryConcerning(adapter),
+  return (
+    adapters.find(
+      (adapter) => resolveCredentialExpiryState(adapter) === "expired",
+    ) ??
+    adapters.find(
+      (adapter) => resolveCredentialExpiryState(adapter) === "warning",
+    ) ??
+    adapters.find(
+      (adapter) =>
+        adapter.credentialStatus !== "VALID" ||
+        adapter.healthStatus.status !== "HEALTHY" ||
+        adapter.warn === true,
+    )
   );
 }
 
@@ -620,18 +680,31 @@ export default function AdapterRegistryPage() {
           t("adapterRegistry.banner.title", {
             platformCode: adapter.platformCode.toLowerCase(),
           }),
-        bannerBody: (adapter) =>
-          t("adapterRegistry.banner.body", {
+        bannerBody: (adapter) => {
+          const expiryState = resolveCredentialExpiryState(adapter);
+          const baseBody = t("adapterRegistry.banner.body", {
             name: adapter.name,
             credentialStatus: formatPlatformCodeLabel(
-              locale,
-              adapter.credentialStatus,
+              locale as LabelLocale,
+              expiryState,
             ).toLowerCase(),
             healthStatus: healthStatusText(
               t,
               adapter.healthStatus.status,
             ).toLowerCase(),
-          }),
+          });
+          const evaluatedAt = adapter.credentialExpiryWarning?.evaluatedAt;
+          const bodyWithEvaluatedAt = evaluatedAt
+            ? `${baseBody} (${t("adapterRegistry.expiryEvaluatedAtLabel")}: ${evaluatedAt})`
+            : baseBody;
+          return shouldShowRegistryCredentialStatus(adapter)
+            ? `${bodyWithEvaluatedAt} | ${formatRegistryCredentialStatusLabel(
+                locale as LabelLocale,
+                t,
+                adapter.credentialStatus,
+              )}`
+            : bodyWithEvaluatedAt;
+        },
         rotateNow: t("adapterRegistry.rotateNow"),
         statusHealthy: t("adapterRegistry.status.healthy"),
         statusDegraded: t("adapterRegistry.status.degraded"),
@@ -1241,26 +1314,28 @@ export default function AdapterRegistryPage() {
 
       <div style={pageBodyStyle}>
         {attentionAdapter ? (
-          <CanvasBanner
-            theme={theme}
-            tone="danger"
-            icon="warn"
-            title={copy.bannerTitle(attentionAdapter)}
-            body={copy.bannerBody(attentionAdapter)}
-            actions={
-              <CanvasBtn
-                theme={theme}
-                variant="primary"
-                danger
-                icon="refresh"
-                onClick={() =>
-                  queueGovernedAction(copy.rotateCredential, attentionAdapter)
-                }
-              >
-                {copy.rotateNow}
-              </CanvasBtn>
-            }
-          />
+          <div data-testid="adapter-attention-banner">
+            <CanvasBanner
+              theme={theme}
+              tone={attentionBannerTone(attentionAdapter)}
+              icon="warn"
+              title={copy.bannerTitle(attentionAdapter)}
+              body={copy.bannerBody(attentionAdapter)}
+              actions={
+                <CanvasBtn
+                  theme={theme}
+                  variant="primary"
+                  danger
+                  icon="refresh"
+                  onClick={() =>
+                    queueGovernedAction(copy.rotateCredential, attentionAdapter)
+                  }
+                >
+                  {copy.rotateNow}
+                </CanvasBtn>
+              }
+            />
+          </div>
         ) : null}
 
         {flash ? (
@@ -1295,6 +1370,7 @@ export default function AdapterRegistryPage() {
               const retrySupported = hasSupportedAction(adapter, "retry");
               const featureFlags = getFeatureFlagEntries(adapter);
               const supportedActions = adapter.supportedActions;
+              const expiryState = resolveCredentialExpiryState(adapter);
 
               return (
                 <div
@@ -1413,12 +1489,10 @@ export default function AdapterRegistryPage() {
                           data-testid="adapter-expiry-state"
                           style={metadataValueStyle}
                         >
-                          {adapter.credentialExpiryWarning
-                            ? formatPlatformCodeLabel(
-                                locale as LabelLocale,
-                                adapter.credentialExpiryWarning.state,
-                              )
-                            : copy.notConfigured}
+                          {formatPlatformCodeLabel(
+                            locale as LabelLocale,
+                            expiryState,
+                          )}
                         </p>
                         <p style={metadataSubValueStyle}>
                           {adapter.credentialExpiry?.expiresAt
@@ -1513,13 +1587,29 @@ export default function AdapterRegistryPage() {
                         <div style={tokenRowStyle}>
                           <CanvasPill
                             theme={theme}
-                            tone={credentialTone(adapter.credentialStatus)}
+                            tone={credentialExpiryTone(expiryState)}
                           >
-                            {formatPlatformCodeLabel(
-                              locale as LabelLocale,
-                              adapter.credentialStatus,
-                            )}
+                            <span data-testid="adapter-credential-expiry-pill">
+                              {formatPlatformCodeLabel(
+                                locale as LabelLocale,
+                                expiryState,
+                              )}
+                            </span>
                           </CanvasPill>
+                          {shouldShowRegistryCredentialStatus(adapter) ? (
+                            <CanvasPill
+                              theme={theme}
+                              tone={credentialTone(adapter.credentialStatus)}
+                            >
+                              <span data-testid="adapter-registry-credential-status-pill">
+                                {formatRegistryCredentialStatusLabel(
+                                  locale as LabelLocale,
+                                  t,
+                                  adapter.credentialStatus,
+                                )}
+                              </span>
+                            </CanvasPill>
+                          ) : null}
                           <CanvasPill theme={theme} tone="neutral">
                             {formatPlatformCodeLabel(
                               locale as LabelLocale,

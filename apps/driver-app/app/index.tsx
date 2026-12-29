@@ -1608,9 +1608,17 @@ export default function WorkspaceIndex() {
   // Bumped whenever home comes back into view (for example from the SOS
   // tab), so the SOS card clears as soon as the SOS has been delivered.
   const [focusSeed, setFocusSeed] = useState(0);
+  // Home stays mounted behind the screens where a driver signs in, so the
+  // sign-in is read again whenever home comes back into view. Only then may it
+  // send the driver to registration: a redirect left waiting in the background
+  // would fire before the new sign-in is read.
+  const [focused, setFocused] = useState(false);
   useFocusEffect(
     useCallback(() => {
       setFocusSeed((current) => current + 1);
+      setProvisioned(isDriverIdentityProvisioned());
+      setFocused(true);
+      return () => setFocused(false);
     }, []),
   );
 
@@ -2837,7 +2845,7 @@ export default function WorkspaceIndex() {
   }
 
   if (!provisioned) {
-    return <Redirect href="/onboarding" />;
+    return focused ? <Redirect href="/onboarding" /> : null;
   }
 
   if (
