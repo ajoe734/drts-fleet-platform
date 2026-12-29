@@ -392,11 +392,11 @@ function setupOpenAi() {
       audio_end_ms: 1000,
       item_id: itemId,
     });
-  const transcribe = (itemId: string, transcript: string) =>
+  const transcribe = (itemId: string, transcript: string, contentIndex = 0) =>
     sendServer({
       type: "conversation.item.input_audio_transcription.completed",
       item_id: itemId,
-      content_index: 0,
+      content_index: contentIndex,
       transcript,
     });
   const say = (itemId: string, transcript: string) => {
@@ -404,7 +404,9 @@ function setupOpenAi() {
     speechStop(itemId);
     transcribe(itemId, transcript);
   };
-  const playModelAudio = () => {
+  const playModelAudio = (
+    delta = Buffer.from(Uint8Array.of(0x7f, 0x7e)).toString("base64"),
+  ) => {
     const responseId = `oai_resp_audio_${++respSeq}`;
     sendServer({
       type: "response.created",
@@ -416,7 +418,7 @@ function setupOpenAi() {
       item_id: `item_${responseId}`,
       output_index: 0,
       content_index: 0,
-      delta: Buffer.from(Uint8Array.of(0x7f, 0x7e)).toString("base64"),
+      delta,
     });
     sendServer({
       type: "response.done",
@@ -468,6 +470,8 @@ function setupOpenAi() {
     primary,
     route,
     tools,
+    carrier,
+    sendServer,
     speechStart,
     speechStop,
     transcribe,
@@ -1173,5 +1177,367 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: NativeVoiceCallRoute (R1-R4)
     expectTimingMismatchClarification(noAudioResps[0]!, "c1", 1);
     expectTimingMismatchClarification(noAudioResps[1]!, "c2", 1);
     expectTimingMismatchClarification(noAudioResps[2]!, "c3", 1);
+  });
+
+  it("preserves OpenAI timing order when transcribe precedes speechStop and beyond 50 utterances in NativeVoiceCallRoute (Codex Finding 1)", async () => {
+    // Repro 1A forward
+    let oai = setupOpenAi();
+    try {
+      oai.speechStart("u1");
+      oai.speechStop("u1");
+      oai.speechStart("u2");
+      oai.transcribe("u2", "明天");
+      oai.speechStop("u2");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      oai.playModelAudio();
+      oai.transcribe("u1", "現在就要");
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual([]);
+      expect(oai.functionOutputs()).toHaveLength(3);
+    } finally {
+      oai.route.close();
+    }
+
+    // Repro 1A reverse
+    oai = setupOpenAi();
+    try {
+      oai.speechStart("u1");
+      oai.speechStop("u1");
+      oai.speechStart("u2");
+      oai.transcribe("u2", "現在就要出發");
+      oai.speechStop("u2");
+      oai.transcribe("u1", "明天");
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual(["prepare_booking", "prepare_booking"]);
+    } finally {
+      oai.route.close();
+    }
+
+    // 50-utterance control & 51-utterance eviction repro
+    for (const total of [50, 51]) {
+      oai = setupOpenAi();
+      try {
+        oai.speechStart("u1");
+        oai.speechStop("u1");
+        for (let i = 2; i < total; i += 1) {
+          oai.say(`u${i}`, "從台北車站上車");
+        }
+        oai.say(`u${total}`, "明天");
+        oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+        oai.playModelAudio();
+        oai.transcribe("u1", "現在就要");
+        oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+        oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(oai.tools, `route cap fwd ${total}`).toEqual([]);
+        expect(oai.functionOutputs(), `route cap fwd ${total}`).toHaveLength(3);
+      } finally {
+        oai.route.close();
+      }
+
+      oai = setupOpenAi();
+      try {
+        oai.speechStart("u1");
+        oai.speechStop("u1");
+        for (let i = 2; i < total; i += 1) {
+          oai.say(`u${i}`, "從台北車站上車");
+        }
+        oai.say(`u${total}`, "現在就要出發");
+        oai.transcribe("u1", "明天");
+        oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+        oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(oai.tools, `route cap rev ${total}`).toEqual([
+          "prepare_booking",
+          "prepare_booking",
+        ]);
+      } finally {
+        oai.route.close();
+      }
+    }
+  });
+
+  it("merges OpenAI same-item content_index parts in NativeVoiceCallRoute (Codex Finding 2)", async () => {
+    // Split clues
+    for (const [label, parts] of [
+      [
+        "明天 0->1",
+        [
+          [0, "明"],
+          [1, "天"],
+        ],
+      ],
+      [
+        "預約 0->1",
+        [
+          [0, "預"],
+          [1, "約"],
+        ],
+      ],
+    ] as const) {
+      const oai = setupOpenAi();
+      try {
+        oai.speechStart("u1");
+        oai.speechStop("u1");
+        for (const [idx, text] of parts) oai.transcribe("u1", text, idx);
+        oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+        oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+        oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(oai.tools, label).toEqual([]);
+        expect(oai.functionOutputs(), label).toHaveLength(3);
+      } finally {
+        oai.route.close();
+      }
+    }
+
+    // Post-clue split negated immediate (0->1 and 1->0)
+    for (const [label, parts] of [
+      [
+        "不是要你+馬上派車 0->1",
+        [
+          [0, "不是要你"],
+          [1, "馬上派車"],
+        ],
+      ],
+      [
+        "不是要你+馬上派車 1->0",
+        [
+          [1, "馬上派車"],
+          [0, "不是要你"],
+        ],
+      ],
+      [
+        "現在+不行 0->1",
+        [
+          [0, "現在"],
+          [1, "不行"],
+        ],
+      ],
+      [
+        "現在+不行 1->0",
+        [
+          [1, "不行"],
+          [0, "現在"],
+        ],
+      ],
+    ] as const) {
+      const oai = setupOpenAi();
+      try {
+        oai.say("u1", "明天");
+        oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+        oai.playModelAudio();
+        oai.speechStart("u2");
+        oai.speechStop("u2");
+        for (const [idx, text] of parts) oai.transcribe("u2", text, idx);
+        oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+        oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(oai.tools, label).toEqual([]);
+        expect(oai.functionOutputs(), label).toHaveLength(3);
+      } finally {
+        oai.route.close();
+      }
+    }
+
+    // Post-clue split unlock (0->1 and 1->0)
+    for (const [label, parts] of [
+      [
+        "現+在就要 0->1",
+        [
+          [0, "現"],
+          [1, "在就要"],
+        ],
+      ],
+      [
+        "現+在就要 1->0",
+        [
+          [1, "在就要"],
+          [0, "現"],
+        ],
+      ],
+      [
+        "不要+預約，現在就要 0->1",
+        [
+          [0, "不要"],
+          [1, "預約，現在就要"],
+        ],
+      ],
+      [
+        "不要+預約，現在就要 1->0",
+        [
+          [1, "預約，現在就要"],
+          [0, "不要"],
+        ],
+      ],
+    ] as const) {
+      const oai = setupOpenAi();
+      try {
+        oai.say("u1", "明天");
+        oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+        oai.playModelAudio();
+        oai.speechStart("u2");
+        oai.speechStop("u2");
+        for (const [idx, text] of parts) oai.transcribe("u2", text, idx);
+        oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+        oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(oai.tools, label).toEqual([
+          "prepare_booking",
+          "prepare_booking",
+        ]);
+      } finally {
+        oai.route.close();
+      }
+    }
+
+    // Cross-utterance controls
+    let oai = setupOpenAi();
+    try {
+      oai.say("u1", "明");
+      oai.say("u2", "天");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual(["prepare_booking"]);
+    } finally {
+      oai.route.close();
+    }
+
+    oai = setupOpenAi();
+    try {
+      oai.say("u1", "明天");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      oai.playModelAudio();
+      oai.say("u2", "不是要你");
+      oai.say("u3", "馬上派車");
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual(["prepare_booking"]);
+    } finally {
+      oai.route.close();
+    }
+  });
+
+  it("excludes empty audio deltas from R4 clarification count in NativeVoiceCallRoute (Codex Finding 3)", async () => {
+    const audio160 = Buffer.alloc(160, 0x7f).toString("base64");
+
+    // Empty delta: sentAudioBytes 0/0/0 -> clarification_count 1/1/1
+    let oai = setupOpenAi();
+    try {
+      oai.say("u1", "明天");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(140);
+      const b1 = oai.carrier.sentAudioBytes;
+      oai.playModelAudio("");
+      await vi.advanceTimersByTimeAsync(140);
+      const b2 = oai.carrier.sentAudioBytes;
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      oai.playModelAudio("");
+      await vi.advanceTimersByTimeAsync(140);
+      const b3 = oai.carrier.sentAudioBytes;
+      oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect([b1, b2, b3]).toEqual([0, 0, 0]);
+      expect(oai.tools).toEqual([]);
+      const outs = oai.functionOutputs();
+      expect(
+        outs.map(
+          (o) =>
+            (o.response.data as { clarification_count: number })
+              .clarification_count,
+        ),
+      ).toEqual([1, 1, 1]);
+      expect(
+        outs.map(
+          (o) =>
+            (o.response.data as { escalation_recommended: boolean })
+              .escalation_recommended,
+        ),
+      ).toEqual([false, false, false]);
+    } finally {
+      oai.route.close();
+    }
+
+    // No-delta control: 0/0/0 -> 1/1/1
+    oai = setupOpenAi();
+    try {
+      const emptyTurn = (id: string) => {
+        oai.sendServer({
+          type: "response.created",
+          response: { id, status: "in_progress" },
+        });
+        oai.sendServer({
+          type: "response.done",
+          response: { id, status: "completed", output: [] },
+        });
+      };
+      oai.say("u1", "明天");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(140);
+      const b1 = oai.carrier.sentAudioBytes;
+      emptyTurn("oai_empty_1");
+      await vi.advanceTimersByTimeAsync(140);
+      const b2 = oai.carrier.sentAudioBytes;
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      emptyTurn("oai_empty_2");
+      await vi.advanceTimersByTimeAsync(140);
+      const b3 = oai.carrier.sentAudioBytes;
+      oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect([b1, b2, b3]).toEqual([0, 0, 0]);
+      expect(oai.tools).toEqual([]);
+      expect(
+        oai
+          .functionOutputs()
+          .map(
+            (o) =>
+              (o.response.data as { clarification_count: number })
+                .clarification_count,
+          ),
+      ).toEqual([1, 1, 1]);
+    } finally {
+      oai.route.close();
+    }
+
+    // Real 160-byte delta control: 0/160/320 -> 1/2/3 and escalates on c3
+    oai = setupOpenAi();
+    try {
+      oai.say("u1", "明天");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(140);
+      const b1 = oai.carrier.sentAudioBytes;
+      oai.playModelAudio(audio160);
+      await vi.advanceTimersByTimeAsync(140);
+      const b2 = oai.carrier.sentAudioBytes;
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      oai.playModelAudio(audio160);
+      await vi.advanceTimersByTimeAsync(140);
+      const b3 = oai.carrier.sentAudioBytes;
+      oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect([b1, b2, b3]).toEqual([0, 160, 320]);
+      expect(oai.tools).toEqual([]);
+      const outs = oai.functionOutputs();
+      expect(
+        outs.map(
+          (o) =>
+            (o.response.data as { clarification_count: number })
+              .clarification_count,
+        ),
+      ).toEqual([1, 2, 3]);
+      expect(
+        outs.map(
+          (o) =>
+            (o.response.data as { escalation_recommended: boolean })
+              .escalation_recommended,
+        ),
+      ).toEqual([false, false, true]);
+    } finally {
+      oai.route.close();
+    }
   });
 });

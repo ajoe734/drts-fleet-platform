@@ -576,4 +576,171 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker (
     });
     expect(tracker.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
   });
+
+  it("merges same-sequence content_index parts and recomputes R1-R3 regardless of part arrival order (Codex Finding 2)", () => {
+    // Split clues on same seq=1 (0->1 and 1->0)
+    for (const [label, parts] of [
+      [
+        "明天 0->1",
+        [
+          [0, "明"],
+          [1, "天"],
+        ],
+      ],
+      [
+        "明天 1->0",
+        [
+          [1, "天"],
+          [0, "明"],
+        ],
+      ],
+      [
+        "預約 0->1",
+        [
+          [0, "預"],
+          [1, "約"],
+        ],
+      ],
+    ] as const) {
+      const tracker = new BookingTimingIntentTracker();
+      for (const [idx, text] of parts) {
+        tracker.recordUtterance(text, 1, idx);
+      }
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome, label).toBe(
+        "needs_input",
+      );
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome, label).toBe(
+        "needs_input",
+      );
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome, label).toBe(
+        "needs_input",
+      );
+    }
+
+    // Split negated immediate on same seq=2 after u1="明天" (0->1 and 1->0)
+    for (const [label, parts] of [
+      [
+        "不是要你+馬上派車 0->1",
+        [
+          [0, "不是要你"],
+          [1, "馬上派車"],
+        ],
+      ],
+      [
+        "不是要你+馬上派車 1->0",
+        [
+          [1, "馬上派車"],
+          [0, "不是要你"],
+        ],
+      ],
+      [
+        "現在+不行 0->1",
+        [
+          [0, "現在"],
+          [1, "不行"],
+        ],
+      ],
+      [
+        "現在+不行 1->0",
+        [
+          [1, "不行"],
+          [0, "現在"],
+        ],
+      ],
+    ] as const) {
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance("明天", 1, 0);
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome, label).toBe(
+        "needs_input",
+      );
+      tracker.noteModelAudio();
+      for (const [idx, text] of parts) {
+        tracker.recordUtterance(text, 2, idx);
+      }
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome, label).toBe(
+        "needs_input",
+      );
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome, label).toBe(
+        "needs_input",
+      );
+    }
+
+    // Split explicit immediate unlock on same seq=2 after u1="明天" (0->1 and 1->0)
+    for (const [label, parts] of [
+      [
+        "現+在就要 0->1",
+        [
+          [0, "現"],
+          [1, "在就要"],
+        ],
+      ],
+      [
+        "現+在就要 1->0",
+        [
+          [1, "在就要"],
+          [0, "現"],
+        ],
+      ],
+      [
+        "不要+預約，現在就要 0->1",
+        [
+          [0, "不要"],
+          [1, "預約，現在就要"],
+        ],
+      ],
+      [
+        "不要+預約，現在就要 1->0",
+        [
+          [1, "預約，現在就要"],
+          [0, "不要"],
+        ],
+      ],
+    ] as const) {
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance("明天", 1, 0);
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome, label).toBe(
+        "needs_input",
+      );
+      tracker.noteModelAudio();
+      for (const [idx, text] of parts) {
+        tracker.recordUtterance(text, 2, idx);
+      }
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c2"), label).toBeNull();
+    }
+
+    // Non-exception control: 不要 + 預訂，現在就要 stays locked
+    const nonException = new BookingTimingIntentTracker();
+    nonException.recordUtterance("明天", 1, 0);
+    nonException.recordUtterance("不要", 2, 0);
+    nonException.recordUtterance("預訂，現在就要", 2, 1);
+    expect(nonException.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Cross-utterance controls (different seq)
+    const crossClue = new BookingTimingIntentTracker();
+    crossClue.recordUtterance("明", 1, 0);
+    crossClue.recordUtterance("天", 2, 0);
+    expect(crossClue.checkToolCall(ON_DEMAND_CALL, "c1")).toBeNull();
+
+    const crossUnlock = new BookingTimingIntentTracker();
+    crossUnlock.recordUtterance("明天", 1, 0);
+    crossUnlock.recordUtterance("不是要你", 2, 0);
+    crossUnlock.recordUtterance("馬上派車", 3, 0);
+    expect(crossUnlock.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+  });
+
+  it("orders out-of-order decisive utterances beyond 50 utterances (Codex Finding 1)", () => {
+    const fwd = new BookingTimingIntentTracker();
+    fwd.recordUtterance("明天", 51, 0);
+    fwd.recordUtterance("現在就要", 1, 0);
+    expect(fwd.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    const rev = new BookingTimingIntentTracker();
+    rev.recordUtterance("現在就要出發", 51, 0);
+    rev.recordUtterance("明天", 1, 0);
+    expect(rev.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+  });
 });

@@ -161,7 +161,9 @@ export class BookingTimingIntentTracker {
   private clarificationCount = 0;
   private modelSpokeSinceClarification = true;
   private highestSeq = 0;
-  private lastDecisiveSeq = 0;
+  private readonly decisiveUtterances = new Map<number, "clue" | "unlock">();
+  private readonly utteranceParts = new Map<number, Map<number, string>>();
+  private inProgressChunkHasClue = false;
   private currentUtterance = "";
   private prefixOverflowed = false;
   private prefixHadRawClue = false;
@@ -209,7 +211,8 @@ export class BookingTimingIntentTracker {
         this.currentUtterance = effective.slice(cut);
       }
       if (this.prefixHadRawClue || hasNormalizedClue(this.currentUtterance)) {
-        this.needsClarification = true;
+        this.inProgressChunkHasClue = true;
+        this.recomputeNeedsClarification();
       }
     }
     if (finished) {
@@ -234,15 +237,26 @@ export class BookingTimingIntentTracker {
           !hasEffectiveNegation && !hasEffectiveClue && hasExplicitImmediate;
         if (isUnlock || hasRawClue) {
           this.highestSeq += 1;
-          this.lastDecisiveSeq = this.highestSeq;
-          this.needsClarification = !isUnlock;
+          this.decisiveUtterances.set(
+            this.highestSeq,
+            isUnlock ? "unlock" : "clue",
+          );
         }
       }
       this.endUtterance();
+      this.recomputeNeedsClarification();
     }
   }
 
-  recordUtterance(transcript: string, utteranceSeq?: number): void {
+  recordUtterance(
+    transcript: string,
+    utteranceSeq?: number,
+    contentIndex = 0,
+  ): void {
+    if (this.inProgressChunkHasClue) {
+      this.highestSeq += 1;
+      this.decisiveUtterances.set(this.highestSeq, "clue");
+    }
     this.endUtterance();
     const seq =
       typeof utteranceSeq === "number" &&
@@ -253,20 +267,60 @@ export class BookingTimingIntentTracker {
     if (seq > this.highestSeq) {
       this.highestSeq = seq;
     }
-    const isUnlock = isExplicitImmediateUnlock(transcript);
-    const isClue = hasFutureTimingClue(transcript);
-    if (!isUnlock && !isClue) return;
-    if (seq < this.lastDecisiveSeq) return;
-    this.needsClarification = !isUnlock;
-    this.lastDecisiveSeq = seq;
+    const partIndex =
+      typeof contentIndex === "number" &&
+      Number.isSafeInteger(contentIndex) &&
+      contentIndex >= 0
+        ? contentIndex
+        : 0;
+    let parts = this.utteranceParts.get(seq);
+    if (!parts) {
+      parts = new Map<number, string>();
+      this.utteranceParts.set(seq, parts);
+    }
+    parts.set(partIndex, transcript);
+    const merged =
+      parts.size === 1
+        ? transcript
+        : [...parts.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([, text]) => text)
+            .join("");
+    const isUnlock = isExplicitImmediateUnlock(merged);
+    const isClue = hasFutureTimingClue(merged);
+    if (isUnlock) {
+      this.decisiveUtterances.set(seq, "unlock");
+    } else if (isClue) {
+      this.decisiveUtterances.set(seq, "clue");
+    } else {
+      this.decisiveUtterances.delete(seq);
+    }
+    this.recomputeNeedsClarification();
   }
 
   noteModelAudio(): void {
     this.modelSpokeSinceClarification = true;
   }
 
+  private recomputeNeedsClarification(): void {
+    if (this.inProgressChunkHasClue) {
+      this.needsClarification = true;
+      return;
+    }
+    let latestSeq = 0;
+    let latestKind: "clue" | "unlock" | undefined;
+    for (const [seq, kind] of this.decisiveUtterances) {
+      if (seq > latestSeq) {
+        latestSeq = seq;
+        latestKind = kind;
+      }
+    }
+    this.needsClarification = latestKind === "clue";
+  }
+
   private endUtterance(): void {
     this.currentUtterance = "";
+    this.inProgressChunkHasClue = false;
     this.prefixOverflowed = false;
     this.prefixHadRawClue = false;
     this.prefixHadEffectiveClue = false;
@@ -279,7 +333,8 @@ export class BookingTimingIntentTracker {
     this.clarificationCount = 0;
     this.modelSpokeSinceClarification = true;
     this.highestSeq = 0;
-    this.lastDecisiveSeq = 0;
+    this.decisiveUtterances.clear();
+    this.utteranceParts.clear();
     this.endUtterance();
   }
 

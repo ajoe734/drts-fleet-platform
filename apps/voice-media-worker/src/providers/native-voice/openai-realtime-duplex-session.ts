@@ -284,6 +284,8 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
    * `speech_stopped` to finalize a `NativeVoiceInputUtteranceRef`. */
   private readonly pendingUtteranceStarts = new Map<string, number>();
   private readonly bookingTimingIntent = new BookingTimingIntentTracker();
+  private timingUtteranceSeq = 0;
+  private readonly timingUtteranceSeqByItem = new Map<string, number>();
   private inputSequenceCounter = 0;
 
   /** The established (open, promoted) transport -- `undefined` until a
@@ -514,6 +516,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.correctionAttempted = false;
     this.utteranceRefs.length = 0;
     this.pendingUtteranceStarts.clear();
+    this.timingUtteranceSeqByItem.clear();
     // Event IDs (including session.created) belong to one socket. Response
     // and submitted call replay fences remain session-wide.
     this.seenEventIds.length = 0;
@@ -666,6 +669,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           this.interruptedResponseId = null;
           this.transcription?.abort();
           this.pendingUtteranceStarts.clear();
+          this.timingUtteranceSeqByItem.clear();
           this.emit({ kind: "ended", reason: "closed_by_provider" });
           return;
         }
@@ -711,6 +715,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.interruptedResponseId = null;
     this.transcription?.abort();
     this.pendingUtteranceStarts.clear();
+    this.timingUtteranceSeqByItem.clear();
     try {
       transport.close(1000, "transport_error");
     } catch {
@@ -1038,6 +1043,8 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     if (this.terminated) return;
     this.terminated = true;
     this.bookingTimingIntent.reset();
+    this.timingUtteranceSeq = 0;
+    this.timingUtteranceSeqByItem.clear();
     this.transcription?.abort();
     const transport = this.transport;
     this.transport = undefined;
@@ -1160,15 +1167,12 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     }
   }
 
-  private resolveUtteranceSequence(itemId: string): number | undefined {
-    const expectedRef = `utt_${this.connectGeneration}_${itemId}`;
-    for (let i = this.utteranceRefs.length - 1; i >= 0; i -= 1) {
-      const ref = this.utteranceRefs[i]!;
-      if (ref.inputItemId === itemId && ref.utteranceRef === expectedRef) {
-        return ref.inputSequence;
-      }
-    }
-    return undefined;
+  private ensureTimingUtteranceSeq(itemId: string): number {
+    const existing = this.timingUtteranceSeqByItem.get(itemId);
+    if (existing !== undefined) return existing;
+    const next = ++this.timingUtteranceSeq;
+    this.timingUtteranceSeqByItem.set(itemId, next);
+    return next;
   }
 
   private handleRawMessage(data: unknown): void {
@@ -1279,7 +1283,12 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       }
       case "response.output_audio.delta": {
         if (!this.checkActiveResponse(event)) return;
+        const audio =
+          typeof event.delta === "string"
+            ? base64ToBytes(event.delta)
+            : new Uint8Array(0);
         if (
+          audio.byteLength > 0 &&
           this.confirmation?.responseId !== event.response_id &&
           this.interruptedResponseId !== event.response_id
         ) {
@@ -1292,7 +1301,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           outputIndex: event.output_index,
           contentIndex: event.content_index,
           sequence: ++this.audioSequence,
-          audio: base64ToBytes(event.delta),
+          audio,
         });
         return;
       }
@@ -1402,9 +1411,14 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       }
       case "conversation.item.input_audio_transcription.completed": {
         if (!this.supportsInputTranscript) return;
+        const seq =
+          typeof event.item_id === "string" && event.item_id.length > 0
+            ? this.ensureTimingUtteranceSeq(event.item_id)
+            : undefined;
         this.bookingTimingIntent.recordUtterance(
           event.transcript,
-          this.resolveUtteranceSequence(event.item_id),
+          seq,
+          event.content_index,
         );
         this.emit({
           kind: "input_transcript",
@@ -1536,9 +1550,11 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           event.item_id,
           this.getPlaybackSequence(),
         );
+        this.ensureTimingUtteranceSeq(event.item_id);
         this.emit({ kind: "input_speech_started", itemId: event.item_id });
         return;
       case "input_audio_buffer.speech_stopped":
+        this.ensureTimingUtteranceSeq(event.item_id);
         this.recordUtteranceRef(event.item_id);
         this.emit({ kind: "input_speech_stopped", itemId: event.item_id });
         return;
