@@ -1347,6 +1347,64 @@ function admitted() {
   return f;
 }
 
+// VoicePbxAdmissionService inserts the call identity. The remaining session
+// fields come from the V0086, V0106 and V0147 admission defaults.
+function beforeFirstSnapshot() {
+  const f = admitted();
+  Object.assign(f.session, {
+    provider_account_id: "provider",
+    provider_call_id: "provider-call",
+    commit_status: "none",
+    confirmation_state: "absent",
+    active_confirmation_id: null,
+    last_resolved_input_epoch: 0,
+    dialogue_snapshot_fence_version: 0,
+    dialogue_snapshot_history_unavailable_floor: 0,
+    outcome: null,
+    reply_language_preference: null,
+  });
+  f.store.snapshot = null;
+  return f;
+}
+
+it("pre-snapshot Gemini reconnect asks again after generation two is ready", async () => {
+  const f = await setup("gemini_live", beforeFirstSnapshot());
+  const first = f.wires[0]!;
+  first.ready("gemini_live");
+  expect(f.route.isConnected()).toBe(true);
+  first.close();
+  await tick(250);
+  const next = f.wires[1]!;
+  expect(f.store.reads).toBe(0);
+  next.ready("gemini_live");
+  expect(f.adapter.getConnectionGeneration?.()).toBe(2);
+  await tick();
+  expect(f.store.reads).toBe(1);
+  expect(f.store.snapshot).toBeNull();
+  expect({
+    connected: f.route.isConnected(),
+    terminated: f.adapter.isTerminated(),
+    tools: f.calls.map((c) => c.toolCall.name),
+  }).toEqual({ connected: true, terminated: false, tools: [] });
+  expect(f.scopes).toEqual([["session_execute"]]);
+  expect(f.store.writes).toEqual([]);
+  expect(f.session.session_version).toBe(1);
+  const messages = next.sent.slice(1).map((s) => JSON.parse(s).clientContent);
+  expect(messages).toHaveLength(2);
+  const restored = messages[0].turns[0].parts[0].text as string;
+  expect(restored).toMatch(/^\[APPLICATION_EVENT:dialogue_restored\] /);
+  expect(JSON.parse(restored.slice(restored.indexOf(" ") + 1))).toEqual({
+    tasks: [],
+    confirmation_armed: false,
+    connection_generation: 2,
+  });
+  expect(messages[0].turnComplete).toBe(false);
+  expect(messages[1].turnComplete).toBe(true);
+  expect(messages[1].turns[0].parts[0].text).toMatch(
+    /^\[CONNECTION_RESTORED\].*不代表同意.*重說.*不要呼叫 respond_to_confirmation/,
+  );
+});
+
 it("VA-R06 A recovers a PBX-attached leg still reporting the admission defaults", async () => {
   const f = await setup("openai_realtime", admitted());
   const next = await drop(f);
