@@ -56,5 +56,8 @@ if (report.get("passed") is not True
         or report.get("run_micros") is None
         or [c.get("scenario") for c in calls] != ["B02", "B03", "C01-B04"]
         or any(c.get("passed") is not True or c.get("media_path") != "ari_loopback"
+               or c.get("recovered") is True
+               or c.get("first_readback_correct") is False
+               or bool(c.get("diagnostics", {}).get("unclosed"))
                or c.get("candidate_sha") != env["CANDIDATE_SHA"] for c in calls)):
     sys.exit("Scheduled booking, change or cancellation verification failed. See sanitized receipt.")

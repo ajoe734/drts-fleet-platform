@@ -86,6 +86,7 @@ export const OBSERVED_DETAIL_STAGES = Object.freeze([
   "verdict",
   "cleanup",
   "verified",
+  "recovered",
   "budget_stop",
   "probe_stopped",
   "finished",
@@ -119,6 +120,7 @@ const DETAIL_TO_COARSE_STAGE = Object.freeze({
   driver_acceptance: "settlement",
   verdict: "settlement",
   verified: "settlement",
+  recovered: "settlement",
   cleanup: "cleanup",
   finished: "cleanup",
 });
@@ -587,8 +589,12 @@ export function matchesTaipeiSlot(actualIso, expectedIso) {
 // The system asks again when it could not judge an answer. The caller then
 // repeats the same answer, at most this often in one call.
 export const maxRepeatedAnswers = 2;
+// When a B02 readback disagrees with the requested scheduled booking (for
+// example on_demand or wrong slot), the caller may explicitly reject and
+// restate b02_timing at most once per call.
+export const maxReadbackCorrections = 1;
 // One socket carries the dialogue. Each answer opens one isolated judgment.
-export const maxConnections = 2 + maxRepeatedAnswers;
+export const maxConnections = 2 + maxRepeatedAnswers + maxReadbackCorrections;
 // While the recording notice waits for its key, the worker also listens for a
 // spoken consent on one connection of its own, and closes it with the key.
 export const maxConsentConnections = 1;
@@ -1043,6 +1049,15 @@ export function answerQuestion(text, previous, options = {}) {
   return null;
 }
 
+export function isB02ReadbackMatch(session, expectedPickupAt) {
+  return (
+    session?.effect === "create_booking" &&
+    session.timing === "scheduled" &&
+    session.route_matches === true &&
+    (!expectedPickupAt || matchesTaipeiSlot(session.pickup_at, expectedPickupAt))
+  );
+}
+
 export function nextTurn({
   scenario,
   history,
@@ -1054,6 +1069,8 @@ export function nextTurn({
   phase,
   otpAvailable = false,
   expectedPickupAt,
+  corrections = 0,
+  pendingTimingCorrection = false,
 }) {
   if (!allScenarios.includes(scenario)) throw Error("invalid_case");
   if (history.length >= maxTurns) throw Error("turn_limit");
@@ -1097,14 +1114,13 @@ export function nextTurn({
       return scenario === "B01" ? "confirm" : "reject";
     }
     if (scenario === "B02") {
+      if (isB02ReadbackMatch(session, expectedPickupAt)) return "confirm";
       if (
-        session.effect !== "create_booking" ||
-        session.timing !== "scheduled" ||
-        !session.route_matches ||
-        (expectedPickupAt && !matchesTaipeiSlot(session.pickup_at, expectedPickupAt))
+        session.effect === "create_booking" &&
+        corrections < maxReadbackCorrections
       )
-        return null;
-      return "confirm";
+        return "reject";
+      return null;
     }
     if (scenario === "B03") {
       if (
@@ -1120,7 +1136,17 @@ export function nextTurn({
     }
     return null;
   }
-  if (session.confirmation_state !== "absent" || question == null) return null;
+  const dialogueOpen =
+    session.confirmation_state === "absent" ||
+    (corrections > 0 &&
+      session.confirmation_state === "invalidated" &&
+      !session.active_confirmation_id);
+  if (!dialogueOpen || question == null) return null;
+  if (scenario === "B02" && pendingTimingCorrection) {
+    if (history.filter((t) => t === "b02_timing").length >= 3)
+      throw Error("needs_input_loop");
+    return "b02_timing";
+  }
   const next = answerQuestion(question, history, {
     scenario,
     phase,

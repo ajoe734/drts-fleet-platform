@@ -22,6 +22,7 @@ import {
   OBSERVED_DETAIL_STAGES,
   OBSERVED_STAGES,
   allScenarios,
+  cases,
   coarseStageFor,
   maxCallsPerRun,
   maxConnections,
@@ -216,13 +217,46 @@ export function sanitizeCallSnapshot(rawCall, expectedSha) {
   }
   if (
     rawCall.diagnostics &&
-    typeof rawCall.diagnostics === "object" &&
-    Array.isArray(rawCall.diagnostics.codes)
+    typeof rawCall.diagnostics === "object"
   ) {
-    const codes = rawCall.diagnostics.codes
-      .filter((c) => typeof c === "string" && SAFE_UPPER_CODE_RE.test(c))
-      .slice(0, 32);
-    if (codes.length > 0) out.diagnostics = { codes };
+    const diag = {};
+    if (Array.isArray(rawCall.diagnostics.codes)) {
+      const codes = rawCall.diagnostics.codes
+        .filter((c) => typeof c === "string" && SAFE_UPPER_CODE_RE.test(c))
+        .slice(0, 32);
+      if (codes.length > 0) diag.codes = codes;
+    }
+    if (rawCall.diagnostics.media_killed === 0 || rawCall.diagnostics.media_killed === 1) {
+      diag.media_killed = rawCall.diagnostics.media_killed;
+    }
+    if (Array.isArray(rawCall.diagnostics.unclosed)) {
+      diag.unclosed = rawCall.diagnostics.unclosed
+        .filter((name) => typeof name === "string" && SAFE_CODE_RE.test(name))
+        .slice(0, 16);
+    }
+    if (Object.keys(diag).length > 0) out.diagnostics = diag;
+  }
+  if (
+    rawCall.timing_mode === "scheduled" ||
+    rawCall.timing_mode === "on_demand" ||
+    rawCall.timing_mode === "unknown"
+  ) {
+    out.timing_mode = rawCall.timing_mode;
+  }
+  if (typeof rawCall.pickup_slot_match === "boolean") {
+    out.pickup_slot_match = rawCall.pickup_slot_match;
+  }
+  if (typeof rawCall.first_readback_correct === "boolean") {
+    out.first_readback_correct = rawCall.first_readback_correct;
+  }
+  if (typeof rawCall.recovered === "boolean") {
+    out.recovered = rawCall.recovered;
+  }
+  if (isNonNegSafeInt(rawCall.corrections)) {
+    out.corrections = rawCall.corrections;
+  }
+  if (isNonNegSafeInt(rawCall.correction_answers)) {
+    out.correction_answers = rawCall.correction_answers;
   }
   const optional = {};
   for (const key of [
@@ -323,6 +357,9 @@ export function createReceiptWriter({
   maxBytes = MAX_RECEIPT_BYTES,
 }) {
   let terminal = false;
+  // finish() reports whether the writer emitted its one record, including
+  // failures. Only a verified successful record may make the process succeed.
+  let acceptedPass = false;
   let stageLocked = false;
   let observedStage = "startup";
   let observedDetailStage = "postgres";
@@ -500,12 +537,39 @@ export function createReceiptWriter({
     }
     if (safeParsed.d2_harness_channel === "privacy_gate_blocked")
       return fail("privacy");
-    if (unauthorizedMutationObserved) {
-      const childReportsMutation =
-        parsed.unauthorized_mutation_observed === true ||
-        (Array.isArray(parsed.calls) &&
-          parsed.calls.some((c) => c?.unauthorized_mutation === true));
-      if (!childReportsMutation) return fail("mutation_mismatch");
+    const reportedMutation =
+      safeParsed.unauthorized_mutation_observed === true ||
+      (Array.isArray(safeParsed.calls) &&
+        safeParsed.calls.some((c) => c?.unauthorized_mutation === true));
+    if (unauthorizedMutationObserved && !reportedMutation)
+      return fail("mutation_mismatch");
+    unauthorizedMutationObserved ||= reportedMutation;
+    if (safeParsed.passed === true) {
+      if (unauthorizedMutationObserved) return fail("mutation_mismatch");
+      if (
+        safeParsed.stage !== "finished" ||
+        safeParsed.calls_complete !== true ||
+        !isNonNegSafeInt(safeParsed.prior_micros) ||
+        !isNonNegSafeInt(safeParsed.run_micros) ||
+        !isNonNegSafeInt(safeParsed.cumulative_micros) ||
+        safeParsed.cumulative_micros !==
+          safeParsed.prior_micros + safeParsed.run_micros ||
+        !Array.isArray(safeParsed.calls) ||
+        safeParsed.calls.length !== cases.length ||
+        safeParsed.calls.some(
+          (call, index) =>
+            call?.scenario !== cases[index] ||
+            call.passed !== true ||
+            call.recovered === true ||
+            call.first_readback_correct === false ||
+            (Array.isArray(call.diagnostics?.unclosed) &&
+              call.diagnostics.unclosed.length > 0) ||
+            call.candidate_sha !== identity.candidate_sha ||
+            call.media_path !== profile.media_path,
+        )
+      )
+        return fail("incomplete");
+      acceptedPass = true;
     }
     terminal = true;
     writeLine(safe);
@@ -520,6 +584,7 @@ export function createReceiptWriter({
     fail,
     finish,
     getState: () => ({
+      acceptedPass,
       observedStage,
       observedDetailStage,
       unauthorizedMutationObserved,
@@ -796,6 +861,27 @@ function defaultSpawnHarness({ scriptPath, env }) {
   });
 }
 
+// Bound the wait even if a dependency never settles. On startup the grace
+// period begins on abort so pg_ctl and initdb can finish their own shutdown.
+const unsettled = Symbol("unsettled");
+async function boundedWait(pending, limitMs, signal) {
+  let timer;
+  let arm;
+  const cutoff = new Promise((resolve) => {
+    arm = () => {
+      timer = setTimeout(() => resolve(unsettled), limitMs);
+    };
+    if (!signal || signal.aborted) arm();
+    else signal.addEventListener("abort", arm, { once: true });
+  });
+  try {
+    return await Promise.race([pending, cutoff]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", arm);
+  }
+}
+
 export async function superviseJob({
   env = process.env,
   writeLine = (line) => writeFileSync(3, line + "\n"),
@@ -836,10 +922,9 @@ export async function superviseJob({
     }
   }
 
-  const workDir = mkdtempSync(join(env.TMPDIR || tmpdir(), "voice-pg-"));
-  const childTmp = join(workDir, "tmp");
-  mkdirSync(childTmp, { mode: 0o700, recursive: true });
-  let dataDir = join(workDir, "data");
+  let workDir;
+  let childTmp;
+  let dataDir;
   let child = null;
   let childExitCode = null;
   let deadlineHit = false;
@@ -876,18 +961,29 @@ export async function superviseJob({
     overallAbort.abort();
   }, clampedLimitMs);
 
-  let pgStarted = false;
+  let startupUnsettled = false;
+  let failureCode = "workspace_failed";
   try {
+    overallAbort.signal.throwIfAborted();
+    workDir = mkdtempSync(join(env.TMPDIR || tmpdir(), "voice-pg-"));
+    childTmp = join(workDir, "tmp");
+    mkdirSync(childTmp, { mode: 0o700, recursive: true });
+    dataDir = join(workDir, "data");
     writer.observe("startup", "postgres");
-    const pg = await startPostgres({
-      workDir,
-      childTmp,
-      env,
-      deadlineAtMs,
-      signal: overallAbort.signal,
-    });
+    failureCode = "postgres_start_failed";
+    const pg = await boundedWait(
+      startPostgres({
+        workDir,
+        childTmp,
+        env,
+        deadlineAtMs,
+        signal: overallAbort.signal,
+      }),
+      shutdownGraceMs,
+      overallAbort.signal,
+    );
+    startupUnsettled = pg === unsettled;
     if (pg?.dataDir) dataDir = pg.dataDir;
-    pgStarted = Boolean(pg?.dataDir && existsSync(pg.dataDir));
     if (!pg?.ok) {
       startError = pg?.reason ?? (overallAbort.signal.aborted ? deadlineReason : "postgres_start_failed");
       if (overallAbort.signal.aborted) {
@@ -910,7 +1006,9 @@ export async function superviseJob({
         FULL_BOOKING_DEADLINE_AT_MS: String(deadlineAtMs),
       };
       writer.observe("startup", "authorization");
+      failureCode = "harness_start_failed";
       child = spawnHarness({ scriptPath: harnessScript, env: childEnv });
+      failureCode = "incomplete";
       cleanup.child_terminated = false;
       cleanup.child_tree_cleared = false;
 
@@ -1005,39 +1103,58 @@ export async function superviseJob({
         }
       }
     }
+  } catch {
+    // Do not serialize child errors, filesystem paths, or environment values.
+    startError = failureCode;
+    writer.lockStage();
   } finally {
     clearTimeout(timer);
-    if (signal) signal.removeEventListener("abort", onExternalAbort);
-
-    if (child?.pid) {
-      const termResult = await killProcessGroup(child.pid, {
-        graceMs: deadlineHit ? shutdownGraceMs : Math.min(shutdownGraceMs, 1_000),
-        killWaitMs: 5_000,
-      });
-      cleanup.child_tree_cleared = termResult.cleared;
-      cleanup.child_terminated = termResult.cleared;
-      if (child.exitCode !== null) childExitCode = child.exitCode;
-    }
-
-    if (pgStarted || existsSync(join(dataDir, "postmaster.pid"))) {
-      try {
-        cleanup.postgres_stopped = await stopPostgres({
-          dataDir,
-          env: { ...env, TMPDIR: childTmp },
-          timeoutMs: cleanupLimitMs,
-        });
-      } catch {
-        cleanup.postgres_stopped = false;
-      }
-    } else {
-      cleanup.postgres_stopped = true;
-    }
-
     try {
-      rmSync(workDir, { recursive: true, force: true });
-      cleanup.temp_dir_removed = !existsSync(workDir);
-    } catch {
-      cleanup.temp_dir_removed = false;
+      if (child?.pid) {
+        try {
+          const termResult = await killProcessGroup(child.pid, {
+            graceMs: deadlineHit ? shutdownGraceMs : Math.min(shutdownGraceMs, 1_000),
+            killWaitMs: 5_000,
+          });
+          cleanup.child_tree_cleared = termResult.cleared;
+          cleanup.child_terminated = termResult.cleared;
+          if (child.exitCode !== null) childExitCode = child.exitCode;
+        } catch {
+          cleanup.child_tree_cleared = false;
+          cleanup.child_terminated = false;
+        }
+      }
+
+      // Never remove the cluster when startup or shutdown could still be using it.
+      if (startupUnsettled) {
+        cleanup.postgres_stopped = false;
+      } else if (dataDir && existsSync(dataDir)) {
+        try {
+          cleanup.postgres_stopped =
+            (await boundedWait(
+              stopPostgres({
+                dataDir,
+                env: { ...env, TMPDIR: childTmp },
+                timeoutMs: cleanupLimitMs,
+              }),
+              cleanupLimitMs,
+            )) === true;
+        } catch {
+          cleanup.postgres_stopped = false;
+        }
+      }
+      if (!workDir) {
+        cleanup.temp_dir_removed = true;
+      } else if (cleanup.child_tree_cleared && cleanup.postgres_stopped) {
+        try {
+          rmSync(workDir, { recursive: true, force: true });
+          cleanup.temp_dir_removed = !existsSync(workDir);
+        } catch {
+          cleanup.temp_dir_removed = false;
+        }
+      }
+    } finally {
+      signal?.removeEventListener("abort", onExternalAbort);
     }
   }
 
@@ -1054,16 +1171,8 @@ export async function superviseJob({
     if (!cleanupOk) {
       writer.fail("cleanup_failed", { cleanup });
     } else {
-      const accepted = writer.finish(rawReceipt, pipeClosed, { oversized });
-      let passedReceipt = false;
-      if (accepted && pipeClosed && !oversized) {
-        try {
-          passedReceipt = JSON.parse(rawReceipt.trim())?.passed === true;
-        } catch {
-          passedReceipt = false;
-        }
-      }
-      exitCode = accepted && passedReceipt && childExitCode === 0 ? 0 : 1;
+      writer.finish(rawReceipt, pipeClosed, { oversized });
+      exitCode = writer.getState().acceptedPass && childExitCode === 0 ? 0 : 1;
     }
   } else {
     writer.fail("incomplete", { cleanup });

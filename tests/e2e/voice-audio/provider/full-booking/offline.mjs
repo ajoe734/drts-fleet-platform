@@ -71,6 +71,7 @@ import {
   maxCallMs,
   maxTurns,
   maxConnections,
+  maxReadbackCorrections,
   maxRepeatedAnswers,
   stopMicros,
   pardonLimit,
@@ -84,6 +85,8 @@ import {
   checkHistory,
   dev4ArchivedRuns,
   dev5Authorized,
+  dev5PinnedRun36,
+  dev5PinnedTimeoutRun35,
   priorSpend as priceHistory,
 } from "./prior-spend.mjs";
 import { heardText, scriptsFrom } from "./walkthrough/receipt-script.mjs";
@@ -918,9 +921,9 @@ test("measured usage covers every socket and Geo, including calls that fail", ()
   );
   assert.equal(callCost({ ...paid, ...judged(2) }).cost_micros, 1745);
   assert.equal(
-    callCost({ ...paid, connections: maxConnections, ...judged(2, 3, 4) })
+    callCost({ ...paid, connections: maxConnections, ...judged(2, 3, 4, 5) })
       .cost_micros,
-    1745 + 2 * unmeteredJudgmentMicros,
+    1745 + 3 * unmeteredJudgmentMicros,
   );
   // Its audio is never sent, so the consent connection may report nothing.
   const consent = { connections: 1, usage: [] };
@@ -947,7 +950,7 @@ test("measured usage covers every socket and Geo, including calls that fail", ()
     { usage: [], ...judged(1, 2) },
     { usage: [first], ...judged(3) },
     { connections: 3, ...judged(2) },
-    { connections: maxConnections + 1, ...judged(2, 3, 4, 5) },
+    { connections: maxConnections + 1, ...judged(2, 3, 4, 5, 6) },
     { connections: 0 },
     { connections: 3 },
     { usage: [] },
@@ -4185,12 +4188,17 @@ test("a present_confirmation reply without readback timing or an observed send i
             correlation_ref: id,
           }),
   });
-  for (const id of ["rejected", "unanswered"])
-    normal.calls({
-      id,
-      name: "present_confirmation",
-      args: { proposal_ref: "prop_" + id },
-    });
+  normal.calls({
+    id: "rejected",
+    name: "present_confirmation",
+    args: { proposal_ref: "prop_rejected" },
+  });
+  await drain();
+  normal.calls({
+    id: "unanswered",
+    name: "present_confirmation",
+    args: { proposal_ref: "prop_unanswered" },
+  });
   await drain();
   const [rejected, unanswered] = trace.rows();
   assert.equal(rejected.busy, false);
@@ -4898,7 +4906,10 @@ test("a receipt becomes the script of its model, with the recorded order, choice
 });
 
 test("one judgment socket is allowed for each answer and no more", () => {
-  assert.equal(maxConnections, 2 + maxRepeatedAnswers);
+  assert.equal(
+    maxConnections,
+    2 + maxRepeatedAnswers + maxReadbackCorrections,
+  );
   const messages = [];
   class Socket extends EventTarget {}
   const Observed = observeVertex(Socket, {
@@ -5853,12 +5864,14 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     })),
   };
   assert.deepEqual(dev5Authorized, {
-    number: 36,
+    number: 37,
     branch: "gemini/voice-e2e-live-provider-001-dev-5",
-    micros: 2_250_000,
+    micros: 984_427,
   });
+  assert.equal(dev5PinnedTimeoutRun35.micros, 800_000);
   const env36 = { ...env35, GITHUB_RUN_NUMBER: "36" };
   const env37 = { ...env35, GITHUB_RUN_NUMBER: "37" };
+  const env38 = { ...env35, GITHUB_RUN_NUMBER: "38" };
   const pinnedRun35 = {
     number: 35,
     databaseId: 52011724037,
@@ -5869,23 +5882,37 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     status: "completed",
     event: "pull_request",
   };
-  // Authorized Run #36 accepts ONLY the exact pinned timed-out Run #35 with zero
-  // receipt at its conservative worst-case bound (2,250,000 micros = US$2.25).
+  const pinnedRun36 = {
+    number: 36,
+    databaseId: dev5PinnedRun36.id,
+    headSha: dev5PinnedRun36.sha,
+    headBranch: dev5PinnedRun36.branch,
+    conclusion: dev5PinnedRun36.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
+  // Authorized Run #37 accepts ONLY pinned Run #35 (800,000 upper-bound estimate)
+  // and pinned Run #36 (184,427 exact receipt bytes via saved archive).
   assert.equal(
-    priorSpend(
-      env36,
-      [...archiveEntries, pinnedRun35],
+    priceHistory(
+      env37,
+      [...archiveEntries, pinnedRun35, pinnedRun36],
       () => null,
       () => null,
     ),
-    2_250_000,
+    984_427,
   );
   // Tampered Run #35 SHA or databaseId still fails closed.
   assert.throws(
     () =>
-      priorSpend(
-        env36,
-        [...archiveEntries, { ...pinnedRun35, headSha: "a".repeat(40) }],
+      priceHistory(
+        env37,
+        [
+          ...archiveEntries,
+          { ...pinnedRun35, headSha: "a".repeat(40) },
+          pinnedRun36,
+        ],
         () => null,
         () => null,
       ),
@@ -5893,20 +5920,39 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   );
   assert.throws(
     () =>
-      priorSpend(
-        env36,
-        [...archiveEntries, { ...pinnedRun35, databaseId: 52011724038 }],
+      priceHistory(
+        env37,
+        [
+          ...archiveEntries,
+          { ...pinnedRun35, databaseId: 52011724038 },
+          pinnedRun36,
+        ],
         () => null,
         () => null,
       ),
     /budget_receipt_invalid/,
+  );
+  // Tampered Run #36 SHA fails closed.
+  assert.throws(
+    () =>
+      priceHistory(
+        env37,
+        [
+          ...archiveEntries,
+          pinnedRun35,
+          { ...pinnedRun36, headSha: "f".repeat(40) },
+        ],
+        () => null,
+        () => null,
+      ),
+    /budget_history_invalid/,
   );
   // Unexpected receipt on pinned Run #35 still goes through validateDynamicReceipt.
   assert.throws(
     () =>
       priorSpend(
-        env36,
-        [...archiveEntries, pinnedRun35],
+        env37,
+        [...archiveEntries, pinnedRun35, pinnedRun36],
         (r) =>
           r.number === 35
             ? {
@@ -5923,7 +5969,7 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
       ),
     /budget_spend_mismatch/,
   );
-  // Default single-run gate rejects run 35 (old), run 37 (next), wrong owner
+  // Default single-run gate rejects run 35/36 (old), run 38 (next), wrong owner
   // prefix, and spend mismatches BEFORE cloud authentication.
   assert.throws(
     () =>
@@ -5938,8 +5984,18 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   assert.throws(
     () =>
       priorSpend(
-        env37,
+        env36,
         [...archiveEntries, pinnedRun35],
+        () => null,
+        () => null,
+      ),
+    /budget_run_unauthorized/,
+  );
+  assert.throws(
+    () =>
+      priorSpend(
+        env38,
+        [...archiveEntries, pinnedRun35, pinnedRun36],
         () => null,
         () => null,
       ),
@@ -5960,7 +6016,7 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     () =>
       checkHistory(
         {
-          ...env37,
+          ...env38,
           GITHUB_REPOSITORY: "owner/repo",
           RUNNER_TEMP: tmpdir(),
         },
@@ -6315,7 +6371,62 @@ test("DEV-5 answerQuestion and nextTurn enforce B02 scheduled slot, B03 OTP gati
       drained: true,
       expectedPickupAt: b02Slot,
     }),
+    "reject",
+  );
+  assert.equal(
+    nextTurn({
+      scenario: "B02",
+      history: ["b02_request"],
+      session: { ...b02Awaiting, timing: "on_demand", pickup_at: null },
+      ready: true,
+      armed,
+      drained: true,
+      expectedPickupAt: b02Slot,
+    }),
+    "reject",
+  );
+  assert.equal(
+    nextTurn({
+      scenario: "B02",
+      history: ["b02_request"],
+      session: { ...b02Awaiting, timing: "on_demand", pickup_at: null },
+      ready: true,
+      armed,
+      drained: true,
+      expectedPickupAt: b02Slot,
+      corrections: 1,
+    }),
     null,
+  );
+  assert.equal(
+    nextTurn({
+      scenario: "B02",
+      history: ["b02_request"],
+      session: { ...b02Awaiting, effect: "cancel_booking" },
+      ready: true,
+      armed,
+      drained: true,
+      expectedPickupAt: b02Slot,
+    }),
+    null,
+  );
+  assert.equal(
+    nextTurn({
+      scenario: "B02",
+      history: ["b02_request"],
+      session: {
+        ...baseSession,
+        confirmation_state: "invalidated",
+        active_confirmation_id: null,
+      },
+      ready: true,
+      drained: true,
+      question: "請問您要預約什麼時間上車？",
+      expectedPickupAt: b02Slot,
+      corrections: 1,
+      pendingTimingCorrection: true,
+    }),
+    "b02_timing",
   );
   // C01 preview MUST refuse to confirm even if confirmation slot is armed.
   const cancelAwaiting = {
@@ -7908,4 +8019,305 @@ test("DEV-5 taxi_reservation default-off operational precondition and AI rejecti
     "CAPABILITY_UNAVAILABLE",
   );
   assert.equal(appendedEvents[0].publicProjection.receipt_status, "failed");
+});
+
+test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays failed/recovered while allowing strict B02 pass", async () => {
+  const b02Slot = "2026-12-27T06:30:00+08:00";
+  const silence = Buffer.alloc(160, 0xff);
+  const tone = Buffer.alloc(160, 0x10);
+  const runConverseScenario = async ({ firstSlot, secondSlot, secondDecisionRole = "confirmation" }) => {
+    let marker = 1;
+    let callPhase = "await_first_readback";
+    const queue = [];
+    const report = {
+      scenario: "B02",
+      stage: "init",
+      api: [],
+      turns: [],
+      diagnostics: {},
+    };
+    const live = {
+      ready: true,
+      busy: false,
+      completed: 0,
+      mediaSession: "s1",
+      channel: "ch1",
+      connection: "conn1",
+      prompts: [],
+      readback: Buffer.from([0x10]),
+      armed: { session: "s1", confirmation: "cf1", sequence: 1, generation: 1 },
+    };
+    const rx = { count: 10, since: () => Buffer.from([0x10, 0x10]) };
+    const playback = { drained: true };
+    const bridge = {
+      ariServer: {
+        core: { getMediaAudioSummary: () => ({ buffering_markers_count: marker }) },
+      },
+    };
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
+    const listen = () => ({
+      write() {},
+      finish: async () => "請問您要預約什麼時間？",
+      stop() {},
+    });
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+      if (queue.length === 0) {
+        if (callPhase === "await_first_readback" && report.turns.length === 1) {
+          marker = 2;
+          callPhase = "reject_sent";
+        } else if (callPhase === "reject_sent" && report.turns.at(-1)?.branch === "reject") {
+          callPhase = "invalidated";
+          live.completed += 1;
+          rx.count += 5;
+          live.armed = null;
+        } else if (callPhase === "invalidated" && report.turns.at(-1)?.branch === "b02_timing") {
+          callPhase = "await_second_readback";
+          marker = 3;
+          live.armed = { session: "s1", confirmation: "cf2", sequence: 2, generation: 1 };
+        } else if (callPhase === "await_second_readback" && report.turns.at(-1)?.branch === "confirm") {
+          callPhase = "consumed";
+          live.decision = {
+            role: secondDecisionRole,
+            callHash: "dec2",
+            sourceUtteranceRefs: ["utt_2"],
+          };
+          report.api.push({
+            tool_name: "respond_to_confirmation",
+            session_sha256: "sess",
+            call_id_sha256: "dec2",
+            outcome: "ok",
+          });
+        }
+      }
+    }, 5);
+    const phaseVersions = {
+      await_first_readback: 1,
+      reject_sent: 2,
+      invalidated: 3,
+      await_second_readback: 4,
+      consumed: 5,
+    };
+    const store = {
+      readSlot: async () => {
+        const base = {
+          voice_session_id: "s1",
+          control_owner: "ai",
+          dialog_state: "active",
+          handoff_queued: false,
+          session_version: phaseVersions[callPhase],
+          route_matches: true,
+          effect: "create_booking",
+          receipt_status: null,
+          call_has_commit_receipt: false,
+          order_id: null,
+        };
+        if (callPhase === "await_first_readback" && report.turns.length === 0) {
+          return { ...base, confirmation_state: "absent", active_confirmation_id: null, state: null };
+        }
+        if (callPhase === "await_first_readback" || callPhase === "reject_sent") {
+          return {
+            ...base,
+            confirmation_state: "awaiting_answer",
+            active_confirmation_id: "cf1",
+            confirmation_id: "cf1",
+            state: "awaiting_answer",
+            armed_after_playback_seq: 1,
+            playback_generation: 1,
+            timing: firstSlot.timing,
+            pickup_at: firstSlot.pickup_at,
+          };
+        }
+        if (callPhase === "invalidated") {
+          return {
+            ...base,
+            confirmation_state: "invalidated",
+            active_confirmation_id: null,
+            confirmation_id: "cf1",
+            state: "invalidated",
+          };
+        }
+        if (callPhase === "await_second_readback") {
+          return {
+            ...base,
+            confirmation_state: "awaiting_answer",
+            active_confirmation_id: "cf2",
+            confirmation_id: "cf2",
+            state: "awaiting_answer",
+            armed_after_playback_seq: 2,
+            playback_generation: 1,
+            proposal_ref: "prop2",
+            readback_playback_id: "pb2",
+            timing: secondSlot.timing,
+            pickup_at: secondSlot.pickup_at,
+          };
+        }
+        return {
+          ...base,
+          confirmation_state: "consumed",
+          active_confirmation_id: null,
+          confirmation_id: "cf2",
+          state: "consumed",
+          armed_after_playback_seq: 2,
+          playback_generation: 1,
+          proposal_ref: "prop2",
+          readback_playback_id: "pb2",
+          receipt_status: "succeeded",
+          order_id: "ord_2",
+          timing: secondSlot.timing,
+          pickup_at: secondSlot.pickup_at,
+        };
+      },
+      capturePresentation: async () => ({
+        proposal: { proposalRef: "prop2" },
+        playbackId: "pb2",
+        playbackGeneration: 1,
+        playbackSequence: 2,
+        armedAtInputEpoch: 1,
+      }),
+      publicState: (s) => ({ ...s, session_sha256: "sess" }),
+      readCancelPreviewSnapshot: async () => {
+        throw Error("unexpected");
+      },
+    };
+    try {
+      const done = converse({
+        run: {},
+        fixture: {},
+        clips,
+        bridge,
+        live,
+        report,
+        rx,
+        playback,
+        queue,
+        signal: AbortSignal.timeout(2_500),
+        store,
+        listen,
+        lifecycle: { b02PickupAt: b02Slot },
+      });
+      if (!secondSlot || (secondSlot.timing !== "scheduled" || secondSlot.pickup_at !== b02Slot)) {
+        await assert.rejects(
+          done,
+          (err) => err.name === "TimeoutError" || err.cause?.name === "TimeoutError",
+        );
+      } else {
+        await done;
+      }
+      return { report, live };
+    } finally {
+      clearInterval(timer);
+    }
+  };
+
+  // Positive recovery: 1st readback is on_demand -> rejects once -> restates b02_timing -> 2nd scheduled matches -> confirms.
+  const recoveredRun = await runConverseScenario({
+    firstSlot: { timing: "on_demand", pickup_at: null },
+    secondSlot: { timing: "scheduled", pickup_at: b02Slot },
+  });
+  assert.equal(recoveredRun.report.timing_mode, "on_demand");
+  assert.equal(recoveredRun.report.pickup_slot_match, false);
+  assert.equal(recoveredRun.report.first_readback_correct, false);
+  assert.equal(recoveredRun.report.corrections, 1);
+  assert.equal(recoveredRun.report.correction_answers, 1);
+  assert.deepEqual(
+    recoveredRun.report.turns.map((t) => t.branch),
+    ["b02_request", "reject", "b02_timing", "confirm"],
+  );
+
+  // Check strict verdict is false while allowRecovered verdict is true.
+  const baseVerdict = {
+    ...recoveredRun.report,
+    invite: 200,
+    bye: 200,
+    tx: { audible: 10 },
+    rx: { audible: 10, lost: false, packets: 15 },
+    forwarded: 15,
+    playback: { ...recoveredRun.report.playback, received_frames: 15, confirmation_sha256: "cf", proposal_sha256: "pr" },
+    answers: { given: 1, answers: [{ start_ms: 1 }] },
+    turns: [
+      { branch: "b02_request", after_rx_packets: 0 },
+      { branch: "reject", after_rx_packets: 10 },
+      { branch: "b02_timing", after_rx_packets: 15 },
+      { branch: "confirm", after_rx_packets: 15 },
+    ],
+    final_session: { handoff_queued: false },
+    session: { session_sha256: "sess" },
+    decision: { role: "confirmation", source_count: 1 },
+    connections: 3,
+    diagnostics: {
+      connections_by_role: { dialogue: 1, confirmation: 2 },
+      tool_calls: [
+        { tool: "respond_to_confirmation", accepted: true, role: "confirmation", socket: 3, decision: "confirm" },
+      ],
+      location_calls: [
+        { tool: "prepare_booking", succeeded: true, pickup_ref_selected: true, dropoff_ref_selected: true },
+      ],
+    },
+    api: [
+      { kind: "pbx_admission", status_code: 201 },
+      ...["resolve_location", "prepare_booking", "present_confirmation", "respond_to_confirmation"].map((tool_name) => ({
+        tool_name,
+        session_sha256: "sess",
+        outcome: "ok",
+      })),
+    ],
+    tools: ["resolve_location", "prepare_booking", "present_confirmation", "respond_to_confirmation"].map((toolName) => ({
+      kind: "tool_call",
+      toolName,
+    })),
+    recording: { verified: true },
+    settlement: { recording: "completed", dispatch: "completed", order_bound: true },
+    consent: { connections: 0 },
+    protocol_observed: true,
+    usage: [{ socket: 1, input: 1, output: 1, total: 2, micros: 15 }],
+    budget_stop: false,
+    collector_errors: 0,
+    counts: { orders: 1, jobs: 1, assignments: 1, tasks: 1, dispatch: 1, receipts: 1, consumed: 1 },
+    booking: {
+      timing_mode: "scheduled",
+      dispatch_semantics: "reservation",
+      pickup_matches_taipei: true,
+      hold_status: "released",
+      confirmation_sha256: "cf",
+      proposal_sha256: "pr",
+    },
+    driver_acceptance: {
+      accepted: true,
+      order_status: "driver_accepted",
+      order_version: 3,
+      assignment_status: "accepted",
+      task_status: "accepted",
+      hold_status: "released",
+    },
+  };
+  assert.equal(verdict(baseVerdict), false);
+  assert.equal(verdict(baseVerdict, { allowRecovered: true }), true);
+  // Missing b02_timing after reject fails even allowRecovered.
+  assert.equal(
+    verdict(
+      {
+        ...baseVerdict,
+        turns: [
+          { branch: "b02_request", after_rx_packets: 0 },
+          { branch: "reject", after_rx_packets: 10 },
+          { branch: "confirm", after_rx_packets: 15 },
+        ],
+      },
+      { allowRecovered: true },
+    ),
+    false,
+  );
+  // Negative: 2nd readback STILL on_demand -> never rejects a 2nd time, never confirms.
+  const stuckRun = await runConverseScenario({
+    firstSlot: { timing: "on_demand", pickup_at: null },
+    secondSlot: { timing: "on_demand", pickup_at: null },
+  });
+  assert.equal(stuckRun.report.first_readback_correct, false);
+  assert.equal(stuckRun.report.corrections, 1);
+  assert.deepEqual(
+    stuckRun.report.turns.map((t) => t.branch),
+    ["b02_request", "reject", "b02_timing"],
+  );
+  assert.equal(stuckRun.live.decision, undefined);
 });

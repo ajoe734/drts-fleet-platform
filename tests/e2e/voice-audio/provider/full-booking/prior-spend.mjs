@@ -78,23 +78,41 @@ const authorized = Object.freeze({
   micros: 4_493_165,
 });
 // DEV-5 Run #35 (52011724037, 08548de791) timed out at 1800s with 0 receipts.
-// Per explicit user Option B authorization (2026-12-29), pin its conservative
-// worst-case upper bound (3 * callLimitMicros = US$2.25) so Run #36 stays
-// strictly inside the US$5.00 task cap (with US$0.50 reserve).
+// Per Supervisor 2026-12-29 05:4xZ ruling: upper-bound estimate (not a receipt)
+// based on Google Cloud Monitoring 195,773 input + 1,137 output tokens at
+// CONSERVATIVE_PRICING_SCHEDULE max rates ($0.600963) + 1800s compute ($0.104400)
+// + TTS cap ($0.038400) = US$0.743763, rounded up to 800,000 micros.
+// Evidence: .local/voice-e2e-live-provider-001-dev-5/run35-rootcause-20261229/README.md
 export const dev5PinnedTimeoutRun35 = Object.freeze({
   number: 35,
   id: 52011724037,
   sha: "08548de79170a8edf57bc07c0cb5b5e6901b3817",
   branch: "gemini/voice-e2e-live-provider-001-dev-5",
   conclusion: "failure",
-  micros: 2_250_000,
+  micros: 800_000,
+  evidence_readme_sha256:
+    "86a040dd55918b9f8b1e1266dcbcec381c397c810022e210ab8156d6d318c0af",
+});
+// DEV-5 Run #36 (52452113605, bd8b6a7b33) finished after B02 readback failure
+// with calls_complete: false and verified receipt run_micros = 184,427.
+// Pinned individually by run id, SHA, receipt sha256, and recomputed cost;
+// validateDynamicReceipt stays strict (rejects calls_complete: false generally).
+export const dev5PinnedRun36 = Object.freeze({
+  number: 36,
+  id: 52452113605,
+  sha: "bd8b6a7b33c0f83b315232d4472734ba53e43b4f",
+  branch: "gemini/voice-e2e-live-provider-001-dev-5",
+  conclusion: "failure",
+  micros: 184_427,
+  receipt:
+    "754ee86c2bd4e3813123d28dbc473f290cd0c76dbe363896044007d5f2f32f01",
 });
 // DEV-5 authorizes exactly one run number, full branch name and prior spend
 // before cloud authentication. Any merge push or subsequent run stops here.
 export const dev5Authorized = Object.freeze({
-  number: 36,
+  number: 37,
   branch: "gemini/voice-e2e-live-provider-001-dev-5",
-  micros: 2_250_000,
+  micros: 984_427,
 });
 const pinnedRuns = Object.freeze([
   {
@@ -547,6 +565,48 @@ function validateDynamicReceipt(
   return receiptCost(receipt, run, expectedCases);
 }
 
+function verifyPinnedDev5Receipt(run, pin, { receiptFor, savedFor }) {
+  if (
+    run.number !== pin.number ||
+    run.databaseId !== pin.id ||
+    run.headSha !== pin.sha ||
+    run.headBranch !== pin.branch ||
+    run.conclusion !== pin.conclusion
+  )
+    throw Error("budget_history_invalid");
+  const live = receiptFor(run);
+  const bytes = live ?? savedFor(run);
+  if (bytes == null || (typeof bytes !== "string" && !Buffer.isBuffer(bytes)))
+    throw Error("budget_receipt_invalid");
+  if (createHash("sha256").update(bytes).digest("hex") !== pin.receipt)
+    throw Error("budget_receipt_invalid");
+  let receipt;
+  try {
+    receipt = JSON.parse(bytes);
+  } catch {
+    throw Error("budget_receipt_invalid");
+  }
+  if (
+    !receipt ||
+    receipt.sim_channel !== "full_booking" ||
+    receipt.mode !== "full_booking" ||
+    receipt.run_id !== String(pin.id) ||
+    receipt.candidate_sha !== pin.sha ||
+    receipt.stage !== "finished" ||
+    receipt.passed !== false ||
+    receipt.calls_complete !== false ||
+    receipt.unauthorized_mutation_observed !== false ||
+    !Array.isArray(receipt.calls) ||
+    receipt.calls.length !== 1 ||
+    receipt.calls.some((call) => call?.budget_stop)
+  )
+    throw Error("budget_receipt_invalid");
+  const cost = receiptCost(receipt, run, cases);
+  if (cost !== pin.micros || receipt.run_micros !== pin.micros)
+    throw Error("budget_receipt_invalid");
+  return pin.micros;
+}
+
 // receiptFor returns the exact bytes of a live receipt, or null when GitHub
 // no longer has one. It throws when it cannot tell.
 export function priorSpend(
@@ -560,6 +620,9 @@ export function priorSpend(
     dev5PinnedTimeoutRun = dev5Auth === dev5Authorized
       ? dev5PinnedTimeoutRun35
       : null,
+    dev5PinnedReceiptRuns = dev5Auth === dev5Authorized
+      ? [dev5PinnedRun36]
+      : [],
   } = {},
 ) {
   const number = Number(env.GITHUB_RUN_NUMBER);
@@ -624,6 +687,16 @@ export function priorSpend(
         receiptFor(run) == null
       ) {
         spent += dev5PinnedTimeoutRun.micros;
+        continue;
+      }
+      const pinnedReceipt = Array.isArray(dev5PinnedReceiptRuns)
+        ? dev5PinnedReceiptRuns.find((pin) => pin?.number === run.number)
+        : undefined;
+      if (pinnedReceipt) {
+        spent += verifyPinnedDev5Receipt(run, pinnedReceipt, {
+          receiptFor,
+          savedFor,
+        });
         continue;
       }
       spent += validateDynamicReceipt(run, spent, receiptFor, jobsFor, cases, {

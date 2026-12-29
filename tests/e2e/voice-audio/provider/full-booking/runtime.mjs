@@ -31,6 +31,7 @@ import {
 } from "./provider-trace.mjs";
 import db from "./database.ts";
 import { answerFor, converse, until, verdict } from "./conversation.mjs";
+import { closeAll } from "./cleanup.mjs";
 import { startDriverApp } from "./driver-app.mjs";
 import {
   dial,
@@ -277,10 +278,13 @@ export function expireCall(abort, media) {
   media.kill("SIGKILL");
 }
 
+export const CHILD_KILL_TIMEOUT_MS = 20_000;
+
 async function closeChild(proc) {
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
   const exited = once(proc, "exit");
-  const kill = setTimeout(() => proc.kill("SIGKILL"), 11000);
+  // Longer than the worker's own 15 s drain limit, so it can end by itself.
+  const kill = setTimeout(() => proc.kill("SIGKILL"), CHILD_KILL_TIMEOUT_MS);
   proc.kill("SIGTERM");
   try {
     await exited;
@@ -989,17 +993,18 @@ export async function exercise({
       await collectReadback(media, report.diagnostics);
       await closeChild(media);
       if (media?.exitCode === 78) report.budget_stop = true;
+      report.diagnostics.media_killed = Number(media?.signalCode === "SIGKILL");
     } finally {
       clearTimeout(clock);
       try {
-        await Promise.all([
-          bridge?.close(),
-          recorder?.close(),
-          objectStore?.close(),
-          tts?.close(),
-          proxy?.close(),
-          phone?.stop(),
-        ]);
+        report.diagnostics.unclosed = await closeAll({
+          bridge: () => bridge?.close(),
+          recorder: () => recorder?.close(),
+          object_store: () => objectStore?.close(),
+          tts: () => tts?.close(),
+          proxy: () => proxy?.close(),
+          phone: () => phone?.stop(),
+        });
       } finally {
         await closeChild(apiChild);
       }
@@ -1019,8 +1024,19 @@ export async function exercise({
       );
   }
   report.stage = "verdict";
-  if (!completed || !report.api_sha_match || !verdict(report))
-    throw Error("verdict");
+  const passed = completed && report.api_sha_match && verdict(report);
+  const recovered =
+    !passed &&
+    report.scenario === "B02" &&
+    report.first_readback_correct === false &&
+    completed &&
+    report.api_sha_match &&
+    verdict(report, { allowRecovered: true });
+  if (!passed && !recovered) throw Error("verdict");
+  if (recovered) {
+    report.recovered = true;
+    report.passed = false;
+  }
   report.stage = "cleanup";
   return lifecycleDelta
     ? { ...(activeLifecycle ?? {}), ...lifecycleDelta }

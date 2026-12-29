@@ -4,6 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -15,6 +16,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
+import { closeAll } from "./cleanup.mjs";
+import { verdict } from "./conversation.mjs";
+import { CHILD_KILL_TIMEOUT_MS } from "./runtime.mjs";
 import {
   OBSERVED_STAGES,
   overallJobLimitMs,
@@ -32,6 +37,8 @@ import {
 import {
   dev4ArchivedRuns,
   dev5Authorized,
+  dev5PinnedRun36,
+  dev5PinnedTimeoutRun35,
   priorSpend as rawPriorSpend,
 } from "./prior-spend.mjs";
 
@@ -816,11 +823,45 @@ test("process-tree, postmaster, and temp-dir cleanup succeed on both deadline ab
 
 test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collect.py bad sources", async () => {
   assert.deepEqual(dev5Authorized, {
-    number: 36,
+    number: 37,
     branch: "gemini/voice-e2e-live-provider-001-dev-5",
-    micros: 2_250_000,
+    micros: 984_427,
   });
+  assert.equal(dev5PinnedTimeoutRun35.micros, 800_000);
+  assert.equal(
+    dev5PinnedTimeoutRun35.evidence_readme_sha256,
+    "86a040dd55918b9f8b1e1266dcbcec381c397c810022e210ab8156d6d318c0af",
+  );
+  assert.equal(dev5PinnedRun36.id, 52452113605);
+  assert.equal(
+    dev5PinnedRun36.sha,
+    "bd8b6a7b33c0f83b315232d4472734ba53e43b4f",
+  );
+  assert.equal(dev5PinnedRun36.micros, 184_427);
+  assert.equal(
+    dev5PinnedRun36.receipt,
+    "754ee86c2bd4e3813123d28dbc473f290cd0c76dbe363896044007d5f2f32f01",
+  );
   const ctx = buildRun35Context();
+  const run36 = {
+    number: 36,
+    databaseId: dev5PinnedRun36.id,
+    headSha: dev5PinnedRun36.sha,
+    headBranch: dev5PinnedRun36.branch,
+    conclusion: dev5PinnedRun36.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
+  const run36Bytes = gunzipSync(
+    readFileSync(join(HERE, "receipts", `${dev5PinnedRun36.id}.json.gz`)),
+  );
+  assert.equal(
+    createHash("sha256").update(run36Bytes).digest("hex"),
+    dev5PinnedRun36.receipt,
+  );
+  const env37 = { ...ctx.env36, GITHUB_RUN_NUMBER: "37" };
+  const prior36 = [...ctx.prior35, run36];
   const reject = (label, fn, expected) => {
     assert.throws(fn, (err) => err.message === expected, label);
   };
@@ -844,31 +885,105 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     ...fields,
   });
 
-  // Exact pinned timed-out Run #35 charges conservative upper bound (US$2.25) for Run #36.
+  // Authorized Run #37 accepts pinned Run #35 (800,000 estimate) + pinned Run #36
+  // (184,427 exact receipt bytes, both via live artifact and saved fallback).
   assert.equal(
-    priorSpend(ctx.env36, ctx.prior35, missing, () => ctx.job35),
-    2_250_000,
+    rawPriorSpend(
+      env37,
+      prior36,
+      (r) => (r.number === 36 ? run36Bytes : null),
+      () => ctx.job35,
+    ),
+    984_427,
   );
-  // Tampered Run #35 SHA fails closed even with default dev5Authorized.
+  assert.equal(
+    rawPriorSpend(env37, prior36, missing, () => ctx.job35),
+    984_427,
+  );
+  // Tampered Run #35 or #36 metadata/bytes fail closed even with default dev5Authorized.
   reject(
     "tampered_pinned_run35",
     () =>
-      priorSpend(
-        ctx.env36,
-        [...ctx.archive, { ...ctx.run35, headSha: "d".repeat(40) }],
+      rawPriorSpend(
+        env37,
+        [...ctx.archive, { ...ctx.run35, headSha: "d".repeat(40) }, run36],
         missing,
         () => ctx.job35,
       ),
     "budget_receipt_invalid",
   );
-
-  // 8 gate35 cases (unpinned dynamic check + Run #37 unapproved_next)
+  reject(
+    "tampered_pinned_run36_sha",
+    () =>
+      rawPriorSpend(
+        env37,
+        [...ctx.prior35, { ...run36, headSha: "e".repeat(40) }],
+        missing,
+        () => ctx.job35,
+      ),
+    "budget_history_invalid",
+  );
+  reject(
+    "tampered_pinned_run36_id",
+    () =>
+      rawPriorSpend(
+        env37,
+        [...ctx.prior35, { ...run36, databaseId: run36.databaseId + 1 }],
+        missing,
+        () => ctx.job35,
+      ),
+    "budget_history_invalid",
+  );
+  reject(
+    "tampered_pinned_run36_conclusion",
+    () =>
+      rawPriorSpend(
+        env37,
+        [...ctx.prior35, { ...run36, conclusion: "success" }],
+        missing,
+        () => ctx.job35,
+      ),
+    "budget_history_invalid",
+  );
+  reject(
+    "tampered_pinned_run36_bytes",
+    () =>
+      rawPriorSpend(
+        env37,
+        prior36,
+        (r) =>
+          r.number === 36
+            ? Buffer.concat([run36Bytes, Buffer.from(" ")])
+            : null,
+        () => ctx.job35,
+      ),
+    "budget_receipt_invalid",
+  );
+  reject(
+    "missing_pinned_run36_live_and_saved",
+    () =>
+      rawPriorSpend(
+        env37,
+        prior36,
+        missing,
+        () => ctx.job35,
+        () => null,
+      ),
+    "budget_receipt_invalid",
+  );
+  // Old Run #36 and next Run #38 are both unauthorized.
+  reject(
+    "old_run_36",
+    () =>
+      rawPriorSpend(ctx.env36, ctx.prior35, missing, () => ctx.job35),
+    "budget_run_unauthorized",
+  );
   reject(
     "unapproved_next",
     () =>
       priorSpend(
-        { ...ctx.env36, GITHUB_RUN_NUMBER: "37" },
-        ctx.prior35,
+        { ...ctx.env36, GITHUB_RUN_NUMBER: "38" },
+        prior36,
         () => assert.fail(),
         () => assert.fail(),
       ),
@@ -878,12 +993,46 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "second_attempt",
     () =>
       priorSpend(
-        { ...ctx.env36, GITHUB_RUN_NUMBER: "36", GITHUB_RUN_ATTEMPT: "2" },
-        ctx.prior35,
+        { ...env37, GITHUB_RUN_ATTEMPT: "2" },
+        prior36,
         missing,
         () => ctx.job35,
       ),
     "budget_exhausted",
+  );
+  // Unpinned run with Run #36's exact calls_complete:false receipt MUST still fail closed!
+  reject(
+    "unpinned_run36_calls_incomplete",
+    () =>
+      rawPriorSpend(
+        { ...env37, GITHUB_RUN_NUMBER: "38" },
+        [
+          ...ctx.prior35,
+          run36,
+          {
+            ...run36,
+            number: 37,
+            databaseId: 52999999999,
+          },
+        ],
+        (r) =>
+          r.number === 37
+            ? JSON.stringify({
+                ...JSON.parse(run36Bytes.toString("utf8")),
+                run_id: "52999999999",
+              })
+            : r.number === 36
+              ? run36Bytes
+              : null,
+        () => ctx.job35,
+        undefined,
+        {
+          dev5Auth: { branch: dev5Authorized.branch, number: 38, micros: 0 },
+          dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
+          dev5PinnedReceiptRuns: [dev5PinnedRun36],
+        },
+      ),
+    "budget_receipt_invalid",
   );
   reject(
     "actual_job_without_receipt",
@@ -1104,4 +1253,508 @@ test("walkthrough/api-preload.mjs preserves stderr writes, redacts phone/bearer,
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function syntheticHarness(patch = {}, status = 0) {
+  const receipt = JSON.stringify({
+    ...IDENTITY,
+    stage: "finished",
+    passed: true,
+    calls_complete: true,
+    prior_micros: 1,
+    run_micros: 2,
+    cumulative_micros: 3,
+    calls: ["B02", "B03", "C01-B04"].map((scenario) => ({
+      scenario,
+      candidate_sha: SYNTHETIC_SHA,
+      media_path: "ari_loopback",
+      passed: true,
+    })),
+    ...patch,
+  });
+  return ({ env }) =>
+    spawn(
+      process.execPath,
+      [
+        "-e",
+        "require('node:fs').writeFileSync(3, process.argv[1]); process.exit(Number(process.argv[2]));",
+        receipt,
+        String(status),
+      ],
+      { env, detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
+    );
+}
+
+async function entryFailure(options, expected) {
+  const lines = [];
+  const result = await superviseJob({
+    env: baseEnv(),
+    limitMs: 5000,
+    ...fakePg(),
+    spawnHarness: syntheticHarness(),
+    ...options,
+    writeLine: (line) => lines.push(line),
+  });
+  assert.equal(result.exitCode, 1);
+  assert.equal(lines.length, 1);
+  assert.ok(!lines[0].includes("fixture_detail"));
+  const record = JSON.parse(lines[0]);
+  assert.equal(record.reason, expected);
+  assert.equal(record.stage, "deadline");
+  assert.equal(record.passed, false);
+  assert.equal(record.calls_complete, false);
+  assert.equal(record.run_micros, null);
+  assert.equal(record.cumulative_micros, null);
+  const saved = await runCollect([record]);
+  assert.notEqual(saved.code, 0);
+  assert.deepEqual(saved.savedJson, record);
+  const ctx = buildRun35Context();
+  assert.throws(
+    () =>
+      priorSpend(
+        ctx.env36,
+        ctx.prior35,
+        () => ({
+          ...record,
+          run_id: String(ctx.run35.databaseId),
+          candidate_sha: ctx.run35.headSha,
+        }),
+        () => ctx.job35,
+        { dev5Auth: { ...dev5Authorized, number: 36, micros: 0 } },
+      ),
+    /^Error: budget_receipt_invalid$/,
+  );
+  return { result, record, lines };
+}
+
+test("outer supervisor preserves a receipt when scratch creation fails", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dev5-scratch-"));
+  try {
+    const file = join(dir, "fixture_detail");
+    writeFileSync(file, "");
+    await entryFailure({ env: baseEnv({ TMPDIR: file }) }, "workspace_failed");
+    assert.ok(existsSync(file));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("outer supervisor handles rejected PostgreSQL startup after creating data", async () => {
+  let stopped = 0;
+  let scratch;
+  const { record } = await entryFailure(
+    {
+      startPostgres: async ({ workDir }) => {
+        scratch = workDir;
+        mkdirSync(join(workDir, "data"));
+        throw Error("fixture_detail");
+      },
+      stopPostgres: async ({ dataDir }) => {
+        assert.equal(dataDir, join(scratch, "data"));
+        stopped += 1;
+        return true;
+      },
+    },
+    "postgres_start_failed",
+  );
+  assert.equal(stopped, 1);
+  assert.equal(record.observed_detail_stage, "postgres");
+  assert.equal(existsSync(scratch), false);
+});
+
+test("outer supervisor reports synchronous harness startup errors", async () => {
+  const { record } = await entryFailure(
+    {
+      spawnHarness() {
+        throw Error("fixture_detail");
+      },
+    },
+    "harness_start_failed",
+  );
+  assert.equal(record.observed_detail_stage, "authorization");
+  assert.ok(record.cleanup.temp_dir_removed);
+});
+
+test("outer supervisor handles a late PostgreSQL stop without deleting active data", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dev5-late-"));
+  let release;
+  let fallback;
+  let late = false;
+  let path;
+  try {
+    const { lines, record } = await entryFailure(
+      {
+        env: baseEnv({ TMPDIR: dir }),
+        cleanupLimitMs: 60,
+        startPostgres: async (opts) => {
+          const pg = await fakePg().startPostgres(opts);
+          path = pg.dataDir;
+          mkdirSync(path);
+          return pg;
+        },
+        stopPostgres: () =>
+          new Promise((resolve) => {
+            release = () => resolve(true);
+            fallback = setTimeout(() => {
+              late = true;
+              release();
+            }, 1800);
+          }),
+      },
+      "cleanup_failed",
+    );
+    assert.equal(late, false);
+    assert.equal(record.observed_stage, "cleanup");
+    assert.equal(record.cleanup.postgres_stopped, false);
+    assert.equal(record.cleanup.temp_dir_removed, false);
+    assert.ok(existsSync(path));
+    release();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(lines.length, 1);
+    assert.ok(existsSync(path));
+  } finally {
+    clearTimeout(fallback);
+    release?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("outer supervisor refuses a successful child receipt from a different run", async () => {
+  await entryFailure(
+    { spawnHarness: syntheticHarness({ run_id: "90002" }) },
+    "identity_mismatch",
+  );
+});
+
+test("outer supervisor rejects a child claiming success with incomplete calls", async () => {
+  await entryFailure(
+    { spawnHarness: syntheticHarness({ calls_complete: false }) },
+    "incomplete",
+  );
+});
+
+test("outer supervisor never returns success when the child reports unauthorized changes", async () => {
+  await entryFailure(
+    { spawnHarness: syntheticHarness({ unauthorized_mutation_observed: true }) },
+    "mutation_mismatch",
+  );
+});
+
+test("outer supervisor retains the child exit status and accepted receipt", async () => {
+  for (const status of [0, 1]) {
+    const lines = [];
+    const result = await superviseJob({
+      env: baseEnv(),
+      limitMs: 5000,
+      ...fakePg(),
+      spawnHarness: syntheticHarness({}, status),
+      writeLine: (line) => lines.push(line),
+    });
+    assert.equal(lines.length, 1);
+    assert.equal(JSON.parse(lines[0]).passed, true);
+    assert.equal(result.exitCode, status);
+  }
+});
+
+test("outer supervisor never starts the harness after cancellation", async () => {
+  let invoked = false;
+  const abort = new AbortController();
+  abort.abort();
+  const { record } = await entryFailure(
+    {
+      signal: abort.signal,
+      startPostgres: async () => {
+        invoked = true;
+        throw Error("fixture_detail");
+      },
+    },
+    "signal",
+  );
+  assert.equal(invoked, false);
+  assert.equal(record.observed_detail_stage, "postgres");
+});
+
+test("outer supervisor cuts off unresponsive startup and preserves its directory", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dev5-stalled-"));
+  let release;
+  let fallback;
+  let stalled = true;
+  try {
+    const { record, lines } = await entryFailure(
+      {
+        env: baseEnv({ TMPDIR: dir }),
+        limitMs: 80,
+        shutdownGraceMs: 60,
+        startPostgres: () =>
+          new Promise((resolve) => {
+            release = () => resolve({ ok: false });
+            fallback = setTimeout(() => {
+              stalled = false;
+              release();
+            }, 1800);
+          }),
+      },
+      "overall_limit",
+    );
+    assert.equal(stalled, true);
+    assert.equal(record.cleanup.postgres_stopped, false);
+    assert.equal(record.cleanup.temp_dir_removed, false);
+    release();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(lines.length, 1);
+  } finally {
+    clearTimeout(fallback);
+    release?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("outer supervisor keeps mutation evidence from the terminal report", async () => {
+  const { record } = await entryFailure(
+    { spawnHarness: syntheticHarness({ calls: [{ unauthorized_mutation: true }] }) },
+    "mutation_mismatch",
+  );
+  assert.equal(record.unauthorized_mutation_observed, true);
+  assert.equal(record.mutation_status, "unauthorized_observed");
+});
+
+test("outer supervisor rejects missing cost, wrong call sets, unclosed helpers, recovered calls, and incomplete stages", async () => {
+  for (const fields of [
+    { run_micros: null },
+    { cumulative_micros: 2 },
+    { stage: "deadline" },
+    { calls: [] },
+    {
+      calls: ["B02", "B03", "C01-B04"].map((scenario, idx) => ({
+        scenario,
+        candidate_sha: SYNTHETIC_SHA,
+        media_path: "ari_loopback",
+        passed: true,
+        ...(idx === 0 ? { diagnostics: { media_killed: 1, unclosed: ["bridge"] } } : {}),
+      })),
+    },
+    {
+      calls: ["B02", "B03", "C01-B04"].map((scenario, idx) => ({
+        scenario,
+        candidate_sha: SYNTHETIC_SHA,
+        media_path: "ari_loopback",
+        passed: true,
+        ...(idx === 0 ? { recovered: true, first_readback_correct: false } : {}),
+      })),
+    },
+  ]) {
+    await entryFailure({ spawnHarness: syntheticHarness(fields) }, "incomplete");
+  }
+});
+
+test("closeAll bounds half-open bridge teardown after SIGKILL while unpatched close hangs", async () => {
+  assert.ok(CHILD_KILL_TIMEOUT_MS > 15_000, "SIGKILL timeout must exceed worker 15s drain limit");
+  // Exercise closeAll directly for sync throws, rejections, never-ending promises, and clean closes.
+  const started = Date.now();
+  const res = await closeAll(
+    {
+      a: () => {
+        throw Error("sync_throw");
+      },
+      b: async () => {
+        throw Error("async_reject");
+      },
+      c: () => new Promise(() => {}),
+      d: async () => 1,
+    },
+    200,
+  );
+  assert.deepEqual(res, ["a", "b", "c"]);
+  assert.ok(Date.now() - started < 1_500);
+
+  // Reproduce real startSipAriBridge hang on SIGKILL vs bounded closeAll vs graceful close.
+  const dir = mkdtempSync(join(tmpdir(), "dev5-probe-bridge-"));
+  const clientFile = join(dir, "client.mjs");
+  const probeFile = join(dir, "probe.mjs");
+  writeFileSync(
+    clientFile,
+    `const ws = new WebSocket(process.argv[2]);
+ws.onopen = () => process.send("open");
+ws.onmessage = () => {};
+ws.onerror = () => process.exit(9);
+process.on("message", (m) => {
+  if (m === "graceful") { ws.onclose = () => process.exit(0); ws.close(); }
+  if (m === "exit") process.exit(0);
+});
+`,
+  );
+  const bridgeUrl = new URL("../../sip-to-llm-sim/pbx-sip-ari-bridge.mjs", import.meta.url).href;
+  const cleanupUrl = new URL("./cleanup.mjs", import.meta.url).href;
+  writeFileSync(
+    probeFile,
+    `import { fork } from "node:child_process";
+import { once } from "node:events";
+import { startSipAriBridge } from ${JSON.stringify(bridgeUrl)};
+import { closeAll } from ${JSON.stringify(cleanupUrl)};
+const cfg = { ariUsername: "booking", ariPassword: "x", stasisAppName: "drts-voice", carrierEndpointName: "e", dnis: "1" };
+const sleep = (ms, v) => new Promise((r) => setTimeout(r, ms, v));
+async function setup(mode) {
+  const b = await startSipAriBridge(cfg);
+  const c = fork(${JSON.stringify(clientFile)}, [b.ariServer.wsBaseUrl + "/ari/events?app=drts-voice&api_key=booking:x"]);
+  await once(c, "message");
+  await sleep(150);
+  const gone = once(c, "exit");
+  if (mode === "graceful") c.send(mode); else c.kill("SIGKILL");
+  await gone;
+  await sleep(250);
+  return b;
+}
+const out = await Promise.all([
+  (async () => {
+    const b = await setup("kill");
+    const r = await Promise.race([Promise.all([b.close()]).then(() => "closed"), sleep(1500, "STILL_HANGING")]);
+    return { case: "original_killed", result: r };
+  })(),
+  (async () => {
+    const b = await setup("kill");
+    const r = await closeAll({ bridge: () => b.close(), proxy: () => undefined }, 400);
+    return { case: "patched_killed", unclosed: r };
+  })(),
+  (async () => {
+    const b = await setup("graceful");
+    const r = await closeAll({ bridge: () => b.close() }, 1000);
+    return { case: "patched_graceful", unclosed: r };
+  })(),
+]);
+console.log(JSON.stringify(out));
+process.exit(0);
+`,
+  );
+  try {
+    const stdout = await new Promise((resolve, reject) => {
+      const proc = spawn(process.execPath, [probeFile], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      proc.stdout.setEncoding("utf8").on("data", (d) => (out += d));
+      proc.stderr.setEncoding("utf8").on("data", (d) => (err += d));
+      const late = setTimeout(() => {
+        proc.kill("SIGKILL");
+        reject(Error("probe_bridge_timeout"));
+      }, 15_000);
+      proc.once("error", (e) => {
+        clearTimeout(late);
+        reject(e);
+      });
+      proc.once("close", (code) => {
+        clearTimeout(late);
+        if (code !== 0) reject(Error(`probe_bridge_failed:${code}:${err}`));
+        else resolve(out.trim());
+      });
+    });
+    const rows = JSON.parse(stdout);
+    const byCase = Object.fromEntries(rows.map((r) => [r.case, r]));
+    assert.equal(byCase.original_killed.result, "STILL_HANGING");
+    assert.deepEqual(byCase.patched_killed.unclosed, ["bridge"]);
+    assert.deepEqual(byCase.patched_graceful.unclosed, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Unclosed helpers must NOT alter an order's verdict, while collect.py still refuses to pass the run.
+  const b02Report = {
+    scenario: "B02",
+    invite: 200,
+    bye: 200,
+    tx: { audible: 10 },
+    rx: { audible: 10, lost: false, packets: 5 },
+    forwarded: 5,
+    playback: { received_frames: 5, confirmation_sha256: "cf", proposal_sha256: "pr" },
+    answers: { given: 1, answers: [{ start_ms: 1 }] },
+    turns: [{ branch: "b02_request", after_rx_packets: 0 }, { branch: "confirm", after_rx_packets: 5 }],
+    final_session: { handoff_queued: false },
+    session: { session_sha256: "sess" },
+    decision: { role: "confirmation", source_count: 1 },
+    connections: 2,
+    first_readback_correct: true,
+    recovered: false,
+    diagnostics: {
+      media_killed: 1,
+      unclosed: ["bridge"],
+      connections_by_role: { dialogue: 1, confirmation: 1 },
+      tool_calls: [{ tool: "respond_to_confirmation", accepted: true, role: "confirmation", socket: 2, decision: "confirm" }],
+      location_calls: [{ tool: "prepare_booking", succeeded: true, pickup_ref_selected: true, dropoff_ref_selected: true }],
+    },
+    api: [
+      { kind: "pbx_admission", status_code: 201 },
+      ...["resolve_location", "prepare_booking", "present_confirmation", "respond_to_confirmation"].map((tool_name) => ({
+        tool_name,
+        session_sha256: "sess",
+        outcome: "ok",
+      })),
+    ],
+    tools: ["resolve_location", "prepare_booking", "present_confirmation", "respond_to_confirmation"].map((toolName) => ({
+      kind: "tool_call",
+      toolName,
+    })),
+    recording: { verified: true },
+    settlement: { recording: "completed", dispatch: "completed", order_bound: true },
+    consent: { connections: 0 },
+    protocol_observed: true,
+    usage: [{ socket: 1, input: 1, output: 1, total: 2, micros: 15 }],
+    budget_stop: false,
+    collector_errors: 0,
+    counts: { orders: 1, jobs: 1, assignments: 1, tasks: 1, dispatch: 1, receipts: 1, consumed: 1 },
+    booking: {
+      timing_mode: "scheduled",
+      dispatch_semantics: "reservation",
+      pickup_matches_taipei: true,
+      hold_status: "released",
+      confirmation_sha256: "cf",
+      proposal_sha256: "pr",
+    },
+    driver_acceptance: {
+      accepted: true,
+      order_status: "driver_accepted",
+      order_version: 3,
+      assignment_status: "accepted",
+      task_status: "accepted",
+      hold_status: "released",
+    },
+  };
+  assert.equal(verdict(b02Report, { dispatchExpectation: "immediate_offer" }), true);
+  const badCollect = await runCollect([
+    {
+      ...IDENTITY,
+      stage: "finished",
+      passed: true,
+      calls_complete: true,
+      prior_micros: 0,
+      run_micros: 0,
+      cumulative_micros: 0,
+      calls: ["B02", "B03", "C01-B04"].map((scenario, idx) => ({
+        scenario,
+        passed: true,
+        media_path: "ari_loopback",
+        candidate_sha: SYNTHETIC_SHA,
+        ...(idx === 0 ? { diagnostics: { media_killed: 1, unclosed: ["bridge"] } } : {}),
+      })),
+    },
+  ]);
+  assert.notEqual(badCollect.code, 0);
+  const recoveredCollect = await runCollect([
+    {
+      ...IDENTITY,
+      stage: "finished",
+      passed: true,
+      calls_complete: true,
+      prior_micros: 0,
+      run_micros: 0,
+      cumulative_micros: 0,
+      calls: ["B02", "B03", "C01-B04"].map((scenario, idx) => ({
+        scenario,
+        passed: true,
+        media_path: "ari_loopback",
+        candidate_sha: SYNTHETIC_SHA,
+        ...(idx === 0 ? { recovered: true, first_readback_correct: false } : {}),
+      })),
+    },
+  ]);
+  assert.notEqual(recoveredCollect.code, 0);
 });

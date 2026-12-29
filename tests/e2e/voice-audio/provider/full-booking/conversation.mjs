@@ -4,6 +4,7 @@ import { computeUlawRms } from "../../sip-to-llm-sim/audio-synth.mjs";
 import db from "./database.ts";
 import {
   evaluateCancelFeeAnswer,
+  isB02ReadbackMatch,
   matchesTaipeiSlot,
   maxConsentConnections,
   maxRepeatedAnswers,
@@ -177,7 +178,23 @@ export async function converse({
     completed = 0,
     markers = 0,
     presented,
-    presentation;
+    presentation,
+    corrections = 0,
+    pendingTimingCorrection = false,
+    correctingConfirmation = null,
+    correctionAnswers = 0,
+    lastCorrectionPromptId = null;
+  if (report.scenario === "B02") {
+    report.timing_mode = null;
+    report.pickup_slot_match = null;
+    report.first_readback_correct = null;
+    report.recovered = false;
+  }
+  const dialogueOpen = (s) =>
+    s?.confirmation_state === "absent" ||
+    (corrections > 0 &&
+      s?.confirmation_state === "invalidated" &&
+      !s.active_confirmation_id);
   // Dialogue turns only. Answers to a summary are listed in live.answers.
   const history = [];
   const { core } = bridge.ariServer;
@@ -243,6 +260,18 @@ export async function converse({
       confirmation_sha256: hashOpaqueId(live.armed.confirmation),
       received_frames: rx.count,
     };
+    if (report.scenario === "B02" && report.first_readback_correct === null) {
+      report.timing_mode =
+        s.timing === "scheduled" || s.timing === "on_demand"
+          ? s.timing
+          : "unknown";
+      report.pickup_slot_match = expectedPickupAt
+        ? matchesTaipeiSlot(s.pickup_at, expectedPickupAt)
+        : s.timing === "scheduled";
+      report.first_readback_correct = isB02ReadbackMatch(s, expectedPickupAt);
+      report.recovered = false;
+      onProgress?.();
+    }
     const next = nextTurn({
       scenario: report.scenario,
       history,
@@ -253,8 +282,22 @@ export async function converse({
       phase,
       otpAvailable: !!live.otpCode,
       expectedPickupAt,
+      corrections,
+      pendingTimingCorrection,
     });
     if (!next) return;
+    if (report.scenario === "B02" && next === "reject") {
+      markers = marker;
+      corrections += 1;
+      report.corrections = corrections;
+      correctingConfirmation = live.armed.confirmation;
+      correctionAnswers = 1;
+      report.correction_answers = correctionAnswers;
+      lastCorrectionPromptId = live.prompts.at(-1)?.id ?? null;
+      pendingTimingCorrection = true;
+      onProgress?.();
+      return { kind: "correction", branch: "reject" };
+    }
     const armed = live.armed;
     const pinned = await capturePresentation(run, s, armed);
     if (
@@ -312,6 +355,22 @@ export async function converse({
     });
   }
 
+  async function sayCorrection(branch) {
+    const clip = clips.get(branch);
+    if (!clip) throw Error("missing_clip");
+    baseline = rx.count;
+    completed = live.completed;
+    report.stage = "transmit";
+    queue.push(...clip);
+    await until(signal, () => queue.length === 0);
+    report.turns.push({
+      branch,
+      frames: clip.length,
+      after_response: completed,
+      after_rx_packets: baseline,
+    });
+  }
+
   while (!presented) {
     report.stage = history.length ? "model_response" : "admission";
     const turn = AbortSignal.any([
@@ -323,8 +382,7 @@ export async function converse({
       const s = await read();
       stopAtHandoff(s);
       guardUnauthorizedMutation(s);
-      if (s?.confirmation_state === "absent" && history.length)
-        hearing.follow();
+      if (dialogueOpen(s) && history.length) hearing.follow();
       if (s && !live.mediaSession) report.stage = "external_media";
       else if (s && !live.ready) report.stage = "provider_setup";
       else if (s?.confirmation_state === "readback_playing")
@@ -338,9 +396,30 @@ export async function converse({
         !quiet()
       )
         return;
+      if (correctingConfirmation) {
+        if (s.active_confirmation_id === correctingConfirmation) {
+          const prompt = live.prompts.at(-1);
+          if (
+            prompt?.kind === "reask" &&
+            prompt.id !== lastCorrectionPromptId &&
+            prompt.spoken &&
+            prompt.spoken_from !== null &&
+            audible(rx.since(prompt.spoken_from)) &&
+            correctionAnswers <= maxRepeatedAnswers
+          ) {
+            lastCorrectionPromptId = prompt.id;
+            correctionAnswers += 1;
+            report.correction_answers = correctionAnswers;
+            onProgress?.();
+            return { kind: "correction", branch: "reject" };
+          }
+          return;
+        }
+        correctingConfirmation = null;
+      }
       if (s.confirmation_state === "awaiting_answer") return answerToSummary(s);
       let question;
-      if (s.confirmation_state === "absent" && history.length) {
+      if (dialogueOpen(s) && history.length) {
         // Playback can run dry in the middle of a sentence. The caller only
         // takes the floor once the model has finished what it had to say.
         if (live.busy || live.completed <= completed || rx.count <= baseline)
@@ -414,6 +493,8 @@ export async function converse({
         phase,
         otpAvailable: !!live.otpCode,
         expectedPickupAt,
+        corrections,
+        pendingTimingCorrection,
       });
       if (question != null && !next)
         throw Error(question.trim() ? "no_branch" : "asr_empty");
@@ -434,6 +515,12 @@ export async function converse({
         throw error;
       })
       .finally(hearing.stop);
+    if (branch && typeof branch === "object" && branch.kind === "correction") {
+      await sayCorrection(branch.branch);
+      continue;
+    }
+    if (pendingTimingCorrection && branch === "b02_timing")
+      pendingTimingCorrection = false;
     await say(branch, "summary");
   }
 
@@ -647,7 +734,7 @@ function settledByCaller({
 
 export function verdict(
   report,
-  { dispatchExpectation = scheduledDispatchExpectation } = {},
+  { dispatchExpectation = scheduledDispatchExpectation, allowRecovered = false } = {},
 ) {
   const { scenario, turns, tx, rx, api, tools, session, counts, answers } =
     report;
@@ -656,8 +743,36 @@ export function verdict(
     report.dispatch_state_changed === true
   )
     return false;
+  if (allowRecovered && scenario !== "B02") return false;
   const answer = answerFor(scenario);
   const isAnswer = ({ branch }) => branch === "confirm" || branch === "reject";
+  const b02Recovered =
+    allowRecovered &&
+    scenario === "B02" &&
+    report.first_readback_correct === false &&
+    report.corrections === 1 &&
+    Number.isInteger(report.correction_answers) &&
+    report.correction_answers >= 1 &&
+    report.correction_answers <= 1 + maxRepeatedAnswers;
+  if (allowRecovered && !b02Recovered) return false;
+  const priorTurns =
+    answers?.given >= 1 ? turns.slice(0, -answers.given) : [];
+  const lastRejectIdx = priorTurns.reduce(
+    (idx, t, i) => (t.branch === "reject" ? i : idx),
+    -1,
+  );
+  const priorAnswersOk = b02Recovered
+    ? !priorTurns.some(({ branch }) => branch === "confirm") &&
+      priorTurns.filter(({ branch }) => branch === "reject").length ===
+        report.correction_answers &&
+      lastRejectIdx >= 0 &&
+      priorTurns
+        .slice(lastRejectIdx + 1)
+        .some(({ branch }) => branch === "b02_timing")
+    : !priorTurns.some(isAnswer);
+  const maxConfirmationSockets = b02Recovered
+    ? answers.given + report.correction_answers
+    : answers?.given;
   const names =
     scenario === "B03"
       ? [
@@ -693,14 +808,15 @@ export function verdict(
     answers?.given >= 1 &&
     answers.given <= 1 + maxRepeatedAnswers &&
     turns.slice(-answers.given).every(({ branch }) => branch === answer) &&
-    !turns.slice(0, -answers.given).some(isAnswer) &&
+    priorAnswersOk &&
     !handedOver(report) &&
     report.final_session?.handoff_queued === false &&
     report.diagnostics?.connections_by_role?.dialogue === 1 &&
     // The dialogue can take a refusal before any judgment was opened.
     report.diagnostics.connections_by_role.confirmation >=
       (report.decision?.role === "dialogue" ? 0 : 1) &&
-    report.diagnostics.connections_by_role.confirmation <= answers.given &&
+    report.diagnostics.connections_by_role.confirmation <=
+      maxConfirmationSockets &&
     report.connections ===
       1 + report.diagnostics.connections_by_role.confirmation &&
     settledByCaller(report) &&
@@ -767,7 +883,11 @@ export function verdict(
   }
   if (scenario === "B02") {
     const needsOffer = dispatchExpectation === "immediate_offer";
+    const firstReadbackOk = b02Recovered
+      ? report.first_readback_correct === false
+      : report.first_readback_correct !== false && report.recovered !== true;
     return (
+      firstReadbackOk &&
       report.diagnostics.location_calls?.some(
         (call) =>
           call.tool === "prepare_booking" &&

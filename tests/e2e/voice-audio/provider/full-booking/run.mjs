@@ -219,8 +219,13 @@ async function main() {
             externalSignal: runAbort.signal,
             onProgress: pushCallProgress,
           });
-          report.stage = "verified";
-          report.passed = true;
+          if (report.recovered === true) {
+            report.stage = "recovered";
+            report.passed = false;
+          } else {
+            report.stage = "verified";
+            report.passed = true;
+          }
         } catch {
           // Never serialize an exception, child output or request data.
           report.passed = false;
@@ -253,7 +258,7 @@ async function main() {
           setStage("budget_stop");
           return;
         }
-        if (!report.passed) break;
+        if (!report.passed && report.recovered !== true) break;
         if (scenario === "B02" && interCallDelayMs > 0) {
           if (deadlineExceeded() || remainingBudgetMs() <= interCallDelayMs) {
             triggerDeadline();
@@ -281,11 +286,30 @@ async function main() {
   summary.unauthorized_mutation_observed = summary.calls.some(
     (call) => call.unauthorized_mutation === true,
   );
+  const unclosedEntries = summary.calls
+    .filter(
+      (call) =>
+        Array.isArray(call.diagnostics?.unclosed) &&
+        call.diagnostics.unclosed.length > 0,
+    )
+    .map((call) => ({
+      scenario: call.scenario,
+      helpers: call.diagnostics.unclosed,
+    }));
+  if (unclosedEntries.length > 0) summary.unclosed_helpers = unclosedEntries;
+  if (summary.calls.some((call) => call.recovered === true))
+    summary.recovered = true;
   summary.calls_complete = summary.calls.length === cases.length;
   summary.passed =
     summary.calls_complete &&
     !summary.unauthorized_mutation_observed &&
-    summary.calls.every((call) => call.passed && call.unauthorized_mutation !== true);
+    unclosedEntries.length === 0 &&
+    summary.calls.every(
+      (call) =>
+        call.passed &&
+        call.recovered !== true &&
+        call.unauthorized_mutation !== true,
+    );
   setStage("finished");
 }
 // Everything the caller will say, checked as the worker will hear and send it.
