@@ -335,6 +335,14 @@ export class RegulatoryRegistryRepository {
     return this.databaseService?.isEnabled() ?? false;
   }
 
+  getActiveTransactionToken(): object | undefined {
+    return this.databaseService?.getActiveTransactionClient?.();
+  }
+
+  hasActiveTransaction(): boolean {
+    return Boolean(this.getActiveTransactionToken());
+  }
+
   supportsExtendedExpirySql() {
     return this.extendedExpirySqlSupported;
   }
@@ -897,6 +905,41 @@ export class RegulatoryRegistryRepository {
       "reg.phase1_registry_contracts",
     );
     return contract.contractId === contractId ? contract : null;
+  }
+
+  hasCommittedDriverReadSupport(): boolean {
+    return (
+      this.isEnabled() &&
+      typeof this.databaseService?.query === "function"
+    );
+  }
+
+  async listCommittedDrivers(): Promise<DriverRegistryRecord[]> {
+    if (!this.hasCommittedDriverReadSupport()) {
+      return [];
+    }
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      `
+        SELECT record
+        FROM reg.phase1_registry_drivers
+        ORDER BY updated_at DESC, full_name ASC
+      `,
+    );
+    return result.rows.map((row) =>
+      this.parseRecord<DriverRegistryRecord>(
+        row.record,
+        "reg.phase1_registry_drivers",
+      ),
+    );
+  }
+
+  async findCommittedDriver(
+    driverId: string,
+  ): Promise<DriverRegistryRecord | null> {
+    if (!this.hasCommittedDriverReadSupport()) {
+      return null;
+    }
+    return this.readDriverWithExecutor(driverId, this.databaseService!, false);
   }
 
   async loadState(): Promise<RegulatoryRegistryState> {
@@ -2182,6 +2225,124 @@ export class RegulatoryRegistryRepository {
     return this.databaseService!;
   }
 
+  hasDriverCreateTransactionSupport(): boolean {
+    return (
+      this.isEnabled() &&
+      typeof this.databaseService?.withTransaction === "function"
+    );
+  }
+
+  hasDriverMasterWriteTransactionSupport(): boolean {
+    return (
+      this.isEnabled() &&
+      typeof this.databaseService?.withTransaction === "function"
+    );
+  }
+
+  /**
+   * Dedicated ambient transaction boundary for atomic driver master updates.
+   * Delegates to DatabaseService.withTransaction so nested repository calls
+   * reuse the same connection via SAVEPOINT without checking out a second
+   * pool client (safe on max=1 pools).
+   */
+  async withDriverMasterWriteTransaction<T>(
+    work: (client: PoolClient) => Promise<T>,
+  ): Promise<T> {
+    if (!this.isEnabled()) {
+      throw new Error("DATABASE_URL is not configured");
+    }
+    return this.databaseService!.withTransaction((client) => work(client));
+  }
+
+  async saveDriverMasterWithExecutor(
+    driver: DriverRegistryRecord,
+    client: PoolClient,
+  ): Promise<void> {
+    await this.persistChangesInternal(this.getExpiryExecutor(client), {
+      drivers: [driver],
+    });
+  }
+
+  /**
+   * Dedicated ambient transaction boundary for driver master creation.
+   * Delegates to DatabaseService.withTransaction so nested repository writes
+   * (such as DriverProfileRepository.upsertWithPrevious) reuse the same
+   * connection via SAVEPOINT without checking out a second pool client.
+   */
+  async withDriverCreateTransaction<T>(
+    driverId: string,
+    work: (client: PoolClient) => Promise<T>,
+  ): Promise<T> {
+    if (!this.isEnabled()) {
+      throw new Error("DATABASE_URL is not configured");
+    }
+    return this.databaseService!.withTransaction(async (client) => {
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [`reg.phase1_registry_drivers:${driverId}`],
+      );
+      return work(client);
+    });
+  }
+
+  async findDriverMasterWithExecutor(
+    driverId: string,
+    executor: RegulatoryRegistryQueryExecutor,
+  ): Promise<DriverRegistryRecord | null> {
+    if (!this.isEnabled()) {
+      return null;
+    }
+    const result = await executor.query<JsonRecordRow>(
+      "SELECT record FROM reg.phase1_registry_drivers WHERE driver_id = $1",
+      [driverId],
+    );
+    return result.rows[0]
+      ? this.parseRecord<DriverRegistryRecord>(
+          result.rows[0].record,
+          "reg.phase1_registry_drivers",
+        )
+      : null;
+  }
+
+  async insertDriverMasterWithExecutor(
+    driver: DriverRegistryRecord,
+    client: PoolClient,
+  ): Promise<DriverRegistryRecord | null> {
+    const result = await client.query<JsonRecordRow>(
+      `
+        INSERT INTO reg.phase1_registry_drivers (
+          driver_id,
+          full_name,
+          work_state,
+          licenses_valid,
+          updated_at,
+          record
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6::jsonb
+        )
+        ON CONFLICT (driver_id) DO NOTHING
+        RETURNING record
+      `,
+      [
+        driver.driverId,
+        driver.name,
+        driver.workState,
+        driver.licensesValid,
+        new Date().toISOString(),
+        JSON.stringify(driver),
+      ],
+    );
+    if (result?.rowCount === 0) {
+      return null;
+    }
+    return result?.rows[0]
+      ? this.parseRecord<DriverRegistryRecord>(
+          result.rows[0].record,
+          "reg.phase1_registry_drivers",
+        )
+      : driver;
+  }
+
   async withTransaction<T>(
     work: (client: PoolClient) => Promise<T>,
   ): Promise<T> {
@@ -2341,11 +2502,20 @@ export class RegulatoryRegistryRepository {
     lock: boolean,
   ): Promise<DriverRegistryRecord | null> {
     if (!this.isEnabled()) return null;
-    const result = await executor.query<{ record: DriverRegistryRecord }>(
+    const result = await executor.query<JsonRecordRow>(
       `SELECT record FROM reg.phase1_registry_drivers WHERE driver_id = $1 ${lock ? "FOR UPDATE" : ""}`,
       [driverId],
     );
-    return result.rows[0]?.record ?? null;
+    for (const row of result.rows) {
+      const record = this.parseRecord<DriverRegistryRecord>(
+        row.record,
+        "reg.phase1_registry_drivers",
+      );
+      if (record.driverId === driverId) {
+        return record;
+      }
+    }
+    return null;
   }
 
   async lockPolicy(
