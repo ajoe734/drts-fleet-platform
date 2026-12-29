@@ -3932,7 +3932,7 @@ function checkCleanTeardown(state, callIdHash) {
 }
 
 /** Null for a case that is one call. Otherwise the run has to name its call. */
-function checkScenario({ row, run, events }) {
+function checkScenario({ row, run, callIdHash, events }) {
   if (!row || !scenariosOf(row)) return null;
   const { scenario = null, commands = [], state } = run ?? {};
   return {
@@ -3943,9 +3943,10 @@ function checkScenario({ row, run, events }) {
         : scenarioReasons({
             row,
             scenario,
+            callIdHash,
             commands,
             waits: state?.waits ?? [],
-            events,
+            events: events ?? [],
           }),
   };
 }
@@ -4021,7 +4022,8 @@ export function verifyScenarioRun({
   const scenarioResult = checkScenario({
     row: fixtureRow ?? fixtureFor(caseId),
     run: scenarioRun ?? executionResult,
-    events: (events ?? []).filter((event) => event?.callIdHash === callIdHash),
+    callIdHash,
+    events,
   });
 
   const timeline = resolveTimeline({ events, executionResult, callIdHash });

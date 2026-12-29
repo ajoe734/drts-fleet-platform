@@ -1,7 +1,9 @@
 import { fixtureFor, fixtureSha256 } from "../evidence/format.mjs";
 import { loadCaseMap } from "../case-map/case-map.mjs";
 import {
+  CLIP_PLAYED,
   SCENARIO_REASONS,
+  isRegisteredMedia,
   matchesPart,
   scenariosOf,
 } from "./scenario-segments.mjs";
@@ -203,6 +205,16 @@ export function compileCasePlan(
         transcoded_sha256: overlay.transcoded.sha256,
       })),
     };
+    if (part && !isRegisteredMedia(caseId, part, media)) {
+      compiled.missing_material = "unregistered_segment_material";
+      gaps.push({
+        step: step.step,
+        turn_id: turnId,
+        role: part.role,
+        reason: compiled.missing_material,
+      });
+      continue;
+    }
     mediaPlan.push(media);
     compiled.media = media;
   }
@@ -689,6 +701,15 @@ function applySipBye(state, event) {
   return accept(next, event);
 }
 
+/** The caller's UA sent the last frame of a clip. It changes no call state. */
+function applyClipPlayed(state, event) {
+  const call = getCall(state, event.callIdHash);
+  if (!call) return reject(state, REJECTIONS.UNKNOWN_CALL, event);
+  if (!callActive(call))
+    return reject(state, REJECTIONS.OUT_OF_ORDER_STAGE, event);
+  return accept(structuredClone(state), event);
+}
+
 function applyTeardownComplete(state, event) {
   const call = getCall(state, event.callIdHash);
   if (!call) return reject(state, REJECTIONS.UNKNOWN_CALL, event);
@@ -723,6 +744,7 @@ const correlationFields = {
   proposal_presented: ["proposalIdHash", "playbackIdHash"],
   confirmation_decided: ["proposalIdHash"],
   receipt_committed: ["operationIdHash", "receiptIdHash"],
+  [CLIP_PLAYED]: ["clipSha256"],
   handoff_requested: ["attemptIdHash", "queueIdHash"],
   handoff_connected: ["attemptIdHash"],
   handoff_media_ack: ["attemptIdHash"],
@@ -775,6 +797,8 @@ export function applyEvent(state, event) {
       return applyConfirmationDecided(state, event);
     case "receipt_committed":
       return applyReceiptCommitted(state, event);
+    case CLIP_PLAYED:
+      return applyClipPlayed(state, event);
     case "handoff_requested":
       return applyHandoffRequested(state, event);
     case "handoff_connected":

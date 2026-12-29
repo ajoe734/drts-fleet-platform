@@ -454,6 +454,9 @@ export async function executeCase({
         playback: onClock(playback),
         end: onClock(() => stopWaiting("missing_event")),
         error: onClock(() => finish("source_error")),
+        // Lets the source refuse a clip once this run has stopped, even
+        // before the subscription ends.
+        running: () => !stopped,
       });
     }
     if (settled) {
