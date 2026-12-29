@@ -459,6 +459,13 @@ export async function preflightD2Control(workflow, sources) {
       if (bytes) need(bytes.equals(manifestBytes(record)));
     }
 
+    // The ledger walk can take many requests. Recheck the grant before the
+    // final dispatch measures the remaining authorization and price windows.
+    reason = "grant_changed";
+    const current = observe(await sources.readGrant());
+    grantShape(current, "grant");
+    need(isDeepStrictEqual(current, { ...grant, readAt: current.readAt }));
+
     reason = "unsafe_control";
     const D2_CONTROL = stage(provider, { ...control, spend });
     if (!fresh()) return denied("stale_control");

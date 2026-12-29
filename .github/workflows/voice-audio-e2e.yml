@@ -221,7 +221,7 @@ jobs:
           D2_RECEIPTS_BUCKET: ${{ secrets.VOICE_AUDIO_D2_RECEIPTS_BUCKET }}
           D2_RECEIPTS_TOKEN: ${{ secrets.VOICE_AUDIO_D2_RECEIPTS_TOKEN }}
         run: |
-          node controller/tests/e2e/voice-audio/run.mjs --d2-preflight
+          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON controller/tests/e2e/voice-audio/run.mjs --d2-preflight
       - uses: actions/upload-artifact@v4
         with:
           name: voice-audio-d2-preflight-${{ inputs.candidate_sha }}-${{ github.run_id }}-${{ github.run_attempt }}

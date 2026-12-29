@@ -1,6 +1,5 @@
 // Only the measured main checkout supplies this adapter. Storage locations
 // are independent protected-environment bindings, never URLs from a request.
-import { isDeepStrictEqual } from "node:util";
 import {
   artifactRef,
   controlledArtifact,
@@ -61,8 +60,8 @@ function bindings(env, missing) {
   return stores;
 }
 
-// Keep the approval gate, body reads, both preflights and the final grant
-// check on a single deadline. A new HTTP Date cannot renew an earlier read.
+// Keep the approval gate, body reads, both preflights and the grant
+// recheck on a single deadline. A new HTTP Date cannot renew an earlier read.
 function transport() {
   const maxAge = MAX_READBACK_AGE_SECONDS * 1000;
   const deadline = AbortSignal.timeout(maxAge);
@@ -161,6 +160,7 @@ function githubReader(workflow, read) {
         typeof settings.can_admins_bypass === "boolean" &&
         rules.length === 1 &&
         typeof rules[0].prevent_self_review === "boolean" &&
+        Array.isArray(rules[0].reviewers) &&
         rules[0].reviewers.length === 1 &&
         rules[0].reviewers[0].type === "User" &&
         owner(rules[0].reviewers[0].reviewer) &&
@@ -226,7 +226,7 @@ function githubReader(workflow, read) {
   return { authorize, get };
 }
 
-function storageReaders(stores, runId, { read, clock }) {
+function storageReaders(stores, runId, { read, clock }, unavailable) {
   const prefix = "runs/" + runId + "/1/";
   async function object(role, key, limit) {
     const { bucket, token } = stores[role];
@@ -236,7 +236,12 @@ function storageReaders(stores, runId, { read, clock }) {
       "/o/" +
       encodeURIComponent(key) +
       "?alt=media";
-    return (await read(url, token, limit, undefined, true)).bytes;
+    try {
+      return (await read(url, token, limit, undefined, true)).bytes;
+    } catch {
+      unavailable(role);
+      throw new Error("source_unavailable");
+    }
   }
   // One complete, canonical object per inventory. A partial page, repeated
   // JSON member, stored readAt or an extra field is never a fresh snapshot.
@@ -309,24 +314,23 @@ export async function preflightProtectedD2(env) {
     const { authorize, get } = githubReader(workflow, io.read);
     reason = "github_approval_or_main_policy_unverified";
     await authorize();
-    const storage = storageReaders(stores, workflow.GITHUB_RUN_ID, io);
-    let original;
+    let failedSource;
+    const storage = storageReaders(
+      stores,
+      workflow.GITHUB_RUN_ID,
+      io,
+      (role) => {
+        failedSource = role;
+      },
+    );
     const result = await preflightD2Control(workflow, {
       ...storage,
       clock: io.clock,
       get,
-      async readGrant() {
-        const { readAt, ...grant } = await storage.readGrant();
-        original = grant;
-        return { readAt, ...grant };
-      },
     });
-    if (!result.ok) return result;
-    reason = "grant_changed";
-    const { readAt, ...grant } = await storage.readGrant();
-    requireRead(readAt && isDeepStrictEqual(grant, original));
-    io.clock();
-    return result;
+    return failedSource
+      ? refused("source_unavailable " + failedSource)
+      : result;
   } catch {
     return refused(reason);
   }

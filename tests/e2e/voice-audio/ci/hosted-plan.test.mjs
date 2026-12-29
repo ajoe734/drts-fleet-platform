@@ -524,7 +524,7 @@ test("only a manual D2 job can read approvals, with one protected environment an
   );
   assert.equal(d2Job.match(/^ +run:/gmu).length, 3);
   // d2-ledger.mjs uses the exact names and order to prove a zero charge.
-  assert.match(d2Job, /^    name: D2 approval and budget preflight$/mu);
+  assert.match(d2Job, /^ {4}name: D2 approval and budget preflight$/mu);
   assert.deepEqual(
     [...d2Job.matchAll(/^ {6}- name: (.+)$/gmu)].map(([, name]) => name),
     [
@@ -540,7 +540,7 @@ test("only a manual D2 job can read approvals, with one protected environment an
   assert.doesNotMatch(d2Job, /D2_CONTROL|NODE_OPTIONS|vars\./u);
   assert.equal(
     scripts(d2Job)[2].trim(),
-    "node controller/tests/e2e/voice-audio/run.mjs --d2-preflight",
+    "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON controller/tests/e2e/voice-audio/run.mjs --d2-preflight",
   );
   assert.deepEqual(
     d2Job.match(/^.*\$\{\{.*$/gmu).map((line) => line.trim()),

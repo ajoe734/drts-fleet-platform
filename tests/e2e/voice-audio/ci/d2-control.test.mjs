@@ -1027,6 +1027,7 @@ function cliFixture(size = 57222, changeRun) {
     branch_policies: [{ id: 101, name: "main", type: "branch" }],
   };
   f.objects = [];
+  f.policiesRead = 0;
   for (const role of [
     "plan",
     "grant",
@@ -1048,14 +1049,21 @@ async function serveFixture(f, req) {
   assert.equal(req.method, "GET");
   const url = "https:/" + req.url;
   const auth = req.headers.authorization;
+  assert.match(req.headers["cache-control"], /no-cache/u);
+  assert.match(req.headers["cache-control"], /no-store/u);
+  f.onRequest?.(url);
+
   if (url.startsWith(root)) {
     assert.equal(auth, "Bearer synthetic-token");
-    if (url.endsWith("/deployment-branch-policies"))
+    if (url.endsWith("/deployment-branch-policies")) {
+      f.policiesRead++;
       return Response.json(f.branches);
+    }
     if (url === root + "actions/runs/9000")
       return Response.json({ ...f.runs[0], status: "in_progress" });
     return f.sources.get(url, { method: "GET", redirect: "error" });
   }
+  assert.ok(f.policiesRead > 0);
   assert.ok(f.reads.includes("actions/runs/9000/approvals"));
   assert.ok(f.reads.includes("environments/voice-audio-d2"));
   const [, role, encoded] =
@@ -1122,7 +1130,7 @@ async function cli(f, args = []) {
     const intercept = `
       const send = globalThis.fetch;
       globalThis.fetch = (url, init) => {
-        if(!url.startsWith("https://") || init.method!=="GET" || init.redirect!=="error" || !init.signal)
+        if(!url.startsWith("https://") || init.method!=="GET" || init.redirect!=="error" || init.cache!=="no-store" || !init.signal)
           throw Error("unsafe request");
         return send("http://127.0.0.1:${server.address().port}/" + url.slice(8), init);
       };
@@ -1130,7 +1138,7 @@ async function cli(f, args = []) {
     const child = spawn(
       process.execPath,
       [
-        "--no-warnings",
+        "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
         "--import=data:text/javascript," + encodeURIComponent(intercept),
         fileURLToPath(new URL("../run.mjs", import.meta.url)),
         "--d2-preflight",
@@ -1185,6 +1193,7 @@ test("protected CLI reads the 57,222-byte PBX and the full ledger without a cont
   const result = await cli(f);
   assert.equal(result.error, undefined);
   assert.equal(result.kind, "d2_preflight");
+  assert.equal(f.policiesRead, 3);
   assert.equal(result.liveAuthorized, false);
   assert.equal(result.livePasses, 0);
   assert.equal(result.spentUsdMicros, 7 * usd);
@@ -1197,4 +1206,126 @@ test("protected CLI reads the 57,222-byte PBX and the full ledger without a cont
         key === "sha256/" + f.artifacts.rows[1].reference.sha256,
     ),
   );
+});
+
+async function cliRefused(f, reason, args) {
+  const result = await cli(f, args);
+  assert.equal(result.error, "D2 preflight refused: " + reason + "\n");
+}
+
+test("protected CLI blocks missing approvals, non-main policies and the wrong controller before any object read", async () => {
+  for (const change of [
+    (f) => f.history.pop(),
+    (f) => f.history[0].user.id++,
+    (f) => f.history[0].environments[0].id++,
+    (f) => delete f.settings.deployment_branch_policy,
+    (f) => (f.branches.branch_policies[0].type = "tag"),
+    (f) => (f.branches.branch_policies[0].name = "main*"),
+    (f) => f.branches.total_count++,
+    (f) => (f.runs[0].head_sha = candidateSha),
+  ]) {
+    const f = cliFixture();
+    change(f);
+    await cliRefused(f, "github_approval_or_main_policy_unverified");
+    assert.deepEqual(f.objects, []);
+  }
+});
+
+test("protected CLI rejects revoked, changed or expired authority and mismatched measurements", async () => {
+  const expired = cliFixture(57222, (run) => {
+    run.validUntil = new Date(Date.now() - 1).toISOString();
+  });
+  await cliRefused(expired, "outside_authorization_window");
+  for (const [reason, change] of [
+    ["invalid_control", (f) => (f.plan.controllerSha = candidateSha)],
+    ["unverified_materials", (f) => (f.grant.revoked = true)],
+    ["unverified_materials", (f) => delete f.grant.approverVerified],
+    [
+      "unverified_materials",
+      (f) => (f.deployment.resources.apiImageDigest = "sha256:" + id("drift")),
+    ],
+    [
+      "pricing_unverified",
+      (f) =>
+        (f.rates.pricing.validUntil = new Date(Date.now() - 1).toISOString()),
+    ],
+    [
+      "grant_changed",
+      (f) => {
+        f.onRequest = (url) => {
+          if (url.includes("/private-pins/")) f.grant.revoked = true;
+        };
+      },
+    ],
+    [
+      "github_read_failed",
+      (f) => {
+        f.onRequest = () => {
+          if (f.policiesRead === 2) f.branches.branch_policies[0].name = "dev";
+        };
+      },
+    ],
+  ]) {
+    const f = cliFixture();
+    change(f);
+    await cliRefused(f, reason);
+  }
+});
+
+test("protected CLI refuses over-capacity, replaced or truncated originals and sensitive material without writing files", async () => {
+  const f = cliFixture();
+  const metadata = materialBytes(f) - 57222;
+  await cliRefused(
+    cliFixture(materialLimit - metadata + 1),
+    "source_unavailable artifacts",
+  );
+  for (const change of [
+    (row) => (row.bytes = row.bytes.subarray(0, 48000)),
+    (row) => (row.bytes[17] ^= 1),
+    (row) => (row.bytes = Buffer.from("private@example.invalid")),
+  ]) {
+    const bad = cliFixture();
+    change(bad.artifacts.rows[1]);
+    await cliRefused(bad, "unverified_materials");
+  }
+});
+
+test("protected CLI refuses partial or altered ledger evidence and enforces both cost caps", async () => {
+  for (const [reason, change] of [
+    ["ledger_unverified", (f) => f.records.pop()],
+    ["ledger_unverified", (f) => f.pins.pop()],
+    ["ledger_altered", (f) => f.records[0].reservedUsdMicros--],
+    ["ledger_altered", (f) => f.receipts.values().next().value[0]++],
+    ["source_unavailable receipts", (f) => f.receipts.clear()],
+  ]) {
+    const f = cliFixture();
+    f.past(1, usd);
+    change(f);
+    await cliRefused(f, reason);
+  }
+  const full = cliFixture();
+  for (let id = 1; id <= 3; id++) full.past(id);
+  assert.equal((await cli(full)).remainingUsdMicros, 0);
+  full.past(4, 1);
+  await cliRefused(full, "total_budget_exhausted");
+  await cliRefused(
+    cliFixture(57222, (run) => run.scope.costCeilingUsdMicros++),
+    "invalid_cost_ceiling",
+  );
+});
+
+test("protected CLI has no control file, legacy secret or candidate-selected source path", async () => {
+  const f = cliFixture();
+  await cliRefused(f, "invalid_dispatch", ["--control", "/private/input"]);
+  f.env.D2_CONTROL = "private";
+  await cliRefused(f, "invalid_dispatch");
+  delete f.env.D2_CONTROL;
+  delete f.env.D2_PLAN_BUCKET;
+  delete f.env.D2_PINS_TOKEN;
+  await cliRefused(
+    f,
+    "source_configuration_missing D2_PLAN_BUCKET,D2_PINS_TOKEN",
+  );
+  assert.deepEqual(f.reads, []);
+  assert.deepEqual(f.objects, []);
 });
