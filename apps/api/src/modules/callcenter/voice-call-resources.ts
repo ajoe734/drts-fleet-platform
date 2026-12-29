@@ -12,7 +12,11 @@ export interface VoiceCallResourcesProjection {
   conversationMode?: CallSessionRecord["conversationMode"];
   linkedOrderIds: string[];
   linkedCaseNos: string[];
-  voiceTaskReceipts: NonNullable<CallSessionRecord["voiceTaskReceipts"]>;
+  voiceTaskReceipts: Array<
+    NonNullable<CallSessionRecord["voiceTaskReceipts"]>[number] & {
+      receiptVersion?: number;
+    }
+  >;
 }
 
 /** Deduplicate non-empty trimmed strings while preserving first-seen order. */
@@ -92,7 +96,7 @@ export async function loadVoiceCallResources(
       : Promise.resolve([]),
   ]);
 
-  const rawReceipts: NonNullable<CallSessionRecord["voiceTaskReceipts"]> = [];
+  const rawReceipts: VoiceCallResourcesProjection["voiceTaskReceipts"] = [];
   const seenOperationRefs = new Set<string>();
   for (const intent of intents) {
     if (!intent.operationRef || seenOperationRefs.has(intent.operationRef)) {
@@ -112,6 +116,10 @@ export async function loadVoiceCallResources(
     rawReceipts.push({
       taskRef: receipt.taskRef,
       operationRef: receipt.operationRef,
+      ...(Number.isSafeInteger(receipt.receiptVersion) &&
+      receipt.receiptVersion > 0
+        ? { receiptVersion: receipt.receiptVersion }
+        : {}),
       effect: receipt.effect,
       status: receipt.state === "unknown" ? "pending" : receipt.state,
       resourceType: receipt.resourceType,

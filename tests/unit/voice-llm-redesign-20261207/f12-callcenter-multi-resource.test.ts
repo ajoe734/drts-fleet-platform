@@ -4,6 +4,7 @@ import { AuditNotificationService } from "../../../apps/api/src/modules/audit-no
 import { CallcenterAssistRepository } from "../../../apps/api/src/modules/callcenter-assist/callcenter-assist.repository";
 import { CallcenterAssistService } from "../../../apps/api/src/modules/callcenter-assist/callcenter-assist.service";
 import { CallcenterService } from "../../../apps/api/src/modules/callcenter/callcenter.service";
+import { loadVoiceCallResources } from "../../../apps/api/src/modules/callcenter/voice-call-resources";
 import { VoiceHandoffQueueService } from "../../../apps/api/src/modules/callcenter/voice-handoff-queue.service";
 import type { VoiceBookingRepository } from "../../../apps/api/src/modules/voice-booking/voice-booking.repository";
 
@@ -16,7 +17,12 @@ function createVoiceRepoMock(options: {
     voiceSessionId: string;
     callId: string;
     intentId: string | null;
-    resourceType: "order" | "customer_case" | "refund" | "callback" | "operation";
+    resourceType:
+      | "order"
+      | "customer_case"
+      | "refund"
+      | "callback"
+      | "operation";
     resourceRef: string;
     ownershipSource: string;
     createdAt: string;
@@ -44,7 +50,7 @@ function createVoiceRepoMock(options: {
       actionKey: string;
       effect: string;
       state: "accepted" | "pending" | "succeeded" | "rejected" | "failed";
-      receiptVersion: number;
+      receiptVersion?: number;
       resourceType: string | null;
       resourceRef: string | null;
       errorCode: string | null;
@@ -89,6 +95,78 @@ function createVoiceRepoMock(options: {
 }
 
 describe("F12 callcenter multi-resource reader & writer parity", () => {
+  it.each([7, undefined])(
+    "preserves only the public receipt fields through getDraft (receiptVersion %s)",
+    async (receiptVersion) => {
+      const callId = "call-r08";
+      const voiceSessionId = "session-r08";
+      const now = "2026-12-08T01:00:00Z";
+      const receipt = {
+        operationRef: "op-r08",
+        taskRef: "task-r08",
+        effect: "create_booking",
+        resourceRef: "order-r08",
+        ...(receiptVersion === undefined ? {} : { receiptVersion }),
+      };
+      const voiceRepo = createVoiceRepoMock({
+        callId,
+        voiceSessionId,
+        intents: [
+          {
+            intentId: "intent-r08",
+            voiceSessionId,
+            action: "create_order",
+            operationRef: receipt.operationRef,
+            currentDraftVersion: 3,
+            boundOrderId: null,
+            status: "committed",
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+        receipts: {
+          [receipt.operationRef]: {
+            ...receipt,
+            actionKey: "internal-action",
+            state: "succeeded",
+            resourceType: "order",
+            errorCode: null,
+            updatedAt: now,
+          },
+        },
+      });
+      const assist = new CallcenterAssistService(
+        new CallcenterAssistRepository(),
+        undefined,
+        undefined,
+        voiceRepo,
+      );
+      await assist.seedFromVoiceHandoff({
+        callId,
+        voiceSessionId,
+        handoffId: "handoff-r08",
+        fields: {},
+      });
+
+      const resources = await loadVoiceCallResources(voiceRepo, callId);
+      const draft = await assist.getDraft(callId);
+      expect(voiceRepo.findOperationReceiptByExecutionRef).toHaveBeenCalledWith(
+        voiceSessionId,
+        receipt.operationRef,
+      );
+      expect
+        .soft(resources?.voiceTaskReceipts)
+        .toStrictEqual([
+          { ...receipt, status: "succeeded", resourceType: "order" },
+        ]);
+      expect(draft?.draftVersion).toBe(1);
+      expect(draft?.submittedOrderIds).toEqual([receipt.resourceRef]);
+      expect(draft?.authoritativeReceipts).toStrictEqual([
+        { ...receipt, status: "succeeded" },
+      ]);
+    },
+  );
+
   it("projects multi-order, multi-case, receipts, conversationMode, and strict mediaAckAt on getDraft and CallcenterService reads", async () => {
     const callId = "CALL-F12-READ-001";
     const voiceSessionId = "vs-f12-read-001";
@@ -267,15 +345,9 @@ describe("F12 callcenter multi-resource reader & writer parity", () => {
     expect(sessionRead.conversationMode).toBe("connecting");
     expect(sessionRead.handoffMediaAcked).toBe(true);
     expect(sessionRead.linkedOrderId).toBe("ORD-VOICE-1");
-    expect(sessionRead.linkedOrderIds).toEqual([
-      "ORD-VOICE-1",
-      "ORD-VOICE-2",
-    ]);
+    expect(sessionRead.linkedOrderIds).toEqual(["ORD-VOICE-1", "ORD-VOICE-2"]);
     expect(sessionRead.linkedCaseNo).toBe("CASE-VOICE-1");
-    expect(sessionRead.linkedCaseNos).toEqual([
-      "CASE-VOICE-1",
-      "CASE-VOICE-2",
-    ]);
+    expect(sessionRead.linkedCaseNos).toEqual(["CASE-VOICE-1", "CASE-VOICE-2"]);
     expect(sessionRead.voiceTaskReceipts).toHaveLength(2);
 
     const listed = await callcenter.listCallSessionsForRead();
