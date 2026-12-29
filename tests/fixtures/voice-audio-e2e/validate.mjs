@@ -457,6 +457,11 @@ export async function validateCorpus(
           ),
           "tts_script_numbers_skipped",
         );
+        // The recipe above fixes which extra lexicon this turn was made with.
+        for (const [location, digest] of Object.entries(
+          synthesis.lexicon_files ?? {},
+        ))
+          await readChecked({ location, sha256: digest }, readLocal);
       } else if (entry.source_type === "noise_overlay") {
         check(original.equals(noiseWav), "noise_recipe_audio_mismatch");
       }

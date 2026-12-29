@@ -155,6 +155,9 @@ async function main(mode) {
     for (const { wav, pcmu, entry } of [...seeds, ...calibration]) {
       files.set(entry.original.location, wav);
       files.set(entry.transcoded.location, pcmu);
+      // Validation below compares an extra lexicon with its fixed hash.
+      for (const name of Object.keys(entry.synthesis.lexicon_files ?? {}))
+        files.set(name, readFileSync(new URL(name, here)));
     }
     for (const [name, bytes] of files) writeFileSync(join(tmp, name), bytes);
     await validateCorpus(manifest, { assetRoot: tmp });
