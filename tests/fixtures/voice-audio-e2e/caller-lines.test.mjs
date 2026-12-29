@@ -332,6 +332,35 @@ test("a plain script needs one caller turn in one Mandarin case", () => {
     assert.equal(from(edit), undefined, String(edit));
 });
 
+// Kokoro would read these two spellings the same way, but only the first is in
+// the case. The recording gets its pronunciation from a lexicon file instead.
+test("the G09 line is spoken as written, not in simplified characters", async () => {
+  const manifest = read("manifest.json");
+  const row = manifest.utterances.find(
+    ({ turn_id }) => turn_id === "utt_g09_02",
+  );
+  const spoken = synthesisInput("cases_86", "VA-G09", "utt_g09_02");
+  assert.equal(spoken, expected.utt_g09_02[1]);
+  assert.equal(row.synthesis.input_sha256, sha256(spoken));
+  for (const other of [
+    "同一个地点，我要叫自驾车。",
+    "同一個地点，我要叫自駕車。",
+  ])
+    await assert.rejects(
+      validateCorpus({
+        ...manifest,
+        utterances: [
+          {
+            ...row,
+            synthesis: { ...row.synthesis, input_sha256: sha256(other) },
+          },
+        ],
+      }),
+      /synthesis_input_sha256_mismatch/,
+      other,
+    );
+});
+
 test("a reviewed line cannot be read through another case or another source", () => {
   for (const { caseId, turnId } of callerLines) {
     for (const other of audioTurns.keys())
