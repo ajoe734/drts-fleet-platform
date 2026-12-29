@@ -141,7 +141,7 @@ test("a retry never lands on the first phone of another spec in the same run", (
 
 function unverifiedPassenger() {
   const post = vi.fn(async () => ({
-    status: () => 201,
+    status: (): number => 201,
     json: async () => ({
       data: { challenge: "test-challenge", code: "test-code" },
     }),
