@@ -131,6 +131,28 @@ test("the authoritative map leaves 70 cases alone, including the D1 reference of
   assert.throws(() => scenarioGaps(bypass), /invalid_trigger_plan/u);
 });
 
+test("H11 names each absent observation and checks again before opening a UA", async () => {
+  const id = "VA-H11";
+  const { trace } = await prepareScenario({ library, id });
+  for (const missing of trace.gaps) {
+    const callback = Object.fromEntries(
+      trace.gaps.map(({ observation }) => [observation, () => {}]),
+    );
+    const ready = await prepareScenario({ library, id, callback });
+    assert.deepEqual(ready.trace.gaps, []);
+    delete callback[missing.observation];
+    const refused = await prepareScenario({ library, id, callback });
+    assert.deepEqual(refused.trace.gaps, [missing]);
+    for (const ctx of [ready, refused]) {
+      assert.throws(
+        () => createScenarioCall(ctx, { makeUa: () => assert.fail("dial") }),
+        /trigger_not_ready/u,
+      );
+      assert.equal(ctx.trace.dialed, false);
+    }
+  }
+});
+
 test("grant and observations are independently required, checked again before dialing", async (t) => {
   for (const id of ["VA-C07", "VA-G08", "VA-G11"]) {
     const grant = standInGrant(t, id);

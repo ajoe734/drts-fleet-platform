@@ -16,7 +16,10 @@ test("trigger routing refuses a live profile, a smoke step, the original D1 refe
   const resource = {
     runId: "isolated",
     candidateSha: "a".repeat(40),
-    triggerScenario() {
+    triggerScenario(id, signal, race) {
+      assert.equal(signal, input.signal);
+      if (id === "VA-H11") assert.equal(race, "agent_first");
+      else assert.equal(race, undefined);
       calls++;
     },
   };
@@ -34,6 +37,9 @@ test("trigger routing refuses a live profile, a smoke step, the original D1 refe
     { step: { id: "sip_basic", order: 1 } },
     { scenarioId: "VA-R04" },
     { scenarioId: "VA-B01" },
+    { scenarioId: "VA-H11" },
+    { scenarioId: "VA-H11", race: "unknown" },
+    { race: "agent_first" },
     { runId: "elsewhere" },
     { candidateSha: "b".repeat(40) },
   ])
@@ -46,7 +52,11 @@ test("trigger routing refuses a live profile, a smoke step, the original D1 refe
   });
   assert.equal(calls, 0);
   assert.deepEqual(await driveCall(input), { status: "not_run" });
-  assert.equal(calls, 1);
+  assert.deepEqual(
+    await driveCall({ ...input, scenarioId: "VA-H11", race: "agent_first" }),
+    { status: "not_run" },
+  );
+  assert.equal(calls, 2);
 });
 
 function packets({
