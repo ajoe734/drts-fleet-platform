@@ -172,8 +172,8 @@ interface DirectionalRecordingOwner {
   recordingStartedAt: string;
   acknowledged: boolean;
   /** Set if PBX had nobody under the id of this tap any more when it was asked
-   * whom it recorded. A later holder can still be named before the recording is
-   * read. */
+   * whom it recorded. Until the recording is read, a later holder can still be
+   * named, or the event that names it be lost. */
   endedTap?: HeldChannel;
   pendingTerminal?: AriRecordingTerminalEvent;
   drainUntil?: number;
@@ -281,7 +281,8 @@ interface HeldChannel extends ExternalMediaRef {
    * older, destroyed one of this name, or did not confirm which tap it
    * recorded. Only a newer answer that this channel still has it refutes that. */
   claimed?: true;
-  /** The ARI socket was down, so an event about it can be lost. */
+  /** The ARI socket was down since PBX confirmed it, so an event about it can
+   * be lost. */
   eventsMissed?: true;
   /** PBX destroyed it or no longer has it under this id. Final. */
   gone?: true;
@@ -563,6 +564,8 @@ export class StasisCallController extends EventEmitter {
   private readonly agentLegs: PbxAgentLegs;
   private draining = false;
   private stopped = false;
+  private eventsCutOff = false;
+  private eventOutages = 0;
   private callArrivalSeq = 0;
   private pendingDrainOperations = 0;
   /** By the identity of the caller: the next one can have the same id. */
@@ -1982,8 +1985,7 @@ export class StasisCallController extends EventEmitter {
       if (
         (this.isInDoubt(call.caller) &&
           (await this.lookUp(call.caller)) !== "present") ||
-        (this.isUnsettled(leg) &&
-          !(await this.isExternalMediaCurrent(leg, call)))
+        (this.isInDoubt(leg) && !(await this.isExternalMediaCurrent(leg, call)))
       ) {
         return false;
       }
@@ -2033,7 +2035,7 @@ export class StasisCallController extends EventEmitter {
       call &&
       leg &&
       !this.isCallMediaEstablished(call) &&
-      (this.isInDoubt(call.caller) || this.isUnsettled(leg))
+      (this.isInDoubt(call.caller) || this.isInDoubt(leg))
       ? { call, leg }
       : undefined;
   }
@@ -2574,7 +2576,7 @@ export class StasisCallController extends EventEmitter {
       return;
     }
     this.recordingNameToCall.delete(event.recording.name);
-    if (owner.endedTap?.claimed) {
+    if (owner.endedTap && this.isUnsettled(owner.endedTap)) {
       this.emit("call.recording_segment_failed", {
         sessionId: owner.sessionId,
         direction: owner.direction,
@@ -3822,17 +3824,18 @@ export class StasisCallController extends EventEmitter {
           open.requests.some((request) => request.call !== call),
       );
     if (this.ariClient.getChannel) {
+      const outages = this.eventOutages;
       const answer = await this.isChannelPresent([media], true).catch(
         (error: unknown) =>
           error instanceof OvertakenReadbackError ? "overtaken" : "unreadable",
       );
       this.learnExternalMediaTime(media, call);
-      if (answer === true) this.settleDoubt(media);
+      if (answer === true) this.settleDoubt(media, outages);
       if (answer === false) this.setExternalMediaRelease(media, "gone");
       if (answer === "overtaken") return false;
       if (
         answer === "unreadable" &&
-        (this.isUnsettled(media) || isContested())
+        (this.isInDoubt(media) || isContested())
       )
         return false;
     }
@@ -4610,13 +4613,10 @@ export class StasisCallController extends EventEmitter {
     const calls = [...(this.tearingDownByChannel.get(channel.id) ?? [])];
     const live = this.calls.get(channel.id);
     if (live) calls.push(live);
-    const endedTaps = [...this.recordingNameToCall.values()].flatMap(
-      ({ endedTap }) => endedTap ?? [],
-    );
     for (const held of [
       ...calls.map((call) => call.caller),
       ...this.heldChannels,
-      ...endedTaps,
+      ...this.endedTaps(),
     ]) {
       if (this.isAboutLaterHolder(news, held)) {
         held.claimed = true;
@@ -4663,13 +4663,20 @@ export class StasisCallController extends EventEmitter {
     );
   }
 
+  /** Not held any more, but the recording of each is still to be read. */
+  private endedTaps(): HeldChannel[] {
+    return [...this.recordingNameToCall.values()].flatMap(
+      ({ endedTap }) => endedTap ?? [],
+    );
+  }
+
   private noteMediaLegNews(leg: HeldChannel, news: ChannelNews): void {
     if (this.isAboutLaterHolder(news, leg)) leg.claimed = true;
   }
 
   /** PBX has to confirm this channel before anything else is asked for it. */
   private isInDoubt(held: HeldChannel): boolean {
-    return this.isUnsettled(held) || held.ended === true;
+    return this.isUnsettled(held) || held.ended === true || this.eventsCutOff;
   }
 
   /** Only an answer that this channel still has its id settles this. */
@@ -4677,9 +4684,11 @@ export class StasisCallController extends EventEmitter {
     return held.claimed === true || held.eventsMissed === true;
   }
 
-  private settleDoubt(held: HeldChannel): void {
+  /** An answer PBX was asked for before the ARI socket was open again can be
+   * older than an event that was lost. */
+  private settleDoubt(held: HeldChannel, askedAfterOutages: number): void {
     delete held.claimed;
-    delete held.eventsMissed;
+    if (askedAfterOutages === this.eventOutages) delete held.eventsMissed;
   }
 
   /** PBX named another channel under the id of a call's caller or media leg, or
@@ -4933,6 +4942,7 @@ export class StasisCallController extends EventEmitter {
   private async readBack(held: HeldChannel): Promise<ReadbackAnswer> {
     if (!this.ariClient.getChannel)
       return this.isKnownReplaced(held) ? "gone" : "present";
+    const outages = this.eventOutages;
     try {
       // A copy: the creation time PBX tells must not hide an end event without
       // one.
@@ -4941,7 +4951,7 @@ export class StasisCallController extends EventEmitter {
         true,
         () => (held.claimed = true),
       );
-      if (present) this.settleDoubt(held);
+      if (present) this.settleDoubt(held, outages);
       else held.gone = true;
       return present ? "present" : "gone";
     } catch (error) {
@@ -5018,20 +5028,26 @@ export class StasisCallController extends EventEmitter {
     );
   }
 
-  /** From when the ARI socket is down until PBX confirms them, no call can rely
-   * on having heard of the end of its channels. */
-  noteMissedEvents(): void {
-    if (!this.ariClient.getChannel) return;
-    for (const { caller, externalMediaLeg } of this.calls.values()) {
-      caller.eventsMissed = true;
-      if (externalMediaLeg) externalMediaLeg.eventsMissed = true;
-    }
+  /** The ARI socket is down. Until it is open again, no answer of PBX stays
+   * good: the event that would refute it is lost. */
+  noteEventsCutOff(): void {
+    this.eventsCutOff = !!this.ariClient.getChannel;
   }
 
   /** The events of calls that ended while the ARI socket was down are lost. */
   async endLostCalls(): Promise<void> {
     if (!this.ariClient.getChannel) return;
-    this.noteMissedEvents();
+    this.eventsCutOff = false;
+    this.eventOutages += 1;
+    for (const held of [
+      ...[...this.calls.values()].flatMap(({ caller, externalMediaLeg }) =>
+        externalMediaLeg ? [caller, externalMediaLeg] : [caller],
+      ),
+      ...this.heldChannels,
+      ...this.endedTaps(),
+    ]) {
+      held.eventsMissed = true;
+    }
     await Promise.all(
       [...this.calls.values()].map(async (call) => {
         const state = await this.lookUp(call.caller);

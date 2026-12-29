@@ -180,6 +180,7 @@ export class PbxGateway extends EventEmitter {
   private readonly heldDials = new Map<string, ReservedHumanHandoffDial>();
   private readonly pendingCarrierClosures = new Set<string>();
   private readonly activatingPairedRecordings = new Set<string>();
+  private eventSocket: PbxWebSocketLike | undefined;
   private readonly carrierRecoveryTracked = new Set<string>();
   private carrierRecoveryRunning = false;
 
@@ -356,15 +357,19 @@ export class PbxGateway extends EventEmitter {
       },
       (url) => {
         const socket = eventStreamSocketFactory(url);
+        this.eventSocket = socket;
         socket.addEventListener("open", () => {
           void this.controller
             .endLostCalls()
             .catch((error: unknown) => this.emit("ari_stream.error", error))
             .finally(() => this.reconcileInvalidatedMediaSockets());
         });
-        socket.addEventListener("close", () =>
-          this.controller.noteMissedEvents(),
-        );
+        for (const type of ["error", "close"] as const) {
+          socket.addEventListener(type, () => {
+            // One that was already replaced can still close.
+            if (this.eventSocket === socket) this.controller.noteEventsCutOff();
+          });
+        }
         return socket;
       },
       (event) => {

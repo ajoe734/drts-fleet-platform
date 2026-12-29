@@ -24989,12 +24989,17 @@ describe("paired carrier media start phase", () => {
             "nobody, unreadable",
             "nobody, a later tap started before the answer",
             "nobody, a later tap starts late",
+            "nobody, ARI reconnected before the answer",
+            "nobody, ARI reconnects after the answer",
           ] as const
         )
-          // PBX tells of a tap before it tells that its recording ended.
+          // PBX tells of a tap before it tells that its recording ended, and
+          // tells nothing while ARI is cut off.
           .filter(
             (now) =>
-              finished === "after" || now !== "nobody, a later tap starts late",
+              finished === "after" ||
+              (now !== "nobody, a later tap starts late" &&
+                now !== "nobody, ARI reconnects after the answer"),
           )
           .map((now) => ({ direction, finished, now })),
       ),
@@ -25055,6 +25060,11 @@ describe("paired carrier media start phase", () => {
         recorded.push((later ?? own).name);
         if (now.startsWith("nobody")) pbx.held.delete(tapId);
         if (now.endsWith("started before the answer")) await start();
+        // Then nothing ever tells of the later tap.
+        if (now.endsWith("reconnected before the answer"))
+          await reconnectAri(f);
+        if (now.endsWith("reconnects after the answer"))
+          f.ariSockets.at(-1)!.fire("close", { code: 1006 });
         isTapReadable = !now.endsWith("unreadable");
         if (finished === "before") await finish();
       };
@@ -25101,6 +25111,10 @@ describe("paired carrier media start phase", () => {
           (later ?? { name: `Snoop/chan-1-${direction}` }).name,
         ]);
         if (now.includes("starts late")) await start();
+        if (now.endsWith("reconnects after the answer")) {
+          await f.waitForCondition(() => f.ariSockets.length === 2, 1_000);
+          f.ariSockets.at(-1)!.fire("open", {});
+        }
         if (finished === "after") await finish();
         await f.waitForCondition(() => f.endedEvents.length === 1);
         await pause();
@@ -25143,6 +25157,7 @@ describe("paired carrier media start phase", () => {
             "ChannelHangupRequest",
             "ARI reconnects, em-1 is gone",
             "ARI reconnects, chan-1 is gone",
+            "ARI is cut off, em-1 is gone",
             "ARI is cut off, chan-1 is gone",
             "em-1 is still Call 1's",
             "chan-1 is still Call 1's",
@@ -25229,7 +25244,7 @@ describe("paired carrier media start phase", () => {
         else if (!now.endsWith("still Call 1's")) pbx.held.delete(lostId!);
         const held = [...pbx.held.values()];
         if (isReconnect) void reconnectAri(f);
-        else if (now === "ARI is cut off, chan-1 is gone")
+        else if (now.startsWith("ARI is cut off"))
           f.ariSockets.at(-1)!.fire("close", { code: 1006 });
         else if (now.includes("ChannelHangup") || now.startsWith("Stasis"))
           await endLeg(f, untimed(inbound.channel), now as "StasisEnd");
@@ -25304,6 +25319,70 @@ describe("paired carrier media start phase", () => {
         );
       } finally {
         gate.resolve();
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(
+    (["em-1", "chan-1"] as const).flatMap((id) =>
+      (["stays down", "is open again"] as const).map((then) => ({ id, then })),
+    ),
+  )(
+    "asks PBX again for $id before the handshake of Call 1 if its answer is older than the outage of the ARI socket, which $then",
+    async ({ id, then }) => {
+      const pbx = pbxHolds();
+      const gates = [deferred<void>(), deferred<void>()];
+      let asked = -1;
+      const f = createReusedEmHttpFixture({
+        paired: false,
+        ...pbx.options,
+        handleGetChannel: async (channelId) => {
+          const answer = pbx.options.handleGetChannel(channelId);
+          if (channelId === id && asked >= 0) {
+            asked += 1;
+            await gates[asked === 1 ? 0 : 1]!.promise;
+          }
+          return answer;
+        },
+      });
+      const ready = vi.fn();
+      f.gateway.on("media.ready", ready);
+      try {
+        const inbound = f.makeInbound("chan-1");
+        pbx.held.set("chan-1", inbound.channel);
+        await f.fireAri(inbound);
+        await f.waitForCreateCount(1);
+        const em1Time = f.getCall1EmTime();
+        pbx.held.set("em-1", emLeg(1, em1Time));
+        respondEm(f, 1, "em-1", em1Time);
+        await f.waitForMediaSocket(1);
+        await f.fireAri(
+          f.makeEmStart("em-1", "conn-em-1", "session-1", em1Time),
+        );
+        await f.waitForCondition(() => f.mediaAttachedEvents.length === 1);
+        asked = 0;
+        await pressKey(f, callerUnder(f, id).channel);
+        await f.waitForCondition(() => asked === 1);
+        // Nothing tells that it ends now.
+        const isOpenAgain = then === "is open again";
+        const reconnected = isOpenAgain ? reconnectAri(f) : undefined;
+        if (!isOpenAgain) f.ariSockets.at(-1)!.fire("close", { code: 1006 });
+        pbx.held.delete(id);
+        await reconnected;
+        gates[0]!.resolve();
+        await pause();
+        f.sendMediaStart(0, "conn-em-1");
+        await pause();
+        expect(ready).not.toHaveBeenCalled();
+        expect(f.native.bridge.get("session-1")).toBeUndefined();
+        gates[1]!.resolve();
+        await settled(f);
+        expect(ready).not.toHaveBeenCalled();
+        expect(pbx.held.size).toBe(0);
+        expect(f.bridgeMembers.size).toBe(0);
+      } finally {
+        for (const gate of gates) gate.resolve();
         f.cleanup();
       }
     },
