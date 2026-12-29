@@ -1324,7 +1324,10 @@ describe("explicit driver surname production profile capture", () => {
     const activeDriver = {
       driverId,
       name: "Tx Driver",
-      supportedServiceBuckets: ["standard_taxi" as const],
+      supportedServiceBuckets: ["standard_taxi"] as (
+        | "standard_taxi"
+        | "business_dispatch"
+      )[],
       workState: "available" as const,
       licensesValid: true,
       licenseExpiry: "2030-12-31T00:00:00.000Z",
@@ -1430,7 +1433,10 @@ describe("explicit driver surname production profile capture", () => {
     const baseDriver = {
       driverId,
       name: "Version Guard Driver",
-      supportedServiceBuckets: ["standard_taxi" as const],
+      supportedServiceBuckets: ["standard_taxi"] as (
+        | "standard_taxi"
+        | "business_dispatch"
+      )[],
       workState: "available" as const,
       licensesValid: true,
       licenseExpiry: "2030-12-31T00:00:00.000Z",
@@ -1532,7 +1538,10 @@ describe("explicit driver surname production profile capture", () => {
     const makeDriver = (id: string, expiry: string) => ({
       driverId: id,
       name: `Driver ${id}`,
-      supportedServiceBuckets: ["standard_taxi" as const],
+      supportedServiceBuckets: ["standard_taxi"] as (
+        | "standard_taxi"
+        | "business_dispatch"
+      )[],
       workState: "available" as const,
       licensesValid: true,
       licenseExpiry: expiry,
@@ -1643,7 +1652,10 @@ describe("explicit driver surname production profile capture", () => {
     const makeDriver = (id: string, expiry: string) => ({
       driverId: id,
       name: `Driver ${id}`,
-      supportedServiceBuckets: ["standard_taxi" as const],
+      supportedServiceBuckets: ["standard_taxi"] as (
+        | "standard_taxi"
+        | "business_dispatch"
+      )[],
       workState: "available" as const,
       licensesValid: true,
       licenseExpiry: expiry,
@@ -1923,5 +1935,266 @@ describe("actual SDK JSON transport to typed controller and repository", () => {
     absent(await client.createDriverProfile({ name: "Legacy Wire Fixture" }));
     controller = new DriverProfileController(await f.reload());
     absent(await client.getDriverProfile());
+  });
+
+  it("merges driver master updates inside a row-locked transaction after refreshing profile authority and publishes only after commit", async () => {
+    const driverId = "drv-r14-locked-tx-001";
+    const baseDriver = {
+      driverId,
+      name: "Locked Tx Driver",
+      supportedServiceBuckets: ["standard_taxi"] as (
+        | "standard_taxi"
+        | "business_dispatch"
+      )[],
+      workState: "available" as const,
+      licensesValid: true,
+      licenseExpiry: "2030-12-31T00:00:00.000Z",
+      professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+      taxiDriverRegistrationExpiry: "2030-12-31T00:00:00.000Z",
+      lifecycleStatus: "active" as const,
+      eligibilityBlockedReasons: [] as string[],
+      dispatchEligible: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      activatedAt: "2026-01-01T00:00:00.000Z",
+      suspendedAt: null,
+      retiredAt: null,
+      profileUpdatedAt: null,
+      deviceBindings: [] as [],
+    };
+    let dbRow = { ...baseDriver };
+    const events: string[] = [];
+    let activeTxToken: object | undefined;
+    let shouldFailSave = false;
+    const saveError = new Error("simulated-tx-save-failure");
+    let onPrepareProfile: (() => void) | undefined;
+
+    const audit = new AuditNotificationService();
+    const auditSpy = vi.spyOn(audit, "recordAuditLog");
+    const profileService = new DriverProfileService(audit);
+    vi.spyOn(profileService, "hasPersistedProfileAuthority").mockReturnValue(
+      true,
+    );
+    vi.spyOn(profileService, "prepareProfileAuthority").mockImplementation(
+      async () => {
+        events.push("prepareProfileAuthority");
+        onPrepareProfile?.();
+      },
+    );
+
+    const registryRepository = {
+      isEnabled: () => true,
+      getActiveTransactionToken: () => activeTxToken,
+      hasActiveTransaction: () => Boolean(activeTxToken),
+      hasDriverMasterWriteTransactionSupport: () => true,
+      withDriverMasterWriteTransaction: vi.fn(
+        async <T>(work: (client: object) => Promise<T>): Promise<T> => {
+          const prevToken = activeTxToken;
+          const innerToken = { tx: "inner" };
+          activeTxToken = innerToken;
+          events.push("tx:begin");
+          try {
+            const result = await work(innerToken);
+            events.push("tx:commit");
+            return result;
+          } catch (error) {
+            events.push("tx:rollback");
+            throw error;
+          } finally {
+            activeTxToken = prevToken;
+          }
+        },
+      ),
+      lockDriver: vi.fn(async (id: string, client?: object) => {
+        events.push(client ? "lockDriver:forUpdate" : "lockDriver:plain");
+        return id === driverId ? { ...dbRow } : null;
+      }),
+      saveDriverMasterWithExecutor: vi.fn(async (rec: typeof baseDriver) => {
+        events.push("saveDriverMasterWithExecutor");
+        if (shouldFailSave) {
+          throw saveError;
+        }
+        dbRow = { ...rec };
+      }),
+      loadState: async () => ({
+        vehicles: [],
+        drivers: [baseDriver],
+        supplyPairs: [],
+        contracts: [],
+        policies: [],
+        exclusivities: [],
+        disclosureProfiles: [],
+        driverCredentials: [],
+      }),
+      persistChanges: vi.fn(async () => {
+        throw new Error("should not call non-transactional persistChanges");
+      }),
+      reportPersistenceFailure: vi.fn(),
+    };
+    const registryService = new RegulatoryRegistryService(
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      audit,
+      profileService,
+      registryRepository as never,
+    );
+    await registryService.onModuleInit();
+
+    // 1) updateDriverServiceBuckets refreshes profile BEFORE tx, then merges onto locked suspended row.
+    onPrepareProfile = () => {
+      dbRow = {
+        ...dbRow,
+        lifecycleStatus: "suspended" as unknown as "active",
+        workState: "suspended" as unknown as "available",
+        dispatchEligible: false,
+      };
+    };
+    const bucketRes = await registryService.updateDriverServiceBuckets(
+      driverId,
+      { supportedServiceBuckets: ["business_dispatch"] },
+      "req-r14-bkt",
+    );
+    expect(events).toEqual([
+      "prepareProfileAuthority",
+      "tx:begin",
+      "lockDriver:forUpdate",
+      "saveDriverMasterWithExecutor",
+      "tx:commit",
+    ]);
+    expect(bucketRes).toMatchObject({
+      lifecycleStatus: "suspended",
+      workState: "suspended",
+      supportedServiceBuckets: ["business_dispatch"],
+      dispatchEligible: false,
+    });
+    expect(
+      registryService.listDrivers().find((d) => d.driverId === driverId),
+    ).toMatchObject({
+      lifecycleStatus: "suspended",
+      workState: "suspended",
+      supportedServiceBuckets: ["business_dispatch"],
+      dispatchEligible: false,
+    });
+    expect(
+      auditSpy.mock.calls.find(
+        ([entry]) => entry.requestId === "req-r14-bkt",
+      )?.[0],
+    ).toMatchObject({
+      actionName: "update_driver_service_buckets",
+      oldValuesSummary: { supportedServiceBuckets: ["standard_taxi"] },
+      newValuesSummary: {
+        supportedServiceBuckets: ["business_dispatch"],
+        reason: null,
+      },
+    });
+
+    // 2) updateDriverWorkStateFromPersistence merges paused onto locked suspended row.
+    events.length = 0;
+    onPrepareProfile = undefined;
+    const wsRes = await registryService.updateDriverWorkStateFromPersistence(
+      driverId,
+      { workState: "paused" },
+    );
+    expect(wsRes).toMatchObject({
+      lifecycleStatus: "suspended",
+      workState: "paused",
+      supportedServiceBuckets: ["business_dispatch"],
+      dispatchEligible: false,
+    });
+    expect(events).toEqual([
+      "prepareProfileAuthority",
+      "tx:begin",
+      "lockDriver:forUpdate",
+      "saveDriverMasterWithExecutor",
+      "tx:commit",
+    ]);
+
+    // 3) updateDriverLicenses merges prof expiry while keeping concurrent licenseExpiry renewal.
+    events.length = 0;
+    onPrepareProfile = () => {
+      dbRow = { ...dbRow, licenseExpiry: "2031-12-31T00:00:00.000Z" };
+    };
+    const licRes = await registryService.updateDriverLicenses(
+      driverId,
+      { professionalDriverLicenseExpiry: "2032-12-31T00:00:00.000Z" },
+      "req-r14-lic",
+    );
+    expect(licRes).toMatchObject({
+      lifecycleStatus: "suspended",
+      workState: "paused",
+      licenseExpiry: "2031-12-31T00:00:00.000Z",
+      professionalDriverLicenseExpiry: "2032-12-31T00:00:00.000Z",
+    });
+
+    // 4) updateDriverLifecycle merges retired while keeping both renewals.
+    onPrepareProfile = undefined;
+    const lcRes = await registryService.updateDriverLifecycle(
+      driverId,
+      { lifecycleStatus: "retired" },
+      "req-r14-lc",
+    );
+    expect(lcRes).toMatchObject({
+      lifecycleStatus: "retired",
+      workState: "offline",
+      licenseExpiry: "2031-12-31T00:00:00.000Z",
+      professionalDriverLicenseExpiry: "2032-12-31T00:00:00.000Z",
+      dispatchEligible: false,
+    });
+
+    // 5) Rollback leaves in-memory cache unchanged, emits no audit, reports failure once.
+    const beforeFail = registryService
+      .listDrivers()
+      .find((d) => d.driverId === driverId);
+    const auditCountBefore = auditSpy.mock.calls.length;
+    shouldFailSave = true;
+    await expect(
+      registryService.updateDriverServiceBuckets(driverId, {
+        supportedServiceBuckets: ["standard_taxi"],
+      }),
+    ).rejects.toBe(saveError);
+    expect(
+      registryService.listDrivers().find((d) => d.driverId === driverId),
+    ).toEqual(beforeFail);
+    expect(auditSpy.mock.calls.length).toBe(auditCountBefore);
+    expect(registryRepository.reportPersistenceFailure).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(registryRepository.reportPersistenceFailure).toHaveBeenCalledWith(
+      saveError,
+      "update_driver_service_buckets",
+    );
+    shouldFailSave = false;
+
+    // 6) Outer ambient transaction stays isolated from shared cache.
+    const outerToken = { tx: "outer" };
+    activeTxToken = outerToken;
+    const outerRes = await registryService.updateDriverServiceBuckets(
+      driverId,
+      { supportedServiceBuckets: ["standard_taxi"] },
+    );
+    expect(outerRes.supportedServiceBuckets).toEqual(["standard_taxi"]);
+    activeTxToken = undefined;
+    expect(
+      registryService.listDrivers().find((d) => d.driverId === driverId)
+        ?.supportedServiceBuckets,
+    ).toEqual(["business_dispatch"]);
+
+    // 7) Synchronous updateDriverWorkState keeps immediate local return and persists via locked tx.
+    dbRow = {
+      ...dbRow,
+      lifecycleStatus: "suspended" as unknown as "active",
+      supportedServiceBuckets: ["business_dispatch"],
+    };
+    const syncRes = registryService.updateDriverWorkState(driverId, {
+      workState: "paused",
+    });
+    expect(syncRes.workState).toBe("paused");
+    expect(syncRes).not.toHaveProperty("then");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(dbRow).toMatchObject({
+      lifecycleStatus: "suspended",
+      workState: "paused",
+      supportedServiceBuckets: ["business_dispatch"],
+    });
+    expect(registryRepository.persistChanges).not.toHaveBeenCalled();
   });
 });

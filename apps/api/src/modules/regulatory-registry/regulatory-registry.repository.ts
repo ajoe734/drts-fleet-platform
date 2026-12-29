@@ -2225,6 +2225,37 @@ export class RegulatoryRegistryRepository {
     );
   }
 
+  hasDriverMasterWriteTransactionSupport(): boolean {
+    return (
+      this.isEnabled() &&
+      typeof this.databaseService?.withTransaction === "function"
+    );
+  }
+
+  /**
+   * Dedicated ambient transaction boundary for atomic driver master updates.
+   * Delegates to DatabaseService.withTransaction so nested repository calls
+   * reuse the same connection via SAVEPOINT without checking out a second
+   * pool client (safe on max=1 pools).
+   */
+  async withDriverMasterWriteTransaction<T>(
+    work: (client: PoolClient) => Promise<T>,
+  ): Promise<T> {
+    if (!this.isEnabled()) {
+      throw new Error("DATABASE_URL is not configured");
+    }
+    return this.databaseService!.withTransaction((client) => work(client));
+  }
+
+  async saveDriverMasterWithExecutor(
+    driver: DriverRegistryRecord,
+    client: PoolClient,
+  ): Promise<void> {
+    await this.persistChangesInternal(this.getExpiryExecutor(client), {
+      drivers: [driver],
+    });
+  }
+
   /**
    * Dedicated ambient transaction boundary for driver master creation.
    * Delegates to DatabaseService.withTransaction so nested repository writes

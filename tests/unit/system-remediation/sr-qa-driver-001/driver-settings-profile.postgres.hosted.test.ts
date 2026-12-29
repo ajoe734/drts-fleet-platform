@@ -6997,5 +6997,620 @@ describe.skipIf(!baseDatabaseUrl)(
       },
       90_000,
     );
+
+    it(
+      "atomically merges concurrent and interleaved cross-instance driver master writes across max=1 and 2 without losing suspension or renewals",
+      async () => {
+        const previousJwtSecret = process.env.JWT_SECRET;
+        if (!previousJwtSecret) {
+          process.env.JWT_SECRET =
+            "c060_synthetic_test_jwt_secret_minimum_32_characters!";
+        }
+        const suffix = randomUUID().slice(0, 8);
+        const touchedDrivers: string[] = [];
+        const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
+
+        const spawn = async (label: string, maxPoolSize: number) => {
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            label,
+            label,
+            {
+              maxPoolSize,
+              connectionTimeoutMillis: 5_000,
+              persistAudit: true,
+              enableRegistry: true,
+            },
+          );
+          instances.push(instance);
+          const session = new DriverDeviceSessionService(
+            new JwtAuthService(new IdentityRepository(instance.database)),
+            instance.profileService,
+            new DriverDeviceSessionRepository(instance.database),
+            instance.registryService!,
+          );
+          await session.onModuleInit();
+          return { instance, session };
+        };
+
+        const seedAndRebind = async (
+          a: Awaited<ReturnType<typeof spawn>>,
+          b: Awaited<ReturnType<typeof spawn>>,
+          driverId: string,
+        ) => {
+          touchedDrivers.push(driverId);
+          await a.instance.registryController!.createDriver(
+            {
+              driverId,
+              name: "QA Initial",
+              lifecycleStatus: "active",
+              licensesValid: true,
+              supportedServiceBuckets: ["standard_taxi"],
+              licenseExpiry: "2030-12-31T00:00:00.000Z",
+              professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+              taxiDriverRegistrationExpiry: "2030-12-31T00:00:00.000Z",
+            },
+            `r14-init-${driverId}`,
+          );
+          const inv0 = await a.session.issueRegistrationInvitation({
+            driverId,
+          });
+          const reg0 = await a.session.register({
+            activationToken: inv0.activationToken,
+            deviceId: `dev0-${driverId}`,
+            deviceLabel: "Device 0",
+          });
+          await a.instance.profileService.updateProfile(driverId, {
+            name: "QA Confirmed",
+            phone: "test-02",
+          });
+          const inv1 = await b.session.issueRegistrationInvitation({
+            driverId,
+          });
+          const reg1 = await b.session.register({
+            activationToken: inv1.activationToken,
+            deviceId: `dev1-${driverId}`,
+            deviceLabel: "Device 1",
+          });
+          return { reg0, reg1 };
+        };
+
+        const assertConsistentState = async (
+          tag: string,
+          driverId: string,
+          a: Awaited<ReturnType<typeof spawn>>,
+          c: Awaited<ReturnType<typeof spawn>>,
+          reg0Id: string,
+          reg1Id: string,
+          expected: {
+            lifecycleStatus: string;
+            workState: string;
+            allowedWorkStates?: string[];
+            supportedServiceBuckets: string[];
+            licenseExpiry: string;
+            professionalDriverLicenseExpiry: string;
+            dispatchEligible: boolean;
+            bucketAvailability: ["standard_taxi" | "business_dispatch", boolean];
+          },
+          bRespData?: Record<string, unknown>,
+        ) => {
+          const checkWorkState = (
+            src: string,
+            actual: unknown,
+          ) => {
+            if (expected.allowedWorkStates) {
+              expect(
+                expected.allowedWorkStates,
+                `${tag}:${src}.workState(${String(actual)})`,
+              ).toContain(actual);
+            } else {
+              expect(actual, `${tag}:${src}.workState`).toBe(
+                expected.workState,
+              );
+            }
+          };
+          if (bRespData) {
+            expect(bRespData.lifecycleStatus, `${tag}:bResp.lifecycle`).toBe(
+              expected.lifecycleStatus,
+            );
+            checkWorkState("bResp", bRespData.workState);
+            expect(
+              bRespData.supportedServiceBuckets,
+              `${tag}:bResp.buckets`,
+            ).toEqual(expected.supportedServiceBuckets);
+            expect(bRespData.licenseExpiry, `${tag}:bResp.lic`).toBe(
+              expected.licenseExpiry,
+            );
+            expect(
+              bRespData.professionalDriverLicenseExpiry,
+              `${tag}:bResp.prof`,
+            ).toBe(expected.professionalDriverLicenseExpiry);
+            expect(bRespData.dispatchEligible, `${tag}:bResp.eligible`).toBe(
+              expected.dispatchEligible,
+            );
+          }
+          const dbRow =
+            await a.instance.registryRepository!.lockDriver(driverId);
+          expect(dbRow, `${tag}:dbRow`).not.toBeNull();
+          expect(dbRow?.lifecycleStatus, `${tag}:db.lifecycle`).toBe(
+            expected.lifecycleStatus,
+          );
+          checkWorkState("db", dbRow?.workState);
+          expect(dbRow?.supportedServiceBuckets, `${tag}:db.buckets`).toEqual(
+            expected.supportedServiceBuckets,
+          );
+          expect(dbRow?.licenseExpiry, `${tag}:db.lic`).toBe(
+            expected.licenseExpiry,
+          );
+          expect(dbRow?.professionalDriverLicenseExpiry, `${tag}:db.prof`).toBe(
+            expected.professionalDriverLicenseExpiry,
+          );
+
+          const cById = (
+            await c.instance.registryController!.listDrivers(
+              `r14-c-byid-${tag}`,
+              driverId,
+            )
+          ).data.items.find((d) => d.driverId === driverId);
+          const cAll = (
+            await c.instance.registryController!.listDrivers(`r14-c-all-${tag}`)
+          ).data.items.find((d) => d.driverId === driverId);
+          for (const [src, rec] of [
+            ["cById", cById],
+            ["cAll", cAll],
+          ] as const) {
+            expect(rec?.lifecycleStatus, `${tag}:${src}.lifecycle`).toBe(
+              expected.lifecycleStatus,
+            );
+            expect(rec?.workState, `${tag}:${src}.workState`).toBe(
+              dbRow?.workState,
+            );
+            expect(rec?.supportedServiceBuckets, `${tag}:${src}.buckets`).toEqual(
+              expected.supportedServiceBuckets,
+            );
+            expect(rec?.licenseExpiry, `${tag}:${src}.lic`).toBe(
+              expected.licenseExpiry,
+            );
+            expect(
+              rec?.professionalDriverLicenseExpiry,
+              `${tag}:${src}.prof`,
+            ).toBe(expected.professionalDriverLicenseExpiry);
+            expect(rec?.dispatchEligible, `${tag}:${src}.eligible`).toBe(
+              expected.dispatchEligible,
+            );
+          }
+          expect(
+            c.instance.registryService!.getDriverAvailability(
+              driverId,
+              expected.bucketAvailability[0],
+            ),
+            `${tag}:avail`,
+          ).toBe(expected.bucketAvailability[1]);
+
+          const persistedProfile =
+            await c.instance.profileRepository.findByDriverId(driverId);
+          expect(persistedProfile?.name, `${tag}:profile.name`).toBe(
+            "QA Confirmed",
+          );
+          expect(persistedProfile?.phone, `${tag}:profile.phone`).toBe(
+            "test-02",
+          );
+          const bindingStatus = new Map(
+            (persistedProfile?.deviceBindings ?? []).map(
+              (b) => [b.bindingId, b.status] as const,
+            ),
+          );
+          expect(bindingStatus.get(reg0Id), `${tag}:D0`).toBe("revoked");
+          expect(bindingStatus.get(reg1Id), `${tag}:D1`).toBe("active");
+        };
+
+        try {
+          for (const maxPoolSize of [1, 2] as const) {
+            // Part A: Unintercepted Promise.all concurrent cross-instance updates.
+            const concurrentCases = [
+              {
+                key: "conc-susp-buckets-fwd",
+                opA: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverLifecycle(id, {
+                    lifecycleStatus: "suspended",
+                  }),
+                opB: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverServiceBuckets(
+                    id,
+                    { supportedServiceBuckets: ["business_dispatch"] },
+                  ),
+                expected: {
+                  lifecycleStatus: "suspended",
+                  workState: "suspended",
+                  supportedServiceBuckets: ["business_dispatch"],
+                  licenseExpiry: "2030-12-31T00:00:00.000Z",
+                  professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+                  dispatchEligible: false,
+                  bucketAvailability: ["business_dispatch", false] as [
+                    "business_dispatch",
+                    boolean,
+                  ],
+                },
+              },
+              {
+                key: "conc-susp-buckets-rev",
+                opA: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverServiceBuckets(
+                    id,
+                    { supportedServiceBuckets: ["business_dispatch"] },
+                  ),
+                opB: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverLifecycle(id, {
+                    lifecycleStatus: "suspended",
+                  }),
+                expected: {
+                  lifecycleStatus: "suspended",
+                  workState: "suspended",
+                  supportedServiceBuckets: ["business_dispatch"],
+                  licenseExpiry: "2030-12-31T00:00:00.000Z",
+                  professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+                  dispatchEligible: false,
+                  bucketAvailability: ["business_dispatch", false] as [
+                    "business_dispatch",
+                    boolean,
+                  ],
+                },
+              },
+              {
+                key: "conc-two-licenses",
+                opA: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverLicenses(id, {
+                    licenseExpiry: "2031-12-31T00:00:00.000Z",
+                  }),
+                opB: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverLicenses(id, {
+                    professionalDriverLicenseExpiry: "2032-12-31T00:00:00.000Z",
+                  }),
+                expected: {
+                  lifecycleStatus: "active",
+                  workState: "available",
+                  supportedServiceBuckets: ["standard_taxi"],
+                  licenseExpiry: "2031-12-31T00:00:00.000Z",
+                  professionalDriverLicenseExpiry: "2032-12-31T00:00:00.000Z",
+                  dispatchEligible: true,
+                  bucketAvailability: ["standard_taxi", true] as [
+                    "standard_taxi",
+                    boolean,
+                  ],
+                },
+              },
+              {
+                key: "conc-license-buckets",
+                opA: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverLicenses(id, {
+                    licenseExpiry: "2031-12-31T00:00:00.000Z",
+                  }),
+                opB: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverServiceBuckets(
+                    id,
+                    { supportedServiceBuckets: ["business_dispatch"] },
+                  ),
+                expected: {
+                  lifecycleStatus: "active",
+                  workState: "available",
+                  supportedServiceBuckets: ["business_dispatch"],
+                  licenseExpiry: "2031-12-31T00:00:00.000Z",
+                  professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+                  dispatchEligible: true,
+                  bucketAvailability: ["business_dispatch", true] as [
+                    "business_dispatch",
+                    boolean,
+                  ],
+                },
+              },
+              {
+                key: "conc-susp-workstate",
+                opA: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverLifecycle(id, {
+                    lifecycleStatus: "suspended",
+                  }),
+                opB: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverWorkState(id, {
+                    workState: "paused",
+                  }),
+                expected: {
+                  lifecycleStatus: "suspended",
+                  // Either valid serialization order keeps lifecycle suspended:
+                  // paused->suspended yields "suspended"; suspended->paused yields "paused".
+                  workState: "paused",
+                  allowedWorkStates: ["suspended", "paused"],
+                  supportedServiceBuckets: ["standard_taxi"],
+                  licenseExpiry: "2030-12-31T00:00:00.000Z",
+                  professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+                  dispatchEligible: false,
+                  bucketAvailability: ["standard_taxi", false] as [
+                    "standard_taxi",
+                    boolean,
+                  ],
+                },
+              },
+            ];
+            for (const cDef of concurrentCases) {
+              const id = `drv-c060-r14-${cDef.key}-p${maxPoolSize}-${suffix}`;
+              const a = await spawn(`r14-a-${cDef.key}-p${maxPoolSize}`, maxPoolSize);
+              const b = await spawn(`r14-b-${cDef.key}-p${maxPoolSize}`, maxPoolSize);
+              const { reg0, reg1 } = await seedAndRebind(a, b, id);
+              await Promise.all([cDef.opA(a, id), cDef.opB(b, id)]);
+              const c = await spawn(`r14-c-${cDef.key}-p${maxPoolSize}`, maxPoolSize);
+              await assertConsistentState(
+                `${cDef.key}-p${maxPoolSize}`,
+                id,
+                a,
+                c,
+                reg0.bindingId,
+                reg1.bindingId,
+                cDef.expected,
+              );
+            }
+
+            // Part B: Deterministic interleaving on first prepareProfileAuthority(id) (before row lock).
+            const interleavedCases = [
+              {
+                key: "int-susp-buckets",
+                opA: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverLifecycle(id, {
+                    lifecycleStatus: "suspended",
+                  }),
+                verifyA: (row: { lifecycleStatus: string }) =>
+                  row.lifecycleStatus === "suspended",
+                opB: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverServiceBuckets(
+                    id,
+                    { supportedServiceBuckets: ["business_dispatch"] },
+                  ),
+                expected: {
+                  lifecycleStatus: "suspended",
+                  workState: "suspended",
+                  supportedServiceBuckets: ["business_dispatch"],
+                  licenseExpiry: "2030-12-31T00:00:00.000Z",
+                  professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+                  dispatchEligible: false,
+                  bucketAvailability: ["business_dispatch", false] as [
+                    "business_dispatch",
+                    boolean,
+                  ],
+                },
+              },
+              {
+                key: "int-susp-workstate",
+                opA: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverLifecycle(id, {
+                    lifecycleStatus: "suspended",
+                  }),
+                verifyA: (row: { lifecycleStatus: string }) =>
+                  row.lifecycleStatus === "suspended",
+                opB: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverWorkState(id, {
+                    workState: "paused",
+                  }),
+                expected: {
+                  lifecycleStatus: "suspended",
+                  workState: "paused",
+                  supportedServiceBuckets: ["standard_taxi"],
+                  licenseExpiry: "2030-12-31T00:00:00.000Z",
+                  professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+                  dispatchEligible: false,
+                  bucketAvailability: ["standard_taxi", false] as [
+                    "standard_taxi",
+                    boolean,
+                  ],
+                },
+              },
+              {
+                key: "int-renew2031-retired",
+                opA: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverLicenses(id, {
+                    licenseExpiry: "2031-12-31T00:00:00.000Z",
+                  }),
+                verifyA: (row: { licenseExpiry?: string | null | undefined }) =>
+                  row.licenseExpiry === "2031-12-31T00:00:00.000Z",
+                opB: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverLifecycle(id, {
+                    lifecycleStatus: "retired",
+                  }),
+                expected: {
+                  lifecycleStatus: "retired",
+                  workState: "offline",
+                  supportedServiceBuckets: ["standard_taxi"],
+                  licenseExpiry: "2031-12-31T00:00:00.000Z",
+                  professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+                  dispatchEligible: false,
+                  bucketAvailability: ["standard_taxi", false] as [
+                    "standard_taxi",
+                    boolean,
+                  ],
+                },
+              },
+              {
+                key: "int-renew2031-prof2032",
+                opA: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverLicenses(id, {
+                    licenseExpiry: "2031-12-31T00:00:00.000Z",
+                  }),
+                verifyA: (row: { licenseExpiry?: string | null | undefined }) =>
+                  row.licenseExpiry === "2031-12-31T00:00:00.000Z",
+                opB: (x: Awaited<ReturnType<typeof spawn>>, id: string) =>
+                  x.instance.registryController!.updateDriverLicenses(id, {
+                    professionalDriverLicenseExpiry: "2032-12-31T00:00:00.000Z",
+                  }),
+                expected: {
+                  lifecycleStatus: "active",
+                  workState: "available",
+                  supportedServiceBuckets: ["standard_taxi"],
+                  licenseExpiry: "2031-12-31T00:00:00.000Z",
+                  professionalDriverLicenseExpiry: "2032-12-31T00:00:00.000Z",
+                  dispatchEligible: true,
+                  bucketAvailability: ["standard_taxi", true] as [
+                    "standard_taxi",
+                    boolean,
+                  ],
+                },
+              },
+            ];
+            for (const iDef of interleavedCases) {
+              const id = `drv-c060-r14-${iDef.key}-p${maxPoolSize}-${suffix}`;
+              const a = await spawn(`r14-a-${iDef.key}-p${maxPoolSize}`, maxPoolSize);
+              const b = await spawn(`r14-b-${iDef.key}-p${maxPoolSize}`, maxPoolSize);
+              const { reg0, reg1 } = await seedAndRebind(a, b, id);
+              const origPrepare = b.instance.profileService.prepareProfileAuthority.bind(
+                b.instance.profileService,
+              );
+              let fired = false;
+              b.instance.profileService.prepareProfileAuthority = async (
+                targetId: string,
+              ) => {
+                if (!fired && targetId === id) {
+                  fired = true;
+                  await iDef.opA(a, id);
+                  const committed =
+                    await a.instance.registryRepository!.lockDriver(id);
+                  expect(committed).not.toBeNull();
+                  expect(iDef.verifyA(committed!)).toBe(true);
+                }
+                return origPrepare(targetId);
+              };
+              let bResp: { data: unknown };
+              try {
+                bResp = await iDef.opB(b, id);
+              } finally {
+                b.instance.profileService.prepareProfileAuthority = origPrepare;
+              }
+              expect(fired, `${iDef.key}-p${maxPoolSize}:hookFired`).toBe(true);
+              if (iDef.key !== "int-susp-workstate") {
+                const actionName =
+                  iDef.key === "int-susp-buckets"
+                    ? "update_driver_service_buckets"
+                    : iDef.key === "int-renew2031-retired"
+                      ? "update_driver_master_lifecycle"
+                      : "update_driver_licenses";
+                const bAudit = b.instance.audit
+                  .listAuditLogs()
+                  .find(
+                    (entry) =>
+                      entry.resourceId === id &&
+                      entry.actionName === actionName,
+                  );
+                expect(bAudit, `${iDef.key}-p${maxPoolSize}:bAudit`).toBeDefined();
+                if (iDef.key === "int-susp-buckets") {
+                  expect(bAudit?.newValuesSummary).toMatchObject({
+                    supportedServiceBuckets: ["business_dispatch"],
+                  });
+                } else {
+                  expect(bAudit?.newValuesSummary).toMatchObject({
+                    lifecycleStatus: iDef.expected.lifecycleStatus,
+                    workState: iDef.expected.workState,
+                    dispatchEligible: iDef.expected.dispatchEligible,
+                  });
+                }
+              }
+              const c = await spawn(`r14-c-${iDef.key}-p${maxPoolSize}`, maxPoolSize);
+              await assertConsistentState(
+                `${iDef.key}-p${maxPoolSize}`,
+                id,
+                a,
+                c,
+                reg0.bindingId,
+                reg1.bindingId,
+                iDef.expected,
+                bResp.data as Record<string, unknown>,
+              );
+            }
+          }
+
+          // Part C: Sequential cross-instance (forward/reverse) and same-instance parallel controls.
+          const seqExpected = {
+            lifecycleStatus: "suspended",
+            workState: "suspended",
+            supportedServiceBuckets: ["business_dispatch"],
+            licenseExpiry: "2030-12-31T00:00:00.000Z",
+            professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+            dispatchEligible: false,
+            bucketAvailability: ["business_dispatch", false] as [
+              "business_dispatch",
+              boolean,
+            ],
+          };
+          for (const dir of ["ab", "ba", "same"] as const) {
+            const id = `drv-c060-r14-ctrl-${dir}-${suffix}`;
+            const a = await spawn(`r14-ca-${dir}`, 1);
+            const b = await spawn(`r14-cb-${dir}`, 1);
+            const { reg0, reg1 } = await seedAndRebind(a, b, id);
+            if (dir === "ab") {
+              await a.instance.registryController!.updateDriverLifecycle(id, {
+                lifecycleStatus: "suspended",
+              });
+              await b.instance.registryController!.updateDriverServiceBuckets(
+                id,
+                { supportedServiceBuckets: ["business_dispatch"] },
+              );
+            } else if (dir === "ba") {
+              await b.instance.registryController!.updateDriverServiceBuckets(
+                id,
+                { supportedServiceBuckets: ["business_dispatch"] },
+              );
+              await a.instance.registryController!.updateDriverLifecycle(id, {
+                lifecycleStatus: "suspended",
+              });
+            } else {
+              await Promise.all([
+                b.instance.registryController!.updateDriverLifecycle(id, {
+                  lifecycleStatus: "suspended",
+                }),
+                b.instance.registryController!.updateDriverServiceBuckets(id, {
+                  supportedServiceBuckets: ["business_dispatch"],
+                }),
+              ]);
+            }
+            const c = await spawn(`r14-cc-${dir}`, 1);
+            await assertConsistentState(
+              `ctrl-${dir}`,
+              id,
+              a,
+              c,
+              reg0.bindingId,
+              reg1.bindingId,
+              seqExpected,
+            );
+          }
+        } finally {
+          if (touchedDrivers.length > 0 && instances[0]) {
+            await instances[0].database.query(
+              "DELETE FROM iam.driver_refresh_families WHERE driver_id = ANY($1::text[])",
+              [touchedDrivers],
+            );
+            await instances[0].database.query(
+              "DELETE FROM iam.driver_device_bindings WHERE driver_id = ANY($1::text[])",
+              [touchedDrivers],
+            );
+            await instances[0].database.query(
+              "DELETE FROM iam.driver_device_invitations WHERE driver_id = ANY($1::text[])",
+              [touchedDrivers],
+            );
+            await instances[0].database.query(
+              "DELETE FROM reg.phase1_registry_drivers WHERE driver_id = ANY($1::text[])",
+              [touchedDrivers],
+            );
+            await instances[0].database.query(
+              "DELETE FROM ops.phase1_driver_profiles WHERE driver_id = ANY($1::text[])",
+              [touchedDrivers],
+            );
+          }
+          for (const instance of instances) {
+            await instance.close();
+          }
+          if (previousJwtSecret === undefined) {
+            delete process.env.JWT_SECRET;
+          } else {
+            process.env.JWT_SECRET = previousJwtSecret;
+          }
+        }
+      },
+      120_000,
+    );
   },
 );
