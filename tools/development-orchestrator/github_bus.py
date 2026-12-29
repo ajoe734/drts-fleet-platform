@@ -1112,6 +1112,81 @@ def _bus_entry_references_pr(entry: dict[str, Any], pr_number: int, head_sha: st
     return bool(_pre_approval_run_ids_for(entry, pr_number, head_sha))
 
 
+def _current_generation_approval_at(task: dict[str, Any], *, head_sha: str) -> datetime | None:
+    """Return the latest canonical approve receipt timestamp for the current candidate generation."""
+    generation = str(task.get("candidate_generation") or "").strip()
+    reviewer = str(task.get("reviewer") or "").strip()
+    outcomes = task.get("worker_outcomes")
+    if not generation or not reviewer or not isinstance(outcomes, dict):
+        return None
+    latest_approve_at: datetime | None = None
+    for receipt in outcomes.values():
+        if not isinstance(receipt, dict):
+            continue
+        if (
+            receipt.get("command") != "approve"
+            or receipt.get("outcome") != "advanced"
+            or receipt.get("role") != "reviewer"
+            or receipt.get("agent") != reviewer
+            or str(receipt.get("candidate_sha") or "").strip() != head_sha
+            or str(receipt.get("candidate_generation") or "").strip() != generation
+        ):
+            continue
+        r_at = _parse_iso_utc(receipt.get("at"))
+        if r_at is None:
+            return None
+        if latest_approve_at is None or r_at > latest_approve_at:
+            latest_approve_at = r_at
+    return latest_approve_at
+
+
+def _own_post_approval_exclusions(
+    observation: dict[str, Any],
+    *,
+    head_sha: str,
+    head_branch: str,
+    own_excluded: set[int],
+    approved_at: datetime | None,
+) -> set[int] | None:
+    """Return pre-approval exclusions when both mandatory workflows ran strictly after approval."""
+    if approved_at is None:
+        return None
+    workflow_runs = observation.get("workflowRuns")
+    if not isinstance(workflow_runs, list) or not workflow_runs:
+        return None
+    rollup = observation.get("statusCheckRollup")
+    draft_run_ids = _draft_checkpoint_run_ids(rollup) if isinstance(rollup, list) else set()
+    pre_approval_by_time: set[int] = set()
+    post_approval_workflows: set[str] = set()
+    for run in workflow_runs:
+        if not isinstance(run, dict):
+            continue
+        rid = run.get("id")
+        if not _is_positive_int(rid):
+            continue
+        if run.get("event") != "pull_request" or str(run.get("head_sha") or "").strip() != head_sha:
+            continue
+        created_at = _parse_iso_utc(run.get("created_at"))
+        if created_at is None or created_at <= approved_at:
+            pre_approval_by_time.add(rid)
+            continue
+        if rid in own_excluded or rid in draft_run_ids:
+            continue
+        if run.get("head_branch") != head_branch:
+            continue
+        pull_requests = run.get("pull_requests")
+        if not isinstance(pull_requests, list):
+            continue
+        if pull_requests and not _matches_dev_pr_link(pull_requests, observation):
+            continue
+        for wf, path, _, _ in DEV_CI_WORKFLOWS:
+            if _matches_workflow_spec(run, wf, path):
+                post_approval_workflows.add(wf)
+    if post_approval_workflows != {wf for wf, _, _, _ in DEV_CI_WORKFLOWS}:
+        return None
+    return own_excluded | pre_approval_by_time
+
+
 def _resolve_merged_pr_ci_provenance(
     config: dict[str, Any] | None,
     bus_state: dict[str, Any],
@@ -1211,6 +1286,17 @@ def _resolve_merged_pr_ci_provenance(
             fail_closed_excluded, None, False,
             [f"receiving task missing: {', '.join(recv_missing)}"],
         )
+
+    own_approved_at = _current_generation_approval_at(task, head_sha=head_sha)
+    own_post_approval_excluded = _own_post_approval_exclusions(
+        observation,
+        head_sha=head_sha,
+        head_branch=head_branch,
+        own_excluded=own_excluded,
+        approved_at=own_approved_at,
+    )
+    if own_post_approval_excluded is not None:
+        return _MergedDeliveryProvenance(own_post_approval_excluded, None, False, [])
 
     valid_origins: list[tuple[str, set[int]]] = []
     best_missing: list[str] | None = None

@@ -11580,6 +11580,194 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
         self._assert_merged_receipt(obs, runs, self._merged_gate_evidence(obs, runs), accepted=True)
 
+    def _approved_receipt_task(self, *, approved_at: str | None = "2026-12-26T17:09:00Z", **overrides: Any) -> dict[str, Any]:
+        task = self._task(
+            status="integrating",
+            reviewed_sha=self.SHA1,
+            required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+        )
+        if approved_at is None:
+            task["worker_outcomes"] = {}
+        else:
+            task["worker_outcomes"] = {
+                "approve-1": {
+                    "command": "approve",
+                    "outcome": "advanced",
+                    "agent": "Codex",
+                    "role": "reviewer",
+                    "candidate_sha": self.SHA1,
+                    "candidate_generation": "gen-1",
+                    "at": approved_at,
+                }
+            }
+        task.update(overrides)
+        return task
+
+    def _drop_run_pr_links_and_gate_replies(
+        self, obs: dict[str, Any], runs: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        full_runs = [run for run in runs if run["id"] in (9201, 9202)]
+        for run in runs:
+            run["pull_requests"] = []
+        return self._merged_gate_evidence(obs, full_runs)
+
+    def test_merged_pr_own_post_approval_ci_without_trigger_with_listed_drafts_and_peers(self) -> None:
+        h = self.harness
+        cases = (
+            ("s1_single_listed_drafts", None, "2026-12-26T17:09:00Z", "2026-12-26T17:10:00Z", True),
+            ("m1_peer_in_progress", "in_progress", "2026-12-26T17:09:00Z", "2026-12-26T17:10:00Z", True),
+            ("m2_peer_blocked", "blocked", "2026-12-26T17:09:00Z", "2026-12-26T17:10:00Z", True),
+            ("missing_approval_receipt", None, None, "2026-12-26T17:10:00Z", False),
+            ("empty_approval_timestamp", None, "", "2026-12-26T17:10:00Z", False),
+            ("run_not_after_approval", None, "2026-12-26T17:09:00Z", "2026-12-26T17:09:00Z", False),
+        )
+        for label, peer_status, approved_at, ci_created_at, accepted in cases:
+            with self.subTest(case=label):
+                self._reset_harness()
+                own = self._approved_receipt_task(approved_at=approved_at)
+                tasks = [own]
+                if peer_status is not None:
+                    tasks.append(self._task(
+                        id="PEER-TASK",
+                        title="PEER-TASK",
+                        owner="Claude",
+                        reviewer="Codex",
+                        status=peer_status,
+                        reviewed_sha=None,
+                        candidate_generation="gen-peer",
+                        candidate_review_handoff={
+                            "owner": "Claude",
+                            "reviewer": "Codex",
+                            "candidate_sha": self.SHA1,
+                            "candidate_branch": self.BRANCH,
+                            "candidate_generation": "gen-peer",
+                        },
+                    ))
+                h.write_tasks(tasks)
+                state = github_bus.default_bus_state()
+                state["tasks"][self.TASK] = {
+                    "pre_approval_run_ids": {f"{self.PR}:{self.SHA1}": [9101, 9102]},
+                }
+                github_bus.save_bus_state(h.config, state)
+                obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=True)
+                for run in runs:
+                    if run["id"] == 9201:
+                        run["created_at"] = ci_created_at
+                replies = self._drop_run_pr_links_and_gate_replies(obs, runs)
+                obs.update(
+                    state="MERGED",
+                    mergeCommit={"oid": self.SHA2},
+                    mergeStateStatus="UNKNOWN",
+                    mergedAt="2026-12-26T17:45:00Z",
+                )
+                h.queue_view(self.PR, *([copy.deepcopy(obs)] * 6))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(runs)}] * 6))
+                for path, payload in replies.items():
+                    h.queue_api(path, *([copy.deepcopy(payload)] * 6))
+                h.sync()
+                self.assertIsNone(github_bus.load_bus_state(h.config)["last_error"])
+                card = h.read_task(self.TASK)
+                self.assertEqual(
+                    (card["status"], card["ci_status"], card.get("merge_sha")),
+                    ("acceptance", "success", self.SHA2) if accepted else ("integrating", "running", None),
+                )
+                if peer_status is not None:
+                    peer = h.read_task("PEER-TASK")
+                    self.assertEqual(peer["status"], peer_status)
+                    self.assertNotIn("merge_sha", peer)
+                self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
+    def test_merged_pr_own_post_approval_ci_survives_ready_timeout_and_abort(self) -> None:
+        h = self.harness
+        cases = (
+            ("s3_timeout", github_bus.GitHubBusOffline("GitHub CLI timed out after 8s while running: gh pr ready")),
+            ("s3_killed", KeyboardInterrupt()),
+        )
+        for label, exc in cases:
+            with self.subTest(case=label):
+                self._reset_harness()
+                acc = {"required_acceptance": ["same_sha_independent_review_ci_dev_merge"]}
+                h.write_tasks([self._task(**acc)])
+                draft_obs, draft_runs = self._draft_fast_ci(self.SHA1, is_draft=True)
+
+                def queue(obs_item: dict[str, Any], run_items: list[dict[str, Any]], count: int = 5) -> None:
+                    h.view_scripts.clear()
+                    h.actions_scripts.clear()
+                    h.queue_view(self.PR, *([copy.deepcopy(obs_item)] * count))
+                    h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(run_items)}] * count))
+
+                # Round 1: observe draft runs before approval.
+                queue(draft_obs, draft_runs)
+                h.sync()
+                entry = github_bus.load_bus_state(h.config)["tasks"][self.TASK]
+                self.assertEqual(entry["pre_approval_run_ids"][f"{self.PR}:{self.SHA1}"], [9101, 9102])
+
+                # Round 2: approve task, then `gh pr ready` times out or supervisor is killed before saving.
+                h.write_tasks([self._approved_receipt_task()])
+                real_run_gh = github_bus.run_gh
+                ready_seen: list[list[str]] = []
+
+                def failing_ready(args: list[str], *a: Any, **kw: Any) -> Any:
+                    if args[:2] == ["pr", "ready"]:
+                        ready_seen.append(args)
+                        raise exc
+                    return real_run_gh(args, *a, **kw)
+
+                queue(draft_obs, draft_runs)
+                with mock.patch.object(github_bus, "run_gh", side_effect=failing_ready):
+                    if isinstance(exc, KeyboardInterrupt):
+                        with self.assertRaises(KeyboardInterrupt):
+                            h.sync()
+                    else:
+                        h.sync()
+                self.assertEqual(len(ready_seen), 1)
+                state = github_bus.load_bus_state(h.config)
+                self.assertIsNone(state["tasks"][self.TASK].get("full_ci_trigger"))
+                if label == "s3_timeout":
+                    self.assertIsNotNone(state.get("offline_until"))
+                    self.assertIsNotNone(state["tasks"][self.TASK].get("full_ci_attested"))
+                    state["offline_until"] = None
+                    github_bus.save_bus_state(h.config, state)
+
+                # Round 3: PR is already ready with full CI passing; bus requests auto-merge without trigger.
+                full_obs, full_runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+                combined_obs = copy.deepcopy(full_obs)
+                combined_obs["statusCheckRollup"] = (
+                    copy.deepcopy(draft_obs["statusCheckRollup"]) + combined_obs["statusCheckRollup"]
+                )
+                combined_runs = copy.deepcopy(draft_runs) + copy.deepcopy(full_runs)
+                h.merge_calls.clear()
+                queue(combined_obs, combined_runs)
+                h.sync()
+                self.assertEqual(h.read_task(self.TASK)["ci_status"], "success")
+                self.assertEqual(len(h.merge_calls), 1)
+                self.assertIsNone(github_bus.load_bus_state(h.config)["tasks"][self.TASK].get("full_ci_trigger"))
+
+                # Round 4: PR is merged with draft runs still listed and PR links dropped.
+                merged_obs = copy.deepcopy(combined_obs)
+                merged_obs.update(
+                    state="MERGED",
+                    mergeCommit={"oid": self.SHA2},
+                    mergeStateStatus="UNKNOWN",
+                    mergedAt="2026-12-26T17:45:00Z",
+                )
+                merged_runs = copy.deepcopy(combined_runs)
+                replies = self._drop_run_pr_links_and_gate_replies(merged_obs, merged_runs)
+                h.api_scripts.clear()
+                h.merge_calls.clear()
+                h.ready_calls.clear()
+                queue(merged_obs, merged_runs, count=4)
+                for path, payload in replies.items():
+                    h.queue_api(path, *([copy.deepcopy(payload)] * 4))
+                h.sync()
+                self.assertIsNone(github_bus.load_bus_state(h.config)["last_error"])
+                card = h.read_task(self.TASK)
+                self.assertEqual(
+                    (card["status"], card["ci_status"], card.get("merge_sha")),
+                    ("acceptance", "success", self.SHA2),
+                )
+                self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
     def _approved_merged_inputs(self, *, linked=(), ci_attempt=1):
         self._reset_harness()
         self.harness.write_tasks([self._task(
@@ -15406,3 +15594,37 @@ class MergedDeliveryOriginalCiProvenanceTests(unittest.TestCase):
             repo=self.REPO,
         )
         self.assertTrue({self.CI_RUN, self.INTEG_RUN}.issubset(excluded))
+
+    def test_receiver_pre_approval_runs_still_require_original_delivery_trigger(self) -> None:
+        cases = (
+            ("g1_receiver_drafts_orig_valid", list(self.DRAFT_IDS), False, True),
+            ("g2_receiver_drafts_orig_no_trigger", list(self.DRAFT_IDS), True, False),
+            ("g3_receiver_no_record_orig_no_trigger", None, True, False),
+            ("g4_receiver_full_runs_orig_no_trigger", [*self.DRAFT_IDS, self.CI_RUN, self.INTEG_RUN], True, False),
+        )
+        for label, recv_pre, drop_trigger, accepted in cases:
+            with self.subTest(case=label):
+                h = self.harness
+                bus_state = self._base_bus_state()
+                key = f"{self.PR}:{self.HEAD_SHA}"
+                recv_entry = bus_state["tasks"][self.RECV_TASK]
+                if recv_pre is None:
+                    recv_entry.pop("pre_approval_run_ids", None)
+                else:
+                    recv_entry["pre_approval_run_ids"] = {key: list(recv_pre)}
+                if drop_trigger:
+                    bus_state["tasks"][self.ORIG_TASK].pop("full_ci_trigger", None)
+                h.write_tasks([self._orig_task(), self._recv_task()])
+                github_bus.save_bus_state(h.config, bus_state)
+                obs, runs, replies = self._merged_obs_and_evidence()
+                self._run_sync(obs, runs, replies, repeat_views=2)
+                card = h.read_task(self.RECV_TASK)
+                if accepted:
+                    self.assertEqual(
+                        (card["status"], card["ci_status"], card.get("merge_sha")),
+                        ("done", "success", self.MERGE_SHA),
+                    )
+                else:
+                    self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+                    self.assertNotIn("merge_sha", card)
+                    self.assertIn("original delivery trigger record", card["next"])
