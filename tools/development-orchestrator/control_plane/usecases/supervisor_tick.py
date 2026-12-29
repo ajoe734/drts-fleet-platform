@@ -108,17 +108,31 @@ def _runtime_revision(config: dict[str, Any]) -> tuple[int, int] | None:
 
 
 def _apply_external_changes(
-    state: dict[str, Any], before: dict[str, Any], latest: dict[str, Any]
+    state: dict[str, Any], before: dict[str, Any], latest: dict[str, Any],
+    path: tuple[str, ...] = (),
 ) -> None:
     """Apply only other writers' edits, preserving local dispatch and CI results."""
-    for key in before.keys() - latest.keys():
-        state.pop(key, None)
-    for key, value in latest.items():
-        if key in before and before[key] == value:
+    missing = object()
+    for key in before | latest:
+        # Only this runner advances the live tick. Other supervisor fields
+        # (such as mode_switch_requested) still accept operator edits.
+        if path == ("supervisor",) and key == "tick":
             continue
-        if (isinstance(value, dict) and isinstance(before.get(key), dict)
-                and isinstance(state.get(key), dict)):
-            _apply_external_changes(state[key], before[key], value)
+        old = before.get(key, missing)
+        value = latest.get(key, missing)
+        if value == old:
+            continue
+        local = state.get(key, missing)
+        if value is missing:
+            # External pruning can race with renewal of the same guard.
+            if local == old:
+                del state[key]
+        elif path == ("queue", "events") and local != old:
+            # Reload reconstructs records from the queue file. Keep a local
+            # attempt's status, counters and retry deadline together.
+            continue
+        elif isinstance(value, dict) and isinstance(old, dict) and isinstance(local, dict):
+            _apply_external_changes(local, old, value, (*path, key))
         else:
             state[key] = deepcopy(value)
 
