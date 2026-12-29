@@ -337,7 +337,7 @@
       {
         "type": "function",
         "name": "prepare_booking",
-        "description": "Validate serviceability, capacity, and pricing to build a non-mutating booking proposal (on-demand or scheduled). Does not create an order or start confirmation.",
+        "description": "Validate serviceability, capacity, and pricing to build a non-mutating booking proposal (on-demand or scheduled). Does not create an order or start confirmation. Use mode=scheduled with pickup_at and time_zone whenever the caller mentions a future date, a future clock time, or a reservation (預約); use mode=on_demand only when the caller asks to depart now or immediately (現在/馬上); if timing is unclear, ask the caller first instead of defaulting to on_demand.",
         "parameters": {
           "type": "object",
           "properties": {

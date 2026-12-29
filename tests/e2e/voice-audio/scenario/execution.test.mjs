@@ -562,7 +562,7 @@ test("all 86 genuine inputs retain material gaps and stop without observations",
     ]);
   }
   assert.equal(blocked, 36);
-  assert.equal(missing, 51);
+  assert.equal(missing, 50);
   // The published per-case table is the gap list the original card consumes.
   const [, section] = readFileSync(
     new URL("execution.md", import.meta.url),
@@ -579,6 +579,26 @@ test("all 86 genuine inputs retain material gaps and stop without observations",
         .map((cell) => cell.trim()),
     );
   assert.deepEqual(documented, table);
+});
+
+// Its two turns are two calls. Only the second one has a recording.
+test("G09 does not dial for its shuttle call while the taxi call has no recording", async () => {
+  const plan = compileCase("VA-G09", realIndex);
+  assert.deepEqual(
+    plan.media_plan.map(({ turn_id }) => turn_id),
+    ["utt_g09_02"],
+  );
+  const d = driver("VA-G09", {
+    index: realIndex,
+    replay: () => assert.fail("a source was subscribed"),
+  });
+  const result = await d.done;
+  assert.equal(result.reason, "missing_material");
+  assert.deepEqual(
+    result.gaps.map(({ step, turn_id }) => [step, turn_id]),
+    [[1, "utt_g09_01"]],
+  );
+  assert.deepEqual([result.commands, d.sent], [[], []]);
 });
 
 for (const [id, ...turns] of [

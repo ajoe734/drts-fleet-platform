@@ -2,10 +2,10 @@
 
 import Link from "next/link";
 import {
-  startTransition,
   useDeferredValue,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type CSSProperties,
   type FormEvent,
@@ -31,6 +31,7 @@ type ForwardedFilter =
   | "sync_failed"
   | "terminal";
 type ActionMode = "sync" | "fallback" | "error" | "reconcile";
+type SubmittingAction = { mode: ActionMode; requestSeq: number };
 type BadgeVariant = "green" | "red" | "yellow" | "blue" | "gray" | "orange";
 
 type ForwardedOrderBoardProps = {
@@ -75,12 +76,31 @@ const FILTER_ORDER: ForwardedFilter[] = [
   "terminal",
 ];
 const COMMON_NATIVE_STATUS_OPTIONS = [
-  "offer_pending",
-  "accept_pending",
-  "on_trip",
-  "taken",
-  "cancelled",
+  "confirmed_by_platform",
+  "completed",
+  "lost_race",
+  "cancelled_by_platform",
 ];
+
+const EMPTY_SYNC_DRAFT: SyncDraft = { nativeStatus: "", payloadJson: "" };
+const EMPTY_MANUAL_FALLBACK_DRAFT: ManualFallbackDraft = {
+  reason: "",
+  requestedBy: "ops-console",
+  notes: "",
+};
+const EMPTY_SYNC_ERROR_DRAFT: SyncErrorDraft = {
+  errorCode: "",
+  errorMessage: "",
+  retryable: true,
+  nativeStatus: "",
+  manualFallbackReason: "",
+};
+const EMPTY_RECONCILIATION_DRAFT: ReconciliationDraft = {
+  nativeStatus: "",
+  mismatchCount: "0",
+  notes: "",
+  payloadJson: "",
+};
 
 function sortOrders(orders: ForwardedOrderRecord[]) {
   return [...orders].sort((left, right) =>
@@ -102,9 +122,208 @@ function sortReconciliationIssues(issues: ForwarderReconciliationIssue[]) {
   );
 }
 
+function resolveOrderOfferEpoch(order: ForwardedOrderRecord): number {
+  const persistedEpoch =
+    typeof order.offerEpoch === "number" &&
+    Number.isFinite(order.offerEpoch) &&
+    order.offerEpoch > 0
+      ? order.offerEpoch
+      : 0;
+  const maxAuditEpoch = (order.driverActionAudits ?? []).reduce(
+    (max, entry) =>
+      typeof entry.offerEpoch === "number" && entry.offerEpoch > max
+        ? entry.offerEpoch
+        : max,
+    0,
+  );
+  return Math.max(
+    persistedEpoch,
+    maxAuditEpoch,
+    order.status !== "received" ? 1 : 0,
+  );
+}
+
+const NATIVE_TO_MIRROR_STATUS: Record<string, ForwardedOrderStatus> = {
+  confirmed_by_platform: "confirmed_by_platform",
+  completed: "completed_synced",
+  lost_race: "lost_race",
+  cancelled_by_platform: "cancelled_by_platform",
+};
+
+function resolveEffectiveOrderNativeStatus(
+  order: ForwardedOrderRecord,
+): string | null {
+  if (order.status === "broadcasted" || order.status === "received") {
+    return null;
+  }
+  const raw = order.lastNativeStatus?.trim() || null;
+  if (order.status !== "sync_failed") {
+    return raw;
+  }
+  const recordedOutcome =
+    typeof order.lastSyncError?.payload?.recordedPlatformOutcome === "string"
+      ? (order.lastSyncError.payload
+          .recordedPlatformOutcome as ForwardedOrderStatus)
+      : null;
+  if (!recordedOutcome) {
+    return null;
+  }
+  if (raw && NATIVE_TO_MIRROR_STATUS[raw] === recordedOutcome) {
+    return raw;
+  }
+  return recordedOutcome === "completed_synced" ? "completed" : recordedOutcome;
+}
+
+function orderRevisionKey(order: ForwardedOrderRecord): string {
+  return JSON.stringify([
+    order.mirrorOrderId,
+    resolveOrderOfferEpoch(order),
+    order.updatedAt,
+    order.status,
+    resolveEffectiveOrderNativeStatus(order),
+    order.lastSyncError?.nativeStatus ?? null,
+    order.acceptedDriverId ?? null,
+    order.manualFallback.required,
+    order.reconciliationJob?.reconciliationJobId ?? null,
+    order.reconciliationJob?.status ?? null,
+    order.lastSyncError?.failedAt ?? null,
+  ]);
+}
+
+function compareOrderRevision(
+  left: ForwardedOrderRecord,
+  right: ForwardedOrderRecord,
+): number {
+  const epochDiff =
+    resolveOrderOfferEpoch(left) - resolveOrderOfferEpoch(right);
+  if (epochDiff !== 0) {
+    return epochDiff;
+  }
+  return left.updatedAt.localeCompare(right.updatedAt);
+}
+
+type BoardSnapshot = {
+  orders: ForwardedOrderRecord[];
+  adapterHealth: AdapterHealthRecord[];
+  reconciliationIssues: ForwarderReconciliationIssue[];
+};
+
+function mergeBoardSnapshot(
+  current: BoardSnapshot,
+  incoming: BoardSnapshot,
+): BoardSnapshot {
+  const currentOrdersById = new Map(
+    current.orders.map((order) => [order.mirrorOrderId, order]),
+  );
+  const incomingOrderIds = new Set<string>();
+  const mergedOrders: ForwardedOrderRecord[] = [];
+  let hasOlderOrder = false;
+  let incomingMaxUpdatedAt = "";
+
+  for (const inc of incoming.orders) {
+    incomingOrderIds.add(inc.mirrorOrderId);
+    if (inc.updatedAt > incomingMaxUpdatedAt) {
+      incomingMaxUpdatedAt = inc.updatedAt;
+    }
+    const cur = currentOrdersById.get(inc.mirrorOrderId);
+    if (cur) {
+      const cmp = compareOrderRevision(inc, cur);
+      if (cmp < 0) {
+        mergedOrders.push(cur);
+        hasOlderOrder = true;
+        continue;
+      }
+      if (cmp === 0 && orderRevisionKey(inc) === orderRevisionKey(cur)) {
+        mergedOrders.push(cur);
+        continue;
+      }
+    }
+    mergedOrders.push(inc);
+  }
+
+  for (const cur of current.orders) {
+    if (
+      !incomingOrderIds.has(cur.mirrorOrderId) &&
+      (hasOlderOrder ||
+        (incoming.orders.length > 0 && cur.updatedAt > incomingMaxUpdatedAt))
+    ) {
+      mergedOrders.push(cur);
+    }
+  }
+
+  const sortedOrders = sortOrders(mergedOrders);
+  const mergedOrdersById = new Map(
+    sortedOrders.map((order) => [order.mirrorOrderId, order]),
+  );
+
+  const currentHealthByPlatform = new Map(
+    current.adapterHealth.map((item) => [item.platformCode, item]),
+  );
+  const mergedHealth: AdapterHealthRecord[] = [];
+  const incomingPlatforms = new Set<string>();
+  for (const inc of incoming.adapterHealth) {
+    incomingPlatforms.add(inc.platformCode);
+    const cur = currentHealthByPlatform.get(inc.platformCode);
+    if (
+      cur?.lastCheckedAt &&
+      inc.lastCheckedAt &&
+      inc.lastCheckedAt < cur.lastCheckedAt
+    ) {
+      mergedHealth.push(cur);
+    } else {
+      mergedHealth.push(inc);
+    }
+  }
+  for (const cur of current.adapterHealth) {
+    if (!incomingPlatforms.has(cur.platformCode) && hasOlderOrder) {
+      mergedHealth.push(cur);
+    }
+  }
+
+  const isQueuedIssue = (issue: ForwarderReconciliationIssue) => {
+    const order = mergedOrdersById.get(issue.mirrorOrderId);
+    if (!order) return true;
+    return (
+      order.reconciliationJob?.status === "queued" &&
+      order.reconciliationJob.reconciliationJobId ===
+        issue.reconciliationJob.reconciliationJobId
+    );
+  };
+
+  const mergedIssuesById = new Map<string, ForwarderReconciliationIssue>();
+  const primaryIssues = hasOlderOrder
+    ? current.reconciliationIssues
+    : incoming.reconciliationIssues;
+  const secondaryIssues = hasOlderOrder
+    ? incoming.reconciliationIssues
+    : current.reconciliationIssues;
+
+  for (const issue of primaryIssues) {
+    if (isQueuedIssue(issue)) {
+      mergedIssuesById.set(issue.mirrorOrderId, issue);
+    }
+  }
+  for (const issue of secondaryIssues) {
+    if (!mergedIssuesById.has(issue.mirrorOrderId) && isQueuedIssue(issue)) {
+      if (hasOlderOrder || mergedOrdersById.has(issue.mirrorOrderId)) {
+        mergedIssuesById.set(issue.mirrorOrderId, issue);
+      }
+    }
+  }
+
+  return {
+    orders: sortedOrders,
+    adapterHealth: sortAdapterHealth(mergedHealth),
+    reconciliationIssues: sortReconciliationIssues([
+      ...mergedIssuesById.values(),
+    ]),
+  };
+}
+
 function isTerminalStatus(status: ForwardedOrderStatus) {
   return (
     status === "confirmed_by_platform" ||
+    status === "completed_synced" ||
     status === "lost_race" ||
     status === "cancelled_by_platform"
   );
@@ -493,34 +712,92 @@ export function ForwardedOrderBoard({
   const deferredSearch = useDeferredValue(searchValue.trim().toLowerCase());
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [actionMode, setActionMode] = useState<ActionMode | null>(null);
-  const [loadingAction, setLoadingAction] = useState<
-    ActionMode | "refresh" | null
-  >(null);
-  const [syncDraft, setSyncDraft] = useState<SyncDraft>({
-    nativeStatus: "",
-    payloadJson: "",
-  });
+  const [draftTarget, setDraftTarget] = useState<{
+    mode: ActionMode;
+    mirrorOrderId: string;
+    revisionKey: string;
+  } | null>(null);
+  const [submittingByOrderId, setSubmittingByOrderId] = useState<
+    Record<string, SubmittingAction>
+  >({});
+  const [refreshing, setRefreshing] = useState(false);
+  const ordersRef = useRef<ForwardedOrderRecord[]>(orders);
+  const adapterHealthRef = useRef<AdapterHealthRecord[]>(adapterHealth);
+  const reconciliationIssuesRef =
+    useRef<ForwarderReconciliationIssue[]>(reconciliationIssues);
+  const didSyncInitialPropsRef = useRef(false);
+  const prevFocusOrderIdRef = useRef<string | undefined>(focusOrderId);
+  const selectedOrderIdRef = useRef<string | null>(selectedOrderId);
+  const selectionVersionRef = useRef(0);
+  const refreshSeqRef = useRef(0);
+  const foregroundRefreshCountRef = useRef(0);
+  const submitSeqRef = useRef(0);
+  const submittingByOrderIdRef = useRef<Record<string, SubmittingAction>>({});
+  const [syncDraft, setSyncDraft] = useState<SyncDraft>(EMPTY_SYNC_DRAFT);
   const [manualFallbackDraft, setManualFallbackDraft] =
-    useState<ManualFallbackDraft>({
-      reason: "",
-      requestedBy: "ops-console",
-      notes: "",
-    });
-  const [syncErrorDraft, setSyncErrorDraft] = useState<SyncErrorDraft>({
-    errorCode: "",
-    errorMessage: "",
-    retryable: true,
-    nativeStatus: "",
-    manualFallbackReason: "",
-  });
+    useState<ManualFallbackDraft>(EMPTY_MANUAL_FALLBACK_DRAFT);
+  const [syncErrorDraft, setSyncErrorDraft] = useState<SyncErrorDraft>(
+    EMPTY_SYNC_ERROR_DRAFT,
+  );
   const [reconciliationDraft, setReconciliationDraft] =
-    useState<ReconciliationDraft>({
-      nativeStatus: "",
-      mismatchCount: "0",
-      notes: "",
-      payloadJson: "",
+    useState<ReconciliationDraft>(EMPTY_RECONCILIATION_DRAFT);
+
+  function beginOrderSubmit(mirrorOrderId: string, mode: ActionMode): number {
+    const requestSeq = ++submitSeqRef.current;
+    const nextEntry: SubmittingAction = { mode, requestSeq };
+    submittingByOrderIdRef.current = {
+      ...submittingByOrderIdRef.current,
+      [mirrorOrderId]: nextEntry,
+    };
+    setSubmittingByOrderId((current) => ({
+      ...current,
+      [mirrorOrderId]: nextEntry,
+    }));
+    return requestSeq;
+  }
+
+  function endOrderSubmit(mirrorOrderId: string, requestSeq: number) {
+    if (
+      submittingByOrderIdRef.current[mirrorOrderId]?.requestSeq === requestSeq
+    ) {
+      const next = { ...submittingByOrderIdRef.current };
+      delete next[mirrorOrderId];
+      submittingByOrderIdRef.current = next;
+    }
+    setSubmittingByOrderId((current) => {
+      if (current[mirrorOrderId]?.requestSeq !== requestSeq) {
+        return current;
+      }
+      const next = { ...current };
+      delete next[mirrorOrderId];
+      return next;
     });
+  }
+
+  function resetDrafts() {
+    setSyncDraft(EMPTY_SYNC_DRAFT);
+    setManualFallbackDraft(EMPTY_MANUAL_FALLBACK_DRAFT);
+    setSyncErrorDraft(EMPTY_SYNC_ERROR_DRAFT);
+    setReconciliationDraft(EMPTY_RECONCILIATION_DRAFT);
+  }
+
+  function closeActionForm() {
+    setDraftTarget(null);
+    resetDrafts();
+  }
+
+  function selectOrder(nextOrderId: string | null) {
+    if (nextOrderId === selectedOrderIdRef.current) {
+      return;
+    }
+    selectionVersionRef.current += 1;
+    selectedOrderIdRef.current = nextOrderId;
+    setSelectedOrderId(nextOrderId);
+    setDraftTarget(null);
+    resetDrafts();
+    setError(null);
+    setNotice(null);
+  }
 
   const metrics = useMemo(() => {
     const active = orders.filter(
@@ -565,7 +842,7 @@ export function ForwardedOrderBoard({
         order.platformCode,
         getPlatformDisplayName(order.platformCode) ?? "",
         order.acceptedDriverId ?? "",
-        order.lastNativeStatus ?? "",
+        resolveEffectiveOrderNativeStatus(order) ?? "",
         ...order.candidateDriverIds,
       ]
         .join(" ")
@@ -581,6 +858,91 @@ export function ForwardedOrderBoard({
     [orders, selectedOrderId],
   );
 
+  // A row change or a newer server revision must not inherit a pending form.
+  const actionMode =
+    draftTarget &&
+    selectedOrder?.mirrorOrderId === draftTarget.mirrorOrderId &&
+    orderRevisionKey(selectedOrder) === draftTarget.revisionKey
+      ? draftTarget.mode
+      : null;
+
+  const selectedOrderSubmitting = selectedOrder
+    ? (submittingByOrderId[selectedOrder.mirrorOrderId] ?? null)
+    : null;
+  const isSelectedOrderSubmitting = Boolean(selectedOrderSubmitting);
+  const actionsDisabled = refreshing || isSelectedOrderSubmitting;
+
+  const statusLabel = (status: ForwardedOrderStatus) =>
+    status === "completed_synced"
+      ? formatOpsCodeLabel(locale, status)
+      : t(`dispatch.forwarded.status.${status}`);
+
+  useEffect(() => {
+    selectedOrderIdRef.current = selectedOrderId;
+  }, [selectedOrderId]);
+
+  useEffect(() => {
+    if (!didSyncInitialPropsRef.current) {
+      didSyncInitialPropsRef.current = true;
+      return;
+    }
+    const merged = mergeBoardSnapshot(
+      {
+        orders: ordersRef.current,
+        adapterHealth: adapterHealthRef.current,
+        reconciliationIssues: reconciliationIssuesRef.current,
+      },
+      {
+        orders: initialOrders,
+        adapterHealth: initialAdapterHealth,
+        reconciliationIssues: initialReconciliationIssues,
+      },
+    );
+    ordersRef.current = merged.orders;
+    adapterHealthRef.current = merged.adapterHealth;
+    reconciliationIssuesRef.current = merged.reconciliationIssues;
+    setOrders(merged.orders);
+    setAdapterHealth(merged.adapterHealth);
+    setReconciliationIssues(merged.reconciliationIssues);
+
+    if (focusOrderId !== prevFocusOrderIdRef.current) {
+      prevFocusOrderIdRef.current = focusOrderId;
+      if (
+        focusOrderId &&
+        focusOrderId !== selectedOrderIdRef.current &&
+        merged.orders.some((order) => order.mirrorOrderId === focusOrderId)
+      ) {
+        selectionVersionRef.current += 1;
+        selectedOrderIdRef.current = focusOrderId;
+        setSelectedOrderId(focusOrderId);
+        setDraftTarget(null);
+        setSyncDraft(EMPTY_SYNC_DRAFT);
+        setManualFallbackDraft(EMPTY_MANUAL_FALLBACK_DRAFT);
+        setSyncErrorDraft(EMPTY_SYNC_ERROR_DRAFT);
+        setReconciliationDraft(EMPTY_RECONCILIATION_DRAFT);
+        setError(null);
+        setNotice(null);
+      }
+    }
+  }, [
+    focusOrderId,
+    initialAdapterHealth,
+    initialOrders,
+    initialReconciliationIssues,
+  ]);
+
+  useEffect(() => {
+    if (
+      draftTarget &&
+      (!selectedOrder ||
+        selectedOrder.mirrorOrderId !== draftTarget.mirrorOrderId ||
+        orderRevisionKey(selectedOrder) !== draftTarget.revisionKey)
+    ) {
+      setDraftTarget(null);
+      resetDrafts();
+    }
+  }, [draftTarget, selectedOrder]);
+
   useEffect(() => {
     if (selectedOrderId && selectedOrder) {
       return;
@@ -591,12 +953,12 @@ export function ForwardedOrderBoard({
       selectedOrderId ?? undefined,
     );
     if (nextOrderId) {
-      setSelectedOrderId(nextOrderId);
+      selectOrder(nextOrderId);
       return;
     }
 
     if (!visibleOrders.length) {
-      setSelectedOrderId(pickInitialOrderId(orders));
+      selectOrder(pickInitialOrderId(orders));
     }
   }, [orders, selectedOrder, selectedOrderId, visibleOrders]);
 
@@ -607,9 +969,15 @@ export function ForwardedOrderBoard({
     return response.items ?? [];
   }
 
-  async function refreshBoard(preferredOrderId?: string | null) {
-    setLoadingAction("refresh");
-    setError(null);
+  async function refreshBoard(options?: { background?: boolean }) {
+    const background = options?.background ?? false;
+    const refreshSeq = ++refreshSeqRef.current;
+    const refreshSelectionVersion = selectionVersionRef.current;
+    if (!background) {
+      foregroundRefreshCountRef.current += 1;
+      setRefreshing(true);
+      setError(null);
+    }
 
     try {
       const [nextOrders, nextAdapterHealth, nextReconciliationIssues] =
@@ -619,60 +987,128 @@ export function ForwardedOrderBoard({
           client.listForwarderReconciliationIssues(),
         ]);
 
-      const sortedOrders = sortOrders(nextOrders);
-      const sortedAdapterHealth = sortAdapterHealth(nextAdapterHealth);
-      const sortedReconciliation = sortReconciliationIssues(
-        nextReconciliationIssues,
+      if (refreshSeq !== refreshSeqRef.current) {
+        return;
+      }
+
+      const merged = mergeBoardSnapshot(
+        {
+          orders: ordersRef.current,
+          adapterHealth: adapterHealthRef.current,
+          reconciliationIssues: reconciliationIssuesRef.current,
+        },
+        {
+          orders: nextOrders,
+          adapterHealth: nextAdapterHealth,
+          reconciliationIssues: nextReconciliationIssues,
+        },
+      );
+      ordersRef.current = merged.orders;
+      adapterHealthRef.current = merged.adapterHealth;
+      reconciliationIssuesRef.current = merged.reconciliationIssues;
+      const currentOrderId = selectedOrderIdRef.current;
+      const nextOrderId = pickInitialOrderId(
+        merged.orders,
+        currentOrderId ?? undefined,
       );
 
-      startTransition(() => {
-        setOrders(sortedOrders);
-        setAdapterHealth(sortedAdapterHealth);
-        setReconciliationIssues(sortedReconciliation);
-        setSelectedOrderId((current) =>
-          pickInitialOrderId(
-            sortedOrders,
-            preferredOrderId ?? current ?? undefined,
-          ),
-        );
-      });
+      setOrders(merged.orders);
+      setAdapterHealth(merged.adapterHealth);
+      setReconciliationIssues(merged.reconciliationIssues);
+      if (nextOrderId !== currentOrderId) {
+        selectionVersionRef.current += 1;
+        selectedOrderIdRef.current = nextOrderId;
+        setSelectedOrderId(nextOrderId);
+        setDraftTarget(null);
+        resetDrafts();
+        if (!background) {
+          setError(null);
+          setNotice(null);
+        }
+      }
     } catch (refreshError) {
-      setError(
-        refreshError instanceof Error
-          ? refreshError.message
-          : t("dispatch.forwarded.message.refreshFailed"),
-      );
+      if (
+        !background &&
+        refreshSeq === refreshSeqRef.current &&
+        selectionVersionRef.current === refreshSelectionVersion
+      ) {
+        setError(
+          refreshError instanceof Error
+            ? refreshError.message
+            : t("dispatch.forwarded.message.refreshFailed"),
+        );
+      }
     } finally {
-      setLoadingAction(null);
+      if (!background) {
+        foregroundRefreshCountRef.current = Math.max(
+          0,
+          foregroundRefreshCountRef.current - 1,
+        );
+        if (foregroundRefreshCountRef.current === 0) {
+          setRefreshing(false);
+        }
+      }
     }
   }
 
+  function getActiveDraftOrder(expectedMode: ActionMode) {
+    if (
+      !selectedOrder ||
+      !draftTarget ||
+      draftTarget.mode !== expectedMode ||
+      draftTarget.mirrorOrderId !== selectedOrder.mirrorOrderId ||
+      draftTarget.revisionKey !== orderRevisionKey(selectedOrder) ||
+      Boolean(submittingByOrderId[selectedOrder.mirrorOrderId]) ||
+      Boolean(submittingByOrderIdRef.current[selectedOrder.mirrorOrderId])
+    ) {
+      return null;
+    }
+    return selectedOrder;
+  }
+
   function openAction(mode: ActionMode) {
-    if (!selectedOrder) {
+    if (
+      !selectedOrder ||
+      actionsDisabled ||
+      Boolean(submittingByOrderIdRef.current[selectedOrder.mirrorOrderId])
+    ) {
       return;
     }
 
     setError(null);
     setNotice(null);
-    setActionMode(mode);
+    resetDrafts();
+    setDraftTarget({
+      mode,
+      mirrorOrderId: selectedOrder.mirrorOrderId,
+      revisionKey: orderRevisionKey(selectedOrder),
+    });
 
     if (mode === "sync") {
       setSyncDraft({
-        nativeStatus: selectedOrder.lastNativeStatus ?? "",
+        nativeStatus:
+          selectedOrder.status === "sync_failed"
+            ? ""
+            : (resolveEffectiveOrderNativeStatus(selectedOrder) ?? ""),
         payloadJson: "",
       });
       return;
     }
 
     if (mode === "fallback") {
+      const hasActiveFallback = selectedOrder.manualFallback.required;
       setManualFallbackDraft({
-        reason:
-          selectedOrder.manualFallback.reason ??
-          selectedOrder.lastSyncError?.message ??
-          "",
-        requestedBy:
-          selectedOrder.manualFallback.requestedBy?.trim() || "ops-console",
-        notes: selectedOrder.manualFallback.notes ?? "",
+        reason: hasActiveFallback
+          ? (selectedOrder.manualFallback.reason ??
+            selectedOrder.lastSyncError?.message ??
+            "")
+          : (selectedOrder.lastSyncError?.message ?? ""),
+        requestedBy: hasActiveFallback
+          ? selectedOrder.manualFallback.requestedBy?.trim() || "ops-console"
+          : "ops-console",
+        notes: hasActiveFallback
+          ? (selectedOrder.manualFallback.notes ?? "")
+          : "",
       });
       return;
     }
@@ -683,27 +1119,39 @@ export function ForwardedOrderBoard({
         errorMessage: selectedOrder.lastSyncError?.message ?? "",
         retryable: selectedOrder.lastSyncError?.retryable ?? true,
         nativeStatus: selectedOrder.lastSyncError?.nativeStatus ?? "",
-        manualFallbackReason: selectedOrder.manualFallback.reason ?? "",
+        manualFallbackReason: selectedOrder.manualFallback.required
+          ? (selectedOrder.manualFallback.reason ?? "")
+          : "",
       });
       return;
     }
 
+    const hasQueuedReconciliation =
+      selectedOrder.reconciliationJob?.status === "queued";
     setReconciliationDraft({
-      nativeStatus: selectedOrder.lastNativeStatus ?? "",
+      nativeStatus:
+        selectedOrder.status === "sync_failed"
+          ? ""
+          : (resolveEffectiveOrderNativeStatus(selectedOrder) ?? ""),
       mismatchCount: String(
-        selectedOrder.reconciliationJob?.mismatchCount ?? 0,
+        hasQueuedReconciliation
+          ? (selectedOrder.reconciliationJob?.mismatchCount ?? 0)
+          : 0,
       ),
-      notes:
-        selectedOrder.reconciliationJob?.notes ??
-        selectedOrder.manualFallback.notes ??
-        "",
+      notes: hasQueuedReconciliation
+        ? (selectedOrder.reconciliationJob?.notes ??
+          (selectedOrder.manualFallback.required
+            ? (selectedOrder.manualFallback.notes ?? "")
+            : ""))
+        : "",
       payloadJson: "",
     });
   }
 
   async function handleSyncSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selectedOrder) {
+    const targetOrder = getActiveDraftOrder("sync");
+    if (!targetOrder) {
       return;
     }
 
@@ -719,37 +1167,56 @@ export function ForwardedOrderBoard({
       return;
     }
 
-    setLoadingAction("sync");
+    const targetOrderId = targetOrder.mirrorOrderId;
+    const expectedOfferEpoch = resolveOrderOfferEpoch(targetOrder);
+    const expectedUpdatedAt = targetOrder.updatedAt;
+    const submitSelectionVersion = selectionVersionRef.current;
+    const requestSeq = beginOrderSubmit(targetOrderId, "sync");
     setError(null);
     setNotice(null);
 
     try {
       await client.post(
-        `/api/forwarder/orders/${encodeURIComponent(selectedOrder.mirrorOrderId)}/sync-status`,
+        `/api/forwarder/orders/${encodeURIComponent(targetOrderId)}/sync-status`,
         {
           body: {
             nativeStatus,
+            expectedOfferEpoch,
+            expectedUpdatedAt,
             ...(payload.value ? { payload: payload.value } : {}),
           },
         },
       );
-      setNotice(t("dispatch.forwarded.message.syncSuccess"));
-      setActionMode(null);
-      await refreshBoard(selectedOrder.mirrorOrderId);
+      const stillViewing =
+        selectedOrderIdRef.current === targetOrderId &&
+        selectionVersionRef.current === submitSelectionVersion;
+      if (stillViewing) {
+        setNotice(t("dispatch.forwarded.message.syncSuccess"));
+        closeActionForm();
+        await refreshBoard();
+      } else {
+        await refreshBoard({ background: true });
+      }
     } catch (actionError) {
-      setError(
-        actionError instanceof Error
-          ? actionError.message
-          : t("dispatch.forwarded.message.actionFailed"),
-      );
+      if (
+        selectedOrderIdRef.current === targetOrderId &&
+        selectionVersionRef.current === submitSelectionVersion
+      ) {
+        setError(
+          actionError instanceof Error
+            ? actionError.message
+            : t("dispatch.forwarded.message.actionFailed"),
+        );
+      }
     } finally {
-      setLoadingAction(null);
+      endOrderSubmit(targetOrderId, requestSeq);
     }
   }
 
   async function handleManualFallbackSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selectedOrder) {
+    const targetOrder = getActiveDraftOrder("fallback");
+    if (!targetOrder) {
       return;
     }
 
@@ -759,38 +1226,57 @@ export function ForwardedOrderBoard({
       return;
     }
 
-    setLoadingAction("fallback");
+    const targetOrderId = targetOrder.mirrorOrderId;
+    const expectedOfferEpoch = resolveOrderOfferEpoch(targetOrder);
+    const expectedUpdatedAt = targetOrder.updatedAt;
+    const submitSelectionVersion = selectionVersionRef.current;
+    const requestSeq = beginOrderSubmit(targetOrderId, "fallback");
     setError(null);
     setNotice(null);
 
     try {
       await client.post(
-        `/api/forwarder/orders/${encodeURIComponent(selectedOrder.mirrorOrderId)}/manual-fallback`,
+        `/api/forwarder/orders/${encodeURIComponent(targetOrderId)}/manual-fallback`,
         {
           body: {
             reason,
+            expectedOfferEpoch,
+            expectedUpdatedAt,
             requestedBy: manualFallbackDraft.requestedBy.trim() || null,
             notes: manualFallbackDraft.notes.trim() || null,
           },
         },
       );
-      setNotice(t("dispatch.forwarded.message.fallbackSuccess"));
-      setActionMode(null);
-      await refreshBoard(selectedOrder.mirrorOrderId);
+      const stillViewing =
+        selectedOrderIdRef.current === targetOrderId &&
+        selectionVersionRef.current === submitSelectionVersion;
+      if (stillViewing) {
+        setNotice(t("dispatch.forwarded.message.fallbackSuccess"));
+        closeActionForm();
+        await refreshBoard();
+      } else {
+        await refreshBoard({ background: true });
+      }
     } catch (actionError) {
-      setError(
-        actionError instanceof Error
-          ? actionError.message
-          : t("dispatch.forwarded.message.actionFailed"),
-      );
+      if (
+        selectedOrderIdRef.current === targetOrderId &&
+        selectionVersionRef.current === submitSelectionVersion
+      ) {
+        setError(
+          actionError instanceof Error
+            ? actionError.message
+            : t("dispatch.forwarded.message.actionFailed"),
+        );
+      }
     } finally {
-      setLoadingAction(null);
+      endOrderSubmit(targetOrderId, requestSeq);
     }
   }
 
   async function handleSyncFailedSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selectedOrder) {
+    const targetOrder = getActiveDraftOrder("error");
+    if (!targetOrder) {
       return;
     }
 
@@ -801,17 +1287,23 @@ export function ForwardedOrderBoard({
       return;
     }
 
-    setLoadingAction("error");
+    const targetOrderId = targetOrder.mirrorOrderId;
+    const expectedOfferEpoch = resolveOrderOfferEpoch(targetOrder);
+    const expectedUpdatedAt = targetOrder.updatedAt;
+    const submitSelectionVersion = selectionVersionRef.current;
+    const requestSeq = beginOrderSubmit(targetOrderId, "error");
     setError(null);
     setNotice(null);
 
     try {
       await client.post(
-        `/api/forwarder/orders/${encodeURIComponent(selectedOrder.mirrorOrderId)}/sync-failed`,
+        `/api/forwarder/orders/${encodeURIComponent(targetOrderId)}/sync-failed`,
         {
           body: {
             errorCode,
             errorMessage,
+            expectedOfferEpoch,
+            expectedUpdatedAt,
             retryable: syncErrorDraft.retryable,
             nativeStatus: syncErrorDraft.nativeStatus.trim() || undefined,
             manualFallbackReason:
@@ -819,23 +1311,36 @@ export function ForwardedOrderBoard({
           },
         },
       );
-      setNotice(t("dispatch.forwarded.message.syncFailedSuccess"));
-      setActionMode(null);
-      await refreshBoard(selectedOrder.mirrorOrderId);
+      const stillViewing =
+        selectedOrderIdRef.current === targetOrderId &&
+        selectionVersionRef.current === submitSelectionVersion;
+      if (stillViewing) {
+        setNotice(t("dispatch.forwarded.message.syncFailedSuccess"));
+        closeActionForm();
+        await refreshBoard();
+      } else {
+        await refreshBoard({ background: true });
+      }
     } catch (actionError) {
-      setError(
-        actionError instanceof Error
-          ? actionError.message
-          : t("dispatch.forwarded.message.actionFailed"),
-      );
+      if (
+        selectedOrderIdRef.current === targetOrderId &&
+        selectionVersionRef.current === submitSelectionVersion
+      ) {
+        setError(
+          actionError instanceof Error
+            ? actionError.message
+            : t("dispatch.forwarded.message.actionFailed"),
+        );
+      }
     } finally {
-      setLoadingAction(null);
+      endOrderSubmit(targetOrderId, requestSeq);
     }
   }
 
   async function handleReconciliationSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selectedOrder) {
+    const targetOrder = getActiveDraftOrder("reconcile");
+    if (!targetOrder) {
       return;
     }
 
@@ -856,33 +1361,56 @@ export function ForwardedOrderBoard({
       return;
     }
 
-    setLoadingAction("reconcile");
+    const targetOrderId = targetOrder.mirrorOrderId;
+    const expectedOfferEpoch = resolveOrderOfferEpoch(targetOrder);
+    const expectedUpdatedAt = targetOrder.updatedAt;
+    const expectedReconciliationJobId =
+      targetOrder.reconciliationJob?.reconciliationJobId;
+    const submitSelectionVersion = selectionVersionRef.current;
+    const requestSeq = beginOrderSubmit(targetOrderId, "reconcile");
     setError(null);
     setNotice(null);
 
     try {
       await client.post(
-        `/api/forwarder/orders/${encodeURIComponent(selectedOrder.mirrorOrderId)}/reconciliation/complete`,
+        `/api/forwarder/orders/${encodeURIComponent(targetOrderId)}/reconciliation/complete`,
         {
           body: {
             nativeStatus,
             mismatchCount,
+            expectedOfferEpoch,
+            expectedUpdatedAt,
+            ...(expectedReconciliationJobId
+              ? { expectedReconciliationJobId }
+              : {}),
             notes: reconciliationDraft.notes.trim() || undefined,
             ...(payload.value ? { payload: payload.value } : {}),
           },
         },
       );
-      setNotice(t("dispatch.forwarded.message.reconciliationSuccess"));
-      setActionMode(null);
-      await refreshBoard(selectedOrder.mirrorOrderId);
+      const stillViewing =
+        selectedOrderIdRef.current === targetOrderId &&
+        selectionVersionRef.current === submitSelectionVersion;
+      if (stillViewing) {
+        setNotice(t("dispatch.forwarded.message.reconciliationSuccess"));
+        closeActionForm();
+        await refreshBoard();
+      } else {
+        await refreshBoard({ background: true });
+      }
     } catch (actionError) {
-      setError(
-        actionError instanceof Error
-          ? actionError.message
-          : t("dispatch.forwarded.message.actionFailed"),
-      );
+      if (
+        selectedOrderIdRef.current === targetOrderId &&
+        selectionVersionRef.current === submitSelectionVersion
+      ) {
+        setError(
+          actionError instanceof Error
+            ? actionError.message
+            : t("dispatch.forwarded.message.actionFailed"),
+        );
+      }
     } finally {
-      setLoadingAction(null);
+      endOrderSubmit(targetOrderId, requestSeq);
     }
   }
 
@@ -1026,14 +1554,14 @@ export function ForwardedOrderBoard({
               />
               <button
                 type="button"
-                disabled={loadingAction === "refresh"}
-                onClick={() => void refreshBoard(selectedOrderId)}
+                disabled={refreshing}
+                onClick={() => void refreshBoard()}
                 style={buttonStyle({
                   primary: true,
-                  disabled: loadingAction === "refresh",
+                  disabled: refreshing,
                 })}
               >
-                {loadingAction === "refresh"
+                {refreshing
                   ? t("dispatch.forwarded.action.refreshing")
                   : t("dispatch.forwarded.action.refresh")}
               </button>
@@ -1126,7 +1654,7 @@ export function ForwardedOrderBoard({
                     return (
                       <tr
                         key={order.mirrorOrderId}
-                        onClick={() => setSelectedOrderId(order.mirrorOrderId)}
+                        onClick={() => selectOrder(order.mirrorOrderId)}
                         style={{
                           cursor: "pointer",
                           background: active
@@ -1167,7 +1695,7 @@ export function ForwardedOrderBoard({
                           <Badge
                             variant={getForwardedStatusVariant(order.status)}
                           >
-                            {t(`dispatch.forwarded.status.${order.status}`)}
+                            {statusLabel(order.status)}
                           </Badge>
                         </td>
                         <td
@@ -1177,9 +1705,16 @@ export function ForwardedOrderBoard({
                             whiteSpace: "nowrap",
                           }}
                         >
-                          {order.lastNativeStatus
-                            ? formatOpsCodeLabel(locale, order.lastNativeStatus)
-                            : t("common.dash")}
+                          {(() => {
+                            const effectiveNativeStatus =
+                              resolveEffectiveOrderNativeStatus(order);
+                            return effectiveNativeStatus
+                              ? formatOpsCodeLabel(
+                                  locale,
+                                  effectiveNativeStatus,
+                                )
+                              : t("common.dash");
+                          })()}
                         </td>
                         <td style={{ padding: "12px", color: "#0f172a" }}>
                           <div style={{ display: "grid", gap: "4px" }}>
@@ -1258,7 +1793,7 @@ export function ForwardedOrderBoard({
                   <Badge
                     variant={getForwardedStatusVariant(selectedOrder.status)}
                   >
-                    {t(`dispatch.forwarded.status.${selectedOrder.status}`)}
+                    {statusLabel(selectedOrder.status)}
                   </Badge>
                 </div>
                 <div style={{ display: "grid", gap: "4px" }}>
@@ -1319,20 +1854,17 @@ export function ForwardedOrderBoard({
                   />
                   <DetailRow
                     label={t("dispatch.forwarded.detail.localStatus")}
-                    value={t(
-                      `dispatch.forwarded.status.${selectedOrder.status}`,
-                    )}
+                    value={statusLabel(selectedOrder.status)}
                   />
                   <DetailRow
                     label={t("dispatch.forwarded.detail.nativeStatus")}
-                    value={
-                      selectedOrder.lastNativeStatus
-                        ? formatOpsCodeLabel(
-                            locale,
-                            selectedOrder.lastNativeStatus,
-                          )
-                        : t("common.dash")
-                    }
+                    value={(() => {
+                      const effectiveNativeStatus =
+                        resolveEffectiveOrderNativeStatus(selectedOrder);
+                      return effectiveNativeStatus
+                        ? formatOpsCodeLabel(locale, effectiveNativeStatus)
+                        : t("common.dash");
+                    })()}
                   />
                   <DetailRow
                     label={t("dispatch.forwarded.detail.candidates")}
@@ -1414,11 +1946,11 @@ export function ForwardedOrderBoard({
                   >
                     <button
                       type="button"
-                      disabled={Boolean(loadingAction)}
+                      disabled={actionsDisabled}
                       onClick={() => openAction("sync")}
                       style={buttonStyle({
                         primary: true,
-                        disabled: Boolean(loadingAction),
+                        disabled: actionsDisabled,
                         full: true,
                       })}
                     >
@@ -1427,11 +1959,11 @@ export function ForwardedOrderBoard({
                     <div style={{ display: "flex", gap: "8px" }}>
                       <button
                         type="button"
-                        disabled={Boolean(loadingAction)}
+                        disabled={actionsDisabled}
                         onClick={() => openAction("fallback")}
                         style={buttonStyle({
                           warning: true,
-                          disabled: Boolean(loadingAction),
+                          disabled: actionsDisabled,
                           full: true,
                         })}
                       >
@@ -1439,11 +1971,11 @@ export function ForwardedOrderBoard({
                       </button>
                       <button
                         type="button"
-                        disabled={Boolean(loadingAction)}
+                        disabled={actionsDisabled}
                         onClick={() => openAction("error")}
                         style={buttonStyle({
                           danger: true,
-                          disabled: Boolean(loadingAction),
+                          disabled: actionsDisabled,
                           full: true,
                         })}
                       >
@@ -1453,10 +1985,10 @@ export function ForwardedOrderBoard({
                     {selectedOrder.reconciliationJob?.status === "queued" && (
                       <button
                         type="button"
-                        disabled={Boolean(loadingAction)}
+                        disabled={actionsDisabled}
                         onClick={() => openAction("reconcile")}
                         style={buttonStyle({
-                          disabled: Boolean(loadingAction),
+                          disabled: actionsDisabled,
                           full: true,
                         })}
                       >
@@ -1508,11 +2040,11 @@ export function ForwardedOrderBoard({
                       />
                     </PanelField>
                     <FormButtons
-                      busy={loadingAction === "sync"}
+                      busy={selectedOrderSubmitting?.mode === "sync"}
                       busyLabel={t("dispatch.forwarded.action.submitting")}
                       submitLabel={t("dispatch.forwarded.form.submit")}
                       cancelLabel={t("dispatch.forwarded.form.cancel")}
-                      onCancel={() => setActionMode(null)}
+                      onCancel={closeActionForm}
                     />
                   </form>
                 )}
@@ -1568,11 +2100,11 @@ export function ForwardedOrderBoard({
                       />
                     </PanelField>
                     <FormButtons
-                      busy={loadingAction === "fallback"}
+                      busy={selectedOrderSubmitting?.mode === "fallback"}
                       busyLabel={t("dispatch.forwarded.action.submitting")}
                       submitLabel={t("dispatch.forwarded.form.submit")}
                       cancelLabel={t("dispatch.forwarded.form.cancel")}
-                      onCancel={() => setActionMode(null)}
+                      onCancel={closeActionForm}
                     />
                   </form>
                 )}
@@ -1666,11 +2198,11 @@ export function ForwardedOrderBoard({
                       {t("dispatch.forwarded.form.retryable")}
                     </label>
                     <FormButtons
-                      busy={loadingAction === "error"}
+                      busy={selectedOrderSubmitting?.mode === "error"}
                       busyLabel={t("dispatch.forwarded.action.submitting")}
                       submitLabel={t("dispatch.forwarded.form.submit")}
                       cancelLabel={t("dispatch.forwarded.form.cancel")}
-                      onCancel={() => setActionMode(null)}
+                      onCancel={closeActionForm}
                     />
                   </form>
                 )}
@@ -1751,11 +2283,11 @@ export function ForwardedOrderBoard({
                       />
                     </PanelField>
                     <FormButtons
-                      busy={loadingAction === "reconcile"}
+                      busy={selectedOrderSubmitting?.mode === "reconcile"}
                       busyLabel={t("dispatch.forwarded.action.submitting")}
                       submitLabel={t("dispatch.forwarded.form.submit")}
                       cancelLabel={t("dispatch.forwarded.form.cancel")}
-                      onCancel={() => setActionMode(null)}
+                      onCancel={closeActionForm}
                     />
                   </form>
                 )}
@@ -1921,9 +2453,7 @@ export function ForwardedOrderBoard({
                       >
                         <button
                           type="button"
-                          onClick={() =>
-                            setSelectedOrderId(issue.mirrorOrderId)
-                          }
+                          onClick={() => selectOrder(issue.mirrorOrderId)}
                           style={{
                             padding: 0,
                             border: "none",

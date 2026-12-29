@@ -11,13 +11,25 @@ import {
   digestBytes,
   manifestSha256,
 } from "../evidence/format.mjs";
+import { withBookingPair } from "./dispatch-isolation.mjs";
+import {
+  batchScopes,
+  canReproduceBookingFailure,
+  verifyBatchPair,
+  withBookingBatch,
+  archiveDiagnostic,
+  checkSameBooking,
+  checkRefusalRun,
+} from "./booking-integration.mjs";
 import { confirmedBooking } from "./booking-consent.mjs";
+import { verifyTriggerDiagnostics } from "./scenario-triggers.mjs";
 import { verifyRejection } from "./rejection-call.mjs";
 import { SMOKE_STEP_IDS } from "./smoke-plan.mjs";
 import { wiring } from "../run.mjs";
 import {
   createIsolatedStageFactories,
   isolatedSystem,
+  recordingPolicy,
   STAGE_LABEL,
 } from "./isolated-wiring.mjs";
 import { runLifecycle } from "./lifecycle.mjs";
@@ -270,7 +282,12 @@ async function runStages(approvedScope) {
 }
 
 /** The real entry point with a request that is valid in every other way. */
-async function runEntryPoint(approvedScope, variant = "") {
+async function runEntryPoint(
+  approvedScope,
+  variant = "",
+  pairInput = "",
+  batchInput = "",
+) {
   const path = variant ? `${variant}-scope.json` : "scope.json";
   save(path, approvedScope);
   const outcome = await run(
@@ -284,6 +301,8 @@ async function runEntryPoint(approvedScope, variant = "") {
     {
       env: {
         ...env,
+        VOICE_COMPOSE_PRIVATE_BATCH: batchInput,
+        VOICE_COMPOSE_DISPATCH_PAIR: pairInput,
         VOICE_COMPOSE_FAULT: variant === "cut" ? "cut_return" : "",
         VOICE_COMPOSE_REJECTION_DIAGNOSTIC: variant === "refusal" ? "1" : "",
       },
@@ -292,7 +311,7 @@ async function runEntryPoint(approvedScope, variant = "") {
     ({ stdout }) => ({ exitCode: 0, stdout }),
     ({ code, stdout }) => ({ exitCode: code, stdout }),
   );
-  return { exitCode: outcome.exitCode, ...JSON.parse(outcome.stdout) };
+  return { ...JSON.parse(outcome.stdout), exitCode: outcome.exitCode };
 }
 
 /** Where each pinned field stands. A value is only ever one that was read. */
@@ -377,6 +396,15 @@ const checks = {
   measuredAll: Object.keys(fields).length === 19 && !missing.length,
   cleanAfterMeasurement: isDeepStrictEqual(before, afterLifecycle),
 };
+let frozen;
+let refusalScope;
+const bookingLog = (name, run) => {
+  const path =
+    run && `${env.VOICE_COMPOSE_LOGS}/call-${run.runId}/${name}.json`;
+  return path && existsSync(path) ? JSON.parse(read(path)) : null;
+};
+let isolation = null;
+let isolationFailure = null;
 let entryPoint = null;
 let negative = null;
 let rejection = null;
@@ -384,7 +412,7 @@ if (Object.values(checks).every(Boolean)) {
   const measured = Object.fromEntries(
     Object.entries(fields).map(([name, field]) => [name, field.value]),
   );
-  const frozen = {
+  frozen = {
     ...scope,
     ...measured,
     runNamespaceHash: randomBytes(32).toString("hex"),
@@ -397,28 +425,75 @@ if (Object.values(checks).every(Boolean)) {
     candidateSha,
   });
   save("control.json", control);
-  entryPoint = await runEntryPoint(frozen);
-  save("positive.json", entryPoint);
-  if (
-    entryPoint.results.passed.some((s) => s.id === "sip_basic") &&
-    entryPoint.cleanup.every((s) => s.status === "released")
-  ) {
-    negative = await runEntryPoint(
-      { ...frozen, runNamespaceHash: randomBytes(32).toString("hex") },
-      "cut",
+  try {
+    isolation = await withBookingPair(
+      {
+        candidateSha,
+        product: isolatedSystem.loadProduct(),
+        environment: env,
+        root: env.VOICE_COMPOSE_WORK,
+        policy: () => recordingPolicy({}),
+      },
+      async (input) => {
+        entryPoint = await runEntryPoint(
+          frozen,
+          "",
+          input("consent", frozen.runNamespaceHash),
+        );
+        save("positive.json", entryPoint);
+        if (
+          entryPoint.results.passed.some((s) => s.id === "sip_basic") &&
+          entryPoint.cleanup.every((s) => s.status === "released")
+        ) {
+          negative = await runEntryPoint(
+            { ...frozen, runNamespaceHash: randomBytes(32).toString("hex") },
+            "cut",
+          );
+          if (
+            negative.cleanup.length === 4 &&
+            negative.cleanup.every((s) => s.status === "released")
+          ) {
+            refusalScope = {
+              ...frozen,
+              runNamespaceHash: randomBytes(32).toString("hex"),
+            };
+            rejection = await runEntryPoint(
+              refusalScope,
+              "refusal",
+              input("refusal", refusalScope.runNamespaceHash),
+            );
+          }
+        }
+        const trace = (entry, scope, consent) => {
+          if (!entry) return;
+          const bytes = read(
+            `${env.VOICE_COMPOSE_LOGS}/call-${entry.runId}/booking.json`,
+          );
+          const dispatch = bookingLog("dispatch", entry);
+          const booking = consent
+            ? JSON.parse(bytes)
+            : checkRefusalRun(scope, entry, bytes, dispatch);
+          if (consent) {
+            if (!confirmedBooking(booking, dispatch)) return;
+            checkSameBooking(scope, entry, booking, dispatch);
+          }
+          return { entry, bytes, booking, dispatch };
+        };
+        return {
+          consent: trace(entryPoint, frozen, true),
+          refusal: trace(rejection, refusalScope, false),
+        };
+      },
     );
-    if (
-      negative.cleanup.length === 4 &&
-      negative.cleanup.every((s) => s.status === "released")
-    ) {
-      rejection = await runEntryPoint(
-        { ...frozen, runNamespaceHash: randomBytes(32).toString("hex") },
-        "refusal",
-      );
-    }
+  } catch (error) {
+    isolationFailure = /^[a-z_]{1,64}$/u.test(error?.code ?? "")
+      ? error.code
+      : "unverified";
   }
 }
-const after = await inventory();
+checks.dispatchIsolation =
+  isolation?.candidateSha === candidateSha && Boolean(isolation);
+const afterSingle = await inventory();
 const media =
   entryPoint && `${env.VOICE_COMPOSE_LOGS}/call-${entryPoint.runId}/media.json`;
 checks.pinned =
@@ -426,13 +501,8 @@ checks.pinned =
   entryPoint.stages.every((s) => s.status === "acquired") &&
   entryPoint.cleanup.length === 4 &&
   entryPoint.cleanup.every((s) => s.status === "released");
-const bookingLog = (name, run = entryPoint) => {
-  const path =
-    run && `${env.VOICE_COMPOSE_LOGS}/call-${run.runId}/${name}.json`;
-  return path && existsSync(path) ? JSON.parse(read(path)) : null;
-};
-const booking = bookingLog("booking");
-const dispatch = bookingLog("dispatch");
+const booking = bookingLog("booking", entryPoint);
+const dispatch = bookingLog("dispatch", entryPoint);
 const passed = SMOKE_STEP_IDS.slice(0, 3);
 const blocked = SMOKE_STEP_IDS.slice(3).map((id) => ({
   id,
@@ -453,6 +523,24 @@ checks.diagnostic =
   existsSync(media) &&
   JSON.parse(read(media)).runId === entryPoint.runId;
 checks.confirmedBooking = confirmedBooking(booking, dispatch);
+let scenarioTriggers = null;
+checks.scenarioTriggers = false;
+if (checks.diagnostic) {
+  try {
+    scenarioTriggers = await verifyTriggerDiagnostics({
+      directory: `${env.VOICE_COMPOSE_LOGS}/call-${entryPoint.runId}`,
+      candidateSha,
+      runNamespaceHash: frozen.runNamespaceHash,
+    });
+    checks.scenarioTriggers = true;
+  } catch (error) {
+    scenarioTriggers = {
+      failure: /^trigger_[a-z_]+$/u.test(error?.code)
+        ? error.code
+        : "trigger_readback_failed",
+    };
+  }
+}
 const cutMedia =
   negative && `${env.VOICE_COMPOSE_LOGS}/call-${negative.runId}/media.json`;
 checks.truncated =
@@ -475,6 +563,7 @@ try {
   const { utterances } = JSON.parse(
     read("tests/fixtures/voice-audio-e2e/manifest.json"),
   );
+  const refusedDispatch = bookingLog("dispatch", rejection);
   checks.rejection = verifyRejection({
     candidate: candidateSha,
     refusalSha256: utterances.find(
@@ -483,26 +572,143 @@ try {
     positive: { ...entryPoint, booking },
     control: negative,
     run: rejection,
-    booking: bookingLog("booking", rejection),
-    dispatch: bookingLog("dispatch", rejection),
+    booking:
+      rejection &&
+      checkRefusalRun(
+        refusalScope,
+        rejection,
+        read(`${env.VOICE_COMPOSE_LOGS}/call-${rejection.runId}/booking.json`),
+        refusedDispatch,
+      ),
+    dispatch: refusedDispatch,
   });
 } catch (error) {
   refusalFailure = error.code ?? "missing_refusal_evidence";
 }
 checks.nothingWrittenToStdout = stdoutWrites === 0;
-checks.nothingLeftAtTheEnd = isDeepStrictEqual(before, after);
+checks.nothingLeftAtTheEnd = isDeepStrictEqual(before, afterSingle);
 checks.noSecretInEvidence = filesWithSecrets(evidence).length === 0;
+let diagnosticArchive = null;
+let archiveFailure = null;
+if (Object.values(checks).every(Boolean)) {
+  try {
+    const { stdout: pbx } = await run(
+      "tar",
+      [
+        "-xzOf",
+        env.VOICE_COMPOSE_PBX_PACKAGE,
+        "opt/drts-pbx/share/drts-build.json",
+      ],
+      { encoding: "buffer", timeout: 10000 },
+    );
+    diagnosticArchive = await archiveDiagnostic(
+      evidence,
+      `${env.VOICE_COMPOSE_LOGS}/call-${entryPoint.runId}`,
+      frozen,
+      entryPoint,
+      pbx,
+    );
+  } catch (error) {
+    archiveFailure = /^[a-z_]+$/u.test(error?.code)
+      ? error.code
+      : "archive_failed";
+  }
+}
+checks.privateDiagnostic = Boolean(diagnosticArchive);
+// Preserve all three original diagnostics and their archive. Recheck the
+// same 19 pins through run.mjs for each independent batch.
+const batches = [];
+let batchFailure;
+if (env.VOICE_COMPOSE_LOCAL_CONCURRENT === "1") {
+  const controlsPassed = Object.values(checks).every(Boolean);
+  checks.concurrent = false;
+  try {
+    if (
+      !frozen ||
+      !checks.pinned ||
+      !checks.truncated ||
+      !checks.nothingLeftAtTheEnd ||
+      !checks.nothingWrittenToStdout ||
+      !checks.noSecretInEvidence ||
+      (!controlsPassed &&
+        !canReproduceBookingFailure(entryPoint, rejection, candidateSha))
+    )
+      throw new Error("missing_controls");
+    if (!controlsPassed) {
+      const failure = entryPoint.firstFailure ?? rejection.firstFailure;
+      batchFailure = "control_" + failure.error.code;
+    }
+    const scopes = batchScopes(frozen, [
+      randomBytes(32).toString("hex"),
+      randomBytes(32).toString("hex"),
+    ]);
+    const results = [];
+    for (const [i, scope] of scopes.entries()) {
+      const size = i + 2;
+      const record = { size, namespace: scope.runNamespaceHash };
+      batches.push(record);
+      try {
+        if (!isDeepStrictEqual(before, await inventory()))
+          throw new Error("dirty_batch");
+        const result = await withBookingBatch(
+          {
+            scope,
+            product: isolatedSystem.loadProduct(),
+            environment: env,
+            policy: () => recordingPolicy({}),
+            size,
+            inventory,
+          },
+          async (wire) => {
+            const entry = await runEntryPoint(scope, "batch-" + size, "", wire);
+            save("batch-" + size + "-entry.json", entry);
+            record.runId = entry.runId;
+            return entry;
+          },
+        );
+        save("batch-" + size + ".json", result);
+        record.totals = result.totals;
+        results.push(result);
+      } catch (error) {
+        record.failure = batchReason(error);
+      }
+      record.after = await inventory();
+      if (!isDeepStrictEqual(before, record.after))
+        throw new Error("cleanup_incomplete");
+    }
+    checks.concurrent = verifyBatchPair(scopes, results) && controlsPassed;
+  } catch (error) {
+    batchFailure ??= batchReason(error);
+  }
+}
+function batchReason(error) {
+  const slug = (v) =>
+    typeof v === "string" && /^[a-z_]{1,64}$/u.test(v) ? v : undefined;
+  return slug(error?.code) ?? slug(error?.message) ?? "batch_failed";
+}
+const after = batches.length ? await inventory() : afterSingle;
+checks.nothingLeftAtTheEnd &&= isDeepStrictEqual(before, after);
+checks.nothingWrittenToStdout &&= stdoutWrites === 0;
+checks.noSecretInEvidence &&= filesWithSecrets(evidence).length === 0;
 save("receipt.json", {
+  diagnosticArchive,
+  ...(env.VOICE_COMPOSE_LOCAL_CONCURRENT === "1"
+    ? { batches, batchFailure }
+    : {}),
+  archiveFailure,
   startedAt,
   finishedAt: new Date().toISOString(),
   candidateSha,
   environment: "isolated containers on the development VM",
   checks,
+  scenarioTriggers,
   fields,
   stageMs: lifecycle.ms,
   inventory: { before, afterLifecycle, after },
   entryPoint,
   negative,
+  isolation,
+  isolationFailure,
   rejection,
   refusalFailure,
 });
@@ -511,6 +717,9 @@ console.log(
   JSON.stringify(
     {
       failed,
+      batchFailure,
+      archiveFailure,
+      isolationFailure,
       missing,
       acquire: lifecycle.firstFailure,
       formal: entryPoint?.firstFailure,

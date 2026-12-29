@@ -292,7 +292,10 @@ describe("C099 canonical governance ACK and unavailable authority", () => {
         );
         const cacheDuring = f.service.getAuditLogsSnapshot();
         if (outcome === "ack") gate.resolve();
-        else gate.reject(new Error("append rejected"));
+        else
+          gate.reject(
+            Object.assign(new Error("append rejected"), { code: "40001" }),
+          );
         const final = await observed;
         await tick();
         expect(pending).toBe(true);
@@ -659,7 +662,9 @@ describe("C099 canonical governance ACK and unavailable authority", () => {
     );
     const rejectedResult = release.catch((error) => error);
     await tick();
-    rejected.reject(new Error("rejected release"));
+    rejected.reject(
+      Object.assign(new Error("rejected release"), { code: "40001" }),
+    );
     expect(await rejectedResult).toBeInstanceOf(Error);
     const retry = deferred();
     retry.resolve();

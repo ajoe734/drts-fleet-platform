@@ -1,3 +1,4 @@
+import { safeRequest } from "./safe-request";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import type { Page, TestInfo } from "@playwright/test";
@@ -16,7 +17,7 @@ export async function recordOrderEvidence(
   info: TestInfo,
 ) {
   if (process.env.PAX_REVIEW_SHARED_DEV_SMOKE === "true") {
-    const response = await pages.pax!.request.get(
+    const response = await safeRequest(pages.pax!).get(
       `${process.env.PAX_REVIEW_PASSENGER_ORIGIN}/api/passenger-app/review-demo/rides/${orderId}/record`,
     );
     if (!response.ok())
@@ -46,7 +47,7 @@ export async function recordOrderEvidence(
         stage,
         source:
           "deployed production repository readback; formal PG joins checked in same-candidate CI",
-        record: data,
+        record: row,
       }),
       contentType: "application/json",
     });

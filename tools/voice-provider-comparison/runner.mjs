@@ -514,14 +514,32 @@ export async function runComparisonForProvider({
       const forceSettlePromise = new Promise((resolve) => {
         resolveForceSettle = resolve;
       });
+      const forceOperations = [];
+      let forceError = null;
+      const trackForceOperation = (operation) => {
+        // The meter callback and grace timer cannot await a driver. Start the
+        // stop at once, and keep a rejection until after endCall: an IPC write
+        // error is neither a successful cost stop nor an unhandled exception.
+        let started;
+        try {
+          started = Promise.resolve(operation());
+        } catch (err) {
+          started = Promise.reject(err);
+        }
+        forceOperations.push(
+          started.catch((err) => {
+            forceError ??= err;
+          }),
+        );
+      };
 
       const onForceHangup = (reason) => {
         forcedHangupReason = reason;
         abortController.abort(new Error(reason));
         if (typeof callDriver.forceHangup === "function") {
-          void Promise.resolve(
+          trackForceOperation(() =>
             callDriver.forceHangup(group.call_id, reason),
-          ).catch(() => {});
+          );
         }
         // EVERY hangup reason (including max_responses_per_call_reached) must
         // carry a bounded force-termination deadline so a stuck driver can
@@ -534,9 +552,9 @@ export async function runComparisonForProvider({
           graceTimer = setTimeout(() => {
             forcedTermination = true;
             if (typeof callDriver.forceTerminate === "function") {
-              void Promise.resolve(
+              trackForceOperation(() =>
                 callDriver.forceTerminate(group.call_id, timeoutReason),
-              ).catch(() => {});
+              );
             }
             resolveForceSettle?.({
               __forcedTimeout: true,
@@ -683,6 +701,27 @@ export async function runComparisonForProvider({
         interrupted: Boolean(driverError || forcedTermination),
         interruptionReason: driverError || forcedHangupReason,
       });
+      if (forceOperations.length > 0) {
+        // The meter is already settled. The live driver needs up to about 1 s
+        // to stop a stalled worker; a driver that itself stalls stays bounded.
+        let settlementTimer;
+        try {
+          await Promise.race([
+            Promise.all(forceOperations),
+            new Promise((_, reject) => {
+              settlementTimer = setTimeout(
+                () => reject(new Error("force_shutdown_settlement_timeout")),
+                3_000,
+              );
+            }),
+          ]);
+        } catch (err) {
+          forceError ??= err;
+        } finally {
+          clearTimeout(settlementTimer);
+        }
+      }
+      if (forceError) throw forceError;
 
       const obsByScenario = driverResult?.observationsByScenario ?? {};
       const rawHangupReason =

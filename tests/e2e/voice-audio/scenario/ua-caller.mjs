@@ -835,8 +835,19 @@ export function createUaCaller({
   clock,
   onFrame,
   onDtmfSent,
+  onLifecycle,
+  callerSlot = 0,
+  numberedLine = false,
   python = "python3",
 }) {
+  if (
+    ![0, 1, 2].includes(callerSlot) ||
+    typeof numberedLine !== "boolean" ||
+    (numberedLine && !callerSlot)
+  )
+    throw new RangeError("invalid local caller slot");
+  if (onLifecycle !== undefined && typeof onLifecycle !== "function")
+    throw new TypeError("invalid lifecycle observer");
   const clips = new Map(
     playbackAssets.map(({ transcoded }) => [transcoded.sha256, transcoded]),
   );
@@ -1070,6 +1081,8 @@ export function createUaCaller({
       dtmfReceipts.length = 0;
       dtmfFailure = null;
       const options = snapshots ? ["--snapshots"] : [];
+      if (callerSlot) options.push(`--slot=${callerSlot}`);
+      if (numberedLine) options.push("--numbered");
       if (pairedClock) options.push("--paired-clock");
       child = spawn(python, ["-B", SCRIPT, directory, callId, ...options], {
         stdio: ["pipe", "pipe", "pipe"],
@@ -1083,6 +1096,15 @@ export function createUaCaller({
           observed = JSON.parse(line);
         } catch {
           return deliver({ type: "malformed" });
+        }
+        // Preserve the caller's monotonic microseconds before the run clock
+        // converts them. Never include speech or DTMF payloads in this stream.
+        if (
+          onLifecycle &&
+          ["calling", "answered", "ended"].includes(observed?.type)
+        ) {
+          const { type, at_us, call_id, status } = observed;
+          onLifecycle({ type, at_us, call_id, status });
         }
         if (observed?.type === "dtmf_sent") {
           handleDtmfSent(observed);

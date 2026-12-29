@@ -558,3 +558,146 @@ describe("Fleet Google login failures return to /login", () => {
     expect(await sessions.json()).toHaveProperty("error");
   });
 });
+
+describe("Fleet invitation login recovery", () => {
+  const cookie = (name: string, value: string) =>
+    name + "=" + encodeURIComponent(value);
+  const grant = (state: string) =>
+    wire({
+      authorizationUrl: "https://accounts.google.com/authorize?state=" + state,
+      stateToken: "sealed-" + state,
+      state,
+    });
+  it.each(["refused", "cancelled"])(
+    "retains an invitation after a %s attempt, then signs in and clears it",
+    async (result) => {
+      vi.stubEnv("DRTS_FLEET_PARTNER_ID", "fleet-demo-001");
+      const fetchApi = vi.fn().mockResolvedValueOnce(grant("first"));
+      if (result === "refused") {
+        fetchApi.mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({ error: { code: "AUTH_CREDENTIALS_INVALID" } }),
+            { status: 401 },
+          ),
+        );
+      }
+      fetchApi
+        .mockResolvedValueOnce(grant("second"))
+        .mockResolvedValueOnce(wire({ accessToken: "success" }));
+      vi.stubGlobal("fetch", fetchApi);
+      const start = await GET(
+        request("login?token=original-link-secret&redirect_uri=%2Fdrivers"),
+        context("login"),
+      );
+      const saved = start.cookies.get("drts_fleet_invite_retry")!;
+      expect(saved).toMatchObject({
+        httpOnly: true,
+        secure: true,
+        sameSite: "strict",
+        path: "/api/auth/login",
+        maxAge: 600,
+      });
+      expect(JSON.stringify([...start.headers])).not.toContain(
+        "original-link-secret",
+      );
+
+      const failure = await GET(
+        request(
+          "callback?state=first&" +
+            (result === "refused"
+              ? "code=wrong-account"
+              : "error=access_denied"),
+          cookie(
+            "drts_oidc_state",
+            start.cookies.get("drts_oidc_state")!.value,
+          ),
+        ),
+        context("callback"),
+      );
+      expect(failure.headers.get("location")).toBe(
+        origin + "/login?error=INVITATION_LOGIN_RETRY",
+      );
+      expect(failure.cookies.get("drts_oidc_state")?.value).toBe("");
+      expect(failure.cookies.get("drts_session")).toBeUndefined();
+      expect(failure.cookies.get("drts_csrf")).toBeUndefined();
+      expect(JSON.stringify([...failure.headers])).not.toContain(
+        "sealed-first",
+      );
+
+      const retry = await GET(
+        request(
+          "login?retry_invitation=1&partner_id=untrusted&redirect_uri=/other",
+          cookie(saved.name, saved.value),
+        ),
+        context("login"),
+      );
+      const [url, init] = fetchApi.mock.calls.at(-1)!;
+      expect(new URL(url).pathname).toBe("/api/auth/partner/invitation-login");
+      expect(init.headers["x-oidc-state-token"]).toBe("sealed-first");
+      expect(JSON.parse(init.body)).toEqual({
+        partnerId: "fleet-demo-001",
+        redirectUri: origin + "/api/auth/callback",
+      });
+      expect(retry.cookies.get(saved.name)).toBeUndefined();
+      const success = await GET(
+        request(
+          "callback?state=second&code=invited",
+          cookie(
+            "drts_oidc_state",
+            retry.cookies.get("drts_oidc_state")!.value,
+          ),
+        ),
+        context("callback"),
+      );
+      expect(success.headers.get("location")).toBe(origin + "/drivers");
+      expect(success.cookies.get("drts_session")?.value).toBe("success");
+      expect(success.cookies.get(saved.name)).toMatchObject({
+        value: "",
+        path: saved.path,
+      });
+      expect(fetchApi.mock.calls.at(-1)![1].headers["x-oidc-state-token"]).toBe(
+        "sealed-second",
+      );
+    },
+  );
+
+  it.each([undefined, "not-json", "{}"])(
+    "never falls back to ordinary login when the saved invitation is missing or invalid (%s)",
+    async (value) => {
+      vi.stubEnv("DRTS_FLEET_PARTNER_ID", "fleet-demo-001");
+      const fetchApi = vi.fn();
+      vi.stubGlobal("fetch", fetchApi);
+      const retry = await GET(
+        request(
+          "login?retry_invitation=1",
+          value && cookie("drts_fleet_invite_retry", value),
+        ),
+        context("login"),
+      );
+      expect(retry.headers.get("location")).toBe(
+        origin + "/login?error=INVITATION_RESTART_REQUIRED",
+      );
+      expect(fetchApi).not.toHaveBeenCalled();
+    },
+  );
+
+  it("ignores and clears a pending invitation on deliberate ordinary login", async () => {
+    vi.stubEnv("DRTS_FLEET_PARTNER_ID", "fleet-demo-001");
+    const fetchApi = vi.fn().mockResolvedValueOnce(grant("regular"));
+    vi.stubGlobal("fetch", fetchApi);
+    const start = await GET(
+      request(
+        "login",
+        cookie(
+          "drts_fleet_invite_retry",
+          JSON.stringify({ stateToken: "old" }),
+        ),
+      ),
+      context("login"),
+    );
+    expect(new URL(fetchApi.mock.calls[0]![0]).pathname).toBe(
+      "/api/auth/partner/login",
+    );
+    expect(start.cookies.get("drts_fleet_invite_retry")?.value).toBe("");
+  });
+});

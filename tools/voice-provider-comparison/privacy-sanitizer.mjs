@@ -172,6 +172,14 @@ function maybeHash(value) {
     : null;
 }
 
+// The tool contract uses identifiers for these fields. Never project free
+// text, including an upstream error message masquerading as a code.
+function toolIdentifier(value) {
+  return typeof value === "string" && /^[A-Za-z][A-Za-z0-9_]{0,79}$/.test(value)
+    ? value
+    : null;
+}
+
 /**
  * Projects a raw internal API observer event into an allowlisted, PII-free
  * record safe to include in comparison reports.
@@ -192,19 +200,9 @@ export function sanitizeApiEvent(rawEvent) {
     method: typeof rawEvent.method === "string" ? rawEvent.method : null,
     path_pattern: normalizePathPattern(rawEvent.path),
     status: typeof rawEvent.status === "number" ? rawEvent.status : null,
-    tool_name:
-      typeof rawEvent.tool_name === "string"
-        ? rawEvent.tool_name
-        : typeof rawEvent.toolName === "string"
-          ? rawEvent.toolName
-          : null,
-    outcome: typeof rawEvent.outcome === "string" ? rawEvent.outcome : null,
-    error_code:
-      typeof rawEvent.error_code === "string"
-        ? rawEvent.error_code
-        : typeof rawEvent.errorCode === "string"
-          ? rawEvent.errorCode
-          : null,
+    tool_name: toolIdentifier(rawEvent.tool_name ?? rawEvent.toolName),
+    outcome: toolIdentifier(rawEvent.outcome),
+    error_code: toolIdentifier(rawEvent.error_code ?? rawEvent.errorCode),
     armed: typeof rawEvent.armed === "boolean" ? rawEvent.armed : false,
     resolution_state:
       typeof rawEvent.resolution_state === "string"

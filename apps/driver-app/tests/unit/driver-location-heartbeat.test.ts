@@ -102,6 +102,21 @@ async function flushHeartbeatQueue() {
   await Promise.resolve();
 }
 
+async function restoreSession(driverId: string) {
+  const store = await import("expo-secure-store");
+  const driver = await import("@/lib/api-client");
+  vi.mocked(store.getItemAsync).mockResolvedValueOnce(
+    JSON.stringify({
+      driverId,
+      deviceId: "device-1",
+      bindingId: "binding-1",
+      accessToken: "access-1",
+      refreshToken: "refresh-1",
+    }),
+  );
+  await driver.initializeDriverIdentity();
+}
+
 beforeEach(() => {
   taskDefined = false;
   taskHandler = null;
@@ -131,13 +146,36 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
   if (taskDefined) {
     const heartbeatModule = await import("../../lib/driver-location-heartbeat");
     await heartbeatModule.stopDriverLocationHeartbeat();
   }
 });
 
+it.each([null, "", "  "])(
+  "leaves native tracking idle without a usable session driver (%s)",
+  async (driverId) => {
+    if (driverId !== null) await restoreSession(driverId);
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const task = { driverId: "driver-001", taskId: "task-001" };
+    const epoch = heartbeat.getDriverHeartbeatMutationEpoch();
+    const trip = await heartbeat.syncDriverLocationHeartbeat(task);
+    const available = await heartbeat.syncDriverOnlineAvailableHeartbeat();
+    expect.soft(trip.status).toBe("idle");
+    expect.soft(available.status).toBe("idle");
+    expect(heartbeat.getDriverHeartbeatMutationEpoch()).toBe(epoch);
+    expect(getForegroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(watchPositionAsync).not.toHaveBeenCalled();
+    expect(startLocationUpdatesAsync).not.toHaveBeenCalled();
+    expect(getLastKnownPositionAsync).not.toHaveBeenCalled();
+    expect(enqueueDriverLocationEvent).not.toHaveBeenCalled();
+  },
+);
+
 describe("driver location heartbeat transport", () => {
+  beforeEach(() => restoreSession("driver-001"));
+
   it("keeps foreground updates for trip metrics while background transport owns heartbeats", async () => {
     const heartbeatModule = await import("../../lib/driver-location-heartbeat");
 
@@ -172,6 +210,7 @@ describe("driver location heartbeat transport", () => {
 
     expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(1);
     expect(enqueueDriverLocationEvent).toHaveBeenCalledWith({
+      driverId: "driver-001",
       taskId: "task-001",
       vehicleId: null,
       lat: 25.033,
@@ -231,6 +270,7 @@ describe("driver location heartbeat transport", () => {
     await flushHeartbeatQueue();
 
     expect(enqueueDriverLocationEvent).toHaveBeenCalledWith({
+      driverId: "driver-001",
       taskId: "task-001",
       vehicleId: null,
       lat: 25.033,
@@ -325,6 +365,7 @@ describe("driver location heartbeat transport", () => {
 
     expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(2);
     expect(enqueueDriverLocationEvent).toHaveBeenNthCalledWith(1, {
+      driverId: "driver-001",
       taskId: "task-001",
       vehicleId: null,
       lat: 25.033,
@@ -338,6 +379,7 @@ describe("driver location heartbeat transport", () => {
       preserveKeyEvent: false,
     });
     expect(enqueueDriverLocationEvent).toHaveBeenNthCalledWith(2, {
+      driverId: "driver-001",
       taskId: "task-001",
       vehicleId: null,
       lat: 25.033,
@@ -354,6 +396,8 @@ describe("driver location heartbeat transport", () => {
 });
 
 describe("driver online_available continuous tracking", () => {
+  beforeEach(() => restoreSession("driver-001"));
+
   it("emits background heartbeats at the 30s / 100m online_available cadence", async () => {
     const heartbeatModule = await import("../../lib/driver-location-heartbeat");
 
@@ -461,6 +505,8 @@ describe("driver online_available continuous tracking", () => {
 });
 
 describe("driver heartbeat task and vehicle context", () => {
+  beforeEach(() => restoreSession("driver-context"));
+
   it.each([
     ["foreground", false],
     ["background", true],
@@ -492,6 +538,7 @@ describe("driver heartbeat task and vehicle context", () => {
 
       expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(1);
       expect(enqueueDriverLocationEvent).toHaveBeenCalledWith({
+        driverId: "driver-context",
         taskId: "task-context-a",
         vehicleId: "vehicle-context-a",
         lat: 25.033,
@@ -642,6 +689,8 @@ describe("driver heartbeat task and vehicle context", () => {
 });
 
 describe("normal foreground-service notification language", () => {
+  beforeEach(() => restoreSession("driver-notification-001"));
+
   it.each([
     {
       workState: "available",
@@ -730,7 +779,10 @@ describe("normal foreground-service notification language", () => {
 });
 
 describe("F3a logout and session clear integration", () => {
+  beforeEach(() => restoreSession("driver-001"));
+
   it("stops online_available heartbeat immediately when revokeDriverDeviceBinding runs", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("offline")));
     let osUpdatesRunning = false;
     hasStartedLocationUpdatesAsync.mockImplementation(
       async () => osUpdatesRunning,
@@ -790,6 +842,8 @@ describe("F3a logout and session clear integration", () => {
 });
 
 describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries", () => {
+  beforeEach(() => restoreSession("driver-1"));
+
   function deferred<T>() {
     let resolve!: (value: T) => void;
     const promise = new Promise<T>((r) => {
@@ -797,6 +851,56 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
     });
     return { promise, resolve };
   }
+
+  it.each([
+    ["driver-1", "on_trip"],
+    ["driver-2", "on_trip"],
+    ["driver-2", "completed"],
+  ] as const)(
+    "keeps the next login's position out of a pending tracking request (%s, %s)",
+    async (nextDriverId, status) => {
+      const driver = await import("@/lib/api-client");
+      const heartbeat = await import("../../lib/driver-location-heartbeat");
+      const checking = deferred<void>();
+      const release = deferred<void>();
+      const check =
+        status === "completed"
+          ? hasStartedLocationUpdatesAsync
+          : getForegroundPermissionsAsync;
+      check.mockImplementationOnce(async () => {
+        checking.resolve();
+        await release.promise;
+        return status === "completed" ? false : { granted: true };
+      });
+      const retry = heartbeat.syncDriverLocationHeartbeat({
+        driverId: "driver-1",
+        taskId: "task-1",
+        status,
+      });
+      await checking.promise;
+      await driver.clearDriverProvisioning();
+      await restoreSession(nextDriverId);
+      const fresh = createLocation(Date.now());
+      getLastKnownPositionAsync.mockResolvedValueOnce(fresh);
+      const current = await heartbeat.syncDriverLocationHeartbeat({
+        driverId: nextDriverId,
+        taskId: nextDriverId === "driver-1" ? "task-1" : "task-2",
+      });
+      expect(current.status).toBe("active");
+      expect(current.latestUpdate?.longitude).toBe(fresh.coords.longitude);
+
+      release.resolve();
+      expect(await retry).toEqual({
+        status: "idle",
+        message: null,
+        latestUpdate: null,
+      });
+      expect(heartbeat.getLatestDriverLocationUpdate()).toEqual(
+        current.latestUpdate,
+      );
+      expect(startLocationUpdatesAsync).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("coalesces concurrent calls for the exact same task while waiting on GPS fix", async () => {
     const gpsGate = deferred<MockLocationObject | null>();
@@ -1087,6 +1191,7 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
       formatDriverError: () => "location port error",
       sanitizeLogMessage: (value: string) => value,
       isDriverIdentityProvisioned: () => true,
+      getDriverId: () => "driver-1",
     }));
     try {
       const heartbeat = await import("../../lib/driver-location-heartbeat");
@@ -1291,5 +1396,648 @@ describe("G1 concurrent applyHeartbeatTracking coalescing and safety boundaries"
     expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
     expect(stopLocationUpdatesAsync).toHaveBeenCalled();
     expect(osStarted).toBe(false);
+  });
+
+  it("F3: syncDriverLocationHeartbeat reads without prompting when requestPermissions is false and preserves default prompting", async () => {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const task = {
+      taskId: "task-f3-1",
+      driverId: "driver-1",
+      vehicleId: "veh-f3-1",
+      status: "on_trip",
+    };
+
+    // 1. Foreground granted, background denied with requestPermissions: false -> foreground tracking active, 0 prompts
+    getForegroundPermissionsAsync.mockResolvedValueOnce({ granted: true });
+    getBackgroundPermissionsAsync.mockResolvedValueOnce({ granted: false });
+    const fgOnly = await heartbeat.syncDriverLocationHeartbeat(task, {
+      requestPermissions: false,
+    });
+    expect(fgOnly.status).toBe("active");
+    expect(fgOnly.message).toContain("Foreground trip tracking is active");
+    expect(requestForegroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(requestBackgroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(watchPositionAsync).toHaveBeenCalledTimes(1);
+    expect(startLocationUpdatesAsync).not.toHaveBeenCalled();
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+
+    // 2. Foreground denied with requestPermissions: false -> blocked, 0 prompts
+    getForegroundPermissionsAsync.mockResolvedValueOnce({ granted: false });
+    const fgDenied = await heartbeat.syncDriverLocationHeartbeat(task, {
+      requestPermissions: false,
+    });
+    expect(fgDenied).toMatchObject({
+      status: "permission_denied",
+      reason: "LOCATION_PERMISSION_DENIED",
+    });
+    expect(requestForegroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(requestBackgroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBeNull();
+    expect(startLocationUpdatesAsync).not.toHaveBeenCalled();
+
+    // 3. Foreground + background granted with requestPermissions: false -> background tracking active, 0 prompts
+    getForegroundPermissionsAsync.mockResolvedValueOnce({ granted: true });
+    getBackgroundPermissionsAsync.mockResolvedValueOnce({ granted: true });
+    const bgActive = await heartbeat.syncDriverLocationHeartbeat(task, {
+      requestPermissions: false,
+    });
+    expect(bgActive).toMatchObject({
+      status: "active",
+      message: null,
+    });
+    expect(requestForegroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(requestBackgroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(startLocationUpdatesAsync).toHaveBeenCalledTimes(1);
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+
+    // 4. Default (omitted options) preserves prompting when background or foreground is missing
+    getForegroundPermissionsAsync.mockResolvedValueOnce({ granted: true });
+    getBackgroundPermissionsAsync.mockResolvedValueOnce({ granted: false });
+    requestBackgroundPermissionsAsync.mockResolvedValueOnce({ granted: false });
+    const defaultBgPrompt = await heartbeat.syncDriverLocationHeartbeat(task);
+    expect(defaultBgPrompt.status).toBe("active");
+    expect(requestBackgroundPermissionsAsync).toHaveBeenCalledTimes(1);
+
+    getForegroundPermissionsAsync.mockResolvedValueOnce({ granted: false });
+    requestForegroundPermissionsAsync.mockResolvedValueOnce({ granted: false });
+    const defaultFgPrompt = await heartbeat.syncDriverLocationHeartbeat(task);
+    expect(defaultFgPrompt).toMatchObject({
+      status: "permission_denied",
+      reason: "LOCATION_PERMISSION_DENIED",
+    });
+    expect(requestForegroundPermissionsAsync).toHaveBeenCalledTimes(1);
+  });
+
+  it("F3 boundary: in-flight silent active-task sync does not swallow concurrent prompting request", async () => {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const task = {
+      taskId: "task-f3-concurrent-1",
+      driverId: "driver-1",
+      vehicleId: "veh-f3-1",
+      status: "on_trip",
+    };
+    const queueGate = deferred<void>();
+    initializeDriverLocationOfflineQueue.mockImplementationOnce(
+      () => queueGate.promise,
+    );
+    getForegroundPermissionsAsync.mockResolvedValue({ granted: true });
+    let bgGranted = false;
+    getBackgroundPermissionsAsync.mockImplementation(async () => ({
+      granted: bgGranted,
+    }));
+    requestBackgroundPermissionsAsync.mockImplementation(async () => {
+      bgGranted = true;
+      return { granted: true };
+    });
+
+    const silentPromise = heartbeat.syncDriverLocationHeartbeat(task, {
+      requestPermissions: false,
+    });
+    await flushHeartbeatQueue();
+
+    const promptingPromise = heartbeat.syncDriverLocationHeartbeat(task, {
+      requestPermissions: true,
+    });
+    await flushHeartbeatQueue();
+
+    queueGate.resolve(undefined);
+    const [silentResult, promptingResult] = await Promise.all([
+      silentPromise,
+      promptingPromise,
+    ]);
+
+    expect(requestBackgroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(silentResult).toMatchObject({ status: "active", message: null });
+    expect(promptingResult).toMatchObject({ status: "active", message: null });
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+    expect(startLocationUpdatesAsync).toHaveBeenCalledTimes(1);
+  });
+
+  it("F3 boundary: concurrent silent recheck on in-flight prompting active-task sync does not escalate permissions", async () => {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const task = {
+      taskId: "task-f3-concurrent-2",
+      driverId: "driver-1",
+      vehicleId: "veh-f3-2",
+      status: "on_trip",
+    };
+    let osStarted = false;
+    hasStartedLocationUpdatesAsync.mockImplementation(async () => osStarted);
+    startLocationUpdatesAsync.mockImplementation(async () => {
+      osStarted = true;
+    });
+    stopLocationUpdatesAsync.mockImplementation(async () => {
+      osStarted = false;
+    });
+    let bgGranted = false;
+    getForegroundPermissionsAsync.mockResolvedValue({ granted: true });
+    getBackgroundPermissionsAsync.mockImplementation(async () => ({
+      granted: bgGranted,
+    }));
+    requestBackgroundPermissionsAsync.mockImplementation(async () => {
+      bgGranted = true;
+      return { granted: true };
+    });
+
+    const gpsGate = deferred<MockLocationObject | null>();
+    const gpsStarted = deferred<void>();
+    getLastKnownPositionAsync.mockImplementationOnce(() => {
+      gpsStarted.resolve(undefined);
+      return gpsGate.promise;
+    });
+
+    const promptingPromise = heartbeat.syncDriverLocationHeartbeat(task, {
+      requestPermissions: true,
+    });
+    await gpsStarted.promise;
+    expect(requestBackgroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(osStarted).toBe(true);
+
+    // Background permission revoked mid-flight while silent recheck coalesces.
+    bgGranted = false;
+    const silentRecheck = heartbeat.syncDriverLocationHeartbeat(task, {
+      requestPermissions: false,
+    });
+    await flushHeartbeatQueue();
+
+    gpsGate.resolve(null);
+    const [promptResult, recheckResult] = await Promise.all([
+      promptingPromise,
+      silentRecheck,
+    ]);
+
+    // Must not call requestBackgroundPermissionsAsync a second time.
+    expect(requestBackgroundPermissionsAsync).toHaveBeenCalledTimes(1);
+    expect(requestForegroundPermissionsAsync).not.toHaveBeenCalled();
+    expect(promptResult.status).toBe("active");
+    expect(promptResult.message).toContain(
+      "Foreground trip tracking is active",
+    );
+    expect(recheckResult.status).toBe("active");
+    expect(recheckResult.message).toContain(
+      "Foreground trip tracking is active",
+    );
+    expect(heartbeat.getActiveDriverHeartbeatWorkState()).toBe("on_trip");
+    expect(stopLocationUpdatesAsync).toHaveBeenCalled();
+    expect(osStarted).toBe(false);
+  });
+
+  it("P1-1: clears latestUpdate on session change and ignores late watch, task, seed, and queued callbacks from prior driver", async () => {
+    vi.resetModules();
+    let provisioned = true;
+    let driverId = "drv-a";
+    let sessionEpoch = 1;
+    const epochListeners = new Set<() => void>();
+    const cacheClearHandlers = new Set<() => void | Promise<void>>();
+    vi.doMock("@/lib/api-client", () => ({
+      formatDriverError: (error: unknown, fallback: string) =>
+        error instanceof Error ? error.message : fallback,
+      sanitizeLogMessage: (value: string | undefined) => value ?? null,
+      isDriverIdentityProvisioned: () => provisioned,
+      getDriverId: () => driverId,
+      getDriverSessionEpoch: () => sessionEpoch,
+      subscribeDriverSessionEpoch: (listener: () => void) => {
+        epochListeners.add(listener);
+        return () => epochListeners.delete(listener);
+      },
+      registerProtectedCacheClearHandler: (
+        handler: () => void | Promise<void>,
+      ) => {
+        cacheClearHandlers.add(handler);
+        return () => cacheClearHandlers.delete(handler);
+      },
+    }));
+
+    try {
+      const heartbeat = await import("../../lib/driver-location-heartbeat");
+      const enqueueBlocker = deferred<void>();
+      enqueueDriverLocationEvent.mockImplementationOnce(
+        () => enqueueBlocker.promise,
+      );
+
+      getLastKnownPositionAsync.mockResolvedValueOnce(null);
+      getCurrentPositionAsync.mockResolvedValueOnce(
+        createLocation(1_000, 25.033, 121.56),
+      );
+      await heartbeat.syncDriverLocationHeartbeat({
+        taskId: "task-a",
+        driverId: "drv-a",
+        vehicleId: "VEH-a",
+        status: "on_trip",
+      });
+      const staleWatchCallback = watchCallback;
+      const staleTaskHandler = taskHandler;
+      expect(heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+        latitude: 25.033,
+        longitude: 121.56,
+      });
+
+      // Queue a second A fix behind the unresolved first enqueue.
+      staleWatchCallback?.(createLocation(16_000, 25.034, 121.561));
+      await flushHeartbeatQueue();
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(1);
+
+      // Logout A -> fires session epoch listener.
+      provisioned = false;
+      sessionEpoch = 2;
+      for (const listener of [...epochListeners]) {
+        listener();
+      }
+      expect(heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+
+      // Late watch & background task callbacks from A must be ignored.
+      staleWatchCallback?.(createLocation(32_000, 25.035, 121.562));
+      await staleTaskHandler?.({
+        data: { locations: [createLocation(33_000, 25.036, 121.563)] },
+      });
+      expect(heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+
+      // Sign in B with no GPS fix -> latestUpdate stays null and B enqueues nothing.
+      provisioned = true;
+      driverId = "drv-b";
+      sessionEpoch = 3;
+      for (const listener of [...epochListeners]) {
+        listener();
+      }
+
+      const staleSeedGate = deferred<MockLocationObject | null>();
+      getLastKnownPositionAsync.mockResolvedValueOnce(null);
+      getCurrentPositionAsync.mockImplementationOnce(
+        () => staleSeedGate.promise,
+      );
+      const bSync = heartbeat.syncDriverLocationHeartbeat(
+        {
+          taskId: "task-b",
+          driverId: "drv-b",
+          vehicleId: "VEH-b",
+          status: "on_trip",
+        },
+        { requestPermissions: false },
+      );
+      await flushHeartbeatQueue();
+
+      // Unblock A's queued write -> the queued second A fix must not enqueue under B.
+      enqueueBlocker.resolve(undefined);
+      await flushHeartbeatQueue();
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(1);
+
+      // Resolve B's seed with null -> still null, nothing enqueued for B.
+      staleSeedGate.resolve(null);
+      await bSync;
+      expect(heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(1);
+
+      // A's delayed cache clear handler must not stop B's active tracking.
+      for (const handler of [...cacheClearHandlers]) {
+        await handler();
+      }
+      expect(heartbeat.getActiveDriverHeartbeatTaskId()).toBe("task-b");
+    } finally {
+      vi.doUnmock("@/lib/api-client");
+      vi.resetModules();
+    }
+  });
+
+  it("P1-3: passes mayShowUserSettingsDialog: false when requestPermissions is false and preserves true for explicit calls", async () => {
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    const task = {
+      taskId: "task-settings-opt",
+      driverId: "driver-1",
+      vehicleId: "veh-settings",
+      status: "on_trip",
+    };
+
+    await heartbeat.syncDriverLocationHeartbeat(task, {
+      requestPermissions: false,
+    });
+    expect(watchPositionAsync).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mayShowUserSettingsDialog: false }),
+      expect.any(Function),
+    );
+    expect(getCurrentPositionAsync).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mayShowUserSettingsDialog: false }),
+    );
+
+    watchPositionAsync.mockClear();
+    getCurrentPositionAsync.mockClear();
+
+    await heartbeat.syncDriverLocationHeartbeat(task, {
+      requestPermissions: true,
+    });
+    expect(watchPositionAsync).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mayShowUserSettingsDialog: true }),
+      expect.any(Function),
+    );
+    expect(getCurrentPositionAsync).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mayShowUserSettingsDialog: true }),
+    );
+
+    watchPositionAsync.mockClear();
+    getCurrentPositionAsync.mockClear();
+
+    await heartbeat.syncDriverLocationHeartbeat(task);
+    expect(watchPositionAsync).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mayShowUserSettingsDialog: true }),
+      expect.any(Function),
+    );
+    expect(getCurrentPositionAsync).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mayShowUserSettingsDialog: true }),
+    );
+  });
+
+  it("P1-1a: enforces cross-driver sample boundary across task, watch, and seed while preserving same-driver fixes", async () => {
+    vi.useFakeTimers();
+    const startTime = Date.parse("2026-12-28T01:44:21.255Z");
+    vi.setSystemTime(startTime);
+
+    vi.resetModules();
+    let provisioned = true;
+    let driverId = "drv-a";
+    let sessionEpoch = 1;
+    const epochListeners = new Set<() => void>();
+    vi.doMock("@/lib/api-client", () => ({
+      formatDriverError: (error: unknown, fallback: string) =>
+        error instanceof Error ? error.message : fallback,
+      sanitizeLogMessage: (value: string | undefined) => value ?? null,
+      isDriverIdentityProvisioned: () => provisioned,
+      getDriverId: () => driverId,
+      getDriverSessionEpoch: () => sessionEpoch,
+      subscribeDriverSessionEpoch: (listener: () => void) => {
+        epochListeners.add(listener);
+        return () => epochListeners.delete(listener);
+      },
+      registerProtectedCacheClearHandler: () => () => undefined,
+    }));
+
+    try {
+      const heartbeat = await import("../../lib/driver-location-heartbeat");
+
+      // Driver A starts and emits an initial cold-start last-known position (same-driver allowed).
+      getLastKnownPositionAsync.mockResolvedValueOnce(
+        createLocation(startTime - 5_000, 25.033, 121.559),
+      );
+      await heartbeat.syncDriverLocationHeartbeat({
+        taskId: "task-a",
+        driverId: "drv-a",
+        vehicleId: "VEH-a",
+        status: "on_trip",
+      });
+      expect(heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+        longitude: 121.559,
+      });
+
+      // Same driver A receives a delayed 30s background fix -> accepted.
+      vi.setSystemTime(startTime + 30_000);
+      await taskHandler?.({
+        data: {
+          locations: [createLocation(startTime, 25.033, 121.56)],
+        },
+      });
+      await flushHeartbeatQueue();
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(2);
+
+      // Logout A at +31s, login B at +40s.
+      vi.setSystemTime(startTime + 31_000);
+      provisioned = false;
+      sessionEpoch = 2;
+      for (const listener of [...epochListeners]) listener();
+
+      vi.setSystemTime(startTime + 40_000);
+      provisioned = true;
+      driverId = "drv-b";
+      sessionEpoch = 3;
+      for (const listener of [...epochListeners]) listener();
+
+      // B's seed receives A's cached last-known fix -> rejected and falls through to getCurrentPositionAsync.
+      getLastKnownPositionAsync.mockResolvedValueOnce(
+        createLocation(startTime, 25.033, 121.56),
+      );
+      getCurrentPositionAsync.mockResolvedValueOnce(
+        createLocation(startTime + 40_000, 25.033, 121.563),
+      );
+      await heartbeat.syncDriverLocationHeartbeat(
+        {
+          taskId: "task-b",
+          driverId: "drv-b",
+          vehicleId: "VEH-b",
+          status: "on_trip",
+        },
+        { requestPermissions: false },
+      );
+      await flushHeartbeatQueue();
+      expect(heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+        longitude: 121.563,
+        recordedAt: new Date(startTime + 40_000).toISOString(),
+      });
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(3);
+
+      // B's watch & task callbacks receive pre-switch A locations -> rejected.
+      watchCallback?.(createLocation(startTime + 10_000, 25.033, 121.561));
+      await taskHandler?.({
+        data: {
+          locations: [createLocation(startTime + 20_000, 25.033, 121.562)],
+        },
+      });
+      await flushHeartbeatQueue();
+      expect(heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+        longitude: 121.563,
+      });
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(3);
+
+      // Post-switch batch containing [old A, fresh B] picks only fresh B.
+      await taskHandler?.({
+        data: {
+          locations: [
+            createLocation(startTime + 10_000, 25.033, 121.561),
+            createLocation(startTime + 60_000, 25.033, 121.565),
+          ],
+        },
+      });
+      await flushHeartbeatQueue();
+      expect(heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+        longitude: 121.565,
+      });
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+      vi.doUnmock("@/lib/api-client");
+      vi.resetModules();
+    }
+  });
+
+  it("P1-1a cross-process: persists driver switch boundary across resetModules for seed, watch, and task while allowing same-driver restarts", async () => {
+    vi.useFakeTimers();
+    const startTime = Date.parse("2026-12-28T01:44:21.255Z");
+    vi.setSystemTime(startTime);
+
+    const sharedStore = new Map<string, string>();
+    const driverStorage = {
+      getItemAsync: async (key: string) => sharedStore.get(key) ?? null,
+      setItemAsync: async (key: string, value: string) => {
+        sharedStore.set(key, value);
+      },
+      deleteItemAsync: async (key: string) => {
+        sharedStore.delete(key);
+      },
+    };
+
+    const loadProcess = async (initial: {
+      provisioned: boolean;
+      driverId: string;
+      sessionEpoch: number;
+    }) => {
+      vi.resetModules();
+      taskDefined = false;
+      taskHandler = null;
+      watchCallback = null;
+      let provisioned = initial.provisioned;
+      let driverId = initial.driverId;
+      let sessionEpoch = initial.sessionEpoch;
+      const epochListeners = new Set<() => void>();
+      const clearHandlers = new Set<() => Promise<void> | void>();
+
+      vi.doMock("@/lib/api-client", () => ({
+        driverStorage,
+        formatDriverError: (error: unknown, fallback: string) =>
+          error instanceof Error ? error.message : fallback,
+        sanitizeLogMessage: (value: string | undefined) => value ?? null,
+        isDriverIdentityProvisioned: () => provisioned,
+        getDriverId: () => driverId,
+        getDriverSessionEpoch: () => sessionEpoch,
+        subscribeDriverSessionEpoch: (listener: () => void) => {
+          epochListeners.add(listener);
+          return () => epochListeners.delete(listener);
+        },
+        registerProtectedCacheClearHandler: (
+          handler: () => Promise<void> | void,
+        ) => {
+          clearHandlers.add(handler);
+          return () => clearHandlers.delete(handler);
+        },
+      }));
+
+      const heartbeat = await import("@/lib/driver-location-heartbeat");
+      return {
+        heartbeat,
+        logout: async () => {
+          provisioned = false;
+          sessionEpoch += 1;
+          for (const listener of [...epochListeners]) listener();
+          for (const handler of [...clearHandlers]) await handler();
+        },
+        signIn: (nextDriverId: string) => {
+          provisioned = true;
+          driverId = nextDriverId;
+          sessionEpoch += 1;
+          for (const listener of [...epochListeners]) listener();
+        },
+      };
+    };
+
+    try {
+      // Process 1: Driver A records a fix at t, then logs out at t + 1s.
+      const proc1 = await loadProcess({
+        provisioned: true,
+        driverId: "drv-a",
+        sessionEpoch: 1,
+      });
+      getLastKnownPositionAsync.mockResolvedValueOnce(
+        createLocation(startTime, 25.033, 121.56),
+      );
+      await proc1.heartbeat.syncDriverLocationHeartbeat(
+        {
+          taskId: "task-a",
+          driverId: "drv-a",
+          vehicleId: "VEH-a",
+          status: "on_trip",
+        },
+        { requestPermissions: false },
+      );
+      await flushHeartbeatQueue();
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(startTime + 1_000);
+      await proc1.logout();
+      expect(sharedStore.has("drts.driver.locationSampleBoundary")).toBe(true);
+
+      // Process 2: same driver A signs back in after restart -> cached point still allowed.
+      vi.setSystemTime(startTime + 4_000);
+      const proc2 = await loadProcess({
+        provisioned: false,
+        driverId: "drv-a",
+        sessionEpoch: 2,
+      });
+      proc2.signIn("drv-a");
+      getLastKnownPositionAsync.mockResolvedValueOnce(
+        createLocation(startTime, 25.033, 121.56),
+      );
+      await proc2.heartbeat.syncDriverLocationHeartbeat(
+        {
+          taskId: "task-a",
+          driverId: "drv-a",
+          vehicleId: "VEH-a",
+          status: "on_trip",
+        },
+        { requestPermissions: false },
+      );
+      await flushHeartbeatQueue();
+      expect(proc2.heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+        longitude: 121.56,
+      });
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(2);
+
+      // Logout A again, restart into Process 3, activate B -> seed, watch, and task all reject A's old fix.
+      vi.setSystemTime(startTime + 5_000);
+      await proc2.logout();
+
+      vi.setSystemTime(startTime + 10_000);
+      const proc3 = await loadProcess({
+        provisioned: false,
+        driverId: "drv-a",
+        sessionEpoch: 3,
+      });
+      proc3.signIn("drv-b");
+      getLastKnownPositionAsync.mockResolvedValueOnce(
+        createLocation(startTime, 25.033, 121.56),
+      );
+      getCurrentPositionAsync.mockResolvedValueOnce(null);
+      await proc3.heartbeat.syncDriverLocationHeartbeat(
+        {
+          taskId: "task-b",
+          driverId: "drv-b",
+          vehicleId: "VEH-b",
+          status: "on_trip",
+        },
+        { requestPermissions: false },
+      );
+      await flushHeartbeatQueue();
+      expect(proc3.heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(2);
+
+      watchCallback?.(createLocation(startTime + 2_000, 25.033, 121.561));
+      await taskHandler?.({
+        data: {
+          locations: [createLocation(startTime + 3_000, 25.033, 121.562)],
+        },
+      });
+      await flushHeartbeatQueue();
+      expect(proc3.heartbeat.getLatestDriverLocationUpdate()).toBeNull();
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(2);
+
+      await taskHandler?.({
+        data: {
+          locations: [createLocation(startTime + 10_000, 25.033, 121.563)],
+        },
+      });
+      await flushHeartbeatQueue();
+      expect(proc3.heartbeat.getLatestDriverLocationUpdate()).toMatchObject({
+        longitude: 121.563,
+      });
+      expect(enqueueDriverLocationEvent).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+      vi.doUnmock("@/lib/api-client");
+      vi.resetModules();
+    }
   });
 });

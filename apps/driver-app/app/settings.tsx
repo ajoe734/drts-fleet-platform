@@ -451,7 +451,7 @@ export default function SettingsScreen() {
           .updateDriverProfile(
             buildProfileCommand(profileValues, initialProfile),
           )
-          .then(() => ({ section: "profile" as const })),
+          .then((record) => ({ section: "profile" as const, record })),
       );
     }
 
@@ -471,6 +471,7 @@ export default function SettingsScreen() {
       const failed: Array<{ section: "settings" | "profile"; reason: unknown }> =
         [];
       let savedSettingsRecord: unknown;
+      let savedProfileRecord: unknown;
 
       results.forEach((entry, index) => {
         const section: "settings" | "profile" =
@@ -479,6 +480,8 @@ export default function SettingsScreen() {
           saved.push(entry.value.section);
           if (entry.value.section === "settings") {
             savedSettingsRecord = entry.value.record;
+          } else {
+            savedProfileRecord = entry.value.record;
           }
         } else {
           failed.push({ section, reason: entry.reason });
@@ -499,8 +502,17 @@ export default function SettingsScreen() {
           commitDriverLocaleRecord(savedSettingsRecord, driverId);
         }
       }
-      if (saved.includes("profile")) {
-        setInitialProfile(profileValues);
+      if (
+        saved.includes("profile") &&
+        getDriverLocaleOwnerGeneration() === ownerAtSave &&
+        isDriverIdentityProvisioned() &&
+        getDriverId() === driverId
+      ) {
+        const confirmed = profileValuesFromRecord(
+          savedProfileRecord as DriverProfileRecord,
+        );
+        setProfileValues(confirmed);
+        setInitialProfile(confirmed);
       }
 
       const formatSectionName = (section: "settings" | "profile") =>

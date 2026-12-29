@@ -28,20 +28,70 @@ export const espeakArgs = Object.freeze(
   `-b 1 -v ${espeakVoice} -s 165 -a 75`.split(" "),
 );
 
-/** The approved generator settings behind a seed, as recorded in the manifest. */
-export function synthesisRecipe({ kokoroVoice }) {
+// Kokoro skips Arabic digits: 松壽路20號 is spoken as 松壽路號. These rules from
+// the model archive make it read them.
+const numberRuleFiles = Object.freeze({
+  "phone-zh.fst":
+    "1ac2b6fa56b1442320c4de7db08353bab8963a2b57f365eebcdd3a2d3562f8d7",
+  "date-zh.fst":
+    "eb8aa079ae3cb81d8f4404992f39d61a0cb990947512b5b8d1e54d1f6980e718",
+  "number-zh.fst":
+    "743f402181fcfebf76cc2f0546b71fa26476e626fbe4e460fb7b4c3a7a8bd5bd",
+});
+export const numberRulesArg = `--tts-rule-fsts=${Object.keys(numberRuleFiles).join(",")}`;
+
+// Kokoro's own lexicon-zh.txt lists 地点 but not 地點, so the traditional word is
+// read one character at a time and 地 becomes ㄉㄜ. The checked-in file gives 地點
+// the sounds that the model already has for 地点. It is approved for one turn,
+// because every other recording was made and measured without it.
+const extraLexicons = Object.freeze({
+  "zh-tw-location.txt": Object.freeze({
+    turnId: "utt_g09_02",
+    sha256: "c7312a48163ccc84c2f879149d36e71f6d0e31e11b27fa18fbbdbeffb67538a1",
+  }),
+});
+
+function extraLexicon(name, turnId) {
+  if (!Object.hasOwn(extraLexicons, name))
+    throw new Error(`recipe_file_unpinned:${name}`);
+  if (extraLexicons[name].turnId !== turnId)
+    throw new Error(`recipe_lexicon_not_approved:${name}:${turnId}`);
+  return { [name]: extraLexicons[name].sha256 };
+}
+
+/**
+ * The approved generator settings behind a seed, as recorded in the manifest.
+ * `kokoroArgs` are the further arguments its recording was made with, in order.
+ * `kokoroLexicon` is the extra lexicon file it was made with, if any.
+ */
+export function synthesisRecipe({
+  turnId,
+  kokoroVoice,
+  kokoroArgs = [],
+  kokoroLexicon,
+}) {
   if (kokoroVoice === undefined) {
     return {
       command: `espeak-ng ${espeakArgs.join(" ")} -w <output.wav> -- <script>`,
       version: "espeak-ng 1.51+dfsg-12build1 (Ubuntu noble amd64)",
     };
   }
+  const ruleFiles = kokoroArgs
+    .flatMap((argument) => argument.match(/[\w-]+\.fst/gu) ?? [])
+    .map((name) => {
+      if (!Object.hasOwn(numberRuleFiles, name))
+        throw new Error(`recipe_file_unpinned:${name}`);
+      return [name, numberRuleFiles[name]];
+    });
+  const lexiconFiles =
+    kokoroLexicon === undefined ? {} : extraLexicon(kokoroLexicon, turnId);
   return {
     command: [
       "sherpa-onnx-offline-tts --kokoro-model=model.onnx",
       "--kokoro-voices=voices.bin --kokoro-tokens=tokens.txt",
       "--kokoro-data-dir=espeak-ng-data",
-      "--kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt",
+      `--kokoro-lexicon=${["lexicon-us-en.txt", "lexicon-zh.txt", ...Object.keys(lexiconFiles)].join(",")}`,
+      ...kokoroArgs,
       `--num-threads=1 --sid=${kokoroVoice}`,
       "--output-filename=<output.wav> <script>",
     ].join(" "),
@@ -49,8 +99,16 @@ export function synthesisRecipe({ kokoroVoice }) {
     // SHA-256 of the published kokoro-multi-lang-v1_1.tar.bz2.
     model_sha256:
       "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+    ...(ruleFiles.length ? { rule_files: Object.fromEntries(ruleFiles) } : {}),
+    ...(kokoroLexicon === undefined ? {} : { lexicon_files: lexiconFiles }),
   };
 }
+
+/** Whether a generator command says every number that the script contains. */
+export const readsNumbers = (script, command) =>
+  !/[0-9]/u.test(script) ||
+  !command.startsWith("sherpa-onnx-offline-tts ") ||
+  command.includes(` ${numberRulesArg} `);
 
 // Reviewed input/output pairs for the recipes above, which manifest.schema.json
 // also pins. Never derive these from the manifest or assetRoot. eSpeak seeds
@@ -221,16 +279,18 @@ export const ttsSeeds = Object.freeze(
       semanticTags: ["time", "correction"],
     },
     {
-      name: "g01-intersection",
+      name: "g01-intersection-kokoro",
       caseId: "VA-G01",
       turnId: "utt_g01_01",
       source: "cases_86",
+      kokoroVoice: 93,
+      kokoroArgs: ["--kokoro-length-scale=1.1"],
       inputSha256:
         "9ff4bd043998bfcfac71dd057ab87e302f2b8958e0d9dcf4a4c708595d64bd96",
       wavSha256:
-        "1cfbe12539b83a9c843cd016930f2a434ab409cd4f367ead781fc91ed675a223",
+        "6ccede31c716b144c900ec263fc6d5e46ff7b7a643a93b812f52aea1ecc62b00",
       pcmuSha256:
-        "6d197de227ad5292d77ad0874be8119b6fe190c31b2c91b1ab4e05a0e29f9d1a",
+        "f5e959c4ca734d8f7f5a4dad2d993db7888bb2e6662c0a495f5e142b24b7da1b",
       semanticTags: ["pickup_clue"],
     },
     {
@@ -870,6 +930,21 @@ export const ttsSeeds = Object.freeze(
         "d9fff4293c87fc1ab809e48ef6fc13781c950a1bdf6417e276374c32438d9fc5",
       semanticTags: ["confirmation"],
     },
+    {
+      name: "g09-location-kokoro",
+      caseId: "VA-G09",
+      turnId: "utt_g09_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      kokoroLexicon: "zh-tw-location.txt",
+      inputSha256:
+        "c4a1057231414c8bda336e516985824c179ad396315e28e9a68fdb293c6e4f61",
+      wavSha256:
+        "6ed1f499266a1e893852b8300828579b26596d59610c1c14f08b0dc14bb3a208",
+      pcmuSha256:
+        "d05071cf0c5f0d03db6cf85b510a769800d593ee5be1797587fb491c0498fe6e",
+      semanticTags: ["pickup_clue"],
+    },
   ].map(Object.freeze),
 );
 
@@ -878,6 +953,18 @@ export const ttsSeeds = Object.freeze(
 // them by file name: their cases were measured on these exact waveforms.
 export const calibrationSeeds = Object.freeze(
   [
+    {
+      name: "g01-intersection",
+      caseId: "VA-G01",
+      turnId: "utt_g01_01",
+      source: "cases_86",
+      inputSha256:
+        "9ff4bd043998bfcfac71dd057ab87e302f2b8958e0d9dcf4a4c708595d64bd96",
+      wavSha256:
+        "1cfbe12539b83a9c843cd016930f2a434ab409cd4f367ead781fc91ed675a223",
+      pcmuSha256:
+        "6d197de227ad5292d77ad0874be8119b6fe190c31b2c91b1ab4e05a0e29f9d1a",
+    },
     {
       name: "r05-barge-in",
       caseId: "VA-R05",

@@ -113,6 +113,23 @@ const negations = (text) => text.match(/[不没别]/gu)?.length ?? 0;
 const scriptOf = ({ case_id, turn_id }) =>
   synthesisInput("cases_86", case_id, turn_id);
 
+// 20號之1 or 20號對面 is another place than 20號.
+const HOUSE_NUMBER = new RegExp(
+  `([${NUMERALS}]+)号(之|[${NUMERALS}]|对面|隔壁|旁边|附近)?`,
+  "gu",
+);
+
+/** Whether the only house number heard is the one in the script. */
+function readHouseNumber(heard, expected) {
+  const spoken = [...heard.matchAll(HOUSE_NUMBER)];
+  if (!spoken.length) return "missing";
+  return spoken.every(
+    ([, run, more]) => numeralValue(run) === expected && !more,
+  )
+    ? "right"
+    : "wrong";
+}
+
 /** What one recogniser wrote at one position, against the frozen terms. */
 export function judgeText(criteria, turn, text) {
   const script = normalize(criteria, scriptOf(turn));
@@ -138,19 +155,18 @@ export function judgeText(criteria, turn, text) {
       reasons.add("negation_lost");
     if (!homophones.length) reasons.add("term_missing");
   }
-  if (turn.house_number) {
-    const values = [
-      ...heard.matchAll(new RegExp(`([${NUMERALS}]+)号`, "gu")),
-    ].map(([, run]) => run);
-    if (!values.length) reasons.add("house_number_missing");
-    else if (!values.map(numeralValue).includes(turn.house_number))
-      reasons.add("house_number_wrong");
-    else if (!values.includes(turn.house_number))
-      reasons.add("house_number_in_chinese_numerals");
-  }
+  const houseNumber =
+    turn.house_number && readHouseNumber(heard, turn.house_number);
+  if (houseNumber && houseNumber !== "right")
+    reasons.add(`house_number_${houseNumber}`);
+  else if (houseNumber && !heard.includes(`${turn.house_number}号`))
+    reasons.add("house_number_in_chinese_numerals");
+  const refused =
+    reasons.has("negation_added") || reasons.has("house_number_wrong");
 
   return {
-    ok: missing.length === 0 && !reasons.has("negation_added"),
+    ok: missing.length === 0 && !refused,
+    houseNumber,
     // The rule as first agreed. It ignores what else was heard, so this only
     // shows which recordings the refusals added here turned down.
     okByTermsAlone: terms
@@ -163,7 +179,7 @@ export function judgeText(criteria, turn, text) {
     ),
     // For reading only. 二十號 for 20號 never adds to `ok`.
     okIfNumeralsWereEqual:
-      !reasons.has("negation_added") &&
+      !refused &&
       (terms ?? [script]).every((term) =>
         says(foldNumerals(heard), foldNumerals(term)),
       ),
@@ -226,7 +242,7 @@ function turnOf(criteria, turnId) {
   return turn;
 }
 
-/** The registered generator command plus the extra arguments of a recipe. */
+/** The generator command that the corpus would register for a recipe. */
 export function describeAttempt(criteria, turnId, recipe, voice) {
   const turn = turnOf(criteria, turnId);
   check(Object.hasOwn(criteria.recipes, recipe), `recipe_unknown:${recipe}`);
@@ -234,26 +250,17 @@ export function describeAttempt(criteria, turnId, recipe, voice) {
     Number.isInteger(voice) && voice >= 3 && voice <= 102,
     `voice_not_mandarin:${voice}`,
   );
-  const extra = criteria.recipes[recipe].extra_args;
-  const base = synthesisRecipe({ kokoroVoice: voice });
-  const files = extra
-    .flatMap((argument) => argument.match(/[\w-]+\.fst/gu) ?? [])
-    .map((name) => {
-      check(criteria.recipe_files[name], `recipe_file_unpinned:${name}`);
-      return [name, criteria.recipe_files[name]];
-    });
+  const synthesis = synthesisRecipe({
+    kokoroVoice: voice,
+    kokoroArgs: criteria.recipes[recipe].extra_args,
+  });
+  for (const [name, hash] of Object.entries(synthesis.rule_files ?? {}))
+    check(criteria.recipe_files[name] === hash, `recipe_file_unpinned:${name}`);
   return {
     case_id: turn.case_id,
     input_sha256: turn.input_sha256,
     criterion_sha256: criterionSha256(criteria, turn),
-    synthesis: {
-      ...base,
-      command: base.command.replace(
-        " --num-threads=1 ",
-        ` ${[...extra, "--num-threads=1"].join(" ")} `,
-      ),
-      ...(files.length ? { rule_files: Object.fromEntries(files) } : {}),
-    },
+    synthesis,
   };
 }
 
@@ -333,6 +340,17 @@ export function judgeRecord(criteria, record) {
         ({ okIfNumeralsWereEqual }) => okIfNumeralsWereEqual,
       ).length,
       reasons,
+      ...(turn.house_number
+        ? {
+            house_number: Object.fromEntries(
+              ["right", "missing", "wrong"].map((read) => [
+                read,
+                results.filter(({ houseNumber }) => houseNumber === read)
+                  .length,
+              ]),
+            ),
+          }
+        : {}),
       ...(turn.required_terms
         ? {
             heard_terms: Object.fromEntries(
@@ -385,6 +403,22 @@ const termShare = ({ engines }) => {
   const sum = (index) => counts.reduce((acc, row) => acc + row[index], 0);
   return sum(1) ? sum(0) / sum(1) : 0;
 };
+/** How often recordings said the house number, with and without number rules. */
+function houseNumberReading(attempts) {
+  const tally = (group) => {
+    const counts = { recordings: group.length, right: 0, missing: 0, wrong: 0 };
+    for (const { house_number } of group.flatMap(({ engines }) =>
+      Object.values(engines),
+    ))
+      for (const [read, n] of Object.entries(house_number)) counts[read] += n;
+    return counts;
+  };
+  const ruled = ({ synthesis }) => synthesis?.rule_files !== undefined;
+  return {
+    with_number_rules: tally(attempts.filter(ruled)),
+    without_number_rules: tally(attempts.filter((x) => !ruled(x))),
+  };
+}
 const byResult = (field) => (a, b) =>
   lowest(b, field) - lowest(a, field) ||
   total(b, field) - total(a, field) ||
@@ -480,6 +514,7 @@ export function buildReport({ criteria, records, utterances, readAudio }) {
       },
       ...(turn.house_number
         ? {
+            house_number_reading: houseNumberReading(attempts),
             numeral_diagnostic: {
               counts_toward_eligibility: false,
               attempt_id: numerals.attempt_id,

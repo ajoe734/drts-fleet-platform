@@ -258,8 +258,21 @@ describe("exchangePartnerCallbackSession recognizes records built with the new s
     const repository = new IdentityRepository();
     const link = new PartnerUserIdentityLinkRepository();
     const tenant = new TenantPartnerService(new AuditNotificationService());
-    const jwt = new JwtAuthService(repository, tenant, undefined, undefined, link);
-    const oidc = new OidcPkceService(jwt, tenant, undefined, link, undefined, repository);
+    const jwt = new JwtAuthService(
+      repository,
+      tenant,
+      undefined,
+      undefined,
+      link,
+    );
+    const oidc = new OidcPkceService(
+      jwt,
+      tenant,
+      undefined,
+      link,
+      undefined,
+      repository,
+    );
 
     // createForInvitedPrincipal (this task), not resolveOrCreate: the link's
     // drtsPassengerId is the invited principal's already-known principalId.
@@ -272,7 +285,9 @@ describe("exchangePartnerCallbackSession recognizes records built with the new s
     expect(linked).not.toBeNull();
 
     async function login() {
-      const state = oidc.generateLoginParameters("partner", { partnerId: ENTRY });
+      const state = oidc.generateLoginParameters("partner", {
+        partnerId: ENTRY,
+      });
       return oidc.exchangePartnerCallbackSession(
         {
           provider: "oidc",
@@ -293,8 +308,10 @@ describe("exchangePartnerCallbackSession recognizes records built with the new s
 
     // No principal yet: findPrincipalById(drtsPassengerId) finds nothing, so
     // exchangePartnerCallbackSession must not grant managed Fleet access.
-    const unassigned = await login();
-    expect(unassigned.identity.membershipId).toBeUndefined();
+    await expect(login()).rejects.toMatchObject({
+      code: "IAM_MEMBERSHIP_NOT_ACTIVE",
+    });
+    expect(await repository.findPrincipalById(INVITED_PRINCIPAL_ID)).toBeNull();
 
     const now = "2026-11-14T10:05:00.000Z";
     await repository.ensurePrincipalRecord({
@@ -381,8 +398,9 @@ describe("exchangePartnerCallbackSession recognizes records built with the new s
       updatedAt: now,
     });
 
-    const result = await login();
-    expect(result.identity.membershipId).toBeUndefined();
+    await expect(login()).rejects.toMatchObject({
+      code: "IAM_MEMBERSHIP_NOT_ACTIVE",
+    });
   });
 
   it("FLEET-REINVITE-SAME-GOOGLE-ACCOUNT-20261122: reuses the existing fleet_staff_invitation link on re-verification and reads back the updated Fleet role on ordinary login", async () => {

@@ -300,7 +300,8 @@ controller and must never be copied from the request:
    compares all 19 before the first call.
 3. Call the driver once per smoke step, in plan order. The first failure stops
    the run. A `blocked` or `not_run` step does not.
-4. Release in reverse order in `finally`, then return the result.
+4. On the isolated zero-cost positive run, verify [event-driven caller audio](./scenario-triggers.md) in the remaining time. These diagnostics keep all ten verdicts and earn zero live passes.
+5. Release in reverse order in `finally`, then return the result.
 
 `preflightHostedPlan` always returns `liveAuthorized: false`, so its `ok` is no
 approval. `runHarness` refuses `D2_sip_audio_live_provider`, and also a scope
@@ -502,6 +503,45 @@ runner has `NET_RAW` for tcpdump inside the private network.
    Its own exit 0 covers this diagnostic.
    Missing proof, pending dispatch or a cleanup error fails the check.
 
+#### Concurrent local bookings (DEV-39)
+
+Set `VOICE_COMPOSE_LOCAL_CONCURRENT=1` on the same `run-isolated.sh` command
+to request two additional batches after the controls and private archive.
+The default is off. The Worker transport must identify each admitted session,
+and the caller and capture readers must support three loopback SIP/RTP pairs
+and raw caller lifecycle timestamps. Each extra extension uses its own SIP/RTP
+pair (15062/16002 and 15063/16006). Slot zero retains 15061/16000. Each
+capture must match its preassigned pair. The private switch routes both
+the main session and its readback child by the API admission. Missing
+events, unknown admissions and mixed captures fail the batch. The optional
+two additional CLI runs each add 600 seconds to the outer timeout for
+migration and execution. Individual stage and call limits stay the same.
+
+The controller freezes the same measured inputs for both runs, changing only
+the namespace. It prepares separate migrated databases and driver positions
+before releasing all callers together on one PBX and Worker per batch.
+The first batch requests one booking and one refusal. The second requests
+one refusal and two bookings. Both use the original `run.mjs` and ten smoke
+steps. Each line needs the full readback, UA speech end, server acknowledgement
+and database `awaiting_answer` within 17.5 seconds. A partial marker count in
+a failure log is diagnostic only.
+
+If a control fails at business session startup, readback timeout or the
+confirmed reply's speech window, the same entry can reproduce the failure
+under load after the controls have released all stages. This
+requires matching resource pins, the expected truncated-return result,
+clean inventories and no live access. The control failure remains in the
+receipt, the concurrent check stays false and the script exits nonzero
+even if both additional batches succeed.
+
+Read `receipt.json` and the private `batch-2` and `batch-3` JSON files together.
+The common interval runs from the latest SIP answer to the earliest hangup
+on the same monotonic clock. It must be positive. Every line needs its own
+recording and a matching database readback after hangup. Each confirmed
+line must dispatch once and each refusal must leave all seven counters at
+zero. A residual resource or a missing batch fails the check. N=2 is a local
+test value. Neither batch establishes production capacity or earns live credit.
+
 #### Boundary with C04 and hosted D2
 
 Step 1 uses the deterministic peer in
@@ -543,6 +583,43 @@ release fails the check. See `receipt.json` for `checks.rejection`, the
 CLI report under `rejection` and any `refusalFailure`. Keep the PCAP and
 WAV files private.
 
+#### DEV-38 dispatch isolation for UV-EXEC-028 and VOICE-E2E-COMPOSE-001
+
+The same isolated command also checks [§10.6](../../../../docs/04-uat/unattended-voice-live-telephony-evidence.md#106-缺件).
+After measurement, [the pair owner](./dispatch-isolation.mjs) seeds two
+fresh databases and uses the [existing verifier](../api-db/dispatch-isolation.md)
+to freeze each scope, driver, vehicle and SIP Call-ID before dialing. The
+private files stay outside the evidence directory. Each child receives only
+its own binding. The synthetic extension is stable for the revision so the
+cold dialplan and seed measurements still match.
+
+Step 1 keeps its own database. Once its carrier has left and the PBX is
+empty, the Worker observer switches to a second instance of the same API
+image on loopback. Before INVITE, the stationary driver reports its position
+once through the registry repository. The normal radius and freshness
+checks apply. No session is removed to make a database appear empty.
+
+After both CLI runs have stopped their APIs, the owner verifies the matching
+carrier, session, closed CRM record, end time, close flag and durable order
+link. The verifier scans all four business tables and all three registries.
+Only after those reads does the owner release the files and databases.
+Check `receipt.json` for `checks.dispatchIsolation`, the two `isolation`
+entries, the unchanged inventory and the original ten steps. Each entry
+includes pre-call and post-call digests, DB times and seven effect counts.
+
+| Post-call control | Consent outside scope / driver / vehicle | Refusal outside scope / driver / vehicle | Other scopes / drivers / vehicles on either call |
+| ----------------- | ---------------------------------------- | ---------------------------------------- | ------------------------------------------------ |
+| own               | 0 / 0 / 0                                | 0 / 0 / 0                                | 0 / 0 / 0                                        |
+| swapScope         | 4 / 0 / 0                                | 0 / 0 / 0                                | 1 / 0 / 0                                        |
+| swapDriver        | 0 / 2 / 0                                | 0 / 0 / 0                                | 0 / 1 / 0                                        |
+| swapVehicle       | 0 / 0 / 2                                | 0 / 0 / 0                                | 0 / 0 / 1                                        |
+| swapAll           | 4 / 2 / 2                                | 0 / 0 / 0                                | 1 / 1 / 1                                        |
+
+Every control must retain one order, job, assignment and driver task on
+consent and zero on refusal. The private diagnostic contributes internal
+evidence only. The deterministic marker proves transport, and the refusal
+cannot earn dispatch credit. Hosted and PSTN obligations remain open.
+
 #### Positive booking
 
 The VA-B01 call uses the staged Asterisk and the Worker image's `main()`.
@@ -553,6 +630,53 @@ the C04 database verifier and versioned bucket. C04's simulated bridge and
 recorder cannot supply the recording for this call. The original
 `VOICE-E2E-COMPOSE-001` retains the live run and hosted receipts. The
 protected controller calls `run.mjs --d2-preflight` only.
+
+#### DEV-37 same-call playback and private replay
+
+Use the existing `run-isolated.sh` command above with a new private evidence
+directory. The same `run.mjs` invocation drives VA-B01 steps 2 and 3. Step 1,
+the truncated return and the C12 refusal each have their own dialog. None
+can supply a missing part of the positive call.
+
+- [The caller](./booking-caller.md) checks the proposal, fare, session,
+  Worker request and API playback acknowledgement before playing the
+  approved answer. The isolated peer sends markers. Match the entire
+  readback on the negotiated RTP leg, including actual silence on both
+  sides for UA frames that span a packet boundary. Wait for the matching
+  UA speech end. A second, missing or interrupted playback stops the call.
+- [The return check](./booking-return.md) uses `inspectWindow` and DEV-33's
+  `judgeMedia` on that same capture. Require the actual caller clips,
+  ordered PCMU, one complete reply after the API response, the corresponding
+  UA WAV, no RTP after BYE, paired recording and one linked dispatch.
+  A matching marker proves transport only. The receipt keeps the missing
+  native observations and independent recognition under `returnProof`.
+- The approved inputs here are `utt_b01_01`, `utt_b01_02` and, on the
+  refusal call, `utt_c12_01`. Check `booking.json` for `uncovered`.
+  The original corpus lacks pickup, dropoff, route, entrance, party, timing,
+  contact, needs, affirm, repeat, pardon, correct and unclear responses.
+  An unsupported question must stop the call.
+
+After all controls and cleanup pass, `receipt.json` pins the private
+`diagnostic/` run and report. The directory contains the source WAV and
+PCMU, observed markers, capture, both reconstructed RTP tracks, both
+received WAVs, paired PCM tracks, PBX build manifest, VM execution record,
+booking and dispatch. Replay locally from the repository root. Keep the
+directory, raw logs and report on the development VM.
+
+```sh
+(cd "$evidence" && sha256sum --quiet -c SHA256SUMS && test ! -s left-behind.txt)
+set -o pipefail
+timeout 30s node tests/unit/voice-audio-report/run-report.mjs "$evidence/diagnostic" |
+  cmp - "$evidence/diagnostic/report.json"
+```
+
+The 86-case report must keep VA-B01 blocked at `DIALOGUE_SEMANTICS`,
+`liveAuthorized=false` and `livePasses=0`. The original COMPOSE delivery
+still needs hosted execution, an authorized native runtime and budget,
+independent recognition, the seven same-call originals and separate
+controller, collector and reviewer attestations for the
+[signed DEV-36 archive](./booking-archive.md). The local snapshot cannot
+authorize that publication, D2 or D3. Preflight still cannot dial.
 
 #### DEV-30 VA-B01 on the isolated stack
 

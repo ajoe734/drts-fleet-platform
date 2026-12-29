@@ -20,7 +20,7 @@ import pjsua2 as pj
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "sip-ua-spike"))
 from audio import FRAME_BYTES, SAMPLES, SILENCE, frames, sha256, ulaw_to_pcm, write_wav  # noqa: E402
-from caller import TARGET, UA_VERSION, Call, configure, hang_up, wait  # noqa: E402
+from caller import TARGET, UA_VERSION, Call, caller_ports, configure, hang_up, wait  # noqa: E402
 
 ULAW_SILENCE = b"\xff"
 # 20 ms frames. Three loud frames start assistant speech, 700 ms of quiet end it.
@@ -190,7 +190,12 @@ class CallerPort(pj.AudioMediaPort):
         self.detector.frame(bytes(pcm), now_us())
 
 
-def run(directory, call_id, output, snapshots, paired_clock=False):
+def run(directory, call_id, output, snapshots, paired_clock=False, *, slot=0, numbered=False):
+    sip_port, rtp_port = caller_ports(slot)
+    if numbered and slot == 0:
+        raise ValueError("invalid numbered extension")
+    # Only the fixed dialplan in our isolated Asterisk is reachable.
+    target = TARGET.replace("media-spike@", f"media-spike-{slot}@") if numbered else TARGET
     reports = queue.SimpleQueue()
     commands = queue.SimpleQueue()
 
@@ -257,12 +262,12 @@ def run(directory, call_id, output, snapshots, paired_clock=False):
         commands.put("hangup")
 
     try:
-        transport_id = configure(endpoint)
+        transport_id = configure(endpoint, slot=slot)
         config = pj.AccountConfig()
-        config.idUri = "sip:synthetic-caller@127.0.0.1:15061"
+        config.idUri = f"sip:synthetic-caller@127.0.0.1:{sip_port}"
         config.sipConfig.transportId = transport_id
         config.regConfig.registerOnAdd = False
-        config.mediaConfig.transportConfig.port = 16000
+        config.mediaConfig.transportConfig.port = rtp_port
         config.mediaConfig.transportConfig.boundAddress = "127.0.0.1"
         config.mediaConfig.transportConfig.publicAddress = "127.0.0.1"
         config.mediaConfig.srtpUse = pj.PJMEDIA_SRTP_DISABLED
@@ -276,7 +281,7 @@ def run(directory, call_id, output, snapshots, paired_clock=False):
         options.opt.textCount = 0
         options.opt.customCallId = call_id
         calling_us = now_us()
-        call.makeCall(TARGET, options)
+        call.makeCall(target, options)
         active_call_id = call.getInfo().callIdString
         report("calling", calling_us, call_id=active_call_id, ua_version=UA_VERSION)
         flush()
@@ -356,9 +361,14 @@ if __name__ == "__main__":
     observations = os.fdopen(os.dup(1), "w")
     os.dup2(2, 1)
     try:
+        flags = sys.argv[3:]
+        slots = [f for f in flags if f not in ("--snapshots", "--paired-clock", "--numbered")]
+        if slots not in ([], ["--slot=1"], ["--slot=2"]) or len(set(flags)) != len(flags):
+            raise ValueError("invalid local caller options")
         run(
-            Path(sys.argv[1]), sys.argv[2], observations, "--snapshots" in sys.argv[3:],
-            "--paired-clock" in sys.argv[3:],
+            Path(sys.argv[1]), sys.argv[2], observations, "--snapshots" in flags,
+            "--paired-clock" in flags, slot=int(slots[0][-1]) if slots else 0,
+            numbered="--numbered" in flags,
         )
     except ValueError as error:
         sys.exit(str(error))
