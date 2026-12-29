@@ -248,7 +248,10 @@ import {
   OwnedAutoAcceptCommand,
   lockOwnedAvailability,
 } from "../driver-settings/owned-auto-accept";
-import { DriverSettingsService } from "../driver-settings/driver-settings.service";
+import {
+  DriverSettingsService,
+  recordDriverTaskNotification,
+} from "../driver-settings/driver-settings.service";
 import {
   lockDispatchLocation,
   withinOwnedDispatchRadius,
@@ -15874,7 +15877,10 @@ export class OwnedMobilityService
     executor?: OwnedMobilityQueryExecutor,
   ): MaybePromise<ReadonlyMap<string, VehicleForm | null> | undefined> {
     const matchingSuppressions =
-      this.regulatoryRegistryService.prepareMatchingSuppressions();
+      typeof this.regulatoryRegistryService
+        .prepareDispatchMatchingSuppressions === "function"
+        ? this.regulatoryRegistryService.prepareDispatchMatchingSuppressions()
+        : this.regulatoryRegistryService.prepareMatchingSuppressions();
     const operatorBinding = order.operatingAuthorizationId
       ? this.regulatoryRegistryService.prepareOperatingAuthorizationOperator?.(
           order.operatingAuthorizationId,
@@ -16901,7 +16907,7 @@ export class OwnedMobilityService
     bundle: DispatchAssignmentBundle,
     requestId?: string,
     persistChanges = true,
-  ): DispatchAssignmentResult {
+  ): MaybePromise<DispatchAssignmentResult> {
     this.orders = [
       bundle.order,
       ...this.orders.filter((order) => order.orderId !== bundle.order.orderId),
@@ -16940,13 +16946,17 @@ export class OwnedMobilityService
       ];
     }
 
-    this.auditNotificationService.recordNotification({
-      tenantId: bundle.order.tenantId,
-      channel: "driver_task",
-      title: "Driver task assigned",
-      message: `Driver ${bundle.task.driverId} received task ${bundle.task.taskId} for order ${bundle.order.orderNo}.`,
-      status: "unread",
-    });
+    const notification = recordDriverTaskNotification(
+      this.auditNotificationService,
+      bundle.task.driverId,
+      {
+        tenantId: bundle.order.tenantId,
+        channel: "driver_task",
+        title: "Driver task assigned",
+        message: `Driver ${bundle.task.driverId} received task ${bundle.task.taskId} for order ${bundle.order.orderNo}.`,
+        status: "unread",
+      },
+    );
     this.recordAudit(
       {
         actorId: null,
@@ -17000,11 +17010,11 @@ export class OwnedMobilityService
       requestId,
     );
 
-    return {
+    return this.afterMaybePromise(notification, () => ({
       assignmentId: bundle.assignment.assignmentId,
       status: bundle.assignment.status,
       taskId: bundle.task.taskId,
-    };
+    }));
   }
 
   private replayDriverCompletion(
