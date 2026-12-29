@@ -13322,13 +13322,11 @@ describe("paired carrier media start phase", () => {
         asterisk_id: "node-1",
         timestamp: new Date().toISOString(),
       });
-      await new Promise((resolve) => setTimeout(resolve, 14));
-      await flushAsync();
-      await flushAsync();
-
+      await vi.waitFor(() =>
+        expect(fixture.gateway.controller.hasPendingDrainWork).toBe(false),
+      );
       expect(fixture.gateway.controller.activeCarrierCalls).toBe(0);
       expect(fixture.bridgeMembers.size).toBe(0);
-      expect(fixture.gateway.controller.hasPendingDrainWork).toBe(false);
       expect(recordingEnded).not.toHaveBeenCalled();
       fixture.gateway.stop();
     },
