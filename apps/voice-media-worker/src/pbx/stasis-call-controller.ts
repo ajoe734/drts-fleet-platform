@@ -4982,6 +4982,8 @@ export class StasisCallController extends EventEmitter {
       if (left.claimed) held.claimed = true;
       if (left.eventsMissed) held.eventsMissed = true;
     }
+    if (this.answeredChannels.get(this.nodeChannelKey(held))?.confirmed)
+      held.confirmed = true;
     return held;
   }
 
