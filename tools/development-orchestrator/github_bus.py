@@ -872,11 +872,25 @@ def _observed_pr_run_ids(observation: dict[str, Any], *, head_sha: str | None = 
     return ids
 
 
+def _should_record_pre_approval_run_ids(
+    task: dict[str, Any], head_sha: str, observation: dict[str, Any],
+) -> bool:
+    """True only when an observation is verifiable and the task has no retained same-SHA approval."""
+    if observation.get("workflowRunLookupFailed"):
+        return False
+    return not _task_has_retained_same_sha_approval(task, head_sha)
+
+
 def _record_pre_approval_run_ids(
     entry: dict[str, Any], pr_number: int, head_sha: str, observation: dict[str, Any],
 ) -> None:
     """Remember PR run IDs observed before same-SHA approval triggers full CI."""
-    if not isinstance(pr_number, int) or isinstance(pr_number, bool) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+    if (
+        observation.get("workflowRunLookupFailed")
+        or not isinstance(pr_number, int)
+        or isinstance(pr_number, bool)
+        or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
+    ):
         return
     observed = _observed_pr_run_ids(observation, head_sha=head_sha)
     if not observed:
@@ -993,6 +1007,73 @@ def _matching_full_ci_attested(
     }
 
 
+def _approval_is_revoked(
+    task: dict[str, Any],
+    *,
+    head_sha: str,
+    generation: str,
+    reviewer: str,
+) -> bool:
+    """Return True when acceptance reopening or worker outcomes revoke this approval."""
+    acceptance_request = task.get("acceptance_review_request")
+    if acceptance_request is not None and not isinstance(acceptance_request, dict):
+        return True
+    if isinstance(acceptance_request, dict) and acceptance_request.get("state") == "reopened":
+        raw_gen = acceptance_request.get("candidate_generation")
+        req_gen = raw_gen.strip() if isinstance(raw_gen, str) else ""
+        if not req_gen or not generation or req_gen == generation:
+            return True
+    outcomes = task.get("worker_outcomes")
+    if not isinstance(outcomes, dict):
+        return False
+    latest_approve_at: datetime | None = None
+    same_sha_reopen_times: list[datetime] = []
+    for receipt in outcomes.values():
+        if not isinstance(receipt, dict):
+            continue
+        cmd = receipt.get("command")
+        r_gen = str(receipt.get("candidate_generation") or "")
+        r_sha = str(receipt.get("candidate_sha") or "").strip()
+        r_at = _parse_iso_utc(receipt.get("at"))
+        if cmd == "reopen":
+            if generation and r_gen == generation:
+                return True
+            if r_sha == head_sha and r_at is not None:
+                same_sha_reopen_times.append(r_at)
+        elif cmd == "approve" and generation and r_gen == generation:
+            if (
+                receipt.get("outcome") != "advanced"
+                or receipt.get("role") != "reviewer"
+                or receipt.get("agent") != reviewer
+                or r_sha != head_sha
+            ):
+                return True
+            if r_at is not None and (latest_approve_at is None or r_at > latest_approve_at):
+                latest_approve_at = r_at
+    return (
+        latest_approve_at is not None
+        and any(reopen_at >= latest_approve_at for reopen_at in same_sha_reopen_times)
+    )
+
+
+def _task_has_retained_same_sha_approval(task: dict[str, Any], head_sha: str) -> bool:
+    """True when a task still retains an unrevoked same-SHA approval (including retries/holds)."""
+    if not isinstance(task, dict) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        return False
+    if str(task.get("candidate_sha") or "").strip() != head_sha:
+        return False
+    if str(task.get("reviewed_sha") or "").strip() != head_sha:
+        return False
+    if task.get("status") not in {"integrating", "in_progress", "blocked", "acceptance", "done"}:
+        return False
+    return not _approval_is_revoked(
+        task,
+        head_sha=head_sha,
+        generation=str(task.get("candidate_generation") or "").strip(),
+        reviewer=str(task.get("reviewer") or "").strip(),
+    )
+
+
 def _task_has_valid_independent_approval(
     task: dict[str, Any],
     *,
@@ -1054,45 +1135,7 @@ def _task_has_valid_independent_approval(
             and any(_agent_account_identity(config, name) == reviewer_account for name in owners)
         ):
             missing.append("independent reviewer")
-    revoked = False
-    acceptance_request = task.get("acceptance_review_request")
-    if isinstance(acceptance_request, dict) and acceptance_request.get("state") == "reopened":
-        revoked = True
-    outcomes = task.get("worker_outcomes")
-    if not revoked and isinstance(outcomes, dict):
-        latest_approve_at: datetime | None = None
-        same_sha_reopen_times: list[datetime] = []
-        for receipt in outcomes.values():
-            if not isinstance(receipt, dict):
-                continue
-            cmd = receipt.get("command")
-            r_gen = str(receipt.get("candidate_generation") or "")
-            r_sha = str(receipt.get("candidate_sha") or "").strip()
-            r_at = _parse_iso_utc(receipt.get("at"))
-            if cmd == "reopen":
-                if generation and r_gen == generation:
-                    revoked = True
-                    break
-                if r_sha == head_sha and r_at is not None:
-                    same_sha_reopen_times.append(r_at)
-            elif cmd == "approve" and generation and r_gen == generation:
-                if (
-                    receipt.get("outcome") != "advanced"
-                    or receipt.get("role") != "reviewer"
-                    or receipt.get("agent") != reviewer
-                    or r_sha != head_sha
-                ):
-                    revoked = True
-                    break
-                if r_at is not None and (latest_approve_at is None or r_at > latest_approve_at):
-                    latest_approve_at = r_at
-        if (
-            not revoked
-            and latest_approve_at is not None
-            and any(reopen_at >= latest_approve_at for reopen_at in same_sha_reopen_times)
-        ):
-            revoked = True
-    if revoked:
+    if _approval_is_revoked(task, head_sha=head_sha, generation=generation, reviewer=reviewer):
         missing.append("unrevoked approval")
     return (not missing), missing
 
@@ -1145,10 +1188,18 @@ def _own_post_approval_exclusions(
     *,
     head_sha: str,
     head_branch: str,
-    own_excluded: set[int],
+    hard_excluded: set[int],
+    recorded_pre_approval: set[int],
     approved_at: datetime | None,
 ) -> set[int] | None:
-    """Return pre-approval exclusions when both mandatory workflows ran strictly after approval."""
+    """Return pre-approval exclusions when both mandatory workflows ran strictly after approval.
+
+    `hard_excluded` (e.g. `full_ci_trigger.pre_existing_run_ids`) and draft-only
+    runs are never released. Runs in `recorded_pre_approval` are released only
+    when `workflowRuns` positively proves they are post-approval `pull_request`
+    runs for this exact SHA, branch, and PR (including non-mandatory workflows
+    so failures or cancellations are never masked).
+    """
     if approved_at is None:
         return None
     workflow_runs = observation.get("workflowRuns")
@@ -1157,6 +1208,7 @@ def _own_post_approval_exclusions(
     rollup = observation.get("statusCheckRollup")
     draft_run_ids = _draft_checkpoint_run_ids(rollup) if isinstance(rollup, list) else set()
     pre_approval_by_time: set[int] = set()
+    verified_post_approval_ids: set[int] = set()
     post_approval_workflows: set[str] = set()
     for run in workflow_runs:
         if not isinstance(run, dict):
@@ -1170,7 +1222,7 @@ def _own_post_approval_exclusions(
         if created_at is None or created_at <= approved_at:
             pre_approval_by_time.add(rid)
             continue
-        if rid in own_excluded or rid in draft_run_ids:
+        if rid in hard_excluded or rid in draft_run_ids:
             continue
         if run.get("head_branch") != head_branch:
             continue
@@ -1179,12 +1231,13 @@ def _own_post_approval_exclusions(
             continue
         if pull_requests and not _matches_dev_pr_link(pull_requests, observation):
             continue
+        verified_post_approval_ids.add(rid)
         for wf, path, _, _ in DEV_CI_WORKFLOWS:
             if _matches_workflow_spec(run, wf, path):
                 post_approval_workflows.add(wf)
     if post_approval_workflows != {wf for wf, _, _, _ in DEV_CI_WORKFLOWS}:
         return None
-    return own_excluded | pre_approval_by_time
+    return hard_excluded | pre_approval_by_time | (recorded_pre_approval - verified_post_approval_ids)
 
 
 def _resolve_merged_pr_ci_provenance(
@@ -1194,6 +1247,8 @@ def _resolve_merged_pr_ci_provenance(
     repo: str,
     task: dict[str, Any],
     observation: dict[str, Any],
+    *,
+    extra_pre_approval: set[int] | None = None,
 ) -> _MergedDeliveryProvenance:
     """Resolve pre-trigger run exclusions and provenance for a merged dev PR.
 
@@ -1214,16 +1269,19 @@ def _resolve_merged_pr_ci_provenance(
         and observation.get("baseRefName") == "dev"
     )
     own_pre_approval = _pre_approval_run_ids_for(entry, pr_number, head_sha) if is_merged_dev else set()
+    if is_merged_dev and extra_pre_approval:
+        own_pre_approval = own_pre_approval | extra_pre_approval
     own_trigger = _matching_full_ci_trigger(entry, pr_number, head_sha, task_gen)
-    own_excluded = own_pre_approval | (
-        set(own_trigger["pre_existing_run_ids"]) if own_trigger is not None else set()
-    )
+    own_trigger_pre = set(own_trigger["pre_existing_run_ids"]) if own_trigger is not None else set()
+    own_excluded = own_pre_approval | own_trigger_pre
     if not (is_merged_dev and isinstance(status, dict)):
-        return _MergedDeliveryProvenance(own_excluded, None, False, [])
-    if own_trigger is not None:
         return _MergedDeliveryProvenance(own_excluded, None, False, [])
 
     observed_pr_runs = _observed_pr_run_ids(observation, head_sha=head_sha)
+    polluted_own_pre = (own_pre_approval - own_trigger_pre) & observed_pr_runs
+    if own_trigger is not None and not polluted_own_pre:
+        return _MergedDeliveryProvenance(own_excluded, None, False, [])
+
     blocked_by_own_pre_approval = bool(own_pre_approval & observed_pr_runs)
     expected_pr_url = (
         f"https://github.com/{repo}/pull/{pr_number}"
@@ -1292,7 +1350,8 @@ def _resolve_merged_pr_ci_provenance(
         observation,
         head_sha=head_sha,
         head_branch=head_branch,
-        own_excluded=own_excluded,
+        hard_excluded=own_trigger_pre,
+        recorded_pre_approval=own_pre_approval,
         approved_at=own_approved_at,
     )
     if own_post_approval_excluded is not None:
@@ -1334,10 +1393,20 @@ def _resolve_merged_pr_ci_provenance(
         if not _matching_full_ci_attested(orig_entry, pr_number, head_sha, orig_gen):
             missing.append("original delivery approval attestation")
         if orig_ok and not missing and orig_trigger is not None:
-            orig_excluded = (
-                _pre_approval_run_ids_for(orig_entry, pr_number, head_sha)
-                | set(orig_trigger["pre_existing_run_ids"])
-            )
+            orig_pre_approval = _pre_approval_run_ids_for(orig_entry, pr_number, head_sha)
+            orig_trigger_pre = set(orig_trigger["pre_existing_run_ids"])
+            orig_excluded = orig_pre_approval | orig_trigger_pre
+            if (orig_pre_approval - orig_trigger_pre) & observed_pr_runs:
+                orig_resolved = _own_post_approval_exclusions(
+                    observation,
+                    head_sha=head_sha,
+                    head_branch=head_branch,
+                    hard_excluded=orig_trigger_pre,
+                    recorded_pre_approval=orig_pre_approval,
+                    approved_at=_current_generation_approval_at(orig, head_sha=head_sha),
+                )
+                if orig_resolved is not None:
+                    orig_excluded = orig_resolved
             valid_origins.append((orig_id, orig_excluded))
         elif best_missing is None or len(missing) < len(best_missing):
             best_missing = missing
@@ -1502,9 +1571,11 @@ def _sync_pr_draft_state_for_candidate(
     approved = candidate_approved_for_full_ci(task)
     generation = str(task.get("candidate_generation") or "")
     trigger_key = {"pr": pr_number, "head_sha": candidate_sha, "candidate_generation": generation}
-    if not approved:
+    if _should_record_pre_approval_run_ids(task, candidate_sha, observation):
         _record_pre_approval_run_ids(entry, pr_number, candidate_sha, observation)
     if observation["isDraft"] and approved:
+        if observation.get("workflowRunLookupFailed"):
+            return False, False
         pre_existing = sorted(
             _pre_approval_run_ids_for(entry, pr_number, candidate_sha)
             | _observed_pr_run_ids(observation, head_sha=candidate_sha)
@@ -1525,6 +1596,8 @@ def _sync_pr_draft_state_for_candidate(
         and entry.get("full_ci_triggered") != trigger_key
         and _observation_has_only_draft_checks(observation)
     ):
+        if observation.get("workflowRunLookupFailed"):
+            return False, False
         pre_existing = sorted(
             _pre_approval_run_ids_for(entry, pr_number, candidate_sha)
             | _observed_pr_run_ids(observation, head_sha=candidate_sha)
@@ -3651,7 +3724,12 @@ class _ReadyEvent(NamedTuple):
     test_merge_sha: str
 
 
-def _verified_ready_event(log: str, expected: dict[str, str]) -> _ReadyEvent | None:
+def _verified_ready_event(
+    log: str,
+    expected: dict[str, str],
+    *,
+    allowed_run_attempts: set[str] | None = None,
+) -> _ReadyEvent | None:
     """Read the ready event time and test merge SHA only from the verified first gate."""
     # Both dev workflows run their approval gate first. Never search later
     # output (which can include arbitrary text from the candidate's tests).
@@ -3675,7 +3753,9 @@ def _verified_ready_event(log: str, expected: dict[str, str]) -> _ReadyEvent | N
         if not row.startswith("  "):
             return None
         key, _, value = row[2:].partition(": ")
-        if key in expected or key in ("PR_UPDATED_AT", "GITHUB_SHA"):
+        if key in expected or key in ("PR_UPDATED_AT", "GITHUB_SHA") or (
+            allowed_run_attempts is not None and key == "RUN_ATTEMPT"
+        ):
             if key in found:
                 return None
             found[key] = value
@@ -3683,6 +3763,10 @@ def _verified_ready_event(log: str, expected: dict[str, str]) -> _ReadyEvent | N
     test_merge_sha = found.pop("GITHUB_SHA", "")
     if not ready_at or not re.fullmatch(r"[0-9a-f]{40}", test_merge_sha):
         return None
+    if allowed_run_attempts is not None:
+        found_attempt = found.pop("RUN_ATTEMPT", "")
+        if found_attempt not in allowed_run_attempts:
+            return None
     if found != expected or next(rows, "") != (
         f"Same-SHA approval verified for PR #{expected['PR_NUMBER']} head {expected['PR_HEAD_SHA']}: running full CI."
     ):
@@ -3811,6 +3895,7 @@ def _merged_run_pr_checks(
             return {}, None
         seen: set[str] = set()
         verified: dict[str, int] = {}
+        reused_jobs: set[str] = set()
         for job in jobs:
             name = job.get("name")
             if not isinstance(name, str) or name in seen or name in ALL_DRAFT_CHECK_NAMES:
@@ -3829,12 +3914,27 @@ def _merged_run_pr_checks(
             url = f"{run_url}/job/{job['id']}"
             job_start = _parse_iso_utc(job.get("started_at"))
             job_end = _parse_iso_utc(job.get("completed_at"))
-            if not job_start or not job_end or not (started or created) <= job_start <= job_end <= finished:
+            if not job_start or not job_end:
                 continue
-            if job.get("created_at") is not None:
-                job_created = _parse_iso_utc(job["created_at"])
-                if not job_created or not created <= job_created <= job_start:
-                    continue
+            job_created = _parse_iso_utc(job["created_at"]) if job.get("created_at") is not None else None
+            if job.get("created_at") is not None and not job_created:
+                continue
+            normal_timing = (
+                (started or created) <= job_start <= job_end <= finished
+                and (job_created is None or created <= job_created <= job_start)
+            )
+            reused_timing = (
+                not normal_timing
+                and attempt >= 2
+                and started is not None
+                and created < started
+                and created <= job_start <= job_end <= started <= finished
+                and (job_created is None or started <= job_created <= finished or created <= job_created <= job_start)
+            )
+            if not (normal_timing or reused_timing):
+                continue
+            if reused_timing:
+                reused_jobs.add(name)
             if (
                 type(job.get("run_id")) is not int or job["run_id"] != rid
                 or type(job.get("run_attempt")) is not int or job["run_attempt"] != attempt
@@ -3873,9 +3973,14 @@ def _merged_run_pr_checks(
         "EVENT_NAME": "pull_request", "EVENT_ACTION": "ready_for_review", "BASE_REF": "dev",
         "PR_DRAFT": "false", "PR_NUMBER": str(observation["number"]),
         "PR_HEAD_SHA": run["head_sha"], "PR_HEAD_REF": run["head_branch"], "PR_HEAD_REPO": repo,
-        "REPO": repo, "RUN_ID": str(rid), "RUN_ATTEMPT": str(attempt), "CURRENT_WORKFLOW_PATH": run["path"],
+        "REPO": repo, "RUN_ID": str(rid), "CURRENT_WORKFLOW_PATH": run["path"],
     }
-    event = _verified_ready_event(log.stdout, expected)
+    allowed_run_attempts: set[str] | None = None
+    if gate in reused_jobs:
+        allowed_run_attempts = {str(n) for n in range(1, attempt)}
+    else:
+        expected["RUN_ATTEMPT"] = str(attempt)
+    event = _verified_ready_event(log.stdout, expected, allowed_run_attempts=allowed_run_attempts)
     if event is None or event.updated_at > created:
         return {}, None
     return verified, event
@@ -5092,7 +5197,9 @@ def reconcile_candidate_lifecycle(
                 observation,
                 failed_run_id=failed_run_id,
                 require_dev_checks=_requires_dev_mandatory_checks(config, observation),
-                excluded_run_ids=_excluded_pre_trigger_run_ids(bus_state, task, observation),
+                excluded_run_ids=_excluded_pre_trigger_run_ids(
+                    bus_state, task, observation, config=config, status=status, repo=repo,
+                ),
             )
             if not recovered or not github_actions_run_id(recovery_url, pr_url=task["pr_url"]):
                 changed = _follow_retry_ci(
@@ -5167,7 +5274,8 @@ def reconcile_candidate_lifecycle(
                 if unverified_candidates is not None:
                     unverified_candidates.add(str(task["id"]))
                 entry = task_bus_entry(bus_state, str(task["id"]))
-                _record_pre_approval_run_ids(entry, number, head_sha, observation)
+                if not observation.get("workflowRunLookupFailed"):
+                    _record_pre_approval_run_ids(entry, number, head_sha, observation)
                 entry["review_pr"] = {
                     "number": number,
                     "url": observation.get("url") or task.get("pr_url"),
@@ -5388,14 +5496,22 @@ def reconcile_candidate_lifecycle(
         # re-sets it to the same value, so this costs one redundant
         # evaluation and changes nothing else.
         entry = task_bus_entry(bus_state, str(task["id"]))
-        if not candidate_approved_for_full_ci(task):
-            _record_pre_approval_run_ids(entry, number, head_sha, observation)
-        provenance = _resolve_merged_pr_ci_provenance(config, bus_state, status, repo, task, observation)
+        is_merged = str(observation.get("state") or "").upper() == "MERGED"
+        pending_pre_approval = (
+            _observed_pr_run_ids(observation, head_sha=head_sha)
+            if is_merged
+            and observation.get("baseRefName") == "dev"
+            and _should_record_pre_approval_run_ids(task, head_sha, observation)
+            else None
+        )
+        provenance = _resolve_merged_pr_ci_provenance(
+            config, bus_state, status, repo, task, observation,
+            extra_pre_approval=pending_pre_approval,
+        )
         excluded_run_ids = provenance.excluded_run_ids
         git_root = config_path(config, "status_file").parent if config.get("paths", {}).get("status_file") else ROOT
         waiting_on: list[dict[str, Any]] = []
         failed_attempts: set[str] = set()
-        is_merged = str(observation.get("state") or "").upper() == "MERGED"
         verify_merged_pr = (
             is_merged and candidate_approved_for_full_ci(task)
             and task.get("pr_url") == observation.get("url") and task_branch == observation.get("headRefName")
@@ -5426,6 +5542,8 @@ def reconcile_candidate_lifecycle(
                 pr_number=number,
             )
             continue
+        if _should_record_pre_approval_run_ids(task, head_sha, observation):
+            _record_pre_approval_run_ids(entry, number, head_sha, observation)
         if provenance.missing_reasons and ci_status != "failure":
             ci_status = "running"
             ci_run_url = ""
@@ -5902,7 +6020,9 @@ def request_candidate_auto_merge(
         # whether that head is still green right now (DEV-FIX-1992273A4B060926).
         live_ci_status, _ = candidate_ci_status(
             observation, require_dev_checks=_requires_dev_mandatory_checks(config, observation),
-            excluded_run_ids=_excluded_pre_trigger_run_ids(bus_state, task, observation),
+            excluded_run_ids=_excluded_pre_trigger_run_ids(
+                bus_state, task, observation, config=config, status=status, repo=repo,
+            ),
         )
         if live_ci_status != "success":
             defer(f"live_ci:{live_ci_status}", (
