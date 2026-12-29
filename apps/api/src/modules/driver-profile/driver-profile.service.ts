@@ -392,7 +392,11 @@ export class DriverProfileService implements OnModuleInit {
           updated,
           "upsert_admin_profile",
           adminPatch,
-          { deferLocalPublish: Boolean(options?.afterWrite) },
+          {
+            deferLocalPublish: Boolean(
+              options?.afterWrite || options?.runInTransaction,
+            ),
+          },
         );
         if (options?.afterWrite) {
           await options.afterWrite(this.clone(writeResult.saved));

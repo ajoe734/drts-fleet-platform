@@ -2294,9 +2294,15 @@ export class RegulatoryRegistryService
   async createDriver(command: CreateDriverMasterCommand, requestId?: string) {
     const driverId = command.driverId?.trim() || `drv_${randomUUID()}`;
     this.assertNonBlank(driverId, "driverId");
+    const repository = this.regulatoryRegistryRepository;
+    const useDriverCreateTransaction =
+      typeof repository?.hasDriverCreateTransactionSupport === "function" &&
+      repository.hasDriverCreateTransactionSupport();
+
     if (
-      this.pendingDriverCreations.has(driverId) ||
-      this.drivers.some((candidate) => candidate.driverId === driverId)
+      !useDriverCreateTransaction &&
+      (this.pendingDriverCreations.has(driverId) ||
+        this.drivers.some((candidate) => candidate.driverId === driverId))
     ) {
       throw new ApiRequestError(
         HttpStatus.CONFLICT,
@@ -2346,14 +2352,75 @@ export class RegulatoryRegistryService
         ? {}
         : { bankAccount: command.bankAccount }),
     };
-    this.pendingDriverCreations.add(driverId);
+
+    if (!useDriverCreateTransaction) {
+      this.pendingDriverCreations.add(driverId);
+    }
     try {
+      let txClient: PoolClient | undefined;
       // Preserve C060's caller ordering: enqueue the profile immediately,
       // before a later canonical profile/device caller can overtake it.
       const profileSave = this.driverProfileService.upsertAdminProfile(
         driverId,
         profileCommand,
         requestId,
+        useDriverCreateTransaction
+          ? {
+              runInTransaction: (work) =>
+                repository!.withDriverCreateTransaction(
+                  driverId,
+                  async (client) => {
+                    txClient = client;
+                    return work();
+                  },
+                ),
+              beforeWrite: async () => {
+                const existing = await repository!.findDriverMasterWithExecutor(
+                  driverId,
+                  txClient!,
+                );
+                if (existing) {
+                  throw new ApiRequestError(
+                    HttpStatus.CONFLICT,
+                    "DRIVER_ALREADY_EXISTS",
+                    "A driver master record already exists for this driver.",
+                    { driverId },
+                  );
+                }
+              },
+              afterWrite: async (profile) => {
+                created.profileUpdatedAt = profile.updatedAt;
+                created.deviceBindings = profile.deviceBindings.map(
+                  (binding) => ({
+                    ...binding,
+                  }),
+                );
+                try {
+                  const inserted =
+                    await repository!.insertDriverMasterWithExecutor(
+                      this.cloneDriver(created),
+                      txClient!,
+                    );
+                  if (!inserted) {
+                    throw new ApiRequestError(
+                      HttpStatus.CONFLICT,
+                      "DRIVER_ALREADY_EXISTS",
+                      "A driver master record already exists for this driver.",
+                      { driverId },
+                    );
+                  }
+                } catch (error) {
+                  if (!(error instanceof ApiRequestError)) {
+                    repository!.reportPersistenceFailure(
+                      error,
+                      "create_driver",
+                    );
+                  }
+                  throw error;
+                }
+              },
+            }
+          : undefined,
       );
       return await this.enqueueDriverMasterWrite(driverId, async () => {
         const profile = await profileSave;
@@ -2362,8 +2429,15 @@ export class RegulatoryRegistryService
           ...binding,
         }));
 
-        await this.saveDriverMaster(created, "create_driver");
-        this.drivers = [this.cloneDriver(created), ...this.drivers];
+        if (!useDriverCreateTransaction) {
+          await this.saveDriverMaster(created, "create_driver");
+        }
+        this.drivers = [
+          this.cloneDriver(created),
+          ...this.drivers.filter(
+            (candidate) => candidate.driverId !== driverId,
+          ),
+        ];
         this.recordAudit(
           {
             actorId: "platform-admin",
@@ -2381,7 +2455,9 @@ export class RegulatoryRegistryService
         return this.cloneDriver(created);
       });
     } finally {
-      this.pendingDriverCreations.delete(driverId);
+      if (!useDriverCreateTransaction) {
+        this.pendingDriverCreations.delete(driverId);
+      }
     }
   }
 

@@ -33,6 +33,9 @@ import { IdentityRepository } from "../../../../apps/api/src/modules/identity/id
 import { OWNED_MOBILITY_TRIP_COMPLETED_EVENT } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility-events";
 import { OwnedMobilityTaskEventsService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
 import { OwnedMobilityService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
+import { RegulatoryRegistryController } from "../../../../apps/api/src/modules/regulatory-registry/regulatory-registry.controller";
+import { RegulatoryRegistryRepository } from "../../../../apps/api/src/modules/regulatory-registry/regulatory-registry.repository";
+import { RegulatoryRegistryService } from "../../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
 import { ServiceProductService } from "../../../../apps/api/src/modules/service-product/service-product.service";
 import { TenantPartnerService } from "../../../../apps/api/src/modules/tenant-partner/tenant-partner.service";
 import {
@@ -107,6 +110,7 @@ async function createInstance(
     maxPoolSize?: number;
     connectionTimeoutMillis?: number;
     persistAudit?: boolean;
+    enableRegistry?: boolean;
   } = {},
 ) {
   const pool = new Pool({
@@ -146,6 +150,24 @@ async function createInstance(
   );
   await profileService.onModuleInit();
   await settingsService.onModuleInit();
+
+  const registryRepository = options.enableRegistry
+    ? new RegulatoryRegistryRepository(database)
+    : undefined;
+  const registryService = registryRepository
+    ? new RegulatoryRegistryService(
+        new OpsDispatchEventsService(new EventEmitter2() as never),
+        audit,
+        profileService,
+        registryRepository,
+      )
+    : undefined;
+  const registryController = registryService
+    ? new RegulatoryRegistryController(registryService)
+    : undefined;
+  if (registryService) {
+    await registryService.onModuleInit();
+  }
 
   const profileController = new DriverProfileController(profileService, audit);
   const settingsController = new DriverSettingsController(settingsService);
@@ -217,6 +239,14 @@ async function createInstance(
               parsed.searchParams.get("auditId") ?? undefined,
             );
             break;
+          case "POST /api/regulatory-registry/drivers":
+            if (!registryController) {
+              throw new Error(
+                "Registry controller not enabled; pass enableRegistry: true",
+              );
+            }
+            output = await registryController.createDriver(body, requestId);
+            break;
           default:
             throw new Error(`Unexpected SDK call: ${action}`);
         }
@@ -256,10 +286,16 @@ async function createInstance(
     settingsService,
     profileController,
     settingsController,
+    registryRepository,
+    registryService,
+    registryController,
     person,
     client,
     stored,
     close: async () => {
+      if (registryService) {
+        await registryService.onModuleDestroy();
+      }
       await database.onModuleDestroy();
     },
   };
@@ -2307,6 +2343,408 @@ describe.skipIf(!baseDatabaseUrl)(
               await instances[0].database.query(
                 "DELETE FROM ops.phase1_driver_settings WHERE driver_id = $1",
                 [driverId],
+              );
+            }
+          } finally {
+            for (const instance of instances) {
+              await instance.close();
+            }
+          }
+        }
+      },
+      60_000,
+    );
+
+    it(
+      "enforces persistent duplicate 409, single-winner concurrency, first-time surname/binding preservation, and atomic rollback on POST /api/regulatory-registry/drivers under max=1",
+      async () => {
+        const suffix = randomUUID().slice(0, 8);
+        const retryDriverId = `drv-c060-retry-${suffix}`;
+        const firstDriverId = `drv-c060-first-${suffix}`;
+        const raceDriverId = `drv-c060-race-master-${suffix}`;
+        const failExistingId = `drv-c060-fail-exist-${suffix}`;
+        const failNewId = `drv-c060-fail-new-${suffix}`;
+        const allDriverIds = [
+          retryDriverId,
+          firstDriverId,
+          raceDriverId,
+          failExistingId,
+          failNewId,
+        ];
+        const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
+        const spawn = async (driverId: string, label: string) => {
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            driverId,
+            label,
+            {
+              maxPoolSize: 1,
+              connectionTimeoutMillis: 3_000,
+              persistAudit: true,
+              enableRegistry: true,
+            },
+          );
+          instances.push(instance);
+          return instance;
+        };
+
+        try {
+          // 11A: Stale-instance retry -> 409 DRIVER_ALREADY_EXISTS before profile side effects
+          const retryA = await spawn(retryDriverId, "retry-A");
+          const retryB = await spawn(retryDriverId, "retry-B");
+
+          const createdRetry = await retryA.client.createDriverMaster({
+            driverId: retryDriverId,
+            name: "QA First",
+          });
+          expect(createdRetry.driverId).toBe(retryDriverId);
+          expect(createdRetry.name).toBe("QA First");
+
+          await retryA.client.updateDriverProfile({
+            name: "QA Updated",
+            driverSurname: "Updated",
+            phone: "QA-02",
+            emergencyContact: {
+              name: "QA Contact",
+              phone: "QA-03",
+              relationship: "family",
+            },
+          });
+          expect(await retryA.client.getDriverProfile()).toMatchObject({
+            name: "QA Updated",
+            driverSurname: "Updated",
+            phone: "QA-02",
+            emergencyContact: {
+              name: "QA Contact",
+              phone: "QA-03",
+              relationship: "family",
+            },
+          });
+
+          await expect(
+            retryA.client.createDriverMaster({
+              driverId: retryDriverId,
+              name: "QA First",
+            }),
+          ).rejects.toMatchObject({
+            statusCode: 409,
+            code: "DRIVER_ALREADY_EXISTS",
+          });
+
+          const retryBAuditsBefore = retryB.audit.getAuditLogsSnapshot().length;
+          await expect(
+            retryB.client.createDriverMaster({
+              driverId: retryDriverId,
+              name: "QA First",
+            }),
+          ).rejects.toMatchObject({
+            statusCode: 409,
+            code: "DRIVER_ALREADY_EXISTS",
+          });
+          expect(retryB.audit.getAuditLogsSnapshot().length).toBe(
+            retryBAuditsBefore,
+          );
+          expect(retryB.profileService.findProfileForDriver(retryDriverId)).toBeNull();
+          expect(
+            retryB.registryService
+              ?.listDrivers()
+              .some((d) => d.driverId === retryDriverId),
+          ).toBe(false);
+
+          const retryC = await spawn(retryDriverId, "retry-C");
+          expect(await retryC.client.getDriverProfile()).toMatchObject({
+            name: "QA Updated",
+            driverSurname: "Updated",
+            phone: "QA-02",
+            emergencyContact: {
+              name: "QA Contact",
+              phone: "QA-03",
+              relationship: "family",
+            },
+          });
+          await expect(
+            retryC.client.createDriverMaster({
+              driverId: retryDriverId,
+              name: "QA First",
+            }),
+          ).rejects.toMatchObject({
+            statusCode: 409,
+            code: "DRIVER_ALREADY_EXISTS",
+          });
+          const { rows: retryPersistedAudits } = await retryC.database.query(
+            `SELECT action_name, request_id
+               FROM admin.audit_logs
+              WHERE resource_id = $1
+                AND action_name IN ('create_driver_profile_admin', 'update_driver_profile_admin', 'create_driver_master')`,
+            [retryDriverId],
+          );
+          expect(
+            retryPersistedAudits.filter((row) =>
+              String(row.request_id ?? "").startsWith("c060-retry-B-"),
+            ),
+          ).toHaveLength(0);
+
+          // 11B: First-time createDriverMaster on stale instance preserves persisted surname and deviceBindings
+          const firstA = await spawn(firstDriverId, "first-A");
+          const firstB = await spawn(firstDriverId, "first-B");
+
+          await firstA.client.createDriverProfile({
+            name: "QA Driver",
+            driverSurname: "Old",
+          });
+          firstA.profileService.recordDeviceBinding(
+            firstDriverId,
+            {
+              bindingId: "bind-c060-first",
+              deviceId: "dev-c060-first",
+              deviceLabel: "Synthetic First Device",
+              status: "active",
+              issuedAt: "2026-12-29T00:00:00.000Z",
+              refreshedAt: "2026-12-29T00:00:00.000Z",
+              revokedAt: null,
+            },
+            "c060-first-bind-1",
+          );
+          await firstA.profileService.prepareProfileAuthority(firstDriverId);
+
+          expect((await firstB.client.getDriverProfile()).driverSurname).toBe(
+            "Old",
+          );
+
+          await firstA.client.updateDriverProfile({
+            driverSurname: "Confirmed",
+          });
+          expect((await firstA.client.getDriverProfile()).driverSurname).toBe(
+            "Confirmed",
+          );
+
+          const firstMaster = await firstB.client.createDriverMaster({
+            driverId: firstDriverId,
+            name: "QA Driver",
+          });
+          expect(firstMaster.profileUpdatedAt).toBeTruthy();
+          expect(firstMaster.deviceBindings.map((b) => b.bindingId)).toEqual([
+            "bind-c060-first",
+          ]);
+
+          const firstC = await spawn(firstDriverId, "first-C");
+          expect(await firstC.client.getDriverProfile()).toMatchObject({
+            name: "QA Driver",
+            driverSurname: "Confirmed",
+          });
+          expect(
+            (await firstC.client.getDriverProfile()).deviceBindings.map(
+              (b) => b.bindingId,
+            ),
+          ).toEqual(["bind-c060-first"]);
+
+          // 11C: Concurrent createDriverMaster across two max=1 instances -> exact 1 winner, 1 409, no deadlock
+          const raceA = await spawn(raceDriverId, "race-master-A");
+          const raceB = await spawn(raceDriverId, "race-master-B");
+          const outcomes = await Promise.allSettled([
+            raceA.client.createDriverMaster({
+              driverId: raceDriverId,
+              name: "Race Master A",
+            }),
+            raceB.client.createDriverMaster({
+              driverId: raceDriverId,
+              name: "Race Master B",
+            }),
+          ]);
+          const fulfilled = outcomes.filter(
+            (item): item is PromiseFulfilledResult<Awaited<ReturnType<typeof raceA.client.createDriverMaster>>> =>
+              item.status === "fulfilled",
+          );
+          const rejected = outcomes.filter(
+            (item): item is PromiseRejectedResult => item.status === "rejected",
+          );
+          expect(fulfilled).toHaveLength(1);
+          expect(rejected).toHaveLength(1);
+          expect(rejected[0]!.reason).toMatchObject({
+            statusCode: 409,
+            code: "DRIVER_ALREADY_EXISTS",
+          });
+
+          const winner = fulfilled[0]!.value;
+          const winnerIsA = winner.name === "Race Master A";
+          const winnerInstance = winnerIsA ? raceA : raceB;
+          const loserInstance = winnerIsA ? raceB : raceA;
+
+          const raceC = await spawn(raceDriverId, "race-master-C");
+          expect((await raceC.client.getDriverProfile()).name).toBe(winner.name);
+          const { rows: raceMasterRows } = await raceC.database.query(
+            "SELECT full_name FROM reg.phase1_registry_drivers WHERE driver_id = $1",
+            [raceDriverId],
+          );
+          expect(raceMasterRows).toHaveLength(1);
+          expect(raceMasterRows[0]?.full_name).toBe(winner.name);
+
+          expect(
+            loserInstance.profileService.findProfileForDriver(raceDriverId),
+          ).toBeNull();
+          expect(
+            loserInstance.registryService
+              ?.listDrivers()
+              .some((d) => d.driverId === raceDriverId),
+          ).toBe(false);
+          expect(
+            loserInstance.audit
+              .getAuditLogsSnapshot()
+              .filter(
+                (entry) =>
+                  entry.resourceId === raceDriverId &&
+                  (entry.actionName === "create_driver_profile_admin" ||
+                    entry.actionName === "update_driver_profile_admin" ||
+                    entry.actionName === "create_driver_master"),
+              ),
+          ).toHaveLength(0);
+          expect(
+            winnerInstance.audit
+              .getAuditLogsSnapshot()
+              .filter(
+                (entry) =>
+                  entry.resourceId === raceDriverId &&
+                  entry.actionName === "create_driver_profile_admin",
+              ),
+          ).toHaveLength(1);
+          expect(
+            winnerInstance.audit
+              .getAuditLogsSnapshot()
+              .filter(
+                (entry) =>
+                  entry.resourceId === raceDriverId &&
+                  entry.actionName === "create_driver_master",
+              ),
+          ).toHaveLength(1);
+
+          // 11D: Injected master insert failure -> full atomic rollback of profile + master, 0 cache/audit leakage, retry succeeds
+          const failA = await spawn(failExistingId, "fail-A");
+          const failB = await spawn(failExistingId, "fail-B");
+          const failNewB = await spawn(failNewId, "fail-new-B");
+
+          await failA.client.createDriverProfile({
+            name: "Before Fail",
+            driverSurname: "KeepMe",
+            phone: "0900111222",
+          });
+
+          const spyExist = vi
+            .spyOn(failB.registryRepository!, "insertDriverMasterWithExecutor")
+            .mockRejectedValueOnce(new Error("Injected master insert failure"));
+          const spyNew = vi
+            .spyOn(
+              failNewB.registryRepository!,
+              "insertDriverMasterWithExecutor",
+            )
+            .mockRejectedValueOnce(new Error("Injected master insert failure"));
+
+          await expect(
+            failB.client.createDriverMaster({
+              driverId: failExistingId,
+              name: "Should Rollback",
+              phone: "0999999999",
+            }),
+          ).rejects.toThrow("Injected master insert failure");
+          await expect(
+            failNewB.client.createDriverMaster({
+              driverId: failNewId,
+              name: "Should Not Exist",
+            }),
+          ).rejects.toThrow("Injected master insert failure");
+
+          spyExist.mockRestore();
+          spyNew.mockRestore();
+
+          const failC = await spawn(failExistingId, "fail-C");
+          const failNewC = await spawn(failNewId, "fail-new-C");
+          expect(await failC.client.getDriverProfile()).toMatchObject({
+            name: "Before Fail",
+            driverSurname: "KeepMe",
+            phone: "0900111222",
+          });
+          const { rows: failExistMasterRows } = await failC.database.query(
+            "SELECT driver_id FROM reg.phase1_registry_drivers WHERE driver_id = $1",
+            [failExistingId],
+          );
+          expect(failExistMasterRows).toHaveLength(0);
+
+          const { rows: failNewProfileRows } = await failNewC.database.query(
+            "SELECT driver_id FROM ops.phase1_driver_profiles WHERE driver_id = $1",
+            [failNewId],
+          );
+          expect(failNewProfileRows).toHaveLength(0);
+          const { rows: failNewMasterRows } = await failNewC.database.query(
+            "SELECT driver_id FROM reg.phase1_registry_drivers WHERE driver_id = $1",
+            [failNewId],
+          );
+          expect(failNewMasterRows).toHaveLength(0);
+
+          expect(
+            failB.profileService.findProfileForDriver(failExistingId),
+          ).toBeNull();
+          expect(
+            failNewB.profileService.findProfileForDriver(failNewId),
+          ).toBeNull();
+          expect(
+            failB.registryService
+              ?.listDrivers()
+              .some((d) => d.driverId === failExistingId),
+          ).toBe(false);
+          expect(
+            failNewB.registryService
+              ?.listDrivers()
+              .some((d) => d.driverId === failNewId),
+          ).toBe(false);
+
+          for (const [inst, id] of [
+            [failB, failExistingId],
+            [failNewB, failNewId],
+          ] as const) {
+            expect(
+              inst.audit
+                .getAuditLogsSnapshot()
+                .filter(
+                  (entry) =>
+                    entry.resourceId === id &&
+                    (entry.actionName === "create_driver_profile_admin" ||
+                      entry.actionName === "update_driver_profile_admin" ||
+                      entry.actionName === "create_driver_master"),
+                ),
+            ).toHaveLength(0);
+          }
+          const { rows: failAuditRows } = await failC.database.query(
+            `SELECT resource_id, action_name
+               FROM admin.audit_logs
+              WHERE resource_id = ANY($1::text[])
+                AND action_name IN ('create_driver_profile_admin', 'update_driver_profile_admin', 'create_driver_master')`,
+            [[failExistingId, failNewId]],
+          );
+          expect(failAuditRows).toHaveLength(0);
+
+          // Retry after rollback succeeds cleanly.
+          const recovered = await failNewB.client.createDriverMaster({
+            driverId: failNewId,
+            name: "Recovered After Rollback",
+          });
+          expect(recovered.driverId).toBe(failNewId);
+          expect(recovered.name).toBe("Recovered After Rollback");
+          expect((await failNewC.client.getDriverProfile()).name).toBe(
+            "Recovered After Rollback",
+          );
+        } finally {
+          try {
+            if (instances[0]) {
+              await instances[0].database.query(
+                "DELETE FROM reg.phase1_registry_drivers WHERE driver_id = ANY($1::text[])",
+                [allDriverIds],
+              );
+              await instances[0].database.query(
+                "DELETE FROM ops.phase1_driver_profiles WHERE driver_id = ANY($1::text[])",
+                [allDriverIds],
+              );
+              await instances[0].database.query(
+                "DELETE FROM ops.phase1_driver_settings WHERE driver_id = ANY($1::text[])",
+                [allDriverIds],
               );
             }
           } finally {

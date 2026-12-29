@@ -2182,6 +2182,93 @@ export class RegulatoryRegistryRepository {
     return this.databaseService!;
   }
 
+  hasDriverCreateTransactionSupport(): boolean {
+    return (
+      this.isEnabled() &&
+      typeof this.databaseService?.withTransaction === "function"
+    );
+  }
+
+  /**
+   * Dedicated ambient transaction boundary for driver master creation.
+   * Delegates to DatabaseService.withTransaction so nested repository writes
+   * (such as DriverProfileRepository.upsertWithPrevious) reuse the same
+   * connection via SAVEPOINT without checking out a second pool client.
+   */
+  async withDriverCreateTransaction<T>(
+    driverId: string,
+    work: (client: PoolClient) => Promise<T>,
+  ): Promise<T> {
+    if (!this.isEnabled()) {
+      throw new Error("DATABASE_URL is not configured");
+    }
+    return this.databaseService!.withTransaction(async (client) => {
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [`reg.phase1_registry_drivers:${driverId}`],
+      );
+      return work(client);
+    });
+  }
+
+  async findDriverMasterWithExecutor(
+    driverId: string,
+    executor: RegulatoryRegistryQueryExecutor,
+  ): Promise<DriverRegistryRecord | null> {
+    if (!this.isEnabled()) {
+      return null;
+    }
+    const result = await executor.query<JsonRecordRow>(
+      "SELECT record FROM reg.phase1_registry_drivers WHERE driver_id = $1",
+      [driverId],
+    );
+    return result.rows[0]
+      ? this.parseRecord<DriverRegistryRecord>(
+          result.rows[0].record,
+          "reg.phase1_registry_drivers",
+        )
+      : null;
+  }
+
+  async insertDriverMasterWithExecutor(
+    driver: DriverRegistryRecord,
+    client: PoolClient,
+  ): Promise<DriverRegistryRecord | null> {
+    const result = await client.query<JsonRecordRow>(
+      `
+        INSERT INTO reg.phase1_registry_drivers (
+          driver_id,
+          full_name,
+          work_state,
+          licenses_valid,
+          updated_at,
+          record
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6::jsonb
+        )
+        ON CONFLICT (driver_id) DO NOTHING
+        RETURNING record
+      `,
+      [
+        driver.driverId,
+        driver.name,
+        driver.workState,
+        driver.licensesValid,
+        new Date().toISOString(),
+        JSON.stringify(driver),
+      ],
+    );
+    if (result?.rowCount === 0) {
+      return null;
+    }
+    return result?.rows[0]
+      ? this.parseRecord<DriverRegistryRecord>(
+          result.rows[0].record,
+          "reg.phase1_registry_drivers",
+        )
+      : driver;
+  }
+
   async withTransaction<T>(
     work: (client: PoolClient) => Promise<T>,
   ): Promise<T> {
