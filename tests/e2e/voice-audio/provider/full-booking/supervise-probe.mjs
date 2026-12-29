@@ -202,7 +202,7 @@ function buildRun35Context() {
     env36: {
       GITHUB_RUN_NUMBER: "36",
       GITHUB_RUN_ATTEMPT: "1",
-      GITHUB_HEAD_REF: run35.headBranch,
+      GITHUB_HEAD_REF: dev5Authorized.branch,
     },
   };
 }
@@ -824,7 +824,7 @@ test("process-tree, postmaster, and temp-dir cleanup succeed on both deadline ab
 test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collect.py bad sources", async () => {
   assert.deepEqual(dev5Authorized, {
     number: 37,
-    branch: "gemini/voice-e2e-live-provider-001-dev-5",
+    branch: "gemini2/voice-e2e-live-provider-001-dev-5",
     micros: 984_427,
   });
   assert.equal(dev5PinnedTimeoutRun35.micros, 800_000);
