@@ -1,16 +1,19 @@
 import { randomUUID } from "node:crypto";
-import type { Page } from "@playwright/test";
+import type { Page, TestInfo } from "@playwright/test";
 import { afterEach, expect, it, vi } from "vitest";
+import {
+  finishNamedInterruptedTrip,
+  INTERRUPTED_TRIP_20261222,
+} from "../../e2e/pax-review-shared-order/interrupted-rehearsal-finalizer";
 import { maskSetCookies } from "../../e2e/pax-review-shared-order/passenger-cookie-mask";
 import { signInBookablePassenger } from "../../e2e/pax-review-shared-order/rehearsal-passenger";
 import {
   readErrorCode,
   safeRequest,
 } from "../../e2e/pax-review-shared-order/safe-request";
-import {
-  PAX,
-  reviewPhoneTarget,
-} from "../../e2e/pax-bureau-acceptance/otp-consent-journey";
+import * as otp from "../../e2e/pax-bureau-acceptance/otp-consent-journey";
+
+const { PAX, reviewPhoneTarget } = otp;
 
 // Only the runner pipe is substituted here. The Playwright probe also
 // exercises the real Ubuntu pipe and both of the deployed reporters.
@@ -29,6 +32,7 @@ vi.mock("node:fs", async (load) => ({
 afterEach(() => {
   directives.length = 0;
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
 });
 
 function actionsWorker() {
@@ -101,6 +105,58 @@ it("masks the current login before the first read, then browser and API rotation
   expect(get).toHaveBeenCalledTimes(2);
   expect(masked(apiRotation)).toBe(true);
   expect(masked("ignored")).toBe(false);
+});
+
+it("awaits the named trip's login masks even when no response event has arrived", async () => {
+  actionsWorker();
+  const target = INTERRUPTED_TRIP_20261222;
+  const refresh = randomUUID();
+  const events: string[] = [];
+  vi.spyOn(otp, "loginPassenger").mockImplementation(async () => {
+    events.push("login");
+    return "passenger";
+  });
+  const ops = {
+    goto: async () => {},
+    request: {
+      get: async () => ({
+        status: () => 200,
+        json: async () => ({
+          data: { order_id: target.orderId, status: "on_trip" },
+        }),
+      }),
+    },
+  } as unknown as Page;
+  const pax = {
+    on: () => {},
+    context: () => ({
+      cookies: async () => {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        events.push("cookies");
+        return [{ name: "pax_refresh", value: refresh }];
+      },
+    }),
+    request: {
+      get: async () => {
+        const masked = directives.includes(`\n::add-mask::${refresh}\n`);
+        events.push(masked ? "masked read" : "unmasked read");
+        throw new Error("offline");
+      },
+    },
+  } as unknown as Page;
+  await expect(
+    finishNamedInterruptedTrip(
+      target,
+      {
+        ops,
+        newPage: async () => pax,
+        driverBase: "",
+        step: (_, operation) => operation(),
+      },
+      { attach: async () => {} } as unknown as TestInfo,
+    ),
+  ).rejects.toThrow("GET: Request failed");
+  expect(events).toEqual(["login", "cookies", "masked read"]);
 });
 
 it("keeps subsequent direct POST failures free of headers, causes and private URLs", async () => {

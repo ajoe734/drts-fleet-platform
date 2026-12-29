@@ -1,4 +1,7 @@
-import { watchPassengerCookies } from "./passenger-cookie-mask";
+import {
+  maskPassengerCookies,
+  watchPassengerCookies,
+} from "./passenger-cookie-mask";
 import { safeRequest } from "./safe-request";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
@@ -345,6 +348,7 @@ export async function finishNamedInterruptedTrip(
     await step("Interrupted trip passenger ordinary login", () =>
       loginPassenger(pax, target.phone, false),
     );
+    await maskPassengerCookies(pax, PAX);
     const loggedInAt = Date.now();
     const before: RideSummary = await step(
       "Interrupted trip read by its own passenger",
