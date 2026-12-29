@@ -1,4 +1,4 @@
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   voiceToolExecutionResultSchema,
   type VoiceAgentToolCall,
@@ -6,6 +6,8 @@ import {
 import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session";
 import {
   refOf,
+  P1,
+  P2,
   startCall,
   stepOf,
   type Found,
@@ -68,6 +70,9 @@ describe("Gemini Live recovery after prepare_booking rejects a location_ref", ()
     expect(api.proposals.size).toBe(0);
     expect(api.slots.size).toBe(0);
     expect(api.commands).toHaveLength(0);
+    expect(refused.error_message).toMatch(/resolve_location.*mode=search/);
+    expect(refused.error_message).toContain("present_confirmation");
+    expect(refused.error_message).toContain("proposal_ref");
     expect(refused).toMatchObject({
       outcome: "rejected",
       error_code: "LOCATION_AMBIGUOUS",
@@ -88,9 +93,29 @@ describe("Gemini Live recovery after prepare_booking rejects a location_ref", ()
     });
     expect(refused.data).not.toHaveProperty("proposal_ref");
     expect(JSON.stringify(refused)).not.toContain("locref_unknown");
-    expect(refused.error_message).toMatch(/resolve_location.*mode=search/);
-    expect(refused.error_message).toContain("present_confirmation");
-    expect(refused.error_message).toContain("proposal_ref");
+  });
+
+  it("still supplies a search template when there is no task store to consult", async () => {
+    const api = bookingSession();
+    vi.spyOn(api.repo, "isEnabled").mockReturnValue(false);
+    const result = await api.run("prepare_booking", {
+      pickup_location_ref: "pickup",
+      dropoff_location_ref: "locref_unknown",
+      timing: { mode: "on_demand" },
+      passenger_count: 1,
+    });
+    expect(result.data.locations).toEqual({
+      dropoff: {
+        status: "search_required",
+        next_call: {
+          name: "resolve_location",
+          args: { field: "dropoff", mode: "search" },
+        },
+        fill: ["description"],
+      },
+    });
+    expect(result.outcome).toBe("rejected");
+    expect(api.proposals.size).toBe(0);
   });
 
   it("keeps both stops unresolved on repeated bad input and recovers using only the returned selects (S1)", async () => {
@@ -103,6 +128,8 @@ describe("Gemini Live recovery after prepare_booking rejects a location_ref", ()
     expect(retry.data).toEqual(first.data);
     expect(c.proposals).toHaveLength(0);
     expect(c.geo.resolved).toBe(0);
+    expect(retry.error_message).toMatch(/resolve_location.*mode=select/);
+    expect(retry.error_message).toContain("candidate_ref");
     expect(retry).toMatchObject({
       outcome: "rejected",
       suggested_next_actions: ["resolve_location"],
@@ -111,8 +138,6 @@ describe("Gemini Live recovery after prepare_booking rejects a location_ref", ()
         resolve_before_retry: ["pickup", "dropoff"],
       },
     });
-    expect(retry.error_message).toMatch(/resolve_location.*mode=select/);
-    expect(retry.error_message).toContain("candidate_ref");
     const refs = [];
     for (const [field, found] of [
       ["pickup", pickup],
@@ -140,6 +165,34 @@ describe("Gemini Live recovery after prepare_booking rejects a location_ref", ()
       suggested_next_actions: ["present_confirmation"],
     });
     expect(c.proposals).toHaveLength(1);
+  });
+
+  it("asks for a choice only at the unresolved stop and preserves the current selection", async () => {
+    const c = startCall();
+    c.answers.pickup = [P1, P2];
+    const found = await c.search("pickup");
+    const dropoff = await c.select("dropoff", await c.search("dropoff"));
+    const refused = await c.book("bad_pickup", "bad_dropoff");
+    expect(refused.data.resolve_before_retry).toEqual(["pickup"]);
+    expect(stepOf(refused, "dropoff")).toMatchObject({
+      status: "already_selected",
+      location_ref: dropoff.data.location_ref,
+    });
+    const choice = stepOf(refused, "pickup");
+    expect(choice.status).toBe("candidate_choice_required");
+    expect(choice.fill).toEqual(["candidate_ref"]);
+    expect(choice.next_call.args).not.toHaveProperty("candidate_ref");
+    const pickup = await c.locate({
+      ...choice.next_call.args,
+      candidate_ref: refOf(found, 1),
+    });
+    const ready = await c.book(String(pickup.data.location_ref), "bad_dropoff");
+    expect(ready).toMatchObject({
+      outcome: "rejected",
+      suggested_next_actions: ["prepare_booking"],
+      data: { proposal_created: false, resolve_before_retry: [] },
+    });
+    expect(c.proposals).toHaveLength(0);
   });
 
   it.each([true, false])(
