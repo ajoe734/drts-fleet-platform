@@ -401,6 +401,21 @@ save_runtime_state(config, state)
         self.assertEqual(supervisor["last_tick_completed_at"], self.now)
         self.assertNotIn("failed_at", supervisor["tick"])
 
+    def test_returning_sync_cannot_overwrite_a_replacement_supervisor(self) -> None:
+        def replace_supervisor(config, _state):
+            latest = runtime_repo.load_runtime_state(config)
+            latest["supervisor"].update(pid=123, started_at="2026-12-29T12:00:20Z")
+            runtime_repo.save_runtime_state(config, latest)
+            return False
+
+        runtime.sync_github_bus.side_effect = replace_supervisor
+        with self.assertRaisesRegex(RuntimeError, "supervisor changed"):
+            runtime.run_once(self.config, watch=False, quiet=True)
+        supervisor = json.loads(self.path.read_text())["supervisor"]
+        self.assertEqual(supervisor["pid"], 123)
+        self.assertNotIn("failed_at", supervisor["tick"])
+        self.assertIsNone(supervisor.get("last_tick_completed_at"))
+
 
 if __name__ == "__main__":
     unittest.main()

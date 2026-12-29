@@ -116,7 +116,8 @@ def _apply_external_changes(
     for key, value in latest.items():
         if key in before and before[key] == value:
             continue
-        if isinstance(value, dict) and isinstance(before.get(key), dict) and isinstance(state.get(key), dict):
+        if (isinstance(value, dict) and isinstance(before.get(key), dict)
+                and isinstance(state.get(key), dict)):
             _apply_external_changes(state[key], before[key], value)
         else:
             state[key] = deepcopy(value)
@@ -162,24 +163,37 @@ class SupervisorTickRunner:
         # can archive worktrees. A blocked scan must age this heartbeat.
         started = self.ports.utc_now()
         self._stamp(state, focus_mode, started)
-        tick = state["supervisor"]["tick"] = {
-            "started_at": started, "phase": "scan",
-            "last_completed_phase": "workers", "last_completed_at": started,
+        supervisor = state["supervisor"]
+        tick = supervisor["tick"] = {
+            "started_at": started,
+            "phase": "scan",
+            "last_completed_phase": "workers",
+            "last_completed_at": started,
         }
         self.ports.notify("WATCHDOG=1")
         if not self._save(config, state, options):
             return TickResult(changed, False, focus_mode, ())
 
+        receipts = {
+            key: worker for key, worker in state["workers"].items() if is_terminal_worker(worker)
+        }
+
+        def reload_snapshot() -> dict[str, Any]:
+            latest = self.ports.load_runtime_state(config)
+            if any(latest["supervisor"].get(key) != supervisor.get(key)
+                   for key in ("pid", "started_at", "lifecycle")):
+                raise RuntimeError("supervisor changed during tick")
+            # The repository prunes settled attempts on load. Keep this
+            # poll's receipts available through dispatch and finalization.
+            for key, worker in receipts.items():
+                latest["workers"].setdefault(key, worker)
+            return latest
+
         try:
             if options.watch:
                 changed = self.ports.run_scan(config, state, replay=options.replay) or changed
-                # The watcher saves its cursor. Reload the queue it may have
-                # extended, keeping this poll's receipts until normal trimming.
-                workers = state["workers"]
-                state = self.ports.load_runtime_state(config)
-                for run_id, worker in workers.items():
-                    if is_terminal_worker(worker):
-                        state["workers"].setdefault(run_id, worker)
+                # The watcher saves its cursor and may extend the queue.
+                state = reload_snapshot()
                 state["supervisor"]["tick"] = tick
 
             # Rollover serializes the tick with activation, but the operator
@@ -191,7 +205,7 @@ class SupervisorTickRunner:
                 nonlocal revision, baseline
                 current = _runtime_revision(config)
                 if current != revision:
-                    latest = self.ports.load_runtime_state(config)
+                    latest = reload_snapshot()
                     _apply_external_changes(state, baseline, latest)
                     revision, baseline = current, latest
 
@@ -228,7 +242,7 @@ class SupervisorTickRunner:
             # The outer loop owns failure accounting. Keep the last committed
             # snapshot and never mask the original exception.
             try:
-                latest = self.ports.load_runtime_state(config)
+                latest = reload_snapshot()
                 latest["supervisor"]["tick"] = dict(tick, failed_at=self.ports.utc_now())
                 self._save(config, latest, options)
             except Exception:
