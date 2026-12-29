@@ -14,7 +14,13 @@ import {
   B03_PICKUP_TIME,
   tomorrowTaipeiSlot,
 } from "../policy.mjs";
-import { eventsFile, receiptFile, speech, speechFolder } from "./shared.mjs";
+import {
+  b02OnDemandGuardFile,
+  eventsFile,
+  receiptFile,
+  speech,
+  speechFolder,
+} from "./shared.mjs";
 
 const RATE = 16_000;
 const FRAME_BYTES = (RATE / 50) * 2;
@@ -210,6 +216,9 @@ class Dialogue {
     this.previewAnswered = false;
     this.explicitCancel = false;
     this.sense = null;
+    this.b02OnDemandGuard = existsSync(b02OnDemandGuardFile);
+    this.mismatchAttempts = 0;
+    this.mismatchClarified = false;
   }
   stop() {
     clearTimeout(this.playing);
@@ -298,6 +307,11 @@ class Dialogue {
     note({ heard: text });
     // The answer to the summary belongs to its own connection.
     if (this.presented) return;
+    if (text) {
+      this.socket.frame({
+        serverContent: { inputTranscription: { text, finished: true } },
+      });
+    }
     if (!this.intent) {
       if (/先.*[問问]|多少[錢钱]|費用|费用|先不/.test(text)) this.intent = "cancel";
       else if (/改|換|换/.test(text)) this.intent = "change";
@@ -380,9 +394,20 @@ class Dialogue {
       if (!stop.ref) return this.search(field);
     }
     if (this.intent === "scheduled" && !this.timingHeard)
-      return this.say("b02_timing");
+      return this.say(
+        this.mismatchClarified ? "b02_timing_clarify" : "b02_timing",
+      );
     if (!this.proposal) {
       if (this.intent === "scheduled") {
+        if (this.b02OnDemandGuard && this.mismatchAttempts === 0) {
+          this.mismatchAttempts = 1;
+          return this.socket.call("prepare_booking", {
+            pickup_location_ref: this.stops.pickup.ref,
+            dropoff_location_ref: this.stops.dropoff.ref,
+            timing: { mode: "on_demand" },
+            passenger_count: 1,
+          });
+        }
         const slot = tomorrowTaipeiSlot(Date.now(), B02_PICKUP_TIME);
         return this.socket.call("prepare_booking", {
           pickup_location_ref: this.stops.pickup.ref,
@@ -417,7 +442,15 @@ class Dialogue {
     });
   }
   continueAfter(name, { outcome, data, error_code }) {
-    note({ result: name, outcome, error_code });
+    note({
+      result: name,
+      outcome,
+      error_code,
+      ...(data?.reason ? { reason: data.reason } : {}),
+      ...(typeof data?.clarification_count === "number"
+        ? { clarification_count: data.clarification_count }
+        : {}),
+    });
     if (name === "resolve_location") {
       if (data.location_ref) this.stops[this.field].ref = data.location_ref;
       else if (data.candidates?.length === 1)
@@ -439,6 +472,27 @@ class Dialogue {
     } else if (name === "list_bookings" && outcome === "ok") {
       this.bookingRef = data.bookings?.[0]?.booking_ref ?? null;
       this.proceed();
+    } else if (
+      name === "prepare_booking" &&
+      this.b02OnDemandGuard &&
+      this.intent === "scheduled" &&
+      outcome === "needs_input" &&
+      data?.reason === "timing_mode_mismatch"
+    ) {
+      if (this.mismatchAttempts === 1) {
+        this.mismatchAttempts = 2;
+        return this.socket.call("prepare_booking", {
+          pickup_location_ref: this.stops.pickup.ref,
+          dropoff_location_ref: this.stops.dropoff.ref,
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        });
+      }
+      if (this.mismatchAttempts === 2 && !this.mismatchClarified) {
+        this.mismatchClarified = true;
+        this.timingHeard = false;
+        return this.say("b02_timing_clarify");
+      }
     } else if (
       (name === "prepare_booking" ||
         name === "prepare_booking_change" ||

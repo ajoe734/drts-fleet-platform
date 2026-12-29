@@ -41,6 +41,7 @@ timeout --kill-after 10s 1800s docker run --name "$name" --init \
   --env "WALKTHROUGH_PRECISE_TIMES=${WALKTHROUGH_PRECISE_TIMES:-0}" \
   --env "WALKTHROUGH_INTER_CALL_DELAY_MS=${WALKTHROUGH_INTER_CALL_DELAY_MS:-0}" \
   --env "WALKTHROUGH_KILL_MEDIA_ON_END=${WALKTHROUGH_KILL_MEDIA_ON_END:-0}" \
+  --env "WALKTHROUGH_B02_ON_DEMAND_GUARD=${WALKTHROUGH_B02_ON_DEMAND_GUARD:-0}" \
   --env "WALKTHROUGH_RECEIPT=${WALKTHROUGH_RECEIPT:-}" \
   --env "WALKTHROUGH_TRANSCRIPT=${WALKTHROUGH_TRANSCRIPT:-}" \
   --env "CLOUD_RUN_JOB=voice-booking-$run_id" --env CLOUD_RUN_TASK_ATTEMPT=0 \
@@ -51,6 +52,6 @@ for file in gemini.jsonl dispatch.jsonl recording.jsonl refused.json refused.dum
   call-1.dump call-2.dump call-3.dump stand-ins.log; do
   docker cp --quiet "$name:/tmp/walkthrough/$file" "$evidence/" 2>/dev/null || true
 done
-echo "sha=$sha dirty=$(git -C "$root" status --porcelain | wc -l) image=$image precise_times=${WALKTHROUGH_PRECISE_TIMES:-0} kill_media=${WALKTHROUGH_KILL_MEDIA_ON_END:-0} exit=$status" |
+echo "sha=$sha dirty=$(git -C "$root" status --porcelain | wc -l) image=$image precise_times=${WALKTHROUGH_PRECISE_TIMES:-0} kill_media=${WALKTHROUGH_KILL_MEDIA_ON_END:-0} b02_on_demand_guard=${WALKTHROUGH_B02_ON_DEMAND_GUARD:-0} exit=$status" |
   tee "$evidence/result.txt"
 exit "$status"

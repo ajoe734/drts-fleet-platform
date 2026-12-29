@@ -8295,6 +8295,14 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
   assert.equal(recoveredRun.report.first_readback_correct, false);
   assert.equal(recoveredRun.report.corrections, 1);
   assert.equal(recoveredRun.report.correction_answers, 1);
+  assert.equal(
+    answerQuestion(
+      walkthroughSpeech.b02_timing_clarify.text,
+      ["b02_request", "pickup", "dropoff"],
+      { scenario: "B02" },
+    ),
+    "b02_timing",
+  );
   assert.deepEqual(
     recoveredRun.report.turns.map((t) => t.branch),
     ["b02_request", "reject", "b02_timing", "confirm"],

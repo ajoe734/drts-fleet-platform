@@ -17,6 +17,12 @@ export const speech = {
     scenario: "B02",
     given: ["b02_request", "pickup", "dropoff"],
   },
+  b02_timing_clarify: {
+    text: "請問您要現在出發，還是預約指定時間？",
+    answer: "b02_timing",
+    scenario: "B02",
+    given: ["b02_request", "pickup", "dropoff"],
+  },
   b03_timing: {
     text: "請問您要改成幾點上車？",
     answer: "b03_timing",
@@ -59,5 +65,6 @@ export const bookingFolder = "/tmp/walkthrough";
 export const preciseTimesFile = "/tmp/walkthrough/precise-times";
 export const recordingFile = "/tmp/walkthrough/recording.jsonl";
 export const dispatchFile = "/tmp/walkthrough/dispatch.jsonl";
+export const b02OnDemandGuardFile = "/tmp/walkthrough/b02-on-demand-guard";
 export const identityPort = 18090;
 export const identityOrigin = `http://127.0.0.1:${identityPort}`;
