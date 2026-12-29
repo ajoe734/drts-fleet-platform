@@ -12,6 +12,7 @@ import type {
   ReimbursementItemRecord,
   RemittanceProofReadbackGrant,
   RemittanceProofRecord,
+  StepUpProof,
 } from "@drts/contracts";
 import {
   CanvasBanner as Banner,
@@ -577,6 +578,19 @@ function ReimbursementDetail({ batchId }: { batchId: string }) {
     setApprovalError(null);
 
     try {
+      // Retry the same approval intent with fresh proof for each request.
+      const { stepUpReference } = await client.post<StepUpProof>(
+        "/api/identity/step-up-proofs",
+        {
+          body: {
+            method: "POST",
+            path: `/api/reimbursements/${encodeURIComponent(batch.batchId)}/approve`,
+          },
+        },
+      );
+      if (!stepUpReference?.trim()) {
+        throw new Error("STEP_UP_REQUIRED");
+      }
       if (approvalAttempt.current?.reason !== reason) {
         approvalAttempt.current = {
           reason,
@@ -591,6 +605,7 @@ function ReimbursementDetail({ batchId }: { batchId: string }) {
         },
         {
           idempotencyKey: approvalAttempt.current.key,
+          headers: { "x-drts-step-up-reference": stepUpReference },
         },
       );
       setBatch(nextBatch);
