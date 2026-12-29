@@ -77,12 +77,24 @@ const authorized = Object.freeze({
   branch: "claude2/voice-e2e-live-provider-001-dev-4",
   micros: 4_493_165,
 });
+// DEV-5 Run #35 (52011724037, 08548de791) timed out at 1800s with 0 receipts.
+// Per explicit user Option B authorization (2026-12-29), pin its conservative
+// worst-case upper bound (3 * callLimitMicros = US$2.25) so Run #36 stays
+// strictly inside the US$5.00 task cap (with US$0.50 reserve).
+export const dev5PinnedTimeoutRun35 = Object.freeze({
+  number: 35,
+  id: 52011724037,
+  sha: "08548de79170a8edf57bc07c0cb5b5e6901b3817",
+  branch: "gemini/voice-e2e-live-provider-001-dev-5",
+  conclusion: "failure",
+  micros: 2_250_000,
+});
 // DEV-5 authorizes exactly one run number, full branch name and prior spend
 // before cloud authentication. Any merge push or subsequent run stops here.
 export const dev5Authorized = Object.freeze({
-  number: 35,
+  number: 36,
   branch: "gemini/voice-e2e-live-provider-001-dev-5",
-  micros: 0,
+  micros: 2_250_000,
 });
 const pinnedRuns = Object.freeze([
   {
@@ -524,7 +536,8 @@ function validateDynamicReceipt(
     throw Error("budget_receipt_invalid");
   if (receipt.mode !== "transcription_probe") {
     const validLength = allowPrefix
-      ? receipt.calls.length >= 1 && receipt.calls.length <= expectedCases.length
+      ? receipt.calls.length >= 1 &&
+        receipt.calls.length <= expectedCases.length
       : receipt.calls.length === expectedCases.length;
     if (receipt.stage !== "finished" || !validLength)
       throw Error("budget_receipt_invalid");
@@ -542,7 +555,12 @@ export function priorSpend(
   receiptFor,
   jobsFor,
   savedFor = savedReceipt,
-  { dev5Auth = dev5Authorized } = {},
+  {
+    dev5Auth = dev5Authorized,
+    dev5PinnedTimeoutRun = dev5Auth === dev5Authorized
+      ? dev5PinnedTimeoutRun35
+      : null,
+  } = {},
 ) {
   const number = Number(env.GITHUB_RUN_NUMBER);
   // Accept any owner prefix for this task's branch suffix instead of a
@@ -596,12 +614,28 @@ export function priorSpend(
           throw Error("budget_history_invalid");
         continue;
       }
+      if (
+        dev5PinnedTimeoutRun &&
+        run.number === dev5PinnedTimeoutRun.number &&
+        run.databaseId === dev5PinnedTimeoutRun.id &&
+        run.headSha === dev5PinnedTimeoutRun.sha &&
+        run.headBranch === dev5PinnedTimeoutRun.branch &&
+        run.conclusion === dev5PinnedTimeoutRun.conclusion &&
+        receiptFor(run) == null
+      ) {
+        spent += dev5PinnedTimeoutRun.micros;
+        continue;
+      }
       spent += validateDynamicReceipt(run, spent, receiptFor, jobsFor, cases, {
         allowPrefix: true,
       });
     }
     if (spent !== dev5Auth.micros) throw Error("budget_spend_mismatch");
-    return authorizeBudget(env.GITHUB_RUN_NUMBER, env.GITHUB_RUN_ATTEMPT, spent);
+    return authorizeBudget(
+      env.GITHUB_RUN_NUMBER,
+      env.GITHUB_RUN_ATTEMPT,
+      spent,
+    );
   }
 
   const history = runs
@@ -648,10 +682,10 @@ export function priorSpend(
     )
       throw Error("budget_receipt_invalid");
     if (
-    receipt.stage === "midnight_guard" ||
-    receipt.stage === "synthesis" ||
-    receipt.stage === "caller_check"
-  ) {
+      receipt.stage === "midnight_guard" ||
+      receipt.stage === "synthesis" ||
+      receipt.stage === "caller_check"
+    ) {
       if (
         !Array.isArray(receipt.calls) ||
         receipt.calls.length !== 0 ||
@@ -663,8 +697,7 @@ export function priorSpend(
       continue;
     }
     const expectedCases =
-      isDev4 ||
-      receipt.calls?.[0]?.scenario === DEV4_CASES[0]
+      isDev4 || receipt.calls?.[0]?.scenario === DEV4_CASES[0]
         ? DEV4_CASES
         : cases;
     if (

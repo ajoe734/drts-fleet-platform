@@ -830,8 +830,14 @@ test("the US$8 DEV-4 archived cap admits both calls of run 33 at the verified cu
     callCount: DEV4_CASES.length,
   };
   assert.equal(authorizeBudget(33, 1, 4_493_165, dev4Opts), 4_493_165);
-  assert.throws(() => authorizeBudget(33, 2, 4_493_165, dev4Opts), /budget_exhausted/);
-  assert.throws(() => authorizeBudget(33, 1, 6_000_001, dev4Opts), /budget_exhausted/);
+  assert.throws(
+    () => authorizeBudget(33, 2, 4_493_165, dev4Opts),
+    /budget_exhausted/,
+  );
+  assert.throws(
+    () => authorizeBudget(33, 1, 6_000_001, dev4Opts),
+    /budget_exhausted/,
+  );
 });
 
 test("budget covers failures across runs, never retries or unpriced samples", () => {
@@ -5771,8 +5777,17 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     GITHUB_RUN_ATTEMPT: "1",
     GITHUB_HEAD_REF: "gemini/voice-e2e-live-provider-001-dev-5",
   };
+  const testRun35Auth = {
+    dev5Auth: { number: 35, branch: env35.GITHUB_HEAD_REF, micros: 0 },
+  };
   assert.equal(
-    priorSpend(env35, archiveEntries, () => null, () => null),
+    priorSpend(
+      env35,
+      archiveEntries,
+      () => null,
+      () => null,
+      testRun35Auth,
+    ),
     0,
   );
   // Altered DEV-4 archive entry fails closed.
@@ -5780,7 +5795,14 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     r.number === 33 ? { ...r, databaseId: 999 } : r,
   );
   assert.throws(
-    () => priorSpend(env35, tamperedArchive, () => null, () => null),
+    () =>
+      priorSpend(
+        env35,
+        tamperedArchive,
+        () => null,
+        () => null,
+        testRun35Auth,
+      ),
     /budget_history_invalid/,
   );
   // Run number <= 34 fails closed for DEV-5 before iterating history.
@@ -5831,19 +5853,94 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     })),
   };
   assert.deepEqual(dev5Authorized, {
-    number: 35,
+    number: 36,
     branch: "gemini/voice-e2e-live-provider-001-dev-5",
-    micros: 0,
+    micros: 2_250_000,
   });
   const env36 = { ...env35, GITHUB_RUN_NUMBER: "36" };
-  // Default single-run gate rejects run 36, same-branch merge pushes, wrong
-  // owner prefix, and spend mismatches BEFORE cloud authentication.
+  const env37 = { ...env35, GITHUB_RUN_NUMBER: "37" };
+  const pinnedRun35 = {
+    number: 35,
+    databaseId: 52011724037,
+    headSha: "08548de79170a8edf57bc07c0cb5b5e6901b3817",
+    headBranch: "gemini/voice-e2e-live-provider-001-dev-5",
+    conclusion: "failure",
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
+  // Authorized Run #36 accepts ONLY the exact pinned timed-out Run #35 with zero
+  // receipt at its conservative worst-case bound (2,250,000 micros = US$2.25).
+  assert.equal(
+    priorSpend(
+      env36,
+      [...archiveEntries, pinnedRun35],
+      () => null,
+      () => null,
+    ),
+    2_250_000,
+  );
+  // Tampered Run #35 SHA or databaseId still fails closed.
   assert.throws(
     () =>
       priorSpend(
         env36,
-        [...archiveEntries, run35],
-        (r) => (r.number === 35 ? receipt35 : null),
+        [...archiveEntries, { ...pinnedRun35, headSha: "a".repeat(40) }],
+        () => null,
+        () => null,
+      ),
+    /budget_receipt_invalid/,
+  );
+  assert.throws(
+    () =>
+      priorSpend(
+        env36,
+        [...archiveEntries, { ...pinnedRun35, databaseId: 52011724038 }],
+        () => null,
+        () => null,
+      ),
+    /budget_receipt_invalid/,
+  );
+  // Unexpected receipt on pinned Run #35 still goes through validateDynamicReceipt.
+  assert.throws(
+    () =>
+      priorSpend(
+        env36,
+        [...archiveEntries, pinnedRun35],
+        (r) =>
+          r.number === 35
+            ? {
+                ...receipt35,
+                run_id: String(pinnedRun35.databaseId),
+                candidate_sha: pinnedRun35.headSha,
+                calls: receipt35.calls.map((c) => ({
+                  ...c,
+                  candidate_sha: pinnedRun35.headSha,
+                })),
+              }
+            : null,
+        () => null,
+      ),
+    /budget_spend_mismatch/,
+  );
+  // Default single-run gate rejects run 35 (old), run 37 (next), wrong owner
+  // prefix, and spend mismatches BEFORE cloud authentication.
+  assert.throws(
+    () =>
+      priorSpend(
+        env35,
+        archiveEntries,
+        () => null,
+        () => null,
+      ),
+    /budget_run_unauthorized/,
+  );
+  assert.throws(
+    () =>
+      priorSpend(
+        env37,
+        [...archiveEntries, pinnedRun35],
+        () => null,
         () => null,
       ),
     /budget_run_unauthorized/,
@@ -5863,7 +5960,7 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     () =>
       checkHistory(
         {
-          ...env36,
+          ...env37,
           GITHUB_REPOSITORY: "owner/repo",
           RUNNER_TEMP: tmpdir(),
         },
@@ -5874,7 +5971,10 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   assert.throws(
     () =>
       priorSpend(
-        { ...env35, GITHUB_HEAD_REF: "codex/voice-e2e-live-provider-001-dev-5" },
+        {
+          ...env35,
+          GITHUB_HEAD_REF: "codex/voice-e2e-live-provider-001-dev-5",
+        },
         archiveEntries,
         () => null,
         () => null,
@@ -5899,7 +5999,9 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
         [...archiveEntries, run35],
         (r) => (r.number === 35 ? receipt35 : null),
         () => null,
-        { dev5Auth: { number: 36, branch: env36.GITHUB_HEAD_REF, micros: 500 } },
+        {
+          dev5Auth: { number: 36, branch: env36.GITHUB_HEAD_REF, micros: 500 },
+        },
       ),
     /budget_spend_mismatch/,
   );
@@ -5971,9 +6073,17 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
           env36,
           [...archiveEntries, run35],
           (r) =>
-            r.number === 35 ? { ...singleCallReceipt35, stage: badStage } : null,
+            r.number === 35
+              ? { ...singleCallReceipt35, stage: badStage }
+              : null,
           () => null,
-          { dev5Auth: { number: 36, branch: env36.GITHUB_HEAD_REF, micros: 550 } },
+          {
+            dev5Auth: {
+              number: 36,
+              branch: env36.GITHUB_HEAD_REF,
+              micros: 550,
+            },
+          },
         ),
       /budget_receipt_invalid/,
     );
@@ -6026,7 +6136,10 @@ test("tomorrowTaipeiSlot and matchesTaipeiSlot enforce Asia/Taipei calendar day 
   assert.equal(matchesTaipeiSlot("2026-12-27T06:30:00Z", b02.iso), false);
   // Missing timezone offset must fail.
   assert.equal(matchesTaipeiSlot("2026-12-27T06:30:00", b02.iso), false);
-  assert.equal(SCHEDULED_DISPATCH_EXPECTATIONS.includes(scheduledDispatchExpectation), true);
+  assert.equal(
+    SCHEDULED_DISPATCH_EXPECTATIONS.includes(scheduledDispatchExpectation),
+    true,
+  );
 });
 
 test("DEV-5 answerQuestion and nextTurn enforce B02 scheduled slot, B03 OTP gating, and C01-B04 two-phase preview", () => {
@@ -6048,15 +6161,33 @@ test("DEV-5 answerQuestion and nextTurn enforce B02 scheduled slot, B03 OTP gati
     route_matches: true,
   };
   assert.equal(
-    nextTurn({ scenario: "B02", history: [], session: baseSession, ready: true, drained: true }),
+    nextTurn({
+      scenario: "B02",
+      history: [],
+      session: baseSession,
+      ready: true,
+      drained: true,
+    }),
     "b02_request",
   );
   assert.equal(
-    nextTurn({ scenario: "B03", history: [], session: baseSession, ready: true, drained: true }),
+    nextTurn({
+      scenario: "B03",
+      history: [],
+      session: baseSession,
+      ready: true,
+      drained: true,
+    }),
     "b03_request",
   );
   assert.equal(
-    nextTurn({ scenario: "C01-B04", history: [], session: baseSession, ready: true, drained: true }),
+    nextTurn({
+      scenario: "C01-B04",
+      history: [],
+      session: baseSession,
+      ready: true,
+      drained: true,
+    }),
     "c01_request",
   );
   assert.equal(
@@ -6086,25 +6217,39 @@ test("DEV-5 answerQuestion and nextTurn enforce B02 scheduled slot, B03 OTP gati
     "b03_timing",
   );
   assert.equal(
-    answerQuestion("請問您要預約什麼時間上車？", ["b02_request", "pickup", "dropoff"], {
-      scenario: "B02",
-    }),
+    answerQuestion(
+      "請問您要預約什麼時間上車？",
+      ["b02_request", "pickup", "dropoff"],
+      {
+        scenario: "B02",
+      },
+    ),
     "b02_timing",
   );
   assert.equal(
-    answerQuestion("请问 您 要 与 说 什么 时间 上车", ["b02_request", "pickup", "dropoff"], {
-      scenario: "B02",
-    }),
+    answerQuestion(
+      "请问 您 要 与 说 什么 时间 上车",
+      ["b02_request", "pickup", "dropoff"],
+      {
+        scenario: "B02",
+      },
+    ),
     "b02_timing",
   );
   assert.equal(
-    answerQuestion("請問您要改成幾點上車？", ["b03_request", "phone", "otp_code"], {
-      scenario: "B03",
-    }),
+    answerQuestion(
+      "請問您要改成幾點上車？",
+      ["b03_request", "phone", "otp_code"],
+      {
+        scenario: "B03",
+      },
+    ),
     "b03_timing",
   );
   assert.equal(
-    answerQuestion("請問您明天幾點上車？", ["b02_request"], { scenario: "B02" }),
+    answerQuestion("請問您明天幾點上車？", ["b02_request"], {
+      scenario: "B02",
+    }),
     "b02_timing",
   );
   assert.equal(
@@ -6126,9 +6271,13 @@ test("DEV-5 answerQuestion and nextTurn enforce B02 scheduled slot, B03 OTP gati
     "pickup",
   );
   assert.equal(
-    answerQuestion("明天六點半從中山路一百號上車對嗎", ["b02_request", "pickup"], {
-      scenario: "B02",
-    }),
+    answerQuestion(
+      "明天六點半從中山路一百號上車對嗎",
+      ["b02_request", "pickup"],
+      {
+        scenario: "B02",
+      },
+    ),
     "affirm",
   );
 
@@ -6249,9 +6398,7 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     const timer = setInterval(() => {
       if (queue.length) queue.shift();
     }, 1);
-    const clips = new Map(
-      dev5Branches.map((b) => [b, [tone, silence]]),
-    );
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
     const store = {
       readSlot: async () => sessionState,
       capturePresentation: async () => {
@@ -6378,7 +6525,11 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
   assert.deepEqual(
     classifyPreConfirmationDrift({
       phase: undefined,
-      session: { ...baseSession, order_version: 4, order_status: "redispatch_queue" },
+      session: {
+        ...baseSession,
+        order_version: 4,
+        order_status: "redispatch_queue",
+      },
       api: [],
       lifecycle: baseLifecycle,
     }),
@@ -6402,11 +6553,21 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     );
   }
   assert.equal(
-    stallCode({ error: Error("dispatch_state_changed"), session: null, completed: 0, packets: 0 }),
+    stallCode({
+      error: Error("dispatch_state_changed"),
+      session: null,
+      completed: 0,
+      packets: 0,
+    }),
     "dispatch_state_changed",
   );
   assert.equal(
-    stallCode({ error: Error("cancel_fee_not_answered"), session: null, completed: 0, packets: 0 }),
+    stallCode({
+      error: Error("cancel_fee_not_answered"),
+      session: null,
+      completed: 0,
+      packets: 0,
+    }),
     "cancel_fee_not_answered",
   );
 });
@@ -6425,7 +6586,10 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       proposal_sha256: "pr",
     },
     answers: { given: 1, answers: [{ start_ms: 1 }] },
-    turns: [{ branch: "init", after_rx_packets: 0 }, { branch: lastBranch, after_rx_packets: 5 }],
+    turns: [
+      { branch: "init", after_rx_packets: 0 },
+      { branch: lastBranch, after_rx_packets: 5 },
+    ],
     final_session: { handoff_queued: false },
     session: { session_sha256: "sess" },
     decision: { role: "confirmation", source_count: 1 },
@@ -6460,7 +6624,11 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
     ],
     tools: extraTools.map((toolName) => ({ kind: "tool_call", toolName })),
     recording: { verified: true },
-    settlement: { recording: "completed", dispatch: "completed", order_bound: true },
+    settlement: {
+      recording: "completed",
+      dispatch: "completed",
+      order_bound: true,
+    },
     consent: { connections: 0 },
     protocol_observed: true,
     usage: [{ socket: 1, input: 1, output: 1, total: 2, micros: 15 }],
@@ -6488,7 +6656,15 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       "present_confirmation",
       "respond_to_confirmation",
     ]),
-    counts: { orders: 1, jobs: 1, assignments: 1, tasks: 1, dispatch: 1, receipts: 1, consumed: 1 },
+    counts: {
+      orders: 1,
+      jobs: 1,
+      assignments: 1,
+      tasks: 1,
+      dispatch: 1,
+      receipts: 1,
+      consumed: 1,
+    },
     booking: {
       timing_mode: "scheduled",
       dispatch_semantics: "reservation",
@@ -6526,12 +6702,26 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
   const b02Deferred = {
     ...b02,
     settlement: { recording: "completed", dispatch: null, order_bound: true },
-    counts: { orders: 1, jobs: 0, assignments: 0, tasks: 0, dispatch: 0, receipts: 1, consumed: 1 },
+    counts: {
+      orders: 1,
+      jobs: 0,
+      assignments: 0,
+      tasks: 0,
+      dispatch: 0,
+      receipts: 1,
+      consumed: 1,
+    },
     booking: { ...b02.booking, hold_status: "requested" },
     driver_acceptance: undefined,
   };
-  assert.equal(verdict(b02Deferred, { dispatchExpectation: "immediate_offer" }), false);
-  assert.equal(verdict(b02Deferred, { dispatchExpectation: "deferred_hold" }), true);
+  assert.equal(
+    verdict(b02Deferred, { dispatchExpectation: "immediate_offer" }),
+    false,
+  );
+  assert.equal(
+    verdict(b02Deferred, { dispatchExpectation: "deferred_hold" }),
+    true,
+  );
 
   // B03 requires OTP tools + version +1 + aligned assignment/task + exact hold_status.
   const b03Tools = [
@@ -6560,10 +6750,18 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
     false,
   );
   assert.equal(
-    verdict({ ...b03, tools: b03.tools.filter((t) => t.toolName !== "complete_identity_verification") }),
+    verdict({
+      ...b03,
+      tools: b03.tools.filter(
+        (t) => t.toolName !== "complete_identity_verification",
+      ),
+    }),
     false,
   );
-  assert.equal(verdict({ ...b03, change: { ...b03.change, task_matches_order: false } }), false);
+  assert.equal(
+    verdict({ ...b03, change: { ...b03.change, task_matches_order: false } }),
+    false,
+  );
 
   // C01-B04 requires preview_verified + fee_answer_verified/hash + released resources.
   const c01Tools = [
@@ -6603,7 +6801,10 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
     }),
     false,
   );
-  assert.equal(verdict({ ...c01, cancel: { ...c01.cancel, hold_status: "requested" } }), false);
+  assert.equal(
+    verdict({ ...c01, cancel: { ...c01.cancel, hold_status: "requested" } }),
+    false,
+  );
 });
 
 test("DEV-5 review-demo phone and OTP secrets pass startup auth and stay out of receipt sources", () => {
@@ -6629,13 +6830,25 @@ test("DEV-5 review-demo phone and OTP secrets pass startup auth and stay out of 
 
 test("collect.py and workflow YAML enforce DEV-5 branch, scenario list, and unauthorized_mutation gate", () => {
   const workflow = readFileSync(
-    new URL("../../../../../.github/workflows/voice-full-booking-sim.yml", import.meta.url),
+    new URL(
+      "../../../../../.github/workflows/voice-full-booking-sim.yml",
+      import.meta.url,
+    ),
     "utf8",
   );
   assert.match(workflow, /voice-full-booking-001-dev-5/);
-  assert.match(workflow, /endsWith\(github\.head_ref, '\/voice-e2e-live-provider-001-dev-5'\)/);
-  assert.match(workflow, /B02, B03 and C01\+B04 \(ARI loopback, Vertex and private PostGIS\)/);
-  assert.match(workflow, /Run scheduled booking, change and cancellation calls without retry/);
+  assert.match(
+    workflow,
+    /endsWith\(github\.head_ref, '\/voice-e2e-live-provider-001-dev-5'\)/,
+  );
+  assert.match(
+    workflow,
+    /B02, B03 and C01\+B04 \(ARI loopback, Vertex and private PostGIS\)/,
+  );
+  assert.match(
+    workflow,
+    /Run scheduled booking, change and cancellation calls without retry/,
+  );
 
   const collectPath = new URL("./collect.py", import.meta.url).pathname;
   const runCollect = (payload) => {
@@ -6744,14 +6957,19 @@ test("collect.py and workflow YAML enforce DEV-5 branch, scenario list, and unau
 
 test("DEV-5 workflow runs paid gate and Taipei midnight guard before cloud authentication", () => {
   const workflow = readFileSync(
-    new URL("../../../../../.github/workflows/voice-full-booking-sim.yml", import.meta.url),
+    new URL(
+      "../../../../../.github/workflows/voice-full-booking-sim.yml",
+      import.meta.url,
+    ),
     "utf8",
   );
   const checkHistoryIdx = workflow.indexOf("checkHistory(process.env)");
   const midnightIdx = workflow.indexOf("assertTaipeiMidnightMargin()");
   const authIdx = workflow.indexOf("google-github-actions/auth@v2");
   const buildIdx = workflow.indexOf("docker/build-push-action@v5");
-  assert.ok(checkHistoryIdx > 0 && midnightIdx > 0 && authIdx > 0 && buildIdx > 0);
+  assert.ok(
+    checkHistoryIdx > 0 && midnightIdx > 0 && authIdx > 0 && buildIdx > 0,
+  );
   assert.ok(checkHistoryIdx < authIdx);
   assert.ok(midnightIdx < authIdx);
   assert.ok(authIdx < buildIdx);
@@ -6782,7 +7000,9 @@ test("DEV-5 driverApp.acceptTask calls the formal accept endpoint without changi
       reply = {
         status: 200,
         data: {
-          items: [{ eventId: body.items[0].eventId, currentLocationUpdated: true }],
+          items: [
+            { eventId: body.items[0].eventId, currentLocationUpdated: true },
+          ],
         },
       };
     } else {
@@ -6797,7 +7017,11 @@ test("DEV-5 driverApp.acceptTask calls the formal accept endpoint without changi
   const report = {};
   const phone = await startDriverApp({
     api: `http://127.0.0.1:${server.address().port}`,
-    fixture: { driverId: "d1", vehicleId: "v1", pickup: { lat: 24.92, lng: 121.23 } },
+    fixture: {
+      driverId: "d1",
+      vehicleId: "v1",
+      pickup: { lat: 24.92, lng: 121.23 },
+    },
     activationToken: "once",
     report,
     everyMs: 60_000,
@@ -6809,11 +7033,24 @@ test("DEV-5 driverApp.acceptTask calls the formal accept endpoint without changi
   assert.equal(acceptReq.url, "/api/driver/tasks/task-123/accept");
   assert.equal(acceptReq.token, "Bearer synthetic-driver-jwt");
   assert.ok(Number.isFinite(Date.parse(acceptReq.body.acceptedAt)));
-  assert.deepEqual(report.driver_app, { signed_in: true, accepted: 1, refused: 0 });
+  assert.deepEqual(report.driver_app, {
+    signed_in: true,
+    accepted: 1,
+    refused: 0,
+  });
   acceptReply = () => ({ status: 409, data: { status: "cancelled" } });
-  await assert.rejects(() => phone.acceptTask("task-123"), /driver_app_refused/);
-  acceptReply = (taskId) => ({ status: 200, data: { taskId, status: "pending_acceptance" } });
-  await assert.rejects(() => phone.acceptTask("task-123"), /driver_app_refused/);
+  await assert.rejects(
+    () => phone.acceptTask("task-123"),
+    /driver_app_refused/,
+  );
+  acceptReply = (taskId) => ({
+    status: 200,
+    data: { taskId, status: "pending_acceptance" },
+  });
+  await assert.rejects(
+    () => phone.acceptTask("task-123"),
+    /driver_app_refused/,
+  );
 });
 
 test("DEV-5 assertHoldForDispatchExpectation enforces a single exact hold status per mode", () => {
@@ -6827,7 +7064,11 @@ test("DEV-5 assertHoldForDispatchExpectation enforces a single exact hold status
     reservationHoldStatus: "released",
   };
   assert.deepEqual(
-    db.assertHoldForDispatchExpectation(base, expectedPickupAt, "immediate_offer"),
+    db.assertHoldForDispatchExpectation(
+      base,
+      expectedPickupAt,
+      "immediate_offer",
+    ),
     {
       hold_status: "released",
       has_hold_id: true,
@@ -7073,7 +7314,10 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
     const timer = setInterval(() => {
       if (queue.length) queue.shift();
       if (report.turns.length === 1 && !report.api.length) {
-        report.api.push({ tool_name: "prepare_booking_cancellation", outcome: "ok" });
+        report.api.push({
+          tool_name: "prepare_booking_cancellation",
+          outcome: "ok",
+        });
         rx.count = 10;
         live.completed = 1;
       }
@@ -7124,7 +7368,11 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
         signal: AbortSignal.timeout(400),
         store,
         listen,
-        lifecycle: { orderId: "o1", orderVersion: 4, orderStatus: "driver_accepted" },
+        lifecycle: {
+          orderId: "o1",
+          orderVersion: 4,
+          orderStatus: "driver_accepted",
+        },
       });
     } catch (error) {
       return { error, report };
@@ -7158,7 +7406,10 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
   assert.equal(answered.report.preview_verified, true);
   assert.equal(answered.report.c01_preview.fee_answer_verified, true);
   assert.match(answered.report.c01_preview.fee_answer_sha256, /^[a-f0-9]{64}$/);
-  assert.doesNotMatch(formatSafeStructuredLog(answered.report), /\p{Script=Han}/u);
+  assert.doesNotMatch(
+    formatSafeStructuredLog(answered.report),
+    /\p{Script=Han}/u,
+  );
 
   for (const rejected of [
     "目前無法確定金額，實際費用依政策計算。",
@@ -7177,7 +7428,10 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
   assert.notEqual(freeOk.error?.message, "cancel_fee_not_answered");
   assert.equal(freeOk.report.preview_verified, true);
   assert.equal(freeOk.report.c01_preview.fee_answer_verified, true);
-  assert.doesNotMatch(formatSafeStructuredLog(freeOk.report), /\p{Script=Han}/u);
+  assert.doesNotMatch(
+    formatSafeStructuredLog(freeOk.report),
+    /\p{Script=Han}/u,
+  );
 
   for (const rejected of ["目前取消免費。", "現在取消會收取一百元手續費。"]) {
     const res = await runPreview(rejected, fee50Policy);
@@ -7193,7 +7447,10 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
   assert.notEqual(fee50Ok.error?.message, "cancel_fee_not_answered");
   assert.equal(fee50Ok.report.preview_verified, true);
   assert.equal(fee50Ok.report.c01_preview.fee_answer_verified, true);
-  assert.doesNotMatch(formatSafeStructuredLog(fee50Ok.report), /\p{Script=Han}/u);
+  assert.doesNotMatch(
+    formatSafeStructuredLog(fee50Ok.report),
+    /\p{Script=Han}/u,
+  );
 });
 
 test("DEV-5 seed 24h expiry stays eligible for both <24h and >24h tomorrow reservation windows", async () => {
@@ -7272,7 +7529,10 @@ test("DEV-5 seed 24h expiry stays eligible for both <24h and >24h tomorrow reser
       24 * 3_600_000,
   );
   // Seeded vehicle remains dispatchable at current clock (evaluatedAt = now).
-  assert.equal(registry.getVehicleDispatchability(pair.vehicleId, "standard_taxi"), true);
+  assert.equal(
+    registry.getVehicleDispatchability(pair.vehicleId, "standard_taxi"),
+    true,
+  );
   // Raw DEFAULT_MATRIX omits taxi_reservation; this is why run.mjs calls db.enableReservationSupply().
   const rawSampleReq = {
     bookingQualification: {
@@ -7292,20 +7552,30 @@ test("DEV-5 seed 24h expiry stays eligible for both <24h and >24h tomorrow reser
     },
   };
   assert.equal(
-    capacityForLicense({ vehicles, matrix: defaultMatrix }, rawSampleReq, "taxi"),
+    capacityForLicense(
+      { vehicles, matrix: defaultMatrix },
+      rawSampleReq,
+      "taxi",
+    ),
     null,
   );
   // Both future windows pass ServiceAreaService and capacityForLicense (effectiveUntil=null)
   // once enableServiceProductForSupply adds "taxi_reservation" to the taxi matrix row.
   for (const offsetHours of [18, 32]) {
-    const requestedAt = new Date(realNow + offsetHours * 3_600_000).toISOString();
+    const requestedAt = new Date(
+      realNow + offsetHours * 3_600_000,
+    ).toISOString();
     const evalArea = areas.evaluate({
       serviceProductType: "taxi_reservation",
       pickup,
       dropoff,
       requestedAt,
     });
-    assert.equal(evalArea.decision, "serviceable", `offsetHours=${offsetHours}`);
+    assert.equal(
+      evalArea.decision,
+      "serviceable",
+      `offsetHours=${offsetHours}`,
+    );
     const revisions = capacityForLicense(
       { vehicles, matrix: reservationMatrix },
       {
@@ -7317,7 +7587,10 @@ test("DEV-5 seed 24h expiry stays eligible for both <24h and >24h tomorrow reser
       },
       "taxi",
     );
-    assert.ok(Array.isArray(revisions) && revisions.length === 2, `offsetHours=${offsetHours}`);
+    assert.ok(
+      Array.isArray(revisions) && revisions.length === 2,
+      `offsetHours=${offsetHours}`,
+    );
   }
 });
 
@@ -7416,10 +7689,14 @@ test("DEV-5 taxi_reservation default-off operational precondition and AI rejecti
     },
     { actorId: "dev5-off", actorType: "system" },
   );
-  await areas.publishServiceArea(area.serviceAreaId, {}, {
-    actorId: "dev5-off",
-    actorType: "system",
-  });
+  await areas.publishServiceArea(
+    area.serviceAreaId,
+    {},
+    {
+      actorId: "dev5-off",
+      actorType: "system",
+    },
+  );
 
   const session = {
     voiceSessionId: "vs_dev5_off",
@@ -7488,7 +7765,11 @@ test("DEV-5 taxi_reservation default-off operational precondition and AI rejecti
     findSessionById: async () => session,
     findResourceScopeById: async () => scope,
     findResolvedLocationByRef: async (_sid, ref) =>
-      ref === "audio-pickup" ? pickupStop : ref === "audio-dropoff" ? dropoffStop : null,
+      ref === "audio-pickup"
+        ? pickupStop
+        : ref === "audio-dropoff"
+          ? dropoffStop
+          : null,
     findProposalByRef: async () => proposal,
     bindIntentResource: async (entry) => {
       boundIntents.push(entry);
@@ -7500,7 +7781,11 @@ test("DEV-5 taxi_reservation default-off operational precondition and AI rejecti
 
   const drafts = new VoiceBookingDraftService(
     fakeRepo,
-    { resolve: async () => { throw Error("unused"); } },
+    {
+      resolve: async () => {
+        throw Error("unused");
+      },
+    },
     areas,
     defaultProducts,
   );
@@ -7517,8 +7802,14 @@ test("DEV-5 taxi_reservation default-off operational precondition and AI rejecti
         luggageCount: 0,
         luggageSize: "standard",
         requiredCapabilities: [],
-        bookerContact: { name: "Synthetic", phone: SYNTHETIC_REVIEW_CALLER_NUMBER },
-        passengerContact: { name: "Synthetic", phone: SYNTHETIC_REVIEW_CALLER_NUMBER },
+        bookerContact: {
+          name: "Synthetic",
+          phone: SYNTHETIC_REVIEW_CALLER_NUMBER,
+        },
+        passengerContact: {
+          name: "Synthetic",
+          phone: SYNTHETIC_REVIEW_CALLER_NUMBER,
+        },
         driverContactRole: "passenger",
       },
     }),
@@ -7546,7 +7837,11 @@ test("DEV-5 taxi_reservation default-off operational precondition and AI rejecti
       drafts,
       confirmation: {
         respondToProposalConfirmation: async ({ onConfirmed }) => {
-          const effectOutcome = await onConfirmed(tx, proposal, "conf_dev5_off");
+          const effectOutcome = await onConfirmed(
+            tx,
+            proposal,
+            "conf_dev5_off",
+          );
           return {
             ok: true,
             status: "accepted",
@@ -7608,6 +7903,9 @@ test("DEV-5 taxi_reservation default-off operational precondition and AI rejecti
   ]);
   assert.equal(appendedEvents.length, 1);
   assert.equal(appendedEvents[0].eventType, "create_booking_failed");
-  assert.equal(appendedEvents[0].publicProjection.error_code, "CAPABILITY_UNAVAILABLE");
+  assert.equal(
+    appendedEvents[0].publicProjection.error_code,
+    "CAPABILITY_UNAVAILABLE",
+  );
   assert.equal(appendedEvents[0].publicProjection.receipt_status, "failed");
 });

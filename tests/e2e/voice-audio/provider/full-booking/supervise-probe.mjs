@@ -95,7 +95,10 @@ async function waitForDead(pid, timeoutMs = 4_000) {
   return !isAlive(pid);
 }
 
-function runCollect(entries, { runId = SYNTHETIC_RUN_ID, sha = SYNTHETIC_SHA } = {}) {
+function runCollect(
+  entries,
+  { runId = SYNTHETIC_RUN_ID, sha = SYNTHETIC_SHA } = {},
+) {
   const dir = mkdtempSync(join(tmpdir(), "dev5-sup-collect-"));
   const out = join(dir, "receipt.json");
   const fakeGcloud = join(dir, "gcloud");
@@ -117,15 +120,15 @@ function runCollect(entries, { runId = SYNTHETIC_RUN_ID, sha = SYNTHETIC_SHA } =
         out,
       ],
       {
-      env: {
-        PATH: `${dir}:${process.env.PATH}`,
-        JOB: `voice-booking-${runId}`,
-        REGION: "us-central1",
-        PROJECT: profile.project,
-        CANDIDATE_SHA: sha,
-        GITHUB_RUN_ID: runId,
-      },
-      stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          PATH: `${dir}:${process.env.PATH}`,
+          JOB: `voice-booking-${runId}`,
+          REGION: "us-central1",
+          PROJECT: profile.project,
+          CANDIDATE_SHA: sha,
+          GITHUB_RUN_ID: runId,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
       },
     );
     let stderr = "";
@@ -202,7 +205,8 @@ function fakePg() {
     startPostgres: async ({ workDir }) => ({
       ok: true,
       dataDir: join(workDir, "data"),
-      controlUrl: "postgresql://postgres:synthetic@127.0.0.1:15432/voice_audio_control",
+      controlUrl:
+        "postgresql://postgres:synthetic@127.0.0.1:15432/voice_audio_control",
     }),
     stopPostgres: async () => true,
   };
@@ -307,7 +311,9 @@ test("5 stalled stages emit exactly one deadline receipt, kill SIGTERM-ignoring 
             candidate_sha: ctx.run35.headSha,
           }),
           () => ctx.job35,
-          { dev5Auth: { ...dev5Authorized, number: 36 } },
+          {
+            dev5Auth: { branch: dev5Authorized.branch, number: 36, micros: 0 },
+          },
         ),
       /^Error: budget_receipt_invalid$/,
     );
@@ -348,7 +354,13 @@ test("5 abnormal outputs and oversized output emit one sanitized deadline receip
       false,
       "privacy",
     ],
-    ["oversized", "x".repeat(MAX_RECEIPT_BYTES + 100), true, true, "invalid_output"],
+    [
+      "oversized",
+      "x".repeat(MAX_RECEIPT_BYTES + 100),
+      true,
+      true,
+      "invalid_output",
+    ],
   ];
   const ctx = buildRun35Context();
   for (const [label, raw, closed, oversized, expectedReason] of cases) {
@@ -390,7 +402,9 @@ test("5 abnormal outputs and oversized output emit one sanitized deadline receip
             candidate_sha: ctx.run35.headSha,
           }),
           () => ctx.job35,
-          { dev5Auth: { ...dev5Authorized, number: 36 } },
+          {
+            dev5Auth: { branch: dev5Authorized.branch, number: 36, micros: 0 },
+          },
         ),
       /^Error: budget_receipt_invalid$/,
       label,
@@ -455,7 +469,7 @@ test("normal vs deadline race preserves winner in both directions and never zero
         ctx.prior35,
         () => preDial,
         () => ctx.job35,
-        { dev5Auth: { ...dev5Authorized, number: 36 } },
+        { dev5Auth: { branch: dev5Authorized.branch, number: 36, micros: 0 } },
       ),
       0,
     );
@@ -572,7 +586,7 @@ test("deadline receipt preserves observed calls, partial usage, and monotonic un
           candidate_sha: ctx.run35.headSha,
         }),
         () => ctx.job35,
-        { dev5Auth: { ...dev5Authorized, number: 36 } },
+        { dev5Auth: { branch: dev5Authorized.branch, number: 36, micros: 0 } },
       ),
     /^Error: budget_receipt_invalid$/,
   );
@@ -668,11 +682,7 @@ test("process-tree, postmaster, and temp-dir cleanup succeed on both deadline ab
   const fakeBin = join(pidDir, "bin");
   mkdirSync(fakeBin, { mode: 0o755 });
   const fakePgCtl = join(fakeBin, "pg_ctl");
-  writeFileSync(
-    fakePgCtl,
-    "#!/usr/bin/env bash\nexit 1\n",
-    { mode: 0o755 },
-  );
+  writeFileSync(fakePgCtl, "#!/usr/bin/env bash\nexit 1\n", { mode: 0o755 });
   const lines = [];
   let childPid = null;
   let capturedWorkDir = null;
@@ -692,7 +702,8 @@ test("process-tree, postmaster, and temp-dir cleanup succeed on both deadline ab
         return {
           ok: true,
           dataDir,
-          controlUrl: "postgresql://postgres:synthetic@127.0.0.1:15432/voice_audio_control",
+          controlUrl:
+            "postgresql://postgres:synthetic@127.0.0.1:15432/voice_audio_control",
         };
       },
       stopPostgres: (opts) =>
@@ -749,7 +760,8 @@ test("process-tree, postmaster, and temp-dir cleanup succeed on both deadline ab
         return {
           ok: true,
           dataDir: join(workDir, "data"),
-          controlUrl: "postgresql://postgres:synthetic@127.0.0.1:15432/voice_audio_control",
+          controlUrl:
+            "postgresql://postgres:synthetic@127.0.0.1:15432/voice_audio_control",
         };
       },
       stopPostgres: async () => true,
@@ -804,16 +816,18 @@ test("process-tree, postmaster, and temp-dir cleanup succeed on both deadline ab
 
 test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collect.py bad sources", async () => {
   assert.deepEqual(dev5Authorized, {
-    number: 35,
+    number: 36,
     branch: "gemini/voice-e2e-live-provider-001-dev-5",
-    micros: 0,
+    micros: 2_250_000,
   });
   const ctx = buildRun35Context();
   const reject = (label, fn, expected) => {
     assert.throws(fn, (err) => err.message === expected, label);
   };
   const missing = () => null;
-  const fixture = { dev5Auth: { ...dev5Authorized, number: 36 } };
+  const fixture = {
+    dev5Auth: { branch: dev5Authorized.branch, number: 36, micros: 0 },
+  };
   const simulate = (read = missing, jobs = () => ctx.job35) =>
     priorSpend(ctx.env36, ctx.prior35, read, jobs, fixture);
   const hypothetical = (fields) => () => ({
@@ -830,25 +844,57 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     ...fields,
   });
 
-  // 8 gate35 cases
+  // Exact pinned timed-out Run #35 charges conservative upper bound (US$2.25) for Run #36.
+  assert.equal(
+    priorSpend(ctx.env36, ctx.prior35, missing, () => ctx.job35),
+    2_250_000,
+  );
+  // Tampered Run #35 SHA fails closed even with default dev5Authorized.
+  reject(
+    "tampered_pinned_run35",
+    () =>
+      priorSpend(
+        ctx.env36,
+        [...ctx.archive, { ...ctx.run35, headSha: "d".repeat(40) }],
+        missing,
+        () => ctx.job35,
+      ),
+    "budget_receipt_invalid",
+  );
+
+  // 8 gate35 cases (unpinned dynamic check + Run #37 unapproved_next)
   reject(
     "unapproved_next",
-    () => priorSpend(ctx.env36, ctx.prior35, () => assert.fail(), () => assert.fail()),
+    () =>
+      priorSpend(
+        { ...ctx.env36, GITHUB_RUN_NUMBER: "37" },
+        ctx.prior35,
+        () => assert.fail(),
+        () => assert.fail(),
+      ),
     "budget_run_unauthorized",
   );
   reject(
     "second_attempt",
     () =>
       priorSpend(
-        { ...ctx.env36, GITHUB_RUN_NUMBER: "35", GITHUB_RUN_ATTEMPT: "2" },
+        { ...ctx.env36, GITHUB_RUN_NUMBER: "36", GITHUB_RUN_ATTEMPT: "2" },
         ctx.prior35,
-        () => assert.fail(),
-        () => assert.fail(),
+        missing,
+        () => ctx.job35,
       ),
     "budget_exhausted",
   );
-  reject("actual_job_without_receipt", () => simulate(), "budget_receipt_invalid");
-  reject("no_job_data", () => simulate(missing, () => []), "budget_receipt_invalid");
+  reject(
+    "actual_job_without_receipt",
+    () => simulate(),
+    "budget_receipt_invalid",
+  );
+  reject(
+    "no_job_data",
+    () => simulate(missing, () => []),
+    "budget_receipt_invalid",
+  );
   reject(
     "unknown_total_deadline",
     () => simulate(hypothetical({})),
@@ -862,7 +908,9 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
   reject(
     "incorrect_zero_during_calls",
     () =>
-      simulate(hypothetical({ stage: "calls", run_micros: 0, cumulative_micros: 0 })),
+      simulate(
+        hypothetical({ stage: "calls", run_micros: 0, cumulative_micros: 0 }),
+      ),
     "budget_receipt_invalid",
   );
   reject(
