@@ -546,30 +546,9 @@ export class BookingTimingIntentTracker {
     const hasGap = sortedParts.length !== maxPartIndex + 1;
     const failedParts = this.utteranceFailedParts.get(seq);
     const hasFailedPart = failedParts !== undefined && failedParts.size > 0;
-    const hasConflict = sortedParts.some(([, variants]) => variants.size > 1);
-
-    let hasCurrentClue: boolean;
-    let hasCurrentEffectiveClue: boolean;
-    if (hasConflict) {
-      hasCurrentClue = this.hasClueInPartVariants(sortedParts, false);
-      hasCurrentEffectiveClue = this.hasClueInPartVariants(
-        sortedParts,
-        true,
-        hasGap,
-      );
-    } else {
-      let merged = "";
-      let prevIndex = -1;
-      for (const [idx, variants] of sortedParts) {
-        if (prevIndex >= 0 && idx !== prevIndex + 1) {
-          merged += "\n";
-        }
-        merged += variants.values().next().value!;
-        prevIndex = idx;
-      }
-      hasCurrentClue = hasFutureTimingClue(merged);
-      hasCurrentEffectiveClue = this.hasNonExceptionClue(merged, hasGap);
-    }
+    const hasCurrentClue = this.hasClueInPartVariants(sortedParts, false);
+    const hasCurrentEffectiveClue =
+      hasCurrentClue && this.hasClueInPartVariants(sortedParts, true, hasGap);
 
     if (hasCurrentClue) {
       this.utteranceClueObserved.add(seq);
@@ -636,24 +615,37 @@ export class BookingTimingIntentTracker {
       }
       if (run.length < 2) continue;
       const runFromZero = startIndex === 0;
-      if (matchPart(run.map((v) => v[0]!).join(""), runFromZero)) return true;
-      if (matchPart(run.map((v) => v[v.length - 1]!).join(""), runFromZero)) {
-        return true;
+      let firstPrefix = run[0]![0]!;
+      for (let i = 1; i < run.length; i += 1) {
+        firstPrefix += run[i]![0]!;
+        if (matchPart(firstPrefix, runFromZero)) return true;
+      }
+      if (!run.some((variants) => variants.length > 1)) continue;
+
+      let lastPrefix = run[0]![run[0]!.length - 1]!;
+      for (let i = 1; i < run.length; i += 1) {
+        const variants = run[i]!;
+        lastPrefix += variants[variants.length - 1]!;
+        if (matchPart(lastPrefix, runFromZero)) return true;
       }
 
       let visited = 0;
       let hitCap = false;
       const dfs = (pos: number, acc: string): boolean => {
-        if (pos === run.length) {
-          visited += 1;
-          return matchPart(acc, runFromZero);
-        }
         for (const text of run[pos]!) {
           if (visited >= MAX_VARIANT_COMBINATIONS) {
             hitCap = true;
             return false;
           }
-          if (dfs(pos + 1, acc + text)) return true;
+          const nextAcc = acc + text;
+          if (pos >= 1 && matchPart(nextAcc, runFromZero)) {
+            return true;
+          }
+          if (pos + 1 === run.length) {
+            visited += 1;
+          } else if (dfs(pos + 1, nextAcc)) {
+            return true;
+          }
         }
         return false;
       };

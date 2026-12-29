@@ -1763,4 +1763,311 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker (
       "needs_input",
     );
   });
+
+  it("retains clues and contiguous prefixes across out-of-order content_index arrivals (Codex 6147594364 Finding 1)", () => {
+    // Group 1 (fresh call, reverse arrival): (1,"u") -> (0,"in 15 min") -> c1, c2 -> (2,"tes") -> c3 -> u2 "現在就要" -> c4
+    const g1Primary = new BookingTimingIntentTracker();
+    g1Primary.recordUtterance("u", 1, 1);
+    g1Primary.recordUtterance("in 15 min", 1, 0);
+    expect(g1Primary.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(g1Primary.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    g1Primary.recordUtterance("tes", 1, 2);
+    expect(g1Primary.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+    g1Primary.recordUtterance("現在就要", 2, 0);
+    expect(g1Primary.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
+
+    // Group 1 variants: "ut" + "es", with and without model audio between c1 and c2
+    for (const withAudio of [false, true]) {
+      const utSplit = new BookingTimingIntentTracker();
+      utSplit.recordUtterance("ut", 1, 1);
+      utSplit.recordUtterance("in 15 min", 1, 0);
+      expect(
+        utSplit.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome,
+        `g1 ut+es audio=${withAudio} c1`,
+      ).toBe("needs_input");
+      if (withAudio) utSplit.noteModelAudio();
+      expect(
+        utSplit.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome,
+        `g1 ut+es audio=${withAudio} c2`,
+      ).toBe("needs_input");
+      utSplit.recordUtterance("es", 1, 2);
+      expect(
+        utSplit.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome,
+        `g1 ut+es audio=${withAudio} c3`,
+      ).toBe("needs_input");
+      utSplit.recordUtterance("現在就要", 2, 0);
+      expect(
+        utSplit.checkToolCall(ON_DEMAND_CALL, "c4"),
+        `g1 ut+es audio=${withAudio} c4`,
+      ).toBeNull();
+    }
+
+    // Group 1 4-part contiguous prefix where NO single part matches hasFutureTimingClue
+    const g1Prefix4 = new BookingTimingIntentTracker();
+    g1Prefix4.recordUtterance("u", 1, 2);
+    g1Prefix4.recordUtterance("15 min", 1, 1);
+    g1Prefix4.recordUtterance("in ", 1, 0);
+    expect(g1Prefix4.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(g1Prefix4.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    g1Prefix4.recordUtterance("tes", 1, 3);
+    expect(g1Prefix4.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+    g1Prefix4.recordUtterance("現在就要", 2, 0);
+    expect(g1Prefix4.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
+
+    // Group 1 controls: forward 0->1 and all-3-before-c1
+    const g1Forward = new BookingTimingIntentTracker();
+    g1Forward.recordUtterance("in 15 min", 1, 0);
+    g1Forward.recordUtterance("u", 1, 1);
+    expect(g1Forward.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(g1Forward.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    g1Forward.recordUtterance("tes", 1, 2);
+    expect(g1Forward.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+    g1Forward.recordUtterance("現在就要", 2, 0);
+    expect(g1Forward.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
+
+    const g1AllBefore = new BookingTimingIntentTracker();
+    g1AllBefore.recordUtterance("u", 1, 1);
+    g1AllBefore.recordUtterance("in 15 min", 1, 0);
+    g1AllBefore.recordUtterance("tes", 1, 2);
+    expect(g1AllBefore.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(g1AllBefore.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(g1AllBefore.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+    g1AllBefore.recordUtterance("現在就要", 2, 0);
+    expect(g1AllBefore.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
+
+    // Group 2 (already-locked call, reverse arrival must NOT unlock)
+    for (const [label, parts] of [
+      ["in-15-min", ["現在就要 in 15 min", "u", "tes"]],
+      ["6-30-am", ["現在就要 6:30", "a", "m"]],
+    ] as const) {
+      const rev = new BookingTimingIntentTracker();
+      rev.recordUtterance("明天", 1, 0);
+      expect(rev.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome, label).toBe(
+        "needs_input",
+      );
+      rev.noteModelAudio();
+      rev.recordUtterance(parts[1], 2, 1);
+      rev.recordUtterance(parts[0], 2, 0);
+      expect(rev.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome, label).toBe(
+        "needs_input",
+      );
+      rev.recordUtterance(parts[2], 2, 2);
+      expect(rev.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome, label).toBe(
+        "needs_input",
+      );
+      rev.recordUtterance("現在就要", 3, 0);
+      expect(rev.checkToolCall(ON_DEMAND_CALL, "c4"), label).toBeNull();
+
+      // Forward 0->1 control
+      const fwd = new BookingTimingIntentTracker();
+      fwd.recordUtterance("明天", 1, 0);
+      expect(fwd.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome, label).toBe(
+        "needs_input",
+      );
+      fwd.noteModelAudio();
+      fwd.recordUtterance(parts[0], 2, 0);
+      fwd.recordUtterance(parts[1], 2, 1);
+      expect(fwd.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome, label).toBe(
+        "needs_input",
+      );
+      fwd.recordUtterance(parts[2], 2, 2);
+      expect(fwd.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome, label).toBe(
+        "needs_input",
+      );
+      fwd.recordUtterance("現在就要", 3, 0);
+      expect(fwd.checkToolCall(ON_DEMAND_CALL, "c4"), label).toBeNull();
+    }
+
+    // Group 2 4-part contiguous prefix variants
+    for (const [label, parts] of [
+      ["in-15-min-4part", ["現在就要 in ", "15 min", "u", "tes"]],
+      ["6-30-am-4part", ["現在就要 6:", "30", "a", "m"]],
+    ] as const) {
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance("明天", 1, 0);
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome, label).toBe(
+        "needs_input",
+      );
+      tracker.noteModelAudio();
+      tracker.recordUtterance(parts[2], 2, 2);
+      tracker.recordUtterance(parts[1], 2, 1);
+      tracker.recordUtterance(parts[0], 2, 0);
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome, label).toBe(
+        "needs_input",
+      );
+      tracker.recordUtterance(parts[3], 2, 3);
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome, label).toBe(
+        "needs_input",
+      );
+      tracker.recordUtterance("現在就要", 3, 0);
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c4"), label).toBeNull();
+    }
+
+    // Conflict + contiguous prefix variant
+    const conflictPrefix = new BookingTimingIntentTracker();
+    conflictPrefix.recordUtterance("明天", 1, 0);
+    expect(conflictPrefix.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    conflictPrefix.noteModelAudio();
+    conflictPrefix.recordUtterance("u", 2, 2);
+    conflictPrefix.recordUtterance("u ", 2, 2);
+    conflictPrefix.recordUtterance("15 min", 2, 1);
+    conflictPrefix.recordUtterance("現在就要 in ", 2, 0);
+    expect(conflictPrefix.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Exhaustive 3-part 6-permutation check across CLUE_SENTENCES + 6:30am variants
+    const perms = [
+      [0, 1, 2],
+      [0, 2, 1],
+      [1, 0, 2],
+      [1, 2, 0],
+      [2, 0, 1],
+      [2, 1, 0],
+    ] as const;
+    const hasReceivedPartOrPrefixClue = (
+      received: ReadonlyMap<number, string>,
+    ): boolean => {
+      const sorted = [...received.entries()].sort((a, b) => a[0] - b[0]);
+      for (const [, text] of sorted) {
+        if (hasFutureTimingClue(text)) return true;
+      }
+      let runAcc = "";
+      let prevIdx = -2;
+      for (const [idx, text] of sorted) {
+        if (idx === prevIdx + 1) {
+          runAcc += text;
+          if (hasFutureTimingClue(runAcc)) return true;
+        } else {
+          runAcc = text;
+        }
+        prevIdx = idx;
+      }
+      return false;
+    };
+
+    const exhaustiveSentences = [
+      ...CLUE_SENTENCES,
+      "6:30am",
+      "現在就要 6:30am",
+    ];
+    for (const sentence of exhaustiveSentences) {
+      const chars = Array.from(sentence);
+      if (chars.length < 3) continue;
+      for (let i = 1; i < chars.length - 1; i += 1) {
+        for (let j = i + 1; j < chars.length; j += 1) {
+          const parts = [
+            chars.slice(0, i).join(""),
+            chars.slice(i, j).join(""),
+            chars.slice(j).join(""),
+          ] as const;
+          for (const perm of perms) {
+            const tracker = new BookingTimingIntentTracker();
+            const received = new Map<number, string>();
+            let locked = false;
+            for (const idx of perm) {
+              tracker.recordUtterance(parts[idx]!, 1, idx);
+              received.set(idx, parts[idx]!);
+              const nowLocked = tracker.getSnapshot().needsClarification;
+              if (locked) {
+                expect(
+                  nowLocked,
+                  `monotonicity ${JSON.stringify(parts)} perm=${JSON.stringify(perm)} at=${idx}`,
+                ).toBe(true);
+              }
+              if (hasReceivedPartOrPrefixClue(received)) {
+                expect(
+                  nowLocked,
+                  `part/prefix clue ${JSON.stringify(parts)} perm=${JSON.stringify(perm)} at=${idx}`,
+                ).toBe(true);
+              }
+              locked = locked || nowLocked;
+            }
+            expect(
+              tracker.getSnapshot().needsClarification,
+              `final ${JSON.stringify(parts)} perm=${JSON.stringify(perm)}`,
+            ).toBe(true);
+          }
+        }
+      }
+    }
+
+    // Exception 3-part 6-permutation controls (fresh and post-clue)
+    const exceptionSplits: ReadonlyArray<readonly [string, string, string]> = [
+      ["不要", "預約", "，現在就要"],
+      ["不要", "預", "約，現在就要"],
+      ["現在就要，", "不要", "預約"],
+      ["不用", "預約", "，馬上派車"],
+      ["不是", "預約", "，現在就要出發"],
+    ];
+    for (const parts of exceptionSplits) {
+      for (const withPriorClue of [false, true]) {
+        for (const perm of perms) {
+          const tracker = new BookingTimingIntentTracker();
+          const targetSeq = withPriorClue ? 2 : 1;
+          if (withPriorClue) {
+            tracker.recordUtterance("明天", 1, 0);
+            expect(tracker.checkToolCall(ON_DEMAND_CALL, "c0")?.outcome).toBe(
+              "needs_input",
+            );
+          }
+          for (const idx of perm) {
+            tracker.recordUtterance(parts[idx]!, targetSeq, idx);
+          }
+          expect(
+            tracker.checkToolCall(ON_DEMAND_CALL, "c1"),
+            `exception ${JSON.stringify(parts)} prior=${withPriorClue} perm=${JSON.stringify(perm)}`,
+          ).toBeNull();
+        }
+      }
+    }
+
+    // Non-clue 3-part 6-permutation controls: must never lock
+    const nonClueChars = Array.from("從台北車站到松山機場");
+    for (let i = 1; i < nonClueChars.length - 1; i += 1) {
+      for (let j = i + 1; j < nonClueChars.length; j += 1) {
+        const parts = [
+          nonClueChars.slice(0, i).join(""),
+          nonClueChars.slice(i, j).join(""),
+          nonClueChars.slice(j).join(""),
+        ] as const;
+        for (const perm of perms) {
+          const tracker = new BookingTimingIntentTracker();
+          for (const idx of perm) {
+            tracker.recordUtterance(parts[idx]!, 1, idx);
+            expect(
+              tracker.getSnapshot().needsClarification,
+              `non-clue ${JSON.stringify(parts)} perm=${JSON.stringify(perm)} at=${idx}`,
+            ).toBe(false);
+          }
+        }
+      }
+    }
+  });
 });
