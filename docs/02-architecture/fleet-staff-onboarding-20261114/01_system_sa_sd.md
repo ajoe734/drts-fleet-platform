@@ -74,7 +74,9 @@ Owner: Claude · Reviewer: Claude2 · Decision: [SD-DP-20261114-001](../../01-de
 3. 鎖 membership／principal／role bindings，核對 `principal.status === 'invited' && principal.issuer === FLEET_INVITATION_ISSUER && principal.email === proof.email`（仿 §4765-4773）。
 4. **車行特有的 identity link 建立／原帳號重驗**：呼叫 `createForInvitedPrincipal(entrySlug, proof.subject, principal.principalId, now, client)`（§2）。首次邀請接受時建立新列；同車隊停用後重邀且本人以同一原 Google `sub` 接受時重用既有 active `fleet_staff_invitation` 列；若該 `(entrySlug, sub)` 為 referral link、同車隊其他員工 link、非 active link，或同車隊該成員已保有原 Google link 卻收到不同 Google `sub` 衝突，整個交易回滾，邀請不算被消費。
 5. `upsertPrincipal`：`issuer/subject` 覆寫為 `(proof.issuer, proof.subject)`，`status: 'active'`，`emailVerified: true`（仿 §4908-4919）；membership 轉 `active`；invitation 寫 `acceptedAt`。
-6. `(issuer, subject)` 唯一約束衝突（`error.code === '23505'`，已有其他 principal 綁同一個 Google 帳號）時整段回滾，回傳 `null`（仿 §4937-4941），不是部分成功。
+6. 依 [2026-12-29 產品決定](../../01-decisions/SD-DP-20261114-001-fleet-staff-onboarding.md)，同一個 Google `(issuer, subject)` 可分別對應一個租戶人員和一個車行人員。兩筆資料各自保留已驗證的受邀信箱、原始 principal 與成員識別碼。V0153 的兩個唯一索引各排除一類已驗證的 Google 人員，其他身分同時受兩個索引限制。其餘唯一性衝突（`23505`）仍整筆回滾，回傳 `null`。
+
+一般登入時，租戶依租戶人員的 Google 綁定查找，車行依入口與帳號的身分連結、有效成員及角色查找。未指定入口的查詢若得到兩筆身分，一律不回傳任何一筆。車行人員停用或角色失效後不得經舊版一般夥伴登入建立工作階段或改寫原身分。
 
 **密碼分支**（仿 `acceptAgencyInvitationWithPassword` §4954-5050+，新方法 `acceptFleetStaffInvitationWithPassword(tokenHash, credential)`）：與 Google 分支共用同一個 `tokenHash` 鎖與同一組 membership/principal/role binding 驗證，**差異只在**：不要求 OIDC proof，principal 的 `issuer/subject` **維持**邀請時的佔位值（`FLEET_INVITATION_ISSUER` / `fleet:<entrySlug>:email:<email>`）不被覆寫，另外寫入 `iam.identity_password_credentials`（§0 已存在的表）。**不**建立 `partner_user_identity_links` row——這個表的語意本來就是「Google `sub` → `drtsPassengerId`」的映射，密碼登入沒有 Google `sub` 可以映射。這意味著：
 
@@ -170,7 +172,8 @@ const partnerId = requireNonBlankEnv("DRTS_FLEET_PARTNER_ID");
 | 接受邀請時同車隊 `(entrySlug, sub)` 的 identity link 已屬於先前的 referral link 或另一位員工 | 拒絕，整段回滾，不覆寫既有 link、不消耗邀請 | §2 的 `createForInvitedPrincipal` 隔離與回滾規則 |
 | 同車隊停用後重邀的成員已保有原 Google link，但新 Google proof 帶相同 email 與**不同** Google `sub` | 拒絕，整段回滾，不建立第二條跨人 link，保留新邀請給原帳號 | §2 的同成員原 Google `sub` 一致性檢查 |
 | 同車隊停用後重邀的成員於重驗前直接嘗試一般 Google 登入，或持已撤銷舊 session 存取 | 拒絕（`IAM_PRINCIPAL_NOT_ACTIVE`／`SESSION_REVOKED`）；須經新邀請重驗同一原 Google 帳號後才簽發新有效 session 並讀回此次授予角色 | §3、§8 與 2026-11-22 產品決定 |
-| 接受邀請時 `(issuer, sub)` 已綁定另一個 active principal | 拒絕（`23505` 唯一約束），不部分成功 | 仿 §4937-4941 |
+| 同一 Google 帳號分別持有有效的租戶與車行邀請 | 各入口獨立接受一次。可按任一順序或同時接受。停用其中一方不影響另一方 | §3、V0153 |
+| 接受邀請時 `(issuer, sub)` 已綁定其他身分且不符合上述例外 | 拒絕並完整回滾，保留邀請 | §3、V0153 |
 | `fleet_partners` 主檔或 `partner_entries` 任一方非 active 時接受邀請 | 拒絕 | §3 第 2 點 |
 | 密碼分支接受邀請後，直接用 Google 登入同一 email 的其他帳號 | 拒絕（`findPrincipalBySubject` 找不到或找到別的 principal；密碼分支不覆寫 issuer/subject） | §3 密碼分支 |
 | 已停用（`disabled`）的 membership 嘗試登入（Google 或密碼） | 拒絕，兩條路徑共用同一個 `account_status`/`membership.status` 檢查 | 比照密碼登入 SA/SD §12 |

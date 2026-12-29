@@ -1354,6 +1354,25 @@ export class OidcPkceService {
             now < Date.parse(binding.validTo))),
     );
     const managedRole = activeRoles.length === 1 ? activeRoles[0] : null;
+    // A retained staff link is needed for re-invitation after deactivation.
+    // It must never enter the legacy partner path, which would issue a new
+    // session and replace the staff principal's verified Google binding.
+    if (linkRecord.consentScope === "fleet_staff_invitation" && !managedRole) {
+      this.recordSecurityEvent({
+        eventType: "partner_oidc_session.denied",
+        outcome: "denied",
+        realm: "partner",
+        partnerId: matchedEntry.entrySlug,
+        subjectId: claims.sub,
+        reasonCode: "IAM_MEMBERSHIP_NOT_ACTIVE",
+        meta,
+      });
+      throw new ApiRequestError(
+        403,
+        "IAM_MEMBERSHIP_NOT_ACTIVE",
+        "Subject has no active Fleet staff role.",
+      );
+    }
     const scopes = managedRole
       ? [...getIamFleetRoleScopes(managedRole.roleCode)!]
       : ["partner:read", "partner:write"];
@@ -1412,9 +1431,8 @@ export class OidcPkceService {
         actorId: identity.actorId,
         principalId: identity.actorId,
         // The verified IdP sub selects the entry-scoped link above and stays
-        // in the OIDC audit. Canonical principals use the link's stable ID:
-        // two valid entries for one IdP sub must not collide on the global
-        // identity_principals UNIQUE(issuer, subject) constraint.
+        // in the OIDC audit. The partner session uses the link's stable ID
+        // regardless of any separate tenant identity for that Google account.
         subject: identity.actorId,
         realm: "partner",
         tenantId: identity.tenantId,
