@@ -1318,6 +1318,213 @@ describe("explicit driver surname production profile capture", () => {
       process.off("rejectionHandled", onHandled);
     }
   });
+
+  it("skips awaiting driverMasterWrites inside an active tx and isolates tx driver authority reads", async () => {
+    const driverId = "drv-tx-authority-isolation";
+    const activeDriver = {
+      driverId,
+      name: "Tx Driver",
+      supportedServiceBuckets: ["standard_taxi" as const],
+      workState: "available" as const,
+      licensesValid: true,
+      licenseExpiry: "2030-12-31T00:00:00.000Z",
+      professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+      taxiDriverRegistrationExpiry: "2030-12-31T00:00:00.000Z",
+      lifecycleStatus: "active" as const,
+      eligibilityBlockedReasons: [] as string[],
+      dispatchEligible: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      activatedAt: "2026-01-01T00:00:00.000Z",
+      suspendedAt: null,
+      retiredAt: null,
+      profileUpdatedAt: null,
+      deviceBindings: [] as [],
+    };
+    let dbDriver: typeof activeDriver | null = {
+      ...activeDriver,
+      lifecycleStatus: "suspended" as unknown as "active",
+    };
+    let activeTxToken: object | undefined;
+    let releaseBlockedWrite: (() => void) | undefined;
+    const blockedWrite = new Promise<void>((resolve) => {
+      releaseBlockedWrite = resolve;
+    });
+
+    const audit = new AuditNotificationService();
+    const profileService = new DriverProfileService(audit);
+    const registryRepository = {
+      isEnabled: () => true,
+      getActiveTransactionToken: () => activeTxToken,
+      hasActiveTransaction: () => Boolean(activeTxToken),
+      loadState: async () => ({
+        vehicles: [],
+        drivers: [activeDriver],
+        supplyPairs: [],
+        contracts: [],
+        policies: [],
+        exclusivities: [],
+        disclosureProfiles: [],
+        driverCredentials: [],
+      }),
+      lockDriver: vi.fn(async () => dbDriver),
+      loadDriverMatchingSuppressions: vi.fn(async () => []),
+      persistChanges: vi.fn(async () => {
+        await blockedWrite;
+      }),
+      reportPersistenceFailure: vi.fn(),
+    };
+    const registryService = new RegulatoryRegistryService(
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      audit,
+      profileService,
+      registryRepository as never,
+    );
+    await registryService.onModuleInit();
+
+    const pendingMasterWrite = registryService.updateDriverLicenses(driverId, {
+      licenseExpiry: "2031-12-31T00:00:00.000Z",
+    });
+
+    try {
+      // Inside tx: does NOT block on pendingMasterWrite, sees suspended DB state.
+      activeTxToken = { tx: 1 };
+      await registryService.prepareDriverAuthority(driverId);
+      expect(() =>
+        registryService.assertDriverAuthEligible(driverId),
+      ).toThrowError(expect.objectContaining({ code: "DRIVER_AUTH_SUSPENDED" }));
+
+      // Missing driver inside tx throws DRIVER_NOT_FOUND without falling back to shared cache.
+      dbDriver = null;
+      await expect(
+        registryService.prepareDriverAuthority(driverId),
+      ).rejects.toMatchObject({ code: "DRIVER_NOT_FOUND" });
+      expect(() =>
+        registryService.assertDriverAuthEligible(driverId),
+      ).toThrowError(expect.objectContaining({ code: "DRIVER_NOT_FOUND" }));
+
+      // listDriversByIdsForRead inside tx also skips pending driverMasterWrites.
+      dbDriver = { ...activeDriver };
+      const scoped = await registryService.listDriversByIdsForRead([driverId]);
+      expect(scoped).toHaveLength(1);
+      expect(scoped[0]?.driverId).toBe(driverId);
+
+      // Once tx ends, shared cache remains untouched (active).
+      activeTxToken = undefined;
+      expect(() =>
+        registryService.assertDriverAuthEligible(driverId),
+      ).not.toThrow();
+      expect(
+        registryService.listDrivers().find((d) => d.driverId === driverId)
+          ?.lifecycleStatus,
+      ).toBe("active");
+    } finally {
+      activeTxToken = undefined;
+      releaseBlockedWrite?.();
+      await pendingMasterWrite;
+    }
+  });
+
+  it("awaits driverMasterWrites outside a tx and preserves newer committed master writes on stale read refresh", async () => {
+    const driverId = "drv-out-of-tx-version-guard";
+    const baseDriver = {
+      driverId,
+      name: "Version Guard Driver",
+      supportedServiceBuckets: ["standard_taxi" as const],
+      workState: "available" as const,
+      licensesValid: true,
+      licenseExpiry: "2030-12-31T00:00:00.000Z",
+      professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+      taxiDriverRegistrationExpiry: "2030-12-31T00:00:00.000Z",
+      lifecycleStatus: "active" as const,
+      eligibilityBlockedReasons: [] as string[],
+      dispatchEligible: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      activatedAt: "2026-01-01T00:00:00.000Z",
+      suspendedAt: null,
+      retiredAt: null,
+      profileUpdatedAt: null,
+      deviceBindings: [] as [],
+    };
+    const events: string[] = [];
+    let releaseFirstWrite: (() => void) | undefined;
+    const firstWriteBlocked = new Promise<void>((resolve) => {
+      releaseFirstWrite = resolve;
+    });
+    let releaseLockRead: (() => void) | undefined;
+    const lockReadBlocked = new Promise<void>((resolve) => {
+      releaseLockRead = resolve;
+    });
+    let lockReadCall = 0;
+
+    const audit = new AuditNotificationService();
+    const profileService = new DriverProfileService(audit);
+    const registryRepository = {
+      isEnabled: () => true,
+      getActiveTransactionToken: () => undefined,
+      hasActiveTransaction: () => false,
+      loadState: async () => ({
+        vehicles: [],
+        drivers: [baseDriver],
+        supplyPairs: [],
+        contracts: [],
+        policies: [],
+        exclusivities: [],
+        disclosureProfiles: [],
+        driverCredentials: [],
+      }),
+      lockDriver: vi.fn(async () => {
+        lockReadCall += 1;
+        events.push(`lockDriver:${lockReadCall}`);
+        if (lockReadCall === 2) {
+          await lockReadBlocked;
+          return { ...baseDriver, licenseExpiry: "2030-12-31T00:00:00.000Z" };
+        }
+        return { ...baseDriver, licenseExpiry: "2031-12-31T00:00:00.000Z" };
+      }),
+      persistChanges: vi.fn(async () => {
+        events.push("persist:start");
+        await firstWriteBlocked;
+        events.push("persist:end");
+      }),
+      reportPersistenceFailure: vi.fn(),
+    };
+    const registryService = new RegulatoryRegistryService(
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      audit,
+      profileService,
+      registryRepository as never,
+    );
+    await registryService.onModuleInit();
+
+    // 1) Out-of-tx prepareDriverAuthority waits for pending driverMasterWrites.
+    const writePromise = registryService.updateDriverLicenses(driverId, {
+      licenseExpiry: "2031-12-31T00:00:00.000Z",
+    });
+    const prepPromise = registryService.prepareDriverAuthority(driverId);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(lockReadCall).toBe(0);
+    releaseFirstWrite?.();
+    await Promise.all([writePromise, prepPromise]);
+    expect(events.indexOf("persist:end")).toBeLessThan(
+      events.indexOf("lockDriver:1"),
+    );
+
+    // 2) Stale out-of-tx read finishing after a newer committed write does not clobber it.
+    firstWriteBlocked.catch(() => {});
+    const stalePrep = registryService.prepareDriverAuthority(driverId);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await registryService.updateDriverLicenses(driverId, {
+      licenseExpiry: "2032-12-31T00:00:00.000Z",
+    });
+    releaseLockRead?.();
+    await stalePrep;
+    expect(
+      registryService.listDrivers().find((d) => d.driverId === driverId)
+        ?.licenseExpiry,
+    ).toBe("2032-12-31T00:00:00.000Z");
+  });
 });
 
 describe("actual SDK JSON transport to typed controller and repository", () => {

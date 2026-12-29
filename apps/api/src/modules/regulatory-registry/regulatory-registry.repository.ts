@@ -335,6 +335,14 @@ export class RegulatoryRegistryRepository {
     return this.databaseService?.isEnabled() ?? false;
   }
 
+  getActiveTransactionToken(): object | undefined {
+    return this.databaseService?.getActiveTransactionClient?.();
+  }
+
+  hasActiveTransaction(): boolean {
+    return Boolean(this.getActiveTransactionToken());
+  }
+
   supportsExtendedExpirySql() {
     return this.extendedExpirySqlSupported;
   }

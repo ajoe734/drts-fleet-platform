@@ -667,6 +667,18 @@ export class RegulatoryRegistryService
   // row, after the preceding command's storage ACK (or rejection).
   private readonly driverMasterWrites = new Map<string, Promise<void>>();
 
+  // Per-ambient-transaction driver cache so authoritative reads inside an
+  // active DB transaction stay isolated from shared `this.drivers` across
+  // rollbacks and concurrent out-of-tx master writes.
+  private readonly txDrivers = new WeakMap<
+    object,
+    Map<string, DriverRegistryRecord | null>
+  >();
+
+  // Counts authoritative committed writes to `this.drivers` per driver so an
+  // out-of-transaction read refresh never clobbers a newer local commit.
+  private readonly driverMasterWriteVersions = new Map<string, number>();
+
   private readonly driverWorkStateChanges = new Map<
     string,
     Pick<DriverRegistryRecord, "workState" | "updatedAt"> & { revision: number }
@@ -1019,9 +1031,12 @@ export class RegulatoryRegistryService
         .filter((driver) => selected.has(driver.driverId))
         .map((driver) => this.cloneDriver(this.decorateDriver(driver)));
     }
+    const inTransaction = this.hasActiveDriverTransaction();
     const rows = await Promise.all(
       ids.map(async (driverId) => {
-        await this.driverMasterWrites.get(driverId);
+        if (!inTransaction) {
+          await this.driverMasterWrites.get(driverId);
+        }
         const driver = await repository.lockDriver(driverId);
         if (!driver) return null;
         await this.prepareMatchingSuppressions(driverId);
@@ -1045,12 +1060,71 @@ export class RegulatoryRegistryService
   async prepareDriverAuthority(driverId: string) {
     const repository = this.regulatoryRegistryRepository;
     if (!repository?.isEnabled()) return;
-    await this.driverMasterWrites.get(driverId);
+    const txToken = this.getActiveDriverTransactionToken();
+    const inTransaction = Boolean(txToken || this.hasActiveDriverTransaction());
+    if (!inTransaction) {
+      await this.driverMasterWrites.get(driverId);
+    }
+    const writeVersionBeforeRead = this.getDriverMasterWriteVersion(driverId);
     const driver = await repository.lockDriver(driverId);
-    this.drivers = this.drivers.filter((d) => d.driverId !== driverId);
-    if (driver) this.drivers.unshift(driver);
+    if (txToken) {
+      this.getOrCreateTxDriverMap(txToken).set(
+        driverId,
+        driver ? this.cloneDriver(driver) : null,
+      );
+      // Missing/error never falls back to the shared or startup snapshot.
+      this.requireDriver(driverId);
+      return;
+    }
+    if (inTransaction) {
+      if (!driver) {
+        throw new ApiRequestError(
+          HttpStatus.NOT_FOUND,
+          "DRIVER_NOT_FOUND",
+          "The driver could not be found.",
+          { driverId },
+        );
+      }
+      return;
+    }
+    if (this.getDriverMasterWriteVersion(driverId) === writeVersionBeforeRead) {
+      this.drivers = this.drivers.filter((d) => d.driverId !== driverId);
+      if (driver) this.drivers.unshift(driver);
+    }
     // Missing/error never falls back to the startup snapshot.
     this.requireDriver(driverId);
+  }
+
+  private getActiveDriverTransactionToken(): object | undefined {
+    return this.regulatoryRegistryRepository?.getActiveTransactionToken?.();
+  }
+
+  private hasActiveDriverTransaction(): boolean {
+    return Boolean(
+      this.getActiveDriverTransactionToken() ??
+        this.regulatoryRegistryRepository?.hasActiveTransaction?.(),
+    );
+  }
+
+  private getOrCreateTxDriverMap(
+    txToken: object,
+  ): Map<string, DriverRegistryRecord | null> {
+    let map = this.txDrivers.get(txToken);
+    if (!map) {
+      map = new Map<string, DriverRegistryRecord | null>();
+      this.txDrivers.set(txToken, map);
+    }
+    return map;
+  }
+
+  private getDriverMasterWriteVersion(driverId: string): number {
+    return this.driverMasterWriteVersions.get(driverId) ?? 0;
+  }
+
+  private bumpDriverMasterWriteVersion(driverId: string): number {
+    const next = this.getDriverMasterWriteVersion(driverId) + 1;
+    this.driverMasterWriteVersions.set(driverId, next);
+    return next;
   }
 
   private matchingSuppressions = new Map<
@@ -1170,11 +1244,13 @@ export class RegulatoryRegistryService
     if (!repository?.isEnabled()) return;
     await this.prepareMatchingSuppressions();
     await this.syncFleetPartnerOperatorMappings();
-    await Promise.all(
-      this.drivers
-        .filter((d) => d.supportedServiceBuckets.includes(serviceBucket))
-        .map((d) => this.driverMasterWrites.get(d.driverId)),
-    );
+    if (!this.hasActiveDriverTransaction()) {
+      await Promise.all(
+        this.drivers
+          .filter((d) => d.supportedServiceBuckets.includes(serviceBucket))
+          .map((d) => this.driverMasterWrites.get(d.driverId)),
+      );
+    }
     const { state, locations } =
       await repository.findDispatchSupplyContext(serviceBucket);
     const vehicleIds = new Set([
@@ -1580,6 +1656,9 @@ export class RegulatoryRegistryService
           ...changes.drivers.map((d) => this.cloneDriver(d)),
           ...this.drivers.filter((d) => !updatedIds.has(d.driverId)),
         ];
+        for (const id of updatedIds) {
+          this.bumpDriverMasterWriteVersion(id);
+        }
       }
 
       if (changes.contracts?.length) {
@@ -1799,6 +1878,7 @@ export class RegulatoryRegistryService
           this.cloneDriver(updatedDriver),
           ...this.drivers.filter((d) => d.driverId !== driverId),
         ];
+        this.bumpDriverMasterWriteVersion(driverId);
         this.driverCredentials = [
           ...this.driverCredentials.filter((c) => c.driverId !== driverId),
           { ...updatedCredential },
@@ -2482,6 +2562,7 @@ export class RegulatoryRegistryService
             (candidate) => candidate.driverId !== driverId,
           ),
         ];
+        this.bumpDriverMasterWriteVersion(driverId);
         this.recordAudit(
           {
             actorId: "platform-admin",
@@ -2755,6 +2836,9 @@ export class RegulatoryRegistryService
     // behind an earlier master write, before its snapshot is even built.
     const workStateRevision =
       this.driverWorkStateChanges.get(driverId)?.revision ?? 0;
+    if (this.hasActiveDriverTransaction()) {
+      return Promise.resolve().then(() => operation(workStateRevision));
+    }
     const result = (
       this.driverMasterWrites.get(driverId) ?? Promise.resolve()
     ).then(() => operation(workStateRevision));
@@ -2809,6 +2893,7 @@ export class RegulatoryRegistryService
         ? this.cloneDriver(published)
         : current,
     );
+    this.bumpDriverMasterWriteVersion(driver.driverId);
     return published;
   }
 
@@ -4943,7 +5028,10 @@ export class RegulatoryRegistryService
       deviceBindings: [],
     });
 
-    if (publish) this.drivers = [this.cloneDriver(created), ...this.drivers];
+    if (publish) {
+      this.drivers = [this.cloneDriver(created), ...this.drivers];
+      this.bumpDriverMasterWriteVersion(created.driverId);
+    }
     return created;
   }
 
@@ -6218,6 +6306,22 @@ export class RegulatoryRegistryService
   }
 
   private requireDriver(driverId: string) {
+    const txToken = this.getActiveDriverTransactionToken();
+    const txMap = txToken ? this.txDrivers.get(txToken) : undefined;
+    if (txMap?.has(driverId)) {
+      const txDriver = txMap.get(driverId);
+      if (!txDriver) {
+        throw new ApiRequestError(
+          HttpStatus.NOT_FOUND,
+          "DRIVER_NOT_FOUND",
+          "The driver could not be found.",
+          {
+            driverId,
+          },
+        );
+      }
+      return txDriver;
+    }
     const driver = this.drivers.find(
       (candidateDriver) => candidateDriver.driverId === driverId,
     );
