@@ -26308,4 +26308,49 @@ describe("paired carrier media start phase", () => {
       }
     },
   );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (["a key names em-1", "ARI reconnects"] as const).map((doubt) => ({
+        paired,
+        doubt,
+      })),
+    ),
+  )(
+    "opens the media of Call 1 at once if PBX confirmed em-1 after $doubt while it was created (paired=$paired)",
+    async ({ paired, doubt }) => {
+      const pbx = pbxHolds();
+      const f = createReusedEmHttpFixture({ paired, ...pbx.options });
+      const ready = vi.fn();
+      f.gateway.on("media.ready", ready);
+      const asked = () =>
+        f.requests.filter((r) => r === "GET /ari/channels/em-1").length;
+      try {
+        const inbound = f.makeInbound("chan-1");
+        pbx.held.set("chan-1", inbound.channel);
+        await f.fireAri(inbound);
+        await f.waitForCreateCount(1);
+        const time = f.getCall1EmTime();
+        pbx.held.set("em-1", emLeg(1, time));
+        if (doubt === "ARI reconnects") await reconnectAri(f);
+        else await pressKey(f, callerUnder(f, "em-1").channel);
+        respondEm(f, 1, "em-1", time);
+        await f.waitForMediaSocket(1);
+        await f.fireAri(f.makeEmStart("em-1", "conn-em-1", "session-1", time));
+        await f.waitForCondition(() => f.mediaAttachedEvents.length === 1);
+        await pause();
+        const before = asked();
+        expect(before).toBeGreaterThan(0);
+        f.sendMediaStart(0, "conn-em-1");
+        expect(ready).toHaveBeenCalledTimes(1);
+        await pause();
+        expect(asked()).toBe(before);
+        await endLeg(f, inbound.channel);
+        await settled(f);
+        expect(pbx.held.size).toBe(0);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
 });
