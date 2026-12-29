@@ -358,13 +358,29 @@
       "properties": {
         "command": {
           "type": "string",
-          "pattern": "^sherpa-onnx-offline-tts --kokoro-model=model\\.onnx --kokoro-voices=voices\\.bin --kokoro-tokens=tokens\\.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en\\.txt,lexicon-zh\\.txt --num-threads=1 --sid=([3-9]|[1-9][0-9]|10[0-2]) --output-filename=<output\\.wav> <script>$"
+          "pattern": "^sherpa-onnx-offline-tts --kokoro-model=model\\.onnx --kokoro-voices=voices\\.bin --kokoro-tokens=tokens\\.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en\\.txt,lexicon-zh\\.txt( --tts-rule-fsts=phone-zh\\.fst,date-zh\\.fst,number-zh\\.fst)?( --kokoro-length-scale=1\\.1)? --num-threads=1 --sid=([3-9]|[1-9][0-9]|10[0-2]) --output-filename=<output\\.wav> <script>$"
         },
         "version": {
           "const": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1"
         },
         "model_sha256": {
           "const": "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed"
+        },
+        "rule_files": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["phone-zh.fst", "date-zh.fst", "number-zh.fst"],
+          "properties": {
+            "phone-zh.fst": {
+              "const": "1ac2b6fa56b1442320c4de7db08353bab8963a2b57f365eebcdd3a2d3562f8d7"
+            },
+            "date-zh.fst": {
+              "const": "eb8aa079ae3cb81d8f4404992f39d61a0cb990947512b5b8d1e54d1f6980e718"
+            },
+            "number-zh.fst": {
+              "const": "743f402181fcfebf76cc2f0546b71fa26476e626fbe4e460fb7b4c3a7a8bd5bd"
+            }
+          }
         },
         "input_sha256": {
           "$ref": "#/$defs/sha256"

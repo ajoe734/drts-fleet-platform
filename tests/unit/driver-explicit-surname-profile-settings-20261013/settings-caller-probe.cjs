@@ -386,9 +386,14 @@ async function press(r) {
       } else {
         const expected =
           scenario === "compound" ? "van der Fixture-Sample" : "歐陽";
-        if (scenario === "preserve")
+        const expectedName =
+          scenario === "preserve"
+            ? "Updated elsewhere"
+            : "Unrelated Display Fixture";
+        if (scenario === "preserve") {
           assert.equal(initial.props.value, expected);
-        else await enter(initial, ` \t${expected}\n `);
+          await service.updateProfile("fixture-driver", { name: expectedName });
+        } else await enter(initial, ` \t${expected}\n `);
         await enter(field(r, "driver@example.com"), "edited@example.com");
         if (scenario === "partial-success")
           await enter(field(r, "例如：10"), "12");
@@ -407,10 +412,10 @@ async function press(r) {
         assert.equal(patches().length, 1);
         assert.equal(
           patches()[0].body.driverSurname,
-          expected,
-          "serialized actual PATCH must carry explicit surname",
+          scenario === "preserve" ? undefined : expected,
+          "only a changed surname belongs in the PATCH",
         );
-        assert.equal(patches()[0].body.name, "Unrelated Display Fixture");
+        assert.ok(!Object.hasOwn(patches()[0].body, "name"));
         if (failPatch) {
           assert.ok(text(r).includes("fixture profile rejected"));
           assert.equal(surname(r).props.value.trim(), expected);
@@ -448,6 +453,13 @@ async function press(r) {
         }
         const readback = await api.getDriverClient().getDriverProfile();
         assert.equal(readback.driverSurname, expected);
+        assert.equal(readback.name, expectedName);
+        assert.ok(
+          r.root.findAll(
+            (n) => n.type === "TextInput" && n.props.value === expectedName,
+          ).length,
+          "the confirmed name must already be visible without remounting",
+        );
         assert.equal(readback.email, "edited@example.com");
         assert.equal(save(r).props.disabled, true);
         await act(async () => r.unmount());

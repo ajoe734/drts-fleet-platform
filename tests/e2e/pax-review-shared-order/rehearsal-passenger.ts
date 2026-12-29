@@ -1,3 +1,8 @@
+import {
+  maskPassengerCookies,
+  watchPassengerCookies,
+} from "./passenger-cookie-mask";
+import { safeRequest } from "./safe-request";
 import { expect, type Page } from "@playwright/test";
 import {
   PAX,
@@ -26,7 +31,7 @@ export function rehearsalPhones(
 }
 
 async function accountCanBook(page: Page) {
-  const response = await page.request.get(
+  const response = await safeRequest(page).get(
     `${PAX}/api/passenger-app/review-demo/trial/readiness`,
   );
   expect(response.status(), "Rehearsal account readiness").toBe(200);
@@ -57,7 +62,7 @@ export function needsContactPhoneVerification(
 async function requestContactPhoneOtp(page: Page, phone: string) {
   const deadline = Date.now() + 65_000;
   for (;;) {
-    const requested = await page.request.post(
+    const requested = await safeRequest(page).post(
       `${PAX}/api/passenger-app/review-demo/otp`,
       {
         data: { target: phone, purpose: "verify_contact_phone" },
@@ -80,8 +85,10 @@ async function requestContactPhoneOtp(page: Page, phone: string) {
  * already the account's verified contact phone.
  */
 export async function verifyRehearsalContactPhone(page: Page, phone: string) {
+  watchPassengerCookies(page, PAX);
+  await maskPassengerCookies(page, PAX);
   const target = reviewPhoneTarget(phone);
-  const me = await page.request.get(`${PAX}/api/passenger-app/me`);
+  const me = await safeRequest(page).get(`${PAX}/api/passenger-app/me`);
   expect(me.status(), "Rehearsal contact-phone readiness").toBe(200);
   const { account } = camel(await me.json()).data;
   if (!needsContactPhoneVerification(account, target)) return;
@@ -108,9 +115,12 @@ export async function signInBookablePassenger(
   offset: number,
   signIn: (phone: string) => Promise<void>,
 ) {
+  safeRequest(page);
+  watchPassengerCookies(page, PAX);
   const phones = rehearsalPhones(offset);
   for (const phone of phones) {
     await signIn(phone);
+    await maskPassengerCookies(page, PAX);
     if (await accountCanBook(page)) {
       await verifyRehearsalContactPhone(page, phone);
       return phone;

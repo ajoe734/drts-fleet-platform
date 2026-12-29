@@ -13,6 +13,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   audioTurns,
+  calibrationSeeds,
   synthesisInput,
 } from "../../../fixtures/voice-audio-e2e/sources.mjs";
 import { sha256 } from "../../../fixtures/voice-audio-e2e/validate.mjs";
@@ -220,6 +221,123 @@ test("a house number that is missing or wrong is refused and named", () => {
       assert.equal(judge(attempt(turnId, heard)).eligible, false);
     }
   }
+});
+
+test("another address, a negation or a homophone is refused however the number is written", () => {
+  for (const [turnId, spoken, chinese, places] of [
+    [
+      "utt_b01_01",
+      "20號",
+      "二十號",
+      [
+        ["松壽路", "松仁路"],
+        ["信義區", "中正區"],
+        ["南港軟體園區二期", "南港軟體園區三期"],
+      ],
+    ],
+    [
+      "utt_b02_01",
+      "20號",
+      "二十號",
+      [
+        ["松壽路", "松仁路"],
+        ["信義區", "中正區"],
+        ["第一航廈", "第二航廈"],
+      ],
+    ],
+    [
+      "utt_c02_01",
+      "20號",
+      "二十號",
+      [
+        ["松壽路", "松仁路"],
+        ["南港", "內湖"],
+      ],
+    ],
+    [
+      "utt_l01_02",
+      "10號",
+      "十號",
+      [
+        ["仁愛路", "信義路"],
+        ["一段", "二段"],
+      ],
+    ],
+  ]) {
+    const turn = turnOf(turnId);
+    const script = scriptOf(turnId);
+    const written = script.replace(spoken, chinese);
+    assert.deepEqual(
+      [script, written].map((text) => {
+        const { ok, okIfNumeralsWereEqual, houseNumber } = judgeText(
+          criteria,
+          turn,
+          text,
+        );
+        return [ok, okIfNumeralsWereEqual, houseNumber];
+      }),
+      [
+        [true, true, "right"],
+        [false, true, "right"],
+      ],
+      turnId,
+    );
+    const refuse = (heard, reason, houseNumber) => {
+      const verdict = judgeText(criteria, turn, heard);
+      assert.deepEqual(
+        [verdict.ok, verdict.okIfNumeralsWereEqual, verdict.houseNumber],
+        [false, false, houseNumber],
+        heard,
+      );
+      assert.ok(verdict.reasons.includes(reason), `${heard} ${reason}`);
+      assert.equal(judge(attempt(turnId, heard)).eligible, false, heard);
+    };
+    for (const text of [script, written]) {
+      const number = text === script ? spoken : chinese;
+      for (const [from, to] of places)
+        refuse(text.replace(from, to), "term_missing", "right");
+      refuse(text.replace("示例", "市立"), "homophone:示例", "right");
+      refuse(`不要${text}`, "negation_added", "right");
+      refuse(text.replace(number, `不是${number}`), "negation_added", "right");
+      // The number is there, but the caller names another place.
+      for (const more of ["之1", "之一", "5樓", "對面", "隔壁", "旁邊", "附近"])
+        refuse(
+          text.replace(number, number + more),
+          "house_number_wrong",
+          "wrong",
+        );
+      refuse(
+        text.replace(number, `${number}還是十二號`),
+        "house_number_wrong",
+        "wrong",
+      );
+    }
+  }
+});
+
+test("the report counts how often the house number was read out", () => {
+  const script = scriptOf("utt_l01_02");
+  const said = script.replace("10號", "十號");
+  const skipped = script.replace("10號", "號");
+  const mixed = firstPositions(6, said, script.replace("10號", "十一號"));
+  const row = rowOf(
+    report([
+      attempt("utt_l01_02", said, { recipe: "rules" }),
+      attempt("utt_l01_02", { both: mixed }, { recipe: "rules-slow-1.3" }),
+      attempt("utt_l01_02", skipped),
+      attempt("utt_l01_02", skipped, { recipe: "slow-1.1" }),
+    ]),
+    "utt_l01_02",
+  );
+  assert.deepEqual(row.house_number_reading, {
+    with_number_rules: { recordings: 2, right: 34, missing: 0, wrong: 10 },
+    without_number_rules: { recordings: 2, right: 0, missing: 44, wrong: 0 },
+  });
+  assert.equal(row.status, "gap");
+  assert.equal(
+    Object.hasOwn(rowOf(report(), "utt_g01_01"), "house_number_reading"),
+    false,
+  );
 });
 
 test("the same number in Chinese numerals is only a diagnostic", () => {
@@ -588,6 +706,79 @@ test("scores follow the recording when the corpus changes", () => {
   );
 });
 
+// What both recognisers wrote for the G01 recording in the corpus, measured by
+// VOICE-E2E-86-RUN-001-DEV-9 and replayed with the same text by DEV-10.
+test("the registered G01 recording is the measured one and is eligible", () => {
+  const heard = "我在中正路跟民生路交叉口便当店旁边要叫车";
+  const entry = manifest.utterances.find(
+    ({ turn_id }) => turn_id === "utt_g01_01",
+  );
+  const read = ({ location }) => readFileSync(new URL(location, manifestUrl));
+  const audio = { wav: read(entry.original), pcmu: read(entry.transcoded) };
+  const measured = attempt(
+    "utt_g01_01",
+    {
+      SenseVoice: heard,
+      Paraformer: positions.map((ms) =>
+        ms === 300 ? heard.replace("叫车", "轿车") : heard,
+      ),
+    },
+    {
+      recipe: "slow-1.1",
+      voice: 93,
+      wav_sha256:
+        "6ccede31c716b144c900ec263fc6d5e46ff7b7a643a93b812f52aea1ecc62b00",
+      pcmu_sha256:
+        "f5e959c4ca734d8f7f5a4dad2d993db7888bb2e6662c0a495f5e142b24b7da1b",
+    },
+  );
+  const { input_sha256, ...synthesis } = entry.synthesis;
+  assert.deepEqual(synthesis, measured.record.synthesis);
+  assert.equal(input_sha256, measured.record.input_sha256);
+  const result = report([{ ...measured, audio }]);
+  const row = rowOf(result, "utt_g01_01");
+  assert.equal(row.status, "registered_clip_eligible");
+  assert.deepEqual(
+    [row.registered_clip.wav_sha256, row.registered_clip.pcmu_sha256],
+    [measured.record.wav_sha256, measured.record.pcmu_sha256],
+  );
+  assert.deepEqual(
+    Object.entries(row.registered_clip.engines).map(([name, x]) => [
+      name,
+      x.passed,
+      x.exact,
+    ]),
+    [
+      ["Paraformer", 10, 10],
+      ["SenseVoice", 11, 11],
+    ],
+  );
+  assert.deepEqual(result.summary, {
+    turns: 13,
+    registered_clip_eligible: 1,
+    candidate_eligible: 0,
+    gap: 12,
+    attempts: 13,
+  });
+  // The retired eSpeak file cannot use this score.
+  const retired = calibrationSeeds.find(
+    ({ name }) => name === "g01-intersection",
+  );
+  const old = {
+    ...entry,
+    original: { ...entry.original, sha256: retired.wavSha256 },
+    transcoded: { ...entry.transcoded, sha256: retired.pcmuSha256 },
+  };
+  const before = rowOf(
+    report([{ ...measured, audio }], {
+      utterances: manifest.utterances.map((x) => (x === entry ? old : x)),
+    }),
+    "utt_g01_01",
+  );
+  assert.equal(before.status, "candidate_eligible");
+  assert.equal(before.registered_clip.measured, false);
+});
+
 test("the command reads records from disk and reports gaps with its exit code", () => {
   const directory = mkdtempSync(join(tmpdir(), "speech-eligibility-"));
   try {
@@ -654,6 +845,13 @@ test("criteria name real caller turns and only pinned recipe files", () => {
   assert.throws(
     () => describeAttempt(unpinned, "utt_b01_01", "other", 68),
     /recipe_file_unpinned:other\.fst/u,
+  );
+  // The corpus registers clips with the same rule files as measured here.
+  const drifted = structuredClone(criteria);
+  drifted.recipe_files["number-zh.fst"] = "0".repeat(64);
+  assert.throws(
+    () => describeAttempt(drifted, "utt_b01_01", "rules", 68),
+    /recipe_file_unpinned:number-zh\.fst/u,
   );
   assert.ok(readFileSync(criteriaUrl, "utf8").endsWith("}\n"));
 });

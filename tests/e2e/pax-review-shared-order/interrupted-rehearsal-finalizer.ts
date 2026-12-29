@@ -1,3 +1,8 @@
+import {
+  maskPassengerCookies,
+  watchPassengerCookies,
+} from "./passenger-cookie-mask";
+import { safeRequest } from "./safe-request";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import type { Page, Response, TestInfo } from "@playwright/test";
@@ -7,6 +12,7 @@ import {
   camel,
   completeStartedTrip,
   OPS,
+  PAX,
   registerDriver,
   type JourneyStep,
 } from "./additional-journey";
@@ -62,10 +68,13 @@ const OTP_COOLDOWN_MS = 60_000;
 
 async function opsGet(ops: Page, path: string) {
   // Same as the main journey's opsRequest: never leave a pooled socket behind.
-  const response = await ops.request.get(`${OPS}/control-plane-proxy/${path}`, {
-    headers: { connection: "close" },
-    maxRetries: 0,
-  });
+  const response = await safeRequest(ops).get(
+    `${OPS}/control-plane-proxy/${path}`,
+    {
+      headers: { connection: "close" },
+      maxRetries: 0,
+    },
+  );
   if (response.status() !== 200)
     throw new UnresolvedTripError(`Ops readback HTTP${response.status()}`);
   return camel(await response.json()).data;
@@ -160,6 +169,12 @@ export function trackInterruptedRehearsal(
     cancel(orderId: string): Promise<void>;
   },
 ) {
+  // Some bureau journeys log in through the ordinary OTP helper before
+  // their first read. Guard that read and the finalizer's own requests too.
+  if (!operationsOverride) {
+    safeRequest(page);
+    watchPassengerCookies(page, origin);
+  }
   const created = new Set<string>();
   const pending = new Set<Promise<void>>();
   let unknownAcknowledgements = 0;
@@ -328,9 +343,12 @@ export async function finishNamedInterruptedTrip(
       throw new UnresolvedTripError("The named order is not on_trip");
 
     const pax = await newPage("pax");
+    safeRequest(pax);
+    watchPassengerCookies(pax, PAX);
     await step("Interrupted trip passenger ordinary login", () =>
       loginPassenger(pax, target.phone, false),
     );
+    await maskPassengerCookies(pax, PAX);
     const loggedInAt = Date.now();
     const before: RideSummary = await step(
       "Interrupted trip read by its own passenger",
