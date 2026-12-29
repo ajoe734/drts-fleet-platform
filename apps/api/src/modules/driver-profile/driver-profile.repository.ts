@@ -1,6 +1,9 @@
 import { Injectable, Logger, Optional } from "@nestjs/common";
 
-import type { DriverProfileRecord } from "@drts/contracts";
+import type {
+  DriverProfileRecord,
+  UpdateDriverProfileCommand,
+} from "@drts/contracts";
 
 import { DatabaseService } from "../../common/db";
 
@@ -39,22 +42,50 @@ export class DriverProfileRepository {
     );
   }
 
-  async upsert(profile: DriverProfileRecord) {
+  async upsert(
+    profile: DriverProfileRecord,
+    patch?: UpdateDriverProfileCommand,
+  ) {
     if (!this.isEnabled()) {
       return;
     }
 
-    await this.databaseService!.query(
+    // Merge the normalized PATCH fields with the current row under its SQL
+    // write lock, including when a different API replica has saved first.
+    const fields: (keyof UpdateDriverProfileCommand)[] = [
+      "name",
+      "driverSurname",
+      "phone",
+      "email",
+      "photoUrl",
+      "emergencyContact",
+      "bankAccount",
+    ];
+    const omitted = fields
+      .filter((key) => patch && patch[key] === undefined)
+      .map((key) => ` - '${key}'`)
+      .join("");
+    const record = patch
+      ? `ops.phase1_driver_profiles.record || (EXCLUDED.record - 'deviceBindings'${omitted})`
+      : "EXCLUDED.record";
+    const result = await this.databaseService!.query<JsonRecordRow>(
       `
         INSERT INTO ops.phase1_driver_profiles (
           driver_id, updated_at, record
         ) VALUES ($1, $2, $3::jsonb)
         ON CONFLICT (driver_id) DO UPDATE SET
           updated_at = EXCLUDED.updated_at,
-          record = EXCLUDED.record
+          record = ${record}
+        RETURNING record
       `,
       [profile.driverId, profile.updatedAt, JSON.stringify(profile)],
     );
+    return result?.rows[0]
+      ? this.parseRecord<DriverProfileRecord>(
+          result.rows[0].record,
+          "ops.phase1_driver_profiles",
+        )
+      : profile;
   }
 
   async findByDriverId(driverId: string): Promise<DriverProfileRecord | null> {

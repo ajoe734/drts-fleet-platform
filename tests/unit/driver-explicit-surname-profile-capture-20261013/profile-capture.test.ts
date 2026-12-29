@@ -33,6 +33,12 @@ function fixture() {
         })),
       });
     }
+    if (sql.includes("WHERE driver_id = $1")) {
+      const profile = records.get(params[0] as string);
+      return Promise.resolve({
+        rows: profile ? [{ record: JSON.parse(profile) }] : [],
+      });
+    }
     expect(sql).toContain("INSERT INTO ops.phase1_driver_profiles");
     expect(sql).toContain("$3::jsonb");
     expect(params).toHaveLength(3);
@@ -349,7 +355,7 @@ describe("actual SDK JSON transport to typed controller and repository", () => {
               ? await controller.createProfile(identity, body, "req-wire")
               : init.method === "PATCH"
                 ? await controller.updateProfile(identity, body, "req-wire")
-                : controller.getProfile(identity, "req-wire");
+                : await controller.getProfile(identity, "req-wire");
           return new Response(JSON.stringify(result), { status: 200 });
         } catch (error) {
           if (!(error instanceof ApiRequestError)) throw error;

@@ -89,11 +89,13 @@ export class DriverProfileController {
 
   @Get()
   @RequireScopes("driver:read")
-  getProfile(
+  async getProfile(
     @CurrentIdentity() identity: BootstrapRequestIdentity | null,
     @Headers("x-request-id") requestId?: string,
   ) {
-    const profile = this.driverProfileService.getProfile(identity?.actorId);
+    const profile = await this.driverProfileService.readProfile(
+      identity?.actorId,
+    );
     return toApiSuccessEnvelope<DriverProfileRecord>(
       {
         ...profile,

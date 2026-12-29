@@ -194,7 +194,9 @@ export function buildSettingsCommand(
     nextLanguage !== initial.language.trim();
   return {
     ...(includeLanguage ? { language: nextLanguage } : {}),
-    notificationsEnabled: values.notificationsEnabled,
+    ...(initial?.notificationsEnabled !== values.notificationsEnabled && {
+      notificationsEnabled: values.notificationsEnabled,
+    }),
     ...(initial?.ownedAutoAcceptAllowed &&
       initial.ownedAutoAccept !== values.ownedAutoAccept && {
         autoAcceptByPlatform: { owned: values.ownedAutoAccept },
@@ -219,18 +221,32 @@ export function buildProfileCommand(
   const trimmedEmergencyPhone = values.emergencyPhone.trim();
   const trimmedEmergencyRelationship = values.emergencyRelationship.trim();
 
+  const emergencyChanged =
+    !initial ||
+    trimmedEmergencyName !== initial.emergencyName.trim() ||
+    trimmedEmergencyPhone !== initial.emergencyPhone.trim() ||
+    trimmedEmergencyRelationship !== initial.emergencyRelationship.trim();
   return {
-    name: trimmedName,
-    ...(trimmedSurname ? { driverSurname: trimmedSurname } : {}),
-    phone: trimmedPhone || null,
-    email: trimmedEmail || null,
-    emergencyContact: hasEmergencyInput(values)
-      ? {
-          name: trimmedEmergencyName,
-          phone: trimmedEmergencyPhone,
-          relationship: trimmedEmergencyRelationship || null,
-        }
-      : null,
+    ...(trimmedName !== initial?.profileName.trim() && { name: trimmedName }),
+    ...(trimmedSurname &&
+      trimmedSurname !== initial?.profileSurname?.trim() && {
+        driverSurname: trimmedSurname,
+      }),
+    ...(trimmedPhone !== initial?.profilePhone.trim() && {
+      phone: trimmedPhone || null,
+    }),
+    ...(trimmedEmail !== initial?.profileEmail.trim() && {
+      email: trimmedEmail || null,
+    }),
+    ...(emergencyChanged && {
+      emergencyContact: hasEmergencyInput(values)
+        ? {
+            name: trimmedEmergencyName,
+            phone: trimmedEmergencyPhone,
+            relationship: trimmedEmergencyRelationship || null,
+          }
+        : null,
+    }),
   };
 }
 

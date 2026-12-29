@@ -76,6 +76,7 @@ import {
   type DocumentArtifactStore,
 } from "../../common/document-artifacts";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
+import { recordDriverTaskNotification } from "../driver-settings/driver-settings.service";
 import {
   BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN,
   BillingSettlementRepository,
@@ -2965,13 +2966,17 @@ export class BillingSettlementService implements OnModuleInit {
         (await target.claimSuccessEffects())
       ) {
         if (!proposal.statementAlreadyExisted) {
-          this.auditNotificationService.recordNotification({
-            tenantId: null,
-            channel: "driver_task",
-            title: "Driver statement generated",
-            message: `Statement ${statement.receiptNo} is ready for driver ${identity.driverId}.`,
-            status: "unread",
-          });
+          await recordDriverTaskNotification(
+            this.auditNotificationService,
+            identity.driverId,
+            {
+              tenantId: null,
+              channel: "driver_task",
+              title: "Driver statement generated",
+              message: `Statement ${statement.receiptNo} is ready for driver ${identity.driverId}.`,
+              status: "unread",
+            },
+          );
           this.recordAudit(
             {
               actorId: null,

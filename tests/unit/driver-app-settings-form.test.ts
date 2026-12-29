@@ -190,6 +190,34 @@ describe("settings-form helpers", () => {
     });
   });
 
+  it("emits only changed fields from a driver settings page opened earlier and clears with null", () => {
+    const settings = settingsValuesFromRecord(baseSettingsRecord);
+    const profile = profileValuesFromRecord(baseProfileRecord);
+    expect(
+      buildSettingsCommand({ ...settings, maxAcceptRadius: "18" }, settings),
+    ).toEqual({ maxAcceptRadius: 18 });
+    expect(
+      buildSettingsCommand({ ...settings, maxAcceptRadius: "" }, settings),
+    ).toEqual({ maxAcceptRadius: null });
+    expect(
+      buildProfileCommand({ ...profile, profileSurname: "QA" }, profile),
+    ).toEqual({ driverSurname: "QA" });
+    expect(
+      buildProfileCommand({ ...profile, profileEmail: "" }, profile),
+    ).toEqual({ email: null });
+    expect(
+      buildProfileCommand(
+        {
+          ...profile,
+          emergencyName: "",
+          emergencyPhone: "",
+          emergencyRelationship: "",
+        },
+        profile,
+      ),
+    ).toEqual({ emergencyContact: null });
+  });
+
   describe("buildSettingsCommand", () => {
     it("converts radius string to number or null", () => {
       const cmd = buildSettingsCommand({

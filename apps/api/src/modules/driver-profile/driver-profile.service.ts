@@ -125,6 +125,12 @@ export class DriverProfileService implements OnModuleInit {
     }
   }
 
+  async readProfile(actorId?: string | null) {
+    const driverId = this.resolveDriverId(actorId);
+    await this.prepareProfileAuthority(driverId);
+    return this.getProfile(driverId);
+  }
+
   getProfile(actorId?: string | null) {
     return this.clone(this.resolveBaseProfile(actorId));
   }
@@ -234,7 +240,7 @@ export class DriverProfileService implements OnModuleInit {
         updatedAt: new Date().toISOString(),
       };
 
-      const saved = await this.saveProfile(updated, "update_profile");
+      const saved = await this.saveProfile(updated, "update_profile", command);
       this.recordAudit(
         {
           actorId: driverId,
@@ -629,7 +635,11 @@ export class DriverProfileService implements OnModuleInit {
     return result;
   }
 
-  private async saveProfile(profile: DriverProfileRecord, context: string) {
+  private async saveProfile(
+    profile: DriverProfileRecord,
+    context: string,
+    patch?: UpdateDriverProfileCommand,
+  ) {
     if (!this.repository?.isEnabled()) {
       throw new ApiRequestError(
         503,
@@ -640,7 +650,8 @@ export class DriverProfileService implements OnModuleInit {
 
     const beforeWrite = this.profiles.get(profile.driverId);
     try {
-      await this.repository.upsert(profile);
+      const committed = await this.repository.upsert(profile, patch);
+      if (committed) profile = committed;
     } catch (error) {
       this.repository.reportPersistenceFailure(error, context);
       throw error;
