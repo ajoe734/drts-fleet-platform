@@ -21,6 +21,7 @@ import {
   EXTERNAL_OBSERVATIONS,
   HANGUP_BASES,
 } from "../scenario/trigger-execution.mjs";
+import { checkCallbackRace, diagnostics } from "./callback-race.mjs";
 import { createUaCaller } from "../scenario/ua-caller.mjs";
 
 function check(ok, code) {
@@ -381,14 +382,51 @@ export function createScenarioCall(
     trace.plays = plays;
     trace.events = line
       .recording()
-      .map(({ type, atMs, name, attemptIdHash }) => ({
-        type,
-        atMs,
-        name,
-        attemptIdHash,
-      }));
+      .map(
+        ({
+          type,
+          atMs,
+          name,
+          attemptIdHash,
+          leaseIdHash,
+          ownerIdHash,
+          agentChannelIdHash,
+          proposalIdHash,
+          playbackIdHash,
+          playbackGeneration,
+          workerSessionIdHash,
+          toolCallIdHash,
+          receiptIdHash,
+          outcome,
+        }) => ({
+          type,
+          atMs,
+          name,
+          attemptIdHash,
+          ...(trace.race && {
+            leaseIdHash,
+            ownerIdHash,
+            agentChannelIdHash,
+            proposalIdHash,
+            playbackIdHash,
+            playbackGeneration,
+            workerSessionIdHash,
+            toolCallIdHash,
+            receiptIdHash,
+            outcome,
+          }),
+        }),
+      );
     trace.commands = commands.map(
-      ({ role, atMs, sessionIdHash, playbackIdHash, proposalIdHash }) => ({
+      ({
+        role,
+        atMs,
+        sessionIdHash,
+        playbackIdHash,
+        proposalIdHash,
+        playbackGeneration,
+      }) => ({
+        playbackGeneration,
         role,
         atMs,
         sessionIdHash,
@@ -673,12 +711,17 @@ export async function verifyTriggerDiagnostics({
   const refused = [];
   const calls = new Set();
   let played = 0;
-  for (const { id } of library.rows) {
+  const races = [];
+  const identities = new Set();
+  for (const { id, race, file } of diagnostics(library.rows)) {
     const { plan, trace: expected } = await prepareScenario({ library, id });
     const trace = JSON.parse(
-      readFileSync(directory + "/trigger-" + id + ".json"),
+      readFileSync(directory + "/trigger-" + file + ".json"),
     );
-    const root = directory + "/" + id;
+    const root = directory + "/" + file;
+    // No active sources during readback. All three H11 traces must supply
+    // the observations that a dry prepareScenario correctly lists as absent.
+    const gaps = race ? plan.missing : expected.gaps;
     check(
       trace.candidateSha === candidateSha &&
         trace.runNamespaceHash === runNamespaceHash &&
@@ -689,15 +732,17 @@ export async function verifyTriggerDiagnostics({
         trace.transport_only === false &&
         !trace.failure &&
         isDeepStrictEqual(trace.probes, plan.probes) &&
-        isDeepStrictEqual(trace.gaps, expected.gaps) &&
+        trace.race === race &&
+        isDeepStrictEqual(trace.gaps, gaps) &&
         trace.hangupBasis === expected.hangupBasis,
       "trigger_trace_mismatch",
     );
-    if (expected.gaps.length) {
+    if (gaps.length) {
       check(
         !existsSync(root) &&
           isDeepStrictEqual(trace, {
             ...expected,
+            ...(race && { race }),
             candidateSha,
             runNamespaceHash,
           }),
@@ -717,19 +762,69 @@ export async function verifyTriggerDiagnostics({
     );
     calls.add(captured.callId);
     checkTriggerPlayback(plan, trace);
-    const packets = readCall(bytes, 0).packets.filter(
+    const media = readCall(bytes, 0).packets;
+    const packets = media.filter(
       (p) => p.direction === "caller" && p.payloadType === 0,
     );
     let last = 0;
+    const ranges = [];
     for (const { ulaw } of triggerClips(plan, library.playbackAssets)) {
       const range = contiguousPlayback(packets, ulaw);
       check(range[0].atUs > last, "trigger_packet_order");
       last = range.at(-1).atUs;
+      ranges.push(range);
+    }
+    if (race) {
+      const { voice } = await import("../faults/isolated/provider-peer.mjs");
+      const { toneMs, decodeUlaw, SEAT_TONE } =
+        await import("../scenario/seat-audio.mjs");
+      const inbound = media.filter(
+        (p) => p.direction === "callee" && p.payloadType === 0,
+      );
+      const question = contiguousPlayback(inbound, voice("other"));
+      const readback = contiguousPlayback(inbound, voice("readback"));
+      const after = inbound.filter((p) => p.atUs > last);
+      const heard = toneMs(
+        decodeUlaw(Buffer.concat(after.map((p) => p.payload))),
+        SEAT_TONE.hz,
+      );
+      check(
+        trace.callback.readback.marker === digestBytes(voice("readback")) &&
+          ranges[0].at(-1).atUs < question[0].atUs &&
+          question.at(-1).atUs < ranges[1][0].atUs &&
+          ranges[1].at(-1).atUs < readback[0].atUs &&
+          readback.at(-1).atUs < ranges[2][0].atUs &&
+          (race === "callback_first"
+            ? heard === 0
+            : heard >= SEAT_TONE.ms * 0.8),
+        "trigger_callback_media",
+      );
+      for (const key of [
+        trace.sessionIdHash,
+        trace.channel,
+        trace.seatChannel,
+        trace.transfer.attempt,
+        trace.callback.readback.confirmation,
+        trace.callback.readback.proposal,
+        trace.recording.captureSha256,
+        trace.recording.manifestSha256,
+      ]) {
+        check(!identities.has(key), "trigger_reused_callback");
+        identities.add(key);
+      }
+      races.push({
+        race,
+        seatMs: heard,
+        scheduled: trace.callback.scheduled,
+        owner: trace.callback.owner,
+        manifest: trace.recording.manifestSha256,
+      });
     }
     played += trace.plays.played;
   }
   return {
     rows: library.rows.length,
+    races,
     dialed: calls.size,
     played,
     refused,
@@ -771,6 +866,7 @@ export function checkTriggerPlayback(plan, trace) {
       }),
     "trigger_playback_mismatch",
   );
+  if (plan.case_id === "VA-H11") checkCallbackRace(trace);
   if (["VA-H06", "VA-H07"].includes(plan.case_id)) {
     const request = event("handoff_requested");
     const withdraw = event("handoff_withdrawn");

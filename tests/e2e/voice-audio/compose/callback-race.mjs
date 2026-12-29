@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { digestBytes } from "../evidence/format.mjs";
 import { matchesHeardNoticeAudio } from "../scenario/ua-caller.mjs";
+import { SEAT_TONE } from "../scenario/seat-audio.mjs";
 import { observeDuplexReadback } from "./booking-integration.mjs";
 
 export const RACES = Object.freeze([
@@ -183,7 +184,7 @@ export async function callbackAdapter({ run, modules, current, race }) {
             seat.handoff_id === handoff &&
             seat.agent_id === fixture.agentId &&
             Number.isSafeInteger(seatLease) &&
-            seatLease > 0 &&
+            seatLease >= 0 &&
             event.attemptIdHash === hashId("handoff_attempt", key) &&
             event.leaseIdHash === hashId("lease", key + "/" + seatLease),
           "trigger_callback_lease",
@@ -308,8 +309,8 @@ export async function callbackAdapter({ run, modules, current, race }) {
               "trigger_foreign_callback_answer",
             );
             audit.request = hashId(
-              "request",
-              new Headers(request.headers).get("x-request-id"),
+              "tool_call",
+              JSON.parse(request.body).trustedContext.providerCallId,
             );
           }
           const reply = await barrier(takeover ? "agent" : "callback", forward);
@@ -559,6 +560,10 @@ export async function callbackAdapter({ run, modules, current, race }) {
               state.state === "active",
         "trigger_callback_media_conflict",
       );
+      if (!winner) {
+        seat.play(SEAT_TONE);
+        await wait(() => seat.seen("played"), "trigger_callback_seat_silent");
+      }
       trace.transfer.queue = state.queue_status;
       audit.finalLease = state.lease_epoch;
       audit.owner = state.control_owner;
@@ -648,5 +653,162 @@ export async function callbackAdapter({ run, modules, current, race }) {
         "trigger_unexpected_callback",
       );
     return r;
+  }
+}
+
+// Re-evaluate the independent CLI trace. SIP answer on a reserved seat only
+// starts contention. Only the rebound lease + media ACK enables a human.
+export function checkCallbackRace(trace) {
+  const { callback: a, transfer, commands, events, recording, race } = trace;
+  const hash = (v) => typeof v === "string" && /^[a-f0-9]{64}$/u.test(v);
+  const all = (type) => events.filter((e) => e.type === type);
+  const one = (type) => all(type).length === 1 && all(type)[0];
+  const reserved = one("handoff_requested"),
+    presented = one("proposal_presented");
+  const confirm = commands[2],
+    rb = a?.readback;
+  const starts = all("tool_call_started");
+  const results = all("tool_call_completed");
+  const expected = [
+    "request_handoff",
+    "get_handoff_status",
+    "prepare_callback",
+    "present_confirmation",
+    "respond_to_confirmation",
+  ];
+  check(
+    a &&
+      RACES.includes(race) &&
+      race === a.race &&
+      a.answered &&
+      transfer?.ringing &&
+      hash(transfer.attempt) &&
+      hash(transfer.lease) &&
+      hash(trace.seatChannel) &&
+      trace.channel !== trace.seatChannel &&
+      reserved?.attemptIdHash === transfer.attempt &&
+      reserved.leaseIdHash === transfer.lease &&
+      reserved.atMs >= commands[0].atMs &&
+      reserved.atMs <= commands[1].atMs &&
+      hash(trace.prompt) &&
+      hash(commands[1].playbackIdHash) &&
+      hash(a.handoff) &&
+      Number.isSafeInteger(a.attempt) &&
+      a.attempt > 0 &&
+      Number.isSafeInteger(a.lease) &&
+      a.lease >= 0 &&
+      a.waiting === "ringing" &&
+      expected.length === starts.length &&
+      starts.length === results.length &&
+      starts.every(
+        (e, i) =>
+          e.name === expected[i] &&
+          e.workerSessionIdHash === trace.sessionIdHash &&
+          hash(e.toolCallIdHash) &&
+          e.toolCallIdHash === results[i].toolCallIdHash &&
+          results[i].name === e.name &&
+          e.atMs >= (i ? results[i - 1].atMs : commands[0].atMs) &&
+          e.atMs <= results[i].atMs,
+      ) &&
+      starts[1].atMs >= commands[1].atMs &&
+      starts[4].atMs >= confirm.atMs &&
+      starts[4].toolCallIdHash === a.request &&
+      hash(rb?.confirmation) &&
+      hash(rb.script) &&
+      hash(rb.marker) &&
+      hash(rb.audio) &&
+      hash(rb.playback) &&
+      hash(rb.proposal) &&
+      rb.proposal === confirm.proposalIdHash &&
+      rb.playback === confirm.playbackIdHash &&
+      rb.playback === presented?.playbackIdHash &&
+      rb.proposal === presented.proposalIdHash &&
+      rb.generation === presented.playbackGeneration &&
+      rb.generation === confirm.playbackGeneration &&
+      rb.ended <= confirm.atMs &&
+      rb.ended >= results[3].atMs &&
+      presented.atMs <= confirm.atMs &&
+      results[4].atMs <= one("sip_bye")?.atMs &&
+      hash(recording?.manifestSha256) &&
+      hash(recording.captureSha256) &&
+      hash(recording.versionSha256) &&
+      hash(recording.inboundSha256) &&
+      hash(recording.outboundSha256) &&
+      recording.inboundSha256 !== recording.outboundSha256 &&
+      recording.durationMs > 0,
+    "trigger_callback_trace",
+  );
+  const first = race === "agent_first" ? "agent" : "callback";
+  const last = first === "agent" ? "callback" : "agent";
+  check(
+    a.order.join(",") ===
+      [
+        "callback_ready",
+        "agent_ready",
+        first + "_sent",
+        first + "_returned",
+        last + "_sent",
+        last + "_returned",
+      ].join(","),
+    "trigger_callback_order",
+  );
+  const ack = one("handoff_media_ack");
+  const committed = one("receipt_committed");
+  const success = race === "callback_first";
+  if (success) {
+    check(
+      a.scheduled === 1 &&
+        a.atomic === true &&
+        hash(a.task) &&
+        hash(a.receipt) &&
+        a.response?.outcome === "ok" &&
+        a.response.status >= 200 &&
+        a.response.status < 300 &&
+        results[4].outcome === "committed" &&
+        a.takeover === "VOICE_HANDOFF_INVALID_STATE" &&
+        committed?.receiptIdHash === a.receipt &&
+        committed.proposalIdHash === rb.proposal &&
+        committed.atMs >= starts[4].atMs &&
+        committed.atMs <= results[4].atMs &&
+        !all("handoff_media_ack").length &&
+        !a.acked &&
+        !a.withdrawalFailed &&
+        transfer.queue === "cancelled" &&
+        a.closed === "cancelled" &&
+        a.owner === "ai" &&
+        a.finalLease === a.lease,
+      "trigger_callback_receipt",
+    );
+  } else {
+    check(
+      a.scheduled === 0 &&
+        !a.task &&
+        !a.receipt &&
+        !a.atomic &&
+        !all("receipt_committed").length &&
+        a.takeover === a.lease + 1 &&
+        a.finalLease >= a.takeover &&
+        a.acked &&
+        ack?.attemptIdHash === transfer.attempt &&
+        ack.leaseIdHash === transfer.lease &&
+        ack.ownerIdHash === reserved.ownerIdHash &&
+        ack.agentChannelIdHash === trace.seatChannel &&
+        ack.atMs >= starts[4].atMs &&
+        ack.atMs <= one("sip_bye").atMs &&
+        transfer.queue === "connected" &&
+        a.owner === "human" &&
+        ["completed", "caller_dropped"].includes(a.closed) &&
+        a.response?.outcome !== "ok" &&
+        ["failed", "denied"].includes(results[4].outcome) &&
+        (race === "agent_first"
+          ? !a.withdrawalFailed &&
+            [
+              "VOICE_SESSION_NOT_OWNER",
+              "OWNER_CHANGED",
+              "TOO_LATE_CONNECTING",
+            ].includes(a.response.code)
+          : a.withdrawalFailed === true && a.response.status === 500),
+      "trigger_callback_rejection",
+    );
   }
 }

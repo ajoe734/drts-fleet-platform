@@ -2672,7 +2672,7 @@ async function runTriggerDialog({
       }
     });
     if (transfer) {
-      seat = startSeat(clock);
+      seat = startSeat(clock, callback ? root : undefined);
       await seat.until("listening", 4000);
     }
     // Reuse the loopback peer, including its PCMU recogniser and separate
