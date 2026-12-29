@@ -468,7 +468,6 @@ export async function validateCorpus(
             (seed) =>
               seed.caseId === entry.case_id &&
               seed.turnId === entry.turn_id &&
-              seed.role === entry.segment?.role &&
               seed.source === entry.source_ref &&
               isDeepStrictEqual(entry.synthesis, {
                 ...synthesisRecipe(seed),

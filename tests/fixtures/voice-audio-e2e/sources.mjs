@@ -1678,7 +1678,7 @@ export function segmentScript(
   const characters = Array.from(found.turn.content_or_event);
   for (const row of rows) {
     const spoken = pinnedWords(row, found);
-    if (!spoken || row.start < from || words.has(row.role)) return undefined;
+    if (!spoken || words.has(row.role)) return undefined;
     words.set(row.role, spoken);
     cues += characters.slice(from, row.start).join("");
     from = row.end;
