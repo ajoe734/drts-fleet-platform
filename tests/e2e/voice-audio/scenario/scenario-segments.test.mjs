@@ -348,22 +348,23 @@ const pcmuOf = ({ transcoded }) =>
     const magnitude = (((code & 15) << 3) + 132) << ((code >> 4) & 7);
     return code & 128 ? 132 - magnitude : magnitude - 132;
   });
+const registered = playbackAssets
+  .filter(({ source_type }) => source_type === "synthetic_tts")
+  .map((asset) => {
+    const pcm = pcmuOf(asset);
+    return { asset, pcm, lead: pcm.findIndex((value) => value !== 0) };
+  });
 /** Splits what the caller sent at each registered clip, in order. */
 function clipsIn(samples) {
   const found = [];
   let at = samples.findIndex((value) => value !== 0);
   while (at >= 0) {
-    const match = playbackAssets
-      .filter(({ source_type }) => source_type === "synthetic_tts")
-      .map((asset) => ({ asset, pcm: pcmuOf(asset) }))
-      .find(({ pcm }) => {
-        const lead = pcm.findIndex((value) => value !== 0);
-        return pcm.every((value, i) => value === samples[at - lead + i]);
-      });
+    const match = registered.find(({ pcm, lead }) =>
+      pcm.every((value, i) => value === samples[at - lead + i]),
+    );
     if (!match) return [...found, `unknown at ${at}`];
-    const lead = match.pcm.findIndex((value) => value !== 0);
     found.push(match.asset.original.location);
-    const end = at - lead + match.pcm.length;
+    const end = at - match.lead + match.pcm.length;
     const next = samples.slice(end).findIndex((value) => value !== 0);
     at = next < 0 ? -1 : end + next;
   }
@@ -497,8 +498,18 @@ async function call(t, caseId, scenario, options = {}) {
     async settle() {
       for (let i = 0; i < 5; i++) await new Promise(setImmediate);
     },
+    /** Fails, and does not hang, when the call never gets that far. */
     async until(ready) {
-      while (!ready()) await new Promise((resolve) => waiting.push(resolve));
+      let late = false;
+      const timer = setTimeout(() => {
+        late = true;
+        for (const check of waiting.splice(0)) check();
+      }, 20_000).unref();
+      while (!ready()) {
+        assert.equal(late, false, "the call never got that far");
+        await new Promise((resolve) => waiting.push(resolve));
+      }
+      clearTimeout(timer);
       await h.settle();
     },
     count: (type) => frames.filter((frame) => frame.type === type).length,
@@ -614,6 +625,8 @@ async function call(t, caseId, scenario, options = {}) {
     },
     /** Until the caller has asked, and the whole question was played. */
     async asked() {
+      await h.settle();
+      assert.equal(dialed, true, "nobody was dialled");
       await h.until(() => h.count("rtp") === 2);
       const channel = { id: CHANNEL };
       for (const message of [
@@ -858,11 +871,12 @@ test("the wrapper that also verifies keeps the call it was given", async (t) => 
 
 test("without a call, with an unknown one or with another one nobody is dialled", async (t) => {
   const [free] = SPOKEN[FREE];
-  const renamed = playbackAssets.map((asset) =>
-    asset === free
-      ? { ...asset, segment: { ...asset.segment, role: "caller" } }
-      : asset,
-  );
+  const relabelled = (change) =>
+    playbackAssets.map((asset) =>
+      asset === free
+        ? { ...asset, segment: { ...asset.segment, ...change } }
+        : asset,
+    );
   for (const [caseId, scenario, options, reason] of [
     [B05, undefined, {}, "scenario_required"],
     [G03, undefined, {}, "scenario_required"],
@@ -882,7 +896,8 @@ test("without a call, with an unknown one or with another one nobody is dialled"
       { assets: playbackAssets.filter((asset) => asset !== SPOKEN[FREE][1]) },
       "missing_material",
     ],
-    [B05, FREE, { assets: renamed }, "missing_material"],
+    [B05, FREE, { assets: relabelled({ role: "caller" }) }, "missing_material"],
+    [B05, FREE, { assets: relabelled({ scenario: LATE }) }, "missing_material"],
   ]) {
     const h = await call(t, caseId, scenario, options);
     const result = await h.done;
@@ -905,9 +920,11 @@ const keepsSilent = (
     const h = await call(t, B05, FREE, options);
     await walk(h);
     await h.settle();
-    const { clips } = await h.left();
+    const { clips, commands } = await h.left();
     await h.settle();
     const result = await h.done;
+    // One command, even if the call ended before a second clip was audible.
+    assert.equal(commands.match(/"play"/gu).length, 1);
     assert.deepEqual(clips, locations(SPOKEN[FREE][0]));
     assert.equal(result.reason, reason);
     assert.equal(result.commands.length, 1);
@@ -927,6 +944,11 @@ const heardThen =
     await h.arm("p1");
   };
 const pinned = { bookingRef: ORDER };
+/** The executor may have stopped by now. The source has to refuse by itself. */
+const forceAnswer = async (h) => {
+  await h.settle();
+  h.line.send(play(h, B05, FREE, 1));
+};
 
 keepsSilent(
   "the readback was heard, but the API has not completed it",
@@ -1023,9 +1045,7 @@ keepsSilent(
     await heardThen({ present: { ttlMs: 2500 } })(h);
     await h.done;
     h.judged.resolve(true);
-    await h.settle();
-    // The executor has given up. The source refuses the answer on its own too.
-    h.line.send(play(h, B05, FREE, 1));
+    await forceAnswer(h);
   },
   { slowCheck: true, reason: "expired_proposal" },
 );
@@ -1035,8 +1055,9 @@ keepsSilent(
     await heardThen({})(h);
     await h.assistant("還有一件事。");
     h.judged.resolve(true);
+    await forceAnswer(h);
   },
-  { slowCheck: true },
+  { slowCheck: true, reason: "source_error" },
 );
 keepsSilent(
   "a newer offer was being prepared while the readback was checked",
@@ -1046,6 +1067,15 @@ keepsSilent(
     h.judged.resolve(true);
   },
   { slowCheck: true },
+);
+keepsSilent(
+  "a newer offer failed while the readback was checked",
+  async (h) => {
+    await heardThen({})(h);
+    await h.prepare("p2", {}, { outcome: "failed" });
+    h.judged.resolve(true);
+  },
+  { slowCheck: true, refusals: ["not_prepared"] },
 );
 keepsSilent(
   "the offer was turned down while the readback was checked",
@@ -1140,6 +1170,7 @@ keepsSilent(
     await h.arm("p1");
     await h.arm("p0", 2);
     h.judged.resolve(true);
+    await forceAnswer(h);
   },
   {
     slowCheck: true,
@@ -1204,6 +1235,26 @@ for (const [name, command] of [
     },
     { reason: "source_error" },
   );
+
+test("a first clip that is not this call's own question stays off the line", async (t) => {
+  const [question] = compileCase(B05, realIndex, { scenario: FREE }).media_plan;
+  const [late] = compileCase(B05, realIndex, { scenario: LATE }).media_plan;
+  for (const change of [
+    { callIdHash: "call#another" },
+    { case_id: G03 },
+    { media: undefined },
+    { media: { ...question, utterance_id: late.utterance_id } },
+    { media: { ...question, transcoded_sha256: late.transcoded_sha256 } },
+  ]) {
+    const h = await call(t, B05, FREE);
+    await h.until(() => h.count("rtp") === 2);
+    h.line.send(play(h, B05, FREE, 0, change));
+    assert.equal((await h.done).reason, "source_error");
+    assert.equal(h.line.diagnostics().failure, "clip_not_allowed");
+    const { clips, commands } = await h.left();
+    assert.deepEqual([clips, commands.includes('"play"')], [[], false]);
+  }
+});
 
 test("an answer sent past the executor still needs its own readback", async (t) => {
   const h = await call(t, B05, FREE, { slowCheck: true });
