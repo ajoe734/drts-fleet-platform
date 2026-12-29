@@ -201,7 +201,14 @@ export class DriverProfileService implements OnModuleInit {
     return existing ? this.clone(existing) : null;
   }
 
+  hasPersistedProfileAuthority(): boolean {
+    return Boolean(this.repository?.isEnabled());
+  }
+
   async prepareProfileAuthority(driverId: string) {
+    if (!this.hasPersistedProfileAuthority()) {
+      return;
+    }
     await this.refreshProfileAuthority(driverId);
   }
 

@@ -5423,5 +5423,368 @@ describe.skipIf(!baseDatabaseUrl)(
       },
       60_000,
     );
+
+    it(
+      "returns 409 DRIVER_ALREADY_EXISTS without unhandledRejection when createDriver races updateDriverLicenses or a held row lock",
+      async () => {
+        const suffix = randomUUID().slice(0, 8);
+        const touchedDrivers: string[] = [];
+        const pools: Array<{ end: () => Promise<void> }> = [];
+        const unhandled: unknown[] = [];
+        const handled: unknown[] = [];
+        const onUnhandled = (reason: unknown) => {
+          unhandled.push(reason);
+        };
+        const onHandled = (promise: Promise<unknown>) => {
+          handled.push(promise);
+        };
+
+        const spawnRegistry = async (maxPoolSize: number) => {
+          const pool = new Pool({
+            connectionString: isolatedDatabaseUrl!,
+            connectionTimeoutMillis: 5_000,
+            statement_timeout: 10_000,
+            max: maxPoolSize,
+          });
+          pools.push(pool);
+          const database = new DatabaseService(pool);
+          const audit = new AuditNotificationService();
+          const profileRepository = new DriverProfileRepository(database);
+          const profileService = new DriverProfileService(
+            audit,
+            profileRepository,
+          );
+          const registryRepository = new RegulatoryRegistryRepository(database);
+          const failureSpy = vi.spyOn(
+            registryRepository,
+            "reportPersistenceFailure",
+          );
+          const registryService = new RegulatoryRegistryService(
+            new OpsDispatchEventsService(new EventEmitter2() as never),
+            audit,
+            profileService,
+            registryRepository,
+          );
+          await profileService.onModuleInit();
+          await registryService.onModuleInit();
+          const controller = new RegulatoryRegistryController(registryService);
+          return {
+            pool,
+            database,
+            audit,
+            profileRepository,
+            profileService,
+            registryRepository,
+            registryService,
+            controller,
+            failureSpy,
+          };
+        };
+
+        process.on("unhandledRejection", onUnhandled);
+        process.on("rejectionHandled", onHandled);
+        try {
+          // Part A: Concurrent updateDriverLicenses + duplicate createDriver across max=1, 2, 10
+          // plus sequential control.
+          for (const maxPoolSize of [1, 2, 10] as const) {
+            const ctx = await spawnRegistry(maxPoolSize);
+            const driverId = `drv-c060-r11-conc-p${maxPoolSize}-${suffix}`;
+            touchedDrivers.push(driverId);
+            const cmd = {
+              driverId,
+              name: "QA Initial",
+              lifecycleStatus: "active" as const,
+              licensesValid: true,
+              licenseExpiry: "2030-12-31T00:00:00.000Z",
+              professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+              taxiDriverRegistrationExpiry: "2030-12-31T00:00:00.000Z",
+            };
+            await ctx.controller.createDriver(cmd, `r11-init-${driverId}`);
+            await ctx.profileService.updateProfile(driverId, {
+              name: "QA Confirmed",
+            });
+
+            const reqFirst = `r11-first-p${maxPoolSize}-${suffix}`;
+            const reqDup = `r11-dup-p${maxPoolSize}-${suffix}`;
+            const [renewalResult, duplicateResult] = await Promise.allSettled([
+              ctx.controller.updateDriverLicenses(
+                driverId,
+                { licenseExpiry: "2031-12-31T00:00:00.000Z" },
+                reqFirst,
+              ),
+              ctx.controller.createDriver(cmd, reqDup),
+            ]);
+            await new Promise((resolvePromise) =>
+              setTimeout(resolvePromise, 20),
+            );
+
+            expect(unhandled, `partA-unhandled-p${maxPoolSize}`).toEqual([]);
+            expect(handled, `partA-handled-p${maxPoolSize}`).toEqual([]);
+            expect(renewalResult.status).toBe("fulfilled");
+            if (renewalResult.status === "fulfilled") {
+              expect(renewalResult.value.data.licenseExpiry).toBe(
+                "2031-12-31T00:00:00.000Z",
+              );
+            }
+            expect(duplicateResult.status).toBe("rejected");
+            if (duplicateResult.status === "rejected") {
+              expect(duplicateResult.reason).toBeInstanceOf(ApiRequestError);
+              const error = duplicateResult.reason as ApiRequestError;
+              expect(error.getStatus()).toBe(409);
+              expect(error.code).toBe("DRIVER_ALREADY_EXISTS");
+            }
+
+            const persistedProfile =
+              await ctx.profileRepository.findByDriverId(driverId);
+            expect(persistedProfile?.name).toBe("QA Confirmed");
+            expect(
+              (await ctx.profileService.readProfile(driverId)).name,
+            ).toBe("QA Confirmed");
+            const persistedDriver =
+              await ctx.registryRepository.lockDriver(driverId);
+            expect(persistedDriver?.licenseExpiry).toBe(
+              "2031-12-31T00:00:00.000Z",
+            );
+            expect(persistedDriver?.profileUpdatedAt).toBe(
+              persistedProfile?.updatedAt,
+            );
+
+            const auditLogs = ctx.audit.getAuditLogsSnapshot();
+            expect(
+              auditLogs.filter(
+                (entry) =>
+                  entry.resourceId === driverId &&
+                  entry.actionName === "create_driver_master",
+              ),
+            ).toHaveLength(1);
+            expect(
+              auditLogs.filter(
+                (entry) =>
+                  entry.resourceId === driverId &&
+                  entry.actionName === "update_driver_licenses",
+              ),
+            ).toHaveLength(1);
+            expect(
+              auditLogs.filter((entry) => entry.requestId === reqDup),
+            ).toHaveLength(0);
+            expect(ctx.failureSpy).not.toHaveBeenCalled();
+
+            // Sequential control
+            const seqDupReq = `r11-seq-dup-p${maxPoolSize}-${suffix}`;
+            await ctx.controller.updateDriverLicenses(
+              driverId,
+              { licenseExpiry: "2032-12-31T00:00:00.000Z" },
+              `r11-seq-renew-p${maxPoolSize}-${suffix}`,
+            );
+            let seqErr: unknown;
+            try {
+              await ctx.controller.createDriver(cmd, seqDupReq);
+            } catch (error) {
+              seqErr = error;
+            }
+            await new Promise((resolvePromise) =>
+              setTimeout(resolvePromise, 20),
+            );
+            expect(seqErr).toBeInstanceOf(ApiRequestError);
+            expect((seqErr as ApiRequestError).getStatus()).toBe(409);
+            expect((seqErr as ApiRequestError).code).toBe(
+              "DRIVER_ALREADY_EXISTS",
+            );
+            expect(unhandled, `partA-seq-unhandled-p${maxPoolSize}`).toEqual(
+              [],
+            );
+            expect(handled, `partA-seq-handled-p${maxPoolSize}`).toEqual([]);
+          }
+
+          // Part B: External SELECT ... FOR UPDATE lock hold (150ms) across max=2, 10.
+          for (const maxPoolSize of [2, 10] as const) {
+            const ctx = await spawnRegistry(maxPoolSize);
+            const lockPool = new Pool({
+              connectionString: isolatedDatabaseUrl!,
+              connectionTimeoutMillis: 5_000,
+              statement_timeout: 10_000,
+              max: 1,
+            });
+            pools.push(lockPool);
+            const lockClient = await lockPool.connect();
+            const driverId = `drv-c060-r11-lock-p${maxPoolSize}-${suffix}`;
+            touchedDrivers.push(driverId);
+            const cmd = {
+              driverId,
+              name: "QA Initial",
+              lifecycleStatus: "active" as const,
+              licensesValid: true,
+              licenseExpiry: "2030-12-31T00:00:00.000Z",
+              professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+              taxiDriverRegistrationExpiry: "2030-12-31T00:00:00.000Z",
+            };
+            await ctx.controller.createDriver(cmd, `r11-lock-init-${driverId}`);
+            await ctx.profileService.updateProfile(driverId, {
+              name: "QA Confirmed",
+            });
+
+            const reqDup = `r11-lock-dup-p${maxPoolSize}-${suffix}`;
+            try {
+              await lockClient.query("BEGIN");
+              await lockClient.query(
+                "SELECT record FROM reg.phase1_registry_drivers WHERE driver_id = $1 FOR UPDATE",
+                [driverId],
+              );
+              const renewPromise = ctx.controller.updateDriverLicenses(
+                driverId,
+                { licenseExpiry: "2031-12-31T00:00:00.000Z" },
+                `r11-lock-first-p${maxPoolSize}-${suffix}`,
+              );
+              await new Promise((resolvePromise) =>
+                setTimeout(resolvePromise, 50),
+              );
+              const dupPromise = ctx.controller.createDriver(cmd, reqDup);
+              const settledPromise = Promise.allSettled([
+                renewPromise,
+                dupPromise,
+              ]);
+              await new Promise((resolvePromise) =>
+                setTimeout(resolvePromise, 150),
+              );
+              await lockClient.query("COMMIT");
+
+              const [renewalResult, duplicateResult] = await settledPromise;
+              await new Promise((resolvePromise) =>
+                setTimeout(resolvePromise, 20),
+              );
+
+              expect(unhandled, `partB-unhandled-p${maxPoolSize}`).toEqual([]);
+              expect(handled, `partB-handled-p${maxPoolSize}`).toEqual([]);
+              expect(renewalResult.status).toBe("fulfilled");
+              if (renewalResult.status === "fulfilled") {
+                expect(renewalResult.value.data.licenseExpiry).toBe(
+                  "2031-12-31T00:00:00.000Z",
+                );
+              }
+              expect(duplicateResult.status).toBe("rejected");
+              if (duplicateResult.status === "rejected") {
+                expect(duplicateResult.reason).toBeInstanceOf(ApiRequestError);
+                const error = duplicateResult.reason as ApiRequestError;
+                expect(error.getStatus()).toBe(409);
+                expect(error.code).toBe("DRIVER_ALREADY_EXISTS");
+              }
+
+              const persistedProfile =
+                await ctx.profileRepository.findByDriverId(driverId);
+              expect(persistedProfile?.name).toBe("QA Confirmed");
+              expect(
+                (await ctx.profileService.readProfile(driverId)).name,
+              ).toBe("QA Confirmed");
+              expect(
+                ctx.audit
+                  .getAuditLogsSnapshot()
+                  .filter((entry) => entry.requestId === reqDup),
+              ).toHaveLength(0);
+              expect(ctx.failureSpy).not.toHaveBeenCalled();
+            } finally {
+              try {
+                await lockClient.query("ROLLBACK");
+              } catch {
+                // Ignore if already committed.
+              }
+              lockClient.release();
+            }
+          }
+
+          // Part C: Concurrent brand-new duplicate createDriver race on max=1, 2 (single winner, atomic rollback).
+          for (const maxPoolSize of [1, 2] as const) {
+            const ctx = await spawnRegistry(maxPoolSize);
+            const driverId = `drv-c060-r11-race-p${maxPoolSize}-${suffix}`;
+            touchedDrivers.push(driverId);
+            const cmd = {
+              driverId,
+              name: "QA Race Initial",
+              lifecycleStatus: "active" as const,
+              licensesValid: true,
+              licenseExpiry: "2030-12-31T00:00:00.000Z",
+              professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+              taxiDriverRegistrationExpiry: "2030-12-31T00:00:00.000Z",
+            };
+            const results = await Promise.allSettled([
+              ctx.controller.createDriver(
+                cmd,
+                `r11-race-a-p${maxPoolSize}-${suffix}`,
+              ),
+              ctx.controller.createDriver(
+                cmd,
+                `r11-race-b-p${maxPoolSize}-${suffix}`,
+              ),
+            ]);
+            await new Promise((resolvePromise) =>
+              setTimeout(resolvePromise, 20),
+            );
+
+            expect(unhandled, `partC-unhandled-p${maxPoolSize}`).toEqual([]);
+            expect(handled, `partC-handled-p${maxPoolSize}`).toEqual([]);
+
+            const winners = results.filter((r) => r.status === "fulfilled");
+            const losers = results.filter((r) => r.status === "rejected");
+            expect(winners).toHaveLength(1);
+            expect(losers).toHaveLength(1);
+            const loser = losers[0];
+            expect(loser).toBeDefined();
+            if (!loser) {
+              throw new Error("Expected one rejected duplicate createDriver");
+            }
+            expect(loser.reason).toBeInstanceOf(ApiRequestError);
+            expect((loser.reason as ApiRequestError).getStatus()).toBe(409);
+            expect((loser.reason as ApiRequestError).code).toBe(
+              "DRIVER_ALREADY_EXISTS",
+            );
+
+            const masterCount = await ctx.database.query<{ cnt: string }>(
+              "SELECT COUNT(*)::text AS cnt FROM reg.phase1_registry_drivers WHERE driver_id = $1",
+              [driverId],
+            );
+            const profileCount = await ctx.database.query<{ cnt: string }>(
+              "SELECT COUNT(*)::text AS cnt FROM ops.phase1_driver_profiles WHERE driver_id = $1",
+              [driverId],
+            );
+            expect(masterCount.rows[0]?.cnt).toBe("1");
+            expect(profileCount.rows[0]?.cnt).toBe("1");
+
+            const auditLogs = ctx.audit.getAuditLogsSnapshot();
+            expect(
+              auditLogs.filter(
+                (entry) =>
+                  entry.resourceId === driverId &&
+                  entry.actionName === "create_driver_master",
+              ),
+            ).toHaveLength(1);
+            expect(
+              auditLogs.filter(
+                (entry) =>
+                  entry.resourceId === driverId &&
+                  entry.actionName === "create_driver_profile_admin",
+              ),
+            ).toHaveLength(1);
+            expect(ctx.failureSpy).not.toHaveBeenCalled();
+          }
+        } finally {
+          process.off("unhandledRejection", onUnhandled);
+          process.off("rejectionHandled", onHandled);
+          if (touchedDrivers.length > 0 && pools[0]) {
+            const cleanupDb = new DatabaseService(pools[0] as never);
+            await cleanupDb.query(
+              "DELETE FROM reg.phase1_registry_drivers WHERE driver_id = ANY($1::text[])",
+              [touchedDrivers],
+            );
+            await cleanupDb.query(
+              "DELETE FROM ops.phase1_driver_profiles WHERE driver_id = ANY($1::text[])",
+              [touchedDrivers],
+            );
+          }
+          for (const pool of pools) {
+            await pool.end();
+          }
+        }
+      },
+      60_000,
+    );
   },
 );

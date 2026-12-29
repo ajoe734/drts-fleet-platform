@@ -1025,7 +1025,9 @@ export class RegulatoryRegistryService
         const driver = await repository.lockDriver(driverId);
         if (!driver) return null;
         await this.prepareMatchingSuppressions(driverId);
-        await this.driverProfileService?.prepareProfileAuthority?.(driverId);
+        if (this.shouldRefreshProfileAuthority()) {
+          await this.driverProfileService?.prepareProfileAuthority?.(driverId);
+        }
         // Decorate the committed row directly. Missing/error must never revive
         // a driver from this process's startup snapshot.
         return this.cloneDriver(this.decorateDriver(driver));
@@ -1062,11 +1064,27 @@ export class RegulatoryRegistryService
       .loadDriverMatchingSuppressions(driverId)
       .then((rows) => {
         this.applyMatchingSuppressions(rows, driverId);
-        if (driverId === undefined) {
-          return this.driverProfileService?.prepareAllProfilesAuthority?.();
+        if (
+          driverId === undefined &&
+          this.shouldRefreshProfileAuthority() &&
+          typeof this.driverProfileService?.prepareAllProfilesAuthority ===
+            "function"
+        ) {
+          return this.driverProfileService.prepareAllProfilesAuthority();
         }
         return undefined;
       });
+  }
+
+  private shouldRefreshProfileAuthority(): boolean {
+    const profileService = this.driverProfileService;
+    if (!profileService) {
+      return false;
+    }
+    if (typeof profileService.hasPersistedProfileAuthority === "function") {
+      return profileService.hasPersistedProfileAuthority();
+    }
+    return typeof profileService.prepareProfileAuthority === "function";
   }
 
   private applyMatchingSuppressions(
@@ -1215,7 +1233,10 @@ export class RegulatoryRegistryService
     command: UpdateDriverWorkStateCommand,
   ) {
     await this.prepareDriverAuthority(driverId);
-    if (this.regulatoryRegistryRepository?.isEnabled()) {
+    if (
+      this.regulatoryRegistryRepository?.isEnabled() &&
+      this.shouldRefreshProfileAuthority()
+    ) {
       await this.driverProfileService?.prepareProfileAuthority?.(driverId);
     }
     const { updated, save } = this.setDriverWorkState(driverId, command);
@@ -2370,48 +2391,31 @@ export class RegulatoryRegistryService
       let txClient: PoolClient | undefined;
       // Preserve C060's caller ordering: enqueue the profile immediately,
       // before a later canonical profile/device caller can overtake it.
-      const profileSave = this.driverProfileService.upsertAdminProfile(
-        driverId,
-        profileCommand,
-        requestId,
-        useDriverCreateTransaction
-          ? {
-              runInTransaction: (work) =>
-                repository!.withDriverCreateTransaction(
-                  driverId,
-                  async (client) => {
-                    txClient = client;
-                    return work();
-                  },
-                ),
-              beforeWrite: async () => {
-                const existing = await repository!.findDriverMasterWithExecutor(
-                  driverId,
-                  txClient!,
-                );
-                if (existing) {
-                  throw new ApiRequestError(
-                    HttpStatus.CONFLICT,
-                    "DRIVER_ALREADY_EXISTS",
-                    "A driver master record already exists for this driver.",
-                    { driverId },
-                  );
-                }
-              },
-              afterWrite: async (profile) => {
-                created.profileUpdatedAt = profile.updatedAt;
-                created.deviceBindings = profile.deviceBindings.map(
-                  (binding) => ({
-                    ...binding,
-                  }),
-                );
-                try {
-                  const inserted =
-                    await repository!.insertDriverMasterWithExecutor(
-                      this.cloneDriver(created),
+      // Attach settlement handlers immediately so an early rejection while this
+      // command waits behind an earlier driverMasterWrites entry never triggers
+      // an unhandledRejection before its queued turn rethrows the exact error.
+      const profileSaveOutcome = this.driverProfileService
+        .upsertAdminProfile(
+          driverId,
+          profileCommand,
+          requestId,
+          useDriverCreateTransaction
+            ? {
+                runInTransaction: (work) =>
+                  repository!.withDriverCreateTransaction(
+                    driverId,
+                    async (client) => {
+                      txClient = client;
+                      return work();
+                    },
+                  ),
+                beforeWrite: async () => {
+                  const existing =
+                    await repository!.findDriverMasterWithExecutor(
+                      driverId,
                       txClient!,
                     );
-                  if (!inserted) {
+                  if (existing) {
                     throw new ApiRequestError(
                       HttpStatus.CONFLICT,
                       "DRIVER_ALREADY_EXISTS",
@@ -2419,21 +2423,51 @@ export class RegulatoryRegistryService
                       { driverId },
                     );
                   }
-                } catch (error) {
-                  if (!(error instanceof ApiRequestError)) {
-                    repository!.reportPersistenceFailure(
-                      error,
-                      "create_driver",
-                    );
+                },
+                afterWrite: async (profile) => {
+                  created.profileUpdatedAt = profile.updatedAt;
+                  created.deviceBindings = profile.deviceBindings.map(
+                    (binding) => ({
+                      ...binding,
+                    }),
+                  );
+                  try {
+                    const inserted =
+                      await repository!.insertDriverMasterWithExecutor(
+                        this.cloneDriver(created),
+                        txClient!,
+                      );
+                    if (!inserted) {
+                      throw new ApiRequestError(
+                        HttpStatus.CONFLICT,
+                        "DRIVER_ALREADY_EXISTS",
+                        "A driver master record already exists for this driver.",
+                        { driverId },
+                      );
+                    }
+                  } catch (error) {
+                    if (!(error instanceof ApiRequestError)) {
+                      repository!.reportPersistenceFailure(
+                        error,
+                        "create_driver",
+                      );
+                    }
+                    throw error;
                   }
-                  throw error;
-                }
-              },
-            }
-          : undefined,
-      );
+                },
+              }
+            : undefined,
+        )
+        .then(
+          (profile) => ({ ok: true as const, profile }),
+          (error: unknown) => ({ ok: false as const, error }),
+        );
       return await this.enqueueDriverMasterWrite(driverId, async () => {
-        const profile = await profileSave;
+        const outcome = await profileSaveOutcome;
+        if (!outcome.ok) {
+          throw outcome.error;
+        }
+        const profile = outcome.profile;
         created.profileUpdatedAt = profile.updatedAt;
         created.deviceBindings = profile.deviceBindings.map((binding) => ({
           ...binding,
@@ -2508,7 +2542,10 @@ export class RegulatoryRegistryService
           );
         }
 
-        if (this.regulatoryRegistryRepository?.isEnabled()) {
+        if (
+          this.regulatoryRegistryRepository?.isEnabled() &&
+          this.shouldRefreshProfileAuthority()
+        ) {
           await this.driverProfileService?.prepareProfileAuthority?.(driverId);
         }
         const driver = this.stageDriverMaster(driverId);
@@ -2556,7 +2593,10 @@ export class RegulatoryRegistryService
       driverId,
       async (workStateRevision) => {
         this.requireDriver(driverId);
-        if (this.regulatoryRegistryRepository?.isEnabled()) {
+        if (
+          this.regulatoryRegistryRepository?.isEnabled() &&
+          this.shouldRefreshProfileAuthority()
+        ) {
           await this.driverProfileService?.prepareProfileAuthority?.(driverId);
         }
         const driver = this.stageDriverMaster(driverId);
@@ -2639,7 +2679,10 @@ export class RegulatoryRegistryService
       driverId,
       async (workStateRevision) => {
         this.requireDriver(driverId);
-        if (this.regulatoryRegistryRepository?.isEnabled()) {
+        if (
+          this.regulatoryRegistryRepository?.isEnabled() &&
+          this.shouldRefreshProfileAuthority()
+        ) {
           await this.driverProfileService?.prepareProfileAuthority?.(driverId);
         }
         const driver = this.stageDriverMaster(driverId);
@@ -4214,7 +4257,7 @@ export class RegulatoryRegistryService
       save = this.enqueueDriverMasterWrite(driverId, async () => {
         // Keep the inherited synchronous local effect and best-effort error
         // policy; defer only storage, using the last committed master fields.
-        if (repository.isEnabled()) {
+        if (repository.isEnabled() && this.shouldRefreshProfileAuthority()) {
           await this.driverProfileService?.prepareProfileAuthority?.(driverId);
         }
         const committed = this.stageDriverMaster(driverId);

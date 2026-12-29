@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -8,10 +9,12 @@ import type {
 
 import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth";
+import { OpsDispatchEventsService } from "../../../apps/api/src/common/ops-dispatch-events.service";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { DriverProfileController } from "../../../apps/api/src/modules/driver-profile/driver-profile.controller";
 import { DriverProfileRepository } from "../../../apps/api/src/modules/driver-profile/driver-profile.repository";
 import { DriverProfileService } from "../../../apps/api/src/modules/driver-profile/driver-profile.service";
+import { RegulatoryRegistryService } from "../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
 import {
   ApiClient,
   ApiClientError,
@@ -1121,6 +1124,199 @@ describe("explicit driver surname production profile capture", () => {
       bindingD2.bindingId,
     );
     expect(driverAfterRace?.deviceBindings).toHaveLength(3);
+  });
+
+  it("reports persisted profile authority status and preserves single-microtask workState persistence without a profile store", async () => {
+    const audit = new AuditNotificationService();
+    const noRepoService = new DriverProfileService(audit);
+    expect(noRepoService.hasPersistedProfileAuthority()).toBe(false);
+
+    const disabledRepo = new DriverProfileRepository({
+      isEnabled: () => false,
+    } as never);
+    const disabledService = new DriverProfileService(audit, disabledRepo);
+    expect(disabledService.hasPersistedProfileAuthority()).toBe(false);
+
+    const enabledRepo = new DriverProfileRepository({
+      isEnabled: () => true,
+    } as never);
+    const enabledService = new DriverProfileService(audit, enabledRepo);
+    expect(enabledService.hasPersistedProfileAuthority()).toBe(true);
+
+    const persistChanges = vi.fn(async () => undefined);
+    const registryRepository = {
+      isEnabled: vi.fn(() => true),
+      loadState: vi.fn(async () => ({
+        vehicles: [],
+        drivers: [
+          {
+            driverId: "drv-sync-workstate",
+            name: "Sync WorkState Driver",
+            supportedServiceBuckets: ["standard_taxi"],
+            workState: "offline",
+            licensesValid: true,
+          },
+        ],
+        supplyPairs: [],
+        contracts: [],
+        policies: [],
+        exclusivities: [],
+      })),
+      persistChanges,
+      reportPersistenceFailure: vi.fn(),
+    };
+    const registryService = new RegulatoryRegistryService(
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      audit,
+      noRepoService,
+      registryRepository as never,
+    );
+    await registryService.onModuleInit();
+
+    const updated = registryService.updateDriverWorkState(
+      "drv-sync-workstate",
+      { workState: "available" },
+    );
+    expect(updated.workState).toBe("available");
+    await Promise.resolve();
+    expect(persistChanges).toHaveBeenCalledTimes(1);
+    expect(persistChanges).toHaveBeenCalledWith(
+      expect.objectContaining({
+        drivers: [
+          expect.objectContaining({
+            driverId: "drv-sync-workstate",
+            workState: "available",
+          }),
+        ],
+      }),
+    );
+  });
+
+  it("captures early createDriver profileSave rejections without emitting unhandledRejection or rejectionHandled", async () => {
+    const driverId = "drv-queued-dup-reject";
+    const audit = new AuditNotificationService();
+    const profileService = new DriverProfileService(audit);
+    let releaseFirstMasterWrite: (() => void) | undefined;
+    const firstWriteBlocked = new Promise<void>((resolve) => {
+      releaseFirstMasterWrite = resolve;
+    });
+    let firstWriteStartedResolve: (() => void) | undefined;
+    const firstWriteStarted = new Promise<void>((resolve) => {
+      firstWriteStartedResolve = resolve;
+    });
+
+    const duplicateError = new ApiRequestError(
+      409,
+      "DRIVER_ALREADY_EXISTS",
+      "A driver master record already exists for this driver.",
+      { driverId },
+    );
+    const upsertSpy = vi
+      .spyOn(profileService, "upsertAdminProfile")
+      .mockRejectedValue(duplicateError);
+
+    let persistCalls = 0;
+    const registryRepository = {
+      isEnabled: vi.fn(() => true),
+      hasDriverCreateTransactionSupport: vi.fn(() => true),
+      withDriverCreateTransaction: vi.fn(
+        async (_id: string, work: (client: unknown) => Promise<unknown>) =>
+          work({}),
+      ),
+      findDriverMasterWithExecutor: vi.fn(async () => null),
+      insertDriverMasterWithExecutor: vi.fn(async () => false),
+      loadState: vi.fn(async () => ({
+        vehicles: [],
+        drivers: [
+          {
+            driverId,
+            name: "Queued Driver",
+            supportedServiceBuckets: ["standard_taxi"],
+            workState: "available",
+            licensesValid: true,
+            lifecycleStatus: "active",
+            licenseExpiry: "2030-12-31T00:00:00.000Z",
+          },
+        ],
+        supplyPairs: [],
+        contracts: [],
+        policies: [],
+        exclusivities: [],
+      })),
+      persistChanges: vi.fn(async () => {
+        persistCalls += 1;
+        if (persistCalls === 1) {
+          firstWriteStartedResolve?.();
+          await firstWriteBlocked;
+        }
+      }),
+      reportPersistenceFailure: vi.fn(),
+    };
+    const registryService = new RegulatoryRegistryService(
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      audit,
+      profileService,
+      registryRepository as never,
+    );
+    await registryService.onModuleInit();
+
+    const unhandled: unknown[] = [];
+    const handled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    const onHandled = (promise: Promise<unknown>) => {
+      handled.push(promise);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    process.on("rejectionHandled", onHandled);
+    try {
+      const renewalPromise = registryService.updateDriverLicenses(
+        driverId,
+        { licenseExpiry: "2031-12-31T00:00:00.000Z" },
+        "req-renew-first",
+      );
+      await firstWriteStarted;
+
+      const duplicateCreatePromise = registryService.createDriver(
+        {
+          driverId,
+          name: "Queued Driver",
+          lifecycleStatus: "active",
+          licensesValid: true,
+        },
+        "req-dup-create",
+      );
+      expect(upsertSpy).toHaveBeenCalledTimes(1);
+
+      // Give the rejected profileSave multiple turns to fire unhandledRejection
+      // while the earlier master write is still holding the queue.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      releaseFirstMasterWrite?.();
+
+      const [renewalResult, duplicateResult] = await Promise.allSettled([
+        renewalPromise,
+        duplicateCreatePromise,
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(renewalResult.status).toBe("fulfilled");
+      if (renewalResult.status === "fulfilled") {
+        expect(renewalResult.value.licenseExpiry).toBe(
+          "2031-12-31T00:00:00.000Z",
+        );
+      }
+      expect(duplicateResult.status).toBe("rejected");
+      if (duplicateResult.status === "rejected") {
+        expect(duplicateResult.reason).toBe(duplicateError);
+      }
+      expect(unhandled).toEqual([]);
+      expect(handled).toEqual([]);
+    } finally {
+      releaseFirstMasterWrite?.();
+      process.off("unhandledRejection", onUnhandled);
+      process.off("rejectionHandled", onHandled);
+    }
   });
 });
 
