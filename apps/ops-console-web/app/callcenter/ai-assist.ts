@@ -56,6 +56,7 @@ export interface AssistTranscriptLine {
 
 export interface AuthoritativeReceiptView {
   operationRef: string;
+  receiptVersion?: number;
   taskRef?: string;
   effect: string;
   status: string;
@@ -106,6 +107,77 @@ export function isReceiptConfirmedSuccess(
   receipt: Pick<AuthoritativeReceiptView, "status">,
 ): boolean {
   return receipt.status === "succeeded";
+}
+
+function isFinalReceipt({ status }: AuthoritativeReceiptView): boolean {
+  return status === "succeeded" || status === "failed" || status === "rejected";
+}
+
+function shouldUpdateReceipt(
+  previous: AuthoritativeReceiptView,
+  next: AuthoritativeReceiptView,
+  acceptSnapshot: boolean,
+): boolean {
+  const before = previous.receiptVersion;
+  const after = next.receiptVersion;
+  const wasFinal = isFinalReceipt(previous);
+  const nowFinal = isFinalReceipt(next);
+
+  if (wasFinal && !nowFinal) return false;
+  if (before !== undefined && after !== undefined && before !== after) {
+    return after > before;
+  }
+  // An intent and its first command receipt can both be v1. A late poll
+  // may finalize that operation without replacing the newer draft.
+  if (before !== undefined && before === after && !wasFinal && nowFinal) {
+    return true;
+  }
+  // Only a current snapshot may advance a receipt without comparable versions.
+  if (!acceptSnapshot) return false;
+  if (wasFinal) {
+    return (
+      before === undefined &&
+      after !== undefined &&
+      previous.status === next.status
+    );
+  }
+  return nowFinal || before === undefined || after !== undefined;
+}
+
+export interface AssistSnapshot {
+  draft: AssistDraftView;
+  receipts: ReadonlyMap<string, AuthoritativeReceiptView>;
+}
+
+/** getDraft reads receipts independently. Remember each operation for this
+ * call, but only render the operations in the accepted snapshot. */
+export function reconcileAssistDraft(
+  current: AssistSnapshot | null,
+  incoming: AssistDraftView,
+  acceptSnapshot: boolean,
+): AssistSnapshot {
+  const previous = current?.draft.callId === incoming.callId ? current : null;
+  const draft = acceptSnapshot || !previous ? incoming : previous.draft;
+  const receipts = new Map(previous?.receipts);
+  for (const next of incoming.authoritativeReceipts ?? []) {
+    const known = receipts.get(next.operationRef);
+    if (
+      known ? shouldUpdateReceipt(known, next, acceptSnapshot) : acceptSnapshot
+    ) {
+      receipts.set(next.operationRef, next);
+    }
+  }
+
+  // A read with no receipts cannot revoke a confirmed result. A non-empty
+  // list can legitimately select a different operation, even on the same task.
+  const visible = draft.authoritativeReceipts?.length
+    ? draft.authoritativeReceipts
+    : previous?.draft.authoritativeReceipts?.filter(isFinalReceipt);
+  if (!visible?.length) return { draft, receipts };
+  const authoritativeReceipts = visible.map(
+    (r) => receipts.get(r.operationRef) ?? r,
+  );
+  return { draft: { ...draft, authoritativeReceipts }, receipts };
 }
 
 export function isMediaHandoffConfirmed(
