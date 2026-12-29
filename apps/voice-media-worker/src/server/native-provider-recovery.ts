@@ -90,9 +90,10 @@ function isOpeningSession(
     replyLanguagePreference?: string | null;
   },
 ) {
-  // V0086 starts at version 1. Before attach the PBX can apply the recording
-  // notice and its answer in order, each costing one control CAS. Both V0106
-  // writers must spend a separate resolveInput CAS before the first snapshot.
+  // V0086 starts at version 1. Before attach the PBX can record the notice
+  // and the caller's answer. Paired recording adds a third event,
+  // recording_disclosure_completed. Each advances the version once. Both
+  // V0106 writers require a separate resolveInput CAS before the first snapshot.
   const sequence = session.lastAppliedControlSequence;
   return (
     validRef(session.voiceSessionId) &&
@@ -103,7 +104,7 @@ function isOpeningSession(
     session.conversationMode === "active" &&
     session.dialogState === "admitted" &&
     ((sequence === 0 && session.mediaState === "connecting") ||
-      ((sequence === 1 || sequence === 2) &&
+      ((sequence === 1 || sequence === 2 || sequence === 3) &&
         session.mediaState === "active")) &&
     session.sessionVersion === 1 + sequence &&
     session.inputEpoch === 0 &&
