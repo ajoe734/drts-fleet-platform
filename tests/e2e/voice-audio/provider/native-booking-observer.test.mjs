@@ -1468,3 +1468,250 @@ test("disposal and cleanup on completion, timeout, abort, and errors", async () 
     ORIGINAL_CREATE_PROJECTION,
   );
 });
+
+test("invalid limits rejected and systemInstruction.parts index is preserved", async () => {
+  for (const badLimits of [null, "bad", [], 42]) {
+    assert.throws(
+      () =>
+        createNativeBookingObserver({
+          projection,
+          transport,
+          limits: badLimits,
+        }),
+      (error) => error?.code === "invalid_observer_limits",
+    );
+  }
+
+  // Real 2-socket flow where the child socket's outbound setup frame has a
+  // non-text parts[0] before parts[1] = judgePrompt. Preserving index prevents
+  // parts[1] from shifting to parts[0], so judgeNativeBooking MUST refuse with
+  // judge_session_unproven.
+  const sockets = [];
+  const proposals = [];
+  let mainToolSchemaSha256;
+  const sessionId = "test-session-parts";
+  const requestId = "6ec71ea7-ca2f-4bce-9127-e5f155151145";
+  const proposalRef = "prop_unit_parts";
+  const confirmation = "test-confirmation-parts";
+  const source = "synthetic-utterance-parts";
+  const judgePrompt = `Synthetic judge for ${proposalRef}`;
+
+  const unsubPin = transport.subscribeNativeProviderObservation(
+    () => {},
+    (s) => {
+      if (
+        s.instructions_kind === "main_dialogue" &&
+        sockets.length === 1 &&
+        !mainToolSchemaSha256
+      ) {
+        mainToolSchemaSha256 = s.tool_schema_sha256;
+      }
+    },
+  );
+  const observer = createNativeBookingObserver({ projection, transport });
+
+  const rawFactory = transport.createHostedNativeVoiceTransportFactory(
+    target,
+    {
+      expiresAt: Date.now() + 60_000,
+      signal: new AbortController().signal,
+      allowsTarget: () => true,
+    },
+    makeSocketClass(sockets),
+    async () => "us-central1",
+  );
+  const call = new GeminiLiveDuplexSession(
+    observer.wrapTransportFactory(rawFactory),
+    {
+      url: transport.hostedNativeVoiceEndpoint(target),
+      voice: "Aoede",
+      headers: { Authorization: "Bearer synthetic" },
+      model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
+      now: fixedNow,
+    },
+  );
+  call.onEvent((e) => {
+    if (e.kind === "tool_proposal") proposals.push(e);
+  });
+
+  try {
+    const connecting = call.connect();
+    await next();
+    const parent = sockets[0];
+    parent.open();
+    await next();
+    parent.frame({ setupComplete: {} });
+    await connecting;
+    unsubPin();
+
+    // Wrap the real child transport hook directly by intercepting the child's
+    // sent setup frame BEFORE the transport hook sees it (simulating a wire
+    // frame whose parts[0] is non-text and parts[1] is judgePrompt).
+    const origCreate = projection.createNativeProviderProjection;
+    let restoreHook = null;
+    projection.createNativeProviderProjection = (prov, obs, obsSess) => {
+      const inner = origCreate(prov, obs, obsSess);
+      return (phase, data) => {
+        if (phase === "sent" && typeof data === "string") {
+          const parsed = JSON.parse(data);
+          if (parsed.setup?.systemInstruction?.parts?.[0]?.text === judgePrompt) {
+            parsed.setup.systemInstruction.parts = [
+              { inlineData: { mimeType: "text/plain", data: "AAAA" } },
+              { text: judgePrompt },
+            ];
+            return inner(phase, JSON.stringify(parsed));
+          }
+        }
+        return inner(phase, data);
+      };
+    };
+    restoreHook = () => {
+      projection.createNativeProviderProjection = origCreate;
+    };
+
+    try {
+      call.requestConfirmationDecision(
+        {
+          requestId,
+          audio: new Uint8Array(160).fill(255),
+          instructions: judgePrompt,
+        },
+        new AbortController().signal,
+      );
+      await next();
+      // Restore the dispatcher before judge() calls dispose(), so dispose()
+      // cleanly uninstalls and restores ORIGINAL_CREATE_PROJECTION.
+      restoreHook();
+      restoreHook = null;
+      const child = sockets[1];
+      child.open();
+      await next();
+      child.frame({ setupComplete: {} });
+      await next();
+      const wireId = "synthetic-wire-parts";
+      child.frame({
+        toolCall: {
+          functionCalls: [
+            {
+              id: wireId,
+              name: "respond_to_confirmation",
+              args: { proposal_ref: proposalRef, decision: "confirm" },
+            },
+          ],
+        },
+      });
+      await next();
+      const p = proposals.find((e) => e.confirmationRequestId === requestId);
+      const appId = `confirmation_${requestId}`;
+      const result = {
+        tool: "respond_to_confirmation",
+        outcome: "ok",
+        data: { decision_status: "confirm" },
+        correlation_ref: `exec_${appId}`,
+      };
+      call.submitToolResult(p.callId, result, false);
+      await next();
+
+      const utterance = {
+        requestId,
+        providerCallId: appId,
+        providerResponseId: p.responseId,
+        providerItemId: p.itemId,
+        sourceUtteranceRef: source,
+        callerLegId: sessionId,
+        confirmationId: confirmation,
+        startedAfterPlaybackSeq: 3,
+        playbackGeneration: 2,
+        echoFiltered: true,
+      };
+      const exchange = {
+        kind: "tool_execution",
+        session_id: sessionId,
+        name: result.tool,
+        statusCode: 200,
+        requestIdHash: h("http-parts"),
+        context: makeContext({
+          sessionId,
+          callId: appId,
+          responseId: p.responseId,
+          utterance,
+          source,
+        }),
+        decision: "confirm",
+        data: result,
+      };
+      const readback = {
+        kind: "confirmation_readback",
+        session_id: sessionId,
+        confirmation_id: confirmation,
+        statusCode: 200,
+        requestIdHash: h("http-readback-parts"),
+        data: { armed: true, playback_sequence: 3, playback_generation: 2 },
+      };
+
+      await assertRejectsCode(
+        () =>
+          observer.judge({
+            approved: makeApproved(mainToolSchemaSha256),
+            buildInstructions: buildMainDialogueSystemInstructions,
+            voiceSessionId: sessionId,
+            observeApi: async () => ({
+              api: {
+                sha: {
+                  sha_mismatch_detected: false,
+                  last_observed_api_sha: CANDIDATE_SHA,
+                },
+                admissions: [
+                  {
+                    kind: "pbx_admission",
+                    status_code: 200,
+                    admitted_session_sha256: h(sessionId),
+                  },
+                ],
+                requests: [1],
+                executions: [makeExecution({ sessionId, exchange })],
+              },
+              exchanges: [readback, exchange],
+            }),
+            observeReadback: async () => ({
+              judgePromptSha256: h(judgePrompt),
+              armed: {
+                session: sessionId,
+                callerLegId: sessionId,
+                proposalRef,
+                confirmation,
+                requestId,
+                sourceUtteranceRef: source,
+                generation: 2,
+                sequence: 3,
+                ack: { ...readback, data: { ...readback.data } },
+              },
+              judgment: { ...utterance, decision: "confirm", confirmationId: confirmation },
+            }),
+            observeSlot: async () => ({
+              voice_session_id: sessionId,
+              proposal_ref: proposalRef,
+              confirmation_id: confirmation,
+              playback_generation: 2,
+              armed_after_playback_seq: "3",
+              decision: "confirm",
+              state: "consumed",
+              receipt_status: "succeeded",
+              order_id: "test-order-parts",
+            }),
+          }),
+        "judge_session_unproven",
+      );
+    } finally {
+      restoreHook?.();
+    }
+  } finally {
+    call.terminate();
+    observer.dispose();
+    unsubPin();
+  }
+  assert.equal(
+    projection.createNativeProviderProjection,
+    ORIGINAL_CREATE_PROJECTION,
+  );
+});

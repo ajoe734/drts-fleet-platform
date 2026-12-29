@@ -47,6 +47,9 @@ const installedByProjection = new WeakMap();
 let activeFactoryObserver = null;
 
 function validateLimits(overrides) {
+  if (overrides !== undefined && !isObject(overrides)) {
+    throw new NativeBookingObserverError("invalid_observer_limits");
+  }
   const merged = { ...DEFAULT_OBSERVER_LIMITS, ...(overrides ?? {}) };
   for (const key of Object.keys(DEFAULT_OBSERVER_LIMITS)) {
     const value = merged[key];
@@ -91,9 +94,11 @@ function projectSetup(setup) {
     Array.isArray(setup.systemInstruction.parts)
   ) {
     projected.systemInstruction = {
-      parts: setup.systemInstruction.parts
-        .filter((part) => isObject(part) && typeof part.text === "string")
-        .map((part) => ({ text: part.text })),
+      parts: setup.systemInstruction.parts.map((part) =>
+        isObject(part) && typeof part.text === "string"
+          ? { text: part.text }
+          : {},
+      ),
     };
   }
   if (
@@ -424,7 +429,7 @@ export function createNativeBookingObserver(options = {}) {
   const isActive = () => !disposed && terminatedReason === null;
 
   const recordFailure = (code) => {
-    if (disposed) return;
+    if (!isActive()) return;
     if (failures.length < limits.maxEvents) {
       failures.push(code);
     }
