@@ -7,7 +7,6 @@ import type {
   DriverProfileBankAccount,
   DriverProfileEmergencyContact,
   DriverProfileRecord,
-  UpdateDriverProfileCommand,
 } from "@drts/contracts";
 
 import { ApiRequestError } from "../../common/api-envelope";
@@ -247,6 +246,21 @@ export class DriverProfileService implements OnModuleInit {
           `${missingField} is required for driver profile.`,
           { field: missingField },
         );
+      }
+      const omittedRelationshipWithFullNameAndPhone =
+        emergencyPatch !== undefined &&
+        emergencyPatch !== null &&
+        !requiresExistingEmergencyContact &&
+        emergencyPatch.relationship === undefined;
+      if (
+        omittedRelationshipWithFullNameAndPhone &&
+        current.emergencyContact?.relationship != null &&
+        this.repository?.isEnabled()
+      ) {
+        const stored = await this.repository.findByDriverId(driverId);
+        if (stored) {
+          current = stored;
+        }
       }
       const nextEmergencyContact =
         emergencyPatch === undefined

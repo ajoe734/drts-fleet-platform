@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { readdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { ApiClient } from "@drts/api-client";
 import type { DriverProfileRecord, DriverSettings } from "@drts/contracts";
@@ -47,11 +48,15 @@ import {
 } from "../sr-accept-001/partner-fare-invoice-fixture";
 
 // Hosted CI runs with GITHUB_ACTIONS=true and DATABASE_URL; local VM
-// verification explicitly opts in with C060_ALLOW_LOCAL_PG=true.
-const hosted =
-  (process.env.GITHUB_ACTIONS === "true" ||
+// verification explicitly opts in with C060_ALLOW_LOCAL_PG=true or
+// C060_TEST_DATABASE_URL. Never write test data to the control database.
+const baseDatabaseUrl =
+  process.env.C060_TEST_DATABASE_URL ??
+  ((process.env.GITHUB_ACTIONS === "true" ||
     process.env.C060_ALLOW_LOCAL_PG === "true") &&
-  Boolean(process.env.DATABASE_URL);
+  process.env.DATABASE_URL
+    ? process.env.DATABASE_URL
+    : undefined);
 
 const { EventEmitter2 } = createRequire(resolve("apps/api/package.json"))(
   "eventemitter2",
@@ -72,12 +77,13 @@ function expectDriverSettings(value: unknown): DriverSettings {
 }
 
 async function createInstance(
+  connectionString: string,
   driverId: string,
   label: string,
   options: { maxPoolSize?: number; connectionTimeoutMillis?: number } = {},
 ) {
   const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
+    connectionString,
     connectionTimeoutMillis: options.connectionTimeoutMillis ?? 5_000,
     statement_timeout: 10_000,
     max: options.maxPoolSize ?? 1,
@@ -197,7 +203,8 @@ async function runDispatchAndStatementJourney(
   driverId: string,
   expectedDelivered: boolean,
   periodMonth: "2026-09" | "2026-10" = "2026-09",
-) {
+): Promise<{ feeVersion: string }> {
+  const feeVersion = `c060-fee-${periodMonth}-${randomUUID().slice(0, 8)}`;
   const initialIds = new Set(
     audit.listNotifications().map((item) => item.notificationId),
   );
@@ -305,7 +312,7 @@ async function runDispatchAndStatementJourney(
 
     await billing.publishDriverFeePlan({
       planName: "C060 Fixture",
-      version: `qa-15-${periodMonth}`,
+      version: feeVersion,
       serviceFeeBps: 1500,
       reimbursementMode: "platform_funded",
     });
@@ -436,22 +443,91 @@ async function runDispatchAndStatementJourney(
     expect(
       recent().filter((item) => item.notificationId === opsNotice.notificationId),
     ).toHaveLength(1);
+    return { feeVersion };
   } finally {
     vi.useRealTimers();
     vi.unstubAllGlobals();
   }
 }
 
-describe.skipIf(!hosted)(
+describe.skipIf(!baseDatabaseUrl)(
   "C060 driver settings, profile readback, and notification delivery (PostgreSQL)",
   () => {
+    let controlPool: InstanceType<typeof Pool> | undefined;
+    let tempDbName: string | undefined;
+    let isolatedDatabaseUrl: string | undefined;
+
+    beforeAll(async () => {
+      const local = new URL(baseDatabaseUrl!);
+      expect(["localhost", "127.0.0.1"]).toContain(local.hostname);
+      controlPool = new Pool({
+        connectionString: local.href,
+        connectionTimeoutMillis: 5_000,
+        statement_timeout: 30_000,
+        max: 1,
+      });
+      const name = `c060_${randomUUID().replaceAll("-", "")}`;
+      await controlPool.query(`CREATE DATABASE "${name}"`);
+      tempDbName = name;
+      try {
+        local.pathname = `/${name}`;
+        isolatedDatabaseUrl = local.href;
+        const migratePool = new Pool({
+          connectionString: isolatedDatabaseUrl,
+          connectionTimeoutMillis: 5_000,
+          statement_timeout: 30_000,
+          max: 1,
+        });
+        try {
+          const migrations = (await readdir("infra/migrations"))
+            .filter((file) => /^V\d+[A-Z]?__.*\.sql$/.test(file))
+            .sort();
+          for (const file of migrations) {
+            await migratePool.query(
+              await readFile(`infra/migrations/${file}`, "utf8"),
+            );
+          }
+        } finally {
+          await migratePool.end();
+        }
+      } catch (error) {
+        isolatedDatabaseUrl = undefined;
+        try {
+          await controlPool.query(`DROP DATABASE "${name}"`);
+        } finally {
+          tempDbName = undefined;
+          await controlPool.end();
+          controlPool = undefined;
+        }
+        throw error;
+      }
+    }, 90_000);
+
+    afterAll(async () => {
+      try {
+        if (tempDbName && controlPool) {
+          await controlPool.query(`DROP DATABASE "${tempDbName}"`);
+        }
+      } finally {
+        tempDbName = undefined;
+        isolatedDatabaseUrl = undefined;
+        await controlPool?.end();
+        controlPool = undefined;
+      }
+    }, 30_000);
+
     it(
       "reads authoritative notificationsEnabled and profile name across instances for dispatch and statements",
       async () => {
         const driverId = `drv-c060-pg-${randomUUID()}`;
+        const createdFeeVersions: string[] = [];
         const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
         const spawn = async (label: string) => {
-          const instance = await createInstance(driverId, label);
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            driverId,
+            label,
+          );
           instances.push(instance);
           return instance;
         };
@@ -488,13 +564,14 @@ describe.skipIf(!hosted)(
           expect(peerSettings.notificationsEnabled).toBe(false);
           expect(dbAfterOff.s.notificationsEnabled).toBe(false);
 
-          await runDispatchAndStatementJourney(
+          const firstJourney = await runDispatchAndStatementJourney(
             warmPeer.database,
             warmPeer.audit,
             driverId,
             false,
             "2026-09",
           );
+          createdFeeVersions.push(firstJourney.feeVersion);
 
           // Instance C boots while notificationsEnabled is false.
           const optedOutPeer = await spawn("C");
@@ -510,13 +587,14 @@ describe.skipIf(!hosted)(
           });
 
           // Stale-cache Instance C delivers both notices once re-enabled.
-          await runDispatchAndStatementJourney(
+          const secondJourney = await runDispatchAndStatementJourney(
             optedOutPeer.database,
             optedOutPeer.audit,
             driverId,
             true,
             "2026-10",
           );
+          createdFeeVersions.push(secondJourney.feeVersion);
 
           // Fresh Instance D reads back the same name and enabled preference.
           const fresh = await spawn("D");
@@ -535,9 +613,12 @@ describe.skipIf(!hosted)(
               "DELETE FROM billing.phase1_reimbursement_batches WHERE driver_id = $1",
               [driverId],
             );
-            await instances[0].database.query(
-              "DELETE FROM billing.phase1_driver_fee_plans WHERE version LIKE 'qa-15%'",
-            );
+            if (createdFeeVersions.length > 0) {
+              await instances[0].database.query(
+                "DELETE FROM billing.phase1_driver_fee_plans WHERE version = ANY($1::text[])",
+                [createdFeeVersions],
+              );
+            }
             await instances[0].database.query(
               `DELETE FROM ops.idempotency_records
                WHERE scope = 'billing:driver-statement:success-fanout'
@@ -577,7 +658,11 @@ describe.skipIf(!hosted)(
         const driverId = `drv-c060-pg-${randomUUID()}`;
         const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
         const spawn = async (label: string) => {
-          const instance = await createInstance(driverId, label);
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            driverId,
+            label,
+          );
           instances.push(instance);
           return instance;
         };
@@ -732,24 +817,25 @@ describe.skipIf(!hosted)(
       async () => {
         const feeVersion = `c060-f1-${randomUUID().slice(0, 8)}`;
         const poolOne = new Pool({
-          connectionString: process.env.DATABASE_URL,
+          connectionString: isolatedDatabaseUrl!,
           connectionTimeoutMillis: 2_000,
           statement_timeout: 10_000,
           max: 1,
         });
         const poolSix = new Pool({
-          connectionString: process.env.DATABASE_URL,
+          connectionString: isolatedDatabaseUrl!,
           connectionTimeoutMillis: 2_000,
           statement_timeout: 10_000,
           max: 6,
         });
         const dbOne = new DatabaseService(poolOne);
         const dbSix = new DatabaseService(poolSix);
+        const singleDriverId = `drv-c060-f1-single-${randomUUID().slice(0, 8)}`;
         const concurrentDriverIds = Array.from(
           { length: 6 },
           (_, index) => `drv-c060-f1-${index}-${randomUUID().slice(0, 8)}`,
         );
-        const touchedDrivers = ["drv-demo-001", ...concurrentDriverIds];
+        const touchedDrivers = [singleDriverId, ...concurrentDriverIds];
 
         try {
           // Part A: max=1 pool must not deadlock/time out and must deliver 1/1 for opt-in driver.
@@ -759,7 +845,7 @@ describe.skipIf(!hosted)(
             new DriverSettingsRepository(dbOne),
           );
           await settingsOne.onModuleInit();
-          await settingsOne.updateSettings("drv-demo-001", {
+          await settingsOne.updateSettings(singleDriverId, {
             notificationsEnabled: true,
           });
           const billingOne = new BillingSettlementService(
@@ -775,10 +861,36 @@ describe.skipIf(!hosted)(
             serviceFeeBps: 1500,
             reimbursementMode: "platform_funded",
           });
+          await billingOne.handleOwnedMobilityTripCompleted({
+            orderId: `ord-${singleDriverId}`,
+            tenantId: TENANT,
+            driverId: singleDriverId,
+            completedAt: "2026-03-15T01:45:00.000Z",
+            grossEarning: { currency: "TWD", amountMinor: 50000 },
+            subsidy: { currency: "TWD", amountMinor: 0 },
+            platformFundedDiscount: { currency: "TWD", amountMinor: 0 },
+            pricingVersionSnapshot: "qa-v1",
+            orderSource: "portal",
+            eligibleForTenantInvoice: true,
+            eligibleForDriverStatement: true,
+            serviceBucket: "business_dispatch",
+            businessDispatchSubtype: "enterprise_dispatch",
+            costCenterCode: null,
+            riderId: null,
+            partnerId: null,
+            partnerProgramId: null,
+            partnerEntrySlug: null,
+            eligibilityVerificationId: null,
+            issuerAuthorizationRef: null,
+            benefitReference: null,
+            serviceProduct: "enterprise_dispatch",
+            tenantServiceProgramId: null,
+            sourcePlatform: "portal",
+          } as never);
 
           const firstRun = await billingOne.generateDriverStatements({
             periodMonth: "2026-03",
-            driverId: "drv-demo-001",
+            driverId: singleDriverId,
           });
           expect(firstRun.items).toHaveLength(1);
           expect(
@@ -788,13 +900,13 @@ describe.skipIf(!hosted)(
                 (item) =>
                   item.channel === "driver_task" &&
                   item.title === "Driver statement generated" &&
-                  item.message.includes("drv-demo-001"),
+                  item.message.includes(singleDriverId),
               ),
           ).toHaveLength(1);
 
           const retryRun = await billingOne.generateDriverStatements({
             periodMonth: "2026-03",
-            driverId: "drv-demo-001",
+            driverId: singleDriverId,
           });
           expect(retryRun.items).toHaveLength(1);
           expect(
@@ -804,7 +916,7 @@ describe.skipIf(!hosted)(
                 (item) =>
                   item.channel === "driver_task" &&
                   item.title === "Driver statement generated" &&
-                  item.message.includes("drv-demo-001"),
+                  item.message.includes(singleDriverId),
               ),
           ).toHaveLength(1);
 
@@ -937,9 +1049,14 @@ describe.skipIf(!hosted)(
         const driverId = `drv-c060-f2-${randomUUID().slice(0, 8)}`;
         const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
         const spawn = async (label: string, maxPoolSize = 2) => {
-          const instance = await createInstance(driverId, label, {
-            maxPoolSize,
-          });
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            driverId,
+            label,
+            {
+              maxPoolSize,
+            },
+          );
           instances.push(instance);
           return instance;
         };
@@ -1061,7 +1178,11 @@ describe.skipIf(!hosted)(
         const driverId = `drv-c060-f3-${randomUUID().slice(0, 8)}`;
         const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
         const spawn = async (label: string) => {
-          const instance = await createInstance(driverId, label);
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            driverId,
+            label,
+          );
           instances.push(instance);
           return instance;
         };
@@ -1165,6 +1286,262 @@ describe.skipIf(!hosted)(
           expect(clearCmd).toEqual({ emergencyContact: null });
           const finalAck = await instanceA.client.updateDriverProfile(clearCmd);
           expect(finalAck.emergencyContact).toBeNull();
+          expect(
+            (await instanceC.client.getDriverProfile()).emergencyContact,
+          ).toBeNull();
+        } finally {
+          if (instances[0]) {
+            await instances[0].database.query(
+              "DELETE FROM ops.phase1_driver_profiles WHERE driver_id = $1",
+              [driverId],
+            );
+            await instances[0].database.query(
+              "DELETE FROM ops.phase1_driver_settings WHERE driver_id = $1",
+              [driverId],
+            );
+          }
+          for (const instance of instances) {
+            await instance.close();
+          }
+        }
+      },
+      60_000,
+    );
+
+    it(
+      "does not resurrect deleted emergencyContact.relationship when warm or cold instances submit name and phone only",
+      async () => {
+        const driverId = `drv-c060-ec-rel-${randomUUID().slice(0, 8)}`;
+        const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
+        const spawn = async (label: string) => {
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            driverId,
+            label,
+            { maxPoolSize: 1 },
+          );
+          instances.push(instance);
+          return instance;
+        };
+        try {
+          const instanceA = await spawn("A");
+          await instanceA.client.createDriverProfile({
+            name: "QA Driver",
+            emergencyContact: {
+              name: "QA Before",
+              phone: "tel-1",
+              relationship: "friend",
+            },
+          });
+
+          const instanceB = await spawn("B");
+          const before = profileValuesFromRecord(
+            await instanceB.client.getDriverProfile(),
+          );
+          expect(before).toMatchObject({
+            emergencyName: "QA Before",
+            emergencyPhone: "tel-1",
+            emergencyRelationship: "friend",
+          });
+
+          // A clears emergencyContact and confirms null.
+          expect(
+            (await instanceA.client.updateDriverProfile({ emergencyContact: null }))
+              .emergencyContact,
+          ).toBeNull();
+          expect(
+            (await instanceA.client.getDriverProfile()).emergencyContact,
+          ).toBeNull();
+
+          // Warm stale form B edits only name and phone; relationship stays untouched.
+          const edited = {
+            ...before,
+            emergencyName: "QA New",
+            emergencyPhone: "tel-2",
+          };
+          expect(validateProfileValues(edited, before)).toEqual({});
+          const cmd = buildProfileCommand(edited, before);
+          expect(cmd).toEqual({
+            emergencyContact: { name: "QA New", phone: "tel-2" },
+          });
+
+          const warmAck = await instanceB.client.updateDriverProfile(cmd);
+          expect(warmAck.emergencyContact).toEqual({
+            name: "QA New",
+            phone: "tel-2",
+            relationship: null,
+          });
+          const instanceC = await spawn("C");
+          expect(
+            (await instanceC.client.getDriverProfile()).emergencyContact,
+          ).toEqual({
+            name: "QA New",
+            phone: "tel-2",
+            relationship: null,
+          });
+
+          // Clear again and verify cold instance matches warm instance identically.
+          await instanceA.client.updateDriverProfile({ emergencyContact: null });
+          const coldD = await spawn("D");
+          const coldAck = await coldD.client.updateDriverProfile(cmd);
+          expect(coldAck.emergencyContact).toEqual({
+            name: "QA New",
+            phone: "tel-2",
+            relationship: null,
+          });
+          expect(
+            (await instanceC.client.getDriverProfile()).emergencyContact,
+          ).toEqual({
+            name: "QA New",
+            phone: "tel-2",
+            relationship: null,
+          });
+
+          // Concurrent TOCTOU race: A clears between B's findByDriverId and upsert.
+          await instanceA.client.updateDriverProfile({
+            emergencyContact: {
+              name: "QA Before",
+              phone: "tel-1",
+              relationship: "friend",
+            },
+          });
+          await instanceB.client.getDriverProfile();
+          const bRepo = (
+            instanceB.profileService as unknown as {
+              repository: DriverProfileRepository;
+            }
+          ).repository;
+          const originalFind = bRepo.findByDriverId.bind(bRepo);
+          let clearedDuringRace = false;
+          const findSpy = vi
+            .spyOn(bRepo, "findByDriverId")
+            .mockImplementation(async (targetDriverId: string) => {
+              const found = await originalFind(targetDriverId);
+              if (!clearedDuringRace && targetDriverId === driverId) {
+                clearedDuringRace = true;
+                await instanceA.client.updateDriverProfile({
+                  emergencyContact: null,
+                });
+              }
+              return found;
+            });
+          try {
+            const raceAck = await instanceB.client.updateDriverProfile({
+              emergencyContact: {
+                name: "QA Race",
+                phone: "tel-race",
+              } as never,
+            });
+            expect(clearedDuringRace).toBe(true);
+            expect(raceAck.emergencyContact).toEqual({
+              name: "QA Race",
+              phone: "tel-race",
+              relationship: null,
+            });
+          } finally {
+            findSpy.mockRestore();
+          }
+          expect(
+            (await instanceC.client.getDriverProfile()).emergencyContact,
+          ).toEqual({
+            name: "QA Race",
+            phone: "tel-race",
+            relationship: null,
+          });
+
+          // Existing relationship is preserved when NOT cleared (warm + cold).
+          await instanceA.client.updateDriverProfile({
+            emergencyContact: {
+              name: "QA Before",
+              phone: "tel-1",
+              relationship: "friend",
+            },
+          });
+          await instanceB.client.getDriverProfile();
+          await instanceA.client.updateDriverProfile({
+            emergencyContact: {
+              name: "QA Before",
+              phone: "tel-1",
+              relationship: "sibling",
+            },
+          });
+          const warmPreserved = await instanceB.client.updateDriverProfile({
+            emergencyContact: {
+              name: "QA Preserved",
+              phone: "tel-2",
+            } as never,
+          });
+          expect(warmPreserved.emergencyContact).toEqual({
+            name: "QA Preserved",
+            phone: "tel-2",
+            relationship: "sibling",
+          });
+          const coldE = await spawn("E");
+          const coldPreserved = await coldE.client.updateDriverProfile({
+            emergencyContact: {
+              name: "QA Preserved Cold",
+              phone: "tel-3",
+            } as never,
+          });
+          expect(coldPreserved.emergencyContact).toEqual({
+            name: "QA Preserved Cold",
+            phone: "tel-3",
+            relationship: "sibling",
+          });
+
+          // Explicit relationship clear and full contact clear.
+          const relCleared = await instanceB.client.updateDriverProfile({
+            emergencyContact: { relationship: null } as never,
+          });
+          expect(relCleared.emergencyContact).toEqual({
+            name: "QA Preserved Cold",
+            phone: "tel-3",
+            relationship: null,
+          });
+          await instanceA.client.updateDriverProfile({
+            emergencyContact: {
+              name: "QA Preserved Cold",
+              phone: "tel-3",
+              relationship: "sibling",
+            },
+          });
+          const explicitNullRel = await instanceB.client.updateDriverProfile({
+            emergencyContact: {
+              name: "QA Explicit",
+              phone: "tel-4",
+              relationship: null,
+            },
+          });
+          expect(explicitNullRel.emergencyContact).toEqual({
+            name: "QA Explicit",
+            phone: "tel-4",
+            relationship: null,
+          });
+          expect(
+            (await instanceA.client.updateDriverProfile({ emergencyContact: null }))
+              .emergencyContact,
+          ).toBeNull();
+
+          // Conflict regression after clear: warm throws 409 conflict, cold throws 400 invalid.
+          await expect(
+            instanceB.profileController.updateProfile(
+              instanceB.person,
+              { emergencyContact: { relationship: "cousin" } as never },
+              "c060-ec-rel-warm-conflict",
+            ),
+          ).rejects.toMatchObject({
+            code: "DRIVER_PROFILE_EMERGENCY_CONTACT_CONFLICT",
+          });
+          const coldF = await spawn("F");
+          await expect(
+            coldF.profileController.updateProfile(
+              coldF.person,
+              { emergencyContact: { relationship: "cousin" } as never },
+              "c060-ec-rel-cold-invalid",
+            ),
+          ).rejects.toMatchObject({
+            code: "INVALID_DRIVER_PROFILE",
+          });
           expect(
             (await instanceC.client.getDriverProfile()).emergencyContact,
           ).toBeNull();

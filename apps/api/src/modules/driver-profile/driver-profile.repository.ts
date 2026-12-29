@@ -110,7 +110,11 @@ export class DriverProfileRepository {
           updatedAtSql = `CASE WHEN jsonb_typeof(ops.phase1_driver_profiles.record->'emergencyContact') = 'object' THEN EXCLUDED.updated_at ELSE ops.phase1_driver_profiles.updated_at END`;
           recordSql = `CASE WHEN jsonb_typeof(ops.phase1_driver_profiles.record->'emergencyContact') = 'object' THEN (${topMerge}) || jsonb_build_object('emergencyContact', ${mergedEc}) ELSE ops.phase1_driver_profiles.record END`;
         } else {
-          recordSql = `(${topMerge}) || jsonb_build_object('emergencyContact', CASE WHEN jsonb_typeof(ops.phase1_driver_profiles.record->'emergencyContact') = 'object' THEN ${mergedEc} ELSE EXCLUDED.record->'emergencyContact' END)`;
+          const clearedFallbackEc =
+            ecPatch.relationship === undefined
+              ? `((EXCLUDED.record->'emergencyContact') || '{"relationship":null}'::jsonb)`
+              : `EXCLUDED.record->'emergencyContact'`;
+          recordSql = `(${topMerge}) || jsonb_build_object('emergencyContact', CASE WHEN jsonb_typeof(ops.phase1_driver_profiles.record->'emergencyContact') = 'object' THEN ${mergedEc} ELSE ${clearedFallbackEc} END)`;
         }
       } else {
         const fields: (keyof DriverProfileUpdatePatch)[] = [
