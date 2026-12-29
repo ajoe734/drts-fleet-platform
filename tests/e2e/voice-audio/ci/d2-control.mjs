@@ -33,10 +33,10 @@ import {
 import { preflightD2Ledger } from "./d2-ledger.mjs";
 
 // The protected in-process dispatch consumes JSON directly. Each budget
-// covers a whole snapshot. The workflow's secret limit applies separately.
-const maxMaterialBytes = 96 * 1024;
-const maxReceiptBytes = 16 * 1024;
-const maxStagedBytes = 192 * 1024;
+// covers a whole snapshot, including all previous attempts.
+export const maxMaterialBytes = 96 * 1024;
+export const maxReceiptBytes = 16 * 1024;
+export const maxStagedBytes = 192 * 1024;
 const maxAge = MAX_READBACK_AGE_SECONDS * 1000;
 const need = (ok) => check(ok, "controller", "unverified");
 const supplied = (value) => need(value !== undefined);
@@ -85,21 +85,37 @@ const ratesShape = shape({
   pricing: shape({ sha256: hash, validFrom: timestamp, validUntil: timestamp }),
 });
 
-function checkWorkflow(env, { candidateSha, controllerSha, run }) {
-  shape({
-    GITHUB_REPOSITORY: oneOf("ajoe734/drts-fleet-platform"),
-    GITHUB_EVENT_NAME: oneOf("workflow_dispatch"),
-    GITHUB_REF: oneOf("refs/heads/main"),
-    GITHUB_REF_PROTECTED: oneOf("true"),
-    GITHUB_SHA: oneOf(controllerSha),
-    GITHUB_RUN_ID: oneOf(String(run.runId)),
-    GITHUB_RUN_ATTEMPT: oneOf(String(run.attempt)),
-    CANDIDATE_SHA: oneOf(candidateSha),
-    CHECKOUT_SHA: oneOf(candidateSha),
-    PROFILE: oneOf(LIVE),
-    GH_TOKEN: (token) => need(typeof token === "string" && token.trim() !== ""),
-  })(env, "workflow");
-  need(![candidateSha, controllerSha].includes("0".repeat(40)));
+const workflowFields = {
+  GITHUB_REPOSITORY: oneOf("ajoe734/drts-fleet-platform"),
+  GITHUB_EVENT_NAME: oneOf("workflow_dispatch"),
+  GITHUB_REF: oneOf("refs/heads/main"),
+  GITHUB_REF_PROTECTED: oneOf("true"),
+  GITHUB_SHA: commitSha,
+  GITHUB_RUN_ID: (id) => {
+    positive(Number(id), "runId");
+    need(String(Number(id)) === id);
+  },
+  GITHUB_RUN_ATTEMPT: oneOf("1"),
+  CANDIDATE_SHA: commitSha,
+  CHECKOUT_SHA: commitSha,
+  PROFILE: oneOf(LIVE),
+  GH_TOKEN: (token) =>
+    need(typeof token === "string" && /^[!-~]+$/u.test(token)),
+};
+
+function checkWorkflow(env) {
+  shape(workflowFields)(env, "workflow");
+  need(env.CANDIDATE_SHA === env.CHECKOUT_SHA);
+  need(![env.CANDIDATE_SHA, env.GITHUB_SHA].includes("0".repeat(40)));
+}
+
+// The protected reader validates the same eleven fields before the first GET.
+export function selectD2Workflow(env) {
+  const workflow = Object.fromEntries(
+    Object.keys(workflowFields).map((key) => [key, env[key]]),
+  );
+  checkWorkflow(workflow);
+  return workflow;
 }
 
 function checkBindings(plan, grant, deployment, rates) {
@@ -387,6 +403,7 @@ export async function preflightD2Control(workflow, sources) {
   let reason = "invalid_control";
   try {
     const env = structuredClone(workflow);
+    checkWorkflow(env);
     const { clock: time = () => new Date().toISOString(), get: transport } =
       sources;
     need(typeof transport === "function");
@@ -394,7 +411,11 @@ export async function preflightD2Control(workflow, sources) {
     const { observe, fresh, clock } = reads;
     const plan = observe(await sources.readPlan());
     planShape(plan, "plan");
-    checkWorkflow(env, plan);
+    need(
+      plan.candidateSha === env.CANDIDATE_SHA &&
+        plan.controllerSha === env.GITHUB_SHA &&
+        String(plan.run.runId) === env.GITHUB_RUN_ID,
+    );
     reason = "unverified_materials";
     const grant = observe(await sources.readGrant());
     grantShape(grant, "grant");
@@ -437,6 +458,13 @@ export async function preflightD2Control(workflow, sources) {
       const bytes = spend.receipts.get(settlementReceipt?.uri);
       if (bytes) need(bytes.equals(manifestBytes(record)));
     }
+
+    // The ledger walk can take many requests. Recheck the grant before the
+    // final dispatch measures the remaining authorization and price windows.
+    reason = "grant_changed";
+    const current = observe(await sources.readGrant());
+    grantShape(current, "grant");
+    need(isDeepStrictEqual(current, { ...grant, readAt: current.readAt }));
 
     reason = "unsafe_control";
     const D2_CONTROL = stage(provider, { ...control, spend });

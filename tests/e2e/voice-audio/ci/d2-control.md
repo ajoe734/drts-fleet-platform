@@ -2,7 +2,7 @@
 
 `VOICE-E2E-CI-001-DEV-28` 處理 F20 的授權與計費安全。起點為 `origin/dev` 的 `2dff6029656906f347b1b182418409f889e2d6b8`。依 [#3885 驗收矩陣](../../../../docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md) 和 [#4072 C16](../../../../docs/03-runbooks/project-supervisor-continuation-20261216.md#c16)，本卡只驗離線契約。86 案與 77 項 D2 義務均未改動。
 
-[preflightD2Control](d2-control.mjs) 讀取獨立來源，先經 [DEV-27](d2-ledger.md) 查全歷史，再把同批材料交給 [preflightD2Dispatch](d2-approval.mjs)。成功只回傳該函式的 `{ok: true, json}`。摘要內的 `liveAuthorized` 永遠是 `false`，`livePasses` 永遠是 0。失敗只有固定代碼與零授權、零通過。程式沒有 CLI、預設網路、檔案輸出、簽發、核准或預留操作。
+[preflightD2Control](d2-control.mjs) 讀取獨立來源，先經 [DEV-27](d2-ledger.md) 查全歷史，再把同批材料交給 [preflightD2Dispatch](d2-approval.mjs)。成功只回傳該函式的 `{ok: true, json}`。摘要內的 `liveAuthorized` 永遠是 `false`，`livePasses` 永遠是 0。失敗只有固定代碼與零授權、零通過。函式本身沒有預設網路、檔案輸出、簽發、核准或預留操作。[run.mjs](../run.mjs) 的受保護預檢使用[獨立唯讀來源](d2-sources.md)。
 
 ## 呼叫與信任來源
 
@@ -44,13 +44,13 @@ if (!result.ok) throw new Error(result.reason);
 
 1. 等候使用者本人核准時只保留獨立鎖定的版本與授權索引。受保護工作獲放行後，才重新讀取各來源、GitHub 全部歷史與每次 attempt、收據與費率。開始時間、每份讀回及可用的 HTTP Date 到最終檢查均不得超過五分鐘。過期或時鐘倒退即停止，必須重新取證，不能只刷新時間戳。
 2. DEV-27 只回傳判斷結果。控制端以私有快照留住那次驗過的紀錄、pins 和收據，從 pins 投影 `spend.runs`，加上當次執行。缺結算證據保留全額。單次上限 US$5，累計 US$20，當次以核准上限計。
-3. 依 [手動預檢](d2-approval.md#手動預檢) 在記憶體組裝 `{provider, control}`。兩個 Map 轉為標準 base64 配對清單，檢查解碼內容、欄位與序列化結果。直接呼叫正式 dispatch，讓它重新取得本人核准歷史、環境設定與時間，核對 policy 摘要、已花、當次上限和餘額。不得列印或保存原文、例外、GitHub 回應或傳入的憑證。
+3. 帳本核對後再讀一次授權索引，除讀取時間外必須完全一致，撤銷或替換回 `grant_changed`。依 [手動預檢](d2-approval.md#手動預檢) 在記憶體組裝 `{provider, control}`。兩個 Map 轉為標準 base64 配對清單，檢查解碼內容、欄位與序列化結果。直接呼叫正式 dispatch，讓它重新取得本人核准歷史、環境設定與時間，核對 policy 摘要、已花、當次上限和餘額。不得列印或保存原文、例外、GitHub 回應或傳入的憑證。
 
 ### 單一 secret 與程序內預檢
 
-[現有工作流程](../../../../.github/workflows/voice-audio-e2e.yml) 把一個環境 secret 交給 [run.mjs](../run.mjs)。這條路徑仍受 **48 KiB（49,152 bytes）** 限制。[套件驗證器](../asterisk/isolated/verify_pbx.py) 鎖定的 `drts-build.json` 原件為 57,222 bytes，單獨轉成 base64 已有 76,296 bytes。即使沒有 trace 與歷史，這次測試的完整輸入也有 85,053 bytes，無法放進該 secret。
+[工作流程](../../../../.github/workflows/voice-audio-e2e.yml) 原本把一個環境 secret 交給 [run.mjs](../run.mjs)。舊路徑受 **48 KiB（49,152 bytes）** 限制。[套件驗證器](../asterisk/isolated/verify_pbx.py) 鎖定的 `drts-build.json` 原件為 57,222 bytes，單獨轉成 base64 已有 76,296 bytes。即使沒有 trace 與歷史，這次測試的完整輸入也有 85,053 bytes，無法放進該 secret。
 
-本介面在同一程序內把 `D2_CONTROL` 字串作為函式參數傳入，用完即丟棄，不寫入系統環境、檔案、工作輸出或 GitHub。既有 workflow 尚未接入核准後的受保護讀取端。本卡未變更 workflow 或設定 secret。
+本介面在同一程序內把 `D2_CONTROL` 字串作為函式參數傳入，用完即丟棄，不寫入系統環境、檔案、工作輸出或 GitHub。COMPOSE DEV-46 已接上[核准後的讀取端](d2-sources.md)。舊的環境變數 `D2_CONTROL` 會被拒絕。
 
 以下是本介面自訂的三項累計上限。等於上限可通過，任何一項超限就整份拒絕。不得刪除歷史、截短或重編原件以符合容量。
 
@@ -66,7 +66,7 @@ if (!result.ok) throw new Error(result.reason);
 
 ## 可重跑的離線驗收
 
-[測試](d2-control.test.mjs) 只模擬工作流程輸入、儲存、時鐘與 GitHub HTTP 回應。攔截實際 fetch、socket 和 console。所有通過都只計離線檢查。
+[測試](d2-control.test.mjs) 使用合成的工作流程輸入、儲存與 GitHub HTTP 回應。函式測試攔截 fetch、socket 和 console。受保護 CLI 的子程序只連向測試在 loopback 開設的服務，檢查結束即關閉。所有通過都只計離線檢查。
 
 | 驗收或觸發情境                             | 原始碼與對照結果                                                                                                                                                                                                      |
 | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
