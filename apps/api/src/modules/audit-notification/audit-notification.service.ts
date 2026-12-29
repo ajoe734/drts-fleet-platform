@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
 import { Injectable, Logger, OnModuleInit, Optional } from "@nestjs/common";
+import { DatabaseError } from "pg";
 
 import type {
   AuditLogRecord,
@@ -79,6 +80,10 @@ const PG_DEFINITE_PRE_COMMIT_SQLSTATES = new Set([
 const ANY_UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+function isVerifiedPgDatabaseError(error: unknown): error is DatabaseError {
+  return error instanceof DatabaseError && error.name === "error";
+}
+
 function isDefinitePreCommitWriteRejection(error: unknown): boolean {
   if (
     error instanceof ApiRequestError &&
@@ -100,12 +105,33 @@ function isDefinitePreCommitWriteRejection(error: unknown): boolean {
   if (!PG_SQLSTATE_PATTERN.test(code)) {
     return false;
   }
-  return (
+  if (
     PG_DEFINITE_PRE_COMMIT_SQLSTATES.has(code) ||
     PG_DEFINITE_PRE_COMMIT_SQLSTATE_PREFIXES.some((prefix) =>
       code.startsWith(prefix),
     )
-  );
+  ) {
+    return true;
+  }
+  if (!isVerifiedPgDatabaseError(error)) {
+    return false;
+  }
+  // 53300 (too_many_connections) with FATAL severity is emitted during
+  // connection startup before any SQL session or statement executes.
+  if (code === "53300" && error.severity === "FATAL") {
+    return true;
+  }
+  // 57014 (query_canceled) with ERROR severity and routine ProcessInterrupts
+  // is emitted directly by PostgreSQL after canceling the in-progress statement
+  // and aborting its transaction. Synthetic/client-side 57014 errors stay fail-closed.
+  if (
+    code === "57014" &&
+    error.severity === "ERROR" &&
+    error.routine === "ProcessInterrupts"
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function normalizeAuditIdKey(auditId: string): string {
@@ -1636,6 +1662,10 @@ export class AuditNotificationService implements OnModuleInit {
         knownBeforeLookup,
         auditLog,
       );
+    }
+
+    if (this.auditLogRepository?.isEnabled?.()) {
+      this.recordUnconfirmedGovernanceWrite(auditLog);
     }
 
     let persisted: AuditLogRecord | null = null;
