@@ -1370,7 +1370,7 @@ function beforeFirstSnapshot(openingEvents = 0) {
   return f;
 }
 
-it.each([0, 1, 2])(
+it.each([0, 1, 2, 3])(
   "pre-snapshot Gemini reconnect asks again after generation two is ready (%i opening events)",
   async (events) => {
     const f = await setup("gemini_live", beforeFirstSnapshot(events));
@@ -1414,7 +1414,13 @@ it.each([0, 1, 2])(
 it.each([
   { session_version: 4 }, // room for a prior resolveInput and a lost snapshot
   { last_applied_control_sequence: 1 },
-  { last_applied_control_sequence: 3, session_version: 4 },
+  { last_applied_control_sequence: 3, session_version: 5 },
+  {
+    last_applied_control_sequence: 3,
+    session_version: 4,
+    media_state: "connecting",
+  },
+  { last_applied_control_sequence: 4, session_version: 5 },
   { input_epoch: 1, last_resolved_input_epoch: 1 },
   { pending_input: true },
   { pending_input: undefined },
