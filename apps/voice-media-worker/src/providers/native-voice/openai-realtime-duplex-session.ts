@@ -1,5 +1,4 @@
 import {
-  VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
   parseVoiceProviderToolCall,
   type DurableApplicationEvent,
   type VoiceToolExecutionResult,
@@ -7,12 +6,18 @@ import {
 } from "@drts/contracts";
 import { VoiceMediaProviderError } from "../../media-provider";
 import {
+  buildMainDialogueSystemInstructions,
+  type VoiceClock,
+} from "./current-time-context";
+import {
+  isSupportedOpenAiRealtimeGaModelId,
   OPENAI_REALTIME_DOCS_REF,
   OPENAI_REALTIME_GA_MODEL_ID,
   toOpenAiRealtimeGaAudioFormat,
   type NativeVoiceProfile,
   type OpenAiRealtimeGaClientEvent,
   type OpenAiRealtimeGaInputTranscription,
+  type OpenAiRealtimeGaModelId,
   type OpenAiRealtimeGaServerEvent,
   type OpenAiRealtimeGaSessionConfig,
 } from "./types";
@@ -114,6 +119,10 @@ export interface OpenAiRealtimeDuplexSessionOptions {
    * (every composition caller today -- no native-voice provider account is
    * verified yet, UV-EXEC-027/028) keeps the static enum, unchanged. */
   availableVerificationMethods?: readonly VoiceVerificationMethod[];
+  /** Optional clock invoked on each `connect()` / `reconnect()` and
+   * `requestResponse()` to inject current `Asia/Taipei` time context. Never
+   * used for isolated confirmation decisions. Defaults to `() => new Date()`. */
+  now?: VoiceClock;
 }
 
 export const DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE: NativeVoiceProfile = {
@@ -135,6 +144,28 @@ export const DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE: NativeVoiceProfile = {
   supportedLanguages: ["zh-TW", "en-mixed"],
   unverifiedLanguages: ["nan-TW", "hak-TW"],
 };
+
+export function createOpenAiRealtimeDuplexProfile(
+  modelId: OpenAiRealtimeGaModelId = OPENAI_REALTIME_GA_MODEL_ID,
+  overrides?: Partial<
+    Omit<
+      NativeVoiceProfile,
+      "candidateId" | "provider" | "modelId" | "protocolVersion"
+    >
+  >,
+): NativeVoiceProfile {
+  if (!isSupportedOpenAiRealtimeGaModelId(modelId)) {
+    throw new NativeVoiceSessionError(
+      "NATIVE_VOICE_UNSUPPORTED_MODEL",
+      `Unsupported OpenAI Realtime GA model '${String(modelId)}'.`,
+    );
+  }
+  return {
+    ...DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE,
+    ...overrides,
+    modelId,
+  };
+}
 
 /** Bounds `seenEventIds` so a long-lived call cannot grow it forever; a
  * replayed event this far back is no longer distinguishable from a fresh
@@ -212,6 +243,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
   private readonly availableVerificationMethods:
     | readonly VoiceVerificationMethod[]
     | undefined;
+  private readonly now: VoiceClock;
   /** Queued application events a transport gap (not yet connected, or
    * between reconnects) prevented from being sent immediately -- flushed as
    * soon as a new transport opens, instead of being dropped (VCS-OPENAI-001
@@ -310,10 +342,10 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.callerLegId = options.callerLegId ?? "";
     this.getPlaybackSequence = options.getPlaybackSequence ?? (() => 0);
     this.availableVerificationMethods = options.availableVerificationMethods;
+    this.now = options.now ?? (() => new Date());
     this.sessionConfig = {
       type: "realtime",
       output_modalities: ["audio"],
-      instructions: VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
       tools: getRealtimeVoiceTools(
         this.availableVerificationMethods
           ? {
@@ -385,6 +417,15 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           modelId: this.profile.modelId,
           docs: OPENAI_REALTIME_DOCS_REF,
         },
+      );
+    }
+    if (
+      this.profile.protocolVersion !== "ga" ||
+      !isSupportedOpenAiRealtimeGaModelId(this.profile.modelId)
+    ) {
+      throw new NativeVoiceSessionError(
+        "NATIVE_VOICE_UNSUPPORTED_MODEL",
+        `Unsupported OpenAI Realtime GA model '${String(this.profile.modelId)}' (protocol '${String(this.profile.protocolVersion)}').`,
       );
     }
     if (!this.authorizationToken || !this.authorizationToken.trim()) {
@@ -579,6 +620,8 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         }
         this.transport = transport;
         try {
+          const instructions = buildMainDialogueSystemInstructions(this.now);
+          this.sessionConfig = { ...this.sessionConfig, instructions };
           this.sendClientEvent({
             type: "session.update",
             session: this.sessionConfig,
@@ -708,7 +751,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       response: {
         ...(promptRef ? { metadata: { prompt_ref: promptRef } } : {}),
         output_modalities: ["audio"],
-        instructions: VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
+        instructions: buildMainDialogueSystemInstructions(this.now),
         tools: getRealtimeVoiceTools(
           this.availableVerificationMethods
             ? {
@@ -1356,17 +1399,20 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         if (pending && pending.responseId === responseId) {
           const proposal = pending.proposal;
           const output = event.response.output;
+          const nonReasoningOutput = Array.isArray(output)
+            ? output.filter((item) => item?.type !== "reasoning")
+            : [];
           if (
             event.response.status === "completed" &&
             proposal &&
             !pending.ambiguous &&
             Array.isArray(output) &&
-            output.length === 1 &&
-            output[0]?.type === "function_call" &&
-            output[0].id === proposal.itemId &&
-            output[0].call_id === proposal.callId &&
-            output[0].name === proposal.proposal.name &&
-            output[0].arguments === pending.arguments &&
+            nonReasoningOutput.length === 1 &&
+            nonReasoningOutput[0]?.type === "function_call" &&
+            nonReasoningOutput[0].id === proposal.itemId &&
+            nonReasoningOutput[0].call_id === proposal.callId &&
+            nonReasoningOutput[0].name === proposal.proposal.name &&
+            nonReasoningOutput[0].arguments === pending.arguments &&
             (!event.response.metadata ||
               event.response.metadata.confirmation_request_id ===
                 pending.requestId) &&

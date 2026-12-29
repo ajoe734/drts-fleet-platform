@@ -2,6 +2,7 @@ import {
   CONSERVATIVE_PRICING_SCHEDULE,
   EXECUTION_ENVELOPE,
   MAX_DISPATCH_BUDGET_USD,
+  plannedProviderSessionsForCase,
   reserveRunBudget,
   scanObjectForDeniedPatterns,
 } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
@@ -62,15 +63,28 @@ const controllerShape = shape({
 // passes the same region to both the Cloud Run Job and the Gemini endpoint.
 export const PRICED_JOB_REGION = "us-central1";
 
-function pricedProfile({ provider, model, protocol, region }) {
-  if (region !== PRICED_JOB_REGION) return false;
-  return (
-    (provider === "gemini_live" &&
-      model === "gemini-live-2.5-flash-native-audio" &&
-      protocol === "v1beta1") ||
-    (provider === "openai_realtime" &&
-      model === "gpt-realtime" &&
-      protocol === "ga")
+export const PINNED_PRICED_PROFILES = Object.freeze([
+  Object.freeze({
+    provider: "gemini_live",
+    model: "gemini-live-2.5-flash-native-audio",
+    protocol: "v1beta1",
+    region: PRICED_JOB_REGION,
+  }),
+  Object.freeze({
+    provider: "openai_realtime",
+    model: "gpt-realtime",
+    protocol: "ga",
+    region: PRICED_JOB_REGION,
+  }),
+]);
+
+export function isPricedProfile(scope) {
+  if (!scope || scope.region !== PRICED_JOB_REGION) return false;
+  return PINNED_PRICED_PROFILES.some(
+    (profile) =>
+      scope.provider === profile.provider &&
+      scope.model === profile.model &&
+      scope.protocol === profile.protocol,
   );
 }
 
@@ -83,7 +97,7 @@ function estimate({ scope, cases }) {
   if (cap <= 0 || cap > MAX_DISPATCH_BUDGET_USD * 1_000_000) {
     return denied("invalid_cost_ceiling");
   }
-  if (scope.pricingSha256 !== pricingSha256 || !pricedProfile(scope)) {
+  if (scope.pricingSha256 !== pricingSha256 || !isPricedProfile(scope)) {
     return denied("budget_unverified");
   }
   // dry_run prices compute alone. This pure calculator must price the
@@ -99,8 +113,17 @@ function estimate({ scope, cases }) {
   if (!budget.ok) return denied(budget.reason);
 
   // #3752 can ignore unpriced cases and share VA-A01's boot session.
-  // Every SIP case needs its own session and R06 needs a second one.
-  const sessions = cases.length + Number(cases.includes("VA-R06"));
+  // Reuse the official per-case session planner so every case in the run
+  // carries its own priced session(s) and extra Gemini confirmation-judgment
+  // connections on VA-R05/VA-R06 can never mask an unpriced or shared case.
+  let sessions = 0;
+  for (const id of cases) {
+    const planned = plannedProviderSessionsForCase(id, scope.provider);
+    if (!Number.isSafeInteger(planned) || planned <= 0) {
+      return denied("budget_unverified");
+    }
+    sessions += planned;
+  }
   const reservedUsdMicros = Math.round(budget.reserved_usd * 1_000_000);
   if (
     budget.planned_provider_sessions !== sessions ||
@@ -111,7 +134,12 @@ function estimate({ scope, cases }) {
   ) {
     return denied("budget_unverified");
   }
-  if (reservedUsdMicros > cap) return denied("budget_exhausted");
+  if (
+    sessions > EXECUTION_ENVELOPE.maxTotalProviderSessions ||
+    reservedUsdMicros > cap
+  ) {
+    return denied("budget_exhausted");
+  }
   return {
     ok: true,
     liveAuthorized: false,

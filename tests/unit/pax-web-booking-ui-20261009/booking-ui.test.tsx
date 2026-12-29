@@ -28,6 +28,17 @@ import FeesPage from "../../../apps/passenger-app-web/app/fees/page";
 import { bookingFixture, selection } from "./fixture";
 import { apiWireResponse } from "../pax-web-shell-20261009/api-wire-fixtures";
 
+// Next may resolve from the app or the workspace in CI.
+const pageCookies = vi.hoisted(() => new Map<string, { value: string }>());
+const requestHeaders = vi.hoisted(() => () => ({
+  cookies: async () => pageCookies,
+}));
+vi.mock(
+  "../../../apps/passenger-app-web/node_modules/next/headers",
+  requestHeaders,
+);
+vi.mock("next/headers", requestHeaders);
+
 // Actual public source entries, not mocked implementations or a global alias.
 // Root has no passenger-client dependency; production resolves the declared app dependency.
 vi.mock(
@@ -63,6 +74,9 @@ const render = (element: ReactElement) =>
 let f: ReturnType<typeof bookingFixture>;
 beforeEach(() => {
   push.mockClear();
+  router.replace.mockClear();
+  pageCookies.clear();
+  pageCookies.set("pax_session", { value: "synthetic-passenger-session" });
   f = bookingFixture();
 });
 afterEach(() => {
@@ -107,8 +121,44 @@ const confirmed = () =>
   fireEvent.click(screen.getByLabelText("我已確認費用與優惠說明"));
 
 describe("real passenger B01-B09/E19 page → portable client → actual BFF (HTTP only stubbed)", () => {
+  it.each(["missing", "empty"])(
+    "redirects visitors with %s cookies before starting booking requests",
+    async (state) => {
+      pageCookies.clear();
+      if (state === "empty") {
+        pageCookies.set("pax_session", { value: "" });
+        pageCookies.set("pax_refresh", { value: "" });
+      }
+      const request = vi.fn(() => new Promise<Response>(() => {}));
+      vi.stubGlobal("fetch", request);
+      render(await Home());
+      expect(request).not.toHaveBeenCalled();
+      expect(router.replace).toHaveBeenCalledWith("/login");
+    },
+  );
+  it("still starts the account check with only a refresh cookie", async () => {
+    pageCookies.clear();
+    pageCookies.set("pax_refresh", { value: "synthetic-refresh" });
+    const request = vi.fn(() => new Promise<Response>(() => {}));
+    vi.stubGlobal("fetch", request);
+    render(await Home());
+    expect(request).toHaveBeenCalledWith(
+      "/api/passenger-app/me",
+      expect.objectContaining({ method: "GET" }),
+    );
+    expect(router.replace).not.toHaveBeenCalled();
+  });
+  it("still reacts to an expired server session", async () => {
+    f.errors.set("GET /api/passenger-app/me", {
+      status: 401,
+      code: "unauthorized",
+    });
+    render(await Home());
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/login"));
+    expect(calls("/me")).toHaveLength(1);
+  });
   it("root page really exposes the reservation flow, not a placeholder", async () => {
-    render(<Home />);
+    render(await Home());
     await form();
     expect(screen.getByText(/本服務僅提供預約叫車/)).toBeTruthy();
     // 附錄 E in-app footer: the only support contact on the booking screen.

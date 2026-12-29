@@ -88,6 +88,44 @@ const appRoot = resolve(
   process.env.BANK_READBACK_APP_ROOT ?? "apps/bank-console-web",
 );
 
+// Compiling the page modules is the slow part, so this file loads them once.
+// They keep no state between requests: every harness replaces the environment,
+// the HTTP transport and the session cookie they read.
+let sessionCookie: string | undefined;
+const load = createUiModuleLoader(appRoot, {
+  react: React,
+  "react/jsx-runtime": jsxRuntime,
+  "server-only": {},
+  "@drts/contracts": contracts,
+  "@drts/control-plane-auth": auth,
+  "@drts/ui-tokens": tokens,
+  "@drts/ui-web": ui,
+  "next/link": ({
+    children,
+    ...props
+  }: React.AnchorHTMLAttributes<HTMLAnchorElement>) =>
+    React.createElement("a", props, children),
+  "next/headers": {
+    cookies: async () => ({
+      get: () => (sessionCookie ? { value: sessionCookie } : undefined),
+    }),
+  },
+  "next/navigation": {
+    notFound: () => {
+      throw new Error("NEXT_NOT_FOUND");
+    },
+  },
+});
+
+// Load the pages here, outside the time limit of whichever test runs first.
+for (const path of [
+  "app/page.tsx",
+  "app/statements/page.tsx",
+  "app/statements/[period]/page.tsx",
+  "app/contracts/[contractId]/page.tsx",
+])
+  load(resolve(appRoot, path));
+
 // Only the HTTP transport and Next request/navigation boundaries are replaced.
 // The real pages, loaders, mapper, session/role helpers and UI render on Node.
 function harness(
@@ -95,6 +133,9 @@ function harness(
     statements?: StatementInput[];
     contracts?: unknown[];
     contractWire?: "snake" | "camel";
+    orders?: unknown[];
+    usage?: unknown[];
+    unavailable?: string[];
     failure?: number | "timeout" | undefined;
     cookieRole?: string;
   } = {},
@@ -115,16 +156,20 @@ function harness(
           status: options.failure,
         });
       }
+      const source = url.pathname.split("/").at(-1)!;
+      if (options.unavailable?.includes(source))
+        return new Response("synthetic outage", { status: 503 });
       const items =
-        url.pathname === "/api/tenant/contracts"
-          ? (options.contracts ?? [])
-          : url.pathname === "/api/tenant/settlement-statements"
-            ? (options.statements ?? [])
-            : [];
+        {
+          contracts: options.contracts,
+          "settlement-statements": options.statements,
+          orders: options.orders,
+          "program-usage": options.usage,
+        }[source] ?? [];
       const envelope = { data: { items } };
       return new Response(
         JSON.stringify(
-          url.pathname === "/api/tenant/contracts" &&
+          ["contracts", "orders"].includes(source) &&
             options.contractWire === "snake"
             ? deepToSnakeCase(envelope)
             : envelope,
@@ -136,31 +181,6 @@ function harness(
   vi.stubEnv("DRTS_API_AUTH_AUDIENCE", "");
   vi.stubEnv("BANK_SESSION_SECRET", "synthetic-bank-readback-session-secret");
   vi.stubGlobal("fetch", fetchMock);
-  let sessionCookie: string | undefined;
-  const load = createUiModuleLoader(appRoot, {
-    react: React,
-    "react/jsx-runtime": jsxRuntime,
-    "server-only": {},
-    "@drts/contracts": contracts,
-    "@drts/control-plane-auth": auth,
-    "@drts/ui-tokens": tokens,
-    "@drts/ui-web": ui,
-    "next/link": ({
-      children,
-      ...props
-    }: React.AnchorHTMLAttributes<HTMLAnchorElement>) =>
-      React.createElement("a", props, children),
-    "next/headers": {
-      cookies: async () => ({
-        get: () => (sessionCookie ? { value: sessionCookie } : undefined),
-      }),
-    },
-    "next/navigation": {
-      notFound: () => {
-        throw new Error("NEXT_NOT_FOUND");
-      },
-    },
-  });
   const { signSessionRole } = load<{
     signSessionRole: (role: string, bank: string) => string;
   }>(resolve(appRoot, "lib/session.ts"));
@@ -196,10 +216,14 @@ function harness(
     load<{ default: (props: PageProps) => Promise<React.ReactElement> }>(
       resolve(appRoot, path),
     ).default;
-  const props = (role = "bank_finance", contractId = seedId): PageProps => {
+  const props = (
+    role = "bank_finance",
+    contractId = seedId,
+    locale = "en",
+  ): PageProps => {
     sessionCookie = signSessionRole(options.cookieRole ?? role, "contoso");
     return {
-      searchParams: Promise.resolve({ bank: "contoso", locale: "en", role }),
+      searchParams: Promise.resolve({ bank: "contoso", locale, role }),
       params: Promise.resolve({ period: "2026-10", contractId }),
     };
   };
@@ -517,4 +541,491 @@ describe("C085 scoped contract detail", () => {
       ).rejects.toThrow("NEXT_NOT_FOUND");
     },
   );
+});
+
+// The ID the tenant service builds, and the way Next hands it to the page.
+const serviceContract: contracts.IssuerContractStatusRecord = {
+  ...scopedContract,
+  contractId: "issuer-contract:program-acme-world-elite",
+  programId: "program-acme-world-elite",
+  programCode: "ACME-WORLD-ELITE",
+};
+const detailPath = "app/contracts/[contractId]/page.tsx";
+
+describe("C085 contract opened from the list", () => {
+  it.each(contractCases)(
+    "$role opens the service ID, the Next-encoded ID and the aliases ($wire)",
+    async ({ role, wire }) => {
+      const h = harness({
+        contracts: [
+          { ...scopedContract, displayName: "Another contract" },
+          serviceContract,
+        ],
+        contractWire: wire,
+      });
+      for (const id of [
+        "issuer-contract%3Aprogram-acme-world-elite",
+        "issuer-contract%3aprogram-acme-world-elite",
+        "issuer-contract:program-acme-world-elite",
+        "program-acme-world-elite",
+        "acme-world-elite",
+      ]) {
+        const html = renderToStaticMarkup(
+          await h.page(detailPath)(h.props(role, id)),
+        );
+        expect(html).toContain("Scoped contract only");
+        expect(html).not.toContain("Another contract");
+        expect(html).toContain("2026-01-02");
+        expect(
+          JSDOM.fragment(html)
+            .querySelector(".contracts-table")
+            ?.querySelectorAll("tbody tr"),
+        ).toHaveLength(2);
+      }
+    },
+  );
+
+  it.each([
+    ["encoded twice", "issuer-contract%253Aprogram-acme-world-elite"],
+    ["malformed", "issuer-contract%3Aprogram-acme-world-elite%E0%A4%A"],
+    ["another program", "issuer-contract%3Aprogram-other"],
+    ["ID prefix only", "issuer-contract%3A"],
+  ])("still finds nothing for an ID that is %s", async (_label, id) => {
+    const h = harness({ contracts: [serviceContract] });
+    await expect(
+      h.page(detailPath)(h.props("bank_ops_viewer", id)),
+    ).rejects.toThrow("NEXT_NOT_FOUND");
+  });
+
+  it("does not call a target without a sample breached", async () => {
+    const h = harness({
+      contracts: [
+        {
+          ...serviceContract,
+          exceptions: [],
+          periodAttainment: {
+            ...serviceContract.periodAttainment,
+            totalTrips: 0,
+            completedTrips: 0,
+            pickupPunctualityPercent: null,
+            completionRatePercent: null,
+            breachedTargets: [],
+          },
+        },
+      ],
+    });
+    const html = renderToStaticMarkup(
+      await h.page(detailPath)(
+        h.props("bank_ops_viewer", serviceContract.contractId),
+      ),
+    );
+    const results = Array.from(
+      JSDOM.fragment(html).querySelectorAll(".contracts-table tbody tr"),
+    ).map((row) => row.lastElementChild?.textContent);
+    expect(results).toEqual(["N/A", "N/A"]);
+    expect(html).not.toContain("Breached");
+  });
+});
+
+const homeContract = (
+  index: number,
+  overrides: Partial<contracts.IssuerContractStatusRecord> = {},
+  attainment: Partial<contracts.IssuerContractPeriodAttainment> = {},
+): contracts.IssuerContractStatusRecord => ({
+  ...serviceContract,
+  contractId: `issuer-contract:program-${index}`,
+  programId: `program-${index}`,
+  displayName: `Program ${index}`,
+  status: "active",
+  exceptions: [],
+  periodAttainment: {
+    period: "2026-10",
+    evaluatedAt: "2026-10-15T00:00:00+08:00",
+    totalTrips: 2,
+    completedTrips: 2,
+    pickupPunctualityPercent: 100,
+    completionRatePercent: 100,
+    breachedTargets: [],
+    ...attainment,
+  },
+  ...overrides,
+});
+const completionBreach = {
+  completedTrips: 1,
+  completionRatePercent: 50,
+  breachedTargets: ["completion_rate" as const],
+};
+const openCases = (...reasonCodes: string[]) =>
+  reasonCodes.map((reasonCode, index) => ({
+    ...scopedContract.exceptions[0]!,
+    exceptionId: `case-${index}`,
+    orderId: `case-order-${index}`,
+    reasonCode,
+  }));
+const homeOrder = (index: number, status = "submitted") => ({
+  orderId: `order-${index}`,
+  orderNo: `BK-${index}`,
+  status,
+  passenger: { name: "Synthetic", phone: "0900001001" },
+  pickup: { address: "A", maskedAddress: null },
+  dropoff: { address: "B", maskedAddress: null },
+  direction: "dropoff",
+  flightNo: "BR198",
+  terminal: "T2",
+  reservationWindowStart: "2026-10-20T03:00:00.000Z",
+  createdAt: "2026-10-15T00:00:00.000Z",
+});
+
+async function readHome(
+  options: Parameters<typeof harness>[0],
+  { role = "bank_ops_viewer", locale = "en" } = {},
+) {
+  const h = harness({ contractWire: "snake", ...options });
+  const dom = JSDOM.fragment(
+    renderToStaticMarkup(
+      await h.page("app/page.tsx")(h.props(role, seedId, locale)),
+    ),
+  );
+  // Intl separates date and time with a special space in some Node versions.
+  const text = (node?: Element | null) =>
+    node?.textContent?.replace(/\s/g, " ") ?? null;
+  const card = (selector: string) =>
+    Array.from(dom.querySelectorAll(".bank-card")).find((item) =>
+      item.querySelector(selector),
+    );
+  const upcoming = Array.from(dom.querySelectorAll(".bank-card")).find((item) =>
+    /Upcoming|即將到來/.test(text(item.querySelector("h3")) ?? ""),
+  );
+  return {
+    text: text(dom.querySelector(".bank-home")) ?? "",
+    kpis: Array.from(dom.querySelectorAll(".bank-kpi")).map((item) => [
+      text(item.querySelector(".bank-kpi-value")),
+      text(item.querySelector(".bank-kpi-sub, .bank-kpi-delta")),
+    ]),
+    badge: text(card(".exception-list")?.querySelector(".bank-card-actions")),
+    exceptionNote: text(card(".exception-list")?.querySelector(".empty-state")),
+    exceptions: Array.from(dom.querySelectorAll(".exception")).map((item) => ({
+      kind: text(item.querySelector(".exception-code")),
+      title: text(item.querySelector("strong")),
+      body: text(item.querySelector("p")),
+      href: item.querySelector("a")?.getAttribute("href")?.split("?")[0],
+    })),
+    upcomingNote: text(upcoming?.querySelector(".bank-card-head p")),
+    upcomingEmpty: text(upcoming?.querySelector(".empty-state")),
+    upcomingRows: Array.from(upcoming?.querySelectorAll("tbody tr") ?? []).map(
+      (row) => Array.from(row.querySelectorAll("td")).map(text),
+    ),
+    sla: Array.from(dom.querySelectorAll(".sla-row")).map((row) => [
+      text(row.querySelector(".sla-value")),
+      text(row.querySelector(".sla-target")),
+      text(row.querySelector(".pill")),
+    ]),
+    degraded: (text(dom.querySelector(".bank-home")) ?? "").includes(
+      "Partially degraded",
+    ),
+    nav: dom.querySelectorAll('a[href^="/bookings?"]').length,
+  };
+}
+
+describe("R16 bank home: unknown sources, complete counts and SLA wording", () => {
+  const sources = {
+    contracts: [homeContract(0, { status: "breached" }, completionBreach)],
+    orders: [homeOrder(0), homeOrder(1, "completed")],
+  };
+
+  it("separates measured zeros from a source that did not answer", async () => {
+    const empty = await readHome({});
+    expect(empty.degraded).toBe(false);
+    expect(empty.kpis[0]).toEqual([
+      "0",
+      "Reserved 0 · Live 0 · Done 0 · Cancelled 0",
+    ]);
+    expect(empty.kpis[3]).toEqual(["0", "Manual 0 · No-supply 0 · SLA 0"]);
+    expect(empty.badge).toBe("0 open");
+    expect(empty.exceptionNote).toBe("No open exceptions to show.");
+    expect(empty.upcomingEmpty).toBe("No upcoming transfers in this period.");
+
+    const normal = await readHome(sources);
+    expect(normal.degraded).toBe(false);
+    expect(normal.kpis[0]).toEqual([
+      "2",
+      "Reserved 1 · Live 0 · Done 1 · Cancelled 0",
+    ]);
+    expect(normal.kpis[3]).toEqual(["1", "Manual 0 · No-supply 0 · SLA 1"]);
+    expect(normal.badge).toBe("1 open");
+
+    const noOrders = await readHome({ ...sources, unavailable: ["orders"] });
+    expect(noOrders.degraded).toBe(true);
+    expect(noOrders.nav).toBe(1);
+    expect(noOrders.kpis[0]).toEqual([
+      "—",
+      "Reserved — · Live — · Done — · Cancelled —",
+    ]);
+    expect(noOrders.upcomingNote).toBe("Unavailable");
+    expect(noOrders.upcomingEmpty).toContain("could not be loaded");
+    expect(noOrders.upcomingRows).toEqual([]);
+    expect(noOrders.kpis[3]).toEqual(normal.kpis[3]);
+    expect(noOrders.exceptions).toEqual(normal.exceptions);
+
+    const noContracts = await readHome({
+      ...sources,
+      unavailable: ["contracts"],
+    });
+    expect(noContracts.degraded).toBe(true);
+    expect(noContracts.kpis[3]).toEqual([
+      "—",
+      "Manual — · No-supply — · SLA —",
+    ]);
+    expect(noContracts.badge).toBe("Unavailable");
+    expect(noContracts.exceptionNote).toContain("could not be loaded");
+    expect(noContracts.kpis[0]).toEqual(normal.kpis[0]);
+    expect(noContracts.upcomingRows).toEqual(normal.upcomingRows);
+
+    const noUsage = await readHome({
+      ...sources,
+      unavailable: ["program-usage"],
+    });
+    expect(noUsage.kpis[0]).toEqual(normal.kpis[0]);
+    expect(noUsage.kpis[3]).toEqual(normal.kpis[3]);
+    expect(noUsage.text).not.toContain("/ 0 trips");
+  });
+
+  it("names a statement outage instead of an empty statement list", async () => {
+    const role = "bank_finance";
+    expect((await readHome({}, { role })).text).toContain(
+      "No statements match",
+    );
+    const outage = await readHome(
+      { unavailable: ["settlement-statements"] },
+      { role },
+    );
+    expect(outage.text).not.toContain("No statements match");
+    expect(outage.text).toContain("could not be loaded");
+  });
+
+  it("shows the order number, flight and Taipei pickup time of a snake_case order, and counts every upcoming order", async () => {
+    const home = await readHome({
+      orders: Array.from({ length: 8 }, (_, index) => homeOrder(index)),
+    });
+    expect(home.upcomingNote).toContain("Next 8 ");
+    expect(home.upcomingRows).toHaveLength(6);
+    expect(home.upcomingRows[0]?.slice(0, 4)).toEqual([
+      "BK-0",
+      "Outbound",
+      "BR198 · T2",
+      "10/20 11:00",
+    ]);
+  });
+
+  it("counts the fourth open case and keeps the preview at three", async () => {
+    const reasons = ["review", "review", "review", "no_supply"];
+    const home = await readHome({
+      contracts: [homeContract(0, { exceptions: openCases(...reasons) })],
+    });
+    expect(home.kpis[3]).toEqual(["4", "Manual 3 · No-supply 1 · SLA 0"]);
+    expect(home.badge).toBe("4 open");
+    expect(home.exceptions).toHaveLength(3);
+
+    // A breach the API confirmed on the same contract is one more item. The
+    // open cases of that contract do not hide it.
+    const breached = await readHome({
+      contracts: [
+        homeContract(
+          0,
+          { status: "breached", exceptions: openCases(...reasons) },
+          completionBreach,
+        ),
+      ],
+    });
+    expect(breached.kpis[3]).toEqual(["5", "Manual 3 · No-supply 1 · SLA 1"]);
+    expect(breached.badge).toBe("5 open");
+  });
+
+  it("counts four breached contracts and ignores resolved cases", async () => {
+    const home = await readHome({
+      contracts: [0, 1, 2, 3].map((index) =>
+        homeContract(
+          index,
+          {
+            status: "breached",
+            exceptions: openCases("no_supply").map((item) => ({
+              ...item,
+              status: "resolved" as const,
+            })),
+          },
+          completionBreach,
+        ),
+      ),
+    });
+    expect(home.kpis[3]).toEqual(["4", "Manual 0 · No-supply 0 · SLA 4"]);
+    expect(home.badge).toBe("4 open");
+    expect(home.exceptions.map((item) => item.kind)).toEqual(
+      Array(3).fill("sla_breach"),
+    );
+  });
+
+  it("lets finance count and open the SLA group only, wherever it sits in the list", async () => {
+    const contractsWithCases = [
+      homeContract(
+        0,
+        {
+          status: "breached",
+          exceptions: openCases("review", "no_supply", "manual_escalation"),
+        },
+        completionBreach,
+      ),
+    ];
+    for (const [role, badge, kinds] of [
+      ["bank_finance", "1 open", ["sla_breach"]],
+      [
+        "bank_program_admin",
+        "4 open",
+        ["manual_review", "no_supply", "manual_review"],
+      ],
+    ] as const) {
+      const home = await readHome({ contracts: contractsWithCases }, { role });
+      expect(home.badge).toBe(badge);
+      expect(home.exceptions.map((item) => item.kind)).toEqual(kinds);
+      expect(home.text.includes("case-order-0")).toBe(role !== "bank_finance");
+    }
+  });
+
+  it.each(["zh", "en"])(
+    "does not turn a contract without trips into a breach (%s)",
+    async (locale) => {
+      const home = await readHome(
+        {
+          contracts: [0, 1, 2, 3, 4, 5].map((index) =>
+            homeContract(
+              index,
+              { status: "at_risk" },
+              {
+                totalTrips: 0,
+                completedTrips: 0,
+                pickupPunctualityPercent: null,
+                completionRatePercent: null,
+              },
+            ),
+          ),
+        },
+        { locale },
+      );
+      expect(home.kpis[3]?.[0]).toBe("0");
+      expect(home.kpis[3]?.[1]).toMatch(/SLA 0$/);
+      expect(home.exceptions).toEqual([]);
+      expect(home.sla).toEqual(Array(3).fill(["N/A", "API", "N/A"]));
+      expect(home.text).not.toMatch(/94\.2/);
+    },
+  );
+
+  it.each([
+    {
+      locale: "zh",
+      title: "SLA 未達 · Program 1",
+      body: "2026-10 完乘率 0%，合約門檻 98%。依合約 issuer-contract:program-1 於 2026/10/15 00:00 的評估結果。",
+      sla: [
+        ["100%", "目標 96%", "達標"],
+        ["0%", "目標 98%", "未達"],
+      ],
+    },
+    {
+      locale: "en",
+      title: "SLA breach · Program 1",
+      body: "2026-10: Completion rate 0%, contract target 98%. Evaluated 2026/10/15 00:00 on contract issuer-contract:program-1.",
+      sla: [
+        ["100%", "Target 96%", "met"],
+        ["0%", "Target 98%", "breach"],
+      ],
+    },
+  ])(
+    "states the breached metric, value and target the API returned ($locale)",
+    async ({ locale, title, body, sla }) => {
+      const home = await readHome(
+        {
+          contracts: [
+            homeContract(0, { status: "at_risk" }, { totalTrips: 0 }),
+            homeContract(
+              1,
+              { status: "breached" },
+              {
+                totalTrips: 1,
+                completedTrips: 0,
+                completionRatePercent: 0,
+                breachedTargets: ["completion_rate"],
+              },
+            ),
+          ],
+        },
+        { locale },
+      );
+      expect(home.exceptions).toEqual([
+        {
+          kind: "sla_breach",
+          title,
+          body,
+          href: "/contracts/issuer-contract:program-1",
+        },
+      ]);
+      expect(home.sla.slice(0, 2)).toEqual(sla);
+      expect(home.text).not.toMatch(/94\.2|95%|99%/);
+    },
+  );
+
+  it("says no data when the API confirms a breach without a value", async () => {
+    const home = await readHome({
+      contracts: [
+        homeContract(
+          0,
+          { status: "breached", slaTargets: [] },
+          { completionRatePercent: null, breachedTargets: ["completion_rate"] },
+        ),
+      ],
+    });
+    expect(home.exceptions[0]?.body).toContain(
+      "Completion rate no data, contract target no data",
+    );
+  });
+
+  it("reports an open dispatch timeout without calling it a breach", async () => {
+    const home = await readHome({
+      contracts: [
+        homeContract(0, { exceptions: openCases("acceptance_timeout") }),
+      ],
+    });
+    expect(home.kpis[3]).toEqual(["1", "Manual 0 · No-supply 0 · SLA 1"]);
+    expect(home.exceptions).toMatchObject([
+      {
+        kind: "sla_exception",
+        title: "Open SLA case · Program 0",
+        href: "/contracts/issuer-contract:program-0",
+      },
+    ]);
+    expect(home.exceptions[0]?.body).toContain("acceptance_timeout");
+    expect(home.sla[0]).toEqual(["100%", "Target 96%", "met"]);
+  });
+
+  it("weights measured contracts only and shows differing targets as a range", async () => {
+    const home = await readHome({
+      contracts: [
+        homeContract(0, {}, { totalTrips: 3, pickupPunctualityPercent: 100 }),
+        homeContract(
+          1,
+          {
+            slaTargets: [
+              {
+                metric: "pickup_punctuality",
+                thresholdPercent: 90,
+                comparator: "gte",
+                window: "current_period",
+              },
+            ],
+          },
+          { totalTrips: 1, completedTrips: 0, pickupPunctualityPercent: 92 },
+        ),
+        homeContract(2, {}, { pickupPunctualityPercent: null }),
+      ],
+    });
+    expect(home.sla[0]).toEqual(["98%", "Target 90–96%", "met"]);
+    expect(home.kpis[2]).toEqual(["98%", "Target 90–96%"]);
+  });
 });

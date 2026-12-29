@@ -1,4 +1,6 @@
 "use client";
+import { usePassengerLocale, usePassengerMessages } from "../../lib/i18n";
+import { localizePassengerText } from "../../lib/locale-presentation";
 import { useEffect, useRef, useState } from "react";
 import type {
   GeoReverseResponse,
@@ -6,7 +8,6 @@ import type {
 } from "@drts/contracts";
 import { isDispatchReadyAddress, type AddressPayload } from "@drts/ui-web";
 import { P5Btn } from "../auth/ui";
-import { BOOK_T as T } from "../../lib/booking/translations";
 
 export function CurrentLocationButton({
   value,
@@ -19,6 +20,9 @@ export function CurrentLocationButton({
   onSelect: (address: AddressPayload) => void;
   disabled: boolean;
 }) {
+  const { booking: T } = usePassengerMessages();
+  const { locale } = usePassengerLocale();
+
   const [locating, setLocating] = useState(false);
   const [error, setError] = useState("");
   const request = useRef(0);
@@ -129,7 +133,7 @@ export function CurrentLocationButton({
       <P5Btn disabled={disabled || locating} onClick={() => void locate()}>
         {locating ? T.locating : T.currentLocation}
       </P5Btn>
-      {error && <p role="alert">{error}</p>}
+      {error && <p role="alert">{localizePassengerText(error, locale)}</p>}
     </>
   );
 }

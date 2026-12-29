@@ -96,7 +96,7 @@ describe("SR-FLEET-DATA-001: Fleet Data Source Unification and Error Handling", 
           currentVehiclePlateNo: "XYZ-9876",
           workState: "offline",
           licensesValid: true,
-          supportedServiceBuckets: ["standard_taxi"],
+          supportedServiceBuckets: ["standard_taxi", "business_dispatch"],
           dispatchEligible: false,
         },
       ]);
@@ -117,6 +117,16 @@ describe("SR-FLEET-DATA-001: Fleet Data Source Unification and Error Handling", 
       expect(dashboard.driverStatusSummary.online).not.toBe("96");
       expect(dashboard.driverStatusSummary.offline).toBe("1");
       expect(dashboard.dispatchable).toBe("1");
+      expect(dashboard.supply).toContainEqual({
+        svc: "realtime",
+        n: "1",
+        pct: 50,
+      });
+      expect(dashboard.supply).toContainEqual({
+        svc: "business",
+        n: "0",
+        pct: 0,
+      });
       expect(dashboard.periodMonth).toBe("2026-09");
       expect(dashboard.dataTimestamp).toBeDefined();
     });
@@ -160,6 +170,10 @@ describe("SR-FLEET-DATA-001: Fleet Data Source Unification and Error Handling", 
 
       const zeroDashboard = await loadDashboard("2026-09");
       expect(zeroDashboard.driverCount).toBe("0");
+      expect(zeroDashboard.supply).toHaveLength(5);
+      for (const row of zeroDashboard.supply) {
+        expect(row).toMatchObject({ n: "0", pct: 0 });
+      }
       expect(zeroDashboard.driverStatusSummary.online).toBe("0");
       expect(zeroDashboard.driverStatusSummary.offline).toBe("0");
       expect(zeroDashboard.completedTrips).toBe("0");
@@ -676,7 +690,11 @@ describe("SR-FLEET-DATA-001: Fleet Data Source Unification and Error Handling", 
           currentVehiclePlateNo: "ABC-1111",
           workState: "available",
           licensesValid: true,
-          supportedServiceBuckets: ["standard_taxi"],
+          supportedServiceBuckets: [
+            "standard_taxi",
+            "business_dispatch",
+            "standard_taxi",
+          ],
           dispatchEligible: true,
         },
         {
@@ -695,14 +713,43 @@ describe("SR-FLEET-DATA-001: Fleet Data Source Unification and Error Handling", 
       expect(driversView.rows[0]?.dispatchEligible).toBe(true);
       expect(driversView.rows[1]?.dispatchEligible).toBe(false);
 
-      // Verify dashboard uses dispatchEligible
-      mockVehicles.mockResolvedValue([]);
+      expect(computeDriverTabCounts(driversView.rows).available).toBe(1);
+      expect(
+        filterDriversForTab(driversView.rows, "available").map((r) => r.id),
+      ).toEqual(["drv-eligible"]);
       mockTrips.mockResolvedValue([]);
-      mockDashboard.mockResolvedValue(null);
+      // A stale aggregate must not override the readable roster for CSV or KPI.
+      mockDashboard.mockResolvedValue({
+        activeDriverCount: 2,
+        onlineDriverCount: 2,
+        dispatchEligibleDriverCount: 2,
+        completedTripCount: 0,
+      });
 
       const dashboard = await loadDashboard("2026-09");
       // Even though 2 drivers have workState 'available', only 1 has dispatchEligible: true
+      expect(dashboard.supply).toEqual([
+        { svc: "realtime", n: "1", pct: 50 },
+        { svc: "business", n: "1", pct: 50 },
+        { svc: "airport", n: "0", pct: 0 },
+        { svc: "insurance", n: "0", pct: 0 },
+        { svc: "travel", n: "0", pct: 0 },
+      ]);
       expect(dashboard.dispatchable).toBe("1");
+      const csv = await exportHandler(
+        new NextRequest(
+          "https://fleet.invalid/trips/export?type=summary&period=2026-09",
+        ),
+      );
+      expect(csv.status).toBe(200);
+      expect(await csv.text()).toContain("Dispatchable Drivers,1,2026-09,");
+
+      mockDrivers.mockRejectedValue(new Error("Roster unavailable"));
+      expect(await loadDashboard("2026-09")).toMatchObject({
+        driversError: "Roster unavailable",
+        dispatchable: "2",
+        supply: [],
+      });
     });
 
     it("partial failure: drivers API failure preserves driversError, marks driver counts unavailable, and rejects summary export", async () => {

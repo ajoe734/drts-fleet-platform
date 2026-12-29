@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -56,6 +57,7 @@ from control_plane.domain.unblock_resolution import (  # noqa: E402
     HELD_RECHECK,
     MERGED_RUNTIME_ACCEPTANCE_READY,
     approved_scope_path,
+    dependencies_recorded_done,
     has_unfinished_unblock_helper,
     held_recheck_due,
     acceptance_review_request_blocks_resume,
@@ -980,8 +982,9 @@ def prune_state_for_size(state: dict[str, Any]) -> None:
     """Bound the unbounded audit tails (done handoffs, done tasks, resolved
     blockers) in place as part of the canonical status transaction. Pending
     handoffs and open blockers are never trimmed, and dropped done-task ids are
-    recorded in ``archived_task_ids`` (dependency-safe because
-    ``dependencies_satisfied`` treats a missing dep as archived/done).
+    recorded in ``archived_task_ids``. Ordinary dispatch accepts any missing dep
+    (``dependencies_satisfied``); recovery and transfer accept a missing dep only
+    when its id is in that record (``dependencies_recorded_done``).
     Dropped done-task bodies are appended to ``ai-task-archive.jsonl`` first so
     their detail stays auditable (see ``archive_task_bodies``)."""
     keeps = _retention_keeps()
@@ -1810,6 +1813,7 @@ def sync_all(state: dict[str, Any]) -> None:
     normalize_state_agents(state)
     validate_state(state)
     normalize_handoffs(state)
+    clear_finished_waits(state)
     recompute_agents(state)
     recompute_workload(state)
     state["updated_at"] = iso_now()
@@ -1861,6 +1865,37 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
         for handoff in pending[:-1]:
             handoff["status"] = "done"
             handoff["resolved_at"] = iso_now()
+
+
+def has_hold_besides_wait(task: dict[str, Any]) -> bool:
+    return any(task.get(key) for key in ("external_gate", *REVIEW_HOLDS) if key != "waiting_for")
+
+
+def clear_finished_waits(state: dict[str, Any]) -> None:
+    """Drop the wait a handoff has already settled.
+
+    A blocker sets waiting_for and the owner's handoff resolves that blocker.
+    Left behind, the field reads as a live hold, so nobody is dispatched: not
+    the reviewer of the submitted candidate, and not the owner once CI failed
+    on that same candidate and sent it back. Running on every write, this
+    covers the handoff itself and the cards earlier releases left in either
+    state.
+    """
+    for task in state["tasks"]:
+        returned_by_ci = (
+            task.get("status") == "in_progress"
+            and task.get("ci_status") == "failure"
+            and task.get("ci_sha") == task.get("candidate_sha")
+        )
+        if (
+            task.get("waiting_for")
+            and (task.get("status") == "review" or returned_by_ci)
+            and candidate_review_handoff_is_current(task)
+            and not open_task_blockers(state.get("blockers"), task["id"])
+            and not has_hold_besides_wait(task)
+        ):
+            del task["waiting_for"]
+
 
 def validate_role_change(task: dict[str, Any], owner: str, reviewer: str) -> None:
     if reviewer != task.get("reviewer") and not reviewer_eligible(task, reviewer):
@@ -2032,7 +2067,7 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     acceptance_move = (
         status == "acceptance" and expected and owner_changed and not reviewer_changed
         and transferable_acceptance(task) and not os.environ.get("TASK_REASSIGN_REOPEN")
-        and all((get_task(state, dep) or {}).get("status") == "done" for dep in task.get("depends_on", []))
+        and dependencies_recorded_done(state, task)
     )
     if owner_changed and status not in {"backlog", "todo", "in_progress"} and not acceptance_move:
         raise SystemExit(f"Owner reassignment is not allowed while {task_id} is {status}")
@@ -2145,6 +2180,8 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
             min_age_hours = float(os.environ["TASK_HELD_MIN_AGE_HOURS"])
         except (KeyError, ValueError):
             raise SystemExit("Held recheck requires its minimum age") from None
+        if not math.isfinite(min_age_hours) or min_age_hours <= 0:
+            raise SystemExit("Held recheck requires a positive finite minimum age")
         if (resume_status != "in_progress" or os.environ.get("TASK_RESUME_HELPER_ID")
                 or os.environ.get("TASK_CLAIM_SNAPSHOT") != claim_snapshot(task)
                 or os.environ.get("TASK_HELD_BLOCKER") != open_blocker_fingerprint(state.get("blockers"), task_id)[0]
@@ -2368,6 +2405,9 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
     task["next"] = message
     mark_handoffs_done_for_actor(state, task_id, actor)
     mark_blockers_resolved(state, task_id)
+    # The wait ends with the blockers it came from. Another hold keeps it.
+    if not has_hold_besides_wait(task):
+        task.pop("waiting_for", None)
     append_log({"ts": timestamp, "agent": actor, "type": "start", "task_id": task_id, "message": message})
 
 

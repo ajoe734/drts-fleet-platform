@@ -85,10 +85,12 @@ export function deriveHandoffStatus(
   | "unavailable"
   | "recovering" {
   switch (status) {
+    // A reserved attempt is `bridging` while the phone rings. Only the
+    // takeover, which sets `connecting` itself, ends the time to withdraw.
     case "assigned":
     case "ringing":
-      return "ringing";
     case "bridging":
+      return "ringing";
     case "connecting":
       return "connecting";
     case "connected":
@@ -418,8 +420,7 @@ export class VoiceHandoffQueueRepository {
          redispatch_count = $6, bridge_attempts = $7, last_error = $8, summary = $9::jsonb,
          handoff_status = COALESCE($10, handoff_status),
          rebound_lease_epoch = COALESCE($11, rebound_lease_epoch),
-         media_ack_at = COALESCE($12, media_ack_at),
-         media_ack_version = COALESCE($13, media_ack_version),
+         media_ack_at = $12, media_ack_version = $13,
          cancelled_at = COALESCE($14, cancelled_at),
          replaced_by_callback_id = COALESCE($15, replaced_by_callback_id)
        WHERE handoff_id = $1

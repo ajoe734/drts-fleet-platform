@@ -1,5 +1,5 @@
 /**
- * SR-LIVE-ENTRY-001-DEV-2: shared-dev password-journey receipt reconciliation.
+ * SR-LIVE-ENTRY-001: shared-dev password-journey receipt reconciliation.
  *
  * Reconciles a `JourneyReceipt` (exported by PWD-LOGIN-012's
  * `shared-dev-password-journey.ts`) against an expected immutable candidate SHA
@@ -105,6 +105,9 @@ export const PORTAL_EXPECTATIONS: readonly PortalExpectation[] = [
     expectedHost: SHARED_DEV_SERVICES.enterprise.host,
     expectedOrigin: `https://${SHARED_DEV_SERVICES.enterprise.host}`,
     invitationModelKind: "shared_invitation",
+    // Exact 10 steps from merged tests/e2e/agency-portal-business/shared-dev-password-journey.ts
+    // (2a:1243-1248, 2b:1249-1250, 2c:1217-1223, 2d:1225/1103-1125, 2d2:1226-1232,
+    // 2e:1233-1236, 2e2:1237/1103-1125, 2f:1238/1159-1166, 2f2:1170-1178, 2g:1179-1191).
     requiredLoginSteps: [
       {
         step: "2a",
@@ -114,22 +117,50 @@ export const PORTAL_EXPECTATIONS: readonly PortalExpectation[] = [
       {
         step: "2b",
         status: 200,
-        outcome: "shared_tenant_member_password_and_totp_login",
+        outcome: "shared_tenant_member_password_login",
       },
       {
         step: "2d2",
         status: 401,
-        outcome: "replaced_password_rejected_with_a_valid_code",
+        outcome: "enrolled_second_factor_is_required",
       },
       {
         step: "2e",
+        status: 200,
+        outcome: "password_and_totp_login",
+      },
+      {
+        step: "2f2",
+        status: 401,
+        outcome: "replaced_password_rejected_with_a_valid_code",
+      },
+      {
+        step: "2g",
         status: 200,
         outcome: "reauthenticated_with_new_password_and_totp",
       },
     ],
     requiredOtherSteps: [
-      { step: "2c", status: 200 },
-      { step: "2d", status: 201 },
+      {
+        step: "2c",
+        status: 201,
+        outcome: "totp_enrolled_confirmed_and_recovery_codes_issued",
+      },
+      {
+        step: "2d",
+        status: 200,
+        outcome: "session_inventory_verified_and_signed_out",
+      },
+      {
+        step: "2e2",
+        status: 200,
+        outcome: "session_inventory_verified_and_signed_out",
+      },
+      {
+        step: "2f",
+        status: 201,
+        outcome: "shared_tenant_password_reset_confirmed_on_tenant_portal",
+      },
     ],
   },
   directPortalExpectation(
@@ -500,7 +531,7 @@ function reconcilePortal(
   const caveats: string[] = [];
   if (expectation.portal === "enterprise-dispatch-web") {
     caveats.push(
-      "Uses shared_invitation via tenant-console-web; no separate enterprise /invite, password setup, or TOTP enrollment step.",
+      "Uses shared_invitation via tenant-console-web for invitation and initial password setup (no separate enterprise /invite URL); enrolls and verifies its own TOTP on enterprise-dispatch-web (/account/security/totp, step 2c).",
     );
   }
 
@@ -757,7 +788,7 @@ function buildAcceptanceItems(params: {
         physicalAuthenticator === true
           ? "Missing non-password-journey role accounts listed in uncoveredRoles."
           : "TOTP codes were produced by a programmatic simulated authenticator (physicalAuthenticator: false), not a physical device.",
-        "Enterprise portal shares tenant invitation/password/TOTP enrollment instead of running separate steps.",
+        "Enterprise portal shares tenant-console-web invitation and initial password setup (hasSeparateInvitationUrl: false; password reset mail targets tenant-console-web), while TOTP enrollment is verified on enterprise-dispatch-web itself.",
         "Missing human Google OIDC login, Cloud Run IAP workforce login, and unauthorized negative-account check.",
         `Missing canonical role codes (${missingCanonicalRoles.length}): ${missingCanonicalRoles.join(", ")}.`,
         `Missing bank console display roles (${missingDisplayRoles.length}, projected from canonical tenant roles): ${missingDisplayRoles.join(", ")}.`,
@@ -1023,7 +1054,7 @@ export function reconcileEntryReceipt(
         hasSeparateInvitationUrl: enterpriseInv
           ? readBoolean(enterpriseInv.hasSeparateInvitationUrl)
           : null,
-        note: "enterprise-dispatch-web shares tenant-console-web's invitation, password setup, and TOTP enrollment; it does not have a separate /invite flow.",
+        note: "enterprise-dispatch-web shares tenant-console-web's invitation and initial password setup (no separate /invite flow; password reset mail targets tenant-console-web), and enrolls/verifies its own TOTP on enterprise-dispatch-web (/account/security/totp).",
       },
     },
     uncoveredEntries: UNCOVERED_ENTRIES,
@@ -1131,7 +1162,7 @@ function main(): void {
     console.log(JSON.stringify(report, null, 2));
   } else {
     console.log(
-      `SR-LIVE-ENTRY-001-DEV-2 receipt check: ${report.receiptCheckStatus} (formalAcceptance=${report.formalAcceptance})`,
+      `SR-LIVE-ENTRY-001 receipt check: ${report.receiptCheckStatus} (formalAcceptance=${report.formalAcceptance})`,
     );
     console.log(`Receipt SHA-256: ${report.receiptSha256}`);
     console.log(

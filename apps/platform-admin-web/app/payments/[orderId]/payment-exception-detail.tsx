@@ -31,6 +31,7 @@ import {
 } from "./payment-exception-model";
 import {
   paymentActionLabel,
+  paymentDisabledReason,
   paymentExceptionCopy,
   paymentStatusLabel,
 } from "./translations";
@@ -57,6 +58,17 @@ const statusListStyle: CSSProperties = {
   display: "flex",
   flexWrap: "wrap",
   gap: 7,
+};
+
+const disabledActionStyle: CSSProperties = {
+  display: "grid",
+  gap: 4,
+  justifyItems: "start",
+};
+
+const disabledReasonStyle: CSSProperties = {
+  fontSize: 11,
+  color: theme.textDim,
 };
 
 function auditTone(actionName: string): ManagementTone {
@@ -453,13 +465,24 @@ export function PaymentExceptionDetail({ orderId }: { orderId: string }) {
                         </span>
                       </CanvasBtn>
                     ) : (
-                      <CanvasActionButton
-                        theme={theme}
-                        descriptor={descriptor}
-                        label={paymentActionLabel(locale, descriptor.action)}
-                        en={descriptor.action}
-                        icon="refresh"
-                      />
+                      <span style={disabledActionStyle}>
+                        <CanvasActionButton
+                          theme={theme}
+                          descriptor={{
+                            ...descriptor,
+                            disabledReasonCode: null,
+                          }}
+                          label={paymentActionLabel(locale, descriptor.action)}
+                          en={descriptor.action}
+                          icon="refresh"
+                        />
+                        <span style={disabledReasonStyle}>
+                          {paymentDisabledReason(
+                            locale,
+                            descriptor.disabledReasonCode,
+                          )}
+                        </span>
+                      </span>
                     )}
                   </span>
                 ))}

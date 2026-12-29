@@ -4,9 +4,12 @@ name: Live Entry & Map Acceptance (SR-LIVE-ENTRY-MAP-RUNNER-001)
 # live profiles against an already-deployed candidate:
 #
 #   entry-acceptance — reuses the existing, unmodified
-#                       verify-iam-staging-live.mjs plus an additional
-#                       positive/negative realm-role HTTP boundary check
-#                       driven by a deployment-issued role session.
+#                       verify-iam-staging-live.mjs plus positive, unauth, and
+#                       authenticated forbidden (403) realm-role HTTP boundary
+#                       checks driven by a per-run short-lived WIF tenant_admin
+#                       session (in-process only, never written to GITHUB_ENV,
+#                       guaranteed revocation; API boundary evidence only, not
+#                       human/Google/IAP login evidence).
 #   map-acceptance   — reuses the existing, unmodified
 #                       verify-google-map-provider-live.mjs (live
 #                       Geocoding/Routes/Maps JS checks), plus V0049 service
@@ -60,11 +63,19 @@ jobs:
     if: ${{ github.event.inputs.run_entry_profile != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    concurrency:
+      group: live-entry-tenant-admin-session
+      cancel-in-progress: false
     env:
       CANDIDATE_SHA: ${{ github.event.inputs.candidate_sha || github.sha }}
       WORKFLOW_SHA: ${{ github.event.inputs.candidate_sha || github.sha }}
       DRTS_CANDIDATE_SHA: ${{ github.event.inputs.candidate_sha || github.sha }}
       DRTS_LIVE_ENTRY_EVIDENCE_PATH: ${{ github.workspace }}/.artifacts/live-entry-acceptance/evidence-entry.json
+      DRTS_LIVE_ENTRY_EXECUTION_LOG_PATH: ${{ github.workspace }}/.artifacts/live-entry-acceptance/execution-log.txt
       DRTS_LIVE_ENTRY_ALLOWED_TARGETS: ${{ vars.DRTS_LIVE_ENTRY_ALLOWED_TARGETS }}
       DRTS_LIVE_ENTRY_API_ORIGIN: ${{ vars.DRTS_LIVE_ENTRY_API_ORIGIN }}
       DRTS_LIVE_ENTRY_TENANT_ORIGIN: ${{ vars.DRTS_LIVE_ENTRY_TENANT_ORIGIN }}
@@ -77,13 +88,19 @@ jobs:
       DRTS_LIVE_ENTRY_NEGATIVE_ROUTE: ${{ vars.DRTS_LIVE_ENTRY_NEGATIVE_ROUTE }}
       DRTS_LIVE_ENTRY_NEGATIVE_EXPECTED_STATUS: ${{ vars.DRTS_LIVE_ENTRY_NEGATIVE_EXPECTED_STATUS }}
       DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE: ${{ vars.DRTS_LIVE_ENTRY_FORBIDDEN_ROUTE }}
-      DRTS_LIVE_ENTRY_ROLE_SESSION_TOKEN: ${{ secrets.DRTS_LIVE_ENTRY_ROLE_SESSION_TOKEN }}
+      DEV_GCP_PROJECT_ID: ${{ vars.DEV_GCP_PROJECT_ID }}
+      DRTS_LIVE_ENTRY_TEST_TENANT_ID: ${{ vars.DRTS_LIVE_ENTRY_TEST_TENANT_ID || vars.DRTS_LIVE_MAIL_TEST_TENANT_ID }}
+      DRTS_LIVE_ENTRY_TENANT_ACTOR_ID: ${{ vars.DRTS_LIVE_ENTRY_TENANT_ACTOR_ID || vars.DRTS_LIVE_MAIL_TENANT_ACTOR_ID }}
     steps:
       - name: Validate candidate_sha input
         run: |
           sha="$CANDIDATE_SHA"
           if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::candidate_sha must be a full 40-character commit SHA, got: $sha"
+            exit 1
+          fi
+          if [ "$DEV_GCP_PROJECT_ID" != "drts-dev-devcc-20260825" ]; then
+            echo "::error::DEV_GCP_PROJECT_ID must equal drts-dev-devcc-20260825, got: $DEV_GCP_PROJECT_ID"
             exit 1
           fi
 
@@ -119,17 +136,41 @@ jobs:
           set -o pipefail
           pnpm install --frozen-lockfile 2>&1 | tee -a .artifacts/live-entry-acceptance/execution-log.txt
 
+      - name: Preflight inputs, overlap guard, and deployed SHA before cloud authentication
+        id: preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./apps/api/node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-entry-001/entry-session.ts --preflight
+
+      - name: Authenticate with existing dev WIF
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.DEV_GCP_PROJECT_ID }}
+
+      # Do NOT pipe through tee into execution-log.txt: entry-acceptance-runner.ts
+      # emits ::add-mask:: commands on stdout and writes its own redacted summary
+      # directly to DRTS_LIVE_ENTRY_EXECUTION_LOG_PATH. The short-lived session
+      # token stays strictly in-process and is never written to GITHUB_ENV.
       - name: Run live entry acceptance profile
         id: runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRTS_LIVE_ENTRY_WIF_SERVICE_ACCOUNT: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          DRTS_LIVE_ENTRY_WIF_FEDERATED_TOKEN: ${{ steps.auth.outputs.auth_token }}
         run: |
-          set -o pipefail
-          ./apps/api/node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-entry-001/entry-acceptance-runner.ts \
-            2>&1 | tee -a .artifacts/live-entry-acceptance/execution-log.txt
+          set -euo pipefail
+          printf '::add-mask::%s\n' "${DRTS_LIVE_ENTRY_WIF_FEDERATED_TOKEN//%/%25}"
+          exec ./apps/api/node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-entry-001/entry-acceptance-runner.ts
 
       - name: Record run status
         if: always()
         env:
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          PREFLIGHT_OUTCOME: ${{ steps.preflight.outcome }}
+          AUTH_OUTCOME: ${{ steps.auth.outcome }}
           RUNNER_OUTCOME: ${{ steps.runner.outcome }}
         run: |
           python3 - <<'PY_STATUS'
@@ -142,11 +183,27 @@ jobs:
           status_path.parent.mkdir(parents=True, exist_ok=True)
 
           install_outcome = os.environ.get("INSTALL_OUTCOME", "unknown")
+          preflight_outcome = os.environ.get("PREFLIGHT_OUTCOME", "unknown")
+          auth_outcome = os.environ.get("AUTH_OUTCOME", "unknown")
           runner_outcome = os.environ.get("RUNNER_OUTCOME", "unknown")
+
+          evidence_status = None
+          if evidence_path.exists():
+              try:
+                  evidence_data = json.loads(evidence_path.read_text())
+                  evidence_status = evidence_data.get("status") if isinstance(evidence_data, dict) else None
+              except ValueError:
+                  evidence_status = None
 
           if install_outcome != "success":
               status = "not_run"
-          elif runner_outcome == "success" and evidence_path.exists():
+          elif (
+              preflight_outcome == "success"
+              and auth_outcome == "success"
+              and runner_outcome == "success"
+              and evidence_path.exists()
+              and evidence_status == "passed"
+          ):
               status = "passed"
           else:
               status = "failed"
@@ -156,8 +213,11 @@ jobs:
               "workflow_sha": os.environ.get("WORKFLOW_SHA", ""),
               "status": status,
               "install_outcome": install_outcome,
+              "preflight_outcome": preflight_outcome,
+              "auth_outcome": auth_outcome,
               "runner_outcome": runner_outcome,
               "evidence_present": evidence_path.exists(),
+              "evidence_status": evidence_status,
           }, indent=2) + "\n")
           print(f"Run status recorded: {status}")
           PY_STATUS

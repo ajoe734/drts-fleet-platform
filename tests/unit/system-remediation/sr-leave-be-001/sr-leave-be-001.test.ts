@@ -17,6 +17,7 @@ import {
   IdempotencyService,
 } from "../../../../apps/api/src/common/idempotency";
 import type { PassthroughResponseLike } from "../../../../apps/api/src/common/idempotency-http";
+import { isPersistedSuppressionActive } from "../../../../apps/api/src/modules/incident/driver-ops-instruction";
 
 describe("SR-LEAVE-BE-001: 請假資料與審核／班次連動服務", () => {
   const repoRoot = path.resolve(__dirname, "../../../../");
@@ -41,7 +42,9 @@ describe("SR-LEAVE-BE-001: 請假資料與審核／班次連動服務", () => {
       expect(leaveAlloc.migration_filename).toBe("V0094__sr_driver_leave.sql");
       expect(leaveAlloc.domain).toBe("driver_leave");
       expect(leaveAlloc.target_schema).toBe("ops");
-      expect(leaveAlloc.primary_tables).toContain("ops.phase1_driver_leave_requests");
+      expect(leaveAlloc.primary_tables).toContain(
+        "ops.phase1_driver_leave_requests",
+      );
     });
 
     it("exports driver leave types, statuses, and grace window according to canonical contracts", () => {
@@ -54,26 +57,48 @@ describe("SR-LEAVE-BE-001: 請假資料與審核／班次連動服務", () => {
       expect(fs.existsSync(migrationPath)).toBe(true);
       const sql = fs.readFileSync(migrationPath, "utf-8");
 
-      expect(sql).toContain("CREATE TABLE IF NOT EXISTS ops.phase1_driver_leave_requests");
-      expect(sql).toContain("leave_id                    varchar(100) PRIMARY KEY");
-      expect(sql).toContain("driver_id                   varchar(100) NOT NULL");
+      expect(sql).toContain(
+        "CREATE TABLE IF NOT EXISTS ops.phase1_driver_leave_requests",
+      );
+      expect(sql).toContain(
+        "leave_id                    varchar(100) PRIMARY KEY",
+      );
+      expect(sql).toContain(
+        "driver_id                   varchar(100) NOT NULL",
+      );
       expect(sql).toContain("leave_type                  varchar(50) NOT NULL");
       expect(sql).toContain("start_time                  timestamptz NOT NULL");
       expect(sql).toContain("end_time                    timestamptz NOT NULL");
       expect(sql).toContain("reason                      text NOT NULL");
-      expect(sql).toContain("status                      varchar(30) NOT NULL DEFAULT 'pending'");
-      expect(sql).toContain("impacted_shift_ids          text[] NOT NULL DEFAULT '{}'");
+      expect(sql).toContain(
+        "status                      varchar(30) NOT NULL DEFAULT 'pending'",
+      );
+      expect(sql).toContain(
+        "impacted_shift_ids          text[] NOT NULL DEFAULT '{}'",
+      );
       expect(sql).toContain("record                      jsonb NOT NULL");
 
       // Indexes
-      expect(sql).toContain("CREATE INDEX IF NOT EXISTS idx_driver_leave_requests_driver");
-      expect(sql).toContain("CREATE INDEX IF NOT EXISTS idx_driver_leave_requests_status");
-      expect(sql).toContain("CREATE INDEX IF NOT EXISTS idx_driver_leave_requests_driver_status");
-      expect(sql).toContain("CREATE INDEX IF NOT EXISTS idx_driver_leave_requests_time_range");
+      expect(sql).toContain(
+        "CREATE INDEX IF NOT EXISTS idx_driver_leave_requests_driver",
+      );
+      expect(sql).toContain(
+        "CREATE INDEX IF NOT EXISTS idx_driver_leave_requests_status",
+      );
+      expect(sql).toContain(
+        "CREATE INDEX IF NOT EXISTS idx_driver_leave_requests_driver_status",
+      );
+      expect(sql).toContain(
+        "CREATE INDEX IF NOT EXISTS idx_driver_leave_requests_time_range",
+      );
 
       // Foreign key relaxation for matching suppressions
-      expect(sql).toContain("ALTER TABLE ops.phase1_driver_matching_suppressions");
-      expect(sql).toContain("DROP CONSTRAINT IF EXISTS phase1_driver_matching_suppressions_source_incident_id_fkey");
+      expect(sql).toContain(
+        "ALTER TABLE ops.phase1_driver_matching_suppressions",
+      );
+      expect(sql).toContain(
+        "DROP CONSTRAINT IF EXISTS phase1_driver_matching_suppressions_source_incident_id_fkey",
+      );
     });
   });
 
@@ -334,8 +359,9 @@ describe("SR-LEAVE-BE-001: 請假資料與審核／班次連動服務", () => {
     });
 
     it("AC-LEAVE-POS-4: records matching suppression in ops.phase1_driver_matching_suppressions", async () => {
-      const suppression = repo.getMemorySuppression(expect.any(String) as any) ||
-        Array.from((repo as any).suppressions.values())[0] as any;
+      const suppression =
+        repo.getMemorySuppression(expect.any(String) as any) ||
+        (Array.from((repo as any).suppressions.values())[0] as any);
 
       expect(suppression).toBeDefined();
       expect(suppression.driverId).toBe("driver_001");
@@ -509,8 +535,14 @@ describe("SR-LEAVE-BE-001: 請假資料與審核／班次連動服務", () => {
     });
 
     it("allows new leave after previous overlapping leave is withdrawn", async () => {
-      const existing = (await service.listLeaves({ driverId: "driver_001" })).items[0]!;
-      await service.withdrawLeave(existing.leaveId, "driver_001", undefined, now);
+      const existing = (await service.listLeaves({ driverId: "driver_001" }))
+        .items[0]!;
+      await service.withdrawLeave(
+        existing.leaveId,
+        "driver_001",
+        undefined,
+        now,
+      );
 
       const replacement = await service.createLeave(
         "driver_001",
@@ -607,7 +639,9 @@ describe("SR-LEAVE-BE-001: 請假資料與審核／班次連動服務", () => {
     });
 
     it("returns 404 LEAVE_NOT_FOUND when querying or acting on non-existent leave", async () => {
-      await expect(service.getLeaveById("lv_nonexistent")).rejects.toMatchObject({
+      await expect(
+        service.getLeaveById("lv_nonexistent"),
+      ).rejects.toMatchObject({
         status: 404,
         code: DRIVER_LEAVE_ERROR_CODES.LEAVE_NOT_FOUND,
       });
@@ -840,6 +874,378 @@ describe("SR-LEAVE-BE-001: 請假資料與審核／班次連動服務", () => {
       );
       expect(eligibility.onLeave).toBe(true);
       expect(eligibility.eligibility).toBe("ineligible");
+
+      // Verify half-open [start, end) boundary on reloaded service & sync repo
+      const beforeEnd = new Date("2026-09-11T16:59:59.999Z");
+      const beforeEndEligibility = await service2.getDriverPresenceEligibility(
+        "driver_001",
+        beforeEnd,
+      );
+      expect(beforeEndEligibility.onLeave).toBe(true);
+      expect(beforeEndEligibility.eligibility).toBe("ineligible");
+      expect(repo2.isDriverOnLeaveSync("driver_001", beforeEnd.getTime())).toBe(
+        true,
+      );
+
+      const exactEnd = new Date("2026-09-11T17:00:00.000Z");
+      const exactEndEligibility = await service2.getDriverPresenceEligibility(
+        "driver_001",
+        exactEnd,
+      );
+      expect(exactEndEligibility.onLeave).toBe(false);
+      expect(exactEndEligibility.eligibility).toBe("eligible");
+      expect(repo2.isDriverOnLeaveSync("driver_001", exactEnd.getTime())).toBe(
+        false,
+      );
+    });
+  });
+
+  describe("10. Half-Open [start, end) Boundary, Adjacent Shifts & Consecutive Leaves", () => {
+    const baseNow = new Date("2026-09-10T10:00:00.000Z");
+
+    it("enforces [start, end) consistently across async service, sync repository, and suppression expiry", async () => {
+      const repo = new DriverLeaveRepository();
+      const service = new DriverLeaveService(repo);
+      const start = new Date("2026-09-11T08:00:00.000Z");
+      const end = new Date("2026-09-11T12:00:00.000Z");
+
+      const created = await service.createLeave(
+        "driver_001",
+        {
+          leaveType: "personal",
+          startTime: start.toISOString(),
+          endTime: end.toISOString(),
+          reason: "Boundary verification leave",
+        },
+        baseNow,
+      );
+      const approved = await service.reviewLeave(
+        created.leaveId,
+        "ops_manager",
+        { decision: "approve" },
+        baseNow,
+      );
+      const suppression = repo.getMemorySuppression(approved.leaveId);
+      expect(suppression).toBeDefined();
+
+      const cases: Array<{ label: string; atMs: number; onLeave: boolean }> = [
+        { label: "start - 1ms", atMs: start.getTime() - 1, onLeave: false },
+        { label: "exact start", atMs: start.getTime(), onLeave: true },
+        { label: "end - 1ms", atMs: end.getTime() - 1, onLeave: true },
+        { label: "exact end", atMs: end.getTime(), onLeave: false },
+      ];
+
+      for (const c of cases) {
+        const at = new Date(c.atMs);
+        const suppActive = isPersistedSuppressionActive(
+          {
+            active: suppression!.active,
+            liftedAt: suppression!.liftedAt,
+            expiresAt: suppression!.expiresAt,
+            effectiveStart: String(suppression!.record.effectiveStart),
+          },
+          c.atMs,
+        );
+
+        expect(suppActive, `${c.label}: suppression`).toBe(c.onLeave);
+        expect(
+          await service.isDriverOnLeave("driver_001", at),
+          `${c.label}: isDriverOnLeave`,
+        ).toBe(c.onLeave);
+        expect(
+          repo.isDriverOnLeaveSync("driver_001", c.atMs),
+          `${c.label}: isDriverOnLeaveSync`,
+        ).toBe(c.onLeave);
+
+        const active = await service.getActiveLeaveForDriver("driver_001", at);
+        expect(active?.leaveId ?? null, `${c.label}: activeLeave`).toBe(
+          c.onLeave ? approved.leaveId : null,
+        );
+
+        const eligibility = await service.getDriverPresenceEligibility(
+          "driver_001",
+          at,
+        );
+        expect(eligibility.onLeave, `${c.label}: eligibility.onLeave`).toBe(
+          c.onLeave,
+        );
+        expect(
+          eligibility.eligibility,
+          `${c.label}: eligibility.eligibility`,
+        ).toBe(c.onLeave ? "ineligible" : "eligible");
+
+        if (c.onLeave) {
+          await expect(
+            service.assertDriverCanClockIn("driver_001", at),
+            `${c.label}: clockIn`,
+          ).rejects.toMatchObject({
+            status: 409,
+            code: DRIVER_LEAVE_ERROR_CODES.DRIVER_ON_LEAVE,
+          });
+          await expect(
+            service.assertDriverCanGoOnline("driver_001", at),
+            `${c.label}: goOnline`,
+          ).rejects.toMatchObject({
+            status: 409,
+            code: DRIVER_LEAVE_ERROR_CODES.DRIVER_ON_LEAVE,
+          });
+        } else {
+          await expect(
+            service.assertDriverCanClockIn("driver_001", at),
+            `${c.label}: clockIn`,
+          ).resolves.toBeUndefined();
+          await expect(
+            service.assertDriverCanGoOnline("driver_001", at),
+            `${c.label}: goOnline`,
+          ).resolves.toBeUndefined();
+        }
+      }
+    });
+
+    it("leaves preceding and following adjacent shifts unmarked and allows clock-in at exact leave end", async () => {
+      const repo = new DriverLeaveRepository();
+      const service = new DriverLeaveService(repo);
+      const start = new Date("2026-09-11T08:00:00.000Z");
+      const end = new Date("2026-09-11T12:00:00.000Z");
+
+      repo.seedShifts([
+        {
+          shiftId: "shift_prev_adjacent",
+          driverId: "driver_001",
+          scheduledStart: new Date(start.getTime() - 3600_000).toISOString(),
+          scheduledEnd: start.toISOString(),
+          clockInAt: new Date(start.getTime() - 3600_000).toISOString(),
+          clockOutAt: null,
+          record: {},
+        },
+        {
+          shiftId: "shift_inside",
+          driverId: "driver_001",
+          scheduledStart: new Date(start.getTime() + 1).toISOString(),
+          scheduledEnd: new Date(end.getTime() - 1).toISOString(),
+          clockInAt: new Date(start.getTime() + 1).toISOString(),
+          clockOutAt: null,
+          record: {},
+        },
+        {
+          shiftId: "shift_next_adjacent",
+          driverId: "driver_001",
+          scheduledStart: end.toISOString(),
+          scheduledEnd: new Date(end.getTime() + 3600_000).toISOString(),
+          clockInAt: end.toISOString(),
+          clockOutAt: null,
+          record: {},
+        },
+      ]);
+
+      const created = await service.createLeave(
+        "driver_001",
+        {
+          leaveType: "sick",
+          startTime: start.toISOString(),
+          endTime: end.toISOString(),
+          reason: "Half-day leave between adjacent shifts",
+        },
+        baseNow,
+      );
+      const approved = await service.reviewLeave(
+        created.leaveId,
+        "ops_manager",
+        { decision: "approve" },
+        baseNow,
+      );
+
+      expect(approved.impactedShiftIds).toEqual(["shift_inside"]);
+      expect(
+        repo.getMemoryShift("shift_prev_adjacent")?.record.leaveReassigned,
+      ).toBeUndefined();
+      expect(repo.getMemoryShift("shift_inside")?.record.leaveReassigned).toBe(
+        true,
+      );
+      expect(
+        repo.getMemoryShift("shift_next_adjacent")?.record.leaveReassigned,
+      ).toBeUndefined();
+
+      expect(await service.isDriverOnLeave("driver_001", end)).toBe(false);
+      expect(repo.isDriverOnLeaveSync("driver_001", end.getTime())).toBe(false);
+      await expect(
+        service.assertDriverCanClockIn("driver_001", end),
+      ).resolves.toBeUndefined();
+    });
+
+    it("keeps driver on leave across consecutive approved leaves [T1, T2) and [T2, T3) in both creation orders", async () => {
+      const t1 = new Date("2026-09-11T08:00:00.000Z");
+      const t2 = new Date("2026-09-11T12:00:00.000Z");
+      const t3 = new Date("2026-09-11T16:00:00.000Z");
+
+      const scenarios: Array<{
+        driverId: string;
+        createSecondFirst: boolean;
+      }> = [
+        { driverId: "driver_consec_a", createSecondFirst: false },
+        { driverId: "driver_consec_b", createSecondFirst: true },
+      ];
+
+      for (const scenario of scenarios) {
+        const repo = new DriverLeaveRepository();
+        const service = new DriverLeaveService(repo);
+        const firstNow = new Date("2026-09-10T10:00:00.000Z");
+        const secondNow = new Date("2026-09-10T10:01:00.000Z");
+
+        const createFirst = (at: Date) =>
+          service.createLeave(
+            scenario.driverId,
+            {
+              leaveType: "personal",
+              startTime: t1.toISOString(),
+              endTime: t2.toISOString(),
+              reason: "First consecutive leave",
+            },
+            at,
+          );
+        const createSecond = (at: Date) =>
+          service.createLeave(
+            scenario.driverId,
+            {
+              leaveType: "sick",
+              startTime: t2.toISOString(),
+              endTime: t3.toISOString(),
+              reason: "Second consecutive leave",
+            },
+            at,
+          );
+
+        const leave1 = scenario.createSecondFirst
+          ? await (async () => {
+              const l2 = await createSecond(firstNow);
+              const l1 = await createFirst(secondNow);
+              await service.reviewLeave(
+                l2.leaveId,
+                "ops_manager",
+                { decision: "approve" },
+                secondNow,
+              );
+              await service.reviewLeave(
+                l1.leaveId,
+                "ops_manager",
+                { decision: "approve" },
+                secondNow,
+              );
+              return { l1, l2 };
+            })()
+          : await (async () => {
+              const l1 = await createFirst(firstNow);
+              const l2 = await createSecond(secondNow);
+              await service.reviewLeave(
+                l1.leaveId,
+                "ops_manager",
+                { decision: "approve" },
+                secondNow,
+              );
+              await service.reviewLeave(
+                l2.leaveId,
+                "ops_manager",
+                { decision: "approve" },
+                secondNow,
+              );
+              return { l1, l2 };
+            })();
+
+        const checks: Array<{
+          label: string;
+          atMs: number;
+          expectedLeaveId: string | null;
+        }> = [
+          { label: "T1 - 1ms", atMs: t1.getTime() - 1, expectedLeaveId: null },
+          {
+            label: "exact T1",
+            atMs: t1.getTime(),
+            expectedLeaveId: leave1.l1.leaveId,
+          },
+          {
+            label: "T2 - 1ms",
+            atMs: t2.getTime() - 1,
+            expectedLeaveId: leave1.l1.leaveId,
+          },
+          {
+            label: "exact T2",
+            atMs: t2.getTime(),
+            expectedLeaveId: leave1.l2.leaveId,
+          },
+          {
+            label: "T3 - 1ms",
+            atMs: t3.getTime() - 1,
+            expectedLeaveId: leave1.l2.leaveId,
+          },
+          { label: "exact T3", atMs: t3.getTime(), expectedLeaveId: null },
+        ];
+
+        for (const c of checks) {
+          const at = new Date(c.atMs);
+          const onLeave = c.expectedLeaveId !== null;
+          const active = await service.getActiveLeaveForDriver(
+            scenario.driverId,
+            at,
+          );
+          expect(
+            active?.leaveId ?? null,
+            `${scenario.driverId} ${c.label}: activeLeave`,
+          ).toBe(c.expectedLeaveId);
+          expect(
+            await service.isDriverOnLeave(scenario.driverId, at),
+            `${scenario.driverId} ${c.label}: isDriverOnLeave`,
+          ).toBe(onLeave);
+          expect(
+            repo.isDriverOnLeaveSync(scenario.driverId, c.atMs),
+            `${scenario.driverId} ${c.label}: isDriverOnLeaveSync`,
+          ).toBe(onLeave);
+
+          if (onLeave) {
+            let clockInErr: unknown;
+            try {
+              await service.assertDriverCanClockIn(scenario.driverId, at);
+            } catch (err) {
+              clockInErr = err;
+            }
+            expect(
+              clockInErr,
+              `${scenario.driverId} ${c.label}: clockIn`,
+            ).toBeInstanceOf(ApiRequestError);
+            expect(
+              (clockInErr as ApiRequestError).getStatus(),
+              `${scenario.driverId} ${c.label}: clockIn status`,
+            ).toBe(409);
+            expect(
+              (clockInErr as ApiRequestError).code,
+              `${scenario.driverId} ${c.label}: clockIn code`,
+            ).toBe(DRIVER_LEAVE_ERROR_CODES.DRIVER_ON_LEAVE);
+            expect(
+              (
+                (clockInErr as ApiRequestError).getResponse() as {
+                  error: { details: { leaveId: string } };
+                }
+              ).error.details.leaveId,
+              `${scenario.driverId} ${c.label}: clockIn leaveId`,
+            ).toBe(c.expectedLeaveId);
+            await expect(
+              service.assertDriverCanGoOnline(scenario.driverId, at),
+              `${scenario.driverId} ${c.label}: goOnline`,
+            ).rejects.toMatchObject({
+              status: 409,
+              code: DRIVER_LEAVE_ERROR_CODES.DRIVER_ON_LEAVE,
+            });
+          } else {
+            await expect(
+              service.assertDriverCanClockIn(scenario.driverId, at),
+              `${scenario.driverId} ${c.label}: clockIn`,
+            ).resolves.toBeUndefined();
+            await expect(
+              service.assertDriverCanGoOnline(scenario.driverId, at),
+              `${scenario.driverId} ${c.label}: goOnline`,
+            ).resolves.toBeUndefined();
+          }
+        }
+      }
     });
   });
 });

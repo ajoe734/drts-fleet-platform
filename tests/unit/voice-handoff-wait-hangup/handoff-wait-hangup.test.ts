@@ -178,6 +178,11 @@ function database(overrides: Row = {}, accepted: Record<string, Row[]> = {}) {
       return state.legEndedAt
         ? [{ leg_id: LEG, ended_at: new Date(state.legEndedAt) }]
         : [];
+    if (text.startsWith("UPDATE crm.phase1_call_sessions c")) {
+      expect(values).toEqual(["call-1", SESSION, LEG]);
+      expect(state.legEndedAt).toBeTruthy();
+      return [];
+    }
     if (text.startsWith("UPDATE voice.call_leg")) {
       if (state.legEndedAt || values[0] !== LEG) return [];
       state.legEndedAt = String(values[4]);
@@ -570,6 +575,15 @@ const CLOSED = {
   closeEvents: 1,
   finalizeItems: 1,
 };
+/** No request was saved, so the hangup closed the call by itself. The
+ * recorder starts the finalization of such a call. */
+const CLOSED_ALONE = {
+  ...CLOSED,
+  owner: "ai",
+  queue: undefined,
+  handoff: undefined,
+  finalizeItems: 0,
+};
 const NOTHING_CLOSED = {
   legEndedAt: null,
   closeEvents: 0,
@@ -604,7 +618,7 @@ const ORDERS: Array<
       await request.waiting;
       await call.hangUp();
       const reports = call.requests.length;
-      expect(f.read()).toMatchObject({ queue: undefined, closeEvents: 0 });
+      expect(f.read()).toMatchObject(CLOSED_ALONE);
       request.release();
       const promised = await asked;
       // The API settled it: the gateway sent nothing more.
@@ -651,11 +665,13 @@ describe("A. the hangup and the request for a human, in either order", () => {
 
       const promised = await run(f, call, () => f[ask]());
 
-      expect(f.read()).toMatchObject({ ...CLOSED, owner });
       const hangupWasFirst = order.includes("has finished with the hangup");
+      expect(f.read()).toMatchObject(
+        hangupWasFirst ? CLOSED_ALONE : { ...CLOSED, owner },
+      );
       expect(promised).toBe(!hangupWasFirst);
       // No operator could ever have read a caller who had already gone.
-      if (hangupWasFirst) expect(f.committedQueue).toEqual(["caller_dropped"]);
+      if (hangupWasFirst) expect(f.committedQueue).toEqual([]);
 
       // Neither side changes, reopens or closes the call a second time.
       const closed = f.read();
@@ -729,20 +745,22 @@ describe("B. a waiting call still saved as handoff_wait, ai, connecting", () => 
 
 describe("C. an order and a callback accepted before the hangup", () => {
   describe.each(ENTRIES)("asked by %s", (_entry, ask) => {
-    it.each(ORDERS)("are unchanged when %s", async (_order, run) => {
+    it.each(ORDERS)("are unchanged when %s", async (order, run) => {
       const f = api({}, acceptedWork());
       const call = await connect(f);
+      const queued = !order.includes("has finished with the hangup");
+      const closed = queued ? CLOSED : CLOSED_ALONE;
 
       await run(f, call, () => f[ask]());
       // Before the repeat, which could close what the first hangup left open.
-      expect(f.read()).toMatchObject(CLOSED);
+      expect(f.read()).toMatchObject(closed);
       expect(f.accepted()).toEqual(acceptedWork());
 
       await call.hangUpAgain();
-      expect(f.read()).toMatchObject(CLOSED);
+      expect(f.read()).toMatchObject(closed);
       expect(f.accepted()).toEqual(acceptedWork());
       // The key press reads the open order from the same rows for the human.
-      if (ask === "keyPress")
+      if (ask === "keyPress" && queued)
         expect(f.handoff()!.summary).toMatchObject({
           unknownReceipt: { commandId: "command-0", status: "pending" },
         });
@@ -753,7 +771,7 @@ describe("C. an order and a callback accepted before the hangup", () => {
     const f = api({}, acceptedWork());
     const call = await connect(f);
     await call.hangUp();
-    expect(f.read()).toMatchObject({ queue: undefined, closeEvents: 0 });
+    expect(f.read()).toMatchObject(CLOSED_ALONE);
     expect(f.accepted()).toEqual(acceptedWork());
   });
 });

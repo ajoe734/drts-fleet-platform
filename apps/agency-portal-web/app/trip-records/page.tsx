@@ -58,6 +58,12 @@ export default async function TripRecordsPage({
     if (val) exportParams.set(key, val);
   }
   const exportHref = `/trip-records/exports${exportParams.toString() ? `?${exportParams.toString()}` : ""}`;
+  // BUREAU-R13 §4: legalHold narrows the list only and the export API rejects
+  // it, so an export of this list would silently add the other hold states.
+  const exportable = !query.legalHold || query.legalHold === "all";
+  const allHoldsParams = new URLSearchParams(exportParams);
+  if (query.pageSize) allHoldsParams.set("pageSize", query.pageSize);
+  const allHoldsHref = `/trip-records${allHoldsParams.toString() ? `?${allHoldsParams.toString()}` : ""}`;
 
   const result = await loadAgencyData<AgencyPage<AgencyTripRecordView>>(
     "/trip-records",
@@ -171,9 +177,18 @@ export default async function TripRecordsPage({
           </select>
         </label>
         <button type="submit">{t("common.search", undefined, locale)}</button>
-        <a href={exportHref} style={{ alignSelf: "center" }}>
-          {t("tripRecords.exportCurrentScope", undefined, locale)}
-        </a>
+        {exportable ? (
+          <a href={exportHref} style={{ alignSelf: "center" }}>
+            {t("tripRecords.exportCurrentScope", undefined, locale)}
+          </a>
+        ) : (
+          <p role="note" style={{ flexBasis: "100%", margin: 0 }}>
+            {t("tripRecords.exportLegalHoldUnsupported", undefined, locale)}{" "}
+            <a href={allHoldsHref}>
+              {t("tripRecords.showAllLegalHolds", undefined, locale)}
+            </a>
+          </p>
+        )}
       </form>
       {result.data ? (
         <Card>

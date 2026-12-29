@@ -118,6 +118,10 @@ export class TenantsService implements OnModuleInit {
   private readonly logger = new Logger(TenantsService.name);
   private readonly tenants: Map<string, PlatformAdminTenantRecord> = new Map();
 
+  // Bootstrap supplies the initial local snapshot. Live requests use the
+  // configured repository, including after a transient bootstrap failure.
+  private tenantStore?: PlatformAdminRepository;
+
   constructor(
     private readonly auditNotificationService: AuditNotificationService,
     @Optional()
@@ -134,6 +138,9 @@ export class TenantsService implements OnModuleInit {
       return;
     }
 
+    if (this.platformAdminRepository.isEnabled?.()) {
+      this.tenantStore = this.platformAdminRepository;
+    }
     try {
       const persistedState = await this.platformAdminRepository.loadState();
       const platformTenants = this.sanitizePersistedTenants(
@@ -147,15 +154,19 @@ export class TenantsService implements OnModuleInit {
 
       if (persistedState.platformTenants.length === 0) {
         try {
-          await this.persistChanges(
-            {
-              platformTenants: this.list(),
-            },
-            "module init bootstrap",
-          );
-        } catch {
-          // Persistence failure is already reported by persistChanges;
-          // preserve non-fatal startup semantics.
+          // A peer may have seeded and edited this tenant since loadState.
+          for (const tenant of this.list()) {
+            await this.persistTenant(tenant, null, "module init bootstrap");
+          }
+        } catch (error) {
+          // A concurrent insert won. Keep synchronous readers in sync too.
+          if (
+            error instanceof ApiRequestError &&
+            error.code === "TENANT_CODE_CONFLICT"
+          ) {
+            await this.listForRead();
+          }
+          // Other persistence errors were reported and remain non-fatal.
         }
         return;
       }
@@ -168,7 +179,7 @@ export class TenantsService implements OnModuleInit {
         try {
           await this.persistChanges(
             {
-              platformTenants: this.list(),
+              platformTenants: this.tenantStore ? [] : this.list(),
               deletedPlatformTenantIds,
             },
             "module init strict auth sanitize",
@@ -194,6 +205,28 @@ export class TenantsService implements OnModuleInit {
 
   get(tenantId: string): TenantSummary {
     return this.cloneTenant(this.requireTenant(tenantId));
+  }
+
+  async listForRead(): Promise<TenantSummary[]> {
+    if (this.tenantStore) {
+      const rows = this.sanitizePersistedTenants(
+        await this.tenantStore.readPlatformTenants(),
+      );
+      this.tenants.clear();
+      for (const row of rows) this.tenants.set(row.id, row);
+    }
+    return this.list();
+  }
+
+  async getForRead(tenantId: string): Promise<TenantSummary> {
+    if (this.tenantStore) {
+      const [row] = this.sanitizePersistedTenants(
+        await this.tenantStore.readPlatformTenants(tenantId),
+      );
+      if (row) this.tenants.set(tenantId, row);
+      else this.tenants.delete(tenantId);
+    }
+    return this.get(tenantId);
   }
 
   async create(
@@ -227,12 +260,7 @@ export class TenantsService implements OnModuleInit {
       updatedAt: now,
     };
 
-    await this.persistChanges(
-      {
-        platformTenants: [this.cloneTenant(created)],
-      },
-      "create tenant",
-    );
+    await this.persistTenant(created, null, "create tenant");
     this.tenants.set(created.id, this.cloneTenant(created));
     this.logger.log(`Created tenant ${created.id} (${created.code})`);
     this.recordAudit(
@@ -258,12 +286,43 @@ export class TenantsService implements OnModuleInit {
     return this.cloneTenant(created);
   }
 
+  private tenantUpdateConflict(tenantId: string): ApiRequestError {
+    return new ApiRequestError(
+      HttpStatus.CONFLICT,
+      "TENANT_UPDATE_CONFLICT",
+      "Tenant changed. Reload its current settings and try again.",
+      { tenantId },
+    );
+  }
+
   async updateSettings(
     tenantId: string,
     command: UpdatePlatformTenantSettingsCommand,
     requestId?: string,
   ): Promise<TenantSummary> {
-    const current = this.requireTenant(tenantId);
+    const current = await this.getForRead(tenantId);
+    const expected = command.expectedSettings;
+    if (expected) {
+      const modules = expected.enabledModules;
+      const quotas = expected.quotas;
+      if (
+        (expected.name !== undefined && expected.name !== current.name) ||
+        (modules !== undefined &&
+          (!Array.isArray(modules) ||
+            modules.length !== current.enabledModules.length ||
+            current.enabledModules.some((code) => !modules.includes(code)))) ||
+        (quotas &&
+          (
+            ["activeDrivers", "monthlyBookings", "monthlyApiCalls"] as const
+          ).some(
+            (field) =>
+              quotas[field] !== undefined &&
+              quotas[field] !== current.quotas[field],
+          ))
+      ) {
+        throw this.tenantUpdateConflict(tenantId);
+      }
+    }
     const before = this.cloneTenant(current);
     const tenant = this.cloneTenant(current);
 
@@ -278,12 +337,7 @@ export class TenantsService implements OnModuleInit {
     }
     tenant.updatedAt = new Date().toISOString();
 
-    await this.persistChanges(
-      {
-        platformTenants: [this.cloneTenant(tenant)],
-      },
-      "update tenant settings",
-    );
+    await this.persistTenant(tenant, current, "update tenant settings");
     this.tenants.set(tenant.id, this.cloneTenant(tenant));
     this.recordAudit(
       {
@@ -316,7 +370,7 @@ export class TenantsService implements OnModuleInit {
     command: UpdatePlatformTenantOnboardingCommand,
     requestId?: string,
   ): Promise<TenantSummary> {
-    const current = this.requireTenant(tenantId);
+    const current = await this.getForRead(tenantId);
     const before = this.cloneTenant(current);
     const tenant = this.cloneTenant(current);
 
@@ -429,12 +483,7 @@ export class TenantsService implements OnModuleInit {
     }
 
     tenant.updatedAt = new Date().toISOString();
-    await this.persistChanges(
-      {
-        platformTenants: [this.cloneTenant(tenant)],
-      },
-      "update tenant onboarding",
-    );
+    await this.persistTenant(tenant, current, "update tenant onboarding");
     this.tenants.set(tenant.id, this.cloneTenant(tenant));
     this.recordAudit(
       {
@@ -467,7 +516,7 @@ export class TenantsService implements OnModuleInit {
     command: InviteTenantRoleCommand,
     requestId?: string,
   ): Promise<TenantSummary> {
-    const current = this.requireTenant(tenantId);
+    const current = await this.getForRead(tenantId);
     const tenant = this.cloneTenant(current);
     const roleCode = this.requireNonBlank(command.roleCode, "roleCode");
     const role = tenant.bootstrapDefaults.roleDefaults.find(
@@ -486,10 +535,7 @@ export class TenantsService implements OnModuleInit {
     role.invitedAt = now;
     tenant.updatedAt = now;
 
-    await this.persistChanges(
-      { platformTenants: [this.cloneTenant(tenant)] },
-      "invite tenant role",
-    );
+    await this.persistTenant(tenant, current, "invite tenant role");
     this.tenants.set(tenant.id, this.cloneTenant(tenant));
     this.recordAudit(
       {
@@ -517,7 +563,7 @@ export class TenantsService implements OnModuleInit {
     command: AcknowledgeTenantRoleCommand,
     requestId?: string,
   ): Promise<TenantSummary> {
-    const current = this.requireTenant(tenantId);
+    const current = await this.getForRead(tenantId);
     const tenant = this.cloneTenant(current);
     const roleCode = this.requireNonBlank(command.roleCode, "roleCode");
     const role = tenant.bootstrapDefaults.roleDefaults.find(
@@ -544,10 +590,7 @@ export class TenantsService implements OnModuleInit {
     role.acknowledgedAt = now;
     tenant.updatedAt = now;
 
-    await this.persistChanges(
-      { platformTenants: [this.cloneTenant(tenant)] },
-      "acknowledge tenant role",
-    );
+    await this.persistTenant(tenant, current, "acknowledge tenant role");
     this.tenants.set(tenant.id, this.cloneTenant(tenant));
     this.recordAudit(
       {
@@ -570,7 +613,7 @@ export class TenantsService implements OnModuleInit {
     tenantId: string,
     requestId?: string,
   ): Promise<TenantSummary> {
-    const current = this.requireTenant(tenantId);
+    const current = await this.getForRead(tenantId);
     const oldStatus = current.status;
     const tenant = this.cloneTenant(current);
     const now = new Date().toISOString();
@@ -579,10 +622,7 @@ export class TenantsService implements OnModuleInit {
     tenant.rollout.productionStatus = "blocked";
     tenant.updatedAt = now;
 
-    await this.persistChanges(
-      { platformTenants: [this.cloneTenant(tenant)] },
-      "set tenant rollback hold",
-    );
+    await this.persistTenant(tenant, current, "set tenant rollback hold");
     this.tenants.set(tenant.id, this.cloneTenant(tenant));
     this.logger.log(`Tenant ${tenantId} placed in rollback_hold`);
     this.recordAudit(
@@ -611,7 +651,7 @@ export class TenantsService implements OnModuleInit {
     command: SetPlatformTenantRolloutStageCommand,
     requestId?: string,
   ): Promise<TenantSummary> {
-    const current = this.requireTenant(tenantId);
+    const current = await this.getForRead(tenantId);
     const oldRollout = { ...current.rollout };
     const nextStage = this.normalizeRolloutStage(command.stage);
 
@@ -668,12 +708,7 @@ export class TenantsService implements OnModuleInit {
     }
 
     tenant.updatedAt = new Date().toISOString();
-    await this.persistChanges(
-      {
-        platformTenants: [this.cloneTenant(tenant)],
-      },
-      "set tenant rollout stage",
-    );
+    await this.persistTenant(tenant, current, "set tenant rollout stage");
     this.tenants.set(tenant.id, this.cloneTenant(tenant));
     this.recordAudit(
       {
@@ -698,17 +733,12 @@ export class TenantsService implements OnModuleInit {
     newStatus: "active" | "paused" | "rollback_hold",
     requestId?: string,
   ): Promise<TenantSummary> {
-    const current = this.requireTenant(tenantId);
+    const current = await this.getForRead(tenantId);
     const oldStatus = current.status;
     const tenant = this.cloneTenant(current);
     tenant.status = newStatus;
     tenant.updatedAt = new Date().toISOString();
-    await this.persistChanges(
-      {
-        platformTenants: [this.cloneTenant(tenant)],
-      },
-      "set tenant status",
-    );
+    await this.persistTenant(tenant, current, "set tenant status");
     this.tenants.set(tenant.id, this.cloneTenant(tenant));
     this.logger.log(`Tenant ${tenantId} status set to ${newStatus}`);
     this.recordAudit(
@@ -1141,6 +1171,37 @@ export class TenantsService implements OnModuleInit {
       },
       rollout: { ...tenant.rollout },
     };
+  }
+
+  private async persistTenant(
+    tenant: TenantSummary,
+    previous: TenantSummary | null,
+    context: string,
+  ) {
+    if (!this.tenantStore) {
+      return this.persistChanges(
+        { platformTenants: [this.cloneTenant(tenant)] },
+        context,
+      );
+    }
+
+    let saved: boolean;
+    try {
+      saved = await this.tenantStore.writePlatformTenant(tenant, previous);
+    } catch (error) {
+      this.tenantStore.reportPersistenceFailure(error, context);
+      throw error;
+    }
+    if (!saved) {
+      throw previous
+        ? this.tenantUpdateConflict(tenant.id)
+        : new ApiRequestError(
+            HttpStatus.CONFLICT,
+            "TENANT_CODE_CONFLICT",
+            "Tenant code already exists.",
+            { code: tenant.code },
+          );
+    }
   }
 
   private async persistChanges(

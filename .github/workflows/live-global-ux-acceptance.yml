@@ -151,6 +151,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     environment: shared-dev-acceptance
+    # The tenant_viewer login uses the +pwd-tenant mailbox alias and the
+    # dedicated test tenant of these other users of the group:
+    # shared-dev-password-journey.yml, live-document-acceptance.yml (live mode)
+    # and live-invoice-mail-acceptance.yml.
+    concurrency:
+      group: shared-dev-password-journey
+      cancel-in-progress: false
     permissions:
       contents: read
       actions: read
@@ -201,23 +208,96 @@ jobs:
           path: .local/global-ux-input
           run-id: ${{ inputs.bundle_run_id }}
           github-token: ${{ github.token }}
+      # The secret is optional: without it only the tenant console cases of
+      # tenant_viewer can run, with the login made below. Its own session for
+      # that role is refused.
       - name: Materialize authorized role sessions without logging secrets
         env:
           SESSIONS: ${{ secrets.GLOBAL_UX_SESSIONS_JSON }}
         run: |
           node - <<'NODE'
           const fs = require('node:fs');
-          if (!process.env.SESSIONS) throw new Error('GLOBAL_UX_SESSIONS_JSON required');
-          JSON.parse(process.env.SESSIONS);
+          const sessions = process.env.SESSIONS || '[]';
+          try { JSON.parse(sessions); } catch { throw new Error('GLOBAL_UX_SESSIONS_JSON is not JSON'); }
           fs.mkdirSync('.local/global-ux-private', {recursive:true, mode:0o700});
-          fs.writeFileSync(process.env.GLOBAL_UX_SESSIONS, process.env.SESSIONS, {mode:0o600});
+          fs.writeFileSync(process.env.GLOBAL_UX_SESSIONS, sessions, {mode:0o600});
           fs.mkdirSync(process.env.GLOBAL_UX_ARTIFACT_ROOT, {recursive:true});
           if (fs.existsSync('.local/global-ux-input/artifacts')) fs.cpSync('.local/global-ux-input/artifacts', process.env.GLOBAL_UX_ARTIFACT_ROOT, {recursive:true});
           NODE
       - name: Freeze source inventory, live Cloud Run revisions and identity inputs
+        id: prepare
         run: ./apps/api/node_modules/.bin/tsx tests/e2e/system-remediation/sr-live-global-ux-20261007/runner.ts prepare
       - run: pnpm exec playwright install --with-deps chromium
+        id: browsers
+
+      # The next five steps run only when the plan has tenant console recipes
+      # for tenant_viewer. Google's tokens live one hour: 50 minutes for the
+      # login and its cases, 5 for the last cleanup.
+      - name: Refuse to sign in during a dev deployment
+        id: deployment_guard
+        if: steps.prepare.outputs.controlled_cases != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tests/e2e/system-remediation/sr-live-invoice-mail-20261007/deployment-guard.py
+      # For second-tenant-session.ts only, which sends them as Cloud Run invoker
+      # identity. The audiences are the origins in
+      # shared-dev-password-journey-live.ts.
+      - name: Mint the API identity token for the tenant_viewer login
+        id: id_token_viewer_api
+        if: steps.prepare.outputs.controlled_cases != '0'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.DEV_WIF_PROVIDER || secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ vars.DEV_WIF_SERVICE_ACCOUNT || secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          token_format: id_token
+          id_token_audience: https://drts-dev-api-r6ykdme3wa-uc.a.run.app
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Mint the platform admin identity token for the tenant_viewer login
+        id: id_token_viewer_admin
+        if: steps.prepare.outputs.controlled_cases != '0'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.DEV_WIF_PROVIDER || secrets.DEV_WIF_PROVIDER }}
+          service_account: ${{ vars.DEV_WIF_SERVICE_ACCOUNT || secrets.DEV_WIF_SERVICE_ACCOUNT }}
+          token_format: id_token
+          id_token_audience: https://drts-dev-platform-admin-web-r6ykdme3wa-uc.a.run.app
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+      # Invites a tenant_viewer into the dedicated test tenant, signs in, lends
+      # the login to this one command, then revokes it and suspends the member.
+      # The limits, inside out: cases 35 minutes, step 50 with about 7 for the
+      # invitation and login and 4 to close them.
+      - name: Tenant console cases with a tenant_viewer login of this run
+        id: viewer
+        if: steps.prepare.outputs.controlled_cases != '0'
+        timeout-minutes: 50
+        env:
+          EXPECTED_RUNTIME_SHA: ${{ inputs.runtime_sha }}
+          SECOND_TENANT_API_ID_TOKEN: ${{ steps.id_token_viewer_api.outputs.id_token }}
+          SECOND_TENANT_ADMIN_ID_TOKEN: ${{ steps.id_token_viewer_admin.outputs.id_token }}
+          SECOND_TENANT_TIME_LIMIT_SECONDS: "2100"
+        run: |
+          exec node --import tsx tests/e2e/shared-dev-second-tenant/second-tenant-session.ts run -- \
+            node --import tsx tests/e2e/system-remediation/sr-live-global-ux-20261007/session-bootstrap.ts
+      # Also after a failure, a timeout or a cancelled run: looks the member up
+      # again and suspends it if it is still open.
+      - name: Make sure the tenant_viewer login is closed
+        id: viewer_cleanup
+        if: always() && steps.id_token_viewer_admin.outcome == 'success'
+        timeout-minutes: 5
+        env:
+          EXPECTED_RUNTIME_SHA: ${{ inputs.runtime_sha }}
+          SECOND_TENANT_API_ID_TOKEN: ${{ steps.id_token_viewer_api.outputs.id_token }}
+          SECOND_TENANT_ADMIN_ID_TOKEN: ${{ steps.id_token_viewer_admin.outputs.id_token }}
+        run: exec node --import tsx tests/e2e/shared-dev-second-tenant/second-tenant-session.ts cleanup
+
       - name: Hosted same-release browser cases
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' && steps.prepare.outputs.stored_cases != '0' }}
+        env:
+          GLOBAL_UX_CASE_SET: stored
         run: pnpm exec playwright test -c playwright.live-global-ux.config.ts
       - name: Strict automated plus manual evidence gate
         if: ${{ always() && !cancelled() }}
@@ -232,6 +312,17 @@ jobs:
             .artifacts/live-global-ux/cases/
             .artifacts/live-global-ux/measurements/
             .artifacts/live-global-ux/artifacts/
+          if-no-files-found: error
+          retention-days: 14
+      # On its own, so that the paths inside the artifact above stay the same.
+      - name: Retain the receipts of the tenant_viewer login
+        if: always() && steps.id_token_viewer_admin.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: global-ux-login-${{ inputs.harness_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .artifacts/shared-dev-second-tenant/receipt.json
+            .artifacts/shared-dev-second-tenant/cleanup.json
           if-no-files-found: error
           retention-days: 14
       - name: Remove temporary credentials
