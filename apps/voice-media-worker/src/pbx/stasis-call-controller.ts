@@ -627,9 +627,9 @@ export class StasisCallController extends EventEmitter {
   /** Channels that no call lists as its caller, while something may still be
    * asked for them by id. */
   private readonly heldChannels = new Set<HeldChannel>();
-  /** Channels this controller is done with, although PBX did not tell that they
-   * are gone. Their `StasisStart` can come again, and the news since then has to
-   * hold for it. */
+  /** Channels that were held, although PBX did not tell that they are gone.
+   * Their `StasisStart` can come again, and the news since then has to hold for
+   * it. */
   private readonly leftChannels = new Set<{
     held: HeldChannel;
     expiresAt: number;
@@ -5425,14 +5425,15 @@ export class StasisCallController extends EventEmitter {
   }
 
   /** Until `act` is done, news about `held` is noted on it. Afterwards, too,
-   * unless PBX told that it is gone, for its `StasisStart` can come again. */
-  private async whileHeld(
+   * unless PBX told that it is gone: whoever asked for this goes on a little
+   * later, and its `StasisStart` can come again. */
+  private async whileHeld<T>(
     held: HeldChannel,
-    act: () => Promise<void>,
-  ): Promise<void> {
+    act: () => Promise<T>,
+  ): Promise<T> {
     this.heldChannels.add(held);
     try {
-      await act();
+      return await act();
     } finally {
       this.heldChannels.delete(held);
       const now = Date.now();
@@ -5678,13 +5679,12 @@ export class StasisCallController extends EventEmitter {
    * so can be lost with the ARI socket. So read back who holds the id. If that
    * is no longer the caller of `holder`, its call ends. Returns whether the
    * later caller is there to be served. */
-  private async replacesLostCaller(
+  private replacesLostCaller(
     holder: CallState,
     later: HeldChannel,
   ): Promise<boolean> {
     const { channelId } = holder;
-    this.heldChannels.add(later);
-    try {
+    return this.whileHeld(later, async () => {
       // Unreadable: keep the call.
       if ((await this.lookUp(holder.caller)) !== "gone") return false;
       // Nothing more is done for that call while PBX is asked again.
@@ -5702,9 +5702,7 @@ export class StasisCallController extends EventEmitter {
         this.hangupIfPresent(later, () => this.calls.has(channelId)),
       );
       return false;
-    } finally {
-      this.heldChannels.delete(later);
-    }
+    });
   }
 
   /** Reports an admission failure (the port itself threw, or its response

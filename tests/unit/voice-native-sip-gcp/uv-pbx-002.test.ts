@@ -30331,4 +30331,48 @@ describe("paired carrier media start phase", () => {
       }
     },
   );
+
+  it.each([{ paired: true }, { paired: false }])(
+    "does not hang up chan-1 for a next caller who cannot be confirmed if a later one was named under it however closely after PBX said that he is there (paired=$paired)",
+    async ({ paired }) => {
+      const run = async (between: number) => {
+        const pbx = pbxHolds();
+        const slow = slowAnswers(pbx);
+        const f = patient(
+          createReusedEmHttpFixture({
+            paired,
+            ...pbx.options,
+            handleGetChannel: slow.handleGetChannel,
+          }),
+        );
+        try {
+          await openHeldCall1(f, pbx);
+          // Nothing told that Call 1's caller left.
+          const next = callerUnder(f, "chan-1");
+          pbx.held.set("chan-1", next.channel);
+          slow.slow.add("chan-1");
+          await f.fireAri(next);
+          await f.waitForCondition(() => slow.asked("chan-1") === 1);
+          slow.answers["chan-1"]!.splice(0)[0]!();
+          await f.waitForCondition(() => slow.asked("chan-1") === 1);
+          const later = callerUnder(f, "chan-1").channel;
+          later.name = "PJSIP/carrier-trunk-00000010";
+          pbx.held.set("chan-1", later);
+          pbx.setReadable(false);
+          slow.slow.clear();
+          slow.answers["chan-1"]![0]!();
+          for (let n = 0; n < between; n++) await Promise.resolve();
+          void pressKey(f, later);
+          await settled(f);
+          return [deletesOf(f, "chan-1"), pbx.held.get("chan-1") === later];
+        } finally {
+          slow.releaseAll();
+          f.cleanup();
+        }
+      };
+      expect(await Promise.all(hangupGaps.map(run))).toEqual(
+        hangupGaps.map(() => [0, true]),
+      );
+    },
+  );
 });
