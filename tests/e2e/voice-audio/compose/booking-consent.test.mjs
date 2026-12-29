@@ -360,6 +360,13 @@ import {
   const dir = mkdtempSync(join(tmpdir(), "consent-"));
   after(() => rmSync(dir, { recursive: true, force: true }));
   const sha = (b) => createHash("sha256").update(b).digest("hex");
+  function heard(audio) {
+    const wav = encodeWavPcm16(ulawToPcm16Le(audio));
+    const sha256 = sha(wav);
+    const path = join(dir, sha256 + ".wav");
+    writeFileSync(path, wav);
+    return { path, sha256, duration_ms: audio.length / 8 };
+  }
   function fixture(hz, ms = 1000) {
     const audio = Buffer.from(
       Array.from({ length: ms * 8 }, (_, i) =>
@@ -368,13 +375,19 @@ import {
         ),
       ),
     );
-    const wav = encodeWavPcm16(ulawToPcm16Le(audio));
-    const path = join(dir, hz + "-" + ms + ".wav");
-    writeFileSync(path, wav);
-    return {
-      clip: { audio, sha256: sha(audio) },
-      heard: { path, sha256: sha(wav), duration_ms: ms },
-    };
+    return { clip: { audio, sha256: sha(audio) }, heard: heard(audio) };
+  }
+  // Insert a silent PCMU packet in the received audio only. Its WAV digest
+  // must be valid so the waveform check is what prevents completion.
+  function heardWithSilence({ clip }, afterFrames) {
+    const frameBytes = 160; // 20 ms at 8 kHz
+    const offset = afterFrames * frameBytes;
+    const audio = Buffer.concat([
+      clip.audio.subarray(0, offset),
+      Buffer.alloc(frameBytes, 0xff),
+      clip.audio.subarray(offset),
+    ]);
+    return heard(audio);
   }
   const first = fixture(520);
   const second = fixture(740);
@@ -528,6 +541,14 @@ import {
       [3],
     );
   });
+  test("both complete clips with the same 20ms silence at the end allow consent", async () => {
+    const s = scenario();
+    s.frames.at(-1).audio = heardWithSilence(first, 50);
+    s.next[1].audio = heardWithSilence(second, 50);
+    const result = await s.run();
+    assert.deepEqual(s.commands, [expectedSignal]);
+    assert.deepEqual(result.speechIds, [1, 2]);
+  });
   const hang = () => new Promise(() => {});
   for (const [name, code, change] of [
     ["wrong call", "binding", (s) => (s.frames[0].callId = "other")],
@@ -556,6 +577,11 @@ import {
       "notice missing 20ms",
       "notice_audio",
       (s) => (s.frames.at(-1).audio = firstCut.heard),
+    ],
+    [
+      "notice with 20ms of silence inserted after frame 1",
+      "notice_audio",
+      (s) => (s.frames.at(-1).audio = heardWithSilence(first, 1)),
     ],
     [
       "changed received WAV",
@@ -681,6 +707,11 @@ import {
       "disclosure missing 20ms",
       "disclosure_audio",
       (s) => (s.next[1].audio = secondCut.heard),
+    ],
+    [
+      "disclosure with 20ms of silence inserted after frame 23",
+      "disclosure_audio",
+      (s) => (s.next[1].audio = heardWithSilence(second, 23)),
     ],
     [
       "replayed notice",
