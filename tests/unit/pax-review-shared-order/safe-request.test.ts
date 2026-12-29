@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { Page } from "@playwright/test";
 import { afterEach, expect, it, vi } from "vitest";
 import { signInBookablePassenger } from "../../e2e/pax-review-shared-order/rehearsal-passenger";
-import { safeRequest } from "../../e2e/pax-review-shared-order/safe-request";
+import {
+  readErrorCode,
+  safeRequest,
+} from "../../e2e/pax-review-shared-order/safe-request";
 import {
   PAX,
   reviewPhoneTarget,
@@ -109,6 +112,7 @@ it("keeps subsequent direct POST failures free of headers, causes and private UR
       !error.stack?.includes(value),
   ).toBe(true);
   expect(JSON.stringify(error).includes(value)).toBe(false);
+  expect(readErrorCode(error) === "ECONNRESET").toBe(true);
   expect(post).toHaveBeenCalledTimes(1);
 });
 

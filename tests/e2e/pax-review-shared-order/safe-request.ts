@@ -1,21 +1,42 @@
 import type { APIRequestContext, APIResponse, Page } from "@playwright/test";
-
 import { maskSetCookies } from "./passenger-cookie-mask";
 
 const guarded = new WeakSet<APIRequestContext>();
 
-function reason(error: unknown) {
-  const title = error instanceof Error ? error.message.split("\n", 1)[0] : "";
-  if (title?.includes("Request context disposed"))
-    return "Request context disposed";
-  if (title?.includes("Target page, context or browser has been closed"))
-    return "Context closed";
+// Preserve the existing Ops readback codes even when the same context
+// was already protected during driver registration.
+export function readErrorCode(error: unknown) {
+  const native = error as NodeJS.ErrnoException | null;
+  const code =
+    native?.code ?? (native?.cause as NodeJS.ErrnoException | undefined)?.code;
+  const message = error instanceof Error ? error.message : "";
+  const title = message
+    .split("\n", 1)[0]
+    ?.trim()
+    .replace(/^apiRequestContext\.(?:get|post): /, "");
+  for (const known of [
+    "ECONNRESET",
+    "ECONNREFUSED",
+    "ETIMEDOUT",
+    "ENOTFOUND",
+    "EPIPE",
+  ]) {
+    if (
+      code === known ||
+      title === `read ${known}` ||
+      title?.startsWith(`connect ${known} `)
+    )
+      return known;
+  }
   if (
-    (error instanceof Error && error.name === "TimeoutError") ||
-    /timed out|timeout/i.test(title ?? "")
+    code === "CONTEXT_CLOSED" ||
+    title?.startsWith("Request context disposed") ||
+    title === "Target page, context or browser has been closed"
   )
-    return "Request timed out";
-  return "Request failed";
+    return "CONTEXT_CLOSED";
+  if (native?.name === "TimeoutError" || /timed out|timeout/i.test(title ?? ""))
+    return "ETIMEDOUT";
+  return "TRANSPORT_ERROR";
 }
 
 // Page.request is the context's shared instance. Install once on this context
@@ -35,7 +56,16 @@ export function safeRequest(page: Page) {
       } catch (error) {
         // Neither the original message/stack nor cause is safe: Playwright
         // appends a call log with cookies, URLs and authorization headers.
-        throw new Error(`${method.toUpperCase()}: ${reason(error)}`);
+        const code = readErrorCode(error);
+        const reason =
+          code === "CONTEXT_CLOSED"
+            ? "Request context disposed"
+            : code === "ETIMEDOUT"
+              ? "Request timed out"
+              : "Request failed";
+        throw Object.assign(new Error(`${method.toUpperCase()}: ${reason}`), {
+          code,
+        });
       }
       // APIRequestContext responses do not fire Page response events.
       if (response.headersArray)

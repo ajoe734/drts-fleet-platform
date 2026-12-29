@@ -1,5 +1,5 @@
 import { dispatchResponseDiagnostic } from "./dispatch-diagnostic";
-import { safeRequest } from "./safe-request";
+import { readErrorCode, safeRequest } from "./safe-request";
 import { randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import type { ClientRequest } from "node:http";
@@ -26,40 +26,6 @@ const camel = (value: any): any =>
 // without logging an order, session, URL or Playwright's request call log.
 let dispatchSequence = 0;
 const clientRequests = channel("http.client.request.start");
-
-function readErrorCode(error: unknown) {
-  const native = error as NodeJS.ErrnoException | null;
-  const code =
-    native?.code ?? (native?.cause as NodeJS.ErrnoException | undefined)?.code;
-  const message = error instanceof Error ? error.message : "";
-  const title = message.split("\n", 1)[0]?.trim();
-  for (const known of [
-    "ECONNRESET",
-    "ECONNREFUSED",
-    "ETIMEDOUT",
-    "ENOTFOUND",
-    "EPIPE",
-  ]) {
-    if (
-      code === known ||
-      title === `apiRequestContext.get: read ${known}` ||
-      title?.startsWith(`apiRequestContext.get: connect ${known} `)
-    )
-      return known;
-  }
-  if (
-    title === "apiRequestContext.get: Request context disposed." ||
-    title ===
-      "apiRequestContext.get: Target page, context or browser has been closed"
-  )
-    return "CONTEXT_CLOSED";
-  if (
-    native?.name === "TimeoutError" ||
-    title?.startsWith("apiRequestContext.get: Request timed out")
-  )
-    return "ETIMEDOUT";
-  return "TRANSPORT_ERROR";
-}
 
 /** Operate the ordinary workspace with the original Ops page/identity so the
  * existing cross-role response journal observes the real create command.
