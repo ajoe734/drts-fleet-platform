@@ -367,16 +367,212 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker &
       tracker.checkToolCall(onDemandBookingCall, "call_empty")?.outcome,
     ).toBe("needs_input");
 
-    // After clarification prompt is spoken, an open pre-clarification fragment closes so
-    // the caller's genuine brief reply unlocks.
-    const prompted = new BookingTimingIntentTracker();
-    prompted.recordChunk("我要預約明天早上六點半", false);
+    // Late tail without finished=true on chunk 1 stays blocked even if chunks arrive separately.
+    const noFinish = new BookingTimingIntentTracker();
+    noFinish.recordChunk("我要預約明天早上六點半", false);
     expect(
-      prompted.checkToolCall(onDemandBookingCall, "call_p1")?.outcome,
+      noFinish.checkToolCall(onDemandBookingCall, "call_nf1")?.outcome,
     ).toBe("needs_input");
-    prompted.noteClarificationPrompted();
-    prompted.recordChunk("對", true);
-    expect(prompted.checkToolCall(onDemandBookingCall, "call_p2")).toBeNull();
+    noFinish.recordChunk("的一般計程車", true);
+    expect(
+      noFinish.checkToolCall(onDemandBookingCall, "call_nf2")?.outcome,
+    ).toBe("needs_input");
+    expect(
+      noFinish.checkToolCall(onDemandBookingCall, "call_nf3")?.outcome,
+    ).toBe("needs_input");
+
+    // With external speech boundaries enabled, late tails arriving during the same
+    // speechTurnSeq (even after finished=true) stay blocked, while a genuine new
+    // caller utterance (start + stop) unlocks when no transcript arrives and
+    // re-blocks if the new utterance reiterates a reservation.
+    const ext = new BookingTimingIntentTracker();
+    ext.enableExternalSpeechBoundaries();
+    ext.noteSpeechStarted();
+    ext.recordChunk("我要預約明天早上六點半", false);
+    expect(ext.checkToolCall(onDemandBookingCall, "call_ext_1")?.outcome).toBe(
+      "needs_input",
+    );
+    // Same utterance stops after mid-utterance clarification -> must NOT prematurely unlock.
+    ext.noteSpeechStopped();
+    expect(ext.checkToolCall(onDemandBookingCall, "call_ext_2")?.outcome).toBe(
+      "needs_input",
+    );
+    // Late tail arriving after finished=true with no new speechTurnSeq -> still blocked.
+    ext.recordChunk("的一般計程車", true);
+    expect(ext.checkToolCall(onDemandBookingCall, "call_ext_3")?.outcome).toBe(
+      "needs_input",
+    );
+    // Provider interruption while external speech boundaries are enabled cannot unlock.
+    ext.noteProviderInterrupted();
+    expect(ext.checkToolCall(onDemandBookingCall, "call_ext_4")?.outcome).toBe(
+      "needs_input",
+    );
+    // Genuine new caller turn without transcript unlocks after speech ends.
+    ext.noteSpeechStarted();
+    expect(ext.checkToolCall(onDemandBookingCall, "call_ext_5")?.outcome).toBe(
+      "needs_input",
+    );
+    ext.noteSpeechStopped();
+    expect(ext.checkToolCall(onDemandBookingCall, "call_ext_6")).toBeNull();
+    // Genuine new caller turn reiterating reservation re-blocks on_demand.
+    ext.noteSpeechStarted();
+    ext.recordChunk("還是要預約明天早上七點", true);
+    ext.noteSpeechStopped();
+    expect(ext.checkToolCall(onDemandBookingCall, "call_ext_7")?.outcome).toBe(
+      "needs_input",
+    );
+  });
+
+  it("preserves earlier scheduled intent when a newer neutral OpenAI item transcript arrives first (Finding 2)", () => {
+    // u1 scheduled transcript arrives AFTER u2 neutral location transcript.
+    const tracker = new BookingTimingIntentTracker();
+    tracker.noteSpeechStarted("u1");
+    tracker.noteSpeechStopped("u1");
+    tracker.noteSpeechStarted("u2");
+    tracker.noteSpeechStopped("u2");
+    tracker.recordUtterance("從台北車站上車", "u2");
+    tracker.recordUtterance("我要預約明天早上六點半的一般計程車", "u1");
+    expect(tracker.checkToolCall(onDemandBookingCall, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(tracker.checkToolCall(onDemandBookingCall, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Reverse: newer explicit immediate u2 beats delayed u1 reservation transcript.
+    const immediateWins = new BookingTimingIntentTracker();
+    immediateWins.noteSpeechStarted("u1");
+    immediateWins.noteSpeechStopped("u1");
+    immediateWins.noteSpeechStarted("u2");
+    immediateWins.noteSpeechStopped("u2");
+    immediateWins.recordUtterance("不要預約，現在就要", "u2");
+    immediateWins.recordUtterance("我要預約明天早上六點半", "u1");
+    expect(immediateWins.checkToolCall(onDemandBookingCall, "c3")).toBeNull();
+
+    // Post-clarification u2 (scheduled, delayed) + u3 (neutral) -> u2 still blocks on_demand.
+    const post = new BookingTimingIntentTracker();
+    post.noteSpeechStarted("u1");
+    post.noteSpeechStopped("u1");
+    post.recordUtterance("我要預約明天早上六點半", "u1");
+    expect(post.checkToolCall(onDemandBookingCall, "p1")?.outcome).toBe(
+      "needs_input",
+    );
+    post.noteSpeechStarted("u2");
+    post.noteSpeechStopped("u2");
+    post.noteSpeechStarted("u3");
+    post.noteSpeechStopped("u3");
+    post.recordUtterance("從台北車站上車", "u3");
+    post.recordUtterance("改預約後天下午三點", "u2");
+    expect(post.checkToolCall(onDemandBookingCall, "p2")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Pre-clarification u0 (neutral or immediate) arriving after clarification of u1 never unlocks.
+    for (const lateText of ["你好", "現在就要"]) {
+      const pre = new BookingTimingIntentTracker();
+      pre.noteSpeechStarted("u0");
+      pre.noteSpeechStopped("u0");
+      pre.noteSpeechStarted("u1");
+      pre.noteSpeechStopped("u1");
+      pre.recordUtterance("我要預約明天早上六點半", "u1");
+      expect(pre.checkToolCall(onDemandBookingCall, "pre1")?.outcome).toBe(
+        "needs_input",
+      );
+      pre.recordUtterance(lateText, "u0");
+      expect(
+        pre.checkToolCall(onDemandBookingCall, "pre2")?.outcome,
+        lateText,
+      ).toBe("needs_input");
+    }
+  });
+
+  it("classifies polite reservations, negated immediate, contrastive future times, and relative offsets as scheduled (Finding 3)", () => {
+    const scheduledCases = [
+      "請問可以幫我預約明天早上六點半的車嗎",
+      "我要預約明天早上六點半，不要馬上出發",
+      "不是明天是後天早上六點半",
+      "請十分鐘後來接我",
+      "幫我確認一下明天早上六點半可以預約嗎",
+      "不是預約明天是預約後天早上六點半",
+      "不是六點半是七點半",
+      "過十分鐘來接我",
+      "10分鐘後來接我",
+      "五分鐘後出發",
+      "十五分鐘後來接我",
+      "半小時後出發",
+      "兩小時後出發",
+      "一個半小時後來接我",
+      "in 10 minutes",
+    ];
+    for (const phrase of scheduledCases) {
+      expect(classifyCallerTimingUtterance(phrase), phrase).toBe("scheduled");
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance(phrase);
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "c_f3")?.outcome,
+        phrase,
+      ).toBe("needs_input");
+    }
+
+    // Negated reservation without affirmative future time / existing-booking inquiries stay preserved.
+    expect(classifyCallerTimingUtterance("不要預約明天早上六點半")).toBe(
+      "negated_reservation",
+    );
+    expect(classifyCallerTimingUtterance("不是明天也不是後天")).toBe(
+      "negated_reservation",
+    );
+    expect(classifyCallerTimingUtterance("不要預約，現在就要")).toBe(
+      "immediate",
+    );
+    expect(classifyCallerTimingUtterance("不要預約現在就要")).toBe("immediate");
+    expect(classifyCallerTimingUtterance("確認一下我的預約單")).toBe(
+      "existing_booking_reference",
+    );
+    expect(classifyCallerTimingUtterance("請問我之前的預約司機來了嗎")).toBe(
+      "existing_booking_reference",
+    );
+    expect(classifyCallerTimingUtterance("改預約後天下午三點")).toBe(
+      "scheduled",
+    );
+  });
+
+  it("lets immediate replies containing unlisted store names proceed while blocking genuine future switches (Finding 4)", () => {
+    for (const reply of [
+      "現在就要，我在七點半星光小築",
+      "現在就要，我在七點半星光小築要叫車",
+      "現在就要我在七點半星光小築",
+      "不要預約，我在七點半星光小築",
+      "現在就要，不好意思我在七點半星光小築",
+    ]) {
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance("我在七點半星光小築要叫車");
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "poi_f4_1")?.outcome,
+        reply,
+      ).toBe("needs_input");
+      tracker.recordUtterance(reply);
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "poi_f4_2"),
+        reply,
+      ).toBeNull();
+    }
+
+    for (const futureSwitch of [
+      "現在就要，不對，改成明天早上七點半",
+      "現在就要，算了改七點半",
+      "現在就要，七點半再出發",
+      "現在就要，晚上七點半",
+    ]) {
+      expect(classifyCallerTimingUtterance(futureSwitch), futureSwitch).toBe(
+        "scheduled",
+      );
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance(futureSwitch);
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "poi_f4_block")?.outcome,
+        futureSwitch,
+      ).toBe("needs_input");
+    }
   });
 
   it("fences out-of-order OpenAI item_ids, replays, and missing post-clarification transcripts", () => {

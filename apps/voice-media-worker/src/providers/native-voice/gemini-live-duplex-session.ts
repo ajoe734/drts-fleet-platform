@@ -313,6 +313,21 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     this.scheduleEmptyTurnNudge();
   }
 
+  enableCallerSpeechBoundaries(): void {
+    if (this.isolatedInstructions) return;
+    this.bookingTimingIntent.enableExternalSpeechBoundaries();
+  }
+
+  noteCallerSpeechStarted(): void {
+    if (this.isolatedInstructions) return;
+    this.bookingTimingIntent.noteSpeechStarted();
+  }
+
+  noteCallerSpeechEnded(): void {
+    if (this.isolatedInstructions) return;
+    this.bookingTimingIntent.noteSpeechStopped();
+  }
+
   private cancelEmptyTurnNudge(): void {
     this.nudgeHeld = false;
     clearTimeout(this.nudgeTimer);
@@ -709,7 +724,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         this.receiveMainDialogueTranscript(inputTranscription);
       if (content?.interrupted === true) {
         if (!this.isolatedInstructions)
-          this.bookingTimingIntent.noteSpeechStarted();
+          this.bookingTimingIntent.noteProviderInterrupted();
         this.muteCurrentTurn();
       }
       const calls = asObject(message.toolCall)?.functionCalls;
@@ -900,8 +915,6 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       if (!samples.length) continue;
       if (!this.emittedAudio) {
         this.noteModelOutput();
-        if (!this.isolatedInstructions)
-          this.bookingTimingIntent.noteClarificationPrompted();
       }
       const responseId = this.startTurn();
       if (this.connection !== connection || this.mutedTurn) return;

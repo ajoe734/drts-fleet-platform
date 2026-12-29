@@ -98,24 +98,34 @@ const CLAUSE_SPLIT_RE = /[，,、。！？!?;；\n]+/u;
 const STRIP_PARTICLES_RE = /[嗯恩啊喔哦對是好啦吧了的\s]+/gu;
 
 // Existing-booking inquiries, status lookups, and change/cancel requests.
-// Must NOT match new-booking requests such as "我要預約..." or "幫我預約...".
+// Must NOT match new-booking requests such as "我要預約...", "幫我預約...",
+// or polite "請問可以幫我預約...".
 const EXISTING_BOOKING_INQUIRY_RE =
-  /(?:查|查詢|問|詢問|請問|確認一下|看一下|幫我看|幫我查).*(?:預約單|預約的|預約|訂單|那(?:一)?(?:筆|趟|台)|剛(?:剛|才)預|之前預|原本預|既有)|(?:預約單|既有的預約|之前的預約|原本的預約|剛(?:剛|才)預約的|已經預約(?:了|的)?|預約的那(?:一)?(?:筆|趟|台))|我有(?:一筆|一個)?.*預約(?:單)?.*(?:想問|想查|要問|要查|請問|司機|車牌|時間|幾點|狀態|到了嗎|到了沒|在哪)/u;
+  /(?:查|查詢|幫我查|幫我看|看一下).*(?:預約單|預約的|預約|訂單|那(?:一)?(?:筆|趟|台)|剛(?:剛|才)預|之前預|原本預|既有)|確認一下.*(?:預約單|預約的那(?:一)?(?:筆|趟|台)|剛(?:剛|才)預|之前預|原本預|既有|訂單)|(?:預約單|既有的預約|之前的預約|原本的預約|本來的預約|剛(?:剛|才)預約(?:的|了)?|已經預約(?:了|的)?|預約的那(?:一)?(?:筆|趟|台)|(?:預約|訂單)(?:編號|狀態|紀錄|記錄|進度))|(?:我有(?:一筆|一個)?|請問|想問|要問|詢問).*(?:預約單|預約的那(?:一)?(?:筆|趟|台)|剛(?:剛|才)(?:的)?預約|之前(?:的)?預約|原本(?:的)?預約|已經預約)|(?:我(?:有(?:一筆|一個)?)?.*)?預約(?:單)?.*(?:司機|車牌|狀態|到了嗎|到了沒|在哪|派車了嗎|派車了沒)/u;
 
 const EXISTING_BOOKING_MUTATION_RE =
   /(?:取消|退掉|刪掉|改單|修改|更改|變更).*(?:預約|訂單|那(?:一)?(?:筆|趟)|明天|後天|這筆)|(?:預約|訂單).*(?:要取消|想取消|幫我取消|要改|想改|幫我改|改成|改到|改期|延後|提前)/u;
 
-// Negation of a reservation or future timing (including store/place-name clarification).
-const NEGATED_RESERVATION_RE =
-  /(?:不要|不用|不是|別|不用再|不必|不需(?:要)?|非|免)\s*(?:預約|預訂|預定|排程)|(?:不要|不用|不是|別)\s*(?:明天|後天|大後天|下(?:個)?(?:週|星期|禮拜)|晚點|晚一點|稍後)|(?:不是時間|是店名|是地名|那是店名|那是地名)/u;
+// Negation helpers with narrow scope so affirmative future times or negated
+// immediate phrases (e.g. "不要馬上出發", "不是明天是後天早上六點半") are preserved.
+const STORE_NAME_DENIAL_RE = /(?:不是時間|是店名|是地名|那是店名|那是地名)/u;
+
+const NEGATED_RESERVATION_VERB_RE =
+  /(?:不要|不用|不是|別|不用再|不必|不需(?:要)?|非|免)\s*(?:預約|預訂|預定|排程)/u;
+
+const CONTRASTIVE_RESERVATION_PIVOT_RE =
+  /(?:而是|改(?:成|為|約|訂|預約)|換(?:成|為)|是要|是(?:預約|預訂|預定)|要(?:預約|預訂|預定))/u;
+
+const IMMEDIATE_NEGATION_PREFIX_RE =
+  /(?:不要|不用|不是|別|不必|不需(?:要)?|非|免|並非|不想|不打算|不用再|\bnot(?:\s+right)?\s*|\bdon'?t\s+(?:want|need|send(?:\s+it)?)\s*)\s*(?:幫我|給我)?$/u;
 
 // Strong immediate-departure cues (excluding "馬上幫我預約" style requests).
 const STRONG_IMMEDIATE_RE =
-  /(?:馬上|立刻|立即|即刻|即時(?:叫車|派車|出發|要車|搭車)|直接(?:派車|叫車|出發)|改(?:成|為)?現在|換(?:成|為)?現在|改(?:成|為)?馬上|就是現在|就現在|right\s+now|immediately|asap|on[\s-]?demand)(?!\s*(?:幫我)?(?:預約|預訂|預定))/u;
+  /(?:馬上|立刻|立即|即刻|即時(?:叫車|派車|出發|要車|搭車)|直接(?:派車|叫車|出發)|改(?:成|為)?現在|換(?:成|為)?現在|改(?:成|為)?馬上|就是現在|就現在|right\s+now|immediately|asap|on[\s-]?demand)(?!\s*(?:幫我)?(?:預約|預訂|預定))/gu;
 
 // "現在" when indicating departure (excludes "現在在..." location and "現在想預約...").
 const NOW_DEPARTURE_RE =
-  /現在(?:\s*(?:就要|要車|要搭|要走|出發|叫車|派車|過來|來接|上車|搭車|走|要一台|叫一台|需(?:要)?車|要的|的))/u;
+  /現在(?:\s*(?:就要|要車|要搭|要走|出發|叫車|派車|過來|來接|上車|搭車|走|要一台|叫一台|需(?:要)?車|要的|的))/gu;
 
 const STANDALONE_IMMEDIATE_SET = new Set([
   "現在",
@@ -164,8 +174,26 @@ const CLOCK_POI_SUFFIX_RE =
 const CLOCK_ZH_ONE_RE =
   /(?:早上|上午|清晨|凌晨|半夜|中午|下午|傍晚|晚上|晚間|今晚|今早|今天|明天|後天)[一1]點(?:半|鐘|整|[0-5]?[0-9]分?|[零一二三四五六七八九十]{1,3}分?)?|[一1]點(?:半|鐘|整|[0-5]?[0-9]分|[零一二三四五六七八九十]{1,3}分)|(?<![0-9])1點/u;
 
-const FUTURE_TIME_OF_DAY_OR_OFFSET_RE =
-  /(?:今晚|今天晚上|今天下午|今天中午|今天傍晚)|(?:過|再過)?(?:半個?小時|[0-9]+(?:個)?小時|[一二兩三四五六七八九十]+個小時|(?:[2-9][0-9]|[二三四五六七八九]十[一二三四五六七八九]?|[一二三四五六七八九]十五)分鐘)(?:後|以後|之後)|(?:晚點|晚一點|稍後|等一下再|等會兒再|過一陣子再)(?:出發|叫車|派車|搭車|過來|來接|去|走)/u;
+const NEGATED_SPECIFIC_TIME_RE = new RegExp(
+  `(?:不要|不用|不是|別)\\s*(?:明天|明日|明早|明晚|明午|明下午|後天|後日|大後天|下(?:個)?(?:週|星期|禮拜)[一二三四五六日天末]?|晚點|晚一點|稍後|(?:(?:早上|上午|清晨|凌晨|半夜|中午|下午|傍晚|晚上|晚間|今晚|今早)?(?:${ZH_HOUR_NON_ONE}|[一1])點${ZH_CLOCK_SUFFIX}))`,
+  "gu",
+);
+
+const SELF_CORRECTION_RE =
+  /(?:不對|錯了|改(?:成|為|約|訂|到|用|在)?|換(?:成|為|到)?|還是|算了|其實|等等|等一下|先不要|再(?:出發|叫車|派車|過來|來接|上車|搭車))/u;
+
+const BARE_CLOCK_TEMPORAL_FOLLOW_RE =
+  /^(?:左右|前後|之前|以前|之後|以後|前|後|整|準時|再|要(?:出發|搭車|上車|叫車|派車|去|走)|出發|來接|過來|上車|搭車)/u;
+
+const ZH_RELATIVE_MINUTES =
+  "(?:[1-9][0-9]*|(?:[二三四五六七八九]?十[一二三四五六七八九]?|[一二兩三四五六七八九]))";
+const ZH_RELATIVE_HOURS =
+  "(?:半個?小時|[0-9]+(?:\\.[0-9]+)?(?:個)?小時|[一二兩三四五六七八九十]+(?:個半|個)?小時)";
+
+const FUTURE_TIME_OF_DAY_OR_OFFSET_RE = new RegExp(
+  `(?:今晚|今天晚上|今天下午|今天中午|今天傍晚)|(?:過|再過)?(?:${ZH_RELATIVE_HOURS}|${ZH_RELATIVE_MINUTES}分鐘|一刻鐘)(?:後|以後|之後)|(?:過|再過)(?:${ZH_RELATIVE_HOURS}|${ZH_RELATIVE_MINUTES}分鐘|一刻鐘)(?:再)?(?:出發|叫車|派車|搭車|過來|來接|去|走)?|(?:晚點|晚一點|稍後|等一下再|等會兒再|過一陣子再)(?:出發|叫車|派車|搭車|過來|來接|去|走)|\\bin\\s+(?:an?\\s+hour|half\\s+an\\s+hour|[1-9][0-9]*\\s*(?:min(?:ute)?s?|hours?|hrs?))\\b`,
+  "u",
+);
 
 function normalizeText(raw: string): string {
   return raw
@@ -179,18 +207,32 @@ function digestNormalized(normalized: string): string {
   return createHash("sha256").update(normalized, "utf8").digest("hex");
 }
 
-function findBareClockMatchIndex(clause: string): number {
+interface BareClockMatch {
+  readonly index: number;
+  readonly hasTemporalFollow: boolean;
+}
+
+interface ClauseClassification {
+  readonly signal: BookingTimingUtteranceSignal;
+  readonly weakBareClockOnly: boolean;
+  readonly hasOverrideCue: boolean;
+}
+
+function findBareClockMatch(clause: string): BareClockMatch | null {
   for (const match of clause.matchAll(BARE_CLOCK_ZH_NON_ONE_RE)) {
     const start = match.index;
     if (start === undefined) continue;
     const trailing = clause.slice(start + match[0].length);
     if (CLOCK_POI_SUFFIX_RE.test(trailing)) continue;
-    return start;
+    return {
+      index: start,
+      hasTemporalFollow: BARE_CLOCK_TEMPORAL_FOLLOW_RE.test(trailing),
+    };
   }
-  return -1;
+  return null;
 }
 
-function hasScheduledSignal(clause: string): boolean {
+function hasStrongScheduledSignal(clause: string): boolean {
   return (
     RESERVATION_VERB_RE.test(clause) ||
     FUTURE_RELATIVE_DATE_RE.test(clause) ||
@@ -198,23 +240,44 @@ function hasScheduledSignal(clause: string): boolean {
     CLOCK_24H_RE.test(clause) ||
     CLOCK_AMPM_RE.test(clause) ||
     QUALIFIED_CLOCK_ZH_NON_ONE_RE.test(clause) ||
-    findBareClockMatchIndex(clause) !== -1 ||
     CLOCK_ZH_ONE_RE.test(clause) ||
     FUTURE_TIME_OF_DAY_OR_OFFSET_RE.test(clause)
   );
 }
 
 function findImmediateMatchIndex(clause: string): number {
-  const strong = STRONG_IMMEDIATE_RE.exec(clause);
-  if (strong) return strong.index;
-  const nowDep = NOW_DEPARTURE_RE.exec(clause);
-  if (nowDep) return nowDep.index;
+  let earliest = -1;
+  for (const pattern of [STRONG_IMMEDIATE_RE, NOW_DEPARTURE_RE]) {
+    for (const match of clause.matchAll(pattern)) {
+      const start = match.index;
+      if (start === undefined) continue;
+      if (IMMEDIATE_NEGATION_PREFIX_RE.test(clause.slice(0, start))) continue;
+      if (earliest === -1 || start < earliest) earliest = start;
+    }
+  }
+  if (earliest !== -1) return earliest;
   const stripped = clause.replace(STRIP_PARTICLES_RE, "");
   if (STANDALONE_IMMEDIATE_SET.has(stripped)) return 0;
   return -1;
 }
 
-function findScheduledMatchIndex(clause: string): number {
+function hasNegatedImmediate(clause: string): boolean {
+  for (const pattern of [STRONG_IMMEDIATE_RE, NOW_DEPARTURE_RE]) {
+    for (const match of clause.matchAll(pattern)) {
+      const start = match.index;
+      if (start === undefined) continue;
+      if (IMMEDIATE_NEGATION_PREFIX_RE.test(clause.slice(0, start))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function findScheduledMatchIndex(
+  clause: string,
+  bareMatch: BareClockMatch | null,
+): number {
   const patterns = [
     RESERVATION_VERB_RE,
     FUTURE_RELATIVE_DATE_RE,
@@ -232,45 +295,121 @@ function findScheduledMatchIndex(clause: string): number {
       earliest = match.index;
     }
   }
-  const bareIdx = findBareClockMatchIndex(clause);
-  if (bareIdx !== -1 && (earliest === -1 || bareIdx < earliest)) {
-    earliest = bareIdx;
+  if (bareMatch && (earliest === -1 || bareMatch.index < earliest)) {
+    earliest = bareMatch.index;
   }
   return earliest;
 }
 
-function classifyClause(clause: string): BookingTimingUtteranceSignal {
+function classifyImmediateVsScheduled(clause: string): ClauseClassification {
+  const immediateIdx = findImmediateMatchIndex(clause);
+  const strongScheduled = hasStrongScheduledSignal(clause);
+  const bareMatch = findBareClockMatch(clause);
+  const scheduled = strongScheduled || bareMatch !== null;
+  const weakBareClockOnly =
+    !strongScheduled && bareMatch !== null && !bareMatch.hasTemporalFollow;
+  const hasOverrideCue = SELF_CORRECTION_RE.test(clause);
+
+  if (immediateIdx !== -1 && scheduled) {
+    const scheduledIdx = findScheduledMatchIndex(clause, bareMatch);
+    if (immediateIdx >= scheduledIdx) {
+      return { signal: "immediate", weakBareClockOnly: false, hasOverrideCue };
+    }
+    if (!weakBareClockOnly || hasOverrideCue) {
+      return {
+        signal: "scheduled",
+        weakBareClockOnly,
+        hasOverrideCue,
+      };
+    }
+    return { signal: "immediate", weakBareClockOnly: false, hasOverrideCue };
+  }
+  if (immediateIdx !== -1) {
+    return { signal: "immediate", weakBareClockOnly: false, hasOverrideCue };
+  }
+  if (scheduled) {
+    return { signal: "scheduled", weakBareClockOnly, hasOverrideCue };
+  }
+  if (hasNegatedImmediate(clause)) {
+    return {
+      signal: "scheduled",
+      weakBareClockOnly: false,
+      hasOverrideCue,
+    };
+  }
+  return { signal: "neutral", weakBareClockOnly: false, hasOverrideCue };
+}
+
+function classifyClause(clause: string): ClauseClassification {
   const trimmed = clause.trim();
-  if (!trimmed) return "neutral";
+  if (!trimmed) {
+    return {
+      signal: "neutral",
+      weakBareClockOnly: false,
+      hasOverrideCue: false,
+    };
+  }
 
   if (
     EXISTING_BOOKING_INQUIRY_RE.test(trimmed) ||
     EXISTING_BOOKING_MUTATION_RE.test(trimmed)
   ) {
-    return "existing_booking_reference";
+    return {
+      signal: "existing_booking_reference",
+      weakBareClockOnly: false,
+      hasOverrideCue: false,
+    };
   }
 
-  const negatedMatch = NEGATED_RESERVATION_RE.exec(trimmed);
-  const immediateIdx = findImmediateMatchIndex(trimmed);
-  if (negatedMatch && immediateIdx !== -1) {
-    return "immediate";
-  }
-  if (negatedMatch) {
-    return "negated_reservation";
+  if (STORE_NAME_DENIAL_RE.test(trimmed)) {
+    return {
+      signal:
+        findImmediateMatchIndex(trimmed) !== -1
+          ? "immediate"
+          : "negated_reservation",
+      weakBareClockOnly: false,
+      hasOverrideCue: false,
+    };
   }
 
-  const scheduled = hasScheduledSignal(trimmed);
-  if (immediateIdx !== -1 && scheduled) {
-    const scheduledIdx = findScheduledMatchIndex(trimmed);
-    return immediateIdx >= scheduledIdx ? "immediate" : "scheduled";
+  const negatedVerb = NEGATED_RESERVATION_VERB_RE.exec(trimmed);
+  if (negatedVerb) {
+    const after = trimmed.slice(negatedVerb.index + negatedVerb[0].length);
+    const pivot = CONTRASTIVE_RESERVATION_PIVOT_RE.exec(after);
+    if (pivot) {
+      return classifyClause(after.slice(pivot.index));
+    }
+    return {
+      signal:
+        findImmediateMatchIndex(trimmed) !== -1
+          ? "immediate"
+          : "negated_reservation",
+      weakBareClockOnly: false,
+      hasOverrideCue: false,
+    };
   }
-  if (immediateIdx !== -1) {
-    return "immediate";
+
+  let strippedAnyTime = false;
+  const residual = trimmed.replace(NEGATED_SPECIFIC_TIME_RE, () => {
+    strippedAnyTime = true;
+    return " ";
+  });
+  if (strippedAnyTime) {
+    const residualResult = classifyImmediateVsScheduled(residual);
+    if (
+      residualResult.signal === "scheduled" ||
+      residualResult.signal === "immediate"
+    ) {
+      return residualResult;
+    }
+    return {
+      signal: "negated_reservation",
+      weakBareClockOnly: false,
+      hasOverrideCue: false,
+    };
   }
-  if (scheduled) {
-    return "scheduled";
-  }
-  return "neutral";
+
+  return classifyImmediateVsScheduled(trimmed);
 }
 
 /**
@@ -287,10 +426,18 @@ export function classifyCallerTimingUtterance(
   const clauses = normalized.split(CLAUSE_SPLIT_RE);
   let result: BookingTimingUtteranceSignal = "neutral";
   for (const clause of clauses) {
-    const signal = classifyClause(clause);
+    const classified = classifyClause(clause);
+    const { signal, weakBareClockOnly, hasOverrideCue } = classified;
     if (signal === "immediate" || signal === "negated_reservation") {
       result = signal;
     } else if (signal === "scheduled") {
+      if (
+        (result === "immediate" || result === "negated_reservation") &&
+        weakBareClockOnly &&
+        !hasOverrideCue
+      ) {
+        continue;
+      }
       result = "scheduled";
     } else if (signal === "existing_booking_reference") {
       if (result === "neutral") {
@@ -347,8 +494,12 @@ export class BookingTimingIntentTracker {
   private clarificationCount = 0;
   private utteranceSeq = 0;
   private clarifiedAtUtteranceSeq = 0;
-  private lastTranscriptUtteranceSeq = 0;
+  private lastDecisiveTimingSeq = 0;
   private postClarificationSpeechObserved = false;
+  private usesExternalSpeechBoundaries = false;
+  private speechTurnSeq = 0;
+  private clarifiedAtSpeechTurnSeq = 0;
+  private speechInProgress = false;
 
   private pendingFragment = "";
   private preFragmentState: {
@@ -371,6 +522,16 @@ export class BookingTimingIntentTracker {
     };
   }
 
+  enableExternalSpeechBoundaries(): void {
+    this.usesExternalSpeechBoundaries = true;
+  }
+
+  noteProviderInterrupted(): void {
+    if (this.usesExternalSpeechBoundaries) return;
+    this.endUtterance();
+    this.utteranceSeq += 1;
+  }
+
   noteSpeechStarted(itemId?: string): void {
     if (typeof itemId === "string" && itemId.length > 0) {
       if (!this.itemUtteranceSeqs.has(itemId)) {
@@ -384,12 +545,16 @@ export class BookingTimingIntentTracker {
       return;
     }
     this.endUtterance();
-    this.utteranceSeq += 1;
+    if (!this.speechInProgress) {
+      this.speechInProgress = true;
+      this.speechTurnSeq += 1;
+      this.utteranceSeq += 1;
+    }
   }
 
   noteSpeechStopped(itemId?: string): void {
-    let seq: number;
     if (typeof itemId === "string" && itemId.length > 0) {
+      let seq: number;
       const existing = this.itemUtteranceSeqs.get(itemId);
       if (existing !== undefined) {
         seq = existing;
@@ -397,22 +562,27 @@ export class BookingTimingIntentTracker {
         seq = ++this.utteranceSeq;
         setBoundedMap(this.itemUtteranceSeqs, itemId, seq, MAX_TRACKED_ITEMS);
       }
-    } else {
-      seq = ++this.utteranceSeq;
+      if (this.awaitingClarification && seq > this.clarifiedAtUtteranceSeq) {
+        this.postClarificationSpeechObserved = true;
+      }
+      return;
     }
-    if (this.awaitingClarification && seq > this.clarifiedAtUtteranceSeq) {
+    if (!this.speechInProgress) return;
+    this.speechInProgress = false;
+    if (
+      this.awaitingClarification &&
+      this.speechTurnSeq > this.clarifiedAtSpeechTurnSeq
+    ) {
       this.postClarificationSpeechObserved = true;
-    }
-  }
-
-  noteClarificationPrompted(): void {
-    if (this.awaitingClarification && this.fragmentBelongsToPreClarification) {
-      this.endUtterance();
     }
   }
 
   recordChunk(text: string, finished = false): void {
     if (typeof text === "string" && MEANINGFUL_TEXT_RE.test(text)) {
+      const preClarificationByExternalSpeech =
+        this.usesExternalSpeechBoundaries &&
+        this.awaitingClarification &&
+        this.speechTurnSeq <= this.clarifiedAtSpeechTurnSeq;
       if (this.pendingFragment.length === 0) {
         const candidateNormalized = normalizeText(text);
         if (
@@ -429,8 +599,13 @@ export class BookingTimingIntentTracker {
           intent: this.intent,
           awaitingClarification: this.awaitingClarification,
         };
-        this.utteranceSeq += 1;
-        this.fragmentBelongsToPreClarification = false;
+        if (!this.usesExternalSpeechBoundaries) {
+          this.utteranceSeq += 1;
+        }
+        this.fragmentBelongsToPreClarification =
+          preClarificationByExternalSpeech;
+      } else if (preClarificationByExternalSpeech) {
+        this.fragmentBelongsToPreClarification = true;
       }
       this.pendingFragment = (this.pendingFragment + text).slice(
         0,
@@ -508,18 +683,17 @@ export class BookingTimingIntentTracker {
       )
         return;
 
-      if (seq < this.lastTranscriptUtteranceSeq) return;
-
       const normalized = normalizeText(transcript);
       const signal = classifyCallerTimingUtterance(transcript);
 
       if (this.awaitingClarification && seq <= this.clarifiedAtUtteranceSeq) {
         if (
           seq === this.clarifiedAtUtteranceSeq &&
+          seq >= this.lastDecisiveTimingSeq &&
           (signal === "immediate" || signal === "negated_reservation")
         ) {
-          this.lastTranscriptUtteranceSeq = Math.max(
-            this.lastTranscriptUtteranceSeq,
+          this.lastDecisiveTimingSeq = Math.max(
+            this.lastDecisiveTimingSeq,
             seq,
           );
           this.lastUtteranceDigest = digestNormalized(normalized);
@@ -530,22 +704,26 @@ export class BookingTimingIntentTracker {
         return;
       }
 
-      this.lastTranscriptUtteranceSeq = Math.max(
-        this.lastTranscriptUtteranceSeq,
-        seq,
-      );
+      if (seq < this.lastDecisiveTimingSeq) return;
+
       this.endUtterance();
       this.lastUtteranceDigest = digestNormalized(normalized);
 
       if (signal === "scheduled") {
+        this.lastDecisiveTimingSeq = Math.max(this.lastDecisiveTimingSeq, seq);
         this.intent = "scheduled";
         this.awaitingClarification = false;
         this.postClarificationSpeechObserved = false;
       } else if (signal === "immediate" || signal === "negated_reservation") {
+        this.lastDecisiveTimingSeq = Math.max(this.lastDecisiveTimingSeq, seq);
         this.intent = "immediate";
         this.awaitingClarification = false;
         this.postClarificationSpeechObserved = false;
       } else if (this.awaitingClarification) {
+        this.lastDecisiveTimingSeq = Math.max(
+          this.lastDecisiveTimingSeq,
+          this.clarifiedAtUtteranceSeq,
+        );
         this.intent = "unknown";
         this.awaitingClarification = false;
         this.postClarificationSpeechObserved = false;
@@ -559,6 +737,7 @@ export class BookingTimingIntentTracker {
 
   noteConnectionReset(): void {
     this.endUtterance();
+    this.speechInProgress = false;
     this.itemUtteranceSeqs.clear();
     this.completedItemIds.clear();
   }
@@ -575,8 +754,11 @@ export class BookingTimingIntentTracker {
     this.clarificationCount = 0;
     this.utteranceSeq = 0;
     this.clarifiedAtUtteranceSeq = 0;
-    this.lastTranscriptUtteranceSeq = 0;
+    this.lastDecisiveTimingSeq = 0;
     this.postClarificationSpeechObserved = false;
+    this.speechTurnSeq = 0;
+    this.clarifiedAtSpeechTurnSeq = 0;
+    this.speechInProgress = false;
     this.lastUtteranceDigest = null;
     this.clarifiedUtteranceDigest = null;
     this.itemUtteranceSeqs.clear();
@@ -606,6 +788,10 @@ export class BookingTimingIntentTracker {
     if (call.args.timing.mode !== "on_demand") return null;
     if (this.intent !== "scheduled") return null;
     if (this.awaitingClarification && this.postClarificationSpeechObserved) {
+      this.lastDecisiveTimingSeq = Math.max(
+        this.lastDecisiveTimingSeq,
+        this.clarifiedAtUtteranceSeq,
+      );
       this.intent = "unknown";
       this.awaitingClarification = false;
       this.postClarificationSpeechObserved = false;
@@ -615,6 +801,7 @@ export class BookingTimingIntentTracker {
     if (!this.awaitingClarification) {
       this.awaitingClarification = true;
       this.clarifiedAtUtteranceSeq = this.utteranceSeq;
+      this.clarifiedAtSpeechTurnSeq = this.speechTurnSeq;
       this.clarifiedUtteranceDigest = this.lastUtteranceDigest;
     }
     if (this.pendingFragment.length > 0) {

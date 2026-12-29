@@ -1271,7 +1271,6 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       }
       case "response.output_audio.delta": {
         if (!this.checkActiveResponse(event)) return;
-        this.bookingTimingIntent.noteClarificationPrompted();
         this.emit({
           kind: "audio_output",
           responseId: event.response_id,

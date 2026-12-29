@@ -395,6 +395,111 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: GeminiLiveDuplexSession even
     }
   });
 
+  it("keeps late tail blocked even after model audio and supports external caller speech boundaries (Finding 1)", async () => {
+    const rig = createGeminiRig();
+    try {
+      const wire = await rig.connect();
+      rig.say(wire, "我要預約明天早上六點半", false);
+      rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+
+      // Model speaks clarification; late tail arrives with NO new caller speech -> all 3 stay blocked.
+      rig.playModelAudio(wire);
+      rig.say(wire, "的一般計程車", true);
+      rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      rig.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(rig.toolResponses(wire)).toHaveLength(3);
+      for (const [idx, callId] of ["1:c1", "1:c2", "1:c3"].entries()) {
+        expectClarificationPayload(
+          rig.toolResponses(wire)[idx]!.response,
+          callId,
+        );
+      }
+    } finally {
+      rig.session.terminate();
+    }
+
+    // External caller speech boundary contract on Gemini session.
+    const ext = createGeminiRig();
+    try {
+      ext.session.enableCallerSpeechBoundaries();
+      const wire = await ext.connect("gem-ext-1");
+      ext.session.noteCallerSpeechStarted();
+      ext.say(wire, "我要預約明天早上六點半", false);
+      ext.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      // Same utterance finishes after mid-utterance clarification -> must NOT unlock.
+      ext.session.noteCallerSpeechEnded();
+      ext.playModelAudio(wire);
+      ext.say(wire, "的一般計程車", true);
+      ext.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      ext.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(ext.proposals()).toHaveLength(0);
+      expect(ext.toolResponses(wire)).toHaveLength(3);
+
+      // New caller speech with no transcript unlocks once speech ends.
+      ext.session.noteCallerSpeechStarted();
+      ext.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(ext.proposals()).toHaveLength(0);
+      ext.session.noteCallerSpeechEnded();
+      ext.callTool(wire, "c5", "prepare_booking", ON_DEMAND_ARGS);
+      expect(ext.proposals()).toHaveLength(1);
+      expect(ext.proposals()[0]!.callId).toBe("1:c5");
+
+      // New caller speech reiterating reservation re-blocks on_demand and allows scheduled.
+      ext.session.noteCallerSpeechStarted();
+      ext.say(wire, "還是要預約明天早上七點", true);
+      ext.session.noteCallerSpeechEnded();
+      ext.callTool(wire, "c6", "prepare_booking", ON_DEMAND_ARGS);
+      expect(ext.proposals()).toHaveLength(1);
+      ext.callTool(wire, "c7", "prepare_booking", SCHEDULED_ARGS);
+      expect(ext.proposals()).toHaveLength(2);
+      expect(ext.proposals()[1]!.callId).toBe("1:c7");
+    } finally {
+      ext.session.terminate();
+    }
+  });
+
+  it("blocks Finding 3 new reservation phrases and unlocks Finding 4 POI immediate replies on Gemini", async () => {
+    for (const phrase of [
+      "請問可以幫我預約明天早上六點半的車嗎",
+      "我要預約明天早上六點半，不要馬上出發",
+      "不是明天是後天早上六點半",
+      "請十分鐘後來接我",
+    ]) {
+      const rig = createGeminiRig();
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, phrase);
+        rig.callTool(wire, "f3_c1", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), phrase).toHaveLength(0);
+        expectClarificationPayload(
+          rig.toolResponses(wire)[0]!.response,
+          "1:f3_c1",
+        );
+      } finally {
+        rig.session.terminate();
+      }
+    }
+
+    const poi = createGeminiRig();
+    try {
+      const wire = await poi.connect();
+      poi.say(wire, "我在七點半星光小築要叫車");
+      poi.callTool(wire, "p1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(poi.proposals()).toHaveLength(0);
+      poi.say(wire, "現在就要，我在七點半星光小築");
+      poi.callTool(wire, "p2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(poi.proposals()).toHaveLength(1);
+      expect(poi.proposals()[0]!.callId).toBe("1:p2");
+      poi.say(wire, "改預約明天早上七點半");
+      poi.callTool(wire, "p3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(poi.proposals()).toHaveLength(1);
+    } finally {
+      poi.session.terminate();
+    }
+  });
+
   it("blocks late tails, empty finish, and exact replays; unlocks on prompt boundary + new ambiguous or immediate reply", async () => {
     const rig = createGeminiRig();
     try {
@@ -590,6 +695,80 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: OpenAiRealtimeDuplexSession 
       expect(rig.proposals()[0]!.callId).toBe("c3");
     } finally {
       rig.session.terminate();
+    }
+  });
+
+  it("blocks delayed earlier reservation when a newer neutral location arrives first (Finding 2)", async () => {
+    const rig = createOpenAiRig(true);
+    try {
+      const wire = await rig.connect("oai-ooo-1");
+      rig.speechStart(wire, "u1");
+      rig.speechStop(wire, "u1");
+      rig.say(wire, "u2", "從台北車站上車");
+      rig.transcribe(wire, "u1", "我要預約明天早上六點半的一般計程車");
+      rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(rig.functionOutputs(wire)).toHaveLength(2);
+      expectClarificationPayload(rig.functionOutputs(wire)[0]!.response, "c1");
+      expectClarificationPayload(rig.functionOutputs(wire)[1]!.response, "c2");
+    } finally {
+      rig.session.terminate();
+    }
+
+    // Reverse: newer explicit immediate u2 wins over delayed u1 reservation transcript.
+    const imm = createOpenAiRig(true);
+    try {
+      const wire = await imm.connect("oai-ooo-2");
+      imm.speechStart(wire, "u1");
+      imm.speechStop(wire, "u1");
+      imm.say(wire, "u2", "不要預約，現在就要");
+      imm.transcribe(wire, "u1", "我要預約明天早上六點半的一般計程車");
+      imm.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(imm.proposals()).toHaveLength(1);
+      expect(imm.proposals()[0]!.callId).toBe("c1");
+    } finally {
+      imm.session.terminate();
+    }
+  });
+
+  it("blocks Finding 3 new reservation phrases and unlocks Finding 4 POI immediate replies on OpenAI", async () => {
+    for (const phrase of [
+      "請問可以幫我預約明天早上六點半的車嗎",
+      "我要預約明天早上六點半，不要馬上出發",
+      "不是明天是後天早上六點半",
+      "請十分鐘後來接我",
+    ]) {
+      const rig = createOpenAiRig(true);
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, "u_f3", phrase);
+        rig.callTool(wire, "f3_c1", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), phrase).toHaveLength(0);
+        expectClarificationPayload(
+          rig.functionOutputs(wire)[0]!.response,
+          "f3_c1",
+        );
+      } finally {
+        rig.session.terminate();
+      }
+    }
+
+    const poi = createOpenAiRig(true);
+    try {
+      const wire = await poi.connect();
+      poi.say(wire, "u_p1", "我在七點半星光小築要叫車");
+      poi.callTool(wire, "p1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(poi.proposals()).toHaveLength(0);
+      poi.say(wire, "u_p2", "現在就要，我在七點半星光小築");
+      poi.callTool(wire, "p2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(poi.proposals()).toHaveLength(1);
+      expect(poi.proposals()[0]!.callId).toBe("p2");
+      poi.say(wire, "u_p3", "改預約明天早上七點半");
+      poi.callTool(wire, "p3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(poi.proposals()).toHaveLength(1);
+    } finally {
+      poi.session.terminate();
     }
   });
 
