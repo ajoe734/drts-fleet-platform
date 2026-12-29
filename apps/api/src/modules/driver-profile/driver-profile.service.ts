@@ -115,6 +115,14 @@ export class DriverProfileService implements OnModuleInit {
   // device writers. Rejected saves must not poison later attempts.
   private readonly profileWrites = new Map<string, Promise<void>>();
 
+  // Counts synchronous local device-binding mutations per driver so
+  // saveProfile's local publish distinguishes binding writes from read refreshes.
+  private readonly deviceBindingWriteVersions = new Map<string, number>();
+
+  // Counts local write/binding mutations per driver so an in-flight read
+  // refresh cannot overwrite a newer committed local state.
+  private readonly profileMutationVersions = new Map<string, number>();
+
   constructor(
     private readonly auditNotificationService: AuditNotificationService,
     @Optional() private readonly repository?: DriverProfileRepository,
@@ -127,6 +135,7 @@ export class DriverProfileService implements OnModuleInit {
       const data = await this.repository.loadAll();
       for (const profile of data) {
         this.profiles.set(profile.driverId, this.clone(profile));
+        this.bumpProfileMutationVersion(profile.driverId);
       }
     } catch (error) {
       this.repository.reportPersistenceFailure(error, "module init");
@@ -161,7 +170,14 @@ export class DriverProfileService implements OnModuleInit {
   async prepareProfileAuthority(driverId: string) {
     if (!this.repository?.isEnabled()) return;
     await this.profileWrites.get(driverId);
+    const mutationVersionBeforeRead =
+      this.getProfileMutationVersion(driverId);
     const profile = await this.repository.findByDriverId(driverId);
+    if (
+      this.getProfileMutationVersion(driverId) !== mutationVersionBeforeRead
+    ) {
+      return;
+    }
     this.profiles.delete(driverId);
     if (profile) this.profiles.set(driverId, this.clone(profile));
   }
@@ -352,17 +368,44 @@ export class DriverProfileService implements OnModuleInit {
     return this.enqueueProfileWrite(storageDriverId, async () => {
       const hadExistingProfile = this.profileExists(normalizedDriverId);
       const current = this.resolveBaseProfile(normalizedDriverId);
+      const normalizedName = this.normalizeRequiredText("name", command.name);
       const explicitSurname = this.normalizeExplicitSurname(command);
+      const normalizedPhone =
+        command.phone !== undefined
+          ? (this.normalizeOptionalText(command.phone) ?? null)
+          : undefined;
+      const normalizedEmail =
+        command.email !== undefined
+          ? (this.normalizeOptionalText(command.email) ?? null)
+          : undefined;
+      const normalizedPhotoUrl =
+        command.photoUrl !== undefined
+          ? (this.normalizeOptionalText(command.photoUrl) ?? null)
+          : undefined;
+      const normalizedEmergencyContact =
+        command.emergencyContact !== undefined
+          ? (this.normalizeEmergencyContact(command.emergencyContact) ?? null)
+          : undefined;
+      const normalizedBankAccount =
+        command.bankAccount !== undefined
+          ? (this.normalizeBankAccount(command.bankAccount) ?? null)
+          : undefined;
+
       const updated: DriverProfileRecord = {
         ...current,
-        name: this.normalizeRequiredText("name", command.name),
+        name: normalizedName,
         ...explicitSurname,
-        phone: this.normalizeOptionalText(command.phone) ?? null,
-        email: this.normalizeOptionalText(command.email) ?? null,
-        photoUrl: this.normalizeOptionalText(command.photoUrl) ?? null,
-        emergencyContact:
-          this.normalizeEmergencyContact(command.emergencyContact) ?? null,
-        bankAccount: this.normalizeBankAccount(command.bankAccount) ?? null,
+        ...(normalizedPhone !== undefined && { phone: normalizedPhone }),
+        ...(normalizedEmail !== undefined && { email: normalizedEmail }),
+        ...(normalizedPhotoUrl !== undefined && {
+          photoUrl: normalizedPhotoUrl,
+        }),
+        ...(normalizedEmergencyContact !== undefined && {
+          emergencyContact: normalizedEmergencyContact,
+        }),
+        ...(normalizedBankAccount !== undefined && {
+          bankAccount: normalizedBankAccount,
+        }),
         updatedAt: new Date().toISOString(),
       };
 
@@ -375,13 +418,19 @@ export class DriverProfileService implements OnModuleInit {
       }
 
       const adminPatch: DriverProfileUpdatePatch = {
-        name: updated.name,
+        name: normalizedName,
         ...explicitSurname,
-        phone: updated.phone,
-        email: updated.email,
-        photoUrl: updated.photoUrl,
-        emergencyContact: updated.emergencyContact,
-        bankAccount: updated.bankAccount,
+        ...(normalizedPhone !== undefined && { phone: normalizedPhone }),
+        ...(normalizedEmail !== undefined && { email: normalizedEmail }),
+        ...(normalizedPhotoUrl !== undefined && {
+          photoUrl: normalizedPhotoUrl,
+        }),
+        ...(normalizedEmergencyContact !== undefined && {
+          emergencyContact: normalizedEmergencyContact,
+        }),
+        ...(normalizedBankAccount !== undefined && {
+          bankAccount: normalizedBankAccount,
+        }),
       };
 
       const run = async () => {
@@ -447,7 +496,7 @@ export class DriverProfileService implements OnModuleInit {
       updatedAt: new Date().toISOString(),
     };
 
-    this.profiles.set(updated.driverId, this.clone(updated));
+    this.setLocalDeviceBindingState(updated);
     this.persist(updated, "record_device_binding");
     this.recordAudit(
       {
@@ -494,7 +543,7 @@ export class DriverProfileService implements OnModuleInit {
       updatedAt: refreshedAt,
     };
 
-    this.profiles.set(updated.driverId, this.clone(updated));
+    this.setLocalDeviceBindingState(updated);
     this.persist(updated, "record_device_binding_refresh");
   }
 
@@ -521,7 +570,7 @@ export class DriverProfileService implements OnModuleInit {
       updatedAt: revokedAt,
     };
 
-    this.profiles.set(updated.driverId, this.clone(updated));
+    this.setLocalDeviceBindingState(updated);
     this.persist(updated, "record_device_binding_revocation");
     const resolvedActor: DeviceBindingAuditActor = actor ?? {
       actorId: updated.driverId,
@@ -798,6 +847,30 @@ export class DriverProfileService implements OnModuleInit {
     };
   }
 
+  private getDeviceBindingWriteVersion(driverId: string): number {
+    return this.deviceBindingWriteVersions.get(driverId) ?? 0;
+  }
+
+  private getProfileMutationVersion(driverId: string): number {
+    return this.profileMutationVersions.get(driverId) ?? 0;
+  }
+
+  private bumpProfileMutationVersion(driverId: string): void {
+    this.profileMutationVersions.set(
+      driverId,
+      this.getProfileMutationVersion(driverId) + 1,
+    );
+  }
+
+  private setLocalDeviceBindingState(profile: DriverProfileRecord): void {
+    this.profiles.set(profile.driverId, this.clone(profile));
+    this.deviceBindingWriteVersions.set(
+      profile.driverId,
+      this.getDeviceBindingWriteVersion(profile.driverId) + 1,
+    );
+    this.bumpProfileMutationVersion(profile.driverId);
+  }
+
   private enqueueProfileWrite<T>(
     driverId: string,
     write: () => Promise<T>,
@@ -831,7 +904,9 @@ export class DriverProfileService implements OnModuleInit {
       );
     }
 
-    const beforeWrite = this.profiles.get(profile.driverId);
+    const beforeDeviceVersion = this.getDeviceBindingWriteVersion(
+      profile.driverId,
+    );
     let previous: DriverProfileRecord | null = null;
     let committed: DriverProfileRecord | null | undefined;
     try {
@@ -859,22 +934,18 @@ export class DriverProfileService implements OnModuleInit {
       );
     }
 
-    // Device writers keep their existing synchronous local behavior. Preserve
-    // bindings changed while this save awaited storage; their queued writes
-    // only merge binding fields and updatedAt, never reverting profile fields.
-    const current = this.profiles.get(profile.driverId);
-    const saved =
-      current && current !== beforeWrite
-        ? {
-            ...profile,
-            deviceBindings: cloneDeviceBindings(current.deviceBindings),
-            updatedAt: current.updatedAt,
-          }
-        : profile;
+    // Response and audit always reflect the committed DB version. Device
+    // writers keep their existing synchronous local behavior: when a local
+    // binding mutated while this save awaited storage, preserve those pending
+    // bindings in the local cache while their queued deviceBindingsOnly writes
+    // flush behind this save.
+    const saved = profile;
     const publishLocal = () => {
       const latest = this.profiles.get(profile.driverId);
       const next =
-        latest && latest !== beforeWrite
+        latest &&
+        this.getDeviceBindingWriteVersion(profile.driverId) !==
+          beforeDeviceVersion
           ? {
               ...profile,
               deviceBindings: cloneDeviceBindings(latest.deviceBindings),
@@ -882,6 +953,7 @@ export class DriverProfileService implements OnModuleInit {
             }
           : saved;
       this.profiles.set(profile.driverId, this.clone(next));
+      this.bumpProfileMutationVersion(profile.driverId);
     };
 
     const requiresExistingEmergencyContact =
@@ -937,6 +1009,7 @@ export class DriverProfileService implements OnModuleInit {
               updatedAt: latest.updatedAt,
             }),
           );
+          this.bumpProfileMutationVersion(profile.driverId);
         }
       }
     }).catch((error: unknown) => {

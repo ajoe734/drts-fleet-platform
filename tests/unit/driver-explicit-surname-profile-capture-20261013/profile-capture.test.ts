@@ -323,6 +323,217 @@ describe("explicit driver surname production profile capture", () => {
     expect(service.findProfileForDriver("drv-async")).toBeNull();
     expect(report).toHaveBeenCalledWith(error, "create_profile");
   });
+
+  it("preserves omitted optional fields on existing upsertAdminProfile while honoring explicit null clears, updates, and new-profile defaults", async () => {
+    const f = fixture();
+    const upsertSpy = vi.spyOn(f.repository, "upsertWithPrevious");
+
+    // Truly new profile initializes omitted fields to null.
+    const brandNew = await f.service.upsertAdminProfile("drv-admin-new", {
+      name: "Brand New Driver",
+    });
+    expect(brandNew).toMatchObject({
+      driverId: "drv-admin-new",
+      name: "Brand New Driver",
+      phone: null,
+      email: null,
+      photoUrl: null,
+      emergencyContact: null,
+      bankAccount: null,
+    });
+    absent(brandNew);
+
+    // Existing profile with all optional fields populated.
+    const fullFields = {
+      driverSurname: "Retained Surname",
+      phone: "QA-02",
+      email: "qa@example.invalid",
+      photoUrl: "https://example.invalid/qa",
+      emergencyContact: {
+        name: "QA Contact",
+        phone: "QA-03",
+        relationship: "family",
+      },
+      bankAccount: {
+        bankName: "QA Bank",
+        accountName: "QA Driver",
+        accountNumberMasked: "****0001",
+      },
+    };
+    await f.service.createProfile("drv-admin-existing", {
+      name: "QA Driver",
+      ...fullFields,
+    });
+    await f.settle();
+    upsertSpy.mockClear();
+
+    // Omitting all 5 optional fields keeps them in both record and patch.
+    const preserved = await f.service.upsertAdminProfile("drv-admin-existing", {
+      name: "QA Driver Renamed",
+    });
+    expect(preserved).toMatchObject({
+      name: "QA Driver Renamed",
+      ...fullFields,
+    });
+    const omittedPatch = upsertSpy.mock.calls[0]?.[1];
+    expect(omittedPatch).toEqual({ name: "QA Driver Renamed" });
+
+    // Explicit null clears only specified fields and keeps omitted ones.
+    const cleared = await f.service.upsertAdminProfile("drv-admin-existing", {
+      name: "QA Driver Cleared",
+      phone: null,
+      photoUrl: null,
+      emergencyContact: null,
+    });
+    expect(cleared).toMatchObject({
+      name: "QA Driver Cleared",
+      driverSurname: "Retained Surname",
+      phone: null,
+      email: "qa@example.invalid",
+      photoUrl: null,
+      emergencyContact: null,
+      bankAccount: fullFields.bankAccount,
+    });
+    expect(upsertSpy.mock.calls[1]?.[1]).toEqual({
+      name: "QA Driver Cleared",
+      phone: null,
+      photoUrl: null,
+      emergencyContact: null,
+    });
+  });
+
+  it("keeps committed updatedAt during concurrent readProfile and updateProfile while preserving synchronous device bindings", async () => {
+    const preUpdateAt = "2026-12-29T01:00:00.000Z";
+    const committedAt = "2026-12-29T01:00:05.000Z";
+    const initialRecord: DriverProfileRecord = {
+      driverId: "drv-conc-unit",
+      name: "Alpha",
+      phone: "1111111111",
+      email: null,
+      photoUrl: null,
+      emergencyContact: null,
+      bankAccount: null,
+      deviceBindings: [],
+      updatedAt: preUpdateAt,
+    };
+    let stored: DriverProfileRecord = { ...initialRecord };
+    let resolveRead!: (value: {
+      rows: Array<{ record: DriverProfileRecord }>;
+    }) => void;
+    let resolveWrite!: (value: {
+      rows: Array<{ record: DriverProfileRecord }>;
+    }) => void;
+    let readStartedResolve!: () => void;
+    const readStarted = new Promise<void>((resolve) => {
+      readStartedResolve = resolve;
+    });
+    let writeStartedResolve!: () => void;
+    let writeStarted = new Promise<void>((resolve) => {
+      writeStartedResolve = resolve;
+    });
+    const repository = new DriverProfileRepository({
+      isEnabled: () => true,
+      query: (sql: string, params?: unknown[]) => {
+        if (!params) {
+          return Promise.resolve({ rows: [{ record: stored }] });
+        }
+        if (sql.includes("WHERE driver_id = $1")) {
+          readStartedResolve();
+          return new Promise((resolve) => {
+            resolveRead = resolve;
+          });
+        }
+        writeStartedResolve();
+        return new Promise((resolve) => {
+          resolveWrite = resolve;
+        });
+      },
+    } as never);
+    const audit = new AuditNotificationService();
+    const service = new DriverProfileService(audit, repository);
+    await service.onModuleInit();
+
+    const readPromise = service.readProfile("drv-conc-unit");
+    await readStarted;
+    const updatePromise = service.updateProfile("drv-conc-unit", {
+      name: "Bravo",
+    });
+    await writeStarted;
+
+    // Resolve the read while the write is still in flight; previously this
+    // replaced the cached object and tricked saveProfile into reverting updatedAt.
+    resolveRead({ rows: [{ record: { ...initialRecord } }] });
+    await readPromise;
+
+    stored = {
+      ...initialRecord,
+      name: "Bravo",
+      updatedAt: committedAt,
+    };
+    resolveWrite({ rows: [{ record: { ...stored } }] });
+    const updated = await updatePromise;
+    expect(updated.name).toBe("Bravo");
+    expect(updated.updatedAt).toBe(committedAt);
+    const updateAudit = audit
+      .listAuditLogs()
+      .find((entry) => entry.actionName === "update_driver_profile");
+    expect(updateAudit?.newValuesSummary).toMatchObject({
+      updatedAt: committedAt,
+    });
+
+    // Verify a synchronous device binding write during a pending save is
+    // still preserved locally while response/audit keep the committed snapshot.
+    const secondCommitAt = "2026-12-29T01:00:10.000Z";
+    writeStarted = new Promise<void>((resolve) => {
+      writeStartedResolve = resolve;
+    });
+    const secondUpdatePromise = service.updateProfile("drv-conc-unit", {
+      name: "Charlie",
+    });
+    await writeStarted;
+    const binding = {
+      bindingId: "bind-conc-1",
+      deviceId: "dev-conc-1",
+      deviceLabel: "Unit Device",
+      status: "active" as const,
+      issuedAt: "2026-12-29T01:00:08.000Z",
+      refreshedAt: "2026-12-29T01:00:08.000Z",
+      revokedAt: null,
+    };
+    service.recordDeviceBinding("drv-conc-unit", binding);
+    const charlieRecord: DriverProfileRecord = {
+      ...stored,
+      name: "Charlie",
+      updatedAt: secondCommitAt,
+    };
+    stored = { ...charlieRecord };
+    const bindingStarted = new Promise<void>((resolve) => {
+      writeStartedResolve = resolve;
+    });
+    const secondWriteResolve = resolveWrite;
+    secondWriteResolve({ rows: [{ record: { ...charlieRecord } }] });
+    const secondUpdated = await secondUpdatePromise;
+    expect(secondUpdated.name).toBe("Charlie");
+    expect(secondUpdated.updatedAt).toBe(secondCommitAt);
+
+    // Wait for queued device binding persist write to start and resolve it.
+    await bindingStarted;
+    resolveWrite({
+      rows: [
+        {
+          record: {
+            ...charlieRecord,
+            deviceBindings: [binding],
+          },
+        },
+      ],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(service.getProfileForDriver("drv-conc-unit")).toMatchObject({
+      name: "Charlie",
+      deviceBindings: [binding],
+    });
+  });
 });
 
 describe("actual SDK JSON transport to typed controller and repository", () => {

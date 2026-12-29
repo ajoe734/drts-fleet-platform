@@ -2356,6 +2356,139 @@ describe.skipIf(!baseDatabaseUrl)(
     );
 
     it(
+      "keeps exact committed updatedAt in response and continuous persisted audit chain during concurrent same-instance GET and PATCH under max=1 and max=2",
+      async () => {
+        const suffix = randomUUID().slice(0, 8);
+        const scenarios = [
+          { driverId: `drv-c060-conc-rw-m1-${suffix}`, maxPoolSize: 1 },
+          { driverId: `drv-c060-conc-rw-m2-${suffix}`, maxPoolSize: 2 },
+        ];
+        const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
+        const spawn = async (
+          driverId: string,
+          label: string,
+          maxPoolSize = 1,
+        ) => {
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            driverId,
+            label,
+            { maxPoolSize, persistAudit: true },
+          );
+          instances.push(instance);
+          return instance;
+        };
+        try {
+          for (const { driverId, maxPoolSize } of scenarios) {
+            const instanceA = await spawn(
+              driverId,
+              `conc-rw-m${maxPoolSize}-A`,
+              maxPoolSize,
+            );
+            const instanceB = await spawn(
+              driverId,
+              `conc-rw-m${maxPoolSize}-B`,
+              1,
+            );
+            const instanceC = await spawn(
+              driverId,
+              `conc-rw-m${maxPoolSize}-C`,
+              1,
+            );
+
+            await instanceA.client.createDriverProfile({
+              name: "Alpha",
+              phone: "1111111111",
+            });
+            await instanceA.client.getDriverProfile();
+
+            const [getConcurrent, patchBravo] = await Promise.all([
+              instanceA.client.getDriverProfile(),
+              instanceA.client.updateDriverProfile({ name: "Bravo" }),
+            ]);
+            expect(["Alpha", "Bravo"]).toContain(getConcurrent.name);
+            expect(patchBravo.name).toBe("Bravo");
+
+            const bGet = await instanceB.client.getDriverProfile();
+            const patchSurname = await instanceB.client.updateDriverProfile({
+              driverSurname: "QA",
+            });
+
+            const auditIdBravo = patchBravo.actionReceipt?.auditId;
+            const auditIdSurname = patchSurname.actionReceipt?.auditId;
+            if (!auditIdBravo || !auditIdSurname) {
+              throw new Error(
+                `Expected actionReceipt.auditId for max=${maxPoolSize}`,
+              );
+            }
+
+            const [logBravo, logSurname] = await Promise.all([
+              readPersistedAuditLog(instanceC.client, auditIdBravo),
+              readPersistedAuditLog(instanceC.client, auditIdSurname),
+            ]);
+
+            expect(patchBravo.updatedAt).toBe(bGet.updatedAt);
+            expect(logBravo.newValuesSummary?.updatedAt).toBe(
+              patchBravo.updatedAt,
+            );
+            expect(logSurname.oldValuesSummary).toEqual(
+              logBravo.newValuesSummary,
+            );
+            expect(logSurname.newValuesSummary?.updatedAt).toBe(
+              patchSurname.updatedAt,
+            );
+
+            let prevAuditSummary = logSurname.newValuesSummary;
+            for (let round = 1; round <= 5; round += 1) {
+              const nextName = `Bravo-${round}`;
+              const [, patchRound] = await Promise.all([
+                instanceA.client.getDriverProfile(),
+                instanceA.client.updateDriverProfile({ name: nextName }),
+              ]);
+              const persisted = await instanceC.client.getDriverProfile();
+              expect(patchRound.name).toBe(nextName);
+              expect(patchRound.updatedAt).toBe(persisted.updatedAt);
+
+              const roundAuditId = patchRound.actionReceipt?.auditId;
+              if (!roundAuditId) {
+                throw new Error(
+                  `Expected actionReceipt.auditId for max=${maxPoolSize} round=${round}`,
+                );
+              }
+              const logRound = await readPersistedAuditLog(
+                instanceC.client,
+                roundAuditId,
+              );
+              expect(logRound.newValuesSummary?.updatedAt).toBe(
+                persisted.updatedAt,
+              );
+              expect(logRound.oldValuesSummary).toEqual(prevAuditSummary);
+              prevAuditSummary = logRound.newValuesSummary;
+            }
+          }
+        } finally {
+          try {
+            if (instances[0]) {
+              await instances[0].database.query(
+                "DELETE FROM ops.phase1_driver_profiles WHERE driver_id = ANY($1::text[])",
+                [scenarios.map((s) => s.driverId)],
+              );
+              await instances[0].database.query(
+                "DELETE FROM ops.phase1_driver_settings WHERE driver_id = ANY($1::text[])",
+                [scenarios.map((s) => s.driverId)],
+              );
+            }
+          } finally {
+            for (const instance of instances) {
+              await instance.close();
+            }
+          }
+        }
+      },
+      60_000,
+    );
+
+    it(
       "enforces persistent duplicate 409, single-winner concurrency, first-time surname/binding preservation, and atomic rollback on POST /api/regulatory-registry/drivers under max=1",
       async () => {
         const suffix = randomUUID().slice(0, 8);
@@ -2731,6 +2864,367 @@ describe.skipIf(!baseDatabaseUrl)(
           expect((await failNewC.client.getDriverProfile()).name).toBe(
             "Recovered After Rollback",
           );
+        } finally {
+          try {
+            if (instances[0]) {
+              await instances[0].database.query(
+                "DELETE FROM reg.phase1_registry_drivers WHERE driver_id = ANY($1::text[])",
+                [allDriverIds],
+              );
+              await instances[0].database.query(
+                "DELETE FROM ops.phase1_driver_profiles WHERE driver_id = ANY($1::text[])",
+                [allDriverIds],
+              );
+              await instances[0].database.query(
+                "DELETE FROM ops.phase1_driver_settings WHERE driver_id = ANY($1::text[])",
+                [allDriverIds],
+              );
+            }
+          } finally {
+            for (const instance of instances) {
+              await instance.close();
+            }
+          }
+        }
+      },
+      60_000,
+    );
+
+    it(
+      "preserves omitted optional profile fields on first-time createDriverMaster while honoring explicit clears, updates, new-profile defaults, and masked audit",
+      async () => {
+        const suffix = randomUUID().slice(0, 8);
+        const crossDriverId = `drv-c060-first-fields-${suffix}`;
+        const sameDriverId = `drv-c060-same-fields-${suffix}`;
+        const clearDriverId = `drv-c060-clear-fields-${suffix}`;
+        const updDriverId = `drv-c060-upd-fields-${suffix}`;
+        const brandNewDriverId = `drv-c060-brand-new-${suffix}`;
+        const blankNameDriverId = `drv-c060-blank-name-${suffix}`;
+        const allDriverIds = [
+          crossDriverId,
+          sameDriverId,
+          clearDriverId,
+          updDriverId,
+          brandNewDriverId,
+          blankNameDriverId,
+        ];
+        const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
+        const spawn = async (
+          driverId: string,
+          label: string,
+          enableRegistry: boolean,
+        ) => {
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            driverId,
+            label,
+            {
+              maxPoolSize: 1,
+              connectionTimeoutMillis: 3_000,
+              persistAudit: true,
+              enableRegistry,
+            },
+          );
+          instances.push(instance);
+          return instance;
+        };
+        const fullProfileUpdate = {
+          driverSurname: "Confirmed",
+          phone: "QA-02",
+          email: "qa@example.invalid",
+          photoUrl: "https://example.invalid/qa",
+          emergencyContact: {
+            name: "QA Contact",
+            phone: "QA-03",
+            relationship: "family",
+          },
+          bankAccount: {
+            bankName: "QA Bank",
+            accountName: "QA Driver",
+            accountNumberMasked: "****0001",
+          },
+        };
+
+        try {
+          // 1. Cross-instance stale first-time createDriverMaster omitting all 5 optional fields.
+          const crossA = await spawn(crossDriverId, "first-fields-A", false);
+          const crossB = await spawn(crossDriverId, "first-fields-B", true);
+
+          await crossA.client.createDriverProfile({
+            name: "QA Driver",
+            driverSurname: "Old",
+          });
+          crossA.profileService.recordDeviceBinding(
+            crossDriverId,
+            {
+              bindingId: "bind-c060-first-fields",
+              deviceId: "dev-c060-first-fields",
+              deviceLabel: "Synthetic First Fields Device",
+              status: "active",
+              issuedAt: "2026-12-29T00:00:00.000Z",
+              refreshedAt: "2026-12-29T00:00:00.000Z",
+              revokedAt: null,
+            },
+            "c060-first-fields-bind",
+          );
+          await crossA.profileService.prepareProfileAuthority(crossDriverId);
+
+          // B caches stale surname "Old" and null optional fields.
+          expect((await crossB.client.getDriverProfile()).driverSurname).toBe(
+            "Old",
+          );
+
+          await crossA.client.updateDriverProfile(fullProfileUpdate);
+          expect(await crossA.client.getDriverProfile()).toMatchObject({
+            name: "QA Driver",
+            ...fullProfileUpdate,
+          });
+
+          const crossMaster = await crossB.client.createDriverMaster({
+            driverId: crossDriverId,
+            name: "QA Driver",
+          });
+          expect(crossMaster.driverId).toBe(crossDriverId);
+          expect(crossMaster.deviceBindings.map((b) => b.bindingId)).toEqual([
+            "bind-c060-first-fields",
+          ]);
+
+          const crossC = await spawn(crossDriverId, "first-fields-C", false);
+          const crossReloaded = await crossC.client.getDriverProfile();
+          expect(crossReloaded).toMatchObject({
+            name: "QA Driver",
+            ...fullProfileUpdate,
+          });
+          expect(crossReloaded.deviceBindings.map((b) => b.bindingId)).toEqual([
+            "bind-c060-first-fields",
+          ]);
+
+          const crossAuditLocal = crossB.audit
+            .getAuditLogsSnapshot()
+            .find(
+              (entry) =>
+                entry.resourceId === crossDriverId &&
+                entry.actionName === "update_driver_profile_admin",
+            );
+          if (!crossAuditLocal) {
+            throw new Error(
+              "Expected update_driver_profile_admin audit entry on crossB",
+            );
+          }
+          const crossAudit = await readPersistedAuditLog(
+            crossC.client,
+            crossAuditLocal.auditId,
+          );
+          expect(crossAudit.actionName).toBe("update_driver_profile_admin");
+          for (const summary of [
+            crossAudit.oldValuesSummary,
+            crossAudit.newValuesSummary,
+          ]) {
+            expect(summary).toMatchObject({
+              driverSurnameConfigured: true,
+              phone: "**",
+              email: "q***@example.invalid",
+              photoConfigured: true,
+              emergencyContact: {
+                name: "Q********t",
+                phone: "**",
+                relationship: "family",
+              },
+              bankAccount: {
+                bankName: "QA Bank",
+                accountName: "Q*******r",
+                accountNumberMasked: "****0001",
+              },
+            });
+            expect(
+              (summary?.deviceBindings as unknown[] | undefined)?.length,
+            ).toBe(1);
+          }
+          const serializedCrossAudit = JSON.stringify(crossAudit);
+          for (const secret of [
+            "QA-02",
+            "qa@example.invalid",
+            "QA Contact",
+            "QA-03",
+            "Confirmed",
+          ]) {
+            expect(serializedCrossAudit).not.toContain(secret);
+          }
+
+          // 2. Same-instance first-time createDriverMaster omitting all 5 optional fields.
+          const sameA = await spawn(sameDriverId, "same-fields-A", true);
+          await sameA.client.createDriverProfile({
+            name: "QA Driver",
+            driverSurname: "Old",
+          });
+          await sameA.client.updateDriverProfile(fullProfileUpdate);
+          expect(await sameA.client.getDriverProfile()).toMatchObject({
+            name: "QA Driver",
+            ...fullProfileUpdate,
+          });
+          await sameA.client.createDriverMaster({
+            driverId: sameDriverId,
+            name: "QA Driver Same",
+          });
+          const sameC = await spawn(sameDriverId, "same-fields-C", false);
+          expect(await sameC.client.getDriverProfile()).toMatchObject({
+            name: "QA Driver Same",
+            ...fullProfileUpdate,
+          });
+
+          // 3. Explicit clear (null) on existing profile clears only the 5 fields, keeps surname and bindings.
+          const clearA = await spawn(clearDriverId, "clear-fields-A", false);
+          const clearB = await spawn(clearDriverId, "clear-fields-B", true);
+          await clearA.client.createDriverProfile({
+            name: "QA Driver",
+            ...fullProfileUpdate,
+            driverSurname: "KeepSurname",
+          });
+          clearA.profileService.recordDeviceBinding(
+            clearDriverId,
+            {
+              bindingId: "bind-c060-clear-fields",
+              deviceId: "dev-c060-clear-fields",
+              deviceLabel: "Synthetic Clear Fields Device",
+              status: "active",
+              issuedAt: "2026-12-29T00:00:00.000Z",
+              refreshedAt: "2026-12-29T00:00:00.000Z",
+              revokedAt: null,
+            },
+            "c060-clear-fields-bind",
+          );
+          await clearA.profileService.prepareProfileAuthority(clearDriverId);
+          await clearB.client.createDriverMaster({
+            driverId: clearDriverId,
+            name: "QA Cleared",
+            phone: null,
+            email: null,
+            photoUrl: null,
+            emergencyContact: null,
+            bankAccount: null,
+          });
+          const clearC = await spawn(clearDriverId, "clear-fields-C", false);
+          const clearedReloaded = await clearC.client.getDriverProfile();
+          expect(clearedReloaded).toMatchObject({
+            name: "QA Cleared",
+            driverSurname: "KeepSurname",
+            phone: null,
+            email: null,
+            photoUrl: null,
+            emergencyContact: null,
+            bankAccount: null,
+          });
+          expect(
+            clearedReloaded.deviceBindings.map((b) => b.bindingId),
+          ).toEqual(["bind-c060-clear-fields"]);
+          const clearAuditLocal = clearB.audit
+            .getAuditLogsSnapshot()
+            .find(
+              (entry) =>
+                entry.resourceId === clearDriverId &&
+                entry.actionName === "update_driver_profile_admin",
+            );
+          if (!clearAuditLocal) {
+            throw new Error(
+              "Expected update_driver_profile_admin audit entry on clearB",
+            );
+          }
+          const clearAudit = await readPersistedAuditLog(
+            clearC.client,
+            clearAuditLocal.auditId,
+          );
+          expect(clearAudit.oldValuesSummary).toMatchObject({
+            driverSurnameConfigured: true,
+            phone: "**",
+            email: "q***@example.invalid",
+            photoConfigured: true,
+            emergencyContact: {
+              name: "Q********t",
+              phone: "**",
+              relationship: "family",
+            },
+            bankAccount: {
+              bankName: "QA Bank",
+              accountName: "Q*******r",
+              accountNumberMasked: "****0001",
+            },
+          });
+          expect(clearAudit.newValuesSummary).toMatchObject({
+            driverSurnameConfigured: true,
+            phone: null,
+            email: null,
+            photoConfigured: false,
+            emergencyContact: null,
+            bankAccount: null,
+          });
+
+          // 4. Explicit partial update on existing profile updates only sent fields, preserves omitted ones.
+          const updA = await spawn(updDriverId, "upd-fields-A", false);
+          const updB = await spawn(updDriverId, "upd-fields-B", true);
+          await updA.client.createDriverProfile({
+            name: "QA Driver",
+            ...fullProfileUpdate,
+            driverSurname: "KeepSurname",
+          });
+          await updB.client.createDriverMaster({
+            driverId: updDriverId,
+            name: "QA Updated Master",
+            phone: "QA-99",
+            email: "new@example.invalid",
+          });
+          const updC = await spawn(updDriverId, "upd-fields-C", false);
+          expect(await updC.client.getDriverProfile()).toMatchObject({
+            name: "QA Updated Master",
+            driverSurname: "KeepSurname",
+            phone: "QA-99",
+            email: "new@example.invalid",
+            photoUrl: fullProfileUpdate.photoUrl,
+            emergencyContact: fullProfileUpdate.emergencyContact,
+            bankAccount: fullProfileUpdate.bankAccount,
+          });
+
+          // 5. Truly new driver first-time createDriverMaster keeps null defaults and rejects blank name.
+          const newB = await spawn(brandNewDriverId, "brand-new-B", true);
+          await newB.client.createDriverMaster({
+            driverId: brandNewDriverId,
+            name: "QA Brand New",
+          });
+          const newC = await spawn(brandNewDriverId, "brand-new-C", false);
+          const brandNewProfile = await newC.client.getDriverProfile();
+          expect(brandNewProfile).toMatchObject({
+            name: "QA Brand New",
+            phone: null,
+            email: null,
+            photoUrl: null,
+            emergencyContact: null,
+            bankAccount: null,
+            deviceBindings: [],
+          });
+          expect(Object.hasOwn(brandNewProfile, "driverSurname")).toBe(false);
+          const brandNewAuditLocal = newB.audit
+            .getAuditLogsSnapshot()
+            .find(
+              (entry) =>
+                entry.resourceId === brandNewDriverId &&
+                entry.actionName === "create_driver_profile_admin",
+            );
+          if (!brandNewAuditLocal) {
+            throw new Error(
+              "Expected create_driver_profile_admin audit entry on newB",
+            );
+          }
+          const brandNewAudit = await readPersistedAuditLog(
+            newC.client,
+            brandNewAuditLocal.auditId,
+          );
+          expect(brandNewAudit.actionName).toBe("create_driver_profile_admin");
+
+          await expect(
+            newB.client.createDriverMaster({
+              driverId: blankNameDriverId,
+              name: "   ",
+            }),
+          ).rejects.toMatchObject({ statusCode: 400 });
         } finally {
           try {
             if (instances[0]) {
