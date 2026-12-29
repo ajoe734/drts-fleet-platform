@@ -1,0 +1,1470 @@
+// Offline integration tests for native-booking-observer.mjs using the real
+// GeminiLiveDuplexSession, createHostedNativeVoiceTransportFactory,
+// native-provider-observation projection, extendProjection, observeBookingApi,
+// projectToolExecutionObservation, and judgeNativeBooking over local in-memory
+// sockets. No real provider, network call, paid API, or live dial occurs.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { after, mock, test } from "node:test";
+import { scanObjectForDeniedPatterns } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
+import { projectToolExecutionObservation } from "../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
+import { observeBookingApi } from "../compose/drive-call.mjs";
+import {
+  DEFAULT_OBSERVER_LIMITS,
+  OBSERVER_LIMITATIONS,
+  createNativeBookingObserver,
+  withNativeBookingObserver,
+} from "./native-booking-observer.mjs";
+
+const h = (v) => createHash("sha256").update(v).digest("hex");
+const require = createRequire(import.meta.url);
+const next = () => new Promise((resolve) => setImmediate(resolve));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const CANDIDATE_SHA = "ab".repeat(20);
+const SENSITIVE_TRANSCRIPT = "PRIVATE CALLER TRANSCRIPT SECRET 0912345678";
+const SENSITIVE_QUERY = "PRIVATE FREE TEXT QUERY SECRET";
+const SENSITIVE_RELAY_KEY = "clientContent";
+
+// Synthetic loopback HTTP fetch handler for observeBookingApi({ inline: true }).
+// Any non-loopback host or real WebSocket fails immediately.
+let loopbackApiHandler = null;
+mock.method(globalThis, "fetch", async (url, init) => {
+  const parsed = new URL(url);
+  assert.equal(parsed.hostname, "127.0.0.1", "unexpected external network");
+  assert.ok(loopbackApiHandler, "unexpected loopback fetch without handler");
+  return loopbackApiHandler(parsed, init);
+});
+if (typeof globalThis.WebSocket === "function") {
+  mock.method(globalThis, "WebSocket", () =>
+    assert.fail("unexpected real WebSocket"),
+  );
+}
+after(() => mock.restoreAll());
+
+const ts = require("typescript");
+require.extensions[".ts"] = (module, path) =>
+  module._compile(
+    ts.transpileModule(readFileSync(path, "utf8"), {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.CommonJS,
+        esModuleInterop: true,
+      },
+    }).outputText,
+    path,
+  );
+
+const root = "../../../../apps/voice-media-worker/src/providers/native-voice/";
+const projection = require(root + "native-provider-observation.ts");
+const transport = require(root + "hosted-native-websocket.ts");
+const { GeminiLiveDuplexSession } = require(
+  root + "gemini-live-duplex-session.ts",
+);
+const { buildMainDialogueSystemInstructions } = require(
+  root + "current-time-context.ts",
+);
+const loadWorker = createRequire(
+  new URL("../../../../apps/voice-media-worker/package.json", import.meta.url),
+);
+const { VOICE_BASELINE_SYSTEM_INSTRUCTIONS, trustedExecutionContextSchema } =
+  loadWorker("@drts/contracts");
+
+const ORIGINAL_CREATE_PROJECTION = projection.createNativeProviderProjection;
+
+const target = {
+  provider: "gemini_vertex",
+  modelId: "gemini-live-2.5-flash-native-audio",
+  project: "synthetic-project",
+  location: "us-central1",
+  apiVersion: "v1beta1",
+};
+
+const sessionTimeMs = Date.now();
+const fixedNow = () => new Date(sessionTimeMs);
+
+class MemorySocket extends EventTarget {
+  readyState = 0;
+  bufferedAmount = 0;
+  sentRaw = [];
+  sent = [];
+  received = [];
+  constructor(url) {
+    super();
+    this.url = url;
+    this.onCreate?.(this);
+  }
+  open() {
+    this.readyState = 1;
+    this.dispatchEvent(new Event("open"));
+  }
+  send(data) {
+    this.sentRaw.push(data);
+    this.sent.push(typeof data === "string" ? JSON.parse(data) : data);
+  }
+  frame(value) {
+    this.received.push(value);
+    this.dispatchEvent(
+      new MessageEvent("message", { data: JSON.stringify(value) }),
+    );
+  }
+  frameRaw(raw) {
+    this.dispatchEvent(new MessageEvent("message", { data: raw }));
+  }
+  close() {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.dispatchEvent(new Event("close"));
+  }
+}
+
+function makeSocketClass(sockets) {
+  return class ScopedMemorySocket extends MemorySocket {
+    constructor(url) {
+      super(url);
+      sockets.push(this);
+    }
+  };
+}
+
+function makeContext({
+  sessionId,
+  callId,
+  responseId,
+  utterance,
+  sourceRefs,
+  source,
+}) {
+  return trustedExecutionContextSchema.parse({
+    voiceSessionId: sessionId,
+    resourceScopeId: "synthetic-scope",
+    routeProfileVersion: 1,
+    controlOwner: "ai",
+    leaseEpoch: 0,
+    sessionVersion: 1,
+    inputEpoch: 0,
+    lastProcessedInputSequence: 0,
+    providerCallId: callId,
+    providerResponseId: responseId ?? `resp_${callId}`,
+    providerConnectionGeneration: 1,
+    executionRef: `exec_${callId}`,
+    sourceUtteranceRefs: sourceRefs ?? [source],
+    ...(utterance ? { confirmationUtterance: utterance } : {}),
+  });
+}
+
+function makeExecution({ sessionId, exchange, atMs = 2 }) {
+  const row = projectToolExecutionObservation({
+    requestBodyText: JSON.stringify({
+      toolCall: {
+        name: exchange.name,
+        args:
+          exchange.name === "respond_to_confirmation"
+            ? { decision: exchange.decision }
+            : {},
+      },
+      trustedContext: exchange.context,
+    }),
+    responseBodyText: JSON.stringify({ data: exchange.data }),
+    statusCode: exchange.statusCode,
+    elapsedMs: 1,
+    sessionId,
+    caseId: "va_b01",
+  });
+  return { ...row, atMs };
+}
+
+function makeApproved(toolSchemaSha256, provider = "gemini_live") {
+  return {
+    provider,
+    protocol: "v1beta1",
+    region: "us-central1",
+    model: target.modelId,
+    promptSha256: h(VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n")),
+    toolSchemaSha256,
+    candidateSha: CANDIDATE_SHA,
+  };
+}
+
+function projectMainResult(name, result) {
+  const data = { ...result.data };
+  if (name !== "search_service_knowledge") {
+    delete data.authoritative_readback;
+    delete data.readback_summary;
+    data.readback_instruction =
+      name === "present_confirmation"
+        ? "確認摘要由系統播放。請靜待來電者回答，不要重述摘要，也不要再呼叫 present_confirmation。"
+        : "確認摘要由系統播放。請立即呼叫 present_confirmation，不要自行朗讀摘要。";
+  }
+  return { ...result, data };
+}
+
+async function runScenario(options = {}) {
+  const {
+    id = "a",
+    decision = "confirm",
+    relay = false,
+    mainTools = false,
+    sourceRefs,
+    getAccessToken,
+    observerOptions = {},
+    useObserver = true,
+    wrapFactory = true,
+    skipSetupComplete = false,
+    skipToolResult = false,
+    beforeToolResult,
+    extraBeforeJudge,
+    afterConnect,
+    mutateWireFrame,
+    mutateExchange,
+    mutateExecution,
+    approvedProvider = "gemini_live",
+  } = options;
+
+  const sessionId = `test-session-${id}`;
+  const requestId = `6ec71ea7-ca2f-4bce-9127-e5f15515114${id === "b" ? "4" : "3"}`;
+  const proposalRef = `prop_unit_${id}`;
+  const confirmation = `test-confirmation-${id}`;
+  const source = `synthetic-utterance-${id}`;
+  const judgePrompt = `Synthetic judge for ${proposalRef}`;
+
+  const sockets = [];
+  const proposals = [];
+  let mainToolSchemaSha256;
+
+  // Capture main session toolSchemaSha256 via a read-only subscriber only for
+  // building the approved scope pin (never passed to the observer or judge).
+  const unsubPin = transport.subscribeNativeProviderObservation(
+    () => {},
+    (s) => {
+      if (
+        s.instructions_kind === "main_dialogue" &&
+        sockets.length === 1 &&
+        !mainToolSchemaSha256
+      ) {
+        mainToolSchemaSha256 = s.tool_schema_sha256;
+      }
+    },
+  );
+
+  const observer = useObserver
+    ? createNativeBookingObserver({
+        projection,
+        transport,
+        ...observerOptions,
+      })
+    : null;
+
+  const rawFactory = transport.createHostedNativeVoiceTransportFactory(
+    target,
+    {
+      expiresAt: Date.now() + 60_000,
+      signal: new AbortController().signal,
+      allowsTarget: () => true,
+    },
+    makeSocketClass(sockets),
+    async () => "us-central1",
+  );
+  const factory =
+    observer && wrapFactory && observer.scope === "factory"
+      ? observer.wrapTransportFactory(rawFactory)
+      : rawFactory;
+
+  const call = new GeminiLiveDuplexSession(factory, {
+    url: transport.hostedNativeVoiceEndpoint(target),
+    voice: "Aoede",
+    headers: { Authorization: "Bearer synthetic" },
+    model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
+    now: fixedNow,
+    ...(getAccessToken ? { getAccessToken } : {}),
+  });
+  call.onEvent((e) => {
+    if (e.kind === "tool_proposal") proposals.push(e);
+  });
+
+  async function waitForNewSocket(beforeCount) {
+    const deadline = Date.now() + 2000;
+    while (sockets.length === beforeCount && Date.now() < deadline) {
+      await sleep(1);
+    }
+    const socket = sockets.at(-1);
+    assert.ok(socket && sockets.length > beforeCount, "expected new MemorySocket");
+    return socket;
+  }
+
+  async function handshake(sendSetupComplete = true, beforeCount = 0) {
+    const socket = await waitForNewSocket(beforeCount);
+    socket.open();
+    await next();
+    if (sendSetupComplete) {
+      socket.frame({ setupComplete: {} });
+      await next();
+    }
+    return socket;
+  }
+
+  try {
+    const beforeParentCount = sockets.length;
+    const connecting = call.connect();
+    const parent = await handshake(true, beforeParentCount);
+    await connecting;
+    unsubPin();
+
+    if (afterConnect) {
+      await afterConnect({ call, parent, sockets, observer });
+    }
+
+    const mainExchanges = [];
+    const mainNames =
+      mainTools === "booking"
+        ? ["prepare_booking", "present_confirmation"]
+        : mainTools
+          ? ["search_service_knowledge"]
+          : [];
+
+    for (const [i, name] of mainNames.entries()) {
+      const wireId = `synthetic-main-${id}-${i}`;
+      parent.frame({
+        toolCall: {
+          functionCalls: [
+            {
+              id: wireId,
+              name,
+              args:
+                name === "present_confirmation"
+                  ? { proposal_ref: proposalRef }
+                  : name === "prepare_booking"
+                    ? {
+                        pickup_location_ref: "synthetic-pickup",
+                        dropoff_location_ref: "synthetic-dropoff",
+                        timing: { mode: "on_demand" },
+                        passenger_count: 1,
+                      }
+                    : { query: SENSITIVE_QUERY },
+            },
+          ],
+        },
+      });
+      await next();
+      const main = proposals.find((e) => e.callId === `1:${wireId}`);
+      assert.ok(main, `expected main proposal for ${name}`);
+      const result =
+        name === "search_service_knowledge"
+          ? {
+              tool: name,
+              outcome: "needs_input",
+              data: { missing: ["pickup"] },
+              correlation_ref: `exec_${main.callId}`,
+            }
+          : {
+              tool: name,
+              outcome: "ok",
+              data: {
+                proposal_ref: proposalRef,
+                authoritative_readback: "synthetic audio",
+                readback_summary: "synthetic summary",
+              },
+              correlation_ref: `exec_${main.callId}`,
+            };
+      call.submitToolResult(main.callId, projectMainResult(name, result));
+      await next();
+      mainExchanges.push({
+        kind: "tool_execution",
+        session_id: sessionId,
+        name,
+        statusCode: 200,
+        requestIdHash: h(`http-main-${id}-${i}`),
+        context: makeContext({ sessionId, callId: main.callId, source }),
+        data: result,
+      });
+    }
+
+    const beforeChildCount = sockets.length;
+    call.requestConfirmationDecision(
+      {
+        requestId,
+        audio: new Uint8Array(160).fill(255),
+        instructions: judgePrompt,
+      },
+      new AbortController().signal,
+    );
+    const child = await waitForNewSocket(beforeChildCount);
+    assert.ok(child !== parent, "expected distinct child socket");
+    child.open();
+    await next();
+    if (!skipSetupComplete) {
+      child.frame({ setupComplete: {} });
+      await next();
+    }
+
+    const wireId = `synthetic-wire-confirmation-${id}`;
+    if (!skipSetupComplete) {
+      child.frame({
+        toolCall: {
+          functionCalls: [
+            {
+              id: wireId,
+              name: "respond_to_confirmation",
+              args: { proposal_ref: proposalRef, decision },
+            },
+          ],
+        },
+      });
+      await next();
+    }
+
+    const p = proposals.find((e) => e.confirmationRequestId === requestId);
+    const appId = `confirmation_${requestId}`;
+    const result = {
+      tool: "respond_to_confirmation",
+      outcome: "ok",
+      data: { decision_status: decision },
+      correlation_ref: `exec_${appId}`,
+    };
+
+    if (beforeToolResult) {
+      await beforeToolResult({ parent, child, call, wireId, proposalRef, observer });
+      await next();
+    }
+
+    if (p && !skipToolResult) {
+      try {
+        call.submitToolResult(p.callId, result, relay);
+      } catch (error) {
+        if (!beforeToolResult) throw error;
+      }
+      await next();
+    }
+
+    if (mutateWireFrame) {
+      await mutateWireFrame({ parent, child, call, wireId, observer });
+      await next();
+    }
+    if (extraBeforeJudge) {
+      await extraBeforeJudge({ parent, child, call, wireId, observer });
+      await next();
+    }
+
+    const utterance = {
+      requestId,
+      providerCallId: appId,
+      providerResponseId: p?.responseId ?? `resp_${appId}`,
+      providerItemId: p?.itemId ?? `1:${wireId}`,
+      sourceUtteranceRef: source,
+      callerLegId: sessionId,
+      confirmationId: confirmation,
+      startedAfterPlaybackSeq: 3,
+      playbackGeneration: 2,
+      echoFiltered: true,
+    };
+    const trusted = makeContext({
+      sessionId,
+      callId: appId,
+      responseId: decision === "confirm" ? utterance.providerResponseId : undefined,
+      utterance: decision === "confirm" ? utterance : undefined,
+      sourceRefs,
+      source,
+    });
+    const exchange = {
+      kind: "tool_execution",
+      session_id: sessionId,
+      name: result.tool,
+      statusCode: 200,
+      requestIdHash: h(`http-request-${id}`),
+      context: trusted,
+      decision,
+      data: structuredClone(result),
+    };
+    const readback = {
+      kind: "confirmation_readback",
+      session_id: sessionId,
+      confirmation_id: confirmation,
+      statusCode: 200,
+      requestIdHash: h(`http-readback-${id}`),
+      data: { armed: true, playback_sequence: 3, playback_generation: 2 },
+    };
+    const allToolExchanges = [...mainExchanges, exchange];
+    const allExchanges = [...mainExchanges, readback, exchange];
+    if (mutateExchange) mutateExchange(allExchanges);
+    const executions = allToolExchanges.map((ex) =>
+      makeExecution({ sessionId, exchange: ex }),
+    );
+    if (mutateExecution) mutateExecution(executions);
+
+    const judgeInputs = {
+      approved: makeApproved(mainToolSchemaSha256, approvedProvider),
+      buildInstructions: buildMainDialogueSystemInstructions,
+      voiceSessionId: sessionId,
+      observeApi: async () => ({
+        api: {
+          sha: {
+            sha_mismatch_detected: false,
+            last_observed_api_sha: CANDIDATE_SHA,
+          },
+          admissions: [
+            {
+              kind: "pbx_admission",
+              status_code: 200,
+              admitted_session_sha256: h(sessionId),
+            },
+          ],
+          requests: allToolExchanges.map(() => 1),
+          executions,
+        },
+        exchanges: allExchanges,
+      }),
+      observeReadback: async () => ({
+        judgePromptSha256: h(judgePrompt),
+        armed: {
+          session: sessionId,
+          callerLegId: sessionId,
+          proposalRef,
+          confirmation,
+          requestId,
+          sourceUtteranceRef: source,
+          generation: 2,
+          sequence: 3,
+          ack: { ...readback, data: { ...readback.data } },
+        },
+        judgment: { ...utterance, decision, confirmationId: confirmation },
+      }),
+      observeSlot: async () => ({
+        voice_session_id: sessionId,
+        proposal_ref: proposalRef,
+        confirmation_id: confirmation,
+        playback_generation: 2,
+        armed_after_playback_seq: "3",
+        decision,
+        state: decision === "confirm" ? "consumed" : "invalidated",
+        receipt_status: decision === "confirm" ? "succeeded" : null,
+        order_id: decision === "confirm" ? `test-order-${id}` : null,
+      }),
+    };
+
+    return {
+      observer,
+      parent,
+      child,
+      sockets,
+      judgeInputs,
+      judgePrompt,
+      sessionId,
+      confirmation,
+      proposalRef,
+      requestId,
+      wireId,
+      parentSentRaw: [...parent.sentRaw],
+      childSentRaw: [...child.sentRaw],
+      disposeAll() {
+        call.terminate();
+        observer?.dispose();
+        unsubPin();
+      },
+    };
+  } catch (error) {
+    call.terminate();
+    observer?.dispose();
+    unsubPin();
+    throw error;
+  }
+}
+
+async function assertRejectsCode(fn, code) {
+  await assert.rejects(
+    fn,
+    (error) => {
+      assert.equal(error?.code, code, `expected ${code}, got ${error?.code}: ${error?.message}`);
+      return true;
+    },
+  );
+}
+
+test("confirm positive via real observeBookingApi inline proxy + non-interference + de-identified summary", async () => {
+  const baseline = await runScenario({
+    decision: "confirm",
+    relay: true,
+    mainTools: "booking",
+    useObserver: false,
+  });
+  const baseParentRaw = baseline.parentSentRaw;
+  const baseChildRaw = baseline.childSentRaw;
+  baseline.disposeAll();
+
+  const observed = await runScenario({
+    decision: "confirm",
+    relay: true,
+    mainTools: "booking",
+    useObserver: true,
+  });
+  assert.deepEqual(observed.parentSentRaw, baseParentRaw);
+  assert.deepEqual(observed.childSentRaw, baseChildRaw);
+
+  // Feed the independent exchanges through the REAL observeBookingApi core.
+  const apiRes = await observed.judgeInputs.observeApi();
+  const responsesByPath = new Map();
+  const admissionBody = { data: { sessionId: observed.sessionId } };
+  const readbackEx = apiRes.exchanges.find(
+    (e) => e.kind === "confirmation_readback",
+  );
+  const toolExchanges = apiRes.exchanges.filter(
+    (e) => e.kind === "tool_execution",
+  );
+  let toolIdx = 0;
+  loopbackApiHandler = async (parsed) => {
+    let payload;
+    if (parsed.pathname.endsWith("/pbx/admissions")) {
+      payload = {
+        ...admissionBody,
+        meta: { request_id: "req-admission-1" },
+      };
+    } else if (parsed.pathname.endsWith("/readback-completed")) {
+      payload = {
+        data: readbackEx.data,
+        meta: { request_id: "req-readback-1" },
+      };
+    } else {
+      const ex = toolExchanges[toolIdx++];
+      payload = {
+        data: ex.data,
+        meta: { request_id: `req-tool-${toolIdx}` },
+      };
+    }
+    responsesByPath.set(parsed.pathname, true);
+    return new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "x-drts-candidate-sha": CANDIDATE_SHA,
+      },
+    });
+  };
+
+  const apiObserver = await observeBookingApi({
+    baseUrl: "http://127.0.0.1:49999/api",
+    candidateSha: CANDIDATE_SHA,
+    port: 0,
+    inline: true,
+  });
+  try {
+    await apiObserver.forward(
+      {
+        method: "POST",
+        url: "http://127.0.0.1:49999/api/callcenter/voice/pbx/admissions",
+        headers: { "content-type": "application/json" },
+      },
+      Buffer.from(
+        JSON.stringify({
+          providerCallId: "pbx-call-1",
+        }),
+      ),
+    );
+    await apiObserver.forward(
+      {
+        method: "POST",
+        url: `http://127.0.0.1:49999/api/callcenter/voice/sessions/${observed.sessionId}/confirmations/${observed.confirmation}/readback-completed`,
+        headers: { "content-type": "application/json" },
+      },
+      Buffer.from(JSON.stringify({ playback_sequence: 3 })),
+    );
+    for (const ex of toolExchanges) {
+      await apiObserver.forward(
+        {
+          method: "POST",
+          url: `http://127.0.0.1:49999/api/callcenter/voice/sessions/${observed.sessionId}/tool-executions`,
+          headers: { "content-type": "application/json" },
+        },
+        Buffer.from(
+          JSON.stringify({
+            toolCall: {
+              name: ex.name,
+              args:
+                ex.name === "respond_to_confirmation"
+                  ? { decision: ex.decision }
+                  : {},
+            },
+            trustedContext: ex.context,
+          }),
+        ),
+      );
+    }
+
+    const summary = await observed.observer.judge({
+      ...observed.judgeInputs,
+      observeApi: undefined,
+      apiObserver,
+    });
+    assert.equal(summary.liveAuthorized, false);
+    assert.equal(summary.livePasses, 0);
+    assert.equal(summary.openaiProven, false);
+    assert.deepEqual(summary.limitations, OBSERVER_LIMITATIONS);
+    assert.ok(summary.limitations.includes("openai_transcription_unproven"));
+    assert.equal(summary.calls.length, 3);
+    assert.deepEqual(
+      summary.calls.map((c) => c.role),
+      ["main", "main", "judge"],
+    );
+    assert.equal(scanObjectForDeniedPatterns(summary).ok, true);
+    const json = JSON.stringify(summary);
+    assert.ok(!json.includes(observed.sessionId));
+    assert.ok(!json.includes(observed.proposalRef));
+    assert.ok(!json.includes(observed.judgePrompt));
+    assert.ok(!json.includes(observed.wireId));
+    assert.ok(!json.includes(SENSITIVE_TRANSCRIPT));
+    assert.ok(!json.includes(SENSITIVE_QUERY));
+    assert.ok(!json.includes(SENSITIVE_RELAY_KEY));
+
+    const postStats = observed.observer.stats();
+    assert.equal(postStats.active, false);
+    assert.equal(postStats.disposed, true);
+    assert.equal(postStats.retainedBytes, 0);
+    assert.equal(postStats.connections, 0);
+    assert.equal(postStats.events, 0);
+    assert.equal(postStats.sessions, 0);
+    assert.equal(postStats.sentFrames, 0);
+    assert.equal(postStats.receivedFrames, 0);
+    assert.equal(
+      projection.createNativeProviderProjection,
+      ORIGINAL_CREATE_PROJECTION,
+    );
+  } finally {
+    await apiObserver.close();
+    loopbackApiHandler = null;
+    observed.disposeAll();
+  }
+});
+
+test("reject positive with multi-turn sourceUtteranceRefs and main needs_input", async () => {
+  const s = await runScenario({
+    decision: "reject",
+    relay: false,
+    mainTools: true,
+    sourceRefs: ["synthetic-prev-turn", "synthetic-utterance-a"],
+  });
+  try {
+    const summary = await s.observer.judge(s.judgeInputs);
+    assert.equal(summary.liveAuthorized, false);
+    assert.equal(summary.livePasses, 0);
+    assert.equal(summary.openaiProven, false);
+    assert.deepEqual(
+      summary.calls.map((c) => [c.role, c.outcome]),
+      [
+        ["main", "needs_input"],
+        ["judge", "ok"],
+      ],
+    );
+    assert.equal(scanObjectForDeniedPatterns(summary).ok, true);
+    assert.ok(!JSON.stringify(summary).includes(SENSITIVE_QUERY));
+  } finally {
+    s.disposeAll();
+  }
+});
+
+test("async and concurrent isolation across two interleaved sessions and isolated failure", async () => {
+  const [a, b] = await Promise.all([
+    runScenario({
+      id: "a",
+      decision: "confirm",
+      relay: true,
+      mainTools: true,
+      getAccessToken: async () => {
+        await sleep(15);
+        return "token-a";
+      },
+    }),
+    runScenario({
+      id: "b",
+      decision: "reject",
+      relay: false,
+      mainTools: false,
+      getAccessToken: async () => {
+        await sleep(5);
+        return "token-b";
+      },
+    }),
+  ]);
+  try {
+    const [sumA, sumB] = await Promise.all([
+      a.observer.judge(a.judgeInputs),
+      b.observer.judge(b.judgeInputs),
+    ]);
+    const connsA = new Set(sumA.connections.map((c) => c.sha256));
+    const connsB = new Set(sumB.connections.map((c) => c.sha256));
+    assert.equal(connsA.size, 2);
+    assert.equal(connsB.size, 2);
+    for (const id of connsA) assert.equal(connsB.has(id), false);
+    assert.equal(sumA.calls.length, 2);
+    assert.equal(sumB.calls.length, 1);
+    assert.equal(
+      projection.createNativeProviderProjection,
+      ORIGINAL_CREATE_PROJECTION,
+    );
+  } finally {
+    a.disposeAll();
+    b.disposeAll();
+  }
+
+  // Concurrent failure in B must not poison healthy A.
+  const [ok, bad] = await Promise.all([
+    runScenario({ id: "a", decision: "confirm" }),
+    runScenario({
+      id: "b",
+      decision: "confirm",
+      beforeToolResult: ({ child }) => {
+        child.frame({ goAway: { timeLeft: "5s" } });
+      },
+    }),
+  ]);
+  try {
+    await assertRejectsCode(
+      () => bad.observer.judge(bad.judgeInputs),
+      "cancelled_native_call",
+    );
+    const sumOk = await ok.observer.judge(ok.judgeInputs);
+    assert.equal(sumOk.liveAuthorized, false);
+    assert.equal(sumOk.livePasses, 0);
+  } finally {
+    ok.disposeAll();
+    bad.disposeAll();
+  }
+});
+
+test("cross-call, reconnect, unattributed frames, pre-open failure, and caller provenance rejected", async () => {
+  // Cross-call API/DB/readback mismatch
+  const [c1, c2] = await Promise.all([
+    runScenario({ id: "a", decision: "confirm" }),
+    runScenario({ id: "b", decision: "reject" }),
+  ]);
+  try {
+    await assertRejectsCode(
+      () => c1.observer.judge(c2.judgeInputs),
+      "judge_session_unproven",
+    );
+  } finally {
+    c1.disposeAll();
+    c2.disposeAll();
+  }
+
+  // Process-scoped observer sees stray 3rd socket
+  const proc = await runScenario({
+    id: "a",
+    observerOptions: { scope: "process" },
+    extraBeforeJudge: async () => {
+      const straySockets = [];
+      const strayFactory = transport.createHostedNativeVoiceTransportFactory(
+        target,
+        {
+          expiresAt: Date.now() + 60_000,
+          signal: new AbortController().signal,
+          allowsTarget: () => true,
+        },
+        makeSocketClass(straySockets),
+        async () => "us-central1",
+      );
+      const stray = new GeminiLiveDuplexSession(strayFactory, {
+        url: transport.hostedNativeVoiceEndpoint(target),
+        voice: "Aoede",
+        headers: { Authorization: "Bearer synthetic" },
+        model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
+        now: fixedNow,
+      });
+      const connecting = stray.connect();
+      await next();
+      const s = straySockets.at(-1);
+      s.open();
+      await next();
+      s.frame({ setupComplete: {} });
+      await connecting;
+      stray.terminate();
+    },
+  });
+  try {
+    await assertRejectsCode(
+      () => proc.observer.judge(proc.judgeInputs),
+      "unbounded_connections",
+    );
+  } finally {
+    proc.disposeAll();
+  }
+
+  // Reconnect (3rd socket on same wrapped factory)
+  const reconn = await runScenario({
+    id: "a",
+    afterConnect: async ({ call, sockets }) => {
+      const p = call.reconnect();
+      await next();
+      const s2 = sockets.at(-1);
+      s2.open();
+      await next();
+      s2.frame({ setupComplete: {} });
+      await p;
+    },
+  });
+  try {
+    await assertRejectsCode(
+      () => reconn.observer.judge(reconn.judgeInputs),
+      "unbounded_connections",
+    );
+  } finally {
+    reconn.disposeAll();
+  }
+
+  // Factory-scoped observer without wrapping factory
+  const unwrapped = await runScenario({ id: "a", wrapFactory: false });
+  try {
+    await assertRejectsCode(
+      () => unwrapped.observer.judge(unwrapped.judgeInputs),
+      "unbounded_connections",
+    );
+  } finally {
+    unwrapped.disposeAll();
+  }
+
+  // Direct hook frame arriving before provider_connected -> unattributed_wire_frame
+  const unattr = createNativeBookingObserver({
+    projection,
+    transport,
+    scope: "process",
+  });
+  try {
+    const hook = projection.createNativeProviderProjection(
+      "gemini_vertex",
+      () => {},
+    );
+    hook("sent", JSON.stringify({ setup: {} }));
+    assert.ok(unattr.stats().failures >= 1);
+    await assertRejectsCode(
+      () =>
+        unattr.judge({
+          approved: makeApproved("0".repeat(64)),
+          buildInstructions: buildMainDialogueSystemInstructions,
+          voiceSessionId: "s",
+          observeApi: async () => ({
+            api: {
+              sha: {
+                sha_mismatch_detected: false,
+                last_observed_api_sha: CANDIDATE_SHA,
+              },
+              admissions: [
+                {
+                  kind: "pbx_admission",
+                  status_code: 200,
+                  admitted_session_sha256: h("s"),
+                },
+              ],
+              requests: [],
+              executions: [],
+            },
+            exchanges: [],
+          }),
+          observeReadback: async () => ({
+            judgePromptSha256: h("p"),
+            armed: {},
+            judgment: {},
+          }),
+          observeSlot: async () => ({}),
+        }),
+      "incomplete_observation",
+    );
+  } finally {
+    unattr.dispose();
+  }
+
+  // Socket closes before open -> connection_closed_before_open -> incomplete_observation
+  const preOpen = createNativeBookingObserver({ projection, transport });
+  try {
+    const sockets = [];
+    const baseFactory = transport.createHostedNativeVoiceTransportFactory(
+      target,
+      {
+        expiresAt: Date.now() + 60_000,
+        signal: new AbortController().signal,
+        allowsTarget: () => true,
+      },
+      makeSocketClass(sockets),
+      async () => "us-central1",
+    );
+    const session = new GeminiLiveDuplexSession(
+      preOpen.wrapTransportFactory(baseFactory),
+      {
+        url: transport.hostedNativeVoiceEndpoint(target),
+        voice: "Aoede",
+        headers: { Authorization: "Bearer synthetic" },
+        model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
+        now: fixedNow,
+      },
+    );
+    const connecting = session.connect();
+    await next();
+    sockets.at(-1).close();
+    await assert.rejects(() => connecting);
+    assert.ok(preOpen.stats().failures >= 1);
+    session.terminate();
+  } finally {
+    preOpen.dispose();
+  }
+
+  // Caller supplying wire or observation overrides is forbidden
+  const callerWire = await runScenario({ id: "a" });
+  try {
+    await assertRejectsCode(
+      () => callerWire.observer.judge({ ...callerWire.judgeInputs, wire: [] }),
+      "caller_provenance_not_allowed",
+    );
+  } finally {
+    callerWire.disposeAll();
+  }
+  const callerObs = await runScenario({ id: "a" });
+  try {
+    await assertRejectsCode(
+      () =>
+        callerObs.observer.judge({
+          ...callerObs.judgeInputs,
+          observation: { events: [], sessions: [], failures: [] },
+        }),
+      "caller_provenance_not_allowed",
+    );
+  } finally {
+    callerObs.disposeAll();
+  }
+});
+
+test("missing frames, duplicate/replay, cancellation, barge-in interruption, and goAway", async () => {
+  // Missing toolResponse
+  const missResp = await runScenario({ skipToolResult: true });
+  try {
+    await assertRejectsCode(
+      () => missResp.observer.judge(missResp.judgeInputs),
+      "unmatched_execution",
+    );
+  } finally {
+    missResp.disposeAll();
+  }
+
+  // Missing setupComplete (child session never acknowledged -> unbounded_connections)
+  const missSetup = await runScenario({ skipSetupComplete: true });
+  try {
+    await assertRejectsCode(
+      () => missSetup.observer.judge(missSetup.judgeInputs),
+      "unbounded_connections",
+    );
+  } finally {
+    missSetup.disposeAll();
+  }
+
+  // Duplicate toolCall frame (replay before child socket closes)
+  const dupCall = await runScenario({
+    beforeToolResult: ({ child, wireId, proposalRef }) => {
+      child.frame({
+        toolCall: {
+          functionCalls: [
+            {
+              id: wireId,
+              name: "respond_to_confirmation",
+              args: { proposal_ref: proposalRef ?? "prop_unit_a", decision: "confirm" },
+            },
+          ],
+        },
+      });
+    },
+  });
+  try {
+    await assertRejectsCode(
+      () => dupCall.observer.judge(dupCall.judgeInputs),
+      "unmatched_execution",
+    );
+  } finally {
+    dupCall.disposeAll();
+  }
+
+  // Duplicate setupComplete (before child socket closes)
+  const dupSetup = await runScenario({
+    beforeToolResult: ({ child }) => {
+      child.frame({ setupComplete: {} });
+    },
+  });
+  try {
+    await assertRejectsCode(
+      () => dupSetup.observer.judge(dupSetup.judgeInputs),
+      "unbound_wire",
+    );
+  } finally {
+    dupSetup.disposeAll();
+  }
+
+  // toolCallCancellation (before child socket closes)
+  const cancel = await runScenario({
+    beforeToolResult: ({ child, wireId }) => {
+      child.frame({ toolCallCancellation: { ids: [wireId] } });
+    },
+  });
+  try {
+    await assertRejectsCode(
+      () => cancel.observer.judge(cancel.judgeInputs),
+      "cancelled_native_call",
+    );
+  } finally {
+    cancel.disposeAll();
+  }
+
+  // Barge-in / interrupted with audio and transcript payload (must not store)
+  let bytesBeforeBarge = 0;
+  let bytesAfterBarge = 0;
+  const barge = await runScenario({
+    beforeToolResult: ({ child, observer }) => {
+      bytesBeforeBarge = observer.stats().retainedBytes;
+      child.frame({
+        serverContent: {
+          interrupted: true,
+          inputTranscription: { text: `${SENSITIVE_TRANSCRIPT} ${"T".repeat(10000)}` },
+          modelTurn: {
+            parts: [{ inlineData: { mimeType: "audio/pcm", data: "A".repeat(10000) } }],
+          },
+        },
+      });
+      bytesAfterBarge = observer.stats().retainedBytes;
+    },
+  });
+  try {
+    const added = bytesAfterBarge - bytesBeforeBarge;
+    assert.equal(added, Buffer.byteLength(JSON.stringify({ serverContent: { interrupted: true } }), "utf8"));
+    assert.ok(barge.observer.stats().retainedBytes < DEFAULT_OBSERVER_LIMITS.maxTotalBytes);
+    await assertRejectsCode(
+      () => barge.observer.judge(barge.judgeInputs),
+      "cancelled_native_call",
+    );
+  } finally {
+    barge.disposeAll();
+  }
+
+  // goAway (before child socket closes)
+  const goAway = await runScenario({
+    beforeToolResult: ({ child }) => {
+      child.frame({ goAway: { timeLeft: "3s" } });
+    },
+  });
+  try {
+    await assertRejectsCode(
+      () => goAway.observer.judge(goAway.judgeInputs),
+      "cancelled_native_call",
+    );
+  } finally {
+    goAway.disposeAll();
+  }
+});
+
+test("audio/transcript exclusion keeps memory small; overflow limits fail closed", async () => {
+  // Heavy audio and transcript frames must not trip limits or be stored.
+  const noisy = await runScenario({
+    relay: true,
+    afterConnect: async ({ call, parent }) => {
+      const pcm = new Uint8Array(160).fill(127);
+      for (let i = 0; i < 100; i++) {
+        call.sendAudioFrame(pcm);
+        parent.frame({
+          serverContent: {
+            inputTranscription: { text: SENSITIVE_TRANSCRIPT },
+            outputTranscription: { text: "ASSISTANT SPEECH" },
+            modelTurn: {
+              parts: [
+                { inlineData: { mimeType: "audio/pcm", data: "B".repeat(200) } },
+              ],
+            },
+          },
+        });
+      }
+      await next();
+    },
+  });
+  try {
+    const st = noisy.observer.stats();
+    assert.ok(st.sentFrames <= 10, `expected audio ignored, got ${st.sentFrames}`);
+    assert.ok(st.receivedFrames <= 10);
+    assert.ok(st.retainedBytes < DEFAULT_OBSERVER_LIMITS.maxTotalBytes);
+    const summary = await noisy.observer.judge(noisy.judgeInputs);
+    assert.equal(summary.liveAuthorized, false);
+    assert.equal(summary.livePasses, 0);
+  } finally {
+    noisy.disposeAll();
+  }
+
+  // Exceeding maxFramesPerConnection fails closed and stays bounded.
+  const overFrames = await runScenario({
+    observerOptions: { limits: { maxFramesPerConnection: 2 } },
+  });
+  try {
+    assert.ok(overFrames.observer.stats().failures >= 1);
+    assert.ok(
+      overFrames.observer.stats().sentFrames +
+        overFrames.observer.stats().receivedFrames <=
+        4,
+    );
+    await assertRejectsCode(
+      () => overFrames.observer.judge(overFrames.judgeInputs),
+      "incomplete_observation",
+    );
+  } finally {
+    overFrames.disposeAll();
+  }
+
+  // Exceeding maxFrameBytes / maxTotalBytes fails closed.
+  const overBytes = await runScenario({
+    observerOptions: { limits: { maxFrameBytes: 32, maxTotalBytes: 64 } },
+  });
+  try {
+    assert.ok(overBytes.observer.stats().retainedBytes <= 64);
+    await assertRejectsCode(
+      () => overBytes.observer.judge(overBytes.judgeInputs),
+      "incomplete_observation",
+    );
+  } finally {
+    overBytes.disposeAll();
+  }
+
+  // Exceeding maxEvents fails closed.
+  const overEvents = await runScenario({
+    observerOptions: { limits: { maxEvents: 2 } },
+  });
+  try {
+    assert.ok(overEvents.observer.stats().events <= 2);
+    await assertRejectsCode(
+      () => overEvents.observer.judge(overEvents.judgeInputs),
+      "incomplete_observation",
+    );
+  } finally {
+    overEvents.disposeAll();
+  }
+
+  // Exceeding maxConnections fails closed.
+  const overConns = await runScenario({
+    observerOptions: { limits: { maxConnections: 1 } },
+  });
+  try {
+    assert.equal(overConns.observer.stats().connections, 1);
+    await assertRejectsCode(
+      () => overConns.observer.judge(overConns.judgeInputs),
+      "incomplete_observation",
+    );
+  } finally {
+    overConns.disposeAll();
+  }
+});
+
+test("missing independent observers, OpenAI refusal, and tampered tool results", async () => {
+  const noApi = await runScenario();
+  try {
+    await assertRejectsCode(
+      () =>
+        noApi.observer.judge({
+          ...noApi.judgeInputs,
+          observeApi: undefined,
+          apiObserver: undefined,
+        }),
+      "missing_independent_api_observer",
+    );
+  } finally {
+    noApi.disposeAll();
+  }
+
+  const noDb = await runScenario();
+  try {
+    await assertRejectsCode(
+      () => noDb.observer.judge({ ...noDb.judgeInputs, observeSlot: undefined }),
+      "missing_independent_db_observer",
+    );
+  } finally {
+    noDb.disposeAll();
+  }
+
+  const noReadback = await runScenario();
+  try {
+    await assertRejectsCode(
+      () =>
+        noReadback.observer.judge({
+          ...noReadback.judgeInputs,
+          observeReadback: undefined,
+        }),
+      "missing_independent_readback_observer",
+    );
+  } finally {
+    noReadback.disposeAll();
+  }
+
+  const badReadback = await runScenario();
+  try {
+    await assertRejectsCode(
+      () =>
+        badReadback.observer.judge({
+          ...badReadback.judgeInputs,
+          observeReadback: async () => ({ armed: {}, judgment: {} }),
+        }),
+      "missing_independent_readback_observer",
+    );
+  } finally {
+    badReadback.disposeAll();
+  }
+
+  const openai = await runScenario({ approvedProvider: "openai_realtime" });
+  try {
+    await assertRejectsCode(
+      () => openai.observer.judge(openai.judgeInputs),
+      "openai_transcription_unproven",
+    );
+  } finally {
+    openai.disposeAll();
+  }
+
+  // Tampered judge tool result between wire and API exchange
+  const tamperedJudge = await runScenario({
+    mutateExchange: (exchanges) => {
+      exchanges.find((e) => e.kind === "tool_execution").data.data.decision_status =
+        "confirn";
+    },
+  });
+  try {
+    await assertRejectsCode(
+      () => tamperedJudge.observer.judge(tamperedJudge.judgeInputs),
+      "foreign_api_result",
+    );
+  } finally {
+    tamperedJudge.disposeAll();
+  }
+
+  // Tampered main tool result between wire and API exchange
+  const tamperedMain = await runScenario({
+    mainTools: "booking",
+    mutateExchange: (exchanges) => {
+      exchanges.find((e) => e.name === "prepare_booking").data.data.proposal_ref +=
+        "x";
+    },
+  });
+  try {
+    await assertRejectsCode(
+      () => tamperedMain.observer.judge(tamperedMain.judgeInputs),
+      "foreign_api_result",
+    );
+  } finally {
+    tamperedMain.disposeAll();
+  }
+
+  // API execution disagrees with exchange outcome
+  const apiDisagree = await runScenario({
+    mutateExecution: (executions) => {
+      executions[0].outcome = "rejected";
+    },
+  });
+  try {
+    await assertRejectsCode(
+      () => apiDisagree.observer.judge(apiDisagree.judgeInputs),
+      "unmatched_execution",
+    );
+  } finally {
+    apiDisagree.disposeAll();
+  }
+});
+
+test("disposal and cleanup on completion, timeout, abort, and errors", async () => {
+  // Post-completion closeObservedNativeProviderConnection returns false and
+  // calling judge() again fails with observer_disposed.
+  const done = await runScenario();
+  const sum = await done.observer.judge(done.judgeInputs);
+  assert.equal(
+    transport.closeObservedNativeProviderConnection(sum.connections[0].sha256),
+    false,
+  );
+  await assertRejectsCode(
+    () => done.observer.judge(done.judgeInputs),
+    "observer_disposed",
+  );
+  assert.equal(
+    projection.createNativeProviderProjection,
+    ORIGINAL_CREATE_PROJECTION,
+  );
+  done.disposeAll();
+
+  // Timeout disposes, wipes buffers, restores projection, and fails closed.
+  const timed = await runScenario({ observerOptions: { timeoutMs: 25 } });
+  try {
+    await sleep(60);
+    const st = timed.observer.stats();
+    assert.equal(st.active, false);
+    assert.equal(st.disposed, true);
+    assert.equal(st.terminatedReason, "observer_timed_out");
+    assert.equal(st.retainedBytes, 0);
+    assert.equal(
+      projection.createNativeProviderProjection,
+      ORIGINAL_CREATE_PROJECTION,
+    );
+    await assertRejectsCode(
+      () => timed.observer.judge(timed.judgeInputs),
+      "observer_timed_out",
+    );
+  } finally {
+    timed.disposeAll();
+  }
+
+  // Abort disposes, wipes buffers, restores projection, and fails closed.
+  const controller = new AbortController();
+  const aborted = await runScenario({
+    observerOptions: { signal: controller.signal },
+  });
+  try {
+    controller.abort();
+    const st = aborted.observer.stats();
+    assert.equal(st.active, false);
+    assert.equal(st.disposed, true);
+    assert.equal(st.terminatedReason, "observer_aborted");
+    assert.equal(st.retainedBytes, 0);
+    assert.equal(
+      projection.createNativeProviderProjection,
+      ORIGINAL_CREATE_PROJECTION,
+    );
+    await assertRejectsCode(
+      () => aborted.observer.judge(aborted.judgeInputs),
+      "observer_aborted",
+    );
+  } finally {
+    aborted.disposeAll();
+  }
+
+  // Error inside observeSlot still disposes and restores projection.
+  const errCase = await runScenario();
+  try {
+    await assert.rejects(
+      () =>
+        errCase.observer.judge({
+          ...errCase.judgeInputs,
+          observeSlot: async () => {
+            throw new Error("boom_db");
+          },
+        }),
+      /boom_db/u,
+    );
+    const st = errCase.observer.stats();
+    assert.equal(st.disposed, true);
+    assert.equal(st.retainedBytes, 0);
+    assert.equal(
+      projection.createNativeProviderProjection,
+      ORIGINAL_CREATE_PROJECTION,
+    );
+  } finally {
+    errCase.disposeAll();
+  }
+
+  // withNativeBookingObserver always disposes on callback throw.
+  let leaked;
+  await assert.rejects(
+    () =>
+      withNativeBookingObserver({ projection, transport }, async (obs) => {
+        leaked = obs;
+        throw new Error("callback_error");
+      }),
+    /callback_error/u,
+  );
+  assert.equal(leaked.stats().disposed, true);
+  assert.equal(
+    projection.createNativeProviderProjection,
+    ORIGINAL_CREATE_PROJECTION,
+  );
+});
