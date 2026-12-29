@@ -4,7 +4,6 @@ import {
   caseShape,
   check,
   decodeManifest,
-  DETERMINISTIC,
   fixtureFor,
   hash,
   LIVE,
@@ -66,24 +65,6 @@ function validateContext(run, plan, pins) {
     "run.planSha256",
     "plan_digest_mismatch",
   );
-  const live = scope.evidenceClass === LIVE;
-  check(
-    live === (scope.provider !== "deterministic"),
-    "run.scope.provider",
-    "evidence_class_mismatch",
-  );
-  // Only the hosted profiles have a prescribed class. Other profile names
-  // remain bound verbatim by the controller's scope pin.
-  const { profile } = scope;
-  if (
-    [LIVE, DETERMINISTIC, "D1_contract_unit", "D1_real_db"].includes(profile)
-  ) {
-    check(
-      live === (profile === LIVE),
-      "run.scope.profile",
-      "evidence_profile_mismatch",
-    );
-  }
   unique(
     plan.cases.map((entry) => entry.caseId),
     "plan.cases",
@@ -105,7 +86,7 @@ function validateContext(run, plan, pins) {
       path,
       "tool_outside_case_contract",
     );
-    if (!live) continue;
+    if (scope.evidenceClass !== LIVE) continue;
     const evaluator = fixture.required_environment.human_evaluator;
     const minRaters = /dual_rater|output_raters/u.test(evaluator)
       ? 2

@@ -256,6 +256,29 @@ export function scopeShape(scope, path) {
   currentClass(scope.evidenceClass, `${path}.evidenceClass`);
 }
 
+// Preflight examines proposed scopes before deciding whether to run. A run
+// manifest must already bind provider, class and the reserved hosted profile.
+// Other profile identifiers stay bound verbatim by the controller's scope pin.
+function runScope(scope, path) {
+  storedScopeShape(scope, path);
+  const { evidenceClass, provider, profile } = scope;
+  const live = evidenceClass === LIVE;
+  check(
+    live === (provider !== "deterministic"),
+    `${path}.provider`,
+    "evidence_class_mismatch",
+  );
+  if (
+    [LIVE, DETERMINISTIC, "D1_contract_unit", "D1_real_db"].includes(profile)
+  ) {
+    check(
+      live === (profile === LIVE),
+      `${path}.profile`,
+      "evidence_profile_mismatch",
+    );
+  }
+}
+
 const outcome = oneOf("succeeded", "denied", "failed", "committed", "replayed");
 const plannedTool = shape(
   { name: toolName, outcome },
@@ -720,7 +743,7 @@ const runCase = shape(
 const storedRunShape = shape({
   version: oneOf(VERSION),
   runIdHash: hash,
-  scope: storedScopeShape,
+  scope: runScope,
   planSha256: hash,
   cases: list(runCase, 1, fixtures.size),
 });
@@ -744,6 +767,7 @@ const storedShapes = {
   plans: planShape,
 };
 export function decodeManifest(kind, sha256, bytes) {
+  check(Object.hasOwn(storedShapes, kind), "manifest", "unexpected_value");
   check(
     Buffer.isBuffer(bytes) && digestBytes(bytes) === sha256,
     kind,

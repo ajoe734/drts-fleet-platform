@@ -2316,6 +2316,43 @@ test("VA-A01 requires consent even for a valid WAV and PCMU pair", async () => {
 const oldClass = "D2_sip_audio_deterministic_provider";
 const oldLabel = "D2_deterministic_media_only";
 
+test("publication retains each D1 and media profile and refuses re-pinned live evidence", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "voice-profiles-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const profile of [
+    "D1_contract_unit",
+    "D1_real_db",
+    "media_only_deterministic",
+  ]) {
+    const { bundle: media } = example({ deterministic: true });
+    media.run.scope.profile = profile;
+    const { bundle, pins } = seal(
+      media.run.scope,
+      media.plan.cases,
+      media.cases,
+    );
+    const published = await publishBundle(root, bundle, pins);
+    const stored = await readBundle(root, published.runSha256, pins);
+    assert.deepEqual(stored.summary, published);
+    assert.equal(stored.run.scope.profile, profile);
+    assert.equal(stored.run.scope.evidenceClass, "media_only_deterministic");
+    assert.equal(stored.cases[0].evidenceLabel, "media_only_deterministic");
+    assert.equal(stored.summary.structuralLivePasses, 0);
+    assert.equal(stored.summary.livePasses, 0);
+
+    const { bundle: live } = example();
+    live.run.scope.profile = profile;
+    const conflict = seal(live.run.scope, live.plan.cases, live.cases);
+    const denied = { code: "evidence_profile_mismatch" };
+    assert.throws(() => runShape(conflict.bundle.run, "run"), denied);
+    await assert.rejects(
+      publishBundle(root, conflict.bundle, conflict.pins),
+      denied,
+    );
+  }
+  assert.equal((await readdir(join(root, "runs"))).length, 3);
+});
+
 // Generate the original, unmodified v2 bytes outside the current publisher.
 // Re-seal every variation so a stale pin cannot mask a classification error.
 async function storedMedia(
@@ -2394,6 +2431,12 @@ test("the stored v2 media pair retains its original pins and cannot be republish
     });
     await writeFile(path, bytes);
   }
+  const padded = Buffer.concat([manifestBytes(bundle.run), Buffer.from("\n")]);
+  const paddedSha = digestBytes(padded);
+  await writeFile(join(root, "runs", `${paddedSha}.json`), padded);
+  await assert.rejects(readBundle(root, paddedSha, pins), {
+    code: "noncanonical_manifest_file",
+  });
 });
 
 test("the v2 reader enforces reserved profiles, provider and exact class/label pairs", async (t) => {
