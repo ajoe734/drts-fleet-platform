@@ -162,6 +162,7 @@ export class BookingTimingIntentTracker {
   private modelSpokeSinceClarification = true;
   private highestSeq = 0;
   private readonly decisiveUtterances = new Map<number, "clue" | "unlock">();
+  private readonly utteranceOrder = new Map<number, number>();
   private readonly utteranceParts = new Map<number, Map<number, string>>();
   private inProgressChunkHasClue = false;
   private currentUtterance = "";
@@ -279,14 +280,19 @@ export class BookingTimingIntentTracker {
       this.utteranceParts.set(seq, parts);
     }
     parts.set(partIndex, transcript);
-    const merged =
-      parts.size === 1
-        ? transcript
-        : [...parts.entries()]
-            .sort((a, b) => a[0] - b[0])
-            .map(([, text]) => text)
-            .join("");
-    const isUnlock = isExplicitImmediateUnlock(merged);
+    const sortedParts = [...parts.entries()].sort((a, b) => a[0] - b[0]);
+    const maxPartIndex = sortedParts[sortedParts.length - 1]![0];
+    const hasGap = sortedParts.length !== maxPartIndex + 1;
+    let merged = "";
+    let prevIndex = -1;
+    for (const [idx, text] of sortedParts) {
+      if (prevIndex >= 0 && idx !== prevIndex + 1) {
+        merged += "\n";
+      }
+      merged += text;
+      prevIndex = idx;
+    }
+    const isUnlock = !hasGap && isExplicitImmediateUnlock(merged);
     const isClue = hasFutureTimingClue(merged);
     if (isUnlock) {
       this.decisiveUtterances.set(seq, "unlock");
@@ -298,6 +304,33 @@ export class BookingTimingIntentTracker {
     this.recomputeNeedsClarification();
   }
 
+  updateUtteranceOrders(orders: Iterable<readonly [number, number]>): void {
+    let changed = false;
+    for (const [utteranceSeq, order] of orders) {
+      if (
+        !Number.isSafeInteger(utteranceSeq) ||
+        utteranceSeq <= 0 ||
+        !Number.isSafeInteger(order) ||
+        order <= 0
+      ) {
+        continue;
+      }
+      if (utteranceSeq > this.highestSeq) {
+        this.highestSeq = utteranceSeq;
+      }
+      if (order > this.highestSeq) {
+        this.highestSeq = order;
+      }
+      if (this.utteranceOrder.get(utteranceSeq) !== order) {
+        this.utteranceOrder.set(utteranceSeq, order);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.recomputeNeedsClarification();
+    }
+  }
+
   noteModelAudio(): void {
     this.modelSpokeSinceClarification = true;
   }
@@ -307,10 +340,13 @@ export class BookingTimingIntentTracker {
       this.needsClarification = true;
       return;
     }
+    let latestOrder = 0;
     let latestSeq = 0;
     let latestKind: "clue" | "unlock" | undefined;
     for (const [seq, kind] of this.decisiveUtterances) {
-      if (seq > latestSeq) {
+      const order = this.utteranceOrder.get(seq) ?? seq;
+      if (order > latestOrder || (order === latestOrder && seq > latestSeq)) {
+        latestOrder = order;
         latestSeq = seq;
         latestKind = kind;
       }
@@ -334,6 +370,7 @@ export class BookingTimingIntentTracker {
     this.modelSpokeSinceClarification = true;
     this.highestSeq = 0;
     this.decisiveUtterances.clear();
+    this.utteranceOrder.clear();
     this.utteranceParts.clear();
     this.endUtterance();
   }

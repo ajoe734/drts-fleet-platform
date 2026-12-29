@@ -743,4 +743,153 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker (
     rev.recordUtterance("明天", 1, 0);
     expect(rev.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
   });
+
+  it("blocks unlock while content_index has a gap and recomputes when complete (Codex Finding 1)", () => {
+    // Missing index 0: (1,"馬上派車") must NOT unlock before (0,"不是要你") arrives
+    const missingZero = new BookingTimingIntentTracker();
+    missingZero.recordUtterance("明天", 1, 0);
+    expect(missingZero.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    missingZero.noteModelAudio();
+    missingZero.recordUtterance("馬上派車", 2, 1);
+    expect(missingZero.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    missingZero.recordUtterance("不是要你", 2, 0);
+    expect(missingZero.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+    missingZero.recordUtterance("現在就要", 3, 0);
+    expect(missingZero.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
+
+    // Missing middle index 1: (0,"我") + (2,"現在派車") must NOT unlock before (1,"不要你")
+    const missingMiddle = new BookingTimingIntentTracker();
+    missingMiddle.recordUtterance("明天", 1, 0);
+    expect(missingMiddle.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    missingMiddle.noteModelAudio();
+    missingMiddle.recordUtterance("我", 2, 0);
+    missingMiddle.recordUtterance("現在派車", 2, 2);
+    expect(missingMiddle.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    missingMiddle.recordUtterance("不要你", 2, 1);
+    expect(missingMiddle.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+    missingMiddle.recordUtterance("現在就要", 3, 0);
+    expect(missingMiddle.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
+
+    // Incomplete clue locks immediately even with missing index 0
+    const partialClue = new BookingTimingIntentTracker();
+    partialClue.recordUtterance("明天", 1, 1);
+    expect(partialClue.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Incomplete exception unlock stays locked until index 0 arrives, then unlocks
+    const partialExc = new BookingTimingIntentTracker();
+    partialExc.recordUtterance("明天", 1, 0);
+    expect(partialExc.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    partialExc.noteModelAudio();
+    partialExc.recordUtterance("預約，現在就要", 2, 1);
+    expect(partialExc.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    partialExc.recordUtterance("不要", 2, 0);
+    expect(partialExc.checkToolCall(ON_DEMAND_CALL, "c3")).toBeNull();
+
+    // Adjacent arrived clue with missing index 0 still locks immediately
+    const adjacentClue = new BookingTimingIntentTracker();
+    adjacentClue.recordUtterance("明", 1, 1);
+    adjacentClue.recordUtterance("天", 1, 2);
+    expect(adjacentClue.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Non-adjacent fragments do not fuse across missing middle index 1
+    const nonAdjacent = new BookingTimingIntentTracker();
+    nonAdjacent.recordUtterance("明", 1, 0);
+    nonAdjacent.recordUtterance("天", 1, 2);
+    expect(nonAdjacent.checkToolCall(ON_DEMAND_CALL, "c1")).toBeNull();
+
+    // Complete single-part "現在" after clue still unlocks
+    const singleNow = new BookingTimingIntentTracker();
+    singleNow.recordUtterance("明天", 1, 0);
+    expect(singleNow.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    singleNow.noteModelAudio();
+    singleNow.recordUtterance("現在", 2, 0);
+    expect(singleNow.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+
+    // Middle gap positive: (0,"我") + (2,"馬上出發") stays locked until (1,"真的") arrives
+    const middlePositive = new BookingTimingIntentTracker();
+    middlePositive.recordUtterance("明天", 1, 0);
+    expect(middlePositive.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    middlePositive.noteModelAudio();
+    middlePositive.recordUtterance("我", 2, 0);
+    middlePositive.recordUtterance("馬上出發", 2, 2);
+    expect(middlePositive.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    middlePositive.recordUtterance("真的", 2, 1);
+    expect(middlePositive.checkToolCall(ON_DEMAND_CALL, "c3")).toBeNull();
+  });
+
+  it("reorders decisive utterances via updateUtteranceOrders and clears custom order on reset (Codex 60f5ce8c82 Finding 2)", () => {
+    const tracker = new BookingTimingIntentTracker();
+    // Arrival seq assigned u2=1 ("明天"), u1=2 ("現在就要") -> unlocked initially
+    tracker.recordUtterance("明天", 1, 0);
+    tracker.recordUtterance("現在就要", 2, 0);
+    expect(tracker.checkToolCall(ON_DEMAND_CALL, "c0")).toBeNull();
+
+    // Correcting order flips lock state immediately (u1->1, u2->2)
+    tracker.updateUtteranceOrders([
+      [2, 1],
+      [1, 2],
+    ]);
+    expect(tracker.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Late sole clue still locks
+    const sole = new BookingTimingIntentTracker();
+    sole.recordUtterance("從台北車站上車", 1, 0);
+    sole.recordUtterance("明天", 2, 0);
+    sole.updateUtteranceOrders([
+      [2, 1],
+      [1, 2],
+    ]);
+    expect(sole.checkToolCall(ON_DEMAND_CALL, "c_sole")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Higher-order unlock clears (including untagged utterance colliding check)
+    tracker.updateUtteranceOrders([[1, 10]]);
+    tracker.recordUtterance("現在就要");
+    expect(tracker.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+
+    // Reset clears custom order
+    const resetTracker = new BookingTimingIntentTracker();
+    resetTracker.recordUtterance("明天", 1, 0);
+    resetTracker.recordUtterance("現在就要", 2, 0);
+    resetTracker.updateUtteranceOrders([
+      [2, 1],
+      [1, 2],
+    ]);
+    expect(resetTracker.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+    resetTracker.reset();
+    resetTracker.recordUtterance("明天", 1, 0);
+    resetTracker.recordUtterance("現在就要", 2, 0);
+    expect(resetTracker.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
+  });
 });

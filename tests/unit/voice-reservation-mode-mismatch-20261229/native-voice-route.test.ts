@@ -1540,4 +1540,236 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: NativeVoiceCallRoute (R1-R4)
       oai.route.close();
     }
   });
+
+  it("blocks incomplete OpenAI content_index gaps in NativeVoiceCallRoute (Codex 60f5ce8c82 Finding 1)", async () => {
+    const audio160 = Buffer.alloc(160, 0x7f).toString("base64");
+
+    // Repro 1a: missing content_index 0
+    let oai = setupOpenAi();
+    try {
+      oai.say("u1", "明天");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      oai.playModelAudio(audio160);
+      oai.speechStart("u2");
+      oai.speechStop("u2");
+      oai.transcribe("u2", "馬上派車", 1);
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      oai.transcribe("u2", "不是要你", 0);
+      oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      oai.say("u3", "現在就要");
+      oai.callTool("c4", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual(["prepare_booking"]);
+      const outs = oai.functionOutputs();
+      expect(outs.map((o) => [o.call_id, o.response.outcome])).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+        ["c4", "ok"],
+      ]);
+    } finally {
+      oai.route.close();
+    }
+
+    // Repro 1b: missing middle content_index 1
+    oai = setupOpenAi();
+    try {
+      oai.say("u1", "明天");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      oai.playModelAudio(audio160);
+      oai.speechStart("u2");
+      oai.speechStop("u2");
+      oai.transcribe("u2", "我", 0);
+      oai.transcribe("u2", "現在派車", 2);
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      oai.transcribe("u2", "不要你", 1);
+      oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      oai.say("u3", "現在就要");
+      oai.callTool("c4", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual(["prepare_booking"]);
+      const outs = oai.functionOutputs();
+      expect(outs.map((o) => [o.call_id, o.response.outcome])).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+        ["c4", "ok"],
+      ]);
+    } finally {
+      oai.route.close();
+    }
+
+    // Incomplete exception unlock stays blocked until index 0 arrives, then unlocks
+    oai = setupOpenAi();
+    try {
+      oai.say("u1", "明天");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      oai.playModelAudio(audio160);
+      oai.speechStart("u2");
+      oai.speechStop("u2");
+      oai.transcribe("u2", "預約，現在就要", 1);
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      oai.transcribe("u2", "不要", 0);
+      oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual(["prepare_booking"]);
+      const outs = oai.functionOutputs();
+      expect(outs.map((o) => [o.call_id, o.response.outcome])).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "ok"],
+      ]);
+    } finally {
+      oai.route.close();
+    }
+
+    // Positive control: single-part "現在" unlocks
+    oai = setupOpenAi();
+    try {
+      oai.say("u1", "明天");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      oai.playModelAudio(audio160);
+      oai.say("u2", "現在");
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual(["prepare_booking"]);
+    } finally {
+      oai.route.close();
+    }
+  });
+
+  it("reorders OpenAI utterances by speech timing in NativeVoiceCallRoute (Codex 60f5ce8c82 Finding 2)", async () => {
+    const audio160 = Buffer.alloc(160, 0x7f).toString("base64");
+    const startAt = (
+      oai: ReturnType<typeof setupOpenAi>,
+      itemId: string,
+      audioStartMs: number,
+    ) =>
+      oai.sendServer({
+        type: "input_audio_buffer.speech_started",
+        audio_start_ms: audioStartMs,
+        item_id: itemId,
+      });
+    const stopAt = (
+      oai: ReturnType<typeof setupOpenAi>,
+      itemId: string,
+      audioEndMs: number,
+    ) =>
+      oai.sendServer({
+        type: "input_audio_buffer.speech_stopped",
+        audio_end_ms: audioEndMs,
+        item_id: itemId,
+      });
+
+    // Repro 2a forward: swapped speech_started
+    let oai = setupOpenAi();
+    try {
+      startAt(oai, "u2", 2000);
+      startAt(oai, "u1", 0);
+      stopAt(oai, "u1", 1000);
+      stopAt(oai, "u2", 3000);
+      oai.transcribe("u2", "明天");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      oai.playModelAudio(audio160);
+      oai.transcribe("u1", "現在就要");
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual([]);
+      expect(
+        oai.functionOutputs().map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+      ]);
+
+      // Newer u3 explicit unlock still unlocks
+      startAt(oai, "u3", 4000);
+      stopAt(oai, "u3", 5000);
+      oai.transcribe("u3", "現在就要");
+      oai.callTool("c4", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual(["prepare_booking"]);
+    } finally {
+      oai.route.close();
+    }
+
+    // Repro 2a reverse
+    oai = setupOpenAi();
+    try {
+      startAt(oai, "u2", 2000);
+      startAt(oai, "u1", 0);
+      stopAt(oai, "u1", 1000);
+      stopAt(oai, "u2", 3000);
+      oai.transcribe("u2", "現在就要出發");
+      oai.transcribe("u1", "明天");
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual(["prepare_booking", "prepare_booking"]);
+    } finally {
+      oai.route.close();
+    }
+
+    // Repro 2b forward: transcribe(u2) before all starts/stops
+    oai = setupOpenAi();
+    try {
+      oai.transcribe("u2", "明天");
+      startAt(oai, "u1", 0);
+      stopAt(oai, "u1", 1000);
+      startAt(oai, "u2", 2000);
+      stopAt(oai, "u2", 3000);
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      oai.playModelAudio(audio160);
+      oai.transcribe("u1", "現在就要");
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual([]);
+      expect(
+        oai.functionOutputs().map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+      ]);
+    } finally {
+      oai.route.close();
+    }
+
+    // Repro 2b reverse: transcribe(u2,"現在就要出發") before all starts/stops
+    oai = setupOpenAi();
+    try {
+      oai.transcribe("u2", "現在就要出發");
+      startAt(oai, "u1", 0);
+      stopAt(oai, "u1", 1000);
+      startAt(oai, "u2", 2000);
+      stopAt(oai, "u2", 3000);
+      oai.transcribe("u1", "明天");
+      oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual(["prepare_booking", "prepare_booking"]);
+    } finally {
+      oai.route.close();
+    }
+
+    // Late sole clue control
+    oai = setupOpenAi();
+    try {
+      startAt(oai, "u2", 2000);
+      startAt(oai, "u1", 0);
+      stopAt(oai, "u1", 1000);
+      stopAt(oai, "u2", 3000);
+      oai.transcribe("u2", "從台北車站上車");
+      oai.transcribe("u1", "明天");
+      oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(oai.tools).toEqual([]);
+      expect(oai.functionOutputs()).toHaveLength(1);
+    } finally {
+      oai.route.close();
+    }
+  });
 });

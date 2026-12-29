@@ -1931,4 +1931,446 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: OpenAiRealtimeDuplexSession 
       fencedRig.session.terminate();
     }
   });
+
+  it("does not unlock on incomplete OpenAI content_index gaps before missing parts arrive (Codex 60f5ce8c82 Finding 1)", async () => {
+    const audio160 = Buffer.alloc(160, 0x7f).toString("base64");
+
+    // Repro 1a: missing content_index 0
+    const missingZero = createOpenAiRig(true);
+    try {
+      const wire = await missingZero.connect("oai-gap-0");
+      missingZero.say(wire, "u1", "明天");
+      missingZero.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      missingZero.playModelAudio(wire, audio160);
+      missingZero.speechStart(wire, "u2");
+      missingZero.speechStop(wire, "u2");
+      missingZero.transcribe(wire, "u2", "馬上派車", 1);
+      missingZero.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      missingZero.transcribe(wire, "u2", "不是要你", 0);
+      missingZero.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      missingZero.say(wire, "u3", "現在就要");
+      missingZero.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(missingZero.proposals().map((p) => p.callId)).toEqual(["c4"]);
+      const outs = missingZero.functionOutputs(wire);
+      expect(outs).toHaveLength(3);
+      expect(outs.map((o) => o.call_id)).toEqual(["c1", "c2", "c3"]);
+      expect(outs.every((o) => o.response.outcome === "needs_input")).toBe(
+        true,
+      );
+    } finally {
+      missingZero.session.terminate();
+    }
+
+    // Repro 1b: missing middle content_index 1
+    const missingMiddle = createOpenAiRig(true);
+    try {
+      const wire = await missingMiddle.connect("oai-gap-mid");
+      missingMiddle.say(wire, "u1", "明天");
+      missingMiddle.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      missingMiddle.playModelAudio(wire, audio160);
+      missingMiddle.speechStart(wire, "u2");
+      missingMiddle.speechStop(wire, "u2");
+      missingMiddle.transcribe(wire, "u2", "我", 0);
+      missingMiddle.transcribe(wire, "u2", "現在派車", 2);
+      missingMiddle.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      missingMiddle.transcribe(wire, "u2", "不要你", 1);
+      missingMiddle.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      missingMiddle.say(wire, "u3", "現在就要");
+      missingMiddle.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(missingMiddle.proposals().map((p) => p.callId)).toEqual(["c4"]);
+      const outs = missingMiddle.functionOutputs(wire);
+      expect(outs).toHaveLength(3);
+      expect(outs.map((o) => o.call_id)).toEqual(["c1", "c2", "c3"]);
+      expect(outs.every((o) => o.response.outcome === "needs_input")).toBe(
+        true,
+      );
+    } finally {
+      missingMiddle.session.terminate();
+    }
+
+    // Control: both parts arrived before c2 -> c1..c3 blocked, c4 allowed
+    const completeControl = createOpenAiRig(true);
+    try {
+      const wire = await completeControl.connect("oai-gap-ctrl");
+      completeControl.say(wire, "u1", "明天");
+      completeControl.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      completeControl.playModelAudio(wire, audio160);
+      completeControl.speechStart(wire, "u2");
+      completeControl.speechStop(wire, "u2");
+      completeControl.transcribe(wire, "u2", "馬上派車", 1);
+      completeControl.transcribe(wire, "u2", "不是要你", 0);
+      completeControl.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      completeControl.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      completeControl.say(wire, "u3", "現在就要");
+      completeControl.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(completeControl.proposals().map((p) => p.callId)).toEqual(["c4"]);
+      expect(completeControl.functionOutputs(wire)).toHaveLength(3);
+    } finally {
+      completeControl.session.terminate();
+    }
+
+    // Arrived clue on missing index 0 locks immediately
+    const partialClue = createOpenAiRig(true);
+    try {
+      const wire = await partialClue.connect("oai-gap-clue");
+      partialClue.speechStart(wire, "u1");
+      partialClue.speechStop(wire, "u1");
+      partialClue.transcribe(wire, "u1", "明天", 1);
+      partialClue.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(partialClue.proposals()).toHaveLength(0);
+      expect(partialClue.functionOutputs(wire)).toHaveLength(1);
+      expect(partialClue.functionOutputs(wire)[0]!.response.outcome).toBe(
+        "needs_input",
+      );
+    } finally {
+      partialClue.session.terminate();
+    }
+
+    // Reverse exception unlock: (1,"預約，現在就要") stays locked until (0,"不要") arrives
+    const revExc = createOpenAiRig(true);
+    try {
+      const wire = await revExc.connect("oai-gap-rev-exc");
+      revExc.say(wire, "u1", "明天");
+      revExc.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      revExc.playModelAudio(wire, audio160);
+      revExc.speechStart(wire, "u2");
+      revExc.speechStop(wire, "u2");
+      revExc.transcribe(wire, "u2", "預約，現在就要", 1);
+      revExc.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      revExc.transcribe(wire, "u2", "不要", 0);
+      revExc.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(revExc.proposals().map((p) => p.callId)).toEqual(["c3"]);
+      expect(revExc.functionOutputs(wire).map((o) => o.call_id)).toEqual([
+        "c1",
+        "c2",
+      ]);
+    } finally {
+      revExc.session.terminate();
+    }
+
+    // Positive controls: complete single-part "現在", forward "不要"+"預約，現在就要", and middle-gap positive
+    const singleNow = createOpenAiRig(true);
+    try {
+      const wire = await singleNow.connect("oai-gap-single-now");
+      singleNow.say(wire, "u1", "明天");
+      singleNow.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      singleNow.playModelAudio(wire, audio160);
+      singleNow.say(wire, "u2", "現在");
+      singleNow.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(singleNow.proposals().map((p) => p.callId)).toEqual(["c2"]);
+    } finally {
+      singleNow.session.terminate();
+    }
+
+    const fwdExc = createOpenAiRig(true);
+    try {
+      const wire = await fwdExc.connect("oai-gap-fwd-exc");
+      fwdExc.say(wire, "u1", "明天");
+      fwdExc.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      fwdExc.playModelAudio(wire, audio160);
+      fwdExc.speechStart(wire, "u2");
+      fwdExc.speechStop(wire, "u2");
+      fwdExc.transcribe(wire, "u2", "不要", 0);
+      fwdExc.transcribe(wire, "u2", "預約，現在就要", 1);
+      fwdExc.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(fwdExc.proposals().map((p) => p.callId)).toEqual(["c2"]);
+    } finally {
+      fwdExc.session.terminate();
+    }
+
+    const midPositive = createOpenAiRig(true);
+    try {
+      const wire = await midPositive.connect("oai-gap-mid-pos");
+      midPositive.say(wire, "u1", "明天");
+      midPositive.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      midPositive.playModelAudio(wire, audio160);
+      midPositive.speechStart(wire, "u2");
+      midPositive.speechStop(wire, "u2");
+      midPositive.transcribe(wire, "u2", "我", 0);
+      midPositive.transcribe(wire, "u2", "馬上出發", 2);
+      midPositive.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      midPositive.transcribe(wire, "u2", "真的", 1);
+      midPositive.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(midPositive.proposals().map((p) => p.callId)).toEqual(["c3"]);
+      expect(midPositive.functionOutputs(wire).map((o) => o.call_id)).toEqual([
+        "c1",
+        "c2",
+      ]);
+    } finally {
+      midPositive.session.terminate();
+    }
+  });
+
+  it("reorders OpenAI utterances by within-connection speech timing and inputSequence (Codex 60f5ce8c82 Finding 2)", async () => {
+    const audio160 = Buffer.alloc(160, 0x7f).toString("base64");
+    const startAt = (
+      rig: ReturnType<typeof createOpenAiRig>,
+      wire: WireDouble,
+      itemId: string,
+      audioStartMs: number,
+    ) => {
+      rig.sendServer(wire, {
+        type: "input_audio_buffer.speech_started",
+        audio_start_ms: audioStartMs,
+        item_id: itemId,
+      });
+    };
+    const stopAt = (
+      rig: ReturnType<typeof createOpenAiRig>,
+      wire: WireDouble,
+      itemId: string,
+      audioEndMs: number,
+    ) => {
+      rig.sendServer(wire, {
+        type: "input_audio_buffer.speech_stopped",
+        audio_end_ms: audioEndMs,
+        item_id: itemId,
+      });
+    };
+
+    // Repro 2a forward: swapped speech_started, timestamps u1=0..1000, u2=2000..3000
+    const swappedFwd = createOpenAiRig(true);
+    try {
+      const wire = await swappedFwd.connect("oai-swap-fwd");
+      startAt(swappedFwd, wire, "u2", 2000);
+      startAt(swappedFwd, wire, "u1", 0);
+      stopAt(swappedFwd, wire, "u1", 1000);
+      stopAt(swappedFwd, wire, "u2", 3000);
+      swappedFwd.transcribe(wire, "u2", "明天");
+      swappedFwd.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      swappedFwd.playModelAudio(wire, audio160);
+      swappedFwd.transcribe(wire, "u1", "現在就要");
+      swappedFwd.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      swappedFwd.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        swappedFwd.session
+          .getLatestUtteranceRefs()
+          .map((r) => [r.inputItemId, r.inputSequence]),
+      ).toEqual([
+        ["u1", 1],
+        ["u2", 2],
+      ]);
+      expect(swappedFwd.proposals()).toHaveLength(0);
+      expect(swappedFwd.functionOutputs(wire)).toHaveLength(3);
+      expect(
+        swappedFwd
+          .functionOutputs(wire)
+          .every((o) => o.response.outcome === "needs_input"),
+      ).toBe(true);
+
+      // Newer explicit unlock u3 still unlocks
+      startAt(swappedFwd, wire, "u3", 4000);
+      stopAt(swappedFwd, wire, "u3", 5000);
+      swappedFwd.transcribe(wire, "u3", "現在就要");
+      swappedFwd.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(swappedFwd.proposals().map((p) => p.callId)).toEqual(["c4"]);
+    } finally {
+      swappedFwd.session.terminate();
+    }
+
+    // Repro 2a reverse: u2="現在就要出發", u1="明天" -> c2, c3 allowed
+    const swappedRev = createOpenAiRig(true);
+    try {
+      const wire = await swappedRev.connect("oai-swap-rev");
+      startAt(swappedRev, wire, "u2", 2000);
+      startAt(swappedRev, wire, "u1", 0);
+      stopAt(swappedRev, wire, "u1", 1000);
+      stopAt(swappedRev, wire, "u2", 3000);
+      swappedRev.transcribe(wire, "u2", "現在就要出發");
+      swappedRev.transcribe(wire, "u1", "明天");
+      swappedRev.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      swappedRev.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(swappedRev.proposals().map((p) => p.callId)).toEqual(["c2", "c3"]);
+    } finally {
+      swappedRev.session.terminate();
+    }
+
+    // Repro 2b forward: transcribe(u2) arrives before ALL starts/stops
+    const earlyAllFwd = createOpenAiRig(true);
+    try {
+      const wire = await earlyAllFwd.connect("oai-early-all-fwd");
+      earlyAllFwd.transcribe(wire, "u2", "明天");
+      startAt(earlyAllFwd, wire, "u1", 0);
+      stopAt(earlyAllFwd, wire, "u1", 1000);
+      startAt(earlyAllFwd, wire, "u2", 2000);
+      stopAt(earlyAllFwd, wire, "u2", 3000);
+      earlyAllFwd.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      earlyAllFwd.playModelAudio(wire, audio160);
+      earlyAllFwd.transcribe(wire, "u1", "現在就要");
+      earlyAllFwd.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      earlyAllFwd.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(earlyAllFwd.proposals()).toHaveLength(0);
+      expect(earlyAllFwd.functionOutputs(wire)).toHaveLength(3);
+    } finally {
+      earlyAllFwd.session.terminate();
+    }
+
+    // Repro 2b reverse: transcribe(u2,"現在就要出發") before ALL starts/stops
+    const earlyAllRev = createOpenAiRig(true);
+    try {
+      const wire = await earlyAllRev.connect("oai-early-all-rev");
+      earlyAllRev.transcribe(wire, "u2", "現在就要出發");
+      startAt(earlyAllRev, wire, "u1", 0);
+      stopAt(earlyAllRev, wire, "u1", 1000);
+      startAt(earlyAllRev, wire, "u2", 2000);
+      stopAt(earlyAllRev, wire, "u2", 3000);
+      earlyAllRev.transcribe(wire, "u1", "明天");
+      earlyAllRev.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      earlyAllRev.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(earlyAllRev.proposals().map((p) => p.callId)).toEqual([
+        "c2",
+        "c3",
+      ]);
+    } finally {
+      earlyAllRev.session.terminate();
+    }
+
+    // Repro 2c: swapped speech_started with equal constant timestamps (0/1000) -> stopOrder/inputSequence breaks tie
+    const tieFwd = createOpenAiRig(true);
+    try {
+      const wire = await tieFwd.connect("oai-tie-fwd");
+      tieFwd.speechStart(wire, "u2");
+      tieFwd.speechStart(wire, "u1");
+      tieFwd.speechStop(wire, "u1");
+      tieFwd.speechStop(wire, "u2");
+      tieFwd.transcribe(wire, "u2", "明天");
+      tieFwd.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      tieFwd.playModelAudio(wire, audio160);
+      tieFwd.transcribe(wire, "u1", "現在就要");
+      tieFwd.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      tieFwd.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(tieFwd.proposals()).toHaveLength(0);
+      expect(tieFwd.functionOutputs(wire)).toHaveLength(3);
+    } finally {
+      tieFwd.session.terminate();
+    }
+
+    const tieRev = createOpenAiRig(true);
+    try {
+      const wire = await tieRev.connect("oai-tie-rev");
+      tieRev.speechStart(wire, "u2");
+      tieRev.speechStart(wire, "u1");
+      tieRev.speechStop(wire, "u1");
+      tieRev.speechStop(wire, "u2");
+      tieRev.transcribe(wire, "u2", "現在就要出發");
+      tieRev.transcribe(wire, "u1", "明天");
+      tieRev.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      tieRev.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(tieRev.proposals().map((p) => p.callId)).toEqual(["c2", "c3"]);
+    } finally {
+      tieRev.session.terminate();
+    }
+
+    // Late sole clue still locks
+    const soleClue = createOpenAiRig(true);
+    try {
+      const wire = await soleClue.connect("oai-swap-sole");
+      startAt(soleClue, wire, "u2", 2000);
+      startAt(soleClue, wire, "u1", 0);
+      stopAt(soleClue, wire, "u1", 1000);
+      stopAt(soleClue, wire, "u2", 3000);
+      soleClue.transcribe(wire, "u2", "從台北車站上車");
+      soleClue.transcribe(wire, "u1", "明天");
+      soleClue.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(soleClue.proposals()).toHaveLength(0);
+      expect(soleClue.functionOutputs(wire)).toHaveLength(1);
+    } finally {
+      soleClue.session.terminate();
+    }
+
+    // Over 50 utterances with swapped speech_started on u1 (0..1000) and u51 (100000..101000)
+    const capFwd = createOpenAiRig(true);
+    try {
+      const wire = await capFwd.connect("oai-swap-cap-fwd");
+      startAt(capFwd, wire, "u51", 100000);
+      startAt(capFwd, wire, "u1", 0);
+      stopAt(capFwd, wire, "u1", 1000);
+      for (let i = 2; i <= 50; i += 1) {
+        startAt(capFwd, wire, `u${i}`, (i - 1) * 2000);
+        stopAt(capFwd, wire, `u${i}`, (i - 1) * 2000 + 1000);
+        capFwd.transcribe(wire, `u${i}`, "從台北車站上車");
+      }
+      stopAt(capFwd, wire, "u51", 101000);
+      capFwd.transcribe(wire, "u51", "明天");
+      capFwd.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      capFwd.playModelAudio(wire, audio160);
+      capFwd.transcribe(wire, "u1", "現在就要");
+      capFwd.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      capFwd.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(capFwd.session.getLatestUtteranceRefs()).toHaveLength(50);
+      expect(capFwd.proposals()).toHaveLength(0);
+      expect(capFwd.functionOutputs(wire)).toHaveLength(3);
+    } finally {
+      capFwd.session.terminate();
+    }
+
+    const capRev = createOpenAiRig(true);
+    try {
+      const wire = await capRev.connect("oai-swap-cap-rev");
+      startAt(capRev, wire, "u51", 100000);
+      startAt(capRev, wire, "u1", 0);
+      stopAt(capRev, wire, "u1", 1000);
+      for (let i = 2; i <= 50; i += 1) {
+        startAt(capRev, wire, `u${i}`, (i - 1) * 2000);
+        stopAt(capRev, wire, `u${i}`, (i - 1) * 2000 + 1000);
+        capRev.transcribe(wire, `u${i}`, "從台北車站上車");
+      }
+      stopAt(capRev, wire, "u51", 101000);
+      capRev.transcribe(wire, "u51", "現在就要出發");
+      capRev.transcribe(wire, "u1", "明天");
+      capRev.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      capRev.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(capRev.session.getLatestUtteranceRefs()).toHaveLength(50);
+      expect(capRev.proposals().map((p) => p.callId)).toEqual(["c2", "c3"]);
+    } finally {
+      capRev.session.terminate();
+    }
+
+    // Reconnect isolation: conn 1 swapped lock -> conn 2 neutral stays locked, u2 unlocks
+    const reconnNeutral = createOpenAiRig(true);
+    try {
+      const w1 = await reconnNeutral.connect("oai-swap-reconn-1");
+      startAt(reconnNeutral, w1, "u2", 2000);
+      startAt(reconnNeutral, w1, "u1", 0);
+      stopAt(reconnNeutral, w1, "u1", 1000);
+      stopAt(reconnNeutral, w1, "u2", 3000);
+      reconnNeutral.transcribe(w1, "u2", "明天");
+      reconnNeutral.callTool(w1, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      reconnNeutral.transcribe(w1, "u1", "現在就要");
+      const w2 = await reconnNeutral.reconnect("oai-swap-reconn-2");
+      startAt(reconnNeutral, w2, "u1", 0);
+      stopAt(reconnNeutral, w2, "u1", 1000);
+      reconnNeutral.transcribe(w2, "u1", "從台北車站上車");
+      reconnNeutral.callTool(w2, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(reconnNeutral.proposals()).toHaveLength(0);
+      startAt(reconnNeutral, w2, "u2", 2000);
+      stopAt(reconnNeutral, w2, "u2", 3000);
+      reconnNeutral.transcribe(w2, "u2", "現在就要");
+      reconnNeutral.callTool(w2, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(reconnNeutral.proposals().map((p) => p.callId)).toEqual(["c3"]);
+    } finally {
+      reconnNeutral.session.terminate();
+    }
+
+    // Reconnect reuse item_id: conn 2 u1="現在就要" (0..1000) unlocks immediately
+    const reconnReuse = createOpenAiRig(true);
+    try {
+      const w1 = await reconnReuse.connect("oai-swap-reuse-1");
+      startAt(reconnReuse, w1, "u2", 2000);
+      startAt(reconnReuse, w1, "u1", 0);
+      stopAt(reconnReuse, w1, "u1", 1000);
+      stopAt(reconnReuse, w1, "u2", 3000);
+      reconnReuse.transcribe(w1, "u2", "明天");
+      reconnReuse.callTool(w1, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      reconnReuse.transcribe(w1, "u1", "現在就要");
+      const w2 = await reconnReuse.reconnect("oai-swap-reuse-2");
+      startAt(reconnReuse, w2, "u1", 0);
+      stopAt(reconnReuse, w2, "u1", 1000);
+      reconnReuse.transcribe(w2, "u1", "現在就要");
+      reconnReuse.callTool(w2, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(reconnReuse.proposals().map((p) => p.callId)).toEqual(["c2"]);
+    } finally {
+      reconnReuse.session.terminate();
+    }
+  });
 });
