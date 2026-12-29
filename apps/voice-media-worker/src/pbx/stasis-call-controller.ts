@@ -981,15 +981,16 @@ export class StasisCallController extends EventEmitter {
       // trunk endpoint at all. Fail closed WITHOUT ever calling admission
       // -- there is no trunk/DID fact here worth resolving.
       this.emit("call.rejected", { channelId, reason: "unknown_peer" });
-      await this.hangupRefused(event);
+      await this.hangupRefused(this.startedChannelRef(event));
       return;
     }
 
+    const caller = this.startedChannelRef(event);
     const holder = this.calls.get(channelId);
     if (
       holder &&
       this.canClaimIdOfLiveCaller(holder, event) &&
-      !(await this.replacesLostCaller(holder, event))
+      !(await this.replacesLostCaller(holder, caller))
     ) {
       this.emit("call.replay_ignored", { channelId });
       return;
@@ -1033,8 +1034,7 @@ export class StasisCallController extends EventEmitter {
 
     if (this.draining) {
       await this.rejectPreAdmissionCarrierStart(
-        channelId,
-        event,
+        caller,
         "worker_draining",
         destroyedCarrierToEvict,
       );
@@ -1045,8 +1045,7 @@ export class StasisCallController extends EventEmitter {
     const ani = event.args[1];
     if (!dnis) {
       await this.rejectPreAdmissionCarrierStart(
-        channelId,
-        event,
+        caller,
         "missing_dnis",
         destroyedCarrierToEvict,
       );
@@ -1059,7 +1058,6 @@ export class StasisCallController extends EventEmitter {
     const priorDestroyedEnd = destroyedCarrierToEvict
       ? this.beginEvictDestroyedCarrierCall(destroyedCarrierToEvict)
       : undefined;
-    const caller = this.startedChannelRef(event);
     const call: CallState = {
       channelId,
       arrivalSeq: ++this.callArrivalSeq,
@@ -1375,6 +1373,7 @@ export class StasisCallController extends EventEmitter {
         admission.sessionId,
         call,
       );
+      const gaps = this.eventGaps;
       let externalMediaChannel: AriChannel;
       try {
         externalMediaChannel = await this.ariClient.createExternalMediaChannel({
@@ -1408,6 +1407,8 @@ export class StasisCallController extends EventEmitter {
       const createdMedia: HeldChannel = {
         ...this.externalMediaRef(call, externalMediaChannel.id),
         channel: externalMediaIdentity,
+        // Its end can have been told while the ARI socket was down.
+        ...(gaps === this.eventGaps ? {} : { eventsMissed: true }),
       };
       // From here on news about the id counts. Before, only the request did.
       call.externalMediaLeg = createdMedia;
@@ -1991,12 +1992,8 @@ export class StasisCallController extends EventEmitter {
       ) {
         return false;
       }
-      // Asking about one takes time in which PBX can tell about the other.
-      if (
-        [call.caller, leg].every(
-          (held) => !this.isUnsettled(held) && !held.endUnanswered,
-        )
-      ) {
+      // Asking about the leg takes time in which PBX can tell about the caller.
+      if (!this.isUnsettled(call.caller) && !call.caller.endUnanswered) {
         return true;
       }
     }
@@ -3282,17 +3279,16 @@ export class StasisCallController extends EventEmitter {
   }
 
   private async rejectPreAdmissionCarrierStart(
-    channelId: string,
-    event: AriStasisStartEnvelope,
+    refused: HeldChannel,
     reason: "worker_draining" | "missing_dnis",
     destroyedCarrierToEvict?: CallState,
   ): Promise<void> {
+    const { channelId } = refused;
     if (!destroyedCarrierToEvict) {
       this.emit("call.rejected", { channelId, reason });
-      await this.trackDrainOperation(() => this.hangupRefused(event));
+      await this.trackDrainOperation(() => this.hangupRefused(refused));
       return;
     }
-    const refused = this.startedChannelRef(event);
     const guard: PendingCarrierRejection = {
       carrierChannel: refused.channel,
       superseded: false,
@@ -5016,8 +5012,7 @@ export class StasisCallController extends EventEmitter {
 
   /** The event has just named the channel that holds the id. Only if another
    * channel is known under it can the event be an old one. */
-  private hangupRefused(event: AriStasisStartEnvelope): Promise<void> {
-    const refused = this.startedChannelRef(event);
+  private hangupRefused(refused: HeldChannel): Promise<void> {
     return this.mediaLegsWithIdOf(refused).length > 0 ||
       this.knownCarriers(refused.channelId).length > 0
       ? this.hangupIfPresent(refused)
@@ -5152,10 +5147,9 @@ export class StasisCallController extends EventEmitter {
    * later caller is there to be served. */
   private async replacesLostCaller(
     holder: CallState,
-    event: AriStasisStartEnvelope,
+    later: HeldChannel,
   ): Promise<boolean> {
     const { channelId } = holder;
-    const later = this.startedChannelRef(event);
     this.heldChannels.add(later);
     try {
       // Unreadable: keep the call.
