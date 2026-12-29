@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import {
   callbackAdapter,
+  checkCallbackRace,
   createBarrier,
   diagnostics,
   originalContactFixture,
@@ -138,3 +139,228 @@ test("the H11 adapter cannot reserve, create a fixture or arm a fault outside it
     undefined,
   );
 });
+
+// Use distinct hashes for all joins. Real media and storage are checked by
+// the isolated entry point. These cases corrupt just the persisted trace.
+function example(race) {
+  let index = 0;
+  const hash = () => (++index).toString(16).padStart(64, "0");
+  const success = race === "callback_first";
+  const first = race === "agent_first" ? "agent" : "callback";
+  const last = first === "agent" ? "callback" : "agent";
+  const attemptIdHash = hash(),
+    leaseIdHash = hash(),
+    ownerIdHash = hash();
+  const agentChannelIdHash = hash(),
+    workerSessionIdHash = hash();
+  const handoff = { attemptIdHash, leaseIdHash, ownerIdHash };
+  const proposalIdHash = hash(),
+    playbackIdHash = hash();
+  const proposal = { proposalIdHash, playbackIdHash, playbackGeneration: 7 };
+  const events = [];
+  function exchange(name, atMs, outcome = "succeeded") {
+    const toolCallIdHash = hash();
+    const tool = { name, workerSessionIdHash, toolCallIdHash };
+    events.push(
+      { type: "tool_call_started", ...tool, atMs },
+      { type: "tool_call_completed", ...tool, atMs: atMs + 2, outcome },
+    );
+    return toolCallIdHash;
+  }
+  exchange("request_handoff", 1);
+  events.push({ type: "handoff_requested", atMs: 4, ...handoff });
+  exchange("get_handoff_status", 6);
+  exchange("prepare_callback", 9);
+  exchange("present_confirmation", 12);
+  events.push({ type: "proposal_presented", atMs: 15, ...proposal });
+  const request = exchange(
+    "respond_to_confirmation",
+    18,
+    success ? "committed" : "failed",
+  );
+  const receipt = hash();
+  if (success)
+    events.push({
+      type: "receipt_committed",
+      proposalIdHash,
+      receiptIdHash: receipt,
+      atMs: 19,
+    });
+  else
+    events.push({
+      type: "handoff_media_ack",
+      ...handoff,
+      agentChannelIdHash,
+      atMs: 21,
+    });
+  events.push({ type: "sip_bye", atMs: 22 });
+  return {
+    race,
+    events: events.sort((a, b) => a.atMs - b.atMs),
+    sessionIdHash: workerSessionIdHash,
+    channel: hash(),
+    seatChannel: agentChannelIdHash,
+    transfer: {
+      ringing: true,
+      attempt: attemptIdHash,
+      lease: leaseIdHash,
+      queue: success ? "cancelled" : "connected",
+    },
+    commands: [
+      { atMs: 0 },
+      { atMs: 5, playbackIdHash: hash() },
+      { atMs: 17, ...proposal },
+    ],
+    prompt: hash(),
+    recording: {
+      manifestSha256: hash(),
+      captureSha256: hash(),
+      versionSha256: hash(),
+      inboundSha256: hash(),
+      outboundSha256: hash(),
+      durationMs: 22,
+    },
+    callback: {
+      race,
+      request,
+      order: [
+        "callback_ready",
+        "agent_ready",
+        first + "_sent",
+        first + "_returned",
+        last + "_sent",
+        last + "_returned",
+      ],
+      answered: true,
+      lease: 0,
+      attempt: 1,
+      handoff: hash(),
+      waiting: "ringing",
+      readback: {
+        confirmation: hash(),
+        proposal: proposalIdHash,
+        playback: playbackIdHash,
+        generation: 7,
+        script: hash(),
+        marker: hash(),
+        audio: hash(),
+        ended: 16,
+      },
+      ...(success
+        ? {
+            scheduled: 1,
+            atomic: true,
+            task: hash(),
+            receipt,
+            response: { outcome: "ok", status: 201 },
+            takeover: "VOICE_HANDOFF_INVALID_STATE",
+            closed: "cancelled",
+            owner: "ai",
+            finalLease: 0,
+            acked: false,
+          }
+        : {
+            scheduled: 0,
+            takeover: 1,
+            closed: "completed",
+            owner: "human",
+            finalLease: 2,
+            acked: true,
+            ...(race === "agent_first"
+              ? { response: { status: 409, code: "VOICE_SESSION_NOT_OWNER" } }
+              : { withdrawalFailed: true, response: { status: 500 } }),
+          }),
+    },
+  };
+}
+
+for (const race of RACES) {
+  test(
+    race +
+      " refuses spliced evidence, a late decision, a second receipt or conflicting media",
+    () => {
+      checkCallbackRace(example(race));
+      const event = (t, type) => t.events.find((e) => e.type === type);
+      const corruptions = [
+        (t) => {
+          t.commands[2].proposalIdHash = t.prompt;
+        },
+        (t) => {
+          t.commands[2].playbackGeneration++;
+        },
+        (t) => {
+          t.callback.readback.ended = 18;
+        },
+        (t) => {
+          t.callback.order.splice(1, 1);
+        },
+        (t) => {
+          t.callback.answered = false;
+        },
+        (t) => {
+          t.transfer.lease = t.prompt;
+        },
+        (t) => {
+          t.events[0].workerSessionIdHash = t.prompt;
+        },
+        (t) => {
+          t.events.findLast((e) => e.type === "tool_call_completed").atMs = 23;
+        },
+        (t) => {
+          t.callback.finalLease = 1 - t.callback.finalLease;
+        },
+        (t) => {
+          t.recording.inboundSha256 = t.recording.outboundSha256;
+        },
+        (t) => {
+          t.events.push({ type: "receipt_committed", receiptIdHash: t.prompt });
+        },
+        (t) => {
+          t.events.push({ type: "handoff_media_ack", ...t.transfer });
+        },
+        (t) => {
+          t.callback.scheduled++;
+        },
+        (t) => {
+          t.callback.closed = "connected";
+        },
+        ...(race === "callback_first"
+          ? [
+              (t) => {
+                t.callback.atomic = false;
+              },
+              (t) => {
+                event(t, "receipt_committed").receiptIdHash = t.prompt;
+              },
+              (t) => {
+                t.transfer.queue = "connected";
+              },
+            ]
+          : [
+              (t) => {
+                t.callback.receipt = t.prompt;
+              },
+              (t) => {
+                event(t, "handoff_media_ack").agentChannelIdHash = t.channel;
+              },
+              (t) => {
+                event(t, "handoff_media_ack").leaseIdHash = t.prompt;
+              },
+              (t) => {
+                t.callback.response.code = "unknown";
+                t.callback.withdrawalFailed = false;
+              },
+            ]),
+      ];
+      for (const change of corruptions) {
+        const t = example(race);
+        change(t);
+        assert.throws(
+          () => checkCallbackRace(t),
+          /trigger_callback_/u,
+          String(change),
+        );
+      }
+    },
+  );
+}
