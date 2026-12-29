@@ -2,7 +2,7 @@
 // case verdict lives here. In particular an ended trigger can still have audio
 // in flight and a case can still have unobserved probes.
 import { randomBytes, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { loadCaseMap } from "../case-map/case-map.mjs";
 import { digestBytes } from "../evidence/format.mjs";
@@ -529,4 +529,139 @@ export function triggerReaders({
       };
     },
   };
+}
+
+// Isolated acceptance reopens the original corpus and each capture. This
+// receipt is deliberately separate from the CLI's ten smoke obligations.
+export async function verifyTriggerDiagnostics({
+  directory,
+  candidateSha,
+  runNamespaceHash,
+}) {
+  const { readBookingCapture } = await import("./booking-consent.mjs");
+  const library = await loadScenarioTriggers({ candidateSha, env: {} });
+  const refused = [];
+  const calls = new Set();
+  let played = 0;
+  for (const { id } of library.rows) {
+    const { plan, trace: expected } = await prepareScenario({ library, id });
+    const trace = JSON.parse(
+      readFileSync(directory + "/trigger-" + id + ".json"),
+    );
+    const root = directory + "/" + id;
+    check(
+      trace.candidateSha === candidateSha &&
+        trace.runNamespaceHash === runNamespaceHash &&
+        trace.case_id === id &&
+        trace.kind === plan.kind &&
+        trace.reference_case_id === plan.reference_case_id &&
+        trace.formal_status === "not_run" &&
+        trace.transport_only === false &&
+        !trace.failure &&
+        isDeepStrictEqual(trace.probes, plan.probes) &&
+        isDeepStrictEqual(trace.gaps, expected.gaps) &&
+        trace.hangupBasis === expected.hangupBasis,
+      "trigger_trace_mismatch",
+    );
+    if (expected.gaps.length) {
+      check(
+        !existsSync(root) &&
+          isDeepStrictEqual(trace, {
+            ...expected,
+            candidateSha,
+            runNamespaceHash,
+          }),
+        "trigger_unexpected_dial",
+      );
+      refused.push(id);
+      continue;
+    }
+    const bytes = readFileSync(root + "/call.pcap");
+    const captured = readBookingCapture(bytes, 0);
+    check(
+      !calls.has(captured.callId) &&
+        trace.pcap === digestBytes(bytes) &&
+        trace.callerPackets === captured.caller.packets &&
+        trace.byeMs === captured.endedMs - captured.inviteMs,
+      "trigger_capture_mismatch",
+    );
+    calls.add(captured.callId);
+    checkTriggerPlayback(plan, trace);
+    played += trace.plays.played;
+  }
+  return {
+    rows: library.rows.length,
+    dialed: calls.size,
+    played,
+    refused,
+    formalPasses: 0,
+  };
+}
+
+export function checkTriggerPlayback(plan, trace) {
+  const hash = (value) =>
+    typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
+  const { commands, events, plays, transfer } = trace;
+  const event = (type) => events.find((e) => e.type === type);
+  check(
+    trace.dialed === true &&
+      trace.released === true &&
+      trace.reason === "triggers_complete" &&
+      hash(trace.sessionIdHash) &&
+      hash(trace.callIdHash) &&
+      hash(trace.channel) &&
+      hash(trace.bridge) &&
+      trace.consent?.digit === "1" &&
+      event("sip_bye") &&
+      commands.length === plan.turns.length &&
+      plays.requested === commands.length &&
+      plays.played === commands.length &&
+      plays.clips.length === commands.length &&
+      plan.turns.every(({ role, pcmu_sha256 }, i) => {
+        const c = commands[i],
+          clip = plays.clips[i];
+        return (
+          c.role === role &&
+          c.sessionIdHash === trace.sessionIdHash &&
+          c.atMs >= (i ? commands[i - 1].atMs : event("session_ready")?.atMs) &&
+          c.atMs < event("sip_bye").atMs &&
+          clip.role === role &&
+          clip.pcmu_sha256 === pcmu_sha256 &&
+          clip.spokenMs > 0
+        );
+      }),
+    "trigger_playback_mismatch",
+  );
+  if (["VA-H06", "VA-H07"].includes(plan.case_id)) {
+    const request = event("handoff_requested");
+    const withdraw = event("handoff_withdrawn");
+    check(
+      transfer?.ringing === true &&
+        hash(transfer.attempt) &&
+        hash(transfer.lease) &&
+        request?.attemptIdHash === transfer.attempt &&
+        request.atMs >= commands[0].atMs &&
+        !event("handoff_connected") &&
+        (plan.case_id === "VA-H06"
+          ? hash(trace.prompt) &&
+            hash(commands[1].playbackIdHash) &&
+            commands[1].atMs >= request.atMs &&
+            transfer.queue === "cancelled" &&
+            withdraw?.attemptIdHash === transfer.attempt &&
+            withdraw.atMs >= commands[1].atMs &&
+            withdraw.atMs === transfer.withdrawn &&
+            withdraw.atMs <= event("sip_bye").atMs
+          : transfer.queue === "bridging" && !withdraw),
+      "trigger_transfer_mismatch",
+    );
+  }
+  if (plan.ending)
+    check(
+      trace.audit?.missing.length === 0 &&
+        trace.audit.violated.length === 0 &&
+        (plan.ending !== "hangup" ||
+          (trace.responseHeldThroughBye === true &&
+            hash(trace.recording?.manifestSha256))),
+      "trigger_audit_mismatch",
+    );
 }

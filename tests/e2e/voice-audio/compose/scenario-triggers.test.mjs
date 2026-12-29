@@ -18,6 +18,7 @@ import {
 import { formalReply } from "../scenario/formal-wire.mjs";
 import {
   auditScenario,
+  checkTriggerPlayback,
   createScenarioCall,
   loadScenarioTriggers,
   prepareScenario,
@@ -461,15 +462,13 @@ test("R06 waits for current generation recovery and a new prompt, then unsubscri
   const { feeds, listeners } = external();
   const h = await phone("VA-R06", { library: fixture, feeds });
   const sees = (type, generation, more) =>
-    listeners
-      .get(type)
-      .event({
-        type,
-        generation,
-        callIdHash: h.ctx.callIdHash,
-        atMs: h.ctx.clock.now(),
-        ...more,
-      });
+    listeners.get(type).event({
+      type,
+      generation,
+      callIdHash: h.ctx.callIdHash,
+      atMs: h.ctx.clock.now(),
+      ...more,
+    });
   await h.admit();
   await h.readback("one");
   await h.tool(
@@ -672,4 +671,57 @@ test("only the independent variant can lose a committed reply and recover it thr
   assert.equal(r.reason, "triggers_complete");
   assert.equal(r.ending.type, "lost_reply");
   assert.equal(r.ending.receiptIdHash, r.ending.committedReceiptIdHash);
+});
+
+test("isolated acceptance rejects a spliced H06 attempt, different session, swapped clip or late withdrawal", async () => {
+  const h = await phone("VA-H06");
+  await h.admit();
+  await h.reserve();
+  await h.prompt("VA-H06/withdrawHandoff");
+  h.played();
+  await h.tool(
+    "cancel_handoff",
+    { handoff_ref: "h" },
+    { handoff_ref: "h", status: "cancelled" },
+  );
+  h.step();
+  h.frame("ended", { status: 200 });
+  const result = await h.trigger.done;
+  h.dialog.played(result);
+  const { trace, plan } = h.ctx;
+  const request = trace.events.find((e) => e.type === "handoff_requested");
+  const withdrawal = trace.events.find((e) => e.type === "handoff_withdrawn");
+  Object.assign(trace, {
+    reason: result.reason,
+    released: true,
+    sessionIdHash: trace.commands[0].sessionIdHash,
+    channel: digestBytes("ch"),
+    bridge: digestBytes("br"),
+    consent: { digit: "1" },
+    prompt: digestBytes("prompt"),
+    transfer: {
+      ringing: true,
+      queue: "cancelled",
+      attempt: request.attemptIdHash,
+      lease: digestBytes("lease"),
+      withdrawn: withdrawal.atMs,
+    },
+  });
+  checkTriggerPlayback(plan, trace);
+  for (const change of [
+    (t) => (t.transfer.attempt = digestBytes("a different transfer")),
+    (t) => (t.commands[1].sessionIdHash = digestBytes("a different session")),
+    (t) => t.plays.clips.reverse(),
+    (t) => t.transfer.withdrawn++,
+    (t) => (t.commands[1].atMs = request.atMs - 1),
+    (t) => t.events.pop(),
+    (t) => (t.released = false),
+  ]) {
+    const corrupt = structuredClone(trace);
+    change(corrupt);
+    assert.throws(
+      () => checkTriggerPlayback(plan, corrupt),
+      /trigger_(playback|transfer)_mismatch/u,
+    );
+  }
 });
