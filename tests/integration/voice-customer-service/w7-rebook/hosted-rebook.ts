@@ -1,5 +1,5 @@
 import { ok } from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { w7PostgresTarget, w7Version } from "../w7-local-postgres";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { expect, it, vi } from "vitest";
 import type { VoiceToolExecutionResult } from "@drts/contracts";
@@ -321,15 +321,13 @@ async function exercise(h: Journey, taxi: OriginalTaxi, scenario: Scenario) {
 export function registerAssignedRebookTests(
   createOriginalTaxi: (h: Journey) => Promise<OriginalTaxi>,
 ) {
+  const postgresTarget = w7PostgresTarget();
   for (const scenario of [
     "immediate-success",
     "receipt-rollback",
     "capacity-lost",
   ] as const) {
-    it.skipIf(
-      !process.env.UV_BOOKING_TEST_DATABASE_URL ||
-        process.env.GITHUB_ACTIONS !== "true",
-    )(
+    it.skipIf(!postgresTarget)(
       "VA-B11: assigned taxi_realtime to taxi_reservation with three bags / " +
         scenario,
       async ({ task }) => {
@@ -351,12 +349,15 @@ export function registerAssignedRebookTests(
           );
           // Pull requests run on GitHub's merge checkout. Retain the PR
           // candidate separately from the commit actually tested.
-          const event = JSON.parse(
-            readFileSync(ref(process.env.GITHUB_EVENT_PATH), "utf8"),
-          );
-          const head = event.pull_request?.head?.sha;
-          if (process.env.GITHUB_EVENT_NAME === "pull_request")
-            expect(head).toMatch(/^[a-f0-9]{40}$/);
+          let head: string | undefined;
+          if (postgresTarget?.source === "github-actions") {
+            const event = JSON.parse(
+              readFileSync(ref(process.env.GITHUB_EVENT_PATH), "utf8"),
+            );
+            head = event.pull_request?.head?.sha;
+            if (process.env.GITHUB_EVENT_NAME === "pull_request")
+              expect(head).toMatch(/^[a-f0-9]{40}$/);
+          }
           const dir = ".artifacts/voice-r03-postgres";
           mkdirSync(dir, { recursive: true });
           writeFileSync(
@@ -368,12 +369,11 @@ export function registerAssignedRebookTests(
                 database,
                 candidate_version: {
                   pullRequestHead: head ?? null,
-                  sourceSha: execFileSync("git", ["rev-parse", "HEAD"], {
-                    encoding: "utf8",
-                  }).trim(),
-                  workflowSha: process.env.GITHUB_SHA,
-                  runId: process.env.GITHUB_RUN_ID,
-                  runAttempt: process.env.GITHUB_RUN_ATTEMPT,
+                  ...w7Version(postgresTarget),
+                  runAttempt:
+                    postgresTarget?.source === "github-actions"
+                      ? process.env.GITHUB_RUN_ATTEMPT
+                      : null,
                 },
                 ...evidence,
               },

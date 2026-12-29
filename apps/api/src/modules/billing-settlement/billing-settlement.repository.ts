@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { PLATFORM_CURRENCY } from "@drts/contracts";
 
-import { Injectable, Logger, Optional } from "@nestjs/common";
+import { HttpStatus, Injectable, Logger, Optional } from "@nestjs/common";
 
 import type {
   ActionReceipt,
@@ -19,12 +19,12 @@ import type {
   PassengerPaymentStatus,
   ReconciliationIssueRecord,
   ReimbursementBatchRecord,
-  ResourceActionDescriptor,
   SandboxBillingTreatmentRecord,
   TenantBillingProfile,
   TenantInvoiceRecord,
 } from "@drts/contracts";
 
+import { ApiRequestError } from "../../common/api-envelope";
 import { DatabaseService } from "../../common/db";
 import type { ControlledDownloadMetadata } from "../reporting-filing/download-signing.util";
 import type { PaymentRecoveryAction } from "./payment-recovery.port";
@@ -104,7 +104,7 @@ type MultiTaxiPaymentExceptionRow = {
   amount_minor: string | number | null;
   currency: string;
   attempt_count: number;
-  available_actions: unknown;
+  pending_operation: "capture" | "readback" | null;
   recovery_state: PaymentRecoveryState | null;
   last_recovery_action: PaymentRecoveryAction | null;
   updated_at: Date | string;
@@ -140,7 +140,8 @@ export type MultiTaxiPaymentExceptionRecord = {
   amountMinor: number | null;
   currency: string;
   attemptCount: number;
-  availableActions: ResourceActionDescriptor[];
+  /** What the charge worker does next, if this deployment runs captures. */
+  pendingOperation: "capture" | "readback" | null;
   recoveryState: PaymentRecoveryState | null;
   lastRecoveryAction: PaymentRecoveryAction | null;
   updatedAt: string;
@@ -221,6 +222,7 @@ export type StoredTenantInvoiceRecord = TenantInvoiceRecord & {
 };
 
 export type LiveSettlementTripRecord = {
+  referralAttributed?: boolean;
   tenantId: string;
   driverId: string;
   orderId: string;
@@ -267,6 +269,23 @@ export type PersistBillingSettlementChanges = {
   sandboxBillingTreatments?: readonly SandboxBillingTreatmentRecord[];
 };
 
+// The rate is a property of the snapshot. A later publication must not open
+// another command queue, session lock or reservation for the same driver/month.
+type DriverStatementTarget = { periodMonth: string; driverId: string };
+
+export function driverStatementTargetKey(target: DriverStatementTarget) {
+  return JSON.stringify([target.periodMonth, target.driverId]);
+}
+
+export function driverStatementHistoryConflict(target: DriverStatementTarget) {
+  return new ApiRequestError(
+    HttpStatus.CONFLICT,
+    "BILLING_STATEMENT_HISTORY_CONFLICT",
+    "Driver statement history is ambiguous. Review the existing records before retrying.",
+    { periodMonth: target.periodMonth, driverId: target.driverId },
+  );
+}
+
 export type DriverStatementTargetProposal = {
   statement: DriverStatementRecord;
   reimbursement: ReimbursementBatchRecord | null;
@@ -288,10 +307,47 @@ export type DriverStatementTargetPersistence = {
   claimSuccessEffects: () => Promise<boolean>;
 };
 
-const LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL = "tasks.record->>'completedAt'";
-const LIVE_TASK_COMPLETED_AT_ISO_UTC_PREDICATE_SQL = `
-  COALESCE(${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL}, '') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$'
-`;
+// Match the JS clock's millisecond precision, including stored timestamps
+// with an offset, without casting malformed JSON values. Keep the source intact.
+const RAW_COMPLETION = "tasks.record->>'completedAt'";
+// Validate the calendar separately on PostgreSQL 15. Only cast a known-valid
+// first of the month, then check whether the stored day exists in that month.
+const VALID_COMPLETION = `
+  CASE WHEN COALESCE(${RAW_COMPLETION}, '') ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]+)?(Z|[+-](0[0-9]|1[0-5]):?[0-5][0-9])$'
+    AND left(${RAW_COMPLETION}, 4) <> '0000'
+    THEN substring(${RAW_COMPLETION} FROM 9 FOR 2)::int <=
+      extract(day FROM (left(${RAW_COMPLETION}, 7) || '-01')::date + interval '1 month - 1 day')
+    ELSE false END`;
+const UTC_COMPLETION = `
+  CASE WHEN ${VALID_COMPLETION} THEN
+    to_char(CAST(regexp_replace(${RAW_COMPLETION}, '([.][0-9]{3})[0-9]+', '\\1')
+      AS timestamp with time zone) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+  END`;
+
+// Canonical ...sssZ strings already sort chronologically. For every other
+// representation compare the UTC instant, never the local calendar prefix.
+function completionBetween(start: number, end: number) {
+  return `CASE WHEN ${RAW_COMPLETION} ~ '[.][0-9]{3}Z$'
+    THEN ${RAW_COMPLETION} >= $${start} AND ${RAW_COMPLETION} <= $${end}
+    ELSE ${UTC_COMPLETION} BETWEEN $${start} AND $${end} END`;
+}
+
+function hasReferralQuote(order: OwnedOrderRecord) {
+  const quote = order.referralPassengerLifecycle?.quote;
+  return Boolean(
+    quote?.quoteId &&
+    quote.tenantId &&
+    quote.entrySlug &&
+    quote.partnerId &&
+    quote.partnerProgramId &&
+    quote.tenantId === order.tenantId &&
+    quote.entrySlug === order.partnerEntrySlug &&
+    quote.partnerId === order.partnerId &&
+    quote.partnerProgramId === order.partnerProgramId &&
+    quote.businessDispatchSubtype === order.businessDispatchSubtype,
+  );
+}
+
 const DEFAULT_CURRENCY = PLATFORM_CURRENCY;
 
 // The precise service-product code carried into settlement. Previously the trip
@@ -363,18 +419,12 @@ export class BillingSettlementRepository {
    * rails, so retries/restarts never invent new financial IDs or PDF issue time.
    */
   async withDriverStatementTarget<T>(
-    identity: { periodMonth: string; driverId: string; feePlanVersion: string },
+    identity: DriverStatementTarget,
     execute: (target: DriverStatementTargetPersistence) => Promise<T>,
   ): Promise<T> {
     const client = await this.databaseService!.connect();
     const key = createHash("sha256")
-      .update(
-        JSON.stringify([
-          identity.periodMonth,
-          identity.driverId,
-          identity.feePlanVersion,
-        ]),
-      )
+      .update(driverStatementTargetKey(identity))
       .digest("hex");
     const scope = "billing:driver-statement:target-proposal";
     const hash = createHash("sha256").update(key).digest("hex");
@@ -384,22 +434,38 @@ export class BillingSettlementRepository {
         `${scope}:${key}`,
       ]);
       locked = true;
+      let fanoutKey = key;
       const readProposal = async () => {
+        // Older reservations hashed the fee version too. Find them even when
+        // neither financial write reached PostgreSQL. Keep their original
+        // success receipt key so a completed target cannot notify twice.
         const result = await client.query<{
+          idempotency_key: string;
           response_body: DriverStatementTargetProposal;
         }>(
-          "SELECT response_body FROM ops.idempotency_records WHERE scope = $1 AND idempotency_key = $2",
-          [scope, key],
+          `SELECT idempotency_key, response_body FROM ops.idempotency_records
+           WHERE scope = $1 AND (idempotency_key = $2 OR
+             (response_body->'statement'->>'periodMonth' = $3 AND
+              response_body->'statement'->>'driverId' = $4))
+           LIMIT 2`,
+          [scope, key, identity.periodMonth, identity.driverId],
         );
-        return result.rows[0]?.response_body;
+        if (result.rows.length > 1)
+          throw driverStatementHistoryConflict(identity);
+        const row = result.rows[0];
+        if (!row) return undefined;
+        if (!row.response_body?.statement)
+          throw driverStatementHistoryConflict(identity);
+        fanoutKey = row.idempotency_key;
+        return row.response_body;
       };
       return await execute({
         load: async () => {
           const statements = await client.query<JsonRecordRow>(
             `SELECT record FROM billing.phase1_driver_statements
-             WHERE period_month = $1 AND driver_id = $2 AND record->>'feePlanVersion' = $3
+             WHERE period_month = $1 AND driver_id = $2
              ORDER BY created_at`,
-            [identity.periodMonth, identity.driverId, identity.feePlanVersion],
+            [identity.periodMonth, identity.driverId],
           );
           const reimbursements = await client.query<JsonRecordRow>(
             `SELECT record FROM billing.phase1_reimbursement_batches
@@ -456,7 +522,7 @@ export class BillingSettlementRepository {
                 (scope, idempotency_key, payload_hash, status, status_code, response_body, created_at, updated_at)
                VALUES ($1, $2, $3, 'completed', 200, '{"claimed":true}'::jsonb, now(), now())
                ON CONFLICT (scope, idempotency_key) DO NOTHING RETURNING record_id`,
-              [fanoutScope, key, attempt],
+              [fanoutScope, fanoutKey, attempt],
             );
             return result.rows.length === 1;
           } catch (error) {
@@ -464,7 +530,7 @@ export class BillingSettlementRepository {
             // readback lets this still-running attempt publish the fanout.
             const readback = await client.query<{ payload_hash: string }>(
               "SELECT payload_hash FROM ops.idempotency_records WHERE scope = $1 AND idempotency_key = $2",
-              [fanoutScope, key],
+              [fanoutScope, fanoutKey],
             );
             if (readback.rows[0]?.payload_hash === attempt) return true;
             throw error;
@@ -618,12 +684,12 @@ export class BillingSettlementRepository {
         issue ?? options?.fallbackIssue ?? null;
       const requiresSettlementDisputeDedup = Boolean(
         options?.enforceSingleActiveSettlementDispute &&
-          candidateIssue &&
-          isBankSettlementStatementDispute(candidateIssue) &&
-          candidateIssue.status === "resolved" &&
-          candidateIssue.channelKey === "partner_airport" &&
-          candidateIssue.tenantId &&
-          candidateIssue.orderId,
+        candidateIssue &&
+        isBankSettlementStatementDispute(candidateIssue) &&
+        candidateIssue.status === "resolved" &&
+        candidateIssue.channelKey === "partner_airport" &&
+        candidateIssue.tenantId &&
+        candidateIssue.orderId,
       );
 
       if (!requiresSettlementDisputeDedup) {
@@ -845,13 +911,18 @@ export class BillingSettlementRepository {
             payment.amount_minor,
             payment.currency,
             payment.attempt_count,
-            payment.available_actions,
+            charge.next_operation AS pending_operation,
             latest_recovery.state AS recovery_state,
             latest_recovery.action AS last_recovery_action,
             payment.updated_at
           FROM billing.multi_taxi_passenger_payments payment
           LEFT JOIN reporting.multi_taxi_trip_operational_records trip_record
             ON trip_record.order_id = payment.order_id
+          -- Same eligibility as PaymentChargeRepository.listDueOrders, without
+          -- its due time: a retry scheduled for later is still pending work.
+          LEFT JOIN passenger.payment_charge_records charge
+            ON charge.payment_id = payment.payment_id
+            AND charge.status IN ('not_selected', 'failed')
           LEFT JOIN LATERAL (
             SELECT recovery.state, recovery.action
             FROM billing.multi_taxi_payment_recovery_commands recovery
@@ -878,9 +949,7 @@ export class BillingSettlementRepository {
       amountMinor: row.amount_minor === null ? null : Number(row.amount_minor),
       currency: row.currency,
       attemptCount: Number(row.attempt_count),
-      availableActions: this.parsePaymentAvailableActions(
-        row.available_actions,
-      ),
+      pendingOperation: row.pending_operation ?? null,
       recoveryState: row.recovery_state ?? null,
       lastRecoveryAction: row.last_recovery_action ?? null,
       updatedAt: this.toIsoString(row.updated_at),
@@ -1184,6 +1253,68 @@ export class BillingSettlementRepository {
         ),
       )
       .filter((invoice) => invoice.tenantId === tenantId);
+  }
+
+  /** The invoice this tenant already has for exactly this period. */
+  async findInvoiceForPeriod(
+    invoice: Pick<
+      StoredTenantInvoiceRecord,
+      "tenantId" | "periodStart" | "periodEnd"
+    >,
+  ): Promise<StoredTenantInvoiceRecord | null> {
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      `SELECT record FROM billing.phase1_tenant_invoices
+        WHERE tenant_id = $1 AND period_start = $2 AND period_end = $3
+        ORDER BY created_at, invoice_id
+        LIMIT 1`,
+      [invoice.tenantId, invoice.periodStart, invoice.periodEnd],
+    );
+    return result.rows[0]
+      ? this.parseRecord<StoredTenantInvoiceRecord>(
+          result.rows[0].record,
+          "billing.phase1_tenant_invoices",
+        )
+      : null;
+  }
+
+  /** Which of these orders already are on one of this tenant's invoices. */
+  async listInvoicedOrderIds(
+    tenantId: string,
+    orderIds: readonly string[],
+    executor: Pick<DatabaseService, "query"> = this.databaseService!,
+  ): Promise<string[]> {
+    const result = await executor.query<{ order_id: string }>(
+      `SELECT DISTINCT line->>'orderId' AS order_id
+         FROM billing.phase1_tenant_invoices AS invoices
+        CROSS JOIN LATERAL jsonb_array_elements(invoices.record->'lines') AS line
+        WHERE invoices.tenant_id = $1 AND line->>'orderId' = ANY($2::text[])`,
+      [tenantId, orderIds],
+    );
+    return result.rows.map((row) => row.order_id);
+  }
+
+  /**
+   * Saves a new invoice. Saves nothing and returns false when one of its orders
+   * is on any invoice of this tenant, for the same period or another one. The
+   * lock makes requests on any API instance decide in turn.
+   */
+  async createInvoiceIfAbsent(
+    invoice: StoredTenantInvoiceRecord,
+  ): Promise<boolean> {
+    return this.databaseService!.withTransaction(async (client) => {
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [`tenant-invoice:${invoice.tenantId}`],
+      );
+      const invoiced = await this.listInvoicedOrderIds(
+        invoice.tenantId,
+        invoice.lines.map((line) => line.orderId),
+        client,
+      );
+      if (invoiced.length > 0) return false;
+      await this.persistChanges({ tenantInvoices: [invoice] }, client);
+      return true;
+    });
   }
 
   async findInvoiceForMail(tenantId: string, invoiceId: string) {
@@ -1573,6 +1704,31 @@ export class BillingSettlementRepository {
     );
   }
 
+  // The completion event contains the partner identifiers, but the original
+  // fare quote remains on the order. Use that record on both warm and cold reads.
+  async hasReferralBooking(trip: LiveSettlementTripRecord): Promise<boolean> {
+    if (!this.isEnabled()) return false;
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      "SELECT record FROM ops.phase1_owned_orders WHERE order_id = $1",
+      [trip.orderId],
+    );
+    if (!result.rows[0]) return false;
+    const order = this.parseRecord<OwnedOrderRecord>(
+      result.rows[0].record,
+      "ops.phase1_owned_orders",
+    );
+    return (
+      order.orderId === trip.orderId &&
+      order.orderSource === trip.orderSource &&
+      order.businessDispatchSubtype === trip.businessDispatchSubtype &&
+      order.tenantId === trip.tenantId &&
+      order.partnerId === trip.partnerId &&
+      order.partnerProgramId === trip.partnerProgramId &&
+      order.partnerEntrySlug === trip.partnerEntrySlug &&
+      hasReferralQuote(order)
+    );
+  }
+
   async listLiveCompletedTenantTrips(
     tenantId: string,
     periodStart: string,
@@ -1591,14 +1747,17 @@ export class BillingSettlementRepository {
         INNER JOIN ops.phase1_owned_orders AS orders
           ON orders.order_id = tasks.order_id
         WHERE tasks.status = 'completed'
-          AND ${LIVE_TASK_COMPLETED_AT_ISO_UTC_PREDICATE_SQL}
+          AND ${VALID_COMPLETION}
           AND COALESCE(orders.record->>'tenantId', '') = $1
           AND COALESCE(orders.record->>'serviceBucket', '') = 'business_dispatch'
-          AND ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} >= $2
-          AND ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} <= $3
-        ORDER BY ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} DESC, orders.order_id ASC
+          AND ${completionBetween(2, 3)}
+        ORDER BY ${UTC_COMPLETION} DESC, orders.order_id ASC
       `,
-      [tenantId, periodStart, periodEnd],
+      [
+        tenantId,
+        new Date(periodStart).toISOString(),
+        new Date(periodEnd).toISOString(),
+      ],
     );
 
     return result.rows.map((row) => {
@@ -1630,6 +1789,7 @@ export class BillingSettlementRepository {
         partnerId: order.partnerId,
         partnerProgramId: order.partnerProgramId,
         partnerEntrySlug: order.partnerEntrySlug,
+        referralAttributed: hasReferralQuote(order),
         eligibilityVerificationId: order.eligibilityVerificationId,
         issuerAuthorizationRef: order.issuerAuthorizationRef,
         benefitReference: order.benefitReference,
@@ -1658,13 +1818,13 @@ export class BillingSettlementRepository {
     }>(
       `
         SELECT DISTINCT
-          substring(${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} FROM 1 FOR 7)
+          substring(${UTC_COMPLETION} FROM 1 FOR 7)
             AS period_month
         FROM ops.phase1_driver_tasks AS tasks
         INNER JOIN ops.phase1_owned_orders AS orders
           ON orders.order_id = tasks.order_id
         WHERE tasks.status = 'completed'
-          AND ${LIVE_TASK_COMPLETED_AT_ISO_UTC_PREDICATE_SQL}
+          AND ${VALID_COMPLETION}
           AND COALESCE(orders.record->>'tenantId', '') = $1
           AND COALESCE(orders.record->>'serviceBucket', '') = 'business_dispatch'
           AND COALESCE(orders.record->>'orderSource', '')
@@ -1687,10 +1847,10 @@ export class BillingSettlementRepository {
     entrySlug: string,
   ): Promise<string[]> {
     const result = await this.databaseService!.query<{ period_month: string }>(
-      `SELECT DISTINCT substring(${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} FROM 1 FOR 7) AS period_month
+      `SELECT DISTINCT substring(${UTC_COMPLETION} FROM 1 FOR 7) AS period_month
        FROM ops.phase1_driver_tasks AS tasks
        INNER JOIN ops.phase1_owned_orders AS orders ON orders.order_id = tasks.order_id
-       WHERE tasks.status = 'completed' AND ${LIVE_TASK_COMPLETED_AT_ISO_UTC_PREDICATE_SQL}
+       WHERE tasks.status = 'completed' AND ${VALID_COMPLETION}
          AND COALESCE(orders.record->>'tenantId', '') = $1
          AND COALESCE(orders.record->>'partnerEntrySlug', '') = $2
          AND COALESCE(orders.record->>'serviceBucket', '') = 'business_dispatch'`,
@@ -1716,14 +1876,13 @@ export class BillingSettlementRepository {
         INNER JOIN ops.phase1_owned_orders AS orders
           ON orders.order_id = tasks.order_id
         WHERE tasks.status = 'completed'
-          AND ${LIVE_TASK_COMPLETED_AT_ISO_UTC_PREDICATE_SQL}
+          AND ${VALID_COMPLETION}
           AND COALESCE(tasks.record->>'driverId', '') <> ''
           AND COALESCE(orders.record->>'serviceBucket', '') = 'business_dispatch'
-          AND ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} >= $1
-          AND ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} <= $2
-        ORDER BY ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} DESC
+          AND ${completionBetween(1, 2)}
+        ORDER BY ${UTC_COMPLETION} DESC, orders.order_id ASC
       `,
-      [periodStart, periodEnd],
+      [new Date(periodStart).toISOString(), new Date(periodEnd).toISOString()],
     );
 
     return this.mapLiveSettlementTrips(result.rows);
@@ -1747,14 +1906,17 @@ export class BillingSettlementRepository {
         INNER JOIN ops.phase1_owned_orders AS orders
           ON orders.order_id = tasks.order_id
         WHERE tasks.status = 'completed'
-          AND ${LIVE_TASK_COMPLETED_AT_ISO_UTC_PREDICATE_SQL}
+          AND ${VALID_COMPLETION}
           AND COALESCE(tasks.record->>'driverId', '') = $1
           AND COALESCE(orders.record->>'serviceBucket', '') = 'business_dispatch'
-          AND ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} >= $2
-          AND ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} <= $3
-        ORDER BY ${LIVE_TASK_COMPLETED_AT_ISO_UTC_SQL} DESC
+          AND ${completionBetween(2, 3)}
+        ORDER BY ${UTC_COMPLETION} DESC, orders.order_id ASC
       `,
-      [driverId, periodStart, periodEnd],
+      [
+        driverId,
+        new Date(periodStart).toISOString(),
+        new Date(periodEnd).toISOString(),
+      ],
     );
 
     return this.mapLiveSettlementTrips(result.rows);
@@ -2162,6 +2324,7 @@ export class BillingSettlementRepository {
         partnerId: order.partnerId,
         partnerProgramId: order.partnerProgramId,
         partnerEntrySlug: order.partnerEntrySlug,
+        referralAttributed: hasReferralQuote(order),
         eligibilityVerificationId: order.eligibilityVerificationId,
         issuerAuthorizationRef: order.issuerAuthorizationRef,
         benefitReference: order.benefitReference,
@@ -2267,56 +2430,6 @@ export class BillingSettlementRepository {
           currency,
           amountMinor: Number(amountMinor),
         };
-  }
-
-  private parsePaymentAvailableActions(
-    value: unknown,
-  ): ResourceActionDescriptor[] {
-    if (!Array.isArray(value)) {
-      return [];
-    }
-
-    return value.flatMap((candidate) => {
-      if (
-        !candidate ||
-        typeof candidate !== "object" ||
-        typeof (candidate as { action?: unknown }).action !== "string" ||
-        typeof (candidate as { enabled?: unknown }).enabled !== "boolean"
-      ) {
-        return [];
-      }
-      const descriptor = candidate as {
-        action: string;
-        enabled: boolean;
-        disabledReasonCode?: unknown;
-        requiresReason?: unknown;
-        riskLevel?: unknown;
-      };
-      const action = descriptor.action.trim();
-      const normalizedAction = action.toLowerCase().replace(/[-\s]+/g, "_");
-      const riskLevel = descriptor.riskLevel;
-      if (
-        !action ||
-        normalizedAction === "mark_paid" ||
-        !["low", "medium", "high"].includes(String(riskLevel))
-      ) {
-        return [];
-      }
-
-      return [
-        {
-          action,
-          enabled: descriptor.enabled,
-          riskLevel: riskLevel as ResourceActionDescriptor["riskLevel"],
-          ...(typeof descriptor.disabledReasonCode === "string"
-            ? { disabledReasonCode: descriptor.disabledReasonCode }
-            : {}),
-          ...(typeof descriptor.requiresReason === "boolean"
-            ? { requiresReason: descriptor.requiresReason }
-            : {}),
-        },
-      ];
-    });
   }
 
   private mapPaymentRecoveryCommand(

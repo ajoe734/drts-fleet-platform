@@ -19,7 +19,7 @@ const plan = generateConfig(root);
 const checked = validateConfig(root, plan);
 ```
 
-1. runner 建立獨占的 `0700` 目錄，使用無符號連結的絕對路徑。路徑各段只用 ASCII 英數、點、底線及連字號，禁止空段、`.` 和 `..`。含 `/run/asterisk.ctl` 的全長須小於 108 bytes。將已核准的套件解到其下，頂層只有 `opt`。#3866 套件只有 41 個模組，以 43 或 44 個模組清單建置的套件也缺後來加入的模組。[清單更新](#模組清單更新為-45-個)後，這些套件都會被第 3 步拒絕，須改用新清單重建的套件。原包、manifest、timerfd 與其餘 ELF 的來源及內容核對仍按固定套件預檢執行。
+1. runner 建立獨占的 `0700` 目錄，使用無符號連結的絕對路徑。路徑各段只用 ASCII 英數、點、底線及連字號，禁止空段、`.` 和 `..`。含 `/run/asterisk.ctl` 的全長須小於 108 bytes。將已核准的套件解到其下，頂層只有 `opt`。#3866 套件只有 41 個模組，以 43 或 44 個模組清單建置的套件也缺後來加入的模組。[清單更新](#模組清單更新為-45-個)後，這些套件都會被第 3 步拒絕，須改用目前固定的 45 模組套件。原包、manifest、timerfd 與其餘 ELF 的來源及內容核對依 [sip-ua-spike 的固定套件](../sip-ua-spike/README.md#固定套件)執行。
 2. `generateConfig(root)` 可重複產生可序列化的計畫。`requiredFiles` 為 daemon、manifest、3 個版本化函式庫與 45 個模組。`libraryLinks` 列出另外 3 個相對連結。模組沿用 [PBX catalog](../../../../infra/gcp/voice-pbx/lib/constants.ts) 的 42 個上游、2 個 DRTS 模組，加上 `res_timing_timerfd.so`。只允許這些模組在該次 staging 的目錄 autoload。
 3. `validateConfig(root, plan)` 在注入憑證前逐一比對完整計畫與模板文字，拒絕額外欄位、指令、重複段落或其他路徑。唯讀檢查目錄、檔案類型、非空、連結、daemon 執行位及實際模組集合。不讀檔案內容或環境變數，不驗 ELF 載入能力。失敗即拋錯並停止，檔案系統錯誤只對外記錄代碼。成功後只使用新回傳的 `checked`。
 4. 解包及第 1 步的來源核對完成後，runner 在獨占期間、啟動 PBX 之前執行下列入口，不再手動建立目錄或寫入設定。[`apply-config.mjs`](./apply-config.mjs) 自行產生計畫並重跑第 2、3 步，通過後才依 `checked` 以 `directoryMode` 建立 `createDirectories`，以 `fileMode` 獨占建立七份 `templates`（路徑都相對於 root）。不覆寫、不跟隨連結。主配置使用該次獨立的 run、log、spool、DB 等目錄。
@@ -197,6 +197,8 @@ Worker 以 `POST /ari/channels/{id}/dial` 撥席位。缺少這個模組時 ARI 
 
 合併後把完整 SHA 與新套件雜湊回報 `VOICE-E2E-ASTERISK-001`、`VOICE-E2E-SCENARIO-001`、`VOICE-E2E-FAULT-001`、`VOICE-E2E-LIVE-PROVIDER-001` 與 `VCS-TELEPHONY-001`，並通知原卡 `VCS-LANGGEOQA-001`。這些卡須改用新套件，因為舊套件會被新的固定值拒絕。原卡已登錄的驗收證據綁定舊候選，不改寫。
 
+上列三節的「歷史套件與現行鎖檔」是各卡當時的狀態。`DEV-FIX-F67FD1B21A3A1F91` 起，`sip-ua-spike` 與本目錄的 `no-return-evidence.mjs` 都改為固定這個 45 模組套件，並拒絕 #3866 的 41 模組套件，見[換用紀錄](../sip-ua-spike/README.md#dev-fix-f67fd1b21a3a1f91-換用-45-模組套件)。下方各節的離線紀錄早於這次更換，當時的測試資料使用 #3866 套件的雜湊。
+
 ## 寫入入口的離線核對
 
 `VOICE-E2E-SIP-UA-SPIKE-001-DEV-9` 從 `dev` 的 `e16eee0b5` 開始，新增 [`apply-config.mjs`](./apply-config.mjs)。
@@ -280,13 +282,13 @@ timeout 15s node "$d/no-return-evidence.mjs" "$run_dir" "$VOICE_SPIKE_CANDIDATE_
 只記以下欄位，字串與鍵使用無空白的 ASCII 文字，雜湊用小寫十六進位。
 原腳本沒有持久化這份紀錄，**只有舊 run 目錄不能通過**。須在該次執行時留存以下觀測值，不能從待驗檔案回填期望值。
 
-| JSON 欄位                                                             | 來源與判定                                                                                                                                                                                             |
-| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `candidate_sha`、`ua_version`                                         | 實際乾淨 checkout 的 `head` 須與授權的 40 碼 SHA 相同。runner 保留實際 PJSUA2 版本，與 `caller.configure` 的 `2.17` 相符。                                                                             |
-| `pbx_package_sha256`、`pbx_package_manifest_sha256`、`timerfd_sha256` | runner 在 staging 前分別量測原包、manifest 和 timerfd ELF。三者須符合[固定套件預檢 #3866](../../../../docs/04-uat/evidence/voice-sip-ua-preflight.md#固定套件與拒絕條件)。離線比對紀錄不證明實際載入。 |
-| `mode`、`peer_options`                                                | 實際模式為 `no-return`，peer 參數為 `["--no-return"]`。這是 `pbx_peer.py` 令 `collect_media` 抑制回送的精確條件。                                                                                      |
-| `caller_status`、`peer_status`、`capture_status`                      | 保留 shell 取得的數字 1、0、0。外層 timeout、訊號或其他失敗均拒絕。                                                                                                                                    |
-| `file_sha256`                                                         | 由 runner 在產物關閉時獨立封存以下九個原始檔的檔名到 SHA-256 對照，重跑時逐一比對檔案內容。                                                                                                            |
+| JSON 欄位                                                             | 來源與判定                                                                                                                                                                                    |
+| --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `candidate_sha`、`ua_version`                                         | 實際乾淨 checkout 的 `head` 須與授權的 40 碼 SHA 相同。runner 保留實際 PJSUA2 版本，與 `caller.configure` 的 `2.17` 相符。                                                                    |
+| `pbx_package_sha256`、`pbx_package_manifest_sha256`、`timerfd_sha256` | runner 在 staging 前分別量測原包、manifest 和 timerfd ELF。三者須符合[目前固定的 45 模組套件](../sip-ua-spike/README.md#固定套件)，#3866 的 41 模組套件會被拒絕。離線比對紀錄不證明實際載入。 |
+| `mode`、`peer_options`                                                | 實際模式為 `no-return`，peer 參數為 `["--no-return"]`。這是 `pbx_peer.py` 令 `collect_media` 抑制回送的精確條件。                                                                             |
+| `caller_status`、`peer_status`、`capture_status`                      | 保留 shell 取得的數字 1、0、0。外層 timeout、訊號或其他失敗均拒絕。                                                                                                                           |
+| `file_sha256`                                                         | 由 runner 在產物關閉時獨立封存以下九個原始檔的檔名到 SHA-256 對照，重跑時逐一比對檔案內容。                                                                                                   |
 
 - `caller.log` 須恰有一行完整的 `duplex media: timeout`，以 LF 結束。這是 `caller.run` 在七秒等待失敗後走 `finally` 的路徑。`run-hosted.sh` 合併 stdout 和 stderr，因此逾時行之前或之後可以有一組從第一行開始、依序出現的 PJSUA2 2.17 初始化訊息。核對時間格式、來源欄位、縮排及訊息全文，只接受下方列出的 POSIX 預設建置輸出。整份原檔都計入雜湊。
 - 逾時路徑沒有 `ua.json`、`ua-return.wav` 或 baseline 的 `summary.json`，混入即拒絕。Call-ID 雜湊來自單一 SIP dialog，無法由這些資料另證 UA 內部 RX callback 的內容。

@@ -129,6 +129,7 @@ async function sendNoticeFrame(
   sessionId: string,
   frame: Uint8Array,
   signal: AbortSignal,
+  fence?: PbxPlaybackFence,
 ): Promise<void> {
   signal.throwIfAborted();
   await new Promise<void>((resolve, reject) => {
@@ -145,6 +146,7 @@ async function sendNoticeFrame(
         frame,
         () => finish(),
         () => finish(new Error("pbx_notice_frame_discarded")),
+        fence,
       );
     } catch (error) {
       finish(error);
@@ -291,6 +293,7 @@ async function runNoticeConsent(
         sessionId,
         audio.subarray(offset, offset + optimalFrameSize),
         playbackSignal,
+        fence,
       );
     }
     const boundary = await gateway.awaitRecordingNoticeBoundary(
@@ -578,6 +581,7 @@ async function playRecordedDisclosure(
         sessionId,
         audio.subarray(offset, offset + optimalFrameSize),
         bounded,
+        fence,
       );
     }
     const end = await gateway.awaitRecordingNoticeBoundary(

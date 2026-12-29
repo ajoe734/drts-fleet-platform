@@ -1,5 +1,5 @@
 import { Injectable, Logger, Optional } from "@nestjs/common";
-import { Client } from "pg";
+import { Client, type PoolClient } from "pg";
 
 import type {
   FilingPackageRecord,
@@ -126,7 +126,13 @@ export class ReportingFilingRepository {
     client.release();
   }
 
-  async enqueueMultiTaxiTripExportJob(job: StoredReportJobRecord): Promise<{
+  async enqueueMultiTaxiTripExportJob(
+    job: StoredReportJobRecord,
+    beforeCommit?: (
+      existing: StoredReportJobRecord | null,
+      client: PoolClient,
+    ) => Promise<void>,
+  ): Promise<{
     job: StoredReportJobRecord;
     idempotentReplay: boolean;
   }> {
@@ -193,6 +199,7 @@ export class ReportingFilingRepository {
           ],
         );
       }
+      await beforeCommit?.(existing, client);
       await client.query("COMMIT");
       client.release();
       return { job: existing ?? job, idempotentReplay: Boolean(existing) };

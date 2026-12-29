@@ -1,5 +1,4 @@
 import {
-  VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
   parseVoiceProviderToolCall,
   type DurableApplicationEvent,
   type VoiceToolExecutionResult,
@@ -7,12 +6,22 @@ import {
 } from "@drts/contracts";
 import { VoiceMediaProviderError } from "../../media-provider";
 import {
+  BookingTimingIntentTracker,
+  type BookingTimingSpeechMetadata,
+} from "./booking-timing-intent";
+import {
+  buildMainDialogueSystemInstructions,
+  type VoiceClock,
+} from "./current-time-context";
+import {
+  isSupportedOpenAiRealtimeGaModelId,
   OPENAI_REALTIME_DOCS_REF,
   OPENAI_REALTIME_GA_MODEL_ID,
   toOpenAiRealtimeGaAudioFormat,
   type NativeVoiceProfile,
   type OpenAiRealtimeGaClientEvent,
   type OpenAiRealtimeGaInputTranscription,
+  type OpenAiRealtimeGaModelId,
   type OpenAiRealtimeGaServerEvent,
   type OpenAiRealtimeGaSessionConfig,
 } from "./types";
@@ -114,6 +123,10 @@ export interface OpenAiRealtimeDuplexSessionOptions {
    * (every composition caller today -- no native-voice provider account is
    * verified yet, UV-EXEC-027/028) keeps the static enum, unchanged. */
   availableVerificationMethods?: readonly VoiceVerificationMethod[];
+  /** Optional clock invoked on each `connect()` / `reconnect()` and
+   * `requestResponse()` to inject current `Asia/Taipei` time context. Never
+   * used for isolated confirmation decisions. Defaults to `() => new Date()`. */
+  now?: VoiceClock;
 }
 
 export const DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE: NativeVoiceProfile = {
@@ -135,6 +148,28 @@ export const DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE: NativeVoiceProfile = {
   supportedLanguages: ["zh-TW", "en-mixed"],
   unverifiedLanguages: ["nan-TW", "hak-TW"],
 };
+
+export function createOpenAiRealtimeDuplexProfile(
+  modelId: OpenAiRealtimeGaModelId = OPENAI_REALTIME_GA_MODEL_ID,
+  overrides?: Partial<
+    Omit<
+      NativeVoiceProfile,
+      "candidateId" | "provider" | "modelId" | "protocolVersion"
+    >
+  >,
+): NativeVoiceProfile {
+  if (!isSupportedOpenAiRealtimeGaModelId(modelId)) {
+    throw new NativeVoiceSessionError(
+      "NATIVE_VOICE_UNSUPPORTED_MODEL",
+      `Unsupported OpenAI Realtime GA model '${String(modelId)}'.`,
+    );
+  }
+  return {
+    ...DEFAULT_OPENAI_REALTIME_DUPLEX_PROFILE,
+    ...overrides,
+    modelId,
+  };
+}
 
 /** Bounds `seenEventIds` so a long-lived call cannot grow it forever; a
  * replayed event this far back is no longer distinguishable from a fresh
@@ -212,6 +247,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
   private readonly availableVerificationMethods:
     | readonly VoiceVerificationMethod[]
     | undefined;
+  private readonly now: VoiceClock;
   /** Queued application events a transport gap (not yet connected, or
    * between reconnects) prevented from being sent immediately -- flushed as
    * soon as a new transport opens, instead of being dropped (VCS-OPENAI-001
@@ -250,6 +286,20 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
    * `input_audio_buffer.speech_started`, consumed at the matching
    * `speech_stopped` to finalize a `NativeVoiceInputUtteranceRef`. */
   private readonly pendingUtteranceStarts = new Map<string, number>();
+  private readonly bookingTimingIntent = new BookingTimingIntentTracker();
+  private timingUtteranceSeq = 0;
+  private timingSpeechStartSeq = 0;
+  private timingSpeechStopSeq = 0;
+  private readonly timingUtterancesByItem = new Map<
+    string,
+    {
+      seq: number;
+      audioStartMs?: number;
+      audioEndMs?: number;
+      startOrder?: number;
+      stopOrder?: number;
+    }
+  >();
   private inputSequenceCounter = 0;
 
   /** The established (open, promoted) transport -- `undefined` until a
@@ -310,10 +360,10 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.callerLegId = options.callerLegId ?? "";
     this.getPlaybackSequence = options.getPlaybackSequence ?? (() => 0);
     this.availableVerificationMethods = options.availableVerificationMethods;
+    this.now = options.now ?? (() => new Date());
     this.sessionConfig = {
       type: "realtime",
       output_modalities: ["audio"],
-      instructions: VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
       tools: getRealtimeVoiceTools(
         this.availableVerificationMethods
           ? {
@@ -385,6 +435,15 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           modelId: this.profile.modelId,
           docs: OPENAI_REALTIME_DOCS_REF,
         },
+      );
+    }
+    if (
+      this.profile.protocolVersion !== "ga" ||
+      !isSupportedOpenAiRealtimeGaModelId(this.profile.modelId)
+    ) {
+      throw new NativeVoiceSessionError(
+        "NATIVE_VOICE_UNSUPPORTED_MODEL",
+        `Unsupported OpenAI Realtime GA model '${String(this.profile.modelId)}' (protocol '${String(this.profile.protocolVersion)}').`,
       );
     }
     if (!this.authorizationToken || !this.authorizationToken.trim()) {
@@ -471,6 +530,9 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.correctionAttempted = false;
     this.utteranceRefs.length = 0;
     this.pendingUtteranceStarts.clear();
+    this.timingUtterancesByItem.clear();
+    this.timingSpeechStartSeq = 0;
+    this.timingSpeechStopSeq = 0;
     // Event IDs (including session.created) belong to one socket. Response
     // and submitted call replay fences remain session-wide.
     this.seenEventIds.length = 0;
@@ -579,6 +641,8 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         }
         this.transport = transport;
         try {
+          const instructions = buildMainDialogueSystemInstructions(this.now);
+          this.sessionConfig = { ...this.sessionConfig, instructions };
           this.sendClientEvent({
             type: "session.update",
             session: this.sessionConfig,
@@ -621,6 +685,9 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           this.interruptedResponseId = null;
           this.transcription?.abort();
           this.pendingUtteranceStarts.clear();
+          this.timingUtterancesByItem.clear();
+          this.timingSpeechStartSeq = 0;
+          this.timingSpeechStopSeq = 0;
           this.emit({ kind: "ended", reason: "closed_by_provider" });
           return;
         }
@@ -666,6 +733,9 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     this.interruptedResponseId = null;
     this.transcription?.abort();
     this.pendingUtteranceStarts.clear();
+    this.timingUtterancesByItem.clear();
+    this.timingSpeechStartSeq = 0;
+    this.timingSpeechStopSeq = 0;
     try {
       transport.close(1000, "transport_error");
     } catch {
@@ -708,7 +778,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       response: {
         ...(promptRef ? { metadata: { prompt_ref: promptRef } } : {}),
         output_modalities: ["audio"],
-        instructions: VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
+        instructions: buildMainDialogueSystemInstructions(this.now),
         tools: getRealtimeVoiceTools(
           this.availableVerificationMethods
             ? {
@@ -992,6 +1062,11 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
   terminate(reason: NativeVoiceEndedReason = "closed_by_caller"): void {
     if (this.terminated) return;
     this.terminated = true;
+    this.bookingTimingIntent.reset();
+    this.timingUtteranceSeq = 0;
+    this.timingSpeechStartSeq = 0;
+    this.timingSpeechStopSeq = 0;
+    this.timingUtterancesByItem.clear();
     this.transcription?.abort();
     const transport = this.transport;
     this.transport = undefined;
@@ -1114,6 +1189,55 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     }
   }
 
+  private ensureTimingUtterance(itemId: string): {
+    seq: number;
+    audioStartMs?: number;
+    audioEndMs?: number;
+    startOrder?: number;
+    stopOrder?: number;
+  } {
+    let entry = this.timingUtterancesByItem.get(itemId);
+    if (!entry) {
+      entry = { seq: ++this.timingUtteranceSeq };
+      this.timingUtterancesByItem.set(itemId, entry);
+    }
+    return entry;
+  }
+
+  private toSpeechTiming(entry: {
+    audioStartMs?: number;
+    audioEndMs?: number;
+    startOrder?: number;
+    stopOrder?: number;
+  }): BookingTimingSpeechMetadata {
+    return {
+      ...(entry.audioStartMs !== undefined
+        ? { audioStartMs: entry.audioStartMs }
+        : {}),
+      ...(entry.audioEndMs !== undefined
+        ? { audioEndMs: entry.audioEndMs }
+        : {}),
+      ...(entry.startOrder !== undefined
+        ? { startOrder: entry.startOrder }
+        : {}),
+      ...(entry.stopOrder !== undefined ? { stopOrder: entry.stopOrder } : {}),
+    };
+  }
+
+  private syncTimingUtterance(entry: {
+    seq: number;
+    audioStartMs?: number;
+    audioEndMs?: number;
+    startOrder?: number;
+    stopOrder?: number;
+  }): void {
+    this.bookingTimingIntent.updateUtteranceTiming(
+      entry.seq,
+      this.toSpeechTiming(entry),
+      this.connectGeneration,
+    );
+  }
+
   private handleRawMessage(data: unknown): void {
     if (typeof data !== "string") return;
     let event: OpenAiRealtimeGaServerEvent;
@@ -1222,6 +1346,17 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       }
       case "response.output_audio.delta": {
         if (!this.checkActiveResponse(event)) return;
+        const audio =
+          typeof event.delta === "string"
+            ? base64ToBytes(event.delta)
+            : new Uint8Array(0);
+        if (
+          audio.byteLength > 0 &&
+          this.confirmation?.responseId !== event.response_id &&
+          this.interruptedResponseId !== event.response_id
+        ) {
+          this.bookingTimingIntent.noteModelAudio();
+        }
         this.emit({
           kind: "audio_output",
           responseId: event.response_id,
@@ -1229,7 +1364,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           outputIndex: event.output_index,
           contentIndex: event.content_index,
           sequence: ++this.audioSequence,
-          audio: base64ToBytes(event.delta),
+          audio,
         });
         return;
       }
@@ -1312,6 +1447,25 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           pending.proposal = proposal;
           return;
         }
+        if (this.interruptedResponseId === event.response_id) {
+          if (this.bookingTimingIntent.wouldBlockToolCall(parsed.data)) {
+            return;
+          }
+        } else {
+          const timingClarification = this.bookingTimingIntent.checkToolCall(
+            parsed.data,
+            id,
+          );
+          if (timingClarification) {
+            this.trackPendingToolCall(id, true);
+            if (this.argumentRecovery === "idle")
+              this.argumentRecovery = "pending";
+            this.sendArgumentRecovery(() =>
+              this.sendFunctionOutput(id, timingClarification),
+            );
+            return;
+          }
+        }
         this.argumentRecovery = "suppressed";
         this.correctionAttempted = false;
         this.trackPendingToolCall(id);
@@ -1320,6 +1474,24 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       }
       case "conversation.item.input_audio_transcription.completed": {
         if (!this.supportsInputTranscript) return;
+        const timing =
+          typeof event.item_id === "string" && event.item_id.length > 0
+            ? this.ensureTimingUtterance(event.item_id)
+            : undefined;
+        this.bookingTimingIntent.recordUtterance(
+          event.transcript,
+          timing?.seq,
+          event.content_index,
+          timing !== undefined
+            ? {
+                epoch: this.connectGeneration,
+                speechTiming: this.toSpeechTiming(timing),
+              }
+            : {
+                epoch: this.connectGeneration,
+                positioned: false,
+              },
+        );
         this.emit({
           kind: "input_transcript",
           itemId: event.item_id,
@@ -1329,6 +1501,20 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       }
       case "conversation.item.input_audio_transcription.failed": {
         if (!this.supportsInputTranscript) return;
+        const timing =
+          typeof event.item_id === "string" && event.item_id.length > 0
+            ? this.ensureTimingUtterance(event.item_id)
+            : undefined;
+        if (timing !== undefined) {
+          this.bookingTimingIntent.recordUtterancePartFailure(
+            timing.seq,
+            event.content_index,
+            {
+              epoch: this.connectGeneration,
+              speechTiming: this.toSpeechTiming(timing),
+            },
+          );
+        }
         this.emit({
           kind: "error",
           code: "voice_input_transcription_failed",
@@ -1356,17 +1542,20 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         if (pending && pending.responseId === responseId) {
           const proposal = pending.proposal;
           const output = event.response.output;
+          const nonReasoningOutput = Array.isArray(output)
+            ? output.filter((item) => item?.type !== "reasoning")
+            : [];
           if (
             event.response.status === "completed" &&
             proposal &&
             !pending.ambiguous &&
             Array.isArray(output) &&
-            output.length === 1 &&
-            output[0]?.type === "function_call" &&
-            output[0].id === proposal.itemId &&
-            output[0].call_id === proposal.callId &&
-            output[0].name === proposal.proposal.name &&
-            output[0].arguments === pending.arguments &&
+            nonReasoningOutput.length === 1 &&
+            nonReasoningOutput[0]?.type === "function_call" &&
+            nonReasoningOutput[0].id === proposal.itemId &&
+            nonReasoningOutput[0].call_id === proposal.callId &&
+            nonReasoningOutput[0].name === proposal.proposal.name &&
+            nonReasoningOutput[0].arguments === pending.arguments &&
             (!event.response.metadata ||
               event.response.metadata.confirmation_request_id ===
                 pending.requestId) &&
@@ -1447,9 +1636,39 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           event.item_id,
           this.getPlaybackSequence(),
         );
+        if (typeof event.item_id === "string" && event.item_id.length > 0) {
+          const timing = this.ensureTimingUtterance(event.item_id);
+          if (timing.startOrder === undefined) {
+            timing.startOrder = ++this.timingSpeechStartSeq;
+          }
+          if (
+            timing.audioStartMs === undefined &&
+            typeof event.audio_start_ms === "number" &&
+            Number.isFinite(event.audio_start_ms) &&
+            event.audio_start_ms >= 0
+          ) {
+            timing.audioStartMs = event.audio_start_ms;
+          }
+          this.syncTimingUtterance(timing);
+        }
         this.emit({ kind: "input_speech_started", itemId: event.item_id });
         return;
       case "input_audio_buffer.speech_stopped":
+        if (typeof event.item_id === "string" && event.item_id.length > 0) {
+          const timing = this.ensureTimingUtterance(event.item_id);
+          if (timing.stopOrder === undefined) {
+            timing.stopOrder = ++this.timingSpeechStopSeq;
+          }
+          if (
+            timing.audioEndMs === undefined &&
+            typeof event.audio_end_ms === "number" &&
+            Number.isFinite(event.audio_end_ms) &&
+            event.audio_end_ms >= 0
+          ) {
+            timing.audioEndMs = event.audio_end_ms;
+          }
+          this.syncTimingUtterance(timing);
+        }
         this.recordUtteranceRef(event.item_id);
         this.emit({ kind: "input_speech_stopped", itemId: event.item_id });
         return;

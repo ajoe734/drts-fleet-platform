@@ -366,9 +366,7 @@ function makeStatefulDomainStack(options?: {
       ) {
         const hit = confirmations
           .filter(
-            (c) =>
-              c.voiceSessionId === params[0] &&
-              c.proposalId === params[1],
+            (c) => c.voiceSessionId === params[0] && c.proposalId === params[1],
           )
           .at(-1);
         return {
@@ -383,6 +381,23 @@ function makeStatefulDomainStack(options?: {
         };
         return { rows: [], rowCount: 1 };
       }
+      if (sql.includes("FROM voice.line_binding")) {
+        return {
+          rows: [
+            {
+              line_binding_id: String(params[0] ?? "line-1"),
+              dnis: "0255501001",
+              brand_id: "brand-1",
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes("FROM admin.feature_flags")) {
+        return sql.includes("ANY($1")
+          ? { rows: [], rowCount: 0 }
+          : { rows: [{ enabled: false }], rowCount: 1 };
+      }
       return { rows: [], rowCount: 0 };
     },
   };
@@ -395,6 +410,7 @@ function makeStatefulDomainStack(options?: {
     ),
     findResourceScopeById: vi.fn(async () => ({
       scopeId: SCOPE_ID,
+      brandId: "brand-1",
       status: "active",
       version: 1,
       runtimeMapping: {

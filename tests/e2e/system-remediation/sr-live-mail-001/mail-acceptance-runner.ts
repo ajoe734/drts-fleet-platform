@@ -13,7 +13,11 @@ import {
   observeInvitationMailbox,
 } from "./mailbox-observer";
 import { observeBackgroundRetry } from "./retry-profile";
-import { observeDisclosedRetry } from "./retry-option-a";
+import {
+  observeDisclosedRetry,
+  preflightDisclosedRetry,
+  RetryEvidenceError,
+} from "./retry-option-a";
 import {
   prepareTaskInvitation,
   exerciseInvitationLifecycle,
@@ -480,10 +484,12 @@ export function mailExecutionErrorMessage(error: unknown): string {
     return new MailboxObservationError(error.stage).message;
   if (error instanceof ApprovalProfileError)
     return new ApprovalProfileError(error.stage).message;
+  if (error instanceof RetryEvidenceError)
+    return new RetryEvidenceError(error.stage, error.reason).message;
   return "Live mail execution failed; see recorded HTTP status and pending prerequisites.";
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   const outputPath = resolve(
     process.env.DRTS_LIVE_MAIL_EVIDENCE_PATH?.trim() ||
       ".artifacts/live-mail-acceptance/evidence-mail.json",
@@ -506,6 +512,12 @@ async function main(): Promise<void> {
     const retryVerified = retryDeliveryId
       ? await observeBackgroundRetry(config, retryDeliveryId, recorder)
       : false;
+    // The expiry probe revokes the only real expired invitation. Prove the
+    // retry evidence is readable first; a failure here has sent and changed
+    // nothing.
+    const retryTests = retryDeliveryId
+      ? undefined
+      : await preflightDisclosedRetry(config);
     const expiryVerified = await verifyExpiredInvitation(
       config,
       process.env,
@@ -522,10 +534,10 @@ async function main(): Promise<void> {
       approval: resolveApprovalHandler(config, process.env, recorder),
       expiryVerified,
       retryVerified,
-      ...(!retryDeliveryId
+      ...(retryTests
         ? {
             retryEvidence: (id: string, receipt: DeliveryReceipt) =>
-              observeDisclosedRetry(config, id, receipt, recorder),
+              observeDisclosedRetry(config, id, receipt, retryTests, recorder),
           }
         : {}),
       recorder,

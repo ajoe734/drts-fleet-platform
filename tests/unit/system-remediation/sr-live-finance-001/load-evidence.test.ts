@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -330,8 +330,11 @@ describe("SR-LIVE-FINANCE-001-DEV-2 evidence loader: input", () => {
 
   it("rejects unreadable, unparsable and non-object files without quoting them", () => {
     const marker = "do-not-echo-this-text";
+    // A directory in place of a receipt file fails to read for every user.
+    const unreadable = path.join(workDir, "unreadable-run");
+    mkdirSync(path.join(unreadable, "evidence.json"), { recursive: true });
     const cases = [
-      [workDir, "evidence_file_unreadable"],
+      [unreadable, "evidence_file_unreadable"],
       [writeEvidence(`${marker} {`), "evidence_json_invalid"],
       // Deep nesting overflows the evaluator's recursive scan.
       [

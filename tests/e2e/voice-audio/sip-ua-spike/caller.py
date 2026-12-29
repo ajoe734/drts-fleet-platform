@@ -105,7 +105,15 @@ def wait(endpoint, condition, stage, seconds, call=None, port=None):
     return round((time.monotonic() - start) * 1000)
 
 
-def configure(endpoint):
+def caller_ports(slot):
+    # The agent uses 15071 / 16004. The PBX has 16010..16019.
+    if type(slot) is not int or slot not in (0, 1, 2):
+        raise ValueError("invalid local caller slot")
+    return 15061 + slot, (16000, 16002, 16006)[slot]
+
+
+def configure(endpoint, *, slot=0):
+    sip_port, _ = caller_ports(slot)
     endpoint.libCreate()
     if endpoint.libVersion().full != UA_VERSION:
         raise ValueError("expected PJSUA2 2.17")
@@ -125,7 +133,7 @@ def configure(endpoint):
     endpoint.libInit(config)
     transport = pj.TransportConfig()
     transport.boundAddress = transport.publicAddress = "127.0.0.1"
-    transport.port = 15061
+    transport.port = sip_port
     transport_id = endpoint.transportCreate(pj.PJSIP_TRANSPORT_UDP, transport)
     endpoint.libStart()
     endpoint.audDevManager().setNullDev()
