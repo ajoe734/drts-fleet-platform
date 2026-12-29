@@ -892,4 +892,168 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker (
     resetTracker.recordUtterance("現在就要", 2, 0);
     expect(resetTracker.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
   });
+
+  it("keeps clarification when same-epoch utterance position is unknown and respects epochs (Codex 300ecb987f Finding 1)", () => {
+    // Unpositioned clue in same epoch keeps lock even if unlock has a higher rank
+    const unposClue = new BookingTimingIntentTracker();
+    unposClue.recordUtterance("現在就要", 1, 0, { epoch: 1, positioned: true });
+    unposClue.recordUtterance("明天", 2, 0, { epoch: 1, positioned: false });
+    unposClue.updateUtteranceOrders([[1, 1]], 1);
+    expect(unposClue.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    // Adding an unrelated timed utterance u3 must NOT let u1 jump past unpositioned u2
+    unposClue.updateUtteranceOrders(
+      [
+        [3, 1],
+        [1, 2],
+      ],
+      1,
+    );
+    expect(unposClue.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    // Once u2 is positioned newer than u1, still locked
+    unposClue.updateUtteranceOrders(
+      [
+        [3, 1],
+        [1, 2],
+        [2, 3],
+      ],
+      1,
+    );
+    expect(unposClue.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+    // Once u2 is positioned older than u1, unlocked
+    unposClue.updateUtteranceOrders(
+      [
+        [2, 1],
+        [3, 2],
+        [1, 3],
+      ],
+      1,
+    );
+    expect(unposClue.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
+
+    // Unpositioned unlock in same epoch does not unlock positioned clue until proven newer
+    const unposUnlock = new BookingTimingIntentTracker();
+    unposUnlock.recordUtterance("明天", 1, 0, { epoch: 1, positioned: true });
+    unposUnlock.updateUtteranceOrders([[1, 1]], 1);
+    unposUnlock.recordUtterance("現在就要", 2, 0, {
+      epoch: 1,
+      positioned: false,
+    });
+    expect(unposUnlock.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    unposUnlock.updateUtteranceOrders(
+      [
+        [2, 1],
+        [1, 2],
+      ],
+      1,
+    );
+    expect(unposUnlock.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    unposUnlock.updateUtteranceOrders(
+      [
+        [1, 1],
+        [2, 2],
+      ],
+      1,
+    );
+    expect(unposUnlock.checkToolCall(ON_DEMAND_CALL, "c3")).toBeNull();
+
+    // Newer epoch unlocks prior-epoch unpositioned clue
+    const nextEpoch = new BookingTimingIntentTracker();
+    nextEpoch.recordUtterance("明天", 1, 0, { epoch: 1, positioned: false });
+    expect(nextEpoch.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    nextEpoch.recordUtterance("現在就要", 2, 0, { epoch: 2, positioned: true });
+    nextEpoch.updateUtteranceOrders([[2, 1]], 2);
+    expect(nextEpoch.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+
+    // Reset clears epoch and unpositioned tracking
+    nextEpoch.reset();
+    nextEpoch.recordUtterance("明天", 1, 0);
+    nextEpoch.recordUtterance("現在就要", 2, 0);
+    expect(nextEpoch.checkToolCall(ON_DEMAND_CALL, "c3")).toBeNull();
+  });
+
+  it("blocks unlock on failed content_index parts until completed and clears on reset (Codex 300ecb987f Finding 2)", () => {
+    // Failed before completed -> blocked; completed "不行" -> stays blocked
+    const failFirst = new BookingTimingIntentTracker();
+    failFirst.recordUtterance("明天", 1, 0);
+    expect(failFirst.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    failFirst.noteModelAudio();
+    failFirst.recordUtterancePartFailure(2, 1);
+    failFirst.recordUtterance("現在", 2, 0);
+    expect(failFirst.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    failFirst.recordUtterance("不行", 2, 1);
+    expect(failFirst.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Completed before failed -> blocked; completed "就要" -> unlocks
+    const completeFirst = new BookingTimingIntentTracker();
+    completeFirst.recordUtterance("明天", 1, 0);
+    expect(completeFirst.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    completeFirst.noteModelAudio();
+    completeFirst.recordUtterance("現在", 2, 0);
+    completeFirst.recordUtterancePartFailure(2, 1);
+    expect(completeFirst.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    completeFirst.recordUtterance("就要", 2, 1);
+    expect(completeFirst.checkToolCall(ON_DEMAND_CALL, "c3")).toBeNull();
+
+    // No-clue failure does not intervene
+    const noClue = new BookingTimingIntentTracker();
+    noClue.recordUtterancePartFailure(1, 0);
+    expect(noClue.checkToolCall(ON_DEMAND_CALL, "c1")).toBeNull();
+
+    // Failure on another seq does not block complete unlock
+    const otherSeq = new BookingTimingIntentTracker();
+    otherSeq.recordUtterance("明天", 1, 0);
+    otherSeq.recordUtterancePartFailure(2, 1);
+    otherSeq.recordUtterance("現在就要", 3, 0);
+    expect(otherSeq.checkToolCall(ON_DEMAND_CALL, "c1")).toBeNull();
+
+    // Arrived clue + failed tail still locks immediately
+    const clueFail = new BookingTimingIntentTracker();
+    clueFail.recordUtterance("明天", 1, 0);
+    clueFail.recordUtterancePartFailure(1, 1);
+    expect(clueFail.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Late failed event for an already-completed part index is ignored
+    const alreadyDone = new BookingTimingIntentTracker();
+    alreadyDone.recordUtterance("明天", 1, 0);
+    alreadyDone.recordUtterance("現在就要", 2, 0);
+    alreadyDone.recordUtterancePartFailure(2, 0);
+    expect(alreadyDone.checkToolCall(ON_DEMAND_CALL, "c1")).toBeNull();
+
+    // Reset clears failed parts
+    const resetTracker = new BookingTimingIntentTracker();
+    resetTracker.recordUtterance("明天", 1, 0);
+    resetTracker.recordUtterance("現在", 2, 0);
+    resetTracker.recordUtterancePartFailure(2, 1);
+    expect(resetTracker.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    resetTracker.reset();
+    resetTracker.recordUtterance("明天", 1, 0);
+    resetTracker.recordUtterance("現在", 2, 0);
+    expect(resetTracker.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+  });
 });

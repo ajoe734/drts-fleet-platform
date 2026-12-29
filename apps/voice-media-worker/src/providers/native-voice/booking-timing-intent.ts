@@ -10,6 +10,11 @@ export interface BookingTimingTrackerSnapshot {
   readonly escalationRequired: boolean;
 }
 
+export interface BookingTimingUtteranceOptions {
+  readonly epoch?: number;
+  readonly positioned?: boolean;
+}
+
 export const CLARIFICATION_ESCALATION_THRESHOLD = 3;
 
 export const TIMING_MODE_MISMATCH_CLARIFICATION_ACTION =
@@ -163,7 +168,10 @@ export class BookingTimingIntentTracker {
   private highestSeq = 0;
   private readonly decisiveUtterances = new Map<number, "clue" | "unlock">();
   private readonly utteranceOrder = new Map<number, number>();
+  private readonly utteranceEpoch = new Map<number, number>();
+  private readonly unpositionedUtterances = new Set<number>();
   private readonly utteranceParts = new Map<number, Map<number, string>>();
+  private readonly utteranceFailedParts = new Map<number, Set<number>>();
   private inProgressChunkHasClue = false;
   private currentUtterance = "";
   private prefixOverflowed = false;
@@ -253,58 +261,62 @@ export class BookingTimingIntentTracker {
     transcript: string,
     utteranceSeq?: number,
     contentIndex = 0,
+    options?: BookingTimingUtteranceOptions,
   ): void {
     if (this.inProgressChunkHasClue) {
       this.highestSeq += 1;
       this.decisiveUtterances.set(this.highestSeq, "clue");
     }
     this.endUtterance();
-    const seq =
-      typeof utteranceSeq === "number" &&
-      Number.isSafeInteger(utteranceSeq) &&
-      utteranceSeq > 0
-        ? utteranceSeq
-        : this.highestSeq + 1;
-    if (seq > this.highestSeq) {
-      this.highestSeq = seq;
-    }
-    const partIndex =
-      typeof contentIndex === "number" &&
-      Number.isSafeInteger(contentIndex) &&
-      contentIndex >= 0
-        ? contentIndex
-        : 0;
+    const seq = this.normalizeUtteranceSeq(utteranceSeq);
+    this.recordUtterancePositionMetadata(seq, options);
+    const partIndex = this.normalizePartIndex(contentIndex);
     let parts = this.utteranceParts.get(seq);
     if (!parts) {
       parts = new Map<number, string>();
       this.utteranceParts.set(seq, parts);
     }
     parts.set(partIndex, transcript);
-    const sortedParts = [...parts.entries()].sort((a, b) => a[0] - b[0]);
-    const maxPartIndex = sortedParts[sortedParts.length - 1]![0];
-    const hasGap = sortedParts.length !== maxPartIndex + 1;
-    let merged = "";
-    let prevIndex = -1;
-    for (const [idx, text] of sortedParts) {
-      if (prevIndex >= 0 && idx !== prevIndex + 1) {
-        merged += "\n";
+    const failedParts = this.utteranceFailedParts.get(seq);
+    if (failedParts) {
+      failedParts.delete(partIndex);
+      if (failedParts.size === 0) {
+        this.utteranceFailedParts.delete(seq);
       }
-      merged += text;
-      prevIndex = idx;
     }
-    const isUnlock = !hasGap && isExplicitImmediateUnlock(merged);
-    const isClue = hasFutureTimingClue(merged);
-    if (isUnlock) {
-      this.decisiveUtterances.set(seq, "unlock");
-    } else if (isClue) {
-      this.decisiveUtterances.set(seq, "clue");
-    } else {
-      this.decisiveUtterances.delete(seq);
-    }
+    this.recomputeUtteranceDecision(seq);
     this.recomputeNeedsClarification();
   }
 
-  updateUtteranceOrders(orders: Iterable<readonly [number, number]>): void {
+  recordUtterancePartFailure(
+    utteranceSeq?: number,
+    contentIndex = 0,
+    options?: BookingTimingUtteranceOptions,
+  ): void {
+    const seq = this.normalizeUtteranceSeq(utteranceSeq);
+    this.recordUtterancePositionMetadata(seq, options);
+    const partIndex = this.normalizePartIndex(contentIndex);
+    if (this.utteranceParts.get(seq)?.has(partIndex)) {
+      return;
+    }
+    let failedParts = this.utteranceFailedParts.get(seq);
+    if (!failedParts) {
+      failedParts = new Set<number>();
+      this.utteranceFailedParts.set(seq, failedParts);
+    }
+    failedParts.add(partIndex);
+    this.recomputeUtteranceDecision(seq);
+    this.recomputeNeedsClarification();
+  }
+
+  updateUtteranceOrders(
+    orders: Iterable<readonly [number, number]>,
+    epoch?: number,
+  ): void {
+    const validEpoch =
+      typeof epoch === "number" && Number.isSafeInteger(epoch) && epoch >= 0
+        ? epoch
+        : undefined;
     let changed = false;
     for (const [utteranceSeq, order] of orders) {
       if (
@@ -321,8 +333,18 @@ export class BookingTimingIntentTracker {
       if (order > this.highestSeq) {
         this.highestSeq = order;
       }
-      if (this.utteranceOrder.get(utteranceSeq) !== order) {
+      const wasUnpositioned = this.unpositionedUtterances.delete(utteranceSeq);
+      const prevOrder = this.utteranceOrder.get(utteranceSeq);
+      const prevEpoch = this.utteranceEpoch.get(utteranceSeq);
+      if (
+        wasUnpositioned ||
+        prevOrder !== order ||
+        (validEpoch !== undefined && prevEpoch !== validEpoch)
+      ) {
         this.utteranceOrder.set(utteranceSeq, order);
+        if (validEpoch !== undefined) {
+          this.utteranceEpoch.set(utteranceSeq, validEpoch);
+        }
         changed = true;
       }
     }
@@ -335,23 +357,118 @@ export class BookingTimingIntentTracker {
     this.modelSpokeSinceClarification = true;
   }
 
+  private normalizeUtteranceSeq(utteranceSeq?: number): number {
+    const seq =
+      typeof utteranceSeq === "number" &&
+      Number.isSafeInteger(utteranceSeq) &&
+      utteranceSeq > 0
+        ? utteranceSeq
+        : this.highestSeq + 1;
+    if (seq > this.highestSeq) {
+      this.highestSeq = seq;
+    }
+    return seq;
+  }
+
+  private normalizePartIndex(contentIndex: number): number {
+    return typeof contentIndex === "number" &&
+      Number.isSafeInteger(contentIndex) &&
+      contentIndex >= 0
+      ? contentIndex
+      : 0;
+  }
+
+  private recordUtterancePositionMetadata(
+    seq: number,
+    options?: BookingTimingUtteranceOptions,
+  ): void {
+    if (
+      options?.epoch !== undefined &&
+      Number.isSafeInteger(options.epoch) &&
+      options.epoch >= 0
+    ) {
+      this.utteranceEpoch.set(seq, options.epoch);
+    }
+    if (options?.positioned === false) {
+      if (!this.utteranceOrder.has(seq)) {
+        this.unpositionedUtterances.add(seq);
+      }
+    } else if (options?.positioned === true) {
+      this.unpositionedUtterances.delete(seq);
+    }
+  }
+
+  private recomputeUtteranceDecision(seq: number): void {
+    const parts = this.utteranceParts.get(seq);
+    if (!parts || parts.size === 0) {
+      this.decisiveUtterances.delete(seq);
+      return;
+    }
+    const sortedParts = [...parts.entries()].sort((a, b) => a[0] - b[0]);
+    const maxPartIndex = sortedParts[sortedParts.length - 1]![0];
+    const hasGap = sortedParts.length !== maxPartIndex + 1;
+    const failedParts = this.utteranceFailedParts.get(seq);
+    const hasFailedPart = failedParts !== undefined && failedParts.size > 0;
+    let merged = "";
+    let prevIndex = -1;
+    for (const [idx, text] of sortedParts) {
+      if (prevIndex >= 0 && idx !== prevIndex + 1) {
+        merged += "\n";
+      }
+      merged += text;
+      prevIndex = idx;
+    }
+    const isUnlock =
+      !hasGap && !hasFailedPart && isExplicitImmediateUnlock(merged);
+    const isClue = hasFutureTimingClue(merged);
+    if (isUnlock) {
+      this.decisiveUtterances.set(seq, "unlock");
+    } else if (isClue) {
+      this.decisiveUtterances.set(seq, "clue");
+    } else {
+      this.decisiveUtterances.delete(seq);
+    }
+  }
+
+  private isAfter(laterSeq: number, earlierSeq: number): boolean {
+    const laterEpoch = this.utteranceEpoch.get(laterSeq) ?? 0;
+    const earlierEpoch = this.utteranceEpoch.get(earlierSeq) ?? 0;
+    if (laterEpoch !== earlierEpoch) {
+      return laterEpoch > earlierEpoch;
+    }
+    if (
+      this.unpositionedUtterances.has(laterSeq) ||
+      this.unpositionedUtterances.has(earlierSeq)
+    ) {
+      return false;
+    }
+    const laterOrder = this.utteranceOrder.get(laterSeq) ?? laterSeq;
+    const earlierOrder = this.utteranceOrder.get(earlierSeq) ?? earlierSeq;
+    return (
+      laterOrder > earlierOrder ||
+      (laterOrder === earlierOrder && laterSeq > earlierSeq)
+    );
+  }
+
   private recomputeNeedsClarification(): void {
     if (this.inProgressChunkHasClue) {
       this.needsClarification = true;
       return;
     }
-    let latestOrder = 0;
-    let latestSeq = 0;
-    let latestKind: "clue" | "unlock" | undefined;
+    const clues: number[] = [];
+    const unlocks: number[] = [];
     for (const [seq, kind] of this.decisiveUtterances) {
-      const order = this.utteranceOrder.get(seq) ?? seq;
-      if (order > latestOrder || (order === latestOrder && seq > latestSeq)) {
-        latestOrder = order;
-        latestSeq = seq;
-        latestKind = kind;
-      }
+      if (kind === "clue") clues.push(seq);
+      else unlocks.push(seq);
     }
-    this.needsClarification = latestKind === "clue";
+    if (clues.length === 0) {
+      this.needsClarification = false;
+      return;
+    }
+    this.needsClarification = clues.some(
+      (clueSeq) =>
+        !unlocks.some((unlockSeq) => this.isAfter(unlockSeq, clueSeq)),
+    );
   }
 
   private endUtterance(): void {
@@ -371,7 +488,10 @@ export class BookingTimingIntentTracker {
     this.highestSeq = 0;
     this.decisiveUtterances.clear();
     this.utteranceOrder.clear();
+    this.utteranceEpoch.clear();
+    this.unpositionedUtterances.clear();
     this.utteranceParts.clear();
+    this.utteranceFailedParts.clear();
     this.endUtterance();
   }
 

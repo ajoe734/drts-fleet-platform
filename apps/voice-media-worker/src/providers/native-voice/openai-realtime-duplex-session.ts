@@ -1214,8 +1214,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         timed.push(entry);
       }
     }
-    if (timed.length < 2) return;
-    const seqSlots = timed.map((entry) => entry.seq).sort((a, b) => a - b);
+    if (timed.length === 0) return;
     timed.sort((a, b) => {
       const aPrimary =
         a.audioStartMs ?? a.audioEndMs ?? Number.POSITIVE_INFINITY;
@@ -1233,11 +1232,13 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       if (aStart !== bStart) return aStart - bStart;
       return a.seq - b.seq;
     });
-    const updates: Array<readonly [number, number]> = [];
-    for (let i = 0; i < timed.length; i += 1) {
-      updates.push([timed[i]!.seq, seqSlots[i]!]);
-    }
-    this.bookingTimingIntent.updateUtteranceOrders(updates);
+    const updates: Array<readonly [number, number]> = timed.map(
+      (entry, index) => [entry.seq, index + 1],
+    );
+    this.bookingTimingIntent.updateUtteranceOrders(
+      updates,
+      this.connectGeneration,
+    );
   }
 
   private handleRawMessage(data: unknown): void {
@@ -1476,14 +1477,21 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       }
       case "conversation.item.input_audio_transcription.completed": {
         if (!this.supportsInputTranscript) return;
-        const seq =
+        const timing =
           typeof event.item_id === "string" && event.item_id.length > 0
-            ? this.ensureTimingUtterance(event.item_id).seq
+            ? this.ensureTimingUtterance(event.item_id)
             : undefined;
+        const positioned =
+          timing !== undefined &&
+          (timing.startOrder !== undefined || timing.stopOrder !== undefined);
         this.bookingTimingIntent.recordUtterance(
           event.transcript,
-          seq,
+          timing?.seq,
           event.content_index,
+          {
+            epoch: this.connectGeneration,
+            positioned,
+          },
         );
         this.emit({
           kind: "input_transcript",
@@ -1494,6 +1502,22 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       }
       case "conversation.item.input_audio_transcription.failed": {
         if (!this.supportsInputTranscript) return;
+        const timing =
+          typeof event.item_id === "string" && event.item_id.length > 0
+            ? this.ensureTimingUtterance(event.item_id)
+            : undefined;
+        if (timing !== undefined) {
+          this.bookingTimingIntent.recordUtterancePartFailure(
+            timing.seq,
+            event.content_index,
+            {
+              epoch: this.connectGeneration,
+              positioned:
+                timing.startOrder !== undefined ||
+                timing.stopOrder !== undefined,
+            },
+          );
+        }
         this.emit({
           kind: "error",
           code: "voice_input_transcription_failed",

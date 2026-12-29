@@ -2373,4 +2373,559 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: OpenAiRealtimeDuplexSession 
       reconnReuse.session.terminate();
     }
   });
+
+  it("prevents unpositioned OpenAI utterances from unlocking clues during partial speech-timing reordering (Codex 300ecb987f Finding 1)", async () => {
+    const audio160 = Buffer.alloc(160, 0x7f).toString("base64");
+    const startAt = (
+      rig: ReturnType<typeof createOpenAiRig>,
+      wire: WireDouble,
+      itemId: string,
+      audioStartMs: number,
+    ) => {
+      rig.sendServer(wire, {
+        type: "input_audio_buffer.speech_started",
+        audio_start_ms: audioStartMs,
+        item_id: itemId,
+      });
+    };
+    const stopAt = (
+      rig: ReturnType<typeof createOpenAiRig>,
+      wire: WireDouble,
+      itemId: string,
+      audioEndMs: number,
+    ) => {
+      rig.sendServer(wire, {
+        type: "input_audio_buffer.speech_stopped",
+        audio_end_ms: audioEndMs,
+        item_id: itemId,
+      });
+    };
+
+    // Repro 1A: start(u1) with no transcript between c1 and c2 must NOT jump u2 past untimed clue u3
+    const repro1a = createOpenAiRig(true);
+    try {
+      const wire = await repro1a.connect("oai-300ecb-1a");
+      startAt(repro1a, wire, "u2", 2000);
+      stopAt(repro1a, wire, "u2", 3000);
+      repro1a.transcribe(wire, "u2", "現在就要");
+      repro1a.transcribe(wire, "u3", "明天");
+      repro1a.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(repro1a, wire, "u1", 0);
+      repro1a.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      stopAt(repro1a, wire, "u1", 1000);
+      startAt(repro1a, wire, "u3", 4000);
+      stopAt(repro1a, wire, "u3", 5000);
+      repro1a.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(repro1a, wire, "u4", 6000);
+      stopAt(repro1a, wire, "u4", 7000);
+      repro1a.transcribe(wire, "u4", "現在就要");
+      repro1a.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(repro1a.proposals().map((p) => p.callId)).toEqual(["c4"]);
+      expect(
+        repro1a
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+      ]);
+    } finally {
+      repro1a.session.terminate();
+    }
+
+    // Repro 1A variant: playModelAudio(160) + start/stop(u1) + neutral u1 between c1 and c2
+    const repro1aNeutral = createOpenAiRig(true);
+    try {
+      const wire = await repro1aNeutral.connect("oai-300ecb-1a-neutral");
+      startAt(repro1aNeutral, wire, "u2", 2000);
+      stopAt(repro1aNeutral, wire, "u2", 3000);
+      repro1aNeutral.transcribe(wire, "u2", "現在就要");
+      repro1aNeutral.transcribe(wire, "u3", "明天");
+      repro1aNeutral.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      repro1aNeutral.playModelAudio(wire, audio160);
+      startAt(repro1aNeutral, wire, "u1", 0);
+      stopAt(repro1aNeutral, wire, "u1", 1000);
+      repro1aNeutral.transcribe(wire, "u1", "從台北車站上車");
+      repro1aNeutral.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(repro1aNeutral, wire, "u3", 4000);
+      stopAt(repro1aNeutral, wire, "u3", 5000);
+      repro1aNeutral.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(repro1aNeutral, wire, "u4", 6000);
+      stopAt(repro1aNeutral, wire, "u4", 7000);
+      repro1aNeutral.transcribe(wire, "u4", "現在就要");
+      repro1aNeutral.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(repro1aNeutral.proposals().map((p) => p.callId)).toEqual(["c4"]);
+      expect(
+        repro1aNeutral
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+      ]);
+    } finally {
+      repro1aNeutral.session.terminate();
+    }
+
+    // Control 1A without u1
+    const ctrlNoU1 = createOpenAiRig(true);
+    try {
+      const wire = await ctrlNoU1.connect("oai-300ecb-1a-no-u1");
+      startAt(ctrlNoU1, wire, "u2", 2000);
+      stopAt(ctrlNoU1, wire, "u2", 3000);
+      ctrlNoU1.transcribe(wire, "u2", "現在就要");
+      ctrlNoU1.transcribe(wire, "u3", "明天");
+      ctrlNoU1.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      ctrlNoU1.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(ctrlNoU1, wire, "u3", 4000);
+      stopAt(ctrlNoU1, wire, "u3", 5000);
+      ctrlNoU1.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(ctrlNoU1, wire, "u4", 6000);
+      stopAt(ctrlNoU1, wire, "u4", 7000);
+      ctrlNoU1.transcribe(wire, "u4", "現在就要");
+      ctrlNoU1.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(ctrlNoU1.proposals().map((p) => p.callId)).toEqual(["c4"]);
+      expect(
+        ctrlNoU1
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+      ]);
+    } finally {
+      ctrlNoU1.session.terminate();
+    }
+
+    // Control 1A with start/stop(u3) before c1
+    const ctrlU3First = createOpenAiRig(true);
+    try {
+      const wire = await ctrlU3First.connect("oai-300ecb-1a-u3-first");
+      startAt(ctrlU3First, wire, "u2", 2000);
+      stopAt(ctrlU3First, wire, "u2", 3000);
+      ctrlU3First.transcribe(wire, "u2", "現在就要");
+      startAt(ctrlU3First, wire, "u3", 4000);
+      stopAt(ctrlU3First, wire, "u3", 5000);
+      ctrlU3First.transcribe(wire, "u3", "明天");
+      ctrlU3First.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(ctrlU3First, wire, "u1", 0);
+      ctrlU3First.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      stopAt(ctrlU3First, wire, "u1", 1000);
+      ctrlU3First.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(ctrlU3First, wire, "u4", 6000);
+      stopAt(ctrlU3First, wire, "u4", 7000);
+      ctrlU3First.transcribe(wire, "u4", "現在就要");
+      ctrlU3First.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(ctrlU3First.proposals().map((p) => p.callId)).toEqual(["c4"]);
+      expect(
+        ctrlU3First
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+      ]);
+    } finally {
+      ctrlU3First.session.terminate();
+    }
+
+    // Positive reverse control: untimed clue u1 blocks until start/stop(u1, 0..1000) proves it older than u2(2000..3000)
+    const revProvedOlder = createOpenAiRig(true);
+    try {
+      const wire = await revProvedOlder.connect("oai-300ecb-1a-rev-older");
+      startAt(revProvedOlder, wire, "u2", 2000);
+      stopAt(revProvedOlder, wire, "u2", 3000);
+      revProvedOlder.transcribe(wire, "u2", "現在就要");
+      revProvedOlder.transcribe(wire, "u1", "明天");
+      revProvedOlder.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(revProvedOlder, wire, "u1", 0);
+      stopAt(revProvedOlder, wire, "u1", 1000);
+      revProvedOlder.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(revProvedOlder.proposals().map((p) => p.callId)).toEqual(["c2"]);
+      expect(
+        revProvedOlder
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([["c1", "needs_input"]]);
+    } finally {
+      revProvedOlder.session.terminate();
+    }
+
+    // Repro 1B: untimed u1="現在就要" must NOT unlock u2="明天" before or after start/stop(u1, 0..1000)
+    const repro1b = createOpenAiRig(true);
+    try {
+      const wire = await repro1b.connect("oai-300ecb-1b");
+      startAt(repro1b, wire, "u2", 2000);
+      stopAt(repro1b, wire, "u2", 3000);
+      repro1b.transcribe(wire, "u2", "明天");
+      repro1b.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      repro1b.playModelAudio(wire, audio160);
+      repro1b.transcribe(wire, "u1", "現在就要");
+      repro1b.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(repro1b, wire, "u1", 0);
+      stopAt(repro1b, wire, "u1", 1000);
+      repro1b.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(repro1b, wire, "u4", 6000);
+      stopAt(repro1b, wire, "u4", 7000);
+      repro1b.transcribe(wire, "u4", "現在就要");
+      repro1b.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(repro1b.proposals().map((p) => p.callId)).toEqual(["c4"]);
+      expect(
+        repro1b
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+      ]);
+    } finally {
+      repro1b.session.terminate();
+    }
+
+    // Positive control for 1B: untimed u3="現在就要" stays blocked while order unknown, then unlocks once proven newer
+    const ctrl1bNewer = createOpenAiRig(true);
+    try {
+      const wire = await ctrl1bNewer.connect("oai-300ecb-1b-newer");
+      startAt(ctrl1bNewer, wire, "u2", 2000);
+      stopAt(ctrl1bNewer, wire, "u2", 3000);
+      ctrl1bNewer.transcribe(wire, "u2", "明天");
+      ctrl1bNewer.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      ctrl1bNewer.playModelAudio(wire, audio160);
+      ctrl1bNewer.transcribe(wire, "u3", "現在就要");
+      ctrl1bNewer.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(ctrl1bNewer, wire, "u3", 4000);
+      stopAt(ctrl1bNewer, wire, "u3", 5000);
+      ctrl1bNewer.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(ctrl1bNewer.proposals().map((p) => p.callId)).toEqual(["c3"]);
+      expect(
+        ctrl1bNewer
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+      ]);
+    } finally {
+      ctrl1bNewer.session.terminate();
+    }
+
+    // Reconnect with unpositioned clue: conn 1 untimed u3="明天" locks; conn 2 neutral stays locked; conn 2 timed u2="現在就要" unlocks
+    const reconnUntimed = createOpenAiRig(true);
+    try {
+      const w1 = await reconnUntimed.connect("oai-300ecb-reconn-1");
+      reconnUntimed.transcribe(w1, "u3", "明天");
+      reconnUntimed.callTool(w1, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      const w2 = await reconnUntimed.reconnect("oai-300ecb-reconn-2");
+      startAt(reconnUntimed, w2, "u1", 0);
+      stopAt(reconnUntimed, w2, "u1", 1000);
+      reconnUntimed.transcribe(w2, "u1", "從台北車站上車");
+      reconnUntimed.callTool(w2, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(reconnUntimed.proposals()).toHaveLength(0);
+      startAt(reconnUntimed, w2, "u2", 2000);
+      stopAt(reconnUntimed, w2, "u2", 3000);
+      reconnUntimed.transcribe(w2, "u2", "現在就要");
+      reconnUntimed.callTool(w2, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(reconnUntimed.proposals().map((p) => p.callId)).toEqual(["c3"]);
+      expect(
+        reconnUntimed
+          .functionOutputs(w1)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([["c1", "needs_input"]]);
+      expect(
+        reconnUntimed
+          .functionOutputs(w2)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([["c2", "needs_input"]]);
+    } finally {
+      reconnUntimed.session.terminate();
+    }
+  });
+
+  it("blocks unlock when same OpenAI item has a failed content_index part until completed (Codex 300ecb987f Finding 2)", async () => {
+    const audio160 = Buffer.alloc(160, 0x7f).toString("base64");
+    const startAt = (
+      rig: ReturnType<typeof createOpenAiRig>,
+      wire: WireDouble,
+      itemId: string,
+      audioStartMs: number,
+    ) => {
+      rig.sendServer(wire, {
+        type: "input_audio_buffer.speech_started",
+        audio_start_ms: audioStartMs,
+        item_id: itemId,
+      });
+    };
+    const stopAt = (
+      rig: ReturnType<typeof createOpenAiRig>,
+      wire: WireDouble,
+      itemId: string,
+      audioEndMs: number,
+    ) => {
+      rig.sendServer(wire, {
+        type: "input_audio_buffer.speech_stopped",
+        audio_end_ms: audioEndMs,
+        item_id: itemId,
+      });
+    };
+    const failTranscribe = (
+      rig: ReturnType<typeof createOpenAiRig>,
+      wire: WireDouble,
+      itemId: string,
+      contentIndex: number,
+    ) => {
+      rig.sendServer(wire, {
+        type: "conversation.item.input_audio_transcription.failed",
+        item_id: itemId,
+        content_index: contentIndex,
+        error: { type: "server_error", message: "asr failed" },
+      });
+    };
+
+    // Repro 2A: failed(u2, 1) before completed(u2, "現在", 0)
+    const repro2a = createOpenAiRig(true);
+    try {
+      const wire = await repro2a.connect("oai-300ecb-2a");
+      startAt(repro2a, wire, "u1", 0);
+      stopAt(repro2a, wire, "u1", 1000);
+      repro2a.transcribe(wire, "u1", "明天");
+      repro2a.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      repro2a.playModelAudio(wire, audio160);
+      startAt(repro2a, wire, "u2", 2000);
+      stopAt(repro2a, wire, "u2", 3000);
+      failTranscribe(repro2a, wire, "u2", 1);
+      repro2a.transcribe(wire, "u2", "現在", 0);
+      repro2a.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      repro2a.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(repro2a, wire, "u4", 6000);
+      stopAt(repro2a, wire, "u4", 7000);
+      repro2a.transcribe(wire, "u4", "現在就要");
+      repro2a.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(repro2a.proposals().map((p) => p.callId)).toEqual(["c4"]);
+      expect(
+        repro2a
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+      ]);
+    } finally {
+      repro2a.session.terminate();
+    }
+
+    // Repro 2B: completed(u2, "現在", 0) before failed(u2, 1), both before c2
+    const repro2b = createOpenAiRig(true);
+    try {
+      const wire = await repro2b.connect("oai-300ecb-2b");
+      startAt(repro2b, wire, "u1", 0);
+      stopAt(repro2b, wire, "u1", 1000);
+      repro2b.transcribe(wire, "u1", "明天");
+      repro2b.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      repro2b.playModelAudio(wire, audio160);
+      startAt(repro2b, wire, "u2", 2000);
+      stopAt(repro2b, wire, "u2", 3000);
+      repro2b.transcribe(wire, "u2", "現在", 0);
+      failTranscribe(repro2b, wire, "u2", 1);
+      repro2b.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      repro2b.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(repro2b, wire, "u4", 6000);
+      stopAt(repro2b, wire, "u4", 7000);
+      repro2b.transcribe(wire, "u4", "現在就要");
+      repro2b.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(repro2b.proposals().map((p) => p.callId)).toEqual(["c4"]);
+      expect(
+        repro2b
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+      ]);
+    } finally {
+      repro2b.session.terminate();
+    }
+
+    // Repro 2C: late completed (1, "不行") after c2
+    const repro2c = createOpenAiRig(true);
+    try {
+      const wire = await repro2c.connect("oai-300ecb-2c");
+      startAt(repro2c, wire, "u1", 0);
+      stopAt(repro2c, wire, "u1", 1000);
+      repro2c.transcribe(wire, "u1", "明天");
+      repro2c.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      repro2c.playModelAudio(wire, audio160);
+      startAt(repro2c, wire, "u2", 2000);
+      stopAt(repro2c, wire, "u2", 3000);
+      failTranscribe(repro2c, wire, "u2", 1);
+      repro2c.transcribe(wire, "u2", "現在", 0);
+      repro2c.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      repro2c.transcribe(wire, "u2", "不行", 1);
+      repro2c.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(repro2c, wire, "u4", 6000);
+      stopAt(repro2c, wire, "u4", 7000);
+      repro2c.transcribe(wire, "u4", "現在就要");
+      repro2c.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(repro2c.proposals().map((p) => p.callId)).toEqual(["c4"]);
+      expect(
+        repro2c
+          .functionOutputs(wire)
+          .map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+      ]);
+    } finally {
+      repro2c.session.terminate();
+    }
+
+    // Control: single-part "現在" without failed unlocks c2
+    const singleNow = createOpenAiRig(true);
+    try {
+      const wire = await singleNow.connect("oai-300ecb-2-single-now");
+      startAt(singleNow, wire, "u1", 0);
+      stopAt(singleNow, wire, "u1", 1000);
+      singleNow.transcribe(wire, "u1", "明天");
+      singleNow.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      singleNow.playModelAudio(wire, audio160);
+      startAt(singleNow, wire, "u2", 2000);
+      stopAt(singleNow, wire, "u2", 3000);
+      singleNow.transcribe(wire, "u2", "現在", 0);
+      singleNow.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(singleNow.proposals().map((p) => p.callId)).toEqual(["c2"]);
+    } finally {
+      singleNow.session.terminate();
+    }
+
+    // Control: no clue + failed does not intervene
+    const noClueFail = createOpenAiRig(true);
+    try {
+      const wire = await noClueFail.connect("oai-300ecb-2-noclue");
+      startAt(noClueFail, wire, "u1", 0);
+      stopAt(noClueFail, wire, "u1", 1000);
+      failTranscribe(noClueFail, wire, "u1", 0);
+      noClueFail.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(noClueFail.proposals().map((p) => p.callId)).toEqual(["c1"]);
+    } finally {
+      noClueFail.session.terminate();
+    }
+
+    // Control: failure on other item u2 does not block complete u3="現在就要"
+    const otherItemFail = createOpenAiRig(true);
+    try {
+      const wire = await otherItemFail.connect("oai-300ecb-2-other-item");
+      startAt(otherItemFail, wire, "u1", 0);
+      stopAt(otherItemFail, wire, "u1", 1000);
+      otherItemFail.transcribe(wire, "u1", "明天");
+      otherItemFail.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      otherItemFail.playModelAudio(wire, audio160);
+      startAt(otherItemFail, wire, "u2", 2000);
+      stopAt(otherItemFail, wire, "u2", 3000);
+      failTranscribe(otherItemFail, wire, "u2", 1);
+      startAt(otherItemFail, wire, "u3", 4000);
+      stopAt(otherItemFail, wire, "u3", 5000);
+      otherItemFail.transcribe(wire, "u3", "現在就要", 0);
+      otherItemFail.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(otherItemFail.proposals().map((p) => p.callId)).toEqual(["c2"]);
+    } finally {
+      otherItemFail.session.terminate();
+    }
+
+    // Control: arrived clue with failed tail still locks immediately
+    const clueWithFailedTail = createOpenAiRig(true);
+    try {
+      const wire = await clueWithFailedTail.connect("oai-300ecb-2-clue-fail");
+      startAt(clueWithFailedTail, wire, "u1", 0);
+      stopAt(clueWithFailedTail, wire, "u1", 1000);
+      clueWithFailedTail.transcribe(wire, "u1", "明天", 0);
+      failTranscribe(clueWithFailedTail, wire, "u1", 1);
+      clueWithFailedTail.callTool(
+        wire,
+        "c1",
+        "prepare_booking",
+        ON_DEMAND_ARGS,
+      );
+      expect(clueWithFailedTail.proposals()).toHaveLength(0);
+      expect(
+        clueWithFailedTail.functionOutputs(wire)[0]!.response.outcome,
+      ).toBe("needs_input");
+    } finally {
+      clueWithFailedTail.session.terminate();
+    }
+
+    // Positive: filling failed tail to form "現在就要" (and "現"+"在就要") unlocks
+    for (const [label, firstPart, secondPart] of [
+      ["現在+就要", "現在", "就要"],
+      ["現+在就要", "現", "在就要"],
+    ] as const) {
+      const fillUnlock = createOpenAiRig(true);
+      try {
+        const wire = await fillUnlock.connect(`oai-300ecb-2-fill-${label}`);
+        startAt(fillUnlock, wire, "u1", 0);
+        stopAt(fillUnlock, wire, "u1", 1000);
+        fillUnlock.transcribe(wire, "u1", "明天");
+        fillUnlock.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        fillUnlock.playModelAudio(wire, audio160);
+        startAt(fillUnlock, wire, "u2", 2000);
+        stopAt(fillUnlock, wire, "u2", 3000);
+        if (firstPart === "現在") {
+          failTranscribe(fillUnlock, wire, "u2", 1);
+          fillUnlock.transcribe(wire, "u2", firstPart, 0);
+        } else {
+          fillUnlock.transcribe(wire, "u2", firstPart, 0);
+          failTranscribe(fillUnlock, wire, "u2", 1);
+        }
+        fillUnlock.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        fillUnlock.transcribe(wire, "u2", secondPart, 1);
+        fillUnlock.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        expect(
+          fillUnlock.proposals().map((p) => p.callId),
+          label,
+        ).toEqual(["c3"]);
+        expect(
+          fillUnlock
+            .functionOutputs(wire)
+            .map((o) => [o.call_id, o.response.outcome]),
+          label,
+        ).toEqual([
+          ["c1", "needs_input"],
+          ["c2", "needs_input"],
+        ]);
+      } finally {
+        fillUnlock.session.terminate();
+      }
+    }
+
+    // Reconnect isolation: conn 1 u2 failed part 1 + "現在" stays blocked; conn 2 reused item_id="u2" single-part "現在" unlocks
+    const reconnFail = createOpenAiRig(true);
+    try {
+      const w1 = await reconnFail.connect("oai-300ecb-2-reconn-1");
+      startAt(reconnFail, w1, "u1", 0);
+      stopAt(reconnFail, w1, "u1", 1000);
+      reconnFail.transcribe(w1, "u1", "明天");
+      reconnFail.callTool(w1, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      reconnFail.playModelAudio(w1, audio160);
+      startAt(reconnFail, w1, "u2", 2000);
+      stopAt(reconnFail, w1, "u2", 3000);
+      failTranscribe(reconnFail, w1, "u2", 1);
+      reconnFail.transcribe(w1, "u2", "現在", 0);
+      reconnFail.callTool(w1, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(reconnFail.proposals()).toHaveLength(0);
+      const w2 = await reconnFail.reconnect("oai-300ecb-2-reconn-2");
+      startAt(reconnFail, w2, "u2", 2000);
+      stopAt(reconnFail, w2, "u2", 3000);
+      reconnFail.transcribe(w2, "u2", "現在", 0);
+      reconnFail.callTool(w2, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(reconnFail.proposals().map((p) => p.callId)).toEqual(["c3"]);
+    } finally {
+      reconnFail.session.terminate();
+    }
+  });
 });
