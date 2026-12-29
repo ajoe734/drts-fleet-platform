@@ -24,7 +24,7 @@ const result = await executeCase({
 
 1. `playbackAssets` 來自 [`validateCorpus`](../../../fixtures/voice-audio-e2e/validate.mjs)。只用單一分區。`compileCase` 的任何缺口都會讓整案在訂閱前停止，包含後續輪次缺件。執行端只取編譯後的步驟與媒體，不取 `expected_tools`、業務預期、腳本或評分標籤。
 2. `clock.now()` 與所有時間欄位共用單調、非負安全整數毫秒。`clock.at(absoluteMs, wake)` 註冊一次到期回呼並回傳取消函式。即使來源靜默也必須在到期時喚醒，不可提早觸發。每項等待有獨立的正整數 `timeoutMs`，遇提案或租約取較早的期限。回呼、發指令前都查時間。等於期限已逾時，重複回呼不延長等待。
-3. `source.subscribe({ event, playback, end, error })` 同步訂閱並回傳解除函式。`event(observation)` 按時序交付[正式事件](./README.md)，提供同一 `callIdHash`、實際 `atMs` 和各事件關聯欄位。指定案例事件另附 `eventRef` 對應原始 `event_ref`。呼叫端只傳已觀察的事件，執行器只自建時間用的 `tick`。先等 `session_ready`，由 `applyEvent` 驗證 SIP、bridge、RTP 順序。之後只有 `beginWait` 建立、reducer 標為 `observed` 的等待可推進事件步驟。
+3. `source.subscribe({ event, playback, end, error, running })` 同步訂閱並回傳解除函式。來源在 `send` 中呼叫 `running()`，可知執行是否尚未停止。`event(observation)` 按時序交付[正式事件](./README.md)，提供同一 `callIdHash`、實際 `atMs` 和各事件關聯欄位。指定案例事件另附 `eventRef` 對應原始 `event_ref`。呼叫端只傳已觀察的事件，執行器只自建時間用的 `tick`。先等 `session_ready`，由 `applyEvent` 驗證 SIP、bridge、RTP 順序。之後只有 `beginWait` 建立、reducer 標為 `observed` 的等待可推進事件步驟。
 4. 每次實際播音狀態或分支改變，來源呼叫 `playback()`。執行器同步讀 `source.currentPlayback(callIdHash)` 的當下快照。沒有可用觀測時回傳 `null`。快照帶 `callIdHash`、`atMs`、正整數 `playbackGeneration`、唯一 `playbackIdHash`、`phase` 和 `turnId`。由原卡根據聽到的回覆選擇 `turnId` 並留存音訊與判讀理由。一般輪次含開場都等 `completed`。若該分支不是當前輪次就停在 `unavailable_branch`。無已核實的開場或回覆時不得自行播放。取消的 `cancelled`、已用過的播放識別及舊世代不可再釋放輪次。
 5. `send(command)` 是同步接收端，接收 `play` 或 `hangup`，失敗時拋錯。`hangup` 只在案例的 `pstn_hangup` 步驟送出一次，不帶媒體，仍須觀測到 `sip_bye` 才算完成。`steps_complete` 表示最後一段已送出，不代表已播完。以下說明 `play`。指令含案號、通話與 session 雜湊、播放識別與世代、時間和編譯後的 `media`（含原始及轉碼雜湊、噪音與插話位置）。先消耗播放識別再交出指令。實際配送、返回音訊及證據由原卡接 RTP 和 [evidence v2](../evidence/README.md) 核實。
 6. `AbortSignal`、同通話掛斷、撤回、來源 `end()` 或 `error()` 都會停止後續指令。停止後的舊回呼無效。執行器只撤銷自己的等待和訂閱。COMPOSE 處理整體資源清理，FAULT 負責故障執行。
@@ -935,7 +935,7 @@ DEV-5 試過 27 個人聲，「地點」都被寫成「的點」。原因是模�
 基準為 `491d3bdcf1b2387a407115f05afccf084a07f8f1`。B05 有三個場次，G03 有主句與另測，各是一通電話。本卡登錄六段錄音，`executeCase` 與 `createCallSource` 新增 `scenario` 參數，用來選定其中一通。錄音雜湊、放行條件、反例、仍缺的觀測與驗收對照都在[場次說明](./scenario-segments.md)。
 
 - 缺件由 36 案 50 段改為 34 案 47 段。另外兩案的語音已齊備，但未指定場次時停在 `scenario_required`。可直接訂閱的仍是 50 案。
-- 等待提案的步驟多比對 `effect`。確認語音另要求 `currentPlayback` 快照的 `readbackHeard` 為 `true`。
+- 等待提案的步驟多比對 `effect`。確認語音另要求 `currentPlayback` 快照的 `readbackHeard` 為 `true`。指定場次的來源另送 `caller_clip_played`，表示 UA 已播完一段，不改變通話狀態。
 - 指定場次時，結果多一個 `scenario` 欄位，並列出該場次所有沒有觀測到的事件。其他案例的結果不變。
 
 ### VOICE-E2E-SCENARIO-001-DEV-12 素材補齊與接回位置

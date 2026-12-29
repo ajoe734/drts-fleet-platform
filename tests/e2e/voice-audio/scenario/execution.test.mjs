@@ -138,6 +138,17 @@ const first = {
   expiresMs: 100,
 };
 
+test("the source learns in the same turn that the run has stopped", async () => {
+  const run = driver();
+  run.ready();
+  assert.equal(run.observer.running(), true);
+  run.controller.abort();
+  // The subscription ends only later. A clip sent in between has to be refused.
+  assert.equal(run.observer.running(), false);
+  assert.equal((await run.done).reason, "cancelled");
+  run.closed();
+});
+
 test("no choice, session readiness or unrelated call can replace the completed readback", async () => {
   const d = driver();
   d.ready();

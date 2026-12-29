@@ -321,7 +321,6 @@ export function createCallSource({
       item.heardInFull === true &&
       item.playbackGeneration === generation &&
       live?.bound === item &&
-      live.phase === "completed" &&
       live.startedAtMs >= item.presentedAtMs &&
       clock.now() < item.expiresMs
     );
@@ -362,8 +361,7 @@ export function createCallSource({
       command.case_id === caseId &&
       command.sessionIdHash === sessionIdHash() &&
       isDeepStrictEqual(command.media, step.media) &&
-      live?.phase === "completed" &&
-      live.turnId === step.turn_id &&
+      live?.turnId === step.turn_id &&
       command.playbackIdHash === snapshot?.playbackIdHash &&
       (step.release === null || mayAnswer())
     );

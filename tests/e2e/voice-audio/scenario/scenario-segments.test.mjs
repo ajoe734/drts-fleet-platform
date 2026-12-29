@@ -483,6 +483,8 @@ const SESSION = "voice-session-1";
 const LINE = "https://api.test/api/callcenter/voice";
 const hashId = (domain, value) => `${domain}#${value}`;
 const FEES = { [FREE]: 0, [LATE]: 100, waiver: 0 };
+/** Only a call that has stopped takes this long, also on a busy machine. */
+const LIMIT = 60_000;
 
 // The words of a cancellation come from the API source itself, so the stand-in
 // offers and the gate cannot agree on a sentence that the API never says.
@@ -605,7 +607,7 @@ async function call(t, caseId, scenario, options = {}) {
     source: line.source,
     send: line.send,
     clock,
-    timeoutMs: 20_000,
+    timeoutMs: LIMIT,
     signal: controller.signal,
     ...options.execution,
   };
@@ -645,7 +647,7 @@ async function call(t, caseId, scenario, options = {}) {
       const timer = setTimeout(() => {
         late = true;
         for (const check of waiting.splice(0)) check();
-      }, 20_000).unref();
+      }, LIMIT).unref();
       while (!ready()) {
         assert.equal(late, false, "the call never got that far");
         await new Promise((resolve) => waiting.push(resolve));
@@ -1732,10 +1734,11 @@ function almost(h, scenario, position) {
   }).map(([name, change]) => [name, { ...right, ...change }]);
 }
 /** The question goes out, and everything the answer needs is there. */
-async function answerable(h, { prepare, present } = {}) {
+async function answerable(h, { earlier, prepare, present } = {}) {
   await h.asked();
   h.line.send(play(h, B05, FREE, 0));
   await h.played(1);
+  await earlier?.(h);
   await h.prepare("p1", prepare);
   await h.present("p1", present);
   await h.assistant(present?.authoritative_readback ?? h.readbackText());
@@ -1753,6 +1756,9 @@ test("the source lets only the whole next clip out, whoever sends it", async (t)
   await h.asked();
   refuses(h, almost(h, FREE, 0));
   refuses(h, [["the answer first", play(h, B05, FREE, 1)]]);
+  await h.assistant("請稍候。");
+  refuses(h, [["after something else", play(h, B05, FREE, 0)]]);
+  await h.assistant(GREETING);
   h.line.send(play(h, B05, FREE, 0));
   await h.played(1);
   await h.prepare("p1");
@@ -1807,6 +1813,15 @@ for (const [name, given, run] of [
     {},
     { event: ({ type }) => type !== "proposal_presented" },
   ],
+  ["the offer has run out", { present: { ttlMs: -1 } }],
+  [
+    "another readback was completed after this one",
+    { earlier: (h) => h.present("p0"), then: (h) => h.arm("p0", 2) },
+  ],
+  [
+    "the assistant went on with another known sentence",
+    { then: (h) => h.assistant(GREETING) },
+  ],
 ])
   test(`the source keeps the answer back when ${name}`, async (t) => {
     const h = await call(t, B05, FREE, {
@@ -1814,6 +1829,7 @@ for (const [name, given, run] of [
       run: careless(run),
     });
     await answerable(h, given);
+    await given.then?.(h);
     refuses(h, [[name, play(h, B05, FREE, 1)]]);
     assert.deepEqual((await h.left()).clips, locations(SPOKEN[FREE][0]));
   });

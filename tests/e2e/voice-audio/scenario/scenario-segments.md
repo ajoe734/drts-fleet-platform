@@ -36,6 +36,8 @@ G03 原案沒有說兩個事件屬於哪一句，所以兩通都保留這兩步�
 
 素材清單的 `segment` 記錄場次與角色，素材庫驗證後交給編譯器。播放指令和 UA 收到的命令只有音檔路徑與雜湊，沒有場次、角色、工具、期望或評分。
 
+播放索引的標籤和雜湊都可能掛錯，所以不拿來互相證明。[`isRegisteredMedia`](./scenario-segments.mjs) 用 [`ttsSeeds`](../../../fixtures/voice-audio-e2e/sources.mjs) 登錄的角色、WAV 與 PCMU 雜湊核對每段媒體。這五個場次沒有登錄噪音，因此混音一律不符。不符時編譯結果列出 `unregistered_segment_material`，不撥號。真人錄音目前沒有登錄，日後要播放這五個場次，須先加入同樣的綁定。
+
 ## 接線
 
 ```js
@@ -68,6 +70,7 @@ const verification = verifyScenarioRun({
 ```
 
 - 兩邊的 `scenario` 必須相同。不同時停在 `scenario_mismatch`，不撥號。
+- 訂單必須是正式 API 使用的訂單編號。回讀念的是編號最後八個英數字。
 - `hearsReadback` 收到來電端實際聽到的錄音（可能分成幾段）和正式 API 的回讀全文，回答錄音是否包含完整回讀。它必須自行限時。回答 `true` 以外的值都不放行。
 - 少了 `bookingRef` 或 `hearsReadback` 時，`diagnostics().missing` 列出 `cancellation_booking` 或 `cancellation_readback_check`，確認語音不會播放。
 - 其餘 84 案不需要 `scenario`，編譯結果與原本相同。
@@ -77,41 +80,59 @@ const verification = verifyScenarioRun({
 B05 的「確認取消。」必須依序符合下列條件。`createCallSource` 在即將使用時重新檢查一次，不用先前的結果。
 
 1. 詢價語音已完整播完，來電端回報 `played`。
-2. 之後，同一個 provider 連線和 session 才呼叫 `prepare_booking_cancellation`，而且是最新一次 `prepare_*`。回覆成功、效果為 `cancel_booking`、訂單是本次指定的那一筆，回讀全文包含 `policy_note`。同時安排重訂的取消不採用。
-3. `present_confirmation` 用的是同一個提案，回讀全文與步驟 2 逐字相同。
-4. 正式 API 的 `readback-completed` 已回 `armed`，播放世代是目前的世代，provider 連線仍是準備提案時的那一個，提案沒有過期。
-5. 費用已知，是非負整數。未知時停在 `fee_not_measured`。
-6. 這次回讀在 `present_confirmation` 之後才開始，來電端已聽完，助理停止說話，`hearsReadback` 回答 `true`。這段期間助理又開口就不放行。
-7. 來電者回答前，沒有任何 `respond_to_confirmation`。
+2. 之後，同一個 provider 連線和 session 才呼叫 `prepare_booking_cancellation`，而且是最新一次 `prepare_*`。回覆成功、效果為 `cancel_booking`、尚未過期，訂單是本次指定的那一筆。同時安排重訂的取消不採用。
+3. 回讀全文是這張訂單完整的取消問句，條款中的金額等於 `fee_minor`，幣別為 `TWD`。比對的是實測金額，不是案例預期的費用。
+4. `present_confirmation` 用的是同一個提案，回讀全文與步驟 2 逐字相同。再次呼叫 `present_confirmation` 後，不論成功與否，先前的回讀都不再算數。
+5. 正式 API 的 `readback-completed` 已回 `armed`，回覆的確認編號、播放序號與世代都等於這次請求。執行器也接受了這個提案版本。
+6. provider 連線、session 與租約仍是準備提案時的那一組。提案和確認都沒有過期，以較早的期限為準。
+7. 費用已知，是非負整數。未知時停在 `fee_not_measured`。
+8. 這次回讀在 `present_confirmation` 之後才開始，來電端已聽完，助理停止說話，`hearsReadback` 回答 `true`。這段期間助理又開口就不放行。
+9. 來電者回答前，沒有任何 `respond_to_confirmation`，也沒有轉接真人。呼叫 `request_handoff`、任何回覆的 `conversation_mode` 不是 `active`，或已保留客服席位，都使提案失效，取消轉接也不恢復。
 
-放行後只送一次。繞過執行器直接呼叫 `send` 時，錯通、跨場、重複或提前的指令會停在 `source_error`，`diagnostics().failure` 為 `clip_not_allowed`。
+放行後只送一次。直接呼叫 `send` 也適用上述條件，另外必須符合：
 
-`diagnostics().quoteRefusals` 依序列出沒有採用提案的原因：
+- 執行器仍在執行。停止後、中止後，或接線時沒有提供 `running` 回呼，都不送。
+- 指令屬於這通電話、這個 session，回應的是來電端最後聽到的那段播放。
+- 媒體欄位與這通電話的下一段完全相同，包含原件、PCMU 與混音清單。
 
-| 原因                     | 情形                                       |
-| ------------------------ | ------------------------------------------ |
-| `question_not_played`    | 準備提案時，詢價語音還沒播完               |
-| `superseded`             | 回覆到達前已有更新的 `prepare_*`           |
-| `not_prepared`           | 工具沒有成功                               |
-| `other_session`          | 來自其他 provider 連線或 session           |
-| `unexpected_reply`       | 效果不是取消、缺提案或條款，或同時安排重訂 |
-| `booking_not_pinned`     | 本次執行沒有指定訂單                       |
-| `other_booking`          | 提案是別筆訂單                             |
-| `readback_without_terms` | 回讀全文沒有取消條款                       |
-| `other_offer_presented`  | 回讀的不是可採用的提案                     |
-| `readback_not_heard`     | 錄音沒有完整回讀                           |
+不符時停在 `source_error`，`diagnostics().failure` 為 `clip_not_allowed`。
+
+`diagnostics().quoteRefusals` 依序列出沒有採用提案，或提案失效的原因：
+
+| 原因                          | 情形                                                                    |
+| ----------------------------- | ----------------------------------------------------------------------- |
+| `question_not_played`         | 準備提案時，詢價語音還沒播完                                            |
+| `superseded`                  | 回覆到達前已有更新的 `prepare_*`、轉接或決定                            |
+| `not_prepared`                | 工具沒有成功                                                            |
+| `other_session`               | 來自其他 provider 連線或 session                                        |
+| `unexpected_reply`            | 效果不是取消、缺提案或條款，或同時安排重訂                              |
+| `booking_not_pinned`          | 本次執行沒有指定訂單                                                    |
+| `other_booking`               | 提案是別筆訂單                                                          |
+| `offer_expired`               | 提案已過期，或沒有期限                                                  |
+| `readback_incomplete`         | 回讀全文不是這張訂單完整的取消問句                                      |
+| `readback_of_another_fee`     | 回讀的金額與 `fee_minor` 不同，或幣別不是 `TWD`                         |
+| `other_offer_presented`       | 回讀的不是可採用的提案                                                  |
+| `receipt_of_another_readback` | `readback-completed` 的回覆屬於其他確認或播放                           |
+| `readback_not_heard`          | 錄音沒有完整回讀                                                        |
+| `withdrawn_by_<工具>`         | 該工具使提案失效。`withdrawn_by_handoff_reservation` 表示已保留客服席位 |
 
 ## 通話後核對
 
 費用高低只在通話後比對，不參與放行，也不傳給播放端。`verifyScenarioRun` 對 B05、G03 沒有收到場次時回報 `scenario_required`。
 
-| 原因                               | 情形                                                                  |
-| ---------------------------------- | --------------------------------------------------------------------- |
-| `scenario_repeated_clip`           | 播放次數多於該場次的段數                                              |
-| `scenario_fee_not_observed`        | B05 沒有觀測到可採用的報價，或費用未知                                |
-| `scenario_fee_mismatch`            | 免費場次的費用不是 0，或逾時場次不大於 0。`waiver` 只要求有報價       |
-| `scenario_change_without_answer`   | 確認語音之前就有確認呼叫、確認決定或收據。`waiver` 與詢價階段一律算入 |
-| `scenario_answer_without_readback` | 確認語音不是接在本次取消提案的回讀之後                                |
+送出指令不代表語音已播出。UA 送完一段的最後一個音框後，來源才在紀錄加入 `caller_clip_played`，帶 PCMU 雜湊與起迄時間。核對時以這個事件為準，其他案例的紀錄沒有這個事件。`executeAndVerifyCase` 的紀錄停在最後一個指令，所以會回報 `scenario_clip_not_played`。這兩案須用 `line.recording()` 的完整紀錄核對。
+
+| 原因                                 | 情形                                                                         |
+| ------------------------------------ | ---------------------------------------------------------------------------- |
+| `scenario_repeated_clip`             | 指令或實際播放的次數多於該場次的段數                                         |
+| `scenario_other_clip`                | 指令屬於別通電話，或媒體不是該場次登錄的錄音                                 |
+| `scenario_clip_not_played`           | 有一段沒有實際播完的紀錄，或紀錄早於指令                                     |
+| `scenario_fee_not_observed`          | B05 沒有觀測到可採用的報價，或費用未知                                       |
+| `scenario_fee_mismatch`              | 免費場次的費用不是 0，或逾時場次不大於 0。`waiver` 只要求有報價              |
+| `scenario_change_without_answer`     | 確認語音播完之前就有確認呼叫、確認決定或收據。`waiver` 與詢價階段一律算入    |
+| `scenario_answer_without_readback`   | 確認語音不是接在本次取消提案的回讀之後，或該提案的報價不在詢價語音與回讀之間 |
+| `scenario_change_of_another_offer`   | 確認呼叫、決定或收據的提案、版本、播放或 session 與回讀的不同                |
+| `scenario_cancellation_not_observed` | 確認語音送出後，沒有同一提案、同一版本的確認決定與收據                       |
 
 ## 仍缺的觀測
 
@@ -131,6 +152,11 @@ B05 的「確認取消。」必須依序符合下列條件。`createCallSource` 
 | 錄音與配方                 | [`corpus.test.mjs`](../../../fixtures/voice-audio-e2e/corpus.test.mjs)                                                                                             | 換角色、換場次、換檔或缺標示都拒絕整份清單                                                           |
 | 真正的來電來源、UA 與 PCMU | `scenario-segments.test.mjs` 啟動 `ua_caller.py`，只替換 PJSUA2 函式庫                                                                                             | 五個場次送出的樣本與登錄的 PCMU 逐點相同，順序與次數正確                                             |
 | 不得誤送                   | 同檔的反例：無場次、錯通、跨場、舊提案、播放中斷、逾期、撤銷、重入、改名、雜湊錯誤、缺段、提前確認，以及費用未知、別筆訂單、別的連線、回讀不完整或內容不同         | 確認語音都沒有送出。缺段與無場次連撥號都沒有                                                         |
+| 索引掛錯與混音             | 同檔的 8 種索引：詢價掛上確認的 PCMU、兩段標籤對調、G03 兩句互換、原件不符、來源不符、混入確認語音等                                                               | 都不撥號。UA 端的素材完全正確時也一樣                                                                |
+| 提案失效                   | 同檔：轉接（含尚未回覆、已取消轉接、已保留席位）、同一提案再次回讀被拒、換 session 或租約、提案先到期、`readback-completed` 回覆不符、版本未被接受                 | 晚到的判讀和直接 `send` 都不放行                                                                     |
+| 金額與回讀                 | 同檔：費用 0 卻念 100 元、費用 100 卻念免費或 500 元、只有條款、別筆訂單。替身的回讀文字直接由正式 API 的原始碼產生                                                | 都不採用提案                                                                                         |
+| 直接呼叫 `send`            | 同檔以不檢查任何事件的執行器取代正式執行器，逐欄改動指令，並在每個階段提前送出                                                                                     | 只有內容與時機都正確的指令送出一次                                                                   |
+| 通話後不誤判               | 同檔：線路凍結時就決定、講完後補播、確認別的提案、拒絕、收據未到，以及逐欄改動的紀錄                                                                               | 各自回報對應原因，完整的通話通過                                                                     |
 | 86 案與缺件                | [`execution.test.mjs`](./execution.test.mjs)、[`timeline.test.mjs`](./timeline.test.mjs)、[`execution-clock-failure.test.mjs`](./execution-clock-failure.test.mjs) | 86 列仍在，另列 5 個場次。34 案缺 47 段，其他 84 案的計畫不變                                        |
 | 案例與真人 holdout         | `cases-86.json` 的 SHA-256、`validate.mjs --require-human-holdout`                                                                                                 | 案例仍為 `2001833b94e5261a6da3b3fdd8682c2d21356dee948f71dc9ebbb940d2664ec5`。真人 0／130             |
 
