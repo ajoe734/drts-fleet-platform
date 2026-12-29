@@ -1303,7 +1303,11 @@ keepsSilent(
 keepsSilent(
   "the offer itself ran out first, before its confirmation did",
   async (h) => {
-    await heardThen({ prepare: { ttlMs: 2500 } })(h);
+    // The confirmation outlasts the run, so only the offer can end it in time.
+    await heardThen({
+      prepare: { ttlMs: 2500 },
+      present: { ttlMs: 3 * LIMIT },
+    })(h);
     await h.done;
     h.judged.resolve(true);
     await forceAnswer(h);
