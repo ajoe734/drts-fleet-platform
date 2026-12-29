@@ -194,6 +194,7 @@ class SupervisorTickRunner:
             key: deepcopy(worker)
             for key, worker in state["workers"].items() if is_terminal_worker(worker)
         }
+        before_delivery = None
 
         def reload_snapshot() -> dict[str, Any]:
             latest = self.ports.load_runtime_state(config)
@@ -205,6 +206,13 @@ class SupervisorTickRunner:
             for key, worker in receipts.items():
                 if key not in latest["workers"]:
                     latest["workers"][key] = deepcopy(worker)
+            # A writer can read before the delivery checkpoint and save during
+            # sync. Replay its edits on the committed lease, even on failure.
+            if (before_delivery is not None
+                    and latest["supervisor"].get("tick") != baseline["supervisor"]["tick"]):
+                committed = deepcopy(baseline)
+                _apply_external_changes(committed, before_delivery, latest)
+                return committed
             return latest
 
         try:
@@ -252,6 +260,7 @@ class SupervisorTickRunner:
                 )
                 if not self._save(config, state, options):
                     return TickResult(changed, False, plan.focus_mode, plan.phases[:-1])
+                before_delivery = baseline
                 revision, baseline = _runtime_revision(config), deepcopy(state)
             changed = self.ports.sync_github_bus(config, state) or changed
             refresh()
