@@ -5416,8 +5416,12 @@ export class StasisCallController extends EventEmitter {
     try {
       await this.requestHangup(held);
     } catch (error) {
-      // Cleanup must still proceed.
-      if (!(error instanceof AriHttpError && error.status === 404)) return;
+      // Cleanup must still proceed. PBX can have ended it all the same, so ask
+      // before it is hung up again.
+      if (!(error instanceof AriHttpError && error.status === 404)) {
+        this.recordAnswer(held, false);
+        return;
+      }
     }
     // A client that cannot read back needs more proof than a name.
     if (this.ariClient.getChannel) this.noteLost([held], [held]);

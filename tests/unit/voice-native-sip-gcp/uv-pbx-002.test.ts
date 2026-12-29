@@ -29045,6 +29045,57 @@ describe("paired carrier media start phase", () => {
     },
   );
 
+  it.each(
+    (["fails", "gets no answer"] as const).flatMap((hangup) =>
+      (
+        [
+          { pbxHas: "a later caller", pbxIs: "readable" },
+          { pbxHas: "nobody", pbxIs: "readable" },
+          { pbxHas: "the same channel", pbxIs: "readable" },
+          { pbxHas: "the same channel", pbxIs: "unreadable" },
+        ] as const
+      ).map((told) => ({ hangup, ...told })),
+    ),
+  )(
+    "asks PBX who has chan-9 before it hangs up a refused caller again, of whom nothing was known before and whose first hangup $hangup (then PBX has: $pbxHas, and is $pbxIs)",
+    async ({ hangup, pbxHas, pbxIs }) => {
+      const pbx = pbxHolds();
+      let deletes = 0;
+      const f = createReusedEmHttpFixture({
+        paired: false,
+        ...pbx.options,
+        handleDeleteChannel: async (id) => {
+          deletes += 1;
+          if (deletes > 1) return pbx.options.handleDeleteChannel(id);
+          if (hangup === "fails") return new Response(null, { status: 503 });
+          throw new TypeError("fetch failed");
+        },
+      });
+      try {
+        const refused = callerUnder(f, "chan-9");
+        refused.args = [];
+        pbx.held.set("chan-9", refused.channel);
+        await f.fireAri(refused);
+        await pause();
+        expect([deletes, looksFor(f, "chan-9")]).toEqual([1, 0]);
+        const later = callerUnder(f, "chan-9").channel;
+        later.name = "PJSIP/carrier-trunk-00000010";
+        if (pbxHas === "a later caller") pbx.held.set("chan-9", later);
+        if (pbxHas === "nobody") pbx.held.delete("chan-9");
+        if (pbxIs === "unreadable") pbx.setReadable(false);
+        await f.fireAri(refused);
+        await pause();
+        expect(looksFor(f, "chan-9")).toBe(pbxIs === "unreadable" ? 3 : 1);
+        expect(deletes).toBe(pbxHas === "the same channel" ? 2 : 1);
+        expect(pbx.held.get("chan-9")).toBe(
+          pbxHas === "a later caller" ? later : undefined,
+        );
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
   it.each([
     { until: "its id is told as em-7", pbxIs: "unreadable" },
     { until: "its id is told as em-7", pbxIs: "readable" },
@@ -29321,10 +29372,15 @@ describe("paired carrier media start phase", () => {
     },
   );
 
-  it.each([{ asked: "recording tap" }, { asked: "notice clock" }] as const)(
-    "sends no request for the $asked of Call 1 however closely the answer that its channel is gone follows the last confirmation",
-    async ({ asked }) => {
+  it.each([
+    { asked: "recording tap", news: "the answer that its channel is gone" },
+    { asked: "recording tap", news: "an event of a later channel" },
+    { asked: "notice clock", news: "the answer that its channel is gone" },
+  ] as const)(
+    "sends no request for the $asked of Call 1 however closely $news follows the last confirmation",
+    async ({ asked, news }) => {
       const isTap = asked === "recording tap";
+      const isEvent = news === "an event of a later channel";
       const id = isTap ? "snoop-in-session-1" : "chan-1";
       const run = async (between: number) => {
         const pbx = pbxHolds();
@@ -29395,7 +29451,19 @@ describe("paired carrier media start phase", () => {
           await f.waitForCondition(() => slow.asked(id) >= 1);
           await pause();
           const confirmations = slow.answers[id]!.splice(0);
+          // PBX created the tap after this one was named.
+          if (isEvent) later.creationtime = f.nextIso(2);
           pbx.held.set(id, later);
+          if (isEvent) {
+            slow.slow.clear();
+            for (const confirm of confirmations) confirm();
+            for (let n = 0; n < between; n++) await Promise.resolve();
+            isTold = true;
+            void pressKey(f, later);
+            await work;
+            await pause();
+            return [late, pbx.held.get(id) === later ? 0 : 1];
+          }
           const channel = isTap ? "Snoop/chan-1-in" : inbound.channel.name;
           const ask = f.ari.getChannel.bind(f.ari);
           f.ari.getChannel = (...args) => {
@@ -29427,14 +29495,72 @@ describe("paired carrier media start phase", () => {
     },
   );
 
+  it.each([{ paired: true }, { paired: false }])(
+    "asks for no recording of Call 1, and reports no failed one, after he hung up while PBX was asked about him (paired=$paired)",
+    async ({ paired }) => {
+      const pbx = pbxHolds();
+      const slow = slowAnswers(pbx);
+      const asked: string[] = [];
+      const f = createReusedEmHttpFixture({
+        paired,
+        recordingEligible: true,
+        attachRecording: async () => ({ close: vi.fn() }),
+        ...pbx.options,
+        handleGetChannel: slow.handleGetChannel,
+        handleRequest: (method, { pathname }) => {
+          if (method === "POST" && /\/(variable|snoop|record)$/.test(pathname))
+            asked.push(pathname);
+          const [, , kind, id] = pathname.split("/");
+          return method === "GET" && kind === "bridges"
+            ? Promise.resolve(
+                Response.json({
+                  id,
+                  technology: "softmix",
+                  bridge_type: "mixing",
+                  channels: [...(f.bridgeMembers.get(id!) ?? [])],
+                }),
+              )
+            : undefined;
+        },
+      });
+      const setupFailed = vi.fn();
+      f.gateway.controller.on("call.recording_setup_failed", setupFailed);
+      try {
+        const { inbound } = await openHeldCall1(f, pbx);
+        slow.slow.add("chan-1");
+        const work = f.gateway.activateAuthorizedRecording(
+          "session-1",
+          "token-1",
+          new AbortController().signal,
+        );
+        await f.waitForCondition(() => slow.asked("chan-1") === 1);
+        slow.slow.clear();
+        await endLeg(f, inbound.channel);
+        await pause();
+        const looks = looksFor(f, "chan-1");
+        slow.releaseAll();
+        await work;
+        await pause();
+        expect(asked).toEqual([]);
+        expect(setupFailed).not.toHaveBeenCalled();
+        expect(looksFor(f, "chan-1")).toBe(looks);
+      } finally {
+        slow.releaseAll();
+        f.cleanup();
+      }
+    },
+  );
+
   it.each([
     { first: "Call 1's leg", hangup: "succeeds" },
     { first: "Call 1's leg", hangup: "fails" },
     { first: "a refused caller", hangup: "succeeds" },
     { first: "a refused caller", hangup: "fails" },
+    { first: "a refused caller", hangup: "fails", again: 2 },
   ] as const)(
-    "asks PBX to hang up em-1 for one channel at a time (first for $first, that request $hangup)",
-    async ({ first, hangup }) => {
+    "asks PBX to hang up em-1 for one channel at a time (first for $first, that request $hangup, and then $again more)",
+    async ({ first, hangup, ...more }) => {
+      const again = "again" in more ? more.again : 0;
       const pbx = pbxHolds();
       const underWay = deferred<void>();
       let deletes = 0;
@@ -29443,7 +29569,9 @@ describe("paired carrier media start phase", () => {
         ...pbx.options,
         handleDeleteChannel: async (id) => {
           if (id !== "em-1" || ++deletes > 1)
-            return pbx.options.handleDeleteChannel(id);
+            return id === "em-1" && deletes <= 1 + again
+              ? new Response(null, { status: 503 })
+              : pbx.options.handleDeleteChannel(id);
           await underWay.promise;
           return new Response(null, { status: hangup === "fails" ? 503 : 204 });
         },
@@ -29484,12 +29612,12 @@ describe("paired carrier media start phase", () => {
         underWay.resolve();
         await settled(f);
         await pause();
-        expect(deletes).toBe(hangup === "succeeds" ? 1 : 2);
+        expect(deletes).toBe(hangup === "succeeds" ? 1 : 2 + again);
         expect(pbx.held.get("em-1")).toBe(
           hangup === "succeeds" ? later : undefined,
         );
         expect(f.cleanupFailedEvents).toHaveLength(
-          isLegFirst && hangup === "fails" ? 1 : 0,
+          isLegFirst && hangup === "fails" ? 1 : again,
         );
       } finally {
         underWay.resolve();
@@ -29497,6 +29625,45 @@ describe("paired carrier media start phase", () => {
       }
     },
   );
+
+  it("hangs up a refused caller under chan-9 while PBX has not answered the request to hang up em-1", async () => {
+    const pbx = pbxHolds();
+    const underWay = deferred<void>();
+    const deletes: string[] = [];
+    const f = createReusedEmHttpFixture({
+      paired: false,
+      ...pbx.options,
+      handleDeleteChannel: async (id) => {
+        deletes.push(id);
+        if (id === "em-1") await underWay.promise;
+        return deletes.filter((asked) => asked === id).length === 1 &&
+          id === "chan-9"
+          ? new Response(null, { status: 503 })
+          : pbx.options.handleDeleteChannel(id);
+      },
+    });
+    try {
+      const { inbound } = await openHeldCall1(f, pbx);
+      await endLeg(f, inbound.channel, "ChannelHangupRequest");
+      await f.waitForCondition(() => deletes.includes("em-1"));
+      const refused = callerUnder(f, "chan-9");
+      refused.args = [];
+      pbx.held.set("chan-9", refused.channel);
+      await f.fireAri(refused);
+      await pause();
+      await f.fireAri(refused);
+      await pause();
+      expect(deletes.filter((id) => id !== "chan-1")).toEqual([
+        "em-1",
+        "chan-9",
+        "chan-9",
+      ]);
+      expect(pbx.held.has("chan-9")).toBe(false);
+    } finally {
+      underWay.resolve();
+      f.cleanup();
+    }
+  });
 
   it("does not hang up chan-1 for a next caller whom PBX said is gone just before he was admitted, although PBX cannot be read any more", async () => {
     const run = async (between: number) => {
