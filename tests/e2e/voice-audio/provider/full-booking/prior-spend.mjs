@@ -111,7 +111,7 @@ export const dev5PinnedRun36 = Object.freeze({
 // before cloud authentication. Any merge push or subsequent run stops here.
 export const dev5Authorized = Object.freeze({
   number: 37,
-  branch: "gemini/voice-e2e-live-provider-001-dev-5",
+  branch: "gemini2/voice-e2e-live-provider-001-dev-5",
   micros: 984_427,
 });
 const pinnedRuns = Object.freeze([

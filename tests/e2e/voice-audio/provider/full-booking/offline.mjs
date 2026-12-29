@@ -5807,7 +5807,7 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   const env35 = {
     GITHUB_RUN_NUMBER: "35",
     GITHUB_RUN_ATTEMPT: "1",
-    GITHUB_HEAD_REF: "gemini/voice-e2e-live-provider-001-dev-5",
+    GITHUB_HEAD_REF: "gemini2/voice-e2e-live-provider-001-dev-5",
   };
   const testRun35Auth = {
     dev5Auth: { number: 35, branch: env35.GITHUB_HEAD_REF, micros: 0 },
@@ -5886,7 +5886,7 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   };
   assert.deepEqual(dev5Authorized, {
     number: 37,
-    branch: "gemini/voice-e2e-live-provider-001-dev-5",
+    branch: "gemini2/voice-e2e-live-provider-001-dev-5",
     micros: 984_427,
   });
   assert.equal(dev5PinnedTimeoutRun35.micros, 800_000);
@@ -6045,6 +6045,33 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
       ),
     /budget_run_unauthorized/,
   );
+  // Prior owner's branch is rejected for authorized Run #37 without invoking gh.
+  const priorOwnerEnv37 = {
+    ...env37,
+    GITHUB_HEAD_REF: "gemini/voice-e2e-live-provider-001-dev-5",
+  };
+  assert.throws(
+    () =>
+      checkHistory(
+        {
+          ...priorOwnerEnv37,
+          GITHUB_REPOSITORY: "owner/repo",
+          RUNNER_TEMP: tmpdir(),
+        },
+        () => assert.fail("prior owner branch must not invoke gh"),
+      ),
+    /budget_run_unauthorized/,
+  );
+  assert.throws(
+    () =>
+      priorSpend(
+        priorOwnerEnv37,
+        [...archiveEntries, pinnedRun35, pinnedRun36],
+        () => null,
+        () => null,
+      ),
+    /budget_run_unauthorized/,
+  );
   assert.throws(
     () =>
       priorSpend(
@@ -6093,7 +6120,7 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     550,
   );
   // Single-call failed DEV-5 prefix receipt with stage="finished" is accepted and priced,
-  // while non-finished stages ("call_failed", "budget_stop") fail closed.
+  // while non-finished stages ("call_failed", "budget_stop") and calls_complete=false fail closed.
   const singleCallReceipt35 = {
     ...receipt35,
     calls: receipt35.calls.slice(0, 1),
@@ -6107,6 +6134,27 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
       { dev5Auth: { number: 36, branch: env36.GITHUB_HEAD_REF, micros: 550 } },
     ),
     550,
+  );
+  // Non-pinned DEV-5 receipt with calls_complete=false must stay rejected.
+  assert.throws(
+    () =>
+      priorSpend(
+        env36,
+        [...archiveEntries, run35],
+        (r) =>
+          r.number === 35
+            ? { ...singleCallReceipt35, calls_complete: false }
+            : null,
+        () => null,
+        {
+          dev5Auth: {
+            number: 36,
+            branch: env36.GITHUB_HEAD_REF,
+            micros: 550,
+          },
+        },
+      ),
+    /budget_receipt_invalid/,
   );
   // Pre-dial midnight_guard receipt counts as zero spend only when calls are empty.
   const midnightGuardReceipt35 = {
