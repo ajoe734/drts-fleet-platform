@@ -17,6 +17,30 @@ const isObject = (value) =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const isNonEmptyString = (value) =>
   typeof value === "string" && value.length > 0 && value.trim() === value;
+const SHA1_HEX_RE = /^[a-f0-9]{40}$/u;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/u;
+
+function isAbortSignalLike(value) {
+  return (
+    isObject(value) &&
+    typeof value.aborted === "boolean" &&
+    typeof value.addEventListener === "function" &&
+    typeof value.removeEventListener === "function"
+  );
+}
+
+function isParentSessionReceiver(value) {
+  if (!isObject(value) || value === globalThis) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto === null || proto === Object.prototype) return false;
+  return (
+    value.candidateId === "gemini_live" &&
+    typeof value.connect === "function" &&
+    typeof value.requestConfirmationDecision === "function" &&
+    typeof value.submitToolResult === "function" &&
+    typeof value.terminate === "function"
+  );
+}
 
 export const DEFAULT_OBSERVER_LIMITS = Object.freeze({
   maxConnections: 4,
@@ -186,14 +210,23 @@ function projectWireFrame(phase, data, maxCancelIds) {
       };
     }
     if (
-      Array.isArray(raw.toolCallCancellation?.ids) &&
-      raw.toolCallCancellation.ids.length > 0
+      Object.hasOwn(raw, "toolCallCancellation") &&
+      raw.toolCallCancellation !== undefined
     ) {
-      out.toolCallCancellation = {
-        ids: raw.toolCallCancellation.ids
-          .slice(0, maxCancelIds)
-          .map((id) => hash(String(id))),
-      };
+      if (
+        Array.isArray(raw.toolCallCancellation?.ids) &&
+        raw.toolCallCancellation.ids.length > 0
+      ) {
+        out.toolCallCancellation = {
+          ids: raw.toolCallCancellation.ids
+            .slice(0, maxCancelIds)
+            .map((id) => hash(String(id))),
+        };
+      } else {
+        out.toolCallCancellation = {
+          ids: [hash("malformed_tool_call_cancellation")],
+        };
+      }
     }
     if (isObject(raw.serverContent) && raw.serverContent.interrupted === true) {
       out.serverContent = { interrupted: true };
@@ -441,12 +474,18 @@ export function createNativeBookingObserver(options = {}) {
   if (typeof nowMs !== "function") {
     throw new NativeBookingObserverError("invalid_clock");
   }
+  if (signal !== undefined && !isAbortSignalLike(signal)) {
+    throw new NativeBookingObserverError("invalid_abort_signal");
+  }
 
   const limits = validateLimits(rawLimits);
 
   let disposed = false;
   let judging = false;
   let factoryBound = false;
+  let signalSubscribed = false;
+  let ownerBound = false;
+  let ownerSessionRef = null;
   let terminatedReason = null;
   let retainedBytes = 0;
   let totalAttempts = 0;
@@ -578,12 +617,12 @@ export function createNativeBookingObserver(options = {}) {
       ) {
         recordAbnormalTermination(id);
       }
+      const atMs = readClockMs();
+      if (atMs === null || !isActive() || !ownedConnections.has(id)) return;
       if (events.length >= limits.maxEvents) {
         recordFailure("event_limit_exceeded");
         return;
       }
-      const atMs = readClockMs();
-      if (atMs === null) return;
       events.push({ ...event, at_ms: atMs });
     } catch {
       recordFailure("observation_collection_error");
@@ -595,12 +634,12 @@ export function createNativeBookingObserver(options = {}) {
       if (!isActive()) return;
       const id = session?.connection_sha256;
       if (!ownedConnections.has(id)) return;
+      const atMs = readClockMs();
+      if (atMs === null || !isActive() || !ownedConnections.has(id)) return;
       if (sessions.length >= limits.maxSessions) {
         recordFailure("session_limit_exceeded");
         return;
       }
-      const atMs = readClockMs();
-      if (atMs === null) return;
       sessions.push({ ...session, at_ms: atMs });
     } catch {
       recordFailure("observation_collection_error");
@@ -619,8 +658,13 @@ export function createNativeBookingObserver(options = {}) {
       clearTimeout(timer);
       timer = undefined;
     }
-    if (signal) {
-      signal.removeEventListener("abort", onAbort);
+    if (signal && signalSubscribed) {
+      signalSubscribed = false;
+      try {
+        signal.removeEventListener("abort", onAbort);
+      } catch {
+        // Ensure cleanup finishes even if signal.removeEventListener throws.
+      }
     }
     if (unsubscribe) {
       try {
@@ -636,6 +680,8 @@ export function createNativeBookingObserver(options = {}) {
     }
     for (const detach of detachCallbacks) detach();
     detachCallbacks.clear();
+    ownerBound = false;
+    ownerSessionRef = null;
     events.length = 0;
     sessions.length = 0;
     failures.length = 0;
@@ -673,13 +719,22 @@ export function createNativeBookingObserver(options = {}) {
       throw new NativeBookingObserverError("transport_factory_already_bound");
     }
     factoryBound = true;
-    return (url, headers) => {
-      if (!isActive()) return baseFactory(url, headers);
+    return function wrappedTransportFactory(...args) {
+      if (!isActive()) return Reflect.apply(baseFactory, this, args);
+      if (!isParentSessionReceiver(this)) {
+        recordFailure("unattributed_parent_session");
+      } else if (!ownerBound) {
+        ownerBound = true;
+        ownerSessionRef = new WeakRef(this);
+      } else if (ownerSessionRef?.deref() !== this) {
+        recordFailure("cross_session_transport_factory");
+        return Reflect.apply(baseFactory, this, args);
+      }
       const factoryCall = { hookCount: 0 };
       const previous = activeFactoryContext;
       activeFactoryContext = { observer: handle, factoryCall };
       try {
-        const result = baseFactory(url, headers);
+        const result = Reflect.apply(baseFactory, this, args);
         if (factoryCall.hookCount === 0) {
           recordFailure("unhooked_transport_attempt");
         } else if (factoryCall.hookCount > 1) {
@@ -704,21 +759,27 @@ export function createNativeBookingObserver(options = {}) {
     terminatedReason = "observer_aborted";
     disposed = true;
   } else {
-    state = getOrInstallProjectionState(projection);
-    state.activeObservers.add(handle);
-    unsubscribe = transport.subscribeNativeProviderObservation(
-      onEvent,
-      onSession,
-    );
-    if (signal) {
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-    if (timeoutMs !== undefined) {
-      timer = setTimeout(() => {
-        if (terminatedReason === null) terminatedReason = "observer_timed_out";
-        dispose();
-      }, timeoutMs);
-      timer.unref?.();
+    try {
+      state = getOrInstallProjectionState(projection);
+      state.activeObservers.add(handle);
+      unsubscribe = transport.subscribeNativeProviderObservation(
+        onEvent,
+        onSession,
+      );
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+        signalSubscribed = true;
+      }
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          if (terminatedReason === null) terminatedReason = "observer_timed_out";
+          dispose();
+        }, timeoutMs);
+        timer.unref?.();
+      }
+    } catch (error) {
+      dispose();
+      throw error;
     }
   }
 
@@ -734,7 +795,7 @@ export function createNativeBookingObserver(options = {}) {
     }
   }
 
-  async function awaitWhileLive(invoke) {
+  async function awaitWhileLive(invoke, failureCode) {
     assertLiveState();
     let onTerminate;
     const terminated = new Promise((_, reject) => {
@@ -743,10 +804,23 @@ export function createNativeBookingObserver(options = {}) {
     });
     terminated.catch(() => {});
     try {
-      const sourcePromise = Promise.resolve(invoke());
+      let sourcePromise;
+      try {
+        sourcePromise = Promise.resolve(invoke());
+      } catch {
+        assertLiveState();
+        throw new NativeBookingObserverError(failureCode);
+      }
+      const sanitizedSource = sourcePromise.then(
+        (value) => value,
+        () => {
+          assertLiveState();
+          throw new NativeBookingObserverError(failureCode);
+        },
+      );
       // Prevent late unhandled rejections if abort/timeout settles first.
-      sourcePromise.catch(() => {});
-      return await Promise.race([sourcePromise, terminated]);
+      sanitizedSource.catch(() => {});
+      return await Promise.race([sanitizedSource, terminated]);
     } finally {
       terminationWaiters.delete(onTerminate);
     }
@@ -757,6 +831,7 @@ export function createNativeBookingObserver(options = {}) {
       throw new NativeBookingObserverError("observer_judge_in_progress");
     }
     judging = true;
+    timer?.ref?.();
     try {
       assertLiveState();
       if (!isObject(inputs)) {
@@ -785,10 +860,12 @@ export function createNativeBookingObserver(options = {}) {
         );
       }
 
-      const readback = await awaitWhileLive(() =>
-        inputs.observeReadback({
-          voiceSessionId: inputs.voiceSessionId,
-        }),
+      const readback = await awaitWhileLive(
+        () =>
+          inputs.observeReadback({
+            voiceSessionId: inputs.voiceSessionId,
+          }),
+        "readback_observer_failed",
       );
       assertLiveState();
       if (!hasValidReadback(readback)) {
@@ -797,19 +874,23 @@ export function createNativeBookingObserver(options = {}) {
         );
       }
 
-      const apiObserved = await awaitWhileLive(() =>
-        hasApiObserver
-          ? inputs.apiObserver.readonly()
-          : inputs.observeApi({ voiceSessionId: inputs.voiceSessionId }),
+      const apiObserved = await awaitWhileLive(
+        () =>
+          hasApiObserver
+            ? inputs.apiObserver.readonly()
+            : inputs.observeApi({ voiceSessionId: inputs.voiceSessionId }),
+        "api_observer_failed",
       );
       assertLiveState();
       const { api, exchanges } = normalizeApiObservation(apiObserved);
 
-      const slot = await awaitWhileLive(() =>
-        inputs.observeSlot({
-          voiceSessionId: inputs.voiceSessionId,
-          armed: readback.armed,
-        }),
+      const slot = await awaitWhileLive(
+        () =>
+          inputs.observeSlot({
+            voiceSessionId: inputs.voiceSessionId,
+            armed: readback.armed,
+          }),
+        "db_observer_failed",
       );
       assertLiveState();
       if (!isObject(slot)) {
@@ -849,6 +930,27 @@ export function createNativeBookingObserver(options = {}) {
         judgment: readback.judgment,
       });
 
+      if (
+        !SHA1_HEX_RE.test(inputs.approved.candidateSha) ||
+        !SHA1_HEX_RE.test(api?.sha?.last_observed_api_sha)
+      ) {
+        throw new NativeBookingObserverError("unverified_api_origin");
+      }
+      const voiceSessionSha256 = hash(inputs.voiceSessionId);
+      if (
+        !SHA256_HEX_RE.test(voiceSessionSha256) ||
+        !SHA256_HEX_RE.test(readback.judgePromptSha256) ||
+        !judged.connections.every((c) => SHA256_HEX_RE.test(c.sha256)) ||
+        !judged.calls.every(
+          (c) =>
+            SHA256_HEX_RE.test(c.call) &&
+            SHA256_HEX_RE.test(c.connection) &&
+            SHA256_HEX_RE.test(c.output),
+        )
+      ) {
+        throw new NativeBookingObserverError("invalid_summary_digest");
+      }
+
       return Object.freeze({
         version: 1,
         kind: "native_booking_observer_summary",
@@ -859,7 +961,7 @@ export function createNativeBookingObserver(options = {}) {
         openaiProven: false,
         limitations: OBSERVER_LIMITATIONS,
         candidateSha: inputs.approved.candidateSha,
-        voiceSessionSha256: hash(inputs.voiceSessionId),
+        voiceSessionSha256,
         judgePromptSha256: readback.judgePromptSha256,
         connections: Object.freeze(
           judged.connections.map((c) =>
