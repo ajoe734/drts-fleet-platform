@@ -1,8 +1,19 @@
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
 from typing import Any
+from unittest.mock import patch
 
+from control_plane.infra import runtime_repo
+from control_plane.runtime import supervisor_runtime as runtime
 from control_plane.usecases.supervisor_tick import (
     SupervisorTickOptions,
     SupervisorTickPorts,
@@ -138,6 +149,97 @@ class SupervisorTickRunnerTests(unittest.TestCase):
         ]
         positions = [calls.index(name) for name in ordered]
         self.assertEqual(positions, sorted(positions))
+
+
+class SupervisorTickPersistenceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.path = root / "state.json"
+        self.config = {
+            "paths": {
+                "state_file": str(self.path),
+                "status_file": str(root / "board.json"),
+                "approval_queue": str(root / "approvals.json"),
+                "activity_log": str(root / "events.jsonl"),
+                "event_queue": str(root / "queue.jsonl"),
+            },
+            "schema": {
+                "tasks_path": "tasks", "handoffs_path": "handoffs", "task_id_field": "id",
+                "assignee_field": "owner", "reviewer_field": "reviewer", "status_field": "status",
+            },
+            "agents": {"a": {"display_name": "A"}, "b": {"display_name": "B"}},
+            "supervisor": {"deadlock_breaker_enabled": False},
+            "ready_dispatcher": {"enabled": False},
+            "chair_review": {"enabled": False},
+        }
+        (root / "board.json").write_text(json.dumps({"tasks": [
+            {"id": "T", "status": "done", "owner": "A", "candidate_lifecycle_version": 1,
+             "worker_outcomes": {"exit": {"command": "handoff", "outcome": "advanced"}}},
+        ]}))
+        self.now = "2026-12-29T12:00:00Z"
+        self.enterContext(patch.object(runtime, "utc_now", side_effect=lambda: self.now))
+        for name in ("_sd_notify", "refresh_control_plane_summary", "maintain_disk_guard",
+                     "cleanup_inactive_worker_worktrees", "sync_github_bus"):
+            self.enterContext(patch.object(runtime, name, return_value=False))
+
+    def test_run_once_publishes_reaped_child_and_live_lease_before_slow_work(self) -> None:
+        live = self.enterContext(subprocess.Popen(
+            [sys.executable, "-c", "input()"], stdin=subprocess.PIPE,
+        ))
+        self.addCleanup(live.communicate, b"\n", timeout=5)
+        exited = self.enterContext(subprocess.Popen([sys.executable, "-c", "pass"]))
+        # Leave the exited child waitable for the real supervisor reaper.
+        os.waitid(os.P_PID, exited.pid, os.WEXITED | os.WNOWAIT)
+        state = runtime_repo.default_state()
+        state["supervisor"].update(pid=1, last_heartbeat_at="2026-12-29T11:59:00Z")
+        state["workers"] = {
+            "exit": {"status": "running", "run_id": "exit", "agent_id": "a",
+                     "task_id": "T", "pid": exited.pid},
+            "live": {"status": "running", "run_id": "live", "agent_id": "b",
+                     "task_id": "U", "pid": live.pid},
+        }
+        state["provider_pauses"]["a"] = {"kind": "maintenance"}
+        runtime_repo.save_runtime_state(self.config, state)
+        entered, release = Event(), Event()
+        snapshots = []
+
+        def observe(*_args):
+            snapshots.append(json.loads(self.path.read_text()))
+            return False
+
+        def block_sync(*_args):
+            entered.set()
+            self.assertTrue(release.wait(10))
+            return False
+
+        runtime.maintain_disk_guard.side_effect = observe
+        runtime.cleanup_inactive_worker_worktrees.side_effect = observe
+        runtime.sync_github_bus.side_effect = block_sync
+        started = self.now
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            tick = pool.submit(runtime.run_once, self.config, watch=True, quiet=True)
+            try:
+                if not entered.wait(5):
+                    tick.result(timeout=1)
+                    self.fail("sync did not start")
+                self.now = "2026-12-29T12:02:00Z"
+                self.assertFalse(tick.done())
+                snapshots.append(json.loads(self.path.read_text()))
+                for snapshot in snapshots:
+                    supervisor = snapshot["supervisor"]
+                    self.assertEqual(supervisor["last_heartbeat_at"], started)
+                    self.assertEqual(supervisor["pid"], os.getpid())
+                    self.assertEqual(supervisor["mode_occupancy"]["execution"]["running"], 1)
+                    self.assertEqual(snapshot["workers"]["exit"]["terminal_outcome"], "advanced")
+                    self.assertEqual(snapshot["workers"]["live"]["pid"], live.pid)
+                    self.assertEqual(snapshot["provider_pauses"]["a"]["kind"], "maintenance")
+            finally:
+                release.set()
+            self.assertTrue(tick.result(timeout=5))
+        saved = json.loads(self.path.read_text())["supervisor"]
+        self.assertEqual(saved["started_at"], started)
+        self.assertEqual(saved["last_heartbeat_at"], self.now)
+        self.assertIsNone(live.poll())
 
 
 if __name__ == "__main__":
