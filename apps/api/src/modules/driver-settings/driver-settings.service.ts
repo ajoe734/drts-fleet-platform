@@ -12,6 +12,31 @@ import type { DatabaseService } from "../../common/db";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
 import { DriverSettingsRepository } from "./driver-settings.repository";
 
+type DriverTaskNotice = Parameters<
+  AuditNotificationService["recordNotification"]
+>[0] & {
+  channel: "driver_task";
+};
+type DriverTaskSink = AuditNotificationService & {
+  deliverDriverTaskNotice?: (
+    driverId: string,
+    input: DriverTaskNotice,
+  ) => void | Promise<void>;
+};
+
+// Both producers already know the driver. Keep the synchronous audit API for
+// other channels and for callers without a settings service.
+export function recordDriverTaskNotification(
+  audit: DriverTaskSink,
+  driverId: string,
+  input: DriverTaskNotice,
+): void | Promise<void> {
+  if (audit.deliverDriverTaskNotice) {
+    return audit.deliverDriverTaskNotice(driverId, input);
+  }
+  audit.recordNotification(input);
+}
+
 @Injectable()
 export class DriverSettingsService implements OnModuleInit {
   private settings: DriverSettings[] = [];
@@ -250,6 +275,29 @@ export class DriverSettingsService implements OnModuleInit {
     const originalRecordNotification = target.recordNotification.bind(
       this.auditNotificationService,
     );
+
+    const sink: DriverTaskSink = this.auditNotificationService;
+    sink.deliverDriverTaskNotice = (driverId, input) => {
+      const deliver = (current: DriverSettings) => {
+        if (current.notificationsEnabled !== false) {
+          // Already checked the authoritative row. Do not filter it again
+          // using the local snapshot from when this process started.
+          originalRecordNotification(input);
+        }
+      };
+      const current = this.readForDriver(driverId);
+      if (current instanceof Promise) {
+        return current.then(deliver, (error) => {
+          // A failed preference read cannot undo a committed assignment or
+          // statement. Report the error and do not use a stale opt-in.
+          this.repository?.reportPersistenceFailure(
+            error,
+            "driver task notice",
+          );
+        });
+      }
+      deliver(current);
+    };
 
     target.recordNotification = (input: any) => {
       const driverId = this.extractDriverId(input);

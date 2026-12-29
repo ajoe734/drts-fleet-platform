@@ -76,6 +76,7 @@ import {
   type DocumentArtifactStore,
 } from "../../common/document-artifacts";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
+import { recordDriverTaskNotification } from "../driver-settings/driver-settings.service";
 import {
   BANK_SETTLEMENT_STATEMENT_DISPUTE_ORIGIN,
   BillingSettlementRepository,
@@ -2543,42 +2544,58 @@ export class BillingSettlementService implements OnModuleInit {
               target,
               requestId,
             );
-          if (this.billingSettlementRepository?.isEnabled()) {
-            return this.billingSettlementRepository.withDriverStatementTarget(
-              identity,
-              execute,
+          const result = this.billingSettlementRepository?.isEnabled()
+            ? await this.billingSettlementRepository.withDriverStatementTarget(
+                identity,
+                execute,
+              )
+            : await execute({
+                load: async () => ({
+                  statements: this.driverStatements
+                    .filter(
+                      (statement) =>
+                        statement.periodMonth === identity.periodMonth &&
+                        statement.driverId === identity.driverId,
+                    )
+                    .map((statement) => this.cloneStatement(statement)),
+                  reimbursements: this.reimbursementBatches
+                    .filter(
+                      (batch) =>
+                        batch.periodMonth === identity.periodMonth &&
+                        batch.driverId === identity.driverId,
+                    )
+                    .map((batch) => this.cloneReimbursementBatch(batch)),
+                }),
+                reserve: async (create) => {
+                  const proposal = this.driverTargetProposals.get(key) ?? create();
+                  this.driverTargetProposals.set(key, structuredClone(proposal));
+                  return structuredClone(proposal);
+                },
+                persist: (changes) =>
+                  this.persistChanges(changes, "generate_driver_statements"),
+                claimSuccessEffects: async () => {
+                  if (this.driverTargetFanouts.has(key)) return false;
+                  this.driverTargetFanouts.add(key);
+                  return true;
+                },
+              });
+          if (result.statementNotice) {
+            await recordDriverTaskNotification(
+              this.auditNotificationService,
+              result.statementNotice.driverId,
+              {
+                tenantId: null,
+                channel: "driver_task",
+                title: "Driver statement generated",
+                message: `Statement ${result.statementNotice.receiptNo} is ready for driver ${result.statementNotice.driverId}.`,
+                status: "unread",
+              },
             );
           }
-          return execute({
-            load: async () => ({
-              statements: this.driverStatements
-                .filter(
-                  (statement) =>
-                    statement.periodMonth === identity.periodMonth &&
-                    statement.driverId === identity.driverId,
-                )
-                .map((statement) => this.cloneStatement(statement)),
-              reimbursements: this.reimbursementBatches
-                .filter(
-                  (batch) =>
-                    batch.periodMonth === identity.periodMonth &&
-                    batch.driverId === identity.driverId,
-                )
-                .map((batch) => this.cloneReimbursementBatch(batch)),
-            }),
-            reserve: async (create) => {
-              const proposal = this.driverTargetProposals.get(key) ?? create();
-              this.driverTargetProposals.set(key, structuredClone(proposal));
-              return structuredClone(proposal);
-            },
-            persist: (changes) =>
-              this.persistChanges(changes, "generate_driver_statements"),
-            claimSuccessEffects: async () => {
-              if (this.driverTargetFanouts.has(key)) return false;
-              this.driverTargetFanouts.add(key);
-              return true;
-            },
-          });
+          return {
+            statement: result.statement,
+            reimbursementBatchIds: result.reimbursementBatchIds,
+          };
         });
       this.driverTargetCommands.set(key, run);
       try {
@@ -2959,19 +2976,19 @@ export class BillingSettlementService implements OnModuleInit {
         );
       }
       syncCanonical(finalState);
+      let statementNotice:
+        | { driverId: string; receiptNo: string }
+        | undefined;
       if (
         (!proposal.statementAlreadyExisted ||
           (reimbursement && !proposal.reimbursementAlreadyExisted)) &&
         (await target.claimSuccessEffects())
       ) {
         if (!proposal.statementAlreadyExisted) {
-          this.auditNotificationService.recordNotification({
-            tenantId: null,
-            channel: "driver_task",
-            title: "Driver statement generated",
-            message: `Statement ${statement.receiptNo} is ready for driver ${identity.driverId}.`,
-            status: "unread",
-          });
+          statementNotice = {
+            driverId: identity.driverId,
+            receiptNo: statement.receiptNo,
+          };
           this.recordAudit(
             {
               actorId: null,
@@ -3020,6 +3037,7 @@ export class BillingSettlementService implements OnModuleInit {
       return {
         statement: this.cloneStatement(committedStatement),
         reimbursementBatchIds: committedBatch ? [committedBatch.batchId] : [],
+        statementNotice,
       };
     } catch (error) {
       if (this.billingSettlementRepository?.isEnabled()) {
