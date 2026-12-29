@@ -31302,4 +31302,93 @@ describe("paired carrier media start phase", () => {
       );
     },
   );
+
+  it("does not hang up a next caller under em-1 for a refused one whose end PBX tells right after it could not be read, however closely", async () => {
+    const run = async (between: number) => {
+      const t = await refuseWhileCall1Waits({ paired: false }, "missing_dnis");
+      const { f, pbx, slow, old } = t;
+      try {
+        // Nobody waits for a media leg, and an earlier one is known under em-1.
+        f.createGates[0]!.reject(new AriHttpError(400, "refused"));
+        await settled(f);
+        await f.fireAri(old);
+        await f.waitForCondition(() => deletesOf(f, "em-1") === 1);
+        await pause();
+        const refused = callerUnder(f, "em-1");
+        refused.channel.name = "PJSIP/carrier-trunk-00000010";
+        refused.args = [];
+        pbx.held.set("em-1", refused.channel);
+        t.setUnreadable(true);
+        slow.slow.add("em-1");
+        let asked = slow.nextAsked("em-1");
+        void f.fireAri(refused);
+        for (let look = 0; look < 3; look++) {
+          await asked;
+          asked = slow.nextAsked("em-1");
+          slow.answers["em-1"]![look]!();
+        }
+        for (let n = 0; n < between; n++) await Promise.resolve();
+        const next = callerUnder(f, "em-1").channel;
+        next.name = "PJSIP/carrier-trunk-00000011";
+        pbx.held.set("em-1", next);
+        void endLeg(f, refused.channel, "ChannelDestroyed");
+        await pause();
+        await pause();
+        return [
+          pbx.held.get("em-1") === next,
+          slow.asked("em-1"),
+          deletesOf(f, "em-1") <= 2,
+        ];
+      } finally {
+        t.cleanup();
+      }
+    };
+    expect(await Promise.all(hangupGaps.map(run))).toEqual(
+      hangupGaps.map(() => [true, 3, true]),
+    );
+  });
+
+  it("does not hang up em-1 for an untimed refused caller once PBX told that it destroyed him, even if PBX still names him", async () => {
+    const t = await refuseWhileCall1Waits({ paired: false }, "missing_dnis");
+    const { f, pbx, slow, old } = t;
+    try {
+      const { creationtime, ...untimed } = old.channel;
+      expect(creationtime).toBeDefined();
+      pbx.held.set("em-1", untimed);
+      slow.slow.add("em-1");
+      const asked = slow.nextAsked("em-1");
+      void f.fireAri({ ...old, channel: untimed });
+      await asked;
+      await endLeg(f, untimed, "ChannelDestroyed");
+      slow.releaseAll();
+      await pause();
+      expect(looksFor(f, "em-1")).toBe(1);
+      expect(deletesOf(f, "em-1")).toBe(0);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("reports why a request that PBX's answer allows could not be sent", async () => {
+    const pbx = pbxHolds();
+    const f = createReusedEmHttpFixture({ paired: false, ...pbx.options });
+    const rejected: unknown[] = [];
+    f.gateway.controller.on("call.rejected", ({ error }) =>
+      rejected.push(error),
+    );
+    f.ari.answerChannel = () => {
+      throw new Error("not sent");
+    };
+    try {
+      const inbound = f.makeInbound("chan-1");
+      pbx.held.set("chan-1", inbound.channel);
+      await f.fireAri(inbound);
+      await settled(f);
+      expect(rejected).toEqual(["not sent"]);
+      expect(deletesOf(f, "chan-1")).toBe(1);
+      expect(pbx.held.size).toBe(0);
+    } finally {
+      f.cleanup();
+    }
+  });
 });
