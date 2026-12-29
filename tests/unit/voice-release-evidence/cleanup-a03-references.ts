@@ -35,6 +35,11 @@ const returnRoute = prefix + "return-to-ai";
 const observerTest =
   "tests/d2/voice-customer-service/loopback-and-scenarios.test.mjs";
 const faultTest = "tests/e2e/voice-audio/faults/fault-api-controls.test.mjs";
+const audio = "tests/e2e/voice-audio/";
+const seat = audio + "asterisk/isolated/api-seat.mjs";
+const seatTest = audio + "scenario/api-seat.test.mjs";
+const triggers = audio + "scenario/audio-triggers.mjs";
+const execution = audio + "scenario/trigger-execution.test.mjs";
 
 // Superset of compose.test.ts, VOICE-LLM-09 and the §3 flag search.
 // Include relative/barrel imports and symbols even without a class declaration.
@@ -416,7 +421,173 @@ function isReturnRoute(file: string, node: ts.Node) {
   );
 }
 
+// Only an unexported, single const can introduce these local fixtures.
+function constScope(value: ts.Node, name: string) {
+  const declaration = value.parent;
+  if (
+    !ts.isVariableDeclaration(declaration) ||
+    declaration.initializer !== value ||
+    declaration.name.getText() !== name ||
+    !ts.isVariableDeclarationList(declaration.parent)
+  )
+    return;
+  const list = declaration.parent;
+  if (
+    list.flags & ts.NodeFlags.Const &&
+    list.declarations.length === 1 &&
+    ts.isVariableStatement(list.parent) &&
+    !list.parent.modifiers
+  )
+    return list.parent.parent;
+}
+
+// Check every option, including duplicate keys and computed overrides. Do not
+// discard spaces inside literals or accept arbitrary expressions in the body.
+function matchesFields(
+  value: ts.Expression,
+  fields: { [key: string]: string | ((node: ts.Expression) => boolean) },
+) {
+  if (!ts.isObjectLiteralExpression(value)) return false;
+  const remaining = new Map(Object.entries(fields));
+  for (const prop of value.properties) {
+    if (!ts.isPropertyAssignment(prop)) return false;
+    const key = prop.name.getText();
+    const expected = remaining.get(key);
+    if (
+      typeof expected === "function"
+        ? !expected(prop.initializer)
+        : prop.initializer.getText() !== expected
+    )
+      return false;
+    remaining.delete(key);
+  }
+  return remaining.size === 0;
+}
+
+function isolatedMediaAck(file: string, node: ts.Node) {
+  if (file === seatTest)
+    return (
+      ts.isStringLiteral(node) &&
+      node.text ===
+        "/api/callcenter/voice/sessions/session/handoffs/handoff/pbx-media-ack" &&
+      constScope(node, "ACK_PATH") === node.getSourceFile()
+    );
+  if (ts.isRegularExpressionLiteral(node))
+    return (
+      node.getText() ===
+        String.raw`/^\/api\/callcenter\/voice\/sessions\/([^/]+)\/handoffs\/([^/]+)\/pbx-media-ack$/u` &&
+      constScope(node, "MEDIA_ACK") === node.getSourceFile()
+    );
+  if (!ts.isTemplateMiddle(node) || !ts.isTemplateSpan(node.parent))
+    return false;
+  const url = node.parent.parent;
+  const call = url.parent;
+  if (
+    !ts.isTemplateExpression(url) ||
+    url.getText() !==
+      "`${api}/api/callcenter/voice/sessions/${encodeURIComponent(session)}/handoffs/${encodeURIComponent(handoff)}/pbx-media-ack`" ||
+    !ts.isCallExpression(call) ||
+    call.questionDotToken ||
+    call.expression.getText() !== "fetch" ||
+    call.arguments[0] !== url ||
+    call.arguments.length !== 2 ||
+    !ts.isAwaitExpression(call.parent)
+  )
+    return false;
+  const scope = constScope(call.parent, "response");
+  if (!scope || !ts.isBlock(scope)) return false;
+  const signal = scope.parent;
+  if (
+    !ts.isFunctionDeclaration(signal) ||
+    signal.name?.text !== "signal" ||
+    !(ts.getCombinedModifierFlags(signal) & ts.ModifierFlags.Async) ||
+    !ts.isBlock(signal.parent) ||
+    !ts.isFunctionDeclaration(signal.parent.parent) ||
+    signal.parent.parent.name?.text !== "createSeatProbe"
+  )
+    return false;
+  return matchesFields(call.arguments[1]!, {
+    method: '"POST"',
+    headers: (headers) =>
+      matchesFields(headers, {
+        '"content-type"': '"application/json"',
+        authorization: "gate.workload()",
+        '"x-drts-voice-capability"': "`Bearer ${capability}`",
+      }),
+    signal: "AbortSignal.timeout(6000)",
+    body: "JSON.stringify({ mediaAckVersion: 1 })",
+  });
+}
+
+// The role names a recording. Only the reviewed turn slots and the expected
+// command roles in the positive assertion use this spelling as data.
+function callerClipRole(file: string, node: ts.Node) {
+  if (!ts.isStringLiteral(node) || node.text !== "requestHandoff") return false;
+  if (file === execution) {
+    const assertion = ts.findAncestor(
+      node,
+      ts.isExpressionStatement,
+    )?.expression;
+    return (
+      assertion &&
+      ts.isCallExpression(assertion) &&
+      !assertion.questionDotToken &&
+      assertion.expression.getText() === "assert.deepEqual" &&
+      assertion.arguments.length === 2 &&
+      assertion.arguments[0]?.getText() ===
+        "result.commands.map(({ role }) => role)" &&
+      assertion.arguments[1]?.getText() ===
+        '["requestHandoff", "withdrawHandoff"].slice(0, clips)'
+    );
+  }
+  const call = node.parent;
+  if (
+    !ts.isCallExpression(call) ||
+    call.questionDotToken ||
+    call.arguments[0] !== node ||
+    call.arguments[1]?.getText() !== "askForAgent()" ||
+    !ts.isArrayLiteralExpression(call.parent)
+  )
+    return false;
+  const turns = call.parent.parent;
+  if (
+    !ts.isPropertyAssignment(turns) ||
+    turns.name.getText() !== "turns" ||
+    !ts.isObjectLiteralExpression(turns.parent)
+  )
+    return false;
+  const row = turns.parent.parent;
+  if (
+    !ts.isPropertyAssignment(row) ||
+    !ts.isStringLiteral(row.name) ||
+    !ts.isObjectLiteralExpression(row.parent) ||
+    constScope(row.parent, "ROWS") !== node.getSourceFile()
+  )
+    return false;
+  const slots = call.parent.elements;
+  if (row.name.text === "VA-H09")
+    return (
+      slots.length === 2 &&
+      slots[0]?.getText() === "...bookThenConfirm()" &&
+      slots[1] === call &&
+      call.expression.getText() === "onPrompt" &&
+      call.arguments.length === 3 &&
+      call.arguments[2]?.getText() === '["operation_accepted"]'
+    );
+  return (
+    ["VA-H06", "VA-H07", "VA-H11"].includes(row.name.text) &&
+    slots[0] === call &&
+    call.expression.getText() === "first" &&
+    call.arguments.length === 2
+  );
+}
+
 function routeKind(file: string, node: ts.Node | undefined, after: string) {
+  // A changed session or handoff must not fall through to generic PBX suffixes.
+  if (file === seat || file === seatTest)
+    return node && isolatedMediaAck(file, node)
+      ? "isolated_media_ack"
+      : "test_dependency";
   if (node && isReturnRoute(file, node)) return "return_to_ai";
   if (file === observerTest && node && rejectedByObserver(node))
     return "regression_guard";
@@ -627,6 +798,10 @@ function classify(
         ? "otp_fixture"
         : "regression_guard";
     if (rule === "compat") {
+      if (file === triggers || file === execution)
+        return callerClipRole(file, node)
+          ? "caller_clip_role"
+          : "test_dependency";
       const retained = retainedHandoff(file, node);
       if (retained) return retained;
     }
