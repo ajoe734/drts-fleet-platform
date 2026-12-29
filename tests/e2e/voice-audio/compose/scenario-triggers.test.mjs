@@ -140,7 +140,8 @@ test("the separate transcript can only come from the source of the recognised H1
     [undefined, undefined, "好，確認。"],
   );
   assert.equal(digestBytes(clips[2].text), plan.turns[2].text_sha256);
-  const { createRecogniser } = await import("../faults/isolated/provider-peer.mjs");
+  const { createRecogniser } =
+    await import("../faults/isolated/provider-peer.mjs");
   const recognise = createRecogniser(clips);
   assert.equal(recognise(clips[1].ulaw).text, undefined);
   assert.equal(recognise(clips[2].ulaw).text, clips[2].text);

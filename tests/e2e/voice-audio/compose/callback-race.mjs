@@ -111,23 +111,59 @@ export function createBarrier(race, wait, answer, log) {
   };
 }
 
-// A failed UPDATE must roll back the confirmation, contact binding and task.
-// A sequence is nontransactional so we can distinguish a real withdrawal fault
-// from an unrelated 5xx. Only this run's throwaway PG database owns the probe.
-async function failWithdrawal(db, handoff) {
-  check(/^[0-9a-f-]{36}$/u.test(handoff), "trigger_invalid_handoff");
-  await db.query(`CREATE SEQUENCE voice.h11_fault;
-    CREATE FUNCTION voice.h11_stop() RETURNS trigger LANGUAGE plpgsql AS $$
+// createCallbackDurable uses a savepoint, so row xmin can identify a
+// subtransaction. Collect the top-level xid at the actual writes instead.
+// The evidence rolls back with the product. Only the fault counter survives.
+async function observeWrites(db, session, handoff, failWithdrawal) {
+  for (const id of [session, handoff])
+    check(/^[0-9a-f-]{36}$/u.test(id), "trigger_invalid_handoff");
+  const tables = [
+    [
+      "handoff",
+      "UPDATE",
+      `NEW.handoff_id='${handoff}' AND NEW.queue_status='cancelled' AND OLD.queue_status IS DISTINCT FROM NEW.queue_status`,
+    ],
+    [
+      "confirmation",
+      "UPDATE",
+      "NEW.state='consumed' AND OLD.state IS DISTINCT FROM NEW.state",
+    ],
+    [
+      "proposal",
+      "UPDATE",
+      "NEW.status='consumed' AND OLD.status IS DISTINCT FROM NEW.status",
+    ],
+    ["callback_task", "INSERT", "true"],
+    ["callback_task_contact_binding", "INSERT", "true"],
+  ];
+  // Each DDL batch is a single, transactional simple query. Only the
+  // disposable voice_audio_<run> database may install this observer.
+  await db.query(`CREATE TABLE voice.h11_writes (relation text, txn xid8);
+    CREATE SEQUENCE voice.h11_fault;
+    CREATE FUNCTION voice.h11_observe() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
-        PERFORM nextval('voice.h11_fault');
-        RAISE EXCEPTION 'isolated_h11_withdrawal';
+        IF ${failWithdrawal ? "true" : "false"} AND TG_TABLE_NAME='handoff' THEN
+          PERFORM nextval('voice.h11_fault');
+          RAISE EXCEPTION 'isolated_h11_withdrawal';
+        END IF;
+        INSERT INTO voice.h11_writes VALUES (TG_TABLE_NAME, pg_current_xact_id());
+        RETURN NEW;
       END $$;
-    CREATE TRIGGER h11_stop BEFORE UPDATE ON voice.handoff FOR EACH ROW
-      WHEN (OLD.handoff_id='${handoff}' AND NEW.queue_status='cancelled')
-      EXECUTE FUNCTION voice.h11_stop()`);
+    ${tables
+      .map(
+        ([
+          name,
+          operation,
+          condition,
+        ]) => `CREATE TRIGGER h11_observe AFTER ${operation} ON voice.${name}
+      FOR EACH ROW WHEN (NEW.voice_session_id='${session}' AND ${condition})
+      EXECUTE FUNCTION voice.h11_observe();`,
+      )
+      .join("\n")}`);
   return async () => {
-    await db.query(`DROP TRIGGER h11_stop ON voice.handoff;
-      DROP FUNCTION voice.h11_stop(); DROP SEQUENCE voice.h11_fault`);
+    await db.query(`${tables.map(([name]) => `DROP TRIGGER h11_observe ON voice.${name};`).join("\n")}
+      DROP FUNCTION voice.h11_observe(); DROP SEQUENCE voice.h11_fault;
+      DROP TABLE voice.h11_writes`);
   };
 }
 
@@ -345,7 +381,8 @@ export async function callbackAdapter({ run, modules, current, race }) {
                 evidence.playbackGeneration === arm.playbackGeneration &&
                 evidence.startedAfterPlaybackSeq === arm.sequence &&
                 trusted.sourceUtteranceRefs?.length === 1 &&
-                trusted.sourceUtteranceRefs[0] === evidence.sourceUtteranceRef &&
+                trusted.sourceUtteranceRefs[0] ===
+                  evidence.sourceUtteranceRef &&
                 tool.args.decision === "confirm" &&
                 tool.args.proposal_ref === prepared.proposal_ref,
               "trigger_foreign_callback_answer",
@@ -540,8 +577,12 @@ export async function callbackAdapter({ run, modules, current, race }) {
           !seat.seen("answered"),
         "trigger_foreign_callback_request",
       );
-      if (race === "withdrawal_failed")
-        cleanup = await failWithdrawal(db, handoff);
+      cleanup = await observeWrites(
+        db,
+        sessionId,
+        handoff,
+        race === "withdrawal_failed",
+      );
       barrier = createBarrier(race, wait, () => seat.answer(), audit.order);
 
       // The synthetic peer supplies only model turns. It waits for the actual
@@ -642,7 +683,9 @@ export async function callbackAdapter({ run, modules, current, race }) {
         c.state AS confirmation,c.confirmation_id,c.decision,p.proposal_ref,p.operation_ref,
         t.task_id,t.create_command_id,t.create_action_key,t.create_payload_hash,t.status,t.resource_scope_id,
         t.scheduled_at,t.due_at,b.task_id AS bound,i.target_resource_ref,
-        h.xmin=t.xmin AND c.xmin=t.xmin AND p.xmin=t.xmin AND b.xmin=t.xmin AS atomic,
+        (SELECT count(*)=5 AND count(DISTINCT relation)=5 AND count(DISTINCT txn)=1
+           FROM voice.h11_writes) AS atomic,
+        NOT EXISTS (SELECT 1 FROM voice.h11_writes) AS no_writes,
         (SELECT count(*)::int FROM voice.callback_task) AS tasks,
         (SELECT count(*)::int FROM voice.callback_attempt) AS attempts
       FROM voice.session s JOIN voice.handoff h USING (voice_session_id)
@@ -693,7 +736,10 @@ export async function callbackAdapter({ run, modules, current, race }) {
       audit.atomic = true;
     } else
       check(
-        !r.task_id && r.confirmation !== "consumed" && r.decision !== "confirm",
+        r.no_writes &&
+          !r.task_id &&
+          r.confirmation !== "consumed" &&
+          r.decision !== "confirm",
         "trigger_unexpected_callback",
       );
     return r;
