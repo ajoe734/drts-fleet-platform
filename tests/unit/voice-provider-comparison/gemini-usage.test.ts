@@ -20,6 +20,7 @@ import {
 } from "../../../tools/voice-provider-comparison/pricing-and-budget.mjs";
 import {
   extractGeminiUsageObservation,
+  installUsageObserverOnTransportFactory,
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/provider-usage-preload.mjs";
 import {
@@ -153,6 +154,58 @@ describe("Gemini Live usage receipts (offline)", () => {
       { promptTokenCount: 10, responseTokenCount: 2, ...extras },
       150,
     ],
+    [
+      "total omitted, explicit zero response",
+      { promptTokenCount: 10, responseTokenCount: 0 },
+      30,
+    ],
+    [
+      "Vertex total omitted",
+      { promptTokenCount: 10, candidatesTokenCount: 2, ...extras },
+      150,
+    ],
+    ["partial with extras", { totalTokenCount: 12, ...extras }, 240],
+    [
+      "prompt and extras",
+      { promptTokenCount: 10, totalTokenCount: 12, ...extras },
+      150,
+    ],
+    ["Live thoughts outside total", { ...base, thoughtsTokenCount: 3 }, 90],
+    [
+      "Live tools outside total",
+      {
+        ...base,
+        toolUsePromptTokenCount: 5,
+        toolUsePromptTokensDetails: [{ tokenCount: 4 }],
+      },
+      114,
+    ],
+    [
+      "omitted modality",
+      { ...base, responseTokensDetails: [{ tokenCount: 1 }] },
+      54,
+    ],
+    [
+      "partial text detail",
+      {
+        ...base,
+        promptTokensDetails: [
+          { modality: "TEXT", tokenCount: 4 },
+          { modality: "AUDIO" },
+        ],
+      },
+      44,
+    ],
+    [
+      "missing prompt even with cached detail",
+      {
+        totalTokenCount: 12,
+        cachedContentTokenCount: 2,
+        cacheTokensDetails: [{ modality: "TEXT", tokenCount: 2 }],
+      },
+      144,
+    ],
+    ["uncategorized remainder", { ...base, totalTokenCount: 14 }, 78],
     ["response omitted", { promptTokenCount: 10, totalTokenCount: 12 }, 54],
     [
       "detail count omitted",
@@ -165,7 +218,11 @@ describe("Gemini Live usage receipts (offline)", () => {
       JSON.parse(JSON.stringify(obs)).usage,
     );
     expect(usage).not.toBeNull();
+    expect(usage.input_tokens + usage.output_tokens).toBe(usage.total_tokens);
     expect(computeUsageCostUsd(provider, usage)).toBe(micros / 1e6);
+    expect(
+      computeUsageCostUsd(provider, usage, undefined, "gemini-3.8-live"),
+    ).toBeGreaterThanOrEqual(micros / 1e6);
   });
 
   it("stops on malformed details without passing through arbitrary IPC strings", () => {
@@ -198,5 +255,241 @@ describe("Gemini Live usage receipts (offline)", () => {
       },
     });
     expect(JSON.stringify(meter.getSummary())).not.toContain(marker);
+  });
+
+  it.each([
+    [null, "expected_object", "usageMetadata"],
+    ["private-synthetic-data", "expected_object", "usageMetadata"],
+    [[], "expected_object", "usageMetadata"],
+    [{}, "insufficient_counts", "totalTokenCount"],
+    [{ promptTokenCount: 10 }, "insufficient_counts", "totalTokenCount"],
+    [{ responseTokenCount: 2 }, "insufficient_counts", "totalTokenCount"],
+    [
+      { ...base, totalTokenCount: 0 },
+      "expected_positive_total",
+      "totalTokenCount",
+    ],
+    [
+      { promptTokenCount: 0, responseTokenCount: 0 },
+      "expected_positive_total",
+      "totalTokenCount",
+    ],
+    [
+      { ...base, totalTokenCount: "12" },
+      "expected_nonnegative_integer",
+      "totalTokenCount",
+    ],
+    [
+      { ...base, promptTokenCount: -1 },
+      "expected_nonnegative_integer",
+      "promptTokenCount",
+    ],
+    [
+      { ...base, responseTokenCount: 1.5 },
+      "expected_nonnegative_integer",
+      "responseTokenCount",
+    ],
+    [
+      { ...base, thoughtsTokenCount: null },
+      "expected_nonnegative_integer",
+      "thoughtsTokenCount",
+    ],
+    [
+      { ...base, toolUsePromptTokenCount: false },
+      "expected_nonnegative_integer",
+      "toolUsePromptTokenCount",
+    ],
+    [
+      { ...base, candidatesTokenCount: 1 },
+      "conflicting_output_counts",
+      "candidatesTokenCount",
+    ],
+    [
+      { ...base, ...extras, totalTokenCount: 15 },
+      "inconsistent_extra_counts",
+      "totalTokenCount",
+    ],
+    [
+      {
+        promptTokenCount: 10,
+        candidatesTokenCount: 2,
+        totalTokenCount: 12,
+        ...extras,
+      },
+      "inconsistent_extra_counts",
+      "totalTokenCount",
+    ],
+    [
+      { ...base, cachedContentTokenCount: 11 },
+      "cache_exceeds_prompt",
+      "cachedContentTokenCount",
+    ],
+    [
+      { ...base, promptTokensDetails: {} },
+      "expected_array",
+      "promptTokensDetails",
+    ],
+    [
+      { ...base, promptTokensDetails: [null] },
+      "expected_detail_object",
+      "promptTokensDetails",
+    ],
+    [
+      { ...base, responseTokensDetails: [{ tokenCount: -1 }] },
+      "invalid_token_count",
+      "responseTokensDetails",
+    ],
+    [
+      {
+        ...base,
+        candidatesTokensDetails: [{ modality: "private-synthetic-data" }],
+      },
+      "invalid_modality",
+      "candidatesTokensDetails",
+    ],
+    [
+      { ...base, promptTokensDetails: [{ modality: "IMAGE", tokenCount: 11 }] },
+      "details_exceed_count",
+      "promptTokensDetails",
+    ],
+    [
+      { ...base, responseTokensDetails: [{ tokenCount: 3 }] },
+      "details_exceed_count",
+      "responseTokensDetails",
+    ],
+    [
+      { totalTokenCount: 5, responseTokensDetails: [{ tokenCount: 6 }] },
+      "details_exceed_count",
+      "responseTokensDetails",
+    ],
+    [
+      {
+        ...base,
+        cacheTokensDetails: [{ tokenCount: 2 }],
+        cachedContentTokenCount: 1,
+      },
+      "details_exceed_count",
+      "cacheTokensDetails",
+    ],
+    [
+      { ...base, toolUsePromptTokensDetails: [{ tokenCount: 1 }] },
+      "missing_tool_count",
+      "toolUsePromptTokenCount",
+    ],
+    [
+      {
+        ...base,
+        toolUsePromptTokenCount: 1,
+        toolUsePromptTokensDetails: [{ tokenCount: 2 }],
+      },
+      "details_exceed_count",
+      "toolUsePromptTokensDetails",
+    ],
+    [
+      {
+        ...base,
+        responseTokensDetails: [{ tokenCount: 2 }],
+        candidatesTokensDetails: [{ tokenCount: 1 }],
+      },
+      "conflicting_output_details",
+      "candidatesTokensDetails",
+    ],
+    [
+      { totalTokenCount: Number.MAX_SAFE_INTEGER + 1 },
+      "expected_nonnegative_integer",
+      "totalTokenCount",
+    ],
+    [
+      { promptTokenCount: Number.MAX_SAFE_INTEGER, responseTokenCount: 1 },
+      "expected_positive_total",
+      "totalTokenCount",
+    ],
+  ] as const)(
+    "rejects %j immediately (%s on %s)",
+    (metadata, failed_check, field) => {
+      expect(parseGeminiUsagePayload(metadata)).toBeNull();
+      const meter = new CostMeter({ provider, modelId, capUsd: 2 });
+      const hangups: string[] = [];
+      meter.beginCall("C", {
+        onForceHangup: (reason: string) => hangups.push(reason),
+      });
+      const obs = extractGeminiUsageObservation({ usageMetadata: metadata });
+      const result = meter.recordProviderObservation(
+        "C",
+        JSON.parse(JSON.stringify(obs)),
+      );
+      expect(hangups).toEqual(["invalid_usage_report"]);
+      expect(result).toMatchObject({
+        ok: false,
+        hangup: true,
+        charged_upper_bound_usd: 0.06,
+      });
+      expect(meter.spentUsd).toBe(0.06);
+      const end = meter.endCall("C");
+      expect(end.callSummary.usage_rejections).toMatchObject([
+        { failed_check, field },
+      ]);
+      expect(meter.canStartNextCall("C2").allowed).toBe(false);
+      expect(JSON.stringify(meter.getSummary())).not.toContain(
+        "private-synthetic-data",
+      );
+    },
+  );
+
+  it.each(["turnComplete", "close", "next usage"])(
+    "charges periodic usage without covering later output on %s",
+    (finish) => {
+      const meter = new CostMeter({ provider, modelId, capUsd: 2 });
+      meter.beginCall("C");
+      const socket = new EventTarget();
+      const mod: {
+        createHostedNativeVoiceTransportFactory: (
+          target: unknown,
+        ) => () => EventTarget;
+      } = {
+        createHostedNativeVoiceTransportFactory: () => () => socket,
+      };
+      const restore = installUsageObserverOnTransportFactory({
+        hostedWebsocketModule: mod,
+        report: (obs: unknown) => meter.recordProviderObservation("C", obs),
+      });
+      const emit = (frame: unknown) =>
+        socket.dispatchEvent(
+          new MessageEvent("message", { data: JSON.stringify(frame) }),
+        );
+      try {
+        mod.createHostedNativeVoiceTransportFactory({ provider: "gemini" })();
+        socket.dispatchEvent(new Event("open"));
+        emit({ usageMetadata: { totalTokenCount: 12 } });
+        emit({ serverContent: { modelTurn: { parts: [] } } });
+        if (finish === "next usage") emit({ usageMetadata: base });
+        if (finish !== "close") emit({ serverContent: { turnComplete: true } });
+        socket.dispatchEvent(new Event("close"));
+        const end = meter.endCall("C");
+        expect(end.ok).toBe(finish === "next usage");
+        expect(end.callSummary.usage_event_count).toBe(
+          finish === "next usage" ? 2 : 1,
+        );
+        expect(meter.spentUsd).toBe(
+          finish === "next usage" ? 0.000198 : 0.060144,
+        );
+      } finally {
+        restore();
+      }
+    },
+  );
+
+  it("enforces the shared budget on partial receipts", () => {
+    const meter = new CostMeter({ provider, modelId, capUsd: 2 });
+    meter.beginCall("C");
+    const result = meter.recordUsageEvent("C", { totalTokenCount: 170000 });
+    expect(result).toMatchObject({
+      ok: false,
+      hangup: true,
+      event_cost_usd: 2.04,
+    });
+    expect(meter.stopped).toBe(true);
+    expect(meter.endCall("C").ok).toBe(false);
+    expect(meter.canStartNextCall("C2").allowed).toBe(false);
   });
 });

@@ -1355,6 +1355,8 @@ export function installUsageObserverOnTransportFactory({
             for (const obs of observations) {
               if (obs.kind === "provider_turn_activity") {
                 if (!turnHasActivity) {
+                  // A periodic receipt cannot cover subsequent output.
+                  turnReceivedUsage = false;
                   turnHasActivity = true;
                   safeReport(obs);
                 }

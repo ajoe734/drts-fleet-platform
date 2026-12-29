@@ -2993,6 +2993,7 @@ export class CostMeter {
     if (!active || active.callId !== callId) return { ok: false };
     const conn = this.#getOrCreateConnection(active, connectionId);
     conn.inFlightTurn = true;
+    conn.turnHasUsage = false;
     return { ok: true, connectionId: conn.id };
   }
 

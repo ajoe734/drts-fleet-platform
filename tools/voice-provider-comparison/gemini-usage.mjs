@@ -149,7 +149,7 @@ export function inspectGeminiUsage(raw) {
 
   const details = {};
   for (const key of DETAILS) {
-    const counts = { sum: 0, text: 0 };
+    const counts = { sum: 0, text: 0, audio: 0 };
     details[key] = counts;
     if (!Object.hasOwn(raw, key)) continue;
     if (!Array.isArray(raw[key])) return reject("expected_array", key);
@@ -169,6 +169,7 @@ export function inspectGeminiUsage(raw) {
         return reject("invalid_token_count", key, index);
       counts.sum += entry.tokenCount;
       if (modality === "TEXT") counts.text += entry.tokenCount;
+      if (modality === "AUDIO") counts.audio += entry.tokenCount;
     }
   }
 
@@ -198,7 +199,8 @@ export function inspectGeminiUsage(raw) {
     raw.responseTokensDetails &&
     raw.candidatesTokensDetails &&
     (out.sum !== details.candidatesTokensDetails.sum ||
-      out.text !== details.candidatesTokensDetails.text)
+      out.text !== details.candidatesTokensDetails.text ||
+      out.audio !== details.candidatesTokensDetails.audio)
   ) {
     return reject("conflicting_output_details", "candidatesTokensDetails");
   }
@@ -227,13 +229,6 @@ export function inspectGeminiUsage(raw) {
   }
 
   const available = billedTotal - extras;
-  const inputLimit = prompt ?? available - (output ?? out.sum);
-  if (cached > inputLimit)
-    return reject("cache_exceeds_prompt", "cachedContentTokenCount");
-  if (details.promptTokensDetails.sum > inputLimit)
-    return reject("details_exceed_count", "promptTokensDetails");
-  if (details.cacheTokensDetails.sum > inputLimit)
-    return reject("details_exceed_count", "cacheTokensDetails");
   const reportedOutput = output ?? available - input;
   if (out.sum > reportedOutput) {
     return reject(
@@ -243,12 +238,23 @@ export function inspectGeminiUsage(raw) {
         : "candidatesTokensDetails",
     );
   }
+  const inputLimit = prompt ?? available - (output ?? out.sum);
+  if (cached > inputLimit)
+    return reject("cache_exceeds_prompt", "cachedContentTokenCount");
+  if (details.promptTokensDetails.sum > inputLimit)
+    return reject("details_exceed_count", "promptTokensDetails");
+  if (details.cacheTokensDetails.sum > inputLimit)
+    return reject("details_exceed_count", "cacheTokensDetails");
 
   // With no prompt aggregate, charge the whole envelope at audio output
   // rates. Otherwise apply caching to text first (smallest possible saving).
   const textIn = prompt === undefined ? 0 : details.promptTokensDetails.text;
   const cachedText = Math.min(cached, textIn);
-  const cachedAudio = prompt === undefined ? 0 : cached - cachedText;
+  const audioIn = raw.promptTokensDetails
+    ? details.promptTokensDetails.audio
+    : input;
+  const cachedAudio =
+    prompt === undefined ? 0 : Math.min(cached - cachedText, audioIn);
   const textOut = prompt === undefined ? 0 : out.text;
   return {
     usage: {
