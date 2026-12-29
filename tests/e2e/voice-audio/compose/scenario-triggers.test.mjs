@@ -25,6 +25,7 @@ import {
   reservedSeat,
   scenarioGaps,
   triggerApi,
+  triggerClips,
   triggerObservations,
 } from "./scenario-triggers.mjs";
 
@@ -129,6 +130,21 @@ test("the authoritative map leaves 70 cases alone, including the D1 reference of
   assert.throws(() => scenarioGaps({}), /invalid_trigger_plan/u);
   const bypass = await library.prepare("VA-R09", { transportOnly: true });
   assert.throws(() => scenarioGaps(bypass), /invalid_trigger_plan/u);
+});
+
+test("the separate transcript can only come from the source of the recognised H11 confirmation", async () => {
+  const { plan } = await prepareScenario({ library, id: "VA-H11" });
+  const clips = triggerClips(plan, library.playbackAssets);
+  assert.deepEqual(
+    clips.map((clip) => clip.text),
+    [undefined, undefined, "好，確認。"],
+  );
+  assert.equal(digestBytes(clips[2].text), plan.turns[2].text_sha256);
+  const { createRecogniser } = await import("../faults/isolated/provider-peer.mjs");
+  const recognise = createRecogniser(clips);
+  assert.equal(recognise(clips[1].ulaw).text, undefined);
+  assert.equal(recognise(clips[2].ulaw).text, clips[2].text);
+  assert.equal(recognise(Buffer.alloc(8000, 255)).text, undefined);
 });
 
 test("H11 names each absent observation and checks again before opening a UA", async () => {

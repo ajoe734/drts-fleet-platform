@@ -142,19 +142,30 @@ function nextWindow() {
 export async function callbackAdapter({ run, modules, current, race }) {
   const db = run.database;
   const fixture = current.triggerFixture;
-  if (!RACES.includes(race) || !db?.query || current.batch) return;
+  if (
+    !RACES.includes(race) ||
+    typeof db?.query !== "function" ||
+    !run.runId ||
+    current.batch
+  )
+    return;
   const {
     rows: [pre],
   } = await db.query(`SELECT current_database() AS name,
-    inet_server_addr()=inet '127.0.0.1' AS isolated,
-    (SELECT count(*)::int FROM voice.callback_task) AS tasks,
-    (SELECT count(*)::int FROM voice.callback_attempt) AS attempts`);
+    inet_server_addr()=inet '127.0.0.1' AS isolated`);
   if (
-    !pre.isolated ||
+    !pre?.isolated ||
     pre.name !== "voice_audio_" + run.runId.replaceAll("-", "")
   )
     return;
-  const repo = new modules.VoiceBookingRepository(db);
+  const {
+    rows: [baseline],
+  } = await db.query(`SELECT
+    (SELECT count(*)::int FROM voice.callback_task) AS tasks,
+    (SELECT count(*)::int FROM voice.callback_attempt) AS attempts`);
+  const repo = modules.VoiceBookingRepository
+    ? new modules.VoiceBookingRepository(db)
+    : {};
   const wire = observeDuplexReadback();
   let runtime,
     arm,
@@ -173,7 +184,10 @@ export async function callbackAdapter({ run, modules, current, race }) {
     wire,
     reservation:
       fixture?.agentEndpoint &&
+      fixture.scopeId &&
+      fixture.agentId &&
       fixture.handoffQueueTarget &&
+      modules.VoiceHandoffQueueRepository &&
       modules.VoiceHandoffQueueService &&
       function (seat, event) {
         const { trace, hashId } = runtime.context;
@@ -195,7 +209,7 @@ export async function callbackAdapter({ run, modules, current, race }) {
         trace.callback = audit;
       },
     originalContact:
-      current.originalContact &&
+      typeof current.originalContact === "function" &&
       repo.createIdentityGrant &&
       repo.appendApplicationEvent &&
       async function (row) {
@@ -205,6 +219,10 @@ export async function callbackAdapter({ run, modules, current, race }) {
     pairedRecording:
       current.recordingStore?.objects &&
       modules.readSettlement &&
+      modules.ObjectStoreRecorderObjectStore &&
+      modules.ImmutableRecordingManifests &&
+      modules.FinalRecordingManifests &&
+      modules.matchPbxRecordedAudio &&
       repo.readRecordingContinuation &&
       function (recording) {
         check(
@@ -216,6 +234,8 @@ export async function callbackAdapter({ run, modules, current, race }) {
         );
       },
     armedReadback:
+      modules.createNativeToolEvidenceConnection &&
+      modules.createNativeProviderProjection &&
       repo.findConfirmationById &&
       repo.findProposalByRef &&
       function (command) {
@@ -642,8 +662,8 @@ export async function callbackAdapter({ run, modules, current, race }) {
         r.confirmation_id === presented.confirmation_id &&
         r.proposal_ref === prepared.proposal_ref &&
         r.operation_ref === prepared.operation_ref &&
-        r.attempts === pre.attempts &&
-        r.tasks === pre.tasks + Number(Boolean(task)),
+        r.attempts === baseline.attempts &&
+        r.tasks === baseline.tasks + Number(Boolean(task)),
       "trigger_callback_count",
     );
     if (task) {
