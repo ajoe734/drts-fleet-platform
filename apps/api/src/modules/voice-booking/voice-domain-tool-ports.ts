@@ -1968,7 +1968,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     errorCode: VoiceToolErrorCode = "LOCATION_AMBIGUOUS",
   ) {
     const steps = Object.values(locations);
-    const has = (status: string) =>
+    const hasStatus = (status: string) =>
       steps.some((step) => step.status === status);
     const resolveBeforeRetry = Object.entries(locations)
       .filter(([, step]) => !step.location_ref)
@@ -1976,20 +1976,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     // Gemini Live receives this result as its function response. Keep the
     // instructions in sync with next_call, including a search with no ID yet.
     const guidance = [
-      "location_ref 無效或已過期。這次未產生提案，禁止重送被拒的參照、捏造 proposal_ref 或呼叫 present_confirmation。",
+      "location_ref 無效或已過期。這次未產生提案，不可用原參數重試、捏造或沿用 proposal_ref，也不可呼叫 present_confirmation。",
       resolveBeforeRetry.length > 0 &&
-        `先對 ${resolveBeforeRetry.join("、")} 逐一呼叫 resolve_location，照 data.locations 各自的 next_call.args 傳送，只補 fill 列出的欄位。`,
-      has("search_required") &&
-        "search_required 請用來電者已說的地點填入 description，先用 mode=search 重新查詢，不要重問已知地點。",
-      has("candidate_choice_required") &&
+        `下一步對 ${resolveBeforeRetry.join("、")} 逐一呼叫 resolve_location。照 data.locations 各自的 next_call.args 傳送，只補 fill 列出的欄位。沒有 fill 就直接執行，不要重問。`,
+      hasStatus("search_required") &&
+        "search_required 請用來電者已說的地點填入 description，先用 mode=search 重新查詢。",
+      hasStatus("candidate_choice_required") &&
         "candidate_choice_required 請先問清楚候選地點或接送點，不要自行挑選。",
-      has("details_required") &&
+      hasStatus("details_required") &&
         "details_required 請先問缺少的線索，再用 mode=refine 更新。",
-      has("caller_confirmation_required") &&
+      hasStatus("caller_confirmation_required") &&
         "caller_confirmation_required 表示來電者曾否決此地，須先取得明確肯定才能選取，否則依回答用 mode=refine 修正。",
       resolveBeforeRetry.length > 0 &&
-        "用最新候選的 candidate_ref、location_task_ref 和 expected_resolution_version 呼叫 mode=select，成功後才用回傳的 data.location_ref。",
-      has("already_selected") &&
+        "候選明確後用 mode=select，帶入最新的 candidate_ref、location_task_ref，並將 resolution_version 填入 expected_resolution_version。只用選取成功回傳的 data.location_ref。",
+      hasStatus("already_selected") &&
         "already_selected 只用該地點在本次回應中的 location_ref。",
       `取得所需的有效 location_ref 後才重試 ${tool}。只有成功回傳 proposal_ref 並指示確認時，才能用該值呼叫 present_confirmation。`,
     ]

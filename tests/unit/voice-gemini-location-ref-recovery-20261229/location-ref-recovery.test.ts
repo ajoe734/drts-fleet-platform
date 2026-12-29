@@ -5,9 +5,9 @@ import {
 } from "@drts/contracts";
 import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session";
 import {
-  refOf,
   P1,
   P2,
+  refOf,
   startCall,
   stepOf,
   type Found,
@@ -70,9 +70,12 @@ describe("Gemini Live recovery after prepare_booking rejects a location_ref", ()
     expect(api.proposals.size).toBe(0);
     expect(api.slots.size).toBe(0);
     expect(api.commands).toHaveLength(0);
-    expect(refused.error_message).toMatch(/resolve_location.*mode=search/);
-    expect(refused.error_message).toContain("present_confirmation");
-    expect(refused.error_message).toContain("proposal_ref");
+    expect(refused.error_message).toMatch(
+      /resolve_location.*mode=search.*mode=select/,
+    );
+    expect(refused.error_message).toMatch(
+      /不可.*重試.*proposal_ref.*不可.*present_confirmation/,
+    );
     expect(refused).toMatchObject({
       outcome: "rejected",
       error_code: "LOCATION_AMBIGUOUS",
@@ -138,7 +141,7 @@ describe("Gemini Live recovery after prepare_booking rejects a location_ref", ()
         resolve_before_retry: ["pickup", "dropoff"],
       },
     });
-    const refs = [];
+    const refs: string[] = [];
     for (const [field, found] of [
       ["pickup", pickup],
       ["dropoff", dropoff],
@@ -159,12 +162,13 @@ describe("Gemini Live recovery after prepare_booking rejects a location_ref", ()
       refs.push(String(selected.data.location_ref));
     }
     const prepared = await c.book(refs[0]!, refs[1]!);
+    expect(c.proposals).toHaveLength(1);
+    expect(prepared.data.proposal_ref).toEqual(expect.any(String));
     expect(prepared).toMatchObject({
       outcome: "ok",
       data: { proposal_ref: c.proposals[0]!.proposalRef },
       suggested_next_actions: ["present_confirmation"],
     });
-    expect(c.proposals).toHaveLength(1);
   });
 
   it("asks for a choice only at the unresolved stop and preserves the current selection", async () => {
@@ -192,6 +196,7 @@ describe("Gemini Live recovery after prepare_booking rejects a location_ref", ()
       suggested_next_actions: ["prepare_booking"],
       data: { proposal_created: false, resolve_before_retry: [] },
     });
+    expect(ready.error_message).not.toContain("mode=select");
     expect(c.proposals).toHaveLength(0);
   });
 
