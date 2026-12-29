@@ -212,8 +212,7 @@ export class CallcenterAssistService {
     private readonly repository: CallcenterAssistRepository,
     @Optional() private readonly llm?: LlmGatewayService,
     @Optional() private readonly handoffQueue?: VoiceHandoffQueueService,
-    @Optional()
-    private readonly voiceBookingRepository?: VoiceBookingRepository,
+    @Optional() private readonly voiceBookingRepository?: VoiceBookingRepository,
   ) {}
 
   retentionDays(env: NodeJS.ProcessEnv = process.env): number {

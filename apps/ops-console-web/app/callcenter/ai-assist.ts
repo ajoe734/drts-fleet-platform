@@ -113,55 +113,67 @@ function isFinalReceipt({ status }: AuthoritativeReceiptView): boolean {
   return status === "succeeded" || status === "failed" || status === "rejected";
 }
 
-/** getDraft reads receipts separately. Only compare versions for the same
- * operation, never against the draft version or the order of GETs. */
+function shouldUpdateReceipt(
+  previous: AuthoritativeReceiptView,
+  next: AuthoritativeReceiptView,
+  acceptSnapshot: boolean,
+): boolean {
+  const before = previous.receiptVersion;
+  const after = next.receiptVersion;
+  const wasFinal = isFinalReceipt(previous);
+  const nowFinal = isFinalReceipt(next);
+
+  if (wasFinal && !nowFinal) return false;
+  if (before !== undefined && after !== undefined && before !== after) {
+    return after > before;
+  }
+  // Without a strictly newer version, only a current poll may advance
+  // pending to final or supply the version missing from a legacy final.
+  if (!acceptSnapshot) return false;
+  if (wasFinal) {
+    return (
+      before === undefined &&
+      after !== undefined &&
+      previous.status === next.status
+    );
+  }
+  return nowFinal || before === undefined || after !== undefined;
+}
+
+export interface AssistSnapshot {
+  draft: AssistDraftView;
+  receipts: ReadonlyMap<string, AuthoritativeReceiptView>;
+}
+
+/** getDraft reads receipts independently. Remember each operation for this
+ * call, but only render the operations in the accepted snapshot. */
 export function reconcileAssistDraft(
-  current: AssistDraftView | null,
+  current: AssistSnapshot | null,
   incoming: AssistDraftView,
   acceptSnapshot: boolean,
-): AssistDraftView {
-  if (!current || current.callId !== incoming.callId) return incoming;
+): AssistSnapshot {
+  const previous = current?.draft.callId === incoming.callId ? current : null;
+  const draft = acceptSnapshot || !previous ? incoming : previous.draft;
+  const receipts = new Map(previous?.receipts);
+  for (const next of incoming.authoritativeReceipts ?? []) {
+    const known = receipts.get(next.operationRef);
+    if (
+      known ? shouldUpdateReceipt(known, next, acceptSnapshot) : acceptSnapshot
+    ) {
+      receipts.set(next.operationRef, next);
+    }
+  }
 
-  const snapshot = acceptSnapshot ? incoming : current;
-  const other = acceptSnapshot ? current : incoming;
-  const byOperation = new Map(
-    other.authoritativeReceipts?.map((r) => [r.operationRef, r]),
+  // A read with no receipts cannot revoke a confirmed result. A non-empty
+  // list can legitimately select a different operation, even on the same task.
+  const visible = draft.authoritativeReceipts?.length
+    ? draft.authoritativeReceipts
+    : previous?.draft.authoritativeReceipts?.filter(isFinalReceipt);
+  if (!visible?.length) return { draft, receipts };
+  const authoritativeReceipts = visible.map(
+    (r) => receipts.get(r.operationRef) ?? r,
   );
-  if (!snapshot.authoritativeReceipts || !byOperation.size) return snapshot;
-
-  const authoritativeReceipts = snapshot.authoritativeReceipts.map(
-    (receipt) => {
-      const match = byOperation.get(receipt.operationRef);
-      if (!match) return receipt;
-      const previous = acceptSnapshot ? match : receipt;
-      const next = acceptSnapshot ? receipt : match;
-      const before = previous.receiptVersion;
-      const after = next.receiptVersion;
-
-      if (isFinalReceipt(previous) && !isFinalReceipt(next)) return previous;
-      if (before !== undefined && after !== undefined && before !== after) {
-        return after > before ? next : previous;
-      }
-      // Equal versions can progress from pending to final. Legacy responses
-      // have no version to compare, so keep an established final result.
-      if (isFinalReceipt(previous)) {
-        return before === undefined &&
-          after !== undefined &&
-          previous.status === next.status
-          ? next
-          : previous;
-      }
-      if (
-        before !== undefined &&
-        after === undefined &&
-        !isFinalReceipt(next)
-      ) {
-        return previous;
-      }
-      return receipt;
-    },
-  );
-  return { ...snapshot, authoritativeReceipts };
+  return { draft: { ...draft, authoritativeReceipts }, receipts };
 }
 
 export function isMediaHandoffConfirmed(
@@ -257,12 +269,7 @@ export function resolveHandoffCallbackConflict(
   liveHandoffActive: boolean;
   callbackActive: boolean;
   mutuallyExclusiveConflict: boolean;
-  activeChannel:
-    | "live_handoff"
-    | "callback"
-    | "conflict"
-    | "assistant"
-    | "closed";
+  activeChannel: "live_handoff" | "callback" | "conflict" | "assistant" | "closed";
 } {
   const mode = draft.conversationMode;
   const liveHandoffActive =

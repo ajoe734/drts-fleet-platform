@@ -17,12 +17,7 @@ function createVoiceRepoMock(options: {
     voiceSessionId: string;
     callId: string;
     intentId: string | null;
-    resourceType:
-      | "order"
-      | "customer_case"
-      | "refund"
-      | "callback"
-      | "operation";
+    resourceType: "order" | "customer_case" | "refund" | "callback" | "operation";
     resourceRef: string;
     ownershipSource: string;
     createdAt: string;
@@ -345,9 +340,15 @@ describe("F12 callcenter multi-resource reader & writer parity", () => {
     expect(sessionRead.conversationMode).toBe("connecting");
     expect(sessionRead.handoffMediaAcked).toBe(true);
     expect(sessionRead.linkedOrderId).toBe("ORD-VOICE-1");
-    expect(sessionRead.linkedOrderIds).toEqual(["ORD-VOICE-1", "ORD-VOICE-2"]);
+    expect(sessionRead.linkedOrderIds).toEqual([
+      "ORD-VOICE-1",
+      "ORD-VOICE-2",
+    ]);
     expect(sessionRead.linkedCaseNo).toBe("CASE-VOICE-1");
-    expect(sessionRead.linkedCaseNos).toEqual(["CASE-VOICE-1", "CASE-VOICE-2"]);
+    expect(sessionRead.linkedCaseNos).toEqual([
+      "CASE-VOICE-1",
+      "CASE-VOICE-2",
+    ]);
     expect(sessionRead.voiceTaskReceipts).toHaveLength(2);
 
     const listed = await callcenter.listCallSessionsForRead();

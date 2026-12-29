@@ -27,6 +27,7 @@ import {
   type AssistDraftView,
   type AssistField,
   type AssistFormState,
+  type AssistSnapshot,
   type HandoffQueueItemView,
 } from "./ai-assist";
 import type { AssistAddressStatus } from "./ai-assist-panel";
@@ -66,8 +67,8 @@ export function useCallcenterAiAssist({
   onApplyPassenger,
   onApplyAddress,
 }: UseCallcenterAiAssistOptions) {
-  const [snapshot, setDraft] = useState<AssistDraftView | null>(null);
-  const draft = snapshot?.callId === callId ? snapshot : null;
+  const [snapshot, setSnapshot] = useState<AssistSnapshot | null>(null);
+  const draft = snapshot?.draft.callId === callId ? snapshot.draft : null;
   const [loadState, setLoadState] = useState<
     "idle" | "loading" | "ready" | "error"
   >("idle");
@@ -210,7 +211,7 @@ export function useCallcenterAiAssist({
     const fresh = emptyAssistForm(callId);
     formRef.current = fresh;
     setForm(fresh);
-    setDraft(null);
+    setSnapshot(null);
     setLoadState(callId ? "loading" : "idle");
     setAddressStatus({ pickup: "idle", dropoff: "idle" });
     appliedAddressRef.current = { pickup: null, dropoff: null };
@@ -246,7 +247,7 @@ export function useCallcenterAiAssist({
         const acceptSnapshot =
           next.draftVersion > version ||
           (next.draftVersion === version && request > accepted);
-        setDraft((current) =>
+        setSnapshot((current) =>
           reconcileAssistDraft(current, next, acceptSnapshot),
         );
         if (acceptSnapshot) {

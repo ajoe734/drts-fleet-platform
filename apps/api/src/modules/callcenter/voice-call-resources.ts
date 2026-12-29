@@ -113,12 +113,12 @@ export async function loadVoiceCallResources(
       continue;
     }
     seenOperationRefs.add(receipt.operationRef);
+    const { receiptVersion } = receipt;
     rawReceipts.push({
       taskRef: receipt.taskRef,
       operationRef: receipt.operationRef,
-      ...(Number.isSafeInteger(receipt.receiptVersion) &&
-      receipt.receiptVersion > 0
-        ? { receiptVersion: receipt.receiptVersion }
+      ...(Number.isSafeInteger(receiptVersion) && receiptVersion > 0
+        ? { receiptVersion }
         : {}),
       effect: receipt.effect,
       status: receipt.state === "unknown" ? "pending" : receipt.state,

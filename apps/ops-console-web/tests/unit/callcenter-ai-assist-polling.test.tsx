@@ -194,6 +194,9 @@ it("accepts a final receipt without a new draft version", async () => {
   await nextPoll();
   await deliver(1, draft(2, receipt("succeeded")));
   expectSuccess(2);
+  await nextPoll();
+  await deliver(2, draft(2, receipt("succeeded", 7)));
+  expectSuccess(2, 7);
 });
 
 it("advances to a higher draft version from an earlier poll", async () => {
@@ -297,6 +300,36 @@ it("rejects an older receipt even if it claims success and accepts a later final
   await nextPoll();
   await deliver(2, draft(2, receipt("succeeded", 6)));
   expectSuccess(2, 6);
+});
+
+it("keeps a final receipt through an empty read without assigning it to a different operation", async () => {
+  render(<Harness />);
+  await deliver(0, draft(2, receipt("succeeded", 7)));
+  await nextPoll();
+  await deliver(1, draft(2));
+  expectSuccess(2, 7);
+  await nextPoll();
+  const other = receipt("pending", 1, "other");
+  await deliver(2, draft(2, other));
+  expect(assistRef.current?.draft?.authoritativeReceipts).toStrictEqual([
+    other,
+  ]);
+  expect(document.querySelector("[data-callcenter-linked-orders]")).toBeNull();
+  await nextPoll();
+  await deliver(3, draft(2, receipt("pending", 6)));
+  expectSuccess(2, 7);
+});
+
+it("keeps a rejected receipt when a later poll contains an old accepted state", async () => {
+  render(<Harness />);
+  const rejected = receipt("rejected", 3);
+  await deliver(0, draft(2, rejected));
+  await nextPoll();
+  await deliver(1, draft(2, receipt("accepted")));
+  expect(assistRef.current?.draft?.authoritativeReceipts).toStrictEqual([
+    rejected,
+  ]);
+  expect(document.querySelector("[data-callcenter-linked-orders]")).toBeNull();
 });
 
 it("keeps the selected call's draft and receipt across close and reopen, cancelling outstanding polls", async () => {
