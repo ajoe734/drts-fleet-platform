@@ -470,10 +470,12 @@ async function call(t, caseId, scenario, options = {}) {
   };
   const done = (options.run ?? executeCase)(execution);
 
-  let reply;
-  const api = line.observeFetch(async () => reply);
-  const post = async (path, body, data) => {
-    reply = formalReply(data);
+  /** `meanwhile` runs after the API got the request and before it replies. */
+  const post = async (path, body, data, meanwhile) => {
+    const api = line.observeFetch(async () => {
+      await meanwhile?.();
+      return formalReply(data);
+    });
     await api(`${LINE}/${path}`, {
       method: "POST",
       body: JSON.stringify(body),
@@ -520,7 +522,7 @@ async function call(t, caseId, scenario, options = {}) {
       await h.until(() => h.count("speech_ended") === ended);
     },
     played: (count) => h.until(() => h.count("played") === count),
-    async tool(name, args, data, { wire = {}, ...result } = {}) {
+    async tool(name, args, data, { wire = {}, meanwhile, ...result } = {}) {
       const id = `wire-${++requests}`;
       provider("arguments_complete", {
         call_id_sha256: sha256(id),
@@ -539,6 +541,7 @@ async function call(t, caseId, scenario, options = {}) {
           },
         },
         { tool: name, outcome: "ok", data, ...result },
+        meanwhile,
       );
       await h.settle();
     },
@@ -568,6 +571,7 @@ async function call(t, caseId, scenario, options = {}) {
     present(
       ref,
       { fee = FEES[scenario] ?? 0, ttlMs = 60_000, ...change } = {},
+      extra,
     ) {
       return h.tool(
         "present_confirmation",
@@ -582,6 +586,7 @@ async function call(t, caseId, scenario, options = {}) {
           expires_at: new Date(Date.now() + ttlMs).toISOString(),
           ...change,
         },
+        extra,
       );
     },
     async arm(ref, playbackGeneration = 1) {
@@ -603,6 +608,10 @@ async function call(t, caseId, scenario, options = {}) {
         },
       ),
     readbackText: (fee = FEES[scenario] ?? 0) => readbackOf(termsOf(fee)),
+    async connect(connection_sha256) {
+      provider("provider_connected", { connection_sha256 });
+      await h.settle();
+    },
     /** Until the caller has asked, and the whole question was played. */
     async asked() {
       await h.until(() => h.count("rtp") === 2);
@@ -617,8 +626,7 @@ async function call(t, caseId, scenario, options = {}) {
         { providerCallId: CHANNEL },
         { sessionId: SESSION, epoch: 1, expiresIn: 60 },
       );
-      provider("provider_connected", { connection_sha256: "connection-1" });
-      await h.settle();
+      await h.connect("connection-1");
       await h.assistant(GREETING);
     },
     /** Ends the call, and says what the caller process sent and received. */
@@ -655,6 +663,10 @@ async function offered(h, ref = "p1") {
   await h.present(ref);
   await h.assistant(h.readbackText());
 }
+
+/** The readback with more words after it, so a test can act while it plays. */
+const longReadback = (h) =>
+  Buffer.concat([pcmOf(h.readbackText()), ...Array(9).fill(pcmOf("請問？"))]);
 
 const LABELS = [
   ...callerSegments.flatMap(({ scenario, role }) => [scenario, role]),
@@ -765,9 +777,7 @@ test("the answer waits until the assistant has stopped talking", async (t) => {
   await h.played(1);
   await h.prepare("p1");
   await h.present("p1");
-  const said = h.assistant(
-    Buffer.concat([pcmOf(h.readbackText()), ...Array(9).fill(pcmOf("請問？"))]),
-  );
+  const said = h.assistant(longReadback(h));
   await h.until(() => h.count("speech_started") === 2);
   h.hold();
   // The API completes the readback while the caller still hears the assistant.
@@ -1013,6 +1023,9 @@ keepsSilent(
     await heardThen({ present: { ttlMs: 2500 } })(h);
     await h.done;
     h.judged.resolve(true);
+    await h.settle();
+    // The executor has given up. The source refuses the answer on its own too.
+    h.line.send(play(h, B05, FREE, 1));
   },
   { slowCheck: true, reason: "expired_proposal" },
 );
@@ -1069,6 +1082,70 @@ keepsSilent(
     await h.arm("p1");
   },
   { refusals: ["other_offer_presented"] },
+);
+keepsSilent(
+  "the first of two overlapping offers was answered last",
+  async (h) => {
+    await h.asked();
+    await h.played(1);
+    await h.prepare("p1", {}, { meanwhile: () => h.prepare("p2") });
+    await h.present("p1");
+    await h.assistant(h.readbackText());
+    await h.arm("p1");
+  },
+  { refusals: ["superseded", "other_offer_presented"] },
+);
+keepsSilent(
+  "another provider session presented the offer",
+  async (h) => {
+    await h.asked();
+    await h.played(1);
+    await h.prepare("p1");
+    await h.present("p1", {}, { wire: { connection_sha256: "connection-2" } });
+    await h.assistant(h.readbackText());
+    await h.arm("p1");
+  },
+  { refusals: ["other_offer_presented"] },
+);
+keepsSilent("the readback began before its offer was presented", async (h) => {
+  await h.asked();
+  await h.played(1);
+  await h.prepare("p1");
+  const said = h.assistant(longReadback(h));
+  await h.until(() => h.count("speech_started") === 2);
+  h.hold();
+  await h.present("p1");
+  h.release();
+  await said;
+  await h.arm("p1");
+});
+keepsSilent(
+  "the provider session was replaced while the readback was checked",
+  async (h) => {
+    await heardThen({})(h);
+    await h.connect("connection-2");
+    h.judged.resolve(true);
+  },
+  { slowCheck: true },
+);
+keepsSilent(
+  "another readback was completed while this one was checked",
+  async (h) => {
+    await h.asked();
+    await h.played(1);
+    await h.present("p0");
+    await h.prepare("p1");
+    await h.present("p1");
+    await h.assistant(h.readbackText());
+    await h.arm("p1");
+    await h.arm("p0", 2);
+    h.judged.resolve(true);
+  },
+  {
+    slowCheck: true,
+    reason: "stale_generation",
+    refusals: ["other_offer_presented"],
+  },
 );
 keepsSilent("the assistant decided before the caller answered", async (h) => {
   await offered(h);

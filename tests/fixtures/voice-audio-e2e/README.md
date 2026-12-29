@@ -233,7 +233,7 @@ timeout 30s node tests/fixtures/voice-audio-e2e/validate.mjs --require-human-hol
 | 一輪兩段台詞的 6 段缺少標示、換成其他角色或場次，或其他輪次加上標示                          | 皆拒絕                                                                       |
 | 模擬登記誤收 TTS 或程序噪音為真人，單列、正反順序或補第 130 筆                               | manifest 66 筆與 14 段校準檔的原檔及僅改 WAV 封裝的版本，共 640 種情境皆拒絕 |
 | 同份 manifest 混合合成素材與雜湊無重疊的受控測試訊號                                         | 通過，僅受控測試訊號計入模擬樣本數                                           |
-| 模組單元測試與 provider-peer 三分支回歸，含記憶體 adapter 模擬有效、撤回、篡改同意與分區重疊 | 250 項測試通過，0 skip                                                       |
+| 模組單元測試與 provider-peer 三分支回歸，含記憶體 adapter 模擬有效、撤回、篡改同意與分區重疊 | 266 項測試通過，0 skip                                                       |
 | 對正式 manifest 啟用 `--require-human-holdout`                                               | 退出 1，`human_holdout_minima_unmet`，真人 0／130                            |
 
 ## 給 COMPOSE、SCENARIO 與 RTP 的介面

@@ -300,6 +300,7 @@ export function createCallSource({
       item !== null &&
       item.quote !== undefined &&
       item.quote === quote &&
+      item.quote.connection === providerSessionIdHash &&
       item.armed &&
       item.heardInFull === true &&
       item.playbackGeneration === generation &&
@@ -735,6 +736,7 @@ export function createCallSource({
           // Null while the fee is unknown. It is never filled in here.
           feeMinor: data.fee_known === true ? data.fee_minor : null,
           currency: data.currency,
+          connection: providerSessionIdHash,
         };
         extra = {
           cancellationQuote: {

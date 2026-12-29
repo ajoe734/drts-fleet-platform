@@ -79,9 +79,9 @@ B05 的「確認取消。」必須依序符合下列條件。`createCallSource` 
 1. 詢價語音已完整播完，來電端回報 `played`。
 2. 之後，同一個 provider 連線和 session 才呼叫 `prepare_booking_cancellation`，而且是最新一次 `prepare_*`。回覆成功、效果為 `cancel_booking`、訂單是本次指定的那一筆，回讀全文包含 `policy_note`。同時安排重訂的取消不採用。
 3. `present_confirmation` 用的是同一個提案，回讀全文與步驟 2 逐字相同。
-4. 正式 API 的 `readback-completed` 已回 `armed`，播放世代是目前的世代，提案沒有過期。
+4. 正式 API 的 `readback-completed` 已回 `armed`，播放世代是目前的世代，provider 連線仍是準備提案時的那一個，提案沒有過期。
 5. 費用已知，是非負整數。未知時停在 `fee_not_measured`。
-6. 來電端已聽完這次回讀，助理停止說話，`hearsReadback` 回答 `true`。這段期間助理又開口就不放行。
+6. 這次回讀在 `present_confirmation` 之後才開始，來電端已聽完，助理停止說話，`hearsReadback` 回答 `true`。這段期間助理又開口就不放行。
 7. 來電者回答前，沒有任何 `respond_to_confirmation`。
 
 放行後只送一次。繞過執行器直接呼叫 `send` 時，錯通、跨場、重複或提前的指令會停在 `source_error`，`diagnostics().failure` 為 `clip_not_allowed`。
