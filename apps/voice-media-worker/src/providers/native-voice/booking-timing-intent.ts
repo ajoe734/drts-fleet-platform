@@ -94,6 +94,17 @@ const SIMPLIFIED_TO_TRADITIONAL: Readonly<Record<string, string>> = {
   牌: "牌",
   头: "頭",
   几: "幾",
+  发: "發",
+  儿: "兒",
+  阵: "陣",
+  为: "為",
+  们: "們",
+  让: "讓",
+  办: "辦",
+  无: "無",
+  里: "裡",
+  边: "邊",
+  处: "處",
 };
 
 const CLAUSE_SPLIT_RE = /[，,、。！？!?;；\n]+/u;
@@ -103,7 +114,7 @@ const STRIP_PARTICLES_RE = /[嗯恩啊喔哦對是好啦吧了的\s]+/gu;
 // Must NOT match new-booking requests such as "我要預約...", "幫我預約...",
 // or polite "請問可以幫我預約...".
 const EXISTING_BOOKING_INQUIRY_RE =
-  /(?:查|查詢|幫我查|幫我看|看一下).*(?:預約單|預約的|預約|訂單|那(?:一)?(?:筆|趟|台)|剛(?:剛|才)預|之前預|原本預|既有)|確認一下.*(?:預約單|預約的那(?:一)?(?:筆|趟|台)|剛(?:剛|才)預|之前預|原本預|既有|訂單)|(?:預約單|既有的預約|之前的預約|原本的預約|本來的預約|剛(?:剛|才)預約(?:的|了)?|已經預約(?:了|的)?|預約的那(?:一)?(?:筆|趟|台)|(?:預約|訂單)(?:編號|狀態|紀錄|記錄|進度))|(?:我有(?:一筆|一個)?|請問|想問|要問|詢問).*(?:預約單|預約的那(?:一)?(?:筆|趟|台)|剛(?:剛|才)(?:的)?預約|之前(?:的)?預約|原本(?:的)?預約|已經預約)|(?:我(?:有(?:一筆|一個)?)?.*)?預約(?:單|的)?.*(?:司機(?:到了|來了|在哪|是誰|幾點到|還有多久|電話|聯絡)|車牌|狀態|到了嗎|到了沒|來了嗎|來了沒|在哪|派(?:車|司機)了?(?:嗎|沒)|出車了?(?:嗎|沒))/u;
+  /(?:查|查詢|幫我查|幫我看|看一下)(?!.*(?:能不能|可不可以|能否|可以|要|想)\s*(?:預約|預訂|預定)).*(?:預約單|預約的那(?:一)?(?:筆|趟|台)|(?:我的|我(?:明天|後天|今天)?的)?預約(?!明天|後天|今天|早上|上午|中午|下午|晚上|晚間|[0-9一二兩三四五六七八九十])|剛(?:剛|才)預|之前預|原本預|既有|訂單)|確認一下.*(?:預約單|預約的那(?:一)?(?:筆|趟|台)|剛(?:剛|才)預|之前預|原本預|既有|訂單)|(?:預約單|既有的預約|之前的預約|原本的預約|本來的預約|剛(?:剛|才)預約(?:的|了)?|已經預約(?:了|的)?|預約的那(?:一)?(?:筆|趟|台)|(?:預約|訂單)(?:編號|狀態|紀錄|記錄|進度))|(?:我有(?:一筆|一個)?|請問|想問|要問|詢問).*(?:預約單|預約的那(?:一)?(?:筆|趟|台)|剛(?:剛|才)(?:的)?預約|之前(?:的)?預約|原本(?:的)?預約|已經預約)|(?:我(?:有(?:一筆|一個)?)?.*)?預約(?:單|的)?.*(?:司機(?:到了|來了|(?:現在)?在哪(?!(?:裡|邊)?(?:等|上車|搭車|坐車))|是誰|幾點到|還有多久|電話|聯絡)|車(?:子)?(?:(?:現在)?在哪(?!(?:裡|邊)?(?:等|上車|搭車|坐車))|開到哪|到哪了|到了嗎|到了沒|來了嗎|來了沒)|車牌|狀態|到了嗎|到了沒|來了嗎|來了沒|派(?:車|司機)了?(?:嗎|沒)|出車了?(?:嗎|沒))/u;
 
 const EXISTING_BOOKING_MUTATION_RE =
   /(?:取消|退掉|刪掉|改單|修改|更改|變更).*(?:預約|訂單|那(?:一)?(?:筆|趟)|明天|後天|這筆)|(?:預約|訂單).*(?:要取消|想取消|幫我取消|要改|想改|幫我改|改成|改到|改期|延後|提前)/u;
@@ -119,20 +130,21 @@ const CONTRASTIVE_RESERVATION_PIVOT_RE =
   /(?:而是|改(?:成|為|約|訂|預約)|換(?:成|為)|是要|是(?:預約|預訂|預定)|要(?:預約|預訂|預定))/u;
 
 const IMMEDIATE_NEGATION_PREFIX_RE =
-  /(?:(?:並|也|都)?(?:不要|不用再|不用|不是|別|不必|不需(?:要)?|非|免|並非|不想|不打算)|先(?:不要|不用)|暫時(?:不要|不用)|\bnot(?:\s+(?:for\s+)?right)?\s*|\bdon'?t\s+(?:want(?:\s+to)?|need(?:\s+to)?|send(?:\s+it)?)\s*)(?:要|想|打算|幫我|給我|說|指|叫|派|就|還|先|現在|馬上|立刻|立即|即刻|即時|直接|\s)*$/u;
+  /(?:(?:並|也|都)?(?:不要|不用再|不用|不是|別|不必|不需(?:要)?|非|免|並非|不想|不打算|不行|不可以|不能|沒辦法|無法|不方便)|先(?:不要|不用)|暫時(?:不要|不用)|\bnot(?:\s+(?:for\s+)?right)?\s*|\bdon'?t\s+(?:want(?:\s+to)?|need(?:\s+to)?|send(?:\s+(?:a\s+car|the\s+car|a\s+taxi|it))?)\s*)(?:要|想|打算|請|讓|叫|派|幫我|幫我們|給我|給我們|你|你們|您|我|我們|他|司機|車子|車|說|指|就|還|先|再|才|現在|馬上|立刻|立即|即刻|即時|直接|\s)*$/u;
 
-const BARE_IMMEDIATE_FOR_NEGATION_RE = /(?:現在(?!在)|即時|\bnow\b)/gu;
+const BARE_IMMEDIATE_FOR_NEGATION_RE =
+  /(?:現在(?!\s*(?:在|的?(?:位置|地點|地址|定位|地方|這邊|這裡)))|即時|\bnow\b)/gu;
 
 const POSTFIX_NEGATED_NOW_RE =
-  /現在\s*(?:先|還)?(?:不要|不用再?|不需要|不必|不想|別)(?:\s*(?:叫車|派車|出發|要車|搭車|來接|過來|上車|走|要|啦|喔|哦|啊|吧|了))?$/u;
+  /(?:現在|馬上|立刻|立即|即時)\s*(?:我|我們)?(?:先|還|都)?(?:不要|不用再?|不需要|不必|不想|別|不行|不可以|不能|沒辦法|無法|不方便|不急|不用急)(?:\s*(?:叫車|派車|出發|要車|搭車|坐車|來接|過來|上車|走|要|坐|啦|喔|哦|啊|吧|了|耶))?$/u;
 
 // Strong immediate-departure cues (excluding "馬上幫我預約" style requests).
 const STRONG_IMMEDIATE_RE =
   /(?:馬上|立刻|立即|即刻|即時(?:叫車|派車|出發|要車|搭車)|直接(?:派車|叫車|出發)|改(?:成|為)?現在|換(?:成|為)?現在|改(?:成|為)?馬上|就是現在|就現在|right\s+now|immediately|asap|on[\s-]?demand)(?!\s*(?:幫我)?(?:預約|預訂|預定))/gu;
 
-// "現在" when indicating departure (excludes "現在在..." location and "現在想預約...").
+// "現在" when indicating departure (excludes "現在在..." / "現在的位置..." and "現在想預約...").
 const NOW_DEPARTURE_RE =
-  /現在(?:\s*(?:就要|要車|要搭|要走|出發|叫車|派車|過來|來接|上車|搭車|走|要一台|叫一台|需(?:要)?車|要的|的))/gu;
+  /現在(?:\s*(?:就要|要車|要搭|要走|出發|叫車|派車|過來|來接|上車(?!地點|位置|處)|搭車|走|要一台|叫一台|需(?:要)?車|要的))/gu;
 
 const STANDALONE_IMMEDIATE_SET = new Set([
   "現在",
@@ -200,7 +212,7 @@ const ZH_RELATIVE_DAYS_OR_WKS = `(?:${ZH_RELATIVE_COUNT}(?:天|日|(?:個)?(?:�
 const ZH_RELATIVE_OFFSET = `(?:${ZH_RELATIVE_DAYS_OR_WKS}|${ZH_RELATIVE_HOURS}|${ZH_RELATIVE_COUNT}分鐘|一刻鐘)`;
 
 const FUTURE_TIME_OF_DAY_OR_OFFSET_RE = new RegExp(
-  `(?:今晚|今天晚上|今天下午|今天中午|今天傍晚)|(?:過|再過)?${ZH_RELATIVE_OFFSET}(?:後|以後|之後)|(?:過|再過)${ZH_RELATIVE_OFFSET}(?:再)?(?:出發|叫車|派車|搭車|過來|來接|去|走)?|(?:晚點|晚一點|稍後|等一下再|等會兒再|過一陣子再)(?:出發|叫車|派車|搭車|過來|來接|去|走)|\\bin\\s+(?:an?\\s+(?:hour|day|week)|half\\s+an\\s+hour|[1-9][0-9]*\\s*(?:min(?:ute)?s?|hours?|hrs?|days?|weeks?))\\b`,
+  `(?:今晚|今天晚上|今天下午|今天中午|今天傍晚)|(?:過|再過)?${ZH_RELATIVE_OFFSET}(?:後|以後|之後)|(?:過|再過)${ZH_RELATIVE_OFFSET}(?:再)?(?:出發|叫車|派車|搭車|坐車|上車|過來|來接|去|走)?|再等${ZH_RELATIVE_OFFSET}(?:(?:後|以後|之後)|(?:再|才要|才|要)?(?:出發|叫車|派車|搭車|坐車|上車|過來|來接|接我|去|走))?|(?<!已經|都)等${ZH_RELATIVE_OFFSET}(?:(?:後|以後|之後)|(?:再|才要|才|要)?(?:出發|叫車|派車|搭車|坐車|上車|過來|來接|接我|去|走))|(?:晚點|晚一點|稍後|等一下|等會兒|過一陣子|過會兒)(?:再|才要|才|要)?(?:出發|叫車|派車|搭車|坐車|上車|過來|來接|接我|去|走)|\\bin\\s+(?:an?\\s+(?:hour|day|week)|half\\s+an\\s+hour|[1-9][0-9]*\\s*(?:min(?:ute)?s?|hours?|hrs?|days?|weeks?))\\b`,
   "u",
 );
 
@@ -225,6 +237,7 @@ interface ClauseClassification {
   readonly signal: BookingTimingUtteranceSignal;
   readonly weakBareClockOnly: boolean;
   readonly hasOverrideCue: boolean;
+  readonly negatedSpecificTimeOnly?: boolean;
 }
 
 function findBareClockMatch(clause: string): BareClockMatch | null {
@@ -392,13 +405,30 @@ function classifyClause(clause: string): ClauseClassification {
     if (pivot) {
       return classifyClause(after.slice(pivot.index));
     }
+    const contrastiveIs = /(?<!不)是/u.exec(after);
+    if (contrastiveIs) {
+      const afterIs = classifyClause(after.slice(contrastiveIs.index + 1));
+      if (afterIs.signal === "scheduled" || afterIs.signal === "immediate") {
+        return afterIs;
+      }
+    }
+    if (findImmediateMatchIndex(trimmed) !== -1) {
+      return {
+        signal: "immediate",
+        weakBareClockOnly: false,
+        hasOverrideCue: false,
+      };
+    }
+    const hasOverrideCue = SELF_CORRECTION_RE.test(trimmed);
+    const isContrastiveTimeOnly =
+      /^(?:並)?不是/u.test(negatedVerb[0]) &&
+      (hasStrongScheduledSignal(after) || findBareClockMatch(after) !== null) &&
+      !hasOverrideCue;
     return {
-      signal:
-        findImmediateMatchIndex(trimmed) !== -1
-          ? "immediate"
-          : "negated_reservation",
+      signal: "negated_reservation",
       weakBareClockOnly: false,
-      hasOverrideCue: false,
+      hasOverrideCue,
+      negatedSpecificTimeOnly: isContrastiveTimeOnly,
     };
   }
 
@@ -418,7 +448,8 @@ function classifyClause(clause: string): ClauseClassification {
     return {
       signal: "negated_reservation",
       weakBareClockOnly: false,
-      hasOverrideCue: false,
+      hasOverrideCue: SELF_CORRECTION_RE.test(trimmed),
+      negatedSpecificTimeOnly: true,
     };
   }
 
@@ -438,20 +469,40 @@ export function classifyCallerTimingUtterance(
 
   const clauses = normalized.split(CLAUSE_SPLIT_RE);
   let result: BookingTimingUtteranceSignal = "neutral";
+  let resultWasNegatedSpecificTimeOnly = false;
   for (const clause of clauses) {
     const classified = classifyClause(clause);
-    const { signal, weakBareClockOnly, hasOverrideCue } = classified;
-    if (signal === "immediate" || signal === "negated_reservation") {
-      result = signal;
+    const {
+      signal,
+      weakBareClockOnly,
+      hasOverrideCue,
+      negatedSpecificTimeOnly,
+    } = classified;
+    if (signal === "immediate") {
+      result = "immediate";
+      resultWasNegatedSpecificTimeOnly = false;
+    } else if (signal === "negated_reservation") {
+      if (
+        negatedSpecificTimeOnly &&
+        !hasOverrideCue &&
+        (result === "scheduled" || result === "immediate")
+      ) {
+        continue;
+      }
+      result = "negated_reservation";
+      resultWasNegatedSpecificTimeOnly = Boolean(negatedSpecificTimeOnly);
     } else if (signal === "scheduled") {
       if (
-        (result === "immediate" || result === "negated_reservation") &&
+        (result === "immediate" ||
+          (result === "negated_reservation" &&
+            !resultWasNegatedSpecificTimeOnly)) &&
         weakBareClockOnly &&
         !hasOverrideCue
       ) {
         continue;
       }
       result = "scheduled";
+      resultWasNegatedSpecificTimeOnly = false;
     } else if (signal === "existing_booking_reference") {
       if (result === "neutral") {
         result = "existing_booking_reference";
@@ -514,6 +565,8 @@ export class BookingTimingIntentTracker {
   private clarifiedAtSpeechTurnSeq = 0;
   private inboundAudioTurnSeq = 0;
   private clarifiedAtInboundAudioTurnSeq = 0;
+  private inboundAudioCandidateActive = false;
+  private inboundAudioCandidatePreClarification = false;
   private speechInProgress = false;
 
   private pendingFragment = "";
@@ -551,9 +604,29 @@ export class BookingTimingIntentTracker {
   // Tracks inbound caller speech starts on Gemini Live without marking
   // postClarificationSpeechObserved (no-transcript unlocking remains owned
   // by VOICE-RESERVATION-SPEECH-BOUNDARY-20261229).
+  noteInboundAudioSpeechCandidate(): void {
+    if (this.usesExternalSpeechBoundaries) return;
+    this.inboundAudioCandidateActive = true;
+    this.inboundAudioCandidatePreClarification = false;
+  }
+
+  noteInboundAudioSpeechCandidateCancelled(): void {
+    if (this.usesExternalSpeechBoundaries) return;
+    this.inboundAudioCandidateActive = false;
+    this.inboundAudioCandidatePreClarification = false;
+  }
+
   noteInboundAudioSpeechStarted(): void {
     if (this.usesExternalSpeechBoundaries) return;
+    const startedBeforeClarification =
+      this.inboundAudioCandidatePreClarification;
+    this.inboundAudioCandidateActive = false;
+    this.inboundAudioCandidatePreClarification = false;
     this.inboundAudioTurnSeq += 1;
+    if (this.awaitingClarification && startedBeforeClarification) {
+      this.clarifiedAtInboundAudioTurnSeq = this.inboundAudioTurnSeq;
+      return;
+    }
     if (
       this.awaitingClarification &&
       this.inboundAudioTurnSeq > this.clarifiedAtInboundAudioTurnSeq &&
@@ -621,18 +694,12 @@ export class BookingTimingIntentTracker {
         this.inboundAudioTurnSeq <= this.clarifiedAtInboundAudioTurnSeq;
       const preClarificationBySpeech =
         preClarificationByExternalSpeech || preClarificationByInboundAudio;
+      const postClarificationAudioObserved =
+        (this.usesExternalSpeechBoundaries &&
+          this.speechTurnSeq > this.clarifiedAtSpeechTurnSeq) ||
+        (!this.usesExternalSpeechBoundaries &&
+          this.inboundAudioTurnSeq > this.clarifiedAtInboundAudioTurnSeq);
       if (this.pendingFragment.length === 0) {
-        const candidateNormalized = normalizeText(text);
-        if (
-          this.awaitingClarification &&
-          this.clarifiedUtteranceDigest !== null &&
-          digestNormalized(candidateNormalized) ===
-            this.clarifiedUtteranceDigest &&
-          !this.fragmentBelongsToPreClarification
-        ) {
-          if (finished) this.endUtterance();
-          return;
-        }
         this.preFragmentState = {
           intent: this.intent,
           awaitingClarification: this.awaitingClarification,
@@ -649,7 +716,23 @@ export class BookingTimingIntentTracker {
         MAX_FRAGMENT_CHARS,
       );
       const normalized = normalizeText(this.pendingFragment);
-      this.lastUtteranceDigest = digestNormalized(normalized);
+      const digest = digestNormalized(normalized);
+      this.lastUtteranceDigest = digest;
+      const wasAwaitingAtFragmentStart =
+        this.preFragmentState?.awaitingClarification ??
+        this.awaitingClarification;
+      if (
+        !this.fragmentBelongsToPreClarification &&
+        !postClarificationAudioObserved &&
+        wasAwaitingAtFragmentStart &&
+        this.clarifiedUtteranceDigest !== null &&
+        digest === this.clarifiedUtteranceDigest
+      ) {
+        if (finished) {
+          this.endUtterance();
+        }
+        return;
+      }
       const signal = classifyCallerTimingUtterance(this.pendingFragment);
       if (this.fragmentBelongsToPreClarification) {
         if (signal === "scheduled") {
@@ -777,6 +860,8 @@ export class BookingTimingIntentTracker {
       this.endUtterance();
     }
     this.speechInProgress = false;
+    this.inboundAudioCandidateActive = false;
+    this.inboundAudioCandidatePreClarification = false;
     this.itemUtteranceSeqs.clear();
     this.completedItemIds.clear();
   }
@@ -799,6 +884,8 @@ export class BookingTimingIntentTracker {
     this.clarifiedAtSpeechTurnSeq = 0;
     this.inboundAudioTurnSeq = 0;
     this.clarifiedAtInboundAudioTurnSeq = 0;
+    this.inboundAudioCandidateActive = false;
+    this.inboundAudioCandidatePreClarification = false;
     this.speechInProgress = false;
     this.lastUtteranceDigest = null;
     this.clarifiedUtteranceDigest = null;
@@ -844,6 +931,9 @@ export class BookingTimingIntentTracker {
       this.clarifiedAtUtteranceSeq = this.utteranceSeq;
       this.clarifiedAtSpeechTurnSeq = this.speechTurnSeq;
       this.clarifiedAtInboundAudioTurnSeq = this.inboundAudioTurnSeq;
+      if (this.inboundAudioCandidateActive) {
+        this.inboundAudioCandidatePreClarification = true;
+      }
       this.clarifiedUtteranceDigest = this.lastUtteranceDigest;
     }
     if (this.pendingFragment.length > 0) {

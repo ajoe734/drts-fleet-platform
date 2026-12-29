@@ -8,6 +8,20 @@ import type {
 import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session";
 import { OpenAiRealtimeDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
 import { TIMING_MODE_MISMATCH_CLARIFICATION_ACTION } from "../../../apps/voice-media-worker/src/providers/native-voice/booking-timing-intent";
+import { makeSpeechMuLawFrame } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
+
+function sendGeminiAudio(
+  session: GeminiLiveDuplexSession,
+  ms: number,
+  speech: boolean,
+) {
+  const frame = speech
+    ? makeSpeechMuLawFrame()
+    : new Uint8Array(160).fill(0xff);
+  for (let elapsed = 0; elapsed < ms; elapsed += 20) {
+    session.sendAudioFrame(frame);
+  }
+}
 
 interface WireDouble {
   readonly transport: NativeVoiceTransportLike;
@@ -684,6 +698,117 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: GeminiLiveDuplexSession even
     }
   });
 
+  it("Finding 3 (88150c936a): treats 現在的位置 as neutral across single-turn and late pre-c1 u2 on Gemini", async () => {
+    // Single-turn combined utterance.
+    const single = createGeminiRig();
+    try {
+      const wire = await single.connect();
+      single.say(wire, "我要預約明天早上六點半從我現在的位置上車");
+      single.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      single.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      single.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(single.proposals()).toHaveLength(0);
+      expect(single.toolResponses(wire)).toHaveLength(3);
+    } finally {
+      single.session.terminate();
+    }
+
+    // Two-turn: u1 and u2 audio finish BEFORE c1; u2 "從我現在的位置上車" transcript arrives after c1.
+    const split = createGeminiRig();
+    try {
+      const wire = await split.connect();
+      sendGeminiAudio(split.session, 400, true);
+      sendGeminiAudio(split.session, 1040, false);
+      split.say(wire, "我要預約明天早上六點半的一般計程車", true);
+      sendGeminiAudio(split.session, 400, true);
+      sendGeminiAudio(split.session, 1040, false);
+
+      split.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      split.playModelAudio(wire);
+      split.say(wire, "從我現在的位置上車", true);
+      split.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      split.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(split.proposals()).toHaveLength(0);
+      expect(split.toolResponses(wire)).toHaveLength(3);
+    } finally {
+      split.session.terminate();
+    }
+
+    // Control: explicit newer override "不要預約，現在就要" still unlocks.
+    const override = createGeminiRig();
+    try {
+      const wire = await override.connect();
+      override.say(wire, "我要預約明天早上六點半的一般計程車", true);
+      override.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      override.say(wire, "不要預約，現在就要", true);
+      override.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(override.proposals()).toHaveLength(1);
+    } finally {
+      override.session.terminate();
+    }
+  });
+
+  it("Finding 4 (88150c936a): blocks negated-immediate, contrastive time, inquiry narrowing, and deferred departure on Gemini", async () => {
+    const singleCases = [
+      "我要預約明天早上六點半，不是要你馬上派車",
+      "我要預約明天早上六點半，不是七點半",
+      "不是預約明天是後天早上六點半",
+      "幫我看看能不能預約明天早上六點半",
+      "我想預約明天早上六點半的車請問在哪裡等",
+      "再等十分鐘來接我",
+      "晚點再來接我",
+      "晚一點再來接我",
+    ];
+    for (const phrase of singleCases) {
+      const rig = createGeminiRig();
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, phrase);
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        rig.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), phrase).toHaveLength(0);
+        expect(rig.toolResponses(wire), phrase).toHaveLength(3);
+      } finally {
+        rig.session.terminate();
+      }
+    }
+
+    for (const reply of ["我不要你現在派車", "現在不行"]) {
+      const rig = createGeminiRig();
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, "我要預約明天早上六點半的一般計程車", true);
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        rig.playModelAudio(wire);
+        rig.say(wire, reply, true);
+        rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        rig.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), reply).toHaveLength(0);
+        expect(rig.toolResponses(wire), reply).toHaveLength(3);
+      } finally {
+        rig.session.terminate();
+      }
+    }
+
+    // Controls: existing-booking inquiry and "不要預約，現在就要" stay allowed.
+    for (const allowed of [
+      "幫我看一下剛才預約的時間",
+      "請問我預約的司機在哪",
+      "不要預約，現在就要",
+    ]) {
+      const rig = createGeminiRig();
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, allowed);
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), allowed).toHaveLength(1);
+      } finally {
+        rig.session.terminate();
+      }
+    }
+  });
+
   it("blocks late tails, empty finish, and exact replays; unlocks on prompt boundary + new ambiguous or immediate reply", async () => {
     const rig = createGeminiRig();
     try {
@@ -1042,6 +1167,131 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: OpenAiRealtimeDuplexSession 
         rig.say(wire, "u1", inquiry);
         rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
         expect(rig.proposals(), inquiry).toHaveLength(1);
+      } finally {
+        rig.session.terminate();
+      }
+    }
+  });
+
+  it("Finding 3 (88150c936a): treats 現在的位置 as neutral across single-turn, late pre-c1 u2, and out-of-order on OpenAI", async () => {
+    // Single-turn combined utterance.
+    const single = createOpenAiRig(true);
+    try {
+      const wire = await single.connect();
+      single.say(wire, "u1", "我要預約明天早上六點半從我現在的位置上車");
+      single.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      single.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      single.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(single.proposals()).toHaveLength(0);
+      expect(single.functionOutputs(wire)).toHaveLength(3);
+    } finally {
+      single.session.terminate();
+    }
+
+    // Two-turn: u1 and u2 speechStart/Stop before c1; u2 transcript arrives after c1.
+    const split = createOpenAiRig(true);
+    try {
+      const wire = await split.connect();
+      split.speechStart(wire, "u1");
+      split.speechStop(wire, "u1");
+      split.transcribe(wire, "u1", "我要預約明天早上六點半的一般計程車");
+      split.speechStart(wire, "u2");
+      split.speechStop(wire, "u2");
+      split.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      split.transcribe(wire, "u2", "從我現在的位置上車");
+      split.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      split.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(split.proposals()).toHaveLength(0);
+      expect(split.functionOutputs(wire)).toHaveLength(3);
+    } finally {
+      split.session.terminate();
+    }
+
+    // Out-of-order: u1 speechStart/Stop -> u2 say -> u1 transcribe.
+    const ooo = createOpenAiRig(true);
+    try {
+      const wire = await ooo.connect();
+      ooo.speechStart(wire, "u1");
+      ooo.speechStop(wire, "u1");
+      ooo.say(wire, "u2", "從我現在的位置上車");
+      ooo.transcribe(wire, "u1", "我要預約明天早上六點半的一般計程車");
+      ooo.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      ooo.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      ooo.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(ooo.proposals()).toHaveLength(0);
+      expect(ooo.functionOutputs(wire)).toHaveLength(3);
+    } finally {
+      ooo.session.terminate();
+    }
+
+    // Control: explicit newer override "不要預約，現在就要" still unlocks.
+    const override = createOpenAiRig(true);
+    try {
+      const wire = await override.connect();
+      override.say(wire, "u1", "我要預約明天早上六點半的一般計程車");
+      override.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      override.say(wire, "u2", "不要預約，現在就要");
+      override.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(override.proposals()).toHaveLength(1);
+    } finally {
+      override.session.terminate();
+    }
+  });
+
+  it("Finding 4 (88150c936a): blocks negated-immediate, contrastive time, inquiry narrowing, and deferred departure on OpenAI", async () => {
+    const singleCases = [
+      "我要預約明天早上六點半，不是要你馬上派車",
+      "我要預約明天早上六點半，不是七點半",
+      "不是預約明天是後天早上六點半",
+      "幫我看看能不能預約明天早上六點半",
+      "我想預約明天早上六點半的車請問在哪裡等",
+      "再等十分鐘來接我",
+      "晚點再來接我",
+      "晚一點再來接我",
+    ];
+    for (const phrase of singleCases) {
+      const rig = createOpenAiRig(true);
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, "u1", phrase);
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        rig.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), phrase).toHaveLength(0);
+        expect(rig.functionOutputs(wire), phrase).toHaveLength(3);
+      } finally {
+        rig.session.terminate();
+      }
+    }
+
+    for (const reply of ["我不要你現在派車", "現在不行"]) {
+      const rig = createOpenAiRig(true);
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, "u1", "我要預約明天早上六點半的一般計程車");
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        rig.say(wire, "u2", reply);
+        rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        rig.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), reply).toHaveLength(0);
+        expect(rig.functionOutputs(wire), reply).toHaveLength(3);
+      } finally {
+        rig.session.terminate();
+      }
+    }
+
+    // Controls: existing-booking inquiry and "不要預約，現在就要" stay allowed.
+    for (const allowed of [
+      "幫我看一下剛才預約的時間",
+      "請問我預約的司機在哪",
+      "不要預約，現在就要",
+    ]) {
+      const rig = createOpenAiRig(true);
+      try {
+        const wire = await rig.connect();
+        rig.say(wire, "u1", allowed);
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        expect(rig.proposals(), allowed).toHaveLength(1);
       } finally {
         rig.session.terminate();
       }

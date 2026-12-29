@@ -649,4 +649,373 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: NativeVoiceCallRoute locked 
       expectTimingMismatchClarification(responses[1]!, "c2");
     }
   });
+
+  it("Finding 1 (88150c936a): blocks reiterated reservation regardless of chunk split position on formal NativeVoiceCallRoute", async () => {
+    const scenarios = [
+      {
+        label: "full prefix split before tail",
+        u1: "我要預約明天早上六點半",
+        u2Chunks: [
+          { text: "我要預約明天早上六點半", finished: false },
+          { text: "的一般計程車", finished: true },
+        ],
+      },
+      {
+        label: "single full chunk",
+        u1: "我要預約明天早上六點半",
+        u2Chunks: [
+          { text: "我要預約明天早上六點半的一般計程車", finished: true },
+        ],
+      },
+      {
+        label: "split after 我要預約",
+        u1: "我要預約明天早上六點半",
+        u2Chunks: [
+          { text: "我要預約", finished: false },
+          { text: "明天早上六點半的一般計程車", finished: true },
+        ],
+      },
+      {
+        label: "shortened u1/u2 repeated prefix",
+        u1: "明天",
+        u2Chunks: [
+          { text: "明天", finished: false },
+          { text: "才要出發", finished: true },
+        ],
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      call = setup();
+      try {
+        const { primary, route, tools } = call;
+        await caller(route, 400, true);
+        await caller(route, 1_040, false);
+        primary.message({
+          serverContent: {
+            inputTranscription: { text: scenario.u1, finished: true },
+          },
+        });
+        expect(callerUtteranceSeq(route), scenario.label).toBe(1);
+
+        callTool(primary, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        speakAudioOnly(primary);
+        primary.message({ serverContent: { turnComplete: true } });
+
+        await caller(route, 400, true);
+        await caller(route, 1_040, false);
+        expect(callerUtteranceSeq(route), scenario.label).toBe(2);
+
+        for (const chunk of scenario.u2Chunks) {
+          primary.message({
+            serverContent: { inputTranscription: chunk },
+          });
+        }
+        callTool(primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        callTool(primary, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        await vi.advanceTimersByTimeAsync(200);
+
+        expect(tools, scenario.label).toEqual([]);
+        const responses = toolResponses(primary);
+        expect(responses, scenario.label).toHaveLength(3);
+        expectTimingMismatchClarification(responses[0]!, "c1");
+        expectTimingMismatchClarification(responses[1]!, "c2");
+        expectTimingMismatchClarification(responses[2]!, "c3");
+
+        // Control: genuine u3 reply ("對") unlocks c4.
+        await caller(route, 400, true);
+        await caller(route, 1_040, false);
+        primary.message({
+          serverContent: { inputTranscription: { text: "對", finished: true } },
+        });
+        callTool(primary, "c4", "prepare_booking", ON_DEMAND_ARGS);
+        await vi.advanceTimersByTimeAsync(200);
+        expect(tools, scenario.label).toEqual(["prepare_booking"]);
+      } finally {
+        call.route.close();
+        call = undefined;
+      }
+    }
+  });
+
+  it("Finding 2 (88150c936a): attributes split-onset u2 crossing c1 to pre-clarification turn while preserving short-noise guard", async () => {
+    const splits: Array<[number, number]> = [
+      [20, 380],
+      [40, 360],
+      [60, 340],
+      [80, 320],
+      [200, 200],
+      [400, 0],
+    ];
+    for (const [preMs, postMs] of splits) {
+      const label = `${preMs}+${postMs}ms`;
+      call = setup();
+      try {
+        const { primary, route, tools } = call;
+        await caller(route, 400, true);
+        await caller(route, 1_040, false);
+        primary.message({
+          serverContent: {
+            inputTranscription: {
+              text: "我要預約明天早上六點半的一般計程車",
+              finished: true,
+            },
+          },
+        });
+        expect(callerUtteranceSeq(route), label).toBe(1);
+
+        await caller(route, preMs, true);
+        expect(callerUtteranceSeq(route), label).toBe(2);
+        callTool(primary, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        if (postMs > 0) {
+          await caller(route, postMs, true);
+        }
+        await caller(route, 1_040, false);
+        speakAudioOnly(primary);
+        primary.message({ serverContent: { turnComplete: true } });
+
+        primary.message({
+          serverContent: {
+            inputTranscription: { text: "從台北車站上車", finished: true },
+          },
+        });
+        callTool(primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        callTool(primary, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        await vi.advanceTimersByTimeAsync(200);
+
+        expect(callerUtteranceSeq(route), label).toBe(2);
+        expect(tools, label).toEqual([]);
+        const responses = toolResponses(primary);
+        expect(responses, label).toHaveLength(3);
+        expectTimingMismatchClarification(responses[0]!, "c1");
+        expectTimingMismatchClarification(responses[1]!, "c2");
+        expectTimingMismatchClarification(responses[2]!, "c3");
+      } finally {
+        call.route.close();
+        call = undefined;
+      }
+    }
+
+    // Control: whole u2 starts AFTER c1 -> neutral reply unlocks.
+    call = setup();
+    try {
+      const { primary, route, tools } = call;
+      await caller(route, 400, true);
+      await caller(route, 1_040, false);
+      primary.message({
+        serverContent: {
+          inputTranscription: {
+            text: "我要預約明天早上六點半的一般計程車",
+            finished: true,
+          },
+        },
+      });
+      callTool(primary, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      speakAudioOnly(primary);
+      primary.message({ serverContent: { turnComplete: true } });
+
+      await caller(route, 400, true);
+      await caller(route, 1_040, false);
+      expect(callerUtteranceSeq(route)).toBe(2);
+      primary.message({
+        serverContent: {
+          inputTranscription: { text: "從台北車站上車", finished: true },
+        },
+      });
+      callTool(primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(tools).toEqual(["prepare_booking"]);
+    } finally {
+      call.route.close();
+      call = undefined;
+    }
+
+    // Control: short post-c1 noise does not unlock late pre-c1 neutral transcript; genuine u3 unlocks.
+    call = setup();
+    try {
+      const { primary, route, tools } = call;
+      await caller(route, 400, true);
+      await caller(route, 1_040, false);
+      primary.message({
+        serverContent: {
+          inputTranscription: {
+            text: "我要預約明天早上六點半的一般計程車",
+            finished: true,
+          },
+        },
+      });
+      await caller(route, 400, true);
+      await caller(route, 1_040, false);
+      callTool(primary, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      speakAudioOnly(primary);
+      primary.message({ serverContent: { turnComplete: true } });
+
+      await caller(route, 40, true);
+      await caller(route, 1_040, false);
+      primary.message({
+        serverContent: {
+          inputTranscription: { text: "從台北車站上車", finished: true },
+        },
+      });
+      callTool(primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      callTool(primary, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(tools).toEqual([]);
+
+      await caller(route, 400, true);
+      await caller(route, 1_040, false);
+      primary.message({
+        serverContent: { inputTranscription: { text: "對", finished: true } },
+      });
+      callTool(primary, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(tools).toEqual(["prepare_booking"]);
+    } finally {
+      call.route.close();
+      call = undefined;
+    }
+
+    // Control: pre-c1 short noise cancelled by silence does not trap genuine post-c1 u2.
+    call = setup();
+    try {
+      const { primary, route, tools } = call;
+      await caller(route, 400, true);
+      await caller(route, 1_040, false);
+      primary.message({
+        serverContent: {
+          inputTranscription: {
+            text: "我要預約明天早上六點半的一般計程車",
+            finished: true,
+          },
+        },
+      });
+      await caller(route, 20, true);
+      callTool(primary, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      await caller(route, 1_040, false);
+      speakAudioOnly(primary);
+      primary.message({ serverContent: { turnComplete: true } });
+
+      await caller(route, 400, true);
+      await caller(route, 1_040, false);
+      primary.message({
+        serverContent: {
+          inputTranscription: { text: "從台北車站上車", finished: true },
+        },
+      });
+      callTool(primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(tools).toEqual(["prepare_booking"]);
+    } finally {
+      call.route.close();
+      call = undefined;
+    }
+  });
+
+  it("Finding 3 (88150c936a): treats 現在的位置 as neutral on formal NativeVoiceCallRoute", async () => {
+    // Single-turn combined utterance.
+    call = setup();
+    try {
+      const { primary, route, tools } = call;
+      await caller(route, 400, true);
+      await caller(route, 1_040, false);
+      primary.message({
+        serverContent: {
+          inputTranscription: {
+            text: "我要預約明天早上六點半從我現在的位置上車",
+            finished: true,
+          },
+        },
+      });
+      callTool(primary, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      callTool(primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      callTool(primary, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(tools).toEqual([]);
+      expect(toolResponses(primary)).toHaveLength(3);
+    } finally {
+      call.route.close();
+      call = undefined;
+    }
+
+    // Two-turn pre-c1 audio, late u2 "從我現在的位置上車" after c1.
+    call = setup();
+    try {
+      const { primary, route, tools } = call;
+      await caller(route, 400, true);
+      await caller(route, 1_040, false);
+      primary.message({
+        serverContent: {
+          inputTranscription: {
+            text: "我要預約明天早上六點半的一般計程車",
+            finished: true,
+          },
+        },
+      });
+      await caller(route, 400, true);
+      await caller(route, 1_040, false);
+      expect(callerUtteranceSeq(route)).toBe(2);
+
+      callTool(primary, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      speakAudioOnly(primary);
+      primary.message({ serverContent: { turnComplete: true } });
+      primary.message({
+        serverContent: {
+          inputTranscription: { text: "從我現在的位置上車", finished: true },
+        },
+      });
+      callTool(primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      callTool(primary, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(callerUtteranceSeq(route)).toBe(2);
+      expect(tools).toEqual([]);
+      expect(toolResponses(primary)).toHaveLength(3);
+    } finally {
+      call.route.close();
+      call = undefined;
+    }
+  });
+
+  it("Finding 4 (88150c936a): blocks two-turn 我不要你現在派車 and 現在不行 on formal NativeVoiceCallRoute", async () => {
+    for (const reply of ["我不要你現在派車", "現在不行"]) {
+      call = setup();
+      try {
+        const { primary, route, tools } = call;
+        await caller(route, 400, true);
+        await caller(route, 1_040, false);
+        primary.message({
+          serverContent: {
+            inputTranscription: {
+              text: "我要預約明天早上六點半的一般計程車",
+              finished: true,
+            },
+          },
+        });
+        callTool(primary, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        speakAudioOnly(primary);
+        primary.message({ serverContent: { turnComplete: true } });
+
+        await caller(route, 400, true);
+        await caller(route, 1_040, false);
+        expect(callerUtteranceSeq(route), reply).toBe(2);
+        primary.message({
+          serverContent: {
+            inputTranscription: { text: reply, finished: true },
+          },
+        });
+        callTool(primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        callTool(primary, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        await vi.advanceTimersByTimeAsync(200);
+
+        expect(tools, reply).toEqual([]);
+        const responses = toolResponses(primary);
+        expect(responses, reply).toHaveLength(3);
+        expectTimingMismatchClarification(responses[0]!, "c1");
+        expectTimingMismatchClarification(responses[1]!, "c2");
+        expectTimingMismatchClarification(responses[2]!, "c3");
+      } finally {
+        call.route.close();
+        call = undefined;
+      }
+    }
+  });
 });

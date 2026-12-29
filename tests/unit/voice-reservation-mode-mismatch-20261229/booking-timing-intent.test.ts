@@ -840,4 +840,273 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker &
       "needs_input",
     );
   });
+
+  it("retains repeated reservation prefix across chunking boundaries while keeping exact replays blocked (88150c936a Finding 1)", () => {
+    // Full reservation prefix repeated as unfinished first chunk of u2 + neutral tail.
+    const reiterated = new BookingTimingIntentTracker();
+    reiterated.noteInboundAudioSpeechStarted();
+    reiterated.recordChunk("我要預約明天早上六點半", true);
+    expect(
+      reiterated.checkToolCall(onDemandBookingCall, "r1_c1")?.outcome,
+    ).toBe("needs_input");
+    reiterated.noteInboundAudioSpeechStarted();
+    reiterated.recordChunk("我要預約明天早上六點半", false);
+    reiterated.recordChunk("的一般計程車", true);
+    expect(
+      reiterated.checkToolCall(onDemandBookingCall, "r1_c2")?.outcome,
+    ).toBe("needs_input");
+    expect(
+      reiterated.checkToolCall(onDemandBookingCall, "r1_c3")?.outcome,
+    ).toBe("needs_input");
+
+    // Shortened form: u1 "明天" -> u2 "明天" + "才要出發".
+    const shortened = new BookingTimingIntentTracker();
+    shortened.noteInboundAudioSpeechStarted();
+    shortened.recordChunk("明天", true);
+    expect(shortened.checkToolCall(onDemandBookingCall, "s1_c1")?.outcome).toBe(
+      "needs_input",
+    );
+    shortened.noteInboundAudioSpeechStarted();
+    shortened.recordChunk("明天", false);
+    shortened.recordChunk("才要出發", true);
+    expect(shortened.checkToolCall(onDemandBookingCall, "s1_c2")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(shortened.checkToolCall(onDemandBookingCall, "s1_c3")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Control: exact replay without new audio stays blocked.
+    const replay = new BookingTimingIntentTracker();
+    replay.recordChunk("我要預約明天早上六點半", true);
+    expect(replay.checkToolCall(onDemandBookingCall, "rep_c1")?.outcome).toBe(
+      "needs_input",
+    );
+    replay.recordChunk("我要預約明天早上六點半", true);
+    expect(replay.checkToolCall(onDemandBookingCall, "rep_c2")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Control: repeated prefix followed by explicit switch to immediate unlocks.
+    const switchNow = new BookingTimingIntentTracker();
+    switchNow.noteInboundAudioSpeechStarted();
+    switchNow.recordChunk("我要預約明天早上六點半", true);
+    expect(switchNow.checkToolCall(onDemandBookingCall, "sw_c1")?.outcome).toBe(
+      "needs_input",
+    );
+    switchNow.noteInboundAudioSpeechStarted();
+    switchNow.recordChunk("我要預約明天早上六點半", false);
+    switchNow.recordChunk("，算了改現在就要", true);
+    expect(switchNow.checkToolCall(onDemandBookingCall, "sw_c2")).toBeNull();
+
+    // Control: genuine new reply "對" and "現在就要" unlock.
+    for (const reply of ["對", "現在就要"]) {
+      const ok = new BookingTimingIntentTracker();
+      ok.noteInboundAudioSpeechStarted();
+      ok.recordChunk("我要預約明天早上六點半", true);
+      expect(
+        ok.checkToolCall(onDemandBookingCall, "ok_c1")?.outcome,
+        reply,
+      ).toBe("needs_input");
+      ok.noteInboundAudioSpeechStarted();
+      ok.recordChunk(reply, true);
+      expect(ok.checkToolCall(onDemandBookingCall, "ok_c2"), reply).toBeNull();
+    }
+  });
+
+  it("attributes inbound audio candidates started before clarification to the pre-clarification turn (88150c936a Finding 2)", () => {
+    const tracker = new BookingTimingIntentTracker();
+    tracker.noteInboundAudioSpeechStarted();
+    tracker.recordChunk("我要預約明天早上六點半的一般計程車", true);
+    // Candidate begins BEFORE clarification c1, confirmed AFTER c1.
+    tracker.noteInboundAudioSpeechCandidate();
+    expect(tracker.checkToolCall(onDemandBookingCall, "cand_c1")?.outcome).toBe(
+      "needs_input",
+    );
+    tracker.noteInboundAudioSpeechStarted();
+    tracker.recordChunk("從台北車站上車", true);
+    expect(tracker.checkToolCall(onDemandBookingCall, "cand_c2")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(tracker.checkToolCall(onDemandBookingCall, "cand_c3")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Subsequent genuine turn 3 unlocks.
+    tracker.noteInboundAudioSpeechCandidate();
+    tracker.noteInboundAudioSpeechStarted();
+    tracker.recordChunk("對", true);
+    expect(tracker.checkToolCall(onDemandBookingCall, "cand_c4")).toBeNull();
+
+    // Control: candidate cancelled by silence before confirmation, then fresh candidate + speech starts -> unlocks.
+    const cancelled = new BookingTimingIntentTracker();
+    cancelled.noteInboundAudioSpeechStarted();
+    cancelled.recordChunk("我要預約明天早上六點半的一般計程車", true);
+    cancelled.noteInboundAudioSpeechCandidate();
+    expect(
+      cancelled.checkToolCall(onDemandBookingCall, "can_c1")?.outcome,
+    ).toBe("needs_input");
+    cancelled.noteInboundAudioSpeechCandidateCancelled();
+    cancelled.noteInboundAudioSpeechCandidate();
+    cancelled.noteInboundAudioSpeechStarted();
+    cancelled.recordChunk("從台北車站上車", true);
+    expect(cancelled.checkToolCall(onDemandBookingCall, "can_c2")).toBeNull();
+
+    // Control: short noise after c1 does not unlock late pre-clarification neutral transcript.
+    const noise = new BookingTimingIntentTracker();
+    noise.noteInboundAudioSpeechStarted();
+    noise.recordChunk("我要預約明天早上六點半的一般計程車", true);
+    noise.noteInboundAudioSpeechStarted();
+    expect(noise.checkToolCall(onDemandBookingCall, "noi_c1")?.outcome).toBe(
+      "needs_input",
+    );
+    noise.noteInboundAudioSpeechCandidate();
+    noise.noteInboundAudioSpeechCandidateCancelled();
+    noise.recordChunk("從台北車站上車", true);
+    expect(noise.checkToolCall(onDemandBookingCall, "noi_c2")?.outcome).toBe(
+      "needs_input",
+    );
+    // Genuine turn 3 "對" unlocks.
+    noise.noteInboundAudioSpeechCandidate();
+    noise.noteInboundAudioSpeechStarted();
+    noise.recordChunk("對", true);
+    expect(noise.checkToolCall(onDemandBookingCall, "noi_c3")).toBeNull();
+  });
+
+  it("treats current-location phrases as neutral instead of immediate departure (88150c936a Finding 3)", () => {
+    for (const neutralPhrase of [
+      "從我現在的位置上車",
+      "從我現在的地址上車",
+      "從我現在的地點上車",
+      "現在上車地點在台北車站",
+      "上車地點不是我現在的位置",
+    ]) {
+      expect(classifyCallerTimingUtterance(neutralPhrase), neutralPhrase).toBe(
+        "neutral",
+      );
+    }
+
+    const combined = "我要預約明天早上六點半從我現在的位置上車";
+    expect(classifyCallerTimingUtterance(combined)).toBe("scheduled");
+    const tracker = new BookingTimingIntentTracker();
+    tracker.recordUtterance(combined);
+    expect(tracker.checkToolCall(onDemandBookingCall, "loc_c1")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(tracker.checkToolCall(onDemandBookingCall, "loc_c2")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(tracker.checkToolCall(onDemandBookingCall, "loc_c3")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // OpenAI out-of-order: u2 neutral location arrives before delayed u1 reservation.
+    const ooo = new BookingTimingIntentTracker();
+    ooo.noteSpeechStarted("u1");
+    ooo.noteSpeechStopped("u1");
+    ooo.noteSpeechStarted("u2");
+    ooo.noteSpeechStopped("u2");
+    ooo.recordUtterance("從我現在的位置上車", "u2");
+    ooo.recordUtterance("我要預約明天早上六點半的一般計程車", "u1");
+    expect(ooo.checkToolCall(onDemandBookingCall, "ooo_c1")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(ooo.checkToolCall(onDemandBookingCall, "ooo_c2")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(ooo.checkToolCall(onDemandBookingCall, "ooo_c3")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Counter-examples: genuine immediate departure cues remain immediate.
+    for (const immediatePhrase of [
+      "現在",
+      "現在的",
+      "現在就要",
+      "現在上車",
+      "不要預約，現在就要",
+    ]) {
+      expect(
+        classifyCallerTimingUtterance(immediatePhrase),
+        immediatePhrase,
+      ).toBe("immediate");
+    }
+  });
+
+  it("handles negated-immediate with pronouns, contrastive times, inquiry narrowing, and deferred departure (88150c936a Finding 4)", () => {
+    const scheduledCases = [
+      "我要預約明天早上六點半，不是要你馬上派車",
+      "我要預約明天早上六點半，不是七點半",
+      "我要預約明天早上六點半，不是預約七點半",
+      "不是預約明天是後天早上六點半",
+      "不是預約明天，是後天早上六點半",
+      "不是七點半，是六點半",
+      "我不要你現在派車",
+      "現在不行",
+      "我現在不行",
+      "現在不方便",
+      "幫我看看能不能預約明天早上六點半",
+      "幫我查一下明天早上六點半能不能預約",
+      "我想預約明天早上六點半的車請問在哪裡等",
+      "我想預約明天早上六點半的車在哪裡等",
+      "再等十分鐘來接我",
+      "晚點再來接我",
+      "晚一點再來接我",
+      "稍後再來接我",
+      "再等十分钟来接我",
+      "我不要你现在派车",
+    ];
+    for (const phrase of scheduledCases) {
+      expect(classifyCallerTimingUtterance(phrase), phrase).toBe("scheduled");
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance(phrase);
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "f4_c1")?.outcome,
+        phrase,
+      ).toBe("needs_input");
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "f4_c2")?.outcome,
+        phrase,
+      ).toBe("needs_input");
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "f4_c3")?.outcome,
+        phrase,
+      ).toBe("needs_input");
+    }
+
+    // Counter-examples preserved.
+    for (const negated of [
+      "不要預約明天早上六點半",
+      "不是明天也不是後天",
+      "我要預約明天早上六點半，不要預約了",
+    ]) {
+      expect(classifyCallerTimingUtterance(negated), negated).toBe(
+        "negated_reservation",
+      );
+    }
+    expect(classifyCallerTimingUtterance("不要預約，現在就要")).toBe(
+      "immediate",
+    );
+    for (const inquiry of [
+      "我想查我明天的預約單",
+      "請問我預約的那一趟司機到了沒",
+      "請問我預約的司機到了嗎",
+      "請問我預約的司機在哪",
+      "請問我預約的車在哪",
+      "幫我看一下剛才預約的時間",
+      "取消三天後的預約",
+    ]) {
+      expect(classifyCallerTimingUtterance(inquiry), inquiry).toBe(
+        "existing_booking_reference",
+      );
+    }
+    for (const neutral of [
+      "我已經等了十分鐘",
+      "等一下",
+      "請司機快一點",
+      "我現在不在家",
+    ]) {
+      expect(classifyCallerTimingUtterance(neutral), neutral).toBe("neutral");
+    }
+  });
 });

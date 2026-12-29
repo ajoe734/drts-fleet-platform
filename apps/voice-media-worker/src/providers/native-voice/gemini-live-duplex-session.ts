@@ -351,6 +351,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     if (audibleLevel(samples) >= INBOUND_AUDIO_SPEECH_RMS_THRESHOLD) {
       this.inboundAudioSilenceMs = 0;
       if (!this.inboundAudioInSpeech) {
+        if (this.inboundAudioSpeechMs === 0) {
+          this.bookingTimingIntent.noteInboundAudioSpeechCandidate();
+        }
         this.inboundAudioSpeechMs += frameDurationMs;
         if (this.inboundAudioSpeechMs >= INBOUND_AUDIO_MIN_SPEECH_MS) {
           this.inboundAudioInSpeech = true;
@@ -364,8 +367,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
           this.inboundAudioInSpeech = false;
           this.inboundAudioSpeechMs = 0;
         }
-      } else {
+      } else if (this.inboundAudioSpeechMs > 0) {
         this.inboundAudioSpeechMs = 0;
+        this.bookingTimingIntent.noteInboundAudioSpeechCandidateCancelled();
       }
     }
   }
