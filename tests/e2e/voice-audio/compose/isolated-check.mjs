@@ -536,6 +536,7 @@ if (checks.diagnostic) {
     // evidence of a successful H11 diagnostic on the isolated positive run.
     checks.scenarioTriggers =
       scenarioTriggers.formalPasses === 0 &&
+      !scenarioTriggers.missingObservations.length &&
       isDeepStrictEqual(
         scenarioTriggers.races.map(({ race, owner, scheduled }) => [
           race,
@@ -736,6 +737,7 @@ console.log(
       archiveFailure,
       isolationFailure,
       missing,
+      missingTriggerObservations: scenarioTriggers?.missingObservations,
       acquire: lifecycle.firstFailure,
       formal: entryPoint?.firstFailure,
       cut: negative?.firstFailure,

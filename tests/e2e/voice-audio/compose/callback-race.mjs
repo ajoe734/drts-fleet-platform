@@ -167,6 +167,106 @@ async function observeWrites(db, session, handoff, failWithdrawal) {
   };
 }
 
+// Preflight only. Exercise the candidate's handoff fence on a disposable
+// authorized media socket. Its wire never reaches a PBX. The actual SIP leg
+// must still produce a terminal recording and both immutable objects.
+export async function observesPairedFence(Gateway) {
+  if (typeof Gateway !== "function") return false;
+  const sent = [];
+  const media = Object.assign(new EventTarget(), {
+    send: (frame) => sent.push(frame),
+    close() {},
+  });
+  const external = {
+    id: "h11-media",
+    name: "WebSocket/h11/1",
+    channelvars: { MEDIA_WEBSOCKET_CONNECTION_ID: "h11" },
+  };
+  const sessionId = "h11-probe",
+    application = "h11";
+  const noop = async () => {};
+  const forbidden = () => {
+    throw Error("unexpected_fence_io");
+  };
+  const gateway = new Gateway(
+    {
+      stasisAppName: application,
+      carrierEndpointName: "h11",
+      negotiatedFormat: "ulaw",
+      pairedRecording: true,
+      ariWsBaseUrl: "ws://127.0.0.1",
+    },
+    {
+      answerChannel: noop,
+      hangupChannel: noop,
+      createBridge: async (id) => ({ id }),
+      destroyBridge: noop,
+      addChannelToBridge: noop,
+      removeChannelFromBridge: noop,
+      createExternalMediaChannel: async () => external,
+      verifyPairedRecordingBridge: noop,
+      armPairedRecording: noop,
+      readPairedRecording: forbidden,
+      readFinalPairedRecording: forbidden,
+    },
+    {
+      admitCall: async () => ({
+        sessionId,
+        carrierLegId: "probe",
+        lineCapability: { token: "h11-memory" },
+        recordingEligible: true,
+      }),
+    },
+    () => media,
+    forbidden,
+    async () => ({ close() {} }),
+  );
+  try {
+    const start = { application, type: "StasisStart" };
+    await gateway.controller.handleEvent({
+      ...start,
+      asterisk_id: "pbx-1",
+      args: ["100", "200"],
+      channel: {
+        id: "h11-in",
+        name: "PJSIP/h11-00000001",
+        creationtime: new Date().toISOString(),
+      },
+    });
+    await gateway.controller.handleEvent({
+      ...start,
+      args: [sessionId],
+      channel: external,
+    });
+    media.dispatchEvent(
+      new MessageEvent("message", {
+        data: "MEDIA_START connection_id:h11 channel:WebSocket/h11/1 channel_id:h11-media format:ulaw optimal_frame_size:160 ptime:20 passthrough:false unbuffered:false",
+      }),
+    );
+    await gateway.activateAuthorizedRecording(sessionId, "probe");
+    const clocked = () =>
+      sent.length > 0 &&
+      sent.every(
+        (f) =>
+          f instanceof Uint8Array &&
+          f.length === 160 &&
+          f.every((b) => b === 255),
+      );
+    if (!clocked()) return false;
+    sent.length = 0;
+    if (!gateway.fencePendingHumanHandoff(sessionId)) return false;
+    // A physical clear empties chan_websocket immediately. The next
+    // paired tick can arrive before any timer or agent relay is ready.
+    if (sent[0] !== "FLUSH_MEDIA") return false;
+    sent.shift();
+    return clocked();
+  } catch {
+    return false;
+  } finally {
+    gateway.stop();
+  }
+}
+
 function nextWindow() {
   const start = new Date();
   // 14:00 to 16:00 in Taipei, at the next occurrence.
@@ -233,6 +333,10 @@ export async function callbackAdapter({ run, modules, current, race }) {
   const audit = { race, order: [] };
   const adapter = {
     wire,
+    race,
+    handoffRecordingClock:
+      race !== "callback_first" &&
+      (await observesPairedFence(modules.PbxGateway)),
     reservation:
       fixture?.agentEndpoint &&
       fixture.scopeId &&

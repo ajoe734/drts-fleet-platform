@@ -119,7 +119,7 @@ export function scenarioGaps(plan, observations) {
       ["confirmCallback", "callbackReceipt"],
       ["confirmCallback", "pairedRecording"],
     ];
-    return required
+    const gaps = required
       .filter(
         ([, name]) => typeof observations?.callback?.[name] !== "function",
       )
@@ -129,6 +129,18 @@ export function scenarioGaps(plan, observations) {
         reason: "missing_observation",
         observation,
       }));
+    const adapter = observations?.callback;
+    if (
+      ["agent_first", "withdrawal_failed"].includes(adapter?.race) &&
+      adapter.handoffRecordingClock !== true
+    )
+      gaps.push({
+        case_id: plan.case_id,
+        role: "confirmCallback",
+        reason: "missing_observation",
+        observation: "handoffRecordingClock",
+      });
+    return gaps;
   }
   return plan.turns.flatMap(({ role, after }) =>
     after
@@ -721,19 +733,30 @@ export async function verifyTriggerDiagnostics({
   const { readCall } = await import("../rtp/pbx-capture.mjs");
   const library = await loadScenarioTriggers({ candidateSha, env: {} });
   const refused = [];
+  const missingObservations = [];
   const calls = new Set();
   let played = 0;
   const races = [];
   const identities = new Set();
   for (const { id, race, file } of diagnostics(library.rows)) {
-    const { plan, trace: expected } = await prepareScenario({ library, id });
+    const { plan, trace: expected } = await prepareScenario({
+      library,
+      id,
+      callback: race ? { race } : undefined,
+    });
     const trace = JSON.parse(
       readFileSync(directory + "/trigger-" + file + ".json"),
     );
     const root = directory + "/" + file;
-    // No active sources during readback. All three H11 traces must supply
-    // the observations that a dry prepareScenario correctly lists as absent.
-    const gaps = race ? plan.missing : expected.gaps;
+    // On replay the live observers have already been released. Recognise
+    // only named preflight gaps, in order, with no extra fields or media.
+    // A refusal cannot satisfy any race in isolated-check.
+    const gaps =
+      race && !plan.missing.length
+        ? expected.gaps.filter((gap) =>
+            trace.gaps.some((g) => isDeepStrictEqual(g, gap)),
+          )
+        : expected.gaps;
     check(
       trace.candidateSha === candidateSha &&
         trace.runNamespaceHash === runNamespaceHash &&
@@ -754,12 +777,18 @@ export async function verifyTriggerDiagnostics({
         !existsSync(root) &&
           isDeepStrictEqual(trace, {
             ...expected,
+            gaps,
             ...(race && { race }),
             candidateSha,
             runNamespaceHash,
           }),
         "trigger_unexpected_dial",
       );
+      if (race && !plan.missing.length)
+        missingObservations.push({
+          race,
+          observations: gaps.map((g) => g.observation),
+        });
       refused.push(id);
       continue;
     }
@@ -837,6 +866,7 @@ export async function verifyTriggerDiagnostics({
   return {
     rows: library.rows.length,
     races,
+    missingObservations,
     dialed: calls.size,
     played,
     refused,

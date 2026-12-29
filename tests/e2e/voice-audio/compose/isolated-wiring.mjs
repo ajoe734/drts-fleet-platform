@@ -230,6 +230,9 @@ export const isolatedSystem = Object.freeze({
             "../../../../apps/api/src/modules/driver-settings/owned-dispatch-radius.ts",
           ).withinOwnedDispatchRadius,
         }),
+        PbxGateway: load(
+          "../../../../apps/voice-media-worker/src/pbx/pbx-gateway.ts",
+        ).PbxGateway,
         ...load("../provider/worker-profile.ts"),
         ...load("../provider/native-tool-events.ts"),
         ...load(

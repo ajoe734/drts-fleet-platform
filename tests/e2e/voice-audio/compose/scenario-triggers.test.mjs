@@ -170,6 +170,45 @@ test("H11 names each absent observation and checks again before opening a UA", a
   }
 });
 
+test("a missing handoff recording clock refuses both seat winners before opening a UA", async () => {
+  const id = "VA-H11";
+  const { trace } = await prepareScenario({ library, id });
+  const observers = Object.fromEntries(
+    trace.gaps.map((g) => [g.observation, () => {}]),
+  );
+  for (const race of ["agent_first", "withdrawal_failed"]) {
+    const callback = { ...observers, race, handoffRecordingClock: true };
+    const ready = await prepareScenario({ library, id, callback });
+    assert.deepEqual(ready.trace.gaps, []);
+    callback.handoffRecordingClock = false;
+    const refused = await prepareScenario({ library, id, callback });
+    assert.deepEqual(refused.trace.gaps, [
+      {
+        case_id: id,
+        role: "confirmCallback",
+        reason: "missing_observation",
+        observation: "handoffRecordingClock",
+      },
+    ]);
+    for (const ctx of [ready, refused]) {
+      assert.throws(
+        () => createScenarioCall(ctx, { makeUa: () => assert.fail("dial") }),
+        /trigger_not_ready/u,
+      );
+      assert.equal(ctx.trace.dialed, false);
+    }
+  }
+  const callback = {
+    ...observers,
+    race: "callback_first",
+    handoffRecordingClock: false,
+  };
+  assert.deepEqual(
+    (await prepareScenario({ library, id, callback })).trace.gaps,
+    [],
+  );
+});
+
 test("grant and observations are independently required, checked again before dialing", async (t) => {
   for (const id of ["VA-C07", "VA-G08", "VA-G11"]) {
     const grant = standInGrant(t, id);

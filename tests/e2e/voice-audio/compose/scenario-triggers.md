@@ -55,6 +55,12 @@
 `gaps[].observation`。測試只檢查待處理任務，要求回撥嘗試筆數不變。
 PBX 只連到隔離分機，沒有對外線路。
 
+坐席會取得媒體的兩條路徑在撥前先以同版 Worker 的 `PbxGateway` 和
+記憶體傳輸測試接手。若清空 AI 音訊後沒有靜音幀接續，PBX 可能在接手
+時失去成對樣本。缺件 `handoffRecordingClock` 會阻止該通撥號，列入
+`receipt.json` 的 `scenarioTriggers.missingObservations`，隔離驗收仍失敗。
+這項檢查只能用來拒絕。實撥仍須由原通道提供掛斷時的歸檔及兩條音軌。
+
 同一來電須等到 `handoff_requested` 並聽完問句，才能播放
 [H10 原號回撥](../scenario/audio-triggers.md)。Worker 查詢原排隊、提出取代提案、
 請求回讀。隔離語音端用可辨識的 PCMU 片段代表問句和逐字回讀，核對

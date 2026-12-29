@@ -6,6 +6,7 @@ import {
   checkCallbackRace,
   createBarrier,
   diagnostics,
+  observesPairedFence,
   originalContactFixture,
   RACES,
 } from "./callback-race.mjs";
@@ -411,5 +412,38 @@ test("unavailable receipt tables and trigger privileges are reported before an i
     const adapter = await result;
     assert.notEqual(typeof adapter.raceBarrier, "function");
     assert.equal(typeof adapter.callbackReceipt === "function", !error);
+  }
+});
+
+test("a handoff recording requires new paired samples after the media clear, never stale speech", async () => {
+  assert.equal(await observesPairedFence(), false);
+  const idle = Buffer.alloc(160, 255);
+  for (const [trailing, ok] of [
+    [[], false],
+    [[Buffer.alloc(160, 17)], false],
+    [[idle.subarray(1)], false],
+    [[idle], true],
+  ]) {
+    let stopped = 0;
+    class ProbeGateway {
+      constructor(config, ari, admission, open) {
+        assert.equal(config.pairedRecording, true);
+        this.socket = open();
+        this.controller = { handleEvent: async () => {} };
+      }
+      async activateAuthorizedRecording() {
+        this.socket.send(idle);
+      }
+      fencePendingHumanHandoff() {
+        this.socket.send("FLUSH_MEDIA");
+        for (const frame of trailing) this.socket.send(frame);
+        return true;
+      }
+      stop() {
+        stopped++;
+      }
+    }
+    assert.equal(await observesPairedFence(ProbeGateway), ok);
+    assert.equal(stopped, 1);
   }
 });
