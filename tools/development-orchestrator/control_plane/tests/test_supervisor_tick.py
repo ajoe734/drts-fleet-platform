@@ -404,6 +404,34 @@ save_runtime_state(config, state)
             self.assertEqual(events["failed"]["status"], "failed")
             self.assertEqual(events["failed"]["error"], "launch failed")
 
+    def test_rebuilt_queue_cannot_split_an_updated_retry_record(self) -> None:
+        runtime.enqueue_event(self.config, {
+            "event_id": "retry", "target_agent": "b", "task_id": "U", "message": "retry",
+        })
+        state = runtime_repo.default_state()
+        state["queue"]["events"]["retry"] = {
+            "status": "waiting_capacity", "attempt_count": 1, "next_retry_at": "2000-01-01T00:00:00Z",
+        }
+        runtime_repo.save_runtime_state(self.config, state)
+
+        def launch(config, *_args, **_kwargs):
+            # An older snapshot lacks the retry record. Reload will synthesize it
+            # alongside an unrelated new event that should still be imported.
+            other = runtime_repo.load_runtime_state(config)
+            other["queue"]["events"].pop("retry")
+            runtime.enqueue_event(config, {"event_id": "other", "task_id": "U"})
+            runtime_repo.save_runtime_state(config, other)
+            return False, "resource_admission:busy", None
+
+        with patch.object(runtime, "start_worker_for_request", side_effect=launch):
+            self.assertTrue(runtime.run_once(self.config, watch=False, quiet=True))
+        events = json.loads(self.path.read_text())["queue"]["events"]
+        self.assertEqual(events["other"]["status"], "queued")
+        self.assertEqual(events["retry"]["status"], "waiting_capacity")
+        self.assertEqual(events["retry"]["attempt_count"], 1)
+        self.assertEqual(events["retry"]["blocked_reason"], "resource_admission:busy")
+        self.assertNotEqual(events["retry"]["next_retry_at"], "2000-01-01T00:00:00Z")
+
     def test_external_pruning_keeps_renewed_guard_and_current_tick(self) -> None:
         state = runtime_repo.default_state()
         state["chair_reassignment_guards"]["U:owner"] = {"expires_at": "2099-01-01T00:00:00Z"}
