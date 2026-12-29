@@ -95,6 +95,7 @@ import {
   dev4ArchivedRuns,
   dev5Authorized,
   dev5PinnedRun36,
+  dev5PinnedRun37,
   dev5PinnedTimeoutRun35,
   priorSpend as priceHistory,
 } from "./prior-spend.mjs";
@@ -5899,14 +5900,15 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     })),
   };
   assert.deepEqual(dev5Authorized, {
-    number: 37,
+    number: 38,
     branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-    micros: 984_427,
+    micros: 1_184_427,
   });
   assert.equal(dev5PinnedTimeoutRun35.micros, 800_000);
   const env36 = { ...env35, GITHUB_RUN_NUMBER: "36" };
   const env37 = { ...env35, GITHUB_RUN_NUMBER: "37" };
   const env38 = { ...env35, GITHUB_RUN_NUMBER: "38" };
+  const env39 = { ...env35, GITHUB_RUN_NUMBER: "39" };
   const pinnedRun35 = {
     number: 35,
     databaseId: 52011724037,
@@ -5927,26 +5929,38 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     status: "completed",
     event: "pull_request",
   };
-  // Authorized Run #37 accepts ONLY pinned Run #35 (800,000 upper-bound estimate)
-  // and pinned Run #36 (184,427 exact receipt bytes via saved archive).
+  const pinnedRun37 = {
+    number: 37,
+    databaseId: dev5PinnedRun37.id,
+    headSha: dev5PinnedRun37.sha,
+    headBranch: dev5PinnedRun37.branch,
+    conclusion: dev5PinnedRun37.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
+  // Authorized Run #38 accepts ONLY pinned Run #35 (800,000 upper-bound estimate),
+  // pinned Run #36 (184,427 exact receipt bytes via saved archive), and pinned
+  // Run #37 (200,000 Cloud Monitoring upper-bound with saved receipt bytes).
   assert.equal(
     priceHistory(
-      env37,
-      [...archiveEntries, pinnedRun35, pinnedRun36],
+      env38,
+      [...archiveEntries, pinnedRun35, pinnedRun36, pinnedRun37],
       () => null,
       () => null,
     ),
-    984_427,
+    1_184_427,
   );
   // Tampered Run #35 SHA or databaseId still fails closed.
   assert.throws(
     () =>
       priceHistory(
-        env37,
+        env38,
         [
           ...archiveEntries,
           { ...pinnedRun35, headSha: "a".repeat(40) },
           pinnedRun36,
+          pinnedRun37,
         ],
         () => null,
         () => null,
@@ -5956,26 +5970,43 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   assert.throws(
     () =>
       priceHistory(
-        env37,
+        env38,
         [
           ...archiveEntries,
           { ...pinnedRun35, databaseId: 52011724038 },
           pinnedRun36,
+          pinnedRun37,
         ],
         () => null,
         () => null,
       ),
     /budget_receipt_invalid/,
   );
-  // Tampered Run #36 SHA fails closed.
+  // Tampered Run #36 or #37 SHA fails closed.
   assert.throws(
     () =>
       priceHistory(
-        env37,
+        env38,
         [
           ...archiveEntries,
           pinnedRun35,
           { ...pinnedRun36, headSha: "f".repeat(40) },
+          pinnedRun37,
+        ],
+        () => null,
+        () => null,
+      ),
+    /budget_history_invalid/,
+  );
+  assert.throws(
+    () =>
+      priceHistory(
+        env38,
+        [
+          ...archiveEntries,
+          pinnedRun35,
+          pinnedRun36,
+          { ...pinnedRun37, headSha: "e".repeat(40) },
         ],
         () => null,
         () => null,
@@ -5986,8 +6017,8 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   assert.throws(
     () =>
       priorSpend(
-        env37,
-        [...archiveEntries, pinnedRun35, pinnedRun36],
+        env38,
+        [...archiveEntries, pinnedRun35, pinnedRun36, pinnedRun37],
         (r) =>
           r.number === 35
             ? {
@@ -6004,7 +6035,7 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
       ),
     /budget_spend_mismatch/,
   );
-  // Default single-run gate rejects run 35/36 (old), run 38 (next), wrong owner
+  // Default single-run gate rejects run 35/36/37 (old), run 39 (next), wrong owner
   // prefix, and spend mismatches BEFORE cloud authentication.
   assert.throws(
     () =>
@@ -6029,8 +6060,18 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   assert.throws(
     () =>
       priorSpend(
-        env38,
+        env37,
         [...archiveEntries, pinnedRun35, pinnedRun36],
+        () => null,
+        () => null,
+      ),
+    /budget_run_unauthorized/,
+  );
+  assert.throws(
+    () =>
+      priorSpend(
+        env39,
+        [...archiveEntries, pinnedRun35, pinnedRun36, pinnedRun37],
         () => null,
         () => null,
       ),
@@ -6051,7 +6092,7 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     () =>
       checkHistory(
         {
-          ...env38,
+          ...env39,
           GITHUB_REPOSITORY: "owner/repo",
           RUNNER_TEMP: tmpdir(),
         },
@@ -6059,16 +6100,16 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
       ),
     /budget_run_unauthorized/,
   );
-  // Prior owner's branch is rejected for authorized Run #37 without invoking gh.
-  const priorOwnerEnv37 = {
-    ...env37,
+  // Prior owner's branch is rejected for authorized Run #38 without invoking gh.
+  const priorOwnerEnv38 = {
+    ...env38,
     GITHUB_HEAD_REF: "gemini/voice-e2e-live-provider-001-dev-5",
   };
   assert.throws(
     () =>
       checkHistory(
         {
-          ...priorOwnerEnv37,
+          ...priorOwnerEnv38,
           GITHUB_REPOSITORY: "owner/repo",
           RUNNER_TEMP: tmpdir(),
         },
@@ -6079,8 +6120,8 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   assert.throws(
     () =>
       priorSpend(
-        priorOwnerEnv37,
-        [...archiveEntries, pinnedRun35, pinnedRun36],
+        priorOwnerEnv38,
+        [...archiveEntries, pinnedRun35, pinnedRun36, pinnedRun37],
         () => null,
         () => null,
       ),
@@ -9030,7 +9071,9 @@ test("Run #37 socket lifecycle, async usage flush, and dialogue vs judgment bill
     });
 
     // Deliver both consent and socket-2 usage as async Blobs right before teardown.
-    consentSock.emitMessage(new Blob([JSON.stringify({ usageMetadata: consentUsage })]));
+    consentSock.emitMessage(
+      new Blob([JSON.stringify({ usageMetadata: consentUsage })]),
+    );
     s2.emitMessage(new Blob([JSON.stringify({ usageMetadata: usage2 })]));
     s2.emitClose(1000);
     // Request final readback stats immediately, before awaiting Blob decode.
@@ -9068,7 +9111,9 @@ test("Run #37 socket lifecycle, async usage flush, and dialogue vs judgment bill
     socket.emitMessage(JSON.stringify({ usageMetadata: usage1 }));
     assert.equal(await h.Observed.flush(500), true);
     let release;
-    const pending = new Promise((resolve) => { release = resolve; });
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
     class DelayedBlob extends Blob {
       async text() {
         await pending;
@@ -9097,10 +9142,15 @@ test("Run #37 socket lifecycle, async usage flush, and dialogue vs judgment bill
       },
     });
     try {
-      await collectReadback(parent, h.report.diagnostics, { requireUsageFlush: true });
+      await collectReadback(parent, h.report.diagnostics, {
+        requireUsageFlush: true,
+      });
       if (mode === "ok") {
         assert.equal(h.report.usage.length, 2);
-        assert.equal(callCost(h.report).cost_micros, sample1.micros + sample2.micros + 125);
+        assert.equal(
+          callCost(h.report).cost_micros,
+          sample1.micros + sample2.micros + 125,
+        );
       } else {
         if (mode === "delayed") assert.equal(h.report.usage.length, 1);
         assert.throws(() => callCost(h.report), /budget_unverified/);
@@ -9117,7 +9167,8 @@ test("Run #37 socket lifecycle, async usage flush, and dialogue vs judgment bill
       assert.equal(await h.Observed.flush(500), true);
     }
     assert.equal(h.report.usage.length, 2);
-    if (mode !== "ok") assert.throws(() => callCost(h.report), /budget_unverified/);
+    if (mode !== "ok")
+      assert.throws(() => callCost(h.report), /budget_unverified/);
   }
 
   // Case 3: Isolated judgment socket WITHOUT usageMetadata -> priced at unmeteredJudgmentMicros
@@ -9423,7 +9474,9 @@ test(
       }
 
       const obsTruthy = observeRoute();
-      const childTruthy = Object.assign(new EventEmitter(), { connected: true });
+      const childTruthy = Object.assign(new EventEmitter(), {
+        connected: true,
+      });
       const parentTruthy = Object.assign(new EventEmitter(), {
         connected: true,
       });
@@ -9583,7 +9636,7 @@ test(
     // 4c. SIGKILL while beforeFinal is pending.
     {
       const { proc, exited } = spawnPublisher(
-        '() => { process.send({ flushing: true }); return new Promise(() => {}); }',
+        "() => { process.send({ flushing: true }); return new Promise(() => {}); }",
       );
       const diagnostics = {};
       watchReadback(proc, diagnostics);

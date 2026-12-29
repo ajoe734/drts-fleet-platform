@@ -38,6 +38,7 @@ import {
   dev4ArchivedRuns,
   dev5Authorized,
   dev5PinnedRun36,
+  dev5PinnedRun37,
   dev5PinnedTimeoutRun35,
   priorSpend as rawPriorSpend,
 } from "./prior-spend.mjs";
@@ -823,9 +824,9 @@ test("process-tree, postmaster, and temp-dir cleanup succeed on both deadline ab
 
 test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collect.py bad sources", async () => {
   assert.deepEqual(dev5Authorized, {
-    number: 37,
+    number: 38,
     branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-    micros: 984_427,
+    micros: 1_184_427,
   });
   assert.equal(dev5PinnedTimeoutRun35.micros, 800_000);
   assert.equal(
@@ -833,14 +834,18 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "86a040dd55918b9f8b1e1266dcbcec381c397c810022e210ab8156d6d318c0af",
   );
   assert.equal(dev5PinnedRun36.id, 52452113605);
-  assert.equal(
-    dev5PinnedRun36.sha,
-    "bd8b6a7b33c0f83b315232d4472734ba53e43b4f",
-  );
+  assert.equal(dev5PinnedRun36.sha, "bd8b6a7b33c0f83b315232d4472734ba53e43b4f");
   assert.equal(dev5PinnedRun36.micros, 184_427);
   assert.equal(
     dev5PinnedRun36.receipt,
     "754ee86c2bd4e3813123d28dbc473f290cd0c76dbe363896044007d5f2f32f01",
+  );
+  assert.equal(dev5PinnedRun37.id, 52541053231);
+  assert.equal(dev5PinnedRun37.sha, "986faee7be3f5ca367571f9594003f23151cf44d");
+  assert.equal(dev5PinnedRun37.micros, 200_000);
+  assert.equal(
+    dev5PinnedRun37.receipt,
+    "9446ec5149ba04fad5696dc8d2a92b5e724e9f30bc7ab689fc5cc56dc23762f3",
   );
   const ctx = buildRun35Context();
   const run36 = {
@@ -853,6 +858,16 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     status: "completed",
     event: "pull_request",
   };
+  const run37 = {
+    number: 37,
+    databaseId: dev5PinnedRun37.id,
+    headSha: dev5PinnedRun37.sha,
+    headBranch: dev5PinnedRun37.branch,
+    conclusion: dev5PinnedRun37.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
   const run36Bytes = gunzipSync(
     readFileSync(join(HERE, "receipts", `${dev5PinnedRun36.id}.json.gz`)),
   );
@@ -860,8 +875,17 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     createHash("sha256").update(run36Bytes).digest("hex"),
     dev5PinnedRun36.receipt,
   );
+  const run37Bytes = gunzipSync(
+    readFileSync(join(HERE, "receipts", `${dev5PinnedRun37.id}.json.gz`)),
+  );
+  assert.equal(
+    createHash("sha256").update(run37Bytes).digest("hex"),
+    dev5PinnedRun37.receipt,
+  );
   const env37 = { ...ctx.env36, GITHUB_RUN_NUMBER: "37" };
+  const env38 = { ...ctx.env36, GITHUB_RUN_NUMBER: "38" };
   const prior36 = [...ctx.prior35, run36];
+  const prior37 = [...prior36, run37];
   const reject = (label, fn, expected) => {
     assert.throws(fn, (err) => err.message === expected, label);
   };
@@ -885,28 +909,35 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     ...fields,
   });
 
-  // Authorized Run #37 accepts pinned Run #35 (800,000 estimate) + pinned Run #36
-  // (184,427 exact receipt bytes, both via live artifact and saved fallback).
+  // Authorized Run #38 accepts pinned Run #35 (800,000 estimate) + pinned Run #36
+  // (184,427 exact receipt bytes) + pinned Run #37 (200,000 Cloud Monitoring upper
+  // bound with exact receipt bytes, both via live artifact and saved fallback).
   assert.equal(
     rawPriorSpend(
-      env37,
-      prior36,
-      (r) => (r.number === 36 ? run36Bytes : null),
+      env38,
+      prior37,
+      (r) =>
+        r.number === 36 ? run36Bytes : r.number === 37 ? run37Bytes : null,
       () => ctx.job35,
     ),
-    984_427,
+    1_184_427,
   );
   assert.equal(
-    rawPriorSpend(env37, prior36, missing, () => ctx.job35),
-    984_427,
+    rawPriorSpend(env38, prior37, missing, () => ctx.job35),
+    1_184_427,
   );
-  // Tampered Run #35 or #36 metadata/bytes fail closed even with default dev5Authorized.
+  // Tampered Run #35, #36, or #37 metadata/bytes fail closed even with default dev5Authorized.
   reject(
     "tampered_pinned_run35",
     () =>
       rawPriorSpend(
-        env37,
-        [...ctx.archive, { ...ctx.run35, headSha: "d".repeat(40) }, run36],
+        env38,
+        [
+          ...ctx.archive,
+          { ...ctx.run35, headSha: "d".repeat(40) },
+          run36,
+          run37,
+        ],
         missing,
         () => ctx.job35,
       ),
@@ -916,8 +947,8 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "tampered_pinned_run36_sha",
     () =>
       rawPriorSpend(
-        env37,
-        [...ctx.prior35, { ...run36, headSha: "e".repeat(40) }],
+        env38,
+        [...ctx.prior35, { ...run36, headSha: "e".repeat(40) }, run37],
         missing,
         () => ctx.job35,
       ),
@@ -927,8 +958,8 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "tampered_pinned_run36_id",
     () =>
       rawPriorSpend(
-        env37,
-        [...ctx.prior35, { ...run36, databaseId: run36.databaseId + 1 }],
+        env38,
+        [...ctx.prior35, { ...run36, databaseId: run36.databaseId + 1 }, run37],
         missing,
         () => ctx.job35,
       ),
@@ -938,8 +969,8 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "tampered_pinned_run36_conclusion",
     () =>
       rawPriorSpend(
-        env37,
-        [...ctx.prior35, { ...run36, conclusion: "success" }],
+        env38,
+        [...ctx.prior35, { ...run36, conclusion: "success" }, run37],
         missing,
         () => ctx.job35,
       ),
@@ -949,8 +980,8 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "tampered_pinned_run36_bytes",
     () =>
       rawPriorSpend(
-        env37,
-        prior36,
+        env38,
+        prior37,
         (r) =>
           r.number === 36
             ? Buffer.concat([run36Bytes, Buffer.from(" ")])
@@ -960,30 +991,70 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "budget_receipt_invalid",
   );
   reject(
+    "tampered_pinned_run37_sha",
+    () =>
+      rawPriorSpend(
+        env38,
+        [...prior36, { ...run37, headSha: "f".repeat(40) }],
+        missing,
+        () => ctx.job35,
+      ),
+    "budget_history_invalid",
+  );
+  reject(
+    "tampered_pinned_run37_id",
+    () =>
+      rawPriorSpend(
+        env38,
+        [...prior36, { ...run37, databaseId: run37.databaseId + 1 }],
+        missing,
+        () => ctx.job35,
+      ),
+    "budget_history_invalid",
+  );
+  reject(
+    "tampered_pinned_run37_bytes",
+    () =>
+      rawPriorSpend(
+        env38,
+        prior37,
+        (r) =>
+          r.number === 37
+            ? Buffer.concat([run37Bytes, Buffer.from(" ")])
+            : null,
+        () => ctx.job35,
+      ),
+    "budget_receipt_invalid",
+  );
+  reject(
     "missing_pinned_run36_live_and_saved",
     () =>
       rawPriorSpend(
-        env37,
-        prior36,
+        env38,
+        prior37,
         missing,
         () => ctx.job35,
         () => null,
       ),
     "budget_receipt_invalid",
   );
-  // Old Run #36 and next Run #38 are both unauthorized.
+  // Old Run #36, old Run #37, and next Run #39 are all unauthorized.
   reject(
     "old_run_36",
-    () =>
-      rawPriorSpend(ctx.env36, ctx.prior35, missing, () => ctx.job35),
+    () => rawPriorSpend(ctx.env36, ctx.prior35, missing, () => ctx.job35),
+    "budget_run_unauthorized",
+  );
+  reject(
+    "old_run_37",
+    () => rawPriorSpend(env37, prior36, missing, () => ctx.job35),
     "budget_run_unauthorized",
   );
   reject(
     "unapproved_next",
     () =>
       priorSpend(
-        { ...ctx.env36, GITHUB_RUN_NUMBER: "38" },
-        prior36,
+        { ...ctx.env36, GITHUB_RUN_NUMBER: "39" },
+        prior37,
         () => assert.fail(),
         () => assert.fail(),
       ),
@@ -993,12 +1064,48 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "second_attempt",
     () =>
       priorSpend(
-        { ...env37, GITHUB_RUN_ATTEMPT: "2" },
-        prior36,
+        { ...env38, GITHUB_RUN_ATTEMPT: "2" },
+        prior37,
         missing,
         () => ctx.job35,
       ),
     "budget_exhausted",
+  );
+  // Unpinned run with Run #37's exact run_micros:null receipt MUST still fail closed!
+  reject(
+    "unpinned_run37_null_micros",
+    () =>
+      rawPriorSpend(
+        { ...env38, GITHUB_RUN_NUMBER: "39" },
+        [
+          ...prior36,
+          run37,
+          {
+            ...run37,
+            number: 38,
+            databaseId: 52999999998,
+          },
+        ],
+        (r) =>
+          r.number === 38
+            ? JSON.stringify({
+                ...JSON.parse(run37Bytes.toString("utf8")),
+                run_id: "52999999998",
+              })
+            : r.number === 36
+              ? run36Bytes
+              : r.number === 37
+                ? run37Bytes
+                : null,
+        () => ctx.job35,
+        undefined,
+        {
+          dev5Auth: { branch: dev5Authorized.branch, number: 39, micros: 0 },
+          dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
+          dev5PinnedReceiptRuns: [dev5PinnedRun36, dev5PinnedRun37],
+        },
+      ),
+    "budget_receipt_invalid",
   );
   // Unpinned run with Run #36's exact calls_complete:false receipt MUST still fail closed!
   reject(
@@ -1281,7 +1388,11 @@ function syntheticHarness(patch = {}, status = 0) {
         receipt,
         String(status),
       ],
-      { env, detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
+      {
+        env,
+        detached: true,
+        stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"],
+      },
     );
 }
 
@@ -1435,7 +1546,9 @@ test("outer supervisor rejects a child claiming success with incomplete calls", 
 
 test("outer supervisor never returns success when the child reports unauthorized changes", async () => {
   await entryFailure(
-    { spawnHarness: syntheticHarness({ unauthorized_mutation_observed: true }) },
+    {
+      spawnHarness: syntheticHarness({ unauthorized_mutation_observed: true }),
+    },
     "mutation_mismatch",
   );
 });
@@ -1511,7 +1624,11 @@ test("outer supervisor cuts off unresponsive startup and preserves its directory
 
 test("outer supervisor keeps mutation evidence from the terminal report", async () => {
   const { record } = await entryFailure(
-    { spawnHarness: syntheticHarness({ calls: [{ unauthorized_mutation: true }] }) },
+    {
+      spawnHarness: syntheticHarness({
+        calls: [{ unauthorized_mutation: true }],
+      }),
+    },
     "mutation_mismatch",
   );
   assert.equal(record.unauthorized_mutation_observed, true);
@@ -1530,7 +1647,9 @@ test("outer supervisor rejects missing cost, wrong call sets, unclosed helpers, 
         candidate_sha: SYNTHETIC_SHA,
         media_path: "ari_loopback",
         passed: true,
-        ...(idx === 0 ? { diagnostics: { media_killed: 1, unclosed: ["bridge"] } } : {}),
+        ...(idx === 0
+          ? { diagnostics: { media_killed: 1, unclosed: ["bridge"] } }
+          : {}),
       })),
     },
     {
@@ -1539,16 +1658,24 @@ test("outer supervisor rejects missing cost, wrong call sets, unclosed helpers, 
         candidate_sha: SYNTHETIC_SHA,
         media_path: "ari_loopback",
         passed: true,
-        ...(idx === 0 ? { recovered: true, first_readback_correct: false } : {}),
+        ...(idx === 0
+          ? { recovered: true, first_readback_correct: false }
+          : {}),
       })),
     },
   ]) {
-    await entryFailure({ spawnHarness: syntheticHarness(fields) }, "incomplete");
+    await entryFailure(
+      { spawnHarness: syntheticHarness(fields) },
+      "incomplete",
+    );
   }
 });
 
 test("closeAll bounds half-open bridge teardown after SIGKILL while unpatched close hangs", async () => {
-  assert.ok(CHILD_KILL_TIMEOUT_MS > 15_000, "SIGKILL timeout must exceed worker 15s drain limit");
+  assert.ok(
+    CHILD_KILL_TIMEOUT_MS > 15_000,
+    "SIGKILL timeout must exceed worker 15s drain limit",
+  );
   // Exercise closeAll directly for sync throws, rejections, never-ending promises, and clean closes.
   const started = Date.now();
   const res = await closeAll(
@@ -1583,7 +1710,10 @@ process.on("message", (m) => {
 });
 `,
   );
-  const bridgeUrl = new URL("../../sip-to-llm-sim/pbx-sip-ari-bridge.mjs", import.meta.url).href;
+  const bridgeUrl = new URL(
+    "../../sip-to-llm-sim/pbx-sip-ari-bridge.mjs",
+    import.meta.url,
+  ).href;
   const cleanupUrl = new URL("./cleanup.mjs", import.meta.url).href;
   writeFileSync(
     probeFile,
@@ -1665,9 +1795,16 @@ process.exit(0);
     tx: { audible: 10 },
     rx: { audible: 10, lost: false, packets: 5 },
     forwarded: 5,
-    playback: { received_frames: 5, confirmation_sha256: "cf", proposal_sha256: "pr" },
+    playback: {
+      received_frames: 5,
+      confirmation_sha256: "cf",
+      proposal_sha256: "pr",
+    },
     answers: { given: 1, answers: [{ start_ms: 1 }] },
-    turns: [{ branch: "b02_request", after_rx_packets: 0 }, { branch: "confirm", after_rx_packets: 5 }],
+    turns: [
+      { branch: "b02_request", after_rx_packets: 0 },
+      { branch: "confirm", after_rx_packets: 5 },
+    ],
     final_session: { handoff_queued: false },
     session: { session_sha256: "sess" },
     decision: { role: "confirmation", source_count: 1 },
@@ -1678,29 +1815,66 @@ process.exit(0);
       media_killed: 1,
       unclosed: ["bridge"],
       connections_by_role: { dialogue: 1, confirmation: 1 },
-      tool_calls: [{ tool: "respond_to_confirmation", accepted: true, role: "confirmation", socket: 2, decision: "confirm" }],
-      location_calls: [{ tool: "prepare_booking", succeeded: true, pickup_ref_selected: true, dropoff_ref_selected: true }],
+      tool_calls: [
+        {
+          tool: "respond_to_confirmation",
+          accepted: true,
+          role: "confirmation",
+          socket: 2,
+          decision: "confirm",
+        },
+      ],
+      location_calls: [
+        {
+          tool: "prepare_booking",
+          succeeded: true,
+          pickup_ref_selected: true,
+          dropoff_ref_selected: true,
+        },
+      ],
     },
     api: [
       { kind: "pbx_admission", status_code: 201 },
-      ...["resolve_location", "prepare_booking", "present_confirmation", "respond_to_confirmation"].map((tool_name) => ({
+      ...[
+        "resolve_location",
+        "prepare_booking",
+        "present_confirmation",
+        "respond_to_confirmation",
+      ].map((tool_name) => ({
         tool_name,
         session_sha256: "sess",
         outcome: "ok",
       })),
     ],
-    tools: ["resolve_location", "prepare_booking", "present_confirmation", "respond_to_confirmation"].map((toolName) => ({
+    tools: [
+      "resolve_location",
+      "prepare_booking",
+      "present_confirmation",
+      "respond_to_confirmation",
+    ].map((toolName) => ({
       kind: "tool_call",
       toolName,
     })),
     recording: { verified: true },
-    settlement: { recording: "completed", dispatch: "completed", order_bound: true },
+    settlement: {
+      recording: "completed",
+      dispatch: "completed",
+      order_bound: true,
+    },
     consent: { connections: 0 },
     protocol_observed: true,
     usage: [{ socket: 1, input: 1, output: 1, total: 2, micros: 15 }],
     budget_stop: false,
     collector_errors: 0,
-    counts: { orders: 1, jobs: 1, assignments: 1, tasks: 1, dispatch: 1, receipts: 1, consumed: 1 },
+    counts: {
+      orders: 1,
+      jobs: 1,
+      assignments: 1,
+      tasks: 1,
+      dispatch: 1,
+      receipts: 1,
+      consumed: 1,
+    },
     booking: {
       timing_mode: "scheduled",
       dispatch_semantics: "reservation",
@@ -1718,7 +1892,10 @@ process.exit(0);
       hold_status: "released",
     },
   };
-  assert.equal(verdict(b02Report, { dispatchExpectation: "immediate_offer" }), true);
+  assert.equal(
+    verdict(b02Report, { dispatchExpectation: "immediate_offer" }),
+    true,
+  );
   const badCollect = await runCollect([
     {
       ...IDENTITY,
@@ -1733,7 +1910,9 @@ process.exit(0);
         passed: true,
         media_path: "ari_loopback",
         candidate_sha: SYNTHETIC_SHA,
-        ...(idx === 0 ? { diagnostics: { media_killed: 1, unclosed: ["bridge"] } } : {}),
+        ...(idx === 0
+          ? { diagnostics: { media_killed: 1, unclosed: ["bridge"] } }
+          : {}),
       })),
     },
   ]);
@@ -1752,7 +1931,9 @@ process.exit(0);
         passed: true,
         media_path: "ari_loopback",
         candidate_sha: SYNTHETIC_SHA,
-        ...(idx === 0 ? { recovered: true, first_readback_correct: false } : {}),
+        ...(idx === 0
+          ? { recovered: true, first_readback_correct: false }
+          : {}),
       })),
     },
   ]);

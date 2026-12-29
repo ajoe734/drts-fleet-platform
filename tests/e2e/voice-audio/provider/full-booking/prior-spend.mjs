@@ -7,7 +7,6 @@ import {
   DEV4_CASES,
   DEV4_FINAL_SPEND_MICROS,
   DEV4_POLICY,
-  DEV4_TASK_MAX_BUDGET_USD,
   DEV5_POLICY,
   authorizeBudget,
   callCost,
@@ -108,12 +107,30 @@ export const dev5PinnedRun36 = Object.freeze({
   micros: 184_427,
   receipt: "754ee86c2bd4e3813123d28dbc473f290cd0c76dbe363896044007d5f2f32f01",
 });
+// DEV-5 Run #37 (52541053231, 986faee7be) stopped in B02 after Vertex Live
+// returned HTTP 500 / gRPC 13 (INTERNAL) on socket 2 before terminal usage
+// flush (run_micros: null). Pinned by run id, SHA, receipt sha256, and
+// Cloud Monitoring conservative upper bound (1,435 in + 97 out = 5,469 micros
+// + 20,000 consent + 60,552 compute + 38,400 TTS = 124,421 -> 200,000 micros).
+// Evidence: .local/voice-e2e-live-provider-001-dev-5/run37-rootcause-20261229/README.md
+export const dev5PinnedRun37 = Object.freeze({
+  number: 37,
+  id: 52541053231,
+  sha: "986faee7be3f5ca367571f9594003f23151cf44d",
+  branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+  conclusion: "failure",
+  micros: 200_000,
+  receipt: "9446ec5149ba04fad5696dc8d2a92b5e724e9f30bc7ab689fc5cc56dc23762f3",
+  unmetered_upper_bound: true,
+  evidence_readme_sha256:
+    "8b117dd2a1552017c45b22e377f76343423186986b480b1b67f5570b41284b31",
+});
 // DEV-5 authorizes exactly one run number, full branch name and prior spend
 // before cloud authentication. Any merge push or subsequent run stops here.
 export const dev5Authorized = Object.freeze({
-  number: 37,
+  number: 38,
   branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-  micros: 984_427,
+  micros: 1_184_427,
 });
 const pinnedRuns = Object.freeze([
   {
@@ -598,9 +615,22 @@ function verifyPinnedDev5Receipt(run, pin, { receiptFor, savedFor }) {
     receipt.calls_complete !== false ||
     receipt.unauthorized_mutation_observed !== false ||
     !Array.isArray(receipt.calls) ||
-    receipt.calls.length !== 1 ||
-    receipt.calls.some((call) => call?.budget_stop)
+    receipt.calls.length !== 1
   )
+    throw Error("budget_receipt_invalid");
+  if (pin.unmetered_upper_bound === true) {
+    if (
+      receipt.run_micros !== null ||
+      receipt.cumulative_micros !== null ||
+      receipt.calls[0]?.cost_micros !== null ||
+      receipt.calls[0]?.stall_code !== "handoff_wait" ||
+      typeof pin.evidence_readme_sha256 !== "string" ||
+      !/^[a-f0-9]{64}$/.test(pin.evidence_readme_sha256)
+    )
+      throw Error("budget_receipt_invalid");
+    return pin.micros;
+  }
+  if (receipt.calls.some((call) => call?.budget_stop))
     throw Error("budget_receipt_invalid");
   const cost = receiptCost(receipt, run, cases);
   if (cost !== pin.micros || receipt.run_micros !== pin.micros)
@@ -622,7 +652,7 @@ export function priorSpend(
       ? dev5PinnedTimeoutRun35
       : null,
     dev5PinnedReceiptRuns = dev5Auth === dev5Authorized
-      ? [dev5PinnedRun36]
+      ? [dev5PinnedRun36, dev5PinnedRun37]
       : [],
   } = {},
 ) {
