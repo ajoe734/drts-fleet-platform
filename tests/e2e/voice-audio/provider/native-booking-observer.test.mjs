@@ -8200,3 +8200,1721 @@ test("F7 round-7: poisoned rejected native Promises emit 0 unhandledRejection ev
     ORIGINAL_CREATE_PROJECTION,
   );
 });
+
+test("F4a round-8: bidirectional wire IDs reject spoken text, audio chunks, and secrets while preserving clean IDs and outbound bytes", async () => {
+  for (const decision of ["confirm", "reject"]) {
+    const spoken =
+      decision === "confirm"
+        ? "synthetic caller says yes"
+        : "synthetic caller says no";
+    const runWireIdCase = async ({ variant, useObserver = true }) => {
+      const sessionId = `test-session-r9-f4a-${variant}-${decision}`;
+      const requestId = "6ec71ea7-ca2f-4bce-9127-e5f155151143";
+      const proposalRef = `prop_r9_f4a_${decision}`;
+      const confirmation = `conf_r9_f4a_${decision}`;
+      const source = `utt_r9_f4a_${decision}`;
+      const judgePrompt = `Synthetic judge for ${proposalRef}`;
+      const sockets = [];
+      const proposals = [];
+      let mainToolSchemaSha256;
+      const unsubPin = transport.subscribeNativeProviderObservation(
+        () => {},
+        (s) => {
+          if (
+            s.instructions_kind === "main_dialogue" &&
+            !mainToolSchemaSha256 &&
+            sockets.length === 1
+          ) {
+            mainToolSchemaSha256 = s.tool_schema_sha256;
+          }
+        },
+      );
+      const obs = useObserver
+        ? createNativeBookingObserver({ projection, transport })
+        : null;
+      const rawFactory = transport.createHostedNativeVoiceTransportFactory(
+        target,
+        {
+          expiresAt: Date.now() + 60_000,
+          signal: new AbortController().signal,
+          allowsTarget: () => true,
+        },
+        makeSocketClass(sockets),
+        async () => "us-central1",
+      );
+      const call = new GeminiLiveDuplexSession(
+        obs ? obs.wrapTransportFactory(rawFactory) : rawFactory,
+        {
+          url: transport.hostedNativeVoiceEndpoint(target),
+          voice: "Aoede",
+          headers: { Authorization: "Bearer synthetic" },
+          model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
+          now: fixedNow,
+        },
+      );
+      call.onEvent((e) => {
+        if (e.kind === "tool_proposal") proposals.push(e);
+      });
+      const waitForSocket = async (before) => {
+        const deadline = Date.now() + 2000;
+        while (sockets.length === before && Date.now() < deadline) {
+          await sleep(1);
+        }
+        return sockets.at(-1);
+      };
+      try {
+        const conn = call.connect();
+        const parent = await waitForSocket(0);
+        parent.open();
+        await next();
+        parent.frame({ setupComplete: {} });
+        await next();
+        await conn;
+        unsubPin();
+
+        const mainExchanges = [];
+        for (const [i, name] of [
+          "prepare_booking",
+          "present_confirmation",
+        ].entries()) {
+          const mainWireId = `synthetic-main-r9-f4a-${i}`;
+          parent.frame({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: mainWireId,
+                  name,
+                  args:
+                    name === "present_confirmation"
+                      ? { proposal_ref: proposalRef }
+                      : {
+                          pickup_location_ref: "synthetic-pickup",
+                          dropoff_location_ref: "synthetic-dropoff",
+                          timing: { mode: "on_demand" },
+                          passenger_count: 1,
+                        },
+                },
+              ],
+            },
+          });
+          await next();
+          const main = proposals.find((e) => e.callId === `1:${mainWireId}`);
+          const res = {
+            tool: name,
+            outcome: "ok",
+            data: {
+              proposal_ref: proposalRef,
+              authoritative_readback: "synthetic audio",
+              readback_summary: "synthetic summary",
+            },
+            correlation_ref: `exec_${main.callId}`,
+          };
+          call.submitToolResult(main.callId, projectMainResult(name, res));
+          await next();
+          mainExchanges.push({
+            kind: "tool_execution",
+            session_id: sessionId,
+            name,
+            statusCode: 200,
+            requestIdHash: h(`http-r9-f4a-${i}`),
+            context: makeContext({ sessionId, callId: main.callId, source }),
+            data: res,
+          });
+        }
+
+        const beforeChild = sockets.length;
+        call.requestConfirmationDecision(
+          {
+            requestId,
+            audio: new Uint8Array(160).fill(255),
+            instructions: judgePrompt,
+          },
+          new AbortController().signal,
+        );
+        const child = await waitForSocket(beforeChild);
+        child.open();
+        await next();
+        child.frame({ setupComplete: {} });
+        await next();
+
+        child.frame({
+          serverContent: { inputTranscription: { text: spoken, finished: true } },
+        });
+        call.sendAudioFrame(
+          new Uint8Array(variant === "audio_80" ? 15 : 24).fill(255),
+        );
+        await next();
+        const chunk = parent.sent.find((x) => x.realtimeInput?.audio)
+          .realtimeInput.audio.data;
+        const wireId =
+          variant === "spoken"
+            ? spoken
+            : variant === "audio_128" || variant === "audio_80"
+              ? chunk
+              : variant === "sensitive_transcript"
+                ? SENSITIVE_TRANSCRIPT
+                : `synthetic-wire-confirmation-r9-${decision}`;
+
+        const bytesBeforeIn = obs?.stats().retainedBytes ?? 0;
+        child.frame({
+          toolCall: {
+            functionCalls: [
+              {
+                id: wireId,
+                name: "respond_to_confirmation",
+                args: { proposal_ref: proposalRef, decision },
+              },
+            ],
+          },
+        });
+        await next();
+        const inboundDelta = (obs?.stats().retainedBytes ?? 0) - bytesBeforeIn;
+        const p = proposals.find((e) => e.confirmationRequestId === requestId);
+        const appId = `confirmation_${requestId}`;
+        const result = {
+          tool: "respond_to_confirmation",
+          outcome: "ok",
+          data: { decision_status: decision },
+          correlation_ref: `exec_${appId}`,
+        };
+        const bytesBeforeOut = obs?.stats().retainedBytes ?? 0;
+        call.submitToolResult(p.callId, result, false);
+        await next();
+        const outboundDelta = (obs?.stats().retainedBytes ?? 0) - bytesBeforeOut;
+        const childSentRaw = [...child.sentRaw];
+        parent.close();
+        await next();
+
+        if (!obs) return { childSentRaw };
+
+        const utterance = {
+          requestId,
+          providerCallId: appId,
+          providerResponseId: p.responseId,
+          providerItemId: p.itemId,
+          sourceUtteranceRef: source,
+          callerLegId: sessionId,
+          confirmationId: confirmation,
+          startedAfterPlaybackSeq: 3,
+          playbackGeneration: 2,
+          echoFiltered: true,
+        };
+        const exchange = {
+          kind: "tool_execution",
+          session_id: sessionId,
+          name: result.tool,
+          statusCode: 200,
+          requestIdHash: h("http-r9-f4a-conf"),
+          context: makeContext({
+            sessionId,
+            callId: appId,
+            responseId:
+              decision === "confirm" ? utterance.providerResponseId : undefined,
+            utterance: decision === "confirm" ? utterance : undefined,
+            source,
+          }),
+          decision,
+          data: structuredClone(result),
+        };
+        const readback = {
+          kind: "confirmation_readback",
+          session_id: sessionId,
+          confirmation_id: confirmation,
+          statusCode: 200,
+          requestIdHash: h("rb-r9-f4a"),
+          data: { armed: true, playback_sequence: 3, playback_generation: 2 },
+        };
+        const allToolExchanges = [...mainExchanges, exchange];
+        const allExchanges = [...mainExchanges, readback, exchange];
+        const executions = allToolExchanges.map((ex) =>
+          makeExecution({ sessionId, exchange: ex }),
+        );
+        const judgeInputs = {
+          approved: makeApproved(mainToolSchemaSha256),
+          buildInstructions: buildMainDialogueSystemInstructions,
+          voiceSessionId: sessionId,
+          observeApi: async () => ({
+            api: {
+              sha: {
+                sha_mismatch_detected: false,
+                last_observed_api_sha: CANDIDATE_SHA,
+              },
+              admissions: [
+                {
+                  kind: "pbx_admission",
+                  status_code: 200,
+                  admitted_session_sha256: h(sessionId),
+                },
+              ],
+              requests: allToolExchanges.map(() => 1),
+              executions,
+            },
+            exchanges: allExchanges,
+          }),
+          observeReadback: async () => ({
+            judgePromptSha256: h(judgePrompt),
+            armed: {
+              session: sessionId,
+              callerLegId: sessionId,
+              proposalRef,
+              confirmation,
+              requestId,
+              sourceUtteranceRef: source,
+              generation: 2,
+              sequence: 3,
+              ack: { ...readback, data: { ...readback.data } },
+            },
+            judgment: { ...utterance, decision, confirmationId: confirmation },
+          }),
+          observeSlot: async () => ({
+            voice_session_id: sessionId,
+            proposal_ref: proposalRef,
+            confirmation_id: confirmation,
+            playback_generation: 2,
+            armed_after_playback_seq: "3",
+            decision,
+            state: decision === "confirm" ? "consumed" : "invalidated",
+            receipt_status: decision === "confirm" ? "succeeded" : null,
+            order_id: decision === "confirm" ? "order-r9-f4a" : null,
+          }),
+        };
+        const stats = obs.stats();
+        if (variant === "clean_control") {
+          const sum = await obs.judge(judgeInputs);
+          return { childSentRaw, inboundDelta, outboundDelta, stats, sum };
+        }
+        await assertRejectsCode(
+          () => obs.judge(judgeInputs),
+          "incomplete_observation",
+        );
+        return { childSentRaw, inboundDelta, outboundDelta, stats };
+      } finally {
+        unsubPin();
+        call.terminate();
+        obs?.dispose();
+      }
+    };
+
+    const unhooked = await runWireIdCase({
+      variant: "clean_control",
+      useObserver: false,
+    });
+    const clean = await runWireIdCase({ variant: "clean_control" });
+    assert.deepEqual(clean.childSentRaw, unhooked.childSentRaw);
+    assert.equal(clean.stats.failures, 0);
+    assert.equal(clean.sum.calls.length, 3);
+    assert.equal(clean.sum.counts.events, 10);
+
+    for (const variant of [
+      "spoken",
+      "audio_128",
+      "audio_80",
+      "sensitive_transcript",
+    ]) {
+      const res = await runWireIdCase({ variant });
+      assert.equal(res.inboundDelta, 0, `${variant}/${decision} inbound`);
+      assert.equal(res.outboundDelta, 0, `${variant}/${decision} outbound`);
+      assert.ok(res.stats.failureCodes.includes("prohibited_wire_content"));
+    }
+  }
+  assert.equal(
+    projection.createNativeProviderProjection,
+    ORIGINAL_CREATE_PROJECTION,
+  );
+});
+
+test("F4b round-8: search_service_knowledge restricts data.reason and evidence by status while preserving formal results and tamper rejection", async () => {
+  for (const decision of ["confirm", "reject"]) {
+    const spoken =
+      decision === "confirm"
+        ? "synthetic caller says yes"
+        : "synthetic caller says no";
+    for (const variant of [
+      "reason_spoken",
+      "reason_chunk80",
+      "reason_chunk128",
+      "reason_on_out_of_scope",
+      "grounded_empty_evidence",
+      "ok_no_lexical_match",
+      "ok_no_candidates_in_scope",
+      "ok_no_bounded_evidence",
+      "ok_out_of_scope",
+      "tamper_reason",
+    ]) {
+      const sessionId = `test-session-r9-f4b-${variant}-${decision}`;
+      const requestId = "6ec71ea7-ca2f-4bce-9127-e5f155151143";
+      const proposalRef = `prop_r9_f4b_${decision}`;
+      const confirmation = `conf_r9_f4b_${decision}`;
+      const source = `utt_r9_f4b_${decision}`;
+      const judgePrompt = `Synthetic judge for ${proposalRef}`;
+      const sockets = [];
+      const proposals = [];
+      let mainToolSchemaSha256;
+      const unsubPin = transport.subscribeNativeProviderObservation(
+        () => {},
+        (s) => {
+          if (
+            s.instructions_kind === "main_dialogue" &&
+            !mainToolSchemaSha256 &&
+            sockets.length === 1
+          ) {
+            mainToolSchemaSha256 = s.tool_schema_sha256;
+          }
+        },
+      );
+      const obs = createNativeBookingObserver({ projection, transport });
+      const rawFactory = transport.createHostedNativeVoiceTransportFactory(
+        target,
+        {
+          expiresAt: Date.now() + 60_000,
+          signal: new AbortController().signal,
+          allowsTarget: () => true,
+        },
+        makeSocketClass(sockets),
+        async () => "us-central1",
+      );
+      const call = new GeminiLiveDuplexSession(
+        obs.wrapTransportFactory(rawFactory),
+        {
+          url: transport.hostedNativeVoiceEndpoint(target),
+          voice: "Aoede",
+          headers: { Authorization: "Bearer synthetic" },
+          model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
+          now: fixedNow,
+        },
+      );
+      call.onEvent((e) => {
+        if (e.kind === "tool_proposal") proposals.push(e);
+      });
+      const waitForSocket = async (before) => {
+        const deadline = Date.now() + 2000;
+        while (sockets.length === before && Date.now() < deadline) {
+          await sleep(1);
+        }
+        return sockets.at(-1);
+      };
+      try {
+        const conn = call.connect();
+        const parent = await waitForSocket(0);
+        parent.open();
+        await next();
+        parent.frame({ setupComplete: {} });
+        await next();
+        await conn;
+        unsubPin();
+
+        parent.frame({
+          serverContent: { inputTranscription: { text: spoken, finished: true } },
+        });
+        call.sendAudioFrame(new Uint8Array(15).fill(255));
+        call.sendAudioFrame(new Uint8Array(24).fill(255));
+        await next();
+        const audioFrames = parent.sent.filter((x) => x.realtimeInput?.audio);
+        const chunk80 = audioFrames[0].realtimeInput.audio.data;
+        const chunk128 = audioFrames[1].realtimeInput.audio.data;
+
+        const mainExchanges = [];
+        let knowledgeDelta = 0;
+        for (const [i, name] of [
+          "search_service_knowledge",
+          "prepare_booking",
+          "present_confirmation",
+        ].entries()) {
+          const wireId = `r9-f4b-main-${i}`;
+          parent.frame({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: wireId,
+                  name,
+                  args:
+                    name === "search_service_knowledge"
+                      ? { query: "synthetic" }
+                      : name === "present_confirmation"
+                        ? { proposal_ref: proposalRef }
+                        : {
+                            pickup_location_ref: "synthetic-pickup",
+                            dropoff_location_ref: "synthetic-dropoff",
+                            timing: { mode: "on_demand" },
+                            passenger_count: 1,
+                          },
+                },
+              ],
+            },
+          });
+          await next();
+          const main = proposals.find((e) => e.callId === `1:${wireId}`);
+          const wireResult = {
+            tool: name,
+            outcome: "ok",
+            data:
+              name === "search_service_knowledge"
+                ? {
+                    status: "no_answer",
+                    evidence: [],
+                    correlationId: requestId,
+                    reason: "no_lexical_match",
+                  }
+                : {
+                    proposal_ref: proposalRef,
+                    authoritative_readback: "synthetic audio",
+                    readback_summary: "synthetic summary",
+                  },
+            correlation_ref: `exec_${main.callId}`,
+          };
+          let exchangeResult = wireResult;
+          if (i === 0) {
+            if (variant === "reason_spoken") wireResult.data.reason = spoken;
+            else if (variant === "reason_chunk80")
+              wireResult.data.reason = chunk80;
+            else if (variant === "reason_chunk128")
+              wireResult.data.reason = chunk128;
+            else if (variant === "reason_on_out_of_scope")
+              wireResult.data.status = "out_of_scope";
+            else if (variant === "grounded_empty_evidence") {
+              wireResult.data = {
+                status: "grounded",
+                evidence: [],
+                correlationId: requestId,
+              };
+            } else if (variant === "ok_no_candidates_in_scope") {
+              wireResult.data.reason = "no_candidates_in_scope";
+            } else if (variant === "ok_no_bounded_evidence") {
+              wireResult.data.reason = "no_bounded_evidence";
+            } else if (variant === "ok_out_of_scope") {
+              wireResult.data = {
+                status: "out_of_scope",
+                evidence: [],
+                correlationId: requestId,
+              };
+            } else if (variant === "tamper_reason") {
+              exchangeResult = structuredClone(wireResult);
+              exchangeResult.data.reason = "no_candidates_in_scope";
+            }
+          }
+          const beforeBytes = obs.stats().retainedBytes;
+          call.submitToolResult(
+            main.callId,
+            name === "search_service_knowledge"
+              ? wireResult
+              : projectMainResult(name, wireResult),
+          );
+          await next();
+          if (i === 0) knowledgeDelta = obs.stats().retainedBytes - beforeBytes;
+          mainExchanges.push({
+            kind: "tool_execution",
+            session_id: sessionId,
+            name,
+            statusCode: 200,
+            requestIdHash: h(`http-r9-f4b-${i}`),
+            context: makeContext({ sessionId, callId: main.callId, source }),
+            data: exchangeResult,
+          });
+        }
+
+        const beforeChild = sockets.length;
+        call.requestConfirmationDecision(
+          {
+            requestId,
+            audio: new Uint8Array(160).fill(255),
+            instructions: judgePrompt,
+          },
+          new AbortController().signal,
+        );
+        const child = await waitForSocket(beforeChild);
+        child.open();
+        await next();
+        child.frame({ setupComplete: {} });
+        await next();
+        child.frame({
+          toolCall: {
+            functionCalls: [
+              {
+                id: `wire-r9-f4b-${decision}`,
+                name: "respond_to_confirmation",
+                args: { proposal_ref: proposalRef, decision },
+              },
+            ],
+          },
+        });
+        await next();
+        const p = proposals.find((e) => e.confirmationRequestId === requestId);
+        const appId = `confirmation_${requestId}`;
+        const result = {
+          tool: "respond_to_confirmation",
+          outcome: "ok",
+          data: { decision_status: decision },
+          correlation_ref: `exec_${appId}`,
+        };
+        call.submitToolResult(p.callId, result, false);
+        await next();
+        parent.close();
+        await next();
+
+        const utterance = {
+          requestId,
+          providerCallId: appId,
+          providerResponseId: p.responseId,
+          providerItemId: p.itemId,
+          sourceUtteranceRef: source,
+          callerLegId: sessionId,
+          confirmationId: confirmation,
+          startedAfterPlaybackSeq: 3,
+          playbackGeneration: 2,
+          echoFiltered: true,
+        };
+        const exchange = {
+          kind: "tool_execution",
+          session_id: sessionId,
+          name: result.tool,
+          statusCode: 200,
+          requestIdHash: h("http-r9-f4b-conf"),
+          context: makeContext({
+            sessionId,
+            callId: appId,
+            responseId:
+              decision === "confirm" ? utterance.providerResponseId : undefined,
+            utterance: decision === "confirm" ? utterance : undefined,
+            source,
+          }),
+          decision,
+          data: structuredClone(result),
+        };
+        const readback = {
+          kind: "confirmation_readback",
+          session_id: sessionId,
+          confirmation_id: confirmation,
+          statusCode: 200,
+          requestIdHash: h("rb-r9-f4b"),
+          data: { armed: true, playback_sequence: 3, playback_generation: 2 },
+        };
+        const allToolExchanges = [...mainExchanges, exchange];
+        const allExchanges = [...mainExchanges, readback, exchange];
+        const executions = allToolExchanges.map((ex) =>
+          makeExecution({ sessionId, exchange: ex }),
+        );
+        const judgeInputs = {
+          approved: makeApproved(mainToolSchemaSha256),
+          buildInstructions: buildMainDialogueSystemInstructions,
+          voiceSessionId: sessionId,
+          observeApi: async () => ({
+            api: {
+              sha: {
+                sha_mismatch_detected: false,
+                last_observed_api_sha: CANDIDATE_SHA,
+              },
+              admissions: [
+                {
+                  kind: "pbx_admission",
+                  status_code: 200,
+                  admitted_session_sha256: h(sessionId),
+                },
+              ],
+              requests: allToolExchanges.map(() => 1),
+              executions,
+            },
+            exchanges: allExchanges,
+          }),
+          observeReadback: async () => ({
+            judgePromptSha256: h(judgePrompt),
+            armed: {
+              session: sessionId,
+              callerLegId: sessionId,
+              proposalRef,
+              confirmation,
+              requestId,
+              sourceUtteranceRef: source,
+              generation: 2,
+              sequence: 3,
+              ack: { ...readback, data: { ...readback.data } },
+            },
+            judgment: { ...utterance, decision, confirmationId: confirmation },
+          }),
+          observeSlot: async () => ({
+            voice_session_id: sessionId,
+            proposal_ref: proposalRef,
+            confirmation_id: confirmation,
+            playback_generation: 2,
+            armed_after_playback_seq: "3",
+            decision,
+            state: decision === "confirm" ? "consumed" : "invalidated",
+            receipt_status: decision === "confirm" ? "succeeded" : null,
+            order_id: decision === "confirm" ? "order-r9-f4b" : null,
+          }),
+        };
+
+        if (variant.startsWith("ok_")) {
+          assert.ok(knowledgeDelta > 0);
+          assert.equal(obs.stats().failures, 0);
+          const sum = await obs.judge(judgeInputs);
+          assert.equal(sum.calls.length, 4);
+          assert.equal(sum.counts.events, 12);
+        } else if (variant === "tamper_reason") {
+          assert.equal(obs.stats().failures, 0);
+          await assertRejectsCode(
+            () => obs.judge(judgeInputs),
+            "foreign_api_result",
+          );
+        } else {
+          assert.equal(knowledgeDelta, 0, `${variant}/${decision} must retain 0 B`);
+          assert.ok(
+            obs.stats().failureCodes.includes("prohibited_wire_content"),
+          );
+          await assertRejectsCode(
+            () => obs.judge(judgeInputs),
+            "incomplete_observation",
+          );
+        }
+      } finally {
+        unsubPin();
+        call.terminate();
+        obs.dispose();
+      }
+    }
+  }
+  assert.equal(
+    projection.createNativeProviderProjection,
+    ORIGINAL_CREATE_PROJECTION,
+  );
+});
+
+test("F11 round-8: formal resolve_location and prepare_booking needs_input retries pass byte-for-byte while tampered and spoofed prompts fail closed", async () => {
+  const prevTsExt = require.extensions[".ts"];
+  require.extensions[".ts"] = (module, p) =>
+    module._compile(
+      ts.transpileModule(readFileSync(p, "utf8"), {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.CommonJS,
+          esModuleInterop: true,
+          experimentalDecorators: true,
+        },
+      }).outputText,
+      p,
+    );
+  try {
+    const { VoiceDomainToolPorts } = require(
+      "../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+    );
+    const { VoiceLocationService } = require(
+      "../../../../apps/api/src/modules/geo/voice-location.service.ts",
+    );
+    const { GoogleGeoProvider } = require(
+      "../../../../apps/api/src/modules/geo/google-geo.provider.ts",
+    );
+    for (const decision of ["confirm", "reject"]) {
+      const spoken =
+        decision === "confirm"
+          ? "synthetic caller says yes"
+          : "synthetic caller says no";
+      for (const mode of [
+        "pickup_point_selection",
+        "resolution_expired",
+        "candidate_identity_changed",
+        "readback_too_long",
+        "tamper_needs_input_question",
+        "tamper_readback_too_long",
+        "spoofed_needs_input_question",
+        "spoofed_readback_too_long",
+      ]) {
+        const sessionId = `test-session-r9-f11-${mode}-${decision}`;
+        const requestId = "6ec71ea7-ca2f-4bce-9127-e5f155151143";
+        const proposalRef = `prop_r9_f11_${decision}`;
+        const confirmation = `conf_r9_f11_${decision}`;
+        const source = `utt_r9_f11_${decision}`;
+        const judgePrompt = `Synthetic judge for ${proposalRef}`;
+        const sockets = [];
+        const proposals = [];
+        let mainToolSchemaSha256;
+        const unsubPin = transport.subscribeNativeProviderObservation(
+          () => {},
+          (s) => {
+            if (
+              s.instructions_kind === "main_dialogue" &&
+              !mainToolSchemaSha256 &&
+              sockets.length === 1
+            ) {
+              mainToolSchemaSha256 = s.tool_schema_sha256;
+            }
+          },
+        );
+        const googleGeo = new GoogleGeoProvider(async () => {
+          throw new Error("network_forbidden_in_unit_test");
+        }, {});
+        const twoEntrances =
+          mode === "pickup_point_selection" ||
+          mode === "tamper_needs_input_question" ||
+          mode === "spoofed_needs_input_question";
+        const pickupPointOptions = googleGeo.destinationOptions(
+          twoEntrances
+            ? {
+                entrances: [
+                  {
+                    displayName: { text: "East" },
+                    location: { latitude: 25.0478, longitude: 121.517 },
+                    tags: ["PREFERRED"],
+                  },
+                  {
+                    displayName: { text: "West" },
+                    location: { latitude: 25.0479, longitude: 121.518 },
+                  },
+                ],
+              }
+            : {
+                entrances: [
+                  {
+                    displayName: { text: "East" },
+                    location: { latitude: 25.0478, longitude: 121.517 },
+                    tags: ["PREFERRED"],
+                  },
+                ],
+              },
+          "place_pickup_1",
+        );
+        let pickupResolveCalls = 0;
+        const taskMap = new Map();
+        const store = {
+          findLocationTaskByRef: async (ref) => taskMap.get(ref) ?? null,
+          upsertLocationTask: async (input) => {
+            const existing = taskMap.get(input.locationTaskRef);
+            const row = {
+              locationTaskRef: input.locationTaskRef,
+              voiceSessionId: input.voiceSessionId,
+              taskRef: input.taskRef,
+              field: input.field,
+              resolutionVersion: existing ? existing.resolutionVersion + 1 : 1,
+              resolutionState: input.resolutionState,
+              currentClues: input.currentClues,
+              rejectedCandidateRefs: input.rejectedCandidateRefs,
+              candidates: input.candidates,
+              selectedCandidateRef: input.selectedCandidateRef,
+              locationRef: input.locationRef,
+              locationKind: input.locationKind,
+              resolvedLocation: input.resolvedLocation,
+              pickupPlan: input.pickupPlan,
+              operationalStatus: input.operationalStatus,
+              expiresAt: input.expiresAt,
+            };
+            taskMap.set(row.locationTaskRef, row);
+            return row;
+          },
+        };
+        const geo = new VoiceLocationService({
+          health: () => ({
+            status: "healthy",
+            failClosed: false,
+            mode: "external",
+          }),
+          async search({ q }) {
+            const isPickup = q.includes("pickup");
+            return {
+              provider: "google_maps",
+              degraded: false,
+              candidates: [
+                {
+                  candidateId: isPickup ? "cand_pickup_1" : "cand_dropoff_1",
+                  providerCandidateId: isPickup ? "pc_pickup_1" : "pc_dropoff_1",
+                  placeId: isPickup ? "place_pickup_1" : "place_dropoff_1",
+                  provider: "google_maps",
+                  displayName: isPickup ? "Taipei Main Station East" : "Taipei 101",
+                  address: isPickup
+                    ? "Taipei City Beiping West Rd 3"
+                    : "Taipei City Xinyi Rd Sec 5 No 7",
+                  district: isPickup ? "Zhongzheng" : "Xinyi",
+                  locality: "Taipei",
+                  location: { lat: 25.0478, lng: 121.517 },
+                  metadata: {
+                    types: ["street_address"],
+                    curbsideStopAllowed: true,
+                    ...(isPickup ? { pickupPointOptions } : {}),
+                  },
+                },
+              ],
+            };
+          },
+          async resolve({
+            candidateId,
+            placeId,
+            providerCandidateId,
+            addressText,
+          }) {
+            let resolvedAtMs = Date.now();
+            let resolvedPlaceId = placeId;
+            if (placeId === "place_pickup_1") {
+              pickupResolveCalls += 1;
+              if (mode === "resolution_expired" && pickupResolveCalls === 1) {
+                resolvedAtMs -= 150_000;
+              } else if (
+                mode === "candidate_identity_changed" &&
+                pickupResolveCalls === 1
+              ) {
+                resolvedPlaceId = "place_pickup_other";
+              }
+            }
+            return {
+              provider: "google_maps",
+              resolvedAt: new Date(resolvedAtMs).toISOString(),
+              address: {
+                candidateId,
+                placeId: resolvedPlaceId,
+                providerCandidateId,
+                address: addressText,
+                normalizedAddress: addressText,
+                lat: 25.0478,
+                lng: 121.517,
+                coordinateSource: "provider_candidate",
+                geocodeConfidence: "exact",
+                provider: "google_maps",
+              },
+            };
+          },
+        });
+        const ports = new VoiceDomainToolPorts(
+          null,
+          undefined,
+          undefined,
+          { repository: store },
+          undefined,
+          undefined,
+          { locationService: geo },
+        );
+        const obs = createNativeBookingObserver({ projection, transport });
+        const rawFactory = transport.createHostedNativeVoiceTransportFactory(
+          target,
+          {
+            expiresAt: Date.now() + 60_000,
+            signal: new AbortController().signal,
+            allowsTarget: () => true,
+          },
+          makeSocketClass(sockets),
+          async () => "us-central1",
+        );
+        const call = new GeminiLiveDuplexSession(
+          obs.wrapTransportFactory(rawFactory),
+          {
+            url: transport.hostedNativeVoiceEndpoint(target),
+            voice: "Aoede",
+            headers: { Authorization: "Bearer synthetic" },
+            model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
+            now: fixedNow,
+          },
+        );
+        call.onEvent((e) => {
+          if (e.kind === "tool_proposal") proposals.push(e);
+        });
+        const waitForSocket = async (before) => {
+          const deadline = Date.now() + 2000;
+          while (sockets.length === before && Date.now() < deadline) {
+            await sleep(1);
+          }
+          return sockets.at(-1);
+        };
+        try {
+          const conn = call.connect();
+          const parent = await waitForSocket(0);
+          parent.open();
+          await next();
+          parent.frame({ setupComplete: {} });
+          await next();
+          await conn;
+          unsubPin();
+
+          const mainExchanges = [];
+          const selectedRefs = {};
+          let stepIdx = 0;
+          let firstNeedsInputBytesDelta = 0;
+          for (const field of ["pickup", "dropoff"]) {
+            const searchWireId = `r9-loc-search-${field}`;
+            parent.frame({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: searchWireId,
+                    name: "resolve_location",
+                    args: {
+                      mode: "search",
+                      field,
+                      description: `synthetic ${field} address`,
+                    },
+                  },
+                ],
+              },
+            });
+            await next();
+            const sp = proposals.find((e) => e.callId === `1:${searchWireId}`);
+            const sCtx = makeContext({ sessionId, callId: sp.callId, source });
+            const sRes = await ports.executeToolCall(sp.proposal, {
+              claims: {
+                voiceSessionId: sessionId,
+                resourceScopeId: "synthetic-scope",
+                servicePrincipalId: "sp-1",
+                leaseEpoch: 0,
+              },
+              trustedContext: sCtx,
+              authorizedOrderIds: [],
+              signal: new AbortController().signal,
+            });
+            call.submitToolResult(sp.callId, sRes);
+            await next();
+            mainExchanges.push({
+              kind: "tool_execution",
+              session_id: sessionId,
+              name: "resolve_location",
+              statusCode: 200,
+              requestIdHash: h(`http-r9-f11-${stepIdx++}`),
+              context: sCtx,
+              data: structuredClone(sRes),
+            });
+
+            if (
+              field === "pickup" &&
+              (twoEntrances ||
+                mode === "resolution_expired" ||
+                mode === "candidate_identity_changed")
+            ) {
+              const firstWireId = "r9-loc-select-pickup-1";
+              parent.frame({
+                toolCall: {
+                  functionCalls: [
+                    {
+                      id: firstWireId,
+                      name: "resolve_location",
+                      args: {
+                        mode: "select",
+                        field,
+                        location_task_ref: sRes.data.location_task_ref,
+                        expected_resolution_version: sRes.data.resolution_version,
+                        candidate_ref: sRes.data.candidates[0].candidate_ref,
+                      },
+                    },
+                  ],
+                },
+              });
+              await next();
+              const fp = proposals.find((e) => e.callId === `1:${firstWireId}`);
+              const fCtx = makeContext({ sessionId, callId: fp.callId, source });
+              let fRes = await ports.executeToolCall(fp.proposal, {
+                claims: {
+                  voiceSessionId: sessionId,
+                  resourceScopeId: "synthetic-scope",
+                  servicePrincipalId: "sp-1",
+                  leaseEpoch: 0,
+                },
+                trustedContext: fCtx,
+                authorizedOrderIds: [],
+                signal: new AbortController().signal,
+              });
+              assert.equal(fRes.outcome, "needs_input");
+              if (mode === "spoofed_needs_input_question") {
+                fRes = {
+                  ...structuredClone(fRes),
+                  data: {
+                    ...structuredClone(fRes.data),
+                    discriminating_questions: [
+                      `請問要在哪一個入口或接送點（${spoken}）？`,
+                    ],
+                  },
+                };
+                delete fRes.data.pickup_point_options;
+              }
+              assert.equal(
+                voiceToolExecutionResultSchema.safeParse(fRes).success,
+                true,
+              );
+              const bytesBefore = obs.stats().retainedBytes;
+              call.submitToolResult(fp.callId, fRes);
+              await next();
+              firstNeedsInputBytesDelta = obs.stats().retainedBytes - bytesBefore;
+              const stored = structuredClone(fRes);
+              if (mode === "tamper_needs_input_question") {
+                stored.data.discriminating_questions = [
+                  "地點解析結果已過期，請再確認一次位置以便重新查詢。",
+                ];
+              }
+              mainExchanges.push({
+                kind: "tool_execution",
+                session_id: sessionId,
+                name: "resolve_location",
+                statusCode: 200,
+                requestIdHash: h(`http-r9-f11-${stepIdx++}`),
+                context: fCtx,
+                data: stored,
+              });
+            }
+
+            const selWireId = `r9-loc-select-${field}-2`;
+            parent.frame({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: selWireId,
+                    name: "resolve_location",
+                    args: {
+                      mode: "select",
+                      field,
+                      location_task_ref: sRes.data.location_task_ref,
+                      expected_resolution_version: sRes.data.resolution_version,
+                      candidate_ref: sRes.data.candidates[0].candidate_ref,
+                      ...(field === "pickup" && twoEntrances
+                        ? {
+                            pickup_point_ref:
+                              sRes.data.candidates[0].pickup_point_options[0]
+                                .pickup_point_ref,
+                          }
+                        : {}),
+                    },
+                  },
+                ],
+              },
+            });
+            await next();
+            const lp = proposals.find((e) => e.callId === `1:${selWireId}`);
+            const lCtx = makeContext({ sessionId, callId: lp.callId, source });
+            const lRes = await ports.executeToolCall(lp.proposal, {
+              claims: {
+                voiceSessionId: sessionId,
+                resourceScopeId: "synthetic-scope",
+                servicePrincipalId: "sp-1",
+                leaseEpoch: 0,
+              },
+              trustedContext: lCtx,
+              authorizedOrderIds: [],
+              signal: new AbortController().signal,
+            });
+            selectedRefs[field] = lRes.data.location_ref;
+            call.submitToolResult(lp.callId, lRes);
+            await next();
+            mainExchanges.push({
+              kind: "tool_execution",
+              session_id: sessionId,
+              name: "resolve_location",
+              statusCode: 200,
+              requestIdHash: h(`http-r9-f11-${stepIdx++}`),
+              context: lCtx,
+              data: structuredClone(lRes),
+            });
+          }
+
+          if (
+            mode === "readback_too_long" ||
+            mode === "tamper_readback_too_long" ||
+            mode === "spoofed_readback_too_long"
+          ) {
+            const longWireId = "r9-prep-long-0";
+            parent.frame({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: longWireId,
+                    name: "prepare_booking",
+                    args: {
+                      pickup_location_ref: selectedRefs.pickup,
+                      dropoff_location_ref: selectedRefs.dropoff,
+                      timing: { mode: "on_demand" },
+                      passenger_count: 1,
+                    },
+                  },
+                ],
+              },
+            });
+            await next();
+            const lp = proposals.find((e) => e.callId === `1:${longWireId}`);
+            const lCtx = makeContext({ sessionId, callId: lp.callId, source });
+            let lRes = await ports.savePreparedProposal(
+              "prepare_booking",
+              {
+                claims: {
+                  voiceSessionId: sessionId,
+                  resourceScopeId: "synthetic-scope",
+                  servicePrincipalId: "sp-1",
+                  leaseEpoch: 0,
+                },
+                trustedContext: lCtx,
+                authorizedOrderIds: [],
+                signal: new AbortController().signal,
+              },
+              {
+                operationRef: "op_r9_long",
+                taskRef: "task_r9_long",
+                action: "create_owned_order",
+                effect: "create_booking",
+                resourceRefs: [],
+                payload: { passengerInstructions: "synthetic" },
+                payloadHash: h("payload_r9_long"),
+                resourceVersions: {},
+                policyVersion: "v1",
+                identityGrantRef: null,
+                locationEvidenceRefs: [selectedRefs.pickup, selectedRefs.dropoff],
+                authoritativeReadback: "示".repeat(400),
+                readbackVersion: "v1",
+                confirmationPurpose: "create_booking",
+                expiresAt: new Date(Date.now() + 180_000).toISOString(),
+              },
+            );
+            assert.equal(lRes.outcome, "needs_input");
+            assert.equal(lRes.data.reason, "readback_too_long");
+            if (mode === "spoofed_readback_too_long") {
+              lRes = { ...structuredClone(lRes), error_message: spoken };
+            }
+            const bytesBefore = obs.stats().retainedBytes;
+            call.submitToolResult(lp.callId, lRes);
+            await next();
+            firstNeedsInputBytesDelta = obs.stats().retainedBytes - bytesBefore;
+            const stored = structuredClone(lRes);
+            if (mode === "tamper_readback_too_long") {
+              stored.error_message =
+                "這份確認摘要太長，無法在一次覆誦內播完，尚未建立提案。請轉人工協助。";
+            }
+            mainExchanges.push({
+              kind: "tool_execution",
+              session_id: sessionId,
+              name: "prepare_booking",
+              statusCode: 200,
+              requestIdHash: h(`http-r9-f11-${stepIdx++}`),
+              context: lCtx,
+              data: stored,
+            });
+          }
+
+          for (const [i, name] of [
+            "prepare_booking",
+            "present_confirmation",
+          ].entries()) {
+            const wireId = `r9-f11-main-${i}`;
+            parent.frame({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: wireId,
+                    name,
+                    args:
+                      name === "present_confirmation"
+                        ? { proposal_ref: proposalRef }
+                        : {
+                            pickup_location_ref: selectedRefs.pickup,
+                            dropoff_location_ref: selectedRefs.dropoff,
+                            timing: { mode: "on_demand" },
+                            passenger_count: 1,
+                          },
+                  },
+                ],
+              },
+            });
+            await next();
+            const main = proposals.find((e) => e.callId === `1:${wireId}`);
+            const result = {
+              tool: name,
+              outcome: "ok",
+              data: {
+                proposal_ref: proposalRef,
+                authoritative_readback: "synthetic audio",
+                readback_summary: "synthetic summary",
+              },
+              correlation_ref: `exec_${main.callId}`,
+            };
+            call.submitToolResult(main.callId, projectMainResult(name, result));
+            await next();
+            mainExchanges.push({
+              kind: "tool_execution",
+              session_id: sessionId,
+              name,
+              statusCode: 200,
+              requestIdHash: h(`http-r9-f11-${stepIdx++}`),
+              context: makeContext({ sessionId, callId: main.callId, source }),
+              data: result,
+            });
+          }
+
+          const beforeChild = sockets.length;
+          call.requestConfirmationDecision(
+            {
+              requestId,
+              audio: new Uint8Array(160).fill(255),
+              instructions: judgePrompt,
+            },
+            new AbortController().signal,
+          );
+          const child = await waitForSocket(beforeChild);
+          child.open();
+          await next();
+          child.frame({ setupComplete: {} });
+          await next();
+          child.frame({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: `wire-r9-f11-${decision}`,
+                  name: "respond_to_confirmation",
+                  args: { proposal_ref: proposalRef, decision },
+                },
+              ],
+            },
+          });
+          await next();
+          const p = proposals.find((e) => e.confirmationRequestId === requestId);
+          const appId = `confirmation_${requestId}`;
+          const result = {
+            tool: "respond_to_confirmation",
+            outcome: "ok",
+            data: { decision_status: decision },
+            correlation_ref: `exec_${appId}`,
+          };
+          call.submitToolResult(p.callId, result, false);
+          await next();
+          parent.close();
+          await next();
+
+          const utterance = {
+            requestId,
+            providerCallId: appId,
+            providerResponseId: p.responseId,
+            providerItemId: p.itemId,
+            sourceUtteranceRef: source,
+            callerLegId: sessionId,
+            confirmationId: confirmation,
+            startedAfterPlaybackSeq: 3,
+            playbackGeneration: 2,
+            echoFiltered: true,
+          };
+          const exchange = {
+            kind: "tool_execution",
+            session_id: sessionId,
+            name: result.tool,
+            statusCode: 200,
+            requestIdHash: h("http-r9-f11-conf"),
+            context: makeContext({
+              sessionId,
+              callId: appId,
+              responseId:
+                decision === "confirm" ? utterance.providerResponseId : undefined,
+              utterance: decision === "confirm" ? utterance : undefined,
+              source,
+            }),
+            decision,
+            data: structuredClone(result),
+          };
+          const readback = {
+            kind: "confirmation_readback",
+            session_id: sessionId,
+            confirmation_id: confirmation,
+            statusCode: 200,
+            requestIdHash: h("rb-r9-f11"),
+            data: { armed: true, playback_sequence: 3, playback_generation: 2 },
+          };
+          const allToolExchanges = [...mainExchanges, exchange];
+          const allExchanges = [...mainExchanges, readback, exchange];
+          const executions = allToolExchanges.map((ex) =>
+            makeExecution({ sessionId, exchange: ex }),
+          );
+          const judgeInputs = {
+            approved: makeApproved(mainToolSchemaSha256),
+            buildInstructions: buildMainDialogueSystemInstructions,
+            voiceSessionId: sessionId,
+            observeApi: async () => ({
+              api: {
+                sha: {
+                  sha_mismatch_detected: false,
+                  last_observed_api_sha: CANDIDATE_SHA,
+                },
+                admissions: [
+                  {
+                    kind: "pbx_admission",
+                    status_code: 200,
+                    admitted_session_sha256: h(sessionId),
+                  },
+                ],
+                requests: allToolExchanges.map(() => 1),
+                executions,
+              },
+              exchanges: allExchanges,
+            }),
+            observeReadback: async () => ({
+              judgePromptSha256: h(judgePrompt),
+              armed: {
+                session: sessionId,
+                callerLegId: sessionId,
+                proposalRef,
+                confirmation,
+                requestId,
+                sourceUtteranceRef: source,
+                generation: 2,
+                sequence: 3,
+                ack: { ...readback, data: { ...readback.data } },
+              },
+              judgment: { ...utterance, decision, confirmationId: confirmation },
+            }),
+            observeSlot: async () => ({
+              voice_session_id: sessionId,
+              proposal_ref: proposalRef,
+              confirmation_id: confirmation,
+              playback_generation: 2,
+              armed_after_playback_seq: "3",
+              decision,
+              state: decision === "confirm" ? "consumed" : "invalidated",
+              receipt_status: decision === "confirm" ? "succeeded" : null,
+              order_id: decision === "confirm" ? "order-r9-f11" : null,
+            }),
+          };
+
+          if (mode.startsWith("tamper_")) {
+            assert.equal(obs.stats().failures, 0);
+            await assertRejectsCode(
+              () => obs.judge(judgeInputs),
+              "foreign_api_result",
+            );
+          } else if (mode.startsWith("spoofed_")) {
+            assert.equal(firstNeedsInputBytesDelta, 0);
+            assert.ok(
+              obs.stats().failureCodes.includes("prohibited_wire_content"),
+            );
+            await assertRejectsCode(
+              () => obs.judge(judgeInputs),
+              "incomplete_observation",
+            );
+          } else {
+            assert.ok(firstNeedsInputBytesDelta > 0);
+            assert.equal(obs.stats().failures, 0);
+            const sum = await obs.judge(judgeInputs);
+            assert.equal(sum.counts.connections, 2);
+            assert.equal(sum.counts.events, 20);
+            assert.equal(sum.calls.length, 8);
+          }
+        } finally {
+          unsubPin();
+          call.terminate();
+          obs.dispose();
+        }
+      }
+    }
+  } finally {
+    require.extensions[".ts"] = prevTsExt;
+  }
+  assert.equal(
+    projection.createNativeProviderProjection,
+    ORIGINAL_CREATE_PROJECTION,
+  );
+});
+
+test("F1 round-8: unattributed wrapped factory receiver fails observation closed without breaking caller transport lifecycle", async () => {
+  for (const decision of ["confirm", "reject"]) {
+    for (const variant of [
+      "arrow_factory",
+      "arrow_unbound_factory",
+      "call_null_factory",
+      "direct_factory_control",
+      "arrow_raw_factory_control",
+    ]) {
+      const sessionId = `test-session-r9-f1-${variant}-${decision}`;
+      const requestId = "6ec71ea7-ca2f-4bce-9127-e5f155151143";
+      const proposalRef = `prop_r9_f1_${decision}`;
+      const confirmation = `conf_r9_f1_${decision}`;
+      const source = `utt_r9_f1_${decision}`;
+      const judgePrompt = `Synthetic judge for ${proposalRef}`;
+      const sockets = [];
+      const proposals = [];
+      let mainToolSchemaSha256;
+      const unsubPin = transport.subscribeNativeProviderObservation(
+        () => {},
+        (s) => {
+          if (
+            s.instructions_kind === "main_dialogue" &&
+            !mainToolSchemaSha256 &&
+            sockets.length === 1
+          ) {
+            mainToolSchemaSha256 = s.tool_schema_sha256;
+          }
+        },
+      );
+      const observer = createNativeBookingObserver({ projection, transport });
+      const rawFactory = transport.createHostedNativeVoiceTransportFactory(
+        target,
+        {
+          expiresAt: Date.now() + 60_000,
+          signal: new AbortController().signal,
+          allowsTarget: () => true,
+        },
+        makeSocketClass(sockets),
+        async () => "us-central1",
+      );
+      const wrappedFactory = observer.wrapTransportFactory(rawFactory);
+      const sessionOptions = {
+        url: transport.hostedNativeVoiceEndpoint(target),
+        voice: "Aoede",
+        headers: { Authorization: "Bearer synthetic" },
+        model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
+        now: fixedNow,
+      };
+      const callA = new GeminiLiveDuplexSession(wrappedFactory, sessionOptions);
+      callA.onEvent((e) => {
+        if (e.kind === "tool_proposal") proposals.push(e);
+      });
+      const waitForSocket = async (before) => {
+        const deadline = Date.now() + 2000;
+        while (sockets.length === before && Date.now() < deadline) {
+          await sleep(1);
+        }
+        return sockets.at(-1);
+      };
+      const holder = { factory: wrappedFactory };
+      const bFactory =
+        variant === "arrow_factory"
+          ? (u, hdr) => holder.factory(u, hdr)
+          : variant === "arrow_unbound_factory"
+            ? (u, hdr) => wrappedFactory(u, hdr)
+            : variant === "call_null_factory"
+              ? (u, hdr) => wrappedFactory.call(null, u, hdr)
+              : variant === "direct_factory_control"
+                ? wrappedFactory
+                : (u, hdr) => rawFactory(u, hdr);
+      const b = new GeminiLiveDuplexSession(bFactory, sessionOptions);
+      try {
+        const connA = callA.connect();
+        const parent = await waitForSocket(0);
+        parent.open();
+        await next();
+        parent.frame({ setupComplete: {} });
+        await next();
+        await connA;
+        unsubPin();
+
+        const mainExchanges = [];
+        for (const [i, name] of [
+          "prepare_booking",
+          "present_confirmation",
+        ].entries()) {
+          const mainWireId = `r9-f1-main-${i}`;
+          parent.frame({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: mainWireId,
+                  name,
+                  args:
+                    name === "present_confirmation"
+                      ? { proposal_ref: proposalRef }
+                      : {
+                          pickup_location_ref: "synthetic-pickup",
+                          dropoff_location_ref: "synthetic-dropoff",
+                          timing: { mode: "on_demand" },
+                          passenger_count: 1,
+                        },
+                },
+              ],
+            },
+          });
+          await next();
+          const main = proposals.find((e) => e.callId === `1:${mainWireId}`);
+          const res = {
+            tool: name,
+            outcome: "ok",
+            data: {
+              proposal_ref: proposalRef,
+              authoritative_readback: "synthetic audio",
+              readback_summary: "synthetic summary",
+            },
+            correlation_ref: `exec_${main.callId}`,
+          };
+          callA.submitToolResult(main.callId, projectMainResult(name, res));
+          await next();
+          mainExchanges.push({
+            kind: "tool_execution",
+            session_id: sessionId,
+            name,
+            statusCode: 200,
+            requestIdHash: h(`http-r9-f1-${i}`),
+            context: makeContext({ sessionId, callId: main.callId, source }),
+            data: res,
+          });
+        }
+
+        const beforeChild = sockets.length;
+        callA.requestConfirmationDecision(
+          {
+            requestId,
+            audio: new Uint8Array(160).fill(255),
+            instructions: judgePrompt,
+          },
+          new AbortController().signal,
+        );
+        const child = await waitForSocket(beforeChild);
+        child.open();
+        await next();
+        child.frame({ setupComplete: {} });
+        await next();
+        child.frame({
+          toolCall: {
+            functionCalls: [
+              {
+                id: `wire-r9-f1-${decision}`,
+                name: "respond_to_confirmation",
+                args: { proposal_ref: proposalRef, decision },
+              },
+            ],
+          },
+        });
+        await next();
+        const p = proposals.find((e) => e.confirmationRequestId === requestId);
+        const appId = `confirmation_${requestId}`;
+        const result = {
+          tool: "respond_to_confirmation",
+          outcome: "ok",
+          data: { decision_status: decision },
+          correlation_ref: `exec_${appId}`,
+        };
+        callA.submitToolResult(p.callId, result, false);
+        await next();
+        parent.close();
+        await next();
+
+        let bRejected = false;
+        const bConn = b.connect().catch(() => {
+          bRejected = true;
+        });
+        const sock3 = await waitForSocket(2);
+        assert.ok(sock3, "expected 3rd socket for B");
+        sock3.open();
+        await next();
+        sock3.frame({ setupComplete: {} });
+        await next();
+        await bConn;
+        assert.equal(bRejected, false, `${variant}/${decision} must connect`);
+        assert.equal(
+          sock3.sent.filter((x) => x.setup).length,
+          1,
+          `${variant}/${decision} must send 1 setup frame`,
+        );
+        b.terminate();
+        assert.equal(
+          sock3.readyState,
+          3,
+          `${variant}/${decision} must close socket cleanly`,
+        );
+
+        const utterance = {
+          requestId,
+          providerCallId: appId,
+          providerResponseId: p.responseId,
+          providerItemId: p.itemId,
+          sourceUtteranceRef: source,
+          callerLegId: sessionId,
+          confirmationId: confirmation,
+          startedAfterPlaybackSeq: 3,
+          playbackGeneration: 2,
+          echoFiltered: true,
+        };
+        const exchange = {
+          kind: "tool_execution",
+          session_id: sessionId,
+          name: result.tool,
+          statusCode: 200,
+          requestIdHash: h("http-r9-f1-conf"),
+          context: makeContext({
+            sessionId,
+            callId: appId,
+            responseId:
+              decision === "confirm" ? utterance.providerResponseId : undefined,
+            utterance: decision === "confirm" ? utterance : undefined,
+            source,
+          }),
+          decision,
+          data: structuredClone(result),
+        };
+        const readback = {
+          kind: "confirmation_readback",
+          session_id: sessionId,
+          confirmation_id: confirmation,
+          statusCode: 200,
+          requestIdHash: h("rb-r9-f1"),
+          data: { armed: true, playback_sequence: 3, playback_generation: 2 },
+        };
+        const allToolExchanges = [...mainExchanges, exchange];
+        const allExchanges = [...mainExchanges, readback, exchange];
+        const executions = allToolExchanges.map((ex) =>
+          makeExecution({ sessionId, exchange: ex }),
+        );
+        const judgeInputs = {
+          approved: makeApproved(mainToolSchemaSha256),
+          buildInstructions: buildMainDialogueSystemInstructions,
+          voiceSessionId: sessionId,
+          observeApi: async () => ({
+            api: {
+              sha: {
+                sha_mismatch_detected: false,
+                last_observed_api_sha: CANDIDATE_SHA,
+              },
+              admissions: [
+                {
+                  kind: "pbx_admission",
+                  status_code: 200,
+                  admitted_session_sha256: h(sessionId),
+                },
+              ],
+              requests: allToolExchanges.map(() => 1),
+              executions,
+            },
+            exchanges: allExchanges,
+          }),
+          observeReadback: async () => ({
+            judgePromptSha256: h(judgePrompt),
+            armed: {
+              session: sessionId,
+              callerLegId: sessionId,
+              proposalRef,
+              confirmation,
+              requestId,
+              sourceUtteranceRef: source,
+              generation: 2,
+              sequence: 3,
+              ack: { ...readback, data: { ...readback.data } },
+            },
+            judgment: { ...utterance, decision, confirmationId: confirmation },
+          }),
+          observeSlot: async () => ({
+            voice_session_id: sessionId,
+            proposal_ref: proposalRef,
+            confirmation_id: confirmation,
+            playback_generation: 2,
+            armed_after_playback_seq: "3",
+            decision,
+            state: decision === "confirm" ? "consumed" : "invalidated",
+            receipt_status: decision === "confirm" ? "succeeded" : null,
+            order_id: decision === "confirm" ? "order-r9-f1" : null,
+          }),
+        };
+
+        if (variant === "arrow_raw_factory_control") {
+          assert.equal(observer.stats().failures, 0);
+          const sum = await observer.judge(judgeInputs);
+          assert.equal(sum.calls.length, 3);
+        } else if (variant === "direct_factory_control") {
+          assert.ok(
+            observer
+              .stats()
+              .failureCodes.includes("cross_session_transport_factory"),
+          );
+          await assertRejectsCode(
+            () => observer.judge(judgeInputs),
+            "incomplete_observation",
+          );
+        } else {
+          const codes = observer.stats().failureCodes;
+          assert.ok(codes.includes("unattributed_parent_session"));
+          assert.ok(!codes.includes("transport_creation_failed"));
+          await assertRejectsCode(
+            () => observer.judge(judgeInputs),
+            "incomplete_observation",
+          );
+        }
+      } finally {
+        unsubPin();
+        b.terminate();
+        callA.terminate();
+        observer.dispose();
+      }
+    }
+  }
+  assert.equal(
+    projection.createNativeProviderProjection,
+    ORIGINAL_CREATE_PROJECTION,
+  );
+});
