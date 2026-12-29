@@ -2154,4 +2154,1119 @@ describe("AuditNotificationService governance recovery", () => {
       });
     }
   }
+
+  // Round 5 Finding 1: post-commit disconnect (ECONNRESET after rowCount=1) on formal governance commands.
+  const makeCodedError = (message: string, code: string) => {
+    const err = new Error(message) as Error & { code?: string };
+    err.code = code;
+    return err;
+  };
+
+  const makeHoldCommand = (subjectId: string, caseNumber: string) => ({
+    family: "audit_log" as const,
+    subjectId,
+    caseNumber,
+    reasonCode: "regulatory_inquiry" as const,
+    tenantId: "tenant-demo-001",
+  });
+
+  const makeExceptionCommand = (subjectId: string, sourceResourceId: string) => ({
+    family: "audit_log" as const,
+    subjectId,
+    sourceResourceType: "regulatory_request",
+    sourceResourceId,
+    reviewerActorId: PLATFORM_IDENTITY.actorId,
+    reviewerActorType: "platform_admin" as const,
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    reasonCode: "regulatory_request" as const,
+    tenantId: "tenant-demo-001",
+  });
+
+  for (const entity of ["hold", "exception"] as const) {
+    const expectedResourceType =
+      entity === "hold"
+        ? "evidence_legal_hold"
+        : "evidence_deletion_exception";
+    const duplicateCode =
+      entity === "hold"
+        ? "EVIDENCE_LEGAL_HOLD_ALREADY_ACTIVE"
+        : "EVIDENCE_DELETION_EXCEPTION_ALREADY_ACTIVE";
+    const terminalDuplicateCode =
+      entity === "hold"
+        ? "EVIDENCE_LEGAL_HOLD_ALREADY_RELEASED"
+        : "EVIDENCE_DELETION_EXCEPTION_NOT_ACTIVE";
+
+    it(`immediately confirms authoritative state after post-commit ECONNRESET on formal ${entity} create command when DB is reachable`, async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const t0 = "2026-12-29T08:00:00.000Z";
+      vi.setSystemTime(new Date(t0));
+      const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+      let failOnceAfterInsert = true;
+      let committedAuditId = "";
+
+      const fixture = createPoolBackedFixture({
+        includeLoadRecent: true,
+        onGovernanceSelect: (attempt) => {
+          if (attempt === 1) {
+            return Promise.reject(
+              makeCodedError("read ECONNRESET", "ECONNRESET"),
+            );
+          }
+          return undefined;
+        },
+        onInsertResponse: async (args, rowCount) => {
+          if (args[6] === expectedResourceType && rowCount === 1) {
+            committedAuditId = String(args[0]).toLowerCase();
+            if (failOnceAfterInsert) {
+              failOnceAfterInsert = false;
+              throw makeCodedError("read ECONNRESET", "ECONNRESET");
+            }
+          }
+        },
+      });
+
+      const service = new AuditNotificationService(fixture.repository);
+      await service.onModuleInit();
+      const controller = new AuditController(service);
+
+      const sendCreate = () =>
+        entity === "hold"
+          ? controller.placeEvidenceLegalHold(
+              makeHoldCommand(subjectId, "CASE-R5-1A-001"),
+              PLATFORM_IDENTITY,
+              "req-r5-1a-hold",
+            )
+          : controller.registerEvidenceDeletionException(
+              makeExceptionCommand(subjectId, "REQ-R5-1A-1"),
+              PLATFORM_IDENTITY,
+              "req-r5-1a-ex",
+            );
+
+      await expect(sendCreate()).rejects.toThrow("read ECONNRESET");
+      expect(committedAuditId).not.toBe("");
+      // Confirmation SELECT #3 ran immediately inside commitEvidenceGovernanceLog.
+      expect(fixture.getGovernanceSelectCount()).toBe(3);
+
+      const byId = await service.readAuditLogById(
+        committedAuditId,
+        PLATFORM_IDENTITY,
+      );
+      expect(byId).toHaveLength(1);
+      expect(byId[0]?.newValuesSummary?.status).toBe("active");
+
+      const restarted = new AuditNotificationService(fixture.repository);
+      await restarted.onModuleInit();
+      expect(
+        restarted.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(true);
+
+      // Original instance immediately reflects the committed active protection and recent audit row.
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(true);
+      if (entity === "hold") {
+        expect(service.listEvidenceLegalHolds()).toHaveLength(1);
+      } else {
+        expect(service.listEvidenceDeletionExceptions()).toHaveLength(1);
+      }
+      const listedMatches = controller
+        .listAuditLogs(PLATFORM_IDENTITY)
+        .data.items.filter(
+          (row) => row.auditId.toLowerCase() === committedAuditId,
+        );
+      expect(listedMatches).toHaveLength(1);
+      expect(listedMatches[0]?.createdAt).toBe(t0);
+
+      // Re-sending the exact same command + requestId rejects 409 and never creates a duplicate.
+      await expect(sendCreate()).rejects.toMatchObject({
+        status: 409,
+        code: duplicateCode,
+      });
+      expect(
+        fixture.stored.filter((row) => row.resourceType === expectedResourceType),
+      ).toHaveLength(1);
+      if (entity === "hold") {
+        expect(service.listEvidenceLegalHolds()).toHaveLength(1);
+        expect(restarted.listEvidenceLegalHolds()).toHaveLength(1);
+      } else {
+        expect(service.listEvidenceDeletionExceptions()).toHaveLength(1);
+        expect(restarted.listEvidenceDeletionExceptions()).toHaveLength(1);
+      }
+    });
+
+    it(`fails closed with 503 when confirmation SELECT also fails after post-commit ECONNRESET on formal ${entity} create command, then recovers`, async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const t0 = "2026-12-29T08:02:00.000Z";
+      vi.setSystemTime(new Date(t0));
+      const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+      let failOnceAfterInsert = true;
+      let committedAuditId = "";
+
+      const fixture = createPoolBackedFixture({
+        includeLoadRecent: true,
+        onGovernanceSelect: (attempt) => {
+          if (attempt === 1 || attempt === 3) {
+            return Promise.reject(
+              makeCodedError("read ECONNRESET", "ECONNRESET"),
+            );
+          }
+          return undefined;
+        },
+        onInsertResponse: async (args, rowCount) => {
+          if (
+            args[6] === expectedResourceType &&
+            rowCount === 1 &&
+            failOnceAfterInsert
+          ) {
+            failOnceAfterInsert = false;
+            committedAuditId = String(args[0]).toLowerCase();
+            throw makeCodedError("read ECONNRESET", "ECONNRESET");
+          }
+        },
+      });
+
+      const service = new AuditNotificationService(fixture.repository);
+      await service.onModuleInit();
+      const controller = new AuditController(service);
+
+      const sendCreate = () =>
+        entity === "hold"
+          ? controller.placeEvidenceLegalHold(
+              makeHoldCommand(subjectId, "CASE-R5-1A-FAIL-001"),
+              PLATFORM_IDENTITY,
+              "req-r5-1a-fail",
+            )
+          : controller.registerEvidenceDeletionException(
+              makeExceptionCommand(subjectId, "REQ-R5-1A-FAIL-1"),
+              PLATFORM_IDENTITY,
+              "req-r5-1a-fail",
+            );
+
+      await expect(sendCreate()).rejects.toThrow("read ECONNRESET");
+      expect(() =>
+        service.getEvidenceSubjectGovernance("audit_log", subjectId),
+      ).toThrowError(
+        expect.objectContaining({
+          status: 503,
+          code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+        }),
+      );
+      expect(() => service.listEvidenceLegalHolds()).toThrowError(
+        expect.objectContaining({
+          status: 503,
+          code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+        }),
+      );
+      expect(() => service.listEvidenceDeletionExceptions()).toThrowError(
+        expect.objectContaining({
+          status: 503,
+          code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+        }),
+      );
+
+      // Advance past backoff cooldown; explicit recoverEvidenceGovernance() runs SELECT #4.
+      vi.setSystemTime(new Date("2026-12-29T08:02:02.000Z"));
+      expect(await service.recoverEvidenceGovernance()).toBe(true);
+      expect(fixture.getGovernanceSelectCount()).toBe(4);
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(true);
+      if (entity === "hold") {
+        expect(service.listEvidenceLegalHolds()).toHaveLength(1);
+      } else {
+        expect(service.listEvidenceDeletionExceptions()).toHaveLength(1);
+      }
+      const listedMatches = controller
+        .listAuditLogs(PLATFORM_IDENTITY)
+        .data.items.filter(
+          (row) => row.auditId.toLowerCase() === committedAuditId,
+        );
+      expect(listedMatches).toHaveLength(1);
+      expect(listedMatches[0]?.createdAt).toBe(t0);
+    });
+
+    it(`recovers before duplicate check on retry after post-commit ECONNRESET and failed confirmation SELECT for formal ${entity} create command`, async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-29T08:05:00.000Z"));
+      const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+      let failOnceAfterInsert = true;
+
+      const fixture = createPoolBackedFixture({
+        includeLoadRecent: true,
+        onGovernanceSelect: (attempt) => {
+          if (attempt === 1 || attempt === 3) {
+            return Promise.reject(
+              makeCodedError("read ECONNRESET", "ECONNRESET"),
+            );
+          }
+          return undefined;
+        },
+        onInsertResponse: async (args, rowCount) => {
+          if (
+            args[6] === expectedResourceType &&
+            rowCount === 1 &&
+            failOnceAfterInsert
+          ) {
+            failOnceAfterInsert = false;
+            throw makeCodedError("read ECONNRESET", "ECONNRESET");
+          }
+        },
+      });
+
+      const service = new AuditNotificationService(fixture.repository);
+      await service.onModuleInit();
+      const controller = new AuditController(service);
+
+      const sendCreate = () =>
+        entity === "hold"
+          ? controller.placeEvidenceLegalHold(
+              makeHoldCommand(subjectId, "CASE-R5-1B-001"),
+              PLATFORM_IDENTITY,
+              "req-r5-1b-hold",
+            )
+          : controller.registerEvidenceDeletionException(
+              makeExceptionCommand(subjectId, "REQ-R5-1B-1"),
+              PLATFORM_IDENTITY,
+              "req-r5-1b-ex",
+            );
+
+      await expect(sendCreate()).rejects.toThrow("read ECONNRESET");
+      expect(() =>
+        service.getEvidenceSubjectGovernance("audit_log", subjectId),
+      ).toThrowError(
+        expect.objectContaining({
+          status: 503,
+          code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+        }),
+      );
+
+      // Advance past backoff cooldown and resend WITHOUT manual recoverEvidenceGovernance().
+      vi.setSystemTime(new Date("2026-12-29T08:05:02.000Z"));
+      await expect(sendCreate()).rejects.toMatchObject({
+        status: 409,
+        code: duplicateCode,
+      });
+      expect(fixture.getGovernanceSelectCount()).toBe(4);
+
+      const storedGovernanceRows = fixture.stored.filter(
+        (row) => row.resourceType === expectedResourceType,
+      );
+      expect(storedGovernanceRows).toHaveLength(1);
+      if (entity === "hold") {
+        expect(service.listEvidenceLegalHolds()).toHaveLength(1);
+      } else {
+        expect(service.listEvidenceDeletionExceptions()).toHaveLength(1);
+      }
+
+      const restarted = new AuditNotificationService(fixture.repository);
+      await restarted.onModuleInit();
+      if (entity === "hold") {
+        expect(restarted.listEvidenceLegalHolds()).toHaveLength(1);
+      } else {
+        expect(restarted.listEvidenceDeletionExceptions()).toHaveLength(1);
+      }
+    });
+
+    it(`preserves normal ACK duplicate guard and definite pre-write SQLSTATE rejection for formal ${entity} create command`, async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-29T08:10:00.000Z"));
+      const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+      let rejectPreWriteOnce = true;
+
+      const fixture = createPoolBackedFixture({
+        includeLoadRecent: true,
+        onInsert: async (args) => {
+          if (args[6] === expectedResourceType && rejectPreWriteOnce) {
+            rejectPreWriteOnce = false;
+            throw makeCodedError("serialization failure", "40001");
+          }
+        },
+      });
+
+      const service = new AuditNotificationService(fixture.repository);
+      await service.onModuleInit();
+      const controller = new AuditController(service);
+      const selectsBeforeReject = fixture.getGovernanceSelectCount();
+
+      const sendCreate = () =>
+        entity === "hold"
+          ? controller.placeEvidenceLegalHold(
+              makeHoldCommand(subjectId, "CASE-R5-1C-001"),
+              PLATFORM_IDENTITY,
+              "req-r5-1c-hold",
+            )
+          : controller.registerEvidenceDeletionException(
+              makeExceptionCommand(subjectId, "REQ-R5-1C-1"),
+              PLATFORM_IDENTITY,
+              "req-r5-1c-ex",
+            );
+
+      await expect(sendCreate()).rejects.toThrow("serialization failure");
+
+      // Definite pre-write SQLSTATE rejection keeps governance available with NO extra SELECT.
+      expect(fixture.getGovernanceSelectCount()).toBe(selectsBeforeReject);
+      expect(service.listEvidenceLegalHolds()).toEqual([]);
+      expect(service.listEvidenceDeletionExceptions()).toEqual([]);
+
+      const created = await sendCreate();
+      expect(created.data.status).toBe("active");
+
+      // Normal ACK duplicate guard rejects second call.
+      await expect(sendCreate()).rejects.toMatchObject({
+        status: 409,
+        code: duplicateCode,
+      });
+
+      const storedGovernanceRows = fixture.stored.filter(
+        (row) => row.resourceType === expectedResourceType,
+      );
+      expect(storedGovernanceRows).toHaveLength(1);
+      const restarted = new AuditNotificationService(fixture.repository);
+      await restarted.onModuleInit();
+      if (entity === "hold") {
+        expect(restarted.listEvidenceLegalHolds()).toHaveLength(1);
+      } else {
+        expect(restarted.listEvidenceDeletionExceptions()).toHaveLength(1);
+      }
+    });
+
+    it(`keeps protection on rejected terminal command and fails closed on post-commit ECONNRESET for ${entity}`, async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-29T08:15:00.000Z"));
+      const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+      let terminalMode:
+        | "sqlstate"
+        | "pre_econnreset_ok"
+        | "pre_econnreset_down"
+        | "post_econnreset_down" = "sqlstate";
+      let failNextSelect = false;
+
+      const fixture = createPoolBackedFixture({
+        includeLoadRecent: true,
+        onGovernanceSelect: () => {
+          if (failNextSelect) {
+            failNextSelect = false;
+            return Promise.reject(
+              makeCodedError("read ECONNRESET", "ECONNRESET"),
+            );
+          }
+          return undefined;
+        },
+        onInsert: async (args) => {
+          const isTerminal =
+            args[5] === "release_evidence_legal_hold" ||
+            args[5] === "resolve_evidence_deletion_exception";
+          if (!isTerminal) {
+            return;
+          }
+          if (terminalMode === "sqlstate") {
+            throw makeCodedError("permission denied", "42501");
+          }
+          if (
+            terminalMode === "pre_econnreset_ok" ||
+            terminalMode === "pre_econnreset_down"
+          ) {
+            throw makeCodedError("read ECONNRESET", "ECONNRESET");
+          }
+        },
+        onInsertResponse: async (args, rowCount) => {
+          const isTerminal =
+            args[5] === "release_evidence_legal_hold" ||
+            args[5] === "resolve_evidence_deletion_exception";
+          if (
+            isTerminal &&
+            rowCount === 1 &&
+            terminalMode === "post_econnreset_down"
+          ) {
+            throw makeCodedError("read ECONNRESET", "ECONNRESET");
+          }
+        },
+      });
+
+      const service = new AuditNotificationService(fixture.repository);
+      await service.onModuleInit();
+      const controller = new AuditController(service);
+
+      let entityId: string;
+      if (entity === "hold") {
+        const placed = await controller.placeEvidenceLegalHold(
+          makeHoldCommand(subjectId, "CASE-R5-1C-TERM"),
+          PLATFORM_IDENTITY,
+          "req-r5-1c-term-create",
+        );
+        entityId = placed.data.holdId;
+      } else {
+        const registered = await controller.registerEvidenceDeletionException(
+          makeExceptionCommand(subjectId, "REQ-R5-1C-TERM"),
+          PLATFORM_IDENTITY,
+          "req-r5-1c-term-create",
+        );
+        entityId = registered.data.exceptionId;
+      }
+
+      const sendTerminal = () =>
+        entity === "hold"
+          ? controller.releaseEvidenceLegalHold(
+              entityId,
+              { releaseReason: "attempt release" },
+              PLATFORM_IDENTITY,
+              "req-r5-1c-term-close",
+            )
+          : controller.resolveEvidenceDeletionException(
+              entityId,
+              { resolutionNote: "attempt resolve" },
+              PLATFORM_IDENTITY,
+              "req-r5-1c-term-close",
+            );
+
+      // Definite pre-write SQLSTATE rejection leaves protection active with NO extra SELECT.
+      const selectsBeforeSqlstate = fixture.getGovernanceSelectCount();
+      await expect(sendTerminal()).rejects.toThrow("permission denied");
+      expect(fixture.getGovernanceSelectCount()).toBe(selectsBeforeSqlstate);
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(true);
+
+      // Uncertain pre-write ECONNRESET with reachable confirmation SELECT keeps protection active.
+      terminalMode = "pre_econnreset_ok";
+      await expect(sendTerminal()).rejects.toThrow("read ECONNRESET");
+      expect(fixture.getGovernanceSelectCount()).toBe(
+        selectsBeforeSqlstate + 1,
+      );
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(true);
+
+      // Uncertain pre-write ECONNRESET with failing confirmation SELECT fails closed 503, then recovers still protected.
+      terminalMode = "pre_econnreset_down";
+      failNextSelect = true;
+      await expect(sendTerminal()).rejects.toThrow("read ECONNRESET");
+      expect(() =>
+        service.getEvidenceSubjectGovernance("audit_log", subjectId),
+      ).toThrowError(
+        expect.objectContaining({
+          status: 503,
+          code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+        }),
+      );
+      vi.setSystemTime(new Date("2026-12-29T08:15:02.000Z"));
+      expect(await service.recoverEvidenceGovernance()).toBe(true);
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(true);
+
+      // Post-commit ECONNRESET with failing confirmation SELECT fails closed 503, then after backoff retry rejects 409.
+      terminalMode = "post_econnreset_down";
+      failNextSelect = true;
+      await expect(sendTerminal()).rejects.toThrow("read ECONNRESET");
+      expect(() =>
+        service.getEvidenceSubjectGovernance("audit_log", subjectId),
+      ).toThrowError(
+        expect.objectContaining({
+          status: 503,
+          code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+        }),
+      );
+      vi.setSystemTime(new Date("2026-12-29T08:15:05.000Z"));
+      await expect(sendTerminal()).rejects.toMatchObject({
+        status: 409,
+        code: terminalDuplicateCode,
+      });
+
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(false);
+      const restarted = new AuditNotificationService(fixture.repository);
+      await restarted.onModuleInit();
+      expect(
+        restarted.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(false);
+      expect(
+        fixture.stored.filter((row) => row.resourceType === expectedResourceType),
+      ).toHaveLength(2);
+    });
+  }
+
+  // Round 5 Finding 2: new event committed (rowCount=1) whose immediate findById throws ECONNRESET
+  // while an earlier empty recovery snapshot is in flight (or resolves before error).
+  const seedGovernanceEventInput = async (
+    entity: "hold" | "exception",
+    subjectId: string,
+    seedTime: string,
+  ) => {
+    vi.setSystemTime(new Date(seedTime));
+    const expectedResourceType =
+      entity === "hold"
+        ? "evidence_legal_hold"
+        : "evidence_deletion_exception";
+    const seedFixture = createPoolBackedFixture({ includeLoadRecent: true });
+    const seedService = new AuditNotificationService(seedFixture.repository);
+    await seedService.onModuleInit();
+    const seedController = new AuditController(seedService);
+    if (entity === "hold") {
+      await seedController.placeEvidenceLegalHold(
+        makeHoldCommand(subjectId, "CASE-R5-2-001"),
+        PLATFORM_IDENTITY,
+        "req-r5-2-hold",
+      );
+    } else {
+      await seedController.registerEvidenceDeletionException(
+        makeExceptionCommand(subjectId, "REQ-R5-2-1"),
+        PLATFORM_IDENTITY,
+        "req-r5-2-ex",
+      );
+    }
+    const seededEvent = seedFixture.stored.find(
+      (row) => row.resourceType === expectedResourceType,
+    )!;
+    const {
+      auditId: _omitAuditId,
+      createdAt: _omitCreatedAt,
+      ...eventInput
+    } = seededEvent;
+    void _omitAuditId;
+    void _omitCreatedAt;
+    return { expectedResourceType, seededEvent, eventInput };
+  };
+
+  for (const entity of ["hold", "exception"] as const) {
+    for (const entrypoint of ["recordAuditLogAsync", "recordAuditLog"] as const) {
+      it(`does not let an older empty snapshot clear unconfirmed ${entity} written via ${entrypoint} when findById throws ECONNRESET (no retry)`, async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        const t0 = "2026-12-29T08:20:00.000Z";
+        const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+        const { expectedResourceType, seededEvent, eventInput } =
+          await seedGovernanceEventInput(entity, subjectId, t0);
+
+        const snapshotGate = createDeferred<{ rows: unknown[] }>();
+        const insertCommitted = createDeferred<string>();
+        const findByIdFailed = createDeferred<void>();
+        let failFirstFindById = true;
+
+        const fixture = createPoolBackedFixture({
+          includeLoadRecent: true,
+          onGovernanceSelect: (attempt) => {
+            if (attempt === 1) {
+              return Promise.reject(
+                makeCodedError("read ECONNRESET", "ECONNRESET"),
+              );
+            }
+            if (attempt === 2) {
+              return snapshotGate.promise;
+            }
+            return undefined;
+          },
+          onInsertResponse: async (args, rowCount) => {
+            if (args[6] === expectedResourceType && rowCount === 1) {
+              insertCommitted.resolve(String(args[0]).toLowerCase());
+            }
+          },
+          onFindById: () => {
+            if (failFirstFindById) {
+              failFirstFindById = false;
+              findByIdFailed.resolve();
+              return Promise.reject(
+                makeCodedError("read ECONNRESET", "ECONNRESET"),
+              );
+            }
+            return undefined;
+          },
+        });
+
+        const service = new AuditNotificationService(fixture.repository);
+        await service.onModuleInit();
+        const controller = new AuditController(service);
+
+        expect(() => controller.listEvidenceLegalHolds()).toThrowError(
+          expect.objectContaining({ status: 503 }),
+        );
+
+        let writePromise: Promise<AuditLogRecord> | undefined;
+        if (entrypoint === "recordAuditLogAsync") {
+          writePromise = service.recordAuditLogAsync(eventInput);
+          await expect(writePromise).rejects.toThrow("read ECONNRESET");
+        } else {
+          service.recordAuditLog(eventInput);
+        }
+        const committedAuditId = await insertCommitted.promise;
+        await findByIdFailed.promise;
+        await flushMicrotasks();
+
+        // Release stale empty snapshot AFTER findById failed.
+        snapshotGate.resolve({ rows: [] });
+        await flushMicrotasks();
+
+        expect(fixture.getGovernanceSelectCount()).toBeGreaterThanOrEqual(3);
+        expect(
+          service.getEvidenceSubjectGovernance("audit_log", subjectId)
+            .deletionSuppressed,
+        ).toBe(true);
+        if (entity === "hold") {
+          expect(
+            controller.listEvidenceLegalHolds().data.items.map((h) => h.holdId),
+          ).toEqual([seededEvent.resourceId]);
+        } else {
+          expect(
+            controller
+              .listEvidenceDeletionExceptions()
+              .data.items.map((e) => e.exceptionId),
+          ).toEqual([seededEvent.resourceId]);
+        }
+        const listedMatches = controller
+          .listAuditLogs(PLATFORM_IDENTITY)
+          .data.items.filter(
+            (row) => row.auditId.toLowerCase() === committedAuditId,
+          );
+        expect(listedMatches).toHaveLength(1);
+        expect(listedMatches[0]?.createdAt).toBe(t0);
+
+        const byIdMatches = (
+          await controller.listAuditLogs(
+            PLATFORM_IDENTITY,
+            undefined,
+            committedAuditId,
+          )
+        ).data.items;
+        expect(byIdMatches).toHaveLength(1);
+        expect(byIdMatches[0]?.createdAt).toBe(t0);
+
+        const restarted = new AuditNotificationService(fixture.repository);
+        await restarted.onModuleInit();
+        expect(
+          restarted.getEvidenceSubjectGovernance("audit_log", subjectId)
+            .deletionSuppressed,
+        ).toBe(true);
+      });
+
+      for (const timing of [
+        "snapshot_before_retry",
+        "snapshot_after_retry",
+      ] as const) {
+        it(`restores protection and original createdAt after +5s retry for ${entity} via ${entrypoint} when findById throws ECONNRESET (${timing})`, async () => {
+          vi.useFakeTimers({ toFake: ["Date"] });
+          const t0 = "2026-12-29T08:25:00.000Z";
+          const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+          const { expectedResourceType, seededEvent, eventInput } =
+            await seedGovernanceEventInput(entity, subjectId, t0);
+
+          const snapshotGate = createDeferred<{ rows: unknown[] }>();
+          const insertCommitted = createDeferred<string>();
+          const retryInsertDone = createDeferred<number>();
+          const findByIdFailed = createDeferred<void>();
+          let failFirstFindById = true;
+
+          const fixture = createPoolBackedFixture({
+            includeLoadRecent: true,
+            onGovernanceSelect: (attempt) => {
+              if (attempt === 1) {
+                return Promise.reject(
+                  makeCodedError("read ECONNRESET", "ECONNRESET"),
+                );
+              }
+              if (attempt === 2) {
+                return snapshotGate.promise;
+              }
+              return undefined;
+            },
+            onInsertResponse: async (args, rowCount) => {
+              if (args[6] === expectedResourceType) {
+                if (rowCount === 1) {
+                  insertCommitted.resolve(String(args[0]).toLowerCase());
+                } else {
+                  retryInsertDone.resolve(rowCount);
+                }
+              }
+            },
+            onFindById: () => {
+              if (failFirstFindById) {
+                failFirstFindById = false;
+                findByIdFailed.resolve();
+                return Promise.reject(
+                  makeCodedError("read ECONNRESET", "ECONNRESET"),
+                );
+              }
+              return undefined;
+            },
+          });
+
+          const service = new AuditNotificationService(fixture.repository);
+          await service.onModuleInit();
+          const controller = new AuditController(service);
+
+          expect(() => controller.listEvidenceLegalHolds()).toThrowError(
+            expect.objectContaining({ status: 503 }),
+          );
+
+          if (entrypoint === "recordAuditLogAsync") {
+            await expect(service.recordAuditLogAsync(eventInput)).rejects.toThrow(
+              "read ECONNRESET",
+            );
+          } else {
+            service.recordAuditLog(eventInput);
+          }
+          const committedAuditId = await insertCommitted.promise;
+          await findByIdFailed.promise;
+          await flushMicrotasks();
+
+          if (timing === "snapshot_before_retry") {
+            snapshotGate.resolve({ rows: [] });
+            await flushMicrotasks();
+          }
+
+          vi.setSystemTime(new Date("2026-12-29T08:25:05.000Z"));
+          const retryRecord = await service.recordAuditLogAsync(eventInput);
+          expect(await retryInsertDone.promise).toBe(0);
+          expect(retryRecord.createdAt).toBe(t0);
+
+          if (timing === "snapshot_after_retry") {
+            snapshotGate.resolve({ rows: [] });
+            await flushMicrotasks();
+          }
+
+          expect(
+            service.getEvidenceSubjectGovernance("audit_log", subjectId)
+              .deletionSuppressed,
+          ).toBe(true);
+          if (entity === "hold") {
+            expect(
+              controller.listEvidenceLegalHolds().data.items.map((h) => h.holdId),
+            ).toEqual([seededEvent.resourceId]);
+          } else {
+            expect(
+              controller
+                .listEvidenceDeletionExceptions()
+                .data.items.map((e) => e.exceptionId),
+            ).toEqual([seededEvent.resourceId]);
+          }
+
+          const listedMatches = controller
+            .listAuditLogs(PLATFORM_IDENTITY)
+            .data.items.filter(
+              (row) => row.auditId.toLowerCase() === committedAuditId,
+            );
+          expect(listedMatches).toHaveLength(1);
+          expect(listedMatches[0]?.createdAt).toBe(t0);
+
+          const byIdMatches = (
+            await controller.listAuditLogs(
+              PLATFORM_IDENTITY,
+              undefined,
+              committedAuditId,
+            )
+          ).data.items;
+          expect(byIdMatches).toHaveLength(1);
+          expect(byIdMatches[0]?.createdAt).toBe(t0);
+
+          const restarted = new AuditNotificationService(fixture.repository);
+          await restarted.onModuleInit();
+          expect(
+            restarted.getEvidenceSubjectGovernance("audit_log", subjectId)
+              .deletionSuppressed,
+          ).toBe(true);
+        });
+      }
+
+      it(`restores protection and recent list entry when empty snapshot resolves BEFORE findById ECONNRESET (${entity} / ${entrypoint})`, async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        const t0 = "2026-12-29T08:30:00.000Z";
+        const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+        const { expectedResourceType, seededEvent, eventInput } =
+          await seedGovernanceEventInput(entity, subjectId, t0);
+
+        const snapshotGate = createDeferred<{ rows: unknown[] }>();
+        const insertCommitted = createDeferred<string>();
+        const findByIdStarted = createDeferred<void>();
+        const findByIdGate = createDeferred<void>();
+        let failFirstFindById = true;
+
+        const fixture = createPoolBackedFixture({
+          includeLoadRecent: true,
+          onGovernanceSelect: (attempt) => {
+            if (attempt === 1) {
+              return Promise.reject(
+                makeCodedError("read ECONNRESET", "ECONNRESET"),
+              );
+            }
+            if (attempt === 2) {
+              return snapshotGate.promise;
+            }
+            return undefined;
+          },
+          onInsertResponse: async (args, rowCount) => {
+            if (args[6] === expectedResourceType && rowCount === 1) {
+              insertCommitted.resolve(String(args[0]).toLowerCase());
+            }
+          },
+          onFindById: () => {
+            if (failFirstFindById) {
+              failFirstFindById = false;
+              findByIdStarted.resolve();
+              return findByIdGate.promise.then(() =>
+                Promise.reject(makeCodedError("read ECONNRESET", "ECONNRESET")),
+              );
+            }
+            return undefined;
+          },
+        });
+
+        const service = new AuditNotificationService(fixture.repository);
+        await service.onModuleInit();
+        const controller = new AuditController(service);
+
+        expect(() => controller.listEvidenceLegalHolds()).toThrowError(
+          expect.objectContaining({ status: 503 }),
+        );
+
+        let asyncWrite: Promise<AuditLogRecord> | undefined;
+        if (entrypoint === "recordAuditLogAsync") {
+          asyncWrite = service.recordAuditLogAsync(eventInput);
+        } else {
+          service.recordAuditLog(eventInput);
+        }
+        const committedAuditId = await insertCommitted.promise;
+        await findByIdStarted.promise;
+
+        // Release stale empty snapshot FIRST, before findById rejects.
+        snapshotGate.resolve({ rows: [] });
+        await flushMicrotasks();
+
+        findByIdGate.resolve();
+        if (asyncWrite) {
+          await expect(asyncWrite).rejects.toThrow("read ECONNRESET");
+        }
+        await flushMicrotasks();
+
+        // Next read must fail closed with 503 and kick off SELECT #3.
+        expect(() => controller.listEvidenceLegalHolds()).toThrowError(
+          expect.objectContaining({
+            status: 503,
+            code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+          }),
+        );
+        await flushMicrotasks();
+
+        expect(fixture.getGovernanceSelectCount()).toBeGreaterThanOrEqual(3);
+        expect(
+          service.getEvidenceSubjectGovernance("audit_log", subjectId)
+            .deletionSuppressed,
+        ).toBe(true);
+        if (entity === "hold") {
+          expect(
+            controller.listEvidenceLegalHolds().data.items.map((h) => h.holdId),
+          ).toEqual([seededEvent.resourceId]);
+        } else {
+          expect(
+            controller
+              .listEvidenceDeletionExceptions()
+              .data.items.map((e) => e.exceptionId),
+          ).toEqual([seededEvent.resourceId]);
+        }
+
+        const listedMatches = controller
+          .listAuditLogs(PLATFORM_IDENTITY)
+          .data.items.filter(
+            (row) => row.auditId.toLowerCase() === committedAuditId,
+          );
+        expect(listedMatches).toHaveLength(1);
+        expect(listedMatches[0]?.createdAt).toBe(t0);
+
+        const restarted = new AuditNotificationService(fixture.repository);
+        await restarted.onModuleInit();
+        expect(
+          restarted.getEvidenceSubjectGovernance("audit_log", subjectId)
+            .deletionSuppressed,
+        ).toBe(true);
+      });
+    }
+  }
+
+  it("stays unavailable when bounded re-read for unconfirmed write also fails with ECONNRESET, then recovers on next read", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = "2026-12-29T08:35:00.000Z";
+    const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+    const { expectedResourceType, seededEvent, eventInput } =
+      await seedGovernanceEventInput("hold", subjectId, t0);
+
+    const snapshotGate = createDeferred<{ rows: unknown[] }>();
+    const insertCommitted = createDeferred<string>();
+    let failFirstFindById = true;
+    let failThirdSelect = true;
+
+    const fixture = createPoolBackedFixture({
+      includeLoadRecent: true,
+      onGovernanceSelect: (attempt) => {
+        if (attempt === 1) {
+          return Promise.reject(
+            makeCodedError("read ECONNRESET", "ECONNRESET"),
+          );
+        }
+        if (attempt === 2) {
+          return snapshotGate.promise;
+        }
+        if (attempt === 3 && failThirdSelect) {
+          failThirdSelect = false;
+          return Promise.reject(
+            makeCodedError("read ECONNRESET", "ECONNRESET"),
+          );
+        }
+        return undefined;
+      },
+      onInsertResponse: async (args, rowCount) => {
+        if (args[6] === expectedResourceType && rowCount === 1) {
+          insertCommitted.resolve(String(args[0]).toLowerCase());
+        }
+      },
+      onFindById: () => {
+        if (failFirstFindById) {
+          failFirstFindById = false;
+          return Promise.reject(
+            makeCodedError("read ECONNRESET", "ECONNRESET"),
+          );
+        }
+        return undefined;
+      },
+    });
+
+    const service = new AuditNotificationService(fixture.repository);
+    await service.onModuleInit();
+    const controller = new AuditController(service);
+
+    expect(() => controller.listEvidenceLegalHolds()).toThrowError(
+      expect.objectContaining({ status: 503 }),
+    );
+    await expect(service.recordAuditLogAsync(eventInput)).rejects.toThrow(
+      "read ECONNRESET",
+    );
+    const committedAuditId = await insertCommitted.promise;
+
+    snapshotGate.resolve({ rows: [] });
+    await flushMicrotasks();
+
+    // Re-read attempt #3 failed; service must remain 503 unavailable (never false/0).
+    expect(await service.recoverEvidenceGovernance()).toBe(false);
+    expect(() =>
+      service.getEvidenceSubjectGovernance("audit_log", subjectId),
+    ).toThrowError(
+      expect.objectContaining({
+        status: 503,
+        code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+      }),
+    );
+
+    vi.setSystemTime(new Date("2026-12-29T08:35:05.000Z"));
+    expect(await service.recoverEvidenceGovernance()).toBe(true);
+    expect(fixture.getGovernanceSelectCount()).toBe(4);
+    expect(
+      service.getEvidenceSubjectGovernance("audit_log", subjectId)
+        .deletionSuppressed,
+    ).toBe(true);
+    expect(
+      controller.listEvidenceLegalHolds().data.items.map((h) => h.holdId),
+    ).toEqual([seededEvent.resourceId]);
+    const listedMatches = controller
+      .listAuditLogs(PLATFORM_IDENTITY)
+      .data.items.filter(
+        (row) => row.auditId.toLowerCase() === committedAuditId,
+      );
+    expect(listedMatches).toHaveLength(1);
+    expect(listedMatches[0]?.createdAt).toBe(t0);
+  });
+
+  it("exercises retry reconcile path when SELECT #3 is held during +5s retry after findById ECONNRESET", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = "2026-12-29T08:40:00.000Z";
+    const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+    const { expectedResourceType, seededEvent, eventInput } =
+      await seedGovernanceEventInput("hold", subjectId, t0);
+
+    const snapshotGate = createDeferred<{ rows: unknown[] }>();
+    const rereadGate = createDeferred<{ rows: unknown[] }>();
+    const insertCommitted = createDeferred<string>();
+    const retryInsertDone = createDeferred<number>();
+    let failFirstFindById = true;
+
+    const fixture = createPoolBackedFixture({
+      includeLoadRecent: true,
+      onGovernanceSelect: (attempt) => {
+        if (attempt === 1) {
+          return Promise.reject(
+            makeCodedError("read ECONNRESET", "ECONNRESET"),
+          );
+        }
+        if (attempt === 2) {
+          return snapshotGate.promise;
+        }
+        if (attempt === 3) {
+          return rereadGate.promise;
+        }
+        return undefined;
+      },
+      onInsertResponse: async (args, rowCount) => {
+        if (args[6] === expectedResourceType) {
+          if (rowCount === 1) {
+            insertCommitted.resolve(String(args[0]).toLowerCase());
+          } else {
+            retryInsertDone.resolve(rowCount);
+          }
+        }
+      },
+      onFindById: () => {
+        if (failFirstFindById) {
+          failFirstFindById = false;
+          return Promise.reject(
+            makeCodedError("read ECONNRESET", "ECONNRESET"),
+          );
+        }
+        return undefined;
+      },
+    });
+
+    const service = new AuditNotificationService(fixture.repository);
+    await service.onModuleInit();
+    const controller = new AuditController(service);
+
+    expect(() => controller.listEvidenceLegalHolds()).toThrowError(
+      expect.objectContaining({ status: 503 }),
+    );
+    await expect(service.recordAuditLogAsync(eventInput)).rejects.toThrow(
+      "read ECONNRESET",
+    );
+    const committedAuditId = await insertCommitted.promise;
+
+    snapshotGate.resolve({ rows: [] });
+    await flushMicrotasks();
+
+    // SELECT #3 is now held; +5s retry must reconcile against unconfirmed original candidate.
+    vi.setSystemTime(new Date("2026-12-29T08:40:05.000Z"));
+    const retryRecord = await service.recordAuditLogAsync(eventInput);
+    expect(await retryInsertDone.promise).toBe(0);
+    expect(retryRecord.createdAt).toBe(t0);
+
+    // Even when SELECT #3 returns an empty stale snapshot, pendingLogs keeps the reconciled hold.
+    rereadGate.resolve({ rows: [] });
+    await flushMicrotasks();
+
+    expect(
+      service.getEvidenceSubjectGovernance("audit_log", subjectId)
+        .deletionSuppressed,
+    ).toBe(true);
+    expect(
+      controller.listEvidenceLegalHolds().data.items.map((h) => h.holdId),
+    ).toEqual([seededEvent.resourceId]);
+    const listedMatches = controller
+      .listAuditLogs(PLATFORM_IDENTITY)
+      .data.items.filter(
+        (row) => row.auditId.toLowerCase() === committedAuditId,
+      );
+    expect(listedMatches).toHaveLength(1);
+    expect(listedMatches[0]?.createdAt).toBe(t0);
+  });
 });

@@ -57,8 +57,44 @@ const MAX_IN_MEMORY_AUDIT_LOGS = 1000;
 const EVIDENCE_GOVERNANCE_RECOVERY_BASE_BACKOFF_MS = 1_000;
 const EVIDENCE_GOVERNANCE_RECOVERY_MAX_BACKOFF_MS = 30_000;
 const EVIDENCE_GOVERNANCE_RECOVERY_TIMEOUT_MS = 10_000;
+const MAX_EVIDENCE_GOVERNANCE_STALE_REREADS = 3;
+const MAX_UNCONFIRMED_CANDIDATES_PER_AUDIT_ID = 16;
+const PG_SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
+const PG_UNCERTAIN_COMMIT_SQLSTATES = new Set([
+  "57P01",
+  "57P02",
+  "57P03",
+  "57P05",
+]);
 const ANY_UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isDefinitePreCommitWriteRejection(error: unknown): boolean {
+  if (
+    error instanceof ApiRequestError &&
+    error.getStatus() >= 400 &&
+    error.getStatus() < 500
+  ) {
+    return true;
+  }
+  const code =
+    error && typeof error === "object" && "code" in error
+      ? (error as { code?: unknown }).code
+      : undefined;
+  if (typeof code !== "string") {
+    return false;
+  }
+  if (code === "ECONNREFUSED") {
+    return true;
+  }
+  if (!PG_SQLSTATE_PATTERN.test(code)) {
+    return false;
+  }
+  if (code.startsWith("08") || PG_UNCERTAIN_COMMIT_SQLSTATES.has(code)) {
+    return false;
+  }
+  return true;
+}
 
 function normalizeAuditIdKey(auditId: string): string {
   return ANY_UUID_PATTERN.test(auditId) ? auditId.toLowerCase() : auditId;
@@ -98,6 +134,12 @@ type EvidenceGovernanceLoadAttempt = {
   pendingLogs: AuditLogRecord[];
   failureReported: boolean;
   context: string;
+};
+
+type UnconfirmedGovernanceWrite = {
+  auditIdKey: string;
+  candidates: AuditLogRecord[];
+  recordedAtEpoch: number;
 };
 
 export type ApprovalNotificationRecipient = {
@@ -292,6 +334,13 @@ export class AuditNotificationService implements OnModuleInit {
 
   private appliedGovernanceAuditLogsById = new Map<string, AuditLogRecord>();
 
+  private unconfirmedGovernanceWritesById = new Map<
+    string,
+    UnconfirmedGovernanceWrite
+  >();
+
+  private governanceMutationEpoch = 0;
+
   private evidenceGovernanceAvailable = true;
 
   private evidenceGovernanceLoadInFlight: EvidenceGovernanceLoadAttempt | null =
@@ -355,7 +404,7 @@ export class AuditNotificationService implements OnModuleInit {
       this.evidenceGovernanceAvailable = true;
       return true;
     }
-    if (this.evidenceGovernanceAvailable && !force) {
+    if (this.isEvidenceGovernanceReady() && !force) {
       return true;
     }
 
@@ -1061,8 +1110,15 @@ export class AuditNotificationService implements OnModuleInit {
       this.auditLogRepository?.isEnabled?.() &&
       this.isEvidenceGovernanceAuditLog(auditLog)
     ) {
-      this.persistAuditLog(auditLog, () =>
-        this.publishConfirmedGovernanceAuditLog(auditLog),
+      this.persistAuditLog(
+        auditLog,
+        () => this.publishConfirmedGovernanceAuditLog(auditLog),
+        (error) => {
+          if (!isDefinitePreCommitWriteRejection(error)) {
+            this.recordUnconfirmedGovernanceWrite(auditLog);
+            this.markEvidenceGovernanceUnavailableForConfirmation();
+          }
+        },
       );
       return auditLog;
     }
@@ -1095,8 +1151,17 @@ export class AuditNotificationService implements OnModuleInit {
   ) {
     const auditLog = createAuditLogRecord(input);
     if (this.auditLogRepository?.isEnabled?.()) {
-      await this.auditLogRepository.append(auditLog);
-      if (this.isEvidenceGovernanceAuditLog(auditLog)) {
+      const isGovernance = this.isEvidenceGovernanceAuditLog(auditLog);
+      try {
+        await this.auditLogRepository.append(auditLog);
+      } catch (error: unknown) {
+        if (isGovernance && !isDefinitePreCommitWriteRejection(error)) {
+          this.recordUnconfirmedGovernanceWrite(auditLog);
+          this.markEvidenceGovernanceUnavailableForConfirmation();
+        }
+        throw error;
+      }
+      if (isGovernance) {
         return this.publishConfirmedGovernanceAuditLog(auditLog);
       }
       const { record } = this.rememberAuditLog(auditLog);
@@ -1172,6 +1237,92 @@ export class AuditNotificationService implements OnModuleInit {
     };
   }
 
+  private isEvidenceGovernanceReady(): boolean {
+    return (
+      this.evidenceGovernanceAvailable &&
+      this.unconfirmedGovernanceWritesById.size === 0
+    );
+  }
+
+  private markEvidenceGovernanceUnavailableForConfirmation() {
+    if (!this.auditLogRepository?.isEnabled?.()) {
+      return;
+    }
+    if (this.evidenceGovernanceAvailable) {
+      this.evidenceGovernanceAvailable = false;
+      this.evidenceGovernanceFailureCount = 0;
+      this.evidenceGovernanceNextRetryAt = 0;
+    }
+  }
+
+  private recordUnconfirmedGovernanceWrite(auditLog: AuditLogRecord) {
+    if (!this.isEvidenceGovernanceAuditLog(auditLog)) {
+      return;
+    }
+    const key = normalizeAuditIdKey(auditLog.auditId);
+    const cloned = cloneAuditLog(auditLog);
+    this.governanceMutationEpoch += 1;
+    const existing = this.unconfirmedGovernanceWritesById.get(key);
+    if (existing) {
+      if (
+        existing.candidates.length < MAX_UNCONFIRMED_CANDIDATES_PER_AUDIT_ID &&
+        !existing.candidates.some((recorded) =>
+          this.matchesInsertedAuditLog(cloned, recorded),
+        )
+      ) {
+        existing.candidates.push(cloned);
+      }
+      existing.recordedAtEpoch = this.governanceMutationEpoch;
+      return;
+    }
+    this.unconfirmedGovernanceWritesById.set(key, {
+      auditIdKey: key,
+      candidates: [cloned],
+      recordedAtEpoch: this.governanceMutationEpoch,
+    });
+  }
+
+  private reconcileUnconfirmedWritesAgainstTrail(
+    trail: AuditLogRecord[],
+    startedAtEpoch: number,
+  ): { hasStaleUnconfirmed: boolean } {
+    if (this.unconfirmedGovernanceWritesById.size === 0) {
+      return { hasStaleUnconfirmed: false };
+    }
+    const trailById = new Map<string, AuditLogRecord>();
+    for (const row of trail) {
+      if (!this.isEvidenceGovernanceAuditLog(row)) {
+        continue;
+      }
+      const key = normalizeAuditIdKey(row.auditId);
+      if (!trailById.has(key)) {
+        trailById.set(key, row);
+      }
+    }
+    let hasStaleUnconfirmed = false;
+    for (const [key, entry] of [
+      ...this.unconfirmedGovernanceWritesById.entries(),
+    ]) {
+      const authoritative = trailById.get(key);
+      if (authoritative) {
+        const matched = entry.candidates.some((candidate) =>
+          this.matchesInsertedAuditLog(authoritative, candidate),
+        );
+        this.unconfirmedGovernanceWritesById.delete(key);
+        if (matched) {
+          this.rememberAuditLog(cloneAuditLog(authoritative));
+        }
+        continue;
+      }
+      if (startedAtEpoch >= entry.recordedAtEpoch) {
+        this.unconfirmedGovernanceWritesById.delete(key);
+      } else {
+        hasStaleUnconfirmed = true;
+      }
+    }
+    return { hasStaleUnconfirmed };
+  }
+
   private startEvidenceGovernanceLoad(
     repository: AuditLogRepository,
     context: string,
@@ -1184,33 +1335,58 @@ export class AuditNotificationService implements OnModuleInit {
     };
     this.evidenceGovernanceLoadInFlight = attempt;
 
-    attempt.promise = repository
-      .loadEvidenceGovernanceTrail()
-      .then((trail): EvidenceGovernanceLoadOutcome => {
-        const mergedTrail =
-          attempt.pendingLogs.length === 0
-            ? dedupeAuditLogs(trail)
-            : dedupeAuditLogs([...trail, ...attempt.pendingLogs]);
-        this.rebuildEvidenceGovernanceState(mergedTrail);
-        this.evidenceGovernanceAvailable = true;
-        this.evidenceGovernanceFailureCount = 0;
-        this.evidenceGovernanceNextRetryAt = 0;
-        return { ok: true };
-      })
-      .catch((error: unknown): EvidenceGovernanceLoadOutcome => {
+    const runLoad = async (): Promise<EvidenceGovernanceLoadOutcome> => {
+      try {
+        let rereads = 0;
+        for (;;) {
+          const startedAtEpoch = this.governanceMutationEpoch;
+          const trail = await repository.loadEvidenceGovernanceTrail();
+          const { hasStaleUnconfirmed } =
+            this.reconcileUnconfirmedWritesAgainstTrail(trail, startedAtEpoch);
+          if (hasStaleUnconfirmed) {
+            if (rereads < MAX_EVIDENCE_GOVERNANCE_STALE_REREADS) {
+              rereads += 1;
+              continue;
+            }
+            const error = new ApiRequestError(
+              503,
+              "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+              "Authoritative evidence governance trail did not confirm pending writes after bounded re-reads.",
+              undefined,
+              true,
+            );
+            this.evidenceGovernanceAvailable = !repository.isEnabled?.();
+            if (!attempt.failureReported) {
+              attempt.failureReported = true;
+              repository.reportPersistenceFailure(error, attempt.context);
+            }
+            return { ok: false, error };
+          }
+          const mergedTrail =
+            attempt.pendingLogs.length === 0
+              ? dedupeAuditLogs(trail)
+              : dedupeAuditLogs([...trail, ...attempt.pendingLogs]);
+          this.rebuildEvidenceGovernanceState(mergedTrail);
+          this.evidenceGovernanceAvailable = true;
+          this.evidenceGovernanceFailureCount = 0;
+          this.evidenceGovernanceNextRetryAt = 0;
+          return { ok: true };
+        }
+      } catch (error: unknown) {
         this.evidenceGovernanceAvailable = !repository.isEnabled?.();
         if (!attempt.failureReported) {
           attempt.failureReported = true;
           repository.reportPersistenceFailure(error, attempt.context);
         }
         return { ok: false, error };
-      })
-      .finally(() => {
+      } finally {
         if (this.evidenceGovernanceLoadInFlight === attempt) {
           this.evidenceGovernanceLoadInFlight = null;
         }
-      });
+      }
+    };
 
+    attempt.promise = runLoad();
     return attempt;
   }
 
@@ -1280,7 +1456,7 @@ export class AuditNotificationService implements OnModuleInit {
   }
 
   private assertEvidenceGovernanceAvailable() {
-    if (!this.evidenceGovernanceAvailable) {
+    if (!this.isEvidenceGovernanceReady()) {
       void this.recoverEvidenceGovernance({
         context: "governance recovery",
       }).catch(() => undefined);
@@ -1295,13 +1471,13 @@ export class AuditNotificationService implements OnModuleInit {
   }
 
   private async ensureEvidenceGovernanceAvailable() {
-    if (this.evidenceGovernanceAvailable) {
+    if (this.isEvidenceGovernanceReady()) {
       return;
     }
     const recovered = await this.recoverEvidenceGovernance({
       context: "governance recovery",
     });
-    if (!recovered || !this.evidenceGovernanceAvailable) {
+    if (!recovered || !this.isEvidenceGovernanceReady()) {
       throw new ApiRequestError(
         503,
         "EVIDENCE_GOVERNANCE_UNAVAILABLE",
@@ -1408,7 +1584,20 @@ export class AuditNotificationService implements OnModuleInit {
       this.seenGovernanceAuditLogsById.set(key, cloneAuditLog(authoritative));
     }
 
-    if (!this.matchesInsertedAuditLog(authoritative, candidate)) {
+    const pendingUnconfirmed = this.unconfirmedGovernanceWritesById.get(key);
+    const matchesCurrentCandidate = this.matchesInsertedAuditLog(
+      authoritative,
+      candidate,
+    );
+    const matchesUnconfirmedCandidate =
+      pendingUnconfirmed?.candidates.some((recorded) =>
+        this.matchesInsertedAuditLog(authoritative, recorded),
+      ) ?? false;
+    if (pendingUnconfirmed) {
+      this.unconfirmedGovernanceWritesById.delete(key);
+    }
+
+    if (!matchesCurrentCandidate && !matchesUnconfirmedCandidate) {
       return cloneAuditLog(authoritative);
     }
 
@@ -1449,12 +1638,8 @@ export class AuditNotificationService implements OnModuleInit {
         this.logger.warn(
           `Audit log confirmation lookup failed during governance publish: ${detail}`,
         );
-        if (
-          !this.evidenceGovernanceLoadInFlight &&
-          this.evidenceGovernanceAvailable
-        ) {
-          this.evidenceGovernanceAvailable = false;
-        }
+        this.recordUnconfirmedGovernanceWrite(auditLog);
+        this.markEvidenceGovernanceUnavailableForConfirmation();
         throw error;
       }
     }
@@ -1473,12 +1658,9 @@ export class AuditNotificationService implements OnModuleInit {
       this.findKnownAuthoritativeGovernanceAuditLogById(auditLog.auditId);
     const authoritative = persisted ?? knownAfterLookup;
     if (!authoritative) {
-      if (
-        !this.evidenceGovernanceLoadInFlight &&
-        this.evidenceGovernanceAvailable &&
-        this.auditLogRepository?.isEnabled?.()
-      ) {
-        this.evidenceGovernanceAvailable = false;
+      if (this.auditLogRepository?.isEnabled?.()) {
+        this.recordUnconfirmedGovernanceWrite(auditLog);
+        this.markEvidenceGovernanceUnavailableForConfirmation();
       }
       throw new ApiRequestError(
         503,
@@ -1499,7 +1681,19 @@ export class AuditNotificationService implements OnModuleInit {
   ) {
     const auditLog = createAuditLogRecord(input);
     if (this.auditLogRepository?.isEnabled()) {
-      await this.auditLogRepository.append(auditLog);
+      try {
+        await this.auditLogRepository.append(auditLog);
+      } catch (error: unknown) {
+        if (!isDefinitePreCommitWriteRejection(error)) {
+          this.recordUnconfirmedGovernanceWrite(auditLog);
+          this.markEvidenceGovernanceUnavailableForConfirmation();
+          await this.recoverEvidenceGovernance({
+            force: true,
+            context: "governance write confirmation",
+          }).catch(() => false);
+        }
+        throw error;
+      }
     }
     // These are canonical projections of an acknowledged event, never optimistic state.
     this.rememberAuditLog(auditLog);
@@ -1813,6 +2007,7 @@ export class AuditNotificationService implements OnModuleInit {
   private persistAuditLog(
     auditLog: AuditLogRecord,
     onAck?: () => unknown,
+    onAppendError?: (error: unknown) => unknown,
   ) {
     if (!this.auditLogRepository) {
       return;
@@ -1820,7 +2015,13 @@ export class AuditNotificationService implements OnModuleInit {
 
     void this.auditLogRepository
       .append(auditLog)
-      .then(() => onAck?.())
+      .then(
+        () => onAck?.(),
+        (error: unknown) => {
+          onAppendError?.(error);
+          throw error;
+        },
+      )
       .catch((error: unknown) => {
         const detail = error instanceof Error ? error.message : String(error);
         this.logger.warn(`Audit log write-through skipped: ${detail}`);
