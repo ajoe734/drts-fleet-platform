@@ -22842,11 +22842,13 @@ describe("paired carrier media start phase", () => {
           "next_caller_presses_key",
           "next_caller_presses_key_unreadable",
           "call_ends",
+          "call_ends_with_its_tap",
+          "untimed_news_overtakes_each_answer",
         ] as const
       ).map((meanwhile) => ({ direction, meanwhile })),
     ),
   )(
-    "accepts no $direction recording that is not of Call 1's caller ($meanwhile)",
+    "accepts a $direction recording only of Call 1's caller ($meanwhile)",
     async ({ direction, meanwhile }) => {
       const pbx = scriptedPbx();
       const tapId = `snoop-${direction}-session-1`;
@@ -22860,7 +22862,21 @@ describe("paired carrier media start phase", () => {
           // The tap is still there when its caller's id has a new holder.
           if (
             id === tapId &&
-            meanwhile !== "call_ends" &&
+            meanwhile === "untimed_news_overtakes_each_answer" &&
+            recorded.includes(`Snoop/chan-1-${direction}`)
+          ) {
+            await f.fireAri({
+              type: "StasisStart",
+              application: "drts-voice",
+              channel: { id: tapId, name: "Snoop/chan-2-99" },
+              args: [],
+              asterisk_id: "node-1",
+              timestamp: f.nextIso(1),
+            });
+          }
+          if (
+            id === tapId &&
+            meanwhile.startsWith("next_caller") &&
             pbx.held.get("chan-1")?.name === inbound?.channel.name
           ) {
             const next = callerUnder(f, "chan-1").channel;
@@ -22888,6 +22904,12 @@ describe("paired carrier media start phase", () => {
           }
           if (action !== "record") return undefined;
           return (async () => {
+            if (id === tapId && meanwhile === "call_ends_with_its_tap") {
+              recorded.push(pbx.held.get(tapId)!.name!);
+              pbx.held.delete(tapId);
+              await endLeg(f, inbound!.channel);
+              return Response.json({ name: url.searchParams.get("name") });
+            }
             if (id === tapId && meanwhile === "call_ends") {
               // Nothing says that PBX gave the id of the tap away.
               pbx.held.set(tapId, {
@@ -22915,14 +22937,20 @@ describe("paired carrier media start phase", () => {
           "token-1",
           new AbortController().signal,
         );
+        const isOurs = meanwhile === "call_ends_with_its_tap";
+        const isOvertaken = meanwhile === "untimed_news_overtakes_each_answer";
         const earlier = direction === "in" ? [] : ["in"];
+        const other = direction === "in" && isOvertaken ? ["out"] : [];
         expect(recorded).toEqual([
           ...earlier.map((d) => `Snoop/chan-1-${d}`),
           ...(meanwhile === "call_ends" ? ["Snoop/chan-2-99"] : []),
+          ...(isOurs || isOvertaken ? [`Snoop/chan-1-${direction}`] : []),
+          ...other.map((d) => `Snoop/chan-1-${d}`),
         ]);
-        expect(armed.mock.calls.map(([event]) => event.direction)).toEqual(
-          earlier,
-        );
+        expect(armed.mock.calls.map(([event]) => event.direction)).toEqual([
+          ...earlier,
+          ...other,
+        ]);
         await f.fireAri({
           type: "RecordingFinished",
           application: "drts-voice",
@@ -22935,11 +22963,15 @@ describe("paired carrier media start phase", () => {
           asterisk_id: "node-1",
           timestamp: f.nextIso(1),
         });
-        if (meanwhile === "next_caller_presses_key_unreadable")
+        if (meanwhile === "next_caller_presses_key_unreadable" || isOvertaken)
           await endLeg(f, inbound.channel);
         await f.waitForCondition(() => f.endedEvents.length === 1);
-        expect(segments).not.toHaveBeenCalled();
-        expect(deletesOf(f, tapId)).toBe(meanwhile === "call_ends" ? 0 : 1);
+        await f.waitForCondition(
+          () => segments.mock.calls.length === (isOurs ? 1 : 0),
+        );
+        expect(deletesOf(f, tapId)).toBe(
+          meanwhile.startsWith("next_caller") ? 1 : 0,
+        );
       } finally {
         f.cleanup();
       }
@@ -23142,14 +23174,20 @@ describe("paired carrier media start phase", () => {
     },
   );
 
-  it.each(["in_time", "after_30_s", "session_has_next_caller"] as const)(
+  it.each([
+    "in_time",
+    "in_time_after_next_start",
+    "after_30_s",
+    "session_has_next_caller",
+  ] as const)(
     "tells the late end of a lost call only while it matters (%s)",
     async (when) => {
       const pbx = scriptedPbx();
+      let session = "session-1";
       const f = createReusedEmHttpFixture({
         paired: true,
         ...pbx.options,
-        sessionOf: () => "session-1",
+        sessionOf: () => session,
       });
       const carrierEnded = vi.fn();
       f.gateway.controller.on("call.handoff_carrier_ended", carrierEnded);
@@ -23158,21 +23196,29 @@ describe("paired carrier media start phase", () => {
         const { inbound: first } = await openHeldCall1(f, pbx);
         const second = nextCaller(f);
         pbx.held.set("chan-1", second.channel);
-        await pressKey(f, second.channel);
-        await f.waitForCondition(() => f.endedEvents.length === 1);
-        if (when === "session_has_next_caller") {
+        const hasNext =
+          when === "session_has_next_caller" ||
+          when === "in_time_after_next_start";
+        // Without a key, the start of the next caller ends the call.
+        if (when !== "in_time_after_next_start") {
+          await pressKey(f, second.channel);
+          await f.waitForCondition(() => f.endedEvents.length === 1);
+        } else session = "session-2";
+        if (hasNext) {
           await f.fireAri(second);
-          await connect(f, pbx, 2, "session-1");
+          await connect(f, pbx, 2, session);
         }
         if (when === "after_30_s") {
           const now = Date.now();
           clock.mockReturnValue(now + 30_000);
         }
         await endLeg(f, first.channel);
-        expect(carrierEnded).toHaveBeenCalledTimes(when === "in_time" ? 1 : 0);
+        expect(
+          carrierEnded.mock.calls.map(([event]) => event.sessionId),
+        ).toEqual(when.startsWith("in_time") ? ["session-1"] : []);
         clock.mockRestore();
-        if (when === "session_has_next_caller") {
-          expect(secondFrameIsSent(f, "session-1")).toBe(true);
+        if (hasNext) {
+          expect(secondFrameIsSent(f, session)).toBe(true);
           await endLeg(f, second.channel);
         }
         await settled(f);
