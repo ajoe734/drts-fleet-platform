@@ -60,11 +60,21 @@ const EVIDENCE_GOVERNANCE_RECOVERY_TIMEOUT_MS = 10_000;
 const MAX_EVIDENCE_GOVERNANCE_STALE_REREADS = 3;
 const MAX_UNCONFIRMED_CANDIDATES_PER_AUDIT_ID = 16;
 const PG_SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
-const PG_UNCERTAIN_COMMIT_SQLSTATES = new Set([
-  "57P01",
-  "57P02",
-  "57P03",
-  "57P05",
+const PG_DEFINITE_PRE_COMMIT_SQLSTATE_PREFIXES = [
+  "22", // Data Exception
+  "23", // Integrity Constraint Violation
+  "28", // Invalid Authorization Specification
+  "42", // Syntax Error or Access Rule Violation
+] as const;
+const PG_DEFINITE_PRE_COMMIT_SQLSTATES = new Set([
+  "0A000", // feature_not_supported
+  "25006", // read_only_sql_transaction
+  "25P02", // in_failed_sql_transaction
+  "40001", // serialization_failure
+  "40002", // transaction_integrity_constraint_violation
+  "40P01", // deadlock_detected
+  "44000", // with_check_option_violation
+  "55P03", // lock_not_available
 ]);
 const ANY_UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -90,10 +100,12 @@ function isDefinitePreCommitWriteRejection(error: unknown): boolean {
   if (!PG_SQLSTATE_PATTERN.test(code)) {
     return false;
   }
-  if (code.startsWith("08") || PG_UNCERTAIN_COMMIT_SQLSTATES.has(code)) {
-    return false;
-  }
-  return true;
+  return (
+    PG_DEFINITE_PRE_COMMIT_SQLSTATES.has(code) ||
+    PG_DEFINITE_PRE_COMMIT_SQLSTATE_PREFIXES.some((prefix) =>
+      code.startsWith(prefix),
+    )
+  );
 }
 
 function normalizeAuditIdKey(auditId: string): string {

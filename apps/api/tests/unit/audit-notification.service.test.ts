@@ -3748,4 +3748,499 @@ describe("AuditNotificationService governance recovery", () => {
         .deletionSuppressed,
     ).toBe(true);
   });
+
+  // Round 7: strict pre-commit write rejection allowlist.
+  // Codes with unknown commit outcome (including 40003, EPIPE, 57*, 58*, XX*, 53*, 08*)
+  // and bare Errors without .code MUST fail closed 503 and reconcile on recovery.
+  const uncertainWriteCases: ReadonlyArray<{
+    label: string;
+    makeError: () => Error;
+  }> = [
+    {
+      label: "40003",
+      makeError: () =>
+        makeCodedError("statement completion unknown", "40003"),
+    },
+    {
+      label: "EPIPE",
+      makeError: () => makeCodedError("write EPIPE", "EPIPE"),
+    },
+    {
+      label: "57014",
+      makeError: () =>
+        makeCodedError("canceling statement due to statement timeout", "57014"),
+    },
+    {
+      label: "57P04",
+      makeError: () => makeCodedError("database dropped", "57P04"),
+    },
+    {
+      label: "58030",
+      makeError: () => makeCodedError("io error", "58030"),
+    },
+    {
+      label: "XX000",
+      makeError: () => makeCodedError("internal error", "XX000"),
+    },
+    {
+      label: "53100",
+      makeError: () => makeCodedError("disk full", "53100"),
+    },
+    {
+      label: "08006",
+      makeError: () => makeCodedError("connection failure", "08006"),
+    },
+    {
+      label: "bare_error",
+      makeError: () => new Error("append rejected"),
+    },
+  ];
+
+  for (const { label, makeError } of uncertainWriteCases) {
+    it(`fails closed 503 on uncertain delayed-commit write error ${label} and recovers once committed (formal hold create)`, async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const t0 = "2026-12-29T10:00:00.000Z";
+      vi.setSystemTime(new Date(t0));
+      const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+      let failOnce = true;
+      let deferredCommit: (() => void) | null = null;
+      let uncertainAuditId = "";
+      const thrown = makeError();
+
+      const fixture = createPoolBackedFixture({
+        includeLoadRecent: true,
+        onInsertDelayedCommit: async (args, commitRow) => {
+          if (args[6] === "evidence_legal_hold" && failOnce) {
+            failOnce = false;
+            uncertainAuditId = String(args[0]).toLowerCase();
+            deferredCommit = commitRow;
+            throw thrown;
+          }
+        },
+      });
+
+      const service = new AuditNotificationService(fixture.repository);
+      await service.onModuleInit();
+      const controller = new AuditController(service);
+      const selectsBefore = fixture.getGovernanceSelectCount();
+
+      const sendCreate = () =>
+        controller.placeEvidenceLegalHold(
+          makeHoldCommand(subjectId, `CASE-R7-${label}`),
+          PLATFORM_IDENTITY,
+          `req-r7-${label}`,
+        );
+
+      await expect(sendCreate()).rejects.toBe(thrown);
+      // Confirmation SELECT MUST execute for uncertain error codes.
+      expect(fixture.getGovernanceSelectCount()).toBe(selectsBefore + 1);
+      expect(uncertainAuditId).not.toBe("");
+      expect(() =>
+        service.getEvidenceSubjectGovernance("audit_log", subjectId),
+      ).toThrowError(
+        expect.objectContaining({
+          status: 503,
+          code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+        }),
+      );
+
+      vi.setSystemTime(new Date("2026-12-29T10:00:02.000Z"));
+      expect(await service.recoverEvidenceGovernance()).toBe(false);
+      await expect(sendCreate()).rejects.toMatchObject({
+        status: 503,
+        code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+      });
+      expect(
+        fixture.stored.filter(
+          (row) => row.resourceType === "evidence_legal_hold",
+        ),
+      ).toHaveLength(0);
+
+      deferredCommit!();
+      vi.setSystemTime(new Date("2026-12-29T10:00:10.000Z"));
+      expect(await service.recoverEvidenceGovernance()).toBe(true);
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(true);
+      expect(service.listEvidenceLegalHolds()).toHaveLength(1);
+      const listedMatches = controller
+        .listAuditLogs(PLATFORM_IDENTITY)
+        .data.items.filter(
+          (row) => row.auditId.toLowerCase() === uncertainAuditId,
+        );
+      expect(listedMatches).toHaveLength(1);
+      expect(listedMatches[0]?.createdAt).toBe(t0);
+
+      await expect(sendCreate()).rejects.toMatchObject({
+        status: 409,
+        code: "EVIDENCE_LEGAL_HOLD_ALREADY_ACTIVE",
+      });
+      expect(
+        fixture.stored.filter(
+          (row) => row.resourceType === "evidence_legal_hold",
+        ),
+      ).toHaveLength(1);
+
+      const restarted = new AuditNotificationService(fixture.repository);
+      await restarted.onModuleInit();
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId),
+      ).toEqual(
+        restarted.getEvidenceSubjectGovernance("audit_log", subjectId),
+      );
+    });
+  }
+
+  for (const code of ["40003", "EPIPE"] as const) {
+    for (const entity of ["hold", "exception"] as const) {
+      const expectedResourceType =
+        entity === "hold"
+          ? "evidence_legal_hold"
+          : "evidence_deletion_exception";
+      const duplicateCode =
+        entity === "hold"
+          ? "EVIDENCE_LEGAL_HOLD_ALREADY_ACTIVE"
+          : "EVIDENCE_DELETION_EXCEPTION_ALREADY_ACTIVE";
+      const terminalDuplicateCode =
+        entity === "hold"
+          ? "EVIDENCE_LEGAL_HOLD_ALREADY_RELEASED"
+          : "EVIDENCE_DELETION_EXCEPTION_NOT_ACTIVE";
+
+      it(`fails closed 503 on uncertain delayed-commit ${code} for formal ${entity} terminal command and recovers once committed`, async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        const t0 = "2026-12-29T10:10:00.000Z";
+        vi.setSystemTime(new Date(t0));
+        const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+        let failTerminalOnce = true;
+        let deferredCommit: (() => void) | null = null;
+        let terminalAuditId = "";
+
+        const fixture = createPoolBackedFixture({
+          includeLoadRecent: true,
+          onInsertDelayedCommit: async (args, commitRow) => {
+            const isTerminal =
+              args[5] === "release_evidence_legal_hold" ||
+              args[5] === "resolve_evidence_deletion_exception";
+            if (isTerminal && failTerminalOnce) {
+              failTerminalOnce = false;
+              terminalAuditId = String(args[0]).toLowerCase();
+              deferredCommit = commitRow;
+              throw makeCodedError(`uncertain ${code}`, code);
+            }
+          },
+        });
+
+        const service = new AuditNotificationService(fixture.repository);
+        await service.onModuleInit();
+        const controller = new AuditController(service);
+
+        const entityId =
+          entity === "hold"
+            ? (
+                await controller.placeEvidenceLegalHold(
+                  makeHoldCommand(subjectId, `CASE-R7-TERM-${code}`),
+                  PLATFORM_IDENTITY,
+                  `req-r7-term-create-${code}`,
+                )
+              ).data.holdId
+            : (
+                await controller.registerEvidenceDeletionException(
+                  makeExceptionCommand(subjectId, `REQ-R7-TERM-${code}`),
+                  PLATFORM_IDENTITY,
+                  `req-r7-term-create-${code}`,
+                )
+              ).data.exceptionId;
+
+        const tTerminal = "2026-12-29T10:10:01.000Z";
+        vi.setSystemTime(new Date(tTerminal));
+        const sendTerminal = () =>
+          entity === "hold"
+            ? controller.releaseEvidenceLegalHold(
+                entityId,
+                { releaseReason: "close" },
+                PLATFORM_IDENTITY,
+                `req-r7-term-close-${code}`,
+              )
+            : controller.resolveEvidenceDeletionException(
+                entityId,
+                { resolutionNote: "close" },
+                PLATFORM_IDENTITY,
+                `req-r7-term-close-${code}`,
+              );
+
+        const selectsBefore = fixture.getGovernanceSelectCount();
+        await expect(sendTerminal()).rejects.toThrow(`uncertain ${code}`);
+        expect(fixture.getGovernanceSelectCount()).toBe(selectsBefore + 1);
+        expect(() =>
+          service.getEvidenceSubjectGovernance("audit_log", subjectId),
+        ).toThrowError(
+          expect.objectContaining({
+            status: 503,
+            code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+          }),
+        );
+        vi.setSystemTime(new Date("2026-12-29T10:10:03.000Z"));
+        expect(await service.recoverEvidenceGovernance()).toBe(false);
+        await expect(sendTerminal()).rejects.toMatchObject({
+          status: 503,
+          code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+        });
+
+        deferredCommit!();
+        vi.setSystemTime(new Date("2026-12-29T10:10:10.000Z"));
+        expect(await service.recoverEvidenceGovernance()).toBe(true);
+        expect(
+          service.getEvidenceSubjectGovernance("audit_log", subjectId)
+            .deletionSuppressed,
+        ).toBe(false);
+        const listedMatches = controller
+          .listAuditLogs(PLATFORM_IDENTITY)
+          .data.items.filter(
+            (row) => row.auditId.toLowerCase() === terminalAuditId,
+          );
+        expect(listedMatches).toHaveLength(1);
+        expect(listedMatches[0]?.createdAt).toBe(tTerminal);
+        await expect(sendTerminal()).rejects.toMatchObject({
+          status: 409,
+          code: terminalDuplicateCode,
+        });
+      });
+
+      it(`immediately confirms authoritative state after post-commit ${code} on formal ${entity} create command`, async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        const t0 = "2026-12-29T10:15:00.000Z";
+        vi.setSystemTime(new Date(t0));
+        const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+        let failOnce = true;
+        let committedAuditId = "";
+
+        const fixture = createPoolBackedFixture({
+          includeLoadRecent: true,
+          onInsertResponse: async (args, rowCount) => {
+            if (args[6] === expectedResourceType && rowCount === 1 && failOnce) {
+              failOnce = false;
+              committedAuditId = String(args[0]).toLowerCase();
+              throw makeCodedError(`post-commit ${code}`, code);
+            }
+          },
+        });
+
+        const service = new AuditNotificationService(fixture.repository);
+        await service.onModuleInit();
+        const controller = new AuditController(service);
+        const selectsBefore = fixture.getGovernanceSelectCount();
+
+        const sendCreate = () =>
+          entity === "hold"
+            ? controller.placeEvidenceLegalHold(
+                makeHoldCommand(subjectId, `CASE-R7-POST-${code}`),
+                PLATFORM_IDENTITY,
+                `req-r7-post-${code}`,
+              )
+            : controller.registerEvidenceDeletionException(
+                makeExceptionCommand(subjectId, `REQ-R7-POST-${code}`),
+                PLATFORM_IDENTITY,
+                `req-r7-post-${code}`,
+              );
+
+        await expect(sendCreate()).rejects.toThrow(`post-commit ${code}`);
+        expect(fixture.getGovernanceSelectCount()).toBe(selectsBefore + 1);
+        expect(
+          service.getEvidenceSubjectGovernance("audit_log", subjectId)
+            .deletionSuppressed,
+        ).toBe(true);
+        const listedMatches = controller
+          .listAuditLogs(PLATFORM_IDENTITY)
+          .data.items.filter(
+            (row) => row.auditId.toLowerCase() === committedAuditId,
+          );
+        expect(listedMatches).toHaveLength(1);
+        expect(listedMatches[0]?.createdAt).toBe(t0);
+        await expect(sendCreate()).rejects.toMatchObject({
+          status: 409,
+          code: duplicateCode,
+        });
+        expect(
+          fixture.stored.filter(
+            (row) => row.resourceType === expectedResourceType,
+          ),
+        ).toHaveLength(1);
+      });
+    }
+
+    for (const entrypoint of ["recordAuditLogAsync", "recordAuditLog"] as const) {
+      it(`fails closed 503 on uncertain delayed-commit ${code} via ${entrypoint} and recovers once committed`, async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        const t0 = "2026-12-29T10:20:00.000Z";
+        const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+        const { expectedResourceType, seededEvent, eventInput } =
+          await seedGovernanceEventInput("hold", subjectId, t0);
+
+        let failOnce = true;
+        let deferredCommit: (() => void) | null = null;
+        let uncertainAuditId = "";
+        const insertFailed = createDeferred<void>();
+
+        const fixture = createPoolBackedFixture({
+          includeLoadRecent: true,
+          onInsertDelayedCommit: async (args, commitRow) => {
+            if (args[6] === expectedResourceType && failOnce) {
+              failOnce = false;
+              uncertainAuditId = String(args[0]).toLowerCase();
+              deferredCommit = commitRow;
+              insertFailed.resolve();
+              throw makeCodedError(`uncertain ${code}`, code);
+            }
+          },
+        });
+
+        const service = new AuditNotificationService(fixture.repository);
+        await service.onModuleInit();
+        const controller = new AuditController(service);
+
+        if (entrypoint === "recordAuditLogAsync") {
+          await expect(service.recordAuditLogAsync(eventInput)).rejects.toThrow(
+            `uncertain ${code}`,
+          );
+        } else {
+          service.recordAuditLog(eventInput);
+          await insertFailed.promise;
+          await flushMicrotasks();
+        }
+        expect(deferredCommit).not.toBeNull();
+        expect(() =>
+          service.getEvidenceSubjectGovernance("audit_log", subjectId),
+        ).toThrowError(
+          expect.objectContaining({
+            status: 503,
+            code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+          }),
+        );
+        expect(await service.recoverEvidenceGovernance()).toBe(false);
+
+        deferredCommit!();
+        vi.setSystemTime(new Date("2026-12-29T10:20:05.000Z"));
+        expect(await service.recoverEvidenceGovernance()).toBe(true);
+        expect(
+          service.getEvidenceSubjectGovernance("audit_log", subjectId)
+            .deletionSuppressed,
+        ).toBe(true);
+        expect(
+          controller.listEvidenceLegalHolds().data.items.map((h) => h.holdId),
+        ).toEqual([seededEvent.resourceId]);
+        const listedMatches = controller
+          .listAuditLogs(PLATFORM_IDENTITY)
+          .data.items.filter(
+            (row) => row.auditId.toLowerCase() === uncertainAuditId,
+          );
+        expect(listedMatches).toHaveLength(1);
+        expect(listedMatches[0]?.createdAt).toBe(t0);
+      });
+    }
+  }
+
+  const definitePreCommitCases: ReadonlyArray<{
+    label: string;
+    makeError: () => Error;
+  }> = [
+    {
+      label: "40001",
+      makeError: () => makeCodedError("serialization failure", "40001"),
+    },
+    {
+      label: "40002",
+      makeError: () =>
+        makeCodedError("transaction integrity constraint violation", "40002"),
+    },
+    {
+      label: "40P01",
+      makeError: () => makeCodedError("deadlock detected", "40P01"),
+    },
+    {
+      label: "23503",
+      makeError: () => makeCodedError("foreign key violation", "23503"),
+    },
+    {
+      label: "23505",
+      makeError: () => makeCodedError("unique violation", "23505"),
+    },
+    {
+      label: "22P02",
+      makeError: () => makeCodedError("invalid text representation", "22P02"),
+    },
+    {
+      label: "42501",
+      makeError: () => makeCodedError("insufficient privilege", "42501"),
+    },
+    {
+      label: "25006",
+      makeError: () => makeCodedError("read only sql transaction", "25006"),
+    },
+    {
+      label: "ECONNREFUSED",
+      makeError: () => makeCodedError("connect ECONNREFUSED", "ECONNREFUSED"),
+    },
+    {
+      label: "ApiRequestError_400",
+      makeError: () =>
+        new ApiRequestError(400, "INVALID_AUDIT_RECORD", "bad payload"),
+    },
+  ];
+
+  for (const { label, makeError } of definitePreCommitCases) {
+    it(`treats ${label} as definite pre-commit rejection without extra confirmation SELECT and allows immediate retry`, async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-29T10:30:00.000Z"));
+      const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+      let rejectOnce = true;
+      const thrown = makeError();
+
+      const fixture = createPoolBackedFixture({
+        includeLoadRecent: true,
+        onInsert: async (args) => {
+          if (args[6] === "evidence_legal_hold" && rejectOnce) {
+            rejectOnce = false;
+            throw thrown;
+          }
+        },
+      });
+
+      const service = new AuditNotificationService(fixture.repository);
+      await service.onModuleInit();
+      const controller = new AuditController(service);
+      const selectsBefore = fixture.getGovernanceSelectCount();
+
+      const sendCreate = () =>
+        controller.placeEvidenceLegalHold(
+          makeHoldCommand(subjectId, `CASE-R7-DEF-${label}`),
+          PLATFORM_IDENTITY,
+          `req-r7-def-${label}`,
+        );
+
+      await expect(sendCreate()).rejects.toBe(thrown);
+      expect(fixture.getGovernanceSelectCount()).toBe(selectsBefore);
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(false);
+      expect(service.listEvidenceLegalHolds()).toEqual([]);
+
+      const created = await sendCreate();
+      expect(created.data.status).toBe("active");
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(true);
+      await expect(sendCreate()).rejects.toMatchObject({
+        status: 409,
+        code: "EVIDENCE_LEGAL_HOLD_ALREADY_ACTIVE",
+      });
+      expect(
+        fixture.stored.filter(
+          (row) => row.resourceType === "evidence_legal_hold",
+        ),
+      ).toHaveLength(1);
+    });
+  }
 });
