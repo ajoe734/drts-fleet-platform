@@ -5764,9 +5764,14 @@ test(journeyName, async ({ browser, request }) => {
     const ownReferralSessionForCleanup = referralSessionId;
     if (ownReferralSessionForCleanup)
       await cleanup("own-Referral-session-self-revoked", async () => {
-        await call("referralApi", "/api/auth/sessions/revoke", {
+        // PARTNER_INGRESS_HANDOFF_EXPIRES_IN is a hard 15m TTL; long full-journey
+        // runs can exceed 15m before finalization, in which case the referral
+        // token/session has already naturally expired (401) and the subsequent
+        // /api/auth/session readback still verifies the session is inactive.
+        await tx.call("referralApi", "/api/auth/sessions/revoke", {
           method: "POST",
           body: { sessionId: ownReferralSessionForCleanup },
+          expected: [200, 201, 401],
         });
         const inactive = await tx.call("referralApi", "/api/auth/session", {
           expected: [200, 401],
