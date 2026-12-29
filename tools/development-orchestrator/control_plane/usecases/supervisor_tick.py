@@ -188,8 +188,11 @@ class SupervisorTickRunner:
         if not self._save(config, state, options):
             return TickResult(changed, False, focus_mode, ())
 
+        # A failed sync can mutate the working copy in place. Keep the
+        # committed receipts independent of both the original and reloaded state.
         receipts = {
-            key: worker for key, worker in state["workers"].items() if is_terminal_worker(worker)
+            key: deepcopy(worker)
+            for key, worker in state["workers"].items() if is_terminal_worker(worker)
         }
 
         def reload_snapshot() -> dict[str, Any]:
@@ -200,7 +203,8 @@ class SupervisorTickRunner:
             # The repository prunes settled attempts on load. Keep this
             # poll's receipts available through dispatch and finalization.
             for key, worker in receipts.items():
-                latest["workers"].setdefault(key, worker)
+                if key not in latest["workers"]:
+                    latest["workers"][key] = deepcopy(worker)
             return latest
 
         try:
