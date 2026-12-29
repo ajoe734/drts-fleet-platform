@@ -80,4 +80,8 @@ DEV-7 的開發 VM 證據沿用主工作區 `.local/voice-3502-continue-20261226
 
 兩個座席檔的路徑比對失敗時仍列待解，避免錯誤識別碼落入通用 PBX 規則。逐處檢查同檔的其他呼叫。合成輸入集中在既有 `examples`，保留測試資料與掃描條件本身的引用。重跑時先在同一基線對照新舊報告，再掃描候選本身，將測試與掃描器新增的引用分開列帳。語法檢查採保守比對，運算式改寫後可能需要重新判讀。
 
+#4967 合併後複驗發現，改用 `alternateApi: api`、`api = send()` 或 `otherGate: gate` 時，原檢查器仍接受 POST。[呼叫端](../../e2e/voice-audio/asterisk/isolated/run.mjs) 具名匯入同步函式 `createSeatProbe`，傳入含 `api`、`gate` 的物件。檢查器要求該函式只接收一個物件解構參數，欄位須為不重複的同名簡寫，無預設值或剩餘參數。變更綁定只會使 POST 列為 `test_dependency`，閘道的 `MEDIA_ACK` 仍獨立判讀。
+
+核對 POST 時也檢查外層函式及 `signal` 內的宣告和寫入，涵蓋兩個外層欄位、`session`、`handoff`、`capability` 與請求用到的全域名稱。外層初始化可能在 `signal` 宣告後才執行，因此兩個函式本體都會檢查。巢狀函式的區域宣告不影響判讀，但對同名目標的寫入仍保守列待解。這項靜態檢查不推算執行順序或追蹤任意別名。`MEDIA_ACK`、`response`、`ACK_PATH` 和 `ROWS` 均須為單一 `const` 宣告，`await using` 不符合。
+
 開發 VM 的重現指令、版本、逐筆差異及去識別雜湊見主工作區 `.local/voice-closeout-20261226/dec29/control-and-speech/d1-current/VCS-RELEASE-001-DEV-8/`。合併後以實際 merge SHA 和獨立取得的 `--expect` 重跑。結果只涵蓋靜態引用，無法證明整個 VA-A03、D2 live、D3 或發布驗收通過。
