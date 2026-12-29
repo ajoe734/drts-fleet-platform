@@ -42,13 +42,18 @@ import {
 } from "./provider-trace.mjs";
 import { createApiObserverCore } from "../../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import {
+  B01_POLICY,
+  B01_REJECT_POLICY,
   B02_PICKUP_TIME,
   B03_PICKUP_TIME,
   DEV4_CASES,
   DEV4_FINAL_SPEND_MICROS,
+  DEV4_POLICY,
   DEV4_TASK_MAX_BUDGET_USD,
+  DEV5_POLICY,
   MIN_TAIPEI_MIDNIGHT_MARGIN_MS,
   SCHEDULED_DISPATCH_EXPECTATIONS,
+  SCENARIO_POLICIES,
   TASK_MAX_BUDGET_USD,
   profile,
   phrases,
@@ -65,6 +70,7 @@ import {
   msUntilTaipeiMidnight,
   nextTurn,
   answerQuestion,
+  policyForScenario,
   scheduledDispatchExpectation,
   tomorrowTaipeiSlot,
   usageSample,
@@ -79,6 +85,7 @@ import {
   unmeteredConsentMicros,
   unmeteredJudgmentMicros,
 } from "./policy.mjs";
+import { sanitizeCallSnapshot } from "./supervise.mjs";
 import {
   DEV4_ARCHIVED_LAST_RUN,
   DEV4_ARCHIVED_SPEND_MICROS,
@@ -665,8 +672,13 @@ test("branch on actual question, never on a verbal request to confirm alone", ()
     () => nextTurn({ ...args, history: ["pickup", "pickup", "pickup"] }),
     /loop/,
   );
+  assert.equal(DEV4_POLICY.maxTurns, 10);
   assert.throws(
-    () => nextTurn({ ...args, history: Array(maxTurns).fill("request") }),
+    () =>
+      nextTurn({
+        ...args,
+        history: Array(DEV4_POLICY.maxTurns).fill("request"),
+      }),
     /turn_limit/,
   );
 });
@@ -4927,10 +4939,7 @@ test("a receipt becomes the script of its model, with the recorded order, choice
 });
 
 test("one judgment socket is allowed for each answer and no more", () => {
-  assert.equal(
-    maxConnections,
-    2 + maxRepeatedAnswers + maxReadbackCorrections,
-  );
+  assert.equal(maxConnections, 2 + maxRepeatedAnswers + maxReadbackCorrections);
   const messages = [];
   class Socket extends EventTarget {}
   const Observed = observeVertex(Socket, {
@@ -8100,7 +8109,11 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
   const b02Slot = "2026-12-27T06:30:00+08:00";
   const silence = Buffer.alloc(160, 0xff);
   const tone = Buffer.alloc(160, 0x10);
-  const runConverseScenario = async ({ firstSlot, secondSlot, secondDecisionRole = "confirmation" }) => {
+  const runConverseScenario = async ({
+    firstSlot,
+    secondSlot,
+    secondDecisionRole = "confirmation",
+  }) => {
     let marker = 1;
     let callPhase = "await_first_readback";
     const queue = [];
@@ -8126,7 +8139,9 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
     const playback = { drained: true };
     const bridge = {
       ariServer: {
-        core: { getMediaAudioSummary: () => ({ buffering_markers_count: marker }) },
+        core: {
+          getMediaAudioSummary: () => ({ buffering_markers_count: marker }),
+        },
       },
     };
     const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
@@ -8141,16 +8156,30 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
         if (callPhase === "await_first_readback" && report.turns.length === 1) {
           marker = 2;
           callPhase = "reject_sent";
-        } else if (callPhase === "reject_sent" && report.turns.at(-1)?.branch === "reject") {
+        } else if (
+          callPhase === "reject_sent" &&
+          report.turns.at(-1)?.branch === "reject"
+        ) {
           callPhase = "invalidated";
           live.completed += 1;
           rx.count += 5;
           live.armed = null;
-        } else if (callPhase === "invalidated" && report.turns.at(-1)?.branch === "b02_timing") {
+        } else if (
+          callPhase === "invalidated" &&
+          report.turns.at(-1)?.branch === "b02_timing"
+        ) {
           callPhase = "await_second_readback";
           marker = 3;
-          live.armed = { session: "s1", confirmation: "cf2", sequence: 2, generation: 1 };
-        } else if (callPhase === "await_second_readback" && report.turns.at(-1)?.branch === "confirm") {
+          live.armed = {
+            session: "s1",
+            confirmation: "cf2",
+            sequence: 2,
+            generation: 1,
+          };
+        } else if (
+          callPhase === "await_second_readback" &&
+          report.turns.at(-1)?.branch === "confirm"
+        ) {
           callPhase = "consumed";
           live.decision = {
             role: secondDecisionRole,
@@ -8188,9 +8217,17 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
           order_id: null,
         };
         if (callPhase === "await_first_readback" && report.turns.length === 0) {
-          return { ...base, confirmation_state: "absent", active_confirmation_id: null, state: null };
+          return {
+            ...base,
+            confirmation_state: "absent",
+            active_confirmation_id: null,
+            state: null,
+          };
         }
-        if (callPhase === "await_first_readback" || callPhase === "reject_sent") {
+        if (
+          callPhase === "await_first_readback" ||
+          callPhase === "reject_sent"
+        ) {
           return {
             ...base,
             confirmation_state: "awaiting_answer",
@@ -8271,10 +8308,15 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
         listen,
         lifecycle: { b02PickupAt: b02Slot },
       });
-      if (!secondSlot || (secondSlot.timing !== "scheduled" || secondSlot.pickup_at !== b02Slot)) {
+      if (
+        !secondSlot ||
+        secondSlot.timing !== "scheduled" ||
+        secondSlot.pickup_at !== b02Slot
+      ) {
         await assert.rejects(
           done,
-          (err) => err.name === "TimeoutError" || err.cause?.name === "TimeoutError",
+          (err) =>
+            err.name === "TimeoutError" || err.cause?.name === "TimeoutError",
         );
       } else {
         await done;
@@ -8316,7 +8358,12 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
     tx: { audible: 10 },
     rx: { audible: 10, lost: false, packets: 15 },
     forwarded: 15,
-    playback: { ...recoveredRun.report.playback, received_frames: 15, confirmation_sha256: "cf", proposal_sha256: "pr" },
+    playback: {
+      ...recoveredRun.report.playback,
+      received_frames: 15,
+      confirmation_sha256: "cf",
+      proposal_sha256: "pr",
+    },
     answers: { given: 1, answers: [{ start_ms: 1 }] },
     turns: [
       { branch: "b02_request", after_rx_packets: 0 },
@@ -8331,32 +8378,65 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
     diagnostics: {
       connections_by_role: { dialogue: 1, confirmation: 2 },
       tool_calls: [
-        { tool: "respond_to_confirmation", accepted: true, role: "confirmation", socket: 3, decision: "confirm" },
+        {
+          tool: "respond_to_confirmation",
+          accepted: true,
+          role: "confirmation",
+          socket: 3,
+          decision: "confirm",
+        },
       ],
       location_calls: [
-        { tool: "prepare_booking", succeeded: true, pickup_ref_selected: true, dropoff_ref_selected: true },
+        {
+          tool: "prepare_booking",
+          succeeded: true,
+          pickup_ref_selected: true,
+          dropoff_ref_selected: true,
+        },
       ],
     },
     api: [
       { kind: "pbx_admission", status_code: 201 },
-      ...["resolve_location", "prepare_booking", "present_confirmation", "respond_to_confirmation"].map((tool_name) => ({
+      ...[
+        "resolve_location",
+        "prepare_booking",
+        "present_confirmation",
+        "respond_to_confirmation",
+      ].map((tool_name) => ({
         tool_name,
         session_sha256: "sess",
         outcome: "ok",
       })),
     ],
-    tools: ["resolve_location", "prepare_booking", "present_confirmation", "respond_to_confirmation"].map((toolName) => ({
+    tools: [
+      "resolve_location",
+      "prepare_booking",
+      "present_confirmation",
+      "respond_to_confirmation",
+    ].map((toolName) => ({
       kind: "tool_call",
       toolName,
     })),
     recording: { verified: true },
-    settlement: { recording: "completed", dispatch: "completed", order_bound: true },
+    settlement: {
+      recording: "completed",
+      dispatch: "completed",
+      order_bound: true,
+    },
     consent: { connections: 0 },
     protocol_observed: true,
     usage: [{ socket: 1, input: 1, output: 1, total: 2, micros: 15 }],
     budget_stop: false,
     collector_errors: 0,
-    counts: { orders: 1, jobs: 1, assignments: 1, tasks: 1, dispatch: 1, receipts: 1, consumed: 1 },
+    counts: {
+      orders: 1,
+      jobs: 1,
+      assignments: 1,
+      tasks: 1,
+      dispatch: 1,
+      receipts: 1,
+      consumed: 1,
+    },
     booking: {
       timing_mode: "scheduled",
       dispatch_semantics: "reservation",
@@ -8403,4 +8483,320 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
     ["b02_request", "reject", "b02_timing"],
   );
   assert.equal(stuckRun.live.decision, undefined);
+});
+
+test("cross-scenario policies strictly separate B01, B01-reject, and DEV-5 limits, connections, corrections, and budgets", () => {
+  // 1. Policy invariants
+  assert.equal(B01_POLICY, SCENARIO_POLICIES.B01);
+  assert.equal(B01_REJECT_POLICY, SCENARIO_POLICIES["B01-reject"]);
+  assert.throws(() => policyForScenario("unknown"), /invalid_case/);
+  assert.throws(() => policyForScenario("toString"), /invalid_case/);
+  assert.throws(() => policyForScenario(undefined), /invalid_case/);
+
+  for (const scenario of ["B01", "B01-reject"]) {
+    const p = policyForScenario(scenario);
+    assert.equal(p.suite, "dev4");
+    assert.deepEqual(p.cases, ["B01", "B01-reject"]);
+    assert.equal(p.maxCallsPerRun, 2);
+    assert.equal(p.maxTurns, 10);
+    assert.equal(p.maxCallMs, 235_000);
+    assert.equal(p.pardonLimit, 2);
+    assert.equal(p.maxRepeatedAnswers, 2);
+    assert.equal(p.maxReadbackCorrections, 0);
+    assert.equal(p.maxConfirmationConnections, 3);
+    assert.equal(p.maxConnections, 4);
+    assert.equal(p.maxConsentConnections, 1);
+    assert.equal(p.perCallConnections, 5);
+    assert.equal(p.pairConnections, 10);
+    assert.equal(p.taskMaxBudgetUsd, 8.0);
+    assert.equal(p.finalSpendMicros, 4_690_760);
+    assert.equal(p.transferableToSip, false);
+  }
+  assert.equal(DEV4_POLICY.taskMaxBudgetUsdMicros, 8_000_000);
+  assert.equal(DEV5_POLICY.taskMaxBudgetUsdMicros, 5_000_000);
+  assert.equal(DEV5_POLICY.maxCallsPerRun, 6);
+  assert.equal(DEV5_POLICY.maxTurns, 14);
+  assert.equal(DEV5_POLICY.maxCallMs, 355_000);
+  assert.equal(DEV5_POLICY.maxReadbackCorrections, 1);
+  assert.equal(DEV5_POLICY.maxConfirmationConnections, 4);
+  assert.equal(DEV5_POLICY.maxConnections, 5);
+  assert.equal(DEV5_POLICY.maxConsentConnections, 1);
+  assert.equal(DEV5_POLICY.perCallConnections, 6);
+  assert.equal(DEV5_POLICY.transferableToSip, false);
+
+  for (const scenario of ["B03", "C01-B04"]) {
+    const p = policyForScenario(scenario);
+    assert.equal(p.suite, "dev5");
+    assert.equal(p.maxTurns, 14);
+    assert.equal(p.maxCallMs, 355_000);
+    assert.equal(p.maxReadbackCorrections, 0);
+    assert.equal(p.maxConfirmationConnections, 3);
+    assert.equal(p.maxConnections, 4);
+    assert.equal(p.perCallConnections, 5);
+    assert.equal(p.transferableToSip, false);
+  }
+  assert.equal(policyForScenario("B02").maxReadbackCorrections, 1);
+  assert.equal(policyForScenario("B02").maxConnections, 5);
+  assert.equal(policyForScenario("B02").perCallConnections, 6);
+
+  // 2. nextTurn turn limits & readback-correction isolation
+  const openSession = { ...pending.session, confirmation_state: "absent" };
+  for (const scenario of ["B01", "B01-reject"]) {
+    assert.equal(
+      nextTurn({
+        ...pending,
+        scenario,
+        session: openSession,
+        history: Array(9).fill("request"),
+        question: "上車在哪裡",
+      }),
+      "pickup",
+    );
+    assert.throws(
+      () =>
+        nextTurn({
+          ...pending,
+          scenario,
+          session: openSession,
+          history: Array(10).fill("request"),
+          question: "上車在哪裡",
+        }),
+      /turn_limit/,
+    );
+    // B01/B01-reject never enter DEV-5 readback-correction continuation
+    assert.equal(
+      nextTurn({
+        ...pending,
+        scenario,
+        session: {
+          ...pending.session,
+          confirmation_state: "invalidated",
+          active_confirmation_id: null,
+        },
+        corrections: 1,
+        question: "上車在哪裡",
+      }),
+      null,
+    );
+    // Mismatched scheduled timing readback returns null (never "reject" correction)
+    assert.equal(
+      nextTurn({
+        ...pending,
+        scenario,
+        session: { ...pending.session, timing: "scheduled" },
+      }),
+      null,
+    );
+  }
+  for (const scenario of ["B02", "B03", "C01-B04"]) {
+    assert.equal(
+      nextTurn({
+        ...pending,
+        scenario,
+        session: openSession,
+        history: Array(13).fill("request"),
+        question: "上車在哪裡",
+      }),
+      "pickup",
+    );
+    assert.throws(
+      () =>
+        nextTurn({
+          ...pending,
+          scenario,
+          session: openSession,
+          history: Array(14).fill("request"),
+          question: "上車在哪裡",
+        }),
+      /turn_limit/,
+    );
+  }
+  for (const scenario of ["B03", "C01-B04"]) {
+    assert.equal(
+      nextTurn({
+        ...pending,
+        scenario,
+        session: {
+          ...pending.session,
+          confirmation_state: "invalidated",
+          active_confirmation_id: null,
+        },
+        corrections: 1,
+        question: "上車在哪裡",
+      }),
+      null,
+    );
+  }
+
+  // 3. callCost per-scenario connection & consent ceilings
+  const sample = usageSample({ promptTokenCount: 100, totalTokenCount: 120 });
+  const makeUsage = (n) =>
+    Array.from({ length: n }, (_, i) => ({ socket: i + 1, ...sample }));
+  for (const scenario of ["B01", "B01-reject", "B03", "C01-B04"]) {
+    assert.equal(
+      callCost({
+        scenario,
+        connections: 4,
+        usage: makeUsage(4),
+        geo_micros: 0,
+        consent: { connections: 1, usage: [] },
+      }).cost_micros,
+      4 * sample.micros + unmeteredConsentMicros,
+    );
+    assert.throws(
+      () =>
+        callCost({
+          scenario,
+          connections: 5,
+          usage: makeUsage(5),
+          geo_micros: 0,
+        }),
+      /budget_unverified/,
+    );
+    assert.throws(
+      () =>
+        callCost({
+          scenario,
+          connections: 1,
+          usage: makeUsage(1),
+          geo_micros: 0,
+          consent: { connections: 2, usage: [] },
+        }),
+      /budget_unverified/,
+    );
+  }
+  assert.equal(
+    callCost({
+      scenario: "B02",
+      connections: 5,
+      usage: makeUsage(5),
+      geo_micros: 0,
+      consent: { connections: 1, usage: [] },
+    }).cost_micros,
+    5 * sample.micros + unmeteredConsentMicros,
+  );
+  assert.throws(
+    () =>
+      callCost({
+        scenario: "B02",
+        connections: 6,
+        usage: makeUsage(6),
+        geo_micros: 0,
+      }),
+    /budget_unverified/,
+  );
+  assert.throws(
+    () =>
+      callCost({
+        scenario: "B02",
+        connections: 1,
+        usage: makeUsage(1),
+        geo_micros: 0,
+        consent: { connections: 2, usage: [] },
+      }),
+    /budget_unverified/,
+  );
+  assert.throws(
+    () =>
+      callCost({
+        scenario: "unknown",
+        connections: 0,
+        usage: [],
+        geo_micros: 0,
+      }),
+    /budget_unverified/,
+  );
+
+  // 4. observeVertex per-scenario connection & consent stops
+  class DummySocket extends EventTarget {}
+  for (const [scenario, allowed] of [
+    ["B01", 4],
+    ["B01-reject", 4],
+    ["B02", 5],
+    ["B03", 4],
+    ["C01-B04", 4],
+  ]) {
+    const stops = [];
+    const Observed = observeVertex(DummySocket, {
+      endpoint,
+      contracts,
+      scenario,
+      publish: () => {},
+      stop: () => stops.push("stop"),
+    });
+    for (let i = 0; i < allowed; i++) new Observed(endpoint);
+    assert.equal(stops.length, 0, `${scenario} allowed ${allowed}`);
+    new Observed(endpoint);
+    assert.equal(stops.length, 1, `${scenario} stops at ${allowed + 1}`);
+
+    const consentStops = [];
+    const ConsentObserved = observeVertex(DummySocket, {
+      endpoint,
+      contracts,
+      scenario,
+      consent: () => true,
+      publish: () => {},
+      stop: () => consentStops.push("stop"),
+    });
+    new ConsentObserved(endpoint);
+    assert.equal(consentStops.length, 0, `${scenario} allows 1 consent`);
+    new ConsentObserved(endpoint);
+    assert.equal(consentStops.length, 1, `${scenario} stops at 2 consent`);
+  }
+
+  // 5. authorizeBudget per-policy call count & spend caps
+  assert.equal(
+    authorizeBudget(33, 1, 6_000_000, { policy: DEV4_POLICY, callCount: 2 }),
+    6_000_000,
+  );
+  assert.throws(
+    () => authorizeBudget(33, 1, 0, { policy: DEV4_POLICY, callCount: 3 }),
+    /budget_exhausted/,
+  );
+  assert.equal(
+    authorizeBudget(37, 1, 2_250_000, { policy: DEV5_POLICY, callCount: 3 }),
+    2_250_000,
+  );
+  assert.equal(
+    authorizeBudget(37, 1, 0, { policy: DEV5_POLICY, callCount: 6 }),
+    0,
+  );
+  assert.throws(
+    () => authorizeBudget(37, 1, 0, { policy: DEV5_POLICY, callCount: 7 }),
+    /budget_exhausted/,
+  );
+
+  // 6. supervise.mjs sanitizeCallSnapshot enforces scenario-specific maxConnections
+  const b01Clean = sanitizeCallSnapshot({
+    scenario: "B01",
+    connections: 4,
+    usage: [
+      { socket: 4, ...sample },
+      { socket: 5, ...sample },
+    ],
+  });
+  assert.equal(b01Clean.connections, 4);
+  assert.deepEqual(b01Clean.usage, [{ socket: 4, ...sample }]);
+  const b01Over = sanitizeCallSnapshot({
+    scenario: "B01",
+    connections: 5,
+    usage: [],
+  });
+  assert.equal(b01Over.connections, undefined);
+  const b02Clean = sanitizeCallSnapshot({
+    scenario: "B02",
+    connections: 5,
+    usage: [
+      { socket: 5, ...sample },
+      { socket: 6, ...sample },
+    ],
+  });
+  assert.equal(b02Clean.connections, 5);
+  assert.deepEqual(b02Clean.usage, [{ socket: 5, ...sample }]);
+  const b02Over = sanitizeCallSnapshot({
+    scenario: "B02",
+    connections: 6,
+    usage: [],
+  });
+  assert.equal(b02Over.connections, undefined);
 });

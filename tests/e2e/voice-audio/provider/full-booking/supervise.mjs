@@ -19,17 +19,17 @@ import {
   scanObjectForDeniedPatterns,
 } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
+  DEV5_POLICY,
   OBSERVED_DETAIL_STAGES,
   OBSERVED_STAGES,
   allScenarios,
   cases,
   coarseStageFor,
   maxCallsPerRun,
-  maxConnections,
-  maxConsentConnections,
   overallCleanupLimitMs,
   overallJobLimitMs,
   overallShutdownGraceMs,
+  policyForScenario,
   profile,
   runMode,
 } from "./policy.mjs";
@@ -64,7 +64,11 @@ export function resolveOverallLimitMs(
   return Math.min(parsed, cap);
 }
 
-function sanitizeUsageSample(raw, includeSocket = true) {
+function sanitizeUsageSample(
+  raw,
+  includeSocket = true,
+  maxConnectionsLimit = DEV5_POLICY.maxConnections,
+) {
   if (!raw || typeof raw !== "object") return null;
   const { input, output, total, micros, socket } = raw;
   if (
@@ -75,17 +79,20 @@ function sanitizeUsageSample(raw, includeSocket = true) {
   )
     return null;
   if (includeSocket) {
-    if (!isNonNegSafeInt(socket) || socket < 1 || socket > maxConnections)
+    if (!isNonNegSafeInt(socket) || socket < 1 || socket > maxConnectionsLimit)
       return null;
     return { socket, input, output, total, micros };
   }
   return { input, output, total, micros };
 }
 
-function sanitizeConsent(raw) {
+function sanitizeConsent(
+  raw,
+  maxConsentLimit = DEV5_POLICY.maxConsentConnections,
+) {
   if (!raw || typeof raw !== "object") return null;
   const { connections, usage } = raw;
-  if (!isNonNegSafeInt(connections) || connections > maxConsentConnections)
+  if (!isNonNegSafeInt(connections) || connections > maxConsentLimit)
     return null;
   const cleanUsage = Array.isArray(usage)
     ? usage
@@ -127,10 +134,18 @@ export function sanitizeCallerSummary(raw) {
     out.recognizers = raw.recognizers
       .filter((r) => typeof r === "string" && r.length <= 64)
       .slice(0, 4);
-  if (raw.voices && typeof raw.voices === "object" && !Array.isArray(raw.voices)) {
+  if (
+    raw.voices &&
+    typeof raw.voices === "object" &&
+    !Array.isArray(raw.voices)
+  ) {
     const voices = {};
     for (const [voiceKey, voiceVal] of Object.entries(raw.voices)) {
-      if (!/^[A-Z]$/.test(voiceKey) || !voiceVal || typeof voiceVal !== "object")
+      if (
+        !/^[A-Z]$/.test(voiceKey) ||
+        !voiceVal ||
+        typeof voiceVal !== "object"
+      )
         continue;
       const checks = {};
       if (voiceVal.checks && typeof voiceVal.checks === "object") {
@@ -145,7 +160,9 @@ export function sanitizeCallerSummary(raw) {
         }
       }
       voices[voiceKey] = {
-        ...(isNonNegSafeInt(voiceVal.speaker) ? { speaker: voiceVal.speaker } : {}),
+        ...(isNonNegSafeInt(voiceVal.speaker)
+          ? { speaker: voiceVal.speaker }
+          : {}),
         checks,
         takes,
       };
@@ -159,6 +176,9 @@ export function sanitizeCallSnapshot(rawCall, expectedSha) {
   if (!rawCall || typeof rawCall !== "object" || Array.isArray(rawCall))
     return null;
   const out = {};
+  const scenarioPolicy = SCENARIOS_SET.has(rawCall.scenario)
+    ? policyForScenario(rawCall.scenario)
+    : DEV5_POLICY;
   if (SCENARIOS_SET.has(rawCall.scenario)) out.scenario = rawCall.scenario;
   if (typeof rawCall.call_id === "string" && rawCall.call_id.length <= 80)
     out.call_id = rawCall.call_id;
@@ -184,24 +204,34 @@ export function sanitizeCallSnapshot(rawCall, expectedSha) {
   if (isNonNegSafeInt(rawCall.geo_micros)) out.geo_micros = rawCall.geo_micros;
   if (DETAIL_STAGES_SET.has(rawCall.stage)) out.stage = rawCall.stage;
   if (typeof rawCall.passed === "boolean") out.passed = rawCall.passed;
-  if (isNonNegSafeInt(rawCall.connections) && rawCall.connections <= maxConnections)
+  if (
+    isNonNegSafeInt(rawCall.connections) &&
+    rawCall.connections <= scenarioPolicy.maxConnections
+  )
     out.connections = rawCall.connections;
   if (Array.isArray(rawCall.usage)) {
     out.usage = rawCall.usage
-      .map((u) => sanitizeUsageSample(u, true))
+      .map((u) => sanitizeUsageSample(u, true, scenarioPolicy.maxConnections))
       .filter(Boolean)
       .slice(0, 512);
   }
-  const consent = sanitizeConsent(rawCall.consent);
+  const consent = sanitizeConsent(
+    rawCall.consent,
+    scenarioPolicy.maxConsentConnections,
+  );
   if (consent) out.consent = consent;
-  if (isNonNegSafeInt(rawCall.cost_micros)) out.cost_micros = rawCall.cost_micros;
+  if (isNonNegSafeInt(rawCall.cost_micros))
+    out.cost_micros = rawCall.cost_micros;
   if (isNonNegSafeInt(rawCall.usage_upper_micros))
     out.usage_upper_micros = rawCall.usage_upper_micros;
   if (rawCall.budget_stop === true) out.budget_stop = true;
   if (rawCall.unauthorized_mutation === true) out.unauthorized_mutation = true;
   if (rawCall.dispatch_state_changed === true)
     out.dispatch_state_changed = true;
-  if (typeof rawCall.stall_code === "string" && SAFE_CODE_RE.test(rawCall.stall_code))
+  if (
+    typeof rawCall.stall_code === "string" &&
+    SAFE_CODE_RE.test(rawCall.stall_code)
+  )
     out.stall_code = rawCall.stall_code;
   if (isNonNegSafeInt(rawCall.elapsed_ms)) out.elapsed_ms = rawCall.elapsed_ms;
   if (
@@ -215,10 +245,7 @@ export function sanitizeCallSnapshot(rawCall, expectedSha) {
     }
     out.counts = counts;
   }
-  if (
-    rawCall.diagnostics &&
-    typeof rawCall.diagnostics === "object"
-  ) {
+  if (rawCall.diagnostics && typeof rawCall.diagnostics === "object") {
     const diag = {};
     if (Array.isArray(rawCall.diagnostics.codes)) {
       const codes = rawCall.diagnostics.codes
@@ -226,7 +253,10 @@ export function sanitizeCallSnapshot(rawCall, expectedSha) {
         .slice(0, 32);
       if (codes.length > 0) diag.codes = codes;
     }
-    if (rawCall.diagnostics.media_killed === 0 || rawCall.diagnostics.media_killed === 1) {
+    if (
+      rawCall.diagnostics.media_killed === 0 ||
+      rawCall.diagnostics.media_killed === 1
+    ) {
       diag.media_killed = rawCall.diagnostics.media_killed;
     }
     if (Array.isArray(rawCall.diagnostics.unclosed)) {
@@ -321,9 +351,15 @@ function mergeCallSnapshot(prev, next) {
   if (!prev) return next;
   if (!next) return prev;
   const merged = { ...prev, ...next };
-  if (prev.unauthorized_mutation === true || next.unauthorized_mutation === true)
+  if (
+    prev.unauthorized_mutation === true ||
+    next.unauthorized_mutation === true
+  )
     merged.unauthorized_mutation = true;
-  if (prev.dispatch_state_changed === true || next.dispatch_state_changed === true)
+  if (
+    prev.dispatch_state_changed === true ||
+    next.dispatch_state_changed === true
+  )
     merged.dispatch_state_changed = true;
   if (prev.budget_stop === true || next.budget_stop === true)
     merged.budget_stop = true;
@@ -401,7 +437,10 @@ export function createReceiptWriter({
         observe(msg.stage, msg.detail_stage);
       } else if (typeof msg.stage === "string" && STAGES_SET.has(msg.stage)) {
         observe(msg.stage);
-      } else if (typeof msg.stage === "string" && DETAIL_STAGES_SET.has(msg.stage)) {
+      } else if (
+        typeof msg.stage === "string" &&
+        DETAIL_STAGES_SET.has(msg.stage)
+      ) {
         observe(coarseStageFor(msg.stage), msg.stage);
       }
     }
@@ -412,7 +451,8 @@ export function createReceiptWriter({
       if (cleanCaller) caller = cleanCaller;
     }
     if (msg.unauthorized_mutation === true) unauthorizedMutationObserved = true;
-    if (msg.dispatch_state_changed === true) dispatchStateChangedObserved = true;
+    if (msg.dispatch_state_changed === true)
+      dispatchStateChangedObserved = true;
     if (
       isNonNegSafeInt(msg.call_index) &&
       msg.call_index < maxCallsPerRun &&
@@ -509,7 +549,8 @@ export function createReceiptWriter({
     if (terminal) return false;
     if (!closed) return fail("incomplete");
     if (oversized || typeof raw !== "string") return fail("invalid_output");
-    if (Buffer.byteLength(raw, "utf8") > maxBytes) return fail("invalid_output");
+    if (Buffer.byteLength(raw, "utf8") > maxBytes)
+      return fail("invalid_output");
     const trimmed = raw.trim();
     if (!trimmed) return fail("invalid_output");
     const lines = trimmed.split("\n");
@@ -602,7 +643,10 @@ function readProcStat(pid) {
     const raw = readFileSync(`/proc/${pid}/stat`, "utf8");
     const closeIdx = raw.lastIndexOf(")");
     if (closeIdx < 0) return null;
-    const fields = raw.slice(closeIdx + 2).trim().split(/\s+/);
+    const fields = raw
+      .slice(closeIdx + 2)
+      .trim()
+      .split(/\s+/);
     const state = fields[0];
     const pgrp = Number(fields[2]);
     if (!state || !Number.isSafeInteger(pgrp)) return null;
@@ -701,7 +745,11 @@ export async function runBoundedCommand(
 ) {
   const remaining = deadlineAtMs ? deadlineAtMs - Date.now() : 60_000;
   if (remaining <= 0 || signal?.aborted) {
-    return { exitCode: null, timedOut: true, aborted: Boolean(signal?.aborted) };
+    return {
+      exitCode: null,
+      timedOut: true,
+      aborted: Boolean(signal?.aborted),
+    };
   }
   const child = spawn(cmd, args, {
     env,
@@ -774,7 +822,11 @@ export async function stopPostgresCluster({
     { env, deadlineAtMs: fastBudget, graceMs, killWaitMs: 2_000 },
   );
   let pmPid = readPostmasterPid(dataDir);
-  if (fast.exitCode === 0 && pmPid === null && (pmPidBefore === null || !isProcessAlive(pmPidBefore)))
+  if (
+    fast.exitCode === 0 &&
+    pmPid === null &&
+    (pmPidBefore === null || !isProcessAlive(pmPidBefore))
+  )
     return true;
   if (Date.now() < endAt) {
     const immBudget = Math.min(Date.now() + Math.floor(timeoutMs * 0.3), endAt);
@@ -792,7 +844,13 @@ export async function stopPostgresCluster({
   return finalPid === null || !isProcessAlive(finalPid);
 }
 
-async function defaultStartPostgres({ workDir, childTmp, env, deadlineAtMs, signal }) {
+async function defaultStartPostgres({
+  workDir,
+  childTmp,
+  env,
+  deadlineAtMs,
+  signal,
+}) {
   const dataDir = join(workDir, "data");
   const passwordFile = join(workDir, "password");
   const password = randomBytes(24).toString("hex");
@@ -815,7 +873,11 @@ async function defaultStartPostgres({ workDir, childTmp, env, deadlineAtMs, sign
     { env: pgEnv, deadlineAtMs, signal },
   );
   if (initRes.timedOut || initRes.aborted)
-    return { ok: false, reason: initRes.aborted ? "signal" : "overall_limit", dataDir };
+    return {
+      ok: false,
+      reason: initRes.aborted ? "signal" : "overall_limit",
+      dataDir,
+    };
   if (initRes.exitCode !== 0)
     return { ok: false, reason: "postgres_init_failed", dataDir };
 
@@ -832,7 +894,11 @@ async function defaultStartPostgres({ workDir, childTmp, env, deadlineAtMs, sign
     { env: pgEnv, deadlineAtMs, signal, killGroupOnSuccess: false },
   );
   if (startRes.timedOut || startRes.aborted)
-    return { ok: false, reason: startRes.aborted ? "signal" : "overall_limit", dataDir };
+    return {
+      ok: false,
+      reason: startRes.aborted ? "signal" : "overall_limit",
+      dataDir,
+    };
   if (startRes.exitCode !== 0)
     return { ok: false, reason: "postgres_start_failed", dataDir };
 
@@ -842,7 +908,11 @@ async function defaultStartPostgres({ workDir, childTmp, env, deadlineAtMs, sign
     { env: pgEnv, deadlineAtMs, signal },
   );
   if (createRes.timedOut || createRes.aborted)
-    return { ok: false, reason: createRes.aborted ? "signal" : "overall_limit", dataDir };
+    return {
+      ok: false,
+      reason: createRes.aborted ? "signal" : "overall_limit",
+      dataDir,
+    };
   if (createRes.exitCode !== 0)
     return { ok: false, reason: "postgres_createdb_failed", dataDir };
 
@@ -985,7 +1055,11 @@ export async function superviseJob({
     startupUnsettled = pg === unsettled;
     if (pg?.dataDir) dataDir = pg.dataDir;
     if (!pg?.ok) {
-      startError = pg?.reason ?? (overallAbort.signal.aborted ? deadlineReason : "postgres_start_failed");
+      startError =
+        pg?.reason ??
+        (overallAbort.signal.aborted
+          ? deadlineReason
+          : "postgres_start_failed");
       if (overallAbort.signal.aborted) {
         if (!deadlineHit) {
           deadlineHit = true;
@@ -1024,7 +1098,9 @@ export async function superviseJob({
             let pipeSettled = false;
             const onData = (chunk) => {
               if (pipeSettled) return;
-              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+              const buf = Buffer.isBuffer(chunk)
+                ? chunk
+                : Buffer.from(String(chunk));
               if (byteCount + buf.length > maxBytes) {
                 oversized = true;
                 byteCount = maxBytes + 1;
@@ -1064,9 +1140,13 @@ export async function superviseJob({
 
       const abortedDone = new Promise((resolveAbort) => {
         if (overallAbort.signal.aborted) return resolveAbort("abort");
-        overallAbort.signal.addEventListener("abort", () => resolveAbort("abort"), {
-          once: true,
-        });
+        overallAbort.signal.addEventListener(
+          "abort",
+          () => resolveAbort("abort"),
+          {
+            once: true,
+          },
+        );
       });
 
       const first = await Promise.race([
@@ -1113,7 +1193,9 @@ export async function superviseJob({
       if (child?.pid) {
         try {
           const termResult = await killProcessGroup(child.pid, {
-            graceMs: deadlineHit ? shutdownGraceMs : Math.min(shutdownGraceMs, 1_000),
+            graceMs: deadlineHit
+              ? shutdownGraceMs
+              : Math.min(shutdownGraceMs, 1_000),
             killWaitMs: 5_000,
           });
           cleanup.child_tree_cleared = termResult.cleared;

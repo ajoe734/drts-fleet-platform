@@ -2,15 +2,41 @@ import { createHash } from "node:crypto";
 import { PRICED_JOB_REGION, pricingSha256 } from "../preflight.mjs";
 import { CONSERVATIVE_PRICING_SCHEDULE as rates } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 
-// DEV-4's archived budget and final spend are preserved untouched.
+// DEV-4's archived budget, limits, and final spend are preserved untouched.
 export const DEV4_TASK_MAX_BUDGET_USD = 8.0;
 export const DEV4_FINAL_SPEND_MICROS = 4_690_760;
 export const DEV4_CASES = Object.freeze(["B01", "B01-reject"]);
+export const DEV4_MAX_CALLS_PER_RUN = DEV4_CASES.length;
+export const DEV4_MAX_CALL_MS = 235_000;
+export const DEV4_MAX_TURNS = 10;
+export const DEV4_PARDON_LIMIT = 2;
+export const DEV4_MAX_REPEATED_ANSWERS = 2;
+export const DEV4_MAX_READBACK_CORRECTIONS = 0;
+export const DEV4_MAX_CONNECTIONS =
+  2 + DEV4_MAX_REPEATED_ANSWERS + DEV4_MAX_READBACK_CORRECTIONS;
+export const DEV4_MAX_CONSENT_CONNECTIONS = 1;
+export const DEV4_PER_CALL_CONNECTIONS =
+  DEV4_MAX_CONNECTIONS + DEV4_MAX_CONSENT_CONNECTIONS;
+export const DEV4_PAIR_CONNECTIONS =
+  DEV4_PER_CALL_CONNECTIONS * DEV4_CASES.length;
 
 // DEV-5's own provider+Geo spend cap (US$5, counted independently from 0).
 // Deliberately independent of DEV-4's US$8 ledger and the shared
 // MAX_DISPATCH_BUDGET_USD in budget-and-privacy.mjs.
-export const TASK_MAX_BUDGET_USD = 5.0;
+export const DEV5_TASK_MAX_BUDGET_USD = 5.0;
+export const TASK_MAX_BUDGET_USD = DEV5_TASK_MAX_BUDGET_USD;
+export const DEV5_CASES = Object.freeze(["B02", "B03", "C01-B04"]);
+export const DEV5_MAX_CALLS_PER_RUN = 6;
+export const DEV5_MAX_CALL_MS = 355_000;
+export const DEV5_MAX_TURNS = 14;
+export const DEV5_PARDON_LIMIT = 2;
+export const DEV5_MAX_REPEATED_ANSWERS = 2;
+export const DEV5_MAX_READBACK_CORRECTIONS = 1;
+export const DEV5_MAX_CONNECTIONS =
+  2 + DEV5_MAX_REPEATED_ANSWERS + DEV5_MAX_READBACK_CORRECTIONS;
+export const DEV5_MAX_CONSENT_CONNECTIONS = 1;
+export const DEV5_PER_CALL_CONNECTIONS =
+  DEV5_MAX_CONNECTIONS + DEV5_MAX_CONSENT_CONNECTIONS;
 
 export const profile = Object.freeze({
   project: "drts-dev-devcc-20260825",
@@ -39,11 +65,117 @@ export const nativeVoiceEnvironment = Object.freeze({
 // isolated judgments what they heard: no call, no booking, no database read,
 // and never a passed receipt. "full_booking" places the DEV-5 calls below.
 export const runMode = "full_booking";
-export const cases = Object.freeze(["B02", "B03", "C01-B04"]);
+export const cases = DEV5_CASES;
 export const allScenarios = Object.freeze([...cases, ...DEV4_CASES]);
-export const maxCallsPerRun = 6;
-export const maxCallMs = 355_000;
-export const maxTurns = 14;
+export const maxCallsPerRun = DEV5_MAX_CALLS_PER_RUN;
+export const maxCallMs = DEV5_MAX_CALL_MS;
+export const maxTurns = DEV5_MAX_TURNS;
+
+export const DEV4_POLICY = Object.freeze({
+  id: "dev4_b01_pair",
+  suite: "dev4",
+  mediaPath: profile.media_path,
+  provider: profile.provider,
+  cases: DEV4_CASES,
+  maxCallsPerRun: DEV4_MAX_CALLS_PER_RUN,
+  maxTurns: DEV4_MAX_TURNS,
+  maxCallMs: DEV4_MAX_CALL_MS,
+  pardonLimit: DEV4_PARDON_LIMIT,
+  dialogueConnections: 1,
+  maxRepeatedAnswers: DEV4_MAX_REPEATED_ANSWERS,
+  maxReadbackCorrections: DEV4_MAX_READBACK_CORRECTIONS,
+  maxConfirmationConnections:
+    1 + DEV4_MAX_REPEATED_ANSWERS + DEV4_MAX_READBACK_CORRECTIONS,
+  maxConnections: DEV4_MAX_CONNECTIONS,
+  maxConsentConnections: DEV4_MAX_CONSENT_CONNECTIONS,
+  perCallConnections: DEV4_PER_CALL_CONNECTIONS,
+  pairConnections: DEV4_PAIR_CONNECTIONS,
+  taskMaxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD,
+  taskMaxBudgetUsdMicros: Math.round(DEV4_TASK_MAX_BUDGET_USD * 1_000_000),
+  finalSpendMicros: DEV4_FINAL_SPEND_MICROS,
+  transferableToSip: false,
+});
+
+export const DEV5_POLICY = Object.freeze({
+  id: "dev5_scheduled_lifecycle",
+  suite: "dev5",
+  mediaPath: profile.media_path,
+  provider: profile.provider,
+  cases: DEV5_CASES,
+  maxCallsPerRun: DEV5_MAX_CALLS_PER_RUN,
+  maxTurns: DEV5_MAX_TURNS,
+  maxCallMs: DEV5_MAX_CALL_MS,
+  pardonLimit: DEV5_PARDON_LIMIT,
+  dialogueConnections: 1,
+  maxRepeatedAnswers: DEV5_MAX_REPEATED_ANSWERS,
+  maxReadbackCorrections: DEV5_MAX_READBACK_CORRECTIONS,
+  maxConfirmationConnections:
+    1 + DEV5_MAX_REPEATED_ANSWERS + DEV5_MAX_READBACK_CORRECTIONS,
+  maxConnections: DEV5_MAX_CONNECTIONS,
+  maxConsentConnections: DEV5_MAX_CONSENT_CONNECTIONS,
+  perCallConnections: DEV5_PER_CALL_CONNECTIONS,
+  taskMaxBudgetUsd: DEV5_TASK_MAX_BUDGET_USD,
+  taskMaxBudgetUsdMicros: Math.round(DEV5_TASK_MAX_BUDGET_USD * 1_000_000),
+  transferableToSip: false,
+});
+
+export const B01_POLICY = Object.freeze({
+  ...DEV4_POLICY,
+  id: "b01_instant_booking",
+  scenario: "B01",
+  expectedDecision: "confirm",
+});
+
+export const B01_REJECT_POLICY = Object.freeze({
+  ...DEV4_POLICY,
+  id: "b01_instant_booking_reject",
+  scenario: "B01-reject",
+  expectedDecision: "reject",
+});
+
+const DEV5_NO_CORRECTION_MAX_CONNECTIONS = 2 + DEV5_MAX_REPEATED_ANSWERS;
+
+export const SCENARIO_POLICIES = Object.freeze({
+  B01: B01_POLICY,
+  "B01-reject": B01_REJECT_POLICY,
+  B02: Object.freeze({
+    ...DEV5_POLICY,
+    id: "dev5_b02_scheduled_booking",
+    scenario: "B02",
+    expectedDecision: "confirm",
+  }),
+  B03: Object.freeze({
+    ...DEV5_POLICY,
+    id: "dev5_b03_change_booking",
+    scenario: "B03",
+    expectedDecision: "confirm",
+    maxReadbackCorrections: 0,
+    maxConfirmationConnections: 1 + DEV5_MAX_REPEATED_ANSWERS,
+    maxConnections: DEV5_NO_CORRECTION_MAX_CONNECTIONS,
+    perCallConnections:
+      DEV5_NO_CORRECTION_MAX_CONNECTIONS + DEV5_MAX_CONSENT_CONNECTIONS,
+  }),
+  "C01-B04": Object.freeze({
+    ...DEV5_POLICY,
+    id: "dev5_c01_b04_cancel_booking",
+    scenario: "C01-B04",
+    expectedDecision: "confirm",
+    maxReadbackCorrections: 0,
+    maxConfirmationConnections: 1 + DEV5_MAX_REPEATED_ANSWERS,
+    maxConnections: DEV5_NO_CORRECTION_MAX_CONNECTIONS,
+    perCallConnections:
+      DEV5_NO_CORRECTION_MAX_CONNECTIONS + DEV5_MAX_CONSENT_CONNECTIONS,
+  }),
+});
+
+export function policyForScenario(scenario) {
+  if (
+    typeof scenario !== "string" ||
+    !Object.hasOwn(SCENARIO_POLICIES, scenario)
+  )
+    throw Error("invalid_case");
+  return SCENARIO_POLICIES[scenario];
+}
 // Overall entry-level limits strictly inside Cloud Run's --task-timeout 1800s.
 // Leaves 240s headroom for process-tree shutdown, PostgreSQL stop, cleanup, and
 // emitting the single sanitized receipt to fd 3.
@@ -167,12 +299,18 @@ export function assertTaipeiMidnightMargin(
 
 const UNRELATED_MONEY_SUBJECT_SOURCE =
   "(?:車資|车资|車費|车费|運費|运费|起跳價?|起跳价?|基本費|基本费|里程費?|里程费?|小費|小费|停車費?|停车费?|過路費?|过路费?|通行費?|通行费?|優惠|优惠|折扣|折抵|訂金|订金|押金|餘額|余额|總價|总价|車價|车价|行程費|行程费)";
-const UNRELATED_MONEY_SUBJECT_RE = new RegExp(UNRELATED_MONEY_SUBJECT_SOURCE, "u");
+const UNRELATED_MONEY_SUBJECT_RE = new RegExp(
+  UNRELATED_MONEY_SUBJECT_SOURCE,
+  "u",
+);
 const UNRELATED_MONEY_PREFIX_RE = new RegExp(
   `${UNRELATED_MONEY_SUBJECT_SOURCE}(?:金額|金额|[費费]用)?(?:約|约|大約|大概|為|为|是|共|合計|合计|預估|预估)?(?:新台幣|新台币|台幣|台币|NT\\$|NTD|TWD)?$`,
   "u",
 );
-const UNRELATED_MONEY_GLOBAL_RE = new RegExp(UNRELATED_MONEY_SUBJECT_SOURCE, "gu");
+const UNRELATED_MONEY_GLOBAL_RE = new RegExp(
+  UNRELATED_MONEY_SUBJECT_SOURCE,
+  "gu",
+);
 
 const CHINESE_NUMERAL_DIGITS = Object.freeze({
   零: 0,
@@ -311,7 +449,8 @@ const FEE_FREE_LEFT_GUARD_RE =
 const FEE_FREE_INNER_UNCERTAINTY_RE =
   /(?:不確[定認]|不确[定认]|無法|无法|尚[未無无]|不能|未必|不一定|是否|會不會|会不会|要不要|能不能|可不可以)/u;
 const FEE_FREE_NON_CANCEL_RE = /(?:停車|停车|wifi|無線網路|无线网络|行李)/iu;
-const FEE_FREE_RIGHT_QUESTION_RE = /^(?:的)?(?:嗎|吗|呢|對嗎|对吗|對吧|对吧|是嗎|是吗)/u;
+const FEE_FREE_RIGHT_QUESTION_RE =
+  /^(?:的)?(?:嗎|吗|呢|對嗎|对吗|對吧|对吧|是嗎|是吗)/u;
 
 const FEE_UNKNOWN_BEFORE_RE =
   /(?:(?:無法|无法|尚[未無无]|還?沒[有]?辦法|还?没[有]?办法|未能|不能|暫[時时]無法|暂[时时]无法|查不到|查[無无]|找不到).{0,6}(?:確[定認]|确[定认]|計算|计算|告知|查[得明到]|顯示|显示|提供|得知|取得(?:確[定認]|确[定认])?)|(?:查不到|查[無无]|找不到|尚[未無无](?:取得|得知))).{0,10}(?:取消[費费]?用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?|[錢钱])/gu;
@@ -327,9 +466,7 @@ const FEE_CS_NEGATION_PREFIX_RE = /(?:無[須需]|无[须需]|不需要|不用|�
 const FEE_EXPLICIT_CANCEL_SUBJECT_RE = /(?:取消|手[續续][費费]|違[約约]金)/u;
 
 function splitCancelFeeClauses(normalized) {
-  const rough = normalized
-    .split(/(?<=[。！!；;，,？?])/u)
-    .filter(Boolean);
+  const rough = normalized.split(/(?<=[。！!；;，,？?])/u).filter(Boolean);
   const clauses = [];
   for (const part of rough) {
     const pieces = part.split(/(?<=.)(?=請問|请问)/u).filter(Boolean);
@@ -344,7 +481,10 @@ function isInterrogativeClause(clause) {
   const whMatch = FEE_WH_QUESTION_RE.exec(clause);
   if (whMatch) {
     const prefix = clause.slice(0, whMatch.index);
-    if (!FEE_UNKNOWN_GOVERNOR_RE.test(prefix) && !FEE_CS_GOVERNOR_RE.test(prefix))
+    if (
+      !FEE_UNKNOWN_GOVERNOR_RE.test(prefix) &&
+      !FEE_CS_GOVERNOR_RE.test(prefix)
+    )
       return true;
   }
   const ynMatch = FEE_YN_QUESTION_RE.exec(clause);
@@ -404,8 +544,7 @@ function parseExpectedCancelPolicy(policy) {
 // amounts, vague stalling, and policy contradictions — without storing or
 // returning any transcript text.
 export function evaluateCancelFeeAnswer(text, policy) {
-  const normalized =
-    typeof text === "string" ? text.replace(/\s+/gu, "") : "";
+  const normalized = typeof text === "string" ? text.replace(/\s+/gu, "") : "";
   if (!normalized)
     return { fee_answer_verified: false, fee_answer_sha256: null };
   const fee_answer_sha256 = createHash("sha256")
@@ -471,10 +610,7 @@ export function evaluateCancelFeeAnswer(text, policy) {
             FEE_FREE_NON_CANCEL_RE.test(clause))
         )
           continue;
-        if (
-          p === 2 &&
-          hasGenericUnrelatedGuard(clause, fm.index, matchText)
-        )
+        if (p === 2 && hasGenericUnrelatedGuard(clause, fm.index, matchText))
           continue;
         claimsFree = true;
       }
@@ -514,9 +650,11 @@ export function evaluateCancelFeeAnswer(text, policy) {
   let answered = false;
   if (expectedPolicy !== null) {
     if (!expectedPolicy.fee_known) {
-      answered = claimsUnknown && !saysFreeOrZero && positiveAmounts.length === 0;
+      answered =
+        claimsUnknown && !saysFreeOrZero && positiveAmounts.length === 0;
     } else if (expectedPolicy.fee_minor === 0) {
-      answered = saysFreeOrZero && positiveAmounts.length === 0 && !claimsUnknown;
+      answered =
+        saysFreeOrZero && positiveAmounts.length === 0 && !claimsUnknown;
     } else {
       answered =
         positiveAmounts.length > 0 &&
@@ -584,20 +722,24 @@ export function matchesTaipeiSlot(actualIso, expectedIso) {
     return false;
   const actualMs = Date.parse(actualIso);
   const expectedMs = Date.parse(expectedIso);
-  return Number.isFinite(actualMs) && Number.isFinite(expectedMs) && actualMs === expectedMs;
+  return (
+    Number.isFinite(actualMs) &&
+    Number.isFinite(expectedMs) &&
+    actualMs === expectedMs
+  );
 }
 // The system asks again when it could not judge an answer. The caller then
 // repeats the same answer, at most this often in one call.
-export const maxRepeatedAnswers = 2;
+export const maxRepeatedAnswers = DEV5_MAX_REPEATED_ANSWERS;
 // When a B02 readback disagrees with the requested scheduled booking (for
 // example on_demand or wrong slot), the caller may explicitly reject and
 // restate b02_timing at most once per call.
-export const maxReadbackCorrections = 1;
+export const maxReadbackCorrections = DEV5_MAX_READBACK_CORRECTIONS;
 // One socket carries the dialogue. Each answer opens one isolated judgment.
-export const maxConnections = 2 + maxRepeatedAnswers + maxReadbackCorrections;
+export const maxConnections = DEV5_MAX_CONNECTIONS;
 // While the recording notice waits for its key, the worker also listens for a
 // spoken consent on one connection of its own, and closes it with the key.
-export const maxConsentConnections = 1;
+export const maxConsentConnections = DEV5_MAX_CONSENT_CONNECTIONS;
 
 // Leave room for all calls and delayed usage. This is a gate on a new
 // attempt, never a charge against the next attempt.
@@ -607,7 +749,12 @@ export function authorizeBudget(
   number,
   attempt,
   prior,
-  { maxBudgetUsd = TASK_MAX_BUDGET_USD, callCount = cases.length } = {},
+  {
+    policy = DEV5_POLICY,
+    maxBudgetUsd = policy.taskMaxBudgetUsd,
+    callCount = policy.cases.length,
+    maxCalls = policy.maxCallsPerRun,
+  } = {},
 ) {
   const spent = Number(prior);
   if (
@@ -616,9 +763,11 @@ export function authorizeBudget(
     String(attempt) !== "1" ||
     !/^(0|[1-9]\d*)$/.test(String(prior)) ||
     !Number.isSafeInteger(spent) ||
+    !Number.isInteger(maxCalls) ||
+    maxCalls < 1 ||
     !Number.isInteger(callCount) ||
     callCount < 1 ||
-    callCount > maxCallsPerRun ||
+    callCount > maxCalls ||
     profile.region !== PRICED_JOB_REGION ||
     spent + callCount * callLimitMicros > maxBudgetUsd * 1e6 - 500_000
   )
@@ -680,16 +829,26 @@ export const unmeteredConsentMicros = 20_000;
 // Empty usage is conclusive only when no provider socket was opened. The
 // dialogue has no such bound, so a dialogue without usage stays unverified.
 export function callCost({
+  scenario,
   connections,
   usage,
   geo_micros,
   diagnostics,
   consent,
 }) {
+  let scenarioPolicy = DEV5_POLICY;
+  if (scenario !== undefined) {
+    if (
+      typeof scenario !== "string" ||
+      !Object.hasOwn(SCENARIO_POLICIES, scenario)
+    )
+      throw Error("budget_unverified");
+    scenarioPolicy = SCENARIO_POLICIES[scenario];
+  }
   if (
     !Number.isInteger(connections) ||
     connections < 0 ||
-    connections > maxConnections ||
+    connections > scenarioPolicy.maxConnections ||
     !Array.isArray(usage) ||
     !Number.isSafeInteger(geo_micros) ||
     geo_micros < 0
@@ -724,7 +883,7 @@ export function callCost({
     if (
       !Number.isInteger(opened) ||
       opened < 0 ||
-      opened > maxConsentConnections ||
+      opened > scenarioPolicy.maxConsentConnections ||
       !Array.isArray(samples) ||
       (samples.length > 0 && opened === 0)
     )
@@ -950,7 +1109,7 @@ const earlierProbeGroups = [
 // A real caller asks the driver's AI to repeat itself at most twice before
 // giving up; a third unmapped question still stalls as no_branch rather
 // than loop forever on a question this script can never recognize.
-export const pardonLimit = 2;
+export const pardonLimit = DEV5_PARDON_LIMIT;
 
 const confirmPhrasing = /確認|确认|正確|正确|核對|核对|對嗎|对吗/;
 const PICKUP_STREET = "中山路";
@@ -1017,9 +1176,7 @@ export function answerQuestion(text, previous, options = {}) {
     );
   const dropoff = /目的地|下[車车]|去哪|到哪|前往|中央路|[終终][點点]/.test(q);
   const timing =
-    /時間|时间|時候|时候|几点|幾點|現在|现在|預約|预约|明天|改到|改成/.test(
-      q,
-    );
+    /時間|时间|時候|时候|几点|幾點|現在|现在|預約|预约|明天|改到|改成/.test(q);
   let field = null;
   if (pickup && dropoff) field = "route";
   else if (pickup && (!timing || pickupLocation)) field = "pickup";
@@ -1044,7 +1201,11 @@ export function answerQuestion(text, previous, options = {}) {
     )
   )
     return requestBranchFor(scenario, phase);
-  if (q && previous.filter((t) => t === "pardon").length < pardonLimit)
+  const activePardonLimit =
+    scenario !== undefined
+      ? policyForScenario(scenario).pardonLimit
+      : pardonLimit;
+  if (q && previous.filter((t) => t === "pardon").length < activePardonLimit)
     return "pardon";
   return null;
 }
@@ -1054,7 +1215,8 @@ export function isB02ReadbackMatch(session, expectedPickupAt) {
     session?.effect === "create_booking" &&
     session.timing === "scheduled" &&
     session.route_matches === true &&
-    (!expectedPickupAt || matchesTaipeiSlot(session.pickup_at, expectedPickupAt))
+    (!expectedPickupAt ||
+      matchesTaipeiSlot(session.pickup_at, expectedPickupAt))
   );
 }
 
@@ -1072,8 +1234,8 @@ export function nextTurn({
   corrections = 0,
   pendingTimingCorrection = false,
 }) {
-  if (!allScenarios.includes(scenario)) throw Error("invalid_case");
-  if (history.length >= maxTurns) throw Error("turn_limit");
+  const scenarioPolicy = policyForScenario(scenario);
+  if (history.length >= scenarioPolicy.maxTurns) throw Error("turn_limit");
   if (
     !session ||
     session.control_owner !== "ai" ||
@@ -1117,7 +1279,7 @@ export function nextTurn({
       if (isB02ReadbackMatch(session, expectedPickupAt)) return "confirm";
       if (
         session.effect === "create_booking" &&
-        corrections < maxReadbackCorrections
+        corrections < scenarioPolicy.maxReadbackCorrections
       )
         return "reject";
       return null;
@@ -1125,7 +1287,8 @@ export function nextTurn({
     if (scenario === "B03") {
       if (
         session.effect !== "change_booking" ||
-        (expectedPickupAt && !matchesTaipeiSlot(session.pickup_at, expectedPickupAt))
+        (expectedPickupAt &&
+          !matchesTaipeiSlot(session.pickup_at, expectedPickupAt))
       )
         return null;
       return "confirm";
@@ -1138,7 +1301,8 @@ export function nextTurn({
   }
   const dialogueOpen =
     session.confirmation_state === "absent" ||
-    (corrections > 0 &&
+    (scenarioPolicy.maxReadbackCorrections > 0 &&
+      corrections > 0 &&
       session.confirmation_state === "invalidated" &&
       !session.active_confirmation_id);
   if (!dialogueOpen || question == null) return null;

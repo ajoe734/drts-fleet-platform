@@ -34,7 +34,7 @@ import { capture } from "./media.mjs";
 import { paceReturnAudio } from "./playback.mjs";
 import {
   callCost,
-  maxConnections,
+  policyForScenario,
   profile,
   unmeteredJudgmentMicros,
 } from "./policy.mjs";
@@ -421,6 +421,7 @@ async function call(scenario, { judge, ask, chat }) {
       },
       observeVertex(Provider, {
         endpoint,
+        scenario,
         contracts,
         publish,
         stop: () => publish({ stop: true }),
@@ -630,7 +631,9 @@ function check(result, { answers, prompts, sockets, stall }) {
   );
   assert.equal(report.diagnostics.judgments.length, sockets);
   assert.equal(report.connections, 1 + sockets);
-  assert(report.connections <= maxConnections);
+  assert(
+    report.connections <= policyForScenario(report.scenario).maxConnections,
+  );
   // Each answer started only after the caller had heard the prompt before it.
   for (const [i, answer] of report.answers.answers.entries()) {
     assert(answer.start_ms <= answer.end_ms);

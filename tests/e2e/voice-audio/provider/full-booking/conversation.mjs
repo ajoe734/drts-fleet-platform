@@ -6,9 +6,8 @@ import {
   evaluateCancelFeeAnswer,
   isB02ReadbackMatch,
   matchesTaipeiSlot,
-  maxConsentConnections,
-  maxRepeatedAnswers,
   nextTurn,
+  policyForScenario,
   scheduledDispatchExpectation,
 } from "./policy.mjs";
 import { startListening } from "./caller.mjs";
@@ -37,8 +36,7 @@ export function stallCode({ error, session, completed, packets }) {
     return "cancel_fee_not_answered";
   if (error.message === "dispatch_state_changed")
     return "dispatch_state_changed";
-  if (error.message === "unauthorized_mutation")
-    return "unauthorized_mutation";
+  if (error.message === "unauthorized_mutation") return "unauthorized_mutation";
   if (error.message === "unauthorized_preview_confirmation")
     return "unauthorized_preview_confirmation";
   if (session?.dialog === "handoff_wait" || error.message === "handoff")
@@ -156,6 +154,7 @@ export async function converse({
   synthesizeOtp = null,
   onProgress = null,
 }) {
+  const scenarioPolicy = policyForScenario(report.scenario);
   const { readSlot, capturePresentation, publicState } = store;
   const isDev5 =
     report.scenario === "B02" ||
@@ -192,7 +191,8 @@ export async function converse({
   }
   const dialogueOpen = (s) =>
     s?.confirmation_state === "absent" ||
-    (corrections > 0 &&
+    (scenarioPolicy.maxReadbackCorrections > 0 &&
+      corrections > 0 &&
       s?.confirmation_state === "invalidated" &&
       !s.active_confirmation_id);
   // Dialogue turns only. Answers to a summary are listed in live.answers.
@@ -410,7 +410,7 @@ export async function converse({
             prompt.spoken &&
             prompt.spoken_from !== null &&
             audible(rx.since(prompt.spoken_from)) &&
-            correctionAnswers <= maxRepeatedAnswers
+            correctionAnswers <= scenarioPolicy.maxRepeatedAnswers
           ) {
             lastCorrectionPromptId = prompt.id;
             correctionAnswers += 1;
@@ -658,7 +658,7 @@ export async function converse({
         !s ||
         !live.ready ||
         s.voice_session_id !== live.mediaSession ||
-        live.answers.length > maxRepeatedAnswers ||
+        live.answers.length > scenarioPolicy.maxRepeatedAnswers ||
         !quiet()
       )
         return;
@@ -743,7 +743,10 @@ function settledByCaller({
 
 export function verdict(
   report,
-  { dispatchExpectation = scheduledDispatchExpectation, allowRecovered = false } = {},
+  {
+    dispatchExpectation = scheduledDispatchExpectation,
+    allowRecovered = false,
+  } = {},
 ) {
   const { scenario, turns, tx, rx, api, tools, session, counts, answers } =
     report;
@@ -752,6 +755,12 @@ export function verdict(
     report.dispatch_state_changed === true
   )
     return false;
+  let scenarioPolicy;
+  try {
+    scenarioPolicy = policyForScenario(scenario);
+  } catch {
+    return false;
+  }
   if (allowRecovered && scenario !== "B02") return false;
   const answer = answerFor(scenario);
   const isAnswer = ({ branch }) => branch === "confirm" || branch === "reject";
@@ -762,10 +771,9 @@ export function verdict(
     report.corrections === 1 &&
     Number.isInteger(report.correction_answers) &&
     report.correction_answers >= 1 &&
-    report.correction_answers <= 1 + maxRepeatedAnswers;
+    report.correction_answers <= 1 + scenarioPolicy.maxRepeatedAnswers;
   if (allowRecovered && !b02Recovered) return false;
-  const priorTurns =
-    answers?.given >= 1 ? turns.slice(0, -answers.given) : [];
+  const priorTurns = answers?.given >= 1 ? turns.slice(0, -answers.given) : [];
   const lastRejectIdx = priorTurns.reduce(
     (idx, t, i) => (t.branch === "reject" ? i : idx),
     -1,
@@ -815,7 +823,7 @@ export function verdict(
     !!report.playback &&
     // Asking again is allowed, changing the answer or needing a human is not.
     answers?.given >= 1 &&
-    answers.given <= 1 + maxRepeatedAnswers &&
+    answers.given <= 1 + scenarioPolicy.maxRepeatedAnswers &&
     turns.slice(-answers.given).every(({ branch }) => branch === answer) &&
     priorAnswersOk &&
     !handedOver(report) &&
@@ -825,9 +833,15 @@ export function verdict(
     report.diagnostics.connections_by_role.confirmation >=
       (report.decision?.role === "dialogue" ? 0 : 1) &&
     report.diagnostics.connections_by_role.confirmation <=
-      maxConfirmationSockets &&
+      Math.min(
+        maxConfirmationSockets,
+        scenarioPolicy.maxConfirmationConnections,
+      ) &&
     report.connections ===
       1 + report.diagnostics.connections_by_role.confirmation &&
+    report.connections <= scenarioPolicy.maxConnections &&
+    report.connections + (report.consent?.connections ?? 0) <=
+      scenarioPolicy.perCallConnections &&
     settledByCaller(report) &&
     turns.length >= 2 &&
     turns.at(-1).after_rx_packets === report.playback.received_frames &&
@@ -854,7 +868,8 @@ export function verdict(
     // recording was stored, finalized and bound before anything was sent out.
     report.recording?.verified === true &&
     report.settlement?.recording === "completed" &&
-    (report.consent?.connections ?? 0) <= maxConsentConnections &&
+    (report.consent?.connections ?? 0) <=
+      scenarioPolicy.maxConsentConnections &&
     report.protocol_observed &&
     report.usage.length > 0 &&
     !report.budget_stop &&

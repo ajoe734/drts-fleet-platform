@@ -40,6 +40,7 @@ globalThis.WebSocket = observeVertex(WebSocket, {
   readback,
   consent,
   endpoint,
+  scenario: process.env.FULL_BOOKING_SCENARIO || undefined,
   contracts: require("@drts/contracts"),
   publish: (message) => process.send(message),
   stop() {

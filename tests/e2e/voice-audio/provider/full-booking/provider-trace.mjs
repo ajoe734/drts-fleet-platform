@@ -2,9 +2,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
-  maxConnections,
-  maxConsentConnections,
+  DEV5_POLICY,
   phrases,
+  policyForScenario,
   stopMicros,
   usageSample,
 } from "./policy.mjs";
@@ -188,8 +188,18 @@ export const frameOf = async (data) =>
 // the observer waits for a Blob, never a transport listener or send().
 export function observeVertex(
   Socket,
-  { endpoint, contracts, publish, stop, readback, consent = () => false },
+  {
+    endpoint,
+    contracts,
+    publish,
+    stop,
+    readback,
+    consent = () => false,
+    scenario,
+  },
 ) {
+  const scenarioPolicy =
+    scenario !== undefined ? policyForScenario(scenario) : DEV5_POLICY;
   let connections = 0;
   let consents = 0;
   let spend = 0;
@@ -202,8 +212,14 @@ export function observeVertex(
       // Opened for the recording notice, before the conversation. It is no
       // dialogue and no judgment of a summary, so it is metered by itself.
       const forConsent = vertex && consent();
-      if (forConsent && ++consents > maxConsentConnections) stop();
-      if (vertex && !forConsent && ++connections > maxConnections) stop();
+      if (forConsent && ++consents > scenarioPolicy.maxConsentConnections)
+        stop();
+      if (
+        vertex &&
+        !forConsent &&
+        ++connections > scenarioPolicy.maxConnections
+      )
+        stop();
       super(url, options);
       if (!vertex) return;
       if (forConsent) {

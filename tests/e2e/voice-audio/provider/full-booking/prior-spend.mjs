@@ -6,7 +6,9 @@ import { gunzipSync } from "node:zlib";
 import {
   DEV4_CASES,
   DEV4_FINAL_SPEND_MICROS,
+  DEV4_POLICY,
   DEV4_TASK_MAX_BUDGET_USD,
+  DEV5_POLICY,
   authorizeBudget,
   callCost,
   cases,
@@ -104,8 +106,7 @@ export const dev5PinnedRun36 = Object.freeze({
   branch: "gemini/voice-e2e-live-provider-001-dev-5",
   conclusion: "failure",
   micros: 184_427,
-  receipt:
-    "754ee86c2bd4e3813123d28dbc473f290cd0c76dbe363896044007d5f2f32f01",
+  receipt: "754ee86c2bd4e3813123d28dbc473f290cd0c76dbe363896044007d5f2f32f01",
 });
 // DEV-5 authorizes exactly one run number, full branch name and prior spend
 // before cloud authentication. Any merge push or subsequent run stops here.
@@ -708,6 +709,7 @@ export function priorSpend(
       env.GITHUB_RUN_NUMBER,
       env.GITHUB_RUN_ATTEMPT,
       spent,
+      { policy: DEV5_POLICY },
     );
   }
 
@@ -786,9 +788,7 @@ export function priorSpend(
   }
   if (authorizedRun && spent !== authorized.micros)
     throw Error("budget_history_invalid");
-  const budgetOptions = isDev4
-    ? { maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD, callCount: DEV4_CASES.length }
-    : { maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD, callCount: DEV4_CASES.length };
+  const budgetOptions = { policy: DEV4_POLICY };
   return authorizeBudget(
     env.GITHUB_RUN_NUMBER,
     env.GITHUB_RUN_ATTEMPT,

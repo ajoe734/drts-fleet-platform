@@ -17,8 +17,8 @@ import workerProfile from "../worker-profile.ts";
 import nativeEvents from "../native-tool-events.ts";
 import {
   matchesTaipeiSlot,
-  maxCallMs,
   nativeVoiceEnvironment,
+  policyForScenario,
   profile,
   scheduledDispatchExpectation,
 } from "./policy.mjs";
@@ -686,6 +686,7 @@ export async function exercise({
   externalSignal = null,
   onProgress = null,
 }) {
+  const scenarioPolicy = policyForScenario(report.scenario);
   const isDev5 =
     report.scenario === "B02" ||
     report.scenario === "B03" ||
@@ -718,7 +719,8 @@ export async function exercise({
   };
   if (externalSignal) {
     if (externalSignal.aborted) onExternalAbort();
-    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    else
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
   }
   try {
     report.stage = "api_boot";
@@ -752,7 +754,10 @@ export async function exercise({
       }
     });
     await healthy(api + "/api/health", signal, report.candidate_sha);
-    if (!lifecycle?.orderId && Object.values(await effects(run)).some((n) => n !== 0))
+    if (
+      !lifecycle?.orderId &&
+      Object.values(await effects(run)).some((n) => n !== 0)
+    )
       throw Error("dirty_fixture");
     if (isDev5 && lifecycle?.orderId) {
       report.stage = "baseline_readback";
@@ -855,6 +860,7 @@ export async function exercise({
     if (!checked.consistent && checked.reason !== "protocol_unconfirmed")
       throw Error("profile");
     report.stage = "worker_boot";
+    env.FULL_BOOKING_SCENARIO = report.scenario;
     env.READBACK_CLOCK_NS = String(process.hrtime.bigint());
     const now = (live.now = readbackClock(env.READBACK_CLOCK_NS));
     const onClipSent = answerStartObserver(live, report.diagnostics, now);
@@ -885,7 +891,7 @@ export async function exercise({
     report.stage = "invite";
     onProgress?.();
     const callStart = Date.now();
-    clock = setTimeout(expireCall, maxCallMs, abort, media);
+    clock = setTimeout(expireCall, scenarioPolicy.maxCallMs, abort, media);
     try {
       await dial({
         bridge,

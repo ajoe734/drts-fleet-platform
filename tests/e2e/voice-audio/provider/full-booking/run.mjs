@@ -10,6 +10,7 @@ import { formatSafeStructuredLog } from "../../../../../tools/voice-d2-live-prov
 import {
   B02_PICKUP_TIME,
   B03_PICKUP_TIME,
+  DEV5_POLICY,
   assertTaipeiMidnightMargin,
   authorizeBudget,
   callCost,
@@ -112,6 +113,7 @@ async function main() {
     env.RUN_NUMBER,
     env.RUN_ATTEMPT,
     env.PRIOR_MICROS,
+    { policy: DEV5_POLICY },
   );
   summary.run_micros = 0;
   summary.cumulative_micros = summary.prior_micros;
