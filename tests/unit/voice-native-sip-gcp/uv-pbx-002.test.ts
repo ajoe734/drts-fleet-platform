@@ -30723,4 +30723,583 @@ describe("paired carrier media start phase", () => {
       vi.useRealTimers();
     }
   });
+
+  // Codex2 reopen on 20c3fc246b: what is told right after PBX's answer, and the end of a refused caller, count before a hangup
+  const tellOf = (
+    f: ReturnType<typeof createReusedEmHttpFixture>,
+    channel: AriChannel,
+    told: "a key" | "a new state" | "a variable" | "an outage",
+    node = "node-1",
+  ) => {
+    if (told === "an outage") return reconnectAri(f);
+    const about = {
+      application: "drts-voice",
+      channel,
+      asterisk_id: node,
+      timestamp: f.nextIso(1),
+    };
+    return f.fireAri(
+      told === "a key"
+        ? { ...about, type: "ChannelDtmfReceived", digit: "2", duration_ms: 60 }
+        : told === "a new state"
+          ? {
+              ...about,
+              type: "ChannelStateChange",
+              channel: { ...channel, state: "Up" },
+            }
+          : { ...about, type: "ChannelVarset", variable: "FOO", value: "bar" },
+    );
+  };
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (["Call 2's leg", "a next caller"] as const).flatMap((next) =>
+        (
+          [
+            "a key",
+            "a new state",
+            "a variable",
+            "an outage",
+            "his StasisStart, untimed",
+          ] as const
+        )
+          .filter((told) => next === "a next caller" || !told.startsWith("his"))
+          .map((told) => ({ paired, next, told })),
+      ),
+    ),
+  )(
+    "hangs up em-1 after Call 1 only while nothing tells of $next, however closely that follows PBX's answer (paired=$paired, told: $told)",
+    async ({ paired, next, told }) => {
+      const isLeg = next === "Call 2's leg";
+      const run = async (between: number) => {
+        const pbx = pbxHolds();
+        const slow = slowAnswers(pbx);
+        const admission = deferred<void>();
+        const f = patient(
+          createReusedEmHttpFixture({
+            paired,
+            ...pbx.options,
+            handleGetChannel: slow.handleGetChannel,
+            beforeAdmit: (id) =>
+              id === "em-1" ? admission.promise : undefined,
+          }),
+        );
+        try {
+          const { inbound } = await openHeldCall1(f, pbx);
+          const inbound2 = f.makeInbound("chan-2");
+          if (isLeg) {
+            pbx.held.set("chan-2", inbound2.channel);
+            await f.fireAri(inbound2);
+            await f.waitForCreateCount(2);
+          }
+          slow.slow.add("em-1");
+          const asked = slow.nextAsked("em-1");
+          void endLeg(f, inbound.channel);
+          await asked;
+          const time = f.nextIso(1);
+          const caller = callerUnder(f, "em-1", time);
+          const holder = isLeg ? emLeg(2, time) : caller.channel;
+          slow.slow.clear();
+          slow.answers["em-1"]![0]!();
+          for (let n = 0; n < between; n++) await Promise.resolve();
+          pbx.held.set("em-1", holder);
+          if (told === "his StasisStart, untimed") {
+            const { creationtime, ...untimed } = holder;
+            expect(creationtime).toBe(time);
+            void f.fireAri({ ...caller, channel: untimed });
+          } else {
+            await tellOf(f, holder, told);
+          }
+          await f.waitForCondition(() =>
+            f.endedEvents.some((event) => event.channelId === "chan-1"),
+          );
+          await pause();
+          const isKept = pbx.held.get("em-1") === holder;
+          if (isKept && isLeg) {
+            respondEm(f, 2, "em-1", time);
+            await f.waitForMediaSocket(2);
+            await f.fireAri(
+              f.makeEmStart("em-1", "conn-em-2", "session-2", time),
+            );
+            f.sendMediaStart(1, "conn-em-2");
+            await f.waitForCondition(
+              () => f.native.bridge.get("session-2") !== undefined,
+            );
+          }
+          return [isKept, deletesOf(f, "em-1") <= 1];
+        } finally {
+          admission.resolve();
+          slow.releaseAll();
+          f.cleanup();
+        }
+      };
+      expect(await Promise.all(hangupGaps.map(run))).toEqual(
+        hangupGaps.map(() => [true, true]),
+      );
+    },
+  );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (["nothing", "a key on another PBX"] as const).map((told) => ({
+        paired,
+        told,
+      })),
+    ),
+  )(
+    "hangs up em-1 after Call 1 once if what follows PBX's answer tells of nobody else there (paired=$paired, told: $told)",
+    async ({ paired, told }) => {
+      const run = async (between: number) => {
+        const pbx = pbxHolds();
+        const slow = slowAnswers(pbx);
+        const f = patient(
+          createReusedEmHttpFixture({
+            paired,
+            ...pbx.options,
+            handleGetChannel: slow.handleGetChannel,
+          }),
+        );
+        try {
+          const { inbound } = await openHeldCall1(f, pbx);
+          slow.slow.add("em-1");
+          const asked = slow.nextAsked("em-1");
+          void endLeg(f, inbound.channel);
+          await asked;
+          slow.slow.clear();
+          slow.answers["em-1"]![0]!();
+          for (let n = 0; n < between; n++) await Promise.resolve();
+          if (told !== "nothing")
+            await tellOf(f, callerUnder(f, "em-1").channel, "a key", "node-2");
+          await settled(f);
+          return {
+            result: [
+              deletesOf(f, "em-1"),
+              pbx.held.size,
+              f.cleanupFailedEvents.length,
+            ],
+            looks: looksFor(f, "em-1"),
+          };
+        } finally {
+          slow.releaseAll();
+          f.cleanup();
+        }
+      };
+      const runs = await Promise.all(hangupGaps.map(run));
+      expect(runs.map(({ result }) => result)).toEqual(
+        hangupGaps.map(() => [1, 0, 0]),
+      );
+      expect(new Set(runs.map(({ looks }) => looks)).size).toBe(1);
+    },
+  );
+
+  it.each([{ paired: true }, { paired: false }])(
+    "gives up em-1 of Call 1 in sight if news of a next caller follows every answer of PBX (paired=$paired)",
+    async ({ paired }) => {
+      const pbx = pbxHolds();
+      const f = createReusedEmHttpFixture({ paired, ...pbx.options });
+      try {
+        const { inbound } = await openHeldCall1(f, pbx);
+        const before = looksFor(f, "em-1");
+        const ask = f.ari.getChannel.bind(f.ari);
+        f.ari.getChannel = async (...asked) => {
+          const answer = await ask(...asked);
+          if (asked[0] === "em-1")
+            void pressKey(f, callerUnder(f, "em-1").channel);
+          return answer;
+        };
+        await endLeg(f, inbound.channel);
+        await settled(f);
+        expect(deletesOf(f, "em-1")).toBe(0);
+        expect(looksFor(f, "em-1") - before).toBe(9);
+        expect(f.cleanupFailedEvents.map(({ phase }) => phase)).toEqual([
+          "verify",
+          "verify",
+          "verify",
+        ]);
+        expect(f.cleanupFailedEvents.at(-1)).toMatchObject({ exhausted: true });
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  const endings = [
+    ["StasisEnd"],
+    ["ChannelHangupRequest"],
+    ["ChannelHangupRequest", "StasisEnd"],
+  ] as const;
+  const refusedEntries = [
+    "missing_dnis",
+    "unknown_peer",
+    "admission fails",
+  ] as const;
+  /** Call 1 waits for its media leg while a caller under em-1 is not served.
+   * PBX's answers about em-1 come when the test says so. */
+  const refuseWhileCall1Waits = async (
+    options: Partial<Parameters<typeof createReusedEmHttpFixture>[0]> & {
+      paired: boolean;
+    },
+    refusal:
+      | (typeof refusedEntries)[number]
+      | "he leaves while admitted"
+      | "he leaves before he is answered",
+  ) => {
+    const pbx = pbxHolds();
+    let isUnreadable = false;
+    const slow = slowAnswers({
+      options: {
+        ...pbx.options,
+        handleGetChannel: (id) =>
+          isUnreadable && id === "em-1"
+            ? Response.json({ message: "busy" }, { status: 503 })
+            : pbx.options.handleGetChannel(id),
+      },
+    });
+    const admission = deferred<void>();
+    const f = patient(
+      createReusedEmHttpFixture({
+        ...pbx.options,
+        handleGetChannel: slow.handleGetChannel,
+        beforeAdmit: async (id) => {
+          if (id !== "em-1") return;
+          if (refusal === "he leaves while admitted") await admission.promise;
+          if (refusal === "admission fails") throw new Error("refused");
+        },
+        ...options,
+      }),
+    );
+    const inbound = f.makeInbound("chan-1");
+    pbx.held.set("chan-1", inbound.channel);
+    const old = callerUnder(f, "em-1");
+    if (refusal === "missing_dnis") old.args = [];
+    if (refusal === "unknown_peer") old.channel.name = "PJSIP/unknown-0000000a";
+    await f.fireAri(inbound);
+    await f.waitForCreateCount(1);
+    pbx.held.set("em-1", old.channel);
+    return {
+      f,
+      pbx,
+      slow,
+      inbound,
+      old,
+      setUnreadable: (value: boolean) => {
+        isUnreadable = value;
+      },
+      /** PBX gives em-1 to Call 1's leg, and nothing tells it yet. */
+      giveAway: () => {
+        const leg = emLeg(1, f.nextIso(1));
+        pbx.held.set("em-1", leg);
+        return leg;
+      },
+      connect: async (leg: AriChannel) => {
+        await connectCall1(
+          f,
+          leg.creationtime!,
+          f.makeEmStart("em-1", "conn-em-1", "session-1", leg.creationtime!),
+        );
+        expect(secondFrameIsSent(f, "session-1")).toBe(true);
+        await endLeg(f, inbound.channel);
+        await settled(f);
+        expect(pbx.held.size).toBe(0);
+      },
+      cleanup: () => {
+        admission.resolve();
+        slow.releaseAll();
+        f.cleanup();
+      },
+    };
+  };
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (
+        [
+          ...refusedEntries,
+          "he leaves while admitted",
+          "he leaves before he is answered",
+        ] as const
+      ).flatMap((refusal) =>
+        endings.flatMap((ends) =>
+          (["him", "nothing"] as const).map((answer) => ({
+            paired,
+            refusal,
+            ends,
+            answer,
+          })),
+        ),
+      ),
+    ),
+  )(
+    "does not hang up em-1, whom PBX cannot confirm, for a refused caller who left while PBX was asked and Call 1's leg can have it (paired=$paired, $refusal, $ends, PBX first told of $answer)",
+    async ({ paired, refusal, ends, answer }) => {
+      const t = await refuseWhileCall1Waits({ paired }, refusal);
+      const { f, pbx, slow, old } = t;
+      try {
+        t.setUnreadable(answer === "nothing");
+        slow.slow.add("em-1");
+        const asked = slow.nextAsked("em-1");
+        void f.fireAri(old);
+        if (refusal === "he leaves while admitted") await pause();
+        else await asked;
+        const leg = t.giveAway();
+        for (const type of ends) await endLeg(f, old.channel, type);
+        await asked;
+        t.setUnreadable(true);
+        slow.releaseAll();
+        await pause();
+        await pause();
+        expect(deletesOf(f, "em-1")).toBe(0);
+        expect(pbx.held.get("em-1")).toBe(leg);
+        t.setUnreadable(false);
+        await t.connect(leg);
+      } finally {
+        t.cleanup();
+      }
+    },
+  );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      refusedEntries.flatMap((refusal) =>
+        [
+          ...endings.map((ends) => ({ ends, isKept: true, since: "nothing" })),
+          { ends: endings[0], isKept: true, since: "his StasisStart twice" },
+          // Whoever has em-1 now, it is still him.
+          { ends: endings[0], isKept: false, since: "PBX confirmed him" },
+          { ends: endings[0], isKept: false, since: "Call 1 has another leg" },
+          { ends: [], isKept: false, since: "nothing" },
+        ].map((told) => ({ paired, refusal, ...told })),
+      ),
+    ),
+  )(
+    "hangs up em-1, whom PBX cannot confirm, again for a refused caller whose first hangup failed only if he cannot have left it to Call 1's leg (paired=$paired, $refusal, $ends, since then: $since)",
+    async ({ paired, refusal, ends, isKept, since }) => {
+      const pbxHas: { delete?: (id: string) => Response } = {};
+      let failing = since === "PBX confirmed him" ? 2 : 1;
+      const t = await refuseWhileCall1Waits(
+        {
+          paired,
+          handleDeleteChannel: (id) =>
+            id === "em-1" && failing-- > 0
+              ? new Response(null, { status: 503 })
+              : pbxHas.delete!(id),
+        },
+        refusal,
+      );
+      const { f, pbx, old } = t;
+      pbxHas.delete = pbx.options.handleDeleteChannel;
+      try {
+        await f.fireAri(old);
+        await f.waitForCondition(() => deletesOf(f, "em-1") === 1);
+        await pause();
+        for (const type of ends) await endLeg(f, old.channel, type);
+        if (since === "PBX confirmed him") {
+          await f.fireAri(old);
+          await f.waitForCondition(() => deletesOf(f, "em-1") === 2);
+          await pause();
+        }
+        if (since === "Call 1 has another leg") {
+          const time = f.nextIso(1);
+          pbx.held.set("em-7", { ...emLeg(1, time), id: "em-7" });
+          respondEm(f, 1, "em-7", time);
+          await f.waitForMediaSocket(1);
+        }
+        const leg = isKept ? t.giveAway() : undefined;
+        t.setUnreadable(true);
+        const before = deletesOf(f, "em-1");
+        await f.fireAri(old);
+        await pause();
+        if (since === "his StasisStart twice") {
+          await f.fireAri(old);
+          await pause();
+        }
+        expect(deletesOf(f, "em-1") - before).toBe(isKept ? 0 : 1);
+        expect(pbx.held.get("em-1")).toBe(leg);
+        if (!leg) return;
+        t.setUnreadable(false);
+        await t.connect(leg);
+        expect(deletesOf(f, "em-1") - before).toBe(1);
+      } finally {
+        t.cleanup();
+      }
+    },
+  );
+
+  it.each(
+    refusedEntries.flatMap((refusal) =>
+      (
+        [
+          "PBX still has him",
+          "nobody waits for a leg",
+          "a call on another PBX waits for a leg",
+          "an earlier one of his name left",
+          "one of another PBX left",
+        ] as const
+      ).map((but) => ({ refusal, but })),
+    ),
+  )(
+    "hangs up a refused caller under em-1 who left while PBX was asked, but $but ($refusal)",
+    async ({ refusal, but }) => {
+      const t = await refuseWhileCall1Waits({ paired: false }, refusal);
+      const { f, pbx, slow, old } = t;
+      try {
+        if (
+          but === "nobody waits for a leg" ||
+          but === "a call on another PBX waits for a leg"
+        ) {
+          f.createGates[0]!.reject(new AriHttpError(400, "refused"));
+          await settled(f);
+        }
+        if (but === "a call on another PBX waits for a leg") {
+          const other = { ...f.makeInbound("chan-2"), asterisk_id: "node-2" };
+          pbx.held.set("chan-2", other.channel);
+          await f.fireAri(other);
+          await f.waitForCreateCount(2);
+        }
+        // An earlier one was refused under em-1, so PBX is asked.
+        const earlier = callerUnder(
+          f,
+          "em-1",
+          new Date(Date.parse(old.channel.creationtime!) - 5_000).toISOString(),
+        );
+        earlier.channel.name = "PJSIP/unknown-00000001";
+        pbx.held.set("em-1", earlier.channel);
+        await f.fireAri(earlier);
+        await f.waitForCondition(() => deletesOf(f, "em-1") === 1);
+        await pause();
+        pbx.held.set("em-1", old.channel);
+        slow.slow.add("em-1");
+        const asked = slow.nextAsked("em-1");
+        void f.fireAri(old);
+        await asked;
+        if (but === "an earlier one of his name left")
+          await endLeg(f, {
+            ...old.channel,
+            creationtime: new Date(
+              Date.parse(old.channel.creationtime!) - 5_000,
+            ).toISOString(),
+          });
+        else if (but === "one of another PBX left")
+          await f.fireAri({
+            type: "StasisEnd",
+            application: "drts-voice",
+            channel: old.channel,
+            asterisk_id: "node-2",
+            timestamp: f.nextIso(1),
+          });
+        else await endLeg(f, old.channel);
+        t.setUnreadable(but !== "PBX still has him");
+        slow.releaseAll();
+        await f.waitForCondition(() => deletesOf(f, "em-1") === 2);
+        await pause();
+        expect(deletesOf(f, "em-1")).toBe(2);
+        expect(pbx.held.has("em-1")).toBe(false);
+      } finally {
+        t.cleanup();
+      }
+    },
+  );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (["missing_dnis", "unknown_peer"] as const).flatMap((refusal) =>
+        (["StasisEnd", "ChannelHangupRequest"] as const).map((type) => ({
+          paired,
+          refusal,
+          type,
+        })),
+      ),
+    ),
+  )(
+    "does not hang up Call 1's leg em-1 for a refused caller whose end follows PBX's answer, however closely (paired=$paired, $refusal, $type)",
+    async ({ paired, refusal, type }) => {
+      const run = async (between: number) => {
+        const t = await refuseWhileCall1Waits({ paired }, refusal);
+        const { f, pbx, slow, old } = t;
+        try {
+          slow.slow.add("em-1");
+          const asked = slow.nextAsked("em-1");
+          void f.fireAri(old);
+          await asked;
+          slow.slow.clear();
+          slow.answers["em-1"]![0]!();
+          for (let n = 0; n < between; n++) await Promise.resolve();
+          const leg = t.giveAway();
+          void endLeg(f, old.channel, type);
+          await pause();
+          await pause();
+          if (pbx.held.get("em-1") !== leg) return false;
+          await t.connect(leg);
+          return true;
+        } finally {
+          t.cleanup();
+        }
+      };
+      expect(await Promise.all(hangupGaps.map(run))).toEqual(
+        hangupGaps.map(() => true),
+      );
+    },
+  );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (["answer", "addChannel"] as const).flatMap((step) =>
+        (["StasisEnd", "ChannelHangupRequest"] as const).map((type) => ({
+          paired,
+          step,
+          type,
+        })),
+      ),
+    ),
+  )(
+    "asks PBX to $step no next caller under chan-1 if the untimed end of the first follows PBX's answer, however closely (paired=$paired, $type)",
+    async ({ paired, step, type }) => {
+      const run = async (between: number) => {
+        const pbx = pbxHolds();
+        const slow = slowAnswers(pbx);
+        const served: (string | undefined)[] = [];
+        const f = patient(
+          createReusedEmHttpFixture({
+            paired,
+            ...pbx.options,
+            handleGetChannel: slow.handleGetChannel,
+            handleRequest: (method, url) => {
+              if (method === "POST" && url.pathname.endsWith(`/${step}`))
+                served.push(pbx.held.get("chan-1")?.name);
+              return undefined;
+            },
+          }),
+        );
+        try {
+          const inbound = f.makeInbound("chan-1");
+          pbx.held.set("chan-1", inbound.channel);
+          slow.slow.add("chan-1");
+          const first = slow.nextAsked("chan-1");
+          void f.fireAri(inbound);
+          await first;
+          if (step === "addChannel") {
+            const second = slow.nextAsked("chan-1");
+            slow.answers["chan-1"]![0]!();
+            await second;
+          }
+          slow.slow.clear();
+          slow.answers["chan-1"]!.at(-1)!();
+          for (let n = 0; n < between; n++) await Promise.resolve();
+          const { creationtime, ...untimed } = inbound.channel;
+          expect(creationtime).toBeDefined();
+          const next = callerUnder(f, "chan-1").channel;
+          pbx.held.set("chan-1", next);
+          void endLeg(f, untimed, type);
+          await pause();
+          return served.includes(next.name);
+        } finally {
+          slow.releaseAll();
+          f.cleanup();
+        }
+      };
+      expect(await Promise.all(hangupGaps.map(run))).toEqual(
+        hangupGaps.map(() => false),
+      );
+    },
+  );
 });

@@ -4649,28 +4649,39 @@ export class StasisCallController extends EventEmitter {
     );
     for (let attempt = 1; ; attempt++) {
       let phase: "verify" | "hangup" = "verify";
-      try {
-        if (
-          isGone() ||
-          (canVerify && !(await this.isChannelPresent(refs))) ||
-          isGone()
-        ) {
-          settle("gone");
-          return "absent";
-        }
-        confirmed ||= refs.some((ref) => this.confirmExternalMediaClaim(ref));
-        if (!confirmed) return "claimed";
+      const settled = () => {
+        if (isGone()) return "absent";
+        return confirmed ||
+          refs.some((ref) => this.confirmExternalMediaClaim(ref))
+          ? undefined
+          : "claimed";
+      };
+      const act = async () => {
+        const outcome = settled();
+        if (outcome) return outcome;
+        confirmed = true;
         const underWay = this.hangupUnderWay(channelId);
         if (underWay) {
           // Who has the id afterwards is to be asked again.
           await underWay;
-          attempt -= 1;
-          continue;
+          return "ask_again";
         }
         phase = "hangup";
         await this.requestHangup(refs);
-        settle("gone");
         return "hung_up";
+      };
+      try {
+        const outcome =
+          canVerify && !isGone()
+            ? (await this.isChannelPresent(refs, undefined, act, settled)) ||
+              "absent"
+            : await act();
+        if (outcome === "ask_again") {
+          attempt -= 1;
+          continue;
+        }
+        if (outcome !== "claimed") settle("gone");
+        return outcome;
       } catch (err) {
         const status = err instanceof AriHttpError ? err.status : undefined;
         if (status === 404) {
@@ -4702,11 +4713,16 @@ export class StasisCallController extends EventEmitter {
    * learns its creation time. Rejects when PBX cannot tell. News about the id
    * can overtake the answer, which is then too old to rely on: ask again. What
    * a confirmation settles is settled on `held` at once, so that later news
-   * stays. */
-  private async isChannelPresent(
+   * stays. `act` is called in the very step in which the answer is judged. What
+   * is asked by id has to be sent there: in any later step the controller can
+   * know already that another channel has the id. `settled` tells if nothing is
+   * left to ask: an answer that is too old still told the creation time. */
+  private async isChannelPresent<T = true>(
     refs: ExternalMediaRef[],
     held?: HeldChannel,
-  ): Promise<boolean> {
+    act: () => T | Promise<T> = () => true as T,
+    settled: () => T | undefined = () => undefined,
+  ): Promise<T | false> {
     const { channelId } = refs[0]!;
     const signal = AbortSignal.timeout(CHANNEL_VERIFY_TIMEOUT_MS);
     for (let attempt = 1; ; attempt++) {
@@ -4739,14 +4755,19 @@ export class StasisCallController extends EventEmitter {
         return false;
       }
       // This answer is older than what told that, or PBX is still ending it.
-      if (this.toldLost({ ...refs[0]!, channel: observed }) === true)
+      if (
+        held?.gone ||
+        this.toldLost({ ...refs[0]!, channel: observed }) === true
+      )
         return false;
       if (!readback.overtaken && gaps === this.eventGaps) {
         // Whoever else was known under this id lost it.
         this.noteChannelNews(observed, refs[0]!);
         if (held) this.settleDoubt(held);
-        return true;
+        return act();
       }
+      const outcome = settled();
+      if (outcome !== undefined) return outcome;
       // If the ARI socket went down or opened again meanwhile, the event that
       // would refute this answer can be lost. Ask once more within the same time
       // limit: PBX did answer, so this look is not one of those that failed.
@@ -4980,6 +5001,7 @@ export class StasisCallController extends EventEmitter {
         continue;
       if (left.claimed) held.claimed = true;
       if (left.eventsMissed) held.eventsMissed = true;
+      if (left.endUnanswered) held.endUnanswered = true;
     }
     return held;
   }
@@ -5377,31 +5399,44 @@ export class StasisCallController extends EventEmitter {
     return this.lookUpThen(held, (state) => state);
   }
 
-  /** Calls `next` in the very step in which PBX's answer about `held` is
-   * judged. What is asked by id has to be sent there: in any later step the
-   * controller can know already that this channel lost its id. */
+  /** Calls `next` once with what PBX answered about `held`: if it still has its
+   * id, in the very step in which that answer is judged. */
   private async lookUpThen<T>(
     held: HeldChannel,
     next: (state: ReadbackAnswer) => T | Promise<T>,
   ): Promise<T> {
-    for (let look = 1; ; look++) {
-      const answer = held.gone ? "gone" : await this.readBack(held);
-      // Its end or a later channel can be told while PBX is asked.
-      if (held.gone) return next("gone");
-      if (answer !== "present" || !this.isUnsettled(held)) return next(answer);
-      if (look >= MAX_CHANNEL_READBACKS) return next("overtaken");
-    }
+    const present: Promise<T>[] = [];
+    const answer = held.gone
+      ? "gone"
+      : await this.readBack(held, () => {
+          // Runs at once. If it fails, that is no answer of PBX about `held`.
+          present.push((async () => next("present"))());
+        });
+    // Its end or a later channel can be told while PBX is asked.
+    return present[0] ?? next(held.gone ? "gone" : answer);
   }
 
   /** `lookUp` that asks PBX even about a channel known to be gone, because
    * another one can have its id. That one is noted as `claimed`. */
-  private async readBack(held: HeldChannel): Promise<ReadbackAnswer> {
-    if (!this.ariClient.getChannel) return held.claimed ? "gone" : "present";
+  private async readBack(
+    held: HeldChannel,
+    act: () => void = () => undefined,
+  ): Promise<ReadbackAnswer> {
+    const actIfPresent = () => {
+      act();
+      return true;
+    };
+    if (!this.ariClient.getChannel) {
+      if (held.claimed) return "gone";
+      actIfPresent();
+      return "present";
+    }
     try {
       // A copy: the creation time PBX tells must not hide an end event without
       // one.
       const asked = { ...held, channel: { ...held.channel } };
-      if (await this.isChannelPresent([asked], held)) return "present";
+      if (await this.isChannelPresent([asked], held, actIfPresent))
+        return "present";
       held.gone = true;
       return "gone";
     } catch (error) {
@@ -5411,13 +5446,16 @@ export class StasisCallController extends EventEmitter {
     }
   }
 
-  /** Another channel may have this id now: PBX named one, or it created a media
-   * leg whose id it has not told. Or this one is on another node than the one
-   * that is asked. */
+  /** Another channel may have this id now: PBX named one, or this one ended or
+   * can have ended and PBX may have created a media leg whose id it has not
+   * told. Or this one is on another node than the one that is asked. */
   private isKnownReplaced(held: HeldChannel): boolean {
+    const requests = this.unnamedMediaRequests();
     return (
       held.claimed === true ||
-      (held.late === true && this.unnamedMediaRequests().length > 0) ||
+      (held.late === true && requests.length > 0) ||
+      (held.endUnanswered === true &&
+        requests.some(({ call }) => isSameNode(call, held))) ||
       this.isOnOtherNode(held)
     );
   }
