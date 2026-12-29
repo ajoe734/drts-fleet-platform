@@ -257,6 +257,42 @@ describe("Gemini Live usage receipts (offline)", () => {
     expect(JSON.stringify(meter.getSummary())).not.toContain(marker);
   });
 
+  it("keeps only numeric counts and the failing index even without the preload", () => {
+    const metadata = {
+      ...base,
+      responseTokensDetails: [
+        { modality: "AUDIO", tokenCount: 1 },
+        { tokenCount: -3, transcript: "private-synthetic-data" },
+      ],
+      cacheTokensDetails: [23154, 11936],
+      authorization: "private-synthetic-data",
+    };
+    const meter = new CostMeter({ provider, modelId, capUsd: 2 });
+    meter.beginCall("C");
+    meter.recordUsageEvent("C", metadata);
+    const [rejection] = meter.endCall("C").callSummary.usage_rejections;
+    expect(rejection).toMatchObject({
+      failed_check: "invalid_token_count",
+      field: "responseTokensDetails",
+      index: 1,
+      fields: {
+        responseTokensDetails: {
+          entries: [
+            { tokenCount: { value: 1 } },
+            { tokenCount: { value: -3 }, modality: { present: false } },
+          ],
+        },
+      },
+    });
+    expect(JSON.stringify(rejection)).not.toMatch(
+      /private-synthetic-data|AUDIO|23154|11936/,
+    );
+    const obs = extractGeminiUsageObservation({ usageMetadata: metadata });
+    expect(JSON.stringify(obs)).not.toMatch(
+      /private-synthetic-data|23154|11936/,
+    );
+  });
+
   it.each([
     [null, "expected_object", "usageMetadata"],
     ["private-synthetic-data", "expected_object", "usageMetadata"],

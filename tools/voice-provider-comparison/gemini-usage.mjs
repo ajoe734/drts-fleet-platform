@@ -31,8 +31,8 @@ function isObject(value) {
 
 // Preserve an invalid JSON value's type without passing any of its contents
 // through IPC. Filtering malformed entries would change both validity and index.
-function scalar(value) {
-  if (typeof value === "number") return value;
+function typePlaceholder(value) {
+  if (typeof value === "number") return 0;
   if (typeof value === "string") return "";
   if (typeof value === "boolean") return false;
   if (Array.isArray(value)) return [];
@@ -40,33 +40,37 @@ function scalar(value) {
   return null;
 }
 
+function projectCount(value) {
+  return typeof value === "number" ? value : typePlaceholder(value);
+}
+
 function projectDetail(entry) {
-  if (!isObject(entry)) return scalar(entry);
+  if (!isObject(entry)) return typePlaceholder(entry);
   const result = {};
   if (Object.hasOwn(entry, "tokenCount"))
-    result.tokenCount = scalar(entry.tokenCount);
+    result.tokenCount = projectCount(entry.tokenCount);
   if (Object.hasOwn(entry, "modality")) {
     const modality =
       typeof entry.modality === "string" ? entry.modality.toUpperCase() : null;
     result.modality = MODALITIES.has(modality)
       ? modality
-      : scalar(entry.modality);
+      : typePlaceholder(entry.modality);
   }
   return result;
 }
 
 export function projectGeminiUsage(raw) {
-  if (!isObject(raw)) return scalar(raw);
+  if (!isObject(raw)) return typePlaceholder(raw);
   const result = {};
   for (const key of COUNTS) {
-    if (Object.hasOwn(raw, key)) result[key] = scalar(raw[key]);
+    if (Object.hasOwn(raw, key)) result[key] = projectCount(raw[key]);
   }
   for (const key of DETAILS) {
     if (!Object.hasOwn(raw, key)) continue;
     const value = raw[key];
     result[key] = Array.isArray(value)
       ? value.map(projectDetail)
-      : scalar(value);
+      : typePlaceholder(value);
   }
   return result;
 }
@@ -74,13 +78,18 @@ export function projectGeminiUsage(raw) {
 function describeValue(value) {
   const type =
     value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
-  return { present: true, type, ...(Number.isFinite(value) ? { value } : {}) };
+  return { present: true, type };
 }
 
 function describeField(object, key) {
-  return Object.hasOwn(object, key)
-    ? describeValue(object[key])
-    : { present: false };
+  if (!Object.hasOwn(object, key)) return { present: false };
+  const value = object[key];
+  return {
+    ...describeValue(value),
+    ...((key === "tokenCount" || COUNTS.includes(key)) && Number.isFinite(value)
+      ? { value }
+      : {}),
+  };
 }
 
 // Rebuild from fixed keys even for direct callers that bypass the preload.
