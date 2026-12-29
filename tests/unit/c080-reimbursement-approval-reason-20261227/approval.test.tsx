@@ -13,6 +13,12 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as sdk from "@drts/api-client";
 import * as ui from "../../../packages/ui-web/src/index";
+import {
+  ApiRequestError,
+  toApiSuccessEnvelope,
+} from "../../../apps/api/src/common/api-envelope";
+import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth/auth.types";
+import { StepUpProofService } from "../../../apps/api/src/common/auth/step-up-proof.service";
 import { deepToSnakeCase } from "../../../apps/api/src/common/snake-case.interceptor";
 import { AuditNotificationService } from "../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { BillingSettlementController } from "../../../apps/api/src/modules/billing-settlement/billing-settlement.controller";
@@ -48,6 +54,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 async function createBatch() {
@@ -79,6 +86,88 @@ async function createBatch() {
 }
 
 const reason = "原始補貼與訂單已核對";
+
+function connectBatch(
+  controller: BillingSettlementController,
+  batchId: string,
+  options: {
+    loseFirstReply?: boolean;
+    identity?: Partial<BootstrapRequestIdentity>;
+  } = {},
+) {
+  route.batchId = batchId;
+  const identity: BootstrapRequestIdentity = {
+    authMode: "jwt_bearer",
+    actorType: "platform_admin",
+    actorId: "c080-admin",
+    sessionId: "c080-session",
+    realm: "platform",
+    tenantId: null,
+    authTime: new Date().toISOString(),
+    amr: ["mfa"],
+    roleFamilies: ["platform"],
+    roles: [],
+    scopes: ["billing:write"],
+    requestId: null,
+    ...options.identity,
+  };
+  const stepUp = new StepUpProofService();
+  const requests: unknown[] = [];
+  const issued: (string | null)[] = [];
+  const posts: {
+    body: unknown;
+    key: string | null;
+    reference: string | null;
+  }[] = [];
+  const wire = (reply: unknown, status = 200) =>
+    Response.json(deepToSnakeCase(reply), { status });
+  const target = "/api/reimbursements/" + encodeURIComponent(batchId);
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/reimbursements")
+      return wire(await controller.listReimbursementBatches());
+    if (path === target + "/proof")
+      return wire(await controller.getReimbursementProof(batchId));
+    if (init.method !== "POST") throw new Error("Unexpected request " + url);
+    const body = JSON.parse(String(init.body));
+    try {
+      if (path === "/api/identity/step-up-proofs") {
+        requests.push(body);
+        const proof = stepUp.createProof(identity, body);
+        issued.push(proof.stepUpReference);
+        return wire(toApiSuccessEnvelope(proof));
+      }
+      if (path !== target + "/approve")
+        throw new Error("Unexpected request " + url);
+      const headers = new Headers(init.headers);
+      const key = headers.get("idempotency-key");
+      posts.push({
+        body,
+        key,
+        reference: headers.get("x-drts-step-up-reference"),
+      });
+      stepUp.assertRequestSatisfied(identity, {
+        method: init.method,
+        originalUrl: path,
+        headers: Object.fromEntries(headers),
+        body,
+      });
+      const reply = await controller.approveReimbursementBatch(
+        batchId,
+        body,
+        key ?? undefined,
+      );
+      if (options.loseFirstReply && posts.length === 1)
+        throw new Error("Simulated reply loss");
+      return wire(reply);
+    } catch (error) {
+      if (!(error instanceof ApiRequestError)) throw error;
+      return wire(error.getResponse(), error.getStatus());
+    }
+  });
+  return { requests, issued, posts };
+}
+
 async function openBatch() {
   const page = render(<Detail />);
   const view = within(page.container);
@@ -87,35 +176,39 @@ async function openBatch() {
   return { page, view, box, button };
 }
 
+it.each<[string, Partial<BootstrapRequestIdentity>]>([
+  ["MFA_REQUIRED", { amr: [] }],
+  ["STEP_UP_REQUIRED", { sessionId: null }],
+])(
+  "keeps the draft and sends no approval on %s",
+  async (code, identity) => {
+    vi.stubEnv("DRTS_DEV_MFA_WAIVED", "false");
+    const { controller, batch, approvals } = await createBatch();
+    const { requests, posts } = connectBatch(controller, batch.batchId, {
+      identity,
+    });
+    const { box, button, view } = await openBatch();
+    fireEvent.change(box, { target: { value: reason } });
+    fireEvent.click(button);
+    await view.findByText(new RegExp(code));
+    expect(requests).toHaveLength(1);
+    expect(posts).toHaveLength(0);
+    expect(approvals()).toHaveLength(0);
+    expect(box.value).toBe(reason);
+    expect(box.readOnly).toBe(false);
+    expect(button.disabled).toBe(false);
+  },
+  20_000,
+);
+
 it.each(["lost response", "edited retry", "already approved"])(
   "retains the first reason across a remount after %s",
   async (mode) => {
     const { controller, service, batch, approvals } = await createBatch();
     const { batchId, statementId } = batch;
-    route.batchId = batchId;
     const draft = mode === "already approved" ? "另一個頁面輸入的文字" : reason;
-    const posts: { body: unknown; key: string | null }[] = [];
-    const wire = (reply: unknown) => Response.json(deepToSnakeCase(reply));
-    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-      const list = client.baseUrl + "/api/reimbursements";
-      const target = list + "/" + batchId;
-      if (url === list)
-        return wire(await controller.listReimbursementBatches());
-      if (url === target + "/proof")
-        return wire(await controller.getReimbursementProof(batchId));
-      if (url !== target + "/approve" || init.method !== "POST")
-        throw new Error("Unexpected request " + url);
-      const body = JSON.parse(String(init.body));
-      const key = new Headers(init.headers).get("idempotency-key");
-      posts.push({ body, key });
-      const reply = await controller.approveReimbursementBatch(
-        batchId,
-        body,
-        key ?? undefined,
-      );
-      if (mode !== "already approved" && posts.length === 1)
-        throw new Error("Simulated reply loss");
-      return wire(reply);
+    const { posts, requests, issued } = connectBatch(controller, batchId, {
+      loseFirstReply: mode !== "already approved",
     });
 
     const { page, view, box, button } = await openBatch();
@@ -132,6 +225,8 @@ it.each(["lost response", "edited retry", "already approved"])(
     expect(posts[0]!.body).toEqual({ statementId, approvalReason: draft });
     if (mode !== "already approved") {
       await waitFor(() => expect(button.disabled).toBe(false));
+      expect(page.container.textContent).toContain("Simulated reply loss");
+      expect(approvals()).toHaveLength(1);
       expect(page.container.textContent).not.toContain("已記錄核准原因");
       if (mode === "edited retry") {
         fireEvent.change(box, { target: { value: "重送的新文字" } });
@@ -140,7 +235,19 @@ it.each(["lost response", "edited retry", "already approved"])(
     }
     await view.findByText("已記錄核准原因：" + reason);
     expect(posts).toHaveLength(mode === "already approved" ? 1 : 2);
-    if (mode === "lost response") expect(posts[1]).toEqual(posts[0]);
+    expect(requests).toEqual(
+      posts.map(() => ({
+        method: "POST",
+        path: `/api/reimbursements/${encodeURIComponent(batchId)}/approve`,
+      })),
+    );
+    expect(issued).not.toContain(null);
+    expect(new Set(issued).size).toBe(posts.length);
+    expect(posts.map((post) => post.reference)).toEqual(issued);
+    if (mode === "lost response") {
+      expect(posts[1]!.key).toBe(posts[0]!.key);
+      expect(posts[1]!.body).toEqual(posts[0]!.body);
+    }
     if (mode === "edited retry") {
       expect(posts[1]!.key).not.toBe(posts[0]!.key);
       expect(posts[1]!.body).toEqual({
