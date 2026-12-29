@@ -18,6 +18,13 @@ export type DriverProfileUpsertPatch =
   | DriverProfileUpdatePatch
   | { deviceBindingsOnly: true };
 
+export type DriverProfileQueryExecutor = {
+  query<T extends { [key: string]: unknown }>(
+    text: string,
+    values?: readonly unknown[],
+  ): Promise<{ rows: T[] }>;
+};
+
 export type DriverProfileUpsertResult = {
   previous: DriverProfileRecord | null;
   record: DriverProfileRecord;
@@ -315,7 +322,10 @@ export class DriverProfileRepository {
 
   async findByDriverId(
     driverId: string,
-    executor?: PoolClient | Pick<DatabaseService, "query">,
+    executor?:
+      | PoolClient
+      | Pick<DatabaseService, "query">
+      | DriverProfileQueryExecutor,
   ): Promise<DriverProfileRecord | null> {
     if (!this.isEnabled())
       throw new Error("Profile lookup requires a database.");

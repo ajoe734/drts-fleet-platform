@@ -907,8 +907,15 @@ export class RegulatoryRegistryRepository {
     return contract.contractId === contractId ? contract : null;
   }
 
+  hasCommittedDriverReadSupport(): boolean {
+    return (
+      this.isEnabled() &&
+      typeof this.databaseService?.query === "function"
+    );
+  }
+
   async listCommittedDrivers(): Promise<DriverRegistryRecord[]> {
-    if (!this.isEnabled()) {
+    if (!this.hasCommittedDriverReadSupport()) {
       return [];
     }
     const result = await this.databaseService!.query<JsonRecordRow>(
@@ -929,7 +936,7 @@ export class RegulatoryRegistryRepository {
   async findCommittedDriver(
     driverId: string,
   ): Promise<DriverRegistryRecord | null> {
-    if (!this.isEnabled()) {
+    if (!this.hasCommittedDriverReadSupport()) {
       return null;
     }
     return this.readDriverWithExecutor(driverId, this.databaseService!, false);

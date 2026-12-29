@@ -14,6 +14,7 @@ import { AuditNotificationService } from "../../../apps/api/src/modules/audit-no
 import { DriverProfileController } from "../../../apps/api/src/modules/driver-profile/driver-profile.controller";
 import { DriverProfileRepository } from "../../../apps/api/src/modules/driver-profile/driver-profile.repository";
 import { DriverProfileService } from "../../../apps/api/src/modules/driver-profile/driver-profile.service";
+import { RegulatoryRegistryRepository } from "../../../apps/api/src/modules/regulatory-registry/regulatory-registry.repository";
 import { RegulatoryRegistryService } from "../../../apps/api/src/modules/regulatory-registry/regulatory-registry.service";
 import {
   ApiClient,
@@ -2578,5 +2579,318 @@ describe("actual SDK JSON transport to typed controller and repository", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("refreshes committed profile post-lock on the approval executor during profile_correction renewal and syncs cache only after commit", async () => {
+    const driverId = "drv-r16-renewal-profile-001";
+    const events: string[] = [];
+    const approvalExecutor = {
+      query: vi.fn(async () => ({ rows: [] })),
+    };
+    const dbDriver = {
+      driverId,
+      name: "R16 Renewal Driver",
+      supportedServiceBuckets: ["standard_taxi"] as (
+        | "standard_taxi"
+        | "business_dispatch"
+      )[],
+      workState: "available" as const,
+      licensesValid: true,
+      licenseExpiry: "2031-12-31T00:00:00.000Z",
+      professionalDriverLicenseExpiry: "2030-12-31",
+      taxiDriverRegistrationExpiry: "2030-12-31",
+      lifecycleStatus: "active" as const,
+      eligibilityBlockedReasons: [] as string[],
+      dispatchEligible: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      activatedAt: "2026-01-01T00:00:00.000Z",
+      suspendedAt: null,
+      retiredAt: null,
+      profileUpdatedAt: "2026-01-01T00:00:00.000Z",
+      deviceBindings: [
+        {
+          bindingId: "bind-d0",
+          deviceId: "dev-0",
+          deviceLabel: "Device 0",
+          status: "active" as const,
+          issuedAt: "2026-01-01T00:00:00.000Z",
+          refreshedAt: "2026-01-01T00:00:00.000Z",
+          revokedAt: null,
+        },
+      ],
+    };
+    let dbProfile: DriverProfileRecord = {
+      driverId,
+      name: "QA Confirmed",
+      driverSurname: "陳",
+      phone: "test-02",
+      email: null,
+      photoUrl: null,
+      emergencyContact: null,
+      bankAccount: null,
+      deviceBindings: structuredClone(dbDriver.deviceBindings),
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+
+    const profileRepo = {
+      isEnabled: () => true,
+      loadAll: async () => [structuredClone(dbProfile)],
+      findByDriverId: vi.fn(async (id: string, executor?: unknown) => {
+        events.push(
+          executor === approvalExecutor ? "profile:txExecutor" : "profile:pool",
+        );
+        return id === driverId ? structuredClone(dbProfile) : null;
+      }),
+      upsertWithPrevious: vi.fn(async (rec: DriverProfileRecord) => {
+        const previous = structuredClone(dbProfile);
+        dbProfile = structuredClone(rec);
+        return { previous, record: structuredClone(dbProfile) };
+      }),
+      reportPersistenceFailure: vi.fn(),
+    };
+    const audit = new AuditNotificationService();
+    const profileService = new DriverProfileService(
+      audit,
+      profileRepo as never,
+    );
+    await profileService.onModuleInit();
+
+    const registryRepo = {
+      isEnabled: () => true,
+      lockDriverForApproval: vi.fn(async (id: string, executor?: unknown) => {
+        events.push(
+          executor === approvalExecutor ? "lockDriver:txExecutor" : "lockDriver:other",
+        );
+        return id === driverId ? structuredClone(dbDriver) : null;
+      }),
+      findDriverPublicRegistrationCredential: vi.fn(async () => null),
+      persistChangesWithExecutor: vi.fn(async (executor?: unknown) => {
+        events.push(
+          executor === approvalExecutor ? "persist:txExecutor" : "persist:other",
+        );
+      }),
+      supersedeActiveExpiryEventsForEntity: vi.fn(async () => 0),
+      findActiveExpiryEventsForEntity: vi.fn(async () => []),
+      loadState: async () => ({
+        vehicles: [],
+        drivers: [structuredClone(dbDriver)],
+        supplyPairs: [],
+        contracts: [],
+        policies: [],
+        exclusivities: [],
+        disclosureProfiles: [],
+        driverCredentials: [],
+      }),
+      reportPersistenceFailure: vi.fn(),
+    };
+    const registryService = new RegulatoryRegistryService(
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      audit,
+      profileService,
+      registryRepo as never,
+    );
+    await registryService.onModuleInit();
+
+    // Another instance rebound the driver to D1 after this instance warmed up on D0.
+    dbProfile = {
+      ...dbProfile,
+      updatedAt: "2026-01-02T00:00:00.000Z",
+      deviceBindings: [
+        {
+          ...dbProfile.deviceBindings[0]!,
+          status: "revoked",
+          refreshedAt: "2026-01-02T00:00:00.000Z",
+          revokedAt: "2026-01-02T00:00:00.000Z",
+        },
+        {
+          bindingId: "bind-d1",
+          deviceId: "dev-1",
+          deviceLabel: "Device 1",
+          status: "active",
+          issuedAt: "2026-01-02T00:00:00.000Z",
+          refreshedAt: "2026-01-02T00:00:00.000Z",
+          revokedAt: null,
+        },
+      ],
+    };
+
+    const prepareSpy = vi.spyOn(profileService, "prepareProfileAuthority");
+    const approvedAt = "2026-01-03T00:00:00.000Z";
+    const result = await registryService.provisionFromSubmission(
+      approvalExecutor,
+      {
+        submission: {
+          submissionId: "sub-r16-renewal-1",
+          fleetPartnerId: "fleet-r16",
+          submissionType: "profile_correction",
+          status: "in_review",
+          revisionNo: 2,
+          subjectDriverId: driverId,
+          subjectVehicleId: null,
+          canonicalDriverId: driverId,
+          canonicalVehicleId: null,
+          canonicalContractId: null,
+          canonicalPolicyId: null,
+          submittedBy: "fleet-mgr-1",
+          submittedAt: approvedAt,
+          reviewStartedBy: "reviewer-1",
+          reviewStartedAt: approvedAt,
+          reviewedBy: null,
+          reviewedAt: null,
+          reviewReasonCode: null,
+          reviewComment: null,
+          createdAt: approvedAt,
+          updatedAt: approvedAt,
+        },
+        driverDraft: {
+          professionalDriverLicenseExpiry: "2032-06-30",
+          taxiDriverRegistrationExpiry: "2032-06-30",
+        } as never,
+        vehicleDraft: null,
+        documents: [],
+        approvedAt,
+        reviewerId: "reviewer-1",
+      },
+    );
+
+    expect(prepareSpy).not.toHaveBeenCalled();
+    expect(events).toEqual([
+      "lockDriver:txExecutor",
+      "profile:txExecutor",
+      "persist:txExecutor",
+    ]);
+    const stagedDriver = result.stagedChanges?.drivers?.[0];
+    expect(stagedDriver?.profileUpdatedAt).toBe("2026-01-02T00:00:00.000Z");
+    expect(stagedDriver?.deviceBindings).toHaveLength(2);
+    expect(
+      stagedDriver?.deviceBindings.find((b) => b.bindingId === "bind-d0")
+        ?.status,
+    ).toBe("revoked");
+    expect(
+      stagedDriver?.deviceBindings.find((b) => b.bindingId === "bind-d1")
+        ?.status,
+    ).toBe("active");
+
+    // Rollback isolation: before publishCommittedProvisioning runs, cache & listDrivers stay on D0.
+    expect(profileService.findProfileForDriver(driverId)?.deviceBindings).toHaveLength(1);
+    expect(
+      registryService.listDrivers().find((d) => d.driverId === driverId)
+        ?.deviceBindings,
+    ).toHaveLength(1);
+
+    // After commit, publishCommittedProvisioning syncs the committed profile into cache.
+    await registryService.publishCommittedProvisioning(result);
+    expect(profileService.findProfileForDriver(driverId)?.deviceBindings).toHaveLength(2);
+    const listedAfterCommit = registryService
+      .listDrivers()
+      .find((d) => d.driverId === driverId);
+    expect(listedAfterCommit?.profileUpdatedAt).toBe("2026-01-02T00:00:00.000Z");
+    expect(listedAfterCommit?.deviceBindings).toHaveLength(2);
+
+    // Newer local profileWriteVersion published before commit sync must not be overwritten.
+    events.length = 0;
+    const secondResult = await registryService.provisionFromSubmission(
+      approvalExecutor,
+      {
+        submission: {
+          submissionId: "sub-r16-renewal-2",
+          fleetPartnerId: "fleet-r16",
+          submissionType: "profile_correction",
+          status: "in_review",
+          revisionNo: 2,
+          subjectDriverId: driverId,
+          subjectVehicleId: null,
+          canonicalDriverId: driverId,
+          canonicalVehicleId: null,
+          canonicalContractId: null,
+          canonicalPolicyId: null,
+          submittedBy: "fleet-mgr-1",
+          submittedAt: approvedAt,
+          reviewStartedBy: "reviewer-1",
+          reviewStartedAt: approvedAt,
+          reviewedBy: null,
+          reviewedAt: null,
+          reviewReasonCode: null,
+          reviewComment: null,
+          createdAt: approvedAt,
+          updatedAt: approvedAt,
+        },
+        driverDraft: {
+          professionalDriverLicenseExpiry: "2033-06-30",
+          taxiDriverRegistrationExpiry: "2033-06-30",
+        } as never,
+        vehicleDraft: null,
+        documents: [],
+        approvedAt: "2026-01-04T00:00:00.000Z",
+        reviewerId: "reviewer-1",
+      },
+    );
+    await profileService.updateProfile(driverId, { name: "Newer Local Name" });
+    await registryService.publishCommittedProvisioning(secondResult);
+    expect(profileService.findProfileForDriver(driverId)?.name).toBe(
+      "Newer Local Name",
+    );
+  });
+
+  it("supports RegulatoryRegistryRepository stubs without a read executor while still propagating real DB read errors", async () => {
+    const driverId = "drv-demo-001";
+    const audit = new AuditNotificationService();
+    const stubRepo = new RegulatoryRegistryRepository(undefined);
+    vi.spyOn(stubRepo, "isEnabled").mockReturnValue(true);
+    const persistSpy = vi
+      .spyOn(stubRepo, "persistChanges")
+      .mockResolvedValue();
+    const stubService = new RegulatoryRegistryService(
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      audit,
+      new DriverProfileService(audit),
+      stubRepo,
+    );
+
+    const updatedBuckets = await stubService.updateDriverServiceBuckets(
+      driverId,
+      { supportedServiceBuckets: ["standard_taxi", "business_dispatch"] },
+    );
+    expect(updatedBuckets.supportedServiceBuckets).toEqual([
+      "standard_taxi",
+      "business_dispatch",
+    ]);
+    const updatedLifecycle = await stubService.updateDriverLifecycle(driverId, {
+      lifecycleStatus: "active",
+    });
+    expect(updatedLifecycle.lifecycleStatus).toBe("active");
+    const updatedLicenses = await stubService.updateDriverLicenses(driverId, {
+      licenseExpiry: "2033-12-31T00:00:00.000Z",
+    });
+    expect(updatedLicenses.licenseExpiry).toBe("2033-12-31T00:00:00.000Z");
+    expect(persistSpy).toHaveBeenCalledTimes(3);
+
+    // An explicit spy on findCommittedDriver must still run and propagate errors.
+    vi.spyOn(stubRepo, "findCommittedDriver").mockRejectedValueOnce(
+      new Error("spied-read-error"),
+    );
+    await expect(
+      stubService.updateDriverServiceBuckets(driverId, {
+        supportedServiceBuckets: ["standard_taxi"],
+      }),
+    ).rejects.toThrow("spied-read-error");
+
+    // A repository backed by a real query executor must never fall back to cache on DB failure.
+    const realRepo = new RegulatoryRegistryRepository({
+      isEnabled: () => true,
+      query: vi.fn().mockRejectedValue(new Error("db-read-down")),
+    } as never);
+    const realService = new RegulatoryRegistryService(
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      audit,
+      new DriverProfileService(audit),
+      realRepo,
+    );
+    await expect(
+      realService.updateDriverServiceBuckets(driverId, {
+        supportedServiceBuckets: ["business_dispatch"],
+      }),
+    ).rejects.toThrow("db-read-down");
   });
 });

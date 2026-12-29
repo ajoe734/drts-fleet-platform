@@ -9,6 +9,7 @@ import type {
   DriverProfileRecord,
   DriverSettings,
   IdentityContext,
+  SupplyDocumentRecord,
 } from "@drts/contracts";
 
 import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
@@ -30,6 +31,9 @@ import { DriverSettingsController } from "../../../../apps/api/src/modules/drive
 import { DriverSettingsRepository } from "../../../../apps/api/src/modules/driver-settings/driver-settings.repository";
 import { DriverSettingsService } from "../../../../apps/api/src/modules/driver-settings/driver-settings.service";
 import { IdentityRepository } from "../../../../apps/api/src/modules/identity/identity.repository";
+import { SupplyReviewService } from "../../../../apps/api/src/modules/fleet-partner/supply-review.service";
+import { SupplySubmissionRepository } from "../../../../apps/api/src/modules/fleet-partner/supply-submission.repository";
+import { SupplySubmissionService } from "../../../../apps/api/src/modules/fleet-partner/supply-submission.service";
 import { OWNED_MOBILITY_TRIP_COMPLETED_EVENT } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility-events";
 import { OwnedMobilityTaskEventsService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility-task-events.service";
 import { OwnedMobilityService } from "../../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
@@ -8309,6 +8313,620 @@ describe.skipIf(!baseDatabaseUrl)(
             delete process.env.JWT_SECRET;
           } else {
             process.env.JWT_SECRET = previousJwtSecret;
+          }
+        }
+      },
+      120_000,
+    );
+
+    it(
+      "preserves committed deviceBindings and profileUpdatedAt when approving profile_correction renewals across warm/cold instances and pool sizes",
+      async () => {
+        const previousJwtSecret = process.env.JWT_SECRET;
+        if (!previousJwtSecret) {
+          process.env.JWT_SECRET =
+            "c060_synthetic_test_jwt_secret_minimum_32_characters!";
+        }
+        const suffix = randomUUID().slice(0, 8);
+        const touchedDrivers: string[] = [];
+        const touchedFleetPartners: string[] = [];
+        const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
+
+        const spawn = async (label: string, maxPoolSize: number) => {
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            label,
+            label,
+            {
+              maxPoolSize,
+              connectionTimeoutMillis: 5_000,
+              persistAudit: true,
+              enableRegistry: true,
+            },
+          );
+          instances.push(instance);
+          const session = new DriverDeviceSessionService(
+            new JwtAuthService(new IdentityRepository(instance.database)),
+            instance.profileService,
+            new DriverDeviceSessionRepository(instance.database),
+            instance.registryService!,
+          );
+          await session.onModuleInit();
+          const submissionRepository = new SupplySubmissionRepository(
+            instance.database,
+          );
+          const submissionService = new SupplySubmissionService(
+            submissionRepository,
+            instance.registryService!,
+            instance.audit,
+          );
+          await submissionService.onModuleInit();
+          const reviewService = new SupplyReviewService(
+            instance.registryService!,
+            submissionRepository,
+          );
+          await reviewService.onModuleInit();
+          return {
+            instance,
+            session,
+            submissionRepository,
+            submissionService,
+            reviewService,
+          };
+        };
+
+        const addSyntheticDoc = async (
+          ctx: Awaited<ReturnType<typeof spawn>>,
+          fleetPartnerId: string,
+          submissionId: string,
+          documentType: SupplyDocumentRecord["documentType"],
+          effectiveFrom: string,
+          effectiveUntil: string,
+        ) => {
+          const sub = ctx.submissionService.requireScopedSubmission(
+            submissionId,
+            fleetPartnerId,
+          );
+          const doc: SupplyDocumentRecord = {
+            documentId: randomUUID(),
+            fleetPartnerId,
+            submissionId,
+            documentType,
+            fileObjectKey: `fleet-supply/${fleetPartnerId}/${submissionId}/${documentType}.pdf`,
+            originalFileName: `${documentType}.pdf`,
+            contentType: "application/pdf",
+            fileSize: 1024,
+            checksumSha256: "a".repeat(64),
+            effectiveFrom,
+            effectiveUntil,
+            reviewStatus: "pending",
+            reviewComment: null,
+            uploadedBy: "fleet-manager-1",
+            uploadedAt: new Date().toISOString(),
+          };
+          ctx.submissionService.replaceDocument(doc);
+          ctx.submissionService.bumpRevisionForSubmission(sub);
+          await ctx.submissionService.persistSubmissionAndDocuments(
+            sub,
+            ctx.submissionService.listDocumentsForSubmission(submissionId),
+            "r16_upload_doc",
+          );
+        };
+
+        const driverIdentityFor = (driverId: string) => ({
+          authMode: "bootstrap_headers" as const,
+          realm: "driver" as const,
+          actorType: "driver_user" as const,
+          actorId: driverId,
+          tenantId: null,
+          roleFamilies: ["driver" as const],
+          roles: ["driver_user"],
+          scopes: ["driver:read", "driver:write"],
+          requestId: null,
+        });
+
+        try {
+          for (const maxPoolSize of [1, 2] as const) {
+            for (const mode of ["warm", "cold"] as const) {
+              for (const getBeforeApprove of [false, true] as const) {
+                const tag = `p${maxPoolSize}-${mode}-${getBeforeApprove ? "get" : "noget"}`;
+                const fleetPartnerId = randomUUID();
+                touchedFleetPartners.push(fleetPartnerId);
+                const a = await spawn(`r16-${tag}-a`, maxPoolSize);
+                let b: Awaited<ReturnType<typeof spawn>> | undefined;
+                if (mode === "cold") {
+                  b = await spawn(`r16-${tag}-b`, maxPoolSize);
+                }
+
+                const created = await a.submissionService.createDriverDraft(
+                  fleetPartnerId,
+                  "fleet-manager-1",
+                  {
+                    name: "QA Initial",
+                    mobile: "0912888001",
+                    professionalDriverLicenseNo: `PDL-${tag}-${suffix}`,
+                    professionalDriverLicenseExpiry: "2030-12-31",
+                    taxiDriverRegistrationNo: `REG-${tag}-${suffix}`,
+                    taxiDriverRegistrationArea: "台北市",
+                    taxiDriverRegistrationExpiry: "2030-12-31",
+                    supportedServiceProductCodes: ["taxi_realtime"],
+                    preferredVehicleSubmissionId: null,
+                  },
+                );
+                const driverSubId = created.submission.submissionId;
+                await addSyntheticDoc(
+                  a,
+                  fleetPartnerId,
+                  driverSubId,
+                  "professional_driver_license",
+                  "2025-01-01",
+                  "2030-12-31",
+                );
+                await addSyntheticDoc(
+                  a,
+                  fleetPartnerId,
+                  driverSubId,
+                  "taxi_driver_registration",
+                  "2025-01-01",
+                  "2030-12-31",
+                );
+                const dBefore =
+                  await a.submissionService.getSupplySubmissionDetail(
+                    fleetPartnerId,
+                    driverSubId,
+                  );
+                await a.submissionService.submitSupplySubmission(
+                  fleetPartnerId,
+                  driverSubId,
+                  "fleet-manager-1",
+                  { expectedRevisionNo: dBefore.submission.revisionNo },
+                );
+                const dSub =
+                  await a.submissionService.getSupplySubmissionDetail(
+                    fleetPartnerId,
+                    driverSubId,
+                  );
+                const dRev = await a.reviewService.startSubmissionReview(
+                  driverSubId,
+                  {
+                    expectedRevisionNo: dSub.submission.revisionNo,
+                    reasonCode: "manual_screening",
+                  },
+                  "platform-reviewer-1",
+                );
+                const approvedInit = await a.reviewService.approveSubmission(
+                  driverSubId,
+                  {
+                    expectedRevisionNo: dRev.revisionNo,
+                    reasonCode: "all_documents_valid",
+                  },
+                  "platform-reviewer-1",
+                );
+                const driverId = approvedInit.canonicalDriverId!;
+                touchedDrivers.push(driverId);
+
+                const inv0 = await a.session.issueRegistrationInvitation({
+                  driverId,
+                });
+                const reg0 = await a.session.register({
+                  activationToken: inv0.activationToken,
+                  deviceId: `dev0-${tag}-${suffix}`,
+                  deviceLabel: "Device 0",
+                });
+                await a.instance.profileController.updateProfile(
+                  driverIdentityFor(driverId),
+                  { name: "QA Confirmed", phone: "test-02", driverSurname: "陳" },
+                  `r16-upd-${tag}-${suffix}`,
+                );
+
+                if (mode === "warm") {
+                  b = await spawn(`r16-${tag}-b`, maxPoolSize);
+                }
+                const instB = b!;
+
+                const renDraft = await a.submissionService.createRenewalDraft(
+                  fleetPartnerId,
+                  "fleet-manager-1",
+                  {
+                    submissionType: "profile_correction",
+                    subjectDriverId: driverId,
+                    driverDraft: {
+                      professionalDriverLicenseExpiry: "2032-06-30",
+                      taxiDriverRegistrationExpiry: "2032-06-30",
+                    },
+                  },
+                );
+                const renSubId = renDraft.submission.submissionId;
+                await addSyntheticDoc(
+                  a,
+                  fleetPartnerId,
+                  renSubId,
+                  "professional_driver_license",
+                  "2026-01-01",
+                  "2032-06-30",
+                );
+                await addSyntheticDoc(
+                  a,
+                  fleetPartnerId,
+                  renSubId,
+                  "taxi_driver_registration",
+                  "2026-01-01",
+                  "2032-06-30",
+                );
+                const rBefore =
+                  await a.submissionService.getSupplySubmissionDetail(
+                    fleetPartnerId,
+                    renSubId,
+                  );
+                await a.submissionService.submitSupplySubmission(
+                  fleetPartnerId,
+                  renSubId,
+                  "fleet-manager-1",
+                  { expectedRevisionNo: rBefore.submission.revisionNo },
+                );
+                const rSub =
+                  await a.submissionService.getSupplySubmissionDetail(
+                    fleetPartnerId,
+                    renSubId,
+                  );
+                const rRev = await a.reviewService.startSubmissionReview(
+                  renSubId,
+                  {
+                    expectedRevisionNo: rSub.submission.revisionNo,
+                    reasonCode: "manual_screening",
+                  },
+                  "platform-reviewer-2",
+                );
+
+                const inv1 = await instB.session.issueRegistrationInvitation({
+                  driverId,
+                });
+                const reg1 = await instB.session.register({
+                  activationToken: inv1.activationToken,
+                  deviceId: `dev1-${tag}-${suffix}`,
+                  deviceLabel: "Device 1",
+                });
+
+                await a.instance.registryController!.updateDriverLicenses(
+                  driverId,
+                  { licenseExpiry: "2031-12-31T00:00:00.000Z" },
+                  `r16-lic-${tag}-${suffix}`,
+                );
+
+                const preLock =
+                  await a.instance.registryRepository!.lockDriver(driverId);
+                const expectedProfile =
+                  await a.instance.profileRepository.findByDriverId(driverId);
+                const preMap = new Map(
+                  (preLock?.deviceBindings ?? []).map((x) => [
+                    x.bindingId,
+                    x.status,
+                  ]),
+                );
+                expect(preLock?.deviceBindings, `${tag}:preLock`).toHaveLength(
+                  2,
+                );
+                expect(preMap.get(reg0.bindingId), `${tag}:preD0`).toBe(
+                  "revoked",
+                );
+                expect(preMap.get(reg1.bindingId), `${tag}:preD1`).toBe(
+                  "active",
+                );
+
+                if (getBeforeApprove) {
+                  await instB.instance.profileController.getProfile(
+                    driverIdentityFor(driverId),
+                    `r16-get-${tag}-${suffix}`,
+                  );
+                }
+
+                const approvedRen = await instB.reviewService.approveSubmission(
+                  renSubId,
+                  {
+                    expectedRevisionNo: rRev.revisionNo,
+                    reasonCode: "all_documents_valid",
+                  },
+                  "platform-reviewer-2",
+                );
+                expect(approvedRen.status, `${tag}:status`).toBe("approved");
+                expect(approvedRen.canonicalDriverId, `${tag}:driverId`).toBe(
+                  driverId,
+                );
+
+                const c = await spawn(`r16-${tag}-c`, 2);
+                const aAfter =
+                  await a.instance.registryRepository!.lockDriver(driverId);
+                const bAfter = instB.instance
+                  .registryService!.listDrivers()
+                  .find((d) => d.driverId === driverId);
+                const cList = (
+                  await c.instance.registryController!.listDrivers(
+                    `r16-lst-${tag}-${suffix}`,
+                    driverId,
+                  )
+                ).data.items.find((d) => d.driverId === driverId);
+                const cProfile = (
+                  await c.instance.profileController.getProfile(
+                    driverIdentityFor(driverId),
+                    `r16-cget-${tag}-${suffix}`,
+                  )
+                ).data;
+                const { rows: bindingRows } = await c.instance.database.query<{
+                  binding_id: string;
+                  status: string;
+                }>(
+                  "SELECT binding_id, status FROM iam.driver_device_bindings WHERE driver_id = $1",
+                  [driverId],
+                );
+
+                for (const [who, row] of [
+                  ["A", aAfter],
+                  ["B", bAfter],
+                  ["C", cList],
+                ] as const) {
+                  expect(row?.professionalDriverLicenseExpiry, `${tag}:${who}:profExp`).toBe(
+                    "2032-06-30",
+                  );
+                  expect(row?.taxiDriverRegistrationExpiry, `${tag}:${who}:regExp`).toBe(
+                    "2032-06-30",
+                  );
+                  expect(row?.licensesValid, `${tag}:${who}:licensesValid`).toBe(true);
+                  expect(row?.profileUpdatedAt, `${tag}:${who}:profileUpdatedAt`).toBe(
+                    expectedProfile?.updatedAt,
+                  );
+                  const bm = new Map(
+                    (row?.deviceBindings ?? []).map((x) => [
+                      x.bindingId,
+                      x.status,
+                    ]),
+                  );
+                  expect(row?.deviceBindings, `${tag}:${who}:count`).toHaveLength(2);
+                  expect(bm.get(reg0.bindingId), `${tag}:${who}:D0`).toBe("revoked");
+                  expect(bm.get(reg1.bindingId), `${tag}:${who}:D1`).toBe("active");
+                }
+                expect(cProfile).toMatchObject({
+                  name: "QA Confirmed",
+                  phone: "test-02",
+                  driverSurname: "陳",
+                });
+                expect(bindingRows).toHaveLength(2);
+                const sqlBindingMap = new Map(
+                  bindingRows.map((row) => [row.binding_id, row.status]),
+                );
+                expect(sqlBindingMap.get(reg0.bindingId)).toBe("revoked");
+                expect(sqlBindingMap.get(reg1.bindingId)).toBe("active");
+              }
+            }
+          }
+
+          // Rollback isolation: failing approval must not pollute warm B's shared profile/driver cache.
+          const rbFleetPartnerId = randomUUID();
+          touchedFleetPartners.push(rbFleetPartnerId);
+          const rbA = await spawn("r16-rb-a", 1);
+          const rbInitDraft = await rbA.submissionService.createDriverDraft(
+            rbFleetPartnerId,
+            "fleet-manager-1",
+            {
+              name: "QA Rollback",
+              mobile: "0912888099",
+              professionalDriverLicenseNo: `PDL-RB-${suffix}`,
+              professionalDriverLicenseExpiry: "2030-12-31",
+              taxiDriverRegistrationNo: `REG-RB-${suffix}`,
+              taxiDriverRegistrationArea: "台北市",
+              taxiDriverRegistrationExpiry: "2030-12-31",
+              supportedServiceProductCodes: ["taxi_realtime"],
+              preferredVehicleSubmissionId: null,
+            },
+          );
+          const rbSubId = rbInitDraft.submission.submissionId;
+          await addSyntheticDoc(
+            rbA,
+            rbFleetPartnerId,
+            rbSubId,
+            "professional_driver_license",
+            "2025-01-01",
+            "2030-12-31",
+          );
+          await addSyntheticDoc(
+            rbA,
+            rbFleetPartnerId,
+            rbSubId,
+            "taxi_driver_registration",
+            "2025-01-01",
+            "2030-12-31",
+          );
+          const rbBefore =
+            await rbA.submissionService.getSupplySubmissionDetail(
+              rbFleetPartnerId,
+              rbSubId,
+            );
+          await rbA.submissionService.submitSupplySubmission(
+            rbFleetPartnerId,
+            rbSubId,
+            "fleet-manager-1",
+            { expectedRevisionNo: rbBefore.submission.revisionNo },
+          );
+          const rbSub = await rbA.submissionService.getSupplySubmissionDetail(
+            rbFleetPartnerId,
+            rbSubId,
+          );
+          const rbRev = await rbA.reviewService.startSubmissionReview(
+            rbSubId,
+            {
+              expectedRevisionNo: rbSub.submission.revisionNo,
+              reasonCode: "manual_screening",
+            },
+            "platform-reviewer-1",
+          );
+          const rbApproved = await rbA.reviewService.approveSubmission(
+            rbSubId,
+            {
+              expectedRevisionNo: rbRev.revisionNo,
+              reasonCode: "all_documents_valid",
+            },
+            "platform-reviewer-1",
+          );
+          const rbDriverId = rbApproved.canonicalDriverId!;
+          touchedDrivers.push(rbDriverId);
+          const rbInv0 = await rbA.session.issueRegistrationInvitation({
+            driverId: rbDriverId,
+          });
+          await rbA.session.register({
+            activationToken: rbInv0.activationToken,
+            deviceId: `dev0-rb-${suffix}`,
+            deviceLabel: "RB Device 0",
+          });
+          await rbA.instance.profileController.updateProfile(
+            driverIdentityFor(rbDriverId),
+            { name: "RB Confirmed", phone: "rb-01", driverSurname: "林" },
+            `r16-rb-upd-${suffix}`,
+          );
+          const rbB = await spawn("r16-rb-b", 1);
+          const rbPreCacheProfile =
+            rbB.instance.profileService.findProfileForDriver(rbDriverId);
+          const rbPreList = rbB.instance
+            .registryService!.listDrivers()
+            .find((d) => d.driverId === rbDriverId);
+          const rbRenDraft = await rbA.submissionService.createRenewalDraft(
+            rbFleetPartnerId,
+            "fleet-manager-1",
+            {
+              submissionType: "profile_correction",
+              subjectDriverId: rbDriverId,
+              driverDraft: {
+                professionalDriverLicenseExpiry: "2032-06-30",
+                taxiDriverRegistrationExpiry: "2032-06-30",
+              },
+            },
+          );
+          const rbRenSubId = rbRenDraft.submission.submissionId;
+          await addSyntheticDoc(
+            rbA,
+            rbFleetPartnerId,
+            rbRenSubId,
+            "professional_driver_license",
+            "2026-01-01",
+            "2032-06-30",
+          );
+          await addSyntheticDoc(
+            rbA,
+            rbFleetPartnerId,
+            rbRenSubId,
+            "taxi_driver_registration",
+            "2026-01-01",
+            "2032-06-30",
+          );
+          const rbRBefore =
+            await rbA.submissionService.getSupplySubmissionDetail(
+              rbFleetPartnerId,
+              rbRenSubId,
+            );
+          await rbA.submissionService.submitSupplySubmission(
+            rbFleetPartnerId,
+            rbRenSubId,
+            "fleet-manager-1",
+            { expectedRevisionNo: rbRBefore.submission.revisionNo },
+          );
+          const rbRSub = await rbA.submissionService.getSupplySubmissionDetail(
+            rbFleetPartnerId,
+            rbRenSubId,
+          );
+          const rbRRev = await rbA.reviewService.startSubmissionReview(
+            rbRenSubId,
+            {
+              expectedRevisionNo: rbRSub.submission.revisionNo,
+              reasonCode: "manual_screening",
+            },
+            "platform-reviewer-2",
+          );
+          // Rebind D1 on A so DB diverges from rbB's warm cache, then force workflow persist failure.
+          const rbInv1 = await rbA.session.issueRegistrationInvitation({
+            driverId: rbDriverId,
+          });
+          await rbA.session.register({
+            activationToken: rbInv1.activationToken,
+            deviceId: `dev1-rb-${suffix}`,
+            deviceLabel: "RB Device 1",
+          });
+          const persistSpy = vi
+            .spyOn(rbB.submissionRepository, "persistSubmissionWorkflow")
+            .mockRejectedValueOnce(new Error("r16-simulated-approval-rollback"));
+          await expect(
+            rbB.reviewService.approveSubmission(
+              rbRenSubId,
+              {
+                expectedRevisionNo: rbRRev.revisionNo,
+                reasonCode: "all_documents_valid",
+              },
+              "platform-reviewer-2",
+            ),
+          ).rejects.toThrow("r16-simulated-approval-rollback");
+          persistSpy.mockRestore();
+
+          expect(
+            rbB.instance.profileService.findProfileForDriver(rbDriverId)
+              ?.deviceBindings,
+          ).toEqual(rbPreCacheProfile?.deviceBindings);
+          expect(
+            rbB.instance
+              .registryService!.listDrivers()
+              .find((d) => d.driverId === rbDriverId)?.deviceBindings,
+          ).toEqual(rbPreList?.deviceBindings);
+          expect(
+            rbB.instance
+              .registryService!.listDrivers()
+              .find((d) => d.driverId === rbDriverId)
+              ?.professionalDriverLicenseExpiry,
+          ).toBe("2030-12-31");
+        } finally {
+          try {
+            if (instances[0]) {
+              if (touchedFleetPartners.length > 0) {
+                await instances[0].database.query(
+                  "DELETE FROM fleet.supply_review_events WHERE submission_id IN (SELECT submission_id FROM fleet.supply_submissions WHERE fleet_partner_id = ANY($1::text[]))",
+                  [touchedFleetPartners],
+                );
+                await instances[0].database.query(
+                  "DELETE FROM fleet.vehicle_fleet_affiliations WHERE source_submission_id IN (SELECT submission_id FROM fleet.supply_submissions WHERE fleet_partner_id = ANY($1::text[]))",
+                  [touchedFleetPartners],
+                );
+                await instances[0].database.query(
+                  "DELETE FROM fleet.supply_submissions WHERE fleet_partner_id = ANY($1::text[])",
+                  [touchedFleetPartners],
+                );
+              }
+              if (touchedDrivers.length > 0) {
+                await instances[0].database.query(
+                  "DELETE FROM iam.driver_refresh_families WHERE driver_id = ANY($1::text[])",
+                  [touchedDrivers],
+                );
+                await instances[0].database.query(
+                  "DELETE FROM iam.driver_device_bindings WHERE driver_id = ANY($1::text[])",
+                  [touchedDrivers],
+                );
+                await instances[0].database.query(
+                  "DELETE FROM iam.driver_device_invitations WHERE driver_id = ANY($1::text[])",
+                  [touchedDrivers],
+                );
+                await instances[0].database.query(
+                  "DELETE FROM reg.phase1_registry_drivers WHERE driver_id = ANY($1::text[])",
+                  [touchedDrivers],
+                );
+                await instances[0].database.query(
+                  "DELETE FROM ops.phase1_driver_profiles WHERE driver_id = ANY($1::text[])",
+                  [touchedDrivers],
+                );
+              }
+            }
+          } finally {
+            for (const instance of instances) {
+              await instance.close();
+            }
+            if (previousJwtSecret === undefined) {
+              delete process.env.JWT_SECRET;
+            } else {
+              process.env.JWT_SECRET = previousJwtSecret;
+            }
           }
         }
       },

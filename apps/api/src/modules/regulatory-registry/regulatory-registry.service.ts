@@ -162,6 +162,16 @@ export type SubmissionProvisioningResult = ProvisionedCanonicalRecordIds & {
   vehicleAffiliation: VehicleFleetAffiliationRecord | null;
   supplyPair: RegulatorySupplyPair | null;
   stagedChanges?: PersistRegulatoryRegistryChanges | undefined;
+  stagedDriverProfiles?:
+    | ReadonlyArray<{
+        driverId: string;
+        persisted: DriverProfileRecord | null;
+        cacheVersionsBeforeRead: {
+          profileWriteVersion: number;
+          deviceBindingWriteVersion: number;
+        };
+      }>
+    | undefined;
   commitVolatileRenewal?: (() => Promise<void>) | undefined;
 };
 
@@ -1159,10 +1169,16 @@ export class RegulatoryRegistryService
 
   private async prepareAllDriversAuthority(): Promise<void> {
     const repository = this.regulatoryRegistryRepository;
-    if (
-      !repository?.isEnabled() ||
-      typeof repository.listCommittedDrivers !== "function"
-    ) {
+    const canReadCommitted =
+      Boolean(repository?.isEnabled()) &&
+      typeof repository?.listCommittedDrivers === "function" &&
+      (typeof repository.hasCommittedDriverReadSupport !== "function" ||
+        repository.hasCommittedDriverReadSupport() ||
+        Object.prototype.hasOwnProperty.call(
+          repository,
+          "listCommittedDrivers",
+        ));
+    if (!canReadCommitted) {
       return;
     }
     if (this.hasActiveDriverTransaction()) {
@@ -1736,6 +1752,19 @@ export class RegulatoryRegistryService
    * to in-memory state only after the approval transaction or volatile submission write has committed. */
   async publishCommittedProvisioning(result: SubmissionProvisioningResult) {
     this.publishCommittedSupplyPair(result.supplyPair);
+    if (
+      result.stagedDriverProfiles?.length &&
+      typeof this.driverProfileService?.syncCommittedProfileToCache ===
+        "function"
+    ) {
+      for (const stagedProfile of result.stagedDriverProfiles) {
+        this.driverProfileService.syncCommittedProfileToCache(
+          stagedProfile.driverId,
+          stagedProfile.persisted,
+          stagedProfile.cacheVersionsBeforeRead,
+        );
+      }
+    }
     const changes = result.stagedChanges;
     if (changes) {
       if (changes.drivers?.length) {
@@ -1864,6 +1893,41 @@ export class RegulatoryRegistryService
         );
       }
 
+      let profileOverride: DriverProfileRecord | null | undefined;
+      let stagedDriverProfiles:
+        | SubmissionProvisioningResult["stagedDriverProfiles"]
+        | undefined;
+      if (
+        useDbTransaction &&
+        this.shouldRefreshProfileAuthority() &&
+        typeof this.driverProfileService
+          ?.refreshProfileAuthorityInTransaction === "function"
+      ) {
+        const cacheVersionsBeforeRead =
+          !this.hasActiveDriverTransaction() &&
+          typeof this.driverProfileService.captureProfileCacheVersions ===
+            "function"
+            ? this.driverProfileService.captureProfileCacheVersions(driverId)
+            : undefined;
+        const refreshedProfile =
+          await this.driverProfileService.refreshProfileAuthorityInTransaction(
+            driverId,
+            executor!,
+          );
+        if (refreshedProfile.loaded) {
+          profileOverride = refreshedProfile.profile;
+          if (cacheVersionsBeforeRead) {
+            stagedDriverProfiles = [
+              {
+                driverId,
+                persisted: refreshedProfile.persisted,
+                cacheVersionsBeforeRead,
+              },
+            ];
+          }
+        }
+      }
+
       const licenseDoc = command.documents.find(
         (doc) => doc.documentType === "professional_driver_license",
       );
@@ -1906,6 +1970,7 @@ export class RegulatoryRegistryService
           profileUpdatedAt: command.approvedAt,
         },
         Date.parse(command.approvedAt),
+        profileOverride,
       );
 
       changes.drivers = [
@@ -1991,6 +2056,9 @@ export class RegulatoryRegistryService
         vehicleAffiliation: null,
         supplyPair: null,
         stagedChanges: stageInMemoryUpdates ? changes : undefined,
+        ...(stageInMemoryUpdates && stagedDriverProfiles
+          ? { stagedDriverProfiles }
+          : {}),
         commitVolatileRenewal: deferVolatileCommit
           ? async () => {
               this.persistChanges(changes, "provision_driver_renewal");
@@ -3165,11 +3233,17 @@ export class RegulatoryRegistryService
     driverId: string,
   ): Promise<DriverRegistryRecord> {
     const repository = this.regulatoryRegistryRepository;
-    if (
-      repository?.isEnabled() &&
-      typeof repository.findCommittedDriver === "function"
-    ) {
-      const persisted = await repository.findCommittedDriver(driverId);
+    const canReadCommitted =
+      Boolean(repository?.isEnabled()) &&
+      typeof repository?.findCommittedDriver === "function" &&
+      (typeof repository.hasCommittedDriverReadSupport !== "function" ||
+        repository.hasCommittedDriverReadSupport() ||
+        Object.prototype.hasOwnProperty.call(
+          repository,
+          "findCommittedDriver",
+        ));
+    if (canReadCommitted) {
+      const persisted = await repository!.findCommittedDriver(driverId);
       if (persisted) {
         return persisted;
       }

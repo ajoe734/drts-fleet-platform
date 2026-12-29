@@ -21,6 +21,7 @@ import type { DatabaseService } from "../../common/db";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
 import {
   DriverProfileRepository,
+  type DriverProfileQueryExecutor,
   type DriverProfileUpdatePatch,
 } from "./driver-profile.repository";
 
@@ -222,7 +223,10 @@ export class DriverProfileService implements OnModuleInit {
    */
   async refreshProfileAuthorityInTransaction(
     driverId: string,
-    executor?: PoolClient | Pick<DatabaseService, "query">,
+    executor?:
+      | PoolClient
+      | Pick<DatabaseService, "query">
+      | DriverProfileQueryExecutor,
   ): Promise<{
     loaded: boolean;
     persisted: DriverProfileRecord | null;
@@ -238,7 +242,9 @@ export class DriverProfileService implements OnModuleInit {
     }
     const queryExecutor =
       executor && typeof executor.query === "function" ? executor : undefined;
-    const txToken = this.getActiveTransactionToken() ?? queryExecutor;
+    // Key tx isolation only on the ambient ALS transaction token, never on a
+    // raw pooled PoolClient that can be reused across unrelated transactions.
+    const txToken = this.getActiveTransactionToken();
     const deviceBindingVersionBeforeRead = txToken
       ? this.getTxDeviceBindingWriteVersion(txToken, normalizedDriverId)
       : this.getDeviceBindingWriteVersion(normalizedDriverId);
