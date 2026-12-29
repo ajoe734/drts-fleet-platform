@@ -52,6 +52,9 @@ import {
 } from "./templates/approval-notification.templates";
 
 const MAX_IN_MEMORY_AUDIT_LOGS = 1000;
+const EVIDENCE_GOVERNANCE_RECOVERY_BASE_BACKOFF_MS = 1_000;
+const EVIDENCE_GOVERNANCE_RECOVERY_MAX_BACKOFF_MS = 30_000;
+const EVIDENCE_GOVERNANCE_RECOVERY_TIMEOUT_MS = 10_000;
 
 type OperationalIdentity = Pick<
   IdentityContext,
@@ -244,6 +247,16 @@ export class AuditNotificationService implements OnModuleInit {
 
   private evidenceGovernanceAvailable = true;
 
+  private evidenceGovernanceVersion = 0;
+
+  private evidenceGovernanceRecoveryInFlight: Promise<boolean> | null = null;
+
+  private evidenceGovernanceRecoveryPendingLogs: AuditLogRecord[] | null = null;
+
+  private evidenceGovernanceFailureCount = 0;
+
+  private evidenceGovernanceNextRetryAt = 0;
+
   // Serialize validation with ACK publication so concurrent commands cannot validate
   // against a stale hold/exception while an earlier write is still pending.
   private evidenceGovernanceCommands: Promise<unknown> = Promise.resolve();
@@ -263,9 +276,12 @@ export class AuditNotificationService implements OnModuleInit {
     }
 
     // Ordinary feed fallback must not turn failed governance authority into no-hold.
-    const [recent, governance] = await Promise.allSettled([
+    const [recent] = await Promise.allSettled([
       this.auditLogRepository.loadRecent(MAX_IN_MEMORY_AUDIT_LOGS),
-      this.auditLogRepository.loadEvidenceGovernanceTrail(),
+      this.recoverEvidenceGovernance({
+        force: true,
+        context: "governance init",
+      }),
     ]);
     if (recent.status === "fulfilled") {
       this.auditLogs = trimAuditLogs(recent.value);
@@ -276,16 +292,96 @@ export class AuditNotificationService implements OnModuleInit {
       );
       this.auditLogs = trimAuditLogs([cloneAuditLog(BOOTSTRAP_AUDIT_LOG)]);
     }
-    if (governance.status === "fulfilled") {
-      this.rebuildEvidenceGovernanceState(governance.value);
+  }
+
+  async recoverEvidenceGovernance(options?: {
+    force?: boolean;
+    context?: string;
+  }): Promise<boolean> {
+    if (!this.auditLogRepository) {
       this.evidenceGovernanceAvailable = true;
-    } else {
-      this.auditLogRepository.reportPersistenceFailure(
-        governance.reason,
-        "governance init",
-      );
-      this.evidenceGovernanceAvailable = !this.auditLogRepository.isEnabled?.();
+      return true;
     }
+
+    const force = options?.force ?? false;
+    if (!force && !this.auditLogRepository.isEnabled?.()) {
+      this.evidenceGovernanceAvailable = true;
+      return true;
+    }
+    if (this.evidenceGovernanceAvailable && !force) {
+      return true;
+    }
+
+    if (this.evidenceGovernanceRecoveryInFlight) {
+      const recovered = await this.evidenceGovernanceRecoveryInFlight;
+      if (recovered || !force) {
+        return recovered;
+      }
+      if (this.evidenceGovernanceRecoveryInFlight) {
+        return this.evidenceGovernanceRecoveryInFlight;
+      }
+    }
+
+    const now = Date.now();
+    if (!force && now < this.evidenceGovernanceNextRetryAt) {
+      return false;
+    }
+
+    const context = options?.context ?? "governance recovery";
+    const pendingLogs: AuditLogRecord[] = [];
+    const startVersion = this.evidenceGovernanceVersion;
+    this.evidenceGovernanceRecoveryPendingLogs = pendingLogs;
+
+    const repository = this.auditLogRepository;
+    let attempt: Promise<boolean> | null = null;
+    attempt = (async () => {
+      try {
+        const trail = await this.loadEvidenceGovernanceTrailWithTimeout(
+          repository,
+        );
+        const mergedTrail =
+          this.evidenceGovernanceVersion === startVersion ||
+          pendingLogs.length === 0
+            ? trail
+            : [
+                ...trail,
+                ...pendingLogs.filter(
+                  (pending) =>
+                    !trail.some((row) => row.auditId === pending.auditId),
+                ),
+              ];
+        this.rebuildEvidenceGovernanceState(mergedTrail);
+        this.evidenceGovernanceAvailable = true;
+        this.evidenceGovernanceFailureCount = 0;
+        this.evidenceGovernanceNextRetryAt = 0;
+        return true;
+      } catch (error) {
+        repository.reportPersistenceFailure(error, context);
+        this.evidenceGovernanceAvailable = !repository.isEnabled?.();
+        this.evidenceGovernanceFailureCount += 1;
+        if (context === "governance init") {
+          this.evidenceGovernanceNextRetryAt = 0;
+        } else {
+          const backoffMs = Math.min(
+            EVIDENCE_GOVERNANCE_RECOVERY_MAX_BACKOFF_MS,
+            EVIDENCE_GOVERNANCE_RECOVERY_BASE_BACKOFF_MS *
+              2 ** Math.max(0, this.evidenceGovernanceFailureCount - 2),
+          );
+          this.evidenceGovernanceNextRetryAt = Date.now() + backoffMs;
+        }
+        return false;
+      } finally {
+        if (this.evidenceGovernanceRecoveryInFlight === attempt) {
+          this.evidenceGovernanceRecoveryInFlight = null;
+        }
+        if (this.evidenceGovernanceRecoveryPendingLogs === pendingLogs) {
+          this.evidenceGovernanceRecoveryPendingLogs = null;
+        }
+      }
+    })();
+
+    this.evidenceGovernanceRecoveryInFlight = attempt;
+    return attempt;
   }
 
   listNotifications() {
@@ -555,7 +651,7 @@ export class AuditNotificationService implements OnModuleInit {
   ) {
     return this.runEvidenceGovernanceCommand(async () => {
       const actor = this.requireOperationalIdentity(identity);
-      this.assertEvidenceGovernanceAvailable();
+      await this.ensureEvidenceGovernanceAvailable();
       const policy = getEvidenceRetentionPolicy(command.family);
       this.assertLegalHoldPlacementAllowed(policy.family, actor);
 
@@ -634,7 +730,7 @@ export class AuditNotificationService implements OnModuleInit {
   ) {
     return this.runEvidenceGovernanceCommand(async () => {
       const actor = this.requireOperationalIdentity(identity);
-      this.assertEvidenceGovernanceAvailable();
+      await this.ensureEvidenceGovernanceAvailable();
       const normalizedHoldId = this.requireNonBlank(holdId, "holdId");
       const existing = this.evidenceLegalHolds.get(normalizedHoldId);
       if (!existing) {
@@ -702,7 +798,7 @@ export class AuditNotificationService implements OnModuleInit {
   ) {
     return this.runEvidenceGovernanceCommand(async () => {
       const actor = this.requireOperationalIdentity(identity);
-      this.assertEvidenceGovernanceAvailable();
+      await this.ensureEvidenceGovernanceAvailable();
       const policy = getEvidenceRetentionPolicy(command.family);
       this.assertLegalHoldPlacementAllowed(policy.family, actor);
 
@@ -800,7 +896,7 @@ export class AuditNotificationService implements OnModuleInit {
   ) {
     return this.runEvidenceGovernanceCommand(async () => {
       const actor = this.requireOperationalIdentity(identity);
-      this.assertEvidenceGovernanceAvailable();
+      await this.ensureEvidenceGovernanceAvailable();
       const normalizedExceptionId = this.requireNonBlank(
         exceptionId,
         "exceptionId",
@@ -934,7 +1030,7 @@ export class AuditNotificationService implements OnModuleInit {
     },
   ) {
     const auditLog = this.appendAuditLog(input);
-    this.applyEvidenceGovernanceLog(auditLog);
+    this.applyEvidenceGovernanceMutation(auditLog);
     return auditLog;
   }
 
@@ -945,7 +1041,7 @@ export class AuditNotificationService implements OnModuleInit {
     },
   ) {
     const auditLog = this.appendAuditLog(input, true);
-    this.applyEvidenceGovernanceLog(auditLog);
+    this.applyEvidenceGovernanceMutation(auditLog);
     if (this.auditLogRepository?.isEnabled()) {
       await this.auditLogRepository.append(auditLog);
     }
@@ -1019,8 +1115,68 @@ export class AuditNotificationService implements OnModuleInit {
     return auditLog;
   }
 
+  private loadEvidenceGovernanceTrailWithTimeout(
+    repository: AuditLogRepository,
+  ): Promise<AuditLogRecord[]> {
+    return new Promise<AuditLogRecord[]>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        reject(
+          new Error(
+            `Evidence governance trail load timed out after ${EVIDENCE_GOVERNANCE_RECOVERY_TIMEOUT_MS}ms`,
+          ),
+        );
+      }, EVIDENCE_GOVERNANCE_RECOVERY_TIMEOUT_MS);
+      timer.unref?.();
+
+      repository.loadEvidenceGovernanceTrail().then(
+        (trail) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          resolve(trail);
+        },
+        (error: unknown) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
+  }
+
   private assertEvidenceGovernanceAvailable() {
     if (!this.evidenceGovernanceAvailable) {
+      void this.recoverEvidenceGovernance({
+        context: "governance recovery",
+      }).catch(() => undefined);
+      throw new ApiRequestError(
+        503,
+        "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+        "The authoritative evidence governance trail is unavailable.",
+        undefined,
+        true,
+      );
+    }
+  }
+
+  private async ensureEvidenceGovernanceAvailable() {
+    if (this.evidenceGovernanceAvailable) {
+      return;
+    }
+    const recovered = await this.recoverEvidenceGovernance({
+      context: "governance recovery",
+    });
+    if (!recovered || !this.evidenceGovernanceAvailable) {
       throw new ApiRequestError(
         503,
         "EVIDENCE_GOVERNANCE_UNAVAILABLE",
@@ -1050,7 +1206,7 @@ export class AuditNotificationService implements OnModuleInit {
     }
     // These are canonical projections of an acknowledged event, never optimistic state.
     this.auditLogs = trimAuditLogs([auditLog, ...this.auditLogs]);
-    this.applyEvidenceGovernanceLog(auditLog);
+    this.applyEvidenceGovernanceMutation(auditLog);
   }
 
   private rebuildEvidenceGovernanceState(trail: AuditLogRecord[]) {
@@ -1074,13 +1230,24 @@ export class AuditNotificationService implements OnModuleInit {
     }
   }
 
-  private applyEvidenceGovernanceLog(auditLog: AuditLogRecord) {
+  private applyEvidenceGovernanceMutation(auditLog: AuditLogRecord) {
+    if (!this.applyEvidenceGovernanceLog(auditLog)) {
+      return;
+    }
+    this.evidenceGovernanceVersion += 1;
+    if (this.evidenceGovernanceRecoveryPendingLogs) {
+      this.evidenceGovernanceRecoveryPendingLogs.push(auditLog);
+    }
+  }
+
+  private applyEvidenceGovernanceLog(auditLog: AuditLogRecord): boolean {
     if (auditLog.resourceType === "evidence_legal_hold") {
       const hold = this.parseEvidenceLegalHold(auditLog.newValuesSummary);
       if (hold) {
         this.evidenceLegalHolds.set(hold.holdId, hold);
+        return true;
       }
-      return;
+      return false;
     }
 
     if (auditLog.resourceType === "evidence_deletion_exception") {
@@ -1089,8 +1256,10 @@ export class AuditNotificationService implements OnModuleInit {
       );
       if (exception) {
         this.evidenceDeletionExceptions.set(exception.exceptionId, exception);
+        return true;
       }
     }
+    return false;
   }
 
   private parseEvidenceLegalHold(

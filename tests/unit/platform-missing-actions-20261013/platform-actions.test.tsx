@@ -79,28 +79,139 @@ const supplyRows = [
   },
 ];
 
+const complaintExportRow = {
+  auditId: "audit-complaint-export-001",
+  moduleName: "complaints",
+  actionName: "export_complaint_case_view",
+  resourceType: "complaint_case",
+  resourceId: "case-001",
+  actorId: "admin-1",
+  actorType: "platform_admin",
+  requestId: "req-complaint-export-001",
+  createdAt: "2026-12-29T04:00:00Z",
+};
+
+const activeHoldRecord = {
+  holdId: "hold-001",
+  family: "complaint_case",
+  subjectId: "case-001",
+  caseNumber: "CASE-2026-100",
+  reasonCode: "regulatory_inquiry",
+  reasonNote: "Hold for regulator",
+  tenantId: "tenant-1",
+  manifestHash: null,
+  status: "active",
+  placedByActorId: "admin-1",
+  placedByActorType: "platform_admin",
+  placedAt: "2026-12-29T03:00:00Z",
+  releasedByActorId: null,
+  releasedByActorType: null,
+  releasedAt: null,
+  releaseReason: null,
+};
+
+const activeExceptionRecord = {
+  exceptionId: "delex-001",
+  family: "complaint_case",
+  subjectId: "case-001",
+  sourceResourceType: "complaint_case",
+  sourceResourceId: "case-001",
+  reviewerActorId: "admin-1",
+  reviewerActorType: "platform_admin",
+  expiresAt: "2099-01-01T00:00:00Z",
+  reasonCode: "regulatory_request",
+  reasonNote: "Exception pending audit",
+  tenantId: "tenant-1",
+  manifestHash: null,
+  status: "active",
+  requestedByActorId: "admin-1",
+  requestedByActorType: "platform_admin",
+  requestedAt: "2026-12-29T03:10:00Z",
+  resolvedByActorId: null,
+  resolvedByActorType: null,
+  resolvedAt: null,
+  resolutionNote: null,
+};
+
+const samplePolicyRecord = {
+  family: "complaint_case",
+  description: "Complaint case audit artifacts",
+  authorityModule: "complaints",
+  hotRetentionDays: 90,
+  archiveRetentionDays: 365,
+  downloadControl: { mode: "signed_url", ttlMinutes: 15 },
+  legalHold: {
+    supported: true,
+    placementActors: ["platform_admin", "ops_user"],
+    releaseActors: ["platform_admin"],
+  },
+};
+
 function harness(
   options: {
     query?: string;
     empty?: boolean;
     fail?: boolean;
     locale?: "en" | "zh";
+    failPolicies?: boolean;
+    failLegalHolds?: boolean;
+    failDeletionExceptions?: boolean;
+    rows?: typeof auditRows;
+    policies?: (typeof samplePolicyRecord)[];
+    holds?: (typeof activeHoldRecord)[];
+    exceptions?: (typeof activeExceptionRecord)[];
+    onFetch?: (path: string, url: URL) => Response | undefined;
   } = {},
 ) {
   const fetchMock = vi.fn(async (input: string | URL | Request) => {
-    const path = new URL(String(input)).pathname;
+    const url = new URL(String(input));
+    const path = url.pathname;
+    const custom = options.onFetch?.(path, url);
+    if (custom) return custom;
     let data: unknown;
     if (path === "/api/audit") {
       if (options.fail)
         return new Response("temporarily unavailable", { status: 503 });
-      data = { items: options.empty ? [] : auditRows };
-    } else if (path === "/api/audit/evidence-policies") data = { policies: [] };
-    else if (
-      path === "/api/audit/legal-holds" ||
-      path === "/api/audit/deletion-exceptions"
-    )
-      data = { items: [] };
-    else if (path === "/api/admin/supply-review/submissions")
+      data = { items: options.empty ? [] : (options.rows ?? auditRows) };
+    } else if (path === "/api/audit/evidence-policies") {
+      if (options.failPolicies)
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "POLICIES_UNAVAILABLE",
+              message: "Policies service unavailable",
+            },
+          }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        );
+      data = { policies: options.policies ?? [] };
+    } else if (path === "/api/audit/legal-holds") {
+      if (options.failLegalHolds)
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+              message:
+                "The authoritative evidence governance trail is unavailable.",
+            },
+          }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        );
+      data = { items: options.holds ?? [] };
+    } else if (path === "/api/audit/deletion-exceptions") {
+      if (options.failDeletionExceptions)
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+              message:
+                "The authoritative evidence governance trail is unavailable.",
+            },
+          }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        );
+      data = { items: options.exceptions ?? [] };
+    } else if (path === "/api/admin/supply-review/submissions")
       data = { items: supplyRows };
     else throw new Error(`Unexpected request: ${path}`);
     return new Response(JSON.stringify({ data }), {
@@ -299,5 +410,275 @@ describe("platform missing actions", () => {
     fireEvent.change(type, { target: { value: "all" } });
     expect(screen.getByText("Driver application")).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows auditId query results and flags unavailable governance instead of zero when legal-holds and deletion-exceptions return 503", async () => {
+    const browser = browserDownloads();
+    const { Audit, show } = harness({
+      query: "auditId=audit-complaint-export-001",
+      rows: [complaintExportRow],
+      policies: [samplePolicyRecord],
+      failLegalHolds: true,
+      failDeletionExceptions: true,
+    });
+    show(Audit);
+
+    await screen.findByText("export_complaint_case_view");
+    const alerts = screen.getAllByRole("alert");
+    expect(
+      alerts.some((el) =>
+        /evidence governance|unavailable/i.test(el.textContent ?? ""),
+      ),
+    ).toBe(true);
+
+    // Must never represent unavailable governance as 0 or empty.
+    expect(screen.queryByText(/Active legal holds · 0/)).toBeNull();
+    expect(screen.queryByText(/Deletion exceptions · 0/)).toBeNull();
+    expect(screen.queryByText("No active legal holds.")).toBeNull();
+    expect(screen.queryByText("No active deletion exceptions.")).toBeNull();
+
+    // CSV export must still work for the successfully loaded audit record.
+    const exportButton = screen.getByRole("button", {
+      name: "Export CSV",
+    }) as HTMLButtonElement;
+    expect(exportButton.disabled).toBe(false);
+    fireEvent.click(exportButton);
+    expect(browser.downloads).toHaveLength(1);
+    const csv = await readBlob(browser.blobs[0]);
+    expect(csv).toContain("audit-complaint-export-001");
+    expect(csv).toContain("export_complaint_case_view");
+
+    // Switching to hold / except tabs must also show unavailable, never empty.
+    fireEvent.click(
+      screen.getByRole("button", { name: /Active legal holds/i }),
+    );
+    expect(screen.queryByText("No active legal holds.")).toBeNull();
+    expect(
+      screen.getAllByText(/not be treated as no active legal holds|unavailable/i)
+        .length,
+    ).toBeGreaterThan(0);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Deletion exceptions/i }),
+    );
+    expect(screen.queryByText("No active deletion exceptions.")).toBeNull();
+    expect(
+      screen.getAllByText(
+        /not be treated as no active deletion exceptions|unavailable/i,
+      ).length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("handles single-endpoint failures independently without hiding healthy data", async () => {
+    const cases = [
+      {
+        label: "only legal-holds fails",
+        options: {
+          rows: [complaintExportRow],
+          policies: [samplePolicyRecord],
+          exceptions: [activeExceptionRecord],
+          failLegalHolds: true,
+        },
+        expectAuditVisible: true,
+        expectExportEnabled: true,
+        expectHoldUnavailable: true,
+        expectExceptUnavailable: false,
+        expectPolicyUnavailable: false,
+      },
+      {
+        label: "only deletion-exceptions fails",
+        options: {
+          rows: [complaintExportRow],
+          policies: [samplePolicyRecord],
+          holds: [activeHoldRecord],
+          failDeletionExceptions: true,
+        },
+        expectAuditVisible: true,
+        expectExportEnabled: true,
+        expectHoldUnavailable: false,
+        expectExceptUnavailable: true,
+        expectPolicyUnavailable: false,
+      },
+      {
+        label: "only evidence-policies fails",
+        options: {
+          rows: [complaintExportRow],
+          holds: [activeHoldRecord],
+          exceptions: [activeExceptionRecord],
+          failPolicies: true,
+        },
+        expectAuditVisible: true,
+        expectExportEnabled: true,
+        expectHoldUnavailable: false,
+        expectExceptUnavailable: false,
+        expectPolicyUnavailable: true,
+      },
+      {
+        label: "only /api/audit fails",
+        options: {
+          fail: true,
+          policies: [samplePolicyRecord],
+          holds: [activeHoldRecord],
+          exceptions: [activeExceptionRecord],
+        },
+        expectAuditVisible: false,
+        expectExportEnabled: false,
+        expectHoldUnavailable: false,
+        expectExceptUnavailable: false,
+        expectPolicyUnavailable: false,
+      },
+    ];
+
+    for (const c of cases) {
+      cleanup();
+      const { Audit, show } = harness(c.options);
+      show(Audit);
+
+      await waitFor(() =>
+        expect(screen.queryByText("Loading audit log…")).toBeNull(),
+      );
+
+      if (c.expectAuditVisible) {
+        expect(screen.getByText("export_complaint_case_view")).toBeTruthy();
+      } else {
+        expect(screen.queryByText("export_complaint_case_view")).toBeNull();
+        expect(screen.getAllByText(/Audit log temporarily unavailable/i).length).toBeGreaterThan(0);
+        expect(screen.queryByText(/All 0/)).toBeNull();
+        expect(screen.queryByText("No audit records match the current filter.")).toBeNull();
+      }
+
+      const exportButton = screen.getByRole("button", {
+        name: "Export CSV",
+      }) as HTMLButtonElement;
+      expect(exportButton.disabled).toBe(!c.expectExportEnabled);
+
+      if (c.expectHoldUnavailable) {
+        expect(screen.getByText(/Active legal holds · Unavailable/)).toBeTruthy();
+        expect(screen.queryByText(/Active legal holds · 0/)).toBeNull();
+        expect(screen.queryByText("No active legal holds.")).toBeNull();
+        expect(screen.getByText(/HOLD: UNKNOWN/)).toBeTruthy();
+      } else {
+        expect(screen.queryByText(/Active legal holds · Unavailable/)).toBeNull();
+        if (c.options.holds?.length) {
+          expect(screen.getByText("Active legal holds · 1")).toBeTruthy();
+        }
+      }
+
+      if (c.expectExceptUnavailable) {
+        expect(screen.getByText(/Deletion exceptions · Unavailable/)).toBeTruthy();
+        expect(screen.queryByText(/Deletion exceptions · 0/)).toBeNull();
+        expect(screen.queryByText("No active deletion exceptions.")).toBeNull();
+        expect(screen.getByText(/EXEMPT: UNKNOWN/)).toBeTruthy();
+      } else {
+        expect(screen.queryByText(/Deletion exceptions · Unavailable/)).toBeNull();
+        if (c.options.exceptions?.length) {
+          expect(screen.getByText("Deletion exceptions · 1")).toBeTruthy();
+        }
+      }
+
+      if (c.expectPolicyUnavailable) {
+        fireEvent.click(
+          screen.getByRole("button", { name: /Retention policies/i }),
+        );
+        expect(
+          screen.getAllByText(/Retention policies temporarily unavailable/i)
+            .length,
+        ).toBeGreaterThan(0);
+        expect(
+          screen.queryByText("No retention policies configured."),
+        ).toBeNull();
+      }
+    }
+  });
+
+  it("clears stale data when endpoints fail on refresh and restores cleanly after recovery", async () => {
+    let phase: "healthy" | "gov_down" | "audit_down" | "recovered" = "healthy";
+    const jsonOk = (data: unknown) =>
+      new Response(JSON.stringify({ data }), {
+        headers: { "content-type": "application/json" },
+      });
+    const err503 = (code: string, message: string) =>
+      new Response(JSON.stringify({ error: { code, message } }), {
+        status: 503,
+        headers: { "content-type": "application/json" },
+      });
+
+    const { Audit, show } = harness({
+      onFetch: (path) => {
+        if (path === "/api/audit") {
+          return phase === "audit_down"
+            ? err503("AUDIT_UNAVAILABLE", "Audit store unreachable")
+            : jsonOk({ items: [complaintExportRow] });
+        }
+        if (path === "/api/audit/evidence-policies") {
+          return jsonOk({ policies: [samplePolicyRecord] });
+        }
+        if (path === "/api/audit/legal-holds") {
+          return phase === "gov_down"
+            ? err503("EVIDENCE_GOVERNANCE_UNAVAILABLE", "Governance trail unavailable")
+            : jsonOk({ items: [activeHoldRecord] });
+        }
+        if (path === "/api/audit/deletion-exceptions") {
+          return phase === "gov_down"
+            ? err503("EVIDENCE_GOVERNANCE_UNAVAILABLE", "Governance trail unavailable")
+            : jsonOk({ items: [activeExceptionRecord] });
+        }
+        return undefined;
+      },
+    });
+    show(Audit);
+
+    // Phase 1: healthy load shows real records, HOLD, EXEMPT, and counts = 1.
+    await screen.findByText("export_complaint_case_view");
+    expect(screen.getByText("HOLD")).toBeTruthy();
+    expect(screen.getByText("EXEMPT")).toBeTruthy();
+    expect(screen.getByText("Active legal holds · 1")).toBeTruthy();
+    expect(screen.getByText("Deletion exceptions · 1")).toBeTruthy();
+
+    // Phase 2: governance fails on refresh -> clears stale holds/exceptions & badges, keeps audit row.
+    phase = "gov_down";
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/i }));
+    await screen.findByText("Active legal holds · Unavailable");
+    expect(screen.getByText("Deletion exceptions · Unavailable")).toBeTruthy();
+    expect(screen.getByText("export_complaint_case_view")).toBeTruthy();
+    expect(screen.queryByText("HOLD")).toBeNull();
+    expect(screen.queryByText("EXEMPT")).toBeNull();
+    expect(screen.queryByText("Active legal holds · 1")).toBeNull();
+    expect(screen.queryByText("Deletion exceptions · 1")).toBeNull();
+    expect(screen.queryByText("Active legal holds · 0")).toBeNull();
+    expect(screen.queryByText("Deletion exceptions · 0")).toBeNull();
+    expect(screen.getByText("HOLD: UNKNOWN")).toBeTruthy();
+    expect(screen.getByText("EXEMPT: UNKNOWN")).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: "Export CSV" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+
+    // Phase 3: audit fails while governance recovers -> clears stale audit rows, disables CSV, shows real holds/exceptions.
+    phase = "audit_down";
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/i }));
+    await screen.findByText("Active legal holds · 1");
+    expect(screen.getByText("Deletion exceptions · 1")).toBeTruthy();
+    expect(screen.queryByText("export_complaint_case_view")).toBeNull();
+    expect(
+      screen.getAllByText(/Audit log temporarily unavailable/i).length,
+    ).toBeGreaterThan(0);
+    expect(
+      (screen.getByRole("button", { name: "Export CSV" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    // Phase 4: all endpoints recover -> full healthy state restored.
+    phase = "recovered";
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/i }));
+    await screen.findByText("export_complaint_case_view");
+    expect(screen.getByText("HOLD")).toBeTruthy();
+    expect(screen.getByText("EXEMPT")).toBeTruthy();
+    expect(screen.getByText("Active legal holds · 1")).toBeTruthy();
+    expect(screen.getByText("Deletion exceptions · 1")).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: "Export CSV" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
   });
 });
