@@ -6,7 +6,7 @@ from enum import Enum
 from typing import Any, Callable
 
 from common import resolve_path
-from control_plane.domain.worker_lifecycle import is_terminal_worker
+from control_plane.domain.worker_lifecycle import is_active_worker, is_terminal_worker
 
 
 class TickPhase(str, Enum):
@@ -107,14 +107,16 @@ def _runtime_revision(config: dict[str, Any]) -> tuple[int, int] | None:
     return info.st_ino, info.st_mtime_ns
 
 
-def _apply_external_changes(state: dict, before: dict, latest: dict) -> None:
+def _apply_external_changes(
+    state: dict[str, Any], before: dict[str, Any], latest: dict[str, Any]
+) -> None:
     """Apply only other writers' edits, preserving local dispatch and CI results."""
     for key in before.keys() - latest.keys():
         state.pop(key, None)
     for key, value in latest.items():
         if key in before and before[key] == value:
             continue
-        if all(isinstance(item, dict) for item in (state.get(key), before.get(key), value)):
+        if isinstance(value, dict) and isinstance(before.get(key), dict) and isinstance(state.get(key), dict):
             _apply_external_changes(state[key], before[key], value)
         else:
             state[key] = deepcopy(value)
@@ -180,53 +182,51 @@ class SupervisorTickRunner:
                         state["workers"].setdefault(run_id, worker)
                 state["supervisor"]["tick"] = tick
 
-            baseline = deepcopy(state)
+            # Rollover serializes the tick with activation, but the operator
+            # can still update state during maintenance or GitHub I/O.
             revision = _runtime_revision(config)
+            baseline = deepcopy(state)
+
+            def refresh() -> None:
+                nonlocal revision, baseline
+                current = _runtime_revision(config)
+                if current != revision:
+                    latest = self.ports.load_runtime_state(config)
+                    _apply_external_changes(state, baseline, latest)
+                    revision, baseline = current, latest
+
             changed = self.ports.maintain_disk_guard(config, state) or changed
+            refresh()
             changed = self.ports.cleanup_inactive_worker_worktrees(config, state) or changed
-            revision = self._refresh(config, state, baseline, revision)
-            tick.update(last_completed_phase="scan", last_completed_at=self.ports.utc_now(),
-                        phase="dispatch")
-            changed = bool(self.ports.expire_provider_pauses(config, state, provider_report)) or changed
-            changed = self._reconcile_queue(
-                config, state, self.ports.load_status(config), provider_report, changed
+            refresh()
+            tick.update(
+                last_completed_phase="scan", last_completed_at=self.ports.utc_now(), phase="dispatch"
             )
-            changed = self.ports.refresh_chair_review_state(config, state, provider_report) or changed
-            status = self.ports.load_status(config)
-            plan = build_tick_plan(self.ports.desired_focus_mode(status))
-            if TickPhase.PLANNING in plan.phases:
-                changed = self.ports.ensure_planning_baton_dispatch(config, state, status) or changed
-            else:
-                changed = self._execute_mode_work(
-                    config, state, status, provider_report, changed
-                )
+            plan, changed = self._dispatch(config, state, provider_report, changed)
+            refresh()
             delivered = self.ports.process_queue(config, state, provider_report)
             changed = self._reconcile_queue(
                 config, state, self.ports.load_status(config), provider_report, delivered or changed
             )
-            tick.update(last_completed_phase="dispatch", last_completed_at=self.ports.utc_now(),
-                        phase="github_sync")
+            tick.update(
+                last_completed_phase="dispatch", last_completed_at=self.ports.utc_now(), phase="github_sync"
+            )
             if delivered:
-                # Do not leave a newly launched worker unowned if sync hangs.
-                self._refresh(config, state, baseline, revision)
+                # A new lease must survive a blocked or failed sync. Idle
+                # ticks need only the worker snapshot and the final write.
+                refresh()
                 self.ports.update_mode_metadata(
                     state, focus_mode=plan.focus_mode, heartbeat_at=tick["last_completed_at"]
                 )
                 if not self._save(config, state, options):
                     return TickResult(changed, False, plan.focus_mode, plan.phases[:-1])
-                baseline = deepcopy(state)
-                revision = _runtime_revision(config)
+                revision, baseline = _runtime_revision(config), deepcopy(state)
             changed = self.ports.sync_github_bus(config, state) or changed
-            self._refresh(config, state, baseline, revision)
-            self.ports.trim_worker_history(
-                state, int(config.get("supervisor", {}).get("max_worker_history", 200))
-            )
-            self.ports.trim_seen_events(
-                state, int(config.get("watcher", {}).get("max_seen_events", 2000))
-            )
+            refresh()
+            self._trim_history(config, state)
         except Exception:
-            # The outer loop owns failure accounting. Do not report a failed
-            # scan as complete or mask its exception with a diagnostic write.
+            # The outer loop owns failure accounting. Keep the last committed
+            # snapshot and never mask the original exception.
             try:
                 latest = self.ports.load_runtime_state(config)
                 latest["supervisor"]["tick"] = dict(tick, failed_at=self.ports.utc_now())
@@ -237,7 +237,7 @@ class SupervisorTickRunner:
 
         completed = self.ports.utc_now()
         self._stamp(state, plan.focus_mode, completed)
-        tick.update(phase="complete", last_completed_phase="github_sync", last_completed_at=completed)
+        tick.update(phase="complete", last_completed_phase="finalize", last_completed_at=completed)
         state["supervisor"]["last_tick_completed_at"] = completed
         if not self._save(config, state, options):
             return TickResult(changed, False, plan.focus_mode, plan.phases)
@@ -291,7 +291,9 @@ class SupervisorTickRunner:
             heartbeat_at=heartbeat_at,
         )
 
-    def _save(self, config: dict[str, Any], state: dict[str, Any], options: SupervisorTickOptions) -> bool:
+    def _save(
+        self, config: dict[str, Any], state: dict[str, Any], options: SupervisorTickOptions
+    ) -> bool:
         try:
             self.ports.save_runtime_state(config, state)
         except OSError as exc:
@@ -299,32 +301,43 @@ class SupervisorTickRunner:
             return False
         return True
 
-    def _refresh(self, config, state, baseline, revision):
-        current = _runtime_revision(config)
-        if current != revision:
-            latest = self.ports.load_runtime_state(config)
-            _apply_external_changes(state, baseline, latest)
-            baseline.update(latest)
-        return current
+    def _trim_history(self, config: dict[str, Any], state: dict[str, Any]) -> None:
+        workers = state["workers"]
+        self.ports.trim_worker_history(
+            state, int(config.get("supervisor", {}).get("max_worker_history", 200))
+        )
+        # A quiet active lease can be older than every terminal record.
+        for run_id in workers.keys() - state["workers"].keys():
+            worker = workers[run_id]
+            if is_active_worker(worker) or worker.get("redispatch_after"):
+                state["workers"][run_id] = worker
+        self.ports.trim_seen_events(
+            state, int(config.get("watcher", {}).get("max_seen_events", 2000))
+        )
 
-    def _execute_mode_work(
+    def _dispatch(
         self,
         config: dict[str, Any],
         state: dict[str, Any],
-        status: dict[str, Any],
         provider_report: dict[str, Any],
         changed: bool,
-    ) -> bool:
-        changed = self.ports.queue_chair_review(
-            config, state, status, provider_report
-        ) or changed
-        changed = self.ports.break_full_deadlock(
-            config, state, status, provider_report=provider_report
-        ) or changed
-        changed = self.ports.dispatch_ready_tasks(
-            config, state, provider_report
-        ) or changed
-        return changed
+    ) -> tuple[TickPlan, bool]:
+        changed = bool(self.ports.expire_provider_pauses(config, state, provider_report)) or changed
+        changed = self._reconcile_queue(
+            config, state, self.ports.load_status(config), provider_report, changed
+        )
+        changed = self.ports.refresh_chair_review_state(config, state, provider_report) or changed
+        status = self.ports.load_status(config)
+        plan = build_tick_plan(self.ports.desired_focus_mode(status))
+        if TickPhase.PLANNING in plan.phases:
+            changed = self.ports.ensure_planning_baton_dispatch(config, state, status) or changed
+        else:
+            changed = self.ports.queue_chair_review(config, state, status, provider_report) or changed
+            changed = self.ports.break_full_deadlock(
+                config, state, status, provider_report=provider_report
+            ) or changed
+            changed = self.ports.dispatch_ready_tasks(config, state, provider_report) or changed
+        return plan, changed
 
     def _reconcile_queue(
         self,
