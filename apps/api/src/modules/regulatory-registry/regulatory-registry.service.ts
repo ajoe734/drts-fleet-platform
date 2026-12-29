@@ -1148,14 +1148,19 @@ export class RegulatoryRegistryService
     PersistedDriverMatchingSuppression[]
   >();
 
-  prepareMatchingSuppressions(driverId?: string) {
+  prepareMatchingSuppressions(
+    driverId?: string,
+    options?: { refreshDriverMaster?: boolean },
+  ) {
     if (!this.regulatoryRegistryRepository?.isEnabled()) return;
     return this.regulatoryRegistryRepository
       .loadDriverMatchingSuppressions(driverId)
       .then(async (rows) => {
         this.applyMatchingSuppressions(rows, driverId);
         if (driverId === undefined) {
-          await this.prepareAllDriversAuthority();
+          if (options?.refreshDriverMaster !== false) {
+            await this.prepareAllDriversAuthority();
+          }
           if (
             this.shouldRefreshProfileAuthority() &&
             typeof this.driverProfileService?.prepareAllProfilesAuthority ===
@@ -1165,6 +1170,12 @@ export class RegulatoryRegistryService
           }
         }
       });
+  }
+
+  prepareDispatchMatchingSuppressions() {
+    return this.prepareMatchingSuppressions(undefined, {
+      refreshDriverMaster: false,
+    });
   }
 
   private async prepareAllDriversAuthority(): Promise<void> {
@@ -1317,7 +1328,7 @@ export class RegulatoryRegistryService
   async prepareDispatchSupply(serviceBucket: Phase1ServiceBucket) {
     const repository = this.regulatoryRegistryRepository;
     if (!repository?.isEnabled()) return;
-    await this.prepareMatchingSuppressions();
+    await this.prepareDispatchMatchingSuppressions();
     await this.syncFleetPartnerOperatorMappings();
     if (!this.hasActiveDriverTransaction()) {
       await Promise.all(

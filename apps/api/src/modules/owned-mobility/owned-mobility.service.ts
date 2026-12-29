@@ -15877,7 +15877,10 @@ export class OwnedMobilityService
     executor?: OwnedMobilityQueryExecutor,
   ): MaybePromise<ReadonlyMap<string, VehicleForm | null> | undefined> {
     const matchingSuppressions =
-      this.regulatoryRegistryService.prepareMatchingSuppressions();
+      typeof this.regulatoryRegistryService
+        .prepareDispatchMatchingSuppressions === "function"
+        ? this.regulatoryRegistryService.prepareDispatchMatchingSuppressions()
+        : this.regulatoryRegistryService.prepareMatchingSuppressions();
     const operatorBinding = order.operatingAuthorizationId
       ? this.regulatoryRegistryService.prepareOperatingAuthorizationOperator?.(
           order.operatingAuthorizationId,

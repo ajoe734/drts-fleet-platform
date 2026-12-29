@@ -1648,6 +1648,64 @@ describe("explicit driver surname production profile capture", () => {
     activeTxToken = undefined;
   });
 
+  it("skips listCommittedDrivers in prepareDispatchMatchingSuppressions and prepareDispatchSupply while still refreshing suppressions and DB-backed profiles", async () => {
+    const audit = new AuditNotificationService();
+    const profileService = new DriverProfileService(audit);
+    const prepareAllProfilesAuthority = vi.fn(async () => undefined);
+    Object.assign(profileService, {
+      hasPersistedProfileAuthority: () => true,
+      prepareAllProfilesAuthority,
+    });
+    const loadDriverMatchingSuppressions = vi.fn(async () => []);
+    const listCommittedDrivers = vi.fn(async () => {
+      throw new Error("listCommittedDrivers must not run during dispatch prep");
+    });
+    const findDispatchSupplyContext = vi.fn(async () => ({
+      state: {
+        vehicles: [],
+        drivers: [],
+        supplyPairs: [],
+        contracts: [],
+        policies: [],
+        exclusivities: [],
+        disclosureProfiles: [],
+        driverCredentials: [],
+      },
+      locations: [],
+    }));
+    const listFleetPartnerOperatorMappings = vi.fn(async () => []);
+    const registryRepository = {
+      isEnabled: () => true,
+      loadDriverMatchingSuppressions,
+      listCommittedDrivers,
+      findDispatchSupplyContext,
+      listFleetPartnerOperatorMappings,
+    };
+    const registryService = new RegulatoryRegistryService(
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      audit,
+      profileService,
+      registryRepository as never,
+    );
+
+    await registryService.prepareDispatchMatchingSuppressions();
+    expect(loadDriverMatchingSuppressions).toHaveBeenCalledTimes(1);
+    expect(prepareAllProfilesAuthority).toHaveBeenCalledTimes(1);
+    expect(listCommittedDrivers).not.toHaveBeenCalled();
+
+    await registryService.prepareDispatchSupply("standard_taxi");
+    expect(loadDriverMatchingSuppressions).toHaveBeenCalledTimes(2);
+    expect(prepareAllProfilesAuthority).toHaveBeenCalledTimes(2);
+    expect(findDispatchSupplyContext).toHaveBeenCalledWith("standard_taxi");
+    expect(listCommittedDrivers).not.toHaveBeenCalled();
+
+    // Default prepareMatchingSuppressions() still refreshes driver masters.
+    await expect(registryService.prepareMatchingSuppressions()).rejects.toThrow(
+      "listCommittedDrivers must not run during dispatch prep",
+    );
+    expect(listCommittedDrivers).toHaveBeenCalledTimes(1);
+  });
+
   it("loads committed rows for buckets/lifecycle/licenses writes without self-deadlock, inserts unknown drivers, and returns 404 when absent", async () => {
     const newId = "drv-master-write-unseen";
     const makeDriver = (id: string, expiry: string) => ({
