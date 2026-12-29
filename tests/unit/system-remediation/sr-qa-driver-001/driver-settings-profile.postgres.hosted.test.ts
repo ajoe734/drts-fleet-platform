@@ -5,12 +5,18 @@ import { resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { ApiClient } from "@drts/api-client";
-import type { DriverProfileRecord, DriverSettings } from "@drts/contracts";
+import type {
+  DriverProfileRecord,
+  DriverSettings,
+  IdentityContext,
+} from "@drts/contracts";
 
 import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
 import { DatabaseService } from "../../../../apps/api/src/common/db/database.service";
 import { InMemoryDocumentArtifactStore } from "../../../../apps/api/src/common/document-artifacts";
 import { OpsDispatchEventsService } from "../../../../apps/api/src/common/ops-dispatch-events.service";
+import { AuditLogRepository } from "../../../../apps/api/src/modules/audit-notification/audit-log.repository";
+import { AuditController } from "../../../../apps/api/src/modules/audit-notification/audit.controller";
 import { AuditNotificationService } from "../../../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { JwtAuthService } from "../../../../apps/api/src/common/auth/jwt-auth.service";
 import { DriverDeviceSessionRepository } from "../../../../apps/api/src/modules/auth/driver-device-session.repository";
@@ -77,11 +83,31 @@ function expectDriverSettings(value: unknown): DriverSettings {
   return record as DriverSettings;
 }
 
+async function readPersistedAuditLog(client: ApiClient, auditId: string) {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const items = await client.listAuditLogs({ auditId });
+    if (items.length > 0) {
+      expect(items).toHaveLength(1);
+      const item = items[0];
+      if (!item) {
+        throw new Error(`Expected audit log ${auditId}`);
+      }
+      return item;
+    }
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 25));
+  }
+  throw new Error(`Timed out waiting for persisted audit log ${auditId}`);
+}
+
 async function createInstance(
   connectionString: string,
   driverId: string,
   label: string,
-  options: { maxPoolSize?: number; connectionTimeoutMillis?: number } = {},
+  options: {
+    maxPoolSize?: number;
+    connectionTimeoutMillis?: number;
+    persistAudit?: boolean;
+  } = {},
 ) {
   const pool = new Pool({
     connectionString,
@@ -90,7 +116,26 @@ async function createInstance(
     max: options.maxPoolSize ?? 1,
   });
   const database = new DatabaseService(pool);
-  const audit = new AuditNotificationService();
+  const audit = options.persistAudit
+    ? new AuditNotificationService(new AuditLogRepository(database))
+    : new AuditNotificationService();
+  if (options.persistAudit) {
+    await audit.onModuleInit();
+  }
+  const auditController = options.persistAudit
+    ? new AuditController(audit)
+    : undefined;
+  const platformAuditor: IdentityContext = {
+    authMode: "bootstrap_headers",
+    realm: "platform",
+    actorType: "platform_admin",
+    actorId: `platform-auditor-${label}`,
+    tenantId: null,
+    roleFamilies: ["platform"],
+    roles: ["platform_admin"],
+    scopes: ["audit:read"],
+    supportedExecutionModes: [],
+  };
   const profileService = new DriverProfileService(
     audit,
     new DriverProfileRepository(database),
@@ -158,6 +203,18 @@ async function createInstance(
               body,
               person,
               requestId,
+            );
+            break;
+          case "GET /api/audit":
+            if (!auditController) {
+              throw new Error(
+                "Audit controller not enabled; pass persistAudit: true",
+              );
+            }
+            output = await auditController.listAuditLogs(
+              platformAuditor,
+              requestId,
+              parsed.searchParams.get("auditId") ?? undefined,
             );
             break;
           default:
@@ -1916,6 +1973,346 @@ describe.skipIf(!baseDatabaseUrl)(
           }
           for (const instance of instances) {
             await instance.close();
+          }
+        }
+      },
+      60_000,
+    );
+
+    it(
+      "preserves persisted driverSurname and deviceBindings across instances during upsertAdminProfile and records accurate admin audit",
+      async () => {
+        const driverId = `drv-c060-admin-upsert-${randomUUID().slice(0, 8)}`;
+        const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
+        const spawn = async (label: string) => {
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            driverId,
+            label,
+            { maxPoolSize: 1, persistAudit: true },
+          );
+          instances.push(instance);
+          return instance;
+        };
+        try {
+          const instanceA = await spawn("admin-A");
+          const instanceB = await spawn("admin-B");
+
+          await instanceA.client.createDriverProfile({
+            name: "QA Driver",
+            driverSurname: "Old",
+          });
+          instanceA.profileService.recordDeviceBinding(
+            driverId,
+            {
+              bindingId: "bind-c060-1",
+              deviceId: "dev-c060-1",
+              deviceLabel: "Synthetic Device",
+              status: "active",
+              issuedAt: "2026-12-29T00:00:00.000Z",
+              refreshedAt: "2026-12-29T00:00:00.000Z",
+              revokedAt: null,
+            },
+            "c060-admin-bind-1",
+          );
+          await instanceA.profileService.prepareProfileAuthority(driverId);
+
+          // B reads and caches stale surname "Old".
+          expect((await instanceB.client.getDriverProfile()).driverSurname).toBe(
+            "Old",
+          );
+
+          // A confirms surname "Confirmed".
+          await instanceA.client.updateDriverProfile({
+            driverSurname: "Confirmed",
+          });
+          expect((await instanceA.client.getDriverProfile()).driverSurname).toBe(
+            "Confirmed",
+          );
+
+          // B calls admin upsert omitting driverSurname -> must keep "Confirmed" and binding.
+          const omittedAck = await instanceB.profileService.upsertAdminProfile(
+            driverId,
+            { name: "QA Driver Admin" },
+            "c060-admin-omit-surname",
+          );
+          expect(omittedAck.name).toBe("QA Driver Admin");
+          expect(omittedAck.driverSurname).toBe("Confirmed");
+          expect(omittedAck.deviceBindings.map((b) => b.bindingId)).toEqual([
+            "bind-c060-1",
+          ]);
+
+          const instanceC = await spawn("admin-C");
+          const reloaded = await instanceC.client.getDriverProfile();
+          expect(reloaded.name).toBe("QA Driver Admin");
+          expect(reloaded.driverSurname).toBe("Confirmed");
+          expect(reloaded.deviceBindings.map((b) => b.bindingId)).toEqual([
+            "bind-c060-1",
+          ]);
+
+          const adminAudit = instanceB.audit
+            .getAuditLogsSnapshot()
+            .find((entry) => entry.requestId === "c060-admin-omit-surname");
+          if (!adminAudit) {
+            throw new Error("Expected admin upsert audit entry on instance B");
+          }
+          const persistedAdminAudit = await readPersistedAuditLog(
+            instanceC.client,
+            adminAudit.auditId,
+          );
+          expect(persistedAdminAudit.actionName).toBe(
+            "update_driver_profile_admin",
+          );
+          expect(persistedAdminAudit.oldValuesSummary).toMatchObject({
+            driverSurnameConfigured: true,
+          });
+          expect(persistedAdminAudit.newValuesSummary).toMatchObject({
+            driverSurnameConfigured: true,
+          });
+          expect(
+            (persistedAdminAudit.oldValuesSummary?.deviceBindings as unknown[])
+              ?.length,
+          ).toBe(1);
+
+          // Explicit surname update still overwrites and keeps deviceBindings.
+          const explicitAck = await instanceB.profileService.upsertAdminProfile(
+            driverId,
+            {
+              name: "QA Driver Explicit",
+              driverSurname: "ExplicitAdmin",
+            },
+            "c060-admin-explicit-surname",
+          );
+          expect(explicitAck.driverSurname).toBe("ExplicitAdmin");
+          const reloadedExplicit = await instanceC.client.getDriverProfile();
+          expect(reloadedExplicit.name).toBe("QA Driver Explicit");
+          expect(reloadedExplicit.driverSurname).toBe("ExplicitAdmin");
+          expect(
+            reloadedExplicit.deviceBindings.map((b) => b.bindingId),
+          ).toEqual(["bind-c060-1"]);
+        } finally {
+          try {
+            if (instances[0]) {
+              await instances[0].database.query(
+                "DELETE FROM ops.phase1_driver_profiles WHERE driver_id = $1",
+                [driverId],
+              );
+              await instances[0].database.query(
+                "DELETE FROM ops.phase1_driver_settings WHERE driver_id = $1",
+                [driverId],
+              );
+            }
+          } finally {
+            for (const instance of instances) {
+              await instance.close();
+            }
+          }
+        }
+      },
+      60_000,
+    );
+
+    it(
+      "records exact pre-write and post-write masked values in persisted audit logs across interleaved and concurrent PATCHes",
+      async () => {
+        const driverId = `drv-c060-audit-${randomUUID().slice(0, 8)}`;
+        const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
+        const spawn = async (label: string) => {
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            driverId,
+            label,
+            { maxPoolSize: 1, persistAudit: true },
+          );
+          instances.push(instance);
+          return instance;
+        };
+        try {
+          const instanceA = await spawn("audit-A");
+          const instanceB = await spawn("audit-B");
+
+          await instanceA.client.createDriverProfile({
+            name: "Alpha",
+            phone: "1111111111",
+            emergencyContact: {
+              name: "Contact One",
+              phone: "0911111111",
+              relationship: "friend",
+            },
+          });
+
+          const initialB = profileValuesFromRecord(
+            await instanceB.client.getDriverProfile(),
+          );
+
+          const patchA = await instanceA.client.updateDriverProfile({
+            name: "Bravo",
+            phone: "2222222222",
+            emergencyContact: {
+              name: "Contact Two",
+              phone: "0922222222",
+              relationship: "sibling",
+            },
+          });
+          const auditIdA = patchA.actionReceipt?.auditId;
+          if (!auditIdA) {
+            throw new Error("Expected actionReceipt.auditId on patchA");
+          }
+          await instanceA.client.getDriverProfile();
+
+          const surnameCmd = buildProfileCommand(
+            { ...initialB, profileSurname: "QA" },
+            initialB,
+          );
+          expect(surnameCmd).toEqual({ driverSurname: "QA" });
+          const patchB = await instanceB.client.updateDriverProfile(surnameCmd);
+          const auditIdB = patchB.actionReceipt?.auditId;
+          if (!auditIdB) {
+            throw new Error("Expected actionReceipt.auditId on patchB");
+          }
+          expect(patchB).toMatchObject({
+            name: "Bravo",
+            driverSurname: "QA",
+            phone: "2222222222",
+            emergencyContact: {
+              name: "Contact Two",
+              phone: "0922222222",
+              relationship: "sibling",
+            },
+          });
+
+          const instanceC = await spawn("audit-C");
+          const logA = await readPersistedAuditLog(instanceC.client, auditIdA);
+          const logB = await readPersistedAuditLog(instanceC.client, auditIdB);
+          expect(logA.newValuesSummary).toMatchObject({
+            name: "B***o",
+            phone: "******2222",
+            emergencyContact: {
+              name: "C*********o",
+              phone: "******2222",
+              relationship: "sibling",
+            },
+          });
+          expect(
+            Object.hasOwn(
+              logA.newValuesSummary ?? {},
+              "driverSurnameConfigured",
+            ),
+          ).toBe(false);
+          expect(logB.oldValuesSummary).toEqual(logA.newValuesSummary);
+          expect(logB.newValuesSummary).toMatchObject({
+            name: "B***o",
+            phone: "******2222",
+            driverSurnameConfigured: true,
+            emergencyContact: {
+              relationship: "sibling",
+            },
+          });
+          const serializedLogB = JSON.stringify(logB);
+          expect(serializedLogB).not.toContain("Bravo");
+          expect(serializedLogB).not.toContain("2222222222");
+          expect(serializedLogB).not.toContain("QA");
+
+          // Reverse direction: stale A patches only email -> oldValuesSummary must include driverSurnameConfigured: true.
+          const patchA2 = await instanceA.client.updateDriverProfile({
+            email: "qa.audit@example.invalid",
+          });
+          const auditIdA2 = patchA2.actionReceipt?.auditId;
+          if (!auditIdA2) {
+            throw new Error("Expected actionReceipt.auditId on patchA2");
+          }
+          const logA2 = await readPersistedAuditLog(
+            instanceC.client,
+            auditIdA2,
+          );
+          expect(logA2.oldValuesSummary).toEqual(logB.newValuesSummary);
+          expect(logA2.oldValuesSummary).toMatchObject({
+            driverSurnameConfigured: true,
+            email: null,
+          });
+          expect(logA2.newValuesSummary).toMatchObject({
+            driverSurnameConfigured: true,
+            email: "q***@example.invalid",
+          });
+          expect(JSON.stringify(logA2)).not.toContain(
+            "qa.audit@example.invalid",
+          );
+
+          // Failed PATCH must leave no success audit log.
+          const clearPatch = await instanceA.client.updateDriverProfile({
+            emergencyContact: null,
+          });
+          const auditIdClear = clearPatch.actionReceipt?.auditId;
+          if (!auditIdClear) {
+            throw new Error("Expected actionReceipt.auditId on clearPatch");
+          }
+          const logClear = await readPersistedAuditLog(
+            instanceC.client,
+            auditIdClear,
+          );
+          const bAuditsBeforeFail =
+            instanceB.audit.getAuditLogsSnapshot().length;
+          await expect(
+            instanceB.profileController.updateProfile(
+              instanceB.person,
+              { emergencyContact: { relationship: "cousin" } as never },
+              "c060-audit-fail-req",
+            ),
+          ).rejects.toMatchObject({
+            code: "DRIVER_PROFILE_EMERGENCY_CONTACT_CONFLICT",
+          });
+          expect(instanceB.audit.getAuditLogsSnapshot().length).toBe(
+            bAuditsBeforeFail,
+          );
+          const { rows: failAuditRows } = await instanceC.database.query(
+            "SELECT audit_id FROM admin.audit_logs WHERE request_id = $1",
+            ["c060-audit-fail-req"],
+          );
+          expect(failAuditRows).toHaveLength(0);
+
+          // Concurrent PATCHes across A and B form a strict unbroken audit chain.
+          const [concA, concB] = await Promise.all([
+            instanceA.client.updateDriverProfile({ phone: "3333333333" }),
+            instanceB.client.updateDriverProfile({
+              photoUrl: "https://example.invalid/avatar.png",
+            }),
+          ]);
+          const auditIdConcA = concA.actionReceipt?.auditId;
+          const auditIdConcB = concB.actionReceipt?.auditId;
+          if (!auditIdConcA || !auditIdConcB) {
+            throw new Error("Expected actionReceipt.auditId on concurrent PATCHes");
+          }
+          const [logConcA, logConcB] = await Promise.all([
+            readPersistedAuditLog(instanceC.client, auditIdConcA),
+            readPersistedAuditLog(instanceC.client, auditIdConcB),
+          ]);
+          const chainStartsWithA =
+            logConcA.oldValuesSummary?.updatedAt ===
+            logClear.newValuesSummary?.updatedAt;
+          const first = chainStartsWithA ? logConcA : logConcB;
+          const second = chainStartsWithA ? logConcB : logConcA;
+          expect(first.oldValuesSummary).toEqual(logClear.newValuesSummary);
+          expect(second.oldValuesSummary).toEqual(first.newValuesSummary);
+          expect(second.newValuesSummary).toMatchObject({
+            phone: "******3333",
+            photoConfigured: true,
+          });
+        } finally {
+          try {
+            if (instances[0]) {
+              await instances[0].database.query(
+                "DELETE FROM ops.phase1_driver_profiles WHERE driver_id = $1",
+                [driverId],
+              );
+              await instances[0].database.query(
+                "DELETE FROM ops.phase1_driver_settings WHERE driver_id = $1",
+                [driverId],
+              );
+            }
+          } finally {
+            for (const instance of instances) {
+              await instance.close();
+            }
           }
         }
       },

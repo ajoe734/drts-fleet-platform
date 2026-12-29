@@ -17,6 +17,11 @@ export type DriverProfileUpsertPatch =
   | DriverProfileUpdatePatch
   | { deviceBindingsOnly: true };
 
+export type DriverProfileUpsertResult = {
+  previous: DriverProfileRecord | null;
+  record: DriverProfileRecord;
+};
+
 import { DatabaseService } from "../../common/db";
 
 type JsonRecordRow = {
@@ -61,33 +66,55 @@ export class DriverProfileRepository {
       return null;
     }
 
-    const result = await this.databaseService!.query<JsonRecordRow>(
-      `
-        INSERT INTO ops.phase1_driver_profiles (
-          driver_id, updated_at, record
-        ) VALUES ($1, $2, $3::jsonb)
-        ON CONFLICT (driver_id) DO NOTHING
-        RETURNING record
-      `,
-      [profile.driverId, profile.updatedAt, JSON.stringify(profile)],
-    );
-    if (result?.rowCount === 0) {
-      return null;
+    const runCreate = async (executor: Pick<DatabaseService, "query">) => {
+      const result = await executor.query<JsonRecordRow>(
+        `
+          INSERT INTO ops.phase1_driver_profiles (
+            driver_id, updated_at, record
+          ) VALUES ($1, $2, $3::jsonb)
+          ON CONFLICT (driver_id) DO NOTHING
+          RETURNING record
+        `,
+        [profile.driverId, profile.updatedAt, JSON.stringify(profile)],
+      );
+      if (result?.rowCount === 0) {
+        return null;
+      }
+      return result?.rows[0]
+        ? this.parseRecord<DriverProfileRecord>(
+            result.rows[0].record,
+            "ops.phase1_driver_profiles",
+          )
+        : profile;
+    };
+
+    if (typeof this.databaseService?.withTransaction === "function") {
+      return this.databaseService.withTransaction(async (client) => {
+        await client.query(
+          "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+          [`ops.phase1_driver_profiles:${profile.driverId}`],
+        );
+        return runCreate(client);
+      });
     }
-    return result?.rows[0]
-      ? this.parseRecord<DriverProfileRecord>(
-          result.rows[0].record,
-          "ops.phase1_driver_profiles",
-        )
-      : profile;
+
+    return runCreate(this.databaseService!);
   }
 
   async upsert(
     profile: DriverProfileRecord,
     patch?: DriverProfileUpsertPatch,
   ) {
+    const saved = await this.upsertWithPrevious(profile, patch);
+    return saved?.record;
+  }
+
+  async upsertWithPrevious(
+    profile: DriverProfileRecord,
+    patch?: DriverProfileUpsertPatch,
+  ): Promise<DriverProfileUpsertResult | undefined> {
     if (!this.isEnabled()) {
-      return;
+      return undefined;
     }
 
     let updatedAtSql = "EXCLUDED.updated_at";
@@ -162,8 +189,7 @@ export class DriverProfileRepository {
       }
     }
 
-    const result = await this.databaseService!.query<JsonRecordRow>(
-      `
+    const sql = `
         INSERT INTO ops.phase1_driver_profiles (
           driver_id, updated_at, record
         ) VALUES ($1, $2, $3::jsonb)
@@ -171,15 +197,51 @@ export class DriverProfileRepository {
           updated_at = ${updatedAtSql},
           record = ${recordSql}
         RETURNING record
-      `,
-      [profile.driverId, profile.updatedAt, JSON.stringify(profile)],
+      `;
+    const params = [
+      profile.driverId,
+      profile.updatedAt,
+      JSON.stringify(profile),
+    ];
+
+    if (typeof this.databaseService?.withTransaction === "function") {
+      return this.databaseService.withTransaction(async (client) => {
+        await client.query(
+          "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+          [`ops.phase1_driver_profiles:${profile.driverId}`],
+        );
+        const prevResult = await client.query<JsonRecordRow>(
+          "SELECT record FROM ops.phase1_driver_profiles WHERE driver_id = $1",
+          [profile.driverId],
+        );
+        const previous = prevResult.rows[0]
+          ? this.parseRecord<DriverProfileRecord>(
+              prevResult.rows[0].record,
+              "ops.phase1_driver_profiles",
+            )
+          : null;
+        const result = await client.query<JsonRecordRow>(sql, params);
+        const record = result?.rows[0]
+          ? this.parseRecord<DriverProfileRecord>(
+              result.rows[0].record,
+              "ops.phase1_driver_profiles",
+            )
+          : profile;
+        return { previous, record };
+      });
+    }
+
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      sql,
+      params,
     );
-    return result?.rows[0]
+    const record = result?.rows[0]
       ? this.parseRecord<DriverProfileRecord>(
           result.rows[0].record,
           "ops.phase1_driver_profiles",
         )
       : profile;
+    return { previous: null, record };
   }
 
   async findByDriverId(driverId: string): Promise<DriverProfileRecord | null> {

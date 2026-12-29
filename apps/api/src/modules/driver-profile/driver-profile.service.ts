@@ -94,6 +94,12 @@ type DeviceBindingAuditActor = Pick<
   "actorId" | "actorType" | "tenantId"
 >;
 
+export type UpsertAdminProfileOptions = {
+  runInTransaction?: <T>(work: () => Promise<T>) => Promise<T>;
+  beforeWrite?: () => Promise<void>;
+  afterWrite?: (profile: DriverProfileRecord) => Promise<void>;
+};
+
 @Injectable()
 export class DriverProfileService implements OnModuleInit {
   private readonly seedProfiles = new Map(
@@ -190,9 +196,14 @@ export class DriverProfileService implements OnModuleInit {
         updatedAt: new Date().toISOString(),
       };
 
-      const saved = await this.saveProfile(created, "create_profile", undefined, {
-        createOnly: true,
-      });
+      const { saved } = await this.saveProfile(
+        created,
+        "create_profile",
+        undefined,
+        {
+          createOnly: true,
+        },
+      );
       this.recordAudit(
         {
           actorId: driverId,
@@ -305,7 +316,7 @@ export class DriverProfileService implements OnModuleInit {
           ? { ...command, emergencyContact: emergencyPatch }
           : command;
 
-      const saved = await this.saveProfile(
+      const { previous, saved } = await this.saveProfile(
         updated,
         "update_profile",
         normalizedPatch,
@@ -319,7 +330,7 @@ export class DriverProfileService implements OnModuleInit {
           actionName: "update_driver_profile",
           resourceType: "driver_profile",
           resourceId: driverId,
-          oldValuesSummary: this.buildAuditSummary(current),
+          oldValuesSummary: this.buildAuditSummary(previous ?? current),
           newValuesSummary: this.buildAuditSummary(saved),
         },
         requestId,
@@ -333,6 +344,7 @@ export class DriverProfileService implements OnModuleInit {
     driverId: string,
     command: CreateDriverProfileCommand,
     requestId?: string,
+    options?: UpsertAdminProfileOptions,
   ) {
     const normalizedDriverId = driverId.trim();
     this.assertDriverId(normalizedDriverId);
@@ -340,10 +352,11 @@ export class DriverProfileService implements OnModuleInit {
     return this.enqueueProfileWrite(storageDriverId, async () => {
       const hadExistingProfile = this.profileExists(normalizedDriverId);
       const current = this.resolveBaseProfile(normalizedDriverId);
+      const explicitSurname = this.normalizeExplicitSurname(command);
       const updated: DriverProfileRecord = {
         ...current,
         name: this.normalizeRequiredText("name", command.name),
-        ...this.normalizeExplicitSurname(command),
+        ...explicitSurname,
         phone: this.normalizeOptionalText(command.phone) ?? null,
         email: this.normalizeOptionalText(command.email) ?? null,
         photoUrl: this.normalizeOptionalText(command.photoUrl) ?? null,
@@ -353,19 +366,57 @@ export class DriverProfileService implements OnModuleInit {
         updatedAt: new Date().toISOString(),
       };
 
-      const saved = await this.saveProfile(updated, "upsert_admin_profile");
+      if (!this.repository?.isEnabled()) {
+        throw new ApiRequestError(
+          503,
+          "DRIVER_PROFILE_STORAGE_UNAVAILABLE",
+          "Driver profile storage is unavailable.",
+        );
+      }
+
+      const adminPatch: DriverProfileUpdatePatch = {
+        name: updated.name,
+        ...explicitSurname,
+        phone: updated.phone,
+        email: updated.email,
+        photoUrl: updated.photoUrl,
+        emergencyContact: updated.emergencyContact,
+        bankAccount: updated.bankAccount,
+      };
+
+      const run = async () => {
+        if (options?.beforeWrite) {
+          await options.beforeWrite();
+        }
+        const writeResult = await this.saveProfile(
+          updated,
+          "upsert_admin_profile",
+          adminPatch,
+          { deferLocalPublish: Boolean(options?.afterWrite) },
+        );
+        if (options?.afterWrite) {
+          await options.afterWrite(this.clone(writeResult.saved));
+        }
+        return writeResult;
+      };
+
+      const { previous, saved, publishLocal } = options?.runInTransaction
+        ? await options.runInTransaction(run)
+        : await run();
+      publishLocal();
       this.recordAudit(
         {
           actorId: "platform-admin",
           actorType: "platform_admin",
           tenantId: null,
           moduleName: "driver-profile",
-          actionName: hadExistingProfile
-            ? "update_driver_profile_admin"
-            : "create_driver_profile_admin",
+          actionName:
+            previous !== null || hadExistingProfile
+              ? "update_driver_profile_admin"
+              : "create_driver_profile_admin",
           resourceType: "driver_profile",
           resourceId: normalizedDriverId,
-          oldValuesSummary: this.buildAuditSummary(current),
+          oldValuesSummary: this.buildAuditSummary(previous ?? current),
           newValuesSummary: this.buildAuditSummary(saved),
         },
         requestId,
@@ -766,7 +817,7 @@ export class DriverProfileService implements OnModuleInit {
     profile: DriverProfileRecord,
     context: string,
     patch?: DriverProfileUpdatePatch,
-    options?: { createOnly?: boolean },
+    options?: { createOnly?: boolean; deferLocalPublish?: boolean },
   ) {
     if (!this.repository?.isEnabled()) {
       throw new ApiRequestError(
@@ -777,11 +828,18 @@ export class DriverProfileService implements OnModuleInit {
     }
 
     const beforeWrite = this.profiles.get(profile.driverId);
+    let previous: DriverProfileRecord | null = null;
     let committed: DriverProfileRecord | null | undefined;
     try {
-      committed = options?.createOnly
-        ? await this.repository.create(profile)
-        : await this.repository.upsert(profile, patch);
+      if (options?.createOnly) {
+        committed = await this.repository.create(profile);
+      } else if (typeof this.repository.upsertWithPrevious === "function") {
+        const result = await this.repository.upsertWithPrevious(profile, patch);
+        previous = result?.previous ?? null;
+        committed = result?.record;
+      } else {
+        committed = await this.repository.upsert(profile, patch);
+      }
       if (committed) profile = committed;
     } catch (error) {
       this.repository.reportPersistenceFailure(error, context);
@@ -809,7 +867,18 @@ export class DriverProfileService implements OnModuleInit {
             updatedAt: current.updatedAt,
           }
         : profile;
-    this.profiles.set(profile.driverId, this.clone(saved));
+    const publishLocal = () => {
+      const latest = this.profiles.get(profile.driverId);
+      const next =
+        latest && latest !== beforeWrite
+          ? {
+              ...profile,
+              deviceBindings: cloneDeviceBindings(latest.deviceBindings),
+              updatedAt: latest.updatedAt,
+            }
+          : saved;
+      this.profiles.set(profile.driverId, this.clone(next));
+    };
 
     const requiresExistingEmergencyContact =
       patch?.emergencyContact !== undefined &&
@@ -821,6 +890,7 @@ export class DriverProfileService implements OnModuleInit {
       committed &&
       committed.emergencyContact === null
     ) {
+      publishLocal();
       throw new ApiRequestError(
         409,
         "DRIVER_PROFILE_EMERGENCY_CONTACT_CONFLICT",
@@ -829,7 +899,11 @@ export class DriverProfileService implements OnModuleInit {
       );
     }
 
-    return saved;
+    if (!options?.deferLocalPublish) {
+      publishLocal();
+    }
+
+    return { previous, saved, publishLocal };
   }
 
   private persist(profile: DriverProfileRecord, context: string) {
