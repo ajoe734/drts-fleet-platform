@@ -13,6 +13,7 @@ import { format, resolveConfig } from "prettier";
 import { hashOpaqueId } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { SYNTHETIC_AUDIO_LICENSE } from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
 import {
+  calibrationSeeds,
   espeakArgs,
   espeakVoice,
   proceduralNoiseWav,
@@ -131,6 +132,16 @@ async function main(mode) {
   try {
     mkdirSync(join(tmp, "seeds"));
     const seeds = catalog.map((seed) => buildSeed(seed, tmp, runEspeak));
+    const calibration = calibrationSeeds.map((seed) => {
+      const built = buildSeed(seed, tmp, runEspeak);
+      if (
+        sha256(built.wav) !== seed.wavSha256 ||
+        sha256(built.pcmu) !== seed.pcmuSha256
+      ) {
+        throw new Error(`seed_calibration_audio_mismatch: ${seed.name}`);
+      }
+      return built;
+    });
     const manifest = {
       schema_version: "1.0.0",
       utterances: seeds.map(({ entry }) => entry),
@@ -141,9 +152,12 @@ async function main(mode) {
       filepath,
     });
     const files = new Map([["manifest.json", Buffer.from(formattedManifest)]]);
-    for (const { wav, pcmu, entry } of seeds) {
+    for (const { wav, pcmu, entry } of [...seeds, ...calibration]) {
       files.set(entry.original.location, wav);
       files.set(entry.transcoded.location, pcmu);
+      // Validation below compares an extra lexicon with its fixed hash.
+      for (const name of Object.keys(entry.synthesis.lexicon_files ?? {}))
+        files.set(name, readFileSync(new URL(name, here)));
     }
     for (const [name, bytes] of files) writeFileSync(join(tmp, name), bytes);
     await validateCorpus(manifest, { assetRoot: tmp });
@@ -158,7 +172,7 @@ async function main(mode) {
     }
     const pinned = catalog.filter(isPinned).length;
     console.log(
-      `${seeds.length - pinned} reproducible seeds, ${pinned} hash-pinned seeds, ${files.size} matching files`,
+      `${seeds.length - pinned} reproducible seeds, ${pinned} hash-pinned seeds, ${calibration.length} calibration clips, ${files.size} matching files`,
     );
   } finally {
     rmSync(tmp, { recursive: true, force: true });

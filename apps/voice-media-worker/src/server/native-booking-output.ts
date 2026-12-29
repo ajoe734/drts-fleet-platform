@@ -97,6 +97,383 @@ export function wavToMuLawCarrierFrames(
   return toCarrierFrames(wav, maxAudioMs);
 }
 
+const ACCEPTED_ANNOUNCEMENT_WITH_ETA = /^司機已接單，預計 \d{1,4} 分鐘到達$/;
+type DispatchAnnouncementRule = {
+  projection: string;
+  allowedStatuses: ReadonlySet<string>;
+  allowedDriverTaskStatuses?: ReadonlySet<string>;
+  disallowedDriverTaskStatuses?: ReadonlySet<string>;
+  allowedAssignmentStatuses?: ReadonlySet<string>;
+  disallowedAssignmentStatuses?: ReadonlySet<string>;
+};
+const ACTIVE_OR_COMPLETED_DRIVER_TASK_STATUSES = new Set([
+  "pending_acceptance",
+  "accepted",
+  "enroute_pickup",
+  "arrived_pickup",
+  "on_trip",
+  "proof_pending",
+  "completed",
+]);
+const ACTIVE_OR_COMPLETED_ASSIGNMENT_STATUSES = new Set([
+  "assigned",
+  "accepted",
+  "completed",
+]);
+const ACCEPTED_ANNOUNCEMENT_RULE: DispatchAnnouncementRule = {
+  projection: "accepted",
+  allowedStatuses: new Set(["driver_accepted", "enroute_pickup", "active"]),
+  allowedDriverTaskStatuses: new Set(["accepted"]),
+  allowedAssignmentStatuses: new Set(["accepted"]),
+};
+const DISPATCH_ANNOUNCEMENT_RULES = new Map<string, DispatchAnnouncementRule>([
+  [
+    "正在等候司機確認",
+    {
+      projection: "offered",
+      allowedStatuses: new Set([
+        "ready_for_dispatch",
+        "preassigned",
+        "assigned",
+        "active",
+      ]),
+      allowedDriverTaskStatuses: new Set(["pending_acceptance"]),
+      allowedAssignmentStatuses: new Set(["assigned"]),
+    },
+  ],
+  [
+    "已受理，正在找車",
+    {
+      projection: "matching",
+      allowedStatuses: new Set([
+        "created",
+        "ready_for_dispatch",
+        "preassigned",
+        "assigned",
+        "active",
+      ]),
+      disallowedDriverTaskStatuses: ACTIVE_OR_COMPLETED_DRIVER_TASK_STATUSES,
+      disallowedAssignmentStatuses: ACTIVE_OR_COMPLETED_ASSIGNMENT_STATUSES,
+    },
+  ],
+  [
+    "車輛已到指定上車點",
+    {
+      projection: "arrived",
+      allowedStatuses: new Set([
+        "arrived_pickup",
+        "on_trip",
+        "proof_pending",
+        "active",
+      ]),
+      allowedDriverTaskStatuses: new Set([
+        "arrived_pickup",
+        "on_trip",
+        "proof_pending",
+      ]),
+      allowedAssignmentStatuses: new Set(["accepted"]),
+    },
+  ],
+  [
+    "正在轉由調度協助",
+    {
+      projection: "manual_intervention",
+      allowedStatuses: new Set(["exception_hold", "no_supply", "active"]),
+      disallowedDriverTaskStatuses: ACTIVE_OR_COMPLETED_DRIVER_TASK_STATUSES,
+      disallowedAssignmentStatuses: ACTIVE_OR_COMPLETED_ASSIGNMENT_STATUSES,
+    },
+  ],
+  [
+    "仍在找車或重新安排",
+    {
+      projection: "retrying",
+      allowedStatuses: new Set([
+        "delayed_queue",
+        "redispatch_required",
+        "dispatch_timeout",
+        "created",
+        "ready_for_dispatch",
+        "preassigned",
+        "assigned",
+        "active",
+      ]),
+      disallowedDriverTaskStatuses: ACTIVE_OR_COMPLETED_DRIVER_TASK_STATUSES,
+      disallowedAssignmentStatuses: ACTIVE_OR_COMPLETED_ASSIGNMENT_STATUSES,
+    },
+  ],
+  [
+    "已停止／本次無法供車",
+    {
+      projection: "terminal",
+      allowedStatuses: new Set(["dispatch_failed", "active"]),
+      disallowedDriverTaskStatuses: ACTIVE_OR_COMPLETED_DRIVER_TASK_STATUSES,
+      disallowedAssignmentStatuses: ACTIVE_OR_COMPLETED_ASSIGNMENT_STATUSES,
+    },
+  ],
+  [
+    "行程已完成",
+    {
+      projection: "terminal",
+      allowedStatuses: new Set(["completed", "active"]),
+      allowedDriverTaskStatuses: new Set(["completed"]),
+      allowedAssignmentStatuses: new Set(["completed"]),
+    },
+  ],
+  [
+    "訂單已取消",
+    {
+      projection: "terminal",
+      allowedStatuses: new Set(["cancelled", "active"]),
+      disallowedDriverTaskStatuses: ACTIVE_OR_COMPLETED_DRIVER_TASK_STATUSES,
+      disallowedAssignmentStatuses: ACTIVE_OR_COMPLETED_ASSIGNMENT_STATUSES,
+    },
+  ],
+]);
+const LIST_BOOKINGS_ALLOWED_KEYS = new Set(["from", "to", "status", "hint"]);
+const MAX_OPAQUE_REF_CHARS = 160;
+const MAX_LIST_FILTER_CHARS = 600;
+
+type StatusToolCall =
+  | { name: "get_booking"; args: { booking_ref: string } }
+  | {
+      name: "list_bookings";
+      args: { from?: string; to?: string; status?: string; hint?: string };
+    };
+
+type ParsedStatusToolRequest =
+  | {
+      toolCall: Extract<StatusToolCall, { name: "get_booking" }>;
+      expectedBookingRef: string;
+    }
+  | {
+      toolCall: Extract<StatusToolCall, { name: "list_bookings" }>;
+      expectedBookingRef: null;
+    };
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseNonEmptyTrimmed(
+  value: unknown,
+  maxLength: number,
+): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length < 1 || trimmed.length > maxLength) return undefined;
+  return trimmed;
+}
+
+function parseStatusToolProposal(
+  proposal: NativeOutputRequest["proposals"][number]["proposal"],
+): ParsedStatusToolRequest | undefined {
+  if (proposal.name === "get_booking") {
+    if (!isPlainRecord(proposal.args)) return undefined;
+    for (const key of Object.keys(proposal.args)) {
+      if (key !== "booking_ref") return undefined;
+    }
+    const bookingRef = parseNonEmptyTrimmed(
+      proposal.args.booking_ref,
+      MAX_OPAQUE_REF_CHARS,
+    );
+    if (!bookingRef) return undefined;
+    return {
+      toolCall: { name: "get_booking", args: { booking_ref: bookingRef } },
+      expectedBookingRef: bookingRef,
+    };
+  }
+  if (proposal.name === "list_bookings") {
+    if (!isPlainRecord(proposal.args)) return undefined;
+    const args: { from?: string; to?: string; status?: string; hint?: string } =
+      {};
+    for (const [key, value] of Object.entries(proposal.args)) {
+      if (!LIST_BOOKINGS_ALLOWED_KEYS.has(key)) return undefined;
+      if (value === undefined) continue;
+      const parsed = parseNonEmptyTrimmed(value, MAX_LIST_FILTER_CHARS);
+      if (!parsed) return undefined;
+      args[key as keyof typeof args] = parsed;
+    }
+    return {
+      toolCall: { name: "list_bookings", args },
+      expectedBookingRef: null,
+    };
+  }
+  return undefined;
+}
+
+function hasConsistentOrderIdentity(
+  record: Record<string, unknown>,
+  bookingRef: string,
+): boolean {
+  if (
+    "order_id" in record &&
+    record.order_id !== undefined &&
+    record.order_id !== null &&
+    record.order_id !== bookingRef
+  ) {
+    return false;
+  }
+  if (
+    "orderId" in record &&
+    record.orderId !== undefined &&
+    record.orderId !== null &&
+    record.orderId !== bookingRef
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function extractAuthorizedBookingRecord(
+  request: ParsedStatusToolRequest,
+  toolResult: Awaited<ReturnType<BookingOutputClient["executeToolCall"]>>,
+): { bookingRef: string; record: Record<string, unknown> } | undefined {
+  if (
+    !toolResult ||
+    toolResult.outcome !== "ok" ||
+    !isPlainRecord(toolResult.data)
+  ) {
+    return undefined;
+  }
+  if (
+    toolResult.tool !== undefined &&
+    toolResult.tool !== request.toolCall.name
+  ) {
+    return undefined;
+  }
+  if (request.toolCall.name === "get_booking") {
+    if ("bookings" in toolResult.data) return undefined;
+    if (
+      typeof toolResult.data.booking_ref !== "string" ||
+      toolResult.data.booking_ref !== request.expectedBookingRef ||
+      !hasConsistentOrderIdentity(toolResult.data, request.expectedBookingRef)
+    ) {
+      return undefined;
+    }
+    return {
+      bookingRef: request.expectedBookingRef,
+      record: toolResult.data,
+    };
+  }
+  if (
+    !Array.isArray(toolResult.data.bookings) ||
+    toolResult.data.bookings.length !== 1
+  ) {
+    return undefined;
+  }
+  const [onlyBooking] = toolResult.data.bookings;
+  if (!isPlainRecord(onlyBooking)) return undefined;
+  const bookingRef = onlyBooking.booking_ref;
+  if (
+    typeof bookingRef !== "string" ||
+    bookingRef.trim().length === 0 ||
+    bookingRef !== bookingRef.trim() ||
+    bookingRef.length > MAX_OPAQUE_REF_CHARS ||
+    !hasConsistentOrderIdentity(onlyBooking, bookingRef)
+  ) {
+    return undefined;
+  }
+  return { bookingRef, record: onlyBooking };
+}
+
+function parseOptionalStatusField(
+  value: unknown,
+  allowNull: boolean,
+): { ok: true; value: string | undefined } | { ok: false } {
+  if (value === undefined || (allowNull && value === null)) {
+    return { ok: true, value: undefined };
+  }
+  if (typeof value !== "string") return { ok: false };
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed !== value) return { ok: false };
+  return { ok: true, value: trimmed };
+}
+
+function parseAliasedOptionalStatusField(
+  primary: unknown,
+  secondary: unknown,
+): { ok: true; value: string | undefined } | { ok: false } {
+  const first = parseOptionalStatusField(primary, true);
+  if (!first.ok) return { ok: false };
+  const second = parseOptionalStatusField(secondary, true);
+  if (!second.ok) return { ok: false };
+  if (
+    first.value !== undefined &&
+    second.value !== undefined &&
+    first.value !== second.value
+  ) {
+    return { ok: false };
+  }
+  return { ok: true, value: first.value ?? second.value };
+}
+
+function isConsistentDispatchAnnouncement(
+  record: Record<string, unknown>,
+  text: string,
+): boolean {
+  const parsedStatus = parseOptionalStatusField(record.status, false);
+  const parsedProjection = parseOptionalStatusField(record.projection, true);
+  const parsedDriverTaskStatus = parseAliasedOptionalStatusField(
+    record.driver_task_status,
+    record.driverTaskStatus,
+  );
+  const parsedAssignmentStatus = parseAliasedOptionalStatusField(
+    record.assignment_status,
+    record.assignmentStatus,
+  );
+  if (
+    !parsedStatus.ok ||
+    !parsedProjection.ok ||
+    !parsedDriverTaskStatus.ok ||
+    !parsedAssignmentStatus.ok
+  ) {
+    return false;
+  }
+
+  const rule =
+    text === "司機已接單" || ACCEPTED_ANNOUNCEMENT_WITH_ETA.test(text)
+      ? ACCEPTED_ANNOUNCEMENT_RULE
+      : DISPATCH_ANNOUNCEMENT_RULES.get(text);
+  if (!rule) return false;
+
+  const status = parsedStatus.value;
+  const projection = parsedProjection.value;
+  const driverTaskStatus = parsedDriverTaskStatus.value;
+  const assignmentStatus = parsedAssignmentStatus.value;
+
+  if (projection !== undefined && projection !== rule.projection) return false;
+  if (status !== undefined && !rule.allowedStatuses.has(status)) return false;
+  if (driverTaskStatus !== undefined) {
+    if (
+      rule.allowedDriverTaskStatuses &&
+      !rule.allowedDriverTaskStatuses.has(driverTaskStatus)
+    ) {
+      return false;
+    }
+    if (
+      rule.disallowedDriverTaskStatuses &&
+      rule.disallowedDriverTaskStatuses.has(driverTaskStatus)
+    ) {
+      return false;
+    }
+  }
+  if (assignmentStatus !== undefined) {
+    if (
+      rule.allowedAssignmentStatuses &&
+      !rule.allowedAssignmentStatuses.has(assignmentStatus)
+    ) {
+      return false;
+    }
+    if (
+      rule.disallowedAssignmentStatuses &&
+      rule.disallowedAssignmentStatuses.has(assignmentStatus)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function createNativeBookingStatusAuthority(
   client: BookingOutputClient,
   renderWav: NativeBookingWavRenderer,
@@ -113,16 +490,20 @@ export function createNativeBookingStatusAuthority(
       !verifiedInput ||
       verifiedInput.sessionId !== sessionId ||
       proposals.length !== 1 ||
-      proposal?.responseId !== responseId ||
-      (proposal.proposal.name !== "list_bookings" &&
-        proposal.proposal.name !== "get_booking")
+      proposal?.responseId !== responseId
     )
       return undefined;
+    const statusRequest = parseStatusToolProposal(proposal.proposal);
+    if (!statusRequest) return undefined;
 
     signal.throwIfAborted();
     const { session } = await client.getSession(sessionId, signal);
     if (
       !isCurrent(session, sessionId) ||
+      typeof session.resourceScopeId !== "string" ||
+      session.resourceScopeId.trim().length === 0 ||
+      !Number.isSafeInteger(session.routeProfileVersion) ||
+      !Number.isSafeInteger(session.leaseEpoch) ||
       session.pendingInput !== false ||
       session.inputEpoch !== verifiedInput.inputEpoch ||
       session.sessionVersion !== verifiedInput.sessionVersion
@@ -145,7 +526,7 @@ export function createNativeBookingStatusAuthority(
       sessionId,
       capability.token,
       {
-        toolCall: { name: "list_bookings", args: {} },
+        toolCall: statusRequest.toolCall,
         trustedContext: buildTrustedExecutionContext({
           voiceSessionId: session.voiceSessionId,
           resourceScopeId: session.resourceScopeId,
@@ -159,18 +540,16 @@ export function createNativeBookingStatusAuthority(
       },
       signal,
     );
-    const bookings = Array.isArray(toolResult.data?.bookings)
-      ? (toolResult.data.bookings as Array<Record<string, unknown>>)
-      : [];
-    const latestBooking = bookings[0];
-    if (!latestBooking || toolResult.outcome !== "ok") return undefined;
+    signal.throwIfAborted();
+    const resolved = extractAuthorizedBookingRecord(statusRequest, toolResult);
+    if (!resolved) return undefined;
+    if (typeof resolved.record.dispatch_announcement !== "string")
+      return undefined;
 
-    let text = String(latestBooking.dispatch_announcement ?? "");
-    const boundOrderId =
-      typeof latestBooking.booking_ref === "string"
-        ? latestBooking.booking_ref
-        : null;
-    if (text === "已受理，正在找車" && boundOrderId) {
+    let text = resolved.record.dispatch_announcement;
+    if (text === "已受理，正在找車") {
+      if (!isConsistentDispatchAnnouncement(resolved.record, text))
+        return undefined;
       signal.throwIfAborted();
       const receipt = await client.readPbxBookingReceipt(
         sessionId,
@@ -178,12 +557,16 @@ export function createNativeBookingStatusAuthority(
         undefined,
         signal,
       );
-      if (receipt?.status !== "succeeded" || receipt.orderId !== boundOrderId) {
+      if (
+        receipt?.status !== "succeeded" ||
+        receipt.orderId !== resolved.bookingRef
+      ) {
         text = "正在找車";
       }
     } else if (
-      !dispatchAnnouncements.has(text) &&
-      !/^司機已接單，預計 \d{1,4} 分鐘到達$/.test(text)
+      (!dispatchAnnouncements.has(text) &&
+        !ACCEPTED_ANNOUNCEMENT_WITH_ETA.test(text)) ||
+      !isConsistentDispatchAnnouncement(resolved.record, text)
     ) {
       return undefined;
     }
@@ -195,7 +578,9 @@ export function createNativeBookingStatusAuthority(
     if (
       !hasSameBinding(session, current) ||
       current.sessionVersion !== session.sessionVersion ||
-      current.pendingInput !== false
+      current.pendingInput !== false ||
+      current.dialogState !== session.dialogState ||
+      current.commitStatus !== session.commitStatus
     )
       return undefined;
     signal.throwIfAborted();

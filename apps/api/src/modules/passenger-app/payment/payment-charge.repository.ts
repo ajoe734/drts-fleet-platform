@@ -439,19 +439,33 @@ export class PaymentChargeSession {
     });
   }
 
+  async getPriorFailureForMethod(
+    passengerId: string,
+    methodId: string,
+  ): Promise<"card_declined" | "invalid_method" | null> {
+    const result = await this.client.query(
+      `SELECT last_error_code FROM passenger.payment_charge_records
+       WHERE drts_passenger_id=$1 AND payment_method_id=$2 AND order_id<>$3
+         AND status IN ('failed','manual_recovery')
+         AND last_error_code IN ('card_declined','invalid_method')
+       ORDER BY CASE WHEN last_error_code='invalid_method' THEN 0 ELSE 1 END,
+                updated_at DESC,
+                order_id DESC
+       LIMIT 1`,
+      [passengerId, methodId, this.orderId],
+    );
+    const code = result.rows[0]?.last_error_code;
+    if (code === "invalid_method" || code === "card_declined") return code;
+    return null;
+  }
+
   async hasPriorDeclineForMethod(
     passengerId: string,
     methodId: string,
   ): Promise<boolean> {
-    const result = await this.client.query(
-      `SELECT 1 FROM passenger.payment_charge_records
-       WHERE drts_passenger_id=$1 AND payment_method_id=$2 AND order_id<>$3
-         AND status IN ('failed','manual_recovery')
-         AND last_error_code IN ('card_declined','invalid_method')
-       LIMIT 1`,
-      [passengerId, methodId, this.orderId],
+    return (
+      (await this.getPriorFailureForMethod(passengerId, methodId)) !== null
     );
-    return (result.rowCount ?? result.rows.length) > 0;
   }
 }
 
@@ -479,7 +493,7 @@ export class PaymentChargeRepository {
       client,
       orderId,
       this.notices,
-      this.noticeExpiry ?? null,
+      this.isRecoveryNoticeConfigured() ? (this.noticeExpiry ?? null) : null,
     );
   }
 

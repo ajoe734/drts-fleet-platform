@@ -156,6 +156,24 @@ export class VoiceHandoffToolPorts {
           can_cancel: status.canCancel,
           media_acked: status.mediaAcked,
           assigned_agent_id: status.assignedAgentId,
+          ...(status.handoffQueueStatus !== undefined
+            ? { handoff_queue_status: status.handoffQueueStatus }
+            : {}),
+          ...(status.returnedToAi !== undefined
+            ? { returned_to_ai: status.returnedToAi }
+            : {}),
+          ...(status.resolutionSummary !== undefined
+            ? { resolution_summary: status.resolutionSummary }
+            : {}),
+          ...(status.resolutionOutcome !== undefined
+            ? { resolution_outcome: status.resolutionOutcome }
+            : {}),
+          ...(status.handledActions !== undefined
+            ? { handled_actions: status.handledActions }
+            : {}),
+          ...(status.simulatedResolution !== undefined
+            ? { simulated_resolution: status.simulatedResolution }
+            : {}),
         },
         correlation_ref: context.trustedContext.executionRef,
       };

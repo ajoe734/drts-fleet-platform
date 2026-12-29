@@ -2,10 +2,13 @@ import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { scanObjectForDeniedPatterns } from "../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
   audioTurns,
+  calibrationSeeds,
   proceduralNoiseWav,
+  readsNumbers,
   synthesisInput,
   synthesisRecipe,
   ttsSeeds,
@@ -16,6 +19,7 @@ const here = new URL(".", import.meta.url);
 const readFixture = (name) =>
   JSON.parse(readFileSync(new URL(name, here), "utf8"));
 const schema = readFixture("manifest.schema.json");
+const bookingResponses = readFixture("booking-responses/manifest.json");
 const { mandatory_language_strata: strata } = readFixture(
   "../voice-customer-service/stratified-corpus-plan.json",
 );
@@ -26,10 +30,18 @@ const isolationKeys = [...identityKeys, "original_sha256", "transcoded_sha256"];
 export const sha256 = (bytes) =>
   createHash("sha256").update(bytes).digest("hex");
 
-// A human-only manifest can still contain a seed, even in a different WAV wrapper.
+// A human-only manifest can still contain a seed or auxiliary synthetic clip,
+// even in a different WAV wrapper.
 const noiseWav = proceduralNoiseWav();
 const seedDigests = [
-  ...ttsSeeds.flatMap((seed) => [seed.wavSha256, seed.pcmuSha256]),
+  ...[...ttsSeeds, ...calibrationSeeds].flatMap((seed) => [
+    seed.wavSha256,
+    seed.pcmuSha256,
+  ]),
+  ...bookingResponses.clips.flatMap((clip) => [
+    clip.original.sha256,
+    clip.transcoded.sha256,
+  ]),
   sha256(noiseWav),
   sha256(transcodeWavToPcmu(noiseWav).bytes),
 ];
@@ -428,15 +440,28 @@ export async function validateCorpus(
               seed.caseId === entry.case_id &&
               seed.turnId === entry.turn_id &&
               seed.source === entry.source_ref &&
-              seed.inputSha256 === entry.synthesis.input_sha256 &&
-              Object.entries(synthesisRecipe(seed)).every(
-                ([key, value]) => entry.synthesis[key] === value,
-              ) &&
+              isDeepStrictEqual(entry.synthesis, {
+                ...synthesisRecipe(seed),
+                input_sha256: seed.inputSha256,
+              }) &&
               seed.wavSha256 === entry.original.sha256 &&
               seed.pcmuSha256 === entry.transcoded.sha256,
           ),
           "tts_recipe_audio_mismatch",
         );
+        const { source_ref, case_id, turn_id, synthesis } = entry;
+        check(
+          readsNumbers(
+            synthesisInput(source_ref, case_id, turn_id),
+            synthesis.command,
+          ),
+          "tts_script_numbers_skipped",
+        );
+        // The recipe above fixes which extra lexicon this turn was made with.
+        for (const [location, digest] of Object.entries(
+          synthesis.lexicon_files ?? {},
+        ))
+          await readChecked({ location, sha256: digest }, readLocal);
       } else if (entry.source_type === "noise_overlay") {
         check(original.equals(noiseWav), "noise_recipe_audio_mismatch");
       }

@@ -4,6 +4,7 @@ import { HttpStatus, Injectable, OnModuleInit, Optional } from "@nestjs/common";
 
 import type {
   DriverSupplyDraft,
+  FleetPartnerRecord,
   SupplyDocumentRecord,
   SupplyReviewActionCommand,
   SupplySubmissionRecord,
@@ -427,6 +428,18 @@ type SubmissionTransitionConfig = {
   allowedCurrentStatuses: readonly SupplySubmissionStatus[];
 };
 
+function withFleetReference(
+  submission: SupplySubmissionRecord,
+  fleet?: FleetPartnerRecord,
+) {
+  return {
+    ...submission,
+    fleetPartnerName:
+      fleet?.displayName || `車行 (${submission.fleetPartnerId})`,
+    fleetPartnerActive: fleet?.active ?? null,
+  };
+}
+
 @Injectable()
 export class SupplyReviewService implements OnModuleInit {
   private submissions = REVIEW_SUBMISSION_SEED.map((submission) => ({
@@ -482,13 +495,20 @@ export class SupplyReviewService implements OnModuleInit {
     }
   }
 
-  private getFleetPartnerName(fleetPartnerId: string): string {
-    const fleetMap: Record<string, string> = {
-      "fleet-demo-001": "大都會車隊",
-      "fleet-demo-002": "蘭陽小客車",
-      "fleet-demo-003": "海線車隊",
-    };
-    return fleetMap[fleetPartnerId] || `車行 (${fleetPartnerId})`;
+  private async findReviewFleet(fleetPartnerId: string) {
+    try {
+      return await this.fleetPartnerService?.getFleetPartner(fleetPartnerId);
+    } catch (error) {
+      // Historical submissions can outlive the master. Surface other read failures.
+      if (
+        error instanceof ApiRequestError &&
+        error.getStatus() === HttpStatus.NOT_FOUND &&
+        error.code === "NOT_FOUND"
+      ) {
+        return undefined;
+      }
+      throw error;
+    }
   }
 
   async listSubmissions() {
@@ -506,6 +526,12 @@ export class SupplyReviewService implements OnModuleInit {
     } else {
       rawSubmissions = this.submissions;
     }
+
+    if (!rawSubmissions.length) return [];
+    const fleets = (await this.fleetPartnerService?.listFleetPartners()) ?? [];
+    const fleetById = new Map(
+      fleets.map((fleet) => [fleet.fleetPartnerId, fleet]),
+    );
 
     return rawSubmissions.map((sub) => {
       const vDraft = vehicleDrafts.find(
@@ -556,8 +582,7 @@ export class SupplyReviewService implements OnModuleInit {
       }
 
       return {
-        ...sub,
-        fleetPartnerName: this.getFleetPartnerName(sub.fleetPartnerId),
+        ...withFleetReference(sub, fleetById.get(sub.fleetPartnerId)),
         subject,
         businessArea,
         supportedServiceProductCodes: vDraft?.supportedServiceProductCodes ||
@@ -657,10 +682,13 @@ export class SupplyReviewService implements OnModuleInit {
         ? await this.driverOnboardingDelivery?.getSummary(submissionId)
         : undefined;
 
+    const detail = withFleetReference(
+      submission,
+      await this.findReviewFleet(submission.fleetPartnerId),
+    );
     return {
-      submission: { ...submission },
-      ...submission,
-      fleetPartnerName: this.getFleetPartnerName(submission.fleetPartnerId),
+      submission: detail,
+      ...detail,
       driverDraft: artifacts.driverDraft,
       ...(onboardingNotifications ? { onboardingNotifications } : {}),
       vehicleDraft: artifacts.vehicleDraft,

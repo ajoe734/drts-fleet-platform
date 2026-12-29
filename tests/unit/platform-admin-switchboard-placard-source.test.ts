@@ -5,6 +5,7 @@ import type { PublicInfoVersionRecord } from "@drts/contracts";
 import {
   formatPlacardSourceOptionLabel,
   getPreferredPlacardSourceVersion,
+  getPreferredLivePlacard,
   getPlacardRetiredSourceAuditNote,
   getPlacardSourceSelectionHint,
   isPlacardSourceSelectionBlocked,
@@ -131,5 +132,99 @@ describe("platform admin switchboard placard source rules", () => {
         }),
       ]),
     ).toMatchObject({ versionId: "published-001" });
+  });
+});
+
+describe("current placard requires a matching publication", () => {
+  const old = {
+    publicInfoVersionId: "first",
+    publishedAt: "2026-12-25T01:00:00Z",
+  };
+  const current = {
+    publicInfoVersionId: "second",
+    publishedAt: "2026-12-26T01:00:00Z",
+  };
+  const earlier = {
+    first: makeVersion({
+      versionId: "first",
+      status: "published",
+      fareText: "100 元",
+    }),
+  };
+  const latest = {
+    first: { ...earlier.first, status: "retired" as const },
+    second: makeVersion({
+      versionId: "second",
+      status: "published",
+      fareText: "200 元",
+    }),
+  };
+
+  it("does not label the old fare current in either order of a split read", () => {
+    expect(getPreferredLivePlacard([old], latest, "first")).toBeNull();
+    for (const order of [
+      [current, old],
+      [old, current],
+    ]) {
+      expect(getPreferredLivePlacard(order, earlier, "second")).toBeNull();
+      expect(getPreferredLivePlacard(order, latest, "first")).toBeNull();
+      expect(getPreferredLivePlacard(order, latest, "second")).toBe(current);
+    }
+  });
+
+  it("requires one verifiable published ID even when both responses contain the same placards", () => {
+    for (const missing of [null, undefined, ""]) {
+      expect(getPreferredLivePlacard([current], latest, missing)).toBeNull();
+    }
+    expect(
+      getPreferredLivePlacard(
+        [current, old],
+        { ...latest, ...earlier },
+        "second",
+      ),
+    ).toBeNull();
+  });
+
+  it("ignores a newer placard for a draft or deleted source after verifying the publication", () => {
+    const future = { ...current, publicInfoVersionId: "future" };
+    const papers = [future, current, old];
+    expect(
+      getPreferredLivePlacard(
+        papers,
+        { ...latest, future: { status: "draft" } },
+        "second",
+      ),
+    ).toBe(current);
+    expect(getPreferredLivePlacard(papers, latest, "second")).toBe(current);
+    expect(getPreferredLivePlacard(papers, latest, "future")).toBeNull();
+  });
+
+  it("keeps missing, retired, unpublished and draft-only records out of the preview", () => {
+    expect(getPreferredLivePlacard([], latest, "second")).toBeNull();
+    expect(getPreferredLivePlacard([current], {}, "second")).toBeNull();
+    expect(
+      getPreferredLivePlacard([old], { first: latest.first }, "first"),
+    ).toBeNull();
+    expect(
+      getPreferredLivePlacard(
+        [current],
+        { second: { status: "draft" } },
+        "second",
+      ),
+    ).toBeNull();
+    expect(
+      getPreferredLivePlacard(
+        [{ ...current, publishedAt: null }, old],
+        latest,
+        "second",
+      ),
+    ).toBeNull();
+    expect(
+      getPreferredLivePlacard(
+        [{ ...current, publishedAt: null }, current],
+        latest,
+        "second",
+      ),
+    ).toBe(current);
   });
 });
