@@ -1512,8 +1512,9 @@ export class StasisCallController extends EventEmitter {
         // Claim the single attach path synchronously before any await or
         // event emission so a redelivered StasisStart cannot attach twice.
         this.beginAttach(call);
+      } else {
+        this.limitMediaStartWait(call);
       }
-      this.limitMediaStartWait(call);
       this.emit("media.connection_ready", {
         channelId,
         sessionId: admission.sessionId,
@@ -1903,19 +1904,13 @@ export class StasisCallController extends EventEmitter {
    * longer than for an answer of PBX, counted from the open ARI socket on. A
    * later outage does not prolong that. */
   private limitMediaStartWait(call: CallState): void {
-    if (
-      !call.mediaStartMayBeLost ||
-      call.phase !== "awaiting_media" ||
-      !call.externalMediaChannelId
-    ) {
-      return;
-    }
+    if (!call.mediaStartMayBeLost || !call.externalMediaChannelId) return;
     const isOpen = !this.eventsCutOff;
     if (call.mediaStartLimit && (call.mediaStartLimit.isOpen || !isOpen)) return;
     this.clearMediaStartLimit(call);
     const timer = setTimeout(() => {
       delete call.mediaStartLimit;
-      void this.trackDrainOperation(() => this.giveUpMediaStart(call));
+      void this.giveUpMediaStart(call);
     }, LOST_MEDIA_START_LIMIT_MS);
     timer.unref?.();
     call.mediaStartLimit = { timer, isOpen };
@@ -1930,27 +1925,23 @@ export class StasisCallController extends EventEmitter {
     ) {
       return;
     }
+    // Meanwhile the event can have come, or the socket opened.
     const emChannelId = call.externalMediaChannelId;
     if (
       this.calls.get(call.channelId) !== call ||
       call.phase !== "awaiting_media" ||
+      call.mediaStartLimit ||
       !emChannelId
     ) {
       return;
     }
     if (call.caller.gone) {
       await this.endLostCall(call);
-    } else if (
-      this.handleKnownExternalMediaSetupTerminal(
-        call,
-        call.channelId,
-        emChannelId,
-      )
-    ) {
-      await this.failMediaSetup(
+    } else {
+      await this.endExternalMediaLeg(
         call,
         emChannelId,
-        "media_setup_failed",
+        "ended",
         "The StasisStart of the ExternalMedia channel was lost with the ARI socket",
       );
     }
@@ -1971,6 +1962,8 @@ export class StasisCallController extends EventEmitter {
     emChannelId: string,
   ): Promise<void> {
     const leg = call.externalMediaLeg;
+    // Another readback can learn it just before this one goes on.
+    const isEndGone = () => call.caller.gone || leg?.gone;
     const attached =
       leg?.channelId === emChannelId &&
       (await this.isExternalMediaCurrent(leg, call)) &&
@@ -1979,8 +1972,10 @@ export class StasisCallController extends EventEmitter {
       !call.bridgeLegDestroyed &&
       !call.sessionSuperseded &&
       !call.mediaSetupFailed &&
+      !isEndGone() &&
       (await this.tryAddToBridge(call.bridgeId!, emChannelId)) &&
-      (await this.areBothEndsCurrent(call, leg));
+      (await this.areBothEndsCurrent(call, leg)) &&
+      !isEndGone();
     const stillInCalls = this.calls.get(inboundChannelId) === call;
     const supersededOrStopped =
       this.stopped ||
@@ -3912,10 +3907,7 @@ export class StasisCallController extends EventEmitter {
       );
       this.learnExternalMediaTime(media, call);
       if (answer === true) this.settleDoubt(media);
-      if (answer === false) {
-        media.gone = true;
-        this.setExternalMediaRelease(media, "gone");
-      }
+      if (answer === false) this.setExternalMediaRelease(media, "gone");
       if (answer === "overtaken") return false;
       if (
         answer === "unreadable" &&
@@ -3926,7 +3918,6 @@ export class StasisCallController extends EventEmitter {
     // A leg that ended or is being hung up is not bridged either, and the
     // answer can be older than what this controller learned meanwhile.
     return (
-      !media.gone &&
       this.getExternalMediaRelease(media) === undefined &&
       !this.isExternalMediaIdReused(media, call)
     );
@@ -4647,11 +4638,6 @@ export class StasisCallController extends EventEmitter {
         onReplaced?.();
         return false;
       }
-      // A newer answer told that PBX no longer has the one this answer names.
-      const isGone = (ref: ExternalMediaRef) =>
-        this.getExternalMediaRelease(ref)?.state === "gone";
-      if (refs.every(isGone)) return false;
-      if (held.every(isGone)) readback.overtaken = true;
       if (!readback.overtaken && gaps === this.eventGaps) {
         // Whoever else was known under this id lost it.
         this.noteChannelNews(observed, refs[0]!);
@@ -4690,11 +4676,7 @@ export class StasisCallController extends EventEmitter {
     );
     return {
       held: [...this.heldUnder(channelId), ...legs].filter(isUnder),
-      media: [
-        ...legs,
-        ...this.liveExternalMedia(channelId),
-        ...this.externalMediaReleases,
-      ].filter(isUnder),
+      media: [...this.externalMediaReleases].filter(isUnder),
     };
   }
 
@@ -4714,7 +4696,6 @@ export class StasisCallController extends EventEmitter {
       this.setExternalMediaRelease(media, "gone");
     }
     for (const held of known.held.filter(hasLostId)) {
-      if (holder) held.claimed = true;
       if (held.gone) continue;
       held.gone = true;
       held.onNews?.();
@@ -4853,7 +4834,6 @@ export class StasisCallController extends EventEmitter {
 
   /** PBX confirmed this channel after all that was known about its id. */
   private settleDoubt(held: HeldChannel): void {
-    if (held.gone) return;
     delete held.claimed;
     delete held.eventsMissed;
     delete held.endUnanswered;
@@ -5121,7 +5101,7 @@ export class StasisCallController extends EventEmitter {
       );
       if (present) this.settleDoubt(held);
       else held.gone = true;
-      return held.gone ? "gone" : "present";
+      return present ? "present" : "gone";
     } catch (error) {
       return error instanceof OvertakenReadbackError
         ? "overtaken"
