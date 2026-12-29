@@ -111,9 +111,15 @@ function parseBody(body) {
  * channel. Returns the CallRow from faults/isolated/database.ts. Required
  * only to bind a pending-operation hangup, never to complete its audit.
  * @param handoff `{ queueId, ringTimeoutMs }` of this run's pinned setup.
+ * @param scenario The call to make, for a case that describes more than one.
+ * @param cancellation `{ bookingRef, hearsReadback }` of such a call. It names
+ * the order this call may cancel, and judges whether the heard recordings hold
+ * the whole readback. Without both, the caller's answer is never played. See
+ * scenario-segments.md.
  */
 export function createCallSource({
   caseId,
+  scenario,
   playbackIndex,
   callId,
   hashId,
@@ -123,10 +129,15 @@ export function createCallSource({
   readReceipt,
   readPendingBooking,
   handoff,
+  cancellation,
   maxBargeInDelayMs = 20,
   wallNow = Date.now,
 }) {
-  const refs = references(compileCase(caseId, playbackIndex).steps);
+  const plan = compileCase(caseId, playbackIndex, { scenario });
+  const refs = references(plan.steps);
+  const clips = plan.steps.filter(({ media }) => media);
+  // The clip that answers a cancellation readback, in a call that has one.
+  const answer = clips.find(({ release }) => release);
   const callIdHash = hashId("call", callId);
   const recording = [];
   const turnChoices = [];
@@ -242,8 +253,97 @@ export function createCallSource({
         proposalIdHash: bound.proposalIdHash,
         proposalVersion: bound.proposalVersion,
       }),
+      ...(answer && { readbackHeard: mayAnswer() }),
     };
     observer?.playback();
+  }
+
+  // ---- a call that asks for a cancellation fee ----------------------------
+
+  // The one offer the caller may answer: prepared in this session after the
+  // question was heard, for this call's order. Any other request to prepare,
+  // and any decision before the answer, ends it.
+  let quote;
+  let quoteRequest;
+  let clipsSent = 0;
+  const quoteRefusals = [];
+
+  function quoteRefusal(exchange, result, succeeded) {
+    const { tool, data = {} } = result ?? {};
+    if (quoteRequest !== exchange) return "superseded";
+    if (!succeeded) return "not_prepared";
+    if (!currentWire(exchange)) return "other_session";
+    if (
+      tool !== "prepare_booking_cancellation" ||
+      data.effect !== "cancel_booking" ||
+      // Cancelling to book again reads back more than this caller asked for.
+      data.replacement_proposal_ref !== undefined ||
+      !present(data.proposal_ref) ||
+      !present(data.policy_note)
+    )
+      return "unexpected_reply";
+    if (!present(cancellation?.bookingRef)) {
+      missing.add("cancellation_booking");
+      return "booking_not_pinned";
+    }
+    if (data.booking_ref !== cancellation.bookingRef) return "other_booking";
+    if (!exchange.asked) return "question_not_played";
+    if (!String(data.authoritative_readback).includes(data.policy_note))
+      return "readback_without_terms";
+    return undefined;
+  }
+
+  // Everything the answer needs, read again whenever it is about to be used.
+  function mayAnswer() {
+    const item = confirmation;
+    return (
+      item !== null &&
+      item.quote !== undefined &&
+      item.quote === quote &&
+      item.armed &&
+      item.heardInFull === true &&
+      item.playbackGeneration === generation &&
+      live?.bound === item &&
+      live.phase === "completed" &&
+      live.startedAtMs >= item.presentedAtMs &&
+      clock.now() < item.expiresMs
+    );
+  }
+
+  function checkReadback(item) {
+    if (!item.quote) return;
+    const hearsReadback = cancellation?.hearsReadback;
+    if (!hearsReadback) {
+      missing.add("cancellation_readback_check");
+      return;
+    }
+    Promise.resolve()
+      .then(() =>
+        hearsReadback({
+          audio: item.audio.slice(),
+          readback: item.quote.readback,
+        }),
+      )
+      .then((heard) => {
+        item.heardInFull = heard === true;
+        if (!item.heardInFull) quoteRefusals.push("readback_not_heard");
+        else if (mayAnswer()) publish();
+      })
+      .catch(() => fail("cancellation_readback_check_failed"));
+  }
+
+  // The executor already picks each clip. This is the last place that can keep
+  // a clip of another call, a second answer or an early one off the line.
+  function nextClip({ callIdHash: call, case_id: id, media }) {
+    const step = clips[clipsSent];
+    return (
+      call === callIdHash &&
+      id === caseId &&
+      media !== undefined &&
+      media.utterance_id === step?.media.utterance_id &&
+      media.transcoded_sha256 === step.media.transcoded_sha256 &&
+      (step.release === null || mayAnswer())
+    );
   }
 
   function choose(turnId, reason, audio) {
@@ -331,7 +431,14 @@ export function createCallSource({
     if (live.interrupted) return publish();
     if (!live.bound) return judge(frame);
     choose(live.turnId, "formal_readback", frame.audio);
-    if (live.bound.armed) publish();
+    live.bound.audio.push(frame.audio);
+    if (live.bound.armed) readbackEnded(live.bound);
+  }
+
+  /** The readback is both armed by the formal API and no longer audible. */
+  function readbackEnded(item) {
+    publish();
+    if (answer) checkReadback(item);
   }
 
   // ---- feeds --------------------------------------------------------------
@@ -559,6 +666,16 @@ export function createCallSource({
       if (name === "respond_to_confirmation" && currentWire(exchange))
         exchange.heard = heardProposal();
     }
+    if (scenario !== undefined && name.startsWith("prepare_")) {
+      quote = undefined;
+      quoteRequest = exchange;
+      exchange.asked = played.some(
+        ({ sha256 }) => sha256 === clips[0]?.media.transcoded_sha256,
+      );
+    }
+    // A decision that comes before the caller's answer is not the caller's.
+    if (name === "respond_to_confirmation" && clipsSent < clips.length)
+      quote = undefined;
     during("tool_call_started", {
       ...exchange.tool.identity,
       name,
@@ -608,8 +725,42 @@ export function createCallSource({
           timingMode: data.timing_mode,
         },
       };
+    if (scenario !== undefined && name === "prepare_booking_cancellation") {
+      const refusal = quoteRefusal(exchange, result, succeeded);
+      if (refusal) quoteRefusals.push(refusal);
+      else {
+        quote = {
+          proposalRef: data.proposal_ref,
+          readback: data.authoritative_readback,
+          // Null while the fee is unknown. It is never filled in here.
+          feeMinor: data.fee_known === true ? data.fee_minor : null,
+          currency: data.currency,
+        };
+        extra = {
+          cancellationQuote: {
+            proposalIdHash: hashId("proposal", quote.proposalRef),
+            bookingIdHash: hashId("booking", data.booking_ref),
+            feeMinor: quote.feeMinor,
+            currency: quote.currency,
+          },
+        };
+      }
+    }
     if (name === "present_confirmation" && succeeded) {
+      const offered =
+        quote !== undefined &&
+        currentWire(exchange) &&
+        result.tool === name &&
+        proposalRef === quote.proposalRef &&
+        data.proposal_ref === quote.proposalRef &&
+        data.effect === "cancel_booking" &&
+        data.authoritative_readback === quote.readback
+          ? quote
+          : undefined;
+      if (answer && !offered) quoteRefusals.push("other_offer_presented");
       confirmation = {
+        quote: offered,
+        audio: [],
         booking:
           caseId === "VA-R09" &&
           currentWire(exchange) &&
@@ -627,7 +778,10 @@ export function createCallSource({
         expiresMs:
           clock.now() + Math.floor(Date.parse(data.expires_at) - wallNow()),
         presentRequestIdHash: identity.requestIdHash,
-        turnId: refs.readbackTurns[presentations++] ?? null,
+        turnId:
+          (answer
+            ? offered && answer.turn_id
+            : refs.readbackTurns[presentations++]) ?? null,
         armed: false,
       };
       confirmations.set(data.confirmation_id, confirmation);
@@ -738,8 +892,15 @@ export function createCallSource({
       ...proposalFields(item),
       expiresMs: item.expiresMs,
       presentRequestIdHash: item.presentRequestIdHash,
+      ...(item === confirmation &&
+        item.quote &&
+        item.quote === quote && {
+          effect: "cancel_booking",
+          feeMinor: quote.feeMinor,
+          currency: quote.currency,
+        }),
     });
-    if (live?.bound === item && live.phase === "completed") publish();
+    if (live?.bound === item && live.phase === "completed") readbackEnded(item);
   }
 
   // The API responses carry neither the queue nor the ring limit. Both must
@@ -897,6 +1058,7 @@ export function createCallSource({
   return {
     callIdHash,
     source: {
+      scenario,
       subscribe(callbacks) {
         observer = callbacks;
         ua.dial(callId, { snapshots: judgesWhilePlaying });
@@ -912,6 +1074,9 @@ export function createCallSource({
     },
     send(command) {
       if (command.type === "hangup") return ua.hangup();
+      if (scenario !== undefined && !nextClip(command))
+        return fail("clip_not_allowed");
+      clipsSent += 1;
       if (live?.phase === "playing") live.interrupted = true;
       return ua.play(command.media);
     },
@@ -934,6 +1099,7 @@ export function createCallSource({
         dialFailures,
         foreign,
         unmatchedTools,
+        ...(scenario !== undefined && { quoteRefusals }),
       }),
   };
 }

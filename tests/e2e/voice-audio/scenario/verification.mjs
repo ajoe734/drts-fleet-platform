@@ -1,5 +1,10 @@
 import { REJECTIONS, createTimelineState, runTimeline } from "./timeline.mjs";
 import { executeCase } from "./execution.mjs";
+import {
+  SCENARIO_REASONS,
+  scenarioReasons,
+  scenariosOf,
+} from "./scenario-segments.mjs";
 import { fixtureFor } from "../evidence/format.mjs";
 
 export const VERIFICATION_STATUSES = Object.freeze(["pass", "fail"]);
@@ -3926,10 +3931,31 @@ function checkCleanTeardown(state, callIdHash) {
   return !hasOpenTool && !hasOpenHandoff;
 }
 
+/** Null for a case that is one call. Otherwise the run has to name its call. */
+function checkScenario({ row, run, events }) {
+  if (!row || !scenariosOf(row)) return null;
+  const { scenario = null, commands = [], state } = run ?? {};
+  return {
+    scenario,
+    reasons:
+      scenario === null
+        ? [SCENARIO_REASONS.REQUIRED]
+        : scenarioReasons({
+            row,
+            scenario,
+            commands,
+            waits: state?.waits ?? [],
+            events,
+          }),
+  };
+}
+
 /**
  * Aggregated offline post-hoc verifier across injection guards, `expected_tools`,
  * confirmation stop-points, proposal correction/invalidation, handoff lifecycle,
- * and teardown completeness.
+ * teardown completeness and, for a case with more than one call, its scenario.
+ * `scenarioRun` is the `executeCase` result that chose and played the clips. Give
+ * it when `events` is the whole recording, which goes on after that result.
  */
 export function verifyScenarioRun({
   caseId,
@@ -3941,6 +3967,7 @@ export function verifyScenarioRun({
   confirmation = null,
   proposal = null,
   handoff = null,
+  scenarioRun = null,
   requireCleanTeardown = false,
 } = {}) {
   const injection = detectForbiddenInjections({
@@ -3991,6 +4018,12 @@ export function verifyScenarioRun({
       })
     : null;
 
+  const scenarioResult = checkScenario({
+    row: fixtureRow ?? fixtureFor(caseId),
+    run: scenarioRun ?? executionResult,
+    events: (events ?? []).filter((event) => event?.callIdHash === callIdHash),
+  });
+
   const timeline = resolveTimeline({ events, executionResult, callIdHash });
   const cleanTeardown = checkCleanTeardown(timeline.state, callIdHash);
   const evidenceMismatch =
@@ -4008,6 +4041,7 @@ export function verifyScenarioRun({
     ...(confirmationResult?.reasons ?? []),
     ...(proposalResult?.reasons ?? []),
     ...(handoffResult?.reasons ?? []),
+    ...(scenarioResult?.reasons ?? []),
   ];
 
   if (requireCleanTeardown && !cleanTeardown) {
@@ -4022,6 +4056,7 @@ export function verifyScenarioRun({
     confirmation: confirmationResult,
     proposal: proposalResult,
     handoff: handoffResult,
+    ...(scenarioResult && { scenario: scenarioResult }),
     evidenceScope: {
       level: "D1_offline_contract",
       countsAsHostedPass: false,
@@ -4047,6 +4082,7 @@ export async function executeAndVerifyCase(
   const rawSource = executionOptions.source;
   const tappedSource = rawSource
     ? {
+        scenario: rawSource.scenario,
         currentPlayback: (id) => rawSource.currentPlayback(id),
         subscribe(callbacks) {
           return rawSource.subscribe({
