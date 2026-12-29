@@ -2538,7 +2538,13 @@ async function runTriggerDialog({
   const dialog = createScenarioCall(context, {
     directory: root,
     signal: active,
-    expectedSession: () => hashId("session", proof.disclosure.voiceSessionId),
+    expectedSession() {
+      requireCheck(
+        !current.gap && peer.state.ready && !peer.state.failed,
+        "trigger_connection_lost",
+      );
+      return hashId("session", proof.disclosure.voiceSessionId);
+    },
     handoff: { queueId: fixture.handoffQueueTarget, ringTimeoutMs: 20_000 },
     async readReceipt({
       sessionId,
@@ -2692,6 +2698,7 @@ async function runTriggerDialog({
     api = triggerApi({
       context,
       line,
+      healthy: dialog.healthy,
       trigger,
       readCall: readRow,
       query: (...args) => run.database.query(...args),

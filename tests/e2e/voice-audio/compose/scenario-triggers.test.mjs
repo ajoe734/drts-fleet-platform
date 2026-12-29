@@ -321,6 +321,7 @@ async function phone(id, options = {}) {
       );
     },
     async readback(ref) {
+      const previous = sent.length;
       await tool(
         "prepare_booking",
         {},
@@ -347,7 +348,7 @@ async function phone(id, options = {}) {
         {},
         { armed: true, playbackGeneration: wire },
       );
-      played();
+      if (sent.length > previous) played();
     },
   };
 }
@@ -508,8 +509,12 @@ test("R06 waits for current generation recovery and a new prompt, then unsubscri
   await h.prompt("VA-R06/requestSecond");
   h.played();
   await h.readback("two");
+  const stage = listeners.get("proposal_expiry_staged");
+  assert.equal(stage.caseId, "VA-R06");
+  assert.equal(stage.clock, h.ctx.clock);
+  assert.equal(stage.callIdHash, h.ctx.callIdHash);
   sees("proposal_expiry_staged", 1, {
-    proposalIdHash: h.ctx.hashId("proposal", "two"),
+    proposalIdHash: stage.proposalHash("two"),
   });
   h.played();
   assert.equal(h.sent.length, 4);
@@ -562,6 +567,7 @@ function confirmation(h, changes = {}) {
   const api = triggerApi({
     context: h.ctx,
     line: h.dialog.line,
+    healthy: h.dialog.healthy,
     trigger: h.trigger,
     readCall: async () => stored,
     wait: async (check, code) => {
@@ -595,6 +601,32 @@ function confirmation(h, changes = {}) {
     );
   return { api, answer, held, stored, failed: () => failed };
 }
+
+test("the proxy stops a foreign session or an unobserved tool before forwarding to the API", async () => {
+  for (const foreign of [true, false]) {
+    const h = await phone("VA-H06");
+    await h.admit();
+    const { api, failed } = confirmation(h);
+    const tool = h.request("request_handoff", {});
+    if (!foreign) tool.trustedContext.providerCallId = "no matching wire event";
+    let sent = false;
+    await assert.rejects(
+      api.observe(
+        apiRoot + "sessions/" + (foreign ? "other" : "s") + "/tool-executions",
+        { method: "POST", body: JSON.stringify(tool) },
+        async () => {
+          sent = true;
+        },
+      ),
+      /trigger_source_error/u,
+    );
+    assert.equal(sent, false);
+    assert.equal(failed(), true);
+    h.controller.abort();
+    await h.trigger.done;
+    assert.equal(h.sent.length, 1);
+  }
+});
 
 test("R09 observer holds the matching commit until BYE, requires the archive and permits one replay", async (t) => {
   const h = await phone("VA-R09", { library: await fixtureLibrary(t) });

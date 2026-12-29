@@ -50,7 +50,7 @@ export async function loadScenarioTriggers({
 
 // A runtime can only advertise observations it actually has. Keep the
 // occurrence clock, correlation and generation from the producer intact.
-export function triggerObservations(plan, callIdHash, feeds) {
+export function triggerObservations(plan, callIdHash, feeds, clock, hashId) {
   const needed = new Set(plan.turns.flatMap((turn) => turn.after));
   const provides = EXTERNAL_OBSERVATIONS.filter(
     (type) => needed.has(type) && typeof feeds?.[type] === "function",
@@ -73,6 +73,9 @@ export function triggerObservations(plan, callIdHash, feeds) {
         for (const type of provides) {
           const remove = feeds[type]({
             callIdHash,
+            caseId: plan.case_id,
+            clock,
+            proposalHash: (value) => hashId("proposal", value),
             event(value) {
               if (stopped) return;
               if (value?.type !== type || value.callIdHash !== callIdHash)
@@ -159,7 +162,13 @@ export async function prepareScenario({
   const hashId = createCorrelationHasher(randomBytes(32));
   const callId = randomUUID() + "@compose";
   const callIdHash = hashId("call", callId);
-  const observations = triggerObservations(plan, callIdHash, feeds);
+  const observations = triggerObservations(
+    plan,
+    callIdHash,
+    feeds,
+    clock,
+    hashId,
+  );
   const gaps = scenarioGaps(plan, observations);
   const trace = {
     case_id: id,
@@ -282,21 +291,15 @@ export function createScenarioCall(
       d.foreign.voiceApi ||
       d.unmatchedTools.length ||
       d.missing.length
-    )
+    ) {
       trace.sourceError = {
         foreign: d.foreign,
         unmatched: d.unmatchedTools.map((t) => t.name),
         missing: d.missing,
         failure: d.failure,
       };
-    check(
-      !d.failure &&
-        !d.foreign.ari &&
-        !d.foreign.voiceApi &&
-        !d.unmatchedTools.length &&
-        !d.missing.length,
-      "trigger_source_error",
-    );
+      check(false, "trigger_source_error");
+    }
   }
   let run;
   function start() {
@@ -383,6 +386,7 @@ export async function auditScenario(context, result, readers) {
     readers,
   });
   trace.audit = audit;
+  trace.ending = result.ending;
   check(
     !audit.missing.length && !audit.violated.length,
     "trigger_audit_incomplete",
@@ -426,6 +430,7 @@ export function reservedSeat(event, reservation, proof, fixture, carrier) {
 export function triggerApi({
   context,
   line,
+  healthy,
   trigger,
   readCall,
   query,
@@ -444,6 +449,9 @@ export function triggerApi({
       tool.args?.decision === "confirm";
     let lost = false;
     const through = line.observeFetch(async () => {
+      // observeFetch has already joined the request to ARI admission and
+      // the provider wire. A foreign tool must not reach the product API.
+      healthy();
       reply = await forward();
       if (
         url.endsWith("/pbx-handoff-reservation") &&
