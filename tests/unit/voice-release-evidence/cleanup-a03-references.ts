@@ -433,7 +433,7 @@ function constScope(value: ts.Node, name: string) {
     return;
   const list = declaration.parent;
   if (
-    list.flags & ts.NodeFlags.Const &&
+    (list.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const &&
     list.declarations.length === 1 &&
     ts.isVariableStatement(list.parent) &&
     !list.parent.modifiers
@@ -463,6 +463,119 @@ function matchesFields(
     remaining.delete(key);
   }
   return remaining.size === 0;
+}
+
+// The probe supplies api and gate. The remaining names in the request come
+// from signal's parameters or globals, never from the probe's caller.
+const signalInputs = new Set([
+  "session",
+  "handoff",
+  "capability",
+  "fetch",
+  "encodeURIComponent",
+  "AbortSignal",
+  "JSON",
+]);
+const ackInputs = new Set(["api", "gate", ...signalInputs]);
+
+// Follow the target of a write, not keys or default values read from it.
+// Both a declaration and a destructuring assignment can replace an input.
+function targetsAckInput(target: ts.Node): boolean {
+  if (ts.isIdentifier(target)) return ackInputs.has(target.text);
+  if (ts.isBindingElement(target) || ts.isShorthandPropertyAssignment(target))
+    return targetsAckInput(target.name);
+  if (ts.isPropertyAssignment(target))
+    return targetsAckInput(target.initializer);
+  if (ts.isBinaryExpression(target)) return targetsAckInput(target.left);
+  if (
+    ts.isPropertyAccessExpression(target) ||
+    ts.isElementAccessExpression(target)
+  )
+    return targetsAckInput(target.expression);
+  return !!ts.forEachChild(target, targetsAckInput);
+}
+
+function changesAckInput(node: ts.Node, nested = false): boolean {
+  // A helper's locals don't shadow the POST, but it can write a captured input.
+  if (
+    !nested &&
+    (ts.isVariableDeclaration(node) ||
+      ts.isFunctionDeclaration(node) ||
+      ts.isClassDeclaration(node)) &&
+    node.name &&
+    targetsAckInput(node.name)
+  )
+    return true;
+  if (
+    ts.isBinaryExpression(node) &&
+    node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+    node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+    targetsAckInput(node.left)
+  )
+    return true;
+  if (
+    (ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
+    !ts.isVariableDeclarationList(node.initializer) &&
+    targetsAckInput(node.initializer)
+  )
+    return true;
+  if (ts.isDeleteExpression(node) && targetsAckInput(node.expression))
+    return true;
+  if (
+    (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+    (node.operator === ts.SyntaxKind.PlusPlusToken ||
+      node.operator === ts.SyntaxKind.MinusMinusToken) &&
+    targetsAckInput(node.operand)
+  )
+    return true;
+  const inner = nested || ts.isFunctionLike(node);
+  return !!ts.forEachChild(node, (child) => changesAckInput(child, inner));
+}
+
+function seatProbeBindings(signal: ts.FunctionDeclaration) {
+  const block = signal.parent;
+  const probe = block.parent;
+  if (
+    !ts.isBlock(block) ||
+    !ts.isFunctionDeclaration(probe) ||
+    probe.name?.text !== "createSeatProbe" ||
+    probe.asteriskToken ||
+    ts.getCombinedModifierFlags(probe) !== ts.ModifierFlags.Export ||
+    !ts.isSourceFile(probe.parent) ||
+    probe.parameters.length !== 1
+  )
+    return false;
+  const parameter = probe.parameters[0]!;
+  if (
+    parameter.initializer ||
+    parameter.dotDotDotToken ||
+    !ts.isObjectBindingPattern(parameter.name)
+  )
+    return false;
+  // run.mjs supplies these as plain fields. No aliases, rest, computed
+  // properties or initializers, including on the other probe inputs.
+  const names = new Set<string>();
+  for (const field of parameter.name.elements) {
+    if (
+      !ts.isIdentifier(field.name) ||
+      field.propertyName ||
+      field.initializer ||
+      field.dotDotDotToken ||
+      signalInputs.has(field.name.text) ||
+      names.has(field.name.text)
+    )
+      return false;
+    names.add(field.name.text);
+  }
+  // Probe initialization can continue after the signal declaration. Inspect
+  // both bodies, omitting only the separately verified parameter lists.
+  return (
+    names.has("api") &&
+    names.has("gate") &&
+    !block.statements.some((statement) =>
+      changesAckInput(statement === signal ? signal.body! : statement),
+    )
+  );
 }
 
 function isolatedMediaAck(file: string, node: ts.Node) {
@@ -507,10 +620,7 @@ function isolatedMediaAck(file: string, node: ts.Node) {
     signal.parameters[0]?.getText() !== "name" ||
     signal.parameters[1]?.getText() !==
       "{ session, handoff, capability, live = true }" ||
-    !ts.isBlock(signal.parent) ||
-    !ts.isFunctionDeclaration(signal.parent.parent) ||
-    signal.parent.parent.name?.text !== "createSeatProbe" ||
-    !ts.isSourceFile(signal.parent.parent.parent)
+    !seatProbeBindings(signal)
   )
     return false;
   return matchesFields(call.arguments[1]!, {
