@@ -49,6 +49,9 @@ export function canonicalDatabase() {
     isEnabled: () => true,
     query: socket.query,
     connect: socket.connect,
+    withTransaction: (
+      run: (client: { query: typeof socket.query }) => unknown,
+    ) => run({ query: socket.query }),
   } as unknown as DatabaseService);
   return {
     tables: socket.tables as Map<string, Map<string, unknown>>,

@@ -1,16 +1,15 @@
 "use client";
+import { usePassengerAuth, usePassengerMessages } from "../../lib/i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PassengerAccount } from "@drts/passenger-client";
 import type { PassengerAuthClient } from "../../lib/auth/client";
 import { clearOtpState } from "../../lib/auth/otp-state";
-import { t } from "../../lib/auth/translations";
+
 import { AuthScreen, AuthAlert, P5Btn, P5 } from "./ui";
 import { P5Title } from "../p5-ui";
 import { isDemoMode } from "../../lib/demo/store";
-import { DEMO_T } from "../../lib/demo/translations";
+
 import { useReviewDemo, useTrialMode } from "../review-demo/review-context";
-import { t as reviewText } from "../review-demo/translations";
-import { trialT } from "../trial/translations";
 
 function legalConfig(review: boolean, trial = false) {
   if (isDemoMode())
@@ -66,6 +65,13 @@ export function ConsentGate({
   onAccepted: () => void;
   onRefused: () => void;
 }) {
+  const {
+    demoLocal: DEMO_T,
+    trial: trialT,
+    review: reviewText,
+  } = usePassengerMessages();
+  const { t } = usePassengerAuth();
+
   const review = useReviewDemo();
   const trial = useTrialMode();
   const [account, setAccount] = useState<PassengerAccount | null>(null);
@@ -87,6 +93,8 @@ export function ConsentGate({
       },
     };
   }, []);
+  const acceptedRef = useRef(onAccepted);
+  acceptedRef.current = onAccepted;
   const [error, setError] = useState("");
   const config = legalConfig(review, trial);
   const load = useCallback(async () => {
@@ -102,7 +110,7 @@ export function ConsentGate({
         result.termsVersion === config.termsVersion &&
         result.privacyVersion === config.privacyVersion
       )
-        onAccepted();
+        acceptedRef.current();
     } catch {
       if (!request.isCurrent()) return;
       setAccount(null);
@@ -116,7 +124,6 @@ export function ConsentGate({
     config.ready,
     config.termsVersion,
     config.privacyVersion,
-    onAccepted,
   ]);
   useEffect(() => {
     void load();

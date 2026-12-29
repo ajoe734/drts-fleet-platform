@@ -32,6 +32,7 @@ const ports = vi.hoisted(() => {
     client,
     router,
     cacheClearHandlers,
+    storage: new Map<string, string>(),
     provisioned: true,
     forwardedAccept: vi.fn(),
     forwardedReject: vi.fn(),
@@ -85,7 +86,25 @@ vi.mock("expo-router", () => ({
   Redirect: "Redirect",
   useRouter: () => ports.router,
 }));
-vi.mock("@/lib/api-client", () => ({
+vi.mock("expo-secure-store", () => ({
+  getItemAsync: async (key: string) => ports.storage.get(key) ?? null,
+  setItemAsync: async (key: string, value: string) => {
+    ports.storage.set(key, value);
+  },
+  deleteItemAsync: async (key: string) => {
+    ports.storage.delete(key);
+  },
+}));
+vi.mock("expo-constants", () => ({
+  default: {
+    expoConfig: { extra: { driverActorId: "driver-offline-jobs-001" } },
+  },
+}));
+// The stored completion goes through the real client code.
+vi.mock("@/lib/api-client", async (importOriginal) => ({
+  settlePendingDriverTaskCompletion: (
+    await importOriginal<typeof import("../../lib/api-client")>()
+  ).settlePendingDriverTaskCompletion,
   getDriverClient: () => ports.client,
   isDriverIdentityHydrated: () => true,
   isDriverIdentityProvisioned: () => ports.provisioned,
@@ -100,17 +119,23 @@ vi.mock("@/lib/api-client", () => ({
   },
   formatDriverError: (error: unknown, fallback: string) =>
     error instanceof Error ? error.message : fallback,
-  getPendingDriverTaskCompletion: async () => null,
+  getPendingDriverTaskCompletion: (
+    await importOriginal<typeof import("../../lib/api-client")>()
+  ).getPendingDriverTaskCompletion,
   acceptForwardedDriverOffer: ports.forwardedAccept,
   rejectForwardedDriverOffer: ports.forwardedReject,
 }));
 
 import Jobs from "../../app/jobs";
-import { resetDriverLocale, setDriverLocaleOwner } from "../../lib/driver-locale";
+import {
+  resetDriverLocale,
+  setDriverLocaleOwner,
+} from "../../lib/driver-locale";
 import {
   __resetDriverJobsCacheForTests,
   DRIVER_JOBS_CACHE_STALE_AFTER_MS,
   getDriverJobsSnapshot,
+  setDriverJobsCacheSession,
 } from "../../lib/driver-jobs-cache";
 
 interface MountedNode {
@@ -244,7 +269,9 @@ beforeEach(() => {
   });
   ports.forwardedReject.mockReset();
   ports.provisioned = true;
+  ports.storage.clear();
   __resetDriverJobsCacheForTests();
+  setDriverJobsCacheSession("driver-offline-jobs-001");
   resetDriverLocale();
   setDriverLocaleOwner("driver-offline-jobs-001");
 });
@@ -421,4 +448,196 @@ describe("driver jobs screen keeps the last list while offline", () => {
       expect(ports.forwardedAccept).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("driver jobs screen settles a stored completion from the latest list", () => {
+  const PENDING_KEY = "drts.driver.pendingTaskCompletion";
+  const QUEUED = "完單資料等待上傳";
+  const pending = {
+    taskId: "owned-task-001",
+    requestId: "driver-task-complete-001",
+    driverId: "driver-offline-jobs-001",
+    command: {
+      completedAt: "2026-12-09T00:00:00.000Z",
+      actualDistanceKm: 1,
+      actualDurationSec: 60,
+    },
+    createdAt: "2026-12-09T00:00:00.000Z",
+    updatedAt: "2026-12-09T00:00:00.000Z",
+  };
+  const liveRefresh = {
+    generatedAt: "2026-12-09T00:00:01.000Z",
+    staleAfterMs: 15_000,
+    dataFreshness: "fresh",
+    source: "live",
+  };
+  const ownedView = (fields: Record<string, unknown> = {}) => ({
+    ...structuredClone(FORWARDED_TASK),
+    taskId: "owned-task-001",
+    orderId: "owned-order-001",
+    orderDomain: "owned",
+    sourcePlatform: "drts",
+    platformDisplayName: "DRTS",
+    externalOrderId: null,
+    localStatus: "completed",
+    driverActionState: "completed",
+    allowedActions: [],
+    availableActions: [],
+    ...fields,
+  });
+  const ownedRecord = (fields: Record<string, unknown> = {}) => ({
+    taskId: "owned-task-001",
+    orderId: "owned-order-001",
+    driverId: "driver-offline-jobs-001",
+    vehicleId: "veh-1",
+    sourcePlatform: null,
+    routeProvided: false,
+    waypoints: [],
+    status: "completed",
+    completedAt: "2026-12-09T00:00:00.000Z",
+    ...fields,
+  });
+  const store = (value: unknown = pending) =>
+    ports.storage.set(PENDING_KEY, JSON.stringify(value));
+  const stored = () => {
+    const raw = ports.storage.get(PENDING_KEY);
+    return raw ? JSON.parse(raw) : null;
+  };
+  const answerWith = (
+    items: unknown[],
+    refresh: Record<string, unknown> = liveRefresh,
+  ) =>
+    ports.overrides.set("listUnifiedDriverTasksWithMeta", async () => ({
+      items,
+      refresh,
+    }));
+  const failReads = (...methods: string[]) => {
+    for (const method of methods) {
+      ports.overrides.set(method, async () => {
+        throw new Error("network down");
+      });
+    }
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-09T00:00:02.000Z"));
+  });
+
+  it("shows the upload notice until a list read shows the trip completed", async () => {
+    store();
+    answerWith([ownedView({ localStatus: "on_trip" })]);
+    const renderer = await mount();
+    expect(visible(renderer)).toContain(QUEUED);
+    expect(stored()).toEqual(pending);
+
+    // The list stays open. Its next scheduled read settles the completion.
+    answerWith([ownedView()]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    await flush();
+
+    expect(visible(renderer)).toContain("owned-task-001");
+    expect(visible(renderer)).not.toContain(QUEUED);
+    expect(stored()).toBeNull();
+    expect(ports.requests.map((request) => request.method)).not.toContain(
+      "completeTask",
+    );
+  });
+
+  it.each([
+    ["the task is missing", [], liveRefresh],
+    [
+      "only another task is completed",
+      [
+        ownedView({ localStatus: "on_trip" }),
+        ownedView({ taskId: "owned-task-002" }),
+      ],
+      liveRefresh,
+    ],
+    [
+      "the task waits for proof",
+      [ownedView({ localStatus: "proof_pending" })],
+      liveRefresh,
+    ],
+    [
+      "the completed task is a platform order",
+      [ownedView({ orderDomain: "forwarded" })],
+      liveRefresh,
+    ],
+    [
+      "the server answered from a cache",
+      [ownedView()],
+      { ...liveRefresh, source: "cache" },
+    ],
+    [
+      "the server marks the list stale",
+      [ownedView()],
+      { ...liveRefresh, dataFreshness: "stale" },
+    ],
+  ])("keeps it when %s", async (_reason, items, refresh) => {
+    store();
+    answerWith(items, refresh);
+    await mount();
+    expect(stored()).toEqual(pending);
+
+    answerWith([ownedView()]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    await flush();
+    expect(stored()).toBeNull();
+  });
+
+  it("does not take the saved offline list as proof", async () => {
+    answerWith([ownedView()]);
+    const renderer = await mount();
+    store();
+    failReads("listUnifiedDriverTasksWithMeta", "listDriverTasksWithMeta");
+    await press(renderer, "同步");
+
+    expect(visible(renderer)).toContain("目前離線");
+    expect(visible(renderer)).toContain("owned-task-001");
+    expect(stored()).toEqual(pending);
+
+    answerWith([ownedView()]);
+    await press(renderer, "同步");
+    expect(stored()).toBeNull();
+    expect(visible(renderer)).not.toContain(QUEUED);
+  });
+
+  it.each([
+    ["the signed-in driver", {}, null],
+    ["another driver", { driverId: "driver-002" }, pending],
+  ])(
+    "reads the fallback task list for %s",
+    async (_owner, fields, remaining) => {
+      store();
+      failReads("listUnifiedDriverTasksWithMeta");
+      ports.overrides.set("listDriverTasksWithMeta", async () => ({
+        items: [ownedRecord(fields)],
+        refresh: liveRefresh,
+      }));
+      await mount();
+      expect(stored()).toEqual(remaining);
+    },
+  );
+
+  it("keeps a newer completion stored while the list was being read", async () => {
+    const newer = { ...pending, requestId: "driver-task-complete-002" };
+    store();
+    ports.overrides.set("listUnifiedDriverTasksWithMeta", async () => {
+      store(newer);
+      return { items: [ownedView()], refresh: liveRefresh };
+    });
+    const renderer = await mount();
+    expect(stored()).toEqual(newer);
+    expect(visible(renderer)).toContain(QUEUED);
+
+    answerWith([ownedView()]);
+    await press(renderer, "同步");
+    expect(stored()).toBeNull();
+    expect(visible(renderer)).not.toContain(QUEUED);
+  });
 });

@@ -1,7 +1,7 @@
 "use client";
+import { usePassengerMessages } from "../../lib/i18n";
 import { useEffect, useRef, type ReactNode } from "react";
 import { P5 } from "../auth/ui";
-import { BOOK_T as T } from "../../lib/booking/translations";
 
 /**
  * E-19b canonical bottom sheet, not a full-page substitute. Inside the drawn
@@ -19,6 +19,8 @@ export function BookingConfirmationSheet({
   onDismiss: () => void;
   contained?: boolean;
 }) {
+  const { booking: T } = usePassengerMessages();
+
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const previous = document.activeElement;

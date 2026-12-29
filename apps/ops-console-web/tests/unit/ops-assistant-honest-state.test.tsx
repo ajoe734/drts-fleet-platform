@@ -16,6 +16,7 @@ import {
 } from "../../lib/runtime-config";
 import {
   resolveOpsAssistantHealth,
+  resolveOpsAssistantIdentity,
   seedOpsAssistantHealth,
 } from "../../lib/ops-assistant-context.server";
 import {
@@ -26,10 +27,6 @@ import {
   isAssistantEnabled,
   useOpsAssistantContext,
 } from "../../components/ops-assistant";
-
-vi.mock("../../lib/api-client.server", () => ({
-  getServerOpsClient: vi.fn(),
-}));
 
 const mockPush = vi.fn();
 
@@ -53,8 +50,7 @@ function buildSseResponse(
 ): Response {
   const payload = events
     .map(
-      ({ event, data }) =>
-        `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
+      ({ event, data }) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
     )
     .join("");
   const encoder = new TextEncoder();
@@ -129,6 +125,50 @@ describe("OPS-ASSISTANT-WIDGET-HONEST-STATE-20261209", () => {
       process.env.DRTS_API_URL = originalApiUrl;
     }
     delete window.__DRTS_RUNTIME_CONFIG__;
+  });
+
+  it("maps a pre-fetched identity into the assistant slice synchronously without fetching", () => {
+    const fetchMock = vi.fn(() => {
+      throw new Error("resolveOpsAssistantIdentity must not fetch");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(
+      resolveOpsAssistantIdentity({
+        actorType: "ops_user",
+        realm: "ops",
+        tenantId: "tenant-ops-001",
+      }),
+    ).toEqual({
+      actorType: "ops_user",
+      realm: "ops",
+      tenant: "tenant-ops-001",
+      env:
+        process.env.DRTS_ENV ||
+        process.env.NEXT_PUBLIC_DRTS_ENV ||
+        process.env.NODE_ENV ||
+        "development",
+    });
+
+    expect(resolveOpsAssistantIdentity(null)).toEqual({
+      actorType: "ops_user",
+      realm: "ops",
+      env:
+        process.env.DRTS_ENV ||
+        process.env.NEXT_PUBLIC_DRTS_ENV ||
+        process.env.NODE_ENV ||
+        "development",
+    });
+    expect(resolveOpsAssistantIdentity(undefined)).toEqual({
+      actorType: "ops_user",
+      realm: "ops",
+      env:
+        process.env.DRTS_ENV ||
+        process.env.NEXT_PUBLIC_DRTS_ENV ||
+        process.env.NODE_ENV ||
+        "development",
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("does not hardcode healthy or fabricate a check timestamp in seedOpsAssistantHealth()", () => {
@@ -224,7 +264,9 @@ describe("OPS-ASSISTANT-WIDGET-HONEST-STATE-20261209", () => {
 
     expect(screen.queryByTestId("ops-assistant-panel")).toBeNull();
     expect(screen.queryByTestId("ops-assistant-launcher")).toBeNull();
-    expect(document.body.textContent ?? "").not.toMatch(/Mock stream|模擬串流/i);
+    expect(document.body.textContent ?? "").not.toMatch(
+      /Mock stream|模擬串流/i,
+    );
   });
 
   it("does not render the widget when API reports assistant runtime unavailable (403/503)", async () => {
@@ -263,7 +305,9 @@ describe("OPS-ASSISTANT-WIDGET-HONEST-STATE-20261209", () => {
 
     expect(screen.queryByTestId("ops-assistant-panel")).toBeNull();
     expect(screen.queryByTestId("ops-assistant-launcher")).toBeNull();
-    expect(document.body.textContent ?? "").not.toMatch(/Mock stream|模擬串流/i);
+    expect(document.body.textContent ?? "").not.toMatch(
+      /Mock stream|模擬串流/i,
+    );
   });
 
   it("reflects actual API health (degraded and down) and never renders mock stream text when enabled", async () => {
@@ -340,7 +384,10 @@ describe("OPS-ASSISTANT-WIDGET-HONEST-STATE-20261209", () => {
             systemPrompt: "ops prompt",
             tools: [],
           },
-          meta: { requestId: "req-down", timestamp: "2026-12-09T12:06:00.000Z" },
+          meta: {
+            requestId: "req-down",
+            timestamp: "2026-12-09T12:06:00.000Z",
+          },
         });
       }
       throw new Error(`Unexpected fetch: ${url}`);
@@ -370,7 +417,9 @@ describe("OPS-ASSISTANT-WIDGET-HONEST-STATE-20261209", () => {
     expect(screen.getByTestId("ops-assistant-health-badge").textContent).toBe(
       "API 失聯",
     );
-    expect(document.body.textContent ?? "").not.toMatch(/Mock stream|模擬串流/i);
+    expect(document.body.textContent ?? "").not.toMatch(
+      /Mock stream|模擬串流/i,
+    );
   });
 
   it("streams replies from the existing assistant conversation SSE API when enabled", async () => {
@@ -533,11 +582,15 @@ describe("OPS-ASSISTANT-WIDGET-HONEST-STATE-20261209", () => {
       recordedCalls.some(
         (call) =>
           call.method === "POST" &&
-          call.url.endsWith("/assistant/conversations/conv_real_001/messages") &&
+          call.url.endsWith(
+            "/assistant/conversations/conv_real_001/messages",
+          ) &&
           call.body === JSON.stringify({ content: "檢查目前派遣佇列狀態" }),
       ),
     ).toBe(true);
-    expect(document.body.textContent ?? "").not.toMatch(/Mock stream|模擬串流/i);
+    expect(document.body.textContent ?? "").not.toMatch(
+      /Mock stream|模擬串流/i,
+    );
   });
 
   it("surfaces SSE stream errors honestly without falling back to fake mock text", async () => {
@@ -555,13 +608,19 @@ describe("OPS-ASSISTANT-WIDGET-HONEST-STATE-20261209", () => {
         if (url.endsWith("/assistant/tools/runtime-definition")) {
           return buildJsonResponse({
             data: { systemPrompt: "ops prompt", tools: [] },
-            meta: { requestId: "req-e1", timestamp: "2026-12-09T12:20:00.000Z" },
+            meta: {
+              requestId: "req-e1",
+              timestamp: "2026-12-09T12:20:00.000Z",
+            },
           });
         }
         if (url.endsWith("/assistant/conversations") && method === "POST") {
           return buildJsonResponse({
             data: { conversation: { conversationId: "conv_err_001" } },
-            meta: { requestId: "req-e2", timestamp: "2026-12-09T12:20:00.000Z" },
+            meta: {
+              requestId: "req-e2",
+              timestamp: "2026-12-09T12:20:00.000Z",
+            },
           });
         }
         if (
@@ -611,7 +670,9 @@ describe("OPS-ASSISTANT-WIDGET-HONEST-STATE-20261209", () => {
         ),
       ).toBeTruthy();
     });
-    expect(document.body.textContent ?? "").not.toMatch(/Mock stream|模擬串流/i);
+    expect(document.body.textContent ?? "").not.toMatch(
+      /Mock stream|模擬串流/i,
+    );
   });
 
   it("preserves G12 curated help-search fallback when force-degraded is set", async () => {
@@ -655,7 +716,9 @@ describe("OPS-ASSISTANT-WIDGET-HONEST-STATE-20261209", () => {
 
     await waitFor(() => {
       expect(
-        screen.getByText(/LLM degraded\. Showing curated help-search fallback\./),
+        screen.getByText(
+          /LLM degraded\. Showing curated help-search fallback\./,
+        ),
       ).toBeTruthy();
     });
   });

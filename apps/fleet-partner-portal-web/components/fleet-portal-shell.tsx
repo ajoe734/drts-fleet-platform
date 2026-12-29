@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { usePathname } from "next/navigation";
 import { CanvasShell, type CanvasShellNavItem } from "@drts/ui-web";
 import { FleetPortalHealthFooter } from "@/components/fleet-portal-health-footer";
@@ -8,6 +8,21 @@ import { buildHostPortalNav, isHostPortalPath } from "@/lib/fleet-portal-nav";
 import { buildFleetTheme } from "@/lib/fleet-portal-theme";
 import { useTranslation } from "@/lib/i18n";
 import { type Locale, t } from "@/lib/translations";
+
+// CanvasShell hides its entire sidebar at this breakpoint. Keep the language
+// switch and API status reachable below the page when navigation is a drawer.
+const drawerQuery = "(max-width: 480px)";
+function isDrawerMode() {
+  return (
+    typeof window !== "undefined" && !!window.matchMedia?.(drawerQuery).matches
+  );
+}
+
+function subscribeToDrawerMode(onChange: () => void) {
+  const query = window.matchMedia?.(drawerQuery);
+  query?.addEventListener("change", onChange);
+  return () => query?.removeEventListener("change", onChange);
+}
 
 export function resolveFleetPortalEnvLabel(
   env: string | undefined,
@@ -62,6 +77,18 @@ export function FleetPortalShell({
   const { locale } = useTranslation();
   const envLabel = resolveFleetPortalEnvLabel(env, locale);
   const isHost = hostOnly || isHostPortalPath(pathname);
+  const drawerMode = useSyncExternalStore(
+    subscribeToDrawerMode,
+    isDrawerMode,
+    () => false,
+  );
+  // CanvasShell owns the drawer state. Reset it on mobile route changes,
+  // keeping the mounted form intact when rotating or resizing the screen.
+  const shellKey = useMemo(
+    () => (!isHost && isDrawerMode() ? pathname : undefined),
+    [isHost, pathname],
+  );
+  const healthFooter = isHost ? undefined : <FleetPortalHealthFooter />;
 
   return (
     <div
@@ -71,7 +98,9 @@ export function FleetPortalShell({
       style={{ minHeight: "100dvh", height: "100dvh" }}
     >
       <CanvasShell
+        key={shellKey}
         theme={theme}
+        responsiveHeader={!isHost}
         nav={isHost ? buildHostPortalNav(locale) : fleetNav}
         currentPath={pathname}
         brandLabel={isHost ? t("host.appName", locale) : fleetBrandLabel}
@@ -80,7 +109,8 @@ export function FleetPortalShell({
         searchPlaceholder={searchPlaceholder}
         env={envLabel}
         avatarLabel="CH"
-        sidebarFooter={isHost ? undefined : <FleetPortalHealthFooter />}
+        sidebarFooter={drawerMode ? undefined : healthFooter}
+        footer={drawerMode ? healthFooter : undefined}
         style={{ minHeight: "100dvh", height: "100dvh" }}
       >
         {children}

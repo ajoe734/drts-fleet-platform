@@ -47,7 +47,7 @@ export const voiceIntentSchema = z.enum([
 ]);
 
 /**
- * Single canonical tool proposal schema (19 tools from `./voice-agent-tools`).
+ * Single canonical tool proposal schema (20 tools from `./voice-agent-tools`).
  * No second 5-tool or 6-tool schema exists.
  */
 export const voiceToolProposalSchema = voiceAgentToolCallSchema;

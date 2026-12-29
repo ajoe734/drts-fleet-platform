@@ -2566,6 +2566,85 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class FinishedReviewWaitTests(unittest.TestCase):
+    """waiting_for ends with the handoff that settles it, and only then."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="finished-review-wait-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / "ai-status.json"
+        for key, value in {
+            "ROOT": self.root, "STATUS_FILE": self.path, "LOG_FILE": self.root / "ai-activity-log.jsonl",
+            "TASK_ARCHIVE_FILE": self.root / "ai-task-archive.jsonl",
+            "CURRENT_WORK_FILE": self.root / "current-work.md", "DASHBOARD_DIR": self.root / "dashboard",
+            "resolve_full_commit_sha": lambda value: value,
+        }.items():
+            mock.patch.object(ai_status, key, value).start()
+        self.addCleanup(mock.patch.stopall)
+        self.sha = FROZEN_C073_TASK["candidate_sha"]
+
+    def write(self, **fields: object) -> None:
+        state = ai_status.default_state()
+        state.update(tasks=[{**copy.deepcopy(FROZEN_C073_TASK), **fields}], agents=[], handoffs=[], blockers=[])
+        self.path.write_text(json.dumps(state), encoding="utf-8")
+
+    def board(self) -> dict:
+        state = json.loads(self.path.read_text(encoding="utf-8"))
+        state.pop("updated_at")
+        return state
+
+    def task(self) -> dict:
+        return self.board()["tasks"][0]
+
+    def execute(self, actor: str, command: str, *args: str, **env: str) -> None:
+        with mock.patch.dict(os.environ, {"AI_NAME": actor, **env}, clear=True):
+            ai_status.execute_command(command, list(args))
+
+    def block_then_hand_off(self) -> None:
+        task_id = FROZEN_C073_TASK["id"]
+        self.execute("Claude", "blocker", task_id, "Waiting for a decision", "Gemini")
+        self.assertEqual((self.task()["status"], self.task()["waiting_for"]), ("blocked", "Gemini"))
+        self.execute("Claude", "handoff", task_id, "Claude2", "Ready",
+                     CANDIDATE_SHA=self.sha, CANDIDATE_BRANCH=FROZEN_C073_TASK["candidate_branch"])
+        self.assertEqual(self.task()["status"], "review")
+        self.assertEqual([row["status"] for row in self.board()["blockers"]], ["resolved"])
+
+    def test_handoff_ends_the_wait_and_the_reviewer_can_be_changed(self) -> None:
+        for fields in ({}, {"mutates_canonical": False, "task_class": "verification"}):
+            with self.subTest(**fields):
+                self.write(eligible_agents={"owner": ["Claude"], "reviewer": ["Claude2", "Codex"]}, **fields)
+                self.block_then_hand_off()
+                self.assertNotIn("waiting_for", self.task())
+                self.execute("Supervisor", "reassign", FROZEN_C073_TASK["id"], "Claude", "Codex", "Reviewer is busy")
+                self.assertEqual(self.task()["reviewer"], "Codex")
+
+    def test_handoff_keeps_the_wait_until_an_independent_hold_is_lifted(self) -> None:
+        for hold in ("human_hold", "external_gate"):
+            with self.subTest(hold=hold):
+                self.write(**{hold: True})
+                self.block_then_hand_off()
+                self.assertEqual((self.task()[hold], self.task()["waiting_for"]), (True, "Gemini"))
+                lifted = json.loads(self.path.read_text(encoding="utf-8"))
+                del lifted["tasks"][0][hold]
+                self.path.write_text(json.dumps(lifted), encoding="utf-8")
+                self.execute("Supervisor", "sync")
+                expected = {key: value for key, value in lifted["tasks"][0].items() if key != "waiting_for"}
+                self.assertEqual(self.task(), expected)
+                once = self.board()
+                self.execute("Supervisor", "sync")
+                self.assertEqual(self.board(), once)
+
+    def test_handoff_recorded_only_by_a_receipt_must_match_the_candidate(self) -> None:
+        self.assertNotIn("candidate_review_handoff", FROZEN_C073_TASK)
+        for changes, kept in (({}, False), ({"candidate_generation": "newer"}, True),
+                              ({"candidate_sha": "0" * 40}, True), ({"reviewed_sha": self.sha}, True)):
+            with self.subTest(**changes):
+                self.write(status="review", waiting_for="Gemini", **changes)
+                self.execute("Supervisor", "sync")
+                self.assertEqual("waiting_for" in self.task(), kept)
+
+
 class DashboardMirrorRemovalTests(unittest.TestCase):
     """sync_dashboard must stop writing copies nobody serves."""
 

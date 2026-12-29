@@ -6,9 +6,12 @@
 //     --control <control.json> --scope <approved-scope.json>
 
 import { randomUUID } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { driveCall } from "./compose/drive-call.mjs";
+import { createIsolatedStageFactories } from "./compose/isolated-wiring.mjs";
 import { createLifecycleCancellation } from "./compose/lifecycle.mjs";
 import {
   EXIT_CODES,
@@ -17,20 +20,19 @@ import {
 } from "./compose/run-harness.mjs";
 import { EvidenceError } from "./evidence/format.mjs";
 
-// VOICE-E2E-COMPOSE-001 fills in the real stage factories and call driver.
-// Until then every valid request is refused with `missing_stage`.
-const wiring = {
-  stageFactories: {},
-  driveCall: undefined,
-  // Worst case 180 + 10 * 60 + 10 + 4 * 25 = 890 s, inside the 900 s limit of
-  // the execution envelope in tools/voice-d2-live-provider.
-  timeouts: {
-    acquireMs: 180_000,
-    callMs: 60_000,
+export const wiring = Object.freeze({
+  stageFactories: Object.freeze({ ...createIsolatedStageFactories() }),
+  driveCall,
+  // Worst case 280 + 10 * 45 + 10 + 4 * 35 = 880 s, inside the 900 s limit of
+  // the execution envelope in tools/voice-d2-live-provider. The basis of each
+  // limit is in compose/README.md, "Time limits".
+  timeouts: Object.freeze({
+    acquireMs: 280_000,
+    callMs: 45_000,
     drainMs: 10_000,
-    releaseMs: 25_000,
-  },
-};
+    releaseMs: 35_000,
+  }),
+});
 
 function readJson(path, option) {
   try {
@@ -66,6 +68,22 @@ export async function main(
   argv,
   { stageFactories, driveCall, timeouts } = wiring,
 ) {
+  // Only the protected controller checkout runs this command. The scoped
+  // credentials and the untrusted candidate never reach a stage factory.
+  if (argv.length === 1 && argv[0] === "--d2-preflight") {
+    const { preflightD2Dispatch } = await import("./ci/d2-approval.mjs");
+    const result = await preflightD2Dispatch(process.env);
+    if (!result.ok) {
+      console.error(`D2 preflight refused: ${result.reason}`);
+      return EXIT_CODES.blocked;
+    }
+    writeFileSync(
+      join(process.env.RUNNER_TEMP, "d2-preflight.json"),
+      result.json,
+      { mode: 0o600, flag: "wx" },
+    );
+    return EXIT_CODES.passed;
+  }
   const cancellation = createLifecycleCancellation();
   const stop = (signal) => cancellation.cancel(signal);
   // `on`, not `once`: a repeated signal must not kill the process mid-cleanup.

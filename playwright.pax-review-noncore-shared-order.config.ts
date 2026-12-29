@@ -11,13 +11,33 @@ if (process.env.PAX_REVIEW_SHARED_DEV_SMOKE === "true")
 const servers = Array.isArray(base.webServer)
   ? base.webServer
   : [base.webServer!];
+// Only ci-integ's ui-shared-order-e2e step sets this. The airport config
+// spreads this file, so without it workers and projects stay as they were.
+const parallelLanes = process.env.PAX_REVIEW_NONCORE_PARALLEL_LANES === "true";
+const demo = /pax-review-shared-order-demo\.spec\.ts/;
+const travel = /pax-review-shared-order-travel\.spec\.ts/;
+// The Passenger file and the single Partner journeys share no phone, order,
+// driver or vehicle, so they overlap. The travel group case must run alone and
+// last: its six Ops dispatch pages refresh every five seconds under one
+// server-side Ops identity, which passes the API limit of 60 reads per minute
+// on GET regulatory-registry/drivers. The API then refuses that read for five
+// minutes, and a dispatch page without it shows no assign button, so any other
+// journey fails to dispatch (run 51814537199, job 160209659206).
+const lanes = [
+  { name: "passenger", testMatch: demo },
+  { name: "partner", testMatch: travel, grepInvert: /@runs-last/ },
+  {
+    name: "partner-group",
+    testMatch: travel,
+    grep: /@runs-last/,
+    dependencies: ["passenger", "partner"],
+  },
+];
 export default defineConfig({
   ...base,
+  ...(parallelLanes ? { workers: 2, projects: lanes } : {}),
   // Run both original whole journeys, plus the independent normal travel case.
-  testMatch: [
-    /pax-review-shared-order-demo\.spec\.ts/,
-    /pax-review-shared-order-travel\.spec\.ts/,
-  ],
+  testMatch: [demo, travel],
   webServer: [
     ...servers,
     {

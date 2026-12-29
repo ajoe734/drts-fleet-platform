@@ -267,15 +267,15 @@ live execution and dispatch requirements.
 E2E run. It parses the request, calls [`runHarness`](./run-harness.mjs) and
 prints one JSON result on stdout.
 
-**It cannot run a call yet.** The `api_db`, `asterisk` and `worker` factories
-exist, but `wiring` in `run.mjs` is still empty. Filling it, the `provider`
-factory and the call driver belong to `VOICE-E2E-COMPOSE-001`. Until then every
-otherwise valid request is refused with `missing_stage`. The command line has no
-option for supplying substitutes.
+**DEV-29 and DEV-30** wire the four factories and [driveCall](./drive-call.mjs) into this
+entry. Run the [isolated check](#isolated-wiring) for a free media diagnostic.
+A read-only tool call and a separate VA-B01 dialog exercise the native
+adapter, API and database. They earn no live credit. Only an absent injected factory still
+causes `missing_stage`. There is no command-line override for a factory.
 
 ```sh
 node tests/e2e/voice-audio/run.mjs \
-  --candidate "$CANDIDATE_SHA" --profile D1_contract_unit \
+  --candidate "$CANDIDATE_SHA" --profile media_only_deterministic \
   --control control.json --scope approved-scope.json
 ```
 
@@ -381,13 +381,13 @@ frozen. The `provider` stage and the call driver get it from
 `ctx.resources.get("worker")` and `resources.get("worker")`. It holds neither
 the process handle nor the environment.
 
-| Time limit            |  Default | Reason                                                                                                                                              |
-| --------------------- | -------: | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `timeoutMs`           | `25_000` | The [budget below](#180-s-migration-timeout-vs-runmjs-acquirems).                                                                                   |
-| `readyTimeoutMs`      | `20_000` | 80% of `timeoutMs`, which leaves time for the readback. It equals the ARI wait in `asterisk/isolated/run.mjs`.                                      |
-| `drainTimeoutSeconds` |     `15` | The Worker's own default, set explicitly. `handleShutdown` in `server.ts` drains for up to this long after `SIGTERM` and then exits.                |
-| `stopGraceMs`         | `20_000` | Must exceed the drain, or a Worker that shuts down correctly would be killed. The factory refuses other values.                                     |
-| `killGraceMs`         |  `2_000` | Wait for the exit after `SIGKILL`. Stopping takes at most 22 s, below the current `releaseMs` of 25 s and the recommended 35 s. Keep it below both. |
+| Time limit            |  Default | Reason                                                                                                                               |
+| --------------------- | -------: | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `timeoutMs`           | `25_000` | See [Time limits](#time-limits).                                                                                                     |
+| `readyTimeoutMs`      | `20_000` | 80% of `timeoutMs`, which leaves time for the readback. It equals the ARI wait in `asterisk/isolated/run.mjs`.                       |
+| `drainTimeoutSeconds` |     `15` | The Worker's own default, set explicitly. `handleShutdown` in `server.ts` drains for up to this long after `SIGTERM` and then exits. |
+| `stopGraceMs`         | `20_000` | Must exceed the drain, or a Worker that shuts down correctly would be killed. The factory refuses other values.                      |
+| `killGraceMs`         |  `2_000` | Wait for the exit after `SIGKILL`. Stopping takes at most 22 s, below the `releaseMs` of 35 s in `run.mjs`.                          |
 
 Release succeeds only if the Worker was still running, got `SIGTERM` and exited
 with code 0. The Worker also exits with 0 when its own drain ran out of time, so
@@ -405,6 +405,536 @@ and reason:
 | `worker_readback_failed`  | `readback_failed`, `no_observation`, `readback_exited`, `readback_cancelled`, `readback_expired`                                         |
 | `worker_stop_failed`      | `stop_unconfirmed`, `forced_kill`, `exited_before_release`, `signal_exit`, `nonzero_exit`. The harness reports each as `release_failed`. |
 | `worker_unknown_resource` | `unknown_resource`                                                                                                                       |
+
+### Isolated wiring
+
+[`isolated-wiring.mjs`](./isolated-wiring.mjs) starts the three processes and
+binds a run-local provider socket. The Worker container calls the image's
+`main()` with [isolatedTransport](./provider-stage.mjs). The synthetic issuer
+serves only the Worker identity and signing keys, as in the Asterisk check.
+The API still verifies the token, audience, principal, route and permissions.
+The ARI relay copies the Worker's event stream. It creates no channels and
+supplies no ARI responses.
+
+| Stage      | Container                                                                                                                          | Ready when                                                                               | Stopped by                                                                           |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `api_db`   | The candidate's API image. The database is one of [`postgres-run.ts`](../api-db/postgres-run.ts), migrated and seeded for this run | `/api/health` answers                                                                    | `SIGTERM`, after 10 s removal. The API must exit with 0 or 143. Then `DROP DATABASE` |
+| `asterisk` | The 45-module package, unpacked for this run from bytes that `verify_pbx.py` has checked                                           | The checks of [`asterisk-driver.mjs`](../asterisk/asterisk-driver.mjs), by `docker exec` | `SIGTERM`, after 5 s removal. Then its directory is deleted                          |
+| `worker`   | The candidate's Worker image with the deterministic transport                                                                      | `/status` reports the ARI connection, and ARI knows the application                      | As in [The `worker` stage](#the-worker-stage)                                        |
+
+The last stage starts the selected PJSUA2 caller with its synthetic WAV.
+Session setup and PCMU packets are needed to read the last seven pins. Until
+the comparison finishes the peer buffers input and cannot request a tool.
+A mismatch, cancellation or deadline disposes the dialog, capture, peer and
+issuer before the Worker, PBX and database. A normal diagnostic requires a
+captured answer, two-way RTP, reply heard by the caller, a successful knowledge query,
+a DB session tied to the same Stasis channel and zero booking effects after hangup.
+Private logs hold the synthetic PCAP and WAV tracks. Keep them off GitHub.
+
+A container counts as ended only when Docker no longer lists it. If its client ends
+first, it is removed and reported as killed.
+
+A run can be cancelled while Docker is still creating a container. `docker rm --force`
+succeeds then and removes nothing, so it is repeated until `docker run` has ended.
+`run.mjs` exits once it has reported, which ends these attempts too. A stage that fails
+to start therefore reports only after its container is gone, or after another 60 s with
+the code `<stage>_container_not_removed`. A release that fails with the container still
+there has the same code. After that code, look for the container named like its log file
+in `VOICE_COMPOSE_LOGS`. The harness has two more reports that leave this open:
+`release_deadline_elapsed`, and `releaseStatus: release_failed` of a stage that was
+refused for its readback. Codes such as `cancel_timeout` and `cleanup_unconfirmed` say
+that a stage's own limit was too short. The container was removed after it.
+
+The three product containers run without capabilities, with a read-only root and as the calling user.
+Secrets are made for each run and go into a container's environment by name, so no
+command line holds one. Output goes to private files in the log directory.
+
+Settings come from the environment and are read when `api_db` starts. A missing or
+unsuitable one stops the run there with `api_db_env_failed`.
+
+| Variable                                              | Value                                                                                                                          |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `VOICE_COMPOSE_API_IMAGE`, `…_WORKER_IMAGE`           | `127.0.0.1:<port>/<name>@sha256:<digest>`. Any other registry, or a tag, is refused                                            |
+| `VOICE_COMPOSE_PBX_IMAGE`                             | An image with the PBX's system libraries                                                                                       |
+| `VOICE_COMPOSE_PBX_PACKAGE`                           | The package of [`build-pbx.sh`](../asterisk/isolated/build-pbx.sh)                                                             |
+| `VOICE_COMPOSE_NETWORK`                               | `container:<ID>` of the container that runs `run.mjs`. Nothing else is accepted, because the Worker listens on every interface |
+| `VOICE_COMPOSE_WORK`                                  | An empty directory. Its path is part of `configSha256`, so use the same one in every run                                       |
+| `VOICE_COMPOSE_WORK_SOURCE`                           | The same directory as the Docker host sees it. Defaults to `VOICE_COMPOSE_WORK`                                                |
+| `VOICE_COMPOSE_LOGS`                                  | An existing private directory                                                                                                  |
+| `VOICE_AUDIO_HOSTED_PG`, `VOICE_AUDIO_PG_CONTROL_URL` | As `postgres-run.ts` requires                                                                                                  |
+
+The working directory must be the root of the checkout. `postgres-run.ts` is loaded
+through the `tsx` of `apps/api` only when the database is needed, so a refused request
+needs neither an install nor a build of the workspace packages. The wiring sets
+`TSX_TSCONFIG_PATH` itself, to
+[`asterisk/isolated/tsconfig.json`](../asterisk/isolated/tsconfig.json). With the one of
+`apps/api` the workspace packages load without values and the seed fails.
+
+[`run-isolated.sh`](./run-isolated.sh) prepares all of this for a committed candidate
+and calls [`isolated-check.mjs`](./isolated-check.mjs). It is a check of the wiring and
+not a second entry point:
+
+```sh
+tests/e2e/voice-audio/compose/run-isolated.sh \
+  NEW_EVIDENCE_DIRECTORY PBX_PACKAGE BUILD_DIRECTORY [BUILDX_BUILDER]
+```
+
+It builds both images from a private clone of the commit, labels them, pushes them to a
+registry that listens on `127.0.0.1` only and removes everything again. The run itself
+happens in a container without a network. It needs Docker with `buildx`, 26 GiB of free
+disk and about a quarter of an hour. `receipt.json` holds the times, the commit, every field and
+what was left behind. `VOICE_COMPOSE_RUNNER_ID` can select an existing
+Asterisk tools image by its full local image ID. The script mounts the checkout's
+identity and transport modules read-only via `VOICE_COMPOSE_SOURCE`. Only the
+runner has `NET_RAW` for tcpdump inside the private network.
+
+1. The lifecycle acquires all four resources, records the 19 actual fields,
+   and hangs up without releasing any caller input to the deterministic peer.
+   Every repeated observation must match. Only then is `freeze.json` written.
+2. The real CLI uses those measurements in a fresh database. Its resource
+   comparison must match all fields. The driver checks the call, then reports
+   the ten obligations in plan order. `media.json` records the call hashes,
+   RTP counters, tool projections and database effects.
+3. The check requires zero live credit, a blocked CLI result (exit 2), the
+   first three steps passed in order, seven `live_not_authorized` results,
+   the same verified booking and dispatch receipt, a separate truncated-return
+   failure, an independent spoken refusal and an unchanged inventory.
+   Its own exit 0 covers this diagnostic.
+   Missing proof, pending dispatch or a cleanup error fails the check.
+
+#### Concurrent local bookings (DEV-39)
+
+Set `VOICE_COMPOSE_LOCAL_CONCURRENT=1` on the same `run-isolated.sh` command
+to request two additional batches after the controls and private archive.
+The default is off. The Worker transport must identify each admitted session,
+and the caller and capture readers must support three loopback SIP/RTP pairs
+and raw caller lifecycle timestamps. Each extra extension uses its own SIP/RTP
+pair (15062/16002 and 15063/16006). Slot zero retains 15061/16000. Each
+capture must match its preassigned pair. The private switch routes both
+the main session and its readback child by the API admission. Missing
+events, unknown admissions and mixed captures fail the batch. The optional
+two additional CLI runs each add 600 seconds to the outer timeout for
+migration and execution. Individual stage and call limits stay the same.
+
+The controller freezes the same measured inputs for both runs, changing only
+the namespace. It prepares separate migrated databases and driver positions
+before releasing all callers together on one PBX and Worker per batch.
+The first batch requests one booking and one refusal. The second requests
+one refusal and two bookings. Both use the original `run.mjs` and ten smoke
+steps. Each line needs the full readback, UA speech end, server acknowledgement
+and database `awaiting_answer` within 17.5 seconds. A partial marker count in
+a failure log is diagnostic only.
+
+If a control fails at business session startup, readback timeout or the
+confirmed reply's speech window, the same entry can reproduce the failure
+under load after the controls have released all stages. This
+requires matching resource pins, the expected truncated-return result,
+clean inventories and no live access. The control failure remains in the
+receipt, the concurrent check stays false and the script exits nonzero
+even if both additional batches succeed.
+
+Read `receipt.json` and the private `batch-2` and `batch-3` JSON files together.
+The common interval runs from the latest SIP answer to the earliest hangup
+on the same monotonic clock. It must be positive. Every line needs its own
+recording and a matching database readback after hangup. Each confirmed
+line must dispatch once and each refusal must leave all seven counters at
+zero. A residual resource or a missing batch fails the check. N=2 is a local
+test value. Neither batch establishes production capacity or earns live credit.
+
+#### Boundary with C04 and hosted D2
+
+Step 1 uses the deterministic peer in
+[`asterisk/isolated/provider-double.mjs`](../asterisk/isolated/provider-double.mjs)
+with a read-only `search_service_knowledge` request. A separate invocation
+withholds only the peer's output audio. It must fail at `sip_basic` with
+`return_truncated` after observing provider bytes, zero reply markers and
+clean hangup. Each invocation has its own namespace.
+
+#### Spoken refusal control
+
+After the truncated-return check releases its resources, the isolated check
+invokes [run.mjs](../run.mjs) again with the same candidate and measured
+inputs, a fresh namespace and a new database. Only this child gets
+`VOICE_COMPOSE_REJECTION_DIAGNOSTIC=1`. The normal ten steps keep their
+order. Step 1 must pass. Steps 2 and 3 must block with `booking_rejected`
+and `missing_booking_receipt`. Steps 4–10 remain `live_not_authorized`.
+The refusal verifies only the refusal turn of VA-C12. It earns no case
+completion or live credit.
+
+The UA uses a new SIP Call-ID, consents to recording and plays VA-B01's
+request. Before playing VA-C12's synthetic `utt_c12_01`, the driver checks
+the complete ordered readback in the caller's RTP, the playback acknowledgment
+and the pending proposal. The [peer](../faults/isolated/provider-peer.mjs)
+can recognize both answers. Silence and unclear speech fail the control.
+The Worker supplies a confirmation utterance only for an affirmative answer.
+[The refusal check](./rejection-call.mjs) matches the recognized turn, tool
+call and result, API decision and persisted source references to the same
+session, proposal and invalidated confirmation.
+
+In the refusal run's private `logs/call-<runId>/`, check `booking.json`
+at `before`, `afterAnswer` and `effects` (after carrier closure), then
+`dispatch.json` at `rejected.effects`. Orders, dispatch jobs, assignments,
+driver tasks, dispatch requests, creation receipts and consumed confirmations
+must each be zero on every read. The check compares hashed call, session,
+provider, database, proposal, confirmation and capture identifiers against
+the positive run. A booking announcement, a reused receipt or an incomplete
+release fails the check. See `receipt.json` for `checks.rejection`, the
+CLI report under `rejection` and any `refusalFailure`. Keep the PCAP and
+WAV files private.
+
+#### DEV-38 dispatch isolation for UV-EXEC-028 and VOICE-E2E-COMPOSE-001
+
+The same isolated command also checks [§10.6](../../../../docs/04-uat/unattended-voice-live-telephony-evidence.md#106-缺件).
+After measurement, [the pair owner](./dispatch-isolation.mjs) seeds two
+fresh databases and uses the [existing verifier](../api-db/dispatch-isolation.md)
+to freeze each scope, driver, vehicle and SIP Call-ID before dialing. The
+private files stay outside the evidence directory. Each child receives only
+its own binding. The synthetic extension is stable for the revision so the
+cold dialplan and seed measurements still match.
+
+Step 1 keeps its own database. Once its carrier has left and the PBX is
+empty, the Worker observer switches to a second instance of the same API
+image on loopback. Before INVITE, the stationary driver reports its position
+once through the registry repository. The normal radius and freshness
+checks apply. No session is removed to make a database appear empty.
+
+After both CLI runs have stopped their APIs, the owner verifies the matching
+carrier, session, closed CRM record, end time, close flag and durable order
+link. The verifier scans all four business tables and all three registries.
+Only after those reads does the owner release the files and databases.
+Check `receipt.json` for `checks.dispatchIsolation`, the two `isolation`
+entries, the unchanged inventory and the original ten steps. Each entry
+includes pre-call and post-call digests, DB times and seven effect counts.
+
+| Post-call control | Consent outside scope / driver / vehicle | Refusal outside scope / driver / vehicle | Other scopes / drivers / vehicles on either call |
+| ----------------- | ---------------------------------------- | ---------------------------------------- | ------------------------------------------------ |
+| own               | 0 / 0 / 0                                | 0 / 0 / 0                                | 0 / 0 / 0                                        |
+| swapScope         | 4 / 0 / 0                                | 0 / 0 / 0                                | 1 / 0 / 0                                        |
+| swapDriver        | 0 / 2 / 0                                | 0 / 0 / 0                                | 0 / 1 / 0                                        |
+| swapVehicle       | 0 / 0 / 2                                | 0 / 0 / 0                                | 0 / 0 / 1                                        |
+| swapAll           | 4 / 2 / 2                                | 0 / 0 / 0                                | 1 / 1 / 1                                        |
+
+Every control must retain one order, job, assignment and driver task on
+consent and zero on refusal. The private diagnostic contributes internal
+evidence only. The deterministic marker proves transport, and the refusal
+cannot earn dispatch credit. Hosted and PSTN obligations remain open.
+
+#### Positive booking
+
+The VA-B01 call uses the staged Asterisk and the Worker image's `main()`.
+Only identity, the native provider socket, geocoding, object storage and
+notification delivery use isolated substitutes. The diagnostic issues no
+booking, recording or dispatch commands on behalf of the Worker. It reuses
+the C04 database verifier and versioned bucket. C04's simulated bridge and
+recorder cannot supply the recording for this call. The original
+`VOICE-E2E-COMPOSE-001` retains the live run and hosted receipts. The
+protected controller calls `run.mjs --d2-preflight` only.
+
+#### DEV-37 same-call playback and private replay
+
+Use the existing `run-isolated.sh` command above with a new private evidence
+directory. The same `run.mjs` invocation drives VA-B01 steps 2 and 3. Step 1,
+the truncated return and the C12 refusal each have their own dialog. None
+can supply a missing part of the positive call.
+
+- [The caller](./booking-caller.md) checks the proposal, fare, session,
+  Worker request and API playback acknowledgement before playing the
+  approved answer. The isolated peer sends markers. Match the entire
+  readback on the negotiated RTP leg, including actual silence on both
+  sides for UA frames that span a packet boundary. Wait for the matching
+  UA speech end. A second, missing or interrupted playback stops the call.
+- [The return check](./booking-return.md) uses `inspectWindow` and DEV-33's
+  `judgeMedia` on that same capture. Require the actual caller clips,
+  ordered PCMU, one complete reply after the API response, the corresponding
+  UA WAV, no RTP after BYE, paired recording and one linked dispatch.
+  A matching marker proves transport only. The receipt keeps the missing
+  native observations and independent recognition under `returnProof`.
+- The approved inputs here are `utt_b01_01`, `utt_b01_02` and, on the
+  refusal call, `utt_c12_01`. Check `booking.json` for `uncovered`.
+  The original corpus lacks pickup, dropoff, route, entrance, party, timing,
+  contact, needs, affirm, repeat, pardon, correct and unclear responses.
+  An unsupported question must stop the call.
+
+After all controls and cleanup pass, `receipt.json` pins the private
+`diagnostic/` run and report. The directory contains the source WAV and
+PCMU, observed markers, capture, both reconstructed RTP tracks, both
+received WAVs, paired PCM tracks, PBX build manifest, VM execution record,
+booking and dispatch. Replay locally from the repository root. Keep the
+directory, raw logs and report on the development VM.
+
+```sh
+(cd "$evidence" && sha256sum --quiet -c SHA256SUMS && test ! -s left-behind.txt)
+set -o pipefail
+timeout 30s node tests/unit/voice-audio-report/run-report.mjs "$evidence/diagnostic" |
+  cmp - "$evidence/diagnostic/report.json"
+```
+
+The 86-case report must keep VA-B01 blocked at `DIALOGUE_SEMANTICS`,
+`liveAuthorized=false` and `livePasses=0`. The original COMPOSE delivery
+still needs hosted execution, an authorized native runtime and budget,
+independent recognition, the seven same-call originals and separate
+controller, collector and reviewer attestations for the
+[signed DEV-36 archive](./booking-archive.md). The local snapshot cannot
+authorize that publication, D2 or D3. Preflight still cannot dial.
+
+#### DEV-30 VA-B01 on the isolated stack
+
+The [caller](./drive-call.mjs) uses the original VA-B01 request and answer.
+The two PCMU notices are synthetic one-second markers, 520 Hz and 740 Hz.
+They exercise real playout, consent and recording. They provide no evidence
+of spoken content, model comprehension, production Geo or live D2/D3.
+
+1. [Isolated wiring](./isolated-wiring.mjs) creates a recording policy for
+   the booking line on `spike-endpoint` and leaves the read-only caller on
+   its own line. The API runs its background jobs and simulates delivery.
+   Only this API and Worker share the per-run media key. Only the Worker
+   gets the approved notice assets and the versioned in-memory S3 bucket
+   on loopback port 18096. The endpoint stays in `configSha256`.
+2. After answer, bridge and two-way PCMU checks, the UA uses the paired
+   clock and [completeDtmf](./booking-consent.mjs) checks the full first
+   WAV, the PBX playback clock and the committed notice. The UA sends
+   one 160 ms digit 1. Verify its receipt, the same carrier's
+   `ChannelDtmfReceived`, the RFC 4733 packets and the second full WAV.
+   Neither notice counts as a booking reply. Gaps, replay, early or
+   unrelated digits and RTP after BYE invalidate the evidence.
+3. The API observer checks the disclosure response against an independent
+   read of the session, carrier, policy and three ordered PostgreSQL events
+   before forwarding the response. Only a new [dialogue socket](./provider-stage.mjs)
+   after that commit can handle booking. The isolated geocoder requires
+   the complete pickup number and park phase, then resolves the selected
+   point again by ID. The Worker must complete the readback before the UA
+   answers. Capture the presentation, consumed confirmation, order,
+   command and work before hanging up.
+4. After BYE, require an ended carrier, empty PBX and closure on that leg.
+   Within eight seconds the recording must be finalized and bound to the
+   order. Read the stored manifest and both PCM tracks at their exact
+   versions through the Worker's readers. Check the journal, coverage,
+   common clock and the exact second notice at the committed offset.
+   `booking.json` keeps hashes and counters. The PCAP cannot replace
+   missing recording objects.
+5. Step 3 reads back the same receipt and work within 38 seconds. A pending
+   or leased job may appear before the offer transaction. Keep its identity
+   while waiting. Require one completed request, one job, one linked
+   assignment and one driver task. Check the same recording again and
+   compare `dispatch.json` with `booking.json`. No second order or receipt
+   may appear. See [diagnostic assertions](./isolated-check.mjs).
+
+The first development VM run on 2026-12-28 at
+`04d6fb480d3cb2a6be810d7483c98b05d30f7dc0` used Asterisk 22.12.0.
+The PBX received the digit 861 ms after the first notice. The recording
+covered 26,440 ms. Step 2 observed one order and a pending dispatch.
+Step 3 observed completion with one job, one assignment and one driver
+task. Steps 1–3 passed. Steps 4–10 returned `live_not_authorized` and
+`livePasses` stayed zero. The control failed at `return_truncated`.
+All four stages released in both runs. The private receipt's SHA-256 was
+`501bcf55acdad2c46c7f3a98b5d35b05e672da499849c16e1ce878ef80f4c5fb`.
+
+For a repeat on the development VM, run the command above twice on a clean
+commit with different private evidence directories and the same build
+checkout. Verify each `SHA256SUMS` and empty `left-behind.txt`. Retain
+failed attempts too. The task handoff records candidate SHA, environment,
+checks, first failures and hashes for each attempt. The offline regressions
+also cover missing notices, replay, crossed legs, incorrect addresses,
+missing or corrupted recording versions, pending work and duplicate offers.
+
+```sh
+timeout 180s pnpm --filter '@drts/api^...' run build
+timeout 300s node --test --test-concurrency=2 tests/e2e/voice-audio/compose/*.test.mjs tests/e2e/voice-audio/faults/isolated/isolated.test.mjs
+```
+
+#### DEV-32 read-only evidence for step 1
+
+The DEV-29 diagnostic checked two socket events and the peer's `ok` count.
+The isolated peer actually asks for `request_handoff`. Only the deterministic
+adapter in [provider-stage.mjs](./provider-stage.mjs) converts that request
+to `search_service_knowledge`. The receipt records both names with
+`selection: "deterministic_peer_rewrite"` and `modelSelected: false`.
+This proves no model choice, answer quality, transfer or live smoke credit.
+
+After hanging up and before the separate VA-B01 call,
+[`openCall.diagnose`](./drive-call.mjs) requires all of the following.
+
+- The SIP Call-ID identifies the Stasis caller and bridge. C04's `readSlot`
+  binds that channel to one scoped voice session and CRM call before and
+  after BYE. The API observer's PBX admission must match this channel and
+  session. The inbound leg must end without a queued handoff, confirmation
+  or order. All seven database counters must be zero before releasing caller
+  input and after teardown.
+- [The read-only check](./readonly-observation.mjs) feeds the existing v2
+  collector from the same GAP3 projection that acknowledged the baseline
+  instructions and tool catalogue. Exactly one call and one result must
+  share that socket, call ID and response. The OpenAI projection hashes
+  the connection and response together. The API observer hashes the response
+  alone. The check recomputes each from the trusted response ID.
+- One request and one successful `tool_execution` from
+  [the API observer](../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs)
+  must fall between those frames. The candidate SHA, URL session, trusted
+  context, query arguments, execution reference and actual result tool must
+  agree. The bytes in `function_call_output.output` must hash to the same
+  value as the Worker's JSON serialization of the complete API result.
+  Failed attempts, duplicates and unmatched results invalidate the diagnostic.
+
+In each private `media.json`, compare `events` with `observation`, its
+`admission` and `api` records, and compare `before` with `effects`. Only
+digests of identifiers and results leave the join. The original run-scoped
+SIP hashes remain unchanged. The truncated-return control needs the same
+tool evidence and still fails at `return_truncated`.
+[Offline tests](./readonly-observation.test.mjs) drive the local socket and
+use a loopback HTTP fixture. Run `run-isolated.sh` as above to exercise the
+actual Worker, API and migrated database. Steps 2–10 and the live requirements
+keep their own checks.
+
+#### DEV-29 integration and remaining observations
+
+The following observations describe the DEV-29 baseline. For the current
+diagnostic see [DEV-30](#dev-30-va-b01-on-the-isolated-stack).
+
+The base was `6eae77dbf30dc80c0603e4749bed21f33a2cb91e`. A valid request
+then stopped at `missing_stage` for the provider. The four factories and
+`driveCall` now share a single run handle. The isolated profile exercises step 1. For steps 2 and 3 the driver uses the existing
+[scenario caller](../scenario/ua-caller.mjs), [FAULT scripted peer](../faults/isolated/provider-peer.mjs),
+[synthetic geocoder](../faults/isolated/api-preload.mjs), API observer and the run’s DB using
+[`bookingReadback`](./drive-call.mjs) and the
+[C04 store](../provider/full-booking/database.ts). Missing playback and
+missing receipts block those steps. Unexpected effects fail the run.
+Steps 4–10 still need the live cases and receipts selected by the smoke plan.
+The separate RTP controls can diagnose barge-in and loss independently.
+
+The booking checks in [drive-call.test.mjs](./drive-call.test.mjs) supply
+synthetic boundary rows. In the isolated run the caller plays the original
+VA-B01 request and answer from the validated corpus. The peer recognizes
+the clips by their audio and drives the native tool loop. Its audible
+readback marker proves playout timing only. It cannot prove spoken semantics.
+The API still verifies the Google identity and serves the actual tool results.
+
+- Deliver paired native tool events from this call. On the authoritative
+  playback completion and before playing the answer, call `beforeAnswer`
+  with the Stasis channel and armed confirmation. This reads the actual
+  proposal, playback generation and input epoch before any decision.
+  The epoch cannot regress. It can stay the same for speech. Check the
+  Worker’s echo-filtered utterance against the original caller leg, source
+  reference, provider response and call, playback generation and sequence.
+  After BYE require the corresponding inbound leg to have ended and the ARI
+  channel and bridge inventories to be empty. The API closes the session
+  with the leg, also without handoff or recording, and refuses a late handoff.
+- Bind the subsequent caller frames and the API's accepted decision to
+  that playback. Before BYE, `booking` pins the original presentation,
+  command, order, dispatch work and any existing job. A refusal requires
+  `invalidated` and `reject`, plus zero effects across all seven counters.
+  The driver checks those counters again after hangup.
+- After BYE, `afterHangup` allows up to eight seconds for the recorder
+  closure. It reads the original inbound carrier and the Worker's recording
+  journal. The closure must match the session, call, brand, recording and
+  leg. Its actual `endedAt` and `endMs` supply C04's `recorderClose`.
+  The hangup closes the session but does not finalize the recording. A missing
+  closure blocks the booking step. `booking.json` contains the receipt hashes.
+- Step 3 has its own cancellation signal and allows up to 38 seconds for
+  recording finalization and the same dispatch work to complete. A job
+  may first appear after BYE. `offered` verifies the job, assignment and
+  driver task on that order. `dispatch.json` records the final settlement
+  and any verified offer. The previous diagnostic also accepted
+  a blocked pending request with no job. DEV-30 requires the verified
+  offer and enables consent on the staged booking line.
+  Do not issue dispatch directly or substitute a recording from a different call.
+  `apps/api/src/modules/voice-booking/voice-command-runner.service.ts` gates
+  the offer on recording compliance.
+- The [spoken refusal control](#spoken-refusal-control) uses a separate
+  SIP conversation. Offline boundary rows test the receipt checks alone.
+
+The isolated peer keeps the first acknowledged instructions and tool
+catalogue for both calls. Each dialogue update must match those values
+and both PCMU formats. Only the verified Taipei clock lines vary in the
+instructions. The Worker's input-only VAD hold and release can reuse the
+first acknowledgement. The separate transcription socket cannot supply
+dialogue tools. Drift closes the sockets and stops the run.
+[Socket tests](./provider-stage.test.mjs) exercise both peers locally.
+
+##### F20 smoke results and ownership
+
+On the development VM at `561dc8985eb4d0c90299fe18652053b778ec2998`,
+`media_only_deterministic` passed step 1 (`sip_basic`) and blocked the
+other nine in order. The CLI exited 2 with zero live passes.
+The original diagnostic recorded this result in `receipt.json` under
+`entryPoint.results`. A step 1 pass alone now fails the isolated check.
+
+[`driveCall`](./drive-call.mjs) returned `missing_recording_proof` for
+steps 2–3 and `live_not_authorized` for steps 4–10. The table follows
+[`loadSmokePlan()`](./smoke-plan.mjs) and the
+[case owners](../../../../docs/03-runbooks/target-voice-customer-service-task-manifest.json).
+
+| Step                             | Blocked obligation                                                                                                        | Full acceptance owner                             |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| 2 · `booking_happy_path`         | VA-B01 confirmed one order. GAP1 must prove consent and paired recording closure on this leg.                             | `VCS-JOURNEYQA-001`                               |
+| 3 · `dispatch_readback`          | VA-B01 reused step 2's receipt. GAP1 must show the pending dispatch reached a job and driver task or offer on that order. | `VCS-JOURNEYQA-001`                               |
+| 4 · `barge_in`                   | VA-C04 needs an audible interruption and invalidation of the old proposal.                                                | `VCS-JOURNEYQA-001`                               |
+| 5 · `ambiguous_location`         | VA-G01, VA-G04 and VA-G05 need actual Geo choices and caller clarification.                                               | `VCS-LANGGEOQA-001`                               |
+| 6 · `mixed_language`             | VA-M01 and VA-M02 need sourced mixed-language audio and D2 responses.                                                     | `VCS-LANGGEOQA-001`                               |
+| 7 · `handoff`                    | VA-H01, VA-H04 and VA-H08 need queue, agent media, acknowledgement and ownership evidence.                                | `VCS-TELEPHONY-001`                               |
+| 8 · `hangup_recovery`            | VA-R09 needs a durable receipt and replay without a second order.                                                         | `VCS-TELEPHONY-001`                               |
+| 9 · `provider_api_fault`         | VA-R06 needs disconnect recovery. The D2 API-timeout variant needs reconciliation after commit. VA-R04 stays D1 support.  | `VCS-INTEGRATION-001` (R06), `VCS-DBQA-001` (R04) |
+| 10 · `reservation_change_cancel` | VA-B02, VA-B03 and VA-B04 need confirmation and consistent reservation, change and cancellation readbacks.                | `VCS-JOURNEYQA-001`                               |
+
+After same-SHA review, CI and merge to `dev`, `VOICE-E2E-COMPOSE-001`
+resumes integration at [`run.mjs`](../run.mjs) and owns the hosted rerun.
+`VOICE-E2E-LIVE-PROVIDER-001` supplies same-session tools and return audio,
+including the C04 checks in `VOICE-E2E-LIVE-PROVIDER-001-DEV-5` and queue
+readback in `VOICE-E2E-LIVE-PROVIDER-001-DEV-6`. `VOICE-E2E-CI-001` owns
+the personal approval, budget and privacy receipts. All ten steps still
+require live evidence under [acceptance §4.2](../../../../docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md#42-再擴為既有-10-smoke).
+
+##### Cross-module work tracked separately from DEV-29
+
+**GAP1 — `VOICE-COMPOSE-GAP1-APIDB-SCENARIO-20261226`.** The recording option in
+[`api-db/run-fixture.ts`](../api-db/run-fixture.ts) binds the notice to a
+generated account and line. The staged PJSIP endpoint uses a separate
+`spike-endpoint` binding. Allow the fixture to bind the policy to that
+actual line and test it in `api-db/fixture.hosted.test.ts`. Add a caller
+action in `scenario/ua-caller.mjs` and `scenario/ua_caller.py` to send the
+notice digit after hearing the correct notice. Verify it at the PBX and
+require actual paired recorder closure on this leg. C04's simulated
+recorder cannot certify a recording made by this Asterisk. The API reported
+`not_configured`. After hangup, `request_dispatch` was pending with zero jobs,
+assignments and tasks. A separate D1 dispatch cannot satisfy step 3.
+
+**GAP2 — `VOICE-COMPOSE-GAP2-REJECT-CORPUS-20261226`.** The
+[spoken refusal control](#spoken-refusal-control) uses the synthetic
+VA-C12 turn and peer from #4792 without changing the case list.
+
+**GAP3 — `VOICE-COMPOSE-GAP3-WORKER-OBSERVATION-20261226`.** Live
+session pins across the plan require the following observations. DEV-29
+leaves the production Worker unchanged. Paths are relative to
+`apps/voice-media-worker/src/`.
+
+| Source                                                                                                                                      | Required observation and test                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `providers/native-voice/native-provider-observation.ts` and `hosted-native-websocket.ts`                                                    | Bind a sanitized, acknowledged session snapshot to the connection that produced each tool pair. Currently the projection exposes connection, response and tool events. Test reconnect, missing acknowledgement, subscriber isolation and redaction in `tests/unit/voice-d2-provider-disconnect/disconnect-control.test.ts`.                                                                                                                                                                                                             |
+| `providers/native-voice/openai-realtime-duplex-session.ts`, `gemini-live-duplex-session.ts` and `dialogue/dialogue-provider-composition.ts` | At the actual session update or setup acknowledgment bind the model, endpoint, protocol, baseline instruction and loaded tool digests. Use trusted infrastructure evidence for OpenAI region if unavailable on the wire. Gemini's endpoint can be checked by C04's `observeVertex`. Test mismatched sessions, endpoint versions, clock rollover and changed tool parameters in `tests/unit/voice-agent-tool-schema-parity-20261215/providers.test.ts` and `tests/unit/voice-llm-redesign-20261207/dual-native-provider-wiring.test.ts`. |
+| `server.ts`, `server/pbx-booking-readback.ts` and `server/pbx-booking-readback-evidence.ts`                                                 | Bind playback completion, invalidation, the caller input epoch and session to the real PBX leg. Test interrupted, expired and duplicated completion, a different leg, refusal and early creation in `tests/unit/voice-confirmation-model-misbehaviour-20261222/confirmation-model-misbehaviour.test.ts` and this directory's entry point integration tests.                                                                                                                                                                             |
+
+**GAP4 — `VOICE-COMPOSE-GAP4-RTP-PARALLEL-JITTER-20261226`.** The
+[RTP controls](../rtp/README.md) supporting steps 1 and 4 passed 9/9
+serially. Two three-PBX runs passed 8/9 and 7/9. Delay jitter measured
+229.482 ms and 222.701 ms against the 200 ms limit, with one pairing
+timeout. Both modes need 9/9 at the original limit. These controls cannot
+prove the live VA-C04 interruption.
+
+The hosted check stays marked `COMPOSE` until the execution command and
+these observations are available. No hosted access, budget or customer
+data is required for the isolated check.
+
+### Time limits
+
+| Limit               |             ms | Basis                                                                                                                                                                                                                                                                  |
+| ------------------- | -------------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `api_db` stage      |        200,000 | 180 s for `db-apply.sh` in `postgres-run.ts`, 20 s for seeding and the API. Measured on the development VM: 88 s in all, 77 s of it the migration and 9 s the API. 119 s when the VM was busy                                                                          |
+| `asterisk` stage    |         40,000 | `readyTimeoutMs` in `asterisk/isolated/run.mjs`. Measured: 6 s with the package check                                                                                                                                                                                  |
+| `worker` stage      |         25,000 | 20 s for the ARI connection and 5 s for the readback. Measured: 3 s                                                                                                                                                                                                    |
+| `provider` stage    |         15,000 | Session establishment and readback                                                                                                                                                                                                                                     |
+| `acquireMs`         |        280,000 | The sum of the four                                                                                                                                                                                                                                                    |
+| `callMs`, `drainMs` | 45,000, 10,000 | What is left for ten steps. No call has been measured yet                                                                                                                                                                                                              |
+| `releaseMs`         |         35,000 | `api_db` is the longest: 10 s for `SIGTERM`, 3 s for the removal and 20 s for `DROP DATABASE`. The PBX has 15 s and the Worker 22 s. Measured: 5 s for the Worker and below 1 s for the other two                                                                      |
+| `lateRemoval`       |         60,000 | Only after a failed start, for a container that Docker is still creating. Not measured, chosen well above the 9 s that the API needed to start. Such a run makes no call, so it ends after at most 280 s and the releases. The late stage needs up to 93 s beside them |
+| **Worst case**      |        880,000 | 280 + 10 × 45 + 10 + 4 × 35 s, within the 900 s of `EXECUTION_ENVELOPE`. A test adds this up from `run.mjs`                                                                                                                                                            |
 
 ### Call driver
 
@@ -426,8 +956,8 @@ step that was still running after that, so its evidence cannot be trusted.
 
 `timeouts` needs four positive integers in milliseconds: `acquireMs` for all
 acquisition, `callMs` per step, `drainMs` and `releaseMs` per resource. The
-defaults in `run.mjs` add up to at most 890 seconds, within the 900 seconds of
-`EXECUTION_ENVELOPE`. Late arrivals are not part of that sum.
+defaults in `run.mjs` add up to at most 880 seconds, see
+[Time limits](#time-limits). Late arrivals are not part of that sum.
 
 `createMonotonicScheduler()` returns whole milliseconds, because `runLifecycle`
 requires safe integers. It checks the clock on each delivery, since Node can fire
@@ -456,6 +986,94 @@ and provider errors can contain credentials or caller data. Stage factories and
 the driver must keep their own controlled diagnostics.
 
 ## Offline verification
+
+### The three isolated stages in `run.mjs` (`VOICE-E2E-COMPOSE-001-DEV-27`)
+
+The base is `origin/dev` at `b35553d7c3a25a7daeb182ba42526f5060e1334e`, which includes
+`044691b2ac696d9bc50fdc77393bfa23f8e49520` and `2b2be54cec81599278d786dccad15236f6c75c42`. `VOICE-E2E-COMPOSE-001` keeps its own
+delivery and external acceptance. This card changed neither it nor its candidate.
+
+| Same valid request   | Exit | `firstFailure`                         |
+| -------------------- | ---: | -------------------------------------- |
+| Before, `e1d7b71510` |    2 | `request`, `api_db`, `missing_stage`   |
+| DEV-27               |    2 | `request`, `provider`, `missing_stage` |
+
+| Acceptance                                     | Evidence                                                                                                                                                                                                                         |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Refused before anything starts                 | `run-harness.test.mjs` runs `run.mjs` with complete settings while every way to start a process, open a connection or listen is reported. A second test shows that this guard sees what the wiring uses                          |
+| Readers use running parts only                 | `isolated-wiring.test.mjs`: other approved values give the same readback, other running parts give another one, and unreadable ones are missing                                                                                  |
+| Cleanup after cancel, timeout and failed start | The same file, for each of the three stages, with the real stage modules and doubles for Docker, PostgreSQL and HTTP. No container, database or PBX directory may be left. The same while Docker is still creating the container |
+| A leftover is told apart                       | The same file. Only a container that may still be there gives `<stage>_container_not_removed` in the printed report                                                                                                              |
+| The product loads with its packages            | The same file loads it in a new process as `run.mjs` would, and finds values in `@drts/contracts`                                                                                                                                |
+| `COMPOSE` is still missing                     | `ci/hosted-plan.test.mjs` asks `run.mjs` for all four stages and the call driver. Six partly wired forms count as missing                                                                                                        |
+| Real run                                       | `run-isolated.sh` on the development VM. The commit, times and digests of the receipt are in the handoff of this card. It is neither a hosted nor a live result                                                                  |
+
+The review of `8ab08b5a3` found two defects, both in `isolated-wiring.mjs`:
+
+| Finding                                                                | Cause                                                                                                                        | Now                                                                                                |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| With only the settings listed above, seeding failed                    | The default `TSX_TSCONFIG_PATH` led to type declarations. `run-isolated.sh` set another one, so the real run did not show it | The wiring sets the right one, and `run-isolated.sh` sets none                                     |
+| A cancelled run could leave its container, and the report looked clean | `docker rm --force` was sent once, before Docker had created the container. The double failed there, but Docker succeeds     | Repeated until `docker run` ends, waited for before the report, and reported if that is not enough |
+
+With real Docker and `docker run` held back, then cancelled after 0.5 s. The process
+ends right after its report, as `run.mjs` does:
+
+| Held back                                                              | `8ab08b5a3`                                            | Now                                                        |
+| ---------------------------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------- |
+| `api_db`, 12 s                                                         | Container left                                         | Nothing left                                               |
+| `asterisk`, 7 s                                                        | PBX and its directory left                             | Nothing left                                               |
+| `api_db`, `asterisk` 20 s, `worker` 25 s, longer than their own limits | Repeating alone was tried for `api_db`: container left | Nothing left                                               |
+| `api_db`, 30 s, with `lateRemoval` cut to 5 s                          | Not run                                                | Container left, reported as `api_db_container_not_removed` |
+
+Not covered: a call, the provider stage, a hosted run and a comparison of all 19
+fields. [What each field still needs](./resource-readback.md#fields-without-a-source).
+
+### Manual D2 preflight (`VOICE-E2E-COMPOSE-001-DEV-28`)
+
+The [workflow](../../../../.github/workflows/voice-audio-e2e.yml) now binds the
+manual `d2` job to `voice-audio-d2`. [Controller inputs](../ci/d2-approval.md#手動預檢)
+must come from the independent controller. The job checks the user's approval
+and the US$5 per run and US$20 cumulative limits. It has no provider credentials,
+call driver or paid step. Live passes remain zero.
+
+The baseline was `origin/dev` at `1524bb18b553e9dd117feca695e88d60ceef8109`.
+The code and tests are at `f71a83253c1c2beb6a689c142bdd1fefb9ac3031`.
+The candidate handoff records the full SHA and final results. Paths below
+are relative to `.local/VOICE-E2E-COMPOSE-001-DEV-28/` on the development VM
+(Node 22.23.2). The controller, clock and GitHub responses in the executable
+tests are synthetic. The environment readback is a separate read-only check.
+
+| Acceptance                                 | Source and baseline                                                                                                                            | Verification                                                                                                                                                          | Outside this check                                                             |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| Manual trigger and offline isolation       | The first regression at `bb3231d805` found only `offline`. The D2 example exited 1.                                                            | `baseline.tap` → `hosted-recheck.tap`, 45/45, exit 0. The tests run the actual selection and checkout scripts against two Git repositories and check both path lists. | No manual dispatch.                                                            |
+| Approval, budget and privacy               | `preflightApprovedD2` had no workflow caller. The new CLI reads the run and environment, checks the controller evidence and scans the summary. | `approval-check.tap`, 20/20, exit 0, including refusal without output and the successful CLI path.                                                                    | No live receipt, reservation, artifact upload or paid call.                    |
+| Environment status                         | `ci/README.md` and `ci/hosted-plan.md` said the environment was absent.                                                                        | `baseline.log` and `readback.log` show the old text and the actual reviewer settings.                                                                                 | Promotion to main and the user's own approval remain outstanding.              |
+| `same_sha_independent_review_ci_dev_merge` | Run the commands below on a clean candidate.                                                                                                   | See `<full SHA>/` for local results, including `offline/summary.json`.                                                                                                | Codex review, hosted CI and dev merge are recorded by the candidate lifecycle. |
+
+```sh
+ci=tests/e2e/voice-audio/ci
+sha=$(git rev-parse HEAD)
+out=".local/VOICE-E2E-COMPOSE-001-DEV-28/$sha"
+timeout 120s pnpm --filter '@drts/api^...' run build
+TMPDIR=/tmp timeout 150s node --test "$ci/hosted-plan.test.mjs" "$ci/d2-approval.test.mjs"
+TMPDIR=/tmp timeout 840s node "$ci/run-offline.mjs" --candidate "$sha" \
+  --worker-source apps/voice-media-worker --api-source apps/api \
+  --schema-source infra/migrations --missing-modules COMPOSE \
+  --collect-timeout-seconds 180 --run-timeout-seconds 600 --out "$out/offline"
+```
+
+### Pull request check (`VOICE-E2E-COMPOSE-001-DEV-26`)
+
+[`voice-audio-e2e.yml`](../../../../.github/workflows/voice-audio-e2e.yml) runs the
+whole offline list, `compose/*.test.mjs` included, on pull requests to `dev` and
+`main` and on every merge to `dev` that touches a file the list reads. The check is
+called **Voice audio offline list**. Its only command is
+[`ci/run-offline.mjs`](../ci/run-offline.mjs). When it runs, what it reads and what
+stays unconnected are in [`ci/hosted-plan.md`](../ci/hosted-plan.md#已接線的離線工作).
+
+It never calls `run.mjs`, which has no `provider` stage and no call driver yet, so
+`COMPOSE` stays in the list of missing modules. It is the offline part of `dedicated_ci_wiring` only.
+That key and every call acceptance stay open in `VOICE-E2E-COMPOSE-001`.
 
 ### Readback and staged comparison (`VOICE-E2E-COMPOSE-001-DEV-25`)
 
@@ -526,7 +1144,8 @@ No process was left behind, and the Worker's logs held neither credential.
 | `run.mjs` unchanged                                    | None                                             | The command line still exits 2 with `missing_stage`                                                                                                                            |                                     |
 | Independent review, CI and merge                       | Pull request to `dev`                            |                                                                                                                                                                                | Pending `Claude2`, CI and merge     |
 
-Pull request CI does not run `compose/*.test.mjs` yet. These offline results
+Pull request CI did not run `compose/*.test.mjs` at that time. It does since
+[`DEV-26`](#pull-request-check-voice-e2e-compose-001-dev-26). These offline results
 count toward neither hosted nor live acceptance. `VOICE-E2E-COMPOSE-001` keeps
 the `provider` stage, the call driver, the wiring in `run.mjs`, the real readback
 sources, the hosted run and its five acceptance keys.
@@ -628,17 +1247,17 @@ another worktree, so the probe used the intact pnpm store paths via
 
 #### `180 s` migration timeout vs. `run.mjs` `acquireMs`
 
-`api-db/postgres-run.ts:54` allows up to `180_000 ms` for `db-apply.sh` alone,
-while `run.mjs:28` sets `acquireMs: 180_000` for all four stages combined.
-Two manual-scheduler tests in [`api-db-stage.test.mjs`](./api-db-stage.test.mjs)
-confirm the collision:
+`run.mjs` has used the budget below since `DEV-27`, see [Time limits](#time-limits).
+This is why it changed. `api-db/postgres-run.ts:54` allows up to `180_000 ms` for
+`db-apply.sh` alone, while `run.mjs` had `acquireMs: 180_000` for all four stages
+combined. Two manual-scheduler tests confirmed the collision:
 
 - A migration taking `180_000 ms` hits `stage_deadline_elapsed` on `api_db` and
   cleans up the late arrival once (`late_released`).
 - A `170_000 ms` migration leaves only `10_000 ms` for `asterisk` (even with
   `timeoutMs: 15_000`), timing out `asterisk` and unwinding `api_db`.
 
-Recommended `run.mjs` budget (not edited by this card) staying within
+Recommended `run.mjs` budget staying within
 `EXECUTION_ENVELOPE.taskTimeoutSeconds = 900`:
 
 - `acquireMs: 280_000`:
@@ -687,9 +1306,10 @@ Neither side was modified. `VOICE-E2E-COMPOSE-001` must freeze
 #### Offline verification results (`VOICE-E2E-COMPOSE-001-DEV-23`)
 
 Node v22.23.2, offline (both test files guard `globalThis.fetch` and
-`Socket.prototype.connect` and assert zero calls). Pull request CI does not run
-`compose/*.test.mjs` yet; `Claude2` should re-run these commands during
-independent review.
+`Socket.prototype.connect` and assert zero calls). Pull request CI did not run
+`compose/*.test.mjs` at that time, so `Claude2` had to re-run these commands
+during independent review. It does since
+[`DEV-26`](#pull-request-check-voice-e2e-compose-001-dev-26).
 
 ```sh
 d=tests/e2e/voice-audio
@@ -736,15 +1356,15 @@ timeout 100s node --test "$d/case-map/case-map.test.mjs" "$d"/ci/{hosted-plan,di
 
 #### Handback to `VOICE-E2E-COMPOSE-001`
 
-These offline results grant zero hosted or live acceptance credit.
-`VOICE-E2E-COMPOSE-001` still owns:
+These offline results grant zero hosted or live acceptance credit. `DEV-24` to
+`DEV-27` have delivered the `worker` stage, the readback, the offline check and the
+wiring of the first three stages. At DEV-27 the outstanding work was as follows.
+See [the DEV-29 update](#dev-29-integration-and-remaining-observations) for the current state.
 
-1. The readers for [`resource-readback.mjs`](./resource-readback.md), which
-   `DEV-25` delivered, and the
-   [sources that do not exist yet](./resource-readback.md#handback-to-voice-e2e-compose-001).
-2. Real `provider` stage factory and `driveCall`. `DEV-24` delivered `worker`.
-3. Wiring `run.mjs` (using the scoped `tsx/cjs/api` loader and updated timeout
-   budget above) and the dedicated hosted voice-audio E2E workflow.
+1. The [fields without a source](./resource-readback.md#fields-without-a-source).
+2. The real `provider` stage factory and `driveCall`.
+3. The hosted jobs that call `run.mjs`. `DEV-26` connected only the
+   [offline list](#pull-request-check-voice-e2e-compose-001-dev-26).
 4. Hosted execution and external acceptance.
 
 ### The entry point and harness (`VOICE-E2E-COMPOSE-001-DEV-22`)
@@ -770,9 +1390,10 @@ of COMPOSE 1,156/1,156 (1,094 before this card), and case map, hosted plan and
 discovery 85/85, each with exit 0 and zero skips. Before the implementation the
 new file failed to load. Each of 27 single faults put into a copy of
 `run.mjs` or `run-harness.mjs` then failed at least one test, while the unchanged
-copy passed. `ci/discovery.mjs` selects the new suite. Pull request CI does not
-run any `compose/*.test.mjs` yet, because no workflow calls
-[`run-offline.mjs`](../ci/run-offline.mjs).
+copy passed. `ci/discovery.mjs` selects the new suite. Pull request CI did not
+run any `compose/*.test.mjs` at that time, because no workflow called
+[`run-offline.mjs`](../ci/run-offline.mjs). One does since
+[`DEV-26`](#pull-request-check-voice-e2e-compose-001-dev-26).
 
 ```sh
 d=tests/e2e/voice-audio
@@ -783,8 +1404,9 @@ timeout 100s node --test "$d/case-map/case-map.test.mjs" "$d"/ci/{hosted-plan,di
 
 After Claude's review, CI and merge to `dev`, `VOICE-E2E-COMPOSE-001` fills
 `wiring` in `run.mjs` once ASTERISK, SCENARIO, LIVE-PROVIDER, FAULT and CI are
-ready, connects `voice-audio-e2e.yml` and runs the ten smoke steps. These
-offline results count toward neither hosted nor live acceptance.
+ready, adds PostGIS, media and live D2 execution to `voice-audio-e2e.yml` and runs the
+ten smoke steps. These offline results count toward neither hosted nor live
+acceptance.
 
 ### Delayed stage timers (`VOICE-E2E-COMPOSE-001-DEV-21`)
 

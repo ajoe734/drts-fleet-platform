@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import inspect
 import itertools
 import json
 import os
+import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -15,6 +18,8 @@ from typing import Any
 from unittest import mock
 
 import github_bus
+from control_plane.domain.worker_lifecycle import consume_result
+from control_plane.infra import worktree_maintenance
 from github_command_parser import GitHubCommand
 
 
@@ -74,7 +79,7 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
         self.task = {
             "id": task_id, "title": "Original candidate", "status": "integrating",
             "owner": "Codex", "reviewer": "Claude2", "mutates_canonical": True,
-            "candidate_sha": sha, "candidate_branch": branch,
+            "candidate_sha": sha, "reviewed_sha": sha, "candidate_branch": branch,
             "pr_url": f"https://github.com/{self.REPO}/pull/{self.number}",
         }
         self.bound = {
@@ -83,7 +88,7 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
         }
         self.observation = {
             "url": self.task["pr_url"], "state": "OPEN", "isDraft": draft,
-            "headRefName": branch, "headRefOid": sha, "statusCheckRollup": [],
+            "baseRefName": "dev", "headRefName": branch, "headRefOid": sha, "statusCheckRollup": [],
         }
         self.state = {"tasks": {}}
         entry = github_bus.task_bus_entry(self.state, task_id)
@@ -103,6 +108,8 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
             if self.failure == "observe":
                 raise github_bus.GitHubBusOffline("observation unavailable")
             return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(self.observation), "")
+        if args[:4] == ["issue", "comment", str(self.number), "--repo"] and args[4] == self.REPO:
+            return subprocess.CompletedProcess(["gh", *args], 0, "", "")
         if args == self.ready_argv():
             if self.failure == "ready":
                 raise github_bus.GitHubBusError("ready failed")
@@ -110,10 +117,19 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
             return subprocess.CompletedProcess(["gh", *args], 0, "", "")
         self.fail(f"Unexpected GitHub create/edit/search/alternate call: {args}")
 
+    def comment_argv(self, sha: str | None = None):
+        target_sha = sha or self.task["candidate_sha"]
+        marker = github_bus.FULL_CI_APPROVAL_MARKER_FMT.format(pr=self.number, sha=target_sha)
+        body = (
+            f"{github_bus.COMMENT_MARKER}\n{marker}\n"
+            f"Approved same-SHA candidate `{target_sha[:12]}` for full CI."
+        )
+        return ["issue", "comment", str(self.number), "--repo", self.REPO, "--body", body]
+
     def view_argv(self):
         return [
             "pr", "view", str(self.number), "--repo", self.REPO, "--json",
-            "url,state,isDraft,headRefName,headRefOid,mergeStateStatus,mergeCommit,autoMergeRequest,statusCheckRollup",
+            "url,state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,mergedAt,autoMergeRequest,statusCheckRollup",
         ]
 
     def ready_argv(self):
@@ -135,11 +151,27 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
                 with self.subTest(task=case[0], cache=cache):
                     self.configure_case(case, cache)
                     self.assertTrue(self.upsert())
-                    self.assertEqual(self.calls, [self.view_argv(), self.ready_argv()])
+                    self.assertEqual(self.calls, [self.view_argv(), self.comment_argv(), self.ready_argv()])
                     self.assertEqual(self.state["tasks"][case[0]]["review_pr"], self.bound)
                     # A fresh observation on the next tick proves no redundant ready.
                     self.assertFalse(self.upsert())
-                    self.assertEqual(self.calls, [self.view_argv(), self.ready_argv(), self.view_argv()])
+                    self.assertEqual(self.calls, [self.view_argv(), self.comment_argv(), self.ready_argv(), self.view_argv()])
+
+    def test_unapproved_bound_candidate_stays_draft(self) -> None:
+        for status_value, reviewed_sha in (
+            ("review", None),
+            ("review", self.CASES[0][2]),
+            ("integrating", None),
+            ("integrating", "b" * 40),
+        ):
+            with self.subTest(status=status_value, reviewed_sha=reviewed_sha):
+                self.configure_case(self.CASES[0], "cold", draft=True)
+                self.task["status"] = status_value
+                self.task["reviewed_sha"] = reviewed_sha
+                self.assertTrue(self.upsert())
+                self.assertEqual(self.calls, [self.view_argv()])
+                self.assertTrue(self.observation["isDraft"])
+                self.assertTrue(self.state["tasks"][self.task["id"]]["pr_is_draft"])
 
     def test_already_ready_is_observed_without_mutation_even_with_identical_cache(self) -> None:
         for cache in ("cold", "warm"):
@@ -153,7 +185,7 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
     def test_bound_handoff_wins_over_stale_cached_pr(self) -> None:
         self.configure_case(self.CASES[0], "stale")
         self.assertTrue(self.upsert())
-        self.assertEqual(self.calls, [self.view_argv(), self.ready_argv()])
+        self.assertEqual(self.calls, [self.view_argv(), self.comment_argv(), self.ready_argv()])
         entry = self.state["tasks"][self.task["id"]]
         self.assertEqual(entry["review_pr"], self.bound)
         self.assertEqual(entry["last_review_hash"], "preserved stale metadata")
@@ -207,9 +239,25 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
                         self.upsert()
                     expected = [self.view_argv()]
                     if failure == "ready":
-                        expected.append(self.ready_argv())
+                        expected.extend([self.comment_argv(), self.ready_argv()])
                     self.assertEqual(self.calls, expected)
-                    self.assertEqual(self.state, before)
+                    if failure == "ready":
+                        # Attestation comment was already posted before ready failed, so
+                        # only full_ci_attested is recorded to avoid duplicate comments on retry.
+                        entry = self.state["tasks"][self.task["id"]]
+                        before_entry = before["tasks"][self.task["id"]]
+                        self.assertEqual(entry.get("review_pr"), before_entry.get("review_pr"))
+                        self.assertEqual(entry.get("last_review_hash"), before_entry.get("last_review_hash"))
+                        self.assertEqual(
+                            entry.get("full_ci_attested"),
+                            {
+                                "pr": self.number,
+                                "head_sha": self.task["candidate_sha"],
+                                "candidate_generation": str(self.task.get("candidate_generation") or ""),
+                            },
+                        )
+                    else:
+                        self.assertEqual(self.state, before)
                     self.assertEqual(self.task, original_task)
                     self.board.assert_not_called()
                     self.metadata.assert_not_called()
@@ -218,11 +266,15 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
                     self.observation = {
                         "url": self.task["pr_url"],
                         "state": "OPEN", "isDraft": True,
+                        "baseRefName": "dev",
                         "headRefOid": self.task["candidate_sha"],
                         "headRefName": self.task["candidate_branch"],
                     }
                     self.assertTrue(self.upsert())
-                    self.assertEqual(self.calls, expected + [self.view_argv(), self.ready_argv()])
+                    retry_expected = [self.view_argv(), self.ready_argv()]
+                    if failure != "ready":
+                        retry_expected.insert(1, self.comment_argv())
+                    self.assertEqual(self.calls, expected + retry_expected)
 
 
 class GitHubBusCommandTests(unittest.TestCase):
@@ -604,7 +656,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             mock.patch.object(
                 github_bus, "candidate_pr_observation",
                 return_value={
-                    "isDraft": True, "state": "OPEN",
+                    "isDraft": True, "state": "OPEN", "baseRefName": "dev",
                     "headRefOid": "abc123", "headRefName": "feature/lin-001",
                 },
             ),
@@ -612,7 +664,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             changed = github_bus.upsert_review_pr(config, bus_state, status, "ajoe734/pantheon", task)
 
         self.assertTrue(changed)
-        self.assertEqual(run_gh.call_count, 3)
+        self.assertEqual(run_gh.call_count, 2)
         args = run_gh.call_args_list[0].args[0]
         self.assertNotIn("--label", args)
         self.assertNotIn("--add-label", args)
@@ -621,7 +673,30 @@ class GitHubBusCommandTests(unittest.TestCase):
         metadata_args = run_gh.call_args_list[1].args[0]
         self.assertIn("--add-label", metadata_args)
         self.assertIn("--add-reviewer", metadata_args)
-        self.assertEqual(run_gh.call_args_list[2].args[0][:3], ["pr", "ready", "12"])
+        self.assertTrue(bus_state["tasks"]["LIN-001"]["pr_is_draft"])
+
+        # After same-SHA approval, the next outbound sync promotes draft -> ready.
+        approved_task = {**task, "status": "integrating", "reviewed_sha": "abc123"}
+        with (
+            mock.patch.object(github_bus, "branch_exists", return_value=True),
+            mock.patch.object(github_bus, "branch_has_diff", return_value=True),
+            mock.patch.object(github_bus, "build_template_body", return_value="body\n"),
+            mock.patch.object(github_bus, "run_gh") as approved_gh,
+            mock.patch.object(github_bus, "write_activity_log"),
+            mock.patch.object(
+                github_bus, "candidate_pr_observation",
+                return_value={
+                    "isDraft": True, "state": "OPEN", "baseRefName": "dev",
+                    "headRefOid": "abc123", "headRefName": "feature/lin-001",
+                },
+            ),
+        ):
+            promoted = github_bus.upsert_review_pr(
+                config, bus_state, status, "ajoe734/pantheon", approved_task
+            )
+        self.assertTrue(promoted)
+        self.assertEqual(approved_gh.call_args_list[-1].args[0][:3], ["pr", "ready", "12"])
+        self.assertFalse(bus_state["tasks"]["LIN-001"]["pr_is_draft"])
 
     def test_find_existing_pr_uses_exact_head_and_base(self) -> None:
         with mock.patch.object(github_bus, "gh_json", return_value=[]) as gh_json:
@@ -672,7 +747,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             mock.patch.object(
                 github_bus, "candidate_pr_observation",
                 return_value={
-                    "isDraft": False, "state": "OPEN",
+                    "isDraft": False, "state": "OPEN", "baseRefName": "dev",
                     "headRefOid": "abc123", "headRefName": "feature/lin-001",
                 },
             ),
@@ -3630,7 +3705,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             mock.patch.object(
                 github_bus, "candidate_pr_observation",
                 return_value={
-                    "isDraft": False, "state": "OPEN",
+                    "isDraft": False, "state": "OPEN", "baseRefName": "dev",
                     "headRefOid": "new-sha", "headRefName": "codex/lin-001-clean",
                 },
             ),
@@ -3686,8 +3761,8 @@ class GitHubBusCommandTests(unittest.TestCase):
             "headRefOid": "new-sha",
         }
         for bad_observation in (
-            {"headRefOid": "new-sha", "headRefName": "claude/other", "isDraft": True},
-            {"headRefOid": "9" * 40, "headRefName": "claude/t1", "isDraft": True},
+            {"headRefOid": "new-sha", "headRefName": "claude/other", "baseRefName": "dev", "isDraft": True},
+            {"headRefOid": "9" * 40, "headRefName": "claude/t1", "baseRefName": "dev", "isDraft": True},
         ):
             with self.subTest(bad_observation=bad_observation):
                 bus_state = {
@@ -3710,10 +3785,10 @@ class GitHubBusCommandTests(unittest.TestCase):
                     mock.patch.object(
                         github_bus, "candidate_pr_observation",
                         side_effect=[bad_observation, {
-                            "isDraft": False, "state": "OPEN",
+                            "isDraft": False, "state": "OPEN", "baseRefName": "dev",
                             "headRefOid": "new-sha", "headRefName": "claude/t1",
                         }, {
-                            "isDraft": False, "state": "OPEN",
+                            "isDraft": False, "state": "OPEN", "baseRefName": "dev",
                             "headRefOid": "new-sha", "headRefName": "claude/t1",
                         }],
                     ) as observation,
@@ -3778,7 +3853,7 @@ class GitHubBusCommandTests(unittest.TestCase):
             mock.patch.object(
                 github_bus, "candidate_pr_observation",
                 side_effect=[
-                    {"headRefOid": "new-sha", "headRefName": "claude/t1", "state": "OPEN", "isDraft": False},
+                    {"headRefOid": "new-sha", "headRefName": "claude/t1", "baseRefName": "dev", "state": "OPEN", "isDraft": False},
                     drifted,
                 ],
             ) as observation,
@@ -3822,7 +3897,7 @@ class GitHubBusCommandTests(unittest.TestCase):
                 },
             },
         }
-        matching = {"headRefOid": "new-sha", "headRefName": "claude/t1", "state": "OPEN", "isDraft": True}
+        matching = {"headRefOid": "new-sha", "headRefName": "claude/t1", "baseRefName": "dev", "state": "OPEN", "isDraft": True}
 
         with (
             mock.patch.object(github_bus, "branch_has_diff", return_value=True),
@@ -3873,12 +3948,12 @@ class GitHubBusCommandTests(unittest.TestCase):
             "headRefName": "claude/t1", "headRefOid": "new-sha",
         }
         confirmed = {
-            "isDraft": False, "state": "OPEN",
+            "isDraft": False, "state": "OPEN", "baseRefName": "dev",
             "headRefOid": "new-sha", "headRefName": "claude/t1",
         }
         for malformed in (
-            {"headRefOid": "new-sha", "headRefName": "claude/t1", "state": None, "isDraft": True},
-            {"headRefOid": "new-sha", "headRefName": "claude/t1", "state": "OPEN", "isDraft": "true"},
+            {"headRefOid": "new-sha", "headRefName": "claude/t1", "baseRefName": "dev", "state": None, "isDraft": True},
+            {"headRefOid": "new-sha", "headRefName": "claude/t1", "baseRefName": "dev", "state": "OPEN", "isDraft": "true"},
         ):
             with self.subTest(malformed=malformed):
                 bus_state = {
@@ -3934,13 +4009,13 @@ class GitHubBusCommandTests(unittest.TestCase):
             "headRefName": "claude/t1", "headRefOid": "new-sha",
         }
         confirmed = {
-            "isDraft": False, "state": "OPEN",
+            "isDraft": False, "state": "OPEN", "baseRefName": "dev",
             "headRefOid": "new-sha", "headRefName": "claude/t1",
         }
         for legitimate in (
-            {"headRefOid": "9" * 40, "headRefName": "claude/t1", "state": "OPEN", "isDraft": True},
-            {"headRefOid": "new-sha", "headRefName": "claude/other", "state": "OPEN", "isDraft": True},
-            {"headRefOid": "new-sha", "headRefName": "claude/t1", "state": "CLOSED", "isDraft": False},
+            {"headRefOid": "9" * 40, "headRefName": "claude/t1", "baseRefName": "dev", "state": "OPEN", "isDraft": True},
+            {"headRefOid": "new-sha", "headRefName": "claude/other", "baseRefName": "dev", "state": "OPEN", "isDraft": True},
+            {"headRefOid": "new-sha", "headRefName": "claude/t1", "baseRefName": "dev", "state": "CLOSED", "isDraft": False},
         ):
             with self.subTest(legitimate=legitimate):
                 bus_state = {
@@ -4066,6 +4141,126 @@ _ai_status_defaults = importlib.util.module_from_spec(_AI_STATUS_SPEC)
 _AI_STATUS_SPEC.loader.exec_module(_ai_status_defaults)
 
 
+PR4447_CI_RUN, PR4447_STUCK_JOB = 51483250121, 159101057588
+PR4447_TRUNK_RUN, PR4447_CI_INTEG_JOB = 51483250185, 159109722244
+
+
+def pr4447_reads(
+    repo: str, number: int, branch: str, head: str, *, unfinished_step: bool = False, sibling: str = "success",
+) -> dict[str, Any]:
+    """PR #4447 as GitHub reported it on 2026-12-24, reduced to the rows that
+    matter: the draft-stage runs it superseded, skipped jobs whose completion
+    is stamped before their start, and a finished run whose "Spec source
+    archive" job stayed in flight in every endpoint. The caller supplies the
+    PR's identity; run and job ids are the real ones.
+
+    `unfinished_step` leaves that job's last step in progress, which decides
+    the matter before the attempt's job list is read. `sibling` is the state
+    of the "CI (integration trunk)" run: "success" (what #4447 had), "queued"
+    (no check row yet) or "cancelled" (with nothing after it).
+    """
+    day = "2026-12-24T"
+    ci, trunk = ("CI", 259608992), ("CI (integration trunk)", 278133575)
+
+    def run(
+        run_id: int, workflow: tuple[str, int], created: str, updated: str,
+        conclusion: str | None, status: str = "completed",
+    ) -> dict[str, Any]:
+        return {
+            "id": run_id, "name": workflow[0], "workflow_id": workflow[1], "event": "pull_request",
+            "run_attempt": 1, "head_branch": branch, "head_sha": head, "pull_requests": [{"number": number}],
+            "created_at": day + created, "run_started_at": day + created, "updated_at": day + updated,
+            "status": status, "conclusion": conclusion,
+            "html_url": f"https://github.com/{repo}/actions/runs/{run_id}",
+        }
+
+    def row(
+        of: dict[str, Any], name: str, job_id: int, started: str, completed: str,
+        conclusion: str = "SUCCESS", status: str = "COMPLETED",
+    ) -> dict[str, Any]:
+        return {
+            "__typename": "CheckRun", "workflowName": of["name"], "name": name, "status": status,
+            "conclusion": conclusion, "startedAt": day + started, "completedAt": day + completed,
+            "detailsUrl": f"{of['html_url']}/job/{job_id}",
+        }
+
+    def job(check: dict[str, Any], created: str, *steps: tuple[int, str, str, str]) -> dict[str, Any]:
+        return {
+            "id": int(check["detailsUrl"].rsplit("/", 1)[1]), "run_id": PR4447_CI_RUN, "run_attempt": 1,
+            "head_sha": head, "head_branch": branch, "workflow_name": check["workflowName"],
+            "name": check["name"], "html_url": check["detailsUrl"], "status": check["status"].lower(),
+            "conclusion": check["conclusion"].lower(), "created_at": day + created,
+            "started_at": check["startedAt"], "completed_at": check["completedAt"],
+            "steps": [
+                {"number": step, "name": name, "status": "completed", "conclusion": "success",
+                 "started_at": day + started, "completed_at": day + completed}
+                for step, name, started, completed in steps
+            ],
+        }
+
+    old_ci = run(51482735655, ci, "01:28:48Z", "01:32:45Z", "cancelled")
+    draft = run(51482735698, trunk, "01:28:48Z", "01:32:24Z", "cancelled")
+    target = run(PR4447_CI_RUN, ci, "01:32:07Z", "01:39:13Z", "success")
+    if sibling == "success":
+        integration = run(PR4447_TRUNK_RUN, trunk, "01:32:07Z", "01:50:29Z", "success")
+        integration_rows = [
+            row(integration, "readonly-admin-root-failure-readback", 159100968649, "01:32:34Z", "01:32:24Z",
+                "SKIPPED"),
+            row(integration, "ci-integ", PR4447_CI_INTEG_JOB, "01:50:26Z", "01:50:28Z"),
+        ]
+    elif sibling == "queued":
+        integration = run(PR4447_TRUNK_RUN, trunk, "01:32:07Z", "01:32:07Z", None, status="queued")
+        integration_rows = []
+    elif sibling == "cancelled":
+        integration = run(PR4447_TRUNK_RUN, trunk, "01:32:07Z", "01:35:00Z", "cancelled")
+        integration_rows = [
+            row(integration, "ci-integ", PR4447_CI_INTEG_JOB, "01:32:10Z", "01:35:00Z", "CANCELLED"),
+        ]
+    else:
+        raise ValueError(sibling)
+    stuck = row(target, "Spec source archive", PR4447_STUCK_JOB, "01:32:51Z", "01:32:57Z", status="IN_PROGRESS")
+    skipped = row(target, "Dependency security", 159101059085, "01:32:45Z", "01:32:44Z", "SKIPPED")
+    commit_trailers = row(target, "Commit trailers", 159101059001, "01:32:45Z", "01:32:50Z")
+    runtime_mirror = row(target, "Runtime mirror guard", 159101059002, "01:32:45Z", "01:32:50Z")
+    smoke = row(target, "Smoke acceptance", 159104180045, "01:39:09Z", "01:39:12Z")
+    view = {
+        "url": f"https://github.com/{repo}/pull/{number}", "state": "OPEN", "isDraft": False,
+        "baseRefName": "dev", "headRefName": branch, "headRefOid": head, "mergeStateStatus": "CLEAN", "mergeCommit": None,
+        "statusCheckRollup": [
+            row(old_ci, "Spec source archive", 159099065743, "01:30:38Z", "01:30:48Z"),
+            row(old_ci, "Smoke acceptance", 159100968863, "01:32:41Z", "01:32:44Z", "FAILURE"),
+            row(draft, "lint", 159100609904, "01:31:51Z", "01:31:51Z", "SKIPPED"),
+            row(draft, "e2e", 159100609009, "01:31:51Z", "01:32:08Z", "CANCELLED"),
+            row(draft, "ci-integ (draft checkpoint)", 159100753555, "01:32:21Z", "01:32:23Z"),
+            stuck, skipped, commit_trailers, runtime_mirror, smoke, *integration_rows,
+        ],
+    }
+    stuck_job = job(
+        stuck, "01:32:45Z",
+        (1, "Set up job", "01:32:52Z", "01:32:52Z"),
+        (2, "Run actions/checkout@v4", "01:32:52Z", "01:32:55Z"),
+        (3, "Verify archived source specs", "01:32:55Z", "01:32:55Z"),
+        (6, "Post Run actions/checkout@v4", "01:32:55Z", "01:32:55Z"),
+        (7, "Complete job", "01:32:55Z", "01:32:56Z"),
+    )
+    jobs = [
+        stuck_job, job(skipped, "01:32:45Z"),
+        job(commit_trailers, "01:32:45Z", (1, "Set up job", "01:32:46Z", "01:32:47Z")),
+        job(runtime_mirror, "01:32:45Z", (1, "Set up job", "01:32:46Z", "01:32:47Z")),
+        job(smoke, "01:38:57Z", (1, "Set up job", "01:39:10Z", "01:39:11Z")),
+    ]
+    base = f"repos/{repo}/actions"
+    api: dict[str, Any] = {
+        f"{base}/runs/{PR4447_CI_RUN}": target,
+        f"{base}/jobs/{PR4447_STUCK_JOB}": stuck_job,
+    }
+    if unfinished_step:
+        stuck_job["steps"][-1].update(status="in_progress", conclusion=None, completed_at=None)
+    else:
+        api[f"{base}/runs/{PR4447_CI_RUN}/attempts/1/jobs?per_page=100"] = [{"total_count": len(jobs), "jobs": jobs}]
+    return {"view": view, "runs": [{"workflow_runs": [target, integration, draft, old_ci]}], "api": api}
+
+
 class SyncGitHubBusEntryPointTests(unittest.TestCase):
     """DEV-FIX-1992273A4B060926 F4: drive the real `sync_github_bus` entry
     point -- real `run_ai_status` candidate transactions through the actual
@@ -4119,12 +4314,19 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.status_path.write_text(json.dumps(state), encoding="utf-8")
 
         self.merge_calls: list[list[str]] = []
+        self.ready_calls: list[list[str]] = []
+        self.comment_calls: list[list[str]] = []
+        self.rerun_calls: list[list[str]] = []
+        self.cancel_calls: list[list[str]] = []
         self.merge_scripts: list[Any] = []
         self.view_scripts: dict[int, list[Any]] = {}
         self.list_scripts: dict[str, list[Any]] = {}
         self.review_scripts: dict[int, list[Any]] = {}
         self.ready_scripts: dict[int, list[Any]] = {}
+        self.rerun_scripts: dict[int, list[Any]] = {}
+        self.cancel_scripts: dict[int, list[Any]] = {}
         self.actions_scripts: dict[str, list[Any]] = {}
+        self._default_actions_runs: dict[str, list[dict[str, Any]]] = {}
         self.api_scripts: dict[str, list[Any]] = {}
         self.enterContext(mock.patch.object(github_bus, "run_gh_process", side_effect=self._gh_process))
         self.enterContext(mock.patch.object(github_bus, "upsert_review_pr", return_value=False))
@@ -4148,19 +4350,57 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-    @staticmethod
-    def observation(*, url: str, branch: str, head: str, ci: str) -> dict[str, Any]:
+    def observation(self, *, url: str, branch: str, head: str, ci: str) -> dict[str, Any]:
         if ci == "running":
             checks = [{"status": "IN_PROGRESS", "conclusion": None, "detailsUrl": "https://ci.example.invalid/1"}]
         elif ci == "success":
-            checks = [{"status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://ci.example.invalid/1"}]
+            repo = url.split("https://github.com/", 1)[1].split("/pull/", 1)[0] if "/pull/" in url else self.REPO
+            pr_num = int(url.rsplit("/pull/", 1)[1]) if "/pull/" in url else 0
+            ci_run_id = 990000 + pr_num * 2
+            integ_run_id = ci_run_id + 1
+            ci_url = f"https://github.com/{repo}/actions/runs/{ci_run_id}"
+            integ_url = f"https://github.com/{repo}/actions/runs/{integ_run_id}"
+            checks = [
+                {
+                    "__typename": "CheckRun", "workflowName": "CI", "name": name,
+                    "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "startedAt": "2026-12-15T00:01:00Z", "completedAt": "2026-12-15T00:02:00Z",
+                    "detailsUrl": f"{ci_url}/job/{job_id}",
+                }
+                for job_id, name in ((1, "Commit trailers"), (2, "Runtime mirror guard"), (3, "Smoke acceptance"))
+            ] + [{
+                "__typename": "CheckRun", "workflowName": "CI (integration trunk)", "name": "ci-integ",
+                "status": "COMPLETED", "conclusion": "SUCCESS",
+                "startedAt": "2026-12-15T00:01:00Z", "completedAt": "2026-12-15T00:05:00Z",
+                "detailsUrl": f"{integ_url}/job/4",
+            }]
+            runs = [
+                {
+                    "id": ci_run_id, "name": "CI", "workflow_id": 101, "event": "pull_request",
+                    "path": ".github/workflows/ci.yml", "run_attempt": 1,
+                    "head_branch": branch, "head_sha": head, "pull_requests": [{"number": pr_num}],
+                    "created_at": "2026-12-15T00:00:00Z", "updated_at": "2026-12-15T00:02:00Z",
+                    "status": "completed", "conclusion": "success", "html_url": ci_url,
+                },
+                {
+                    "id": integ_run_id, "name": "CI (integration trunk)", "workflow_id": 102, "event": "pull_request",
+                    "path": ".github/workflows/ci-integ.yml", "run_attempt": 1,
+                    "head_branch": branch, "head_sha": head, "pull_requests": [{"number": pr_num}],
+                    "created_at": "2026-12-15T00:00:00Z", "updated_at": "2026-12-15T00:05:00Z",
+                    "status": "completed", "conclusion": "success", "html_url": integ_url,
+                },
+            ]
+            existing = {r["id"]: r for r in self._default_actions_runs.get(head, [])}
+            for run in runs:
+                existing[run["id"]] = run
+            self._default_actions_runs[head] = list(existing.values())
         elif ci == "failure":
             checks = [{"status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://ci.example.invalid/1"}]
         else:
             raise ValueError(ci)
         return {
             "url": url, "state": "OPEN", "isDraft": False,
-            "headRefName": branch, "headRefOid": head,
+            "baseRefName": "dev", "headRefName": branch, "headRefOid": head,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": checks,
         }
@@ -4204,6 +4444,21 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self._assert_exhausted(self.api_scripts, path, "`gh api` for")
         self.api_scripts[path] = list(payloads)
 
+    def attempt_jobs(self, obs, run):
+        """Snapshot the Actions jobs separately before varying the PR rollup."""
+        jobs = [
+            {
+                "id": int(row["detailsUrl"].rsplit("/", 1)[1]), "name": row["name"],
+                "run_id": run["id"], "run_attempt": run["run_attempt"], "workflow_name": run["name"],
+                "started_at": row["startedAt"], "completed_at": row["completedAt"],
+                "head_branch": run["head_branch"], "head_sha": run["head_sha"],
+                "status": row["status"].lower(), "conclusion": row["conclusion"].lower(), "html_url": row["detailsUrl"],
+            }
+            for row in obs["statusCheckRollup"] if row["detailsUrl"].startswith(run["html_url"] + "/job/")
+        ]
+        path = f"repos/{self.REPO}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"
+        return path, [{"total_count": len(jobs), "jobs": jobs}]
+
     def _respond(self, args: list[str], payload: Any) -> subprocess.CompletedProcess[str]:
         if isinstance(payload, BaseException):
             raise payload
@@ -4231,7 +4486,33 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         if args[0] == "pr" and args[1] == "merge":
             self.merge_calls.append(list(args))
             return self._respond(args, self.merge_scripts.pop(0) if self.merge_scripts else None)
+        if args[0] == "issue" and args[1] == "comment":
+            self.comment_calls.append(list(args))
+            return self._respond(args, None)
+        if (
+            args[:3] == ["api", "--method", "POST"]
+            and "/actions/runs/" in args[3]
+            and (args[3].endswith("/rerun-failed-jobs") or args[3].endswith("/rerun"))
+        ):
+            self.rerun_calls.append(list(args))
+            run_id = int(args[3].split("/actions/runs/", 1)[1].split("/", 1)[0])
+            script = self.rerun_scripts.get(run_id)
+            if script:
+                return self._respond(args, script.pop(0))
+            return self._respond(args, {})
+        if (
+            args[:3] == ["api", "--method", "POST"]
+            and "/actions/runs/" in args[3]
+            and args[3].endswith("/cancel")
+        ):
+            self.cancel_calls.append(list(args))
+            run_id = int(args[3].split("/actions/runs/", 1)[1].split("/", 1)[0])
+            script = self.cancel_scripts.get(run_id)
+            if script:
+                return self._respond(args, script.pop(0))
+            return self._respond(args, {})
         if args[0] == "pr" and args[1] == "ready":
+            self.ready_calls.append(list(args))
             number = int(args[2])
             script = self.ready_scripts.get(number)
             if not script:
@@ -4251,10 +4532,12 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         if args[0] == "api" and "/actions/runs?head_sha=" in args[1]:
             head = args[1].split("head_sha=", 1)[1].split("&", 1)[0]
             script = self.actions_scripts.get(head)
-            if not script:
-                raise AssertionError(f"unscripted `gh api .../actions/runs?head_sha=` for {head}: {args}")
-            payload = script.pop(0)
-            return self._respond(args, payload)
+            if script:
+                payload = script.pop(0)
+                return self._respond(args, payload)
+            if head in self._default_actions_runs:
+                return self._respond(args, [{"workflow_runs": copy.deepcopy(self._default_actions_runs[head])}])
+            raise AssertionError(f"unscripted `gh api .../actions/runs?head_sha=` for {head}: {args}")
         if args[0] == "api" and self.api_scripts.get(args[1]):
             return self._respond(args, self.api_scripts[args[1]].pop(0))
         raise AssertionError(f"unexpected `gh` call in this fixture: {args}")
@@ -4309,8 +4592,9 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         }
         t3 = {
             **base_task("SHA-DRIFT-NOT-TRUSTED"),
+            "status": "review",
             "candidate_sha": self.SHA3, "candidate_branch": "codex/drift-003", "pr_url": pr503,
-            "reviewed_sha": self.SHA3,
+            "reviewed_sha": "",
         }
         self.write_tasks([t1, t2, t3])
 
@@ -4438,22 +4722,41 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         def actions_linked_observation() -> dict[str, Any]:
             return {
                 "url": pr701, "state": "OPEN", "isDraft": False,
-                "headRefName": "codex/actions-fail", "headRefOid": self.SHA1,
+                "baseRefName": "dev", "headRefName": "codex/actions-fail", "headRefOid": self.SHA1,
                 "mergeStateStatus": "CLEAN", "mergeCommit": None,
-                "statusCheckRollup": [{
+                "statusCheckRollup": [
+                    {
+                        "workflowName": "CI", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+                        "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/{jid}",
+                    }
+                    for jid, name in ((10, "Commit trailers"), (11, "Runtime mirror guard"), (12, "Smoke acceptance"))
+                ] + [{
+                    "workflowName": "CI (integration trunk)", "name": "ci-integ",
                     "status": "COMPLETED", "conclusion": "SUCCESS",
-                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/10",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/2/job/20",
                 }],
             }
 
-        run1_success = [{"workflow_runs": [{
-            "id": 1, "workflow_id": 7, "event": "pull_request",
-            "head_branch": "codex/actions-fail", "head_sha": self.SHA1,
-            "pull_requests": [{"number": 701}],
-            "created_at": "2026-12-15T00:00:00Z",
-            "status": "completed", "conclusion": "success",
-            "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
-        }]}]
+        run1_success = [{"workflow_runs": [
+            {
+                "id": 1, "name": "CI", "workflow_id": 7, "path": ".github/workflows/ci.yml",
+                "event": "pull_request",
+                "head_branch": "codex/actions-fail", "head_sha": self.SHA1,
+                "pull_requests": [{"number": 701}],
+                "created_at": "2026-12-15T00:00:00Z",
+                "status": "completed", "conclusion": "success",
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
+            },
+            {
+                "id": 2, "name": "CI (integration trunk)", "workflow_id": 8,
+                "path": ".github/workflows/ci-integ.yml", "event": "pull_request",
+                "head_branch": "codex/actions-fail", "head_sha": self.SHA1,
+                "pull_requests": [{"number": 701}],
+                "created_at": "2026-12-15T00:00:00Z",
+                "status": "completed", "conclusion": "success",
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/2",
+            },
+        ]}]
         actions_404 = subprocess.CompletedProcess(["gh"], 1, "", "HTTP 404 fake@example.invalid")
 
         ok2 = self.observation(url=pr702, branch="codex/unrelated", head=self.SHA2, ci="success")
@@ -4544,22 +4847,41 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         def actions_linked_observation() -> dict[str, Any]:
             return {
                 "url": pr701, "state": "OPEN", "isDraft": False,
-                "headRefName": "codex/actions-fail-once", "headRefOid": self.SHA1,
+                "baseRefName": "dev", "headRefName": "codex/actions-fail-once", "headRefOid": self.SHA1,
                 "mergeStateStatus": "CLEAN", "mergeCommit": None,
-                "statusCheckRollup": [{
+                "statusCheckRollup": [
+                    {
+                        "workflowName": "CI", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+                        "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/{jid}",
+                    }
+                    for jid, name in ((10, "Commit trailers"), (11, "Runtime mirror guard"), (12, "Smoke acceptance"))
+                ] + [{
+                    "workflowName": "CI (integration trunk)", "name": "ci-integ",
                     "status": "COMPLETED", "conclusion": "SUCCESS",
-                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/10",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/2/job/20",
                 }],
             }
 
-        run1_success = [{"workflow_runs": [{
-            "id": 1, "workflow_id": 7, "event": "pull_request",
-            "head_branch": "codex/actions-fail-once", "head_sha": self.SHA1,
-            "pull_requests": [{"number": 701}],
-            "created_at": "2026-12-15T00:00:00Z",
-            "status": "completed", "conclusion": "success",
-            "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
-        }]}]
+        run1_success = [{"workflow_runs": [
+            {
+                "id": 1, "name": "CI", "workflow_id": 7, "path": ".github/workflows/ci.yml",
+                "event": "pull_request",
+                "head_branch": "codex/actions-fail-once", "head_sha": self.SHA1,
+                "pull_requests": [{"number": 701}],
+                "created_at": "2026-12-15T00:00:00Z",
+                "status": "completed", "conclusion": "success",
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
+            },
+            {
+                "id": 2, "name": "CI (integration trunk)", "workflow_id": 8,
+                "path": ".github/workflows/ci-integ.yml", "event": "pull_request",
+                "head_branch": "codex/actions-fail-once", "head_sha": self.SHA1,
+                "pull_requests": [{"number": 701}],
+                "created_at": "2026-12-15T00:00:00Z",
+                "status": "completed", "conclusion": "success",
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/2",
+            },
+        ]}]
         actions_404 = subprocess.CompletedProcess(["gh"], 1, "", "HTTP 404 fake@example.invalid")
 
         ok2 = self.observation(url=pr702, branch="codex/unrelated-2", head=self.SHA2, ci="success")
@@ -4648,23 +4970,42 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         def actions_linked_observation() -> dict[str, Any]:
             return {
                 "url": pr701, "state": "OPEN", "isDraft": False,
-                "headRefName": "codex/foreign-head-once", "headRefOid": self.SHA1,
+                "baseRefName": "dev", "headRefName": "codex/foreign-head-once", "headRefOid": self.SHA1,
                 "mergeStateStatus": "CLEAN", "mergeCommit": None,
-                "statusCheckRollup": [{
+                "statusCheckRollup": [
+                    {
+                        "workflowName": "CI", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+                        "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/{jid}",
+                    }
+                    for jid, name in ((10, "Commit trailers"), (11, "Runtime mirror guard"), (12, "Smoke acceptance"))
+                ] + [{
+                    "workflowName": "CI (integration trunk)", "name": "ci-integ",
                     "status": "COMPLETED", "conclusion": "SUCCESS",
-                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/10",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/2/job/20",
                 }],
             }
 
         def run1(head_sha: str) -> list[dict[str, Any]]:
-            return [{"workflow_runs": [{
-                "id": 1, "workflow_id": 7, "event": "pull_request",
-                "head_branch": "codex/foreign-head-once", "head_sha": head_sha,
-                "pull_requests": [{"number": 701}],
-                "created_at": "2026-12-15T00:00:00Z",
-                "status": "completed", "conclusion": "success",
-                "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
-            }]}]
+            return [{"workflow_runs": [
+                {
+                    "id": 1, "name": "CI", "workflow_id": 7, "path": ".github/workflows/ci.yml",
+                    "event": "pull_request",
+                    "head_branch": "codex/foreign-head-once", "head_sha": head_sha,
+                    "pull_requests": [{"number": 701}],
+                    "created_at": "2026-12-15T00:00:00Z",
+                    "status": "completed", "conclusion": "success",
+                    "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
+                },
+                {
+                    "id": 2, "name": "CI (integration trunk)", "workflow_id": 8,
+                    "path": ".github/workflows/ci-integ.yml", "event": "pull_request",
+                    "head_branch": "codex/foreign-head-once", "head_sha": head_sha,
+                    "pull_requests": [{"number": 701}],
+                    "created_at": "2026-12-15T00:00:00Z",
+                    "status": "completed", "conclusion": "success",
+                    "html_url": f"https://github.com/{self.REPO}/actions/runs/2",
+                },
+            ]}]
         foreign_run = run1(self.DRIFT_SHA)
         genuine_run = run1(self.SHA1)
 
@@ -4767,23 +5108,42 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         def linked_observation() -> dict[str, Any]:
             return {
                 "url": pr701, "state": "OPEN", "isDraft": False,
-                "headRefName": "codex/outbound-foreign-head", "headRefOid": self.SHA1,
+                "baseRefName": "dev", "headRefName": "codex/outbound-foreign-head", "headRefOid": self.SHA1,
                 "mergeStateStatus": "CLEAN", "mergeCommit": None,
-                "statusCheckRollup": [{
+                "statusCheckRollup": [
+                    {
+                        "workflowName": "CI", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+                        "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/{jid}",
+                    }
+                    for jid, name in ((10, "Commit trailers"), (11, "Runtime mirror guard"), (12, "Smoke acceptance"))
+                ] + [{
+                    "workflowName": "CI (integration trunk)", "name": "ci-integ",
                     "status": "COMPLETED", "conclusion": "SUCCESS",
-                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/1/job/10",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/2/job/20",
                 }],
             }
 
         def run1(head_sha: str) -> list[dict[str, Any]]:
-            return [{"workflow_runs": [{
-                "id": 1, "workflow_id": 7, "event": "pull_request",
-                "head_branch": "codex/outbound-foreign-head", "head_sha": head_sha,
-                "pull_requests": [{"number": 701}],
-                "created_at": "2026-12-15T00:00:00Z",
-                "status": "completed", "conclusion": "success",
-                "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
-            }]}]
+            return [{"workflow_runs": [
+                {
+                    "id": 1, "name": "CI", "workflow_id": 7, "path": ".github/workflows/ci.yml",
+                    "event": "pull_request",
+                    "head_branch": "codex/outbound-foreign-head", "head_sha": head_sha,
+                    "pull_requests": [{"number": 701}],
+                    "created_at": "2026-12-15T00:00:00Z",
+                    "status": "completed", "conclusion": "success",
+                    "html_url": f"https://github.com/{self.REPO}/actions/runs/1",
+                },
+                {
+                    "id": 2, "name": "CI (integration trunk)", "workflow_id": 8,
+                    "path": ".github/workflows/ci-integ.yml", "event": "pull_request",
+                    "head_branch": "codex/outbound-foreign-head", "head_sha": head_sha,
+                    "pull_requests": [{"number": 701}],
+                    "created_at": "2026-12-15T00:00:00Z",
+                    "status": "completed", "conclusion": "success",
+                    "html_url": f"https://github.com/{self.REPO}/actions/runs/2",
+                },
+            ]}]
         foreign_run = run1(self.DRIFT_SHA)
         genuine_run = run1(self.SHA1)
         healthy2 = self.observation(url=pr702, branch="codex/unrelated-healthy", head=self.SHA2, ci="success")
@@ -5197,7 +5557,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
 
         null_head = {
             "url": pr1, "state": "OPEN", "isDraft": False,
-            "headRefName": "claude/t1", "headRefOid": "",
+            "baseRefName": "dev", "headRefName": "claude/t1", "headRefOid": "",
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [
                 {"status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://ci.example.invalid/1"}
@@ -5461,7 +5821,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         }
         null_state_view = {
             "url": pr77, "state": None, "isDraft": False,
-            "headRefName": "claude/t1", "headRefOid": self.SHA1,
+            "baseRefName": "dev", "headRefName": "claude/t1", "headRefOid": self.SHA1,
             "mergeStateStatus": "CLEAN", "mergeCommit": None, "statusCheckRollup": [],
         }
         healthy = self.observation(url=pr602, branch="codex/unrelated-healthy-3", head=self.SHA2, ci="success")
@@ -5644,7 +6004,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
 
         checkpoint_only = {
             "url": pr1, "state": "OPEN", "isDraft": False,
-            "headRefName": "codex/draft-checkpoint-only", "headRefOid": self.SHA1,
+            "baseRefName": "dev", "headRefName": "codex/draft-checkpoint-only", "headRefOid": self.SHA1,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [{
                 "name": "ci-integ (draft checkpoint)", "workflowName": "CI (integration trunk)",
@@ -5664,17 +6024,12 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.assertEqual(self.merge_calls, [merge602])
         self.assertNotIn(merge1, self.merge_calls)
 
-        # Round 2: the real `ci-integ` aggregate check has now reported --
-        # only then is success recorded and a merge requested, exactly once.
-        full_ci = {
-            "url": pr1, "state": "OPEN", "isDraft": False,
-            "headRefName": "codex/draft-checkpoint-only", "headRefOid": self.SHA1,
-            "mergeStateStatus": "CLEAN", "mergeCommit": None,
-            "statusCheckRollup": [{
-                "name": "ci-integ", "workflowName": "CI (integration trunk)",
-                "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "",
-            }],
-        }
+        # Round 2: the real four required checks have now reported with
+        # matching workflow provenance -- only then is success recorded and a
+        # merge requested, exactly once.
+        full_ci = self.observation(
+            url=pr1, branch="codex/draft-checkpoint-only", head=self.SHA1, ci="success",
+        )
         self.queue_view(1, full_ci, full_ci, full_ci)
         self.queue_view(602, healthy, healthy)
         self.assertTrue(self.sync())
@@ -5744,7 +6099,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         }
         null_state_view = {
             "url": pr77, "state": None, "isDraft": False,
-            "headRefName": "claude/t1", "headRefOid": self.SHA1,
+            "baseRefName": "dev", "headRefName": "claude/t1", "headRefOid": self.SHA1,
             "mergeStateStatus": "CLEAN", "mergeCommit": None, "statusCheckRollup": [],
         }
         resolved_row = {
@@ -6142,7 +6497,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         def observation_with_null_state() -> dict[str, Any]:
             return {
                 "url": pr801, "state": None, "isDraft": False,
-                "headRefName": "codex/null-state-001", "headRefOid": self.SHA1,
+                "baseRefName": "dev", "headRefName": "codex/null-state-001", "headRefOid": self.SHA1,
                 "mergeStateStatus": "CLEAN", "mergeCommit": None, "statusCheckRollup": [],
             }
 
@@ -6286,7 +6641,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
 
         mixed_view = {
             "url": pr_mixed, "state": "OPEN", "isDraft": False,
-            "headRefName": "gemini/sr-live-driver-001-dev", "headRefOid": self.SHA1,
+            "baseRefName": "dev", "headRefName": "gemini/sr-live-driver-001-dev", "headRefOid": self.SHA1,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [
                 {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
@@ -6301,15 +6656,24 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
                 {"workflowName": "CI", "name": "Change scope", "status": "COMPLETED",
                  "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
                  "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036230"},
+                {"workflowName": "CI", "name": "Commit trailers", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036231"},
+                {"workflowName": "CI", "name": "Runtime mirror guard", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036232"},
+                {"workflowName": "CI", "name": "Smoke acceptance", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036233"},
             ],
         }
         mixed_runs = [{"workflow_runs": [
-            {"id": 49410748333, "workflow_id": 278133575, "event": "pull_request",
+            {"id": 49410748333, "name": "CI (integration trunk)", "workflow_id": 278133575, "event": "pull_request",
              "head_branch": "gemini/sr-live-driver-001-dev", "head_sha": self.SHA1,
              "pull_requests": [{"number": 3894}], "created_at": "2026-12-14T22:38:07Z",
              "status": "completed", "conclusion": "success",
              "html_url": f"https://github.com/{self.REPO}/actions/runs/49410748333"},
-            {"id": 49410748352, "workflow_id": 259608992, "event": "pull_request",
+            {"id": 49410748352, "name": "CI", "workflow_id": 259608992, "event": "pull_request",
              "head_branch": "gemini/sr-live-driver-001-dev", "head_sha": self.SHA1,
              "pull_requests": [{"number": 3894}], "created_at": "2026-12-14T22:38:07Z",
              "status": "completed", "conclusion": "success",
@@ -6328,7 +6692,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
 
         foreign_only_view = {
             "url": pr_foreign_only, "state": "OPEN", "isDraft": False,
-            "headRefName": "gemini/foreign-only", "headRefOid": self.SHA2,
+            "baseRefName": "dev", "headRefName": "gemini/foreign-only", "headRefOid": self.SHA2,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [
                 {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
@@ -6346,7 +6710,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
 
         same_fail_view = {
             "url": pr_same_fail, "state": "OPEN", "isDraft": False,
-            "headRefName": "gemini/same-fail", "headRefOid": self.SHA3,
+            "baseRefName": "dev", "headRefName": "gemini/same-fail", "headRefOid": self.SHA3,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [
                 {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
@@ -6427,7 +6791,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         check_conclusion = same_ci_conclusion.upper() if same_ci_conclusion is not None else None
         view = {
             "url": pr_url, "state": "OPEN", "isDraft": False,
-            "headRefName": branch, "headRefOid": head,
+            "baseRefName": "dev", "headRefName": branch, "headRefOid": head,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [
                 {"workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
@@ -6442,15 +6806,24 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
                 {"workflowName": "CI", "name": "Change scope", "status": "COMPLETED",
                  "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
                  "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036230"},
+                {"workflowName": "CI", "name": "Commit trailers", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036231"},
+                {"workflowName": "CI", "name": "Runtime mirror guard", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036232"},
+                {"workflowName": "CI", "name": "Smoke acceptance", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-12-14T22:45:31Z",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/49410748352/job/152085036233"},
             ],
         }
         runs = [{"workflow_runs": [
-            {"id": 49410748333, "workflow_id": 278133575, "event": "pull_request",
+            {"id": 49410748333, "name": "CI (integration trunk)", "workflow_id": 278133575, "event": "pull_request",
              "head_branch": branch, "head_sha": head,
              "pull_requests": [{"number": 3894}], "created_at": "2026-12-14T22:38:07Z",
              "status": same_ci_status, "conclusion": same_ci_conclusion,
              "html_url": f"https://github.com/{self.REPO}/actions/runs/49410748333"},
-            {"id": 49410748352, "workflow_id": 259608992, "event": "pull_request",
+            {"id": 49410748352, "name": "CI", "workflow_id": 259608992, "event": "pull_request",
              "head_branch": branch, "head_sha": head,
              "pull_requests": [{"number": 3894}], "created_at": "2026-12-14T22:38:07Z",
              "status": "completed", "conclusion": "success",
@@ -6549,92 +6922,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.assertEqual(self.actions_scripts, {head: []})
 
     PR4447_HEAD = "95fbf014d44f1eb7c96f0c3d6c2b6116bcb6417f"
-    PR4447_JOB = 159101057588
-
-    def _pr4447(self) -> dict[str, Any]:
-        """PR #4447 as GitHub reported it on 2026-12-24, reduced to the rows
-        that matter: the draft-stage runs it superseded, skipped jobs whose
-        completion is stamped before their start, and a finished run whose
-        "Spec source archive" job stayed in flight in every endpoint."""
-        head, branch, day = self.PR4447_HEAD, "gemini2/sr-accept-001-dev-11", "2026-12-24T"
-        ci, trunk = ("CI", 259608992), ("CI (integration trunk)", 278133575)
-
-        def run(run_id: int, workflow: tuple[str, int], created: str, updated: str, conclusion: str) -> dict[str, Any]:
-            return {
-                "id": run_id, "name": workflow[0], "workflow_id": workflow[1], "event": "pull_request",
-                "run_attempt": 1, "head_branch": branch, "head_sha": head, "pull_requests": [{"number": 4447}],
-                "created_at": day + created, "run_started_at": day + created, "updated_at": day + updated,
-                "status": "completed", "conclusion": conclusion,
-                "html_url": f"https://github.com/{self.REPO}/actions/runs/{run_id}",
-            }
-
-        def row(
-            of: dict[str, Any], name: str, job_id: int, started: str, completed: str,
-            conclusion: str = "SUCCESS", status: str = "COMPLETED",
-        ) -> dict[str, Any]:
-            return {
-                "__typename": "CheckRun", "workflowName": of["name"], "name": name, "status": status,
-                "conclusion": conclusion, "startedAt": day + started, "completedAt": day + completed,
-                "detailsUrl": f"{of['html_url']}/job/{job_id}",
-            }
-
-        def job(check: dict[str, Any], created: str, *steps: tuple[int, str, str, str]) -> dict[str, Any]:
-            return {
-                "id": int(check["detailsUrl"].rsplit("/", 1)[1]), "run_id": target["id"], "run_attempt": 1,
-                "head_sha": head, "head_branch": branch, "workflow_name": check["workflowName"],
-                "name": check["name"], "html_url": check["detailsUrl"], "status": check["status"].lower(),
-                "conclusion": check["conclusion"].lower(), "created_at": day + created,
-                "started_at": check["startedAt"], "completed_at": check["completedAt"],
-                "steps": [
-                    {"number": number, "name": name, "status": "completed", "conclusion": "success",
-                     "started_at": day + started, "completed_at": day + completed}
-                    for number, name, started, completed in steps
-                ],
-            }
-
-        old_ci = run(51482735655, ci, "01:28:48Z", "01:32:45Z", "cancelled")
-        draft = run(51482735698, trunk, "01:28:48Z", "01:32:24Z", "cancelled")
-        target = run(51483250121, ci, "01:32:07Z", "01:39:13Z", "success")
-        integration = run(51483250185, trunk, "01:32:07Z", "01:50:29Z", "success")
-        stuck = row(target, "Spec source archive", self.PR4447_JOB, "01:32:51Z", "01:32:57Z", status="IN_PROGRESS")
-        skipped = row(target, "Dependency security", 159101059085, "01:32:45Z", "01:32:44Z", "SKIPPED")
-        smoke = row(target, "Smoke acceptance", 159104180045, "01:39:09Z", "01:39:12Z")
-        view = {
-            "url": f"https://github.com/{self.REPO}/pull/4447", "state": "OPEN", "isDraft": False,
-            "headRefName": branch, "headRefOid": head, "mergeStateStatus": "CLEAN", "mergeCommit": None,
-            "statusCheckRollup": [
-                row(old_ci, "Spec source archive", 159099065743, "01:30:38Z", "01:30:48Z"),
-                row(old_ci, "Smoke acceptance", 159100968863, "01:32:41Z", "01:32:44Z", "FAILURE"),
-                row(draft, "lint", 159100609904, "01:31:51Z", "01:31:51Z", "SKIPPED"),
-                row(draft, "e2e", 159100609009, "01:31:51Z", "01:32:08Z", "CANCELLED"),
-                row(draft, "ci-integ (draft checkpoint)", 159100753555, "01:32:21Z", "01:32:23Z"),
-                stuck, skipped, smoke,
-                row(integration, "readonly-admin-root-failure-readback", 159100968649, "01:32:34Z", "01:32:24Z",
-                    "SKIPPED"),
-                row(integration, "ci-integ", 159109722244, "01:50:26Z", "01:50:28Z"),
-            ],
-        }
-        stuck_job = job(
-            stuck, "01:32:45Z",
-            (1, "Set up job", "01:32:52Z", "01:32:52Z"),
-            (2, "Run actions/checkout@v4", "01:32:52Z", "01:32:55Z"),
-            (3, "Verify archived source specs", "01:32:55Z", "01:32:55Z"),
-            (6, "Post Run actions/checkout@v4", "01:32:55Z", "01:32:55Z"),
-            (7, "Complete job", "01:32:55Z", "01:32:56Z"),
-        )
-        jobs = [
-            stuck_job, job(skipped, "01:32:45Z"),
-            job(smoke, "01:38:57Z", (1, "Set up job", "01:39:10Z", "01:39:11Z")),
-        ]
-        base = f"repos/{self.REPO}/actions"
-        return {
-            "view": view, "runs": [{"workflow_runs": [target, integration, draft, old_ci]}],
-            "api": {
-                f"{base}/runs/51483250121": target,
-                f"{base}/jobs/{self.PR4447_JOB}": stuck_job,
-                f"{base}/runs/51483250121/attempts/1/jobs?per_page=100": [{"total_count": len(jobs), "jobs": jobs}],
-            },
-        }
+    PR4447_BRANCH = "gemini2/sr-accept-001-dev-11"
 
     def _queue_pr4447(self, pr: dict[str, Any], reads: int) -> None:
         self.queue_view(4447, *[pr["view"]] * reads)
@@ -6649,7 +6937,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
             "depends_on": [], "artifacts": [], "acceptance": [],
             "next": "candidate under review", "last_update": "2026-12-24T01:53:46Z",
             "candidate_generation": "gen-1", "candidate_sha": self.PR4447_HEAD,
-            "candidate_branch": "gemini2/sr-accept-001-dev-11",
+            "candidate_branch": self.PR4447_BRANCH,
             "pr_url": f"https://github.com/{self.REPO}/pull/4447", "reviewed_sha": self.PR4447_HEAD,
         }])
 
@@ -6662,7 +6950,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         prove it finished: round one records success and asks for one merge,
         round two writes nothing."""
         self._write_pr4447_task()
-        pr = self._pr4447()
+        pr = pr4447_reads(self.REPO, 4447, self.PR4447_BRANCH, self.PR4447_HEAD)
         with mock.patch.object(github_bus, "run_ai_status", wraps=github_bus.run_ai_status) as write:
             # Two reconciliation passes plus the auto-merge re-read.
             self._queue_pr4447(pr, 3)
@@ -6678,7 +6966,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.assertEqual(self.merge_calls, [["pr", "merge", "4447", "--repo", self.REPO, "--auto", "--squash"]])
         self.assertEqual(self._job_row_logs(), [
             "PR #4447 has check rows in flight with a passing conclusion: run 51483250121 "
-            f"job {self.PR4447_JOB} settled, stuck_job_status_with_completed_run_and_steps",
+            f"job {PR4447_STUCK_JOB} settled, stuck_job_status_with_completed_run_and_steps",
         ])
         self.assertFalse(any(self.api_scripts.values()) or any(self.view_scripts.values()))
 
@@ -6686,11 +6974,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         """DEV-FIX-E470FC841BC83344: the same reads with one step unfinished.
         Nothing is settled or merged, and the reason is logged only once."""
         self._write_pr4447_task()
-        pr = self._pr4447()
-        job_path = f"repos/{self.REPO}/actions/jobs/{self.PR4447_JOB}"
-        pr["api"][job_path]["steps"][-1].update(status="in_progress", conclusion=None)
-        # The unfinished step already decides, so the attempt's job list is never read.
-        del pr["api"][f"repos/{self.REPO}/actions/runs/51483250121/attempts/1/jobs?per_page=100"]
+        pr = pr4447_reads(self.REPO, 4447, self.PR4447_BRANCH, self.PR4447_HEAD, unfinished_step=True)
         for expected_change in (True, False):
             self._queue_pr4447(pr, 2)
             self.assertEqual(self.sync(), expected_change)
@@ -6698,7 +6982,7 @@ class SyncGitHubBusEntryPointTests(unittest.TestCase):
         self.assertEqual(self.merge_calls, [])
         self.assertEqual(self._job_row_logs(), [
             "PR #4447 has check rows in flight with a passing conclusion: run 51483250121 "
-            f"job {self.PR4447_JOB} kept, unresolved_job_status_conflict (source_conflict_steps)",
+            f"job {PR4447_STUCK_JOB} kept, unresolved_job_status_conflict (source_conflict_steps)",
         ])
 
     def test_multi_round_sync_same_branch_failure_not_masked_by_foreign_success(self) -> None:
@@ -8714,98 +8998,6 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
             if row.get("task_id") == task_id and row.get("type") == "note"
         ]
 
-    def _deidentified_live_4447_shape(self, *, unfinished_step: bool) -> dict[str, Any]:
-        """De-identified copy of the real PR #4447 observation shape."""
-        head, branch, day = self.SHA1, self.BRANCH, "2026-12-24T"
-        ci, trunk = ("CI", 101), ("CI (integration trunk)", 102)
-        pr_number = 5001
-        stuck_job_id = 3001
-
-        def run(run_id: int, workflow: tuple[str, int], created: str, updated: str, conclusion: str) -> dict[str, Any]:
-            return {
-                "id": run_id, "name": workflow[0], "workflow_id": workflow[1], "event": "pull_request",
-                "run_attempt": 1, "head_branch": branch, "head_sha": head,
-                "pull_requests": [{"number": pr_number}],
-                "created_at": day + created, "run_started_at": day + created, "updated_at": day + updated,
-                "status": "completed", "conclusion": conclusion,
-                "html_url": f"https://github.com/{self.REPO}/actions/runs/{run_id}",
-            }
-
-        def row(
-            of: dict[str, Any], name: str, job_id: int, started: str, completed: str,
-            conclusion: str = "SUCCESS", status: str = "COMPLETED",
-        ) -> dict[str, Any]:
-            return {
-                "__typename": "CheckRun", "workflowName": of["name"], "name": name, "status": status,
-                "conclusion": conclusion, "startedAt": day + started, "completedAt": day + completed,
-                "detailsUrl": f"{of['html_url']}/job/{job_id}",
-            }
-
-        def job(check: dict[str, Any], created: str, *steps: tuple[int, str, str, str, str, str]) -> dict[str, Any]:
-            return {
-                "id": int(check["detailsUrl"].rsplit("/", 1)[1]),
-                "run_id": int(check["detailsUrl"].split("/runs/")[1].split("/")[0]),
-                "run_attempt": 1, "head_sha": head, "head_branch": branch,
-                "workflow_name": check["workflowName"], "name": check["name"],
-                "html_url": check["detailsUrl"], "status": check["status"].lower(),
-                "conclusion": check["conclusion"].lower(), "created_at": day + created,
-                "started_at": check["startedAt"], "completed_at": check["completedAt"],
-                "steps": [
-                    {
-                        "number": number, "name": name, "status": st, "conclusion": co,
-                        "started_at": day + started, "completed_at": (day + completed) if completed else None,
-                    }
-                    for number, name, st, co, started, completed in steps
-                ],
-            }
-
-        old_ci = run(8001, ci, "01:28:48Z", "01:32:45Z", "cancelled")
-        draft = run(8002, trunk, "01:28:48Z", "01:32:24Z", "cancelled")
-        target = run(9001, ci, "01:32:07Z", "01:39:13Z", "success")
-        integration = run(9002, trunk, "01:32:07Z", "01:50:29Z", "success")
-        stuck = row(target, "Spec source archive", stuck_job_id, "01:32:51Z", "01:32:57Z", status="IN_PROGRESS")
-        skipped = row(target, "Dependency security", 3002, "01:32:45Z", "01:32:44Z", "SKIPPED")
-        smoke = row(target, "Smoke acceptance", 3003, "01:39:09Z", "01:39:12Z")
-        view = {
-            "url": f"https://github.com/{self.REPO}/pull/{pr_number}",
-            "state": "OPEN", "isDraft": False, "headRefName": branch, "headRefOid": head,
-            "mergeStateStatus": "CLEAN", "mergeCommit": None,
-            "statusCheckRollup": [
-                row(old_ci, "Spec source archive", 2001, "01:30:38Z", "01:30:48Z"),
-                row(old_ci, "Smoke acceptance", 2002, "01:32:41Z", "01:32:44Z", "FAILURE"),
-                row(draft, "lint", 2003, "01:31:51Z", "01:31:51Z", "SKIPPED"),
-                row(draft, "e2e", 2004, "01:31:51Z", "01:32:08Z", "CANCELLED"),
-                row(draft, "ci-integ (draft checkpoint)", 2005, "01:32:21Z", "01:32:23Z"),
-                stuck, skipped, smoke,
-                row(integration, "readonly-check", 2006, "01:32:34Z", "01:32:24Z", "SKIPPED"),
-                row(integration, "ci-integ", 2007, "01:50:26Z", "01:50:28Z"),
-            ],
-        }
-        last_step = (
-            (3, "Complete job", "in_progress", None, "01:32:55Z", "")
-            if unfinished_step
-            else (3, "Complete job", "completed", "success", "01:32:55Z", "01:32:56Z")
-        )
-        stuck_job = job(
-            stuck, "01:32:45Z",
-            (1, "Set up job", "completed", "success", "01:32:52Z", "01:32:52Z"),
-            (2, "Verify specs", "completed", "success", "01:32:52Z", "01:32:55Z"),
-            last_step,
-        )
-        jobs = [
-            stuck_job,
-            job(skipped, "01:32:45Z"),
-            job(smoke, "01:38:57Z", (1, "Set up job", "completed", "success", "01:39:10Z", "01:39:11Z")),
-        ]
-        base = f"repos/{self.REPO}/actions"
-        api = {
-            f"{base}/runs/9001": target,
-            f"{base}/jobs/{stuck_job_id}": stuck_job,
-        }
-        if not unfinished_step:
-            api[f"{base}/runs/9001/attempts/1/jobs?per_page=100"] = [{"total_count": len(jobs), "jobs": jobs}]
-        return {"view": view, "runs": [{"workflow_runs": [target, integration, draft, old_ci]}], "api": api}
-
     def _queue_shape(self, shape: dict[str, Any], reads: int) -> None:
         self.harness.queue_view(5001, *[shape["view"]] * reads)
         self.harness.queue_actions_runs(self.SHA1, *[shape["runs"]] * reads)
@@ -8813,9 +9005,10 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
             self.harness.queue_api(path, *[payload] * reads)
 
     def test_deidentified_live_4447_shape_unsettled_job_writes_stall_reason_once_and_recovers(self) -> None:
-        self.harness.write_tasks([self._task("STALL-4447-SHAPE")])
-        unsettled = self._deidentified_live_4447_shape(unfinished_step=True)
-        settled = self._deidentified_live_4447_shape(unfinished_step=False)
+        ci_integ_url = f"https://github.com/{self.REPO}/actions/runs/{PR4447_TRUNK_RUN}/job/{PR4447_CI_INTEG_JOB}"
+        self.harness.write_tasks([self._task("STALL-4447-SHAPE", ci_run_url=ci_integ_url)])
+        unsettled = pr4447_reads(self.REPO, 5001, self.BRANCH, self.SHA1, unfinished_step=True)
+        settled = pr4447_reads(self.REPO, 5001, self.BRANCH, self.SHA1, unfinished_step=False)
 
         # Round 1: card already shows ci_status=running with no reason;
         # sync must write the structured stall reason once.
@@ -8825,8 +9018,8 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
         self.assertEqual(after_r1["ci_status"], "running")
         self.assertIn("unresolved_job_status_conflict", after_r1["next"])
         self.assertIn("source_conflict_steps", after_r1["next"])
-        self.assertIn("run 9001", after_r1["next"])
-        self.assertIn("job 3001", after_r1["next"])
+        self.assertIn(f"run {PR4447_CI_RUN}", after_r1["next"])
+        self.assertIn(f"job {PR4447_STUCK_JOB}", after_r1["next"])
         self.assertEqual(self.harness.merge_calls, [])
         self.assertEqual(len(self._note_logs("STALL-4447-SHAPE")), 1)
 
@@ -8848,9 +9041,73 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
             [["pr", "merge", "5001", "--repo", self.REPO, "--auto", "--squash"]],
         )
 
+    def test_pr4447_reads_with_one_changed_fact_are_never_success_or_merged(self) -> None:
+        """DEV-FIX-322CF57FBAE2E821: counterexamples to the live #4447 reads
+        that settle. An unfinished step and a moved PR head have their own
+        tests in this class."""
+        runs_url = f"https://github.com/{self.REPO}/actions/runs"
+        ci_integ_url = f"{runs_url}/{PR4447_TRUNK_RUN}/job/{PR4447_CI_INTEG_JOB}"
+        stuck = f"run {PR4447_CI_RUN} job {PR4447_STUCK_JOB}"
+        base_next = f"GitHub reconciled candidate {self.SHA1[:12]} from PR #5001"
+
+        def job_of_another_commit(rows: dict[str, Any], run: dict[str, Any], job: dict[str, Any]) -> None:
+            job["head_sha"] = self.DRIFT_SHA
+
+        def stuck_row_failed(rows: dict[str, Any], run: dict[str, Any], job: dict[str, Any]) -> None:
+            rows["Spec source archive"]["conclusion"] = "FAILURE"
+            job["conclusion"] = "failure"
+
+        def run_failed(rows: dict[str, Any], run: dict[str, Any], job: dict[str, Any]) -> None:
+            run["conclusion"] = "failure"
+
+        def other_check_failed(rows: dict[str, Any], run: dict[str, Any], job: dict[str, Any]) -> None:
+            rows["Smoke acceptance"]["conclusion"] = "FAILURE"
+
+        # change, (status, ci_status, ci_run_url), card `next`, why the stuck row was kept (None: never looked up)
+        cases = (
+            (job_of_another_commit, ("integrating", "running", ci_integ_url),
+             f"{base_next}; CI remains running: unresolved contradictory job status ({stuck} identity_mismatch_sha).",
+             "identity_mismatch_sha"),
+            (stuck_row_failed, ("in_progress", "failure", f"{runs_url}/{PR4447_CI_RUN}/job/{PR4447_STUCK_JOB}"),
+             f"{base_next}.", None),
+            (run_failed, ("in_progress", "failure", f"{runs_url}/{PR4447_CI_RUN}"),
+             f"{base_next}.", "run_not_completed_success"),
+            (other_check_failed, ("in_progress", "failure", f"{runs_url}/{PR4447_CI_RUN}/job/159104180045"),
+             f"{base_next}.", "unresolved_job_status_conflict (source_conflict_attempt_failure)"),
+        )
+        for change, outcome, expected_next, kept in cases:
+            with self.subTest(change.__name__):
+                self.setUp()  # A fresh board for every case.
+                self.harness.write_tasks([self._task("PR-4447-CASE", ci_run_url=ci_integ_url)])
+                pr = pr4447_reads(self.REPO, 5001, self.BRANCH, self.SHA1)
+                actions = f"repos/{self.REPO}/actions"
+                change(
+                    {row["name"]: row for row in pr["view"]["statusCheckRollup"]
+                     if f"/runs/{PR4447_CI_RUN}/" in row["detailsUrl"]},
+                    pr["api"][f"{actions}/runs/{PR4447_CI_RUN}"], pr["api"][f"{actions}/jobs/{PR4447_STUCK_JOB}"],
+                )
+                # Enough reads for a wrong success to get as far as `gh pr merge`.
+                self._queue_shape(pr, 6)
+                for _ in range(2):
+                    self.harness.sync()
+                    card = self.harness.read_task("PR-4447-CASE")
+                    self.assertEqual((card["status"], card["ci_status"], card["ci_run_url"]), outcome)
+                    self.assertEqual(card["next"], expected_next)
+                    self.assertEqual(self.harness.merge_calls, [])
+                # Each event once: the second round wrote nothing.
+                checked = [(
+                    "github_candidate_job_row_checked",
+                    f"PR #5001 has check rows in flight with a passing conclusion: {stuck} kept, {kept}",
+                )] if kept else []
+                write = "note" if outcome[1] == "running" else "candidate_reconciled"
+                self.assertEqual(
+                    [(row["type"], row["message"]) for row in self.harness.read_logs()],
+                    [*checked, (write, expected_next)],
+                )
+
     def test_head_mismatch_writes_card_reason_once_after_consecutive_rounds_and_recovers(self) -> None:
         pr_url = f"https://github.com/{self.REPO}/pull/5001"
-        self.harness.write_tasks([self._task("STALL-HEAD")])
+        self.harness.write_tasks([self._task("STALL-HEAD", status="review", reviewed_sha="")])
         drifted = self.harness.observation(url=pr_url, branch=self.BRANCH, head=self.DRIFT_SHA, ci="success")
         recovered = self.harness.observation(url=pr_url, branch=self.BRANCH, head=self.SHA1, ci="success")
 
@@ -8867,6 +9124,11 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
             self.assertEqual(self.harness.merge_calls, [])
         self.assertEqual(len(self._note_logs("STALL-HEAD")), 1)
 
+        # Approve on SHA1 once the head matches again, then confirm full recovery merges.
+        approved_task = self.harness.read_task("STALL-HEAD")
+        approved_task["status"] = "integrating"
+        approved_task["reviewed_sha"] = self.SHA1
+        self.harness.write_tasks([approved_task])
         self.harness.queue_view(5001, recovered, recovered, recovered)
         self.assertTrue(self.harness.sync())
         after_recovery = self.harness.read_task("STALL-HEAD")
@@ -8913,22 +9175,41 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
         self.harness.write_tasks([self._task("STALL-LOOKUP")])
         linked = {
             "url": pr_url, "state": "OPEN", "isDraft": False,
-            "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
-            "statusCheckRollup": [{
+            "statusCheckRollup": [
+                {
+                    "workflowName": "CI", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9001/job/{jid}",
+                }
+                for jid, name in ((3001, "Commit trailers"), (3002, "Runtime mirror guard"), (3003, "Smoke acceptance"))
+            ] + [{
+                "workflowName": "CI (integration trunk)", "name": "ci-integ",
                 "status": "COMPLETED", "conclusion": "SUCCESS",
-                "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9001/job/3001",
+                "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9002/job/3004",
             }],
         }
         raw_err = subprocess.CompletedProcess(["gh"], 1, "", "HTTP 404 secret-token@example.invalid")
-        ok_runs = [{"workflow_runs": [{
-            "id": 9001, "workflow_id": 101, "event": "pull_request",
-            "head_branch": self.BRANCH, "head_sha": self.SHA1,
-            "pull_requests": [{"number": 5001}],
-            "created_at": "2026-12-24T01:32:07Z",
-            "status": "completed", "conclusion": "success",
-            "html_url": f"https://github.com/{self.REPO}/actions/runs/9001",
-        }]}]
+        ok_runs = [{"workflow_runs": [
+            {
+                "id": 9001, "name": "CI", "workflow_id": 101, "path": ".github/workflows/ci.yml",
+                "event": "pull_request",
+                "head_branch": self.BRANCH, "head_sha": self.SHA1,
+                "pull_requests": [{"number": 5001}],
+                "created_at": "2026-12-24T01:32:07Z",
+                "status": "completed", "conclusion": "success",
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/9001",
+            },
+            {
+                "id": 9002, "name": "CI (integration trunk)", "workflow_id": 102,
+                "path": ".github/workflows/ci-integ.yml", "event": "pull_request",
+                "head_branch": self.BRANCH, "head_sha": self.SHA1,
+                "pull_requests": [{"number": 5001}],
+                "created_at": "2026-12-24T01:32:07Z",
+                "status": "completed", "conclusion": "success",
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/9002",
+            },
+        ]}]
 
         for _ in range(3):
             self.harness.queue_view(5001, linked, linked)
@@ -8990,22 +9271,14 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
         self.harness.write_tasks([self._task("STALL-DRAFT-ONLY")])
         draft_only = {
             "url": pr_url, "state": "OPEN", "isDraft": False,
-            "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [{
                 "name": "ci-integ (draft checkpoint)", "workflowName": "CI (integration trunk)",
                 "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "",
             }],
         }
-        full_ci = {
-            "url": pr_url, "state": "OPEN", "isDraft": False,
-            "headRefName": self.BRANCH, "headRefOid": self.SHA1,
-            "mergeStateStatus": "CLEAN", "mergeCommit": None,
-            "statusCheckRollup": [{
-                "name": "ci-integ", "workflowName": "CI (integration trunk)",
-                "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "",
-            }],
-        }
+        full_ci = self.harness.observation(url=pr_url, branch=self.BRANCH, head=self.SHA1, ci="success")
 
         for _ in range(2):
             self.harness.queue_view(5001, draft_only, draft_only)
@@ -9032,7 +9305,7 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
         self.harness.write_tasks([self._task("NORMAL-RUNNING")])
         normal_running = {
             "url": pr_url, "state": "OPEN", "isDraft": False,
-            "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
             "mergeStateStatus": "CLEAN", "mergeCommit": None,
             "statusCheckRollup": [{
                 "name": "lint", "workflowName": "CI",
@@ -9097,14 +9370,20 @@ class CandidateObservationStallReasonTests(unittest.TestCase):
         self.harness.write_tasks([self._task("STALE-SUCCESS", ci_status="success")])
         drifted = self.harness.observation(url=pr_url, branch=self.BRANCH, head=self.DRIFT_SHA, ci="success")
 
+        # Post-approval drift immediately invalidates approval/CI and converts
+        # the PR back to draft so full CI cannot run until fresh signoff.
         self.harness.queue_view(5001, drifted, drifted)
         self.harness.sync()
         card = self.harness.read_task("STALE-SUCCESS")
+        self.assertEqual(card["status"], "in_progress")
+        self.assertNotIn("reviewed_sha", card)
+        self.assertNotIn("ci_status", card)
+        self.assertIn("invalidated", card["next"].lower())
         self.assertEqual(self.harness.merge_calls, [])
-        self.assertIn("PR #5001", card["next"])
-        self.assertIn("head", card["next"].lower())
-        self.assertNotIn(self.DRIFT_SHA, card["next"])
-        self.assertEqual(len(self._note_logs("STALE-SUCCESS")), 1)
+        self.assertEqual(
+            self.harness.ready_calls,
+            [["pr", "ready", "5001", "--undo", "--repo", self.REPO]],
+        )
 
 
 class UnchangedCiStallReasonTests(unittest.TestCase):
@@ -9202,7 +9481,7 @@ class UnchangedCiStallReasonTests(unittest.TestCase):
         return {
             "view": {
                 "url": f"https://github.com/{self.REPO}/pull/{self.PR}", "state": "OPEN", "isDraft": False,
-                "headRefName": self.BRANCH, "headRefOid": self.SHA, "mergeStateStatus": "BLOCKED",
+                "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA, "mergeStateStatus": "BLOCKED",
                 "mergeCommit": None,
                 "statusCheckRollup": [
                     row(old_ci, "Product fast checks (lint/typecheck/native passenger)", 2101, "16:56:58Z",
@@ -9210,6 +9489,8 @@ class UnchangedCiStallReasonTests(unittest.TestCase):
                     row(old_ci, "Smoke acceptance", 2102, "16:57:50Z", "16:57:52Z", "FAILURE"),
                     row(draft, "lint", 2103, "16:57:20Z", "16:57:19Z", "SKIPPED"),
                     row(draft, "ci-integ (draft checkpoint)", 2104, "17:02:36Z", "17:02:38Z"),
+                    row(done_ci, "Commit trailers", 2999, "17:04:30Z", "17:04:35Z"),
+                    row(done_ci, "Runtime mirror guard", 3000, "17:04:30Z", "17:04:35Z"),
                     row(done_ci, "Smoke acceptance", 3001, "17:04:38Z", "17:04:40Z"),
                     row(integration, "lint", 3100, "17:04:13Z", "17:06:45Z"),
                     *shard.values(), *aggregate,
@@ -9447,7 +9728,7 @@ class RequestedMergeOutcomeTests(unittest.TestCase):
     def _view(self, **overrides: Any) -> dict[str, Any]:
         return {
             "url": f"https://github.com/{self.REPO}/pull/{self.PR}", "state": "OPEN", "isDraft": False,
-            "headRefName": self.BRANCH, "headRefOid": self.SHA, "mergeStateStatus": "BLOCKED",
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA, "mergeStateStatus": "BLOCKED",
             "mergeCommit": None, "autoMergeRequest": None, "statusCheckRollup": copy.deepcopy(self.checks),
             **overrides,
         }
@@ -9459,7 +9740,7 @@ class RequestedMergeOutcomeTests(unittest.TestCase):
         own fresh read. An unread view fails the next round.
         """
         self.harness.queue_view(self.PR, *views)
-        with_checks = [view for view in views if view["state"] == "OPEN" and view["statusCheckRollup"]]
+        with_checks = [view for view in views if view["state"] in {"OPEN", "MERGED"} and view["statusCheckRollup"]]
         self.harness.queue_actions_runs(self.SHA, *[[{"workflow_runs": self.runs}]] * len(with_checks))
         self.harness.queue_api(self.REQUIRED_PATH, *([] if required is None else [required]))
         self.harness.sync()
@@ -9499,7 +9780,13 @@ class RequestedMergeOutcomeTests(unittest.TestCase):
         waiting = self._view(autoMergeRequest=self.AUTO_MERGE_ON)
         for _ in range(2):
             self._sync(waiting, waiting, required=self.REQUIRED)
-        merged = self._view(state="MERGED", mergeStateStatus="UNKNOWN", mergeCommit={"oid": "c" * 40})
+        merged = self._view(state="MERGED", mergeStateStatus="UNKNOWN", mergeCommit={"oid": "c" * 40},
+                            mergedAt="2026-12-24T20:05:00Z")
+        for run in self.runs:
+            if run["id"] in (9101, self.FULL_RUN):
+                run["path"] = ".github/workflows/ci.yml" if run["id"] == 9101 else github_bus.UI_E2E_WORKFLOW
+                run["updated_at"] = "2026-12-24T15:23:00Z"
+                self.harness.queue_api(*self.harness.attempt_jobs(merged, run))
 
         # The first reconciliation pass completes the task, so nothing reads it again.
         task = self._sync(merged)
@@ -9650,22 +9937,17 @@ class RequestedMergeOutcomeTests(unittest.TestCase):
 
 
 class ReviewedGreenCandidateReconcileLifecycleTests(unittest.TestCase):
-    """DEV-FIX-E77F29CA509EF138: self-contained regression tests driving
-    ``reconcile_candidate_lifecycle`` directly with the de-identified PR #4447
-    observation shape (plus sibling queued / cancelled counterexamples).
-
-    Kept self-contained (without relying on ``SyncGitHubBusEntryPointTests.queue_api``)
-    so the exact same test class can be executed verbatim against both
-    pre-fix ``571f07c3~1`` (``3847b63fb098cea29447671916bdb0cb2b33ca17``) and
-    latest ``origin/dev``.
+    """DEV-FIX-E77F29CA509EF138: drives ``reconcile_candidate_lifecycle`` and
+    ``request_candidate_auto_merge`` directly, one call at a time, with the
+    shared PR #4447 reads (``pr4447_reads``) and their queued / cancelled
+    sibling counterexamples. The classes above run full ``sync_github_bus``
+    rounds over the same reads.
     """
 
     REPO = "example/repo"
     PR_NUMBER = 5447
     BRANCH = "owner/reviewed-green-candidate"
     SHA = "e" * 40
-    STUCK_JOB_ID = 4001
-    CI_INTEG_JOB_ID = 4012
     _DISPATCH_GUARD_ENV_VARS = (
         "ORCH_DISPATCH_ROLE", "ORCH_RUN_ID", "ORCH_DISPATCH_TASK_ID", "ORCH_DISPATCH_AGENT",
     )
@@ -9749,7 +10031,7 @@ class ReviewedGreenCandidateReconcileLifecycleTests(unittest.TestCase):
             "reviewed_sha": self.SHA,
             "ci_sha": self.SHA,
             "ci_status": "running",
-            "ci_run_url": f"https://github.com/{self.REPO}/actions/runs/7012/job/{self.CI_INTEG_JOB_ID}",
+            "ci_run_url": f"https://github.com/{self.REPO}/actions/runs/{PR4447_TRUNK_RUN}/job/{PR4447_CI_INTEG_JOB}",
         }
         task.update(overrides)
         state = self._load_status()
@@ -9763,117 +10045,6 @@ class ReviewedGreenCandidateReconcileLifecycleTests(unittest.TestCase):
         if not self.log_path.exists():
             return []
         return [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-
-    def _pr4447_deidentified(self, *, sibling_state: str = "success") -> dict[str, Any]:
-        """Minimal de-identified copy of PR #4447 at head 95fbf014:
-        - Two superseded cancelled runs (7001 CI, 7002 CI (integration trunk)).
-        - Latest CI run 7011 completed/success where "Spec source archive"
-          (job 4001) stayed status=IN_PROGRESS / conclusion=SUCCESS on both the
-          rollup and job endpoints while all 5 steps finished with success.
-        - Latest CI (integration trunk) run 7012 in the requested state:
-          "success" (normal PR #4447), "queued" (no check row yet), or
-          "cancelled" (terminal cancelled without follow-up).
-        """
-        head, branch, day = self.SHA, self.BRANCH, "2026-12-24T"
-        ci, trunk = ("CI", 101), ("CI (integration trunk)", 102)
-
-        def run(
-            run_id: int, workflow: tuple[str, int], created: str, updated: str,
-            conclusion: str | None, status: str = "completed",
-        ) -> dict[str, Any]:
-            return {
-                "id": run_id, "name": workflow[0], "workflow_id": workflow[1], "event": "pull_request",
-                "run_attempt": 1, "head_branch": branch, "head_sha": head,
-                "pull_requests": [{"number": self.PR_NUMBER}],
-                "created_at": day + created, "run_started_at": day + created, "updated_at": day + updated,
-                "status": status, "conclusion": conclusion,
-                "html_url": f"https://github.com/{self.REPO}/actions/runs/{run_id}",
-            }
-
-        def row(
-            of: dict[str, Any], name: str, job_id: int, started: str, completed: str,
-            conclusion: str = "SUCCESS", status: str = "COMPLETED",
-        ) -> dict[str, Any]:
-            return {
-                "__typename": "CheckRun", "workflowName": of["name"], "name": name, "status": status,
-                "conclusion": conclusion, "startedAt": day + started, "completedAt": day + completed,
-                "detailsUrl": f"{of['html_url']}/job/{job_id}",
-            }
-
-        def job(check: dict[str, Any], created: str, *steps: tuple[int, str, str, str]) -> dict[str, Any]:
-            return {
-                "id": int(check["detailsUrl"].rsplit("/", 1)[1]), "run_id": 7011, "run_attempt": 1,
-                "head_sha": head, "head_branch": branch, "workflow_name": check["workflowName"],
-                "name": check["name"], "html_url": check["detailsUrl"],
-                "status": check["status"].lower(), "conclusion": check["conclusion"].lower(),
-                "created_at": day + created, "started_at": check["startedAt"], "completed_at": check["completedAt"],
-                "steps": [
-                    {"number": number, "name": name, "status": "completed", "conclusion": "success",
-                     "started_at": day + started, "completed_at": day + completed}
-                    for number, name, started, completed in steps
-                ],
-            }
-
-        old_ci = run(7001, ci, "01:28:48Z", "01:32:45Z", "cancelled")
-        draft = run(7002, trunk, "01:28:48Z", "01:32:24Z", "cancelled")
-        target = run(7011, ci, "01:32:07Z", "01:39:13Z", "success")
-        if sibling_state == "success":
-            integration = run(7012, trunk, "01:32:07Z", "01:50:29Z", "success")
-            integration_rows = [
-                row(integration, "readonly-check", 4011, "01:32:34Z", "01:32:24Z", "SKIPPED"),
-                row(integration, "ci-integ", self.CI_INTEG_JOB_ID, "01:50:26Z", "01:50:28Z"),
-            ]
-        elif sibling_state == "queued":
-            integration = run(7012, trunk, "01:32:07Z", "01:32:07Z", None, status="queued")
-            integration_rows = []
-        elif sibling_state == "cancelled":
-            integration = run(7012, trunk, "01:32:07Z", "01:35:00Z", "cancelled")
-            integration_rows = [
-                row(integration, "ci-integ", self.CI_INTEG_JOB_ID, "01:32:10Z", "01:35:00Z", "CANCELLED"),
-            ]
-        else:
-            raise ValueError(sibling_state)
-
-        stuck = row(target, "Spec source archive", self.STUCK_JOB_ID, "01:32:51Z", "01:32:57Z", status="IN_PROGRESS")
-        skipped = row(target, "Dependency security", 4002, "01:32:45Z", "01:32:44Z", "SKIPPED")
-        smoke = row(target, "Smoke acceptance", 4003, "01:39:09Z", "01:39:12Z")
-        view = {
-            "url": f"https://github.com/{self.REPO}/pull/{self.PR_NUMBER}",
-            "state": "OPEN", "isDraft": False, "headRefName": branch, "headRefOid": head,
-            "mergeStateStatus": "CLEAN", "mergeCommit": None,
-            "statusCheckRollup": [
-                row(old_ci, "Spec source archive", 3001, "01:30:38Z", "01:30:48Z"),
-                row(old_ci, "Smoke acceptance", 3002, "01:32:41Z", "01:32:44Z", "FAILURE"),
-                row(draft, "lint", 3003, "01:31:51Z", "01:31:51Z", "SKIPPED"),
-                row(draft, "e2e", 3004, "01:31:51Z", "01:32:08Z", "CANCELLED"),
-                row(draft, "ci-integ (draft checkpoint)", 3005, "01:32:21Z", "01:32:23Z"),
-                stuck, skipped, smoke,
-                *integration_rows,
-            ],
-        }
-        stuck_job = job(
-            stuck, "01:32:45Z",
-            (1, "Set up job", "01:32:52Z", "01:32:52Z"),
-            (2, "Run actions/checkout@v4", "01:32:52Z", "01:32:55Z"),
-            (3, "Verify archived source specs", "01:32:55Z", "01:32:55Z"),
-            (6, "Post Run actions/checkout@v4", "01:32:55Z", "01:32:55Z"),
-            (7, "Complete job", "01:32:55Z", "01:32:56Z"),
-        )
-        jobs = [
-            stuck_job,
-            job(skipped, "01:32:45Z"),
-            job(smoke, "01:38:57Z", (1, "Set up job", "01:39:10Z", "01:39:11Z")),
-        ]
-        base = f"repos/{self.REPO}/actions"
-        return {
-            "view": view,
-            "runs": [{"workflow_runs": [target, integration, draft, old_ci]}],
-            "api": {
-                f"{base}/runs/7011": target,
-                f"{base}/jobs/{self.STUCK_JOB_ID}": stuck_job,
-                f"{base}/runs/7011/attempts/1/jobs?per_page=100": [{"total_count": len(jobs), "jobs": jobs}],
-            },
-        }
 
     def _queue(self, payload: dict[str, Any], reads: int) -> None:
         self.view_scripts.setdefault(self.PR_NUMBER, []).extend(copy.deepcopy(payload["view"]) for _ in range(reads))
@@ -9909,8 +10080,8 @@ class ReviewedGreenCandidateReconcileLifecycleTests(unittest.TestCase):
         after 571f07c3 round 1 writes ``success`` once and rounds 2 and 3
         perform zero additional board writes or duplicate check logs."""
         self._write_task("RECONCILE-4447")
-        payload = self._pr4447_deidentified(sibling_state="success")
-        ci_integ_url = f"https://github.com/{self.REPO}/actions/runs/7012/job/{self.CI_INTEG_JOB_ID}"
+        payload = pr4447_reads(self.REPO, self.PR_NUMBER, self.BRANCH, self.SHA, sibling="success")
+        ci_integ_url = f"https://github.com/{self.REPO}/actions/runs/{PR4447_TRUNK_RUN}/job/{PR4447_CI_INTEG_JOB}"
         bus_state: dict[str, Any] = {"tasks": {}}
         self._queue(payload, 3)
 
@@ -9943,7 +10114,7 @@ class ReviewedGreenCandidateReconcileLifecycleTests(unittest.TestCase):
         """Settling a stuck job in CI must never bypass a genuinely queued
         sibling workflow run or trigger an early auto-merge."""
         self._write_task("RECONCILE-4447-QUEUED")
-        payload = self._pr4447_deidentified(sibling_state="queued")
+        payload = pr4447_reads(self.REPO, self.PR_NUMBER, self.BRANCH, self.SHA, sibling="queued")
         bus_state: dict[str, Any] = {"tasks": {}}
         self._queue(payload, 2)
 
@@ -9965,7 +10136,7 @@ class ReviewedGreenCandidateReconcileLifecycleTests(unittest.TestCase):
         """Settling a stuck job in CI must never mask a sibling workflow that
         ended CANCELLED with no subsequent same-context run."""
         self._write_task("RECONCILE-4447-CANCELLED")
-        payload = self._pr4447_deidentified(sibling_state="cancelled")
+        payload = pr4447_reads(self.REPO, self.PR_NUMBER, self.BRANCH, self.SHA, sibling="cancelled")
         bus_state: dict[str, Any] = {"tasks": {}}
         self._queue(payload, 1)
 
@@ -9981,3 +10152,5479 @@ class ReviewedGreenCandidateReconcileLifecycleTests(unittest.TestCase):
         self.assertFalse(any(self.view_scripts.values()))
         self.assertFalse(any(self.actions_scripts.values()))
         self.assertFalse(any(self.api_scripts.values()))
+
+
+class ReclaimedWorktreeCiRetryTests(unittest.TestCase):
+    """DEV-FIX-864A85A6F929C27D (`ci-retry-ignores-reclaimed-worktree`).
+
+    An approved candidate fails CI, its owner checks it and exits, and the
+    supervisor reclaims the idle worktree. The rerun then turning green must
+    return the card to integration, unless the owner left work behind.
+
+    Git, the worktree cleanup, the board transactions and ``sync_github_bus``
+    are real. Only the ``gh`` subprocess is replaced.
+    """
+
+    REPO = "example/repo"
+    URL = f"https://github.com/{REPO}/pull/7"
+    TASK = "CI-RETRY-RECLAIMED"
+    BRANCH = "gemini/ci-retry-reclaimed"
+    KEPT = ("candidate_sha", "candidate_generation", "candidate_branch", "pr_url", "reviewed_sha",
+            "candidate_review_handoff", "owner", "reviewer")
+
+    def setUp(self) -> None:
+        # Drop this process's own dispatch identity, and never read the
+        # snapshots that the host's supervisor keeps in the shared temp dir.
+        self.enterContext(mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True))
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="github-bus-reclaimed-"))).resolve()
+        self.scratch = self.tmp / "scratch"
+        self.scratch.mkdir()
+        self.enterContext(mock.patch.object(tempfile, "tempdir", str(self.scratch)))
+        self.enterContext(mock.patch.object(github_bus, "run_gh_process", side_effect=self._gh_process))
+
+        self.root = self.tmp / "repo"
+        self.root.mkdir()
+        self.git("init", "-q", "-b", "dev")
+        self.git("config", "user.name", "Owner")
+        self.git("config", "user.email", "owner@example.org")
+        (self.root / "app.txt").write_text("base\n", encoding="utf-8")
+        self.git("add", "app.txt")
+        self.git("commit", "-q", "-m", "base")
+
+        self.status_path = self.root / "ai-status.json"
+        self.config = {
+            "paths": {
+                "status_file": str(self.status_path),
+                "activity_log": str(self.root / "ai-activity-log.jsonl"),
+                "github_bus_state": str(self.root / "github-bus-state.json"),
+            },
+            "branch_strategy": {"worker_worktrees": {"enabled": True}},
+            "github_bus": {"enabled": True, "repo": self.REPO, "default_branch": "dev", "poll_interval_seconds": 0},
+        }
+        self.runtime: dict[str, Any] = {"workers": {}}
+        self.workspace = self.dispatch("author")
+        (self.workspace / "app.txt").write_text("candidate\n", encoding="utf-8")
+        self.git("commit", "-q", "-am", "candidate", cwd=self.workspace)
+        self.sha = self.git("rev-parse", "HEAD", cwd=self.workspace)
+        self.ci("failure")
+        self.board("assign", "Gemini", "Claude2", "CI retry", TASK_METADATA_JSON="{}")
+        self.board("start", "Implement", actor="Gemini")
+        self.board("handoff", "Claude2", "Ready", actor="Gemini",
+                   CANDIDATE_SHA=self.sha, CANDIDATE_BRANCH=self.BRANCH, PR_URL=self.URL)
+        self.finish("author", "advanced")
+        self.board("approve", "Reviewed", actor="Claude2", REVIEWED_SHA=self.sha)
+        self.approved = self.card()
+        self.sync()
+        self.assertEqual((self.card()["status"], self.card()["ci_status"]), ("in_progress", "failure"))
+        # The owner resumes in the worktree that survived the handoff.
+        self.dispatch("retry")
+        self.board("start", "Check the failed run", actor="Gemini")
+        self.board("progress", "Waiting for the rerun", actor="Gemini")
+
+    # -- fixture helpers ---------------------------------------------------
+
+    def git(self, *args: str, cwd: Path | None = None) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=cwd or self.root, check=True, capture_output=True, text=True, timeout=30,
+        ).stdout.strip()
+
+    def board(self, command: str, *args: str, actor: str = "Supervisor", **env: str) -> None:
+        if actor != "Supervisor":
+            card = self.card()
+            env.update(
+                ORCH_RUN_ID=f"{actor}-run", ORCH_DISPATCH_AGENT=actor, ORCH_DISPATCH_TASK_ID=self.TASK,
+                ORCH_DISPATCH_ROLE="owner" if actor == "Gemini" else "reviewer",
+                ORCH_DISPATCH_CANDIDATE_SHA=card.get("candidate_sha", ""),
+                ORCH_DISPATCH_CANDIDATE_GENERATION=card.get("candidate_generation", ""),
+            )
+        result = github_bus.run_task_board_command(
+            self.config, command, [self.TASK, *args], environ={**env, "AI_NAME": actor})
+        self.assertTrue(result.ok, result.error)
+
+    def card(self) -> dict[str, Any]:
+        tasks = json.loads(self.status_path.read_text(encoding="utf-8"))["tasks"]
+        return next(task for task in tasks if task["id"] == self.TASK)
+
+    def dispatch(self, run_id: str) -> Path:
+        workspace = self.root / ".artifacts/worktrees/auto" / self.BRANCH.replace("/", "-")
+        if not workspace.exists():
+            exists = self.git("for-each-ref", f"refs/heads/{self.BRANCH}")
+            branch = [str(workspace), self.BRANCH] if exists else ["-b", self.BRANCH, str(workspace)]
+            self.git("worktree", "add", "-q", *branch)
+        card = self.card() if self.status_path.exists() else {}
+        metadata = {"dispatch_role": "owner"}
+        for key in ("candidate_sha", "candidate_generation"):
+            metadata[f"dispatch_{key}"] = card.get(key, "")
+        self.runtime["workers"][run_id] = {
+            "run_id": run_id, "task_id": self.TASK, "agent_id": "gemini", "status": "running",
+            "task_branch": self.BRANCH, "workspace_root": str(workspace),
+            "request_snapshot": {"metadata": metadata},
+        }
+        return workspace
+
+    def finish(self, run_id: str, outcome: str = "progress") -> None:
+        now = datetime.now(timezone.utc)
+        self.assertTrue(consume_result(
+            self.runtime["workers"][run_id], {"outcome": outcome, "summary": "CI retry"},
+            completed_at=now.isoformat(), redispatch_after=(now + timedelta(hours=6)).isoformat(),
+        ))
+
+    def reclaim(self, *, archived: int = 0) -> None:
+        """The owner exits and the supervisor's own sweep takes the worktree."""
+        self.finish("retry")
+        self.sweep()
+        result = self.runtime["maintenance"]["worker_workspace_cleanup"]["last_result"]
+        self.assertEqual((result["removed"], result["archived"], result["errors"]), (1, archived, []))
+        self.assertFalse(self.workspace.exists())
+        self.assertEqual(self.git("rev-parse", self.BRANCH), self.sha)
+
+    def sweep(self) -> None:
+        self.runtime.pop("maintenance", None)
+        self.assertTrue(worktree_maintenance.cleanup_inactive_worker_worktrees(self.config, self.runtime))
+
+    def ci(self, conclusion: str) -> None:
+        attempt = 1 if conclusion == "failure" else 2
+        ci_url = f"https://github.com/{self.REPO}/actions/runs/10"
+        integ_url = f"https://github.com/{self.REPO}/actions/runs/20"
+        if conclusion == "success":
+            checks = [
+                {
+                    "workflowName": "CI", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+                    "startedAt": "2026-01-01T00:02:00Z", "completedAt": "2026-01-01T00:05:00Z",
+                    "detailsUrl": f"{ci_url}/job/{attempt * 10 + idx}",
+                }
+                for idx, name in enumerate(("Commit trailers", "Runtime mirror guard", "Smoke acceptance"), start=1)
+            ] + [{
+                "workflowName": "CI (integration trunk)", "name": "ci-integ", "status": "COMPLETED",
+                "conclusion": "SUCCESS", "startedAt": "2026-01-01T00:02:00Z",
+                "completedAt": "2026-01-01T00:10:00Z", "detailsUrl": f"{integ_url}/job/{attempt * 10 + 4}",
+            }]
+            self.runs = [
+                {
+                    "id": 10, "name": "CI", "workflow_id": 3, "path": ".github/workflows/ci.yml",
+                    "run_attempt": attempt, "event": "pull_request", "head_branch": self.BRANCH,
+                    "head_sha": self.sha, "status": "completed", "conclusion": "success",
+                    "pull_requests": [{"number": 7}],
+                    "created_at": "2026-01-01T00:01:00Z", "updated_at": f"2026-01-01T00:1{attempt}:00Z",
+                },
+                {
+                    "id": 20, "name": "CI (integration trunk)", "workflow_id": 4,
+                    "path": ".github/workflows/ci-integ.yml", "run_attempt": attempt,
+                    "event": "pull_request", "head_branch": self.BRANCH, "head_sha": self.sha,
+                    "status": "completed", "conclusion": "success", "pull_requests": [{"number": 7}],
+                    "created_at": "2026-01-01T00:01:00Z", "updated_at": f"2026-01-01T00:1{attempt}:00Z",
+                },
+            ]
+        else:
+            checks = [{
+                "workflowName": "CI", "name": "build", "status": "COMPLETED", "conclusion": conclusion.upper(),
+                "detailsUrl": f"{ci_url}/job/{attempt}",
+            }]
+            self.runs = [{
+                "id": 10, "workflow_id": 3, "run_attempt": attempt, "event": "pull_request",
+                "head_branch": self.BRANCH, "head_sha": self.sha, "status": "completed",
+                "conclusion": conclusion, "pull_requests": [{"number": 7}],
+                "created_at": "2026-01-01T00:01:00Z", "updated_at": f"2026-01-01T00:1{attempt}:00Z",
+            }]
+        self.view = {
+            "url": self.URL, "state": "OPEN", "isDraft": False, "baseRefName": "dev", "headRefName": self.BRANCH,
+            "headRefOid": self.sha, "mergeStateStatus": "CLEAN", "mergeCommit": None,
+            "statusCheckRollup": checks,
+        }
+
+    def _gh_process(self, args: list[str], *, timeout_seconds: float) -> subprocess.CompletedProcess[str]:
+        if args[:3] == ["pr", "view", "7"]:
+            payload: Any = self.view
+        elif args[0] == "api" and "/actions/runs?head_sha=" in args[1]:
+            payload = {"workflow_runs": self.runs}
+        elif args[0] == "api" and args[1].endswith("/pulls/7/reviews?per_page=100"):
+            payload = []
+        elif args[:3] == ["pr", "edit", "7"]:
+            payload = None
+        else:
+            raise AssertionError(f"unexpected `gh` call in this fixture: {args}")
+        return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(payload), "")
+
+    def sync(self) -> None:
+        github_bus.sync_github_bus(self.config, self.runtime)
+        bus_state = json.loads((self.root / "github-bus-state.json").read_text(encoding="utf-8"))
+        self.assertIsNone(bus_state.get("last_error"))
+
+    def assert_kept_for_owner(self) -> None:
+        self.ci("success")
+        before = self.card()
+        for _ in range(2):
+            self.sync()
+            self.assertEqual(self.card(), before)
+        self.assertEqual((before["status"], before["ci_status"]), ("in_progress", "failure"))
+
+    def assert_returns_once(self) -> None:
+        self.ci("success")
+        self.sync()
+        card = self.card()
+        self.assertEqual((card["status"], card["ci_status"], card["ci_sha"]), ("integrating", "success", self.sha))
+        self.assertEqual({key: card[key] for key in self.KEPT}, {key: self.approved[key] for key in self.KEPT})
+        self.assertNotIn("merge_sha", card)
+        for _ in range(3):
+            self.sync()
+            self.assertEqual(self.card(), card)
+        log = (self.root / "ai-activity-log.jsonl").read_text(encoding="utf-8").splitlines()
+        events = [event["type"] for event in map(json.loads, log)]
+        # One write for the failure, one for the recovery.
+        self.assertEqual(events.count("candidate_reconciled"), 2)
+        self.assertEqual((events.count("candidate_handoff"), events.count("candidate_approved")), (1, 1))
+        self.assertEqual(self.git("rev-parse", self.BRANCH), self.sha)
+
+    # -- the reclaimed worktree --------------------------------------------
+
+    def test_green_rerun_returns_the_card_after_its_clean_worktree_was_reclaimed(self) -> None:
+        self.reclaim()
+        self.assert_returns_once()
+
+    def test_an_active_owner_keeps_the_card_until_it_exits(self) -> None:
+        self.assert_kept_for_owner()
+        self.reclaim()
+        self.assert_returns_once()
+
+    def test_an_open_blocker_or_a_wait_keeps_the_card(self) -> None:
+        self.reclaim()
+        state = json.loads(self.status_path.read_text(encoding="utf-8"))
+        for name, change in {
+            "blocker": lambda board: board["blockers"].append(
+                {"task_id": self.TASK, "status": "open", "message": "hold", "waiting_for": "Claude2"}),
+            "waiting_for": lambda board: board["tasks"][0].update(waiting_for="Claude2"),
+        }.items():
+            with self.subTest(name):
+                board = copy.deepcopy(state)
+                change(board)
+                self.status_path.write_text(json.dumps(board), encoding="utf-8")
+                self.assert_kept_for_owner()
+        self.status_path.write_text(json.dumps(state), encoding="utf-8")
+        self.assert_returns_once()
+
+    # -- work that is still on disk ----------------------------------------
+
+    def test_a_remaining_dirty_worktree_keeps_the_card(self) -> None:
+        self.finish("retry")
+        for name in ("app.txt", "new.txt"):
+            with self.subTest(name):
+                (self.workspace / name).write_text("unfinished\n", encoding="utf-8")
+                self.assert_kept_for_owner()
+                self.git("restore", ".", cwd=self.workspace)
+                (self.workspace / "new.txt").unlink(missing_ok=True)
+        self.assert_returns_once()
+
+    def test_a_local_branch_beyond_the_candidate_keeps_the_card(self) -> None:
+        self.git("commit", "-q", "--allow-empty", "-m", "Unpublished repair", cwd=self.workspace)
+        self.finish("retry")
+        self.sweep()
+        self.assertFalse(self.workspace.exists())
+        self.assertNotEqual(self.git("rev-parse", self.BRANCH), self.sha)
+        self.assert_kept_for_owner()
+
+    def test_a_worktree_that_left_the_branch_keeps_the_card(self) -> None:
+        self.finish("retry")
+        for name, target in {"switched": ("-c", "other"), "detached": ("--detach", self.sha)}.items():
+            with self.subTest(name):
+                self.git("switch", "-q", *target, cwd=self.workspace)
+                self.assertEqual(self.git("for-each-ref", "--format=%(worktreepath)", f"refs/heads/{self.BRANCH}"), "")
+                self.assert_kept_for_owner()
+
+    def test_a_branch_checked_out_somewhere_else_keeps_the_card(self) -> None:
+        self.finish("retry")
+        self.git("worktree", "move", str(self.workspace), str(self.tmp / "moved"))
+        self.assertFalse(self.workspace.exists())
+        self.assert_kept_for_owner()
+
+    def test_a_path_that_cannot_be_checked_is_not_a_removed_path(self) -> None:
+        self.reclaim()
+        real = Path.lstat
+        for error in (PermissionError(13, "denied"), NotADirectoryError(20, "not a directory"), OSError(5, "I/O")):
+            def lstat(path: Path) -> os.stat_result:
+                if path == self.workspace:
+                    raise error
+                return real(path)
+
+            with self.subTest(type(error).__name__), mock.patch.object(Path, "lstat", lstat):
+                self.assert_kept_for_owner()
+        with self.subTest("dangling link"):
+            self.workspace.symlink_to(self.tmp / "gone")
+            self.assert_kept_for_owner()
+            self.workspace.unlink()
+        with self.subTest("relative path"):
+            self.runtime["workers"]["retry"]["workspace_root"] = "gone/worktree"
+            self.assert_kept_for_owner()
+
+    # -- uncommitted work that cleanup archived ----------------------------
+
+    def archive_uncommitted_work(self) -> Path:
+        (self.workspace / "app.txt").write_text("unfinished repair\n", encoding="utf-8")
+        self.reclaim(archived=1)
+        [manifest] = self.scratch.glob("*-worktree-archive/*/manifest.json")
+        self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["worktree_path"], str(self.workspace))
+        return manifest.parent
+
+    def test_archived_uncommitted_work_keeps_the_card(self) -> None:
+        self.archive_uncommitted_work()
+        self.assert_kept_for_owner()
+
+    def test_a_later_clean_worktree_does_not_hide_the_archive(self) -> None:
+        self.archive_uncommitted_work()
+        self.dispatch("retry")
+        self.reclaim()
+        self.assert_kept_for_owner()
+
+    def test_the_archive_survives_a_release_switch(self) -> None:
+        """The default archive root is named after the running release, and a
+        restart drops the finished worker that names the worktree."""
+        root = self.archive_uncommitted_work().parent
+        root.rename(root.with_name("orchestrator-previous-release-worktree-archive"))
+        self.assert_kept_for_owner()
+        self.runtime["workers"].clear()
+        self.assert_kept_for_owner()
+
+    def test_a_detached_worktree_is_matched_by_its_recorded_path(self) -> None:
+        self.git("switch", "-q", "--detach", cwd=self.workspace)
+        snapshot = self.archive_uncommitted_work()
+        self.assertTrue((snapshot / "git-status.txt").read_text(encoding="utf-8").startswith("## HEAD (no branch)"))
+        self.assert_kept_for_owner()
+
+    def test_configured_archive_roots_are_read(self) -> None:
+        for section in ("worker_workspace_cleanup", "disk_guard"):
+            with self.subTest(section):
+                self.dispatch("retry")
+                archive_root = self.tmp / section
+                self.config["supervisor"] = {section: {"archive_root": str(archive_root)}}
+                (self.workspace / "app.txt").write_text("unfinished repair\n", encoding="utf-8")
+                self.finish("retry")
+                worktree_maintenance.prune_stale_worker_worktrees(
+                    self.config, self.runtime, {"worktree_retention_days": 0, "archive_root": str(archive_root)})
+                self.assertFalse(self.workspace.exists())
+                self.assertEqual(len(list(archive_root.glob("*/manifest.json"))), 1)
+                pending = copy.deepcopy(self.config["_pending_worktree_archives"])
+                self.assert_kept_for_owner()
+                # The disk guard hands these reservations to its own prune.
+                self.assertEqual(self.config.pop("_pending_worktree_archives"), pending)
+
+    def test_an_unreadable_archive_keeps_the_card(self) -> None:
+        snapshot = self.archive_uncommitted_work()
+        manifest = snapshot / "manifest.json"
+        self.runtime["workers"].clear()
+        (snapshot / "git-status.txt").write_text("## unrelated\n", encoding="utf-8")
+        for damaged in ("{", "{}", "[]"):
+            with self.subTest(damaged):
+                manifest.write_text(damaged, encoding="utf-8")
+                self.assert_kept_for_owner()
+        real = os.scandir
+
+        def scandir(path: Any = ".") -> Any:
+            if Path(os.fsdecode(path)) == snapshot.parent:
+                raise PermissionError(13, "denied")
+            return real(path)
+
+        manifest.write_text(json.dumps({"worktree_path": "/elsewhere"}), encoding="utf-8")
+        with mock.patch.object(os, "scandir", scandir):
+            self.assert_kept_for_owner()
+        self.assert_returns_once()
+
+    def test_unrelated_or_earlier_archives_do_not_hold_the_card(self) -> None:
+        other = self.root / ".artifacts/worktrees/auto/other"
+        self.git("worktree", "add", "-q", "-b", f"{self.BRANCH}-2", str(other))
+        (other / "app.txt").write_text("someone else's work\n", encoding="utf-8")
+        self.finish("retry")
+        self.sweep()
+        self.assertFalse(self.workspace.exists())
+        [manifest] = self.scratch.glob("*-worktree-archive/*/manifest.json")
+        snapshot = manifest.parent
+        # Saved before the candidate commit: the owner has since published it.
+        earlier = snapshot.with_name("earlier")
+        shutil.copytree(snapshot, earlier)
+        (earlier / "manifest.json").write_text(json.dumps({"worktree_path": str(self.workspace)}), encoding="utf-8")
+        (earlier / "git-status.txt").write_text(f"## {self.BRANCH}\n", encoding="utf-8")
+        os.utime(earlier, (1, 1))
+        # An interrupted attempt never removed its worktree.
+        snapshot.with_name("interrupted").mkdir()
+        self.assert_returns_once()
+
+
+class FullRunAfterReviewLifecycleTests(unittest.TestCase):
+    """CI-FULL-RUN-AFTER-REVIEW-20261226: end-to-end orchestrator contract."""
+
+    REPO = "example/repo"
+    BRANCH = "gemini2/full-ci-after-review-sample"
+    SHA1 = "1" * 40
+    SHA2 = "2" * 40
+    PR = 7001
+    TASK = "FULL-CI-AFTER-REVIEW"
+
+    def setUp(self) -> None:
+        self.harness = SyncGitHubBusEntryPointTests()
+        self.harness.REPO = self.REPO
+        self.harness.setUp()
+        self.addCleanup(self.harness.doCleanups)
+        root = self.harness.root
+        subprocess.run(["git", "init", "-q", "-b", "dev"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=root, check=True)
+        subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "cand1"], cwd=root, check=True)
+        self.SHA1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+        subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "cand2"], cwd=root, check=True)
+        self.SHA2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+        self.harness.config["github_bus"]["reviewers"] = {"Codex": ["Codex"]}
+        self.enterContext(
+            mock.patch.object(
+                github_bus, "upsert_review_pr", side_effect=self.harness._REAL_UPSERT_REVIEW_PR
+            )
+        )
+        self.pr_url = f"https://github.com/{self.REPO}/pull/{self.PR}"
+
+    def _task(self, **overrides: Any) -> dict[str, Any]:
+        task = {
+            "id": self.TASK,
+            "title": self.TASK,
+            "phase": "test",
+            "summary_zh": self.TASK,
+            "owner": "Gemini2",
+            "reviewer": "Codex",
+            "status": "review",
+            "depends_on": [],
+            "artifacts": [],
+            "acceptance": [],
+            "next": "handed off for review",
+            "last_update": "2026-12-26T17:00:00Z",
+            "candidate_generation": "gen-1",
+            "candidate_sha": self.SHA1,
+            "candidate_branch": self.BRANCH,
+            "pr_url": self.pr_url,
+            "candidate_review_handoff": {
+                "owner": "Gemini2",
+                "reviewer": "Codex",
+                "candidate_sha": self.SHA1,
+                "candidate_branch": self.BRANCH,
+                "candidate_generation": "gen-1",
+            },
+        }
+        task.update(overrides)
+        return task
+
+    def _draft_fast_ci(self, sha: str, *, is_draft: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        day = "2026-12-26T17:"
+        ci_run = {
+            "id": 9101, "name": "CI", "workflow_id": 101, "event": "pull_request",
+            "path": ".github/workflows/ci.yml", "run_attempt": 1,
+            "head_branch": self.BRANCH, "head_sha": sha,
+            "pull_requests": [{"number": self.PR}],
+            "created_at": day + "01:00Z", "updated_at": day + "03:00Z",
+            "status": "completed", "conclusion": "success",
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/9101",
+        }
+        integ_run = {
+            "id": 9102, "name": "CI (integration trunk)", "workflow_id": 102, "event": "pull_request",
+            "path": ".github/workflows/ci-integ.yml", "run_attempt": 1,
+            "head_branch": self.BRANCH, "head_sha": sha,
+            "pull_requests": [{"number": self.PR}],
+            "created_at": day + "01:00Z", "updated_at": day + "03:00Z",
+            "status": "completed", "conclusion": "success",
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/9102",
+        }
+
+        def check(run: dict[str, Any], name: str, job_id: int) -> dict[str, Any]:
+            return {
+                "__typename": "CheckRun", "workflowName": run["name"], "name": name,
+                "status": "COMPLETED", "conclusion": "SUCCESS",
+                "startedAt": day + "01:05Z", "completedAt": day + "02:30Z",
+                "detailsUrl": f"{run['html_url']}/job/{job_id}",
+            }
+
+        obs = {
+            "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": is_draft,
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": sha,
+            "mergeStateStatus": "BLOCKED", "mergeCommit": None, "autoMergeRequest": None,
+            "statusCheckRollup": [
+                check(ci_run, "Commit trailers (draft fast check)", 1001),
+                check(ci_run, "Runtime mirror guard (draft fast check)", 1002),
+                check(ci_run, "Smoke acceptance (draft fast check)", 1003),
+                check(integ_run, "ci-integ (draft checkpoint)", 1004),
+            ],
+        }
+        return obs, [ci_run, integ_run]
+
+    def _full_ci(
+        self, sha: str, *, include_cancelled_drafts: bool = True,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        day = "2026-12-26T17:"
+        runs: list[dict[str, Any]] = []
+        checks: list[dict[str, Any]] = []
+
+        def add_run(rid: int, name: str, wf: int, path: str, created: str, conclusion: str) -> dict[str, Any]:
+            run = {
+                "id": rid, "name": name, "workflow_id": wf, "event": "pull_request",
+                "path": path, "run_attempt": 1, "head_branch": self.BRANCH, "head_sha": sha,
+                "pull_requests": [{"number": self.PR}], "created_at": day + created,
+                "updated_at": day + "40:00Z", "status": "completed", "conclusion": conclusion,
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/{rid}",
+            }
+            runs.append(run)
+            return run
+
+        def add_check(run: dict[str, Any], name: str, job_id: int, conclusion: str = "SUCCESS") -> None:
+            checks.append({
+                "__typename": "CheckRun", "workflowName": run["name"], "name": name,
+                "status": "COMPLETED", "conclusion": conclusion,
+                "startedAt": day + "10:00Z", "completedAt": day + "39:00Z",
+                "detailsUrl": f"{run['html_url']}/job/{job_id}",
+            })
+
+        if include_cancelled_drafts:
+            d_ci = add_run(9101, "CI", 101, ".github/workflows/ci.yml", "01:00Z", "cancelled")
+            d_integ = add_run(9102, "CI (integration trunk)", 102, ".github/workflows/ci-integ.yml", "01:00Z", "cancelled")
+            add_check(d_ci, "Smoke acceptance (draft fast check)", 1003, "CANCELLED")
+            add_check(d_integ, "ci-integ (draft checkpoint)", 1004, "CANCELLED")
+        f_ci = add_run(9201, "CI", 101, ".github/workflows/ci.yml", "10:00Z", "success")
+        f_integ = add_run(9202, "CI (integration trunk)", 102, ".github/workflows/ci-integ.yml", "10:00Z", "success")
+        add_check(f_ci, "Commit trailers", 2001)
+        add_check(f_ci, "Runtime mirror guard", 2002)
+        add_check(f_ci, "Smoke acceptance", 2003)
+        add_check(f_integ, "ci-integ", 2004)
+        obs = {
+            "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": False,
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": sha,
+            "mergeStateStatus": "CLEAN", "mergeCommit": None, "autoMergeRequest": None,
+            "statusCheckRollup": checks,
+        }
+        return obs, runs
+
+    def test_draft_ci_fast_checks_alone_never_pass_or_merge(self) -> None:
+        obs, runs = self._draft_fast_ci(self.SHA1, is_draft=True)
+        obs["workflowRuns"] = runs
+        self.assertEqual(github_bus.candidate_ci_status(obs)[0], "running")
+
+        # Even if isDraft were mistakenly False, draft-only check names cannot pass.
+        obs_ready_names_draft = {**obs, "isDraft": False}
+        self.assertEqual(github_bus.candidate_ci_status(obs_ready_names_draft)[0], "running")
+
+        # In review (awaiting approval), draft_checkpoint_only is NOT a stall.
+        self.assertIsNone(github_bus._running_stall_reason(obs, awaiting_review=True))
+        # Once approved (integrating), draft-only checks ARE surfaced as waiting on full CI.
+        stall = github_bus._running_stall_reason(obs, awaiting_review=False)
+        self.assertIsNotNone(stall)
+        self.assertEqual(stall[0], "draft_checkpoint_only")
+
+    def test_full_lifecycle_handoff_review_approve_ready_full_ci_merge(self) -> None:
+        self.harness.write_tasks([self._task()])
+        draft_obs, draft_runs = self._draft_fast_ci(self.SHA1, is_draft=True)
+
+        # Round 1: handed off in review with draft fast checks only -> stays draft,
+        # no stall, no merge, no pr ready.
+        self.harness.queue_view(self.PR, draft_obs, draft_obs, draft_obs)
+        self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": draft_runs}] * 3))
+        self.harness.sync()
+        card = self.harness.read_task(self.TASK)
+        self.assertEqual(card["status"], "review")
+        self.assertEqual(card["ci_status"], "running")
+        self.assertNotIn("draft checkpoint", card["next"].lower())
+        self.assertEqual(self.harness.ready_calls, [])
+        self.assertEqual(self.harness.merge_calls, [])
+
+        # Round 2: reviewer approves same SHA while CI is still draft fast-check only
+        # -> bus promotes PR out of draft immediately (`gh pr ready`).
+        self.harness.queue_reviews(self.PR, [{
+            "id": 1, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+        }])
+        ready_pending_obs = {**draft_obs, "isDraft": False}
+        self.harness.queue_view(self.PR, draft_obs, draft_obs, draft_obs, ready_pending_obs)
+        self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": draft_runs}] * 4))
+        self.harness.sync()
+        card = self.harness.read_task(self.TASK)
+        self.assertEqual(card["status"], "integrating")
+        self.assertEqual(card["reviewed_sha"], self.SHA1)
+        self.assertEqual(self.harness.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
+        self.assertEqual(self.harness.merge_calls, [])
+
+        # Round 3: full CI finishes on same SHA (stale cancelled draft runs ignored) -> auto-merge.
+        full_obs, full_runs = self._full_ci(self.SHA1, include_cancelled_drafts=True)
+        self.harness.queue_view(self.PR, full_obs, full_obs, full_obs, full_obs)
+        self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": full_runs}] * 4))
+        self.harness.sync()
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_transition_safety_new_orchestrator_with_old_ui_e2e_environment_workflow(self) -> None:
+        self.harness.write_tasks([self._task()])
+        draft_obs, draft_runs = self._draft_fast_ci(self.SHA1, is_draft=True)
+        waiting_run = {
+            "id": 9202, "name": "CI (integration trunk)", "workflow_id": 102, "event": "pull_request",
+            "path": ".github/workflows/ci-integ.yml", "run_attempt": 1,
+            "head_branch": self.BRANCH, "head_sha": self.SHA1,
+            "pull_requests": [{"number": self.PR}],
+            "created_at": "2026-12-26T17:10:00Z", "updated_at": "2026-12-26T17:11:00Z",
+            "status": "waiting", "conclusion": None,
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/9202",
+        }
+        waiting_obs = {
+            "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": False,
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+            "mergeStateStatus": "BLOCKED", "mergeCommit": None, "autoMergeRequest": None,
+            "statusCheckRollup": [{
+                "__typename": "CheckRun", "workflowName": "CI (integration trunk)",
+                "name": "ui-route-e2e", "status": "WAITING", "conclusion": None,
+                "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9202/job/3001",
+            }],
+        }
+        pending_path = f"repos/{self.REPO}/actions/runs/9202/pending_deployments"
+        self.harness.queue_reviews(self.PR, [{
+            "id": 2, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+        }])
+        self.harness.queue_view(self.PR, draft_obs, draft_obs, draft_obs, waiting_obs)
+        self.harness.queue_actions_runs(
+            self.SHA1,
+            {"workflow_runs": draft_runs},
+            {"workflow_runs": draft_runs},
+            {"workflow_runs": draft_runs},
+            {"workflow_runs": [waiting_run]},
+        )
+        self.harness.queue_api(pending_path, [{"environment": {"id": 31, "name": github_bus.UI_E2E_ENVIRONMENT}}])
+        posted_approvals: list[list[str]] = []
+        orig_gh = self.harness._gh_process
+
+        def capture_gh(args: list[str], *, timeout_seconds: float) -> subprocess.CompletedProcess[str]:
+            if args[:3] == ["api", "--method", "POST"] and args[3] == pending_path:
+                posted_approvals.append(list(args))
+                return subprocess.CompletedProcess(["gh", *args], 0, "{}", "")
+            return orig_gh(args, timeout_seconds=timeout_seconds)
+
+        with mock.patch.object(github_bus, "run_gh_process", side_effect=capture_gh):
+            self.harness.sync()
+        self.assertEqual(self.harness.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
+        self.assertEqual(len(posted_approvals), 1)
+        self.assertEqual(self.harness.merge_calls, [])
+
+    def test_transition_safety_old_ready_pr_with_new_workflow_approves_and_merges(self) -> None:
+        self.harness.write_tasks([self._task()])
+        full_obs, full_runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        self.harness.queue_reviews(self.PR, [{
+            "id": 3, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+        }])
+        self.harness.queue_view(self.PR, full_obs, full_obs, full_obs, full_obs, full_obs)
+        self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": full_runs}] * 5))
+        self.harness.sync()
+        self.assertEqual(self.harness.ready_calls, [])
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_reopen_converts_ready_pr_back_to_draft_and_retained_ci_retry_does_not(self) -> None:
+        # Case 1: review CHANGES_REQUESTED converts ready PR back to draft.
+        self.harness.write_tasks([self._task()])
+        ready_obs, ready_runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        self.harness.queue_reviews(self.PR, [{
+            "id": 4, "user": {"login": "Codex"}, "state": "CHANGES_REQUESTED", "commit_id": self.SHA1,
+            "body": "fix please",
+        }])
+        self.harness.queue_view(self.PR, ready_obs, ready_obs, ready_obs)
+        self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": ready_runs}] * 2))
+        self.harness.sync()
+        self.assertEqual(self.harness.read_task(self.TASK)["status"], "in_progress")
+        self.assertEqual(
+            self.harness.ready_calls,
+            [["pr", "ready", str(self.PR), "--undo", "--repo", self.REPO]],
+        )
+
+        # Case 2: approved retained_ci_retry stays ready (never converted back to draft).
+        self.harness.ready_calls.clear()
+        self.harness.write_tasks([self._task(
+            status="in_progress",
+            reviewed_sha=self.SHA1,
+            ci_sha=self.SHA1,
+            ci_status="failure",
+            ci_run_url=f"https://github.com/{self.REPO}/actions/runs/9201/job/2003",
+        )])
+        bus_state = json.loads(self.harness.bus_state_path.read_text(encoding="utf-8"))
+        bus_state["tasks"][self.TASK] = {
+            "review_pr": {"number": self.PR, "url": self.pr_url, "branch": self.BRANCH, "head_sha": self.SHA1, "state": "open"},
+            "pr_is_draft": False,
+        }
+        self.harness.bus_state_path.write_text(json.dumps(bus_state), encoding="utf-8")
+        self.harness.sync()
+        self.assertEqual(self.harness.ready_calls, [])
+
+    @staticmethod
+    def _workflow_contract() -> Any:
+        import sys
+        repo_root = str(Path(__file__).resolve().parents[2])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        contract_path = Path(repo_root) / "tools" / "ci" / "test_delivery_workflow_contract.py"
+        spec = importlib.util.spec_from_file_location("_delivery_workflow_contract", contract_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _load_installed_release_github_bus(self, module_name: str) -> Any | None:
+        rel = (
+            Path(".artifacts/releases/orchestrator-530995a72802641d8f3f0a364ab05de67f37e9bf")
+            / "tools/development-orchestrator/github_bus.py"
+        )
+        for parent in Path(__file__).resolve().parents:
+            candidate = parent / rel
+            if candidate.is_file():
+                import importlib.util
+                import sys
+                spec = importlib.util.spec_from_file_location(module_name, candidate)
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+        return None
+
+    def _event_checks_from_real_workflows(
+        self, sha: str, *, event_action: str, is_draft: bool, base_ref: str = "dev",
+        reviews: list[dict[str, Any]] | None = None,
+        comments: list[dict[str, Any]] | None = None,
+        workflow_runs: list[dict[str, Any]] | None = None,
+        run_approvals: dict[int, list[dict[str, Any]]] | None = None,
+        run_jobs: dict[int, list[dict[str, Any]]] | None = None,
+        run_created_at: str | None = None,
+        ci_gh_fail: bool = False,
+        integ_gh_fail: bool = False,
+        include_waiting_bridge: bool = False,
+        run_id_offset: int = 0,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str]]:
+        """Run the REAL ci.yml and ci-integ.yml `id: gate` scripts and job `name:` expressions."""
+        contract = self._workflow_contract()
+        effective_created_at = run_created_at if run_created_at is not None else (
+            "2026-12-26T17:19:00Z" if run_id_offset > 0 else "2026-12-26T17:15:00Z"
+        )
+        ci_out = contract.run_workflow_gate(
+            "ci.yml", event_name="pull_request", event_action=event_action, base_ref=base_ref,
+            pr_draft=is_draft, pr_number=self.PR, head_sha=sha, head_repo=self.REPO, repo=self.REPO,
+            reviews=reviews, comments=comments, workflow_runs=workflow_runs, run_approvals=run_approvals,
+            run_jobs=run_jobs, run_created_at=effective_created_at,
+            gh_fail=ci_gh_fail, expect_rc=(1 if ci_gh_fail else 0),
+        )
+        integ_out = contract.run_workflow_gate(
+            "ci-integ.yml", event_name="pull_request", event_action=event_action, base_ref=base_ref,
+            pr_draft=is_draft, pr_number=self.PR, head_sha=sha, head_repo=self.REPO, repo=self.REPO,
+            reviews=reviews, comments=comments, workflow_runs=workflow_runs, run_approvals=run_approvals,
+            run_jobs=run_jobs, run_created_at=effective_created_at,
+            gh_fail=integ_gh_fail, expect_rc=(1 if integ_gh_fail else 0),
+        )
+        ci_run_full = "" if ci_gh_fail else ci_out["run_full_ci"]
+        integ_run_full = "" if integ_gh_fail else integ_out["run_full_ci"]
+        integ_needs_wait = "" if integ_gh_fail else integ_out.get("needs_approval_wait", "false")
+        ctx = {
+            "github.event_name": "pull_request",
+            "github.event.action": event_action,
+            "github.base_ref": base_ref,
+            "github.event.pull_request.draft": is_draft,
+            "needs.scope.result": "failure" if ci_gh_fail else "success",
+            "needs.scope.outputs.run_full_ci": ci_run_full,
+            "needs.candidate.result": "failure" if integ_gh_fail else "success",
+            "needs.candidate.outputs.run_full_ci": integ_run_full,
+            "needs.candidate.outputs.needs_approval_wait": integ_needs_wait,
+            "needs.approval-bridge.outputs.run_full_ci": "",
+        }
+        ci_names = {
+            job: contract.expression(contract.scalar(contract.job_block(contract.CI, job), "name", 4), ctx)
+            for job in ("commit-trailers", "runtime-mirror-guard", "smoke-acceptance")
+        }
+        integ_name = contract.expression(
+            contract.scalar(contract.job_block(contract.INTEG, "ci-integ"), "name", 4), ctx,
+        )
+        day = "2026-12-26T17:"
+        ci_run_id = (9301 if ci_run_full == "false" else 9401) + run_id_offset
+        integ_run_id = (9302 if integ_run_full == "false" else 9402) + run_id_offset
+        ci_run = {
+            "id": ci_run_id, "name": "CI", "workflow_id": 101, "event": "pull_request",
+            "path": ".github/workflows/ci.yml", "run_attempt": 1,
+            "head_branch": self.BRANCH, "head_sha": sha,
+            "pull_requests": [{"number": self.PR}],
+            "created_at": day + "15:00Z", "updated_at": day + "18:00Z",
+            "status": "completed", "conclusion": "failure" if ci_gh_fail else "success",
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/{ci_run_id}",
+        }
+        bridge_waiting = (
+            include_waiting_bridge
+            and not integ_gh_fail
+            and integ_needs_wait == "true"
+        )
+        integ_run = {
+            "id": integ_run_id, "name": "CI (integration trunk)", "workflow_id": 102, "event": "pull_request",
+            "path": ".github/workflows/ci-integ.yml", "run_attempt": 1,
+            "head_branch": self.BRANCH, "head_sha": sha,
+            "pull_requests": [{"number": self.PR}],
+            "created_at": day + "15:00Z", "updated_at": day + "18:00Z",
+            "status": "waiting" if bridge_waiting else "completed",
+            "conclusion": None if bridge_waiting else ("failure" if integ_gh_fail else "success"),
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/{integ_run_id}",
+        }
+
+        def check(run: dict[str, Any], name: str, job_id: int, *, status: str = "COMPLETED", conclusion: str | None = "SUCCESS") -> dict[str, Any]:
+            return {
+                "__typename": "CheckRun", "workflowName": run["name"], "name": name,
+                "status": status, "conclusion": conclusion,
+                "startedAt": day + "15:05Z", "completedAt": None if status != "COMPLETED" else day + "17:30Z",
+                "detailsUrl": f"{run['html_url']}/job/{job_id}",
+            }
+
+        rollup: list[dict[str, Any]] = []
+        if ci_gh_fail:
+            for req_job in ("commit-trailers", "runtime-mirror-guard"):
+                req_blk = contract.job_block(contract.CI, req_job)
+                self.assertTrue(contract.enabled(req_blk, 4, {**ctx, "cancelled()": False}), req_job)
+                is_static_preapproval = is_draft is True or (base_ref == "dev" and event_action != "ready_for_review")
+                self.assertEqual(contract.enabled(req_blk, 4, {**ctx, "cancelled()": True}), not is_static_preapproval, req_job)
+                verify_step = contract.step_block(req_blk, "Verify scope gate")
+                self.assertEqual(contract.scalar(verify_step, "if", 8), "always()", req_job)
+                verify_script = verify_step.split("        run: |\n", 1)[1]
+                verify_res = subprocess.run(
+                    ["bash", "-e", "-c", verify_script], capture_output=True, text=True,
+                    env={
+                        **os.environ, "SCOPE_RESULT": "failure", "RUN_FULL_CI": "",
+                        "APPROVAL_VERIFIED": "", "EVENT_NAME": "pull_request",
+                        "BASE_REF": base_ref, "PR_DRAFT": str(is_draft).lower(),
+                    },
+                )
+                self.assertNotEqual(verify_res.returncode, 0, req_job)
+            smoke_script = contract.step_block(contract.job_block(contract.CI, "smoke-acceptance"), "Aggregate scoped smoke gate").split("        run: |\n", 1)[1]
+            smoke_res = subprocess.run(
+                ["bash", "-e", "-c", smoke_script], capture_output=True, text=True,
+                env={
+                    **os.environ, "SCOPE_RESULT": "failure", "RUN_FULL_CI": "",
+                    "APPROVAL_VERIFIED": "", "EVENT_NAME": "pull_request",
+                    "EVENT_ACTION": event_action, "BASE_REF": base_ref,
+                    "PR_DRAFT": str(is_draft).lower(), "PRODUCT_REQUIRED": "true",
+                    "PRODUCT_SMOKE_RESULT": "skipped",
+                },
+            )
+            self.assertNotEqual(smoke_res.returncode, 0)
+            rollup.append(check(ci_run, "Change scope", 4000, conclusion="FAILURE"))
+            rollup.append(check(ci_run, ci_names["commit-trailers"], 4001, conclusion="FAILURE"))
+            rollup.append(check(ci_run, ci_names["runtime-mirror-guard"], 4002, conclusion="FAILURE"))
+            rollup.append(check(ci_run, ci_names["smoke-acceptance"], 4003, conclusion="FAILURE"))
+        else:
+            rollup.append(check(ci_run, ci_names["commit-trailers"], 4001))
+            rollup.append(check(ci_run, ci_names["runtime-mirror-guard"], 4002))
+            rollup.append(check(ci_run, ci_names["smoke-acceptance"], 4003))
+
+        if integ_gh_fail:
+            bridge_if = contract.scalar(contract.job_block(contract.INTEG, "approval-bridge"), "if", 4)
+            gate_err_ctx = {
+                "github.event_name": "pull_request",
+                "github.event.action": event_action,
+                "github.event.pull_request.draft": is_draft,
+                "needs.candidate.outputs.needs_approval_wait": "",
+                "github.event.pull_request.head.repo.full_name": self.REPO,
+                "github.repository": self.REPO,
+            }
+            self.assertFalse(contract.expression(bridge_if, gate_err_ctx))
+            rollup.append(check(integ_run, "candidate", 4010, conclusion="FAILURE"))
+            rollup.append(check(integ_run, integ_name, 4004, conclusion="FAILURE"))
+        else:
+            if bridge_waiting:
+                rollup.append(check(integ_run, "candidate", 4010))
+                rollup.append(check(integ_run, "Await local approval (transition bridge)", 4005, status="WAITING", conclusion=None))
+            elif integ_needs_wait == "true" and integ_name == "ci-integ":
+                rollup.append(check(integ_run, integ_name, 4004, conclusion="FAILURE"))
+            else:
+                rollup.append(check(integ_run, integ_name, 4004))
+
+        obs = {
+            "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": is_draft,
+            "baseRefName": base_ref, "headRefName": self.BRANCH, "headRefOid": sha,
+            "mergeStateStatus": "BLOCKED" if (ci_gh_fail or integ_gh_fail or ci_run_full == "false" or integ_run_full == "false") else "CLEAN",
+            "mergeCommit": None, "autoMergeRequest": None,
+            "statusCheckRollup": rollup,
+        }
+        return obs, [ci_run, integ_run], {
+            "ci_run_full_ci": "error" if ci_gh_fail else ci_out["run_full_ci"],
+            "integ_run_full_ci": "error" if integ_gh_fail else integ_out["run_full_ci"],
+            "integ_needs_approval_wait": "error" if integ_gh_fail else integ_out.get("needs_approval_wait", "false"),
+            "integ_name": integ_name,
+            **ci_names,
+        }
+
+    def test_mandatory_dev_checks_reject_absent_skipped_neutral_cancelled_wrong_workflow_pr_sha(self) -> None:
+        mandatory = ("Commit trailers", "Runtime mirror guard", "Smoke acceptance", "ci-integ")
+
+        for check_name in mandatory:
+            for kind in ("absent_blocked", "absent_clean", "SKIPPED", "NEUTRAL", "CANCELLED", "wrong_workflow", "wrong_pr", "wrong_sha"):
+                with self.subTest(check=check_name, kind=kind):
+                    self.harness.merge_calls.clear()
+                    self.harness.bus_state_path.unlink(missing_ok=True)
+                    self.harness.write_tasks([self._task(status="integrating", reviewed_sha=self.SHA1)])
+                    obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=True)
+                    obs["baseRefName"] = "dev"
+                    if kind in ("absent_blocked", "absent_clean"):
+                        obs["statusCheckRollup"] = [c for c in obs["statusCheckRollup"] if c["name"] != check_name]
+                        obs["mergeStateStatus"] = "BLOCKED" if kind == "absent_blocked" else "CLEAN"
+                    elif kind in ("SKIPPED", "NEUTRAL", "CANCELLED"):
+                        for c in obs["statusCheckRollup"]:
+                            if c["name"] == check_name:
+                                c["conclusion"] = kind
+                    elif kind == "wrong_workflow":
+                        for c in obs["statusCheckRollup"]:
+                            if c["name"] == check_name:
+                                c["workflowName"] = "Other workflow"
+                                rid = github_bus.action_run_id(c)
+                                for r in runs:
+                                    if r["id"] == rid:
+                                        r["name"] = "Other workflow"
+                                        r["path"] = ".github/workflows/other.yml"
+                    elif kind == "wrong_pr":
+                        target_rid = next(
+                            github_bus.action_run_id(c) for c in obs["statusCheckRollup"] if c["name"] == check_name
+                        )
+                        for r in runs:
+                            if r["id"] == target_rid:
+                                r["pull_requests"] = [{"number": self.PR + 99}]
+                    elif kind == "wrong_sha":
+                        target_rid = next(
+                            github_bus.action_run_id(c) for c in obs["statusCheckRollup"] if c["name"] == check_name
+                        )
+                        for r in runs:
+                            if r["id"] == target_rid:
+                                r["head_sha"] = self.SHA2
+
+                    # Queue enough responses for outbound + both reconciliation passes.
+                    try:
+                        self.harness.queue_view(self.PR, *([copy.deepcopy(obs)] * 3))
+                        self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(runs)}] * 3))
+                        self.harness.sync()
+                        card = self.harness.read_task(self.TASK)
+                        if kind == "CANCELLED":
+                            self.assertEqual(card.get("ci_status"), "failure")
+                        elif kind == "wrong_sha":
+                            self.assertNotEqual(card.get("ci_status"), "success")
+                        else:
+                            self.assertEqual(card.get("ci_status"), "running")
+                        self.assertEqual(self.harness.merge_calls, [])
+                    finally:
+                        self.harness.view_scripts.clear()
+                        self.harness.actions_scripts.clear()
+
+        # Positive control: all 4 mandatory checks explicit SUCCESS with valid PR/SHA/workflow,
+        # plus legal SKIPPED/NEUTRAL optional checks and cancelled prior draft runs -> success & merge.
+        self.harness.merge_calls.clear()
+        self.harness.bus_state_path.unlink(missing_ok=True)
+        self.harness.write_tasks([self._task(status="integrating", reviewed_sha=self.SHA1)])
+        obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=True)
+        obs["baseRefName"] = "dev"
+        for opt_name, opt_concl, run_id, job_id, wf_name in (
+            ("Dependency security", "SKIPPED", 9201, 2091, "CI"),
+            ("Voice audio D1 (isolated PostGIS)", "SKIPPED", 9201, 2092, "CI"),
+            ("readonly-admin-root-failure-readback", "SKIPPED", 9202, 2093, "CI (integration trunk)"),
+            ("Optional advisory note", "NEUTRAL", 9202, 2094, "CI (integration trunk)"),
+        ):
+            obs["statusCheckRollup"].append({
+                "__typename": "CheckRun", "workflowName": wf_name, "name": opt_name,
+                "status": "COMPLETED", "conclusion": opt_concl,
+                "startedAt": "2026-12-26T17:10:00Z", "completedAt": "2026-12-26T17:10:01Z",
+                "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/{run_id}/job/{job_id}",
+            })
+        self.harness.queue_view(self.PR, *([copy.deepcopy(obs)] * 4))
+        self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(runs)}] * 4))
+        self.harness.sync()
+        self.assertEqual(self.harness.read_task(self.TASK)["ci_status"], "success")
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_push_after_approval_invalidates_review_converts_to_draft_and_requires_resignoff(self) -> None:
+        self.harness.write_tasks([self._task(status="integrating", reviewed_sha=self.SHA1)])
+        # Real workflow gate for SHA2 synchronize on an already-ready dev PR:
+        # must emit run_full_ci=false and draft-only check names (never required names).
+        drifted_obs, drifted_runs, sync_meta = self._event_checks_from_real_workflows(
+            self.SHA2, event_action="synchronize", is_draft=False,
+        )
+        self.assertEqual(sync_meta["ci_run_full_ci"], "false")
+        self.assertEqual(sync_meta["integ_run_full_ci"], "false")
+        self.assertEqual(sync_meta["commit-trailers"], "Commit trailers (draft fast check)")
+        self.assertEqual(sync_meta["runtime-mirror-guard"], "Runtime mirror guard (draft fast check)")
+        self.assertEqual(sync_meta["smoke-acceptance"], "Smoke acceptance (draft fast check)")
+        self.assertEqual(sync_meta["integ_name"], "ci-integ (draft checkpoint)")
+
+        # Round 1: new SHA2 pushed after approval -> invalidated, converted to draft, no merge.
+        self.harness.queue_view(self.PR, drifted_obs, drifted_obs)
+        self.harness.queue_actions_runs(self.SHA2, *([{"workflow_runs": drifted_runs}] * 2))
+        self.harness.sync()
+        card = self.harness.read_task(self.TASK)
+        self.assertEqual(card["status"], "in_progress")
+        self.assertNotIn("reviewed_sha", card)
+        self.assertNotIn("candidate_sha", card)
+        self.assertNotIn("ci_status", card)
+        self.assertEqual(
+            self.harness.ready_calls,
+            [["pr", "ready", str(self.PR), "--undo", "--repo", self.REPO]],
+        )
+        self.assertEqual(self.harness.merge_calls, [])
+
+        # Round 2: fresh handoff on SHA2 with draft fast checks stays draft, cannot merge.
+        self.harness.ready_calls.clear()
+        self.harness.write_tasks([self._task(
+            status="review",
+            candidate_generation="gen-2",
+            candidate_sha=self.SHA2,
+            candidate_review_handoff={
+                "owner": "Gemini2",
+                "reviewer": "Codex",
+                "candidate_sha": self.SHA2,
+                "candidate_branch": self.BRANCH,
+                "candidate_generation": "gen-2",
+            },
+        )])
+        sha2_draft, sha2_draft_runs = self._draft_fast_ci(self.SHA2, is_draft=True)
+        self.harness.queue_view(self.PR, sha2_draft, sha2_draft, sha2_draft)
+        self.harness.queue_actions_runs(self.SHA2, *([{"workflow_runs": sha2_draft_runs}] * 3))
+        self.harness.sync()
+        self.assertEqual(self.harness.ready_calls, [])
+        self.assertEqual(self.harness.merge_calls, [])
+
+        # Round 3: fresh approval on SHA2 promotes to ready once; real ready_for_review gate
+        # triggers a single full CI run on SHA2 under all 4 required names -> auto-merge.
+        self.harness.queue_reviews(self.PR, [{
+            "id": 5, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA2,
+        }])
+        sha2_full, sha2_full_runs, ready_meta = self._event_checks_from_real_workflows(
+            self.SHA2, event_action="ready_for_review", is_draft=False,
+            reviews=[{
+                "id": 5, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA2,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
+        )
+        self.assertEqual(ready_meta["ci_run_full_ci"], "true")
+        self.assertEqual(ready_meta["integ_run_full_ci"], "true")
+        self.assertEqual(ready_meta["commit-trailers"], "Commit trailers")
+        self.assertEqual(ready_meta["runtime-mirror-guard"], "Runtime mirror guard")
+        self.assertEqual(ready_meta["smoke-acceptance"], "Smoke acceptance")
+        self.assertEqual(ready_meta["integ_name"], "ci-integ")
+
+        self.harness.queue_view(self.PR, sha2_draft, sha2_draft, sha2_draft, sha2_full, sha2_full, sha2_full)
+        self.harness.queue_actions_runs(
+            self.SHA2,
+            {"workflow_runs": sha2_draft_runs},
+            {"workflow_runs": sha2_draft_runs},
+            {"workflow_runs": sha2_draft_runs},
+            {"workflow_runs": sha2_full_runs},
+            {"workflow_runs": sha2_full_runs},
+            {"workflow_runs": sha2_full_runs},
+        )
+        self.harness.sync()
+        self.assertEqual(self.harness.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_synchronize_handoff_race_converts_unapproved_ready_pr_back_to_draft(self) -> None:
+        # Owner pushed SHA2 (real synchronize gate: fast checks only) and handed off
+        # before the bus ran `gh pr ready --undo` for the previous approval.
+        self.harness.write_tasks([self._task(
+            status="review",
+            candidate_generation="gen-2",
+            candidate_sha=self.SHA2,
+            candidate_review_handoff={
+                "owner": "Gemini2",
+                "reviewer": "Codex",
+                "candidate_sha": self.SHA2,
+                "candidate_branch": self.BRANCH,
+                "candidate_generation": "gen-2",
+            },
+        )])
+        sync_obs, sync_runs, sync_meta = self._event_checks_from_real_workflows(
+            self.SHA2, event_action="synchronize", is_draft=False,
+        )
+        self.assertEqual(sync_meta["ci_run_full_ci"], "false")
+        self.assertEqual(sync_meta["integ_run_full_ci"], "false")
+
+        # Round 1: bus sees unapproved review PR that is ready with draft-only checks -> undo ready, no merge.
+        self.harness.queue_view(self.PR, sync_obs, sync_obs, sync_obs)
+        self.harness.queue_actions_runs(self.SHA2, *([{"workflow_runs": sync_runs}] * 3))
+        self.harness.sync()
+        self.assertEqual(
+            self.harness.ready_calls,
+            [["pr", "ready", str(self.PR), "--undo", "--repo", self.REPO]],
+        )
+        self.assertEqual(self.harness.merge_calls, [])
+
+        # Round 2: now draft; reviewer approves SHA2 -> bus readies PR once -> full CI -> auto-merge.
+        self.harness.ready_calls.clear()
+        draft_obs = {**sync_obs, "isDraft": True}
+        full_obs, full_runs, ready_meta = self._event_checks_from_real_workflows(
+            self.SHA2, event_action="ready_for_review", is_draft=False,
+            reviews=[{
+                "id": 6, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA2,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
+        )
+        self.assertEqual(ready_meta["ci_run_full_ci"], "true")
+        self.assertEqual(ready_meta["integ_run_full_ci"], "true")
+        self.harness.queue_reviews(self.PR, [{
+            "id": 6, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA2,
+        }])
+        self.harness.queue_view(self.PR, draft_obs, draft_obs, draft_obs, full_obs, full_obs, full_obs)
+        self.harness.queue_actions_runs(
+            self.SHA2,
+            {"workflow_runs": sync_runs},
+            {"workflow_runs": sync_runs},
+            {"workflow_runs": sync_runs},
+            {"workflow_runs": full_runs},
+            {"workflow_runs": full_runs},
+            {"workflow_runs": full_runs},
+        )
+        self.harness.sync()
+        self.assertEqual(self.harness.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_transition_safety_old_bus_readies_before_review_with_new_workflow_no_deadlock(self) -> None:
+        # Simulate OLD bus behavior (calling `gh pr ready` at handoff while still in `review`,
+        # before independent review approval) paired with the NEW workflows.
+        self.harness.write_tasks([self._task(status="review")])
+
+        # 1. Draft PR opened: new workflow runs fast checks only.
+        _, _, opened_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="opened", is_draft=True,
+        )
+        self.assertEqual(opened_meta["ci_run_full_ci"], "false")
+        self.assertEqual(opened_meta["integ_run_full_ci"], "false")
+
+        # 2. Old bus marks PR ready at handoff (before approval) -> GitHub fires unapproved ready_for_review.
+        # Real new workflow gates MUST pause ci-integ behind approval-bridge (never emit ci-integ SUCCESS).
+        unapproved_obs, unapproved_runs, unapproved_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False, include_waiting_bridge=True,
+        )
+        self.assertEqual(unapproved_meta["ci_run_full_ci"], "false")
+        self.assertEqual(unapproved_meta["integ_run_full_ci"], "false")
+        self.assertEqual(unapproved_meta["integ_needs_approval_wait"], "true")
+        self.assertEqual(unapproved_meta["integ_name"], "ci-integ (draft checkpoint)")
+        self.assertTrue(any(
+            c.get("name") == github_bus.TRANSITION_BRIDGE_CHECK_NAME and c.get("status") == "WAITING"
+            for c in unapproved_obs["statusCheckRollup"]
+        ))
+        self.assertFalse(any(
+            c.get("name") == "ci-integ" and c.get("conclusion") == "SUCCESS"
+            for c in unapproved_obs["statusCheckRollup"]
+        ))
+
+        # 3. Reviewer approves same SHA1 on GitHub -> ready_for_review NOW passes the approval gate
+        # with all 4 required names (no deadlock even when paired with old bus that posts no comment).
+        approved_review = [{
+            "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+            "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+        }]
+        ready_obs, ready_runs, ready_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False, reviews=approved_review,
+        )
+        self.assertEqual(ready_meta["ci_run_full_ci"], "true")
+        self.assertEqual(ready_meta["integ_run_full_ci"], "true")
+        self.assertEqual(ready_meta["commit-trailers"], "Commit trailers")
+        self.assertEqual(ready_meta["runtime-mirror-guard"], "Runtime mirror guard")
+        self.assertEqual(ready_meta["smoke-acceptance"], "Smoke acceptance")
+        self.assertEqual(ready_meta["integ_name"], "ci-integ")
+
+        self.harness.queue_reviews(self.PR, approved_review)
+        self.harness.queue_view(self.PR, ready_obs, ready_obs, ready_obs, ready_obs, ready_obs)
+        self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": ready_runs}] * 5))
+        self.harness.sync()
+        self.assertEqual(self.harness.ready_calls, [])
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_merged_dev_pr_requires_verified_mandatory_checks_and_never_aborts_other_tasks(self) -> None:
+        sibling_task_id = "SIBLING-HEALTHY"
+        sibling_pr = 7002
+        sibling_branch = "codex/sibling-healthy"
+        sibling_url = f"https://github.com/{self.REPO}/pull/{sibling_pr}"
+
+        def make_sibling() -> dict[str, Any]:
+            return {
+                "id": sibling_task_id,
+                "title": sibling_task_id,
+                "phase": "test",
+                "summary_zh": sibling_task_id,
+                "owner": "Codex",
+                "reviewer": "Claude2",
+                "status": "integrating",
+                "depends_on": [],
+                "artifacts": [],
+                "acceptance": [],
+                "next": "approved",
+                "last_update": "2026-12-26T17:00:00Z",
+                "candidate_generation": "gen-sib",
+                "candidate_sha": self.SHA2,
+                "reviewed_sha": self.SHA2,
+                "candidate_branch": sibling_branch,
+                "pr_url": sibling_url,
+                "candidate_review_handoff": {
+                    "owner": "Codex",
+                    "reviewer": "Claude2",
+                    "candidate_sha": self.SHA2,
+                    "candidate_branch": sibling_branch,
+                    "candidate_generation": "gen-sib",
+                },
+            }
+
+        cases = ("empty", "ci_integ_skipped", "ci_integ_cancelled", "full_green")
+        for kind in cases:
+            with self.subTest(kind=kind):
+                self.harness.merge_calls.clear()
+                self.harness.view_scripts.clear()
+                self.harness.actions_scripts.clear()
+                self.harness.bus_state_path.unlink(missing_ok=True)
+                task = self._task(
+                    status="integrating",
+                    reviewed_sha=self.SHA1,
+                    required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+                )
+                self.harness.write_tasks([task, make_sibling()])
+                obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+                obs.update(
+                    state="MERGED",
+                    baseRefName="dev",
+                    mergeCommit={"oid": self.SHA2},
+                    mergedAt="2026-12-26T17:45:00Z",
+                    mergeStateStatus="UNKNOWN",
+                )
+                if kind == "empty":
+                    obs["statusCheckRollup"] = []
+                    runs = []
+                elif kind == "ci_integ_skipped":
+                    for check in obs["statusCheckRollup"]:
+                        if check["name"] == "ci-integ":
+                            check["conclusion"] = "SKIPPED"
+                elif kind == "ci_integ_cancelled":
+                    for check in obs["statusCheckRollup"]:
+                        if check["name"] == "ci-integ":
+                            check["conclusion"] = "CANCELLED"
+                    for run in runs:
+                        if run["id"] == 9202:
+                            run["conclusion"] = "cancelled"
+                else:
+                    for run in runs:
+                        self.harness.queue_api(*self.harness.attempt_jobs(obs, run))
+                sibling_obs = self.harness.observation(
+                    url=sibling_url, branch=sibling_branch, head=self.SHA2, ci="success",
+                )
+                sibling_obs["baseRefName"] = "dev"
+                self.harness.queue_view(self.PR, *([copy.deepcopy(obs)] * 4))
+                if kind != "empty":
+                    self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(runs)}] * 4))
+                self.harness.queue_view(sibling_pr, *([copy.deepcopy(sibling_obs)] * 4))
+                self.harness.sync()
+                bus_state = json.loads(self.harness.bus_state_path.read_text(encoding="utf-8"))
+                self.assertIsNone(bus_state["last_error"])
+                card = self.harness.read_task(self.TASK)
+                sibling = self.harness.read_task(sibling_task_id)
+                self.assertEqual(sibling["ci_status"], "success")
+                self.assertEqual(
+                    self.harness.merge_calls,
+                    [["pr", "merge", str(sibling_pr), "--repo", self.REPO, "--auto", "--squash"]],
+                )
+                if kind == "full_green":
+                    self.assertEqual(card["status"], "acceptance")
+                    self.assertEqual(card["ci_status"], "success")
+                    self.assertEqual(card["merge_sha"], self.SHA2)
+                elif kind == "ci_integ_cancelled":
+                    self.assertEqual(card["status"], "in_progress")
+                    self.assertEqual(card["ci_status"], "failure")
+                    self.assertNotIn("merge_sha", card)
+                else:
+                    self.assertEqual(card["status"], "integrating")
+                    self.assertEqual(card["ci_status"], "running")
+                    self.assertNotIn("merge_sha", card)
+
+        # Positive control: normal OPEN verified CI -> auto-merge requested -> MERGED with verified 4 checks.
+        self.harness.merge_calls.clear()
+        self.harness.view_scripts.clear()
+        self.harness.actions_scripts.clear()
+        self.harness.bus_state_path.unlink(missing_ok=True)
+        task = self._task(
+            status="integrating",
+            reviewed_sha=self.SHA1,
+            required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+        )
+        self.harness.write_tasks([task])
+        open_obs, full_runs = self._full_ci(self.SHA1, include_cancelled_drafts=True)
+        open_obs["baseRefName"] = "dev"
+        self.harness.queue_view(self.PR, *([copy.deepcopy(open_obs)] * 4))
+        self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(full_runs)}] * 4))
+        self.harness.sync()
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+        )
+        merged_obs = copy.deepcopy(open_obs)
+        merged_obs.update(state="MERGED", mergeCommit={"oid": self.SHA2}, mergeStateStatus="UNKNOWN",
+                          mergedAt="2026-12-26T17:45:00Z")
+        for run in full_runs:
+            if run["conclusion"] == "success":
+                self.harness.queue_api(*self.harness.attempt_jobs(merged_obs, run))
+        self.harness.queue_view(self.PR, *([copy.deepcopy(merged_obs)] * 2))
+        self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(full_runs)}] * 2))
+        self.harness.sync()
+        card = self.harness.read_task(self.TASK)
+        self.assertEqual(card["status"], "acceptance")
+        self.assertEqual(card["ci_status"], "success")
+        self.assertEqual(card["merge_sha"], self.SHA2)
+
+    def _merged_gate_evidence(self, obs, runs):
+        """Project the two first-step runner headers and attempt jobs, without log bodies."""
+        replies = {}
+        for run, gate, job_id in zip(runs, ("Change scope", "candidate"), (3001, 3002)):
+            rid, attempt = run["id"], run["run_attempt"]
+            run["pull_requests"] = []
+            obs["statusCheckRollup"].append({
+                "__typename": "CheckRun", "name": gate, "workflowName": run["name"],
+                "status": "COMPLETED", "conclusion": "SUCCESS",
+                "startedAt": run.get("run_started_at", run["created_at"]), "completedAt": "2026-12-26T17:11:00Z",
+                "detailsUrl": f"{run['html_url']}/job/{job_id}",
+            })
+            prefix = f"repos/{self.REPO}/actions"
+            path, payload = self.harness.attempt_jobs(obs, run)
+            replies[path] = payload
+            lines = [
+                "##[group]Run if ...", "env:", "  EVENT_NAME: pull_request",
+                "  EVENT_ACTION: ready_for_review", "  BASE_REF: dev", "  PR_DRAFT: false",
+                f"  PR_NUMBER: {self.PR}", f"  PR_HEAD_SHA: {self.SHA1}", f"  PR_HEAD_REF: {self.BRANCH}",
+                f"  PR_HEAD_REPO: {self.REPO}", f"  REPO: {self.REPO}", f"  RUN_ID: {rid}",
+                "  PR_UPDATED_AT: 2026-12-26T17:09:58Z", f"  GITHUB_SHA: {'a' * 40}",
+                f"  RUN_ATTEMPT: {attempt}", f"  CURRENT_WORKFLOW_PATH: {run['path']}", "##[endgroup]",
+                f"Same-SHA approval verified for PR #{self.PR} head {self.SHA1}: running full CI.",
+            ]
+            header = "".join(f"2026-12-26T17:10:00.0000000Z {line}\n" for line in lines)
+            replies[f"{prefix}/jobs/{job_id}/logs"] = subprocess.CompletedProcess([], 0, header, "")
+        return replies
+
+    def _assert_merged_receipt(self, obs, runs, replies, *, accepted: bool) -> None:
+        h = self.harness
+        start = len(h.read_logs())
+        obs.update(state="MERGED", mergeCommit={"oid": self.SHA2}, mergeStateStatus="UNKNOWN",
+                   mergedAt="2026-12-26T17:45:00Z")
+        h.queue_view(self.PR, *([obs] * 3))
+        h.queue_actions_runs(self.SHA1, *([{"workflow_runs": runs}] * 3))
+        for path, payload in replies.items():
+            h.queue_api(path, payload, payload)
+        h.sync()
+        self.assertIsNone(github_bus.load_bus_state(h.config)["last_error"])
+        card = h.read_task(self.TASK)
+        receipts = [
+            row["merge_sha"] for row in h.read_logs()[start:]
+            if row.get("type") == "candidate_reconciled" and row.get("merge_sha")
+        ]
+        self.assertEqual(
+            (card["status"], card["ci_status"], card.get("merge_sha"), receipts),
+            ("acceptance", "success", self.SHA2, [self.SHA2]) if accepted else ("integrating", "running", None, []),
+        )
+        self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
+    def test_merged_pr_excludes_runs_seen_before_approval_even_without_a_matching_trigger(self) -> None:
+        h = self.harness
+        for generation in (None, "gen-0", "gen-1"):
+            with self.subTest(trigger_generation=generation):
+                self._reset_harness()
+                h.write_tasks([self._task(required_acceptance=["same_sha_independent_review_ci_dev_merge"])])
+                pending, running = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+                for run in running:
+                    run.update(status="in_progress", conclusion=None)
+                for check in pending["statusCheckRollup"]:
+                    check.update(status="IN_PROGRESS", conclusion=None, completedAt=None)
+                # Already ready. Approval while these same runs are in progress
+                # does not require a draft transition or create a trigger.
+                h.queue_view(self.PR, *([pending] * 7))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": running}] * 7))
+                h.sync()
+                self.assertIsNone(github_bus.load_bus_state(h.config)["last_error"])
+                self.assertEqual(h.read_task(self.TASK)["status"], "review")
+                h.queue_reviews(self.PR, [{
+                    "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+                }])
+                h.queue_api(f"repos/{self.REPO}/actions/runs/9202/pending_deployments", [], [])
+                h.sync()
+                self.assertEqual(h.read_task(self.TASK)["reviewed_sha"], self.SHA1)
+                state = github_bus.load_bus_state(h.config)
+                self.assertIsNone(state["last_error"])
+                entry = state["tasks"][self.TASK]
+                self.assertEqual(entry["pre_approval_run_ids"][f"{self.PR}:{self.SHA1}"], [9201, 9202])
+                self.assertNotIn("full_ci_trigger", entry)
+                if generation:
+                    entry["full_ci_trigger"] = {
+                        "pr": self.PR, "head_sha": self.SHA1, "candidate_generation": generation,
+                        "pre_existing_run_ids": [9101, 9102],
+                    }
+                    github_bus.save_bus_state(h.config, state)
+                obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+                self._assert_merged_receipt(obs, runs, self._merged_gate_evidence(obs, runs), accepted=False)
+
+    def test_merged_pr_accepts_fresh_runs_for_this_pr_and_head(self) -> None:
+        h = self.harness
+        h.write_tasks([self._task(status="integrating", reviewed_sha=self.SHA1,
+                                  required_acceptance=["same_sha_independent_review_ci_dev_merge"])])
+        state = github_bus.default_bus_state()
+        state["tasks"][self.TASK] = {"pre_approval_run_ids": {
+            f"{self.PR}:{self.SHA1}": [9101, 9102],
+            f"{self.PR}:{self.SHA2}": [9201],
+            f"{self.PR + 1}:{self.SHA1}": [9202],
+        }}
+        github_bus.save_bus_state(h.config, state)
+        obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        self._assert_merged_receipt(obs, runs, self._merged_gate_evidence(obs, runs), accepted=True)
+
+    def _approved_receipt_task(self, *, approved_at: str | None = "2026-12-26T17:09:00Z", **overrides: Any) -> dict[str, Any]:
+        task = self._task(
+            status="integrating",
+            reviewed_sha=self.SHA1,
+            required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+        )
+        if approved_at is None:
+            task["worker_outcomes"] = {}
+        else:
+            task["worker_outcomes"] = {
+                "approve-1": {
+                    "command": "approve",
+                    "outcome": "advanced",
+                    "agent": "Codex",
+                    "role": "reviewer",
+                    "candidate_sha": self.SHA1,
+                    "candidate_generation": "gen-1",
+                    "at": approved_at,
+                }
+            }
+        task.update(overrides)
+        return task
+
+    def _drop_run_pr_links_and_gate_replies(
+        self, obs: dict[str, Any], runs: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        full_runs = [run for run in runs if run["id"] in (9201, 9202)]
+        for run in runs:
+            run["pull_requests"] = []
+        return self._merged_gate_evidence(obs, full_runs)
+
+    def test_merged_pr_own_post_approval_ci_without_trigger_with_listed_drafts_and_peers(self) -> None:
+        h = self.harness
+        cases = (
+            ("s1_single_listed_drafts", None, "2026-12-26T17:09:00Z", "2026-12-26T17:10:00Z", True),
+            ("m1_peer_in_progress", "in_progress", "2026-12-26T17:09:00Z", "2026-12-26T17:10:00Z", True),
+            ("m2_peer_blocked", "blocked", "2026-12-26T17:09:00Z", "2026-12-26T17:10:00Z", True),
+            ("missing_approval_receipt", None, None, "2026-12-26T17:10:00Z", False),
+            ("empty_approval_timestamp", None, "", "2026-12-26T17:10:00Z", False),
+            ("run_not_after_approval", None, "2026-12-26T17:09:00Z", "2026-12-26T17:09:00Z", False),
+        )
+        for label, peer_status, approved_at, ci_created_at, accepted in cases:
+            with self.subTest(case=label):
+                self._reset_harness()
+                own = self._approved_receipt_task(approved_at=approved_at)
+                tasks = [own]
+                if peer_status is not None:
+                    tasks.append(self._task(
+                        id="PEER-TASK",
+                        title="PEER-TASK",
+                        owner="Claude",
+                        reviewer="Codex",
+                        status=peer_status,
+                        reviewed_sha=None,
+                        candidate_generation="gen-peer",
+                        candidate_review_handoff={
+                            "owner": "Claude",
+                            "reviewer": "Codex",
+                            "candidate_sha": self.SHA1,
+                            "candidate_branch": self.BRANCH,
+                            "candidate_generation": "gen-peer",
+                        },
+                    ))
+                h.write_tasks(tasks)
+                state = github_bus.default_bus_state()
+                state["tasks"][self.TASK] = {
+                    "pre_approval_run_ids": {f"{self.PR}:{self.SHA1}": [9101, 9102]},
+                }
+                github_bus.save_bus_state(h.config, state)
+                obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=True)
+                for run in runs:
+                    if run["id"] == 9201:
+                        run["created_at"] = ci_created_at
+                replies = self._drop_run_pr_links_and_gate_replies(obs, runs)
+                obs.update(
+                    state="MERGED",
+                    mergeCommit={"oid": self.SHA2},
+                    mergeStateStatus="UNKNOWN",
+                    mergedAt="2026-12-26T17:45:00Z",
+                )
+                h.queue_view(self.PR, *([copy.deepcopy(obs)] * 6))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(runs)}] * 6))
+                for path, payload in replies.items():
+                    h.queue_api(path, *([copy.deepcopy(payload)] * 6))
+                h.sync()
+                self.assertIsNone(github_bus.load_bus_state(h.config)["last_error"])
+                card = h.read_task(self.TASK)
+                self.assertEqual(
+                    (card["status"], card["ci_status"], card.get("merge_sha")),
+                    ("acceptance", "success", self.SHA2) if accepted else ("integrating", "running", None),
+                )
+                if peer_status is not None:
+                    peer = h.read_task("PEER-TASK")
+                    self.assertEqual(peer["status"], peer_status)
+                    self.assertNotIn("merge_sha", peer)
+                self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
+    def test_merged_pr_own_post_approval_ci_survives_ready_timeout_and_abort(self) -> None:
+        h = self.harness
+        cases = (
+            ("s3_timeout", github_bus.GitHubBusOffline("GitHub CLI timed out after 8s while running: gh pr ready")),
+            ("s3_killed", KeyboardInterrupt()),
+        )
+        for label, exc in cases:
+            with self.subTest(case=label):
+                self._reset_harness()
+                acc = {"required_acceptance": ["same_sha_independent_review_ci_dev_merge"]}
+                h.write_tasks([self._task(**acc)])
+                draft_obs, draft_runs = self._draft_fast_ci(self.SHA1, is_draft=True)
+
+                def queue(obs_item: dict[str, Any], run_items: list[dict[str, Any]], count: int = 5) -> None:
+                    h.view_scripts.clear()
+                    h.actions_scripts.clear()
+                    h.queue_view(self.PR, *([copy.deepcopy(obs_item)] * count))
+                    h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(run_items)}] * count))
+
+                # Round 1: observe draft runs before approval.
+                queue(draft_obs, draft_runs)
+                h.sync()
+                entry = github_bus.load_bus_state(h.config)["tasks"][self.TASK]
+                self.assertEqual(entry["pre_approval_run_ids"][f"{self.PR}:{self.SHA1}"], [9101, 9102])
+
+                # Round 2: approve task, then `gh pr ready` times out or supervisor is killed before saving.
+                h.write_tasks([self._approved_receipt_task()])
+                real_run_gh = github_bus.run_gh
+                ready_seen: list[list[str]] = []
+
+                def failing_ready(args: list[str], *a: Any, **kw: Any) -> Any:
+                    if args[:2] == ["pr", "ready"]:
+                        ready_seen.append(args)
+                        raise exc
+                    return real_run_gh(args, *a, **kw)
+
+                queue(draft_obs, draft_runs)
+                with mock.patch.object(github_bus, "run_gh", side_effect=failing_ready):
+                    if isinstance(exc, KeyboardInterrupt):
+                        with self.assertRaises(KeyboardInterrupt):
+                            h.sync()
+                    else:
+                        h.sync()
+                self.assertEqual(len(ready_seen), 1)
+                state = github_bus.load_bus_state(h.config)
+                self.assertIsNone(state["tasks"][self.TASK].get("full_ci_trigger"))
+                if label == "s3_timeout":
+                    self.assertIsNotNone(state.get("offline_until"))
+                    self.assertIsNotNone(state["tasks"][self.TASK].get("full_ci_attested"))
+                    state["offline_until"] = None
+                    github_bus.save_bus_state(h.config, state)
+
+                # Round 3: PR is already ready with full CI passing; bus requests auto-merge without trigger.
+                full_obs, full_runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+                combined_obs = copy.deepcopy(full_obs)
+                combined_obs["statusCheckRollup"] = (
+                    copy.deepcopy(draft_obs["statusCheckRollup"]) + combined_obs["statusCheckRollup"]
+                )
+                combined_runs = copy.deepcopy(draft_runs) + copy.deepcopy(full_runs)
+                h.merge_calls.clear()
+                queue(combined_obs, combined_runs)
+                h.sync()
+                self.assertEqual(h.read_task(self.TASK)["ci_status"], "success")
+                self.assertEqual(len(h.merge_calls), 1)
+                self.assertIsNone(github_bus.load_bus_state(h.config)["tasks"][self.TASK].get("full_ci_trigger"))
+
+                # Round 4: PR is merged with draft runs still listed and PR links dropped.
+                merged_obs = copy.deepcopy(combined_obs)
+                merged_obs.update(
+                    state="MERGED",
+                    mergeCommit={"oid": self.SHA2},
+                    mergeStateStatus="UNKNOWN",
+                    mergedAt="2026-12-26T17:45:00Z",
+                )
+                merged_runs = copy.deepcopy(combined_runs)
+                replies = self._drop_run_pr_links_and_gate_replies(merged_obs, merged_runs)
+                h.api_scripts.clear()
+                h.merge_calls.clear()
+                h.ready_calls.clear()
+                queue(merged_obs, merged_runs, count=4)
+                for path, payload in replies.items():
+                    h.queue_api(path, *([copy.deepcopy(payload)] * 4))
+                h.sync()
+                self.assertIsNone(github_bus.load_bus_state(h.config)["last_error"])
+                card = h.read_task(self.TASK)
+                self.assertEqual(
+                    (card["status"], card["ci_status"], card.get("merge_sha")),
+                    ("acceptance", "success", self.SHA2),
+                )
+                self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
+    def _approved_merged_inputs(self, *, linked=(), ci_attempt=1):
+        self._reset_harness()
+        self.harness.write_tasks([self._task(
+            status="integrating", reviewed_sha=self.SHA1, required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+        )])
+        obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        runs[0]["run_attempt"] = ci_attempt
+        replies = self._merged_gate_evidence(obs, runs)
+        for index in linked:
+            runs[index]["pull_requests"] = [{
+                "number": self.PR, "head": {"sha": self.SHA1, "ref": self.BRANCH}, "base": {"ref": "dev"},
+            }]
+        return obs, runs, replies
+
+    def test_merged_pr_rejects_conflicting_snapshots_of_a_required_job_or_used_gate(self) -> None:
+        # The attempt lists are already fixed. Only the PR rollup contains a
+        # second claim on this job, possibly hidden by time or name selection.
+        early = "2026-12-26T17:09:59Z"
+        conflicts = (
+            ((), "Commit trailers", {"completedAt": "2026-12-26T17:55:00Z"}),
+            ((0,), "Runtime mirror guard", {"startedAt": early, "conclusion": "FAILURE"}),
+            ((1,), "Smoke acceptance", {"name": "Smoke acceptance (draft fast check)"}),
+            ((0, 1), "ci-integ", {"workflowName": "Other workflow"}),
+            ((0, 1), "Commit trailers", {"startedAt": early}),
+            ((0,), "ci-integ", {"name": "ci-integ (draft checkpoint)"}),
+            ((), "ci-integ", {"completedAt": None}),
+            ((1,), "Commit trailers", {"__typename": "StatusContext"}),
+            ((0, 1), "Smoke acceptance", {"state": "FAILURE"}),
+            ((0,), "Change scope", {"completedAt": "2026-12-26T17:11:01Z"}),
+            ((1,), "candidate", {"startedAt": early, "conclusion": "FAILURE"}),
+            ((), "Change scope", {"name": "other job"}),
+            ((), "candidate", {"workflowName": "CI"}),
+            ((), "candidate", {"startedAt": early, "status": "IN_PROGRESS", "conclusion": None}),
+            ((1,), "Change scope", {"startedAt": early, "conclusion": "SKIPPED"}),
+        )
+        for (linked, name, change), first in itertools.product(conflicts, (True, False)):
+            with self.subTest(linked=linked, name=name, change=change, first=first):
+                obs, runs, replies = self._approved_merged_inputs(linked=linked)
+                rows = obs["statusCheckRollup"]
+                row = next(check for check in rows if check["name"] == name)
+                rows.insert(0 if first else len(rows), dict(row, **change))
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_rejects_a_second_owner_of_the_same_rollup_job_id(self) -> None:
+        api = f"https://api.github.com/repos/{self.REPO}"
+        aliases = (
+            "https://github.com/other/repo/actions/runs/9201/job/",
+            f"https://github.com/{self.REPO}/actions/runs/9202/job/",
+            f"{api}/actions/jobs/",
+            f"{api}/check-runs/",
+        )
+        for name, prefix, first in itertools.product(("Commit trailers", "Change scope"), aliases, (True, False)):
+            with self.subTest(name=name, prefix=prefix, first=first):
+                obs, runs, replies = self._approved_merged_inputs()
+                rows = obs["statusCheckRollup"]
+                row = next(check for check in rows if check["name"] == name)
+                url = prefix + row["detailsUrl"].rsplit("/", 1)[1]
+                rows.insert(0 if first else len(rows), dict(row, detailsUrl=url, name="other job"))
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_foreign_branch_cannot_claim_a_selected_job_id(self) -> None:
+        for name, collision in itertools.product(("ci-integ", "candidate"), (True, False)):
+            with self.subTest(name=name, collision=collision):
+                obs, runs, replies = self._approved_merged_inputs(linked=(1,))
+                url = f"https://github.com/{self.REPO}/actions/runs/9302"
+                runs.append(dict(runs[1], id=9302, head_branch="another-branch", html_url=url,
+                                 pull_requests=[{"number": self.PR + 1}]))
+                rows = obs["statusCheckRollup"]
+                row = next(check for check in rows if check["name"] == name)
+                job_id = row["detailsUrl"].rsplit("/", 1)[1] if collision else "9303"
+                rows.append(dict(row, detailsUrl=f"{url}/job/{job_id}"))
+                self._assert_merged_receipt(obs, runs, replies, accepted=not collision)
+
+    def test_merged_pr_accepts_consistent_snapshots_and_distinct_jobs_on_retry(self) -> None:
+        for linked, first in itertools.product(((), (0,), (1,), (0, 1)), (True, False)):
+            with self.subTest(linked=linked, first=first):
+                obs, runs, replies = self._approved_merged_inputs(linked=linked, ci_attempt=2)
+                rows = obs["statusCheckRollup"]
+                # A failed job in the previous attempt has the same name and
+                # run, but its job ID is distinct from the successful retry.
+                runs[0]["created_at"] = "2026-12-26T17:09:58Z"
+                runs[0]["run_started_at"] = "2026-12-26T17:10:00Z"
+                previous = dict(rows[0], detailsUrl=f"{runs[0]['html_url']}/job/1001", conclusion="FAILURE",
+                                startedAt="2026-12-26T17:09:58Z", completedAt="2026-12-26T17:09:59Z")
+                duplicates = [dict(row) for row in rows]
+                duplicates[0]["startedAt"] = "2026-12-26T17:10:00.000+00:00"
+                if len(linked) == 2:
+                    # Neither gate supplies evidence when both PR links survive.
+                    duplicates[-1]["completedAt"] = "2026-12-26T17:11:01Z"
+                extra = [previous, *duplicates]
+                obs["statusCheckRollup"] = extra + rows if first else rows + extra
+                self._assert_merged_receipt(obs, runs, replies, accepted=True)
+
+    def test_merged_pr_run_identity_must_agree_with_its_links_and_candidate(self) -> None:
+        api = f"https://api.github.com/repos/{self.REPO}"
+        conflicts = {
+            "head_commit": {"id": self.SHA2},
+            "head_repository": {"full_name": "other/repo"},
+            "url": f"{api}/actions/runs/9202",
+            "workflow_url": f"{api}/actions/workflows/102",
+            "jobs_url": f"{api}/actions/runs/9201/attempts/2/jobs",
+            "previous_attempt_url": f"{api}/actions/runs/9201/attempts/1",
+        }
+        for linked, field in itertools.product(((), (0,), (0, 1)), conflicts):
+            with self.subTest(linked=linked, run_field=field):
+                obs, runs, replies = self._approved_merged_inputs(linked=linked)
+                runs[0][field] = conflicts[field]
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+        for linked in ((0,), (0, 1)):
+            for field, value in (
+                ("url", f"{api}/pulls/{self.PR + 1}"),
+                ("html_url", self.pr_url.replace(self.REPO, "other/repo")),
+                ("head", {"repo": {"url": "https://api.github.com/repos/other/repo"}}),
+                ("base", {"repo": {"id": 456}}),
+            ):
+                with self.subTest(linked=linked, pr_field=field):
+                    obs, runs, replies = self._approved_merged_inputs(linked=linked)
+                    runs[0]["repository"] = {"id": 123}
+                    runs[0]["pull_requests"][0][field] = value
+                    self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_run_identities_must_agree_across_workflows(self) -> None:
+        for field, left, right in (
+            ("workflow_id", 101, 101),
+            ("repository", {"id": 111}, {"id": 222}),
+            ("head_commit", {"tree_id": "a" * 40}, {"tree_id": "b" * 40}),
+            ("node_id", "same-run", "same-run"),
+            ("check_suite_id", 999, 999),
+            ("check_suite_node_id", "same-suite", "same-suite"),
+        ):
+            with self.subTest(run_field=field):
+                obs, runs, replies = self._approved_merged_inputs(linked=(0,))
+                runs[0][field], runs[1][field] = left, right
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+        for field, left, right in (
+            ("id", 555, 556),
+            ("node_id", "pr-one", "pr-two"),
+            ("base", {"sha": "a" * 40}, {"sha": "b" * 40}),
+            ("head", {"repo": {"owner": {"id": 77}}}, {"repo": {"owner": {"id": 78}}}),
+        ):
+            with self.subTest(pr_field=field):
+                obs, runs, replies = self._approved_merged_inputs(linked=(0, 1))
+                for run, value in zip(runs, (left, right)):
+                    run["pull_requests"][0][field] = value
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_run_identity_accepts_consistent_optional_fields_on_sibling_retry(self) -> None:
+        api = f"https://api.github.com/repos/{self.REPO}"
+        for linked in ((), (0,), (1,), (0, 1)):
+            with self.subTest(linked=linked):
+                obs, runs, replies = self._approved_merged_inputs(linked=linked, ci_attempt=2)
+                for run in runs:
+                    url = f"{api}/actions/runs/{run['id']}"
+                    run.update(
+                        url=url, jobs_url=f"{url}/attempts/{run['run_attempt']}/jobs",
+                        workflow_url=f"{api}/actions/workflows/{run['workflow_id']}",
+                        head_commit={"id": self.SHA1, "tree_id": "c" * 40}, repository={"id": 77},
+                    )
+                    for pr in run["pull_requests"]:
+                        pr.update(url=f"{api}/pulls/{self.PR}", html_url=self.pr_url, id=555)
+                        pr["head"]["repo"] = {"url": api, "id": 77}
+                runs[0]["previous_attempt_url"] = f"{api}/actions/runs/9201/attempts/1"
+                for job in self._merged_jobs_by_name(replies).values():
+                    job.update(
+                        url=f"{api}/actions/jobs/{job['id']}", node_id=f"job-{job['id']}",
+                        check_run_url=f"{api}/check-runs/{job['id']}",
+                        run_url=f"{api}/actions/runs/{job['run_id']}",
+                    )
+                self._assert_merged_receipt(obs, runs, replies, accepted=True)
+
+    @staticmethod
+    def _merged_jobs_by_name(replies):
+        return {
+            job["name"]: job for path, pages in replies.items() if "/runs/" in path
+            for job in pages[0]["jobs"]
+        }
+
+    def test_merged_pr_job_identity_includes_api_links_for_required_jobs_and_used_gates(self) -> None:
+        api = f"https://api.github.com/repos/{self.REPO}"
+        conflicts = {
+            "url": f"{api}/actions/jobs/2002",
+            "run_url": f"{api}/actions/runs/9202",
+            "check_run_url": f"{api}/check-runs/2002",
+        }
+        for linked in ((), (0,), (0, 1)):
+            # The CI gate is used even when only its sibling has lost its PR link.
+            names = ("Commit trailers",) if len(linked) == 2 else ("Commit trailers", "Change scope")
+            for name, field in itertools.product(names, conflicts):
+                with self.subTest(linked=linked, job=name, field=field):
+                    obs, runs, replies = self._approved_merged_inputs(linked=linked)
+                    self._merged_jobs_by_name(replies)[name][field] = conflicts[field]
+                    self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+        for name, field, value in (
+            ("Runtime mirror guard", "url", "https://api.github.com/repos/other/repo/actions/jobs/2002"),
+            ("Smoke acceptance", "run_url", f"{api}/actions/runs/9201/attempts/2"),
+            ("ci-integ", "check_run_url", f"{api}/actions/jobs/2004"),
+            ("candidate", "run_url", f"{api}/actions/runs/9201"),
+            ("candidate", "url", 3002),
+            ("ci-integ", "node_id", ""),
+        ):
+            with self.subTest(job=name, field=field):
+                obs, runs, replies = self._approved_merged_inputs(linked=(1,))
+                self._merged_jobs_by_name(replies)[name][field] = value
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_job_identity_rejects_a_reused_job_node_with_distinct_job_ids(self) -> None:
+        for other in ("Runtime mirror guard", "ci-integ", "Change scope", "candidate"):
+            with self.subTest(other=other):
+                obs, runs, replies = self._approved_merged_inputs()
+                jobs = self._merged_jobs_by_name(replies)
+                jobs["Commit trailers"]["node_id"] = jobs[other]["node_id"] = "same-job"
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_rejects_ambiguous_pr_and_check_identities(self) -> None:
+        for linked in ((0,), (0, 1)):
+            with self.subTest(linked=linked):
+                obs, runs, replies = self._approved_merged_inputs(linked=linked)
+                runs[0]["pull_requests"].append({"number": self.PR + 1, "id": 555})
+                if len(linked) == 2:
+                    runs[1]["pull_requests"][0]["id"] = 555
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+        for name in ("Commit trailers", "candidate"):
+            with self.subTest(check=name):
+                obs, runs, replies = self._approved_merged_inputs()
+                row = next(c for c in obs["statusCheckRollup"] if c["name"] == name)
+                row["state"] = "FAILURE"  # StatusContext field on an otherwise successful CheckRun.
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_job_identity_cannot_also_belong_to_an_unused_sibling_job(self) -> None:
+        # Both PR links survive. A gate is not needed as evidence, but its
+        # job identity cannot simultaneously belong to a required check.
+        for field, required in itertools.product(("id", "node_id"), ("Commit trailers", "ci-integ")):
+            with self.subTest(field=field, required=required):
+                obs, runs, replies = self._approved_merged_inputs(linked=(0, 1))
+                jobs = self._merged_jobs_by_name(replies)
+                unused = jobs["candidate" if required == "Commit trailers" else "Change scope"]
+                if field == "id":
+                    unused["id"] = jobs[required]["id"]
+                    unused["html_url"] = unused["html_url"].rsplit("/", 1)[0] + f"/{unused['id']}"
+                else:
+                    unused["node_id"] = jobs[required]["node_id"] = "same-job"
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_mixed_links_require_each_job_from_the_correct_attempt(self) -> None:
+        prefix = f"repos/{self.REPO}/actions"
+        for linked in ((0,), (1,), (0, 1)):
+            with self.subTest(linked=linked, valid=True):
+                obs, runs, replies = self._approved_merged_inputs(linked=linked)
+                self._assert_merged_receipt(obs, runs, replies, accepted=True)
+        problems = ("foreign repo", "shared job", "run only", "swapped jobs", "wrong attempt", "missing job")
+        for linked, problem in itertools.product(((0,), (0, 1)), problems):
+            with self.subTest(linked=linked, problem=problem):
+                obs, runs, replies = self._approved_merged_inputs(linked=linked)
+                trailers, mirror = obs["statusCheckRollup"][:2]
+                jobs = replies[f"{prefix}/runs/9201/attempts/1/jobs?per_page=100"][0]
+                if problem == "foreign repo":
+                    trailers["detailsUrl"] = trailers["detailsUrl"].replace(self.REPO, "other/repo")
+                elif problem == "shared job":
+                    trailers["detailsUrl"] = mirror["detailsUrl"]
+                elif problem == "run only":
+                    trailers["detailsUrl"] = runs[0]["html_url"]
+                elif problem == "swapped jobs":
+                    trailers["detailsUrl"], mirror["detailsUrl"] = mirror["detailsUrl"], trailers["detailsUrl"]
+                elif problem == "wrong attempt":
+                    jobs["jobs"][0]["run_attempt"] = 2
+                else:
+                    jobs["jobs"].pop(0)
+                    jobs["total_count"] -= 1
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+                message = self.harness.read_task(self.TASK)["next"]
+                self.assertIn("Commit trailers (.github/workflows/ci.yml)", message)
+                self.assertNotIn("Smoke acceptance", message)
+
+        # Even consistent URLs cannot bind one repository job ID to two runs.
+        obs, runs, replies = self._approved_merged_inputs(linked=(1,))
+        job = replies[f"{prefix}/runs/9202/attempts/1/jobs?per_page=100"][0]["jobs"][0]
+        job.update(id=2001, html_url=f"{runs[1]['html_url']}/job/2001")
+        obs["statusCheckRollup"][3]["detailsUrl"] = job["html_url"]
+        self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_checks_run_job_and_rollup_times_before_merge(self) -> None:
+        late = "2026-12-26T17:49:00Z"
+        for problem in ("both late", "job late", "rollup late", "gate late", "reversed", "before attempt",
+                        "after run", "inconsistent", "created after completion", "late retry"):
+            with self.subTest(problem=problem):
+                retry = problem == "late retry"
+                obs, runs, replies = self._approved_merged_inputs(linked=(0,) if retry else (), ci_attempt=2 if retry else 1)
+                jobs = next(response[0]["jobs"] for path, response in replies.items() if "/runs/9201/" in path)
+                job, check = jobs[0], obs["statusCheckRollup"][0]
+                if problem in ("both late", "job late"):
+                    job["completed_at"] = late
+                if problem in ("both late", "rollup late"):
+                    check["completedAt"] = late
+                if problem == "gate late":
+                    jobs[-1]["completed_at"] = late
+                if problem == "reversed":
+                    job["started_at"] = check["startedAt"] = "2026-12-26T17:39:01Z"
+                if problem == "before attempt":
+                    runs[0]["run_started_at"] = "2026-12-26T17:20:00Z"
+                if problem == "after run":
+                    job["completed_at"] = check["completedAt"] = "2026-12-26T17:41:00Z"
+                if problem == "inconsistent":
+                    job["completed_at"] = "2026-12-26T17:38:00Z"
+                if problem == "created after completion":
+                    job["created_at"] = late
+                if retry:
+                    runs[0].update(run_started_at="2026-12-26T17:47:00Z", updated_at=late)
+                self._assert_merged_receipt(obs, runs, replies, accepted=False)
+
+    def test_merged_pr_gates_must_identify_one_ready_event_even_on_retry(self) -> None:
+        for linked in ((), (0,), (1,)):
+            for field in ("unchanged", "PR_UPDATED_AT", "GITHUB_SHA", "both"):
+                with self.subTest(linked=linked, field=field):
+                    obs, runs, replies = self._approved_merged_inputs(linked=linked, ci_attempt=2)
+                    log = replies[f"repos/{self.REPO}/actions/jobs/3001/logs"]
+                    if field in ("both", "PR_UPDATED_AT"):
+                        log.stdout = log.stdout.replace("17:09:58Z", "17:09:01Z")
+                    if field in ("both", "GITHUB_SHA"):
+                        log.stdout = log.stdout.replace("GITHUB_SHA: " + "a" * 40, "GITHUB_SHA: " + "b" * 40)
+                    self._assert_merged_receipt(obs, runs, replies, accepted=field == "unchanged")
+
+    def test_merged_dev_pr_recovers_explicit_run_association_once_after_restart(self) -> None:
+        # #4898 had successful draft checks. In #4924 the cancelled draft
+        # aggregate never acquired its final name. Both lost pull_requests
+        # on the same four run records after merge.
+        for cancelled in (False, True):
+            with self.subTest(cancelled_draft=cancelled):
+                h = self.harness
+                h.view_scripts.clear()
+                h.actions_scripts.clear()
+                h.api_scripts.clear()
+                h.bus_state_path.unlink(missing_ok=True)
+                h.merge_calls.clear()
+                h.write_tasks([self._task(status="integrating", reviewed_sha=self.SHA1,
+                                          required_acceptance=["same_sha_independent_review_ci_dev_merge"])])
+                draft, earlier = self._draft_fast_ci(self.SHA1)
+                if cancelled:
+                    earlier[1]["conclusion"] = "cancelled"
+                    draft["statusCheckRollup"][-1].update(name="unresolved job expression", conclusion="CANCELLED")
+                obs, full = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+                obs["statusCheckRollup"] += draft["statusCheckRollup"]
+                runs = earlier + full
+                state = github_bus.default_bus_state()
+                state["tasks"][self.TASK] = {"full_ci_trigger": {
+                    "pr": self.PR, "head_sha": self.SHA1, "candidate_generation": "gen-1",
+                    "pre_existing_run_ids": [9101, 9102],
+                }}
+                github_bus.save_bus_state(h.config, state)
+                h.queue_view(self.PR, *([obs] * 4))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": runs}] * 4))
+                h.sync()
+                self.assertEqual(h.read_task(self.TASK)["ci_status"], "success")
+                self.assertEqual(len(h.merge_calls), 1)
+
+                obs.update(state="MERGED", mergeCommit={"oid": self.SHA2}, mergeStateStatus="UNKNOWN",
+                           mergedAt="2026-12-26T17:45:00Z")
+                for run in earlier:
+                    run["pull_requests"] = []
+                replies = self._merged_gate_evidence(obs, full)
+                raw = {**obs, "workflowRuns": runs}
+                checks, latest = github_bus.latest_workflow_checks(raw)
+                self.assertEqual(
+                    {github_bus.action_run_id(c) for c in checks if c["name"] in github_bus.MANDATORY_SUCCESS_CHECK_NAMES},
+                    {9201, 9202},
+                )
+                self.assertEqual(github_bus._missing_mandatory_dev_checks(raw, checks, {r["id"]: r for r in latest}),
+                                 ["Commit trailers", "Runtime mirror guard", "Smoke acceptance", "ci-integ"])
+                self.assertEqual(github_bus.candidate_ci_status(raw, require_dev_checks=True)[0], "running")
+                for path, payload in replies.items():
+                    h.queue_api(path, payload)
+                h.queue_view(self.PR, *([obs] * 3))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": runs}] * 3))
+                start = len(h.read_logs())
+                # Each sync loads the persisted board and bus from disk. No
+                # in-memory observation survives the first or later rounds.
+                for _ in range(3):
+                    h.sync()
+                    card = h.read_task(self.TASK)
+                    self.assertEqual((card["status"], card["ci_status"], card.get("merge_sha")),
+                                     ("acceptance", "success", self.SHA2))
+                    self.assertEqual(card["ci_sha"], self.SHA1)
+                receipts = [row for row in h.read_logs()[start:] if row.get("type") == "candidate_reconciled"]
+                self.assertEqual([row["merge_sha"] for row in receipts], [self.SHA2])
+                self.assertEqual(len(h.merge_calls), 1)
+                self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls)
+
+    def test_merged_pr_requires_each_current_job_and_its_own_approval_gate(self) -> None:
+        obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        obs.update(state="MERGED", mergedAt="2026-12-26T17:45:00Z", mergeCommit={"oid": self.SHA2})
+        replies = self._merged_gate_evidence(obs, runs)
+        obs["workflowRuns"] = runs
+        prefix = f"repos/{self.REPO}/actions"
+        ci_jobs = f"{prefix}/runs/9201/attempts/1/jobs?per_page=100"
+        ci_gate = f"{prefix}/jobs/3001/logs"
+
+        def classify(view, responses, excluded=None):
+            self.harness.api_scripts.clear()
+            for path, payload in responses.items():
+                self.harness.queue_api(path, payload)
+            return github_bus.candidate_ci_status(
+                view, require_dev_checks=True, merged_pr_repo=self.REPO, excluded_run_ids=excluded,
+            )[0]
+
+        self.assertEqual(classify(obs, replies), "success")
+        self.assertEqual(classify(obs, replies, {9201}), "running")
+        self.assertEqual(classify({**obs, "state": "OPEN"}, {}), "running")
+        self.assertEqual(classify({**obs, "baseRefName": "main"}, {}), "running")
+        self.assertEqual(classify({**obs, "isDraft": True}, {}), "running")
+        self.assertEqual(classify({**obs, "mergedAt": None}, {}), "running")
+        # A successful retry must stand on its own. A successful job from
+        # attempt 1 cannot fill a hole in the attempt 2 jobs list.
+        retry, second = copy.deepcopy((obs, replies))
+        retry["workflowRuns"][0]["run_attempt"] = 2
+        retry_path = ci_jobs.replace("/attempts/1/", "/attempts/2/")
+        second[retry_path] = second.pop(ci_jobs)
+        self.assertEqual(classify(retry, second), "running")
+        for job in second[retry_path][0]["jobs"]:
+            job["run_attempt"] = 2
+        self.assertEqual(classify(retry, second), "running")
+        second[ci_gate].stdout = second[ci_gate].stdout.replace("RUN_ATTEMPT: 1", "RUN_ATTEMPT: 2")
+        self.assertEqual(classify(retry, second), "success")
+        for name in ("Commit trailers", "Runtime mirror guard", "Smoke acceptance", "ci-integ"):
+            for source in ("rollup", "attempt"):
+                with self.subTest(missing=name, source=source):
+                    view, evidence = copy.deepcopy((obs, replies))
+                    if source == "rollup":
+                        view["statusCheckRollup"] = [c for c in view["statusCheckRollup"] if c["name"] != name]
+                    else:
+                        for response in evidence.values():
+                            if isinstance(response, list):
+                                page = response[0]
+                                page["jobs"] = [j for j in page["jobs"] if j["name"] != name]
+                                page["total_count"] = len(page["jobs"])
+                    self.assertEqual(classify(view, evidence), "running")
+
+        for field, bad in (
+            ("run_id", 9101), ("run_attempt", 2), ("run_attempt", True), ("head_sha", self.SHA2),
+            ("head_branch", "dev"), ("workflow_name", "unrelated"), ("conclusion", "skipped"),
+            ("status", "in_progress"), ("html_url", "https://github.com/foreign/repo/actions/runs/9201/job/2001"),
+        ):
+            with self.subTest(job_field=field, value=bad):
+                evidence = copy.deepcopy(replies)
+                evidence[ci_jobs][0]["jobs"][0][field] = bad
+                self.assertEqual(classify(obs, evidence), "running")
+        for field, bad in (
+            ("pull_requests", [{"number": self.PR + 1}]), ("event", "push"), ("event", "workflow_dispatch"),
+            ("path", ".github/workflows/other.yml"), ("path", None), ("run_attempt", None),
+            ("head_branch", "dev"), ("head_sha", self.SHA2), ("updated_at", "2026-12-26T17:49:00Z"),
+        ):
+            with self.subTest(run_field=field, value=bad):
+                view = copy.deepcopy(obs)
+                view["workflowRuns"][0][field] = bad
+                self.assertEqual(classify(view, replies), "running")
+        for old, new in (
+            ("PR_NUMBER: 7001", "PR_NUMBER: 7002"), ("head " + self.SHA1, "head " + self.SHA2),
+            ("PR_HEAD_REF: " + self.BRANCH, "PR_HEAD_REF: dev"), ("PR_HEAD_REPO: example/repo", "PR_HEAD_REPO: fork/repo"),
+            ("BASE_REF: dev", "BASE_REF: main"), ("RUN_ATTEMPT: 1", "RUN_ATTEMPT: 2"),
+            ("PR_UPDATED_AT:", "MISSING_UPDATED_AT:"), ("GITHUB_SHA:", "MISSING_SHA:"),
+            ("RUN_ID: 9201", "RUN_ID: 9101"), ("PR_DRAFT: false", "PR_DRAFT: true"),
+            ("ready_for_review", "synchronize"), ("ci.yml", "ci-integ.yml"),
+            ("Same-SHA approval verified", "Unapproved"),
+        ):
+            with self.subTest(header=old):
+                evidence = copy.deepcopy(replies)
+                header = evidence[ci_gate].stdout
+                self.assertIn(old, header)
+                # A later step printing an apparently valid header is not the gate.
+                evidence[ci_gate].stdout = header.replace(old, new) + header
+                self.assertEqual(classify(obs, evidence), "running")
+
+        for source in (ci_gate, ci_jobs):
+            with self.subTest(unavailable=source):
+                self.assertEqual(classify(obs, {**replies, source: github_bus.GitHubBusError("missing")}), "running")
+                with self.assertRaises(github_bus.GitHubBusOffline):
+                    classify(obs, {**replies, source: github_bus.GitHubBusOffline("offline")})
+
+    def test_dev_pr_number_cannot_override_conflicting_head_or_base(self) -> None:
+        obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        obs.update(state="MERGED", mergedAt="2026-12-26T17:45:00Z", mergeCommit={"oid": self.SHA2},
+                   workflowRuns=runs)
+        link = {"number": self.PR, "head": {"sha": self.SHA1, "ref": self.BRANCH}, "base": {"ref": "dev"}}
+        for run in runs:
+            run["pull_requests"] = [link]
+            self.harness.queue_api(*self.harness.attempt_jobs(obs, run))
+        self.assertEqual(github_bus.candidate_ci_status(obs, merged_pr_repo=self.REPO)[0], "success")
+        # State normalization must agree with the reconciliation write path.
+        self.assertEqual(github_bus.candidate_ci_status({**obs, "state": "merged"})[0], "running")
+        for side, field, value in (("head", "sha", self.SHA2), ("head", "ref", "other"), ("base", "ref", "main")):
+            with self.subTest(side=side, field=field):
+                bad = copy.deepcopy(link)
+                bad[side][field] = value
+                runs[0]["pull_requests"] = [bad]
+                # An explicit conflict may not fall back to the gate logs.
+                self.assertEqual(github_bus.candidate_ci_status(obs, merged_pr_repo=self.REPO)[0], "running")
+
+    def test_merged_pr_does_not_combine_partial_workflows_or_trust_previous_green(self) -> None:
+        obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+        obs.update(state="MERGED", mergedAt="2026-12-26T17:45:00Z", mergeCommit={"oid": self.SHA2})
+        replies = self._merged_gate_evidence(obs, runs)
+        # The old CI run still has its link while the newer one lost it.
+        # Neither can supply the other's missing required job.
+        stale = dict(runs[0], id=9101, pull_requests=[{"number": self.PR}],
+                     created_at="2026-12-26T17:01:00Z")
+        mixed = copy.deepcopy(obs)
+        row = mixed["statusCheckRollup"][0]
+        row["detailsUrl"] = row["detailsUrl"].replace("/9201/", "/9101/")
+        mixed["workflowRuns"] = [stale, runs[0], dict(runs[1], pull_requests=[{"number": self.PR}])]
+        self.assertEqual(github_bus.candidate_ci_status(mixed, merged_pr_repo=self.REPO)[0], "running")
+
+        # Cold read of an already merged, approved PR. A missing attempt log
+        # must name the unverified workflow, even if earlier CI was green.
+        h = self.harness
+        h.write_tasks([self._task(status="integrating", reviewed_sha=self.SHA1, ci_sha=self.SHA1, ci_status="success")])
+        h.queue_view(self.PR, *([obs] * 3))
+        h.queue_actions_runs(self.SHA1, *([{"workflow_runs": runs}] * 3))
+        for path, payload in replies.items():
+            if path.endswith("/3002/logs"):
+                payload = github_bus.GitHubBusError("expired")
+            h.queue_api(path, payload, payload)
+        h.sync()
+        card = h.read_task(self.TASK)
+        self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+        self.assertNotIn("merge_sha", card)
+        self.assertIn("ci-integ (.github/workflows/ci-integ.yml)", card["next"])
+        self.assertIn("run 9202 requires candidate PR evidence", card["next"])
+        self.assertNotIn("Commit trailers", card["next"])
+        self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
+    def test_approved_ready_dev_pr_with_synchronize_fast_checks_triggers_full_ci_once(self) -> None:
+        sync_obs, sync_runs, sync_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="synchronize", is_draft=False,
+        )
+        self.assertEqual(sync_meta["ci_run_full_ci"], "false")
+        self.assertEqual(sync_meta["integ_run_full_ci"], "false")
+        full_obs, full_runs, ready_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False,
+            reviews=[{
+                "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
+        )
+        self.assertEqual(ready_meta["ci_run_full_ci"], "true")
+        self.assertEqual(ready_meta["integ_run_full_ci"], "true")
+        cycle_calls = [
+            ["pr", "ready", str(self.PR), "--undo", "--repo", self.REPO],
+            ["pr", "ready", str(self.PR), "--repo", self.REPO],
+        ]
+
+        # Subtest 1: empty rollup approved before fast checks appear (exact Codex repro).
+        with self.subTest(case="empty_rollup_then_synchronize_fast_checks"):
+            self.harness.ready_calls.clear()
+            self.harness.merge_calls.clear()
+            self.harness.bus_state_path.unlink(missing_ok=True)
+            self.harness.write_tasks([self._task()])
+            self.harness.queue_reviews(self.PR, [{
+                "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+            }])
+            empty_obs = {**copy.deepcopy(sync_obs), "statusCheckRollup": []}
+            # Round 1: 4 empty observations -> integrating / queued / no ready toggle yet.
+            self.harness.queue_view(self.PR, *([copy.deepcopy(empty_obs)] * 4))
+            self.harness.sync()
+            card = self.harness.read_task(self.TASK)
+            self.assertEqual((card["status"], card["ci_status"]), ("integrating", "queued"))
+            self.assertEqual(self.harness.ready_calls, [])
+            self.assertEqual(self.harness.merge_calls, [])
+
+            # Round 2: synchronize fast checks appear -> cycles draft->ready once.
+            self.harness.queue_view(self.PR, *([copy.deepcopy(sync_obs)] * 3))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(sync_runs)}] * 3))
+            self.harness.sync()
+            self.assertEqual(self.harness.ready_calls, cycle_calls)
+            self.assertEqual(self.harness.merge_calls, [])
+
+            # Round 3: still seeing draft checks during propagation lag -> no repeated toggle.
+            self.harness.queue_view(self.PR, *([copy.deepcopy(sync_obs)] * 3))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(sync_runs)}] * 3))
+            self.harness.sync()
+            self.assertEqual(self.harness.ready_calls, cycle_calls)
+            self.assertEqual(self.harness.merge_calls, [])
+
+            # Round 4: ready_for_review full CI passes -> auto-merge.
+            self.harness.queue_view(self.PR, *([copy.deepcopy(full_obs)] * 4))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(full_runs)}] * 4))
+            self.harness.sync()
+            self.assertEqual(self.harness.ready_calls, cycle_calls)
+            self.assertEqual(
+                self.harness.merge_calls,
+                [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+            )
+
+        # Subtest 2: direct integrating + ready synchronize fast checks.
+        with self.subTest(case="direct_integrating_ready_fast_checks"):
+            self.harness.ready_calls.clear()
+            self.harness.merge_calls.clear()
+            self.harness.bus_state_path.unlink(missing_ok=True)
+            self.harness.write_tasks([self._task(status="integrating", reviewed_sha=self.SHA1)])
+            self.harness.queue_view(self.PR, *([copy.deepcopy(sync_obs)] * 3))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(sync_runs)}] * 3))
+            self.harness.sync()
+            self.assertEqual(self.harness.ready_calls, cycle_calls)
+            self.assertEqual(self.harness.merge_calls, [])
+
+            self.harness.queue_view(self.PR, *([copy.deepcopy(sync_obs)] * 3))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(sync_runs)}] * 3))
+            self.harness.sync()
+            self.assertEqual(self.harness.ready_calls, cycle_calls)
+            self.assertEqual(self.harness.merge_calls, [])
+
+            self.harness.queue_view(self.PR, *([copy.deepcopy(full_obs)] * 4))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(full_runs)}] * 4))
+            self.harness.sync()
+            self.assertEqual(
+                self.harness.merge_calls,
+                [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+            )
+
+        # Subtest 3: mixed workflow_dispatch 4-check SUCCESS + synchronize draft PR checks.
+        with self.subTest(case="mixed_workflow_dispatch_and_synchronize_fast_checks"):
+            dispatch_obs, dispatch_runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+            for dr in dispatch_runs:
+                dr["id"] += 500
+                dr["event"] = "workflow_dispatch"
+                dr["pull_requests"] = []
+                dr["html_url"] = f"https://github.com/{self.REPO}/actions/runs/{dr['id']}"
+            for dc in dispatch_obs["statusCheckRollup"]:
+                rid = int(dc["detailsUrl"].split("/runs/")[1].split("/")[0]) + 500
+                jid = dc["detailsUrl"].split("/job/")[1]
+                dc["detailsUrl"] = f"https://github.com/{self.REPO}/actions/runs/{rid}/job/{jid}"
+            mixed_obs = copy.deepcopy(sync_obs)
+            mixed_obs["statusCheckRollup"].extend(dispatch_obs["statusCheckRollup"])
+            mixed_runs = copy.deepcopy(sync_runs) + dispatch_runs
+
+            # Unapproved review PR -> still converted back to draft.
+            self.harness.ready_calls.clear()
+            self.harness.merge_calls.clear()
+            self.harness.bus_state_path.unlink(missing_ok=True)
+            self.harness.write_tasks([self._task(status="review")])
+            self.harness.queue_view(self.PR, *([copy.deepcopy(mixed_obs)] * 3))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(mixed_runs)}] * 3))
+            self.harness.sync()
+            self.assertEqual(
+                self.harness.ready_calls,
+                [["pr", "ready", str(self.PR), "--undo", "--repo", self.REPO]],
+            )
+            self.assertEqual(self.harness.merge_calls, [])
+
+            # Approved integrating PR -> still cycles draft->ready once and refuses dispatch-only merge.
+            self.harness.ready_calls.clear()
+            self.harness.merge_calls.clear()
+            self.harness.bus_state_path.unlink(missing_ok=True)
+            self.harness.write_tasks([self._task(status="integrating", reviewed_sha=self.SHA1)])
+            self.harness.queue_view(self.PR, *([copy.deepcopy(mixed_obs)] * 3))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(mixed_runs)}] * 3))
+            self.harness.sync()
+            self.assertEqual(self.harness.ready_calls, cycle_calls)
+            self.assertEqual(self.harness.merge_calls, [])
+            self.assertNotEqual(self.harness.read_task(self.TASK).get("ci_status"), "success")
+
+        # Subtest 4: already-running genuine full PR run (even on cold bus_state) must NOT be cancelled.
+        with self.subTest(case="inflight_full_pr_run_never_retriggered"):
+            self.harness.ready_calls.clear()
+            self.harness.merge_calls.clear()
+            self.harness.bus_state_path.unlink(missing_ok=True)
+            self.harness.write_tasks([self._task(status="integrating", reviewed_sha=self.SHA1)])
+            inflight_run = {
+                "id": 9499, "name": "CI (integration trunk)", "workflow_id": 102, "event": "pull_request",
+                "path": ".github/workflows/ci-integ.yml", "run_attempt": 1,
+                "head_branch": self.BRANCH, "head_sha": self.SHA1,
+                "pull_requests": [{"number": self.PR}],
+                "created_at": "2026-12-26T17:20:00Z", "updated_at": "2026-12-26T17:20:05Z",
+                "status": "queued", "conclusion": None,
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/9499",
+            }
+            inflight_runs = copy.deepcopy(sync_runs) + [inflight_run]
+            self.harness.queue_api(f"repos/{self.REPO}/actions/runs/9499/pending_deployments", [], [])
+            self.harness.queue_view(self.PR, *([copy.deepcopy(sync_obs)] * 3))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(inflight_runs)}] * 3))
+            self.harness.sync()
+            bus_state = json.loads(self.harness.bus_state_path.read_text(encoding="utf-8"))
+            self.assertIsNone(bus_state["last_error"])
+            self.assertEqual(self.harness.ready_calls, [])
+            self.assertEqual(self.harness.merge_calls, [])
+            self.assertEqual(self.harness.read_task(self.TASK).get("ci_status"), "running")
+
+        # Subtest 5: normal draft->ready promotion wait does NOT undo or retrigger.
+        with self.subTest(case="normal_draft_to_ready_wait_does_not_cycle"):
+            self.harness.ready_calls.clear()
+            self.harness.merge_calls.clear()
+            self.harness.bus_state_path.unlink(missing_ok=True)
+            self.harness.write_tasks([self._task(status="review")])
+            draft_obs = {**copy.deepcopy(sync_obs), "isDraft": True}
+            self.harness.queue_reviews(self.PR, [{
+                "id": 8, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+            }])
+            self.harness.queue_view(
+                self.PR,
+                copy.deepcopy(draft_obs),
+                copy.deepcopy(draft_obs),
+                copy.deepcopy(draft_obs),
+                copy.deepcopy(sync_obs),
+            )
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(sync_runs)}] * 4))
+            self.harness.sync()
+            self.assertEqual(
+                self.harness.ready_calls,
+                [["pr", "ready", str(self.PR), "--repo", self.REPO]],
+            )
+            self.harness.queue_view(self.PR, *([copy.deepcopy(sync_obs)] * 3))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(sync_runs)}] * 3))
+            self.harness.sync()
+            self.assertEqual(
+                self.harness.ready_calls,
+                [["pr", "ready", str(self.PR), "--repo", self.REPO]],
+            )
+            self.assertEqual(self.harness.merge_calls, [])
+
+    def test_transition_safety_old_bus_rework_push_on_already_ready_pr_with_new_workflow(self) -> None:
+        contract = self._workflow_contract()
+        self.assertNotIn("convertPullRequestToDraft", contract.INTEG)
+        _, _, opened_meta = self._event_checks_from_real_workflows(self.SHA1, event_action="opened", is_draft=True)
+        self.assertEqual((opened_meta["ci_run_full_ci"], opened_meta["integ_run_full_ci"]), ("false", "false"))
+        _, _, sync_meta = self._event_checks_from_real_workflows(self.SHA2, event_action="synchronize", is_draft=False)
+        self.assertEqual((sync_meta["ci_run_full_ci"], sync_meta["integ_run_full_ci"]), ("false", "false"))
+        self.assertEqual(sync_meta["integ_needs_approval_wait"], "true")
+        self.assertEqual(sync_meta["integ_name"], "ci-integ (draft checkpoint)")
+        bridge_approval = [{
+            "state": "approved", "user": {"login": "ajoe734"},
+            "comment": f"Released by the GitHub bus for {self.TASK}",
+            "environments": [{"name": github_bus.UI_E2E_ENVIRONMENT}],
+        }]
+        proc, out, log = self._exec_verify_bridge(run_id=9302, sha=self.SHA2, approvals=bridge_approval)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(out.get("run_full_ci"), "true")
+        self.assertNotIn("convertPullRequestToDraft", log)
+
+    def _reset_harness(self) -> None:
+        self.harness.ready_calls.clear()
+        self.harness.comment_calls.clear()
+        self.harness.merge_calls.clear()
+        self.harness.rerun_calls.clear()
+        self.harness.rerun_scripts.clear()
+        self.harness.cancel_calls.clear()
+        self.harness.cancel_scripts.clear()
+        self.harness.view_scripts.clear()
+        self.harness.actions_scripts.clear()
+        self.harness.review_scripts.clear()
+        self.harness.api_scripts.clear()
+        self.harness.bus_state_path.unlink(missing_ok=True)
+        self.harness.config["github_bus"]["default_branch"] = "dev"
+
+    def test_dev_task_rejects_mismatched_base_branch_across_ready_reconcile_merge_and_preserves_main(self) -> None:
+        full_dev_obs, full_runs, _ = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+            reviews=[{
+                "id": 10, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
+        )
+        main_3_obs = copy.deepcopy(full_dev_obs)
+        main_3_obs["baseRefName"] = "main"
+        main_3_obs["statusCheckRollup"] = main_3_obs["statusCheckRollup"][:3]
+        main_3_runs = copy.deepcopy(full_runs[:1])
+
+        main_4_obs = copy.deepcopy(full_dev_obs)
+        main_4_obs["baseRefName"] = "main"
+
+        dev_3_obs = copy.deepcopy(main_3_obs)
+        dev_3_obs["baseRefName"] = "dev"
+
+        # 1. OPEN dev task with baseRefName=main (3 main checks OR all 4 green) never succeeds or merges.
+        for label, obs, runs in (
+            ("open_main_3checks", main_3_obs, main_3_runs),
+            ("open_main_4checks", main_4_obs, full_runs),
+        ):
+            with self.subTest(case=label):
+                self._reset_harness()
+                self.harness.write_tasks([self._task(
+                    status="integrating",
+                    reviewed_sha=self.SHA1,
+                    required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+                )])
+                self.harness.queue_view(self.PR, *([copy.deepcopy(obs)] * 4))
+                self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(runs)}] * 4))
+                self.harness.sync()
+                card = self.harness.read_task(self.TASK)
+                self.assertNotEqual(card.get("ci_status"), "success")
+                self.assertEqual(self.harness.ready_calls, [])
+                self.assertEqual(self.harness.merge_calls, [])
+
+        # Control: restoring baseRefName=dev with 3 checks stays running; with 4 checks merges.
+        with self.subTest(case="dev_3checks_running_4checks_merges"):
+            self._reset_harness()
+            self.harness.write_tasks([self._task(
+                status="integrating",
+                reviewed_sha=self.SHA1,
+                required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+            )])
+            self.harness.queue_view(self.PR, *([copy.deepcopy(dev_3_obs)] * 3))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(main_3_runs)}] * 3))
+            self.harness.sync()
+            card = self.harness.read_task(self.TASK)
+            self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+            self.assertEqual(self.harness.merge_calls, [])
+
+            self.harness.queue_view(self.PR, *([copy.deepcopy(full_dev_obs)] * 4))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(full_runs)}] * 4))
+            self.harness.sync()
+            card = self.harness.read_task(self.TASK)
+            self.assertEqual((card["status"], card["ci_status"]), ("integrating", "success"))
+            self.assertEqual(
+                self.harness.merge_calls,
+                [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+            )
+
+        # 2. Approved draft PR retargeted to main is never marked ready.
+        with self.subTest(case="draft_main_never_readied"):
+            self._reset_harness()
+            self.harness.write_tasks([self._task(
+                status="integrating",
+                reviewed_sha=self.SHA1,
+                required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+            )])
+            draft_main = {**copy.deepcopy(main_3_obs), "isDraft": True}
+            self.harness.queue_view(self.PR, *([draft_main] * 4))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(main_3_runs)}] * 4))
+            self.harness.sync()
+            self.assertEqual(self.harness.ready_calls, [])
+            self.assertEqual(self.harness.merge_calls, [])
+
+        # 3. MERGED with baseRefName=main (empty or 4 green) never promotes to acceptance or writes merge_sha.
+        for label, empty in (("merged_main_empty", True), ("merged_main_4green", False)):
+            with self.subTest(case=label):
+                self._reset_harness()
+                self.harness.write_tasks([self._task(
+                    status="integrating",
+                    reviewed_sha=self.SHA1,
+                    required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+                )])
+                merged_main = copy.deepcopy(full_dev_obs)
+                merged_main.update(state="MERGED", baseRefName="main", mergeCommit={"oid": self.SHA2}, mergeStateStatus="UNKNOWN")
+                runs = [] if empty else copy.deepcopy(full_runs)
+                if empty:
+                    merged_main["statusCheckRollup"] = []
+                self.harness.queue_view(self.PR, *([merged_main] * 4))
+                if not empty:
+                    self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": runs}] * 4))
+                self.harness.sync()
+                card = self.harness.read_task(self.TASK)
+                self.assertEqual(card["status"], "integrating")
+                self.assertNotEqual(card.get("ci_status"), "success")
+                self.assertNotIn("merge_sha", card)
+                self.assertEqual(self.harness.merge_calls, [])
+
+        # 4. First 3 reads dev (all green), 4th read (final merge readback) retargeted to main -> blocked.
+        with self.subTest(case="final_merge_readback_retargeted_to_main_blocked"):
+            self._reset_harness()
+            self.harness.write_tasks([self._task(
+                status="integrating",
+                reviewed_sha=self.SHA1,
+                required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+            )])
+            self.harness.queue_view(
+                self.PR,
+                copy.deepcopy(full_dev_obs),
+                copy.deepcopy(full_dev_obs),
+                copy.deepcopy(full_dev_obs),
+                copy.deepcopy(main_4_obs),
+            )
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(full_runs)}] * 4))
+            self.harness.sync()
+            self.assertEqual(self.harness.merge_calls, [])
+            logs = self.harness.read_logs()
+            self.assertTrue(any(row.get("type") == "candidate_auto_merge_deferred" for row in logs))
+
+        # 5. Missing or malformed baseRefName fails closed on dev.
+        for label, modifier in (
+            ("missing", lambda d: d.pop("baseRefName", None)),
+            ("none", lambda d: d.__setitem__("baseRefName", None)),
+            ("empty", lambda d: d.__setitem__("baseRefName", "")),
+        ):
+            with self.subTest(case=f"bad_base_{label}"):
+                self._reset_harness()
+                self.harness.write_tasks([self._task(
+                    status="integrating",
+                    reviewed_sha=self.SHA1,
+                    required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+                )])
+                bad_obs = copy.deepcopy(full_dev_obs)
+                modifier(bad_obs)
+                self.harness.queue_view(self.PR, *([bad_obs] * 4))
+                self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(full_runs)}] * 4))
+                self.harness.sync()
+                card = self.harness.read_task(self.TASK)
+                self.assertNotEqual(card.get("ci_status"), "success")
+                self.assertEqual(self.harness.ready_calls, [])
+                self.assertEqual(self.harness.merge_calls, [])
+
+        # 6. Genuine main workflow (default_branch="main", baseRefName="main", 3 CI checks) is preserved.
+        with self.subTest(case="genuine_main_workflow_preserved"):
+            self._reset_harness()
+            self.harness.config["github_bus"]["default_branch"] = "main"
+            self.harness.write_tasks([self._task(
+                status="integrating",
+                reviewed_sha=self.SHA1,
+                required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+            )])
+            draft_main, draft_main_runs = self._draft_fast_ci(self.SHA1, is_draft=True)
+            draft_main["baseRefName"] = "main"
+            self.harness.queue_view(
+                self.PR,
+                copy.deepcopy(draft_main),
+                copy.deepcopy(main_3_obs),
+                copy.deepcopy(main_3_obs),
+                copy.deepcopy(main_3_obs),
+            )
+            self.harness.queue_actions_runs(
+                self.SHA1,
+                {"workflow_runs": copy.deepcopy(draft_main_runs)},
+                {"workflow_runs": copy.deepcopy(main_3_runs)},
+                {"workflow_runs": copy.deepcopy(main_3_runs)},
+                {"workflow_runs": copy.deepcopy(main_3_runs)},
+            )
+            self.harness.sync()
+            self.assertEqual(self.harness.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
+            self.assertEqual(
+                self.harness.merge_calls,
+                [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+            )
+            merged_main = copy.deepcopy(main_3_obs)
+            merged_main.update(state="MERGED", mergeCommit={"oid": self.SHA2}, mergeStateStatus="UNKNOWN")
+            self.harness.queue_view(self.PR, *([merged_main] * 2))
+            self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(main_3_runs)}] * 2))
+            self.harness.sync()
+            card = self.harness.read_task(self.TASK)
+            self.assertEqual(card["status"], "acceptance")
+            self.assertEqual(card["ci_status"], "success")
+            self.assertEqual(card["merge_sha"], self.SHA2)
+
+    def test_unapproved_ready_dev_opened_and_reopened_run_fast_checks_and_trigger_full_ci_once_after_approval(self) -> None:
+        contract = self._workflow_contract()
+        candidate_block = contract.job_block(contract.INTEG, "candidate")
+        self.assertNotIn("convertPullRequestToDraft", contract.INTEG)
+        full_obs, full_runs, ready_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+            reviews=[{
+                "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
+        )
+        self.assertEqual(ready_meta["ci_run_full_ci"], "true")
+        self.assertEqual(ready_meta["integ_run_full_ci"], "true")
+
+        for action in ("opened", "reopened"):
+            # Case A: unapproved ready dev opened/reopened converts back to draft;
+            # approval promotes draft->ready once and merges only after full CI passes.
+            with self.subTest(action=action, mode="converted_to_draft_then_approved"):
+                self._reset_harness()
+                self.harness.write_tasks([self._task(
+                    required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+                )])
+                event_obs, event_runs, meta = self._event_checks_from_real_workflows(
+                    self.SHA1, event_action=action, is_draft=False, base_ref="dev",
+                )
+                self.assertEqual(meta["ci_run_full_ci"], "false")
+                self.assertEqual(meta["integ_run_full_ci"], "false")
+                self.assertEqual(meta["commit-trailers"], "Commit trailers (draft fast check)")
+                self.assertEqual(meta["runtime-mirror-guard"], "Runtime mirror guard (draft fast check)")
+                self.assertEqual(meta["smoke-acceptance"], "Smoke acceptance (draft fast check)")
+                self.assertEqual(meta["integ_needs_approval_wait"], "true")
+                self.assertEqual(meta["integ_name"], "ci-integ (draft checkpoint)")
+
+                # Round 1: unapproved review PR is NOT success and is converted back to draft.
+                self.harness.queue_view(self.PR, *([copy.deepcopy(event_obs)] * 3))
+                self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(event_runs)}] * 3))
+                self.harness.sync()
+                c1 = self.harness.read_task(self.TASK)
+                self.assertEqual((c1["status"], c1["ci_status"]), ("review", "running"))
+                self.assertEqual(
+                    self.harness.ready_calls,
+                    [["pr", "ready", str(self.PR), "--undo", "--repo", self.REPO]],
+                )
+                self.assertEqual(self.harness.merge_calls, [])
+
+                # Round 2: PR is now draft; same-SHA approval marks ready once -> full CI -> auto-merge.
+                self.harness.ready_calls.clear()
+                draft_obs = {**copy.deepcopy(event_obs), "isDraft": True}
+                self.harness.queue_reviews(self.PR, [{
+                    "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+                }])
+                self.harness.queue_view(
+                    self.PR,
+                    copy.deepcopy(draft_obs),
+                    copy.deepcopy(draft_obs),
+                    copy.deepcopy(draft_obs),
+                    copy.deepcopy(full_obs),
+                    copy.deepcopy(full_obs),
+                    copy.deepcopy(full_obs),
+                )
+                self.harness.queue_actions_runs(
+                    self.SHA1,
+                    {"workflow_runs": copy.deepcopy(event_runs)},
+                    {"workflow_runs": copy.deepcopy(event_runs)},
+                    {"workflow_runs": copy.deepcopy(event_runs)},
+                    {"workflow_runs": copy.deepcopy(full_runs)},
+                    {"workflow_runs": copy.deepcopy(full_runs)},
+                    {"workflow_runs": copy.deepcopy(full_runs)},
+                )
+                self.harness.sync()
+                self.assertEqual(
+                    self.harness.ready_calls,
+                    [["pr", "ready", str(self.PR), "--repo", self.REPO]],
+                )
+                self.assertEqual(
+                    self.harness.merge_calls,
+                    [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+                )
+
+            # Case B: approval arrives while PR is still ready with fast checks only ->
+            # cycles draft->ready at most once without merging until full CI arrives.
+            with self.subTest(action=action, mode="still_ready_fast_checks_cycles_once"):
+                self._reset_harness()
+                self.harness.write_tasks([self._task(
+                    status="integrating",
+                    reviewed_sha=self.SHA1,
+                    required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+                )])
+                event_obs, event_runs, _ = self._event_checks_from_real_workflows(
+                    self.SHA1, event_action=action, is_draft=False, base_ref="dev",
+                )
+                cycle_calls = [
+                    ["pr", "ready", str(self.PR), "--undo", "--repo", self.REPO],
+                    ["pr", "ready", str(self.PR), "--repo", self.REPO],
+                ]
+                self.harness.queue_view(self.PR, *([copy.deepcopy(event_obs)] * 3))
+                self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(event_runs)}] * 3))
+                self.harness.sync()
+                self.assertEqual(self.harness.ready_calls, cycle_calls)
+                self.assertEqual(self.harness.merge_calls, [])
+
+                # Propagation lag: same fast checks must NOT repeat the cycle.
+                self.harness.queue_view(self.PR, *([copy.deepcopy(event_obs)] * 3))
+                self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(event_runs)}] * 3))
+                self.harness.sync()
+                self.assertEqual(self.harness.ready_calls, cycle_calls)
+                self.assertEqual(self.harness.merge_calls, [])
+
+                # Full CI arrives -> single auto-merge.
+                self.harness.queue_view(self.PR, *([copy.deepcopy(full_obs)] * 4))
+                self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(full_runs)}] * 4))
+                self.harness.sync()
+                self.assertEqual(self.harness.ready_calls, cycle_calls)
+                self.assertEqual(
+                    self.harness.merge_calls,
+                    [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+                )
+
+    def test_race_push_sha2_before_ready_blocks_unapproved_full_ci_and_refuses_preapproval_merge(self) -> None:
+        # Part (a): Real workflow gates reject SHA2 ready_for_review when only SHA1 was attested.
+        sha1_attest = [{
+            "id": 1, "author_association": "OWNER", "created_at": "2026-12-26T17:14:00Z",
+            "body": (
+                f"{github_bus.COMMENT_MARKER}\n"
+                f"{github_bus.FULL_CI_APPROVAL_MARKER_FMT.format(pr=self.PR, sha=self.SHA1)}"
+            ),
+        }]
+        _, _, race_meta = self._event_checks_from_real_workflows(
+            self.SHA2, event_action="ready_for_review", is_draft=False, base_ref="dev",
+            comments=sha1_attest,
+        )
+        self.assertEqual(race_meta["ci_run_full_ci"], "false")
+        self.assertEqual(race_meta["integ_run_full_ci"], "false")
+        self.assertEqual(race_meta["integ_needs_approval_wait"], "true")
+        self.assertEqual(race_meta["commit-trailers"], "Commit trailers (draft fast check)")
+        self.assertEqual(race_meta["runtime-mirror-guard"], "Runtime mirror guard (draft fast check)")
+        self.assertEqual(race_meta["smoke-acceptance"], "Smoke acceptance (draft fast check)")
+        self.assertEqual(race_meta["integ_name"], "ci-integ (draft checkpoint)")
+
+        # Part (b): Defense-in-depth exact Codex race repro — even if stale pre-approval full runs
+        # already reported all 4 required names on SHA2, approval for SHA2 must NOT merge until
+        # a NEW post-trigger full run completes.
+        self._reset_harness()
+        h = self.harness
+        h.write_tasks([self._task(
+            status="integrating", reviewed_sha=self.SHA1,
+            required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+        )])
+        a, ar, _ = self._event_checks_from_real_workflows(self.SHA1, event_action="opened", is_draft=True)
+        b, br, _ = self._event_checks_from_real_workflows(
+            self.SHA2, event_action="ready_for_review", is_draft=False,
+            reviews=[{
+                "id": 1, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA2,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
+        )
+        bd = {**copy.deepcopy(b), "isDraft": True, "mergeStateStatus": "BLOCKED"}
+
+        # Round 1: outbound reads draft SHA1, pushes ready -> SHA2 arrives -> invalidates & undoes.
+        h.queue_view(self.PR, a, copy.deepcopy(b), *([copy.deepcopy(bd)] * 6), copy.deepcopy(b))
+        h.queue_actions_runs(self.SHA1, {"workflow_runs": copy.deepcopy(ar)})
+        h.queue_actions_runs(self.SHA2, *([{"workflow_runs": copy.deepcopy(br)}] * 8))
+        h.sync()
+        c1 = h.read_task(self.TASK)
+        self.assertEqual(c1["status"], "in_progress")
+        self.assertEqual(h.merge_calls, [])
+        self.assertEqual(
+            h.ready_calls,
+            [
+                ["pr", "ready", str(self.PR), "--repo", self.REPO],
+                ["pr", "ready", str(self.PR), "--undo", "--repo", self.REPO],
+            ],
+        )
+        # SHA1 approval attestation must be revoked when returning to draft.
+        self.assertTrue(any(
+            github_bus.FULL_CI_REVOKED_MARKER_FMT.format(pr=self.PR, sha=self.SHA1) in c[-1]
+            for c in h.comment_calls
+        ))
+
+        # Round 2: SHA2 / gen-2 re-handed off, preserving bus_state -> review/running, no merge.
+        h.write_tasks([self._task(
+            status="review", candidate_generation="gen-2", candidate_sha=self.SHA2,
+            candidate_review_handoff={
+                "owner": "Gemini2", "reviewer": "Codex",
+                "candidate_sha": self.SHA2, "candidate_branch": self.BRANCH, "candidate_generation": "gen-2",
+            },
+            required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+        )])
+        h.sync()
+        c2 = h.read_task(self.TASK)
+        self.assertEqual((c2["status"], c2["ci_status"]), ("review", "running"))
+        self.assertEqual(h.merge_calls, [])
+
+        # Round 3: Codex approves SHA2 -> bus posts SHA2 attestation & promotes ready,
+        # but pre-approval stale `br` runs MUST NOT satisfy CI or trigger merge.
+        h.queue_reviews(self.PR, [{
+            "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA2,
+        }])
+        h.sync()
+        c3 = h.read_task(self.TASK)
+        self.assertEqual((c3["status"], c3["ci_status"]), ("integrating", "running"))
+        self.assertEqual(h.merge_calls, [])
+        self.assertTrue(any(
+            github_bus.FULL_CI_APPROVAL_MARKER_FMT.format(pr=self.PR, sha=self.SHA2) in c[-1]
+            for c in h.comment_calls
+        ))
+
+        # Round 4: genuine post-approval full CI runs (distinct run IDs) pass -> single auto-merge.
+        fresh_b, fresh_br, _ = self._event_checks_from_real_workflows(
+            self.SHA2, event_action="ready_for_review", is_draft=False, run_id_offset=100,
+            reviews=[{
+                "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA2,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
+        )
+        h.queue_view(self.PR, *([copy.deepcopy(fresh_b)] * 4))
+        h.queue_actions_runs(self.SHA2, *([{"workflow_runs": copy.deepcopy(fresh_br)}] * 4))
+        h.sync()
+        c4 = h.read_task(self.TASK)
+        self.assertEqual((c4["status"], c4["ci_status"]), ("integrating", "success"))
+        self.assertEqual(
+            h.merge_calls,
+            [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def test_direct_unapproved_ready_for_review_never_authorizes_full_ci_or_merge(self) -> None:
+        contract = self._workflow_contract()
+        candidate_block = contract.job_block(contract.INTEG, "candidate")
+        bridge_if = contract.scalar(contract.job_block(contract.INTEG, "approval-bridge"), "if", 4)
+
+        self._reset_harness()
+        self.harness.write_tasks([self._task(
+            required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+        )])
+        unauth_obs, unauth_runs, unauth_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+        )
+        self.assertEqual(unauth_meta["ci_run_full_ci"], "false")
+        self.assertEqual(unauth_meta["integ_run_full_ci"], "false")
+        self.assertEqual(unauth_meta["integ_needs_approval_wait"], "true")
+        self.assertEqual(unauth_meta["commit-trailers"], "Commit trailers (draft fast check)")
+        self.assertEqual(unauth_meta["runtime-mirror-guard"], "Runtime mirror guard (draft fast check)")
+        self.assertEqual(unauth_meta["smoke-acceptance"], "Smoke acceptance (draft fast check)")
+        self.assertEqual(unauth_meta["integ_name"], "ci-integ (draft checkpoint)")
+        ready_ctx = {
+            "github.event_name": "pull_request",
+            "github.event.action": "ready_for_review",
+            "github.event.pull_request.draft": False,
+            "needs.candidate.outputs.needs_approval_wait": "true",
+            "github.event.pull_request.head.repo.full_name": self.REPO,
+            "github.repository": self.REPO,
+        }
+        self.assertTrue(contract.expression(bridge_if, ready_ctx))
+
+        # Round 1: unapproved ready PR stays in review/running, converted back to draft, no merge.
+        self.harness.queue_view(self.PR, *([copy.deepcopy(unauth_obs)] * 3))
+        self.harness.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(unauth_runs)}] * 3))
+        self.harness.sync()
+        c1 = self.harness.read_task(self.TASK)
+        self.assertEqual((c1["status"], c1["ci_status"]), ("review", "running"))
+        self.assertEqual(
+            self.harness.ready_calls,
+            [["pr", "ready", str(self.PR), "--undo", "--repo", self.REPO]],
+        )
+        self.assertEqual(self.harness.merge_calls, [])
+
+        # Round 2: same-SHA approval -> bus posts attestation & readies once -> authorized full CI -> merge.
+        self.harness.ready_calls.clear()
+        draft_obs = {**copy.deepcopy(unauth_obs), "isDraft": True}
+        auth_obs, auth_runs, auth_meta = self._event_checks_from_real_workflows(
+            self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+            reviews=[{
+                "id": 9, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+                "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+            }],
+        )
+        self.assertEqual(auth_meta["ci_run_full_ci"], "true")
+        self.assertEqual(auth_meta["integ_run_full_ci"], "true")
+        self.harness.queue_reviews(self.PR, [{
+            "id": 9, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+        }])
+        self.harness.queue_view(
+            self.PR,
+            copy.deepcopy(draft_obs),
+            copy.deepcopy(draft_obs),
+            copy.deepcopy(draft_obs),
+            copy.deepcopy(auth_obs),
+            copy.deepcopy(auth_obs),
+            copy.deepcopy(auth_obs),
+        )
+        self.harness.queue_actions_runs(
+            self.SHA1,
+            {"workflow_runs": copy.deepcopy(unauth_runs)},
+            {"workflow_runs": copy.deepcopy(unauth_runs)},
+            {"workflow_runs": copy.deepcopy(unauth_runs)},
+            {"workflow_runs": copy.deepcopy(auth_runs)},
+            {"workflow_runs": copy.deepcopy(auth_runs)},
+            {"workflow_runs": copy.deepcopy(auth_runs)},
+        )
+        self.harness.sync()
+        self.assertEqual(self.harness.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
+        self.assertEqual(
+            self.harness.merge_calls,
+            [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+        )
+
+    def _extract_step_script(self, wf_text: str, job_name: str, step_name: str) -> str:
+        contract = self._workflow_contract()
+        step = contract.step_block(contract.job_block(wf_text, job_name), step_name)
+        lines = step.split("        run: |\n", 1)[1].splitlines()
+        out = []
+        for line in lines:
+            if line and not line.startswith("          "):
+                break
+            out.append(line[10:] if len(line) >= 10 else "")
+        return "\n".join(out)
+
+    def _exec_verify_bridge(
+        self,
+        *,
+        run_id: int,
+        sha: str,
+        pr_head_sha: str | None = None,
+        head_ref: str | None = None,
+        pr_obj: dict[str, Any] | None = None,
+        reviews: list[dict[str, Any]] | None = None,
+        comments: list[dict[str, Any]] | None = None,
+        approvals: list[dict[str, Any]] | None = None,
+        runs: list[dict[str, Any]] | None = None,
+        jobs_by_id: dict[int, list[dict[str, Any]]] | None = None,
+        open_issues: list[dict[str, Any]] | None = None,
+        run_attempt: int = 1,
+        cur_run_seq: list[tuple[str, str]] | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], str]:
+        contract = self._workflow_contract()
+        script = self._extract_step_script(
+            contract.INTEG,
+            "approval-bridge",
+            "Verify same-SHA transition approval after environment release",
+        )
+        branch = head_ref or self.BRANCH
+        default_pr = {
+            "number": self.PR,
+            "state": "open",
+            "draft": False,
+            "title": f"[ReviewBus] {self.TASK} Sample",
+            "body": f"<!-- pantheon-bus -->\n- ID: `{self.TASK}`\n",
+            "base": {"ref": "dev"},
+            "head": {"sha": pr_head_sha or sha, "ref": branch, "repo": {"full_name": self.REPO}},
+        }
+        default_run = {
+            "id": run_id,
+            "path": ".github/workflows/ci-integ.yml",
+            "name": "CI (integration trunk)",
+            "event": "pull_request",
+            "head_sha": sha,
+            "head_branch": branch,
+            "pull_requests": [{"number": self.PR}],
+            "status": "in_progress",
+            "conclusion": None,
+            "run_attempt": run_attempt,
+        }
+        with tempfile.TemporaryDirectory(prefix="r13-bridge-") as tmp:
+            tp = Path(tmp)
+            log_path = tp / "gh.log"
+            out_file = tp / "gh_out"
+            cur_seq = cur_run_seq or [("0", json.dumps(default_run))]
+            for i, (rc, payload) in enumerate(cur_seq):
+                (tp / f"cur_{i}.rc").write_text(rc, encoding="utf-8")
+                (tp / f"cur_{i}.out").write_text(payload, encoding="utf-8")
+            (tp / "pr.json").write_text(json.dumps(pr_obj or default_pr), encoding="utf-8")
+            (tp / "reviews.json").write_text(json.dumps([reviews or []]), encoding="utf-8")
+            (tp / "comments.json").write_text(json.dumps([comments or []]), encoding="utf-8")
+            (tp / "approvals.json").write_text(json.dumps([approvals if approvals is not None else []]), encoding="utf-8")
+            (tp / "runs.json").write_text(json.dumps([{"workflow_runs": runs if runs is not None else [default_run]}]), encoding="utf-8")
+            (tp / "issues.json").write_text(json.dumps([open_issues or []]), encoding="utf-8")
+            jdir = tp / "jobs"
+            jdir.mkdir()
+            for rid, jobs in (jobs_by_id or {}).items():
+                (jdir / f"{rid}.json").write_text(json.dumps([{"jobs": jobs}]), encoding="utf-8")
+            gh_bin = tp / "gh"
+            gh_bin.write_text(
+                "#!/usr/bin/env bash\n"
+                f"echo \"$*\" >> {log_path}\n"
+                "if [ \"$1\" = \"api\" ]; then\n"
+                "  case \"$2\" in\n"
+                f"    */pulls/*/reviews*) cat {tp}/reviews.json ;;\n"
+                f"    */pulls/[0-9]*) cat {tp}/pr.json ;;\n"
+                f"    */issues\\?state=open*) cat {tp}/issues.json ;;\n"
+                f"    */issues/*/comments*) cat {tp}/comments.json ;;\n"
+                f"    */actions/runs\\?head_sha=*) cat {tp}/runs.json ;;\n"
+                f"    */actions/runs/*/approvals*) cat {tp}/approvals.json ;;\n"
+                "    */actions/runs/*/jobs*)\n"
+                "      rid=$(echo \"$2\" | sed -E 's#.*/actions/runs/([0-9]+)/jobs.*#\\1#')\n"
+                f"      if [ -f {jdir}/$rid.json ]; then cat {jdir}/$rid.json; else echo '[{{\"jobs\":[]}}]'; fi ;;\n"
+                "    */actions/runs/[0-9]*)\n"
+                f"      n=$(cat {tp}/cur.n 2>/dev/null || echo 0); echo $((n+1)) > {tp}/cur.n\n"
+                f"      rc=$(cat {tp}/cur_${{n}}.rc 2>/dev/null || cat {tp}/cur_{len(cur_seq)-1}.rc)\n"
+                f"      out=$(cat {tp}/cur_${{n}}.out 2>/dev/null || cat {tp}/cur_{len(cur_seq)-1}.out)\n"
+                "      if [ \"$rc\" -eq 0 ]; then printf '%s' \"$out\"; else printf '%s\\n' \"$out\" >&2; fi\n"
+                "      exit \"$rc\" ;;\n"
+                "    *) echo '[]' ;;\n"
+                "  esac\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 9\n",
+                encoding="utf-8",
+            )
+            gh_bin.chmod(0o755)
+            proc = subprocess.run(
+                ["bash", "-e", "-c", script],
+                capture_output=True, text=True,
+                env={
+                    **os.environ,
+                    "PATH": f"{tmp}:{os.environ['PATH']}",
+                    "GH_TOKEN": "stub-token",
+                    "REPO": self.REPO,
+                    "RUN_ID": str(run_id),
+                    "RUN_ATTEMPT": str(run_attempt),
+                    "PR_NUMBER": str(self.PR),
+                    "EXPECTED_HEAD_SHA": sha,
+                    "EXPECTED_HEAD_REF": branch,
+                    "GITHUB_OUTPUT": str(out_file),
+                },
+            )
+            outputs: dict[str, str] = {}
+            if out_file.exists():
+                for line in out_file.read_text(encoding="utf-8").splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        outputs[k] = v
+            return proc, outputs, log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+
+    def _ci_integ_check_from_real_workflow(
+        self,
+        integ_run: dict[str, Any],
+        *,
+        event_action: str,
+        is_draft: bool,
+        base_ref: str = "dev",
+        cand_result: str = "success",
+        cand_full_ci: str = "false",
+        needs_approval_wait: str = "true",
+        bridge_result: str = "cancelled",
+        bridge_full_ci: str = "",
+        cancelled: bool = True,
+    ) -> dict[str, Any]:
+        """Evaluate real ci-integ `name:`, `if:`, and (when enabled) `Aggregate` step."""
+        contract = self._workflow_contract()
+        integ_blk = contract.job_block(contract.INTEG, "ci-integ")
+        ctx = {
+            "github.event_name": "pull_request",
+            "github.event.action": event_action,
+            "github.base_ref": base_ref,
+            "github.event.pull_request.draft": is_draft,
+            "needs.candidate.result": cand_result,
+            "needs.candidate.outputs.run_full_ci": cand_full_ci,
+            "needs.candidate.outputs.needs_approval_wait": needs_approval_wait,
+            "needs.approval-bridge.result": bridge_result,
+            "needs.approval-bridge.outputs.run_full_ci": bridge_full_ci,
+            "cancelled()": cancelled,
+        }
+        eval_name = contract.expression(contract.scalar(integ_blk, "name", 4), ctx)
+        eval_if = bool(contract.expression(contract.scalar(integ_blk, "if", 4), ctx))
+        if not eval_if:
+            conclusion = "SKIPPED"
+        else:
+            agg_script = contract.step_block(integ_blk, "Aggregate").split("        run: |\n", 1)[1]
+            vals = {key: "skipped" for key in re.findall(r"\$\{\{ ([\w.-]+) \}\}", agg_script)}
+            vals.update({
+                "needs.candidate.result": cand_result,
+                "needs.candidate.outputs.run_full_ci": cand_full_ci,
+                "needs.candidate.outputs.needs_approval_wait": needs_approval_wait,
+                "needs.candidate.outputs.approval_verified": "false",
+                "needs.approval-bridge.result": bridge_result,
+                "needs.approval-bridge.outputs.run_full_ci": bridge_full_ci,
+                "github.event_name": "pull_request",
+                "github.event.action": event_action,
+                "github.event.pull_request.draft": str(is_draft).lower(),
+            })
+            rendered = re.sub(r"\$\{\{ ([\w.-]+) \}\}", lambda m: vals[m.group(1)], agg_script)
+            res = subprocess.run(
+                ["bash", "-e", "-c", rendered], capture_output=True, text=True,
+                env={
+                    **os.environ,
+                    "CANDIDATE_FULL_CI": cand_full_ci,
+                    "NEEDS_APPROVAL_WAIT": needs_approval_wait,
+                    "APPROVAL_VERIFIED": "false",
+                    "BRIDGE_RESULT": bridge_result,
+                    "BRIDGE_FULL_CI": bridge_full_ci,
+                },
+            )
+            conclusion = "SUCCESS" if res.returncode == 0 else "FAILURE"
+        return {
+            "__typename": "CheckRun",
+            "workflowName": "CI (integration trunk)",
+            "name": eval_name,
+            "status": "COMPLETED",
+            "conclusion": conclusion,
+            "startedAt": "2026-12-26T17:15:05Z",
+            "completedAt": "2026-12-26T17:17:30Z",
+            "detailsUrl": f"{integ_run['html_url']}/job/4004",
+        }
+
+    def _exec_sync_sibling(
+        self,
+        current_wf: str,
+        sha: str,
+        runs: list[dict[str, Any]],
+        jobs_by_id: dict[int, list[dict[str, Any]]],
+        *,
+        jobs_seq_by_id: dict[int, list[list[dict[str, Any]]]] | None = None,
+        run_seq: list[dict[str, Any]] | None = None,
+        gate_poll_attempts: int = 2,
+    ) -> tuple[subprocess.CompletedProcess[str], str]:
+        contract = self._workflow_contract()
+        script = self._extract_step_script(
+            contract.CI,
+            "sync-sibling-full-ci",
+            "Rerun draft-only sibling workflow once if asymmetric ready_for_review occurred",
+        )
+        with tempfile.TemporaryDirectory(prefix="r13-sync-sib-") as tmp:
+            tp = Path(tmp)
+            log_path = tp / "gh.log"
+            (tp / "runs.json").write_text(json.dumps([{"workflow_runs": runs}]), encoding="utf-8")
+            jdir = tp / "jobs"
+            jdir.mkdir()
+            for rid, jobs in jobs_by_id.items():
+                (jdir / f"{rid}.json").write_text(json.dumps([{"jobs": jobs}]), encoding="utf-8")
+            for rid, jseq in (jobs_seq_by_id or {}).items():
+                for idx, jobs in enumerate(jseq):
+                    (jdir / f"{rid}_s{idx}.json").write_text(json.dumps([{"jobs": jobs}]), encoding="utf-8")
+                (jdir / f"{rid}.len").write_text(str(len(jseq)), encoding="utf-8")
+            rseq = run_seq or [{"id": 9301, "status": "completed", "run_attempt": 1}]
+            for i, r in enumerate(rseq):
+                (tp / f"r_{i}.json").write_text(json.dumps(r), encoding="utf-8")
+            gh_bin = tp / "gh"
+            gh_bin.write_text(
+                "#!/usr/bin/env bash\n"
+                f"echo \"$*\" >> {log_path}\n"
+                f"if [ \"$1\" = \"api\" ] && [[ \"$2\" == */actions/runs\\?* ]]; then cat {tp}/runs.json; exit 0; fi\n"
+                "if [ \"$1\" = \"api\" ] && [[ \"$2\" == */jobs* ]]; then\n"
+                "  rid=$(echo \"$2\" | sed -E 's#.*/actions/runs/([0-9]+)/jobs.*#\\1#')\n"
+                f"  if [ -f {jdir}/$rid.len ]; then\n"
+                f"    n=$(cat {jdir}/$rid.n 2>/dev/null || echo 0); echo $((n+1)) > {jdir}/$rid.n\n"
+                f"    max=$(cat {jdir}/$rid.len)\n"
+                "    idx=$n; if [ \"$idx\" -ge \"$max\" ]; then idx=$((max-1)); fi\n"
+                f"    cat {jdir}/${{rid}}_s${{idx}}.json; exit 0\n"
+                "  fi\n"
+                f"  if [ -f {jdir}/$rid.json ]; then cat {jdir}/$rid.json; else echo '[{{\"jobs\":[]}}]'; fi; exit 0\n"
+                "fi\n"
+                "if [ \"$1\" = \"api\" ] && [ \"$2\" = \"--method\" ] && [ \"$3\" = \"POST\" ] && [[ \"$4\" == */cancel ]]; then exit 0; fi\n"
+                "if [ \"$1\" = \"api\" ] && [ \"$2\" = \"--method\" ] && [ \"$3\" = \"POST\" ] && [[ \"$4\" == */rerun ]]; then exit 0; fi\n"
+                "if [ \"$1\" = \"api\" ] && [[ \"$2\" == */actions/runs/[0-9]* ]]; then\n"
+                f"  n=$(cat {tp}/r.n 2>/dev/null || echo 0); echo $((n+1)) > {tp}/r.n\n"
+                f"  f=\"{tp}/r_${{n}}.json\"\n"
+                f"  if [ ! -f \"$f\" ]; then f=\"{tp}/r_$(( {len(rseq)} - 1 )).json\"; fi\n"
+                "  cat \"$f\"; exit 0\n"
+                "fi\n"
+                f"if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then printf '{{\"state\":\"OPEN\",\"isDraft\":false,\"headRefOid\":\"{sha}\"}}'; exit 0; fi\n"
+                "exit 9\n",
+                encoding="utf-8",
+            )
+            gh_bin.chmod(0o755)
+            proc = subprocess.run(
+                ["bash", "-e", "-c", script],
+                capture_output=True, text=True,
+                env={
+                    **os.environ,
+                    "PATH": f"{tmp}:{os.environ['PATH']}",
+                    "GH_TOKEN": "stub",
+                    "REPO": self.REPO,
+                    "PR_NUMBER": str(self.PR),
+                    "EXPECTED_HEAD_SHA": sha,
+                    "CURRENT_WORKFLOW_PATH": current_wf,
+                    "SIBLING_RECONCILE_RETRY_DELAYS": "0",
+                    "SIBLING_RECONCILE_POLL_ATTEMPTS": "2",
+                    "SIBLING_RECONCILE_GATE_POLL_ATTEMPTS": str(gate_poll_attempts),
+                    "SIBLING_RECONCILE_POLL_DELAY": "0",
+                },
+            )
+            return proc, log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+
+    def test_transition_safety_old_bus_local_approve_same_run_bridge_and_sibling_sync(self) -> None:
+        # Active installed 530995a7 promotes draft PR at handoff, posts NO GitHub review
+        # or attestation comment, and calls release_ui_e2e() after local approve.
+        old = self._load_installed_release_github_bus("old_release_github_bus_r13_same_run")
+        contract = self._workflow_contract()
+        self.assertNotIn("convertPullRequestToDraft", contract.CI)
+        self.assertNotIn("convertPullRequestToDraft", contract.INTEG)
+
+        for action, sha in (("ready_for_review", self.SHA1), ("synchronize", self.SHA2)):
+            with self.subTest(event_action=action):
+                self._reset_harness()
+                h = self.harness
+                unapproved_obs, unapproved_runs, unapproved_meta = self._event_checks_from_real_workflows(
+                    sha, event_action=action, is_draft=False, base_ref="dev",
+                    reviews=[], comments=[], include_waiting_bridge=True,
+                )
+                self.assertEqual(unapproved_meta["ci_run_full_ci"], "false")
+                self.assertEqual(unapproved_meta["integ_run_full_ci"], "false")
+                self.assertEqual(unapproved_meta["integ_needs_approval_wait"], "true")
+                if action == "ready_for_review":
+                    self.assertEqual(unapproved_meta["integ_name"], "ci-integ (draft checkpoint)")
+                else:
+                    self.assertEqual(unapproved_meta["integ_name"], "ci-integ (draft checkpoint)")
+
+                ci_run = next(r for r in unapproved_runs if r["path"] == ".github/workflows/ci.yml")
+                integ_run = next(r for r in unapproved_runs if r["path"] == ".github/workflows/ci-integ.yml")
+                pending_path = f"repos/{self.REPO}/actions/runs/{integ_run['id']}/pending_deployments"
+                h.queue_api(pending_path, [{"environment": {"id": 31, "name": github_bus.UI_E2E_ENVIRONMENT}}])
+
+                # New bus refuses to release the transition bridge.
+                approved_task = self._task(
+                    status="integrating", candidate_sha=sha, reviewed_sha=sha,
+                    required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+                )
+                posted_new: list[list[str]] = []
+                posted_old: list[list[str]] = []
+                orig_gh = h._gh_process
+
+                def cap_new(args: list[str], *, timeout_seconds: float) -> subprocess.CompletedProcess[str]:
+                    if args[:3] == ["api", "--method", "POST"] and args[3] == pending_path:
+                        posted_new.append(list(args))
+                        return subprocess.CompletedProcess(["gh", *args], 0, "{}", "")
+                    return orig_gh(args, timeout_seconds=timeout_seconds)
+
+                def cap_old(args: list[str], *, timeout_seconds: float) -> subprocess.CompletedProcess[str]:
+                    if args[:3] == ["api", "--method", "POST"] and args[3] == pending_path:
+                        posted_old.append(list(args))
+                        return subprocess.CompletedProcess(["gh", *args], 0, "{}", "")
+                    return orig_gh(args, timeout_seconds=timeout_seconds)
+
+                with mock.patch.object(github_bus, "run_gh_process", side_effect=cap_new):
+                    self.assertFalse(github_bus.release_ui_e2e(
+                        h.config, {}, self.REPO, approved_task,
+                        {**unapproved_obs, "workflowRuns": unapproved_runs},
+                    ))
+                self.assertEqual(posted_new, [])
+
+                if old is None:
+                    continue
+                old_entry: dict[str, Any] = {}
+                with mock.patch.object(old, "run_gh_process", side_effect=cap_old):
+                    self.assertTrue(old.release_ui_e2e(
+                        h.config, old_entry, self.REPO, approved_task,
+                        {**unapproved_obs, "workflowRuns": [{**integ_run, "status": "waiting"}]},
+                    ))
+                self.assertEqual(len(posted_old), 1)
+                self.assertIn(f"Released by the GitHub bus for {self.TASK}", " ".join(posted_old[0]))
+
+                # Real approval-bridge verifies provenance in-place and emits run_full_ci=true (NO convertPullRequestToDraft).
+                bridge_approval = [{
+                    "state": "approved",
+                    "user": {"login": "ajoe734"},
+                    "comment": f"Released by the GitHub bus for {self.TASK}",
+                    "environments": [{"name": github_bus.UI_E2E_ENVIRONMENT}],
+                }]
+                proc, br_out, br_log = self._exec_verify_bridge(
+                    run_id=integ_run["id"], sha=sha, approvals=bridge_approval,
+                    runs=[{**integ_run, "status": "in_progress", "conclusion": None}],
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(br_out.get("run_full_ci"), "true")
+                self.assertEqual(br_out.get("approval_verified"), "true")
+                self.assertNotIn("convertPullRequestToDraft", br_log)
+
+                # sync-sibling-full-ci reruns draft-only ci.yml once (attempt 1 -> 2).
+                s_proc, s_log = self._exec_sync_sibling(
+                    ".github/workflows/ci-integ.yml", sha,
+                    [{**ci_run, "status": "completed", "conclusion": "success"},
+                     {**integ_run, "status": "in_progress", "conclusion": None}],
+                    {ci_run["id"]: [{"name": "Smoke acceptance (draft fast check)", "status": "completed", "conclusion": "success"}],
+                     integ_run["id"]: [{"name": "Await local approval (transition bridge)", "status": "completed", "conclusion": "success"}]},
+                )
+                self.assertEqual(s_proc.returncode, 0, s_proc.stdout + s_proc.stderr)
+                self.assertEqual(s_log.count(f"runs/{ci_run['id']}/rerun"), 1, s_log)
+
+                # ci.yml Attempt 2 sees completed bridge job and runs full CI once (with clean cancelled Attempt 1).
+                ci_r2 = contract.run_workflow_gate(
+                    "ci.yml", event_name="pull_request", event_action=action, base_ref="dev",
+                    pr_draft=False, pr_number=self.PR, head_sha=sha, head_ref=self.BRANCH,
+                    head_repo=self.REPO, repo=self.REPO,
+                    pr_obj={
+                        "number": self.PR, "state": "open", "draft": False,
+                        "title": f"[ReviewBus] {self.TASK} Sample",
+                        "body": f"<!-- pantheon-bus -->\n- ID: `{self.TASK}`\n",
+                        "base": {"ref": "dev"},
+                        "head": {"sha": sha, "ref": self.BRANCH, "repo": {"full_name": self.REPO}},
+                    },
+                    workflow_runs=[{**integ_run, "status": "in_progress", "conclusion": None}],
+                    run_approvals={integ_run["id"]: bridge_approval},
+                    run_jobs={integ_run["id"]: [{"name": "Await local approval (transition bridge)", "status": "completed", "conclusion": "success"}]},
+                    run_id=ci_run["id"], run_attempt=2,
+                    run_attempt_1={"id": ci_run["id"], "conclusion": "cancelled"},
+                    run_attempt_1_jobs=[{"name": "Commit trailers (draft fast check)", "conclusion": "cancelled"}],
+                )
+                self.assertEqual(ci_r2.get("run_full_ci"), "true")
+
+                # Same-run ci-integ (bridge SUCCESS + ci-integ SUCCESS) + ci.yml full SUCCESS merges cleanly.
+                full_obs, full_runs = self._full_ci(sha)
+                full_obs["statusCheckRollup"].append({
+                    "__typename": "CheckRun",
+                    "workflowName": "CI (integration trunk)",
+                    "name": github_bus.TRANSITION_BRIDGE_CHECK_NAME,
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "startedAt": "2026-12-26T17:15:10Z",
+                    "completedAt": "2026-12-26T17:15:20Z",
+                    "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/{full_runs[1]['id']}/job/5999",
+                })
+                full_obs["baseRefName"] = "dev"
+                h.write_tasks([approved_task])
+                h.queue_view(self.PR, *([copy.deepcopy(full_obs)] * 4))
+                h.queue_actions_runs(sha, *([{"workflow_runs": copy.deepcopy(full_runs)}] * 4))
+                h.sync()
+                self.assertEqual(h.read_task(self.TASK)["ci_status"], "success")
+                self.assertEqual(
+                    h.merge_calls,
+                    [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+                )
+
+    def test_old_bus_unapproved_ci_recovery_releases_are_blocked_by_same_run_bridge(self) -> None:
+        old = self._load_installed_release_github_bus("old_release_github_bus_r13_ci_recovery")
+        if old is None:
+            return
+        self._reset_harness()
+        h = self.harness
+        contract = self._workflow_contract()
+        integ_run = {
+            "id": 9302, "path": ".github/workflows/ci-integ.yml", "name": "CI (integration trunk)",
+            "event": "pull_request", "head_sha": self.SHA1, "head_branch": self.BRANCH,
+            "pull_requests": [{"number": self.PR}], "status": "waiting", "conclusion": None, "run_attempt": 1,
+        }
+        bridge_approval = [{
+            "state": "approved",
+            "user": {"login": "ajoe734"},
+            "comment": f"Released by the GitHub bus for {self.TASK}",
+            "environments": [{"name": github_bus.UI_E2E_ENVIRONMENT}],
+        }]
+
+        # Prove 530995a7 releases ui-e2e-after-approval on unapproved retained_ci_retry and blocked --candidate-ci.
+        for label, unapproved_task, extra_runs, open_issues in (
+            (
+                "retained_ci_retry_failed_run",
+                self._task(status="in_progress", ci_status="failure", reviewed_sha=None),
+                [{"id": 9201, "path": ".github/workflows/ci.yml", "name": "CI", "event": "pull_request",
+                  "head_sha": self.SHA1, "head_branch": self.BRANCH, "pull_requests": [{"number": self.PR}],
+                  "status": "completed", "conclusion": "failure", "run_attempt": 1}],
+                [],
+            ),
+            (
+                "blocked_candidate_ci_open_ops_issue",
+                self._task(status="blocked", ci_status="failure", reviewed_sha=None),
+                [],
+                [{"title": f"[OpsBus] {self.TASK}: CI failed", "body": "<!-- pantheon-bus -->"}],
+            ),
+        ):
+            with self.subTest(case=label):
+                pending_path = f"repos/{self.REPO}/actions/runs/{integ_run['id']}/pending_deployments"
+                h.queue_api(pending_path, [{"environment": {"id": 31, "name": github_bus.UI_E2E_ENVIRONMENT}}])
+                posted: list[list[str]] = []
+                orig_gh = h._gh_process
+
+                def cap(args: list[str], *, timeout_seconds: float) -> subprocess.CompletedProcess[str]:
+                    if args[:3] == ["api", "--method", "POST"] and args[3] == pending_path:
+                        posted.append(list(args))
+                        return subprocess.CompletedProcess(["gh", *args], 0, "{}", "")
+                    return orig_gh(args, timeout_seconds=timeout_seconds)
+
+                with mock.patch.object(old, "run_gh_process", side_effect=cap):
+                    self.assertTrue(old.release_ui_e2e(
+                        h.config, {}, self.REPO, unapproved_task,
+                        {"headRefName": self.BRANCH, "headRefOid": self.SHA1, "workflowRuns": [integ_run], "statusCheckRollup": []},
+                    ))
+                self.assertEqual(len(posted), 1)
+
+                # Both real verify-bridge AND ci.yml scope reject this unapproved recovery release!
+                proc, br_out, _ = self._exec_verify_bridge(
+                    run_id=integ_run["id"], sha=self.SHA1, approvals=bridge_approval,
+                    runs=[{**integ_run, "status": "in_progress"}, *extra_runs],
+                    open_issues=open_issues,
+                )
+                self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                self.assertEqual(br_out.get("run_full_ci"), None)
+
+                ci_out = contract.run_workflow_gate(
+                    "ci.yml", event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+                    pr_draft=False, pr_number=self.PR, head_sha=self.SHA1, head_ref=self.BRANCH,
+                    head_repo=self.REPO, repo=self.REPO,
+                    pr_obj={
+                        "number": self.PR, "state": "open", "draft": False,
+                        "title": f"[ReviewBus] {self.TASK} Sample",
+                        "body": f"<!-- pantheon-bus -->\n- ID: `{self.TASK}`\n",
+                        "base": {"ref": "dev"},
+                        "head": {"sha": self.SHA1, "ref": self.BRANCH, "repo": {"full_name": self.REPO}},
+                    },
+                    workflow_runs=[{**integ_run, "status": "in_progress"}, *extra_runs],
+                    run_approvals={integ_run["id"]: bridge_approval},
+                    run_jobs={integ_run["id"]: [{"name": "Await local approval (transition bridge)", "status": "completed", "conclusion": "success"}]},
+                    open_issues=open_issues,
+                    run_id=9301,
+                )
+                self.assertEqual(ci_out.get("run_full_ci"), "false")
+
+    def test_same_run_bridge_failure_denial_and_missing_env_rules_fail_closed(self) -> None:
+        default_run = {
+            "id": 9302, "path": ".github/workflows/ci-integ.yml", "name": "CI (integration trunk)",
+            "event": "pull_request", "head_sha": self.SHA1, "head_branch": self.BRANCH,
+            "pull_requests": [{"number": self.PR}], "status": "in_progress", "conclusion": None, "run_attempt": 1,
+        }
+        bridge_approval = [{
+            "state": "approved", "user": {"login": "ajoe734"},
+            "comment": f"Released by the GitHub bus for {self.TASK}",
+            "environments": [{"name": github_bus.UI_E2E_ENVIRONMENT}],
+        }]
+        with self.subTest(case="transient_api_error_recovers"):
+            proc, out, _ = self._exec_verify_bridge(
+                run_id=9302, sha=self.SHA1, approvals=bridge_approval,
+                cur_run_seq=[("1", "HTTP 503"), ("0", json.dumps(default_run))],
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(out.get("run_full_ci"), "true")
+
+        with self.subTest(case="persistent_api_error_fails_loud"):
+            proc, out, _ = self._exec_verify_bridge(
+                run_id=9302, sha=self.SHA1, approvals=bridge_approval,
+                cur_run_seq=[("1", "HTTP 503"), ("1", "HTTP 503")],
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("::error::", proc.stderr)
+            self.assertEqual(out.get("run_full_ci"), None)
+
+        with self.subTest(case="missing_env_protection_fails_closed"):
+            proc, out, _ = self._exec_verify_bridge(run_id=9302, sha=self.SHA1, approvals=[])
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("No valid ui-e2e-after-approval deployment approval", proc.stderr)
+            self.assertEqual(out.get("run_full_ci"), None)
+
+        with self.subTest(case="sha1_bridge_approval_rejected_on_sha2"):
+            proc, out, _ = self._exec_verify_bridge(
+                run_id=9302, sha=self.SHA1, pr_head_sha=self.SHA2, approvals=bridge_approval,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(out.get("run_full_ci"), None)
+
+        with self.subTest(case="bridge_failure_check_surfaces_as_ci_failure"):
+            obs, runs = self._full_ci(self.SHA1)
+            obs["baseRefName"] = "dev"
+            obs["statusCheckRollup"].append({
+                "__typename": "CheckRun",
+                "workflowName": "CI (integration trunk)",
+                "name": github_bus.TRANSITION_BRIDGE_CHECK_NAME,
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/{runs[-1]['id']}/job/5998",
+            })
+            self.assertEqual(github_bus.candidate_ci_status({**obs, "workflowRuns": runs})[0], "failure")
+
+        with self.subTest(case="externally_cancelled_bridge_surfaces_as_failure_without_rerun"):
+            self._reset_harness()
+            h = self.harness
+            h.write_tasks([self._task(
+                status="integrating", candidate_sha=self.SHA1, reviewed_sha=self.SHA1,
+                required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+            )])
+            ci_ok_obs, ci_ok_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=[{
+                    "id": 1, "author_association": "OWNER", "created_at": "2026-12-26T17:14:59Z",
+                    "body": f"{github_bus.COMMENT_MARKER}\n{github_bus.FULL_CI_APPROVAL_MARKER_FMT.format(pr=self.PR, sha=self.SHA1)}",
+                }],
+                include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+            )
+            int_miss_obs, int_miss_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=[], include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+            )
+            ext_obs = copy.deepcopy(ci_ok_obs)
+            ext_runs = [copy.deepcopy(ci_ok_runs[0]), {**copy.deepcopy(int_miss_runs[1]), "status": "completed", "conclusion": "cancelled"}]
+            ext_obs["statusCheckRollup"] = copy.deepcopy(ci_ok_obs["statusCheckRollup"][:3]) + [
+                {**c, "status": "COMPLETED", "conclusion": "CANCELLED"}
+                if c["name"] == github_bus.TRANSITION_BRIDGE_CHECK_NAME else c
+                for c in copy.deepcopy(int_miss_obs["statusCheckRollup"][3:])
+            ]
+            h.queue_view(self.PR, *([copy.deepcopy(ext_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(ext_runs)}] * 3))
+            h.sync()
+            self.assertEqual(h.read_task(self.TASK).get("ci_status"), "failure")
+            self.assertEqual(h.rerun_calls, [])
+
+        with self.subTest(case="non_cancelled_bridge_failure_with_real_ci_integ_not_masked"):
+            self._reset_harness()
+            h = self.harness
+            h.write_tasks([self._task(
+                status="integrating", candidate_sha=self.SHA1, reviewed_sha=self.SHA1,
+                required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+            )])
+            ci_ok_obs, ci_ok_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=[{
+                    "id": 1, "author_association": "OWNER", "created_at": "2026-12-26T17:14:59Z",
+                    "body": f"{github_bus.COMMENT_MARKER}\n{github_bus.FULL_CI_APPROVAL_MARKER_FMT.format(pr=self.PR, sha=self.SHA1)}",
+                }],
+                include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+            )
+            int_miss_obs, int_miss_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=[], include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+            )
+            ir = int_miss_runs[1]
+            agg_chk = self._ci_integ_check_from_real_workflow(
+                ir, event_action="ready_for_review", is_draft=False,
+                cand_result="success", cand_full_ci="false", needs_approval_wait="true",
+                bridge_result="failure", bridge_full_ci="", cancelled=False,
+            )
+            self.assertEqual(agg_chk["name"], "ci-integ (draft checkpoint)")
+            self.assertEqual(agg_chk["conclusion"], "FAILURE")
+            fail_obs = copy.deepcopy(ci_ok_obs)
+            fail_runs = [copy.deepcopy(ci_ok_runs[0]), {**copy.deepcopy(ir), "status": "completed", "conclusion": "failure"}]
+            fail_obs["statusCheckRollup"] = copy.deepcopy(ci_ok_obs["statusCheckRollup"][:3]) + [
+                {**c, "status": "COMPLETED", "conclusion": "FAILURE"}
+                if c["name"] == github_bus.TRANSITION_BRIDGE_CHECK_NAME else c
+                for c in copy.deepcopy(int_miss_obs["statusCheckRollup"][3:])
+            ] + [agg_chk]
+            self.assertEqual(github_bus.candidate_ci_status({**copy.deepcopy(fail_obs), "workflowRuns": copy.deepcopy(fail_runs)})[0], "failure")
+            h.queue_view(self.PR, *([copy.deepcopy(fail_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(fail_runs)}] * 3))
+            h.sync()
+            tk = h.read_task(self.TASK)
+            self.assertEqual((tk["status"], tk.get("ci_status")), ("in_progress", "failure"))
+            self.assertEqual(h.rerun_calls, [])
+            self.assertEqual(h.merge_calls, [])
+
+        with self.subTest(case="externally_cancelled_bridge_with_real_skipped_draft_agg_not_masked"):
+            self._reset_harness()
+            h = self.harness
+            h.write_tasks([self._task(
+                status="integrating", candidate_sha=self.SHA1, reviewed_sha=self.SHA1,
+                required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+            )])
+            ci_ok_obs, ci_ok_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=[{
+                    "id": 1, "author_association": "OWNER", "created_at": "2026-12-26T17:14:59Z",
+                    "body": f"{github_bus.COMMENT_MARKER}\n{github_bus.FULL_CI_APPROVAL_MARKER_FMT.format(pr=self.PR, sha=self.SHA1)}",
+                }],
+                include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+            )
+            int_miss_obs, int_miss_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=[], include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+            )
+            ir = int_miss_runs[1]
+            agg_chk = self._ci_integ_check_from_real_workflow(
+                ir, event_action="ready_for_review", is_draft=False,
+                cand_result="success", cand_full_ci="false", needs_approval_wait="true",
+                bridge_result="cancelled", bridge_full_ci="", cancelled=True,
+            )
+            self.assertEqual(agg_chk["name"], "ci-integ (draft checkpoint)")
+            self.assertEqual(agg_chk["conclusion"], "SKIPPED")
+            ext_obs = copy.deepcopy(ci_ok_obs)
+            ext_runs = [copy.deepcopy(ci_ok_runs[0]), {**copy.deepcopy(ir), "status": "completed", "conclusion": "cancelled"}]
+            ext_obs["statusCheckRollup"] = copy.deepcopy(ci_ok_obs["statusCheckRollup"][:3]) + [
+                {**c, "status": "COMPLETED", "conclusion": "CANCELLED"}
+                if c["name"] == github_bus.TRANSITION_BRIDGE_CHECK_NAME else c
+                for c in copy.deepcopy(int_miss_obs["statusCheckRollup"][3:])
+            ] + [agg_chk]
+            h.queue_view(self.PR, *([copy.deepcopy(ext_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(ext_runs)}] * 3))
+            h.sync()
+            tk = h.read_task(self.TASK)
+            self.assertEqual((tk["status"], tk.get("ci_status")), ("in_progress", "failure"))
+            self.assertEqual(h.rerun_calls, [])
+
+        with self.subTest(case="self_cancelled_bridge_does_not_mask_genuine_ci_failure"):
+            self._reset_harness()
+            h = self.harness
+            task = self._task(
+                status="integrating", candidate_sha=self.SHA1, reviewed_sha=self.SHA1,
+                required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+            )
+            h.write_tasks([task])
+            ci_ok_obs, ci_ok_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=[{
+                    "id": 1, "author_association": "OWNER", "created_at": "2026-12-26T17:14:59Z",
+                    "body": f"{github_bus.COMMENT_MARKER}\n{github_bus.FULL_CI_APPROVAL_MARKER_FMT.format(pr=self.PR, sha=self.SHA1)}",
+                }],
+                include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+            )
+            int_miss_obs, int_miss_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=[], include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+            )
+            ir = int_miss_runs[1]
+            # Seed bus_state as if Sync 1 cancelled waiting bridge run `ir["id"]`.
+            bus_state = {"tasks": {self.TASK: {
+                "partial_draft_reruns": {
+                    "key": {"pr": self.PR, "head_sha": self.SHA1, "candidate_generation": str(task.get("candidate_generation") or "")},
+                    "cancelled_run_ids": [ir["id"]],
+                    "retried_run_ids": [],
+                },
+            }}}
+            h.bus_state_path.write_text(json.dumps(bus_state), encoding="utf-8")
+            fail_ci_run = {**copy.deepcopy(ci_ok_runs[0]), "status": "completed", "conclusion": "failure"}
+            cancelled_ir = {**copy.deepcopy(ir), "status": "completed", "conclusion": "cancelled"}
+            mixed_obs = copy.deepcopy(ci_ok_obs)
+            mixed_obs["statusCheckRollup"] = [
+                {**c, "conclusion": "FAILURE"} if c["name"] == "Smoke acceptance" else c
+                for c in copy.deepcopy(ci_ok_obs["statusCheckRollup"][:3])
+            ] + [
+                {**c, "status": "COMPLETED", "conclusion": "CANCELLED"}
+                if c["name"] == github_bus.TRANSITION_BRIDGE_CHECK_NAME else c
+                for c in copy.deepcopy(int_miss_obs["statusCheckRollup"][3:])
+            ]
+            h.queue_view(self.PR, *([copy.deepcopy(mixed_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": [fail_ci_run, cancelled_ir]}] * 3))
+            h.sync()
+            self.assertEqual(h.read_task(self.TASK).get("ci_status"), "failure")
+            self.assertEqual(h.rerun_calls, [])
+
+    def test_old_bus_single_side_cutoff_visibility_skew_and_late_approval_both_orders(self) -> None:
+        contract = self._workflow_contract()
+        late_review_171501 = [{
+            "id": 7, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+            "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:15:01Z",
+        }]
+        ci_shared = contract.run_workflow_gate(
+            "ci.yml", event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+            pr_draft=False, pr_number=self.PR, head_sha=self.SHA1, head_ref=self.BRANCH,
+            head_repo=self.REPO, repo=self.REPO,
+            reviews=late_review_171501, run_created_at="2026-12-26T17:15:00Z", pr_updated_at="2026-12-26T17:15:00Z",
+        )
+        integ_shared = contract.run_workflow_gate(
+            "ci-integ.yml", event_name="pull_request", event_action="ready_for_review", base_ref="dev",
+            pr_draft=False, pr_number=self.PR, head_sha=self.SHA1, head_ref=self.BRANCH,
+            head_repo=self.REPO, repo=self.REPO,
+            reviews=late_review_171501, run_created_at="2026-12-26T17:15:01Z", pr_updated_at="2026-12-26T17:15:00Z",
+        )
+        self.assertEqual((ci_shared["run_full_ci"], integ_shared["run_full_ci"]), ("false", "false"))
+
+        # ci-integ full, ci draft-only -> sync-sibling-full-ci reruns ci once -> attempt 2 authorizes.
+        ci_run = {"id": 9301, "name": "CI", "path": ".github/workflows/ci.yml", "event": "pull_request", "head_sha": self.SHA1, "pull_requests": [{"number": self.PR}], "status": "completed", "conclusion": "success", "run_attempt": 1}
+        integ_run = {"id": 9402, "name": "CI (integration trunk)", "path": ".github/workflows/ci-integ.yml", "event": "pull_request", "head_sha": self.SHA1, "pull_requests": [{"number": self.PR}], "status": "completed", "conclusion": "success", "run_attempt": 1}
+        p1, log1 = self._exec_sync_sibling(
+            ".github/workflows/ci-integ.yml", self.SHA1, [ci_run, integ_run],
+            {9301: [{"name": "Smoke acceptance (draft fast check)", "status": "completed", "conclusion": "success"}],
+             9402: [{"name": "candidate", "status": "completed", "conclusion": "success"}, {"name": "ci-integ", "status": "completed", "conclusion": "success"}]},
+        )
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        self.assertEqual(log1.count("runs/9301/rerun"), 1, log1)
+
+        # ci full, ci-integ waiting approval-bridge -> sync-sibling-full-ci cancels & reruns ci-integ once.
+        ci_full_run = {**ci_run, "id": 9401}
+        integ_wait_run = {**integ_run, "id": 9302, "status": "waiting", "conclusion": None}
+        p2, log2 = self._exec_sync_sibling(
+            ".github/workflows/ci.yml", self.SHA1, [ci_full_run, integ_wait_run],
+            {9401: [{"name": "Change scope", "status": "completed", "conclusion": "success"}, {"name": "Smoke acceptance", "status": "completed", "conclusion": "success"}],
+             9302: [{"name": "Await local approval (transition bridge)", "status": "waiting", "conclusion": None}]},
+            run_seq=[{"id": 9302, "status": "completed", "run_attempt": 1}],
+        )
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        self.assertEqual(log2.count("runs/9302/cancel"), 1, log2)
+        self.assertEqual(log2.count("runs/9302/rerun"), 1, log2)
+
+
+    def test_single_side_gate_api_failure_recovers_without_rerunning_completed_suite_or_draft_toggle(self) -> None:
+        h = self.harness
+
+        def trigger_approved_ready() -> list[dict[str, Any]]:
+            h.write_tasks([self._task(
+                status="integrating", reviewed_sha=self.SHA1,
+                required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+            )])
+            draft_obs, draft_runs = self._draft_fast_ci(self.SHA1, is_draft=True)
+            h.queue_view(self.PR, *([copy.deepcopy(draft_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(draft_runs)}] * 3))
+            h.sync()
+            self.assertEqual(h.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
+            self.assertEqual(len(h.comment_calls), 1)
+            return [{"id": 1, "author_association": "OWNER", "created_at": "2026-12-26T17:14:59Z", "body": h.comment_calls[0][-1]}]
+
+        # Subtest A: only ci.yml gh api fails transiently; ci-integ.yml completes full CI.
+        with self.subTest(side="ci_only_failure"):
+            self._reset_harness()
+            comments = trigger_approved_ready()
+            partial_obs, partial_runs, meta = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+                comments=comments, ci_gh_fail=True, integ_gh_fail=False,
+            )
+            self.assertEqual((meta["ci_run_full_ci"], meta["integ_run_full_ci"]), ("error", "true"))
+            self.assertEqual(meta["commit-trailers"], "Commit trailers")
+            self.assertEqual(meta["runtime-mirror-guard"], "Runtime mirror guard")
+            self.assertEqual(meta["smoke-acceptance"], "Smoke acceptance")
+            self.assertEqual(meta["integ_name"], "ci-integ")
+            partial_by_name = {c["name"]: c["conclusion"] for c in partial_obs["statusCheckRollup"]}
+            for req_name in ("Change scope", "Commit trailers", "Runtime mirror guard", "Smoke acceptance"):
+                self.assertEqual(partial_by_name.get(req_name), "FAILURE", req_name)
+            ci_run_id = next(r["id"] for r in partial_runs if r["path"] == ".github/workflows/ci.yml")
+            integ_run = next(r for r in partial_runs if r["path"] == ".github/workflows/ci-integ.yml")
+
+            # Sync 1: reruns ONLY failed ci.yml run once; zero draft toggles; card stays integrating/running.
+            h.queue_view(self.PR, *([copy.deepcopy(partial_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(partial_runs)}] * 3))
+            h.sync()
+            self.assertEqual(h.rerun_calls, [["api", "--method", "POST", f"repos/{self.REPO}/actions/runs/{ci_run_id}/rerun-failed-jobs"]])
+            self.assertEqual(h.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
+            self.assertEqual(h.merge_calls, [])
+            c1 = h.read_task(self.TASK)
+            self.assertEqual((c1["status"], c1["ci_status"]), ("integrating", "running"))
+
+            # Sync 2: propagation lag (still attempt 1) -> zero extra reruns or draft toggles.
+            h.queue_view(self.PR, *([copy.deepcopy(partial_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(partial_runs)}] * 3))
+            h.sync()
+            self.assertEqual(len(h.rerun_calls), 1)
+            self.assertEqual(len(h.ready_calls), 1)
+            self.assertEqual(h.merge_calls, [])
+
+            # Sync 3: ci.yml attempt 2 passes alongside the ORIGINAL completed ci-integ run -> single merge.
+            rec_obs, rec_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+                comments=comments,
+            )
+            for r in rec_runs:
+                if r["path"] == ".github/workflows/ci.yml":
+                    r["id"] = ci_run_id
+                    r["run_attempt"] = 2
+                    r["html_url"] = f"https://github.com/{self.REPO}/actions/runs/{ci_run_id}"
+                else:
+                    r.update(copy.deepcopy(integ_run))
+            for c in rec_obs["statusCheckRollup"]:
+                if c["workflowName"] == "CI":
+                    jid = c["detailsUrl"].split("/job/")[1]
+                    c["detailsUrl"] = f"https://github.com/{self.REPO}/actions/runs/{ci_run_id}/job/{jid}"
+                else:
+                    jid = c["detailsUrl"].split("/job/")[1]
+                    c["detailsUrl"] = f"{integ_run['html_url']}/job/{jid}"
+            h.queue_view(self.PR, *([copy.deepcopy(rec_obs)] * 4))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(rec_runs)}] * 4))
+            h.sync()
+            self.assertEqual(len(h.rerun_calls), 1)
+            self.assertEqual(len(h.ready_calls), 1)
+            self.assertEqual(h.read_task(self.TASK)["ci_status"], "success")
+            self.assertEqual(
+                h.merge_calls,
+                [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+            )
+
+        # Subtest B: symmetric — only ci-integ.yml gh api fails transiently.
+        with self.subTest(side="integ_only_failure"):
+            self._reset_harness()
+            comments = trigger_approved_ready()
+            partial_obs, partial_runs, meta = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+                comments=comments, ci_gh_fail=False, integ_gh_fail=True,
+            )
+            self.assertEqual((meta["ci_run_full_ci"], meta["integ_run_full_ci"]), ("true", "error"))
+            integ_run_id = next(r["id"] for r in partial_runs if r["path"] == ".github/workflows/ci-integ.yml")
+            ci_run = next(r for r in partial_runs if r["path"] == ".github/workflows/ci.yml")
+            h.queue_view(self.PR, *([copy.deepcopy(partial_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(partial_runs)}] * 3))
+            h.sync()
+            self.assertEqual(h.rerun_calls, [["api", "--method", "POST", f"repos/{self.REPO}/actions/runs/{integ_run_id}/rerun-failed-jobs"]])
+            self.assertEqual(len(h.ready_calls), 1)
+            self.assertEqual(h.merge_calls, [])
+
+            rec_obs, rec_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+                comments=comments,
+            )
+            for r in rec_runs:
+                if r["path"] == ".github/workflows/ci-integ.yml":
+                    r["id"] = integ_run_id
+                    r["run_attempt"] = 2
+                    r["html_url"] = f"https://github.com/{self.REPO}/actions/runs/{integ_run_id}"
+                else:
+                    r.update(copy.deepcopy(ci_run))
+            for c in rec_obs["statusCheckRollup"]:
+                if c["workflowName"] == "CI (integration trunk)":
+                    jid = c["detailsUrl"].split("/job/")[1]
+                    c["detailsUrl"] = f"https://github.com/{self.REPO}/actions/runs/{integ_run_id}/job/{jid}"
+                else:
+                    jid = c["detailsUrl"].split("/job/")[1]
+                    c["detailsUrl"] = f"{ci_run['html_url']}/job/{jid}"
+            h.queue_view(self.PR, *([copy.deepcopy(rec_obs)] * 4))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(rec_runs)}] * 4))
+            h.sync()
+            self.assertEqual(len(h.rerun_calls), 1)
+            self.assertEqual(len(h.ready_calls), 1)
+            self.assertEqual(h.read_task(self.TASK)["ci_status"], "success")
+            self.assertEqual(len(h.merge_calls), 1)
+
+        # Subtest C: attempt 2 fails again -> no second rerun, surfaces as failure.
+        with self.subTest(case="attempt_2_gate_failure_surfaces_no_second_rerun"):
+            self._reset_harness()
+            comments = trigger_approved_ready()
+            partial_obs, partial_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+                comments=comments, ci_gh_fail=True, integ_gh_fail=False,
+            )
+            h.queue_view(self.PR, *([copy.deepcopy(partial_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(partial_runs)}] * 3))
+            h.sync()
+            self.assertEqual(len(h.rerun_calls), 1)
+            attempt2_runs = copy.deepcopy(partial_runs)
+            for r in attempt2_runs:
+                if r["path"] == ".github/workflows/ci.yml":
+                    r["run_attempt"] = 2
+            h.queue_view(self.PR, *([copy.deepcopy(partial_obs)] * 2))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": attempt2_runs}] * 2))
+            h.sync()
+            self.assertEqual(len(h.rerun_calls), 1)
+            c = h.read_task(self.TASK)
+            self.assertEqual((c["status"], c["ci_status"]), ("in_progress", "failure"))
+            self.assertEqual(h.merge_calls, [])
+
+        # Subtest D: real test failure alongside completed sibling -> zero reruns, immediate failure.
+        with self.subTest(case="real_test_failure_not_rerun"):
+            self._reset_harness()
+            comments = trigger_approved_ready()
+            obs, runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+                comments=comments,
+            )
+            for r in runs:
+                if r["path"] == ".github/workflows/ci.yml":
+                    r["conclusion"] = "failure"
+            for c in obs["statusCheckRollup"]:
+                if c["name"] == "Commit trailers":
+                    c["conclusion"] = "FAILURE"
+            h.queue_view(self.PR, *([copy.deepcopy(obs)] * 2))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(runs)}] * 2))
+            h.sync()
+            self.assertEqual(h.rerun_calls, [])
+            c = h.read_task(self.TASK)
+            self.assertEqual((c["status"], c["ci_status"]), ("in_progress", "failure"))
+            self.assertEqual(h.merge_calls, [])
+
+        # Subtest D2: Change scope failure plus unrelated independent check failure -> zero reruns.
+        with self.subTest(case="scope_failure_plus_unrelated_check_failure_not_rerun"):
+            self._reset_harness()
+            comments = trigger_approved_ready()
+            partial_obs, partial_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+                comments=comments, ci_gh_fail=True, integ_gh_fail=False,
+            )
+            ci_run = next(r for r in partial_runs if r["path"] == ".github/workflows/ci.yml")
+            partial_obs["statusCheckRollup"].append({
+                "__typename": "CheckRun", "workflowName": ci_run["name"],
+                "name": "Canonical consistency", "status": "COMPLETED", "conclusion": "FAILURE",
+                "startedAt": "2026-12-26T17:15:05Z", "completedAt": "2026-12-26T17:17:30Z",
+                "detailsUrl": f"{ci_run['html_url']}/job/4099",
+            })
+            h.queue_view(self.PR, *([copy.deepcopy(partial_obs)] * 2))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(partial_runs)}] * 2))
+            h.sync()
+            self.assertEqual(h.rerun_calls, [])
+            c = h.read_task(self.TASK)
+            self.assertEqual((c["status"], c["ci_status"]), ("in_progress", "failure"))
+            self.assertEqual(h.merge_calls, [])
+
+        # Subtest E: legacy partial draft-CI stall wording never misreports "awaiting full ci-integ".
+        with self.subTest(case="partial_draft_ci_stall_wording"):
+            obs, runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+                reviews=[{
+                    "id": 11, "user": {"login": "Codex"}, "state": "APPROVED", "commit_id": self.SHA1,
+                    "author_association": "COLLABORATOR", "submitted_at": "2026-12-26T17:14:00Z",
+                }],
+            )
+            for c in obs["statusCheckRollup"]:
+                if c["workflowName"] == "CI":
+                    c["name"] = f"{c['name']} (draft fast check)"
+            obs["workflowRuns"] = runs
+            stall = github_bus._running_stall_reason(obs, awaiting_review=False)
+            self.assertEqual(stall, ("draft_ci_only", "only draft CI fast checks observed; awaiting full CI"))
+
+        # Subtest F: mid-flight attempt-1 gate-only failure waits to settle before single-side rerun,
+        # for both sides and whether the sibling workflow is already completed or also in_progress.
+        for side, ci_fail, sibling_in_progress in (
+            ("ci", True, False),
+            ("ci", True, True),
+            ("integ", False, False),
+            ("integ", False, True),
+        ):
+            with self.subTest(case="mid_flight_gate_only_settles_then_recovers", side=side, sibling_in_progress=sibling_in_progress):
+                self._reset_harness()
+                comments = trigger_approved_ready()
+                partial_obs, partial_runs, _ = self._event_checks_from_real_workflows(
+                    self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+                    comments=comments, ci_gh_fail=ci_fail, integ_gh_fail=(not ci_fail),
+                )
+                fail_path = ".github/workflows/ci.yml" if ci_fail else ".github/workflows/ci-integ.yml"
+                sibling_path = ".github/workflows/ci-integ.yml" if ci_fail else ".github/workflows/ci.yml"
+                agg_name = "Smoke acceptance" if ci_fail else "ci-integ"
+                sibling_agg_name = "ci-integ" if ci_fail else "Smoke acceptance"
+                fail_run_id = next(r["id"] for r in partial_runs if r["path"] == fail_path)
+                integ_run_id = next(r["id"] for r in partial_runs if r["path"] == ".github/workflows/ci-integ.yml")
+                sibling_run = next(r for r in partial_runs if r["path"] == sibling_path)
+
+                mid_obs = copy.deepcopy(partial_obs)
+                mid_runs = copy.deepcopy(partial_runs)
+                for r in mid_runs:
+                    if r["path"] == fail_path or (sibling_in_progress and r["path"] == sibling_path):
+                        r["status"] = "in_progress"
+                        r["conclusion"] = None
+                for c in mid_obs["statusCheckRollup"]:
+                    if c["name"] == agg_name or (sibling_in_progress and c["name"] == sibling_agg_name):
+                        c["status"] = "QUEUED"
+                        c["conclusion"] = None
+                        c["startedAt"] = None
+                        c["completedAt"] = None
+
+                # Two mid-flight polls (3 view/runs reads per sync = 6 total;
+                # reconcile runs twice per sync, so pending_deployments is read
+                # 2 times per sync when ci-integ is in progress = 4 total):
+                # stay integrating/running with zero reruns, zero extra ready calls, zero merges.
+                pending_path = f"repos/{self.REPO}/actions/runs/{integ_run_id}/pending_deployments"
+                if (not ci_fail) or sibling_in_progress:
+                    h.queue_api(pending_path, [], [], [], [])
+                h.queue_view(self.PR, *([copy.deepcopy(mid_obs)] * 6))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(mid_runs)}] * 6))
+                h.sync()
+                c_mid1 = h.read_task(self.TASK)
+                self.assertEqual((c_mid1["status"], c_mid1["ci_status"]), ("integrating", "running"))
+                self.assertEqual(h.rerun_calls, [])
+                self.assertEqual(len(h.ready_calls), 1)
+                self.assertEqual(h.merge_calls, [])
+
+                h.sync()
+                c_mid2 = h.read_task(self.TASK)
+                self.assertEqual((c_mid2["status"], c_mid2["ci_status"]), ("integrating", "running"))
+                self.assertEqual(h.rerun_calls, [])
+                self.assertEqual(len(h.ready_calls), 1)
+                self.assertEqual(h.merge_calls, [])
+
+                # Failed run settles to completed/failure -> exactly one rerun on ONLY the failed run.
+                settled_obs = copy.deepcopy(partial_obs)
+                settled_runs = copy.deepcopy(partial_runs)
+                if sibling_in_progress:
+                    for r in settled_runs:
+                        if r["path"] == sibling_path:
+                            r["status"] = "in_progress"
+                            r["conclusion"] = None
+                    for c in settled_obs["statusCheckRollup"]:
+                        if c["name"] == sibling_agg_name:
+                            c["status"] = "QUEUED"
+                            c["conclusion"] = None
+                            c["startedAt"] = None
+                            c["completedAt"] = None
+                    if ci_fail:
+                        h.queue_api(pending_path, [], [])
+                h.queue_view(self.PR, *([copy.deepcopy(settled_obs)] * 3))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(settled_runs)}] * 3))
+                h.sync()
+                self.assertEqual(
+                    h.rerun_calls,
+                    [["api", "--method", "POST", f"repos/{self.REPO}/actions/runs/{fail_run_id}/rerun-failed-jobs"]],
+                )
+                c_settled = h.read_task(self.TASK)
+                self.assertEqual((c_settled["status"], c_settled["ci_status"]), ("integrating", "running"))
+                self.assertEqual(len(h.ready_calls), 1)
+                self.assertEqual(h.merge_calls, [])
+
+                # Attempt 2 succeeds alongside original sibling -> success + single merge.
+                rec_obs, rec_runs, _ = self._event_checks_from_real_workflows(
+                    self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+                    comments=comments,
+                )
+                for r in rec_runs:
+                    if r["path"] == fail_path:
+                        r["id"] = fail_run_id
+                        r["run_attempt"] = 2
+                        r["html_url"] = f"https://github.com/{self.REPO}/actions/runs/{fail_run_id}"
+                    else:
+                        r.update(copy.deepcopy(sibling_run))
+                fail_wf_name = "CI" if ci_fail else "CI (integration trunk)"
+                for c in rec_obs["statusCheckRollup"]:
+                    jid = c["detailsUrl"].split("/job/")[1]
+                    if c["workflowName"] == fail_wf_name:
+                        c["detailsUrl"] = f"https://github.com/{self.REPO}/actions/runs/{fail_run_id}/job/{jid}"
+                    else:
+                        c["detailsUrl"] = f"{sibling_run['html_url']}/job/{jid}"
+                h.queue_view(self.PR, *([copy.deepcopy(rec_obs)] * 4))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(rec_runs)}] * 4))
+                h.sync()
+                self.assertEqual(len(h.rerun_calls), 1)
+                self.assertEqual(len(h.ready_calls), 1)
+                self.assertEqual(h.read_task(self.TASK)["ci_status"], "success")
+                self.assertEqual(len(h.merge_calls), 1)
+
+        # Subtest G: mid-flight real test failure surfaces immediately with zero reruns.
+        with self.subTest(case="mid_flight_real_test_failure_surfaces_immediately"):
+            self._reset_harness()
+            comments = trigger_approved_ready()
+            obs, runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+                comments=comments,
+            )
+            for r in runs:
+                if r["path"] == ".github/workflows/ci.yml":
+                    r["status"] = "in_progress"
+                    r["conclusion"] = None
+            for c in obs["statusCheckRollup"]:
+                if c["name"] == "Commit trailers":
+                    c["status"] = "COMPLETED"
+                    c["conclusion"] = "FAILURE"
+                elif c["name"] == "Smoke acceptance":
+                    c["status"] = "QUEUED"
+                    c["conclusion"] = None
+                    c["startedAt"] = None
+                    c["completedAt"] = None
+            h.queue_view(self.PR, *([copy.deepcopy(obs)] * 2))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(runs)}] * 2))
+            h.sync()
+            self.assertEqual(h.rerun_calls, [])
+            c = h.read_task(self.TASK)
+            self.assertEqual((c["status"], c["ci_status"]), ("in_progress", "failure"))
+            self.assertEqual(h.merge_calls, [])
+
+        # Subtest H: mid-flight attempt-2 gate failure surfaces immediately with zero extra reruns.
+        with self.subTest(case="mid_flight_attempt_2_gate_failure_surfaces_immediately"):
+            self._reset_harness()
+            comments = trigger_approved_ready()
+            partial_obs, partial_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False, base_ref="dev",
+                comments=comments, ci_gh_fail=True, integ_gh_fail=False,
+            )
+            mid_attempt2_obs = copy.deepcopy(partial_obs)
+            mid_attempt2_runs = copy.deepcopy(partial_runs)
+            for r in mid_attempt2_runs:
+                if r["path"] == ".github/workflows/ci.yml":
+                    r["status"] = "in_progress"
+                    r["conclusion"] = None
+                    r["run_attempt"] = 2
+            for c in mid_attempt2_obs["statusCheckRollup"]:
+                if c["name"] == "Smoke acceptance":
+                    c["status"] = "QUEUED"
+                    c["conclusion"] = None
+                    c["startedAt"] = None
+                    c["completedAt"] = None
+            h.queue_view(self.PR, *([copy.deepcopy(mid_attempt2_obs)] * 2))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(mid_attempt2_runs)}] * 2))
+            h.sync()
+            self.assertEqual(h.rerun_calls, [])
+            c = h.read_task(self.TASK)
+            self.assertEqual((c["status"], c["ci_status"]), ("in_progress", "failure"))
+            self.assertEqual(h.merge_calls, [])
+
+    def test_single_side_attestation_comment_lag_recovers_only_draft_workflow_and_merges_once(self) -> None:
+        h = self.harness
+
+        def trigger_approved_ready() -> list[dict[str, Any]]:
+            h.write_tasks([self._task(
+                status="integrating", reviewed_sha=self.SHA1,
+                required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+            )])
+            draft_obs, draft_runs = self._draft_fast_ci(self.SHA1, is_draft=True)
+            h.queue_view(self.PR, *([copy.deepcopy(draft_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(draft_runs)}] * 3))
+            h.sync()
+            self.assertEqual(h.ready_calls, [["pr", "ready", str(self.PR), "--repo", self.REPO]])
+            self.assertEqual(len(h.comment_calls), 1)
+            return [{
+                "id": 1, "author_association": "OWNER",
+                "created_at": "2026-12-26T17:14:59Z", "body": h.comment_calls[0][-1],
+            }]
+
+        def merge_attempt2(full_obs: dict[str, Any], full_runs: list[dict[str, Any]], rerun_run: dict[str, Any], kept_run: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            out_obs = copy.deepcopy(full_obs)
+            out_runs = copy.deepcopy(full_runs)
+            is_ci = rerun_run["path"] == ".github/workflows/ci.yml"
+            for r in out_runs:
+                if r["path"] == rerun_run["path"]:
+                    r["id"] = rerun_run["id"]
+                    r["run_attempt"] = 2
+                    r["html_url"] = rerun_run["html_url"]
+                else:
+                    r.update(copy.deepcopy(kept_run))
+            for c in out_obs["statusCheckRollup"]:
+                jid = c["detailsUrl"].split("/job/")[1]
+                if (c["workflowName"] == "CI") == is_ci:
+                    c["detailsUrl"] = f"{rerun_run['html_url']}/job/{jid}"
+                else:
+                    c["detailsUrl"] = f"{kept_run['html_url']}/job/{jid}"
+            return out_obs, out_runs
+
+        # Subtest A: CI misses attestation comment; Integ sees OWNER comment and completes full CI.
+        with self.subTest(side="ci_misses_comment"):
+            self._reset_harness()
+            comments = trigger_approved_ready()
+            ci_miss_obs, ci_miss_runs, ci_miss_meta = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=[], include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+            )
+            int_ok_obs, int_ok_runs, int_ok_meta = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=comments, include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+            )
+            self.assertEqual((ci_miss_meta["ci_run_full_ci"], int_ok_meta["integ_run_full_ci"]), ("false", "true"))
+            part_obs = copy.deepcopy(ci_miss_obs)
+            part_obs["statusCheckRollup"] = copy.deepcopy(ci_miss_obs["statusCheckRollup"][:3] + int_ok_obs["statusCheckRollup"][3:])
+            part_runs = [copy.deepcopy(ci_miss_runs[0]), copy.deepcopy(int_ok_runs[1])]
+            ci_run, integ_run = part_runs[0], part_runs[1]
+
+            # Sync 1: reruns ONLY draft-only ci.yml once; ready=1, merge=0.
+            h.queue_view(self.PR, *([copy.deepcopy(part_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(part_runs)}] * 3))
+            h.sync()
+            self.assertEqual(h.rerun_calls, [["api", "--method", "POST", f"repos/{self.REPO}/actions/runs/{ci_run['id']}/rerun"]])
+            self.assertEqual(h.cancel_calls, [])
+            self.assertEqual(len(h.ready_calls), 1)
+            self.assertEqual(h.merge_calls, [])
+            tk = h.read_task(self.TASK)
+            self.assertEqual((tk["status"], tk["ci_status"]), ("integrating", "running"))
+
+            # Sync 2: propagation lag (still attempt 1) -> zero extra reruns.
+            h.queue_view(self.PR, *([copy.deepcopy(part_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(part_runs)}] * 3))
+            h.sync()
+            self.assertEqual(len(h.rerun_calls), 1)
+            self.assertEqual(h.merge_calls, [])
+
+            # Sync 3: ci.yml attempt 2 succeeds with visible comment alongside original ci-integ -> single merge.
+            full_obs, full_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=comments, run_created_at="2026-12-26T17:15:00Z",
+            )
+            rec_obs, rec_runs = merge_attempt2(full_obs, full_runs, ci_run, integ_run)
+            self.assertEqual(
+                {c["name"] for c in rec_obs["statusCheckRollup"]},
+                {"Commit trailers", "Runtime mirror guard", "Smoke acceptance", "ci-integ"},
+            )
+            self.assertEqual(len(rec_obs["statusCheckRollup"]), 4)
+            h.queue_view(self.PR, *([copy.deepcopy(rec_obs)] * 4))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(rec_runs)}] * 4))
+            h.sync()
+            self.assertEqual(len(h.rerun_calls), 1)
+            self.assertEqual(len(h.ready_calls), 1)
+            self.assertEqual(h.read_task(self.TASK)["ci_status"], "success")
+            self.assertEqual(
+                h.merge_calls,
+                [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+            )
+
+        # Subtest B: CI sees OWNER comment; Integ misses comment and parks on waiting approval-bridge.
+        with self.subTest(side="integ_misses_comment_waiting"):
+            self._reset_harness()
+            comments = trigger_approved_ready()
+            ci_ok_obs, ci_ok_runs, ci_ok_meta = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=comments, include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+            )
+            int_miss_obs, int_miss_runs, int_miss_meta = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=[], include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+            )
+            self.assertEqual((ci_ok_meta["ci_run_full_ci"], int_miss_meta["integ_run_full_ci"]), ("true", "false"))
+            self.assertEqual(int_miss_runs[1]["status"], "waiting")
+            part_obs = copy.deepcopy(ci_ok_obs)
+            part_obs["statusCheckRollup"] = copy.deepcopy(ci_ok_obs["statusCheckRollup"][:3] + int_miss_obs["statusCheckRollup"][3:])
+            part_runs = [copy.deepcopy(ci_ok_runs[0]), copy.deepcopy(int_miss_runs[1])]
+            ci_run, integ_run = part_runs[0], part_runs[1]
+
+            # Sync 1: does NOT approve pending_deployments; cancels waiting approval-bridge run once.
+            h.queue_view(self.PR, *([copy.deepcopy(part_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(part_runs)}] * 3))
+            h.sync()
+            self.assertEqual(h.cancel_calls, [["api", "--method", "POST", f"repos/{self.REPO}/actions/runs/{integ_run['id']}/cancel"]])
+            self.assertEqual(h.rerun_calls, [])
+            self.assertEqual(len(h.ready_calls), 1)
+            self.assertEqual(h.merge_calls, [])
+
+            # Sync 2: cancelled waiting bridge with REAL ci-integ name/if/Aggregate -> SKIPPED draft checkpoint,
+            # keeps integrating/running, and reruns ONLY ci-integ once (never touches completed ci.yml).
+            cancelled_agg = self._ci_integ_check_from_real_workflow(
+                integ_run, event_action="ready_for_review", is_draft=False,
+                cand_result="success", cand_full_ci="false", needs_approval_wait="true",
+                bridge_result="cancelled", bridge_full_ci="", cancelled=True,
+            )
+            self.assertEqual((cancelled_agg["name"], cancelled_agg["conclusion"]), ("ci-integ (draft checkpoint)", "SKIPPED"))
+            cancelled_obs = copy.deepcopy(part_obs)
+            cancelled_runs = copy.deepcopy(part_runs)
+            cancelled_runs[1]["status"] = "completed"
+            cancelled_runs[1]["conclusion"] = "cancelled"
+            cancelled_obs["statusCheckRollup"] = [
+                {**c, "status": "COMPLETED", "conclusion": "CANCELLED"}
+                if c["name"] == "Await local approval (transition bridge)" else c
+                for c in cancelled_obs["statusCheckRollup"]
+            ] + [cancelled_agg]
+            h.queue_view(self.PR, *([copy.deepcopy(cancelled_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(cancelled_runs)}] * 3))
+            h.sync()
+            self.assertEqual(len(h.cancel_calls), 1)
+            self.assertEqual(h.rerun_calls, [["api", "--method", "POST", f"repos/{self.REPO}/actions/runs/{integ_run['id']}/rerun"]])
+            self.assertEqual(len(h.ready_calls), 1)
+            self.assertEqual(h.merge_calls, [])
+            tk2 = h.read_task(self.TASK)
+            self.assertEqual((tk2["status"], tk2["ci_status"]), ("integrating", "running"))
+
+            # Sync 3: ci-integ attempt 2 passes alongside original ci.yml -> single merge.
+            full_obs, full_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=comments, run_created_at="2026-12-26T17:15:00Z",
+            )
+            rec_obs, rec_runs = merge_attempt2(full_obs, full_runs, integ_run, ci_run)
+            self.assertEqual(len(rec_obs["statusCheckRollup"]), 4)
+            h.queue_view(self.PR, *([copy.deepcopy(rec_obs)] * 4))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(rec_runs)}] * 4))
+            h.sync()
+            self.assertEqual(len(h.cancel_calls), 1)
+            self.assertEqual(len(h.rerun_calls), 1)
+            self.assertEqual(len(h.ready_calls), 1)
+            self.assertEqual(
+                h.merge_calls,
+                [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+            )
+
+        # Subtest C: CI sees OWNER comment; Integ misses comment with status="completed".
+        with self.subTest(side="integ_misses_comment_completed"):
+            self._reset_harness()
+            comments = trigger_approved_ready()
+            ci_ok_obs, ci_ok_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=comments, include_waiting_bridge=False, run_created_at="2026-12-26T17:15:00Z",
+            )
+            int_miss_obs, int_miss_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="synchronize", is_draft=False,
+                comments=[], include_waiting_bridge=False, run_created_at="2026-12-26T17:15:00Z",
+            )
+            part_obs = copy.deepcopy(ci_ok_obs)
+            part_obs["statusCheckRollup"] = copy.deepcopy(ci_ok_obs["statusCheckRollup"][:3] + int_miss_obs["statusCheckRollup"][3:])
+            part_runs = [copy.deepcopy(ci_ok_runs[0]), copy.deepcopy(int_miss_runs[1])]
+            ci_run, integ_run = part_runs[0], part_runs[1]
+            h.queue_view(self.PR, *([copy.deepcopy(part_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(part_runs)}] * 3))
+            h.sync()
+            self.assertEqual(h.cancel_calls, [])
+            self.assertEqual(h.rerun_calls, [["api", "--method", "POST", f"repos/{self.REPO}/actions/runs/{integ_run['id']}/rerun"]])
+            self.assertEqual(len(h.ready_calls), 1)
+            self.assertEqual(h.merge_calls, [])
+
+            full_obs, full_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=comments, run_created_at="2026-12-26T17:15:00Z",
+            )
+            rec_obs, rec_runs = merge_attempt2(full_obs, full_runs, integ_run, ci_run)
+            h.queue_view(self.PR, *([copy.deepcopy(rec_obs)] * 4))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(rec_runs)}] * 4))
+            h.sync()
+            self.assertEqual(len(h.rerun_calls), 1)
+            self.assertEqual(len(h.ready_calls), 1)
+            self.assertEqual(
+                h.merge_calls,
+                [["pr", "merge", str(self.PR), "--repo", self.REPO, "--auto", "--squash"]],
+            )
+
+        # Negative control 1: unapproved review task with partial draft checks never reruns/cancels/merges.
+        with self.subTest(control="unapproved_review_no_action"):
+            self._reset_harness()
+            h.write_tasks([self._task(status="review")])
+            ci_miss_obs, ci_miss_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=[], include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+            )
+            int_ok_obs, int_ok_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA1, event_action="ready_for_review", is_draft=False,
+                comments=[{
+                    "id": 1, "author_association": "OWNER", "created_at": "2026-12-26T17:14:59Z",
+                    "body": f"{github_bus.COMMENT_MARKER}\n{github_bus.FULL_CI_APPROVAL_MARKER_FMT.format(pr=self.PR, sha=self.SHA1)}",
+                }],
+                include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+            )
+            part_obs = copy.deepcopy(ci_miss_obs)
+            part_obs["statusCheckRollup"] = copy.deepcopy(ci_miss_obs["statusCheckRollup"][:3] + int_ok_obs["statusCheckRollup"][3:])
+            part_runs = [copy.deepcopy(ci_miss_runs[0]), copy.deepcopy(int_ok_runs[1])]
+            h.queue_view(self.PR, *([copy.deepcopy(part_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(part_runs)}] * 3))
+            h.sync()
+            self.assertEqual(h.rerun_calls, [])
+            self.assertEqual(h.cancel_calls, [])
+            self.assertEqual(h.merge_calls, [])
+
+        # Negative control 2: push to SHA2 invalidates SHA1 approval -> zero reruns/cancels/merges.
+        with self.subTest(control="sha2_push_invalidates"):
+            self._reset_harness()
+            trigger_approved_ready()
+            sha2_obs, sha2_runs, _ = self._event_checks_from_real_workflows(
+                self.SHA2, event_action="synchronize", is_draft=False,
+                comments=[], run_created_at="2026-12-26T17:20:00Z",
+            )
+            h.queue_view(self.PR, *([copy.deepcopy(sha2_obs)] * 4))
+            h.queue_actions_runs(self.SHA2, *([{"workflow_runs": copy.deepcopy(sha2_runs)}] * 4))
+            h.sync()
+            self.assertEqual(h.rerun_calls, [])
+            self.assertEqual(h.cancel_calls, [])
+            self.assertEqual(h.merge_calls, [])
+            self.assertEqual(h.read_task(self.TASK)["status"], "in_progress")
+
+    def test_release_ui_e2e_guards_early_ultra_early_late_cold_bridge_and_allows_legacy_ui(self) -> None:
+        h = self.harness
+
+        def trigger_approved_ready() -> list[dict[str, Any]]:
+            h.write_tasks([self._task(
+                status="integrating", reviewed_sha=self.SHA1,
+                required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+            )])
+            draft_obs, draft_runs = self._draft_fast_ci(self.SHA1, is_draft=True)
+            h.queue_view(self.PR, *([copy.deepcopy(draft_obs)] * 3))
+            h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(draft_runs)}] * 3))
+            h.sync()
+            self.assertEqual(len(h.ready_calls), 1)
+            return [{
+                "id": 1, "author_association": "OWNER",
+                "created_at": "2026-12-26T17:14:59Z", "body": h.comment_calls[0][-1],
+            }]
+
+        # 1. Early observation (no `ci-integ (draft checkpoint)`, bridge WAITING, candidate SUCCESS, changes IN_PROGRESS)
+        #    and 2. Late observation (with `ci-integ (draft checkpoint)`): neither approves; both cancel+rerun 9302 once, ready=1, merge once.
+        for timing in ("early_no_aggregate", "late_with_aggregate"):
+            with self.subTest(case=timing):
+                self._reset_harness()
+                h = self.harness
+                comments = trigger_approved_ready()
+                ci_ok_obs, ci_ok_runs, _ = self._event_checks_from_real_workflows(
+                    self.SHA1, event_action="ready_for_review", is_draft=False,
+                    comments=comments, include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+                )
+                int_miss_obs, int_miss_runs, _ = self._event_checks_from_real_workflows(
+                    self.SHA1, event_action="ready_for_review", is_draft=False,
+                    comments=[], include_waiting_bridge=True, run_created_at="2026-12-26T17:15:00Z",
+                )
+                ir = int_miss_runs[1]
+                integ_checks = copy.deepcopy(int_miss_obs["statusCheckRollup"][3:])
+                if timing == "early_no_aggregate":
+                    integ_checks = [c for c in integ_checks if c["name"] != "ci-integ (draft checkpoint)"]
+                    integ_checks.extend([
+                        {"__typename": "CheckRun", "workflowName": "CI (integration trunk)", "name": "candidate", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-26T17:15:05Z", "completedAt": "2026-12-26T17:15:10Z", "detailsUrl": f"{ir['html_url']}/job/5001"},
+                        {"__typename": "CheckRun", "workflowName": "CI (integration trunk)", "name": "changes", "status": "IN_PROGRESS", "conclusion": None, "startedAt": "2026-12-26T17:15:11Z", "completedAt": None, "detailsUrl": f"{ir['html_url']}/job/5002"},
+                    ])
+                part_obs = copy.deepcopy(ci_ok_obs)
+                part_obs["statusCheckRollup"] = copy.deepcopy(ci_ok_obs["statusCheckRollup"][:3] + integ_checks)
+                part_runs = [copy.deepcopy(ci_ok_runs[0]), copy.deepcopy(ir)]
+                pending_path = f"repos/{self.REPO}/actions/runs/{ir['id']}/pending_deployments"
+                h.queue_api(pending_path, [{"environment": {"id": 31, "name": github_bus.UI_E2E_ENVIRONMENT}}])
+                posted: list[list[str]] = []
+                orig_gh = h._gh_process
+
+                def capture_gh(args: list[str], *, timeout_seconds: float) -> subprocess.CompletedProcess[str]:
+                    if args[:3] == ["api", "--method", "POST"] and args[3] == pending_path:
+                        posted.append(list(args))
+                        return subprocess.CompletedProcess(["gh", *args], 0, "{}", "")
+                    return orig_gh(args, timeout_seconds=timeout_seconds)
+
+                h.queue_view(self.PR, *([copy.deepcopy(part_obs)] * 3))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(part_runs)}] * 3))
+                with mock.patch.object(github_bus, "run_gh_process", side_effect=capture_gh):
+                    h.sync()
+                self.assertEqual(posted, [])
+                self.assertEqual(h.cancel_calls, [["api", "--method", "POST", f"repos/{self.REPO}/actions/runs/{ir['id']}/cancel"]])
+                self.assertEqual(h.rerun_calls, [])
+                self.assertEqual(len(h.ready_calls), 1)
+
+                # Cancelled -> real ci-integ skips under draft checkpoint name -> rerun 9302 once.
+                cancelled_agg = self._ci_integ_check_from_real_workflow(
+                    ir, event_action="ready_for_review", is_draft=False,
+                    cand_result="success", cand_full_ci="false", needs_approval_wait="true",
+                    bridge_result="cancelled", bridge_full_ci="", cancelled=True,
+                )
+                self.assertEqual((cancelled_agg["name"], cancelled_agg["conclusion"]), ("ci-integ (draft checkpoint)", "SKIPPED"))
+                cancelled_obs = copy.deepcopy(part_obs)
+                cancelled_runs = copy.deepcopy(part_runs)
+                cancelled_runs[1]["status"] = "completed"
+                cancelled_runs[1]["conclusion"] = "cancelled"
+                cancelled_obs["statusCheckRollup"] = [
+                    {**c, "status": "COMPLETED", "conclusion": "CANCELLED"}
+                    if c["name"] == "Await local approval (transition bridge)" else c
+                    for c in cancelled_obs["statusCheckRollup"]
+                ] + [cancelled_agg]
+                h.queue_view(self.PR, *([copy.deepcopy(cancelled_obs)] * 3))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(cancelled_runs)}] * 3))
+                h.sync()
+                self.assertEqual(h.rerun_calls, [["api", "--method", "POST", f"repos/{self.REPO}/actions/runs/{ir['id']}/rerun"]])
+                self.assertEqual(len(h.ready_calls), 1)
+                self.assertEqual(h.read_task(self.TASK)["status"], "integrating")
+
+        # 3. Ultra-early observations (no bridge and no draft checkpoint in rollup yet):
+        #    (a) changes IN_PROGRESS; (b) only candidate SUCCESS + /jobs reports bridge waiting.
+        for label, rollup_extra, jobs_resp in (
+            (
+                "ultra_early_changes_in_progress",
+                [
+                    {"__typename": "CheckRun", "workflowName": "CI (integration trunk)", "name": "candidate", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9302/job/5001"},
+                    {"__typename": "CheckRun", "workflowName": "CI (integration trunk)", "name": "changes", "status": "IN_PROGRESS", "conclusion": None, "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9302/job/5002"},
+                ],
+                {"jobs": []},
+            ),
+            (
+                "ultra_early_candidate_only_jobs_bridge",
+                [
+                    {"__typename": "CheckRun", "workflowName": "CI (integration trunk)", "name": "candidate", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9302/job/5001"},
+                ],
+                {"jobs": [{"name": "Await local approval (transition bridge)", "status": "waiting", "conclusion": None}]},
+            ),
+        ):
+            with self.subTest(case=label):
+                self._reset_harness()
+                h = self.harness
+                obs = {
+                    "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": False,
+                    "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+                    "statusCheckRollup": rollup_extra,
+                    "workflowRuns": [{
+                        "id": 9302, "name": "CI (integration trunk)", "workflow_id": 102, "event": "pull_request",
+                        "path": ".github/workflows/ci-integ.yml", "run_attempt": 1,
+                        "head_branch": self.BRANCH, "head_sha": self.SHA1,
+                        "pull_requests": [{"number": self.PR}],
+                        "created_at": "2026-12-26T17:15:00Z", "updated_at": "2026-12-26T17:15:10Z",
+                        "status": "waiting", "conclusion": None,
+                        "html_url": f"https://github.com/{self.REPO}/actions/runs/9302",
+                    }],
+                }
+                pending_path = f"repos/{self.REPO}/actions/runs/9302/pending_deployments"
+                h.queue_api(pending_path, [{"environment": {"id": 31, "name": github_bus.UI_E2E_ENVIRONMENT}}])
+                h.queue_api(f"repos/{self.REPO}/actions/runs/9302/jobs?per_page=100", jobs_resp)
+                posted = []
+                orig_gh = h._gh_process
+
+                def cap(args: list[str], *, timeout_seconds: float) -> subprocess.CompletedProcess[str]:
+                    if args[:3] == ["api", "--method", "POST"] and args[3] == pending_path:
+                        posted.append(list(args))
+                        return subprocess.CompletedProcess(["gh", *args], 0, "{}", "")
+                    return orig_gh(args, timeout_seconds=timeout_seconds)
+
+                with mock.patch.object(github_bus, "run_gh_process", side_effect=cap):
+                    self.assertFalse(github_bus.release_ui_e2e(
+                        h.config, {}, self.REPO, self._task(status="integrating", reviewed_sha=self.SHA1), obs,
+                    ))
+                self.assertEqual(posted, [])
+
+        # 4. Legacy UI E2E positive controls:
+        #    (a) rollup has ui-route-e2e WAITING + changes SUCCESS -> approves once;
+        #    (b) empty rollup + /jobs reports ui-route-e2e waiting -> approves once.
+        for label, rollup_extra, jobs_resp in (
+            (
+                "legacy_ui_e2e_from_rollup",
+                [
+                    {"__typename": "CheckRun", "workflowName": "CI (integration trunk)", "name": "changes", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9202/job/3000"},
+                    {"__typename": "CheckRun", "workflowName": "CI (integration trunk)", "name": "ui-route-e2e", "status": "WAITING", "conclusion": None, "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/9202/job/3001"},
+                ],
+                None,
+            ),
+            (
+                "legacy_ui_e2e_from_jobs_api",
+                [],
+                {"jobs": [{"name": "ui-route-e2e", "status": "waiting", "conclusion": None}]},
+            ),
+        ):
+            with self.subTest(case=label):
+                self._reset_harness()
+                h = self.harness
+                obs = {
+                    "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": False,
+                    "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+                    "statusCheckRollup": rollup_extra,
+                    "workflowRuns": [{
+                        "id": 9202, "name": "CI (integration trunk)", "workflow_id": 102, "event": "pull_request",
+                        "path": ".github/workflows/ci-integ.yml", "run_attempt": 1,
+                        "head_branch": self.BRANCH, "head_sha": self.SHA1,
+                        "pull_requests": [{"number": self.PR}],
+                        "created_at": "2026-12-26T17:15:00Z", "updated_at": "2026-12-26T17:15:10Z",
+                        "status": "waiting", "conclusion": None,
+                        "html_url": f"https://github.com/{self.REPO}/actions/runs/9202",
+                    }],
+                }
+                pending_path = f"repos/{self.REPO}/actions/runs/9202/pending_deployments"
+                h.queue_api(pending_path, [{"environment": {"id": 31, "name": github_bus.UI_E2E_ENVIRONMENT}}])
+                if jobs_resp is not None:
+                    h.queue_api(f"repos/{self.REPO}/actions/runs/9202/jobs?per_page=100", jobs_resp)
+                posted = []
+                orig_gh = h._gh_process
+
+                def cap(args: list[str], *, timeout_seconds: float) -> subprocess.CompletedProcess[str]:
+                    if args[:3] == ["api", "--method", "POST"] and args[3] == pending_path:
+                        posted.append(list(args))
+                        return subprocess.CompletedProcess(["gh", *args], 0, "{}", "")
+                    return orig_gh(args, timeout_seconds=timeout_seconds)
+
+                with mock.patch.object(github_bus, "run_gh_process", side_effect=cap):
+                    self.assertTrue(github_bus.release_ui_e2e(
+                        h.config, {}, self.REPO, self._task(status="integrating", reviewed_sha=self.SHA1), obs,
+                    ))
+                self.assertEqual(len(posted), 1)
+
+    def test_old_bus_slow_in_progress_change_scope_sync_sibling_recovery(self) -> None:
+        """Old 530995a7 bus + new workflow: slow in_progress Change scope is awaited and handled."""
+        old = self._load_installed_release_github_bus("old_release_github_bus_r14_slow_scope")
+        if old is not None:
+            self.assertNotIn("partial_draft_reruns", inspect.getsource(old))
+        ci_inprog_run = {
+            "id": 9101, "name": "CI", "path": ".github/workflows/ci.yml",
+            "event": "pull_request", "head_sha": self.SHA1,
+            "pull_requests": [{"number": self.PR}],
+            "status": "in_progress", "conclusion": None, "run_attempt": 1,
+        }
+        inprog_jobs = [
+            {"name": "Change scope", "status": "in_progress", "conclusion": None},
+            {"name": "Spec source archive", "status": "completed", "conclusion": "success"},
+        ]
+        with self.subTest(outcome="slow_scope_turns_draft"):
+            draft_jobs = [
+                {"name": "Change scope", "status": "completed", "conclusion": "success"},
+                {"name": "Smoke acceptance (draft fast check)", "status": "queued", "conclusion": None},
+            ]
+            proc, log = self._exec_sync_sibling(
+                ".github/workflows/ci-integ.yml", self.SHA1, [ci_inprog_run], {},
+                jobs_seq_by_id={9101: [inprog_jobs, inprog_jobs, inprog_jobs, draft_jobs]},
+                run_seq=[
+                    {"id": 9101, "status": "in_progress", "run_attempt": 1},
+                    {"id": 9101, "status": "in_progress", "run_attempt": 1},
+                    {"id": 9101, "status": "in_progress", "run_attempt": 1},
+                    {"id": 9101, "status": "completed", "conclusion": "cancelled", "run_attempt": 1},
+                ],
+                gate_poll_attempts=5,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(log.count("runs/9101/cancel"), 1, log)
+            self.assertEqual(log.count("runs/9101/rerun"), 1, log)
+
+        with self.subTest(outcome="slow_scope_turns_full"):
+            full_jobs = [
+                {"name": "Change scope", "status": "completed", "conclusion": "success"},
+                {"name": "Smoke acceptance", "status": "queued", "conclusion": None},
+            ]
+            proc, log = self._exec_sync_sibling(
+                ".github/workflows/ci-integ.yml", self.SHA1, [ci_inprog_run], {},
+                jobs_seq_by_id={9101: [inprog_jobs, inprog_jobs, full_jobs]},
+                run_seq=[{"id": 9101, "status": "in_progress", "run_attempt": 1}],
+                gate_poll_attempts=5,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(log.count("/cancel"), 0, log)
+            self.assertEqual(log.count("/rerun"), 0, log)
+
+        with self.subTest(outcome="slow_scope_exhausted_fails_loud"):
+            proc, log = self._exec_sync_sibling(
+                ".github/workflows/ci-integ.yml", self.SHA1, [ci_inprog_run], {9101: inprog_jobs},
+                run_seq=[{"id": 9101, "status": "in_progress", "run_attempt": 1}],
+                gate_poll_attempts=3,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("::error::", proc.stderr)
+            self.assertEqual(log.count("/cancel"), 0, log)
+            self.assertEqual(log.count("/rerun"), 0, log)
+
+    def test_cancelled_pre_draft_pr_runs_superseded_by_newer_draft_or_bridge_without_masking_real_failures(self) -> None:
+        def make_run(
+            run_id: int,
+            *,
+            wf_name: str,
+            wf_path: str,
+            wf_id: int,
+            created_at: str,
+            status: str,
+            conclusion: str | None,
+            event: str = "pull_request",
+        ) -> dict[str, Any]:
+            return {
+                "id": run_id,
+                "name": wf_name,
+                "path": wf_path,
+                "workflow_id": wf_id,
+                "event": event,
+                "head_branch": self.BRANCH,
+                "head_sha": self.SHA1,
+                "pull_requests": [{"number": self.PR}],
+                "created_at": created_at,
+                "updated_at": created_at,
+                "status": status,
+                "conclusion": conclusion,
+                "run_attempt": 1,
+                "html_url": f"https://github.com/{self.REPO}/actions/runs/{run_id}",
+            }
+
+        def make_check(
+            run_id: int,
+            job_id: int,
+            wf_name: str,
+            name: str,
+            *,
+            status: str = "COMPLETED",
+            conclusion: str | None = "SUCCESS",
+        ) -> dict[str, Any]:
+            return {
+                "__typename": "CheckRun",
+                "workflowName": wf_name,
+                "name": name,
+                "status": status,
+                "conclusion": conclusion,
+                "startedAt": "2026-12-27T00:50:10Z",
+                "completedAt": None if status != "COMPLETED" else "2026-12-27T00:51:12Z",
+                "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/{run_id}/job/{job_id}",
+            }
+
+        def pr4799_obs(*, draft_done: bool) -> dict[str, Any]:
+            runs = [
+                make_run(52033899325, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                make_run(52033899308, wf_name="CI", wf_path=".github/workflows/ci.yml", wf_id=259608992, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                make_run(52034082593, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:51:12Z", status="waiting", conclusion=None),
+                make_run(52034082510, wf_name="CI", wf_path=".github/workflows/ci.yml", wf_id=259608992, created_at="2026-12-27T00:51:12Z", status="completed" if draft_done else "queued", conclusion="success" if draft_done else None),
+            ]
+            checks = [
+                make_check(52033899308, 1001, "CI", "Change scope", conclusion="CANCELLED"),
+                make_check(52033899308, 1002, "CI", "Commit trailers", conclusion="FAILURE"),
+                make_check(52033899308, 1003, "CI", "Runtime mirror guard", conclusion="FAILURE"),
+                make_check(52033899308, 1004, "CI", "Smoke acceptance", conclusion="FAILURE"),
+                make_check(52034082593, 2001, "CI (integration trunk)", github_bus.TRANSITION_BRIDGE_CHECK_NAME, status="WAITING", conclusion=None),
+            ]
+            if draft_done:
+                for idx, cname in enumerate(("Change scope", "Commit trailers (draft fast check)", "Runtime mirror guard (draft fast check)", "Smoke acceptance (draft fast check)"), start=1):
+                    checks.append(make_check(52034082510, 3000 + idx, "CI", cname))
+            return {
+                "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": False,
+                "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+                "mergeStateStatus": "BLOCKED", "statusCheckRollup": checks, "workflowRuns": runs,
+            }
+
+        # 1. Exact PR #4799 snapshot: 0-job cancelled ci-integ + cancelled-scope ci.yml
+        #    are superseded by newer bridge/draft runs (both queued and completed).
+        for draft_done in (False, True):
+            with self.subTest(case="pr4799_snapshot", draft_done=draft_done):
+                obs = pr4799_obs(draft_done=draft_done)
+                retained_checks, latest_runs = github_bus.latest_workflow_checks(copy.deepcopy(obs))
+                self.assertEqual({r["id"] for r in latest_runs}, {52034082593, 52034082510})
+                self.assertEqual({github_bus.action_run_id(c) for c in retained_checks}, {52034082593, 52034082510} if draft_done else {52034082593})
+                self.assertEqual(github_bus.candidate_ci_status(copy.deepcopy(obs), require_dev_checks=True), ("running", ""))
+
+        # 2. Both review and integrating tasks stay in place (never reverted to in_progress).
+        for task_status in ("review", "integrating"):
+            with self.subTest(case="sync_keeps_status", task_status=task_status):
+                self._reset_harness()
+                h = self.harness
+                obs = pr4799_obs(draft_done=False)
+                runs = obs.pop("workflowRuns")
+                overrides: dict[str, Any] = {"status": task_status}
+                if task_status == "integrating":
+                    overrides.update(reviewed_sha=self.SHA1, review_status="approved")
+                h.write_tasks([self._task(**overrides)])
+                h.queue_view(self.PR, copy.deepcopy(obs), copy.deepcopy(obs), copy.deepcopy(obs))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(runs)}] * 3))
+                h.sync()
+                card = h.read_task(self.TASK)
+                self.assertEqual(card["status"], task_status)
+                self.assertEqual(card.get("ci_status"), "running")
+
+        # 3. Cancelled candidate gate cascade on ci-integ.yml superseded by newer draft/bridge run.
+        with self.subTest(case="ci_integ_cancelled_candidate_cascade"):
+            obs = {
+                "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": False,
+                "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+                "mergeStateStatus": "BLOCKED",
+                "statusCheckRollup": [
+                    make_check(9001, 101, "CI (integration trunk)", "candidate", conclusion="CANCELLED"),
+                    make_check(9001, 102, "CI (integration trunk)", "ci-integ", conclusion="FAILURE"),
+                    make_check(9002, 201, "CI (integration trunk)", github_bus.DRAFT_CHECKPOINT_CHECK_NAME),
+                ],
+                "workflowRuns": [
+                    make_run(9001, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                    make_run(9002, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:51:00Z", status="completed", conclusion="success"),
+                ],
+            }
+            _, latest_runs = github_bus.latest_workflow_checks(copy.deepcopy(obs))
+            self.assertEqual({r["id"] for r in latest_runs}, {9002})
+            self.assertEqual(github_bus.candidate_ci_status(obs, require_dev_checks=True), ("running", ""))
+
+        # 4. Negative controls: real failures must NEVER be superseded by a newer draft/bridge run.
+        negative_cases = (
+            (
+                "older_genuine_full_ci_failure",
+                [
+                    make_run(9001, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="failure"),
+                    make_run(9002, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:51:00Z", status="waiting", conclusion=None),
+                ],
+                [
+                    make_check(9001, 101, "CI (integration trunk)", "candidate"),
+                    make_check(9001, 102, "CI (integration trunk)", "ci-integ", conclusion="FAILURE"),
+                    make_check(9002, 201, "CI (integration trunk)", github_bus.TRANSITION_BRIDGE_CHECK_NAME, status="WAITING", conclusion=None),
+                ],
+            ),
+            (
+                "cancelled_run_with_scope_success_and_required_failure",
+                [
+                    make_run(9001, wf_name="CI", wf_path=".github/workflows/ci.yml", wf_id=259608992, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                    make_run(9002, wf_name="CI", wf_path=".github/workflows/ci.yml", wf_id=259608992, created_at="2026-12-27T00:51:00Z", status="completed", conclusion="success"),
+                ],
+                [
+                    make_check(9001, 101, "CI", "Change scope"),
+                    make_check(9001, 102, "CI", "Commit trailers", conclusion="FAILURE"),
+                    make_check(9002, 201, "CI", github_bus.DRAFT_CI_SMOKE_CHECK_NAME),
+                ],
+            ),
+            (
+                "cancelled_run_with_non_gate_failure_beside_cancelled_scope",
+                [
+                    make_run(9001, wf_name="CI", wf_path=".github/workflows/ci.yml", wf_id=259608992, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                    make_run(9002, wf_name="CI", wf_path=".github/workflows/ci.yml", wf_id=259608992, created_at="2026-12-27T00:51:00Z", status="completed", conclusion="success"),
+                ],
+                [
+                    make_check(9001, 101, "CI", "Change scope", conclusion="CANCELLED"),
+                    make_check(9001, 102, "CI", "Spec source archive", conclusion="FAILURE"),
+                    make_check(9002, 201, "CI", github_bus.DRAFT_CI_SMOKE_CHECK_NAME),
+                ],
+            ),
+            (
+                "cancelled_integ_with_candidate_success_and_lint_failure",
+                [
+                    make_run(9001, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                    make_run(9002, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:51:00Z", status="completed", conclusion="success"),
+                ],
+                [
+                    make_check(9001, 101, "CI (integration trunk)", "candidate"),
+                    make_check(9001, 102, "CI (integration trunk)", "lint", conclusion="FAILURE"),
+                    make_check(9002, 201, "CI (integration trunk)", github_bus.DRAFT_CHECKPOINT_CHECK_NAME),
+                ],
+            ),
+            (
+                "real_failure_then_intermediate_0job_cancelled_then_draft",
+                [
+                    make_run(9000, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:49:00Z", status="completed", conclusion="failure"),
+                    make_run(9001, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                    make_run(9002, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:51:00Z", status="waiting", conclusion=None),
+                ],
+                [
+                    make_check(9000, 100, "CI (integration trunk)", "ci-integ", conclusion="FAILURE"),
+                    make_check(9002, 201, "CI (integration trunk)", github_bus.TRANSITION_BRIDGE_CHECK_NAME, status="WAITING", conclusion=None),
+                ],
+            ),
+            (
+                "0job_cancelled_without_newer_run",
+                [
+                    make_run(9001, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="cancelled"),
+                ],
+                [],
+            ),
+            (
+                "0job_cancelled_newer_than_draft_run",
+                [
+                    make_run(9001, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:50:00Z", status="completed", conclusion="success"),
+                    make_run(9002, wf_name="CI (integration trunk)", wf_path=".github/workflows/ci-integ.yml", wf_id=278133575, created_at="2026-12-27T00:51:00Z", status="completed", conclusion="cancelled"),
+                ],
+                [
+                    make_check(9001, 101, "CI (integration trunk)", github_bus.DRAFT_CHECKPOINT_CHECK_NAME),
+                ],
+            ),
+        )
+        for label, runs, checks in negative_cases:
+            with self.subTest(case=label):
+                obs = {
+                    "url": self.pr_url, "number": self.PR, "state": "OPEN", "isDraft": False,
+                    "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA1,
+                    "mergeStateStatus": "BLOCKED", "statusCheckRollup": checks, "workflowRuns": runs,
+                }
+                self.assertEqual(github_bus.candidate_ci_status(obs, require_dev_checks=True)[0], "failure")
+
+
+class MergedDeliveryOriginalCiProvenanceTests(unittest.TestCase):
+    """DEV-FIX-F10FA4970A9C7BF8: adopted merged dev PR original CI provenance."""
+
+    REPO = "ajoe734/drts-fleet-platform"
+    BRANCH = "gemini/dev-fix-15897bd9e39fefd4"
+    PR = 4925
+    ORIG_TASK = "DEV-FIX-15897BD9E39FEFD4"
+    RECV_TASK = "NODE-FORGE-150-20261229"
+    ORIG_GEN = "d20ec986604a4c959c50d51c38975e8e"
+    RECV_GEN = "9023cccfef5a4898826822a52ad28758"
+    DRAFT_IDS = [52372100641, 52372100801, 52372100806, 52372100860, 52372100983, 52372101001, 52372101013]
+    CI_RUN = 52402714927
+    INTEG_RUN = 52402714950
+
+    def setUp(self) -> None:
+        self.harness = SyncGitHubBusEntryPointTests()
+        self.harness.REPO = self.REPO
+        self.harness.setUp()
+        self.addCleanup(self.harness.doCleanups)
+        root = self.harness.root
+        self._git(root, "init", "-q", "-b", "dev")
+        self._git(root, "config", "user.name", "Test")
+        self._git(root, "config", "user.email", "test@example.invalid")
+        (root / "base.txt").write_text("base\n", encoding="utf-8")
+        self._git(root, "add", "base.txt")
+        self._git(root, "commit", "-q", "-m", "base")
+        self.BASE_SHA = self._git(root, "rev-parse", "HEAD")
+        self.BASE_TREE = self._git(root, "rev-parse", "HEAD^{tree}")
+
+        (root / "head.txt").write_text("feature\n", encoding="utf-8")
+        self._git(root, "add", "head.txt")
+        self._git(root, "commit", "-q", "-m", "head")
+        self.HEAD_SHA = self._git(root, "rev-parse", "HEAD")
+        self.HEAD_TREE = self._git(root, "rev-parse", "HEAD^{tree}")
+
+        self._git(root, "checkout", "-q", "-b", "merge-branch", self.BASE_SHA)
+        (root / "head.txt").write_text("feature\n", encoding="utf-8")
+        self._git(root, "add", "head.txt")
+        self._git(root, "commit", "-q", "-m", "squash-merge")
+        self.MERGE_SHA = self._git(root, "rev-parse", "HEAD")
+        self.MERGE_TREE = self._git(root, "rev-parse", "HEAD^{tree}")
+
+        self._git(root, "checkout", "-q", "--detach", self.BASE_SHA)
+        self._git(root, "merge", "-q", "--no-ff", "--no-edit", self.HEAD_SHA)
+        self.TEST_MERGE_SHA = self._git(root, "rev-parse", "HEAD")
+        self.TEST_MERGE_TREE = self._git(root, "rev-parse", "HEAD^{tree}")
+
+        # Alternate moved-dev base (different tree from HEAD_TREE)
+        self._git(root, "checkout", "-q", "-b", "moved-dev", self.BASE_SHA)
+        (root / "other.txt").write_text("other\n", encoding="utf-8")
+        self._git(root, "add", "other.txt")
+        self._git(root, "commit", "-q", "-m", "dev-moved")
+        self.MOVED_DEV_SHA = self._git(root, "rev-parse", "HEAD")
+
+        self._git(root, "checkout", "-q", "--detach", self.MOVED_DEV_SHA)
+        self._git(root, "merge", "-q", "--no-ff", "--no-edit", self.HEAD_SHA)
+        self.MOVED_TEST_SHA = self._git(root, "rev-parse", "HEAD")
+        self.MOVED_TEST_TREE = self._git(root, "rev-parse", "HEAD^{tree}")
+
+        self._git(root, "checkout", "-q", "dev")
+        (root / "unrelated.txt").write_text("unrelated\n", encoding="utf-8")
+        self._git(root, "add", "unrelated.txt")
+        self._git(root, "commit", "-q", "-m", "other-sha")
+        self.OTHER_SHA = self._git(root, "rev-parse", "HEAD")
+        self.OTHER_TREE = self._git(root, "rev-parse", "HEAD^{tree}")
+
+        self.pr_url = f"https://github.com/{self.REPO}/pull/{self.PR}"
+        self.harness.config["github_bus"]["reviewers"] = {"Codex2": ["Codex2"]}
+
+    @staticmethod
+    def _git(cwd: Path, *args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    def _orig_task(self, **overrides: Any) -> dict[str, Any]:
+        task: dict[str, Any] = {
+            "id": self.ORIG_TASK,
+            "title": self.ORIG_TASK,
+            "phase": "test",
+            "summary_zh": self.ORIG_TASK,
+            "owner": "Codex",
+            "reviewer": "Codex2",
+            "previous_owners": ["Codex", "Gemini"],
+            "status": "done",
+            "depends_on": [],
+            "artifacts": [],
+            "acceptance": [],
+            "next": f"GitHub reconciled candidate {self.HEAD_SHA[:12]} from PR #{self.PR}.",
+            "last_update": "2026-12-28T23:29:46Z",
+            "candidate_lifecycle_version": 1,
+            "mutates_canonical": True,
+            "candidate_generation": self.ORIG_GEN,
+            "candidate_sha": self.HEAD_SHA,
+            "reviewed_sha": self.HEAD_SHA,
+            "candidate_branch": self.BRANCH,
+            "pr_url": self.pr_url,
+            "ci_status": "success",
+            "ci_sha": self.HEAD_SHA,
+            "merge_sha": self.MERGE_SHA,
+            "merge_reachability": "verified",
+            "candidate_review_handoff": {
+                "owner": "Codex",
+                "reviewer": "Codex2",
+                "candidate_sha": self.HEAD_SHA,
+                "candidate_branch": self.BRANCH,
+                "candidate_generation": self.ORIG_GEN,
+            },
+            "worker_outcomes": {
+                "codex-approve": {
+                    "command": "approve", "outcome": "advanced", "agent": "Codex2",
+                    "role": "reviewer", "candidate_sha": self.HEAD_SHA,
+                    "candidate_generation": self.ORIG_GEN, "at": "2026-12-28T22:49:52Z",
+                }
+            },
+        }
+        task.update(overrides)
+        return task
+
+    def _recv_task(self, **overrides: Any) -> dict[str, Any]:
+        task: dict[str, Any] = {
+            "id": self.RECV_TASK,
+            "title": self.RECV_TASK,
+            "phase": "Tooling",
+            "summary_zh": self.RECV_TASK,
+            "owner": "Claude",
+            "reviewer": "Codex2",
+            "previous_owners": ["Claude"],
+            "status": "integrating",
+            "depends_on": [],
+            "artifacts": ["package.json", "pnpm-lock.yaml"],
+            "acceptance": [],
+            "next": "approved",
+            "last_update": "2026-12-28T23:33:31Z",
+            "candidate_lifecycle_version": 1,
+            "mutates_canonical": True,
+            "candidate_generation": self.RECV_GEN,
+            "candidate_sha": self.HEAD_SHA,
+            "reviewed_sha": self.HEAD_SHA,
+            "candidate_branch": self.BRANCH,
+            "pr_url": self.pr_url,
+            "candidate_review_handoff": {
+                "owner": "Claude",
+                "reviewer": "Codex2",
+                "candidate_sha": self.HEAD_SHA,
+                "candidate_branch": self.BRANCH,
+                "candidate_generation": self.RECV_GEN,
+            },
+            "worker_outcomes": {
+                "codex2-approve": {
+                    "command": "approve", "outcome": "advanced", "agent": "Codex2",
+                    "role": "reviewer", "candidate_sha": self.HEAD_SHA,
+                    "candidate_generation": self.RECV_GEN, "at": "2026-12-28T23:33:31Z",
+                }
+            },
+        }
+        task.update(overrides)
+        return task
+
+    def _base_bus_state(self) -> dict[str, Any]:
+        state = github_bus.default_bus_state()
+        state["tasks"][self.ORIG_TASK] = {
+            "review_pr": {
+                "number": self.PR, "url": self.pr_url, "branch": self.BRANCH,
+                "head_sha": self.HEAD_SHA, "state": "merged",
+            },
+            "pre_approval_run_ids": {f"{self.PR}:{self.HEAD_SHA}": list(self.DRAFT_IDS)},
+            "full_ci_attested": {
+                "pr": self.PR, "head_sha": self.HEAD_SHA, "candidate_generation": self.ORIG_GEN,
+            },
+            "full_ci_triggered": {
+                "pr": self.PR, "head_sha": self.HEAD_SHA, "candidate_generation": self.ORIG_GEN,
+            },
+            "full_ci_trigger": {
+                "pr": self.PR, "head_sha": self.HEAD_SHA, "candidate_generation": self.ORIG_GEN,
+                "pre_existing_run_ids": list(self.DRAFT_IDS),
+            },
+        }
+        state["tasks"][self.RECV_TASK] = {
+            "review_pr": {
+                "number": self.PR, "url": self.pr_url, "branch": self.BRANCH,
+                "head_sha": self.HEAD_SHA, "state": "bound",
+            },
+            "pre_approval_run_ids": {
+                f"{self.PR}:{self.HEAD_SHA}": [*self.DRAFT_IDS, self.CI_RUN, self.INTEG_RUN],
+            },
+            # Stale trigger for PR #4940 must not be mistaken for a #4925 trigger.
+            "full_ci_attested": {
+                "pr": 4940, "head_sha": self.OTHER_SHA, "candidate_generation": "4490be4d828a49e1b043863589a8e84d",
+            },
+            "full_ci_triggered": {
+                "pr": 4940, "head_sha": self.OTHER_SHA, "candidate_generation": "4490be4d828a49e1b043863589a8e84d",
+            },
+            "full_ci_trigger": {
+                "pr": 4940, "head_sha": self.OTHER_SHA, "candidate_generation": "4490be4d828a49e1b043863589a8e84d",
+                "pre_existing_run_ids": [52382807248],
+            },
+        }
+        return state
+
+    def _commit_payload(self, sha: str, tree_sha: str, parents: list[str]) -> dict[str, Any]:
+        return {
+            "sha": sha,
+            "commit": {"tree": {"sha": tree_sha}},
+            "parents": [{"sha": p} for p in parents],
+        }
+
+    def _merged_obs_and_evidence(
+        self,
+        *,
+        merge_sha: str | None = None,
+        test_merge_sha: str | None = None,
+        linked: tuple[int, ...] = (),
+        run_head_tree: str | None = None,
+        ci_conclusion: str = "success",
+        integ_conclusion: str = "success",
+        drop_checks: tuple[str, ...] = (),
+        draft_only: bool = False,
+        base_ref: str = "dev",
+        bad_gate_log: bool = False,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+        merge_sha = merge_sha or self.MERGE_SHA
+        test_merge_sha = test_merge_sha or self.TEST_MERGE_SHA
+        ci_run = {
+            "id": self.CI_RUN, "name": "CI", "workflow_id": 101, "event": "pull_request",
+            "path": ".github/workflows/ci.yml", "run_attempt": 1,
+            "head_branch": self.BRANCH, "head_sha": self.HEAD_SHA, "pull_requests": [],
+            "head_commit": {"id": self.HEAD_SHA, "tree_id": run_head_tree or self.HEAD_TREE},
+            "created_at": "2026-12-28T22:50:47Z", "run_started_at": "2026-12-28T22:50:47Z",
+            "updated_at": "2026-12-28T22:58:17Z", "status": "completed", "conclusion": ci_conclusion,
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/{self.CI_RUN}",
+        }
+        integ_run = {
+            "id": self.INTEG_RUN, "name": "CI (integration trunk)", "workflow_id": 102, "event": "pull_request",
+            "path": ".github/workflows/ci-integ.yml", "run_attempt": 1,
+            "head_branch": self.BRANCH, "head_sha": self.HEAD_SHA, "pull_requests": [],
+            "head_commit": {"id": self.HEAD_SHA, "tree_id": run_head_tree or self.HEAD_TREE},
+            "created_at": "2026-12-28T22:50:47Z", "run_started_at": "2026-12-28T22:50:47Z",
+            "updated_at": "2026-12-28T23:24:01Z", "status": "completed", "conclusion": integ_conclusion,
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/{self.INTEG_RUN}",
+        }
+        runs = [ci_run, integ_run]
+        for idx in linked:
+            runs[idx]["pull_requests"] = [{
+                "number": self.PR,
+                "head": {"sha": self.HEAD_SHA, "ref": self.BRANCH},
+                "base": {"ref": base_ref},
+            }]
+
+        def chk(run: dict[str, Any], name: str, jid: int, end: str, conclusion: str = "SUCCESS") -> dict[str, Any]:
+            return {
+                "__typename": "CheckRun", "workflowName": run["name"], "name": name,
+                "status": "COMPLETED", "conclusion": conclusion,
+                "startedAt": "2026-12-28T22:50:47Z", "completedAt": end,
+                "detailsUrl": f"{run['html_url']}/job/{jid}",
+            }
+
+        if draft_only:
+            rollup = [
+                chk(ci_run, "Commit trailers (draft fast check)", 1001, "2026-12-28T22:52:00Z"),
+                chk(ci_run, "Runtime mirror guard (draft fast check)", 1002, "2026-12-28T22:52:00Z"),
+                chk(ci_run, "Smoke acceptance (draft fast check)", 1003, "2026-12-28T22:52:00Z"),
+                chk(integ_run, "ci-integ (draft checkpoint)", 1004, "2026-12-28T22:52:00Z"),
+            ]
+        else:
+            ci_upper = ci_conclusion.upper()
+            integ_upper = integ_conclusion.upper()
+            rollup = [
+                chk(ci_run, "Commit trailers", 2001, "2026-12-28T22:52:00Z"),
+                chk(ci_run, "Runtime mirror guard", 2002, "2026-12-28T22:52:00Z"),
+                chk(ci_run, "Smoke acceptance", 2003, "2026-12-28T22:58:00Z", ci_upper),
+                chk(ci_run, "Change scope", 3001, "2026-12-28T22:51:30Z"),
+                chk(integ_run, "ci-integ", 2004, "2026-12-28T23:23:50Z", integ_upper),
+                chk(integ_run, "candidate", 3002, "2026-12-28T22:51:30Z"),
+            ]
+            rollup = [c for c in rollup if c["name"] not in drop_checks]
+
+        obs = {
+            "url": self.pr_url, "number": self.PR, "state": "MERGED", "isDraft": False,
+            "baseRefName": base_ref, "headRefName": self.BRANCH, "headRefOid": self.HEAD_SHA,
+            "mergeStateStatus": "UNKNOWN", "mergeCommit": {"oid": merge_sha},
+            "mergedAt": "2026-12-28T23:27:28Z", "autoMergeRequest": None,
+            "statusCheckRollup": rollup,
+        }
+        replies: dict[str, Any] = {}
+        for run, gate, jid in ((ci_run, "Change scope", 3001), (integ_run, "candidate", 3002)):
+            path, payload = self.harness.attempt_jobs(obs, run)
+            replies[path] = payload
+            lines = [
+                "##[group]Run if ...", "env:", "  EVENT_NAME: pull_request",
+                f"  EVENT_ACTION: {'synchronize' if bad_gate_log else 'ready_for_review'}",
+                f"  BASE_REF: {base_ref}", "  PR_DRAFT: false",
+                f"  PR_NUMBER: {self.PR}", f"  PR_HEAD_SHA: {self.HEAD_SHA}",
+                f"  PR_HEAD_REF: {self.BRANCH}", f"  PR_HEAD_REPO: {self.REPO}",
+                f"  REPO: {self.REPO}", f"  RUN_ID: {run['id']}",
+                "  PR_UPDATED_AT: 2026-12-28T22:50:45Z", f"  GITHUB_SHA: {test_merge_sha}",
+                "  RUN_ATTEMPT: 1", f"  CURRENT_WORKFLOW_PATH: {run['path']}", "##[endgroup]",
+                f"Same-SHA approval verified for PR #{self.PR} head {self.HEAD_SHA}: running full CI.",
+            ]
+            header = "".join(f"2026-12-28T22:50:46.0000000Z {line}\n" for line in lines)
+            replies[f"repos/{self.REPO}/actions/jobs/{jid}/logs"] = subprocess.CompletedProcess([], 0, header, "")
+
+        replies[f"repos/{self.REPO}/commits/{self.MERGE_SHA}"] = self._commit_payload(
+            self.MERGE_SHA, self.MERGE_TREE, [self.BASE_SHA],
+        )
+        replies[f"repos/{self.REPO}/commits/{self.HEAD_SHA}"] = self._commit_payload(
+            self.HEAD_SHA, self.HEAD_TREE, [self.BASE_SHA],
+        )
+        replies[f"repos/{self.REPO}/commits/{self.TEST_MERGE_SHA}"] = self._commit_payload(
+            self.TEST_MERGE_SHA, self.TEST_MERGE_TREE, [self.BASE_SHA, self.HEAD_SHA],
+        )
+        return obs, runs, replies
+
+    def _run_sync(
+        self,
+        obs: dict[str, Any],
+        runs: list[dict[str, Any]],
+        replies: dict[str, Any],
+        *,
+        repeat_views: int = 3,
+    ) -> None:
+        h = self.harness
+        h.view_scripts.clear()
+        h.actions_scripts.clear()
+        h.api_scripts.clear()
+        h.queue_view(self.PR, *([copy.deepcopy(obs)] * repeat_views))
+        h.queue_actions_runs(self.HEAD_SHA, *([{"workflow_runs": copy.deepcopy(runs)}] * repeat_views))
+
+        real_respond = h._respond
+
+        def api_dispatch(args: list[str], *a: Any, **kw: Any) -> Any:
+            if args and args[0] == "api" and args[1] in replies:
+                item = replies[args[1]]
+                if isinstance(item, Exception):
+                    raise item
+                return real_respond(args, copy.deepcopy(item))
+            return orig_run_gh(args, *a, **kw)
+
+        orig_run_gh = github_bus.run_gh
+        with mock.patch.object(github_bus, "run_gh", side_effect=api_dispatch):
+            h.sync()
+
+    def test_4925_timeline_pre_approval_poll_then_approve_reconciles_once_across_restarts(self) -> None:
+        h = self.harness
+        obs, runs, replies = self._merged_obs_and_evidence()
+        recv_review = self._recv_task(status="review", reviewed_sha=None, worker_outcomes={})
+        h.write_tasks([self._orig_task(), recv_review])
+        bus_state = self._base_bus_state()
+        bus_state["tasks"][self.RECV_TASK].pop("pre_approval_run_ids", None)
+        github_bus.save_bus_state(h.config, bus_state)
+
+        # Round 1: receiving task observed in review on already-merged PR #4925.
+        self._run_sync(obs, runs, replies)
+        st = github_bus.load_bus_state(h.config)
+        self.assertEqual(
+            st["tasks"][self.RECV_TASK]["pre_approval_run_ids"][f"{self.PR}:{self.HEAD_SHA}"],
+            [self.CI_RUN, self.INTEG_RUN],
+        )
+        card = h.read_task(self.RECV_TASK)
+        self.assertEqual(card["status"], "review")
+        self.assertEqual(card["ci_status"], "running")
+        self.assertNotIn("merge_sha", card)
+        self.assertIn("receiving task missing:", card["next"])
+
+        # Independent approval moves receiving task to integrating.
+        h.write_tasks([self._orig_task(), self._recv_task()])
+        start_logs = len(h.read_logs())
+
+        # Rounds 2-4 (fresh disk reload each cycle simulates supervisor restart).
+        for _ in range(3):
+            self._run_sync(obs, runs, replies, repeat_views=2)
+            card = h.read_task(self.RECV_TASK)
+            self.assertEqual(
+                (card["status"], card["ci_status"], card["ci_sha"], card.get("merge_sha")),
+                ("done", "success", self.HEAD_SHA, self.MERGE_SHA),
+            )
+        receipts = [
+            row["merge_sha"] for row in h.read_logs()[start_logs:]
+            if row.get("type") == "candidate_reconciled" and row.get("task_id") == self.RECV_TASK and row.get("merge_sha")
+        ]
+        self.assertEqual(receipts, [self.MERGE_SHA])
+        self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
+    def test_third_adopting_task_and_order_independence(self) -> None:
+        h = self.harness
+        obs, runs, replies = self._merged_obs_and_evidence()
+        third_id = "THIRD-ADOPTER-20261229"
+        third_gen = "11112222333344445555666677778888"
+        third = self._recv_task(
+            id=third_id,
+            owner="Gemini",
+            reviewer="Codex2",
+            previous_owners=["Gemini"],
+            candidate_generation=third_gen,
+            candidate_review_handoff={
+                "owner": "Gemini", "reviewer": "Codex2",
+                "candidate_sha": self.HEAD_SHA, "candidate_branch": self.BRANCH,
+                "candidate_generation": third_gen,
+            },
+            worker_outcomes={
+                "codex2-approve-3": {
+                    "command": "approve", "outcome": "advanced", "agent": "Codex2",
+                    "role": "reviewer", "candidate_sha": self.HEAD_SHA,
+                    "candidate_generation": third_gen, "at": "2026-12-28T23:40:00Z",
+                }
+            },
+        )
+        # Put receivers BEFORE orig (which is still integrating).
+        orig_integrating = self._orig_task(status="integrating", merge_sha=None, merge_reachability=None)
+        recv_done = self._recv_task(
+            status="done", ci_status="success", ci_sha=self.HEAD_SHA, merge_sha=self.MERGE_SHA,
+        )
+        h.write_tasks([third, recv_done, orig_integrating])
+        bus_state = self._base_bus_state()
+        bus_state["tasks"][third_id] = {
+            "review_pr": {"number": self.PR, "url": self.pr_url, "branch": self.BRANCH, "head_sha": self.HEAD_SHA, "state": "bound"},
+            "pre_approval_run_ids": {f"{self.PR}:{self.HEAD_SHA}": [self.CI_RUN, self.INTEG_RUN]},
+        }
+        github_bus.save_bus_state(h.config, bus_state)
+
+        self._run_sync(obs, runs, replies, repeat_views=4)
+        for tid in (third_id, self.ORIG_TASK):
+            card = h.read_task(tid)
+            self.assertEqual(
+                (card["status"], card["ci_status"], card.get("merge_sha")),
+                ("done", "success", self.MERGE_SHA),
+            )
+
+    def test_merge_tree_positive_cases(self) -> None:
+        # 1. dev moved before CI ran (#4934 shape): merge_tree == test_tree != head_tree
+        obs, runs, replies = self._merged_obs_and_evidence(test_merge_sha=self.MOVED_TEST_SHA)
+        obs["mergeCommit"] = {"oid": self.MOVED_TEST_SHA}
+        # Squash commit with moved dev parent and matching merged tree.
+        squash_sha = "a" * 40
+        obs["mergeCommit"] = {"oid": squash_sha}
+        replies[f"repos/{self.REPO}/commits/{squash_sha}"] = self._commit_payload(
+            squash_sha, self.MOVED_TEST_TREE, [self.MOVED_DEV_SHA],
+        )
+        replies[f"repos/{self.REPO}/commits/{self.MOVED_TEST_SHA}"] = self._commit_payload(
+            self.MOVED_TEST_SHA, self.MOVED_TEST_TREE, [self.MOVED_DEV_SHA, self.HEAD_SHA],
+        )
+        self.harness.write_tasks([self._orig_task(merge_sha=squash_sha), self._recv_task()])
+        github_bus.save_bus_state(self.harness.config, self._base_bus_state())
+        self._run_sync(obs, runs, replies, repeat_views=2)
+        self.assertEqual(self.harness.read_task(self.RECV_TASK)["status"], "done")
+
+        # 2. dev moved after CI ran: local git merge-tree --write-tree matches actual merge tree.
+        obs2, runs2, replies2 = self._merged_obs_and_evidence(test_merge_sha=self.TEST_MERGE_SHA)
+        squash2 = "b" * 40
+        obs2["mergeCommit"] = {"oid": squash2}
+        replies2[f"repos/{self.REPO}/commits/{squash2}"] = self._commit_payload(
+            squash2, self.MOVED_TEST_TREE, [self.MOVED_DEV_SHA],
+        )
+        self.harness.write_tasks([self._orig_task(merge_sha=squash2), self._recv_task()])
+        github_bus.save_bus_state(self.harness.config, self._base_bus_state())
+        self._run_sync(obs2, runs2, replies2, repeat_views=2)
+        self.assertEqual(self.harness.read_task(self.RECV_TASK)["status"], "done")
+
+        # 3. Both PR links surviving + merge_tree == head_tree.
+        obs3, runs3, replies3 = self._merged_obs_and_evidence(linked=(0, 1))
+        self.harness.write_tasks([self._orig_task(), self._recv_task()])
+        github_bus.save_bus_state(self.harness.config, self._base_bus_state())
+        self._run_sync(obs3, runs3, replies3, repeat_views=2)
+        self.assertEqual(self.harness.read_task(self.RECV_TASK)["status"], "done")
+
+        # 4. Non-squash 2-parent merge commit with second parent == head_sha.
+        obs4, runs4, replies4 = self._merged_obs_and_evidence(merge_sha=self.TEST_MERGE_SHA, test_merge_sha=self.TEST_MERGE_SHA)
+        self.harness.write_tasks([self._orig_task(merge_sha=self.TEST_MERGE_SHA), self._recv_task()])
+        github_bus.save_bus_state(self.harness.config, self._base_bus_state())
+        self._run_sync(obs4, runs4, replies4, repeat_views=2)
+        self.assertEqual(self.harness.read_task(self.RECV_TASK)["status"], "done")
+
+    def test_merge_tree_negative_cases(self) -> None:
+        cases = (
+            ("tampered_merge_tree", "merge_tree", "merge tree differs from verified CI test merge tree"),
+            ("test_commit_wrong_second_parent", "test_parent", "CI test merge commit does not match candidate head"),
+            ("test_commit_same_base_diff_tree", "test_tree", "merge tree differs from verified CI test merge tree"),
+            ("run_head_tree_mismatch", "run_head_tree", "workflow run head commit tree mismatch"),
+            ("commit_api_error", "api_error", "merge commit metadata unavailable"),
+            ("local_git_merge_tree_mismatch", "local_mismatch", "local git merge tree mismatch"),
+        )
+        for label, kind, expected in cases:
+            with self.subTest(case=label):
+                h = self.harness
+                run_tree = self.OTHER_TREE if kind == "run_head_tree" else None
+                obs, runs, replies = self._merged_obs_and_evidence(run_head_tree=run_tree)
+                orig_task = self._orig_task()
+                if kind == "merge_tree":
+                    remote_merge_sha = "c" * 40
+                    obs["mergeCommit"] = {"oid": remote_merge_sha}
+                    orig_task["merge_sha"] = remote_merge_sha
+                    replies[f"repos/{self.REPO}/commits/{remote_merge_sha}"] = self._commit_payload(
+                        remote_merge_sha, self.OTHER_TREE, [self.BASE_SHA],
+                    )
+                elif kind == "test_parent":
+                    replies[f"repos/{self.REPO}/commits/{self.TEST_MERGE_SHA}"] = self._commit_payload(
+                        self.TEST_MERGE_SHA, self.TEST_MERGE_TREE, [self.BASE_SHA, self.OTHER_SHA],
+                    )
+                elif kind == "test_tree":
+                    replies[f"repos/{self.REPO}/commits/{self.TEST_MERGE_SHA}"] = self._commit_payload(
+                        self.TEST_MERGE_SHA, self.OTHER_TREE, [self.BASE_SHA, self.HEAD_SHA],
+                    )
+                elif kind == "api_error":
+                    replies[f"repos/{self.REPO}/commits/{self.MERGE_SHA}"] = github_bus.GitHubBusError("HTTP 500")
+                elif kind == "local_mismatch":
+                    # Override merge_sha with an existing local commit whose local tree differs from API.
+                    obs["mergeCommit"] = {"oid": self.MOVED_DEV_SHA}
+                    orig_task["merge_sha"] = self.MOVED_DEV_SHA
+                    replies[f"repos/{self.REPO}/commits/{self.MOVED_DEV_SHA}"] = self._commit_payload(
+                        self.MOVED_DEV_SHA, self.HEAD_TREE, [self.BASE_SHA],
+                    )
+                h.write_tasks([orig_task, self._recv_task()])
+                github_bus.save_bus_state(h.config, self._base_bus_state())
+                self._run_sync(obs, runs, replies, repeat_views=2)
+                card = h.read_task(self.RECV_TASK)
+                self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+                self.assertNotIn("merge_sha", card)
+                self.assertIn(expected, card["next"])
+
+        # Offline propagation on commit metadata lookup.
+        h = self.harness
+        obs, runs, replies = self._merged_obs_and_evidence()
+        replies[f"repos/{self.REPO}/commits/{self.MERGE_SHA}"] = github_bus.GitHubBusOffline("offline")
+        h.write_tasks([self._orig_task(), self._recv_task()])
+        github_bus.save_bus_state(h.config, self._base_bus_state())
+        self._run_sync(obs, runs, replies, repeat_views=2)
+        self.assertIsNotNone(github_bus.load_bus_state(h.config)["offline_until"])
+        self.assertEqual(h.read_task(self.RECV_TASK)["status"], "integrating")
+        self.assertNotIn("merge_sha", h.read_task(self.RECV_TASK))
+
+    def test_provenance_and_approval_negative_counterexamples(self) -> None:
+        h = self.harness
+        shared_pool_agents = {
+            "codex": {"display_name": "Codex", "provider": "codex", "account_pool": "pool-a"},
+            "codex2": {"display_name": "Codex2", "provider": "codex2", "account_pool": "pool-a"},
+            "claude": {"display_name": "Claude", "provider": "claude", "account_pool": "pool-b"},
+        }
+        cases = (
+            ("orig_diff_sha", "matching candidate SHA"),
+            ("orig_wrong_pr", "matching PR binding"),
+            ("orig_wrong_repo", "matching PR binding"),
+            ("orig_wrong_branch", "matching candidate branch"),
+            ("orig_wrong_merge_sha", "matching original merge SHA"),
+            ("orig_unreachable_merge", "reachable original merge commit"),
+            ("orig_unapproved_review", "valid approval status"),
+            ("orig_missing_reviewed_sha", "same-SHA review approval"),
+            ("orig_handoff_owner_is_reviewer", "independent reviewer"),
+            ("orig_prev_owner_reviewer", "independent reviewer"),
+            ("orig_same_account_pool", "independent reviewer"),
+            ("orig_bad_handoff", "current candidate review handoff"),
+            ("orig_reopened_status", "valid approval status"),
+            ("orig_reopen_receipt_same_gen", "unrevoked approval"),
+            ("orig_later_reopen_same_sha", "unrevoked approval"),
+            ("orig_acceptance_reopened", "unrevoked approval"),
+            ("orig_missing_trigger", "original delivery trigger record"),
+            ("orig_stale_trigger_gen", "original delivery trigger record"),
+            ("orig_wrong_trigger_sha", "original delivery trigger record"),
+            ("orig_missing_attestation", "original delivery approval attestation"),
+            ("same_generation_cross_card", "distinct candidate generation"),
+            ("recv_unapproved_review", "valid approval status"),
+            ("recv_prev_owner_reviewer", "independent reviewer"),
+            ("recv_same_account_pool", "independent reviewer"),
+            ("recv_bad_handoff", "current candidate review handoff"),
+            ("recv_reopen_receipt", "unrevoked approval"),
+            ("pre_approval_filter_preserved", "post-approval full CI"),
+            ("missing_ci_integ_job", "ci-integ"),
+            ("missing_smoke_job", "Smoke acceptance"),
+            ("invalid_gate_log", "requires Change scope PR evidence"),
+            ("draft_only_remaining", "Commit trailers"),
+        )
+        for label, expected_text in cases:
+            with self.subTest(case=label):
+                h.config.pop("agents", None)
+                orig = self._orig_task()
+                recv = self._recv_task()
+                bus_state = self._base_bus_state()
+                obs_kwargs: dict[str, Any] = {}
+                if label == "orig_diff_sha":
+                    orig["candidate_sha"] = self.OTHER_SHA
+                elif label == "orig_wrong_pr":
+                    orig["pr_url"] = f"https://github.com/{self.REPO}/pull/9999"
+                    bus_state["tasks"][self.ORIG_TASK]["review_pr"]["number"] = 9999
+                    bus_state["tasks"][self.ORIG_TASK]["full_ci_trigger"]["pr"] = 9999
+                    bus_state["tasks"][self.ORIG_TASK]["full_ci_attested"]["pr"] = 9999
+                    bus_state["tasks"][self.ORIG_TASK].pop("pre_approval_run_ids", None)
+                elif label == "orig_wrong_repo":
+                    orig["pr_url"] = f"https://github.com/other/repo/pull/{self.PR}"
+                elif label == "orig_wrong_branch":
+                    orig["candidate_branch"] = "other/branch"
+                elif label == "orig_wrong_merge_sha":
+                    orig["merge_sha"] = self.OTHER_SHA
+                elif label == "orig_unreachable_merge":
+                    orig["merge_reachability"] = "unreachable"
+                elif label == "orig_unapproved_review":
+                    orig["status"] = "review"
+                elif label == "orig_missing_reviewed_sha":
+                    orig["reviewed_sha"] = None
+                elif label == "orig_handoff_owner_is_reviewer":
+                    orig["candidate_review_handoff"]["owner"] = "Codex2"
+                elif label == "orig_prev_owner_reviewer":
+                    orig["previous_owners"] = ["Codex", "Codex2"]
+                elif label == "orig_same_account_pool":
+                    h.config["agents"] = shared_pool_agents
+                elif label == "orig_bad_handoff":
+                    orig["candidate_review_handoff"]["candidate_generation"] = "stale-gen"
+                elif label == "orig_reopened_status":
+                    orig["status"] = "in_progress"
+                elif label == "orig_reopen_receipt_same_gen":
+                    orig["worker_outcomes"]["reopen-1"] = {
+                        "command": "reopen", "outcome": "advanced", "agent": "Codex2",
+                        "role": "reviewer", "candidate_sha": self.HEAD_SHA,
+                        "candidate_generation": self.ORIG_GEN, "at": "2026-12-28T23:00:00Z",
+                    }
+                elif label == "orig_later_reopen_same_sha":
+                    orig["worker_outcomes"]["reopen-later"] = {
+                        "command": "reopen", "outcome": "advanced", "agent": "Codex2",
+                        "role": "reviewer", "candidate_sha": self.HEAD_SHA,
+                        "candidate_generation": "other-gen", "at": "2026-12-28T23:59:00Z",
+                    }
+                elif label == "orig_acceptance_reopened":
+                    orig["acceptance_review_request"] = {"state": "reopened"}
+                elif label == "orig_missing_trigger":
+                    bus_state["tasks"][self.ORIG_TASK].pop("full_ci_trigger", None)
+                elif label == "orig_stale_trigger_gen":
+                    bus_state["tasks"][self.ORIG_TASK]["full_ci_trigger"]["candidate_generation"] = "old-gen"
+                elif label == "orig_wrong_trigger_sha":
+                    bus_state["tasks"][self.ORIG_TASK]["full_ci_trigger"]["head_sha"] = self.OTHER_SHA
+                elif label == "orig_missing_attestation":
+                    bus_state["tasks"][self.ORIG_TASK].pop("full_ci_attested", None)
+                elif label == "same_generation_cross_card":
+                    recv["candidate_generation"] = self.ORIG_GEN
+                    recv["candidate_review_handoff"]["candidate_generation"] = self.ORIG_GEN
+                    recv["worker_outcomes"]["codex2-approve"]["candidate_generation"] = self.ORIG_GEN
+                elif label == "recv_unapproved_review":
+                    recv["status"] = "review"
+                    recv["reviewed_sha"] = None
+                elif label == "recv_prev_owner_reviewer":
+                    recv["previous_owners"] = ["Claude", "Codex2"]
+                elif label == "recv_same_account_pool":
+                    h.config["agents"] = shared_pool_agents
+                    recv["owner"] = "Codex"
+                    recv["candidate_review_handoff"]["owner"] = "Codex"
+                elif label == "recv_bad_handoff":
+                    recv["candidate_review_handoff"]["candidate_branch"] = "wrong/branch"
+                elif label == "recv_reopen_receipt":
+                    recv["worker_outcomes"]["reopen-recv"] = {
+                        "command": "reopen", "outcome": "advanced", "agent": "Codex2",
+                        "role": "reviewer", "candidate_sha": self.HEAD_SHA,
+                        "candidate_generation": self.RECV_GEN, "at": "2026-12-28T23:50:00Z",
+                    }
+                elif label == "pre_approval_filter_preserved":
+                    bus_state["tasks"][self.ORIG_TASK]["full_ci_trigger"]["pre_existing_run_ids"].extend(
+                        [self.CI_RUN, self.INTEG_RUN]
+                    )
+                elif label == "missing_ci_integ_job":
+                    obs_kwargs["drop_checks"] = ("ci-integ",)
+                elif label == "missing_smoke_job":
+                    obs_kwargs["drop_checks"] = ("Smoke acceptance",)
+                elif label == "invalid_gate_log":
+                    obs_kwargs["bad_gate_log"] = True
+                elif label == "draft_only_remaining":
+                    obs_kwargs["draft_only"] = True
+
+                obs, runs, replies = self._merged_obs_and_evidence(**obs_kwargs)
+                h.write_tasks([orig, recv])
+                github_bus.save_bus_state(h.config, bus_state)
+                self._run_sync(obs, runs, replies, repeat_views=2)
+                card = h.read_task(self.RECV_TASK)
+                expected_status = "review" if label == "recv_unapproved_review" else "integrating"
+                self.assertEqual((card["status"], card["ci_status"]), (expected_status, "running"))
+                self.assertNotIn("merge_sha", card)
+                self.assertIn(expected_text, card["next"])
+
+        # Failed post-trigger run returns receiving task to in_progress with no merge_sha.
+        h.config.pop("agents", None)
+        obs, runs, replies = self._merged_obs_and_evidence(integ_conclusion="failure")
+        h.write_tasks([self._orig_task(), self._recv_task()])
+        github_bus.save_bus_state(h.config, self._base_bus_state())
+        self._run_sync(obs, runs, replies, repeat_views=2)
+        card = h.read_task(self.RECV_TASK)
+        self.assertEqual((card["status"], card["ci_status"]), ("in_progress", "failure"))
+        self.assertNotIn("merge_sha", card)
+
+        # Wrong target branch (not dev) is rejected without adopting merge.
+        obs_main, runs_main, replies_main = self._merged_obs_and_evidence(base_ref="main")
+        h.write_tasks([self._orig_task(), self._recv_task()])
+        github_bus.save_bus_state(h.config, self._base_bus_state())
+        self._run_sync(obs_main, runs_main, replies_main, repeat_views=2)
+        card_main = h.read_task(self.RECV_TASK)
+        self.assertEqual(card_main["status"], "integrating")
+        self.assertNotIn("merge_sha", card_main)
+
+        # Direct provenance rejection when owner == reviewer on either card
+        # (board load rejects identical owner/reviewer before sync_github_bus runs).
+        for side in ("orig", "recv"):
+            orig_direct = self._orig_task()
+            recv_direct = self._recv_task()
+            target = orig_direct if side == "orig" else recv_direct
+            target["reviewer"] = target["owner"]
+            target["candidate_review_handoff"]["reviewer"] = target["owner"]
+            prov = github_bus._resolve_merged_pr_ci_provenance(
+                h.config, self._base_bus_state(), {"tasks": [orig_direct, recv_direct]},
+                self.REPO, recv_direct, obs,
+            )
+            self.assertIsNone(prov.origin_task_id)
+            self.assertFalse(prov.verify_merge_tree)
+            self.assertTrue(any("independent reviewer" in reason for reason in prov.missing_reasons))
+
+        # Direct _excluded_pre_trigger_run_ids with missing trigger keeps peer pre_approval runs excluded.
+        bus_missing = self._base_bus_state()
+        bus_missing["tasks"][self.ORIG_TASK].pop("full_ci_trigger", None)
+        excluded = github_bus._excluded_pre_trigger_run_ids(
+            bus_missing,
+            self._recv_task(),
+            obs,
+            config=h.config,
+            status={"tasks": [self._orig_task(), self._recv_task()]},
+            repo=self.REPO,
+        )
+        self.assertTrue({self.CI_RUN, self.INTEG_RUN}.issubset(excluded))
+
+    def test_receiver_pre_approval_runs_still_require_original_delivery_trigger(self) -> None:
+        cases = (
+            ("g1_receiver_drafts_orig_valid", list(self.DRAFT_IDS), False, True),
+            ("g2_receiver_drafts_orig_no_trigger", list(self.DRAFT_IDS), True, False),
+            ("g3_receiver_no_record_orig_no_trigger", None, True, False),
+            ("g4_receiver_full_runs_orig_no_trigger", [*self.DRAFT_IDS, self.CI_RUN, self.INTEG_RUN], True, False),
+        )
+        for label, recv_pre, drop_trigger, accepted in cases:
+            with self.subTest(case=label):
+                h = self.harness
+                bus_state = self._base_bus_state()
+                key = f"{self.PR}:{self.HEAD_SHA}"
+                recv_entry = bus_state["tasks"][self.RECV_TASK]
+                if recv_pre is None:
+                    recv_entry.pop("pre_approval_run_ids", None)
+                else:
+                    recv_entry["pre_approval_run_ids"] = {key: list(recv_pre)}
+                if drop_trigger:
+                    bus_state["tasks"][self.ORIG_TASK].pop("full_ci_trigger", None)
+                h.write_tasks([self._orig_task(), self._recv_task()])
+                github_bus.save_bus_state(h.config, bus_state)
+                obs, runs, replies = self._merged_obs_and_evidence()
+                self._run_sync(obs, runs, replies, repeat_views=2)
+                card = h.read_task(self.RECV_TASK)
+                if accepted:
+                    self.assertEqual(
+                        (card["status"], card["ci_status"], card.get("merge_sha")),
+                        ("done", "success", self.MERGE_SHA),
+                    )
+                else:
+                    self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+                    self.assertNotIn("merge_sha", card)
+                    self.assertIn("original delivery trigger record", card["next"])

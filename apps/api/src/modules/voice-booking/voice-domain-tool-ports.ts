@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   type BookingQualification,
   type BookingRequirements,
@@ -19,6 +20,7 @@ import {
   voiceAbsoluteTimeSchema,
   verificationTargetSchema,
   voiceAgentToolCallSchema,
+  voiceOrdinaryRuntimeMappingSchema,
   voiceToolErrorCodeSchema,
 } from "@drts/contracts";
 import {
@@ -77,7 +79,10 @@ import {
   type ResolveLocationToolInput,
   type SpokenStop,
 } from "../geo/voice-location.service";
-import { newVoiceOrderDefaults } from "../owned-mobility/voice-order-preparation";
+import {
+  newVoiceOrderDefaults,
+  resolveVoiceReservationHold,
+} from "../owned-mobility/voice-order-preparation";
 import { verifiedRebookPassengerHash } from "../owned-mobility/voice-booking-qualification";
 import {
   DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS,
@@ -98,6 +103,7 @@ import {
 } from "../voice-passenger-knowledge/passenger-knowledge-tool";
 import type { FrequentPickupPlace } from "../callcenter-assist/frequent-places";
 import {
+  scopeOwnerOf,
   VoiceBookingRepository,
   type VoiceIntentRecord,
   type VoiceLocationTaskRecord,
@@ -113,7 +119,10 @@ import {
   extractTenantIdFromRuntimeMapping,
   resolveSessionConversationMode,
 } from "./voice-booking-authorization.service";
-import { VoiceBookingDraftService } from "./voice-booking-draft.service";
+import {
+  VoiceBookingDraftService,
+  type QualifyResolvedVoiceBookingCommand,
+} from "./voice-booking-draft.service";
 import { VoiceBookingCommandService } from "./voice-booking-command.service";
 import { recordBookingAuditAndEnqueueFollowUp } from "./voice-command-runner.service";
 import { VoiceCallbackService } from "./voice-callback.service";
@@ -148,6 +157,8 @@ import {
 import { VoiceSessionRepository } from "./voice-session.repository";
 import { VoiceSessionService } from "./voice-session.service";
 import type { VoiceToolDomainPorts } from "./voice-tool-gateway.service";
+import type { MaskedCallPort } from "../multi-taxi/masked-call.port";
+import type { ServiceProductRecord } from "../service-product/service-product.types";
 
 const prepareTaskKinds = {
   prepare_booking: "booking",
@@ -159,7 +170,7 @@ const prepareTaskKinds = {
 } as const;
 
 const SHORTER_STOP = {
-  how: "改用較短的地點描述或說明",
+  how: "改用較短的地點描述或接送指示",
   next: "resolve_location",
 } as const;
 /** What the caller can shorten when a summary is too long to play. The other
@@ -260,6 +271,96 @@ function validSelection(
 
 type StopField = "pickup" | "dropoff";
 
+/** How the passenger looks, as one whole clause: 「我穿紅色外套」. These are the
+ * only words that a readback which is too long may leave out. They name no
+ * place, no condition and no request, and the driver still receives them. */
+const WEARS = "(?:身?穿|戴|背|撐)著?";
+const GARMENT =
+  "(?:一[件頂副個把條雙])?(?:[深淺]?(?:紅|粉紅|橘|黃|綠|藍|紫|黑|白|灰|棕|咖啡)色?的?)?" +
+  "(?:外套|上衣|襯衫|衣服|長褲|短褲|褲子|裙子|洋裝|帽子|眼鏡|圍巾|鞋子|背包|雨傘)";
+const APPEARANCE = new RegExp(
+  `^(?:我|乘客)?${WEARS}${GARMENT}(?:[和跟、]?(?:${WEARS})?${GARMENT})*$`,
+  "u",
+);
+/** The road names that towns in Taiwan share. A road that is neither here nor in
+ * the selected address may be a 通路 or a 產業道路, which only the rest of the
+ * description can place. */
+const SHARED_ROAD =
+  /^(?:中[正山華央興]|民[生權族主]|自[由強]|三民|大同|仁愛|信義|光復|成功|和平|忠孝|建國|文化|博愛|復興)[東西南北]?[一二三四五六]?(?:路|街|大道)(?:[一二三四五六七八九十]段)?(?:[\d一二三四五六七八九十百]+號(?:之\d+)?)?$/u;
+const NO_STOP = "(?:不要|不能|不可以?|別|勿|請勿|禁止)";
+const CROWD = "[很太好有多人車排隊擠塞窄]+";
+/** A landmark and where the road is from there: 全家門口, 醫院旁邊那條. The name
+ * has no part of a building and no verb in it. 「別停北門請到全家門口的中正路」
+ * rejects 北門. */
+const NEAR_LANDMARK =
+  "[^\\s，、的停等請到在去來往走開進改換要是我你他她它那這該此其另前後左右上下東西南北正側門口邊面]{2,4}(?:門口|旁邊|對面|附近)(?:那[邊裡條])?";
+/** 「不要停在<road>」. Only a description of that road may stand before it. */
+const REJECTS_ROAD = new RegExp(
+  `^(?:我|請)?(?:${NO_STOP}|不是|避[開免])(?:停車?|開|走)?(?:在|到|進)?` +
+    `(?:(?:${NEAR_LANDMARK}(?:、?${CROWD})?|${CROWD})的)?(?<places>[^的]+)$`,
+  "u",
+);
+/** 「<road>不要停」, with at most the traffic as the reason. */
+const ROAD_REJECTED = new RegExp(
+  `^(?<places>.+?)(?:[那這]邊)?(?:${CROWD})?(?:(?:${NO_STOP}|無法)停車?|不對|錯了?)$`,
+  "u",
+);
+
+/** Whether every place in this list is a road known by its own name. */
+function namesRoads(places: string | undefined, address: string) {
+  return !!places?.split("、").every((place) => {
+    if (SHARED_ROAD.test(place)) return true;
+    const at = address.indexOf(place);
+    return (
+      /..(?:路|街|大道)(?:\d+號)?$/u.test(place) &&
+      (at === 0 || /[市縣區鄉鎮里村]/u.test(address[at - 1] ?? ""))
+    );
+  });
+}
+
+/** Whether a clause means the same whatever was said next to it: an address, or
+ * one of the two sentences above. */
+function standsAlone(clause: string, address: string) {
+  if (clause.startsWith("道路：")) return true;
+  const said = clause.replace(/^地標：/u, "");
+  const rejected = REJECTS_ROAD.exec(said) ?? ROAD_REJECTED.exec(said);
+  return namesRoads(
+    rejected
+      ? rejected.groups?.places
+      : said.replace(/^在?(?:\p{Script=Han}{1,3}[市縣區鄉鎮])*/u, ""),
+    address,
+  );
+}
+
+/**
+ * Decides which words of a stop a shortened readback may leave out: only how the
+ * passenger looks, and only when every other clause stands alone. Where to stop,
+ * from which side, by which entrance and under which condition cannot be told
+ * from an aside by its wording, so all of that is read. So is everything next to
+ * a clause that is not known here: 「我穿紅色外套，不對，是藍色的」. A trip that does
+ * not fit then is refused as too long, and the caller describes it again. The
+ * lists only allow leaving out. A word that is missing from them is read.
+ */
+function withRequiredWords(stop: SpokenStop): SpokenStop {
+  const clausesOf = (text: string) => text.split("，");
+  const decided = stop.notes
+    .flatMap(({ text }) => clausesOf(text))
+    .every(
+      (clause) => APPEARANCE.test(clause) || standsAlone(clause, stop.address),
+    );
+  return {
+    ...stop,
+    notes: stop.notes.map((note) => ({
+      ...note,
+      must: decided
+        ? clausesOf(note.text)
+            .filter((clause) => !APPEARANCE.test(clause))
+            .join("，")
+        : note.text,
+    })),
+  };
+}
+
 /** What the caller hears for a stop. A row without the spoken form falls back
  * to the address the driver receives. */
 function spokenStop(
@@ -270,7 +371,7 @@ function spokenStop(
     | { readback?: SpokenStop }
     | null
     | undefined;
-  if (plan?.readback) return plan.readback;
+  if (plan?.readback) return withRequiredWords(plan.readback);
   const address = location?.address as
     | VoiceResolvedLocation["address"]
     | undefined;
@@ -284,6 +385,21 @@ const NEED_LABELS: Record<string, string> = {
   wheelchair: "輪椅",
   child_seat: "兒童座椅",
 };
+
+const LUGGAGE_SIZES: Record<string, string> = {
+  standard: "標準",
+  oversized: "超規",
+};
+
+/** What the caller asks of the driver, in the form of the notes of a stop, see
+ * newInformation in voice-location.service.ts. The order keeps the original. It
+ * is never shortened: nothing tells which part of it matters. */
+const sayInstructions = (text: string) =>
+  text
+    .split(/[，,。；;\n]+/u)
+    .map((clause) => clause.trim())
+    .filter(Boolean)
+    .join("，");
 
 /** Same code as in the booking SMS, read character by character. A full order
  * id alone can take more than half of the time. */
@@ -643,6 +759,71 @@ function parseSealedEventPayload(raw: unknown): SealedEventPayload | null {
   };
 }
 
+/** Why the summary of an immediate ride can no longer be used. A ride that is now
+ * offered on another basis needs a new summary. A service that is no longer sold
+ * needs a person. */
+const FARE_REFUSAL = {
+  outdated: {
+    errorCode: "PROPOSAL_EXPIRED",
+    message:
+      "摘要不是依目前的計費與派車條件準備，未建立訂單。請重新準備，並告知來電者需依最新條件再確認一次。",
+    suggestedNextActions: ["prepare_booking"],
+    revalidate: true,
+  },
+  withdrawn: {
+    errorCode: "CAPABILITY_UNAVAILABLE",
+    message: "這項叫車服務已停止提供，未建立訂單。請轉人工協助。",
+    suggestedNextActions: ["request_handoff"],
+    qualificationRejected: true,
+  },
+} satisfies Record<
+  string,
+  {
+    errorCode: VoiceToolErrorCode;
+    message: string;
+    suggestedNextActions: VoiceAgentToolCall["name"][];
+    revalidate?: true;
+    qualificationRejected?: true;
+  }
+>;
+
+/** On what basis an immediate ride is offered: every field of the product that
+ * decides how the ride is charged or which cars may take it, and whether the
+ * order itself carries a price. */
+type KnownFareBasis = Pick<
+  ServiceProductRecord,
+  | "defaultBillingMode"
+  | "meterRequired"
+  | "fixedFareAllowed"
+  | "allowedLicenseTypes"
+> & { priced: boolean };
+
+/** `undecided`: not an immediate ordinary taxi, so the qualification decides.
+ * `withdrawn`: the service is not sold at all. */
+type FareBasis = KnownFareBasis | "undecided" | "withdrawn";
+
+/** Whether a summary may say that the meter applies. This is only about the
+ * words. Whether an agreement still holds is decided by fareRefusal. */
+const isMeterOnly = (basis: KnownFareBasis) =>
+  basis.defaultBillingMode === "meter" &&
+  basis.meterRequired &&
+  !basis.fixedFareAllowed &&
+  !basis.priced;
+
+/** Whether the summary of an immediate ride still holds. A ride that is no longer
+ * sold comes first. After that the basis must be the one the summary was prepared
+ * on, also when neither can be put into words. A summary that was prepared while
+ * the basis could not be read agrees with nothing, so it is prepared again. */
+function fareRefusal(
+  payload: VoiceProposalRecord["payload"],
+  basis: FareBasis,
+) {
+  if (basis === "undecided") return;
+  if (basis === "withdrawn") return FARE_REFUSAL.withdrawn;
+  if (!isDeepStrictEqual(payload.fareBasis, basis))
+    return FARE_REFUSAL.outdated;
+}
+
 class ConfirmedEffectRejectedError extends Error {
   readonly errorCode: VoiceToolErrorCode;
   readonly data?: Record<string, unknown>;
@@ -863,11 +1044,129 @@ function parseCallbackWindowSchedule(rawWindow: unknown): {
   return { scheduledAt: null, dueAt: null };
 }
 
-interface UnderwayOrClosedRejection {
+interface OrderRejection {
   ok: false;
   errorCode: VoiceToolErrorCode;
   message: string;
   suggestedNextActions?: VoiceAgentToolCall["name"][];
+}
+
+/** Both preview and commit derive the same inputs from server-owned stops.
+ * Only the commit result can be written to the order. */
+function changeQualification(
+  currentOrder: OwnedOrderRecord,
+  changes: Record<string, unknown>,
+  updatedPickup: Record<string, unknown> | null,
+  updatedDropoff: Record<string, unknown> | null,
+  expectedScope: NonNullable<
+    QualifyResolvedVoiceBookingCommand["expectedScope"]
+  >,
+):
+  | OrderRejection
+  | {
+      ok: true;
+      command: QualifyResolvedVoiceBookingCommand;
+      scheduledTimingWindow: {
+        requestedAtIso: string;
+        windowEndIso: string;
+      } | null;
+    } {
+  const changedTimingInput =
+    changes.timing && typeof changes.timing === "object"
+      ? (changes.timing as { mode?: string; pickup_at?: string })
+      : null;
+  let scheduledTimingWindow: {
+    requestedAtIso: string;
+    windowEndIso: string;
+  } | null = null;
+  if (
+    changedTimingInput?.mode === "scheduled" &&
+    changedTimingInput.pickup_at
+  ) {
+    const checkedWindow = assertValidScheduledWindowIso(
+      String(changedTimingInput.pickup_at),
+    );
+    if (!checkedWindow.ok) {
+      return {
+        ok: false,
+        errorCode: "PICKUP_NOT_SERVICEABLE",
+        message: checkedWindow.message,
+      };
+    }
+    scheduledTimingWindow = {
+      requestedAtIso: checkedWindow.requestedAtIso,
+      windowEndIso: checkedWindow.windowEndIso,
+    };
+  }
+  const existingQualification = currentOrder.bookingQualification;
+  const existingRequirements = currentOrder.bookingRequirements;
+  if (!existingQualification || !existingRequirements) {
+    return {
+      ok: false,
+      errorCode: "CAPABILITY_UNAVAILABLE",
+      message:
+        "Order is missing a qualification snapshot; cannot requalify this change.",
+    };
+  }
+  const nextLuggageSize: "standard" | "oversized" | undefined =
+    changes.luggage_size === "standard" || changes.luggage_size === "oversized"
+      ? changes.luggage_size
+      : undefined;
+  const mergedRequirementsInput: Omit<
+    BookingRequirements,
+    "policyVersion" | "validationReference"
+  > = {
+    passengerCount:
+      typeof changes.passenger_count === "number"
+        ? changes.passenger_count
+        : existingRequirements.passengerCount,
+    luggageCount:
+      typeof changes.luggage_count === "number"
+        ? changes.luggage_count
+        : existingRequirements.luggageCount,
+    luggageSize: nextLuggageSize ?? existingRequirements.luggageSize,
+    requiredCapabilities: Array.isArray(changes.required_capabilities)
+      ? (changes.required_capabilities as BookingRequirements["requiredCapabilities"])
+      : existingRequirements.requiredCapabilities,
+    bookerContact: existingRequirements.bookerContact,
+    passengerContact: existingRequirements.passengerContact,
+    driverContactRole: existingRequirements.driverContactRole,
+  };
+  const mergedPickup: VoiceResolvedLocation = updatedPickup
+    ? (updatedPickup as unknown as VoiceResolvedLocation)
+    : existingQualification.pickup;
+  const mergedDropoff: VoiceResolvedLocation = updatedDropoff
+    ? (updatedDropoff as unknown as VoiceResolvedLocation)
+    : existingQualification.dropoff;
+  const mergedTimingMode: "on_demand" | "scheduled" =
+    changedTimingInput?.mode === "scheduled" ||
+    changedTimingInput?.mode === "on_demand"
+      ? changedTimingInput.mode
+      : existingQualification.timingMode;
+  const mergedRequestedAtIso =
+    mergedTimingMode === "on_demand"
+      ? new Date().toISOString()
+      : scheduledTimingWindow
+        ? scheduledTimingWindow.requestedAtIso
+        : existingQualification.requestedAt;
+  return {
+    ok: true,
+    scheduledTimingWindow,
+    command: {
+      pickup: mergedPickup,
+      dropoff: mergedDropoff,
+      committedStops: {
+        pickup: !updatedPickup,
+        dropoff: !updatedDropoff,
+        hadArea: !!existingQualification.serviceArea?.serviceAreaCodes?.length,
+      },
+      timingMode: mergedTimingMode,
+      requestedAt: mergedRequestedAtIso,
+      timeZone: "Asia/Taipei",
+      requirements: mergedRequirementsInput,
+      expectedScope,
+    },
+  };
 }
 
 function isClosedOrder(order: OwnedOrderRecord) {
@@ -884,7 +1183,19 @@ function isJourneyUnderway(order: OwnedOrderRecord) {
 // left for an agent to arrange.
 function rejectUnchangeableOrder(
   order: OwnedOrderRecord,
-): UnderwayOrClosedRejection | null {
+): OrderRejection | null {
+  if (
+    order.status === "exception_hold" ||
+    order.reservationHoldStatus === "exception_hold"
+  ) {
+    return {
+      ok: false,
+      errorCode: "ORDER_VERSION_CHANGED",
+      message:
+        "訂單目前在調度異常保留中，原單保留，無法直接修改，請轉人工協助。",
+      suggestedNextActions: ["request_handoff"],
+    };
+  }
   if (canPrepareVoiceChange(order)) return null;
   return isJourneyUnderway(order)
     ? {
@@ -949,8 +1260,8 @@ function isOrderCancelableWindow(order: OwnedOrderRecord): {
 }
 
 /**
- * Single authoritative domain tool execution port covering all 19 canonical
- * tools (Doc 3 §2). Zero mock cancellation or hardcoded fees.
+ * Single authoritative domain tool execution port covering all 20 canonical
+ * tools (Doc 3 §2 + contact_driver). Zero mock cancellation or hardcoded fees.
  */
 export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
   constructor(
@@ -984,6 +1295,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       otp?: PassengerOtpService;
       callbacks?: VoiceCallbackService;
       handoffService?: VoiceHandoffService;
+      maskedCallPort?: MaskedCallPort;
     },
   ) {}
 
@@ -1078,6 +1390,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
       case "prepare_callback":
         return this.handlePrepareCallback(toolCall.args, context);
+
+      case "contact_driver":
+        return this.handleContactDriver(toolCall.args, context);
     }
   }
 
@@ -1117,6 +1432,37 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         : {}),
       correlation_ref: corr,
     };
+  }
+
+  /**
+   * Refuses an unusable pickup time before a summary is read out, so the
+   * caller is asked again instead of agreeing to a trip the commit rejects.
+   * The commit repeats the check: time passes while the caller decides.
+   */
+  private rejectUnusablePickupTime(
+    tool: "prepare_booking" | "prepare_booking_change",
+    timing:
+      | Extract<
+          VoiceAgentToolCall,
+          { name: "prepare_booking" }
+        >["args"]["timing"]
+      | undefined,
+    corr: string,
+  ): VoiceToolExecutionResult | null {
+    if (timing?.mode !== "scheduled") return null;
+    const nowMs = Date.now();
+    const checked = assertValidScheduledWindowIso(timing.pickup_at, nowMs);
+    if (checked.ok) return null;
+    const now = new Date(nowMs + 8 * 60 * 60_000)
+      .toISOString()
+      .replace(/\.\d+Z$/, "+08:00");
+    return this.rejected(
+      tool,
+      "PICKUP_NOT_SERVICEABLE",
+      `上車時間 ${timing.pickup_at} 無法預約，須在 5 分鐘後到 30 天內。現在是台北時間 ${now}。請重新詢問乘客上車的日期與時間，再用新的 pickup_at 呼叫 ${tool}。這不是地點或服務範圍的問題。`,
+      corr,
+      { reason: "pickup_time_out_of_range", current_time: now },
+    );
   }
 
   private unavailable(
@@ -2697,6 +3043,249 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     );
   }
 
+  private async handleContactDriver(
+    args: Extract<VoiceAgentToolCall, { name: "contact_driver" }>["args"],
+    context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+  ): Promise<VoiceToolExecutionResult> {
+    const corr = context.trustedContext.executionRef;
+    const repo = this.booking?.repository;
+    if (!context.authorizedOrderIds.includes(args.booking_ref)) {
+      return this.rejected(
+        "contact_driver",
+        "RESOURCE_NOT_ACCESSIBLE",
+        "The requested booking is not accessible under this session.",
+        corr,
+        {},
+        ["begin_identity_verification", "request_handoff"],
+      );
+    }
+    if (repo && typeof repo.isEnabled === "function" && repo.isEnabled()) {
+      const auth = await new VoiceBookingAuthorizationService(
+        repo,
+        this.domain?.ownedMobilityRepository,
+      ).resolveOrderMutationAuthorization({
+        voiceSessionId: context.claims.voiceSessionId,
+        resourceScopeId: context.claims.resourceScopeId,
+        orderId: args.booking_ref,
+      });
+      if (!auth.authorized) {
+        return this.rejected(
+          "contact_driver",
+          "RESOURCE_NOT_ACCESSIBLE",
+          "The requested booking is not accessible under this session.",
+          corr,
+          {},
+          ["begin_identity_verification", "request_handoff"],
+        );
+      }
+    }
+
+    let order: Awaited<
+      ReturnType<OwnedMobilityService["getOrderForRead"]>
+    > | null = null;
+    if (this.domain?.ownedMobility) {
+      try {
+        order = await this.domain.ownedMobility.getOrderForRead(
+          args.booking_ref,
+        );
+      } catch (err) {
+        if (err instanceof ApiRequestError && err.getStatus() === 404) {
+          order = null;
+        } else {
+          return {
+            tool: "contact_driver",
+            outcome: "unavailable",
+            error_code: "CAPABILITY_UNAVAILABLE",
+            error_message:
+              "目前暫時無法讀取訂單資料，無法確認是否已派車，請稍後重試或轉接人工客服協助。",
+            retryable: true,
+            data: {
+              booking_ref: args.booking_ref,
+              driver_assigned: null,
+              contact_status: "order_lookup_failed",
+              masked_call_available: false,
+            },
+            suggested_next_actions: ["get_booking", "request_handoff"],
+            correlation_ref: corr,
+          };
+        }
+      }
+    }
+    if (!order) {
+      return this.rejected(
+        "contact_driver",
+        "RESOURCE_NOT_ACCESSIBLE",
+        "Order not found.",
+        corr,
+      );
+    }
+
+    if (isClosedOrder(order)) {
+      return this.rejected(
+        "contact_driver",
+        "ORDER_VERSION_CHANGED",
+        "此訂單已結束或已取消，無法直接聯絡司機；如有遺失物或後續需求可建立客服案件或轉接人工。",
+        corr,
+        {
+          booking_ref: order.orderId,
+          status: order.status,
+          driver_assigned: false,
+          contact_status: "order_closed",
+        },
+        ["prepare_customer_case", "request_handoff"],
+      );
+    }
+
+    if (
+      typeof this.domain?.ownedMobility
+        ?.resolvePersistedPassengerAssignmentDisclosure !== "function"
+    ) {
+      return {
+        tool: "contact_driver",
+        outcome: "unavailable",
+        error_code: "CAPABILITY_UNAVAILABLE",
+        error_message:
+          "目前暫時無法確認此訂單的司機派車狀態，無法直接聯絡司機。請稍後重試，或由人工客服協助查詢與聯繫。",
+        retryable: true,
+        data: {
+          booking_ref: order.orderId,
+          driver_assigned: null,
+          contact_status: "assignment_lookup_unavailable",
+          masked_call_available: false,
+        },
+        suggested_next_actions: ["get_booking", "request_handoff"],
+        correlation_ref: corr,
+      };
+    }
+
+    let assignment: Awaited<
+      ReturnType<
+        OwnedMobilityService["resolvePersistedPassengerAssignmentDisclosure"]
+      >
+    >;
+    try {
+      assignment =
+        await this.domain.ownedMobility.resolvePersistedPassengerAssignmentDisclosure(
+          order.orderId,
+        );
+    } catch {
+      return {
+        tool: "contact_driver",
+        outcome: "unavailable",
+        error_code: "CAPABILITY_UNAVAILABLE",
+        error_message:
+          "目前暫時無法確認此訂單的司機派車狀態，無法直接聯絡司機。請稍後重試，或由人工客服協助查詢與聯繫。",
+        retryable: true,
+        data: {
+          booking_ref: order.orderId,
+          driver_assigned: null,
+          contact_status: "assignment_lookup_failed",
+          masked_call_available: false,
+        },
+        suggested_next_actions: ["get_booking", "request_handoff"],
+        correlation_ref: corr,
+      };
+    }
+    if (!assignment || !assignment.driver?.driverId) {
+      return this.unavailable(
+        "contact_driver",
+        "目前尚未指派司機，無法直接聯絡司機。您可稍後再查詢派車進度，或由人工客服協助。",
+        corr,
+        {
+          booking_ref: order.orderId,
+          driver_assigned: false,
+          contact_status: "no_driver_assigned",
+          masked_call_available: false,
+        },
+        ["get_booking", "request_handoff"],
+      );
+    }
+
+    const maskedCallPort = this.domain?.maskedCallPort;
+    if (!maskedCallPort?.isAvailable()) {
+      return this.unavailable(
+        "contact_driver",
+        "目前尚未開通隱碼直撥司機服務，無法直接轉接司機，可為您轉接人工客服協助聯繫。",
+        corr,
+        {
+          booking_ref: order.orderId,
+          assignment_id: assignment.assignmentId,
+          driver_assigned: true,
+          contact_status: "masked_call_not_provisioned",
+          masked_call_available: false,
+        },
+        ["request_handoff"],
+      );
+    }
+
+    try {
+      // Deliberately identifier-only: raw driver phone never enters API/LLM/logs.
+      const session = await maskedCallPort.createSession(
+        {
+          orderId: order.orderId,
+          assignmentId: assignment.assignmentId,
+          driverId: assignment.driver.driverId,
+          passengerSubjectRef: context.claims.voiceSessionId,
+        },
+        { requestId: corr },
+      );
+      const nowIso = new Date().toISOString();
+      if (repo && typeof repo.appendApplicationEvent === "function") {
+        await repo
+          .appendApplicationEvent({
+            eventRef: `evt_driver_contact_${randomUUID()}`,
+            voiceSessionId: context.claims.voiceSessionId,
+            causationRef: corr,
+            eventType: "driver_contact_session_created",
+            publicProjection: {
+              booking_ref: order.orderId,
+              assignment_id: assignment.assignmentId,
+              contact_mode: "masked_call",
+              provider_name: session.providerName,
+              expires_at: session.expiresAt,
+              reason: args.reason ?? null,
+            },
+            occurredAt: nowIso,
+          })
+          .catch(() => undefined);
+      }
+      return this.ok(
+        "contact_driver",
+        {
+          booking_ref: order.orderId,
+          assignment_id: assignment.assignmentId,
+          driver_assigned: true,
+          contact_status: "masked_session_ready",
+          contact_mode: "masked_call",
+          masked_contact_uri: session.contactUri,
+          expires_at: session.expiresAt,
+          provider_name: session.providerName,
+          reason: args.reason ?? null,
+          data_as_of: nowIso,
+        },
+        corr,
+      );
+    } catch {
+      return {
+        tool: "contact_driver",
+        outcome: "unavailable",
+        error_code: "CAPABILITY_UNAVAILABLE",
+        error_message:
+          "隱碼通話服務暫時無法建立司機連線，請稍後重試或轉接人工客服協助。",
+        retryable: true,
+        data: {
+          booking_ref: order.orderId,
+          assignment_id: assignment.assignmentId,
+          driver_assigned: true,
+          contact_status: "masked_call_provider_error",
+          masked_call_available: false,
+        },
+        suggested_next_actions: ["request_handoff"],
+        correlation_ref: corr,
+      };
+    }
+  }
+
   private async hasDialogueSnapshot(sid: string): Promise<boolean> {
     try {
       const restore = this.booking?.sessions?.getDialogueSnapshotRestoration;
@@ -2827,6 +3416,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       JSON.stringify([generation, trusted.executionRef]),
     );
     const shorten = READBACK_REMEDY[tool];
+    const { passengerInstructions, changes } = details.payload as {
+      passengerInstructions?: string | null;
+      changes?: { passenger_instructions?: string };
+    };
     // The caller would hear silence instead of this summary.
     if (estimateReadbackMs(details.authoritativeReadback) > MAX_READBACK_MS)
       return {
@@ -2839,6 +3432,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             : "請轉人工協助。"),
         data: { reason: "readback_too_long" },
         suggested_next_actions: [
+          // An instruction is shortened in the next call, without a new location.
+          ...((passengerInstructions ?? changes?.passenger_instructions)
+            ? [tool]
+            : []),
           ...(shorten ? [shorten.next] : []),
           "request_handoff",
         ],
@@ -4091,6 +4688,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         );
     }
 
+    const badTime = this.rejectUnusablePickupTime(
+      "prepare_booking",
+      requested.timing,
+      corr,
+    );
+    if (badTime) return badTime;
+
     // Replacing an existing order is bound to a request recorded above. Its
     // stops still have to be selected explicitly.
     const stops = await this.usableBookingStops(requested, context, !request);
@@ -4131,18 +4735,53 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         ? `預約${spokenTime(args.timing.pickup_at)}`
         : timingLabel;
     const needs: readonly string[] = args.required_capabilities ?? [];
-    // A need the caller also gave with a stop is read once, with the needs.
+    const instructions = sayInstructions(args.passenger_instructions ?? "");
+    const repeated = [pickup, dropoff].some(({ notes }) =>
+      notes.some((note) => note.text === instructions),
+    );
+    // A need the caller also gave with a stop is read once, with the needs. An
+    // instruction is read once with its stop, which then keeps all of it.
     const others = (stop: SpokenStop) => ({
       ...stop,
-      notes: stop.notes.filter((note) => !needs.includes(note.text)),
+      notes: stop.notes
+        .filter((note) => !needs.includes(note.text))
+        .map((note) =>
+          note.text === instructions ? { ...note, must: note.text } : note,
+        ),
     });
-    const spokenNeeds = (brief: boolean) =>
-      needs.length ? `，需求 ${sayNeeds(needs, brief)}` : "";
+    const luggageCount = args.luggage_count ?? 0;
+    const luggageSize = args.luggage_size ?? "standard";
+    // Everything below reaches the order, so the caller hears it. No luggage of
+    // the standard size is what an order has when nothing was said about it.
+    const conditions = (brief: boolean) =>
+      [
+        needs.length > 0 && `，需求 ${sayNeeds(needs, brief)}`,
+        (luggageCount > 0 || luggageSize !== "standard") &&
+          `，${LUGGAGE_SIZES[luggageSize]}行李 ${luggageCount} 件`,
+        instructions && !repeated && `，接送指示：${instructions}`,
+      ]
+        .filter(Boolean)
+        .join("");
+    // A replacement has its own two summaries, and its original order may have
+    // been charged differently. Only a new booking states its fare here. Any
+    // other fare, or an unknown one, is left out rather than promised. The basis
+    // itself is kept when it is known, and checked again before the summary is
+    // played and before the order.
+    const basis = request
+      ? "undecided"
+      : await this.currentFareBasis(
+          args.timing.mode,
+          args.product_preference,
+          scope,
+        ).catch(() => "unknown" as const);
+    const fareBasis = typeof basis === "object" ? basis : undefined;
+    const fare =
+      fareBasis && isMeterOnly(fareBasis) ? "，預估費率依跳表計費" : "";
     const authoritativeReadback = fitReadback(
       (say, brief) =>
         brief
-          ? `${briefTiming}，上車 ${say(others(pickup))}，下車 ${say(others(dropoff))}，乘客 ${args.passenger_count} 位${spokenNeeds(brief)}。`
-          : `請確認本次${timingLabel}：上車地點 ${say(others(pickup))}，下車地點 ${say(others(dropoff))}，乘客 ${args.passenger_count} 位${spokenNeeds(brief)}。`,
+          ? `${briefTiming}，上車 ${say(others(pickup))}，下車 ${say(others(dropoff))}，乘客 ${args.passenger_count} 位${conditions(brief)}${fare}。`
+          : `請確認本次${timingLabel}：上車地點 ${say(others(pickup))}，下車地點 ${say(others(dropoff))}，乘客 ${args.passenger_count} 位${conditions(brief)}${fare}。`,
       { full: "如果資料正確請告訴我確認。", brief: "請問正確嗎？" },
     );
 
@@ -4152,15 +4791,18 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         resourceScopeId: scope.scopeId,
         scopeVersion: scope.version,
       },
+      scopeOwner: scopeOwnerOf(scope),
       pickupLocation: pickupLoc,
       dropoffLocation: dropoffLoc,
       timing: args.timing,
       passengerCount: args.passenger_count,
-      luggageCount: args.luggage_count ?? 0,
-      luggageSize: args.luggage_size ?? "standard",
+      luggageCount,
+      luggageSize,
       requiredCapabilities: args.required_capabilities ?? [],
       productPreference: args.product_preference ?? "ordinary_taxi",
       passengerInstructions: args.passenger_instructions ?? null,
+      // What the caller agrees to, said or not. Checked again before the order.
+      ...(fareBasis ? { fareBasis } : {}),
     };
     if (request) {
       return this.prepareReplacement(
@@ -4229,6 +4871,65 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       corr,
       ["present_confirmation"],
     );
+  }
+
+  /**
+   * On what basis an order of this product is offered, from what
+   * prepareRuntimeProfileServiceProduct loaded last. No fixed price on the
+   * order only shows that no amount was agreed, so the catalog's own fields are
+   * kept with it.
+   */
+  private fareBasisOf(
+    order: Pick<OwnedOrderRecord, "fixedPrice" | "quotedFare">,
+    runtimeProfileCode: BookingQualification["runtimeProfileCode"],
+    serviceProductCode: BookingQualification["serviceProductCode"],
+  ): FareBasis {
+    const products = this.domain!.products!;
+    const product = products.getRuntimeServiceProductByType(serviceProductCode);
+    if (!product?.active || product.timing !== "realtime") return "withdrawn";
+    try {
+      products.assertRuntimeProfileServiceProductActive(
+        runtimeProfileCode,
+        serviceProductCode,
+      );
+    } catch (error) {
+      if (error instanceof ApiRequestError) return "withdrawn";
+      throw error;
+    }
+    return {
+      defaultBillingMode: product.defaultBillingMode,
+      meterRequired: product.meterRequired,
+      fixedFareAllowed: product.fixedFareAllowed,
+      // The catalog keeps these in the order they were typed.
+      allowedLicenseTypes: [...product.allowedLicenseTypes].sort(),
+      priced: !!order.fixedPrice || !!order.quotedFare,
+    };
+  }
+
+  /**
+   * On what basis a new booking would be offered now. Only an immediate ordinary
+   * taxi is decided here. Throws when the catalog cannot be read: that says
+   * nothing about the fare.
+   */
+  private async currentFareBasis(
+    timingMode: unknown,
+    productPreference: string | undefined,
+    scope: VoiceResourceScopeRecord | null,
+  ): Promise<FareBasis> {
+    const mapping = voiceOrdinaryRuntimeMappingSchema.safeParse(
+      scope?.runtimeMapping,
+    );
+    if (scope?.status !== "active" || !mapping.success) return "withdrawn";
+    if (timingMode !== "on_demand") return "undecided";
+    const profile = mapping.data.runtimeProfileCode;
+    const product = "taxi_realtime";
+    // Same rule as qualifyResolved, which refuses any other preference.
+    const preference = productPreference?.trim() || profile;
+    if (preference !== profile && preference !== product) return "undecided";
+    const products = this.domain?.products;
+    if (!products) throw new Error("Service product catalog unavailable.");
+    await products.prepareRuntimeProfileServiceProduct(profile, product);
+    return this.fareBasisOf(newVoiceOrderDefaults(), profile, product);
   }
 
   // The catalogs are locked and qualifyResolved has refreshed the same
@@ -4367,6 +5068,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       )
         return null;
       if (!this.stillQualified(result) || !hasBookingCapacity(capacity, result))
+        return null;
+      // `create_booking` refuses a proposal whose scope owner changed or was
+      // never stored. The original order may not be cancelled for such a one.
+      if (!isDeepStrictEqual(result.scopeOwner, payload.scopeOwner))
         return null;
       const dispatchHash =
         taxi && locked
@@ -4796,6 +5501,12 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         unchangeable.suggestedNextActions,
       );
     }
+    const badTime = this.rejectUnusablePickupTime(
+      "prepare_booking_change",
+      args.changes.timing,
+      corr,
+    );
+    if (badTime) return badTime;
 
     const scope = await repo.findResourceScopeById(
       context.claims.resourceScopeId,
@@ -4866,18 +5577,104 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     // A correction to this order supersedes its pending replacement even
     // if the model drops task_ref or changes only an ordinary field.
     const sid = context.claims.voiceSessionId;
-    const assessment =
+    const replacing =
       isReplacementTask(args.task_ref) ||
       (typeof repo.listApplicationEvents === "function" &&
-        (await latestRequest(repo, sid, { bookingRef: args.booking_ref })))
-        ? { kind: "replace" as const }
-        : await assessChange(order, args.changes, this.domain, repo);
+        (await latestRequest(repo, sid, { bookingRef: args.booking_ref })));
+    const assessment = replacing
+      ? { kind: "replace" as const }
+      : await assessChange(order, args.changes, this.domain, repo);
     if (assessment.kind === "handoff") {
       return this.unavailable(
         "prepare_booking_change",
         "無法確認原派車能承接變更，原單保留，請轉人工協助。",
         corr,
       );
+    }
+    // Commit resolves a new pickup point without a location_ref the same way.
+    if (args.changes.pickup_point_ref && !updatedPickup)
+      updatedPickup =
+        (await repo.findResolvedPickupByPointRef?.(
+          sid,
+          args.changes.pickup_point_ref,
+        )) ?? null;
+    const qualificationScope = {
+      resourceScopeId: scope.scopeId,
+      scopeVersion: scope.version,
+    };
+    const drafts = this.booking?.drafts;
+    const previous = order.bookingQualification;
+    // Authorization-only adapters can preview a passenger edit without
+    // persistence or a draft service. A persisted change must always
+    // recheck expired evidence, even for an edit that leaves the route alone.
+    const canSubmit =
+      repo.isEnabled?.() !== false ||
+      typeof drafts?.qualifyResolved === "function";
+    const routeNeedsCheck =
+      previous &&
+      (updatedPickup ||
+        updatedDropoff ||
+        args.changes.pickup_point_ref ||
+        (canSubmit &&
+          ![previous, previous.pickup, previous.dropoff].every(
+            (stop) => Date.parse(stop?.validUntil) > Date.now(),
+          )));
+    // An inactive product can also look like zero capacity. Check a
+    // time-only edit before recording a replacement request in that case.
+    const checkTime =
+      args.changes.timing && !replacing && !changesVehicleNeeds(args.changes);
+    const editNeedsCheck =
+      assessment.kind === "edit" && (args.changes.timing || routeNeedsCheck);
+    // Legacy orders can preview an edit, but changeQualification still
+    // requires the snapshot at confirmation before any order mutation.
+    if (previous && (checkTime || editNeedsCheck)) {
+      if (typeof drafts?.previewChange !== "function")
+        return this.unavailable(
+          "prepare_booking_change",
+          "Booking qualification service unavailable.",
+          corr,
+        );
+      if (
+        args.changes.pickup_point_ref &&
+        !this.isPickupPointRefConsistent(
+          updatedPickup,
+          args.changes.pickup_point_ref,
+        )
+      )
+        return this.rejected(
+          "prepare_booking_change",
+          "LOCATION_AMBIGUOUS",
+          "請重新選擇有效的上車點。",
+          corr,
+        );
+      const input = changeQualification(
+        order,
+        args.changes,
+        updatedPickup,
+        updatedDropoff,
+        qualificationScope,
+      );
+      if (!input.ok)
+        return this.rejected(
+          "prepare_booking_change",
+          input.errorCode,
+          input.message,
+          corr,
+        );
+      try {
+        await drafts.previewChange(sid, input.command);
+      } catch (err) {
+        const mapped = this.mapChangeQualificationError(err);
+        if (!mapped) throw err;
+        return this.rejected(
+          "prepare_booking_change",
+          mapped.errorCode,
+          mapped.message,
+          corr,
+          {},
+          mapped.suggestedNextActions,
+        );
+      }
     }
     if (assessment.kind === "replace") {
       const session = await repo.findSessionById(sid);
@@ -5062,19 +5859,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     if (args.changes.dropoff_location_ref) {
       diffDescriptions.push("更新下車地點");
     }
-    // Commit resolves a new pickup point without a location_ref the same way.
-    if (args.changes.pickup_point_ref && !updatedPickup)
-      updatedPickup =
-        (await repo.findResolvedPickupByPointRef?.(
-          sid,
-          args.changes.pickup_point_ref,
-        )) ?? null;
+    if (args.changes.passenger_instructions !== undefined) {
+      diffDescriptions.push("更新接送指示");
+    }
     const {
       timing,
       passenger_count,
       luggage_count,
       luggage_size,
       required_capabilities,
+      passenger_instructions,
     } = args.changes;
     const pickup = updatedPickup && spokenStop(updatedPickup, "新的上車點");
     const dropoff = updatedDropoff && spokenStop(updatedDropoff, "新的下車點");
@@ -5092,7 +5886,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             `${label("乘客人數", "人數")}${passenger_count} 位`,
           luggage_count !== undefined &&
             `${label("行李數", "行李")}${luggage_count} 件`,
-          luggage_size && label("行李尺寸", "行李尺寸") + luggage_size,
+          luggage_size &&
+            label("行李尺寸", "行李尺寸") + LUGGAGE_SIZES[luggage_size],
           required_capabilities &&
             label("特殊需求", "需求") +
               (sayNeeds(required_capabilities, brief) || "無"),
@@ -5100,6 +5895,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             ? label("上車地點", "上車") + say(pickup)
             : args.changes.pickup_point_ref && "更新上車點",
           dropoff && label("下車地點", "下車") + say(dropoff),
+          passenger_instructions !== undefined &&
+            label("接送指示", "接送指示") +
+              (sayInstructions(passenger_instructions) || "無"),
         ];
         return `${brief ? "" : "請確認"}修改訂單 ${code}：${changes.filter(Boolean).join("、")}。`;
       },
@@ -5111,10 +5909,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       ...(assessment.dispatchHash
         ? { dispatchHash: assessment.dispatchHash }
         : {}),
-      qualificationScope: {
-        resourceScopeId: scope.scopeId,
-        scopeVersion: scope.version,
-      },
+      qualificationScope,
       expectedAggregateVersion: order.aggregateVersion ?? 1,
     };
     const expiresAt = new Date(Date.now() + 180_000).toISOString();
@@ -5878,7 +6673,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       booking?.voiceSessionId === sid &&
       booking.effect === "create_booking" &&
       !isRebook(booking)
-    )
+    ) {
       for (const ref of booking.locationEvidenceRefs)
         if (await this.isReplacedStop(sid, ref))
           return this.rejected(
@@ -5889,6 +6684,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             { revalidation_required: true, task_ref: booking.taskRef },
             ["prepare_booking"],
           );
+      const refused = await this.refuseStaleFare(booking, context);
+      if (refused) return refused;
+    }
     const res = await this.booking.confirmation.presentProposalConfirmation({
       voiceSessionId: context.claims.voiceSessionId,
       proposalRef,
@@ -5924,6 +6722,87 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       },
       corr,
       ["respond_to_confirmation"],
+    );
+  }
+
+  /**
+   * The summary of an immediate ride is only played while the ride is offered on
+   * the basis it was prepared on, see fareRefusal. Otherwise the proposal and its
+   * open confirmation are retired together. A catalog that cannot be read
+   * changes nothing: the summary is neither played nor retired. A change after
+   * this check is found when the caller answers.
+   */
+  private async refuseStaleFare(
+    proposal: VoiceProposalRecord,
+    context: Parameters<VoiceToolDomainPorts["executeToolCall"]>[1],
+  ): Promise<VoiceToolExecutionResult | undefined> {
+    const repo = this.booking!.repository;
+    const { voiceSessionId: sid, resourceScopeId } = context.claims;
+    const { executionRef: corr, leaseEpoch } = context.trustedContext;
+    const { timing, productPreference } = proposal.payload as {
+      timing?: { mode?: unknown };
+      productPreference?: string;
+    };
+    if (timing?.mode !== "on_demand") return;
+    // Without a catalog no summary has a basis, and no order can be priced.
+    if (!this.domain?.products && !proposal.payload.fareBasis) return;
+    let basis: FareBasis;
+    try {
+      basis = await this.currentFareBasis(
+        timing?.mode,
+        productPreference,
+        await repo.findResourceScopeById(resourceScopeId),
+      );
+    } catch {
+      return this.unavailable(
+        "present_confirmation",
+        "目前無法核對計費方式，摘要尚未播放。請再試一次，仍無法核對時請轉人工協助。",
+        corr,
+        {},
+        ["present_confirmation", "request_handoff"],
+      );
+    }
+    const refusal = fareRefusal(proposal.payload, basis);
+    if (!refusal) return;
+    const retired = await repo.withTransaction(async (tx) => {
+      const session = await repo.findSessionById(sid, tx, true);
+      const current = await repo.findProposalByRef(proposal.proposalRef, tx);
+      // presentProposalConfirmation refuses these itself, for its own reason.
+      if (
+        session?.controlOwner !== "ai" ||
+        session.dialogState === "closed" ||
+        session.leaseEpoch !== leaseEpoch ||
+        session.conversationMode === "handoff_wait" ||
+        !current ||
+        ["invalidated", "expired", "consumed"].includes(current.status)
+      )
+        return false;
+      await repo.updateProposalStatus(current.proposalId, "invalidated", tx);
+      await tx.query(
+        `UPDATE voice.confirmation SET state = 'invalidated'
+         WHERE voice_session_id = $1 AND proposal_id = $2
+           AND state IN ('readback_playing', 'awaiting_answer')`,
+        [sid, current.proposalId],
+      );
+      // Another request of this call may be waiting for its own answer.
+      await tx.query(
+        `UPDATE voice.session SET confirmation_state = 'invalidated',
+           active_confirmation_id = NULL, session_version = session_version + 1
+         WHERE voice_session_id = $1 AND active_confirmation_id IN
+           (SELECT confirmation_id FROM voice.confirmation WHERE proposal_id = $2)`,
+        [sid, current.proposalId],
+      );
+      return true;
+    });
+    if (!retired) return;
+    const { errorCode, message, suggestedNextActions } = refusal;
+    return this.rejected(
+      "present_confirmation",
+      errorCode,
+      message,
+      corr,
+      { revalidation_required: true, task_ref: proposal.taskRef },
+      suggestedNextActions,
     );
   }
 
@@ -6001,6 +6880,67 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             tx,
           );
           if (!effectOutcome.ok) {
+            // Nothing was written for the order in either case below, so commit
+            // instead of rolling back. A thrown persistence error still rolls
+            // back the entire confirmation.
+            if (
+              effectOutcome.qualificationRejected ||
+              effectOutcome.revalidate
+            ) {
+              let data: Record<string, unknown> = {
+                revalidation_required: true,
+                task_ref: proposal.taskRef,
+              };
+              if (effectOutcome.qualificationRejected) {
+                // Record the failure together with the consumed answer.
+                await repo.bindIntentResource(
+                  { intentId: proposal.intentId, status: "failed" },
+                  tx,
+                );
+                data = {
+                  effect: proposal.effect,
+                  operation_ref: proposal.operationRef,
+                  error_code: effectOutcome.errorCode,
+                  receipt_status: "failed",
+                };
+                await repo.appendApplicationEvent(
+                  {
+                    eventRef: `evt_${randomUUID().slice(0, 12)}`,
+                    voiceSessionId: proposal.voiceSessionId,
+                    taskRef: proposal.taskRef,
+                    operationRef: proposal.operationRef,
+                    resourceVersion: "1",
+                    causationRef: corr,
+                    eventType: `${proposal.effect}_failed`,
+                    publicProjection: data,
+                    occurredAt: new Date().toISOString(),
+                  },
+                  tx,
+                );
+              }
+              // The summary of a new booking is no longer true. Retire exactly
+              // this proposal and the answer it just consumed, which already
+              // left the active slot. Only `revalidate` keeps the task open for
+              // a corrected summary in the same call.
+              if (proposal.effect === "create_booking") {
+                await repo.updateProposalStatus(
+                  proposal.proposalId,
+                  "invalidated",
+                  tx,
+                );
+                await tx.query(
+                  "UPDATE voice.confirmation SET state = 'invalidated' WHERE confirmation_id = $1",
+                  [confirmationId],
+                );
+                await tx.query(
+                  `UPDATE voice.session SET confirmation_state = 'invalidated'
+                   WHERE voice_session_id = $1 AND active_confirmation_id IS NULL`,
+                  [proposal.voiceSessionId],
+                );
+              }
+              onConfirmedResult = { ...effectOutcome, data };
+              return onConfirmedResult;
+            }
             if (!binding) throw new ConfirmedEffectRejectedError(effectOutcome);
             const refs = rebookRefs(binding.attemptRef);
             uncertainFailure = {
@@ -6027,6 +6967,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             onConfirmedResult = { ...effectOutcome, data };
             return onConfirmedResult;
           }
+          await repo.appendApplicationEvent(
+            {
+              eventRef: `evt_${randomUUID().slice(0, 12)}`,
+              voiceSessionId: context.claims.voiceSessionId,
+              taskRef: proposal.taskRef,
+              operationRef: proposal.operationRef,
+              resourceVersion: effectOutcome.resourceVersion ?? "1",
+              causationRef: corr,
+              eventType: `${proposal.effect}_completed`,
+              publicProjection: effectOutcome.data,
+              occurredAt: new Date().toISOString(),
+            },
+            tx,
+          );
           onConfirmedResult = effectOutcome;
           return effectOutcome;
         },
@@ -6148,6 +7102,18 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     }
 
     if (res.idempotentReplay && res.recoveredReceipt) {
+      if (
+        res.proposal.effect === "change_booking" &&
+        res.recoveredReceipt.state === "failed"
+      )
+        return this.rejected(
+          "respond_to_confirmation",
+          "PROPOSAL_EXPIRED",
+          "這次改單未成功，原單保留，請重新核對。",
+          corr,
+          buildRecoveredReceiptProjection(res.proposal, res.recoveredReceipt),
+          ["prepare_booking_change"],
+        );
       const tracking =
         isRebook(res.proposal) && res.proposal.effect === "create_booking"
           ? await syncReplacement(res.proposal, true)
@@ -6174,7 +7140,6 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       );
     }
 
-    const p = res.proposal;
     const executed = onConfirmedResult;
     const tracking = replacement && (await syncReplacement(replacement));
     if (!executed.ok) {
@@ -6187,29 +7152,21 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           : executed.message,
         corr,
         { ...executed.data, ...tracking?.data },
-        replacement ? ["get_operation_status", "request_handoff"] : undefined,
+        replacement
+          ? ["get_operation_status", "request_handoff"]
+          : executed.suggestedNextActions,
       );
     }
     // `respondToProposalConfirmation` above has already returned, which
-    // means the transaction wrapping `onConfirmed` (including this effect)
-    // has durably committed -- only now is it safe to run work that must
-    // never apply on a rolled-back attempt (in-memory projection, quota
-    // release; see `cancelOwnedOrder`'s `finalize`).
+    // means the transaction wrapping `onConfirmed` (including this effect
+    // and its `<effect>_completed` application event) has durably committed
+    // -- only now is it safe to run work that must never apply on a
+    // rolled-back attempt (in-memory projection, quota release; see
+    // `cancelOwnedOrder`'s `finalize`).
     if (typeof executed.finalize === "function") {
       await executed.finalize();
     }
     const data = { ...executed.data, ...tracking?.data };
-    await repo.appendApplicationEvent({
-      eventRef: `evt_${randomUUID().slice(0, 12)}`,
-      voiceSessionId: context.claims.voiceSessionId,
-      taskRef: p.taskRef,
-      operationRef: p.operationRef,
-      resourceVersion: executed.resourceVersion ?? "1",
-      causationRef: corr,
-      eventType: `${p.effect}_completed`,
-      publicProjection: data,
-      occurredAt: new Date().toISOString(),
-    });
     return this.ok("respond_to_confirmation", data, corr);
   }
 
@@ -6239,6 +7196,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         errorCode: VoiceToolErrorCode;
         message: string;
         data?: Record<string, unknown>;
+        qualificationRejected?: true;
+        /** Nothing failed and nothing was written: the same task needs a new
+         * summary. */
+        revalidate?: true;
         suggestedNextActions?: VoiceAgentToolCall["name"][];
       }
   > {
@@ -6367,7 +7328,13 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       const rebookCapacity = rebook
         ? await readCapacity(this.domain, tx)
         : null;
-      if (rebook && tx) await lockRebookProducts(tx);
+      // Only a new immediate ride is prepared on a basis that is checked here.
+      const checksFare =
+        !!payload.fareBasis ||
+        (!rebook && !isScheduled && !!this.domain.products);
+      // Another instance can change the price while this one confirms. A change
+      // that commits first is read below. A later one waits for this order.
+      if ((rebook || checksFare) && tx) await lockRebookProducts(tx);
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       let requestedAtIso = nowIso;
@@ -6413,6 +7380,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             message: "原單已取消，新方案資格已變動，未建立新單。請協助追蹤。",
           };
         }
+        // The immediate ride is no longer sold, whatever its summary says about
+        // the fare. Only the catalog and the scope say so, never a failed read,
+        // which is thrown.
+        if (
+          checksFare &&
+          err instanceof ApiRequestError &&
+          (err.code === "VOICE_PRODUCT_HANDOFF_REQUIRED" ||
+            err.code === "MULTI_TAXI_SERVICE_PRODUCT_NOT_ALLOWED")
+        )
+          return { ok: false, ...FARE_REFUSAL.withdrawn };
         const mapped = this.mapQualificationError(err);
         if (mapped) return mapped;
         throw err;
@@ -6473,8 +7450,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 recordingEvidence.recordingEvidenceRef.trim(),
             }
           : null;
+      // `qualifyResolved` locked this scope. It still has to belong to those the
+      // caller agreed to book with, and a proposal that does not name them
+      // proves nothing. The order keeps its brand and operating unit, because
+      // the scope row can be given to others later.
+      const orderScope = await repo.findResourceScopeById(
+        context.claims.resourceScopeId,
+        tx,
+      );
+      const owner = orderScope && scopeOwnerOf(orderScope);
+      if (!owner || !isDeepStrictEqual(owner, payload.scopeOwner)) {
+        return {
+          ok: false,
+          errorCode: "RESOURCE_NOT_ACCESSIBLE",
+          message: rebook
+            ? "原單已取消，服務範圍已變動，未建立新單。請協助追蹤。"
+            : "服務範圍已變動，未建立訂單。請重新確認。",
+        };
+      }
       const confirmationMetadata = {
-        brandId,
+        ...owner,
         resourceScopeId: context.claims.resourceScopeId,
         customerConfirmationId: confirmationId,
         bookingActor: {
@@ -6483,9 +7478,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           principalId: context.claims.servicePrincipalId,
         },
       };
+      const reservationHold = resolveVoiceReservationHold({
+        timingMode: qualification.timingMode,
+        reservationWindowStart,
+        reservationWindowEnd,
+      });
       const order: OwnedOrderRecord &
         typeof confirmationMetadata & { recordingEvidenceRef?: string } = {
         ...newVoiceOrderDefaults(),
+        ...reservationHold,
         ...confirmationMetadata,
         orderId,
         orderNo: `VOICE-${orderId}`,
@@ -6529,6 +7530,26 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         createdAt: nowIso,
         updatedAt: nowIso,
       };
+      // The caller agreed to the ride as it was offered then, so an order on
+      // another basis needs a new summary, also when neither is by the meter.
+      // The locked catalog is read again and checked before anything else can
+      // run: the service keeps one copy for all calls, and a slower read that
+      // began before the lock can put an old record back.
+      if (checksFare) {
+        await this.domain.products?.prepareRuntimeProfileServiceProduct(
+          qualification.runtimeProfileCode,
+          qualification.serviceProductCode,
+        );
+        const refusal = fareRefusal(
+          payload,
+          this.fareBasisOf(
+            order,
+            qualification.runtimeProfileCode,
+            qualification.serviceProductCode,
+          ),
+        );
+        if (refusal) return { ok: false, ...refusal };
+      }
       if (
         rebook &&
         (!this.stillQualified(qualifyResult) ||
@@ -6760,6 +7781,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       ) {
         return {
           ok: false,
+          qualificationRejected: true,
           errorCode: "LOCATION_AMBIGUOUS",
           message:
             "Updated pickup or dropoff location still needs input or is ineligible.",
@@ -6774,36 +7796,10 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       ) {
         return {
           ok: false,
+          qualificationRejected: true,
           errorCode: "LOCATION_AMBIGUOUS",
           message:
             "pickup_point_ref is not part of the resolved pickup location's pickup plan.",
-        };
-      }
-      const changedTimingInput =
-        changes.timing && typeof changes.timing === "object"
-          ? (changes.timing as { mode?: string; pickup_at?: string })
-          : null;
-      let scheduledTimingWindow: {
-        requestedAtIso: string;
-        windowEndIso: string;
-      } | null = null;
-      if (
-        changedTimingInput?.mode === "scheduled" &&
-        changedTimingInput.pickup_at
-      ) {
-        const checkedWindow = assertValidScheduledWindowIso(
-          String(changedTimingInput.pickup_at),
-        );
-        if (!checkedWindow.ok) {
-          return {
-            ok: false,
-            errorCode: "PICKUP_NOT_SERVICEABLE",
-            message: checkedWindow.message,
-          };
-        }
-        scheduledTimingWindow = {
-          requestedAtIso: checkedWindow.requestedAtIso,
-          windowEndIso: checkedWindow.windowEndIso,
         };
       }
       // VOICE-R03-QUALIFICATION-REQUALIFY-20261210 finding 1+2: a change
@@ -6835,57 +7831,23 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           message: "Order changed concurrently before confirmation commit.",
         };
       }
-      const existingQualification = currentOrder.bookingQualification;
-      const existingRequirements = currentOrder.bookingRequirements;
-      if (!existingQualification || !existingRequirements) {
-        return {
-          ok: false,
-          errorCode: "CAPABILITY_UNAVAILABLE",
-          message:
-            "Order is missing a qualification snapshot; cannot requalify this change.",
-        };
-      }
-      const nextLuggageSize: "standard" | "oversized" | undefined =
-        changes.luggage_size === "standard" ||
-        changes.luggage_size === "oversized"
-          ? changes.luggage_size
-          : undefined;
-      const mergedRequirementsInput: Omit<
-        BookingRequirements,
-        "policyVersion" | "validationReference"
-      > = {
-        passengerCount:
-          typeof changes.passenger_count === "number"
-            ? changes.passenger_count
-            : existingRequirements.passengerCount,
-        luggageCount:
-          typeof changes.luggage_count === "number"
-            ? changes.luggage_count
-            : existingRequirements.luggageCount,
-        luggageSize: nextLuggageSize ?? existingRequirements.luggageSize,
-        requiredCapabilities: Array.isArray(changes.required_capabilities)
-          ? (changes.required_capabilities as BookingRequirements["requiredCapabilities"])
-          : existingRequirements.requiredCapabilities,
-        bookerContact: existingRequirements.bookerContact,
-        passengerContact: existingRequirements.passengerContact,
-        driverContactRole: existingRequirements.driverContactRole,
-      };
-      const mergedPickup: VoiceResolvedLocation = updatedPickup
-        ? (updatedPickup as unknown as VoiceResolvedLocation)
-        : existingQualification.pickup;
-      const mergedDropoff: VoiceResolvedLocation = updatedDropoff
-        ? (updatedDropoff as unknown as VoiceResolvedLocation)
-        : existingQualification.dropoff;
-      const mergedTimingMode: "on_demand" | "scheduled" =
-        changedTimingInput?.mode === "scheduled" ||
-        changedTimingInput?.mode === "on_demand"
-          ? changedTimingInput.mode
-          : existingQualification.timingMode;
+      const input = changeQualification(
+        currentOrder,
+        changes,
+        updatedPickup,
+        updatedDropoff,
+        proposal.payload.qualificationScope as NonNullable<
+          QualifyResolvedVoiceBookingCommand["expectedScope"]
+        >,
+      );
+      if (!input.ok) return { ...input, qualificationRejected: true };
+      const { command, scheduledTimingWindow } = input;
       const dispatched = isDispatched(currentOrder);
       const dispatchHash = proposal.payload.dispatchHash;
       // The driver may also depart between the read above and the dispatch
       // lock below, which then finds no matching assignment.
-      const invalidVehicle: UnderwayOrClosedRejection = {
+      const invalidVehicle: OrderRejection & { qualificationRejected: true } = {
+        qualificationRejected: true,
         ok: false,
         errorCode: "CAPABILITY_UNAVAILABLE",
         message: "原派車或資格已變更，原單保留，請重新核對或轉人工。",
@@ -6897,7 +7859,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         dispatched && tx
           ? await lockAssignedChange(
               currentOrder,
-              mergedTimingMode === "scheduled"
+              command.timingMode === "scheduled"
                 ? "taxi_reservation"
                 : "taxi_realtime",
               this.domain,
@@ -6905,36 +7867,16 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             )
           : null;
       if (dispatched && !assigned) return invalidVehicle;
-      const mergedRequestedAtIso =
-        mergedTimingMode === "on_demand"
-          ? new Date().toISOString()
-          : scheduledTimingWindow
-            ? scheduledTimingWindow.requestedAtIso
-            : existingQualification.requestedAt;
-      let qualifyResult: {
-        bookingRequirements: BookingRequirements;
-        bookingQualification: BookingQualification;
-      };
+      let qualifyResult;
       try {
-        qualifyResult = await this.booking!.drafts.qualifyResolved(
+        qualifyResult = await this.booking.drafts.qualifyResolved(
           sid,
-          {
-            pickup: mergedPickup,
-            dropoff: mergedDropoff,
-            timingMode: mergedTimingMode,
-            requestedAt: mergedRequestedAtIso,
-            timeZone: "Asia/Taipei",
-            requirements: mergedRequirementsInput,
-            expectedScope: proposal.payload.qualificationScope as {
-              resourceScopeId: string;
-              scopeVersion: number;
-            },
-          },
+          command,
           tx,
         );
       } catch (err) {
-        const mapped = this.mapQualificationError(err);
-        if (mapped) return mapped;
+        const mapped = this.mapChangeQualificationError(err);
+        if (mapped) return { ...mapped, qualificationRejected: true };
         throw err;
       }
       if (assigned) {
@@ -6944,13 +7886,14 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
             dispatchHash
         )
           return invalidVehicle;
-      } else if (changesVehicleNeeds(changes) || changedTimingInput) {
+      } else if (changesVehicleNeeds(changes) || changes.timing) {
         if (
           !hasBookingCapacity(await readCapacity(this.domain), qualifyResult)
         ) {
           return {
             ok: false,
             errorCode: "CAPABILITY_UNAVAILABLE",
+            qualificationRejected: true,
             message: "沒有符合修改需求的車型，原單保留，請重新核對。",
           };
         }
@@ -6971,7 +7914,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
       let updated: OwnedOrderRecord;
       let finalizeChange: (() => Promise<void>) | undefined;
-      const locked: { rejection?: UnderwayOrClosedRejection | null } = {};
+      const locked: { rejection?: OrderRejection | null } = {};
       try {
         const result = await this.domain.ownedMobility.commitVoiceOrderMutation(
           bookingRef,
@@ -6994,6 +7937,28 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                 "Order changed concurrently before confirmation commit.",
               );
             }
+            const nextReservationWindowStart = scheduledTimingWindow
+              ? scheduledTimingWindow.requestedAtIso
+              : nextQualification.timingMode === "on_demand"
+                ? null
+                : current.reservationWindowStart;
+            const nextReservationWindowEnd = scheduledTimingWindow
+              ? scheduledTimingWindow.windowEndIso
+              : nextQualification.timingMode === "on_demand"
+                ? null
+                : current.reservationWindowEnd;
+            const reservationHold = resolveVoiceReservationHold({
+              timingMode: nextQualification.timingMode,
+              reservationWindowStart: nextReservationWindowStart,
+              reservationWindowEnd: nextReservationWindowEnd,
+              existing: {
+                reservationHoldStatus: current.reservationHoldStatus,
+                reservationHoldId: current.reservationHoldId,
+                reservationHoldExpiresAt: current.reservationHoldExpiresAt,
+              },
+              dispatched: isDispatched(current),
+              timingChanged: Boolean(changes.timing),
+            });
             const nextOrder: OwnedOrderRecord = {
               ...current,
               bookingQualification: nextQualification,
@@ -7007,16 +7972,9 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
                   ? "reservation"
                   : "realtime",
               serviceProductCode: nextQualification.serviceProductCode,
-              reservationWindowStart: scheduledTimingWindow
-                ? scheduledTimingWindow.requestedAtIso
-                : nextQualification.timingMode === "on_demand"
-                  ? null
-                  : current.reservationWindowStart,
-              reservationWindowEnd: scheduledTimingWindow
-                ? scheduledTimingWindow.windowEndIso
-                : nextQualification.timingMode === "on_demand"
-                  ? null
-                  : current.reservationWindowEnd,
+              reservationWindowStart: nextReservationWindowStart,
+              reservationWindowEnd: nextReservationWindowEnd,
+              ...reservationHold,
               ...(typeof changes.passenger_instructions === "string"
                 ? { notes: changes.passenger_instructions }
                 : {}),
@@ -7031,6 +7989,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         } else {
           updated = result;
         }
+        // The driver works from the assignment and task. Both rows are still
+        // locked from the checks above, and a failure here rolls the order
+        // back with them.
+        if (assigned && tx)
+          await this.domain.ownedMobilityRepository!.updateActiveDispatchBooking(
+            tx,
+            assigned.locked.assignment!,
+            updated,
+          );
       } catch (err) {
         if (err instanceof ApiRequestError) {
           if (locked.rejection) return locked.rejection;
@@ -7163,7 +8130,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       // replacement already pins the exact status in its original hash.
       const departedSincePreview = (
         order: OwnedOrderRecord,
-      ): UnderwayOrClosedRejection | null =>
+      ): OrderRejection | null =>
         !rebook &&
         proposal.payload.journeyUnderway !== true &&
         isJourneyUnderway(order)
@@ -7255,7 +8222,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       // the row `cancelOwnedOrder` just locked, inside the same transaction
       // as the voice.session lock, so a real concurrent change is always
       // caught even when the fast check above happened to pass.
-      const locked: { rejection?: UnderwayOrClosedRejection | null } = {};
+      const locked: { rejection?: OrderRejection | null } = {};
       const verifyAggregatePrecondition = (lockedOrder: OwnedOrderRecord) => {
         locked.rejection = departedSincePreview(lockedOrder);
         if (locked.rejection) {
@@ -8614,6 +9581,59 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
     if (!pickupPlan || typeof pickupPlan !== "object") return false;
     const ref = (pickupPlan as { pickupPointRef?: unknown }).pickupPointRef;
     return ref === pickupPointRef;
+  }
+
+  private mapChangeQualificationError(err: unknown): OrderRejection | null {
+    if (!(err instanceof ApiRequestError)) return null;
+    switch (err.code) {
+      case "VOICE_QUALIFICATION_STALE":
+        return {
+          ok: false,
+          errorCode: "PROPOSAL_EXPIRED",
+          message: "通話或改單資格已變更，原單保留，請重新核對。",
+          suggestedNextActions: ["prepare_booking_change"],
+        };
+      case "VOICE_SESSION_NOT_OWNER":
+        return {
+          ok: false,
+          errorCode: "OWNER_CHANGED",
+          message: "通話控制權已變更，原單保留。",
+        };
+      case "VOICE_SERVICE_AREA_REVIEW_REQUIRED":
+        return {
+          ok: false,
+          errorCode: "PICKUP_NOT_SERVICEABLE",
+          message:
+            "目前無法在指定地點提供這趟服務，原單保留，請重新確認上下車地點。",
+          suggestedNextActions: ["resolve_location"],
+        };
+      case "VOICE_ABSOLUTE_TIME_REQUIRED":
+      case "VOICE_RESERVATION_WINDOW_INVALID":
+        return {
+          ok: false,
+          errorCode: "PICKUP_NOT_SERVICEABLE",
+          message: "請重新確認乘車時間，原單保留。",
+        };
+      case "VOICE_ADDRESS_PROVIDER_UNAVAILABLE":
+      case "VOICE_PRODUCT_HANDOFF_REQUIRED":
+      case "MULTI_TAXI_SERVICE_PRODUCT_NOT_ALLOWED":
+      case "BOOKING_REQUIREMENTS_INVALID":
+      case "BOOKING_REQUIREMENTS_UNSUPPORTED":
+        return {
+          ok: false,
+          errorCode: "CAPABILITY_UNAVAILABLE",
+          message: "無法核對改單資格，原單保留，請轉人工協助。",
+          suggestedNextActions: ["request_handoff"],
+        };
+    }
+    if (err.code.startsWith("GEO_") || err.code === "LOCATION_AMBIGUOUS")
+      return {
+        ok: false,
+        errorCode: "LOCATION_AMBIGUOUS",
+        message: "無法核對原地點，原單保留，請重新確認上下車地點。",
+        suggestedNextActions: ["resolve_location"],
+      };
+    return this.mapQualificationError(err);
   }
 
   /** Maps an `ApiRequestError` thrown by `VoiceBookingDraftService.qualifyResolved`

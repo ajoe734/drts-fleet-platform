@@ -18,13 +18,15 @@ import { statementDisplayStatus } from "@/lib/fleet-portal-statement-actions";
 import { buildFleetTheme } from "@/lib/fleet-portal-theme";
 import {
   type FleetDoc,
-  type FleetDriver,
   type FleetStatement,
   type FleetTrip,
-  type FleetVehicle,
 } from "@/lib/fleet-portal-fixtures";
 import Link from "next/link";
-import type { FleetCase } from "@/lib/fleet-portal-data.server";
+import type {
+  FleetCase,
+  FleetDriver,
+  FleetVehicle,
+} from "@/lib/fleet-portal-data.server";
 import { CaseResponseAction } from "@/app/cases/case-response-action";
 import { useTranslation } from "@/lib/i18n";
 import {
@@ -124,8 +126,20 @@ export function DriversTable({ rows }: { rows: FleetDriver[] }) {
           </CanvasPill>
         ),
     },
-    { h: t("table.trips30d"), k: "trips30", w: 90, mono: true, align: "right" },
-    { h: t("table.rating"), k: "rating", w: 70, mono: true, align: "right" },
+    {
+      h: t("table.trips30d"),
+      r: (r) => r.trips30 ?? t("table.noData"),
+      w: 90,
+      mono: true,
+      align: "right",
+    },
+    {
+      h: t("table.rating"),
+      r: (r) => r.rating ?? t("table.noData"),
+      w: 70,
+      mono: true,
+      align: "right",
+    },
   ];
   return <CanvasTable theme={theme} columns={columns} rows={rows} />;
 }
@@ -167,7 +181,9 @@ export function VehiclesTable({ rows }: { rows: FleetVehicle[] }) {
       h: t("table.inspection"),
       w: 120,
       r: (r) =>
-        r.inspection === "ok" ? (
+        r.inspection == null ? (
+          t("table.noData")
+        ) : r.inspection === "ok" ? (
           <CanvasPill theme={theme} tone="success">
             {formatFleetCodeLabel(locale, "vehicle.inspection", r.inspection)}
           </CanvasPill>

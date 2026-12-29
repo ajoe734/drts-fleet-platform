@@ -67,6 +67,23 @@ const rules = {
 
 export const FAULT_KINDS = Object.freeze(Object.keys(rules));
 
+/** The outcome of a request that the API refused because its call had ended. */
+export const REFUSED_AFTER_END = "voice_session_not_owner";
+/**
+ * Names an answer that is not the receipt again. Only the API's own refusal
+ * counts as one: its status, its code and no result. Whatever else an answer
+ * calls itself is kept for the report, under a name that no check accepts.
+ */
+export const outcomeOf = ({ statusCode, errorCode, reply }) => {
+  if (
+    statusCode === 409 &&
+    errorCode === "VOICE_SESSION_NOT_OWNER" &&
+    reply === undefined
+  )
+    return REFUSED_AFTER_END;
+  return reply?.outcome ? `unrecognised: ${reply.outcome}` : "unrecognised";
+};
+
 const id = (value) => typeof value === "string" && value.trim().length > 0;
 const nat = (value) => Number.isSafeInteger(value) && value >= 0;
 const positive = (value) => nat(value) && value > 0;
@@ -406,6 +423,8 @@ function verifiedReplay(trigger, observed, readback) {
       recovery.booking.callState !== "closed"
     );
 
+  if (closed == null) return refusedReplay(trigger, observed);
+
   if (
     !originalCheckpoint(closed, trigger) ||
     closed.atMs < fault.atMs ||
@@ -413,7 +432,7 @@ function verifiedReplay(trigger, observed, readback) {
     replay.atMs < closed.atMs ||
     replay.atMs > recovery.atMs ||
     replay.operationRef !== trigger.operationRef ||
-    replay.outcome !== "voice_session_not_owner" ||
+    replay.outcome !== REFUSED_AFTER_END ||
     !hasClosure(closed.booking) ||
     !hasClosure(recovery.booking) ||
     typeof readback?.assertHangupReplay !== "function"
@@ -433,6 +452,31 @@ function verifiedReplay(trigger, observed, readback) {
   } catch {
     return false;
   }
+}
+
+// Without a handoff the hangup itself closes the voice session. In a call without
+// a recorder no closing work follows, so there is no first closed snapshot to
+// compare. The same request has to be refused once the API was told that the
+// caller's leg has ended, and the booking has to be the one from before.
+function refusedReplay(trigger, { fault, carrierEnded, replay, recovery }) {
+  const { callState, hangup } = recovery.booking;
+  return (
+    originalCheckpoint(carrierEnded, trigger) &&
+    carrierEnded.sessionClosed === true &&
+    carrierEnded.atMs >= fault.atMs &&
+    originalCheckpoint(replay, trigger) &&
+    replay.atMs >= carrierEnded.atMs &&
+    replay.atMs <= recovery.atMs &&
+    replay.operationRef === trigger.operationRef &&
+    replay.outcome === REFUSED_AFTER_END &&
+    replay.orderId === undefined &&
+    callState === "closed" &&
+    positive(hangup?.sessionVersion) &&
+    id(hangup.eventId) &&
+    id(hangup.sourceEventId) &&
+    hangup.workId === null &&
+    hangup.completion === null
+  );
 }
 
 function acknowledged(trigger, fault, recovery) {

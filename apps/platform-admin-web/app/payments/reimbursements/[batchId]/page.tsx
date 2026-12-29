@@ -12,6 +12,7 @@ import type {
   ReimbursementItemRecord,
   RemittanceProofReadbackGrant,
   RemittanceProofRecord,
+  StepUpProof,
 } from "@drts/contracts";
 import {
   CanvasBanner as Banner,
@@ -439,12 +440,17 @@ function actionButtonLinkStyle(primary = false) {
 }
 
 export default function ReimbursementDetailPage() {
-  const client = usePlatformAdminClient();
   const params = useParams<{ batchId: string }>();
-  const { t, locale } = useTranslation();
   const batchId = Array.isArray(params.batchId)
     ? params.batchId[0]
     : params.batchId;
+  // Keep drafts, receipts and late responses local to the selected batch.
+  return <ReimbursementDetail key={batchId} batchId={batchId} />;
+}
+
+function ReimbursementDetail({ batchId }: { batchId: string }) {
+  const client = usePlatformAdminClient();
+  const { t, locale } = useTranslation();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [batch, setBatch] = useState<ReimbursementBatchRecord | null>(null);
@@ -454,9 +460,7 @@ export default function ReimbursementDetailPage() {
   const [savingAction, setSavingAction] = useState<
     "approve" | "paid" | "export" | "reconcile" | null
   >(null);
-  const [approvalKey, setApprovalKey] = useState(() =>
-    createIdempotencyKey("reimbursement-approve"),
-  );
+  const approvalAttempt = useRef<{ reason: string; key: string } | null>(null);
   const [payWithProofKey, setPayWithProofKey] = useState(() =>
     createIdempotencyKey("reimbursement-pay-with-proof"),
   );
@@ -574,21 +578,46 @@ export default function ReimbursementDetailPage() {
     setApprovalError(null);
 
     try {
+      // Retry the same approval intent with fresh proof for each request.
+      const { stepUpReference } = await client.post<StepUpProof>(
+        "/api/identity/step-up-proofs",
+        {
+          body: {
+            method: "POST",
+            path: `/api/reimbursements/${encodeURIComponent(batch.batchId)}/approve`,
+          },
+        },
+      );
+      if (!stepUpReference?.trim()) {
+        throw new Error("STEP_UP_REQUIRED");
+      }
+      if (approvalAttempt.current?.reason !== reason) {
+        approvalAttempt.current = {
+          reason,
+          key: createIdempotencyKey("reimbursement-approve"),
+        };
+      }
       const nextBatch = await client.approveReimbursementBatch(
         batch.batchId,
         {
           statementId: batch.statementId,
+          approvalReason: reason,
         },
         {
-          idempotencyKey: approvalKey,
+          idempotencyKey: approvalAttempt.current.key,
+          headers: { "x-drts-step-up-reference": stepUpReference },
         },
       );
       setBatch(nextBatch);
       setApprovalReceipt(
-        t("payments.reimbursements.detail.approvalRecorded", { reason }),
+        nextBatch.approvalReason
+          ? t("payments.reimbursements.detail.approvalRecorded", {
+              reason: nextBatch.approvalReason,
+            })
+          : null,
       );
       setApproveReason("");
-      setApprovalKey(createIdempotencyKey("reimbursement-approve"));
+      approvalAttempt.current = null;
     } catch (nextError: any) {
       setApprovalError(nextError?.message ?? String(nextError));
     } finally {
@@ -1028,11 +1057,22 @@ export default function ReimbursementDetailPage() {
                   {t("payments.reimbursements.detail.approvalReason")}
                 </span>
                 <textarea
-                  value={approveReason}
+                  value={
+                    batch.approvedAt
+                      ? (batch.approvalReason ?? "")
+                      : approveReason
+                  }
+                  readOnly={
+                    Boolean(batch.approvedAt) || savingAction === "approve"
+                  }
                   onChange={(event) => setApproveReason(event.target.value)}
-                  placeholder={t(
-                    "payments.reimbursements.detail.approvalReasonPlaceholder",
-                  )}
+                  placeholder={
+                    batch.approvedAt
+                      ? "—"
+                      : t(
+                          "payments.reimbursements.detail.approvalReasonPlaceholder",
+                        )
+                  }
                   style={textAreaStyle}
                 />
               </label>
