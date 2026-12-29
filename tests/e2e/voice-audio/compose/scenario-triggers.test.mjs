@@ -22,6 +22,7 @@ import {
   createScenarioCall,
   loadScenarioTriggers,
   prepareScenario,
+  reservedSeat,
   scenarioGaps,
   triggerApi,
   triggerObservations,
@@ -202,6 +203,7 @@ async function phone(id, options = {}) {
   const dialog = createScenarioCall(ctx, {
     signal: controller.signal,
     timeoutMs: 5000,
+    expectedSession: options.expectedSession,
     handoff: { queueId: "queue", ringTimeoutMs: 20000 },
     makeUa({ onFrame, playbackAssets }) {
       assert.deepEqual(playbackAssets, ctx.library.playbackAssets);
@@ -429,6 +431,32 @@ function external() {
   return { feeds, listeners };
 }
 
+test("a different database session cannot release the first clip", async () => {
+  const h = await phone("VA-H06", {
+    expectedSession: () => digestBytes("unrelated"),
+  });
+  const stopped = assert.rejects(h.trigger.done, /foreign_trigger_command/u);
+  await h.admit();
+  await stopped;
+  assert.deepEqual(h.sent, []);
+});
+
+test("a synchronous feed error releases subscriptions before any call is placed", async (t) => {
+  const fixture = await fixtureLibrary(t);
+  const { feeds, listeners } = external();
+  let released = 0;
+  feeds.proposal_expiry_staged = ({ error }) => {
+    error();
+    return () => released++;
+  };
+  const h = await phone("VA-R06", { library: fixture, feeds });
+  assert.equal((await h.trigger.done).reason, "source_error");
+  assert.equal(released, 1);
+  assert.equal(listeners.size, 0);
+  assert.equal(h.ctx.trace.dialed, false);
+  assert.equal(h.alarms.size, 0);
+});
+
 test("all six observations require the declared source and exact call, with no rewriting of event time", () => {
   const { feeds, listeners } = external();
   const messages = [];
@@ -437,20 +465,21 @@ test("all six observations require the declared source and exact call, with no r
     "this",
     feeds,
   );
-  const off = source.subscribe({
-    event: (msg) => messages.push(msg),
-    error: () => messages.push("failed"),
-  });
   for (const type of EXTERNAL_OBSERVATIONS) {
-    const sent = { type, callIdHash: "this", atMs: 11, generation: 2 };
-    listeners.get(type).event(sent);
-    assert.deepEqual(messages.pop(), sent);
-    listeners.get(type).event({ ...sent, callIdHash: "other" });
-    assert.equal(messages.pop(), "failed");
-    listeners.get(type).event({ ...sent, type: "another" });
-    assert.equal(messages.pop(), "failed");
+    for (const wrong of [{ callIdHash: "other" }, { type: "another" }]) {
+      const off = source.subscribe({
+        event: (msg) => messages.push(msg),
+        error: () => messages.push("failed"),
+      });
+      const sent = { type, callIdHash: "this", atMs: 11, generation: 2 };
+      listeners.get(type).event(sent);
+      assert.deepEqual(messages.pop(), sent);
+      listeners.get(type).event({ ...sent, ...wrong });
+      assert.equal(messages.pop(), "failed");
+      assert.equal(listeners.size, 0);
+      off();
+    }
   }
-  off();
   assert.equal(listeners.size, 0);
 });
 
@@ -724,4 +753,41 @@ test("isolated acceptance rejects a spliced H06 attempt, different session, swap
       /trigger_(playback|transfer)_mismatch/u,
     );
   }
+});
+
+test("only the operator channel reserved for this caller can be separated from inbound ARI events", () => {
+  const event = {
+    type: "StasisStart",
+    args: ["drts-handoff", "s", "seat"],
+    channel: { id: "seat", name: "PJSIP/local-000000af" },
+  };
+  const reservation = {
+    voice_session_id: "s",
+    carrier_channel_id: "carrier",
+    agent_id: "agent",
+    endpoint_name: "local",
+    agent_channel_id: "seat",
+  };
+  const bound = (message, seat) =>
+    reservedSeat(
+      message,
+      seat,
+      { voiceSessionId: "s" },
+      { agentEndpoint: "local", agentId: "agent" },
+      "carrier",
+    );
+  assert.equal(bound(event, reservation), true);
+  assert.equal(bound({ ...event, args: [] }, reservation), false);
+  for (const key of Object.keys(reservation)) {
+    assert.throws(
+      () => bound(event, { ...reservation, [key]: "other" }),
+      /foreign_trigger_seat/u,
+    );
+  }
+  assert.throws(
+    () =>
+      bound({ ...event, args: ["drts-handoff", "other", "seat"] }, reservation),
+    /foreign_trigger_seat/u,
+  );
+  assert.throws(() => bound(event, undefined), /foreign_trigger_seat/u);
 });

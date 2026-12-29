@@ -59,20 +59,33 @@ export function triggerObservations(plan, callIdHash, feeds) {
     provides,
     subscribe({ event, error }) {
       const off = [];
+      let stopped = false;
       const release = () => {
+        stopped = true;
         for (const remove of off.splice(0).reverse()) remove();
+      };
+      const stop = () => {
+        if (stopped) return;
+        release();
+        error();
       };
       try {
         for (const type of provides) {
           const remove = feeds[type]({
+            callIdHash,
             event(value) {
+              if (stopped) return;
               if (value?.type !== type || value.callIdHash !== callIdHash)
-                return error();
+                return stop();
               event(value);
             },
-            error,
+            error: stop,
           });
           check(typeof remove === "function", "invalid_trigger_subscription");
+          if (stopped) {
+            remove();
+            break;
+          }
           off.push(remove);
         }
         return release;
@@ -184,6 +197,7 @@ export function createScenarioCall(
     directory,
     signal,
     handoff,
+    expectedSession,
     readReceipt,
     readPendingBooking,
     judge,
@@ -262,6 +276,19 @@ export function createScenarioCall(
   });
   function healthy() {
     const d = line.diagnostics();
+    if (
+      d.failure ||
+      d.foreign.ari ||
+      d.foreign.voiceApi ||
+      d.unmatchedTools.length ||
+      d.missing.length
+    )
+      trace.sourceError = {
+        foreign: d.foreign,
+        unmatched: d.unmatchedTools.map((t) => t.name),
+        missing: d.missing,
+        failure: d.failure,
+      };
     check(
       !d.failure &&
         !d.foreign.ari &&
@@ -290,6 +317,7 @@ export function createScenarioCall(
         check(
           !stopped &&
             command.callIdHash === callIdHash &&
+            (!expectedSession || command.sessionIdHash === expectedSession()) &&
             command.case_id === plan.case_id,
           "foreign_trigger_command",
         );
@@ -361,6 +389,37 @@ export async function auditScenario(context, result, readers) {
   );
 }
 
+// The Worker creates a second PJSIP leg before dialing the operator. Only
+// the channel reserved by this session's API may be a seat rather than a
+// second inbound call. It may never publish caller events.
+export function reservedSeat(event, reservation, proof, fixture, carrier) {
+  const { channel, args } = event;
+  if (event.type !== "StasisStart" || args?.[0] !== "drts-handoff")
+    return false;
+  const prefix = "PJSIP/" + fixture.agentEndpoint + "-";
+  check(
+    reservation &&
+      proof &&
+      carrier &&
+      channel?.id &&
+      reservation.voice_session_id === proof.voiceSessionId &&
+      reservation.carrier_channel_id === carrier &&
+      reservation.agent_id === fixture.agentId &&
+      reservation.endpoint_name === fixture.agentEndpoint &&
+      reservation.agent_channel_id === channel.id &&
+      channel.id !== carrier &&
+      channel.name?.startsWith(prefix) &&
+      /^[a-f0-9]{8}$/u.test(channel.name.slice(prefix.length)) &&
+      isDeepStrictEqual(args, [
+        "drts-handoff",
+        proof.voiceSessionId,
+        channel.id,
+      ]),
+    "foreign_trigger_seat",
+  );
+  return true;
+}
+
 // Observe the Worker's actual exchanges through the existing SHA-checking
 // proxy. Only a confirmed operation may be held. The independent PG read
 // and same-dialog BYE must both finish before R09 releases its response.
@@ -374,7 +433,7 @@ export function triggerApi({
   onFailure,
 }) {
   const { plan, hashId, trace } = context;
-  let resend;
+  let resend, reservation;
   async function observe(url, request, forward) {
     let reply;
     const tool =
@@ -386,6 +445,29 @@ export function triggerApi({
     let lost = false;
     const through = line.observeFetch(async () => {
       reply = await forward();
+      if (
+        url.endsWith("/pbx-handoff-reservation") &&
+        reply.statusCode >= 200 &&
+        reply.statusCode < 300
+      ) {
+        const seat = JSON.parse(reply.body).data?.reservation;
+        if (seat) {
+          const body = JSON.parse(request.body);
+          check(
+            !reservation &&
+              seat.agent_channel_id &&
+              seat.agent_channel_id === body.agentChannelId &&
+              seat.carrier_channel_id === body.carrierChannelId &&
+              url.endsWith(
+                "/sessions/" +
+                  encodeURIComponent(seat.voice_session_id) +
+                  "/pbx-handoff-reservation",
+              ),
+            "unbound_trigger_seat",
+          );
+          reservation = seat;
+        }
+      }
       if (confirmation && reply.statusCode >= 200 && reply.statusCode < 300) {
         check(!resend, "second_trigger_confirmation");
         const row = await readCall();
@@ -455,6 +537,7 @@ export function triggerApi({
   }
   return {
     observe,
+    reservation: () => reservation,
     async replay() {
       const once = resend;
       resend = undefined;

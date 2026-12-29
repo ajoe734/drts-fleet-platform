@@ -2398,7 +2398,8 @@ async function observeTransfer({
   await wait(() => seat.seen("ringing"), "missing_trigger_ring");
   const ringing = await read();
   requireCheck(
-    ringing.status === "bridging" &&
+    trace.seatChannel &&
+      ringing.status === "bridging" &&
       ringing.assignedAgentId === fixture.agentId &&
       reserved.ownerIdHash === hashId("owner", fixture.agentId) &&
       reserved.attemptIdHash ===
@@ -2453,11 +2454,15 @@ async function runTriggerDialog({
   baseline,
   signal,
 }) {
-  const { createScenarioCall, auditScenario, triggerApi, triggerReaders } =
-    await import("./scenario-triggers.mjs");
+  const {
+    createScenarioCall,
+    auditScenario,
+    triggerApi,
+    triggerReaders,
+    reservedSeat,
+  } = await import("./scenario-triggers.mjs");
   const { startSeat } = await import("../scenario/api-seat.mjs");
   const { matchesHeardNoticeAudio } = await import("../scenario/ua-caller.mjs");
-  const { triggerText } = await import("../scenario/audio-triggers.mjs");
   const { plan, clock, callId, hashId, trace } = context;
   const transfer = ["VA-H06", "VA-H07"].includes(plan.case_id);
   const root = directory + "/" + plan.case_id;
@@ -2466,6 +2471,7 @@ async function runTriggerDialog({
   const events = [];
   const controller = new AbortController();
   const active = AbortSignal.any([signal, controller.signal]);
+  const { rtp } = loopbackCallerPorts(0);
   const [notice, disclosure] = Array.from(
     current.notices,
     ([sha256, audio]) => ({ sha256, audio }),
@@ -2496,6 +2502,7 @@ async function runTriggerDialog({
           !current.gap && !peer?.state.failed && !failed,
           "trigger_interrupted",
         );
+        dialog.healthy();
         return read();
       },
       code,
@@ -2522,6 +2529,7 @@ async function runTriggerDialog({
   const dialog = createScenarioCall(context, {
     directory: root,
     signal: active,
+    expectedSession: () => hashId("session", proof.disclosure.voiceSessionId),
     handoff: { queueId: fixture.handoffQueueTarget, ringTimeoutMs: 20_000 },
     async readReceipt({
       sessionId,
@@ -2566,8 +2574,30 @@ async function runTriggerDialog({
       "active_trigger_line",
     );
     current.triggerAri = (text) => {
-      events.push(JSON.parse(text));
-      line.observeAri(text);
+      try {
+        const event = JSON.parse(text);
+        events.push(event);
+        if (
+          reservedSeat(
+            event,
+            api?.reservation(),
+            proof?.disclosure,
+            fixture,
+            links?.caller,
+          )
+        ) {
+          requireCheck(
+            transfer && event.asterisk_id === ENTITY_ID && !trace.seatChannel,
+            "unexpected_trigger_seat",
+          );
+          trace.seatChannel = hashId("channel", event.channel.id);
+        } else {
+          line.observeAri(text);
+          dialog.healthy();
+        }
+      } catch (error) {
+        fail(error);
+      }
     };
     detach = current.observer.onVoice((...input) => api.observe(...input));
     detachDisclosure = current.observer.onDisclosure(async (exchange) => {
@@ -2600,10 +2630,7 @@ async function runTriggerDialog({
       hasDisclosure: () => Boolean(proof),
       key: current.workerEnv.VOICE_MEDIA_INTERNAL_KEY,
       profile,
-      clips: clips.map((c, i) => ({
-        ...c,
-        text: triggerText(plan.turns[i]?.source ?? plan.detour.source),
-      })),
+      clips,
       script: plan.ending
         ? {
             request: plan.turns[0].key,
@@ -2663,7 +2690,18 @@ async function runTriggerDialog({
       onFailure: fail,
     });
     // Observe rejections even when setup fails before the next await.
-    trigger.done.catch(fail);
+    trigger.done.then((result) => {
+      trace.reason = result.reason;
+      trace.gaps = result.gaps;
+      if (result.reason !== "triggers_complete" || result.rejections.length) {
+        trace.rejections = result.rejections.map((r) => r.code);
+        fail(
+          Object.assign(Error("trigger_incomplete"), {
+            code: "trigger_incomplete",
+          }),
+        );
+      }
+    }, fail);
     await wait(() => {
       if (events.filter((e) => e.type === "ChannelEnteredBridge").length >= 2)
         links = checkBridge(events, callId);
@@ -2677,8 +2715,7 @@ async function runTriggerDialog({
           baseline.audioProfile,
         ) &&
         packets.some(
-          (p) =>
-            p.to === 16000 && decodeRtpPacket(p.payload)?.payloadType === 0,
+          (p) => p.to === rtp && decodeRtpPacket(p.payload)?.payloadType === 0,
         )
       );
     }, "trigger_no_rtp");
@@ -2735,12 +2772,7 @@ async function runTriggerDialog({
         wait,
       });
     const result = await trigger.done;
-    trace.reason = result.reason;
-    trace.gaps = result.gaps;
-    requireCheck(
-      result.reason === "triggers_complete" && !result.rejections.length,
-      "trigger_incomplete",
-    );
+    active.throwIfAborted();
     await wait(
       () =>
         line.diagnostics().played.length ===
@@ -2782,6 +2814,43 @@ async function runTriggerDialog({
     trace.callerPackets = captured.caller.packets;
     trace.byeMs = captured.endedMs - captured.inviteMs;
     dialog.played(result);
+    async function readRecording() {
+      const state = await wait(async () => {
+        const s = await modules.readSettlement(run, session);
+        return s.report.recording === "completed" && s;
+      }, "missing_trigger_archive");
+      requireCheck(
+        state.legId === proof.disclosure.carrierLegId &&
+          state.evidenceRef &&
+          !state.report.recording_error &&
+          (!plan.ending || state.report.order_bound === true),
+        "foreign_trigger_archive",
+      );
+      const journal = await new modules.VoiceBookingRepository(
+        run.database,
+      ).readRecordingContinuation(session);
+      const { endedAt, endMs } = journal.find(
+        (e) => e.kind === "closure",
+      ).payload;
+      const close = {
+        voiceSessionId: session,
+        pbxCarrierLegId: state.legId,
+        endedAt,
+        endMs,
+      };
+      trace.recording = await readPairedRecording({
+        modules,
+        objects: current.recordingStore.objects,
+        journal,
+        brandId: fixture.brandId,
+        disclosure: proof.disclosure,
+        audio: disclosure.audio,
+        recordingRefSha256: digestBytes(state.evidenceRef),
+        closureSha256: digestBytes(JSON.stringify(close)),
+      });
+      return { callIdHash: line.callIdHash, archived: true };
+    }
+    if (transfer) await readRecording();
     if (plan.ending) {
       const readers = triggerReaders({
         context,
@@ -2796,49 +2865,12 @@ async function runTriggerDialog({
         async readMediaStop() {
           const packets = readUdpDatagrams(bytes);
           return {
-            lastCallerMs:
-              packets.findLast((d) => d.from === 16000)?.atUs / 1000,
-            lastAssistantMs:
-              packets.findLast((d) => d.to === 16000)?.atUs / 1000,
+            lastCallerMs: packets.findLast((d) => d.from === rtp)?.atUs / 1000,
+            lastAssistantMs: packets.findLast((d) => d.to === rtp)?.atUs / 1000,
             byeMs: readCall(bytes, 0).byeUs / 1000,
           };
         },
-        async readRecording() {
-          const state = await wait(async () => {
-            const s = await modules.readSettlement(run, session);
-            return s.report.recording === "completed" && s;
-          }, "missing_trigger_archive");
-          requireCheck(
-            state.legId === proof.disclosure.carrierLegId &&
-              state.evidenceRef &&
-              !state.report.recording_error &&
-              state.report.order_bound === true,
-            "foreign_trigger_archive",
-          );
-          const journal = await new modules.VoiceBookingRepository(
-            run.database,
-          ).readRecordingContinuation(session);
-          const { endedAt, endMs } = journal.find(
-            (e) => e.kind === "closure",
-          ).payload;
-          const close = {
-            voiceSessionId: session,
-            pbxCarrierLegId: state.legId,
-            endedAt,
-            endMs,
-          };
-          trace.recording = await readPairedRecording({
-            modules,
-            objects: current.recordingStore.objects,
-            journal,
-            brandId: fixture.brandId,
-            disclosure: proof.disclosure,
-            audio: disclosure.audio,
-            recordingRefSha256: digestBytes(state.evidenceRef),
-            closureSha256: digestBytes(JSON.stringify(close)),
-          });
-          return { callIdHash: line.callIdHash, archived: true };
-        },
+        readRecording,
       });
       await auditScenario(context, result, readers);
     } else
