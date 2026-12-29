@@ -322,9 +322,12 @@ interface ExternalMediaRelease extends ExternalMediaRef {
  * still come: the call or cleanup it belongs to may not have started yet. */
 interface AnsweredChannel extends ExternalMediaRef {
   channel: CarrierChannelIdentity;
-  /** It was known before PBX was asked, and PBX named another one or none.
-   * Otherwise PBX named it as the holder. */
+  /** PBX destroyed it, or named another one or none although this one was known
+   * before PBX was asked. Otherwise PBX named it as the holder, or did not say
+   * whether it hung it up. */
   lost: boolean;
+  /** PBX, when asked about it, named it as the holder. */
+  confirmed: boolean;
   expiresAt: number;
 }
 
@@ -4813,20 +4816,28 @@ export class StasisCallController extends EventEmitter {
     );
   }
 
-  /** A live call on another node has this id, or will. ARI does not tell which
-   * node it asks, so a request by this id can reach that call's channel. */
-  private isHeldOnOtherNode(held: HeldChannel): boolean {
+  /** A live call has, or gets, this id on another node, or the PBX that is asked
+   * turned out to be another node. A request by this id would not reach `held`,
+   * but whoever has the id there. */
+  private isOnOtherNode(held: HeldChannel): boolean {
     const { channelId } = held;
     const caller = this.calls.get(channelId)?.caller;
-    return [
-      ...(caller ? [caller] : []),
-      ...this.liveExternalMedia(channelId),
-      ...this.namedMeanwhile(),
-    ].some(
-      (other) =>
-        other.channelId === channelId &&
-        !isSameNode(other, held) &&
-        this.toldLost(other) !== true,
+    return (
+      [
+        ...(caller ? [caller] : []),
+        ...this.liveExternalMedia(channelId),
+        ...this.namedMeanwhile(),
+      ].some(
+        (other) =>
+          other.channelId === channelId &&
+          !isSameNode(other, held) &&
+          // Named in an answer about a channel of that node.
+          !isSameChannel(other.channel, held.channel) &&
+          this.toldLost(other) !== true,
+      ) ||
+      this.answeredUnder(channelId).some(
+        (answered) => answered.confirmed && !isSameNode(answered, held),
+      )
     );
   }
 
@@ -4843,7 +4854,12 @@ export class StasisCallController extends EventEmitter {
     const { channelId, asteriskId } = asked[0]!;
     if (holder) {
       const channel = this.channelIdentity(holder);
-      this.recordAnswer({ channelId, asteriskId, channel }, false);
+      this.recordAnswer(
+        { channelId, asteriskId, channel },
+        false,
+        // Another one can be on another node than those that were asked about.
+        asked.some((ref) => isSameChannel(ref.channel, channel)),
+      );
     }
     this.noteLost(
       asked,
@@ -4894,18 +4910,20 @@ export class StasisCallController extends EventEmitter {
   private recordAnswer(
     { channelId, channel, asteriskId }: ExternalMediaRef,
     lost: boolean,
+    confirmed = false,
   ): void {
     if (!channel) return;
     const now = Date.now();
     const key = this.nodeChannelKey({ channelId, channel, asteriskId });
-    // Final: an answer that names it again is older.
-    const wasLost = this.answeredChannels.get(key)?.lost === true;
+    const earlier = this.answeredChannels.get(key);
     this.answeredChannels.delete(key);
     this.answeredChannels.set(key, {
       channelId,
       channel: { ...channel },
       asteriskId,
-      lost: lost || wasLost,
+      // Final: an answer that names it again is older.
+      lost: lost || earlier?.lost === true,
+      confirmed: confirmed || earlier?.confirmed === true,
       expiresAt: now + ENDED_CARRIER_CHANNEL_TTL_MS,
     });
     for (const [oldKey, { expiresAt }] of this.answeredChannels) {
@@ -5396,13 +5414,13 @@ export class StasisCallController extends EventEmitter {
   }
 
   /** Another channel may have this id now: PBX named one, or it created a media
-   * leg whose id it has not told. Or PBX never confirmed this one, and a live
-   * call on another node has the id. */
+   * leg whose id it has not told. Or PBX never confirmed this one, which is on
+   * another node than the one that is asked. */
   private isKnownReplaced(held: HeldChannel): boolean {
     return (
       held.claimed === true ||
       (held.late === true && this.unnamedMediaRequests().length > 0) ||
-      (!held.confirmed && this.isHeldOnOtherNode(held))
+      (!held.confirmed && this.isOnOtherNode(held))
     );
   }
 
