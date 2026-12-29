@@ -120,7 +120,15 @@ function fixture(layout = [["cmn_tw_mandarin", 2, 1]]) {
   };
 }
 
-test("one batch checks each exact generation and complete grant, releasing only five aggregate rows", async () => {
+function assertSilent(t) {
+  const logs = ["log", "info", "warn", "error", "debug"].map((key) =>
+    t.mock.method(console, key, () => {}),
+  );
+  t.after(() => assert.ok(logs.every((log) => log.mock.callCount() === 0)));
+}
+
+test("one batch checks each exact generation and complete grant, releasing only five aggregate rows", async (t) => {
+  assertSilent(t);
   const f = fixture(minima);
   const result = await f.run();
   assert.deepEqual(result, {
@@ -275,6 +283,15 @@ test("an intact receipt with the wrong claims cannot reach the registry or audio
   assert.deepEqual(f.events, ["json"]);
 });
 
+test("missing proof or withdrawn manifest rights reject the whole batch before I/O", async () => {
+  for (const change of [{ consent_evidence: null }, { status: "withdrawn" }]) {
+    const f = fixture();
+    Object.assign(f.rows.at(-1).rights, change);
+    assert.deepEqual(await f.run(), failure("invalid_corpus"));
+    assert.deepEqual(f.events, []);
+  }
+});
+
 test("revocation and non-boolean registry replies authorize zero audio reads", async () => {
   for (const reply of [false, undefined, null, "true", 1, { granted: true }]) {
     const f = fixture();
@@ -307,6 +324,24 @@ test("recheck even the same speaker on the next segment, with no partial result 
   assert.deepEqual(f.checks, f.expectedChecks.slice(0, 2));
 });
 
+test("a revoked tuning grant after 130 valid holdout grants still discards all counts", async (t) => {
+  assertSilent(t);
+  const f = fixture(minima);
+  const result = await f.run({
+    isConsentCurrent: async (ref, claims) => {
+      await f.dependencies.isConsentCurrent(ref, claims);
+      return claims.partition !== "dev_tuning";
+    },
+  });
+  assert.deepEqual(result, failure("human_consent_not_current"));
+  assert.deepEqual(f.checks, f.expectedChecks);
+  assert.deepEqual(f.events, [
+    ...f.rows.slice(0, 130).flatMap(() => sequence),
+    "json",
+    "registry",
+  ]);
+});
+
 for (const [method, code, expectedEvents] of [
   ["getObjectVersion", "asset_unavailable", ["json"]],
   ["isConsentCurrent", "consent_registry_unavailable", ["json", "registry"]],
@@ -333,9 +368,7 @@ for (const [method, code, expectedEvents] of [
     },
   );
   test(`${method} errors are neither returned nor logged`, async (t) => {
-    const logs = ["log", "info", "warn", "error", "debug"].map((key) =>
-      t.mock.method(console, key, () => {}),
-    );
+    assertSilent(t);
     const f = fixture();
     const error = new Error(JSON.stringify(f.rows[0]));
     for (const fail of [
@@ -353,7 +386,6 @@ for (const [method, code, expectedEvents] of [
       assert.deepEqual(result, failure(code));
       assert.deepEqual(f.events.splice(0), expectedEvents);
     }
-    assert.ok(logs.every((log) => log.mock.callCount() === 0));
   });
 }
 
