@@ -3,6 +3,7 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  readFile,
   rm,
   symlink,
   writeFile,
@@ -13,6 +14,7 @@ import { test } from "node:test";
 import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import {
   artifactRef,
+  caseShape,
   DETERMINISTIC,
   digestBytes,
   fixtureFor,
@@ -21,6 +23,8 @@ import {
   manifestBytes,
   manifestSha256,
   providerInputDeliveryProjection,
+  runShape,
+  scopeShape,
   STAGES,
   VERSION,
 } from "./format.mjs";
@@ -280,7 +284,7 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
     model: observed.provider.model,
     region: observed.provider.region,
     protocol: observed.provider.protocol,
-    profile: "fixture-profile",
+    profile: deterministic ? DETERMINISTIC : "fixture-profile",
     audioProfile: {
       codec: "PCMU",
       sampleRateHz: 8000,
@@ -2309,32 +2313,55 @@ test("VA-A01 requires consent even for a valid WAV and PCMU pair", async () => {
   );
 });
 
-test("the stored v2 media pair retains its original pins and cannot be republished", async (t) => {
+const oldClass = "D2_sip_audio_deterministic_provider";
+const oldLabel = "D2_deterministic_media_only";
+
+// Generate the original, unmodified v2 bytes outside the current publisher.
+// Re-seal every variation so a stale pin cannot mask a classification error.
+async function storedMedia(
+  t,
+  {
+    profile = DETERMINISTIC,
+    provider = "deterministic",
+    evidenceClass = oldClass,
+    evidenceLabel = oldLabel,
+  } = {},
+) {
   const root = await mkdtemp(join(tmpdir(), "voice-history-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const { bundle: fixture } = example({ deterministic: true });
   const scope = fixture.run.scope;
-  scope.profile = "media_only_deterministic";
-  scope.evidenceClass = "D2_sip_audio_deterministic_provider";
-  fixture.cases[0].evidenceLabel = "D2_deterministic_media_only";
+  Object.assign(scope, { profile, provider, evidenceClass });
+  fixture.cases[0].evidenceLabel = evidenceLabel;
   const { bundle, pins } = seal(scope, fixture.plan.cases, fixture.cases);
-  // Frozen v2 files are input fixtures, never produced by the current writer.
+  const files = [];
   for (const [kind, value] of [
     ["plans", bundle.plan],
     ["runs", bundle.run],
     ["cases", bundle.cases[0]],
   ]) {
     await mkdir(join(root, kind));
-    await writeFile(
-      join(root, kind, `${manifestSha256(value)}.json`),
-      manifestBytes(value),
-    );
+    const path = join(root, kind, `${manifestSha256(value)}.json`);
+    const bytes = manifestBytes(value);
+    await writeFile(path, bytes);
+    files.push({ path, bytes });
   }
-  const runSha = manifestSha256(bundle.run);
+  return { root, bundle, pins, files, runSha: manifestSha256(bundle.run) };
+}
+
+test("the stored v2 media pair retains its original pins and cannot be republished", async (t) => {
+  const { root, bundle, pins, files, runSha } = await storedMedia(t);
+  // The pre-migration writer at b31d3cb8eb published this VA-B01 run.
+  assert.equal(
+    runSha,
+    "d80323fa58fb1d3b4dc1ab2ac0839a2f97f58fc408ce56b9d049e0333bb905ec",
+  );
   const { summary, ...read } = await readBundle(root, runSha, pins);
   assert.deepEqual(read, bundle);
   assert.equal(summary.runSha256, runSha);
   assert.equal(summary.scopeSha256, pins.scopeSha256);
+  assert.equal(summary.planSha256, pins.planSha256);
+  assert.equal(summary.evidenceClass, oldClass);
   assert.equal(summary.mediaOnlyPasses, 1);
   assert.equal(summary.structuralLivePasses, 0);
   assert.equal(summary.livePasses, 0);
@@ -2342,11 +2369,45 @@ test("the stored v2 media pair retains its original pins and cannot be republish
     readBundle(root, runSha, { ...pins, scopeSha256: "0".repeat(64) }),
     { code: "scope_digest_mismatch" },
   );
-  await assert.rejects(publishBundle(root, bundle, pins), {
-    code: "unexpected_value",
-  });
   await assert.rejects(
-    verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
-    { code: "unexpected_value" },
+    readBundle(root, runSha, { ...pins, planSha256: "0".repeat(64) }),
+    { code: "plan_digest_mismatch" },
   );
+  // No public shape, validator, writer or artifact gate may switch to a
+  // permissive mode when callers pass a historical flag.
+  const denied = { code: "unexpected_value" };
+  assert.throws(() => scopeShape(read.run.scope, "scope", true), denied);
+  assert.throws(() => runShape(read.run, "run", true), denied);
+  assert.throws(() => caseShape(read.cases[0], "case", true), denied);
+  assert.throws(() => validateBundle(read, pins, true), denied);
+  await assert.rejects(publishBundle(root, read, pins, true), denied);
+  await assert.rejects(
+    verifyBundleArtifacts(read, pins, (uri) => artifactBytes.get(uri), true),
+    denied,
+  );
+  for (const { path, bytes } of files) {
+    assert.deepEqual(await readFile(path), bytes);
+    // Even an extra newline preserves the JSON value but violates the digest.
+    await writeFile(path, Buffer.concat([bytes, Buffer.from("\n")]));
+    await assert.rejects(readBundle(root, runSha, pins), {
+      code: "manifest_file_digest_mismatch",
+    });
+    await writeFile(path, bytes);
+  }
+});
+
+test("the v2 reader enforces reserved profiles, provider and exact class/label pairs", async (t) => {
+  for (const [change, code] of [
+    [{ profile: LIVE }, "evidence_profile_mismatch"],
+    [{ profile: oldClass }, "evidence_profile_mismatch"],
+    [{ profile: oldLabel }, "evidence_profile_mismatch"],
+    [{ provider: "gemini_live" }, "evidence_class_mismatch"],
+    [{ evidenceClass: DETERMINISTIC }, "invalid_evidence_label"],
+    [{ evidenceLabel: DETERMINISTIC }, "invalid_evidence_label"],
+    [{ evidenceLabel: LIVE }, "invalid_evidence_label"],
+    [{ evidenceClass: oldLabel, evidenceLabel: oldClass }, "unexpected_value"],
+  ]) {
+    const { root, runSha, pins } = await storedMedia(t, change);
+    await assert.rejects(readBundle(root, runSha, pins), { code });
+  }
 });

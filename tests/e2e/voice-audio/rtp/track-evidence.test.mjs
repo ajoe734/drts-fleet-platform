@@ -375,7 +375,7 @@ function deterministicBundle({ input, bytes, store, trace }) {
     runNamespaceHash,
     executionAuthorization: trace("authorization"),
     evidenceClass: DETERMINISTIC,
-    profile: "fixture-profile",
+    profile: DETERMINISTIC,
     audioProfile: {
       codec: "PCMU",
       sampleRateHz: 8000,
@@ -452,6 +452,8 @@ test("the official bundle and artifact gates accept both tracks with zero live p
   assert.equal(validateBundle(bundle, pins).mediaOnlyPasses, 1);
   const resolve = (uri) => sample.bytes.get(uri);
   const summary = await verifyBundleArtifacts(bundle, pins, resolve);
+  assert.equal(summary.evidenceClass, "media_only_deterministic");
+  assert.equal(summary.structuralLivePasses, 0);
   assert.equal(summary.mediaOnlyPasses, 1);
   assert.equal(summary.livePasses, 0);
   const { caller, assistant } = sample.input.media;

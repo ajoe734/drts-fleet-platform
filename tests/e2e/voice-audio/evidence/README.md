@@ -70,7 +70,14 @@ The SHA-256 covers sorted-key UTF-8 JSON with a trailing newline. The writer use
 | `blocked` | Concrete reason, affected stage and controlled unblock reference. Keep any executed partial observations and the corresponding failure attribution when available.                                                                            |
 | `not_run` | Case and scope identity only.                                                                                                                                                                                                                 |
 
-Use `media_only_deterministic` for the media profile, evidence class and successful case label. Of the four hosted profiles, only `D2_sip_audio_live_provider` can carry the live class. D1 unit and database profiles keep their own identifiers and receive no live credit. Only `readBundle` accepts the archived v2 deterministic class and label pair, with the original digests and zero live passes. Current publication, artifact verification and reports reject historical aliases.
+For new runs, the pass label must match the evidence class. The four hosted profiles follow the [acceptance matrix](../../../../docs/04-uat/voice-e2e-audio-simulation-acceptance-20261212.md). Other independently pinned profile identifiers keep their own scopes and must still satisfy the provider, evidence class, label and review checks.
+
+| Hosted profile                                               | Provider and observed mode                            | Evidence class and pass label |
+| ------------------------------------------------------------ | ----------------------------------------------------- | ----------------------------- |
+| `D1_contract_unit`, `D1_real_db`, `media_only_deterministic` | `deterministic` with `deterministic_media`            | `media_only_deterministic`    |
+| `D2_sip_audio_live_provider`                                 | `openai_realtime` or `gemini_live` with `native_live` | `D2_sip_audio_live_provider`  |
+
+For historical v2 audits, use `readBundle` with the original run digest and independent scope and plan pins. It verifies the original run, plan and case bytes and keeps the archived class `D2_sip_audio_deterministic_provider` with its pass label `D2_deterministic_media_only`. Both live counters stay at zero. Neither spelling is a profile. The current validator, publisher, artifact verifier and milestone report reject these archived spellings. Never rewrite or reissue the archived manifests.
 
 The denominator is the complete pinned plan, including failed, blocked and unstarted cases. The checks retain the 17 stages from UAT §6. Before authorization or budget reservation, omit those references and record the blocker. An exceeded budget or unverified usage for an executed case withholds run pass credit. The assertion and review receipts cover the applicable case-specific semantics.
 
@@ -79,7 +86,10 @@ Use `artifactRef(sha256)` to make `voice-evidence://controlled/sha256/<sha256>` 
 ## Offline verification and handoff
 
 ```sh
-timeout 20s node --test tests/e2e/voice-audio/evidence/evidence.test.mjs
+timeout 90s node --test tests/e2e/voice-audio/evidence/evidence.test.mjs \
+  tests/e2e/voice-audio/rtp/track-evidence.test.mjs \
+  tests/unit/voice-audio-report/reconcile.test.mjs \
+  tests/unit/voice-audio-report/run-report.test.mjs
 timeout 30s node_modules/.bin/eslint tests/e2e/voice-audio/evidence --max-warnings=0
 timeout 30s node_modules/.bin/prettier --check tests/e2e/voice-audio/evidence
 ```
