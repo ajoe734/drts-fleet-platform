@@ -286,6 +286,21 @@ class SupervisorTickPersistenceTests(unittest.TestCase):
         runtime._sd_notify.assert_called_once_with("WATCHDOG=1")
         self.assertIsNone(live.poll())
 
+    def change_pause_in_subprocess(self, pause: str, clear: str = "") -> None:
+        subprocess.run(
+            [sys.executable, "-c", """
+import json, sys
+from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state
+config = json.loads(sys.argv[1])
+state = load_runtime_state(config)
+if sys.argv[3]:
+    state["provider_pauses"].pop(sys.argv[3])
+state["provider_pauses"][sys.argv[2]] = {"kind": "maintenance"}
+save_runtime_state(config, state)
+""", json.dumps(self.config), pause, clear],
+            cwd=Path(__file__).resolve().parents[2], check=True, timeout=10,
+        )
+
     def test_other_process_edits_survive_cleanup_dispatch_and_sync(self) -> None:
         state = runtime_repo.default_state()
         state["workers"]["waiting"] = {
@@ -296,17 +311,7 @@ class SupervisorTickPersistenceTests(unittest.TestCase):
 
         def cleanup(_config, state):
             state["maintenance"]["worker_workspace_cleanup"]["last_attempt_at"] = self.now
-            subprocess.run(
-                [sys.executable, "-c", """
-import json, sys
-from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state
-config = json.loads(sys.argv[1])
-state = load_runtime_state(config)
-state["provider_pauses"]["a"] = {"kind": "maintenance"}
-save_runtime_state(config, state)
-""", json.dumps(self.config)],
-                cwd=Path(__file__).resolve().parents[2], check=True, timeout=10,
-            )
+            self.change_pause_in_subprocess("a")
             return False
 
         def sync(config, state):
@@ -352,25 +357,14 @@ save_runtime_state(config, state)
                 })
             return True
 
-        def launch(config, state, _report, request, *, queue_event_id, **_kwargs):
+        def launch(_config, state, _report, request, *, queue_event_id, **_kwargs):
             if queue_event_id == "deferred":
                 return False, "resource_admission:busy", None
             if queue_event_id == "failed":
                 return False, "launch failed", None
             if queue_event_id == "manual":
                 # Serialize the other process between enqueue and the delivery checkpoint.
-                subprocess.run(
-                    [sys.executable, "-c", """
-import json, sys
-from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state
-config = json.loads(sys.argv[1])
-state = load_runtime_state(config)
-state["provider_pauses"].pop("a")
-state["provider_pauses"]["b"] = {"kind": "maintenance"}
-save_runtime_state(config, state)
-""", json.dumps(config)],
-                    cwd=Path(__file__).resolve().parents[2], check=True, timeout=10,
-                )
+                self.change_pause_in_subprocess("b", clear="a")
                 rebuilt = json.loads(self.path.read_text())["queue"]["events"]
                 self.assertEqual(rebuilt["started"], {"status": "queued", "attempt_count": 0})
             run_id = "run-" + queue_event_id

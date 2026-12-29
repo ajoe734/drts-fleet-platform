@@ -194,7 +194,7 @@ class SupervisorTickRunner:
             key: deepcopy(worker)
             for key, worker in state["workers"].items() if is_terminal_worker(worker)
         }
-        before_delivery = None
+        delivery_checkpoint: tuple[dict[str, Any], dict[str, Any]] | None = None
 
         def reload_snapshot() -> dict[str, Any]:
             latest = self.ports.load_runtime_state(config)
@@ -208,11 +208,12 @@ class SupervisorTickRunner:
                     latest["workers"][key] = deepcopy(worker)
             # A writer can read before the delivery checkpoint and save during
             # sync. Replay its edits on the committed lease, even on failure.
-            if (before_delivery is not None
-                    and latest["supervisor"].get("tick") != baseline["supervisor"]["tick"]):
-                committed = deepcopy(baseline)
-                _apply_external_changes(committed, before_delivery, latest)
-                return committed
+            if delivery_checkpoint is not None:
+                before, committed = delivery_checkpoint
+                if latest["supervisor"].get("tick") != committed["supervisor"]["tick"]:
+                    recovered = deepcopy(committed)
+                    _apply_external_changes(recovered, before, latest)
+                    return recovered
             return latest
 
         try:
@@ -260,8 +261,9 @@ class SupervisorTickRunner:
                 )
                 if not self._save(config, state, options):
                     return TickResult(changed, False, plan.focus_mode, plan.phases[:-1])
-                before_delivery = baseline
-                revision, baseline = _runtime_revision(config), deepcopy(state)
+                committed = deepcopy(state)
+                delivery_checkpoint = baseline, committed
+                revision, baseline = _runtime_revision(config), committed
             changed = self.ports.sync_github_bus(config, state) or changed
             refresh()
             self._trim_history(config, state)
