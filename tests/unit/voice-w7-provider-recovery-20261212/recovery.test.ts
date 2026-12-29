@@ -1489,6 +1489,139 @@ const firstSearch = {
   description: "Station",
 };
 
+it.each([
+  ["prepare_booking", booking("next")],
+  [
+    "prepare_booking_change",
+    {
+      task_ref: "next",
+      booking_ref: "order",
+      changes: { passenger_count: 2 },
+    },
+  ],
+  ["prepare_booking_cancellation", { task_ref: "next", booking_ref: "order" }],
+  ["resolve_location", firstSearch],
+] as const)(
+  "pre-snapshot recovery never replays %s after a lost first reply",
+  async (name, args) => {
+    const f = await setup("openai_realtime", beforeFirstSnapshot());
+    const d = domain(f);
+    f.store.execute = d.throughGateway;
+    const gate = holdToolReply(f, "pending");
+    const first = f.wires[0]!;
+    first.ready();
+    first.start("initial");
+    first.propose("initial", "pending", name, args);
+    first.propose("initial", "queued", "resolve_location", firstSearch);
+    await tick();
+    const search = name === "resolve_location";
+    expect(d.locations.size).toBe(Number(search));
+    expect(d.proposals.size).toBe(Number(!search));
+    expect(first.outputs()).toEqual([]);
+    expect(f.store.snapshot).toBeNull();
+    const reads = f.store.reads;
+    first.close();
+    await tick(250);
+    const next = f.wires[1]!;
+    next.ready();
+    await tick();
+    expect(f.store.reads).toBe(reads + 1);
+    expect(f.adapter.isTerminated()).toBe(true);
+    gate.release();
+    await tick();
+    expect(next.sent).toHaveLength(1);
+    expect(first.outputs()).toEqual([]);
+    expect(f.calls.map((c) => c.toolCall.name)).toEqual([name]);
+    expect(d.locations.size).toBe(Number(search));
+    expect(d.rows.size).toBe(Number(!search));
+    expect(d.confirmations.size).toBe(0);
+    expect(f.store.writes).toEqual([]);
+  },
+);
+
+it.each([
+  ["present_confirmation", { proposal_ref: "old-proposal" }],
+  [
+    "respond_to_confirmation",
+    { proposal_ref: "old-proposal", decision: "confirm" },
+  ],
+  [
+    "request_handoff",
+    {
+      initiated_by: "customer_request",
+      reason_summary: "agent",
+      customer_goal: "change ride",
+    },
+  ],
+] as const)(
+  "pre-snapshot recovery refuses an outstanding %s without a preparation lookup",
+  async (name, args) => {
+    const f = await setup("openai_realtime", beforeFirstSnapshot(2));
+    const gate = deferred();
+    onTestFinished(gate.release);
+    const execute = f.api.executeToolCall.bind(f.api);
+    vi.spyOn(f.api, "executeToolCall").mockImplementationOnce(
+      async (...input) => {
+        const result = await execute(...input);
+        await gate.ready;
+        return result;
+      },
+    );
+    const first = f.wires[0]!;
+    first.ready();
+    first.start("initial");
+    first.propose("initial", "one", name, args);
+    await tick();
+    expect(f.calls.map((c) => c.toolCall.name)).toEqual([name]);
+    first.close();
+    await tick(250);
+    const next = f.wires[1]!;
+    next.ready();
+    await tick();
+    gate.release();
+    await tick();
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(f.store.reads).toBe(1);
+    expect(f.calls).toHaveLength(1);
+    expect(first.outputs()).toEqual([]);
+    expect(next.sent).toHaveLength(1);
+    expect(f.playReadback).not.toHaveBeenCalled();
+    expect(f.store.writes).toEqual([]);
+  },
+);
+
+it.each(["saved task", "receipt only"] as const)(
+  "pre-snapshot recovery rejects a missing snapshot after a %s",
+  async (history) => {
+    const f = await setup("openai_realtime", beforeFirstSnapshot(2));
+    const first = f.wires[0]!;
+    first.ready();
+    first.start("initial");
+    if (history === "saved task")
+      first.propose("initial", "one", "prepare_booking", booking("next"));
+    else
+      first.propose("initial", "one", "get_operation_status", {
+        operation_ref: "op1",
+      });
+    await tick();
+    expect(first.outputs()).toEqual([["one", "ok"]]);
+    const writes = Number(history === "saved task");
+    expect(f.store.writes).toHaveLength(writes);
+    expect(f.store.snapshot !== null).toBe(Boolean(writes));
+    f.store.snapshot = null;
+    first.close();
+    await tick(250);
+    const next = f.wires[1]!;
+    next.ready();
+    await tick();
+    expect(f.store.reads).toBe(writes + 1);
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(next.sent).toHaveLength(1);
+    expect(f.calls).toHaveLength(1);
+    expect(f.store.writes).toHaveLength(writes);
+  },
+);
+
 it("pre-snapshot recovery fences both retired wires and saves only the new search", async () => {
   const f = await setup("openai_realtime", beforeFirstSnapshot());
   const d = domain(f);
