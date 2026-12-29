@@ -689,7 +689,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
       }
 
       it(
-        "no longer grants the fleet role after remove, also after a restart",
+        "denies invited fleet staff login after role removal, including after a restart",
         async () => {
           const instance = await startInstance();
           const reviewer = await seedReviewer(instance);
@@ -738,11 +738,11 @@ describe.skipIf(!process.env.DATABASE_URL)(
             ),
           ).toMatchObject({ acceptedAt: null, revokedAt: expect.any(String) });
           for (const target of [instance, await startInstance()]) {
-            const session = await login(target);
-            expect(session.roles).not.toContain("fleet_partner_admin");
-            expect(
-              session.scopes.filter((scope) => scope.startsWith("fleet:")),
-            ).toEqual([]);
+            expect(await refusal(login(target))).toMatchObject({
+              refused: true,
+              status: 403,
+              code: "IAM_MEMBERSHIP_NOT_ACTIVE",
+            });
           }
         },
         TIMEOUT_MS,
