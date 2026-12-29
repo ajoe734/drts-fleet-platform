@@ -261,11 +261,7 @@ function setup() {
       ),
     executeToolCall: (proposal, callId, signal, meta) =>
       execute(SESSION, proposal, callId, signal, meta),
-    playConfirmationReadback: async () => ({
-      completed: true,
-      armed: false,
-      interrupted: false,
-    }),
+    playConfirmationReadback: async () => true,
   });
 
   const primary = sockets[0]!;
@@ -369,11 +365,7 @@ function setupOpenAi() {
     },
     executeToolCall: (proposal, callId, signal, meta) =>
       execute(SESSION, proposal, callId, signal, meta),
-    playConfirmationReadback: async () => ({
-      completed: true,
-      armed: false,
-      interrupted: false,
-    }),
+    playConfirmationReadback: async () => true,
   });
 
   const primary = sockets[0]!;
