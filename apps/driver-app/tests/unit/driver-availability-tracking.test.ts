@@ -4469,6 +4469,84 @@ describe("R5 tracking decision matrix (6 triggers x 4 task states x 3 shift resu
     ]);
   });
 
+  it("F3: passes requestPermissions through syncTaskHeartbeat for active tasks", async () => {
+    const { reconcileDriverTracking } =
+      await import("../../lib/driver-availability-tracking");
+    const task = {
+      taskId: "task-f3-reconcile",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    };
+    const recorded: Array<{ trigger: string; options: unknown }> = [];
+    const deps = {
+      getActiveWorkState: () => null,
+      getActiveTaskId: () => null,
+      getMutationEpoch: () => 0,
+      stopHeartbeat: vi.fn(async () => undefined),
+      syncOnlineAvailableHeartbeat: vi.fn(async () => ({
+        status: "idle" as const,
+        message: null,
+        latestUpdate: null,
+      })),
+      syncTaskHeartbeat: vi.fn(
+        async (_assignment: unknown, options?: unknown) => {
+          recorded.push({ trigger: currentTrigger, options });
+          return {
+            status: "active" as const,
+            message: null,
+            latestUpdate: null,
+          };
+        },
+      ),
+    };
+    let currentTrigger = "";
+
+    for (const trigger of [
+      "startup",
+      "foreground",
+      "periodic",
+      "trip_end",
+      "clock_out",
+    ] as const) {
+      currentTrigger = trigger;
+      await reconcileDriverTracking({
+        trigger,
+        listTasks: async () => [task],
+        deps,
+      });
+    }
+    for (const trigger of ["clock_in", "shift_refresh"] as const) {
+      currentTrigger = trigger;
+      await reconcileDriverTracking({
+        trigger,
+        listTasks: async () => [task],
+        deps,
+      });
+    }
+    currentTrigger = "shift_refresh_silent";
+    await reconcileDriverTracking({
+      trigger: "shift_refresh",
+      requestPermissions: false,
+      listTasks: async () => [task],
+      deps,
+    });
+
+    expect(recorded).toEqual([
+      { trigger: "startup", options: { requestPermissions: false } },
+      { trigger: "foreground", options: { requestPermissions: false } },
+      { trigger: "periodic", options: { requestPermissions: false } },
+      { trigger: "trip_end", options: { requestPermissions: false } },
+      { trigger: "clock_out", options: { requestPermissions: false } },
+      { trigger: "clock_in", options: { requestPermissions: true } },
+      { trigger: "shift_refresh", options: { requestPermissions: true } },
+      {
+        trigger: "shift_refresh_silent",
+        options: { requestPermissions: false },
+      },
+    ]);
+  });
+
   it("R9 N2 (60s Android permission-screen loop): on shift without task and missing background permission prompts 0 times", async () => {
     vi.useFakeTimers();
     let bgRequests = 0;
@@ -4982,6 +5060,83 @@ describe("trip completion that the server finished but the phone never heard abo
   afterEach(() => {
     vi.doMock("@/lib/api-client", () => fixtureClient);
     vi.unstubAllGlobals();
+  });
+
+  it("ignores a tracking retry when refresh signs out the driver before the trip screen clears", async () => {
+    createDriverServer({ T1: "on_trip" });
+    const driver = await import("@/lib/api-client");
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    getForegroundPermissionsAsync.mockResolvedValue({ granted: false });
+    requestForegroundPermissionsAsync.mockResolvedValue({ granted: false });
+    const trip = await open("trip", "T1");
+    const retry = findButtonByText(trip, "重試追蹤");
+    expect(retry).toBeDefined();
+    expect(retry!.props.disabled).toBeFalsy();
+
+    const refreshStarted = deferred<void>();
+    const rejectRefresh = deferred<void>();
+    const readingSos = deferred<void>();
+    const releaseSos = deferred<void>();
+    const unauthorized = (code: string) =>
+      new Response(JSON.stringify({ error: { code, message: code } }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
+    const serve = fetch;
+    vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+      const path = new URL(input).pathname;
+      if (path === "/api/driver/tasks") return unauthorized("JWT_INVALID");
+      if (path === "/api/auth/driver/device/refresh") {
+        refreshStarted.resolve();
+        await rejectRefresh.promise;
+        return unauthorized("DRIVER_DEVICE_REFRESH_INVALID");
+      }
+      return serve(input, init);
+    });
+    const read = driver.driverStorage.getItemAsync;
+    const storage = vi
+      .spyOn(driver.driverStorage, "getItemAsync")
+      .mockImplementation(async (key) => {
+        if (key === "drts.driver.sos.activeCase") {
+          readingSos.resolve();
+          await releaseSos.promise;
+        }
+        return read(key);
+      });
+
+    const t = Date.now();
+    vi.setSystemTime(t + 1_000);
+    const tasks = expect(
+      driver.getDriverClient().listDriverTasks(),
+    ).rejects.toThrow();
+    await refreshStarted.promise;
+    expect(driver.isDriverIdentityProvisioned()).toBe(true);
+    getForegroundPermissionsAsync.mockResolvedValue({ granted: true });
+    try {
+      vi.setSystemTime(t + 1_010);
+      await act(async () => {
+        (retry!.props.onPress as () => void)();
+        rejectRefresh.resolve();
+        await readingSos.promise;
+        await flushQueue();
+      });
+      await advance(0);
+      expect(driver.isDriverIdentityProvisioned()).toBe(false);
+      expect.soft(heartbeat.getTrackedOrPendingDriverHeartbeatTaskId()).toBeNull();
+      expect.soft(nativeState.osUpdatesRunning).toBe(false);
+      expect.soft(watchPositionAsync).not.toHaveBeenCalled();
+      expect.soft(startLocationUpdatesAsync).not.toHaveBeenCalled();
+      expect.soft(getLastKnownPositionAsync).not.toHaveBeenCalled();
+    } finally {
+      vi.setSystemTime(t + 1_050);
+      await act(async () => {
+        releaseSos.resolve();
+        await tasks;
+      });
+      storage.mockRestore();
+    }
+    expect(nativeState.osUpdatesRunning).toBe(false);
+    close(trip);
   });
 
   it.each([

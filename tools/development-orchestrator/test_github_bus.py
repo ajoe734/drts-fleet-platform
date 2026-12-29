@@ -11580,6 +11580,194 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
         obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
         self._assert_merged_receipt(obs, runs, self._merged_gate_evidence(obs, runs), accepted=True)
 
+    def _approved_receipt_task(self, *, approved_at: str | None = "2026-12-26T17:09:00Z", **overrides: Any) -> dict[str, Any]:
+        task = self._task(
+            status="integrating",
+            reviewed_sha=self.SHA1,
+            required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+        )
+        if approved_at is None:
+            task["worker_outcomes"] = {}
+        else:
+            task["worker_outcomes"] = {
+                "approve-1": {
+                    "command": "approve",
+                    "outcome": "advanced",
+                    "agent": "Codex",
+                    "role": "reviewer",
+                    "candidate_sha": self.SHA1,
+                    "candidate_generation": "gen-1",
+                    "at": approved_at,
+                }
+            }
+        task.update(overrides)
+        return task
+
+    def _drop_run_pr_links_and_gate_replies(
+        self, obs: dict[str, Any], runs: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        full_runs = [run for run in runs if run["id"] in (9201, 9202)]
+        for run in runs:
+            run["pull_requests"] = []
+        return self._merged_gate_evidence(obs, full_runs)
+
+    def test_merged_pr_own_post_approval_ci_without_trigger_with_listed_drafts_and_peers(self) -> None:
+        h = self.harness
+        cases = (
+            ("s1_single_listed_drafts", None, "2026-12-26T17:09:00Z", "2026-12-26T17:10:00Z", True),
+            ("m1_peer_in_progress", "in_progress", "2026-12-26T17:09:00Z", "2026-12-26T17:10:00Z", True),
+            ("m2_peer_blocked", "blocked", "2026-12-26T17:09:00Z", "2026-12-26T17:10:00Z", True),
+            ("missing_approval_receipt", None, None, "2026-12-26T17:10:00Z", False),
+            ("empty_approval_timestamp", None, "", "2026-12-26T17:10:00Z", False),
+            ("run_not_after_approval", None, "2026-12-26T17:09:00Z", "2026-12-26T17:09:00Z", False),
+        )
+        for label, peer_status, approved_at, ci_created_at, accepted in cases:
+            with self.subTest(case=label):
+                self._reset_harness()
+                own = self._approved_receipt_task(approved_at=approved_at)
+                tasks = [own]
+                if peer_status is not None:
+                    tasks.append(self._task(
+                        id="PEER-TASK",
+                        title="PEER-TASK",
+                        owner="Claude",
+                        reviewer="Codex",
+                        status=peer_status,
+                        reviewed_sha=None,
+                        candidate_generation="gen-peer",
+                        candidate_review_handoff={
+                            "owner": "Claude",
+                            "reviewer": "Codex",
+                            "candidate_sha": self.SHA1,
+                            "candidate_branch": self.BRANCH,
+                            "candidate_generation": "gen-peer",
+                        },
+                    ))
+                h.write_tasks(tasks)
+                state = github_bus.default_bus_state()
+                state["tasks"][self.TASK] = {
+                    "pre_approval_run_ids": {f"{self.PR}:{self.SHA1}": [9101, 9102]},
+                }
+                github_bus.save_bus_state(h.config, state)
+                obs, runs = self._full_ci(self.SHA1, include_cancelled_drafts=True)
+                for run in runs:
+                    if run["id"] == 9201:
+                        run["created_at"] = ci_created_at
+                replies = self._drop_run_pr_links_and_gate_replies(obs, runs)
+                obs.update(
+                    state="MERGED",
+                    mergeCommit={"oid": self.SHA2},
+                    mergeStateStatus="UNKNOWN",
+                    mergedAt="2026-12-26T17:45:00Z",
+                )
+                h.queue_view(self.PR, *([copy.deepcopy(obs)] * 6))
+                h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(runs)}] * 6))
+                for path, payload in replies.items():
+                    h.queue_api(path, *([copy.deepcopy(payload)] * 6))
+                h.sync()
+                self.assertIsNone(github_bus.load_bus_state(h.config)["last_error"])
+                card = h.read_task(self.TASK)
+                self.assertEqual(
+                    (card["status"], card["ci_status"], card.get("merge_sha")),
+                    ("acceptance", "success", self.SHA2) if accepted else ("integrating", "running", None),
+                )
+                if peer_status is not None:
+                    peer = h.read_task("PEER-TASK")
+                    self.assertEqual(peer["status"], peer_status)
+                    self.assertNotIn("merge_sha", peer)
+                self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
+    def test_merged_pr_own_post_approval_ci_survives_ready_timeout_and_abort(self) -> None:
+        h = self.harness
+        cases = (
+            ("s3_timeout", github_bus.GitHubBusOffline("GitHub CLI timed out after 8s while running: gh pr ready")),
+            ("s3_killed", KeyboardInterrupt()),
+        )
+        for label, exc in cases:
+            with self.subTest(case=label):
+                self._reset_harness()
+                acc = {"required_acceptance": ["same_sha_independent_review_ci_dev_merge"]}
+                h.write_tasks([self._task(**acc)])
+                draft_obs, draft_runs = self._draft_fast_ci(self.SHA1, is_draft=True)
+
+                def queue(obs_item: dict[str, Any], run_items: list[dict[str, Any]], count: int = 5) -> None:
+                    h.view_scripts.clear()
+                    h.actions_scripts.clear()
+                    h.queue_view(self.PR, *([copy.deepcopy(obs_item)] * count))
+                    h.queue_actions_runs(self.SHA1, *([{"workflow_runs": copy.deepcopy(run_items)}] * count))
+
+                # Round 1: observe draft runs before approval.
+                queue(draft_obs, draft_runs)
+                h.sync()
+                entry = github_bus.load_bus_state(h.config)["tasks"][self.TASK]
+                self.assertEqual(entry["pre_approval_run_ids"][f"{self.PR}:{self.SHA1}"], [9101, 9102])
+
+                # Round 2: approve task, then `gh pr ready` times out or supervisor is killed before saving.
+                h.write_tasks([self._approved_receipt_task()])
+                real_run_gh = github_bus.run_gh
+                ready_seen: list[list[str]] = []
+
+                def failing_ready(args: list[str], *a: Any, **kw: Any) -> Any:
+                    if args[:2] == ["pr", "ready"]:
+                        ready_seen.append(args)
+                        raise exc
+                    return real_run_gh(args, *a, **kw)
+
+                queue(draft_obs, draft_runs)
+                with mock.patch.object(github_bus, "run_gh", side_effect=failing_ready):
+                    if isinstance(exc, KeyboardInterrupt):
+                        with self.assertRaises(KeyboardInterrupt):
+                            h.sync()
+                    else:
+                        h.sync()
+                self.assertEqual(len(ready_seen), 1)
+                state = github_bus.load_bus_state(h.config)
+                self.assertIsNone(state["tasks"][self.TASK].get("full_ci_trigger"))
+                if label == "s3_timeout":
+                    self.assertIsNotNone(state.get("offline_until"))
+                    self.assertIsNotNone(state["tasks"][self.TASK].get("full_ci_attested"))
+                    state["offline_until"] = None
+                    github_bus.save_bus_state(h.config, state)
+
+                # Round 3: PR is already ready with full CI passing; bus requests auto-merge without trigger.
+                full_obs, full_runs = self._full_ci(self.SHA1, include_cancelled_drafts=False)
+                combined_obs = copy.deepcopy(full_obs)
+                combined_obs["statusCheckRollup"] = (
+                    copy.deepcopy(draft_obs["statusCheckRollup"]) + combined_obs["statusCheckRollup"]
+                )
+                combined_runs = copy.deepcopy(draft_runs) + copy.deepcopy(full_runs)
+                h.merge_calls.clear()
+                queue(combined_obs, combined_runs)
+                h.sync()
+                self.assertEqual(h.read_task(self.TASK)["ci_status"], "success")
+                self.assertEqual(len(h.merge_calls), 1)
+                self.assertIsNone(github_bus.load_bus_state(h.config)["tasks"][self.TASK].get("full_ci_trigger"))
+
+                # Round 4: PR is merged with draft runs still listed and PR links dropped.
+                merged_obs = copy.deepcopy(combined_obs)
+                merged_obs.update(
+                    state="MERGED",
+                    mergeCommit={"oid": self.SHA2},
+                    mergeStateStatus="UNKNOWN",
+                    mergedAt="2026-12-26T17:45:00Z",
+                )
+                merged_runs = copy.deepcopy(combined_runs)
+                replies = self._drop_run_pr_links_and_gate_replies(merged_obs, merged_runs)
+                h.api_scripts.clear()
+                h.merge_calls.clear()
+                h.ready_calls.clear()
+                queue(merged_obs, merged_runs, count=4)
+                for path, payload in replies.items():
+                    h.queue_api(path, *([copy.deepcopy(payload)] * 4))
+                h.sync()
+                self.assertIsNone(github_bus.load_bus_state(h.config)["last_error"])
+                card = h.read_task(self.TASK)
+                self.assertEqual(
+                    (card["status"], card["ci_status"], card.get("merge_sha")),
+                    ("acceptance", "success", self.SHA2),
+                )
+                self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
     def _approved_merged_inputs(self, *, linked=(), ci_attempt=1):
         self._reset_harness()
         self.harness.write_tasks([self._task(
@@ -14686,3 +14874,1705 @@ class FullRunAfterReviewLifecycleTests(unittest.TestCase):
                     "mergeStateStatus": "BLOCKED", "statusCheckRollup": checks, "workflowRuns": runs,
                 }
                 self.assertEqual(github_bus.candidate_ci_status(obs, require_dev_checks=True)[0], "failure")
+
+
+class MergedDeliveryOriginalCiProvenanceTests(unittest.TestCase):
+    """DEV-FIX-F10FA4970A9C7BF8: adopted merged dev PR original CI provenance."""
+
+    REPO = "ajoe734/drts-fleet-platform"
+    BRANCH = "gemini/dev-fix-15897bd9e39fefd4"
+    PR = 4925
+    ORIG_TASK = "DEV-FIX-15897BD9E39FEFD4"
+    RECV_TASK = "NODE-FORGE-150-20261229"
+    ORIG_GEN = "d20ec986604a4c959c50d51c38975e8e"
+    RECV_GEN = "9023cccfef5a4898826822a52ad28758"
+    DRAFT_IDS = [52372100641, 52372100801, 52372100806, 52372100860, 52372100983, 52372101001, 52372101013]
+    CI_RUN = 52402714927
+    INTEG_RUN = 52402714950
+
+    def setUp(self) -> None:
+        self.harness = SyncGitHubBusEntryPointTests()
+        self.harness.REPO = self.REPO
+        self.harness.setUp()
+        self.addCleanup(self.harness.doCleanups)
+        root = self.harness.root
+        self._git(root, "init", "-q", "-b", "dev")
+        self._git(root, "config", "user.name", "Test")
+        self._git(root, "config", "user.email", "test@example.invalid")
+        (root / "base.txt").write_text("base\n", encoding="utf-8")
+        self._git(root, "add", "base.txt")
+        self._git(root, "commit", "-q", "-m", "base")
+        self.BASE_SHA = self._git(root, "rev-parse", "HEAD")
+        self.BASE_TREE = self._git(root, "rev-parse", "HEAD^{tree}")
+
+        (root / "head.txt").write_text("feature\n", encoding="utf-8")
+        self._git(root, "add", "head.txt")
+        self._git(root, "commit", "-q", "-m", "head")
+        self.HEAD_SHA = self._git(root, "rev-parse", "HEAD")
+        self.HEAD_TREE = self._git(root, "rev-parse", "HEAD^{tree}")
+
+        self._git(root, "checkout", "-q", "-b", "merge-branch", self.BASE_SHA)
+        (root / "head.txt").write_text("feature\n", encoding="utf-8")
+        self._git(root, "add", "head.txt")
+        self._git(root, "commit", "-q", "-m", "squash-merge")
+        self.MERGE_SHA = self._git(root, "rev-parse", "HEAD")
+        self.MERGE_TREE = self._git(root, "rev-parse", "HEAD^{tree}")
+
+        self._git(root, "checkout", "-q", "--detach", self.BASE_SHA)
+        self._git(root, "merge", "-q", "--no-ff", "--no-edit", self.HEAD_SHA)
+        self.TEST_MERGE_SHA = self._git(root, "rev-parse", "HEAD")
+        self.TEST_MERGE_TREE = self._git(root, "rev-parse", "HEAD^{tree}")
+
+        # Alternate moved-dev base (different tree from HEAD_TREE)
+        self._git(root, "checkout", "-q", "-b", "moved-dev", self.BASE_SHA)
+        (root / "other.txt").write_text("other\n", encoding="utf-8")
+        self._git(root, "add", "other.txt")
+        self._git(root, "commit", "-q", "-m", "dev-moved")
+        self.MOVED_DEV_SHA = self._git(root, "rev-parse", "HEAD")
+
+        self._git(root, "checkout", "-q", "--detach", self.MOVED_DEV_SHA)
+        self._git(root, "merge", "-q", "--no-ff", "--no-edit", self.HEAD_SHA)
+        self.MOVED_TEST_SHA = self._git(root, "rev-parse", "HEAD")
+        self.MOVED_TEST_TREE = self._git(root, "rev-parse", "HEAD^{tree}")
+
+        self._git(root, "checkout", "-q", "dev")
+        (root / "unrelated.txt").write_text("unrelated\n", encoding="utf-8")
+        self._git(root, "add", "unrelated.txt")
+        self._git(root, "commit", "-q", "-m", "other-sha")
+        self.OTHER_SHA = self._git(root, "rev-parse", "HEAD")
+        self.OTHER_TREE = self._git(root, "rev-parse", "HEAD^{tree}")
+
+        self.pr_url = f"https://github.com/{self.REPO}/pull/{self.PR}"
+        self.harness.config["github_bus"]["reviewers"] = {"Codex2": ["Codex2"]}
+
+    @staticmethod
+    def _git(cwd: Path, *args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    def _orig_task(self, **overrides: Any) -> dict[str, Any]:
+        task: dict[str, Any] = {
+            "id": self.ORIG_TASK,
+            "title": self.ORIG_TASK,
+            "phase": "test",
+            "summary_zh": self.ORIG_TASK,
+            "owner": "Codex",
+            "reviewer": "Codex2",
+            "previous_owners": ["Codex", "Gemini"],
+            "status": "done",
+            "depends_on": [],
+            "artifacts": [],
+            "acceptance": [],
+            "next": f"GitHub reconciled candidate {self.HEAD_SHA[:12]} from PR #{self.PR}.",
+            "last_update": "2026-12-28T23:29:46Z",
+            "candidate_lifecycle_version": 1,
+            "mutates_canonical": True,
+            "candidate_generation": self.ORIG_GEN,
+            "candidate_sha": self.HEAD_SHA,
+            "reviewed_sha": self.HEAD_SHA,
+            "candidate_branch": self.BRANCH,
+            "pr_url": self.pr_url,
+            "ci_status": "success",
+            "ci_sha": self.HEAD_SHA,
+            "merge_sha": self.MERGE_SHA,
+            "merge_reachability": "verified",
+            "candidate_review_handoff": {
+                "owner": "Codex",
+                "reviewer": "Codex2",
+                "candidate_sha": self.HEAD_SHA,
+                "candidate_branch": self.BRANCH,
+                "candidate_generation": self.ORIG_GEN,
+            },
+            "worker_outcomes": {
+                "codex-approve": {
+                    "command": "approve", "outcome": "advanced", "agent": "Codex2",
+                    "role": "reviewer", "candidate_sha": self.HEAD_SHA,
+                    "candidate_generation": self.ORIG_GEN, "at": "2026-12-28T22:49:52Z",
+                }
+            },
+        }
+        task.update(overrides)
+        return task
+
+    def _recv_task(self, **overrides: Any) -> dict[str, Any]:
+        task: dict[str, Any] = {
+            "id": self.RECV_TASK,
+            "title": self.RECV_TASK,
+            "phase": "Tooling",
+            "summary_zh": self.RECV_TASK,
+            "owner": "Claude",
+            "reviewer": "Codex2",
+            "previous_owners": ["Claude"],
+            "status": "integrating",
+            "depends_on": [],
+            "artifacts": ["package.json", "pnpm-lock.yaml"],
+            "acceptance": [],
+            "next": "approved",
+            "last_update": "2026-12-28T23:33:31Z",
+            "candidate_lifecycle_version": 1,
+            "mutates_canonical": True,
+            "candidate_generation": self.RECV_GEN,
+            "candidate_sha": self.HEAD_SHA,
+            "reviewed_sha": self.HEAD_SHA,
+            "candidate_branch": self.BRANCH,
+            "pr_url": self.pr_url,
+            "candidate_review_handoff": {
+                "owner": "Claude",
+                "reviewer": "Codex2",
+                "candidate_sha": self.HEAD_SHA,
+                "candidate_branch": self.BRANCH,
+                "candidate_generation": self.RECV_GEN,
+            },
+            "worker_outcomes": {
+                "codex2-approve": {
+                    "command": "approve", "outcome": "advanced", "agent": "Codex2",
+                    "role": "reviewer", "candidate_sha": self.HEAD_SHA,
+                    "candidate_generation": self.RECV_GEN, "at": "2026-12-28T23:33:31Z",
+                }
+            },
+        }
+        task.update(overrides)
+        return task
+
+    def _base_bus_state(self) -> dict[str, Any]:
+        state = github_bus.default_bus_state()
+        state["tasks"][self.ORIG_TASK] = {
+            "review_pr": {
+                "number": self.PR, "url": self.pr_url, "branch": self.BRANCH,
+                "head_sha": self.HEAD_SHA, "state": "merged",
+            },
+            "pre_approval_run_ids": {f"{self.PR}:{self.HEAD_SHA}": list(self.DRAFT_IDS)},
+            "full_ci_attested": {
+                "pr": self.PR, "head_sha": self.HEAD_SHA, "candidate_generation": self.ORIG_GEN,
+            },
+            "full_ci_triggered": {
+                "pr": self.PR, "head_sha": self.HEAD_SHA, "candidate_generation": self.ORIG_GEN,
+            },
+            "full_ci_trigger": {
+                "pr": self.PR, "head_sha": self.HEAD_SHA, "candidate_generation": self.ORIG_GEN,
+                "pre_existing_run_ids": list(self.DRAFT_IDS),
+            },
+        }
+        state["tasks"][self.RECV_TASK] = {
+            "review_pr": {
+                "number": self.PR, "url": self.pr_url, "branch": self.BRANCH,
+                "head_sha": self.HEAD_SHA, "state": "bound",
+            },
+            "pre_approval_run_ids": {
+                f"{self.PR}:{self.HEAD_SHA}": [*self.DRAFT_IDS, self.CI_RUN, self.INTEG_RUN],
+            },
+            # Stale trigger for PR #4940 must not be mistaken for a #4925 trigger.
+            "full_ci_attested": {
+                "pr": 4940, "head_sha": self.OTHER_SHA, "candidate_generation": "4490be4d828a49e1b043863589a8e84d",
+            },
+            "full_ci_triggered": {
+                "pr": 4940, "head_sha": self.OTHER_SHA, "candidate_generation": "4490be4d828a49e1b043863589a8e84d",
+            },
+            "full_ci_trigger": {
+                "pr": 4940, "head_sha": self.OTHER_SHA, "candidate_generation": "4490be4d828a49e1b043863589a8e84d",
+                "pre_existing_run_ids": [52382807248],
+            },
+        }
+        return state
+
+    def _commit_payload(self, sha: str, tree_sha: str, parents: list[str]) -> dict[str, Any]:
+        return {
+            "sha": sha,
+            "commit": {"tree": {"sha": tree_sha}},
+            "parents": [{"sha": p} for p in parents],
+        }
+
+    def _merged_obs_and_evidence(
+        self,
+        *,
+        merge_sha: str | None = None,
+        test_merge_sha: str | None = None,
+        linked: tuple[int, ...] = (),
+        run_head_tree: str | None = None,
+        ci_conclusion: str = "success",
+        integ_conclusion: str = "success",
+        drop_checks: tuple[str, ...] = (),
+        draft_only: bool = False,
+        base_ref: str = "dev",
+        bad_gate_log: bool = False,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+        merge_sha = merge_sha or self.MERGE_SHA
+        test_merge_sha = test_merge_sha or self.TEST_MERGE_SHA
+        ci_run = {
+            "id": self.CI_RUN, "name": "CI", "workflow_id": 101, "event": "pull_request",
+            "path": ".github/workflows/ci.yml", "run_attempt": 1,
+            "head_branch": self.BRANCH, "head_sha": self.HEAD_SHA, "pull_requests": [],
+            "head_commit": {"id": self.HEAD_SHA, "tree_id": run_head_tree or self.HEAD_TREE},
+            "created_at": "2026-12-28T22:50:47Z", "run_started_at": "2026-12-28T22:50:47Z",
+            "updated_at": "2026-12-28T22:58:17Z", "status": "completed", "conclusion": ci_conclusion,
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/{self.CI_RUN}",
+        }
+        integ_run = {
+            "id": self.INTEG_RUN, "name": "CI (integration trunk)", "workflow_id": 102, "event": "pull_request",
+            "path": ".github/workflows/ci-integ.yml", "run_attempt": 1,
+            "head_branch": self.BRANCH, "head_sha": self.HEAD_SHA, "pull_requests": [],
+            "head_commit": {"id": self.HEAD_SHA, "tree_id": run_head_tree or self.HEAD_TREE},
+            "created_at": "2026-12-28T22:50:47Z", "run_started_at": "2026-12-28T22:50:47Z",
+            "updated_at": "2026-12-28T23:24:01Z", "status": "completed", "conclusion": integ_conclusion,
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/{self.INTEG_RUN}",
+        }
+        runs = [ci_run, integ_run]
+        for idx in linked:
+            runs[idx]["pull_requests"] = [{
+                "number": self.PR,
+                "head": {"sha": self.HEAD_SHA, "ref": self.BRANCH},
+                "base": {"ref": base_ref},
+            }]
+
+        def chk(run: dict[str, Any], name: str, jid: int, end: str, conclusion: str = "SUCCESS") -> dict[str, Any]:
+            return {
+                "__typename": "CheckRun", "workflowName": run["name"], "name": name,
+                "status": "COMPLETED", "conclusion": conclusion,
+                "startedAt": "2026-12-28T22:50:47Z", "completedAt": end,
+                "detailsUrl": f"{run['html_url']}/job/{jid}",
+            }
+
+        if draft_only:
+            rollup = [
+                chk(ci_run, "Commit trailers (draft fast check)", 1001, "2026-12-28T22:52:00Z"),
+                chk(ci_run, "Runtime mirror guard (draft fast check)", 1002, "2026-12-28T22:52:00Z"),
+                chk(ci_run, "Smoke acceptance (draft fast check)", 1003, "2026-12-28T22:52:00Z"),
+                chk(integ_run, "ci-integ (draft checkpoint)", 1004, "2026-12-28T22:52:00Z"),
+            ]
+        else:
+            ci_upper = ci_conclusion.upper()
+            integ_upper = integ_conclusion.upper()
+            rollup = [
+                chk(ci_run, "Commit trailers", 2001, "2026-12-28T22:52:00Z"),
+                chk(ci_run, "Runtime mirror guard", 2002, "2026-12-28T22:52:00Z"),
+                chk(ci_run, "Smoke acceptance", 2003, "2026-12-28T22:58:00Z", ci_upper),
+                chk(ci_run, "Change scope", 3001, "2026-12-28T22:51:30Z"),
+                chk(integ_run, "ci-integ", 2004, "2026-12-28T23:23:50Z", integ_upper),
+                chk(integ_run, "candidate", 3002, "2026-12-28T22:51:30Z"),
+            ]
+            rollup = [c for c in rollup if c["name"] not in drop_checks]
+
+        obs = {
+            "url": self.pr_url, "number": self.PR, "state": "MERGED", "isDraft": False,
+            "baseRefName": base_ref, "headRefName": self.BRANCH, "headRefOid": self.HEAD_SHA,
+            "mergeStateStatus": "UNKNOWN", "mergeCommit": {"oid": merge_sha},
+            "mergedAt": "2026-12-28T23:27:28Z", "autoMergeRequest": None,
+            "statusCheckRollup": rollup,
+        }
+        replies: dict[str, Any] = {}
+        for run, gate, jid in ((ci_run, "Change scope", 3001), (integ_run, "candidate", 3002)):
+            path, payload = self.harness.attempt_jobs(obs, run)
+            replies[path] = payload
+            lines = [
+                "##[group]Run if ...", "env:", "  EVENT_NAME: pull_request",
+                f"  EVENT_ACTION: {'synchronize' if bad_gate_log else 'ready_for_review'}",
+                f"  BASE_REF: {base_ref}", "  PR_DRAFT: false",
+                f"  PR_NUMBER: {self.PR}", f"  PR_HEAD_SHA: {self.HEAD_SHA}",
+                f"  PR_HEAD_REF: {self.BRANCH}", f"  PR_HEAD_REPO: {self.REPO}",
+                f"  REPO: {self.REPO}", f"  RUN_ID: {run['id']}",
+                "  PR_UPDATED_AT: 2026-12-28T22:50:45Z", f"  GITHUB_SHA: {test_merge_sha}",
+                "  RUN_ATTEMPT: 1", f"  CURRENT_WORKFLOW_PATH: {run['path']}", "##[endgroup]",
+                f"Same-SHA approval verified for PR #{self.PR} head {self.HEAD_SHA}: running full CI.",
+            ]
+            header = "".join(f"2026-12-28T22:50:46.0000000Z {line}\n" for line in lines)
+            replies[f"repos/{self.REPO}/actions/jobs/{jid}/logs"] = subprocess.CompletedProcess([], 0, header, "")
+
+        replies[f"repos/{self.REPO}/commits/{self.MERGE_SHA}"] = self._commit_payload(
+            self.MERGE_SHA, self.MERGE_TREE, [self.BASE_SHA],
+        )
+        replies[f"repos/{self.REPO}/commits/{self.HEAD_SHA}"] = self._commit_payload(
+            self.HEAD_SHA, self.HEAD_TREE, [self.BASE_SHA],
+        )
+        replies[f"repos/{self.REPO}/commits/{self.TEST_MERGE_SHA}"] = self._commit_payload(
+            self.TEST_MERGE_SHA, self.TEST_MERGE_TREE, [self.BASE_SHA, self.HEAD_SHA],
+        )
+        return obs, runs, replies
+
+    def _run_sync(
+        self,
+        obs: dict[str, Any],
+        runs: list[dict[str, Any]],
+        replies: dict[str, Any],
+        *,
+        repeat_views: int = 3,
+    ) -> None:
+        h = self.harness
+        h.view_scripts.clear()
+        h.actions_scripts.clear()
+        h.api_scripts.clear()
+        h.queue_view(self.PR, *([copy.deepcopy(obs)] * repeat_views))
+        h.queue_actions_runs(self.HEAD_SHA, *([{"workflow_runs": copy.deepcopy(runs)}] * repeat_views))
+
+        real_respond = h._respond
+
+        def api_dispatch(args: list[str], *a: Any, **kw: Any) -> Any:
+            if args and args[0] == "api" and args[1] in replies:
+                item = replies[args[1]]
+                if isinstance(item, Exception):
+                    raise item
+                return real_respond(args, copy.deepcopy(item))
+            return orig_run_gh(args, *a, **kw)
+
+        orig_run_gh = github_bus.run_gh
+        with mock.patch.object(github_bus, "run_gh", side_effect=api_dispatch):
+            h.sync()
+
+    def test_4925_timeline_pre_approval_poll_then_approve_reconciles_once_across_restarts(self) -> None:
+        h = self.harness
+        obs, runs, replies = self._merged_obs_and_evidence()
+        recv_review = self._recv_task(status="review", reviewed_sha=None, worker_outcomes={})
+        h.write_tasks([self._orig_task(), recv_review])
+        bus_state = self._base_bus_state()
+        bus_state["tasks"][self.RECV_TASK].pop("pre_approval_run_ids", None)
+        github_bus.save_bus_state(h.config, bus_state)
+
+        # Round 1: receiving task observed in review on already-merged PR #4925.
+        self._run_sync(obs, runs, replies)
+        st = github_bus.load_bus_state(h.config)
+        self.assertEqual(
+            st["tasks"][self.RECV_TASK]["pre_approval_run_ids"][f"{self.PR}:{self.HEAD_SHA}"],
+            [self.CI_RUN, self.INTEG_RUN],
+        )
+        card = h.read_task(self.RECV_TASK)
+        self.assertEqual(card["status"], "review")
+        self.assertEqual(card["ci_status"], "running")
+        self.assertNotIn("merge_sha", card)
+        self.assertIn("receiving task missing:", card["next"])
+
+        # Independent approval moves receiving task to integrating.
+        h.write_tasks([self._orig_task(), self._recv_task()])
+        start_logs = len(h.read_logs())
+
+        # Rounds 2-4 (fresh disk reload each cycle simulates supervisor restart).
+        for _ in range(3):
+            self._run_sync(obs, runs, replies, repeat_views=2)
+            card = h.read_task(self.RECV_TASK)
+            self.assertEqual(
+                (card["status"], card["ci_status"], card["ci_sha"], card.get("merge_sha")),
+                ("done", "success", self.HEAD_SHA, self.MERGE_SHA),
+            )
+        receipts = [
+            row["merge_sha"] for row in h.read_logs()[start_logs:]
+            if row.get("type") == "candidate_reconciled" and row.get("task_id") == self.RECV_TASK and row.get("merge_sha")
+        ]
+        self.assertEqual(receipts, [self.MERGE_SHA])
+        self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
+    def test_third_adopting_task_and_order_independence(self) -> None:
+        h = self.harness
+        obs, runs, replies = self._merged_obs_and_evidence()
+        third_id = "THIRD-ADOPTER-20261229"
+        third_gen = "11112222333344445555666677778888"
+        third = self._recv_task(
+            id=third_id,
+            owner="Gemini",
+            reviewer="Codex2",
+            previous_owners=["Gemini"],
+            candidate_generation=third_gen,
+            candidate_review_handoff={
+                "owner": "Gemini", "reviewer": "Codex2",
+                "candidate_sha": self.HEAD_SHA, "candidate_branch": self.BRANCH,
+                "candidate_generation": third_gen,
+            },
+            worker_outcomes={
+                "codex2-approve-3": {
+                    "command": "approve", "outcome": "advanced", "agent": "Codex2",
+                    "role": "reviewer", "candidate_sha": self.HEAD_SHA,
+                    "candidate_generation": third_gen, "at": "2026-12-28T23:40:00Z",
+                }
+            },
+        )
+        # Put receivers BEFORE orig (which is still integrating).
+        orig_integrating = self._orig_task(status="integrating", merge_sha=None, merge_reachability=None)
+        recv_done = self._recv_task(
+            status="done", ci_status="success", ci_sha=self.HEAD_SHA, merge_sha=self.MERGE_SHA,
+        )
+        h.write_tasks([third, recv_done, orig_integrating])
+        bus_state = self._base_bus_state()
+        bus_state["tasks"][third_id] = {
+            "review_pr": {"number": self.PR, "url": self.pr_url, "branch": self.BRANCH, "head_sha": self.HEAD_SHA, "state": "bound"},
+            "pre_approval_run_ids": {f"{self.PR}:{self.HEAD_SHA}": [self.CI_RUN, self.INTEG_RUN]},
+        }
+        github_bus.save_bus_state(h.config, bus_state)
+
+        self._run_sync(obs, runs, replies, repeat_views=4)
+        for tid in (third_id, self.ORIG_TASK):
+            card = h.read_task(tid)
+            self.assertEqual(
+                (card["status"], card["ci_status"], card.get("merge_sha")),
+                ("done", "success", self.MERGE_SHA),
+            )
+
+    def test_merge_tree_positive_cases(self) -> None:
+        # 1. dev moved before CI ran (#4934 shape): merge_tree == test_tree != head_tree
+        obs, runs, replies = self._merged_obs_and_evidence(test_merge_sha=self.MOVED_TEST_SHA)
+        obs["mergeCommit"] = {"oid": self.MOVED_TEST_SHA}
+        # Squash commit with moved dev parent and matching merged tree.
+        squash_sha = "a" * 40
+        obs["mergeCommit"] = {"oid": squash_sha}
+        replies[f"repos/{self.REPO}/commits/{squash_sha}"] = self._commit_payload(
+            squash_sha, self.MOVED_TEST_TREE, [self.MOVED_DEV_SHA],
+        )
+        replies[f"repos/{self.REPO}/commits/{self.MOVED_TEST_SHA}"] = self._commit_payload(
+            self.MOVED_TEST_SHA, self.MOVED_TEST_TREE, [self.MOVED_DEV_SHA, self.HEAD_SHA],
+        )
+        self.harness.write_tasks([self._orig_task(merge_sha=squash_sha), self._recv_task()])
+        github_bus.save_bus_state(self.harness.config, self._base_bus_state())
+        self._run_sync(obs, runs, replies, repeat_views=2)
+        self.assertEqual(self.harness.read_task(self.RECV_TASK)["status"], "done")
+
+        # 2. dev moved after CI ran: local git merge-tree --write-tree matches actual merge tree.
+        obs2, runs2, replies2 = self._merged_obs_and_evidence(test_merge_sha=self.TEST_MERGE_SHA)
+        squash2 = "b" * 40
+        obs2["mergeCommit"] = {"oid": squash2}
+        replies2[f"repos/{self.REPO}/commits/{squash2}"] = self._commit_payload(
+            squash2, self.MOVED_TEST_TREE, [self.MOVED_DEV_SHA],
+        )
+        self.harness.write_tasks([self._orig_task(merge_sha=squash2), self._recv_task()])
+        github_bus.save_bus_state(self.harness.config, self._base_bus_state())
+        self._run_sync(obs2, runs2, replies2, repeat_views=2)
+        self.assertEqual(self.harness.read_task(self.RECV_TASK)["status"], "done")
+
+        # 3. Both PR links surviving + merge_tree == head_tree.
+        obs3, runs3, replies3 = self._merged_obs_and_evidence(linked=(0, 1))
+        self.harness.write_tasks([self._orig_task(), self._recv_task()])
+        github_bus.save_bus_state(self.harness.config, self._base_bus_state())
+        self._run_sync(obs3, runs3, replies3, repeat_views=2)
+        self.assertEqual(self.harness.read_task(self.RECV_TASK)["status"], "done")
+
+        # 4. Non-squash 2-parent merge commit with second parent == head_sha.
+        obs4, runs4, replies4 = self._merged_obs_and_evidence(merge_sha=self.TEST_MERGE_SHA, test_merge_sha=self.TEST_MERGE_SHA)
+        self.harness.write_tasks([self._orig_task(merge_sha=self.TEST_MERGE_SHA), self._recv_task()])
+        github_bus.save_bus_state(self.harness.config, self._base_bus_state())
+        self._run_sync(obs4, runs4, replies4, repeat_views=2)
+        self.assertEqual(self.harness.read_task(self.RECV_TASK)["status"], "done")
+
+    def test_merge_tree_negative_cases(self) -> None:
+        cases = (
+            ("tampered_merge_tree", "merge_tree", "merge tree differs from verified CI test merge tree"),
+            ("test_commit_wrong_second_parent", "test_parent", "CI test merge commit does not match candidate head"),
+            ("test_commit_same_base_diff_tree", "test_tree", "merge tree differs from verified CI test merge tree"),
+            ("run_head_tree_mismatch", "run_head_tree", "workflow run head commit tree mismatch"),
+            ("commit_api_error", "api_error", "merge commit metadata unavailable"),
+            ("local_git_merge_tree_mismatch", "local_mismatch", "local git merge tree mismatch"),
+        )
+        for label, kind, expected in cases:
+            with self.subTest(case=label):
+                h = self.harness
+                run_tree = self.OTHER_TREE if kind == "run_head_tree" else None
+                obs, runs, replies = self._merged_obs_and_evidence(run_head_tree=run_tree)
+                orig_task = self._orig_task()
+                if kind == "merge_tree":
+                    remote_merge_sha = "c" * 40
+                    obs["mergeCommit"] = {"oid": remote_merge_sha}
+                    orig_task["merge_sha"] = remote_merge_sha
+                    replies[f"repos/{self.REPO}/commits/{remote_merge_sha}"] = self._commit_payload(
+                        remote_merge_sha, self.OTHER_TREE, [self.BASE_SHA],
+                    )
+                elif kind == "test_parent":
+                    replies[f"repos/{self.REPO}/commits/{self.TEST_MERGE_SHA}"] = self._commit_payload(
+                        self.TEST_MERGE_SHA, self.TEST_MERGE_TREE, [self.BASE_SHA, self.OTHER_SHA],
+                    )
+                elif kind == "test_tree":
+                    replies[f"repos/{self.REPO}/commits/{self.TEST_MERGE_SHA}"] = self._commit_payload(
+                        self.TEST_MERGE_SHA, self.OTHER_TREE, [self.BASE_SHA, self.HEAD_SHA],
+                    )
+                elif kind == "api_error":
+                    replies[f"repos/{self.REPO}/commits/{self.MERGE_SHA}"] = github_bus.GitHubBusError("HTTP 500")
+                elif kind == "local_mismatch":
+                    # Override merge_sha with an existing local commit whose local tree differs from API.
+                    obs["mergeCommit"] = {"oid": self.MOVED_DEV_SHA}
+                    orig_task["merge_sha"] = self.MOVED_DEV_SHA
+                    replies[f"repos/{self.REPO}/commits/{self.MOVED_DEV_SHA}"] = self._commit_payload(
+                        self.MOVED_DEV_SHA, self.HEAD_TREE, [self.BASE_SHA],
+                    )
+                h.write_tasks([orig_task, self._recv_task()])
+                github_bus.save_bus_state(h.config, self._base_bus_state())
+                self._run_sync(obs, runs, replies, repeat_views=2)
+                card = h.read_task(self.RECV_TASK)
+                self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+                self.assertNotIn("merge_sha", card)
+                self.assertIn(expected, card["next"])
+
+        # Offline propagation on commit metadata lookup.
+        h = self.harness
+        obs, runs, replies = self._merged_obs_and_evidence()
+        replies[f"repos/{self.REPO}/commits/{self.MERGE_SHA}"] = github_bus.GitHubBusOffline("offline")
+        h.write_tasks([self._orig_task(), self._recv_task()])
+        github_bus.save_bus_state(h.config, self._base_bus_state())
+        self._run_sync(obs, runs, replies, repeat_views=2)
+        self.assertIsNotNone(github_bus.load_bus_state(h.config)["offline_until"])
+        self.assertEqual(h.read_task(self.RECV_TASK)["status"], "integrating")
+        self.assertNotIn("merge_sha", h.read_task(self.RECV_TASK))
+
+    def test_provenance_and_approval_negative_counterexamples(self) -> None:
+        h = self.harness
+        shared_pool_agents = {
+            "codex": {"display_name": "Codex", "provider": "codex", "account_pool": "pool-a"},
+            "codex2": {"display_name": "Codex2", "provider": "codex2", "account_pool": "pool-a"},
+            "claude": {"display_name": "Claude", "provider": "claude", "account_pool": "pool-b"},
+        }
+        cases = (
+            ("orig_diff_sha", "matching candidate SHA"),
+            ("orig_wrong_pr", "matching PR binding"),
+            ("orig_wrong_repo", "matching PR binding"),
+            ("orig_wrong_branch", "matching candidate branch"),
+            ("orig_wrong_merge_sha", "matching original merge SHA"),
+            ("orig_unreachable_merge", "reachable original merge commit"),
+            ("orig_unapproved_review", "valid approval status"),
+            ("orig_missing_reviewed_sha", "same-SHA review approval"),
+            ("orig_handoff_owner_is_reviewer", "independent reviewer"),
+            ("orig_prev_owner_reviewer", "independent reviewer"),
+            ("orig_same_account_pool", "independent reviewer"),
+            ("orig_bad_handoff", "current candidate review handoff"),
+            ("orig_reopened_status", "valid approval status"),
+            ("orig_reopen_receipt_same_gen", "unrevoked approval"),
+            ("orig_later_reopen_same_sha", "unrevoked approval"),
+            ("orig_acceptance_reopened", "unrevoked approval"),
+            ("orig_missing_trigger", "original delivery trigger record"),
+            ("orig_stale_trigger_gen", "original delivery trigger record"),
+            ("orig_wrong_trigger_sha", "original delivery trigger record"),
+            ("orig_missing_attestation", "original delivery approval attestation"),
+            ("same_generation_cross_card", "distinct candidate generation"),
+            ("recv_unapproved_review", "valid approval status"),
+            ("recv_prev_owner_reviewer", "independent reviewer"),
+            ("recv_same_account_pool", "independent reviewer"),
+            ("recv_bad_handoff", "current candidate review handoff"),
+            ("recv_reopen_receipt", "unrevoked approval"),
+            ("pre_approval_filter_preserved", "post-approval full CI"),
+            ("missing_ci_integ_job", "ci-integ"),
+            ("missing_smoke_job", "Smoke acceptance"),
+            ("invalid_gate_log", "requires Change scope PR evidence"),
+            ("draft_only_remaining", "Commit trailers"),
+        )
+        for label, expected_text in cases:
+            with self.subTest(case=label):
+                h.config.pop("agents", None)
+                orig = self._orig_task()
+                recv = self._recv_task()
+                bus_state = self._base_bus_state()
+                obs_kwargs: dict[str, Any] = {}
+                if label == "orig_diff_sha":
+                    orig["candidate_sha"] = self.OTHER_SHA
+                elif label == "orig_wrong_pr":
+                    orig["pr_url"] = f"https://github.com/{self.REPO}/pull/9999"
+                    bus_state["tasks"][self.ORIG_TASK]["review_pr"]["number"] = 9999
+                    bus_state["tasks"][self.ORIG_TASK]["full_ci_trigger"]["pr"] = 9999
+                    bus_state["tasks"][self.ORIG_TASK]["full_ci_attested"]["pr"] = 9999
+                    bus_state["tasks"][self.ORIG_TASK].pop("pre_approval_run_ids", None)
+                elif label == "orig_wrong_repo":
+                    orig["pr_url"] = f"https://github.com/other/repo/pull/{self.PR}"
+                elif label == "orig_wrong_branch":
+                    orig["candidate_branch"] = "other/branch"
+                elif label == "orig_wrong_merge_sha":
+                    orig["merge_sha"] = self.OTHER_SHA
+                elif label == "orig_unreachable_merge":
+                    orig["merge_reachability"] = "unreachable"
+                elif label == "orig_unapproved_review":
+                    orig["status"] = "review"
+                elif label == "orig_missing_reviewed_sha":
+                    orig["reviewed_sha"] = None
+                elif label == "orig_handoff_owner_is_reviewer":
+                    orig["candidate_review_handoff"]["owner"] = "Codex2"
+                elif label == "orig_prev_owner_reviewer":
+                    orig["previous_owners"] = ["Codex", "Codex2"]
+                elif label == "orig_same_account_pool":
+                    h.config["agents"] = shared_pool_agents
+                elif label == "orig_bad_handoff":
+                    orig["candidate_review_handoff"]["candidate_generation"] = "stale-gen"
+                elif label == "orig_reopened_status":
+                    orig["status"] = "in_progress"
+                elif label == "orig_reopen_receipt_same_gen":
+                    orig["worker_outcomes"]["reopen-1"] = {
+                        "command": "reopen", "outcome": "advanced", "agent": "Codex2",
+                        "role": "reviewer", "candidate_sha": self.HEAD_SHA,
+                        "candidate_generation": self.ORIG_GEN, "at": "2026-12-28T23:00:00Z",
+                    }
+                elif label == "orig_later_reopen_same_sha":
+                    orig["worker_outcomes"]["reopen-later"] = {
+                        "command": "reopen", "outcome": "advanced", "agent": "Codex2",
+                        "role": "reviewer", "candidate_sha": self.HEAD_SHA,
+                        "candidate_generation": "other-gen", "at": "2026-12-28T23:59:00Z",
+                    }
+                elif label == "orig_acceptance_reopened":
+                    orig["acceptance_review_request"] = {"state": "reopened"}
+                elif label == "orig_missing_trigger":
+                    bus_state["tasks"][self.ORIG_TASK].pop("full_ci_trigger", None)
+                elif label == "orig_stale_trigger_gen":
+                    bus_state["tasks"][self.ORIG_TASK]["full_ci_trigger"]["candidate_generation"] = "old-gen"
+                elif label == "orig_wrong_trigger_sha":
+                    bus_state["tasks"][self.ORIG_TASK]["full_ci_trigger"]["head_sha"] = self.OTHER_SHA
+                elif label == "orig_missing_attestation":
+                    bus_state["tasks"][self.ORIG_TASK].pop("full_ci_attested", None)
+                elif label == "same_generation_cross_card":
+                    recv["candidate_generation"] = self.ORIG_GEN
+                    recv["candidate_review_handoff"]["candidate_generation"] = self.ORIG_GEN
+                    recv["worker_outcomes"]["codex2-approve"]["candidate_generation"] = self.ORIG_GEN
+                elif label == "recv_unapproved_review":
+                    recv["status"] = "review"
+                    recv["reviewed_sha"] = None
+                elif label == "recv_prev_owner_reviewer":
+                    recv["previous_owners"] = ["Claude", "Codex2"]
+                elif label == "recv_same_account_pool":
+                    h.config["agents"] = shared_pool_agents
+                    recv["owner"] = "Codex"
+                    recv["candidate_review_handoff"]["owner"] = "Codex"
+                elif label == "recv_bad_handoff":
+                    recv["candidate_review_handoff"]["candidate_branch"] = "wrong/branch"
+                elif label == "recv_reopen_receipt":
+                    recv["worker_outcomes"]["reopen-recv"] = {
+                        "command": "reopen", "outcome": "advanced", "agent": "Codex2",
+                        "role": "reviewer", "candidate_sha": self.HEAD_SHA,
+                        "candidate_generation": self.RECV_GEN, "at": "2026-12-28T23:50:00Z",
+                    }
+                elif label == "pre_approval_filter_preserved":
+                    bus_state["tasks"][self.ORIG_TASK]["full_ci_trigger"]["pre_existing_run_ids"].extend(
+                        [self.CI_RUN, self.INTEG_RUN]
+                    )
+                elif label == "missing_ci_integ_job":
+                    obs_kwargs["drop_checks"] = ("ci-integ",)
+                elif label == "missing_smoke_job":
+                    obs_kwargs["drop_checks"] = ("Smoke acceptance",)
+                elif label == "invalid_gate_log":
+                    obs_kwargs["bad_gate_log"] = True
+                elif label == "draft_only_remaining":
+                    obs_kwargs["draft_only"] = True
+
+                obs, runs, replies = self._merged_obs_and_evidence(**obs_kwargs)
+                h.write_tasks([orig, recv])
+                github_bus.save_bus_state(h.config, bus_state)
+                self._run_sync(obs, runs, replies, repeat_views=2)
+                card = h.read_task(self.RECV_TASK)
+                expected_status = "review" if label == "recv_unapproved_review" else "integrating"
+                self.assertEqual((card["status"], card["ci_status"]), (expected_status, "running"))
+                self.assertNotIn("merge_sha", card)
+                self.assertIn(expected_text, card["next"])
+
+        # Failed post-trigger run returns receiving task to in_progress with no merge_sha.
+        h.config.pop("agents", None)
+        obs, runs, replies = self._merged_obs_and_evidence(integ_conclusion="failure")
+        h.write_tasks([self._orig_task(), self._recv_task()])
+        github_bus.save_bus_state(h.config, self._base_bus_state())
+        self._run_sync(obs, runs, replies, repeat_views=2)
+        card = h.read_task(self.RECV_TASK)
+        self.assertEqual((card["status"], card["ci_status"]), ("in_progress", "failure"))
+        self.assertNotIn("merge_sha", card)
+
+        # Wrong target branch (not dev) is rejected without adopting merge.
+        obs_main, runs_main, replies_main = self._merged_obs_and_evidence(base_ref="main")
+        h.write_tasks([self._orig_task(), self._recv_task()])
+        github_bus.save_bus_state(h.config, self._base_bus_state())
+        self._run_sync(obs_main, runs_main, replies_main, repeat_views=2)
+        card_main = h.read_task(self.RECV_TASK)
+        self.assertEqual(card_main["status"], "integrating")
+        self.assertNotIn("merge_sha", card_main)
+
+        # Direct provenance rejection when owner == reviewer on either card
+        # (board load rejects identical owner/reviewer before sync_github_bus runs).
+        for side in ("orig", "recv"):
+            orig_direct = self._orig_task()
+            recv_direct = self._recv_task()
+            target = orig_direct if side == "orig" else recv_direct
+            target["reviewer"] = target["owner"]
+            target["candidate_review_handoff"]["reviewer"] = target["owner"]
+            prov = github_bus._resolve_merged_pr_ci_provenance(
+                h.config, self._base_bus_state(), {"tasks": [orig_direct, recv_direct]},
+                self.REPO, recv_direct, obs,
+            )
+            self.assertIsNone(prov.origin_task_id)
+            self.assertFalse(prov.verify_merge_tree)
+            self.assertTrue(any("independent reviewer" in reason for reason in prov.missing_reasons))
+
+        # Direct _excluded_pre_trigger_run_ids with missing trigger keeps peer pre_approval runs excluded.
+        bus_missing = self._base_bus_state()
+        bus_missing["tasks"][self.ORIG_TASK].pop("full_ci_trigger", None)
+        excluded = github_bus._excluded_pre_trigger_run_ids(
+            bus_missing,
+            self._recv_task(),
+            obs,
+            config=h.config,
+            status={"tasks": [self._orig_task(), self._recv_task()]},
+            repo=self.REPO,
+        )
+        self.assertTrue({self.CI_RUN, self.INTEG_RUN}.issubset(excluded))
+
+    def test_receiver_pre_approval_runs_still_require_original_delivery_trigger(self) -> None:
+        cases = (
+            ("g1_receiver_drafts_orig_valid", list(self.DRAFT_IDS), False, True),
+            ("g2_receiver_drafts_orig_no_trigger", list(self.DRAFT_IDS), True, False),
+            ("g3_receiver_no_record_orig_no_trigger", None, True, False),
+            ("g4_receiver_full_runs_orig_no_trigger", [*self.DRAFT_IDS, self.CI_RUN, self.INTEG_RUN], True, False),
+        )
+        for label, recv_pre, drop_trigger, accepted in cases:
+            with self.subTest(case=label):
+                h = self.harness
+                bus_state = self._base_bus_state()
+                key = f"{self.PR}:{self.HEAD_SHA}"
+                recv_entry = bus_state["tasks"][self.RECV_TASK]
+                if recv_pre is None:
+                    recv_entry.pop("pre_approval_run_ids", None)
+                else:
+                    recv_entry["pre_approval_run_ids"] = {key: list(recv_pre)}
+                if drop_trigger:
+                    bus_state["tasks"][self.ORIG_TASK].pop("full_ci_trigger", None)
+                h.write_tasks([self._orig_task(), self._recv_task()])
+                github_bus.save_bus_state(h.config, bus_state)
+                obs, runs, replies = self._merged_obs_and_evidence()
+                self._run_sync(obs, runs, replies, repeat_views=2)
+                card = h.read_task(self.RECV_TASK)
+                if accepted:
+                    self.assertEqual(
+                        (card["status"], card["ci_status"], card.get("merge_sha")),
+                        ("done", "success", self.MERGE_SHA),
+                    )
+                else:
+                    self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+                    self.assertNotIn("merge_sha", card)
+                    self.assertIn("original delivery trigger record", card["next"])
+
+
+class PostApprovalProvenanceAndReusedJobTests(unittest.TestCase):
+    """DEV-FIX-86B6BE7DB66B03E5: prevent post-approval CI pollution and verify reused attempt jobs."""
+
+    REPO = "ajoe734/drts-fleet-platform"
+
+    def setUp(self) -> None:
+        self.harness = SyncGitHubBusEntryPointTests()
+        self.harness.REPO = self.REPO
+        self.harness.setUp()
+        self.addCleanup(self.harness.doCleanups)
+        self.harness.config["github_bus"]["reviewers"] = {"Codex": ["Codex"], "Codex2": ["Codex2"]}
+
+    @staticmethod
+    def _gate_log(
+        *,
+        repo: str,
+        pr: int,
+        sha: str,
+        branch: str,
+        run_id: int,
+        run_attempt: int,
+        path: str,
+        updated_at: str = "2026-12-29T01:14:44Z",
+        test_merge_sha: str = "6a846d98c2b7b118f97af6d23a2a1d9246409f36",
+        ts: str = "2026-12-29T01:14:55.0000000Z",
+    ) -> subprocess.CompletedProcess[str]:
+        lines = [
+            "##[group]Run if ...", "env:", "  EVENT_NAME: pull_request",
+            "  EVENT_ACTION: ready_for_review", "  BASE_REF: dev", "  PR_DRAFT: false",
+            f"  PR_NUMBER: {pr}", f"  PR_HEAD_SHA: {sha}", f"  PR_HEAD_REF: {branch}",
+            f"  PR_HEAD_REPO: {repo}", f"  REPO: {repo}", f"  RUN_ID: {run_id}",
+            f"  PR_UPDATED_AT: {updated_at}", f"  GITHUB_SHA: {test_merge_sha}",
+            f"  RUN_ATTEMPT: {run_attempt}", f"  CURRENT_WORKFLOW_PATH: {path}", "##[endgroup]",
+            f"Same-SHA approval verified for PR #{pr} head {sha}: running full CI.",
+        ]
+        header = "".join(f"{ts} {line}\n" for line in lines)
+        return subprocess.CompletedProcess([], 0, header, "")
+
+    def _make_task(
+        self,
+        *,
+        task_id: str,
+        owner: str,
+        reviewer: str,
+        sha: str,
+        branch: str,
+        pr: int,
+        gen: str,
+        approved_at: str | None,
+        status: str = "integrating",
+        reviewed_sha: str | None = None,
+        required_acceptance: list[str] | None = None,
+    ) -> dict[str, Any]:
+        outcomes: dict[str, Any] = {}
+        if approved_at is not None:
+            outcomes["approve-1"] = {
+                "command": "approve", "outcome": "advanced", "agent": reviewer,
+                "role": "reviewer", "candidate_sha": sha,
+                "candidate_generation": gen, "at": approved_at,
+            }
+        task: dict[str, Any] = {
+            "id": task_id, "title": task_id, "phase": "test", "summary_zh": task_id,
+            "owner": owner, "reviewer": reviewer, "previous_owners": [owner],
+            "status": status, "depends_on": [], "artifacts": [], "acceptance": [],
+            "next": "approved", "last_update": approved_at or "2026-12-29T01:00:00Z",
+            "candidate_lifecycle_version": 1, "mutates_canonical": True,
+            "candidate_generation": gen, "candidate_sha": sha,
+            "reviewed_sha": sha if reviewed_sha is None else reviewed_sha,
+            "candidate_branch": branch,
+            "pr_url": f"https://github.com/{self.REPO}/pull/{pr}",
+            "candidate_review_handoff": {
+                "owner": owner, "reviewer": reviewer,
+                "candidate_sha": sha, "candidate_branch": branch,
+                "candidate_generation": gen,
+            },
+            "worker_outcomes": outcomes,
+        }
+        if required_acceptance is not None:
+            task["required_acceptance"] = required_acceptance
+        return task
+
+    def _make_run(
+        self,
+        *,
+        run_id: int,
+        name: str,
+        wf_id: int,
+        path: str,
+        branch: str,
+        sha: str,
+        created_at: str,
+        run_started_at: str,
+        updated_at: str,
+        run_attempt: int = 1,
+        event: str = "pull_request",
+        status: str = "completed",
+        conclusion: str | None = "success",
+        pull_requests: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "id": run_id, "name": name, "workflow_id": wf_id, "event": event,
+            "path": path, "run_attempt": run_attempt,
+            "head_branch": branch, "head_sha": sha,
+            "pull_requests": [] if pull_requests is None else pull_requests,
+            "created_at": created_at, "run_started_at": run_started_at, "updated_at": updated_at,
+            "status": status, "conclusion": conclusion,
+            "html_url": f"https://github.com/{self.REPO}/actions/runs/{run_id}",
+        }
+
+    def _make_check(
+        self,
+        run: dict[str, Any],
+        name: str,
+        job_id: int,
+        started_at: str,
+        completed_at: str,
+        conclusion: str = "SUCCESS",
+        status: str = "COMPLETED",
+    ) -> dict[str, Any]:
+        return {
+            "__typename": "CheckRun", "workflowName": run["name"], "name": name,
+            "status": status, "conclusion": conclusion,
+            "startedAt": started_at, "completedAt": completed_at,
+            "detailsUrl": f"{run['html_url']}/job/{job_id}",
+        }
+
+    def _make_job(
+        self,
+        run: dict[str, Any],
+        name: str,
+        job_id: int,
+        *,
+        created_at: str,
+        started_at: str,
+        completed_at: str,
+        conclusion: str = "success",
+        status: str = "completed",
+        run_attempt: int | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "id": job_id, "node_id": f"job-node-{job_id}",
+            "run_id": run["id"], "run_attempt": run["run_attempt"] if run_attempt is None else run_attempt,
+            "name": name, "head_sha": run["head_sha"], "head_branch": run["head_branch"],
+            "workflow_name": run["name"],
+            "status": status, "conclusion": conclusion,
+            "created_at": created_at, "started_at": started_at, "completed_at": completed_at,
+            "html_url": f"{run['html_url']}/job/{job_id}",
+        }
+
+    def _run_sync(
+        self,
+        pr: int,
+        sha: str,
+        obs: dict[str, Any],
+        runs: list[dict[str, Any]],
+        replies: dict[str, Any],
+        *,
+        repeat: int = 3,
+    ) -> None:
+        h = self.harness
+        h.view_scripts.clear()
+        h.actions_scripts.clear()
+        h.api_scripts.clear()
+        h.queue_view(pr, *([copy.deepcopy(obs)] * repeat))
+        h.queue_actions_runs(sha, *([{"workflow_runs": copy.deepcopy(runs)}] * repeat))
+        orig_run_gh = github_bus.run_gh
+        real_respond = h._respond
+
+        def api_dispatch(args: list[str], *a: Any, **kw: Any) -> Any:
+            if args and args[0] == "api" and args[1] in replies:
+                item = replies[args[1]]
+                if isinstance(item, Exception):
+                    raise item
+                return real_respond(args, copy.deepcopy(item))
+            return orig_run_gh(args, *a, **kw)
+
+        with mock.patch.object(github_bus, "run_gh", side_effect=api_dispatch):
+            h.sync()
+
+    def _build_4872_fixture(
+        self,
+        *,
+        state: str = "MERGED",
+        integ_attempt: int = 2,
+        integ_conclusion: str = "success",
+        candidate_log_attempt: int = 1,
+        candidate_created_at: str = "2026-12-29T01:53:24Z",
+        candidate_started_at: str = "2026-12-29T01:14:54Z",
+        candidate_completed_at: str = "2026-12-29T01:14:59Z",
+        integ_run_started_at: str = "2026-12-29T01:53:16Z",
+        extra_runs: list[dict[str, Any]] | None = None,
+        extra_checks: list[dict[str, Any]] | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
+        pr = 4872
+        sha = "c7ce65538e775e5bdaa2ec3d35c2679cda1a3351"
+        merge_sha = "096b53deeb5fea5eeef204a4b28da9e1b781aa13"
+        branch = "gemini/f09-dispatch-order-status-and-selection-20261227"
+        gen = "30eca409c9c948c18d579f3dcf1ef9d2"
+        draft_ids = [
+            52415110712, 52415110738, 52415110756, 52415110770,
+            52415110776, 52415110777, 52415110781, 52415110832,
+        ]
+        draft_runs = [
+            self._make_run(
+                run_id=52415110777, name="CI", wf_id=101, path=".github/workflows/ci.yml",
+                branch=branch, sha=sha, created_at="2026-12-29T00:14:06Z",
+                run_started_at="2026-12-29T00:14:06Z", updated_at="2026-12-29T00:16:43Z",
+            ),
+            self._make_run(
+                run_id=52415110770, name="CI (integration trunk)", wf_id=102, path=".github/workflows/ci-integ.yml",
+                branch=branch, sha=sha, created_at="2026-12-29T00:14:06Z",
+                run_started_at="2026-12-29T00:14:06Z", updated_at="2026-12-29T01:14:48Z",
+                conclusion="cancelled",
+            ),
+        ]
+        open_pr_links = (
+            [{"number": pr, "head": {"sha": sha, "ref": branch}, "base": {"ref": "dev"}}]
+            if state == "OPEN"
+            else []
+        )
+        ci_run = self._make_run(
+            run_id=52423509073, name="CI", wf_id=101, path=".github/workflows/ci.yml",
+            branch=branch, sha=sha, created_at="2026-12-29T01:14:46Z",
+            run_started_at="2026-12-29T01:14:46Z", updated_at="2026-12-29T01:22:25Z",
+            pull_requests=open_pr_links,
+        )
+        integ_run = self._make_run(
+            run_id=52423509041, name="CI (integration trunk)", wf_id=102, path=".github/workflows/ci-integ.yml",
+            branch=branch, sha=sha, created_at="2026-12-29T01:14:46Z",
+            run_started_at=integ_run_started_at, updated_at="2026-12-29T01:54:22Z",
+            run_attempt=integ_attempt, conclusion=integ_conclusion,
+            pull_requests=open_pr_links,
+        )
+        runs = [*draft_runs, ci_run, integ_run, *(extra_runs or [])]
+        rollup = [
+            self._make_check(draft_runs[0], "Commit trailers (draft fast check)", 1001, "2026-12-29T00:14:10Z", "2026-12-29T00:15:00Z"),
+            self._make_check(draft_runs[0], "Runtime mirror guard (draft fast check)", 1002, "2026-12-29T00:14:10Z", "2026-12-29T00:15:00Z"),
+            self._make_check(draft_runs[0], "Smoke acceptance (draft fast check)", 1003, "2026-12-29T00:14:10Z", "2026-12-29T00:16:00Z"),
+            self._make_check(draft_runs[1], "ci-integ (draft checkpoint)", 1004, "2026-12-29T00:14:10Z", "2026-12-29T01:14:48Z", conclusion="CANCELLED"),
+            self._make_check(ci_run, "Change scope", 162165157299, "2026-12-29T01:14:53Z", "2026-12-29T01:16:13Z"),
+            self._make_check(ci_run, "Runtime mirror guard", 162165846070, "2026-12-29T01:16:54Z", "2026-12-29T01:17:14Z"),
+            self._make_check(ci_run, "Commit trailers", 162165846096, "2026-12-29T01:17:05Z", "2026-12-29T01:17:26Z"),
+            self._make_check(ci_run, "Smoke acceptance", 162168448298, "2026-12-29T01:22:22Z", "2026-12-29T01:22:25Z"),
+            self._make_check(integ_run, "candidate", 162182471457, candidate_started_at, candidate_completed_at),
+            self._make_check(integ_run, "ci-integ", 162182816825, "2026-12-29T01:54:17Z", "2026-12-29T01:54:21Z", conclusion=integ_conclusion.upper()),
+            *(extra_checks or []),
+        ]
+        obs: dict[str, Any] = {
+            "url": f"https://github.com/{self.REPO}/pull/{pr}", "number": pr,
+            "state": state, "isDraft": False, "baseRefName": "dev",
+            "headRefName": branch, "headRefOid": sha,
+            "mergeStateStatus": "UNKNOWN" if state == "MERGED" else "CLEAN",
+            "mergeCommit": {"oid": merge_sha} if state == "MERGED" else None,
+            "mergedAt": "2026-12-29T02:05:14Z" if state == "MERGED" else None,
+            "autoMergeRequest": None, "statusCheckRollup": rollup,
+        }
+        ci_jobs = [
+            self._make_job(ci_run, "Change scope", 162165157299, created_at="2026-12-29T01:14:46Z", started_at="2026-12-29T01:14:53Z", completed_at="2026-12-29T01:16:13Z"),
+            self._make_job(ci_run, "Runtime mirror guard", 162165846070, created_at="2026-12-29T01:16:14Z", started_at="2026-12-29T01:16:54Z", completed_at="2026-12-29T01:17:14Z"),
+            self._make_job(ci_run, "Commit trailers", 162165846096, created_at="2026-12-29T01:16:14Z", started_at="2026-12-29T01:17:05Z", completed_at="2026-12-29T01:17:26Z"),
+            self._make_job(ci_run, "Smoke acceptance", 162168448298, created_at="2026-12-29T01:17:27Z", started_at="2026-12-29T01:22:22Z", completed_at="2026-12-29T01:22:25Z"),
+        ]
+        integ_jobs = [
+            self._make_job(integ_run, "candidate", 162182471457, created_at=candidate_created_at, started_at=candidate_started_at, completed_at=candidate_completed_at),
+            self._make_job(integ_run, "ci-integ", 162182816825, created_at="2026-12-29T01:54:10Z", started_at="2026-12-29T01:54:17Z", completed_at="2026-12-29T01:54:21Z", conclusion=integ_conclusion),
+        ]
+        replies: dict[str, Any] = {
+            f"repos/{self.REPO}/actions/runs/{ci_run['id']}/attempts/1/jobs?per_page=100": [{"total_count": len(ci_jobs), "jobs": ci_jobs}],
+            f"repos/{self.REPO}/actions/runs/{integ_run['id']}/attempts/{integ_attempt}/jobs?per_page=100": [{"total_count": len(integ_jobs), "jobs": integ_jobs}],
+            f"repos/{self.REPO}/actions/jobs/162165157299/logs": self._gate_log(repo=self.REPO, pr=pr, sha=sha, branch=branch, run_id=ci_run["id"], run_attempt=1, path=ci_run["path"]),
+            f"repos/{self.REPO}/actions/jobs/162182471457/logs": self._gate_log(repo=self.REPO, pr=pr, sha=sha, branch=branch, run_id=integ_run["id"], run_attempt=candidate_log_attempt, path=integ_run["path"]),
+        }
+        task = self._make_task(
+            task_id="F09-DISPATCH-ORDER-STATUS-AND-SELECTION-20261227",
+            owner="Claude2", reviewer="Codex2", sha=sha, branch=branch, pr=pr, gen=gen,
+            approved_at="2026-12-29T01:12:57Z",
+            required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+        )
+        task["__draft_ids"] = draft_ids
+        task["__merge_sha"] = merge_sha
+        return obs, runs, replies, task
+
+    def _build_4939_fixture(self) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any], dict[str, Any], list[int], list[int]]:
+        pr = 4939
+        sha = "eceb1b01cfee37fc6e0be81ae43beeb9875fb5d1"
+        merge_sha = "b8a911d7d97a412b0fc43e8f2e1c39ee849612b6"
+        branch = "claude/ops-console-tsconfig-tests-20261229"
+        gen = "d014b233717043ce80b77ebc83c1692a"
+        draft_ids = [52376169887, 52376170019, 52376170020]
+        post_ids = [52377982568, 52377982827, 52428920914, 52428920928, 52428921015, 52432495625, 52432496129]
+        ci_run = self._make_run(
+            run_id=52432496129, name="CI", wf_id=101, path=".github/workflows/ci.yml",
+            branch=branch, sha=sha, created_at="2026-12-29T02:22:08Z",
+            run_started_at="2026-12-29T02:22:08Z", updated_at="2026-12-29T02:28:46Z",
+        )
+        integ_run = self._make_run(
+            run_id=52432495625, name="CI (integration trunk)", wf_id=102, path=".github/workflows/ci-integ.yml",
+            branch=branch, sha=sha, created_at="2026-12-29T02:22:08Z",
+            run_started_at="2026-12-29T02:22:08Z", updated_at="2026-12-29T02:53:59Z",
+        )
+        earlier_fail = self._make_run(
+            run_id=52377982827, name="CI (integration trunk)", wf_id=102, path=".github/workflows/ci-integ.yml",
+            branch=branch, sha=sha, created_at="2026-12-28T20:21:22Z",
+            run_started_at="2026-12-28T20:21:22Z", updated_at="2026-12-28T20:56:05Z", conclusion="failure",
+        )
+        earlier_cancel = self._make_run(
+            run_id=52428920914, name="CI (integration trunk)", wf_id=102, path=".github/workflows/ci-integ.yml",
+            branch=branch, sha=sha, created_at="2026-12-29T01:55:08Z",
+            run_started_at="2026-12-29T01:55:08Z", updated_at="2026-12-29T02:22:10Z", conclusion="cancelled",
+        )
+        runs = [earlier_fail, earlier_cancel, ci_run, integ_run]
+        rollup = [
+            self._make_check(ci_run, "Change scope", 162195280274, "2026-12-29T02:22:16Z", "2026-12-29T02:23:51Z"),
+            self._make_check(ci_run, "Runtime mirror guard", 162196047940, "2026-12-29T02:23:58Z", "2026-12-29T02:24:16Z"),
+            self._make_check(ci_run, "Commit trailers", 162196047930, "2026-12-29T02:24:09Z", "2026-12-29T02:24:33Z"),
+            self._make_check(ci_run, "Smoke acceptance", 162198107883, "2026-12-29T02:28:42Z", "2026-12-29T02:28:45Z"),
+            self._make_check(integ_run, "candidate", 162195297972, "2026-12-29T02:22:17Z", "2026-12-29T02:22:21Z"),
+            self._make_check(integ_run, "ci-integ", 162209237423, "2026-12-29T02:53:57Z", "2026-12-29T02:53:59Z"),
+        ]
+        obs: dict[str, Any] = {
+            "url": f"https://github.com/{self.REPO}/pull/{pr}", "number": pr,
+            "state": "MERGED", "isDraft": False, "baseRefName": "dev",
+            "headRefName": branch, "headRefOid": sha, "mergeStateStatus": "UNKNOWN",
+            "mergeCommit": {"oid": merge_sha}, "mergedAt": "2026-12-29T03:00:06Z",
+            "autoMergeRequest": None, "statusCheckRollup": rollup,
+        }
+        ci_jobs = [
+            self._make_job(ci_run, "Change scope", 162195280274, created_at="2026-12-29T02:22:08Z", started_at="2026-12-29T02:22:16Z", completed_at="2026-12-29T02:23:51Z"),
+            self._make_job(ci_run, "Runtime mirror guard", 162196047940, created_at="2026-12-29T02:23:52Z", started_at="2026-12-29T02:23:58Z", completed_at="2026-12-29T02:24:16Z"),
+            self._make_job(ci_run, "Commit trailers", 162196047930, created_at="2026-12-29T02:23:52Z", started_at="2026-12-29T02:24:09Z", completed_at="2026-12-29T02:24:33Z"),
+            self._make_job(ci_run, "Smoke acceptance", 162198107883, created_at="2026-12-29T02:24:34Z", started_at="2026-12-29T02:28:42Z", completed_at="2026-12-29T02:28:45Z"),
+        ]
+        integ_jobs = [
+            self._make_job(integ_run, "candidate", 162195297972, created_at="2026-12-29T02:22:08Z", started_at="2026-12-29T02:22:17Z", completed_at="2026-12-29T02:22:21Z"),
+            self._make_job(integ_run, "ci-integ", 162209237423, created_at="2026-12-29T02:53:50Z", started_at="2026-12-29T02:53:57Z", completed_at="2026-12-29T02:53:59Z"),
+        ]
+        replies: dict[str, Any] = {
+            f"repos/{self.REPO}/actions/runs/{ci_run['id']}/attempts/1/jobs?per_page=100": [{"total_count": len(ci_jobs), "jobs": ci_jobs}],
+            f"repos/{self.REPO}/actions/runs/{integ_run['id']}/attempts/1/jobs?per_page=100": [{"total_count": len(integ_jobs), "jobs": integ_jobs}],
+            f"repos/{self.REPO}/actions/jobs/162195280274/logs": self._gate_log(
+                repo=self.REPO, pr=pr, sha=sha, branch=branch, run_id=ci_run["id"], run_attempt=1, path=ci_run["path"],
+                updated_at="2026-12-29T02:22:06Z", test_merge_sha="82fc32640afe055e9a0bdc7018f81dd94a07d188", ts="2026-12-29T02:22:18.0000000Z",
+            ),
+            f"repos/{self.REPO}/actions/jobs/162195297972/logs": self._gate_log(
+                repo=self.REPO, pr=pr, sha=sha, branch=branch, run_id=integ_run["id"], run_attempt=1, path=integ_run["path"],
+                updated_at="2026-12-29T02:22:06Z", test_merge_sha="82fc32640afe055e9a0bdc7018f81dd94a07d188", ts="2026-12-29T02:22:18.0000000Z",
+            ),
+        }
+        task = self._make_task(
+            task_id="OPS-CONSOLE-IMAGE-BUILD-TESTS-20261229",
+            owner="Claude", reviewer="Codex", sha=sha, branch=branch, pr=pr, gen=gen,
+            approved_at="2026-12-28T20:20:42Z",
+        )
+        task["__merge_sha"] = merge_sha
+        return obs, runs, replies, task, draft_ids, post_ids
+
+    def test_4872_polluted_record_and_reused_candidate_job_reconcile_idempotently(self) -> None:
+        obs, runs, replies, task = self._build_4872_fixture()
+        draft_ids = task.pop("__draft_ids")
+        merge_sha = task.pop("__merge_sha")
+        key = f"4872:{task['candidate_sha']}"
+        polluted_pre = sorted({*draft_ids, 52423509041, 52423509073})
+        bus_state = github_bus.default_bus_state()
+        bus_state["tasks"][task["id"]] = {
+            "review_pr": {"number": 4872, "url": obs["url"], "branch": task["candidate_branch"], "head_sha": task["candidate_sha"], "state": "bound"},
+            "pre_approval_run_ids": {key: list(polluted_pre)},
+            "full_ci_attested": {"pr": 4872, "head_sha": task["candidate_sha"], "candidate_generation": task["candidate_generation"]},
+            "full_ci_triggered": {"pr": 4872, "head_sha": task["candidate_sha"], "candidate_generation": task["candidate_generation"]},
+            "full_ci_trigger": {
+                "pr": 4872, "head_sha": task["candidate_sha"],
+                "candidate_generation": task["candidate_generation"],
+                "pre_existing_run_ids": list(draft_ids),
+            },
+        }
+        h = self.harness
+        h.write_tasks([task])
+        github_bus.save_bus_state(h.config, bus_state)
+        start_logs = len(h.read_logs())
+        for _ in range(3):
+            self._run_sync(4872, task["candidate_sha"], obs, runs, replies, repeat=3)
+            card = h.read_task(task["id"])
+            self.assertEqual((card["status"], card["ci_status"], card.get("merge_sha")), ("acceptance", "success", merge_sha))
+            st = github_bus.load_bus_state(h.config)["tasks"][task["id"]]
+            self.assertEqual(st["pre_approval_run_ids"][key], polluted_pre)
+            self.assertEqual(st["full_ci_trigger"]["pre_existing_run_ids"], draft_ids)
+        receipts = [r["merge_sha"] for r in h.read_logs()[start_logs:] if r.get("type") == "candidate_reconciled" and r.get("merge_sha")]
+        self.assertEqual(receipts, [merge_sha])
+        self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
+    def test_4872_retained_retry_recovery_never_pollutes_pre_approval_run_ids(self) -> None:
+        obs, runs, replies, task = self._build_4872_fixture(state="OPEN")
+        draft_ids = task.pop("__draft_ids")
+        task.pop("__merge_sha")
+        key = f"4872:{task['candidate_sha']}"
+        # Card moved to in_progress on attempt-1 failure (retained CI retry).
+        retry_task = {
+            **task,
+            "status": "in_progress",
+            "ci_status": "failure",
+            "ci_sha": task["candidate_sha"],
+            "ci_run_url": f"https://github.com/{self.REPO}/actions/runs/52423509041/job/162182816825",
+        }
+        bus_state = github_bus.default_bus_state()
+        bus_state["tasks"][task["id"]] = {
+            "review_pr": {"number": 4872, "url": obs["url"], "branch": task["candidate_branch"], "head_sha": task["candidate_sha"], "state": "open"},
+            "pre_approval_run_ids": {key: list(draft_ids)},
+            "full_ci_attested": {"pr": 4872, "head_sha": task["candidate_sha"], "candidate_generation": task["candidate_generation"]},
+            "full_ci_triggered": {"pr": 4872, "head_sha": task["candidate_sha"], "candidate_generation": task["candidate_generation"]},
+            "full_ci_trigger": {
+                "pr": 4872, "head_sha": task["candidate_sha"],
+                "candidate_generation": task["candidate_generation"],
+                "pre_existing_run_ids": list(draft_ids),
+            },
+        }
+        h = self.harness
+        h.write_tasks([retry_task])
+        github_bus.save_bus_state(h.config, bus_state)
+        with mock.patch.object(github_bus, "_retry_has_local_work", return_value=False):
+            self._run_sync(4872, task["candidate_sha"], obs, runs, replies, repeat=4)
+        card = h.read_task(task["id"])
+        self.assertEqual((card["status"], card["ci_status"]), ("integrating", "success"))
+        st = github_bus.load_bus_state(h.config)["tasks"][task["id"]]
+        self.assertEqual(st["pre_approval_run_ids"][key], draft_ids)
+
+    def test_4939_polluted_record_reconciles_idempotently(self) -> None:
+        obs, runs, replies, task, draft_ids, post_ids = self._build_4939_fixture()
+        merge_sha = task.pop("__merge_sha")
+        key = f"4939:{task['candidate_sha']}"
+        polluted_pre = sorted({*draft_ids, *post_ids})
+        bus_state = github_bus.default_bus_state()
+        bus_state["tasks"][task["id"]] = {
+            "review_pr": {"number": 4939, "url": obs["url"], "branch": task["candidate_branch"], "head_sha": task["candidate_sha"], "state": "bound"},
+            "pre_approval_run_ids": {key: list(polluted_pre)},
+            "full_ci_attested": {"pr": 4939, "head_sha": task["candidate_sha"], "candidate_generation": task["candidate_generation"]},
+            "full_ci_triggered": {"pr": 4939, "head_sha": task["candidate_sha"], "candidate_generation": task["candidate_generation"]},
+            "full_ci_trigger": {
+                "pr": 4939, "head_sha": task["candidate_sha"],
+                "candidate_generation": task["candidate_generation"],
+                "pre_existing_run_ids": list(draft_ids),
+            },
+        }
+        h = self.harness
+        h.write_tasks([task])
+        github_bus.save_bus_state(h.config, bus_state)
+        start_logs = len(h.read_logs())
+        for _ in range(3):
+            self._run_sync(4939, task["candidate_sha"], obs, runs, replies, repeat=3)
+            card = h.read_task(task["id"])
+            self.assertEqual((card["status"], card["ci_status"], card.get("merge_sha")), ("done", "success", merge_sha))
+            st = github_bus.load_bus_state(h.config)["tasks"][task["id"]]
+            self.assertEqual(st["pre_approval_run_ids"][key], polluted_pre)
+        receipts = [r["merge_sha"] for r in h.read_logs()[start_logs:] if r.get("type") == "candidate_reconciled" and r.get("merge_sha")]
+        self.assertEqual(receipts, [merge_sha])
+        self.assertFalse(h.ready_calls or h.rerun_calls or h.cancel_calls or h.merge_calls)
+
+    def test_4903_control_and_cross_card_adoption_with_polluted_origin(self) -> None:
+        obs, runs, replies, orig, draft_ids, post_ids = self._build_4939_fixture()
+        merge_sha = orig.pop("__merge_sha")
+        orig.update(status="done", ci_status="success", ci_sha=orig["candidate_sha"], merge_sha=merge_sha, merge_reachability="verified")
+        # 1. Clean #4903-shaped control (pre_approval == trigger pre_existing)
+        ctrl = self._make_task(
+            task_id="C080-CONTROL", owner="Codex2", reviewer="Claude",
+            sha=orig["candidate_sha"], branch=orig["candidate_branch"], pr=4939,
+            gen="8d9a659a3fbf4b63ba146953ce544e41", approved_at="2026-12-28T20:20:42Z",
+            required_acceptance=["same_sha_independent_review_ci_dev_merge"],
+        )
+        key = f"4939:{orig['candidate_sha']}"
+        ctrl_bus = github_bus.default_bus_state()
+        ctrl_bus["tasks"][ctrl["id"]] = {
+            "review_pr": {"number": 4939, "url": obs["url"], "branch": ctrl["candidate_branch"], "head_sha": ctrl["candidate_sha"], "state": "bound"},
+            "pre_approval_run_ids": {key: list(draft_ids)},
+            "full_ci_attested": {"pr": 4939, "head_sha": ctrl["candidate_sha"], "candidate_generation": ctrl["candidate_generation"]},
+            "full_ci_trigger": {"pr": 4939, "head_sha": ctrl["candidate_sha"], "candidate_generation": ctrl["candidate_generation"], "pre_existing_run_ids": list(draft_ids)},
+        }
+        h = self.harness
+        h.write_tasks([ctrl])
+        github_bus.save_bus_state(h.config, ctrl_bus)
+        self._run_sync(4939, ctrl["candidate_sha"], obs, runs, replies, repeat=2)
+        self.assertEqual((h.read_task(ctrl["id"])["status"], h.read_task(ctrl["id"]).get("merge_sha")), ("acceptance", merge_sha))
+
+        # 2. Cross-card adoption succeeds when orig has polluted pre_approval_run_ids + valid approval timestamp.
+        base_sha = "1" * 40
+        shared_tree = "2" * 40
+        test_merge_sha = "82fc32640afe055e9a0bdc7018f81dd94a07d188"
+        adopt_replies = {
+            **replies,
+            f"repos/{self.REPO}/commits/{merge_sha}": {
+                "sha": merge_sha, "commit": {"tree": {"sha": shared_tree}}, "parents": [{"sha": base_sha}],
+            },
+            f"repos/{self.REPO}/commits/{orig['candidate_sha']}": {
+                "sha": orig["candidate_sha"], "commit": {"tree": {"sha": shared_tree}}, "parents": [{"sha": base_sha}],
+            },
+            f"repos/{self.REPO}/commits/{test_merge_sha}": {
+                "sha": test_merge_sha, "commit": {"tree": {"sha": shared_tree}},
+                "parents": [{"sha": base_sha}, {"sha": orig["candidate_sha"]}],
+            },
+        }
+        recv = self._make_task(
+            task_id="ADOPTER-AFTER-POLLUTION", owner="Gemini", reviewer="Codex2",
+            sha=orig["candidate_sha"], branch=orig["candidate_branch"], pr=4939,
+            gen="99998888777766665555444433332222", approved_at="2026-12-29T03:05:00Z",
+        )
+        bus = github_bus.default_bus_state()
+        bus["tasks"][orig["id"]] = {
+            "review_pr": {"number": 4939, "url": obs["url"], "branch": orig["candidate_branch"], "head_sha": orig["candidate_sha"], "state": "merged"},
+            "pre_approval_run_ids": {key: sorted({*draft_ids, *post_ids})},
+            "full_ci_attested": {"pr": 4939, "head_sha": orig["candidate_sha"], "candidate_generation": orig["candidate_generation"]},
+            "full_ci_trigger": {"pr": 4939, "head_sha": orig["candidate_sha"], "candidate_generation": orig["candidate_generation"], "pre_existing_run_ids": list(draft_ids)},
+        }
+        # Give recv a pre-approval entry created after its own approval fails without orig, proving orig resolved it.
+        bus["tasks"][recv["id"]] = {
+            "review_pr": {"number": 4939, "url": obs["url"], "branch": recv["candidate_branch"], "head_sha": recv["candidate_sha"], "state": "bound"},
+            "pre_approval_run_ids": {key: sorted({*draft_ids, 52432495625, 52432496129})},
+        }
+        h.write_tasks([orig, recv])
+        github_bus.save_bus_state(h.config, bus)
+        self._run_sync(4939, orig["candidate_sha"], obs, runs, adopt_replies, repeat=2)
+        self.assertEqual((h.read_task(recv["id"])["status"], h.read_task(recv["id"]).get("merge_sha")), ("done", merge_sha))
+
+        # 3. Fails closed when orig has polluted pre_approval_run_ids AND missing approval timestamp.
+        orig_no_ts = {**orig, "worker_outcomes": {}}
+        recv2 = {**recv, "id": "ADOPTER-FAIL-CLOSED"}
+        bus2 = copy.deepcopy(bus)
+        bus2["tasks"][recv2["id"]] = bus2["tasks"].pop(recv["id"])
+        prov = github_bus._resolve_merged_pr_ci_provenance(
+            h.config, bus2, {"tasks": [orig_no_ts, recv2]}, self.REPO, recv2, obs,
+        )
+        self.assertTrue({52432495625, 52432496129}.issubset(prov.excluded_run_ids))
+
+    def test_blocked_retained_approval_and_lookup_failure_never_pollute_or_trigger_ready(self) -> None:
+        obs, runs, replies, task = self._build_4872_fixture(state="OPEN")
+        draft_ids = task.pop("__draft_ids")
+        task.pop("__merge_sha")
+        key = f"4872:{task['candidate_sha']}"
+        # 1. Blocked task with retained unrevoked same-SHA approval must not record post-approval runs.
+        blocked_task = {**task, "status": "blocked"}
+        self.assertFalse(github_bus._should_record_pre_approval_run_ids(blocked_task, task["candidate_sha"], obs))
+        # 2. workflowRunLookupFailed blocks recording even for unapproved review task.
+        review_task = {**task, "status": "review", "reviewed_sha": None, "worker_outcomes": {}}
+        failed_obs = {**obs, "workflowRunLookupFailed": True}
+        entry: dict[str, Any] = {"pre_approval_run_ids": {key: list(draft_ids)}}
+        self.assertFalse(github_bus._should_record_pre_approval_run_ids(review_task, task["candidate_sha"], failed_obs))
+        github_bus._record_pre_approval_run_ids(entry, 4872, task["candidate_sha"], failed_obs)
+        self.assertEqual(entry["pre_approval_run_ids"][key], draft_ids)
+        # 3. _sync_pr_draft_state_for_candidate never triggers pr ready when workflowRunLookupFailed is True.
+        draft_obs = {**failed_obs, "isDraft": True}
+        bus_state = github_bus.default_bus_state()
+        bus_state["tasks"][task["id"]] = entry
+        readied, converted = github_bus._sync_pr_draft_state_for_candidate(
+            self.harness.config, bus_state, self.REPO, task, 4872,
+            task["candidate_branch"], task["candidate_sha"], draft_obs,
+        )
+        self.assertEqual((readied, converted), (False, False))
+        self.assertNotIn("full_ci_trigger", bus_state["tasks"][task["id"]])
+        self.assertFalse(self.harness.ready_calls)
+        # 4. Revoked approval (reopen receipt) allows recording again on clean observation.
+        revoked_task = {
+            **task, "status": "in_progress",
+            "worker_outcomes": {
+                **task["worker_outcomes"],
+                "reopen-1": {
+                    "command": "reopen", "outcome": "advanced", "agent": task["reviewer"],
+                    "role": "reviewer", "candidate_sha": task["candidate_sha"],
+                    "candidate_generation": task["candidate_generation"], "at": "2026-12-29T01:30:00Z",
+                },
+            },
+        }
+        self.assertTrue(github_bus._should_record_pre_approval_run_ids(revoked_task, task["candidate_sha"], obs))
+        # 5. Foreign head_sha referenced by a CheckRun sets workflowRunLookupFailed and skips recording.
+        foreign_run = self._make_run(
+            run_id=99999999999, name="CI", wf_id=101, path=".github/workflows/ci.yml",
+            branch=task["candidate_branch"], sha="0" * 40,
+            created_at="2026-12-29T01:15:00Z", run_started_at="2026-12-29T01:15:00Z", updated_at="2026-12-29T01:16:00Z",
+        )
+        foreign_runs = [*runs, foreign_run]
+        foreign_obs = {
+            **obs,
+            "statusCheckRollup": [
+                *obs["statusCheckRollup"],
+                self._make_check(foreign_run, "Smoke acceptance", 999001, "2026-12-29T01:15:01Z", "2026-12-29T01:15:59Z"),
+            ],
+        }
+        self.harness.write_tasks([review_task])
+        clean_bus = github_bus.default_bus_state()
+        clean_bus["tasks"][task["id"]] = {"review_pr": {"number": 4872, "url": obs["url"], "branch": task["candidate_branch"], "head_sha": task["candidate_sha"], "state": "open"}}
+        github_bus.save_bus_state(self.harness.config, clean_bus)
+        self._run_sync(4872, task["candidate_sha"], foreign_obs, foreign_runs, replies, repeat=2)
+        self.assertNotIn("pre_approval_run_ids", github_bus.load_bus_state(self.harness.config)["tasks"][task["id"]])
+
+    def test_polluted_pre_approval_negative_counterexamples(self) -> None:
+        obs, runs, replies, task, draft_ids, post_ids = self._build_4939_fixture()
+        task.pop("__merge_sha")
+        key = f"4939:{task['candidate_sha']}"
+
+        def resolve(t: dict[str, Any], bus_entry: dict[str, Any], o: dict[str, Any]) -> Any:
+            return github_bus._resolve_merged_pr_ci_provenance(
+                self.harness.config, {"tasks": {t["id"]: bus_entry}}, {"tasks": [t]}, self.REPO, t, o,
+            )
+
+        base_entry = {
+            "pre_approval_run_ids": {key: sorted({*draft_ids, *post_ids})},
+            "full_ci_trigger": {
+                "pr": 4939, "head_sha": task["candidate_sha"],
+                "candidate_generation": task["candidate_generation"],
+                "pre_existing_run_ids": list(draft_ids),
+            },
+        }
+        # Missing approval timestamp stays excluded.
+        prov_no_ts = resolve({**task, "worker_outcomes": {}}, copy.deepcopy(base_entry), {**obs, "workflowRuns": runs})
+        self.assertTrue({52432495625, 52432496129}.issubset(prov_no_ts.excluded_run_ids))
+        # Owner == reviewer stays excluded.
+        same_actor = {**task, "reviewer": task["owner"], "candidate_review_handoff": {**task["candidate_review_handoff"], "reviewer": task["owner"]}}
+        prov_same = resolve(same_actor, copy.deepcopy(base_entry), {**obs, "workflowRuns": runs})
+        self.assertTrue({52432495625, 52432496129}.issubset(prov_same.excluded_run_ids))
+        # Revoked approval stays excluded.
+        revoked = {
+            **task,
+            "worker_outcomes": {
+                **task["worker_outcomes"],
+                "reopen-1": {
+                    "command": "reopen", "outcome": "advanced", "agent": task["reviewer"],
+                    "role": "reviewer", "candidate_sha": task["candidate_sha"],
+                    "candidate_generation": task["candidate_generation"], "at": "2026-12-29T02:30:00Z",
+                },
+            },
+        }
+        prov_rev = resolve(revoked, copy.deepcopy(base_entry), {**obs, "workflowRuns": runs})
+        self.assertTrue({52432495625, 52432496129}.issubset(prov_rev.excluded_run_ids))
+        # Run present in full_ci_trigger.pre_existing_run_ids is NEVER released even if created after approval.
+        hard_entry = copy.deepcopy(base_entry)
+        hard_entry["full_ci_trigger"]["pre_existing_run_ids"] = [*draft_ids, 52432495625]
+        prov_hard = resolve(task, hard_entry, {**obs, "workflowRuns": runs})
+        self.assertIn(52432495625, prov_hard.excluded_run_ids)
+        # Run created at or before approval stays excluded.
+        early_runs = copy.deepcopy(runs)
+        early_runs[-1]["created_at"] = "2026-12-28T20:20:42Z"
+        prov_early = resolve(task, copy.deepcopy(base_entry), {**obs, "workflowRuns": early_runs})
+        self.assertIn(52432495625, prov_early.excluded_run_ids)
+        # Failed post-approval non-mandatory workflow is released (NOT masked!).
+        bad_opt_run = self._make_run(
+            run_id=52432499999, name="Ops Shell Remote Acceptance", wf_id=205,
+            path=".github/workflows/ops-shell-acceptance.yml",
+            branch=task["candidate_branch"], sha=task["candidate_sha"],
+            created_at="2026-12-29T02:22:09Z", run_started_at="2026-12-29T02:22:09Z",
+            updated_at="2026-12-29T02:25:00Z", conclusion="failure",
+        )
+        opt_entry = copy.deepcopy(base_entry)
+        opt_entry["pre_approval_run_ids"][key].append(52432499999)
+        prov_opt = resolve(task, opt_entry, {**obs, "workflowRuns": [*runs, bad_opt_run]})
+        self.assertNotIn(52432499999, prov_opt.excluded_run_ids)
+        # Non-pull_request event stays excluded.
+        push_run = copy.deepcopy(bad_opt_run)
+        push_run.update(id=52432498888, event="push")
+        push_entry = copy.deepcopy(base_entry)
+        push_entry["pre_approval_run_ids"][key].append(52432498888)
+        prov_push = resolve(task, push_entry, {**obs, "workflowRuns": [*runs, push_run]})
+        self.assertIn(52432498888, prov_push.excluded_run_ids)
+        # Unknown run ID missing from workflowRuns stays excluded.
+        miss_entry = copy.deepcopy(base_entry)
+        miss_entry["pre_approval_run_ids"][key].append(52432497777)
+        prov_miss = resolve(task, miss_entry, {**obs, "workflowRuns": runs})
+        self.assertIn(52432497777, prov_miss.excluded_run_ids)
+
+    def test_reused_gate_job_negative_counterexamples(self) -> None:
+        cases = (
+            ("attempt_1_before_start", {"integ_attempt": 1, "candidate_log_attempt": 1, "integ_run_started_at": "2026-12-29T01:53:16Z"}),
+            ("attempt_2_same_start_as_create", {"integ_attempt": 2, "candidate_log_attempt": 1, "integ_run_started_at": "2026-12-29T01:14:46Z"}),
+            ("reused_gate_log_wrong_attempt_2", {"integ_attempt": 2, "candidate_log_attempt": 2}),
+            ("reused_gate_log_wrong_attempt_0", {"integ_attempt": 2, "candidate_log_attempt": 0}),
+            ("reused_gate_created_after_finish", {"integ_attempt": 2, "candidate_created_at": "2026-12-29T01:55:00Z"}),
+            ("reused_gate_ended_after_retry_start", {"integ_attempt": 2, "candidate_completed_at": "2026-12-29T01:53:30Z"}),
+        )
+        for label, kwargs in cases:
+            with self.subTest(case=label):
+                obs, runs, replies, task = self._build_4872_fixture(**kwargs)
+                task.pop("__draft_ids")
+                task.pop("__merge_sha")
+                self.harness.api_scripts.clear()
+                for path, payload in replies.items():
+                    self.harness.queue_api(path, payload)
+                st, _ = github_bus.candidate_ci_status(
+                    {**obs, "workflowRuns": runs},
+                    require_dev_checks=True,
+                    merged_pr_repo=self.REPO,
+                    excluded_run_ids={52415110712, 52415110738, 52415110756, 52415110770, 52415110776, 52415110777, 52415110781, 52415110832},
+                )
+                self.assertEqual(st, "running")
+
+    def test_older_generation_reopened_request_allows_open_then_merged_and_polluted_recovery(self) -> None:
+        old_request = {
+            "task_id": "OPS-CONSOLE-IMAGE-BUILD-TESTS-20261229",
+            "candidate_sha": "d" * 40,
+            "candidate_generation": "a1e390919f5d42e2873f71fb76f8b146",
+            "reviewed_sha": "d" * 40,
+            "merge_sha": "e" * 40,
+            "reviewer": "Codex",
+            "request_id": "f" * 32,
+            "state": "reopened",
+            "requested_by": "Claude",
+            "requested_at": "2026-12-28T18:00:00Z",
+            "reason": "earlier candidate reopened",
+            "evidence_ref": ".local/earlier.md",
+            "resolved_by": "Codex",
+            "resolved_at": "2026-12-28T18:05:00Z",
+            "resolution": "reopen earlier candidate",
+        }
+        # (a) Clean record with older-generation reopened request: OPEN running sync, then MERGED green syncs.
+        obs, runs, replies, task, draft_ids, post_ids = self._build_4939_fixture()
+        merge_sha = task.pop("__merge_sha")
+        task["acceptance_review_request"] = copy.deepcopy(old_request)
+        key = f"4939:{task['candidate_sha']}"
+        same = {"pr": 4939, "head_sha": task["candidate_sha"], "candidate_generation": task["candidate_generation"]}
+        for r in runs:
+            replies[f"repos/{self.REPO}/actions/runs/{r['id']}/pending_deployments"] = []
+        bus_state = github_bus.default_bus_state()
+        bus_state["tasks"][task["id"]] = {
+            "review_pr": {"number": 4939, "url": obs["url"], "branch": task["candidate_branch"], "head_sha": task["candidate_sha"], "state": "bound"},
+            "pre_approval_run_ids": {key: list(draft_ids)},
+            "full_ci_attested": same,
+            "full_ci_triggered": same,
+            "full_ci_trigger": {**same, "pre_existing_run_ids": list(draft_ids)},
+        }
+        h = self.harness
+        h.write_tasks([task])
+        github_bus.save_bus_state(h.config, bus_state)
+        link = [{"number": 4939, "head": {"sha": task["candidate_sha"], "ref": task["candidate_branch"]}, "base": {"ref": "dev"}}]
+        final_runs = [r for r in runs if r["id"] in (52432496129, 52432495625)]
+        open_obs = {
+            **obs, "state": "OPEN", "mergeCommit": None, "mergedAt": None,
+            "mergeStateStatus": "CLEAN", "autoMergeRequest": {"enabledAt": "2026-12-29T02:22:10Z"},
+            "statusCheckRollup": [{**c, "status": "IN_PROGRESS", "conclusion": ""} for c in obs["statusCheckRollup"]],
+        }
+        open_runs = [{**r, "pull_requests": link, "status": "in_progress", "conclusion": None} for r in final_runs]
+        start_logs = len(h.read_logs())
+        self._run_sync(4939, task["candidate_sha"], open_obs, open_runs, replies, repeat=4)
+        card = h.read_task(task["id"])
+        self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+        st = github_bus.load_bus_state(h.config)["tasks"][task["id"]]
+        self.assertEqual(st["pre_approval_run_ids"][key], draft_ids)
+        for _ in range(2):
+            self._run_sync(4939, task["candidate_sha"], obs, final_runs, replies, repeat=4)
+            card = h.read_task(task["id"])
+            self.assertEqual((card["status"], card["ci_status"], card.get("merge_sha")), ("done", "success", merge_sha))
+            st = github_bus.load_bus_state(h.config)["tasks"][task["id"]]
+            self.assertEqual(st["pre_approval_run_ids"][key], draft_ids)
+        receipts = [r["merge_sha"] for r in h.read_logs()[start_logs:] if r.get("type") == "candidate_reconciled" and r.get("merge_sha")]
+        self.assertEqual(receipts, [merge_sha])
+
+        # (b) Already-polluted record carrying the same older-generation reopened request recovers cleanly.
+        polluted_pre = sorted({*draft_ids, *post_ids})
+        bus_state_b = github_bus.default_bus_state()
+        bus_state_b["tasks"][task["id"]] = {
+            "review_pr": {"number": 4939, "url": obs["url"], "branch": task["candidate_branch"], "head_sha": task["candidate_sha"], "state": "bound"},
+            "pre_approval_run_ids": {key: list(polluted_pre)},
+            "full_ci_attested": same,
+            "full_ci_triggered": same,
+            "full_ci_trigger": {**same, "pre_existing_run_ids": list(draft_ids)},
+        }
+        h.write_tasks([copy.deepcopy(task)])
+        github_bus.save_bus_state(h.config, bus_state_b)
+        self._run_sync(4939, task["candidate_sha"], obs, runs, replies, repeat=4)
+        card_b = h.read_task(task["id"])
+        self.assertEqual((card_b["status"], card_b["ci_status"], card_b.get("merge_sha")), ("done", "success", merge_sha))
+        st_b = github_bus.load_bus_state(h.config)["tasks"][task["id"]]
+        self.assertEqual(st_b["pre_approval_run_ids"][key], polluted_pre)
+
+    def test_same_generation_or_missing_generation_reopened_request_still_revokes(self) -> None:
+        obs, runs, replies, base_task, draft_ids, post_ids = self._build_4939_fixture()
+        base_task.pop("__merge_sha")
+        key = f"4939:{base_task['candidate_sha']}"
+        same = {"pr": 4939, "head_sha": base_task["candidate_sha"], "candidate_generation": base_task["candidate_generation"]}
+        polluted_pre = sorted({*draft_ids, *post_ids})
+        cases = (
+            ("same_generation", {"state": "reopened", "candidate_generation": base_task["candidate_generation"]}),
+            ("missing_generation", {"state": "reopened"}),
+            ("blank_generation", {"state": "reopened", "candidate_generation": "   "}),
+            ("malformed_non_dict", "reopened"),
+        )
+        for label, bad_request in cases:
+            with self.subTest(case=label):
+                h = SyncGitHubBusEntryPointTests()
+                h.REPO = self.REPO
+                h.setUp()
+                self.addCleanup(h.doCleanups)
+                h.config["github_bus"]["reviewers"] = {"Codex": ["Codex"], "Codex2": ["Codex2"]}
+                self.harness = h
+                task = copy.deepcopy(base_task)
+                task["acceptance_review_request"] = bad_request
+                self.assertTrue(github_bus._approval_is_revoked(
+                    task, head_sha=task["candidate_sha"],
+                    generation=task["candidate_generation"], reviewer=task["reviewer"],
+                ))
+                self.assertTrue(github_bus._should_record_pre_approval_run_ids(task, task["candidate_sha"], obs))
+                bus_state = github_bus.default_bus_state()
+                bus_state["tasks"][task["id"]] = {
+                    "review_pr": {"number": 4939, "url": obs["url"], "branch": task["candidate_branch"], "head_sha": task["candidate_sha"], "state": "bound"},
+                    "pre_approval_run_ids": {key: list(polluted_pre)},
+                    "full_ci_attested": same,
+                    "full_ci_triggered": same,
+                    "full_ci_trigger": {**same, "pre_existing_run_ids": list(draft_ids)},
+                }
+                prov = github_bus._resolve_merged_pr_ci_provenance(
+                    h.config, bus_state, {"tasks": [task]}, self.REPO, task, {**obs, "workflowRuns": runs},
+                )
+                self.assertTrue(any("unrevoked approval" in r for r in prov.missing_reasons), prov.missing_reasons)
+                h.write_tasks([task])
+                github_bus.save_bus_state(h.config, bus_state)
+                self._run_sync(4939, task["candidate_sha"], obs, runs, replies, repeat=4)
+                card = h.read_task(task["id"])
+                self.assertEqual((card["status"], card["ci_status"], card.get("merge_sha")), ("integrating", "running", None))
+
+    def test_cross_card_adoption_with_older_generation_reopened_request_on_origin(self) -> None:
+        obs, runs, replies, orig_base, draft_ids, post_ids = self._build_4939_fixture()
+        merge_sha = orig_base.pop("__merge_sha")
+        sha = orig_base["candidate_sha"]
+        branch = orig_base["candidate_branch"]
+        orig_base.update(status="done", ci_status="success", ci_sha=sha, merge_sha=merge_sha, merge_reachability="verified")
+        base_sha = "1" * 40
+        shared_tree = "2" * 40
+        test_merge_sha = "82fc32640afe055e9a0bdc7018f81dd94a07d188"
+        adopt_replies = {
+            **replies,
+            f"repos/{self.REPO}/commits/{merge_sha}": {
+                "sha": merge_sha, "commit": {"tree": {"sha": shared_tree}}, "parents": [{"sha": base_sha}],
+            },
+            f"repos/{self.REPO}/commits/{sha}": {
+                "sha": sha, "commit": {"tree": {"sha": shared_tree}}, "parents": [{"sha": base_sha}],
+            },
+            f"repos/{self.REPO}/commits/{test_merge_sha}": {
+                "sha": test_merge_sha, "commit": {"tree": {"sha": shared_tree}},
+                "parents": [{"sha": base_sha}, {"sha": sha}],
+            },
+        }
+        key = f"4939:{sha}"
+        old_request = {
+            "task_id": orig_base["id"], "candidate_sha": "d" * 40,
+            "candidate_generation": "a1e390919f5d42e2873f71fb76f8b146",
+            "state": "reopened",
+        }
+        cases = (
+            ("older_gen_clean_origin", old_request, list(draft_ids), ("done", merge_sha)),
+            ("older_gen_polluted_origin", old_request, sorted({*draft_ids, *post_ids}), ("done", merge_sha)),
+            ("same_gen_origin_rejected", {"state": "reopened", "candidate_generation": orig_base["candidate_generation"]}, list(draft_ids), ("integrating", None)),
+            ("missing_gen_origin_rejected", {"state": "reopened"}, list(draft_ids), ("integrating", None)),
+        )
+        for label, req, orig_pre, expected in cases:
+            with self.subTest(case=label):
+                h = SyncGitHubBusEntryPointTests()
+                h.REPO = self.REPO
+                h.setUp()
+                self.addCleanup(h.doCleanups)
+                h.config["github_bus"]["reviewers"] = {"Codex": ["Codex"], "Codex2": ["Codex2"]}
+                self.harness = h
+                orig = copy.deepcopy(orig_base)
+                orig["acceptance_review_request"] = copy.deepcopy(req)
+                recv = self._make_task(
+                    task_id=f"ADOPTER-{label}", owner="Gemini", reviewer="Codex2",
+                    sha=sha, branch=branch, pr=4939,
+                    gen="99998888777766665555444433332222", approved_at="2026-12-29T03:05:00Z",
+                )
+                bus = github_bus.default_bus_state()
+                bus["tasks"][orig["id"]] = {
+                    "review_pr": {"number": 4939, "url": obs["url"], "branch": branch, "head_sha": sha, "state": "merged"},
+                    "pre_approval_run_ids": {key: list(orig_pre)},
+                    "full_ci_attested": {"pr": 4939, "head_sha": sha, "candidate_generation": orig["candidate_generation"]},
+                    "full_ci_trigger": {"pr": 4939, "head_sha": sha, "candidate_generation": orig["candidate_generation"], "pre_existing_run_ids": list(draft_ids)},
+                }
+                bus["tasks"][recv["id"]] = {
+                    "review_pr": {"number": 4939, "url": obs["url"], "branch": branch, "head_sha": sha, "state": "bound"},
+                    "pre_approval_run_ids": {key: sorted({*draft_ids, 52432495625, 52432496129})},
+                }
+                h.write_tasks([orig, recv])
+                github_bus.save_bus_state(h.config, bus)
+                self._run_sync(4939, sha, obs, runs, adopt_replies, repeat=3)
+                card = h.read_task(recv["id"])
+                self.assertEqual((card["status"], card.get("merge_sha")), expected)
+
+    def test_unapproved_review_merged_pr_first_observation_failure_or_cancel_stays_in_review(self) -> None:
+        cases = ("integ_failed", "integ_cancelled", "optional_failed", "foreign_head_sha_lookup_failed")
+        for label in cases:
+            with self.subTest(case=label):
+                h = SyncGitHubBusEntryPointTests()
+                h.REPO = self.REPO
+                h.setUp()
+                self.addCleanup(h.doCleanups)
+                h.config["github_bus"]["reviewers"] = {"Codex": ["Codex"], "Codex2": ["Codex2"]}
+                self.harness = h
+                obs, runs, replies, task, _, _ = self._build_4939_fixture()
+                task.pop("__merge_sha")
+                task.update(status="review", reviewed_sha=None, worker_outcomes={})
+                key = f"4939:{task['candidate_sha']}"
+                if label in ("integ_failed", "integ_cancelled"):
+                    con = "failure" if label == "integ_failed" else "cancelled"
+                    for r in runs:
+                        if r["id"] == 52432495625:
+                            r["conclusion"] = con
+                    for k in obs["statusCheckRollup"]:
+                        if "/52432495625/" in k["detailsUrl"]:
+                            k["conclusion"] = con.upper()
+                            k["status"] = "COMPLETED"
+                elif label == "optional_failed":
+                    opt_run = self._make_run(
+                        run_id=52432499999, name="Ops Shell Remote Acceptance", wf_id=205,
+                        path=".github/workflows/ops-shell-acceptance.yml",
+                        branch=task["candidate_branch"], sha=task["candidate_sha"],
+                        created_at="2026-12-29T02:22:09Z", run_started_at="2026-12-29T02:22:09Z",
+                        updated_at="2026-12-29T02:25:00Z", conclusion="failure",
+                    )
+                    runs.append(opt_run)
+                    obs["statusCheckRollup"].append(
+                        self._make_check(opt_run, "Remote acceptance", 777, "2026-12-29T02:22:20Z", "2026-12-29T02:24:59Z", conclusion="FAILURE")
+                    )
+                elif label == "foreign_head_sha_lookup_failed":
+                    foreign_run = self._make_run(
+                        run_id=99999999999, name="CI", wf_id=101, path=".github/workflows/ci.yml",
+                        branch=task["candidate_branch"], sha="0" * 40,
+                        created_at="2026-12-29T02:22:10Z", run_started_at="2026-12-29T02:22:10Z",
+                        updated_at="2026-12-29T02:23:00Z",
+                    )
+                    runs.append(foreign_run)
+                    obs["statusCheckRollup"].append(
+                        self._make_check(foreign_run, "Smoke acceptance", 999001, "2026-12-29T02:22:15Z", "2026-12-29T02:22:59Z")
+                    )
+                for r in runs:
+                    replies[f"repos/{self.REPO}/actions/runs/{r['id']}/pending_deployments"] = []
+                bus = github_bus.default_bus_state()
+                bus["tasks"][task["id"]] = {
+                    "review_pr": {"number": 4939, "url": obs["url"], "branch": task["candidate_branch"], "head_sha": task["candidate_sha"], "state": "bound"},
+                }
+                h.write_tasks([task])
+                github_bus.save_bus_state(h.config, bus)
+                for _ in range(2):
+                    self._run_sync(4939, task["candidate_sha"], obs, runs, replies, repeat=4)
+                    card = h.read_task(task["id"])
+                    self.assertEqual(card["status"], "review")
+                    self.assertIsNone(card.get("merge_sha"))
+                    if label != "foreign_head_sha_lookup_failed":
+                        self.assertEqual(card.get("ci_status"), "running")
+                st = github_bus.load_bus_state(h.config)["tasks"][task["id"]]
+                if label == "foreign_head_sha_lookup_failed":
+                    self.assertNotIn("pre_approval_run_ids", st)
+                else:
+                    recorded = set(st.get("pre_approval_run_ids", {}).get(key, []))
+                    self.assertTrue({52432495625, 52432496129}.issubset(recorded))
+                    if label == "optional_failed":
+                        self.assertIn(52432499999, recorded)

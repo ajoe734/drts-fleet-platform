@@ -849,6 +849,7 @@ describe("Driver current trip evidence and completion async custody", () => {
           taskId: "task-B",
           status: "on_trip",
         }),
+        { requestPermissions: false },
       ),
     );
     expect(h.stopHeartbeat).toHaveBeenCalledTimes(stops);

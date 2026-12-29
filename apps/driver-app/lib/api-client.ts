@@ -103,17 +103,159 @@ export const driverStorage = {
 
 const publicClient = createPublicClient(API_URL, driverClientOptions);
 
+// Device time belongs to this registration. The server's issuedAt changes
+// on token refresh and cannot date a handoff in the phone's location clock.
+type StoredDriverSession = DriverDeviceProvisioningSession & {
+  localRegisteredAtMs?: number;
+};
+
+type DriverSessionScope = {
+  epoch: number;
+  mutationId: number;
+  driverId: string | null;
+  bindingId: string | null;
+  deviceId: string | null;
+};
+
+type ActiveRefreshEntry = {
+  scope: DriverSessionScope;
+  promise: Promise<DriverDeviceProvisioningSession>;
+};
+
 let client: ApiClient | null = null;
 let driverClientProxy: ApiClient | null = null;
 let hydrated = false;
 let hydrationPromise: Promise<void> | null = null;
-let refreshPromise: Promise<DriverDeviceProvisioningSession> | null = null;
-let provisionedSession: DriverDeviceProvisioningSession | null = null;
+let activeRefresh: ActiveRefreshEntry | null = null;
+let provisionedSession: StoredDriverSession | null = null;
+let rotationNeedsSave = false;
 let driverIdentityIssue: string | null = null;
 let driverSessionEpoch = 0;
+let activeSessionMutationId = 0;
+let pendingCommitSession: StoredDriverSession | null = null;
+let sessionStorageWritesInFlight = 0;
+const apiErrorSessionScopes = new WeakMap<object, DriverSessionScope>();
+const errorsThatClearedSession = new WeakSet<object>();
+
+function markErrorClearedSession(error: unknown): void {
+  if (error && (typeof error === "object" || typeof error === "function")) {
+    errorsThatClearedSession.add(error as object);
+  }
+}
+
+function didErrorClearSession(error: unknown): boolean {
+  return Boolean(
+    error &&
+      (typeof error === "object" || typeof error === "function") &&
+      errorsThatClearedSession.has(error as object),
+  );
+}
+
+function currentSessionDriverId(): string | null {
+  return provisionedSession?.driverId ?? DEV_DRIVER_ID ?? null;
+}
+
+function captureSessionScope(): DriverSessionScope {
+  return {
+    epoch: driverSessionEpoch,
+    mutationId: activeSessionMutationId,
+    driverId: currentSessionDriverId(),
+    bindingId: provisionedSession?.bindingId ?? null,
+    deviceId: provisionedSession?.deviceId ?? null,
+  };
+}
+
+function isSameSessionScope(
+  left: DriverSessionScope,
+  right: DriverSessionScope,
+): boolean {
+  return (
+    left.epoch === right.epoch &&
+    left.mutationId === right.mutationId &&
+    left.driverId === right.driverId &&
+    left.bindingId === right.bindingId &&
+    left.deviceId === right.deviceId
+  );
+}
+
+function matchesSessionScope(expected: DriverSessionScope): boolean {
+  if (
+    driverSessionEpoch !== expected.epoch ||
+    activeSessionMutationId !== expected.mutationId ||
+    currentSessionDriverId() !== expected.driverId
+  ) {
+    return false;
+  }
+  if (
+    expected.bindingId !== null &&
+    (provisionedSession?.bindingId ?? null) !== expected.bindingId
+  ) {
+    return false;
+  }
+  if (
+    expected.deviceId !== null &&
+    (provisionedSession?.deviceId ?? null) !== expected.deviceId
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function tagErrorWithSessionScope(
+  error: unknown,
+  scope: DriverSessionScope,
+): void {
+  if (error && (typeof error === "object" || typeof error === "function")) {
+    if (!apiErrorSessionScopes.has(error as object)) {
+      apiErrorSessionScopes.set(error as object, scope);
+    }
+  }
+}
+
+function getErrorSessionScope(error: unknown): DriverSessionScope | null {
+  if (error && (typeof error === "object" || typeof error === "function")) {
+    return apiErrorSessionScopes.get(error as object) ?? null;
+  }
+  return null;
+}
+
+function createStaleSessionError(
+  message = "Driver session changed while request was in flight.",
+): Error {
+  return new Error(message);
+}
+
+async function reconcileStaleSessionStorage(
+  staleValue: string | null,
+): Promise<void> {
+  try {
+    // Repair only our own late result. A sign-in, logout or token rotation can
+    // also finish while the native store is processing the repair itself.
+    while ((await driverStorage.getItemAsync(DRIVER_SESSION_KEY)) === staleValue) {
+      const session = pendingCommitSession ?? provisionedSession;
+      const desired = session ? JSON.stringify(session) : null;
+      if (desired === staleValue) return;
+      if (desired === null) {
+        await driverStorage.deleteItemAsync(DRIVER_SESSION_KEY);
+      } else {
+        await driverStorage.setItemAsync(DRIVER_SESSION_KEY, desired);
+      }
+      if (session === (pendingCommitSession ?? provisionedSession)) return;
+      staleValue = desired;
+    }
+  } catch {
+    // A native storage failure must not apply a stale session in memory.
+  }
+}
 
 export function getDriverSessionEpoch(): number {
   return driverSessionEpoch;
+}
+
+export function getDriverRegistrationTimeMs(driverId: string): number | null {
+  if (provisionedSession?.driverId !== driverId) return null;
+  const ms = provisionedSession.localRegisteredAtMs;
+  return typeof ms === "number" && Number.isSafeInteger(ms) && ms > 0 ? ms : null;
 }
 
 const driverSessionEpochListeners = new Set<() => void>();
@@ -170,7 +312,7 @@ function createLocalId(prefix: string): string {
 }
 
 function applySession(
-  session: DriverDeviceProvisioningSession | null,
+  session: StoredDriverSession | null,
   options?: { resetEpoch?: boolean },
 ) {
   const previousEpoch = driverSessionEpoch;
@@ -181,6 +323,7 @@ function applySession(
     driverSessionEpoch += 1;
   }
   provisionedSession = session;
+  rotationNeedsSave = false;
   client = session
     ? createDriverBearerClient(
         API_URL,
@@ -196,6 +339,9 @@ function applySession(
     sessionEpoch: driverSessionEpoch,
     resetEpoch: options?.resetEpoch,
   });
+  if (activeRefresh && !matchesSessionScope(activeRefresh.scope)) {
+    activeRefresh = null;
+  }
   if (driverSessionEpoch !== previousEpoch) {
     for (const listener of Array.from(driverSessionEpochListeners)) {
       try {
@@ -629,15 +775,24 @@ async function discardSosCaseOfOtherDriver(driverId: string): Promise<void> {
  */
 async function clearProtectedCachedData(
   options: { keepUndeliveredSos?: boolean } = {},
+  expectedEpoch?: number,
 ): Promise<void> {
   const keepSosCase = options.keepUndeliveredSos
     ? await shouldKeepUndeliveredSosCase()
     : false;
+  if (expectedEpoch !== undefined && driverSessionEpoch !== expectedEpoch) {
+    return;
+  }
   noteDriverSosSessionCleared({
     explicitLogout: !options.keepUndeliveredSos,
     keptUndeliveredSos: keepSosCase,
   });
   clearDriverJobsSnapshot({ advanceEpoch: true });
+  const event: ProtectedCacheClearEvent = {
+    reason: options.keepUndeliveredSos ? "session_ended" : "logout",
+  };
+  // Start every subscriber in this signed-out epoch. Waiting on a native
+  // location stop first could deliver A's logout to screens now owned by B.
   await Promise.allSettled([
     // A kept SOS is flagged on the device, so the sign-in screen still warns
     // after the app restarts (the in-memory note does not survive that).
@@ -646,18 +801,8 @@ async function clearProtectedCachedData(
       : clearStoredDriverSosActiveCase(),
     driverStorage.deleteItemAsync("drts.safetyOperator.queue"),
     driverStorage.deleteItemAsync("drts.driver.trackingSessionMarker"),
+    ...Array.from(protectedCacheClearHandlers, async (handler) => handler(event)),
   ]);
-
-  const event: ProtectedCacheClearEvent = {
-    reason: options.keepUndeliveredSos ? "session_ended" : "logout",
-  };
-  for (const handler of Array.from(protectedCacheClearHandlers)) {
-    try {
-      await handler(event);
-    } catch {
-      // Swallow error during cache invalidation
-    }
-  }
 }
 
 export function getDriverAuthState(): DriverAuthState {
@@ -699,13 +844,37 @@ export function getDriverIdentityIssue(): string | null {
 
 export async function recoverDriverSessionFromApiError(
   error: unknown,
+  expectedScope?: DriverSessionScope,
 ): Promise<boolean> {
   if (!isDriverSessionAuthFailure(error)) {
     return false;
   }
 
-  setDriverIdentityIssue(getDriverIdentityIssueMessage(error));
-  await clearStoredSession({ keepUndeliveredSos: true });
+  if (didErrorClearSession(error)) {
+    return !isDriverIdentityProvisioned();
+  }
+
+  const scope = expectedScope ?? getErrorSessionScope(error);
+  if (scope) {
+    if (!matchesSessionScope(scope)) {
+      return false;
+    }
+    const cleared = await clearStoredSession({
+      keepUndeliveredSos: true,
+      expectedScope: scope,
+      issueMessage: getDriverIdentityIssueMessage(error),
+    });
+    if (!cleared) {
+      return false;
+    }
+    hydrated = true;
+    return true;
+  }
+
+  await clearStoredSession({
+    keepUndeliveredSos: true,
+    issueMessage: getDriverIdentityIssueMessage(error),
+  });
   hydrated = true;
   return true;
 }
@@ -726,12 +895,41 @@ export async function getDriverDeviceId(): Promise<string> {
 }
 
 async function clearStoredSession(
-  options: { keepUndeliveredSos?: boolean } = {},
-) {
-  provisionedSession = null;
-  applySession(null, { resetEpoch: true });
-  await driverStorage.deleteItemAsync(DRIVER_SESSION_KEY);
-  await clearProtectedCachedData(options);
+  options: {
+    keepUndeliveredSos?: boolean;
+    expectedScope?: DriverSessionScope;
+    issueMessage?: string | null;
+  } = {},
+): Promise<boolean> {
+  if (options.expectedScope && !matchesSessionScope(options.expectedScope)) {
+    return false;
+  }
+
+  activeSessionMutationId += 1;
+  const myMutationId = activeSessionMutationId;
+  pendingCommitSession = null;
+  if (options.issueMessage !== undefined) {
+    setDriverIdentityIssue(options.issueMessage);
+  }
+  sessionStorageWritesInFlight += 1;
+  try {
+    applySession(null, { resetEpoch: true });
+    const clearedEpoch = driverSessionEpoch;
+    await Promise.all([
+      driverStorage.deleteItemAsync(DRIVER_SESSION_KEY),
+      clearProtectedCachedData(options, clearedEpoch),
+    ]);
+    if (
+      activeSessionMutationId !== myMutationId ||
+      driverSessionEpoch !== clearedEpoch
+    ) {
+      await reconcileStaleSessionStorage(null);
+      return false;
+    }
+  } finally {
+    sessionStorageWritesInFlight -= 1;
+  }
+  return true;
 }
 
 // Storing a completion and removing one run one after the other, so a removal
@@ -810,13 +1008,73 @@ async function clearPendingDriverTaskCompletion(
   });
 }
 
-async function persistSession(
+async function persistRegisteredSession(
+  registration: DriverDeviceProvisioningSession,
+): Promise<boolean> {
+  // Save this even if the separate location boundary cannot be written,
+  // or tracking starts for the first time in a later process.
+  const session: StoredDriverSession = {
+    ...registration,
+    localRegisteredAtMs: Date.now(),
+  };
+  const serialized = JSON.stringify(session);
+  const myMutationId = ++activeSessionMutationId;
+  pendingCommitSession = session;
+  sessionStorageWritesInFlight += 1;
+  try {
+    await driverStorage.setItemAsync(DRIVER_SESSION_KEY, serialized);
+    if (activeSessionMutationId !== myMutationId) {
+      await reconcileStaleSessionStorage(serialized);
+      return false;
+    }
+    applySession(session, { resetEpoch: true });
+    return true;
+  } finally {
+    sessionStorageWritesInFlight -= 1;
+    if (pendingCommitSession === session) {
+      pendingCommitSession = null;
+    }
+  }
+}
+
+function belongsToBinding(
   session: DriverDeviceProvisioningSession,
-  options?: { resetEpoch?: boolean },
-) {
-  provisionedSession = session;
-  await driverStorage.setItemAsync(DRIVER_SESSION_KEY, JSON.stringify(session));
-  applySession(session, options);
+  scope: DriverSessionScope,
+): boolean {
+  return (
+    session?.driverId === scope.driverId &&
+    session.bindingId === scope.bindingId &&
+    session.deviceId === scope.deviceId
+  );
+}
+
+async function saveRotatedSession(
+  session: DriverDeviceProvisioningSession,
+  scope: DriverSessionScope,
+): Promise<void> {
+  const serialized = JSON.stringify(session);
+  const isCurrent = () =>
+    matchesSessionScope(scope) && provisionedSession === session;
+  const write = () =>
+    driverStorage.setItemAsync(DRIVER_SESSION_KEY, serialized).then(
+      () => true,
+      () => false,
+    );
+  sessionStorageWritesInFlight += 1;
+  try {
+    // Retry a transient failure once before the OS can stop this process.
+    // If the store stays locked, foreground hydration will try again.
+    let saved = await write();
+    if (!saved && isCurrent()) saved = await write();
+    // A foreground retry can finish after another rotation of this binding.
+    if (!isCurrent()) {
+      await reconcileStaleSessionStorage(serialized);
+      return;
+    }
+    rotationNeedsSave = !saved;
+  } finally {
+    sessionStorageWritesInFlight -= 1;
+  }
 }
 
 export function hasDriverDevOverride(): boolean {
@@ -828,11 +1086,21 @@ export function isDriverIdentityHydrated(): boolean {
 }
 
 export async function initializeDriverIdentity(): Promise<void> {
+  // An older native write can briefly expose another driver's session before
+  // its completion handler restores the current value. Keep the live identity
+  // throughout that window, including the signed-out state during deletion.
+  if (sessionStorageWritesInFlight > 0) {
+    return;
+  }
   if (hydrationPromise) {
     return hydrationPromise;
   }
 
-  hydrationPromise = (async () => {
+  const startEpoch = driverSessionEpoch;
+  const startMutationId = activeSessionMutationId;
+  const startSession = provisionedSession;
+
+  const promise = (async () => {
     if (DEV_DRIVER_ID) {
       setDriverIdentityIssue(null);
       applySession(null);
@@ -842,6 +1110,15 @@ export async function initializeDriverIdentity(): Promise<void> {
 
     const storedSessionJson =
       await driverStorage.getItemAsync(DRIVER_SESSION_KEY);
+    if (
+      driverSessionEpoch !== startEpoch ||
+      activeSessionMutationId !== startMutationId ||
+      provisionedSession !== startSession ||
+      sessionStorageWritesInFlight > 0
+    ) {
+      hydrated = true;
+      return;
+    }
     if (!storedSessionJson) {
       setDriverIdentityIssue(null);
       applySession(null, { resetEpoch: true });
@@ -849,15 +1126,36 @@ export async function initializeDriverIdentity(): Promise<void> {
       return;
     }
 
-    let storedSession: DriverDeviceProvisioningSession;
+    let storedSession: StoredDriverSession;
     try {
       storedSession = JSON.parse(
         storedSessionJson,
-      ) as DriverDeviceProvisioningSession;
+      ) as StoredDriverSession;
     } catch {
-      setDriverIdentityIssue("裝置登入資料已失效，請重新註冊。");
-      await clearStoredSession({ keepUndeliveredSos: true });
+      if (
+        driverSessionEpoch !== startEpoch ||
+        activeSessionMutationId !== startMutationId
+      ) {
+        hydrated = true;
+        return;
+      }
+      await clearStoredSession({
+        keepUndeliveredSos: true,
+        issueMessage: "裝置登入資料已失效，請重新註冊。",
+      });
       hydrated = true;
+      return;
+    }
+
+    // A locked device may still hold the consumed token. Retry only for this
+    // binding, leaving sign-out and replacement sessions authoritative.
+    const scope = captureSessionScope();
+    if (
+      rotationNeedsSave &&
+      startSession &&
+      belongsToBinding(storedSession, scope)
+    ) {
+      await saveRotatedSession(startSession, scope);
       return;
     }
 
@@ -866,15 +1164,26 @@ export async function initializeDriverIdentity(): Promise<void> {
     setDriverIdentityIssue(null);
     hydrated = true;
   })().finally(() => {
-    hydrationPromise = null;
+    if (hydrationPromise === promise) {
+      hydrationPromise = null;
+    }
   });
 
-  return hydrationPromise;
+  hydrationPromise = promise;
+  return promise;
 }
 
-export async function refreshDriverSessionSingleFlight(): Promise<DriverDeviceProvisioningSession> {
-  if (refreshPromise) {
-    return refreshPromise;
+async function refreshDriverSessionForScope(
+  expectedScope: DriverSessionScope,
+): Promise<DriverDeviceProvisioningSession> {
+  if (!matchesSessionScope(expectedScope)) {
+    const staleError = createStaleSessionError();
+    tagErrorWithSessionScope(staleError, expectedScope);
+    throw staleError;
+  }
+
+  if (activeRefresh && isSameSessionScope(activeRefresh.scope, expectedScope)) {
+    return activeRefresh.promise;
   }
 
   if (!provisionedSession) {
@@ -884,31 +1193,68 @@ export async function refreshDriverSessionSingleFlight(): Promise<DriverDevicePr
   }
 
   const sessionToRefresh = provisionedSession;
+  const entry: ActiveRefreshEntry = {
+    scope: expectedScope,
+    promise: undefined as unknown as Promise<DriverDeviceProvisioningSession>,
+  };
 
-  refreshPromise = (async () => {
+  entry.promise = (async () => {
     try {
-      const refreshedSession = await publicClient.refreshDriverDeviceSession({
+      const replacement = await publicClient.refreshDriverDeviceSession({
         refreshToken: sessionToRefresh.refreshToken,
         deviceId: sessionToRefresh.deviceId,
       });
 
-      // A rotated refresh token is persisted before any waiter resumes,
-      // so no waiter reuses a consumed token.
-      await persistSession(refreshedSession);
+      if (
+        !matchesSessionScope(expectedScope) ||
+        !belongsToBinding(replacement, expectedScope)
+      ) {
+        const staleError = createStaleSessionError();
+        tagErrorWithSessionScope(staleError, expectedScope);
+        throw staleError;
+      }
+
+      // The server has consumed the old token. Keep its replacement even if
+      // SecureStore is locked, and await the write before releasing waiters.
+      const refreshedSession: StoredDriverSession = {
+        ...replacement,
+        localRegisteredAtMs: sessionToRefresh.localRegisteredAtMs,
+      };
+      applySession(refreshedSession);
+      await saveRotatedSession(refreshedSession, expectedScope);
+      if (!matchesSessionScope(expectedScope)) {
+        const staleError = createStaleSessionError();
+        tagErrorWithSessionScope(staleError, expectedScope);
+        throw staleError;
+      }
       setDriverIdentityIssue(null);
       return refreshedSession;
     } catch (error) {
-      if (isDriverSessionAuthFailure(error)) {
-        setDriverIdentityIssue(getDriverIdentityIssueMessage(error));
-        await clearStoredSession({ keepUndeliveredSos: true });
+      tagErrorWithSessionScope(error, expectedScope);
+      if (isDriverSessionAuthFailure(error) && matchesSessionScope(expectedScope)) {
+        const cleared = await clearStoredSession({
+          keepUndeliveredSos: true,
+          expectedScope,
+          issueMessage: getDriverIdentityIssueMessage(error),
+        });
+        if (cleared) {
+          markErrorClearedSession(error);
+        }
       }
       throw error;
     }
   })().finally(() => {
-    refreshPromise = null;
+    if (activeRefresh === entry) {
+      activeRefresh = null;
+    }
   });
 
-  return refreshPromise;
+  activeRefresh = entry;
+  return entry.promise;
+}
+
+export async function refreshDriverSessionSingleFlight(): Promise<DriverDeviceProvisioningSession> {
+  return refreshDriverSessionForScope(captureSessionScope());
 }
 
 export function isDriverIdentityProvisioned(): boolean {
@@ -927,11 +1273,13 @@ async function registerDriverDeviceWithProof(
     deviceId,
     deviceLabel: deviceLabel?.trim() || null,
   });
-  setDriverIdentityIssue(null);
-  await persistSession(session, { resetEpoch: true });
-  await discardSosCaseOfOtherDriver(session.driverId);
-  noteDriverSosSignedIn();
-  hydrated = true;
+  const persisted = await persistRegisteredSession(session);
+  if (persisted) {
+    setDriverIdentityIssue(null);
+    await discardSosCaseOfOtherDriver(session.driverId);
+    noteDriverSosSignedIn();
+    hydrated = true;
+  }
   return session;
 }
 
@@ -972,19 +1320,18 @@ export function formatDriverRegistrationError(error: unknown): string {
 }
 
 export async function clearDriverProvisioning(): Promise<void> {
-  setDriverIdentityIssue(null);
-  await clearStoredSession();
+  await clearStoredSession({ issueMessage: null });
   hydrated = true;
 }
 
 export async function revokeDriverDeviceBinding(): Promise<void> {
   if (DEV_DRIVER_ID || !provisionedSession) {
-    setDriverIdentityIssue(null);
-    await clearStoredSession();
+    await clearStoredSession({ issueMessage: null });
     hydrated = true;
     return;
   }
 
+  const revokeScope = captureSessionScope();
   try {
     const session = provisionedSession;
     const bearerClient = createDriverBearerClient(
@@ -1000,9 +1347,13 @@ export async function revokeDriverDeviceBinding(): Promise<void> {
     // If remote revoke fails (e.g. offline or server error), local credentials
     // are still safely wiped in finally block to ensure local logout posture.
   } finally {
-    setDriverIdentityIssue(null);
-    await clearStoredSession();
-    hydrated = true;
+    if (matchesSessionScope(revokeScope)) {
+      await clearStoredSession({
+        expectedScope: revokeScope,
+        issueMessage: null,
+      });
+      hydrated = true;
+    }
   }
 }
 
@@ -1086,6 +1437,7 @@ let pendingCompletionInFlight: {
 async function postPendingDriverTaskCompletion(
   pending: PendingDriverTaskCompletion,
 ): Promise<DriverTaskRecord> {
+  const requestScope = captureSessionScope();
   try {
     const task = await getDriverClient().completeTask(
       pending.taskId,
@@ -1097,7 +1449,7 @@ async function postPendingDriverTaskCompletion(
     await clearPendingDriverTaskCompletion(pending);
     return task;
   } catch (error) {
-    if (await recoverDriverSessionFromApiError(error)) {
+    if (await recoverDriverSessionFromApiError(error, requestScope)) {
       throw error;
     }
 
@@ -1172,10 +1524,11 @@ export async function acceptForwardedDriverOffer(
   ) {
     command.expectedOfferEpoch = options.expectedOfferEpoch;
   }
+  const requestScope = captureSessionScope();
   try {
     return await getDriverClient().acceptForwardedOrder(taskId, command);
   } catch (error) {
-    await recoverDriverSessionFromApiError(error);
+    await recoverDriverSessionFromApiError(error, requestScope);
     throw error;
   }
 }
@@ -1196,10 +1549,11 @@ export async function rejectForwardedDriverOffer(
   ) {
     command.expectedOfferEpoch = options.expectedOfferEpoch;
   }
+  const requestScope = captureSessionScope();
   try {
     return await getDriverClient().rejectForwardedOrder(taskId, command);
   } catch (error) {
-    await recoverDriverSessionFromApiError(error);
+    await recoverDriverSessionFromApiError(error, requestScope);
     throw error;
   }
 }
@@ -1242,54 +1596,71 @@ function createDriverClientProxy(): ApiClient {
       }
 
       return async function (...args: any[]) {
-        // 1. Initial invocation
-        try {
-          if (!client) {
-            throw new Error(
-              "Driver identity is not provisioned. Complete device registration or " +
-                "set EXPO_PUBLIC_DRIVER_ID for explicit development override.",
-            );
-          }
-          const currentMethod = (client as any)[prop];
-          return await currentMethod.apply(client, args);
-        } catch (error) {
-          // If 403 Forbidden: never refresh, never logout, surface permission error
-          if (isForbidden403Error(error)) {
-            throw error;
-          }
-
-          // If 401 Unauthorized: single-flight refresh and retry once
-          if (isUnauthorized401Error(error)) {
-            if (DEV_DRIVER_ID && !provisionedSession) {
+        if (!client) {
+          throw new Error(
+            "Driver identity is not provisioned. Complete device registration or " +
+              "set EXPO_PUBLIC_DRIVER_ID for explicit development override.",
+          );
+        }
+        const requestScope = captureSessionScope();
+        let triedNewerToken = false;
+        let refreshed = false;
+        for (;;) {
+          const requestClient = client;
+          const requestSession = provisionedSession;
+          const method = (requestClient as any)[prop];
+          try {
+            return await method.apply(requestClient, args);
+          } catch (error) {
+            tagErrorWithSessionScope(error, requestScope);
+            if (
+              isForbidden403Error(error) ||
+              !isUnauthorized401Error(error) ||
+              !provisionedSession ||
+              !matchesSessionScope(requestScope)
+            ) {
               throw error;
             }
 
-            // Trigger or join single-flight refresh
-            await refreshDriverSessionSingleFlight();
-
-            // Retry once with new token
-            try {
-              if (!client) {
-                throw new Error(
-                  "Driver identity is not provisioned. Complete device registration or " +
-                    "set EXPO_PUBLIC_DRIVER_ID for explicit development override.",
-                );
-              }
-              const retryMethod = (client as any)[prop];
-              return await retryMethod.apply(client, args);
-            } catch (retryError) {
-              // Second 401: clear session, logout, set issue
-              if (isUnauthorized401Error(retryError)) {
-                setDriverIdentityIssue(
-                  getDriverIdentityIssueMessage(retryError),
-                );
-                await clearStoredSession({ keepUndeliveredSos: true });
-              }
-              throw retryError;
+            // A delayed 401 can predate another request's rotation. Try that
+            // token once without spending this request's single refresh.
+            const rotated =
+              requestSession?.accessToken !== provisionedSession.accessToken;
+            const refreshing =
+              activeRefresh &&
+              isSameSessionScope(activeRefresh.scope, requestScope);
+            if (rotated && !triedNewerToken && !refreshing) {
+              triedNewerToken = true;
+              continue;
             }
-          }
+            if (!refreshed) {
+              const result = await refreshDriverSessionForScope(requestScope);
+              // A request using the just-issued token can join the tail of
+              // its own storage write. That wait supplied no replacement.
+              if (result === requestSession && result === provisionedSession) {
+                await refreshDriverSessionForScope(requestScope);
+              }
+              if (!matchesSessionScope(requestScope) || !client) {
+                throw error;
+              }
+              refreshed = true;
+              continue;
+            }
 
-          throw error;
+            // Never invalidate a newer token that this request hasn't used.
+            if (rotated || refreshing) {
+              throw createStaleSessionError();
+            }
+            const cleared = await clearStoredSession({
+              keepUndeliveredSos: true,
+              expectedScope: requestScope,
+              issueMessage: getDriverIdentityIssueMessage(error),
+            });
+            if (cleared) {
+              markErrorClearedSession(error);
+            }
+            throw error;
+          }
         }
       };
     },

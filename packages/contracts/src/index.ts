@@ -5979,6 +5979,8 @@ export interface ReimbursementBatchRecord {
   remittanceProofId: string | null;
   items: ReimbursementItemRecord[];
   approvedAt: string | null;
+  /** First approval only. Older batches can have an approval time without a reason. */
+  approvalReason?: string | null;
   paidAt: string | null;
   /**
    * Authoritative Q-ADM12 six-state workflow position. Separate from
@@ -6005,6 +6007,8 @@ export interface ReimbursementBatchRecord {
 
 export interface ApproveReimbursementBatchCommand {
   statementId: string;
+  /** Non-blank when provided. Legacy clients send only the statement ID. */
+  approvalReason?: string;
 }
 
 export interface MarkReimbursementPaidCommand {
