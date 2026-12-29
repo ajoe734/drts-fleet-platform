@@ -200,6 +200,7 @@ class SupervisorTickPersistenceTests(unittest.TestCase):
         (root / "board.json").write_text(json.dumps({"tasks": [
             {"id": "T", "status": "done", "owner": "A", "candidate_lifecycle_version": 1,
              "worker_outcomes": {"exit": {"command": "handoff", "outcome": "advanced"}}},
+            {"id": "U", "status": "in_progress", "owner": "B", "candidate_lifecycle_version": 1},
         ]}))
         self.now = "2026-12-29T12:00:00Z"
         self.enterContext(patch.object(runtime, "utc_now", side_effect=lambda: self.now))
@@ -220,10 +221,13 @@ class SupervisorTickPersistenceTests(unittest.TestCase):
         state["supervisor"].update(pid=1, last_heartbeat_at=previous, last_tick_completed_at=previous)
         state["workers"] = {
             "exit": {"status": "running", "run_id": "exit", "agent_id": "a",
-                     "task_id": "T", "pid": exited.pid},
+                     "task_id": "T", "pid": exited.pid, "queue_event_id": "first"},
             "live": {"status": "running", "run_id": "live", "agent_id": "b",
-                     "task_id": "U", "pid": live.pid},
+                     "task_id": "U", "pid": live.pid, "queue_event_id": "second"},
         }
+        Path(self.config["paths"]["event_queue"]).write_text(
+            '{"event_id":"first","task_id":"T"}\n{"event_id":"second","task_id":"U"}\n'
+        )
         state["provider_pauses"]["a"] = {"kind": "maintenance"}
         runtime_repo.save_runtime_state(self.config, state)
         self.config["supervisor"]["max_worker_history"] = 1
@@ -263,6 +267,8 @@ class SupervisorTickPersistenceTests(unittest.TestCase):
                     self.assertEqual(supervisor["mode_occupancy"]["execution"]["running"], 1)
                     self.assertEqual(snapshot["workers"]["exit"]["terminal_outcome"], "advanced")
                     self.assertEqual(snapshot["workers"]["live"]["pid"], live.pid)
+                    self.assertEqual(snapshot["queue"]["events"]["first"]["status"], "completed")
+                    self.assertEqual(snapshot["queue"]["events"]["second"]["status"], "started")
                     self.assertEqual(snapshot["provider_pauses"]["a"]["kind"], "maintenance")
             finally:
                 release.set()
@@ -274,6 +280,7 @@ class SupervisorTickPersistenceTests(unittest.TestCase):
         self.assertEqual(saved["last_tick_completed_at"], self.now)
         self.assertEqual(saved["tick"]["phase"], "complete")
         self.assertEqual(final["workers"]["live"]["pid"], live.pid)
+        self.assertEqual(final["queue"]["events"]["second"]["status"], "started")
         self.assertEqual(final["provider_pauses"]["a"]["kind"], "maintenance")
         self.assertEqual(json.loads(runtime_repo.state_digest_path(self.config).read_text())["supervisor"], saved)
         runtime._sd_notify.assert_called_once_with("WATCHDOG=1")
@@ -368,6 +375,31 @@ save_runtime_state(config, state)
         self.assertEqual(supervisor["tick"]["last_completed_at"], dispatched)
         self.assertEqual(supervisor["tick"]["failed_at"], self.now)
         runtime.refresh_control_plane_summary.assert_not_called()
+
+    def test_maintenance_failure_ages_the_heartbeat_until_next_success(self) -> None:
+        started = self.now
+
+        def fail(*_args):
+            self.now = "2026-12-29T12:01:00Z"
+            raise RuntimeError("cleanup failed")
+
+        runtime.cleanup_inactive_worker_worktrees.side_effect = fail
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+            runtime.run_once(self.config, watch=True, quiet=True)
+        supervisor = json.loads(self.path.read_text())["supervisor"]
+        self.assertEqual(supervisor["last_heartbeat_at"], started)
+        self.assertIsNone(supervisor.get("last_tick_completed_at"))
+        self.assertEqual(supervisor["tick"]["last_completed_phase"], "workers")
+        self.assertEqual(supervisor["tick"]["last_completed_at"], started)
+        self.assertEqual(supervisor["tick"]["failed_at"], self.now)
+        runtime.sync_github_bus.assert_not_called()
+
+        runtime.cleanup_inactive_worker_worktrees.side_effect = None
+        runtime.run_once(self.config, watch=True, quiet=True)
+        supervisor = json.loads(self.path.read_text())["supervisor"]
+        self.assertEqual(supervisor["started_at"], started)
+        self.assertEqual(supervisor["last_tick_completed_at"], self.now)
+        self.assertNotIn("failed_at", supervisor["tick"])
 
 
 if __name__ == "__main__":
