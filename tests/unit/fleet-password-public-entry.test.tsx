@@ -609,8 +609,8 @@ describe("Fleet /login explains a failed Google login (codes from fleet-partner-
     {
       // One text for every refusal, so it does not tell whether an account exists.
       code: "AUTH_SESSION_EXCHANGE_DENIED",
-      zh: "這次登入未通過驗證。請重新登入，並選擇車行管理者邀請的 Google 帳號。若您是從邀請連結進來，邀請可能已使用、已過期或已撤回，請聯絡邀請您的管理者重新寄送。",
-      en: "This sign-in could not be verified. Sign in again with the Google account your fleet administrator invited. If you came from an invitation link, the invitation may have been used, expired or withdrawn. Ask the administrator who invited you to send a new one.",
+      zh: "請選擇已綁定車行的 Google 帳號。若是第一次登入，請先開啟邀請信中的連結，接受車行邀請。",
+      en: "Choose the Google account linked to your fleet. If this is your first sign-in, open the link in your invitation email to accept it first.",
     },
     {
       code: "INVITATION_INVALID",
@@ -639,6 +639,30 @@ describe("Fleet /login explains a failed Google login (codes from fleet-partner-
       const { markup, alert } = await render(locale, error);
       expect(alert).toBe(`${TITLE[locale]} ${GENERAL[locale]}`);
       for (const text of [error].flat()) expect(markup).not.toContain(text);
+    }
+  });
+
+  it("offers an explicit invitation retry without putting a secret on the page", async () => {
+    for (const locale of ["zh", "en"] as const) {
+      const { markup, alert } = await render(locale, "INVITATION_LOGIN_RETRY");
+      expect(alert).toContain("Google");
+      expect(alert).toContain(
+        locale === "zh"
+          ? "無法再用這份邀請綁定 Google"
+          : "cannot use it again to link Google",
+      );
+      expect(markup).toContain('name="retry_invitation" value="1"');
+      expect(markup).toContain('href="/login"');
+      expect(markup).not.toContain('name="token"');
+      for (const error of [
+        undefined,
+        "AUTH_SESSION_EXCHANGE_DENIED",
+        "INVITATION_RESTART_REQUIRED",
+      ]) {
+        expect((await render(locale, error)).markup).not.toContain(
+          "retry_invitation",
+        );
+      }
     }
   });
 
