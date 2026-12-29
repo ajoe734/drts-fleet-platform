@@ -33,8 +33,10 @@ export function startCallerMedia(
     }
     const current = turn;
     const frame = current.frames[current.index++];
-    if (!current.started && !frame.equals(SILENCE_FRAME))
+    if (!current.started && !frame.equals(SILENCE_FRAME)) {
       current.started = true;
+      current.onSpeechStart?.();
+    }
     ws.sendBinary(frame);
     if (current.index === current.frames.length) {
       turn = null;
@@ -54,11 +56,11 @@ export function startCallerMedia(
     get stopped() {
       return stopped;
     },
-    speak(frames) {
+    speak(frames, onSpeechStart) {
       if (stopped) return Promise.resolve(false);
       if (turn) throw new Error("caller_utterance_overlap");
       return new Promise((resolve) => {
-        turn = { frames, index: 0, started: false, resolve };
+        turn = { frames, index: 0, started: false, onSpeechStart, resolve };
       });
     },
   };

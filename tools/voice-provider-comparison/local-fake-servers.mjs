@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { upgradeLoopbackWebSocket } from "../voice-d2-live-provider/loopback-ws.mjs";
 import { computeOrdersSnapshotSha256 } from "./live-driver.mjs";
-import { computeUlawRms } from "../voice-d2-live-provider/synthetic-audio.mjs";
+import {
+  computeUlawRms,
+  linear16SampleToUlaw,
+} from "../voice-d2-live-provider/synthetic-audio.mjs";
 import { bookingProtocol, executeBookingTool } from "./offline-booking.mjs";
 
 function makeAudiblePcm16Base64(sampleRateHz = 24000, durationMs = 200) {
@@ -418,7 +421,7 @@ export async function startLocalFakeProviderWsServer({
     24000,
     mode === "booking" ? 800 : 220,
   );
-  const bookingStats = { responsesSent: 0, callerTurns: 0, decisions: 0 };
+  const bookingStats = { callerTurns: 0, decisions: 0 };
   let connectionsOpened = 0;
   let connectionsClosed = 0;
   let activeSockets = new Set();
@@ -441,7 +444,6 @@ export async function startLocalFakeProviderWsServer({
     connectionsOpened += 1;
     activeSockets.add(ws);
     let sessionReady = false;
-    let repliedForTurn = false;
     let turnTimer = null;
 
     ws.on("close", () => {
@@ -455,95 +457,127 @@ export async function startLocalFakeProviderWsServer({
       }
     });
 
-    const emitOpenAiReply = () => {
-      if (ws.closed || mode === "stall_forever") return;
-      responsesSent += 1;
-      const respId = `resp_fake_${responsesSent}`;
+    const openai = provider === "openai_realtime";
+    const send = (message) =>
       ws.sendText(
-        JSON.stringify({
-          type: "response.created",
-          response: { id: respId, status: "in_progress", output: [] },
-        }),
+        JSON.stringify(
+          openai ? { event_id: randomUUID(), ...message } : message,
+        ),
       );
-      ws.sendText(
-        JSON.stringify({
-          type: "response.output_audio.delta",
-          response_id: respId,
-          delta: audiblePcm24k,
-        }),
-      );
-      const omitUsage = mode === "partial_missing_usage" && responsesSent >= 2;
-      ws.sendText(
-        JSON.stringify({
-          type: "response.done",
-          response: {
-            id: respId,
-            status: "completed",
-            output: [],
-            ...(omitUsage
-              ? { usage: null }
-              : {
-                  usage: {
-                    total_tokens: 1000,
-                    input_tokens: 600,
-                    output_tokens: 400,
-                  },
-                }),
-          },
-        }),
-      );
-    };
+    const audio = Buffer.from(audiblePcm24k, "base64");
+    const ulaw = Buffer.alloc(audio.length / 6);
+    for (let i = 0; i < ulaw.length; i++)
+      ulaw[i] = linear16SampleToUlaw(audio.readInt16LE(i * 6));
 
-    const emitGeminiReply = () => {
+    function reply(calls = [], metadata) {
       if (ws.closed || mode === "stall_forever") return;
-      responsesSent += 1;
+      responsesSent++;
       const omitUsage = mode === "partial_missing_usage" && responsesSent >= 2;
-      ws.sendText(
-        JSON.stringify({
-          serverContent: {
-            modelTurn: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: "audio/pcm;rate=24000",
-                    data: audiblePcm24k,
-                  },
-                },
-              ],
+      if (!openai) {
+        if (calls.length)
+          send({
+            toolCall: {
+              functionCalls: calls.map(({ name, args }) => ({
+                id: randomUUID(),
+                name,
+                args,
+              })),
             },
-            generationComplete: true,
-          },
-        }),
-      );
-      ws.sendText(
-        JSON.stringify({
+          });
+        else
+          send({
+            serverContent: {
+              modelTurn: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: "audio/pcm;rate=24000",
+                      data: audiblePcm24k,
+                    },
+                  },
+                ],
+              },
+              generationComplete: true,
+            },
+          });
+        send({
           serverContent: { turnComplete: true },
-          ...(omitUsage
-            ? {}
+          usageMetadata: omitUsage
+            ? undefined
             : {
-                usageMetadata: {
-                  promptTokenCount: 261,
-                  responseTokenCount: 40,
-                  thoughtsTokenCount: 112,
-                  totalTokenCount: 413,
-                },
-              }),
-        }),
-      );
-    };
-
-    if (provider === "openai_realtime") {
-      ws.sendText(
-        JSON.stringify({
-          type: "session.created",
-          session: { id: `sess_fake_${connectionsOpened}` },
-        }),
-      );
+                promptTokenCount: 261,
+                responseTokenCount: 40,
+                thoughtsTokenCount: 112,
+                totalTokenCount: 413,
+              },
+        });
+        return;
+      }
+      const id = randomUUID();
+      send({
+        type: "response.created",
+        response: { id, metadata, status: "in_progress", output: [] },
+      });
+      const output = calls.map(({ name, args }, output_index) => {
+        const item = {
+          id: randomUUID(),
+          type: "function_call",
+          status: "completed",
+          call_id: randomUUID(),
+          name,
+          arguments: JSON.stringify(args),
+        };
+        send({
+          type: "response.function_call_arguments.done",
+          response_id: id,
+          item_id: item.id,
+          output_index,
+          call_id: item.call_id,
+          name,
+          arguments: item.arguments,
+        });
+        return item;
+      });
+      if (!calls.length) {
+        const item_id = randomUUID();
+        send({
+          type: "response.output_audio.delta",
+          response_id: id,
+          item_id,
+          output_index: 0,
+          content_index: 0,
+          delta: ulaw.toString("base64"),
+        });
+        send({
+          type: "response.output_audio.done",
+          response_id: id,
+          item_id,
+          output_index: 0,
+          content_index: 0,
+        });
+      }
+      send({
+        type: "response.done",
+        response: {
+          id,
+          status: "completed",
+          metadata,
+          output,
+          usage: omitUsage
+            ? null
+            : { total_tokens: 1000, input_tokens: 600, output_tokens: 400 },
+        },
+      });
     }
 
+    if (openai)
+      send({
+        type: "session.created",
+        session: { id: `sess_fake_${connectionsOpened}` },
+      });
     const script =
       mode === "booking" &&
-      bookingProtocol(ws, provider, audiblePcm24k, bookingStats);
+      bookingProtocol(provider, send, reply, bookingStats);
     ws.on("message", (raw) => {
       if (typeof raw !== "string") return;
       let msg;
@@ -553,67 +587,31 @@ export async function startLocalFakeProviderWsServer({
         return;
       }
 
-      if (script) {
-        if (
-          msg.type === "input_audio_buffer.append" ||
-          msg.realtimeInput?.audio
-        )
-          receivedAudioFrames++;
-        script(msg);
+      const encoded = openai
+        ? msg.audio
+        : (msg.realtimeInput?.audio?.data ??
+          msg.realtimeInput?.mediaChunks?.[0]?.data);
+      if (encoded) receivedAudioFrames++;
+      if (script) return script(msg);
+      if (!sessionReady && (msg.type === "session.update" || msg.setup)) {
+        sessionReady = true;
+        send(
+          openai
+            ? { type: "session.updated", session: msg.session ?? {} }
+            : { setupComplete: { sessionId: `gem_fake_${connectionsOpened}` } },
+        );
         return;
       }
-      if (provider === "openai_realtime") {
-        if (!sessionReady && msg.type === "session.update") {
-          sessionReady = true;
-          ws.sendText(
-            JSON.stringify({
-              type: "session.updated",
-              session: msg.session ?? {},
-            }),
-          );
-          return;
-        }
-        if (msg.type === "input_audio_buffer.append") {
-          receivedAudioFrames += 1;
-          if (computeUlawRms(Buffer.from(msg.audio, "base64")) < 0.01) return;
-          if (receivedAudioFrames === 1 || !turnTimer) {
-            repliedForTurn = false;
-          }
-          if (!repliedForTurn && !turnTimer && mode !== "stall_forever") {
-            turnTimer = setTimeout(() => {
-              turnTimer = null;
-              repliedForTurn = true;
-              emitOpenAiReply();
-            }, 120);
-            if (typeof turnTimer.unref === "function") turnTimer.unref();
-          }
-        }
-      } else {
-        if (!sessionReady && msg.setup) {
-          sessionReady = true;
-          ws.sendText(
-            JSON.stringify({
-              setupComplete: { sessionId: `gem_fake_${connectionsOpened}` },
-            }),
-          );
-          return;
-        }
-        if (msg.realtimeInput?.mediaChunks || msg.realtimeInput?.audio) {
-          receivedAudioFrames += 1;
-          const encoded =
-            msg.realtimeInput.audio?.data ??
-            msg.realtimeInput.mediaChunks?.[0]?.data;
-          if (!encoded || !Buffer.from(encoded, "base64").some((b) => b !== 0))
-            return;
-          if (!turnTimer && mode !== "stall_forever") {
-            turnTimer = setTimeout(() => {
-              turnTimer = null;
-              emitGeminiReply();
-            }, 120);
-            if (typeof turnTimer.unref === "function") turnTimer.unref();
-          }
-        }
-      }
+      if (!encoded || turnTimer || mode === "stall_forever") return;
+      // Continuous carrier silence is not a request for a new response.
+      const bytes = Buffer.from(encoded, "base64");
+      if (openai ? computeUlawRms(bytes) < 0.01 : !bytes.some((b) => b !== 0))
+        return;
+      turnTimer = setTimeout(() => {
+        turnTimer = null;
+        reply();
+      }, 120);
+      turnTimer.unref?.();
     });
   });
 

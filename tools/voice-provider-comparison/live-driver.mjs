@@ -1602,7 +1602,7 @@ export async function startVoiceApiAccountingProxy({
             reqUrl.includes("/confirmation-readback")
           ) {
             rawEvent.kind = "readback";
-            rawEvent.armed = up.status >= 200 && up.status < 300;
+            rawEvent.armed = up.ok && d?.armed === true;
           } else if (req.method === "POST") {
             rawEvent.kind = "post_other";
           }
@@ -2470,11 +2470,11 @@ export function createLiveVoiceComparisonDriver({
         signal?.removeEventListener("abort", onAbort);
         reject(new Error("media_ws_timeout"));
       }, timeouts.media_ws_connect_ms ?? 15_000);
-      const onConn = ({ connectionId, sessionId }) => {
+      const onConn = ({ connectionId }) => {
         clearTimeout(t);
         signal?.removeEventListener("abort", onAbort);
         rt.ariServer.core.off("media_ws_connected", onConn);
-        resolve({ connectionId, sessionId });
+        resolve(connectionId);
       };
       const onAbort = () => {
         clearTimeout(t);
@@ -2489,16 +2489,17 @@ export function createLiveVoiceComparisonDriver({
       ani,
     });
     activeChannelId = channelId;
-    const { connectionId } = await mediaPromise;
-    caller = startCallerMedia(rt.ariServer.core, connectionId, {
+    const connectionId = await mediaPromise;
+    const media = startCallerMedia(rt.ariServer.core, connectionId, {
       quietMs:
         timeouts.silence_settle_ms ??
         SHARED_COMPARISON_TIMEOUTS.silence_settle_ms,
       intervalMs: localFakeEndpoints ? frameIntervalMs : 20,
       signal,
     });
+    caller = media;
     await sleep(timeouts.post_setup_settle_ms ?? 2_500, signal);
-    return { channelId, caller };
+    return { channelId, caller: media };
   }
 
   async function sendUtteranceAndWait(
@@ -2516,8 +2517,12 @@ export function createLiveVoiceComparisonDriver({
     );
     sentUtteranceDigests.set(utteranceId, verifiedSha);
 
-    const beforeAudio = outboundAudioPackets;
-    if (!(await media.speak(frames))) {
+    // A greeting that delayed this turn cannot count as its answer.
+    let beforeAudio = outboundAudioPackets;
+    const sent = await media.speak(frames, () => {
+      beforeAudio = outboundAudioPackets;
+    });
+    if (!sent) {
       return { sawAudio: false, armed: false, aborted: true };
     }
     const deadline =

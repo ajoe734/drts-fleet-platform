@@ -1,10 +1,7 @@
 // Loopback only. The worker must issue every tool request and supply the
 // evidence for both confirmations. Neither fake has access to the caller clock.
 import { randomUUID } from "node:crypto";
-import {
-  computeUlawRms,
-  linear16SampleToUlaw,
-} from "../voice-d2-live-provider/synthetic-audio.mjs";
+import { computeUlawRms } from "../voice-d2-live-provider/synthetic-audio.mjs";
 
 export function executeBookingTool(
   session,
@@ -64,6 +61,7 @@ export function executeBookingTool(
       if (proposal?.refs.proposal_ref !== args.proposal_ref)
         return result({}, "rejected", "PROPOSAL_EXPIRED");
       proposal.id = randomUUID();
+      delete proposal.armed;
       return result({
         ...proposal.refs,
         confirmation_id: proposal.id,
@@ -112,105 +110,8 @@ const utterance = "我確認";
 const usage = { total_tokens: 60, input_tokens: 45, output_tokens: 15 };
 
 // Realtime uses PCMU. Live sends PCM16 at 16 kHz and receives 24 kHz.
-export function bookingProtocol(ws, provider, pcmReply, stats) {
+export function bookingProtocol(provider, send, reply, stats) {
   const openai = provider === "openai_realtime";
-  const send = (message) =>
-    ws.sendText(
-      JSON.stringify(openai ? { event_id: randomUUID(), ...message } : message),
-    );
-  const audio = Buffer.from(pcmReply, "base64");
-  const ulaw = Buffer.alloc(audio.length / 6);
-  for (let i = 0; i < ulaw.length; i++)
-    ulaw[i] = linear16SampleToUlaw(audio.readInt16LE(i * 6));
-
-  function reply(calls = [], metadata) {
-    stats.responsesSent++;
-    if (!openai) {
-      if (calls.length)
-        send({
-          toolCall: {
-            functionCalls: calls.map(({ name, args }) => ({
-              id: randomUUID(),
-              name,
-              args,
-            })),
-          },
-        });
-      else
-        send({
-          serverContent: {
-            modelTurn: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: "audio/pcm;rate=24000",
-                    data: pcmReply,
-                  },
-                },
-              ],
-            },
-            generationComplete: true,
-          },
-        });
-      send({
-        serverContent: { turnComplete: true },
-        usageMetadata: {
-          promptTokenCount: 45,
-          responseTokenCount: 15,
-          totalTokenCount: 60,
-        },
-      });
-      return;
-    }
-    const id = randomUUID();
-    send({
-      type: "response.created",
-      response: { id, metadata, status: "in_progress", output: [] },
-    });
-    const output = calls.map(({ name, args }, output_index) => {
-      const item = {
-        id: randomUUID(),
-        type: "function_call",
-        status: "completed",
-        call_id: randomUUID(),
-        name,
-        arguments: JSON.stringify(args),
-      };
-      send({
-        type: "response.function_call_arguments.done",
-        response_id: id,
-        item_id: item.id,
-        output_index,
-        call_id: item.call_id,
-        name,
-        arguments: item.arguments,
-      });
-      return item;
-    });
-    if (!calls.length) {
-      const item_id = randomUUID();
-      send({
-        type: "response.output_audio.delta",
-        response_id: id,
-        item_id,
-        output_index: 0,
-        content_index: 0,
-        delta: ulaw.toString("base64"),
-      });
-      send({
-        type: "response.output_audio.done",
-        response_id: id,
-        item_id,
-        output_index: 0,
-        content_index: 0,
-      });
-    }
-    send({
-      type: "response.done",
-      response: { id, status: "completed", metadata, output, usage },
-    });
-  }
-
   const locations = {};
   let bookingRef;
   let proposalRef;
