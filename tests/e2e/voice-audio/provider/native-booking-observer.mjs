@@ -23,6 +23,8 @@ const SHA256_HEX_RE = /^[a-f0-9]{64}$/u;
 const MAX_TOOL_NAME_CHARS = 160;
 const TOOL_NAME_RE = /^[A-Za-z0-9_.:-]{1,160}$/u;
 const WIRE_ID_RE = /^[A-Za-z0-9_.:-]{1,160}$/u;
+const FORMAL_CONFIRMATION_UUID_REF_RE =
+  /^(?:exec_)?confirmation_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu;
 const REPEATED_UPPER_RUN_RE = /([A-Z])\1{11,}/u;
 const hasLongNonHexAlnumRun = (value) => {
   const matches = value.match(/[A-Za-z0-9]{64,}/gu);
@@ -31,247 +33,699 @@ const hasLongNonHexAlnumRun = (value) => {
 };
 const ROLLING_MOD1 = 67_108_859;
 const ROLLING_MOD2 = 67_108_879;
+const ROLLING_MOD3 = 67_108_913;
 const ROLLING_BASE1 = 131_071;
 const ROLLING_BASE2 = 131_101;
-const MAX_OBSERVED_DIGESTS = 1024;
-const MAX_OBSERVED_LENGTHS = 64;
+const ROLLING_BASE3 = 131_111;
+const AUDIO_BLOOM_BYTES = 262_144;
+const AUDIO_BLOOM_MASK = AUDIO_BLOOM_BYTES * 8 - 1;
+const TRANSCRIPT_BLOOM_BYTES = 65_536;
+const TRANSCRIPT_BLOOM_MASK = TRANSCRIPT_BLOOM_BYTES * 8 - 1;
+const PREFIX16_BLOOM_BYTES = 32_768;
+const PREFIX16_BLOOM_MASK = PREFIX16_BLOOM_BYTES * 8 - 1;
+const BLOOM_HASH_COUNT = 7;
 const MAX_SUBSTRING_INDEX_LEN = 2048;
+const MAX_EXACT_SENSITIVE_LEN = 131_072;
 const AUDIO_PREFIX_INDEX_LEN = 48;
+const LONG_TRANSCRIPT_PREFIX_LEN = 16;
 const MIN_EXACT_AUDIO_LEN = 4;
 const MIN_SUBSTRING_AUDIO_LEN = 8;
-const MIN_EXACT_TRANSCRIPT_LEN = 4;
-const MIN_SUBSTRING_TRANSCRIPT_LEN = 6;
+const MIN_EXACT_ASCII_TRANSCRIPT_LEN = 3;
+const MIN_SUBSTRING_ASCII_TRANSCRIPT_LEN = 6;
+const MIN_EXACT_NON_ASCII_TRANSCRIPT_LEN = 2;
+const MIN_SUBSTRING_NON_ASCII_TRANSCRIPT_LEN = 3;
+const MIN_UNFINISHED_CHUNK_INDEX_LEN = 8;
 const MAX_STREAM_TRANSCRIPT_CHARS = 4096;
 const MAX_STREAM_TRACKERS = 16;
+const MAX_PRE_MEDIA_SETUP_DECLS = 64;
+const TAG_AUDIO_EXACT = 1;
+const TAG_AUDIO_SUB = 2;
+const TAG_TR_EXACT = 3;
+const TAG_TR_SUB = 4;
+const TAG_TR_PREFIX16 = 5;
+const NON_ASCII_LETTER_RE = /(?=\P{ASCII})\p{L}/gu;
+const OFFICIAL_RESPOND_TO_CONFIRMATION_DECL_SHA256 =
+  "177874dd67b0c9681b4f888f4c8b4f48d5b705678d4ae0e2254fbfcc0e5a4ee8";
 
-function computeRollingFingerprint(value) {
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  const members = Object.keys(value)
+    .filter((key) => value[key] !== undefined)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`);
+  return `{${members.join(",")}}`;
+}
+
+function mix32(x) {
+  let h = x | 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+function bloomAdd(bytes, bitMask, tag, len, h1, h2, h3) {
+  const a = mix32(
+    Math.imul(tag, 0x9e3779b1) ^
+      Math.imul(len, 0x85ebca6b) ^
+      (h1 | 0) ^
+      Math.imul(h2 | 0, 0x27d4eb2d),
+  );
+  const b =
+    mix32(
+      Math.imul(tag, 0x165667b1) ^
+        Math.imul(len, 0xc2b2ae35) ^
+        (h3 | 0) ^
+        Math.imul(h1 | 0, 0x9e3779b9),
+    ) | 1;
+  for (let i = 0; i < BLOOM_HASH_COUNT; i += 1) {
+    const idx = (a + Math.imul(i, b) + i * i) & bitMask;
+    bytes[idx >>> 3] |= 1 << (idx & 7);
+  }
+}
+
+function bloomHas(bytes, bitMask, tag, len, h1, h2, h3) {
+  const a = mix32(
+    Math.imul(tag, 0x9e3779b1) ^
+      Math.imul(len, 0x85ebca6b) ^
+      (h1 | 0) ^
+      Math.imul(h2 | 0, 0x27d4eb2d),
+  );
+  const b =
+    mix32(
+      Math.imul(tag, 0x165667b1) ^
+        Math.imul(len, 0xc2b2ae35) ^
+        (h3 | 0) ^
+        Math.imul(h1 | 0, 0x9e3779b9),
+    ) | 1;
+  for (let i = 0; i < BLOOM_HASH_COUNT; i += 1) {
+    const idx = (a + Math.imul(i, b) + i * i) & bitMask;
+    if ((bytes[idx >>> 3] & (1 << (idx & 7))) === 0) return false;
+  }
+  return true;
+}
+
+function computeRollingTriplet(str, start = 0, end = str.length) {
   let h1 = 0;
   let h2 = 0;
-  for (let i = 0; i < value.length; i += 1) {
+  let h3 = 0;
+  for (let i = start; i < end; i += 1) {
+    const c = str.charCodeAt(i);
+    h1 = (h1 * ROLLING_BASE1 + c) % ROLLING_MOD1;
+    h2 = (h2 * ROLLING_BASE2 + c) % ROLLING_MOD2;
+    h3 = (h3 * ROLLING_BASE3 + c) % ROLLING_MOD3;
+  }
+  return { h1, h2, h3 };
+}
+
+function countNonAsciiLetters(str) {
+  const matches = str.match(NON_ASCII_LETTER_RE);
+  return matches ? matches.length : 0;
+}
+
+function getTranscriptThresholds(nonAsciiLetters) {
+  return nonAsciiLetters >= 2
+    ? {
+        minExact: MIN_EXACT_NON_ASCII_TRANSCRIPT_LEN,
+        minSub: MIN_SUBSTRING_NON_ASCII_TRANSCRIPT_LEN,
+      }
+    : {
+        minExact: MIN_EXACT_ASCII_TRANSCRIPT_LEN,
+        minSub: MIN_SUBSTRING_ASCII_TRANSCRIPT_LEN,
+      };
+}
+
+function isWhitespaceCode(c) {
+  if (c <= 0x20) {
+    return c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c || c === 0x0b;
+  }
+  if (c < 0x80) return false;
+  return /\s/u.test(String.fromCharCode(c));
+}
+
+function hasRollingSubstringMatch(value, targetLen, th1, th2, th3) {
+  if (targetLen > value.length) return false;
+  let h1 = 0;
+  let h2 = 0;
+  let h3 = 0;
+  let pow1 = 1;
+  let pow2 = 1;
+  let pow3 = 1;
+  for (let i = 0; i < targetLen; i += 1) {
     const c = value.charCodeAt(i);
     h1 = (h1 * ROLLING_BASE1 + c) % ROLLING_MOD1;
     h2 = (h2 * ROLLING_BASE2 + c) % ROLLING_MOD2;
+    h3 = (h3 * ROLLING_BASE3 + c) % ROLLING_MOD3;
+    if (i < targetLen - 1) {
+      pow1 = (pow1 * ROLLING_BASE1) % ROLLING_MOD1;
+      pow2 = (pow2 * ROLLING_BASE2) % ROLLING_MOD2;
+      pow3 = (pow3 * ROLLING_BASE3) % ROLLING_MOD3;
+    }
   }
-  return h1 * ROLLING_MOD2 + h2;
+  const limit = value.length - targetLen;
+  for (let i = 0; i <= limit; i += 1) {
+    if (h1 === th1 && h2 === th2 && h3 === th3) return true;
+    if (i < limit) {
+      const outC = value.charCodeAt(i);
+      const inC = value.charCodeAt(i + targetLen);
+      h1 =
+        (((h1 - ((outC * pow1) % ROLLING_MOD1) + ROLLING_MOD1) % ROLLING_MOD1) *
+          ROLLING_BASE1 +
+          inC) %
+        ROLLING_MOD1;
+      h2 =
+        (((h2 - ((outC * pow2) % ROLLING_MOD2) + ROLLING_MOD2) % ROLLING_MOD2) *
+          ROLLING_BASE2 +
+          inC) %
+        ROLLING_MOD2;
+      h3 =
+        (((h3 - ((outC * pow3) % ROLLING_MOD3) + ROLLING_MOD3) % ROLLING_MOD3) *
+          ROLLING_BASE3 +
+          inC) %
+        ROLLING_MOD3;
+    }
+  }
+  return false;
 }
 
 /**
- * Bounded, per-observer digest-only tracker of observed media chunks and
- * transcripts. Stores only SHA-256 digests, lengths, rolling-hash integers,
- * and streaming Hash state (zero raw audio or transcript text retained).
+ * Bounded, zero-eviction, digest-only tracker of observed media chunks and
+ * transcripts using lazily allocated Bloom filters, 3-mod polynomial rolling
+ * hashes, and integer-only streaming accumulators (zero raw audio or
+ * transcript text retained).
  */
 function createObservedSensitiveTracker() {
-  const fifoEntries = new Map();
-  const exactDigests = new Set();
-  const byLength = new Map();
+  let audioBloom = null;
+  let transcriptBloom = null;
+  let longPrefix16Bloom = null;
+  let longLengthsBits = null;
+  let audioSubLo = 0;
+  let audioSubHi = 0;
+  let hasAudioExactShort = false;
+  let hasTranscriptExact = false;
+  let shortLengthsMask = 0;
+  let hasObservedSensitive = false;
   const streamStates = new Map();
+  const preMediaSetupDeclDigests = new Set();
 
-  const removeFromByLength = (digest, entry) => {
-    if (!entry || !entry.inByLength) return;
-    const fpMap = byLength.get(entry.len);
-    if (!fpMap) return;
-    const bucket = fpMap.get(entry.fpKey);
-    if (bucket) {
-      bucket.delete(digest);
-      if (bucket.size === 0) fpMap.delete(entry.fpKey);
-    }
-    if (fpMap.size === 0) byLength.delete(entry.len);
-    entry.inByLength = false;
+  const ensureAudioBloom = () => {
+    if (!audioBloom) audioBloom = new Uint8Array(AUDIO_BLOOM_BYTES);
+    return audioBloom;
+  };
+  const ensureTranscriptBloom = () => {
+    if (!transcriptBloom) transcriptBloom = new Uint8Array(TRANSCRIPT_BLOOM_BYTES);
+    return transcriptBloom;
+  };
+  const ensureLongPrefixBloom = () => {
+    if (!longPrefix16Bloom) longPrefix16Bloom = new Uint8Array(PREFIX16_BLOOM_BYTES);
+    if (!longLengthsBits) longLengthsBits = new Uint32Array(65);
+    return longPrefix16Bloom;
   };
 
-  const insertDigest = (digest, len, fpKey, wantSubstring) => {
-    const existing = fifoEntries.get(digest);
-    if (existing) {
-      fifoEntries.delete(digest);
-      fifoEntries.set(digest, existing);
-      if (wantSubstring && !existing.inByLength && len <= MAX_SUBSTRING_INDEX_LEN) {
-        existing.len = len;
-        existing.fpKey = fpKey;
-        let fpMap = byLength.get(len);
-        if (!fpMap) {
-          if (byLength.size >= MAX_OBSERVED_LENGTHS) {
-            const oldestLen = byLength.keys().next().value;
-            const oldFpMap = byLength.get(oldestLen);
-            if (oldFpMap) {
-              for (const bucket of oldFpMap.values()) {
-                for (const d of bucket) {
-                  const ent = fifoEntries.get(d);
-                  if (ent) ent.inByLength = false;
-                }
-              }
-            }
-            byLength.delete(oldestLen);
-          }
-          fpMap = new Map();
-          byLength.set(len, fpMap);
-        }
-        let bucket = fpMap.get(fpKey);
-        if (!bucket) {
-          bucket = new Set();
-          fpMap.set(fpKey, bucket);
-        }
-        bucket.add(digest);
-        existing.inByLength = true;
+  const setAudioSubLength = (len) => {
+    if (len < 32) audioSubLo |= 1 << len;
+    else audioSubHi |= 1 << (len - 32);
+  };
+
+  const indexTranscriptHash = (
+    len,
+    h1,
+    h2,
+    h3,
+    p16h1,
+    p16h2,
+    p16h3,
+    nonAsciiLetters,
+  ) => {
+    const { minExact, minSub } = getTranscriptThresholds(nonAsciiLetters);
+    if (len < minExact || len > MAX_EXACT_SENSITIVE_LEN) return;
+    const tb = ensureTranscriptBloom();
+    bloomAdd(tb, TRANSCRIPT_BLOOM_MASK, TAG_TR_EXACT, len, h1, h2, h3);
+    hasTranscriptExact = true;
+    if (len >= minSub && len <= MAX_SUBSTRING_INDEX_LEN) {
+      bloomAdd(tb, TRANSCRIPT_BLOOM_MASK, TAG_TR_SUB, len, h1, h2, h3);
+      if (len <= LONG_TRANSCRIPT_PREFIX_LEN) {
+        shortLengthsMask |= 1 << len;
+      } else {
+        const pb = ensureLongPrefixBloom();
+        bloomAdd(
+          pb,
+          PREFIX16_BLOOM_MASK,
+          TAG_TR_PREFIX16,
+          LONG_TRANSCRIPT_PREFIX_LEN,
+          p16h1,
+          p16h2,
+          p16h3,
+        );
+        longLengthsBits[len >>> 5] |= 1 << (len & 31);
       }
+    }
+  };
+
+  const indexSingleTranscript = (str) => {
+    if (str.length < MIN_EXACT_NON_ASCII_TRANSCRIPT_LEN || str.length > MAX_EXACT_SENSITIVE_LEN) {
       return;
     }
-    while (fifoEntries.size >= MAX_OBSERVED_DIGESTS) {
-      const oldestDigest = fifoEntries.keys().next().value;
-      const oldestEntry = fifoEntries.get(oldestDigest);
-      fifoEntries.delete(oldestDigest);
-      exactDigests.delete(oldestDigest);
-      removeFromByLength(oldestDigest, oldestEntry);
+    const nonAsciiLetters = countNonAsciiLetters(str);
+    const { minExact } = getTranscriptThresholds(nonAsciiLetters);
+    if (str.length < minExact) return;
+    const { h1, h2, h3 } = computeRollingTriplet(str);
+    let p16h1 = 0;
+    let p16h2 = 0;
+    let p16h3 = 0;
+    if (str.length > LONG_TRANSCRIPT_PREFIX_LEN && str.length <= MAX_SUBSTRING_INDEX_LEN) {
+      const p16 = computeRollingTriplet(str, 0, LONG_TRANSCRIPT_PREFIX_LEN);
+      p16h1 = p16.h1;
+      p16h2 = p16.h2;
+      p16h3 = p16.h3;
     }
-    const entry = { len, fpKey, inByLength: false };
-    fifoEntries.set(digest, entry);
-    exactDigests.add(digest);
-    if (wantSubstring && len <= MAX_SUBSTRING_INDEX_LEN) {
-      let fpMap = byLength.get(len);
-      if (!fpMap) {
-        if (byLength.size >= MAX_OBSERVED_LENGTHS) {
-          const oldestLen = byLength.keys().next().value;
-          const oldFpMap = byLength.get(oldestLen);
-          if (oldFpMap) {
-            for (const bucket of oldFpMap.values()) {
-              for (const d of bucket) {
-                const ent = fifoEntries.get(d);
-                if (ent) ent.inByLength = false;
-              }
-            }
-          }
-          byLength.delete(oldestLen);
-        }
-        fpMap = new Map();
-        byLength.set(len, fpMap);
-      }
-      let bucket = fpMap.get(fpKey);
-      if (!bucket) {
-        bucket = new Set();
-        fpMap.set(fpKey, bucket);
-      }
-      bucket.add(digest);
-      entry.inByLength = true;
-    }
+    indexTranscriptHash(
+      str.length,
+      h1,
+      h2,
+      h3,
+      p16h1,
+      p16h2,
+      p16h3,
+      nonAsciiLetters,
+    );
   };
 
-  const addValue = (str, allowSubstring) => {
-    const digest = hash(str);
-    const wantSubstring = allowSubstring && str.length <= MAX_SUBSTRING_INDEX_LEN;
-    const fpKey = wantSubstring ? computeRollingFingerprint(str) : 0;
-    insertDigest(digest, str.length, fpKey, wantSubstring);
-  };
-
-  const finishTranscript = (streamKey) => {
+  const finishStream = (streamKey) => {
     if (!streamKey) return;
     const st = streamStates.get(streamKey);
     if (!st) return;
     streamStates.delete(streamKey);
-    if (st.len >= MIN_EXACT_TRANSCRIPT_LEN) {
-      const digest = st.sha.digest("hex");
-      const wantSubstring =
-        st.len >= MIN_SUBSTRING_TRANSCRIPT_LEN && st.len <= MAX_SUBSTRING_INDEX_LEN;
-      const fpKey = wantSubstring ? st.h1 * ROLLING_MOD2 + st.h2 : 0;
-      insertDigest(digest, st.len, fpKey, wantSubstring);
+    indexTranscriptHash(
+      st.len,
+      st.h1,
+      st.h2,
+      st.h3,
+      st.p16h1,
+      st.p16h2,
+      st.p16h3,
+      st.nonAsciiLetters,
+    );
+    if (st.trimLen > 0 && st.trimLen !== st.len) {
+      indexTranscriptHash(
+        st.trimLen,
+        st.trimH1,
+        st.trimH2,
+        st.trimH3,
+        st.trimP16h1,
+        st.trimP16h2,
+        st.trimP16h3,
+        st.nonAsciiLetters,
+      );
     }
+  };
+
+  const finishConnectionStreams = (connectionSha256) => {
+    if (typeof connectionSha256 !== "string" || connectionSha256.length === 0) {
+      return;
+    }
+    finishStream(`${connectionSha256}:in`);
+    finishStream(`${connectionSha256}:out`);
   };
 
   const recordAudio = (data) => {
     if (typeof data !== "string" || data.length < MIN_EXACT_AUDIO_LEN) return;
-    addValue(data, data.length >= MIN_SUBSTRING_AUDIO_LEN);
-    if (data.length > AUDIO_PREFIX_INDEX_LEN) {
-      addValue(data.slice(0, AUDIO_PREFIX_INDEX_LEN), true);
+    hasObservedSensitive = true;
+    const ab = ensureAudioBloom();
+    if (data.length >= AUDIO_PREFIX_INDEX_LEN) {
+      const { h1, h2, h3 } = computeRollingTriplet(data, 0, AUDIO_PREFIX_INDEX_LEN);
+      bloomAdd(ab, AUDIO_BLOOM_MASK, TAG_AUDIO_SUB, AUDIO_PREFIX_INDEX_LEN, h1, h2, h3);
+      setAudioSubLength(AUDIO_PREFIX_INDEX_LEN);
+      return;
+    }
+    const { h1, h2, h3 } = computeRollingTriplet(data);
+    bloomAdd(ab, AUDIO_BLOOM_MASK, TAG_AUDIO_EXACT, data.length, h1, h2, h3);
+    hasAudioExactShort = true;
+    if (data.length >= MIN_SUBSTRING_AUDIO_LEN) {
+      bloomAdd(ab, AUDIO_BLOOM_MASK, TAG_AUDIO_SUB, data.length, h1, h2, h3);
+      setAudioSubLength(data.length);
     }
   };
 
   const recordTranscript = (text, finished, streamKey) => {
     if (typeof text === "string" && text.length > 0) {
-      const trimmed = text.trim();
-      if (text.length >= MIN_EXACT_TRANSCRIPT_LEN) {
-        addValue(text, text.length >= MIN_SUBSTRING_TRANSCRIPT_LEN);
-      }
-      if (trimmed.length >= MIN_EXACT_TRANSCRIPT_LEN && trimmed !== text) {
-        addValue(trimmed, trimmed.length >= MIN_SUBSTRING_TRANSCRIPT_LEN);
+      hasObservedSensitive = true;
+      if (finished || !streamKey || text.length >= MIN_UNFINISHED_CHUNK_INDEX_LEN) {
+        indexSingleTranscript(text);
+        const trimmed = text.trim();
+        if (trimmed !== text && trimmed.length > 0) {
+          indexSingleTranscript(trimmed);
+        }
       }
       if (streamKey) {
         let st = streamStates.get(streamKey);
         if (!st) {
           if (streamStates.size >= MAX_STREAM_TRACKERS) {
             const oldestKey = streamStates.keys().next().value;
-            streamStates.delete(oldestKey);
+            finishStream(oldestKey);
           }
-          st = { sha: createHash("sha256"), h1: 0, h2: 0, len: 0 };
+          st = {
+            h1: 0,
+            h2: 0,
+            h3: 0,
+            len: 0,
+            p16h1: 0,
+            p16h2: 0,
+            p16h3: 0,
+            startedNonWs: false,
+            curH1: 0,
+            curH2: 0,
+            curH3: 0,
+            curLen: 0,
+            curP16h1: 0,
+            curP16h2: 0,
+            curP16h3: 0,
+            trimH1: 0,
+            trimH2: 0,
+            trimH3: 0,
+            trimLen: 0,
+            trimP16h1: 0,
+            trimP16h2: 0,
+            trimP16h3: 0,
+            nonAsciiLetters: 0,
+          };
           streamStates.set(streamKey, st);
         }
         const remaining = MAX_STREAM_TRANSCRIPT_CHARS - st.len;
         if (remaining > 0) {
           const slice = text.length > remaining ? text.slice(0, remaining) : text;
-          st.sha.update(slice, "utf8");
+          st.nonAsciiLetters += countNonAsciiLetters(slice);
           for (let i = 0; i < slice.length; i += 1) {
             const c = slice.charCodeAt(i);
             st.h1 = (st.h1 * ROLLING_BASE1 + c) % ROLLING_MOD1;
             st.h2 = (st.h2 * ROLLING_BASE2 + c) % ROLLING_MOD2;
+            st.h3 = (st.h3 * ROLLING_BASE3 + c) % ROLLING_MOD3;
+            st.len += 1;
+            if (st.len === LONG_TRANSCRIPT_PREFIX_LEN) {
+              st.p16h1 = st.h1;
+              st.p16h2 = st.h2;
+              st.p16h3 = st.h3;
+            }
+            const ws = isWhitespaceCode(c);
+            if (!st.startedNonWs && !ws) st.startedNonWs = true;
+            if (st.startedNonWs) {
+              st.curH1 = (st.curH1 * ROLLING_BASE1 + c) % ROLLING_MOD1;
+              st.curH2 = (st.curH2 * ROLLING_BASE2 + c) % ROLLING_MOD2;
+              st.curH3 = (st.curH3 * ROLLING_BASE3 + c) % ROLLING_MOD3;
+              st.curLen += 1;
+              if (st.curLen === LONG_TRANSCRIPT_PREFIX_LEN) {
+                st.curP16h1 = st.curH1;
+                st.curP16h2 = st.curH2;
+                st.curP16h3 = st.curH3;
+              }
+              if (!ws) {
+                st.trimH1 = st.curH1;
+                st.trimH2 = st.curH2;
+                st.trimH3 = st.curH3;
+                st.trimLen = st.curLen;
+                st.trimP16h1 = st.curP16h1;
+                st.trimP16h2 = st.curP16h2;
+                st.trimP16h3 = st.curP16h3;
+              }
+            }
           }
-          st.len += slice.length;
         }
-        if (finished) finishTranscript(streamKey);
+        if (finished) finishStream(streamKey);
       }
     } else if (finished && streamKey) {
-      finishTranscript(streamKey);
+      finishStream(streamKey);
     }
   };
 
   const clearConnection = (connectionSha256) => {
-    if (typeof connectionSha256 !== "string" || connectionSha256.length === 0) {
-      return;
+    finishConnectionStreams(connectionSha256);
+  };
+
+  const scanBloomLength = (bytes, bitMask, tag, value, len) => {
+    if (len > value.length) return false;
+    let h1 = 0;
+    let h2 = 0;
+    let h3 = 0;
+    let pow1 = 1;
+    let pow2 = 1;
+    let pow3 = 1;
+    for (let i = 0; i < len; i += 1) {
+      const c = value.charCodeAt(i);
+      h1 = (h1 * ROLLING_BASE1 + c) % ROLLING_MOD1;
+      h2 = (h2 * ROLLING_BASE2 + c) % ROLLING_MOD2;
+      h3 = (h3 * ROLLING_BASE3 + c) % ROLLING_MOD3;
+      if (i < len - 1) {
+        pow1 = (pow1 * ROLLING_BASE1) % ROLLING_MOD1;
+        pow2 = (pow2 * ROLLING_BASE2) % ROLLING_MOD2;
+        pow3 = (pow3 * ROLLING_BASE3) % ROLLING_MOD3;
+      }
     }
-    streamStates.delete(`${connectionSha256}:in`);
-    streamStates.delete(`${connectionSha256}:out`);
+    const limit = value.length - len;
+    for (let i = 0; i <= limit; i += 1) {
+      if (bloomHas(bytes, bitMask, tag, len, h1, h2, h3)) return true;
+      if (i < limit) {
+        const outC = value.charCodeAt(i);
+        const inC = value.charCodeAt(i + len);
+        h1 =
+          (((h1 - ((outC * pow1) % ROLLING_MOD1) + ROLLING_MOD1) % ROLLING_MOD1) *
+            ROLLING_BASE1 +
+            inC) %
+          ROLLING_MOD1;
+        h2 =
+          (((h2 - ((outC * pow2) % ROLLING_MOD2) + ROLLING_MOD2) % ROLLING_MOD2) *
+            ROLLING_BASE2 +
+            inC) %
+          ROLLING_MOD2;
+        h3 =
+          (((h3 - ((outC * pow3) % ROLLING_MOD3) + ROLLING_MOD3) % ROLLING_MOD3) *
+            ROLLING_BASE3 +
+            inC) %
+          ROLLING_MOD3;
+      }
+    }
+    return false;
+  };
+
+  const matchesExact = (str) => {
+    const len = str.length;
+    if (len < MIN_EXACT_NON_ASCII_TRANSCRIPT_LEN || len > MAX_EXACT_SENSITIVE_LEN) {
+      return false;
+    }
+    const { h1, h2, h3 } = computeRollingTriplet(str);
+    if (
+      hasAudioExactShort &&
+      audioBloom &&
+      len >= MIN_EXACT_AUDIO_LEN &&
+      len < AUDIO_PREFIX_INDEX_LEN &&
+      bloomHas(audioBloom, AUDIO_BLOOM_MASK, TAG_AUDIO_EXACT, len, h1, h2, h3)
+    ) {
+      return true;
+    }
+    if (
+      hasTranscriptExact &&
+      transcriptBloom &&
+      bloomHas(transcriptBloom, TRANSCRIPT_BLOOM_MASK, TAG_TR_EXACT, len, h1, h2, h3)
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const matchesLiveStream = (value, trimmed, valTrip, trimTrip, len, h1, h2, h3, nonAsciiLetters) => {
+    const { minExact, minSub } = getTranscriptThresholds(nonAsciiLetters);
+    if (len < minExact || len > MAX_EXACT_SENSITIVE_LEN) return false;
+    if (value.length === len && valTrip.h1 === h1 && valTrip.h2 === h2 && valTrip.h3 === h3) {
+      return true;
+    }
+    if (
+      trimmed !== value &&
+      trimmed.length === len &&
+      trimTrip.h1 === h1 &&
+      trimTrip.h2 === h2 &&
+      trimTrip.h3 === h3
+    ) {
+      return true;
+    }
+    if (len >= minSub && len <= value.length && len <= MAX_SUBSTRING_INDEX_LEN) {
+      return hasRollingSubstringMatch(value, len, h1, h2, h3);
+    }
+    return false;
   };
 
   const matches = (value) => {
-    if (typeof value !== "string" || value.length === 0 || exactDigests.size === 0) {
+    if (typeof value !== "string" || value.length === 0 || !hasObservedSensitive) {
       return false;
     }
-    if (exactDigests.has(hash(value))) return true;
     const trimmed = value.trim();
-    if (trimmed !== value && trimmed.length > 0 && exactDigests.has(hash(trimmed))) {
+    if (matchesExact(value)) return true;
+    if (trimmed !== value && trimmed.length > 0 && matchesExact(trimmed)) {
       return true;
     }
-    for (const [len, fpMap] of byLength) {
-      if (len > value.length) continue;
-      let h1 = 0;
-      let h2 = 0;
-      let pow1 = 1;
-      let pow2 = 1;
-      for (let i = 0; i < len; i += 1) {
-        const c = value.charCodeAt(i);
-        h1 = (h1 * ROLLING_BASE1 + c) % ROLLING_MOD1;
-        h2 = (h2 * ROLLING_BASE2 + c) % ROLLING_MOD2;
-        if (i < len - 1) {
-          pow1 = (pow1 * ROLLING_BASE1) % ROLLING_MOD1;
-          pow2 = (pow2 * ROLLING_BASE2) % ROLLING_MOD2;
+    if (audioBloom && (audioSubLo !== 0 || audioSubHi !== 0)) {
+      let lo = audioSubLo;
+      for (let len = MIN_SUBSTRING_AUDIO_LEN; len < 32 && lo !== 0; len += 1) {
+        if ((lo & (1 << len)) !== 0) {
+          lo &= ~(1 << len);
+          if (scanBloomLength(audioBloom, AUDIO_BLOOM_MASK, TAG_AUDIO_SUB, value, len)) {
+            return true;
+          }
         }
       }
-      const limit = value.length - len;
+      let hi = audioSubHi;
+      for (let b = 0; b <= AUDIO_PREFIX_INDEX_LEN - 32 && hi !== 0; b += 1) {
+        if ((hi & (1 << b)) !== 0) {
+          hi &= ~(1 << b);
+          if (
+            scanBloomLength(
+              audioBloom,
+              AUDIO_BLOOM_MASK,
+              TAG_AUDIO_SUB,
+              value,
+              32 + b,
+            )
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+    if (transcriptBloom && shortLengthsMask !== 0) {
+      let mask = shortLengthsMask;
+      for (
+        let len = MIN_SUBSTRING_NON_ASCII_TRANSCRIPT_LEN;
+        len <= LONG_TRANSCRIPT_PREFIX_LEN && mask !== 0;
+        len += 1
+      ) {
+        if ((mask & (1 << len)) !== 0) {
+          mask &= ~(1 << len);
+          if (
+            scanBloomLength(
+              transcriptBloom,
+              TRANSCRIPT_BLOOM_MASK,
+              TAG_TR_SUB,
+              value,
+              len,
+            )
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+    if (
+      transcriptBloom &&
+      longPrefix16Bloom &&
+      longLengthsBits &&
+      value.length > LONG_TRANSCRIPT_PREFIX_LEN
+    ) {
+      let ph1 = 0;
+      let ph2 = 0;
+      let ph3 = 0;
+      let pow1 = 1;
+      let pow2 = 1;
+      let pow3 = 1;
+      for (let i = 0; i < LONG_TRANSCRIPT_PREFIX_LEN; i += 1) {
+        const c = value.charCodeAt(i);
+        ph1 = (ph1 * ROLLING_BASE1 + c) % ROLLING_MOD1;
+        ph2 = (ph2 * ROLLING_BASE2 + c) % ROLLING_MOD2;
+        ph3 = (ph3 * ROLLING_BASE3 + c) % ROLLING_MOD3;
+        if (i < LONG_TRANSCRIPT_PREFIX_LEN - 1) {
+          pow1 = (pow1 * ROLLING_BASE1) % ROLLING_MOD1;
+          pow2 = (pow2 * ROLLING_BASE2) % ROLLING_MOD2;
+          pow3 = (pow3 * ROLLING_BASE3) % ROLLING_MOD3;
+        }
+      }
+      const limit = value.length - LONG_TRANSCRIPT_PREFIX_LEN;
       for (let i = 0; i <= limit; i += 1) {
-        const key = h1 * ROLLING_MOD2 + h2;
-        const bucket = fpMap.get(key);
-        if (bucket && bucket.has(hash(value.slice(i, i + len)))) {
-          return true;
+        if (
+          i < limit &&
+          bloomHas(
+            longPrefix16Bloom,
+            PREFIX16_BLOOM_MASK,
+            TAG_TR_PREFIX16,
+            LONG_TRANSCRIPT_PREFIX_LEN,
+            ph1,
+            ph2,
+            ph3,
+          )
+        ) {
+          let eh1 = ph1;
+          let eh2 = ph2;
+          let eh3 = ph3;
+          const end = Math.min(value.length, i + MAX_SUBSTRING_INDEX_LEN);
+          for (let j = i + LONG_TRANSCRIPT_PREFIX_LEN; j < end; j += 1) {
+            const c = value.charCodeAt(j);
+            eh1 = (eh1 * ROLLING_BASE1 + c) % ROLLING_MOD1;
+            eh2 = (eh2 * ROLLING_BASE2 + c) % ROLLING_MOD2;
+            eh3 = (eh3 * ROLLING_BASE3 + c) % ROLLING_MOD3;
+            const len = j - i + 1;
+            if (
+              (longLengthsBits[len >>> 5] & (1 << (len & 31))) !== 0 &&
+              bloomHas(transcriptBloom, TRANSCRIPT_BLOOM_MASK, TAG_TR_SUB, len, eh1, eh2, eh3)
+            ) {
+              return true;
+            }
+          }
         }
         if (i < limit) {
           const outC = value.charCodeAt(i);
-          const inC = value.charCodeAt(i + len);
-          h1 =
-            (((h1 - ((outC * pow1) % ROLLING_MOD1) + ROLLING_MOD1) % ROLLING_MOD1) *
+          const inC = value.charCodeAt(i + LONG_TRANSCRIPT_PREFIX_LEN);
+          ph1 =
+            (((ph1 - ((outC * pow1) % ROLLING_MOD1) + ROLLING_MOD1) % ROLLING_MOD1) *
               ROLLING_BASE1 +
               inC) %
             ROLLING_MOD1;
-          h2 =
-            (((h2 - ((outC * pow2) % ROLLING_MOD2) + ROLLING_MOD2) % ROLLING_MOD2) *
+          ph2 =
+            (((ph2 - ((outC * pow2) % ROLLING_MOD2) + ROLLING_MOD2) % ROLLING_MOD2) *
               ROLLING_BASE2 +
               inC) %
             ROLLING_MOD2;
+          ph3 =
+            (((ph3 - ((outC * pow3) % ROLLING_MOD3) + ROLLING_MOD3) % ROLLING_MOD3) *
+              ROLLING_BASE3 +
+              inC) %
+            ROLLING_MOD3;
+        }
+      }
+    }
+    if (streamStates.size > 0) {
+      const valTrip = computeRollingTriplet(value);
+      const trimTrip =
+        trimmed !== value && trimmed.length > 0
+          ? computeRollingTriplet(trimmed)
+          : valTrip;
+      for (const st of streamStates.values()) {
+        if (
+          matchesLiveStream(
+            value,
+            trimmed,
+            valTrip,
+            trimTrip,
+            st.len,
+            st.h1,
+            st.h2,
+            st.h3,
+            st.nonAsciiLetters,
+          )
+        ) {
+          return true;
+        }
+        if (
+          st.trimLen > 0 &&
+          st.trimLen !== st.len &&
+          matchesLiveStream(
+            value,
+            trimmed,
+            valTrip,
+            trimTrip,
+            st.trimLen,
+            st.trimH1,
+            st.trimH2,
+            st.trimH3,
+            st.nonAsciiLetters,
+          )
+        ) {
+          return true;
         }
       }
     }
@@ -279,16 +733,45 @@ function createObservedSensitiveTracker() {
   };
 
   const clear = () => {
-    fifoEntries.clear();
-    exactDigests.clear();
-    byLength.clear();
+    if (audioBloom) {
+      audioBloom.fill(0);
+      audioBloom = null;
+    }
+    if (transcriptBloom) {
+      transcriptBloom.fill(0);
+      transcriptBloom = null;
+    }
+    if (longPrefix16Bloom) {
+      longPrefix16Bloom.fill(0);
+      longPrefix16Bloom = null;
+    }
+    if (longLengthsBits) {
+      longLengthsBits.fill(0);
+      longLengthsBits = null;
+    }
+    audioSubLo = 0;
+    audioSubHi = 0;
+    hasAudioExactShort = false;
+    hasTranscriptExact = false;
+    shortLengthsMask = 0;
+    hasObservedSensitive = false;
     streamStates.clear();
+    preMediaSetupDeclDigests.clear();
   };
 
   return {
     recordAudio,
     recordTranscript,
+    finishStream,
+    finishConnectionStreams,
     clearConnection,
+    isEmpty: () => !hasObservedSensitive,
+    recordPreMediaSetupDecl: (digest) => {
+      if (!hasObservedSensitive && preMediaSetupDeclDigests.size < MAX_PRE_MEDIA_SETUP_DECLS) {
+        preMediaSetupDeclDigests.add(digest);
+      }
+    },
+    isPreMediaSetupDecl: (digest) => preMediaSetupDeclDigests.has(digest),
     matches,
     clear,
   };
@@ -364,17 +847,24 @@ function indexObservedSensitiveContent(
         }
       }
     }
+    if (content?.turnComplete === true || content?.interrupted === true) {
+      sensitiveTracker.finishConnectionStreams(connectionSha256);
+    } else if (content?.generationComplete === true && connectionSha256) {
+      sensitiveTracker.finishStream(`${connectionSha256}:out`);
+    }
   }
 }
 
 const classifyWireId = (value, sensitiveTracker) => {
   if (!isNonEmptyString(value)) return "malformed";
+  const confirmRefMatch = FORMAL_CONFIRMATION_UUID_REF_RE.exec(value);
+  const sensitiveCheckValue = confirmRefMatch ? confirmRefMatch[1] : value;
   if (
     !WIRE_ID_RE.test(value) ||
     hasProhibitedWireContent(value) ||
     REPEATED_UPPER_RUN_RE.test(value) ||
     hasLongNonHexAlnumRun(value) ||
-    sensitiveTracker?.matches(value)
+    sensitiveTracker?.matches(sensitiveCheckValue)
   ) {
     return "prohibited";
   }
@@ -694,9 +1184,9 @@ const ALLOWED_DISCRIMINATING_QUESTIONS = new Set([
   "已找到地標位置，請再確認實際可停靠的上車點細節。",
 ]);
 const DISCRIMINATING_QUESTION_PATTERNS = Object.freeze([
-  /^請問是在 .{1,180} 哪一區或哪一段路附近呢？$/u,
-  /^請問您靠近哪一個位置特徵（.{1,180}）？$/u,
-  /^找到多筆相近地點（.{1,180}），請問是哪一間或哪一側？$/u,
+  /^請問是在 (.{1,180}) 哪一區或哪一段路附近呢？$/u,
+  /^請問您靠近哪一個位置特徵（(.{1,180})）？$/u,
+  /^找到多筆相近地點（(.{1,180})），請問是哪一間或哪一側？$/u,
 ]);
 
 const CANCEL_POLICY_NOTE_FREE =
@@ -706,26 +1196,29 @@ const CANCEL_POLICY_NOTE_UNKNOWN =
 const CANCEL_POLICY_NOTE_FEE_RE =
   /^依該產品取消條款，取消費用為 \d{1,9} 元。$/u;
 const CANCEL_POLICY_NOTE_CLOSED_RE =
-  /^訂單狀態為 [A-Za-z0-9_.:-]{1,64}，無法再次取消。$/u;
+  /^訂單狀態為 ([A-Za-z0-9_.:-]{1,64})，無法再次取消。$/u;
 const CANCEL_POLICY_NOTE_PAST_DEADLINE_RE =
   /^已超過可免費取消截止時間（\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})），須由客服協調。$/u;
 
-const isAllowedCancellationPolicyNote = (value, sensitiveTracker) =>
-  typeof value === "string" &&
-  (value === CANCEL_POLICY_NOTE_FREE ||
+const isAllowedCancellationPolicyNote = (value, sensitiveTracker) => {
+  if (typeof value !== "string") return false;
+  if (
+    value === CANCEL_POLICY_NOTE_FREE ||
     value === CANCEL_POLICY_NOTE_UNKNOWN ||
-    ((CANCEL_POLICY_NOTE_FEE_RE.test(value) ||
-      CANCEL_POLICY_NOTE_CLOSED_RE.test(value) ||
-      CANCEL_POLICY_NOTE_PAST_DEADLINE_RE.test(value)) &&
-      !sensitiveTracker?.matches(value)));
+    CANCEL_POLICY_NOTE_FEE_RE.test(value) ||
+    CANCEL_POLICY_NOTE_PAST_DEADLINE_RE.test(value)
+  ) {
+    return true;
+  }
+  const closedMatch = CANCEL_POLICY_NOTE_CLOSED_RE.exec(value);
+  return closedMatch !== null && !sensitiveTracker?.matches(closedMatch[1]);
+};
 
 function buildExpectedPickupSelectionQuestion(rawOptions, sensitiveTracker) {
   const copied = copyPickupPointOptions(rawOptions, sensitiveTracker);
   if (copied === INVALID_FIELD || copied.length <= 1) return null;
   const question = `請問要在哪一個入口或接送點（${copied.map((o) => String(o.label ?? o.pickup_point_ref)).join("／")}）？`;
-  return question.length <= 1000 &&
-    !hasProhibitedWireContent(question) &&
-    !sensitiveTracker?.matches(question)
+  return question.length <= 1000 && !hasProhibitedWireContent(question)
     ? question
     : null;
 }
@@ -742,17 +1235,20 @@ const isAllowedDiscriminatingQuestion = (
   }
   if (value.length > 300) return false;
   if (ALLOWED_DISCRIMINATING_QUESTIONS.has(value)) return true;
-  return (
-    DISCRIMINATING_QUESTION_PATTERNS.some((pattern) => pattern.test(value)) &&
-    !sensitiveTracker?.matches(value)
-  );
+  for (const pattern of DISCRIMINATING_QUESTION_PATTERNS) {
+    const match = pattern.exec(value);
+    if (match !== null) {
+      return !sensitiveTracker?.matches(match[1]);
+    }
+  }
+  return false;
 };
 
 const PICKUP_TIME_OUT_OF_RANGE_RE =
   /^上車時間 \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2}) 無法預約，須在 5 分鐘後到 30 天內。現在是台北時間 \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00。請重新詢問乘客上車的日期與時間，再用新的 pickup_at 呼叫 (?:prepare_booking|prepare_booking_change)。這不是地點或服務範圍的問題。$/u;
 
 const UNKNOWN_TOOL_MSG_RE =
-  /^Tool does not exist\. Use only declared tools: [a-z0-9_, ]+\.$/u;
+  /^Tool does not exist\. Use only declared tools: ([a-z0-9_, ]+)\.$/u;
 const INVALID_ARGS_MSG_PREFIXES = Object.freeze([
   "Use only declared fields. Omit unused fields. ",
   "Arguments must be a JSON object. Use only declared fields. Omit unused fields. ",
@@ -858,13 +1354,15 @@ function isAllowedToolErrorMessage(resp, sensitiveTracker) {
   if (resp.outcome === "ok") return false;
   if (resp.outcome === "invalid_input") {
     if (resp.error_code === "UNKNOWN_TOOL" && resp.tool === "unknown") {
-      return UNKNOWN_TOOL_MSG_RE.test(msg) && !sensitiveTracker?.matches(msg);
+      const match = UNKNOWN_TOOL_MSG_RE.exec(msg);
+      if (!match) return false;
+      const names = match[1].split(", ");
+      return names.length > 0 && names.every((n) => KNOWN_VOICE_TOOL_NAMES.has(n));
     }
     if (resp.error_code === "INVALID_TOOL_ARGUMENTS") {
-      return (
-        INVALID_ARGS_MSG_PREFIXES.some((prefix) => msg.startsWith(prefix)) &&
-        !sensitiveTracker?.matches(msg)
-      );
+      const prefix = INVALID_ARGS_MSG_PREFIXES.find((p) => msg.startsWith(p));
+      if (!prefix) return false;
+      return !sensitiveTracker?.matches(msg.slice(prefix.length));
     }
     return false;
   }
@@ -915,8 +1413,7 @@ function isAllowedToolErrorMessage(resp, sensitiveTracker) {
       (resp.tool === "prepare_booking" ||
         resp.tool === "prepare_booking_change") &&
       resp.error_code === "PICKUP_NOT_SERVICEABLE" &&
-      PICKUP_TIME_OUT_OF_RANGE_RE.test(msg) &&
-      !sensitiveTracker?.matches(msg)
+      PICKUP_TIME_OUT_OF_RANGE_RE.test(msg)
     ) {
       return true;
     }
@@ -1306,14 +1803,14 @@ function projectSetup(setup, sensitiveTracker) {
           if (typeof decl.name !== "string" || decl.name.length > MAX_TOOL_NAME_CHARS) {
             return { status: "malformed" };
           }
-          if (sensitiveTracker?.matches(decl.name)) {
+          if (hasProhibitedWireContent(decl.name)) {
             return { status: "prohibited" };
           }
           entry.name = decl.name;
         }
         if (Object.hasOwn(decl, "description") && decl.description !== undefined) {
           if (typeof decl.description !== "string") return { status: "malformed" };
-          if (sensitiveTracker?.matches(decl.description)) {
+          if (hasProhibitedWireContent(decl.description)) {
             return { status: "prohibited" };
           }
           entry.description = decl.description;
@@ -1328,12 +1825,41 @@ function projectSetup(setup, sensitiveTracker) {
           if (hasProhibitedWireContent(decl.parametersJsonSchema)) {
             return { status: "prohibited" };
           }
+        }
+        if (sensitiveTracker) {
+          const checkEntry = { ...entry };
           if (
-            sensitiveTracker &&
-            hasObservedSensitiveValue(decl.parametersJsonSchema, sensitiveTracker)
+            Object.hasOwn(decl, "parametersJsonSchema") &&
+            decl.parametersJsonSchema !== undefined
           ) {
-            return { status: "prohibited" };
+            checkEntry.parametersJsonSchema = decl.parametersJsonSchema;
           }
+          const declDigest = hash(canonicalJson(checkEntry));
+          if (sensitiveTracker.isEmpty()) {
+            sensitiveTracker.recordPreMediaSetupDecl(declDigest);
+          } else if (
+            declDigest !== OFFICIAL_RESPOND_TO_CONFIRMATION_DECL_SHA256 &&
+            !sensitiveTracker.isPreMediaSetupDecl(declDigest)
+          ) {
+            if (
+              (checkEntry.name !== undefined &&
+                sensitiveTracker.matches(checkEntry.name)) ||
+              (checkEntry.description !== undefined &&
+                sensitiveTracker.matches(checkEntry.description)) ||
+              (checkEntry.parametersJsonSchema !== undefined &&
+                hasObservedSensitiveValue(
+                  checkEntry.parametersJsonSchema,
+                  sensitiveTracker,
+                ))
+            ) {
+              return { status: "prohibited" };
+            }
+          }
+        }
+        if (
+          Object.hasOwn(decl, "parametersJsonSchema") &&
+          decl.parametersJsonSchema !== undefined
+        ) {
           entry.parametersJsonSchema = structuredClone(
             decl.parametersJsonSchema,
           );
@@ -1434,8 +1960,7 @@ function projectFunctionCall(fc, sensitiveTracker) {
   if (
     !KNOWN_VOICE_TOOL_NAMES.has(fc.name) ||
     !TOOL_NAME_RE.test(fc.name) ||
-    hasProhibitedWireContent(fc.name) ||
-    sensitiveTracker?.matches(fc.name)
+    hasProhibitedWireContent(fc.name)
   ) {
     return { status: "prohibited" };
   }
