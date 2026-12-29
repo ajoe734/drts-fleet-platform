@@ -30505,6 +30505,7 @@ describe("paired carrier media start phase", () => {
 
   it.each([
     "PBX confirmed him since the outage",
+    "the outage was more than a minute ago",
     "a later one was refused",
     "PBX confirmed him, who is of another PBX than Call 1's leg was",
     "another PBX has other channels",
@@ -30560,6 +30561,11 @@ describe("paired carrier media start phase", () => {
           failing = 1;
           await refuse(refused);
         }
+        if (since === "the outage was more than a minute ago") {
+          await reconnectAri(f);
+          const { now } = Date;
+          vi.spyOn(Date, "now").mockImplementation(() => now() + 60_001);
+        }
         let last = refused;
         if (since === "a later one was refused") {
           last = callerUnder(f, "em-1");
@@ -30571,6 +30577,7 @@ describe("paired carrier media start phase", () => {
         await refuse(last);
         expect(pbx.held.has("em-1")).toBe(false);
       } finally {
+        vi.mocked(Date.now).mockRestore?.();
         f.cleanup();
       }
     },
@@ -30647,6 +30654,35 @@ describe("paired carrier media start phase", () => {
       }
     },
   );
+
+  it("does not hang up a refused caller, whom PBX cannot confirm, after a hangup that failed before an outage, although an earlier caller under that id was refused since", async () => {
+    const pbx = pbxHolds();
+    const f = createReusedEmHttpFixture({
+      paired: false,
+      ...pbx.options,
+      handleDeleteChannel: () => new Response(null, { status: 503 }),
+    });
+    try {
+      const earlier = callerUnder(f, "chan-9");
+      earlier.args = [];
+      earlier.channel.name = "PJSIP/carrier-trunk-00000008";
+      const refused = callerUnder(f, "chan-9");
+      refused.args = [];
+      pbx.held.set("chan-9", refused.channel);
+      await f.fireAri(refused);
+      await f.waitForCondition(() => deletesOf(f, "chan-9") === 1);
+      await pause();
+      await reconnectAri(f);
+      pbx.setReadable(false);
+      await f.fireAri(earlier);
+      await pause();
+      await f.fireAri(refused);
+      await pause();
+      expect(deletesOf(f, "chan-9")).toBe(1);
+    } finally {
+      f.cleanup();
+    }
+  });
 
   it("keeps at most 1,024 refused callers whom PBX did not hang up, each for a minute", async () => {
     vi.useFakeTimers({
