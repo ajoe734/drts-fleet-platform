@@ -376,6 +376,17 @@ class NativeTasks {
   private requireFreshConfirmation = false;
 
   beginRecovery(stored: Task[], interrupted?: PendingLocationUpdate) {
+    // Only a verified opening can have no stored tasks. In that case even a
+    // deferred receipt or an unbound selection would contradict the opening.
+    if (!stored.length)
+      requireValid(
+        !interrupted &&
+          !this.known.size &&
+          !this.collectingBookings.size &&
+          !this.locations.size &&
+          !this.unverifiedSelections.size &&
+          !this.retired.size,
+      );
     if (interrupted && !interrupted.locationTaskRef) {
       // The first search may already own a row, which rules out merging
       // placeholders. Without its reply there is no row to query. Keep
@@ -2253,6 +2264,7 @@ export class NativeProviderRecovery {
       this.untouchedAdmission &&
       this.options.isPbxAttached?.() === true &&
       this.snapshotVersion === 0 &&
+      !this.savedOperations.length &&
       !this.persisting &&
       !this.dispatched &&
       !this.dispatchedLocation &&

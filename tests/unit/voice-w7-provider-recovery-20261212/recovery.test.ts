@@ -1428,19 +1428,48 @@ it.each([
   { conversation_mode: undefined },
   { dialog_state: "collecting" },
   { lease_epoch: 1 },
-])("pre-snapshot recovery refuses an uncertain admission %j", async (patch) => {
-  const start = beforeFirstSnapshot(2);
-  Object.assign(start.session, patch);
-  const f = await setup("openai_realtime", start);
-  const next = await drop(f);
-  next.ready();
-  await tick();
-  expect(f.store.reads).toBe(1);
-  expect(f.adapter.isTerminated()).toBe(true);
-  expect(next.sent).toHaveLength(1);
-  expect(f.calls).toEqual([]);
-  expect(f.store.writes).toEqual([]);
-});
+])(
+  "pre-snapshot recovery refuses an uncertain admission %# %j",
+  async (patch) => {
+    const start = beforeFirstSnapshot(2);
+    Object.assign(start.session, patch);
+    const f = await setup("openai_realtime", start);
+    const next = await drop(f);
+    next.ready();
+    await tick();
+    expect(f.store.reads).toBe(1);
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(next.sent).toHaveLength(1);
+    expect(f.calls).toEqual([]);
+    expect(f.store.writes).toEqual([]);
+  },
+);
+
+it.each(["empty", "missing"])(
+  "pre-snapshot admission still rejects a stored snapshot with %s tasks",
+  async (kind) => {
+    const start = beforeFirstSnapshot(2);
+    start.store.snapshot = {
+      ...start.snapshot,
+      session_version: start.session.session_version,
+      content: {
+        ...start.snapshot.content,
+        active_task_ref: null,
+        confirmation_id: null,
+        tasks: kind === "empty" ? [] : undefined,
+      },
+    };
+    const f = await setup("openai_realtime", start);
+    const next = await drop(f);
+    next.ready();
+    await tick();
+    expect(f.store.reads).toBe(1);
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(next.sent).toHaveLength(1);
+    expect(f.calls).toEqual([]);
+    expect(f.store.writes).toEqual([]);
+  },
+);
 
 it.each([
   ["preflight", { confirmation_state: "awaiting_answer" }],
@@ -1490,7 +1519,7 @@ const firstSearch = {
 };
 
 it.each([
-  ["prepare_booking", booking("next")],
+  ["prepare_booking", booking("next"), 1],
   [
     "prepare_booking_change",
     {
@@ -1498,31 +1527,38 @@ it.each([
       booking_ref: "order",
       changes: { passenger_count: 2 },
     },
+    1,
   ],
-  ["prepare_booking_cancellation", { task_ref: "next", booking_ref: "order" }],
-  ["resolve_location", firstSearch],
+  [
+    "prepare_booking_cancellation",
+    { task_ref: "next", booking_ref: "order" },
+    1,
+  ],
+  ["resolve_location", firstSearch, 1],
+  ["resolve_location", firstSearch, 2],
 ] as const)(
-  "pre-snapshot recovery never replays %s after a lost first reply",
-  async (name, args) => {
+  "pre-snapshot recovery never replays %s %j after losing the reply on generation %i",
+  async (name, args, generation) => {
     const f = await setup("openai_realtime", beforeFirstSnapshot());
     const d = domain(f);
     f.store.execute = d.throughGateway;
     const gate = holdToolReply(f, "pending");
-    const first = f.wires[0]!;
-    first.ready();
-    first.start("initial");
-    first.propose("initial", "pending", name, args);
-    first.propose("initial", "queued", "resolve_location", firstSearch);
+    f.wires[0]!.ready();
+    const wire = generation === 1 ? f.wires[0]! : await replaceWire(f);
+    const response = generation === 1 ? "initial" : "resumed";
+    if (generation === 1) wire.start(response);
+    wire.propose(response, "pending", name, args);
+    wire.propose(response, "queued", "resolve_location", firstSearch);
     await tick();
     const search = name === "resolve_location";
     expect(d.locations.size).toBe(Number(search));
     expect(d.proposals.size).toBe(Number(!search));
-    expect(first.outputs()).toEqual([]);
+    expect(wire.outputs()).toEqual([]);
     expect(f.store.snapshot).toBeNull();
     const reads = f.store.reads;
-    first.close();
-    await tick(250);
-    const next = f.wires[1]!;
+    wire.close();
+    await tick(generation === 1 ? 250 : 500);
+    const next = f.wires[generation]!;
     next.ready();
     await tick();
     expect(f.store.reads).toBe(reads + 1);
@@ -1530,8 +1566,11 @@ it.each([
     gate.release();
     await tick();
     expect(next.sent).toHaveLength(1);
-    expect(first.outputs()).toEqual([]);
+    expect(wire.outputs()).toEqual([]);
     expect(f.calls.map((c) => c.toolCall.name)).toEqual([name]);
+    expect(f.calls[0]!.trustedContext.providerConnectionGeneration).toBe(
+      generation,
+    );
     expect(d.locations.size).toBe(Number(search));
     expect(d.rows.size).toBe(Number(!search));
     expect(d.confirmations.size).toBe(0);
