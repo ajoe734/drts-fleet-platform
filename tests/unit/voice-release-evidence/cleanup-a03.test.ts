@@ -619,13 +619,18 @@ const clipPlan = `const ROWS = {
   "VA-H09": { turns: [...bookThenConfirm(), ${examples.promptClip}] },
   "VA-H11": { turns: [${examples.firstClip}] },
 };`;
+const clipTest = `test("H06", async (t) => {
+  const plan = await published.prepare("VA-H06");
+  const result = await h.ends();
+  ${examples.clipAssertion}
+});`;
 
 it("keeps all eight isolated media and caller clip references visible at exit 0", () => {
   const files = fixture();
   files.set(seat, examples.ackRegex + "\n" + ackPost);
   files.set(seatTest, examples.ackPath);
   files.set(triggers, clipPlan);
-  files.set(execution, examples.clipAssertion);
+  files.set(execution, clipTest);
   const { references, unresolved, issues, retiredFactories } = checkFixture(
     files,
     0,
@@ -654,6 +659,8 @@ it.each([
   [seat, ackPost, "handoff)", "handoffId)"],
   [seat, ackPost, "pbx-media-ack", "pbx-media-ack/extra"],
   [seat, ackPost, "signal(", "other("],
+  [seat, ackPost, "createSeatProbe(", "other("],
+  [seat, ackPost, "session, handoff,", "session: handoff, handoff: session,"],
   [seat, ackPost, "const response", "let response"],
   [seat, ackPost, "await fetch", "await other"],
   [seat, ackPost, "fetch(", "fetch?.("],
@@ -678,13 +685,20 @@ it.each([
   [triggers, clipPlan, "...bookThenConfirm()", "send()"],
   [triggers, clipPlan, "operation_accepted", "operation_rejected"],
   [triggers, clipPlan, 'onPrompt("request', 'first("request'],
-  [execution, examples.clipAssertion, "deepEqual", "notDeepEqual"],
-  [execution, examples.clipAssertion, "deepEqual(", "deepEqual?.("],
-  [execution, examples.clipAssertion, "commands", "other"],
-  [execution, examples.clipAssertion, "=> role", "=> invoke(role)"],
-  [execution, examples.clipAssertion, "withdrawHandoff", "other"],
-  [execution, examples.clipAssertion, "0, clips", "1, clips"],
-  [execution, examples.clipAssertion, "clips))", "clips), send())"],
+  [execution, clipTest, "deepEqual", "notDeepEqual"],
+  [execution, clipTest, "deepEqual(", "deepEqual?.("],
+  [execution, clipTest, "commands", "other"],
+  [execution, clipTest, "=> role", "=> invoke(role)"],
+  [execution, clipTest, "withdrawHandoff", "other"],
+  [execution, clipTest, "0, clips", "1, clips"],
+  [execution, clipTest, "clips))", "clips), send())"],
+  [execution, clipTest, "test(", "invoke("],
+  [
+    execution,
+    clipTest,
+    examples.clipAssertion,
+    `assert.throws(() => { ${examples.clipAssertion} });`,
+  ],
 ] as const)("reports changed reference %# in %s", (file, code, from, to) => {
   const files = fixture();
   const changed = code.replace(from, to);
@@ -701,9 +715,9 @@ it.each([
   [seat, examples.ackPath],
   [triggers, `const ROWS = { "VA-H06": { turns: [${examples.promptClip}] } };`],
   [triggers, examples.firstClip],
-  [triggers, examples.clipAssertion],
+  [triggers, clipTest],
   [execution, "run(() => " + examples.clipAssertion.slice(0, -1) + ");"],
-  [audio + "scenario/other.mjs", examples.clipAssertion],
+  [audio + "scenario/other.mjs", clipTest],
 ] as const)("rejects lookalike %# in %s", (file, text) => {
   const files = fixture();
   files.set(file, text);
@@ -715,7 +729,7 @@ it("never masks a neighbouring old call or changes a mutable table into role dat
   files.set(seat, examples.ackRegex + examples.oldCall);
   files.set(seatTest, examples.ackPath + examples.template);
   files.set(triggers, clipPlan + examples.template + ";" + examples.oldCall);
-  files.set(execution, examples.clipAssertion + examples.oldCall);
+  files.set(execution, clipTest + examples.oldCall);
   const { unresolved } = checkFixture(files, 1);
   expect(unresolved.map(({ file, rule }) => [file, rule])).toEqual([
     [seat, "compat"],

@@ -500,10 +500,16 @@ function isolatedMediaAck(file: string, node: ts.Node) {
   if (
     !ts.isFunctionDeclaration(signal) ||
     signal.name?.text !== "signal" ||
+    signal.asteriskToken ||
     !(ts.getCombinedModifierFlags(signal) & ts.ModifierFlags.Async) ||
+    signal.parameters.length !== 2 ||
+    signal.parameters[0]?.getText() !== "name" ||
+    signal.parameters[1]?.getText() !==
+      "{ session, handoff, capability, live = true }" ||
     !ts.isBlock(signal.parent) ||
     !ts.isFunctionDeclaration(signal.parent.parent) ||
-    signal.parent.parent.name?.text !== "createSeatProbe"
+    signal.parent.parent.name?.text !== "createSeatProbe" ||
+    !ts.isSourceFile(signal.parent.parent.parent)
   )
     return false;
   return matchesFields(call.arguments[1]!, {
@@ -519,27 +525,36 @@ function isolatedMediaAck(file: string, node: ts.Node) {
   });
 }
 
+// Require the assertion directly in the test body. A nested assert.throws
+// would give the same comparison the opposite meaning.
+function expectedClipRoles(node: ts.StringLiteral) {
+  const statement = ts.findAncestor(node, ts.isExpressionStatement);
+  if (!statement || !ts.isBlock(statement.parent)) return false;
+  const callback = statement.parent.parent;
+  if (!ts.isArrowFunction(callback)) return false;
+  const test = callback.parent;
+  const assertion = statement.expression;
+  return (
+    ts.isCallExpression(test) &&
+    test.expression.getText() === "test" &&
+    test.arguments[1] === callback &&
+    ts.isExpressionStatement(test.parent) &&
+    ts.isCallExpression(assertion) &&
+    !assertion.questionDotToken &&
+    assertion.expression.getText() === "assert.deepEqual" &&
+    assertion.arguments.length === 2 &&
+    assertion.arguments[0]?.getText() ===
+      "result.commands.map(({ role }) => role)" &&
+    assertion.arguments[1]?.getText() ===
+      '["requestHandoff", "withdrawHandoff"].slice(0, clips)'
+  );
+}
+
 // The role names a recording. Only the reviewed turn slots and the expected
 // command roles in the positive assertion use this spelling as data.
 function callerClipRole(file: string, node: ts.Node) {
   if (!ts.isStringLiteral(node) || node.text !== "requestHandoff") return false;
-  if (file === execution) {
-    const assertion = ts.findAncestor(
-      node,
-      ts.isExpressionStatement,
-    )?.expression;
-    return (
-      assertion &&
-      ts.isCallExpression(assertion) &&
-      !assertion.questionDotToken &&
-      assertion.expression.getText() === "assert.deepEqual" &&
-      assertion.arguments.length === 2 &&
-      assertion.arguments[0]?.getText() ===
-        "result.commands.map(({ role }) => role)" &&
-      assertion.arguments[1]?.getText() ===
-        '["requestHandoff", "withdrawHandoff"].slice(0, clips)'
-    );
-  }
+  if (file === execution) return expectedClipRoles(node);
   const call = node.parent;
   if (
     !ts.isCallExpression(call) ||
