@@ -1271,6 +1271,12 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       }
       case "response.output_audio.delta": {
         if (!this.checkActiveResponse(event)) return;
+        if (
+          this.confirmation?.responseId !== event.response_id &&
+          this.interruptedResponseId !== event.response_id
+        ) {
+          this.bookingTimingIntent.noteModelAudio();
+        }
         this.emit({
           kind: "audio_output",
           responseId: event.response_id,
@@ -1388,10 +1394,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       }
       case "conversation.item.input_audio_transcription.completed": {
         if (!this.supportsInputTranscript) return;
-        this.bookingTimingIntent.recordUtterance(
-          event.transcript,
-          event.item_id,
-        );
+        this.bookingTimingIntent.recordUtterance(event.transcript);
         this.emit({
           kind: "input_transcript",
           itemId: event.item_id,
@@ -1512,7 +1515,6 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
       case "input_audio_buffer.speech_started":
         this.argumentRecovery = "suppressed";
         this.correctionAttempted = false;
-        this.bookingTimingIntent.noteSpeechStarted(event.item_id);
         if (this.activeResponseId) {
           this.interruptedResponseId = this.activeResponseId;
         }
@@ -1526,7 +1528,6 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         this.emit({ kind: "input_speech_started", itemId: event.item_id });
         return;
       case "input_audio_buffer.speech_stopped":
-        this.bookingTimingIntent.noteSpeechStopped(event.item_id);
         this.recordUtteranceRef(event.item_id);
         this.emit({ kind: "input_speech_stopped", itemId: event.item_id });
         return;

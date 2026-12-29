@@ -160,6 +160,8 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229 run-36 regression (fixed dual
             reason: "timing_mode_mismatch",
             requested_mode: "on_demand",
             expected_mode: "scheduled",
+            clarification_count: 1,
+            escalation_recommended: false,
             action_required: TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
           },
         });
@@ -298,6 +300,8 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229 run-36 regression (fixed dual
             reason: "timing_mode_mismatch",
             requested_mode: "on_demand",
             expected_mode: "scheduled",
+            clarification_count: 1,
+            escalation_recommended: false,
             action_required: TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
           },
         });

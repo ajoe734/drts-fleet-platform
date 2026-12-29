@@ -39,9 +39,6 @@ const TRANSCRIPT_LIMIT_MS = 2_500;
 const TRANSCRIPT_PAUSE_MS = 800;
 const TRANSCRIPT_FINISHED_PAUSE_MS = 200;
 const MAX_TRANSCRIPT_CHARS = 500;
-const INBOUND_AUDIO_SPEECH_RMS_THRESHOLD = 400;
-const INBOUND_AUDIO_MIN_SPEECH_MS = 60;
-const INBOUND_AUDIO_TURN_GAP_MS = 300;
 
 type JsonObject = Record<string, unknown>;
 
@@ -113,9 +110,6 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   private nudgeHeld = false;
   private consecutiveNudges = 0;
   private previousInput: number | undefined;
-  private inboundAudioInSpeech = false;
-  private inboundAudioSpeechMs = 0;
-  private inboundAudioSilenceMs = INBOUND_AUDIO_TURN_GAP_MS;
   private outputSum = 0;
   private outputCount = 0;
   // Only a fresh, single-input Live connection can resolve a confirmation.
@@ -260,9 +254,6 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   sendAudioFrame(frame: Uint8Array): void {
     if (!frame.length) return;
     const samples = muLawToPcm16(frame);
-    if (!this.isolatedInstructions) {
-      this.observeInboundAudioSpeech(samples, frame.byteLength);
-    }
     const data = Buffer.alloc(samples.length * 4);
     let offset = 0;
     let previousInput = this.previousInput;
@@ -320,58 +311,6 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     if (!this.nudgeHeld) return;
     this.nudgeHeld = false;
     this.scheduleEmptyTurnNudge();
-  }
-
-  enableCallerSpeechBoundaries(): void {
-    if (this.isolatedInstructions) return;
-    this.bookingTimingIntent.enableExternalSpeechBoundaries();
-  }
-
-  noteCallerSpeechStarted(): void {
-    if (this.isolatedInstructions) return;
-    this.bookingTimingIntent.noteSpeechStarted();
-  }
-
-  noteCallerSpeechEnded(): void {
-    if (this.isolatedInstructions) return;
-    this.bookingTimingIntent.noteSpeechStopped();
-  }
-
-  private resetInboundAudioSpeechState(): void {
-    this.inboundAudioInSpeech = false;
-    this.inboundAudioSpeechMs = 0;
-    this.inboundAudioSilenceMs = INBOUND_AUDIO_TURN_GAP_MS;
-  }
-
-  private observeInboundAudioSpeech(
-    samples: Int16Array,
-    byteLength: number,
-  ): void {
-    const frameDurationMs = (byteLength / 8_000) * 1_000;
-    if (audibleLevel(samples) >= INBOUND_AUDIO_SPEECH_RMS_THRESHOLD) {
-      this.inboundAudioSilenceMs = 0;
-      if (!this.inboundAudioInSpeech) {
-        if (this.inboundAudioSpeechMs === 0) {
-          this.bookingTimingIntent.noteInboundAudioSpeechCandidate();
-        }
-        this.inboundAudioSpeechMs += frameDurationMs;
-        if (this.inboundAudioSpeechMs >= INBOUND_AUDIO_MIN_SPEECH_MS) {
-          this.inboundAudioInSpeech = true;
-          this.bookingTimingIntent.noteInboundAudioSpeechStarted();
-        }
-      }
-    } else {
-      this.inboundAudioSilenceMs += frameDurationMs;
-      if (this.inboundAudioInSpeech) {
-        if (this.inboundAudioSilenceMs >= INBOUND_AUDIO_TURN_GAP_MS) {
-          this.inboundAudioInSpeech = false;
-          this.inboundAudioSpeechMs = 0;
-        }
-      } else if (this.inboundAudioSpeechMs > 0) {
-        this.inboundAudioSpeechMs = 0;
-        this.bookingTimingIntent.noteInboundAudioSpeechCandidateCancelled();
-      }
-    }
   }
 
   private cancelEmptyTurnNudge(): void {
@@ -635,7 +574,6 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   terminate(reason: NativeVoiceEndedReason = "closed_by_caller"): void {
     if (this.terminated) return;
     this.terminated = true;
-    this.resetInboundAudioSpeechState();
     this.bookingTimingIntent.reset();
     this.disconnect(reason);
   }
@@ -960,6 +898,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       if (!samples.length) continue;
       if (!this.emittedAudio) {
         this.noteModelOutput();
+        if (!this.isolatedInstructions) {
+          this.bookingTimingIntent.noteModelAudio();
+        }
       }
       const responseId = this.startTurn();
       if (this.connection !== connection || this.mutedTurn) return;
@@ -1000,6 +941,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
 
   private muteCurrentTurn(): void {
     if (this.mutedTurn) return;
+    if (!this.isolatedInstructions && this.emittedAudio) {
+      this.bookingTimingIntent.endUtterance();
+    }
     this.holdEmptyTurnNudge();
     this.mutedTurn = true;
     this.turnToolCallIds.clear();
@@ -1012,6 +956,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     const responseId = this.responseId;
     const muted = this.mutedTurn;
     const emittedAudio = this.emittedAudio;
+    if (!this.isolatedInstructions && emittedAudio) {
+      this.bookingTimingIntent.endUtterance();
+    }
     const empty = !emittedAudio && !this.receivedToolCall;
     this.finishAudio();
     const openedThisTurn = new Set(this.turnToolCallIds);
@@ -1072,7 +1019,6 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     this.pendingConnect = null;
     this.connection = null;
     this.resetTurn();
-    this.resetInboundAudioSpeechState();
     this.bookingTimingIntent.noteConnectionReset();
     this.previousInput = undefined;
     this.toolCalls.clear();
@@ -1113,15 +1059,4 @@ function asObject(value: unknown): JsonObject | null {
 
 function isTokenCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function audibleLevel(pcm: Int16Array): number {
-  let sum = 0;
-  let power = 0;
-  for (const sample of pcm) {
-    sum += sample;
-    power += sample * sample;
-  }
-  const n = pcm.length || 1;
-  return Math.sqrt(Math.max(0, power - (sum * sum) / n) / n);
 }
