@@ -29096,6 +29096,32 @@ describe("paired carrier media start phase", () => {
     },
   );
 
+  it.each([{ answer: 204 }, { answer: 404 }])(
+    "does not hang up a refused caller again after PBX answered the first hangup with $answer, although PBX cannot be read any more and another caller has chan-9",
+    async ({ answer }) => {
+      const pbx = pbxHolds();
+      const f = createReusedEmHttpFixture({ paired: false, ...pbx.options });
+      try {
+        const refused = callerUnder(f, "chan-9");
+        refused.args = [];
+        if (answer === 204) pbx.held.set("chan-9", refused.channel);
+        await f.fireAri(refused);
+        await pause();
+        expect(deletesOf(f, "chan-9")).toBe(1);
+        const later = callerUnder(f, "chan-9").channel;
+        later.name = "PJSIP/carrier-trunk-00000010";
+        pbx.held.set("chan-9", later);
+        pbx.setReadable(false);
+        await f.fireAri(refused);
+        await pause();
+        expect(deletesOf(f, "chan-9")).toBe(1);
+        expect(pbx.held.get("chan-9")).toBe(later);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
   it.each([
     { until: "its id is told as em-7", pbxIs: "unreadable" },
     { until: "its id is told as em-7", pbxIs: "readable" },
