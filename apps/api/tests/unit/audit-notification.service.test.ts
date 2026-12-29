@@ -5,6 +5,7 @@ import type { Pool } from "pg";
 import { ApiRequestError } from "../../src/common/api-envelope";
 import { DatabaseService } from "../../src/common/db/database.service";
 import { AuditNotificationService } from "../../src/modules/audit-notification/audit-notification.service";
+import { AuditController } from "../../src/modules/audit-notification/audit.controller";
 import { AuditLogRepository } from "../../src/modules/audit-notification/audit-log.repository";
 
 const OPS_IDENTITY = {
@@ -533,14 +534,18 @@ describe("AuditNotificationService governance recovery", () => {
 
   function createPoolBackedFixture(options?: {
     initialTrail?: AuditLogRecord[];
+    includeLoadRecent?: boolean;
     onGovernanceSelect?: (attempt: number) => Promise<{ rows: unknown[] }> | undefined;
     onInsert?: (args: unknown[]) => Promise<void> | undefined;
   }) {
-    const stored: AuditLogRecord[] = [...(options?.initialTrail ?? [])];
+    const stored: AuditLogRecord[] = (options?.initialTrail ?? []).map((row) => ({
+      ...row,
+      auditId: row.auditId.toLowerCase(),
+    }));
     let governanceSelectCount = 0;
     let inFlightGovernanceSelects = 0;
     const toRow = (row: AuditLogRecord) => ({
-      audit_id: row.auditId,
+      audit_id: row.auditId.toLowerCase(),
       actor_id: row.actorId,
       actor_ref: row.actorId,
       actor_type: row.actorType,
@@ -557,11 +562,12 @@ describe("AuditNotificationService governance recovery", () => {
     const query = vi.fn(async (sql: string, args: unknown[] = []) => {
       if (sql.includes("INSERT INTO admin.audit_logs")) {
         await options?.onInsert?.(args);
-        if (!stored.some((row) => row.auditId === args[0])) {
+        const incomingId = String(args[0]).toLowerCase();
+        if (!stored.some((row) => row.auditId.toLowerCase() === incomingId)) {
           const oldValue = args[8] ? JSON.parse(args[8] as string) : null;
           const newValue = args[9] ? JSON.parse(args[9] as string) : null;
           stored.push({
-            auditId: args[0] as string,
+            auditId: incomingId,
             actorId: (args[12] ?? args[1]) as string | null,
             actorType: args[2] as AuditLogRecord["actorType"],
             tenantId: args[3] as string | null,
@@ -574,8 +580,16 @@ describe("AuditNotificationService governance recovery", () => {
             requestId: args[10] as string,
             createdAt: args[11] as string,
           });
+          return { rows: [], rowCount: 1 };
         }
-        return { rows: [] };
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.includes("WHERE audit_id = $1")) {
+        const lookupId = String(args[0]).toLowerCase();
+        const found = stored.find(
+          (row) => row.auditId.toLowerCase() === lookupId,
+        );
+        return { rows: found ? [toRow(found)] : [] };
       }
       if (sql.includes("WHERE resource_type IN")) {
         governanceSelectCount += 1;
@@ -598,6 +612,15 @@ describe("AuditNotificationService governance recovery", () => {
           inFlightGovernanceSelects -= 1;
         }
       }
+      if (options?.includeLoadRecent && sql.includes("ORDER BY created_at DESC")) {
+        const limit = Number(args[0] ?? 200);
+        return {
+          rows: [...stored]
+            .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+            .slice(0, limit)
+            .map(toRow),
+        };
+      }
       return { rows: [] };
     });
     const database = new DatabaseService({ query } as unknown as Pool);
@@ -606,6 +629,7 @@ describe("AuditNotificationService governance recovery", () => {
       stored,
       query,
       repository,
+      toRow,
       getGovernanceSelectCount: () => governanceSelectCount,
       getInFlightGovernanceSelects: () => inFlightGovernanceSelects,
     };
@@ -1010,5 +1034,288 @@ describe("AuditNotificationService governance recovery", () => {
     expect(service.listEvidenceLegalHolds().map((h) => h.holdId)).toEqual([
       "hold-after-reject-001",
     ]);
+  });
+
+  for (const entity of ["hold", "exception"] as const) {
+    for (const entrypoint of ["recordAuditLogAsync", "recordAuditLog"] as const) {
+      for (const order of ["snapshot_then_insert", "insert_then_snapshot"] as const) {
+        it(`does not resurrect terminal ${entity} or duplicate auditId when stale active event is retried via ${entrypoint} (${order})`, async () => {
+          vi.useFakeTimers({ toFake: ["Date"] });
+          vi.setSystemTime(new Date("2026-12-29T06:00:00.000Z"));
+          const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+          const seedFixture = createPoolBackedFixture({ includeLoadRecent: true });
+          const seedService = new AuditNotificationService(seedFixture.repository);
+          await seedService.onModuleInit();
+          const seedController = new AuditController(seedService);
+
+          let creationLog: AuditLogRecord;
+          if (entity === "hold") {
+            const placed = await seedController.placeEvidenceLegalHold(
+              {
+                family: "audit_log",
+                subjectId,
+                caseNumber: "CASE-RETRY-001",
+                reasonCode: "regulatory_inquiry",
+                tenantId: "tenant-demo-001",
+              },
+              PLATFORM_IDENTITY,
+              "req-retry-hold-create",
+            );
+            creationLog = seedFixture.stored.find(
+              (row) =>
+                row.resourceType === "evidence_legal_hold" &&
+                row.resourceId === placed.data.holdId &&
+                row.actionName === "place_evidence_legal_hold",
+            )!;
+            vi.setSystemTime(new Date("2026-12-29T06:00:01.000Z"));
+            await seedController.releaseEvidenceLegalHold(
+              placed.data.holdId,
+              { releaseReason: "closed before retry" },
+              PLATFORM_IDENTITY,
+              "req-retry-hold-release",
+            );
+          } else {
+            const registered =
+              await seedController.registerEvidenceDeletionException(
+                {
+                  family: "audit_log",
+                  subjectId,
+                  sourceResourceType: "regulatory_request",
+                  sourceResourceId: "REQ-RETRY-1",
+                  reviewerActorId: PLATFORM_IDENTITY.actorId,
+                  reviewerActorType: "platform_admin",
+                  expiresAt: "2099-01-01T00:00:00.000Z",
+                  reasonCode: "regulatory_request",
+                  tenantId: "tenant-demo-001",
+                },
+                PLATFORM_IDENTITY,
+                "req-retry-ex-create",
+              );
+            creationLog = seedFixture.stored.find(
+              (row) =>
+                row.resourceType === "evidence_deletion_exception" &&
+                row.resourceId === registered.data.exceptionId &&
+                row.actionName === "register_evidence_deletion_exception",
+            )!;
+            vi.setSystemTime(new Date("2026-12-29T06:00:01.000Z"));
+            await seedController.resolveEvidenceDeletionException(
+              registered.data.exceptionId,
+              { resolutionNote: "resolved before retry" },
+              PLATFORM_IDENTITY,
+              "req-retry-ex-resolve",
+            );
+          }
+
+          const seededGovernanceRows = seedFixture.stored.filter(
+            (row) =>
+              row.resourceType === "evidence_legal_hold" ||
+              row.resourceType === "evidence_deletion_exception",
+          );
+          expect(seededGovernanceRows).toHaveLength(2);
+
+          const snapshotGate = createDeferred<{ rows: unknown[] }>();
+          const insertGate = createDeferred<void>();
+          const fixture = createPoolBackedFixture({
+            initialTrail: seededGovernanceRows,
+            includeLoadRecent: true,
+            onGovernanceSelect: (attempt) => {
+              if (attempt === 1) {
+                const err = new Error("read ECONNRESET") as Error & {
+                  code?: string;
+                };
+                err.code = "ECONNRESET";
+                return Promise.reject(err);
+              }
+              if (attempt === 2) {
+                return snapshotGate.promise;
+              }
+              return undefined;
+            },
+            onInsert: (args) => {
+              if (
+                args[6] === "evidence_legal_hold" ||
+                args[6] === "evidence_deletion_exception"
+              ) {
+                return insertGate.promise;
+              }
+              return undefined;
+            },
+          });
+
+          const service = new AuditNotificationService(fixture.repository);
+          await service.onModuleInit();
+          const controller = new AuditController(service);
+
+          expect(() => controller.listEvidenceLegalHolds()).toThrowError(
+            expect.objectContaining({
+              status: 503,
+              code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+            }),
+          );
+          expect(() => controller.listEvidenceDeletionExceptions()).toThrowError(
+            expect.objectContaining({
+              status: 503,
+              code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+            }),
+          );
+
+          // Advance clock so createAuditLogRecord computes a newer createdAt with
+          // the exact same deterministic auditId.
+          vi.setSystemTime(new Date("2026-12-29T06:00:05.000Z"));
+          const {
+            auditId: _omitAuditId,
+            createdAt: _omitCreatedAt,
+            ...retryInput
+          } = creationLog;
+          void _omitAuditId;
+          void _omitCreatedAt;
+
+          let asyncWrite: Promise<AuditLogRecord> | undefined;
+          if (entrypoint === "recordAuditLogAsync") {
+            asyncWrite = service.recordAuditLogAsync(retryInput);
+          } else {
+            service.recordAuditLog(retryInput);
+          }
+          await flushMicrotasks();
+
+          const snapshotRows = seededGovernanceRows.map((row) =>
+            fixture.toRow(row),
+          );
+          if (order === "snapshot_then_insert") {
+            snapshotGate.resolve({ rows: snapshotRows });
+            await flushMicrotasks();
+            insertGate.resolve();
+            await asyncWrite;
+            await flushMicrotasks();
+          } else {
+            insertGate.resolve();
+            await asyncWrite;
+            await flushMicrotasks();
+            snapshotGate.resolve({ rows: snapshotRows });
+            await flushMicrotasks();
+          }
+
+          const restarted = new AuditNotificationService(fixture.repository);
+          await restarted.onModuleInit();
+
+          expect(
+            service.getEvidenceSubjectGovernance("audit_log", subjectId)
+              .deletionSuppressed,
+          ).toBe(false);
+          expect(
+            restarted.getEvidenceSubjectGovernance("audit_log", subjectId)
+              .deletionSuppressed,
+          ).toBe(false);
+          expect(
+            service.getEvidenceSubjectGovernance("audit_log", subjectId),
+          ).toEqual(
+            restarted.getEvidenceSubjectGovernance("audit_log", subjectId),
+          );
+
+          const matchingLogs = service
+            .getAuditLogsSnapshot()
+            .filter(
+              (row) =>
+                row.auditId.toLowerCase() === creationLog.auditId.toLowerCase(),
+            );
+          expect(matchingLogs).toHaveLength(1);
+          expect(matchingLogs[0]?.createdAt).toBe(creationLog.createdAt);
+        });
+      }
+    }
+  }
+
+  it("does not resurrect terminal hold when creation row is outside loadRecent window", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-29T06:00:00.000Z"));
+    const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+    const seedFixture = createPoolBackedFixture({ includeLoadRecent: false });
+    const seedService = new AuditNotificationService(seedFixture.repository);
+    await seedService.onModuleInit();
+    const seedController = new AuditController(seedService);
+
+    const placed = await seedController.placeEvidenceLegalHold(
+      {
+        family: "audit_log",
+        subjectId,
+        caseNumber: "CASE-RETRY-OLD-001",
+        reasonCode: "regulatory_inquiry",
+        tenantId: "tenant-demo-001",
+      },
+      PLATFORM_IDENTITY,
+      "req-retry-old-create",
+    );
+    const creationLog = seedFixture.stored.find(
+      (row) =>
+        row.resourceType === "evidence_legal_hold" &&
+        row.resourceId === placed.data.holdId &&
+        row.actionName === "place_evidence_legal_hold",
+    )!;
+    vi.setSystemTime(new Date("2026-12-29T06:00:01.000Z"));
+    await seedController.releaseEvidenceLegalHold(
+      placed.data.holdId,
+      { releaseReason: "closed long ago" },
+      PLATFORM_IDENTITY,
+      "req-retry-old-release",
+    );
+
+    const seededRows = seedFixture.stored.filter(
+      (row) => row.resourceType === "evidence_legal_hold",
+    );
+    const snapshotGate = createDeferred<{ rows: unknown[] }>();
+    const insertGate = createDeferred<void>();
+    const fixture = createPoolBackedFixture({
+      initialTrail: seededRows,
+      includeLoadRecent: false,
+      onGovernanceSelect: (attempt) => {
+        if (attempt === 1) {
+          const err = new Error("read ECONNRESET") as Error & { code?: string };
+          err.code = "ECONNRESET";
+          return Promise.reject(err);
+        }
+        if (attempt === 2) {
+          return snapshotGate.promise;
+        }
+        return undefined;
+      },
+      onInsert: (args) => {
+        if (args[6] === "evidence_legal_hold") {
+          return insertGate.promise;
+        }
+        return undefined;
+      },
+    });
+
+    const service = new AuditNotificationService(fixture.repository);
+    await service.onModuleInit();
+    expect(() => service.listEvidenceLegalHolds()).toThrowError(
+      expect.objectContaining({ status: 503 }),
+    );
+
+    vi.setSystemTime(new Date("2026-12-29T06:00:05.000Z"));
+    const { auditId: _a, createdAt: _c, ...retryInput } = creationLog;
+    void _a;
+    void _c;
+    const writePromise = service.recordAuditLogAsync(retryInput);
+    await flushMicrotasks();
+
+    insertGate.resolve();
+    await writePromise;
+    await flushMicrotasks();
+    snapshotGate.resolve({ rows: seededRows.map((row) => fixture.toRow(row)) });
+    await flushMicrotasks();
+
+    expect(
+      service.getEvidenceSubjectGovernance("audit_log", subjectId)
+        .deletionSuppressed,
+    ).toBe(false);
+    expect(
+      service
+        .getAuditLogsSnapshot()
+        .filter(
+          (row) =>
+            row.auditId.toLowerCase() === creationLog.auditId.toLowerCase(),
+        ),
+    ).toHaveLength(0);
   });
 });

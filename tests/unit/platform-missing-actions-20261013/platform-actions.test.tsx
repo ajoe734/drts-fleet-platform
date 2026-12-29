@@ -81,9 +81,10 @@ const supplyRows = [
 
 const TEST_TENANT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const OTHER_TENANT_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const HEX_COMPLAINT_AUDIT_ID = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
 
 const complaintExportRow = {
-  auditId: "11111111-2222-4333-8444-555555555555",
+  auditId: HEX_COMPLAINT_AUDIT_ID,
   moduleName: "complaints",
   actionName: "export_complaint_case_view",
   resourceType: "complaint_case",
@@ -1060,4 +1061,283 @@ describe("platform missing actions", () => {
       expect(screen.queryByText("EXEMPT")).toBeNull();
     }
   }, 15_000);
+
+  it("clears prior zero governance counts and empty copy while both governance responses are delayed on refresh", async () => {
+    let phase: "initial" | "refresh" = "initial";
+    const delayedHolds = createDeferredResponse();
+    const delayedExceptions = createDeferredResponse();
+    const jsonOk = (data: unknown) =>
+      new Response(JSON.stringify({ data }), {
+        headers: { "content-type": "application/json" },
+      });
+
+    const { Audit, show } = harness({
+      onFetch: (path) => {
+        if (path === "/api/audit") {
+          return jsonOk({ items: [complaintExportRow] });
+        }
+        if (path === "/api/audit/evidence-policies") {
+          return jsonOk({ policies: [samplePolicyRecord] });
+        }
+        if (path === "/api/audit/legal-holds") {
+          return phase === "refresh"
+            ? delayedHolds.promise
+            : jsonOk({ items: [] });
+        }
+        if (path === "/api/audit/deletion-exceptions") {
+          return phase === "refresh"
+            ? delayedExceptions.promise
+            : jsonOk({ items: [] });
+        }
+        return undefined;
+      },
+    });
+    show(Audit);
+
+    await screen.findByText("Active legal holds · 0");
+    expect(screen.getByText("Deletion exceptions · 0")).toBeTruthy();
+    expect(screen.getByText("No active legal holds.")).toBeTruthy();
+    expect(screen.getByText("No active deletion exceptions.")).toBeTruthy();
+
+    phase = "refresh";
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/i }));
+
+    try {
+      await screen.findByText("Active legal holds · Loading…");
+      expect(screen.getByText("Deletion exceptions · Loading…")).toBeTruthy();
+      expect(screen.getByText("export_complaint_case_view")).toBeTruthy();
+      expect(
+        (screen.getByRole("button", { name: "Export CSV" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(false);
+      expect(screen.queryByText("Active legal holds · 0")).toBeNull();
+      expect(screen.queryByText("Deletion exceptions · 0")).toBeNull();
+      expect(screen.queryByText("No active legal holds.")).toBeNull();
+      expect(screen.queryByText("No active deletion exceptions.")).toBeNull();
+      expect(screen.getByText("HOLD: CHECKING")).toBeTruthy();
+      expect(screen.getByText("EXEMPT: CHECKING")).toBeTruthy();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: /Active legal holds/i }),
+      );
+      expect(screen.queryByText("No active legal holds.")).toBeNull();
+      expect(screen.getByText(/Status is unconfirmed/i)).toBeTruthy();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: /Deletion exceptions/i }),
+      );
+      expect(screen.queryByText("No active deletion exceptions.")).toBeNull();
+      expect(screen.getByText(/Status is unconfirmed/i)).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: /^Audit log/i }));
+    } finally {
+      delayedHolds.resolve(jsonOk({ items: [activeHoldRecord] }));
+      delayedExceptions.resolve(jsonOk({ items: [activeExceptionRecord] }));
+    }
+
+    await screen.findByText("Active legal holds · 1");
+    expect(screen.getByText("Deletion exceptions · 1")).toBeTruthy();
+    expect(screen.getByText("HOLD")).toBeTruthy();
+    expect(screen.getByText("EXEMPT")).toBeTruthy();
+  });
+
+  it("handles single delayed governance response independently across success and 503", async () => {
+    let phase: "initial" | "refresh_one_delayed" | "refresh_other_delayed" =
+      "initial";
+    const delayedHolds = createDeferredResponse();
+    const delayedExceptions = createDeferredResponse();
+    const jsonOk = (data: unknown) =>
+      new Response(JSON.stringify({ data }), {
+        headers: { "content-type": "application/json" },
+      });
+    const err503 = (code: string, message: string) =>
+      new Response(JSON.stringify({ error: { code, message } }), {
+        status: 503,
+        headers: { "content-type": "application/json" },
+      });
+
+    const { Audit, show } = harness({
+      onFetch: (path) => {
+        if (path === "/api/audit") {
+          return jsonOk({ items: [complaintExportRow] });
+        }
+        if (path === "/api/audit/evidence-policies") {
+          return jsonOk({ policies: [samplePolicyRecord] });
+        }
+        if (path === "/api/audit/legal-holds") {
+          if (phase === "refresh_one_delayed") return delayedHolds.promise;
+          if (phase === "refresh_other_delayed") {
+            return jsonOk({ items: [activeHoldRecord] });
+          }
+          return jsonOk({ items: [] });
+        }
+        if (path === "/api/audit/deletion-exceptions") {
+          if (phase === "refresh_one_delayed") {
+            return jsonOk({ items: [activeExceptionRecord] });
+          }
+          if (phase === "refresh_other_delayed") return delayedExceptions.promise;
+          return jsonOk({ items: [] });
+        }
+        return undefined;
+      },
+    });
+    show(Audit);
+
+    await screen.findByText("Active legal holds · 0");
+
+    // Round 1: holds delayed while exceptions settles 200 with 1 record; holds then fails 503.
+    phase = "refresh_one_delayed";
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/i }));
+
+    try {
+      await screen.findByText("Deletion exceptions · 1");
+      expect(screen.getByText("EXEMPT")).toBeTruthy();
+      expect(screen.getByText("Active legal holds · Loading…")).toBeTruthy();
+      expect(screen.queryByText("Active legal holds · 0")).toBeNull();
+      expect(screen.queryByText("No active legal holds.")).toBeNull();
+      expect(screen.getByText("HOLD: CHECKING")).toBeTruthy();
+    } finally {
+      delayedHolds.resolve(
+        err503(
+          "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+          "Governance trail unavailable",
+        ),
+      );
+    }
+
+    await screen.findByText("Active legal holds · Unavailable");
+    expect(screen.getByText("Deletion exceptions · 1")).toBeTruthy();
+    expect(screen.getByText("HOLD: UNKNOWN")).toBeTruthy();
+    expect(screen.getByText("EXEMPT")).toBeTruthy();
+
+    // Round 2: exceptions delayed while holds recovers 200 with 1 record; exceptions then fails 503.
+    phase = "refresh_other_delayed";
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/i }));
+
+    try {
+      await screen.findByText("Active legal holds · 1");
+      expect(screen.getByText("HOLD")).toBeTruthy();
+      expect(screen.getByText("Deletion exceptions · Loading…")).toBeTruthy();
+      expect(screen.queryByText("Deletion exceptions · 1")).toBeNull();
+      expect(screen.getByText("EXEMPT: CHECKING")).toBeTruthy();
+    } finally {
+      delayedExceptions.resolve(
+        err503(
+          "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+          "Governance trail unavailable",
+        ),
+      );
+    }
+
+    await screen.findByText("Deletion exceptions · Unavailable");
+    expect(screen.getByText("Active legal holds · 1")).toBeTruthy();
+    expect(screen.getByText("HOLD")).toBeTruthy();
+    expect(screen.getByText("EXEMPT: UNKNOWN")).toBeTruthy();
+  });
+
+  it("matches uppercase hex UUID auditId URL context across 503 and recovered 200 while keeping opaque IDs and intersections strict", async () => {
+    let govAvailable = false;
+    const browser = browserDownloads();
+    const jsonOk = (data: unknown) =>
+      new Response(JSON.stringify({ data }), {
+        headers: { "content-type": "application/json" },
+      });
+    const err503 = () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+            message: "Governance trail unavailable",
+          },
+        }),
+        { status: 503, headers: { "content-type": "application/json" } },
+      );
+
+    const { Audit, show } = harness({
+      query: `auditId=${HEX_COMPLAINT_AUDIT_ID.toUpperCase()}&resourceType=complaint_case&resourceId=CASE-TEST`,
+      onFetch: (path) => {
+        if (path === "/api/audit") {
+          return jsonOk({ items: [complaintExportRow] });
+        }
+        if (path === "/api/audit/evidence-policies") {
+          return jsonOk({ policies: [samplePolicyRecord] });
+        }
+        if (path === "/api/audit/legal-holds") {
+          return govAvailable
+            ? jsonOk({ items: [activeHoldRecord] })
+            : err503();
+        }
+        if (path === "/api/audit/deletion-exceptions") {
+          return govAvailable
+            ? jsonOk({ items: [activeExceptionRecord] })
+            : err503();
+        }
+        return undefined;
+      },
+    });
+    show(Audit);
+
+    // Under dual 503: audit row must remain visible, CSV enabled, governance unavailable.
+    await screen.findByText("export_complaint_case_view");
+    expect(screen.queryByText("No Matching Audit Records")).toBeNull();
+    expect(screen.getByText(/All 1/)).toBeTruthy();
+    expect(screen.getByText("HOLD: UNKNOWN")).toBeTruthy();
+    expect(screen.getByText("EXEMPT: UNKNOWN")).toBeTruthy();
+    const exportButton = screen.getByRole("button", {
+      name: "Export CSV",
+    }) as HTMLButtonElement;
+    expect(exportButton.disabled).toBe(false);
+    fireEvent.click(exportButton);
+    expect(browser.downloads).toHaveLength(1);
+    const csv = await readBlob(browser.blobs[0]);
+    expect(csv).toContain(HEX_COMPLAINT_AUDIT_ID);
+
+    // After recovery: still visible, governance counts and badges show 1.
+    govAvailable = true;
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/i }));
+    await screen.findByText("Active legal holds · 1");
+    expect(screen.getByText("Deletion exceptions · 1")).toBeTruthy();
+    expect(screen.getByText("export_complaint_case_view")).toBeTruthy();
+    expect(screen.getByText("HOLD")).toBeTruthy();
+    expect(screen.getByText("EXEMPT")).toBeTruthy();
+
+    // Negative 1: opaque auditId case mismatch must still yield No Matching Audit Records.
+    cleanup();
+    const { Audit: AuditOpaque, show: showOpaque } = harness({
+      query: "auditId=AUDIT-VISIBLE&resourceType=tenant_invoice&resourceId=invoice-1",
+      rows: auditRows,
+    });
+    showOpaque(AuditOpaque);
+    await screen.findByText("No Matching Audit Records");
+    expect(
+      (screen.getByRole("button", { name: "Export CSV" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    // Negative 2: uppercase UUID auditId with mismatched resourceId must still intersect strictly.
+    cleanup();
+    const { Audit: AuditMismatchRes, show: showMismatchRes } = harness({
+      query: `auditId=${HEX_COMPLAINT_AUDIT_ID.toUpperCase()}&resourceType=complaint_case&resourceId=CASE-OTHER`,
+      rows: [complaintExportRow],
+    });
+    showMismatchRes(AuditMismatchRes);
+    await screen.findByText("No Matching Audit Records");
+    expect(
+      (screen.getByRole("button", { name: "Export CSV" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    // Negative 3: uppercase UUID auditId with mismatched resourceType must still intersect strictly.
+    cleanup();
+    const { Audit: AuditMismatchType, show: showMismatchType } = harness({
+      query: `auditId=${HEX_COMPLAINT_AUDIT_ID.toUpperCase()}&resourceType=other_type&resourceId=CASE-TEST`,
+      rows: [complaintExportRow],
+    });
+    showMismatchType(AuditMismatchType);
+    await screen.findByText("No Matching Audit Records");
+    expect(
+      (screen.getByRole("button", { name: "Export CSV" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+  });
 });

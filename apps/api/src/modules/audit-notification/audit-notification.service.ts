@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import { Injectable, Logger, OnModuleInit, Optional } from "@nestjs/common";
 
@@ -40,6 +41,7 @@ import {
   cloneAuditLog,
   createAuditLogRecord,
   isUuidLike,
+  normalizeUuidOrNull,
 } from "./audit-log.persistence";
 import {
   AuditNotificationEmailAdapter,
@@ -55,6 +57,32 @@ const MAX_IN_MEMORY_AUDIT_LOGS = 1000;
 const EVIDENCE_GOVERNANCE_RECOVERY_BASE_BACKOFF_MS = 1_000;
 const EVIDENCE_GOVERNANCE_RECOVERY_MAX_BACKOFF_MS = 30_000;
 const EVIDENCE_GOVERNANCE_RECOVERY_TIMEOUT_MS = 10_000;
+const ANY_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function normalizeAuditIdKey(auditId: string): string {
+  return ANY_UUID_PATTERN.test(auditId) ? auditId.toLowerCase() : auditId;
+}
+
+function normalizeJsonSummaryForComparison(
+  value: Record<string, unknown> | undefined,
+): unknown {
+  return value === undefined ? null : JSON.parse(JSON.stringify(value));
+}
+
+function dedupeAuditLogs(auditLogs: AuditLogRecord[]): AuditLogRecord[] {
+  const seen = new Set<string>();
+  const unique: AuditLogRecord[] = [];
+  for (const entry of auditLogs) {
+    const key = normalizeAuditIdKey(entry.auditId);
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    unique.push(entry);
+  }
+  return unique;
+}
 
 type OperationalIdentity = Pick<
   IdentityContext,
@@ -260,6 +288,8 @@ export class AuditNotificationService implements OnModuleInit {
 
   private evidenceDeletionExceptionLogs = new Map<string, AuditLogRecord>();
 
+  private evidenceGovernanceAuditLogsById = new Map<string, AuditLogRecord>();
+
   private evidenceGovernanceAvailable = true;
 
   private evidenceGovernanceLoadInFlight: EvidenceGovernanceLoadAttempt | null =
@@ -299,7 +329,7 @@ export class AuditNotificationService implements OnModuleInit {
       }),
     ]);
     if (recent.status === "fulfilled") {
-      this.auditLogs = trimAuditLogs(recent.value);
+      this.auditLogs = trimAuditLogs(dedupeAuditLogs(recent.value));
     } else {
       this.auditLogRepository.reportPersistenceFailure(
         recent.reason,
@@ -613,8 +643,12 @@ export class AuditNotificationService implements OnModuleInit {
     const persisted = this.auditLogRepository?.isEnabled()
       ? await this.auditLogRepository.findById(auditId)
       : null;
+    const normalizedId = normalizeAuditIdKey(auditId);
     const record =
-      persisted ?? this.auditLogs.find((entry) => entry.auditId === auditId);
+      persisted ??
+      this.auditLogs.find(
+        (entry) => normalizeAuditIdKey(entry.auditId) === normalizedId,
+      );
     // A deep link may point at a committed record from another API replica or
     // outside the recent feed. Apply the same existing read policy to it.
     return this.listAuditRecords(record ? [record] : [], identity, requestId);
@@ -1025,16 +1059,31 @@ export class AuditNotificationService implements OnModuleInit {
       this.auditLogRepository?.isEnabled?.() &&
       this.isEvidenceGovernanceAuditLog(auditLog)
     ) {
-      this.persistAuditLog(auditLog, () => {
-        this.auditLogs = trimAuditLogs([auditLog, ...this.auditLogs]);
-        this.applyEvidenceGovernanceMutation(auditLog);
-      });
+      this.persistAuditLog(auditLog, () =>
+        this.publishConfirmedGovernanceAuditLog(auditLog),
+      );
       return auditLog;
     }
 
-    this.auditLogs = trimAuditLogs([auditLog, ...this.auditLogs]);
+    if (
+      !this.auditLogRepository?.isEnabled?.() &&
+      this.isEvidenceGovernanceAuditLog(auditLog)
+    ) {
+      const existing = this.findKnownAuditLogById(auditLog.auditId);
+      if (existing) {
+        return cloneAuditLog(existing);
+      }
+      this.rememberAuditLog(auditLog);
+      this.evidenceGovernanceAuditLogsById.set(
+        normalizeAuditIdKey(auditLog.auditId),
+        cloneAuditLog(auditLog),
+      );
+      this.applyEvidenceGovernanceMutation(auditLog);
+      return auditLog;
+    }
+
+    this.rememberAuditLog(auditLog);
     this.persistAuditLog(auditLog);
-    this.applyEvidenceGovernanceMutation(auditLog);
     return auditLog;
   }
 
@@ -1047,10 +1096,29 @@ export class AuditNotificationService implements OnModuleInit {
     const auditLog = createAuditLogRecord(input);
     if (this.auditLogRepository?.isEnabled?.()) {
       await this.auditLogRepository.append(auditLog);
+      if (this.isEvidenceGovernanceAuditLog(auditLog)) {
+        return this.publishConfirmedGovernanceAuditLog(auditLog);
+      }
+      const { record } = this.rememberAuditLog(auditLog);
+      return cloneAuditLog(record);
     }
-    this.auditLogs = trimAuditLogs([auditLog, ...this.auditLogs]);
-    this.applyEvidenceGovernanceMutation(auditLog);
-    return auditLog;
+
+    if (this.isEvidenceGovernanceAuditLog(auditLog)) {
+      const existing = this.findKnownAuditLogById(auditLog.auditId);
+      if (existing) {
+        return cloneAuditLog(existing);
+      }
+      this.rememberAuditLog(auditLog);
+      this.evidenceGovernanceAuditLogsById.set(
+        normalizeAuditIdKey(auditLog.auditId),
+        cloneAuditLog(auditLog),
+      );
+      this.applyEvidenceGovernanceMutation(auditLog);
+      return cloneAuditLog(auditLog);
+    }
+
+    const { record } = this.rememberAuditLog(auditLog);
+    return cloneAuditLog(record);
   }
 
   markNotificationsRead(
@@ -1123,14 +1191,8 @@ export class AuditNotificationService implements OnModuleInit {
       .then((trail): EvidenceGovernanceLoadOutcome => {
         const mergedTrail =
           attempt.pendingLogs.length === 0
-            ? trail
-            : [
-                ...trail,
-                ...attempt.pendingLogs.filter(
-                  (pending) =>
-                    !trail.some((row) => row.auditId === pending.auditId),
-                ),
-              ];
+            ? dedupeAuditLogs(trail)
+            : dedupeAuditLogs([...trail, ...attempt.pendingLogs]);
         this.rebuildEvidenceGovernanceState(mergedTrail);
         this.evidenceGovernanceAvailable = true;
         this.evidenceGovernanceFailureCount = 0;
@@ -1260,6 +1322,135 @@ export class AuditNotificationService implements OnModuleInit {
     return result;
   }
 
+  private findKnownAuditLogById(auditId: string): AuditLogRecord | null {
+    const key = normalizeAuditIdKey(auditId);
+    const knownGovernance = this.evidenceGovernanceAuditLogsById.get(key);
+    if (knownGovernance) {
+      return knownGovernance;
+    }
+    return (
+      this.auditLogs.find(
+        (entry) => normalizeAuditIdKey(entry.auditId) === key,
+      ) ?? null
+    );
+  }
+
+  private rememberAuditLog(auditLog: AuditLogRecord): {
+    record: AuditLogRecord;
+    isDuplicate: boolean;
+  } {
+    const key = normalizeAuditIdKey(auditLog.auditId);
+    const existing = this.auditLogs.find(
+      (entry) => normalizeAuditIdKey(entry.auditId) === key,
+    );
+    if (existing) {
+      return { record: existing, isDuplicate: true };
+    }
+    this.auditLogs = trimAuditLogs([auditLog, ...this.auditLogs]);
+    return { record: auditLog, isDuplicate: false };
+  }
+
+  private matchesInsertedAuditLog(
+    persisted: AuditLogRecord,
+    candidate: AuditLogRecord,
+  ): boolean {
+    const persistedActor = persisted.actorId ?? null;
+    const candidateActor = candidate.actorId ?? null;
+    const actorMatches =
+      persistedActor === candidateActor ||
+      (isUuidLike(persistedActor) &&
+        isUuidLike(candidateActor) &&
+        persistedActor.toLowerCase() === candidateActor.toLowerCase());
+    const persistedTenant = persisted.tenantId?.toLowerCase() ?? null;
+    const candidateTenant =
+      normalizeUuidOrNull(candidate.tenantId)?.toLowerCase() ?? null;
+
+    return (
+      normalizeAuditIdKey(persisted.auditId) ===
+        normalizeAuditIdKey(candidate.auditId) &&
+      Date.parse(persisted.createdAt) === Date.parse(candidate.createdAt) &&
+      persisted.moduleName === candidate.moduleName &&
+      persisted.actionName === candidate.actionName &&
+      persisted.resourceType === candidate.resourceType &&
+      (persisted.resourceId ?? null) === (candidate.resourceId ?? null) &&
+      persisted.requestId === candidate.requestId &&
+      persisted.actorType === candidate.actorType &&
+      actorMatches &&
+      persistedTenant === candidateTenant &&
+      isDeepStrictEqual(
+        persisted.oldValuesSummary ?? null,
+        normalizeJsonSummaryForComparison(candidate.oldValuesSummary),
+      ) &&
+      isDeepStrictEqual(
+        persisted.newValuesSummary ?? null,
+        normalizeJsonSummaryForComparison(candidate.newValuesSummary),
+      )
+    );
+  }
+
+  private async publishConfirmedGovernanceAuditLog(
+    auditLog: AuditLogRecord,
+  ): Promise<AuditLogRecord> {
+    const existingBeforeLookup = this.findKnownAuditLogById(auditLog.auditId);
+    if (existingBeforeLookup) {
+      return cloneAuditLog(existingBeforeLookup);
+    }
+
+    let persisted: AuditLogRecord | null = null;
+    if (
+      this.auditLogRepository?.isEnabled?.() &&
+      typeof this.auditLogRepository.findById === "function"
+    ) {
+      try {
+        persisted = await this.auditLogRepository.findById(auditLog.auditId);
+      } catch (error: unknown) {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.logger.warn(
+          `Audit log conflict lookup skipped during governance publish: ${detail}`,
+        );
+      }
+    }
+
+    const existingAfterLookup = this.findKnownAuditLogById(auditLog.auditId);
+    if (existingAfterLookup) {
+      return cloneAuditLog(existingAfterLookup);
+    }
+
+    if (
+      persisted &&
+      normalizeAuditIdKey(persisted.auditId) !==
+        normalizeAuditIdKey(auditLog.auditId)
+    ) {
+      // A query transport returning a different primary key cannot confirm or
+      // refute an ON CONFLICT (audit_id) collision for auditLog.auditId.
+      persisted = null;
+    }
+
+    if (persisted && !this.matchesInsertedAuditLog(persisted, auditLog)) {
+      if (this.isEvidenceGovernanceAuditLog(persisted)) {
+        this.evidenceGovernanceAuditLogsById.set(
+          normalizeAuditIdKey(persisted.auditId),
+          cloneAuditLog(persisted),
+        );
+      }
+      return cloneAuditLog(persisted);
+    }
+
+    const authoritative = persisted ?? auditLog;
+    const { record, isDuplicate } = this.rememberAuditLog(authoritative);
+    if (isDuplicate) {
+      return cloneAuditLog(record);
+    }
+    if (this.isEvidenceGovernanceAuditLog(authoritative)) {
+      this.evidenceGovernanceAuditLogsById.set(
+        normalizeAuditIdKey(authoritative.auditId),
+        cloneAuditLog(authoritative),
+      );
+      this.applyEvidenceGovernanceMutation(authoritative);
+    }
+    return cloneAuditLog(authoritative);
+  }
+
   private async commitEvidenceGovernanceLog(
     input: Omit<AuditLogRecord, "auditId" | "createdAt" | "requestId"> & {
       requestId?: string;
@@ -1270,7 +1461,16 @@ export class AuditNotificationService implements OnModuleInit {
       await this.auditLogRepository.append(auditLog);
     }
     // These are canonical projections of an acknowledged event, never optimistic state.
-    this.auditLogs = trimAuditLogs([auditLog, ...this.auditLogs]);
+    if (this.findKnownAuditLogById(auditLog.auditId)) {
+      return;
+    }
+    this.rememberAuditLog(auditLog);
+    if (this.isEvidenceGovernanceAuditLog(auditLog)) {
+      this.evidenceGovernanceAuditLogsById.set(
+        normalizeAuditIdKey(auditLog.auditId),
+        cloneAuditLog(auditLog),
+      );
+    }
     this.applyEvidenceGovernanceMutation(auditLog);
   }
 
@@ -1310,9 +1510,16 @@ export class AuditNotificationService implements OnModuleInit {
     this.evidenceLegalHoldLogs.clear();
     this.evidenceDeletionExceptions.clear();
     this.evidenceDeletionExceptionLogs.clear();
-    for (const auditLog of [...trail].sort((left, right) =>
+    this.evidenceGovernanceAuditLogsById.clear();
+    for (const auditLog of dedupeAuditLogs(trail).sort((left, right) =>
       this.compareEvidenceGovernanceLogs(left, right),
     )) {
+      if (this.isEvidenceGovernanceAuditLog(auditLog)) {
+        this.evidenceGovernanceAuditLogsById.set(
+          normalizeAuditIdKey(auditLog.auditId),
+          cloneAuditLog(auditLog),
+        );
+      }
       this.applyEvidenceGovernanceLog(auditLog);
     }
   }
@@ -1562,19 +1769,20 @@ export class AuditNotificationService implements OnModuleInit {
     };
   }
 
-  private persistAuditLog(auditLog: AuditLogRecord, onAck?: () => void) {
+  private persistAuditLog(
+    auditLog: AuditLogRecord,
+    onAck?: () => unknown,
+  ) {
     if (!this.auditLogRepository) {
       return;
     }
 
-    void this.auditLogRepository.append(auditLog).then(
-      () => {
-        onAck?.();
-      },
-      (error: unknown) => {
+    void this.auditLogRepository
+      .append(auditLog)
+      .then(() => onAck?.())
+      .catch((error: unknown) => {
         const detail = error instanceof Error ? error.message : String(error);
         this.logger.warn(`Audit log write-through skipped: ${detail}`);
-      },
-    );
+      });
   }
 }

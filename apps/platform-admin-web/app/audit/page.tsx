@@ -344,7 +344,9 @@ function AuditPageContent() {
   } | null>(null);
 
   const unavailableShort = isZh ? "無法取得" : "Unavailable";
+  const loadingShort = isZh ? "載入中…" : "Loading…";
   const unknownBadgeText = isZh ? "狀態未知" : "UNKNOWN";
+  const checkingBadgeText = isZh ? "確認中" : "CHECKING";
   const labels = {
     auditUnavailableTitle: isZh
       ? "稽核紀錄暫時無法取得"
@@ -358,15 +360,30 @@ function AuditPageContent() {
     policiesUnavailableBody: isZh
       ? "無法讀取保留政策清單，未知狀態不得視為尚未設定保留政策。"
       : "Unable to read retention policies. Unknown status must not be treated as no retention policies configured.",
+    policiesLoadingNotice: isZh
+      ? "正在載入保留政策…"
+      : "Loading retention policies…",
     governanceUnavailableBannerTitle: isZh
       ? "證據治理狀態不可用"
       : "Evidence governance status unavailable",
+    holdLoadingNotice: isZh
+      ? "正在載入有效法定保留… 狀態尚未確認，不可視為無有效法定保留。"
+      : "Loading active legal holds… Status is unconfirmed and must not be treated as no active legal holds.",
+    exceptLoadingNotice: isZh
+      ? "正在載入刪除例外… 狀態尚未確認，不可視為無有效刪除例外。"
+      : "Loading deletion exceptions… Status is unconfirmed and must not be treated as no active deletion exceptions.",
     holdUnknownNotice: isZh
       ? "目前無法讀取有效法定保留狀態，未知狀態不得視為無有效法定保留。"
       : "Unable to read active legal holds. Unknown status must not be treated as no active legal holds.",
     exceptUnknownNotice: isZh
       ? "目前無法讀取刪除例外狀態，未知狀態不得視為無有效刪除例外。"
       : "Unable to read deletion exceptions. Unknown status must not be treated as no active deletion exceptions.",
+    holdLoadingBadgeTip: isZh
+      ? "正在讀取法定保留狀態，尚未確認不可視為無保全。"
+      : "Checking legal hold status; do not treat as no legal hold yet.",
+    exceptLoadingBadgeTip: isZh
+      ? "正在讀取刪除例外狀態，尚未確認不可視為無刪除例外。"
+      : "Checking deletion exception status; do not treat as no deletion exception yet.",
     holdUnknownBadgeTip: isZh
       ? "法定保留狀態暫時無法確認，不可視為無保全。"
       : "Legal hold status unavailable; do not treat as no legal hold.",
@@ -400,10 +417,51 @@ function AuditPageContent() {
     [searchParams],
   );
 
-  const contextResult = useMemo(
-    () => filterAuditRecordsByContext(records, contextEvaluation, filterModule),
-    [records, contextEvaluation, filterModule],
-  );
+  const contextCandidates = useMemo(() => {
+    if (contextEvaluation.kind === "valid") {
+      const { auditId, resourceType, resourceId } = contextEvaluation.filter;
+      return records.filter((rec) => {
+        if (auditId && !sameAuditId(rec.auditId, auditId)) return false;
+        if (resourceType && rec.resourceType !== resourceType) return false;
+        if (resourceId && rec.resourceId !== resourceId) return false;
+        return true;
+      });
+    }
+    return records;
+  }, [records, contextEvaluation]);
+
+  const contextResult = useMemo(() => {
+    if (
+      contextEvaluation.kind === "valid" &&
+      contextEvaluation.filter.auditId &&
+      ANY_UUID_PATTERN.test(contextEvaluation.filter.auditId)
+    ) {
+      if (contextCandidates.length === 0) {
+        return {
+          rows: [],
+          isContextActive: true,
+          isInvalid: false,
+          isNoMatch: true,
+          contextSummary: contextEvaluation.summary,
+        };
+      }
+      const rows = filterModule
+        ? contextCandidates.filter((rec) => rec.moduleName === filterModule)
+        : contextCandidates;
+      return {
+        rows,
+        isContextActive: true,
+        isInvalid: false,
+        isNoMatch: false,
+        contextSummary: contextEvaluation.summary,
+      };
+    }
+    return filterAuditRecordsByContext(
+      records,
+      contextEvaluation,
+      filterModule,
+    );
+  }, [records, contextEvaluation, contextCandidates, filterModule]);
 
   const canExport =
     activeTab === "log" &&
@@ -430,6 +488,9 @@ function AuditPageContent() {
     const seq = ++loadSeqRef.current;
     setLoading(true);
     setAuditRefreshing(true);
+    setPoliciesState(LOADING_RESOURCE);
+    setLegalHoldsState(LOADING_RESOURCE);
+    setDeletionExceptionsState(LOADING_RESOURCE);
     let remaining = 4;
     const markOneSettled = () => {
       if (loadSeqRef.current !== seq) {
@@ -556,19 +617,6 @@ function AuditPageContent() {
     [deletionExceptions],
   );
 
-  const contextCandidates = useMemo(() => {
-    if (contextEvaluation.kind === "valid") {
-      const { auditId, resourceType, resourceId } = contextEvaluation.filter;
-      return records.filter((rec) => {
-        if (auditId && rec.auditId !== auditId) return false;
-        if (resourceType && rec.resourceType !== resourceType) return false;
-        if (resourceId && rec.resourceId !== resourceId) return false;
-        return true;
-      });
-    }
-    return records;
-  }, [records, contextEvaluation]);
-
   const moduleCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const record of contextCandidates) {
@@ -597,6 +645,7 @@ function AuditPageContent() {
     label: string;
     badge?: number;
     unavailable?: boolean;
+    loading?: boolean;
   }[] = [
     {
       id: "log",
@@ -607,11 +656,13 @@ function AuditPageContent() {
       id: "policy",
       label: t("audit.page.tabPolicy"),
       unavailable: policiesState.status === "error",
+      loading: policiesState.status === "loading",
     },
     {
       id: "hold",
       label: t("audit.page.tabHold"),
       unavailable: legalHoldsState.status === "error",
+      loading: legalHoldsState.status === "loading",
       ...(legalHoldsState.status === "ready"
         ? { badge: activeLegalHolds.length }
         : {}),
@@ -620,6 +671,7 @@ function AuditPageContent() {
       id: "except",
       label: t("audit.page.tabExcept"),
       unavailable: deletionExceptionsState.status === "error",
+      loading: deletionExceptionsState.status === "loading",
       ...(deletionExceptionsState.status === "ready"
         ? { badge: activeDeletionExceptions.length }
         : {}),
@@ -637,6 +689,10 @@ function AuditPageContent() {
       {def.unavailable ? (
         <CanvasPill theme={theme} tone="danger">
           {unavailableShort}
+        </CanvasPill>
+      ) : def.loading ? (
+        <CanvasPill theme={theme} tone="neutral">
+          {loadingShort}
         </CanvasPill>
       ) : def.badge ? (
         <CanvasPill theme={theme} tone="warn">
@@ -702,6 +758,14 @@ function AuditPageContent() {
               </CanvasPill>
             </span>
           ) : null}
+          {legalHoldsState.status === "loading" &&
+          (row.auditId || row.resourceId) ? (
+            <span title={labels.holdLoadingBadgeTip}>
+              <CanvasPill theme={theme} tone="neutral">
+                {`${t("audit.page.holdBadge")}: ${checkingBadgeText}`}
+              </CanvasPill>
+            </span>
+          ) : null}
           {legalHoldsState.status === "error" && (row.auditId || row.resourceId) ? (
             <span title={labels.holdUnknownBadgeTip}>
               <CanvasPill theme={theme} tone="warn">
@@ -718,6 +782,14 @@ function AuditPageContent() {
             >
               <CanvasPill theme={theme} tone="warn">
                 {t("audit.page.exemptBadge")}
+              </CanvasPill>
+            </span>
+          ) : null}
+          {deletionExceptionsState.status === "loading" &&
+          (row.auditId || row.resourceId) ? (
+            <span title={labels.exceptLoadingBadgeTip}>
+              <CanvasPill theme={theme} tone="neutral">
+                {`${t("audit.page.exemptBadge")}: ${checkingBadgeText}`}
               </CanvasPill>
             </span>
           ) : null}
@@ -1121,7 +1193,7 @@ function AuditPageContent() {
                   legalHoldsState.status === "ready"
                     ? `${t("audit.page.holdsTitle")} · ${activeLegalHolds.length}`
                     : legalHoldsState.status === "loading"
-                      ? t("audit.page.holdsTitle")
+                      ? `${t("audit.page.holdsTitle")} · ${loadingShort}`
                       : `${t("audit.page.holdsTitle")} · ${unavailableShort}`
                 }
               >
@@ -1133,7 +1205,7 @@ function AuditPageContent() {
                     body={`${labels.holdUnknownNotice} (${legalHoldsState.error})`}
                   />
                 ) : legalHoldsState.status === "loading" ? (
-                  <div style={stateStyle}>{t("audit.page.loading")}</div>
+                  <div style={stateStyle}>{labels.holdLoadingNotice}</div>
                 ) : activeLegalHolds.length === 0 ? (
                   <div style={stateStyle}>{t("audit.page.emptyHold")}</div>
                 ) : (
@@ -1180,7 +1252,7 @@ function AuditPageContent() {
                   deletionExceptionsState.status === "ready"
                     ? `${t("audit.page.exceptTitle")} · ${activeDeletionExceptions.length}`
                     : deletionExceptionsState.status === "loading"
-                      ? t("audit.page.exceptTitle")
+                      ? `${t("audit.page.exceptTitle")} · ${loadingShort}`
                       : `${t("audit.page.exceptTitle")} · ${unavailableShort}`
                 }
               >
@@ -1192,7 +1264,7 @@ function AuditPageContent() {
                     body={`${labels.exceptUnknownNotice} (${deletionExceptionsState.error})`}
                   />
                 ) : deletionExceptionsState.status === "loading" ? (
-                  <div style={stateStyle}>{t("audit.page.loading")}</div>
+                  <div style={stateStyle}>{labels.exceptLoadingNotice}</div>
                 ) : activeDeletionExceptions.length === 0 ? (
                   <div style={stateStyle}>{t("audit.page.emptyExcept")}</div>
                 ) : (
@@ -1236,7 +1308,7 @@ function AuditPageContent() {
         ) : activeTab === "policy" ? (
           <CanvasCard theme={theme} padding={0} style={{ overflow: "hidden" }}>
             {policiesState.status === "loading" ? (
-              <div style={stateStyle}>{t("audit.page.loading")}</div>
+              <div style={stateStyle}>{labels.policiesLoadingNotice}</div>
             ) : policiesState.status === "error" ? (
               <div style={{ padding: 16 }}>
                 <CanvasBanner
@@ -1262,8 +1334,11 @@ function AuditPageContent() {
         ) : activeTab === "hold" ? (
           <div style={summaryGridStyle}>
             {legalHoldsState.status === "loading" ? (
-              <CanvasCard theme={theme} title={t("audit.page.holdsTitle")}>
-                <div style={stateStyle}>{t("audit.page.loading")}</div>
+              <CanvasCard
+                theme={theme}
+                title={`${t("audit.page.holdsTitle")} · ${loadingShort}`}
+              >
+                <div style={stateStyle}>{labels.holdLoadingNotice}</div>
               </CanvasCard>
             ) : legalHoldsState.status === "error" ? (
               <CanvasCard
@@ -1322,8 +1397,11 @@ function AuditPageContent() {
         ) : (
           <div style={summaryGridStyle}>
             {deletionExceptionsState.status === "loading" ? (
-              <CanvasCard theme={theme} title={t("audit.page.exceptTitle")}>
-                <div style={stateStyle}>{t("audit.page.loading")}</div>
+              <CanvasCard
+                theme={theme}
+                title={`${t("audit.page.exceptTitle")} · ${loadingShort}`}
+              >
+                <div style={stateStyle}>{labels.exceptLoadingNotice}</div>
               </CanvasCard>
             ) : deletionExceptionsState.status === "error" ? (
               <CanvasCard
