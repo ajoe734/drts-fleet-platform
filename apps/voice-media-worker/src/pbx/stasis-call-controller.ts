@@ -274,8 +274,8 @@ interface HeldChannel extends ExternalMediaRef {
   /** It left Stasis or PBX is ending it. */
   ended?: true;
   /** Another channel may have the id: PBX named one that is not known to be
-   * older, destroyed one of this name, or did not confirm which tap it recorded. Only a newer answer that
-   * this channel still has it refutes that. */
+   * older, destroyed one of this name, or did not confirm which tap it
+   * recorded. Only a newer answer that this channel still has it refutes that. */
   claimed?: true;
   /** PBX destroyed it or no longer has it under this id. Final. */
   gone?: true;
@@ -496,6 +496,9 @@ interface CallState {
   /** Taps without a recording that PBX could not confirm, so that they were
    * not hung up. It ends them with the caller at the latest. */
   unconfirmedTaps?: HeldChannel[];
+  /** PBX was asked to arm the paired recording, but did not confirm that this
+   * caller still had the id. Another caller can be recorded under it. */
+  pairedCaptureUnconfirmed?: true;
 }
 
 export interface PbxRecordingAttachment {
@@ -2218,6 +2221,10 @@ export class StasisCallController extends EventEmitter {
       !this.ariClient.readPairedRecording
     )
       throw new Error("pbx_paired_recording_unavailable");
+    if (call.pairedCaptureUnconfirmed) {
+      await this.requireCaller(call, () => false);
+      signal.throwIfAborted();
+    }
     const capture = await this.ariClient.readPairedRecording(
       call.channelId,
       call.pairedCaptureId,
@@ -2322,6 +2329,7 @@ export class StasisCallController extends EventEmitter {
       try {
         await this.requireCaller(call, () => !isCurrent());
         if (!isCurrent()) return;
+        call.pairedCaptureUnconfirmed = true;
         await this.ariClient.armPairedRecording(
           call.channelId,
           captureId,
@@ -2329,6 +2337,7 @@ export class StasisCallController extends EventEmitter {
         );
         // PBX armed whichever channel had the id.
         await this.requireCaller(call, () => !isCurrent());
+        delete call.pairedCaptureUnconfirmed;
       } catch {
         this.emit("call.recording_setup_failed", {
           channelId: call.channelId,
@@ -2361,7 +2370,7 @@ export class StasisCallController extends EventEmitter {
           channelId: snoopChannel.id,
           channel: this.channelIdentity(snoopChannel),
           asteriskId: call.asteriskId,
-          aliveAt: call.carrierChannel.creationtime,
+          aliveAt: earliestEnd(call.caller),
         };
         this.noteChannelNews(snoopChannel, call);
         this.heldChannels.add(tap);
@@ -3746,8 +3755,9 @@ export class StasisCallController extends EventEmitter {
           open.requests.some((request) => request.call !== call),
       );
     if (this.ariClient.getChannel) {
-      const answer = await this.isChannelPresent([media], true).catch((error: unknown) =>
-        error instanceof OvertakenReadbackError ? "overtaken" : "unreadable",
+      const answer = await this.isChannelPresent([media], true).catch(
+        (error: unknown) =>
+          error instanceof OvertakenReadbackError ? "overtaken" : "unreadable",
       );
       this.learnExternalMediaTime(media, call);
       if (answer === true) delete media.claimed;
@@ -4404,8 +4414,7 @@ export class StasisCallController extends EventEmitter {
       try {
         if (
           isGone() ||
-          (canVerify &&
-            !(await this.isChannelPresent(refs))) ||
+          (canVerify && !(await this.isChannelPresent(refs))) ||
           isGone()
         ) {
           settle("gone");
@@ -4508,7 +4517,9 @@ export class StasisCallController extends EventEmitter {
       if (
         same.length > 0
           ? ended &&
-            same.some((ref) => !precedesCarrierCreation(ref.channel!, timestamp))
+            same.some(
+              (ref) => !precedesCarrierCreation(ref.channel!, timestamp),
+            )
           : about.some((ref) => this.isAboutLaterHolder(news, ref))
       ) {
         readback.overtaken = true;
@@ -4567,7 +4578,10 @@ export class StasisCallController extends EventEmitter {
 
   /** `canFollow` only raises a doubt that a readback settles. A client that
    * cannot read back needs proof: a later creation time. */
-  private canHaveIdOf(other: ExternalMediaRef, held: ExternalMediaRef): boolean {
+  private canHaveIdOf(
+    other: ExternalMediaRef,
+    held: ExternalMediaRef,
+  ): boolean {
     return (
       canFollow(other, held) &&
       (!!this.ariClient.getChannel ||
@@ -4626,8 +4640,7 @@ export class StasisCallController extends EventEmitter {
    * that was lost would have. Unreadable: keep it until there is more news. */
   private async endLostMediaLeg(call: CallState): Promise<void> {
     const leg = call.externalMediaLeg;
-    if (!leg || leg.gone || (await this.lookUp(leg)) !== "gone") return;
-    this.setExternalMediaRelease(leg, "gone");
+    if (!leg || (await this.lookUp(leg)) !== "gone") return;
     if (
       this.stopped ||
       this.calls.get(call.channelId) !== call ||
