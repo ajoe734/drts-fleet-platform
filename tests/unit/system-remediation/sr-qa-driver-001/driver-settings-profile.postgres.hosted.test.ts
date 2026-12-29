@@ -245,6 +245,65 @@ async function createInstance(
             }
             output = await registryController.createDriver(body, requestId);
             break;
+          case "GET /api/regulatory-registry/drivers":
+            if (!registryController) {
+              throw new Error(
+                "Registry controller not enabled; pass enableRegistry: true",
+              );
+            }
+            output = await registryController.listDrivers(
+              requestId,
+              parsed.searchParams.get("driverIds") ?? undefined,
+            );
+            break;
+          case "POST /api/regulatory-registry/drivers/<driver>/lifecycle":
+            if (!registryController) {
+              throw new Error(
+                "Registry controller not enabled; pass enableRegistry: true",
+              );
+            }
+            output = await registryController.updateDriverLifecycle(
+              driverId,
+              body,
+              requestId,
+            );
+            break;
+          case "POST /api/regulatory-registry/drivers/<driver>/licenses":
+            if (!registryController) {
+              throw new Error(
+                "Registry controller not enabled; pass enableRegistry: true",
+              );
+            }
+            output = await registryController.updateDriverLicenses(
+              driverId,
+              body,
+              requestId,
+            );
+            break;
+          case "POST /api/regulatory-registry/drivers/<driver>/service-buckets":
+            if (!registryController) {
+              throw new Error(
+                "Registry controller not enabled; pass enableRegistry: true",
+              );
+            }
+            output = await registryController.updateDriverServiceBuckets(
+              driverId,
+              body,
+              requestId,
+            );
+            break;
+          case "POST /api/regulatory-registry/drivers/<driver>/work-state":
+            if (!registryController) {
+              throw new Error(
+                "Registry controller not enabled; pass enableRegistry: true",
+              );
+            }
+            output = await registryController.updateDriverWorkState(
+              driverId,
+              body,
+              requestId,
+            );
+            break;
           default:
             throw new Error(`Unexpected SDK call: ${action}`);
         }
@@ -4774,6 +4833,557 @@ describe.skipIf(!baseDatabaseUrl)(
             expect(
               finalStatuses.get(bindingIds[bindingIds.length - 1]!),
             ).toBe("active");
+          }
+        } finally {
+          try {
+            if (instances[0] && touchedDrivers.length > 0) {
+              await instances[0].database.query(
+                "DELETE FROM iam.driver_refresh_families WHERE driver_id = ANY($1::text[])",
+                [touchedDrivers],
+              );
+              await instances[0].database.query(
+                "DELETE FROM iam.driver_device_invitations WHERE driver_id = ANY($1::text[])",
+                [touchedDrivers],
+              );
+              await instances[0].database.query(
+                "DELETE FROM iam.driver_device_bindings WHERE driver_id = ANY($1::text[])",
+                [touchedDrivers],
+              );
+              await instances[0].database.query(
+                "DELETE FROM reg.phase1_registry_drivers WHERE driver_id = ANY($1::text[])",
+                [touchedDrivers],
+              );
+              await instances[0].database.query(
+                "DELETE FROM ops.phase1_driver_profiles WHERE driver_id = ANY($1::text[])",
+                [touchedDrivers],
+              );
+            }
+          } finally {
+            for (const instance of instances) {
+              await instance.close();
+            }
+            if (previousJwtSecret === undefined) {
+              delete process.env.JWT_SECRET;
+            } else {
+              process.env.JWT_SECRET = previousJwtSecret;
+            }
+          }
+        }
+      },
+      60_000,
+    );
+
+    it(
+      "reads committed device bindings and profileUpdatedAt on sequential post-commit registry reads and master writes",
+      async () => {
+        const previousJwtSecret = process.env.JWT_SECRET;
+        if (!previousJwtSecret) {
+          process.env.JWT_SECRET =
+            "c060_synthetic_test_jwt_secret_minimum_32_characters!";
+        }
+        const suffix = randomUUID().slice(0, 8);
+        const touchedDrivers: string[] = [];
+        const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
+        const spawn = async (
+          driverId: string,
+          label: string,
+          options: {
+            maxPoolSize?: number;
+            connectionTimeoutMillis?: number;
+            persistAudit?: boolean;
+            enableRegistry?: boolean;
+          } = {},
+        ) => {
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            driverId,
+            label,
+            options,
+          );
+          instances.push(instance);
+          return instance;
+        };
+        const makeSessionService = (
+          instance: Awaited<ReturnType<typeof createInstance>>,
+        ) =>
+          new DriverDeviceSessionService(
+            new JwtAuthService(new IdentityRepository(instance.database)),
+            instance.profileService,
+            new DriverDeviceSessionRepository(instance.database),
+            instance.registryService,
+          );
+        const expectBindingStatuses = (
+          bindings: ReadonlyArray<{ bindingId: string; status: string }>,
+          expected: ReadonlyArray<{ bindingId: string; status: string }>,
+          label: string,
+        ) => {
+          expect(bindings, label).toHaveLength(expected.length);
+          const actualMap = new Map(
+            bindings.map((b) => [b.bindingId, b.status] as const),
+          );
+          for (const item of expected) {
+            expect(actualMap.get(item.bindingId), `${label}:${item.bindingId}`).toBe(
+              item.status,
+            );
+          }
+        };
+        const findAuditByRequestAndAction = async (
+          instanceC: Awaited<ReturnType<typeof createInstance>>,
+          requestId: string,
+          actionName: string,
+        ) => {
+          const recentAudits = await new AuditLogRepository(
+            instanceC.database,
+          ).loadRecent(200);
+          const entry = recentAudits.find(
+            (row) =>
+              row.requestId === requestId && row.actionName === actionName,
+          );
+          expect(
+            entry,
+            `Expected persisted audit ${actionName} for ${requestId}`,
+          ).toBeDefined();
+          if (!entry) {
+            throw new Error(
+              `Missing persisted audit ${actionName} for ${requestId}`,
+            );
+          }
+          return entry;
+        };
+
+        try {
+          const poolSizes = [1, 2, 10] as const;
+
+          // Part A: Sequential rebind -> immediate updateDriverLicenses (no prior profile GET)
+          // and listDrivers({ driverIds }) across max=1, 2, 10.
+          for (const maxPoolSize of poolSizes) {
+            const driverId = `drv-c060-r10-lic-p${maxPoolSize}-${suffix}`;
+            touchedDrivers.push(driverId);
+            const instanceB = await spawn(
+              driverId,
+              `r10-lic-p${maxPoolSize}-B`,
+              {
+                maxPoolSize,
+                connectionTimeoutMillis: 3_000,
+                persistAudit: true,
+                enableRegistry: true,
+              },
+            );
+            const failureSpy = vi.spyOn(
+              instanceB.profileRepository,
+              "reportPersistenceFailure",
+            );
+            await instanceB.client.createDriverMaster({
+              driverId,
+              name: "QA Initial",
+              lifecycleStatus: "active",
+              licensesValid: true,
+              licenseExpiry: "2030-12-31T00:00:00.000Z",
+              professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+              taxiDriverRegistrationExpiry: "2030-12-31T00:00:00.000Z",
+            });
+            const sessionB = makeSessionService(instanceB);
+            await sessionB.onModuleInit();
+
+            const invite0 = await sessionB.issueRegistrationInvitation({
+              driverId,
+            });
+            const reg0 = await sessionB.register({
+              activationToken: invite0.activationToken,
+              deviceId: `dev-r10-lic-p${maxPoolSize}-0-${suffix}`,
+              deviceLabel: "Device 0",
+            });
+            await instanceB.client.updateDriverProfile({
+              name: "QA Confirmed",
+              phone: "test-02",
+            });
+            const invite1 = await sessionB.issueRegistrationInvitation({
+              driverId,
+            });
+            const reg1 = await sessionB.register({
+              activationToken: invite1.activationToken,
+              deviceId: `dev-r10-lic-p${maxPoolSize}-1-${suffix}`,
+              deviceLabel: "Device 1",
+            });
+
+            // Do NOT call GET /api/driver/profile before license renewal.
+            const licenseReqId = `r10-lic-req-p${maxPoolSize}-${suffix}`;
+            if (!instanceB.registryController) {
+              throw new Error("Expected instanceB.registryController");
+            }
+            const renewed =
+              await instanceB.registryController.updateDriverLicenses(
+                driverId,
+                { licenseExpiry: "2031-12-31T00:00:00.000Z" },
+                licenseReqId,
+              );
+
+            const instanceC = await spawn(
+              driverId,
+              `r10-lic-p${maxPoolSize}-C`,
+              {
+                maxPoolSize: 1,
+                connectionTimeoutMillis: 3_000,
+                persistAudit: true,
+                enableRegistry: true,
+              },
+            );
+            const expectedBindings = [
+              { bindingId: reg0.bindingId, status: "revoked" },
+              { bindingId: reg1.bindingId, status: "active" },
+            ];
+            const sessionBindingsC = await new DriverDeviceSessionRepository(
+              instanceC.database,
+            ).findBindingsForDriver(driverId);
+            expectBindingStatuses(
+              sessionBindingsC,
+              expectedBindings,
+              `partA-p${maxPoolSize}-sessionBindingsC`,
+            );
+            const profileC = await instanceC.client.getDriverProfile();
+            expect(profileC.name).toBe("QA Confirmed");
+            expect(profileC.phone).toBe("test-02");
+            expectBindingStatuses(
+              profileC.deviceBindings,
+              expectedBindings,
+              `partA-p${maxPoolSize}-profileC`,
+            );
+
+            expectBindingStatuses(
+              renewed.data.deviceBindings,
+              expectedBindings,
+              `partA-p${maxPoolSize}-renewedResponse`,
+            );
+            expect(renewed.data.profileUpdatedAt).toBe(profileC.updatedAt);
+
+            if (!instanceC.registryRepository) {
+              throw new Error("Expected instanceC.registryRepository");
+            }
+            const lockedC =
+              await instanceC.registryRepository.lockDriver(driverId);
+            expect(lockedC).not.toBeNull();
+            if (!lockedC) {
+              throw new Error("Expected lockedC driver master row");
+            }
+            expect(lockedC.licenseExpiry).toBe("2031-12-31T00:00:00.000Z");
+            expect(lockedC.profileUpdatedAt).toBe(profileC.updatedAt);
+            expectBindingStatuses(
+              lockedC.deviceBindings,
+              expectedBindings,
+              `partA-p${maxPoolSize}-lockedC`,
+            );
+
+            const licenseAudit = await findAuditByRequestAndAction(
+              instanceC,
+              licenseReqId,
+              "update_driver_licenses",
+            );
+            expect(licenseAudit.oldValuesSummary?.deviceBindingCount).toBe(2);
+            expect(licenseAudit.newValuesSummary?.deviceBindingCount).toBe(2);
+
+            const listB = await instanceB.client.listDrivers({
+              driverIds: [driverId],
+            });
+            const rowB = listB.find((row) => row.driverId === driverId);
+            expect(rowB).toBeDefined();
+            if (!rowB) {
+              throw new Error(`Missing driver ${driverId} in listB`);
+            }
+            expectBindingStatuses(
+              rowB.deviceBindings,
+              expectedBindings,
+              `partA-p${maxPoolSize}-listB`,
+            );
+            expect(rowB.profileUpdatedAt).toBe(profileC.updatedAt);
+
+            const listC = await instanceC.client.listDrivers({
+              driverIds: [driverId],
+            });
+            const rowC = listC.find((row) => row.driverId === driverId);
+            expect(rowC).toBeDefined();
+            if (!rowC) {
+              throw new Error(`Missing driver ${driverId} in listC`);
+            }
+            expectBindingStatuses(
+              rowC.deviceBindings,
+              expectedBindings,
+              `partA-p${maxPoolSize}-listC`,
+            );
+            expect(rowC.profileUpdatedAt).toBe(profileC.updatedAt);
+            expect(failureSpy).not.toHaveBeenCalled();
+          }
+
+          // Part B: First-time D0 -> immediate listDrivers() & listDrivers({ driverIds })
+          // -> PATCH/GET -> rebind D1 -> immediate listDrivers() & listDrivers({ driverIds })
+          // -> immediate updateDriverLifecycle({ lifecycleStatus: "active" })
+          // + rolled-back transaction isolation control.
+          for (const maxPoolSize of poolSizes) {
+            const driverId = `drv-c060-r10-list-p${maxPoolSize}-${suffix}`;
+            touchedDrivers.push(driverId);
+            const instanceB = await spawn(
+              driverId,
+              `r10-list-p${maxPoolSize}-B`,
+              {
+                maxPoolSize,
+                connectionTimeoutMillis: 3_000,
+                persistAudit: true,
+                enableRegistry: true,
+              },
+            );
+            const failureSpy = vi.spyOn(
+              instanceB.profileRepository,
+              "reportPersistenceFailure",
+            );
+            await instanceB.client.createDriverMaster({
+              driverId,
+              name: "QA Initial",
+              lifecycleStatus: "active",
+              licensesValid: true,
+              licenseExpiry: "2030-12-31T00:00:00.000Z",
+              professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+              taxiDriverRegistrationExpiry: "2030-12-31T00:00:00.000Z",
+            });
+            const sessionB = makeSessionService(instanceB);
+            await sessionB.onModuleInit();
+
+            const invite0 = await sessionB.issueRegistrationInvitation({
+              driverId,
+            });
+            const reg0 = await sessionB.register({
+              activationToken: invite0.activationToken,
+              deviceId: `dev-r10-list-p${maxPoolSize}-0-${suffix}`,
+              deviceLabel: "Device 0",
+            });
+
+            // Immediately after first-time D0 registration (no profile GET/PATCH).
+            const persistedAfterD0 =
+              await instanceB.profileRepository.findByDriverId(driverId);
+            expect(persistedAfterD0).not.toBeNull();
+            if (!persistedAfterD0) {
+              throw new Error("Expected persisted profile after D0");
+            }
+            const d0Expected = [
+              { bindingId: reg0.bindingId, status: "active" },
+            ];
+            const allAfterD0 = await instanceB.client.listDrivers();
+            const allRowD0 = allAfterD0.find(
+              (row) => row.driverId === driverId,
+            );
+            expect(allRowD0).toBeDefined();
+            if (!allRowD0) {
+              throw new Error(`Missing ${driverId} in allAfterD0`);
+            }
+            expectBindingStatuses(
+              allRowD0.deviceBindings,
+              d0Expected,
+              `partB-p${maxPoolSize}-allAfterD0`,
+            );
+            expect(allRowD0.profileUpdatedAt).toBe(persistedAfterD0.updatedAt);
+
+            const scopedAfterD0 = await instanceB.client.listDrivers({
+              driverIds: [driverId],
+            });
+            const scopedRowD0 = scopedAfterD0.find(
+              (row) => row.driverId === driverId,
+            );
+            expect(scopedRowD0).toBeDefined();
+            if (!scopedRowD0) {
+              throw new Error(`Missing ${driverId} in scopedAfterD0`);
+            }
+            expectBindingStatuses(
+              scopedRowD0.deviceBindings,
+              d0Expected,
+              `partB-p${maxPoolSize}-scopedAfterD0`,
+            );
+            expect(scopedRowD0.profileUpdatedAt).toBe(
+              persistedAfterD0.updatedAt,
+            );
+
+            await instanceB.client.updateDriverProfile({
+              name: "QA Confirmed",
+              phone: "test-02",
+            });
+            const profileBeforeRebind =
+              await instanceB.client.getDriverProfile();
+            const beforeRebindUpdatedAt = profileBeforeRebind.updatedAt;
+
+            const invite1 = await sessionB.issueRegistrationInvitation({
+              driverId,
+            });
+            const reg1 = await sessionB.register({
+              activationToken: invite1.activationToken,
+              deviceId: `dev-r10-list-p${maxPoolSize}-1-${suffix}`,
+              deviceLabel: "Device 1",
+            });
+
+            // Immediately after D1 rebind (no profile GET).
+            const persistedAfterD1 =
+              await instanceB.profileRepository.findByDriverId(driverId);
+            expect(persistedAfterD1).not.toBeNull();
+            if (!persistedAfterD1) {
+              throw new Error("Expected persisted profile after D1");
+            }
+            const d1Expected = [
+              { bindingId: reg0.bindingId, status: "revoked" },
+              { bindingId: reg1.bindingId, status: "active" },
+            ];
+            expect(persistedAfterD1.updatedAt).not.toBe(beforeRebindUpdatedAt);
+
+            const allAfterD1 = await instanceB.client.listDrivers();
+            const allRowD1 = allAfterD1.find(
+              (row) => row.driverId === driverId,
+            );
+            expect(allRowD1).toBeDefined();
+            if (!allRowD1) {
+              throw new Error(`Missing ${driverId} in allAfterD1`);
+            }
+            expectBindingStatuses(
+              allRowD1.deviceBindings,
+              d1Expected,
+              `partB-p${maxPoolSize}-allAfterD1`,
+            );
+            expect(allRowD1.profileUpdatedAt).toBe(persistedAfterD1.updatedAt);
+
+            const scopedAfterD1 = await instanceB.client.listDrivers({
+              driverIds: [driverId],
+            });
+            const scopedRowD1 = scopedAfterD1.find(
+              (row) => row.driverId === driverId,
+            );
+            expect(scopedRowD1).toBeDefined();
+            if (!scopedRowD1) {
+              throw new Error(`Missing ${driverId} in scopedAfterD1`);
+            }
+            expectBindingStatuses(
+              scopedRowD1.deviceBindings,
+              d1Expected,
+              `partB-p${maxPoolSize}-scopedAfterD1`,
+            );
+            expect(scopedRowD1.profileUpdatedAt).toBe(
+              persistedAfterD1.updatedAt,
+            );
+
+            const lifecycleReqId = `r10-lc-req-p${maxPoolSize}-${suffix}`;
+            if (!instanceB.registryController) {
+              throw new Error("Expected instanceB.registryController");
+            }
+            const lifecycleResult =
+              await instanceB.registryController.updateDriverLifecycle(
+                driverId,
+                { lifecycleStatus: "active" },
+                lifecycleReqId,
+              );
+            expectBindingStatuses(
+              lifecycleResult.data.deviceBindings,
+              d1Expected,
+              `partB-p${maxPoolSize}-lifecycleResult`,
+            );
+            expect(lifecycleResult.data.profileUpdatedAt).toBe(
+              persistedAfterD1.updatedAt,
+            );
+
+            const instanceC = await spawn(
+              driverId,
+              `r10-list-p${maxPoolSize}-C`,
+              {
+                maxPoolSize: 1,
+                connectionTimeoutMillis: 3_000,
+                persistAudit: true,
+                enableRegistry: true,
+              },
+            );
+            if (!instanceC.registryRepository) {
+              throw new Error("Expected instanceC.registryRepository");
+            }
+            const lockedC =
+              await instanceC.registryRepository.lockDriver(driverId);
+            expect(lockedC).not.toBeNull();
+            if (!lockedC) {
+              throw new Error("Expected lockedC row after lifecycle update");
+            }
+            expectBindingStatuses(
+              lockedC.deviceBindings,
+              d1Expected,
+              `partB-p${maxPoolSize}-lockedC`,
+            );
+            expect(lockedC.profileUpdatedAt).toBe(persistedAfterD1.updatedAt);
+
+            const lifecycleAudit = await findAuditByRequestAndAction(
+              instanceC,
+              lifecycleReqId,
+              "update_driver_master_lifecycle",
+            );
+            expect(lifecycleAudit.oldValuesSummary?.deviceBindingCount).toBe(2);
+            expect(lifecycleAudit.newValuesSummary?.deviceBindingCount).toBe(2);
+
+            if (maxPoolSize === 2) {
+              const rolledBackBindingId = `drvbind_r10_rollback_${suffix}`;
+              await expect(
+                instanceB.database.withTransaction(async () => {
+                  await instanceB.profileService.prepareProfileAuthority(
+                    driverId,
+                  );
+                  instanceB.profileService.recordDeviceBinding(driverId, {
+                    bindingId: rolledBackBindingId,
+                    deviceId: `dev-r10-rollback-${suffix}`,
+                    deviceLabel: "Rolled Back Device",
+                    status: "active",
+                    issuedAt: "2026-12-29T12:00:00.000Z",
+                    refreshedAt: "2026-12-29T12:00:00.000Z",
+                    revokedAt: null,
+                  });
+                  await instanceB.database.query("SELECT 1");
+                  throw new Error("synthetic rollback control");
+                }),
+              ).rejects.toThrow("synthetic rollback control");
+
+              const allAfterRollback = await instanceB.client.listDrivers();
+              const allRowRb = allAfterRollback.find(
+                (row) => row.driverId === driverId,
+              );
+              expect(allRowRb).toBeDefined();
+              if (!allRowRb) {
+                throw new Error(`Missing ${driverId} in allAfterRollback`);
+              }
+              expectBindingStatuses(
+                allRowRb.deviceBindings,
+                d1Expected,
+                "partB-rollback-allB",
+              );
+
+              const scopedAfterRollback = await instanceB.client.listDrivers({
+                driverIds: [driverId],
+              });
+              const scopedRowRb = scopedAfterRollback.find(
+                (row) => row.driverId === driverId,
+              );
+              expect(scopedRowRb).toBeDefined();
+              if (!scopedRowRb) {
+                throw new Error(`Missing ${driverId} in scopedAfterRollback`);
+              }
+              expectBindingStatuses(
+                scopedRowRb.deviceBindings,
+                d1Expected,
+                "partB-rollback-scopedB",
+              );
+
+              const profileAfterRollbackB =
+                await instanceB.client.getDriverProfile();
+              expectBindingStatuses(
+                profileAfterRollbackB.deviceBindings,
+                d1Expected,
+                "partB-rollback-profileB",
+              );
+              const profileAfterRollbackC =
+                await instanceC.client.getDriverProfile();
+              expectBindingStatuses(
+                profileAfterRollbackC.deviceBindings,
+                d1Expected,
+                "partB-rollback-profileC",
+              );
+            }
+
+            expect(failureSpy).not.toHaveBeenCalled();
           }
         } finally {
           try {

@@ -984,6 +984,144 @@ describe("explicit driver surname production profile capture", () => {
       }),
     ]);
   });
+
+  it("refreshes committed profiles via prepareAllProfilesAuthority while respecting active tx and concurrent writes", async () => {
+    const driverId = "drv-prepare-all";
+    const otherDriverId = "drv-prepare-all-other";
+    const bindingD0 = {
+      bindingId: "bind-all-d0",
+      deviceId: "dev-all-d0",
+      deviceLabel: "Device 0",
+      status: "active" as const,
+      issuedAt: "2026-12-29T00:00:00.000Z",
+      refreshedAt: "2026-12-29T00:00:00.000Z",
+      revokedAt: null,
+    };
+    const bindingD1 = {
+      bindingId: "bind-all-d1",
+      deviceId: "dev-all-d1",
+      deviceLabel: "Device 1",
+      status: "active" as const,
+      issuedAt: "2026-12-29T00:01:00.000Z",
+      refreshedAt: "2026-12-29T00:01:00.000Z",
+      revokedAt: null,
+    };
+    const initialRow: DriverProfileRecord = {
+      driverId,
+      name: "Initial Name",
+      phone: "0900-000-001",
+      email: null,
+      photoUrl: null,
+      emergencyContact: null,
+      bankAccount: null,
+      deviceBindings: [bindingD0],
+      updatedAt: "2026-12-29T00:00:00.000Z",
+    };
+    const committedAfterRebind: DriverProfileRecord = {
+      ...initialRow,
+      name: "Confirmed Name",
+      phone: "0900-000-002",
+      deviceBindings: [bindingD1, { ...bindingD0, status: "revoked", revokedAt: "2026-12-29T00:01:00.000Z" }],
+      updatedAt: "2026-12-29T00:01:00.000Z",
+    };
+    const otherRow: DriverProfileRecord = {
+      driverId: otherDriverId,
+      name: "Other Initial",
+      phone: null,
+      email: null,
+      photoUrl: null,
+      emergencyContact: null,
+      bankAccount: null,
+      deviceBindings: [],
+      updatedAt: "2026-12-29T00:00:00.000Z",
+    };
+    const stored = new Map<string, DriverProfileRecord>([
+      [driverId, initialRow],
+      [otherDriverId, otherRow],
+    ]);
+    let activeClient: object | undefined;
+    let loadAllGate: Promise<void> | null = null;
+    let loadAllCalls = 0;
+
+    const repository = new DriverProfileRepository({
+      isEnabled: () => true,
+      getActiveTransactionClient: () => activeClient,
+      query: async (sql: string, params?: unknown[]) => {
+        if (!params) {
+          loadAllCalls += 1;
+          if (loadAllGate) {
+            await loadAllGate;
+          }
+          return { rows: [...stored.values()].map((record) => ({ record })) };
+        }
+        if (sql.includes("WHERE driver_id = $1")) {
+          const row = stored.get(String(params[0]));
+          return { rows: row ? [{ record: row }] : [] };
+        }
+        const written = JSON.parse(String(params[2])) as DriverProfileRecord;
+        stored.set(written.driverId, written);
+        return { rows: [{ record: written }] };
+      },
+    } as never);
+    const service = new DriverProfileService(
+      new AuditNotificationService(),
+      repository,
+    );
+    await service.onModuleInit();
+
+    // 1. No-op inside an active transaction.
+    activeClient = {};
+    const callsBeforeTx = loadAllCalls;
+    await service.prepareAllProfilesAuthority();
+    expect(loadAllCalls).toBe(callsBeforeTx);
+    activeClient = undefined;
+
+    // 2. Refreshes stale cached profile after a commit.
+    stored.set(driverId, committedAfterRebind);
+    await service.prepareAllProfilesAuthority();
+    const refreshed = service.findProfileForDriver(driverId);
+    expect(refreshed?.name).toBe("Confirmed Name");
+    expect(refreshed?.updatedAt).toBe("2026-12-29T00:01:00.000Z");
+    expect(refreshed?.deviceBindings).toHaveLength(2);
+    expect(refreshed?.deviceBindings[0]?.bindingId).toBe(bindingD1.bindingId);
+    expect(refreshed?.deviceBindings[1]?.status).toBe("revoked");
+
+    // 3. Does not overwrite a concurrent updateProfile or drop a concurrent
+    // non-tx device binding mutation that occurred while loadAll() was in flight.
+    let releaseLoadAll!: () => void;
+    loadAllGate = new Promise<void>((resolve) => {
+      releaseLoadAll = resolve;
+    });
+    const refreshPromise = service.prepareAllProfilesAuthority();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const updatedOther = await service.updateProfile(otherDriverId, {
+      name: "Other Updated",
+    });
+    expect(updatedOther.name).toBe("Other Updated");
+
+    const bindingD2 = {
+      bindingId: "bind-all-d2",
+      deviceId: "dev-all-d2",
+      deviceLabel: "Device 2",
+      status: "active" as const,
+      issuedAt: "2026-12-29T00:02:00.000Z",
+      refreshedAt: "2026-12-29T00:02:00.000Z",
+      revokedAt: null,
+    };
+    service.recordDeviceBinding(driverId, bindingD2);
+    releaseLoadAll();
+    await refreshPromise;
+
+    expect(service.findProfileForDriver(otherDriverId)?.name).toBe(
+      "Other Updated",
+    );
+    const driverAfterRace = service.findProfileForDriver(driverId);
+    expect(driverAfterRace?.deviceBindings[0]?.bindingId).toBe(
+      bindingD2.bindingId,
+    );
+    expect(driverAfterRace?.deviceBindings).toHaveLength(3);
+  });
 });
 
 describe("actual SDK JSON transport to typed controller and repository", () => {

@@ -205,6 +205,50 @@ export class DriverProfileService implements OnModuleInit {
     await this.refreshProfileAuthority(driverId);
   }
 
+  async prepareAllProfilesAuthority(): Promise<void> {
+    if (
+      !this.repository?.isEnabled() ||
+      typeof this.repository.loadAll !== "function"
+    ) {
+      return;
+    }
+    if (
+      this.getActiveTransactionToken() ||
+      this.repository.hasActiveTransaction?.()
+    ) {
+      return;
+    }
+    const pendingWrites = Array.from(this.profileWrites.values());
+    if (pendingWrites.length > 0) {
+      await Promise.all(pendingWrites);
+    }
+    const profileVersionsBeforeRead = new Map(this.profileWriteVersions);
+    const deviceVersionsBeforeRead = new Map(this.deviceBindingWriteVersions);
+    const cachedDriverIdsBeforeRead = Array.from(this.profiles.keys());
+    const rows = await this.repository.loadAll();
+    const loadedIds = new Set<string>();
+    for (const profile of rows) {
+      loadedIds.add(profile.driverId);
+      this.publishReadProfileToCache(
+        profile.driverId,
+        profile,
+        profileVersionsBeforeRead.get(profile.driverId) ?? 0,
+        deviceVersionsBeforeRead.get(profile.driverId) ?? 0,
+      );
+    }
+    for (const driverId of cachedDriverIdsBeforeRead) {
+      if (loadedIds.has(driverId)) {
+        continue;
+      }
+      this.publishReadProfileToCache(
+        driverId,
+        null,
+        profileVersionsBeforeRead.get(driverId) ?? 0,
+        deviceVersionsBeforeRead.get(driverId) ?? 0,
+      );
+    }
+  }
+
   private async refreshProfileAuthority(
     driverId: string,
   ): Promise<{ loaded: boolean; persisted: DriverProfileRecord | null }> {

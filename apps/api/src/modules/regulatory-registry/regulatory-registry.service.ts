@@ -1025,6 +1025,7 @@ export class RegulatoryRegistryService
         const driver = await repository.lockDriver(driverId);
         if (!driver) return null;
         await this.prepareMatchingSuppressions(driverId);
+        await this.driverProfileService?.prepareProfileAuthority?.(driverId);
         // Decorate the committed row directly. Missing/error must never revive
         // a driver from this process's startup snapshot.
         return this.cloneDriver(this.decorateDriver(driver));
@@ -1059,7 +1060,13 @@ export class RegulatoryRegistryService
     if (!this.regulatoryRegistryRepository?.isEnabled()) return;
     return this.regulatoryRegistryRepository
       .loadDriverMatchingSuppressions(driverId)
-      .then((rows) => this.applyMatchingSuppressions(rows, driverId));
+      .then((rows) => {
+        this.applyMatchingSuppressions(rows, driverId);
+        if (driverId === undefined) {
+          return this.driverProfileService?.prepareAllProfilesAuthority?.();
+        }
+        return undefined;
+      });
   }
 
   private applyMatchingSuppressions(
@@ -1208,6 +1215,9 @@ export class RegulatoryRegistryService
     command: UpdateDriverWorkStateCommand,
   ) {
     await this.prepareDriverAuthority(driverId);
+    if (this.regulatoryRegistryRepository?.isEnabled()) {
+      await this.driverProfileService?.prepareProfileAuthority?.(driverId);
+    }
     const { updated, save } = this.setDriverWorkState(driverId, command);
     await save;
     return updated;
@@ -2475,8 +2485,7 @@ export class RegulatoryRegistryService
     return this.enqueueDriverMasterWrite(
       driverId,
       async (workStateRevision) => {
-        const driver = this.stageDriverMaster(driverId);
-        const previous = this.decorateDriver(driver);
+        this.requireDriver(driverId);
         const buckets = command.supportedServiceBuckets;
 
         if (!Array.isArray(buckets) || buckets.length === 0) {
@@ -2498,6 +2507,12 @@ export class RegulatoryRegistryService
             { driverId, unknown, supported: [...PHASE1_SERVICE_BUCKETS] },
           );
         }
+
+        if (this.regulatoryRegistryRepository?.isEnabled()) {
+          await this.driverProfileService?.prepareProfileAuthority?.(driverId);
+        }
+        const driver = this.stageDriverMaster(driverId);
+        const previous = this.decorateDriver(driver);
 
         driver.supportedServiceBuckets = [...new Set(buckets)];
         driver.updatedAt = new Date().toISOString();
@@ -2540,6 +2555,10 @@ export class RegulatoryRegistryService
     return this.enqueueDriverMasterWrite(
       driverId,
       async (workStateRevision) => {
+        this.requireDriver(driverId);
+        if (this.regulatoryRegistryRepository?.isEnabled()) {
+          await this.driverProfileService?.prepareProfileAuthority?.(driverId);
+        }
         const driver = this.stageDriverMaster(driverId);
         const previous = this.decorateDriver(driver);
         const now = new Date().toISOString();
@@ -2619,6 +2638,10 @@ export class RegulatoryRegistryService
     return this.enqueueDriverMasterWrite(
       driverId,
       async (workStateRevision) => {
+        this.requireDriver(driverId);
+        if (this.regulatoryRegistryRepository?.isEnabled()) {
+          await this.driverProfileService?.prepareProfileAuthority?.(driverId);
+        }
         const driver = this.stageDriverMaster(driverId);
         const previous = this.decorateDriver(driver);
         const now = new Date().toISOString();
@@ -4191,6 +4214,9 @@ export class RegulatoryRegistryService
       save = this.enqueueDriverMasterWrite(driverId, async () => {
         // Keep the inherited synchronous local effect and best-effort error
         // policy; defer only storage, using the last committed master fields.
+        if (repository.isEnabled()) {
+          await this.driverProfileService?.prepareProfileAuthority?.(driverId);
+        }
         const committed = this.stageDriverMaster(driverId);
         const snapshot = this.decorateDriver({
           ...committed,
