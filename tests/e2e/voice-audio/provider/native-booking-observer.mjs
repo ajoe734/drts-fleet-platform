@@ -9,6 +9,7 @@
 // never persists raw frames, audio, transcripts, or clientContent, and never
 // alters outbound bytes or product behavior.
 import { createHash } from "node:crypto";
+import { isPromise } from "node:util/types";
 import { extendProjection } from "../compose/native-readonly.mjs";
 import { judgeNativeBooking } from "./native-booking-tools.mjs";
 
@@ -279,22 +280,246 @@ const ALLOWED_KNOWLEDGE_STATUSES = new Set([
   "out_of_scope",
 ]);
 
-const ALLOWED_READBACK_INSTRUCTIONS = new Set([
-  "確認摘要由系統播放。請靜待來電者回答，不要重述摘要，也不要再呼叫 present_confirmation。",
-  "確認摘要由系統播放。請立即呼叫 present_confirmation，不要自行朗讀摘要。",
-  "確認摘要由系統播放，不要自行朗讀摘要。若乘客只是詢問取消費用或取消條件，請依 policy_note 與費用欄位回答並等待乘客決定，不要呼叫 present_confirmation；只有在乘客明確表示要取消時，才呼叫 present_confirmation。",
+const READBACK_INSTRUCTION_PRESENT =
+  "確認摘要由系統播放。請靜待來電者回答，不要重述摘要，也不要再呼叫 present_confirmation。";
+const READBACK_INSTRUCTION_PREPARE =
+  "確認摘要由系統播放。請立即呼叫 present_confirmation，不要自行朗讀摘要。";
+const READBACK_INSTRUCTION_CANCEL =
+  "確認摘要由系統播放，不要自行朗讀摘要。若乘客只是詢問取消費用或取消條件，請依 policy_note 與費用欄位回答並等待乘客決定，不要呼叫 present_confirmation；只有在乘客明確表示要取消時，才呼叫 present_confirmation。";
+
+const TIMING_MODE_MISMATCH_CLARIFICATION_ACTION =
+  "請先向來電者確認是要現在出發，還是預約指定日期與時間，確認後再重新呼叫 prepare_booking。";
+const TIMING_MODE_MISMATCH_ESCALATION_ACTION =
+  "同一通已澄清三次仍未確認出發時間，請來電者說出確切日期與時間，或提供轉接真人客服；仍不得以 on_demand 呼叫 prepare_booking。";
+const ALLOWED_TIMING_ACTIONS = new Set([
+  TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
+  TIMING_MODE_MISMATCH_ESCALATION_ACTION,
+]);
+const ALLOWED_TIMING_ERROR_MESSAGES = new Set([
+  "Caller mentioned a reservation or future time clue, which requires clarification before timing.mode=on_demand. Do not create an on-demand proposal and do not retry prepare_booking with on_demand before the caller explicitly confirms they want a car right now. Ask the caller once whether they want a car right now or a scheduled reservation at a specific date and time.",
+  "Caller timing has been clarified three times without an explicit request to depart right now. Do not call prepare_booking with timing.mode=on_demand. Ask the caller to state a specific date and time, or offer to transfer to a human agent (request_handoff).",
 ]);
 
+const UNUSABLE_LOCATION_SUFFIX =
+  " Follow data.locations for each stop: send next_call.args as given, adding only what fill lists, or reuse its location_ref. Do not ask the caller to repeat a location they already gave. Ask only when status is candidate_choice_required, details_required or caller_confirmation_required. The last one means the caller turned this place down earlier in the call: select it only after they say it is right, otherwise refine with their answer.";
+const UNUSABLE_LOCATION_BASE_BOOKING =
+  "Pickup or dropoff location_ref is invalid or expired. Call resolve_location with mode=select to obtain a valid location_ref, then retry.";
+const UNUSABLE_LOCATION_BASE_CHANGE =
+  "Updated pickup or dropoff location_ref is invalid or expired. Call resolve_location with mode=select to obtain a valid location_ref, then retry.";
+
+const ALLOWED_RESOLVE_LOCATION_REASONS = new Set([
+  "Live geo provider is unavailable.",
+  "Geo search returned degraded results.",
+  "Location task reference is missing or bound to a different task/field.",
+  "Clue reference does not belong to this location task.",
+  "Candidate ref does not belong to this location task.",
+  "Location task changed concurrently.",
+  "Selected pickup_point_ref is not part of this candidate.",
+  "Provider could not verify coordinates for this candidate.",
+]);
+
+const ALLOWED_DISCRIMINATING_QUESTIONS = new Set([
+  "請問是在哪個行政區或靠近哪兩條路／地標呢？",
+  "已找到地標位置，請再確認實際會合的入口名稱或可停靠的路邊接送點。",
+  "已找到地標位置，請再確認實際要上車的路口側別或相對位置。",
+  "請再確認此處是否方便無障礙上下車，或是否需要改選附近已核實的無障礙接送點。",
+  "已找到地標位置，請再確認實際可停靠的上車點細節。",
+]);
+const DISCRIMINATING_QUESTION_PATTERNS = Object.freeze([
+  /^請問是在 .{1,180} 哪一區或哪一段路附近呢？$/u,
+  /^請問您靠近哪一個位置特徵（.{1,180}）？$/u,
+  /^找到多筆相近地點（.{1,180}），請問是哪一間或哪一側？$/u,
+]);
+
+const CANCEL_POLICY_NOTE_FREE =
+  "依目前訂單階段與產品政策，本次取消免收手續費。";
+const CANCEL_POLICY_NOTE_UNKNOWN =
+  "尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。";
+const CANCEL_POLICY_NOTE_FEE_RE =
+  /^依該產品取消條款，取消費用為 \d{1,9} 元。$/u;
+const CANCEL_POLICY_NOTE_CLOSED_RE =
+  /^訂單狀態為 [A-Za-z0-9_.:-]{1,64}，無法再次取消。$/u;
+const CANCEL_POLICY_NOTE_PAST_DEADLINE_RE =
+  /^已超過可免費取消截止時間（\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})），須由客服協調。$/u;
+
+const isAllowedCancellationPolicyNote = (value) =>
+  typeof value === "string" &&
+  (value === CANCEL_POLICY_NOTE_FREE ||
+    value === CANCEL_POLICY_NOTE_UNKNOWN ||
+    CANCEL_POLICY_NOTE_FEE_RE.test(value) ||
+    CANCEL_POLICY_NOTE_CLOSED_RE.test(value) ||
+    CANCEL_POLICY_NOTE_PAST_DEADLINE_RE.test(value));
+
+const isAllowedDiscriminatingQuestion = (value) =>
+  typeof value === "string" &&
+  value.length > 0 &&
+  value.length <= 300 &&
+  !hasProhibitedWireContent(value) &&
+  (ALLOWED_DISCRIMINATING_QUESTIONS.has(value) ||
+    DISCRIMINATING_QUESTION_PATTERNS.some((pattern) => pattern.test(value)));
+
+const PICKUP_TIME_OUT_OF_RANGE_RE =
+  /^上車時間 \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2}) 無法預約，須在 5 分鐘後到 30 天內。現在是台北時間 \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00。請重新詢問乘客上車的日期與時間，再用新的 pickup_at 呼叫 (?:prepare_booking|prepare_booking_change)。這不是地點或服務範圍的問題。$/u;
+
+const UNKNOWN_TOOL_MSG_RE =
+  /^Tool does not exist\. Use only declared tools: [a-z0-9_, ]+\.$/u;
+const INVALID_ARGS_MSG_PREFIXES = Object.freeze([
+  "Use only declared fields. Omit unused fields. ",
+  "Arguments must be a JSON object. Use only declared fields. Omit unused fields. ",
+]);
+
+const ALLOWED_UNAVAILABLE_MESSAGES = new Map([
+  ["search_service_knowledge", new Set(["Passenger knowledge service is unavailable."])],
+  ["resolve_location", new Set(["Location resolution service is unavailable."])],
+  [
+    "prepare_booking",
+    new Set([
+      "Booking preparation service unavailable.",
+      "Resource scope unavailable.",
+      "無法核對原單乘客與聯絡資料，原單保留，請轉人工協助。",
+      "無法核實新產品、車型、人數或服務資格，原單保留，請轉人工協助。",
+    ]),
+  ],
+  [
+    "prepare_booking_change",
+    new Set([
+      "Booking change domain service is unavailable.",
+      "Resource scope unavailable.",
+      "無法確認原派車能承接變更，原單保留，請轉人工協助。",
+      "Booking qualification service unavailable.",
+    ]),
+  ],
+  [
+    "prepare_booking_cancellation",
+    new Set([
+      "Cancellation domain service is unavailable.",
+      "請先預查新方案，尚未取消原單。",
+      "新方案資格已變動，原單保留。",
+      "請先核對這張原單的新方案，尚未取消。",
+    ]),
+  ],
+  [
+    "present_confirmation",
+    new Set([
+      "Confirmation service unavailable.",
+      "目前無法核對計費方式，摘要尚未播放。請再試一次，仍無法核對時請轉人工協助。",
+    ]),
+  ],
+  ["respond_to_confirmation", new Set(["Confirmation service unavailable."])],
+]);
+
+const ALLOWED_COMMON_REJECTED_MESSAGES = new Set([
+  "Cannot bind the proposal to an unsubmitted action in this session.",
+  "These two locations do not belong to the same unsubmitted booking. Call resolve_location to search and select again for the location that needs correcting, then retry prepare_booking with its new location_ref. If you already have a prepare_booking result, pass that result's task_ref instead.",
+  "摘要不是依目前的計費與派車條件準備，未建立訂單。請重新準備，並告知來電者需依最新條件再確認一次。",
+  "這項叫車服務已停止提供，未建立訂單。請轉人工協助。",
+]);
+
+const ALLOWED_TOOL_REJECTED_MESSAGES = new Map([
+  [
+    "prepare_booking",
+    new Set([
+      "Session unavailable.",
+      "無法核對本次換車要求。",
+      "無法核對原單的換車授權。",
+      "無法核對原單或換車條件，原單保留。請補齊接送點、時間、人數、行李及特殊需求，仍無法核對時請轉人工。",
+      "請重新核對換車要求。",
+    ]),
+  ],
+  [
+    "prepare_booking_change",
+    new Set([
+      "Order is not accessible in this session.",
+      "Order not found.",
+      "Session or order changed.",
+      "原單已變更，請重新查詢。",
+      "請重新選擇有效的上車點。",
+    ]),
+  ],
+  [
+    "prepare_booking_cancellation",
+    new Set([
+      "Order is not accessible in this session.",
+      "Order not found.",
+      "新方案或原單條件已失效，請重新核對。",
+      "請重新核對取消條件。",
+    ]),
+  ],
+  [
+    "present_confirmation",
+    new Set([
+      "The pickup or dropoff of this proposal has changed. Call prepare_booking again with this task_ref and the current locations.",
+    ]),
+  ],
+  [
+    "respond_to_confirmation",
+    new Set([
+      "Confirmation accepted without bound domain execution; reconcile via get_operation_status.",
+    ]),
+  ],
+]);
+
+function isAllowedToolErrorMessage(resp) {
+  const msg = resp.error_message;
+  if (typeof msg !== "string" || msg.length === 0 || msg.length > 1000) {
+    return false;
+  }
+  if (hasProhibitedWireContent(msg)) return false;
+  if (resp.outcome === "ok") return false;
+  if (resp.outcome === "invalid_input") {
+    if (resp.error_code === "UNKNOWN_TOOL" && resp.tool === "unknown") {
+      return UNKNOWN_TOOL_MSG_RE.test(msg);
+    }
+    if (resp.error_code === "INVALID_TOOL_ARGUMENTS") {
+      return INVALID_ARGS_MSG_PREFIXES.some((prefix) => msg.startsWith(prefix));
+    }
+    return false;
+  }
+  if (resp.outcome === "needs_input") {
+    return (
+      resp.tool === "prepare_booking" && ALLOWED_TIMING_ERROR_MESSAGES.has(msg)
+    );
+  }
+  if (resp.outcome === "unavailable") {
+    return ALLOWED_UNAVAILABLE_MESSAGES.get(resp.tool)?.has(msg) === true;
+  }
+  if (resp.outcome === "rejected") {
+    if (
+      (resp.tool === "prepare_booking" ||
+        resp.tool === "prepare_booking_change") &&
+      (resp.error_code === "LOCATION_AMBIGUOUS" ||
+        resp.error_code === "PICKUP_NOT_SERVICEABLE")
+    ) {
+      const base =
+        resp.tool === "prepare_booking"
+          ? UNUSABLE_LOCATION_BASE_BOOKING
+          : UNUSABLE_LOCATION_BASE_CHANGE;
+      const hasLocations =
+        isObject(resp.data) && Object.hasOwn(resp.data, "locations");
+      const expected = hasLocations ? `${base}${UNUSABLE_LOCATION_SUFFIX}` : base;
+      if (msg === expected) return true;
+    }
+    if (
+      (resp.tool === "prepare_booking" ||
+        resp.tool === "prepare_booking_change") &&
+      resp.error_code === "PICKUP_NOT_SERVICEABLE" &&
+      PICKUP_TIME_OUT_OF_RANGE_RE.test(msg)
+    ) {
+      return true;
+    }
+    if (
+      resp.tool === "prepare_booking_cancellation" &&
+      isAllowedCancellationPolicyNote(msg)
+    ) {
+      return true;
+    }
+    if (ALLOWED_COMMON_REJECTED_MESSAGES.has(msg)) return true;
+    return ALLOWED_TOOL_REJECTED_MESSAGES.get(resp.tool)?.has(msg) === true;
+  }
+  return false;
+}
+
 const ALLOWED_CLUE_KEYS = new Set(["clue_ref", "field", "value"]);
-const ALLOWED_CLUE_FIELDS_STRING = new Set([
-  "locality",
-  "landmark",
-  "entrance_description",
-]);
-const ALLOWED_CLUE_FIELDS_ARRAY = new Set([
-  "road_names",
-  "mobility_constraints",
-]);
 const ALLOWED_CANDIDATE_KEYS = new Set([
   "candidate_ref",
   "label",
@@ -307,13 +532,17 @@ const ALLOWED_PICKUP_POINT_KEYS = new Set([
   "pickup_point_ref",
   "entrance_id",
   "label",
+  "displayName",
+  "location",
+  "preferred",
+  "relation",
+  "usages",
   "accessible",
   "curbside_stop_allowed",
   "zone_id",
   "pickup_zone_id",
-  "description",
-  "relation",
 ]);
+const ALLOWED_GEO_POINT_KEYS = new Set(["lat", "lng"]);
 const ALLOWED_SELECTED_LOCATION_KEYS = new Set([
   "field",
   "location_task_ref",
@@ -329,9 +558,76 @@ const ALLOWED_EVIDENCE_KEYS = new Set([
   "effectiveTo",
   "facts",
 ]);
+const ALLOWED_LOCATION_RECOVERY_FILL_KEYS = new Set([
+  "description",
+  "clue_updates",
+  "candidate_ref",
+  "pickup_point_ref",
+]);
+const ALLOWED_LOCATION_RECOVERY_MODES = new Set(["search", "refine", "select"]);
+const ALLOWED_LOCATION_RECOVERY_NEXT_CALL_KEYS = new Set(["name", "args"]);
+const ALLOWED_LOCATION_RECOVERY_ARGS_KEYS = new Set([
+  "field",
+  "mode",
+  "location_task_ref",
+  "expected_resolution_version",
+  "candidate_ref",
+]);
+const ALLOWED_LOCATION_RECOVERY_CANDIDATE_KEYS = new Set([
+  "candidate_ref",
+  "label",
+  "region",
+  "turned_down_earlier",
+]);
+const ALLOWED_LOCATION_RECOVERY_STEP_KEYS_BY_STATUS = new Map([
+  ["search_required", new Set(["status", "next_call", "fill"])],
+  [
+    "already_selected",
+    new Set([
+      "status",
+      "location_task_ref",
+      "resolution_version",
+      "location_ref",
+      "expires_at",
+    ]),
+  ],
+  [
+    "details_required",
+    new Set([
+      "status",
+      "operational_status",
+      "unresolved_constraints",
+      "next_call",
+      "fill",
+    ]),
+  ],
+  [
+    "candidate_choice_required",
+    new Set([
+      "status",
+      "candidates",
+      "label",
+      "pickup_point_options",
+      "next_call",
+      "fill",
+    ]),
+  ],
+  [
+    "caller_confirmation_required",
+    new Set([
+      "status",
+      "candidates",
+      "pickup_point_options",
+      "next_call",
+      "fill",
+    ]),
+  ],
+  ["select_required", new Set(["status", "label", "next_call", "fill"])],
+]);
 
 const OPAQUE_REF_RE = /^[A-Za-z0-9_.:-]{1,160}$/u;
 const SNAKE_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/u;
+const UPPER_CODE_RE = /^[A-Z][A-Z0-9_]{0,63}$/u;
 const CURRENCY_CODE_RE = /^[A-Z]{3}$/u;
 const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
 const ISO_DATETIME_RE =
@@ -378,6 +674,7 @@ const ALLOWED_PREPARE_TOOLS = new Set([
 
 const PROHIBITED_WIRE_VALUE_PATTERNS = Object.freeze([
   /^(?:audio\/|data:audio\/)/iu,
+  /(?:^|[\s,;:=])(?:pcm|mulaw|audio_?base64|raw_?audio|wav)\s*[:=]\s*[A-Za-z0-9+/]{24,}={0,2}/iu,
   /\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*\b/i,
   /\bya29\.[A-Za-z0-9._-]{16,}\b/,
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
@@ -391,6 +688,7 @@ const PROHIBITED_WIRE_VALUE_PATTERNS = Object.freeze([
 ]);
 
 const BASE64_MEDIA_RE = /^[A-Za-z0-9+/]{128,}={0,2}$/u;
+const EMBEDDED_BASE64_MEDIA_RE = /[A-Za-z0-9+/]{96,}={0,2}/u;
 
 function hasProhibitedWireContent(
   value,
@@ -402,9 +700,10 @@ function hasProhibitedWireContent(
   if (value === null || value === undefined) return false;
   if (typeof value === "string") {
     if (
-      value.length >= 128 &&
-      value.length % 4 === 0 &&
-      BASE64_MEDIA_RE.test(value)
+      (value.length >= 128 &&
+        value.length % 4 === 0 &&
+        BASE64_MEDIA_RE.test(value)) ||
+      EMBEDDED_BASE64_MEDIA_RE.test(value)
     ) {
       return true;
     }
@@ -723,6 +1022,19 @@ function copyStringArray(value, maxLen, itemCheck) {
   return out;
 }
 
+function copyGeoPoint(value) {
+  const pt = copyStrictObject(value, ALLOWED_GEO_POINT_KEYS, (key, raw) => {
+    if (typeof raw !== "number" || !Number.isFinite(raw)) return INVALID_FIELD;
+    if (key === "lat" && Math.abs(raw) <= 90) return raw;
+    if (key === "lng" && Math.abs(raw) <= 180) return raw;
+    return INVALID_FIELD;
+  });
+  if (!pt || !Object.hasOwn(pt, "lat") || !Object.hasOwn(pt, "lng")) {
+    return INVALID_FIELD;
+  }
+  return pt;
+}
+
 function copyPickupPointOptions(value) {
   if (!Array.isArray(value) || value.length > 16) return INVALID_FIELD;
   const out = new Array(value.length);
@@ -734,23 +1046,41 @@ function copyPickupPointOptions(value) {
         if (raw === undefined) return OMIT_FIELD;
         if (
           key === "pickup_point_ref" ||
+          key === "entrance_id" ||
           key === "zone_id" ||
           key === "pickup_zone_id"
         ) {
           return isOpaqueRef(raw) ? raw : INVALID_FIELD;
         }
-        if (key === "entrance_id" || key === "label" || key === "description") {
-          return isBoundedSafeText(raw, key === "description" ? 300 : 200)
+        if (key === "label") {
+          return isBoundedSafeText(raw, 200) ? raw : INVALID_FIELD;
+        }
+        if (key === "displayName") {
+          return raw === null || isBoundedSafeText(raw, 200)
             ? raw
             : INVALID_FIELD;
         }
-        if (key === "accessible" || key === "curbside_stop_allowed") {
+        if (key === "location") {
+          return copyGeoPoint(raw);
+        }
+        if (
+          key === "preferred" ||
+          key === "accessible" ||
+          key === "curbside_stop_allowed"
+        ) {
           return typeof raw === "boolean" ? raw : INVALID_FIELD;
         }
         if (key === "relation") {
           return typeof raw === "string" && ALLOWED_LOCATION_RELATIONS.has(raw)
             ? raw
             : INVALID_FIELD;
+        }
+        if (key === "usages") {
+          return copyStringArray(
+            raw,
+            16,
+            (entry) => typeof entry === "string" && UPPER_CODE_RE.test(entry),
+          );
         }
         return INVALID_FIELD;
       },
@@ -767,29 +1097,17 @@ function copyLocationClues(value) {
   for (let i = 0; i < value.length; i += 1) {
     const rawClue = value[i];
     if (!isObject(rawClue)) return INVALID_FIELD;
-    const clueField = rawClue.field;
-    if (
-      !ALLOWED_CLUE_FIELDS_STRING.has(clueField) &&
-      !ALLOWED_CLUE_FIELDS_ARRAY.has(clueField) &&
-      clueField !== "relation"
-    ) {
-      return INVALID_FIELD;
-    }
+    // Reject caller free-text clue fields (entrance_description, locality,
+    // landmark, road_names, mobility_constraints) so transcripts never enter
+    // retained wire projections. Only closed enum relation clues are allowed.
+    if (rawClue.field !== "relation") return INVALID_FIELD;
     const item = copyStrictObject(rawClue, ALLOWED_CLUE_KEYS, (key, raw) => {
       if (key === "clue_ref") return isOpaqueRef(raw) ? raw : INVALID_FIELD;
-      if (key === "field") return raw;
+      if (key === "field") return raw === "relation" ? raw : INVALID_FIELD;
       if (key === "value") {
-        if (clueField === "relation") {
-          return typeof raw === "string" && ALLOWED_LOCATION_RELATIONS.has(raw)
-            ? raw
-            : INVALID_FIELD;
-        }
-        if (ALLOWED_CLUE_FIELDS_ARRAY.has(clueField)) {
-          return Array.isArray(raw) && raw.length >= 1
-            ? copyStringArray(raw, 8, (entry) => isBoundedSafeText(entry, 200))
-            : INVALID_FIELD;
-        }
-        return isBoundedSafeText(raw, 200) ? raw : INVALID_FIELD;
+        return typeof raw === "string" && ALLOWED_LOCATION_RELATIONS.has(raw)
+          ? raw
+          : INVALID_FIELD;
       }
       return INVALID_FIELD;
     });
@@ -802,6 +1120,161 @@ function copyLocationClues(value) {
       return INVALID_FIELD;
     }
     out[i] = item;
+  }
+  return out;
+}
+
+function copyLocationRecoverySteps(value) {
+  if (!isObject(value)) return INVALID_FIELD;
+  const keys = Object.keys(value);
+  if (keys.length === 0 || keys.length > 2) return INVALID_FIELD;
+  const out = {};
+  for (const fieldKey of keys) {
+    if (!ALLOWED_LOCATION_FIELDS.has(fieldKey)) return INVALID_FIELD;
+    const rawStep = value[fieldKey];
+    if (!isObject(rawStep)) return INVALID_FIELD;
+    const allowedStepKeys = ALLOWED_LOCATION_RECOVERY_STEP_KEYS_BY_STATUS.get(
+      rawStep.status,
+    );
+    if (!allowedStepKeys) return INVALID_FIELD;
+    const step = copyStrictObject(rawStep, allowedStepKeys, (key, raw) => {
+      if (raw === undefined) return OMIT_FIELD;
+      if (key === "status") return raw;
+      if (
+        key === "location_task_ref" ||
+        key === "location_ref"
+      ) {
+        return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+      }
+      if (key === "resolution_version") {
+        return isSafePositiveInt(raw) ? raw : INVALID_FIELD;
+      }
+      if (key === "expires_at") {
+        return raw === null || isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+      }
+      if (key === "operational_status") {
+        return typeof raw === "string" &&
+          ALLOWED_LOCATION_OPERATIONAL_STATUSES.has(raw)
+          ? raw
+          : INVALID_FIELD;
+      }
+      if (key === "unresolved_constraints") {
+        return copyStringArray(
+          raw,
+          12,
+          (entry) => typeof entry === "string" && SNAKE_CODE_RE.test(entry),
+        );
+      }
+      if (key === "label") {
+        return isBoundedSafeText(raw, 200) ? raw : INVALID_FIELD;
+      }
+      if (key === "pickup_point_options") {
+        return copyPickupPointOptions(raw);
+      }
+      if (key === "fill") {
+        return copyStringArray(
+          raw,
+          4,
+          (entry) =>
+            typeof entry === "string" &&
+            ALLOWED_LOCATION_RECOVERY_FILL_KEYS.has(entry),
+        );
+      }
+      if (key === "candidates") {
+        if (!Array.isArray(raw) || raw.length > 6) return INVALID_FIELD;
+        const cands = new Array(raw.length);
+        for (let i = 0; i < raw.length; i += 1) {
+          const cand = copyStrictObject(
+            raw[i],
+            ALLOWED_LOCATION_RECOVERY_CANDIDATE_KEYS,
+            (ck, cv) => {
+              if (cv === undefined) return OMIT_FIELD;
+              if (ck === "candidate_ref") {
+                return isOpaqueRef(cv) ? cv : INVALID_FIELD;
+              }
+              if (ck === "label" || ck === "region") {
+                return isBoundedSafeText(cv, 200) ? cv : INVALID_FIELD;
+              }
+              if (ck === "turned_down_earlier") {
+                return cv === true ? true : INVALID_FIELD;
+              }
+              return INVALID_FIELD;
+            },
+          );
+          if (
+            !cand ||
+            !Object.hasOwn(cand, "candidate_ref") ||
+            !Object.hasOwn(cand, "label") ||
+            !Object.hasOwn(cand, "region")
+          ) {
+            return INVALID_FIELD;
+          }
+          cands[i] = cand;
+        }
+        return cands;
+      }
+      if (key === "next_call") {
+        const nextCall = copyStrictObject(
+          raw,
+          ALLOWED_LOCATION_RECOVERY_NEXT_CALL_KEYS,
+          (nk, nv) => {
+            if (nk === "name") {
+              return nv === "resolve_location" ? nv : INVALID_FIELD;
+            }
+            if (nk === "args") {
+              const args = copyStrictObject(
+                nv,
+                ALLOWED_LOCATION_RECOVERY_ARGS_KEYS,
+                (ak, av) => {
+                  if (av === undefined) return OMIT_FIELD;
+                  if (ak === "field") {
+                    return av === fieldKey ? av : INVALID_FIELD;
+                  }
+                  if (ak === "mode") {
+                    return typeof av === "string" &&
+                      ALLOWED_LOCATION_RECOVERY_MODES.has(av)
+                      ? av
+                      : INVALID_FIELD;
+                  }
+                  if (ak === "location_task_ref" || ak === "candidate_ref") {
+                    return isOpaqueRef(av) ? av : INVALID_FIELD;
+                  }
+                  if (ak === "expected_resolution_version") {
+                    return isSafePositiveInt(av) ? av : INVALID_FIELD;
+                  }
+                  return INVALID_FIELD;
+                },
+              );
+              if (
+                !args ||
+                !Object.hasOwn(args, "field") ||
+                !Object.hasOwn(args, "mode")
+              ) {
+                return INVALID_FIELD;
+              }
+              return args;
+            }
+            return INVALID_FIELD;
+          },
+        );
+        if (
+          !nextCall ||
+          !Object.hasOwn(nextCall, "name") ||
+          !Object.hasOwn(nextCall, "args")
+        ) {
+          return INVALID_FIELD;
+        }
+        return nextCall;
+      }
+      return INVALID_FIELD;
+    });
+    if (!step) return INVALID_FIELD;
+    Object.defineProperty(out, fieldKey, {
+      value: step,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
   return out;
 }
@@ -935,7 +1408,7 @@ function copyKnowledgeEvidence(value) {
   return out;
 }
 
-function copyToolResponseData(tool, outcome, data) {
+function copyToolResponseData(tool, outcome, data, errorCode) {
   if (outcome === "invalid_input") {
     return Object.keys(data).length === 0 ? {} : null;
   }
@@ -1042,9 +1515,7 @@ function copyToolResponseData(tool, outcome, data) {
         return copyLocationCandidates(raw);
       }
       if (key === "discriminating_questions") {
-        return copyStringArray(raw, 6, (entry) =>
-          isBoundedSafeText(entry, 300),
-        );
+        return copyStringArray(raw, 6, isAllowedDiscriminatingQuestion);
       }
       if (key === "operational_status") {
         return typeof raw === "string" &&
@@ -1074,115 +1545,372 @@ function copyToolResponseData(tool, outcome, data) {
         return typeof raw === "boolean" ? raw : INVALID_FIELD;
       }
       if (key === "reason") {
-        return isBoundedSafeText(raw, 300) ? raw : INVALID_FIELD;
+        return typeof raw === "string" &&
+          ALLOWED_RESOLVE_LOCATION_REASONS.has(raw)
+          ? raw
+          : INVALID_FIELD;
       }
       return INVALID_FIELD;
     });
   }
   if (ALLOWED_PREPARE_TOOLS.has(tool)) {
-    const keys = [
-      "proposal_ref",
-      "task_ref",
-      "operation_ref",
-      "confirmation_id",
-      "readback_playback_id",
-      "replacement_proposal_ref",
-      "service_product_code",
-      "proposal_version",
-      "effect",
-      "timing_mode",
-      "readback_instruction",
-      "expires_at",
-      "selected_locations",
-      "fee_minor",
-      "fee_known",
-      "currency",
-      "policy_note",
-      "revalidation_required",
-    ];
-    if (outcome === "needs_input") {
-      keys.push(
-        "clarification_required",
-        "reason",
-        "requested_mode",
-        "expected_mode",
-        "clarification_count",
-        "escalation_recommended",
-        "action_required",
-      );
+    if (outcome === "unavailable") {
+      return Object.keys(data).length === 0 ? {} : null;
     }
-    const allowed = new Set(keys);
-    return copyStrictObject(data, allowed, (key, raw) => {
-      if (raw === undefined) return OMIT_FIELD;
-      if (
-        key === "proposal_ref" ||
-        key === "task_ref" ||
-        key === "operation_ref" ||
-        key === "confirmation_id" ||
-        key === "readback_playback_id" ||
-        key === "replacement_proposal_ref" ||
-        key === "service_product_code"
-      ) {
-        return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+    if (tool === "prepare_booking") {
+      if (outcome === "ok") {
+        return copyStrictObject(
+          data,
+          new Set([
+            "proposal_ref",
+            "task_ref",
+            "operation_ref",
+            "booking_ref",
+            "service_product_code",
+            "effect",
+            "timing_mode",
+            "readback_instruction",
+            "expires_at",
+            "selected_locations",
+          ]),
+          (key, raw) => {
+            if (raw === undefined) return OMIT_FIELD;
+            if (
+              key === "proposal_ref" ||
+              key === "task_ref" ||
+              key === "operation_ref" ||
+              key === "booking_ref" ||
+              key === "service_product_code"
+            ) {
+              return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+            }
+            if (key === "effect") {
+              return raw === "create_booking" ? raw : INVALID_FIELD;
+            }
+            if (key === "timing_mode") {
+              return typeof raw === "string" && ALLOWED_TIMING_MODES.has(raw)
+                ? raw
+                : INVALID_FIELD;
+            }
+            if (key === "readback_instruction") {
+              return raw === READBACK_INSTRUCTION_PREPARE ? raw : INVALID_FIELD;
+            }
+            if (key === "expires_at") {
+              return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+            }
+            if (key === "selected_locations") {
+              return copySelectedLocations(raw);
+            }
+            return INVALID_FIELD;
+          },
+        );
       }
-      if (key === "proposal_version" || key === "clarification_count") {
-        return isSafePositiveInt(raw) ? raw : INVALID_FIELD;
+      if (outcome === "needs_input") {
+        return copyStrictObject(
+          data,
+          new Set([
+            "clarification_required",
+            "reason",
+            "requested_mode",
+            "expected_mode",
+            "clarification_count",
+            "escalation_recommended",
+            "action_required",
+          ]),
+          (key, raw) => {
+            if (raw === undefined) return OMIT_FIELD;
+            if (
+              key === "clarification_required" ||
+              key === "escalation_recommended"
+            ) {
+              return typeof raw === "boolean" ? raw : INVALID_FIELD;
+            }
+            if (key === "reason") {
+              return raw === "timing_mode_mismatch" ? raw : INVALID_FIELD;
+            }
+            if (key === "requested_mode" || key === "expected_mode") {
+              return typeof raw === "string" && ALLOWED_TIMING_MODES.has(raw)
+                ? raw
+                : INVALID_FIELD;
+            }
+            if (key === "clarification_count") {
+              return isSafePositiveInt(raw) ? raw : INVALID_FIELD;
+            }
+            if (key === "action_required") {
+              return typeof raw === "string" && ALLOWED_TIMING_ACTIONS.has(raw)
+                ? raw
+                : INVALID_FIELD;
+            }
+            return INVALID_FIELD;
+          },
+        );
       }
-      if (key === "effect") {
-        return typeof raw === "string" && ALLOWED_PROPOSAL_EFFECTS.has(raw)
-          ? raw
-          : INVALID_FIELD;
+      if (outcome === "rejected") {
+        const allowed = new Set(["revalidation_required", "task_ref"]);
+        if (
+          errorCode === "LOCATION_AMBIGUOUS" ||
+          errorCode === "PICKUP_NOT_SERVICEABLE"
+        ) {
+          allowed.add("locations");
+        }
+        if (errorCode === "PICKUP_NOT_SERVICEABLE") {
+          allowed.add("reason");
+          allowed.add("current_time");
+        }
+        return copyStrictObject(data, allowed, (key, raw) => {
+          if (raw === undefined) return OMIT_FIELD;
+          if (key === "locations") {
+            return copyLocationRecoverySteps(raw);
+          }
+          if (key === "reason") {
+            return raw === "pickup_time_out_of_range" ? raw : INVALID_FIELD;
+          }
+          if (key === "current_time") {
+            return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+          }
+          if (key === "revalidation_required") {
+            return typeof raw === "boolean" ? raw : INVALID_FIELD;
+          }
+          if (key === "task_ref") {
+            return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+          }
+          return INVALID_FIELD;
+        });
       }
-      if (
-        key === "timing_mode" ||
-        key === "requested_mode" ||
-        key === "expected_mode"
-      ) {
-        return typeof raw === "string" && ALLOWED_TIMING_MODES.has(raw)
-          ? raw
-          : INVALID_FIELD;
+      return null;
+    }
+    if (tool === "prepare_booking_change") {
+      if (outcome === "ok") {
+        return copyStrictObject(
+          data,
+          new Set([
+            "proposal_ref",
+            "task_ref",
+            "operation_ref",
+            "booking_ref",
+            "effect",
+            "requires_rebooking",
+            "order_version",
+            "readback_instruction",
+            "expires_at",
+            "selected_locations",
+          ]),
+          (key, raw) => {
+            if (raw === undefined) return OMIT_FIELD;
+            if (
+              key === "proposal_ref" ||
+              key === "task_ref" ||
+              key === "operation_ref" ||
+              key === "booking_ref"
+            ) {
+              return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+            }
+            if (key === "effect") {
+              return raw === "change_booking" ? raw : INVALID_FIELD;
+            }
+            if (key === "requires_rebooking") {
+              return typeof raw === "boolean" ? raw : INVALID_FIELD;
+            }
+            if (key === "order_version") {
+              return isSafePositiveInt(raw) ? raw : INVALID_FIELD;
+            }
+            if (key === "readback_instruction") {
+              return raw === READBACK_INSTRUCTION_PREPARE ? raw : INVALID_FIELD;
+            }
+            if (key === "expires_at") {
+              return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+            }
+            if (key === "selected_locations") {
+              return copySelectedLocations(raw);
+            }
+            return INVALID_FIELD;
+          },
+        );
       }
-      if (key === "readback_instruction") {
-        return typeof raw === "string" &&
-          ALLOWED_READBACK_INSTRUCTIONS.has(raw)
-          ? raw
-          : INVALID_FIELD;
+      if (outcome === "rejected") {
+        const allowed = new Set([
+          "booking_ref",
+          "status",
+          "revalidation_required",
+          "task_ref",
+        ]);
+        if (
+          errorCode === "LOCATION_AMBIGUOUS" ||
+          errorCode === "PICKUP_NOT_SERVICEABLE"
+        ) {
+          allowed.add("locations");
+        }
+        if (errorCode === "PICKUP_NOT_SERVICEABLE") {
+          allowed.add("reason");
+          allowed.add("current_time");
+        }
+        return copyStrictObject(data, allowed, (key, raw) => {
+          if (raw === undefined) return OMIT_FIELD;
+          if (key === "locations") {
+            return copyLocationRecoverySteps(raw);
+          }
+          if (key === "reason") {
+            return raw === "pickup_time_out_of_range" ? raw : INVALID_FIELD;
+          }
+          if (key === "current_time") {
+            return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+          }
+          if (key === "booking_ref" || key === "task_ref") {
+            return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+          }
+          if (key === "status") {
+            return typeof raw === "string" &&
+              ALLOWED_CONFIRMATION_ROW_STATUSES.has(raw)
+              ? raw
+              : INVALID_FIELD;
+          }
+          if (key === "revalidation_required") {
+            return typeof raw === "boolean" ? raw : INVALID_FIELD;
+          }
+          return INVALID_FIELD;
+        });
       }
-      if (key === "expires_at") {
-        return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+      return null;
+    }
+    if (tool === "prepare_booking_cancellation") {
+      if (outcome === "ok") {
+        return copyStrictObject(
+          data,
+          new Set([
+            "proposal_ref",
+            "task_ref",
+            "operation_ref",
+            "booking_ref",
+            "replacement_proposal_ref",
+            "effect",
+            "fee_minor",
+            "fee_known",
+            "currency",
+            "policy_note",
+            "readback_instruction",
+            "expires_at",
+          ]),
+          (key, raw) => {
+            if (raw === undefined) return OMIT_FIELD;
+            if (
+              key === "proposal_ref" ||
+              key === "task_ref" ||
+              key === "operation_ref" ||
+              key === "booking_ref" ||
+              key === "replacement_proposal_ref"
+            ) {
+              return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+            }
+            if (key === "effect") {
+              return raw === "cancel_booking" ? raw : INVALID_FIELD;
+            }
+            if (key === "fee_minor") {
+              return raw === null || isSafeNonNegInt(raw) ? raw : INVALID_FIELD;
+            }
+            if (key === "fee_known") {
+              return typeof raw === "boolean" ? raw : INVALID_FIELD;
+            }
+            if (key === "currency") {
+              return typeof raw === "string" && CURRENCY_CODE_RE.test(raw)
+                ? raw
+                : INVALID_FIELD;
+            }
+            if (key === "policy_note") {
+              return isAllowedCancellationPolicyNote(raw) ? raw : INVALID_FIELD;
+            }
+            if (key === "readback_instruction") {
+              return raw === READBACK_INSTRUCTION_CANCEL ? raw : INVALID_FIELD;
+            }
+            if (key === "expires_at") {
+              return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+            }
+            return INVALID_FIELD;
+          },
+        );
       }
-      if (key === "selected_locations") {
-        return copySelectedLocations(raw);
+      if (outcome === "rejected") {
+        return copyStrictObject(
+          data,
+          new Set(["booking_ref", "status"]),
+          (key, raw) => {
+            if (raw === undefined) return OMIT_FIELD;
+            if (key === "booking_ref") {
+              return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+            }
+            if (key === "status") {
+              return typeof raw === "string" &&
+                ALLOWED_CONFIRMATION_ROW_STATUSES.has(raw)
+                ? raw
+                : INVALID_FIELD;
+            }
+            return INVALID_FIELD;
+          },
+        );
       }
-      if (key === "fee_minor") {
-        return isSafeNonNegInt(raw) ? raw : INVALID_FIELD;
+      return null;
+    }
+    if (tool === "present_confirmation") {
+      if (outcome === "ok") {
+        return copyStrictObject(
+          data,
+          new Set([
+            "confirmation_id",
+            "readback_playback_id",
+            "proposal_ref",
+            "proposal_version",
+            "effect",
+            "readback_instruction",
+            "expires_at",
+          ]),
+          (key, raw) => {
+            if (raw === undefined) return OMIT_FIELD;
+            if (
+              key === "confirmation_id" ||
+              key === "readback_playback_id" ||
+              key === "proposal_ref"
+            ) {
+              return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+            }
+            if (key === "proposal_version") {
+              return isSafePositiveInt(raw) ? raw : INVALID_FIELD;
+            }
+            if (key === "effect") {
+              return typeof raw === "string" && ALLOWED_PROPOSAL_EFFECTS.has(raw)
+                ? raw
+                : INVALID_FIELD;
+            }
+            if (key === "readback_instruction") {
+              return raw === READBACK_INSTRUCTION_PRESENT ? raw : INVALID_FIELD;
+            }
+            if (key === "expires_at") {
+              return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+            }
+            return INVALID_FIELD;
+          },
+        );
       }
-      if (
-        key === "fee_known" ||
-        key === "revalidation_required" ||
-        key === "clarification_required" ||
-        key === "escalation_recommended"
-      ) {
-        return typeof raw === "boolean" ? raw : INVALID_FIELD;
+      if (outcome === "rejected") {
+        return copyStrictObject(
+          data,
+          new Set(["revalidation_required", "task_ref", "expires_at"]),
+          (key, raw) => {
+            if (raw === undefined) return OMIT_FIELD;
+            if (key === "revalidation_required") {
+              return typeof raw === "boolean" ? raw : INVALID_FIELD;
+            }
+            if (key === "task_ref") {
+              return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+            }
+            if (key === "expires_at") {
+              return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+            }
+            return INVALID_FIELD;
+          },
+        );
       }
-      if (key === "currency") {
-        return typeof raw === "string" && CURRENCY_CODE_RE.test(raw)
-          ? raw
-          : INVALID_FIELD;
-      }
-      if (key === "policy_note") {
-        return isBoundedSafeText(raw, 300) ? raw : INVALID_FIELD;
-      }
-      if (key === "reason") {
-        return typeof raw === "string" && SNAKE_CODE_RE.test(raw)
-          ? raw
-          : INVALID_FIELD;
-      }
-      if (key === "action_required") {
-        return isBoundedSafeText(raw, 400) ? raw : INVALID_FIELD;
-      }
-      return INVALID_FIELD;
-    });
+      return null;
+    }
+    return null;
   }
   if (tool === "search_service_knowledge") {
     if (outcome === "needs_input") {
@@ -1309,10 +2037,10 @@ function projectFunctionResponse(r) {
     ) {
       return { status: "prohibited" };
     }
-    if (typeof resp.error_message !== "string" || resp.error_message.length > 500) {
+    if (typeof resp.error_message !== "string" || resp.error_message.length > 1000) {
       return { status: "malformed" };
     }
-    if (hasProhibitedWireContent(resp.error_message)) {
+    if (!isAllowedToolErrorMessage(resp)) {
       return { status: "prohibited" };
     }
   }
@@ -1344,7 +2072,12 @@ function projectFunctionResponse(r) {
   if (hasProhibitedWireContent(resp)) {
     return { status: "prohibited" };
   }
-  const copiedData = copyToolResponseData(resp.tool, resp.outcome, resp.data);
+  const copiedData = copyToolResponseData(
+    resp.tool,
+    resp.outcome,
+    resp.data,
+    resp.error_code,
+  );
   if (copiedData === null) {
     return { status: "prohibited" };
   }
@@ -1642,6 +2375,64 @@ function createRestoreObjectMethod(
   };
 }
 
+function createOwnerReconnectWrapper(origMethod, ownerBox, ownerRef) {
+  return function observedReconnect(...args) {
+    const active = ownerBox.observer;
+    const owner = ownerRef.deref();
+    if (active && active.isActive() && owner && this === owner) {
+      active.onOwnerReconnectStart(owner);
+    }
+    return Reflect.apply(origMethod, this, args);
+  };
+}
+
+function createOwnerConnectWrapper(origMethod, ownerBox, ownerRef) {
+  return function observedConnect(...args) {
+    const active = ownerBox.observer;
+    const owner = ownerRef.deref();
+    if (!active || !active.isActive() || !owner || this !== owner) {
+      return Reflect.apply(origMethod, this, args);
+    }
+    const connectCtx = active.beginMainConnectAttempt(owner);
+    let threw = false;
+    let promise;
+    try {
+      promise = Reflect.apply(origMethod, this, args);
+      return promise;
+    } catch (error) {
+      threw = true;
+      throw error;
+    } finally {
+      active.finishMainConnectAttempt(owner, connectCtx, promise, threw);
+    }
+  };
+}
+
+function attachMainAsyncSettlement(promise, attemptBox, attemptObj) {
+  if (!isPromise(promise)) return;
+  try {
+    Promise.prototype.then.call(
+      promise,
+      () => {
+        attemptBox.observer?.onMainAsyncAttemptSettled(attemptObj, false);
+        attemptBox.observer = null;
+      },
+      () => {
+        attemptBox.observer?.onMainAsyncAttemptSettled(attemptObj, true);
+        attemptBox.observer = null;
+      },
+    );
+  } catch {
+    // Never let observer attachment affect caller's connect promise.
+  }
+}
+
+function createDetachBox(box) {
+  return () => {
+    box.observer = null;
+  };
+}
+
 function createOwnerRequestConfirmationWrapper(
   origMethod,
   ownerBox,
@@ -1758,8 +2549,26 @@ function getOrInstallProjectionState(projection) {
     }
 
     ctx.factoryCall.hookCount += 1;
-    const attempt = target.registerAttempt();
-    if (!attempt) {
+    let attempt;
+    let overLimit = false;
+    const preRegistered = ctx.factoryCall.preRegistered;
+    if (preRegistered) {
+      ctx.factoryCall.preRegistered = null;
+      if (preRegistered.kind === "eval") {
+        preRegistered.rec.attemptConsumed = true;
+        attempt = preRegistered.rec.pendingAttemptToken;
+        overLimit = preRegistered.rec.attemptOverLimit === true;
+      } else if (preRegistered.kind === "main") {
+        preRegistered.attempt.consumed = true;
+        attempt = preRegistered.attempt.token;
+        overLimit = preRegistered.attempt.overLimit === true;
+      }
+    } else {
+      attempt = target.registerAttempt();
+      overLimit = attempt === null;
+      target.markActiveConnectCreatedTransport();
+    }
+    if (overLimit || !attempt) {
       // Over connection limit: do not allocate connState, wrap listeners, or
       // register per-connection detach callbacks; keep sibling observation intact.
       ctx.factoryCall.connState = null;
@@ -2132,7 +2941,11 @@ export function createNativeBookingObserver(options = {}) {
   let verifiedConfirmationRequestIdSha256 = null;
   let wrappedFactoryRef = null;
   let activeEvaluationCreation = null;
+  let activeConnectCall = null;
+  let pendingMainAsyncAttempt = null;
+  let evaluationCount = 0;
   let evaluationRecords = new WeakMap();
+  const evaluationRecordsList = [];
   let terminatedReason = null;
   let retainedBytes = 0;
   let totalAttempts = 0;
@@ -2389,6 +3202,95 @@ export function createNativeBookingObserver(options = {}) {
     }
   };
 
+  const onOwnerReconnectStart = (owner) => {
+    if (!isActive() || !owner) return;
+    let isTerminated = false;
+    try {
+      isTerminated = owner.isTerminated?.() === true;
+    } catch {
+      isTerminated = false;
+    }
+    if (!isTerminated) {
+      recordFailure("session_reconnected");
+    }
+  };
+
+  const beginMainConnectAttempt = (owner) => {
+    if (!isActive() || !owner) return null;
+    let isTerminated = false;
+    try {
+      isTerminated = owner.isTerminated?.() === true;
+    } catch {
+      isTerminated = false;
+    }
+    if (
+      isTerminated ||
+      owner.connection !== null && owner.connection !== undefined ||
+      owner.pendingConnect !== null && owner.pendingConnect !== undefined
+    ) {
+      return null;
+    }
+    if (
+      verifiedMainConnection !== null ||
+      (typeof owner.nextConnection === "number" && owner.nextConnection > 0)
+    ) {
+      recordFailure("session_reconnected");
+    }
+    const ctx = {
+      createdTransport: false,
+      previous: activeConnectCall,
+    };
+    activeConnectCall = ctx;
+    return ctx;
+  };
+
+  const markActiveConnectCreatedTransport = () => {
+    if (activeConnectCall) {
+      activeConnectCall.createdTransport = true;
+    }
+  };
+
+  const onMainAsyncAttemptSettled = (attemptObj, rejected) => {
+    if (!isActive() || !attemptObj) return;
+    if (pendingMainAsyncAttempt === attemptObj) {
+      pendingMainAsyncAttempt = null;
+    }
+    if (!attemptObj.consumed) {
+      if (attemptObj.token) {
+        pendingAttempts.delete(attemptObj.token);
+      }
+      recordFailure(
+        rejected ? "connection_attempt_failed" : "unopened_connection_attempt",
+      );
+    }
+  };
+
+  const finishMainConnectAttempt = (owner, connectCtx, promise, threw) => {
+    if (!connectCtx) return;
+    if (activeConnectCall === connectCtx) {
+      activeConnectCall = connectCtx.previous;
+    }
+    if (!isActive() || threw || connectCtx.createdTransport) return;
+    if (owner?.pendingConnect === promise && promise !== undefined) {
+      if (pendingMainAsyncAttempt && !pendingMainAsyncAttempt.consumed) {
+        if (pendingMainAsyncAttempt.token) {
+          pendingAttempts.delete(pendingMainAsyncAttempt.token);
+        }
+        recordFailure("connection_attempt_failed");
+      }
+      const token = registerAttempt();
+      const attemptObj = {
+        token,
+        consumed: false,
+        overLimit: token === null,
+      };
+      pendingMainAsyncAttempt = attemptObj;
+      const attemptBox = { observer: handle };
+      registerDetach(createDetachBox(attemptBox));
+      attachMainAsyncSettlement(promise, attemptBox, attemptObj);
+    }
+  };
+
   const beginEvaluationCreation = (owner) => {
     if (!isActive() || !owner) return null;
     if (
@@ -2405,6 +3307,9 @@ export function createNativeBookingObserver(options = {}) {
       evaluationRef: null,
       createdTransportRef: null,
       awaitingAsyncTransport: false,
+      pendingAttemptToken: null,
+      attemptConsumed: false,
+      attemptOverLimit: false,
       proposalConnectionSha256: null,
       proposalTransportRef: null,
       proposalWireId: null,
@@ -2425,11 +3330,22 @@ export function createNativeBookingObserver(options = {}) {
       recordFailure("unverified_confirmation_session_binding");
       return;
     }
+    evaluationCount += 1;
+    if (evaluationCount > 1) {
+      recordFailure("extra_confirmation_request");
+    }
+    if (evaluationRecordsList.length < limits.maxConnections + 8) {
+      evaluationRecordsList.push(evalRecord);
+    }
     evalRecord.evaluationRef = new WeakRef(newEval);
     evaluationRecords.set(newEval, evalRecord);
     if (typeof owner?.options?.getAccessToken === "function") {
       if (evalRecord.createdTransportRef === null) {
         evalRecord.awaitingAsyncTransport = true;
+        const token = registerAttempt();
+        evalRecord.pendingAttemptToken = token;
+        evalRecord.attemptConsumed = false;
+        evalRecord.attemptOverLimit = token === null;
       }
     } else if (evalRecord.createdTransportRef === null) {
       recordFailure("unverified_confirmation_session_binding");
@@ -2771,7 +3687,11 @@ export function createNativeBookingObserver(options = {}) {
     verifiedConfirmationRequestIdSha256 = null;
     wrappedFactoryRef = null;
     activeEvaluationCreation = null;
+    activeConnectCall = null;
+    pendingMainAsyncAttempt = null;
+    evaluationCount = 0;
     evaluationRecords = new WeakMap();
+    evaluationRecordsList.length = 0;
     activeDeliveryStack.length = 0;
     activeConfirmationSubmitStack.length = 0;
     connStates.clear();
@@ -2812,6 +3732,11 @@ export function createNativeBookingObserver(options = {}) {
     flushConnectionPendingDelivery,
     beginEvaluationCreation,
     finishEvaluationCreation,
+    onOwnerReconnectStart,
+    beginMainConnectAttempt,
+    markActiveConnectCreatedTransport,
+    onMainAsyncAttemptSettled,
+    finishMainConnectAttempt,
     beforeTransportSend,
     onConfirmationResponseSent,
     beforeTransportClose,
@@ -2901,11 +3826,101 @@ export function createNativeBookingObserver(options = {}) {
             recordFailure("session_listener_attach_failed");
           }
         }
+
+        if (typeof this.reconnect === "function") {
+          const origReconnect = this.reconnect;
+          const hadOwnReconnect = Object.hasOwn(this, "reconnect");
+          const ownReconnectDesc = hadOwnReconnect
+            ? Object.getOwnPropertyDescriptor(this, "reconnect")
+            : undefined;
+          const reconnBox = { observer: handle };
+          const ownerRef = ownerSessionRef;
+          const observedReconnect = createOwnerReconnectWrapper(
+            origReconnect,
+            reconnBox,
+            ownerRef,
+          );
+          try {
+            Object.defineProperty(this, "reconnect", {
+              value: observedReconnect,
+              writable: true,
+              configurable: true,
+              enumerable: false,
+            });
+            registerDetach(
+              createRestoreObjectMethod(
+                reconnBox,
+                ownerRef,
+                "reconnect",
+                observedReconnect,
+                hadOwnReconnect,
+                ownReconnectDesc,
+              ),
+            );
+          } catch {
+            recordFailure("session_listener_attach_failed");
+          }
+        }
+
+        if (typeof this.connect === "function") {
+          const origConnect = this.connect;
+          const hadOwnConnect = Object.hasOwn(this, "connect");
+          const ownConnectDesc = hadOwnConnect
+            ? Object.getOwnPropertyDescriptor(this, "connect")
+            : undefined;
+          const connectBox = { observer: handle };
+          const ownerRef = ownerSessionRef;
+          const observedConnect = createOwnerConnectWrapper(
+            origConnect,
+            connectBox,
+            ownerRef,
+          );
+          try {
+            Object.defineProperty(this, "connect", {
+              value: observedConnect,
+              writable: true,
+              configurable: true,
+              enumerable: false,
+            });
+            registerDetach(
+              createRestoreObjectMethod(
+                connectBox,
+                ownerRef,
+                "connect",
+                observedConnect,
+                hadOwnConnect,
+                ownConnectDesc,
+              ),
+            );
+          } catch {
+            recordFailure("session_listener_attach_failed");
+          }
+        }
       } else if (ownerSessionRef?.deref() !== this) {
         recordFailure("cross_session_transport_factory");
         return Reflect.apply(baseFactory, this, args);
       }
-      const factoryCall = { hookCount: 0, connState: null };
+      let preRegistered = null;
+      if (activeEvaluationCreation === null && isObject(this)) {
+        const evalRec = isObject(this.evaluation)
+          ? evaluationRecords.get(this.evaluation)
+          : undefined;
+        if (
+          evalRec &&
+          evalRec.awaitingAsyncTransport === true &&
+          !evalRec.attemptConsumed
+        ) {
+          preRegistered = { kind: "eval", rec: evalRec };
+        } else if (
+          this.pendingConnect !== null &&
+          this.pendingConnect !== undefined &&
+          pendingMainAsyncAttempt &&
+          !pendingMainAsyncAttempt.consumed
+        ) {
+          preRegistered = { kind: "main", attempt: pendingMainAsyncAttempt };
+        }
+      }
+      const factoryCall = { hookCount: 0, connState: null, preRegistered };
       const previous = activeFactoryContext;
       activeFactoryContext = { observer: handle, factoryCall };
       try {
@@ -3141,6 +4156,37 @@ export function createNativeBookingObserver(options = {}) {
           fail();
           return;
         }
+        if (isPromise(raw)) {
+          try {
+            const isPlainNativePromise =
+              !Object.hasOwn(raw, "then") &&
+              Object.getPrototypeOf(raw) === Promise.prototype;
+            if (!isPlainNativePromise) {
+              // Neutralize immediate or delayed rejection on the original native
+              // Promise without ever reading raw.then, then fail closed.
+              Promise.prototype.then.call(
+                raw,
+                () => {},
+                () => {},
+              );
+              fail();
+              return;
+            }
+            Promise.prototype.then.call(
+              raw,
+              (value) => {
+                const box = Object.create(null);
+                box.value = value;
+                resolve(box);
+              },
+              () => fail(),
+            );
+            return;
+          } catch {
+            fail();
+            return;
+          }
+        }
         const rawPromise = new Promise((res) => {
           res(raw);
         });
@@ -3283,12 +4329,65 @@ export function createNativeBookingObserver(options = {}) {
         throw new NativeBookingObserverError("missing_independent_db_observer");
       }
 
-      flushAllPendingDeliveries();
-      if (pendingAttempts.size > 0) {
-        recordFailure("pending_connection_attempt");
-      } else if (totalAttempts !== ownedConnections.size) {
-        recordFailure("unopened_connection_attempt");
-      }
+      const reconcileLifecycleIntegrity = (includeEvalSubmission) => {
+        flushAllPendingDeliveries();
+        const ownerLive = ownerSessionRef?.deref();
+        if (ownerLive) {
+          if (
+            typeof ownerLive.reconnects === "number" &&
+            ownerLive.reconnects > 0
+          ) {
+            recordFailure("session_reconnected");
+          }
+          if (
+            ownerLive.pendingConnect !== null &&
+            ownerLive.pendingConnect !== undefined
+          ) {
+            recordFailure("pending_connection_attempt");
+          }
+          if (
+            typeof ownerLive.nextConnection === "number" &&
+            ownerLive.nextConnection > 1
+          ) {
+            recordFailure("unexpected_session_generation");
+          }
+          if (
+            includeEvalSubmission &&
+            ownerLive.evaluation !== undefined &&
+            ownerLive.evaluation !== null
+          ) {
+            recordFailure("unresolved_confirmation_evaluation");
+          }
+        }
+        if (evaluationCount > 1) {
+          recordFailure("extra_confirmation_request");
+        }
+        if (
+          includeEvalSubmission &&
+          evaluationRecordsList.some(
+            (r) => !r.submitVerified || r.awaitingAsyncTransport,
+          )
+        ) {
+          recordFailure("unresolved_confirmation_evaluation");
+        }
+        if (pendingAttempts.size > 0) {
+          recordFailure("pending_connection_attempt");
+        } else if (totalAttempts !== ownedConnections.size) {
+          recordFailure("unopened_connection_attempt");
+        }
+      };
+
+      const countWireFrames = () => {
+        let sentCount = 0;
+        let receivedCount = 0;
+        for (const rec of wireByConnection.values()) {
+          sentCount += rec.sent.length;
+          receivedCount += rec.received.length;
+        }
+        return { sentCount, receivedCount };
+      };
+
+      reconcileLifecycleIntegrity(false);
 
       if (approved?.provider !== "gemini_live") {
         throw new NativeBookingObserverError("openai_transcription_unproven");
@@ -3305,10 +4404,23 @@ export function createNativeBookingObserver(options = {}) {
       const wire = [...wireByConnection.entries()].map(
         ([connection_sha256, rec]) => ({
           connection_sha256,
-          sent: rec.sent,
-          received: rec.received,
+          sent: [...rec.sent],
+          received: [...rec.received],
         }),
       );
+      const preWireCounts = countWireFrames();
+      const preJudgeCounts = {
+        events: events.length,
+        sessions: sessions.length,
+        failures: failures.length,
+        attempts: totalAttempts,
+        pendingAttempts: pendingAttempts.size,
+        connections: ownedConnections.size,
+        retainedBytes,
+        evaluationCount,
+        sentFrames: preWireCounts.sentCount,
+        receivedFrames: preWireCounts.receivedCount,
+      };
 
       let judged;
       try {
@@ -3327,6 +4439,25 @@ export function createNativeBookingObserver(options = {}) {
         });
       } catch (error) {
         throw new NativeBookingObserverError(classifyJudgeErrorCode(error));
+      }
+
+      assertLiveState();
+      reconcileLifecycleIntegrity(true);
+      const postWireCounts = countWireFrames();
+      if (
+        failures.length > 0 ||
+        events.length !== preJudgeCounts.events ||
+        sessions.length !== preJudgeCounts.sessions ||
+        failures.length !== preJudgeCounts.failures ||
+        totalAttempts !== preJudgeCounts.attempts ||
+        pendingAttempts.size !== preJudgeCounts.pendingAttempts ||
+        ownedConnections.size !== preJudgeCounts.connections ||
+        retainedBytes !== preJudgeCounts.retainedBytes ||
+        evaluationCount !== preJudgeCounts.evaluationCount ||
+        postWireCounts.sentCount !== preJudgeCounts.sentFrames ||
+        postWireCounts.receivedCount !== preJudgeCounts.receivedFrames
+      ) {
+        throw new NativeBookingObserverError("incomplete_observation");
       }
 
       const mainConn = judged.connections.find((c) => c.role === "main")?.sha256;
