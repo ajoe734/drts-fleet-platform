@@ -765,6 +765,7 @@ describe("explicit driver surname production profile capture", () => {
       updatedAt: "2026-12-29T00:00:00.000Z",
     };
     let inTransaction = false;
+    const txClient = {};
     let resolvePendingPatch!: () => void;
     let patchStartedResolve!: () => void;
     const patchStarted = new Promise<void>((resolve) => {
@@ -773,7 +774,7 @@ describe("explicit driver surname production profile capture", () => {
     const deviceUpsertCalls: number[] = [];
     const repository = new DriverProfileRepository({
       isEnabled: () => true,
-      getActiveTransactionClient: () => (inTransaction ? {} : undefined),
+      getActiveTransactionClient: () => (inTransaction ? txClient : undefined),
       query: async (sql: string, params?: unknown[]) => {
         if (!params) {
           return { rows: [{ record: baseProfile }] };
@@ -858,6 +859,130 @@ describe("explicit driver surname production profile capture", () => {
     await new Promise((resolve) => setImmediate(resolve));
     expect(nonTxPrepareSettled).toBe(true);
     expect(deviceUpsertCalls).toHaveLength(2);
+  });
+
+  it("isolates transactional device-binding mutations from out-of-transaction GET cache refreshes", async () => {
+    const driverId = "drv-tx-isolate";
+    const bindingD0 = {
+      bindingId: "bind-iso-d0",
+      deviceId: "dev-iso-d0",
+      deviceLabel: "Device 0",
+      status: "active" as const,
+      issuedAt: "2026-12-29T00:00:00.000Z",
+      refreshedAt: "2026-12-29T00:00:00.000Z",
+      revokedAt: null,
+    };
+    const bindingD1 = {
+      bindingId: "bind-iso-d1",
+      deviceId: "dev-iso-d1",
+      deviceLabel: "Device 1",
+      status: "active" as const,
+      issuedAt: "2026-12-29T00:01:00.000Z",
+      refreshedAt: "2026-12-29T00:01:00.000Z",
+      revokedAt: null,
+    };
+    const committedRow: DriverProfileRecord = {
+      driverId,
+      name: "QA Confirmed",
+      phone: "test-02",
+      email: null,
+      photoUrl: null,
+      emergencyContact: null,
+      bankAccount: null,
+      deviceBindings: [bindingD0],
+      updatedAt: "2026-12-29T00:00:00.000Z",
+    };
+    const txClient = {};
+    let activeClient: object | undefined;
+    const upsertPayloads: DriverProfileRecord[] = [];
+    const repository = new DriverProfileRepository({
+      isEnabled: () => true,
+      getActiveTransactionClient: () => activeClient,
+      query: async (sql: string, params?: unknown[]) => {
+        if (!params) {
+          return { rows: [{ record: committedRow }] };
+        }
+        if (sql.includes("WHERE driver_id = $1")) {
+          // Out-of-transaction GET sees committed [D0 active] before tx commit.
+          return { rows: [{ record: committedRow }] };
+        }
+        const written = JSON.parse(String(params[2])) as DriverProfileRecord;
+        upsertPayloads.push(written);
+        return { rows: [{ record: written }] };
+      },
+    } as never);
+    const service = new DriverProfileService(
+      new AuditNotificationService(),
+      repository,
+    );
+    await service.onModuleInit();
+
+    expect(repository.getActiveTransactionToken()).toBeUndefined();
+
+    // Enter ambient transaction and revoke D0.
+    activeClient = txClient;
+    expect(repository.getActiveTransactionToken()).toBe(txClient);
+    await service.prepareProfileAuthority(driverId);
+    const revokedReturn = service.recordDeviceBindingRevocation(
+      driverId,
+      bindingD0.bindingId,
+      "2026-12-29T00:00:30.000Z",
+    );
+    expect(revokedReturn.deviceBindings).toEqual([
+      expect.objectContaining({
+        bindingId: bindingD0.bindingId,
+        status: "revoked",
+      }),
+    ]);
+    await Promise.resolve();
+    expect(upsertPayloads).toHaveLength(1);
+    expect(upsertPayloads[0]?.deviceBindings[0]?.status).toBe("revoked");
+
+    // Concurrent out-of-transaction GET reads committed [D0 active] and must
+    // neither expose the uncommitted revocation nor poison the tx cache.
+    activeClient = undefined;
+    expect(repository.getActiveTransactionToken()).toBeUndefined();
+    const outOfTxRead = await service.readProfile(driverId);
+    expect(outOfTxRead.deviceBindings).toEqual([
+      expect.objectContaining({
+        bindingId: bindingD0.bindingId,
+        status: "active",
+      }),
+    ]);
+
+    // Back inside the same transaction, adding D1 preserves D0 as revoked.
+    activeClient = txClient;
+    const registeredReturn = service.recordDeviceBinding(driverId, bindingD1);
+    expect(registeredReturn.deviceBindings).toEqual([
+      expect.objectContaining({
+        bindingId: bindingD1.bindingId,
+        status: "active",
+      }),
+      expect.objectContaining({
+        bindingId: bindingD0.bindingId,
+        status: "revoked",
+      }),
+    ]);
+    await Promise.resolve();
+    expect(upsertPayloads).toHaveLength(2);
+    expect(upsertPayloads[1]?.deviceBindings).toEqual([
+      expect.objectContaining({
+        bindingId: bindingD1.bindingId,
+        status: "active",
+      }),
+      expect.objectContaining({
+        bindingId: bindingD0.bindingId,
+        status: "revoked",
+      }),
+    ]);
+    // Outside the transaction, shared cache still reflects committed [D0 active].
+    activeClient = undefined;
+    expect(service.getProfileForDriver(driverId).deviceBindings).toEqual([
+      expect.objectContaining({
+        bindingId: bindingD0.bindingId,
+        status: "active",
+      }),
+    ]);
   });
 });
 

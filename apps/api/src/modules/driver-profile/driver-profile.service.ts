@@ -111,16 +111,35 @@ export class DriverProfileService implements OnModuleInit {
 
   private readonly profiles = new Map<string, DriverProfileRecord>();
 
+  // Per-ambient-transaction profile cache so uncommitted transactional reads
+  // and device-binding mutations stay isolated from shared cache and concurrent
+  // out-of-transaction GET refreshes.
+  private readonly txProfiles = new WeakMap<
+    object,
+    Map<string, DriverProfileRecord | null>
+  >();
+
+  // Counts synchronous device-binding mutations per driver within each active
+  // ambient transaction.
+  private readonly txDeviceBindingWriteVersions = new WeakMap<
+    object,
+    Map<string, number>
+  >();
+
   // Whole-record writes share one local order per driver, including inherited
   // device writers. Rejected saves must not poison later attempts.
   private readonly profileWrites = new Map<string, Promise<void>>();
 
-  // Counts synchronous local device-binding mutations per driver so
-  // saveProfile's local publish distinguishes binding writes from read refreshes.
+  // Counts synchronous shared-cache (non-tx) device-binding mutations per driver
+  // so saveProfile's local publish distinguishes binding writes from read refreshes.
   private readonly deviceBindingWriteVersions = new Map<string, number>();
 
-  // Highest device-binding write version already dispatched/committed to storage
-  // per driver so a delayed queued persist cannot revert a newer transactional write.
+  // Monotonic sequence across both transactional and non-transactional device
+  // binding writes so persistedDeviceBindingVersions can compare them safely.
+  private readonly deviceBindingOperationSeq = new Map<string, number>();
+
+  // Highest device-binding operation sequence already dispatched/committed to
+  // storage per driver so a delayed queued persist cannot revert a newer write.
   private readonly persistedDeviceBindingVersions = new Map<string, number>();
 
   // Counts authoritative DB-backed profile writes published locally per driver
@@ -169,6 +188,13 @@ export class DriverProfileService implements OnModuleInit {
   findProfileForDriver(driverId: string) {
     const normalizedDriverId = driverId.trim();
     this.assertDriverId(normalizedDriverId);
+    const txToken = this.getActiveTransactionToken();
+    const txMap = txToken ? this.txProfiles.get(txToken) : undefined;
+    if (txMap?.has(normalizedDriverId)) {
+      const txExisting = txMap.get(normalizedDriverId);
+      const resolved = txExisting ?? this.seedProfiles.get(normalizedDriverId);
+      return resolved ? this.clone(resolved) : null;
+    }
     const existing =
       this.profiles.get(normalizedDriverId) ??
       this.seedProfiles.get(normalizedDriverId);
@@ -185,21 +211,61 @@ export class DriverProfileService implements OnModuleInit {
     if (!this.repository?.isEnabled()) {
       return { loaded: false, persisted: null };
     }
-    if (!this.repository.hasActiveTransaction?.()) {
+    const txToken = this.getActiveTransactionToken();
+    if (!txToken && !this.repository.hasActiveTransaction?.()) {
       await this.profileWrites.get(driverId);
     }
     const profileWriteVersionBeforeRead =
       this.getProfileWriteVersion(driverId);
-    const deviceBindingVersionBeforeRead =
-      this.getDeviceBindingWriteVersion(driverId);
+    const deviceBindingVersionBeforeRead = txToken
+      ? this.getTxDeviceBindingWriteVersion(txToken, driverId)
+      : this.getDeviceBindingWriteVersion(driverId);
     const profile = await this.repository.findByDriverId(driverId);
-    this.publishReadProfileToCache(
-      driverId,
-      profile,
-      profileWriteVersionBeforeRead,
-      deviceBindingVersionBeforeRead,
-    );
+    if (txToken) {
+      this.publishReadProfileToTxCache(
+        txToken,
+        driverId,
+        profile,
+        deviceBindingVersionBeforeRead,
+      );
+    } else {
+      this.publishReadProfileToCache(
+        driverId,
+        profile,
+        profileWriteVersionBeforeRead,
+        deviceBindingVersionBeforeRead,
+      );
+    }
     return { loaded: true, persisted: profile };
+  }
+
+  private publishReadProfileToTxCache(
+    txToken: object,
+    driverId: string,
+    profile: DriverProfileRecord | null,
+    txDeviceBindingVersionBeforeRead: number,
+  ): void {
+    const txMap = this.getOrCreateTxProfileMap(txToken);
+    if (
+      this.getTxDeviceBindingWriteVersion(txToken, driverId) !==
+      txDeviceBindingVersionBeforeRead
+    ) {
+      const txLatest = txMap.get(driverId);
+      if (profile && txLatest) {
+        txMap.set(
+          driverId,
+          this.clone({
+            ...profile,
+            deviceBindings: cloneDeviceBindings(txLatest.deviceBindings),
+            updatedAt: txLatest.updatedAt,
+          }),
+        );
+      } else if (profile) {
+        txMap.set(driverId, this.clone(profile));
+      }
+      return;
+    }
+    txMap.set(driverId, profile ? this.clone(profile) : null);
   }
 
   private publishReadProfileToCache(
@@ -550,8 +616,9 @@ export class DriverProfileService implements OnModuleInit {
       updatedAt: new Date().toISOString(),
     };
 
-    this.setLocalDeviceBindingState(updated);
-    this.persist(updated, "record_device_binding");
+    const txToken = this.getActiveTransactionToken();
+    const operationSeq = this.setLocalDeviceBindingState(updated, txToken);
+    this.persist(updated, "record_device_binding", txToken, operationSeq);
     this.recordAudit(
       {
         actorId: updated.driverId,
@@ -597,8 +664,14 @@ export class DriverProfileService implements OnModuleInit {
       updatedAt: refreshedAt,
     };
 
-    this.setLocalDeviceBindingState(updated);
-    this.persist(updated, "record_device_binding_refresh");
+    const txToken = this.getActiveTransactionToken();
+    const operationSeq = this.setLocalDeviceBindingState(updated, txToken);
+    this.persist(
+      updated,
+      "record_device_binding_refresh",
+      txToken,
+      operationSeq,
+    );
   }
 
   recordDeviceBindingRevocation(
@@ -624,8 +697,14 @@ export class DriverProfileService implements OnModuleInit {
       updatedAt: revokedAt,
     };
 
-    this.setLocalDeviceBindingState(updated);
-    this.persist(updated, "record_device_binding_revocation");
+    const txToken = this.getActiveTransactionToken();
+    const operationSeq = this.setLocalDeviceBindingState(updated, txToken);
+    this.persist(
+      updated,
+      "record_device_binding_revocation",
+      txToken,
+      operationSeq,
+    );
     const resolvedActor: DeviceBindingAuditActor = actor ?? {
       actorId: updated.driverId,
       actorType: "system",
@@ -654,6 +733,31 @@ export class DriverProfileService implements OnModuleInit {
 
   private resolveBaseProfile(actorId?: string | null): DriverProfileRecord {
     const driverId = this.resolveDriverId(actorId);
+    return this.resolveBaseProfileForContext(
+      driverId,
+      this.getActiveTransactionToken(),
+    );
+  }
+
+  private resolveBaseProfileForContext(
+    driverId: string,
+    txToken?: object,
+  ): DriverProfileRecord {
+    if (txToken) {
+      const txMap = this.txProfiles.get(txToken);
+      if (txMap?.has(driverId)) {
+        const txProfile = txMap.get(driverId);
+        if (txProfile) {
+          return this.clone(txProfile);
+        }
+        const seeded = this.seedProfiles.get(driverId);
+        if (seeded) {
+          return this.clone(seeded);
+        }
+        return this.buildEmptyProfile(driverId);
+      }
+    }
+
     const existing = this.profiles.get(driverId);
     if (existing) {
       return this.clone(existing);
@@ -901,6 +1005,48 @@ export class DriverProfileService implements OnModuleInit {
     };
   }
 
+  private getActiveTransactionToken(): object | undefined {
+    return this.repository?.getActiveTransactionToken?.();
+  }
+
+  private getOrCreateTxProfileMap(
+    txToken: object,
+  ): Map<string, DriverProfileRecord | null> {
+    let map = this.txProfiles.get(txToken);
+    if (!map) {
+      map = new Map<string, DriverProfileRecord | null>();
+      this.txProfiles.set(txToken, map);
+    }
+    return map;
+  }
+
+  private getTxDeviceBindingWriteVersion(
+    txToken: object,
+    driverId: string,
+  ): number {
+    return this.txDeviceBindingWriteVersions.get(txToken)?.get(driverId) ?? 0;
+  }
+
+  private bumpTxDeviceBindingWriteVersion(
+    txToken: object,
+    driverId: string,
+  ): number {
+    let map = this.txDeviceBindingWriteVersions.get(txToken);
+    if (!map) {
+      map = new Map<string, number>();
+      this.txDeviceBindingWriteVersions.set(txToken, map);
+    }
+    const next = (map.get(driverId) ?? 0) + 1;
+    map.set(driverId, next);
+    return next;
+  }
+
+  private nextDeviceBindingOperationSeq(driverId: string): number {
+    const next = (this.deviceBindingOperationSeq.get(driverId) ?? 0) + 1;
+    this.deviceBindingOperationSeq.set(driverId, next);
+    return next;
+  }
+
   private getDeviceBindingWriteVersion(driverId: string): number {
     return this.deviceBindingWriteVersions.get(driverId) ?? 0;
   }
@@ -930,12 +1076,26 @@ export class DriverProfileService implements OnModuleInit {
     );
   }
 
-  private setLocalDeviceBindingState(profile: DriverProfileRecord): void {
+  private setLocalDeviceBindingState(
+    profile: DriverProfileRecord,
+    txToken?: object,
+  ): number {
+    const operationSeq = this.nextDeviceBindingOperationSeq(profile.driverId);
+    if (txToken) {
+      this.getOrCreateTxProfileMap(txToken).set(
+        profile.driverId,
+        this.clone(profile),
+      );
+      this.bumpTxDeviceBindingWriteVersion(txToken, profile.driverId);
+      return operationSeq;
+    }
+
     this.profiles.set(profile.driverId, this.clone(profile));
     this.deviceBindingWriteVersions.set(
       profile.driverId,
       this.getDeviceBindingWriteVersion(profile.driverId) + 1,
     );
+    return operationSeq;
   }
 
   private enqueueProfileWrite<T>(
@@ -1049,17 +1209,18 @@ export class DriverProfileService implements OnModuleInit {
     return { previous, saved, publishLocal };
   }
 
-  private persist(profile: DriverProfileRecord, context: string) {
+  private persist(
+    profile: DriverProfileRecord,
+    context: string,
+    txToken: object | undefined,
+    operationSeq: number,
+  ) {
     if (!this.repository) return;
 
     const snapshot = this.clone(profile);
-    const expectedDeviceVersion = this.getDeviceBindingWriteVersion(
-      profile.driverId,
-    );
     const runDevicePersist = async () => {
       if (
-        this.getPersistedDeviceBindingVersion(profile.driverId) >=
-        expectedDeviceVersion
+        this.getPersistedDeviceBindingVersion(profile.driverId) >= operationSeq
       ) {
         return;
       }
@@ -1068,7 +1229,10 @@ export class DriverProfileService implements OnModuleInit {
       const profileWriteVersionBeforeUpsert = this.getProfileWriteVersion(
         profile.driverId,
       );
-      const current = this.resolveBaseProfile(profile.driverId);
+      const current = this.resolveBaseProfileForContext(
+        profile.driverId,
+        txToken,
+      );
       const committed = await this.repository!.upsert(
         {
           ...current,
@@ -1077,14 +1241,30 @@ export class DriverProfileService implements OnModuleInit {
         },
         { deviceBindingsOnly: true },
       );
-      this.markPersistedDeviceBindingVersion(
-        profile.driverId,
-        expectedDeviceVersion,
-      );
+      this.markPersistedDeviceBindingVersion(profile.driverId, operationSeq);
+      if (!committed) {
+        return;
+      }
+      if (txToken) {
+        const txMap = this.getOrCreateTxProfileMap(txToken);
+        const txLatest = txMap.get(profile.driverId);
+        if (txLatest) {
+          txMap.set(
+            profile.driverId,
+            this.clone({
+              ...committed,
+              deviceBindings: cloneDeviceBindings(txLatest.deviceBindings),
+              updatedAt: txLatest.updatedAt,
+            }),
+          );
+        } else {
+          txMap.set(profile.driverId, this.clone(committed));
+        }
+        return;
+      }
       if (
-        committed &&
         this.getProfileWriteVersion(profile.driverId) ===
-          profileWriteVersionBeforeUpsert
+        profileWriteVersionBeforeUpsert
       ) {
         const latest = this.profiles.get(profile.driverId);
         if (latest) {
@@ -1101,7 +1281,7 @@ export class DriverProfileService implements OnModuleInit {
       }
     };
 
-    if (this.repository.hasActiveTransaction?.()) {
+    if (txToken || this.repository.hasActiveTransaction?.()) {
       void runDevicePersist().catch((error: unknown) => {
         this.repository!.reportPersistenceFailure(error, context);
       });

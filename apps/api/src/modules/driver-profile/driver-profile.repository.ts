@@ -38,8 +38,12 @@ export class DriverProfileRepository {
     return this.databaseService?.isEnabled() ?? false;
   }
 
+  getActiveTransactionToken(): object | undefined {
+    return this.databaseService?.getActiveTransactionClient?.();
+  }
+
   hasActiveTransaction() {
-    return Boolean(this.databaseService?.getActiveTransactionClient?.());
+    return Boolean(this.getActiveTransactionToken());
   }
 
   async loadAll(): Promise<DriverProfileRecord[]> {
