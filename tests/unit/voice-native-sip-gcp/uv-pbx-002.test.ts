@@ -28182,34 +28182,56 @@ describe("paired carrier media start phase", () => {
     },
   );
 
-  it("gives up a wait that ended while the ARI socket is down although the socket fails to open again and again while PBX is asked", async () => {
-    const pbx = pbxHolds();
-    const slow = slowAnswers(pbx);
-    const f = createReusedEmHttpFixture({
-      paired: false,
-      ...pbx.options,
-      handleGetChannel: slow.handleGetChannel,
-    });
-    try {
-      await loseStartOfEm1(f, pbx, "before the outage");
-      await vi.advanceTimersByTimeAsync(1_900);
-      f.ariSockets.at(-1)!.fire("close", { code: 1006 });
-      slow.slow.add("chan-1");
-      await vi.advanceTimersByTimeAsync(110);
-      expect(slow.asked("chan-1")).toBe(1);
-      // Another attempt to open the socket fails while PBX is asked.
-      await vi.advanceTimersByTimeAsync(200);
-      f.ariSockets.at(-1)!.fire("close", { code: 1006 });
-      slow.releaseAll();
-      await vi.advanceTimersByTimeAsync(10);
-      expect(isOver(f)).toEqual(nothingLeft);
-      expect(pbx.held.size).toBe(0);
-    } finally {
-      slow.releaseAll();
-      vi.useRealTimers();
-      f.cleanup();
-    }
-  });
+  it.each([
+    { counted: "from the open ARI socket on" },
+    { counted: "from the outage on" },
+  ] as const)(
+    "gives up a wait that ended while the ARI socket is down although the socket fails to open again while PBX is asked (counted $counted)",
+    async ({ counted }) => {
+      const pbx = pbxHolds();
+      const slow = slowAnswers(pbx);
+      const f = createReusedEmHttpFixture({
+        paired: false,
+        ...pbx.options,
+        handleGetChannel: slow.handleGetChannel,
+      });
+      const waitUntilAsked = async (rest: number) => {
+        f.ariSockets.at(-1)!.fire("close", { code: 1006 });
+        slow.slow.add("chan-1");
+        await vi.advanceTimersByTimeAsync(rest + 10);
+        expect(slow.asked("chan-1")).toBe(1);
+        // Another attempt to open the socket fails while PBX is asked.
+        await vi.advanceTimersByTimeAsync(200);
+        f.ariSockets.at(-1)!.fire("close", { code: 1006 });
+        slow.releaseAll();
+        await vi.advanceTimersByTimeAsync(10);
+      };
+      try {
+        if (counted === "from the outage on") {
+          const inbound = f.makeInbound("chan-1");
+          pbx.held.set("chan-1", inbound.channel);
+          await f.fireAri(inbound);
+          await f.waitForCreateCount(1);
+          const time = f.getCall1EmTime();
+          pbx.held.set("em-1", emLeg(1, time));
+          vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+          respondEm(f, 1, "em-1", time);
+          await vi.advanceTimersByTimeAsync(0);
+          await waitUntilAsked(2_000);
+        } else {
+          await loseStartOfEm1(f, pbx, "before the outage");
+          await vi.advanceTimersByTimeAsync(1_900);
+          await waitUntilAsked(100);
+        }
+        expect(isOver(f)).toEqual(nothingLeft);
+        expect(pbx.held.size).toBe(0);
+      } finally {
+        slow.releaseAll();
+        vi.useRealTimers();
+        f.cleanup();
+      }
+    },
+  );
 
   /** Whether the controller itself can know that PBX no longer has a channel. */
   const watchGone = (f: ReturnType<typeof createReusedEmHttpFixture>) => {
