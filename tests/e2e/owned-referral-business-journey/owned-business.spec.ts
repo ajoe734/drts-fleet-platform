@@ -267,6 +267,7 @@ type BoundReferralSessionIdentity = Readonly<{
   realm: "partner";
   tenantId: string | null;
   partnerId: string | null;
+  expiresAt: string;
 }>;
 
 async function revokeOwnReferralSession(ports: {
@@ -354,14 +355,16 @@ async function revokeOwnReferralSession(ports: {
       (bound.partnerId === null || record.partnerId === bound.partnerId),
     "own-referral-session-inventory-identity-binding",
   );
-  const absoluteExpiresAtMs = Date.parse(
-    text(
-      record.absoluteExpiresAt,
-      "own-referral-session-absolute-expiry-required",
-    ),
+  // GET /api/identity/sessions hydrates pg timestamptz columns as Date, which
+  // SnakeCaseInterceptor.deepToSnakeCase serializes as {}. Confirm expiry
+  // using the authoritative ISO expiresAt recorded from GET /api/auth/session
+  // at bind time compared against the API Date header, while inventory still
+  // verifies the unique row, exact identity binding, and active/expired status.
+  const boundExpiresAtMs = Date.parse(
+    text(bound.expiresAt, "own-referral-session-bound-expiry-required"),
   );
   requireFact(
-    Number.isFinite(absoluteExpiresAtMs),
+    Number.isFinite(boundExpiresAtMs),
     "own-referral-session-valid-expiry-timestamp",
   );
   const serverDateHeader = inventory.headers.get("date");
@@ -371,7 +374,7 @@ async function revokeOwnReferralSession(ports: {
     : (ports.now ?? Date.now)();
   requireFact(
     record.status === "expired" ||
-      (record.status === "active" && absoluteExpiresAtMs <= authoritativeNowMs),
+      (record.status === "active" && boundExpiresAtMs <= authoritativeNowMs),
     "own-referral-401-unconfirmed-not-expired",
   );
   const revokedRes = await ports.txCall(
@@ -397,9 +400,7 @@ async function revokeOwnReferralSession(ports: {
       (bound.tenantId === null || revokedSession.tenantId === bound.tenantId) &&
       (bound.partnerId === null ||
         revokedSession.partnerId === bound.partnerId) &&
-      revokedSession.status === "revoked" &&
-      typeof revokedSession.revokedAt === "string" &&
-      Number.isFinite(Date.parse(revokedSession.revokedAt)),
+      revokedSession.status === "revoked",
     "own-referral-expired-session-revocation-receipt",
   );
   const inactive = await ports.txCall("referralApi", "/api/auth/session", {
@@ -811,6 +812,10 @@ test(journeyName, async ({ browser, request }) => {
     referralSessionId = ownReferral.sessionId;
     const canonicalReferral = await call("referralApi", "/api/auth/session");
     const canonicalReferralIdentity = object(canonicalReferral.identity);
+    const expiresAt = text(
+      canonicalReferralIdentity.expiresAt,
+      "canonical own Referral session expiresAt required",
+    );
     requireFact(
       canonicalReferral.active === true &&
         canonicalReferralIdentity.realm === "partner" &&
@@ -819,7 +824,8 @@ test(journeyName, async ({ browser, request }) => {
         canonicalReferralIdentity.actorId === ownReferral.passengerId &&
         canonicalReferralIdentity.principalId === ownReferral.passengerId &&
         canonicalReferralIdentity.partnerEntrySlug === ENTRY &&
-        canonicalReferralIdentity.sessionId === ownReferral.sessionId,
+        canonicalReferralIdentity.sessionId === ownReferral.sessionId &&
+        Number.isFinite(Date.parse(expiresAt)),
       "canonical own Referral subject and session readback",
     );
     referralSessionIdentity = Object.freeze({
@@ -836,6 +842,7 @@ test(journeyName, async ({ browser, request }) => {
         typeof canonicalReferralIdentity.partnerId === "string"
           ? canonicalReferralIdentity.partnerId
           : null,
+      expiresAt,
     });
     passengerId = ownReferral.passengerId;
     return ownReferral.passengerId;

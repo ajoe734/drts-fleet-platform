@@ -12,6 +12,7 @@ import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
 import { AUTH_SCOPE_PRESETS } from "../../../apps/api/src/common/auth/auth.constants";
 import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth/auth.types";
 import { JwtAuthService } from "../../../apps/api/src/common/auth/jwt-auth.service";
+import { deepToSnakeCase } from "../../../apps/api/src/common/snake-case.interceptor";
 import { AuthController } from "../../../apps/api/src/modules/auth/auth.controller";
 import { IdentityController } from "../../../apps/api/src/modules/identity/identity.controller";
 import { IdentityRepository } from "../../../apps/api/src/modules/identity/identity.repository";
@@ -1681,6 +1682,7 @@ describe("owned Referral session cleanup and Stage A isolation (52476144230/1)",
     realm: "partner";
     tenantId: string | null;
     partnerId: string | null;
+    expiresAt: string;
   }>;
 
   type ActualRevokeFn = (ports: {
@@ -1777,6 +1779,31 @@ describe("owned Referral session cleanup and Stage A isolation (52476144230/1)",
   const sha256 = (value: string) =>
     createHash("sha256").update(value).digest("hex");
 
+  const PG_SESSION_TIMESTAMP_FIELDS = [
+    "authTime",
+    "idleExpiresAt",
+    "absoluteExpiresAt",
+    "revokedAt",
+    "createdAt",
+    "updatedAt",
+  ] as const;
+
+  // Mirrors IdentityRepository.hydrateSessionRecord (identity.repository.ts:5429-5440):
+  // node-pg returns timestamptz columns as Date objects, which SnakeCaseInterceptor
+  // (deepToSnakeCase) then expands into {}.
+  const hydratePgSessionDates = (
+    session: Record<string, unknown>,
+  ): Record<string, unknown> => {
+    const hydrated: Record<string, unknown> = { ...session };
+    for (const field of PG_SESSION_TIMESTAMP_FIELDS) {
+      const value = hydrated[field];
+      if (typeof value === "string") {
+        hydrated[field] = new Date(value);
+      }
+    }
+    return hydrated;
+  };
+
   async function createRealAuthHarness(options?: {
     referralExpiresIn?: "15m" | "1s";
   }) {
@@ -1866,16 +1893,6 @@ describe("owned Referral session cleanup and Stage A isolation (52476144230/1)",
       },
     );
 
-    const bound: BoundReferralSessionIdentity = Object.freeze({
-      sessionId: referralIssued.sessionId,
-      principalId: referralPassengerId,
-      actorId: referralPassengerId,
-      actorType: "referral_passenger",
-      realm: "partner",
-      tenantId: referralTenantId,
-      partnerId: referralPartnerId,
-    });
-
     const tokens: Partial<Record<Role, string>> = {
       api: adminIssued.token,
       referralApi: referralIssued.token,
@@ -1886,6 +1903,12 @@ describe("owned Referral session cleanup and Stage A isolation (52476144230/1)",
       method: string;
       path: string;
       status: number;
+    }> = [];
+    const wirePayloads: Array<{
+      method: string;
+      path: string;
+      status: number;
+      body: unknown;
     }> = [];
 
     const verifyBearer = async (
@@ -1908,7 +1931,11 @@ describe("owned Referral session cleanup and Stage A isolation (52476144230/1)",
       runtimeHeader = RUNTIME,
     ): CallResult => {
       calls.push({ role, method, path, status });
-      const normalized = camelWire(JSON.parse(JSON.stringify(payload)));
+      const wirePayload = deepToSnakeCase(payload);
+      const wireJson = JSON.stringify(wirePayload);
+      const parsedWire = JSON.parse(wireJson);
+      wirePayloads.push({ method, path, status, body: parsedWire });
+      const normalized = camelWire(parsedWire);
       if (!expected.includes(status)) {
         const err =
           normalized && typeof normalized === "object"
@@ -1929,7 +1956,7 @@ describe("owned Referral session cleanup and Stage A isolation (52476144230/1)",
           "x-drts-candidate-sha": runtimeHeader,
           date: new Date().toUTCString(),
         }),
-        bytes: Buffer.from(JSON.stringify(payload)),
+        bytes: Buffer.from(wireJson),
       };
     };
 
@@ -1987,7 +2014,24 @@ describe("owned Referral session cleanup and Stage A isolation (52476144230/1)",
             },
             "req-list-sessions",
           );
-          return makeResponse(200, body, expected, role, method, url.pathname);
+          const pgHydratedBody = {
+            ...body,
+            data: Array.isArray(body.data)
+              ? body.data.map((row) =>
+                  hydratePgSessionDates(
+                    row as unknown as Record<string, unknown>,
+                  ),
+                )
+              : body.data,
+          };
+          return makeResponse(
+            200,
+            pgHydratedBody,
+            expected,
+            role,
+            method,
+            url.pathname,
+          );
         }
         const adminRevokeMatch = url.pathname.match(
           /^\/api\/identity\/sessions\/([^/]+)\/revoke$/,
@@ -2003,7 +2047,27 @@ describe("owned Referral session cleanup and Stage A isolation (52476144230/1)",
             },
             "req-admin-revoke",
           );
-          return makeResponse(200, body, expected, role, method, url.pathname);
+          const bodyData = body.data as Record<string, unknown>;
+          const pgHydratedBody = {
+            ...body,
+            data: {
+              ...bodyData,
+              session:
+                bodyData.session && typeof bodyData.session === "object"
+                  ? hydratePgSessionDates(
+                      bodyData.session as Record<string, unknown>,
+                    )
+                  : bodyData.session,
+            },
+          };
+          return makeResponse(
+            200,
+            pgHydratedBody,
+            expected,
+            role,
+            method,
+            url.pathname,
+          );
         }
       } catch (error) {
         if (error instanceof ApiRequestError) {
@@ -2021,13 +2085,43 @@ describe("owned Referral session cleanup and Stage A isolation (52476144230/1)",
       throw new Error(`Unexpected test route: ${method} ${url.pathname}`);
     };
 
+    const bindRes = await txCall("referralApi", "/api/auth/session", {
+      expected: [200],
+    });
+    const sessionWirePayload = wirePayloads[wirePayloads.length - 1]!.body;
+    const boundIdentity = object(object(bindRes.data).identity);
+    const boundExpiresAt = text(
+      boundIdentity.expiresAt,
+      "harness-bound-referral-expires-at-required",
+    );
+    requireFact(
+      Number.isFinite(Date.parse(boundExpiresAt)),
+      "harness-bound-referral-expires-at-iso",
+    );
+    calls.length = 0;
+    wirePayloads.length = 0;
+
+    const bound: BoundReferralSessionIdentity = Object.freeze({
+      sessionId: referralIssued.sessionId,
+      principalId: referralPassengerId,
+      actorId: referralPassengerId,
+      actorType: "referral_passenger",
+      realm: "partner",
+      tenantId: referralTenantId,
+      partnerId: referralPartnerId,
+      expiresAt: boundExpiresAt,
+    });
+
     return {
       repository,
       jwt,
+      tokens,
       adminIssued,
       referralIssued,
       bound,
+      sessionWirePayload,
       calls,
+      wirePayloads,
       txCall,
     };
   }
@@ -2134,12 +2228,12 @@ describe("owned Referral session cleanup and Stage A isolation (52476144230/1)",
     return { draft, expectedContext };
   }
 
-  it("reproduces 52476144230/1 causality: a real 15m referral JWT expires and breaks the old single-step revoke with 401 JWT_INVALID", async () => {
+  it("reproduces 52476144230/1 expired Referral JWT cleanup failure: a real 15m referral JWT expires and breaks the old single-step revoke with 401 JWT_INVALID", async () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date("2026-12-29T07:51:07.000Z"));
       const real = await createRealAuthHarness({ referralExpiresIn: "15m" });
-      // Advance past the 15m PARTNER_INGRESS_HANDOFF_EXPIRES_IN (simulating the 52476144230/1 15.6m run).
+      // Advance past the 15m PARTNER_INGRESS_HANDOFF_EXPIRES_IN (independently of SSE timeouts; causality unproven).
       vi.setSystemTime(new Date("2026-12-29T08:08:22.000Z"));
       await expect(
         real.txCall("referralApi", "/api/auth/sessions/revoke", {
@@ -2211,6 +2305,34 @@ describe("owned Referral session cleanup and Stage A isolation (52476144230/1)",
         evidence,
       });
       expect(outcome).toBe("expired-identity-revoked");
+      // Verify the real deepToSnakeCase + PG Date wire shapes match production API:
+      // GET /api/auth/session preserves expires_at as an ISO string, while
+      // GET /api/identity/sessions and POST /api/identity/sessions/:sid/revoke
+      // serialize PG Date timestamptz columns as {}.
+      const sessionWireIdentity = object(
+        object(object(real.sessionWirePayload).data).identity,
+      );
+      expect(typeof sessionWireIdentity.expires_at).toBe("string");
+      expect(
+        Number.isFinite(Date.parse(String(sessionWireIdentity.expires_at))),
+      ).toBe(true);
+      const inventoryWire = real.wirePayloads.find(
+        (w) => w.method === "GET" && w.path === "/api/identity/sessions",
+      );
+      const inventoryWireRows = records(object(inventoryWire?.body).data);
+      const inventoryWireRow = inventoryWireRows.find(
+        (r) => r.session_id === real.bound.sessionId,
+      );
+      expect(inventoryWireRow?.absolute_expires_at).toEqual({});
+      const revokeWire = real.wirePayloads.find(
+        (w) =>
+          w.method === "POST" &&
+          w.path ===
+            `/api/identity/sessions/${encodeURIComponent(real.bound.sessionId)}/revoke`,
+      );
+      expect(
+        object(object(object(revokeWire?.body).data).session).revoked_at,
+      ).toEqual({});
       expect(
         real.calls.map((c) => `${c.role}:${c.method}:${c.path}:${c.status}`),
       ).toEqual([
@@ -2230,6 +2352,43 @@ describe("owned Referral session cleanup and Stage A isolation (52476144230/1)",
       vi.useRealTimers();
       vi.unstubAllEnvs();
     }
+  });
+
+  it("bindReferralSession extracts and validates canonical identity.expiresAt onto referralSessionIdentity", async () => {
+    const specText = await readFile(
+      new URL(
+        "../../e2e/owned-referral-business-journey/owned-business.spec.ts",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    const source = ts.createSourceFile(
+      "owned-business.spec.ts",
+      specText,
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    let fnText = "";
+    const visit = (node: ts.Node) => {
+      if (
+        !fnText &&
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.name.text === "bindReferralSession" &&
+        node.initializer
+      ) {
+        fnText = node.initializer.getText(source);
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    expect(fnText.length).toBeGreaterThan(0);
+    expect(fnText).toContain("canonicalReferralIdentity.expiresAt");
+    expect(fnText).toContain("Number.isFinite(Date.parse(expiresAt))");
+    expect(fnText).toMatch(
+      /referralSessionIdentity\s*=\s*Object\.freeze\(\{[\s\S]*\bexpiresAt\b[\s\S]*\}\)/,
+    );
   });
 
   it("fails closed on every unconfirmed 401, denial, and identity mismatch", async () => {
@@ -2497,6 +2656,82 @@ describe("owned Referral session cleanup and Stage A isolation (52476144230/1)",
               evidence: new Evidence(),
               txCall: real.txCall,
             }),
+        },
+        {
+          name: "missing or empty bound.expiresAt",
+          expectedError: "own-referral-session-bound-expiry-required",
+          run: async (real) => {
+            vi.setSystemTime(new Date("2026-12-29T08:08:22.000Z"));
+            return revokeOwnReferralSession({
+              bound: { ...real.bound, expiresAt: "" },
+              sessionId: real.bound.sessionId,
+              adminSessionId: real.adminIssued.sessionId,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: real.txCall,
+            });
+          },
+        },
+        {
+          name: "invalid non-ISO bound.expiresAt",
+          expectedError: "own-referral-session-valid-expiry-timestamp",
+          run: async (real) => {
+            vi.setSystemTime(new Date("2026-12-29T08:08:22.000Z"));
+            return revokeOwnReferralSession({
+              bound: { ...real.bound, expiresAt: "not-a-timestamp" },
+              sessionId: real.bound.sessionId,
+              adminSessionId: real.adminIssued.sessionId,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: real.txCall,
+            });
+          },
+        },
+        {
+          name: "inventory identity mismatch (partnerId)",
+          expectedError: "own-referral-session-inventory-identity-binding",
+          run: async (real) => {
+            vi.setSystemTime(new Date("2026-12-29T08:08:22.000Z"));
+            return revokeOwnReferralSession({
+              bound: { ...real.bound, partnerId: "partner-foreign-999" },
+              sessionId: real.bound.sessionId,
+              adminSessionId: real.adminIssued.sessionId,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: real.txCall,
+            });
+          },
+        },
+        {
+          name: "expired session with wrong bound.principalId",
+          expectedError: "own-referral-session-inventory-exact-match-required",
+          run: async (real) => {
+            vi.setSystemTime(new Date("2026-12-29T08:08:22.000Z"));
+            return revokeOwnReferralSession({
+              bound: { ...real.bound, principalId: "someone-else" },
+              sessionId: real.bound.sessionId,
+              adminSessionId: real.adminIssued.sessionId,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: real.txCall,
+            });
+          },
+        },
+        {
+          name: "expired session with invalid admin bearer token",
+          expectedError: /api:request: HTTP 401/,
+          run: async (real) => {
+            vi.setSystemTime(new Date("2026-12-29T08:08:22.000Z"));
+            real.tokens.api = "bad-admin-bearer-token";
+            return revokeOwnReferralSession({
+              bound: real.bound,
+              sessionId: real.bound.sessionId,
+              adminSessionId: real.adminIssued.sessionId,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: real.txCall,
+            });
+          },
         },
       ];
 
