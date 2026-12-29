@@ -138,6 +138,9 @@ class SupervisorTickRunnerTests(unittest.TestCase):
         self.assertEqual(result.focus_mode, "execution")
         ordered = [
             "migrate_candidate",
+            "poll_workers",
+            "save_runtime_state",
+            "disk_guard",
             "cleanup_worktrees",
             "refresh_chair",
             "queue_chair",
@@ -147,8 +150,7 @@ class SupervisorTickRunnerTests(unittest.TestCase):
             "save_runtime_state",
             "refresh_summary",
         ]
-        positions = [calls.index(name) for name in ordered]
-        self.assertEqual(positions, sorted(positions))
+        self.assertEqual([call for call in calls if call in ordered], ordered)
 
 
 class SupervisorTickPersistenceTests(unittest.TestCase):
