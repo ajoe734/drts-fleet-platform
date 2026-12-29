@@ -202,8 +202,24 @@ jobs:
       - name: Verify this run's approvals, environment and preflightApprovedD2
         env:
           CHECKOUT_SHA: ${{ steps.measured.outputs.candidate }}
-          GH_TOKEN: ${{ github.token }}
-          D2_CONTROL: ${{ secrets.VOICE_AUDIO_D2_CONTROL }}
+          # Read-only environment bindings. No evidence or source selectors in dispatch.
+          GH_TOKEN: ${{ secrets.VOICE_AUDIO_D2_GITHUB_TOKEN }}
+          D2_PLAN_BUCKET: ${{ secrets.VOICE_AUDIO_D2_PLAN_BUCKET }}
+          D2_PLAN_TOKEN: ${{ secrets.VOICE_AUDIO_D2_PLAN_TOKEN }}
+          D2_GRANT_BUCKET: ${{ secrets.VOICE_AUDIO_D2_GRANT_BUCKET }}
+          D2_GRANT_TOKEN: ${{ secrets.VOICE_AUDIO_D2_GRANT_TOKEN }}
+          D2_DEPLOYMENT_BUCKET: ${{ secrets.VOICE_AUDIO_D2_DEPLOYMENT_BUCKET }}
+          D2_DEPLOYMENT_TOKEN: ${{ secrets.VOICE_AUDIO_D2_DEPLOYMENT_TOKEN }}
+          D2_RATES_BUCKET: ${{ secrets.VOICE_AUDIO_D2_RATES_BUCKET }}
+          D2_RATES_TOKEN: ${{ secrets.VOICE_AUDIO_D2_RATES_TOKEN }}
+          D2_ARTIFACTS_BUCKET: ${{ secrets.VOICE_AUDIO_D2_ARTIFACTS_BUCKET }}
+          D2_ARTIFACTS_TOKEN: ${{ secrets.VOICE_AUDIO_D2_ARTIFACTS_TOKEN }}
+          D2_RECORDS_BUCKET: ${{ secrets.VOICE_AUDIO_D2_RECORDS_BUCKET }}
+          D2_RECORDS_TOKEN: ${{ secrets.VOICE_AUDIO_D2_RECORDS_TOKEN }}
+          D2_PINS_BUCKET: ${{ secrets.VOICE_AUDIO_D2_PINS_BUCKET }}
+          D2_PINS_TOKEN: ${{ secrets.VOICE_AUDIO_D2_PINS_TOKEN }}
+          D2_RECEIPTS_BUCKET: ${{ secrets.VOICE_AUDIO_D2_RECEIPTS_BUCKET }}
+          D2_RECEIPTS_TOKEN: ${{ secrets.VOICE_AUDIO_D2_RECEIPTS_TOKEN }}
         run: |
           node controller/tests/e2e/voice-audio/run.mjs --d2-preflight
       - uses: actions/upload-artifact@v4
