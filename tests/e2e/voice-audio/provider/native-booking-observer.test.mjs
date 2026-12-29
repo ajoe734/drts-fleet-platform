@@ -8,6 +8,8 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { after, mock, test } from "node:test";
+import v8 from "node:v8";
+import vm from "node:vm";
 import { scanObjectForDeniedPatterns } from "../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { projectToolExecutionObservation } from "../../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import { observeBookingApi } from "../compose/drive-call.mjs";
@@ -22,6 +24,15 @@ const h = (v) => createHash("sha256").update(v).digest("hex");
 const require = createRequire(import.meta.url);
 const next = () => new Promise((resolve) => setImmediate(resolve));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let cachedGc = null;
+function getGc() {
+  if (typeof globalThis.gc === "function") return globalThis.gc;
+  if (!cachedGc) {
+    v8.setFlagsFromString("--expose-gc");
+    cachedGc = vm.runInNewContext("gc");
+  }
+  return cachedGc;
+}
 
 const CANDIDATE_SHA = "ab".repeat(20);
 const SENSITIVE_TRANSCRIPT = "PRIVATE CALLER TRANSCRIPT SECRET 0912345678";
@@ -443,7 +454,7 @@ async function runScenario(options = {}) {
       await next();
     }
     if (extraBeforeJudge) {
-      await extraBeforeJudge({ parent, child, call, wireId, observer });
+      await extraBeforeJudge({ parent, child, call, sockets, wireId, observer });
       await next();
     }
 
@@ -846,10 +857,59 @@ test("cross-call, reconnect, unattributed frames, pre-open failure, and caller p
     c2.disposeAll();
   }
 
-  // Process-scoped observer sees stray 3rd socket
-  const proc = await runScenario({
+  // F1: process scope is rejected (cannot prove shared ownership in a process),
+  // including attempting Codex's cross-session B-main + A-judge splice.
+  let f1Error = null;
+  const f1Session = await runScenario({
+    useObserver: false,
+    mainTools: false,
+    afterConnect: async () => {
+      try {
+        createNativeBookingObserver({
+          projection,
+          transport,
+          scope: "process",
+        });
+      } catch (error) {
+        f1Error = error;
+      }
+    },
+  });
+  try {
+    assert.equal(f1Error?.code, "invalid_observer_scope");
+  } finally {
+    f1Session.disposeAll();
+  }
+
+  // Binding a second factory to the same observer is also rejected.
+  const singleBind = createNativeBookingObserver({ projection, transport });
+  try {
+    singleBind.wrapTransportFactory(() => {});
+    assert.throws(
+      () => singleBind.wrapTransportFactory(() => {}),
+      (error) => error?.code === "transport_factory_already_bound",
+    );
+  } finally {
+    singleBind.dispose();
+  }
+  const ctorBind = createNativeBookingObserver({
+    projection,
+    transport,
+    transportFactory: () => {},
+  });
+  try {
+    assert.throws(
+      () => ctorBind.wrapTransportFactory(() => {}),
+      (error) => error?.code === "transport_factory_already_bound",
+    );
+  } finally {
+    ctorBind.dispose();
+  }
+
+  // A stray 3rd session opened concurrently does not leak into a factory-scoped observer.
+  const isolated = await runScenario({
     id: "a",
-    observerOptions: { scope: "process" },
+    mainTools: "booking",
     extraBeforeJudge: async () => {
       const straySockets = [];
       const strayFactory = transport.createHostedNativeVoiceTransportFactory(
@@ -880,12 +940,12 @@ test("cross-call, reconnect, unattributed frames, pre-open failure, and caller p
     },
   });
   try {
-    await assertRejectsCode(
-      () => proc.observer.judge(proc.judgeInputs),
-      "unbounded_connections",
-    );
+    const sum = await isolated.observer.judge(isolated.judgeInputs);
+    assert.equal(sum.counts.connections, 2);
+    assert.equal(sum.calls.length, 3);
+    assert.equal(sum.liveAuthorized, false);
   } finally {
-    proc.disposeAll();
+    isolated.disposeAll();
   }
 
   // Reconnect (3rd socket on same wrapped factory)
@@ -925,13 +985,12 @@ test("cross-call, reconnect, unattributed frames, pre-open failure, and caller p
   const unattr = createNativeBookingObserver({
     projection,
     transport,
-    scope: "process",
+    scope: "factory",
   });
   try {
-    const hook = projection.createNativeProviderProjection(
-      "gemini_vertex",
-      () => {},
-    );
+    const hook = unattr.wrapTransportFactory(() =>
+      projection.createNativeProviderProjection("gemini_vertex", () => {}),
+    )();
     hook("sent", JSON.stringify({ setup: {} }));
     assert.ok(unattr.stats().failures >= 1);
     await assertRejectsCode(
@@ -1714,4 +1773,530 @@ test("invalid limits rejected and systemInstruction.parts index is preserved", a
     projection.createNativeProviderProjection,
     ORIGINAL_CREATE_PROJECTION,
   );
+});
+
+test("F2: pending, failed, and unhooked connection attempts fail closed before judge", async () => {
+  // Exact Codex F2 repro: mainTools:"booking", call.reconnect() leaves 3rd socket
+  // at readyState=0, judge() called before call.terminate().
+  const pendingReconn = await runScenario({
+    mainTools: "booking",
+    extraBeforeJudge: async ({ call, sockets }) => {
+      call.reconnect().catch(() => {});
+      await next();
+      assert.equal(sockets.length, 3);
+      assert.equal(sockets[2].readyState, 0);
+    },
+  });
+  try {
+    const st = pendingReconn.observer.stats();
+    assert.equal(st.attempts, 3);
+    assert.equal(st.pendingAttempts, 1);
+    await assertRejectsCode(
+      () => pendingReconn.observer.judge(pendingReconn.judgeInputs),
+      "incomplete_observation",
+    );
+  } finally {
+    pendingReconn.disposeAll();
+  }
+
+  // Failed reconnect where factory throws synchronously preserves error & fails closed.
+  const failedReconn = createNativeBookingObserver({ projection, transport });
+  try {
+    let calls = 0;
+    const wrapped = failedReconn.wrapTransportFactory(() => {
+      calls += 1;
+      throw new Error("factory_refused");
+    });
+    assert.throws(() => wrapped("wss://synthetic", {}), /factory_refused/u);
+    assert.equal(calls, 1);
+    assert.ok(failedReconn.stats().failures >= 1);
+  } finally {
+    failedReconn.dispose();
+  }
+
+  // Factory returning a transport without creating a projection hook fails closed.
+  const unhooked = createNativeBookingObserver({ projection, transport });
+  try {
+    const wrapped = unhooked.wrapTransportFactory(() => ({}));
+    wrapped("wss://synthetic", {});
+    assert.ok(unhooked.stats().failures >= 1);
+  } finally {
+    unhooked.dispose();
+  }
+
+  // Exceeding maxConnections at hook creation records failure immediately.
+  const overAttempt = createNativeBookingObserver({
+    projection,
+    transport,
+    limits: { maxConnections: 2 },
+  });
+  try {
+    const wrapped = overAttempt.wrapTransportFactory(() =>
+      projection.createNativeProviderProjection("gemini_vertex", () => {}),
+    );
+    wrapped("wss://synthetic", {});
+    wrapped("wss://synthetic", {});
+    assert.equal(overAttempt.stats().failures, 0);
+    wrapped("wss://synthetic", {});
+    assert.ok(overAttempt.stats().failures >= 1);
+    assert.equal(overAttempt.stats().attempts, 3);
+  } finally {
+    overAttempt.dispose();
+  }
+  assert.equal(
+    projection.createNativeProviderProjection,
+    ORIGINAL_CREATE_PROJECTION,
+  );
+});
+
+test("F3: normal close passes; error termination and clock/collection failures fail closed without leaking errors", async () => {
+  // Normal mainTools:"booking" + parent.close() keeps 2 connections, 3 calls, 10 events.
+  const normalClose = await runScenario({
+    mainTools: "booking",
+    extraBeforeJudge: ({ parent }) => {
+      parent.close();
+    },
+  });
+  try {
+    assert.equal(normalClose.observer.stats().failures, 0);
+    const sum = await normalClose.observer.judge(normalClose.judgeInputs);
+    assert.equal(sum.counts.connections, 2);
+    assert.equal(sum.calls.length, 3);
+    assert.equal(sum.counts.events, 10);
+    assert.equal(sum.liveAuthorized, false);
+    assert.equal(sum.livePasses, 0);
+  } finally {
+    normalClose.disposeAll();
+  }
+
+  // Exact Codex F3a repro: parent.dispatchEvent(new Event("error"))
+  const terms = [];
+  const unsub = transport.subscribeNativeProviderObservation((ev) => {
+    if (ev.event_type === "provider_disconnected") terms.push(ev.termination);
+  });
+  const errored = await runScenario({
+    mainTools: "booking",
+    extraBeforeJudge: ({ parent }) => {
+      parent.dispatchEvent(new Event("error"));
+    },
+  });
+  try {
+    assert.ok(terms.includes("error"));
+    const st = errored.observer.stats();
+    assert.equal(st.events, 10);
+    assert.ok(st.failures >= 1);
+    await assertRejectsCode(
+      () => errored.observer.judge(errored.judgeInputs),
+      "incomplete_observation",
+    );
+  } finally {
+    unsub();
+    errored.disposeAll();
+  }
+
+  // Exact Codex F3b repro: nowMs throws only during parent.close() callback.
+  for (const thrownValue of [
+    new Error("PRIVATE_CLOCK_SECRET_ERR"),
+    Object.create(null),
+  ]) {
+    let throwOnClose = false;
+    let tick = 0;
+    const throwingClock = await runScenario({
+      mainTools: "booking",
+      observerOptions: {
+        nowMs: () => {
+          tick += 1;
+          if (throwOnClose) throw thrownValue;
+          return sessionTimeMs + tick;
+        },
+      },
+      extraBeforeJudge: ({ parent }) => {
+        throwOnClose = true;
+        parent.close();
+        throwOnClose = false;
+      },
+    });
+    try {
+      const st = throwingClock.observer.stats();
+      assert.equal(st.events, 9);
+      assert.ok(st.failures >= 1);
+      await assert.rejects(
+        () => throwingClock.observer.judge(throwingClock.judgeInputs),
+        (error) => {
+          assert.equal(error?.code, "incomplete_observation");
+          assert.ok(!String(error?.message).includes("PRIVATE_CLOCK_SECRET_ERR"));
+          return true;
+        },
+      );
+    } finally {
+      throwingClock.disposeAll();
+    }
+  }
+
+  // Invalid clock timestamps on onEvent / onSession fail closed.
+  for (const badTs of [NaN, -1, -0, 1.5, Infinity, "123", undefined]) {
+    let emitBad = false;
+    let tick = 0;
+    const badClock = await runScenario({
+      mainTools: "booking",
+      observerOptions: {
+        nowMs: () => {
+          tick += 1;
+          if (emitBad) return badTs;
+          return sessionTimeMs + tick;
+        },
+      },
+      extraBeforeJudge: ({ parent }) => {
+        emitBad = true;
+        parent.close();
+        emitBad = false;
+      },
+    });
+    try {
+      assert.ok(badClock.observer.stats().failures >= 1);
+      await assertRejectsCode(
+        () => badClock.observer.judge(badClock.judgeInputs),
+        "incomplete_observation",
+      );
+    } finally {
+      badClock.disposeAll();
+    }
+  }
+
+  // Invalid clock timestamp during session acknowledgement fails closed too.
+  let badOnSession = false;
+  let sTick = 0;
+  const badSessionClock = await runScenario({
+    observerOptions: {
+      nowMs: () => {
+        sTick += 1;
+        return badOnSession ? -1 : sessionTimeMs + sTick;
+      },
+    },
+    afterConnect: () => {
+      badOnSession = true;
+    },
+  });
+  try {
+    badOnSession = false;
+    assert.ok(badSessionClock.observer.stats().failures >= 1);
+    await assertRejectsCode(
+      () => badSessionClock.observer.judge(badSessionClock.judgeInputs),
+      "incomplete_observation",
+    );
+  } finally {
+    badSessionClock.disposeAll();
+  }
+});
+
+test("F4: open sockets do not retain raw frames or observers after dispose, completion, failure, timeout, or abort; sibling subscriber stays alive", async () => {
+  const gc = getGc();
+  const openSockets = [];
+  const openTransports = [];
+
+  function createOpenWrappedTransport(observer) {
+    const base = transport.createHostedNativeVoiceTransportFactory(
+      target,
+      {
+        expiresAt: Date.now() + 60_000,
+        signal: new AbortController().signal,
+        allowsTarget: () => true,
+      },
+      makeSocketClass(openSockets),
+      async () => "us-central1",
+    );
+    const t = observer.wrapTransportFactory(base)(
+      transport.hostedNativeVoiceEndpoint(target),
+      { Authorization: "Bearer synthetic" },
+    );
+    openTransports.push(t);
+    const sock = openSockets.at(-1);
+    sock.open();
+    return sock;
+  }
+
+  function pumpLargeFrame(sock) {
+    sock.frameRaw(
+      JSON.stringify({
+        serverContent: { inputTranscription: { text: "X".repeat(450_000) } },
+      }),
+    );
+  }
+
+  async function settleGc() {
+    for (let i = 0; i < 4; i += 1) {
+      await next();
+      gc();
+    }
+  }
+
+  try {
+    // Warm up once before measuring heap delta.
+    {
+      const warmObs = createNativeBookingObserver({
+        projection,
+        transport,
+        limits: { maxTotalBytes: 100 },
+      });
+      const sock = createOpenWrappedTransport(warmObs);
+      pumpLargeFrame(sock);
+      warmObs.dispose();
+    }
+    await settleGc();
+    const heapBefore = process.memoryUsage().heapUsed;
+
+    // Exact Codex F4 repro: 12 independent wrapped hosted transports, dispose
+    // while keeping every socket/transport open, check retainedBytes and heap.
+    const collectorRefs = [];
+    function runOneDisposed(i) {
+      const sentinel = { marker: i };
+      collectorRefs.push(new WeakRef(sentinel));
+      const obs = createNativeBookingObserver({
+        projection,
+        transport,
+        limits: { maxTotalBytes: 100 },
+        nowMs: () => {
+          void sentinel.marker;
+          return sessionTimeMs;
+        },
+      });
+      const sock = createOpenWrappedTransport(obs);
+      pumpLargeFrame(sock);
+      assert.equal(obs.stats().retainedBytes, 0);
+      obs.dispose();
+    }
+    for (let i = 0; i < 12; i += 1) {
+      runOneDisposed(i);
+    }
+    await settleGc();
+    const heapAfter = process.memoryUsage().heapUsed;
+    const heapDelta = heapAfter - heapBefore;
+    assert.ok(
+      heapDelta < 2_000_000,
+      `expected open sockets not to retain ~5.4MB raw frames, got heapDelta=${heapDelta}`,
+    );
+    assert.equal(
+      collectorRefs.filter((r) => r.deref() !== undefined).length,
+      0,
+      "disposed observer closures must be collectible even while sockets remain open",
+    );
+
+    // Timeout and abort also detach observers and clear raw frames on open sockets.
+    const abortCtrl = new AbortController();
+    const abortObs = createNativeBookingObserver({
+      projection,
+      transport,
+      signal: abortCtrl.signal,
+      limits: { maxTotalBytes: 100 },
+    });
+    const abortSock = createOpenWrappedTransport(abortObs);
+    pumpLargeFrame(abortSock);
+    abortCtrl.abort();
+    assert.equal(abortObs.stats().disposed, true);
+    assert.equal(abortObs.stats().retainedBytes, 0);
+
+    const timeoutObs = createNativeBookingObserver({
+      projection,
+      transport,
+      timeoutMs: 25,
+      limits: { maxTotalBytes: 100 },
+    });
+    const timeoutSock = createOpenWrappedTransport(timeoutObs);
+    pumpLargeFrame(timeoutSock);
+    await sleep(60);
+    assert.equal(timeoutObs.stats().disposed, true);
+    assert.equal(timeoutObs.stats().retainedBytes, 0);
+
+    // Completion and failure paths also leave zero retained bytes and keep
+    // open sockets clear.
+    const okRun = await runScenario({ mainTools: "booking" });
+    await okRun.observer.judge(okRun.judgeInputs);
+    assert.equal(okRun.observer.stats().retainedBytes, 0);
+    assert.equal(okRun.parent.readyState, 1);
+    okRun.disposeAll();
+
+    const failRun = await runScenario({ approvedProvider: "openai_realtime" });
+    await assertRejectsCode(
+      () => failRun.observer.judge(failRun.judgeInputs),
+      "openai_transcription_unproven",
+    );
+    assert.equal(failRun.observer.stats().retainedBytes, 0);
+    failRun.disposeAll();
+
+    // Surviving sibling subscriber stays intact after observer.dispose(),
+    // receives output_sha256 & tool_choice, and still does not retain raw frames.
+    const siblingEvents = [];
+    const siblingSessions = [];
+    const unsubSibling = transport.subscribeNativeProviderObservation(
+      (ev) => siblingEvents.push(ev),
+      (sess) => siblingSessions.push(sess),
+    );
+    try {
+      const siblingSockets = [];
+      const obs = createNativeBookingObserver({
+        projection,
+        transport,
+        limits: { maxTotalBytes: 100 },
+      });
+      const base = transport.createHostedNativeVoiceTransportFactory(
+        target,
+        {
+          expiresAt: Date.now() + 60_000,
+          signal: new AbortController().signal,
+          allowsTarget: () => true,
+        },
+        makeSocketClass(siblingSockets),
+        async () => "us-central1",
+      );
+      const t = obs.wrapTransportFactory(base)(
+        transport.hostedNativeVoiceEndpoint(target),
+        { Authorization: "Bearer synthetic" },
+      );
+      openTransports.push(t);
+      const sock = siblingSockets[0];
+      openSockets.push(sock);
+      sock.open();
+      pumpLargeFrame(sock);
+      obs.dispose();
+
+      // Send setup, setupComplete, toolCall, and toolResponse AFTER dispose.
+      const modelPath = `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`;
+      t.send(
+        JSON.stringify({
+          setup: {
+            model: modelPath,
+            systemInstruction: { parts: [{ text: "sibling test" }] },
+            tools: [
+              {
+                functionDeclarations: [
+                  {
+                    name: "respond_to_confirmation",
+                    description: "test",
+                    parametersJsonSchema: { type: "object" },
+                  },
+                ],
+              },
+            ],
+            toolConfig: { functionCallingConfig: { mode: "AUTO" } },
+          },
+        }),
+      );
+      sock.frame({ setupComplete: {} });
+      sock.frame({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "sib-call-1",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "p", decision: "confirm" },
+            },
+          ],
+        },
+      });
+      const responsePayload = { tool: "respond_to_confirmation", outcome: "ok" };
+      t.send(
+        JSON.stringify({
+          toolResponse: {
+            functionResponses: [
+              {
+                id: "sib-call-1",
+                name: "respond_to_confirmation",
+                response: responsePayload,
+              },
+            ],
+          },
+        }),
+      );
+      for (let i = 0; i < 6; i += 1) pumpLargeFrame(sock);
+
+      assert.equal(siblingSessions.length, 1);
+      assert.equal(siblingSessions[0].tool_choice, "auto");
+      const sentEv = siblingEvents.find((e) => e.event_type === "tool_result_sent");
+      assert.ok(sentEv);
+      assert.equal(sentEv.output_sha256, h(JSON.stringify(responsePayload)));
+    } finally {
+      unsubSibling();
+    }
+  } finally {
+    for (const s of openSockets) s.close();
+    openTransports.length = 0;
+  }
+  assert.equal(
+    projection.createNativeProviderProjection,
+    ORIGINAL_CREATE_PROJECTION,
+  );
+});
+
+test("F5: judge rejects immediately on abort, timeout, or dispose while awaiting any external observer", async () => {
+  const sources = ["observeSlot", "observeReadback", "observeApi", "apiObserver"];
+  const modes = [
+    ["abort", "observer_aborted"],
+    ["timeout", "observer_timed_out"],
+    ["dispose", "observer_disposed"],
+  ];
+
+  for (const source of sources) {
+    for (const [mode, expectedCode] of modes) {
+      const controller = mode === "abort" ? new AbortController() : null;
+      const observerOptions =
+        mode === "abort"
+          ? { signal: controller.signal }
+          : mode === "timeout"
+            ? { timeoutMs: 60 }
+            : {};
+      const s = await runScenario({ observerOptions });
+      let settleExternal;
+      const pendingPromise = new Promise((resolve, reject) => {
+        settleExternal = { resolve, reject };
+      });
+      const inputs = { ...s.judgeInputs };
+      if (source === "apiObserver") {
+        delete inputs.observeApi;
+        inputs.apiObserver = { readonly: () => pendingPromise };
+      } else {
+        inputs[source] = () => pendingPromise;
+      }
+
+      try {
+        let settled = false;
+        let rejection = null;
+        const startedAt = Date.now();
+        const jp = s.observer.judge(inputs).then(
+          () => {
+            settled = true;
+          },
+          (error) => {
+            settled = true;
+            rejection = error;
+          },
+        );
+        await next();
+        if (mode === "abort") controller.abort();
+        else if (mode === "dispose") s.observer.dispose();
+
+        await Promise.race([jp, sleep(300)]);
+        const elapsedMs = Date.now() - startedAt;
+        assert.equal(
+          settled,
+          true,
+          `${source}/${mode} must settle without waiting for external promise`,
+        );
+        assert.equal(rejection?.code, expectedCode);
+        assert.ok(elapsedMs < 300, `${source}/${mode} took ${elapsedMs}ms`);
+        const st = s.observer.stats();
+        assert.equal(st.disposed, true);
+        assert.equal(st.retainedBytes, 0);
+        assert.equal(
+          projection.createNativeProviderProjection,
+          ORIGINAL_CREATE_PROJECTION,
+        );
+
+        // Settle dangling promise after judge rejection; must not throw unhandled.
+        settleExternal.reject(new Error("late_external_failure"));
+        await next();
+      } finally {
+        s.disposeAll();
+      }
+    }
+  }
 });

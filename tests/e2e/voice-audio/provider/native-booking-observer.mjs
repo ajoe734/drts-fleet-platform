@@ -43,8 +43,9 @@ export class NativeBookingObserverError extends Error {
   }
 }
 
+const CLEAR_RAW_FRAME = Symbol("clear_raw_frame");
 const installedByProjection = new WeakMap();
-let activeFactoryObserver = null;
+let activeFactoryContext = null;
 
 function validateLimits(overrides) {
   if (overrides !== undefined && !isObject(overrides)) {
@@ -209,72 +210,92 @@ function getOrInstallProjectionState(projection) {
   if (state) return state;
 
   const original = projection.createNativeProviderProjection;
-  const shim = { createNativeProviderProjection: original };
+  // Shim before extendProjection so sending CLEAR_RAW_FRAME clears
+  // extendProjection's closure-held `text` variable without invoking `original`.
+  const shim = {
+    createNativeProviderProjection: (provider, observe, observeSession) => {
+      const rawHook = original(provider, observe, observeSession);
+      return (phase, data) => {
+        if (phase === CLEAR_RAW_FRAME) return;
+        return rawHook(phase, data);
+      };
+    },
+  };
   extendProjection(shim);
   const extended = shim.createNativeProviderProjection;
   const activeObservers = new Set();
 
   const dispatcher = (provider, observe, observeSession) => {
-    const targets = [];
-    if (
-      activeFactoryObserver &&
-      activeObservers.has(activeFactoryObserver) &&
-      activeFactoryObserver.isActive()
-    ) {
-      targets.push(activeFactoryObserver);
-    }
-    for (const observer of activeObservers) {
-      if (observer.scope === "process" && observer.isActive()) {
-        if (!targets.includes(observer)) targets.push(observer);
-      }
-    }
-    if (targets.length === 0) {
+    const ctx = activeFactoryContext;
+    const target =
+      ctx && activeObservers.has(ctx.observer) && ctx.observer.isActive()
+        ? ctx.observer
+        : null;
+    if (!target) {
       return original(provider, observe, observeSession);
+    }
+
+    ctx.factoryCall.hookCount += 1;
+    const attempt = target.registerAttempt();
+    // Hold the observer behind a clearable box so dispose() severs strong
+    // references from still-open sockets back to the observer.
+    const targetBox = { observer: attempt ? target : null };
+    if (attempt) {
+      target.registerDetach(() => {
+        targetBox.observer = null;
+      });
     }
 
     let connectionSha256 = null;
     let disconnected = false;
     let preOpenFailureRecorded = false;
+    let abnormalTerminationRecorded = false;
 
-    const recordAll = (code) => {
-      for (const observer of targets) observer.recordFailure(code);
+    const recordFailure = (code) => {
+      targetBox.observer?.recordFailure(code);
     };
 
     const wrappedObserve = (event) => {
       try {
-        if (event?.event_type === "provider_connected") {
-          const id = event.connection_sha256;
-          if (!isNonEmptyString(id)) {
-            recordAll("missing_connection_digest");
-          } else if (connectionSha256 !== null && connectionSha256 !== id) {
-            recordAll("conflicting_connection_digest");
-          } else {
-            connectionSha256 = id;
-            for (const observer of targets) observer.registerConnection(id);
-          }
-        } else if (event?.event_type === "provider_disconnected") {
-          disconnected = true;
-          const id = event.connection_sha256;
-          if (connectionSha256 === null) {
-            if (isNonEmptyString(id)) {
+        const active = targetBox.observer;
+        if (active && active.isActive()) {
+          if (event?.event_type === "provider_connected") {
+            const id = event.connection_sha256;
+            if (!isNonEmptyString(id)) {
+              recordFailure("missing_connection_digest");
+            } else if (connectionSha256 !== null && connectionSha256 !== id) {
+              recordFailure("conflicting_connection_digest");
+            } else {
               connectionSha256 = id;
-              for (const observer of targets) observer.registerConnection(id);
+              active.registerConnection(id, attempt);
             }
-            if (!preOpenFailureRecorded) {
-              preOpenFailureRecorded = true;
-              recordAll("connection_closed_before_open");
+          } else if (event?.event_type === "provider_disconnected") {
+            disconnected = true;
+            const id = event.connection_sha256;
+            if (connectionSha256 === null) {
+              if (isNonEmptyString(id)) {
+                connectionSha256 = id;
+                active.registerConnection(id, attempt);
+              }
+              if (!preOpenFailureRecorded) {
+                preOpenFailureRecorded = true;
+                recordFailure("connection_closed_before_open");
+              }
+            } else if (id !== connectionSha256) {
+              recordFailure("mismatched_event_connection");
             }
-          } else if (id !== connectionSha256) {
-            recordAll("mismatched_event_connection");
+            if (event.termination !== "close" && !abnormalTerminationRecorded) {
+              abnormalTerminationRecorded = true;
+              active.recordAbnormalTermination(connectionSha256);
+            }
+          } else if (connectionSha256 === null) {
+            recordFailure("event_before_connection_open");
+          } else if (event?.connection_sha256 !== connectionSha256) {
+            recordFailure("mismatched_event_connection");
           }
-        } else if (
-          connectionSha256 !== null &&
-          event?.connection_sha256 !== connectionSha256
-        ) {
-          recordAll("mismatched_event_connection");
         }
       } catch {
-        recordAll("wire_capture_error");
+        recordFailure("wire_capture_error");
       }
       return observe(event);
     };
@@ -282,31 +303,43 @@ function getOrInstallProjectionState(projection) {
     const innerHook = extended(provider, wrappedObserve, observeSession);
 
     return (phase, data) => {
+      const active = targetBox.observer;
       if (phase === "sent" || phase === "message") {
         try {
-          if (connectionSha256 === null) {
-            recordAll("unattributed_wire_frame");
-          } else {
-            if (disconnected) {
-              recordAll("frame_after_disconnect");
-            }
-            for (const observer of targets) {
-              observer.recordWireFrame(connectionSha256, phase, data);
+          if (active && active.isActive()) {
+            if (connectionSha256 === null) {
+              recordFailure("unattributed_wire_frame");
+            } else {
+              if (disconnected) {
+                recordFailure("frame_after_disconnect");
+              }
+              active.recordWireFrame(connectionSha256, phase, data);
             }
           }
         } catch {
-          recordAll("wire_capture_error");
+          recordFailure("wire_capture_error");
         }
-        return innerHook(phase, data);
+        try {
+          return innerHook(phase, data);
+        } finally {
+          innerHook(CLEAR_RAW_FRAME, undefined);
+        }
       }
-      const result = innerHook(phase, data);
-      if (
-        (phase === "close" || phase === "error") &&
-        connectionSha256 === null &&
-        !preOpenFailureRecorded
-      ) {
-        preOpenFailureRecorded = true;
-        recordAll("connection_closed_before_open");
+      let result;
+      try {
+        result = innerHook(phase, data);
+      } finally {
+        innerHook(CLEAR_RAW_FRAME, undefined);
+      }
+      if (active && active.isActive() && (phase === "close" || phase === "error")) {
+        if (connectionSha256 === null && !preOpenFailureRecorded) {
+          preOpenFailureRecorded = true;
+          recordFailure("connection_closed_before_open");
+        }
+        if (phase === "error" && !abnormalTerminationRecorded) {
+          abnormalTerminationRecorded = true;
+          active.recordAbnormalTermination(connectionSha256);
+        }
       }
       return result;
     };
@@ -393,13 +426,11 @@ export function createNativeBookingObserver(options = {}) {
   ) {
     throw new NativeBookingObserverError("missing_transport_module");
   }
-  if (scope !== "factory" && scope !== "process") {
+  if (scope !== "factory") {
     throw new NativeBookingObserverError("invalid_observer_scope");
   }
-  if (transportFactory !== undefined) {
-    if (scope !== "factory" || typeof transportFactory !== "function") {
-      throw new NativeBookingObserverError("invalid_transport_factory");
-    }
+  if (transportFactory !== undefined && typeof transportFactory !== "function") {
+    throw new NativeBookingObserverError("invalid_transport_factory");
   }
   if (
     timeoutMs !== undefined &&
@@ -414,14 +445,21 @@ export function createNativeBookingObserver(options = {}) {
   const limits = validateLimits(rawLimits);
 
   let disposed = false;
+  let judging = false;
+  let factoryBound = false;
   let terminatedReason = null;
   let retainedBytes = 0;
+  let totalAttempts = 0;
   let timer;
   let unsubscribe;
   let state;
 
   const ownedConnections = new Set();
   const wireByConnection = new Map();
+  const pendingAttempts = new Set();
+  const abnormalConnections = new Set();
+  const detachCallbacks = new Set();
+  const terminationWaiters = new Set();
   const events = [];
   const sessions = [];
   const failures = [];
@@ -435,8 +473,34 @@ export function createNativeBookingObserver(options = {}) {
     }
   };
 
-  const registerConnection = (connectionSha256) => {
+  const registerDetach = (fn) => {
+    if (isActive()) detachCallbacks.add(fn);
+  };
+
+  const registerAttempt = () => {
+    if (!isActive()) return null;
+    totalAttempts += 1;
+    if (totalAttempts > limits.maxConnections) {
+      recordFailure("connection_limit_exceeded");
+      return null;
+    }
+    const token = Symbol("connection_attempt");
+    pendingAttempts.add(token);
+    return token;
+  };
+
+  const recordAbnormalTermination = (connectionSha256) => {
+    if (!isActive()) return;
+    if (isNonEmptyString(connectionSha256)) {
+      if (abnormalConnections.has(connectionSha256)) return;
+      abnormalConnections.add(connectionSha256);
+    }
+    recordFailure("abnormal_connection_termination");
+  };
+
+  const registerConnection = (connectionSha256, attemptToken) => {
     if (!isActive() || !isNonEmptyString(connectionSha256)) return;
+    if (attemptToken) pendingAttempts.delete(attemptToken);
     if (ownedConnections.has(connectionSha256)) return;
     if (ownedConnections.size >= limits.maxConnections) {
       recordFailure("connection_limit_exceeded");
@@ -487,32 +551,60 @@ export function createNativeBookingObserver(options = {}) {
     else rec.received.push(frame);
   };
 
+  const readClockMs = () => {
+    let atMs;
+    try {
+      atMs = nowMs();
+    } catch {
+      // Never read, convert, or retain whatever the clock threw.
+      recordFailure("run_clock_threw");
+      return null;
+    }
+    if (!Number.isSafeInteger(atMs) || Object.is(atMs, -0) || atMs < 0) {
+      recordFailure("invalid_run_clock_timestamp");
+      return null;
+    }
+    return atMs;
+  };
+
   const onEvent = (event) => {
-    if (!isActive()) return;
-    const id = event?.connection_sha256;
-    if (!ownedConnections.has(id)) {
-      if (scope === "factory") return;
-      recordFailure("unhooked_connection_event");
+    try {
+      if (!isActive()) return;
+      const id = event?.connection_sha256;
+      if (!ownedConnections.has(id)) return;
+      if (
+        event.event_type === "provider_disconnected" &&
+        event.termination !== "close"
+      ) {
+        recordAbnormalTermination(id);
+      }
+      if (events.length >= limits.maxEvents) {
+        recordFailure("event_limit_exceeded");
+        return;
+      }
+      const atMs = readClockMs();
+      if (atMs === null) return;
+      events.push({ ...event, at_ms: atMs });
+    } catch {
+      recordFailure("observation_collection_error");
     }
-    if (events.length >= limits.maxEvents) {
-      recordFailure("event_limit_exceeded");
-      return;
-    }
-    events.push({ ...event, at_ms: nowMs() });
   };
 
   const onSession = (session) => {
-    if (!isActive()) return;
-    const id = session?.connection_sha256;
-    if (!ownedConnections.has(id)) {
-      if (scope === "factory") return;
-      recordFailure("unhooked_connection_session");
+    try {
+      if (!isActive()) return;
+      const id = session?.connection_sha256;
+      if (!ownedConnections.has(id)) return;
+      if (sessions.length >= limits.maxSessions) {
+        recordFailure("session_limit_exceeded");
+        return;
+      }
+      const atMs = readClockMs();
+      if (atMs === null) return;
+      sessions.push({ ...session, at_ms: atMs });
+    } catch {
+      recordFailure("observation_collection_error");
     }
-    if (sessions.length >= limits.maxSessions) {
-      recordFailure("session_limit_exceeded");
-      return;
-    }
-    sessions.push({ ...session, at_ms: nowMs() });
   };
 
   const onAbort = () => {
@@ -542,37 +634,71 @@ export function createNativeBookingObserver(options = {}) {
       releaseProjectionState(projection, state, handle);
       state = undefined;
     }
+    for (const detach of detachCallbacks) detach();
+    detachCallbacks.clear();
     events.length = 0;
     sessions.length = 0;
     failures.length = 0;
     wireByConnection.clear();
     ownedConnections.clear();
+    pendingAttempts.clear();
+    abnormalConnections.clear();
+    totalAttempts = 0;
     retainedBytes = 0;
+    const err = new NativeBookingObserverError(
+      terminatedReason ?? "observer_disposed",
+    );
+    for (const reject of terminationWaiters) {
+      reject(err);
+    }
+    terminationWaiters.clear();
   }
 
   const handle = {
     scope,
     isActive,
     recordFailure,
+    registerDetach,
+    registerAttempt,
+    recordAbnormalTermination,
     registerConnection,
     recordWireFrame,
   };
 
   function wrapTransportFactory(baseFactory) {
-    if (scope !== "factory" || typeof baseFactory !== "function") {
+    if (typeof baseFactory !== "function") {
       throw new NativeBookingObserverError("invalid_transport_factory");
     }
+    if (factoryBound) {
+      throw new NativeBookingObserverError("transport_factory_already_bound");
+    }
+    factoryBound = true;
     return (url, headers) => {
       if (!isActive()) return baseFactory(url, headers);
-      const previous = activeFactoryObserver;
-      activeFactoryObserver = handle;
+      const factoryCall = { hookCount: 0 };
+      const previous = activeFactoryContext;
+      activeFactoryContext = { observer: handle, factoryCall };
       try {
-        return baseFactory(url, headers);
+        const result = baseFactory(url, headers);
+        if (factoryCall.hookCount === 0) {
+          recordFailure("unhooked_transport_attempt");
+        } else if (factoryCall.hookCount > 1) {
+          recordFailure("multiple_hooks_per_transport");
+        }
+        return result;
+      } catch (error) {
+        recordFailure("transport_creation_failed");
+        throw error;
       } finally {
-        activeFactoryObserver = previous;
+        activeFactoryContext = previous;
       }
     };
   }
+
+  const wrappedTransportFactory =
+    transportFactory !== undefined
+      ? wrapTransportFactory(transportFactory)
+      : undefined;
 
   if (signal?.aborted) {
     terminatedReason = "observer_aborted";
@@ -608,7 +734,29 @@ export function createNativeBookingObserver(options = {}) {
     }
   }
 
+  async function awaitWhileLive(invoke) {
+    assertLiveState();
+    let onTerminate;
+    const terminated = new Promise((_, reject) => {
+      onTerminate = reject;
+      terminationWaiters.add(reject);
+    });
+    terminated.catch(() => {});
+    try {
+      const sourcePromise = Promise.resolve(invoke());
+      // Prevent late unhandled rejections if abort/timeout settles first.
+      sourcePromise.catch(() => {});
+      return await Promise.race([sourcePromise, terminated]);
+    } finally {
+      terminationWaiters.delete(onTerminate);
+    }
+  }
+
   async function judge(inputs) {
+    if (judging) {
+      throw new NativeBookingObserverError("observer_judge_in_progress");
+    }
+    judging = true;
     try {
       assertLiveState();
       if (!isObject(inputs)) {
@@ -637,9 +785,11 @@ export function createNativeBookingObserver(options = {}) {
         );
       }
 
-      const readback = await inputs.observeReadback({
-        voiceSessionId: inputs.voiceSessionId,
-      });
+      const readback = await awaitWhileLive(() =>
+        inputs.observeReadback({
+          voiceSessionId: inputs.voiceSessionId,
+        }),
+      );
       assertLiveState();
       if (!hasValidReadback(readback)) {
         throw new NativeBookingObserverError(
@@ -647,19 +797,29 @@ export function createNativeBookingObserver(options = {}) {
         );
       }
 
-      const apiObserved = hasApiObserver
-        ? await inputs.apiObserver.readonly()
-        : await inputs.observeApi({ voiceSessionId: inputs.voiceSessionId });
+      const apiObserved = await awaitWhileLive(() =>
+        hasApiObserver
+          ? inputs.apiObserver.readonly()
+          : inputs.observeApi({ voiceSessionId: inputs.voiceSessionId }),
+      );
       assertLiveState();
       const { api, exchanges } = normalizeApiObservation(apiObserved);
 
-      const slot = await inputs.observeSlot({
-        voiceSessionId: inputs.voiceSessionId,
-        armed: readback.armed,
-      });
+      const slot = await awaitWhileLive(() =>
+        inputs.observeSlot({
+          voiceSessionId: inputs.voiceSessionId,
+          armed: readback.armed,
+        }),
+      );
       assertLiveState();
       if (!isObject(slot)) {
         throw new NativeBookingObserverError("missing_independent_db_observer");
+      }
+
+      if (pendingAttempts.size > 0) {
+        recordFailure("pending_connection_attempt");
+      } else if (totalAttempts !== ownedConnections.size) {
+        recordFailure("unopened_connection_attempt");
       }
 
       const observation = {
@@ -726,6 +886,7 @@ export function createNativeBookingObserver(options = {}) {
         }),
       });
     } finally {
+      judging = false;
       dispose();
     }
   }
@@ -742,6 +903,8 @@ export function createNativeBookingObserver(options = {}) {
       disposed,
       terminatedReason,
       scope,
+      attempts: totalAttempts,
+      pendingAttempts: pendingAttempts.size,
       connections: ownedConnections.size,
       events: events.length,
       sessions: sessions.length,
@@ -755,8 +918,8 @@ export function createNativeBookingObserver(options = {}) {
   return Object.freeze({
     scope,
     limits,
-    ...(transportFactory !== undefined
-      ? { transportFactory: wrapTransportFactory(transportFactory) }
+    ...(wrappedTransportFactory !== undefined
+      ? { transportFactory: wrappedTransportFactory }
       : {}),
     wrapTransportFactory,
     judge,
