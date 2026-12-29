@@ -565,7 +565,7 @@ export class StasisCallController extends EventEmitter {
   private draining = false;
   private stopped = false;
   private eventsCutOff = false;
-  private eventOutages = 0;
+  private eventGaps = 0;
   private callArrivalSeq = 0;
   private pendingDrainOperations = 0;
   /** By the identity of the caller: the next one can have the same id. */
@@ -2001,7 +2001,7 @@ export class StasisCallController extends EventEmitter {
    * handshake must not be passed on. */
   confirmMediaEnds(connectionId: string): Promise<boolean> | undefined {
     const setup = this.unconfirmedSetup(connectionId);
-    if (!setup || setup.call.mediaStartConsumed) return undefined;
+    if (!setup) return undefined;
     const { call, leg } = setup;
     return (async () => {
       if (await this.areBothEndsCurrent(call, leg)) return true;
@@ -3824,13 +3824,13 @@ export class StasisCallController extends EventEmitter {
           open.requests.some((request) => request.call !== call),
       );
     if (this.ariClient.getChannel) {
-      const outages = this.eventOutages;
+      const gaps = this.eventGaps;
       const answer = await this.isChannelPresent([media], true).catch(
         (error: unknown) =>
           error instanceof OvertakenReadbackError ? "overtaken" : "unreadable",
       );
       this.learnExternalMediaTime(media, call);
-      if (answer === true) this.settleDoubt(media, outages);
+      if (answer === true) this.settleDoubt(media, gaps);
       if (answer === false) this.setExternalMediaRelease(media, "gone");
       if (answer === "overtaken") return false;
       if (
@@ -4684,11 +4684,11 @@ export class StasisCallController extends EventEmitter {
     return held.claimed === true || held.eventsMissed === true;
   }
 
-  /** An answer PBX was asked for before the ARI socket was open again can be
-   * older than an event that was lost. */
-  private settleDoubt(held: HeldChannel, askedAfterOutages: number): void {
+  /** If the ARI socket went down or opened again since PBX was asked, the
+   * answer can be older than an event that was lost. */
+  private settleDoubt(held: HeldChannel, gapsWhenAsked: number): void {
     delete held.claimed;
-    if (askedAfterOutages === this.eventOutages) delete held.eventsMissed;
+    if (gapsWhenAsked === this.eventGaps) delete held.eventsMissed;
   }
 
   /** PBX named another channel under the id of a call's caller or media leg, or
@@ -4942,7 +4942,7 @@ export class StasisCallController extends EventEmitter {
   private async readBack(held: HeldChannel): Promise<ReadbackAnswer> {
     if (!this.ariClient.getChannel)
       return this.isKnownReplaced(held) ? "gone" : "present";
-    const outages = this.eventOutages;
+    const gaps = this.eventGaps;
     try {
       // A copy: the creation time PBX tells must not hide an end event without
       // one.
@@ -4951,7 +4951,7 @@ export class StasisCallController extends EventEmitter {
         true,
         () => (held.claimed = true),
       );
-      if (present) this.settleDoubt(held, outages);
+      if (present) this.settleDoubt(held, gaps);
       else held.gone = true;
       return present ? "present" : "gone";
     } catch (error) {
@@ -5031,14 +5031,13 @@ export class StasisCallController extends EventEmitter {
   /** The ARI socket is down. Until it is open again, no answer of PBX stays
    * good: the event that would refute it is lost. */
   noteEventsCutOff(): void {
-    this.eventsCutOff = !!this.ariClient.getChannel;
+    if (!this.ariClient.getChannel) return;
+    this.eventsCutOff = true;
+    this.noteMissedEvents();
   }
 
-  /** The events of calls that ended while the ARI socket was down are lost. */
-  async endLostCalls(): Promise<void> {
-    if (!this.ariClient.getChannel) return;
-    this.eventsCutOff = false;
-    this.eventOutages += 1;
+  private noteMissedEvents(): void {
+    this.eventGaps += 1;
     for (const held of [
       ...[...this.calls.values()].flatMap(({ caller, externalMediaLeg }) =>
         externalMediaLeg ? [caller, externalMediaLeg] : [caller],
@@ -5048,6 +5047,13 @@ export class StasisCallController extends EventEmitter {
     ]) {
       held.eventsMissed = true;
     }
+  }
+
+  /** The events of calls that ended while the ARI socket was down are lost. */
+  async endLostCalls(): Promise<void> {
+    if (!this.ariClient.getChannel) return;
+    this.eventsCutOff = false;
+    this.noteMissedEvents();
     await Promise.all(
       [...this.calls.values()].map(async (call) => {
         const state = await this.lookUp(call.caller);
