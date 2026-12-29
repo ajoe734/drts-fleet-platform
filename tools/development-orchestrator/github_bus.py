@@ -52,7 +52,7 @@ from control_plane.domain.chair_policy import (
     candidate_ci_blockers_recoverable, candidate_ci_recovery_identity, github_actions_run_id, retained_ci_retry,
 )
 from control_plane.domain.dispatch_policy import claim_snapshot, material_task_fingerprint
-from control_plane.domain.task_records import _task_branch
+from control_plane.domain.task_records import _task_branch, implementation_owners
 from control_plane.domain.worker_lifecycle import is_active_worker
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.infra.worktree_maintenance import (
@@ -907,24 +907,387 @@ def _pre_approval_run_ids_for(entry: dict[str, Any], pr_number: int, head_sha: s
     return {rid for rid in raw if isinstance(rid, int) and not isinstance(rid, bool)}
 
 
-def _excluded_pre_trigger_run_ids(
-    bus_state: dict[str, Any], task: dict[str, Any], observation: dict[str, Any],
-) -> set[int]:
-    """Exclude known pre-approval evidence from the merged PR even if no ready transition was needed."""
-    entry = (bus_state.get("tasks") or {}).get(str(task.get("id"))) or {}
-    pr_number = observation.get("number")
-    head_sha = str(observation.get("headRefOid") or "").strip()
-    excluded: set[int] = set()
-    if str(observation.get("state") or "").upper() == "MERGED" and observation.get("baseRefName") == "dev":
-        excluded = _pre_approval_run_ids_for(entry, pr_number, head_sha)
+class _MergedDeliveryProvenance(NamedTuple):
+    excluded_run_ids: set[int]
+    origin_task_id: str | None
+    verify_merge_tree: bool
+    missing_reasons: list[str]
+
+
+def _agent_account_identity(config: dict[str, Any] | None, name: Any) -> str | None:
+    """Resolve lane name to account identity using in-memory config, without disk I/O."""
+    if not isinstance(config, dict):
+        return None
+    agents = config.get("agents")
+    if not isinstance(agents, dict) or not agents:
+        return None
+    key = str(name or "").strip().casefold()
+    if not key:
+        return None
+    matches = [
+        (lane, agent)
+        for lane, agent in agents.items()
+        if isinstance(agent, dict)
+        and key in (lane.casefold(), str(agent.get("display_name") or "").strip().casefold())
+    ]
+    if len(matches) != 1:
+        return None
+    lane, agent = matches[0]
+    if agent.get("dispatch_slot_for") or agent.get("slot_id"):
+        return None
+    provider = agent.get("provider") or lane
+    providers = config.get("providers") if isinstance(config.get("providers"), dict) else {}
+    provider_cfg = providers.get(provider) if isinstance(providers.get(provider), dict) else {}
+    account = provider_cfg.get("account")
+    resolved = str(
+        agent.get("account_pool")
+        or agent.get("account_id")
+        or agent.get("account")
+        or account
+        or provider
+    ).strip().casefold()
+    return resolved or None
+
+
+def _matching_full_ci_trigger(
+    entry: dict[str, Any], pr_number: Any, head_sha: str, generation: str,
+) -> dict[str, Any] | None:
+    """Return full_ci_trigger only when it matches the exact (pr, head_sha, candidate_generation)."""
+    if (
+        not isinstance(entry, dict)
+        or not _is_positive_int(pr_number)
+        or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
+        or not generation
+    ):
+        return None
     trigger = entry.get("full_ci_trigger")
     if (
-        isinstance(trigger, dict) and trigger.get("pr") == pr_number and trigger.get("head_sha") == head_sha
-        and str(trigger.get("candidate_generation") or "") == str(task.get("candidate_generation") or "")
-        and isinstance(trigger.get("pre_existing_run_ids"), list)
+        not isinstance(trigger, dict)
+        or trigger.get("pr") != pr_number
+        or trigger.get("head_sha") != head_sha
+        or str(trigger.get("candidate_generation") or "") != generation
     ):
-        excluded.update(rid for rid in trigger["pre_existing_run_ids"] if type(rid) is int)
-    return excluded
+        return None
+    pre_existing = trigger.get("pre_existing_run_ids")
+    if not isinstance(pre_existing, list) or not all(_is_positive_int(rid) for rid in pre_existing):
+        return None
+    return trigger
+
+
+def _matching_full_ci_attested(
+    entry: dict[str, Any], pr_number: Any, head_sha: str, generation: str,
+) -> bool:
+    """True only when full_ci_attested matches the exact (pr, head_sha, candidate_generation)."""
+    if (
+        not isinstance(entry, dict)
+        or not _is_positive_int(pr_number)
+        or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
+        or not generation
+    ):
+        return False
+    attested = entry.get("full_ci_attested")
+    return isinstance(attested, dict) and attested == {
+        "pr": pr_number,
+        "head_sha": head_sha,
+        "candidate_generation": generation,
+    }
+
+
+def _task_has_valid_independent_approval(
+    task: dict[str, Any],
+    *,
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    head_branch: str,
+    allowed_statuses: set[str],
+    require_owner_match: bool,
+    config: dict[str, Any] | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify a task's independent same-SHA review approval and return missing reasons."""
+    missing: list[str] = []
+    if not isinstance(task, dict):
+        return False, ["valid task record"]
+    if task.get("mutates_canonical") is False:
+        missing.append("canonical task required")
+    if task.get("status") not in allowed_statuses:
+        missing.append("valid approval status")
+    if not re.fullmatch(r"[0-9a-f]{40}", head_sha) or str(task.get("candidate_sha") or "").strip() != head_sha:
+        missing.append("matching candidate SHA")
+    if str(task.get("reviewed_sha") or "").strip() != head_sha:
+        missing.append("same-SHA review approval")
+    if not head_branch or str(task.get("candidate_branch") or "").strip() != head_branch:
+        missing.append("matching candidate branch")
+    expected_url = f"https://github.com/{repo}/pull/{pr_number}"
+    if not repo or not _is_positive_int(pr_number) or str(task.get("pr_url") or "").strip() != expected_url:
+        missing.append("matching PR binding")
+    generation = str(task.get("candidate_generation") or "").strip()
+    if not generation:
+        missing.append("candidate generation")
+    handoff = task.get("candidate_review_handoff")
+    reviewer = str(task.get("reviewer") or "").strip()
+    owner = str(task.get("owner") or "").strip()
+    handoff_owner = str(handoff.get("owner") or "").strip() if isinstance(handoff, dict) else ""
+    if (
+        not isinstance(handoff, dict)
+        or not reviewer
+        or not owner
+        or not handoff_owner
+        or handoff.get("reviewer") != reviewer
+        or handoff.get("candidate_sha") != head_sha
+        or handoff.get("candidate_branch") != head_branch
+        or handoff.get("candidate_generation") != generation
+        or (require_owner_match and handoff_owner != owner)
+    ):
+        missing.append("current candidate review handoff")
+    if reviewer:
+        owners = {
+            name for name in ({owner, handoff_owner} | {
+                str(item).strip() for item in implementation_owners(task)
+                if isinstance(item, str) and item.strip()
+            })
+            if name
+        }
+        reviewer_account = _agent_account_identity(config, reviewer)
+        if reviewer.casefold() in {name.casefold() for name in owners} or (
+            reviewer_account is not None
+            and any(_agent_account_identity(config, name) == reviewer_account for name in owners)
+        ):
+            missing.append("independent reviewer")
+    revoked = False
+    acceptance_request = task.get("acceptance_review_request")
+    if isinstance(acceptance_request, dict) and acceptance_request.get("state") == "reopened":
+        revoked = True
+    outcomes = task.get("worker_outcomes")
+    if not revoked and isinstance(outcomes, dict):
+        latest_approve_at: datetime | None = None
+        same_sha_reopen_times: list[datetime] = []
+        for receipt in outcomes.values():
+            if not isinstance(receipt, dict):
+                continue
+            cmd = receipt.get("command")
+            r_gen = str(receipt.get("candidate_generation") or "")
+            r_sha = str(receipt.get("candidate_sha") or "").strip()
+            r_at = _parse_iso_utc(receipt.get("at"))
+            if cmd == "reopen":
+                if generation and r_gen == generation:
+                    revoked = True
+                    break
+                if r_sha == head_sha and r_at is not None:
+                    same_sha_reopen_times.append(r_at)
+            elif cmd == "approve" and generation and r_gen == generation:
+                if (
+                    receipt.get("outcome") != "advanced"
+                    or receipt.get("role") != "reviewer"
+                    or receipt.get("agent") != reviewer
+                    or r_sha != head_sha
+                ):
+                    revoked = True
+                    break
+                if r_at is not None and (latest_approve_at is None or r_at > latest_approve_at):
+                    latest_approve_at = r_at
+        if (
+            not revoked
+            and latest_approve_at is not None
+            and any(reopen_at >= latest_approve_at for reopen_at in same_sha_reopen_times)
+        ):
+            revoked = True
+    if revoked:
+        missing.append("unrevoked approval")
+    return (not missing), missing
+
+
+def _bus_entry_references_pr(entry: dict[str, Any], pr_number: int, head_sha: str) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    review_pr = entry.get("review_pr")
+    if isinstance(review_pr, dict) and review_pr.get("number") == pr_number:
+        return True
+    trigger = entry.get("full_ci_trigger")
+    if isinstance(trigger, dict) and trigger.get("pr") == pr_number:
+        return True
+    attested = entry.get("full_ci_attested")
+    if isinstance(attested, dict) and attested.get("pr") == pr_number:
+        return True
+    return bool(_pre_approval_run_ids_for(entry, pr_number, head_sha))
+
+
+def _resolve_merged_pr_ci_provenance(
+    config: dict[str, Any] | None,
+    bus_state: dict[str, Any],
+    status: dict[str, Any] | None,
+    repo: str,
+    task: dict[str, Any],
+    observation: dict[str, Any],
+) -> _MergedDeliveryProvenance:
+    """Resolve pre-trigger run exclusions and provenance for a merged dev PR.
+
+    Single canonical entrypoint used by both `_excluded_pre_trigger_run_ids` and
+    `reconcile_candidate_lifecycle`. Never drops pre-approval filtering or
+    copies another task's board status; only verifies an original delivery's
+    trigger/attestation records and independent approval chain so its genuine
+    post-approval CI runs can be re-verified from GitHub evidence.
+    """
+    tasks_bus = bus_state.get("tasks") if isinstance(bus_state.get("tasks"), dict) else {}
+    task_id = str(task.get("id") or "")
+    entry = tasks_bus.get(task_id) if isinstance(tasks_bus.get(task_id), dict) else {}
+    pr_number = observation.get("number")
+    head_sha = str(observation.get("headRefOid") or "").strip()
+    task_gen = str(task.get("candidate_generation") or "").strip()
+    is_merged_dev = (
+        str(observation.get("state") or "").upper() == "MERGED"
+        and observation.get("baseRefName") == "dev"
+    )
+    own_pre_approval = _pre_approval_run_ids_for(entry, pr_number, head_sha) if is_merged_dev else set()
+    own_trigger = _matching_full_ci_trigger(entry, pr_number, head_sha, task_gen)
+    own_excluded = own_pre_approval | (
+        set(own_trigger["pre_existing_run_ids"]) if own_trigger is not None else set()
+    )
+    if not (is_merged_dev and isinstance(status, dict)):
+        return _MergedDeliveryProvenance(own_excluded, None, False, [])
+    if own_trigger is not None:
+        return _MergedDeliveryProvenance(own_excluded, None, False, [])
+
+    observed_pr_runs = _observed_pr_run_ids(observation, head_sha=head_sha)
+    blocked_by_own_pre_approval = bool(own_pre_approval & observed_pr_runs)
+    expected_pr_url = (
+        f"https://github.com/{repo}/pull/{pr_number}"
+        if repo and _is_positive_int(pr_number)
+        else ""
+    )
+    peer_pre_approval: set[int] = set()
+    for other_id, other_entry in tasks_bus.items():
+        if str(other_id) == task_id or not isinstance(other_entry, dict):
+            continue
+        peer_pre_approval.update(_pre_approval_run_ids_for(other_entry, pr_number, head_sha))
+
+    board_tasks = [t for t in (status.get("tasks") or []) if isinstance(t, dict) and str(t.get("id") or "") != task_id]
+    other_pr_tasks = [
+        other for other in board_tasks
+        if (expected_pr_url and str(other.get("pr_url") or "").strip() == expected_pr_url)
+        or (
+            _is_positive_int(pr_number)
+            and _bus_entry_references_pr(tasks_bus.get(str(other.get("id") or "")) or {}, pr_number, head_sha)
+        )
+    ]
+    if not blocked_by_own_pre_approval and not other_pr_tasks and not peer_pre_approval:
+        return _MergedDeliveryProvenance(own_excluded, None, False, [])
+
+    fail_closed_excluded = own_excluded | peer_pre_approval
+    obs_reasons: list[str] = []
+    if not repo or not _is_positive_int(pr_number) or observation.get("url") != expected_pr_url:
+        obs_reasons.append("matching PR url")
+    if observation.get("baseRefName") != "dev":
+        obs_reasons.append("dev target branch")
+    if observation.get("isDraft") is not False:
+        obs_reasons.append("non-draft merged PR")
+    if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        obs_reasons.append("valid head SHA")
+    head_branch = str(observation.get("headRefName") or "").strip()
+    if not head_branch:
+        obs_reasons.append("valid head branch")
+    merge_commit = observation.get("mergeCommit") if isinstance(observation.get("mergeCommit"), dict) else {}
+    obs_merge_sha = str(merge_commit.get("oid") or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", obs_merge_sha):
+        obs_reasons.append("valid merge commit SHA")
+    if obs_reasons:
+        return _MergedDeliveryProvenance(
+            fail_closed_excluded, None, False,
+            [f"merged PR missing: {', '.join(obs_reasons)}"],
+        )
+
+    recv_ok, recv_missing = _task_has_valid_independent_approval(
+        task,
+        repo=repo,
+        pr_number=pr_number,
+        head_sha=head_sha,
+        head_branch=head_branch,
+        allowed_statuses={"integrating"},
+        require_owner_match=True,
+        config=config,
+    )
+    if not recv_ok:
+        return _MergedDeliveryProvenance(
+            fail_closed_excluded, None, False,
+            [f"receiving task missing: {', '.join(recv_missing)}"],
+        )
+
+    valid_origins: list[tuple[str, set[int]]] = []
+    best_missing: list[str] | None = None
+    for orig in other_pr_tasks:
+        orig_id = str(orig.get("id") or "")
+        orig_gen = str(orig.get("candidate_generation") or "").strip()
+        orig_entry = tasks_bus.get(orig_id) if isinstance(tasks_bus.get(orig_id), dict) else {}
+        orig_ok, orig_missing = _task_has_valid_independent_approval(
+            orig,
+            repo=repo,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            head_branch=head_branch,
+            allowed_statuses={"integrating", "acceptance", "done"},
+            require_owner_match=False,
+            config=config,
+        )
+        missing = list(orig_missing)
+        if orig_gen and task_gen and orig_gen == task_gen:
+            missing.append("distinct candidate generation")
+        orig_status = str(orig.get("status") or "")
+        orig_merge_sha = str(orig.get("merge_sha") or "").strip()
+        if orig_status in {"acceptance", "done"}:
+            if orig_merge_sha != obs_merge_sha:
+                missing.append("matching original merge SHA")
+            if str(orig.get("ci_sha") or "").strip() != head_sha or orig.get("ci_status") != "success":
+                missing.append("original delivery CI success")
+            if orig.get("merge_reachability") == "unreachable":
+                missing.append("reachable original merge commit")
+        elif orig_status == "integrating" and orig_merge_sha and orig_merge_sha != obs_merge_sha:
+            missing.append("matching original merge SHA")
+        orig_trigger = _matching_full_ci_trigger(orig_entry, pr_number, head_sha, orig_gen)
+        if orig_trigger is None:
+            missing.append("original delivery trigger record")
+        if not _matching_full_ci_attested(orig_entry, pr_number, head_sha, orig_gen):
+            missing.append("original delivery approval attestation")
+        if orig_ok and not missing and orig_trigger is not None:
+            orig_excluded = (
+                _pre_approval_run_ids_for(orig_entry, pr_number, head_sha)
+                | set(orig_trigger["pre_existing_run_ids"])
+            )
+            valid_origins.append((orig_id, orig_excluded))
+        elif best_missing is None or len(missing) < len(best_missing):
+            best_missing = missing
+
+    if valid_origins:
+        resolved_excluded = set().union(*(excluded for _, excluded in valid_origins))
+        return _MergedDeliveryProvenance(resolved_excluded, valid_origins[0][0], True, [])
+
+    if not other_pr_tasks:
+        same_sha_other_pr = any(
+            str(other.get("candidate_sha") or "").strip() == head_sha for other in board_tasks
+        )
+        reason = (
+            "original delivery missing: matching PR binding"
+            if same_sha_other_pr
+            else "original delivery missing: original delivery task for merged PR"
+        )
+    else:
+        deduped = list(dict.fromkeys(best_missing or ["original delivery task for merged PR"]))
+        reason = f"original delivery missing: {', '.join(deduped)}"
+    return _MergedDeliveryProvenance(fail_closed_excluded, None, False, [reason])
+
+
+def _excluded_pre_trigger_run_ids(
+    bus_state: dict[str, Any],
+    task: dict[str, Any],
+    observation: dict[str, Any],
+    *,
+    config: dict[str, Any] | None = None,
+    status: dict[str, Any] | None = None,
+    repo: str = "",
+) -> set[int]:
+    """Exclude known pre-approval runs via the single canonical provenance resolver."""
+    return _resolve_merged_pr_ci_provenance(
+        config, bus_state, status, repo, task, observation,
+    ).excluded_run_ids
 
 
 def _post_full_ci_approval_attestation(
@@ -2227,7 +2590,23 @@ def _running_stall_reason(
                 if row.get("name") in required and type(row.get("unverified_pr_run")) is int
             })
         ]
-        detail = ", ".join(missing + gates)
+        extra: list[str] = []
+        for row in waiting_on or []:
+            if not isinstance(row, dict):
+                continue
+            name = row.get("name")
+            detail_text = str(row.get("detail") or "").strip()
+            if name == "actual merge tree" and detail_text:
+                item = f"actual merge tree ({detail_text})"
+            elif name == "merged delivery provenance" and detail_text:
+                item = detail_text
+            elif name == "post-approval full CI":
+                item = "post-approval full CI"
+            else:
+                continue
+            if item not in extra:
+                extra.append(item)
+        detail = ", ".join(missing + gates + extra)
         return (
             f"merged_without_mandatory_dev_ci:{detail}",
             "PR is merged without verified mandatory dev CI checks"
@@ -3434,6 +3813,129 @@ def _matches_dev_pr_link(links: list[Any], observation: dict[str, Any]) -> bool:
     )
 
 
+def _fetch_commit_tree_and_parents(repo: str, sha: str) -> tuple[str, list[str]] | None:
+    """Fetch a commit's tree SHA and parent SHAs from GitHub, propagating offline failures."""
+    try:
+        payload = gh_json(["api", f"repos/{repo}/commits/{sha}"])
+    except GitHubBusOffline:
+        raise
+    except GitHubBusError:
+        return None
+    if not isinstance(payload, dict) or payload.get("sha") != sha:
+        return None
+    commit_obj = payload.get("commit")
+    tree_obj = commit_obj.get("tree") if isinstance(commit_obj, dict) else None
+    tree_sha = str(tree_obj.get("sha") or "").strip() if isinstance(tree_obj, dict) else ""
+    if not re.fullmatch(r"[0-9a-f]{40}", tree_sha):
+        return None
+    raw_parents = payload.get("parents")
+    if not isinstance(raw_parents, list):
+        return None
+    parents: list[str] = []
+    for parent in raw_parents:
+        parent_sha = str(parent.get("sha") or "").strip() if isinstance(parent, dict) else ""
+        if not re.fullmatch(r"[0-9a-f]{40}", parent_sha):
+            return None
+        parents.append(parent_sha)
+    return tree_sha, parents
+
+
+def _local_git_commit_tree(git_root: Path | None, sha: str) -> str | None:
+    """Return the local git tree SHA for `sha` if present in `git_root`, else None."""
+    if git_root is None or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{tree}}"],
+            cwd=str(git_root), capture_output=True, text=True, check=False, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    tree = proc.stdout.strip()
+    return tree if re.fullmatch(r"[0-9a-f]{40}", tree) else None
+
+
+def _local_git_merge_tree(git_root: Path | None, base_sha: str, head_sha: str) -> str | None:
+    """Compute git merge-tree --write-tree locally if both commits exist and merge cleanly."""
+    if (
+        git_root is None
+        or not re.fullmatch(r"[0-9a-f]{40}", base_sha)
+        or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
+    ):
+        return None
+    if _local_git_commit_tree(git_root, base_sha) is None or _local_git_commit_tree(git_root, head_sha) is None:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "merge-tree", "--write-tree", base_sha, head_sha],
+            cwd=str(git_root), capture_output=True, text=True, check=False, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    first_line = proc.stdout.splitlines()[0].strip() if proc.stdout else ""
+    return first_line if re.fullmatch(r"[0-9a-f]{40}", first_line) else None
+
+
+def _verify_merged_pr_commit_tree(
+    repo: str,
+    head_sha: str,
+    merge_sha: str,
+    *,
+    test_merge_sha: str = "",
+    git_root: Path | None = None,
+    run_head_trees: set[str] | None = None,
+) -> tuple[bool, str]:
+    """Verify the merged commit tree matches the candidate commit and/or CI test merge tree."""
+    if not re.fullmatch(r"[0-9a-f]{40}", head_sha) or not re.fullmatch(r"[0-9a-f]{40}", merge_sha):
+        return False, "invalid candidate or merge commit SHA"
+    merge_info = _fetch_commit_tree_and_parents(repo, merge_sha)
+    if merge_info is None:
+        return False, "merge commit metadata unavailable"
+    merge_tree, merge_parents = merge_info
+    if len(merge_parents) not in (1, 2):
+        return False, "unexpected merge commit parent count"
+    if len(merge_parents) == 2 and merge_parents[1] != head_sha:
+        return False, "merge commit second parent does not match candidate head"
+    head_info = _fetch_commit_tree_and_parents(repo, head_sha)
+    if head_info is None:
+        return False, "candidate commit metadata unavailable"
+    head_tree, _ = head_info
+    if run_head_trees and any(tree != head_tree for tree in run_head_trees):
+        return False, "workflow run head commit tree mismatch"
+    local_merge_tree = _local_git_commit_tree(git_root, merge_sha)
+    if local_merge_tree is not None and local_merge_tree != merge_tree:
+        return False, "local git merge tree mismatch"
+    local_head_tree = _local_git_commit_tree(git_root, head_sha)
+    if local_head_tree is not None and local_head_tree != head_tree:
+        return False, "local git head tree mismatch"
+    if test_merge_sha:
+        if not re.fullmatch(r"[0-9a-f]{40}", test_merge_sha):
+            return False, "invalid CI test merge commit SHA"
+        test_info = _fetch_commit_tree_and_parents(repo, test_merge_sha)
+        if test_info is None:
+            return False, "CI test merge commit metadata unavailable"
+        test_tree, test_parents = test_info
+        valid_test_commit = (
+            (len(test_parents) == 2 and test_parents[1] == head_sha)
+            or (test_merge_sha == head_sha and test_tree == head_tree)
+        )
+        if not valid_test_commit:
+            return False, "CI test merge commit does not match candidate head"
+        if len(test_parents) == 2 and test_parents[0] == merge_parents[0]:
+            if merge_tree == test_tree:
+                return True, ""
+            return False, "merge tree differs from verified CI test merge tree"
+    if merge_tree == head_tree:
+        return True, ""
+    if _local_git_merge_tree(git_root, merge_parents[0], head_sha) == merge_tree:
+        return True, ""
+    return False, "merge tree does not match candidate or CI test merge tree"
+
+
 def _missing_mandatory_dev_checks(
     observation: dict[str, Any],
     resolved_checks: list[dict[str, Any]],
@@ -3441,6 +3943,9 @@ def _missing_mandatory_dev_checks(
     *,
     merged_pr_repo: str = "",
     unverified_pr_runs: dict[str, int] | None = None,
+    verify_merge_tree: bool = False,
+    git_root: Path | None = None,
+    merge_tree_errors: list[str] | None = None,
 ) -> list[str]:
     """Require one complete, PR-bound source per workflow after draft and run selection."""
     pr_number = observation.get("number")
@@ -3512,7 +4017,27 @@ def _missing_mandatory_dev_checks(
                 name: selected[wf]["id"] for name, (wf, _) in MANDATORY_DEV_CHECK_WORKFLOWS.items()
             })
         return list(MANDATORY_DEV_CHECK_WORKFLOWS)
-    return [name for name in MANDATORY_DEV_CHECK_WORKFLOWS if name not in satisfied]
+    missing = [name for name in MANDATORY_DEV_CHECK_WORKFLOWS if name not in satisfied]
+    if not missing and merged and verify_merge_tree:
+        merge_commit = observation.get("mergeCommit") if isinstance(observation.get("mergeCommit"), dict) else {}
+        obs_merge_sha = str(merge_commit.get("oid") or "").strip()
+        test_merge_sha = next(iter(ready_events)).test_merge_sha if len(ready_events) == 1 else ""
+        run_head_trees = {
+            str((run.get("head_commit") or {}).get("tree_id") or "").strip()
+            for run in selected.values()
+            if isinstance(run.get("head_commit"), dict) and run["head_commit"].get("tree_id")
+        }
+        tree_ok, tree_reason = _verify_merged_pr_commit_tree(
+            merged_pr_repo,
+            str(head_sha or "").strip(),
+            obs_merge_sha,
+            test_merge_sha=test_merge_sha,
+            git_root=git_root,
+            run_head_trees=run_head_trees,
+        )
+        if not tree_ok and merge_tree_errors is not None:
+            merge_tree_errors.append(tree_reason)
+    return missing
 
 
 def _is_draft_checkpoint_check(check: Any) -> bool:
@@ -3623,6 +4148,7 @@ def candidate_ci_status(
     observation: dict[str, Any], *, preferred_url: str = "", waiting_on: list[dict[str, Any]] | None = None,
     failed_attempts: set[str] | None = None, require_dev_checks: bool = False,
     excluded_run_ids: set[int] | None = None, merged_pr_repo: str = "",
+    verify_merge_tree: bool = False, git_root: Path | None = None,
 ) -> tuple[str, str]:
     """Map GitHub's check rollup to the small lifecycle vocabulary.
 
@@ -3851,9 +4377,12 @@ def candidate_ci_status(
     if enforce_dev_checks and checks and not waiting and (not draft_only or state == "MERGED"):
         non_draft_runs_by_id = {rid: run for rid, run in runs_by_id.items() if rid not in draft_run_ids}
         unverified_pr_runs: dict[str, int] = {}
+        merge_tree_errors: list[str] = []
         for name in _missing_mandatory_dev_checks(
             observation, non_draft_resolved_checks, non_draft_runs_by_id,
             merged_pr_repo=merged_pr_repo, unverified_pr_runs=unverified_pr_runs,
+            verify_merge_tree=verify_merge_tree, git_root=git_root,
+            merge_tree_errors=merge_tree_errors,
         ):
             missing = {"name": name, "status": "MISSING", "conclusion": None}
             if name in unverified_pr_runs:
@@ -3861,6 +4390,11 @@ def candidate_ci_status(
             waiting.append(missing)
             if waiting_on is not None:
                 waiting_on.append(missing)
+        for reason in merge_tree_errors:
+            tree_missing = {"name": "actual merge tree", "status": "MISSING", "conclusion": None, "detail": reason}
+            waiting.append(tree_missing)
+            if waiting_on is not None:
+                waiting_on.append(tree_missing)
     if failed_attempts is not None:
         failed_attempts.update(
             f"{run_id}:{(runs_by_id.get(run_id) or {}).get('run_attempt')}" for run_id in failures)
@@ -4770,7 +5304,9 @@ def reconcile_candidate_lifecycle(
         entry = task_bus_entry(bus_state, str(task["id"]))
         if not candidate_approved_for_full_ci(task):
             _record_pre_approval_run_ids(entry, number, head_sha, observation)
-        excluded_run_ids = _excluded_pre_trigger_run_ids(bus_state, task, observation)
+        provenance = _resolve_merged_pr_ci_provenance(config, bus_state, status, repo, task, observation)
+        excluded_run_ids = provenance.excluded_run_ids
+        git_root = config_path(config, "status_file").parent if config.get("paths", {}).get("status_file") else ROOT
         waiting_on: list[dict[str, Any]] = []
         failed_attempts: set[str] = set()
         is_merged = str(observation.get("state") or "").upper() == "MERGED"
@@ -4783,7 +5319,9 @@ def reconcile_candidate_lifecycle(
             failed_attempts=failed_attempts,
             require_dev_checks=_requires_dev_mandatory_checks(config, observation),
             merged_pr_repo=repo if verify_merged_pr else "",
-            excluded_run_ids=excluded_run_ids)
+            excluded_run_ids=excluded_run_ids,
+            verify_merge_tree=provenance.verify_merge_tree,
+            git_root=git_root)
         if observation.get("workflowRunLookupFailed"):
             # Isolate it exactly like any other single-candidate read
             # failure: leave the board's existing CI/merge fields untouched
@@ -4802,6 +5340,16 @@ def reconcile_candidate_lifecycle(
                 pr_number=number,
             )
             continue
+        if provenance.missing_reasons and ci_status != "failure":
+            ci_status = "running"
+            ci_run_url = ""
+            for reason in provenance.missing_reasons:
+                waiting_on.append({
+                    "name": "merged delivery provenance",
+                    "status": "MISSING",
+                    "conclusion": None,
+                    "detail": reason,
+                })
         note_job_row_checks(
             config, task_bus_entry(bus_state, str(task["id"])), task["id"], number, observation)
         if ci_status == "failure":
