@@ -103,7 +103,8 @@ function isOpeningSession(
     session.conversationMode === "active" &&
     session.dialogState === "admitted" &&
     ((sequence === 0 && session.mediaState === "connecting") ||
-      ((sequence === 1 || sequence === 2) && session.mediaState === "active")) &&
+      ((sequence === 1 || sequence === 2) &&
+        session.mediaState === "active")) &&
     session.sessionVersion === 1 + sequence &&
     session.inputEpoch === 0 &&
     session.lastResolvedInputEpoch === 0 &&
@@ -2277,7 +2278,10 @@ export class NativeProviderRecovery {
       this.dispatchedLocation?.voiceSessionId === voiceSessionId
         ? this.dispatchedLocation
         : undefined;
-    const tasks = this.tasks.beginRecovery(content?.tasks ?? [], pendingLocation);
+    const tasks = this.tasks.beginRecovery(
+      content?.tasks ?? [],
+      pendingLocation,
+    );
     const pending = this.dispatched;
     let repair: Task | undefined;
     if (pending) {

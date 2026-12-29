@@ -1349,11 +1349,14 @@ function admitted() {
 
 // VoicePbxAdmissionService inserts the call identity. The remaining session
 // fields come from the V0086, V0106 and V0147 admission defaults.
-function beforeFirstSnapshot() {
+function beforeFirstSnapshot(openingEvents = 0) {
   const f = admitted();
   Object.assign(f.session, {
     provider_account_id: "provider",
     provider_call_id: "provider-call",
+    session_version: 1 + openingEvents,
+    last_applied_control_sequence: openingEvents,
+    media_state: openingEvents ? "active" : "connecting",
     commit_status: "none",
     confirmation_state: "absent",
     active_confirmation_id: null,
@@ -1367,42 +1370,212 @@ function beforeFirstSnapshot() {
   return f;
 }
 
-it("pre-snapshot Gemini reconnect asks again after generation two is ready", async () => {
-  const f = await setup("gemini_live", beforeFirstSnapshot());
-  const first = f.wires[0]!;
-  first.ready("gemini_live");
-  expect(f.route.isConnected()).toBe(true);
-  first.close();
-  await tick(250);
-  const next = f.wires[1]!;
-  expect(f.store.reads).toBe(0);
-  next.ready("gemini_live");
-  expect(f.adapter.getConnectionGeneration?.()).toBe(2);
+it.each([0, 1, 2])(
+  "pre-snapshot Gemini reconnect asks again after generation two is ready (%i opening events)",
+  async (events) => {
+    const f = await setup("gemini_live", beforeFirstSnapshot(events));
+    const first = f.wires[0]!;
+    first.ready("gemini_live");
+    expect(f.route.isConnected()).toBe(true);
+    first.close();
+    await tick(250);
+    const next = f.wires[1]!;
+    expect(f.store.reads).toBe(0);
+    next.ready("gemini_live");
+    expect(f.adapter.getConnectionGeneration?.()).toBe(2);
+    await tick();
+    expect(f.store.reads).toBe(1);
+    expect(f.store.snapshot).toBeNull();
+    expect({
+      connected: f.route.isConnected(),
+      terminated: f.adapter.isTerminated(),
+      tools: f.calls.map((c) => c.toolCall.name),
+    }).toEqual({ connected: true, terminated: false, tools: [] });
+    expect(f.scopes).toEqual([["session_execute"]]);
+    expect(f.store.writes).toEqual([]);
+    expect(f.session.session_version).toBe(1 + events);
+    const messages = next.sent.slice(1).map((s) => JSON.parse(s).clientContent);
+    expect(messages).toHaveLength(2);
+    const restored = messages[0].turns[0].parts[0].text as string;
+    expect(restored).toMatch(/^\[APPLICATION_EVENT:dialogue_restored\] /);
+    expect(JSON.parse(restored.slice(restored.indexOf(" ") + 1))).toEqual({
+      tasks: [],
+      confirmation_armed: false,
+      connection_generation: 2,
+    });
+    expect(messages[0].turnComplete).toBe(false);
+    expect(messages[1].turnComplete).toBe(true);
+    expect(messages[1].turns[0].parts[0].text).toMatch(
+      /^\[CONNECTION_RESTORED\].*不代表同意.*重說.*不要呼叫 respond_to_confirmation/,
+    );
+  },
+);
+
+it.each([
+  { session_version: 4 }, // room for a prior resolveInput and a lost snapshot
+  { last_applied_control_sequence: 1 },
+  { last_applied_control_sequence: 3, session_version: 4 },
+  { input_epoch: 1, last_resolved_input_epoch: 1 },
+  { pending_input: true },
+  { pending_input: undefined },
+  { commit_status: "pending" },
+  { commit_status: "succeeded" },
+  { confirmation_state: "accepted" },
+  { active_confirmation_id: "old" },
+  { dialogue_snapshot_fence_version: 1 },
+  { dialogue_snapshot_history_unavailable_floor: 1 },
+  { provider_call_id: undefined },
+  { conversation_mode: undefined },
+  { dialog_state: "collecting" },
+  { lease_epoch: 1 },
+])("pre-snapshot recovery refuses an uncertain admission %j", async (patch) => {
+  const start = beforeFirstSnapshot(2);
+  Object.assign(start.session, patch);
+  const f = await setup("openai_realtime", start);
+  const next = await drop(f);
+  next.ready();
   await tick();
   expect(f.store.reads).toBe(1);
-  expect(f.store.snapshot).toBeNull();
-  expect({
-    connected: f.route.isConnected(),
-    terminated: f.adapter.isTerminated(),
-    tools: f.calls.map((c) => c.toolCall.name),
-  }).toEqual({ connected: true, terminated: false, tools: [] });
-  expect(f.scopes).toEqual([["session_execute"]]);
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(next.sent).toHaveLength(1);
+  expect(f.calls).toEqual([]);
   expect(f.store.writes).toEqual([]);
-  expect(f.session.session_version).toBe(1);
-  const messages = next.sent.slice(1).map((s) => JSON.parse(s).clientContent);
-  expect(messages).toHaveLength(2);
-  const restored = messages[0].turns[0].parts[0].text as string;
-  expect(restored).toMatch(/^\[APPLICATION_EVENT:dialogue_restored\] /);
-  expect(JSON.parse(restored.slice(restored.indexOf(" ") + 1))).toEqual({
-    tasks: [],
-    confirmation_armed: false,
+});
+
+it.each([
+  ["preflight", { confirmation_state: "awaiting_answer" }],
+  ["snapshot", { provider_call_id: "other" }],
+  ["snapshot", { call_id: "other" }],
+  ["snapshot", { resource_scope_id: "other" }],
+  ["snapshot", { conversation_mode: "handoff_wait" }],
+  ["snapshot", { session_version: 3, last_applied_control_sequence: 2 }],
+  ["final", { pending_input: true }],
+  ["final", { commit_status: "pending" }],
+  ["final", { active_confirmation_id: "late" }],
+  ["final", { last_applied_control_sequence: 2 }],
+  ["final", { control_owner: "human" }],
+] as const)(
+  "pre-snapshot recovery stops on %s drift %j",
+  async (stage, patch) => {
+    const f = await setup("openai_realtime", beforeFirstSnapshot(1));
+    const original = { ...f.session };
+    if (stage === "preflight") Object.assign(f.session, patch);
+    const next = await drop(f);
+    Object.assign(f.session, original);
+    if (stage === "snapshot") Object.assign(f.session, patch);
+    if (stage === "final") {
+      const read = f.api.getDialogueSnapshotRestoration.bind(f.api);
+      vi.spyOn(f.api, "getDialogueSnapshotRestoration").mockImplementationOnce(
+        async (...args) => {
+          const result = await read(...args);
+          Object.assign(f.session, patch);
+          return result;
+        },
+      );
+    }
+    next.ready();
+    await tick();
+    expect(f.store.reads).toBe(1);
+    expect(f.adapter.isTerminated()).toBe(true);
+    expect(next.sent).toHaveLength(1);
+    expect(f.calls).toEqual([]);
+    expect(f.store.writes).toEqual([]);
+  },
+);
+
+const firstSearch = {
+  mode: "search",
+  field: "pickup",
+  description: "Station",
+};
+
+it("pre-snapshot recovery fences both retired wires and saves only the new search", async () => {
+  const f = await setup("openai_realtime", beforeFirstSnapshot());
+  const d = domain(f);
+  f.store.execute = d.throughGateway;
+  const first = f.wires[0]!;
+  first.ready();
+  inbound(f, 0x1e);
+  first.close();
+  first.close();
+  await tick(250);
+  const second = f.wires[1]!;
+  second.ready();
+  await tick();
+  expect(restoredProjection(second)).toEqual({
     connection_generation: 2,
+    confirmation_armed: false,
+    tasks: [],
   });
-  expect(messages[0].turnComplete).toBe(false);
-  expect(messages[1].turnComplete).toBe(true);
-  expect(messages[1].turns[0].parts[0].text).toMatch(
-    /^\[CONNECTION_RESTORED\].*不代表同意.*重說.*不要呼叫 respond_to_confirmation/,
-  );
+  second.close();
+  await tick(500);
+  const third = f.wires[2]!;
+  third.ready();
+  await tick();
+  expect(restoredProjection(third)).toEqual({
+    connection_generation: 3,
+    confirmation_armed: false,
+    tasks: [],
+  });
+  for (const stale of [first, second]) {
+    stale.ready();
+    stale.start("retired");
+    stale.audio("retired");
+    stale.propose("retired", "search", "resolve_location", firstSearch);
+    stale.propose("retired", "create", "prepare_booking", booking("next"));
+    stale.propose("retired", "change", "prepare_booking_change", changes);
+    stale.propose("retired", "cancel", "prepare_booking_cancellation", {
+      booking_ref: "order",
+    });
+    stale.propose("retired", "confirm", "respond_to_confirmation", {
+      proposal_ref: "old-proposal",
+      decision: "confirm",
+    });
+    stale.close();
+  }
+  await tick();
+  expect(f.pbx.sendAudio).not.toHaveBeenCalled();
+  third.start("current");
+  third.audio("current");
+  third.propose("current", "present", "present_confirmation", {
+    proposal_ref: "old-proposal",
+  });
+  third.propose("current", "confirm", "respond_to_confirmation", {
+    proposal_ref: "old-proposal",
+    decision: "confirm",
+  });
+  await tick();
+  expect(f.pbx.sendAudio).toHaveBeenCalledOnce();
+  expect(third.outputs()).toEqual([
+    ["present", "rejected"],
+    ["confirm", "rejected"],
+  ]);
+  expect(f.playReadback).not.toHaveBeenCalled();
+  expect(f.calls).toEqual([]);
+  expect(f.store.writes).toEqual([]);
+  third.propose("current", "search", "resolve_location", firstSearch);
+  await tick();
+  expect(third.outputs().at(-1)).toEqual(["search", "needs_input"]);
+  expect(f.calls).toMatchObject([
+    {
+      toolCall: { name: "resolve_location" },
+      trustedContext: {
+        providerConnectionGeneration: 3,
+        sourceUtteranceRefs: [],
+      },
+    },
+  ]);
+  expect(d.locations.size).toBe(1);
+  expect(d.rows.size).toBe(0);
+  expect(d.proposals.size).toBe(0);
+  expect(f.store.writes).toHaveLength(1);
+  expect(f.store.writes[0]!.content.tasks).toMatchObject([
+    { status: "collecting" },
+  ]);
+  third.close();
+  await tick(1000);
+  expect(f.wires).toHaveLength(3);
+  expect(f.adapter.isTerminated()).toBe(true);
 });
 
 it("VA-R06 A recovers a PBX-attached leg still reporting the admission defaults", async () => {
