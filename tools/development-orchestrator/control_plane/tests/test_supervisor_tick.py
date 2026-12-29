@@ -338,6 +338,126 @@ save_runtime_state(config, state)
         self.assertIn("progress_ci_wakeup", final["workers"]["waiting"])
         self.assertEqual(final["maintenance"]["worker_workspace_cleanup"]["last_attempt_at"], self.now)
 
+    def test_pause_writer_cannot_reset_new_deliveries_to_queued(self) -> None:
+        state = runtime_repo.default_state()
+        state["provider_pauses"]["a"] = {"kind": "maintenance"}
+        runtime_repo.save_runtime_state(self.config, state)
+
+        def dispatch(config, state, _report):
+            # The chair still needs the failed result after queue pruning.
+            state["chair_review"]["active_review"] = {"queue_event_id": "failed"}
+            for key in ("started", "deferred", "failed", "manual"):
+                runtime.enqueue_event(config, {
+                    "event_id": key, "target_agent": "b", "task_id": "U", "message": key,
+                })
+            return True
+
+        def launch(config, state, _report, request, *, queue_event_id, **_kwargs):
+            if queue_event_id == "deferred":
+                return False, "resource_admission:busy", None
+            if queue_event_id == "failed":
+                return False, "launch failed", None
+            if queue_event_id == "manual":
+                # Serialize the other process between enqueue and the delivery checkpoint.
+                subprocess.run(
+                    [sys.executable, "-c", """
+import json, sys
+from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state
+config = json.loads(sys.argv[1])
+state = load_runtime_state(config)
+state["provider_pauses"].pop("a")
+state["provider_pauses"]["b"] = {"kind": "maintenance"}
+save_runtime_state(config, state)
+""", json.dumps(config)],
+                    cwd=Path(__file__).resolve().parents[2], check=True, timeout=10,
+                )
+                rebuilt = json.loads(self.path.read_text())["queue"]["events"]
+                self.assertEqual(rebuilt["started"], {"status": "queued", "attempt_count": 0})
+            run_id = "run-" + queue_event_id
+            state["workers"][run_id] = {
+                "run_id": run_id, "agent_id": request.agent_id, "queue_event_id": queue_event_id,
+                "status": "manual_pending" if queue_event_id == "manual" else "running",
+            }
+            return True, run_id, None
+
+        with patch.object(runtime, "dispatch_ready_tasks", side_effect=dispatch), patch.object(
+            runtime, "start_worker_for_request", side_effect=launch
+        ):
+            self.assertTrue(runtime.run_once(self.config, watch=False, quiet=True))
+        final = json.loads(self.path.read_text())
+        self.assertEqual(set(final["provider_pauses"]), {"b"})
+        self.assertEqual(final["provider_pauses"]["b"]["kind"], "maintenance")
+        events = final["queue"]["events"]
+        for key, status in (("started", "started"), ("manual", "manual_pending")):
+            with self.subTest(key=key):
+                self.assertEqual(events[key]["status"], status)
+                self.assertEqual(events[key]["run_id"], "run-" + key)
+                self.assertEqual(events[key]["attempt_count"], 1)
+                self.assertEqual(events[key]["last_attempt_at"], self.now)
+                self.assertEqual(events[key]["processed_at"], self.now)
+        with self.subTest(key="deferred"):
+            self.assertEqual(events["deferred"]["status"], "waiting_capacity")
+            self.assertEqual(events["deferred"]["attempt_count"], 0)
+            self.assertEqual(events["deferred"]["blocked_reason"], "resource_admission:busy")
+            self.assertTrue(events["deferred"]["next_retry_at"])
+        with self.subTest(key="failed"):
+            self.assertEqual(events["failed"]["status"], "failed")
+            self.assertEqual(events["failed"]["error"], "launch failed")
+
+    def test_external_pruning_keeps_renewed_guard_and_current_tick(self) -> None:
+        state = runtime_repo.default_state()
+        state["chair_reassignment_guards"]["U:owner"] = {"expires_at": "2099-01-01T00:00:00Z"}
+        runtime_repo.save_runtime_state(self.config, state)
+
+        def dispatch(config, state, _report):
+            runtime.remember_chair_reassignment_guard(
+                config, state, task_id="U", role="owner", from_agent="a", to_agent="b",
+            )
+            other = runtime_repo.load_runtime_state(config)
+            other["chair_reassignment_guards"]["U:owner"]["expires_at"] = "2000-01-01T00:00:00Z"
+            other["supervisor"].pop("tick")
+            other["supervisor"]["mode_switch_requested"] = "planning"
+            runtime_repo.save_runtime_state(config, other)
+            self.assertNotIn("U:owner", other["chair_reassignment_guards"])
+            return True
+
+        with patch.object(runtime, "dispatch_ready_tasks", side_effect=dispatch):
+            self.assertTrue(runtime.run_once(self.config, watch=False, quiet=True))
+        final = json.loads(self.path.read_text())
+        self.assertEqual(final["supervisor"]["mode_switch_requested"], "planning")
+        with self.subTest(key="guard"):
+            self.assertTrue(runtime.chair_reassignment_guard_active(final, "U", "owner", "b"))
+        with self.subTest(key="tick"):
+            self.assertEqual(final["supervisor"]["tick"]["phase"], "complete")
+            self.assertEqual(final["supervisor"]["tick"]["started_at"], self.now)
+
+    def test_failed_sync_cannot_mutate_pruned_worker_receipt(self) -> None:
+        def poll(_config, state, _report):
+            state["workers"]["waiting"] = {
+                "status": "completed", "terminal_outcome": "progress",
+                "redispatch_after": "2000-01-01T00:00:00Z", "metadata": {"committed": True},
+            }
+            return True
+
+        def fail(config, state):
+            self.assertNotIn("waiting", runtime_repo.load_runtime_state(config)["workers"])
+            worker = state["workers"]["waiting"]
+            worker["progress_ci_wakeup"] = {"previous_redispatch_after": worker.pop("redispatch_after")}
+            worker["metadata"]["committed"] = False
+            raise RuntimeError("sync failed")
+
+        runtime.sync_github_bus.side_effect = fail
+        for watch in (False, True):
+            with self.subTest(watch=watch), patch.object(runtime, "poll_workers", side_effect=poll):
+                with self.assertRaisesRegex(RuntimeError, "sync failed"):
+                    runtime.run_once(self.config, watch=watch, quiet=True)
+                saved = json.loads(self.path.read_text())
+                self.assertEqual(saved["supervisor"]["tick"]["failed_at"], self.now)
+                worker = saved["workers"]["waiting"]
+                self.assertNotIn("progress_ci_wakeup", worker)
+                self.assertEqual(worker["redispatch_after"], "2000-01-01T00:00:00Z")
+                self.assertTrue(worker["metadata"]["committed"])
+
     def test_failed_sync_keeps_the_dispatched_lease_and_prior_completion(self) -> None:
         previous = "2026-12-29T11:58:00Z"
         state = runtime_repo.default_state()
