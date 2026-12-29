@@ -140,10 +140,8 @@ async function createInstance(
     scopes: ["audit:read"],
     supportedExecutionModes: [],
   };
-  const profileService = new DriverProfileService(
-    audit,
-    new DriverProfileRepository(database),
-  );
+  const profileRepository = new DriverProfileRepository(database);
+  const profileService = new DriverProfileService(audit, profileRepository);
   const settingsService = new DriverSettingsService(
     audit,
     new DriverSettingsRepository(database),
@@ -282,6 +280,7 @@ async function createInstance(
     pool,
     database,
     audit,
+    profileRepository,
     profileService,
     settingsService,
     profileController,
@@ -3244,6 +3243,477 @@ describe.skipIf(!baseDatabaseUrl)(
           } finally {
             for (const instance of instances) {
               await instance.close();
+            }
+          }
+        }
+      },
+      60_000,
+    );
+
+    it(
+      "keeps device binding persistence inside valid PG connection lifecycle so immediate next-driver PATCH succeeds",
+      async () => {
+        const previousJwtSecret = process.env.JWT_SECRET;
+        if (!previousJwtSecret) {
+          process.env.JWT_SECRET =
+            "c060_synthetic_test_jwt_secret_minimum_32_characters!";
+        }
+        const suffix = randomUUID().slice(0, 8);
+        const touchedDrivers: string[] = [];
+        const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
+        const makeDriverClient = (
+          instance: Awaited<ReturnType<typeof createInstance>>,
+          driverId: string,
+          label: string,
+        ) => {
+          const identity = {
+            authMode: "bootstrap_headers" as const,
+            realm: "driver" as const,
+            actorType: "driver_user" as const,
+            actorId: driverId,
+            tenantId: null,
+            roleFamilies: ["driver" as const],
+            roles: ["driver_user"],
+            scopes: ["driver:read", "driver:write"],
+            requestId: null,
+          };
+          let seq = 0;
+          return new ApiClient({
+            baseUrl: "https://example.test",
+            fetch: async (url, init) => {
+              const parsed = new URL(String(url));
+              const action = `${init?.method ?? "GET"} ${parsed.pathname}`;
+              const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+              const requestId = `c060-dev-lc-${label}-${++seq}`;
+              try {
+                let output: unknown;
+                switch (action) {
+                  case "GET /api/driver/profile":
+                    output = await instance.profileController.getProfile(
+                      identity,
+                      requestId,
+                    );
+                    break;
+                  case "POST /api/driver/profile":
+                    output = await instance.profileController.createProfile(
+                      identity,
+                      body,
+                      requestId,
+                    );
+                    break;
+                  case "PATCH /api/driver/profile":
+                    output = await instance.profileController.updateProfile(
+                      identity,
+                      body,
+                      requestId,
+                    );
+                    break;
+                  default:
+                    throw new Error(`Unexpected SDK call: ${action}`);
+                }
+                return new Response(JSON.stringify(output), {
+                  status: 200,
+                  headers: { "Content-Type": "application/json" },
+                });
+              } catch (error) {
+                if (error instanceof ApiRequestError) {
+                  return new Response(JSON.stringify(error.getResponse()), {
+                    status: error.getStatus(),
+                    headers: { "Content-Type": "application/json" },
+                  });
+                }
+                throw error;
+              }
+            },
+          });
+        };
+        try {
+          for (const maxPoolSize of [1, 2, 10]) {
+            const driverX = `drv-c060-devlc-x-p${maxPoolSize}-${suffix}`;
+            const driverY = `drv-c060-devlc-y-p${maxPoolSize}-${suffix}`;
+            touchedDrivers.push(driverX, driverY);
+
+            const shared = await createInstance(
+              isolatedDatabaseUrl!,
+              driverX,
+              `devlc-p${maxPoolSize}`,
+              { maxPoolSize },
+            );
+            instances.push(shared);
+            const failureSpy = vi.spyOn(
+              shared.profileRepository,
+              "reportPersistenceFailure",
+            );
+            const clientX = makeDriverClient(
+              shared,
+              driverX,
+              `x-p${maxPoolSize}`,
+            );
+            const clientY = makeDriverClient(
+              shared,
+              driverY,
+              `y-p${maxPoolSize}`,
+            );
+
+            await clientX.createDriverProfile({ name: "One" });
+            await clientY.createDriverProfile({ name: "Other" });
+
+            const sessionService = new DriverDeviceSessionService(
+              new JwtAuthService(new IdentityRepository(shared.database)),
+              shared.profileService,
+              new DriverDeviceSessionRepository(shared.database),
+            );
+            await sessionService.onModuleInit();
+
+            const inviteX1 = await sessionService.issueRegistrationInvitation({
+              driverId: driverX,
+            });
+            const registeredX1 = await sessionService.register({
+              activationToken: inviteX1.activationToken,
+              deviceId: `dev-x1-p${maxPoolSize}-${suffix}`,
+              deviceLabel: "Device X1",
+            });
+
+            // Immediately PATCH another driver on the same shared instance with
+            // NO prepareProfileAuthority, NO delay, and NO retry.
+            const patchedY = await clientY.updateDriverProfile({
+              name: "Second",
+            });
+            expect(patchedY.name).toBe("Second");
+
+            const verify1 = await createInstance(
+              isolatedDatabaseUrl!,
+              driverY,
+              `devlc-v1-p${maxPoolSize}`,
+              { maxPoolSize: 1 },
+            );
+            instances.push(verify1);
+            expect((await verify1.client.getDriverProfile()).name).toBe(
+              "Second",
+            );
+            const verify1X = makeDriverClient(
+              verify1,
+              driverX,
+              `vx1-p${maxPoolSize}`,
+            );
+            const persistedX1 = await verify1X.getDriverProfile();
+            expect(persistedX1.name).toBe("One");
+            expect(
+              persistedX1.deviceBindings.find(
+                (b) => b.bindingId === registeredX1.bindingId,
+              )?.status,
+            ).toBe("active");
+
+            // Also verify rebinding (which runs revocation + binding) immediately
+            // followed by next-driver PATCH on the same instance.
+            const inviteX2 = await sessionService.issueRegistrationInvitation({
+              driverId: driverX,
+            });
+            const registeredX2 = await sessionService.register({
+              activationToken: inviteX2.activationToken,
+              deviceId: `dev-x2-p${maxPoolSize}-${suffix}`,
+              deviceLabel: "Device X2",
+            });
+
+            const patchedY2 = await clientY.updateDriverProfile({
+              name: "Third",
+            });
+            expect(patchedY2.name).toBe("Third");
+
+            const verify2 = await createInstance(
+              isolatedDatabaseUrl!,
+              driverY,
+              `devlc-v2-p${maxPoolSize}`,
+              { maxPoolSize: 1 },
+            );
+            instances.push(verify2);
+            expect((await verify2.client.getDriverProfile()).name).toBe(
+              "Third",
+            );
+            const verify2X = makeDriverClient(
+              verify2,
+              driverX,
+              `vx2-p${maxPoolSize}`,
+            );
+            const persistedX2 = await verify2X.getDriverProfile();
+            const statusById = new Map(
+              persistedX2.deviceBindings.map((b) => [b.bindingId, b.status]),
+            );
+            expect(statusById.get(registeredX2.bindingId)).toBe("active");
+            expect(statusById.get(registeredX1.bindingId)).toBe("revoked");
+            expect(failureSpy).not.toHaveBeenCalled();
+          }
+        } finally {
+          try {
+            if (instances[0] && touchedDrivers.length > 0) {
+              await instances[0].database.query(
+                "DELETE FROM iam.driver_refresh_families WHERE driver_id = ANY($1::text[])",
+                [touchedDrivers],
+              );
+              await instances[0].database.query(
+                "DELETE FROM iam.driver_device_invitations WHERE driver_id = ANY($1::text[])",
+                [touchedDrivers],
+              );
+              await instances[0].database.query(
+                "DELETE FROM iam.driver_device_bindings WHERE driver_id = ANY($1::text[])",
+                [touchedDrivers],
+              );
+              await instances[0].database.query(
+                "DELETE FROM ops.phase1_driver_profiles WHERE driver_id = ANY($1::text[])",
+                [touchedDrivers],
+              );
+            }
+          } finally {
+            for (const instance of instances) {
+              await instance.close();
+            }
+            if (previousJwtSecret === undefined) {
+              delete process.env.JWT_SECRET;
+            } else {
+              process.env.JWT_SECRET = previousJwtSecret;
+            }
+          }
+        }
+      },
+      60_000,
+    );
+
+    it(
+      "returns confirmed persisted profile on cross-instance GET even during concurrent device binding refresh or revocation",
+      async () => {
+        const previousJwtSecret = process.env.JWT_SECRET;
+        if (!previousJwtSecret) {
+          process.env.JWT_SECRET =
+            "c060_synthetic_test_jwt_secret_minimum_32_characters!";
+        }
+        const suffix = randomUUID().slice(0, 8);
+        const touchedDrivers: string[] = [];
+        const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
+        const spawn = async (
+          driverId: string,
+          label: string,
+          maxPoolSize: number,
+        ) => {
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            driverId,
+            label,
+            { maxPoolSize },
+          );
+          instances.push(instance);
+          return instance;
+        };
+        try {
+          // Part A: 5/5 cross-instance GET + synchronous recordDeviceBindingRefresh
+          // with zero mocks and zero query interception.
+          for (let i = 1; i <= 5; i += 1) {
+            const driverId = `drv-c060-getref-${i}-${suffix}`;
+            const bindingId = `bind-c060-getref-${i}-${suffix}`;
+            touchedDrivers.push(driverId);
+
+            const instanceA = await spawn(driverId, `getref-A-${i}`, 1);
+            await instanceA.client.createDriverProfile({
+              name: "QA Before",
+              phone: "test-01",
+            });
+            instanceA.profileService.recordDeviceBinding(
+              driverId,
+              {
+                bindingId,
+                deviceId: `dev-c060-getref-${i}-${suffix}`,
+                deviceLabel: "Synthetic Refresh Device",
+                status: "active",
+                issuedAt: "2026-12-29T00:00:00.000Z",
+                refreshedAt: "2026-12-29T00:00:00.000Z",
+                revokedAt: null,
+              },
+              `c060-getref-bind-${i}`,
+            );
+            await instanceA.profileService.prepareProfileAuthority(driverId);
+
+            const instanceB = await spawn(driverId, `getref-B-${i}`, 2);
+            await instanceB.profileService.prepareProfileAuthority(driverId);
+
+            await instanceA.client.updateDriverProfile({
+              name: "QA Confirmed",
+              phone: "test-02",
+            });
+            expect(await instanceA.client.getDriverProfile()).toMatchObject({
+              name: "QA Confirmed",
+              phone: "test-02",
+            });
+
+            const read = instanceB.client.getDriverProfile();
+            await new Promise((resolvePromise) => setImmediate(resolvePromise));
+            instanceB.profileService.recordDeviceBindingRefresh(
+              driverId,
+              bindingId,
+              new Date().toISOString(),
+            );
+            const profile = await read;
+            expect(profile.name).toBe("QA Confirmed");
+            expect(profile.phone).toBe("test-02");
+
+            // Control without concurrent refresh also returns confirmed values.
+            const control = await instanceB.client.getDriverProfile();
+            expect(control.name).toBe("QA Confirmed");
+            expect(control.phone).toBe("test-02");
+          }
+
+          // Part B: Formal register() rebinding revocation race (Promise timing
+          // gate only, real PG reads/writes).
+          const rebindDriverId = `drv-c060-getrev-${suffix}`;
+          touchedDrivers.push(rebindDriverId);
+          const instanceA = await spawn(rebindDriverId, "getrev-A", 1);
+          const instanceB = await spawn(rebindDriverId, "getrev-B", 2);
+          const failureSpyB = vi.spyOn(
+            instanceB.profileRepository,
+            "reportPersistenceFailure",
+          );
+          await instanceA.client.createDriverProfile({
+            name: "QA Before",
+            phone: "test-01",
+          });
+          const sessionA = new DriverDeviceSessionService(
+            new JwtAuthService(new IdentityRepository(instanceA.database)),
+            instanceA.profileService,
+            new DriverDeviceSessionRepository(instanceA.database),
+          );
+          await sessionA.onModuleInit();
+          const inviteA = await sessionA.issueRegistrationInvitation({
+            driverId: rebindDriverId,
+          });
+          const registeredA = await sessionA.register({
+            activationToken: inviteA.activationToken,
+            deviceId: `dev-rev-a-${suffix}`,
+            deviceLabel: "Device A",
+          });
+          await instanceA.profileService.prepareProfileAuthority(rebindDriverId);
+
+          await instanceB.profileService.prepareProfileAuthority(rebindDriverId);
+          const sessionB = new DriverDeviceSessionService(
+            new JwtAuthService(new IdentityRepository(instanceB.database)),
+            instanceB.profileService,
+            new DriverDeviceSessionRepository(instanceB.database),
+          );
+          await sessionB.onModuleInit();
+          const inviteB = await sessionB.issueRegistrationInvitation({
+            driverId: rebindDriverId,
+          });
+
+          await instanceA.client.updateDriverProfile({
+            name: "QA Confirmed",
+            phone: "test-02",
+          });
+          expect(await instanceA.client.getDriverProfile()).toMatchObject({
+            name: "QA Confirmed",
+            phone: "test-02",
+          });
+
+          const originalFindByDriverId =
+            instanceB.profileRepository.findByDriverId.bind(
+              instanceB.profileRepository,
+            );
+          const originalRevoke =
+            instanceB.profileService.recordDeviceBindingRevocation.bind(
+              instanceB.profileService,
+            );
+          let gatedFirstRead = false;
+          let resolveReadReturnedConfirmed!: () => void;
+          const readReturnedConfirmed = new Promise<void>((resolvePromise) => {
+            resolveReadReturnedConfirmed = resolvePromise;
+          });
+          let resolveRevocationRan!: () => void;
+          const revocationRan = new Promise<void>((resolvePromise) => {
+            resolveRevocationRan = resolvePromise;
+          });
+
+          instanceB.profileRepository.findByDriverId = async (
+            targetDriverId: string,
+          ) => {
+            const loaded = await originalFindByDriverId(targetDriverId);
+            if (!gatedFirstRead && targetDriverId === rebindDriverId) {
+              gatedFirstRead = true;
+              expect(loaded?.name).toBe("QA Confirmed");
+              expect(loaded?.phone).toBe("test-02");
+              resolveReadReturnedConfirmed();
+              await revocationRan;
+            }
+            return loaded;
+          };
+          instanceB.profileService.recordDeviceBindingRevocation = (
+            targetDriverId,
+            targetBindingId,
+            revokedAt,
+            actor,
+            requestId,
+          ) => {
+            const result = originalRevoke(
+              targetDriverId,
+              targetBindingId,
+              revokedAt,
+              actor,
+              requestId,
+            );
+            if (targetDriverId === rebindDriverId) {
+              resolveRevocationRan();
+            }
+            return result;
+          };
+
+          const readPromise = instanceB.client.getDriverProfile();
+          await readReturnedConfirmed;
+          const registerPromise = sessionB.register({
+            activationToken: inviteB.activationToken,
+            deviceId: `dev-rev-b-${suffix}`,
+            deviceLabel: "Device B",
+          });
+          const [readResult, registeredB] = await Promise.all([
+            readPromise,
+            registerPromise,
+          ]);
+          expect(readResult.name).toBe("QA Confirmed");
+          expect(readResult.phone).toBe("test-02");
+          expect(failureSpyB).not.toHaveBeenCalled();
+
+          await instanceB.profileService.prepareProfileAuthority(rebindDriverId);
+          const instanceC = await spawn(rebindDriverId, "getrev-C", 1);
+          const fresh = await instanceC.client.getDriverProfile();
+          expect(fresh.name).toBe("QA Confirmed");
+          expect(fresh.phone).toBe("test-02");
+          const statusByBinding = new Map(
+            fresh.deviceBindings.map((b) => [b.bindingId, b.status]),
+          );
+          expect(statusByBinding.get(registeredB.bindingId)).toBe("active");
+          expect(statusByBinding.get(registeredA.bindingId)).toBe("revoked");
+        } finally {
+          try {
+            if (instances[0] && touchedDrivers.length > 0) {
+              await instances[0].database.query(
+                "DELETE FROM iam.driver_refresh_families WHERE driver_id = ANY($1::text[])",
+                [touchedDrivers],
+              );
+              await instances[0].database.query(
+                "DELETE FROM iam.driver_device_invitations WHERE driver_id = ANY($1::text[])",
+                [touchedDrivers],
+              );
+              await instances[0].database.query(
+                "DELETE FROM iam.driver_device_bindings WHERE driver_id = ANY($1::text[])",
+                [touchedDrivers],
+              );
+              await instances[0].database.query(
+                "DELETE FROM ops.phase1_driver_profiles WHERE driver_id = ANY($1::text[])",
+                [touchedDrivers],
+              );
+            }
+          } finally {
+            for (const instance of instances) {
+              await instance.close();
+            }
+            if (previousJwtSecret === undefined) {
+              delete process.env.JWT_SECRET;
+            } else {
+              process.env.JWT_SECRET = previousJwtSecret;
             }
           }
         }

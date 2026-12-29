@@ -119,9 +119,10 @@ export class DriverProfileService implements OnModuleInit {
   // saveProfile's local publish distinguishes binding writes from read refreshes.
   private readonly deviceBindingWriteVersions = new Map<string, number>();
 
-  // Counts local write/binding mutations per driver so an in-flight read
-  // refresh cannot overwrite a newer committed local state.
-  private readonly profileMutationVersions = new Map<string, number>();
+  // Counts authoritative DB-backed profile writes published locally per driver
+  // so an in-flight read refresh cannot overwrite a newer committed local state.
+  // Synchronous device-binding mutations do not bump this counter.
+  private readonly profileWriteVersions = new Map<string, number>();
 
   constructor(
     private readonly auditNotificationService: AuditNotificationService,
@@ -135,7 +136,7 @@ export class DriverProfileService implements OnModuleInit {
       const data = await this.repository.loadAll();
       for (const profile of data) {
         this.profiles.set(profile.driverId, this.clone(profile));
-        this.bumpProfileMutationVersion(profile.driverId);
+        this.bumpProfileWriteVersion(profile.driverId);
       }
     } catch (error) {
       this.repository.reportPersistenceFailure(error, "module init");
@@ -144,7 +145,10 @@ export class DriverProfileService implements OnModuleInit {
 
   async readProfile(actorId?: string | null) {
     const driverId = this.resolveDriverId(actorId);
-    await this.prepareProfileAuthority(driverId);
+    const { loaded, persisted } = await this.refreshProfileAuthority(driverId);
+    if (loaded && persisted) {
+      return this.clone(persisted);
+    }
     return this.getProfile(driverId);
   }
 
@@ -168,14 +172,58 @@ export class DriverProfileService implements OnModuleInit {
   }
 
   async prepareProfileAuthority(driverId: string) {
-    if (!this.repository?.isEnabled()) return;
+    await this.refreshProfileAuthority(driverId);
+  }
+
+  private async refreshProfileAuthority(
+    driverId: string,
+  ): Promise<{ loaded: boolean; persisted: DriverProfileRecord | null }> {
+    if (!this.repository?.isEnabled()) {
+      return { loaded: false, persisted: null };
+    }
     await this.profileWrites.get(driverId);
-    const mutationVersionBeforeRead =
-      this.getProfileMutationVersion(driverId);
+    const profileWriteVersionBeforeRead =
+      this.getProfileWriteVersion(driverId);
+    const deviceBindingVersionBeforeRead =
+      this.getDeviceBindingWriteVersion(driverId);
     const profile = await this.repository.findByDriverId(driverId);
+    this.publishReadProfileToCache(
+      driverId,
+      profile,
+      profileWriteVersionBeforeRead,
+      deviceBindingVersionBeforeRead,
+    );
+    return { loaded: true, persisted: profile };
+  }
+
+  private publishReadProfileToCache(
+    driverId: string,
+    profile: DriverProfileRecord | null,
+    profileWriteVersionBeforeRead: number,
+    deviceBindingVersionBeforeRead: number,
+  ): void {
     if (
-      this.getProfileMutationVersion(driverId) !== mutationVersionBeforeRead
+      this.getProfileWriteVersion(driverId) !== profileWriteVersionBeforeRead
     ) {
+      return;
+    }
+    if (
+      this.getDeviceBindingWriteVersion(driverId) !==
+      deviceBindingVersionBeforeRead
+    ) {
+      const latest = this.profiles.get(driverId);
+      if (profile && latest) {
+        this.profiles.set(
+          driverId,
+          this.clone({
+            ...profile,
+            deviceBindings: cloneDeviceBindings(latest.deviceBindings),
+            updatedAt: latest.updatedAt,
+          }),
+        );
+      } else if (profile) {
+        this.profiles.set(driverId, this.clone(profile));
+      }
       return;
     }
     this.profiles.delete(driverId);
@@ -851,14 +899,14 @@ export class DriverProfileService implements OnModuleInit {
     return this.deviceBindingWriteVersions.get(driverId) ?? 0;
   }
 
-  private getProfileMutationVersion(driverId: string): number {
-    return this.profileMutationVersions.get(driverId) ?? 0;
+  private getProfileWriteVersion(driverId: string): number {
+    return this.profileWriteVersions.get(driverId) ?? 0;
   }
 
-  private bumpProfileMutationVersion(driverId: string): void {
-    this.profileMutationVersions.set(
+  private bumpProfileWriteVersion(driverId: string): void {
+    this.profileWriteVersions.set(
       driverId,
-      this.getProfileMutationVersion(driverId) + 1,
+      this.getProfileWriteVersion(driverId) + 1,
     );
   }
 
@@ -868,7 +916,6 @@ export class DriverProfileService implements OnModuleInit {
       profile.driverId,
       this.getDeviceBindingWriteVersion(profile.driverId) + 1,
     );
-    this.bumpProfileMutationVersion(profile.driverId);
   }
 
   private enqueueProfileWrite<T>(
@@ -953,7 +1000,7 @@ export class DriverProfileService implements OnModuleInit {
             }
           : saved;
       this.profiles.set(profile.driverId, this.clone(next));
-      this.bumpProfileMutationVersion(profile.driverId);
+      this.bumpProfileWriteVersion(profile.driverId);
     };
 
     const requiresExistingEmergencyContact =
@@ -1009,7 +1056,7 @@ export class DriverProfileService implements OnModuleInit {
               updatedAt: latest.updatedAt,
             }),
           );
-          this.bumpProfileMutationVersion(profile.driverId);
+          this.bumpProfileWriteVersion(profile.driverId);
         }
       }
     }).catch((error: unknown) => {

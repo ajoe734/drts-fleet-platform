@@ -105,8 +105,43 @@ export class DriverProfileRepository {
     profile: DriverProfileRecord,
     patch?: DriverProfileUpsertPatch,
   ) {
+    if (patch && "deviceBindingsOnly" in patch && patch.deviceBindingsOnly) {
+      return this.upsertDeviceBindings(profile);
+    }
     const saved = await this.upsertWithPrevious(profile, patch);
     return saved?.record;
+  }
+
+  private async upsertDeviceBindings(
+    profile: DriverProfileRecord,
+  ): Promise<DriverProfileRecord | undefined> {
+    if (!this.isEnabled()) {
+      return undefined;
+    }
+
+    // Device-binding writes must run as a single atomic SQL statement without
+    // opening a nested SAVEPOINT/withTransaction or querying a prior snapshot,
+    // so queued device writes cannot leak savepoints onto pooled connections.
+    const sql = `
+        INSERT INTO ops.phase1_driver_profiles (
+          driver_id, updated_at, record
+        ) VALUES ($1, $2, $3::jsonb)
+        ON CONFLICT (driver_id) DO UPDATE SET
+          updated_at = EXCLUDED.updated_at,
+          record = ops.phase1_driver_profiles.record || jsonb_build_object('deviceBindings', EXCLUDED.record->'deviceBindings', 'updatedAt', EXCLUDED.record->'updatedAt')
+        RETURNING record
+      `;
+    const result = await this.databaseService!.query<JsonRecordRow>(sql, [
+      profile.driverId,
+      profile.updatedAt,
+      JSON.stringify(profile),
+    ]);
+    return result?.rows[0]
+      ? this.parseRecord<DriverProfileRecord>(
+          result.rows[0].record,
+          "ops.phase1_driver_profiles",
+        )
+      : profile;
   }
 
   async upsertWithPrevious(
@@ -117,15 +152,15 @@ export class DriverProfileRepository {
       return undefined;
     }
 
+    if (patch && "deviceBindingsOnly" in patch && patch.deviceBindingsOnly) {
+      const record = await this.upsertDeviceBindings(profile);
+      return record ? { previous: null, record } : undefined;
+    }
+
     let updatedAtSql = "EXCLUDED.updated_at";
     let recordSql = "EXCLUDED.record";
 
-    if (patch && "deviceBindingsOnly" in patch && patch.deviceBindingsOnly) {
-      // Device-binding writes must never overwrite concurrently updated profile
-      // fields from a stale in-memory snapshot.
-      recordSql =
-        "ops.phase1_driver_profiles.record || jsonb_build_object('deviceBindings', EXCLUDED.record->'deviceBindings', 'updatedAt', EXCLUDED.record->'updatedAt')";
-    } else if (patch) {
+    if (patch) {
       const profilePatch = patch as DriverProfileUpdatePatch;
       // Merge the normalized PATCH fields with the current row under its SQL
       // write lock, including when a different API replica has saved first.

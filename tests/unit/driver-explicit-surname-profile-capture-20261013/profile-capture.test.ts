@@ -534,6 +534,132 @@ describe("explicit driver surname production profile capture", () => {
       deviceBindings: [binding],
     });
   });
+
+  it("executes deviceBindingsOnly upsert as a single query without withTransaction while keeping profile updates transactional", async () => {
+    const profile: DriverProfileRecord = {
+      driverId: "drv-device-sql",
+      name: "One",
+      phone: "test-01",
+      email: null,
+      photoUrl: null,
+      emergencyContact: null,
+      bankAccount: null,
+      deviceBindings: [
+        {
+          bindingId: "bind-sql-1",
+          deviceId: "dev-sql-1",
+          deviceLabel: "Device 1",
+          status: "active",
+          issuedAt: "2026-12-29T00:00:00.000Z",
+          refreshedAt: "2026-12-29T00:00:00.000Z",
+          revokedAt: null,
+        },
+      ],
+      updatedAt: "2026-12-29T00:00:05.000Z",
+    };
+    const query = vi.fn().mockResolvedValue({ rows: [{ record: profile }] });
+    const withTransaction = vi.fn(async (fn: (client: unknown) => unknown) =>
+      fn({ query }),
+    );
+    const repository = new DriverProfileRepository({
+      isEnabled: () => true,
+      query,
+      withTransaction,
+    } as never);
+
+    const savedBinding = await repository.upsert(profile, {
+      deviceBindingsOnly: true,
+    });
+    expect(savedBinding).toEqual(profile);
+    expect(withTransaction).not.toHaveBeenCalled();
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0]?.[0]).toContain("deviceBindings");
+
+    query.mockClear();
+    withTransaction.mockClear();
+
+    const savedProfile = await repository.upsertWithPrevious(
+      { ...profile, name: "Two" },
+      { name: "Two" },
+    );
+    expect(savedProfile?.record).toEqual(profile);
+    expect(withTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns authoritative DB read on readProfile when refresh or revocation mutates local bindings in flight", async () => {
+    const binding = {
+      bindingId: "bind-read-race",
+      deviceId: "dev-read-race",
+      deviceLabel: "Race Device",
+      status: "active" as const,
+      issuedAt: "2026-12-29T00:00:00.000Z",
+      refreshedAt: "2026-12-29T00:00:00.000Z",
+      revokedAt: null,
+    };
+    const stale: DriverProfileRecord = {
+      driverId: "drv-read-race",
+      name: "QA Before",
+      phone: "test-01",
+      email: null,
+      photoUrl: null,
+      emergencyContact: null,
+      bankAccount: null,
+      deviceBindings: [binding],
+      updatedAt: "2026-12-29T00:00:00.000Z",
+    };
+    const confirmed: DriverProfileRecord = {
+      ...stale,
+      name: "QA Confirmed",
+      phone: "test-02",
+      updatedAt: "2026-12-29T00:00:05.000Z",
+    };
+    let resolveFind!: (value: {
+      rows: Array<{ record: DriverProfileRecord }>;
+    }) => void;
+    let findStartedResolve!: () => void;
+    const findStarted = new Promise<void>((resolve) => {
+      findStartedResolve = resolve;
+    });
+    const repository = new DriverProfileRepository({
+      isEnabled: () => true,
+      query: (sql: string, params?: unknown[]) => {
+        if (!params) {
+          return Promise.resolve({ rows: [{ record: stale }] });
+        }
+        if (sql.includes("WHERE driver_id = $1")) {
+          findStartedResolve();
+          return new Promise((resolve) => {
+            resolveFind = resolve;
+          });
+        }
+        return Promise.resolve({ rows: [{ record: confirmed }] });
+      },
+    } as never);
+    const service = new DriverProfileService(
+      new AuditNotificationService(),
+      repository,
+    );
+    await service.onModuleInit();
+
+    const readPromise = service.readProfile("drv-read-race");
+    await findStarted;
+    const refreshedAt = "2026-12-29T00:00:09.000Z";
+    service.recordDeviceBindingRefresh(
+      "drv-read-race",
+      binding.bindingId,
+      refreshedAt,
+    );
+    resolveFind({ rows: [{ record: confirmed }] });
+    const readResult = await readPromise;
+    expect(readResult.name).toBe("QA Confirmed");
+    expect(readResult.phone).toBe("test-02");
+    expect(service.getProfileForDriver("drv-read-race")).toMatchObject({
+      name: "QA Confirmed",
+      phone: "test-02",
+      updatedAt: refreshedAt,
+      deviceBindings: [{ ...binding, refreshedAt }],
+    });
+  });
 });
 
 describe("actual SDK JSON transport to typed controller and repository", () => {
