@@ -64,7 +64,10 @@ for (const trigger of ["timeout", "disposed"]) {
       // Reproduce a worker registering masks between the list reporter's
       // separate writes of a line and its newline on the runner pipe.
       if (process.platform === "linux")
-        appendFileSync(`/proc/${process.ppid}/fd/1`, "unfinished reporter line");
+        appendFileSync(
+          `/proc/${process.ppid}/fd/1`,
+          "unfinished reporter line",
+        );
       await recordOrderEvidence("before", "before", { pax }, info);
       await progress.step("readback", () =>
         recordOrderEvidence("after", "after", { pax }, info),
