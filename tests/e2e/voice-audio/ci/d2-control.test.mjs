@@ -1,5 +1,17 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { Socket } from "node:net";
 import { after, mock, test } from "node:test";
 import {
@@ -18,6 +30,8 @@ import {
 } from "../evidence/format.mjs";
 import { pricingSha256 } from "../provider/preflight.mjs";
 
+// Let Node emit its static TypeScript loader warning before guarding controller output.
+await new Promise((resolve) => setImmediate(resolve));
 const offline = () => assert.fail("unexpected network or console output");
 const guards = [
   mock.method(globalThis, "fetch", offline),
@@ -739,8 +753,9 @@ const wireLimit = 192 * 1024;
 // Match the pinned build's pretty JSON, 69 ELF entries (20 external),
 // 104 dependencies and 395 version requirements. Use synthetic libraries
 // and size their version labels before the fixture computes any digests.
-function sizedPbx(size) {
+function sizedPbx(size, changeRun) {
   return fixture({
+    changeRun,
     encodePbx(manifest) {
       const { elf } = manifest;
       while (elf.length < 69) {
@@ -988,4 +1003,329 @@ test("the final approval read rejects stale HTTP data even if requested just now
     return response;
   };
   await refused(f, "github_read_failed");
+});
+
+// Exercise the executable with its real readers. Only the wire goes to a
+// loopback HTTP server. No fixture path or transport switch exists in the CLI.
+function cliFixture(size = 57222, changeRun) {
+  const from = Date.now() - 60_000;
+  const window = {
+    validFrom: new Date(from).toISOString(),
+    validUntil: new Date(from + 3600_000).toISOString(),
+  };
+  const f = sizedPbx(size, (run) => {
+    Object.assign(run, window);
+    changeRun?.(run);
+  });
+  Object.assign(f.rates.pricing, window);
+  f.settings.deployment_branch_policy = {
+    protected_branches: false,
+    custom_branch_policies: true,
+  };
+  f.branches = {
+    total_count: 1,
+    branch_policies: [{ id: 101, name: "main", type: "branch" }],
+  };
+  f.objects = [];
+  f.policiesRead = 0;
+  for (const role of [
+    "plan",
+    "grant",
+    "deployment",
+    "rates",
+    "artifacts",
+    "records",
+    "pins",
+    "receipts",
+  ]) {
+    const prefix = "D2_" + role.toUpperCase();
+    f.env[prefix + "_BUCKET"] = "private-" + role;
+    f.env[prefix + "_TOKEN"] = "reader-" + role;
+  }
+  return f;
+}
+
+async function serveFixture(f, req) {
+  assert.equal(req.method, "GET");
+  const url = "https:/" + req.url;
+  const auth = req.headers.authorization;
+  assert.match(req.headers["cache-control"], /no-cache/u);
+  assert.match(req.headers["cache-control"], /no-store/u);
+  f.onRequest?.(url);
+
+  if (url.startsWith(root)) {
+    assert.equal(auth, "Bearer synthetic-token");
+    if (url.endsWith("/deployment-branch-policies")) {
+      f.policiesRead++;
+      return Response.json(f.branches);
+    }
+    if (url === root + "actions/runs/9000")
+      return Response.json({ ...f.runs[0], status: "in_progress" });
+    return f.sources.get(url, { method: "GET", redirect: "error" });
+  }
+  assert.ok(f.policiesRead > 0);
+  assert.ok(f.reads.includes("actions/runs/9000/approvals"));
+  assert.ok(f.reads.includes("environments/voice-audio-d2"));
+  const [, role, encoded] =
+    /^https:\/\/storage\.googleapis\.com\/storage\/v1\/b\/private-([a-z]+)\/o\/([^/?]+)\?alt=media$/u.exec(
+      url,
+    );
+  assert.equal(auth, "Bearer reader-" + role);
+  const key = decodeURIComponent(encoded);
+  f.objects.push([role, key]);
+  if (key.startsWith("sha256/")) {
+    const uri = artifactRef(key.slice(7)).uri;
+    const bytes =
+      role === "artifacts"
+        ? f.artifacts.rows.find((row) => row.reference.uri === uri)?.bytes
+        : role === "receipts" && f.receipts.get(uri);
+    return bytes ? new Response(bytes) : new Response(null, { status: 404 });
+  }
+  assert.ok(
+    [
+      "records",
+      "pins",
+      "artifacts",
+      "plan",
+      "rates",
+      "grant",
+      "deployment",
+    ].includes(role),
+  );
+  const history = ["records", "pins"].includes(role);
+  assert.equal(key, (history ? "" : "runs/9000/1/") + role + ".json");
+  let value;
+  if (history) value = { rows: f[role], totalCount: f[role].length };
+  else if (role === "artifacts")
+    value = {
+      rows: f.artifacts.rows.map((row) => row.reference),
+      totalCount: f.artifacts.totalCount,
+    };
+  else {
+    value = { ...f[role] };
+    delete value.readAt;
+  }
+  return new Response(manifestBytes(value));
+}
+
+async function cli(f, args = []) {
+  const dir = mkdtempSync(join(tmpdir(), "d2-cli-"));
+  const errors = [];
+  const server = createServer(async (req, res) => {
+    try {
+      const response = await serveFixture(f, req);
+      res.writeHead(response.status, {
+        "Cache-Control": "private, no-store",
+        ...Object.fromEntries(response.headers),
+      });
+      res.end(Buffer.from(await response.arrayBuffer()));
+    } catch (error) {
+      errors.push(error);
+      res.writeHead(500).end();
+    }
+  });
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const intercept = `
+      const send = globalThis.fetch;
+      globalThis.fetch = (url, init) => {
+        if(!url.startsWith("https://") || init.method!=="GET" || init.redirect!=="error" || init.cache!=="no-store" || !init.signal)
+          throw Error("unsafe request");
+        return send("http://127.0.0.1:${server.address().port}/" + url.slice(8), init);
+      };
+    `;
+    const child = spawn(
+      process.execPath,
+      [
+        "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
+        "--import=data:text/javascript," + encodeURIComponent(intercept),
+        fileURLToPath(new URL("../run.mjs", import.meta.url)),
+        "--d2-preflight",
+        ...args,
+      ],
+      {
+        cwd: dir,
+        env: { ...f.env, RUNNER_TEMP: dir, HOME: dir, TMPDIR: dir },
+        timeout: 15000,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let out = "",
+      err = "";
+    child.stdout.on("data", (b) => (out += b));
+    child.stderr.on("data", (b) => (err += b));
+    const [status] = await once(child, "close");
+    if (errors.length) throw errors[0];
+    assert.equal(out, "");
+    assert.doesNotMatch(
+      err,
+      /private|reader-|synthetic-token|voice-evidence|@example/iu,
+    );
+    const names = readdirSync(dir);
+    if (status !== 0) {
+      assert.equal(status, 2);
+      assert.deepEqual(names, []);
+      assert.match(err, /^D2 preflight refused: [a-zA-Z0-9_, ]+\n$/u);
+      return { error: err };
+    }
+    assert.equal(err, "");
+    assert.deepEqual(names, ["d2-preflight.json"]);
+    const file = join(dir, names[0]);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    const json = readFileSync(file, "utf8");
+    assert.doesNotMatch(
+      json,
+      /private|reader-|synthetic-token|voice-evidence|@example|approver|artifacts|elf|receipt/iu,
+    );
+    return JSON.parse(json);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("protected CLI reads the 57,222-byte PBX and the full ledger without a control secret", async () => {
+  const f = cliFixture();
+  f.past(1, 2 * usd);
+  f.past(2);
+  const result = await cli(f);
+  assert.equal(result.error, undefined);
+  assert.equal(result.kind, "d2_preflight");
+  assert.equal(f.policiesRead, 3);
+  assert.equal(result.liveAuthorized, false);
+  assert.equal(result.livePasses, 0);
+  assert.equal(result.spentUsdMicros, 7 * usd);
+  assert.equal(result.remainingUsdMicros, 8 * usd);
+  assert.equal(f.objects.filter(([role]) => role === "receipts").length, 1);
+  assert.ok(
+    f.objects.some(
+      ([role, key]) =>
+        role === "artifacts" &&
+        key === "sha256/" + f.artifacts.rows[1].reference.sha256,
+    ),
+  );
+});
+
+async function cliRefused(f, reason, args) {
+  const result = await cli(f, args);
+  assert.equal(result.error, "D2 preflight refused: " + reason + "\n");
+}
+
+test("protected CLI blocks missing approvals, non-main policies and the wrong controller before any object read", async () => {
+  for (const change of [
+    (f) => f.history.pop(),
+    (f) => f.history[0].user.id++,
+    (f) => f.history[0].environments[0].id++,
+    (f) => delete f.settings.deployment_branch_policy,
+    (f) => (f.branches.branch_policies[0].type = "tag"),
+    (f) => (f.branches.branch_policies[0].name = "main*"),
+    (f) => f.branches.total_count++,
+    (f) => (f.runs[0].head_sha = candidateSha),
+  ]) {
+    const f = cliFixture();
+    change(f);
+    await cliRefused(f, "github_approval_or_main_policy_unverified");
+    assert.deepEqual(f.objects, []);
+  }
+});
+
+test("protected CLI rejects revoked, changed or expired authority and mismatched measurements", async () => {
+  const expired = cliFixture(57222, (run) => {
+    run.validUntil = new Date(Date.now() - 1).toISOString();
+  });
+  await cliRefused(expired, "outside_authorization_window");
+  for (const [reason, change] of [
+    ["invalid_control", (f) => (f.plan.controllerSha = candidateSha)],
+    ["unverified_materials", (f) => (f.grant.revoked = true)],
+    ["unverified_materials", (f) => delete f.grant.approverVerified],
+    [
+      "unverified_materials",
+      (f) => (f.deployment.resources.apiImageDigest = "sha256:" + id("drift")),
+    ],
+    [
+      "pricing_unverified",
+      (f) =>
+        (f.rates.pricing.validUntil = new Date(Date.now() - 1).toISOString()),
+    ],
+    [
+      "grant_changed",
+      (f) => {
+        f.onRequest = (url) => {
+          if (url.includes("/private-pins/")) f.grant.revoked = true;
+        };
+      },
+    ],
+    [
+      "github_read_failed",
+      (f) => {
+        f.onRequest = () => {
+          if (f.policiesRead === 2) f.branches.branch_policies[0].name = "dev";
+        };
+      },
+    ],
+  ]) {
+    const f = cliFixture();
+    change(f);
+    await cliRefused(f, reason);
+  }
+});
+
+test("protected CLI refuses over-capacity, replaced or truncated originals and sensitive material without writing files", async () => {
+  const f = cliFixture();
+  const metadata = materialBytes(f) - 57222;
+  await cliRefused(
+    cliFixture(materialLimit - metadata + 1),
+    "source_unavailable artifacts",
+  );
+  for (const change of [
+    (row) => (row.bytes = row.bytes.subarray(0, 48000)),
+    (row) => (row.bytes[17] ^= 1),
+    (row) => (row.bytes = Buffer.from("private@example.invalid")),
+  ]) {
+    const bad = cliFixture();
+    change(bad.artifacts.rows[1]);
+    await cliRefused(bad, "unverified_materials");
+  }
+});
+
+test("protected CLI refuses partial or altered ledger evidence and enforces both cost caps", async () => {
+  for (const [reason, change] of [
+    ["ledger_unverified", (f) => f.records.pop()],
+    ["ledger_unverified", (f) => f.pins.pop()],
+    ["ledger_altered", (f) => f.records[0].reservedUsdMicros--],
+    ["ledger_altered", (f) => f.receipts.values().next().value[0]++],
+    ["source_unavailable receipts", (f) => f.receipts.clear()],
+  ]) {
+    const f = cliFixture();
+    f.past(1, usd);
+    change(f);
+    await cliRefused(f, reason);
+  }
+  const full = cliFixture();
+  for (let id = 1; id <= 3; id++) full.past(id);
+  assert.equal((await cli(full)).remainingUsdMicros, 0);
+  full.past(4, 1);
+  await cliRefused(full, "total_budget_exhausted");
+  await cliRefused(
+    cliFixture(57222, (run) => run.scope.costCeilingUsdMicros++),
+    "invalid_cost_ceiling",
+  );
+});
+
+test("protected CLI has no control file, legacy secret or candidate-selected source path", async () => {
+  const f = cliFixture();
+  await cliRefused(f, "invalid_dispatch", ["--control", "/private/input"]);
+  f.env.D2_CONTROL = "private";
+  await cliRefused(f, "invalid_dispatch");
+  delete f.env.D2_CONTROL;
+  delete f.env.D2_PLAN_BUCKET;
+  delete f.env.D2_PINS_TOKEN;
+  await cliRefused(
+    f,
+    "source_configuration_missing D2_PLAN_BUCKET,D2_PINS_TOKEN",
+  );
+  assert.deepEqual(f.reads, []);
+  assert.deepEqual(f.objects, []);
 });

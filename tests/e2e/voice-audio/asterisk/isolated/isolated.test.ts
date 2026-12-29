@@ -11,7 +11,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { connect, createServer, type AddressInfo, type Socket } from "node:net";
+import { connect, createServer, type AddressInfo, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -195,6 +195,50 @@ describe("startAriRelay", () => {
     ]);
     expect([events, gaps]).toEqual([[], []]);
   });
+
+  test.each([1, 23])(
+    "disables Nagle on the PBX media socket and preserves masked audio split after frame %i",
+    async (split) => {
+      const noDelay = vi.spyOn(Socket.prototype, "setNoDelay");
+      cleanups.push(() => noDelay.mockRestore());
+      const seen: Buffer[] = [];
+      const { pbx, worker, received, media, events, gaps } = await relayTo(
+        (socket) => {
+          socket.on("data", (chunk) => seen.push(chunk));
+          socket.write(UPGRADE);
+        },
+      );
+      worker.write("GET /media/isolated HTTP/1.1\r\n\r\n");
+      await vi.waitFor(() =>
+        expect(Buffer.concat(received).toString()).toBe(UPGRADE),
+      );
+      // Check the destination and setting before audio, independent of ACK timing.
+      expect(noDelay.mock.calls).toEqual([[true]]);
+      expect(noDelay.mock.contexts).toEqual([
+        expect.objectContaining({ remotePort: pbx[0]!.localPort }),
+      ]);
+
+      const frames = Array.from({ length: 50 }, (_, index) => {
+        const mask = Buffer.from([53, 90, 47, 22]);
+        const payload = Buffer.alloc(160, index).map(
+          (byte, at) => byte ^ mask[at % 4]!,
+        );
+        return Buffer.concat([
+          Buffer.from([0x82, 0xfe, 0, 160]),
+          mask,
+          payload,
+        ]);
+      });
+      const first = Buffer.concat(frames.slice(0, split));
+      worker.write(first);
+      await vi.waitFor(() => expect(Buffer.concat(seen)).toEqual(first));
+      worker.write(Buffer.concat(frames.slice(split)));
+      await vi.waitFor(() =>
+        expect(Buffer.concat(seen)).toEqual(Buffer.concat(frames)),
+      );
+      expect([media, events, gaps]).toEqual([[], [], []]);
+    },
+  );
 
   test("passes other requests through unchanged and unread", async () => {
     const request = "GET /ari/channels HTTP/1.1\r\nHost: pbx\r\n\r\nbody";

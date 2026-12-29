@@ -22,6 +22,7 @@ export default async function FleetLoginPage({
 }) {
   const params = (await searchParams) ?? {};
   const locale = await getServerLocale();
+  const retryInvitation = params.error === "INVITATION_LOGIN_RETRY";
 
   return (
     <main
@@ -86,11 +87,15 @@ export default async function FleetLoginPage({
             method="GET"
             style={{ marginTop: 24, display: "grid" }}
           >
-            <input
-              type="hidden"
-              name="redirect_uri"
-              value={loginReturnPath(params.redirect_uri)}
-            />
+            {retryInvitation ? (
+              <input type="hidden" name="retry_invitation" value="1" />
+            ) : (
+              <input
+                type="hidden"
+                name="redirect_uri"
+                value={loginReturnPath(params.redirect_uri)}
+              />
+            )}
             <button
               type="submit"
               style={{
@@ -104,34 +109,51 @@ export default async function FleetLoginPage({
                 cursor: "pointer",
               }}
             >
-              {t("login.google", locale)}
+              {t(
+                retryInvitation ? "login.retryInvitation" : "login.google",
+                locale,
+              )}
             </button>
           </form>
 
-          <div
-            style={{
-              marginTop: 20,
-              paddingTop: 20,
-              borderTop: `1px solid ${th.border}`,
-            }}
-          >
-            <p
+          {retryInvitation ? (
+            <a
+              href="/login"
               style={{
-                fontSize: 12,
-                textTransform: "uppercase",
-                letterSpacing: "0.05em",
-                opacity: 0.7,
+                display: "block",
+                marginTop: 20,
+                textAlign: "center",
+                color: th.text,
               }}
             >
-              {t("login.password.divider", locale)}
-            </p>
-            <PortalPasswordLoginForm
-              messages={buildPortalAuthMessages(locale)}
-              endpoint="/api/auth/password-login"
-              forgotPasswordHref="/forgot-password"
-              successHref={loginReturnPath(params.redirect_uri)}
-            />
-          </div>
+              {t("login.regular", locale)}
+            </a>
+          ) : (
+            <div
+              style={{
+                marginTop: 20,
+                paddingTop: 20,
+                borderTop: `1px solid ${th.border}`,
+              }}
+            >
+              <p
+                style={{
+                  fontSize: 12,
+                  textTransform: "uppercase",
+                  letterSpacing: "0.05em",
+                  opacity: 0.7,
+                }}
+              >
+                {t("login.password.divider", locale)}
+              </p>
+              <PortalPasswordLoginForm
+                messages={buildPortalAuthMessages(locale)}
+                endpoint="/api/auth/password-login"
+                forgotPasswordHref="/forgot-password"
+                successHref={loginReturnPath(params.redirect_uri)}
+              />
+            </div>
+          )}
 
           <p
             style={{

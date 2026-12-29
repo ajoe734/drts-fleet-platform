@@ -10,8 +10,6 @@ import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { driveCall } from "./compose/drive-call.mjs";
-import { createIsolatedStageFactories } from "./compose/isolated-wiring.mjs";
 import { createLifecycleCancellation } from "./compose/lifecycle.mjs";
 import {
   EXIT_CODES,
@@ -20,19 +18,31 @@ import {
 } from "./compose/run-harness.mjs";
 import { EvidenceError } from "./evidence/format.mjs";
 
-export const wiring = Object.freeze({
-  stageFactories: Object.freeze({ ...createIsolatedStageFactories() }),
-  driveCall,
-  // Worst case 280 + 10 * 45 + 10 + 4 * 35 = 880 s, inside the 900 s limit of
-  // the execution envelope in tools/voice-d2-live-provider. The basis of each
-  // limit is in compose/README.md, "Time limits".
-  timeouts: Object.freeze({
-    acquireMs: 280_000,
-    callMs: 45_000,
-    drainMs: 10_000,
-    releaseMs: 35_000,
-  }),
-});
+// The protected CLI never imports the execution adapters or constructs stages.
+const self = fileURLToPath(import.meta.url);
+const invoked = process.argv[1] && realpathSync(process.argv[1]) === self;
+async function executionWiring() {
+  const { driveCall } = await import("./compose/drive-call.mjs");
+  const { createIsolatedStageFactories } =
+    await import("./compose/isolated-wiring.mjs");
+  return Object.freeze({
+    stageFactories: Object.freeze({ ...createIsolatedStageFactories() }),
+    driveCall,
+    // Worst case 280 + 10 * 45 + 10 + 4 * 35 = 880 s, inside the 900 s limit of
+    // the execution envelope in tools/voice-d2-live-provider. The basis of each
+    // limit is in compose/README.md, "Time limits".
+    timeouts: Object.freeze({
+      acquireMs: 280_000,
+      callMs: 45_000,
+      drainMs: 10_000,
+      releaseMs: 35_000,
+    }),
+  });
+}
+export const wiring =
+  invoked && process.argv.includes("--d2-preflight")
+    ? {}
+    : await executionWiring();
 
 function readJson(path, option) {
   try {
@@ -70,19 +80,28 @@ export async function main(
 ) {
   // Only the protected controller checkout runs this command. The scoped
   // credentials and the untrusted candidate never reach a stage factory.
-  if (argv.length === 1 && argv[0] === "--d2-preflight") {
-    const { preflightD2Dispatch } = await import("./ci/d2-approval.mjs");
-    const result = await preflightD2Dispatch(process.env);
-    if (!result.ok) {
-      console.error(`D2 preflight refused: ${result.reason}`);
-      return EXIT_CODES.blocked;
+  if (argv.includes("--d2-preflight")) {
+    let reason = "invalid_dispatch";
+    try {
+      if (argv.length === 1) {
+        const { preflightProtectedD2 } = await import("./ci/d2-sources.mjs");
+        const result = await preflightProtectedD2(process.env);
+        if (result.ok) {
+          reason = "summary_unavailable";
+          writeFileSync(
+            join(process.env.RUNNER_TEMP, "d2-preflight.json"),
+            result.json,
+            { mode: 0o600, flag: "wx" },
+          );
+          return EXIT_CODES.passed;
+        }
+        reason = result.reason;
+      }
+    } catch {
+      // Never print file names, API bodies, settings or exception messages.
     }
-    writeFileSync(
-      join(process.env.RUNNER_TEMP, "d2-preflight.json"),
-      result.json,
-      { mode: 0o600, flag: "wx" },
-    );
-    return EXIT_CODES.passed;
+    console.error(`D2 preflight refused: ${reason}`);
+    return EXIT_CODES.blocked;
   }
   const cancellation = createLifecycleCancellation();
   const stop = (signal) => cancellation.cancel(signal);
@@ -113,8 +132,7 @@ export async function main(
   }
 }
 
-const self = fileURLToPath(import.meta.url);
-if (process.argv[1] && realpathSync(process.argv[1]) === self) {
+if (invoked) {
   // If a pending cleanup ever lets the process drain, that is not a success.
   process.exitCode = EXIT_CODES.failed;
   process.exit(await main(process.argv.slice(2)));
