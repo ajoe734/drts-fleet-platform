@@ -3204,4 +3204,217 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: NativeVoiceCallRoute (R1-R4)
       oai.route.close();
     }
   });
+
+  it("handles OpenAI >256 variant combinations for F (lock) and A (equivalent unlock) on formal NativeVoiceCallRoute (Codex b497c718 Findings 1 & 2)", async () => {
+    const audio160 = Buffer.alloc(160, 0x55).toString("base64");
+    const startAt = (
+      oai: ReturnType<typeof setupOpenAi>,
+      itemId: string,
+      audioStartMs: number,
+    ) => {
+      oai.sendServer({
+        type: "input_audio_buffer.speech_started",
+        audio_start_ms: audioStartMs,
+        item_id: itemId,
+      });
+    };
+    const stopAt = (
+      oai: ReturnType<typeof setupOpenAi>,
+      itemId: string,
+      audioEndMs: number,
+    ) => {
+      oai.sendServer({
+        type: "input_audio_buffer.speech_stopped",
+        audio_end_ms: audioEndMs,
+        item_id: itemId,
+      });
+    };
+
+    const F = [
+      ["請十 ", "分", "鐘", "後", "來", "接", "我"],
+      ["請十 ", "分 ", "钟", "后", "来", "接 ", "我。"],
+      ["請十 ", " 分", "鐘 ", "後 ", "來 ", "接 ", "我。"],
+      ["請十", "分", "鐘", "後", "來", "接", "我"],
+    ] as const;
+    const A = [
+      ["不要", "預", "約", "，", "現在就", "要"],
+      ["不要 ", "预", "约", ",", "现在就", "要。"],
+      ["不要\u3000", "預", "約 ", "， ", "現在就", "要 "],
+    ] as const;
+
+    // Finding 1: F forward, no-audio, reverse column order, and controls
+    for (const [label, rows, withAudio, reverseCols] of [
+      ["F-fwd-audio", F, true, false],
+      ["F-fwd-no-audio", F, false, false],
+      ["F-rev-audio", F, true, true],
+      ["F-last-only", [F[3]], true, false],
+      ["F-last-first", [F[3], F[0], F[1], F[2]], true, false],
+      [
+        "F-row2-col4",
+        [F[0], F[1], ["請十 ", " 分", "鐘 ", "後 ", "來", "接 ", "我。"], F[3]],
+        true,
+        false,
+      ],
+    ] as const) {
+      const oai = setupOpenAi();
+      try {
+        startAt(oai, "u1", 0);
+        stopAt(oai, "u1", 1000);
+        for (const row of rows) {
+          const indices = reverseCols
+            ? [...row.keys()].reverse()
+            : [...row.keys()];
+          for (const idx of indices) {
+            oai.transcribe("u1", row[idx]!, idx);
+          }
+        }
+        oai.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+        await vi.advanceTimersByTimeAsync(100);
+        if (withAudio) oai.playModelAudio(audio160);
+        oai.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+        await vi.advanceTimersByTimeAsync(100);
+        startAt(oai, "u2", 2000);
+        stopAt(oai, "u2", 3000);
+        oai.transcribe("u2", "好", 0);
+        oai.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+        await vi.advanceTimersByTimeAsync(100);
+        startAt(oai, "u3", 4000);
+        stopAt(oai, "u3", 5000);
+        oai.transcribe("u3", "現在就要", 0);
+        oai.callTool("c4", "prepare_booking", ON_DEMAND_ARGS);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(oai.tools, label).toEqual(["prepare_booking"]);
+        expect(
+          oai.functionOutputs().map((o) => [o.call_id, o.response.outcome]),
+          label,
+        ).toEqual([
+          ["c1", "needs_input"],
+          ["c2", "needs_input"],
+          ["c3", "needs_input"],
+          ["c4", "ok"],
+        ]);
+      } finally {
+        oai.route.close();
+      }
+    }
+
+    // Finding 2: A after POI clue (only c1 blocked; c2..c4 ok)
+    const aPoi = setupOpenAi();
+    try {
+      startAt(aPoi, "u1", 0);
+      stopAt(aPoi, "u1", 1000);
+      aPoi.transcribe("u1", "我在七點半便利商店要叫車", 0);
+      aPoi.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      aPoi.playModelAudio(audio160);
+      startAt(aPoi, "u2", 2000);
+      stopAt(aPoi, "u2", 3000);
+      for (const row of A) {
+        row.forEach((part, idx) => aPoi.transcribe("u2", part, idx));
+      }
+      aPoi.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      aPoi.playModelAudio(audio160);
+      aPoi.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      startAt(aPoi, "u3", 4000);
+      stopAt(aPoi, "u3", 5000);
+      aPoi.transcribe("u3", "現在就要", 0);
+      aPoi.callTool("c4", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(aPoi.tools).toEqual([
+        "prepare_booking",
+        "prepare_booking",
+        "prepare_booking",
+      ]);
+      expect(
+        aPoi.functionOutputs().map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "ok"],
+        ["c3", "ok"],
+        ["c4", "ok"],
+      ]);
+    } finally {
+      aPoi.route.close();
+    }
+
+    // Finding 2: existing booking inquiry, c2 after A[0], no re-lock after A[1..2]
+    const aInquiry = setupOpenAi();
+    try {
+      startAt(aInquiry, "u1", 0);
+      stopAt(aInquiry, "u1", 1000);
+      aInquiry.transcribe("u1", "我想查我明天的預約單", 0);
+      aInquiry.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      aInquiry.playModelAudio(audio160);
+      startAt(aInquiry, "u2", 2000);
+      stopAt(aInquiry, "u2", 3000);
+      A[0].forEach((part, idx) => aInquiry.transcribe("u2", part, idx));
+      aInquiry.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      A[1].forEach((part, idx) => aInquiry.transcribe("u2", part, idx));
+      A[2].forEach((part, idx) => aInquiry.transcribe("u2", part, idx));
+      aInquiry.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      startAt(aInquiry, "u3", 4000);
+      stopAt(aInquiry, "u3", 5000);
+      aInquiry.transcribe("u3", "現在就要", 0);
+      aInquiry.callTool("c4", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(aInquiry.tools).toEqual([
+        "prepare_booking",
+        "prepare_booking",
+        "prepare_booking",
+      ]);
+      expect(
+        aInquiry.functionOutputs().map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "ok"],
+        ["c3", "ok"],
+        ["c4", "ok"],
+      ]);
+    } finally {
+      aInquiry.route.close();
+    }
+
+    // Finding 2 negative control: conflict variant blocks c2/c3 until u3
+    const aConflict = setupOpenAi();
+    try {
+      startAt(aConflict, "u1", 0);
+      stopAt(aConflict, "u1", 1000);
+      aConflict.transcribe("u1", "我在七點半便利商店要叫車", 0);
+      aConflict.callTool("c1", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      aConflict.playModelAudio(audio160);
+      startAt(aConflict, "u2", 2000);
+      stopAt(aConflict, "u2", 3000);
+      for (const row of A) {
+        row.forEach((part, idx) => aConflict.transcribe("u2", part, idx));
+      }
+      aConflict.transcribe("u2", "現在不行", 5);
+      aConflict.callTool("c2", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      aConflict.playModelAudio(audio160);
+      aConflict.callTool("c3", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      startAt(aConflict, "u3", 4000);
+      stopAt(aConflict, "u3", 5000);
+      aConflict.transcribe("u3", "現在就要", 0);
+      aConflict.callTool("c4", "prepare_booking", ON_DEMAND_ARGS);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(aConflict.tools).toEqual(["prepare_booking"]);
+      expect(
+        aConflict.functionOutputs().map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([
+        ["c1", "needs_input"],
+        ["c2", "needs_input"],
+        ["c3", "needs_input"],
+        ["c4", "ok"],
+      ]);
+    } finally {
+      aConflict.route.close();
+    }
+  });
 });

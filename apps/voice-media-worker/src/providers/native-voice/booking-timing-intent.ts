@@ -116,6 +116,58 @@ function normalizeText(raw: string): string {
   return normalizeFragment(raw).trim();
 }
 
+const WHITESPACE_RUN_RE = /\s+/gu;
+// Neutral punctuation/symbols that never participate in any timing regex
+// (preserving `-`, `/`, `:`, `.`, `_` used by dates, times, pre-book, decimals, and `\b`).
+const NEUTRAL_PUNCT_RE = /(?:(?![-/:._])[\p{P}\p{S}])+/gu;
+// Spaces immediately preceded by ASCII/digits (English/time clues) or
+// 不要/不用/不是 (negated-reservation exception) may be crossed by a regex;
+// every other space and every canonical comma `,` is an exact regex barrier.
+const UNSAFE_SPACE_PREFIX_RE = /(?:[a-z0-9]|不要|不用|不是)$/u;
+const TRAILING_NEGATED_RESERVATION_PREFIX_RE =
+  /(?:(?:不要|不用|不是)\s*預?|不)$/u;
+
+type XianZaiState = "empty" | "xian" | "xianzai" | "other";
+
+function canonicalizePartVariant(raw: string): string {
+  return normalizeFragment(raw)
+    .replace(WHITESPACE_RUN_RE, " ")
+    .replace(NEUTRAL_PUNCT_RE, ",");
+}
+
+function collapseCanonicalConcat(text: string): string {
+  return text.replace(WHITESPACE_RUN_RE, " ").replace(NEUTRAL_PUNCT_RE, ",");
+}
+
+function findLastSafeBarrierIndex(text: string): number {
+  for (let i = text.length - 1; i >= 0; i -= 1) {
+    const ch = text[i];
+    if (ch === ",") {
+      return i;
+    }
+    if (ch === " ") {
+      if (!UNSAFE_SPACE_PREFIX_RE.test(text.slice(0, i))) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+function advanceXianZaiState(
+  current: XianZaiState,
+  text: string,
+): XianZaiState {
+  if (current === "other") return "other";
+  const stripped = text.replace(PUNCT_AND_SPACE_RE, "");
+  if (!stripped) return current;
+  const combined =
+    (current === "empty" ? "" : current === "xian" ? "現" : "現在") + stripped;
+  if (combined === "現") return "xian";
+  if (combined === "現在") return "xianzai";
+  return "other";
+}
+
 function hasNormalizedClue(normalized: string): boolean {
   return FUTURE_TIMING_CLUE_PATTERNS.some((pattern) =>
     pattern.test(normalized),
@@ -317,7 +369,9 @@ export class BookingTimingIntentTracker {
       variants = new Set<string>();
       parts.set(partIndex, variants);
     }
-    variants.add(transcript);
+    const canonical = canonicalizePartVariant(transcript);
+    variants.delete(canonical);
+    variants.add(canonical);
     const failedParts = this.utteranceFailedParts.get(seq);
     if (failedParts) {
       failedParts.delete(partIndex);
@@ -513,26 +567,69 @@ export class BookingTimingIntentTracker {
   private allPartCombinationsUnlock(
     sortedParts: ReadonlyArray<readonly [number, Set<string>]>,
   ): boolean {
-    const partVariants = sortedParts.map(([, variants]) => [...variants]);
-    let total = 1;
-    for (const variants of partVariants) {
-      total *= variants.length;
-      if (total > MAX_VARIANT_COMBINATIONS) {
+    interface UnlockDpState {
+      readonly hasImmediate: boolean;
+      readonly xianzai: XianZaiState;
+      readonly tail: string;
+    }
+
+    let states = new Map<string, UnlockDpState>([
+      ["0|empty|", { hasImmediate: false, xianzai: "empty", tail: "" }],
+    ]);
+
+    for (const [, variantSet] of sortedParts) {
+      const nextStates = new Map<string, UnlockDpState>();
+      for (const state of states.values()) {
+        for (const variant of variantSet) {
+          const next = collapseCanonicalConcat(state.tail + variant)
+            .replace(NEGATED_RESERVATION_EXCEPTION_RE, " ")
+            .replace(WHITESPACE_RUN_RE, " ");
+          const barrierIdx = findLastSafeBarrierIndex(next);
+          let hasImmediate = state.hasImmediate;
+          let xianzai = state.xianzai;
+          let tail: string;
+          if (barrierIdx >= 0) {
+            const head = next.slice(0, barrierIdx);
+            if (NEGATION_CHAR_RE.test(head) || hasNormalizedClue(head)) {
+              return false;
+            }
+            hasImmediate = hasImmediate || EXPLICIT_IMMEDIATE_RE.test(head);
+            xianzai = advanceXianZaiState(xianzai, head);
+            tail = next.slice(barrierIdx + 1);
+          } else {
+            tail = next;
+          }
+          if (
+            NEGATION_CHAR_RE.test(
+              tail.replace(TRAILING_NEGATED_RESERVATION_PREFIX_RE, ""),
+            )
+          ) {
+            return false;
+          }
+          const key = `${hasImmediate ? 1 : 0}|${xianzai}|${tail}`;
+          if (!nextStates.has(key)) {
+            nextStates.set(key, { hasImmediate, xianzai, tail });
+            if (nextStates.size > MAX_VARIANT_COMBINATIONS) {
+              return false;
+            }
+          }
+        }
+      }
+      states = nextStates;
+    }
+
+    for (const state of states.values()) {
+      if (NEGATION_CHAR_RE.test(state.tail) || hasNormalizedClue(state.tail)) {
+        return false;
+      }
+      const hasImmediate =
+        state.hasImmediate || EXPLICIT_IMMEDIATE_RE.test(state.tail);
+      const xianzai = advanceXianZaiState(state.xianzai, state.tail);
+      if (!hasImmediate && xianzai !== "xianzai") {
         return false;
       }
     }
-    const dfs = (pos: number, acc: string): boolean => {
-      if (pos === partVariants.length) {
-        return isExplicitImmediateUnlock(acc);
-      }
-      for (const text of partVariants[pos]!) {
-        if (!dfs(pos + 1, acc + text)) {
-          return false;
-        }
-      }
-      return true;
-    };
-    return dfs(0, "");
+    return states.size > 0;
   }
 
   private recomputeUtteranceDecision(seq: number): void {
@@ -615,51 +712,80 @@ export class BookingTimingIntentTracker {
       }
       if (run.length < 2) continue;
       const runFromZero = startIndex === 0;
-      let firstPrefix = run[0]![0]!;
+      const stripAllReservation = hasGap || !runFromZero;
+      const latest = run.map((variants) => variants[variants.length - 1]!);
+
+      let latestPrefix = latest[0]!;
       for (let i = 1; i < run.length; i += 1) {
-        firstPrefix += run[i]![0]!;
-        if (matchPart(firstPrefix, runFromZero)) return true;
+        latestPrefix += latest[i]!;
+        if (matchPart(latestPrefix, runFromZero)) return true;
       }
       if (!run.some((variants) => variants.length > 1)) continue;
 
-      let lastPrefix = run[0]![run[0]!.length - 1]!;
+      let oldestPrefix = run[0]![0]!;
       for (let i = 1; i < run.length; i += 1) {
-        const variants = run[i]!;
-        lastPrefix += variants[variants.length - 1]!;
-        if (matchPart(lastPrefix, runFromZero)) return true;
+        oldestPrefix += run[i]![0]!;
+        if (matchPart(oldestPrefix, runFromZero)) return true;
       }
 
-      let visited = 0;
+      const stripForClueCheck = (text: string): string =>
+        effectiveOnly
+          ? text
+              .replace(
+                stripAllReservation
+                  ? /預約/gu
+                  : NEGATED_RESERVATION_EXCEPTION_RE,
+                " ",
+              )
+              .replace(WHITESPACE_RUN_RE, " ")
+          : text;
+
+      let tails = new Set<string>([""]);
       let hitCap = false;
-      const dfs = (pos: number, acc: string): boolean => {
-        for (const text of run[pos]!) {
-          if (visited >= MAX_VARIANT_COMBINATIONS) {
-            hitCap = true;
-            return false;
-          }
-          const nextAcc = acc + text;
-          if (pos >= 1 && matchPart(nextAcc, runFromZero)) {
-            return true;
-          }
-          if (pos + 1 === run.length) {
-            visited += 1;
-          } else if (dfs(pos + 1, nextAcc)) {
-            return true;
+      for (let pos = 0; pos < run.length; pos += 1) {
+        const variants = run[pos]!;
+        const nextTails = new Set<string>();
+        let checked = 0;
+        outer: for (const tail of tails) {
+          for (let k = variants.length - 1; k >= 0; k -= 1) {
+            if (
+              nextTails.size >= MAX_VARIANT_COMBINATIONS &&
+              checked >= MAX_VARIANT_COMBINATIONS * 4
+            ) {
+              hitCap = true;
+              break outer;
+            }
+            checked += 1;
+            const next = stripForClueCheck(
+              collapseCanonicalConcat(tail + variants[k]!),
+            );
+            if (pos >= 1 && hasNormalizedClue(next)) {
+              return true;
+            }
+            const barrierIdx = findLastSafeBarrierIndex(next);
+            const prunedTail =
+              barrierIdx >= 0 ? next.slice(barrierIdx + 1) : next;
+            if (nextTails.size < MAX_VARIANT_COMBINATIONS) {
+              nextTails.add(prunedTail);
+            } else {
+              hitCap = true;
+            }
           }
         }
-        return false;
-      };
-      if (dfs(0, "")) return true;
+        tails = nextTails;
+      }
 
       if (hitCap) {
-        let pairChecks = 0;
-        for (let i = 0; i < run.length - 1; i += 1) {
-          const isPrefixFromZero = startIndex === 0 && i === 0;
-          for (const a of run[i]!) {
-            for (const b of run[i + 1]!) {
-              if (pairChecks >= MAX_VARIANT_COMBINATIONS) return false;
-              pairChecks += 1;
-              if (matchPart(a + b, isPrefixFromZero)) return true;
+        let deviationRuns = 0;
+        for (let i = 0; i < run.length; i += 1) {
+          const variants = run[i]!;
+          for (let k = variants.length - 2; k >= 0; k -= 1) {
+            if (deviationRuns >= MAX_VARIANT_COMBINATIONS) return false;
+            deviationRuns += 1;
+            let acc = i === 0 ? variants[k]! : latest[0]!;
+            for (let j = 1; j < run.length; j += 1) {
+              acc += j === i ? variants[k]! : latest[j]!;
+              if (matchPart(acc, runFromZero)) return true;
             }
           }
         }

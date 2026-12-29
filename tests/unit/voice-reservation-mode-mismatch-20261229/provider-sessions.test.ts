@@ -4108,4 +4108,184 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: OpenAiRealtimeDuplexSession 
       excRev.session.terminate();
     }
   });
+
+  it("handles OpenAI >256 variant combinations for F (lock) and A (equivalent unlock) (Codex b497c718 Findings 1 & 2)", async () => {
+    const audio160 = Buffer.alloc(160, 0x55).toString("base64");
+    const startAt = (
+      rig: ReturnType<typeof createOpenAiRig>,
+      wire: WireDouble,
+      itemId: string,
+      audioStartMs: number,
+    ) => {
+      rig.sendServer(wire, {
+        type: "input_audio_buffer.speech_started",
+        audio_start_ms: audioStartMs,
+        item_id: itemId,
+      });
+    };
+    const stopAt = (
+      rig: ReturnType<typeof createOpenAiRig>,
+      wire: WireDouble,
+      itemId: string,
+      audioEndMs: number,
+    ) => {
+      rig.sendServer(wire, {
+        type: "input_audio_buffer.speech_stopped",
+        audio_end_ms: audioEndMs,
+        item_id: itemId,
+      });
+    };
+
+    const F = [
+      ["請十 ", "分", "鐘", "後", "來", "接", "我"],
+      ["請十 ", "分 ", "钟", "后", "来", "接 ", "我。"],
+      ["請十 ", " 分", "鐘 ", "後 ", "來 ", "接 ", "我。"],
+      ["請十", "分", "鐘", "後", "來", "接", "我"],
+    ] as const;
+    const A = [
+      ["不要", "預", "約", "，", "現在就", "要"],
+      ["不要 ", "预", "约", ",", "现在就", "要。"],
+      ["不要\u3000", "預", "約 ", "， ", "現在就", "要 "],
+    ] as const;
+
+    // Finding 1: F forward, no-audio, reverse column order, and controls
+    for (const [label, rows, withAudio, reverseCols] of [
+      ["F-fwd-audio", F, true, false],
+      ["F-fwd-no-audio", F, false, false],
+      ["F-rev-audio", F, true, true],
+      ["F-last-only", [F[3]], true, false],
+      ["F-last-first", [F[3], F[0], F[1], F[2]], true, false],
+      [
+        "F-row2-col4",
+        [F[0], F[1], ["請十 ", " 分", "鐘 ", "後 ", "來", "接 ", "我。"], F[3]],
+        true,
+        false,
+      ],
+    ] as const) {
+      const rig = createOpenAiRig(true);
+      try {
+        const wire = await rig.connect(`oai-b497-${label}`);
+        startAt(rig, wire, "u1", 0);
+        stopAt(rig, wire, "u1", 1000);
+        for (const row of rows) {
+          const indices = reverseCols
+            ? [...row.keys()].reverse()
+            : [...row.keys()];
+          for (const idx of indices) {
+            rig.transcribe(wire, "u1", row[idx]!, idx);
+          }
+        }
+        rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+        if (withAudio) rig.playModelAudio(wire, audio160);
+        rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+        startAt(rig, wire, "u2", 2000);
+        stopAt(rig, wire, "u2", 3000);
+        rig.transcribe(wire, "u2", "好", 0);
+        rig.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+        startAt(rig, wire, "u3", 4000);
+        stopAt(rig, wire, "u3", 5000);
+        rig.transcribe(wire, "u3", "現在就要", 0);
+        rig.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+        expect(
+          rig.proposals().map((p) => p.callId),
+          label,
+        ).toEqual(["c4"]);
+        expect(
+          rig.functionOutputs(wire).map((o) => [o.call_id, o.response.outcome]),
+          label,
+        ).toEqual([
+          ["c1", "needs_input"],
+          ["c2", "needs_input"],
+          ["c3", "needs_input"],
+        ]);
+      } finally {
+        rig.session.terminate();
+      }
+    }
+
+    // Finding 2: A after POI clue (only c1 blocked; c2..c4 proposed)
+    const aPoi = createOpenAiRig(true);
+    try {
+      const wire = await aPoi.connect("oai-b497-A-poi");
+      startAt(aPoi, wire, "u1", 0);
+      stopAt(aPoi, wire, "u1", 1000);
+      aPoi.transcribe(wire, "u1", "我在七點半便利商店要叫車", 0);
+      aPoi.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      aPoi.playModelAudio(wire, audio160);
+      startAt(aPoi, wire, "u2", 2000);
+      stopAt(aPoi, wire, "u2", 3000);
+      for (const row of A) {
+        row.forEach((part, idx) => aPoi.transcribe(wire, "u2", part, idx));
+      }
+      aPoi.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      aPoi.playModelAudio(wire, audio160);
+      aPoi.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(aPoi, wire, "u3", 4000);
+      stopAt(aPoi, wire, "u3", 5000);
+      aPoi.transcribe(wire, "u3", "現在就要", 0);
+      aPoi.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(aPoi.proposals().map((p) => p.callId)).toEqual(["c2", "c3", "c4"]);
+      expect(
+        aPoi.functionOutputs(wire).map((o) => [o.call_id, o.response.outcome]),
+      ).toEqual([["c1", "needs_input"]]);
+    } finally {
+      aPoi.session.terminate();
+    }
+
+    // Finding 2: existing booking inquiry, c2 after A[0], no re-lock after A[1..2]
+    const aInquiry = createOpenAiRig(true);
+    try {
+      const wire = await aInquiry.connect("oai-b497-A-inquiry");
+      startAt(aInquiry, wire, "u1", 0);
+      stopAt(aInquiry, wire, "u1", 1000);
+      aInquiry.transcribe(wire, "u1", "我想查我明天的預約單", 0);
+      aInquiry.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      aInquiry.playModelAudio(wire, audio160);
+      startAt(aInquiry, wire, "u2", 2000);
+      stopAt(aInquiry, wire, "u2", 3000);
+      A[0].forEach((part, idx) => aInquiry.transcribe(wire, "u2", part, idx));
+      aInquiry.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      A[1].forEach((part, idx) => aInquiry.transcribe(wire, "u2", part, idx));
+      A[2].forEach((part, idx) => aInquiry.transcribe(wire, "u2", part, idx));
+      aInquiry.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(aInquiry, wire, "u3", 4000);
+      stopAt(aInquiry, wire, "u3", 5000);
+      aInquiry.transcribe(wire, "u3", "現在就要", 0);
+      aInquiry.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(aInquiry.proposals().map((p) => p.callId)).toEqual([
+        "c2",
+        "c3",
+        "c4",
+      ]);
+    } finally {
+      aInquiry.session.terminate();
+    }
+
+    // Finding 2 negative control: conflict variant blocks c2/c3 until u3
+    const aConflict = createOpenAiRig(true);
+    try {
+      const wire = await aConflict.connect("oai-b497-A-conflict");
+      startAt(aConflict, wire, "u1", 0);
+      stopAt(aConflict, wire, "u1", 1000);
+      aConflict.transcribe(wire, "u1", "我在七點半便利商店要叫車", 0);
+      aConflict.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      aConflict.playModelAudio(wire, audio160);
+      startAt(aConflict, wire, "u2", 2000);
+      stopAt(aConflict, wire, "u2", 3000);
+      for (const row of A) {
+        row.forEach((part, idx) => aConflict.transcribe(wire, "u2", part, idx));
+      }
+      aConflict.transcribe(wire, "u2", "現在不行", 5);
+      aConflict.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      aConflict.playModelAudio(wire, audio160);
+      aConflict.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      startAt(aConflict, wire, "u3", 4000);
+      stopAt(aConflict, wire, "u3", 5000);
+      aConflict.transcribe(wire, "u3", "現在就要", 0);
+      aConflict.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(aConflict.proposals().map((p) => p.callId)).toEqual(["c4"]);
+    } finally {
+      aConflict.session.terminate();
+    }
+  });
 });

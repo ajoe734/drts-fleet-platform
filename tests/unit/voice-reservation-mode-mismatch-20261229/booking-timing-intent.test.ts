@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { VoiceAgentToolCall } from "@drts/contracts";
+import {
+  VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
+  type VoiceAgentToolCall,
+} from "@drts/contracts";
 import {
   BookingTimingIntentTracker,
   CLARIFICATION_ESCALATION_THRESHOLD,
@@ -8,6 +11,10 @@ import {
   hasFutureTimingClue,
   isExplicitImmediateUnlock,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/booking-timing-intent";
+import {
+  buildMainDialogueSystemInstructions,
+  formatTaipeiCurrentTimeContext,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/current-time-context";
 
 const ON_DEMAND_CALL: VoiceAgentToolCall = {
   name: "prepare_booking",
@@ -2068,6 +2075,228 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker (
           }
         }
       }
+    }
+  });
+
+  it("handles >256 multi-part variant combinations for both clue lock (F) and equivalent unlock (A) (Codex b497c718 Findings 1 & 2)", () => {
+    const F = [
+      ["請十 ", "分", "鐘", "後", "來", "接", "我"],
+      ["請十 ", "分 ", "钟", "后", "来", "接 ", "我。"],
+      ["請十 ", " 分", "鐘 ", "後 ", "來 ", "接 ", "我。"],
+      ["請十", "分", "鐘", "後", "來", "接", "我"],
+    ] as const;
+    const A = [
+      ["不要", "預", "約", "，", "現在就", "要"],
+      ["不要 ", "预", "约", ",", "现在就", "要。"],
+      ["不要\u3000", "預", "約 ", "， ", "現在就", "要 "],
+    ] as const;
+
+    // Finding 1: exact F forward, reverse column order, with/without model audio
+    for (const reverseCols of [false, true]) {
+      for (const withAudio of [false, true]) {
+        const tracker = new BookingTimingIntentTracker();
+        for (const row of F) {
+          const indices = reverseCols
+            ? [...row.keys()].reverse()
+            : [...row.keys()];
+          for (const idx of indices) {
+            tracker.recordUtterance(row[idx]!, 1, idx);
+          }
+        }
+        expect(
+          tracker.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome,
+          `F rev=${reverseCols} audio=${withAudio} c1`,
+        ).toBe("needs_input");
+        if (withAudio) tracker.noteModelAudio();
+        expect(
+          tracker.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome,
+          `F rev=${reverseCols} audio=${withAudio} c2`,
+        ).toBe("needs_input");
+        tracker.recordUtterance("好", 2, 0);
+        expect(
+          tracker.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome,
+          `F rev=${reverseCols} audio=${withAudio} c3`,
+        ).toBe("needs_input");
+        tracker.recordUtterance("現在就要", 3, 0);
+        expect(
+          tracker.checkToolCall(ON_DEMAND_CALL, "c4"),
+          `F rev=${reverseCols} audio=${withAudio} c4`,
+        ).toBeNull();
+      }
+    }
+
+    // Finding 1 controls: last row only, last row first, F[2][4] -> "來"
+    const fControls: Array<{
+      label: string;
+      rows: readonly (readonly string[])[];
+    }> = [
+      { label: "last-row-only", rows: [F[3]] },
+      { label: "last-row-first", rows: [F[3], F[0], F[1], F[2]] },
+      {
+        label: "row2-col4-no-space",
+        rows: [
+          F[0],
+          F[1],
+          ["請十 ", " 分", "鐘 ", "後 ", "來", "接 ", "我。"],
+          F[3],
+        ],
+      },
+    ];
+    for (const ctrl of fControls) {
+      const tracker = new BookingTimingIntentTracker();
+      for (const row of ctrl.rows) {
+        row.forEach((part, idx) => tracker.recordUtterance(part, 1, idx));
+      }
+      expect(
+        tracker.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome,
+        ctrl.label,
+      ).toBe("needs_input");
+      tracker.recordUtterance("現在就要", 2, 0);
+      expect(
+        tracker.checkToolCall(ON_DEMAND_CALL, "c2"),
+        ctrl.label,
+      ).toBeNull();
+    }
+
+    // Finding 1 stress: >256 canonical combinations without barriers before final 4-part clue
+    const clueStress = new BookingTimingIntentTracker();
+    const stressBase = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    for (let i = 0; i < stressBase.length; i += 1) {
+      clueStress.recordUtterance(`${stressBase[i]}x`, 1, i);
+      clueStress.recordUtterance(`${stressBase[i]}y`, 1, i);
+    }
+    expect(clueStress.getSnapshot().needsClarification).toBe(false);
+    clueStress.recordUtterance("請十", 1, 0);
+    clueStress.recordUtterance("分", 1, 1);
+    clueStress.recordUtterance("鐘", 1, 2);
+    clueStress.recordUtterance("後", 1, 3);
+    expect(clueStress.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Finding 2: exact A after POI clue and after existing-booking inquiry (including mid-stream c2)
+    for (const u1 of ["我在七點半便利商店要叫車", "我想查我明天的預約單"]) {
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance(u1, 1, 0);
+      expect(tracker.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome, u1).toBe(
+        "needs_input",
+      );
+      tracker.noteModelAudio();
+      A[0].forEach((part, idx) => tracker.recordUtterance(part, 2, idx));
+      expect(
+        tracker.checkToolCall(ON_DEMAND_CALL, "c2"),
+        `${u1} after A[0]`,
+      ).toBeNull();
+      A[1].forEach((part, idx) => tracker.recordUtterance(part, 2, idx));
+      A[2].forEach((part, idx) => tracker.recordUtterance(part, 2, idx));
+      tracker.noteModelAudio();
+      expect(
+        tracker.checkToolCall(ON_DEMAND_CALL, "c3"),
+        `${u1} after all A`,
+      ).toBeNull();
+    }
+
+    // Finding 2 control: A[2][5] -> "要"
+    const aCtrl = new BookingTimingIntentTracker();
+    aCtrl.recordUtterance("我在七點半便利商店要叫車", 1, 0);
+    for (const row of [
+      A[0],
+      A[1],
+      ["不要\u3000", "預", "約 ", "， ", "現在就", "要"],
+    ]) {
+      row.forEach((part, idx) => aCtrl.recordUtterance(part, 2, idx));
+    }
+    expect(aCtrl.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+
+    // Finding 2 stress: 9 parts x 2 distinct canonical variants = 512 combinations of equivalent unlocks
+    const unlockStress = new BookingTimingIntentTracker();
+    unlockStress.recordUtterance("我在七點半便利商店要叫車", 1, 0);
+    const unlockParts: ReadonlyArray<readonly [string, string]> = [
+      ["不要預約", "不用預約"],
+      ["，現在就要", "，馬上派車"],
+      ["，立刻", "，立即"],
+      ["，即時", "，盡快"],
+      ["，就是現在", "，現在出發"],
+      ["，馬上", "，現在叫車"],
+      ["，現在來", "，現在走"],
+      ["，現在就", "，現在要"],
+      ["，快", "，好"],
+    ];
+    for (let i = 0; i < unlockParts.length; i += 1) {
+      unlockStress.recordUtterance(unlockParts[i]![0], 2, i);
+      unlockStress.recordUtterance(unlockParts[i]![1], 2, i);
+    }
+    expect(unlockStress.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+
+    // Finding 2 negative controls: negation, future clue, neutral/empty, gap, failed part
+    for (const [badIdx, badVariant] of [
+      [5, "現在不行"],
+      [5, "明天"],
+      [4, "好"],
+      [4, ""],
+    ] as const) {
+      const blocked = new BookingTimingIntentTracker();
+      blocked.recordUtterance("我在七點半便利商店要叫車", 1, 0);
+      for (const row of A) {
+        row.forEach((part, idx) => blocked.recordUtterance(part, 2, idx));
+      }
+      blocked.recordUtterance(badVariant, 2, badIdx);
+      expect(
+        blocked.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome,
+        `conflict=${badIdx}:${JSON.stringify(badVariant)}`,
+      ).toBe("needs_input");
+    }
+
+    const gapUnlock = new BookingTimingIntentTracker();
+    gapUnlock.recordUtterance("我在七點半便利商店要叫車", 1, 0);
+    A[0].forEach((part, idx) => gapUnlock.recordUtterance(part, 2, idx + 1));
+    expect(gapUnlock.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+
+    const failedUnlock = new BookingTimingIntentTracker();
+    failedUnlock.recordUtterance("我在七點半便利商店要叫車", 1, 0);
+    A[0].forEach((part, idx) => failedUnlock.recordUtterance(part, 2, idx));
+    failedUnlock.recordUtterancePartFailure(2, A[0].length);
+    expect(failedUnlock.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Cross-part space/colon clues remain locked
+    const crossSpace = new BookingTimingIntentTracker();
+    crossSpace.recordUtterance("in", 1, 0);
+    crossSpace.recordUtterance(" ", 1, 1);
+    crossSpace.recordUtterance("15 minutes", 1, 2);
+    expect(crossSpace.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    const crossColon = new BookingTimingIntentTracker();
+    crossColon.recordUtterance("6", 1, 0);
+    crossColon.recordUtterance(":", 1, 1);
+    crossColon.recordUtterance("30 am", 1, 2);
+    expect(crossColon.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+  });
+
+  it("keeps formatTaipeiCurrentTimeContext at two lines while preserving booking-mode rules (Codex b497c718 Finding 3)", () => {
+    for (const iso of ["2026-12-31T15:59:59Z", "2026-12-31T16:00:00Z"]) {
+      const now = new Date(iso);
+      const formatted = formatTaipeiCurrentTimeContext(now);
+      const lines = formatted.split("\n");
+      expect(lines, iso).toHaveLength(2);
+      expect(lines[0], iso).toMatch(/^目前時間（Asia\/Taipei，\+08:00）：/u);
+      expect(formatted, iso).toContain(
+        "叫車模式規則：來電者提到未來日期、未來時刻或「預約」時，prepare_booking 的 timing 必須使用 scheduled 並帶上正確的 pickup_at 與 time_zone（Asia/Taipei）；來電者表明「現在」「馬上」出發時才使用 on_demand；若不清楚是即時出發還是預約時間，必須先向來電者問清楚，不得直接以 on_demand 準備提案。",
+      );
+      const full = buildMainDialogueSystemInstructions(() => now);
+      const fullLines = full.split("\n");
+      const suffix = fullLines.splice(-2).join("\n");
+      expect(suffix, iso).toBe(formatted);
+      expect(fullLines.join("\n"), iso).toBe(
+        VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
+      );
     }
   });
 });
