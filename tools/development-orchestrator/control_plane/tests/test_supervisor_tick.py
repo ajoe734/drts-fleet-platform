@@ -6,6 +6,7 @@ import subprocess
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -105,6 +106,10 @@ class SupervisorTickRunnerTests(unittest.TestCase):
         runner = SupervisorTickRunner(recording_ports(calls, focus_mode="execution"))
         runner.run({"supervisor": {}, "watcher": {}}, SupervisorTickOptions(watch=True))
         self.assertEqual(calls.count("load_provider_report"), 1)
+        self.assertEqual(calls.count("poll_workers"), 1)
+        self.assertEqual(calls.count("save_runtime_state"), 2)
+        self.assertLess(calls.index("poll_workers"), calls.index("save_runtime_state"))
+        self.assertLess(calls.index("save_runtime_state"), calls.index("scan"))
         self.assertEqual(calls.count("reconcile_queue"), 2)
         self.assertEqual(calls.count("expire_pauses"), 1)
         self.assertLess(calls.index("scan"), calls.index("expire_pauses"))
@@ -152,6 +157,24 @@ class SupervisorTickRunnerTests(unittest.TestCase):
         ]
         self.assertEqual([call for call in calls if call in ordered], ordered)
 
+    def test_failed_write_does_not_publish_a_summary_or_start_unrecorded_work(self) -> None:
+        for fail_on in (1, 2):
+            with self.subTest(fail_on=fail_on):
+                calls = []
+
+                def save(*_args):
+                    calls.append("save")
+                    if calls.count("save") == fail_on:
+                        raise OSError("disk full")
+
+                ports = replace(recording_ports(calls, focus_mode="execution"), save_runtime_state=save)
+                result = SupervisorTickRunner(ports).run({}, SupervisorTickOptions(watch=False))
+                self.assertFalse(result.saved)
+                self.assertEqual(calls.count("save"), fail_on)
+                self.assertEqual(calls.count("console_log"), 1)
+                self.assertNotIn("refresh_summary", calls)
+                self.assertEqual(calls.count("dispatch_ready"), fail_on - 1)
+
 
 class SupervisorTickPersistenceTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -193,7 +216,8 @@ class SupervisorTickPersistenceTests(unittest.TestCase):
         # Leave the exited child waitable for the real supervisor reaper.
         os.waitid(os.P_PID, exited.pid, os.WEXITED | os.WNOWAIT)
         state = runtime_repo.default_state()
-        state["supervisor"].update(pid=1, last_heartbeat_at="2026-12-29T11:59:00Z")
+        previous = "2026-12-29T11:59:00Z"
+        state["supervisor"].update(pid=1, last_heartbeat_at=previous, last_tick_completed_at=previous)
         state["workers"] = {
             "exit": {"status": "running", "run_id": "exit", "agent_id": "a",
                      "task_id": "T", "pid": exited.pid},
@@ -202,6 +226,7 @@ class SupervisorTickPersistenceTests(unittest.TestCase):
         }
         state["provider_pauses"]["a"] = {"kind": "maintenance"}
         runtime_repo.save_runtime_state(self.config, state)
+        self.config["supervisor"]["max_worker_history"] = 1
         entered, release = Event(), Event()
         snapshots = []
 
@@ -227,9 +252,13 @@ class SupervisorTickPersistenceTests(unittest.TestCase):
                 self.now = "2026-12-29T12:02:00Z"
                 self.assertFalse(tick.done())
                 snapshots.append(json.loads(self.path.read_text()))
+                self.assertEqual(len(snapshots), 3)
                 for snapshot in snapshots:
                     supervisor = snapshot["supervisor"]
                     self.assertEqual(supervisor["last_heartbeat_at"], started)
+                    self.assertEqual(supervisor["last_tick_completed_at"], previous)
+                    self.assertEqual(supervisor["tick"]["started_at"], started)
+                    self.assertNotEqual(supervisor["tick"]["phase"], "complete")
                     self.assertEqual(supervisor["pid"], os.getpid())
                     self.assertEqual(supervisor["mode_occupancy"]["execution"]["running"], 1)
                     self.assertEqual(snapshot["workers"]["exit"]["terminal_outcome"], "advanced")
@@ -238,10 +267,107 @@ class SupervisorTickPersistenceTests(unittest.TestCase):
             finally:
                 release.set()
             self.assertTrue(tick.result(timeout=5))
-        saved = json.loads(self.path.read_text())["supervisor"]
+        final = json.loads(self.path.read_text())
+        saved = final["supervisor"]
         self.assertEqual(saved["started_at"], started)
         self.assertEqual(saved["last_heartbeat_at"], self.now)
+        self.assertEqual(saved["last_tick_completed_at"], self.now)
+        self.assertEqual(saved["tick"]["phase"], "complete")
+        self.assertEqual(final["workers"]["live"]["pid"], live.pid)
+        self.assertEqual(final["provider_pauses"]["a"]["kind"], "maintenance")
+        self.assertEqual(json.loads(runtime_repo.state_digest_path(self.config).read_text())["supervisor"], saved)
+        runtime._sd_notify.assert_called_once_with("WATCHDOG=1")
         self.assertIsNone(live.poll())
+
+    def test_other_process_edits_survive_cleanup_dispatch_and_sync(self) -> None:
+        state = runtime_repo.default_state()
+        state["workers"]["waiting"] = {
+            "status": "completed", "terminal_outcome": "progress",
+            "redispatch_after": "2099-01-01T00:00:00Z",
+        }
+        runtime_repo.save_runtime_state(self.config, state)
+
+        def cleanup(_config, state):
+            state["maintenance"]["worker_workspace_cleanup"]["last_attempt_at"] = self.now
+            subprocess.run(
+                [sys.executable, "-c", """
+import json, sys
+from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state
+config = json.loads(sys.argv[1])
+state = load_runtime_state(config)
+state["provider_pauses"]["a"] = {"kind": "maintenance"}
+save_runtime_state(config, state)
+""", json.dumps(self.config)],
+                cwd=Path(__file__).resolve().parents[2], check=True, timeout=10,
+            )
+            return False
+
+        def sync(config, state):
+            other = runtime_repo.load_runtime_state(config)
+            other["provider_pauses"].pop("a")
+            other["provider_pauses"]["b"] = {"kind": "maintenance"}
+            other["supervisor"]["mode_switch_requested"] = "planning"
+            runtime_repo.save_runtime_state(config, other)
+            # The bus can lift a progress cooldown on confirmed CI evidence.
+            worker = state["workers"]["waiting"]
+            worker["progress_ci_wakeup"] = {"previous_redispatch_after": worker.pop("redispatch_after")}
+            return True
+
+        runtime.cleanup_inactive_worker_worktrees.side_effect = cleanup
+        runtime.sync_github_bus.side_effect = sync
+        dispatch = runtime.dispatch_ready_tasks
+
+        def check_pause(config, state, report):
+            self.assertEqual(state["provider_pauses"]["a"]["kind"], "maintenance")
+            return dispatch(config, state, report)
+
+        with patch.object(runtime, "dispatch_ready_tasks", side_effect=check_pause) as observed:
+            self.assertTrue(runtime.run_once(self.config, watch=False, quiet=True))
+            observed.assert_called_once()
+        final = json.loads(self.path.read_text())
+        self.assertEqual(set(final["provider_pauses"]), {"b"})
+        self.assertEqual(final["supervisor"]["mode_switch_requested"], "planning")
+        self.assertNotIn("redispatch_after", final["workers"]["waiting"])
+        self.assertIn("progress_ci_wakeup", final["workers"]["waiting"])
+        self.assertEqual(final["maintenance"]["worker_workspace_cleanup"]["last_attempt_at"], self.now)
+
+    def test_failed_sync_keeps_the_dispatched_lease_and_prior_completion(self) -> None:
+        previous = "2026-12-29T11:58:00Z"
+        state = runtime_repo.default_state()
+        state["supervisor"]["last_tick_completed_at"] = previous
+        runtime_repo.save_runtime_state(self.config, state)
+        started = self.now
+        dispatched = "2026-12-29T12:00:10Z"
+
+        def deliver(_config, state, _report):
+            self.now = dispatched
+            state["workers"]["new"] = {"run_id": "new", "status": "running", "pid": 42}
+            return True
+
+        def fail(config, _state):
+            latest = runtime_repo.load_runtime_state(config)
+            self.assertEqual(latest["workers"]["new"]["pid"], 42)
+            self.assertEqual(latest["supervisor"]["tick"]["phase"], "github_sync")
+            latest["provider_pauses"]["b"] = {"kind": "maintenance"}
+            runtime_repo.save_runtime_state(config, latest)
+            self.now = "2026-12-29T12:01:00Z"
+            raise RuntimeError("sync failed")
+
+        runtime.sync_github_bus.side_effect = fail
+        with patch.object(runtime, "process_queue", side_effect=deliver), self.assertRaisesRegex(
+            RuntimeError, "sync failed"
+        ):
+            runtime.run_once(self.config, watch=False, quiet=True)
+        final = json.loads(self.path.read_text())
+        self.assertEqual(final["workers"]["new"]["pid"], 42)
+        self.assertEqual(final["provider_pauses"]["b"]["kind"], "maintenance")
+        supervisor = final["supervisor"]
+        self.assertEqual(supervisor["last_heartbeat_at"], started)
+        self.assertEqual(supervisor["last_tick_completed_at"], previous)
+        self.assertEqual(supervisor["tick"]["last_completed_phase"], "dispatch")
+        self.assertEqual(supervisor["tick"]["last_completed_at"], dispatched)
+        self.assertEqual(supervisor["tick"]["failed_at"], self.now)
+        runtime.refresh_control_plane_summary.assert_not_called()
 
 
 if __name__ == "__main__":
