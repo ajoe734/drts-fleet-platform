@@ -2188,6 +2188,57 @@ describe("AuditNotificationService governance recovery", () => {
     return err;
   };
 
+  const makeNodeConnectError = (input: {
+    code: string;
+    errno: number;
+    address: string;
+    port?: number;
+    syscall?: string;
+    message?: string;
+  }) => {
+    const target =
+      input.port !== undefined ? `${input.address}:${input.port}` : input.address;
+    const syscall = input.syscall ?? "connect";
+    const err = new Error(
+      input.message ?? `${syscall} ${input.code} ${target}`,
+    ) as Error & {
+      code: string;
+      errno: number;
+      syscall: string;
+      address: string;
+      port?: number;
+    };
+    err.code = input.code;
+    err.errno = input.errno;
+    err.syscall = syscall;
+    err.address = input.address;
+    if (input.port !== undefined) {
+      err.port = input.port;
+    }
+    return err;
+  };
+
+  const makeNodeGetaddrinfoError = (input: {
+    code: string;
+    errno: number;
+    hostname: string;
+    message?: string;
+  }) => {
+    const err = new Error(
+      input.message ?? `getaddrinfo ${input.code} ${input.hostname}`,
+    ) as Error & {
+      code: string;
+      errno: number;
+      syscall: string;
+      hostname: string;
+    };
+    err.code = input.code;
+    err.errno = input.errno;
+    err.syscall = "getaddrinfo";
+    err.hostname = input.hostname;
+    return err;
+  };
+
   const makeHoldCommand = (subjectId: string, caseNumber: string) => ({
     family: "audit_log" as const,
     subjectId,
@@ -4182,7 +4233,13 @@ describe("AuditNotificationService governance recovery", () => {
     },
     {
       label: "ECONNREFUSED",
-      makeError: () => makeCodedError("connect ECONNREFUSED", "ECONNREFUSED"),
+      makeError: () =>
+        makeNodeConnectError({
+          code: "ECONNREFUSED",
+          errno: -111,
+          address: "127.0.0.1",
+          port: 5432,
+        }),
     },
     {
       label: "ApiRequestError_400",
@@ -5728,5 +5785,624 @@ describe("AuditNotificationService governance recovery", () => {
           .deletionSuppressed,
       ).toBe(false);
     });
+  }
+
+  // Round 10: structured Node pre-connect Unix socket / TCP / DNS failures
+  // must not wedge governance into permanent 503, while missing-stage,
+  // message-only, or post-connect errors must stay fail-closed 503.
+  const fullMatrixPreConnectCases: ReadonlyArray<{
+    label: string;
+    makeError: () => Error;
+  }> = [
+    {
+      label: "unix_socket_connect_ENOENT",
+      makeError: () =>
+        makeNodeConnectError({
+          code: "ENOENT",
+          errno: -2,
+          address: "/cloudsql/drts:us-central1:dev/.s.PGSQL.5432",
+        }),
+    },
+    {
+      label: "happy_eyeballs_AggregateError",
+      makeError: () =>
+        new AggregateError(
+          [
+            makeNodeConnectError({
+              code: "ENETUNREACH",
+              errno: -101,
+              address: "::1",
+              port: 5432,
+            }),
+            makeNodeConnectError({
+              code: "ECONNREFUSED",
+              errno: -111,
+              address: "127.0.0.1",
+              port: 5432,
+            }),
+          ],
+          "",
+        ),
+    },
+  ];
+
+  const subsetPreConnectCases: ReadonlyArray<{
+    label: string;
+    makeError: () => Error;
+  }> = [
+    {
+      label: "unix_socket_connect_EACCES",
+      makeError: () =>
+        makeNodeConnectError({
+          code: "EACCES",
+          errno: -13,
+          address: "/cloudsql/drts:us-central1:dev/.s.PGSQL.5432",
+        }),
+    },
+    {
+      label: "unix_socket_connect_ENOTDIR",
+      makeError: () =>
+        makeNodeConnectError({
+          code: "ENOTDIR",
+          errno: -20,
+          address: "/tmp/not-a-dir/.s.PGSQL.5432",
+        }),
+    },
+    {
+      label: "tcp_connect_ECONNREFUSED",
+      makeError: () =>
+        makeNodeConnectError({
+          code: "ECONNREFUSED",
+          errno: -111,
+          address: "127.0.0.1",
+          port: 5432,
+        }),
+    },
+    {
+      label: "tcp_connect_ETIMEDOUT",
+      makeError: () =>
+        makeNodeConnectError({
+          code: "ETIMEDOUT",
+          errno: -110,
+          address: "10.0.0.5",
+          port: 5432,
+        }),
+    },
+    {
+      label: "dns_getaddrinfo_ENOTFOUND",
+      makeError: () =>
+        makeNodeGetaddrinfoError({
+          code: "ENOTFOUND",
+          errno: -3008,
+          hostname: "db.internal",
+        }),
+    },
+  ];
+
+  const runPreConnectFormalCase = (
+    label: string,
+    makeError: () => Error,
+    commandKind: "place" | "register" | "release" | "resolve",
+    initState: "init_normal" | "init_ECONNRESET_then_recover",
+  ) => {
+    it(`keeps governance recoverable on ${label} for formal ${commandKind} (${initState})`, async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-29T13:00:00.000Z"));
+      const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+      const isTerminal =
+        commandKind === "release" || commandKind === "resolve";
+      const isHold = commandKind === "place" || commandKind === "release";
+      const expectedAction =
+        commandKind === "place"
+          ? "place_evidence_legal_hold"
+          : commandKind === "register"
+            ? "register_evidence_deletion_exception"
+            : commandKind === "release"
+              ? "release_evidence_legal_hold"
+              : "resolve_evidence_deletion_exception";
+      const duplicateCode =
+        commandKind === "place"
+          ? "EVIDENCE_LEGAL_HOLD_ALREADY_ACTIVE"
+          : commandKind === "register"
+            ? "EVIDENCE_DELETION_EXCEPTION_ALREADY_ACTIVE"
+            : commandKind === "release"
+              ? "EVIDENCE_LEGAL_HOLD_ALREADY_RELEASED"
+              : "EVIDENCE_DELETION_EXCEPTION_NOT_ACTIVE";
+
+      let rejectOnce = true;
+      const thrown = makeError();
+
+      const fixture = createPoolBackedFixture({
+        includeLoadRecent: true,
+        onGovernanceSelect:
+          initState === "init_ECONNRESET_then_recover"
+            ? (attempt) => {
+                if (attempt === 1) {
+                  return Promise.reject(
+                    makeCodedError("read ECONNRESET", "ECONNRESET"),
+                  );
+                }
+                return undefined;
+              }
+            : undefined,
+        onInsert: async (args) => {
+          if (args[5] === expectedAction && rejectOnce) {
+            rejectOnce = false;
+            throw thrown;
+          }
+        },
+      });
+
+      const service = new AuditNotificationService(fixture.repository);
+      await service.onModuleInit();
+      const controller = new AuditController(service);
+
+      if (initState === "init_ECONNRESET_then_recover") {
+        expect(await service.recoverEvidenceGovernance()).toBe(true);
+      }
+
+      let entityId = "";
+      if (isTerminal) {
+        entityId = isHold
+          ? (
+              await controller.placeEvidenceLegalHold(
+                makeHoldCommand(subjectId, `CASE-R10-${label}`),
+                PLATFORM_IDENTITY,
+                `req-r10-seed-${label}-${commandKind}-${initState}`,
+              )
+            ).data.holdId
+          : (
+              await controller.registerEvidenceDeletionException(
+                makeExceptionCommand(subjectId, `REQ-R10-${label}`),
+                PLATFORM_IDENTITY,
+                `req-r10-seed-${label}-${commandKind}-${initState}`,
+              )
+            ).data.exceptionId;
+      }
+
+      const cmdRequestId = `req-r10-cmd-${label}-${commandKind}-${initState}`;
+      const runCommand = () =>
+        commandKind === "place"
+          ? controller.placeEvidenceLegalHold(
+              makeHoldCommand(subjectId, `CASE-R10-${label}`),
+              PLATFORM_IDENTITY,
+              cmdRequestId,
+            )
+          : commandKind === "register"
+            ? controller.registerEvidenceDeletionException(
+                makeExceptionCommand(subjectId, `REQ-R10-${label}`),
+                PLATFORM_IDENTITY,
+                cmdRequestId,
+              )
+            : commandKind === "release"
+              ? controller.releaseEvidenceLegalHold(
+                  entityId,
+                  { releaseReason: "close after socket recovery" },
+                  PLATFORM_IDENTITY,
+                  cmdRequestId,
+                )
+              : controller.resolveEvidenceDeletionException(
+                  entityId,
+                  { resolutionNote: "resolve after socket recovery" },
+                  PLATFORM_IDENTITY,
+                  cmdRequestId,
+                );
+
+      const selectsBefore = fixture.getGovernanceSelectCount();
+      await expect(runCommand()).rejects.toBe(thrown);
+      expect(fixture.getGovernanceSelectCount()).toBe(selectsBefore);
+      expect(
+        fixture.stored.filter((row) => row.requestId === cmdRequestId),
+      ).toHaveLength(0);
+
+      expect(() => controller.listEvidenceLegalHolds()).not.toThrow();
+      expect(() => controller.listEvidenceDeletionExceptions()).not.toThrow();
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(isTerminal);
+      expect(
+        service.getEvidenceSubjectGovernance(
+          "report_artifact",
+          "artifact-unrelated-001",
+        ).deletionSuppressed,
+      ).toBe(false);
+
+      await expect(runCommand()).resolves.toBeDefined();
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(!isTerminal);
+      await expect(runCommand()).rejects.toMatchObject({
+        status: 409,
+        code: duplicateCode,
+      });
+
+      const restarted = new AuditNotificationService(fixture.repository);
+      await restarted.onModuleInit();
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId),
+      ).toEqual(
+        restarted.getEvidenceSubjectGovernance("audit_log", subjectId),
+      );
+    });
+  };
+
+  const runPreConnectRecordEntryCase = (
+    label: string,
+    makeError: () => Error,
+    entity: "hold" | "exception",
+    entrypoint: "recordAuditLogAsync" | "recordAuditLog",
+  ) => {
+    it(`keeps governance recoverable on ${label} for ${entity} via ${entrypoint} after init ECONNRESET`, async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const t0 = "2026-12-29T13:05:00.000Z";
+      const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+      const { expectedResourceType, eventInput } =
+        await seedGovernanceEventInput(entity, subjectId, t0);
+
+      let rejectOnce = true;
+      const thrown = makeError();
+      const insertRejected = createDeferred<void>();
+
+      const fixture = createPoolBackedFixture({
+        includeLoadRecent: true,
+        onGovernanceSelect: (attempt) => {
+          if (attempt === 1) {
+            return Promise.reject(
+              makeCodedError("read ECONNRESET", "ECONNRESET"),
+            );
+          }
+          return undefined;
+        },
+        onInsert: async (args) => {
+          if (args[6] === expectedResourceType && rejectOnce) {
+            rejectOnce = false;
+            insertRejected.resolve();
+            throw thrown;
+          }
+        },
+      });
+
+      const service = new AuditNotificationService(fixture.repository);
+      await service.onModuleInit();
+      const controller = new AuditController(service);
+
+      if (entrypoint === "recordAuditLogAsync") {
+        await expect(service.recordAuditLogAsync(eventInput)).rejects.toBe(
+          thrown,
+        );
+      } else {
+        service.recordAuditLog(eventInput);
+        await insertRejected.promise;
+        await flushMicrotasks();
+      }
+
+      expect(await service.recoverEvidenceGovernance()).toBe(true);
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(false);
+      expect(
+        fixture.stored.filter(
+          (row) => row.resourceType === expectedResourceType,
+        ),
+      ).toHaveLength(0);
+
+      await service.recordAuditLogAsync(eventInput);
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(true);
+      if (entity === "hold") {
+        expect(controller.listEvidenceLegalHolds().data.items).toHaveLength(1);
+      } else {
+        expect(
+          controller.listEvidenceDeletionExceptions().data.items,
+        ).toHaveLength(1);
+      }
+      expect(
+        fixture.stored.filter(
+          (row) => row.resourceType === expectedResourceType,
+        ),
+      ).toHaveLength(1);
+    });
+  };
+
+  for (const { label, makeError } of fullMatrixPreConnectCases) {
+    for (const initState of [
+      "init_normal",
+      "init_ECONNRESET_then_recover",
+    ] as const) {
+      for (const commandKind of [
+        "place",
+        "register",
+        "release",
+        "resolve",
+      ] as const) {
+        runPreConnectFormalCase(label, makeError, commandKind, initState);
+      }
+    }
+    for (const entity of ["hold", "exception"] as const) {
+      for (const entrypoint of [
+        "recordAuditLogAsync",
+        "recordAuditLog",
+      ] as const) {
+        runPreConnectRecordEntryCase(label, makeError, entity, entrypoint);
+      }
+    }
+  }
+
+  for (const { label, makeError } of subsetPreConnectCases) {
+    for (const commandKind of ["place", "release"] as const) {
+      runPreConnectFormalCase(
+        label,
+        makeError,
+        commandKind,
+        "init_ECONNRESET_then_recover",
+      );
+    }
+    for (const entrypoint of [
+      "recordAuditLogAsync",
+      "recordAuditLog",
+    ] as const) {
+      runPreConnectRecordEntryCase(label, makeError, "hold", entrypoint);
+    }
+  }
+
+  const adversarialPreConnectCases: ReadonlyArray<{
+    label: string;
+    makeError: () => Error;
+  }> = [
+    {
+      label: "message_only_connect_ENOENT",
+      makeError: () =>
+        new Error("connect ENOENT /cloudsql/drts/.s.PGSQL.5432"),
+    },
+    {
+      label: "synthetic_ENOENT_missing_stage",
+      makeError: () =>
+        makeCodedError("connect ENOENT /cloudsql/drts/.s.PGSQL.5432", "ENOENT"),
+    },
+    {
+      label: "connect_ENOENT_missing_errno",
+      makeError: () =>
+        Object.assign(new Error("connect ENOENT /tmp/.s.PGSQL.5432"), {
+          code: "ENOENT",
+          syscall: "connect",
+          address: "/tmp/.s.PGSQL.5432",
+        }),
+    },
+    {
+      label: "connect_ENOENT_non_negative_errno",
+      makeError: () =>
+        Object.assign(new Error("connect ENOENT /tmp/.s.PGSQL.5432"), {
+          code: "ENOENT",
+          errno: 2,
+          syscall: "connect",
+          address: "/tmp/.s.PGSQL.5432",
+        }),
+    },
+    {
+      label: "connect_ENOENT_missing_address",
+      makeError: () =>
+        Object.assign(new Error("connect ENOENT"), {
+          code: "ENOENT",
+          errno: -2,
+          syscall: "connect",
+        }),
+    },
+    {
+      label: "fs_open_ENOENT_wrong_syscall",
+      makeError: () =>
+        Object.assign(new Error("ENOENT: no such file"), {
+          code: "ENOENT",
+          errno: -2,
+          syscall: "open",
+          path: "/tmp/file",
+          address: "/tmp/file",
+        }),
+    },
+    {
+      label: "synthetic_ECONNREFUSED_missing_stage",
+      makeError: () => makeCodedError("connect ECONNREFUSED", "ECONNREFUSED"),
+    },
+    {
+      label: "read_ETIMEDOUT_post_connect",
+      makeError: () =>
+        Object.assign(new Error("read ETIMEDOUT"), {
+          code: "ETIMEDOUT",
+          errno: -110,
+          syscall: "read",
+          address: "10.0.0.5",
+          port: 5432,
+        }),
+    },
+    {
+      label: "connect_ECONNRESET_uncertain",
+      makeError: () =>
+        Object.assign(new Error("connect ECONNRESET"), {
+          code: "ECONNRESET",
+          errno: -104,
+          syscall: "connect",
+          address: "127.0.0.1",
+          port: 5432,
+        }),
+    },
+    {
+      label: "synthetic_ENOTFOUND_missing_stage",
+      makeError: () =>
+        makeCodedError("getaddrinfo ENOTFOUND db.internal", "ENOTFOUND"),
+    },
+    {
+      label: "empty_AggregateError",
+      makeError: () => new AggregateError([], ""),
+    },
+    {
+      label: "mixed_AggregateError_with_ECONNRESET",
+      makeError: () =>
+        new AggregateError(
+          [
+            makeNodeConnectError({
+              code: "ENOENT",
+              errno: -2,
+              address: "/tmp/.s.PGSQL.5432",
+            }),
+            Object.assign(new Error("read ECONNRESET"), {
+              code: "ECONNRESET",
+              errno: -104,
+              syscall: "read",
+            }),
+          ],
+          "",
+        ),
+    },
+    {
+      label: "database_error_spoofing_connect_ENOENT",
+      makeError: () =>
+        Object.assign(
+          new DatabaseError("connect ENOENT /tmp/.s.PGSQL.5432", 0, "error"),
+          {
+            code: "ENOENT",
+            errno: -2,
+            syscall: "connect",
+            address: "/tmp/.s.PGSQL.5432",
+          },
+        ),
+    },
+  ];
+
+  for (const { label, makeError } of adversarialPreConnectCases) {
+    it(`stays fail-closed 503 on adversarial pre-connect error ${label} until delayed commit lands`, async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const t0 = "2026-12-29T13:10:00.000Z";
+      vi.setSystemTime(new Date(t0));
+      const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+      let failOnce = true;
+      let deferredCommit: (() => void) | null = null;
+      const thrown = makeError();
+
+      const fixture = createPoolBackedFixture({
+        includeLoadRecent: true,
+        onInsertDelayedCommit: async (args, commitRow) => {
+          if (args[6] === "evidence_legal_hold" && failOnce) {
+            failOnce = false;
+            deferredCommit = commitRow;
+            throw thrown;
+          }
+        },
+      });
+
+      const service = new AuditNotificationService(fixture.repository);
+      await service.onModuleInit();
+      const controller = new AuditController(service);
+      const selectsBefore = fixture.getGovernanceSelectCount();
+
+      const sendCreate = () =>
+        controller.placeEvidenceLegalHold(
+          makeHoldCommand(subjectId, `CASE-R10-ADV-${label}`),
+          PLATFORM_IDENTITY,
+          `req-r10-adv-${label}`,
+        );
+
+      await expect(sendCreate()).rejects.toBe(thrown);
+      expect(fixture.getGovernanceSelectCount()).toBe(selectsBefore + 1);
+      expect(() =>
+        service.getEvidenceSubjectGovernance("audit_log", subjectId),
+      ).toThrowError(
+        expect.objectContaining({
+          status: 503,
+          code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+        }),
+      );
+      vi.setSystemTime(new Date("2026-12-29T13:10:02.000Z"));
+      expect(await service.recoverEvidenceGovernance()).toBe(false);
+
+      deferredCommit!();
+      vi.setSystemTime(new Date("2026-12-29T13:10:10.000Z"));
+      expect(await service.recoverEvidenceGovernance()).toBe(true);
+      expect(
+        service.getEvidenceSubjectGovernance("audit_log", subjectId)
+          .deletionSuppressed,
+      ).toBe(true);
+      await expect(sendCreate()).rejects.toMatchObject({
+        status: 409,
+        code: "EVIDENCE_LEGAL_HOLD_ALREADY_ACTIVE",
+      });
+    });
+  }
+
+  for (const { label, makeError } of [
+    {
+      label: "synthetic_ENOENT_missing_stage",
+      makeError: () =>
+        makeCodedError("connect ENOENT /cloudsql/drts/.s.PGSQL.5432", "ENOENT"),
+    },
+    {
+      label: "message_only_connect_ENOENT",
+      makeError: () =>
+        new Error("connect ENOENT /cloudsql/drts/.s.PGSQL.5432"),
+    },
+  ]) {
+    for (const entrypoint of [
+      "recordAuditLogAsync",
+      "recordAuditLog",
+    ] as const) {
+      it(`stays fail-closed 503 on ${label} via ${entrypoint} until delayed commit lands`, async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        const t0 = "2026-12-29T13:15:00.000Z";
+        const subjectId = "b3a6b8d2-5298-40de-aad7-d03690709a3f";
+        const { expectedResourceType, eventInput } =
+          await seedGovernanceEventInput("hold", subjectId, t0);
+
+        let failOnce = true;
+        let deferredCommit: (() => void) | null = null;
+        const insertFailed = createDeferred<void>();
+        const thrown = makeError();
+
+        const fixture = createPoolBackedFixture({
+          includeLoadRecent: true,
+          onInsertDelayedCommit: async (args, commitRow) => {
+            if (args[6] === expectedResourceType && failOnce) {
+              failOnce = false;
+              deferredCommit = commitRow;
+              insertFailed.resolve();
+              throw thrown;
+            }
+          },
+        });
+
+        const service = new AuditNotificationService(fixture.repository);
+        await service.onModuleInit();
+
+        if (entrypoint === "recordAuditLogAsync") {
+          await expect(service.recordAuditLogAsync(eventInput)).rejects.toBe(
+            thrown,
+          );
+        } else {
+          service.recordAuditLog(eventInput);
+          await insertFailed.promise;
+          await flushMicrotasks();
+        }
+
+        expect(() =>
+          service.getEvidenceSubjectGovernance("audit_log", subjectId),
+        ).toThrowError(
+          expect.objectContaining({
+            status: 503,
+            code: "EVIDENCE_GOVERNANCE_UNAVAILABLE",
+          }),
+        );
+        expect(await service.recoverEvidenceGovernance()).toBe(false);
+
+        deferredCommit!();
+        vi.setSystemTime(new Date("2026-12-29T13:15:05.000Z"));
+        expect(await service.recoverEvidenceGovernance()).toBe(true);
+        expect(
+          service.getEvidenceSubjectGovernance("audit_log", subjectId)
+            .deletionSuppressed,
+        ).toBe(true);
+      });
+    }
   }
 });

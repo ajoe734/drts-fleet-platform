@@ -96,11 +96,88 @@ const PG_PRE_SESSION_REJECTION_SQLSTATES = new Set([
   "55000", // object_not_in_prerequisite_state (e.g. ALLOW_CONNECTIONS false in CheckMyDatabase)
   "57P03", // cannot_connect_now (starting up / shutting down / recovery)
 ]);
+const NODE_CONNECT_PRE_SESSION_ERROR_CODES = new Set([
+  "ECONNREFUSED", // TCP RST on SYN or stale Unix socket with no listener
+  "ENOENT", // Unix domain socket or parent directory does not exist (e.g. /cloudsql/<connection>/.s.PGSQL.5432)
+  "EACCES", // Permission denied on Unix socket or parent directory before connect
+  "EPERM", // Operation not permitted on connect
+  "ENOTDIR", // Path component of Unix socket is not a directory
+  "ENOTSOCK", // Target path is not a socket
+  "ENAMETOOLONG", // Unix socket path exceeds OS limit
+  "ENETUNREACH", // Network unreachable during TCP SYN
+  "EHOSTUNREACH", // Host unreachable during TCP SYN
+  "EHOSTDOWN", // Host down during TCP SYN
+  "EADDRNOTAVAIL", // Address unavailable on connect
+  "ETIMEDOUT", // TCP SYN handshake timed out before connection established
+]);
+const NODE_GETADDRINFO_PRE_SESSION_ERROR_CODES = new Set([
+  "ENOTFOUND", // Hostname lookup failed before any connect attempt
+  "EAI_AGAIN", // Temporary DNS lookup failure before any connect attempt
+  "EAI_NONAME", // Name or service not known before any connect attempt
+  "EAI_NODATA", // No address associated with hostname before any connect attempt
+  "EAI_FAIL", // Non-recoverable DNS failure before any connect attempt
+  "EAI_FAMILY", // Address family not supported before any connect attempt
+  "EAI_ADDRFAMILY", // Address family for hostname not supported before any connect attempt
+]);
 const ANY_UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function isVerifiedPgDatabaseError(error: unknown): error is DatabaseError {
   return error instanceof DatabaseError && error.name === "error";
+}
+
+function isDefinitePreConnectSystemError(error: unknown): boolean {
+  if (!(error instanceof Error) || error instanceof DatabaseError) {
+    return false;
+  }
+  const candidate = error as {
+    code?: unknown;
+    errno?: unknown;
+    syscall?: unknown;
+    address?: unknown;
+    port?: unknown;
+    hostname?: unknown;
+  };
+  if (
+    typeof candidate.code !== "string" ||
+    typeof candidate.errno !== "number" ||
+    !Number.isInteger(candidate.errno) ||
+    candidate.errno >= 0 ||
+    typeof candidate.syscall !== "string"
+  ) {
+    return false;
+  }
+  if (
+    candidate.syscall === "connect" &&
+    NODE_CONNECT_PRE_SESSION_ERROR_CODES.has(candidate.code)
+  ) {
+    if (
+      typeof candidate.address !== "string" ||
+      candidate.address.trim().length === 0
+    ) {
+      return false;
+    }
+    if (
+      candidate.port !== undefined &&
+      (typeof candidate.port !== "number" ||
+        !Number.isInteger(candidate.port) ||
+        candidate.port < 0 ||
+        candidate.port > 65535)
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (
+    candidate.syscall === "getaddrinfo" &&
+    NODE_GETADDRINFO_PRE_SESSION_ERROR_CODES.has(candidate.code)
+  ) {
+    return (
+      typeof candidate.hostname === "string" &&
+      candidate.hostname.trim().length > 0
+    );
+  }
+  return false;
 }
 
 function isDefinitePreCommitWriteRejection(error: unknown): boolean {
@@ -111,15 +188,22 @@ function isDefinitePreCommitWriteRejection(error: unknown): boolean {
   ) {
     return true;
   }
+  if (error instanceof AggregateError) {
+    return (
+      Array.isArray(error.errors) &&
+      error.errors.length > 0 &&
+      error.errors.every((entry) => isDefinitePreConnectSystemError(entry))
+    );
+  }
+  if (isDefinitePreConnectSystemError(error)) {
+    return true;
+  }
   const code =
     error && typeof error === "object" && "code" in error
       ? (error as { code?: unknown }).code
       : undefined;
   if (typeof code !== "string") {
     return false;
-  }
-  if (code === "ECONNREFUSED") {
-    return true;
   }
   if (!PG_SQLSTATE_PATTERN.test(code)) {
     return false;
