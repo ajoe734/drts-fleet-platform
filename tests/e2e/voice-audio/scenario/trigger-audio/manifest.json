@@ -4,6 +4,33 @@
   "source_version": "2026-12-12.synthetic.v1",
   "clips": [
     {
+      "case_id": "VA-H10",
+      "turn": "utt_h10_01",
+      "licence": "internal_repo_synthetic_test_only_no_pii",
+      "transcode_profile": "voice-audio-box-pcmu-v1",
+      "text_sha256": "8ffb1eacedfa7f62f613d357c2a6bddbb50311112b556cd26842c22e1301038d",
+      "synthesis": {
+        "engine": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1",
+        "voice": 90,
+        "script": "simplified_pause",
+        "input_sha256": "c3904a71053fe5f9955330a35bc172ce8e9860b70aa1772bbc3ff86d3972e7aa"
+      },
+      "listening": {
+        "paddings": 11,
+        "paraformer": 8,
+        "sense_voice": 11
+      },
+      "wav": {
+        "location": "h10-callback.wav",
+        "sha256": "c595318c514c273a8b0ffa99102803fc652eb57e5f8b776720dd64a469255ce7"
+      },
+      "pcmu": {
+        "location": "h10-callback.ulaw",
+        "sha256": "fe5cfd0cfd60823c9ae74ac86fad36c812ff87fff5433276c7f1b7ccaa2d3908",
+        "packets": 266
+      }
+    },
+    {
       "case_id": "VA-A01",
       "turn": "main",
       "licence": "internal_repo_synthetic_test_only_no_pii",

@@ -1859,6 +1859,7 @@ const READY = [
   "VA-A05",
   "VA-H06",
   "VA-H07",
+  "VA-H11",
   "VA-R01",
 ];
 const CONTROLLED = ["VA-C07", "VA-G08", "VA-G11"];
@@ -1934,8 +1935,64 @@ test("a sentence that is no longer understood stops every row that needs it", as
   const spoke = await speakAll(t, { audioRoot });
   assert.deepEqual(
     READY.filter((id) => !spoke.includes(id)),
-    ["VA-H06", "VA-H07"],
+    ["VA-H06", "VA-H07", "VA-H11"],
   );
+});
+
+test("H11 plays only the queued request, original callback and bound confirmation", async (t) => {
+  const plan = await published.prepare("VA-H11");
+  assert.deepEqual(plan.missing, []);
+  const caller = observedUa(t, published);
+  const h = await harness(t, "VA-H11", { plan, caller });
+  const roles = ["requestHandoff", "requestCallback", "confirmCallback"];
+  await h.session();
+  await h.callsAgent();
+  assert.deepEqual(h.roles(), roles.slice(0, 1));
+  await h.heard("VA-H11/requestCallback");
+  assert.deepEqual(h.roles(), roles.slice(0, 2));
+  await h.readback("p1");
+  const { reason, commands } = await h.ends(0);
+  assert.equal(reason, "triggers_complete");
+  assert.deepEqual(
+    commands.map((c) => c.role),
+    roles,
+  );
+  const { code, sent, stderr } = await caller.left();
+  assert.deepEqual([code, stderr, h.ua.dialed, sent.length], [0, "", 1, 3]);
+  assert.deepEqual(
+    h.ua.played,
+    plan.turns.map((turn) => turn.pcmu_sha256),
+  );
+  assert.equal(sent[1].samples, 266 * PACKET_BYTES);
+});
+
+test("H11 refuses the whole call if either recogniser, source or recording fails", async (t) => {
+  for (const [field, property, reason] of [
+    ["listening", "paraformer", "clip_not_recognisable"],
+    ["listening", "sense_voice", "clip_not_recognisable"],
+    ["text_sha256", null, "clip_text_mismatch"],
+    ["wav", "sha256", "clip_hash_mismatch"],
+    ["pcmu", "sha256", "clip_hash_mismatch"],
+    [null, null, "clip_missing"],
+  ]) {
+    const audioRoot = ownCopy(t, (own) => {
+      const clip = own.clips.find((c) => c.turn === "utt_h10_01");
+      if (!field) own.clips = own.clips.filter((c) => c !== clip);
+      else if (!property) clip[field] = "0".repeat(64);
+      else clip[field][property] = field === "listening" ? 7 : "0".repeat(64);
+    });
+    const library = await loadTriggers({ env: {}, audioRoot });
+    const plan = await library.prepare("VA-H11");
+    assert.deepEqual(plan.missing, [
+      { case_id: "VA-H11", role: "requestCallback", reason },
+    ]);
+    const h = await harness(t, "VA-H11", { plan });
+    const result = await h.ends(0);
+    assert.deepEqual(
+      [result.reason, h.ua.dialed, result.commands],
+      ["missing_material", 0, []],
+    );
+  }
 });
 
 test("H06 does not dial when only its second sentence is missing", async (t) => {

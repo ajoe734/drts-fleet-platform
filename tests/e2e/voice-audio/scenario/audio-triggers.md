@@ -4,22 +4,22 @@
 
 - [`audio-triggers.mjs`](./audio-triggers.mjs)：每案每個角色用哪一句、來源、用途、雜湊、授權，以及缺什麼。
 - [`trigger-execution.mjs`](./trigger-execution.mjs)：依同一通電話的觀測逐句播放、掛斷或放行一次回覆遺失，事後讀回結果。
-- [`trigger-audio/`](./trigger-audio/manifest.json)：本模組自行合成的 9 段錄音。
+- [`trigger-audio/`](./trigger-audio/manifest.json)：本模組自行合成的 10 段錄音。
 
 原案例、步驟、驗收分母（86 案、77 個 D2、R04 為 D1）、原探針與權限都沒有修改。這裡的結果一律是 `formal_status: "not_run"`。**觸發完成不代表案例通過。**
 
 ## 目前狀態
 
-以 `origin/dev` 的 `29210c3f6d90` 核對，2026-12-29。這是當時有效清單的結果，不是固定規則。哪些案例可播放由 `prepare` 依清單逐次決定，補上合格錄音後不必改程式。
+以 `origin/dev` 的 `b31d3cb8eb` 加入 H11 素材後核對，2026-12-29。這是當時有效清單的結果，不是固定規則。哪些案例可播放由 `prepare` 依清單逐次決定，補上合格錄音後不必改程式。
 
-| 項目                                     | 數量 | 說明                                                        |
-| ---------------------------------------- | ---: | ----------------------------------------------------------- |
-| 錄音齊全、可交給正式 provider 播放的案例 |    7 | A01、A02、A04、A05、H06、H07、R01，共 8 句                  |
-| 有一句以上聽不懂或缺錄音的案例           |    6 | H09、H11、R03、R06、R09、S05，不撥號                        |
-| 等待人工核准語句的案例                   |    3 | C07、G08、G11，不撥號                                       |
-| 獨立變體                                 |    1 | API 逾時，叫車要求那句聽不懂，不撥號，只能隔離實測          |
-| 正式 provider 實際播放                   |    0 | 本卡不得使用真 provider 或付費                              |
-| 隔離實撥                                 |    8 | 2026-12-27 的舊版本，不含 H06、H07，見[隔離實撥](#隔離實撥) |
+| 項目                           | 數量 | 說明                                                        |
+| ------------------------------ | ---: | ----------------------------------------------------------- |
+| 錄音齊全的案例                 |    8 | A01、A02、A04、A05、H06、H07、H11、R01，共 11 句            |
+| 有一句以上聽不懂或缺錄音的案例 |    5 | H09、R03、R06、R09、S05，不撥號                             |
+| 等待人工核准語句的案例         |    3 | C07、G08、G11，不撥號                                       |
+| 獨立變體                       |    1 | API 逾時，叫車要求那句聽不懂，不撥號，只能隔離實測          |
+| 正式 provider 實際播放         |    0 | 本卡不得使用真 provider 或付費                              |
+| 隔離實撥                       |    8 | 2026-12-27 的舊版本，不含 H06、H07，見[隔離實撥](#隔離實撥) |
 
 H06、H07 使用的 H08 與 H05 錄音已由 [#4815](https://github.com/ajoe734/drts-fleet-platform/pull/4815) 換成聽得懂的版本。「可播放」只表示語音能送出。兩案的轉接競態與復原仍是 `not_run`。
 
@@ -102,7 +102,7 @@ const audit = await auditOutcome({ result, hashId, clock, timeoutMs, readers });
 | H09          | `request`、`confirm`       | B01 第 1、2 句，建立並確認同一筆        | 0／0、11／11 | 接通、回讀播完               | `request` 聽不懂         |
 |              | `requestHandoff`           | H08 第 1 句                             |    10／11    | 操作已受理、問句             | 可播放                   |
 | H11          | `requestHandoff`           | H08 第 1 句                             |    10／11    | 接通                         | 可播放                   |
-|              | `requestCallback`          | H10 第 1 句的文字，改以原號碼回撥       |      —       | 已要求轉接、問句             | `clip_missing`           |
+|              | `requestCallback`          | H10 第 1 句，原號回撥                   |    8／11     | 已要求轉接、問句             | 可播放                   |
 |              | `confirmCallback`          | C05 第 1 句，確認回撥提案               |    11／11    | 回讀播完                     | 可播放                   |
 | G08          | `first`、`followUp`        | 準備器核准的語句                        |      —       | 接通、地點候選已過期且有問句 | `authorization_required` |
 | G11          | `first`、`followUp`        | 準備器核准的語句                        |      —       | 接通、對應問句               | `authorization_required` |
@@ -145,7 +145,7 @@ R06 的兩句確認文字相同，但各有自己的錄音與角色。同一份 
 
 ### 本模組的錄音
 
-授權 `internal_repo_synthetic_test_only_no_pii`，文字來自 `synthetic-audio.mjs` 的 `2026-12-12.synthetic.v1`。引擎為 sherpa-onnx 2.0.4 與 kokoro-multi-lang-v1_1，格式為 `voice-audio-box-pcmu-v1`（PCMU、8 kHz、單聲道、每包 20 ms、160 bytes）。兩個辨識器都是 11／11。
+授權 `internal_repo_synthetic_test_only_no_pii`，文字來自 `synthetic-audio.mjs` 的 `2026-12-12.synthetic.v1`。引擎為 sherpa-onnx 2.0.4 與 kokoro-multi-lang-v1_1，格式為 `voice-audio-box-pcmu-v1`（PCMU、8 kHz、單聲道、每包 20 ms、160 bytes）。除 H10 之外，兩個辨識器都是 11／11。
 
 | 檔名                             | 角色                           | 人聲 | 包數 | WAV SHA-256 | PCMU SHA-256 |
 | -------------------------------- | ------------------------------ | ---: | ---: | ----------- | ------------ |
@@ -158,6 +158,9 @@ R06 的兩句確認文字相同，但各有自己的錄音與角色。同一份 
 | `r06-confirm-second-expired`     | R06 `confirmSecondExpired`     |   68 |   52 | `da8cfd82…` | `b22bfdc1…`  |
 | `r06-confirm-second-revalidated` | R06 `confirmSecondRevalidated` |   68 |   66 | `cf662318…` | `8a9a6699…`  |
 | `r06-resume-after-reconnect`     | R06 `resumeAfterReconnect`     |   68 |   82 | `a57baa08…` | `4211e27f…`  |
+| `h10-callback`                   | H11 `requestCallback`          |   90 |  266 | `c595318c…` | `fe5cfd0c…`  |
+
+H11 的第二句只登記在 trigger-audio。取原案例 VA-H10 的來電者語句 `utt_h10_01` 第 [12,36) 個碼點，去掉舞台註記後綁定繁體原文雜湊。`simplified_pause` 以簡體合成並在「回撥我」後停頓，另記合成輸入雜湊。前後各補 0 到 1000 ms 靜音，每次增加 100 ms。Paraformer 逐字命中 8/11，SenseVoice 11/11，三次將「支」寫成「只」都算錯。素材齊全仍須通過同通觀測與執行授權檢查。
 
 完整雜湊在[清單](./trigger-audio/manifest.json)。`script` 為 `simplified` 的錄音以同一句話的簡體字合成，因為合成器的字典只有繁體單字，遇到多音字會讀錯。`simplified_with_pause` 另在「上車」後停頓一次，字詞不變，否則「上車地點」的「地」會讀成「ㄉㄜ˙」。
 
@@ -170,7 +173,6 @@ R06 的兩句確認文字相同，但各有自己的錄音與角色。同一份 
 | R03 `main`          |         25 | 「計程車」寫成「繼承車」                   |
 | R06 `requestFirst`  |         26 | 「松山機場」寫成「嵩山機場」               |
 | R06 `requestSecond` |         26 | 「再訂」寫成「再定」、「航廈」寫成「行下」 |
-| H10 第 1 句         |         14 | 「這支電話」寫成「這只電話」               |
 
 B01 第 1 句由素材庫維護，卡在「示例」與「市立」同音。2026-12-29 的[對帳結果](./speech-eligibility.md#2026-12-29-對帳)仍是缺口，試過的 10 段新合成都不合格。
 
@@ -179,7 +181,6 @@ B01 第 1 句由素材庫維護，卡在「示例」與「市立」同音。2026
 | 案例                        | 缺的角色                        | 原因                                                                                                             |
 | --------------------------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | H09、R09、S05、API 逾時變體 | `request`                       | 有錄音，但兩個辨識器都是 0／11，`clip_not_recognisable`                                                          |
-| H11                         | `requestCallback`               | H10 第 1 句沒有合格錄音，`clip_missing`                                                                          |
 | R03                         | `main`                          | 沒有合格錄音，`clip_missing`                                                                                     |
 | R06                         | `requestFirst`、`requestSecond` | 兩句都沒有合格錄音，`clip_missing`                                                                               |
 | C07、G08、G11               | `first`、`followUp`             | 沒有準備器的核准，`authorization_required`。核准後還須有量過的錄音，否則是 `clip_missing` 或 `clip_not_measured` |
@@ -334,7 +335,7 @@ DEV-7 是新增能力，base 為 `2dff602965e9`。沒有可對照的舊版觸發
 - R09 的 `accepted_pending`、錄音封存，以及所有 `probes` 都沒有正式觀測。
 - 以按鍵（DTMF）確認而受理的命令沒有 `proposal_id`，須以 intent、確認證明與工作項目讀回。它不是語音觸發，本模組不涵蓋。
 - 隔離環境沒有背景執行器，通知與稽核工作停在 `pending`，只證明已保存，沒有證明送達。
-- 以 2026-12-29 的清單，五句仍無法讓辨識器聽懂（B01 第 1 句、R03、R06 兩句預約、H10 第 1 句），所以 R09、H09、H11、S05、R03、R06 與逾時變體還不能用真 provider 測語意。
+- 以 2026-12-29 的清單，四句仍無法讓辨識器聽懂（B01 第 1 句、R03、R06 兩句預約），所以 R09、H09、S05、R03、R06 與逾時變體還不能用真 provider 測語意。
 
 ## 執行方式
 

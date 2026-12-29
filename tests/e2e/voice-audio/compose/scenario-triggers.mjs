@@ -108,6 +108,26 @@ export function scenarioGaps(plan, observations) {
     "invalid_trigger_plan",
   );
   if (plan.missing.length) return plan.missing;
+  if (plan.case_id === "VA-H11") {
+    const required = [
+      ["requestHandoff", "reservation"],
+      ["requestCallback", "originalContact"],
+      ["confirmCallback", "armedReadback"],
+      ["confirmCallback", "raceBarrier"],
+      ["confirmCallback", "callbackReceipt"],
+      ["confirmCallback", "pairedRecording"],
+    ];
+    return required
+      .filter(
+        ([, name]) => typeof observations?.callback?.[name] !== "function",
+      )
+      .map(([role, observation]) => ({
+        case_id: plan.case_id,
+        role,
+        reason: "missing_observation",
+        observation,
+      }));
+  }
   return plan.turns.flatMap(({ role, after }) =>
     after
       .filter(

@@ -34,7 +34,6 @@ const library = await loadScenarioTriggers({
 });
 const missing = {
   "VA-H09": { request: "clip_not_recognisable" },
-  "VA-H11": { requestCallback: "clip_missing" },
   "VA-R03": { main: "clip_missing" },
   "VA-R06": { requestFirst: "clip_missing", requestSecond: "clip_missing" },
   "VA-R09": { request: "clip_not_recognisable" },
@@ -77,6 +76,26 @@ test("the authoritative map leaves 70 cases alone, including the D1 reference of
       assert.equal(trace.kind, "variant");
       assert.equal(ctx.plan.ending, "lost_reply");
     }
+    if (id === "VA-H11") {
+      assert.deepEqual(ctx.plan.missing, []);
+      assert.equal(trace.reason, "missing_observation");
+      assert.deepEqual(
+        trace.gaps.map((g) => g.observation),
+        [
+          "reservation",
+          "originalContact",
+          "armedReadback",
+          "raceBarrier",
+          "callbackReceipt",
+          "pairedRecording",
+        ],
+      );
+      assert.throws(
+        () => createScenarioCall(ctx, { makeUa: () => ua++ }),
+        /trigger_not_ready/u,
+      );
+      assert.equal(trace.dialed, false);
+    }
     if (!missing[id]) {
       available.push(id);
       continue;
@@ -104,6 +123,7 @@ test("the authoritative map leaves 70 cases alone, including the D1 reference of
     "VA-A05",
     "VA-H06",
     "VA-H07",
+    "VA-H11",
     "VA-R01",
   ]);
   assert.throws(() => scenarioGaps({}), /invalid_trigger_plan/u);
