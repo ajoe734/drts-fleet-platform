@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Page } from "@playwright/test";
 import { afterEach, expect, it, vi } from "vitest";
+import { maskSetCookies } from "../../e2e/pax-review-shared-order/passenger-cookie-mask";
 import { signInBookablePassenger } from "../../e2e/pax-review-shared-order/rehearsal-passenger";
 import {
   readErrorCode,
@@ -30,17 +31,32 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-it("masks the current login before the first read, then browser and API rotations", async () => {
+function actionsWorker() {
   vi.stubEnv("GITHUB_ACTIONS", "true");
   vi.stubEnv("RUNNER_OS", "Linux");
   vi.stubEnv("GITHUB_RUN_ID", "1");
   vi.stubEnv("TEST_WORKER_INDEX", "0");
+}
+
+it("counts both newlines and escaped bytes in the atomic write limit", () => {
+  actionsWorker();
+  const padding = "x".repeat(4096 - Buffer.byteLength("\n::add-mask::%25\n"));
+  maskSetCookies([`pax_session=${padding}%`]);
+  expect(directives[0] === `\n::add-mask::${padding}%25\n`).toBe(true);
+  expect(() => maskSetCookies([`pax_session=${padding}x%`])).toThrow(
+    "Passenger cookie mask registration failed",
+  );
+  expect(directives.length).toBe(1);
+});
+
+it("masks the current login before the first read, then browser and API rotations", async () => {
+  actionsWorker();
   const session = randomUUID();
   const refresh = randomUUID();
   const browserRotation = randomUUID();
   const apiRotation = randomUUID();
   const masked = (value: string) =>
-    directives.includes(`::add-mask::${value}\n`);
+    directives.includes(`\n::add-mask::${value}\n`);
   let phone = "";
   let observe!: (response: unknown) => Promise<void>;
   const get = vi.fn(async (url: string) => {

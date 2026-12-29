@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { appendFileSync } from "node:fs";
 import { test, type Page } from "@playwright/test";
 import { recordOrderEvidence } from "../../../e2e/pax-review-shared-order/evidence";
 import { createJourneyProgress } from "../../../e2e/pax-review-shared-order/progress";
@@ -60,6 +61,10 @@ for (const trigger of ["timeout", "disposed"]) {
       const progress = createJourneyProgress(
         info.outputPath("safe-progress.json"),
       );
+      // Reproduce a worker registering masks between the list reporter's
+      // separate writes of a line and its newline on the runner pipe.
+      if (process.platform === "linux")
+        appendFileSync(`/proc/${process.ppid}/fd/1`, "unfinished reporter line");
       await recordOrderEvidence("before", "before", { pax }, info);
       await progress.step("readback", () =>
         recordOrderEvidence("after", "after", { pax }, info),

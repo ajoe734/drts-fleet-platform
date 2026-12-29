@@ -102,6 +102,9 @@ it("keeps failed Playwright readbacks out of logs, error contexts and attachment
     }
     expect([...leaks]).toEqual([]);
     if (linux) {
+      expect(
+        child.stdout.match(/unfinished reporter line\n::add-mask::/g)?.length,
+      ).toBe(2);
       for (const value of [inputs.PROBE_SESSION, inputs.PROBE_REFRESH])
         expect(commands.filter((item) => item === value).length).toBe(2);
       expect(commands.length).toBe(4);

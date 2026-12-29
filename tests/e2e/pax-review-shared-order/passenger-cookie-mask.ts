@@ -20,7 +20,9 @@ function register(name: string, value: string) {
     .replaceAll("%", "%25")
     .replaceAll("\r", "%0D")
     .replaceAll("\n", "%0A");
-  const command = Buffer.from(`::add-mask::${escaped}\n`);
+  // Another writer may have printed a partial line. Keep both line breaks
+  // and the command in one PIPE_BUF-sized write so Actions sees a command.
+  const command = Buffer.from(`\n::add-mask::${escaped}\n`);
   try {
     const fd = openSync(
       `/proc/${process.ppid}/fd/1`,
