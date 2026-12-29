@@ -74,56 +74,123 @@ const KNOWN_JUDGE_ERROR_CODES = new Set([
   "changed_tools",
 ]);
 
+const normalizeWireKey = (key) => key.toLowerCase().replace(/[_-]/gu, "");
+
 const PROHIBITED_WIRE_KEYS = new Set([
   "inlinedata",
-  "inline_data",
   "inputtranscription",
-  "input_transcription",
   "outputtranscription",
-  "output_transcription",
   "inputaudiotranscription",
-  "input_audio_transcription",
   "outputaudiotranscription",
-  "output_audio_transcription",
   "modelturn",
-  "model_turn",
   "servercontent",
-  "server_content",
   "clientcontent",
-  "client_content",
   "realtimeinput",
-  "realtime_input",
   "audio",
-  "raw_audio",
-  "audio_base64",
-  "audio_pcm",
+  "rawaudio",
+  "audiobase64",
+  "audiopcm",
   "pcm",
   "mulaw",
   "wav",
   "transcript",
-  "raw_transcript",
-  "input_transcript",
-  "output_transcript",
-  "confirmation_transcript",
+  "rawtranscript",
+  "inputtranscript",
+  "outputtranscript",
+  "confirmationtranscript",
   "confirmationutterance",
-  "confirmation_utterance",
-  "raw_payload",
-  "raw_response",
-  "raw_frame",
-  "raw_exception",
+  "rawpayload",
+  "rawresponse",
+  "rawframe",
+  "rawexception",
   "stack",
   "authorization",
-  "access_token",
-  "id_token",
-  "refresh_token",
-  "api_key",
+  "accesstoken",
+  "idtoken",
+  "refreshtoken",
+  "apikey",
   "password",
-  "secret_value",
-  "private_key",
-  "phone_number",
-  "caller_phone",
+  "secretvalue",
+  "privatekey",
+  "phonenumber",
+  "callerphone",
   "email",
-  "service_account_email",
+  "serviceaccountemail",
+]);
+
+const ALLOWED_TOOL_RESPONSE_KEYS = new Set([
+  "tool",
+  "outcome",
+  "data",
+  "error_code",
+  "error_message",
+  "retryable",
+  "retry_deadline_at",
+  "suggested_next_actions",
+  "correlation_ref",
+]);
+
+const ALLOWED_TOOL_OUTCOMES = new Set([
+  "ok",
+  "needs_input",
+  "rejected",
+  "pending",
+  "needs_identity",
+  "unavailable",
+  "invalid_input",
+]);
+
+const ALLOWED_DECISION_STATUSES = new Set([
+  "confirm",
+  "reject",
+  "accepted",
+  "rejected",
+  "unclear",
+  "corrected",
+]);
+
+const ALLOWED_CONFIRMATION_DATA_KEYS = new Set([
+  "decision_status",
+  "proposal_ref",
+  "confirmation_id",
+  "effect",
+  "booking_ref",
+  "operation_ref",
+  "task_ref",
+  "status",
+  "receipt_status",
+  "idempotent_replay",
+  "order_id",
+  "revalidation_required",
+]);
+
+const ALLOWED_TOOL_RESPONSE_DATA_KEYS = new Set([
+  ...ALLOWED_CONFIRMATION_DATA_KEYS,
+  "proposal_version",
+  "readback_playback_id",
+  "readback_instruction",
+  "timing_mode",
+  "service_product_code",
+  "expires_at",
+  "fee_minor",
+  "fee_known",
+  "currency",
+  "policy_note",
+  "replacement_proposal_ref",
+  "replacement_summary",
+  "selected_locations",
+  "clarification_required",
+  "reason",
+  "requested_mode",
+  "expected_mode",
+  "clarification_count",
+  "message",
+  "missing",
+  "evidence",
+  "correlationId",
+  "location_ref",
+  "candidates",
+  "mode",
 ]);
 
 const PROHIBITED_WIRE_VALUE_PATTERNS = Object.freeze([
@@ -140,7 +207,7 @@ const PROHIBITED_WIRE_VALUE_PATTERNS = Object.freeze([
   /\n\s*at\s+(?:async\s+)?[^\s()]+\s*\([^)]+:\d+:\d+\)/,
 ]);
 
-const LARGE_BASE64_RE = /^[A-Za-z0-9+/]{1024,}={0,2}$/u;
+const BASE64_MEDIA_RE = /^[A-Za-z0-9+/]{128,}={0,2}$/u;
 
 function hasProhibitedWireContent(
   value,
@@ -151,7 +218,13 @@ function hasProhibitedWireContent(
   if (depth > maxDepth) return true;
   if (value === null || value === undefined) return false;
   if (typeof value === "string") {
-    if (value.length >= 1024 && LARGE_BASE64_RE.test(value)) return true;
+    if (
+      value.length >= 128 &&
+      value.length % 4 === 0 &&
+      BASE64_MEDIA_RE.test(value)
+    ) {
+      return true;
+    }
     for (const pattern of PROHIBITED_WIRE_VALUE_PATTERNS) {
       if (pattern.test(value)) return true;
     }
@@ -171,7 +244,7 @@ function hasProhibitedWireContent(
       return false;
     }
     for (const key of Object.keys(value)) {
-      if (PROHIBITED_WIRE_KEYS.has(key.toLowerCase())) return true;
+      if (PROHIBITED_WIRE_KEYS.has(normalizeWireKey(key))) return true;
       if (hasProhibitedWireContent(value[key], maxDepth, depth + 1, seen)) {
         return true;
       }
@@ -434,8 +507,88 @@ function projectFunctionResponse(r) {
   if (typeof r.name !== "string" || !TOOL_NAME_RE.test(r.name)) {
     return { status: "malformed" };
   }
-  if (!isObject(r.response)) return { status: "malformed" };
-  if (hasProhibitedWireContent(r.response)) {
+  const resp = r.response;
+  if (!isObject(resp)) return { status: "malformed" };
+  for (const key of Object.keys(resp)) {
+    if (!ALLOWED_TOOL_RESPONSE_KEYS.has(key)) {
+      return { status: "prohibited" };
+    }
+  }
+  if (
+    typeof resp.tool !== "string" ||
+    !TOOL_NAME_RE.test(resp.tool) ||
+    typeof resp.outcome !== "string" ||
+    !ALLOWED_TOOL_OUTCOMES.has(resp.outcome) ||
+    !isObject(resp.data)
+  ) {
+    return { status: "malformed" };
+  }
+  if (
+    Object.hasOwn(resp, "correlation_ref") &&
+    resp.correlation_ref !== undefined &&
+    !isBoundedWireId(resp.correlation_ref)
+  ) {
+    return { status: "malformed" };
+  }
+  if (
+    Object.hasOwn(resp, "error_code") &&
+    resp.error_code !== undefined &&
+    (typeof resp.error_code !== "string" || !TOOL_NAME_RE.test(resp.error_code))
+  ) {
+    return { status: "malformed" };
+  }
+  if (
+    Object.hasOwn(resp, "error_message") &&
+    resp.error_message !== undefined &&
+    (typeof resp.error_message !== "string" || resp.error_message.length > 1000)
+  ) {
+    return { status: "malformed" };
+  }
+  if (
+    Object.hasOwn(resp, "retryable") &&
+    resp.retryable !== undefined &&
+    typeof resp.retryable !== "boolean"
+  ) {
+    return { status: "malformed" };
+  }
+  if (
+    Object.hasOwn(resp, "retry_deadline_at") &&
+    resp.retry_deadline_at !== undefined &&
+    (!isNonEmptyString(resp.retry_deadline_at) ||
+      resp.retry_deadline_at.length > 64)
+  ) {
+    return { status: "malformed" };
+  }
+  if (
+    Object.hasOwn(resp, "suggested_next_actions") &&
+    resp.suggested_next_actions !== undefined &&
+    (!Array.isArray(resp.suggested_next_actions) ||
+      resp.suggested_next_actions.length > 6 ||
+      !resp.suggested_next_actions.every(
+        (action) => typeof action === "string" && TOOL_NAME_RE.test(action),
+      ))
+  ) {
+    return { status: "malformed" };
+  }
+  const allowedDataKeys =
+    r.name === "respond_to_confirmation" ||
+    resp.tool === "respond_to_confirmation"
+      ? ALLOWED_CONFIRMATION_DATA_KEYS
+      : ALLOWED_TOOL_RESPONSE_DATA_KEYS;
+  for (const key of Object.keys(resp.data)) {
+    if (!allowedDataKeys.has(key)) {
+      return { status: "prohibited" };
+    }
+  }
+  if (
+    Object.hasOwn(resp.data, "decision_status") &&
+    resp.data.decision_status !== undefined &&
+    (typeof resp.data.decision_status !== "string" ||
+      !ALLOWED_DECISION_STATUSES.has(resp.data.decision_status))
+  ) {
+    return { status: "prohibited" };
+  }
+  if (hasProhibitedWireContent(resp)) {
     return { status: "prohibited" };
   }
   return {
@@ -443,7 +596,7 @@ function projectFunctionResponse(r) {
     value: {
       id: r.id,
       name: r.name,
-      response: structuredClone(r.response),
+      response: structuredClone(resp),
     },
   };
 }
@@ -595,6 +748,136 @@ function projectWireFrame(phase, data, maxCancelIds) {
   };
 }
 
+// Top-level helpers avoid capturing dispatcher/wrapTransportFactory lexical
+// scopes (and therefore socket/transport/innerHook objects) inside V8 shared
+// FunctionContexts of detach callbacks or listener wrappers.
+function createClearedPassthroughHook(innerHook) {
+  return (phase, data) => {
+    try {
+      return innerHook(phase, data);
+    } finally {
+      innerHook(CLEAR_RAW_FRAME, undefined);
+    }
+  };
+}
+
+function createDetachConnectionHook(targetBox, connState) {
+  return () => {
+    targetBox.observer = null;
+    connState.detached = true;
+    connState.pendingMessageEvent = null;
+    connState.messageListeners.clear();
+    connState.lastMessageListener = null;
+    connState.transportRef = null;
+    connState.ownerEvaluationRef = null;
+    connState.cleanupTransport = null;
+  };
+}
+
+function createDetachSessionListener(ownerBox, initialUnsub) {
+  let unsubSession = initialUnsub;
+  return () => {
+    ownerBox.observer = null;
+    if (typeof unsubSession === "function") {
+      try {
+        unsubSession();
+      } catch {
+        // Ensure dispose completes even if unsubscribe throws.
+      }
+      unsubSession = undefined;
+    }
+  };
+}
+
+function createTransportAddEventListenerWrapper(
+  origAddEventListener,
+  transportBox,
+  connState,
+) {
+  return function observedAddEventListener(type, listener) {
+    const active = transportBox.observer;
+    if (
+      type === "message" &&
+      typeof listener === "function" &&
+      !connState.detached &&
+      active &&
+      active.isActive()
+    ) {
+      if (connState.messageListeners.has(listener)) return undefined;
+      connState.messageListeners.add(listener);
+      connState.lastMessageListener = listener;
+      const observedMessageListener = function observedMessageListener(event) {
+        const currentActive = transportBox.observer;
+        const delivery =
+          !connState.detached && currentActive && currentActive.isActive()
+            ? connState.pendingMessageEvent
+            : null;
+        if (!delivery) {
+          return Reflect.apply(listener, this, [event]);
+        }
+        delivery.inFlight += 1;
+        currentActive.pushMessageDelivery(delivery);
+        try {
+          return Reflect.apply(listener, this, [event]);
+        } finally {
+          currentActive.popMessageDelivery(delivery);
+          delivery.inFlight -= 1;
+          if (
+            connState.lastMessageListener === listener &&
+            connState.pendingMessageEvent === delivery
+          ) {
+            connState.pendingMessageEvent = null;
+            if (!delivery.matched && currentActive.isActive()) {
+              currentActive.recordUnmatchedDelivery(delivery);
+            }
+          }
+        }
+      };
+      return Reflect.apply(origAddEventListener, this, [
+        type,
+        observedMessageListener,
+      ]);
+    }
+    return Reflect.apply(origAddEventListener, this, [type, listener]);
+  };
+}
+
+function createRestoreAddEventListener(
+  transportBox,
+  transportRef,
+  observedAddEventListener,
+  hadOwnAddEventListener,
+  ownDescriptor,
+) {
+  return () => {
+    transportBox.observer = null;
+    const targetTransport = transportRef.deref();
+    if (!targetTransport) return;
+    try {
+      if (targetTransport.addEventListener === observedAddEventListener) {
+        if (hadOwnAddEventListener && ownDescriptor) {
+          Object.defineProperty(
+            targetTransport,
+            "addEventListener",
+            ownDescriptor,
+          );
+        } else {
+          delete targetTransport.addEventListener;
+        }
+      }
+    } catch {
+      // Ensure dispose completes even if restoring descriptor fails.
+    }
+  };
+}
+
+function createCleanupTransport(handle, restoreAddEventListener) {
+  return () => {
+    handle.unregisterDetach(restoreAddEventListener);
+    restoreAddEventListener();
+  };
+}
+
 function getOrInstallProjectionState(projection) {
   let state = installedByProjection.get(projection);
   if (state) return state;
@@ -627,27 +910,31 @@ function getOrInstallProjectionState(projection) {
 
     ctx.factoryCall.hookCount += 1;
     const attempt = target.registerAttempt();
+    if (!attempt) {
+      // Over connection limit: do not allocate connState, wrap listeners, or
+      // register per-connection detach callbacks; keep sibling observation intact.
+      ctx.factoryCall.connState = null;
+      return createClearedPassthroughHook(
+        extended(provider, observe, observeSession),
+      );
+    }
+
     // Hold the observer behind a clearable box so dispose() severs strong
     // references from still-open sockets back to the observer.
-    const targetBox = { observer: attempt ? target : null };
+    const targetBox = { observer: target };
     const connState = {
       connectionSha256: null,
       pendingMessageEvent: null,
       messageListeners: new Set(),
       lastMessageListener: null,
       detached: false,
+      transportRef: null,
+      ownerEvaluationRef: null,
+      cleanupTransport: null,
     };
     ctx.factoryCall.connState = connState;
-    if (attempt) {
-      target.registerConnectionState(connState);
-      target.registerDetach(() => {
-        targetBox.observer = null;
-        connState.detached = true;
-        connState.pendingMessageEvent = null;
-        connState.messageListeners.clear();
-        connState.lastMessageListener = null;
-      });
-    }
+    target.registerConnectionState(connState);
+    target.registerDetach(createDetachConnectionHook(targetBox, connState));
 
     let connectionSha256 = null;
     let disconnected = false;
@@ -656,6 +943,7 @@ function getOrInstallProjectionState(projection) {
     let sawMainSessionAck = false;
     let sawConfirmationCallIdSha256 = null;
     let sawConfirmationCallIdCount = 0;
+    let sawWireInterrupted = false;
 
     const recordFailure = (code) => {
       targetBox.observer?.recordFailure(code);
@@ -754,6 +1042,7 @@ function getOrInstallProjectionState(projection) {
           sawMainSessionAck = false;
           sawConfirmationCallIdSha256 = null;
           sawConfirmationCallIdCount = 0;
+          sawWireInterrupted = false;
         }
         try {
           if (active && active.isActive()) {
@@ -771,6 +1060,7 @@ function getOrInstallProjectionState(projection) {
               if (phase === "message" && captured) {
                 setupCompleteSessionIdSha256 =
                   captured.setupCompleteSessionIdSha256;
+                sawWireInterrupted = captured.recordedWireInterrupted === true;
               }
             }
           }
@@ -792,6 +1082,7 @@ function getOrInstallProjectionState(projection) {
                 connState.pendingMessageEvent = {
                   type: "main_ready",
                   connectionSha256,
+                  transportRef: connState.transportRef,
                   expectedSessionIdSha256:
                     setupCompleteSessionIdSha256 ?? hash("gemini-live-0"),
                   matched: false,
@@ -804,16 +1095,27 @@ function getOrInstallProjectionState(projection) {
                   connState.pendingMessageEvent = {
                     type: "confirmation_proposal",
                     connectionSha256,
+                    transportRef: connState.transportRef,
+                    ownerEvaluationRef: connState.ownerEvaluationRef,
                     callIdSha256: sawConfirmationCallIdSha256,
                     matched: false,
                     inFlight: 0,
                   };
                 }
+              } else if (sawWireInterrupted) {
+                connState.pendingMessageEvent = {
+                  type: "wire_interrupted",
+                  connectionSha256,
+                  transportRef: connState.transportRef,
+                  matched: true,
+                  inFlight: 0,
+                };
               }
             }
             sawMainSessionAck = false;
             sawConfirmationCallIdSha256 = null;
             sawConfirmationCallIdCount = 0;
+            sawWireInterrupted = false;
           }
         }
       }
@@ -823,22 +1125,33 @@ function getOrInstallProjectionState(projection) {
       } finally {
         innerHook(CLEAR_RAW_FRAME, undefined);
       }
-      if (active && active.isActive() && (phase === "close" || phase === "error")) {
-        if (
-          connState.pendingMessageEvent &&
-          connState.pendingMessageEvent.inFlight === 0
-        ) {
-          active.flushConnectionPendingDelivery(connState);
+      if (phase === "close" || phase === "error") {
+        if (active && active.isActive()) {
+          if (
+            connState.pendingMessageEvent &&
+            connState.pendingMessageEvent.inFlight === 0
+          ) {
+            active.flushConnectionPendingDelivery(connState);
+          }
+          if (connectionSha256 === null && !preOpenFailureRecorded) {
+            preOpenFailureRecorded = true;
+            recordFailure("connection_closed_before_open");
+          }
+          if (phase === "error" && !abnormalTerminationRecorded) {
+            abnormalTerminationRecorded = true;
+            active.recordAbnormalTermination(connectionSha256);
+          }
+          active.unregisterConnectionState(connState);
         }
+        connState.pendingMessageEvent = null;
         connState.messageListeners.clear();
         connState.lastMessageListener = null;
-        if (connectionSha256 === null && !preOpenFailureRecorded) {
-          preOpenFailureRecorded = true;
-          recordFailure("connection_closed_before_open");
-        }
-        if (phase === "error" && !abnormalTerminationRecorded) {
-          abnormalTerminationRecorded = true;
-          active.recordAbnormalTermination(connectionSha256);
+        connState.transportRef = null;
+        connState.ownerEvaluationRef = null;
+        if (connState.cleanupTransport) {
+          const cleanup = connState.cleanupTransport;
+          connState.cleanupTransport = null;
+          cleanup();
         }
       }
       return result;
@@ -956,6 +1269,7 @@ export function createNativeBookingObserver(options = {}) {
   let ownerBound = false;
   let ownerSessionRef = null;
   let verifiedMainConnection = null;
+  let verifiedMainTransportRef = null;
   let verifiedJudgeConnection = null;
   let verifiedConfirmationRequestIdSha256 = null;
   let terminatedReason = null;
@@ -990,8 +1304,16 @@ export function createNativeBookingObserver(options = {}) {
     if (isActive()) detachCallbacks.add(fn);
   };
 
+  const unregisterDetach = (fn) => {
+    detachCallbacks.delete(fn);
+  };
+
   const registerConnectionState = (cs) => {
     if (isActive() && cs) connStates.add(cs);
+  };
+
+  const unregisterConnectionState = (cs) => {
+    if (cs) connStates.delete(cs);
   };
 
   const isVerifiedJudgeConnection = (id) =>
@@ -1051,12 +1373,14 @@ export function createNativeBookingObserver(options = {}) {
       recordFailure("malformed_wire_frame");
       return null;
     }
-    if (!frame) return { setupCompleteSessionIdSha256 };
-    if (rec.overflowed) return { setupCompleteSessionIdSha256 };
+    if (!frame) return { setupCompleteSessionIdSha256, recordedWireInterrupted: false };
+    if (rec.overflowed) {
+      return { setupCompleteSessionIdSha256, recordedWireInterrupted: false };
+    }
     if (rec.sent.length + rec.received.length >= limits.maxFramesPerConnection) {
       rec.overflowed = true;
       recordFailure("wire_frame_limit_exceeded");
-      return { setupCompleteSessionIdSha256 };
+      return { setupCompleteSessionIdSha256, recordedWireInterrupted: false };
     }
     const frameBytes = Buffer.byteLength(JSON.stringify(frame), "utf8");
     if (
@@ -1065,12 +1389,16 @@ export function createNativeBookingObserver(options = {}) {
     ) {
       rec.overflowed = true;
       recordFailure("wire_byte_limit_exceeded");
-      return { setupCompleteSessionIdSha256 };
+      return { setupCompleteSessionIdSha256, recordedWireInterrupted: false };
     }
     retainedBytes += frameBytes;
     if (phase === "sent") rec.sent.push(frame);
     else rec.received.push(frame);
-    return { setupCompleteSessionIdSha256 };
+    return {
+      setupCompleteSessionIdSha256,
+      recordedWireInterrupted:
+        phase === "message" && frame.serverContent?.interrupted === true,
+    };
   };
 
   const readClockMs = () => {
@@ -1195,6 +1523,25 @@ export function createNativeBookingObserver(options = {}) {
         recordFailure("session_reconnected");
         return;
       }
+      if (kind === "cancelled") {
+        const owner = ownerSessionRef?.deref();
+        let connected = false;
+        try {
+          connected = owner?.isConnected?.() === true;
+        } catch {
+          connected = true;
+        }
+        if (connected) {
+          const delivery = activeDeliveryStack.at(-1) ?? null;
+          const isWireInterrupted =
+            delivery?.type === "wire_interrupted" &&
+            delivery.transportRef?.deref() === owner?.connection?.transport;
+          if (!isWireInterrupted) {
+            recordFailure("session_cancelled");
+          }
+        }
+        return;
+      }
       if (kind === "session_ready") {
         const owner = ownerSessionRef?.deref();
         const gen = owner?.getConnectionGeneration?.();
@@ -1206,9 +1553,15 @@ export function createNativeBookingObserver(options = {}) {
           }
           return;
         }
+        const ownerMainTransport = owner?.connection?.transport;
+        const deliveryTransport = delivery?.transportRef?.deref();
         if (
           delivery?.type === "main_ready" &&
           !delivery.matched &&
+          deliveryTransport !== undefined &&
+          ownerMainTransport === deliveryTransport &&
+          owner?.connection?.generation === 1 &&
+          owner?.connection?.sessionReady === true &&
           typeof event.sessionId === "string" &&
           hash(event.sessionId) === delivery.expectedSessionIdSha256
         ) {
@@ -1218,6 +1571,7 @@ export function createNativeBookingObserver(options = {}) {
             recordFailure("duplicate_main_session_ready");
           } else {
             verifiedMainConnection = connId;
+            verifiedMainTransportRef = new WeakRef(deliveryTransport);
           }
         } else {
           recordFailure("unobserved_session_ready");
@@ -1234,10 +1588,21 @@ export function createNativeBookingObserver(options = {}) {
             return;
           }
           delivery.matched = true;
+          const ownerMainTransport = owner?.connection?.transport;
+          const verifiedMainTransport = verifiedMainTransportRef?.deref();
+          const deliveryTransport = delivery?.transportRef?.deref();
           const valid =
             gen === 1 &&
             verifiedMainConnection !== null &&
+            verifiedMainTransport !== undefined &&
+            ownerMainTransport === verifiedMainTransport &&
+            deliveryTransport !== undefined &&
+            deliveryTransport !== verifiedMainTransport &&
             delivery.connectionSha256 !== verifiedMainConnection &&
+            isObject(owner?.evaluation) &&
+            owner.evaluation.callId === event.callId &&
+            typeof owner.evaluation.submit === "function" &&
+            delivery.ownerEvaluationRef?.deref() === owner.evaluation &&
             isNonEmptyString(event.confirmationRequestId) &&
             event.callId === `confirmation_${event.confirmationRequestId}` &&
             typeof event.itemId === "string" &&
@@ -1309,6 +1674,7 @@ export function createNativeBookingObserver(options = {}) {
     ownerBound = false;
     ownerSessionRef = null;
     verifiedMainConnection = null;
+    verifiedMainTransportRef = null;
     verifiedJudgeConnection = null;
     verifiedConfirmationRequestIdSha256 = null;
     activeDeliveryStack.length = 0;
@@ -1336,7 +1702,9 @@ export function createNativeBookingObserver(options = {}) {
     isActive,
     recordFailure,
     registerDetach,
+    unregisterDetach,
     registerConnectionState,
+    unregisterConnectionState,
     isVerifiedJudgeConnection,
     registerAttempt,
     recordAbnormalTermination,
@@ -1367,7 +1735,10 @@ export function createNativeBookingObserver(options = {}) {
           alreadyStarted =
             this.isConnected() === true ||
             this.getConnectionGeneration() !== undefined ||
-            this.isTerminated() === true;
+            this.isTerminated() === true ||
+            (this.connection !== null && this.connection !== undefined) ||
+            (typeof this.nextConnection === "number" &&
+              this.nextConnection !== 0);
         } catch {
           alreadyStarted = true;
         }
@@ -1388,17 +1759,7 @@ export function createNativeBookingObserver(options = {}) {
         if (typeof unsubSession !== "function") {
           recordFailure("session_listener_attach_failed");
         }
-        registerDetach(() => {
-          ownerBox.observer = null;
-          if (typeof unsubSession === "function") {
-            try {
-              unsubSession();
-            } catch {
-              // Ensure dispose completes even if unsubscribe throws.
-            }
-            unsubSession = undefined;
-          }
-        });
+        registerDetach(createDetachSessionListener(ownerBox, unsubSession));
       } else if (ownerSessionRef?.deref() !== this) {
         recordFailure("cross_session_transport_factory");
         return Reflect.apply(baseFactory, this, args);
@@ -1415,104 +1776,52 @@ export function createNativeBookingObserver(options = {}) {
         } else if (
           factoryCall.connState &&
           result !== null &&
-          (typeof result === "object" || typeof result === "function") &&
-          typeof result.addEventListener === "function"
+          (typeof result === "object" || typeof result === "function")
         ) {
-          const origAddEventListener = result.addEventListener;
-          const hadOwnAddEventListener = Object.hasOwn(
-            result,
-            "addEventListener",
-          );
-          const ownDescriptor = hadOwnAddEventListener
-            ? Object.getOwnPropertyDescriptor(result, "addEventListener")
-            : undefined;
-          const transportRef = new WeakRef(result);
-          const transportBox = { observer: handle };
           const connState = factoryCall.connState;
-          const observedAddEventListener = function observedAddEventListener(
-            type,
-            listener,
-          ) {
-            const active = transportBox.observer;
-            if (
-              type === "message" &&
-              typeof listener === "function" &&
-              !connState.detached &&
-              active &&
-              active.isActive()
-            ) {
-              if (connState.messageListeners.has(listener)) return undefined;
-              connState.messageListeners.add(listener);
-              connState.lastMessageListener = listener;
-              const observedMessageListener = function observedMessageListener(
-                event,
-              ) {
-                const currentActive = transportBox.observer;
-                const delivery =
-                  !connState.detached &&
-                  currentActive &&
-                  currentActive.isActive()
-                    ? connState.pendingMessageEvent
-                    : null;
-                if (!delivery) {
-                  return Reflect.apply(listener, this, [event]);
-                }
-                delivery.inFlight += 1;
-                currentActive.pushMessageDelivery(delivery);
-                try {
-                  return Reflect.apply(listener, this, [event]);
-                } finally {
-                  currentActive.popMessageDelivery(delivery);
-                  delivery.inFlight -= 1;
-                  if (
-                    connState.lastMessageListener === listener &&
-                    connState.pendingMessageEvent === delivery
-                  ) {
-                    connState.pendingMessageEvent = null;
-                    if (!delivery.matched && currentActive.isActive()) {
-                      currentActive.recordUnmatchedDelivery(delivery);
-                    }
-                  }
-                }
-              };
-              return Reflect.apply(origAddEventListener, this, [
-                type,
-                observedMessageListener,
-              ]);
+          connState.transportRef = new WeakRef(result);
+          if (verifiedMainConnection !== null && isObject(this.evaluation)) {
+            connState.ownerEvaluationRef = new WeakRef(this.evaluation);
+          }
+          if (typeof result.addEventListener === "function") {
+            const origAddEventListener = result.addEventListener;
+            const hadOwnAddEventListener = Object.hasOwn(
+              result,
+              "addEventListener",
+            );
+            const ownDescriptor = hadOwnAddEventListener
+              ? Object.getOwnPropertyDescriptor(result, "addEventListener")
+              : undefined;
+            const transportRef = new WeakRef(result);
+            const transportBox = { observer: handle };
+            const observedAddEventListener =
+              createTransportAddEventListenerWrapper(
+                origAddEventListener,
+                transportBox,
+                connState,
+              );
+            try {
+              Object.defineProperty(result, "addEventListener", {
+                value: observedAddEventListener,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+              });
+              const restoreAddEventListener = createRestoreAddEventListener(
+                transportBox,
+                transportRef,
+                observedAddEventListener,
+                hadOwnAddEventListener,
+                ownDescriptor,
+              );
+              registerDetach(restoreAddEventListener);
+              connState.cleanupTransport = createCleanupTransport(
+                handle,
+                restoreAddEventListener,
+              );
+            } catch {
+              recordFailure("transport_listener_wrap_failed");
             }
-            return Reflect.apply(origAddEventListener, this, [type, listener]);
-          };
-          try {
-            Object.defineProperty(result, "addEventListener", {
-              value: observedAddEventListener,
-              writable: true,
-              configurable: true,
-              enumerable: false,
-            });
-            registerDetach(() => {
-              transportBox.observer = null;
-              const targetTransport = transportRef.deref();
-              if (!targetTransport) return;
-              try {
-                if (
-                  targetTransport.addEventListener === observedAddEventListener
-                ) {
-                  if (hadOwnAddEventListener && ownDescriptor) {
-                    Object.defineProperty(
-                      targetTransport,
-                      "addEventListener",
-                      ownDescriptor,
-                    );
-                  } else {
-                    delete targetTransport.addEventListener;
-                  }
-                }
-              } catch {
-                // Ensure dispose completes even if restoring descriptor fails.
-              }
-            });
-          } catch {
-            recordFailure("transport_listener_wrap_failed");
           }
         }
         return result;
@@ -1577,25 +1886,37 @@ export function createNativeBookingObserver(options = {}) {
       onTerminate = reject;
       terminationWaiters.add(reject);
     });
-    terminated.catch(() => {});
+    Promise.prototype.catch.call(terminated, () => {});
     try {
-      let sourcePromise;
-      try {
-        sourcePromise = Promise.resolve(invoke());
-      } catch {
-        assertLiveState();
-        throw new NativeBookingObserverError(failureCode);
-      }
-      const sanitizedSource = sourcePromise.then(
-        (value) => value,
-        () => {
-          assertLiveState();
-          throw new NativeBookingObserverError(failureCode);
-        },
-      );
+      const sanitizedSource = new Promise((resolve, reject) => {
+        const fail = () => {
+          try {
+            assertLiveState();
+            reject(new NativeBookingObserverError(failureCode));
+          } catch (liveErr) {
+            reject(liveErr);
+          }
+        };
+        let raw;
+        try {
+          raw = invoke();
+        } catch {
+          fail();
+          return;
+        }
+        const rawPromise = new Promise((res) => {
+          res(raw);
+        });
+        Promise.prototype.then.call(
+          rawPromise,
+          (value) => resolve({ value }),
+          () => fail(),
+        );
+      });
       // Prevent late unhandled rejections if abort/timeout settles first.
-      sanitizedSource.catch(() => {});
-      return await Promise.race([sanitizedSource, terminated]);
+      Promise.prototype.catch.call(sanitizedSource, () => {});
+      const settled = await Promise.race([sanitizedSource, terminated]);
+      return settled.value;
     } finally {
       terminationWaiters.delete(onTerminate);
     }
@@ -1609,9 +1930,6 @@ export function createNativeBookingObserver(options = {}) {
     timer?.ref?.();
     try {
       assertLiveState();
-      if (!isObject(inputs)) {
-        throw new NativeBookingObserverError("missing_judge_inputs");
-      }
       let hasApiObserver;
       let apiObserverObj;
       let apiObserverReadonly;
@@ -1623,8 +1941,11 @@ export function createNativeBookingObserver(options = {}) {
       let approved;
       let buildInstructions;
       let callerProvenanceRejected = false;
+      let missingInputs = false;
       try {
-        if (
+        if (!isObject(inputs)) {
+          missingInputs = true;
+        } else if (
           Object.hasOwn(inputs, "wire") ||
           Object.hasOwn(inputs, "observation")
         ) {
@@ -1646,6 +1967,9 @@ export function createNativeBookingObserver(options = {}) {
         }
       } catch {
         throw new NativeBookingObserverError("invalid_judge_inputs");
+      }
+      if (missingInputs) {
+        throw new NativeBookingObserverError("missing_judge_inputs");
       }
       if (callerProvenanceRejected) {
         throw new NativeBookingObserverError("caller_provenance_not_allowed");
@@ -1769,10 +2093,16 @@ export function createNativeBookingObserver(options = {}) {
       const judgeConn = judged.connections.find(
         (c) => c.role === "judge",
       )?.sha256;
+      const owner = ownerSessionRef?.deref();
+      const ownerTransportOk =
+        !owner?.connection ||
+        (verifiedMainTransportRef !== null &&
+          owner.connection.transport === verifiedMainTransportRef.deref());
       if (
         verifiedMainConnection === null ||
         verifiedJudgeConnection === null ||
         verifiedMainConnection === verifiedJudgeConnection ||
+        !ownerTransportOk ||
         mainConn !== verifiedMainConnection ||
         judgeConn !== verifiedJudgeConnection ||
         verifiedConfirmationRequestIdSha256 === null ||
