@@ -335,6 +335,11 @@ describe("Gemini Live usage receipts (offline)", () => {
       "promptTokensDetails",
     ],
     [
+      { ...base, promptTokensDetails: [{}] },
+      "empty_detail",
+      "promptTokensDetails",
+    ],
+    [
       { ...base, responseTokensDetails: [{ tokenCount: -1 }] },
       "invalid_token_count",
       "responseTokensDetails",
@@ -436,48 +441,51 @@ describe("Gemini Live usage receipts (offline)", () => {
     },
   );
 
-  it.each(["turnComplete", "close", "next usage"])(
-    "charges periodic usage without covering later output on %s",
-    (finish) => {
-      const meter = new CostMeter({ provider, modelId, capUsd: 2 });
-      meter.beginCall("C");
-      const socket = new EventTarget();
-      const mod: {
-        createHostedNativeVoiceTransportFactory: (
-          target: unknown,
-        ) => () => EventTarget;
-      } = {
-        createHostedNativeVoiceTransportFactory: () => () => socket,
-      };
-      const restore = installUsageObserverOnTransportFactory({
-        hostedWebsocketModule: mod,
-        report: (obs: unknown) => meter.recordProviderObservation("C", obs),
-      });
-      const emit = (frame: unknown) =>
-        socket.dispatchEvent(
-          new MessageEvent("message", { data: JSON.stringify(frame) }),
-        );
-      try {
-        mod.createHostedNativeVoiceTransportFactory({ provider: "gemini" })();
-        socket.dispatchEvent(new Event("open"));
-        emit({ usageMetadata: { totalTokenCount: 12 } });
-        emit({ serverContent: { modelTurn: { parts: [] } } });
-        if (finish === "next usage") emit({ usageMetadata: base });
-        if (finish !== "close") emit({ serverContent: { turnComplete: true } });
-        socket.dispatchEvent(new Event("close"));
-        const end = meter.endCall("C");
-        expect(end.ok).toBe(finish === "next usage");
-        expect(end.callSummary.usage_event_count).toBe(
-          finish === "next usage" ? 2 : 1,
-        );
-        expect(meter.spentUsd).toBe(
-          finish === "next usage" ? 0.000198 : 0.060144,
-        );
-      } finally {
-        restore();
+  it.each([
+    "turnComplete",
+    "close",
+    "next usage",
+    "separate generationComplete",
+  ])("charges periodic usage without covering later output on %s", (finish) => {
+    const meter = new CostMeter({ provider, modelId, capUsd: 2 });
+    meter.beginCall("C");
+    const socket = new EventTarget();
+    const mod: {
+      createHostedNativeVoiceTransportFactory: (
+        target: unknown,
+      ) => () => EventTarget;
+    } = {
+      createHostedNativeVoiceTransportFactory: () => () => socket,
+    };
+    const restore = installUsageObserverOnTransportFactory({
+      hostedWebsocketModule: mod,
+      report: (obs: unknown) => meter.recordProviderObservation("C", obs),
+    });
+    const emit = (frame: unknown) =>
+      socket.dispatchEvent(
+        new MessageEvent("message", { data: JSON.stringify(frame) }),
+      );
+    try {
+      mod.createHostedNativeVoiceTransportFactory({ provider: "gemini" })();
+      socket.dispatchEvent(new Event("open"));
+      emit({ usageMetadata: { totalTokenCount: 12 } });
+      emit({ serverContent: { modelTurn: { parts: [] } } });
+      const covered =
+        finish === "next usage" || finish === "separate generationComplete";
+      if (covered) emit({ usageMetadata: base });
+      if (finish === "separate generationComplete") {
+        emit({ serverContent: { generationComplete: true } });
       }
-    },
-  );
+      if (finish !== "close") emit({ serverContent: { turnComplete: true } });
+      socket.dispatchEvent(new Event("close"));
+      const end = meter.endCall("C");
+      expect(end.ok).toBe(covered);
+      expect(end.callSummary.usage_event_count).toBe(covered ? 2 : 1);
+      expect(meter.spentUsd).toBe(covered ? 0.000198 : 0.060144);
+    } finally {
+      restore();
+    }
+  });
 
   it("enforces the shared budget on partial receipts", () => {
     const meter = new CostMeter({ provider, modelId, capUsd: 2 });

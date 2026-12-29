@@ -2988,12 +2988,14 @@ export class CostMeter {
     return { ok: true, connectionId: conn.id };
   }
 
-  recordTurnActivity(callId, connectionId = "default") {
+  recordTurnActivity(callId, connectionId = "default", completionOnly = false) {
     const active = this.activeCall;
     if (!active || active.callId !== callId) return { ok: false };
     const conn = this.#getOrCreateConnection(active, connectionId);
-    conn.inFlightTurn = true;
-    conn.turnHasUsage = false;
+    if (!completionOnly || !conn.turnHasUsage) {
+      conn.inFlightTurn = true;
+      conn.turnHasUsage = false;
+    }
     return { ok: true, connectionId: conn.id };
   }
 
@@ -3833,7 +3835,11 @@ export class CostMeter {
               : "transcription_blocked_before_send",
         });
       case "provider_turn_activity":
-        return this.recordTurnActivity(callId, connId);
+        return this.recordTurnActivity(
+          callId,
+          connId,
+          obs.completion_only === true,
+        );
       case "provider_usage": {
         const failureReason = isFailedResponseObservation(obs)
           ? resolveProviderErrorReason(obs, "response_failed")

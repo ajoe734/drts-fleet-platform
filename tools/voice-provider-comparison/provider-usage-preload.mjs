@@ -440,15 +440,14 @@ export function extractGeminiFrameObservations(frame) {
         typeof frame.error.type === "string" ? frame.error.type : null,
     });
   }
-  const hasModelTurnActivity =
-    (isPlainObject(frame.serverContent) &&
-      (isPlainObject(frame.serverContent.modelTurn) ||
-        frame.serverContent.generationComplete === true)) ||
+  const hasOutput =
+    isPlainObject(frame.serverContent?.modelTurn) ||
     isPlainObject(frame.toolCall);
-  if (hasModelTurnActivity) {
+  if (hasOutput || frame.serverContent?.generationComplete === true) {
     observations.push({
       kind: "provider_turn_activity",
       provider: "gemini_live",
+      ...(!hasOutput ? { completion_only: true } : {}),
     });
   }
   const usageObs = extractGeminiUsageObservation(frame);
@@ -1354,6 +1353,8 @@ export function installUsageObserverOnTransportFactory({
             const observations = extractGeminiFrameObservations(frame);
             for (const obs of observations) {
               if (obs.kind === "provider_turn_activity") {
+                // generationComplete may follow the receipt during playback.
+                if (obs.completion_only && turnReceivedUsage) continue;
                 if (!turnHasActivity) {
                   // A periodic receipt cannot cover subsequent output.
                   turnReceivedUsage = false;

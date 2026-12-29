@@ -155,6 +155,12 @@ export function inspectGeminiUsage(raw) {
     if (!Array.isArray(raw[key])) return reject("expected_array", key);
     for (const [index, entry] of raw[key].entries()) {
       if (!isObject(entry)) return reject("expected_detail_object", key, index);
+      if (
+        !Object.hasOwn(entry, "tokenCount") &&
+        !Object.hasOwn(entry, "modality")
+      ) {
+        return reject("empty_detail", key, index);
+      }
       const modality =
         typeof entry.modality === "string"
           ? entry.modality.toUpperCase()
