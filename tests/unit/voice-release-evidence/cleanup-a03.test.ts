@@ -693,6 +693,9 @@ it.each([
   [execution, clipTest, "0, clips", "1, clips"],
   [execution, clipTest, "clips))", "clips), send())"],
   [execution, clipTest, "test(", "invoke("],
+  [execution, clipTest, "test(", "test?.("],
+  [execution, clipTest, "VA-H06", "VA-H07"],
+  [execution, clipTest, "h.ends()", "send()"],
   [
     execution,
     clipTest,

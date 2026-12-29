@@ -453,6 +453,7 @@ function matchesFields(
     if (!ts.isPropertyAssignment(prop)) return false;
     const key = prop.name.getText();
     const expected = remaining.get(key);
+    if (expected === undefined) return false;
     if (
       typeof expected === "function"
         ? !expected(prop.initializer)
@@ -530,15 +531,27 @@ function isolatedMediaAck(file: string, node: ts.Node) {
 function expectedClipRoles(node: ts.StringLiteral) {
   const statement = ts.findAncestor(node, ts.isExpressionStatement);
   if (!statement || !ts.isBlock(statement.parent)) return false;
-  const callback = statement.parent.parent;
+  const block = statement.parent;
+  const callback = block.parent;
   if (!ts.isArrowFunction(callback)) return false;
+  const declaredBefore = (text: string) =>
+    block.statements.some(
+      (s) =>
+        s.end <= statement.pos &&
+        ts.isVariableStatement(s) &&
+        s.declarationList.getText() === text,
+    );
   const test = callback.parent;
   const assertion = statement.expression;
   return (
     ts.isCallExpression(test) &&
+    !test.questionDotToken &&
     test.expression.getText() === "test" &&
+    test.arguments.length === 2 &&
     test.arguments[1] === callback &&
     ts.isExpressionStatement(test.parent) &&
+    declaredBefore('const plan = await published.prepare("VA-H06")') &&
+    declaredBefore("const result = await h.ends()") &&
     ts.isCallExpression(assertion) &&
     !assertion.questionDotToken &&
     assertion.expression.getText() === "assert.deepEqual" &&
