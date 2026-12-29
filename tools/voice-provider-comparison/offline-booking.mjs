@@ -110,7 +110,13 @@ const utterance = "我確認";
 const usage = { total_tokens: 60, input_tokens: 45, output_tokens: 15 };
 
 // Realtime uses PCMU. Live sends PCM16 at 16 kHz and receives 24 kHz.
-export function bookingProtocol(provider, send, reply, stats) {
+export function bookingProtocol({
+  provider,
+  send,
+  reply,
+  stats,
+  hypothetical,
+}) {
   const openai = provider === "openai_realtime";
   const locations = {};
   let bookingRef;
@@ -141,7 +147,10 @@ export function bookingProtocol(provider, send, reply, stats) {
             },
           },
         ];
-      } else if (stops.every((f) => locations[f]?.candidates)) next = [];
+      } else if (stops.every((f) => locations[f]?.candidates)) {
+        // S4 has one unambiguous route and no caller selection turn.
+        next = hypothetical ? locationCalls() : [];
+      }
     } else if (
       tool === "prepare_booking" ||
       tool === "prepare_booking_cancellation"
@@ -160,6 +169,7 @@ export function bookingProtocol(provider, send, reply, stats) {
   function callerTurn() {
     stats.callerTurns++;
     if (waitingForAnswer) return; // Only the worker can initiate an isolated decision.
+    if (bookingRef && hypothetical) return reply();
     if (bookingRef)
       return reply([
         {
@@ -167,23 +177,25 @@ export function bookingProtocol(provider, send, reply, stats) {
           args: { booking_ref: bookingRef },
         },
       ]);
-    reply(
-      stops.map((field) => {
-        const location = locations[field];
-        return {
-          name: "resolve_location",
-          args: location
-            ? {
-                field,
-                mode: "select",
-                location_task_ref: location.location_task_ref,
-                expected_resolution_version: location.resolution_version,
-                candidate_ref: location.candidates[0].candidate_ref,
-              }
-            : { field, mode: "search", description: "test " + field },
-        };
-      }),
-    );
+    reply(locationCalls());
+  }
+
+  function locationCalls() {
+    return stops.map((field) => {
+      const location = locations[field];
+      return {
+        name: "resolve_location",
+        args: location
+          ? {
+              field,
+              mode: "select",
+              location_task_ref: location.location_task_ref,
+              expected_resolution_version: location.resolution_version,
+              candidate_ref: location.candidates[0].candidate_ref,
+            }
+          : { field, mode: "search", description: "test " + field },
+      };
+    });
   }
   function decide(metadata) {
     stats.decisions++;

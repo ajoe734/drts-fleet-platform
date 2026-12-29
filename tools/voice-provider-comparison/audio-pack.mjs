@@ -124,7 +124,9 @@ export function generateOfflineFixtureAudioPack(
     const bytes = synthesizeDeterministicToneUlaw(i, 400 + (i % 3) * 100);
     if (
       booking &&
-      ["UTT_S1_CONFIRM", "UTT_S2_CONFIRM_CANCEL"].includes(utteranceId)
+      ["UTT_S1_CONFIRM", "UTT_S2_CONFIRM_CANCEL", "UTT_S4_CONFIRM"].includes(
+        utteranceId,
+      )
     ) {
       // A short onset shared with the fake prompt (possible echo), then
       // distinct speech with a soft ending that needs a measured line floor.

@@ -417,10 +417,8 @@ export async function startLocalFakeProviderWsServer({
   provider,
   mode = "normal",
 }) {
-  const audiblePcm24k = makeAudiblePcm16Base64(
-    24000,
-    mode === "booking" ? 800 : 220,
-  );
+  const booking = mode === "booking" || mode === "hypothetical";
+  const audiblePcm24k = makeAudiblePcm16Base64(24000, booking ? 800 : 220);
   const bookingStats = { callerTurns: 0, decisions: 0 };
   let connectionsOpened = 0;
   let connectionsClosed = 0;
@@ -576,8 +574,14 @@ export async function startLocalFakeProviderWsServer({
         session: { id: `sess_fake_${connectionsOpened}` },
       });
     const script =
-      mode === "booking" &&
-      bookingProtocol(provider, send, reply, bookingStats);
+      booking &&
+      bookingProtocol({
+        provider,
+        send,
+        reply,
+        stats: bookingStats,
+        hypothetical: mode === "hypothetical",
+      });
     ws.on("message", (raw) => {
       if (typeof raw !== "string") return;
       let msg;
@@ -626,7 +630,7 @@ export async function startLocalFakeProviderWsServer({
       activeConnections: activeSockets.size,
       receivedAudioFrames,
       responsesSent,
-      ...(mode === "booking" ? bookingStats : {}),
+      ...(booking ? bookingStats : {}),
       requestedEndpoints: [...requestedEndpoints],
       allClosed: connectionsOpened > 0 && activeSockets.size === 0,
     }),

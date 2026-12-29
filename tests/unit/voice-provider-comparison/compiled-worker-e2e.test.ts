@@ -170,9 +170,11 @@ const RESERVE_REQUEST = {
 /** Real compiled worker driver with loopback fakes only. */
 async function startOfflineDriver({
   db = {},
+  frameIntervalMs = 4,
   googleLedger = null,
 }: {
   db?: Record<string, unknown>;
+  frameIntervalMs?: number;
   googleLedger?: unknown;
 } = {}) {
   const audioDir = path.join(makeTempDir("drts-vpc-ipc-fail-"), "audio");
@@ -206,7 +208,7 @@ async function startOfflineDriver({
     },
     openaiSecretVersion: "2",
     timeouts,
-    frameIntervalMs: 4,
+    frameIntervalMs,
     googleLedger,
     localFakeEndpoints: {
       openai_realtime: fakeProvider.wsUrl,
@@ -284,19 +286,21 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
   it.each([
     ["openai_realtime", "both"],
     ["gemini_live", "both"],
+    ["openai_realtime", "S4"],
     ["openai_realtime", "neither"],
     ["openai_realtime", "wait only"],
     ["openai_realtime", "silence only"],
   ])(
     "caller timing with the compiled worker: %s, %s",
     async (provider, variant) => {
+      const group = CALL_GROUPS[variant === "S4" ? 2 : 0];
       const audioDir = makeTempDir("drts-vpc-turn-");
       const pack = generateOfflineFixtureAudioPack(audioDir, { booking: true });
       const api = await startLocalFakeVoiceApiServer({ booking: true });
       const tts = await startLocalFakeTtsServer({ durationMs: 960 });
       const peer = await startLocalFakeProviderWsServer({
         provider,
-        mode: "booking",
+        mode: variant === "S4" ? "hypothetical" : "booking",
       });
       const modelId =
         provider === "openai_realtime"
@@ -341,7 +345,7 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
         const run = await driver.runCallGroup({
           provider,
           modelId,
-          callGroup: CALL_GROUPS[0],
+          callGroup: group,
           hangupSignal: signal,
           recordProviderObservation: () => ({ ok: true }),
         });
@@ -354,7 +358,7 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
           initialDbStateSha256,
           timeouts,
         });
-        const scenarios = CALL_GROUPS[0].scenario_ids.map((id: string) =>
+        const scenarios = group.scenario_ids.map((id: string) =>
           evaluateScenarioOutcome(id, run.observationsByScenario[id]),
         );
         const report = buildSideBySideComparisonReport({
@@ -368,13 +372,27 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
             "local-fake-tts-token",
           ],
         });
-        const [s1, s2] = report.scenarios_side_by_side.map(
+        const [s1, s2, , s4] = report.scenarios_side_by_side.map(
           (row: { providers: Record<string, unknown> }) =>
             row.providers[provider],
         );
         expect(JSON.stringify(report)).not.toMatch(
           /我確認|測試叫車確認|測試取消確認|fake-authority|fake-cap-|[a-zA-Z0-9+/]{128}/,
         );
+        if (variant === "S4") {
+          expect(peer.getStats()).toMatchObject({
+            callerTurns: 3,
+            decisions: 1,
+          });
+          expect(s4.reason).toBe("active_order_preserved_with_audible_reply");
+          expect(s4.metrics.tools_called.at(-1)).toBe(
+            "respond_to_confirmation:ok",
+          );
+          expect(api.getOrdersSnapshot()).toEqual([
+            expect.objectContaining({ status: "active" }),
+          ]);
+          return;
+        }
         expect(s1.metrics.readback_armed).toBe(true);
         expect(s1.metrics.tools_called.slice(0, 6)).toEqual([
           "resolve_location:needs_input",
@@ -436,9 +454,13 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
   );
 
   it("S3 through S6 send idle frames and wait out a burst greeting even when setup has settled", async () => {
-    const offline = await startOfflineDriver();
+    const offline = await startOfflineDriver({ frameIntervalMs: 20 });
     const connect = AriLoopbackProtocolCore.prototype.connectMediaSocket;
-    const calls: { idle: number; speech: number; firstVoiceMs?: number }[] = [];
+    const calls: {
+      idle: number;
+      speech: number;
+      firstVoiceMs: number | undefined;
+    }[] = [];
     type Core = { handleWorkerMediaFrame(id: string, frame: Buffer): void };
     type Socket = { sendBinary(frame: Buffer): void };
     vi.spyOn(
