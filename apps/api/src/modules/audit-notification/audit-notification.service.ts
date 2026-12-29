@@ -1285,9 +1285,9 @@ export class AuditNotificationService implements OnModuleInit {
   private reconcileUnconfirmedWritesAgainstTrail(
     trail: AuditLogRecord[],
     startedAtEpoch: number,
-  ): { hasStaleUnconfirmed: boolean } {
+  ): { hasStaleUnconfirmed: boolean; hasPendingUnconfirmed: boolean } {
     if (this.unconfirmedGovernanceWritesById.size === 0) {
-      return { hasStaleUnconfirmed: false };
+      return { hasStaleUnconfirmed: false, hasPendingUnconfirmed: false };
     }
     const trailById = new Map<string, AuditLogRecord>();
     for (const row of trail) {
@@ -1314,13 +1314,18 @@ export class AuditNotificationService implements OnModuleInit {
         }
         continue;
       }
-      if (startedAtEpoch >= entry.recordedAtEpoch) {
-        this.unconfirmedGovernanceWritesById.delete(key);
-      } else {
+      // Absence from a trail SELECT cannot prove PostgreSQL aborted or finished
+      // the in-flight INSERT (for example when blocked on a row/FK lock). Keep
+      // the write pending until the authoritative row is observed; only trigger
+      // immediate bounded re-reads when this snapshot started before the error.
+      if (startedAtEpoch < entry.recordedAtEpoch) {
         hasStaleUnconfirmed = true;
       }
     }
-    return { hasStaleUnconfirmed };
+    return {
+      hasStaleUnconfirmed,
+      hasPendingUnconfirmed: this.unconfirmedGovernanceWritesById.size > 0,
+    };
   }
 
   private startEvidenceGovernanceLoad(
@@ -1341,17 +1346,20 @@ export class AuditNotificationService implements OnModuleInit {
         for (;;) {
           const startedAtEpoch = this.governanceMutationEpoch;
           const trail = await repository.loadEvidenceGovernanceTrail();
-          const { hasStaleUnconfirmed } =
+          const { hasStaleUnconfirmed, hasPendingUnconfirmed } =
             this.reconcileUnconfirmedWritesAgainstTrail(trail, startedAtEpoch);
-          if (hasStaleUnconfirmed) {
-            if (rereads < MAX_EVIDENCE_GOVERNANCE_STALE_REREADS) {
-              rereads += 1;
-              continue;
-            }
+          if (
+            hasStaleUnconfirmed &&
+            rereads < MAX_EVIDENCE_GOVERNANCE_STALE_REREADS
+          ) {
+            rereads += 1;
+            continue;
+          }
+          if (hasPendingUnconfirmed) {
             const error = new ApiRequestError(
               503,
               "EVIDENCE_GOVERNANCE_UNAVAILABLE",
-              "Authoritative evidence governance trail did not confirm pending writes after bounded re-reads.",
+              "Authoritative evidence governance trail has not confirmed pending writes.",
               undefined,
               true,
             );
