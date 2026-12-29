@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { upgradeLoopbackWebSocket } from "../voice-d2-live-provider/loopback-ws.mjs";
 import { computeOrdersSnapshotSha256 } from "./live-driver.mjs";
+import { computeUlawRms } from "../voice-d2-live-provider/synthetic-audio.mjs";
 import { bookingProtocol, executeBookingTool } from "./offline-booking.mjs";
 
 function makeAudiblePcm16Base64(sampleRateHz = 24000, durationMs = 200) {
@@ -574,6 +575,7 @@ export async function startLocalFakeProviderWsServer({
         }
         if (msg.type === "input_audio_buffer.append") {
           receivedAudioFrames += 1;
+          if (computeUlawRms(Buffer.from(msg.audio, "base64")) < 0.01) return;
           if (receivedAudioFrames === 1 || !turnTimer) {
             repliedForTurn = false;
           }
@@ -598,6 +600,11 @@ export async function startLocalFakeProviderWsServer({
         }
         if (msg.realtimeInput?.mediaChunks || msg.realtimeInput?.audio) {
           receivedAudioFrames += 1;
+          const encoded =
+            msg.realtimeInput.audio?.data ??
+            msg.realtimeInput.mediaChunks?.[0]?.data;
+          if (!encoded || !Buffer.from(encoded, "base64").some((b) => b !== 0))
+            return;
           if (!turnTimer && mode !== "stall_forever") {
             turnTimer = setTimeout(() => {
               turnTimer = null;

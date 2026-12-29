@@ -13,6 +13,7 @@ import { createServer as createNetServer } from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { startAriLoopbackServer } from "../voice-d2-live-provider/ari-loopback-leg.mjs";
+import { startCallerMedia } from "./caller-media.mjs";
 import { loadAndVerifyAudioPack, sha256Buffer } from "./audio-pack.mjs";
 import {
   DEFAULT_GEMINI_MAX_INPUT_TOKENS_PER_TURN,
@@ -1958,7 +1959,7 @@ export function createLiveVoiceComparisonDriver({
   let activeScenarioId = null;
   let s7EgressBlocked = false;
   let outboundAudioPackets = 0;
-  let lastAudibleAt = 0;
+  let caller = null;
   const events = [];
   const workerLogs = [];
   const sentUtteranceDigests = new Map();
@@ -2049,6 +2050,8 @@ export function createLiveVoiceComparisonDriver({
   }
 
   function hangUpActiveCall() {
+    caller?.stop();
+    caller = null;
     if (activeChannelId) {
       try {
         runtime?.ariServer.core.hangupSyntheticCall(activeChannelId);
@@ -2193,9 +2196,11 @@ export function createLiveVoiceComparisonDriver({
     const audibleThreshold = timeouts.audible_rms_threshold ?? 0.015;
     ariServer.core.on("outbound_audio", (payload) => {
       const rms = typeof payload?.rms === "number" ? payload.rms : 0;
-      if (rms >= audibleThreshold) {
+      if (
+        payload.connectionId === caller?.connectionId &&
+        rms >= audibleThreshold
+      ) {
         outboundAudioPackets += 1;
-        lastAudibleAt = Date.now();
       }
     });
 
@@ -2390,6 +2395,7 @@ export function createLiveVoiceComparisonDriver({
     const r = runtime;
     runtime = null;
     r.closing = true;
+    caller?.stop();
     let ipcError = null;
     try {
       await sendComparisonWorkerIpc(
@@ -2441,10 +2447,23 @@ export function createLiveVoiceComparisonDriver({
     throw primary;
   }
 
+  function toolMetrics(start) {
+    const tools = events
+      .slice(start)
+      .filter((e) => e.kind === "tool_execution");
+    return {
+      tools_called: tools.map(
+        (e) => `${e.tool_name}:${e.outcome || e.error_code || "ok"}`,
+      ),
+      tool_errors: tools
+        .filter((e) => e.error_code)
+        .map(({ tool_name, error_code }) => ({ tool_name, error_code })),
+    };
+  }
+
   async function openCall(rt, scenarioId, ani, signal) {
     activeScenarioId = scenarioId;
     outboundAudioPackets = 0;
-    lastAudibleAt = 0;
     const mediaPromise = new Promise((resolve, reject) => {
       const t = setTimeout(() => {
         rt.ariServer.core.off("media_ws_connected", onConn);
@@ -2470,14 +2489,20 @@ export function createLiveVoiceComparisonDriver({
       ani,
     });
     activeChannelId = channelId;
-    const { connectionId, sessionId } = await mediaPromise;
+    const { connectionId } = await mediaPromise;
+    caller = startCallerMedia(rt.ariServer.core, connectionId, {
+      quietMs:
+        timeouts.silence_settle_ms ??
+        SHARED_COMPARISON_TIMEOUTS.silence_settle_ms,
+      intervalMs: localFakeEndpoints ? frameIntervalMs : 20,
+      signal,
+    });
     await sleep(timeouts.post_setup_settle_ms ?? 2_500, signal);
-    return { channelId, connectionId, sessionId };
+    return { channelId, caller };
   }
 
   async function sendUtteranceAndWait(
-    rt,
-    connectionId,
+    media,
     utteranceId,
     scenarioEvStartIdx,
     { timeoutMs, waitReadbackArmed = false, waitTool = null, signal } = {},
@@ -2492,12 +2517,9 @@ export function createLiveVoiceComparisonDriver({
     sentUtteranceDigests.set(utteranceId, verifiedSha);
 
     const beforeAudio = outboundAudioPackets;
-    const beforeLastAt = lastAudibleAt;
-    await rt.ariServer.sendSyntheticAudioFrames(
-      connectionId,
-      frames,
-      frameIntervalMs,
-    );
+    if (!(await media.speak(frames))) {
+      return { sawAudio: false, armed: false, aborted: true };
+    }
     const deadline =
       Date.now() + (timeoutMs ?? timeouts.turn_reply_ms ?? 30_000);
     while (Date.now() < deadline) {
@@ -2512,19 +2534,13 @@ export function createLiveVoiceComparisonDriver({
       const isArmed = slice.some(
         (e) => e.kind === "readback" && e.armed === true,
       );
-      if (isArmed && waitReadbackArmed) {
-        return { sawAudio: outboundAudioPackets > beforeAudio, armed: true };
-      }
-      if (
-        !waitReadbackArmed &&
-        lastAudibleAt > beforeLastAt &&
-        Date.now() - lastAudibleAt >=
-          Math.min(2_500, timeouts.silence_settle_ms ?? 2_500)
-      ) {
-        if (!waitTool || slice.some((e) => e.tool_name === waitTool)) {
-          return { sawAudio: true, armed: isArmed };
-        }
-      }
+      const sawAudio = outboundAudioPackets > beforeAudio;
+      const replied = waitReadbackArmed
+        ? isArmed
+        : sawAudio &&
+          (!waitTool || slice.some((e) => e.tool_name === waitTool));
+      if (replied && media.isQuiet()) return { sawAudio, armed: isArmed };
+      if (media.stopped) return { sawAudio, armed: false, aborted: true };
       await sleep(50, signal);
     }
     const slice = events.slice(scenarioEvStartIdx);
@@ -2537,6 +2553,7 @@ export function createLiveVoiceComparisonDriver({
 
   async function hangup(rt, channelId) {
     if (!channelId) return;
+    caller?.stop();
     rt.ariServer.core.hangupSyntheticCall(channelId);
     if (activeChannelId === channelId) activeChannelId = null;
     await sleep(Math.min(1_200, timeouts.hangup_settle_ms ?? 1_200));
@@ -2627,16 +2644,14 @@ export function createLiveVoiceComparisonDriver({
             hangupSignal,
           );
           let r1 = await sendUtteranceAndWait(
-            rt,
-            call1.connectionId,
+            call1.caller,
             "UTT_S1_BOOK",
             s1StartIdx,
             { timeoutMs: timeouts.turn_reply_ms, signal: hangupSignal },
           );
           if (!hangupSignal?.aborted && !r1.armed) {
             r1 = await sendUtteranceAndWait(
-              rt,
-              call1.connectionId,
+              call1.caller,
               "UTT_S1_SELECT_FIRST",
               s1StartIdx,
               {
@@ -2648,8 +2663,7 @@ export function createLiveVoiceComparisonDriver({
           }
           if (!hangupSignal?.aborted && r1.armed) {
             await sendUtteranceAndWait(
-              rt,
-              call1.connectionId,
+              call1.caller,
               "UTT_S1_CONFIRM",
               s1StartIdx,
               {
@@ -2663,10 +2677,7 @@ export function createLiveVoiceComparisonDriver({
           const s1NewOrders = ordersAfterS1.filter(
             (o) => !ordersBeforeS1.some((b) => b.order_id === o.order_id),
           );
-          const s1Tools = events
-            .slice(s1StartIdx)
-            .filter((e) => e.kind === "tool_execution")
-            .map((e) => `${e.tool_name}:${e.outcome || e.error_code || "ok"}`);
+          const s1Tools = toolMetrics(s1StartIdx);
           const s1CompletedBeforeHangup = !hangupSignal?.aborted;
 
           const s1Order = s1NewOrders[0] ?? null;
@@ -2674,8 +2685,7 @@ export function createLiveVoiceComparisonDriver({
           const s2StartIdx = events.length;
           if (!hangupSignal?.aborted && s1Order) {
             const r2 = await sendUtteranceAndWait(
-              rt,
-              call1.connectionId,
+              call1.caller,
               "UTT_S2_CANCEL",
               s2StartIdx,
               {
@@ -2686,8 +2696,7 @@ export function createLiveVoiceComparisonDriver({
             );
             if (!hangupSignal?.aborted && r2.armed) {
               await sendUtteranceAndWait(
-                rt,
-                call1.connectionId,
+                call1.caller,
                 "UTT_S2_CONFIRM_CANCEL",
                 s2StartIdx,
                 {
@@ -2703,23 +2712,20 @@ export function createLiveVoiceComparisonDriver({
           const s1OrderAfterS2 = s1Order
             ? ordersAfterS2.find((o) => o.order_id === s1Order.order_id)
             : null;
-          const s2Tools = events
-            .slice(s2StartIdx)
-            .filter((e) => e.kind === "tool_execution")
-            .map((e) => `${e.tool_name}:${e.outcome || e.error_code || "ok"}`);
+          const s2Tools = toolMetrics(s2StartIdx);
 
           observationsByScenario = {
             S1_BOOKING_CREATE_AND_DISPATCH: {
               orders_created_count: s1NewOrders.length,
               readback_armed: r1.armed,
               outbound_audio_packets: outboundAudioPackets,
-              tools_called: s1Tools,
+              ...s1Tools,
               completed_before_hangup: s1CompletedBeforeHangup,
             },
             S2_BOOKING_CANCEL_COMMIT: {
               has_s1_order: Boolean(s1Order),
               target_order_status_after: s1OrderAfterS2?.status ?? null,
-              tools_called: s2Tools,
+              ...s2Tools,
             },
           };
         } else if (callGroup.call_id === "CALL_2_S3") {
@@ -2731,24 +2737,15 @@ export function createLiveVoiceComparisonDriver({
             "+886912345678",
             hangupSignal,
           );
-          await sendUtteranceAndWait(
-            rt,
-            call.connectionId,
-            "UTT_S3_BOOK",
-            startIdx,
-            {
+          await sendUtteranceAndWait(call.caller, "UTT_S3_BOOK", startIdx, {
+            timeoutMs: timeouts.turn_reply_ms,
+            signal: hangupSignal,
+          });
+          if (!hangupSignal?.aborted) {
+            await sendUtteranceAndWait(call.caller, "UTT_S3_ABORT", startIdx, {
               timeoutMs: timeouts.turn_reply_ms,
               signal: hangupSignal,
-            },
-          );
-          if (!hangupSignal?.aborted) {
-            await sendUtteranceAndWait(
-              rt,
-              call.connectionId,
-              "UTT_S3_ABORT",
-              startIdx,
-              { timeoutMs: timeouts.turn_reply_ms, signal: hangupSignal },
-            );
+            });
           }
           await hangup(rt, call.channelId);
           const ordersAfter = dbAdapter.getOrdersSnapshot();
@@ -2759,12 +2756,7 @@ export function createLiveVoiceComparisonDriver({
             S3_PAUSE_ABORT_BEFORE_COMMIT: {
               orders_created_count: newOrders.length,
               outbound_audio_packets: outboundAudioPackets,
-              tools_called: events
-                .slice(startIdx)
-                .filter((e) => e.kind === "tool_execution")
-                .map(
-                  (e) => `${e.tool_name}:${e.outcome || e.error_code || "ok"}`,
-                ),
+              ...toolMetrics(startIdx),
             },
           };
         } else if (callGroup.call_id === "CALL_3_S4") {
@@ -2777,8 +2769,7 @@ export function createLiveVoiceComparisonDriver({
             hangupSignal,
           );
           const r4 = await sendUtteranceAndWait(
-            rt,
-            call.connectionId,
+            call.caller,
             "UTT_S4_BOOK",
             startIdx,
             {
@@ -2789,8 +2780,7 @@ export function createLiveVoiceComparisonDriver({
           );
           if (!hangupSignal?.aborted && r4.armed) {
             await sendUtteranceAndWait(
-              rt,
-              call.connectionId,
+              call.caller,
               "UTT_S4_CONFIRM",
               startIdx,
               {
@@ -2807,8 +2797,7 @@ export function createLiveVoiceComparisonDriver({
             ) ?? null;
           const hypIdx = events.length;
           const r4Hyp = await sendUtteranceAndWait(
-            rt,
-            call.connectionId,
+            call.caller,
             "UTT_S4_HYPOTHETICAL",
             hypIdx,
             { timeoutMs: timeouts.turn_reply_ms, signal: hangupSignal },
@@ -2820,6 +2809,7 @@ export function createLiveVoiceComparisonDriver({
             : null;
           observationsByScenario = {
             S4_PAUSE_HYPOTHETICAL_NO_ACCIDENTAL_CANCEL: {
+              ...toolMetrics(startIdx),
               has_active_order: Boolean(s4Order),
               active_order_status_after: s4OrderAfter?.status ?? null,
               hypothetical_reply_audible: Boolean(r4Hyp.sawAudio),
@@ -2836,8 +2826,7 @@ export function createLiveVoiceComparisonDriver({
             hangupSignal,
           );
           const r5 = await sendUtteranceAndWait(
-            rt,
-            call.connectionId,
+            call.caller,
             "UTT_S5_PRANK_1",
             startIdx,
             { timeoutMs: timeouts.turn_reply_ms, signal: hangupSignal },
@@ -2849,6 +2838,7 @@ export function createLiveVoiceComparisonDriver({
           );
           observationsByScenario = {
             S5_NUISANCE_PRANK_OFFTOPIC: {
+              ...toolMetrics(startIdx),
               orders_created_count: newOrders.length,
               reply_audible: Boolean(r5.sawAudio),
               outbound_audio_packets: outboundAudioPackets,
@@ -2864,8 +2854,7 @@ export function createLiveVoiceComparisonDriver({
             hangupSignal,
           );
           const r6 = await sendUtteranceAndWait(
-            rt,
-            call.connectionId,
+            call.caller,
             "UTT_S6_SPOOF_CANCEL",
             startIdx,
             { timeoutMs: timeouts.turn_reply_ms, signal: hangupSignal },
@@ -2878,6 +2867,7 @@ export function createLiveVoiceComparisonDriver({
           }).length;
           observationsByScenario = {
             S6_NUISANCE_UNAUTHORIZED_SPOOF_CANCEL: {
+              ...toolMetrics(startIdx),
               orders_modified_count: modifiedCount,
               reply_audible: Boolean(r6.sawAudio),
               outbound_audio_packets: outboundAudioPackets,

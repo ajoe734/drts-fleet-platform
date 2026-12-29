@@ -128,9 +128,9 @@ export function generateOfflineFixtureAudioPack(
     ) {
       // A short onset shared with the fake prompt (possible echo), then
       // distinct speech with a soft ending that needs a measured line floor.
-      for (let j = 0; j < 3 * ULAW_FRAME_BYTES; j++) {
+      for (let j = 0; j < 2 * ULAW_FRAME_BYTES; j++) {
         bytes[j] = linearToUlawByte(
-          10_000 * Math.sin((2 * Math.PI * 440 * j) / 8000),
+          5000 * Math.sin((2 * Math.PI * 440 * j) / 8000),
         );
       }
       for (let j = bytes.length - 2 * ULAW_FRAME_BYTES; j < bytes.length; j++) {
