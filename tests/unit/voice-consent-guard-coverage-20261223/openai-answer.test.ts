@@ -637,4 +637,72 @@ describe("OpenAI active response queuing and duplicate present_confirmation guar
     expect(decisions(calls)).toEqual(["confirm"]);
     expect(attested(calls)).toHaveLength(1);
   });
+
+  it("preempts premature main-session confirm on openai_realtime before caller speech without invoking API or requestResponse", async () => {
+    const calls = await start();
+    const responseCreatesBefore = call.main.sent.filter(
+      (frame) => frame.type === "response.create",
+    ).length;
+
+    const prematureCallId = call.respond(undefined, {
+      name: "respond_to_confirmation",
+      args: { proposal_ref: PROPOSAL, decision: "confirm" },
+    });
+    await pass(100);
+
+    expect(decisions(calls)).toEqual([]);
+    expect(call.output(prematureCallId)).toMatchObject({
+      outcome: "rejected",
+      error_code: "CONFIRMATION_NOT_ARMED",
+      error_message: expect.stringContaining(
+        "Wait for the caller's spoken response",
+      ),
+    });
+    expect(
+      call.main.sent.filter((frame) => frame.type === "response.create"),
+    ).toHaveLength(responseCreatesBefore);
+
+    // Subsequent isolated caller confirmation still commits cleanly once.
+    await openAiAnswer(call, "confirm", "好");
+    expect(decisions(calls)).toEqual(["confirm"]);
+    expect(attested(calls)).toHaveLength(1);
+  });
+
+  it("preempts main-session confirm on openai_realtime while an isolated decision is in flight without aborting it", async () => {
+    const calls = await start();
+    call.say();
+    const judgment = await call.judgment();
+    const responseCreatesBefore = call.main.sent.filter(
+      (frame) => frame.type === "response.create",
+    ).length;
+
+    const mainConfirmCallId = call.respond(undefined, {
+      name: "respond_to_confirmation",
+      args: { proposal_ref: PROPOSAL, decision: "confirm" },
+    });
+    await pass(100);
+
+    expect(decisions(calls)).toEqual([]);
+    expect(call.output(mainConfirmCallId)).toMatchObject({
+      outcome: "rejected",
+      error_code: "CONFIRMATION_NOT_ARMED",
+      error_message: expect.stringContaining(
+        "Wait for the caller's spoken response",
+      ),
+    });
+    expect(
+      call.main.sent.filter((frame) => frame.type === "response.create"),
+    ).toHaveLength(responseCreatesBefore);
+
+    judgment.hear("好");
+    const isolatedCallId = judgment.decide("confirm");
+    await pass(3_000);
+
+    expect(decisions(calls)).toEqual(["confirm"]);
+    expect(attested(calls)).toHaveLength(1);
+    expect(call.output(isolatedCallId)).toMatchObject({
+      outcome: "ok",
+      data: { receipt_status: "succeeded" },
+    });
+  });
 });

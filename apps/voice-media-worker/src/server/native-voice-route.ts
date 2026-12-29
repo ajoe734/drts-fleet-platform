@@ -2772,6 +2772,8 @@ export class NativeVoiceCallRoute {
       !this.responseTriggerPending ||
       this.activeToolExecutions > 0 ||
       this.activeResponseId ||
+      this.callerSegment ||
+      this.confirmationDecision ||
       this.closed
     )
       return;
@@ -3327,21 +3329,26 @@ export class NativeVoiceCallRoute {
     )
       this.stopConfirmationWatch();
 
-    // VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217: Gemini's isolated
-    // judgment runs on a separate child connection
-    // (GeminiLiveDuplexSession.requestConfirmationDecision) while the same
-    // caller audio keeps streaming into the main session too (there is no
-    // Gemini Live wire message to suspend the main session's own response
-    // generation the way OpenAI's `beginConfirmationInput` session.update
-    // does -- see that module's doc comment). While a confirmation readback
-    // is armed for this proposal_ref (pre-speech, collecting callerSegment,
-    // or pending/claimed isolated confirmationDecision), a main-session
-    // confirm without confirmationRequestId must never retire the confirmation
-    // input or reach executeToolCall.
+    // VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217 / VOICE-OPENAI-CONFIRM-ISOLATION-20261228:
+    // Gemini's isolated judgment runs on a separate child connection while
+    // caller audio keeps streaming into the main session, and live OpenAI
+    // Realtime (`gpt-realtime`) also emits premature main-session
+    // `respond_to_confirmation(confirm)` without `confirmationRequestId` after
+    // `present_confirmation` completes (before `beginConfirmationInput` takes
+    // effect or on a tool-result follow-up). Without preemption, that
+    // main-session call enters `claimConfirmation()` ->
+    // `retireConfirmationInput()` and aborts an in-flight `callerSegment` or
+    // `confirmationDecision`. While a confirmation readback is armed for this
+    // `proposal_ref` (pre-speech, collecting `callerSegment`, or
+    // pending/claimed isolated `confirmationDecision`), a main-session confirm
+    // without `confirmationRequestId` must never retire the confirmation input
+    // or reach `executeToolCall`. Unrelated `proposal_ref`s still bypass this
+    // guard and revoke an active decision as before.
     let preemptsIsolatedConfirmation = false;
     if (
       !isolatedDecision &&
-      this.duplexSession.candidateId === "gemini_live" &&
+      (this.duplexSession.candidateId === "gemini_live" ||
+        this.duplexSession.candidateId === "openai_realtime") &&
       event.proposal.name === "respond_to_confirmation" &&
       event.proposal.args.decision === "confirm" &&
       !event.confirmationRequestId
@@ -3575,7 +3582,9 @@ export class NativeVoiceCallRoute {
       this.silenceHoldTimer = handoffHoldTimer;
     }
     this.activeToolExecutions += 1;
-    this.responseTriggerPending = true;
+    if (!shortCircuited) {
+      this.responseTriggerPending = true;
+    }
 
     const runOne = async () => {
       try {
