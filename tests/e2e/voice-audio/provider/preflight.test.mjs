@@ -122,20 +122,21 @@ test("a synthetic Gemini match estimates a live session, never live authorizatio
   assert.deepEqual({ run, controller, output }, before);
 });
 
-test("OpenAI GA includes compute, TTS and both R06 sessions", () => {
+test("OpenAI GA includes compute, TTS and all five R06 sessions", () => {
   const run = proposedRun(["VA-R03", "VA-R06"]);
   Object.assign(run.scope, {
     provider: "openai_realtime",
     model: "gpt-realtime",
     protocol: "ga",
+    costCeilingUsdMicros: 5_000_000,
   });
   assert.deepEqual(evaluate(run), {
     ok: true,
     liveAuthorized: false,
     reason: null,
-    sessions: 3,
-    // Three sessions, but each of the two R06 conversations is held for 120 s.
-    reservedUsdMicros: 986650,
+    // R06 has two conversations of 120 s and three answers to transcribe.
+    sessions: 6,
+    reservedUsdMicros: 1_556_650,
   });
 });
 
@@ -459,24 +460,35 @@ test("standalone and combined VA-R05/VA-R06 price every planned session without 
   );
 
   assert.deepEqual(
-    evaluate(withProvider(["VA-R05"], "openai_realtime", 220_250)),
+    evaluate(withProvider(["VA-R05"], "openai_realtime", 1_360_250)),
     {
       ok: true,
       liveAuthorized: false,
       reason: null,
-      sessions: 1,
-      reservedUsdMicros: 220_250,
+      sessions: 7,
+      reservedUsdMicros: 1_360_250,
     },
   );
   assert.deepEqual(
-    evaluate(withProvider(["VA-R06"], "openai_realtime", 790_250)),
+    evaluate(withProvider(["VA-R06"], "openai_realtime", 1_360_250)),
     {
       ok: true,
       liveAuthorized: false,
       reason: null,
-      sessions: 2,
-      reservedUsdMicros: 790_250,
+      sessions: 5,
+      reservedUsdMicros: 1_360_250,
     },
+  );
+  for (const caseId of ["VA-R05", "VA-R06"]) {
+    rejected(
+      evaluate(withProvider([caseId], "openai_realtime", 1_360_249)),
+      "budget_exhausted",
+    );
+  }
+  // 7 + 5 planned OpenAI sessions exceed the 8-session cap.
+  rejected(
+    evaluate(withProvider(["VA-R05", "VA-R06"], "openai_realtime", 5_000_000)),
+    "budget_exhausted",
   );
 });
 
@@ -507,7 +519,7 @@ test("extra judgment or reconnect sessions can never mask unpriced or shared-boo
   for (const cases of [
     ["VA-R05", "VA-B06"],
     ["VA-R05", "VA-A01"],
-    [...D2_CASE_IDS],
+    D2_CASE_IDS.filter((id) => id !== "VA-R05" && id !== "VA-R06"),
   ]) {
     rejected(evaluate(makeRun(cases, providers[1])), "budget_unverified");
   }
@@ -523,7 +535,7 @@ test("extra judgment or reconnect sessions can never mask unpriced or shared-boo
     "VA-A05",
     "VA-B06",
   ];
-  const expectedAccepted = { gemini_live: 95, openai_realtime: 127 };
+  const expectedAccepted = { gemini_live: 95, openai_realtime: 63 };
 
   for (const entry of providers) {
     const provider = entry[0];

@@ -298,7 +298,7 @@ const CAPTURE_CALL_FIELDS: readonly {
 
 /**
  * Fields the evaluator needs for a separate refund record, read from
- * `evidence.json` only. The refund never substitutes for retry_capture, issuer
+ * each scenario that recorded one. A refund cannot replace retry_capture, issuer
  * or ERP.
  */
 const REFUND_FIELDS: readonly FieldMove[] = [
@@ -670,7 +670,7 @@ export function convertStageReceipts(
 
   const gaps: StageReceiptConversion["gaps"] = {};
   const scenarios: PaymentScenarioReceipt[] = [];
-  let refundRecord: RefundRecordEvidence | null = null;
+  const refunds: RefundRecordEvidence[] = [];
   let isTraceable = true;
   for (const receipt of receipts) {
     const provenanceFields = PROVENANCE_FIELDS.filter((field) =>
@@ -697,12 +697,9 @@ export function convertStageReceipts(
     const { scenario, missingFields } = buildScenario(receipt, name);
     scenarios.push(scenario);
     gap.scenarioFields = missingFields;
-    if (
-      name === "success" &&
-      read(receipt, "acceptance/refund_recorded") === true
-    ) {
+    if (read(receipt, "acceptance/refund_recorded") === true) {
       const refund = buildRefundRecord(receipt);
-      refundRecord = refund.refundRecord;
+      if (refund.refundRecord) refunds.push(refund.refundRecord);
       gap.refundFields = refund.missingFields;
     }
   }
@@ -717,7 +714,8 @@ export function convertStageReceipts(
     scenarios,
     issuerEligibility: null,
     paymentRecovery: null,
-    refundRecord,
+    refundRecord: refunds.length === 1 ? refunds[0] : null,
+    ...(refunds.length > 1 ? { refundRecords: refunds } : {}),
     erpReconciliation: null,
     // Keeps the parts that are not moved inside the evaluator's leak scan.
     stageReceipts: receipts,

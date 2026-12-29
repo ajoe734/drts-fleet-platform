@@ -42,6 +42,7 @@ import { paymentMethodId } from "../../../../apps/api/src/modules/passenger-app/
 import type { PaymentRuntime } from "../../../../apps/api/src/modules/passenger-app/payment/payment-runtime.config";
 import {
   PAYMENT_RECOVERY_ACTIONS,
+  PAYMENT_RECAPTURE_POLICY_NOT_APPROVED,
   type PaymentRecoveryAction,
 } from "../../../../apps/api/src/modules/billing-settlement/payment-recovery.port";
 import type { MoneyResult } from "../../../../apps/api/src/modules/passenger-app/payment/payment-provider.port";
@@ -382,7 +383,9 @@ export interface SrLiveFinanceEvidenceBundle {
   scenarios: readonly PaymentScenarioReceipt[];
   issuerEligibility: IssuerEligibilityEvidence | null;
   paymentRecovery: PaymentRecoveryEvidence | null;
+  /** Single-order format. Do not submit both forms of evidence. */
   refundRecord: RefundRecordEvidence | null;
+  refundRecords?: readonly RefundRecordEvidence[] | undefined;
   erpReconciliation: ErpReconciliationEvidence | null;
 }
 
@@ -410,6 +413,7 @@ export type PaymentRecoveryClassificationCategory =
   | "missing_payment_recovery_evidence"
   | "payment_recovery_authority_unavailable"
   | "unprovisioned_retry_capture_denial"
+  | "retry_capture_policy_hold"
   | "internal_manual_recovery_handoff"
   | "rejected_fabricated_retry_capture"
   | "external_retry_capture_receipt";
@@ -558,6 +562,7 @@ const KNOWN_FIXED_SCHEMA_KEYS = new Set([
   "issuerEligibility",
   "paymentRecovery",
   "refundRecord",
+  "refundRecords",
   "erpReconciliation",
   "authorized",
   "isolatedSandbox",
@@ -1906,6 +1911,10 @@ export function detectSyntheticIndicators(
       bundle.paymentRecovery.isSynthetic === true) ||
     (isPlainObject(bundle.refundRecord) &&
       bundle.refundRecord.isSynthetic === true) ||
+    (Array.isArray(bundle.refundRecords) &&
+      bundle.refundRecords.some(
+        (record) => isPlainObject(record) && record.isSynthetic === true,
+      )) ||
     (isPlainObject(bundle.erpReconciliation) &&
       bundle.erpReconciliation.isSynthetic === true)
   ) {
@@ -7935,15 +7944,20 @@ function validatePaxReceiptCalls(
     ) {
       rejectionCodes.push("merchant_trade_no_correlation_mismatch");
     }
+    // A capture whose response was lost is supported by the last
+    // QueryTrade answer. Intermediate pending responses may omit amounts.
+    const amounts = extractCaptureResponseAmounts(q.fields);
+    const confirmsCapture =
+      receipt.timeoutResolution === "resolved_captured_via_readback" &&
+      i === readbackCalls.length - 1;
     if (
-      Object.hasOwn(q.fields, "totalAmount") &&
-      q.fields.totalAmount !== undefined &&
-      q.fields.totalAmount !== null
+      (confirmsCapture && !amounts.hasPrimaryAmount) ||
+      amounts.values.some(
+        (value) =>
+          expectedTwd === null || parseWholeTwdScalar(value) !== expectedTwd,
+      )
     ) {
-      const qTwd = parseWholeTwdScalar(q.fields.totalAmount);
-      if (qTwd === null || expectedTwd === null || qTwd !== expectedTwd) {
-        rejectionCodes.push("ledger_amount_mismatch");
-      }
+      rejectionCodes.push("ledger_amount_mismatch");
     }
     if (
       Object.hasOwn(q.fields, "tradeNo_sha12") &&
@@ -9786,6 +9800,27 @@ export function classifyPaymentRecoveryEvidence(
     };
   }
 
+  // The port applies the policy hold before checking eligibility, and
+  // rejects before claiming a command. A denial can never prove a charge.
+  if (record.errorCode === PAYMENT_RECAPTURE_POLICY_NOT_APPROVED) {
+    const denied =
+      record.action === "retry_capture" &&
+      record.providerAdapterName === "PassengerCoreManualPaymentRecoveryPort" &&
+      record.pspContractProvisioned === true &&
+      record.resultStatus === "rejected" &&
+      record.httpStatus === 409 &&
+      record.providerCaptureRef_sha12 === null &&
+      record.resultingLedgerStatus !== null &&
+      record.resultingLedgerStatus === (priorStatus ?? "failed");
+    return {
+      category: denied
+        ? "retry_capture_policy_hold"
+        : "rejected_fabricated_retry_capture",
+      canSatisfyLiveRetryCapture: false,
+      rejectionCodes: denied ? [] : ["invalid_retry_capture_receipt"],
+      missingEvidence: [PAYMENT_RECAPTURE_POLICY_NOT_APPROVED],
+    };
+  }
   if (priorStatus !== null && priorStatus !== "failed") {
     return {
       category: "rejected_fabricated_retry_capture",
@@ -10563,51 +10598,49 @@ export function evaluateSrLiveFinanceEvidence(
   let hasInvalidScenarioEntry = !Array.isArray(bundle.scenarios);
   const scenariosMissingEvidence: string[] = [];
 
-  const bundleRefundRec = isPlainObject(bundle.refundRecord)
-    ? bundle.refundRecord
-    : null;
-  const bundleRefundOrderId = bundleRefundRec
-    ? normalizeOrderId(bundleRefundRec.orderId)
-    : null;
-  const bundleRefundPaymentId = bundleRefundRec
-    ? normalizePrefixedUuidKey(bundleRefundRec.paymentId, "pax-payment:")
-    : null;
-  const bundleRefundClass = bundleRefundRec
-    ? normalizePaxRefundClassification(bundleRefundRec.classification)
-    : null;
-  const bundleRefundActive =
-    bundleRefundRec !== null &&
-    bundleRefundRec.candidateSha === expectedCandidateSha &&
-    (bundleRefundClass === "stage_refund_succeeded_via_product_controller" ||
-      bundleRefundClass ===
-        "stage_refund_not_supported_or_unconfirmed_in_stage");
-  const bundleRefundNotAttempted =
-    bundleRefundRec !== null &&
-    bundleRefundRec.candidateSha === expectedCandidateSha &&
-    bundleRefundClass === "not_attempted";
-  const bundleRefundPrePsp503 =
-    bundleRefundActive &&
-    bundleRefundRec !== null &&
-    bundleRefundRec.controllerHttpStatus === 503 &&
-    bundleRefundRec.errorCode === "payment_provider_unavailable" &&
-    (bundleRefundRec.dbRefundJournalOutcome ?? null) === null;
-  const bundleRefundConfirmed =
-    bundleRefundRec !== null &&
-    bundleRefundRec.candidateSha === expectedCandidateSha &&
-    bundleRefundClass === "stage_refund_succeeded_via_product_controller" &&
-    bundleRefundRec.controllerEndpoint === REFUND_CONTROLLER_ENDPOINT &&
-    bundleRefundOrderId !== null &&
-    normalizePrefixedUuidKey(
-      bundleRefundRec.refundIdempotencyKey,
-      "pax:refund:",
-    ) === `pax:refund:${bundleRefundOrderId}` &&
-    bundleRefundRec.controllerHttpStatus === 201 &&
-    bundleRefundRec.refundReplayHttpStatus === 201 &&
-    bundleRefundRec.dbChargeStatusAfterRefund === "refunded" &&
-    bundleRefundRec.dbBillingStatusAfterRefund === "refunded" &&
-    bundleRefundRec.dbRefundJournalOutcome === "completed" &&
-    isValidDigest12(bundleRefundRec.providerRefundRef_sha12) &&
-    bundleRefundRec.errorCode === null;
+  const byOrder = new Map<string, RefundRecordEvidence>();
+  const refundProblems: string[] = [];
+  const multiple = bundle.refundRecords !== undefined;
+  const refundEntries: readonly RefundRecordEvidence[] = multiple
+    ? Array.isArray(bundle.refundRecords)
+      ? bundle.refundRecords
+      : []
+    : bundle.refundRecord == null
+      ? []
+      : [bundle.refundRecord];
+  if (
+    multiple &&
+    (bundle.refundRecord != null ||
+      refundEntries.length === 0 ||
+      refundEntries.length > SR_LIVE_FINANCE_PAYMENT_SCENARIOS.length)
+  ) {
+    refundProblems.push("invalid_refund_receipt_structure");
+  }
+  const providerRefundRefs = new Set<string>();
+  for (const record of refundEntries) {
+    if (!isPlainObject(record)) {
+      refundProblems.push("invalid_refund_receipt_structure");
+      continue;
+    }
+    const order = normalizeOrderId(record.orderId);
+    if (!order || byOrder.has(order)) {
+      refundProblems.push(
+        "cross_order_correlation_mismatch",
+        "stage_refund_contract_violation",
+      );
+      continue;
+    }
+    const ref = record.providerRefundRef_sha12;
+    if (isValidDigest12(ref)) {
+      if (providerRefundRefs.has(ref))
+        refundProblems.push(
+          "ledger_provider_ref_mismatch",
+          "stage_refund_contract_violation",
+        );
+      providerRefundRefs.add(ref);
+    }
+    byOrder.set(order, record);
+  }
 
   for (const receipt of scenarios) {
     const receiptOrderId =
@@ -10621,6 +10654,52 @@ export function evaluateSrLiveFinanceEvidence(
             "pax-payment:",
           )
         : null;
+    const bundleRefundRec = receiptOrderId
+      ? (byOrder.get(receiptOrderId) ?? null)
+      : null;
+    const bundleRefundOrderId = bundleRefundRec
+      ? normalizeOrderId(bundleRefundRec.orderId)
+      : null;
+    const bundleRefundPaymentId = bundleRefundRec
+      ? normalizePrefixedUuidKey(bundleRefundRec.paymentId, "pax-payment:")
+      : null;
+    const bundleRefundClass = bundleRefundRec
+      ? normalizePaxRefundClassification(bundleRefundRec.classification)
+      : null;
+    const bundleRefundActive =
+      bundleRefundRec !== null &&
+      bundleRefundRec.candidateSha === expectedCandidateSha &&
+      (bundleRefundClass === "stage_refund_succeeded_via_product_controller" ||
+        bundleRefundClass ===
+          "stage_refund_not_supported_or_unconfirmed_in_stage");
+    const bundleRefundNotAttempted =
+      bundleRefundRec !== null &&
+      bundleRefundRec.candidateSha === expectedCandidateSha &&
+      bundleRefundClass === "not_attempted";
+    const bundleRefundPrePsp503 =
+      bundleRefundActive &&
+      bundleRefundRec !== null &&
+      bundleRefundRec.controllerHttpStatus === 503 &&
+      bundleRefundRec.errorCode === "payment_provider_unavailable" &&
+      (bundleRefundRec.dbRefundJournalOutcome ?? null) === null;
+    const bundleRefundConfirmed =
+      bundleRefundRec !== null &&
+      bundleRefundRec.candidateSha === expectedCandidateSha &&
+      bundleRefundClass === "stage_refund_succeeded_via_product_controller" &&
+      bundleRefundRec.controllerEndpoint === REFUND_CONTROLLER_ENDPOINT &&
+      bundleRefundOrderId !== null &&
+      normalizePrefixedUuidKey(
+        bundleRefundRec.refundIdempotencyKey,
+        "pax:refund:",
+      ) === `pax:refund:${bundleRefundOrderId}` &&
+      bundleRefundRec.controllerHttpStatus === 201 &&
+      bundleRefundRec.refundReplayHttpStatus === 201 &&
+      bundleRefundRec.dbChargeStatusAfterRefund === "refunded" &&
+      bundleRefundRec.dbBillingStatusAfterRefund === "refunded" &&
+      bundleRefundRec.dbRefundJournalOutcome === "completed" &&
+      isValidDigest12(bundleRefundRec.providerRefundRef_sha12) &&
+      bundleRefundRec.errorCode === null;
+
     const matchesBundleRefundOrder =
       bundleRefundOrderId !== null &&
       receiptOrderId === bundleRefundOrderId &&
@@ -10976,21 +11055,16 @@ export function evaluateSrLiveFinanceEvidence(
       set.add(sk);
     }
   };
-  if (
-    isPlainObject(bundle.refundRecord) &&
-    isValidDigest12(bundle.refundRecord.providerRefundRef_sha12)
-  ) {
-    const refundRecordOrderId = normalizeOrderId(bundle.refundRecord.orderId);
-    seenRefundRefs.set(bundle.refundRecord.providerRefundRef_sha12, {
-      orderId: refundRecordOrderId,
+  for (const [orderId, record] of byOrder) {
+    if (!isValidDigest12(record.providerRefundRef_sha12)) continue;
+    seenRefundRefs.set(record.providerRefundRef_sha12, {
+      orderId,
       scenarioKeys: [],
     });
-    if (refundRecordOrderId !== null) {
-      seenOrderRefundRefs.set(refundRecordOrderId, {
-        refSha12: bundle.refundRecord.providerRefundRef_sha12,
-        scenarioKeys: [],
-      });
-    }
+    seenOrderRefundRefs.set(orderId, {
+      refSha12: record.providerRefundRef_sha12,
+      scenarioKeys: [],
+    });
   }
   for (const receipt of scenarios) {
     if (
@@ -11630,86 +11704,82 @@ export function evaluateSrLiveFinanceEvidence(
   rejectionCodes.push(...paymentRecoveryClassification.rejectionCodes);
   missingEvidence.push(...paymentRecoveryClassification.missingEvidence);
 
-  const requestedRefundOrderId = isPlainObject(bundle.refundRecord)
-    ? normalizeOrderId(bundle.refundRecord.orderId)
-    : null;
-  const matchedRefundScenario = requestedRefundOrderId
-    ? (scenarios.find(
-        (s) =>
-          isPlainObject(s) &&
-          isPlainObject(s.productOrder) &&
-          normalizeOrderId(s.productOrder.orderId) === requestedRefundOrderId,
-      ) ?? null)
-    : null;
-  const refundTargetOrderId =
-    matchedRefundScenario && isPlainObject(matchedRefundScenario.productOrder)
-      ? normalizeOrderId(matchedRefundScenario.productOrder.orderId)
-      : (primaryOrderId ?? "__no_matching_scenario__");
-  const refundTargetPaymentId =
-    matchedRefundScenario && isPlainObject(matchedRefundScenario.productOrder)
-      ? (normalizePrefixedUuidKey(
-          matchedRefundScenario.productOrder.paymentId,
-          "pax-payment:",
-        ) ?? matchedRefundScenario.productOrder.paymentId)
-      : (primaryPaymentId ?? "__no_matching_scenario__");
-  const refundOptions =
-    matchedRefundScenario &&
-    isPlainObject(matchedRefundScenario.dualLedger) &&
-    isPlainObject(matchedRefundScenario.dualLedger.chargeRecord)
-      ? {
-          priorPaymentStatus:
-            matchedRefundScenario.dualLedger.chargeRecord.status,
-          priorProviderCaptureRef_sha12:
-            matchedRefundScenario.dualLedger.chargeRecord
-              .providerCaptureRef_sha12,
-        }
-      : undefined;
-
-  let refundClassification = classifyRefundEvidence(
-    bundle.refundRecord,
-    expectedCandidateSha,
-    refundTargetOrderId,
-    refundTargetPaymentId,
-    refundOptions,
-  );
-  if (
-    isPlainObject(bundle.refundRecord) &&
-    isValidDigest12(bundle.refundRecord.providerRefundRef_sha12) &&
-    seenCaptureRefs.has(bundle.refundRecord.providerRefundRef_sha12)
-  ) {
-    refundClassification = {
-      category: "rejected_invalid_refund_receipt",
-      canSubstituteForRetryCapture: false,
-      canSubstituteForIssuerEligibility: false,
-      canSubstituteForErpReconciliation: false,
-      rejectionCodes: dedupe([
-        ...refundClassification.rejectionCodes,
-        "stage_refund_contract_violation",
-        "ledger_provider_ref_mismatch",
-        "pax_source_refund_mismatch",
-      ]),
-      missingEvidence: [],
-    };
-    if (
+  const refundResults = new Map<string, RefundClassificationResult>();
+  for (const [requestedRefundOrderId, record] of byOrder) {
+    const matchedRefundScenario = requestedRefundOrderId
+      ? (scenarios.find(
+          (s) =>
+            isPlainObject(s) &&
+            isPlainObject(s.productOrder) &&
+            normalizeOrderId(s.productOrder.orderId) === requestedRefundOrderId,
+        ) ?? null)
+      : null;
+    if (!matchedRefundScenario)
+      refundProblems.push("cross_order_correlation_mismatch");
+    const refundTargetOrderId =
+      matchedRefundScenario && isPlainObject(matchedRefundScenario.productOrder)
+        ? normalizeOrderId(matchedRefundScenario.productOrder.orderId)
+        : (primaryOrderId ?? "__no_matching_scenario__");
+    const refundTargetPaymentId =
+      matchedRefundScenario && isPlainObject(matchedRefundScenario.productOrder)
+        ? (normalizePrefixedUuidKey(
+            matchedRefundScenario.productOrder.paymentId,
+            "pax-payment:",
+          ) ?? matchedRefundScenario.productOrder.paymentId)
+        : (primaryPaymentId ?? "__no_matching_scenario__");
+    const refundOptions =
       matchedRefundScenario &&
-      typeof matchedRefundScenario.scenario === "string"
-    ) {
-      const mSk = (
-        SR_LIVE_FINANCE_PAYMENT_SCENARIOS as readonly string[]
-      ).includes(matchedRefundScenario.scenario)
-        ? (matchedRefundScenario.scenario as SrLiveFinancePaymentScenario)
-        : null;
-      markScenarioViolation(mSk, "ledger_provider_ref_mismatch");
-      markScenarioViolation(mSk, "pax_source_refund_mismatch");
-    }
-  }
-  rejectionCodes.push(...refundClassification.rejectionCodes);
-  if (
-    refundClassification.category === "stage_refund_unconfirmed_or_unsupported"
-  ) {
-    missingEvidence.push(...refundClassification.missingEvidence);
-  }
+      isPlainObject(matchedRefundScenario.dualLedger) &&
+      isPlainObject(matchedRefundScenario.dualLedger.chargeRecord)
+        ? {
+            priorPaymentStatus:
+              matchedRefundScenario.dualLedger.chargeRecord.status,
+            priorProviderCaptureRef_sha12:
+              matchedRefundScenario.dualLedger.chargeRecord
+                .providerCaptureRef_sha12,
+          }
+        : undefined;
 
+    let refundClassification = classifyRefundEvidence(
+      record,
+      expectedCandidateSha,
+      refundTargetOrderId,
+      refundTargetPaymentId,
+      refundOptions,
+    );
+    if (
+      isPlainObject(record) &&
+      isValidDigest12(record.providerRefundRef_sha12) &&
+      seenCaptureRefs.has(record.providerRefundRef_sha12)
+    ) {
+      refundClassification = {
+        category: "rejected_invalid_refund_receipt",
+        canSubstituteForRetryCapture: false,
+        canSubstituteForIssuerEligibility: false,
+        canSubstituteForErpReconciliation: false,
+        rejectionCodes: dedupe([
+          ...refundClassification.rejectionCodes,
+          "stage_refund_contract_violation",
+          "ledger_provider_ref_mismatch",
+          "pax_source_refund_mismatch",
+        ]),
+        missingEvidence: [],
+      };
+      if (
+        matchedRefundScenario &&
+        typeof matchedRefundScenario.scenario === "string"
+      ) {
+        const mSk = (
+          SR_LIVE_FINANCE_PAYMENT_SCENARIOS as readonly string[]
+        ).includes(matchedRefundScenario.scenario)
+          ? (matchedRefundScenario.scenario as SrLiveFinancePaymentScenario)
+          : null;
+        markScenarioViolation(mSk, "ledger_provider_ref_mismatch");
+        markScenarioViolation(mSk, "pax_source_refund_mismatch");
+      }
+    }
+    refundResults.set(requestedRefundOrderId, refundClassification);
+  }
   for (const receipt of scenarios) {
     if (
       !isPlainObject(receipt) ||
@@ -11729,6 +11799,20 @@ export function evaluateSrLiveFinanceEvidence(
         : null;
     const receiptOrderId = normalizeOrderId(receipt.productOrder.orderId);
 
+    const refundRec = receiptOrderId ? byOrder.get(receiptOrderId) : undefined;
+    const result = receiptOrderId
+      ? refundResults.get(receiptOrderId)
+      : undefined;
+    const confirmed =
+      result?.category === "stage_refund_receipt_recorded" &&
+      refundRec !== undefined &&
+      normalizePrefixedUuidKey(refundRec.paymentId, "pax-payment:") !== null &&
+      normalizePrefixedUuidKey(refundRec.paymentId, "pax-payment:") ===
+        normalizePrefixedUuidKey(
+          receipt.productOrder.paymentId,
+          "pax-payment:",
+        );
+
     if (
       receipt.dualLedger.chargeRecord.status === "refunded" ||
       receipt.dualLedger.billingPayment.status === "refunded"
@@ -11740,19 +11824,7 @@ export function evaluateSrLiveFinanceEvidence(
         rejectionCodes.push("stage_refund_ledger_mismatch");
         markScenarioViolation(sk, "stage_refund_ledger_mismatch");
       }
-      const hasMatchingConfirmedRefund =
-        refundClassification.category === "stage_refund_receipt_recorded" &&
-        isPlainObject(bundle.refundRecord) &&
-        normalizeOrderId(bundle.refundRecord.orderId) === receiptOrderId &&
-        normalizePrefixedUuidKey(
-          bundle.refundRecord.paymentId,
-          "pax-payment:",
-        ) ===
-          normalizePrefixedUuidKey(
-            receipt.productOrder.paymentId,
-            "pax-payment:",
-          );
-      if (!hasMatchingConfirmedRefund) {
+      if (!confirmed) {
         rejectionCodes.push("refunded_ledger_missing_refund_receipt");
         markScenarioViolation(sk, "refunded_ledger_missing_refund_receipt");
       }
@@ -11772,30 +11844,13 @@ export function evaluateSrLiveFinanceEvidence(
             step.name.trim() === "09_refund_attempt" &&
             step.status === "passed",
         );
-      const hasMatchingConfirmedRefundRecord =
-        refundClassification.category === "stage_refund_receipt_recorded" &&
-        isPlainObject(bundle.refundRecord) &&
-        normalizeOrderId(bundle.refundRecord.orderId) === receiptOrderId &&
-        normalizePrefixedUuidKey(
-          bundle.refundRecord.paymentId,
-          "pax-payment:",
-        ) ===
-          normalizePrefixedUuidKey(
-            receipt.productOrder.paymentId,
-            "pax-payment:",
-          );
-      if (!hasPassingStep09 && !hasMatchingConfirmedRefundRecord) {
+      if (!hasPassingStep09 && !confirmed) {
         rejectionCodes.push("stage_refund_contract_violation");
         markScenarioViolation(sk, "stage_refund_contract_violation");
       }
     }
 
-    if (
-      isPlainObject(bundle.refundRecord) &&
-      requestedRefundOrderId !== null &&
-      receiptOrderId === requestedRefundOrderId
-    ) {
-      const refundRec = bundle.refundRecord;
+    if (refundRec && result) {
       let hasPaxRefundMismatch = false;
       const extraRefundMismatchCodes: string[] = [];
 
@@ -12062,17 +12117,43 @@ export function evaluateSrLiveFinanceEvidence(
           rejectionCodes.push(code);
           markScenarioViolation(sk, code);
         }
-        refundClassification = {
-          ...refundClassification,
-          category: "rejected_invalid_refund_receipt",
-          rejectionCodes: dedupe([
-            ...refundClassification.rejectionCodes,
-            ...allMismatchCodes,
-          ]),
-        };
+        refundProblems.push(...allMismatchCodes);
       }
     }
   }
+
+  // A successful order never erases an invalid or unconfirmed sibling.
+  const classifications = [...refundResults.values()];
+  const allRefundErrors = dedupe([
+    ...refundProblems,
+    ...classifications.flatMap((r) => r.rejectionCodes),
+  ]);
+  const allRefundGaps = dedupe(
+    classifications.flatMap((r) => r.missingEvidence),
+  );
+  const refundClassification: RefundClassificationResult = {
+    ...(classifications[0] ??
+      classifyRefundEvidence(null, expectedCandidateSha, null, null)),
+    category: allRefundErrors.length
+      ? "rejected_invalid_refund_receipt"
+      : (classifications.find(
+          (r) => r.category !== "stage_refund_receipt_recorded",
+        )?.category ??
+        (classifications.length
+          ? "stage_refund_receipt_recorded"
+          : "not_recorded")),
+    rejectionCodes: allRefundErrors,
+    missingEvidence: classifications.length
+      ? allRefundGaps
+      : ["refund_record_not_provided"],
+  };
+  rejectionCodes.push(...refundClassification.rejectionCodes);
+  if (
+    classifications.some(
+      (r) => r.category === "stage_refund_unconfirmed_or_unsupported",
+    )
+  )
+    missingEvidence.push(...allRefundGaps);
 
   const erpClassification = classifyErpReconciliationEvidence(
     bundle.erpReconciliation,

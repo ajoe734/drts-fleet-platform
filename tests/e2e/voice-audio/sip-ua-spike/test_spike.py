@@ -542,12 +542,15 @@ class PackageTests(unittest.TestCase):
     def test_archive_check_passes_the_current_package_and_refuses_the_41_module_one(self):
         # The archives are not in the repository. An empty file of the same size and a fixed digest
         # stand in for each. Only the current identity gets as far as opening the archive.
-        current = (19_235_898, "778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6")
+        current = (19_234_189, "a3795d4da93e4823d2b787d2b2dcc8b16b03c00abbd103b7a8ae883ef13f95e7")
+        old_45 = (19_235_898, "778615daaa40e3e26dbf7d85e758fb3d6e4b86496fb0458bcd998213c67e54b6")
         old = (18_636_049, OLD_41_MODULE_SHA256)
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             package = Path(directory) / "pbx.tar.gz"
             for size, digest, error, message in (
                 (*current, tarfile.ReadError, "not a gzip file"),
+                (*old_45, EvidenceError, "PBX package archive size mismatch"),
+                (current[0], old_45[1], EvidenceError, "PBX package archive SHA-256 mismatch"),
                 (*old, EvidenceError, "PBX package archive size mismatch"),
                 (current[0], old[1], EvidenceError, "PBX package archive SHA-256 mismatch"),
             ):

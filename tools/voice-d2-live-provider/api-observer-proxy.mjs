@@ -22,6 +22,28 @@ const ALLOWED_TOOL_NAMES = new Set([
   "get_handoff_status",
   "cancel_handoff",
   "prepare_callback",
+  "contact_driver",
+]);
+
+// Keep session actions separate from actions that require a handoff ID.
+const SESSION_HANDOFF_ACTIONS = new Set([
+  "pbx-handoff-recovery",
+  "pbx-handoff-reservation",
+  "pbx-handoff-carrier-close",
+]);
+const HANDOFF_ACTIONS = new Set([
+  "pbx-owner/verify",
+  "pbx-dial-origin",
+  "pbx-completion-prepare",
+  "pbx-completion",
+  "pbx-dial-failure",
+  "pbx-drop",
+  "pbx-drop-receipt",
+  "pbx-callback-offer",
+  "pbx-callback-consent",
+  "pbx-takeover",
+  "pbx-media-ack",
+  "return-to-ai",
 ]);
 
 const ALLOWED_OUTCOMES = new Set([
@@ -150,7 +172,7 @@ function errorCodeFromBody(bodyText) {
 
 /**
  * Classifies a first-party Voice API path into a fixed allowlisted category.
- * Never returns raw session/handoff/confirmation IDs in plain text.
+ * IDs are for internal correlation and must be hashed before observation.
  */
 export function classifyVoiceApiEndpoint(method, requestPathname) {
   const normalizedMethod = String(method || "GET").toUpperCase();
@@ -215,15 +237,21 @@ export function classifyVoiceApiEndpoint(method, requestPathname) {
       http_method: normalizedMethod === "GET" ? "GET" : "POST",
     };
   }
-  const handoffMatch =
-    /^\/callcenter\/voice\/sessions\/([^/]+)\/(?:handoffs|pbx-handoff)/.exec(
-      pathname,
-    );
-  if (handoffMatch) {
-    return {
-      kind: "handoff",
-      session_id: decodeURIComponent(handoffMatch[1]),
-    };
+  const handoffMatch = /^\/callcenter\/voice\/sessions\/([^/]+)\/(.+)$/.exec(
+    pathname,
+  );
+  if (normalizedMethod === "POST" && handoffMatch) {
+    const [, sessionId, action] = handoffMatch;
+    const child = /^handoffs\/[^/]+\/(.+)$/.exec(action);
+    if (
+      SESSION_HANDOFF_ACTIONS.has(action) ||
+      (child && HANDOFF_ACTIONS.has(child[1]))
+    ) {
+      return {
+        kind: "handoff",
+        session_id: decodeURIComponent(sessionId),
+      };
+    }
   }
   if (pathname === "/health" || pathname === "/healthz") {
     return { kind: "health", session_id: null };

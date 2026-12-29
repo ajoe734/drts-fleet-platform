@@ -81,6 +81,7 @@ import {
   registerProtectedCacheClearHandler,
   rejectForwardedDriverOffer,
   replayPendingDriverTaskCompletion,
+  settlePendingDriverTaskCompletion,
   submitDriverTaskCompletion,
 } from "@/lib/api-client";
 import {
@@ -2333,6 +2334,12 @@ export default function TripScreen() {
       let ownedMeta: DriverTaskListResponse | null = null;
       let tasks: DriverTaskRecord[] = [];
       let ownedReadError: unknown = null;
+      // Read before the tasks: a completion stored after this point is newer
+      // than what the server is about to report. A storage error surfaces
+      // below, where the value is used.
+      const storedCompletionRead = getPendingDriverTaskCompletion();
+      await storedCompletionRead.catch(() => undefined);
+      if (!isCurrentSelection()) return;
       const trackingBaseline = readDriverTrackingObservationBaseline();
       try {
         if (typeof clientWithMeta.listDriverTasksWithMeta === "function") {
@@ -2398,8 +2405,8 @@ export default function TripScreen() {
         : (tasks[0] ?? null);
 
       let unifiedReadError: unknown = null;
-      const [pendingCompletion, unifiedTasks] = await Promise.all([
-        getPendingDriverTaskCompletion(),
+      const [storedCompletion, unifiedTasks] = await Promise.all([
+        storedCompletionRead,
         readUnifiedTasks().catch((err) => {
           unifiedReadError = err;
           return null;
@@ -2465,6 +2472,26 @@ export default function TripScreen() {
         } else if (unifiedReadError !== null) {
           resolvedOwnedTask = { ...resolvedOwnedTask, availableActions: [] };
         }
+      }
+
+      const readWithoutDisconnect = () =>
+        startedOnline &&
+        networkEpochRef.current === startNetworkEpoch &&
+        readNavigatorOnline() &&
+        !networkOfflineRef.current;
+      let pendingCompletion = storedCompletion;
+      if (
+        storedCompletion &&
+        ownedReadError === null &&
+        readWithoutDisconnect()
+      ) {
+        pendingCompletion = await settlePendingDriverTaskCompletion({
+          pending: storedCompletion,
+          driverId,
+          tasks: resolvedOwnedTask ? [...tasks, resolvedOwnedTask] : tasks,
+          refresh: ownedMeta?.refresh,
+        });
+        if (!isCurrentSelection()) return;
       }
 
       const firstTask =
@@ -2623,11 +2650,7 @@ export default function TripScreen() {
         );
         const baseEffectiveRefresh =
           taskEffectiveRefresh ?? presenceSummary?.refresh ?? null;
-        const completedWithoutDisconnect =
-          startedOnline &&
-          networkEpochRef.current === startNetworkEpoch &&
-          readNavigatorOnline() &&
-          !networkOfflineRef.current;
+        const completedWithoutDisconnect = readWithoutDisconnect();
         const effectiveRefresh =
           !completedWithoutDisconnect && baseEffectiveRefresh
             ? { ...baseEffectiveRefresh, dataFreshness: "stale" as const }

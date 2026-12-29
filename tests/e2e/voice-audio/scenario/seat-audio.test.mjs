@@ -299,11 +299,12 @@ test("recordings and packets each have to show both directions", () => {
 test("the clip is found after what a jitter buffer does to it, and no other clip is", () => {
   const { pcm } = CLIP;
   // One frame lost early, one inserted late.
+  const [early, late] = [0.2, 0.7].map((part) => Math.floor(pcm.length * part));
   const heard = Int16Array.from([
-    ...pcm.subarray(0, 4_000),
-    ...pcm.subarray(4_160, 16_000),
+    ...pcm.subarray(0, early),
+    ...pcm.subarray(early + 160, late),
     ...new Int16Array(160),
-    ...pcm.subarray(16_000),
+    ...pcm.subarray(late),
   ]);
   const found = findClip(line([1_000, heard]), pcm);
   assert.ok(found.share >= 0.8 && found.share < 1, String(found.share));

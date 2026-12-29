@@ -225,6 +225,7 @@ class ChangeScopeTest(unittest.TestCase):
             "apps/api/package.json",
             "apps/api/tsconfig.json",
             "apps/api/tests/integration/voice-order-fixture.ts",
+            "tests/integration/voice-customer-service/w7-local-postgres.ts",
             "apps/driver-app/tests/unit/example.test.ts",
             "apps/partner-booking-web/tests/integration/example.test.ts",
             "tests/e2e/E2E-001-new-scenario.sh",
@@ -464,6 +465,7 @@ class E2eReferenceTest(unittest.TestCase):
             "operations/database/db-apply.sh",
             # One API test file, imported by a consumed harness.
             "apps/api/tests/integration/voice-order-fixture.ts",
+            "tests/integration/voice-customer-service/w7-local-postgres.ts",
             # The API build compiles src only; `next build` also checks an app's tests.
             "apps/api/src/main.ts",
             *self.directories["apps/tenant-console-web/tests"],

@@ -156,9 +156,12 @@ const fixtureBytes = readFileSync(
 export const fixtureSha256 = digestBytes(fixtureBytes);
 const cases = JSON.parse(fixtureBytes).cases;
 const fixtures = new Map(cases.map((item) => [item.case_id, item]));
-const tools = new Set(
-  cases.flatMap((item) => item.reproducible_inputs.expected_tools),
-);
+const tools = new Set([
+  ...cases.flatMap((item) => item.reproducible_inputs.expected_tools),
+  // Keep cases-86.json frozen (its fixtureSha256 is pinned by report tests);
+  // mirror the post-freeze VOICE_AGENT_TOOL_NAMES addition (`contact_driver`).
+  "contact_driver",
+]);
 export const fixtureFor = (caseId) => fixtures.get(caseId);
 export const caseId = (value, path) =>
   check(fixtures.has(value), path, "unknown_case");

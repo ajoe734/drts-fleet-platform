@@ -2,6 +2,23 @@
 
 狀態：**待驗**。四個驗收鍵 `authorized_financial_sandbox`、`issuer_eligibility_receipts`、`payment_recovery_reconciliation`、`live_candidate_sha` 都沒有通過，本文件也沒有替任何一鍵登錄結果。
 
+## DEV-7 同次執行的四個付款情境
+
+2026-12-26 在開發 VM 以 `ace7a47fea8556ec3a9db353ecbf4fd2f9dff872` 為基準，先核對既有 [Stage 執行 51936551258](https://github.com/ajoe734/drts-fleet-platform/actions/runs/51936551258) 的遮罩成品，再以本次修改重驗。同一批四份收據的來源版本為 `d315d7c2273d49d38fc61da2612a2cffcb0706a3`，成品編號 `17906854857`，SHA-256 為 `dae409b9b87fe2ec81346120c3fe9d0d340273b4a2bbbc4515bd10ed114d2bf6`。兩次都使用同一組檔案，沒有新交易。
+
+| 付款情境     | 原判定         | DEV-7 離線核對             |
+| ------------ | -------------- | -------------------------- |
+| 成功扣款     | 可關聯         | 可關聯                     |
+| 無效綁卡遭拒 | 可關聯         | 可關聯，仍無發卡行拒絕證據 |
+| 逾時後查詢   | 未配對該筆退款 | 可關聯                     |
+| 重複回呼     | 未配對該筆退款 | 可關聯                     |
+
+單張退款沿用 `refundRecord`。同批有多筆退款時，使用 `refundRecords` 並將 `refundRecord` 設為空值。每筆退款各自核對訂單、付款、版本、退款識別、來源步驟和兩本帳。混用格式、跨訂單借用或缺少已退款訂單的憑據都不能通過。逾時後由最終查詢確認扣款時，必須有可追溯的主金額，且回應中各項有效金額都須與該訂單一致。
+
+客服重新扣款仍待政策核定。實際 API 在建立補救指令前拒絕請求。符合契約的 HTTP 409 與 `payment_recapture_policy_not_approved` 會列為政策缺件，不會算成成功扣款或補救。若同時宣稱產生新扣款或改變付款狀態，判定器拒絕該回執。
+
+四個付款情境均為 `correlated_offline`。整體判定仍以退出碼 3 停止，欠缺授權證明、正式執行版本、發卡行、實際補救以及 ERP 對帳回執。第 5.2、5.3 節記錄修正前的重現條件。可執行 `pnpm exec vitest run tests/unit/system-remediation/sr-live-finance-001` 檢查回歸，不會發起交易。
+
 ## 1. 任務與接回位置
 
 | 項目         | 內容                                                                                                                                                                                          |
@@ -241,7 +258,7 @@ run `51726694004` 的四份收據都沒有缺少判定器需要的欄位，入�
 
 三份舊真實收據仍會出現 `pax_source_step_mismatch`、`ledger_amount_mismatch` 與第 4.3 節的 8 項 `stage_receipt_field_missing:*` 缺件，因為它們是在 `DEV-2` 補記欄位之前產生。DEV-2 同版收據（`51675997274`）在 `DEV-3` 修正後，`items.scenarios.success` 已為 `correlated_offline`（無拒絕代碼、無欄位缺件）。目前四個情境的結果見第 4.2 節。
 
-### 5.2 判定器還有兩個缺陷，需要另一張開發卡
+### 5.2 DEV-5 的兩個判定缺陷與舊版重現
 
 兩個缺陷都在 `tests/e2e/system-remediation/sr-live-finance-001/evidence.ts`。`SR-LIVE-FINANCE-001-DEV-5` 不得修改這個檔案，因此只附重現。
 
@@ -258,13 +275,13 @@ run `51726694004` 的四份收據都沒有缺少判定器需要的欄位，入�
 
 **缺陷二：逾時後的查詢金額沒有核對。** 扣款回應已被丟棄，`/1.0.0/Cashier/QueryTrade` 是金流商唯一回報扣款金額的地方。真實回應的金額在 `tradeAmt`，但第 7242 行只比對 `totalAmount`。把複本的 `tradeAmt` 從 `85` 改成 `1`，`timeout` 的判定結果完全不變，沒有新增任何拒絕或缺件代碼。建議查詢回應改用扣款回應已在使用的 `extractCaptureResponseAmounts`。
 
-### 5.3 重新扣款等待政策核定，判定器還不認得新代碼
+### 5.3 DEV-6 的重新扣款政策與舊版判定結果
 
 金流商已經接上：付款核心是 PR #2555（`fc77f579d087c019660128d85c6ec4a8644a989e`），綠界轉接程式是 PR #2998（`ebfc8f424c8c5eadb3ab19dbc9eb5ad5a5070c85`）。因此「沒有接金流商」不再是 `retry_capture` 關閉的理由。
 
 現在缺的是政策。系統的自動重試次數用完後，誰可以再扣乘客的卡、可以扣幾次、哪些拒絕原因可以再扣、要不要先通知乘客，都還沒有核定。核定並記錄在原卡前，伺服器對每一筆付款都回 `payment_recapture_policy_not_approved`，直接呼叫 API 也會被拒，不會開立補救指令，也不會呼叫綠界。
 
-**需要另一張開發卡**：`evidence.ts` 的 `classifyPaymentRecoveryEvidence`（基準版本第 9768 與 9878 行）只認得舊代碼 `payment_recovery_provider_not_provisioned`。拿正式環境現在的拒絕回應去判定，會得到 `invalid_retry_capture_receipt`。這不是退步：修正前正式接線的回應是 `PAYMENT_RECOVERY_NOT_AVAILABLE`，判定器同樣不認得。`SR-LIVE-FINANCE-001-DEV-6` 不得修改 `tests/e2e/system-remediation/sr-live-finance-001/`，所以只列出位置。
+DEV-7 已補上拒絕結果的辨識。原 `evidence.ts` 的 `classifyPaymentRecoveryEvidence`（基準版本第 9768 與 9878 行）只認得舊代碼 `payment_recovery_provider_not_provisioned`。拿正式環境現在的拒絕回應去判定，會得到 `invalid_retry_capture_receipt`。這不是退步：修正前正式接線的回應是 `PAYMENT_RECOVERY_NOT_AVAILABLE`，判定器同樣不認得。`SR-LIVE-FINANCE-001-DEV-6` 不得修改 `tests/e2e/system-remediation/sr-live-finance-001/`，所以只列出位置。
 
 ## 6. 驗收項對照（`SR-LIVE-FINANCE-001-DEV-2`）
 

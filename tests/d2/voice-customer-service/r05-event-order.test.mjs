@@ -357,6 +357,139 @@ for (const [name, change] of Object.entries(BROKEN_CHAINS)) {
   });
 }
 
+/** The chain with both database reads that job-runner.mjs requires. */
+function persistedVerdict(change = () => {}, options = {}) {
+  const run = chain();
+  const read = (elapsed_ms, row) => ({
+    case_id: CASE_ID,
+    event_type: "persisted_operation_read",
+    elapsed_ms,
+    session_sha256: session,
+    operation_ref_sha256: operation,
+    ...row,
+  });
+  const open = read(450, {
+    state: "open",
+    receipt_count: 0,
+    result_event_count: 0,
+    last_event_sequence: 5,
+  });
+  const final = read(550, {
+    state: "succeeded",
+    receipt_count: 1,
+    result_event_count: 1,
+    result_event_sequence: 6,
+    last_event_sequence: 7,
+  });
+  run.events.splice(4, 0, open);
+  run.events.push(final);
+  Object.assign(run, { open, final });
+  change(run);
+  return evaluate(run.events, run.api, {
+    requirePersistedOperation: true,
+    ...options,
+  });
+}
+
+test("the database has to agree that the operation was open behind the fence and finished once after it", () => {
+  const passed = persistedVerdict();
+  assert.equal(passed.status, "pass");
+  assert.equal(passed.reason, PASS_REASON);
+  assert.deepEqual(passed.subchecks, [
+    ...LINKS.slice(0, 3).map((name) => ({ name, passed: true })),
+    {
+      name: "operation_open_after_fence",
+      passed: true,
+      last_event_sequence: 5,
+    },
+    { name: LINKS[3], passed: true },
+    {
+      name: "terminal_receipt_persisted_once",
+      passed: true,
+      result_event_sequence: 6,
+    },
+  ]);
+
+  const without = (row) => (run) =>
+    run.events.splice(run.events.indexOf(run[row]), 1);
+  const move = (row, index, elapsed_ms) => (run) => {
+    without(row)(run);
+    run.events.splice(index, 0, Object.assign(run[row], { elapsed_ms }));
+  };
+  const set = (row, change) => (run) => Object.assign(run[row], change);
+  for (const [name, change] of Object.entries({
+    "no read at all": (run) => (without("open")(run), without("final")(run)),
+    "no read behind the fence": without("open"),
+    "no read after the receipt": without("final"),
+    "a third read": (run) => run.events.push({ ...run.final }),
+    "the open read taken before the fence": move("open", 3, 350),
+    "the open read taken before the interruption": move("open", 2, 250),
+    "the open read taken after the receipt": move("open", 5, 520),
+    "the final read taken before the receipt": move("final", 5, 480),
+    "a clock running against the reads": set("open", { elapsed_ms: 50 }),
+    "an operation that was given up": set("open", { state: "other" }),
+    // The API told it late, but it was stored before the interruption.
+    "a result stored behind the caller's back": set("open", {
+      state: "succeeded",
+      receipt_count: 1,
+      result_event_count: 1,
+    }),
+    "a receipt behind the fence without its event": set("open", {
+      receipt_count: 1,
+    }),
+    "an event behind the fence without its receipt": set("open", {
+      result_event_count: 1,
+    }),
+    "an open read without a sequence": (run) =>
+      delete run.open.last_event_sequence,
+    "an open read of another session": set("open", {
+      session_sha256: otherSession,
+    }),
+    "an open read of another operation": set("open", {
+      operation_ref_sha256: otherOperation,
+    }),
+    "a final read of another session": set("final", {
+      session_sha256: otherSession,
+    }),
+    "a final read of another operation": set("final", {
+      operation_ref_sha256: otherOperation,
+    }),
+    "an operation that is still open": set("final", { state: "open" }),
+    "a result that was no booking": set("final", { state: "other" }),
+    "two receipts": set("final", { receipt_count: 2 }),
+    "two results": set("final", { result_event_count: 2 }),
+    "a result that is not newer": set("final", { result_event_sequence: 5 }),
+    "a result without a sequence": (run) =>
+      delete run.final.result_event_sequence,
+    "an answer that states another result": (run) =>
+      (run.api[1].operation_status = "failed"),
+  })) {
+    const result = persistedVerdict(change);
+    assert.equal(result.status, "fail", name);
+    assert.equal(
+      result.reason,
+      "persisted_operation_does_not_confirm_late_receipt",
+      name,
+    );
+    assert.equal(result.subchecks.at(-1).passed, false, name);
+  }
+
+  const unfenced = persistedVerdict((run) =>
+    run.events.push({
+      case_id: CASE_ID,
+      event_type: "output_not_fenced",
+      elapsed_ms: 350,
+    }),
+  );
+  assert.equal(unfenced.status, "fail");
+  assert.equal(unfenced.reason, BROKEN_REASON);
+
+  // The reads never stand in for a link of the chain itself.
+  for (const [name, change] of Object.entries(BROKEN_CHAINS)) {
+    assert.equal(persistedVerdict(change).status, "fail", name);
+  }
+});
+
 test("an operation bound by nothing at all fails although both sides agree", () => {
   const result = verdictOf((run) => {
     for (const row of [...run.events, ...run.api]) {
@@ -847,10 +980,12 @@ test("the bridge's own events pass for a late final receipt of the pending opera
       on.status("failed"),
     ],
     // A read-back that closes the replacement after the fence is late as well,
-    // and one that only starts before it states no result.
+    // and one that only starts before it states no result. The worker flushes
+    // once to start it and once more for the caller who interrupts it.
     (on) => [
       on.pending(),
       on.startedReadback(),
+      on.flush(),
       on.interrupt(),
       on.flush(),
       on.rejectedReadback(),
@@ -1097,6 +1232,17 @@ test("the bridge's own events fail for a receipt that is early, open or not the 
         on.status("succeeded"),
       ],
       [LINKS[1], LINKS[0], LINKS[2], LINKS[3]],
+    ],
+    [
+      "after the flush that only started a read-back",
+      (on) => [
+        on.pending(),
+        on.interrupt(),
+        on.startedReadback(),
+        on.flush(),
+        on.status("succeeded"),
+      ],
+      [LINKS[0], LINKS[1], LINKS[3]],
     ],
     [
       "after another connection's flush",

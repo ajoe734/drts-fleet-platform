@@ -800,6 +800,35 @@ function buildPositiveMatrix() {
   };
 }
 
+async function seedAuditLogRepository(
+  records: readonly AgencyAccessLogRecord[],
+) {
+  const repo = new AgencyAccessLogRepository();
+  // Random UUIDs can resemble phone numbers to the receipt scanner.
+  // Sync the repository's named crypto import only during these appends.
+  const uuid = vi.spyOn(crypto, "randomUUID");
+  vi.useFakeTimers();
+  try {
+    syncBuiltinESMExports();
+    for (const [
+      index,
+      { accessId, occurredAt, ...rest },
+    ] of records.entries()) {
+      void accessId;
+      const suffix = index.toString(16).padStart(4, "0");
+      const id = `abcdefab-cdef-4abc-8abc-abcdefab${suffix}` as const;
+      uuid.mockReturnValueOnce(id);
+      vi.setSystemTime(new Date(occurredAt));
+      expect((await repo.append(rest)).accessId).toBe(id);
+    }
+  } finally {
+    uuid.mockRestore();
+    syncBuiltinESMExports();
+    vi.useRealTimers();
+  }
+  return repo;
+}
+
 function createExportPageStub({
   role,
   jobId = "JOB-synth-1",
@@ -11094,18 +11123,7 @@ describe("Codex PR #3950 Round-7 findings 1-6 regressions", () => {
     };
 
     const base = buildPositiveMatrix();
-    const originalRecords = base.auditEvidence.records;
-    const repo = new AgencyAccessLogRepository();
-    vi.useFakeTimers();
-    try {
-      for (const { accessId, occurredAt, ...rest } of originalRecords) {
-        void accessId;
-        vi.setSystemTime(new Date(occurredAt));
-        await repo.append(rest);
-      }
-    } finally {
-      vi.useRealTimers();
-    }
+    const repo = await seedAuditLogRepository(base.auditEvidence.records);
 
     // Page 1 of 2 (pageSize 11 of 12 total) omits only the oldest record
     // (req-v-preview); page 2 holds it exclusively.
@@ -11890,31 +11908,16 @@ describe("Codex PR #3950 Round-7 findings 1-6 regressions", () => {
     };
 
     const base = buildPositiveMatrix();
-    const originalRecords = base.auditEvidence.records;
-    const repo = new AgencyAccessLogRepository();
-    vi.useFakeTimers();
-    try {
-      for (const { accessId, occurredAt, ...rest } of originalRecords) {
-        void accessId;
-        vi.setSystemTime(new Date(occurredAt));
-        await repo.append(rest);
-      }
-      // An unrelated record sharing the viewer:export_preview denial's
-      // role/action/resourceType/principalId, but with no request id and
-      // occurring ~3 minutes after that operation's observedAt, lands on
-      // the same page as a 13th, uncorrelated record.
-      const {
-        accessId: extraAccessId,
-        occurredAt: extraOccurredAt,
-        ...extraRest
-      } = originalRecords[0]!;
-      void extraAccessId;
-      void extraOccurredAt;
-      vi.setSystemTime(new Date("2026-11-20T04:03:00.000Z"));
-      await repo.append({ ...extraRest, requestId: null });
-    } finally {
-      vi.useRealTimers();
-    }
+    // The 13th record shares the viewer:export_preview denial's identity
+    // and action, but has no request id and occurs ~3 minutes later.
+    const repo = await seedAuditLogRepository([
+      ...base.auditEvidence.records,
+      {
+        ...base.auditEvidence.records[0]!,
+        occurredAt: "2026-11-20T04:03:00.000Z",
+        requestId: null,
+      },
+    ]);
 
     const page1 = await repo.list({
       agencyId: AGENCY_ID,
@@ -12141,29 +12144,8 @@ describe("Codex PR #3950 Round-7 findings 1-6 regressions", () => {
     };
 
     const base = buildPositiveMatrix();
-    const repo = new AgencyAccessLogRepository();
-    // Random UUIDs can resemble phone numbers to the receipt scanner.
-    // Keep the repository's named import in sync only during these appends.
-    const uuid = vi.spyOn(crypto, "randomUUID");
-    vi.useFakeTimers();
-    try {
-      syncBuiltinESMExports();
-      for (const [
-        index,
-        { accessId, occurredAt, ...rest },
-      ] of base.auditEvidence.records.entries()) {
-        void accessId;
-        const id =
-          `abcdefab-cdef-4abc-8abc-abcdefabcde${index.toString(16)}` as const;
-        uuid.mockReturnValueOnce(id);
-        vi.setSystemTime(new Date(occurredAt));
-        expect((await repo.append(rest)).accessId).toBe(id);
-      }
-    } finally {
-      uuid.mockRestore();
-      syncBuiltinESMExports();
-      vi.useRealTimers();
-    }
+    const repo = await seedAuditLogRepository(base.auditEvidence.records);
+
     const page = await repo.list({
       agencyId: AGENCY_ID,
       page: 1,
@@ -12611,18 +12593,8 @@ describe("Codex PR #3950 Round-7 findings 1-6 regressions", () => {
     };
 
     const base = buildPositiveMatrix();
-    const repo = new AgencyAccessLogRepository();
-    vi.useFakeTimers();
-    try {
-      for (const { accessId, occurredAt, ...rest } of base.auditEvidence
-        .records) {
-        void accessId;
-        vi.setSystemTime(new Date(occurredAt));
-        await repo.append(rest);
-      }
-    } finally {
-      vi.useRealTimers();
-    }
+    const repo = await seedAuditLogRepository(base.auditEvidence.records);
+
     const page = await repo.list({
       agencyId: AGENCY_ID,
       page: 1,
@@ -12710,18 +12682,8 @@ describe("Codex PR #3950 Round-7 findings 1-6 regressions", () => {
     };
 
     const base = buildPositiveMatrix();
-    const repo = new AgencyAccessLogRepository();
-    vi.useFakeTimers();
-    try {
-      for (const { accessId, occurredAt, ...rest } of base.auditEvidence
-        .records) {
-        void accessId;
-        vi.setSystemTime(new Date(occurredAt));
-        await repo.append(rest);
-      }
-    } finally {
-      vi.useRealTimers();
-    }
+    const repo = await seedAuditLogRepository(base.auditEvidence.records);
+
     const page2 = await repo.list({
       agencyId: AGENCY_ID,
       page: 2,
@@ -12796,6 +12758,18 @@ describe("Codex PR #3950 Round-7 findings 1-6 regressions", () => {
       expect(res).toMatchObject({
         status: "pass",
         correlatedOperationCount: 12,
+      });
+    }
+
+    // A UUID with a phone-shaped prefix must still fail both receipt checks.
+    const phoneLike = structuredClone(clean);
+    phoneLike.auditEvidence.records[0]!.accessId =
+      "88621234-5678-4abc-8abc-abcdefabcdef";
+    for (const res of Object.values(runBoth(phoneLike))) {
+      expect(res).toMatchObject({
+        status: "fail",
+        reason: "sensitive-field-detected-in-receipt",
+        correlatedOperationCount: 0,
       });
     }
   });

@@ -49,6 +49,8 @@ class Call:
     state, media = 1, []
     def __init__(self, _): calls.append(self)
     def makeCall(self, target, options):
+        if "EXPECTED_TARGET" in os.environ:
+            assert target == os.environ["EXPECTED_TARGET"]
         if os.environ.get("FAKE_FAILURE") == "call": raise Error()
         self.call_id_header = options.opt.customCallId
     def getInfo(self):
@@ -104,7 +106,10 @@ function decode(ulaw) {
   });
 }
 
-function start(t, { assets = playbackAssets, python, env = {} } = {}) {
+function start(
+  t,
+  { assets = playbackAssets, python, env = {}, ...options } = {},
+) {
   const directory = mkdtempSync(join(tmpdir(), "ua-caller-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   mkdirSync(join(directory, "library"));
@@ -130,6 +135,7 @@ function start(t, { assets = playbackAssets, python, env = {} } = {}) {
     assetRoot,
     clock,
     python: wrapper,
+    ...options,
     onFrame(frame) {
       frames.push(frame);
       ua.onFrame?.(frame);
@@ -302,3 +308,55 @@ test("the run clock wakes once, at or after the deadline, and can be cancelled",
   const us = Number(process.hrtime.bigint() / 1000n);
   assert.ok(Math.abs(clock.fromMonotonicUs(us) - clock.now()) <= 1);
 });
+
+test("slot and observer validation precede spawning the caller", () => {
+  for (const callerSlot of [3, -1, 0.5, "1", true, null, 16004, NaN])
+    assert.throws(
+      () => createUaCaller({ callerSlot }),
+      /invalid local caller slot/,
+    );
+  for (const bad of [
+    { numberedLine: true },
+    { numberedLine: 1, callerSlot: 1 },
+    { onLifecycle: 1 },
+  ])
+    assert.throws(() => createUaCaller(bad), /invalid/);
+});
+
+for (const callerSlot of [0, 1, 2]) {
+  test(
+    "reports the UA clock and calls only loopback extension for slot " +
+      callerSlot,
+    { timeout: 5000 },
+    async (t) => {
+      const lifecycle = [];
+      const suffix = callerSlot ? "-" + callerSlot : "";
+      const { ua, clock, frames } = start(t, {
+        callerSlot,
+        numberedLine: !!callerSlot,
+        env: {
+          EXPECTED_TARGET: "sip:media-spike" + suffix + "@127.0.0.1:15060",
+        },
+        onLifecycle: (e) => lifecycle.push(e),
+      });
+      ua.onFrame = (f) => {
+        if (f.type === "answered") ua.hangup();
+      };
+      ua.dial("slot@test");
+      assert.equal((await ua.exited).code, 0);
+      assert.deepEqual(
+        lifecycle.map((e) => e.type),
+        ["calling", "answered", "ended"],
+      );
+      assert.equal(lifecycle[0].call_id, "slot@test");
+      assert.equal(lifecycle[1].status, 200);
+      for (const { type, at_us } of lifecycle) {
+        assert.ok(Number.isSafeInteger(at_us));
+        assert.equal(
+          clock.fromMonotonicUs(at_us),
+          frames.find((f) => f.type === type).atMs,
+        );
+      }
+    },
+  );
+}

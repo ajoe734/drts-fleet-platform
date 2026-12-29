@@ -160,6 +160,11 @@ function database() {
       return state.legEndedAt
         ? [{ leg_id: LEG, ended_at: new Date(state.legEndedAt) }]
         : [];
+    if (text.startsWith("UPDATE crm.phase1_call_sessions c")) {
+      expect(values).toEqual(["call-1", SESSION, LEG]);
+      expect(state.legEndedAt).toBeTruthy();
+      return [];
+    }
     if (text.startsWith("UPDATE voice.call_leg")) {
       state.legEndedAt ??= String(values[4]);
       return [{ leg_id: LEG }];
@@ -1229,14 +1234,12 @@ describe("the caller withdraws while the phone rings", () => {
       if (first === "withdraws") call.hangUp();
       await pass(NEXT_POLL_MS);
 
-      // A caller who withdrew talks with the AI: its own ending of the call
-      // closes the session, and the hangup only records the end of the line.
+      // A caller who withdrew talks with the AI. The hangup closes that call
+      // too, and leaves the withdrawn request as it is.
       const withdrew = first === "withdraws";
       expect(withdrawal.ok).toBe(withdrew);
       expect(call.legEnded()).toBe(true);
-      expect(call.session().dialog_state).toBe(
-        withdrew ? "collecting" : "closed",
-      );
+      expect(call.session().dialog_state).toBe("closed");
       expect(call.item(handoffRef).queue_status).toBe(
         withdrew ? "cancelled" : "caller_dropped",
       );

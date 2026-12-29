@@ -1121,6 +1121,26 @@ async function talkingCall(t, { first = "caller", deaf, echo } = {}) {
   return { ...result, report, run: run1 };
 }
 
+// Preserve the original strict threshold of more than 100 of 142 frames.
+function hasCallerCoverage(received, frames) {
+  return (
+    Number.isSafeInteger(frames) &&
+    frames > 0 &&
+    Number.isSafeInteger(received) &&
+    received * 142 > frames * 100
+  );
+}
+
+test("the C04 caller packet threshold scales with whole 20 ms frames", () => {
+  assert.equal(hasCallerCoverage(100, 142), false);
+  assert.equal(hasCallerCoverage(101, 142), true);
+  assert.equal(hasCallerCoverage(57, 81), false);
+  assert.equal(hasCallerCoverage(58, 81), true);
+  assert.equal(hasCallerCoverage(58, 80.5), false);
+  assert.equal(hasCallerCoverage(57.5, 81), false);
+  assert.equal(hasCallerCoverage(0, 0), false);
+});
+
 describe(
   "after the ACK, through the formal gateway",
   {
@@ -1134,7 +1154,10 @@ describe(
       assert.deepEqual(report.hangup.reasons, []);
       assert.equal(report.passed, true);
       assert.equal(report.audio.agentToCallerPackets, 75);
-      assert.ok(report.audio.callerToAgentPackets > 100);
+      const heardPackets = report.audio.callerToAgentPackets;
+      const frames = clip.ms / 20;
+      assert.equal(clipBytes.length, frames * 160);
+      assert.ok(hasCallerCoverage(heardPackets, frames), String(heardPackets));
       // The late AI audio was handed to the Worker, and the Worker dropped it.
       assert.equal(seat.talk.late_ai.transmitted, 0);
       assert.equal(seat.talk.late_ai.discarded, 1);

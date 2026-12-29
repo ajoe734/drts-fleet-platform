@@ -72,6 +72,24 @@ test("no packet pin from fewer than three frames, foreign dialog, clock, payload
   assert.equal(packetProfile(packets(), "another"), undefined);
 });
 
+test("each batch checks the fixed SIP and RTP pair, including the first caller", () => {
+  const expected = packetProfile(packets(), "dialog");
+  for (const [slot, rtp] of [16000, 16002, 16006].entries()) {
+    const leg = packets();
+    leg[0].from = leg[1].to = 15061 + slot;
+    const offer = leg[0].payload.toString();
+    const move = (port) => {
+      leg[0].payload = Buffer.from(offer.replace("16000", String(port)));
+      for (const packet of leg.slice(2)) packet.from = port;
+    };
+    move(rtp);
+    assert.deepEqual(packetProfile(leg, "dialog", slot), expected);
+    assert.equal(packetProfile(leg, "dialog", (slot + 1) % 3), undefined);
+    move(16004);
+    assert.equal(packetProfile(leg, "dialog", slot), undefined);
+  }
+});
+
 test("Stasis and both sides of a single ExternalMedia bridge must identify this SIP dialog", () => {
   const events = ["PJSIP/spike-endpoint-0001", "WebSocket/media"].flatMap(
     (name, i) => {
@@ -91,6 +109,10 @@ test("Stasis and both sides of a single ExternalMedia bridge must identify this 
   assert.throws(
     () => checkBridge([...events, events[0]], "dialog"),
     /unbound_stasis/u,
+  );
+  assert.throws(
+    () => checkBridge([...events, events.at(-1)], "dialog"),
+    /unbound_bridge/u,
   );
   events.at(-1).bridge.id = "foreign";
   assert.throws(() => checkBridge(events, "dialog"), /unbound_bridge/u);
@@ -120,6 +142,45 @@ function exampleBooking() {
     confirmation: "id",
     sequence: 3,
     generation: 4,
+  };
+  const created = "2026-12-25T23:59:30.001+0000";
+  const occurredAt = "2026-12-25T23:59:34.900Z";
+  const sourceEventId =
+    "asterisk-dtmf:" +
+    digestBytes(
+      JSON.stringify(["session", "channel", created, occurredAt, "1"]),
+    );
+  const carrierChannel = { id: "channel", creationtime: created };
+  const recording = {
+    events: [
+      { type: "StasisStart", channel: carrierChannel, asterisk_id: "switch" },
+      {
+        type: "ChannelDtmfReceived",
+        channel: carrierChannel,
+        asterisk_id: "switch",
+        timestamp: "2026-12-25T23:59:34.900+0000",
+        digit: "1",
+        duration_ms: 160,
+      },
+    ],
+    proof: {
+      consent: {
+        digit: "1",
+        durationMs: 160,
+        sourceEventId,
+        occurredAt,
+        asteriskId: "switch",
+        voiceSessionId: "session",
+        channelId: "channel",
+        carrierLegId: "leg",
+      },
+      disclosure: {
+        carrierLegId: "leg",
+        consentSourceEventId: sourceEventId,
+        captureStartedAt: "2026-12-25T23:59:35.000Z",
+        endMs: 1500,
+      },
+    },
   };
   const answer = {
     ...armed,
@@ -267,6 +328,10 @@ function exampleBooking() {
   const run = {
     database: {
       query: async (sql, args) => {
+        if (sql.includes("source_utterance_refs")) {
+          assert.deepEqual(args, ["session", "id", "play", 4, 3]);
+          return { rows: [{ refs: ["recent"] }] };
+        }
         if (sql.includes("voice.call_leg")) {
           assert.deepEqual(args, ["session", "account", "channel"]);
           return { rows: [carrier] };
@@ -312,7 +377,8 @@ function exampleBooking() {
     dispatchJob,
     carrier,
     work,
-    present: () => readback.beforeAnswer("channel", armed),
+    recording,
+    present: () => readback.beforeAnswer("channel", armed, recording),
     confirm: () => {
       append("respond_to_confirmation");
       fill(1);
@@ -329,6 +395,41 @@ function exampleBooking() {
       append("respond_to_confirmation");
       answer.decision = "reject";
       delete answer.orderId;
+      delete answer.utterance;
+      answer.sourceUtteranceRefs = ["recent"];
+      const call = {
+        name: "respond_to_confirmation",
+        args: { decision: "reject", proposal_ref: "ref" },
+        done: { call_id: "provider-call", response_id: "response" },
+      };
+      const data = {
+        outcome: "ok",
+        data: {
+          decision_status: "rejected",
+          proposal_ref: "ref",
+          confirmation_id: "id",
+        },
+      };
+      answer.refusal = {
+        exchange: {
+          name: call.name,
+          decision: "reject",
+          session_id: "session",
+          statusCode: 201,
+          data,
+          context: {
+            voiceSessionId: "session",
+            providerCallId: call.done.call_id,
+            providerResponseId: call.done.response_id,
+            sourceUtteranceRefs: ["recent"],
+          },
+        },
+        events: [
+          { type: "judged", clip: "utt_c12_01", heard: 1, decision: "reject" },
+          { type: "called", call },
+          { type: "result", call, output: data },
+        ],
+      };
       Object.assign(slot, {
         decision: "reject",
         state: "invalidated",
@@ -396,6 +497,16 @@ test("C04 rejects a missing query, crossed tool outputs, a premature write or a 
   await assert.rejects(b.readback.booking(), /unexpected_booking/u);
 });
 
+test("a refusal cannot borrow the affirmative utterance in place of spoken evidence", async () => {
+  const b = exampleBooking();
+  await b.present();
+  const { utterance, sourceUtteranceRefs } = b.answer;
+  b.reject();
+  Object.assign(b.answer, { utterance, sourceUtteranceRefs });
+  delete b.answer.refusal;
+  await assert.rejects(b.readback.booking(b.answer));
+});
+
 test("a refusal requires the invalidated slot and zero effects, and cannot grant dispatch credit", async () => {
   const b = exampleBooking();
   await b.present();
@@ -435,6 +546,10 @@ test("C04 follows the same receipt from pending through recorder closure and a l
     }
     return b.settlement;
   };
+  assert.equal(
+    (await b.readback.afterHangup(undefined, {}, 1500)).status,
+    "passed",
+  );
   assert.deepEqual(await b.readback.dispatch(undefined, 1500), {
     status: "passed",
   });
@@ -464,6 +579,10 @@ test("C04 checks the ended carrier, journal, confirmed order, receipt and work e
     await b.present();
     b.confirm();
     await b.readback.booking(b.answer);
+    assert.equal(
+      (await b.readback.afterHangup(undefined, {}, 1500)).status,
+      "passed",
+    );
     corrupt(b);
     await assert.rejects(
       b.readback.dispatch(undefined, 0),
@@ -543,6 +662,10 @@ test("C04 accepts a job that first appears between BYE and the first dispatch re
   b.confirm();
   b.dispatchJob(false);
   await b.readback.booking(b.answer);
+  assert.equal(
+    (await b.readback.afterHangup(undefined, {}, 1500)).status,
+    "passed",
+  );
   b.dispatchJob(true);
   assert.deepEqual(await b.readback.dispatch(undefined, 0), {
     status: "passed",
@@ -562,4 +685,337 @@ test("a finalized recording alone cannot grant a pending dispatch credit", async
   assert.equal((await b.readback.dispatch(undefined, 0)).status, "blocked");
   b.journal[0].payload.endMs++;
   await assert.rejects(b.readback.dispatch(undefined, 0), /unbound_recording/u);
+});
+
+async function leasedDispatch() {
+  const b = exampleBooking();
+  await b.present();
+  b.confirm();
+  b.dispatchJob(false);
+  await b.readback.booking(b.answer);
+  assert.equal(
+    (await b.readback.afterHangup(undefined, {}, 1500)).status,
+    "passed",
+  );
+  // The dispatch job is visible before the offer transaction commits.
+  b.slot.job_id = "job";
+  b.counts.jobs = 1;
+  b.work.status = b.slot.work_status = b.settlement.report.dispatch = "leased";
+  return b;
+}
+
+test("C04 waits for the leased job's assignment and task before verifying the offer", async () => {
+  const b = await leasedDispatch();
+  let reads = 0;
+  b.store.readSettlement = async () => {
+    if (++reads === 2) b.dispatchJob(true);
+    return b.settlement;
+  };
+  const verify = b.store.offered;
+  b.store.offered = async (...args) => {
+    assert.equal(reads, 2);
+    return verify(...args);
+  };
+  const trace = {};
+  assert.deepEqual(await b.readback.dispatch(undefined, 1500, trace), {
+    status: "passed",
+  });
+  assert.equal(trace.offer.job_sha256, digestBytes("job"));
+  assert.equal(trace.offer.assignment_sha256, digestBytes("assignment"));
+  assert.equal(trace.offer.task_sha256, digestBytes("task"));
+});
+
+test("C04 blocks an unassigned lease at the deadline and rejects a completed job without an offer", async () => {
+  const b = await leasedDispatch();
+  b.store.offered = async () => assert.fail("no offer is available");
+  assert.equal((await b.readback.dispatch(undefined, 0)).status, "blocked");
+  b.work.status =
+    b.slot.work_status =
+    b.settlement.report.dispatch =
+      "completed";
+  await assert.rejects(
+    b.readback.dispatch(undefined, 0),
+    /unexpected_booking/u,
+  );
+});
+
+test("C04 rejects duplicate, partial or misbound effects during a lease without retrying", async () => {
+  for (const corrupt of [
+    (b) => (b.counts.jobs = 2),
+    (b) => (b.counts.assignments = b.counts.tasks = 2),
+    (b) => (b.counts.assignments = 1),
+    (b) => (b.counts.tasks = 1),
+    (b) => delete b.counts.assignments,
+    (b) => delete b.counts.tasks,
+    (b) => (b.counts.receipts = 2),
+    (b) => (b.counts.dispatch = 2),
+    (b) => (b.slot.order_id = "other"),
+  ]) {
+    const b = await leasedDispatch();
+    corrupt(b);
+    let reads = 0;
+    b.store.readSettlement = async () => {
+      ++reads;
+      return b.settlement;
+    };
+    await assert.rejects(
+      b.readback.dispatch(undefined, 500),
+      /unexpected_booking|dispatch_mismatch/u,
+      String(corrupt),
+    );
+    assert.equal(reads, 1, String(corrupt));
+  }
+});
+
+test("C04 rejects a replacement for the job first observed under lease", async () => {
+  const b = await leasedDispatch();
+  assert.equal((await b.readback.dispatch(undefined, 0)).status, "blocked");
+  b.dispatchJob(true);
+  b.slot.job_id = "other";
+  b.offered.job_sha256 = digestBytes("other");
+  await assert.rejects(b.readback.dispatch(undefined, 0), /dispatch_mismatch/u);
+});
+
+test("C04 checks job-only booking snapshots without granting offer credit", async () => {
+  for (const status of ["pending", "leased", "completed"]) {
+    const b = exampleBooking();
+    await b.present();
+    b.confirm();
+    b.dispatchJob(false);
+    b.work.status = b.slot.work_status = b.settlement.report.dispatch = status;
+    if (status !== "pending") b.slot.job_id = "job";
+    b.counts.jobs = 1;
+    if (status === "completed") {
+      await assert.rejects(b.readback.booking(b.answer), /unexpected_booking/u);
+      continue;
+    }
+    assert.equal((await b.readback.booking(b.answer)).status, "passed");
+    assert.equal(
+      (await b.readback.afterHangup(undefined, {}, 1500)).status,
+      "passed",
+    );
+    assert.equal((await b.readback.dispatch(undefined, 0)).status, "blocked");
+    b.dispatchJob(true);
+    assert.equal((await b.readback.dispatch(undefined, 0)).status, "passed");
+  }
+});
+
+for (const [label, corrupt] of [
+  ["different DTMF duration", ({ proof }) => (proof.consent.durationMs = 120)],
+  [
+    "different DTMF event time",
+    ({ proof }) => (proof.consent.occurredAt = "2026-12-25T23:59:34.901Z"),
+  ],
+  [
+    "different DTMF source",
+    ({ proof }) =>
+      (proof.disclosure.consentSourceEventId = proof.consent.sourceEventId =
+        "asterisk-dtmf:" + "f".repeat(64)),
+  ],
+  [
+    "replaced caller",
+    ({ events }) =>
+      (events[0].channel.creationtime = "2026-12-25T23:59:30.002+0000"),
+  ],
+  ["repeated tone", ({ events }) => events.push(events[1])],
+  [
+    "different stored leg",
+    ({ proof }) => (proof.disclosure.carrierLegId = "other"),
+  ],
+]) {
+  test("B01 rejects " + label + " before the answer", async () => {
+    const b = exampleBooking();
+    corrupt(b.recording);
+    await assert.rejects(b.present(), /unbound_pbx_consent/u);
+  });
+}
+
+for (const [label, corrupt] of [
+  ["different recorder origin", (b) => b.journal[0].payload.endMs--],
+  [
+    "different terminal time",
+    (b) => (b.journal[0].payload.endedAt = "2026-12-26T00:00:00.001Z"),
+  ],
+  [
+    "closure before the disclosure tail",
+    (b) =>
+      Object.assign(b.journal[0].payload, {
+        endedAt: "2026-12-25T23:59:36.499Z",
+        endMs: 1499,
+      }),
+  ],
+  [
+    "changed leg with a matching journal",
+    (b) => {
+      b.carrier.leg_id =
+        b.settlement.legId =
+        b.journal[0].scope.legId =
+          "other";
+      b.journal[0].scope.recordingId = digestBytes(
+        JSON.stringify(["session", "other"]),
+      );
+    },
+  ],
+]) {
+  test("B01 rejects " + label + " after hangup", async () => {
+    const b = exampleBooking();
+    await b.present();
+    b.confirm();
+    await b.readback.booking(b.answer);
+    corrupt(b);
+    await assert.rejects(
+      b.readback.afterHangup(undefined, {}, 0),
+      /unbound_recording/u,
+    );
+  });
+}
+
+test("B01 retains the pre-answer recorder boundary, not a mutable reference", async () => {
+  const b = exampleBooking();
+  await b.present();
+  b.recording.proof.disclosure.captureStartedAt = "2026-12-25T23:59:36.000Z";
+  b.confirm();
+  await b.readback.booking(b.answer);
+  assert.deepEqual(await b.readback.afterHangup(undefined, {}, 0), {
+    status: "passed",
+  });
+});
+
+async function pendingFinalization() {
+  const b = exampleBooking();
+  await b.present();
+  b.confirm();
+  await b.readback.booking(b.answer);
+  return b;
+}
+
+for (const [name, change] of [
+  ["leased recording", (x) => (x.report.recording = "leased")],
+  ["pending recording", (x) => (x.report.recording = "pending")],
+  ["no order binding", (x) => (x.report.order_bound = null)],
+  ["wrong order binding", (x) => (x.report.order_bound = false)],
+  ["no evidence reference", (x) => delete x.evidenceRef],
+  ["blank evidence reference", (x) => (x.evidenceRef = "  ")],
+  ["recording error", (x) => (x.report.recording_error = "UPLOAD_FAILED")],
+]) {
+  test("recording finalization blocks a closed leg with " + name, async () => {
+    const b = await pendingFinalization();
+    change(b.settlement);
+    const trace = {};
+    assert.deepEqual(await b.readback.afterHangup(undefined, trace, 0), {
+      status: "blocked",
+      reason: "missing_recording_proof",
+    });
+    assert.ok(trace.closure);
+    assert.equal(trace.recordingRefSha256, undefined);
+  });
+}
+
+test("recording finalization waits for the same closed leg to bind its order", async () => {
+  const b = await pendingFinalization();
+  let reads = 0;
+  b.store.readSettlement = async () =>
+    ++reads === 1
+      ? {
+          legId: b.settlement.legId,
+          evidenceRef: null,
+          report: {
+            session_open: true,
+            recording: "leased",
+            recording_error: null,
+            dispatch: "pending",
+            dispatch_error: "VOICE_DISPATCH_WAITING_FOR_RECORDING",
+            order_bound: null,
+          },
+        }
+      : b.settlement;
+  const booking = {},
+    dispatch = {};
+  assert.deepEqual(await b.readback.afterHangup(undefined, booking, 2000), {
+    status: "passed",
+  });
+  assert.equal(reads, 2);
+  assert.equal(booking.recordingRefSha256, digestBytes("manifest"));
+  assert.equal(booking.settlement.recording, "completed");
+  assert.deepEqual(await b.readback.dispatch(undefined, 0, dispatch), {
+    status: "passed",
+  });
+  assert.equal(dispatch.closure, booking.closure);
+  assert.equal(dispatch.recordingRefSha256, booking.recordingRefSha256);
+});
+test("recording finalization rejects a different evidence reference on dispatch", async () => {
+  const b = await pendingFinalization();
+  assert.deepEqual(await b.readback.afterHangup(undefined, {}, 0), {
+    status: "passed",
+  });
+  b.settlement.evidenceRef = "unrelated";
+  await assert.rejects(b.readback.dispatch(undefined, 0), /lost_recording/u);
+});
+test("recording finalization does not outlive cancellation", async () => {
+  const b = await pendingFinalization();
+  const stop = new AbortController();
+  b.store.readSettlement = async () => {
+    stop.abort();
+    return b.settlement;
+  };
+  await assert.rejects(b.readback.afterHangup(stop.signal, {}, 1000), {
+    name: "AbortError",
+  });
+});
+
+test("a late recording after step 2 timed out cannot promote step 3", async () => {
+  const b = await pendingFinalization();
+  b.settlement.report.recording = "leased";
+  assert.equal(
+    (await b.readback.afterHangup(undefined, {}, 0)).status,
+    "blocked",
+  );
+  b.settlement.report.recording = "completed";
+  b.store.offered = async () => assert.fail("missing step 2 recording receipt");
+  assert.equal((await b.readback.dispatch(undefined, 0)).status, "blocked");
+  b.slot.order_id = "unrelated";
+  await assert.rejects(b.readback.dispatch(undefined, 0), /dispatch_mismatch/u);
+});
+
+test("step 3 requires the recording receipt already verified by step 2", async () => {
+  const b = await pendingFinalization();
+  assert.equal((await b.readback.dispatch(undefined, 0)).status, "blocked");
+  const receipt = {};
+  assert.equal(
+    (await b.readback.afterHangup(undefined, receipt, 0)).status,
+    "passed",
+  );
+  const result = {};
+  assert.equal(
+    (await b.readback.dispatch(undefined, 0, result)).status,
+    "passed",
+  );
+  assert.equal(result.recordingRefSha256, receipt.recordingRefSha256);
+});
+
+test("the refused batch line still needs its own stable recording and zero dispatch", async () => {
+  const b = exampleBooking();
+  await b.present();
+  b.reject();
+  const read = (trace = {}) =>
+    b.readback.verifyRefusalRecording(undefined, trace, 0);
+  await assert.rejects(read(), /missing_refusal/);
+  await b.readback.booking(b.answer);
+  b.settlement.report.order_bound = null;
+  b.settlement.report.dispatch = null;
+  const trace = {};
+  await read(trace);
+  assert.equal(trace.recordingRefSha256, digestBytes("manifest"));
+  assert.match(trace.closure, /^[a-f0-9]{64}$/u);
+  b.settlement.report.dispatch = "pending";
+  await assert.rejects(read(), /unexpected_booking/);
+  b.settlement.report.dispatch = null;
+  b.settlement.evidenceRef = "another";
+  await assert.rejects(read(), /lost_recording/);
+  b.settlement.evidenceRef = "manifest";
+  b.counts.orders = 1;
+  await assert.rejects(read(), /unexpected_booking/);
+  b.counts.orders = 0;
+  b.journal.length = 0;
+  await assert.rejects(read(), /lost_recording/);
 });

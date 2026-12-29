@@ -158,10 +158,12 @@ export function ReviewDemoProvider({ children }: { children: ReactNode }) {
                 <strong>{t.bannerTitle}</strong>
                 <p>{t.bannerSimulation}</p>
                 <p>{t.leadTimeNotice}</p>
-                <nav>
-                  <Link href="/review">{t.reviewNav}</Link> ·{" "}
-                  <Link href="/">{t.bookingNav}</Link> ·{" "}
-                  <Link href="/rides">{t.historyNav}</Link> ·{" "}
+                <nav
+                  style={{ display: "flex", flexWrap: "wrap", gap: "6px 12px" }}
+                >
+                  <Link href="/review">{t.reviewNav}</Link>
+                  <Link href="/">{t.bookingNav}</Link>
+                  <Link href="/rides">{t.historyNav}</Link>
                   <Link href="/account/payment-methods">{t.paymentNav}</Link>
                 </nav>
               </aside>

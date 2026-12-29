@@ -20,6 +20,15 @@ export const GEMINI_LIVE_BATCH_PLAN = Object.freeze([
   Object.freeze(["VA-R06"]),
 ]);
 
+// OpenAI Realtime opens one as well, to transcribe that answer
+// (openai-realtime-duplex-session.ts requestConfirmationDecision). All 8 cases
+// take 17 planned sessions there.
+export const OPENAI_REALTIME_BATCH_PLAN = Object.freeze([
+  Object.freeze(["VA-R05", "VA-A01"]),
+  Object.freeze(["VA-R06", "VA-R01", "VA-R03", "VA-A02"]),
+  Object.freeze(["VA-A04", "VA-A05"]),
+]);
+
 const LIVE_SESSION_CASE_IDS = new Set([
   ...PREPARED_CASE_IDS,
   "VA-R01",
@@ -33,10 +42,15 @@ const LIVE_SESSION_CASE_IDS = new Set([
 
 /**
  * Planned per-connection duration limits (seconds) for a single case under the
- * selected provider. Standard connections (including Gemini confirmation-
- * judgment side connections) stay capped at 60s. VA-R06's two conversation
- * connections (initial + post-disconnect reconnect) run 60s+ of real measured
- * dialogue/readback turns and therefore reserve 120s each.
+ * selected provider. Standard connections (including the one that Gemini opens
+ * to judge a confirmation answer, and OpenAI to transcribe it) stay capped at
+ * 60s. VA-R06's two conversation connections (initial + post-disconnect
+ * reconnect) run 60s+ of real measured dialogue/readback turns and therefore
+ * reserve 120s each.
+ *
+ * A transcription is priced like a whole conversation, which is far more than
+ * its 8s of audio cost. job-runner.mjs ends a call before the worker opens
+ * more connections than are planned here.
  */
 export function plannedProviderSessionDurationsForCase(
   caseId,
@@ -46,23 +60,22 @@ export function plannedProviderSessionDurationsForCase(
   const standard = EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds;
   const vaR06Conv = EXECUTION_ENVELOPE.vaR06ConversationSessionMaxSeconds;
   if (caseId === "VA-R06") {
-    return provider === "gemini_live"
-      ? [vaR06Conv, vaR06Conv, standard, standard, standard]
-      : [vaR06Conv, vaR06Conv];
+    return [vaR06Conv, vaR06Conv, standard, standard, standard];
   }
   if (caseId === "VA-R05") {
-    return provider === "gemini_live" ? [standard, standard] : [standard];
+    return Array(provider === "gemini_live" ? 2 : 7).fill(standard);
   }
   return [standard];
 }
 
 /**
  * Planned provider connections for a single case under the selected provider.
- * - VA-R06: 2 conversation sessions (initial + reconnect, 120s each) + 3 Gemini
- *   confirmation-judgment connections (60s each: job 1 confirm, expired job 2
- *   confirm, revalidated job 2 confirm) = 5 on gemini_live; 2 on openai_realtime.
- * - VA-R05: 1 conversation session + 1 Gemini confirmation-judgment connection
- *   = 2 on gemini_live; 1 on openai_realtime.
+ * - VA-R06: 2 conversation sessions (initial + reconnect, 120s each) + 3
+ *   connections for confirmation answers (60s each: job 1 confirm, expired job 2
+ *   confirm, revalidated job 2 confirm) = 5.
+ * - VA-R05 on openai_realtime: 1 conversation session + 5 for the most answers
+ *   its caller gives + 1 for a reconnect = 7. On gemini_live 2, although
+ *   checkR05Readiness never lets it start there.
  * - VA-A01: 0 when bundled with other live-session cases (shares boot trace);
  *   standalone VA-A01 is bumped to 1 by reserveRunBudget.
  */
@@ -132,18 +145,387 @@ function roundUsd(amount) {
  * Reserves the conservative worst-case USD upper bound BEFORE any paid action
  * or Cloud Run Job compute starts. Never treats a timeout alone as a dollar cap.
  */
-export function reserveRunBudget({
-  cases,
-  dry_run = true,
-  provider = "gemini_live",
-  includes_tts = false,
-  job_vcpu = 1,
-  job_memory_gib = 1,
-  job_max_seconds = EXECUTION_ENVELOPE.taskTimeoutSeconds,
-  pricing = CONSERVATIVE_PRICING_SCHEDULE,
-  prepared_budget,
-  max_budget_usd = MAX_DISPATCH_BUDGET_USD,
+export function reserveRunBudget(options) {
+  return calculateRunBudget(options, false);
+}
+
+// A planning comparison only. One separately initiated, non-case read-only
+// probe, using one standard duration and one TTS allowance. Do not add a
+// fictitious catalogue case, share the boot trace or price compute twice.
+export function previewBudgetWithReadonlyProbe(cases, provider) {
+  const deny = (reason) => ({ liveAuthorized: false, reason });
+  if (
+    !Array.isArray(cases) ||
+    !cases.length ||
+    !["gemini_live", "openai_realtime"].includes(provider) ||
+    new Set(cases).size !== cases.length
+  )
+    return deny("budget_unverified");
+  for (const id of cases) {
+    if (!LIVE_SESSION_CASE_IDS.has(id) || PREPARED_CASE_IDS.includes(id))
+      return deny("budget_unverified");
+  }
+  const result = calculateRunBudget(
+    { cases, provider, dry_run: false, includes_tts: true },
+    true,
+  );
+  if (!result.ok) return deny(result.detail_code ?? result.reason);
+  return {
+    liveAuthorized: false,
+    reason: null,
+    sessions: result.planned_provider_sessions,
+    usdMicros: Math.round(result.reserved_usd * 1_000_000),
+  };
+}
+
+function computeJobComputeUsd({
+  jobVcpu,
+  jobMemoryGib,
+  jobMaxSeconds,
+  pricing,
 }) {
+  if (
+    !pricing ||
+    !isPositiveFiniteNumber(pricing.cloud_run_job_vcpu_second_usd) ||
+    !isPositiveFiniteNumber(pricing.cloud_run_job_gib_second_usd) ||
+    !isPositiveFiniteNumber(jobVcpu) ||
+    !isPositiveFiniteNumber(jobMemoryGib) ||
+    !isPositiveFiniteNumber(jobMaxSeconds) ||
+    jobMaxSeconds > EXECUTION_ENVELOPE.taskTimeoutSeconds
+  ) {
+    return { ok: false, detail_code: "unbounded_or_missing_compute_pricing" };
+  }
+  return {
+    ok: true,
+    usd:
+      jobMaxSeconds *
+      (jobVcpu * pricing.cloud_run_job_vcpu_second_usd +
+        jobMemoryGib * pricing.cloud_run_job_gib_second_usd),
+  };
+}
+
+function computeProviderUnitUsd({
+  provider,
+  pricing,
+  audioInputMaxSecondsPerUnit = EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds,
+  audioOutputMaxSecondsPerUnit = EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds,
+  maxContextTextTokensPerSession = pricing?.gemini_live_max_context_text_tokens_per_session,
+}) {
+  if (!pricing) {
+    return { ok: false, detail_code: "unknown_provider_pricing" };
+  }
+  if (
+    !isPositiveFiniteNumber(audioInputMaxSecondsPerUnit) ||
+    !isPositiveFiniteNumber(audioOutputMaxSecondsPerUnit)
+  ) {
+    return { ok: false, detail_code: "invalid_audio_bounds" };
+  }
+  if (provider === "gemini_live") {
+    const requiredRates = [
+      pricing.gemini_live_audio_input_tokens_per_second,
+      pricing.gemini_live_audio_output_tokens_per_second,
+      pricing.gemini_live_max_context_text_tokens_per_session,
+      maxContextTextTokensPerSession,
+      pricing.gemini_live_audio_input_usd_per_million_tokens,
+      pricing.gemini_live_audio_output_usd_per_million_tokens,
+      pricing.gemini_live_text_input_usd_per_million_tokens,
+      pricing.gemini_live_text_output_usd_per_million_tokens,
+    ];
+    if (!requiredRates.every(isPositiveFiniteNumber)) {
+      return { ok: false, detail_code: "missing_gemini_pricing" };
+    }
+    const audioInTokens =
+      audioInputMaxSecondsPerUnit *
+      pricing.gemini_live_audio_input_tokens_per_second;
+    const audioOutTokens =
+      audioOutputMaxSecondsPerUnit *
+      pricing.gemini_live_audio_output_tokens_per_second;
+    const textTokens = maxContextTextTokensPerSession;
+    const audioInUsd =
+      (audioInTokens / 1_000_000) *
+      pricing.gemini_live_audio_input_usd_per_million_tokens;
+    const audioOutUsd =
+      (audioOutTokens / 1_000_000) *
+      pricing.gemini_live_audio_output_usd_per_million_tokens;
+    const textInUsd =
+      (textTokens / 1_000_000) *
+      pricing.gemini_live_text_input_usd_per_million_tokens;
+    const textOutUsd =
+      (textTokens / 1_000_000) *
+      pricing.gemini_live_text_output_usd_per_million_tokens;
+    return {
+      ok: true,
+      audioUsd: audioInUsd + audioOutUsd,
+      fixedPerSessionUsd: textInUsd + textOutUsd,
+      usd: audioInUsd + audioOutUsd + textInUsd + textOutUsd,
+    };
+  }
+  if (provider === "openai_realtime") {
+    if (
+      !isPositiveFiniteNumber(
+        pricing.openai_realtime_audio_input_usd_per_minute,
+      ) ||
+      !isPositiveFiniteNumber(
+        pricing.openai_realtime_audio_output_usd_per_minute,
+      ) ||
+      !isNonNegativeFiniteNumber(
+        pricing.openai_realtime_text_overhead_usd_per_session,
+      )
+    ) {
+      return { ok: false, detail_code: "missing_openai_pricing" };
+    }
+    const audioInMin = audioInputMaxSecondsPerUnit / 60;
+    const audioOutMin = audioOutputMaxSecondsPerUnit / 60;
+    const audioInUsd =
+      audioInMin * pricing.openai_realtime_audio_input_usd_per_minute;
+    const audioOutUsd =
+      audioOutMin * pricing.openai_realtime_audio_output_usd_per_minute;
+    const fixedPerSessionUsd =
+      pricing.openai_realtime_text_overhead_usd_per_session;
+    return {
+      ok: true,
+      audioUsd: audioInUsd + audioOutUsd,
+      fixedPerSessionUsd,
+      usd: audioInUsd + audioOutUsd + fixedPerSessionUsd,
+    };
+  }
+  return { ok: false, detail_code: "unknown_provider_pricing" };
+}
+
+function computeTtsUsd({ ttsCharsTotal, pricing }) {
+  if (
+    !pricing ||
+    !isPositiveFiniteNumber(pricing.cloud_tts_usd_per_million_chars) ||
+    !isPositiveFiniteNumber(pricing.cloud_tts_max_chars_per_case)
+  ) {
+    return { ok: false, detail_code: "missing_tts_pricing" };
+  }
+  return {
+    ok: true,
+    usd: (ttsCharsTotal / 1_000_000) * pricing.cloud_tts_usd_per_million_chars,
+  };
+}
+
+function pricingMatchesLockedSchedule(pricing) {
+  if (pricing === CONSERVATIVE_PRICING_SCHEDULE) return true;
+  if (!pricing || typeof pricing !== "object" || Array.isArray(pricing)) {
+    return false;
+  }
+  const keys = Object.keys(CONSERVATIVE_PRICING_SCHEDULE);
+  return (
+    Object.keys(pricing).length === keys.length &&
+    keys.every((key) => pricing[key] === CONSERVATIVE_PRICING_SCHEDULE[key])
+  );
+}
+
+/**
+ * Pure offline workload cost estimator reusing the exact conservative pricing
+ * formula without depending on the legacy 8-case list or reserveRunBudget's
+ * VA-A01 boot-sharing rule. Never authorizes live traffic or reserves credit.
+ */
+export function estimateBoundedWorkloadBudget({
+  provider,
+  sessions,
+  ttsCharsTotal = 0,
+  extraQuotaUsdMicros = 0,
+  jobVcpu = 1,
+  jobMemoryGib = 1,
+  jobMaxSeconds = EXECUTION_ENVELOPE.taskTimeoutSeconds,
+  pricing = CONSERVATIVE_PRICING_SCHEDULE,
+  maxBudgetUsdMicros = Math.round(MAX_DISPATCH_BUDGET_USD * 1_000_000),
+} = {}) {
+  const deny = (reason, detail_code, extra = {}) => ({
+    ok: false,
+    liveAuthorized: false,
+    livePasses: 0,
+    reservable: false,
+    reason,
+    detail_code,
+    ...extra,
+  });
+  const perRunCapMicros = Math.round(MAX_DISPATCH_BUDGET_USD * 1_000_000);
+  if (
+    !Number.isSafeInteger(maxBudgetUsdMicros) ||
+    maxBudgetUsdMicros <= 0 ||
+    maxBudgetUsdMicros > perRunCapMicros
+  ) {
+    return deny("invalid_cost_ceiling", "invalid_max_budget_usd_micros");
+  }
+  if (provider !== "gemini_live" && provider !== "openai_realtime") {
+    return deny("budget_unverified", "unknown_provider_pricing");
+  }
+  // The bounded calculator prices only the audited conservative schedule. A
+  // caller-supplied rate or text-token ceiling would move the bound it checks.
+  if (!pricingMatchesLockedSchedule(pricing)) {
+    return deny("budget_unverified", "pricing_schedule_not_locked");
+  }
+  if (!Array.isArray(sessions) || sessions.length === 0) {
+    return deny("budget_unverified", "invalid_session_list");
+  }
+  if (sessions.length > EXECUTION_ENVELOPE.maxTotalProviderSessions) {
+    return deny("budget_exhausted", "session_count_exceeds_envelope", {
+      sessions: sessions.length,
+      maxTotalProviderSessions: EXECUTION_ENVELOPE.maxTotalProviderSessions,
+    });
+  }
+  if (
+    !Number.isSafeInteger(ttsCharsTotal) ||
+    ttsCharsTotal < 0 ||
+    !Number.isSafeInteger(extraQuotaUsdMicros) ||
+    extraQuotaUsdMicros < 0 ||
+    !Number.isFinite(jobVcpu) ||
+    jobVcpu < 1 ||
+    !Number.isFinite(jobMemoryGib) ||
+    jobMemoryGib < 1 ||
+    !Number.isSafeInteger(jobMaxSeconds) ||
+    jobMaxSeconds < 1 ||
+    jobMaxSeconds > EXECUTION_ENVELOPE.taskTimeoutSeconds
+  ) {
+    return deny("budget_unverified", "invalid_workload_bounds");
+  }
+  if (jobMaxSeconds < EXECUTION_ENVELOPE.taskTimeoutSeconds) {
+    return deny("budget_unverified", "compute_envelope_below_baseline");
+  }
+  const jobCompute = computeJobComputeUsd({
+    jobVcpu,
+    jobMemoryGib,
+    jobMaxSeconds,
+    pricing,
+  });
+  if (!jobCompute.ok) {
+    return deny("budget_unverified", jobCompute.detail_code);
+  }
+  const baseTextTokens =
+    pricing?.gemini_live_max_context_text_tokens_per_session;
+  let totalUnits = 0;
+  let providerSessionsUsd = 0;
+  for (const session of sessions) {
+    if (!session || typeof session !== "object") {
+      return deny("budget_unverified", "invalid_session_entry");
+    }
+    const {
+      durationSeconds,
+      audioInputMaxSecondsPerUnit,
+      audioOutputMaxSecondsPerUnit,
+      maxContextTextTokensPerSession,
+    } = session;
+    if (
+      !Number.isSafeInteger(durationSeconds) ||
+      durationSeconds < EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds ||
+      durationSeconds > jobMaxSeconds ||
+      !isPositiveFiniteNumber(audioInputMaxSecondsPerUnit) ||
+      audioInputMaxSecondsPerUnit <
+        EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds ||
+      !isPositiveFiniteNumber(audioOutputMaxSecondsPerUnit) ||
+      audioOutputMaxSecondsPerUnit <
+        EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds ||
+      (provider === "gemini_live" &&
+        (!isPositiveFiniteNumber(baseTextTokens) ||
+          !isPositiveFiniteNumber(maxContextTextTokensPerSession) ||
+          maxContextTextTokensPerSession < baseTextTokens))
+    ) {
+      return deny("budget_unverified", "session_bounds_below_baseline");
+    }
+    // OpenAI text is only priced as a flat per-session overhead. A declared
+    // text-token bound above the fixed range has no rate, so refuse it rather
+    // than silently ignoring it (SIP layer refuses the same).
+    if (
+      provider === "openai_realtime" &&
+      maxContextTextTokensPerSession !== undefined &&
+      (!isPositiveFiniteNumber(maxContextTextTokensPerSession) ||
+        !isPositiveFiniteNumber(baseTextTokens) ||
+        maxContextTextTokensPerSession > baseTextTokens)
+    ) {
+      return deny(
+        "budget_unverified",
+        "openai_text_tokens_exceed_fixed_overhead_range",
+      );
+    }
+    const unitRate = computeProviderUnitUsd({
+      provider,
+      pricing,
+      audioInputMaxSecondsPerUnit,
+      audioOutputMaxSecondsPerUnit,
+      maxContextTextTokensPerSession:
+        provider === "gemini_live"
+          ? maxContextTextTokensPerSession
+          : baseTextTokens,
+    });
+    if (!unitRate.ok) {
+      return deny("budget_unverified", unitRate.detail_code);
+    }
+    const unit =
+      durationSeconds / EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds;
+    const sessionUsd =
+      unit >= 1
+        ? unit * unitRate.usd
+        : unit * unitRate.audioUsd + unitRate.fixedPerSessionUsd;
+    totalUnits += unit;
+    providerSessionsUsd += sessionUsd;
+  }
+  let ttsUsd = 0;
+  if (ttsCharsTotal > 0) {
+    const tts = computeTtsUsd({ ttsCharsTotal, pricing });
+    if (!tts.ok) {
+      return deny("budget_unverified", tts.detail_code);
+    }
+    ttsUsd = tts.usd;
+  }
+  const extraQuotaUsd = extraQuotaUsdMicros / 1_000_000;
+  const totalUsd = roundUsd(
+    jobCompute.usd + providerSessionsUsd + ttsUsd + extraQuotaUsd,
+  );
+  const estimatedUsdMicros = Math.round(totalUsd * 1_000_000);
+  const breakdownUsdMicros = {
+    cloudRunJobComputeUsdMicros: Math.round(
+      roundUsd(jobCompute.usd) * 1_000_000,
+    ),
+    providerSessionsUsdMicros: Math.round(
+      roundUsd(providerSessionsUsd) * 1_000_000,
+    ),
+    ttsSynthesisUsdMicros: Math.round(roundUsd(ttsUsd) * 1_000_000),
+    extraQuotaUsdMicros,
+  };
+  if (estimatedUsdMicros > maxBudgetUsdMicros) {
+    return deny("budget_exhausted", "worst_case_exceeds_cap", {
+      sessions: sessions.length,
+      costUnits: totalUnits,
+      estimatedUsdMicros,
+      shortfallUsdMicros: estimatedUsdMicros - maxBudgetUsdMicros,
+      breakdownUsdMicros,
+    });
+  }
+  return {
+    ok: true,
+    liveAuthorized: false,
+    livePasses: 0,
+    reservable: false,
+    reason: null,
+    pricing_version: pricing.pricing_version ?? "custom",
+    provider,
+    sessions: sessions.length,
+    costUnits: totalUnits,
+    estimatedUsdMicros,
+    shortfallUsdMicros: 0,
+    breakdownUsdMicros,
+  };
+}
+
+function calculateRunBudget(
+  {
+    cases,
+    dry_run = true,
+    provider = "gemini_live",
+    includes_tts = false,
+    job_vcpu = 1,
+    job_memory_gib = 1,
+    job_max_seconds = EXECUTION_ENVELOPE.taskTimeoutSeconds,
+    pricing = CONSERVATIVE_PRICING_SCHEDULE,
+    prepared_budget,
+    max_budget_usd = MAX_DISPATCH_BUDGET_USD,
+  },
+  withReadonlyProbe,
+) {
   if (!Array.isArray(cases) || cases.length === 0) {
     return {
       ok: false,
@@ -153,14 +535,14 @@ export function reserveRunBudget({
       max_budget_usd,
     };
   }
+  const jobCompute = computeJobComputeUsd({
+    jobVcpu: job_vcpu,
+    jobMemoryGib: job_memory_gib,
+    jobMaxSeconds: job_max_seconds,
+    pricing,
+  });
   if (
-    !pricing ||
-    !isPositiveFiniteNumber(pricing.cloud_run_job_vcpu_second_usd) ||
-    !isPositiveFiniteNumber(pricing.cloud_run_job_gib_second_usd) ||
-    !isPositiveFiniteNumber(job_vcpu) ||
-    !isPositiveFiniteNumber(job_memory_gib) ||
-    !isPositiveFiniteNumber(job_max_seconds) ||
-    job_max_seconds > EXECUTION_ENVELOPE.taskTimeoutSeconds ||
+    !jobCompute.ok ||
     !isPositiveFiniteNumber(max_budget_usd) ||
     max_budget_usd > MAX_DISPATCH_BUDGET_USD
   ) {
@@ -173,10 +555,7 @@ export function reserveRunBudget({
     };
   }
 
-  const jobComputeUsd =
-    job_max_seconds *
-    (job_vcpu * pricing.cloud_run_job_vcpu_second_usd +
-      job_memory_gib * pricing.cloud_run_job_gib_second_usd);
+  const jobComputeUsd = jobCompute.usd;
 
   if (dry_run === true) {
     const reservedUsd = roundUsd(jobComputeUsd);
@@ -225,8 +604,8 @@ export function reserveRunBudget({
   }
   const geoUsd = geo ? prepared_budget.geo_quota_usd : 0;
 
-  // Live provider session count includes reconnects AND Gemini's separate
-  // confirmation-judgment connections (see plannedProviderSessionsForCase).
+  // Live provider session count includes reconnects AND the separate
+  // connections for confirmation answers (see plannedProviderSessionsForCase).
   // VA-A01 shares the formal main() boot/session trace when combined with other
   // live-session cases, or consumes 1 session when dispatched standalone.
   // Cost units scale linearly by each connection's max duration vs the 60s
@@ -242,9 +621,14 @@ export function reserveRunBudget({
       EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
     );
   }
+  if (withReadonlyProbe)
+    plannedSessionDurations.push(
+      EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    );
   const plannedSessions = plannedSessionDurations.length;
   const plannedSessionCostUnits = plannedSessionDurations.reduce(
-    (sum, sec) => sum + sec / EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
+    (sum, sec) =>
+      sum + sec / EXECUTION_ENVELOPE.perCaseProviderSessionMaxSeconds,
     0,
   );
 
@@ -260,98 +644,37 @@ export function reserveRunBudget({
     };
   }
 
-  let perSessionUsd = 0;
-  if (provider === "gemini_live") {
-    const requiredRates = [
-      pricing.gemini_live_audio_input_tokens_per_second,
-      pricing.gemini_live_audio_output_tokens_per_second,
-      pricing.gemini_live_max_context_text_tokens_per_session,
-      pricing.gemini_live_audio_input_usd_per_million_tokens,
-      pricing.gemini_live_audio_output_usd_per_million_tokens,
-      pricing.gemini_live_text_input_usd_per_million_tokens,
-      pricing.gemini_live_text_output_usd_per_million_tokens,
-    ];
-    if (!requiredRates.every(isPositiveFiniteNumber)) {
-      return {
-        ok: false,
-        reason: "budget_unverified",
-        detail_code: "missing_gemini_pricing",
-        reserved_usd: null,
-        max_budget_usd,
-      };
-    }
-    const audioInTokens =
-      EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds *
-      pricing.gemini_live_audio_input_tokens_per_second;
-    const audioOutTokens =
-      EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds *
-      pricing.gemini_live_audio_output_tokens_per_second;
-    const textTokens = pricing.gemini_live_max_context_text_tokens_per_session;
-    perSessionUsd =
-      (audioInTokens / 1_000_000) *
-        pricing.gemini_live_audio_input_usd_per_million_tokens +
-      (audioOutTokens / 1_000_000) *
-        pricing.gemini_live_audio_output_usd_per_million_tokens +
-      (textTokens / 1_000_000) *
-        pricing.gemini_live_text_input_usd_per_million_tokens +
-      (textTokens / 1_000_000) *
-        pricing.gemini_live_text_output_usd_per_million_tokens;
-  } else if (provider === "openai_realtime") {
-    if (
-      !isPositiveFiniteNumber(
-        pricing.openai_realtime_audio_input_usd_per_minute,
-      ) ||
-      !isPositiveFiniteNumber(
-        pricing.openai_realtime_audio_output_usd_per_minute,
-      ) ||
-      !isNonNegativeFiniteNumber(
-        pricing.openai_realtime_text_overhead_usd_per_session,
-      )
-    ) {
-      return {
-        ok: false,
-        reason: "budget_unverified",
-        detail_code: "missing_openai_pricing",
-        reserved_usd: null,
-        max_budget_usd,
-      };
-    }
-    const audioInMin =
-      EXECUTION_ENVELOPE.perCaseSyntheticCallerAudioMaxSeconds / 60;
-    const audioOutMin =
-      EXECUTION_ENVELOPE.perCaseProviderOutputAudioMaxSeconds / 60;
-    perSessionUsd =
-      audioInMin * pricing.openai_realtime_audio_input_usd_per_minute +
-      audioOutMin * pricing.openai_realtime_audio_output_usd_per_minute +
-      pricing.openai_realtime_text_overhead_usd_per_session;
-  } else {
+  const unitRate = computeProviderUnitUsd({ provider, pricing });
+  if (!unitRate.ok) {
     return {
       ok: false,
       reason: "budget_unverified",
-      detail_code: "unknown_provider_pricing",
+      detail_code: unitRate.detail_code,
       reserved_usd: null,
       max_budget_usd,
     };
   }
+  const perSessionUsd = unitRate.usd;
 
   let ttsUsd = 0;
   if (includes_tts) {
-    if (
-      !isPositiveFiniteNumber(pricing.cloud_tts_usd_per_million_chars) ||
-      !isPositiveFiniteNumber(pricing.cloud_tts_max_chars_per_case)
-    ) {
+    const ttsCases =
+      cases.filter((id) => LIVE_SESSION_CASE_IDS.has(id)).length +
+      (withReadonlyProbe ? 1 : 0);
+    const tts = computeTtsUsd({
+      ttsCharsTotal: ttsCases * pricing.cloud_tts_max_chars_per_case,
+      pricing,
+    });
+    if (!tts.ok) {
       return {
         ok: false,
         reason: "budget_unverified",
-        detail_code: "missing_tts_pricing",
+        detail_code: tts.detail_code,
         reserved_usd: null,
         max_budget_usd,
       };
     }
-    const ttsCases = cases.filter((id) => LIVE_SESSION_CASE_IDS.has(id)).length;
-    ttsUsd =
-      ((ttsCases * pricing.cloud_tts_max_chars_per_case) / 1_000_000) *
-      pricing.cloud_tts_usd_per_million_chars;
+    ttsUsd = tts.usd;
   }
 
   const providerSessionsUsd = plannedSessionCostUnits * perSessionUsd;

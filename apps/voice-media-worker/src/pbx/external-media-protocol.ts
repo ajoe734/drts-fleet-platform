@@ -105,6 +105,12 @@ export function parseMediaStartFrame(text: string): ParsedMediaStart | null {
   return { connectionId, channel, format, optimalFrameSize, ptimeMs };
 }
 
+/** chan_websocket sends this advisory on the bridged leg. Keep only
+ * the channel for correlation. The digit is never carrier evidence. */
+export function dtmfEndChannelId(text: string): string | undefined {
+  return /^DTMF_END digit:[0-9A-D*#] channel_id:([!-~]+)$/.exec(text)?.[1];
+}
+
 export function isMediaXon(text: string): boolean {
   return text.trim() === MEDIA_XON;
 }

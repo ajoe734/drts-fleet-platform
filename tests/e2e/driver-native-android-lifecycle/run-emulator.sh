@@ -266,7 +266,16 @@ note_queue() { # label
   fact --arg label "$1" --argjson rows "$rows" '{fact: "queue"} + $ARGS.named'
 }
 is_queued_from_here() {
-  read_queue | jq -e --argjson lng "$LNG" 'any(.[]; (.lng - $lng | fabs) < 0.0006)'
+  read_queue | jq -e --argjson lat "$LAT" --argjson lng "$LNG" '
+    ($lat | type == "number" and isfinite) and ($lng | type == "number" and isfinite) and
+    any(.[];
+      (.eventId | type == "string" and length > 0) and
+      (.lat | type == "number" and isfinite) and
+      (.lng | type == "number" and isfinite) and
+      ((.lat - $lat | fabs) < 0.0006) and
+      ((.lng - $lng | fabs) < 0.0006)
+    )
+  '
 }
 move_and_queue() {
   move

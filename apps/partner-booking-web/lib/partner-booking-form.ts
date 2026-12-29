@@ -881,6 +881,15 @@ export function isPartnerBookingDraftReady(params: {
   );
 }
 
+/** Coordinates belong only to the address that was actually selected. */
+export function matchingPartnerMapAddress(
+  point: AddressPayload | null,
+  text: string,
+): AddressPayload | null {
+  const normalized = text.trim();
+  return normalized && point?.address?.trim() === normalized ? point : null;
+}
+
 export function getPartnerMapSubmitGate(params: {
   draft: Pick<PartnerBookingDraftValues, "pickupAddress" | "dropoffAddress">;
   pickup: AddressPayload | null;
@@ -906,9 +915,16 @@ export function getPartnerMapSubmitGate(params: {
   ) {
     return { blocking: true, code: "coordinates_required" };
   }
+  const providerUnavailable = params.providerState?.available === false;
+  const pickup = providerUnavailable
+    ? params.pickup
+    : matchingPartnerMapAddress(params.pickup, params.draft.pickupAddress);
+  const dropoff = providerUnavailable
+    ? params.dropoff
+    : matchingPartnerMapAddress(params.dropoff, params.draft.dropoffAddress);
   const baseGate = evaluateAddressSubmitGate({
-    pickup: params.pickup,
-    dropoff: params.dropoff,
+    pickup,
+    dropoff,
     serviceability: params.serviceability,
     ...(params.providerState === undefined
       ? {}
@@ -917,13 +933,23 @@ export function getPartnerMapSubmitGate(params: {
 
   if (
     baseGate.code === "coordinates_required" &&
-    params.providerState &&
-    !params.providerState.available &&
+    providerUnavailable &&
     hasTextAddressFallback(params.draft)
   ) {
     return {
       blocking: false,
       code: "dispatch_manual_review_required",
+    };
+  }
+
+  if (
+    !baseGate.blocking &&
+    providerUnavailable &&
+    !hasTextAddressFallback(params.draft)
+  ) {
+    return {
+      blocking: true,
+      code: "coordinates_required",
     };
   }
 

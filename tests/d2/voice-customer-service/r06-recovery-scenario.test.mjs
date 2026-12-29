@@ -2226,16 +2226,16 @@ test("VA-R06 Gap 4: budget counts Gemini confirmation-judgment connections, reje
     assert.ok(res.reserved_usd <= 5.0);
   }
 
-  // OpenAI Realtime stays at 8 sessions for all 8 cases.
+  // OpenAI Realtime transcribes each answer on a connection of its own.
   const allOpenai = reserveRunBudget({
     cases: [...D2_CASE_IDS],
     dry_run: false,
     provider: "openai_realtime",
     includes_tts: true,
   });
-  assert.equal(allOpenai.ok, true);
-  assert.equal(allOpenai.planned_provider_sessions, 8);
-  assert.ok(allOpenai.reserved_usd <= 5.0);
+  assert.equal(allOpenai.ok, false);
+  assert.equal(allOpenai.detail_code, "session_count_exceeds_envelope");
+  assert.equal(allOpenai.planned_provider_sessions, 17);
 });
 
 test("VA-R06 Gap 5: non-existent STALE_GENERATION / VOICE_GENERATION_STALE codes are ignored and subcheck stays honest fail", () => {

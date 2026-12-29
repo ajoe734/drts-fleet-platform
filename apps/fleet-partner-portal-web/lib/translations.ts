@@ -285,7 +285,7 @@ const en: Dict = {
   "referral.nav.statements": "Statements",
 
   "dashboard.title": "Fleet Operations Overview",
-  "dashboard.subtitle": "Metro Fleet · Jun 2026 · METRO_FLEET",
+  "dashboard.subtitle": "Fleet {fleetPartnerId} · Period: {period}",
   "dashboard.recruit": "Recruit drivers",
   "dashboard.attention": "Needs your attention",
   "dashboard.attentionSub":
@@ -652,6 +652,7 @@ const en: Dict = {
   "table.status": "Status",
   "table.serviceEligibility": "Service eligibility",
   "table.vehicleEligibility": "Vehicle eligibility",
+  "table.noData": "No data",
   "table.trips30d": "Trips (30d)",
   "table.rating": "Rating",
   "table.plate": "Plate",
@@ -1299,7 +1300,7 @@ const zh: Dict = {
   "error.unknown": "unknown",
 
   "dashboard.title": "車行營運總覽",
-  "dashboard.subtitle": "大都會車隊 · 2026 年 6 月 · METRO_FLEET",
+  "dashboard.subtitle": "車行 {fleetPartnerId} · 期別: {period}",
   "dashboard.recruit": "招募司機",
   "dashboard.attention": "需要您處理",
   "dashboard.attentionSub": "文件缺件 → 品質責任 → 訓練落後",
@@ -1621,6 +1622,7 @@ const zh: Dict = {
   "table.status": "狀態",
   "table.serviceEligibility": "可接服務",
   "table.vehicleEligibility": "可接服務",
+  "table.noData": "無資料",
   "table.trips30d": "30 天趟次",
   "table.rating": "評分",
   "table.plate": "車牌",

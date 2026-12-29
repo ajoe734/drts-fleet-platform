@@ -4469,6 +4469,84 @@ describe("R5 tracking decision matrix (6 triggers x 4 task states x 3 shift resu
     ]);
   });
 
+  it("F3: passes requestPermissions through syncTaskHeartbeat for active tasks", async () => {
+    const { reconcileDriverTracking } =
+      await import("../../lib/driver-availability-tracking");
+    const task = {
+      taskId: "task-f3-reconcile",
+      driverId: "driver-1",
+      vehicleId: "veh-1",
+      status: "on_trip",
+    };
+    const recorded: Array<{ trigger: string; options: unknown }> = [];
+    const deps = {
+      getActiveWorkState: () => null,
+      getActiveTaskId: () => null,
+      getMutationEpoch: () => 0,
+      stopHeartbeat: vi.fn(async () => undefined),
+      syncOnlineAvailableHeartbeat: vi.fn(async () => ({
+        status: "idle" as const,
+        message: null,
+        latestUpdate: null,
+      })),
+      syncTaskHeartbeat: vi.fn(
+        async (_assignment: unknown, options?: unknown) => {
+          recorded.push({ trigger: currentTrigger, options });
+          return {
+            status: "active" as const,
+            message: null,
+            latestUpdate: null,
+          };
+        },
+      ),
+    };
+    let currentTrigger = "";
+
+    for (const trigger of [
+      "startup",
+      "foreground",
+      "periodic",
+      "trip_end",
+      "clock_out",
+    ] as const) {
+      currentTrigger = trigger;
+      await reconcileDriverTracking({
+        trigger,
+        listTasks: async () => [task],
+        deps,
+      });
+    }
+    for (const trigger of ["clock_in", "shift_refresh"] as const) {
+      currentTrigger = trigger;
+      await reconcileDriverTracking({
+        trigger,
+        listTasks: async () => [task],
+        deps,
+      });
+    }
+    currentTrigger = "shift_refresh_silent";
+    await reconcileDriverTracking({
+      trigger: "shift_refresh",
+      requestPermissions: false,
+      listTasks: async () => [task],
+      deps,
+    });
+
+    expect(recorded).toEqual([
+      { trigger: "startup", options: { requestPermissions: false } },
+      { trigger: "foreground", options: { requestPermissions: false } },
+      { trigger: "periodic", options: { requestPermissions: false } },
+      { trigger: "trip_end", options: { requestPermissions: false } },
+      { trigger: "clock_out", options: { requestPermissions: false } },
+      { trigger: "clock_in", options: { requestPermissions: true } },
+      { trigger: "shift_refresh", options: { requestPermissions: true } },
+      {
+        trigger: "shift_refresh_silent",
+        options: { requestPermissions: false },
+      },
+    ]);
+  });
+
   it("R9 N2 (60s Android permission-screen loop): on shift without task and missing background permission prompts 0 times", async () => {
     vi.useFakeTimers();
     let bgRequests = 0;
@@ -4661,4 +4739,568 @@ describe("R5 tracking decision matrix (6 triggers x 4 task states x 3 shift resu
     expect(heartbeatState(heartbeat)).toBe("available/null");
     expect(nativeState.osUpdatesRunning).toBe(true);
   });
+});
+
+/**
+ * The real screens and the real API client talk to a stand-in for the driver
+ * HTTP API that keeps one status per task, completes a task once and answers a
+ * repeated request id with the same result.
+ */
+describe("trip completion that the server finished but the phone never heard about", () => {
+  const PENDING_KEY = "drts.driver.pendingTaskCompletion";
+  const QUEUED_ON_TRIP = "完單資料待送出";
+  const QUEUED_ON_JOBS = "完單資料等待上傳";
+  const FINISHED = "行程已完成";
+  // The first case also loads the three screens and the real client.
+  const JOURNEY_TIMEOUT_MS = 60_000;
+  const NEXT_ACTION: Record<string, string> = {
+    pending_acceptance: "accept",
+    accepted: "depart",
+    enroute_pickup: "arrived_pickup",
+    arrived_pickup: "start",
+    on_trip: "complete",
+  };
+  const RESULT: Record<string, string> = {
+    accept: "accepted",
+    depart: "enroute_pickup",
+    arrived_pickup: "arrived_pickup",
+    start: "on_trip",
+    complete: "completed",
+  };
+
+  type ReplyMode = "deliver" | "lose" | "hold";
+
+  function createDriverServer(initial: Record<string, string>) {
+    const tasks = new Map(
+      Object.entries(initial).map(([taskId, status]) => [
+        taskId,
+        makeTask(taskId, status),
+      ]),
+    );
+    const answered = new Map<string, Record<string, unknown>>();
+    const server = {
+      online: true,
+      completeReply: "deliver" as ReplyMode,
+      heldReplies: [] as Array<{ deliver(): void; lose(): void }>,
+      /** Every completion request the phone tried to send. */
+      sent: [] as Array<{ taskId: string; requestId: string; body: string }>,
+      /** Stored completion at the moment each request left the phone. */
+      storedWhenSent: [] as Array<string | null>,
+      /** Completions the server actually carried out. */
+      completions: [] as string[],
+      statusOf: (taskId: string) => tasks.get(taskId)!.status,
+    };
+    const refresh = () => ({
+      generatedAt: new Date().toISOString(),
+      staleAfterMs: 5_000,
+      dataFreshness: "fresh",
+      source: "live",
+    });
+    const record = (taskId: string): Record<string, unknown> => {
+      const task = tasks.get(taskId)!;
+      const next = NEXT_ACTION[String(task.status)];
+      return {
+        ...task,
+        availableActions: next
+          ? [{ action: next, enabled: true, riskLevel: "low" }]
+          : [],
+      };
+    };
+    const view = (taskId: string) => {
+      const task = record(taskId);
+      return {
+        taskId,
+        orderId: task.orderId,
+        orderDomain: "owned",
+        sourcePlatform: "drts",
+        platformDisplayName: "DRTS",
+        externalOrderId: null,
+        nativeStatus: null,
+        localStatus: task.status,
+        driverActionState:
+          task.status === "completed" ? "completed" : "in_progress",
+        allowedActions: NEXT_ACTION[String(task.status)]
+          ? [NEXT_ACTION[String(task.status)]]
+          : [],
+        availableActions: task.availableActions,
+        routeLocked: false,
+        fareAuthority: "drts",
+        settlementAuthority: "drts",
+        driverPayoutAuthority: "drts",
+        requiresManualFallback: false,
+        requiresReauth: false,
+        syncIssueSummary: null,
+        blockingReason: null,
+        pickupSummary: "A",
+        dropoffSummary: "B",
+        orderSummary: null,
+        deadlineAt: null,
+        updatedAt: task.updatedAt,
+      };
+    };
+    const reply = (data: unknown) =>
+      new Response(JSON.stringify({ status: "success", data }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    const refuse = (status: number, code: string) =>
+      new Response(JSON.stringify({ error: { code, message: code } }), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+    const networkFailure = () => new TypeError("Network request failed");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: unknown, init: RequestInit = {}) => {
+        const path = new URL(String(input)).pathname;
+        const action =
+          init.method === "POST"
+            ? /^\/api\/driver\/tasks\/([^/]+)\/([^/]+)$/.exec(path)
+            : null;
+        const requestId = String(
+          new Headers(init.headers).get("Idempotency-Key"),
+        );
+        if (action?.[2] === "complete") {
+          server.sent.push({
+            taskId: action[1]!,
+            requestId,
+            body: String(init.body),
+          });
+          server.storedWhenSent.push(
+            nativeState.storage.get(PENDING_KEY) ?? null,
+          );
+        }
+        if (!server.online) throw networkFailure();
+
+        if (action) {
+          const [, taskId, verb] = action as unknown as [
+            string,
+            string,
+            string,
+          ];
+          if (verb !== "complete" || !answered.has(requestId)) {
+            const task = tasks.get(taskId)!;
+            if (task.status === "completed") {
+              return refuse(409, "TASK_ALREADY_COMPLETED");
+            }
+            if (NEXT_ACTION[String(task.status)] !== verb) {
+              return refuse(400, "TASK_NOT_ACTIVE");
+            }
+            task.status = RESULT[verb]!;
+            if (verb !== "complete") return reply(record(taskId));
+            task.completedAt = new Date().toISOString();
+            server.completions.push(taskId);
+            answered.set(requestId, record(taskId));
+          }
+          if (server.completeReply === "lose") throw networkFailure();
+          if (server.completeReply === "hold") {
+            return new Promise<Response>((resolve, reject) => {
+              server.heldReplies.push({
+                deliver: () => resolve(reply(answered.get(requestId))),
+                lose: () => reject(networkFailure()),
+              });
+            });
+          }
+          return reply(answered.get(requestId));
+        }
+
+        if (path.endsWith("/order")) {
+          return reply(makeOrder(String(record(path.split("/")[4]!).orderId)));
+        }
+        if (path === "/api/driver/tasks") {
+          return reply({
+            items: [...tasks.keys()].map(record),
+            refresh: refresh(),
+          });
+        }
+        if (path === "/api/driver/task-views") {
+          return reply({
+            items: [...tasks.keys()].map(view),
+            refresh: refresh(),
+          });
+        }
+        if (path === "/api/shift-attendance/shifts") {
+          return reply(nativeState.shiftsResponse);
+        }
+        if (path === "/api/shift-attendance/clock-in") {
+          return reply(await clockInMock());
+        }
+        if (path === "/api/shift-attendance/clock-out") {
+          return reply(await clockOutMock());
+        }
+        if (path.startsWith("/api/platform-presence")) {
+          return reply({ presences: [], matchingSuppressions: [] });
+        }
+        if (path.startsWith("/api/admin/flags/")) {
+          return reply({ key: "driver-app.tasks", enabled: true });
+        }
+        return reply([]);
+      }),
+    );
+    return server;
+  }
+
+  async function advance(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+      await flushQueue();
+    });
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        await flushQueue();
+      });
+    }
+  }
+
+  async function open(page: "shift" | "trip" | "jobs", taskId?: string) {
+    nativeState.params = taskId ? { taskId } : {};
+    const { DriverLocaleProvider } =
+      await import("../../lib/driver-locale-context");
+    const { default: Screen } =
+      page === "shift"
+        ? await import("../../app/shift")
+        : page === "trip"
+          ? await import("../../app/trip")
+          : await import("../../app/jobs");
+    let renderer!: MountedRenderer;
+    await act(async () => {
+      renderer = create(
+        React.createElement(
+          DriverLocaleProvider,
+          null,
+          React.createElement(Screen as React.ComponentType),
+        ),
+      ) as unknown as MountedRenderer;
+      mountedRenderers.push(renderer);
+      await flushQueue();
+    });
+    await advance(0);
+    return renderer;
+  }
+
+  function close(renderer: MountedRenderer) {
+    act(() => renderer.unmount());
+    mountedRenderers.splice(mountedRenderers.indexOf(renderer), 1);
+  }
+
+  async function switchTrip(renderer: MountedRenderer, taskId: string) {
+    nativeState.params = { taskId };
+    const { DriverLocaleProvider } =
+      await import("../../lib/driver-locale-context");
+    const { default: TripScreen } = await import("../../app/trip");
+    await act(async () => {
+      (renderer as MountedRenderer & { update(e: unknown): void }).update(
+        React.createElement(
+          DriverLocaleProvider,
+          null,
+          React.createElement(TripScreen),
+        ),
+      );
+      await flushQueue();
+    });
+    await advance(0);
+  }
+
+  async function tap(renderer: MountedRenderer, label: string) {
+    const button = findButtonByText(renderer, label);
+    expect(button, `button "${label}" in: ${textOf(renderer)}`).toBeDefined();
+    expect(button!.props.disabled, `button "${label}"`).toBeFalsy();
+    await act(async () => {
+      (button!.props.onPress as () => void)();
+      await flushQueue();
+    });
+    await advance(0);
+  }
+
+  async function completeTrip(renderer: MountedRenderer) {
+    await tap(renderer, "完成行程");
+    await tap(renderer, "確認完成");
+  }
+
+  const textOf = (renderer: MountedRenderer) =>
+    renderer.root
+      .findAll((node) => node.type === "Text")
+      .map((node) => node.children?.join("") ?? "")
+      .join("|");
+
+  const stored = () => {
+    const raw = nativeState.storage.get(PENDING_KEY);
+    return raw
+      ? (JSON.parse(raw) as { taskId: string; requestId: string })
+      : null;
+  };
+
+  let fixtureClient: Record<string, unknown>;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.parse("2026-12-25T12:00:00.000Z"));
+    // These screens use the real client. Its replacement above is put back
+    // afterwards.
+    fixtureClient = { ...(await import("@/lib/api-client")) };
+    vi.resetModules();
+    vi.doMock("@/lib/api-client", () =>
+      vi.importActual<Record<string, unknown>>("@/lib/api-client"),
+    );
+    nativeState.storage.set(
+      "drts.driver.session",
+      JSON.stringify({
+        accessToken: "access-1",
+        refreshToken: "refresh-1",
+        driverId: nativeState.driverId,
+        deviceId: "device-1",
+        bindingId: "binding-1",
+      }),
+    );
+    const { initializeDriverIdentity } = await import("../../lib/api-client");
+    await initializeDriverIdentity();
+  }, JOURNEY_TIMEOUT_MS);
+
+  afterEach(() => {
+    vi.doMock("@/lib/api-client", () => fixtureClient);
+    vi.unstubAllGlobals();
+  });
+
+  it("ignores a tracking retry when refresh signs out the driver before the trip screen clears", async () => {
+    createDriverServer({ T1: "on_trip" });
+    const driver = await import("@/lib/api-client");
+    const heartbeat = await import("../../lib/driver-location-heartbeat");
+    getForegroundPermissionsAsync.mockResolvedValue({ granted: false });
+    requestForegroundPermissionsAsync.mockResolvedValue({ granted: false });
+    const trip = await open("trip", "T1");
+    const retry = findButtonByText(trip, "重試追蹤");
+    expect(retry).toBeDefined();
+    expect(retry!.props.disabled).toBeFalsy();
+
+    const refreshStarted = deferred<void>();
+    const rejectRefresh = deferred<void>();
+    const readingSos = deferred<void>();
+    const releaseSos = deferred<void>();
+    const unauthorized = (code: string) =>
+      new Response(JSON.stringify({ error: { code, message: code } }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
+    const serve = fetch;
+    vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+      const path = new URL(input).pathname;
+      if (path === "/api/driver/tasks") return unauthorized("JWT_INVALID");
+      if (path === "/api/auth/driver/device/refresh") {
+        refreshStarted.resolve();
+        await rejectRefresh.promise;
+        return unauthorized("DRIVER_DEVICE_REFRESH_INVALID");
+      }
+      return serve(input, init);
+    });
+    const read = driver.driverStorage.getItemAsync;
+    const storage = vi
+      .spyOn(driver.driverStorage, "getItemAsync")
+      .mockImplementation(async (key) => {
+        if (key === "drts.driver.sos.activeCase") {
+          readingSos.resolve();
+          await releaseSos.promise;
+        }
+        return read(key);
+      });
+
+    const t = Date.now();
+    vi.setSystemTime(t + 1_000);
+    const tasks = expect(
+      driver.getDriverClient().listDriverTasks(),
+    ).rejects.toThrow();
+    await refreshStarted.promise;
+    expect(driver.isDriverIdentityProvisioned()).toBe(true);
+    getForegroundPermissionsAsync.mockResolvedValue({ granted: true });
+    try {
+      vi.setSystemTime(t + 1_010);
+      await act(async () => {
+        (retry!.props.onPress as () => void)();
+        rejectRefresh.resolve();
+        await readingSos.promise;
+        await flushQueue();
+      });
+      await advance(0);
+      expect(driver.isDriverIdentityProvisioned()).toBe(false);
+      expect.soft(heartbeat.getTrackedOrPendingDriverHeartbeatTaskId()).toBeNull();
+      expect.soft(nativeState.osUpdatesRunning).toBe(false);
+      expect.soft(watchPositionAsync).not.toHaveBeenCalled();
+      expect.soft(startLocationUpdatesAsync).not.toHaveBeenCalled();
+      expect.soft(getLastKnownPositionAsync).not.toHaveBeenCalled();
+    } finally {
+      vi.setSystemTime(t + 1_050);
+      await act(async () => {
+        releaseSos.resolve();
+        await tasks;
+      });
+      storage.mockRestore();
+    }
+    expect(nativeState.osUpdatesRunning).toBe(false);
+    close(trip);
+  });
+
+  it.each([
+    ["the request never left the phone", "offline", 3],
+    ["the reply was lost and the page stays open", "reply-lost", 1],
+    ["the page was closed before the reply was lost", "reopened", 1],
+  ])(
+    "clock-in to clock-out by button when %s",
+    async (_case, mode, expectedRequests) => {
+      const server = createDriverServer({ T1: "pending_acceptance" });
+
+      const clockIn = await open("shift");
+      await tap(clockIn, "上線打卡");
+      expect(nativeState.shiftsResponse[0]?.status).toBe("active");
+      close(clockIn);
+
+      let trip = await open("trip", "T1");
+      for (const [label, status] of [
+        ["接受任務", "accepted"],
+        ["前往接送點", "enroute_pickup"],
+        ["抵達上車點", "arrived_pickup"],
+        ["開始行程", "on_trip"],
+      ] as const) {
+        await tap(trip, label);
+        expect(server.statusOf("T1")).toBe(status);
+        await advance(500);
+      }
+      expect(stored()).toBeNull();
+
+      if (mode === "offline") server.online = false;
+      else server.completeReply = mode === "reopened" ? "hold" : "lose";
+      await completeTrip(trip);
+
+      // Before the send the completion was on the phone under its request id.
+      const { requestId, body } = server.sent[0]!;
+      for (const saved of server.storedWhenSent) {
+        expect(JSON.parse(saved!)).toMatchObject({
+          taskId: "T1",
+          requestId,
+          command: JSON.parse(body),
+        });
+      }
+
+      if (mode === "offline") {
+        expect(server.completions).toEqual([]);
+        expect(stored()).toMatchObject({ taskId: "T1", requestId });
+        await advance(1_050);
+        expect(stored()).toMatchObject({ taskId: "T1", requestId });
+        server.online = true;
+        await advance(2_200);
+      }
+      if (mode === "reopened") {
+        close(trip);
+        server.heldReplies[0]!.lose();
+        await advance(0);
+        expect(server.completions).toEqual(["T1"]);
+        expect(stored()).toMatchObject({ taskId: "T1", requestId });
+        trip = await open("trip", "T1");
+      }
+
+      // The first read that shows the trip completed settles it. For a lost
+      // reply this happens without waiting for the next three-second refresh.
+      expect(server.completions).toEqual(["T1"]);
+      expect(stored()).toBeNull();
+      expect(textOf(trip)).toContain(FINISHED);
+      expect(textOf(trip)).not.toContain(QUEUED_ON_TRIP);
+
+      await advance(65_000);
+      expect(server.sent).toHaveLength(expectedRequests);
+      expect(new Set(server.sent.map((item) => item.requestId)).size).toBe(1);
+      expect(new Set(server.sent.map((item) => item.body)).size).toBe(1);
+      expect(server.completions).toEqual(["T1"]);
+      expect(textOf(trip)).not.toContain(QUEUED_ON_TRIP);
+      close(trip);
+
+      const jobs = await open("jobs");
+      expect(textOf(jobs)).toContain("T1");
+      expect(textOf(jobs)).not.toContain(QUEUED_ON_JOBS);
+      close(jobs);
+
+      trip = await open("trip", "T1");
+      expect(textOf(trip)).toContain(FINISHED);
+      expect(textOf(trip)).not.toContain(QUEUED_ON_TRIP);
+      close(trip);
+
+      const clockOut = await open("shift");
+      await tap(clockOut, "下線打卡");
+      expect(nativeState.shiftsResponse[0]?.status).toBe("completed");
+      expect(stored()).toBeNull();
+      expect(server.sent).toHaveLength(expectedRequests);
+    },
+    JOURNEY_TIMEOUT_MS,
+  );
+
+  it(
+    "the job list settles it when the driver never returns to the trip",
+    async () => {
+      const server = createDriverServer({ T1: "on_trip" });
+      server.completeReply = "hold";
+      const trip = await open("trip", "T1");
+      await completeTrip(trip);
+      close(trip);
+      server.heldReplies[0]!.lose();
+      await advance(0);
+      expect(stored()).toMatchObject({ taskId: "T1" });
+
+      const jobs = await open("jobs");
+      expect(stored()).toBeNull();
+      expect(textOf(jobs)).not.toContain(QUEUED_ON_JOBS);
+      expect(server.sent).toHaveLength(1);
+      expect(server.completions).toEqual(["T1"]);
+    },
+    JOURNEY_TIMEOUT_MS,
+  );
+
+  it.each(["deliver", "lose"] as const)(
+    "switching to another trip while the first waits: a late reply (%s) leaves the second trip's completion alone",
+    async (lateReply) => {
+      const server = createDriverServer({ T1: "on_trip", T2: "on_trip" });
+      server.completeReply = "hold";
+      let trip = await open("trip", "T1");
+      await completeTrip(trip);
+      expect(stored()).toMatchObject({ taskId: "T1" });
+
+      // T2's page reads the same list, which shows T1 completed.
+      await switchTrip(trip, "T2");
+      expect(stored()).toBeNull();
+      expect(textOf(trip)).not.toContain(QUEUED_ON_TRIP);
+      close(trip);
+
+      // T2 is saved without a connection while T1's reply is still open.
+      trip = await open("trip", "T2");
+      server.online = false;
+      await completeTrip(trip);
+      const second = stored();
+      expect(second).toMatchObject({ taskId: "T2" });
+
+      server.heldReplies[0]![lateReply]();
+      await advance(0);
+      expect(stored()).toEqual(second);
+
+      // Reading T1 as completed again does not settle T2 either.
+      server.completeReply = "deliver";
+      close(trip);
+      server.online = true;
+      trip = await open("trip", "T1");
+      expect(textOf(trip)).toContain(FINISHED);
+      expect(textOf(trip)).not.toContain(QUEUED_ON_TRIP);
+      expect(stored()).toEqual(second);
+      expect(server.completions).toEqual(["T1"]);
+
+      // T2 goes out from its own page under the request id it was saved with.
+      await switchTrip(trip, "T2");
+      await advance(2_200);
+      expect(stored()).toBeNull();
+      expect(server.completions).toEqual(["T1", "T2"]);
+      expect(textOf(trip)).not.toContain(QUEUED_ON_TRIP);
+      const requestIdsOf = (taskId: string) =>
+        server.sent
+          .filter((item) => item.taskId === taskId)
+          .map((item) => item.requestId);
+      expect(requestIdsOf("T1")).toHaveLength(1);
+      expect(new Set(requestIdsOf("T2"))).toEqual(new Set([second!.requestId]));
+    },
+    JOURNEY_TIMEOUT_MS,
+  );
 });

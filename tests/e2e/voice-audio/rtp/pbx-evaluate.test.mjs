@@ -24,13 +24,19 @@ import { createSpeechGate } from "./production-voice.mjs";
 const START_US = 1_798_000_000_000_000;
 const FRAME_US = 20_000;
 const SILENCE = Buffer.alloc(160, 0xff);
-const inputs = [corpusInput("c02-confirm"), corpusInput("c04-correction")];
-const speech = inputs.map(({ ulaw }, index) => {
-  // Starts at the first frame that passes the worker's voice gate.
-  const start = index === 0 ? 2 : 1;
-  return Array.from({ length: 12 }, (_, frame) =>
-    ulaw.subarray((start + frame) * 160, (start + frame + 1) * 160),
+const inputs = [
+  corpusInput("c02-confirm-kokoro"),
+  corpusInput("c04-correction-kokoro"),
+];
+const speech = inputs.map(({ ulaw }) => {
+  const frames = Array.from({ length: ulaw.length / 160 }, (_, frame) =>
+    ulaw.subarray(frame * 160, (frame + 1) * 160),
   );
+  // Starts at the first frame that passes the worker's voice gate.
+  const gate = createSpeechGate();
+  const start = frames.findIndex((frame) => gate.assess(frame).speechCandidate);
+  assert.ok(start >= 0);
+  return frames.slice(start, start + 12);
 });
 const wavOf = (frames) => encodeWavPcm16(ulawToPcm16Le(Buffer.concat(frames)));
 
@@ -637,7 +643,7 @@ test("the UA refuses a WAV with a wrong sample rate before it places a call", ()
   const caller = fileURLToPath(new URL("scripted_caller.py", import.meta.url));
   const wav = fileURLToPath(
     new URL(
-      "../../../fixtures/voice-audio-e2e/seeds/c02-confirm.wav",
+      "../../../fixtures/voice-audio-e2e/seeds/c02-confirm-kokoro.wav",
       import.meta.url,
     ),
   );

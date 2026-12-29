@@ -1,5 +1,5 @@
 import { ok } from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { w7PostgresTarget, w7Version } from "./w7-local-postgres";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { expect, it, vi } from "vitest";
@@ -151,10 +151,9 @@ async function createOriginalTaxi(h: Journey) {
   };
 }
 
-it.skipIf(
-  !process.env.UV_BOOKING_TEST_DATABASE_URL ||
-    process.env.GITHUB_ACTIONS !== "true",
-)(
+const postgresTarget = w7PostgresTarget();
+
+it.skipIf(!postgresTarget)(
   "VA-B11: failed six-person wheelchair accessible_van preflight blocks cancellation and preserves the original taxi",
   async ({ task, onTestFinished }) => {
     const h = createJourneyHarness();
@@ -248,11 +247,7 @@ it.skipIf(
           {
             taskId: "VOICE-W7-REBOOK-PG-20261212-DEV-11",
             test: task.name,
-            sourceSha: execFileSync("git", ["rev-parse", "HEAD"], {
-              encoding: "utf8",
-            }).trim(),
-            workflowSha: process.env.GITHUB_SHA,
-            runId: process.env.GITHUB_RUN_ID,
+            ...w7Version(postgresTarget),
             database,
             keys,
             created,

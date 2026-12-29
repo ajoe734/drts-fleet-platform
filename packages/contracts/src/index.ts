@@ -4277,6 +4277,8 @@ export interface PartnerOrderProgressRecord {
 /** Additive normal GET response; general order records and writers stay unchanged. */
 export interface PartnerOrderReadRecord extends OwnedOrderRecord {
   progress: PartnerOrderProgressRecord;
+  /** Effective airport cancellation window, including the creation grace period. */
+  cancellationWindow?: import("./referral-channel").ReferralPassengerCancellationWindow;
 }
 
 /**
@@ -5977,6 +5979,8 @@ export interface ReimbursementBatchRecord {
   remittanceProofId: string | null;
   items: ReimbursementItemRecord[];
   approvedAt: string | null;
+  /** First approval only. Older batches can have an approval time without a reason. */
+  approvalReason?: string | null;
   paidAt: string | null;
   /**
    * Authoritative Q-ADM12 six-state workflow position. Separate from
@@ -6003,6 +6007,8 @@ export interface ReimbursementBatchRecord {
 
 export interface ApproveReimbursementBatchCommand {
   statementId: string;
+  /** Non-blank when provided. Legacy clients send only the statement ID. */
+  approvalReason?: string;
 }
 
 export interface MarkReimbursementPaidCommand {
@@ -7819,6 +7825,11 @@ export interface UpdatePlatformTenantSettingsCommand {
   name?: string;
   enabledModules?: PlatformTenantModule[];
   quotas?: Partial<PlatformTenantQuotaSummary>;
+  /** Original values for fields changed in an existing settings form. */
+  expectedSettings?: Pick<
+    UpdatePlatformTenantSettingsCommand,
+    "name" | "enabledModules" | "quotas"
+  >;
 }
 
 export type PlatformAdminUserRole =

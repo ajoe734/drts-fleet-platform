@@ -76,6 +76,7 @@ const OPTIONAL_API_FIELDS = [
   "PAX_PAYMENT_RECOVERY_NOTICE_EXPIRES_AT",
   "PASSENGER_OTP_IP_HOURLY_LIMIT",
   "PASSENGER_OTP_TRUSTED_PROXY_HOPS",
+  "MITAKE_HTTP_TIMEOUT_MS",
   "TWILIO_HTTP_TIMEOUT_MS",
   "TWILIO_STATUS_CALLBACK_URL",
   "NOTIFICATION_FROM_EMAIL",
@@ -113,6 +114,9 @@ const OPTIONAL_SECRET_FIELDS = [
   "PSP_API_KEY",
   "PSP_HASH_KEY",
   "PSP_HASH_IV",
+  "MITAKE_USERNAME",
+  "MITAKE_PASSWORD",
+  "MITAKE_API_URL",
   "TWILIO_ACCOUNT_SID",
   "TWILIO_API_KEY_SID",
   "TWILIO_API_KEY_SECRET",
@@ -412,6 +416,15 @@ function buildPlan(vars, sha, tag, deployer, tier = "production") {
       if (!/^[a-zA-Z0-9_-]+$/.test(name)) reject(`${P}_${field}_SECRET`);
       secretNames[field] = name;
     }
+  if (
+    Boolean(secretNames.MITAKE_USERNAME) !==
+      Boolean(secretNames.MITAKE_PASSWORD) ||
+    ((secretNames.MITAKE_API_URL || apiEnv.MITAKE_HTTP_TIMEOUT_MS) &&
+      !secretNames.MITAKE_USERNAME)
+  )
+    reject(
+      `${P}_MITAKE_USERNAME_SECRET/${P}_MITAKE_PASSWORD_SECRET (set both Mitake credential secrets)`,
+    );
   // Password login (Argon2id pepper + TOTP envelope-encryption key) is
   // all-or-nothing (PWD-LOGIN-010, SA/SD portal-password-login-20261113
   // §10). Existence is checked by the workflow (a cloud call, which this
@@ -815,6 +828,13 @@ function buildPlan(vars, sha, tag, deployer, tier = "production") {
   )
     reject(`${P}_AUTH_ALLOWED_ORIGINS (all active browser origins)`);
   apiEnv.AUTH_ALLOWED_ORIGINS = origins.join(",");
+  const passengerOrigin = services.find(
+    (service) => service.id === "passenger-app-web",
+  ).origin;
+  const referral = services.find(
+    (service) => service.id === "referral-embed-web",
+  );
+  referral.env.REFERRAL_EMBED_STANDALONE_URL = `${passengerOrigin}/login`;
   const tenantOrigin = services.find(
     (service) => service.id === "tenant-console-web",
   ).origin;
@@ -834,9 +854,6 @@ function buildPlan(vars, sha, tag, deployer, tier = "production") {
     apiEnv.PSP_PROVIDER?.trim() === "ecpay" &&
     apiEnv.PSP_SANDBOX?.trim() === "false"
   ) {
-    const passengerOrigin = services.find(
-      (service) => service.id === "passenger-app-web",
-    ).origin;
     if (!apiEnv.PSP_RETURN_URL?.trim())
       apiEnv.PSP_RETURN_URL = `${passengerOrigin}/api/passenger-app/payment-methods/ecpay/callback`;
     if (!apiEnv.PSP_ORDER_RESULT_URL?.trim())

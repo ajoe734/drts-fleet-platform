@@ -290,6 +290,8 @@ jobs:
       - name: Check GCP IAM and service prerequisites (read-only; never grants IAM)
         if: steps.preflight.outputs.ok == 'true'
         id: iam_check
+        env:
+          DEV_VOICE_OPENAI_KEY_VERSION: ${{ vars.DEV_VOICE_OPENAI_KEY_VERSION }}
         run: |
           set -euo pipefail
           project_id="${{ steps.target.outputs.project_id }}"
@@ -316,12 +318,19 @@ jobs:
             missing+=("vertex_ai_api_not_enabled")
           fi
 
-          # Resolve optional voice-media-worker secret mounts via existing metadata-only helper.
+          # Resolve optional voice-media-worker secret mounts via metadata-only helper.
+          # Fail closed before image build or Job deploy if DEV_VOICE_OPENAI_KEY_VERSION
+          # is invalid, missing, or disabled (never silently fall back to another version).
           secret_mounts=""
-          if [[ -x candidate/operations/deployment/resolve-voice-media-worker-secret-mounts.sh ]]; then
-            mount_out="$(candidate/operations/deployment/resolve-voice-media-worker-secret-mounts.sh "${{ steps.target.outputs.secret_prefix }}" "$project_id" || true)"
-            secret_mounts="$(printf '%s\n' "$mount_out" | sed -n 's/^secret_mounts=//p')"
+          if [[ ! -x _harness/operations/deployment/resolve-voice-media-worker-secret-mounts.sh ]]; then
+            echo "::error::Missing executable _harness/operations/deployment/resolve-voice-media-worker-secret-mounts.sh" >&2
+            exit 1
           fi
+          mount_out="$(_harness/operations/deployment/resolve-voice-media-worker-secret-mounts.sh \
+            "${{ steps.target.outputs.secret_prefix }}" \
+            "$project_id" \
+            "${DEV_VOICE_OPENAI_KEY_VERSION:-}")"
+          secret_mounts="$(printf '%s\n' "$mount_out" | sed -n 's/^secret_mounts=//p')"
 
           missing_csv="$(IFS=,; echo "${missing[*]:-}")"
           {

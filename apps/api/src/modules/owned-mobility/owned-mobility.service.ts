@@ -191,6 +191,7 @@ import { GeoService } from "../geo/geo.service";
 import { ApiRequestError } from "../../common/api-envelope";
 import type { BootstrapRequestIdentity } from "../../common/auth";
 import {
+  type ExecuteIdempotentOptions,
   IdempotencyRepository,
   IdempotencyService,
 } from "../../common/idempotency";
@@ -269,6 +270,12 @@ import { PaymentMethodService } from "../passenger-app/payment/payment-method.se
 import type { CertificateE04Snapshot } from "../certificate-support/certificate-support.types";
 import type { MessageEvent } from "@nestjs/common";
 import { EMPTY, type Observable } from "rxjs";
+
+type DispatchTimeoutOptions = {
+  targetAssignmentId?: string;
+  retryOffer?: AutonomousDispatchTimeoutCommand;
+  matchingTimer?: { jobId: string; cutoffMs: number };
+};
 
 type DispatchOrderOptions = {
   required?: boolean;
@@ -1063,9 +1070,12 @@ export class OwnedMobilityService
     options?: { required?: boolean },
   ): Promise<OwnedOrderRecord> {
     const scope = "orders:passenger_create";
-    const idempotencyService = this.getIdempotencyService();
-
-    const result = await idempotencyService.execute<OwnedOrderRecord>({
+    const repository = this.ownedMobilityRepository;
+    // Only a database-backed repository can commit both records together.
+    // Other stores keep using the injected idempotency service.
+    const afterCommit: Array<() => void> | undefined =
+      resolvedKey && repository?.isDatabaseEnabled?.() ? [] : undefined;
+    const request: ExecuteIdempotentOptions<OwnedOrderRecord> = {
       scope,
       idempotencyKey: resolvedKey,
       tenantId: null,
@@ -1082,14 +1092,20 @@ export class OwnedMobilityService
           identity,
           requestId,
           runtimeProfileCodeHeader,
+          afterCommit,
         );
         return {
           data: order,
           statusCode: 201,
         };
       },
-    });
+    };
 
+    const result =
+      afterCommit && repository
+        ? await repository.createPassengerOrderWithReceipt(request)
+        : await this.getIdempotencyService().execute(request);
+    for (const effect of afterCommit ?? []) effect();
     return result.data;
   }
 
@@ -1098,6 +1114,7 @@ export class OwnedMobilityService
     identity?: BootstrapRequestIdentity | null,
     requestId?: string,
     runtimeProfileCodeHeader?: string,
+    afterCommit?: Array<() => void>,
   ): MaybePromise<OwnedOrderRecord> {
     this.assertRuntimeProfileAllowances(command, runtimeProfileCodeHeader);
     this.assertAddress(command.pickup?.address, "pickup.address");
@@ -1194,6 +1211,7 @@ export class OwnedMobilityService
         surface: "passenger_entry",
       },
       requestId,
+      afterCommit ? { reason: "booking_creation", afterCommit } : undefined,
     );
     const traceLog = this.buildTraceLog(
       order.orderId,
@@ -1203,7 +1221,7 @@ export class OwnedMobilityService
         dispatchSemantics: order.dispatchSemantics,
       },
     );
-    const completeCreation = () => {
+    const publishCreation = () => {
       this.orders = [this.stampServiceProductCode(order), ...this.orders];
       this.dispatchTraceLogs = [traceLog, ...this.dispatchTraceLogs];
       this.recordAudit(
@@ -1226,6 +1244,10 @@ export class OwnedMobilityService
         this.cloneOrder(order),
         requestId,
       );
+    };
+    const completeCreation = () => {
+      if (afterCommit) afterCommit.push(publishCreation);
+      else publishCreation();
       return this.cloneOrder(order);
     };
     if (this.ownedMobilityRepository) {
@@ -3269,6 +3291,34 @@ export class OwnedMobilityService
 
   /** Fresh normal partner display. No supply preparation, lifecycle or payment write. */
   async resolvePartnerOrderView(
+    orderId: string,
+    identity?: BootstrapRequestIdentity | null,
+  ): Promise<PartnerOrderReadRecord> {
+    // Evaluate the final, ownership-checked snapshot, including any newer
+    // repository state found while loading progress.
+    const view = await this.resolvePartnerOrderWithProgress(orderId, identity);
+    if (view.businessDispatchSubtype !== "credit_card_airport_transfer") {
+      return view;
+    }
+
+    const cancellationWindow = this.referralCancellationWindow(view);
+    // A legacy order can be readable without a passenger owner. The cancel
+    // command requires a recorded owner for an individual passenger.
+    try {
+      this.assertPartnerCancelOwnership(identity, view);
+    } catch (error) {
+      if (
+        !(error instanceof ApiRequestError) ||
+        error.code !== "PARTNER_SCOPE_MISMATCH"
+      ) {
+        throw error;
+      }
+      cancellationWindow.canCancel = false;
+    }
+    return { ...view, cancellationWindow };
+  }
+
+  private async resolvePartnerOrderWithProgress(
     orderId: string,
     identity?: BootstrapRequestIdentity | null,
   ): Promise<PartnerOrderReadRecord> {
@@ -8285,10 +8335,11 @@ export class OwnedMobilityService
     requestId?: string,
     options?: CreateDispatchAssignmentOptions,
   ): MaybePromise<DispatchAssignmentResult> {
-    const guard =
-      options?.dispatchAttemptSequence && !options.previousAssignmentId
-        ? this.dispatchGuard(order, dispatchJob)
-        : undefined;
+    const autonomousOffer =
+      !!options?.dispatchAttemptSequence && !options.previousAssignmentId;
+    const guard = autonomousOffer
+      ? this.dispatchGuard(order, dispatchJob)
+      : undefined;
     guard?.();
     if (this.ownedMobilityRepository?.isEnabled()) {
       // Legacy creation/matching entry points return before their writes finish.
@@ -8301,6 +8352,7 @@ export class OwnedMobilityService
             await this.ownedMobilityRepository!.loadOrderCancellationForUpdate(
               tx,
               order.orderId,
+              { includeAttemptSequences: autonomousOffer },
             );
           guard?.(current);
           if (
@@ -8416,6 +8468,13 @@ export class OwnedMobilityService
             requestId,
           );
           await this.recheckOfferRadius(bundle, tx);
+          if (bundle.assignment.assignmentVersion) {
+            // Autonomous offer rounds start at 1. The job history already
+            // includes candidate selection and may include prior timeouts.
+            bundle.dispatchAttempt.sequence =
+              (current.lastAttemptSequences?.get(dispatchJob.dispatchJobId) ??
+                0) + 1;
+          }
           // SD §7.6: the new assignment row must exist before it can be
           // referenced by `dispatch_resource_reservations.assignment_id`,
           // which is an immediate (non-deferrable) FK against
@@ -13446,6 +13505,33 @@ export class OwnedMobilityService
     ].join("-");
   }
 
+  private async listDispatchSweepCandidates() {
+    // Discover committed work from every instance without replacing a
+    // projection that may have other local writes in flight.
+    if (this.ownedMobilityRepository?.isEnabled()) {
+      const pending =
+        await this.ownedMobilityRepository.listDispatchSweepCandidates();
+      // Keep local reservation wake-ups as hints. The escalation transaction
+      // rechecks the current hold, including concurrent cancellations.
+      const holds = new Map<string, OwnedOrderRecord>();
+      for (const order of this.orders) {
+        if (
+          order.dispatchSemantics === "reservation" &&
+          order.status === "redispatch_required"
+        ) {
+          holds.set(order.orderId, order);
+        }
+      }
+      for (const order of pending.orders) holds.set(order.orderId, order);
+      return { ...pending, orders: [...holds.values()] };
+    }
+    return {
+      dispatchJobs: this.dispatchJobs,
+      dispatchAssignments: this.dispatchAssignments,
+      orders: this.orders,
+    };
+  }
+
   private getDispatchMatchingTimeoutMs(): number {
     const envVal = process.env.DISPATCH_MATCHING_TIMEOUT_MS;
     if (envVal !== undefined && envVal !== "") {
@@ -13471,6 +13557,36 @@ export class OwnedMobilityService
       });
     }, DISPATCH_SCHEDULER_SWEEP_INTERVAL_MS);
     this.dispatchSchedulerSweepTimer.unref?.();
+  }
+
+  private async expireScheduledAssignment(
+    assignment: DispatchAssignmentRecord,
+  ) {
+    const { orderId, assignmentId, assignmentVersion } = assignment;
+    // The autonomous executor needs the order, prior offers and supply
+    // before it can retry. These may all be new to this instance.
+    if (assignmentVersion && assignmentVersion > 0) {
+      await this.prepareOrderAction({ orderId });
+      if (this.isAutomaticOwnedOffer(assignment)) {
+        const result =
+          await this.getAutonomousDispatchExecutor().handleOfferTimeout({
+            orderId,
+            targetJobId: assignment.dispatchJobId,
+            targetAssignmentId: assignmentId,
+            round: assignmentVersion,
+            assignmentVersion,
+            acceptanceDeadline: assignment.acceptanceDeadline!,
+          });
+        return result.outcome === "timed_out_and_retried";
+      }
+    }
+    const result = await this.handleDispatchTimeout(
+      orderId,
+      "acceptance_timeout",
+      undefined,
+      { targetAssignmentId: assignmentId },
+    );
+    return result.escalationAction !== "superseded";
   }
 
   private reportDispatchSchedulerSweepFailure(
@@ -13543,7 +13659,8 @@ export class OwnedMobilityService
       const nowMs = now.getTime();
       const matchingTimeoutMs = this.getDispatchMatchingTimeoutMs();
 
-      const overdueMatchingJobs = this.dispatchJobs.filter(
+      const pending = await this.listDispatchSweepCandidates();
+      const overdueMatchingJobs = pending.dispatchJobs.filter(
         (job) =>
           job.status === "matching" &&
           nowMs - Date.parse(job.createdAt) > matchingTimeoutMs,
@@ -13553,6 +13670,13 @@ export class OwnedMobilityService
           const result = await this.handleDispatchTimeout(
             job.orderId,
             "matching_timeout",
+            undefined,
+            {
+              matchingTimer: {
+                jobId: job.dispatchJobId,
+                cutoffMs: nowMs - matchingTimeoutMs,
+              },
+            },
           );
           // "superseded" means something else (an accept, a fresh dispatch,
           // another sweep tick) already resolved this before this call ran --
@@ -13561,6 +13685,13 @@ export class OwnedMobilityService
             summary.matchingTimeouts += 1;
           }
         } catch (error) {
+          // The locked read detected a different job or assignment while
+          // acquiring locks. The selected timer has been superseded.
+          if (
+            error instanceof OwnedOrderVersionConflictError &&
+            error.orderId === job.orderId
+          )
+            continue;
           summary.failures += 1;
           this.reportDispatchSchedulerSweepFailure(
             error,
@@ -13570,7 +13701,7 @@ export class OwnedMobilityService
         }
       }
 
-      const overdueAssignments = this.dispatchAssignments.filter(
+      const overdueAssignments = pending.dispatchAssignments.filter(
         (assignment) =>
           assignment.status === "assigned" &&
           !!assignment.acceptanceDeadline &&
@@ -13578,30 +13709,15 @@ export class OwnedMobilityService
       );
       for (const assignment of overdueAssignments) {
         try {
-          if (this.isAutomaticOwnedOffer(assignment)) {
-            const result =
-              await this.getAutonomousDispatchExecutor().handleOfferTimeout({
-                orderId: assignment.orderId,
-                targetJobId: assignment.dispatchJobId,
-                targetAssignmentId: assignment.assignmentId,
-                round: assignment.assignmentVersion!,
-                assignmentVersion: assignment.assignmentVersion!,
-                acceptanceDeadline: assignment.acceptanceDeadline!,
-              });
-            if (result.outcome === "timed_out_and_retried")
-              summary.acceptanceTimeouts += 1;
-            continue;
-          }
-          const result = await this.handleDispatchTimeout(
-            assignment.orderId,
-            "acceptance_timeout",
-            undefined,
-            { targetAssignmentId: assignment.assignmentId },
-          );
-          if (result.escalationAction !== "superseded") {
+          if (await this.expireScheduledAssignment(assignment)) {
             summary.acceptanceTimeouts += 1;
           }
         } catch (error) {
+          if (
+            error instanceof OwnedOrderVersionConflictError &&
+            error.orderId === assignment.orderId
+          )
+            continue;
           summary.failures += 1;
           this.reportDispatchSchedulerSweepFailure(
             error,
@@ -13612,7 +13728,7 @@ export class OwnedMobilityService
       }
 
       const nowIso = now.toISOString();
-      const staleReservationHolds = this.orders.filter(
+      const staleReservationHolds = pending.orders.filter(
         (order) =>
           order.dispatchSemantics === "reservation" &&
           order.status === "redispatch_required" &&
@@ -14966,10 +15082,7 @@ export class OwnedMobilityService
     orderId: string,
     timeoutReasonCode: "acceptance_timeout" | "matching_timeout",
     requestId?: string,
-    options?: {
-      targetAssignmentId?: string;
-      retryOffer?: AutonomousDispatchTimeoutCommand;
-    },
+    options?: DispatchTimeoutOptions,
   ) {
     if (this.ownedMobilityRepository?.isEnabled()) {
       await Promise.all([...this.pendingWorkflowWrites]);
@@ -15001,12 +15114,7 @@ export class OwnedMobilityService
     orderId: string,
     timeoutReasonCode: "acceptance_timeout" | "matching_timeout",
     requestId: string | undefined,
-    options:
-      | {
-          targetAssignmentId?: string;
-          retryOffer?: AutonomousDispatchTimeoutCommand;
-        }
-      | undefined,
+    options: DispatchTimeoutOptions | undefined,
     afterCommit: (() => void)[],
     tx?: OwnedMobilityQueryExecutor,
   ) {
@@ -15016,6 +15124,7 @@ export class OwnedMobilityService
       ? await this.ownedMobilityRepository!.loadOrderCancellationForUpdate(
           tx,
           orderId,
+          { includeAttemptSequences: true },
         )
       : null;
     const order = current?.order ?? this.requireOrder(orderId);
@@ -15036,6 +15145,23 @@ export class OwnedMobilityService
               ["assigned", "accepted"].includes(assignment.status),
           )
         : null;
+
+    // A new dispatch may have replaced the job after the sweep read it.
+    // Compare the original job and cutoff against the locked current row.
+    const timer = options?.matchingTimer;
+    if (
+      timer &&
+      (activeJob?.dispatchJobId !== timer.jobId ||
+        activeJob.status !== "matching" ||
+        !(Date.parse(activeJob.createdAt) < timer.cutoffMs))
+    ) {
+      return {
+        orderId,
+        status: order.status,
+        timeoutReasonCode,
+        escalationAction: "superseded" as const,
+      };
+    }
 
     // SD §7.6: an acceptance timeout is armed for one specific offer and
     // must be able to name it -- without a target, there is nothing to fence
@@ -15248,7 +15374,11 @@ export class OwnedMobilityService
       attemptId: randomUUID(),
       dispatchJobId: activeJob?.dispatchJobId ?? "",
       orderId,
-      sequence: this.nextAttemptSequence(activeJob?.dispatchJobId ?? ""),
+      sequence:
+        current && activeJob
+          ? (current.lastAttemptSequences?.get(activeJob.dispatchJobId) ?? 0) +
+            1
+          : this.nextAttemptSequence(activeJob?.dispatchJobId ?? ""),
       outcome: "timed_out",
       reasonCode: timeoutReasonCode,
       createdAt: now,
@@ -18521,6 +18651,7 @@ export class OwnedMobilityService
       reason: OwnedOrderSpatialAuditReason;
       previousSnapshot?: OwnedOrderSpatialAuditSnapshot | null;
       deferAudit?: boolean;
+      afterCommit?: Array<() => void>;
     },
   ): void {
     const evaluationAt =
@@ -18540,8 +18671,18 @@ export class OwnedMobilityService
       options?.previousSnapshot,
       evaluationAt,
     );
-    if (!options?.deferAudit)
-      this.recordSpatialAuditSnapshot(order, context, requestId);
+    if (!options?.deferAudit) {
+      const audit = () =>
+        this.recordSpatialAuditSnapshot(order, context, requestId);
+      if (
+        options?.afterCommit &&
+        resolution.evaluation?.decision !== "not_serviceable"
+      ) {
+        options.afterCommit.push(audit);
+      } else {
+        audit();
+      }
+    }
 
     const { evaluation, missingItems } = resolution;
     if (missingItems.length > 0) {
@@ -19281,7 +19422,7 @@ export class OwnedMobilityService
     }
 
     const missingItems: string[] = [];
-    if (minPhotoCount > 0 && !hasProof) {
+    if ((task?.proof?.photos?.length ?? 0) < minPhotoCount) {
       missingItems.push(`photos>=${minPhotoCount}`);
     }
     if (signoffRequired && !task?.proof?.signatureId) {
@@ -20125,7 +20266,10 @@ export class OwnedMobilityService
         "PARTNER_SCOPE_MISMATCH",
         "Referral entry does not match the current session.",
       );
-    const entry = await this.tenantPartnerService.getPartnerEntry(slug);
+    const entry =
+      typeof this.tenantPartnerService.resolvePartnerEntry === "function"
+        ? await this.tenantPartnerService.resolvePartnerEntry(slug)
+        : await this.tenantPartnerService.getPartnerEntry(slug);
     if (
       entry.status !== "active" ||
       !entry.activeFlag ||
@@ -22327,9 +22471,23 @@ export class OwnedMobilityService
       };
     }
 
+    // Both approved and approval-exempt reservations stay in "created".
+    // Opening the confirmation window changes only their queue projection.
+    const eligibleEnterpriseBooking =
+      order.status === "created" &&
+      order.businessDispatchSubtype === "enterprise_dispatch" &&
+      Boolean(order.bookingId) &&
+      (order.approvalState === "approved" ||
+        order.approvalState === "not_required") &&
+      !complianceGates.some((gate) =>
+        gate.impacts.some(
+          (impact) =>
+            impact.stage === "dispatch" && impact.effect === "blocked",
+        ),
+      );
     if (
       order.dispatchSemantics === "reservation" &&
-      order.status === "ready_for_dispatch" &&
+      (order.status === "ready_for_dispatch" || eligibleEnterpriseBooking) &&
       order.reservationHoldStatus === "requested" &&
       this.isWithinConfirmationWindow(order, now)
     ) {

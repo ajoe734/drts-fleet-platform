@@ -49,7 +49,15 @@ type Position = {
   taskId: string | null;
   duplicate: boolean;
 };
-type QueueRow = { eventId: string; sequenceNo: number; status: string };
+type QueueRow = {
+  eventId: string;
+  sequenceNo: number;
+  status: string;
+  lat?: number | string | null;
+  lng?: number | string | null;
+  recordedAt?: string;
+  retryCount?: number;
+};
 type Entry = {
   seq: number;
   at: string;
@@ -1198,6 +1206,128 @@ const WRONG: [scenario: string, what: string, problem: string, Change][] = [
   ],
   [
     "force_stopped",
+    "one of the two offline moves before stop had no queued position",
+    "no queued position from place ",
+    (log, own) => {
+      const removed = queued(own, "before_stop").pop()!;
+      never(log, [removed.eventId]);
+    },
+  ],
+  [
+    "force_stopped",
+    "missing latitude in both before_stop queue and delivered batch",
+    "queued positions before the stop had invalid coordinates: ",
+    (log, own) => {
+      const rows = queued(own, "before_stop");
+      const ids = rows.map((row) => row.eventId);
+      for (const row of rows) row.lat = null;
+      for (const entry of batches(log))
+        for (const item of entry.positions!)
+          if (ids.includes(item.eventId)) delete (item as any).lat;
+    },
+  ],
+  [
+    "force_stopped",
+    "non-finite or string or out-of-range coordinates in before_stop queue",
+    "queued positions before the stop had invalid coordinates: ",
+    (_log, own) => {
+      const rows = queued(own, "before_stop");
+      rows[0]!.lat = "25.033";
+      rows[1]!.lng = 181;
+    },
+  ],
+  [
+    "force_stopped",
+    "non-finite coordinates in before_stop queue (NaN/Infinity)",
+    "queued positions before the stop had invalid coordinates: ",
+    (_log, own) => {
+      const rows = queued(own, "before_stop");
+      rows[0]!.lat = Number.NaN;
+      rows[1]!.lng = Number.POSITIVE_INFINITY;
+    },
+  ],
+  [
+    "force_stopped",
+    "second queued row lng overwritten with first row lng while POST stays normal",
+    "no queued position from place ",
+    (_log, own) => {
+      const [first, second] = queued(own, "before_stop");
+      if (typeof first?.lng !== "number" || typeof second?.lng !== "number")
+        throw new Error("Expected two numeric longitudes before the stop");
+      expect(second.lng).not.toBe(first.lng);
+      second.lng = first.lng;
+    },
+  ],
+  [
+    "force_stopped",
+    "delivered POST for second eventId altered to first row coordinates",
+    "positions delivered after the stop did not match the phone's queue: ",
+    (log, own) => {
+      const rows = queued(own, "before_stop");
+      const firstId = rows[0]!.eventId;
+      const secondId = rows[1]!.eventId;
+      const positions = batches(log).flatMap((entry) => entry.positions!);
+      const firstPos = positions.find((p) => p.eventId === firstId)!;
+      for (const item of positions)
+        if (item.eventId === secondId) {
+          item.lat = firstPos.lat;
+          item.lng = firstPos.lng;
+        }
+    },
+  ],
+  [
+    "force_stopped",
+    "duplicate eventId in before_stop queue",
+    "duplicate eventId in the phone's queue before the stop",
+    (_log, own) => {
+      const rows = queued(own, "before_stop");
+      rows.push(structuredClone(rows[0]!));
+    },
+  ],
+  [
+    "force_stopped",
+    "stale earlier-scenario row masquerading as the second offline move",
+    "no queued position from place ",
+    (_log, own) => {
+      const rows = queued(own, "before_stop");
+      rows[1]!.recordedAt = later(facts(own, "offline")[0]!.at, -120);
+    },
+  ],
+  [
+    "force_stopped",
+    "second offline move delivered before reopening",
+    "was delivered before the App was opened again",
+    (log, own) => {
+      const id = queued(own, "before_stop")[1]!.eventId;
+      const entry = batches(log).find((e) =>
+        e.positions!.some((p) => p.eventId === id),
+      )!;
+      const target = facts(own, "before_stop")[0] ?? own.find((e) => e.label === "before_stop")!;
+      return moveBehind(log, entry, target);
+    },
+  ],
+  [
+    "offline_in_background",
+    "a delivered position missing latitude",
+    "passed offline",
+    (log, own) => {
+      const id = queued(own, "offline")[1]!.eventId;
+      for (const entry of batches(log))
+        for (const item of entry.positions!)
+          if (item.eventId === id) delete (item as any).lat;
+    },
+  ],
+  [
+    "force_stopped",
+    "only one offline move happened before stop",
+    "the emulator moved 1 times offline before the stop, not 2",
+    (log, own) => {
+      const firstPoint = own.find((e) => e.fact === "point")!;
+      return without(log, firstPoint);
+    },
+  ],
+  [
+    "force_stopped",
     "nothing new after opening",
     "no new position after the App was opened again",
     (_log, own) => {
@@ -1410,6 +1540,29 @@ describe("a run that went wrong", () => {
       path: "/.well-known/assetlinks.json",
     });
     expect(checkRun(log).problems).toEqual([]);
+  });
+
+  it("allows a legitimate leftover row from an earlier scenario in force_stopped before_stop queue", () => {
+    const log = structuredClone(good);
+    const earlierEntry = batches(
+      log.filter((entry) => entry.scenario === "system_ended_offline"),
+    )[0]!;
+    const earlierPos = earlierEntry.positions![0]!;
+    const own = log.filter((entry) => entry.scenario === "force_stopped");
+    const beforeRows = queued(own, "before_stop");
+    beforeRows.unshift({
+      eventId: earlierPos.eventId,
+      sequenceNo: earlierPos.sequenceNo,
+      status: "failed_retryable",
+      retryCount: 2,
+      recordedAt: earlierPos.recordedAt,
+      lat: earlierPos.lat,
+      lng: earlierPos.lng,
+    });
+    const result = checkScenario("force_stopped", log);
+    expect(result.problems).toEqual([]);
+    expect(result.passed).toBe(true);
+    expect(result.facts.sentAndroidsLastKnownPlaceOnOpening).toBe(true);
   });
 });
 
@@ -2136,6 +2289,54 @@ describe("run-emulator.sh", () => {
     expect(arrived.text).toContain("went on");
     expect(arrived.calls.join("\n")).not.toContain("/fact");
   });
+  it("rejects missing or corrupt SQLite queue files instead of returning an empty queue", async () => {
+    await expect(readQueue(path.join(work, "missing.db"))).rejects.toThrow();
+
+    const corruptFile = path.join(work, "corrupt.db");
+    writeFileSync(corruptFile, "not a sqlite database");
+    await expect(readQueue(corruptFile)).rejects.toThrow();
+  });
+
+  it("fails is_queued_from_here and note_queue on read error or missing position", () => {
+    const readFail = run("LAT=25.033\nLNG=121.560\nis_queued_from_here", {
+      adb: "exit 1",
+    });
+    expect(readFail.status).not.toBe(0);
+
+    const noteFail = run("note_queue before_stop", {
+      adb: "exit 1",
+      curl: noted,
+    });
+    expect(noteFail.status).not.toBe(0);
+    expect(noteFail.calls.join("\n")).not.toContain("/fact");
+
+    const invalidCases: [string, string, string][] = [
+      ["missing lat", "LAT=25.033\nLNG=121.560", '[{"eventId":"a:1","lat":null,"lng":121.560}]'],
+      ["missing lng", "LAT=25.033\nLNG=121.560", '[{"eventId":"a:1","lat":25.033,"lng":null}]'],
+      ["wrong lat", "LAT=25.033\nLNG=121.560", '[{"eventId":"a:1","lat":25.100,"lng":121.560}]'],
+      ["wrong lng", "LAT=25.033\nLNG=121.560", '[{"eventId":"a:1","lat":25.033,"lng":121.500}]'],
+      ["string lat", "LAT=25.033\nLNG=121.560", '[{"eventId":"a:1","lat":"25.033","lng":121.560}]'],
+      ["missing eventId", "LAT=25.033\nLNG=121.560", '[{"lat":25.033,"lng":121.560}]'],
+      ["unset LAT", "LAT=\nLNG=121.560", '[{"eventId":"a:1","lat":25.033,"lng":121.560}]'],
+    ];
+    for (const [label, vars, payload] of invalidCases) {
+      const result = run(
+        `read_queue() { echo '${payload}'; }
+        ${vars}
+        is_queued_from_here`,
+      );
+      expect(result.status, label).not.toBe(0);
+    }
+
+    const presentBoth = run(
+      `read_queue() { echo '[{"eventId":"a:1","lat":25.0331,"lng":121.5601}]'; }
+      LAT=25.033
+      LNG=121.560
+      is_queued_from_here`,
+    );
+    expect(presentBoth.status).toBe(0);
+  });
+
   it("does not call it offline while Android still has a network", () => {
     const { status, text } = run("wait_for x 2 is_offline; echo went on", {
       adb: 'echo "Active default network: 101"',

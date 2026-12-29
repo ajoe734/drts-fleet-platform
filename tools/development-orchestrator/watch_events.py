@@ -475,8 +475,14 @@ def build_branch_protocol_block(
         "若本地已與 published head 分歧，保留兩側 refs，回報 SHA 與差異並走 history recovery；"
         "不要再次 rebase、reset 或 force push。不要 `git stash pop` 在 moved trunk 上。\n"
         f"- 開 PR 一律先開草稿：`gh pr create --draft --base {base_branch} ...`，不要自己執行 `gh pr ready`。"
-        "handoff 後 GitHub bus 會把 PR 轉為正式並啟動完整 CI。"
-        "草稿的 `ci-integ (draft checkpoint)` 沒有跑完整測試，不是候選證據；完整 CI 只在 handoff 後執行，不要在 handoff 前等它。\n"
+        "草稿期間只跑快速檢查；`Smoke acceptance (draft fast check)`、"
+        "`Commit trailers (draft fast check)`、`Runtime mirror guard (draft fast check)`、"
+        "`ci-integ (draft checkpoint)` 都不是完整候選證據，交接前與審查中都不要等完整 CI。"
+        "同 SHA 獨立審查核准後，GitHub bus 才會把 PR 轉為正式並啟動一次完整 CI；"
+        "退修或核准後有新推送會失效先前核准並轉回草稿。"
+        "高風險改動若需在審查前跑完整 CI，可依 `tools/development-orchestrator/skills/worker-anchor-commit.md` 第 6 步，"
+        f"在已推送的候選分支手動執行 `gh workflow run ci.yml --ref {branch} -f base_ref={base_branch} -f expected_sha=<CANDIDATE_SHA>` "
+        f"與 `gh workflow run ci-integ.yml --ref {branch} -f ref=<CANDIDATE_SHA>`。\n"
         "- 完整協議與 trigger checklist：`tools/development-orchestrator/skills/worker-anchor-commit.md`。\n"
     )
 

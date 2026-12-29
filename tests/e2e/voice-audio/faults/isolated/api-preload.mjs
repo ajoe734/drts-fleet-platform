@@ -4,14 +4,20 @@
 
 const GEOCODE = "https://maps.googleapis.com/maps/api/geocode/json";
 
-/** @param places `{ placeId, words, address, point }` of the two stops. */
+// COMPOSE supplies exact queries. Standalone fault fixtures still use words.
 export function geocode(params, places) {
   const id = params.get("place_id");
   const address = params.get("address") ?? "";
   const results = places
-    .filter(({ placeId, words }) =>
-      id ? id === placeId : address.includes(words),
-    )
+    .filter(({ placeId, queries, words }) => {
+      if (queries === undefined)
+        return id ? id === placeId : address.includes(words);
+      // The adapter searches by address, then resolves by ID alone.
+      const count =
+        params.getAll("place_id").length + params.getAll("address").length;
+      if (count !== 1 || !Array.isArray(queries)) return false;
+      return id !== null ? id === placeId : queries.includes(address);
+    })
     .map(({ placeId, address: formatted_address, point }) => ({
       place_id: placeId,
       formatted_address,

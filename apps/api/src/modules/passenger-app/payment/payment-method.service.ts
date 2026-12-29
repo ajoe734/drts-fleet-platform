@@ -15,6 +15,14 @@ import type { EncryptedPaymentToken } from "./payment-token-cipher";
 export { MAX_BOUND_CARDS_PER_MEMBER };
 export const PAYMENT_RUNTIME = Symbol("PAYMENT_RUNTIME");
 
+export function activePaymentProviderName(
+  runtime: PaymentRuntime | null | undefined,
+): string | null {
+  if (!runtime?.provider?.available || !runtime.cipher) return null;
+  const name = runtime.provider.name?.trim();
+  return name ? name : null;
+}
+
 function invalid(): never {
   throw new ApiRequestError(
     400,
@@ -41,7 +49,12 @@ export class PaymentMethodService {
   ) {}
 
   async list(passengerId: string): Promise<PaymentMethodsResponse> {
-    return { methods: await this.repository.list(passengerId) };
+    return {
+      methods: await this.repository.list(
+        passengerId,
+        activePaymentProviderName(this.runtime),
+      ),
+    };
   }
 
   async getReceiptDisplay(
@@ -101,7 +114,10 @@ export class PaymentMethodService {
     );
     if (claim.completed)
       return { status: "completed", method: claim.completed };
-    const existing = await this.repository.list?.(passengerId);
+    const existing = await this.repository.list?.(
+      passengerId,
+      this.runtime.provider.name,
+    );
     if (
       Array.isArray(existing) &&
       existing.length >= MAX_BOUND_CARDS_PER_MEMBER
@@ -307,7 +323,10 @@ export class PaymentMethodService {
         "Payment provider is not configured.",
       );
     }
-    const existing = await this.repository.list(passengerId);
+    const existing = await this.repository.list(
+      passengerId,
+      this.runtime.provider.name,
+    );
     if (existing.length >= MAX_BOUND_CARDS_PER_MEMBER) {
       throw new ApiRequestError(
         409,
@@ -645,6 +664,7 @@ export class PaymentMethodService {
       method: await this.repository.setDefault(
         passengerId,
         paymentMethodId(id),
+        activePaymentProviderName(this.runtime),
       ),
     };
   }
@@ -654,7 +674,12 @@ export class PaymentMethodService {
   ): Promise<{ success: boolean }> {
     const canonicalId = paymentMethodId(id);
     if (typeof this.runtime.provider.unbind !== "function") {
-      await this.repository.remove(passengerId, canonicalId);
+      await this.repository.remove(
+        passengerId,
+        canonicalId,
+        undefined,
+        activePaymentProviderName(this.runtime),
+      );
       return { success: true };
     }
     if (!this.runtime.provider.available || !this.runtime.cipher) {
@@ -705,7 +730,12 @@ export class PaymentMethodService {
         }
       }
     };
-    await this.repository.remove(passengerId, canonicalId, beforeRemove);
+    await this.repository.remove(
+      passengerId,
+      canonicalId,
+      beforeRemove,
+      provider.name,
+    );
     return { success: true };
   }
 }

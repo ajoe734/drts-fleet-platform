@@ -389,6 +389,20 @@ export function createResourceReadback(readers) {
         stageId,
         async function observeResources(resource, ctx) {
           const run = openRun(injected, stages, resource, ctx);
+          // At the provider stage every process is running. Start its
+          // independent observations together and wait for the slowest,
+          // including on failure, before release can begin. openRun caches
+          // each result for this observation only. The field loop below
+          // still validates each pin and omits rejected reads.
+          if (stageId === "provider") {
+            await Promise.allSettled([
+              ...PROCESS_STAGES.map((stage) =>
+                run.read("inspectContainer", stage),
+              ),
+              ...PROCESS_STAGES.map((stage) => run.read("readSettings", stage)),
+              run.read("readPbxPackage", "asterisk"),
+            ]);
+          }
           const observed = {};
           for (const [name, [, format, read]] of Object.entries(SOURCES)) {
             try {

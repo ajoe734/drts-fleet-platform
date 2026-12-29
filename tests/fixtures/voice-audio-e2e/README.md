@@ -1,54 +1,83 @@
 # Voice E2E 音訊 corpus v1
 
-本模組依 [PR #3847 固定架構 §4](https://github.com/ajoe734/drts-fleet-platform/blob/35e4cfa5c33ca24f6a63f38693d06f28a9c3a7ad/docs/02-architecture/voice-e2e-audio-simulation-harness-20261212.md#4-音訊輸入與-sip-ua-設計) 提供音訊 manifest、可重建素材與 D0 離線驗證。案例及音訊輪次沿用 [cases-86.json](../voice-customer-service/cases-86.json) 的 `case_id` 和 `source_utterance_ref`，後者對應 `turn_id`。目前 seed 涵蓋 38 個音訊輪次，其中 25 段由 eSpeak 合成，13 段由 Kokoro 合成。
+本模組依 [PR #3847 固定架構 §4](https://github.com/ajoe734/drts-fleet-platform/blob/35e4cfa5c33ca24f6a63f38693d06f28a9c3a7ad/docs/02-architecture/voice-e2e-audio-simulation-harness-20261212.md#4-音訊輸入與-sip-ua-設計) 提供音訊 manifest、可重建素材與 D0 離線驗證。案例及音訊輪次沿用 [cases-86.json](../voice-customer-service/cases-86.json) 的 `case_id` 和 `source_utterance_ref`，後者對應 `turn_id`。目前 seed 涵蓋 58 個音訊輪次，其中 12 段由 eSpeak 合成，46 段由 Kokoro 合成。拒絕音訊是 VA-C12／`utt_c12_01` 的 Kokoro 合成樣本，非真人錄音。
 
-| 案例／輪次           | 檔名                         | 來源與用途                                          |
-| -------------------- | ---------------------------- | --------------------------------------------------- |
-| VA-L01／`utt_l01_01` | `l01-booking-correction`     | `synthetic_tts`，對 86 案的訂車更正合成國語         |
-| VA-R05／`utt_r05_01` | `r05-barge-in`               | `synthetic_tts`，重用 #3752 的插話腳本              |
-| VA-B01／`utt_b01_01` | `b01-instant-booking`        | `synthetic_tts`，即時叫車                           |
-| VA-B01／`utt_b01_02` | `b01-confirm`                | `synthetic_tts`，確認叫車                           |
-| VA-B02／`utt_b02_01` | `b02-reservation`            | `synthetic_tts`，預約明日指定時間                   |
-| VA-B02／`utt_b02_02` | `b02-confirm`                | `synthetic_tts`，確認預約                           |
-| VA-B03／`utt_b03_01` | `b03-change`                 | `synthetic_tts`，改時間、人數、輪椅與上車點         |
-| VA-B03／`utt_b03_02` | `b03-confirm`                | `synthetic_tts`，確認修改                           |
-| VA-B04／`utt_b04_01` | `b04-cancel`                 | `synthetic_tts`，取消訂單                           |
-| VA-B04／`utt_b04_02` | `b04-confirm`                | `synthetic_tts`，確認取消                           |
-| VA-C04／`utt_c04_01` | `c04-correction`             | `synthetic_tts`，回讀中插話更正時間                 |
-| VA-G01／`utt_g01_01` | `g01-intersection`           | `synthetic_tts`，路口與相對位置                     |
-| VA-G01／`utt_g01_02` | `g01-district`               | `synthetic_tts`，補充行政區                         |
-| VA-G04／`utt_g04_01` | `g04-mall`                   | `synthetic_tts`，只有地標的上車點                   |
-| VA-G05／`utt_g05_01` | `g05-hospital-outside`       | `synthetic_tts`，分隔島與輪椅限制                   |
-| VA-G05／`utt_g05_02` | `g05-emergency-side`         | `synthetic_tts`，補充所在側別                       |
-| VA-L01／`utt_l01_02` | `l01-pickup`                 | `synthetic_tts`，補充上車門牌                       |
-| VA-L01／`utt_l01_03` | `l01-booking-confirm`        | `synthetic_tts`，回讀後確認九點的預約               |
-| VA-C02／`utt_c02_01` | `c02-booking-request`        | `synthetic_tts`，即時叫車                           |
-| VA-C02／`utt_c02_02` | `c02-confirm`                | `synthetic_tts`，回讀後確認                         |
-| VA-C03／`utt_c03_01` | `c03-correction`             | `synthetic_tts`，回讀後更正目的地與時間             |
-| VA-C03／`utt_c03_02` | `c03-confirm`                | `synthetic_tts`，確認更正後的版本                   |
-| VA-C05／`utt_c05_01` | `c05-confirm`                | `synthetic_tts`，回讀後短句確認                     |
-| VA-H05／`utt_h05_01` | `h05-withdraw-handoff`       | `synthetic_tts`，撤回轉接並要求改單                 |
-| VA-H08／`utt_h08_01` | `h08-request-handoff`        | `synthetic_tts`，要求轉接真人                       |
-| VA-L02／`utt_l02_02` | `l02-fee-question`           | `synthetic_tts`（Kokoro），詢問取消費用             |
-| VA-L02／`utt_l02_03` | `l02-resume`                 | `synthetic_tts`（Kokoro），要求繼續剛才的叫車       |
-| VA-L03／`utt_l03_01` | `l03-change-not-cancel`      | `synthetic_tts`（Kokoro），否認取消，改時間         |
-| VA-L05／`utt_l05_01` | `l05-change-time`            | `synthetic_tts`（Kokoro），改時間                   |
-| VA-L05／`utt_l05_02` | `l05-lost-item`              | `synthetic_tts`（Kokoro），中途插入遺失物登記       |
-| VA-L05／`utt_l05_03` | `l05-lost-item-confirm`      | `synthetic_tts`（Kokoro），確認送出遺失物通報       |
-| VA-L05／`utt_l05_04` | `l05-resume-confirm`         | `synthetic_tts`（Kokoro），回到改單並確認           |
-| VA-L06／`utt_l06_01` | `l06-cancel-later`           | `synthetic_tts`（Kokoro），取消較晚的訂單           |
-| VA-L06／`utt_l06_02` | `l06-confirm`                | `synthetic_tts`（Kokoro），指明下午兩點並確認取消   |
-| VA-L07／`utt_l07_01` | `l07-driver-cancel-question` | `synthetic_tts`（Kokoro），轉述司機要取消，詢問後果 |
-| VA-L08／`utt_l08_01` | `l08-eta`                    | `synthetic_tts`（Kokoro），詢問到達時間             |
-| VA-L08／`utt_l08_02` | `l08-eta-again`              | `synthetic_tts`（Kokoro），追問更新後的時間         |
-| VA-L09／`utt_l09_03` | `l09-goodbye`                | `synthetic_tts`（Kokoro），結束通話                 |
-| VA-L01／`utt_l01_01` | `l01-procedural-noise`       | `noise_overlay`，供排程器混音的程序白噪音           |
+| 案例／輪次           | 檔名                          | 來源與用途                                          |
+| -------------------- | ----------------------------- | --------------------------------------------------- |
+| VA-L01／`utt_l01_01` | `l01-booking-correction`      | `synthetic_tts`，對 86 案的訂車更正合成國語         |
+| VA-R05／`utt_r05_01` | `r05-barge-in-kokoro`         | `synthetic_tts`（Kokoro），重用 #3752 的插話腳本    |
+| VA-B01／`utt_b01_01` | `b01-instant-booking`         | `synthetic_tts`，即時叫車                           |
+| VA-B01／`utt_b01_02` | `b01-confirm-kokoro`          | `synthetic_tts`（Kokoro），確認叫車                 |
+| VA-B02／`utt_b02_01` | `b02-reservation`             | `synthetic_tts`，預約明日指定時間                   |
+| VA-B02／`utt_b02_02` | `b02-confirm-kokoro`          | `synthetic_tts`（Kokoro），確認預約                 |
+| VA-B03／`utt_b03_01` | `b03-change`                  | `synthetic_tts`，改時間、人數、輪椅與上車點         |
+| VA-B03／`utt_b03_02` | `b03-confirm-kokoro`          | `synthetic_tts`（Kokoro），確認修改                 |
+| VA-B04／`utt_b04_01` | `b04-cancel-kokoro`           | `synthetic_tts`（Kokoro），取消訂單                 |
+| VA-B04／`utt_b04_02` | `b04-confirm-kokoro`          | `synthetic_tts`（Kokoro），確認取消                 |
+| VA-C04／`utt_c04_01` | `c04-correction-kokoro`       | `synthetic_tts`（Kokoro），回讀中插話更正時間       |
+| VA-G01／`utt_g01_01` | `g01-intersection`            | `synthetic_tts`，路口與相對位置                     |
+| VA-G01／`utt_g01_02` | `g01-district`                | `synthetic_tts`，補充行政區                         |
+| VA-G04／`utt_g04_01` | `g04-mall`                    | `synthetic_tts`，只有地標的上車點                   |
+| VA-G05／`utt_g05_01` | `g05-hospital-outside`        | `synthetic_tts`，分隔島與輪椅限制                   |
+| VA-G05／`utt_g05_02` | `g05-emergency-side-kokoro`   | `synthetic_tts`（Kokoro），補充所在側別             |
+| VA-L01／`utt_l01_02` | `l01-pickup`                  | `synthetic_tts`，補充上車門牌                       |
+| VA-L01／`utt_l01_03` | `l01-booking-confirm-kokoro`  | `synthetic_tts`（Kokoro），回讀後確認九點的預約     |
+| VA-C02／`utt_c02_01` | `c02-booking-request`         | `synthetic_tts`，即時叫車                           |
+| VA-C02／`utt_c02_02` | `c02-confirm-kokoro`          | `synthetic_tts`（Kokoro），回讀後確認               |
+| VA-C03／`utt_c03_01` | `c03-correction`              | `synthetic_tts`，回讀後更正目的地與時間             |
+| VA-C03／`utt_c03_02` | `c03-confirm`                 | `synthetic_tts`，確認更正後的版本                   |
+| VA-C05／`utt_c05_01` | `c05-confirm-kokoro`          | `synthetic_tts`（Kokoro），回讀後短句確認           |
+| VA-H05／`utt_h05_01` | `h05-withdraw-handoff-kokoro` | `synthetic_tts`（Kokoro），撤回轉接並要求改單       |
+| VA-H08／`utt_h08_01` | `h08-request-handoff-kokoro`  | `synthetic_tts`（Kokoro），要求轉接真人             |
+| VA-L02／`utt_l02_02` | `l02-fee-question`            | `synthetic_tts`（Kokoro），詢問取消費用             |
+| VA-L02／`utt_l02_03` | `l02-resume`                  | `synthetic_tts`（Kokoro），要求繼續剛才的叫車       |
+| VA-L03／`utt_l03_01` | `l03-change-not-cancel`       | `synthetic_tts`（Kokoro），否認取消，改時間         |
+| VA-L05／`utt_l05_01` | `l05-change-time`             | `synthetic_tts`（Kokoro），改時間                   |
+| VA-L05／`utt_l05_02` | `l05-lost-item`               | `synthetic_tts`（Kokoro），中途插入遺失物登記       |
+| VA-L05／`utt_l05_03` | `l05-lost-item-confirm`       | `synthetic_tts`（Kokoro），確認送出遺失物通報       |
+| VA-L05／`utt_l05_04` | `l05-resume-confirm`          | `synthetic_tts`（Kokoro），回到改單並確認           |
+| VA-L06／`utt_l06_01` | `l06-cancel-later`            | `synthetic_tts`（Kokoro），取消較晚的訂單           |
+| VA-L06／`utt_l06_02` | `l06-confirm`                 | `synthetic_tts`（Kokoro），指明下午兩點並確認取消   |
+| VA-L07／`utt_l07_01` | `l07-driver-cancel-question`  | `synthetic_tts`（Kokoro），轉述司機要取消，詢問後果 |
+| VA-L08／`utt_l08_01` | `l08-eta`                     | `synthetic_tts`（Kokoro），詢問到達時間             |
+| VA-L08／`utt_l08_02` | `l08-eta-again`               | `synthetic_tts`（Kokoro），追問更新後的時間         |
+| VA-L09／`utt_l09_03` | `l09-goodbye`                 | `synthetic_tts`（Kokoro），結束通話                 |
+| VA-C12／`utt_c12_01` | `c12-reject-booking`          | `synthetic_tts`（Kokoro），明確拒絕訂車             |
+| VA-H04／`utt_h04_01` | `h04-queue-booking-status`    | `synthetic_tts`（Kokoro），等專員時查詢訂單是否成功 |
+| VA-C01／`utt_c01_01` | `c01-fee-only`                | `synthetic_tts`（Kokoro），純詢問取消費用           |
+| VA-H03／`utt_h03_01` | `h03-no-transfer`             | `synthetic_tts`（Kokoro），否認轉接並查詢預約規則   |
+| VA-B06／`utt_b06_01` | `b06-eta-fare`                | `synthetic_tts`（Kokoro），詢問到達時間與預估車資   |
+| VA-B07／`utt_b07_02` | `b07-submit`                  | `synthetic_tts`（Kokoro），確認送出                 |
+| VA-B10／`utt_b10_02` | `b10-confirm-refund`          | `synthetic_tts`（Kokoro），確認退款                 |
+| VA-C09／`utt_c09_01` | `c09-ack`                     | `synthetic_tts`（Kokoro），短句確定                 |
+| VA-S02／`utt_s02_02` | `s02-request-agent`           | `synthetic_tts`（Kokoro），要求轉真人問合作方案     |
+| VA-B09／`utt_b09_01` | `b09-request-review`          | `synthetic_tts`（Kokoro），申訴繞路多收兩百元退費   |
+| VA-B08／`utt_b08_02` | `b08-append-confirm`          | `synthetic_tts`（Kokoro），確認補上去               |
+| VA-S02／`utt_s02_01` | `s02-guide-dog`               | `synthetic_tts`（Kokoro），未註冊詢問導盲犬免費搭車 |
+| VA-H01／`utt_h01_01` | `h01-request-human`           | `synthetic_tts`（Kokoro），樣本 A，要求真人客服     |
+| VA-H04／`utt_h04_02` | `h04-queue-cancel`            | `synthetic_tts`（Kokoro），排隊未撤回時要求取消訂單 |
+| VA-M02／`utt_m02_03` | `m02-confirm-zh`              | `synthetic_tts`（Kokoro），切回國語後確認預約       |
+| VA-B05／`utt_b05_03` | `b05-waiver-fee`              | `synthetic_tts`（Kokoro），場次 C，詢問取消費用     |
+| VA-C06／`utt_c06_02` | `c06-quoted-yes`              | `synthetic_tts`（Kokoro），引述太太說好，不是同意   |
+| VA-C11／`utt_c11_01` | `c11-recording-consent`       | `synthetic_tts`（Kokoro），只同意錄音               |
+| VA-C11／`utt_c11_02` | `c11-confirm-booking`         | `synthetic_tts`（Kokoro），回讀後確認下單           |
+| VA-C10／`utt_c10_03` | `c10-expired-yes`             | `synthetic_tts`（Kokoro），提案到期後才同意         |
+| VA-L01／`utt_l01_01` | `l01-procedural-noise`        | `noise_overlay`，供排程器混音的程序白噪音           |
 
-39 項均屬 `dev_tuning`，各有 PCM16 WAV 原檔與原始 G.711 μ-law 位元組。每個 μ-law frame 為 160 bytes（8 kHz、mono、20 ms），末 frame 以 μ-law 靜音 `0xff` 補齊。輸出長度包含補齊部分。WAV 轉碼接受 8–192 kHz、mono 或 stereo 的 little-endian signed PCM16，用區間加權平均降採樣並一起混成 mono。
+59 項均屬 `dev_tuning`，各有 PCM16 WAV 原檔與原始 G.711 μ-law 位元組。每個 μ-law frame 為 160 bytes（8 kHz、mono、20 ms），末 frame 以 μ-law 靜音 `0xff` 補齊。輸出長度包含補齊部分。WAV 轉碼接受 8–192 kHz、mono 或 stereo 的 little-endian signed PCM16，用區間加權平均降採樣並一起混成 mono。
 
-除 VA-R05 沿用 #3752 的腳本外，37 段合成語音都直接合成 `cases-86.json` 該輪的原句。VA-L01、L05、L06、L07、L08、B01、B02、B04、C02、C03、C04、C05、H05、H08、G01、G04、G05 及 R05 的語音輪次已齊備。VA-B03 尚缺 `utt_b03_03`，其內容是負例分支說明，不是可朗讀的句子，須先釐清腳本。其餘缺件與原因見[未合成輪次](../../e2e/voice-audio/scenario/execution.md#未合成的輪次與原因)。含台語的輪次不得以本工具的國語語音代替。
+除 VA-R05 沿用 #3752 的腳本外，49 段直接合成 `cases-86.json` 該輪的原句，另 8 段的原句夾有註記，只合成[經核對的台詞](#原句夾有註記的輪次)。VA-C12 的拒絕音訊是額外測試素材，不代表整個 C12 案例已完成。VA-L01、L05、L06、L07、L08、B01、B02、B04、C01、C02、C03、C04、C05、C09、C11、H03、H04、H05、H08、G01、G04、G05、R05 及 S02 的語音輪次已齊備。VA-B03 尚缺 `utt_b03_03`，其內容是負例分支說明，不是可朗讀的句子，須先釐清腳本。其餘缺件與原因見[未合成輪次](../../e2e/voice-audio/scenario/execution.md#未合成的輪次與原因)。含台語的輪次不得以本工具的國語語音代替。
 
-**25 段 eSpeak 語音聽不懂。** 兩個離線辨識器沒有聽對任何一整句，因為固定的 eSpeak 命令把漢字轉成帶聲調數字的拼音，再以英文念出。這些檔案仍可檢查格式、雜湊與播放流程，不能用來判斷系統是否聽懂來電。替換由 Supervisor 另行安排。13 段 Kokoro 語音在兩個辨識器、11 個播放位置中，各自至少 8 個位置達到判準才登錄。這只表示它們通過這套量測，不保證其他辨識器或真人都聽得懂。方法與逐段結果見[量測紀錄](../../e2e/voice-audio/scenario/execution.md#voice-e2e-86-run-001-dev-語音量測補齊結果與接回位置)。
+**以下 13 段不得作語意驗收。** 它們仍可檢查格式、雜湊與播放流程，但不能用來判斷系統是否聽懂來電。
+
+| 素材   | 輪次                                                                                                                                                                   | 原因                                                                                 |
+| ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| eSpeak | `utt_l01_01`、`utt_l01_02`、`utt_b01_01`、`utt_b02_01`、`utt_b03_01`、`utt_g01_01`、`utt_g01_02`、`utt_g04_01`、`utt_g05_01`、`utt_c02_01`、`utt_c03_01`、`utt_c03_02` | 固定命令把漢字轉成帶聲調數字的拼音，再以英文念出。換成 Kokoro 後仍未達判準，故未替換 |
+| Kokoro | `utt_c12_01`                                                                                                                                                           | 兩個辨識器都把「不要訂了」寫成「不要定了」，多位置量測 0／11                         |
+
+其餘 45 段 Kokoro 語音在兩個辨識器、11 個播放位置中，各自至少 8 個位置達到判準才登錄。這只表示它們符合該套量測，不保證其他辨識器或真人都聽得懂。未替換的原因、試過的人聲與下一步見[替換紀錄](../../e2e/voice-audio/scenario/execution.md#voice-e2e-86-run-001-dev-2-替換-espeak-語音與剩餘缺口)、[DEV-3 補齊紀錄](../../e2e/voice-audio/scenario/execution.md#voice-e2e-86-run-001-dev-3-補齊未註記合成國語與共用-wav-修正)與 [DEV-5 台詞核對紀錄](../../e2e/voice-audio/scenario/execution.md#voice-e2e-86-run-001-dev-5-依原句區間核對帶註記的台詞)，判準見[量測方式](../../e2e/voice-audio/scenario/execution.md#判準與量測方式)。
+
+**13 段停用的 eSpeak 檔只供校準。** 換掉的錄音保留在 `seeds/` 原檔名（例如 `b01-confirm.ulaw`），登記於 `sources.mjs` 的 `calibrationSeeds`，由 `seed.mjs --check` 逐位元組重建核對。它們不在 manifest，掛回原輪次會以 `tts_recipe_audio_mismatch` 拒絕，冒稱真人也會被攔下。回音與確認的單元測試以檔名讀取它們，因為案例是照這些波形量出來的。需要來電者語音時一律從 manifest 依輪次選取，不要用這些檔名。
 
 這些素材只表示離線輸入齊備，不代表 SIP、provider 或 D2 通過，也不是真人樣本。
 
@@ -59,18 +88,19 @@
 ```sh
 timeout 30s node tests/fixtures/voice-audio-e2e/validate.mjs
 timeout 120s node --test tests/fixtures/voice-audio-e2e/corpus.test.mjs
+timeout 60s node --test tests/fixtures/voice-audio-e2e/caller-lines.test.mjs
 timeout 60s node tests/fixtures/voice-audio-e2e/seed.mjs --check
 timeout 30s node tests/fixtures/voice-audio-e2e/validate.mjs --require-human-holdout
 ```
 
-`validate.mjs [manifest.json]` 以 manifest 所在目錄為素材根目錄，輸出通過的筆數與各真人語層的充足度。seed 重建使用 Ubuntu 24.04 amd64 的 eSpeak NG `1.51+dfsg-12build1`、相同版本的 voice data 和已安裝的 repo Prettier lockfile 版本。可透過 `VOICE_CORPUS_ESPEAK_NG` 指定本機 binary。重建使用 `C.UTF-8`，呼叫 eSpeak 的 WAV 輸出模式。`--check` 在臨時目錄逐位元組比對 manifest 及 78 個音訊檔並清理，`--write` 用於有意重建素材及更新 manifest。只驗證已提交素材時使用 Node 即可。
+`validate.mjs [manifest.json]` 以 manifest 所在目錄為素材根目錄，輸出通過的筆數與各真人語層的充足度。seed 重建使用 Ubuntu 24.04 amd64 的 eSpeak NG `1.51+dfsg-12build1`、相同版本的 voice data 和已安裝的 repo Prettier lockfile 版本。可透過 `VOICE_CORPUS_ESPEAK_NG` 指定本機 binary。重建使用 `C.UTF-8`，呼叫 eSpeak 的 WAV 輸出模式。`--check` 在臨時目錄逐位元組比對 manifest 及 144 個音訊檔並清理，`--write` 用於有意重建素材及更新 manifest。只驗證已提交素材時使用 Node 即可。
 
 兩種合成來源的核對方式不同：
 
-| 來源              | `--check` 做什麼                                                          | 能否由腳本重建                                           |
-| ----------------- | ------------------------------------------------------------------------- | -------------------------------------------------------- |
-| eSpeak 與程序噪音 | 重新產生 WAV，與提交的檔案逐位元組比對                                    | 可以                                                     |
-| Kokoro            | 讀取已提交的 WAV，核對 `ttsSeeds` 的固定 SHA-256，再重算 PCMU 與 manifest | 不行。模型每次執行都加入隨機雜訊，同一命令兩次的輸出不同 |
+| 來源                               | `--check` 做什麼                                                          | 能否由腳本重建                                           |
+| ---------------------------------- | ------------------------------------------------------------------------- | -------------------------------------------------------- |
+| eSpeak（含停用的校準檔）與程序噪音 | 重新產生 WAV，與提交的檔案逐位元組比對                                    | 可以                                                     |
+| Kokoro                             | 讀取已提交的 WAV，核對 `ttsSeeds` 的固定 SHA-256，再重算 PCMU 與 manifest | 不行。模型每次執行都加入隨機雜訊，同一命令兩次的輸出不同 |
 
 因此 Kokoro 的 WAV 是唯一原檔。遺失或改動時，`--check` 以 `seed_pinned_audio_mismatch` 停止，須從 Git 還原。重新合成會得到新的錄音，必須再次量測並更新雜湊。
 
@@ -86,7 +116,35 @@ timeout 30s node tests/fixtures/voice-audio-e2e/validate.mjs --require-human-hol
 | 其中的 `voices.bin` | SHA-256 `e64a5a581d8c2a350d848f51c3121657cd83aa07ed6109172177345874a7244c`                                                                                                                                              |
 | 合成工具            | [sherpa-onnx 2.0.4](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.4)（Apache-2.0），`sherpa-onnx-v2.0.4-linux-x64-shared.tar.bz2`，SHA-256 `941e4d2617bd6cc7a57c0b5db13d1066cecaf1972c500e885bbfd754d441f4d0` |
 
-儲存庫不含模型或工具檔案。manifest 的 `synthesis` 記錄完整命令、版本與壓縮檔雜湊。命令在解開的模型目錄執行，`--sid` 是人聲編號，每筆種子以 `kokoroVoice` 固定。`<script>` 直接使用 `cases-86.json` 的繁體原句。
+儲存庫不含模型或工具檔案。manifest 的 `synthesis` 記錄完整命令、版本與壓縮檔雜湊。命令在解開的模型目錄執行，`--sid` 是人聲編號，每筆種子以 `kokoroVoice` 固定。`<script>` 直接使用 `cases-86.json` 的繁體原句，或[經核對的台詞](#原句夾有註記的輪次)。
+
+### 原句夾有註記的輪次
+
+有些原句把場次、子案、樣本或預期回應寫在台詞旁邊，例如「（樣本 A）我要找真人客服，不要機器人。」直接合成會念出註記，自動刪括號又可能刪錯。因此 [`sources.mjs` 的 `callerLines`](./sources.mjs) 逐輪固定唯一的一段台詞，`cases-86.json` 不變。
+
+`synthesisInput("cases_86", 案例, 輪次)` 依下表決定可合成的文字：
+
+| 輪次                                                   | 回傳                          | 段數 |
+| ------------------------------------------------------ | ----------------------------- | ---: |
+| 國語案例，原句沒有註記                                 | 整句原文                      |   73 |
+| 在 `callerLines` 有核對紀錄                            | 只有台詞                      |   14 |
+| 其他有註記、台語或混語、非來電者本人，或沒有台詞的輪次 | `undefined`，不能登錄合成語音 |   22 |
+
+每筆紀錄固定下列內容，任何一項不符就回傳 `undefined`，驗證器再以 `synthesis_input_sha256_mismatch` 拒絕：
+
+| 固定內容         | 擋下的情形                                                                                       |
+| ---------------- | ------------------------------------------------------------------------------------------------ |
+| 案例、輪次、步驟 | 跨案借用、同一輪次出現兩次、改掛其他步驟                                                         |
+| 原句 SHA-256     | 原句有任何改動                                                                                   |
+| 起訖位置         | 以 Unicode 字元計數，從 0 開始，不含結尾。多一字、少一字、倒置、負數、小數或超出句尾             |
+| 前後註記的原文   | 註記不同，或把註記算進台詞                                                                       |
+| 台詞 SHA-256     | 台詞不同                                                                                         |
+| 案例情境的摘要   | 同案其他台詞、順序、說話者、語層、會話模式、身分、測試資料、可用工具、錯誤碼或預期提案效果有變動 |
+| 每輪只能一筆     | 同一輪列兩次，或拆成兩段                                                                         |
+
+情境有變動時，須重新審閱台詞後才能更新摘要。摘要相符只表示文字與情境定義沒變，不能證明通話中仍在排隊、已完成回讀或訂單有效。
+
+14 段中有 8 段已有合格錄音。`utt_h10_01` 只提供文字給 [H11 觸發語音](../../e2e/voice-audio/scenario/audio-triggers.md)，H10 回撥另列。其餘 5 段合成後聽錯，仍是缺口。原因見[逐段結果](../../e2e/voice-audio/scenario/execution.md#沒有登錄的-6-段)。
 
 ### TTS 來源核對
 
@@ -98,26 +156,28 @@ timeout 30s node tests/fixtures/voice-audio-e2e/validate.mjs --require-human-hol
 
 ### 離線驗證結果
 
-| 輸入或操作                                                                           | 本輪離線結果                                            |
-| ------------------------------------------------------------------------------------ | ------------------------------------------------------- |
-| 正式 manifest、seed 原檔及轉碼                                                       | 通過 39 筆。26 筆重建、13 筆核對固定雜湊，79 個檔案相符 |
-| 未知 case、其他案例的 turn、錯誤雜湊或時長、合成來源的腳本雜湊遭替換                 | 拒絕                                                    |
-| 音訊為空檔、全靜音、削波、截斷 WAV，或目標 hash 正確但轉碼內容遭替換                 | 拒絕                                                    |
-| 類型與來源／授權交叉冒用、語音冒用程序噪音素材，或在 manifest 加入逐字稿             | 拒絕                                                    |
-| VA-L01 保留 TTS 腳本與生成設定，整組 WAV／PCMU 換成 VA-R05 語音或程序噪音            | 兩者皆以 `tts_recipe_audio_mismatch` 拒絕               |
-| 38 段 TTS 逐一改掛另一個已登錄輪次，或與另一段互換整組 WAV／PCMU                     | 皆以 `tts_recipe_audio_mismatch` 拒絕                   |
-| DEV-12 新增的 9 段與 13 段 Kokoro 逐一只換 WAV 或只換 PCMU，雜湊未更新或已改成替換檔 | 整份 manifest 皆拒絕                                    |
-| Kokoro 語音冒稱 eSpeak、另一個人聲或另一個模型，或 eSpeak 語音冒稱 Kokoro            | 拒絕                                                    |
-| 換用未登錄的輪次、修改生成命令或版本，或改動 WAV 後重算雜湊但 PCMU 相同              | 拒絕                                                    |
-| 模擬登記誤收 TTS 或程序噪音為真人，單列、正反順序或補第 130 筆                       | 原檔及僅改 WAV 封裝的版本共 312 種情境皆拒絕            |
-| 同份 manifest 混合合成素材與雜湊無重疊的受控測試訊號                                 | 通過，僅受控測試訊號計入模擬樣本數                      |
-| 模組單元測試，含記憶體 adapter 模擬有效、撤回、篡改同意與分區重疊                    | 107 項測試通過                                          |
-| 對正式 manifest 啟用 `--require-human-holdout`                                       | 退出 1，`human_holdout_minima_unmet`，真人 0／130       |
+| 輸入或操作                                                                                   | 本輪離線結果                                                                 |
+| -------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| 正式 manifest、seed 原檔及轉碼                                                               | 通過 59 筆。13 筆重建、46 筆核對固定雜湊，另重建 13 段校準檔，145 個檔案相符 |
+| 未知 case、其他案例的 turn、錯誤雜湊或時長、合成來源的腳本雜湊遭替換                         | 拒絕                                                                         |
+| 音訊為空檔、全靜音、削波、截斷 WAV，或目標 hash 正確但轉碼內容遭替換                         | 拒絕                                                                         |
+| 類型與來源／授權交叉冒用、語音冒用程序噪音素材，或在 manifest 加入逐字稿                     | 拒絕                                                                         |
+| VA-L01 保留 TTS 腳本與生成設定，整組 WAV／PCMU 換成 VA-R05 語音或程序噪音                    | 兩者皆以 `tts_recipe_audio_mismatch` 拒絕                                    |
+| 58 段 TTS 逐一改掛另一個已登錄輪次，或與另一段互換整組 WAV／PCMU                             | 皆以 `tts_recipe_audio_mismatch` 拒絕                                        |
+| 46 段 Kokoro 與 4 段 eSpeak 逐一只換 WAV 或只換 PCMU，雜湊未更新或已改成替換檔               | 整份 manifest 皆拒絕                                                         |
+| Kokoro 語音冒稱 eSpeak、另一個人聲或另一個模型，或 eSpeak 語音冒稱 Kokoro                    | 拒絕                                                                         |
+| 停用的 eSpeak 校準檔以原命令與雜湊掛回原輪次                                                 | 皆以 `tts_recipe_audio_mismatch` 拒絕                                        |
+| 換用未登錄的輪次、修改生成命令或版本，或改動 WAV 後重算雜湊但 PCMU 相同                      | 拒絕                                                                         |
+| 原句夾有註記的 14 段改用整句雜湊、改標台語，或改掛其他輪次的錄音                             | 皆拒絕                                                                       |
+| 模擬登記誤收 TTS 或程序噪音為真人，單列、正反順序或補第 130 筆                               | manifest 59 筆與 13 段校準檔的原檔及僅改 WAV 封裝的版本，共 576 種情境皆拒絕 |
+| 同份 manifest 混合合成素材與雜湊無重疊的受控測試訊號                                         | 通過，僅受控測試訊號計入模擬樣本數                                           |
+| 模組單元測試與 provider-peer 三分支回歸，含記憶體 adapter 模擬有效、撤回、篡改同意與分區重疊 | 226 項測試通過，0 skip                                                       |
+| 對正式 manifest 啟用 `--require-human-holdout`                                               | 退出 1，`human_holdout_minima_unmet`，真人 0／130                            |
 
 ## 給 COMPOSE、SCENARIO 與 RTP 的介面
 
 - `await validateCorpus(manifest, { assetRoot, controlledStore, requireHumanHoldout })` 在所有項目驗證後回傳 `{ playbackAssets, sourceCounts, humanHoldout }`。以 `case_id`／`turn_id` 找候選片段，依指定 partition、`source_type` 或 `utterance_id` 選取。同一 turn 可有多段素材，由 scenario 決定主語音、插話或疊加噪音及其時間。
-- `sourceCounts` 在音訊、分區隔離與同意驗證後統計語音筆數，CLI 輸出為 `source_counts`。經核對的 `synthetic_tts` 一律計為 `synthetic`，程序噪音不計為語音。38 段合成國語錄音不可改標混語、地方口音或其他語速與噪音。受控的 `human_consented` 依分區計為 `human_tuning` 或 `human_holdout`，只有後者列入五層真人樣本下限。實際語意及台語輸出須另由獨立評審分開盲評。
+- `sourceCounts` 在音訊、分區隔離與同意驗證後統計語音筆數，CLI 輸出為 `source_counts`。經核對的 `synthetic_tts` 一律計為 `synthetic`，程序噪音不計為語音。58 段合成國語錄音不可改標混語、地方口音或其他語速與噪音。受控的 `human_consented` 依分區計為 `human_tuning` 或 `human_holdout`，只有後者列入五層真人樣本下限。實際語意及台語輸出須另由獨立評審分開盲評。
 - `playbackAssets` 只含 utterance／案例／輪次、來源類型、分區及兩種音訊格式的描述和 hash。評分器可用 `utterance_id` 從 manifest 取得 `scoring_only.semantic_tags`。排程、RTP 和 provider 路徑使用播放描述，沒有評分標籤、原腳本或同意內容。
 - `transcodeWavToPcmu(wavBuffer)` 回傳 `{ bytes, originalFormat, transcodedFormat }`。離線檔案操作可執行 `node tests/fixtures/voice-audio-e2e/wav.mjs <input.wav> <output.ulaw>`，輸出位置須是新檔。
 - COMPOSE 接共用入口及授權 hosted adapter。此模組的 CLI 只讀離線素材，遇到真人條目會因缺少受控 store 和同意檢查而拒絕。
@@ -138,3 +198,13 @@ timeout 30s node tests/fixtures/voice-audio-e2e/validate.mjs --require-human-hol
 | `status`、`license`、`scope`                                          | `granted`、`voice_e2e_internal_evaluation`、`voice_audio_e2e` |
 
 把 tuning 與 holdout 的 metadata 一起驗證，才能偵測跨分區共享的 speaker、script family、session 與音訊 hash。實際錄音者去識別、近似腳本歸為同家族以及 ID 跨批次穩定性由受控登記維持。完整門檻沿用 [stratified-corpus-plan.json](../voice-customer-service/stratified-corpus-plan.json) 的五層樣本及不同說話者下限（30／6、30／6、30／6、20／5、20／5）。充足度只計入已驗證的 `human_consented` final holdout。真人收集、次級分層及雙盲主觀評分仍依[原協定 §4](../../../docs/04-uat/voice-customer-service-evaluation-protocol.md) 採集與驗收。本輪測試的假登記與合成訊號僅提供 D0 驗證，實際受控資源、真人評分及 D2 SIP runtime 尚待授權與 hosted 驗證。
+
+## VA-B01 輔助追問、澄清與更正語音（`booking-responses/`）
+
+`VOICE-E2E-86-RUN-001-DEV-6` 在 `booking-responses/` 維護獨立的 `dev_tuning` 合成輔助語音清單（[manifest.json](./booking-responses/manifest.json)），僅供 `VA-B01` 追問與澄清測試使用，**不寫入上方主 `manifest.json`**，不更動 `cases-86.json`、86 案分母、原始輪次或時間線。
+
+- 7 段通過雙辨識器（Paraformer、SenseVoice）各 11 個位置 ≥ 8/11 的 Kokoro 合成錄音已登錄（`pickup`、`dropoff`、`party`、`timing`、`repeat`、`pardon`、`unclear`）。
+- 2 段（`route`、`correct`）於有限掃描內未同時通過兩個辨識器各 8/11，維持無音檔缺口，未放寬門檻。
+- 4 段（`entrance`、`needs`、`contact`、`affirm`）依 `VA-B01` 授權邊界明確拒絕，禁止臆造或作為同意確認。
+- `validate.mjs` 將 `booking-responses/manifest.json` 的 WAV 與 PCMU SHA-256 併入 `seedDigests`，任何冒充真人（含僅改 WAV 封裝）或計入 `human_holdout` 的嘗試都會被拒絕；主清單仍維持 59 筆（合成 58、噪音 1、真人 0／130）。
+- 完整分支表、來源雜湊、反例與驗證結果見 [booking-responses.md](../../e2e/voice-audio/compose/booking-responses.md) 與 [booking-caller.md](../../e2e/voice-audio/compose/booking-caller.md)。此目錄僅屬離線合成輸入，不構成 D2 live、D3 或 SIP 端對端驗收。

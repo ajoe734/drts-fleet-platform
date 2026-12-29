@@ -68,9 +68,12 @@ test("warmed 400 ms causal echo window catches direct and reflected echoes and c
   });
 
   // Real caller interruption onset is accepted with a definitive echo check.
-  const interruptOnset = Buffer.from(
-    corpusInput("c04-correction").ulaw.subarray(FRAME_BYTES, FRAME_BYTES * 2),
-  );
+  const { ulaw } = corpusInput("c04-correction-kokoro");
+  const onsetGate = createSpeechGate();
+  const interruptOnset = Array.from(
+    { length: ulaw.length / FRAME_BYTES },
+    (_, i) => ulaw.subarray(i * FRAME_BYTES, (i + 1) * FRAME_BYTES),
+  ).find((frame) => onsetGate.assess(frame).speechCandidate);
   assert.deepEqual(gate.assess(interruptOnset), {
     speechCandidate: true,
     likelyEcho: false,

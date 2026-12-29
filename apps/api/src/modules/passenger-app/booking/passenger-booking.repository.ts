@@ -1,9 +1,14 @@
-import { Injectable, Logger } from "@nestjs/common";
+import { Inject, Injectable, Logger, Optional } from "@nestjs/common";
 import { DatabaseService } from "../../../common/db/database.service";
 import type { PoolClient } from "pg";
 import { ApiRequestError } from "../../../common/api-envelope";
 import type { OwnedMobilityQueryExecutor } from "../../owned-mobility/owned-mobility.repository";
 import { assertPassengerCanBook } from "../payment/booking-payment.guard";
+import {
+  activePaymentProviderName,
+  PAYMENT_RUNTIME,
+} from "../payment/payment-method.service";
+import type { PaymentRuntime } from "../payment/payment-runtime.config";
 
 export interface BookingCommandReceipt {
   key: string;
@@ -57,7 +62,22 @@ function completedOrder(
 @Injectable()
 export class PassengerBookingRepository {
   private readonly logger = new Logger(PassengerBookingRepository.name);
-  constructor(private readonly db: DatabaseService) {}
+  constructor(
+    private readonly db: DatabaseService,
+    @Optional()
+    @Inject(PAYMENT_RUNTIME)
+    private readonly paymentRuntime?: PaymentRuntime,
+  ) {}
+
+  private resolveActiveProvider(
+    activeProvider?: string | null,
+  ): string | null | undefined {
+    if (activeProvider !== undefined) return activeProvider;
+    if (this.paymentRuntime !== undefined)
+      return activePaymentProviderName(this.paymentRuntime);
+    const envProvider = process.env.PSP_PROVIDER?.trim();
+    return envProvider ? envProvider : undefined;
+  }
 
   async findCompletedBooking(
     passengerId: string,
@@ -105,6 +125,7 @@ export class PassengerBookingRepository {
     paymentMethodId: string,
     persistRide: (executor: PoolClient) => Promise<void>,
     command?: BookingCommandReceipt,
+    activeProvider?: string | null,
   ): Promise<void> {
     const client = await this.db.connect();
     let committed = false;
@@ -157,7 +178,12 @@ export class PassengerBookingRepository {
             true,
           );
       }
-      await assertPassengerCanBook(client, passengerId, paymentMethodId);
+      await assertPassengerCanBook(
+        client,
+        passengerId,
+        paymentMethodId,
+        this.resolveActiveProvider(activeProvider),
+      );
       await persistRide(client);
       try {
         await this.createBookingHistory(

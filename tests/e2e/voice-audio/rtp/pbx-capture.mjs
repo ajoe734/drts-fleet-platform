@@ -9,6 +9,13 @@ const LOOPBACK = 0x7f000001;
 export const UA_SIP_PORT = 15061;
 export const PBX_SIP_PORT = 15060;
 
+// Same fixed loopback slots as sip-ua-spike/caller.py. Slot 2 skips
+// 16004/16005, the agent's pair. Never learn a slot from captured SDP.
+export function loopbackCallerPorts(slot) {
+  requireValue([0, 1, 2].includes(slot), "invalid_ua_slot");
+  return { sip: UA_SIP_PORT + slot, rtp: [16000, 16002, 16006][slot] };
+}
+
 export function requireValue(condition, message) {
   if (!condition) throw new Error(message);
 }
@@ -73,13 +80,16 @@ export function readUdpDatagrams(bytes) {
  * later are counted, never analyzed. One that only arrived late, after a packet
  * that follows it, still belongs to the call.
  */
-export function readCall(bytes) {
+export function readCall(bytes, callerSlot) {
+  const { sip: sipPort, rtp } = loopbackCallerPorts(
+    callerSlot === undefined ? 0 : callerSlot,
+  );
   const datagrams = readUdpDatagrams(bytes);
   const signalling = [];
   const media = [];
   for (const datagram of datagrams) {
     const ports = [datagram.from, datagram.to];
-    if (ports.includes(PBX_SIP_PORT) || ports.includes(UA_SIP_PORT)) {
+    if (ports.includes(PBX_SIP_PORT) || ports.includes(sipPort)) {
       signalling.push({ ...datagram, sip: parseSipMessage(datagram.payload) });
     } else {
       media.push(datagram);
@@ -91,8 +101,8 @@ export function readCall(bytes) {
   let position = 0;
   function step(name, fromUa, matches) {
     const [from, to] = fromUa
-      ? [UA_SIP_PORT, PBX_SIP_PORT]
-      : [PBX_SIP_PORT, UA_SIP_PORT];
+      ? [sipPort, PBX_SIP_PORT]
+      : [PBX_SIP_PORT, sipPort];
     for (; position < signalling.length; position += 1) {
       const message = signalling[position];
       if (
@@ -118,6 +128,13 @@ export function readCall(bytes) {
   const uaPort = extractSdpRtpTarget(invite.sip.body)?.port;
   const pbxPort = extractSdpRtpTarget(answer.sip.body)?.port;
   requireValue(uaPort && pbxPort && uaPort !== pbxPort, "missing_sdp_audio");
+  if (callerSlot !== undefined) {
+    requireValue(uaPort === rtp, "wrong_caller_rtp_port");
+    requireValue(
+      pbxPort >= 16010 && pbxPort <= 16018 && pbxPort % 2 === 0,
+      "wrong_pbx_rtp_port",
+    );
+  }
   const packets = [];
   const latest = {};
   let afterBye = 0;
