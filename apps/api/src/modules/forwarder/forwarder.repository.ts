@@ -4,6 +4,7 @@ import type {
   AdapterHealthRecord,
   ForwardedOrderAcceptRelayClaim,
   ForwardedOrderRecord,
+  ForwardedOrderStatus,
 } from "@drts/contracts";
 
 import { DatabaseService } from "../../common/db";
@@ -46,9 +47,104 @@ export function resolveEffectiveForwardedOfferEpoch(
   );
 }
 
+export const FORWARDER_PLATFORM_OUTCOMES: ReadonlySet<unknown> =
+  new Set<ForwardedOrderStatus>([
+    "confirmed_by_platform",
+    "completed_synced",
+    "lost_race",
+    "cancelled_by_platform",
+  ]);
+
+export type ForwardedRoundConfirmationState =
+  | { state: "undecided"; driverId: null }
+  | { state: "confirmed_local"; driverId: string }
+  | { state: "confirmed_non_local"; driverId: null };
+
+type ForwardedOrderRecordWithNativeState = ForwardedOrderRecord & {
+  nativeEventOrderState?: {
+    offerEpoch?: number;
+    outcome?: ForwardedOrderStatus;
+    confirmationDecision?: "local" | "non_local" | null;
+    confirmedLocalDriverId?: string | null;
+  } | null;
+};
+
+/**
+ * The platform result already recorded for this offer round, if any. A sync
+ * failure only masks it, so `markSyncFailed` keeps it in the error payload
+ * (and `nativeEventOrderState` preserves the same-epoch committed outcome).
+ */
+export function resolveRecordedForwardedPlatformOutcome(
+  order: ForwardedOrderRecord | undefined,
+): ForwardedOrderStatus | null {
+  if (!order) {
+    return null;
+  }
+  if (order.status !== "sync_failed") {
+    return FORWARDER_PLATFORM_OUTCOMES.has(order.status) ? order.status : null;
+  }
+  const errorOutcome = order.lastSyncError?.payload?.recordedPlatformOutcome;
+  if (FORWARDER_PLATFORM_OUTCOMES.has(errorOutcome)) {
+    return errorOutcome as ForwardedOrderStatus;
+  }
+  const stored = (order as ForwardedOrderRecordWithNativeState)
+    .nativeEventOrderState;
+  if (
+    stored &&
+    typeof stored.offerEpoch === "number" &&
+    stored.offerEpoch === resolveEffectiveForwardedOfferEpoch(order) &&
+    FORWARDER_PLATFORM_OUTCOMES.has(stored.outcome)
+  ) {
+    return stored.outcome as ForwardedOrderStatus;
+  }
+  return null;
+}
+
+/**
+ * Resolves whether this offer round has a committed confirmation decision
+ * (local driver vs non-local winner) or is still undecided. Shared by
+ * `ForwarderService` confirmation attribution and effective occupancy checks.
+ */
+export function resolveForwardedRoundConfirmationState(
+  order: ForwardedOrderRecord,
+  offerEpoch: number = resolveEffectiveForwardedOfferEpoch(order),
+): ForwardedRoundConfirmationState {
+  const stored = (order as ForwardedOrderRecordWithNativeState)
+    .nativeEventOrderState;
+  if (stored && stored.offerEpoch === offerEpoch) {
+    if (stored.confirmationDecision === "local") {
+      const localDriverId =
+        typeof stored.confirmedLocalDriverId === "string" &&
+        stored.confirmedLocalDriverId.trim().length > 0
+          ? stored.confirmedLocalDriverId.trim()
+          : order.acceptedDriverId;
+      return localDriverId
+        ? { state: "confirmed_local", driverId: localDriverId }
+        : { state: "confirmed_non_local", driverId: null };
+    }
+    if (stored.confirmationDecision === "non_local") {
+      return { state: "confirmed_non_local", driverId: null };
+    }
+  }
+  if (offerEpoch === resolveEffectiveForwardedOfferEpoch(order)) {
+    const committedOutcome = resolveRecordedForwardedPlatformOutcome(order);
+    if (
+      committedOutcome === "confirmed_by_platform" ||
+      committedOutcome === "completed_synced"
+    ) {
+      return order.acceptedDriverId !== null
+        ? { state: "confirmed_local", driverId: order.acceptedDriverId }
+        : { state: "confirmed_non_local", driverId: null };
+    }
+  }
+  return { state: "undecided", driverId: null };
+}
+
 // Only a dispatched claim (not a broadcast or a provisional claim)
-// reserves a driver during the provider round trip. Native terminal
-// results release the claim even if the historical receipt is retained.
+// reserves a driver while the round outcome is still undecided. Once a
+// platform outcome is committed (including when masked by sync_failed),
+// effective occupancy follows that committed outcome and confirmation
+// decision rather than falling back to historical acceptRelayClaims.
 export function blocksOwnedAcceptance(
   order: ForwardedOrderRecord,
   driverId: string,
@@ -62,14 +158,35 @@ export function blocksOwnedAcceptance(
     ].includes(order.status)
   )
     return false;
-  if (order.acceptedDriverId === driverId) return true;
-  if (order.status === "confirmed_by_platform" && order.acceptedDriverId)
+  const effectiveEpoch = resolveEffectiveForwardedOfferEpoch(order);
+  const committedOutcome = resolveRecordedForwardedPlatformOutcome(order);
+  if (
+    committedOutcome === "completed_synced" ||
+    committedOutcome === "lost_race" ||
+    committedOutcome === "cancelled_by_platform"
+  ) {
     return false;
-  const claim = order.acceptRelayClaims?.[driverId] ?? order.acceptRelayClaim;
+  }
+  if (committedOutcome === "confirmed_by_platform") {
+    const confirmation = resolveForwardedRoundConfirmationState(
+      order,
+      effectiveEpoch,
+    );
+    return (
+      confirmation.state === "confirmed_local" &&
+      confirmation.driverId === driverId
+    );
+  }
+  if (order.acceptedDriverId === driverId) return true;
+  const claim =
+    order.acceptRelayClaims?.[driverId] ??
+    (order.acceptRelayClaim?.driverId === driverId
+      ? order.acceptRelayClaim
+      : null);
   return (
     claim?.driverId === driverId &&
     claim.state === "dispatched" &&
-    claim.offerEpoch === resolveEffectiveForwardedOfferEpoch(order)
+    claim.offerEpoch === effectiveEpoch
   );
 }
 
@@ -81,8 +198,10 @@ export async function lockAndCheckForwardedTrip(
   const mirrors = await tx.query<{ record: ForwardedOrderRecord }>(
     `SELECT record FROM ops.phase1_forwarded_orders
        WHERE status IN ('broadcasted','accept_pending','confirmed_by_platform','sync_failed')
-         AND (record->>'acceptedDriverId' = $1 OR record->'acceptRelayClaims' ? $1
-              OR record->'acceptRelayClaim'->>'driverId' = $1)`,
+         AND (record->>'acceptedDriverId' = $1
+              OR record->'acceptRelayClaims' ? $1
+              OR record->'acceptRelayClaim'->>'driverId' = $1
+              OR record->'nativeEventOrderState'->>'confirmedLocalDriverId' = $1)`,
     [driverId],
   );
   return mirrors.rows.some(({ record }) =>
