@@ -229,20 +229,48 @@ it("starts the next call at v1 even with a reused operation ref and ignores the 
   ).toBeTruthy();
 });
 
-it("orders same-version snapshots by issue time even when an earlier GET carries a newer receipt", async () => {
-  render(<Harness />);
-  await nextPoll();
-  await deliver(1, {
-    ...draft(2, receipt("pending", 4)),
-    conversationMode: "connected",
-  });
-  await deliver(0, {
-    ...draft(2, receipt("succeeded", 5)),
-    conversationMode: "assistant",
-  });
-  expectSuccess(2, 5);
-  expect(assistRef.current?.draft?.conversationMode).toBe("connected");
-});
+it.each([
+  ["pending", 4, 5, true],
+  ["pending", 1, 1, true],
+  ["accepted", 1, 1, true],
+  ["pending", 2, 3, true],
+  ["pending", 2, 1, false],
+  ["pending", undefined, undefined, false],
+] as const)(
+  "keeps the connected snapshot after %s v%s when an earlier GET returns success v%s (advance: %s)",
+  async (status, before, after, advance) => {
+    render(<Harness />);
+    await nextPoll();
+    const initial = receipt(status, before);
+    await deliver(1, {
+      ...draft(2, initial),
+      conversationMode: "connected",
+    });
+    expect(
+      document.querySelector("[data-callcenter-linked-orders]"),
+    ).toBeNull();
+    await deliver(0, {
+      ...draft(2, receipt("succeeded", after)),
+      conversationMode: "assistant",
+    });
+    expect(assistRef.current?.draft?.conversationMode).toBe("connected");
+    expect(screen.getByText(/^connected\b/)).toBeTruthy();
+    if (advance) {
+      expectSuccess(2, after);
+    } else {
+      expect(assistRef.current?.draft?.authoritativeReceipts).toStrictEqual([
+        initial,
+      ]);
+      expect(
+        document.querySelector("[data-callcenter-authoritative-receipts]")
+          ?.textContent,
+      ).toContain("create_booking: pending");
+      expect(
+        document.querySelector("[data-callcenter-linked-orders]"),
+      ).toBeNull();
+    }
+  },
+);
 
 it.each([
   [undefined, undefined],
