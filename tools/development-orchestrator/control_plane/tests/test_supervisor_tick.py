@@ -404,6 +404,46 @@ save_runtime_state(config, state)
             self.assertEqual(events["failed"]["status"], "failed")
             self.assertEqual(events["failed"]["error"], "launch failed")
 
+    def test_pause_save_spanning_delivery_checkpoint_keeps_the_lease(self) -> None:
+        def dispatch(config, _state, _report):
+            return runtime.enqueue_event(config, {
+                "event_id": "new", "target_agent": "b", "task_id": "U", "message": "launch",
+            })
+
+        def launch(config, state, *_args, **_kwargs):
+            nonlocal writer
+            writer = runtime_repo.load_runtime_state(config)
+            self.assertEqual(writer["queue"]["events"]["new"]["status"], "queued")
+            state["workers"]["run"] = {"run_id": "run", "queue_event_id": "new", "status": "running"}
+            return True, "run", None
+
+        def sync(config, _state):
+            checkpoint = json.loads(self.path.read_text())
+            self.assertEqual(checkpoint["queue"]["events"]["new"]["run_id"], "run")
+            writer["provider_pauses"]["a"] = {"kind": "maintenance"}
+            runtime_repo.save_runtime_state(config, writer)
+            if fail:
+                raise RuntimeError("sync failed")
+            return False
+
+        runtime.sync_github_bus.side_effect = sync
+        for fail in (False, True):
+            with self.subTest(fail=fail), patch.object(
+                runtime, "dispatch_ready_tasks", side_effect=dispatch
+            ), patch.object(runtime, "start_worker_for_request", side_effect=launch):
+                writer = {}
+                runtime_repo.save_runtime_state(self.config, runtime_repo.default_state())
+                Path(self.config["paths"]["event_queue"]).write_text("")
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "sync failed"):
+                        runtime.run_once(self.config, watch=False, quiet=True)
+                else:
+                    self.assertTrue(runtime.run_once(self.config, watch=False, quiet=True))
+                final = json.loads(self.path.read_text())
+                self.assertEqual(final["provider_pauses"]["a"]["kind"], "maintenance")
+                self.assertEqual(final["queue"]["events"]["new"]["status"], "started")
+                self.assertEqual(final["workers"]["run"]["status"], "running")
+
     def test_rebuilt_queue_cannot_split_an_updated_retry_record(self) -> None:
         runtime.enqueue_event(self.config, {
             "event_id": "retry", "target_agent": "b", "task_id": "U", "message": "retry",
