@@ -30,8 +30,8 @@ export function readErrorCode(error: unknown) {
   }
   if (
     code === "CONTEXT_CLOSED" ||
-    title?.startsWith("Request context disposed") ||
-    title === "Target page, context or browser has been closed"
+    title?.includes("Request context disposed") ||
+    title?.includes("Target page, context or browser has been closed")
   )
     return "CONTEXT_CLOSED";
   if (native?.name === "TimeoutError" || /timed out|timeout/i.test(title ?? ""))
