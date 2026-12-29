@@ -161,6 +161,7 @@ function example(race) {
   function exchange(name, atMs, outcome = "succeeded") {
     const toolCallIdHash = hash();
     const tool = { name, workerSessionIdHash, toolCallIdHash };
+    if (name.endsWith("_confirmation")) tool.proposalIdHash = proposalIdHash;
     events.push(
       { type: "tool_call_started", ...tool, atMs },
       { type: "tool_call_completed", ...tool, atMs: atMs + 2, outcome },
@@ -179,14 +180,21 @@ function example(race) {
     success ? "committed" : "failed",
   );
   const receipt = hash();
-  if (success)
+  events.push({
+    type: "handoff_connected",
+    ...handoff,
+    agentChannelIdHash,
+    atMs: 19,
+  });
+  if (success) {
+    events.push({ type: "confirmation_decided", proposalIdHash, atMs: 19 });
     events.push({
       type: "receipt_committed",
       proposalIdHash,
       receiptIdHash: receipt,
       atMs: 19,
     });
-  else
+  } else
     events.push({
       type: "handoff_media_ack",
       ...handoff,

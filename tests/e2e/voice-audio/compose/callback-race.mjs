@@ -771,6 +771,7 @@ export function checkCallbackRace(trace) {
   const all = (type) => events.filter((e) => e.type === type);
   const one = (type) => all(type).length === 1 && all(type)[0];
   const reserved = one("handoff_requested"),
+    answered = one("handoff_connected"),
     presented = one("proposal_presented");
   const confirm = commands[2],
     rb = a?.readback;
@@ -795,6 +796,11 @@ export function checkCallbackRace(trace) {
       trace.channel !== trace.seatChannel &&
       reserved?.attemptIdHash === transfer.attempt &&
       reserved.leaseIdHash === transfer.lease &&
+      hash(reserved.ownerIdHash) &&
+      answered?.attemptIdHash === transfer.attempt &&
+      answered.leaseIdHash === transfer.lease &&
+      answered.ownerIdHash === reserved.ownerIdHash &&
+      answered.agentChannelIdHash === trace.seatChannel &&
       reserved.atMs >= commands[0].atMs &&
       reserved.atMs <= commands[1].atMs &&
       hash(trace.prompt) &&
@@ -807,10 +813,13 @@ export function checkCallbackRace(trace) {
       a.waiting === "ringing" &&
       expected.length === starts.length &&
       starts.length === results.length &&
+      new Set(starts.map((e) => e.toolCallIdHash)).size === starts.length &&
       starts.every(
         (e, i) =>
           e.name === expected[i] &&
           e.workerSessionIdHash === trace.sessionIdHash &&
+          results[i].workerSessionIdHash === trace.sessionIdHash &&
+          (i === 4 || results[i].outcome === "succeeded") &&
           hash(e.toolCallIdHash) &&
           e.toolCallIdHash === results[i].toolCallIdHash &&
           results[i].name === e.name &&
@@ -819,6 +828,8 @@ export function checkCallbackRace(trace) {
       ) &&
       starts[1].atMs >= commands[1].atMs &&
       starts[4].atMs >= confirm.atMs &&
+      answered.atMs >= starts[4].atMs &&
+      answered.atMs <= results[4].atMs &&
       starts[4].toolCallIdHash === a.request &&
       hash(rb?.confirmation) &&
       hash(rb.script) &&
@@ -827,13 +838,18 @@ export function checkCallbackRace(trace) {
       hash(rb.playback) &&
       hash(rb.proposal) &&
       rb.proposal === confirm.proposalIdHash &&
+      rb.proposal === starts[3].proposalIdHash &&
+      rb.proposal === starts[4].proposalIdHash &&
       rb.playback === confirm.playbackIdHash &&
       rb.playback === presented?.playbackIdHash &&
       rb.proposal === presented.proposalIdHash &&
       rb.generation === presented.playbackGeneration &&
+      Number.isSafeInteger(rb.generation) &&
+      rb.generation > 0 &&
       rb.generation === confirm.playbackGeneration &&
       rb.ended <= confirm.atMs &&
       rb.ended >= results[3].atMs &&
+      presented.atMs >= results[3].atMs &&
       presented.atMs <= confirm.atMs &&
       results[4].atMs <= one("sip_bye")?.atMs &&
       hash(recording?.manifestSha256) &&
@@ -873,6 +889,7 @@ export function checkCallbackRace(trace) {
         a.response.status < 300 &&
         results[4].outcome === "committed" &&
         a.takeover === "VOICE_HANDOFF_INVALID_STATE" &&
+        one("confirmation_decided")?.proposalIdHash === rb.proposal &&
         committed?.receiptIdHash === a.receipt &&
         committed.proposalIdHash === rb.proposal &&
         committed.atMs >= starts[4].atMs &&
@@ -892,6 +909,7 @@ export function checkCallbackRace(trace) {
         !a.task &&
         !a.receipt &&
         !a.atomic &&
+        !all("confirmation_decided").length &&
         !all("receipt_committed").length &&
         a.takeover === a.lease + 1 &&
         a.finalLease >= a.takeover &&
