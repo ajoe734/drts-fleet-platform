@@ -29,13 +29,352 @@ const hasLongNonHexAlnumRun = (value) => {
   if (!matches) return false;
   return matches.some((run) => !SHA256_HEX_RE.test(run));
 };
-const classifyWireId = (value) => {
+const ROLLING_MOD1 = 67_108_859;
+const ROLLING_MOD2 = 67_108_879;
+const ROLLING_BASE1 = 131_071;
+const ROLLING_BASE2 = 131_101;
+const MAX_OBSERVED_DIGESTS = 1024;
+const MAX_OBSERVED_LENGTHS = 64;
+const MAX_SUBSTRING_INDEX_LEN = 2048;
+const AUDIO_PREFIX_INDEX_LEN = 48;
+const MIN_EXACT_AUDIO_LEN = 4;
+const MIN_SUBSTRING_AUDIO_LEN = 8;
+const MIN_EXACT_TRANSCRIPT_LEN = 4;
+const MIN_SUBSTRING_TRANSCRIPT_LEN = 6;
+const MAX_STREAM_TRANSCRIPT_CHARS = 4096;
+const MAX_STREAM_TRACKERS = 16;
+
+function computeRollingFingerprint(value) {
+  let h1 = 0;
+  let h2 = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const c = value.charCodeAt(i);
+    h1 = (h1 * ROLLING_BASE1 + c) % ROLLING_MOD1;
+    h2 = (h2 * ROLLING_BASE2 + c) % ROLLING_MOD2;
+  }
+  return h1 * ROLLING_MOD2 + h2;
+}
+
+/**
+ * Bounded, per-observer digest-only tracker of observed media chunks and
+ * transcripts. Stores only SHA-256 digests, lengths, rolling-hash integers,
+ * and streaming Hash state (zero raw audio or transcript text retained).
+ */
+function createObservedSensitiveTracker() {
+  const fifoEntries = new Map();
+  const exactDigests = new Set();
+  const byLength = new Map();
+  const streamStates = new Map();
+
+  const removeFromByLength = (digest, entry) => {
+    if (!entry || !entry.inByLength) return;
+    const fpMap = byLength.get(entry.len);
+    if (!fpMap) return;
+    const bucket = fpMap.get(entry.fpKey);
+    if (bucket) {
+      bucket.delete(digest);
+      if (bucket.size === 0) fpMap.delete(entry.fpKey);
+    }
+    if (fpMap.size === 0) byLength.delete(entry.len);
+    entry.inByLength = false;
+  };
+
+  const insertDigest = (digest, len, fpKey, wantSubstring) => {
+    const existing = fifoEntries.get(digest);
+    if (existing) {
+      fifoEntries.delete(digest);
+      fifoEntries.set(digest, existing);
+      if (wantSubstring && !existing.inByLength && len <= MAX_SUBSTRING_INDEX_LEN) {
+        existing.len = len;
+        existing.fpKey = fpKey;
+        let fpMap = byLength.get(len);
+        if (!fpMap) {
+          if (byLength.size >= MAX_OBSERVED_LENGTHS) {
+            const oldestLen = byLength.keys().next().value;
+            const oldFpMap = byLength.get(oldestLen);
+            if (oldFpMap) {
+              for (const bucket of oldFpMap.values()) {
+                for (const d of bucket) {
+                  const ent = fifoEntries.get(d);
+                  if (ent) ent.inByLength = false;
+                }
+              }
+            }
+            byLength.delete(oldestLen);
+          }
+          fpMap = new Map();
+          byLength.set(len, fpMap);
+        }
+        let bucket = fpMap.get(fpKey);
+        if (!bucket) {
+          bucket = new Set();
+          fpMap.set(fpKey, bucket);
+        }
+        bucket.add(digest);
+        existing.inByLength = true;
+      }
+      return;
+    }
+    while (fifoEntries.size >= MAX_OBSERVED_DIGESTS) {
+      const oldestDigest = fifoEntries.keys().next().value;
+      const oldestEntry = fifoEntries.get(oldestDigest);
+      fifoEntries.delete(oldestDigest);
+      exactDigests.delete(oldestDigest);
+      removeFromByLength(oldestDigest, oldestEntry);
+    }
+    const entry = { len, fpKey, inByLength: false };
+    fifoEntries.set(digest, entry);
+    exactDigests.add(digest);
+    if (wantSubstring && len <= MAX_SUBSTRING_INDEX_LEN) {
+      let fpMap = byLength.get(len);
+      if (!fpMap) {
+        if (byLength.size >= MAX_OBSERVED_LENGTHS) {
+          const oldestLen = byLength.keys().next().value;
+          const oldFpMap = byLength.get(oldestLen);
+          if (oldFpMap) {
+            for (const bucket of oldFpMap.values()) {
+              for (const d of bucket) {
+                const ent = fifoEntries.get(d);
+                if (ent) ent.inByLength = false;
+              }
+            }
+          }
+          byLength.delete(oldestLen);
+        }
+        fpMap = new Map();
+        byLength.set(len, fpMap);
+      }
+      let bucket = fpMap.get(fpKey);
+      if (!bucket) {
+        bucket = new Set();
+        fpMap.set(fpKey, bucket);
+      }
+      bucket.add(digest);
+      entry.inByLength = true;
+    }
+  };
+
+  const addValue = (str, allowSubstring) => {
+    const digest = hash(str);
+    const wantSubstring = allowSubstring && str.length <= MAX_SUBSTRING_INDEX_LEN;
+    const fpKey = wantSubstring ? computeRollingFingerprint(str) : 0;
+    insertDigest(digest, str.length, fpKey, wantSubstring);
+  };
+
+  const finishTranscript = (streamKey) => {
+    if (!streamKey) return;
+    const st = streamStates.get(streamKey);
+    if (!st) return;
+    streamStates.delete(streamKey);
+    if (st.len >= MIN_EXACT_TRANSCRIPT_LEN) {
+      const digest = st.sha.digest("hex");
+      const wantSubstring =
+        st.len >= MIN_SUBSTRING_TRANSCRIPT_LEN && st.len <= MAX_SUBSTRING_INDEX_LEN;
+      const fpKey = wantSubstring ? st.h1 * ROLLING_MOD2 + st.h2 : 0;
+      insertDigest(digest, st.len, fpKey, wantSubstring);
+    }
+  };
+
+  const recordAudio = (data) => {
+    if (typeof data !== "string" || data.length < MIN_EXACT_AUDIO_LEN) return;
+    addValue(data, data.length >= MIN_SUBSTRING_AUDIO_LEN);
+    if (data.length > AUDIO_PREFIX_INDEX_LEN) {
+      addValue(data.slice(0, AUDIO_PREFIX_INDEX_LEN), true);
+    }
+  };
+
+  const recordTranscript = (text, finished, streamKey) => {
+    if (typeof text === "string" && text.length > 0) {
+      const trimmed = text.trim();
+      if (text.length >= MIN_EXACT_TRANSCRIPT_LEN) {
+        addValue(text, text.length >= MIN_SUBSTRING_TRANSCRIPT_LEN);
+      }
+      if (trimmed.length >= MIN_EXACT_TRANSCRIPT_LEN && trimmed !== text) {
+        addValue(trimmed, trimmed.length >= MIN_SUBSTRING_TRANSCRIPT_LEN);
+      }
+      if (streamKey) {
+        let st = streamStates.get(streamKey);
+        if (!st) {
+          if (streamStates.size >= MAX_STREAM_TRACKERS) {
+            const oldestKey = streamStates.keys().next().value;
+            streamStates.delete(oldestKey);
+          }
+          st = { sha: createHash("sha256"), h1: 0, h2: 0, len: 0 };
+          streamStates.set(streamKey, st);
+        }
+        const remaining = MAX_STREAM_TRANSCRIPT_CHARS - st.len;
+        if (remaining > 0) {
+          const slice = text.length > remaining ? text.slice(0, remaining) : text;
+          st.sha.update(slice, "utf8");
+          for (let i = 0; i < slice.length; i += 1) {
+            const c = slice.charCodeAt(i);
+            st.h1 = (st.h1 * ROLLING_BASE1 + c) % ROLLING_MOD1;
+            st.h2 = (st.h2 * ROLLING_BASE2 + c) % ROLLING_MOD2;
+          }
+          st.len += slice.length;
+        }
+        if (finished) finishTranscript(streamKey);
+      }
+    } else if (finished && streamKey) {
+      finishTranscript(streamKey);
+    }
+  };
+
+  const clearConnection = (connectionSha256) => {
+    if (typeof connectionSha256 !== "string" || connectionSha256.length === 0) {
+      return;
+    }
+    streamStates.delete(`${connectionSha256}:in`);
+    streamStates.delete(`${connectionSha256}:out`);
+  };
+
+  const matches = (value) => {
+    if (typeof value !== "string" || value.length === 0 || exactDigests.size === 0) {
+      return false;
+    }
+    if (exactDigests.has(hash(value))) return true;
+    const trimmed = value.trim();
+    if (trimmed !== value && trimmed.length > 0 && exactDigests.has(hash(trimmed))) {
+      return true;
+    }
+    for (const [len, fpMap] of byLength) {
+      if (len > value.length) continue;
+      let h1 = 0;
+      let h2 = 0;
+      let pow1 = 1;
+      let pow2 = 1;
+      for (let i = 0; i < len; i += 1) {
+        const c = value.charCodeAt(i);
+        h1 = (h1 * ROLLING_BASE1 + c) % ROLLING_MOD1;
+        h2 = (h2 * ROLLING_BASE2 + c) % ROLLING_MOD2;
+        if (i < len - 1) {
+          pow1 = (pow1 * ROLLING_BASE1) % ROLLING_MOD1;
+          pow2 = (pow2 * ROLLING_BASE2) % ROLLING_MOD2;
+        }
+      }
+      const limit = value.length - len;
+      for (let i = 0; i <= limit; i += 1) {
+        const key = h1 * ROLLING_MOD2 + h2;
+        const bucket = fpMap.get(key);
+        if (bucket && bucket.has(hash(value.slice(i, i + len)))) {
+          return true;
+        }
+        if (i < limit) {
+          const outC = value.charCodeAt(i);
+          const inC = value.charCodeAt(i + len);
+          h1 =
+            (((h1 - ((outC * pow1) % ROLLING_MOD1) + ROLLING_MOD1) % ROLLING_MOD1) *
+              ROLLING_BASE1 +
+              inC) %
+            ROLLING_MOD1;
+          h2 =
+            (((h2 - ((outC * pow2) % ROLLING_MOD2) + ROLLING_MOD2) % ROLLING_MOD2) *
+              ROLLING_BASE2 +
+              inC) %
+            ROLLING_MOD2;
+        }
+      }
+    }
+    return false;
+  };
+
+  const clear = () => {
+    fifoEntries.clear();
+    exactDigests.clear();
+    byLength.clear();
+    streamStates.clear();
+  };
+
+  return {
+    recordAudio,
+    recordTranscript,
+    clearConnection,
+    matches,
+    clear,
+  };
+}
+
+function indexObservedSensitiveContent(
+  phase,
+  raw,
+  sensitiveTracker,
+  connectionSha256,
+) {
+  if (!sensitiveTracker || !isObject(raw)) return;
+  if (phase === "sent") {
+    if (isObject(raw.realtimeInput)) {
+      if (isObject(raw.realtimeInput.audio)) {
+        sensitiveTracker.recordAudio(raw.realtimeInput.audio.data);
+      }
+      if (Array.isArray(raw.realtimeInput.mediaChunks)) {
+        for (const chunk of raw.realtimeInput.mediaChunks) {
+          if (isObject(chunk)) sensitiveTracker.recordAudio(chunk.data);
+        }
+      }
+      if (typeof raw.realtimeInput.text === "string") {
+        sensitiveTracker.recordTranscript(raw.realtimeInput.text, true, null);
+      }
+    }
+    if (isObject(raw.clientContent) && Array.isArray(raw.clientContent.turns)) {
+      for (const turn of raw.clientContent.turns) {
+        if (!isObject(turn) || !Array.isArray(turn.parts)) continue;
+        for (const part of turn.parts) {
+          if (isObject(part) && isObject(part.inlineData)) {
+            sensitiveTracker.recordAudio(part.inlineData.data);
+          }
+        }
+      }
+    }
+    return;
+  }
+  if (phase === "message") {
+    const content = isObject(raw.serverContent) ? raw.serverContent : null;
+    const inTr = isObject(content?.inputTranscription)
+      ? content.inputTranscription
+      : isObject(raw.inputTranscription)
+        ? raw.inputTranscription
+        : null;
+    if (inTr) {
+      sensitiveTracker.recordTranscript(
+        inTr.text,
+        inTr.finished === true,
+        connectionSha256 ? `${connectionSha256}:in` : null,
+      );
+    }
+    const outTr = isObject(content?.outputTranscription)
+      ? content.outputTranscription
+      : isObject(raw.outputTranscription)
+        ? raw.outputTranscription
+        : null;
+    if (outTr) {
+      sensitiveTracker.recordTranscript(
+        outTr.text,
+        outTr.finished === true,
+        connectionSha256 ? `${connectionSha256}:out` : null,
+      );
+    }
+    if (isObject(content?.modelTurn) && Array.isArray(content.modelTurn.parts)) {
+      for (const part of content.modelTurn.parts) {
+        if (!isObject(part)) continue;
+        if (isObject(part.inlineData)) {
+          sensitiveTracker.recordAudio(part.inlineData.data);
+        }
+        if (typeof part.text === "string") {
+          sensitiveTracker.recordTranscript(part.text, true, null);
+        }
+      }
+    }
+  }
+}
+
+const classifyWireId = (value, sensitiveTracker) => {
   if (!isNonEmptyString(value)) return "malformed";
   if (
     !WIRE_ID_RE.test(value) ||
     hasProhibitedWireContent(value) ||
     REPEATED_UPPER_RUN_RE.test(value) ||
-    hasLongNonHexAlnumRun(value)
+    hasLongNonHexAlnumRun(value) ||
+    sensitiveTracker?.matches(value)
   ) {
     return "prohibited";
   }
@@ -371,19 +710,22 @@ const CANCEL_POLICY_NOTE_CLOSED_RE =
 const CANCEL_POLICY_NOTE_PAST_DEADLINE_RE =
   /^已超過可免費取消截止時間（\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})），須由客服協調。$/u;
 
-const isAllowedCancellationPolicyNote = (value) =>
+const isAllowedCancellationPolicyNote = (value, sensitiveTracker) =>
   typeof value === "string" &&
   (value === CANCEL_POLICY_NOTE_FREE ||
     value === CANCEL_POLICY_NOTE_UNKNOWN ||
-    CANCEL_POLICY_NOTE_FEE_RE.test(value) ||
-    CANCEL_POLICY_NOTE_CLOSED_RE.test(value) ||
-    CANCEL_POLICY_NOTE_PAST_DEADLINE_RE.test(value));
+    ((CANCEL_POLICY_NOTE_FEE_RE.test(value) ||
+      CANCEL_POLICY_NOTE_CLOSED_RE.test(value) ||
+      CANCEL_POLICY_NOTE_PAST_DEADLINE_RE.test(value)) &&
+      !sensitiveTracker?.matches(value)));
 
-function buildExpectedPickupSelectionQuestion(rawOptions) {
-  const copied = copyPickupPointOptions(rawOptions);
+function buildExpectedPickupSelectionQuestion(rawOptions, sensitiveTracker) {
+  const copied = copyPickupPointOptions(rawOptions, sensitiveTracker);
   if (copied === INVALID_FIELD || copied.length <= 1) return null;
   const question = `請問要在哪一個入口或接送點（${copied.map((o) => String(o.label ?? o.pickup_point_ref)).join("／")}）？`;
-  return question.length <= 1000 && !hasProhibitedWireContent(question)
+  return question.length <= 1000 &&
+    !hasProhibitedWireContent(question) &&
+    !sensitiveTracker?.matches(question)
     ? question
     : null;
 }
@@ -391,16 +733,18 @@ function buildExpectedPickupSelectionQuestion(rawOptions) {
 const isAllowedDiscriminatingQuestion = (
   value,
   expectedPickupQuestion = null,
+  sensitiveTracker,
 ) => {
   if (typeof value !== "string" || value.length === 0) return false;
   if (hasProhibitedWireContent(value)) return false;
   if (expectedPickupQuestion !== null && value === expectedPickupQuestion) {
     return true;
   }
+  if (value.length > 300) return false;
+  if (ALLOWED_DISCRIMINATING_QUESTIONS.has(value)) return true;
   return (
-    value.length <= 300 &&
-    (ALLOWED_DISCRIMINATING_QUESTIONS.has(value) ||
-      DISCRIMINATING_QUESTION_PATTERNS.some((pattern) => pattern.test(value)))
+    DISCRIMINATING_QUESTION_PATTERNS.some((pattern) => pattern.test(value)) &&
+    !sensitiveTracker?.matches(value)
   );
 };
 
@@ -505,7 +849,7 @@ const ALLOWED_TOOL_REJECTED_MESSAGES = new Map([
   ],
 ]);
 
-function isAllowedToolErrorMessage(resp) {
+function isAllowedToolErrorMessage(resp, sensitiveTracker) {
   const msg = resp.error_message;
   if (typeof msg !== "string" || msg.length === 0 || msg.length > 1000) {
     return false;
@@ -514,10 +858,13 @@ function isAllowedToolErrorMessage(resp) {
   if (resp.outcome === "ok") return false;
   if (resp.outcome === "invalid_input") {
     if (resp.error_code === "UNKNOWN_TOOL" && resp.tool === "unknown") {
-      return UNKNOWN_TOOL_MSG_RE.test(msg);
+      return UNKNOWN_TOOL_MSG_RE.test(msg) && !sensitiveTracker?.matches(msg);
     }
     if (resp.error_code === "INVALID_TOOL_ARGUMENTS") {
-      return INVALID_ARGS_MSG_PREFIXES.some((prefix) => msg.startsWith(prefix));
+      return (
+        INVALID_ARGS_MSG_PREFIXES.some((prefix) => msg.startsWith(prefix)) &&
+        !sensitiveTracker?.matches(msg)
+      );
     }
     return false;
   }
@@ -568,13 +915,14 @@ function isAllowedToolErrorMessage(resp) {
       (resp.tool === "prepare_booking" ||
         resp.tool === "prepare_booking_change") &&
       resp.error_code === "PICKUP_NOT_SERVICEABLE" &&
-      PICKUP_TIME_OUT_OF_RANGE_RE.test(msg)
+      PICKUP_TIME_OUT_OF_RANGE_RE.test(msg) &&
+      !sensitiveTracker?.matches(msg)
     ) {
       return true;
     }
     if (
       resp.tool === "prepare_booking_cancellation" &&
-      isAllowedCancellationPolicyNote(msg)
+      isAllowedCancellationPolicyNote(msg, sensitiveTracker)
     ) {
       return true;
     }
@@ -697,7 +1045,8 @@ const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
 const ISO_DATETIME_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/u;
 
-const isOpaqueRef = (value) => classifyWireId(value) === "ok";
+const isOpaqueRef = (value, sensitiveTracker) =>
+  classifyWireId(value, sensitiveTracker) === "ok";
 const isSafePositiveInt = (value) =>
   Number.isSafeInteger(value) && value >= 1;
 const isSafeNonNegInt = (value) =>
@@ -706,11 +1055,12 @@ const isIsoTimestamp = (value) =>
   typeof value === "string" && ISO_DATETIME_RE.test(value);
 const isIsoUtcTimestamp = (value) =>
   typeof value === "string" && ISO_UTC_RE.test(value);
-const isBoundedSafeText = (value, maxChars = 200) =>
+const isBoundedSafeText = (value, maxChars = 200, sensitiveTracker) =>
   typeof value === "string" &&
   value.length > 0 &&
   value.length <= maxChars &&
-  !hasProhibitedWireContent(value);
+  !hasProhibitedWireContent(value) &&
+  !sensitiveTracker?.matches(value);
 
 const ALLOWED_OUTCOME_DATA_KEYS_CONFIRM = new Set([
   "decision_status",
@@ -937,7 +1287,7 @@ function validateLimits(overrides) {
   return Object.freeze(merged);
 }
 
-function projectSetup(setup) {
+function projectSetup(setup, sensitiveTracker) {
   if (!isObject(setup)) return { status: "malformed" };
   const projected = {};
   if (Object.hasOwn(setup, "tools") && setup.tools !== undefined) {
@@ -956,10 +1306,16 @@ function projectSetup(setup) {
           if (typeof decl.name !== "string" || decl.name.length > MAX_TOOL_NAME_CHARS) {
             return { status: "malformed" };
           }
+          if (sensitiveTracker?.matches(decl.name)) {
+            return { status: "prohibited" };
+          }
           entry.name = decl.name;
         }
         if (Object.hasOwn(decl, "description") && decl.description !== undefined) {
           if (typeof decl.description !== "string") return { status: "malformed" };
+          if (sensitiveTracker?.matches(decl.description)) {
+            return { status: "prohibited" };
+          }
           entry.description = decl.description;
         }
         if (
@@ -970,6 +1326,12 @@ function projectSetup(setup) {
             return { status: "malformed" };
           }
           if (hasProhibitedWireContent(decl.parametersJsonSchema)) {
+            return { status: "prohibited" };
+          }
+          if (
+            sensitiveTracker &&
+            hasObservedSensitiveValue(decl.parametersJsonSchema, sensitiveTracker)
+          ) {
             return { status: "prohibited" };
           }
           entry.parametersJsonSchema = structuredClone(
@@ -1012,12 +1374,71 @@ function projectSetup(setup) {
   return { status: "ok", value: projected };
 }
 
-function projectFunctionCall(fc) {
+function hasObservedSensitiveValue(
+  value,
+  sensitiveTracker,
+  maxDepth = 16,
+  depth = 0,
+  seen = new Set(),
+) {
+  if (!sensitiveTracker || depth > maxDepth) return false;
+  if (value === null || value === undefined) return false;
+  if (typeof value === "string") return sensitiveTracker.matches(value);
+  if (typeof value !== "object") return false;
+  if (seen.has(value)) return true;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        if (
+          hasObservedSensitiveValue(
+            value[i],
+            sensitiveTracker,
+            maxDepth,
+            depth + 1,
+            seen,
+          )
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+    for (const key of Object.keys(value)) {
+      if (
+        sensitiveTracker.matches(key) ||
+        hasObservedSensitiveValue(
+          value[key],
+          sensitiveTracker,
+          maxDepth,
+          depth + 1,
+          seen,
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function projectFunctionCall(fc, sensitiveTracker) {
   if (!isObject(fc)) return { status: "malformed" };
-  const idStatus = classifyWireId(fc.id);
+  const idStatus = classifyWireId(fc.id, sensitiveTracker);
   if (idStatus !== "ok") return { status: idStatus };
-  if (typeof fc.name !== "string") return { status: "malformed" };
-  if (!TOOL_NAME_RE.test(fc.name)) return { status: "prohibited" };
+  if (typeof fc.name !== "string" || fc.name.length === 0) {
+    return { status: "malformed" };
+  }
+  if (
+    !KNOWN_VOICE_TOOL_NAMES.has(fc.name) ||
+    !TOOL_NAME_RE.test(fc.name) ||
+    hasProhibitedWireContent(fc.name) ||
+    sensitiveTracker?.matches(fc.name)
+  ) {
+    return { status: "prohibited" };
+  }
   if (
     Object.hasOwn(fc, "args") &&
     fc.args !== undefined &&
@@ -1039,7 +1460,7 @@ function projectFunctionCall(fc) {
       if (typeof fc.args.proposal_ref !== "string") {
         return { status: "malformed" };
       }
-      if (classifyWireId(fc.args.proposal_ref) !== "ok") {
+      if (classifyWireId(fc.args.proposal_ref, sensitiveTracker) !== "ok") {
         return { status: "prohibited" };
       }
       args.proposal_ref = fc.args.proposal_ref;
@@ -1101,7 +1522,7 @@ function copyGeoPoint(value) {
   return pt;
 }
 
-function copyPickupPointOptions(value) {
+function copyPickupPointOptions(value, sensitiveTracker) {
   if (!Array.isArray(value) || value.length > 16) return INVALID_FIELD;
   const out = new Array(value.length);
   for (let i = 0; i < value.length; i += 1) {
@@ -1116,13 +1537,15 @@ function copyPickupPointOptions(value) {
           key === "zone_id" ||
           key === "pickup_zone_id"
         ) {
-          return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+          return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
         }
         if (key === "label") {
-          return isBoundedSafeText(raw, 200) ? raw : INVALID_FIELD;
+          return isBoundedSafeText(raw, 200, sensitiveTracker)
+            ? raw
+            : INVALID_FIELD;
         }
         if (key === "displayName") {
-          return raw === null || isBoundedSafeText(raw, 200)
+          return raw === null || isBoundedSafeText(raw, 200, sensitiveTracker)
             ? raw
             : INVALID_FIELD;
         }
@@ -1157,23 +1580,51 @@ function copyPickupPointOptions(value) {
   return out;
 }
 
-function copyLocationClues(value) {
+const ALLOWED_SAFE_CLUE_FIELDS = new Set([
+  "relation",
+  "locality",
+  "landmark",
+  "road_names",
+  "mobility_constraints",
+]);
+
+function copyLocationClues(value, sensitiveTracker) {
   if (!Array.isArray(value) || value.length > 12) return INVALID_FIELD;
   const out = new Array(value.length);
   for (let i = 0; i < value.length; i += 1) {
     const rawClue = value[i];
     if (!isObject(rawClue)) return INVALID_FIELD;
-    // Reject caller free-text clue fields (entrance_description, locality,
-    // landmark, road_names, mobility_constraints) so transcripts never enter
-    // retained wire projections. Only closed enum relation clues are allowed.
-    if (rawClue.field !== "relation") return INVALID_FIELD;
+    const clueField = rawClue.field;
+    // Reject caller free-text entrance_description so unverified spoken notes
+    // never enter retained wire projections even without prior transcription.
+    if (typeof clueField !== "string" || !ALLOWED_SAFE_CLUE_FIELDS.has(clueField)) {
+      return INVALID_FIELD;
+    }
     const item = copyStrictObject(rawClue, ALLOWED_CLUE_KEYS, (key, raw) => {
-      if (key === "clue_ref") return isOpaqueRef(raw) ? raw : INVALID_FIELD;
-      if (key === "field") return raw === "relation" ? raw : INVALID_FIELD;
+      if (key === "clue_ref") {
+        return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
+      }
+      if (key === "field") return raw === clueField ? raw : INVALID_FIELD;
       if (key === "value") {
-        return typeof raw === "string" && ALLOWED_LOCATION_RELATIONS.has(raw)
-          ? raw
-          : INVALID_FIELD;
+        if (clueField === "relation") {
+          return typeof raw === "string" && ALLOWED_LOCATION_RELATIONS.has(raw)
+            ? raw
+            : INVALID_FIELD;
+        }
+        if (clueField === "locality" || clueField === "landmark") {
+          return isBoundedSafeText(raw, 200, sensitiveTracker) &&
+            raw.trim() === raw
+            ? raw
+            : INVALID_FIELD;
+        }
+        const arr = copyStringArray(
+          raw,
+          8,
+          (entry) =>
+            isBoundedSafeText(entry, 200, sensitiveTracker) &&
+            entry.trim() === entry,
+        );
+        return arr !== INVALID_FIELD && arr.length >= 1 ? arr : INVALID_FIELD;
       }
       return INVALID_FIELD;
     });
@@ -1190,7 +1641,7 @@ function copyLocationClues(value) {
   return out;
 }
 
-function copyLocationRecoverySteps(value) {
+function copyLocationRecoverySteps(value, sensitiveTracker) {
   if (!isObject(value)) return INVALID_FIELD;
   const keys = Object.keys(value);
   if (keys.length === 0 || keys.length > 2) return INVALID_FIELD;
@@ -1210,7 +1661,7 @@ function copyLocationRecoverySteps(value) {
         key === "location_task_ref" ||
         key === "location_ref"
       ) {
-        return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+        return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
       }
       if (key === "resolution_version") {
         return isSafePositiveInt(raw) ? raw : INVALID_FIELD;
@@ -1232,10 +1683,12 @@ function copyLocationRecoverySteps(value) {
         );
       }
       if (key === "label") {
-        return isBoundedSafeText(raw, 200) ? raw : INVALID_FIELD;
+        return isBoundedSafeText(raw, 200, sensitiveTracker)
+          ? raw
+          : INVALID_FIELD;
       }
       if (key === "pickup_point_options") {
-        return copyPickupPointOptions(raw);
+        return copyPickupPointOptions(raw, sensitiveTracker);
       }
       if (key === "fill") {
         return copyStringArray(
@@ -1256,10 +1709,12 @@ function copyLocationRecoverySteps(value) {
             (ck, cv) => {
               if (cv === undefined) return OMIT_FIELD;
               if (ck === "candidate_ref") {
-                return isOpaqueRef(cv) ? cv : INVALID_FIELD;
+                return isOpaqueRef(cv, sensitiveTracker) ? cv : INVALID_FIELD;
               }
               if (ck === "label" || ck === "region") {
-                return isBoundedSafeText(cv, 200) ? cv : INVALID_FIELD;
+                return isBoundedSafeText(cv, 200, sensitiveTracker)
+                  ? cv
+                  : INVALID_FIELD;
               }
               if (ck === "turned_down_earlier") {
                 return cv === true ? true : INVALID_FIELD;
@@ -1303,7 +1758,9 @@ function copyLocationRecoverySteps(value) {
                       : INVALID_FIELD;
                   }
                   if (ak === "location_task_ref" || ak === "candidate_ref") {
-                    return isOpaqueRef(av) ? av : INVALID_FIELD;
+                    return isOpaqueRef(av, sensitiveTracker)
+                      ? av
+                      : INVALID_FIELD;
                   }
                   if (ak === "expected_resolution_version") {
                     return isSafePositiveInt(av) ? av : INVALID_FIELD;
@@ -1345,7 +1802,7 @@ function copyLocationRecoverySteps(value) {
   return out;
 }
 
-function copyLocationCandidates(value) {
+function copyLocationCandidates(value, sensitiveTracker) {
   if (!Array.isArray(value) || value.length > 6) return INVALID_FIELD;
   const out = new Array(value.length);
   for (let i = 0; i < value.length; i += 1) {
@@ -1355,10 +1812,12 @@ function copyLocationCandidates(value) {
       (key, raw) => {
         if (raw === undefined) return OMIT_FIELD;
         if (key === "candidate_ref") {
-          return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+          return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
         }
         if (key === "label" || key === "region") {
-          return isBoundedSafeText(raw, 200) ? raw : INVALID_FIELD;
+          return isBoundedSafeText(raw, 200, sensitiveTracker)
+            ? raw
+            : INVALID_FIELD;
         }
         if (key === "location_kind") {
           return typeof raw === "string" && ALLOWED_LOCATION_KINDS.has(raw)
@@ -1367,11 +1826,11 @@ function copyLocationCandidates(value) {
         }
         if (key === "verified_features") {
           return copyStringArray(raw, 16, (entry) =>
-            isBoundedSafeText(entry, 200),
+            isBoundedSafeText(entry, 200, sensitiveTracker),
           );
         }
         if (key === "pickup_point_options") {
-          return copyPickupPointOptions(raw);
+          return copyPickupPointOptions(raw, sensitiveTracker);
         }
         return INVALID_FIELD;
       },
@@ -1390,7 +1849,7 @@ function copyLocationCandidates(value) {
   return out;
 }
 
-function copySelectedLocations(value) {
+function copySelectedLocations(value, sensitiveTracker) {
   if (!Array.isArray(value) || value.length > 4) return INVALID_FIELD;
   const out = new Array(value.length);
   for (let i = 0; i < value.length; i += 1) {
@@ -1404,7 +1863,7 @@ function copySelectedLocations(value) {
             : INVALID_FIELD;
         }
         if (key === "location_task_ref" || key === "location_ref") {
-          return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+          return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
         }
         if (key === "resolution_version") {
           return isSafePositiveInt(raw) ? raw : INVALID_FIELD;
@@ -1430,7 +1889,7 @@ function copySelectedLocations(value) {
   return out;
 }
 
-function copyKnowledgeEvidence(value) {
+function copyKnowledgeEvidence(value, sensitiveTracker) {
   if (!Array.isArray(value) || value.length > 5) return INVALID_FIELD;
   const out = new Array(value.length);
   for (let i = 0; i < value.length; i += 1) {
@@ -1439,7 +1898,7 @@ function copyKnowledgeEvidence(value) {
       ALLOWED_EVIDENCE_KEYS,
       (key, raw) => {
         if (key === "documentId" || key === "sourceHash") {
-          return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+          return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
         }
         if (key === "version") {
           return isSafeNonNegInt(raw) ? raw : INVALID_FIELD;
@@ -1452,7 +1911,7 @@ function copyKnowledgeEvidence(value) {
         }
         if (key === "facts") {
           const facts = copyStringArray(raw, 5, (entry) =>
-            isBoundedSafeText(entry, 2000),
+            isBoundedSafeText(entry, 2000, sensitiveTracker),
           );
           if (facts === INVALID_FIELD || facts.length === 0) {
             return INVALID_FIELD;
@@ -1478,7 +1937,13 @@ function copyKnowledgeEvidence(value) {
   return out;
 }
 
-function copyToolResponseData(tool, outcome, data, errorCode) {
+function copyToolResponseData(
+  tool,
+  outcome,
+  data,
+  errorCode,
+  sensitiveTracker,
+) {
   if (outcome === "invalid_input") {
     return Object.keys(data).length === 0 ? {} : null;
   }
@@ -1502,7 +1967,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
         key === "task_ref" ||
         key === "order_id"
       ) {
-        return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+        return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
       }
       if (key === "effect") {
         return typeof raw === "string" && ALLOWED_PROPOSAL_EFFECTS.has(raw)
@@ -1556,7 +2021,10 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
     }
     const allowed = new Set(baseKeys);
     const expectedPickupQuestion = Array.isArray(data.pickup_point_options)
-      ? buildExpectedPickupSelectionQuestion(data.pickup_point_options)
+      ? buildExpectedPickupSelectionQuestion(
+          data.pickup_point_options,
+          sensitiveTracker,
+        )
       : null;
     return copyStrictObject(data, allowed, (key, raw) => {
       if (raw === undefined) return OMIT_FIELD;
@@ -1565,7 +2033,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
         key === "location_task_ref" ||
         key === "location_ref"
       ) {
-        return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+        return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
       }
       if (key === "field") {
         return typeof raw === "string" && ALLOWED_LOCATION_FIELDS.has(raw)
@@ -1576,7 +2044,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
         return isSafePositiveInt(raw) ? raw : INVALID_FIELD;
       }
       if (key === "current_clues") {
-        return copyLocationClues(raw);
+        return copyLocationClues(raw, sensitiveTracker);
       }
       if (key === "resolution_state") {
         return typeof raw === "string" &&
@@ -1585,11 +2053,15 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
           : INVALID_FIELD;
       }
       if (key === "candidates") {
-        return copyLocationCandidates(raw);
+        return copyLocationCandidates(raw, sensitiveTracker);
       }
       if (key === "discriminating_questions") {
         return copyStringArray(raw, 6, (entry) =>
-          isAllowedDiscriminatingQuestion(entry, expectedPickupQuestion),
+          isAllowedDiscriminatingQuestion(
+            entry,
+            expectedPickupQuestion,
+            sensitiveTracker,
+          ),
         );
       }
       if (key === "operational_status") {
@@ -1614,7 +2086,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
           : INVALID_FIELD;
       }
       if (key === "pickup_point_options") {
-        return copyPickupPointOptions(raw);
+        return copyPickupPointOptions(raw, sensitiveTracker);
       }
       if (key === "idempotent_replay") {
         return typeof raw === "boolean" ? raw : INVALID_FIELD;
@@ -1657,7 +2129,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
               key === "booking_ref" ||
               key === "service_product_code"
             ) {
-              return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+              return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
             }
             if (key === "effect") {
               return raw === "create_booking" ? raw : INVALID_FIELD;
@@ -1674,7 +2146,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
               return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
             }
             if (key === "selected_locations") {
-              return copySelectedLocations(raw);
+              return copySelectedLocations(raw, sensitiveTracker);
             }
             return INVALID_FIELD;
           },
@@ -1691,7 +2163,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
                 return raw === "readback_too_long" ? raw : INVALID_FIELD;
               }
               if (key === "selected_locations") {
-                return copySelectedLocations(raw);
+                return copySelectedLocations(raw, sensitiveTracker);
               }
               return INVALID_FIELD;
             },
@@ -1751,7 +2223,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
         return copyStrictObject(data, allowed, (key, raw) => {
           if (raw === undefined) return OMIT_FIELD;
           if (key === "locations") {
-            return copyLocationRecoverySteps(raw);
+            return copyLocationRecoverySteps(raw, sensitiveTracker);
           }
           if (key === "reason") {
             return raw === "pickup_time_out_of_range" ? raw : INVALID_FIELD;
@@ -1763,7 +2235,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
             return typeof raw === "boolean" ? raw : INVALID_FIELD;
           }
           if (key === "task_ref") {
-            return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+            return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
           }
           return INVALID_FIELD;
         });
@@ -1794,7 +2266,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
               key === "operation_ref" ||
               key === "booking_ref"
             ) {
-              return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+              return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
             }
             if (key === "effect") {
               return raw === "change_booking" ? raw : INVALID_FIELD;
@@ -1812,7 +2284,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
               return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
             }
             if (key === "selected_locations") {
-              return copySelectedLocations(raw);
+              return copySelectedLocations(raw, sensitiveTracker);
             }
             return INVALID_FIELD;
           },
@@ -1829,7 +2301,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
               return raw === "readback_too_long" ? raw : INVALID_FIELD;
             }
             if (key === "selected_locations") {
-              return copySelectedLocations(raw);
+              return copySelectedLocations(raw, sensitiveTracker);
             }
             return INVALID_FIELD;
           },
@@ -1855,7 +2327,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
         return copyStrictObject(data, allowed, (key, raw) => {
           if (raw === undefined) return OMIT_FIELD;
           if (key === "locations") {
-            return copyLocationRecoverySteps(raw);
+            return copyLocationRecoverySteps(raw, sensitiveTracker);
           }
           if (key === "reason") {
             return raw === "pickup_time_out_of_range" ? raw : INVALID_FIELD;
@@ -1864,7 +2336,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
             return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
           }
           if (key === "booking_ref" || key === "task_ref") {
-            return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+            return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
           }
           if (key === "status") {
             return typeof raw === "string" &&
@@ -1907,7 +2379,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
               key === "booking_ref" ||
               key === "replacement_proposal_ref"
             ) {
-              return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+              return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
             }
             if (key === "effect") {
               return raw === "cancel_booking" ? raw : INVALID_FIELD;
@@ -1924,7 +2396,9 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
                 : INVALID_FIELD;
             }
             if (key === "policy_note") {
-              return isAllowedCancellationPolicyNote(raw) ? raw : INVALID_FIELD;
+              return isAllowedCancellationPolicyNote(raw, sensitiveTracker)
+                ? raw
+                : INVALID_FIELD;
             }
             if (key === "readback_instruction") {
               return raw === READBACK_INSTRUCTION_CANCEL ? raw : INVALID_FIELD;
@@ -1952,7 +2426,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
           (key, raw) => {
             if (raw === undefined) return OMIT_FIELD;
             if (key === "booking_ref") {
-              return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+              return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
             }
             if (key === "status") {
               return typeof raw === "string" &&
@@ -1986,7 +2460,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
               key === "readback_playback_id" ||
               key === "proposal_ref"
             ) {
-              return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+              return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
             }
             if (key === "proposal_version") {
               return isSafePositiveInt(raw) ? raw : INVALID_FIELD;
@@ -2016,7 +2490,7 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
               return typeof raw === "boolean" ? raw : INVALID_FIELD;
             }
             if (key === "task_ref") {
-              return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+              return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
             }
             if (key === "expires_at") {
               return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
@@ -2062,13 +2536,13 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
             if (status === "no_answer" || status === "out_of_scope") {
               return Array.isArray(raw) && raw.length === 0 ? [] : INVALID_FIELD;
             }
-            const ev = copyKnowledgeEvidence(raw);
+            const ev = copyKnowledgeEvidence(raw, sensitiveTracker);
             if (ev === INVALID_FIELD) return INVALID_FIELD;
             if (status === "grounded" && ev.length === 0) return INVALID_FIELD;
             return ev;
           }
           if (key === "correlationId") {
-            return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+            return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
           }
           if (key === "reason") {
             if (status !== "no_answer") return INVALID_FIELD;
@@ -2095,9 +2569,9 @@ function copyToolResponseData(tool, outcome, data, errorCode) {
   return null;
 }
 
-function projectFunctionResponse(r) {
+function projectFunctionResponse(r, sensitiveTracker) {
   if (!isObject(r)) return { status: "malformed" };
-  const idStatus = classifyWireId(r.id);
+  const idStatus = classifyWireId(r.id, sensitiveTracker);
   if (idStatus !== "ok") return { status: idStatus };
   if (typeof r.name !== "string") return { status: "malformed" };
   if (!TOOL_NAME_RE.test(r.name)) return { status: "prohibited" };
@@ -2134,7 +2608,7 @@ function projectFunctionResponse(r) {
     if (!KNOWN_VOICE_TOOL_NAMES.has(r.name) || resp.tool !== r.name) {
       return { status: "prohibited" };
     }
-    const corrStatus = classifyWireId(resp.correlation_ref);
+    const corrStatus = classifyWireId(resp.correlation_ref, sensitiveTracker);
     if (corrStatus !== "ok") {
       return { status: corrStatus };
     }
@@ -2143,7 +2617,7 @@ function projectFunctionResponse(r) {
     Object.hasOwn(resp, "correlation_ref") &&
     resp.correlation_ref !== undefined
   ) {
-    const corrStatus = classifyWireId(resp.correlation_ref);
+    const corrStatus = classifyWireId(resp.correlation_ref, sensitiveTracker);
     if (corrStatus !== "ok") {
       return { status: corrStatus };
     }
@@ -2183,7 +2657,7 @@ function projectFunctionResponse(r) {
     if (typeof resp.error_message !== "string" || resp.error_message.length > 1000) {
       return { status: "malformed" };
     }
-    if (!isAllowedToolErrorMessage(resp)) {
+    if (!isAllowedToolErrorMessage(resp, sensitiveTracker)) {
       return { status: "prohibited" };
     }
   }
@@ -2220,6 +2694,7 @@ function projectFunctionResponse(r) {
     resp.outcome,
     resp.data,
     resp.error_code,
+    sensitiveTracker,
   );
   if (copiedData === null) {
     return { status: "prohibited" };
@@ -2251,7 +2726,13 @@ function projectFunctionResponse(r) {
   };
 }
 
-function projectWireFrame(phase, data, maxCancelIds) {
+function projectWireFrame(
+  phase,
+  data,
+  maxCancelIds,
+  sensitiveTracker,
+  connectionSha256,
+) {
   if (typeof data !== "string") {
     return {
       malformed: true,
@@ -2280,11 +2761,13 @@ function projectWireFrame(phase, data, maxCancelIds) {
     };
   }
 
+  indexObservedSensitiveContent(phase, raw, sensitiveTracker, connectionSha256);
+
   const out = {};
   let setupCompleteSessionIdSha256 = null;
   if (phase === "sent") {
     if (Object.hasOwn(raw, "setup") && raw.setup !== undefined) {
-      const setup = projectSetup(raw.setup);
+      const setup = projectSetup(raw.setup, sensitiveTracker);
       if (setup.status !== "ok") {
         return {
           malformed: setup.status === "malformed",
@@ -2312,7 +2795,7 @@ function projectWireFrame(phase, data, maxCancelIds) {
       }
       const functionResponses = [];
       for (const r of raw.toolResponse.functionResponses) {
-        const projected = projectFunctionResponse(r);
+        const projected = projectFunctionResponse(r, sensitiveTracker);
         if (projected.status !== "ok") {
           return {
             malformed: projected.status === "malformed",
@@ -2347,7 +2830,7 @@ function projectWireFrame(phase, data, maxCancelIds) {
       }
       const functionCalls = [];
       for (const fc of raw.toolCall.functionCalls) {
-        const projected = projectFunctionCall(fc);
+        const projected = projectFunctionCall(fc, sensitiveTracker);
         if (projected.status !== "ok") {
           return {
             malformed: projected.status === "malformed",
@@ -2951,6 +3434,9 @@ function getOrInstallProjectionState(projection) {
             abnormalTerminationRecorded = true;
             active.recordAbnormalTermination(connectionSha256);
           }
+          if (connectionSha256 !== null) {
+            active.clearConnectionSensitiveState(connectionSha256);
+          }
           active.unregisterConnectionState(connState);
         }
         connState.pendingMessageEvent = null;
@@ -3098,6 +3584,7 @@ export function createNativeBookingObserver(options = {}) {
 
   const ownedConnections = new Set();
   const wireByConnection = new Map();
+  const sensitiveTracker = createObservedSensitiveTracker();
   const pendingAttempts = new Set();
   const abnormalConnections = new Set();
   const connStates = new Set();
@@ -3132,6 +3619,10 @@ export function createNativeBookingObserver(options = {}) {
 
   const unregisterConnectionState = (cs) => {
     if (cs) connStates.delete(cs);
+  };
+
+  const clearConnectionSensitiveState = (connectionSha256) => {
+    sensitiveTracker.clearConnection(connectionSha256);
   };
 
   const isVerifiedJudgeConnection = (id) =>
@@ -3182,7 +3673,13 @@ export function createNativeBookingObserver(options = {}) {
       return null;
     }
     const { malformed, prohibited, frame, setupCompleteSessionIdSha256 } =
-      projectWireFrame(phase, data, limits.maxCancelIds);
+      projectWireFrame(
+        phase,
+        data,
+        limits.maxCancelIds,
+        sensitiveTracker,
+        connectionSha256,
+      );
     if (prohibited) {
       recordFailure("prohibited_wire_content");
       return null;
@@ -3518,7 +4015,7 @@ export function createNativeBookingObserver(options = {}) {
         Array.isArray(responses) &&
         responses.length === 1 &&
         typeof responses[0]?.id === "string" &&
-        classifyWireId(responses[0].id) === "ok" &&
+        classifyWireId(responses[0].id, sensitiveTracker) === "ok" &&
         hash(responses[0].id) === top.expectedWireIdSha256 &&
         responses[0]?.name === "respond_to_confirmation"
       ) {
@@ -3739,7 +4236,7 @@ export function createNativeBookingObserver(options = {}) {
             typeof event.itemId === "string" &&
             event.itemId.startsWith("1:") &&
             event.itemId.length > 2 &&
-            classifyWireId(event.itemId.slice(2)) === "ok" &&
+            classifyWireId(event.itemId.slice(2), sensitiveTracker) === "ok" &&
             hash(event.itemId.slice(2)) === delivery.callIdSha256 &&
             event.proposal?.name === "respond_to_confirmation" &&
             typeof event.isConfirmationCurrent === "function" &&
@@ -3845,6 +4342,7 @@ export function createNativeBookingObserver(options = {}) {
     sessions.length = 0;
     failures.length = 0;
     wireByConnection.clear();
+    sensitiveTracker.clear();
     ownedConnections.clear();
     pendingAttempts.clear();
     abnormalConnections.clear();
@@ -3867,6 +4365,7 @@ export function createNativeBookingObserver(options = {}) {
     unregisterDetach,
     registerConnectionState,
     unregisterConnectionState,
+    clearConnectionSensitiveState,
     isVerifiedJudgeConnection,
     registerAttempt,
     recordAbnormalTermination,
