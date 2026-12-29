@@ -61,6 +61,17 @@ type OperationalIdentity = Pick<
   "actorId" | "actorType" | "realm" | "scopes" | "tenantId"
 >;
 
+type EvidenceGovernanceLoadOutcome =
+  | { ok: true }
+  | { ok: false; error: unknown };
+
+type EvidenceGovernanceLoadAttempt = {
+  promise: Promise<EvidenceGovernanceLoadOutcome>;
+  pendingLogs: AuditLogRecord[];
+  failureReported: boolean;
+  context: string;
+};
+
 export type ApprovalNotificationRecipient = {
   userId: string;
   email: string;
@@ -240,18 +251,22 @@ export class AuditNotificationService implements OnModuleInit {
 
   private evidenceLegalHolds = new Map<string, EvidenceLegalHoldRecord>();
 
+  private evidenceLegalHoldLogs = new Map<string, AuditLogRecord>();
+
   private evidenceDeletionExceptions = new Map<
     string,
     EvidenceDeletionExceptionRecord
   >();
 
+  private evidenceDeletionExceptionLogs = new Map<string, AuditLogRecord>();
+
   private evidenceGovernanceAvailable = true;
 
-  private evidenceGovernanceVersion = 0;
+  private evidenceGovernanceLoadInFlight: EvidenceGovernanceLoadAttempt | null =
+    null;
 
-  private evidenceGovernanceRecoveryInFlight: Promise<boolean> | null = null;
-
-  private evidenceGovernanceRecoveryPendingLogs: AuditLogRecord[] | null = null;
+  private evidenceGovernanceRecoveryWaitInFlight: Promise<boolean> | null =
+    null;
 
   private evidenceGovernanceFailureCount = 0;
 
@@ -312,13 +327,16 @@ export class AuditNotificationService implements OnModuleInit {
       return true;
     }
 
-    if (this.evidenceGovernanceRecoveryInFlight) {
-      const recovered = await this.evidenceGovernanceRecoveryInFlight;
+    if (this.evidenceGovernanceRecoveryWaitInFlight) {
+      const recovered = await this.evidenceGovernanceRecoveryWaitInFlight;
       if (recovered || !force) {
         return recovered;
       }
-      if (this.evidenceGovernanceRecoveryInFlight) {
-        return this.evidenceGovernanceRecoveryInFlight;
+      if (this.evidenceGovernanceRecoveryWaitInFlight) {
+        return this.evidenceGovernanceRecoveryWaitInFlight;
+      }
+      if (this.evidenceGovernanceLoadInFlight) {
+        return false;
       }
     }
 
@@ -328,60 +346,33 @@ export class AuditNotificationService implements OnModuleInit {
     }
 
     const context = options?.context ?? "governance recovery";
-    const pendingLogs: AuditLogRecord[] = [];
-    const startVersion = this.evidenceGovernanceVersion;
-    this.evidenceGovernanceRecoveryPendingLogs = pendingLogs;
-
     const repository = this.auditLogRepository;
-    let attempt: Promise<boolean> | null = null;
-    attempt = (async () => {
-      try {
-        const trail = await this.loadEvidenceGovernanceTrailWithTimeout(
-          repository,
-        );
-        const mergedTrail =
-          this.evidenceGovernanceVersion === startVersion ||
-          pendingLogs.length === 0
-            ? trail
-            : [
-                ...trail,
-                ...pendingLogs.filter(
-                  (pending) =>
-                    !trail.some((row) => row.auditId === pending.auditId),
-                ),
-              ];
-        this.rebuildEvidenceGovernanceState(mergedTrail);
-        this.evidenceGovernanceAvailable = true;
-        this.evidenceGovernanceFailureCount = 0;
-        this.evidenceGovernanceNextRetryAt = 0;
-        return true;
-      } catch (error) {
-        repository.reportPersistenceFailure(error, context);
-        this.evidenceGovernanceAvailable = !repository.isEnabled?.();
-        this.evidenceGovernanceFailureCount += 1;
-        if (context === "governance init") {
-          this.evidenceGovernanceNextRetryAt = 0;
-        } else {
-          const backoffMs = Math.min(
-            EVIDENCE_GOVERNANCE_RECOVERY_MAX_BACKOFF_MS,
-            EVIDENCE_GOVERNANCE_RECOVERY_BASE_BACKOFF_MS *
-              2 ** Math.max(0, this.evidenceGovernanceFailureCount - 2),
-          );
-          this.evidenceGovernanceNextRetryAt = Date.now() + backoffMs;
-        }
-        return false;
-      } finally {
-        if (this.evidenceGovernanceRecoveryInFlight === attempt) {
-          this.evidenceGovernanceRecoveryInFlight = null;
-        }
-        if (this.evidenceGovernanceRecoveryPendingLogs === pendingLogs) {
-          this.evidenceGovernanceRecoveryPendingLogs = null;
-        }
-      }
-    })();
-
-    this.evidenceGovernanceRecoveryInFlight = attempt;
-    return attempt;
+    const reusedInFlight = this.evidenceGovernanceLoadInFlight !== null;
+    const attempt =
+      this.evidenceGovernanceLoadInFlight ??
+      this.startEvidenceGovernanceLoad(repository, context);
+    const recovered = await this.waitForEvidenceGovernanceAttempt(
+      attempt,
+      repository,
+      context,
+    );
+    if (
+      !recovered &&
+      reusedInFlight &&
+      force &&
+      !this.evidenceGovernanceLoadInFlight
+    ) {
+      const freshAttempt = this.startEvidenceGovernanceLoad(
+        repository,
+        context,
+      );
+      return this.waitForEvidenceGovernanceAttempt(
+        freshAttempt,
+        repository,
+        context,
+      );
+    }
+    return recovered;
   }
 
   listNotifications() {
@@ -1029,7 +1020,20 @@ export class AuditNotificationService implements OnModuleInit {
       requestId?: string;
     },
   ) {
-    const auditLog = this.appendAuditLog(input);
+    const auditLog = createAuditLogRecord(input);
+    if (
+      this.auditLogRepository?.isEnabled?.() &&
+      this.isEvidenceGovernanceAuditLog(auditLog)
+    ) {
+      this.persistAuditLog(auditLog, () => {
+        this.auditLogs = trimAuditLogs([auditLog, ...this.auditLogs]);
+        this.applyEvidenceGovernanceMutation(auditLog);
+      });
+      return auditLog;
+    }
+
+    this.auditLogs = trimAuditLogs([auditLog, ...this.auditLogs]);
+    this.persistAuditLog(auditLog);
     this.applyEvidenceGovernanceMutation(auditLog);
     return auditLog;
   }
@@ -1040,11 +1044,12 @@ export class AuditNotificationService implements OnModuleInit {
       requestId?: string;
     },
   ) {
-    const auditLog = this.appendAuditLog(input, true);
-    this.applyEvidenceGovernanceMutation(auditLog);
-    if (this.auditLogRepository?.isEnabled()) {
+    const auditLog = createAuditLogRecord(input);
+    if (this.auditLogRepository?.isEnabled?.()) {
       await this.auditLogRepository.append(auditLog);
     }
+    this.auditLogs = trimAuditLogs([auditLog, ...this.auditLogs]);
+    this.applyEvidenceGovernanceMutation(auditLog);
     return auditLog;
   }
 
@@ -1101,57 +1106,117 @@ export class AuditNotificationService implements OnModuleInit {
     };
   }
 
-  private appendAuditLog(
-    input: Omit<AuditLogRecord, "auditId" | "createdAt" | "requestId"> & {
-      requestId?: string;
-    },
-    skipAsyncPersist = false,
-  ) {
-    const auditLog = createAuditLogRecord(input);
-    this.auditLogs = trimAuditLogs([auditLog, ...this.auditLogs]);
-    if (!skipAsyncPersist) {
-      this.persistAuditLog(auditLog);
-    }
-    return auditLog;
+  private startEvidenceGovernanceLoad(
+    repository: AuditLogRepository,
+    context: string,
+  ): EvidenceGovernanceLoadAttempt {
+    const attempt: EvidenceGovernanceLoadAttempt = {
+      promise: Promise.resolve({ ok: false, error: null }),
+      pendingLogs: [],
+      failureReported: false,
+      context,
+    };
+    this.evidenceGovernanceLoadInFlight = attempt;
+
+    attempt.promise = repository
+      .loadEvidenceGovernanceTrail()
+      .then((trail): EvidenceGovernanceLoadOutcome => {
+        const mergedTrail =
+          attempt.pendingLogs.length === 0
+            ? trail
+            : [
+                ...trail,
+                ...attempt.pendingLogs.filter(
+                  (pending) =>
+                    !trail.some((row) => row.auditId === pending.auditId),
+                ),
+              ];
+        this.rebuildEvidenceGovernanceState(mergedTrail);
+        this.evidenceGovernanceAvailable = true;
+        this.evidenceGovernanceFailureCount = 0;
+        this.evidenceGovernanceNextRetryAt = 0;
+        return { ok: true };
+      })
+      .catch((error: unknown): EvidenceGovernanceLoadOutcome => {
+        this.evidenceGovernanceAvailable = !repository.isEnabled?.();
+        if (!attempt.failureReported) {
+          attempt.failureReported = true;
+          repository.reportPersistenceFailure(error, attempt.context);
+        }
+        return { ok: false, error };
+      })
+      .finally(() => {
+        if (this.evidenceGovernanceLoadInFlight === attempt) {
+          this.evidenceGovernanceLoadInFlight = null;
+        }
+      });
+
+    return attempt;
   }
 
-  private loadEvidenceGovernanceTrailWithTimeout(
+  private recordEvidenceGovernanceRecoveryFailure(context: string) {
+    this.evidenceGovernanceFailureCount += 1;
+    if (context === "governance init") {
+      this.evidenceGovernanceNextRetryAt = 0;
+    } else {
+      const backoffMs = Math.min(
+        EVIDENCE_GOVERNANCE_RECOVERY_MAX_BACKOFF_MS,
+        EVIDENCE_GOVERNANCE_RECOVERY_BASE_BACKOFF_MS *
+          2 ** Math.max(0, this.evidenceGovernanceFailureCount - 2),
+      );
+      this.evidenceGovernanceNextRetryAt = Date.now() + backoffMs;
+    }
+  }
+
+  private waitForEvidenceGovernanceAttempt(
+    attempt: EvidenceGovernanceLoadAttempt,
     repository: AuditLogRepository,
-  ): Promise<AuditLogRecord[]> {
-    return new Promise<AuditLogRecord[]>((resolve, reject) => {
+    context: string,
+  ): Promise<boolean> {
+    let waiter: Promise<boolean> | null = null;
+    waiter = new Promise<boolean>((resolve) => {
       let settled = false;
       const timer = setTimeout(() => {
         if (settled) {
           return;
         }
         settled = true;
-        reject(
-          new Error(
-            `Evidence governance trail load timed out after ${EVIDENCE_GOVERNANCE_RECOVERY_TIMEOUT_MS}ms`,
-          ),
+        const timeoutError = new Error(
+          `Evidence governance trail load timed out after ${EVIDENCE_GOVERNANCE_RECOVERY_TIMEOUT_MS}ms`,
         );
+        repository.reportPersistenceFailure(timeoutError, context);
+        this.evidenceGovernanceAvailable = !repository.isEnabled?.();
+        this.recordEvidenceGovernanceRecoveryFailure(context);
+        resolve(false);
       }, EVIDENCE_GOVERNANCE_RECOVERY_TIMEOUT_MS);
       timer.unref?.();
 
-      repository.loadEvidenceGovernanceTrail().then(
-        (trail) => {
-          if (settled) {
-            return;
-          }
-          settled = true;
-          clearTimeout(timer);
-          resolve(trail);
-        },
-        (error: unknown) => {
-          if (settled) {
-            return;
-          }
-          settled = true;
-          clearTimeout(timer);
-          reject(error);
-        },
-      );
+      attempt.promise.then((outcome) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        if (outcome.ok) {
+          resolve(true);
+          return;
+        }
+        if (!attempt.failureReported) {
+          attempt.failureReported = true;
+          repository.reportPersistenceFailure(outcome.error, context);
+        }
+        this.evidenceGovernanceAvailable = !repository.isEnabled?.();
+        this.recordEvidenceGovernanceRecoveryFailure(context);
+        resolve(false);
+      });
+    }).finally(() => {
+      if (this.evidenceGovernanceRecoveryWaitInFlight === waiter) {
+        this.evidenceGovernanceRecoveryWaitInFlight = null;
+      }
     });
+
+    this.evidenceGovernanceRecoveryWaitInFlight = waiter;
+    return waiter;
   }
 
   private assertEvidenceGovernanceAvailable() {
@@ -1209,9 +1274,10 @@ export class AuditNotificationService implements OnModuleInit {
     this.applyEvidenceGovernanceMutation(auditLog);
   }
 
-  private rebuildEvidenceGovernanceState(trail: AuditLogRecord[]) {
-    this.evidenceLegalHolds.clear();
-    this.evidenceDeletionExceptions.clear();
+  private compareEvidenceGovernanceLogs(
+    left: AuditLogRecord,
+    right: AuditLogRecord,
+  ): number {
     // Match the operational latest_governance selector: a terminal snapshot wins
     // an equal timestamp. The four commands cannot reactivate the same entity ID.
     // UUIDs only settle ties between snapshots of the same status, not event order.
@@ -1220,23 +1286,46 @@ export class AuditNotificationService implements OnModuleInit {
       log.newValuesSummary?.status === "resolved"
         ? 1
         : 0;
-    for (const auditLog of [...trail].sort(
-      (left, right) =>
-        left.createdAt.localeCompare(right.createdAt) ||
-        terminalRank(left) - terminalRank(right) ||
-        left.auditId.localeCompare(right.auditId),
+    return (
+      left.createdAt.localeCompare(right.createdAt) ||
+      terminalRank(left) - terminalRank(right) ||
+      left.auditId.localeCompare(right.auditId)
+    );
+  }
+
+  private isEvidenceGovernanceAuditLog(auditLog: AuditLogRecord): boolean {
+    if (auditLog.resourceType === "evidence_legal_hold") {
+      return this.parseEvidenceLegalHold(auditLog.newValuesSummary) !== null;
+    }
+    if (auditLog.resourceType === "evidence_deletion_exception") {
+      return (
+        this.parseEvidenceDeletionException(auditLog.newValuesSummary) !== null
+      );
+    }
+    return false;
+  }
+
+  private rebuildEvidenceGovernanceState(trail: AuditLogRecord[]) {
+    this.evidenceLegalHolds.clear();
+    this.evidenceLegalHoldLogs.clear();
+    this.evidenceDeletionExceptions.clear();
+    this.evidenceDeletionExceptionLogs.clear();
+    for (const auditLog of [...trail].sort((left, right) =>
+      this.compareEvidenceGovernanceLogs(left, right),
     )) {
       this.applyEvidenceGovernanceLog(auditLog);
     }
   }
 
   private applyEvidenceGovernanceMutation(auditLog: AuditLogRecord) {
+    if (!this.isEvidenceGovernanceAuditLog(auditLog)) {
+      return;
+    }
     if (!this.applyEvidenceGovernanceLog(auditLog)) {
       return;
     }
-    this.evidenceGovernanceVersion += 1;
-    if (this.evidenceGovernanceRecoveryPendingLogs) {
-      this.evidenceGovernanceRecoveryPendingLogs.push(auditLog);
+    if (this.evidenceGovernanceLoadInFlight) {
+      this.evidenceGovernanceLoadInFlight.pendingLogs.push(auditLog);
     }
   }
 
@@ -1244,7 +1333,15 @@ export class AuditNotificationService implements OnModuleInit {
     if (auditLog.resourceType === "evidence_legal_hold") {
       const hold = this.parseEvidenceLegalHold(auditLog.newValuesSummary);
       if (hold) {
+        const existingLog = this.evidenceLegalHoldLogs.get(hold.holdId);
+        if (
+          existingLog &&
+          this.compareEvidenceGovernanceLogs(auditLog, existingLog) < 0
+        ) {
+          return false;
+        }
         this.evidenceLegalHolds.set(hold.holdId, hold);
+        this.evidenceLegalHoldLogs.set(hold.holdId, auditLog);
         return true;
       }
       return false;
@@ -1255,7 +1352,17 @@ export class AuditNotificationService implements OnModuleInit {
         auditLog.newValuesSummary,
       );
       if (exception) {
+        const existingLog = this.evidenceDeletionExceptionLogs.get(
+          exception.exceptionId,
+        );
+        if (
+          existingLog &&
+          this.compareEvidenceGovernanceLogs(auditLog, existingLog) < 0
+        ) {
+          return false;
+        }
         this.evidenceDeletionExceptions.set(exception.exceptionId, exception);
+        this.evidenceDeletionExceptionLogs.set(exception.exceptionId, auditLog);
         return true;
       }
     }
@@ -1455,14 +1562,19 @@ export class AuditNotificationService implements OnModuleInit {
     };
   }
 
-  private persistAuditLog(auditLog: AuditLogRecord) {
+  private persistAuditLog(auditLog: AuditLogRecord, onAck?: () => void) {
     if (!this.auditLogRepository) {
       return;
     }
 
-    void this.auditLogRepository.append(auditLog).catch((error: unknown) => {
-      const detail = error instanceof Error ? error.message : String(error);
-      this.logger.warn(`Audit log write-through skipped: ${detail}`);
-    });
+    void this.auditLogRepository.append(auditLog).then(
+      () => {
+        onAck?.();
+      },
+      (error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.logger.warn(`Audit log write-through skipped: ${detail}`);
+      },
+    );
   }
 }

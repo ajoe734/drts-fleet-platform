@@ -70,6 +70,127 @@ function formatResourceError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+const ANY_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_V1_TO_V5_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function normalizeNonEmpty(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function sameAuditId(left: string, right: string): boolean {
+  return (
+    left === right ||
+    (ANY_UUID_PATTERN.test(left) &&
+      ANY_UUID_PATTERN.test(right) &&
+      left.toLowerCase() === right.toLowerCase())
+  );
+}
+
+function sameGovernanceTenant(
+  protectionTenantId: string | null | undefined,
+  record: AuditLogRecord,
+): boolean {
+  const protectionTenant = normalizeNonEmpty(protectionTenantId);
+  const recordTenant =
+    normalizeNonEmpty(record.tenantId) ??
+    normalizeNonEmpty(record.newValuesSummary?.tenantId);
+  if (!protectionTenant || !recordTenant) {
+    return true;
+  }
+  if (protectionTenant === recordTenant) {
+    return true;
+  }
+  return (
+    UUID_V1_TO_V5_PATTERN.test(protectionTenant) &&
+    UUID_V1_TO_V5_PATTERN.test(recordTenant) &&
+    protectionTenant.toLowerCase() === recordTenant.toLowerCase()
+  );
+}
+
+function matchesCommonGovernanceTarget(
+  protection: {
+    family: string;
+    subjectId: string;
+    tenantId?: string | null;
+    manifestHash?: string | null;
+  },
+  record: AuditLogRecord,
+): boolean {
+  if (!sameGovernanceTenant(protection.tenantId, record)) {
+    return false;
+  }
+  if (
+    protection.family === "audit_log" &&
+    record.auditId &&
+    sameAuditId(protection.subjectId, record.auditId)
+  ) {
+    return true;
+  }
+  if (
+    record.resourceId &&
+    protection.family === record.resourceType &&
+    protection.subjectId === record.resourceId
+  ) {
+    return true;
+  }
+  const summaryFamily = normalizeNonEmpty(record.newValuesSummary?.family);
+  const summarySubjectId = normalizeNonEmpty(
+    record.newValuesSummary?.subjectId,
+  );
+  if (
+    summaryFamily &&
+    summarySubjectId &&
+    protection.family === summaryFamily &&
+    (protection.family === "audit_log"
+      ? sameAuditId(protection.subjectId, summarySubjectId)
+      : protection.subjectId === summarySubjectId)
+  ) {
+    return true;
+  }
+  const protectionManifestHash = normalizeNonEmpty(protection.manifestHash);
+  const recordManifestHash = normalizeNonEmpty(
+    record.newValuesSummary?.manifestHash,
+  );
+  return Boolean(
+    protectionManifestHash && protectionManifestHash === recordManifestHash,
+  );
+}
+
+function matchesLegalHoldForAuditRecord(
+  hold: EvidenceLegalHoldRecord,
+  record: AuditLogRecord,
+): boolean {
+  return matchesCommonGovernanceTarget(hold, record);
+}
+
+function matchesDeletionExceptionForAuditRecord(
+  exception: EvidenceDeletionExceptionRecord,
+  record: AuditLogRecord,
+): boolean {
+  if (matchesCommonGovernanceTarget(exception, record)) {
+    return true;
+  }
+  if (!sameGovernanceTenant(exception.tenantId, record)) {
+    return false;
+  }
+  if (
+    exception.sourceResourceType === "audit_log" &&
+    record.auditId &&
+    sameAuditId(exception.sourceResourceId, record.auditId)
+  ) {
+    return true;
+  }
+  return Boolean(
+    record.resourceId &&
+      exception.sourceResourceType === record.resourceType &&
+      exception.sourceResourceId === record.resourceId,
+  );
+}
+
 function normalizeAuditLogRecords(result: unknown): AuditLogRecord[] {
   return (
     (result as any[])?.map((r: any) => ({
@@ -212,6 +333,7 @@ function AuditPageContent() {
       LOADING_RESOURCE,
     );
   const [loading, setLoading] = useState(true);
+  const [auditRefreshing, setAuditRefreshing] = useState(true);
   const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
   const loadSeqRef = useRef(0);
   const [activeTab, setActiveTab] = useState<AuditTabId>("log");
@@ -285,7 +407,7 @@ function AuditPageContent() {
 
   const canExport =
     activeTab === "log" &&
-    !loading &&
+    !auditRefreshing &&
     recordsState.status === "ready" &&
     !contextResult.isInvalid &&
     contextResult.rows.length > 0;
@@ -307,85 +429,117 @@ function AuditPageContent() {
   const loadRecords = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     setLoading(true);
-    try {
-      const [
-        auditResult,
-        policyResult,
-        legalHoldsResult,
-        deletionExceptionsResult,
-      ] = await Promise.allSettled([
-        client.listAuditLogs(
-          linkedAuditId ? { auditId: linkedAuditId } : undefined,
-        ),
-        client.listEvidencePolicies(),
-        client.listEvidenceLegalHolds(),
-        client.listEvidenceDeletionExceptions(),
-      ]);
+    setAuditRefreshing(true);
+    let remaining = 4;
+    const markOneSettled = () => {
       if (loadSeqRef.current !== seq) {
         return;
       }
-
-      if (auditResult.status === "fulfilled") {
-        setRecordsState({
-          status: "ready",
-          data: normalizeAuditLogRecords(auditResult.value),
-          error: null,
-        });
-      } else {
-        setRecordsState({
-          status: "error",
-          data: null,
-          error: formatResourceError(auditResult.reason),
-        });
-      }
-
-      if (policyResult.status === "fulfilled") {
-        setPoliciesState({
-          status: "ready",
-          data: policyResult.value,
-          error: null,
-        });
-      } else {
-        setPoliciesState({
-          status: "error",
-          data: null,
-          error: formatResourceError(policyResult.reason),
-        });
-      }
-
-      if (legalHoldsResult.status === "fulfilled") {
-        setLegalHoldsState({
-          status: "ready",
-          data: legalHoldsResult.value,
-          error: null,
-        });
-      } else {
-        setLegalHoldsState({
-          status: "error",
-          data: null,
-          error: formatResourceError(legalHoldsResult.reason),
-        });
-      }
-
-      if (deletionExceptionsResult.status === "fulfilled") {
-        setDeletionExceptionsState({
-          status: "ready",
-          data: deletionExceptionsResult.value,
-          error: null,
-        });
-      } else {
-        setDeletionExceptionsState({
-          status: "error",
-          data: null,
-          error: formatResourceError(deletionExceptionsResult.reason),
-        });
-      }
-    } finally {
-      if (loadSeqRef.current === seq) {
+      remaining -= 1;
+      if (remaining === 0) {
         setHasLoadedOnce(true);
         setLoading(false);
       }
-    }
+    };
+
+    const auditPromise = client
+      .listAuditLogs(linkedAuditId ? { auditId: linkedAuditId } : undefined)
+      .then(
+        (value) => {
+          if (loadSeqRef.current !== seq) return;
+          setRecordsState({
+            status: "ready",
+            data: normalizeAuditLogRecords(value),
+            error: null,
+          });
+          setAuditRefreshing(false);
+          setHasLoadedOnce(true);
+        },
+        (reason: unknown) => {
+          if (loadSeqRef.current !== seq) return;
+          setRecordsState({
+            status: "error",
+            data: null,
+            error: formatResourceError(reason),
+          });
+          setAuditRefreshing(false);
+          setHasLoadedOnce(true);
+        },
+      )
+      .finally(markOneSettled);
+
+    const policyPromise = client
+      .listEvidencePolicies()
+      .then(
+        (value) => {
+          if (loadSeqRef.current !== seq) return;
+          setPoliciesState({
+            status: "ready",
+            data: value,
+            error: null,
+          });
+        },
+        (reason: unknown) => {
+          if (loadSeqRef.current !== seq) return;
+          setPoliciesState({
+            status: "error",
+            data: null,
+            error: formatResourceError(reason),
+          });
+        },
+      )
+      .finally(markOneSettled);
+
+    const legalHoldsPromise = client
+      .listEvidenceLegalHolds()
+      .then(
+        (value) => {
+          if (loadSeqRef.current !== seq) return;
+          setLegalHoldsState({
+            status: "ready",
+            data: value,
+            error: null,
+          });
+        },
+        (reason: unknown) => {
+          if (loadSeqRef.current !== seq) return;
+          setLegalHoldsState({
+            status: "error",
+            data: null,
+            error: formatResourceError(reason),
+          });
+        },
+      )
+      .finally(markOneSettled);
+
+    const deletionExceptionsPromise = client
+      .listEvidenceDeletionExceptions()
+      .then(
+        (value) => {
+          if (loadSeqRef.current !== seq) return;
+          setDeletionExceptionsState({
+            status: "ready",
+            data: value,
+            error: null,
+          });
+        },
+        (reason: unknown) => {
+          if (loadSeqRef.current !== seq) return;
+          setDeletionExceptionsState({
+            status: "error",
+            data: null,
+            error: formatResourceError(reason),
+          });
+        },
+      )
+      .finally(markOneSettled);
+
+    await Promise.all([
+      auditPromise,
+      policyPromise,
+      legalHoldsPromise,
+      deletionExceptionsPromise,
+    ]);
   }, [client, linkedAuditId]);
 
   useEffect(() => {
@@ -401,26 +555,6 @@ function AuditPageContent() {
       deletionExceptions.filter((exception) => exception.status === "active"),
     [deletionExceptions],
   );
-
-  // Resource-keyed lookups so a HOLD / EXEMPT badge can be rendered inline in
-  // the audit table resource cell (canvas Q-ADM16 badge-in-resource-cell).
-  const holdByResource = useMemo(() => {
-    const map = new Map<string, EvidenceLegalHoldRecord>();
-    for (const hold of activeLegalHolds) {
-      if (hold.subjectId) map.set(hold.subjectId, hold);
-    }
-    return map;
-  }, [activeLegalHolds]);
-
-  const exemptByResource = useMemo(() => {
-    const map = new Map<string, EvidenceDeletionExceptionRecord>();
-    for (const exception of activeDeletionExceptions) {
-      if (exception.subjectId) map.set(exception.subjectId, exception);
-      if (exception.sourceResourceId)
-        map.set(exception.sourceResourceId, exception);
-    }
-    return map;
-  }, [activeDeletionExceptions]);
 
   const contextCandidates = useMemo(() => {
     if (contextEvaluation.kind === "valid") {
@@ -448,14 +582,14 @@ function AuditPageContent() {
     () =>
       contextResult.rows.map((record) => ({
         ...record,
-        hold: record.resourceId
-          ? holdByResource.get(record.resourceId)
-          : undefined,
-        exempt: record.resourceId
-          ? exemptByResource.get(record.resourceId)
-          : undefined,
+        hold: activeLegalHolds.find((hold) =>
+          matchesLegalHoldForAuditRecord(hold, record),
+        ),
+        exempt: activeDeletionExceptions.find((exception) =>
+          matchesDeletionExceptionForAuditRecord(exception, record),
+        ),
       })),
-    [contextResult.rows, holdByResource, exemptByResource],
+    [contextResult.rows, activeLegalHolds, activeDeletionExceptions],
   );
 
   const tabDefs: {
@@ -568,7 +702,7 @@ function AuditPageContent() {
               </CanvasPill>
             </span>
           ) : null}
-          {legalHoldsState.status === "error" && row.resourceId ? (
+          {legalHoldsState.status === "error" && (row.auditId || row.resourceId) ? (
             <span title={labels.holdUnknownBadgeTip}>
               <CanvasPill theme={theme} tone="warn">
                 {`${t("audit.page.holdBadge")}: ${unknownBadgeText}`}
@@ -587,7 +721,8 @@ function AuditPageContent() {
               </CanvasPill>
             </span>
           ) : null}
-          {deletionExceptionsState.status === "error" && row.resourceId ? (
+          {deletionExceptionsState.status === "error" &&
+          (row.auditId || row.resourceId) ? (
             <span title={labels.exceptUnknownBadgeTip}>
               <CanvasPill theme={theme} tone="warn">
                 {`${t("audit.page.exemptBadge")}: ${unknownBadgeText}`}
@@ -764,17 +899,17 @@ function AuditPageContent() {
           </div>
         ) : null}
 
-        {loading && !hasLoadedOnce ? (
-          <CanvasCard
-            theme={theme}
-            title={t("audit.page.title")}
-            subtitle={t("audit.page.loading")}
-          >
-            <div style={stateStyle}>{t("audit.page.loading")}</div>
-          </CanvasCard>
-        ) : activeTab === "log" ? (
+        {activeTab === "log" ? (
           <>
-            {contextResult.isInvalid ? (
+            {recordsState.status === "loading" ? (
+              <CanvasCard
+                theme={theme}
+                title={t("audit.page.title")}
+                subtitle={t("audit.page.loading")}
+              >
+                <div style={stateStyle}>{t("audit.page.loading")}</div>
+              </CanvasCard>
+            ) : contextResult.isInvalid ? (
               <>
                 <CanvasBanner
                   theme={theme}
@@ -985,7 +1120,9 @@ function AuditPageContent() {
                 title={
                   legalHoldsState.status === "ready"
                     ? `${t("audit.page.holdsTitle")} · ${activeLegalHolds.length}`
-                    : `${t("audit.page.holdsTitle")} · ${unavailableShort}`
+                    : legalHoldsState.status === "loading"
+                      ? t("audit.page.holdsTitle")
+                      : `${t("audit.page.holdsTitle")} · ${unavailableShort}`
                 }
               >
                 {legalHoldsState.status === "error" ? (
@@ -1042,7 +1179,9 @@ function AuditPageContent() {
                 title={
                   deletionExceptionsState.status === "ready"
                     ? `${t("audit.page.exceptTitle")} · ${activeDeletionExceptions.length}`
-                    : `${t("audit.page.exceptTitle")} · ${unavailableShort}`
+                    : deletionExceptionsState.status === "loading"
+                      ? t("audit.page.exceptTitle")
+                      : `${t("audit.page.exceptTitle")} · ${unavailableShort}`
                 }
               >
                 {deletionExceptionsState.status === "error" ? (
@@ -1096,7 +1235,9 @@ function AuditPageContent() {
           </>
         ) : activeTab === "policy" ? (
           <CanvasCard theme={theme} padding={0} style={{ overflow: "hidden" }}>
-            {policiesState.status === "error" ? (
+            {policiesState.status === "loading" ? (
+              <div style={stateStyle}>{t("audit.page.loading")}</div>
+            ) : policiesState.status === "error" ? (
               <div style={{ padding: 16 }}>
                 <CanvasBanner
                   theme={theme}
@@ -1120,7 +1261,11 @@ function AuditPageContent() {
           </CanvasCard>
         ) : activeTab === "hold" ? (
           <div style={summaryGridStyle}>
-            {legalHoldsState.status === "error" ? (
+            {legalHoldsState.status === "loading" ? (
+              <CanvasCard theme={theme} title={t("audit.page.holdsTitle")}>
+                <div style={stateStyle}>{t("audit.page.loading")}</div>
+              </CanvasCard>
+            ) : legalHoldsState.status === "error" ? (
               <CanvasCard
                 theme={theme}
                 title={`${t("audit.page.holdsTitle")} · ${unavailableShort}`}
@@ -1176,7 +1321,11 @@ function AuditPageContent() {
           </div>
         ) : (
           <div style={summaryGridStyle}>
-            {deletionExceptionsState.status === "error" ? (
+            {deletionExceptionsState.status === "loading" ? (
+              <CanvasCard theme={theme} title={t("audit.page.exceptTitle")}>
+                <div style={stateStyle}>{t("audit.page.loading")}</div>
+              </CanvasCard>
+            ) : deletionExceptionsState.status === "error" ? (
               <CanvasCard
                 theme={theme}
                 title={`${t("audit.page.exceptTitle")} · ${unavailableShort}`}
