@@ -171,6 +171,10 @@ interface DirectionalRecordingOwner {
   snoopChannelId: string;
   recordingStartedAt: string;
   acknowledged: boolean;
+  /** Set if PBX had nobody under the id of this tap any more when it was asked
+   * whom it recorded. A later holder can still be named before the recording is
+   * read. */
+  endedTap?: HeldChannel;
   pendingTerminal?: AriRecordingTerminalEvent;
   drainUntil?: number;
 }
@@ -277,11 +281,16 @@ interface HeldChannel extends ExternalMediaRef {
    * older, destroyed one of this name, or did not confirm which tap it
    * recorded. Only a newer answer that this channel still has it refutes that. */
   claimed?: true;
+  /** The ARI socket was down, so an event about it can be lost. */
+  eventsMissed?: true;
   /** PBX destroyed it or no longer has it under this id. Final. */
   gone?: true;
   /** Called when any of these is learned. */
   onNews?: () => void;
 }
+
+/** `overtaken`: every answer was older than the news about the id. */
+type ReadbackAnswer = "present" | "gone" | "overtaken" | "unreadable";
 
 /** News about an id overtook every answer PBX gave about it. */
 class OvertakenReadbackError extends Error {
@@ -1964,7 +1973,7 @@ export class StasisCallController extends EventEmitter {
   }
 
   /** PBX may have named a later caller since it was asked for this leg, or
-   * another channel while it was adding this one. */
+   * another channel while it was adding this one or before the handshake. */
   private async areBothEndsCurrent(
     call: CallState,
     leg: HeldChannel,
@@ -1973,14 +1982,60 @@ export class StasisCallController extends EventEmitter {
       if (
         (this.isInDoubt(call.caller) &&
           (await this.lookUp(call.caller)) !== "present") ||
-        (leg.claimed && !(await this.isExternalMediaCurrent(leg, call)))
+        (this.isUnsettled(leg) &&
+          !(await this.isExternalMediaCurrent(leg, call)))
       ) {
         return false;
       }
       // Asking about one takes time in which PBX can tell about the other.
-      if (!call.caller.claimed && !leg.claimed) return true;
+      if (!this.isUnsettled(call.caller) && !this.isUnsettled(leg)) return true;
     }
     return false;
+  }
+
+  /** The media handshake opens the route of a call. If anything says that one
+   * of its ends may have lost its channel id, ask PBX first; `undefined`:
+   * nothing does. A setup that PBX does not confirm is taken back, and the
+   * handshake must not be passed on. */
+  confirmMediaEnds(connectionId: string): Promise<boolean> | undefined {
+    const setup = this.unconfirmedSetup(connectionId);
+    if (!setup || setup.call.mediaStartConsumed) return undefined;
+    const { call, leg } = setup;
+    return (async () => {
+      if (await this.areBothEndsCurrent(call, leg)) return true;
+      if (call.caller.gone) await this.endLostCall(call);
+      else
+        await this.failMediaSetup(
+          call,
+          leg.channelId,
+          "media_setup_failed",
+          "PBX did not confirm both ends of this call before the media handshake",
+        );
+      return false;
+    })();
+  }
+
+  /** The handshake can come first. Then no audio passes either way until PBX
+   * confirmed the ends that are being bridged. */
+  isMediaHeldBack(connectionId: string): boolean {
+    return !!this.unconfirmedSetup(connectionId)?.call.mediaStartConsumed;
+  }
+
+  /** A call whose media is not established yet while PBX has to confirm one of
+   * its ends. */
+  private unconfirmedSetup(
+    connectionId: string,
+  ): { call: CallState; leg: HeldChannel } | undefined {
+    const channelId = this.connectionIdToCall.get(connectionId);
+    const call = channelId ? this.calls.get(channelId) : undefined;
+    const leg = call?.externalMediaLeg;
+    return this.ariClient.getChannel &&
+      call &&
+      leg &&
+      !this.isCallMediaEstablished(call) &&
+      (this.isInDoubt(call.caller) || this.isUnsettled(leg))
+      ? { call, leg }
+      : undefined;
   }
 
   recordingNoticeContext(sessionId: string) {
@@ -2407,8 +2462,10 @@ export class StasisCallController extends EventEmitter {
             throw new Error("recording_name_mismatch");
           }
           // PBX may have given the id away before that request reached it. A
-          // tap that ended together with its caller was recorded until then.
-          const state = await this.lookUp(tap);
+          // tap that ended together with its caller was recorded until then,
+          // but its end alone does not tell that no later one was. So ask even
+          // if it is known to have ended.
+          const state = await this.readBack(tap);
           if (
             tap.claimed ||
             state === "unreadable" ||
@@ -2416,6 +2473,7 @@ export class StasisCallController extends EventEmitter {
           ) {
             throw new Error("PBX did not confirm which tap it recorded");
           }
+          if (state === "gone") owner.endedTap = tap;
         } catch (error) {
           const isRefused = error instanceof AriHttpError && error.status < 500;
           if (this.recordingNameToCall.get(recordingName) === owner) {
@@ -2516,6 +2574,15 @@ export class StasisCallController extends EventEmitter {
       return;
     }
     this.recordingNameToCall.delete(event.recording.name);
+    if (owner.endedTap?.claimed) {
+      this.emit("call.recording_segment_failed", {
+        sessionId: owner.sessionId,
+        direction: owner.direction,
+        name: event.recording.name,
+        reason: "recording_tap_unconfirmed",
+      });
+      return;
+    }
     if (
       event.type === "RecordingFailed" ||
       event.recording.state === "canceled"
@@ -3760,10 +3827,13 @@ export class StasisCallController extends EventEmitter {
           error instanceof OvertakenReadbackError ? "overtaken" : "unreadable",
       );
       this.learnExternalMediaTime(media, call);
-      if (answer === true) delete media.claimed;
+      if (answer === true) this.settleDoubt(media);
       if (answer === false) this.setExternalMediaRelease(media, "gone");
       if (answer === "overtaken") return false;
-      if (answer === "unreadable" && (media.claimed || isContested()))
+      if (
+        answer === "unreadable" &&
+        (this.isUnsettled(media) || isContested())
+      )
         return false;
     }
     // A leg that ended or is being hung up is not bridged either, and the
@@ -4540,9 +4610,13 @@ export class StasisCallController extends EventEmitter {
     const calls = [...(this.tearingDownByChannel.get(channel.id) ?? [])];
     const live = this.calls.get(channel.id);
     if (live) calls.push(live);
+    const endedTaps = [...this.recordingNameToCall.values()].flatMap(
+      ({ endedTap }) => endedTap ?? [],
+    );
     for (const held of [
       ...calls.map((call) => call.caller),
       ...this.heldChannels,
+      ...endedTaps,
     ]) {
       if (this.isAboutLaterHolder(news, held)) {
         held.claimed = true;
@@ -4595,7 +4669,17 @@ export class StasisCallController extends EventEmitter {
 
   /** PBX has to confirm this channel before anything else is asked for it. */
   private isInDoubt(held: HeldChannel): boolean {
-    return held.claimed === true || held.ended === true;
+    return this.isUnsettled(held) || held.ended === true;
+  }
+
+  /** Only an answer that this channel still has its id settles this. */
+  private isUnsettled(held: HeldChannel): boolean {
+    return held.claimed === true || held.eventsMissed === true;
+  }
+
+  private settleDoubt(held: HeldChannel): void {
+    delete held.claimed;
+    delete held.eventsMissed;
   }
 
   /** PBX named another channel under the id of a call's caller or media leg, or
@@ -4837,15 +4921,18 @@ export class StasisCallController extends EventEmitter {
     }
   }
 
-  /** Whether PBX still has this channel under its id. `overtaken`: every
-   * answer was older than the news about the id. */
-  private async lookUp(
-    held: HeldChannel,
-  ): Promise<"present" | "gone" | "overtaken" | "unreadable"> {
-    if (held.gone) return "gone";
+  /** Whether PBX still has this channel under its id. */
+  private async lookUp(held: HeldChannel): Promise<ReadbackAnswer> {
+    const answer = held.gone ? "gone" : await this.readBack(held);
+    // Its end can be told while PBX is asked.
+    return held.gone ? "gone" : answer;
+  }
+
+  /** `lookUp` that asks PBX even about a channel known to be gone, because
+   * another one can have its id. That one is noted as `claimed`. */
+  private async readBack(held: HeldChannel): Promise<ReadbackAnswer> {
     if (!this.ariClient.getChannel)
       return this.isKnownReplaced(held) ? "gone" : "present";
-    let answer: "present" | "overtaken" | "unreadable" = "present";
     try {
       // A copy: the creation time PBX tells must not hide an end event without
       // one.
@@ -4854,13 +4941,14 @@ export class StasisCallController extends EventEmitter {
         true,
         () => (held.claimed = true),
       );
-      if (present) delete held.claimed;
+      if (present) this.settleDoubt(held);
       else held.gone = true;
+      return present ? "present" : "gone";
     } catch (error) {
-      answer =
-        error instanceof OvertakenReadbackError ? "overtaken" : "unreadable";
+      return error instanceof OvertakenReadbackError
+        ? "overtaken"
+        : "unreadable";
     }
-    return held.gone ? "gone" : answer;
   }
 
   /** Another channel may have this id now. */
@@ -4930,9 +5018,20 @@ export class StasisCallController extends EventEmitter {
     );
   }
 
+  /** From when the ARI socket is down until PBX confirms them, no call can rely
+   * on having heard of the end of its channels. */
+  noteMissedEvents(): void {
+    if (!this.ariClient.getChannel) return;
+    for (const { caller, externalMediaLeg } of this.calls.values()) {
+      caller.eventsMissed = true;
+      if (externalMediaLeg) externalMediaLeg.eventsMissed = true;
+    }
+  }
+
   /** The events of calls that ended while the ARI socket was down are lost. */
   async endLostCalls(): Promise<void> {
     if (!this.ariClient.getChannel) return;
+    this.noteMissedEvents();
     await Promise.all(
       [...this.calls.values()].map(async (call) => {
         const state = await this.lookUp(call.caller);

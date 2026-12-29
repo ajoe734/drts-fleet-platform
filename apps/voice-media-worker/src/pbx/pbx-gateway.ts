@@ -23,7 +23,9 @@ import {
 import { createPbxAdmissionPortFromEnv } from "./pbx-admission-client";
 import {
   createNativePbxWebSocketFactory,
+  type PbxWebSocketEvent,
   type PbxWebSocketFactory,
+  type PbxWebSocketLike,
 } from "./pbx-websocket-transport";
 import {
   StasisCallController,
@@ -360,6 +362,9 @@ export class PbxGateway extends EventEmitter {
             .catch((error: unknown) => this.emit("ari_stream.error", error))
             .finally(() => this.reconcileInvalidatedMediaSockets());
         });
+        socket.addEventListener("close", () =>
+          this.controller.noteMissedEvents(),
+        );
         return socket;
       },
       (event) => {
@@ -486,7 +491,7 @@ export class PbxGateway extends EventEmitter {
     };
     const mediaSocket = new ExternalMediaSocket(
       connectionId,
-      socket,
+      this.withConfirmedHandshake(connectionId, socket),
       mediaController,
       {
         onReady: (readySessionId) => {
@@ -501,7 +506,8 @@ export class PbxGateway extends EventEmitter {
         onInboundAudio: (audioSessionId, chunk) => {
           if (
             this.mediaSockets.get(connectionId) !== mediaSocket ||
-            this.sessionToConnection.get(audioSessionId) !== connectionId
+            this.sessionToConnection.get(audioSessionId) !== connectionId ||
+            this.controller.isMediaHeldBack(connectionId)
           ) {
             return;
           }
@@ -565,6 +571,46 @@ export class PbxGateway extends EventEmitter {
       }
       previousSocket.close();
     }
+  }
+
+  /** MEDIA_START opens the route of a call. While PBX has to confirm the ends
+   * of that call it waits, and so does every text frame after it. Audio that
+   * arrives meanwhile is dropped: nobody confirmed whose it is. */
+  private withConfirmedHandshake(
+    connectionId: string,
+    socket: PbxWebSocketLike,
+  ): PbxWebSocketLike {
+    let waiting: PbxWebSocketEvent[] | undefined;
+    return {
+      send: (data) => socket.send(data),
+      close: (code, reason) => socket.close(code, reason),
+      addEventListener: (type, listener) => {
+        if (type !== "message") {
+          socket.addEventListener(type, listener);
+          return;
+        }
+        socket.addEventListener(type, (event) => {
+          const { data } = event;
+          if (!waiting) {
+            const confirmed =
+              typeof data === "string" && parseMediaStartFrame(data)
+                ? this.controller.confirmMediaEnds(connectionId)
+                : undefined;
+            if (!confirmed) {
+              listener(event);
+              return;
+            }
+            const frames: PbxWebSocketEvent[] = [];
+            waiting = frames;
+            void confirmed.then((isConfirmed) => {
+              waiting = undefined;
+              if (isConfirmed) frames.forEach(listener);
+            });
+          }
+          if (typeof data === "string") waiting.push(event);
+        });
+      },
+    };
   }
 
   private closeMediaSocket(sessionId: string): boolean {
@@ -642,7 +688,9 @@ export class PbxGateway extends EventEmitter {
     if (
       !socket ||
       !socket.ensureConnectionCurrent() ||
-      (connectionId !== undefined && this.carrierHandoff.has(connectionId))
+      (connectionId !== undefined &&
+        (this.carrierHandoff.has(connectionId) ||
+          this.controller.isMediaHeldBack(connectionId)))
     ) {
       onDiscarded?.();
       return "queued";
