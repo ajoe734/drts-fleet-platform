@@ -166,6 +166,7 @@ type AriRecordingTerminalEvent =
 
 interface DirectionalRecordingOwner {
   sessionId: string;
+  asteriskId: string | undefined;
   direction: "in" | "out";
   snoopChannelId: string;
   recordingStartedAt: string;
@@ -890,8 +891,7 @@ export class StasisCallController extends EventEmitter {
   async handleEvent(event: ControllerAriEvent): Promise<void> {
     if (this.stopped) return;
     if ("channel" in event) {
-      this.noteChannelNews(event.channel, event);
-      this.recheckLiveCall(event);
+      this.noteChannelNews(event.channel, eventNode(event), event);
     }
     if (this.agentLegs.observe(event)) return;
     switch (event.type) {
@@ -1394,7 +1394,7 @@ export class StasisCallController extends EventEmitter {
       };
       // From here on news about the id counts. Before, only the request did.
       call.externalMediaLeg = createdMedia;
-      this.noteChannelNews(externalMediaChannel);
+      this.noteChannelNews(externalMediaChannel, call);
       for (const news of mediaRequest.named.values()) {
         this.noteMediaLegNews(createdMedia, news);
       }
@@ -2363,7 +2363,7 @@ export class StasisCallController extends EventEmitter {
           asteriskId: call.asteriskId,
           aliveAt: call.carrierChannel.creationtime,
         };
-        this.noteChannelNews(snoopChannel);
+        this.noteChannelNews(snoopChannel, call);
         this.heldChannels.add(tap);
         try {
           // PBX tapped whichever channel had the id. A caller who still has it
@@ -2381,11 +2381,13 @@ export class StasisCallController extends EventEmitter {
         }
         const owner: DirectionalRecordingOwner = {
           sessionId,
+          asteriskId: call.asteriskId,
           direction,
           snoopChannelId: snoopChannel.id,
           recordingStartedAt: startedAt,
           acknowledged: false,
         };
+        const earlier = this.recordingNameToCall.get(recordingName);
         this.recordingNameToCall.set(recordingName, owner);
         try {
           const recorded = await this.ariClient.recordChannel(snoopChannel.id, {
@@ -2406,13 +2408,21 @@ export class StasisCallController extends EventEmitter {
             throw new Error("PBX did not confirm which tap it recorded");
           }
         } catch (error) {
+          const isRefused = error instanceof AriHttpError && error.status < 500;
           if (this.recordingNameToCall.get(recordingName) === owner) {
             this.recordingNameToCall.delete(recordingName);
+            // PBX refuses a name that an earlier call of this session used.
+            if (isRefused && earlier) {
+              this.recordingNameToCall.set(recordingName, earlier);
+              const terminal = owner.pendingTerminal;
+              if (terminal)
+                void this.trackDrainOperation(() =>
+                  this.handleRecordingTerminal(terminal),
+                );
+            }
           }
-          // Without a refusal PBX can be recording, whoever has the id.
-          if (!(error instanceof AriHttpError && error.status < 500)) {
-            await this.safeStopRecording(recordingName);
-          }
+          // Otherwise PBX can be recording, whoever has the id of the tap.
+          if (!isRefused) await this.safeStopRecording(recordingName);
           await this.hangupUnconfirmedTap(call, tap);
           throw error;
         }
@@ -2457,7 +2467,7 @@ export class StasisCallController extends EventEmitter {
     call: CallState,
     tap: HeldChannel,
   ): Promise<void> {
-    tap.claimed = true;
+    if (this.ariClient.getChannel) tap.claimed = true;
     await this.hangupIfPresent(tap);
     if (tap.claimed && !tap.gone) (call.unconfirmedTaps ??= []).push(tap);
   }
@@ -2482,7 +2492,7 @@ export class StasisCallController extends EventEmitter {
     event: AriRecordingTerminalEvent,
   ): Promise<void> {
     const owner = this.recordingNameToCall.get(event.recording.name);
-    if (!owner) return;
+    if (!owner || !isSameNode(owner, eventNode(event))) return;
     if (event.recording.target_uri !== `channel:${owner.snoopChannelId}`) {
       this.emit("call.recording_segment_failed", {
         sessionId: owner.sessionId,
@@ -3353,7 +3363,7 @@ export class StasisCallController extends EventEmitter {
     )
       throw new Error("pbx_notice_clock_unavailable");
     signal.throwIfAborted();
-    if (call.caller.claimed) {
+    if (this.isInDoubt(call.caller)) {
       await this.requireCaller(call, () => false);
       signal.throwIfAborted();
       if (this.calls.get(call.channelId) !== call || call.pendingNoticeClock)
@@ -4464,16 +4474,28 @@ export class StasisCallController extends EventEmitter {
         onReplaced?.();
         return false;
       }
-      if (!readback.overtaken) return true;
+      if (!readback.overtaken) {
+        // Whoever else was known under this id lost it.
+        this.noteChannelNews(observed, refs[0]!);
+        return true;
+      }
       if (isLast) throw new OvertakenReadbackError();
     }
   }
 
-  /** PBX named `channel` as the holder of its id, or announced its end. */
-  private noteChannelNews(channel: AriChannel, event?: AriChannelEvent): void {
-    const news = this.channelNews(channel, event);
-    if (!news) return;
-    const { timestamp } = news;
+  /** This PBX named `channel` as the holder of its id, or announced its end. */
+  private noteChannelNews(
+    channel: AriChannel,
+    { asteriskId }: { asteriskId?: string | undefined },
+    event?: AriChannelEvent,
+  ): void {
+    const { timestamp } = (event ?? {}) as { timestamp?: string };
+    const news: ChannelNews = {
+      channelId: channel.id,
+      channel: this.channelIdentity(channel),
+      timestamp,
+      asteriskId,
+    };
     const ended =
       event?.type === "StasisEnd" ||
       event?.type === "ChannelDestroyed" ||
@@ -4531,24 +4553,7 @@ export class StasisCallController extends EventEmitter {
       }
       held.onNews?.();
     }
-  }
-
-  /** Undefined if the event does not name its PBX as ARI does. */
-  private channelNews(
-    channel: AriChannel,
-    event: AriChannelEvent | undefined,
-  ): ChannelNews | undefined {
-    const { timestamp, asterisk_id: node } = (event ?? {}) as {
-      timestamp?: string;
-      asterisk_id?: unknown;
-    };
-    if (node !== undefined && typeof node !== "string") return undefined;
-    return {
-      channelId: channel.id,
-      channel: this.channelIdentity(channel),
-      timestamp,
-      asteriskId: node?.toLowerCase(),
-    };
+    if (this.ariClient.getChannel) this.recheckLiveCalls(news, event);
   }
 
   /** Another channel had the id of this one. Unless it is known to be an older
@@ -4583,16 +4588,16 @@ export class StasisCallController extends EventEmitter {
    * told the end of the caller without its creation time. No other event has to
    * follow, so ask at once whether the call still has it. Until the caller is
    * bridged, the setup asks. */
-  private recheckLiveCall(event: AriChannelEvent): void {
-    const { channel } = event;
-    const news = this.channelNews(channel, event);
-    if (!news || !this.ariClient.getChannel) return;
+  private recheckLiveCalls(
+    news: ChannelNews,
+    event: AriChannelEvent | undefined,
+  ): void {
     for (const call of this.calls.values()) {
       const leg = call.externalMediaLeg;
       if (leg && this.isAboutLaterHolder(news, leg))
         void this.endLostMediaLeg(call);
     }
-    const call = this.calls.get(channel.id);
+    const call = this.calls.get(news.channelId);
     if (
       !call ||
       call.phase === "admitting" ||
@@ -4600,11 +4605,13 @@ export class StasisCallController extends EventEmitter {
       call.caller.gone ||
       !(
         this.isAboutLaterHolder(news, call.caller) ||
-        (call.caller.ended && !isSameCarrierChannel(call.carrierChannel, channel))
+        (call.caller.ended &&
+          event &&
+          !isSameCarrierChannel(call.carrierChannel, event.channel))
       ) ||
       // Read back when the later caller is admitted.
-      (event.type === "StasisStart" &&
-        this.isCarrierTrunkChannelName(channel.name) &&
+      (event?.type === "StasisStart" &&
+        this.isCarrierTrunkChannelName(event.channel.name) &&
         this.canClaimIdOfLiveCaller(call, event))
     ) {
       return;
@@ -4619,7 +4626,7 @@ export class StasisCallController extends EventEmitter {
    * that was lost would have. Unreadable: keep it until there is more news. */
   private async endLostMediaLeg(call: CallState): Promise<void> {
     const leg = call.externalMediaLeg;
-    if (!leg || (await this.lookUp(leg)) !== "gone") return;
+    if (!leg || leg.gone || (await this.lookUp(leg)) !== "gone") return;
     this.setExternalMediaRelease(leg, "gone");
     if (
       this.stopped ||

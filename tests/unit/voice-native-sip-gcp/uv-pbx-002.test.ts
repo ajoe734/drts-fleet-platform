@@ -23932,4 +23932,310 @@ describe("paired carrier media start phase", () => {
       }
     },
   );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (["caller", "media"] as const).map((next) => ({ paired, next })),
+    ),
+  )(
+    "ends the media of Call 1 once PBX confirms that em-1 is the $next of Call 2, although it could not tell at first (paired=$paired)",
+    async ({ paired, next }) => {
+      const pbx = pbxHolds();
+      let isReadable = true;
+      const f = createReusedEmHttpFixture({
+        paired,
+        ...pbx.options,
+        handleGetChannel: (id) =>
+          id === "em-1" && !isReadable
+            ? Response.json({ message: "busy" }, { status: 503 })
+            : pbx.options.handleGetChannel(id),
+      });
+      const { controller } = f.gateway;
+      const isCurrent = () =>
+        controller.isMediaConnectionCurrent("session-1", "conn-em-1");
+      try {
+        const { inbound } = await openHeldCall1(f, pbx);
+        const later = callerUnder(f, "em-1");
+        const second = next === "caller" ? later : f.makeInbound("chan-2");
+        pbx.held.set(second.channel.id, second.channel);
+        if (next === "caller") {
+          isReadable = false;
+          await pressKey(f, later.channel);
+          await pause();
+          expect(isCurrent()).toBe(true);
+          isReadable = true;
+          // Reads who has em-1 before it answers.
+          await f.fireAri(second);
+          await f.waitForCondition(() => !isCurrent());
+          await connect(f, pbx, 2, "session-2");
+        } else {
+          await f.fireAri(second);
+          await f.waitForCreateCount(2);
+          const em2 = emLeg(2, f.getCall2EmTime());
+          pbx.held.set("em-1", em2);
+          // No event has named the new leg yet, only the response does.
+          respondEm(f, 2, "em-1", em2.creationtime);
+          await f.waitForMediaSocket(2);
+          await f.waitForCondition(() => !isCurrent());
+          await f.fireAri(
+            f.makeEmStart("em-1", "conn-em-2", "session-2", em2.creationtime!),
+          );
+          f.sendMediaStart(1, "conn-em-2");
+          await f.waitForCondition(
+            () => f.native.bridge.get("session-2") !== undefined,
+          );
+        }
+        expect(secondFrameIsSent(f, "session-1")).toBe(false);
+        expect(secondFrameIsSent(f, "session-2")).toBe(true);
+        expect(deletesOf(f, "em-1")).toBe(0);
+        await endLeg(f, inbound.channel);
+        await f.waitForCondition(() => controller.activeCarrierCalls === 1);
+        expect(deletesOf(f, "em-1")).toBe(0);
+        await endLeg(f, second.channel);
+        await settled(f);
+        expect(pbx.held.size).toBe(0);
+        expect(f.bridgeMembers.size).toBe(0);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(
+    (["first", "second"] as const).flatMap((request) =>
+      (["next_caller", "unreadable", "first_caller"] as const).map(
+        (pbxHas) => ({ request, pbxHas }),
+      ),
+    ),
+  )(
+    "arms the paired recording only if PBX still has Call 1's caller afterwards (changed during the $request request, then PBX has: $pbxHas)",
+    async ({ request, pbxHas }) => {
+      const pbx = scriptedPbx();
+      const setupFailed = vi.fn();
+      let variables = 0;
+      const f = createReusedEmHttpFixture({
+        paired: true,
+        ...pbx.options,
+        attachRecording: async () => ({ close: vi.fn() }),
+        handleRequest: (method, url): Promise<Response> | undefined => {
+          const [, , kind, id, action] = url.pathname.split("/");
+          if (method === "GET" && kind === "bridges")
+            return Promise.resolve(
+              Response.json({
+                id,
+                technology: "softmix",
+                bridge_type: "mixing",
+                channels: [...(f.bridgeMembers.get(id!) ?? [])],
+              }),
+            );
+          if (action !== "variable") return undefined;
+          variables += 1;
+          if (variables === (request === "first" ? 1 : 2)) {
+            // Nothing but a readback can tell.
+            if (pbxHas === "next_caller")
+              pbx.held.set("chan-1", nextCaller(f).channel);
+            if (pbxHas === "unreadable") pbx.script.rest = isBusy;
+          }
+          return Promise.resolve(new Response(null, { status: 204 }));
+        },
+      });
+      f.gateway.on("call.recording_setup_failed", setupFailed);
+      try {
+        const { inbound } = await openHeldCall1(f, pbx);
+        await f.gateway.activateAuthorizedRecording("session-1", "token-1");
+        await pause();
+        const isGone = pbxHas === "next_caller";
+        expect(f.gateway.controller.activeCarrierCalls).toBe(isGone ? 0 : 1);
+        expect(setupFailed).toHaveBeenCalledTimes(
+          pbxHas === "unreadable" ? 1 : 0,
+        );
+        pbx.script.rest = asHeld;
+        if (!isGone) await endLeg(f, inbound.channel);
+        await f.waitForCondition(() => f.endedEvents.length === 1);
+        expect(deletesOf(f, "chan-1")).toBe(isGone ? 0 : 1);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(
+    (["response lost", "status 500", "status 409"] as const).flatMap((answer) =>
+      (["readable", "unreadable"] as const).map((tap) => ({ answer, tap })),
+    ),
+  )(
+    "stops what PBX may be recording after a failed record request ($answer, tap $tap)",
+    async ({ answer, tap }) => {
+      const pbx = pbxHolds();
+      const tapId = "snoop-in-session-1";
+      let isTapReadable = true;
+      const f = createReusedEmHttpFixture({
+        paired: false,
+        recordingEligible: true,
+        ...pbx.options,
+        handleGetChannel: (id) =>
+          id === tapId && !isTapReadable
+            ? Response.json({ message: "busy" }, { status: 503 })
+            : pbx.options.handleGetChannel(id),
+        attachRecording: async () => ({ close: vi.fn() }),
+        handleRequest: (method, url): Promise<Response> | undefined => {
+          const [, , kind, id, action] = url.pathname.split("/");
+          if (kind === "recordings")
+            return Promise.resolve(new Response(null, { status: 204 }));
+          if (method !== "POST" || kind !== "channels") return undefined;
+          if (action === "snoop") {
+            const created = {
+              id: url.searchParams.get("snoopId")!,
+              name: `Snoop/chan-1-${url.searchParams.get("spy")}`,
+              creationtime: f.nextIso(1),
+            };
+            pbx.held.set(created.id, created);
+            return Promise.resolve(Response.json(created));
+          }
+          if (action !== "record") return undefined;
+          if (id !== tapId)
+            return Promise.resolve(
+              Response.json({ name: url.searchParams.get("name") }),
+            );
+          if (tap === "unreadable") isTapReadable = false;
+          return answer === "response lost"
+            ? Promise.reject(new TypeError("fetch failed"))
+            : Promise.resolve(
+                Response.json(
+                  { message: "no" },
+                  { status: Number(answer.slice(-3)) },
+                ),
+              );
+        },
+      });
+      const armed = vi.fn();
+      f.gateway.on("call.recording_armed", armed);
+      try {
+        const { inbound } = await openHeldCall1(f, pbx);
+        await f.gateway.activateAuthorizedRecording("session-1", "token-1");
+        expect(armed.mock.calls.map(([event]) => event.direction)).toEqual([
+          "out",
+        ]);
+        expect(
+          f.requests.filter(
+            (r) => r === "POST /ari/recordings/live/rec-in-session-1/stop",
+          ),
+        ).toHaveLength(answer === "status 409" ? 0 : 1);
+        expect(deletesOf(f, tapId)).toBe(tap === "readable" ? 1 : 0);
+        isTapReadable = true;
+        await endLeg(f, inbound.channel);
+        await f.waitForCondition(() => pbx.held.size === 0);
+        expect(deletesOf(f, tapId)).toBe(1);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(["before", "during", "accepted_but_unconfirmed"] as const)(
+    "publishes under Call 1's name only what was recorded for it when Call 2 of its session asks for the same name (%s)",
+    async (when) => {
+      const pbx = pbxHolds();
+      const isUnconfirmed = when === "accepted_but_unconfirmed";
+      let isTapReadable = true;
+      let records = 0;
+      const finish = (asterisk_id: string) =>
+        f.fireAri({
+          type: "RecordingFinished",
+          application: "drts-voice",
+          recording: {
+            name: "rec-in-session-1",
+            format: "wav",
+            state: "done",
+            target_uri: "channel:snoop-in-session-1",
+          },
+          asterisk_id,
+          timestamp: f.nextIso(1),
+        });
+      const f = createReusedEmHttpFixture({
+        paired: false,
+        recordingEligible: true,
+        ...pbx.options,
+        handleGetChannel: (id) =>
+          id === "snoop-in-session-1" && !isTapReadable
+            ? Response.json({ message: "busy" }, { status: 503 })
+            : pbx.options.handleGetChannel(id),
+        sessionOf: () => "session-1",
+        attachRecording: async () => ({ close: vi.fn() }),
+        handleRequest: (method, url): Promise<Response> | undefined => {
+          const [, , kind, , action] = url.pathname.split("/");
+          if (kind === "recordings")
+            return Promise.resolve(
+              method === "GET"
+                ? new Response(wavOf20Ms())
+                : new Response(null, { status: 204 }),
+            );
+          if (method !== "POST" || kind !== "channels") return undefined;
+          if (action === "snoop") {
+            const created = {
+              id: url.searchParams.get("snoopId")!,
+              name: `Snoop/${records}-${url.searchParams.get("spy")}`,
+              creationtime: f.nextIso(1),
+            };
+            pbx.held.set(created.id, created);
+            return Promise.resolve(Response.json(created));
+          }
+          if (action !== "record") return undefined;
+          records += 1;
+          if (isUnconfirmed && records === 3) isTapReadable = false;
+          if (records <= 2 || isUnconfirmed)
+            return Promise.resolve(
+              Response.json({ name: url.searchParams.get("name") }),
+            );
+          return (async () => {
+            if (records === 3 && when === "during") await finish("node-1");
+            return Response.json({ message: "exists" }, { status: 409 });
+          })();
+        },
+      });
+      const segments = vi.fn();
+      f.gateway.on("call.recording_segment_ready", segments);
+      f.gateway.on("call.recording_segment_failed", segments);
+      try {
+        const { inbound } = await openHeldCall1(f, pbx);
+        await f.gateway.activateAuthorizedRecording("session-1", "token-1");
+        await endLeg(f, inbound.channel);
+        await f.waitForCondition(() => pbx.held.size === 0);
+        const second = nextCaller(f);
+        pbx.held.set("chan-1", second.channel);
+        await f.fireAri(second);
+        await connect(f, pbx, 2, "session-1");
+        await f.gateway.activateAuthorizedRecording("session-1", "token-2");
+        expect(records).toBe(4);
+        isTapReadable = true;
+        if (when === "before") {
+          await finish("node-other");
+          await pause();
+          expect(segments).not.toHaveBeenCalled();
+          await finish("node-1");
+        }
+        await pause();
+        await finish("node-1");
+        await pause();
+        // PBX may have recorded another channel under that name.
+        expect(segments.mock.calls).toEqual(
+          isUnconfirmed
+            ? []
+            : [
+                [
+                  expect.objectContaining({
+                    sessionId: "session-1",
+                    channel: "in",
+                    durationMs: 20,
+                  }),
+                ],
+              ],
+        );
+        await endLeg(f, second.channel);
+        await f.waitForCondition(() => pbx.held.size === 0);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
 });
