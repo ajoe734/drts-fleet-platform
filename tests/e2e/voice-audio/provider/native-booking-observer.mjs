@@ -99,6 +99,10 @@ const PROHIBITED_WIRE_KEYS = new Set([
   "outputtranscript",
   "confirmationtranscript",
   "confirmationutterance",
+  "transcription",
+  "audiobytes",
+  "pcmbytes",
+  "bytes",
   "rawpayload",
   "rawresponse",
   "rawframe",
@@ -149,7 +153,207 @@ const ALLOWED_DECISION_STATUSES = new Set([
   "corrected",
 ]);
 
-const ALLOWED_CONFIRMATION_DATA_KEYS = new Set([
+const KNOWN_VOICE_TOOL_NAMES = new Set([
+  "resolve_location",
+  "search_service_knowledge",
+  "begin_identity_verification",
+  "complete_identity_verification",
+  "list_bookings",
+  "get_booking",
+  "prepare_booking",
+  "prepare_booking_change",
+  "prepare_booking_cancellation",
+  "present_confirmation",
+  "respond_to_confirmation",
+  "get_operation_status",
+  "prepare_customer_case",
+  "get_customer_case",
+  "prepare_refund",
+  "request_handoff",
+  "get_handoff_status",
+  "cancel_handoff",
+  "prepare_callback",
+  "contact_driver",
+]);
+
+const ALLOWED_TOOL_ERROR_CODES = new Set([
+  "IDENTITY_REQUIRED",
+  "GRANT_EXPIRED",
+  "RESOURCE_NOT_ACCESSIBLE",
+  "LOCATION_AMBIGUOUS",
+  "PICKUP_NOT_SERVICEABLE",
+  "PROPOSAL_EXPIRED",
+  "ORDER_VERSION_CHANGED",
+  "CONFIRMATION_NOT_ARMED",
+  "CONFIRMATION_SOURCE_AMBIGUOUS",
+  "NEWER_INPUT_PENDING",
+  "HANDOFF_WAIT_ACTIVE",
+  "OWNER_CHANGED",
+  "OPERATION_PENDING",
+  "NO_AGENT_AVAILABLE",
+  "TOO_LATE_CONNECTING",
+  "REFUND_REVIEW_REQUIRED",
+  "REFUND_NOT_ELIGIBLE",
+  "CAPABILITY_UNAVAILABLE",
+]);
+
+const ALLOWED_INVALID_INPUT_ERROR_CODES = new Set([
+  "INVALID_TOOL_ARGUMENTS",
+  "UNKNOWN_TOOL",
+]);
+
+const ALLOWED_PROPOSAL_EFFECTS = new Set([
+  "create_booking",
+  "change_booking",
+  "cancel_booking",
+  "create_customer_case",
+  "append_customer_case",
+  "execute_policy_refund",
+  "submit_refund_review",
+  "schedule_callback",
+]);
+
+const ALLOWED_CONFIRMATION_ROW_STATUSES = new Set([
+  "created",
+  "accepted",
+  "confirmed",
+  "cancelled",
+  "changed",
+  "completed",
+  "pending",
+  "succeeded",
+  "failed",
+  "rejected",
+  "invalidated",
+  "consumed",
+]);
+
+const ALLOWED_RECEIPT_STATUSES = new Set([
+  "succeeded",
+  "pending",
+  "failed",
+  "rejected",
+  "unknown",
+]);
+
+const ALLOWED_LOCATION_FIELDS = new Set(["pickup", "dropoff"]);
+
+const ALLOWED_LOCATION_RELATIONS = new Set([
+  "near",
+  "beside",
+  "opposite",
+  "behind",
+  "at_entrance",
+]);
+
+const ALLOWED_LOCATION_RESOLUTION_STATES = new Set([
+  "collecting_clues",
+  "candidates",
+  "selection_required",
+  "resolved",
+  "operationally_validated",
+]);
+
+const ALLOWED_LOCATION_OPERATIONAL_STATUSES = new Set([
+  "not_checked",
+  "needs_input",
+  "eligible",
+  "ineligible",
+  "unknown",
+]);
+
+const ALLOWED_LOCATION_KINDS = new Set([
+  "pickup_zone",
+  "entrance",
+  "intersection",
+  "poi",
+  "street_address",
+]);
+
+const ALLOWED_TIMING_MODES = new Set(["on_demand", "scheduled"]);
+
+const ALLOWED_KNOWLEDGE_STATUSES = new Set([
+  "grounded",
+  "no_answer",
+  "conflict",
+  "out_of_scope",
+]);
+
+const ALLOWED_READBACK_INSTRUCTIONS = new Set([
+  "確認摘要由系統播放。請靜待來電者回答，不要重述摘要，也不要再呼叫 present_confirmation。",
+  "確認摘要由系統播放。請立即呼叫 present_confirmation，不要自行朗讀摘要。",
+  "確認摘要由系統播放，不要自行朗讀摘要。若乘客只是詢問取消費用或取消條件，請依 policy_note 與費用欄位回答並等待乘客決定，不要呼叫 present_confirmation；只有在乘客明確表示要取消時，才呼叫 present_confirmation。",
+]);
+
+const ALLOWED_CLUE_KEYS = new Set(["clue_ref", "field", "value"]);
+const ALLOWED_CLUE_FIELDS_STRING = new Set([
+  "locality",
+  "landmark",
+  "entrance_description",
+]);
+const ALLOWED_CLUE_FIELDS_ARRAY = new Set([
+  "road_names",
+  "mobility_constraints",
+]);
+const ALLOWED_CANDIDATE_KEYS = new Set([
+  "candidate_ref",
+  "label",
+  "region",
+  "location_kind",
+  "verified_features",
+  "pickup_point_options",
+]);
+const ALLOWED_PICKUP_POINT_KEYS = new Set([
+  "pickup_point_ref",
+  "entrance_id",
+  "label",
+  "accessible",
+  "curbside_stop_allowed",
+  "zone_id",
+  "pickup_zone_id",
+  "description",
+  "relation",
+]);
+const ALLOWED_SELECTED_LOCATION_KEYS = new Set([
+  "field",
+  "location_task_ref",
+  "resolution_version",
+  "location_ref",
+  "expires_at",
+]);
+const ALLOWED_EVIDENCE_KEYS = new Set([
+  "documentId",
+  "version",
+  "sourceHash",
+  "effectiveFrom",
+  "effectiveTo",
+  "facts",
+]);
+
+const OPAQUE_REF_RE = /^[A-Za-z0-9_.:-]{1,160}$/u;
+const SNAKE_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/u;
+const CURRENCY_CODE_RE = /^[A-Z]{3}$/u;
+const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
+const ISO_DATETIME_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/u;
+
+const isOpaqueRef = (value) =>
+  typeof value === "string" && OPAQUE_REF_RE.test(value);
+const isSafePositiveInt = (value) =>
+  Number.isSafeInteger(value) && value >= 1;
+const isSafeNonNegInt = (value) =>
+  Number.isSafeInteger(value) && value >= 0;
+const isIsoTimestamp = (value) =>
+  typeof value === "string" && ISO_DATETIME_RE.test(value);
+const isIsoUtcTimestamp = (value) =>
+  typeof value === "string" && ISO_UTC_RE.test(value);
+const isBoundedSafeText = (value, maxChars = 200) =>
+  typeof value === "string" &&
+  value.length > 0 &&
+  value.length <= maxChars &&
+  !hasProhibitedWireContent(value);
+
+const ALLOWED_OUTCOME_DATA_KEYS_CONFIRM = new Set([
   "decision_status",
   "proposal_ref",
   "confirmation_id",
@@ -162,35 +366,14 @@ const ALLOWED_CONFIRMATION_DATA_KEYS = new Set([
   "idempotent_replay",
   "order_id",
   "revalidation_required",
+  "submitted",
 ]);
 
-const ALLOWED_TOOL_RESPONSE_DATA_KEYS = new Set([
-  ...ALLOWED_CONFIRMATION_DATA_KEYS,
-  "proposal_version",
-  "readback_playback_id",
-  "readback_instruction",
-  "timing_mode",
-  "service_product_code",
-  "expires_at",
-  "fee_minor",
-  "fee_known",
-  "currency",
-  "policy_note",
-  "replacement_proposal_ref",
-  "replacement_summary",
-  "selected_locations",
-  "clarification_required",
-  "reason",
-  "requested_mode",
-  "expected_mode",
-  "clarification_count",
-  "message",
-  "missing",
-  "evidence",
-  "correlationId",
-  "location_ref",
-  "candidates",
-  "mode",
+const ALLOWED_PREPARE_TOOLS = new Set([
+  "prepare_booking",
+  "prepare_booking_change",
+  "prepare_booking_cancellation",
+  "present_confirmation",
 ]);
 
 const PROHIBITED_WIRE_VALUE_PATTERNS = Object.freeze([
@@ -288,6 +471,12 @@ function materializePlain(value, maxDepth = 16, depth = 0, seen = new Set()) {
   }
   if (seen.has(value)) {
     throw new Error("cyclic_value");
+  }
+  if (Object.prototype.toString.call(value) === "[object Promise]") {
+    throw new Error("unsupported_value_type");
+  }
+  if (!Array.isArray(value) && Object.hasOwn(value, "then")) {
+    throw new Error("unsupported_value_type");
   }
   seen.add(value);
   try {
@@ -501,6 +690,543 @@ function projectFunctionCall(fc) {
   return entry;
 }
 
+function copyStrictObject(source, allowedKeys, fieldValidator) {
+  if (!isObject(source)) return null;
+  const out = {};
+  for (const key of Object.keys(source)) {
+    if (!allowedKeys.has(key)) return null;
+    const raw = source[key];
+    const copied = fieldValidator(key, raw);
+    if (copied === INVALID_FIELD) return null;
+    if (copied !== OMIT_FIELD) {
+      Object.defineProperty(out, key, {
+        value: copied,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return out;
+}
+
+const INVALID_FIELD = Symbol("invalid_field");
+const OMIT_FIELD = Symbol("omit_field");
+
+function copyStringArray(value, maxLen, itemCheck) {
+  if (!Array.isArray(value) || value.length > maxLen) return INVALID_FIELD;
+  const out = new Array(value.length);
+  for (let i = 0; i < value.length; i += 1) {
+    if (!itemCheck(value[i])) return INVALID_FIELD;
+    out[i] = value[i];
+  }
+  return out;
+}
+
+function copyPickupPointOptions(value) {
+  if (!Array.isArray(value) || value.length > 16) return INVALID_FIELD;
+  const out = new Array(value.length);
+  for (let i = 0; i < value.length; i += 1) {
+    const item = copyStrictObject(
+      value[i],
+      ALLOWED_PICKUP_POINT_KEYS,
+      (key, raw) => {
+        if (raw === undefined) return OMIT_FIELD;
+        if (
+          key === "pickup_point_ref" ||
+          key === "zone_id" ||
+          key === "pickup_zone_id"
+        ) {
+          return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+        }
+        if (key === "entrance_id" || key === "label" || key === "description") {
+          return isBoundedSafeText(raw, key === "description" ? 300 : 200)
+            ? raw
+            : INVALID_FIELD;
+        }
+        if (key === "accessible" || key === "curbside_stop_allowed") {
+          return typeof raw === "boolean" ? raw : INVALID_FIELD;
+        }
+        if (key === "relation") {
+          return typeof raw === "string" && ALLOWED_LOCATION_RELATIONS.has(raw)
+            ? raw
+            : INVALID_FIELD;
+        }
+        return INVALID_FIELD;
+      },
+    );
+    if (!item || !Object.hasOwn(item, "pickup_point_ref")) return INVALID_FIELD;
+    out[i] = item;
+  }
+  return out;
+}
+
+function copyLocationClues(value) {
+  if (!Array.isArray(value) || value.length > 12) return INVALID_FIELD;
+  const out = new Array(value.length);
+  for (let i = 0; i < value.length; i += 1) {
+    const rawClue = value[i];
+    if (!isObject(rawClue)) return INVALID_FIELD;
+    const clueField = rawClue.field;
+    if (
+      !ALLOWED_CLUE_FIELDS_STRING.has(clueField) &&
+      !ALLOWED_CLUE_FIELDS_ARRAY.has(clueField) &&
+      clueField !== "relation"
+    ) {
+      return INVALID_FIELD;
+    }
+    const item = copyStrictObject(rawClue, ALLOWED_CLUE_KEYS, (key, raw) => {
+      if (key === "clue_ref") return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+      if (key === "field") return raw;
+      if (key === "value") {
+        if (clueField === "relation") {
+          return typeof raw === "string" && ALLOWED_LOCATION_RELATIONS.has(raw)
+            ? raw
+            : INVALID_FIELD;
+        }
+        if (ALLOWED_CLUE_FIELDS_ARRAY.has(clueField)) {
+          return Array.isArray(raw) && raw.length >= 1
+            ? copyStringArray(raw, 8, (entry) => isBoundedSafeText(entry, 200))
+            : INVALID_FIELD;
+        }
+        return isBoundedSafeText(raw, 200) ? raw : INVALID_FIELD;
+      }
+      return INVALID_FIELD;
+    });
+    if (
+      !item ||
+      !Object.hasOwn(item, "clue_ref") ||
+      !Object.hasOwn(item, "field") ||
+      !Object.hasOwn(item, "value")
+    ) {
+      return INVALID_FIELD;
+    }
+    out[i] = item;
+  }
+  return out;
+}
+
+function copyLocationCandidates(value) {
+  if (!Array.isArray(value) || value.length > 6) return INVALID_FIELD;
+  const out = new Array(value.length);
+  for (let i = 0; i < value.length; i += 1) {
+    const item = copyStrictObject(
+      value[i],
+      ALLOWED_CANDIDATE_KEYS,
+      (key, raw) => {
+        if (raw === undefined) return OMIT_FIELD;
+        if (key === "candidate_ref") {
+          return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+        }
+        if (key === "label" || key === "region") {
+          return isBoundedSafeText(raw, 200) ? raw : INVALID_FIELD;
+        }
+        if (key === "location_kind") {
+          return typeof raw === "string" && ALLOWED_LOCATION_KINDS.has(raw)
+            ? raw
+            : INVALID_FIELD;
+        }
+        if (key === "verified_features") {
+          return copyStringArray(raw, 16, (entry) =>
+            isBoundedSafeText(entry, 200),
+          );
+        }
+        if (key === "pickup_point_options") {
+          return copyPickupPointOptions(raw);
+        }
+        return INVALID_FIELD;
+      },
+    );
+    if (
+      !item ||
+      !Object.hasOwn(item, "candidate_ref") ||
+      !Object.hasOwn(item, "label") ||
+      !Object.hasOwn(item, "region") ||
+      !Object.hasOwn(item, "location_kind")
+    ) {
+      return INVALID_FIELD;
+    }
+    out[i] = item;
+  }
+  return out;
+}
+
+function copySelectedLocations(value) {
+  if (!Array.isArray(value) || value.length > 4) return INVALID_FIELD;
+  const out = new Array(value.length);
+  for (let i = 0; i < value.length; i += 1) {
+    const item = copyStrictObject(
+      value[i],
+      ALLOWED_SELECTED_LOCATION_KEYS,
+      (key, raw) => {
+        if (key === "field") {
+          return typeof raw === "string" && ALLOWED_LOCATION_FIELDS.has(raw)
+            ? raw
+            : INVALID_FIELD;
+        }
+        if (key === "location_task_ref" || key === "location_ref") {
+          return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+        }
+        if (key === "resolution_version") {
+          return isSafePositiveInt(raw) ? raw : INVALID_FIELD;
+        }
+        if (key === "expires_at") {
+          return raw === null || isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+        }
+        return INVALID_FIELD;
+      },
+    );
+    if (
+      !item ||
+      !Object.hasOwn(item, "field") ||
+      !Object.hasOwn(item, "location_task_ref") ||
+      !Object.hasOwn(item, "resolution_version") ||
+      !Object.hasOwn(item, "location_ref") ||
+      !Object.hasOwn(item, "expires_at")
+    ) {
+      return INVALID_FIELD;
+    }
+    out[i] = item;
+  }
+  return out;
+}
+
+function copyKnowledgeEvidence(value) {
+  if (!Array.isArray(value) || value.length > 16) return INVALID_FIELD;
+  const out = new Array(value.length);
+  for (let i = 0; i < value.length; i += 1) {
+    const item = copyStrictObject(
+      value[i],
+      ALLOWED_EVIDENCE_KEYS,
+      (key, raw) => {
+        if (key === "documentId" || key === "sourceHash") {
+          return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+        }
+        if (key === "version") {
+          return isSafePositiveInt(raw) ? raw : INVALID_FIELD;
+        }
+        if (key === "effectiveFrom") {
+          return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+        }
+        if (key === "effectiveTo") {
+          return raw === null || isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+        }
+        if (key === "facts") {
+          return copyStringArray(raw, 20, (entry) =>
+            isBoundedSafeText(entry, 2000),
+          );
+        }
+        return INVALID_FIELD;
+      },
+    );
+    if (
+      !item ||
+      !Object.hasOwn(item, "documentId") ||
+      !Object.hasOwn(item, "version") ||
+      !Object.hasOwn(item, "sourceHash") ||
+      !Object.hasOwn(item, "effectiveFrom") ||
+      !Object.hasOwn(item, "effectiveTo") ||
+      !Object.hasOwn(item, "facts")
+    ) {
+      return INVALID_FIELD;
+    }
+    out[i] = item;
+  }
+  return out;
+}
+
+function copyToolResponseData(tool, outcome, data) {
+  if (outcome === "invalid_input") {
+    return Object.keys(data).length === 0 ? {} : null;
+  }
+  if (tool === "respond_to_confirmation") {
+    const allowed =
+      outcome === "ok"
+        ? ALLOWED_OUTCOME_DATA_KEYS_CONFIRM
+        : new Set([...ALLOWED_OUTCOME_DATA_KEYS_CONFIRM, "expires_at"]);
+    return copyStrictObject(data, allowed, (key, raw) => {
+      if (raw === undefined) return OMIT_FIELD;
+      if (key === "decision_status") {
+        return typeof raw === "string" && ALLOWED_DECISION_STATUSES.has(raw)
+          ? raw
+          : INVALID_FIELD;
+      }
+      if (
+        key === "proposal_ref" ||
+        key === "confirmation_id" ||
+        key === "booking_ref" ||
+        key === "operation_ref" ||
+        key === "task_ref" ||
+        key === "order_id"
+      ) {
+        return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+      }
+      if (key === "effect") {
+        return typeof raw === "string" && ALLOWED_PROPOSAL_EFFECTS.has(raw)
+          ? raw
+          : INVALID_FIELD;
+      }
+      if (key === "status") {
+        return typeof raw === "string" &&
+          ALLOWED_CONFIRMATION_ROW_STATUSES.has(raw)
+          ? raw
+          : INVALID_FIELD;
+      }
+      if (key === "receipt_status") {
+        return typeof raw === "string" && ALLOWED_RECEIPT_STATUSES.has(raw)
+          ? raw
+          : INVALID_FIELD;
+      }
+      if (
+        key === "idempotent_replay" ||
+        key === "submitted" ||
+        key === "revalidation_required"
+      ) {
+        return typeof raw === "boolean" ? raw : INVALID_FIELD;
+      }
+      if (key === "expires_at") {
+        return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+      }
+      return INVALID_FIELD;
+    });
+  }
+  if (tool === "resolve_location") {
+    const baseKeys = [
+      "task_ref",
+      "location_task_ref",
+      "location_ref",
+      "field",
+      "resolution_version",
+      "current_clues",
+      "resolution_state",
+      "candidates",
+      "discriminating_questions",
+      "operational_status",
+      "unresolved_constraints",
+      "expires_at",
+      "location_kind",
+      "pickup_point_options",
+      "idempotent_replay",
+    ];
+    if (outcome === "rejected" || outcome === "unavailable") {
+      baseKeys.push("reason");
+    }
+    const allowed = new Set(baseKeys);
+    return copyStrictObject(data, allowed, (key, raw) => {
+      if (raw === undefined) return OMIT_FIELD;
+      if (
+        key === "task_ref" ||
+        key === "location_task_ref" ||
+        key === "location_ref"
+      ) {
+        return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+      }
+      if (key === "field") {
+        return typeof raw === "string" && ALLOWED_LOCATION_FIELDS.has(raw)
+          ? raw
+          : INVALID_FIELD;
+      }
+      if (key === "resolution_version") {
+        return isSafePositiveInt(raw) ? raw : INVALID_FIELD;
+      }
+      if (key === "current_clues") {
+        return copyLocationClues(raw);
+      }
+      if (key === "resolution_state") {
+        return typeof raw === "string" &&
+          ALLOWED_LOCATION_RESOLUTION_STATES.has(raw)
+          ? raw
+          : INVALID_FIELD;
+      }
+      if (key === "candidates") {
+        return copyLocationCandidates(raw);
+      }
+      if (key === "discriminating_questions") {
+        return copyStringArray(raw, 6, (entry) =>
+          isBoundedSafeText(entry, 300),
+        );
+      }
+      if (key === "operational_status") {
+        return typeof raw === "string" &&
+          ALLOWED_LOCATION_OPERATIONAL_STATUSES.has(raw)
+          ? raw
+          : INVALID_FIELD;
+      }
+      if (key === "unresolved_constraints") {
+        return copyStringArray(
+          raw,
+          12,
+          (entry) => typeof entry === "string" && SNAKE_CODE_RE.test(entry),
+        );
+      }
+      if (key === "expires_at") {
+        return raw === null || isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+      }
+      if (key === "location_kind") {
+        return typeof raw === "string" && ALLOWED_LOCATION_KINDS.has(raw)
+          ? raw
+          : INVALID_FIELD;
+      }
+      if (key === "pickup_point_options") {
+        return copyPickupPointOptions(raw);
+      }
+      if (key === "idempotent_replay") {
+        return typeof raw === "boolean" ? raw : INVALID_FIELD;
+      }
+      if (key === "reason") {
+        return isBoundedSafeText(raw, 300) ? raw : INVALID_FIELD;
+      }
+      return INVALID_FIELD;
+    });
+  }
+  if (ALLOWED_PREPARE_TOOLS.has(tool)) {
+    const keys = [
+      "proposal_ref",
+      "task_ref",
+      "operation_ref",
+      "confirmation_id",
+      "readback_playback_id",
+      "replacement_proposal_ref",
+      "service_product_code",
+      "proposal_version",
+      "effect",
+      "timing_mode",
+      "readback_instruction",
+      "expires_at",
+      "selected_locations",
+      "fee_minor",
+      "fee_known",
+      "currency",
+      "policy_note",
+      "revalidation_required",
+    ];
+    if (outcome === "needs_input") {
+      keys.push(
+        "clarification_required",
+        "reason",
+        "requested_mode",
+        "expected_mode",
+        "clarification_count",
+        "escalation_recommended",
+        "action_required",
+      );
+    }
+    const allowed = new Set(keys);
+    return copyStrictObject(data, allowed, (key, raw) => {
+      if (raw === undefined) return OMIT_FIELD;
+      if (
+        key === "proposal_ref" ||
+        key === "task_ref" ||
+        key === "operation_ref" ||
+        key === "confirmation_id" ||
+        key === "readback_playback_id" ||
+        key === "replacement_proposal_ref" ||
+        key === "service_product_code"
+      ) {
+        return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+      }
+      if (key === "proposal_version" || key === "clarification_count") {
+        return isSafePositiveInt(raw) ? raw : INVALID_FIELD;
+      }
+      if (key === "effect") {
+        return typeof raw === "string" && ALLOWED_PROPOSAL_EFFECTS.has(raw)
+          ? raw
+          : INVALID_FIELD;
+      }
+      if (
+        key === "timing_mode" ||
+        key === "requested_mode" ||
+        key === "expected_mode"
+      ) {
+        return typeof raw === "string" && ALLOWED_TIMING_MODES.has(raw)
+          ? raw
+          : INVALID_FIELD;
+      }
+      if (key === "readback_instruction") {
+        return typeof raw === "string" &&
+          ALLOWED_READBACK_INSTRUCTIONS.has(raw)
+          ? raw
+          : INVALID_FIELD;
+      }
+      if (key === "expires_at") {
+        return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+      }
+      if (key === "selected_locations") {
+        return copySelectedLocations(raw);
+      }
+      if (key === "fee_minor") {
+        return isSafeNonNegInt(raw) ? raw : INVALID_FIELD;
+      }
+      if (
+        key === "fee_known" ||
+        key === "revalidation_required" ||
+        key === "clarification_required" ||
+        key === "escalation_recommended"
+      ) {
+        return typeof raw === "boolean" ? raw : INVALID_FIELD;
+      }
+      if (key === "currency") {
+        return typeof raw === "string" && CURRENCY_CODE_RE.test(raw)
+          ? raw
+          : INVALID_FIELD;
+      }
+      if (key === "policy_note") {
+        return isBoundedSafeText(raw, 300) ? raw : INVALID_FIELD;
+      }
+      if (key === "reason") {
+        return typeof raw === "string" && SNAKE_CODE_RE.test(raw)
+          ? raw
+          : INVALID_FIELD;
+      }
+      if (key === "action_required") {
+        return isBoundedSafeText(raw, 400) ? raw : INVALID_FIELD;
+      }
+      return INVALID_FIELD;
+    });
+  }
+  if (tool === "search_service_knowledge") {
+    if (outcome === "needs_input") {
+      return copyStrictObject(data, new Set(["missing"]), (key, raw) => {
+        if (key === "missing") {
+          return copyStringArray(
+            raw,
+            8,
+            (entry) => typeof entry === "string" && SNAKE_CODE_RE.test(entry),
+          );
+        }
+        return INVALID_FIELD;
+      });
+    }
+    if (outcome === "ok") {
+      return copyStrictObject(
+        data,
+        new Set(["status", "evidence", "correlationId", "reason"]),
+        (key, raw) => {
+          if (raw === undefined) return OMIT_FIELD;
+          if (key === "status") {
+            return typeof raw === "string" &&
+              ALLOWED_KNOWLEDGE_STATUSES.has(raw)
+              ? raw
+              : INVALID_FIELD;
+          }
+          if (key === "evidence") {
+            return copyKnowledgeEvidence(raw);
+          }
+          if (key === "correlationId") {
+            return isOpaqueRef(raw) ? raw : INVALID_FIELD;
+          }
+          if (key === "reason") {
+            return isBoundedSafeText(raw, 200) ? raw : INVALID_FIELD;
+          }
+          return INVALID_FIELD;
+        },
+      );
+    }
+    return null;
+  }
+  return null;
+}
+
 function projectFunctionResponse(r) {
   if (!isObject(r)) return { status: "malformed" };
   if (!isBoundedWireId(r.id)) return { status: "malformed" };
@@ -523,6 +1249,27 @@ function projectFunctionResponse(r) {
   ) {
     return { status: "malformed" };
   }
+  const isInvalidInput = resp.outcome === "invalid_input";
+  if (isInvalidInput) {
+    const validName =
+      r.name === "unknown" || KNOWN_VOICE_TOOL_NAMES.has(r.name);
+    if (!validName || resp.tool !== r.name) {
+      return { status: "prohibited" };
+    }
+    if (
+      !ALLOWED_INVALID_INPUT_ERROR_CODES.has(resp.error_code) ||
+      resp.retryable !== true
+    ) {
+      return { status: "prohibited" };
+    }
+  } else {
+    if (!KNOWN_VOICE_TOOL_NAMES.has(r.name) || resp.tool !== r.name) {
+      return { status: "prohibited" };
+    }
+    if (!isBoundedWireId(resp.correlation_ref)) {
+      return { status: "malformed" };
+    }
+  }
   if (
     Object.hasOwn(resp, "correlation_ref") &&
     resp.correlation_ref !== undefined &&
@@ -532,32 +1279,55 @@ function projectFunctionResponse(r) {
   }
   if (
     Object.hasOwn(resp, "error_code") &&
-    resp.error_code !== undefined &&
-    (typeof resp.error_code !== "string" || !TOOL_NAME_RE.test(resp.error_code))
+    resp.error_code !== undefined
   ) {
-    return { status: "malformed" };
+    if (resp.outcome === "ok") {
+      return { status: "prohibited" };
+    }
+    if (isInvalidInput) {
+      if (!ALLOWED_INVALID_INPUT_ERROR_CODES.has(resp.error_code)) {
+        return { status: "prohibited" };
+      }
+    } else if (
+      typeof resp.error_code !== "string" ||
+      !ALLOWED_TOOL_ERROR_CODES.has(resp.error_code)
+    ) {
+      return { status: "prohibited" };
+    }
   }
   if (
     Object.hasOwn(resp, "error_message") &&
-    resp.error_message !== undefined &&
-    (typeof resp.error_message !== "string" || resp.error_message.length > 1000)
+    resp.error_message !== undefined
   ) {
-    return { status: "malformed" };
+    if (resp.outcome === "ok") {
+      return { status: "prohibited" };
+    }
+    if (
+      resp.outcome === "needs_input" &&
+      (resp.tool === "resolve_location" ||
+        resp.tool === "search_service_knowledge")
+    ) {
+      return { status: "prohibited" };
+    }
+    if (typeof resp.error_message !== "string" || resp.error_message.length > 500) {
+      return { status: "malformed" };
+    }
+    if (hasProhibitedWireContent(resp.error_message)) {
+      return { status: "prohibited" };
+    }
   }
-  if (
-    Object.hasOwn(resp, "retryable") &&
-    resp.retryable !== undefined &&
-    typeof resp.retryable !== "boolean"
-  ) {
-    return { status: "malformed" };
+  if (Object.hasOwn(resp, "retryable") && resp.retryable !== undefined) {
+    if (typeof resp.retryable !== "boolean") return { status: "malformed" };
+    if (resp.outcome === "ok") return { status: "prohibited" };
   }
   if (
     Object.hasOwn(resp, "retry_deadline_at") &&
-    resp.retry_deadline_at !== undefined &&
-    (!isNonEmptyString(resp.retry_deadline_at) ||
-      resp.retry_deadline_at.length > 64)
+    resp.retry_deadline_at !== undefined
   ) {
-    return { status: "malformed" };
+    if (resp.outcome === "ok") return { status: "prohibited" };
+    if (!isIsoUtcTimestamp(resp.retry_deadline_at)) {
+      return { status: "malformed" };
+    }
   }
   if (
     Object.hasOwn(resp, "suggested_next_actions") &&
@@ -565,38 +1335,42 @@ function projectFunctionResponse(r) {
     (!Array.isArray(resp.suggested_next_actions) ||
       resp.suggested_next_actions.length > 6 ||
       !resp.suggested_next_actions.every(
-        (action) => typeof action === "string" && TOOL_NAME_RE.test(action),
+        (action) =>
+          typeof action === "string" && KNOWN_VOICE_TOOL_NAMES.has(action),
       ))
   ) {
     return { status: "malformed" };
   }
-  const allowedDataKeys =
-    r.name === "respond_to_confirmation" ||
-    resp.tool === "respond_to_confirmation"
-      ? ALLOWED_CONFIRMATION_DATA_KEYS
-      : ALLOWED_TOOL_RESPONSE_DATA_KEYS;
-  for (const key of Object.keys(resp.data)) {
-    if (!allowedDataKeys.has(key)) {
-      return { status: "prohibited" };
-    }
-  }
-  if (
-    Object.hasOwn(resp.data, "decision_status") &&
-    resp.data.decision_status !== undefined &&
-    (typeof resp.data.decision_status !== "string" ||
-      !ALLOWED_DECISION_STATUSES.has(resp.data.decision_status))
-  ) {
-    return { status: "prohibited" };
-  }
   if (hasProhibitedWireContent(resp)) {
     return { status: "prohibited" };
+  }
+  const copiedData = copyToolResponseData(resp.tool, resp.outcome, resp.data);
+  if (copiedData === null) {
+    return { status: "prohibited" };
+  }
+  const copiedResponse = {};
+  for (const key of Object.keys(resp)) {
+    const val =
+      key === "data"
+        ? copiedData
+        : key === "suggested_next_actions" && Array.isArray(resp[key])
+          ? [...resp[key]]
+          : resp[key];
+    if (val !== undefined) {
+      Object.defineProperty(copiedResponse, key, {
+        value: val,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
   }
   return {
     status: "ok",
     value: {
       id: r.id,
       name: r.name,
-      response: structuredClone(resp),
+      response: copiedResponse,
     },
   };
 }
@@ -769,7 +1543,7 @@ function createDetachConnectionHook(targetBox, connState) {
     connState.messageListeners.clear();
     connState.lastMessageListener = null;
     connState.transportRef = null;
-    connState.ownerEvaluationRef = null;
+    connState.boundEvalRecord = null;
     connState.cleanupTransport = null;
   };
 }
@@ -842,27 +1616,24 @@ function createTransportAddEventListenerWrapper(
   };
 }
 
-function createRestoreAddEventListener(
-  transportBox,
-  transportRef,
-  observedAddEventListener,
-  hadOwnAddEventListener,
+function createRestoreObjectMethod(
+  box,
+  targetRef,
+  prop,
+  wrapper,
+  hadOwn,
   ownDescriptor,
 ) {
   return () => {
-    transportBox.observer = null;
-    const targetTransport = transportRef.deref();
-    if (!targetTransport) return;
+    box.observer = null;
+    const target = targetRef.deref();
+    if (!target) return;
     try {
-      if (targetTransport.addEventListener === observedAddEventListener) {
-        if (hadOwnAddEventListener && ownDescriptor) {
-          Object.defineProperty(
-            targetTransport,
-            "addEventListener",
-            ownDescriptor,
-          );
+      if (target[prop] === wrapper) {
+        if (hadOwn && ownDescriptor) {
+          Object.defineProperty(target, prop, ownDescriptor);
         } else {
-          delete targetTransport.addEventListener;
+          delete target[prop];
         }
       }
     } catch {
@@ -871,10 +1642,88 @@ function createRestoreAddEventListener(
   };
 }
 
-function createCleanupTransport(handle, restoreAddEventListener) {
+function createOwnerRequestConfirmationWrapper(
+  origMethod,
+  ownerBox,
+  ownerRef,
+) {
+  return function observedRequestConfirmationDecision(...args) {
+    const active = ownerBox.observer;
+    const owner = ownerRef.deref();
+    if (!active || !active.isActive() || !owner || this !== owner) {
+      return Reflect.apply(origMethod, this, args);
+    }
+    const prevEval = owner.evaluation;
+    const evalRecord = active.beginEvaluationCreation(owner);
+    let threw = false;
+    try {
+      return Reflect.apply(origMethod, this, args);
+    } catch (error) {
+      threw = true;
+      throw error;
+    } finally {
+      active.finishEvaluationCreation(owner, prevEval, evalRecord, threw);
+    }
+  };
+}
+
+function createTransportSendWrapper(origSend, transportBox, connState) {
+  return function observedTransportSend(...args) {
+    const active = transportBox.observer;
+    if (!connState.detached && active && active.isActive()) {
+      active.beforeTransportSend(connState, this, args[0]);
+    }
+    return Reflect.apply(origSend, this, args);
+  };
+}
+
+function createTransportCloseWrapper(origClose, transportBox, connState) {
+  return function observedTransportClose(...args) {
+    const active = transportBox.observer;
+    if (!connState.detached && active && active.isActive()) {
+      active.beforeTransportClose(connState, this);
+    }
+    return Reflect.apply(origClose, this, args);
+  };
+}
+
+function createEvaluationSubmitWrapper(
+  origSubmit,
+  evalBox,
+  evalRef,
+  evalRecord,
+) {
+  return function observedEvaluationSubmit(...args) {
+    const active = evalBox.observer;
+    const evalObj = evalRef.deref();
+    if (!active || !active.isActive() || !evalObj) {
+      return Reflect.apply(origSubmit, this, args);
+    }
+    const submitCtx = active.beginConfirmationSubmit(evalObj, evalRecord);
+    let threw = false;
+    try {
+      return Reflect.apply(origSubmit, this, args);
+    } catch (error) {
+      threw = true;
+      throw error;
+    } finally {
+      active.finishConfirmationSubmit(submitCtx, threw);
+    }
+  };
+}
+
+function createDetachEvalBox(evalBox) {
   return () => {
-    handle.unregisterDetach(restoreAddEventListener);
-    restoreAddEventListener();
+    evalBox.observer = null;
+  };
+}
+
+function createCleanupTransport(handle, restorers) {
+  return () => {
+    for (const restore of restorers) {
+      handle.unregisterDetach(restore);
+      restore();
+    }
   };
 }
 
@@ -929,7 +1778,7 @@ function getOrInstallProjectionState(projection) {
       lastMessageListener: null,
       detached: false,
       transportRef: null,
-      ownerEvaluationRef: null,
+      boundEvalRecord: null,
       cleanupTransport: null,
     };
     ctx.factoryCall.connState = connState;
@@ -1061,6 +1910,15 @@ function getOrInstallProjectionState(projection) {
                 setupCompleteSessionIdSha256 =
                   captured.setupCompleteSessionIdSha256;
                 sawWireInterrupted = captured.recordedWireInterrupted === true;
+              } else if (
+                phase === "sent" &&
+                captured &&
+                captured.confirmationResponseIds.length > 0
+              ) {
+                active.onConfirmationResponseSent(
+                  connectionSha256,
+                  captured.confirmationResponseIds,
+                );
               }
             }
           }
@@ -1096,7 +1954,7 @@ function getOrInstallProjectionState(projection) {
                     type: "confirmation_proposal",
                     connectionSha256,
                     transportRef: connState.transportRef,
-                    ownerEvaluationRef: connState.ownerEvaluationRef,
+                    boundEvalRecord: connState.boundEvalRecord,
                     callIdSha256: sawConfirmationCallIdSha256,
                     matched: false,
                     inFlight: 0,
@@ -1147,7 +2005,7 @@ function getOrInstallProjectionState(projection) {
         connState.messageListeners.clear();
         connState.lastMessageListener = null;
         connState.transportRef = null;
-        connState.ownerEvaluationRef = null;
+        connState.boundEvalRecord = null;
         if (connState.cleanupTransport) {
           const cleanup = connState.cleanupTransport;
           connState.cleanupTransport = null;
@@ -1272,6 +2130,9 @@ export function createNativeBookingObserver(options = {}) {
   let verifiedMainTransportRef = null;
   let verifiedJudgeConnection = null;
   let verifiedConfirmationRequestIdSha256 = null;
+  let wrappedFactoryRef = null;
+  let activeEvaluationCreation = null;
+  let evaluationRecords = new WeakMap();
   let terminatedReason = null;
   let retainedBytes = 0;
   let totalAttempts = 0;
@@ -1285,6 +2146,7 @@ export function createNativeBookingObserver(options = {}) {
   const abnormalConnections = new Set();
   const connStates = new Set();
   const activeDeliveryStack = [];
+  const activeConfirmationSubmitStack = [];
   const detachCallbacks = new Set();
   const terminationWaiters = new Set();
   const events = [];
@@ -1373,14 +2235,28 @@ export function createNativeBookingObserver(options = {}) {
       recordFailure("malformed_wire_frame");
       return null;
     }
-    if (!frame) return { setupCompleteSessionIdSha256, recordedWireInterrupted: false };
+    if (!frame) {
+      return {
+        setupCompleteSessionIdSha256,
+        recordedWireInterrupted: false,
+        confirmationResponseIds: [],
+      };
+    }
     if (rec.overflowed) {
-      return { setupCompleteSessionIdSha256, recordedWireInterrupted: false };
+      return {
+        setupCompleteSessionIdSha256,
+        recordedWireInterrupted: false,
+        confirmationResponseIds: [],
+      };
     }
     if (rec.sent.length + rec.received.length >= limits.maxFramesPerConnection) {
       rec.overflowed = true;
       recordFailure("wire_frame_limit_exceeded");
-      return { setupCompleteSessionIdSha256, recordedWireInterrupted: false };
+      return {
+        setupCompleteSessionIdSha256,
+        recordedWireInterrupted: false,
+        confirmationResponseIds: [],
+      };
     }
     const frameBytes = Buffer.byteLength(JSON.stringify(frame), "utf8");
     if (
@@ -1389,15 +2265,30 @@ export function createNativeBookingObserver(options = {}) {
     ) {
       rec.overflowed = true;
       recordFailure("wire_byte_limit_exceeded");
-      return { setupCompleteSessionIdSha256, recordedWireInterrupted: false };
+      return {
+        setupCompleteSessionIdSha256,
+        recordedWireInterrupted: false,
+        confirmationResponseIds: [],
+      };
     }
     retainedBytes += frameBytes;
     if (phase === "sent") rec.sent.push(frame);
     else rec.received.push(frame);
+    const confirmationResponseIds =
+      phase === "sent" && Array.isArray(frame.toolResponse?.functionResponses)
+        ? frame.toolResponse.functionResponses
+            .filter(
+              (fr) =>
+                fr.name === "respond_to_confirmation" ||
+                fr.response?.tool === "respond_to_confirmation",
+            )
+            .map((fr) => fr.id)
+        : [];
     return {
       setupCompleteSessionIdSha256,
       recordedWireInterrupted:
         phase === "message" && frame.serverContent?.interrupted === true,
+      confirmationResponseIds,
     };
   };
 
@@ -1498,6 +2389,175 @@ export function createNativeBookingObserver(options = {}) {
     }
   };
 
+  const beginEvaluationCreation = (owner) => {
+    if (!isActive() || !owner) return null;
+    if (
+      wrappedFactoryRef === null ||
+      owner.createTransport !== wrappedFactoryRef ||
+      verifiedMainConnection === null ||
+      verifiedMainTransportRef === null ||
+      owner.connection?.transport !== verifiedMainTransportRef.deref()
+    ) {
+      recordFailure("unverified_confirmation_session_binding");
+      return null;
+    }
+    const evalRecord = {
+      evaluationRef: null,
+      createdTransportRef: null,
+      awaitingAsyncTransport: false,
+      proposalConnectionSha256: null,
+      proposalTransportRef: null,
+      proposalWireId: null,
+      confirmationRequestIdSha256: null,
+      submitVerified: false,
+    };
+    activeEvaluationCreation = evalRecord;
+    return evalRecord;
+  };
+
+  const finishEvaluationCreation = (owner, prevEval, evalRecord, threw) => {
+    if (activeEvaluationCreation === evalRecord) {
+      activeEvaluationCreation = null;
+    }
+    if (!isActive() || !evalRecord || threw) return;
+    const newEval = owner?.evaluation;
+    if (!isObject(newEval) || newEval === prevEval) {
+      recordFailure("unverified_confirmation_session_binding");
+      return;
+    }
+    evalRecord.evaluationRef = new WeakRef(newEval);
+    evaluationRecords.set(newEval, evalRecord);
+    if (typeof owner?.options?.getAccessToken === "function") {
+      if (evalRecord.createdTransportRef === null) {
+        evalRecord.awaitingAsyncTransport = true;
+      }
+    } else if (evalRecord.createdTransportRef === null) {
+      recordFailure("unverified_confirmation_session_binding");
+    }
+  };
+
+  const beforeTransportSend = (connState, transportInstance, data) => {
+    if (!isActive() || activeConfirmationSubmitStack.length === 0) return;
+    const top = activeConfirmationSubmitStack.at(-1);
+    const owner = ownerSessionRef?.deref();
+    if (
+      !top ||
+      !owner ||
+      top.sawDirectSend ||
+      top.sawDirectClose ||
+      transportInstance !== top.expectedTransportRef?.deref() ||
+      connState.connectionSha256 !== top.expectedConnectionSha256 ||
+      owner.evaluation !== top.evalObj ||
+      typeof data !== "string"
+    ) {
+      return;
+    }
+    try {
+      const parsed = JSON.parse(data);
+      const responses = parsed?.toolResponse?.functionResponses;
+      if (
+        Array.isArray(responses) &&
+        responses.length === 1 &&
+        responses[0]?.id === top.expectedWireId &&
+        responses[0]?.name === "respond_to_confirmation"
+      ) {
+        top.sawDirectSend = true;
+      }
+    } catch {
+      // Malformed outbound frame will be caught by recordWireFrame.
+    }
+  };
+
+  const onConfirmationResponseSent = (connectionSha256, responseIds) => {
+    if (!isActive()) return;
+    const top = activeConfirmationSubmitStack.at(-1);
+    if (
+      top &&
+      top.expectedConnectionSha256 === connectionSha256 &&
+      top.sawDirectSend &&
+      !top.sawDirectClose &&
+      responseIds.length === 1 &&
+      responseIds[0] === top.expectedWireId
+    ) {
+      top.sawHookSent = true;
+      return;
+    }
+    recordFailure("unverified_confirmation_session_binding");
+  };
+
+  const beforeTransportClose = (connState, transportInstance) => {
+    if (!isActive() || activeConfirmationSubmitStack.length === 0) return;
+    const top = activeConfirmationSubmitStack.at(-1);
+    const owner = ownerSessionRef?.deref();
+    if (
+      top &&
+      top.sawDirectSend &&
+      top.sawHookSent &&
+      !top.sawDirectClose &&
+      transportInstance === top.expectedTransportRef?.deref() &&
+      connState.connectionSha256 === top.expectedConnectionSha256 &&
+      owner?.evaluation !== top.evalObj
+    ) {
+      top.sawDirectClose = true;
+    }
+  };
+
+  const beginConfirmationSubmit = (evalObj, evalRecord) => {
+    const owner = ownerSessionRef?.deref();
+    if (
+      !isActive() ||
+      !owner ||
+      wrappedFactoryRef === null ||
+      owner.createTransport !== wrappedFactoryRef ||
+      owner.evaluation !== evalObj ||
+      !evalRecord ||
+      evalRecord.proposalTransportRef === null ||
+      evalRecord.proposalConnectionSha256 === null ||
+      evalRecord.proposalWireId === null
+    ) {
+      recordFailure("unverified_confirmation_session_binding");
+      return null;
+    }
+    const submitCtx = {
+      evalObj,
+      evalRecord,
+      expectedTransportRef: evalRecord.proposalTransportRef,
+      expectedConnectionSha256: evalRecord.proposalConnectionSha256,
+      expectedWireId: evalRecord.proposalWireId,
+      sawDirectSend: false,
+      sawHookSent: false,
+      sawDirectClose: false,
+    };
+    activeConfirmationSubmitStack.push(submitCtx);
+    return submitCtx;
+  };
+
+  const finishConfirmationSubmit = (submitCtx, threw) => {
+    if (!submitCtx) return;
+    const idx = activeConfirmationSubmitStack.lastIndexOf(submitCtx);
+    if (idx >= 0) {
+      activeConfirmationSubmitStack.splice(idx, 1);
+    }
+    if (!isActive()) return;
+    const owner = ownerSessionRef?.deref();
+    if (
+      !threw &&
+      submitCtx.sawDirectSend &&
+      submitCtx.sawHookSent &&
+      submitCtx.sawDirectClose &&
+      owner &&
+      wrappedFactoryRef !== null &&
+      owner.createTransport === wrappedFactoryRef
+    ) {
+      submitCtx.evalRecord.submitVerified = true;
+      verifiedJudgeConnection = submitCtx.expectedConnectionSha256;
+      verifiedConfirmationRequestIdSha256 =
+        submitCtx.evalRecord.confirmationRequestIdSha256;
+    } else if (!threw) {
+      recordFailure("unverified_confirmation_session_binding");
+    }
+  };
+
   const onOwnerSessionEvent = (event) => {
     try {
       if (!isActive() || !isObject(event)) return;
@@ -1560,6 +2620,8 @@ export function createNativeBookingObserver(options = {}) {
           !delivery.matched &&
           deliveryTransport !== undefined &&
           ownerMainTransport === deliveryTransport &&
+          wrappedFactoryRef !== null &&
+          owner?.createTransport === wrappedFactoryRef &&
           owner?.connection?.generation === 1 &&
           owner?.connection?.sessionReady === true &&
           typeof event.sessionId === "string" &&
@@ -1591,18 +2653,26 @@ export function createNativeBookingObserver(options = {}) {
           const ownerMainTransport = owner?.connection?.transport;
           const verifiedMainTransport = verifiedMainTransportRef?.deref();
           const deliveryTransport = delivery?.transportRef?.deref();
+          const evalObj = owner?.evaluation;
+          const evalRecord = isObject(evalObj)
+            ? evaluationRecords.get(evalObj)
+            : undefined;
           const valid =
             gen === 1 &&
+            wrappedFactoryRef !== null &&
+            owner?.createTransport === wrappedFactoryRef &&
             verifiedMainConnection !== null &&
             verifiedMainTransport !== undefined &&
             ownerMainTransport === verifiedMainTransport &&
             deliveryTransport !== undefined &&
             deliveryTransport !== verifiedMainTransport &&
             delivery.connectionSha256 !== verifiedMainConnection &&
-            isObject(owner?.evaluation) &&
-            owner.evaluation.callId === event.callId &&
-            typeof owner.evaluation.submit === "function" &&
-            delivery.ownerEvaluationRef?.deref() === owner.evaluation &&
+            isObject(evalObj) &&
+            evalRecord !== undefined &&
+            evalRecord.createdTransportRef?.deref() === deliveryTransport &&
+            delivery.boundEvalRecord === evalRecord &&
+            evalObj.callId === event.callId &&
+            typeof evalObj.submit === "function" &&
             isNonEmptyString(event.confirmationRequestId) &&
             event.callId === `confirmation_${event.confirmationRequestId}` &&
             typeof event.itemId === "string" &&
@@ -1613,10 +2683,32 @@ export function createNativeBookingObserver(options = {}) {
             typeof event.isConfirmationCurrent === "function" &&
             event.isConfirmationCurrent() === true;
           if (valid) {
-            verifiedJudgeConnection = delivery.connectionSha256;
-            verifiedConfirmationRequestIdSha256 = hash(
+            evalRecord.proposalConnectionSha256 = delivery.connectionSha256;
+            evalRecord.proposalTransportRef = new WeakRef(deliveryTransport);
+            evalRecord.proposalWireId = event.itemId.slice(2);
+            evalRecord.confirmationRequestIdSha256 = hash(
               event.confirmationRequestId,
             );
+            const origSubmit = evalObj.submit;
+            const evalBox = { observer: handle };
+            const evalRef = new WeakRef(evalObj);
+            const observedSubmit = createEvaluationSubmitWrapper(
+              origSubmit,
+              evalBox,
+              evalRef,
+              evalRecord,
+            );
+            try {
+              Object.defineProperty(evalObj, "submit", {
+                value: observedSubmit,
+                writable: true,
+                configurable: true,
+                enumerable: true,
+              });
+              registerDetach(createDetachEvalBox(evalBox));
+            } catch {
+              recordFailure("unverified_confirmation_session_binding");
+            }
           } else {
             recordFailure(
               gen !== 1
@@ -1677,7 +2769,11 @@ export function createNativeBookingObserver(options = {}) {
     verifiedMainTransportRef = null;
     verifiedJudgeConnection = null;
     verifiedConfirmationRequestIdSha256 = null;
+    wrappedFactoryRef = null;
+    activeEvaluationCreation = null;
+    evaluationRecords = new WeakMap();
     activeDeliveryStack.length = 0;
+    activeConfirmationSubmitStack.length = 0;
     connStates.clear();
     events.length = 0;
     sessions.length = 0;
@@ -1714,6 +2810,13 @@ export function createNativeBookingObserver(options = {}) {
     popMessageDelivery,
     recordUnmatchedDelivery,
     flushConnectionPendingDelivery,
+    beginEvaluationCreation,
+    finishEvaluationCreation,
+    beforeTransportSend,
+    onConfirmationResponseSent,
+    beforeTransportClose,
+    beginConfirmationSubmit,
+    finishConfirmationSubmit,
     onOwnerSessionEvent,
   };
 
@@ -1725,7 +2828,7 @@ export function createNativeBookingObserver(options = {}) {
       throw new NativeBookingObserverError("transport_factory_already_bound");
     }
     factoryBound = true;
-    return function wrappedTransportFactory(...args) {
+    const wrapped = function wrappedTransportFactory(...args) {
       if (!isActive()) return Reflect.apply(baseFactory, this, args);
       if (!isParentSessionReceiver(this)) {
         recordFailure("unattributed_parent_session");
@@ -1760,6 +2863,44 @@ export function createNativeBookingObserver(options = {}) {
           recordFailure("session_listener_attach_failed");
         }
         registerDetach(createDetachSessionListener(ownerBox, unsubSession));
+
+        if (typeof this.requestConfirmationDecision === "function") {
+          const origReq = this.requestConfirmationDecision;
+          const hadOwnReq = Object.hasOwn(this, "requestConfirmationDecision");
+          const ownReqDesc = hadOwnReq
+            ? Object.getOwnPropertyDescriptor(
+                this,
+                "requestConfirmationDecision",
+              )
+            : undefined;
+          const reqBox = { observer: handle };
+          const ownerRef = ownerSessionRef;
+          const observedReq = createOwnerRequestConfirmationWrapper(
+            origReq,
+            reqBox,
+            ownerRef,
+          );
+          try {
+            Object.defineProperty(this, "requestConfirmationDecision", {
+              value: observedReq,
+              writable: true,
+              configurable: true,
+              enumerable: false,
+            });
+            registerDetach(
+              createRestoreObjectMethod(
+                reqBox,
+                ownerRef,
+                "requestConfirmationDecision",
+                observedReq,
+                hadOwnReq,
+                ownReqDesc,
+              ),
+            );
+          } catch {
+            recordFailure("session_listener_attach_failed");
+          }
+        }
       } else if (ownerSessionRef?.deref() !== this) {
         recordFailure("cross_session_transport_factory");
         return Reflect.apply(baseFactory, this, args);
@@ -1780,19 +2921,43 @@ export function createNativeBookingObserver(options = {}) {
         ) {
           const connState = factoryCall.connState;
           connState.transportRef = new WeakRef(result);
-          if (verifiedMainConnection !== null && isObject(this.evaluation)) {
-            connState.ownerEvaluationRef = new WeakRef(this.evaluation);
+          if (verifiedMainConnection !== null) {
+            if (this.createTransport !== wrappedFactoryRef) {
+              recordFailure("unverified_confirmation_session_binding");
+            } else if (activeEvaluationCreation !== null) {
+              if (activeEvaluationCreation.createdTransportRef !== null) {
+                recordFailure("unverified_confirmation_session_binding");
+              } else {
+                activeEvaluationCreation.createdTransportRef = new WeakRef(
+                  result,
+                );
+                connState.boundEvalRecord = activeEvaluationCreation;
+              }
+            } else {
+              const rec = isObject(this.evaluation)
+                ? evaluationRecords.get(this.evaluation)
+                : undefined;
+              if (
+                rec &&
+                rec.awaitingAsyncTransport === true &&
+                rec.createdTransportRef === null
+              ) {
+                rec.awaitingAsyncTransport = false;
+                rec.createdTransportRef = new WeakRef(result);
+                connState.boundEvalRecord = rec;
+              } else {
+                recordFailure("unverified_confirmation_session_binding");
+              }
+            }
           }
+          const restorers = [];
+          const transportRef = new WeakRef(result);
           if (typeof result.addEventListener === "function") {
             const origAddEventListener = result.addEventListener;
-            const hadOwnAddEventListener = Object.hasOwn(
-              result,
-              "addEventListener",
-            );
-            const ownDescriptor = hadOwnAddEventListener
+            const hadOwn = Object.hasOwn(result, "addEventListener");
+            const ownDescriptor = hadOwn
               ? Object.getOwnPropertyDescriptor(result, "addEventListener")
               : undefined;
-            const transportRef = new WeakRef(result);
             const transportBox = { observer: handle };
             const observedAddEventListener =
               createTransportAddEventListenerWrapper(
@@ -1807,21 +2972,91 @@ export function createNativeBookingObserver(options = {}) {
                 configurable: true,
                 enumerable: false,
               });
-              const restoreAddEventListener = createRestoreAddEventListener(
+              const restore = createRestoreObjectMethod(
                 transportBox,
                 transportRef,
+                "addEventListener",
                 observedAddEventListener,
-                hadOwnAddEventListener,
+                hadOwn,
                 ownDescriptor,
               );
-              registerDetach(restoreAddEventListener);
-              connState.cleanupTransport = createCleanupTransport(
-                handle,
-                restoreAddEventListener,
-              );
+              registerDetach(restore);
+              restorers.push(restore);
             } catch {
               recordFailure("transport_listener_wrap_failed");
             }
+          }
+          if (typeof result.send === "function") {
+            const origSend = result.send;
+            const hadOwn = Object.hasOwn(result, "send");
+            const ownDescriptor = hadOwn
+              ? Object.getOwnPropertyDescriptor(result, "send")
+              : undefined;
+            const transportBox = { observer: handle };
+            const observedSend = createTransportSendWrapper(
+              origSend,
+              transportBox,
+              connState,
+            );
+            try {
+              Object.defineProperty(result, "send", {
+                value: observedSend,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+              });
+              const restore = createRestoreObjectMethod(
+                transportBox,
+                transportRef,
+                "send",
+                observedSend,
+                hadOwn,
+                ownDescriptor,
+              );
+              registerDetach(restore);
+              restorers.push(restore);
+            } catch {
+              recordFailure("transport_listener_wrap_failed");
+            }
+          }
+          if (typeof result.close === "function") {
+            const origClose = result.close;
+            const hadOwn = Object.hasOwn(result, "close");
+            const ownDescriptor = hadOwn
+              ? Object.getOwnPropertyDescriptor(result, "close")
+              : undefined;
+            const transportBox = { observer: handle };
+            const observedClose = createTransportCloseWrapper(
+              origClose,
+              transportBox,
+              connState,
+            );
+            try {
+              Object.defineProperty(result, "close", {
+                value: observedClose,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+              });
+              const restore = createRestoreObjectMethod(
+                transportBox,
+                transportRef,
+                "close",
+                observedClose,
+                hadOwn,
+                ownDescriptor,
+              );
+              registerDetach(restore);
+              restorers.push(restore);
+            } catch {
+              recordFailure("transport_listener_wrap_failed");
+            }
+          }
+          if (restorers.length > 0) {
+            connState.cleanupTransport = createCleanupTransport(
+              handle,
+              restorers,
+            );
           }
         }
         return result;
@@ -1832,6 +3067,8 @@ export function createNativeBookingObserver(options = {}) {
         activeFactoryContext = previous;
       }
     };
+    wrappedFactoryRef = wrapped;
+    return wrapped;
   }
 
   const wrappedTransportFactory =
@@ -1909,14 +3146,17 @@ export function createNativeBookingObserver(options = {}) {
         });
         Promise.prototype.then.call(
           rawPromise,
-          (value) => resolve({ value }),
+          (value) => {
+            const box = Object.create(null);
+            box.value = value;
+            resolve(box);
+          },
           () => fail(),
         );
       });
       // Prevent late unhandled rejections if abort/timeout settles first.
       Promise.prototype.catch.call(sanitizedSource, () => {});
-      const settled = await Promise.race([sanitizedSource, terminated]);
-      return settled.value;
+      return await Promise.race([sanitizedSource, terminated]);
     } finally {
       terminationWaiters.delete(onTerminate);
     }
@@ -1988,7 +3228,7 @@ export function createNativeBookingObserver(options = {}) {
         );
       }
 
-      const rawReadback = await awaitWhileLive(
+      const readbackBox = await awaitWhileLive(
         () =>
           observeReadbackFn({
             voiceSessionId,
@@ -1998,7 +3238,7 @@ export function createNativeBookingObserver(options = {}) {
       assertLiveState();
       let readback;
       try {
-        readback = materializePlain(rawReadback);
+        readback = materializePlain(readbackBox.value);
       } catch {
         throw new NativeBookingObserverError("readback_observer_failed");
       }
@@ -2008,7 +3248,7 @@ export function createNativeBookingObserver(options = {}) {
         );
       }
 
-      const rawApiObserved = await awaitWhileLive(
+      const apiObservedBox = await awaitWhileLive(
         () =>
           hasApiObserver
             ? apiObserverReadonly.call(apiObserverObj)
@@ -2018,13 +3258,13 @@ export function createNativeBookingObserver(options = {}) {
       assertLiveState();
       let apiObserved;
       try {
-        apiObserved = materializePlain(rawApiObserved);
+        apiObserved = materializePlain(apiObservedBox.value);
       } catch {
         throw new NativeBookingObserverError("api_observer_failed");
       }
       const { api, exchanges } = normalizeApiObservation(apiObserved);
 
-      const rawSlot = await awaitWhileLive(
+      const slotBox = await awaitWhileLive(
         () =>
           observeSlotFn({
             voiceSessionId,
@@ -2035,7 +3275,7 @@ export function createNativeBookingObserver(options = {}) {
       assertLiveState();
       let slot;
       try {
-        slot = materializePlain(rawSlot);
+        slot = materializePlain(slotBox.value);
       } catch {
         throw new NativeBookingObserverError("db_observer_failed");
       }
@@ -2094,6 +3334,10 @@ export function createNativeBookingObserver(options = {}) {
         (c) => c.role === "judge",
       )?.sha256;
       const owner = ownerSessionRef?.deref();
+      const ownerFactoryOk =
+        !owner ||
+        (wrappedFactoryRef !== null &&
+          owner.createTransport === wrappedFactoryRef);
       const ownerTransportOk =
         !owner?.connection ||
         (verifiedMainTransportRef !== null &&
@@ -2102,6 +3346,7 @@ export function createNativeBookingObserver(options = {}) {
         verifiedMainConnection === null ||
         verifiedJudgeConnection === null ||
         verifiedMainConnection === verifiedJudgeConnection ||
+        !ownerFactoryOk ||
         !ownerTransportOk ||
         mainConn !== verifiedMainConnection ||
         judgeConn !== verifiedJudgeConnection ||

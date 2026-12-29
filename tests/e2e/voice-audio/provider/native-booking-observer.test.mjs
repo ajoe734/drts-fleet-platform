@@ -5561,3 +5561,1222 @@ test("F10 round-5: over-limit reconnects retain 0 closed sockets before dispose"
     }
   }
 });
+
+// Round 7 tests for Codex round-6 findings F1, F11, F4, F7/F5.
+test("F1 round-6: confirmation child-transport cross-call splice (wrapped.bind(A) on B) fails closed across orderings, requestId modes, and reentrant send; legitimate A/A passes", async () => {
+  const makeMutableFactory = (initial) => {
+    let current = initial;
+    return {
+      set(fn) {
+        current = fn;
+      },
+      factory(...args) {
+        return current.apply(this, args);
+      },
+    };
+  };
+
+  for (const decision of ["confirm", "reject"]) {
+    for (const variant of [
+      "b_only_diff_req",
+      "b_only_same_req",
+      "both_reply_a_then_b",
+      "both_reply_b_then_a",
+      "reentrant_send_reply",
+      "microtask_control",
+      "diff_wireid_control",
+      "correct_wiring_control",
+    ]) {
+      const sockets = [];
+      const socketDigest = new Map();
+      let pendingOpenSocket = null;
+      let mainToolSchemaSha256;
+      const unsubConn = transport.subscribeNativeProviderObservation(
+        (ev) => {
+          if (ev.event_type === "provider_connected" && pendingOpenSocket) {
+            socketDigest.set(pendingOpenSocket, ev.connection_sha256);
+            pendingOpenSocket = null;
+          }
+        },
+        (s) => {
+          if (s.instructions_kind === "main_dialogue" && !mainToolSchemaSha256) {
+            if (
+              sockets[0] &&
+              socketDigest.get(sockets[0]) === s.connection_sha256
+            ) {
+              mainToolSchemaSha256 = s.tool_schema_sha256;
+            }
+          }
+        },
+      );
+      const rawFactory = transport.createHostedNativeVoiceTransportFactory(
+        target,
+        {
+          expiresAt: Date.now() + 60_000,
+          signal: new AbortController().signal,
+          allowsTarget: () => true,
+        },
+        class extends MemorySocket {
+          constructor(url) {
+            super(url);
+            sockets.push(this);
+            this.onOpen = (s) => {
+              pendingOpenSocket = s;
+            };
+          }
+          open() {
+            this.readyState = 1;
+            this.onOpen?.(this);
+            this.dispatchEvent(new Event("open"));
+          }
+          send(data) {
+            this.onSend?.(data, this);
+            super.send(data);
+          }
+        },
+        async () => "us-central1",
+      );
+      const obs = createNativeBookingObserver({ projection, transport });
+      const wrapped = obs.wrapTransportFactory(rawFactory);
+      const mutA = makeMutableFactory(wrapped);
+      const mutB = makeMutableFactory(rawFactory);
+      const aSession = new GeminiLiveDuplexSession(
+        variant === "correct_wiring_control" ? wrapped : mutA.factory,
+        {
+          url: transport.hostedNativeVoiceEndpoint(target),
+          voice: "Aoede",
+          headers: { Authorization: "Bearer synthetic" },
+          model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
+          now: fixedNow,
+          getAccessToken: async () => "token-a",
+        },
+      );
+      const bSession = new GeminiLiveDuplexSession(mutB.factory, {
+        url: transport.hostedNativeVoiceEndpoint(target),
+        voice: "Aoede",
+        headers: { Authorization: "Bearer synthetic" },
+        model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
+        now: fixedNow,
+        getAccessToken: async () => "token-b",
+      });
+      const aProposals = [];
+      const bProposals = [];
+      aSession.onEvent((e) => {
+        if (e.kind === "tool_proposal") aProposals.push(e);
+      });
+      bSession.onEvent((e) => {
+        if (e.kind === "tool_proposal") bProposals.push(e);
+      });
+      const waitForNewSocket = async (beforeCount) => {
+        const deadline = Date.now() + 2000;
+        while (sockets.length === beforeCount && Date.now() < deadline) {
+          await sleep(1);
+        }
+        return sockets.at(-1);
+      };
+      try {
+        const aConn = aSession.connect();
+        const aParent = await waitForNewSocket(0);
+        aParent.open();
+        await next();
+        aParent.frame({ setupComplete: {} });
+        await next();
+        await aConn;
+
+        const beforeBMain = sockets.length;
+        const bConn = bSession.connect();
+        const bParent = await waitForNewSocket(beforeBMain);
+        bParent.open();
+        await next();
+        bParent.frame({ setupComplete: {} });
+        await next();
+        await bConn;
+
+        const sessionId = `test-session-r7-f1-${variant}-${decision}`;
+        const aRequestId = "6ec71ea7-ca2f-4bce-9127-e5f155151143";
+        const bRequestId =
+          variant === "b_only_same_req"
+            ? aRequestId
+            : "6ec71ea7-ca2f-4bce-9127-e5f155151144";
+        const proposalRef = `prop_r7_f1_${decision}`;
+        const confirmation = `conf_r7_f1_${decision}`;
+        const source = `utt_r7_f1_${decision}`;
+        const judgePrompt = `Synthetic judge for ${proposalRef}`;
+        const wireIdA = `wire-r7-f1-${decision}`;
+        const wireIdB =
+          variant === "diff_wireid_control" ? `${wireIdA}-b` : wireIdA;
+
+        const mainExchanges = [];
+        for (const [i, name] of [
+          "prepare_booking",
+          "present_confirmation",
+        ].entries()) {
+          const wireId = `synthetic-main-r7-${i}`;
+          aParent.frame({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: wireId,
+                  name,
+                  args:
+                    name === "present_confirmation"
+                      ? { proposal_ref: proposalRef }
+                      : {
+                          pickup_location_ref: "synthetic-pickup",
+                          dropoff_location_ref: "synthetic-dropoff",
+                          timing: { mode: "on_demand" },
+                          passenger_count: 1,
+                        },
+                },
+              ],
+            },
+          });
+          await next();
+          const main = aProposals.find((e) => e.callId === `1:${wireId}`);
+          const result = {
+            tool: name,
+            outcome: "ok",
+            data: {
+              proposal_ref: proposalRef,
+              authoritative_readback: "synthetic audio",
+              readback_summary: "synthetic summary",
+            },
+            correlation_ref: `exec_${main.callId}`,
+          };
+          aSession.submitToolResult(main.callId, projectMainResult(name, result));
+          await next();
+          mainExchanges.push({
+            kind: "tool_execution",
+            session_id: sessionId,
+            name,
+            statusCode: 200,
+            requestIdHash: h(`http-main-r7-${variant}-${decision}-${i}`),
+            context: makeContext({ sessionId, callId: main.callId, source }),
+            data: result,
+          });
+        }
+
+        const appId = `confirmation_${aRequestId}`;
+        const result = {
+          tool: "respond_to_confirmation",
+          outcome: "ok",
+          data: { decision_status: decision },
+          correlation_ref: `exec_${appId}`,
+        };
+
+        let aChild;
+        let p;
+        if (variant === "correct_wiring_control") {
+          const beforeAChild = sockets.length;
+          aSession.requestConfirmationDecision(
+            {
+              requestId: aRequestId,
+              audio: new Uint8Array(160).fill(0),
+              instructions: judgePrompt,
+            },
+            new AbortController().signal,
+          );
+          aChild = await waitForNewSocket(beforeAChild);
+          aChild.open();
+          await next();
+          aChild.frame({ setupComplete: {} });
+          await next();
+          aChild.frame({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: wireIdA,
+                  name: "respond_to_confirmation",
+                  args: { proposal_ref: proposalRef, decision },
+                },
+              ],
+            },
+          });
+          await next();
+          p = aProposals.find((e) => e.confirmationRequestId === aRequestId);
+          aSession.submitToolResult(p.callId, result, false);
+          await next();
+        } else {
+          mutA.set(rawFactory);
+          mutB.set(wrapped.bind(aSession));
+
+          const beforeAChild = sockets.length;
+          aSession.requestConfirmationDecision(
+            {
+              requestId: aRequestId,
+              audio: new Uint8Array(160).fill(0),
+              instructions: judgePrompt,
+            },
+            new AbortController().signal,
+          );
+          aChild = await waitForNewSocket(beforeAChild);
+          aChild.open();
+          await next();
+          aChild.frame({ setupComplete: {} });
+          await next();
+
+          const beforeBChild = sockets.length;
+          bSession.requestConfirmationDecision(
+            {
+              requestId: bRequestId,
+              audio: new Uint8Array(160).fill(0),
+              instructions: judgePrompt,
+            },
+            new AbortController().signal,
+          );
+          const bChild = await waitForNewSocket(beforeBChild);
+          bChild.open();
+          await next();
+          bChild.frame({ setupComplete: {} });
+          await next();
+
+          const aFrame = {
+            toolCall: {
+              functionCalls: [
+                {
+                  id: wireIdA,
+                  name: "respond_to_confirmation",
+                  args: { proposal_ref: proposalRef, decision },
+                },
+              ],
+            },
+          };
+          bSession.onEvent((e) => {
+            if (
+              e.kind === "tool_proposal" &&
+              e.confirmationRequestId === bRequestId
+            ) {
+              if (variant === "microtask_control") {
+                queueMicrotask(() => aChild.frame(aFrame));
+              } else {
+                aChild.frame(aFrame);
+              }
+            }
+          });
+          bChild.frame({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: wireIdB,
+                  name: "respond_to_confirmation",
+                  args: { proposal_ref: proposalRef, decision },
+                },
+              ],
+            },
+          });
+          await next();
+          p = aProposals.find((e) => e.confirmationRequestId === aRequestId);
+          const bProposal = bProposals.find(
+            (e) => e.confirmationRequestId === bRequestId,
+          );
+          if (variant === "reentrant_send_reply") {
+            aChild.onSend = (raw) => {
+              if (
+                typeof raw === "string" &&
+                raw.includes("toolResponse") &&
+                bProposal
+              ) {
+                bSession.submitToolResult(bProposal.callId, result, false);
+              }
+            };
+            aSession.submitToolResult(p.callId, result, false);
+          } else if (variant === "both_reply_a_then_b") {
+            aSession.submitToolResult(p.callId, result, false);
+            bSession.submitToolResult(bProposal.callId, result, false);
+          } else if (variant === "both_reply_b_then_a") {
+            bSession.submitToolResult(bProposal.callId, result, false);
+            aSession.submitToolResult(p.callId, result, false);
+          } else {
+            bSession.submitToolResult(bProposal.callId, result, false);
+          }
+          await next();
+        }
+
+        const utterance = {
+          requestId: aRequestId,
+          providerCallId: appId,
+          providerResponseId: p?.responseId ?? `resp_${appId}`,
+          providerItemId: p?.itemId ?? `1:${wireIdA}`,
+          sourceUtteranceRef: source,
+          callerLegId: sessionId,
+          confirmationId: confirmation,
+          startedAfterPlaybackSeq: 3,
+          playbackGeneration: 2,
+          echoFiltered: true,
+        };
+        const exchange = {
+          kind: "tool_execution",
+          session_id: sessionId,
+          name: result.tool,
+          statusCode: 200,
+          requestIdHash: h(`http-r7-f1-${variant}-${decision}`),
+          context: makeContext({
+            sessionId,
+            callId: appId,
+            responseId:
+              decision === "confirm" ? utterance.providerResponseId : undefined,
+            utterance: decision === "confirm" ? utterance : undefined,
+            source,
+          }),
+          decision,
+          data: structuredClone(result),
+        };
+        const readback = {
+          kind: "confirmation_readback",
+          session_id: sessionId,
+          confirmation_id: confirmation,
+          statusCode: 200,
+          requestIdHash: h(`rb-r7-f1-${variant}-${decision}`),
+          data: { armed: true, playback_sequence: 3, playback_generation: 2 },
+        };
+        const allToolExchanges = [...mainExchanges, exchange];
+        const allExchanges = [...mainExchanges, readback, exchange];
+        const executions = allToolExchanges.map((ex) =>
+          makeExecution({ sessionId, exchange: ex }),
+        );
+        const judgeInputs = {
+          approved: makeApproved(mainToolSchemaSha256),
+          buildInstructions: buildMainDialogueSystemInstructions,
+          voiceSessionId: sessionId,
+          observeApi: async () => ({
+            api: {
+              sha: {
+                sha_mismatch_detected: false,
+                last_observed_api_sha: CANDIDATE_SHA,
+              },
+              admissions: [
+                {
+                  kind: "pbx_admission",
+                  status_code: 200,
+                  admitted_session_sha256: h(sessionId),
+                },
+              ],
+              requests: allToolExchanges.map(() => 1),
+              executions,
+            },
+            exchanges: allExchanges,
+          }),
+          observeReadback: async () => ({
+            judgePromptSha256: h(judgePrompt),
+            armed: {
+              session: sessionId,
+              callerLegId: sessionId,
+              proposalRef,
+              confirmation,
+              requestId: aRequestId,
+              sourceUtteranceRef: source,
+              generation: 2,
+              sequence: 3,
+              ack: { ...readback, data: { ...readback.data } },
+            },
+            judgment: { ...utterance, decision, confirmationId: confirmation },
+          }),
+          observeSlot: async () => ({
+            voice_session_id: sessionId,
+            proposal_ref: proposalRef,
+            confirmation_id: confirmation,
+            playback_generation: 2,
+            armed_after_playback_seq: "3",
+            decision,
+            state: decision === "confirm" ? "consumed" : "invalidated",
+            receipt_status: decision === "confirm" ? "succeeded" : null,
+            order_id: decision === "confirm" ? "order-r7-f1" : null,
+          }),
+        };
+
+        if (variant === "correct_wiring_control") {
+          assert.equal(obs.stats().failures, 0);
+          const sum = await obs.judge(judgeInputs);
+          assert.equal(sum.calls.length, 3);
+          assert.equal(
+            sum.connections.find((c) => c.role === "main")?.sha256,
+            socketDigest.get(aParent),
+          );
+          assert.equal(
+            sum.connections.find((c) => c.role === "judge")?.sha256,
+            socketDigest.get(aChild),
+          );
+          assert.equal(sum.liveAuthorized, false);
+          assert.equal(sum.livePasses, 0);
+        } else {
+          await assert.rejects(
+            () => obs.judge(judgeInputs),
+            (err) => err?.code === "incomplete_observation",
+          );
+        }
+      } finally {
+        unsubConn();
+        bSession.terminate();
+        aSession.terminate();
+        obs.dispose();
+      }
+    }
+  }
+  assert.equal(
+    projection.createNativeProviderProjection,
+    ORIGINAL_CREATE_PROJECTION,
+  );
+});
+
+test("F11 round-6: formal resolve_location search/select results from real VoiceDomainToolPorts + VoiceLocationService pass 2-conn 18-event 7-call confirm/reject; resolution_version tamper rejects foreign_api_result", async () => {
+  const prevTsExt = require.extensions[".ts"];
+  require.extensions[".ts"] = (module, p) =>
+    module._compile(
+      ts.transpileModule(readFileSync(p, "utf8"), {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.CommonJS,
+          esModuleInterop: true,
+          experimentalDecorators: true,
+        },
+      }).outputText,
+      p,
+    );
+  try {
+    const { VoiceDomainToolPorts } = require(
+      "../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+    );
+    const { VoiceLocationService } = require(
+      "../../../../apps/api/src/modules/geo/voice-location.service.ts",
+    );
+    for (const decision of ["confirm", "reject"]) {
+      for (const variant of ["clean", "tamper_version"]) {
+        const sessionId = `test-session-r7-f11-${variant}-${decision}`;
+        const requestId = "6ec71ea7-ca2f-4bce-9127-e5f155151143";
+        const proposalRef = `prop_r7_f11_${decision}`;
+        const confirmation = `conf_r7_f11_${decision}`;
+        const source = `utt_r7_f11_${decision}`;
+        const judgePrompt = `Synthetic judge for ${proposalRef}`;
+        const sockets = [];
+        const proposals = [];
+        let mainToolSchemaSha256;
+        const unsubPin = transport.subscribeNativeProviderObservation(
+          () => {},
+          (s) => {
+            if (
+              s.instructions_kind === "main_dialogue" &&
+              sockets.length === 1 &&
+              !mainToolSchemaSha256
+            ) {
+              mainToolSchemaSha256 = s.tool_schema_sha256;
+            }
+          },
+        );
+        const taskMap = new Map();
+        const store = {
+          async findLocationTaskByRef(ref) {
+            return taskMap.get(ref) ?? null;
+          },
+          async upsertLocationTask(input) {
+            const existing = taskMap.get(input.locationTaskRef);
+            const row = {
+              locationTaskRef: input.locationTaskRef,
+              voiceSessionId: input.voiceSessionId,
+              taskRef: input.taskRef,
+              field: input.field,
+              resolutionVersion: existing ? existing.resolutionVersion + 1 : 1,
+              resolutionState: input.resolutionState,
+              currentClues: input.currentClues,
+              rejectedCandidateRefs: input.rejectedCandidateRefs,
+              candidates: input.candidates,
+              selectedCandidateRef: input.selectedCandidateRef,
+              locationRef: input.locationRef,
+              locationKind: input.locationKind,
+              resolvedLocation: input.resolvedLocation,
+              pickupPlan: input.pickupPlan,
+              operationalStatus: input.operationalStatus,
+              expiresAt: input.expiresAt,
+            };
+            taskMap.set(row.locationTaskRef, row);
+            return row;
+          },
+        };
+        const geo = new VoiceLocationService({
+          health: () => ({
+            status: "healthy",
+            failClosed: false,
+            mode: "external",
+          }),
+          async search({ q }) {
+            const isPickup = q.includes("pickup");
+            return {
+              provider: "google_maps",
+              degraded: false,
+              candidates: [
+                {
+                  candidateId: isPickup ? "cand_pickup_1" : "cand_dropoff_1",
+                  providerCandidateId: isPickup ? "pc_pickup_1" : "pc_dropoff_1",
+                  placeId: isPickup ? "place_pickup_1" : "place_dropoff_1",
+                  provider: "google_maps",
+                  displayName: isPickup
+                    ? "Taipei Main Station East"
+                    : "Taipei 101",
+                  address: isPickup
+                    ? "Taipei City Beiping West Rd 3"
+                    : "Taipei City Xinyi Rd Sec 5 No 7",
+                  district: isPickup ? "Zhongzheng" : "Xinyi",
+                  locality: "Taipei",
+                  location: { lat: 25.0478, lng: 121.517 },
+                  metadata: {
+                    types: ["street_address"],
+                    curbsideStopAllowed: true,
+                  },
+                },
+              ],
+            };
+          },
+          async resolve({
+            candidateId,
+            placeId,
+            providerCandidateId,
+            addressText,
+          }) {
+            return {
+              provider: "google_maps",
+              resolvedAt: new Date(sessionTimeMs).toISOString(),
+              address: {
+                candidateId,
+                placeId,
+                providerCandidateId,
+                address: addressText,
+                normalizedAddress: addressText,
+                lat: 25.0478,
+                lng: 121.517,
+                coordinateSource: "provider_candidate",
+                geocodeConfidence: "exact",
+                provider: "google_maps",
+              },
+            };
+          },
+        });
+        const ports = new VoiceDomainToolPorts(
+          null,
+          undefined,
+          undefined,
+          { repository: store },
+          undefined,
+          undefined,
+          { locationService: geo },
+        );
+        const obs = createNativeBookingObserver({ projection, transport });
+        const rawFactory = transport.createHostedNativeVoiceTransportFactory(
+          target,
+          {
+            expiresAt: Date.now() + 60_000,
+            signal: new AbortController().signal,
+            allowsTarget: () => true,
+          },
+          makeSocketClass(sockets),
+          async () => "us-central1",
+        );
+        const call = new GeminiLiveDuplexSession(
+          obs.wrapTransportFactory(rawFactory),
+          {
+            url: transport.hostedNativeVoiceEndpoint(target),
+            voice: "Aoede",
+            headers: { Authorization: "Bearer synthetic" },
+            model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
+            now: fixedNow,
+          },
+        );
+        call.onEvent((e) => {
+          if (e.kind === "tool_proposal") proposals.push(e);
+        });
+        const waitForNewSocket = async (beforeCount) => {
+          const deadline = Date.now() + 2000;
+          while (sockets.length === beforeCount && Date.now() < deadline) {
+            await sleep(1);
+          }
+          return sockets.at(-1);
+        };
+        try {
+          const conn = call.connect();
+          const parent = await waitForNewSocket(0);
+          parent.open();
+          await next();
+          parent.frame({ setupComplete: {} });
+          await next();
+          await conn;
+          unsubPin();
+
+          const mainExchanges = [];
+          const selectedRefs = {};
+          let stepIdx = 0;
+          for (const field of ["pickup", "dropoff"]) {
+            const searchWireId = `loc-search-${field}`;
+            parent.frame({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: searchWireId,
+                    name: "resolve_location",
+                    args: {
+                      mode: "search",
+                      field,
+                      description: `synthetic ${field} address`,
+                    },
+                  },
+                ],
+              },
+            });
+            await next();
+            const searchProposal = proposals.find(
+              (e) => e.callId === `1:${searchWireId}`,
+            );
+            const searchCtx = makeContext({
+              sessionId,
+              callId: searchProposal.callId,
+              source,
+            });
+            const searchResult = await ports.executeToolCall(
+              searchProposal.proposal,
+              {
+                claims: {
+                  voiceSessionId: sessionId,
+                  resourceScopeId: "synthetic-scope",
+                  servicePrincipalId: "sp-1",
+                  leaseEpoch: 0,
+                },
+                trustedContext: searchCtx,
+                authorizedOrderIds: [],
+                signal: new AbortController().signal,
+              },
+            );
+            assert.equal(
+              voiceToolExecutionResultSchema.safeParse(searchResult).success,
+              true,
+            );
+            call.submitToolResult(searchProposal.callId, searchResult);
+            await next();
+            mainExchanges.push({
+              kind: "tool_execution",
+              session_id: sessionId,
+              name: "resolve_location",
+              statusCode: 200,
+              requestIdHash: h(`http-loc-${stepIdx++}`),
+              context: searchCtx,
+              data: structuredClone(searchResult),
+            });
+
+            const selectWireId = `loc-select-${field}`;
+            parent.frame({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: selectWireId,
+                    name: "resolve_location",
+                    args: {
+                      mode: "select",
+                      field,
+                      location_task_ref: searchResult.data.location_task_ref,
+                      expected_resolution_version:
+                        searchResult.data.resolution_version,
+                      candidate_ref:
+                        searchResult.data.candidates[0].candidate_ref,
+                    },
+                  },
+                ],
+              },
+            });
+            await next();
+            const selectProposal = proposals.find(
+              (e) => e.callId === `1:${selectWireId}`,
+            );
+            const selectCtx = makeContext({
+              sessionId,
+              callId: selectProposal.callId,
+              source,
+            });
+            const selectResult = await ports.executeToolCall(
+              selectProposal.proposal,
+              {
+                claims: {
+                  voiceSessionId: sessionId,
+                  resourceScopeId: "synthetic-scope",
+                  servicePrincipalId: "sp-1",
+                  leaseEpoch: 0,
+                },
+                trustedContext: selectCtx,
+                authorizedOrderIds: [],
+                signal: new AbortController().signal,
+              },
+            );
+            assert.equal(
+              voiceToolExecutionResultSchema.safeParse(selectResult).success,
+              true,
+            );
+            selectedRefs[field] = selectResult.data.location_ref;
+            call.submitToolResult(selectProposal.callId, selectResult);
+            await next();
+            const storedSelect = structuredClone(selectResult);
+            if (variant === "tamper_version" && field === "pickup") {
+              storedSelect.data.resolution_version += 1;
+            }
+            mainExchanges.push({
+              kind: "tool_execution",
+              session_id: sessionId,
+              name: "resolve_location",
+              statusCode: 200,
+              requestIdHash: h(`http-loc-${stepIdx++}`),
+              context: selectCtx,
+              data: storedSelect,
+            });
+          }
+
+          for (const [i, name] of [
+            "prepare_booking",
+            "present_confirmation",
+          ].entries()) {
+            const wireId = `synthetic-main-f11-${i}`;
+            parent.frame({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: wireId,
+                    name,
+                    args:
+                      name === "present_confirmation"
+                        ? { proposal_ref: proposalRef }
+                        : {
+                            pickup_location_ref: selectedRefs.pickup,
+                            dropoff_location_ref: selectedRefs.dropoff,
+                            timing: { mode: "on_demand" },
+                            passenger_count: 1,
+                          },
+                  },
+                ],
+              },
+            });
+            await next();
+            const main = proposals.find((e) => e.callId === `1:${wireId}`);
+            const result = {
+              tool: name,
+              outcome: "ok",
+              data: {
+                proposal_ref: proposalRef,
+                authoritative_readback: "synthetic audio",
+                readback_summary: "synthetic summary",
+              },
+              correlation_ref: `exec_${main.callId}`,
+            };
+            call.submitToolResult(main.callId, projectMainResult(name, result));
+            await next();
+            mainExchanges.push({
+              kind: "tool_execution",
+              session_id: sessionId,
+              name,
+              statusCode: 200,
+              requestIdHash: h(`http-main-f11-${i}`),
+              context: makeContext({ sessionId, callId: main.callId, source }),
+              data: result,
+            });
+          }
+
+          const beforeChild = sockets.length;
+          call.requestConfirmationDecision(
+            {
+              requestId,
+              audio: new Uint8Array(160).fill(255),
+              instructions: judgePrompt,
+            },
+            new AbortController().signal,
+          );
+          const child = await waitForNewSocket(beforeChild);
+          child.open();
+          await next();
+          child.frame({ setupComplete: {} });
+          await next();
+          child.frame({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: `wire-f11-${decision}`,
+                  name: "respond_to_confirmation",
+                  args: { proposal_ref: proposalRef, decision },
+                },
+              ],
+            },
+          });
+          await next();
+          const p = proposals.find((e) => e.confirmationRequestId === requestId);
+          const appId = `confirmation_${requestId}`;
+          const result = {
+            tool: "respond_to_confirmation",
+            outcome: "ok",
+            data: { decision_status: decision },
+            correlation_ref: `exec_${appId}`,
+          };
+          call.submitToolResult(p.callId, result, false);
+          await next();
+          parent.close();
+          await next();
+
+          const utterance = {
+            requestId,
+            providerCallId: appId,
+            providerResponseId: p.responseId,
+            providerItemId: p.itemId,
+            sourceUtteranceRef: source,
+            callerLegId: sessionId,
+            confirmationId: confirmation,
+            startedAfterPlaybackSeq: 3,
+            playbackGeneration: 2,
+            echoFiltered: true,
+          };
+          const exchange = {
+            kind: "tool_execution",
+            session_id: sessionId,
+            name: result.tool,
+            statusCode: 200,
+            requestIdHash: h("http-conf-f11"),
+            context: makeContext({
+              sessionId,
+              callId: appId,
+              responseId:
+                decision === "confirm"
+                  ? utterance.providerResponseId
+                  : undefined,
+              utterance: decision === "confirm" ? utterance : undefined,
+              source,
+            }),
+            decision,
+            data: structuredClone(result),
+          };
+          const readback = {
+            kind: "confirmation_readback",
+            session_id: sessionId,
+            confirmation_id: confirmation,
+            statusCode: 200,
+            requestIdHash: h("rb-f11"),
+            data: { armed: true, playback_sequence: 3, playback_generation: 2 },
+          };
+          const allToolExchanges = [...mainExchanges, exchange];
+          const allExchanges = [...mainExchanges, readback, exchange];
+          const executions = allToolExchanges.map((ex) =>
+            makeExecution({ sessionId, exchange: ex }),
+          );
+          const judgeInputs = {
+            approved: makeApproved(mainToolSchemaSha256),
+            buildInstructions: buildMainDialogueSystemInstructions,
+            voiceSessionId: sessionId,
+            observeApi: async () => ({
+              api: {
+                sha: {
+                  sha_mismatch_detected: false,
+                  last_observed_api_sha: CANDIDATE_SHA,
+                },
+                admissions: [
+                  {
+                    kind: "pbx_admission",
+                    status_code: 200,
+                    admitted_session_sha256: h(sessionId),
+                  },
+                ],
+                requests: allToolExchanges.map(() => 1),
+                executions,
+              },
+              exchanges: allExchanges,
+            }),
+            observeReadback: async () => ({
+              judgePromptSha256: h(judgePrompt),
+              armed: {
+                session: sessionId,
+                callerLegId: sessionId,
+                proposalRef,
+                confirmation,
+                requestId,
+                sourceUtteranceRef: source,
+                generation: 2,
+                sequence: 3,
+                ack: { ...readback, data: { ...readback.data } },
+              },
+              judgment: { ...utterance, decision, confirmationId: confirmation },
+            }),
+            observeSlot: async () => ({
+              voice_session_id: sessionId,
+              proposal_ref: proposalRef,
+              confirmation_id: confirmation,
+              playback_generation: 2,
+              armed_after_playback_seq: "3",
+              decision,
+              state: decision === "confirm" ? "consumed" : "invalidated",
+              receipt_status: decision === "confirm" ? "succeeded" : null,
+              order_id: decision === "confirm" ? "order-f11" : null,
+            }),
+          };
+          if (variant === "clean") {
+            assert.equal(obs.stats().failures, 0);
+            const sum = await obs.judge(judgeInputs);
+            assert.equal(sum.counts.connections, 2);
+            assert.equal(sum.counts.events, 18);
+            assert.equal(sum.calls.length, 7);
+            assert.equal(sum.liveAuthorized, false);
+            assert.equal(sum.livePasses, 0);
+          } else {
+            await assert.rejects(
+              () => obs.judge(judgeInputs),
+              (err) => err?.code === "foreign_api_result",
+            );
+          }
+        } finally {
+          unsubPin();
+          call.terminate();
+          obs.dispose();
+        }
+      }
+    }
+  } finally {
+    require.extensions[".ts"] = prevTsExt;
+  }
+  assert.equal(
+    projection.createNativeProviderProjection,
+    ORIGINAL_CREATE_PROJECTION,
+  );
+});
+
+test("F4 round-6: outbound error_message, free-text data.status, and nested media objects in data.status retain 0 bytes and fail prohibited_wire_content", async () => {
+  for (const decision of ["confirm", "reject"]) {
+    const spoken =
+      decision === "confirm"
+        ? "synthetic caller says yes"
+        : "synthetic caller says no";
+    for (const variant of [
+      "error_message_heard",
+      "data_status_heard",
+      "data_status_nested_media",
+      "raw_transcript_control",
+    ]) {
+      let bytesBefore = 0;
+      let bytesAfter = 0;
+      const s = await runScenario({
+        mainTools: "booking",
+        decision,
+        beforeToolResult: async ({ child, call, observer, result }) => {
+          child.frame({
+            serverContent: {
+              inputTranscription: { text: spoken, finished: true },
+            },
+          });
+          await next();
+          const proposalCallId = `confirmation_${`6ec71ea7-ca2f-4bce-9127-e5f155151143`}`;
+          const heard = await call.confirmationTranscript(proposalCallId);
+          assert.equal(heard, spoken);
+          const chunk = child.sent.find((x) => x.realtimeInput?.audio)
+            .realtimeInput.audio.data;
+          if (variant === "error_message_heard") {
+            result.error_message = heard;
+          } else if (variant === "data_status_heard") {
+            result.data.status = heard;
+          } else if (variant === "data_status_nested_media") {
+            result.data.status = {
+              transcription: heard,
+              audioBytes: Array.from(Buffer.from(chunk, "base64")),
+            };
+          } else {
+            result.data.rawTranscript = heard;
+          }
+          assert.equal(
+            voiceToolExecutionResultSchema.safeParse(result).success,
+            true,
+          );
+          bytesBefore = observer.stats().retainedBytes;
+        },
+        extraBeforeJudge: ({ observer }) => {
+          bytesAfter = observer.stats().retainedBytes;
+        },
+      });
+      try {
+        assert.equal(bytesAfter - bytesBefore, 0);
+        assert.ok(
+          s.observer.stats().failureCodes.includes("prohibited_wire_content"),
+        );
+        await assert.rejects(
+          () => s.observer.judge(s.judgeInputs),
+          (err) => err?.code === "incomplete_observation",
+        );
+      } finally {
+        s.disposeAll();
+      }
+    }
+  }
+  assert.equal(
+    projection.createNativeProviderProjection,
+    ORIGINAL_CREATE_PROJECTION,
+  );
+});
+
+test("F7/F5 round-6: second-read throwing .then getters, non-enumerable poisoned Promises, and second-read pending thenables stay sanitized and honor timeout without leaking", async () => {
+  const cases = [
+    [
+      "api_observer_failed",
+      (inputs, err) => ({
+        ...inputs,
+        observeApi: () => {
+          let n = 0;
+          return {
+            get then() {
+              if (++n === 1) return undefined;
+              throw err;
+            },
+          };
+        },
+      }),
+    ],
+    [
+      "api_observer_failed",
+      (inputs, err) => {
+        const copy = { ...inputs };
+        delete copy.observeApi;
+        copy.apiObserver = {
+          readonly: () => {
+            let n = 0;
+            return {
+              get then() {
+                if (++n === 1) return undefined;
+                throw err;
+              },
+            };
+          },
+        };
+        return copy;
+      },
+    ],
+    [
+      "readback_observer_failed",
+      (inputs, err) => ({
+        ...inputs,
+        observeReadback: () => {
+          let n = 0;
+          return {
+            get then() {
+              if (++n === 1) return undefined;
+              throw err;
+            },
+          };
+        },
+      }),
+    ],
+    [
+      "db_observer_failed",
+      (inputs, err) => ({
+        ...inputs,
+        observeSlot: () => {
+          let n = 0;
+          return {
+            get then() {
+              if (++n === 1) return undefined;
+              throw err;
+            },
+          };
+        },
+      }),
+    ],
+    [
+      "api_observer_failed",
+      (inputs, err) => ({
+        ...inputs,
+        observeApi: () => {
+          const p = Promise.resolve({});
+          let n = 0;
+          Object.defineProperty(p, "then", {
+            enumerable: false,
+            get() {
+              if (++n === 1) return undefined;
+              throw err;
+            },
+          });
+          return p;
+        },
+      }),
+    ],
+  ];
+  for (const [expectedCode, apply] of cases) {
+    const s = await runScenario({ mainTools: "booking" });
+    const err = Object.assign(new Error(SENSITIVE_TRANSCRIPT), {
+      setup: s.parent.sent[0].setup,
+    });
+    try {
+      await assert.rejects(
+        () => s.observer.judge(apply(s.judgeInputs, err)),
+        (caught) => {
+          assert.notEqual(caught, err);
+          assert.ok(caught instanceof NativeBookingObserverError);
+          assert.equal(caught.code, expectedCode);
+          assert.equal(caught.setup, undefined);
+          assert.equal(
+            String(caught.message).includes(SENSITIVE_TRANSCRIPT),
+            false,
+          );
+          assert.equal(
+            scanObjectForDeniedPatterns({
+              name: caught.name,
+              code: caught.code,
+              message: caught.message,
+              setup: caught.setup,
+            }).ok,
+            true,
+          );
+          return true;
+        },
+      );
+    } finally {
+      s.disposeAll();
+    }
+  }
+
+  // Second-read pending thenable must settle immediately (never hang past timeoutMs=500).
+  {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(String(reason));
+    process.on("unhandledRejection", onUnhandled);
+    const s = await runScenario({
+      mainTools: "booking",
+      observerOptions: { timeoutMs: 500 },
+      extraBeforeJudge: ({ parent }) => parent.close(),
+    });
+    let release;
+    let settled = false;
+    let caughtCode = null;
+    const judgePromise = s.observer
+      .judge({
+        ...s.judgeInputs,
+        observeSlot: () => {
+          let n = 0;
+          return {
+            get then() {
+              if (++n === 1) return undefined;
+              return (resolve) => {
+                release = resolve;
+              };
+            },
+          };
+        },
+      })
+      .then(
+        () => {
+          settled = true;
+        },
+        (e) => {
+          settled = true;
+          caughtCode = e?.code ?? e?.message;
+        },
+      );
+    await sleep(200);
+    try {
+      assert.equal(settled, true);
+      assert.equal(caughtCode, "db_observer_failed");
+      assert.equal(s.observer.stats().disposed, true);
+      release?.({});
+      await judgePromise;
+      await next();
+      assert.equal(unhandled.length, 0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      s.disposeAll();
+    }
+  }
+  assert.equal(
+    projection.createNativeProviderProjection,
+    ORIGINAL_CREATE_PROJECTION,
+  );
+});
