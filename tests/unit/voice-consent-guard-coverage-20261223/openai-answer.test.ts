@@ -705,4 +705,87 @@ describe("OpenAI active response queuing and duplicate present_confirmation guar
       data: { receipt_status: "succeeded" },
     });
   });
+
+  it("re-asks after 8s and hands off on silence when main-session confirm is short-circuited", async () => {
+    const calls = await start();
+    call.inbound(callerFrames(Array(14).fill(300)));
+    call.silence(30);
+    const prematureCallId = call.respond(undefined, {
+      name: "respond_to_confirmation",
+      args: { proposal_ref: PROPOSAL, decision: "confirm" },
+    });
+    await pass(100);
+
+    expect(decisions(calls)).toEqual([]);
+    expect(call.output(prematureCallId)).toMatchObject({
+      outcome: "rejected",
+      error_code: "CONFIRMATION_NOT_ARMED",
+    });
+    expect(call.requested("prompt_ref")).toHaveLength(0);
+
+    await pass(8_000);
+    expect(call.requested("prompt_ref")).toHaveLength(1);
+    expect(call.told()).toContain(REASK);
+
+    await pass(30_000);
+    expect(names(calls)).toContain("request_handoff");
+    expect(decisions(calls)).toEqual([]);
+    expect(attested(calls)).toEqual([]);
+  });
+
+  it("re-asks after 8s and hands off on silence when duplicate present_confirmation is short-circuited", async () => {
+    const calls = await start();
+    call.respond(undefined, {
+      name: "present_confirmation",
+      args: { proposal_ref: PROPOSAL },
+    });
+    await pass(100);
+
+    expect(
+      calls.filter((c) => c.toolCall.name === "present_confirmation"),
+    ).toHaveLength(1);
+    expect(call.requested("prompt_ref")).toHaveLength(0);
+
+    await pass(8_000);
+    expect(call.requested("prompt_ref")).toHaveLength(1);
+    expect(call.told()).toContain(REASK);
+
+    await pass(30_000);
+    expect(names(calls)).toContain("request_handoff");
+    expect(decisions(calls)).toEqual([]);
+    expect(attested(calls)).toEqual([]);
+  });
+
+  it.each([
+    [
+      "respond_to_confirmation(confirm)",
+      {
+        name: "respond_to_confirmation",
+        args: { proposal_ref: PROPOSAL, decision: "confirm" },
+      },
+    ],
+    [
+      "present_confirmation",
+      {
+        name: "present_confirmation",
+        args: { proposal_ref: PROPOSAL },
+      },
+    ],
+  ])(
+    "confirms once without extra re-ask when the caller clearly says yes within 8s after short-circuited %s",
+    async (_label, tool) => {
+      const calls = await start();
+      call.respond(undefined, tool);
+      await pass(100);
+      await pass(3_000);
+      await openAiAnswer(call, "confirm", "好");
+      await pass(60_000);
+
+      expect(decisions(calls)).toEqual(["confirm"]);
+      expect(attested(calls)).toHaveLength(1);
+      expect(call.told()).toEqual([]);
+      expect(call.requested("prompt_ref")).toHaveLength(0);
+      expect(names(calls)).not.toContain("request_handoff");
+    },
+  );
 });

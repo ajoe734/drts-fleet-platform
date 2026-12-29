@@ -2560,6 +2560,11 @@ export class NativeVoiceCallRoute {
     watch.timer = setTimeout(check, CONFIRMATION_ANSWER_WAIT_MS);
   }
 
+  private watchAfterShortCircuit(): void {
+    if (!this.gemini && this.completedReadback && !this.confirmationWatch)
+      this.watchConfirmation(this.completedReadback);
+  }
+
   private stopConfirmationWatch(): void {
     clearTimeout(this.confirmationWatch?.timer);
     this.confirmationWatch = undefined;
@@ -3626,6 +3631,7 @@ export class NativeVoiceCallRoute {
           } catch {
             // Session may have closed while this short-circuit result was pending.
           }
+          this.watchAfterShortCircuit();
           return;
         }
         if (duplicatePresentInstruction) {
@@ -3643,6 +3649,7 @@ export class NativeVoiceCallRoute {
           } catch {
             // Session may have closed while this short-circuit result was pending.
           }
+          this.watchAfterShortCircuit();
           return;
         }
         if (duplicatePrepareProposalRef) {
