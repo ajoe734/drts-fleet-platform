@@ -5,14 +5,17 @@ import {
   mkdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   calibrationSeeds,
   callerLines,
+  numberRulesArg,
   synthesisInput,
   synthesisRecipe,
 } from "./sources.mjs";
@@ -31,7 +34,6 @@ const espeakTurns = [
   "utt_b01_01",
   "utt_b02_01",
   "utt_b03_01",
-  "utt_g01_01",
   "utt_g01_02",
   "utt_g04_01",
   "utt_g05_01",
@@ -61,6 +63,7 @@ const kokoroTurns = [
   "utt_b04_01",
   "utt_b04_02",
   "utt_c04_01",
+  "utt_g01_01",
   "utt_g05_02",
   "utt_l01_03",
   "utt_c02_02",
@@ -684,22 +687,165 @@ test("rejects a TTS clip that claims another generator, voice or model", async (
       sid === "3" ? "--sid=4" : "--sid=3",
     );
     assert.notEqual(otherVoice, command);
-    await assert.rejects(
-      relabel(entry, { command: otherVoice, version, model_sha256 }),
-      /tts_recipe_audio_mismatch/,
-      entry.turn_id,
-    );
+    // Only the G01 recording was made at the slower speed.
+    const slower = " --kokoro-length-scale=1.1";
+    assert.equal(command.includes(slower), entry.turn_id === "utt_g01_01");
+    const otherSpeed = command.includes(slower)
+      ? command.replace(slower, "")
+      : command.replace(" --num-threads=1", `${slower} --num-threads=1`);
+    for (const changed of [otherVoice, otherSpeed])
+      await assert.rejects(
+        relabel(entry, { command: changed, version, model_sha256 }),
+        /tts_recipe_audio_mismatch/,
+        entry.turn_id,
+      );
     for (const patch of [
       { model_sha256: "0".repeat(64) },
       { model_sha256: undefined },
       { version: "sherpa-onnx 2.0.5 with kokoro-multi-lang-v1_1" },
       { command: command.replace("--num-threads=1", "--num-threads=2") },
       { command: command.replace(/--sid=\d+/, "--sid=103") },
+      {
+        command: command.replace(
+          /( --kokoro-length-scale=1\.1)? --num-threads=1/,
+          " --kokoro-length-scale=1.2 --num-threads=1",
+        ),
+      },
     ]) {
       await assert.rejects(
         relabel(entry, { command, version, model_sha256, ...patch }),
         /manifest_schema_invalid/,
         entry.turn_id,
+      );
+    }
+  }
+});
+
+const numberRules = synthesisRecipe({
+  kokoroVoice: 68,
+  kokoroArgs: [numberRulesArg],
+}).rule_files;
+
+test("number rule files are pinned and only count for the command that used them", async () => {
+  assert.throws(
+    () =>
+      synthesisRecipe({
+        kokoroVoice: 68,
+        kokoroArgs: ["--tts-rule-fsts=other.fst"],
+      }),
+    /recipe_file_unpinned:other\.fst/,
+  );
+  const g01 = checkedIn().utterances.find(
+    ({ turn_id }) => turn_id === "utt_g01_01",
+  );
+  for (const [rule_files, error] of [
+    [numberRules, /tts_recipe_audio_mismatch/],
+    [{}, /manifest_schema_invalid/],
+    [
+      { ...numberRules, "number-zh.fst": "0".repeat(64) },
+      /manifest_schema_invalid/,
+    ],
+    [
+      { ...numberRules, "other.fst": "0".repeat(64) },
+      /manifest_schema_invalid/,
+    ],
+  ])
+    await assert.rejects(
+      validateCorpus(
+        manifestFor({ ...g01, synthesis: { ...g01.synthesis, rule_files } }),
+      ),
+      error,
+    );
+});
+
+// Kokoro leaves Arabic digits out, so 松壽路20號 would be spoken without its
+// number. A copy of the module registers a stand-in clip for each such turn.
+test("a Kokoro clip of a script with a house number needs the number rules", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "voice-corpus-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const module = join(root, "tests/fixtures/voice-audio-e2e");
+  mkdirSync(join(module, "booking-responses"), { recursive: true });
+  for (const [from, to] of [
+    ["../../../tools", "tools"],
+    ["../voice-customer-service", "tests/fixtures/voice-customer-service"],
+  ])
+    symlinkSync(fileURLToPath(new URL(from, here)), join(root, to));
+  for (const name of [
+    "wav.mjs",
+    "manifest.schema.json",
+    "booking-responses/manifest.json",
+  ])
+    cpSync(new URL(name, here), join(module, name));
+
+  const { utterances } = checkedIn();
+  const clip = utterances.find(({ turn_id }) => turn_id === "utt_g05_02");
+  const numbered = utterances.filter((row) => {
+    const script = synthesisInput(row.source_ref, row.case_id, row.turn_id);
+    return row.source_type === "synthetic_tts" && /[0-9]/.test(script);
+  });
+  assert.deepEqual(
+    numbered.map(({ turn_id }) => turn_id),
+    ["utt_b01_01", "utt_b02_01", "utt_l01_02", "utt_c02_01"],
+  );
+  const slower = "--kokoro-length-scale=1.1";
+  const sources = readFileSync(new URL("sources.mjs", here), "utf8");
+  for (const [i, kokoroArgs] of [
+    [],
+    [slower],
+    [numberRulesArg],
+    [numberRulesArg, slower],
+  ].entries()) {
+    let changed = sources;
+    for (const { turn_id, original, transcoded } of numbered)
+      for (const [from, to] of [
+        [
+          `turnId: "${turn_id}",`,
+          `$&kokoroVoice: 3, kokoroArgs: ${JSON.stringify(kokoroArgs)},`,
+        ],
+        [original.sha256, clip.original.sha256],
+        [transcoded.sha256, clip.transcoded.sha256],
+      ]) {
+        assert.equal(changed.split(from).length, 2, from);
+        changed = changed.replace(from, to);
+      }
+    // Another file name each time, because Node keeps imported modules.
+    writeFileSync(join(module, `sources-${i}.mjs`), changed);
+    writeFileSync(
+      join(module, `validate-${i}.mjs`),
+      readFileSync(new URL("validate.mjs", here), "utf8").replace(
+        '"./sources.mjs"',
+        `"./sources-${i}.mjs"`,
+      ),
+    );
+    const copy = await import(
+      pathToFileURL(join(module, `validate-${i}.mjs`)).href
+    );
+    for (const { turn_id, case_id, synthesis } of numbered) {
+      const row = {
+        ...clip,
+        case_id,
+        turn_id,
+        synthesis: {
+          ...synthesisRecipe({ kokoroVoice: 3, kokoroArgs }),
+          input_sha256: synthesis.input_sha256,
+        },
+      };
+      const validated = copy.validateCorpus(manifestFor(row), {
+        assetRoot: fileURLToPath(here),
+      });
+      if (kokoroArgs.includes(numberRulesArg))
+        assert.equal((await validated).playbackAssets.length, 1, turn_id);
+      else
+        await assert.rejects(
+          validated,
+          /utterances\[0\]: tts_script_numbers_skipped/,
+          turn_id,
+        );
+      // Without a registered clip the rules prove nothing.
+      await assert.rejects(
+        validateCorpus(manifestFor(row)),
+        /utterances\[0\]: tts_recipe_audio_mismatch/,
+        turn_id,
       );
     }
   }
