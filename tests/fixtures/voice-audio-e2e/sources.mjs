@@ -1671,7 +1671,7 @@ export function segmentScript(
 ) {
   const found = callerTurn(sources, caseId, turnId);
   const rows = segments.filter((segment) => segment.turnId === turnId);
-  if (!found || !rows.length) return undefined;
+  if (!found || rows.length < 2) return undefined;
   const words = new Map();
   let cues = "";
   let from = 0;

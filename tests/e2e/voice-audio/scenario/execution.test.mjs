@@ -5,6 +5,7 @@ import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
 import { loadCaseMap } from "../case-map/case-map.mjs";
 import { fixtureFor } from "../evidence/format.mjs";
 import { executeCase } from "./execution.mjs";
+import { scenariosOf } from "./scenario-segments.mjs";
 import {
   compileCase,
   createMonotonicClock,
@@ -61,8 +62,10 @@ function driver(caseId = "VA-C03", options = {}) {
       return live;
     },
   };
+  source.scenario = options.scenario;
   const done = executeCase({
     caseId,
+    scenario: options.scenario,
     playbackIndex: options.index ?? testIndex(caseId),
     callIdHash,
     clock,
@@ -527,42 +530,53 @@ test("R05 uses actual indexed speech only after the tool observation, with no in
 test("all 86 genuine inputs retain material gaps and stop without observations", async () => {
   const ids = loadCaseMap().cases.map((c) => c.case_id);
   assert.equal(ids.length, 86);
-  let missing = 0;
+  const missing = new Set();
   let blocked = 0;
   const table = [];
-  for (const id of ids) {
+  const calls = [];
+  const turns = (rows) => rows.map((r) => r.turn_id).join(", ") || "—";
+  for (const [id, scenario] of ids.flatMap((id) => [
+    [id],
+    ...(scenariosOf(fixtureFor(id))?.ids ?? []).map((name) => [id, name]),
+  ])) {
     const row = fixtureFor(id);
     const before = structuredClone(row);
-    const plan = compileCase(id, realIndex);
-    const d = driver(id, { index: realIndex });
+    const plan = compileCase(id, realIndex, { scenario });
+    const d = driver(id, { index: realIndex, scenario });
     if (d.observer) d.observer.end();
     const result = await d.done;
     assert.equal(result.case_id, id);
     assert.deepEqual(d.sent, [], id);
     assert.deepEqual(row, before, id);
     if (plan.gaps.length) {
-      assert.equal(result.reason, "missing_material", id);
+      const unchosen = scenario === undefined && scenariosOf(row) !== null;
+      assert.equal(
+        result.reason,
+        unchosen ? "scenario_required" : "missing_material",
+        id,
+      );
       assert.equal(d.observer, undefined, id);
       assert.deepEqual(result.gaps, plan.gaps, id);
-      missing += result.gaps.length;
+      for (const { turn_id } of result.gaps) if (turn_id) missing.add(turn_id);
       blocked++;
     } else {
       assert.equal(result.reason, "missing_event", id);
       assert.equal(result.gaps[0].target.type, "session_ready", id);
       d.closed();
     }
-    const turns = (rows) => rows.map((r) => r.turn_id).join(", ") || "—";
-    table.push([
-      id,
-      String(plan.steps.length),
+    const cells = [
       turns(plan.media_plan),
-      turns(plan.gaps),
+      turns(plan.gaps.filter(({ turn_id }) => turn_id)),
       result.reason,
       String(result.commands.length),
-    ]);
+    ];
+    if (scenario === undefined)
+      table.push([id, String(plan.steps.length), ...cells]);
+    else calls.push([id, scenario, String(plan.steps.length), ...cells]);
   }
+  // 34 cases lack a recording, and two need to be told which call to make.
   assert.equal(blocked, 36);
-  assert.equal(missing, 50);
+  assert.equal(missing.size, 47);
   // The published per-case table is the gap list the original card consumes.
   const [, section] = readFileSync(
     new URL("execution.md", import.meta.url),
@@ -578,7 +592,13 @@ test("all 86 genuine inputs retain material gaps and stop without observations",
         .slice(1, -1)
         .map((cell) => cell.trim()),
     );
-  assert.deepEqual(documented, table);
+  // The second table has a column for the call.
+  const wide = (cells) => cells.length === 7;
+  assert.deepEqual(
+    documented.filter((cells) => !wide(cells)),
+    table,
+  );
+  assert.deepEqual(documented.filter(wide), calls);
 });
 
 // Its two turns are two calls. Only the second one has a recording.

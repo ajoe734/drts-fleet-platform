@@ -16,6 +16,7 @@ import {
   calibrationSeeds,
   callerLines,
   callerScript,
+  callerSegments,
   numberRulesArg,
   synthesisInput,
   synthesisRecipe,
@@ -56,6 +57,8 @@ const lineTurns = [
   "utt_c10_03",
   "utt_g09_02",
 ];
+// Turns with two lines, and so with two recordings. `callerSegments` cut them.
+const splitTurns = ["utt_b05_01", "utt_b05_02", "utt_g03_01"];
 // Kokoro recordings that both offline recognisers heard at most silence offsets,
 // except utt_c12_01: they write its 訂 as 定, so it proves no understanding.
 const kokoroTurns = [
@@ -99,11 +102,16 @@ const kokoroTurns = [
   "utt_b08_02",
   "utt_s02_01",
   ...lineTurns,
+  ...splitTurns.flatMap((turn) => [turn, turn]),
 ];
 // The only recording that was made with an extra lexicon, and that file.
 const lexiconTurn = "utt_g09_02";
 const lexiconFile = "zh-tw-location.txt";
 const ttsCount = espeakTurns.length + kokoroTurns.length;
+const segmentIn = ({ turn_id, segment }) =>
+  callerSegments.find(
+    ({ turnId, role }) => turnId === turn_id && role === segment?.role,
+  );
 const sourceTypes = [...Array(ttsCount).fill("synthetic_tts"), "noise_overlay"];
 const manifestFor = (...utterances) => ({
   schema_version: "1.0.0",
@@ -167,11 +175,17 @@ function controlledFixture({ isConsentCurrent = () => true } = {}) {
       partition: "final_holdout",
       ...overrides,
     };
+    // Consent names the line of a turn with two of them, as flat claims.
+    const { segment, ...claimed } = identity;
     const wav = { ...originalFormat, ...store(original, "wav") };
     const pcmu = { ...transcodedFormat, ...store(bytes, "ulaw") };
     const claims = Buffer.from(
       JSON.stringify({
-        ...identity,
+        ...claimed,
+        ...(segment && {
+          segment_scenario: segment.scenario,
+          segment_role: segment.role,
+        }),
         original_sha256: wav.sha256,
         transcoded_sha256: pcmu.sha256,
         status: "granted",
@@ -212,9 +226,10 @@ test("README speech counts match registered turns by generator", () => {
     entry.synthesis.version.includes("kokoro"),
   ).length;
   assert.equal(espeak + kokoro, speech.length);
+  const turns = new Set(speech.map(({ turn_id }) => turn_id)).size;
   assert.ok(
     notes.includes(
-      `目前 seed 涵蓋 ${speech.length} 個音訊輪次，其中 ${espeak} 段由 eSpeak 合成，${kokoro} 段由 Kokoro 合成。`,
+      `目前 seed 涵蓋 ${turns} 個音訊輪次，共 ${speech.length} 段語音，其中 ${espeak} 段由 eSpeak 合成，${kokoro} 段由 Kokoro 合成。`,
     ),
     "update README counts from the current synthetic speech manifest",
   );
@@ -231,6 +246,20 @@ test("checked-in speech and noise validate and release only playback fields", as
     for (const key of ["scoring_only", "rights", "speaker_id", "synthesis"]) {
       assert.equal(Object.hasOwn(asset, key), false);
     }
+    // Only a turn with two lines says which one this is, for the compiler.
+    assert.deepEqual(
+      asset.segment,
+      splitTurns.includes(asset.turn_id)
+        ? {
+            scenario: segmentIn(asset).scenario,
+            role: segmentIn(asset).role,
+          }
+        : undefined,
+    );
+    assert.equal(
+      Object.hasOwn(asset, "segment"),
+      splitTurns.includes(asset.turn_id),
+    );
   }
   assert.equal(humanHoldout.min_samples, 130);
   assert.equal(humanHoldout.human_samples, 0);
@@ -552,14 +581,20 @@ test("every registered TTS script is its own audio turn verbatim or that turn's 
       ...kokoroTurns.slice(kokoroTurns.indexOf("utt_l02_02")),
     ],
   );
-  for (const { case_id, turn_id, synthesis } of speech) {
+  for (const { case_id, turn_id, segment, synthesis } of speech) {
     const turn = cases
       .find((row) => row.case_id === case_id)
       .reproducible_inputs.turns_or_steps.find(
         ({ source_utterance_ref }) => source_utterance_ref === turn_id,
       );
-    const row = callerLines.find(({ turnId }) => turnId === turn_id);
-    assert.equal(row !== undefined, lineTurns.includes(turn_id), turn_id);
+    const row =
+      segmentIn({ turn_id, segment }) ??
+      callerLines.find(({ turnId }) => turnId === turn_id);
+    assert.equal(
+      row !== undefined,
+      [...lineTurns, ...splitTurns].includes(turn_id),
+      turn_id,
+    );
     if (row) {
       // The script keeps its cue, and only the reviewed line was spoken.
       assert.equal(row.scriptSha256, sha256(turn.content_or_event), turn_id);
@@ -582,8 +617,16 @@ test("rejects registered TTS clips moved to another registered turn or swapped i
   );
   for (const [i, entry] of speech.entries()) {
     const other = speech[(i + 1) % speech.length];
-    const { case_id, turn_id, source_ref, synthesis } = other;
-    const wrongTurn = { ...entry, case_id, turn_id, source_ref, synthesis };
+    const { case_id, turn_id, segment, source_ref, synthesis } = other;
+    const wrongTurn = {
+      ...entry,
+      case_id,
+      turn_id,
+      source_ref,
+      synthesis,
+      ...(segment && { segment }),
+    };
+    if (!segment) delete wrongTurn.segment;
     await assert.rejects(
       validateCorpus(manifestFor(wrongTurn)),
       /utterances\[0\]: tts_recipe_audio_mismatch/,
@@ -607,6 +650,155 @@ test("rejects registered TTS clips moved to another registered turn or swapped i
   }
 });
 
+test("a turn with two lines needs both labels of the recorded line", async () => {
+  const { utterances } = checkedIn();
+  const split = utterances.filter(({ segment }) => segment);
+  assert.deepEqual(
+    split.map(({ turn_id, segment, original, synthesis }) => [
+      turn_id,
+      segment.scenario,
+      segment.role,
+      original.location,
+      /--sid=(\d+)/u.exec(synthesis.command)[1],
+    ]),
+    [
+      [
+        "utt_b05_01",
+        "inside_free_window",
+        "fee_question_no_commit",
+        "seeds/b05-free-fee-question.wav",
+        "78",
+      ],
+      [
+        "utt_b05_01",
+        "inside_free_window",
+        "after_verified_playout",
+        "seeds/b05-free-confirm.wav",
+        "78",
+      ],
+      [
+        "utt_b05_02",
+        "late_cancel_brand_b",
+        "fee_question_no_commit",
+        "seeds/b05-late-fee-question.wav",
+        "68",
+      ],
+      [
+        "utt_b05_02",
+        "late_cancel_brand_b",
+        "after_verified_playout",
+        "seeds/b05-late-confirm.wav",
+        "68",
+      ],
+      ["utt_g03_01", "not_entrance", "caller", "seeds/g03-main.wav", "68"],
+      [
+        "utt_g03_01",
+        "separate_rear_entrance_case",
+        "separate_rear_entrance_case",
+        "seeds/g03-rear-entrance.wav",
+        "68",
+      ],
+    ],
+  );
+  const labels = split.map(({ segment }) => segment);
+  const scenarios = [...new Set(labels.map(({ scenario }) => scenario))];
+  const roles = [...new Set(labels.map(({ role }) => role))];
+  for (const row of split) {
+    const refused = (segment, code) =>
+      assert.rejects(
+        validateCorpus(manifestFor({ ...row, segment })),
+        new RegExp(code),
+        `${row.original.location} as ${JSON.stringify(segment)}`,
+      );
+    const { segment: own, ...unlabelled } = row;
+    await validateCorpus(manifestFor(row));
+    await assert.rejects(
+      validateCorpus(manifestFor(unlabelled)),
+      /utterances\[0\]: segment_required/,
+    );
+    for (const scenario of scenarios)
+      for (const role of roles) {
+        if (scenario === own.scenario && role === own.role) continue;
+        const elsewhere = callerSegments.some(
+          (segment) =>
+            segment.turnId === row.turn_id &&
+            segment.scenario === scenario &&
+            segment.role === role,
+        );
+        await refused(
+          { scenario, role },
+          elsewhere
+            ? "synthesis_input_sha256_mismatch"
+            : "segment_unknown_for_turn",
+        );
+      }
+    for (const segment of [
+      null,
+      "caller",
+      {},
+      { scenario: own.scenario },
+      { role: own.role },
+      { ...own, role: "另測" },
+      { ...own, scenario: "waiver" },
+      { ...own, expected: "cancel_booking" },
+    ])
+      await refused(segment, "manifest_schema_invalid");
+  }
+  // "確認取消。" is the same line in both calls, so only the recording differs.
+  const [, free, , late] = split;
+  assert.equal(free.synthesis.input_sha256, late.synthesis.input_sha256);
+  for (const [row, other] of [
+    [free, late],
+    [late, free],
+  ])
+    await assert.rejects(
+      validateCorpus(
+        manifestFor({
+          ...row,
+          original: other.original,
+          transcoded: other.transcoded,
+        }),
+      ),
+      /tts_recipe_audio_mismatch/,
+    );
+  // No other turn takes a label, not even the third call of the same case.
+  for (const turnId of ["utt_b05_03", "utt_b01_02"])
+    for (const segment of labels)
+      await assert.rejects(
+        validateCorpus(
+          manifestFor({
+            ...utterances.find(({ turn_id }) => turn_id === turnId),
+            segment,
+          }),
+        ),
+        /segment_unknown_for_turn/,
+      );
+});
+
+test("consent for a human recording names the line it is, not just the turn", async () => {
+  const { entry, controlledStore } = controlledFixture();
+  const turn = { case_id: "VA-B05", turn_id: "utt_b05_01" };
+  const [question, answer] = callerSegments.map(({ scenario, role }) => ({
+    scenario,
+    role,
+  }));
+  const validate = (row) =>
+    validateCorpus(manifestFor(row), { controlledStore });
+  const row = entry(1, { ...turn, segment: question });
+  const { playbackAssets } = await validate(row);
+  assert.deepEqual(playbackAssets[0].segment, question);
+  await assert.rejects(
+    validate({ ...row, segment: answer }),
+    /consent_claims_mismatch/,
+  );
+  await assert.rejects(validate(entry(2, turn)), /segment_required/);
+  // A turn with one line has no such claim, as before.
+  await assert.rejects(
+    validate(entry(3, { segment: question })),
+    /segment_unknown_for_turn/,
+  );
+});
+
 // Replacing one side of a clip must fail the whole manifest, both when the
 // stored bytes no longer match the hash and when the row is updated to match.
 test("rejects the full manifest when either file of a DEV-12 or Kokoro clip is replaced", async (t) => {
@@ -616,6 +808,7 @@ test("rejects the full manifest when either file of a DEV-12 or Kokoro clip is r
     cpSync(new URL(name, here), join(assetRoot, name), { recursive: true });
   const { utterances } = checkedIn();
   await validateCorpus(manifestFor(...utterances), { assetRoot });
+  let last = -1;
   for (const turnId of [
     "utt_l01_02",
     "utt_c02_01",
@@ -623,7 +816,12 @@ test("rejects the full manifest when either file of a DEV-12 or Kokoro clip is r
     "utt_c03_02",
     ...kokoroTurns,
   ]) {
-    const index = utterances.findIndex(({ turn_id }) => turn_id === turnId);
+    // Both recordings of a turn with two lines, one after the other.
+    const index = utterances.findIndex(
+      ({ turn_id }, at) =>
+        turn_id === turnId && !(at <= last && splitTurns.includes(turnId)),
+    );
+    if (splitTurns.includes(turnId)) last = index;
     const entry = utterances[index];
     assert.equal(entry.source_type, "synthetic_tts", turnId);
     assert.equal(entry.partition, "dev_tuning", turnId);
@@ -933,7 +1131,12 @@ test("a Kokoro clip of a script with a house number needs the number rules", asy
   const { utterances } = checkedIn();
   const clip = utterances.find(({ turn_id }) => turn_id === "utt_g05_02");
   const numbered = utterances.filter((row) => {
-    const script = synthesisInput(row.source_ref, row.case_id, row.turn_id);
+    const script = synthesisInput(
+      row.source_ref,
+      row.case_id,
+      row.turn_id,
+      row.segment?.role,
+    );
     return row.source_type === "synthetic_tts" && /[0-9]/.test(script);
   });
   assert.deepEqual(
@@ -1260,7 +1463,11 @@ for (const seed of [...checkedIn().utterances, ...retired]) {
       // The mock registry binds the actual WAV and its transcode to a current grant.
       const claimed = entry(
         131,
-        { case_id: seed.case_id, turn_id: seed.turn_id },
+        {
+          case_id: seed.case_id,
+          turn_id: seed.turn_id,
+          ...(seed.segment && { segment: seed.segment }),
+        },
         wav,
       );
       assert.equal(claimed.original.sha256 === seed.original.sha256, !rewrap);
