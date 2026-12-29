@@ -599,7 +599,7 @@ const seat = audio + "asterisk/isolated/api-seat.mjs";
 const seatTest = audio + "scenario/api-seat.test.mjs";
 const triggers = audio + "scenario/audio-triggers.mjs";
 const execution = audio + "scenario/trigger-execution.test.mjs";
-const ackPost = `export function createSeatProbe({ api }) {
+const ackPost = `export function createSeatProbe({ api, gate }) {
   async function signal(name, { session, handoff, capability, live = true }) {
     const response = await fetch(${examples.ackUrl}, {
       method: "POST",
@@ -648,9 +648,89 @@ it("keeps all eight isolated media and caller clip references visible at exit 0"
   ]);
 });
 
+it("accepts reordered shorthand inputs and distinguishes property keys from bindings", () => {
+  const code = ackPost.replace(
+    "{ api, gate }) {",
+    "{ gate, directory, api }) { const { api: base } = config; log.gate = gate;",
+  );
+  expect(auditReferences(new Map([[seat, code]])).references).toMatchObject([
+    { file: seat, rule: "route", kind: "isolated_media_ack" },
+  ]);
+});
+
+it.each([
+  "{ alternateApi: api, gate }",
+  "{ api, otherGate: gate }",
+  "{ api: api, gate }",
+  "{ gate }",
+  "{ api }",
+  "{ api, gate, api }",
+  "{ api, gate, session }",
+  "{ api, gate, fetch }",
+  "{ api = send(), gate }",
+  "{ api, gate = send() }",
+  "{ api, gate, directory = send() }",
+  "{ api, gate, options: { directory = send() } }",
+  "{ api, gate, [send()]: extra }",
+  "{ api, gate, ...rest }",
+  "{ api, gate } = send()",
+  "...{ api, gate }",
+  "{ api, gate }, extra",
+  "api, gate",
+])(
+  "reports only the ACK POST for changed probe parameters %s",
+  (parameters) => {
+    const files = fixture();
+    const code = ackPost.replace("{ api, gate }", parameters);
+    files.set(seat, examples.ackRegex + "\n" + code);
+    const { references, unresolved } = checkFixture(files, 1);
+    const hits = references.filter((r) => r.file === seat);
+    expect(hits.map((r) => r.kind)).toEqual([
+      "isolated_media_ack",
+      "test_dependency",
+    ]);
+    expect(unresolved).toEqual([hits[1]]);
+  },
+);
+
+it.each([
+  ["async function signal", "api = alternateApi;"],
+  ["async function signal", "var gate = other;"],
+  ["async function signal", "if (other) ({ api } = other);"],
+  ["async function signal", "const watch = () => (gate = other);"],
+  ["async function signal", "const fetch = send;"],
+  ["const response", "const api = alternateApi;"],
+  ["const response", "const { other: gate } = options;"],
+  ["const response", "function gate() {}"],
+  ["const response", "session = other;"],
+  ["const response", "var handoff;"],
+  ["const response", "capability ??= send();"],
+  ["const response", "({ id: handoff } = other);"],
+  ["const response", "[session, ...capability] = other;"],
+  ["const response", "for (api of endpoints) break;"],
+  ["const response", "++handoff;"],
+  ["const response", "gate.workload = send;"],
+  ["const response", "delete gate.workload;"],
+  ["const response", "const encodeURIComponent = send;"],
+])(
+  "keeps the gate regex when a binding changes before %s with %s",
+  (before, change) => {
+    const code = ackPost.replace(before, change + " " + before);
+    const { references, unresolved } = auditReferences(
+      new Map([[seat, examples.ackRegex + "\n" + code]]),
+    );
+    expect(references.map((r) => r.kind)).toEqual([
+      "isolated_media_ack",
+      "test_dependency",
+    ]);
+    expect(unresolved).toEqual([references[1]]);
+  },
+);
+
 it.each([
   [seat, examples.ackRegex, "MEDIA_ACK", "OTHER"],
   [seat, examples.ackRegex, "const", "let"],
+  [seat, examples.ackRegex, "const", "await using"],
   [seat, examples.ackRegex, "const", "export const"],
   [seat, examples.ackRegex, "pbx-media-ack$", "pbx-media-ack"],
   [seat, examples.ackRegex, "([^/]+)", "(.*)"],
@@ -660,8 +740,12 @@ it.each([
   [seat, ackPost, "pbx-media-ack", "pbx-media-ack/extra"],
   [seat, ackPost, "signal(", "other("],
   [seat, ackPost, "createSeatProbe(", "other("],
+  [seat, ackPost, "export function", "function"],
+  [seat, ackPost, "export function", "export async function"],
+  [seat, ackPost, "export function", "export function*"],
   [seat, ackPost, "session, handoff,", "session: handoff, handoff: session,"],
   [seat, ackPost, "const response", "let response"],
+  [seat, ackPost, "const response", "await using response"],
   [seat, ackPost, "await fetch", "await other"],
   [seat, ackPost, "fetch(", "fetch?.("],
   [seat, ackPost, "POST", "GET"],
@@ -673,6 +757,7 @@ it.each([
   [seat, ackPost, "});", "}, extra);"],
   [seatTest, examples.ackPath, "ACK_PATH", "OTHER"],
   [seatTest, examples.ackPath, "const", "var"],
+  [seatTest, examples.ackPath, "const", "await using"],
   [seatTest, examples.ackPath, "handoff/pbx", "h/pbx"],
   [seatTest, examples.ackPath, "pbx-media-ack", "pbx-other"],
   [seatTest, examples.ackPath, "callcenter/voice", "other"],
@@ -741,7 +826,7 @@ it("never masks a neighbouring old call or changes a mutable table into role dat
     [triggers, "compat"],
     [execution, "compat"],
   ]);
-  for (const prefix of ["let", "export const"]) {
+  for (const prefix of ["let", "export const", "await using"]) {
     files.set(triggers, clipPlan.replace("const", prefix));
     expect(
       auditReferences(files).unresolved.filter((r) => r.file === triggers),
