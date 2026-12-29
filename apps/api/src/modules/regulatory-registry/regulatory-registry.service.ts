@@ -679,6 +679,8 @@ export class RegulatoryRegistryService
   // out-of-transaction read refresh never clobbers a newer local commit.
   private readonly driverMasterWriteVersions = new Map<string, number>();
 
+  private persistedDriversInitialized = false;
+
   private readonly driverWorkStateChanges = new Map<
     string,
     Pick<DriverRegistryRecord, "workState" | "updatedAt"> & { revision: number }
@@ -805,6 +807,9 @@ export class RegulatoryRegistryService
         liveMapFixture?.status === "unchanged";
       const persistedState =
         await this.regulatoryRegistryRepository.loadState();
+      if (this.regulatoryRegistryRepository.isEnabled()) {
+        this.persistedDriversInitialized = true;
+      }
       if (liveMapFixtureReady) {
         const fixtures = persistedState.drivers.filter(
           (driver) => driver.driverId === LIVE_MAP_FIXTURE_DRIVER_ID,
@@ -1089,7 +1094,7 @@ export class RegulatoryRegistryService
     }
     if (this.getDriverMasterWriteVersion(driverId) === writeVersionBeforeRead) {
       this.drivers = this.drivers.filter((d) => d.driverId !== driverId);
-      if (driver) this.drivers.unshift(driver);
+      if (driver) this.drivers.unshift(this.cloneDriver(driver));
     }
     // Missing/error never falls back to the startup snapshot.
     this.requireDriver(driverId);
@@ -1136,18 +1141,73 @@ export class RegulatoryRegistryService
     if (!this.regulatoryRegistryRepository?.isEnabled()) return;
     return this.regulatoryRegistryRepository
       .loadDriverMatchingSuppressions(driverId)
-      .then((rows) => {
+      .then(async (rows) => {
         this.applyMatchingSuppressions(rows, driverId);
-        if (
-          driverId === undefined &&
-          this.shouldRefreshProfileAuthority() &&
-          typeof this.driverProfileService?.prepareAllProfilesAuthority ===
-            "function"
-        ) {
-          return this.driverProfileService.prepareAllProfilesAuthority();
+        if (driverId === undefined) {
+          await this.prepareAllDriversAuthority();
+          if (
+            this.shouldRefreshProfileAuthority() &&
+            typeof this.driverProfileService?.prepareAllProfilesAuthority ===
+              "function"
+          ) {
+            await this.driverProfileService.prepareAllProfilesAuthority();
+          }
         }
-        return undefined;
       });
+  }
+
+  private async prepareAllDriversAuthority(): Promise<void> {
+    const repository = this.regulatoryRegistryRepository;
+    if (
+      !repository?.isEnabled() ||
+      typeof repository.listCommittedDrivers !== "function"
+    ) {
+      return;
+    }
+    if (this.hasActiveDriverTransaction()) {
+      return;
+    }
+    const pendingWrites = Array.from(this.driverMasterWrites.values());
+    if (pendingWrites.length > 0) {
+      await Promise.all(pendingWrites);
+    }
+    const writeVersionsBeforeRead = new Map(this.driverMasterWriteVersions);
+    const rows = await repository.listCommittedDrivers();
+    if (rows.length === 0 && !this.persistedDriversInitialized) {
+      return;
+    }
+    const existingById = new Map(
+      this.drivers.map((driver) => [driver.driverId, driver] as const),
+    );
+    const merged: DriverRegistryRecord[] = [];
+    const seenIds = new Set<string>();
+    for (const row of rows) {
+      seenIds.add(row.driverId);
+      const versionBefore = writeVersionsBeforeRead.get(row.driverId) ?? 0;
+      const existing = existingById.get(row.driverId);
+      if (
+        existing &&
+        this.getDriverMasterWriteVersion(row.driverId) !== versionBefore
+      ) {
+        merged.push(existing);
+      } else {
+        merged.push(
+          this.cloneDriver(this.preserveDeclaredLicensesValid(row, existing)),
+        );
+      }
+    }
+    for (const existing of this.drivers) {
+      if (seenIds.has(existing.driverId)) {
+        continue;
+      }
+      const versionBefore = writeVersionsBeforeRead.get(existing.driverId) ?? 0;
+      if (
+        this.getDriverMasterWriteVersion(existing.driverId) !== versionBefore
+      ) {
+        merged.push(existing);
+      }
+    }
+    this.drivers = merged;
   }
 
   private shouldRefreshProfileAuthority(): boolean {
@@ -2600,7 +2660,7 @@ export class RegulatoryRegistryService
     return this.enqueueDriverMasterWrite(
       driverId,
       async (workStateRevision) => {
-        this.requireDriver(driverId);
+        const committed = await this.loadCommittedDriverForMasterWrite(driverId);
         const buckets = command.supportedServiceBuckets;
 
         if (!Array.isArray(buckets) || buckets.length === 0) {
@@ -2629,7 +2689,7 @@ export class RegulatoryRegistryService
         ) {
           await this.driverProfileService?.prepareProfileAuthority?.(driverId);
         }
-        const driver = this.stageDriverMaster(driverId);
+        const driver = this.stageDriverMasterRecord(committed);
         const previous = this.decorateDriver(driver);
 
         driver.supportedServiceBuckets = [...new Set(buckets)];
@@ -2673,14 +2733,14 @@ export class RegulatoryRegistryService
     return this.enqueueDriverMasterWrite(
       driverId,
       async (workStateRevision) => {
-        this.requireDriver(driverId);
+        const committed = await this.loadCommittedDriverForMasterWrite(driverId);
         if (
           this.regulatoryRegistryRepository?.isEnabled() &&
           this.shouldRefreshProfileAuthority()
         ) {
           await this.driverProfileService?.prepareProfileAuthority?.(driverId);
         }
-        const driver = this.stageDriverMaster(driverId);
+        const driver = this.stageDriverMasterRecord(committed);
         const previous = this.decorateDriver(driver);
         const now = new Date().toISOString();
 
@@ -2759,14 +2819,14 @@ export class RegulatoryRegistryService
     return this.enqueueDriverMasterWrite(
       driverId,
       async (workStateRevision) => {
-        this.requireDriver(driverId);
+        const committed = await this.loadCommittedDriverForMasterWrite(driverId);
         if (
           this.regulatoryRegistryRepository?.isEnabled() &&
           this.shouldRefreshProfileAuthority()
         ) {
           await this.driverProfileService?.prepareProfileAuthority?.(driverId);
         }
-        const driver = this.stageDriverMaster(driverId);
+        const driver = this.stageDriverMasterRecord(committed);
         const previous = this.decorateDriver(driver);
         const now = new Date().toISOString();
 
@@ -2888,17 +2948,84 @@ export class RegulatoryRegistryService
       local && local.revision > workStateRevision
         ? { ...driver, workState: local.workState, updatedAt: local.updatedAt }
         : driver;
-    this.drivers = this.drivers.map((current) =>
-      current.driverId === driver.driverId
-        ? this.cloneDriver(published)
-        : current,
+    const txToken = this.getActiveDriverTransactionToken();
+    if (txToken) {
+      this.getOrCreateTxDriverMap(txToken).set(
+        driver.driverId,
+        this.cloneDriver(published),
+      );
+      return published;
+    }
+    const existingIndex = this.drivers.findIndex(
+      (current) => current.driverId === driver.driverId,
     );
+    if (existingIndex >= 0) {
+      this.drivers = this.drivers.map((current) =>
+        current.driverId === driver.driverId
+          ? this.cloneDriver(published)
+          : current,
+      );
+    } else {
+      this.drivers = [this.cloneDriver(published), ...this.drivers];
+    }
     this.bumpDriverMasterWriteVersion(driver.driverId);
     return published;
   }
 
+  private preserveDeclaredLicensesValid(
+    persisted: DriverRegistryRecord,
+    local?: DriverRegistryRecord,
+  ): DriverRegistryRecord {
+    if (
+      local &&
+      local.updatedAt === persisted.updatedAt &&
+      local.licensesValid === true &&
+      persisted.licensesValid === false &&
+      !areDriverLicensesValid({ ...persisted, licensesValid: true })
+    ) {
+      return { ...persisted, licensesValid: true };
+    }
+    return persisted;
+  }
+
+  private async loadCommittedDriverForMasterWrite(
+    driverId: string,
+  ): Promise<DriverRegistryRecord> {
+    const repository = this.regulatoryRegistryRepository;
+    if (
+      repository?.isEnabled() &&
+      typeof repository.findCommittedDriver === "function"
+    ) {
+      const persisted = await repository.findCommittedDriver(driverId);
+      if (persisted) {
+        const txToken = this.getActiveDriverTransactionToken();
+        const local = txToken
+          ? (this.txDrivers.get(txToken)?.get(driverId) ?? undefined)
+          : this.drivers.find((d) => d.driverId === driverId);
+        return this.preserveDeclaredLicensesValid(persisted, local);
+      }
+      if (
+        this.persistedDriversInitialized ||
+        this.hasActiveDriverTransaction()
+      ) {
+        throw new ApiRequestError(
+          HttpStatus.NOT_FOUND,
+          "DRIVER_NOT_FOUND",
+          "The driver could not be found.",
+          { driverId },
+        );
+      }
+    }
+    return this.requireDriver(driverId);
+  }
+
   private stageDriverMaster(driverId: string): DriverRegistryRecord {
-    const committed = this.requireDriver(driverId);
+    return this.stageDriverMasterRecord(this.requireDriver(driverId));
+  }
+
+  private stageDriverMasterRecord(
+    committed: DriverRegistryRecord,
+  ): DriverRegistryRecord {
     // Historical repository rows can predate derived arrays/profile metadata.
     // Use the existing decorator to fill those, while retaining the declared
     // license flag so expiry evaluation never becomes a permanent local flag.
@@ -5782,9 +5909,15 @@ export class RegulatoryRegistryService
   private cloneDriver(driver: DriverRegistryRecord): DriverRegistryRecord {
     return {
       ...driver,
-      supportedServiceBuckets: [...driver.supportedServiceBuckets],
-      eligibilityBlockedReasons: [...driver.eligibilityBlockedReasons],
-      deviceBindings: driver.deviceBindings.map((binding) => ({ ...binding })),
+      supportedServiceBuckets: Array.isArray(driver.supportedServiceBuckets)
+        ? [...driver.supportedServiceBuckets]
+        : [],
+      eligibilityBlockedReasons: Array.isArray(driver.eligibilityBlockedReasons)
+        ? [...driver.eligibilityBlockedReasons]
+        : [],
+      deviceBindings: Array.isArray(driver.deviceBindings)
+        ? driver.deviceBindings.map((binding) => ({ ...binding }))
+        : [],
       ...(driver.matchingSuppression !== undefined
         ? {
             matchingSuppression: driver.matchingSuppression
@@ -5794,9 +5927,9 @@ export class RegulatoryRegistryService
         : {}),
       ...(driver.matchingSuppressions !== undefined
         ? {
-            matchingSuppressions: driver.matchingSuppressions.map((item) => ({
-              ...item,
-            })),
+            matchingSuppressions: Array.isArray(driver.matchingSuppressions)
+              ? driver.matchingSuppressions.map((item) => ({ ...item }))
+              : [],
           }
         : {}),
     };
@@ -5844,7 +5977,9 @@ export class RegulatoryRegistryService
 
     return {
       ...candidate,
-      supportedServiceBuckets: [...driver.supportedServiceBuckets],
+      supportedServiceBuckets: Array.isArray(driver.supportedServiceBuckets)
+        ? [...driver.supportedServiceBuckets]
+        : [],
       eligibilityBlockedReasons,
       dispatchEligible: eligibilityBlockedReasons.length === 0,
       profileUpdatedAt: profile?.updatedAt ?? null,

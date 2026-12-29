@@ -907,6 +907,34 @@ export class RegulatoryRegistryRepository {
     return contract.contractId === contractId ? contract : null;
   }
 
+  async listCommittedDrivers(): Promise<DriverRegistryRecord[]> {
+    if (!this.isEnabled()) {
+      return [];
+    }
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      `
+        SELECT record
+        FROM reg.phase1_registry_drivers
+        ORDER BY updated_at DESC, full_name ASC
+      `,
+    );
+    return result.rows.map((row) =>
+      this.parseRecord<DriverRegistryRecord>(
+        row.record,
+        "reg.phase1_registry_drivers",
+      ),
+    );
+  }
+
+  async findCommittedDriver(
+    driverId: string,
+  ): Promise<DriverRegistryRecord | null> {
+    if (!this.isEnabled()) {
+      return null;
+    }
+    return this.readDriverWithExecutor(driverId, this.databaseService!, false);
+  }
+
   async loadState(): Promise<RegulatoryRegistryState> {
     if (!this.isEnabled()) {
       return {
@@ -2436,11 +2464,20 @@ export class RegulatoryRegistryRepository {
     lock: boolean,
   ): Promise<DriverRegistryRecord | null> {
     if (!this.isEnabled()) return null;
-    const result = await executor.query<{ record: DriverRegistryRecord }>(
+    const result = await executor.query<JsonRecordRow>(
       `SELECT record FROM reg.phase1_registry_drivers WHERE driver_id = $1 ${lock ? "FOR UPDATE" : ""}`,
       [driverId],
     );
-    return result.rows[0]?.record ?? null;
+    for (const row of result.rows) {
+      const record = this.parseRecord<DriverRegistryRecord>(
+        row.record,
+        "reg.phase1_registry_drivers",
+      );
+      if (record.driverId === driverId) {
+        return record;
+      }
+    }
+    return null;
   }
 
   async lockPolicy(

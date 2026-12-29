@@ -1525,6 +1525,324 @@ describe("explicit driver surname production profile capture", () => {
         ?.licenseExpiry,
     ).toBe("2032-12-31T00:00:00.000Z");
   });
+
+  it("refreshes committed drivers on prepareMatchingSuppressions while preserving newer local commits and skipping inside tx", async () => {
+    const driverId = "drv-refresh-all-001";
+    const otherId = "drv-refresh-all-002";
+    const makeDriver = (id: string, expiry: string) => ({
+      driverId: id,
+      name: `Driver ${id}`,
+      supportedServiceBuckets: ["standard_taxi" as const],
+      workState: "available" as const,
+      licensesValid: true,
+      licenseExpiry: expiry,
+      professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+      taxiDriverRegistrationExpiry: "2030-12-31T00:00:00.000Z",
+      lifecycleStatus: "active" as const,
+      eligibilityBlockedReasons: [] as string[],
+      dispatchEligible: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      activatedAt: "2026-01-01T00:00:00.000Z",
+      suspendedAt: null,
+      retiredAt: null,
+      profileUpdatedAt: null,
+      deviceBindings: [] as [],
+    });
+    let activeTxToken: object | undefined;
+    let releaseListRead: (() => void) | undefined;
+    let listReadStartedResolve: (() => void) | undefined;
+    const listReadStarted = new Promise<void>((resolve) => {
+      listReadStartedResolve = resolve;
+    });
+    const listReadGate = new Promise<void>((resolve) => {
+      releaseListRead = resolve;
+    });
+    let listCallCount = 0;
+    const dbDrivers = new Map<string, ReturnType<typeof makeDriver>>([
+      [driverId, makeDriver(driverId, "2031-12-31T00:00:00.000Z")],
+      [otherId, makeDriver(otherId, "2030-12-31T00:00:00.000Z")],
+    ]);
+
+    const audit = new AuditNotificationService();
+    const profileService = new DriverProfileService(audit);
+    const registryRepository = {
+      isEnabled: () => true,
+      getActiveTransactionToken: () => activeTxToken,
+      hasActiveTransaction: () => Boolean(activeTxToken),
+      loadState: async () => ({
+        vehicles: [],
+        drivers: [makeDriver(driverId, "2030-12-31T00:00:00.000Z")],
+        supplyPairs: [],
+        contracts: [],
+        policies: [],
+        exclusivities: [],
+        disclosureProfiles: [],
+        driverCredentials: [],
+      }),
+      loadDriverMatchingSuppressions: vi.fn(async () => []),
+      listCommittedDrivers: vi.fn(async () => {
+        listCallCount += 1;
+        if (listCallCount === 2) {
+          listReadStartedResolve?.();
+          await listReadGate;
+          return [makeDriver(driverId, "2030-12-31T00:00:00.000Z")];
+        }
+        return Array.from(dbDrivers.values());
+      }),
+      findCommittedDriver: vi.fn(
+        async (id: string) => dbDrivers.get(id) ?? null,
+      ),
+      persistChanges: vi.fn(async (changes: { drivers?: unknown[] }) => {
+        for (const raw of changes.drivers ?? []) {
+          const rec = raw as ReturnType<typeof makeDriver>;
+          dbDrivers.set(rec.driverId, rec);
+        }
+      }),
+      reportPersistenceFailure: vi.fn(),
+    };
+    const registryService = new RegulatoryRegistryService(
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      audit,
+      profileService,
+      registryRepository as never,
+    );
+    await registryService.onModuleInit();
+
+    // 1) Full list refresh picks up external renewal and newly created driver.
+    await registryService.prepareMatchingSuppressions();
+    const afterRefresh = registryService.listDrivers();
+    expect(
+      afterRefresh.find((d) => d.driverId === driverId)?.licenseExpiry,
+    ).toBe("2031-12-31T00:00:00.000Z");
+    expect(afterRefresh.some((d) => d.driverId === otherId)).toBe(true);
+
+    // 2) Concurrent newer local commit survives stale listCommittedDrivers response.
+    const staleRefresh = registryService.prepareMatchingSuppressions();
+    await listReadStarted;
+    await registryService.updateDriverLicenses(driverId, {
+      licenseExpiry: "2032-12-31T00:00:00.000Z",
+    });
+    releaseListRead?.();
+    await staleRefresh;
+    expect(
+      registryService.listDrivers().find((d) => d.driverId === driverId)
+        ?.licenseExpiry,
+    ).toBe("2032-12-31T00:00:00.000Z");
+
+    // 3) Inside active tx, prepareMatchingSuppressions skips listCommittedDrivers.
+    const beforeTxCalls = listCallCount;
+    activeTxToken = { tx: "skip-all-refresh" };
+    await registryService.prepareMatchingSuppressions();
+    expect(listCallCount).toBe(beforeTxCalls);
+    activeTxToken = undefined;
+  });
+
+  it("loads committed rows for buckets/lifecycle/licenses writes without self-deadlock, inserts unknown drivers, and returns 404 when absent", async () => {
+    const newId = "drv-master-write-unseen";
+    const makeDriver = (id: string, expiry: string) => ({
+      driverId: id,
+      name: `Driver ${id}`,
+      supportedServiceBuckets: ["standard_taxi" as const],
+      workState: "available" as const,
+      licensesValid: true,
+      licenseExpiry: expiry,
+      professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+      taxiDriverRegistrationExpiry: "2030-12-31T00:00:00.000Z",
+      lifecycleStatus: "active" as const,
+      eligibilityBlockedReasons: [] as string[],
+      dispatchEligible: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      activatedAt: "2026-01-01T00:00:00.000Z",
+      suspendedAt: null,
+      retiredAt: null,
+      profileUpdatedAt: null,
+      deviceBindings: [] as [],
+    });
+    const dbDrivers = new Map<string, ReturnType<typeof makeDriver>>([
+      [newId, makeDriver(newId, "2031-12-31T00:00:00.000Z")],
+    ]);
+
+    const audit = new AuditNotificationService();
+    const profileService = new DriverProfileService(audit);
+    const registryRepository = {
+      isEnabled: () => true,
+      getActiveTransactionToken: () => undefined,
+      hasActiveTransaction: () => false,
+      loadState: async () => ({
+        vehicles: [],
+        drivers: [makeDriver("drv-seed-only", "2030-12-31T00:00:00.000Z")],
+        supplyPairs: [],
+        contracts: [],
+        policies: [],
+        exclusivities: [],
+        disclosureProfiles: [],
+        driverCredentials: [],
+      }),
+      findCommittedDriver: vi.fn(
+        async (id: string) => dbDrivers.get(id) ?? null,
+      ),
+      persistChanges: vi.fn(async (changes: { drivers?: unknown[] }) => {
+        for (const raw of changes.drivers ?? []) {
+          const rec = raw as ReturnType<typeof makeDriver>;
+          dbDrivers.set(rec.driverId, rec);
+        }
+      }),
+      reportPersistenceFailure: vi.fn(),
+    };
+    const registryService = new RegulatoryRegistryService(
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      audit,
+      profileService,
+      registryRepository as never,
+    );
+    await registryService.onModuleInit();
+
+    expect(
+      registryService.listDrivers().some((d) => d.driverId === newId),
+    ).toBe(false);
+    const updatedBuckets = await registryService.updateDriverServiceBuckets(
+      newId,
+      { supportedServiceBuckets: ["business_dispatch"] },
+    );
+    expect(updatedBuckets.licenseExpiry).toBe("2031-12-31T00:00:00.000Z");
+    expect(updatedBuckets.supportedServiceBuckets).toEqual([
+      "business_dispatch",
+    ]);
+    expect(
+      registryService.listDrivers().find((d) => d.driverId === newId)
+        ?.licenseExpiry,
+    ).toBe("2031-12-31T00:00:00.000Z");
+
+    const updatedLic = await registryService.updateDriverLicenses(newId, {
+      professionalDriverLicenseExpiry: "2032-12-31T00:00:00.000Z",
+    });
+    expect(updatedLic.licenseExpiry).toBe("2031-12-31T00:00:00.000Z");
+    expect(updatedLic.professionalDriverLicenseExpiry).toBe(
+      "2032-12-31T00:00:00.000Z",
+    );
+
+    const updatedLifecycle = await registryService.updateDriverLifecycle(
+      newId,
+      { lifecycleStatus: "retired" },
+    );
+    expect(updatedLifecycle.licenseExpiry).toBe("2031-12-31T00:00:00.000Z");
+    expect(updatedLifecycle.lifecycleStatus).toBe("retired");
+
+    await expect(
+      registryService.updateDriverServiceBuckets("drv-truly-missing", {
+        supportedServiceBuckets: ["standard_taxi"],
+      }),
+    ).rejects.toMatchObject({ code: "DRIVER_NOT_FOUND", status: 404 });
+    await expect(
+      registryService.updateDriverLifecycle("drv-truly-missing", {
+        lifecycleStatus: "active",
+      }),
+    ).rejects.toMatchObject({ code: "DRIVER_NOT_FOUND", status: 404 });
+    await expect(
+      registryService.updateDriverLicenses("drv-truly-missing", {
+        licenseExpiry: "2033-12-31T00:00:00.000Z",
+      }),
+    ).rejects.toMatchObject({ code: "DRIVER_NOT_FOUND", status: 404 });
+  });
+
+  it("handles legacy driver master rows missing derived arrays inside tx cache while preserving rejections and rollback isolation", async () => {
+    const driverId = "drv-legacy-tx-001";
+    const baseLegacy = {
+      driverId,
+      name: "Historical Driver",
+      supportedServiceBuckets: ["standard_taxi"],
+      workState: "available",
+      licensesValid: true,
+      lifecycleStatus: "active",
+    };
+    let dbRow: Record<string, unknown> = { ...baseLegacy };
+    let activeTxToken: object | undefined;
+
+    const audit = new AuditNotificationService();
+    const profileService = new DriverProfileService(audit);
+    const registryRepository = {
+      isEnabled: () => true,
+      getActiveTransactionToken: () => activeTxToken,
+      hasActiveTransaction: () => Boolean(activeTxToken),
+      loadState: async () => ({
+        vehicles: [],
+        drivers: [
+          {
+            ...baseLegacy,
+            eligibilityBlockedReasons: [],
+            deviceBindings: [],
+          },
+        ],
+        supplyPairs: [],
+        contracts: [],
+        policies: [],
+        exclusivities: [],
+        disclosureProfiles: [],
+        driverCredentials: [],
+      }),
+      lockDriver: vi.fn(async () => dbRow),
+      reportPersistenceFailure: vi.fn(),
+    };
+    const registryService = new RegulatoryRegistryService(
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      audit,
+      profileService,
+      registryRepository as never,
+    );
+    await registryService.onModuleInit();
+
+    activeTxToken = { tx: "legacy-1" };
+    // Missing both arrays
+    await expect(
+      registryService.prepareDriverAuthority(driverId),
+    ).resolves.toBeUndefined();
+    expect(() =>
+      registryService.assertDriverAuthEligible(driverId),
+    ).not.toThrow();
+
+    // Missing deviceBindings only
+    dbRow = { ...baseLegacy, eligibilityBlockedReasons: [] };
+    await expect(
+      registryService.prepareDriverAuthority(driverId),
+    ).resolves.toBeUndefined();
+    expect(() =>
+      registryService.assertDriverAuthEligible(driverId),
+    ).not.toThrow();
+
+    // Missing eligibilityBlockedReasons only
+    dbRow = { ...baseLegacy, deviceBindings: [] };
+    await expect(
+      registryService.prepareDriverAuthority(driverId),
+    ).resolves.toBeUndefined();
+    expect(() =>
+      registryService.assertDriverAuthEligible(driverId),
+    ).not.toThrow();
+
+    // Existing rejections stay enforced for legacy rows
+    for (const [patch, expectedCode] of [
+      [{ lifecycleStatus: "suspended" }, "DRIVER_AUTH_SUSPENDED"],
+      [{ lifecycleStatus: "retired" }, "DRIVER_AUTH_REVOKED"],
+      [{ licensesValid: false }, "DRIVER_CERT_INVALID"],
+    ] as const) {
+      dbRow = { ...baseLegacy, ...patch };
+      await registryService.prepareDriverAuthority(driverId);
+      expect(() =>
+        registryService.assertDriverAuthEligible(driverId),
+      ).toThrowError(expect.objectContaining({ code: expectedCode }));
+    }
+
+    // Exiting tx leaves shared cache active
+    activeTxToken = undefined;
+    expect(() =>
+      registryService.assertDriverAuthEligible(driverId),
+    ).not.toThrow();
+    expect(
+      registryService.listDrivers().find((d) => d.driverId === driverId)
+        ?.lifecycleStatus,
+    ).toBe("active");
+  });
 });
 
 describe("actual SDK JSON transport to typed controller and repository", () => {
