@@ -309,6 +309,10 @@ export class PbxGateway extends EventEmitter {
         this.emit("media.started", payload);
       },
     );
+    // A readback can tell this after the event that caused it was handled.
+    this.controller.on("media.leg_ended", () =>
+      this.reconcileInvalidatedMediaSockets(),
+    );
     // UV-REC-002: re-emitted verbatim, same convention as every other
     // `StasisCallController` lifecycle event above, for
     // `../recording/pbx-recording-source.ts`'s own real
