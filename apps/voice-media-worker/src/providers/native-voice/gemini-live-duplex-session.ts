@@ -7,6 +7,7 @@ import {
 } from "@drts/contracts";
 
 import { muLawToPcm16, pcm16ToMuLaw } from "../../media/audio-codec";
+import { BookingTimingIntentTracker } from "./booking-timing-intent";
 import {
   buildMainDialogueSystemInstructions,
   type VoiceClock,
@@ -89,6 +90,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   >();
   private readonly toolCalls = new Map<string, string | null>();
   private readonly turnToolCallIds = new Set<string>();
+  private readonly bookingTimingIntent = new BookingTimingIntentTracker();
   private connection: Connection | null = null;
   private pendingConnect: Promise<void> | null = null;
   private connectAbort: AbortController | null = null;
@@ -572,6 +574,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   terminate(reason: NativeVoiceEndedReason = "closed_by_caller"): void {
     if (this.terminated) return;
     this.terminated = true;
+    this.bookingTimingIntent.reset();
     this.disconnect(reason);
   }
 
@@ -623,9 +626,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
                   realtimeInputConfig: {
                     automaticActivityDetection: { disabled: true },
                   },
-                  inputAudioTranscription: {},
                 }
               : {}),
+            inputAudioTranscription: {},
             tools: [{ functionDeclarations }],
           },
         }),
@@ -697,12 +700,16 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         }
       }
       const content = asObject(message.serverContent);
+      const inputTranscription =
+        asObject(content?.inputTranscription) ??
+        asObject(message.inputTranscription);
       if (this.isolatedInstructions)
-        this.receiveIsolatedTranscript(
-          asObject(content?.inputTranscription) ??
-            asObject(message.inputTranscription),
-        );
-      if (content?.interrupted === true) this.muteCurrentTurn();
+        this.receiveIsolatedTranscript(inputTranscription);
+      else if (inputTranscription)
+        this.receiveMainDialogueTranscript(inputTranscription);
+      if (content?.interrupted === true) {
+        this.muteCurrentTurn();
+      }
       const calls = asObject(message.toolCall)?.functionCalls;
       if (Array.isArray(calls))
         this.receiveTools(connection, calls, cancelledIds);
@@ -743,6 +750,13 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       );
     heard.finished = transcription.finished === true;
     this.onIsolatedTranscript?.();
+  }
+
+  private receiveMainDialogueTranscript(transcription: JsonObject): void {
+    this.bookingTimingIntent.recordChunk(
+      typeof transcription.text === "string" ? transcription.text : "",
+      transcription.finished === true,
+    );
   }
 
   private startTurn(): string {
@@ -826,11 +840,28 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       if (cancelledIds?.has(id) || this.toolCalls.has(id)) continue;
       if (this.toolCalls.size >= MAX_TOOL_CALLS)
         throw new Error("Gemini Live tool replay limit");
+      const callId = `${connection.generation}:${id}`;
+      if (!this.isolatedInstructions) {
+        const timingClarification = this.bookingTimingIntent.checkToolCall(
+          result.data,
+          callId,
+        );
+        if (timingClarification) {
+          this.toolCalls.set(id, null);
+          this.send({
+            toolResponse: {
+              functionResponses: [
+                { id, name: result.data.name, response: timingClarification },
+              ],
+            },
+          });
+          continue;
+        }
+      }
       this.toolCalls.set(id, result.data.name);
       this.turnToolCallIds.add(id);
       const responseId = this.startTurn();
       if (this.connection !== connection || this.mutedTurn) return;
-      const callId = `${connection.generation}:${id}`;
       this.emit({
         kind: "tool_proposal",
         responseId,
@@ -865,10 +896,15 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         }
       }
       if (!samples.length) continue;
-      if (!this.emittedAudio) this.noteModelOutput();
+      if (!this.emittedAudio) {
+        this.noteModelOutput();
+      }
       const responseId = this.startTurn();
       if (this.connection !== connection || this.mutedTurn) return;
       this.emittedAudio = true;
+      if (!this.isolatedInstructions) {
+        this.bookingTimingIntent.noteModelAudio();
+      }
       this.emit({
         kind: "audio_output",
         responseId,
