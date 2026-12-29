@@ -227,6 +227,16 @@ export const isolatedSystem = Object.freeze({
         }),
         ...load("../provider/worker-profile.ts"),
         ...load("../provider/native-tool-events.ts"),
+        ...load(
+          "../../../../apps/voice-media-worker/src/providers/native-voice/native-provider-observation.ts",
+        ),
+        ...load(
+          "../../../../apps/api/src/modules/callcenter/voice-handoff-queue.repository.ts",
+        ),
+        ...load(
+          "../../../../apps/api/src/modules/callcenter/voice-handoff-queue.service.ts",
+        ),
+        triggerDb: load("../faults/isolated/database.ts"),
         ...load("../provider/full-booking/database.ts"),
         ...load("../api-db/readback.ts"),
         ...load(
@@ -734,6 +744,7 @@ async function startApi(
   );
   if (fixture.providerAccountId !== ENDPOINT || !fixture.lineBindingId)
     throw new Error("Missing recording line");
+  current.triggerFixture = fixture;
   const basicDnis = basicNumber(fixture.dnis);
   const line = await database.withTransaction((tx) =>
     new VoicePolicyService(undefined, database).upsertLineBindingDurable(tx, {
@@ -869,7 +880,7 @@ function loadCorpus() {
 }
 
 /** Unpacks and configures the PBX in `stage`, which must not exist yet. */
-function stagePbx(system, stage, archive, dnis, password) {
+function stagePbx(system, stage, archive, dnis, password, endpoint) {
   mkdirSync(stage, { mode: 0o700 });
   system.commandSync("tar", ["-xzf", "-", "-C", stage], {
     input: archive,
@@ -879,6 +890,29 @@ function stagePbx(system, stage, archive, dnis, password) {
   process.env.VOICE_SPIKE_ARI_PASSWORD = password;
   try {
     prepareStaging(stage, { dnis });
+    // The synthetic operator can ring only the loopback PJSUA2 seat.
+    if (!/^[a-zA-Z0-9_]{1,64}$/u.test(endpoint)) throw Error("invalid_seat");
+    writeFileSync(
+      stage + "/etc/pjsip.conf",
+      `
+[${endpoint}]
+type=aor
+contact=sip:seat@127.0.0.1:15071
+
+[${endpoint}]
+type=endpoint
+transport=spike-transport
+context=sip-ua-spike
+aors=${endpoint}
+disallow=all
+allow=ulaw
+direct_media=no
+media_encryption=no
+media_address=127.0.0.1
+bind_rtp_to_media_address=yes
+`,
+      { flag: "a" },
+    );
     // As in faults/isolated, the synthetic trunk supplies the number for
     // scenario/ua_caller.py, whose SIP identity has no number.
     const path = stage + "/etc/extensions.conf";
@@ -935,7 +969,14 @@ function pbxDriver(system, current, dnis) {
     spawnProcess(binary, args, options) {
       if (existsSync(stage)) throw new Error("The PBX stage is in use");
       try {
-        stagePbx(system, stage, current.archive, dnis, current.ariPassword);
+        stagePbx(
+          system,
+          stage,
+          current.archive,
+          dnis,
+          current.ariPassword,
+          current.triggerFixture.agentEndpoint,
+        );
         return startContainer(system, current, {
           name,
           stage: "asterisk",
@@ -1350,8 +1391,22 @@ export function createIsolatedStageFactories({
           stageNotices(current);
           current.recordingStore = await system.startRecordingStore();
           const proxy = 18095;
+          const primaryApi = env.VOICE_API_BASE_URL;
+          current.useTriggerApi = async (signal) => {
+            if (!(await current.emptyPbx(signal)) || current.batch)
+              throw Error("active_trigger_line");
+            if (!current.bookingPair) return;
+            // Reopen the primary route after the B01 readback. Its operator,
+            // database and recording line belong to the pinned main API.
+            await current.observer.close();
+            current.observer = await system.observeBookingApi({
+              baseUrl: primaryApi,
+              candidateSha: current.candidateSha,
+              port: proxy,
+            });
+          };
           current.observer = await system.observeBookingApi({
-            baseUrl: env.VOICE_API_BASE_URL,
+            baseUrl: primaryApi,
             candidateSha: current.candidateSha,
             port: proxy,
           });
@@ -1378,6 +1433,7 @@ export function createIsolatedStageFactories({
               try {
                 const event = JSON.parse(text);
                 current.events.push(event);
+                current.triggerAri?.(text);
                 for (const leg of current.batch?.router?.routes.slots ?? []) {
                   if (
                     leg.links &&

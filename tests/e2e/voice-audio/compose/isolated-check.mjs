@@ -22,6 +22,7 @@ import {
   checkRefusalRun,
 } from "./booking-integration.mjs";
 import { confirmedBooking } from "./booking-consent.mjs";
+import { verifyTriggerDiagnostics } from "./scenario-triggers.mjs";
 import { verifyRejection } from "./rejection-call.mjs";
 import { SMOKE_STEP_IDS } from "./smoke-plan.mjs";
 import { wiring } from "../run.mjs";
@@ -522,6 +523,24 @@ checks.diagnostic =
   existsSync(media) &&
   JSON.parse(read(media)).runId === entryPoint.runId;
 checks.confirmedBooking = confirmedBooking(booking, dispatch);
+let scenarioTriggers = null;
+checks.scenarioTriggers = false;
+if (checks.diagnostic) {
+  try {
+    scenarioTriggers = await verifyTriggerDiagnostics({
+      directory: `${env.VOICE_COMPOSE_LOGS}/call-${entryPoint.runId}`,
+      candidateSha,
+      runNamespaceHash: frozen.runNamespaceHash,
+    });
+    checks.scenarioTriggers = true;
+  } catch (error) {
+    scenarioTriggers = {
+      failure: /^trigger_[a-z_]+$/u.test(error?.code)
+        ? error.code
+        : "trigger_readback_failed",
+    };
+  }
+}
 const cutMedia =
   negative && `${env.VOICE_COMPOSE_LOGS}/call-${negative.runId}/media.json`;
 checks.truncated =
@@ -682,6 +701,7 @@ save("receipt.json", {
   candidateSha,
   environment: "isolated containers on the development VM",
   checks,
+  scenarioTriggers,
   fields,
   stageMs: lifecycle.ms,
   inventory: { before, afterLifecycle, after },

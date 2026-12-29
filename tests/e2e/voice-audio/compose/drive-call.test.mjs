@@ -4,11 +4,50 @@ import { encodeRtpPacket } from "../sip-to-llm-sim/sip-rtp-ua.mjs";
 import { ENTITY_ID } from "../asterisk/isolated/staging.mjs";
 import { digestBytes } from "../evidence/format.mjs";
 import {
+  driveCall,
   packetProfile,
   checkBridge,
   bookingReadback,
   carrierEnded,
 } from "./drive-call.mjs";
+
+test("trigger routing refuses a live profile, a smoke step, the original D1 reference and a different run", async () => {
+  let calls = 0;
+  const resource = {
+    runId: "isolated",
+    candidateSha: "a".repeat(40),
+    triggerScenario() {
+      calls++;
+    },
+  };
+  const input = {
+    runId: resource.runId,
+    candidateSha: resource.candidateSha,
+    profile: "media_only_deterministic",
+    scenarioId: "VA-H06",
+    resources: new Map([["provider", resource]]),
+    signal: new AbortController().signal,
+  };
+  for (const change of [
+    { profile: "D2_sip_audio_live_provider" },
+    { profile: "D1_contract_unit" },
+    { step: { id: "sip_basic", order: 1 } },
+    { scenarioId: "VA-R04" },
+    { scenarioId: "VA-B01" },
+    { runId: "elsewhere" },
+    { candidateSha: "b".repeat(40) },
+  ])
+    await assert.rejects(
+      driveCall({ ...input, ...change }),
+      /invalid_trigger|cross_run/u,
+    );
+  await assert.rejects(driveCall({ ...input, signal: AbortSignal.abort() }), {
+    name: "AbortError",
+  });
+  assert.equal(calls, 0);
+  assert.deepEqual(await driveCall(input), { status: "not_run" });
+  assert.equal(calls, 1);
+});
 
 function packets({
   codec = "PCMU/8000",
