@@ -226,15 +226,7 @@ const storedScopeShape = shape(
     model: slug,
     region: slug,
     protocol: slug,
-    profile(value, path) {
-      slug(value, path);
-      check(
-        value !== archivedMedia.evidenceClass &&
-          value !== archivedMedia.evidenceLabel,
-        path,
-        "evidence_profile_mismatch",
-      );
-    },
+    profile: slug,
     audioProfile: shape({
       codec: oneOf("PCMU"),
       sampleRateHz: oneOf(8000),
@@ -256,9 +248,8 @@ export function scopeShape(scope, path) {
   currentClass(scope.evidenceClass, `${path}.evidenceClass`);
 }
 
-// Preflight examines proposed scopes before deciding whether to run. A run
-// manifest must already bind provider, class and the reserved hosted profile.
-// Other profile identifiers stay bound verbatim by the controller's scope pin.
+// The hosted preflight checks a proposed profile after pricing the scope.
+// Enforce the binding here for both current and archived run manifests.
 function runScope(scope, path) {
   storedScopeShape(scope, path);
   const { evidenceClass, provider, profile } = scope;
@@ -268,15 +259,15 @@ function runScope(scope, path) {
     `${path}.provider`,
     "evidence_class_mismatch",
   );
-  if (
-    [LIVE, DETERMINISTIC, "D1_contract_unit", "D1_real_db"].includes(profile)
-  ) {
-    check(
-      live === (profile === LIVE),
-      `${path}.profile`,
-      "evidence_profile_mismatch",
-    );
-  }
+  // Other independently pinned identifiers stay in their own scopes.
+  const hosted = [LIVE, DETERMINISTIC, "D1_contract_unit", "D1_real_db"];
+  check(
+    profile !== archivedMedia.evidenceClass &&
+      profile !== archivedMedia.evidenceLabel &&
+      (!hosted.includes(profile) || live === (profile === LIVE)),
+    `${path}.profile`,
+    "evidence_profile_mismatch",
+  );
 }
 
 const outcome = oneOf("succeeded", "denied", "failed", "committed", "replayed");
