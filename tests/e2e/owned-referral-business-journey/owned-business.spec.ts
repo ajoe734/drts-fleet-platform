@@ -66,6 +66,7 @@ import {
   type ObjectData,
   type Role,
   type CallOptions,
+  type CallResult,
   type OriginalCancellationBrowserFacts,
   futureTaipeiReservationIntents,
   verifyOwnedReservationCancellation,
@@ -256,6 +257,163 @@ async function cookieHeader(
   return (await context.cookies(target))
     .map((cookie) => `${cookie.name}=${cookie.value}`)
     .join("; ");
+}
+
+type BoundReferralSessionIdentity = Readonly<{
+  sessionId: string;
+  principalId: string;
+  actorId: string;
+  actorType: "referral_passenger";
+  realm: "partner";
+  tenantId: string | null;
+  partnerId: string | null;
+}>;
+
+async function revokeOwnReferralSession(ports: {
+  bound: BoundReferralSessionIdentity | undefined;
+  sessionId: string;
+  adminSessionId: string | undefined;
+  csrfToken: string;
+  txCall: (
+    role: Role,
+    path: string,
+    options?: CallOptions,
+  ) => Promise<CallResult>;
+  evidence: Evidence;
+  now?: () => number;
+}): Promise<"self-revoked" | "expired-identity-revoked"> {
+  requireFact(
+    ports.bound !== undefined && ports.bound.sessionId === ports.sessionId,
+    "own-referral-session-bound-identity-required",
+  );
+  const bound = ports.bound!;
+  const selfRevoke = await ports.txCall(
+    "referralApi",
+    "/api/auth/sessions/revoke",
+    {
+      method: "POST",
+      body: { sessionId: ports.sessionId },
+      expected: [200, 201, 401],
+    },
+  );
+  if (selfRevoke.status === 200 || selfRevoke.status === 201) {
+    const receipt = object(selfRevoke.data);
+    requireFact(
+      receipt.revoked === true &&
+        receipt.sessionId === ports.sessionId &&
+        receipt.status === "revoked",
+      "own-referral-self-revoke-receipt-required",
+    );
+    const inactive = await ports.txCall("referralApi", "/api/auth/session", {
+      expected: [200, 401],
+    });
+    requireFact(
+      inactive.status === 401 || object(inactive.data).active === false,
+      "own Referral session inactive after self-revocation",
+    );
+    return "self-revoked";
+  }
+
+  // Never treat 401 as cleanup success. Confirm exact bound identity and
+  // server-side expiry through canonical identity inventory, then formally
+  // revoke the session and verify the bearer token is inactive.
+  const errObj =
+    selfRevoke.data && typeof selfRevoke.data === "object"
+      ? object(selfRevoke.data).error
+      : null;
+  const errCode =
+    errObj && typeof errObj === "object" ? object(errObj).code : undefined;
+  requireFact(
+    errCode === "JWT_INVALID" || errCode === "SESSION_EXPIRED",
+    "own-referral-401-requires-expired-jwt-code",
+  );
+  requireFact(
+    Boolean(ports.adminSessionId),
+    "own-referral-401-requires-active-admin-authority",
+  );
+  const inventory = await ports.txCall(
+    "api",
+    `/api/identity/sessions?principalId=${encodeURIComponent(bound.principalId)}&realm=partner&includeRevoked=true`,
+    { expected: [200] },
+  );
+  const matches = records(inventory.data).filter(
+    (item) => item.sessionId === ports.sessionId,
+  );
+  requireFact(
+    matches.length === 1,
+    "own-referral-session-inventory-exact-match-required",
+  );
+  const record = matches[0]!;
+  requireFact(
+    record.sessionId === bound.sessionId &&
+      record.principalId === bound.principalId &&
+      record.actorId === bound.actorId &&
+      record.actorType === "referral_passenger" &&
+      record.realm === "partner" &&
+      (bound.tenantId === null || record.tenantId === bound.tenantId) &&
+      (bound.partnerId === null || record.partnerId === bound.partnerId),
+    "own-referral-session-inventory-identity-binding",
+  );
+  const absoluteExpiresAtMs = Date.parse(
+    text(
+      record.absoluteExpiresAt,
+      "own-referral-session-absolute-expiry-required",
+    ),
+  );
+  requireFact(
+    Number.isFinite(absoluteExpiresAtMs),
+    "own-referral-session-valid-expiry-timestamp",
+  );
+  const serverDateHeader = inventory.headers.get("date");
+  const serverDateMs = serverDateHeader ? Date.parse(serverDateHeader) : NaN;
+  const authoritativeNowMs = Number.isFinite(serverDateMs)
+    ? serverDateMs + 1_000
+    : (ports.now ?? Date.now)();
+  requireFact(
+    record.status === "expired" ||
+      (record.status === "active" && absoluteExpiresAtMs <= authoritativeNowMs),
+    "own-referral-401-unconfirmed-not-expired",
+  );
+  const revokedRes = await ports.txCall(
+    "api",
+    `/api/identity/sessions/${encodeURIComponent(ports.sessionId)}/revoke`,
+    {
+      method: "POST",
+      headers: { "x-csrf-token": ports.csrfToken },
+      body: { reason: "owned_journey_referral_session_expired_cleanup" },
+      expected: [200, 201],
+    },
+  );
+  const revokedBody = object(revokedRes.data);
+  const revokedSession = object(revokedBody.session);
+  requireFact(
+    revokedBody.revoked === true &&
+      revokedBody.sessionId === ports.sessionId &&
+      revokedSession.sessionId === bound.sessionId &&
+      revokedSession.principalId === bound.principalId &&
+      revokedSession.actorId === bound.actorId &&
+      revokedSession.actorType === "referral_passenger" &&
+      revokedSession.realm === "partner" &&
+      (bound.tenantId === null || revokedSession.tenantId === bound.tenantId) &&
+      (bound.partnerId === null ||
+        revokedSession.partnerId === bound.partnerId) &&
+      revokedSession.status === "revoked" &&
+      typeof revokedSession.revokedAt === "string" &&
+      Number.isFinite(Date.parse(revokedSession.revokedAt)),
+    "own-referral-expired-session-revocation-receipt",
+  );
+  const inactive = await ports.txCall("referralApi", "/api/auth/session", {
+    expected: [200, 401],
+  });
+  requireFact(
+    inactive.status === 401 || object(inactive.data).active === false,
+    "own Referral session inactive after expired-session revocation",
+  );
+  ports.evidence.record({
+    stage: "own-Referral-session-expiry-confirmed-and-revoked",
+    result: "observed",
+  });
+  return "expired-identity-revoked";
 }
 
 function readCancellationWindowSnapshot(value: unknown): ObjectData | null {
@@ -508,6 +666,7 @@ test(journeyName, async ({ browser, request }) => {
   let orderId: string | undefined;
   let passengerId: string | undefined;
   let referralSessionId: string | undefined;
+  let referralSessionIdentity: BoundReferralSessionIdentity | undefined;
   let completed = false;
   let mainCleanupTerminal = false;
   let recoveryResolved = false;
@@ -658,9 +817,26 @@ test(journeyName, async ({ browser, request }) => {
         canonicalReferralIdentity.actorType === "referral_passenger" &&
         canonicalReferralIdentity.authMode === "jwt_bearer" &&
         canonicalReferralIdentity.actorId === ownReferral.passengerId &&
+        canonicalReferralIdentity.principalId === ownReferral.passengerId &&
+        canonicalReferralIdentity.partnerEntrySlug === ENTRY &&
         canonicalReferralIdentity.sessionId === ownReferral.sessionId,
       "canonical own Referral subject and session readback",
     );
+    referralSessionIdentity = Object.freeze({
+      sessionId: ownReferral.sessionId,
+      principalId: ownReferral.passengerId,
+      actorId: ownReferral.passengerId,
+      actorType: "referral_passenger",
+      realm: "partner",
+      tenantId:
+        typeof canonicalReferralIdentity.tenantId === "string"
+          ? canonicalReferralIdentity.tenantId
+          : null,
+      partnerId:
+        typeof canonicalReferralIdentity.partnerId === "string"
+          ? canonicalReferralIdentity.partnerId
+          : null,
+    });
     passengerId = ownReferral.passengerId;
     return ownReferral.passengerId;
   };
@@ -1011,6 +1187,11 @@ test(journeyName, async ({ browser, request }) => {
         });
       }
     } else {
+      if (publicSession.identityActive === true) {
+        // Bind returning session immediately so a failure during page.goto
+        // still revokes the issued Referral session during cleanup.
+        await bindReferralSession();
+      }
       await page.goto(
         `${origins.referral}/embed/${ENTRY}?state=handoff&screen=book&entryHost=${encodeURIComponent(host)}`,
       );
@@ -1028,7 +1209,9 @@ test(journeyName, async ({ browser, request }) => {
           result: "observed",
         });
       await expect(page.locator('input[name="pickupAddress"]')).toBeVisible();
-      await bindReferralSession();
+      if (publicSession.identityActive !== true) {
+        await bindReferralSession();
+      }
       const active = (await referral("/api/referral/active")).data;
       assertNoForeignActive(active);
 
@@ -5764,25 +5947,28 @@ test(journeyName, async ({ browser, request }) => {
     const ownReferralSessionForCleanup = referralSessionId;
     if (ownReferralSessionForCleanup)
       await cleanup("own-Referral-session-self-revoked", async () => {
-        await call("referralApi", "/api/auth/sessions/revoke", {
-          method: "POST",
-          body: { sessionId: ownReferralSessionForCleanup },
+        await revokeOwnReferralSession({
+          bound: referralSessionIdentity,
+          sessionId: ownReferralSessionForCleanup,
+          adminSessionId,
+          csrfToken: nonce,
+          txCall: (role, path, options) => tx.call(role, path, options),
+          evidence,
         });
-        const inactive = await tx.call("referralApi", "/api/auth/session", {
-          expected: [200, 401],
-        });
-        requireFact(
-          inactive.status === 401 || object(inactive.data).active === false,
-          "own Referral session inactive after self-revocation",
-        );
       });
     const ownOpsSessionForCleanup = opsSessionId;
     if (ownOpsSessionForCleanup)
       await cleanup("own-Ops-session-self-revoked", async () => {
-        await call("opsApi", "/api/auth/sessions/revoke", {
+        const opsRevoked = await call("opsApi", "/api/auth/sessions/revoke", {
           method: "POST",
           body: { sessionId: ownOpsSessionForCleanup },
         });
+        requireFact(
+          opsRevoked.revoked === true &&
+            opsRevoked.sessionId === ownOpsSessionForCleanup &&
+            opsRevoked.status === "revoked",
+          "own-ops-self-revoke-receipt-required",
+        );
         const inactive = await tx.call("opsApi", "/api/auth/session", {
           expected: [200, 401],
         });
@@ -5997,13 +6183,33 @@ test(journeyName, async ({ browser, request }) => {
               const fleetSessionCleaned = stepCleaned(
                 "own-Fleet-session-key-entry-cleanup",
               );
+              const referralSessionCleaned = stepCleaned(
+                "own-Referral-session-self-revoked",
+              );
+              const opsSessionCleaned = stepCleaned(
+                "own-Ops-session-self-revoked",
+              );
+              const adminSessionCleaned = stepCleaned(
+                "own-Admin-session-revoked",
+              );
+              const browserContextClosed = stepCleaned(
+                "browser-context-closed",
+              );
+              const allStepsCleaned =
+                summary.steps.length > 0 &&
+                summary.steps.every((step) => step.outcome === "cleaned");
               const secondSupplyProvisioned = Boolean(
                 extraSupply.driverId && extraSupply.vehicleId,
               );
               if (
+                !allStepsCleaned ||
                 !driverWorkStateOffline ||
                 !driverBindingRevoked ||
                 !fleetSessionCleaned ||
+                !referralSessionCleaned ||
+                !opsSessionCleaned ||
+                !adminSessionCleaned ||
+                !browserContextClosed ||
                 !completed ||
                 !secondSupplyProvisioned ||
                 cleanupErrors.length > 0

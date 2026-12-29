@@ -2,11 +2,19 @@ import {
   PASSENGER_FEE_CONTENT_HASH,
   PASSENGER_FEE_DISCLOSURE_VERSION,
 } from "@drts/contracts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import ts from "typescript";
+import { describe, expect, it, vi } from "vitest";
+import { ApiRequestError } from "../../../apps/api/src/common/api-envelope";
+import { AUTH_SCOPE_PRESETS } from "../../../apps/api/src/common/auth/auth.constants";
+import type { BootstrapRequestIdentity } from "../../../apps/api/src/common/auth/auth.types";
+import { JwtAuthService } from "../../../apps/api/src/common/auth/jwt-auth.service";
+import { AuthController } from "../../../apps/api/src/modules/auth/auth.controller";
+import { IdentityController } from "../../../apps/api/src/modules/identity/identity.controller";
+import { IdentityRepository } from "../../../apps/api/src/modules/identity/identity.repository";
 import {
   cancellationResults,
   runFourStageOwnedCancellations,
@@ -15,13 +23,25 @@ import {
   Evidence,
   JourneyFailure,
   NativeTransport,
+  camelWire,
   object,
   persistPrivateJson,
+  records,
+  requireFact,
   terminalizeOwnOrder,
+  text,
   type CallOptions,
   type CallResult,
   type ObjectData,
+  type Role,
 } from "../../e2e/owned-referral-business-journey/protocol";
+import {
+  R14_ALL_STAGE_A_DOC_TYPES,
+  R14_DRIVER_DOC_TYPES,
+  buildR14StageAProjection,
+  type R14ExpectedContext,
+  type R14StageADocumentFact,
+} from "../../e2e/owned-referral-business-journey/r14-approved-renewal";
 import {
   RunFinalizer,
   cancellationCleanupNeeded,
@@ -54,7 +74,6 @@ type Harness = {
   facts: () => Promise<Record<string, unknown>>;
   artifact: (name: string) => Promise<Record<string, unknown>>;
 };
-
 
 /**
  * Budget for tests whose first step must start and then run out of budget
@@ -1650,5 +1669,956 @@ describe("R08 original finalizer custody and Playwright request lease", () => {
       "business-checkpoint-not-durable",
     );
     expect(JSON.stringify(await h.facts())).not.toContain(TOKEN);
+  });
+});
+
+describe("owned Referral session cleanup and Stage A isolation (52476144230/1)", () => {
+  type BoundReferralSessionIdentity = Readonly<{
+    sessionId: string;
+    principalId: string;
+    actorId: string;
+    actorType: "referral_passenger";
+    realm: "partner";
+    tenantId: string | null;
+    partnerId: string | null;
+  }>;
+
+  type ActualRevokeFn = (ports: {
+    bound: BoundReferralSessionIdentity | undefined;
+    sessionId: string;
+    adminSessionId: string | undefined;
+    csrfToken: string;
+    txCall: (
+      role: Role,
+      path: string,
+      options?: CallOptions,
+    ) => Promise<CallResult>;
+    evidence: Evidence;
+    now?: () => number;
+  }) => Promise<"self-revoked" | "expired-identity-revoked">;
+
+  async function extractActualRevokeOwnReferralSession(): Promise<ActualRevokeFn> {
+    const specText = await readFile(
+      new URL(
+        "../../e2e/owned-referral-business-journey/owned-business.spec.ts",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    const source = ts.createSourceFile(
+      "owned-business.spec.ts",
+      specText,
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    const decl = source.statements.find(
+      (node): node is ts.FunctionDeclaration =>
+        ts.isFunctionDeclaration(node) &&
+        node.name?.text === "revokeOwnReferralSession",
+    );
+    if (!decl) {
+      throw new Error(
+        "revokeOwnReferralSession missing in owned-business.spec.ts",
+      );
+    }
+    const { outputText } = ts.transpileModule(decl.getText(source), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    });
+    return new Function(
+      "object",
+      "records",
+      "requireFact",
+      "text",
+      `${outputText}\nreturn revokeOwnReferralSession;`,
+    )(object, records, requireFact, text) as ActualRevokeFn;
+  }
+
+  async function extractActualJourneyEvidence(
+    bindings: Record<string, unknown>,
+  ) {
+    const specText = await readFile(
+      new URL(
+        "../../e2e/owned-referral-business-journey/owned-business.spec.ts",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    const source = ts.createSourceFile(
+      "owned-business.spec.ts",
+      specText,
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    let fnText = "";
+    const visit = (node: ts.Node) => {
+      if (
+        !fnText &&
+        ts.isFunctionDeclaration(node) &&
+        node.name?.text === "journeyEvidence"
+      ) {
+        fnText = node.getText(source);
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    if (!fnText) {
+      throw new Error("journeyEvidence missing in owned-business.spec.ts");
+    }
+    const { outputText } = ts.transpileModule(fnText, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    });
+    const keys = Object.keys(bindings);
+    return new Function(...keys, `${outputText}\nreturn journeyEvidence;`)(
+      ...keys.map((k) => bindings[k]),
+    ) as (summary: Record<string, unknown>) => Record<string, unknown>;
+  }
+
+  const sha256 = (value: string) =>
+    createHash("sha256").update(value).digest("hex");
+
+  async function createRealAuthHarness(options?: {
+    referralExpiresIn?: "15m" | "1s";
+  }) {
+    vi.stubEnv("JWT_SECRET", "synthetic-test-jwt-secret-for-dev7-cleanup-only");
+    vi.stubEnv("JWT_ISSUER", "drts-test-issuer");
+    vi.stubEnv("JWT_AUDIENCE", "drts-test-audience");
+
+    const repository = new IdentityRepository();
+    const jwt = new JwtAuthService(repository);
+    const authController = new AuthController(
+      jwt,
+      {} as never,
+      {} as never,
+      undefined,
+      undefined,
+      undefined,
+      repository,
+    );
+    const identityController = new IdentityController(repository);
+
+    const { principal, membership } =
+      await repository.ensureDefaultPlatformAccount();
+    const bindings = await repository.findRoleBindingsByMembershipId(
+      membership.membershipId,
+    );
+    const adminTokenVersion = Math.max(
+      Date.parse(principal.updatedAt),
+      Date.parse(membership.updatedAt),
+      ...bindings.map((binding) => Date.parse(binding.updatedAt)),
+    );
+
+    const adminIssued = await jwt.issueSessionToken(
+      {
+        authMode: "jwt_bearer",
+        actorType: "platform_admin",
+        actorId: principal.principalId,
+        principalId: principal.principalId,
+        membershipId: membership.membershipId,
+        subject: principal.principalId,
+        realm: "platform",
+        tenantId: null,
+        roleFamilies: ["platform"],
+        roles: ["platform_admin"],
+        scopes: [...AUTH_SCOPE_PRESETS.platform_admin],
+        requestId: null,
+      },
+      {
+        expiresIn: "8h",
+        principalId: principal.principalId,
+        membershipId: membership.membershipId,
+        subject: principal.principalId,
+        ensurePrincipal: false,
+        tokenVersion: adminTokenVersion,
+        amr: ["dev_mfa_waived"],
+        acr: "aal1",
+      },
+    );
+
+    const referralPassengerId = "pax_synthetic_dev7_001";
+    const referralTenantId = "tenant-demo-001";
+    const referralPartnerId = "partner_synthetic_dev7_001";
+    const referralIssued = await jwt.issueSessionToken(
+      {
+        authMode: "jwt_bearer",
+        actorType: "referral_passenger",
+        actorId: referralPassengerId,
+        principalId: referralPassengerId,
+        subject: referralPassengerId,
+        realm: "partner",
+        tenantId: referralTenantId,
+        partnerId: referralPartnerId,
+        partnerProgramId: "prog_synthetic_dev7_001",
+        partnerEntrySlug: "yuhe-residence",
+        drtsPassengerId: referralPassengerId,
+        roleFamilies: ["partner"],
+        roles: ["referral_passenger"],
+        scopes: ["partner:book"],
+        requestId: null,
+      },
+      {
+        expiresIn: options?.referralExpiresIn ?? "15m",
+        principalId: referralPassengerId,
+        subject: referralPassengerId,
+        ensurePrincipal: true,
+        amr: ["referral_handoff", "referral_consent"],
+        acr: "aal1",
+      },
+    );
+
+    const bound: BoundReferralSessionIdentity = Object.freeze({
+      sessionId: referralIssued.sessionId,
+      principalId: referralPassengerId,
+      actorId: referralPassengerId,
+      actorType: "referral_passenger",
+      realm: "partner",
+      tenantId: referralTenantId,
+      partnerId: referralPartnerId,
+    });
+
+    const tokens: Partial<Record<Role, string>> = {
+      api: adminIssued.token,
+      referralApi: referralIssued.token,
+    };
+
+    const calls: Array<{
+      role: Role;
+      method: string;
+      path: string;
+      status: number;
+    }> = [];
+
+    const verifyBearer = async (
+      role: Role,
+    ): Promise<BootstrapRequestIdentity | null> => {
+      const token = tokens[role];
+      if (!token) return null;
+      const payload = await jwt.verifyAccessToken(token);
+      if (!payload) return null;
+      return jwt.toRequestIdentity(payload);
+    };
+
+    const makeResponse = (
+      status: number,
+      payload: unknown,
+      expected: number[],
+      role: Role,
+      method: string,
+      path: string,
+      runtimeHeader = RUNTIME,
+    ): CallResult => {
+      calls.push({ role, method, path, status });
+      const normalized = camelWire(JSON.parse(JSON.stringify(payload)));
+      if (!expected.includes(status)) {
+        const err =
+          normalized && typeof normalized === "object"
+            ? (normalized as ObjectData).error
+            : null;
+        const code =
+          err && typeof err === "object"
+            ? ((err as ObjectData).code as string | undefined)
+            : undefined;
+        throw new JourneyFailure(`${role}:request`, status, code);
+      }
+      requireFact(runtimeHeader === RUNTIME, `${role}:runtime SHA mismatch`);
+      const data = status >= 400 ? normalized : object(normalized).data;
+      return {
+        status,
+        data,
+        headers: new Headers({
+          "x-drts-candidate-sha": runtimeHeader,
+          date: new Date().toUTCString(),
+        }),
+        bytes: Buffer.from(JSON.stringify(payload)),
+      };
+    };
+
+    const txCall = async (
+      role: Role,
+      rawPath: string,
+      callOptions: CallOptions = {},
+    ): Promise<CallResult> => {
+      const method = (callOptions.method ?? "GET").toUpperCase();
+      const expected = callOptions.expected ?? [200, 201];
+      const url = new URL(rawPath, "https://api.example.test");
+      const identity = await verifyBearer(role);
+
+      try {
+        if (method === "GET" && url.pathname === "/api/auth/session") {
+          if (!identity) {
+            throw new ApiRequestError(
+              401,
+              "JWT_INVALID",
+              "Bearer token is invalid or expired.",
+            );
+          }
+          const body = authController.getAuthSession(identity, "req-session");
+          return makeResponse(200, body, expected, role, method, url.pathname);
+        }
+        if (method === "POST" && url.pathname === "/api/auth/sessions/revoke") {
+          if (!identity) {
+            throw new ApiRequestError(
+              401,
+              "JWT_INVALID",
+              "Bearer token is invalid or expired.",
+            );
+          }
+          const body = await authController.revokeSessionSelf(
+            identity,
+            (callOptions.body as { sessionId?: string }) ?? {},
+            "req-self-revoke",
+          );
+          return makeResponse(200, body, expected, role, method, url.pathname);
+        }
+        if (method === "GET" && url.pathname === "/api/identity/sessions") {
+          const principalIdParam = url.searchParams.get("principalId");
+          const realmParam = url.searchParams.get("realm");
+          const includeRevokedParam = url.searchParams.get("includeRevoked");
+          const body = await identityController.listAdminSessions(
+            identity,
+            {
+              ...(principalIdParam !== null
+                ? { principalId: principalIdParam }
+                : {}),
+              ...(realmParam !== null ? { realm: realmParam } : {}),
+              ...(includeRevokedParam !== null
+                ? { includeRevoked: includeRevokedParam }
+                : {}),
+            },
+            "req-list-sessions",
+          );
+          return makeResponse(200, body, expected, role, method, url.pathname);
+        }
+        const adminRevokeMatch = url.pathname.match(
+          /^\/api\/identity\/sessions\/([^/]+)\/revoke$/,
+        );
+        if (method === "POST" && adminRevokeMatch) {
+          const sid = decodeURIComponent(adminRevokeMatch[1]!);
+          const body = await identityController.revokeAdminSession(
+            identity,
+            sid,
+            (callOptions.body as { reason?: string }) ?? {},
+            {
+              headers: { ...(callOptions.headers ?? {}) },
+            },
+            "req-admin-revoke",
+          );
+          return makeResponse(200, body, expected, role, method, url.pathname);
+        }
+      } catch (error) {
+        if (error instanceof ApiRequestError) {
+          return makeResponse(
+            error.getStatus(),
+            error.getResponse(),
+            expected,
+            role,
+            method,
+            url.pathname,
+          );
+        }
+        throw error;
+      }
+      throw new Error(`Unexpected test route: ${method} ${url.pathname}`);
+    };
+
+    return {
+      repository,
+      jwt,
+      adminIssued,
+      referralIssued,
+      bound,
+      calls,
+      txCall,
+    };
+  }
+
+  function makeTenSteps(
+    overrides: Partial<Record<string, "cleaned" | "failed">> = {},
+  ) {
+    const names = [
+      "own-R08-callcenter-normal-terminalization",
+      "second-own-driver-offline",
+      "second-own-binding-revoked-by-second-driver",
+      "own-synthetic-driver-offline",
+      "own-Driver-binding-revoked",
+      "own-Fleet-session-key-entry-cleanup",
+      "own-Referral-session-self-revoked",
+      "own-Ops-session-self-revoked",
+      "own-Admin-session-revoked",
+      "browser-context-closed",
+    ];
+    return names.map((stage) => ({
+      stage,
+      outcome: overrides[stage] ?? "cleaned",
+    }));
+  }
+
+  function makeStageADraftFixture(nonce: string) {
+    const approvedUtcDate = "2026-12-29";
+    const renewedUntil = "2027-06-30";
+    const driverId = "drv_synthetic_dev7_001";
+    const vehicleId = "veh_synthetic_dev7_001";
+    const driverSubmissionId = "sub_driver_dev7_001";
+    const vehicleSubmissionId = "sub_vehicle_dev7_001";
+    const docs: R14StageADocumentFact[] = R14_ALL_STAGE_A_DOC_TYPES.map(
+      (documentType, index) => {
+        const digest = sha256(`dev7-stage-a-doc-${index + 1}-${documentType}`);
+        return {
+          documentId: `doc_dev7_${index + 1}_${documentType}`,
+          submissionId: R14_DRIVER_DOC_TYPES.includes(documentType)
+            ? driverSubmissionId
+            : vehicleSubmissionId,
+          documentType,
+          effectiveFrom: "2026-11-21",
+          effectiveUntil: approvedUtcDate,
+          sha256: digest,
+          readbackSha256: digest,
+          scanState: "clean",
+          bytes: 248,
+          reviewStatus: "approved",
+        };
+      },
+    );
+    const expectedContext: R14ExpectedContext = {
+      definitionSha: DEFINITION,
+      runtimeSha: RUNTIME,
+      currentUtcDate: "2026-12-29",
+      entrySlug: "yuhe-residence",
+      subject: "referral-demo-yuhe-residence",
+      fleetPartnerId: "fleet-demo-001",
+      tenantId: "tenant-demo-001",
+    };
+    const draft = {
+      definitionSha: DEFINITION,
+      runtimeSha: RUNTIME,
+      entrySlug: "yuhe-residence",
+      subject: "referral-demo-yuhe-residence",
+      fleetPartnerId: "fleet-demo-001",
+      tenantId: "tenant-demo-001",
+      nonce,
+      approvedUtcDate,
+      driverId,
+      vehicleId,
+      plateNo: "SIM-DEV701",
+      driverSubmissionId,
+      vehicleSubmissionId,
+      canonicalContractId: "cnt_dev7_001",
+      canonicalPolicyId: "pol_dev7_001",
+      contractEndAt: `${approvedUtcDate}T23:59:59.000Z`,
+      policyEndAt: `${approvedUtcDate}T23:59:59.000Z`,
+      professionalDriverLicenseExpiry: approvedUtcDate,
+      taxiDriverRegistrationExpiry: approvedUtcDate,
+      exclusivityEffectiveEnd: `${renewedUntil}T23:59:59.000Z`,
+      documents: docs,
+      approvals: {
+        driver: {
+          submissionId: driverSubmissionId,
+          status: "approved" as const,
+          submittedBy: "key_fleet_dev7_001",
+          reviewedBy: "principal_platform_admin_default",
+          approvedAt: `${approvedUtcDate}T10:15:00.000Z`,
+          revisionNo: 4,
+        },
+        vehicle: {
+          submissionId: vehicleSubmissionId,
+          status: "approved" as const,
+          submittedBy: "key_fleet_dev7_001",
+          reviewedBy: "principal_platform_admin_default",
+          approvedAt: `${approvedUtcDate}T10:16:00.000Z`,
+          revisionNo: 5,
+          sourceContractSubmissionId: vehicleSubmissionId,
+          sourcePolicySubmissionId: vehicleSubmissionId,
+        },
+      },
+    };
+    return { draft, expectedContext };
+  }
+
+  it("reproduces 52476144230/1 causality: a real 15m referral JWT expires and breaks the old single-step revoke with 401 JWT_INVALID", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-29T07:51:07.000Z"));
+      const real = await createRealAuthHarness({ referralExpiresIn: "15m" });
+      // Advance past the 15m PARTNER_INGRESS_HANDOFF_EXPIRES_IN (simulating the 52476144230/1 15.6m run).
+      vi.setSystemTime(new Date("2026-12-29T08:08:22.000Z"));
+      await expect(
+        real.txCall("referralApi", "/api/auth/sessions/revoke", {
+          method: "POST",
+          body: { sessionId: real.bound.sessionId },
+        }),
+      ).rejects.toMatchObject({
+        stage: "referralApi:request",
+        status: 401,
+        code: "JWT_INVALID",
+      });
+      // Durable session in IdentityRepository is still active (never revoked).
+      const stored = await real.repository.getSession(real.bound.sessionId);
+      expect(stored?.status).toBe("active");
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("short-run (<15m): revokes active Referral session via AuthController.revokeSessionSelf with zero admin calls", async () => {
+    const revokeOwnReferralSession =
+      await extractActualRevokeOwnReferralSession();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-29T07:51:07.000Z"));
+      const real = await createRealAuthHarness({ referralExpiresIn: "15m" });
+      vi.setSystemTime(new Date("2026-12-29T07:55:00.000Z"));
+      const evidence = new Evidence();
+      const outcome = await revokeOwnReferralSession({
+        bound: real.bound,
+        sessionId: real.bound.sessionId,
+        adminSessionId: real.adminIssued.sessionId,
+        csrfToken: "owned-referral-test-csrf-nonce",
+        txCall: real.txCall,
+        evidence,
+      });
+      expect(outcome).toBe("self-revoked");
+      expect(
+        real.calls.some((c) => c.path.startsWith("/api/identity/sessions")),
+      ).toBe(false);
+      expect(
+        (await real.repository.getSession(real.bound.sessionId))?.status,
+      ).toBe("revoked");
+      await expect(
+        real.txCall("referralApi", "/api/auth/session", { expected: [200] }),
+      ).rejects.toMatchObject({ status: 401 });
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("long-run (>15m): confirms exact bound identity and expiry before revoking via IdentityController and verifies inactive readback", async () => {
+    const revokeOwnReferralSession =
+      await extractActualRevokeOwnReferralSession();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-29T07:51:07.000Z"));
+      const real = await createRealAuthHarness({ referralExpiresIn: "15m" });
+      vi.setSystemTime(new Date("2026-12-29T08:08:22.000Z"));
+      const evidence = new Evidence();
+      const outcome = await revokeOwnReferralSession({
+        bound: real.bound,
+        sessionId: real.bound.sessionId,
+        adminSessionId: real.adminIssued.sessionId,
+        csrfToken: "owned-referral-test-csrf-nonce",
+        txCall: real.txCall,
+        evidence,
+      });
+      expect(outcome).toBe("expired-identity-revoked");
+      expect(
+        real.calls.map((c) => `${c.role}:${c.method}:${c.path}:${c.status}`),
+      ).toEqual([
+        "referralApi:POST:/api/auth/sessions/revoke:401",
+        "api:GET:/api/identity/sessions:200",
+        `api:POST:/api/identity/sessions/${encodeURIComponent(real.bound.sessionId)}/revoke:200`,
+        "referralApi:GET:/api/auth/session:401",
+      ]);
+      expect(
+        (await real.repository.getSession(real.bound.sessionId))?.status,
+      ).toBe("revoked");
+      expect(evidence.events).toContainEqual({
+        stage: "own-Referral-session-expiry-confirmed-and-revoked",
+        result: "observed",
+      });
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("fails closed on every unconfirmed 401, denial, and identity mismatch", async () => {
+    const revokeOwnReferralSession =
+      await extractActualRevokeOwnReferralSession();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-29T07:51:07.000Z"));
+      const cases: Array<{
+        name: string;
+        expectedError: string | RegExp;
+        run: (
+          real: Awaited<ReturnType<typeof createRealAuthHarness>>,
+        ) => Promise<unknown>;
+      }> = [
+        {
+          name: "401 while durable session is still active and non-expired",
+          expectedError: "own-referral-401-unconfirmed-not-expired",
+          run: async (real) => {
+            // Do not advance clock past 15m; force a 401 JWT_INVALID on self-revoke.
+            return revokeOwnReferralSession({
+              bound: real.bound,
+              sessionId: real.bound.sessionId,
+              adminSessionId: real.adminIssued.sessionId,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: async (role, path, options) => {
+                if (path === "/api/auth/sessions/revoke") {
+                  return {
+                    status: 401,
+                    data: { ok: false, error: { code: "JWT_INVALID" } },
+                    headers: new Headers({ "x-drts-candidate-sha": RUNTIME }),
+                    bytes: Buffer.from("{}"),
+                  };
+                }
+                return real.txCall(role, path, options);
+              },
+            });
+          },
+        },
+        {
+          name: "401 when durable session is missing from inventory",
+          expectedError: "own-referral-session-inventory-exact-match-required",
+          run: async (real) => {
+            vi.setSystemTime(new Date("2026-12-29T08:08:22.000Z"));
+            return revokeOwnReferralSession({
+              bound: real.bound,
+              sessionId: real.bound.sessionId,
+              adminSessionId: real.adminIssued.sessionId,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: async (role, path, options) => {
+                if (path.startsWith("/api/identity/sessions?")) {
+                  return {
+                    status: 200,
+                    data: [],
+                    headers: new Headers({
+                      "x-drts-candidate-sha": RUNTIME,
+                      date: new Date().toUTCString(),
+                    }),
+                    bytes: Buffer.from("[]"),
+                  };
+                }
+                return real.txCall(role, path, options);
+              },
+            });
+          },
+        },
+        {
+          name: "401 when durable session was prematurely already revoked",
+          expectedError: "own-referral-401-unconfirmed-not-expired",
+          run: async (real) => {
+            await real.repository.revokeSession(
+              real.bound.sessionId,
+              "unexpected_external_revoke",
+            );
+            vi.setSystemTime(new Date("2026-12-29T08:08:22.000Z"));
+            return revokeOwnReferralSession({
+              bound: real.bound,
+              sessionId: real.bound.sessionId,
+              adminSessionId: real.adminIssued.sessionId,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: real.txCall,
+            });
+          },
+        },
+        {
+          name: "401 with unexpected non-expiry error code",
+          expectedError: "own-referral-401-requires-expired-jwt-code",
+          run: async (real) => {
+            vi.setSystemTime(new Date("2026-12-29T08:08:22.000Z"));
+            return revokeOwnReferralSession({
+              bound: real.bound,
+              sessionId: real.bound.sessionId,
+              adminSessionId: real.adminIssued.sessionId,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: async (role, path, options) => {
+                if (path === "/api/auth/sessions/revoke") {
+                  return {
+                    status: 401,
+                    data: { ok: false, error: { code: "UNAUTHORIZED" } },
+                    headers: new Headers({ "x-drts-candidate-sha": RUNTIME }),
+                    bytes: Buffer.from("{}"),
+                  };
+                }
+                return real.txCall(role, path, options);
+              },
+            });
+          },
+        },
+        {
+          name: "401 when adminSessionId is absent",
+          expectedError: "own-referral-401-requires-active-admin-authority",
+          run: async (real) => {
+            vi.setSystemTime(new Date("2026-12-29T08:08:22.000Z"));
+            return revokeOwnReferralSession({
+              bound: real.bound,
+              sessionId: real.bound.sessionId,
+              adminSessionId: undefined,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: real.txCall,
+            });
+          },
+        },
+        {
+          name: "403 denial on self-revoke",
+          expectedError: /referralApi:request: HTTP 403/,
+          run: async (real) =>
+            revokeOwnReferralSession({
+              bound: real.bound,
+              sessionId: real.bound.sessionId,
+              adminSessionId: real.adminIssued.sessionId,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: async () => {
+                throw new JourneyFailure(
+                  "referralApi:request",
+                  403,
+                  "FORBIDDEN",
+                );
+              },
+            }),
+        },
+        {
+          name: "self-revoke receipt sessionId mismatch",
+          expectedError: "own-referral-self-revoke-receipt-required",
+          run: async (real) =>
+            revokeOwnReferralSession({
+              bound: real.bound,
+              sessionId: real.bound.sessionId,
+              adminSessionId: real.adminIssued.sessionId,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: async (role, path, options) => {
+                if (path === "/api/auth/sessions/revoke") {
+                  return {
+                    status: 200,
+                    data: {
+                      revoked: true,
+                      sessionId: "sid_foreign_mismatch",
+                      status: "revoked",
+                    },
+                    headers: new Headers({ "x-drts-candidate-sha": RUNTIME }),
+                    bytes: Buffer.from("{}"),
+                  };
+                }
+                return real.txCall(role, path, options);
+              },
+            }),
+        },
+        {
+          name: "inventory identity mismatch (tenantId)",
+          expectedError: "own-referral-session-inventory-identity-binding",
+          run: async (real) => {
+            vi.setSystemTime(new Date("2026-12-29T08:08:22.000Z"));
+            return revokeOwnReferralSession({
+              bound: real.bound,
+              sessionId: real.bound.sessionId,
+              adminSessionId: real.adminIssued.sessionId,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: async (role, path, options) => {
+                const res = await real.txCall(role, path, options);
+                if (path.startsWith("/api/identity/sessions?")) {
+                  const rows = records(res.data).map((row) => ({
+                    ...row,
+                    tenantId: "tenant-foreign-999",
+                  }));
+                  return { ...res, data: rows };
+                }
+                return res;
+              },
+            });
+          },
+        },
+        {
+          name: "admin-revoke receipt mismatch (principalId)",
+          expectedError: "own-referral-expired-session-revocation-receipt",
+          run: async (real) => {
+            vi.setSystemTime(new Date("2026-12-29T08:08:22.000Z"));
+            return revokeOwnReferralSession({
+              bound: real.bound,
+              sessionId: real.bound.sessionId,
+              adminSessionId: real.adminIssued.sessionId,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: async (role, path, options) => {
+                const res = await real.txCall(role, path, options);
+                if (path.endsWith("/revoke") && role === "api") {
+                  const body = object(res.data);
+                  return {
+                    ...res,
+                    data: {
+                      ...body,
+                      session: {
+                        ...object(body.session),
+                        principalId: "pax_foreign_mismatch",
+                      },
+                    },
+                  };
+                }
+                return res;
+              },
+            });
+          },
+        },
+        {
+          name: "session still active after revocation",
+          expectedError:
+            "own Referral session inactive after expired-session revocation",
+          run: async (real) => {
+            vi.setSystemTime(new Date("2026-12-29T08:08:22.000Z"));
+            return revokeOwnReferralSession({
+              bound: real.bound,
+              sessionId: real.bound.sessionId,
+              adminSessionId: real.adminIssued.sessionId,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: async (role, path, options) => {
+                if (role === "referralApi" && path === "/api/auth/session") {
+                  return {
+                    status: 200,
+                    data: { active: true },
+                    headers: new Headers({ "x-drts-candidate-sha": RUNTIME }),
+                    bytes: Buffer.from("{}"),
+                  };
+                }
+                return real.txCall(role, path, options);
+              },
+            });
+          },
+        },
+        {
+          name: "missing bound referral identity",
+          expectedError: "own-referral-session-bound-identity-required",
+          run: async (real) =>
+            revokeOwnReferralSession({
+              bound: undefined,
+              sessionId: real.bound.sessionId,
+              adminSessionId: real.adminIssued.sessionId,
+              csrfToken: "csrf-nonce",
+              evidence: new Evidence(),
+              txCall: real.txCall,
+            }),
+        },
+      ];
+
+      for (const tc of cases) {
+        vi.setSystemTime(new Date("2026-12-29T07:51:07.000Z"));
+        const real = await createRealAuthHarness({ referralExpiresIn: "15m" });
+        await expect(tc.run(real), tc.name).rejects.toThrow(tc.expectedError);
+      }
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("emits r14StageA only on normal FULL with 10/10 cleaned steps and suppresses it on failure or recovery-only", async () => {
+    const nonce = "owned-referral-dev7-nonce";
+    const { draft, expectedContext } = makeStageADraftFixture(nonce);
+
+    const buildFor = async (opts: {
+      recoveryOnly?: boolean;
+      completed?: boolean;
+      wholeRunPassed?: boolean;
+      cleanupErrors?: string[];
+      steps?: Array<{ stage: string; outcome: string }>;
+    }) => {
+      const journeyEvidence = await extractActualJourneyEvidence({
+        definition: DEFINITION,
+        runtime: RUNTIME,
+        nonce,
+        ENTRY: "yuhe-residence",
+        SUBJECT: "referral-demo-yuhe-residence",
+        RECOVERY_ONLY: opts.recoveryOnly ?? false,
+        exactSevenState: undefined,
+        retainedRecovery: {
+          originalRun: 1,
+          orderId: "ord-retained",
+          quoteId: "q-retained",
+          bodySha256: "a".repeat(64),
+        },
+        orderId: "ord-main",
+        recoveryResolved: Boolean(opts.recoveryOnly),
+        recoveryResult: opts.recoveryOnly ? { status: "cancelled" } : undefined,
+        completed: opts.completed ?? true,
+        cleanupErrors: opts.cleanupErrors ?? [],
+        bookingState: { journal: undefined },
+        browserRatingState: { current: undefined },
+        uiMutationAttempts: [],
+        r08Run: undefined,
+        r14Manifest: { decision: "stageA" },
+        r14StageADraft: draft,
+        r14ExpectedContext: expectedContext,
+        extraSupply: {
+          driverId: "drv_second_001",
+          vehicleId: "veh_second_001",
+        },
+        buildR14StageAProjection,
+        r14StageB: undefined,
+        LOW_RATING_MATRIX_SCOPE: "scope",
+        lowRatings: [],
+        evidence: new Evidence(),
+        cancellations: [],
+        displayObservations: undefined,
+        dailyReportDownloads: undefined,
+        sixMonthOperationsDownloads: undefined,
+        supplementalReports: [],
+      });
+      return journeyEvidence({
+        status: "finalized",
+        wholeRunPassed: opts.wholeRunPassed ?? true,
+        steps: opts.steps ?? makeTenSteps(),
+      });
+    };
+
+    // 1. Normal FULL with 10/10 cleaned steps produces valid r14StageA.
+    const valid = await buildFor({});
+    expect(valid.completed).toBe(true);
+    expect(valid.r14StageA).toMatchObject({
+      stage: "stageA",
+      driverId: draft.driverId,
+      vehicleId: draft.vehicleId,
+      nonce,
+    });
+
+    // 2. Cleanup failure (9/10, Referral failed) yields completed: false and r14StageA: null.
+    const referralFailed = await buildFor({
+      wholeRunPassed: false,
+      cleanupErrors: ["own-Referral-session-self-revoked"],
+      steps: makeTenSteps({ "own-Referral-session-self-revoked": "failed" }),
+    });
+    expect(referralFailed.completed).toBe(false);
+    expect(referralFailed.r14StageA).toBeNull();
+
+    // 3. Even if caller passed wholeRunPassed: true, an uncleaned Referral/Ops/Admin/browser step suppresses r14StageA.
+    for (const stage of [
+      "own-Referral-session-self-revoked",
+      "own-Ops-session-self-revoked",
+      "own-Admin-session-revoked",
+      "browser-context-closed",
+    ]) {
+      const missingStep = await buildFor({
+        wholeRunPassed: true,
+        cleanupErrors: [],
+        steps: makeTenSteps({ [stage]: "failed" }),
+      });
+      expect(missingStep.r14StageA, stage).toBeNull();
+    }
+
+    // 4. Delayed daily-report failure (wholeRunPassed: false) suppresses r14StageA.
+    const reportFailed = await buildFor({
+      wholeRunPassed: false,
+      completed: false,
+    });
+    expect(reportFailed.completed).toBe(false);
+    expect(reportFailed.r14StageA).toBeNull();
+
+    // 5. Recovery-only mode suppresses completed and r14StageA even with 10/10 cleaned steps.
+    const recovery = await buildFor({
+      recoveryOnly: true,
+      wholeRunPassed: true,
+      completed: true,
+    });
+    expect(recovery.completed).toBe(false);
+    expect(recovery.r14StageA).toBeNull();
   });
 });
