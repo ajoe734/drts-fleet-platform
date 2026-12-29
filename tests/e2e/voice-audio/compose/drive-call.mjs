@@ -2534,10 +2534,9 @@ async function runTriggerDialog({
   const wait = (read, code, ms) =>
     waitFor(
       () => {
-        requireCheck(
-          !current.gap && !peer?.state.failed && !failed,
-          "trigger_interrupted",
-        );
+        requireCheck(!current.gap, "trigger_ari_gap");
+        requireCheck(!peer?.state.failed, "trigger_peer_failed");
+        requireCheck(!failed, "trigger_interrupted");
         dialog.healthy();
         return read();
       },

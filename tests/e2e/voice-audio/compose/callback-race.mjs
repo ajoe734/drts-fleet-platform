@@ -623,6 +623,23 @@ export async function callbackAdapter({ run, modules, current, race }) {
         15000,
       );
       const winner = race === "callback_first";
+      if (winner) {
+        const delivered = await wait(
+          () =>
+            peer.state.notes.find(
+              (note) =>
+                note.session === session &&
+                note.type === "result" &&
+                note.call?.name === "respond_to_confirmation",
+            ),
+          "trigger_callback_undelivered",
+        );
+        check(
+          delivered.output.outcome === "ok" &&
+            delivered.output.data?.callback_ref === receipt.task_id,
+          "trigger_callback_result_drift",
+        );
+      }
       await wait(
         () =>
           winner
