@@ -112,13 +112,33 @@ function synthesizeDeterministicToneUlaw(seedIndex, durationMs = 600) {
  * with ZERO network or paid TTS calls. Intended only for offline tests and
  * dry-run verification.
  */
-export function generateOfflineFixtureAudioPack(dirPath) {
+export function generateOfflineFixtureAudioPack(
+  dirPath,
+  { booking = false } = {},
+) {
   mkdirSync(dirPath, { recursive: true });
   const entries = [];
   for (let i = 0; i < REQUIRED_UTTERANCE_IDS.length; i += 1) {
     const utteranceId = REQUIRED_UTTERANCE_IDS[i];
     const fileName = `${utteranceId}.ulaw`;
     const bytes = synthesizeDeterministicToneUlaw(i, 400 + (i % 3) * 100);
+    if (
+      booking &&
+      ["UTT_S1_CONFIRM", "UTT_S2_CONFIRM_CANCEL"].includes(utteranceId)
+    ) {
+      // A short onset shared with the fake prompt (possible echo), then
+      // distinct speech with a soft ending that needs a measured line floor.
+      for (let j = 0; j < 3 * ULAW_FRAME_BYTES; j++) {
+        bytes[j] = linearToUlawByte(
+          10_000 * Math.sin((2 * Math.PI * 440 * j) / 8000),
+        );
+      }
+      for (let j = bytes.length - 2 * ULAW_FRAME_BYTES; j < bytes.length; j++) {
+        bytes[j] = linearToUlawByte(
+          240 * Math.sin((2 * Math.PI * 680 * j) / 8000),
+        );
+      }
+    }
     writeFileSync(path.join(dirPath, fileName), bytes);
     entries.push({
       utterance_id: utteranceId,

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { upgradeLoopbackWebSocket } from "../voice-d2-live-provider/loopback-ws.mjs";
 import { computeOrdersSnapshotSha256 } from "./live-driver.mjs";
+import { bookingProtocol, executeBookingTool } from "./offline-booking.mjs";
 
 function makeAudiblePcm16Base64(sampleRateHz = 24000, durationMs = 200) {
   const sampleCount = Math.floor((sampleRateHz * durationMs) / 1000);
@@ -48,6 +49,7 @@ function makeMinimalWavBase64(sampleRateHz = 8000, durationMs = 100) {
  */
 export async function startLocalFakeVoiceApiServer({
   googleDestinationsEnabled = false,
+  booking = false,
 } = {}) {
   let orders = [];
   let killSwitchEnabled = false;
@@ -194,6 +196,22 @@ export async function startLocalFakeVoiceApiServer({
         const sessionId = decodeURIComponent(sessionMatch[1]);
         const sub = sessionMatch[2] ?? "";
         const session = sessions.get(sessionId);
+        const sessionView = () => ({
+          voiceSessionId: session.voiceSessionId,
+          resourceScopeId: session.resourceScopeId,
+          providerAccountId: session.providerAccountId,
+          routeProfileVersion: session.routeProfileVersion,
+          leaseEpoch: session.leaseEpoch,
+          sessionVersion: session.sessionVersion,
+          controlOwner: "ai",
+          callId: session.callId,
+          dialogState: "collecting",
+          mediaState: "active",
+          inputEpoch: 1,
+          pendingInput: false,
+          lastAppliedControlSequence: 0,
+          state: "active",
+        });
 
         if (req.method === "GET" && sub === "") {
           if (!session) {
@@ -205,21 +223,7 @@ export async function startLocalFakeVoiceApiServer({
           res.end(
             JSON.stringify({
               data: {
-                session: {
-                  voiceSessionId: session.voiceSessionId,
-                  resourceScopeId: session.resourceScopeId,
-                  providerAccountId: session.providerAccountId,
-                  routeProfileVersion: session.routeProfileVersion,
-                  leaseEpoch: session.leaseEpoch,
-                  sessionVersion: session.sessionVersion,
-                  controlOwner: "ai",
-                  dialogState: "active",
-                  mediaState: "attached",
-                  inputEpoch: 1,
-                  pendingInput: false,
-                  lastAppliedControlSequence: 0,
-                  state: "active",
-                },
+                session: sessionView(),
                 recordingContext: {
                   brandId: session.brandId,
                   callId: session.callId,
@@ -231,6 +235,11 @@ export async function startLocalFakeVoiceApiServer({
         }
 
         if (sub.endsWith("/tool-executions")) {
+          if (booking) {
+            const data = executeBookingTool(session, orders, body);
+            res.end(JSON.stringify({ data }));
+            return;
+          }
           const toolName = body?.toolCall?.name ?? body?.toolName ?? "unknown";
           res.statusCode = 200;
           res.end(
@@ -248,6 +257,15 @@ export async function startLocalFakeVoiceApiServer({
         }
 
         if (sub.endsWith("/readback-completed")) {
+          if (booking) {
+            const confirmationId = sub.split("/").at(-2);
+            const armed = session.proposal?.id === confirmationId;
+            if (armed) session.proposal.armed = body;
+            res.end(
+              JSON.stringify({ data: { ...body, confirmationId, armed } }),
+            );
+            return;
+          }
           res.statusCode = 200;
           res.end(
             JSON.stringify({
@@ -283,33 +301,34 @@ export async function startLocalFakeVoiceApiServer({
           return;
         }
 
+        if (sub.endsWith("/input-resolutions")) {
+          session.sessionVersion++;
+          res.end(JSON.stringify({ data: { session: sessionView() } }));
+          return;
+        }
         if (sub.endsWith("/dialogue-snapshot")) {
-          res.statusCode = 200;
+          if (req.method === "POST") {
+            session.snapshot = {
+              snapshotId: randomUUID(),
+              voiceSessionId: sessionId,
+              sessionVersion: session.sessionVersion,
+              inputEpoch: body.inputEpoch,
+              mediaEpoch: body.mediaEpoch,
+              turnId: body.turnId,
+              content: body.content,
+              retentionExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+            };
+          }
           res.end(
             JSON.stringify({
               data: {
-                snapshot: null,
-                version: 1,
-                session: {
-                  voiceSessionId: sessionId,
-                  resourceScopeId:
-                    session?.resourceScopeId ?? "scope-local-fake",
-                  routeProfileVersion: session?.routeProfileVersion ?? 1,
-                  leaseEpoch: session?.leaseEpoch ?? 1,
-                  sessionVersion: session?.sessionVersion ?? 1,
-                  controlOwner: "ai",
-                  dialogState: "active",
-                  mediaState: "attached",
-                  inputEpoch: 1,
-                  pendingInput: false,
-                  lastAppliedControlSequence: 0,
-                },
+                snapshot: session.snapshot ?? null,
+                session: sessionView(),
               },
             }),
           );
           return;
         }
-
         res.statusCode = 200;
         res.end(JSON.stringify({ data: { ok: true } }));
         return;
@@ -325,7 +344,7 @@ export async function startLocalFakeVoiceApiServer({
 
   return {
     baseUrl: `http://127.0.0.1:${port}/api`,
-    getOrdersSnapshot: () => [...orders],
+    getOrdersSnapshot: () => orders.map((o) => ({ ...o })),
     getRequestsReceived: () => requestsReceived,
     setGlobalKillSwitch: (active, description = "local_fake_kill_switch") => {
       killSwitchEnabled = Boolean(active);
@@ -350,8 +369,8 @@ export async function startLocalFakeVoiceApiServer({
 /**
  * Local loopback Google Cloud TTS fake server returning a valid WAV response.
  */
-export async function startLocalFakeTtsServer() {
-  const wavBase64 = makeMinimalWavBase64(8000, 100);
+export async function startLocalFakeTtsServer({ durationMs = 100 } = {}) {
+  const wavBase64 = makeMinimalWavBase64(8000, durationMs);
   let requestCount = 0;
   let totalChars = 0;
 
@@ -394,7 +413,11 @@ export async function startLocalFakeProviderWsServer({
   provider,
   mode = "normal",
 }) {
-  const audiblePcm24k = makeAudiblePcm16Base64(24000, 220);
+  const audiblePcm24k = makeAudiblePcm16Base64(
+    24000,
+    mode === "booking" ? 800 : 220,
+  );
+  const bookingStats = { responsesSent: 0, callerTurns: 0, decisions: 0 };
   let connectionsOpened = 0;
   let connectionsClosed = 0;
   let activeSockets = new Set();
@@ -517,6 +540,9 @@ export async function startLocalFakeProviderWsServer({
       );
     }
 
+    const script =
+      mode === "booking" &&
+      bookingProtocol(ws, provider, audiblePcm24k, bookingStats);
     ws.on("message", (raw) => {
       if (typeof raw !== "string") return;
       let msg;
@@ -526,6 +552,15 @@ export async function startLocalFakeProviderWsServer({
         return;
       }
 
+      if (script) {
+        if (
+          msg.type === "input_audio_buffer.append" ||
+          msg.realtimeInput?.audio
+        )
+          receivedAudioFrames++;
+        script(msg);
+        return;
+      }
       if (provider === "openai_realtime") {
         if (!sessionReady && msg.type === "session.update") {
           sessionReady = true;
@@ -586,6 +621,7 @@ export async function startLocalFakeProviderWsServer({
       activeConnections: activeSockets.size,
       receivedAudioFrames,
       responsesSent,
+      ...(mode === "booking" ? bookingStats : {}),
       requestedEndpoints: [...requestedEndpoints],
       allClosed: connectionsOpened > 0 && activeSockets.size === 0,
     }),
