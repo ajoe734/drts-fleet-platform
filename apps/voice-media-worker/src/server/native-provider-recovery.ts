@@ -78,6 +78,46 @@ function validRef(value: unknown): value is string {
   );
 }
 
+// Both session reads return the full VoiceSessionRecord. Require the fields
+// beyond the worker client's narrower type here, never default a missing one.
+function isOpeningSession(
+  session: Session & {
+    activeConfirmationId?: string | null;
+    lastResolvedInputEpoch?: number;
+    dialogueSnapshotFenceVersion?: number;
+    dialogueSnapshotHistoryUnavailableFloor?: number;
+    outcome?: string | null;
+    replyLanguagePreference?: string | null;
+  },
+) {
+  // V0086 starts at version 1. Before attach the PBX can apply the recording
+  // notice and its answer in order, each costing one control CAS. Both V0106
+  // writers must spend a separate resolveInput CAS before the first snapshot.
+  const sequence = session.lastAppliedControlSequence;
+  return (
+    validRef(session.voiceSessionId) &&
+    validRef(session.providerAccountId) &&
+    validRef(session.providerCallId) &&
+    session.leaseEpoch === 0 &&
+    session.controlOwner === "ai" &&
+    session.conversationMode === "active" &&
+    session.dialogState === "admitted" &&
+    ((sequence === 0 && session.mediaState === "connecting") ||
+      ((sequence === 1 || sequence === 2) && session.mediaState === "active")) &&
+    session.sessionVersion === 1 + sequence &&
+    session.inputEpoch === 0 &&
+    session.lastResolvedInputEpoch === 0 &&
+    session.pendingInput === false &&
+    session.commitStatus === "none" &&
+    session.confirmationState === "absent" &&
+    session.activeConfirmationId === null &&
+    session.outcome === null &&
+    session.replyLanguagePreference === null &&
+    session.dialogueSnapshotFenceVersion === 0 &&
+    session.dialogueSnapshotHistoryUnavailableFloor === 0
+  );
+}
+
 // Lookup hints only. These mirror newTaskSeed and deterministicRef in the
 // domain ports. The worker cannot issue a task, proposal or receipt. A change
 // to the allocation scheme must fail closed until the API proves the binding.
@@ -1312,6 +1352,7 @@ export class NativeProviderRecovery {
   private attempts = 0;
   private current: Attempt | undefined;
   private readonly admittedLeg: boolean;
+  private untouchedAdmission: boolean;
   private cancelledWaitVersion: number | undefined;
   private waitingRef: string | undefined;
   /** The session version at which an operator was seen taking over. */
@@ -1347,6 +1388,7 @@ export class NativeProviderRecovery {
     /** The callback is proven to have ended the wait. */
     private readonly waitReplaced: () => void = () => undefined,
   ) {
+    this.untouchedAdmission = isOpeningSession(binding);
     this.admittedLeg =
       binding.dialogState === "admitted" &&
       binding.mediaState === "connecting" &&
@@ -1358,6 +1400,10 @@ export class NativeProviderRecovery {
     callId: string,
     generation: number,
   ) {
+    // onDispatch runs for every tool, including the first location search
+    // without a task_ref, confirmations and reads that can reveal a receipt.
+    // Neither a lost reply nor a cleared pending lookup restores eligibility.
+    this.untouchedAdmission = false;
     if (call.name === "resolve_location") {
       const pendingLocation = this.tasks.locationUpdateLookup(
         this.binding.voiceSessionId,
@@ -1557,6 +1603,8 @@ export class NativeProviderRecovery {
     result: VoiceToolExecutionResult,
     waiting: boolean,
   ) {
+    // An executor can also return a result without invoking onDispatch.
+    this.untouchedAdmission = false;
     if (this.dispatched?.callId === callId) {
       // A transport failure on the current wire has no authoritative
       // outcome either. Do not let a subsequent prepare overwrite it.
@@ -1700,6 +1748,9 @@ export class NativeProviderRecovery {
 
   private verifySession(session: Session) {
     this.verifyBinding(session);
+    this.untouchedAdmission &&=
+      session.sessionVersion === this.binding.sessionVersion &&
+      isOpeningSession(session);
     const resumedAfterCancel =
       this.cancelledWaitVersion !== undefined &&
       session.sessionVersion > this.cancelledWaitVersion &&
@@ -1793,7 +1844,7 @@ export class NativeProviderRecovery {
         final.inputEpoch === session.inputEpoch &&
         final.lastAppliedControlSequence ===
           session.lastAppliedControlSequence &&
-        expiresAt > Date.now(),
+        (expiresAt === null ? this.canResumeOpening() : expiresAt > Date.now()),
     );
     requireValid(this.duplex.appendApplicationEvent);
     this.duplex.setApplicationEventsPaused?.(false);
@@ -2196,6 +2247,20 @@ export class NativeProviderRecovery {
     };
   }
 
+  private canResumeOpening() {
+    return (
+      this.untouchedAdmission &&
+      this.options.isPbxAttached?.() === true &&
+      this.snapshotVersion === 0 &&
+      !this.persisting &&
+      !this.dispatched &&
+      !this.dispatchedLocation &&
+      !this.waitingRef &&
+      !this.replacement &&
+      this.cancelledWaitVersion === undefined
+    );
+  }
+
   private async restore(
     generation: number,
     signal: AbortSignal,
@@ -2206,12 +2271,13 @@ export class NativeProviderRecovery {
     const { session, binding, snapshot, content } = stored;
     check();
     const { voiceSessionId } = binding;
-    requireValid(snapshot && content?.tasks?.length);
+    if (snapshot === null) requireValid(this.canResumeOpening());
+    else requireValid(content?.tasks?.length);
     const pendingLocation =
       this.dispatchedLocation?.voiceSessionId === voiceSessionId
         ? this.dispatchedLocation
         : undefined;
-    const tasks = this.tasks.beginRecovery(content.tasks, pendingLocation);
+    const tasks = this.tasks.beginRecovery(content?.tasks ?? [], pendingLocation);
     const pending = this.dispatched;
     let repair: Task | undefined;
     if (pending) {
@@ -2234,10 +2300,10 @@ export class NativeProviderRecovery {
       else tasks.push(repair);
       validateTaskRefs(tasks);
     }
-    if (content.activeConfirmationSlot)
+    if (content?.activeConfirmationSlot)
       this.tasks.retire(content.activeConfirmationSlot.proposalRef);
     const locationRefs = tasks.some(canLocate)
-      ? [...new Set(content.locationTaskRefs)]
+      ? [...new Set(content?.locationTaskRefs)]
       : [];
     const completed = this.tasks.completedStops(tasks, locationRefs);
     let readToken: string | undefined;
@@ -2373,10 +2439,11 @@ export class NativeProviderRecovery {
     // Finish only the interrupted mutation's snapshot write. Read-only
     // recovery still cannot advance input. Keep both media and tools paused
     // until the CAS acknowledgement and final session check.
-    requireValid(Date.parse(snapshot.retentionExpiresAt) > Date.now());
+    const expiresAt = snapshot ? Date.parse(snapshot.retentionExpiresAt) : null;
+    requireValid(expiresAt === null || expiresAt > Date.now());
     const restored = repair
       ? await this.saveTask(repair, stored, signal, check)
-      : { session, expiresAt: Date.parse(snapshot.retentionExpiresAt) };
+      : { session, expiresAt };
     this.dispatched = undefined;
     this.dispatchedLocation = undefined;
     // Deliberate allowlist. Never pass through slots, caller history,
@@ -2388,7 +2455,7 @@ export class NativeProviderRecovery {
           ? { callId: pending.callId, taskRef: repair.taskRef }
           : undefined,
       publicProjection: {
-        active_task_ref: repair?.taskRef ?? content.activeTaskRef,
+        active_task_ref: repair?.taskRef ?? content?.activeTaskRef,
         tasks: projection,
         confirmation_armed: false,
         connection_generation: generation,
