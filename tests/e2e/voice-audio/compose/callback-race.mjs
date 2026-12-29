@@ -196,9 +196,24 @@ export async function callbackAdapter({ run, modules, current, race }) {
     return;
   const {
     rows: [baseline],
-  } = await db.query(`SELECT
-    (SELECT count(*)::int FROM voice.callback_task) AS tasks,
-    (SELECT count(*)::int FROM voice.callback_attempt) AS attempts`);
+  } = await db
+    .query(
+      `SELECT
+      (SELECT count(*)::int FROM voice.callback_task) AS tasks,
+      (SELECT count(*)::int FROM voice.callback_attempt) AS attempts,
+      has_table_privilege('voice.callback_task_contact_binding','SELECT') AS binding,
+      has_schema_privilege('voice', 'CREATE') AND NOT EXISTS (
+        SELECT FROM unnest(ARRAY['voice.handoff','voice.confirmation','voice.proposal',
+          'voice.callback_task','voice.callback_task_contact_binding']) AS t(name)
+        WHERE NOT has_table_privilege(t.name,'TRIGGER')
+      ) AS observable`,
+    )
+    .catch((error) => {
+      // A missing or unreadable receipt source is a pre-dial gap. Surface
+      // unrelated database errors to the harness.
+      if (["42P01", "42501"].includes(error.code)) return { rows: [] };
+      throw error;
+    });
   const repo = modules.VoiceBookingRepository
     ? new modules.VoiceBookingRepository(db)
     : {};
@@ -309,23 +324,30 @@ export async function callbackAdapter({ run, modules, current, race }) {
           ended: end.atMs,
         };
       },
-    callbackReceipt: async function (input) {
-      check(
-        receipt &&
-          input.sessionId === sessionId &&
-          input.proposalRef === prepared.proposal_ref &&
-          input.confirmationId === presented.confirmation_id &&
-          input.operationRef === prepared.operation_ref &&
-          input.data.callback_ref === receipt.task_id,
-        "trigger_foreign_callback_receipt",
-      );
-      return {
-        receiptId: receipt.create_command_id,
-        operationRef: input.operationRef,
-      };
-    },
+    callbackReceipt:
+      baseline?.binding &&
+      modules.triggerDb?.readCall &&
+      modules.triggerDb.countEffects &&
+      modules.effects &&
+      async function (input) {
+        check(
+          receipt &&
+            input.sessionId === sessionId &&
+            input.proposalRef === prepared.proposal_ref &&
+            input.confirmationId === presented.confirmation_id &&
+            input.operationRef === prepared.operation_ref &&
+            input.data.callback_ref === receipt.task_id,
+          "trigger_foreign_callback_receipt",
+        );
+        return {
+          receiptId: receipt.create_command_id,
+          operationRef: input.operationRef,
+        };
+      },
     raceBarrier:
+      baseline?.observable &&
       current.observer?.onVoice &&
+      current.observer?.onDisclosure &&
       current.emptyPbx &&
       async function (url, request, forward) {
         const tool =

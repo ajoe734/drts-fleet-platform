@@ -372,3 +372,44 @@ for (const race of RACES) {
     },
   );
 }
+
+test("unavailable receipt tables and trigger privileges are reported before an isolated dial", async () => {
+  const present = () => {};
+  const modules = {
+    triggerDb: { readCall: present, countEffects: present },
+    effects: present,
+  };
+  const current = {
+    observer: { onVoice: present, onDisclosure: present },
+    emptyPbx: present,
+  };
+  for (const error of [null, "42P01", "42501", "connection_lost"]) {
+    const run = {
+      runId: "abc",
+      database: {
+        async query(sql) {
+          assert.match(sql, /^SELECT/u);
+          if (sql.includes("current_database"))
+            return { rows: [{ name: "voice_audio_abc", isolated: true }] };
+          if (error) throw Object.assign(Error(error), { code: error });
+          return {
+            rows: [{ tasks: 0, attempts: 0, binding: true, observable: false }],
+          };
+        },
+      },
+    };
+    const result = callbackAdapter({
+      run,
+      current,
+      modules,
+      race: "callback_first",
+    });
+    if (error === "connection_lost") {
+      await assert.rejects(result, /connection_lost/u);
+      continue;
+    }
+    const adapter = await result;
+    assert.notEqual(typeof adapter.raceBarrier, "function");
+    assert.equal(typeof adapter.callbackReceipt === "function", !error);
+  }
+});
