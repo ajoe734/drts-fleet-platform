@@ -30507,6 +30507,7 @@ describe("paired carrier media start phase", () => {
     "PBX confirmed him since the outage",
     "the outage was more than a minute ago",
     "a later one was refused",
+    "one of another PBX with his name was there at the outage",
     "PBX confirmed him, who is of another PBX than Call 1's leg was",
     "another PBX has other channels",
   ] as const)(
@@ -30549,7 +30550,7 @@ describe("paired carrier media start phase", () => {
         const isOfOtherPbx = since.includes("another PBX");
         const refused = {
           ...callerUnder(f, "em-1"),
-          ...(isOfOtherPbx ? { asterisk_id: "node-2" } : {}),
+          asterisk_id: isOfOtherPbx ? "node-2" : "node-1",
         };
         refused.args = [];
         pbx.held.set("em-1", refused.channel);
@@ -30560,6 +30561,12 @@ describe("paired carrier media start phase", () => {
           await reconnectAri(f);
           failing = 1;
           await refuse(refused);
+        }
+        if (
+          since === "one of another PBX with his name was there at the outage"
+        ) {
+          await reconnectAri(f);
+          refused.asterisk_id = "node-1";
         }
         if (since === "the outage was more than a minute ago") {
           await reconnectAri(f);

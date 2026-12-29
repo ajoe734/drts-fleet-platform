@@ -4814,23 +4814,15 @@ export class StasisCallController extends EventEmitter {
   }
 
   /** A live call has, or gets, this id on another node, or the PBX that is asked
-   * turned out to be another node. Unless PBX named `held` when it was asked, a
-   * request by this id would not reach it, but whoever has the id there. */
+   * turned out to be another node. A request by this id would not reach `held`,
+   * but whoever has the id there. */
   private isOnOtherNode(held: HeldChannel): boolean {
     const { channelId } = held;
     const caller = this.calls.get(channelId)?.caller;
     const confirmed = this.answeredUnder(channelId).filter(
       (answered) => answered.confirmed,
     );
-    if (
-      confirmed.some(
-        (answered) =>
-          !answered.lost &&
-          isSameNode(answered, held) &&
-          isSameChannel(answered.channel, held.channel),
-      )
-    )
-      return false;
+    if (confirmed.some((answered) => isSameNode(answered, held))) return false;
     return (
       [
         ...(caller ? [caller] : []),
@@ -4844,7 +4836,7 @@ export class StasisCallController extends EventEmitter {
           !isSameChannel(other.channel, held.channel) &&
           this.toldLost(other) !== true,
       ) ||
-      confirmed.some((answered) => !isSameNode(answered, held))
+      confirmed.length > 0
     );
   }
 
