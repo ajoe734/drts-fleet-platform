@@ -97,13 +97,12 @@ export function getTaipeiTimeSnapshot(
   };
 }
 
-export function formatTaipeiCurrentTimeContext(
-  now: Date = new Date(),
-): string {
+export function formatTaipeiCurrentTimeContext(now: Date = new Date()): string {
   const snap = getTaipeiTimeSnapshot(now);
   return [
     `目前時間（${snap.timeZone}，${snap.utcOffset}）：${snap.date}（${snap.weekday}）${snap.time}。今天是 ${snap.today.date}（${snap.today.weekday}），明天是 ${snap.tomorrow.date}（${snap.tomorrow.weekday}），後天是 ${snap.dayAfterTomorrow.date}（${snap.dayAfterTomorrow.weekday}）。`,
     `預約與改單時間換算規則：一律以 ${snap.timeZone}（${snap.utcOffset}）換算並輸出完整 ISO 8601 時刻（YYYY-MM-DDTHH:mm:ss+08:00）。「今天」為 ${snap.today.date}、「明天」為 ${snap.tomorrow.date}、「後天」為 ${snap.dayAfterTomorrow.date}；提到凌晨（00:00-05:59）或午夜前後可能跨日（例如深夜說「凌晨一點」通常指次日 01:00，午夜過 00:00 後說「今天／明天凌晨」易有歧義），務必對照目前時刻判斷是否跨日，必要時直接向來電者確認確切日期（幾月幾日星期幾）與時段，勿猜測或填入過去時間。`,
+    `叫車模式規則：來電者提到未來日期、未來時刻或「預約」時，prepare_booking 的 timing 必須使用 scheduled 並帶上正確的 pickup_at 與 time_zone（${snap.timeZone}）；來電者表明「現在」「馬上」出發時才使用 on_demand；若不清楚是即時出發還是預約時間，必須先向來電者問清楚，不得直接以 on_demand 準備提案。`,
   ].join("\n");
 }
 

@@ -1,0 +1,375 @@
+import { describe, expect, it } from "vitest";
+import {
+  VOICE_AGENT_TOOL_REGISTRY,
+  VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
+  parseVoiceProviderToolCall,
+  voiceToolExecutionResultSchema,
+  type VoiceAgentToolCall,
+} from "../../../packages/contracts/src/voice-agent-tools";
+import {
+  buildMainDialogueSystemInstructions,
+  formatTaipeiCurrentTimeContext,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/current-time-context";
+import {
+  BookingTimingIntentTracker,
+  TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
+  classifyCallerTimingUtterance,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/booking-timing-intent";
+import { isExplicitConsent } from "../../../apps/voice-media-worker/src/providers/native-voice/spoken-consent";
+
+const FIXED_NOW = new Date("2026-12-29T05:00:00Z"); // 2026-12-29 13:00 +08:00
+
+const onDemandBookingCall: VoiceAgentToolCall = {
+  name: "prepare_booking",
+  args: {
+    pickup_location_ref: "loc_pickup_1",
+    dropoff_location_ref: "loc_dropoff_1",
+    timing: { mode: "on_demand" },
+    passenger_count: 1,
+  },
+};
+
+const scheduledBookingCall: VoiceAgentToolCall = {
+  name: "prepare_booking",
+  args: {
+    pickup_location_ref: "loc_pickup_1",
+    dropoff_location_ref: "loc_dropoff_1",
+    timing: {
+      mode: "scheduled",
+      pickup_at: "2026-12-30T06:30:00+08:00",
+      time_zone: "Asia/Taipei",
+    },
+    passenger_count: 1,
+  },
+};
+
+const changeToOnDemandCall: VoiceAgentToolCall = {
+  name: "prepare_booking_change",
+  args: {
+    booking_ref: "bkg_existing_1",
+    changes: {
+      timing: { mode: "on_demand" },
+    },
+  },
+};
+
+const cancelBookingCall: VoiceAgentToolCall = {
+  name: "prepare_booking_cancellation",
+  args: {
+    booking_ref: "bkg_existing_1",
+    reason: "行程取消",
+  },
+};
+
+describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: tool descriptions and main dialogue instructions", () => {
+  it("documents scheduled, on_demand, and ask-when-unclear rules without using test script lines as examples", () => {
+    const prepareDesc = VOICE_AGENT_TOOL_REGISTRY.prepare_booking.description;
+    const timingSchema = VOICE_AGENT_TOOL_REGISTRY.prepare_booking
+      .parametersJsonSchema.properties as {
+      timing: {
+        description?: string;
+        properties: { mode: { description?: string } };
+      };
+    };
+    const timingDesc = timingSchema.timing.description ?? "";
+    const modeDesc = timingSchema.timing.properties.mode.description ?? "";
+    const baseline = VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n");
+    const timeContext = formatTaipeiCurrentTimeContext(FIXED_NOW);
+    const fullInstructions = buildMainDialogueSystemInstructions(
+      () => FIXED_NOW,
+    );
+
+    for (const text of [prepareDesc, timingDesc, modeDesc]) {
+      expect(text).toContain("mode=scheduled");
+      expect(text).toContain("pickup_at");
+      expect(text).toContain("time_zone");
+      expect(text).toContain("mode=on_demand");
+      expect(text).toContain("預約");
+      expect(text).toContain("現在");
+      expect(text).toContain("馬上");
+      expect(text).toMatch(/ask the caller/i);
+    }
+
+    for (const text of [baseline, timeContext, fullInstructions]) {
+      expect(text).toContain("prepare_booking");
+      expect(text).toContain("scheduled");
+      expect(text).toContain("pickup_at");
+      expect(text).toContain("on_demand");
+      expect(text).toContain("預約");
+      expect(text).toContain("現在");
+      expect(text).toContain("馬上");
+      expect(text).toContain("問清楚");
+    }
+
+    // Must preserve exact composition contract expected by existing clock tests.
+    expect(fullInstructions).toBe(
+      [...VOICE_BASELINE_SYSTEM_INSTRUCTIONS, timeContext].join("\n"),
+    );
+
+    // Must NEVER embed test dialogue lines as examples.
+    const forbiddenTestPhrases = [
+      "我要預約明天早上六點半",
+      "明天早上六點半",
+      "一般計程車",
+    ];
+    for (const phrase of forbiddenTestPhrases) {
+      for (const text of [
+        prepareDesc,
+        timingDesc,
+        modeDesc,
+        fullInstructions,
+      ]) {
+        expect(text).not.toContain(phrase);
+      }
+    }
+  });
+
+  it("includes timing-mode selection guidance in parseVoiceProviderToolCall feedback", () => {
+    const invalid = parseVoiceProviderToolCall("prepare_booking", {
+      pickup_location_ref: "loc_pickup_1",
+      dropoff_location_ref: "loc_dropoff_1",
+      timing: { mode: "scheduled" },
+      passenger_count: 1,
+    });
+    expect(invalid.success).toBe(false);
+    if (!invalid.success) {
+      expect(invalid.feedback.error_message).toContain("mode=scheduled");
+      expect(invalid.feedback.error_message).toContain("mode=on_demand");
+      expect(invalid.feedback.error_message).not.toContain("明天早上六點半");
+    }
+  });
+});
+
+describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker & classifier", () => {
+  it("blocks prepare_booking(on_demand) after the exact run-36 reservation utterance and returns a schema-valid clarification", () => {
+    const tracker = new BookingTimingIntentTracker();
+    tracker.recordUtterance("我要預約明天早上六點半的一般計程車");
+
+    const result = tracker.checkToolCall(onDemandBookingCall, "call_run36_1");
+    expect(result).not.toBeNull();
+    const parsed = voiceToolExecutionResultSchema.parse(result);
+    expect(parsed.tool).toBe("prepare_booking");
+    expect(parsed.outcome).toBe("needs_input");
+    expect(parsed.retryable).toBe(true);
+    expect(parsed.correlation_ref).toBe("call_run36_1");
+    expect(parsed.data).toEqual({
+      clarification_required: true,
+      reason: "timing_mode_mismatch",
+      requested_mode: "on_demand",
+      expected_mode: "scheduled",
+      action_required: TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
+    });
+
+    // scheduled calls are always allowed.
+    expect(
+      tracker.checkToolCall(scheduledBookingCall, "call_run36_sched"),
+    ).toBeNull();
+  });
+
+  it("detects simplified Chinese, future dates without 預約, clock times, location-now+reservation, and streaming chunks", () => {
+    const scheduledCases = [
+      "我要预约明天早上六点半的车",
+      "後天早上八點從北車去機場",
+      "今晚8:30從信義區出發",
+      "下午一點半幫我叫車",
+      "凌晨一點要搭車去桃園機場",
+      "我現在在台北車站，我要預約明天早上七點",
+    ];
+    for (const utterance of scheduledCases) {
+      expect(classifyCallerTimingUtterance(utterance), utterance).toBe(
+        "scheduled",
+      );
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance(utterance);
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "call_sched")?.outcome,
+        utterance,
+      ).toBe("needs_input");
+    }
+
+    // Streaming chunks delivered without finished=true still catch mismatch.
+    const streamTracker = new BookingTimingIntentTracker();
+    streamTracker.recordChunk("我要預約", false);
+    streamTracker.recordChunk("明天早上六點半", false);
+    expect(
+      streamTracker.checkToolCall(onDemandBookingCall, "call_stream")?.outcome,
+    ).toBe("needs_input");
+  });
+
+  it("allows counter-example 1: immediate departure requests", () => {
+    const immediateCases = [
+      "我現在就要車",
+      "馬上幫我出發",
+      "立刻派車到台北車站",
+      "我要即時叫車",
+      "現在",
+      "馬上",
+    ];
+    for (const utterance of immediateCases) {
+      expect(classifyCallerTimingUtterance(utterance), utterance).not.toBe(
+        "scheduled",
+      );
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance(utterance);
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "call_now"),
+        utterance,
+      ).toBeNull();
+    }
+  });
+
+  it("allows counter-example 2: negated reservation followed by immediate request", () => {
+    const cases = [
+      "不要預約，現在就要",
+      "不用預約，馬上出發",
+      "不要明天，現在就要車",
+    ];
+    for (const utterance of cases) {
+      expect(classifyCallerTimingUtterance(utterance), utterance).toBe(
+        "immediate",
+      );
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance(utterance);
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "call_neg"),
+        utterance,
+      ).toBeNull();
+    }
+  });
+
+  it("allows counter-example 3: caller asks for tomorrow first, then corrects to now (multi-turn and single-turn)", () => {
+    // Multi-turn correction
+    const multi = new BookingTimingIntentTracker();
+    multi.recordUtterance("我要預約明天早上六點半");
+    multi.recordUtterance("不好意思，改現在就要出發");
+    expect(
+      multi.checkToolCall(onDemandBookingCall, "call_corr_multi"),
+    ).toBeNull();
+
+    // Single-turn correction
+    const single = new BookingTimingIntentTracker();
+    single.recordUtterance("我要預約明天，不對，改成現在就要");
+    expect(
+      single.checkToolCall(onDemandBookingCall, "call_corr_single"),
+    ).toBeNull();
+  });
+
+  it("allows counter-example 4: inquiries about existing reservations (including streaming split)", () => {
+    const inquiries = [
+      "我想查我明天的預約單",
+      "請問我預約的那一趟司機到了沒",
+      "我有一筆預約單想問車牌號碼",
+      "幫我看一下剛才預約的時間",
+    ];
+    for (const utterance of inquiries) {
+      expect(classifyCallerTimingUtterance(utterance), utterance).toBe(
+        "existing_booking_reference",
+      );
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance(utterance);
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "call_inq"),
+        utterance,
+      ).toBeNull();
+    }
+
+    // Streaming split: first chunk looks scheduled, second chunk reveals existing-booking inquiry.
+    const split = new BookingTimingIntentTracker();
+    split.recordChunk("明天早上", false);
+    split.recordChunk("的預約單幫我查一下", true);
+    expect(split.getSnapshot().intent).toBe("unknown");
+    expect(split.getSnapshot().scheduledEpoch).toBe(0);
+    expect(
+      split.checkToolCall(onDemandBookingCall, "call_split_inq"),
+    ).toBeNull();
+  });
+
+  it("allows counter-example 5: change and cancellation flows are never blocked", () => {
+    const tracker = new BookingTimingIntentTracker();
+    tracker.recordUtterance("我要預約明天早上六點半的一般計程車");
+
+    expect(tracker.checkToolCall(changeToOnDemandCall, "call_chg")).toBeNull();
+    expect(tracker.checkToolCall(cancelBookingCall, "call_cancel")).toBeNull();
+  });
+
+  it("enforces counter-example 6: clarifies each mismatch only once and re-arms on a new reservation utterance", () => {
+    // (i) Caller clarifies explicitly now
+    const explicit = new BookingTimingIntentTracker();
+    explicit.recordUtterance("我要預約明天早上六點半的一般計程車");
+    expect(
+      explicit.checkToolCall(onDemandBookingCall, "call_c1")?.outcome,
+    ).toBe("needs_input");
+    explicit.recordUtterance("對，現在就要");
+    expect(explicit.checkToolCall(onDemandBookingCall, "call_c2")).toBeNull();
+
+    // (ii) Caller replies briefly or transcript is delayed — must NOT loop!
+    const brief = new BookingTimingIntentTracker();
+    brief.recordUtterance("我要預約明天早上六點半的一般計程車");
+    expect(brief.checkToolCall(onDemandBookingCall, "call_b1")?.outcome).toBe(
+      "needs_input",
+    );
+    brief.recordUtterance("對");
+    expect(brief.checkToolCall(onDemandBookingCall, "call_b2")).toBeNull();
+
+    // (iii) Caller starts a brand-new reservation utterance later — re-arms once.
+    brief.recordUtterance("改預約後天下午三點");
+    expect(brief.checkToolCall(onDemandBookingCall, "call_b3")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(brief.checkToolCall(onDemandBookingCall, "call_b4")).toBeNull();
+  });
+
+  it("does not block when transcript is missing or delayed", () => {
+    const tracker = new BookingTimingIntentTracker();
+    expect(tracker.getSnapshot().intent).toBe("unknown");
+    expect(
+      tracker.checkToolCall(onDemandBookingCall, "call_missing"),
+    ).toBeNull();
+  });
+
+  it("avoids false positives on non-time 一點 phrases", () => {
+    const neutralPhrases = [
+      "請司機快一點",
+      "上車地點在台北車站",
+      "有點趕",
+      "差一點遲到",
+    ];
+    for (const phrase of neutralPhrases) {
+      expect(classifyCallerTimingUtterance(phrase), phrase).toBe("neutral");
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance(phrase);
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "call_neutral"),
+        phrase,
+      ).toBeNull();
+    }
+  });
+
+  it("preserves isExplicitConsent behavior unchanged", () => {
+    expect(isExplicitConsent(undefined)).toBe(false);
+    expect(isExplicitConsent("")).toBe(false);
+    expect(isExplicitConsent("好")).toBe(true);
+    expect(isExplicitConsent("不要")).toBe(false);
+    expect(isExplicitConsent("我要預約明天早上六點半")).toBe(false);
+  });
+
+  it("never exposes raw transcripts or phone numbers in tracker snapshots or clarification responses", () => {
+    const tracker = new BookingTimingIntentTracker();
+    const secretPhone = "0912345678";
+    const secretAddress = "台北市信義區市府路1號";
+    tracker.recordUtterance(
+      `我電話是 ${secretPhone}，從 ${secretAddress} 預約明天早上七點半`,
+    );
+
+    const snapshotJson = JSON.stringify(tracker.getSnapshot());
+    const resultJson = JSON.stringify(
+      tracker.checkToolCall(onDemandBookingCall, "call_pii_1"),
+    );
+
+    for (const payload of [snapshotJson, resultJson]) {
+      expect(payload).not.toContain(secretPhone);
+      expect(payload).not.toContain(secretAddress);
+      expect(payload).not.toContain("明天早上七點半");
+    }
+  });
+});

@@ -27,6 +27,7 @@ export const VOICE_BASELINE_SYSTEM_INSTRUCTIONS: readonly string[] = [
   "排隊期間可繼續允許的查詢、補充與轉接控制。乘客要 AI 恢復辦理交易時先撤回等候，收到成功結果再繼續。已受理的交易保留同一 operation，不能因重試、插話或轉人工而重複提交。",
   "完成一項工作後檢查其他待辦，保持對話連續。乘客要結束時自然收尾，對結果仍不明的工作說明已知狀態與追蹤方式，不虛構成功或時限。",
   "身分或回撥驗證只能用工具已接通的方式；工具回報某驗證方式不可用時，不要重試同一方式，也不要用數字選項引導。對方用市話、總機轉接或當下收不到簡訊時，自然詢問有無其他能收簡訊的手機號碼重新驗證；沒有的話直接提供轉人工，不視同已完成驗證。回撥用聯絡窗口（callback_contact）絕不能當作訂單存取（booking_access）等其他授權使用。",
+  "呼叫 prepare_booking 時，必須依來電者所述出發時間選擇 timing.mode：來電者提到未來日期、指定未來時刻或「預約」時，必須使用 scheduled 並填入正確的 pickup_at 與 time_zone；來電者表明「現在」「馬上」出發時才使用 on_demand；若出發時間或叫車模式不清楚，先向來電者問清楚再準備提案，不得預設成即時叫車。",
 ];
 
 export const voiceSessionConversationModeSchema = z.enum([
@@ -663,11 +664,17 @@ const LOCATION_REF_RULE =
 const RESOLVE_LOCATION_SELECT_GUIDANCE =
   "search and refine only return candidates in data.candidates; they never set data.location_ref. To obtain location_ref, call mode=select with the same location_task_ref, expected_resolution_version equal to the response's resolution_version, and a candidate_ref taken from data.candidates. Ask the caller to disambiguate first when data.candidates has zero or more than one entry. Call select directly, without a separate disambiguation question, only when data.candidates has exactly one entry that already matches what the caller described.";
 const APPEND_RULE = "append requires case_ref. It is optional for create.";
+const TIMING_MODE_GUIDANCE =
+  "Use mode=scheduled with pickup_at and time_zone whenever the caller mentions a future date, a future clock time, or a reservation (預約); use mode=on_demand only when the caller asks to depart now or immediately (現在/馬上); if timing is unclear, ask the caller first instead of defaulting to on_demand.";
 
 const TIMING_JSON_SCHEMA = {
   type: "object",
+  description: TIMING_MODE_GUIDANCE,
   properties: {
-    mode: timingFields.parameter,
+    mode: {
+      ...timingFields.parameter,
+      description: `${timingFields.parameter.description} ${TIMING_MODE_GUIDANCE}`,
+    },
     pickup_at: OFFSET_TIME,
     time_zone: SHORT,
   },
@@ -892,8 +899,7 @@ export const VOICE_AGENT_TOOL_REGISTRY: Readonly<
   prepare_booking: {
     name: "prepare_booking",
     argSchema: voiceAgentToolArgsSchemas.prepare_booking,
-    description:
-      "Validate serviceability, capacity, and pricing to build a non-mutating booking proposal (on-demand or scheduled). Does not create an order or start confirmation.",
+    description: `Validate serviceability, capacity, and pricing to build a non-mutating booking proposal (on-demand or scheduled). Does not create an order or start confirmation. ${TIMING_MODE_GUIDANCE}`,
     executionMode: "prepare",
     allowedInHandoffWait: false,
     concurrency: "serialized_state",
@@ -1287,7 +1293,7 @@ function argumentGuidance(
         fields,
         change ? CHANGE_RULE : "",
         `${change ? "changes.pickup_location_ref/dropoff_location_ref" : "pickup_location_ref/dropoff_location_ref"} — ${LOCATION_REF_RULE}`,
-        `${change ? "changes.timing (if used)" : "timing"} — ${timingFields.guidance(timing)}`,
+        `${change ? "changes.timing (if used)" : "timing"} — ${timingFields.guidance(timing)} ${TIMING_MODE_GUIDANCE}`,
         isArgumentObject(timing) && timing.mode === "on_demand"
           ? "Omit pickup_at and time_zone."
           : `pickup_at — ${OFFSET_TIME.description} time_zone — ${SHORT.description}`,
