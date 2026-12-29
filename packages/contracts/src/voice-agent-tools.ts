@@ -669,12 +669,8 @@ const TIMING_MODE_GUIDANCE =
 
 const TIMING_JSON_SCHEMA = {
   type: "object",
-  description: TIMING_MODE_GUIDANCE,
   properties: {
-    mode: {
-      ...timingFields.parameter,
-      description: `${timingFields.parameter.description} ${TIMING_MODE_GUIDANCE}`,
-    },
+    mode: timingFields.parameter,
     pickup_at: OFFSET_TIME,
     time_zone: SHORT,
   },
