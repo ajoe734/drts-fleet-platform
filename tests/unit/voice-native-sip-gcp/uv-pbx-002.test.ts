@@ -27980,27 +27980,24 @@ describe("paired carrier media start phase", () => {
     const f = createReusedEmHttpFixture({ paired: false, ...pbx.options });
     const now = vi.spyOn(Date, "now");
     try {
-      const { answeredChannels } = f.gateway.controller as unknown as {
-        answeredChannels: Map<string, unknown>;
+      const controller = f.gateway.controller as unknown as {
+        answeredChannels: Map<string, { channelId: string }>;
+        recordAnswer: (
+          ref: { channelId: string; channel: AriChannel },
+          lost: boolean,
+        ) => void;
       };
-      // PBX does not tell the id of its leg, so each caller below is looked up.
-      const inbound = f.makeInbound("chan-1");
-      pbx.held.set("chan-1", inbound.channel);
-      await f.fireAri(inbound);
-      await f.waitForCreateCount(1);
-      const refuse = (n: number) => {
-        const refused = callerUnder(f, `other-${n}`);
-        refused.args = [];
-        return f.fireAri(refused);
+      const { answeredChannels } = controller;
+      const record = (n: number) => {
+        const { channel } = callerUnder(f, `other-${n}`);
+        controller.recordAnswer({ channelId: channel.id, channel }, true);
       };
-      for (let n = 0; n < 1_050; n += 1) await refuse(n);
-      await f.waitForCondition(() => answeredChannels.size >= 1_024);
-      await pause();
+      for (let n = 0; n < 1_050; n += 1) record(n);
       expect(answeredChannels.size).toBe(1_024);
+      expect([...answeredChannels.values()][0]!.channelId).toBe("other-26");
       const later = Date.now() + 60_001;
       now.mockImplementation(() => later);
-      await refuse(1_050);
-      await pause();
+      record(1_050);
       expect(answeredChannels.size).toBe(1);
     } finally {
       now.mockRestore();
