@@ -54,13 +54,23 @@ export function needsContactPhoneVerification(
   );
 }
 
-/** The real OTP service holds a 60s resend cooldown per target phone,
- * regardless of purpose (`passenger-otp.service.ts`'s `resendAfter`), so the
- * login OTP just used to sign in this phone in still blocks a same-phone
- * verify_contact_phone OTP for a few seconds after. Poll past that cooldown
- * rather than changing the real rate limit. */
-async function requestContactPhoneOtp(page: Page, phone: string) {
+// passenger-otp.service.ts shares resendAfter across login and contact
+// verification for the same phone. The login response contains no retry time.
+const OTP_COOLDOWN_MS = 60_000;
+
+async function requestContactPhoneOtp(
+  page: Page,
+  phone: string,
+  loginCompletedAt?: number,
+) {
   const deadline = Date.now() + 65_000;
+  if (loginCompletedAt !== undefined) {
+    // Count readiness and /me against the wait. Do not probe a known
+    // cooldown with POSTs: even a 429 can outlive the request timeout.
+    const remaining = loginCompletedAt + OTP_COOLDOWN_MS - Date.now();
+    if (remaining > 0)
+      await new Promise((resolve) => setTimeout(resolve, remaining));
+  }
   for (;;) {
     const requested = await safeRequest(page).post(
       `${PAX}/api/passenger-app/review-demo/otp`,
@@ -84,7 +94,11 @@ async function requestContactPhoneOtp(page: Page, phone: string) {
  * REQUIRE_SMS_VERIFICATION is on. Idempotent: a no-op once this phone is
  * already the account's verified contact phone.
  */
-export async function verifyRehearsalContactPhone(page: Page, phone: string) {
+export async function verifyRehearsalContactPhone(
+  page: Page,
+  phone: string,
+  loginCompletedAt?: number,
+) {
   watchPassengerCookies(page, PAX);
   await maskPassengerCookies(page, PAX);
   const target = reviewPhoneTarget(phone);
@@ -92,7 +106,7 @@ export async function verifyRehearsalContactPhone(page: Page, phone: string) {
   expect(me.status(), "Rehearsal contact-phone readiness").toBe(200);
   const { account } = camel(await me.json()).data;
   if (!needsContactPhoneVerification(account, target)) return;
-  const requested = await requestContactPhoneOtp(page, phone);
+  const requested = await requestContactPhoneOtp(page, phone, loginCompletedAt);
   const { challenge, code } = camel(await requested.json()).data;
   const verified = await directOtpVerify(page, {
     target,
@@ -120,9 +134,10 @@ export async function signInBookablePassenger(
   const phones = rehearsalPhones(offset);
   for (const phone of phones) {
     await signIn(phone);
+    const loginCompletedAt = Date.now();
     await maskPassengerCookies(page, PAX);
     if (await accountCanBook(page)) {
-      await verifyRehearsalContactPhone(page, phone);
+      await verifyRehearsalContactPhone(page, phone, loginCompletedAt);
       return phone;
     }
     console.log(
