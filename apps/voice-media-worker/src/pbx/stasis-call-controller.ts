@@ -277,6 +277,8 @@ interface HeldChannel extends ExternalMediaRef {
   channel: CarrierChannelIdentity;
   /** It left Stasis or PBX is ending it. */
   ended?: true;
+  /** PBX told that end since it last confirmed that this channel has the id. */
+  endUnanswered?: true;
   /** Another channel may have the id: PBX named one that is not known to be
    * older, destroyed one of this name, or did not confirm which tap it
    * recorded. Only a newer answer that this channel still has it refutes that. */
@@ -1990,7 +1992,13 @@ export class StasisCallController extends EventEmitter {
         return false;
       }
       // Asking about one takes time in which PBX can tell about the other.
-      if (!this.isUnsettled(call.caller) && !this.isUnsettled(leg)) return true;
+      if (
+        [call.caller, leg].every(
+          (held) => !this.isUnsettled(held) && !held.endUnanswered,
+        )
+      ) {
+        return true;
+      }
     }
     return false;
   }
@@ -3824,13 +3832,12 @@ export class StasisCallController extends EventEmitter {
           open.requests.some((request) => request.call !== call),
       );
     if (this.ariClient.getChannel) {
-      const gaps = this.eventGaps;
       const answer = await this.isChannelPresent([media], true).catch(
         (error: unknown) =>
           error instanceof OvertakenReadbackError ? "overtaken" : "unreadable",
       );
       this.learnExternalMediaTime(media, call);
-      if (answer === true) this.settleDoubt(media, gaps);
+      if (answer === true) this.settleDoubt(media);
       if (answer === false) this.setExternalMediaRelease(media, "gone");
       if (answer === "overtaken") return false;
       if (
@@ -4538,6 +4545,7 @@ export class StasisCallController extends EventEmitter {
     const signal = AbortSignal.timeout(CHANNEL_VERIFY_TIMEOUT_MS);
     for (let attempt = 1; ; attempt++) {
       const isLast = attempt >= MAX_CHANNEL_READBACKS || signal.aborted;
+      const gaps = this.eventGaps;
       const readback = { refs, overtaken: false };
       this.openReadbacks.add(readback);
       let observed: AriChannel;
@@ -4556,12 +4564,16 @@ export class StasisCallController extends EventEmitter {
         onReplaced?.();
         return false;
       }
-      if (!readback.overtaken) {
+      if (!readback.overtaken && gaps === this.eventGaps) {
         // Whoever else was known under this id lost it.
         this.noteChannelNews(observed, refs[0]!);
         return true;
       }
-      if (isLast) throw new OvertakenReadbackError();
+      // If the ARI socket went down or opened again meanwhile, the event that
+      // would refute this answer can be lost. Ask once more within the same time
+      // limit: PBX did answer, so this look is not one of those that failed.
+      if (!readback.overtaken) attempt -= 1;
+      else if (isLast) throw new OvertakenReadbackError();
     }
   }
 
@@ -4628,6 +4640,7 @@ export class StasisCallController extends EventEmitter {
         !precedesCarrierCreation(held.channel, timestamp)
       ) {
         held.ended = true;
+        held.endUnanswered = true;
         if (event.type === "ChannelDestroyed") {
           // Without a creation time this can be about an earlier channel.
           if (isSameCarrierChannel(held.channel, channel)) held.gone = true;
@@ -4684,11 +4697,11 @@ export class StasisCallController extends EventEmitter {
     return held.claimed === true || held.eventsMissed === true;
   }
 
-  /** If the ARI socket went down or opened again since PBX was asked, the
-   * answer can be older than an event that was lost. */
-  private settleDoubt(held: HeldChannel, gapsWhenAsked: number): void {
+  /** PBX confirmed this channel after all that was known about its id. */
+  private settleDoubt(held: HeldChannel): void {
     delete held.claimed;
-    if (gapsWhenAsked === this.eventGaps) delete held.eventsMissed;
+    delete held.eventsMissed;
+    delete held.endUnanswered;
   }
 
   /** PBX named another channel under the id of a call's caller or media leg, or
@@ -4942,7 +4955,6 @@ export class StasisCallController extends EventEmitter {
   private async readBack(held: HeldChannel): Promise<ReadbackAnswer> {
     if (!this.ariClient.getChannel)
       return this.isKnownReplaced(held) ? "gone" : "present";
-    const gaps = this.eventGaps;
     try {
       // A copy: the creation time PBX tells must not hide an end event without
       // one.
@@ -4951,7 +4963,7 @@ export class StasisCallController extends EventEmitter {
         true,
         () => (held.claimed = true),
       );
-      if (present) this.settleDoubt(held, gaps);
+      if (present) this.settleDoubt(held);
       else held.gone = true;
       return present ? "present" : "gone";
     } catch (error) {
@@ -4986,10 +4998,14 @@ export class StasisCallController extends EventEmitter {
       if (
         !isReplaced() &&
         (state === "present" ||
-          // Nothing says that another channel has the id. Left alone, this one
-          // would stay on a line nobody serves. After `overtaken` PBX is ending
-          // it or has given the id away.
-          (state === "unreadable" && !this.isKnownReplaced(held)))
+          // Nothing says that another channel has the id, and no event that
+          // would say so can be lost. Left alone, this one would stay on a line
+          // nobody serves. After `overtaken` PBX is ending it or has given the
+          // id away.
+          (state === "unreadable" &&
+            !held.eventsMissed &&
+            !this.eventsCutOff &&
+            !this.isKnownReplaced(held)))
       ) {
         await this.safeHangup(held.channelId);
       }
@@ -5041,6 +5057,10 @@ export class StasisCallController extends EventEmitter {
     for (const held of [
       ...[...this.calls.values()].flatMap(({ caller, externalMediaLeg }) =>
         externalMediaLeg ? [caller, externalMediaLeg] : [caller],
+      ),
+      // Its hangup can still be waiting for the rest of the cleanup.
+      ...[...this.tearingDownByChannel.values()].flatMap((calls) =>
+        [...calls].map(({ caller }) => caller),
       ),
       ...this.heldChannels,
       ...this.endedTaps(),
