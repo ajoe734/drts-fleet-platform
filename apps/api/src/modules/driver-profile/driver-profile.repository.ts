@@ -1,9 +1,21 @@
 import { Injectable, Logger, Optional } from "@nestjs/common";
 
 import type {
+  DriverProfileEmergencyContact,
   DriverProfileRecord,
   UpdateDriverProfileCommand,
 } from "@drts/contracts";
+
+export type DriverProfileUpdatePatch = Omit<
+  UpdateDriverProfileCommand,
+  "emergencyContact"
+> & {
+  emergencyContact?: Partial<DriverProfileEmergencyContact> | null;
+};
+
+export type DriverProfileUpsertPatch =
+  | DriverProfileUpdatePatch
+  | { deviceBindingsOnly: true };
 
 import { DatabaseService } from "../../common/db";
 
@@ -44,38 +56,88 @@ export class DriverProfileRepository {
 
   async upsert(
     profile: DriverProfileRecord,
-    patch?: UpdateDriverProfileCommand,
+    patch?: DriverProfileUpsertPatch,
   ) {
     if (!this.isEnabled()) {
       return;
     }
 
-    // Merge the normalized PATCH fields with the current row under its SQL
-    // write lock, including when a different API replica has saved first.
-    const fields: (keyof UpdateDriverProfileCommand)[] = [
-      "name",
-      "driverSurname",
-      "phone",
-      "email",
-      "photoUrl",
-      "emergencyContact",
-      "bankAccount",
-    ];
-    const omitted = fields
-      .filter((key) => patch && patch[key] === undefined)
-      .map((key) => ` - '${key}'`)
-      .join("");
-    const record = patch
-      ? `ops.phase1_driver_profiles.record || (EXCLUDED.record - 'deviceBindings'${omitted})`
-      : "EXCLUDED.record";
+    let updatedAtSql = "EXCLUDED.updated_at";
+    let recordSql = "EXCLUDED.record";
+
+    if (patch && "deviceBindingsOnly" in patch && patch.deviceBindingsOnly) {
+      // Device-binding writes must never overwrite concurrently updated profile
+      // fields from a stale in-memory snapshot.
+      recordSql =
+        "ops.phase1_driver_profiles.record || jsonb_build_object('deviceBindings', EXCLUDED.record->'deviceBindings', 'updatedAt', EXCLUDED.record->'updatedAt')";
+    } else if (patch) {
+      const profilePatch = patch as DriverProfileUpdatePatch;
+      // Merge the normalized PATCH fields with the current row under its SQL
+      // write lock, including when a different API replica has saved first.
+      const ecPatch = profilePatch.emergencyContact;
+      const isPartialEmergencyContact =
+        ecPatch !== undefined &&
+        ecPatch !== null &&
+        typeof ecPatch === "object" &&
+        (ecPatch.name === undefined ||
+          ecPatch.phone === undefined ||
+          ecPatch.relationship === undefined);
+
+      if (isPartialEmergencyContact) {
+        const topLevelFields: (keyof Omit<
+          DriverProfileUpdatePatch,
+          "emergencyContact"
+        >)[] = [
+          "name",
+          "driverSurname",
+          "phone",
+          "email",
+          "photoUrl",
+          "bankAccount",
+        ];
+        const omittedTopLevel = topLevelFields
+          .filter((key) => profilePatch[key] === undefined)
+          .map((key) => ` - '${key}'`)
+          .join("");
+        const omittedEc = (["name", "phone", "relationship"] as const)
+          .filter((key) => ecPatch[key] === undefined)
+          .map((key) => ` - '${key}'`)
+          .join("");
+        const topMerge = `ops.phase1_driver_profiles.record || (EXCLUDED.record - 'deviceBindings' - 'emergencyContact'${omittedTopLevel})`;
+        const mergedEc = `(ops.phase1_driver_profiles.record->'emergencyContact') || ((EXCLUDED.record->'emergencyContact')${omittedEc})`;
+
+        if (ecPatch.name === undefined || ecPatch.phone === undefined) {
+          updatedAtSql = `CASE WHEN jsonb_typeof(ops.phase1_driver_profiles.record->'emergencyContact') = 'object' THEN EXCLUDED.updated_at ELSE ops.phase1_driver_profiles.updated_at END`;
+          recordSql = `CASE WHEN jsonb_typeof(ops.phase1_driver_profiles.record->'emergencyContact') = 'object' THEN (${topMerge}) || jsonb_build_object('emergencyContact', ${mergedEc}) ELSE ops.phase1_driver_profiles.record END`;
+        } else {
+          recordSql = `(${topMerge}) || jsonb_build_object('emergencyContact', CASE WHEN jsonb_typeof(ops.phase1_driver_profiles.record->'emergencyContact') = 'object' THEN ${mergedEc} ELSE EXCLUDED.record->'emergencyContact' END)`;
+        }
+      } else {
+        const fields: (keyof DriverProfileUpdatePatch)[] = [
+          "name",
+          "driverSurname",
+          "phone",
+          "email",
+          "photoUrl",
+          "emergencyContact",
+          "bankAccount",
+        ];
+        const omitted = fields
+          .filter((key) => profilePatch[key] === undefined)
+          .map((key) => ` - '${key}'`)
+          .join("");
+        recordSql = `ops.phase1_driver_profiles.record || (EXCLUDED.record - 'deviceBindings'${omitted})`;
+      }
+    }
+
     const result = await this.databaseService!.query<JsonRecordRow>(
       `
         INSERT INTO ops.phase1_driver_profiles (
           driver_id, updated_at, record
         ) VALUES ($1, $2, $3::jsonb)
         ON CONFLICT (driver_id) DO UPDATE SET
-          updated_at = EXCLUDED.updated_at,
-          record = ${record}
+          updated_at = ${updatedAtSql},
+          record = ${recordSql}
         RETURNING record
       `,
       [profile.driverId, profile.updatedAt, JSON.stringify(profile)],

@@ -18,7 +18,10 @@ import {
   maskPhone,
 } from "../../common/sensitive-data-policy";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
-import { DriverProfileRepository } from "./driver-profile.repository";
+import {
+  DriverProfileRepository,
+  type DriverProfileUpdatePatch,
+} from "./driver-profile.repository";
 
 const DEMO_DRIVER_ALIASES: Record<string, string> = {
   "demo-driver": "drv-demo-001",
@@ -209,12 +212,55 @@ export class DriverProfileService implements OnModuleInit {
 
   async updateProfile(
     actorId: string | null | undefined,
-    command: UpdateDriverProfileCommand,
+    command: DriverProfileUpdatePatch,
     requestId?: string,
   ) {
     const driverId = this.resolveDriverId(actorId);
     return this.enqueueProfileWrite(driverId, async () => {
-      const current = this.resolveBaseProfile(driverId);
+      const emergencyPatch = this.normalizeEmergencyContactPatch(
+        command.emergencyContact,
+      );
+      const requiresExistingEmergencyContact =
+        emergencyPatch !== undefined &&
+        emergencyPatch !== null &&
+        (emergencyPatch.name === undefined ||
+          emergencyPatch.phone === undefined);
+      let current = this.resolveBaseProfile(driverId);
+      if (
+        requiresExistingEmergencyContact &&
+        !current.emergencyContact &&
+        this.repository?.isEnabled()
+      ) {
+        const stored = await this.repository.findByDriverId(driverId);
+        if (stored) {
+          current = stored;
+        }
+      }
+      if (requiresExistingEmergencyContact && !current.emergencyContact) {
+        const missingField =
+          emergencyPatch.name === undefined
+            ? "emergencyContact.name"
+            : "emergencyContact.phone";
+        throw new ApiRequestError(
+          400,
+          "INVALID_DRIVER_PROFILE",
+          `${missingField} is required for driver profile.`,
+          { field: missingField },
+        );
+      }
+      const nextEmergencyContact =
+        emergencyPatch === undefined
+          ? undefined
+          : emergencyPatch === null
+            ? null
+            : {
+                name: emergencyPatch.name ?? current.emergencyContact!.name,
+                phone: emergencyPatch.phone ?? current.emergencyContact!.phone,
+                relationship:
+                  emergencyPatch.relationship !== undefined
+                    ? emergencyPatch.relationship
+                    : (current.emergencyContact?.relationship ?? null),
+              };
       const updated: DriverProfileRecord = {
         ...current,
         ...this.normalizeExplicitSurname(command),
@@ -230,17 +276,24 @@ export class DriverProfileService implements OnModuleInit {
         ...(command.photoUrl !== undefined && {
           photoUrl: this.normalizeOptionalText(command.photoUrl) ?? null,
         }),
-        ...(command.emergencyContact !== undefined && {
-          emergencyContact:
-            this.normalizeEmergencyContact(command.emergencyContact) ?? null,
+        ...(nextEmergencyContact !== undefined && {
+          emergencyContact: nextEmergencyContact,
         }),
         ...(command.bankAccount !== undefined && {
           bankAccount: this.normalizeBankAccount(command.bankAccount) ?? null,
         }),
         updatedAt: new Date().toISOString(),
       };
+      const normalizedPatch: DriverProfileUpdatePatch =
+        emergencyPatch !== undefined
+          ? { ...command, emergencyContact: emergencyPatch }
+          : command;
 
-      const saved = await this.saveProfile(updated, "update_profile", command);
+      const saved = await this.saveProfile(
+        updated,
+        "update_profile",
+        normalizedPatch,
+      );
       this.recordAudit(
         {
           actorId: driverId,
@@ -474,7 +527,15 @@ export class DriverProfileService implements OnModuleInit {
     }
   }
 
-  private normalizeRequiredText(field: string, value: string) {
+  private normalizeRequiredText(field: string, value: unknown) {
+    if (typeof value !== "string") {
+      throw new ApiRequestError(
+        400,
+        "INVALID_DRIVER_PROFILE",
+        `${field} is required for driver profile.`,
+        { field },
+      );
+    }
     const normalized = value.trim();
     if (!normalized) {
       throw new ApiRequestError(
@@ -489,7 +550,7 @@ export class DriverProfileService implements OnModuleInit {
   }
 
   private normalizeExplicitSurname(
-    command: CreateDriverProfileCommand | UpdateDriverProfileCommand,
+    command: CreateDriverProfileCommand | DriverProfileUpdatePatch,
   ): Pick<DriverProfileRecord, "driverSurname"> {
     if (!Object.prototype.hasOwnProperty.call(command, "driverSurname")) {
       return {};
@@ -522,6 +583,56 @@ export class DriverProfileService implements OnModuleInit {
 
     const normalized = value.trim();
     return normalized ? normalized : null;
+  }
+
+  private normalizeEmergencyContactPatch(
+    contact: Partial<DriverProfileEmergencyContact> | null | undefined,
+  ): Partial<DriverProfileEmergencyContact> | null | undefined {
+    if (contact === undefined) {
+      return undefined;
+    }
+    if (contact === null) {
+      return null;
+    }
+    if (typeof contact !== "object" || Array.isArray(contact)) {
+      throw new ApiRequestError(
+        400,
+        "INVALID_DRIVER_PROFILE",
+        "emergencyContact must be an object or null.",
+        { field: "emergencyContact" },
+      );
+    }
+
+    const patch: Partial<DriverProfileEmergencyContact> = {};
+    if (contact.name !== undefined) {
+      patch.name = this.normalizeRequiredText(
+        "emergencyContact.name",
+        contact.name,
+      );
+    }
+    if (contact.phone !== undefined) {
+      patch.phone = this.normalizeRequiredText(
+        "emergencyContact.phone",
+        contact.phone,
+      );
+    }
+    if (contact.relationship !== undefined) {
+      patch.relationship =
+        this.normalizeOptionalText(contact.relationship) ?? null;
+    }
+    if (
+      patch.name === undefined &&
+      patch.phone === undefined &&
+      patch.relationship === undefined
+    ) {
+      throw new ApiRequestError(
+        400,
+        "INVALID_DRIVER_PROFILE",
+        "emergencyContact.name is required for driver profile.",
+        { field: "emergencyContact.name" },
+      );
+    }
+    return patch;
   }
 
   private normalizeEmergencyContact(
@@ -638,7 +749,7 @@ export class DriverProfileService implements OnModuleInit {
   private async saveProfile(
     profile: DriverProfileRecord,
     context: string,
-    patch?: UpdateDriverProfileCommand,
+    patch?: DriverProfileUpdatePatch,
   ) {
     if (!this.repository?.isEnabled()) {
       throw new ApiRequestError(
@@ -649,8 +760,9 @@ export class DriverProfileService implements OnModuleInit {
     }
 
     const beforeWrite = this.profiles.get(profile.driverId);
+    let committed: DriverProfileRecord | undefined;
     try {
-      const committed = await this.repository.upsert(profile, patch);
+      committed = await this.repository.upsert(profile, patch);
       if (committed) profile = committed;
     } catch (error) {
       this.repository.reportPersistenceFailure(error, context);
@@ -658,8 +770,8 @@ export class DriverProfileService implements OnModuleInit {
     }
 
     // Device writers keep their existing synchronous local behavior. Preserve
-    // bindings changed while this save awaited storage; their queued full-record
-    // writes will use the newly committed profile fields, never the old snapshot.
+    // bindings changed while this save awaited storage; their queued writes
+    // only merge binding fields and updatedAt, never reverting profile fields.
     const current = this.profiles.get(profile.driverId);
     const saved =
       current && current !== beforeWrite
@@ -670,6 +782,25 @@ export class DriverProfileService implements OnModuleInit {
           }
         : profile;
     this.profiles.set(profile.driverId, this.clone(saved));
+
+    const requiresExistingEmergencyContact =
+      patch?.emergencyContact !== undefined &&
+      patch.emergencyContact !== null &&
+      (patch.emergencyContact.name === undefined ||
+        patch.emergencyContact.phone === undefined);
+    if (
+      requiresExistingEmergencyContact &&
+      committed &&
+      committed.emergencyContact === null
+    ) {
+      throw new ApiRequestError(
+        409,
+        "DRIVER_PROFILE_EMERGENCY_CONTACT_CONFLICT",
+        "Emergency contact was cleared elsewhere; reload and enter a complete emergency contact.",
+        { field: "emergencyContact" },
+      );
+    }
+
     return saved;
   }
 
@@ -681,11 +812,27 @@ export class DriverProfileService implements OnModuleInit {
       // Only device fields belong to this inherited writer. A snapshot captured
       // before an awaited profile save must not revert its acknowledged fields.
       const current = this.resolveBaseProfile(profile.driverId);
-      await this.repository!.upsert({
-        ...current,
-        deviceBindings: snapshot.deviceBindings,
-        updatedAt: current.updatedAt,
-      });
+      const committed = await this.repository!.upsert(
+        {
+          ...current,
+          deviceBindings: snapshot.deviceBindings,
+          updatedAt: current.updatedAt,
+        },
+        { deviceBindingsOnly: true },
+      );
+      if (committed) {
+        const latest = this.profiles.get(profile.driverId);
+        if (latest) {
+          this.profiles.set(
+            profile.driverId,
+            this.clone({
+              ...committed,
+              deviceBindings: cloneDeviceBindings(latest.deviceBindings),
+              updatedAt: latest.updatedAt,
+            }),
+          );
+        }
+      }
     }).catch((error: unknown) => {
       this.repository!.reportPersistenceFailure(error, context);
     });

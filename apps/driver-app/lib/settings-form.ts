@@ -1,5 +1,6 @@
 import { driverMessage } from "./locale-presentation";
 import type {
+  DriverProfileEmergencyContact,
   DriverProfileRecord,
   DriverSettings,
   UpdateDriverProfileCommand,
@@ -221,11 +222,51 @@ export function buildProfileCommand(
   const trimmedEmergencyPhone = values.emergencyPhone.trim();
   const trimmedEmergencyRelationship = values.emergencyRelationship.trim();
 
-  const emergencyChanged =
-    !initial ||
-    trimmedEmergencyName !== initial.emergencyName.trim() ||
-    trimmedEmergencyPhone !== initial.emergencyPhone.trim() ||
-    trimmedEmergencyRelationship !== initial.emergencyRelationship.trim();
+  const hasNextEmergency = hasEmergencyInput(values);
+  let emergencyPatch:
+    | { emergencyContact: DriverProfileEmergencyContact | null }
+    | undefined;
+  if (!initial) {
+    emergencyPatch = {
+      emergencyContact: hasNextEmergency
+        ? {
+            name: trimmedEmergencyName,
+            phone: trimmedEmergencyPhone,
+            relationship: trimmedEmergencyRelationship || null,
+          }
+        : null,
+    };
+  } else if (!hasNextEmergency) {
+    if (hasEmergencyInput(initial)) {
+      emergencyPatch = { emergencyContact: null };
+    }
+  } else if (!hasEmergencyInput(initial)) {
+    emergencyPatch = {
+      emergencyContact: {
+        name: trimmedEmergencyName,
+        phone: trimmedEmergencyPhone,
+        relationship: trimmedEmergencyRelationship || null,
+      },
+    };
+  } else {
+    const partial: Partial<DriverProfileEmergencyContact> = {};
+    if (trimmedEmergencyName !== initial.emergencyName.trim()) {
+      partial.name = trimmedEmergencyName;
+    }
+    if (trimmedEmergencyPhone !== initial.emergencyPhone.trim()) {
+      partial.phone = trimmedEmergencyPhone;
+    }
+    if (
+      trimmedEmergencyRelationship !== initial.emergencyRelationship.trim()
+    ) {
+      partial.relationship = trimmedEmergencyRelationship || null;
+    }
+    if (Object.keys(partial).length > 0) {
+      emergencyPatch = {
+        emergencyContact: partial as DriverProfileEmergencyContact,
+      };
+    }
+  }
   return {
     ...(trimmedName !== initial?.profileName.trim() && { name: trimmedName }),
     ...(trimmedSurname &&
@@ -238,15 +279,7 @@ export function buildProfileCommand(
     ...(trimmedEmail !== initial?.profileEmail.trim() && {
       email: trimmedEmail || null,
     }),
-    ...(emergencyChanged && {
-      emergencyContact: hasEmergencyInput(values)
-        ? {
-            name: trimmedEmergencyName,
-            phone: trimmedEmergencyPhone,
-            relationship: trimmedEmergencyRelationship || null,
-          }
-        : null,
-    }),
+    ...emergencyPatch,
   };
 }
 

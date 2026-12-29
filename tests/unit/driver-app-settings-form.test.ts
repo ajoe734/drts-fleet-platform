@@ -216,6 +216,45 @@ describe("settings-form helpers", () => {
         profile,
       ),
     ).toEqual({ emergencyContact: null });
+    expect(
+      buildProfileCommand(
+        { ...profile, emergencyRelationship: "兄弟" },
+        profile,
+      ),
+    ).toEqual({ emergencyContact: { relationship: "兄弟" } });
+    expect(
+      buildProfileCommand(
+        { ...profile, emergencyRelationship: "" },
+        profile,
+      ),
+    ).toEqual({ emergencyContact: { relationship: null } });
+    expect(
+      buildProfileCommand(
+        { ...profile, emergencyPhone: "+886-900-000-099" },
+        profile,
+      ),
+    ).toEqual({ emergencyContact: { phone: "+886-900-000-099" } });
+    const noEmergency = profileValuesFromRecord({
+      ...baseProfileRecord,
+      emergencyContact: null,
+    });
+    expect(
+      buildProfileCommand(
+        {
+          ...noEmergency,
+          emergencyName: "新聯絡人",
+          emergencyPhone: "+886-900-000-088",
+          emergencyRelationship: "朋友",
+        },
+        noEmergency,
+      ),
+    ).toEqual({
+      emergencyContact: {
+        name: "新聯絡人",
+        phone: "+886-900-000-088",
+        relationship: "朋友",
+      },
+    });
   });
 
   describe("buildSettingsCommand", () => {
