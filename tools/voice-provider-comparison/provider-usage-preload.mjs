@@ -8,6 +8,7 @@ import {
   isSupportedOpenAiTranscriptionModel,
   OPENAI_NONFATAL_CANCEL_RACE_ERROR_CODE,
 } from "./pricing-and-budget.mjs";
+import { projectGeminiUsage } from "./gemini-usage.mjs";
 import { hashOpaqueValue, scanTextForLeaks } from "./privacy-sanitizer.mjs";
 
 const BUILD_PROVENANCE_FILENAME = ".voice-compare-build-provenance.json";
@@ -105,14 +106,6 @@ export function isLoopbackUrl(rawUrl) {
   } catch {
     return false;
   }
-}
-
-function sanitizeModalityDetails(details) {
-  if (!Array.isArray(details)) return undefined;
-  return details.filter(isPlainObject).map((entry) => ({
-    modality: typeof entry.modality === "string" ? entry.modality : "UNKNOWN",
-    tokenCount: entry.tokenCount,
-  }));
 }
 
 /**
@@ -410,49 +403,15 @@ export function extractOpenAiUsageObservation(
  * `toolUsePromptTokenCount`. Never forwards text, audio, or transcripts.
  */
 export function extractGeminiUsageObservation(frame) {
-  if (!isPlainObject(frame) || !isPlainObject(frame.usageMetadata)) {
+  // A frame without metadata is normal. Present but malformed metadata must
+  // reach the meter even when earlier frames in this turn already had usage.
+  if (!isPlainObject(frame) || !Object.hasOwn(frame, "usageMetadata")) {
     return null;
   }
-  const usage = frame.usageMetadata;
-  const promptTokensDetails = sanitizeModalityDetails(
-    usage.promptTokensDetails,
-  );
-  const responseTokensDetails = sanitizeModalityDetails(
-    usage.responseTokensDetails,
-  );
-  const candidatesTokensDetails = sanitizeModalityDetails(
-    usage.candidatesTokensDetails,
-  );
-  const toolUsePromptTokensDetails = sanitizeModalityDetails(
-    usage.toolUsePromptTokensDetails,
-  );
-  const sanitizedUsage = {
-    totalTokenCount: usage.totalTokenCount,
-    promptTokenCount: usage.promptTokenCount,
-    ...(usage.responseTokenCount !== undefined
-      ? { responseTokenCount: usage.responseTokenCount }
-      : {}),
-    ...(usage.candidatesTokenCount !== undefined
-      ? { candidatesTokenCount: usage.candidatesTokenCount }
-      : {}),
-    ...(usage.thoughtsTokenCount !== undefined
-      ? { thoughtsTokenCount: usage.thoughtsTokenCount }
-      : {}),
-    ...(usage.toolUsePromptTokenCount !== undefined
-      ? { toolUsePromptTokenCount: usage.toolUsePromptTokenCount }
-      : {}),
-    ...(usage.cachedContentTokenCount !== undefined
-      ? { cachedContentTokenCount: usage.cachedContentTokenCount }
-      : {}),
-    ...(promptTokensDetails ? { promptTokensDetails } : {}),
-    ...(responseTokensDetails ? { responseTokensDetails } : {}),
-    ...(candidatesTokensDetails ? { candidatesTokensDetails } : {}),
-    ...(toolUsePromptTokensDetails ? { toolUsePromptTokensDetails } : {}),
-  };
   return {
     kind: "provider_usage",
     provider: "gemini_live",
-    usage: sanitizedUsage,
+    usage: projectGeminiUsage(frame.usageMetadata),
   };
 }
 

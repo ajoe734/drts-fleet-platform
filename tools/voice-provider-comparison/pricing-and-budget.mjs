@@ -1,3 +1,4 @@
+import { inspectGeminiUsage } from "./gemini-usage.mjs";
 import { scanTextForLeaks } from "./privacy-sanitizer.mjs";
 
 export const PRICING_SCHEDULE_VERSION =
@@ -783,166 +784,9 @@ export function parseOpenAiUsagePayload(raw) {
   };
 }
 
-function sumGeminiModalityDetails(details, targetModality) {
-  if (!Array.isArray(details)) return { matched: 0, found: false };
-  let matched = 0;
-  let found = false;
-  for (const entry of details) {
-    if (!isPlainObject(entry)) return null;
-    const count = entry.tokenCount;
-    if (!isNonNegativeInt(count)) return null;
-    const modality =
-      typeof entry.modality === "string" ? entry.modality.toUpperCase() : "";
-    if (modality === targetModality) {
-      matched += count;
-      found = true;
-    }
-  }
-  return { matched, found };
-}
-
-/**
- * Parses Gemini Live `usageMetadata` into a strict, validated token breakdown.
- * Supports BOTH `responseTokenCount` (Live API) and `candidatesTokenCount`
- * (Vertex/generateContent), as well as omitted output field, and prices
- * `thoughtsTokenCount`, `toolUsePromptTokenCount`, and any unattributed
- * `total - prompt - output` remainder conservatively at the audio output rate
- * without double counting.
- */
+// Keep the public usage-or-null contract for callers outside the meter.
 export function parseGeminiUsagePayload(raw) {
-  if (!isPlainObject(raw)) return null;
-  const totalTokens = raw.totalTokenCount;
-  const inputTokens = raw.promptTokenCount;
-  if (!isPositiveInt(totalTokens) || !isNonNegativeInt(inputTokens)) {
-    return null;
-  }
-  if (inputTokens > totalTokens) {
-    return null;
-  }
-
-  const hasResponseCount = raw.responseTokenCount !== undefined;
-  const hasCandidatesCount = raw.candidatesTokenCount !== undefined;
-  if (hasResponseCount && !isNonNegativeInt(raw.responseTokenCount)) {
-    return null;
-  }
-  if (hasCandidatesCount && !isNonNegativeInt(raw.candidatesTokenCount)) {
-    return null;
-  }
-  if (
-    hasResponseCount &&
-    hasCandidatesCount &&
-    raw.responseTokenCount !== raw.candidatesTokenCount
-  ) {
-    return null;
-  }
-
-  const thoughtsTokens = raw.thoughtsTokenCount ?? 0;
-  const toolUsePromptTokens = raw.toolUsePromptTokenCount ?? 0;
-  if (
-    !isNonNegativeInt(thoughtsTokens) ||
-    !isNonNegativeInt(toolUsePromptTokens)
-  ) {
-    return null;
-  }
-
-  let reportedOutputTokens;
-  if (!hasResponseCount && !hasCandidatesCount) {
-    if (inputTokens + thoughtsTokens + toolUsePromptTokens > totalTokens) {
-      return null;
-    }
-    reportedOutputTokens =
-      totalTokens - inputTokens - thoughtsTokens - toolUsePromptTokens;
-  } else {
-    reportedOutputTokens = hasResponseCount
-      ? raw.responseTokenCount
-      : raw.candidatesTokenCount;
-    if (
-      inputTokens +
-        reportedOutputTokens +
-        thoughtsTokens +
-        toolUsePromptTokens >
-      totalTokens
-    ) {
-      return null;
-    }
-  }
-
-  const unattributedTokens =
-    totalTokens -
-    inputTokens -
-    reportedOutputTokens -
-    thoughtsTokens -
-    toolUsePromptTokens;
-  const extraOutputPricedTokens =
-    thoughtsTokens + toolUsePromptTokens + unattributedTokens;
-  const effectiveOutputTokens = totalTokens - inputTokens;
-
-  const cachedTotal = raw.cachedContentTokenCount ?? 0;
-  if (!isNonNegativeInt(cachedTotal) || cachedTotal > inputTokens) {
-    return null;
-  }
-
-  let uncachedAudioInputTokens = 0;
-  let cachedAudioInputTokens = 0;
-  let uncachedTextInputTokens = 0;
-  let cachedTextInputTokens = 0;
-  let breakdownAvailable = false;
-
-  if (Array.isArray(raw.promptTokensDetails)) {
-    const audio = sumGeminiModalityDetails(raw.promptTokensDetails, "AUDIO");
-    const text = sumGeminiModalityDetails(raw.promptTokensDetails, "TEXT");
-    if (!audio || !text) return null;
-    if (audio.matched + text.matched > inputTokens) return null;
-    const unattributed = inputTokens - audio.matched - text.matched;
-    const cachedText = Math.min(cachedTotal, text.matched);
-    const cachedAudio = Math.min(cachedTotal - cachedText, audio.matched);
-    cachedTextInputTokens = cachedText;
-    cachedAudioInputTokens = cachedAudio;
-    uncachedTextInputTokens = text.matched - cachedText;
-    uncachedAudioInputTokens = audio.matched - cachedAudio + unattributed;
-    breakdownAvailable = true;
-  } else {
-    uncachedAudioInputTokens = inputTokens - cachedTotal;
-    cachedAudioInputTokens = cachedTotal;
-  }
-
-  let audioOutputTokens = 0;
-  let textOutputTokens = 0;
-  const outDetailsArray = Array.isArray(raw.responseTokensDetails)
-    ? raw.responseTokensDetails
-    : Array.isArray(raw.candidatesTokensDetails)
-      ? raw.candidatesTokensDetails
-      : null;
-  if (outDetailsArray) {
-    const audio = sumGeminiModalityDetails(outDetailsArray, "AUDIO");
-    const text = sumGeminiModalityDetails(outDetailsArray, "TEXT");
-    if (!audio || !text) return null;
-    if (audio.matched + text.matched > reportedOutputTokens) return null;
-    audioOutputTokens =
-      audio.matched +
-      (reportedOutputTokens - audio.matched - text.matched) +
-      extraOutputPricedTokens;
-    textOutputTokens = text.matched;
-  } else {
-    audioOutputTokens = effectiveOutputTokens;
-  }
-
-  return {
-    total_tokens: totalTokens,
-    input_tokens: inputTokens,
-    output_tokens: effectiveOutputTokens,
-    reported_output_tokens: reportedOutputTokens,
-    thoughts_tokens: thoughtsTokens,
-    tool_use_prompt_tokens: toolUsePromptTokens,
-    unattributed_tokens: unattributedTokens,
-    uncached_audio_input_tokens: uncachedAudioInputTokens,
-    cached_audio_input_tokens: cachedAudioInputTokens,
-    uncached_text_input_tokens: uncachedTextInputTokens,
-    cached_text_input_tokens: cachedTextInputTokens,
-    audio_output_tokens: audioOutputTokens,
-    text_output_tokens: textOutputTokens,
-    breakdown_available: breakdownAvailable,
-  };
+  return inspectGeminiUsage(raw).usage;
 }
 
 export function normalizeProviderUsage(provider, raw) {
@@ -2967,7 +2811,7 @@ export class CostMeter {
     }
   }
 
-  #chargeAdjustment(active, amountUsd) {
+  #chargeAdjustment(active, amountUsd, usageRejection = null) {
     if (!isPositiveFiniteNumber(amountUsd)) return 0;
     const charged = ceilUsdMicros(amountUsd);
     active.upperBoundAdjustmentUsd = ceilUsdMicros(
@@ -2988,6 +2832,7 @@ export class CostMeter {
       this.persistentAdapter.recordIncrementalSpend({
         provider: this.provider,
         callId: active.callId,
+        usageRejection,
         deltaUsd: charged,
         reservationReleaseUsd: releaseUsd,
         remainingReservedAfterUsd: active.diskReservedRemainingUsd,
@@ -3109,6 +2954,7 @@ export class CostMeter {
       reconciledInvalidTranscriptionIds: new Set(),
       missingUsageResponses: 0,
       unmeteredConnections: 0,
+      usageRejections: [],
       invalidUsageCount: 0,
       nonfatalDiagnosticCount: 0,
       nonfatalDiagnostics: [],
@@ -4133,15 +3979,20 @@ export class CostMeter {
       active.openResponses.delete(responseId);
       conn.startedResponses.delete(responseId);
     }
-    const normalized = normalizeProviderUsage(this.provider, rawUsage);
+    const { usage: normalized, rejection } =
+      this.provider === "gemini_live"
+        ? inspectGeminiUsage(rawUsage)
+        : { usage: normalizeProviderUsage(this.provider, rawUsage) };
     if (!normalized) {
       conn.invalidUsageCount += 1;
       conn.inFlightTurn = false;
       conn.turnHasUsage = false;
       active.invalidUsageCount += 1;
+      if (rejection) active.usageRejections.push(rejection);
       const charged = this.#chargeAdjustment(
         active,
         UNMETERED_RESPONSE_UPPER_BOUND_USD[this.provider],
+        rejection,
       );
       this.stopped = true;
       this.stopReason = "invalid_usage_report";
@@ -4673,6 +4524,9 @@ export class CostMeter {
       }
     }
 
+    const rejectionSummary = active.usageRejections.length
+      ? { usage_rejections: active.usageRejections }
+      : {};
     const completelyMissing =
       connectedToProvider &&
       ((active.usageEventCount === 0 && active.transcriptionUsageCount === 0) ||
@@ -4690,6 +4544,7 @@ export class CostMeter {
         this.stopReason = "missing_usage_report";
       }
       const callSummary = {
+        ...rejectionSummary,
         call_id: active.callId,
         connected_to_provider: true,
         duration_seconds: durationSeconds,
@@ -4753,6 +4608,7 @@ export class CostMeter {
         ? "partial_missing"
         : "interrupted_unreconciled";
       const callSummary = {
+        ...rejectionSummary,
         call_id: active.callId,
         connected_to_provider: true,
         duration_seconds: durationSeconds,
@@ -4787,6 +4643,7 @@ export class CostMeter {
       ? "reported"
       : "not_applicable_no_provider_connection";
     const callSummary = {
+      ...rejectionSummary,
       call_id: active.callId,
       connected_to_provider: Boolean(connectedToProvider),
       duration_seconds: durationSeconds,
