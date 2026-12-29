@@ -24991,6 +24991,7 @@ describe("paired carrier media start phase", () => {
             "nobody, a later tap starts late",
             "nobody, ARI reconnected before the answer",
             "nobody, ARI reconnects after the answer",
+            "nobody, ARI is cut off only after the answer",
           ] as const
         )
           // PBX tells of a tap before it tells that its recording ended, and
@@ -24999,7 +25000,7 @@ describe("paired carrier media start phase", () => {
             (now) =>
               finished === "after" ||
               (now !== "nobody, a later tap starts late" &&
-                now !== "nobody, ARI reconnects after the answer"),
+                !now.endsWith(" after the answer")),
           )
           .map((now) => ({ direction, finished, now })),
       ),
@@ -25111,6 +25112,7 @@ describe("paired carrier media start phase", () => {
           (later ?? { name: `Snoop/chan-1-${direction}` }).name,
         ]);
         if (now.includes("starts late")) await start();
+        if (now.endsWith("only after the answer")) await reconnectAri(f);
         if (now.endsWith("reconnects after the answer")) {
           await f.waitForCondition(() => f.ariSockets.length === 2, 1_000);
           f.ariSockets.at(-1)!.fire("open", {});
