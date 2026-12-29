@@ -2197,4 +2197,386 @@ describe("actual SDK JSON transport to typed controller and repository", () => {
     });
     expect(registryRepository.persistChanges).not.toHaveBeenCalled();
   });
+
+  it("refreshes profile authority on the locked tx client after FOR UPDATE and isolates rollback and concurrent local profile writes", async () => {
+    const driverId = "drv-r15-post-lock-profile-001";
+    const d0 = {
+      bindingId: "bind-d0",
+      deviceId: "dev-0",
+      deviceLabel: "Device 0",
+      status: "active" as const,
+      issuedAt: "2026-01-01T00:00:00.000Z",
+      refreshedAt: "2026-01-01T00:00:00.000Z",
+      revokedAt: null,
+    };
+    const d1 = {
+      bindingId: "bind-d1",
+      deviceId: "dev-1",
+      deviceLabel: "Device 1",
+      status: "active" as const,
+      issuedAt: "2026-01-02T00:00:00.000Z",
+      refreshedAt: "2026-01-02T00:00:00.000Z",
+      revokedAt: null,
+    };
+    let dbProfile = {
+      driverId,
+      name: "R15 Driver",
+      phone: "0900-000-001",
+      email: null,
+      photoUrl: null,
+      emergencyContact: null,
+      bankAccount: null,
+      deviceBindings: [d0] as {
+        bindingId: string;
+        deviceId: string;
+        deviceLabel: string;
+        status: "active" | "revoked";
+        issuedAt: string;
+        refreshedAt: string;
+        revokedAt: string | null;
+      }[],
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    let dbDriver = {
+      driverId,
+      name: "R15 Driver",
+      supportedServiceBuckets: ["standard_taxi"] as (
+        | "standard_taxi"
+        | "business_dispatch"
+      )[],
+      workState: "available" as const,
+      licensesValid: true,
+      licenseExpiry: "2030-12-31T00:00:00.000Z",
+      professionalDriverLicenseExpiry: "2030-12-31T00:00:00.000Z",
+      taxiDriverRegistrationExpiry: "2030-12-31T00:00:00.000Z",
+      lifecycleStatus: "active" as const,
+      eligibilityBlockedReasons: [] as string[],
+      dispatchEligible: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      activatedAt: "2026-01-01T00:00:00.000Z",
+      suspendedAt: null,
+      retiredAt: null,
+      profileUpdatedAt: dbProfile.updatedAt,
+      deviceBindings: [d0] as typeof dbProfile.deviceBindings,
+    };
+    const events: string[] = [];
+    let activeTxToken: object | undefined;
+    let shouldFailSave = false;
+    let raceCommittedAfterPrepare = false;
+    let mutateLocalCacheDuringTx = false;
+    const txClient = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes("ops.phase1_driver_profiles")) {
+          events.push("profile:txClient");
+          return { rows: [{ record: structuredClone(dbProfile) }] };
+        }
+        return { rows: [] };
+      }),
+    };
+
+    const profileRepo = {
+      isEnabled: () => true,
+      getActiveTransactionToken: () => activeTxToken,
+      hasActiveTransaction: () => Boolean(activeTxToken),
+      loadAll: async () => [structuredClone(dbProfile)],
+      findByDriverId: vi.fn(
+        async (
+          id: string,
+          executor?: { query: (sql: string) => Promise<{ rows: unknown[] }> },
+        ) => {
+          if (id !== driverId) return null;
+          if (executor) {
+            const res = await executor.query(
+              "SELECT record FROM ops.phase1_driver_profiles WHERE driver_id = $1",
+            );
+            return (
+              (res.rows[0] as { record?: typeof dbProfile } | undefined)
+                ?.record ?? null
+            );
+          }
+          events.push("profile:pool");
+          return structuredClone(dbProfile);
+        },
+      ),
+      upsertWithPrevious: vi.fn(async (next: typeof dbProfile) => {
+        dbProfile = structuredClone(next);
+        return { previous: null, record: structuredClone(next) };
+      }),
+      reportPersistenceFailure: vi.fn(),
+    };
+
+    const audit = new AuditNotificationService();
+    const auditSpy = vi.spyOn(audit, "recordAuditLog");
+    const profileService = new DriverProfileService(
+      audit,
+      profileRepo as never,
+    );
+    await profileService.onModuleInit();
+    const origPrepare =
+      profileService.prepareProfileAuthority.bind(profileService);
+    vi.spyOn(profileService, "prepareProfileAuthority").mockImplementation(
+      async (id: string) => {
+        await origPrepare(id);
+        if (raceCommittedAfterPrepare) {
+          raceCommittedAfterPrepare = false;
+          dbProfile = {
+            ...dbProfile,
+            deviceBindings: [
+              { ...d0, status: "revoked", revokedAt: "2026-01-02T00:00:00.000Z" },
+              d1,
+            ],
+            updatedAt: "2026-01-02T00:00:00.000Z",
+          };
+          dbDriver = {
+            ...dbDriver,
+            licenseExpiry: "2031-12-31T00:00:00.000Z",
+            profileUpdatedAt: "2026-01-02T00:00:00.000Z",
+            deviceBindings: structuredClone(dbProfile.deviceBindings),
+          };
+        }
+      },
+    );
+
+    const registryRepository = {
+      isEnabled: () => true,
+      getActiveTransactionToken: () => activeTxToken,
+      hasActiveTransaction: () => Boolean(activeTxToken),
+      hasDriverMasterWriteTransactionSupport: () => true,
+      withDriverMasterWriteTransaction: vi.fn(
+        async <T>(work: (client: object) => Promise<T>): Promise<T> => {
+          const prev = activeTxToken;
+          activeTxToken = txClient;
+          events.push("tx:begin");
+          try {
+            const result = await work(txClient);
+            events.push("tx:commit");
+            return result;
+          } catch (error) {
+            events.push("tx:rollback");
+            throw error;
+          } finally {
+            activeTxToken = prev;
+          }
+        },
+      ),
+      lockDriver: vi.fn(async (id: string, client?: object) => {
+        events.push(client ? "lockDriver:forUpdate" : "lockDriver:plain");
+        return id === driverId ? structuredClone(dbDriver) : null;
+      }),
+      saveDriverMasterWithExecutor: vi.fn(async (rec: typeof dbDriver) => {
+        events.push("saveDriverMasterWithExecutor");
+        if (mutateLocalCacheDuringTx) {
+          mutateLocalCacheDuringTx = false;
+          // Simulate a newer local profile update that published before tx commit sync.
+          const savedToken = activeTxToken;
+          activeTxToken = undefined;
+          try {
+            await profileService.updateProfile(driverId, {
+              name: "Newer Local Name",
+            });
+          } finally {
+            activeTxToken = savedToken;
+          }
+        }
+        if (shouldFailSave) {
+          throw new Error("r15-simulated-rollback");
+        }
+        dbDriver = structuredClone(rec);
+      }),
+      loadState: async () => ({
+        vehicles: [],
+        drivers: [structuredClone(dbDriver)],
+        supplyPairs: [],
+        contracts: [],
+        policies: [],
+        exclusivities: [],
+        disclosureProfiles: [],
+        driverCredentials: [],
+      }),
+      reportPersistenceFailure: vi.fn(),
+    };
+    const registryService = new RegulatoryRegistryService(
+      new OpsDispatchEventsService(new EventEmitter() as never),
+      audit,
+      profileService,
+      registryRepository as never,
+    );
+    await registryService.onModuleInit();
+
+    // 1) Profile rebind committed after pre-lock prepareProfileAuthority is picked up on tx client after FOR UPDATE.
+    raceCommittedAfterPrepare = true;
+    const licRes = await registryService.updateDriverLicenses(
+      driverId,
+      { professionalDriverLicenseExpiry: "2032-12-31T00:00:00.000Z" },
+      "req-r15-postlock",
+    );
+    expect(events).toEqual([
+      "profile:pool",
+      "tx:begin",
+      "lockDriver:forUpdate",
+      "profile:txClient",
+      "saveDriverMasterWithExecutor",
+      "tx:commit",
+    ]);
+    expect(licRes.deviceBindings).toHaveLength(2);
+    expect(licRes.profileUpdatedAt).toBe("2026-01-02T00:00:00.000Z");
+    expect(dbDriver.deviceBindings).toHaveLength(2);
+    const licAudit = auditSpy.mock.calls.find(
+      ([entry]) => entry.requestId === "req-r15-postlock",
+    )?.[0];
+    expect(licAudit?.oldValuesSummary).toMatchObject({ deviceBindingCount: 2 });
+    expect(licAudit?.newValuesSummary).toMatchObject({ deviceBindingCount: 2 });
+
+    // 2) Transaction rollback does not leak the post-lock profile snapshot into shared cache.
+    raceCommittedAfterPrepare = true;
+    const preRollbackName = profileService.findProfileForDriver(driverId)?.name;
+    let rollbackProfileOverride = false;
+    const origFind = profileRepo.findByDriverId.getMockImplementation()!;
+    profileRepo.findByDriverId.mockImplementation(async (id, executor) => {
+      if (rollbackProfileOverride && executor && id === driverId) {
+        return {
+          ...dbProfile,
+          name: "Uncommitted Rollback Name",
+          updatedAt: "2026-01-03T00:00:00.000Z",
+        };
+      }
+      return origFind(id, executor);
+    });
+    raceCommittedAfterPrepare = false;
+    rollbackProfileOverride = true;
+    shouldFailSave = true;
+    await expect(
+      registryService.updateDriverServiceBuckets(driverId, {
+        supportedServiceBuckets: ["business_dispatch"],
+      }),
+    ).rejects.toThrow("r15-simulated-rollback");
+    shouldFailSave = false;
+    rollbackProfileOverride = false;
+    profileRepo.findByDriverId.mockImplementation(origFind);
+    expect(profileService.findProfileForDriver(driverId)?.name).toBe(
+      preRollbackName,
+    );
+
+    // 3) Commit sync does not overwrite a newer local profileWriteVersion published while tx ran.
+    dbProfile = {
+      ...dbProfile,
+      name: "Older Tx Profile Name",
+      updatedAt: "2026-01-02T12:00:00.000Z",
+    };
+    mutateLocalCacheDuringTx = true;
+    await registryService.updateDriverServiceBuckets(driverId, {
+      supportedServiceBuckets: ["business_dispatch"],
+    });
+    expect(profileService.findProfileForDriver(driverId)?.name).toBe(
+      "Newer Local Name",
+    );
+  });
+
+  it("persists declared licensesValid separately from expiry derivation and never auto-clears explicit false on renewal", async () => {
+    const driverId = "drv-r15-declared-license-001";
+    let dbDriver = {
+      driverId,
+      name: "R15 License Driver",
+      supportedServiceBuckets: ["standard_taxi"] as (
+        | "standard_taxi"
+        | "business_dispatch"
+      )[],
+      workState: "available" as const,
+      licensesValid: true,
+      licenseExpiry: "2030-12-31T00:00:00.000Z",
+      professionalDriverLicenseExpiry: "2032-12-31T00:00:00.000Z",
+      taxiDriverRegistrationExpiry: "2032-12-31T00:00:00.000Z",
+      lifecycleStatus: "active" as const,
+      eligibilityBlockedReasons: [] as string[],
+      dispatchEligible: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      activatedAt: "2026-01-01T00:00:00.000Z",
+      suspendedAt: null,
+      retiredAt: null,
+      profileUpdatedAt: null,
+      deviceBindings: [] as [],
+    };
+    const makeService = async () => {
+      const audit = new AuditNotificationService();
+      const repo = {
+        isEnabled: () => true,
+        hasDriverMasterWriteTransactionSupport: () => true,
+        withDriverMasterWriteTransaction: async <T>(
+          work: (client: object) => Promise<T>,
+        ) => work({}),
+        lockDriver: async (id: string) =>
+          id === driverId ? structuredClone(dbDriver) : null,
+        saveDriverMasterWithExecutor: async (rec: typeof dbDriver) => {
+          dbDriver = structuredClone(rec);
+        },
+        loadState: async () => ({
+          vehicles: [],
+          drivers: [structuredClone(dbDriver)],
+          supplyPairs: [],
+          contracts: [],
+          policies: [],
+          exclusivities: [],
+          disclosureProfiles: [],
+          driverCredentials: [],
+        }),
+        reportPersistenceFailure: vi.fn(),
+      };
+      const svc = new RegulatoryRegistryService(
+        new OpsDispatchEventsService(new EventEmitter() as never),
+        audit,
+        new DriverProfileService(audit),
+        repo as never,
+      );
+      await svc.onModuleInit();
+      return svc;
+    };
+
+    const instA = await makeService();
+    const instB = await makeService();
+
+    // 1) Expiry sets derived licensesValid=false while persisting declared true; renewal from another instance restores validity.
+    const expiredRes = await instA.updateDriverLicenses(driverId, {
+      licenseExpiry: "2000-01-01T00:00:00.000Z",
+    });
+    expect(expiredRes.licensesValid).toBe(false);
+    expect(expiredRes.dispatchEligible).toBe(false);
+    expect(dbDriver.licensesValid).toBe(true);
+
+    await instB.updateDriverServiceBuckets(driverId, {
+      supportedServiceBuckets: ["business_dispatch"],
+    });
+    expect(dbDriver.licensesValid).toBe(true);
+
+    const renewedRes = await instA.updateDriverLicenses(driverId, {
+      licenseExpiry: "2031-12-31T00:00:00.000Z",
+    });
+    expect(renewedRes.licensesValid).toBe(true);
+    expect(renewedRes.dispatchEligible).toBe(true);
+    expect(dbDriver.licensesValid).toBe(true);
+
+    // 2) Same-millisecond explicit licensesValid=false survives date-only renewal on another instance.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2031-01-01T12:00:00.000Z"));
+      await instA.updateDriverServiceBuckets(driverId, {
+        supportedServiceBuckets: ["standard_taxi"],
+      });
+      await instB.updateDriverLicenses(driverId, { licensesValid: false });
+      expect(dbDriver.licensesValid).toBe(false);
+      vi.advanceTimersByTime(5_000);
+      const stillInvalid = await instA.updateDriverLicenses(driverId, {
+        licenseExpiry: "2032-12-31T00:00:00.000Z",
+      });
+      expect(stillInvalid.licensesValid).toBe(false);
+      expect(stillInvalid.dispatchEligible).toBe(false);
+      expect(stillInvalid.eligibilityBlockedReasons).toContain(
+        "licenses_invalid",
+      );
+      expect(dbDriver.licensesValid).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

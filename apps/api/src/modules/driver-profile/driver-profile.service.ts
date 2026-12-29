@@ -1,4 +1,5 @@
 import { Injectable, OnModuleInit, Optional } from "@nestjs/common";
+import type { PoolClient } from "pg";
 
 import type {
   AuditLogRecord,
@@ -16,6 +17,7 @@ import {
   maskName,
   maskPhone,
 } from "../../common/sensitive-data-policy";
+import type { DatabaseService } from "../../common/db";
 import { AuditNotificationService } from "../audit-notification/audit-notification.service";
 import {
   DriverProfileRepository,
@@ -210,6 +212,97 @@ export class DriverProfileService implements OnModuleInit {
       return;
     }
     await this.refreshProfileAuthority(driverId);
+  }
+
+  /**
+   * Re-reads the committed driver profile using the caller's transactional
+   * executor without awaiting `profileWrites` or checking out a second pool
+   * connection (safe while holding a row lock, including on max=1 pools).
+   * Keeps transactional reads isolated from the shared process cache.
+   */
+  async refreshProfileAuthorityInTransaction(
+    driverId: string,
+    executor?: PoolClient | Pick<DatabaseService, "query">,
+  ): Promise<{
+    loaded: boolean;
+    persisted: DriverProfileRecord | null;
+    profile: DriverProfileRecord | null;
+  }> {
+    const normalizedDriverId = driverId.trim();
+    if (!this.repository?.isEnabled()) {
+      return {
+        loaded: false,
+        persisted: null,
+        profile: this.findProfileForDriver(normalizedDriverId),
+      };
+    }
+    const queryExecutor =
+      executor && typeof executor.query === "function" ? executor : undefined;
+    const txToken = this.getActiveTransactionToken() ?? queryExecutor;
+    const deviceBindingVersionBeforeRead = txToken
+      ? this.getTxDeviceBindingWriteVersion(txToken, normalizedDriverId)
+      : this.getDeviceBindingWriteVersion(normalizedDriverId);
+    const persisted = await this.repository.findByDriverId(
+      normalizedDriverId,
+      queryExecutor,
+    );
+    if (txToken) {
+      this.publishReadProfileToTxCache(
+        txToken,
+        normalizedDriverId,
+        persisted,
+        deviceBindingVersionBeforeRead,
+      );
+      const txResolved =
+        this.txProfiles.get(txToken)?.get(normalizedDriverId) ??
+        this.seedProfiles.get(normalizedDriverId) ??
+        null;
+      return {
+        loaded: true,
+        persisted,
+        profile: txResolved ? this.clone(txResolved) : null,
+      };
+    }
+    const resolved = persisted ?? this.seedProfiles.get(normalizedDriverId) ?? null;
+    return {
+      loaded: true,
+      persisted,
+      profile: resolved ? this.clone(resolved) : null,
+    };
+  }
+
+  captureProfileCacheVersions(driverId: string): {
+    profileWriteVersion: number;
+    deviceBindingWriteVersion: number;
+  } {
+    const normalizedDriverId = driverId.trim();
+    return {
+      profileWriteVersion: this.getProfileWriteVersion(normalizedDriverId),
+      deviceBindingWriteVersion:
+        this.getDeviceBindingWriteVersion(normalizedDriverId),
+    };
+  }
+
+  syncCommittedProfileToCache(
+    driverId: string,
+    persisted: DriverProfileRecord | null,
+    versionsBeforeRead: {
+      profileWriteVersion: number;
+      deviceBindingWriteVersion: number;
+    },
+  ): void {
+    if (
+      this.getActiveTransactionToken() ||
+      this.repository?.hasActiveTransaction?.()
+    ) {
+      return;
+    }
+    this.publishReadProfileToCache(
+      driverId.trim(),
+      persisted,
+      versionsBeforeRead.profileWriteVersion,
+      versionsBeforeRead.deviceBindingWriteVersion,
+    );
   }
 
   async prepareAllProfilesAuthority(): Promise<void> {

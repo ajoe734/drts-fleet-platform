@@ -1,4 +1,5 @@
 import { Injectable, Logger, Optional } from "@nestjs/common";
+import type { PoolClient } from "pg";
 
 import type {
   DriverProfileEmergencyContact,
@@ -312,10 +313,14 @@ export class DriverProfileRepository {
     return { previous: null, record };
   }
 
-  async findByDriverId(driverId: string): Promise<DriverProfileRecord | null> {
+  async findByDriverId(
+    driverId: string,
+    executor?: PoolClient | Pick<DatabaseService, "query">,
+  ): Promise<DriverProfileRecord | null> {
     if (!this.isEnabled())
       throw new Error("Profile lookup requires a database.");
-    const result = await this.databaseService!.query<JsonRecordRow>(
+    const runner = executor ?? this.databaseService!;
+    const result = await runner.query<JsonRecordRow>(
       "SELECT record FROM ops.phase1_driver_profiles WHERE driver_id = $1",
       [driverId],
     );
