@@ -1,0 +1,810 @@
+import { randomUUID } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import type {
+  NativeVoiceDuplexEvent,
+  NativeVoiceTransportEvent,
+  NativeVoiceTransportLike,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
+import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session";
+import { OpenAiRealtimeDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
+import { TIMING_MODE_MISMATCH_CLARIFICATION_ACTION } from "../../../apps/voice-media-worker/src/providers/native-voice/booking-timing-intent";
+
+interface WireDouble {
+  readonly transport: NativeVoiceTransportLike;
+  readonly sent: Record<string, unknown>[];
+  closed: boolean;
+  open(): void;
+  message(payload: Record<string, unknown>): void;
+  close(): void;
+}
+
+function createWire(): WireDouble {
+  const listeners = new Map<
+    string,
+    Array<(event: NativeVoiceTransportEvent) => void>
+  >();
+  const sent: Record<string, unknown>[] = [];
+  let closed = false;
+  const emit = (type: string, event: NativeVoiceTransportEvent = {}) => {
+    for (const listener of listeners.get(type) ?? []) listener(event);
+  };
+  return {
+    sent,
+    get closed() {
+      return closed;
+    },
+    transport: {
+      send(data) {
+        if (typeof data === "string") {
+          sent.push(JSON.parse(data) as Record<string, unknown>);
+        }
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        emit("close");
+      },
+      addEventListener(type, listener) {
+        const list = listeners.get(type) ?? [];
+        list.push(listener);
+        listeners.set(type, list);
+      },
+    },
+    open() {
+      emit("open");
+    },
+    message(payload) {
+      emit("message", { data: JSON.stringify(payload) });
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      emit("close");
+    },
+  };
+}
+
+const ON_DEMAND_ARGS = {
+  pickup_location_ref: "loc_pickup_verified",
+  dropoff_location_ref: "loc_dropoff_verified",
+  timing: { mode: "on_demand" as const },
+  passenger_count: 1,
+};
+
+const SCHEDULED_ARGS = {
+  pickup_location_ref: "loc_pickup_verified",
+  dropoff_location_ref: "loc_dropoff_verified",
+  timing: {
+    mode: "scheduled" as const,
+    pickup_at: "2026-12-30T06:30:00+08:00",
+    time_zone: "Asia/Taipei",
+  },
+  passenger_count: 1,
+};
+
+const CHANGE_TO_ON_DEMAND_ARGS = {
+  booking_ref: "bkg_existing_1",
+  changes: {
+    timing: { mode: "on_demand" as const },
+  },
+};
+
+const CANCEL_ARGS = {
+  booking_ref: "bkg_existing_1",
+  reason: "行程取消",
+};
+
+function createGeminiRig() {
+  const wires: WireDouble[] = [];
+  const events: NativeVoiceDuplexEvent[] = [];
+  const session = new GeminiLiveDuplexSession(
+    () => {
+      const wire = createWire();
+      wires.push(wire);
+      return wire.transport;
+    },
+    {
+      url: "wss://example.invalid/gemini",
+      headers: {},
+      model: "gemini-live-2.5-flash-native-audio",
+      voice: "Aoede",
+      now: () => new Date("2026-12-29T05:00:00Z"),
+    },
+  );
+  session.onEvent((event) => events.push(event));
+
+  const connect = async (sessionId = "gem-sess-1") => {
+    const ready = session.connect();
+    const wire = wires.at(-1)!;
+    wire.open();
+    wire.message({ setupComplete: { sessionId } });
+    await ready;
+    return wire;
+  };
+
+  const reconnect = async (sessionId = "gem-sess-2") => {
+    const ready = session.reconnect();
+    const wire = wires.at(-1)!;
+    wire.open();
+    wire.message({ setupComplete: { sessionId } });
+    await ready;
+    return wire;
+  };
+
+  const say = (wire: WireDouble, text: string, finished = true) => {
+    wire.message({
+      serverContent: { inputTranscription: { text, finished } },
+    });
+  };
+
+  const callTool = (
+    wire: WireDouble,
+    id: string,
+    name: string,
+    args: Record<string, unknown>,
+  ) => {
+    wire.message({ toolCall: { functionCalls: [{ id, name, args }] } });
+  };
+
+  const toolResponses = (wire: WireDouble) =>
+    wire.sent
+      .filter((frame) => "toolResponse" in frame)
+      .map(
+        (frame) =>
+          (
+            frame.toolResponse as {
+              functionResponses: Array<{
+                id: string;
+                name: string;
+                response: Record<string, unknown>;
+              }>;
+            }
+          ).functionResponses[0]!,
+      );
+
+  const proposals = () => events.filter((e) => e.kind === "tool_proposal");
+
+  const playModelAudio = (wire: WireDouble) => {
+    wire.message({
+      serverContent: {
+        modelTurn: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: "audio/pcm;rate=24000",
+                data: Buffer.from(Int16Array.of(500, 500, 500).buffer).toString(
+                  "base64",
+                ),
+              },
+            },
+          ],
+        },
+        turnComplete: true,
+      },
+    });
+  };
+
+  return {
+    session,
+    wires,
+    events,
+    connect,
+    reconnect,
+    say,
+    callTool,
+    toolResponses,
+    proposals,
+    playModelAudio,
+  };
+}
+
+function createOpenAiRig(enableTranscription = true) {
+  const wires: WireDouble[] = [];
+  const events: NativeVoiceDuplexEvent[] = [];
+  let seq = 0;
+  let respSeq = 0;
+  const session = new OpenAiRealtimeDuplexSession(
+    () => {
+      const wire = createWire();
+      wires.push(wire);
+      return wire.transport;
+    },
+    "wss://example.invalid/openai",
+    "offline-test-token",
+    undefined,
+    { now: () => new Date("2026-12-29T05:00:00Z") },
+  );
+  if (enableTranscription) {
+    session.configureInputTranscription("whisper-1");
+  }
+  session.onEvent((event) => events.push(event));
+
+  const sendServer = (wire: WireDouble, event: Record<string, unknown>) => {
+    wire.message({ event_id: `evt_${++seq}`, ...event });
+  };
+
+  const connect = async (sessionId = "oai-sess-1") => {
+    const ready = session.connect();
+    const wire = wires.at(-1)!;
+    wire.open();
+    sendServer(wire, {
+      type: "session.created",
+      session: { id: sessionId, type: "realtime" },
+    });
+    await ready;
+    return wire;
+  };
+
+  const reconnect = async (sessionId = "oai-sess-2") => {
+    const ready = session.reconnect();
+    const wire = wires.at(-1)!;
+    wire.open();
+    sendServer(wire, {
+      type: "session.created",
+      session: { id: sessionId, type: "realtime" },
+    });
+    await ready;
+    return wire;
+  };
+
+  const speechStart = (wire: WireDouble, itemId: string) => {
+    sendServer(wire, {
+      type: "input_audio_buffer.speech_started",
+      audio_start_ms: 0,
+      item_id: itemId,
+    });
+  };
+
+  const speechStop = (wire: WireDouble, itemId: string) => {
+    sendServer(wire, {
+      type: "input_audio_buffer.speech_stopped",
+      audio_end_ms: 1000,
+      item_id: itemId,
+    });
+  };
+
+  const transcribe = (wire: WireDouble, itemId: string, transcript: string) => {
+    sendServer(wire, {
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: itemId,
+      content_index: 0,
+      transcript,
+    });
+  };
+
+  const say = (wire: WireDouble, itemId: string, transcript: string) => {
+    speechStart(wire, itemId);
+    speechStop(wire, itemId);
+    transcribe(wire, itemId, transcript);
+  };
+
+  const callTool = (
+    wire: WireDouble,
+    callId: string,
+    name: string,
+    args: Record<string, unknown>,
+    opts?: { finish?: boolean; responseId?: string },
+  ) => {
+    const responseId = opts?.responseId ?? `resp_${++respSeq}`;
+    sendServer(wire, {
+      type: "response.created",
+      response: { id: responseId, status: "in_progress" },
+    });
+    sendServer(wire, {
+      type: "response.function_call_arguments.done",
+      response_id: responseId,
+      item_id: `item_${callId}`,
+      output_index: 0,
+      call_id: callId,
+      name,
+      arguments: JSON.stringify(args),
+    });
+    if (opts?.finish !== false) {
+      sendServer(wire, {
+        type: "response.done",
+        response: { id: responseId, status: "completed", output: [] },
+      });
+    }
+    return responseId;
+  };
+
+  const functionOutputs = (wire: WireDouble) =>
+    wire.sent
+      .filter(
+        (frame) =>
+          frame.type === "conversation.item.create" &&
+          (frame.item as { type?: string } | undefined)?.type ===
+            "function_call_output",
+      )
+      .map((frame) => {
+        const item = frame.item as { call_id: string; output: string };
+        return {
+          call_id: item.call_id,
+          response: JSON.parse(item.output) as Record<string, unknown>,
+        };
+      });
+
+  const responseCreates = (wire: WireDouble) =>
+    wire.sent.filter((frame) => frame.type === "response.create");
+
+  const proposals = () => events.filter((e) => e.kind === "tool_proposal");
+
+  return {
+    session,
+    wires,
+    events,
+    sendServer,
+    connect,
+    reconnect,
+    speechStart,
+    speechStop,
+    transcribe,
+    say,
+    callTool,
+    functionOutputs,
+    responseCreates,
+    proposals,
+  };
+}
+
+function expectClarificationPayload(
+  response: Record<string, unknown>,
+  correlationRef: string,
+) {
+  expect(response).toMatchObject({
+    tool: "prepare_booking",
+    outcome: "needs_input",
+    retryable: true,
+    suggested_next_actions: ["prepare_booking"],
+    correlation_ref: correlationRef,
+    data: {
+      clarification_required: true,
+      reason: "timing_mode_mismatch",
+      requested_mode: "on_demand",
+      expected_mode: "scheduled",
+      action_required: TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
+    },
+  });
+}
+
+describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: GeminiLiveDuplexSession event sequences", () => {
+  it("preserves mismatch lock across reconnect and unlocks only on new caller speech", async () => {
+    const rig = createGeminiRig();
+    try {
+      const wire1 = await rig.connect("gem-1");
+      rig.say(wire1, "我要預約明天早上六點半的一般計程車");
+      rig.callTool(wire1, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(rig.toolResponses(wire1)).toHaveLength(1);
+      expectClarificationPayload(rig.toolResponses(wire1)[0]!.response, "1:c1");
+
+      // Reconnect before caller responds; model retries on_demand immediately.
+      const wire2 = await rig.reconnect("gem-2");
+      rig.callTool(wire2, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(rig.toolResponses(wire2)).toHaveLength(1);
+      expectClarificationPayload(rig.toolResponses(wire2)[0]!.response, "2:c2");
+
+      // New caller speech switches to now -> proposal allowed.
+      rig.say(wire2, "不好意思，改現在出發");
+      rig.callTool(wire2, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(1);
+      expect(rig.proposals()[0]!.callId).toBe("2:c3");
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("blocks late tails, empty finish, and exact replays; unlocks on prompt boundary + new ambiguous or immediate reply", async () => {
+    const rig = createGeminiRig();
+    try {
+      const wire = await rig.connect();
+      rig.say(wire, "我要預約明天早上六點半", false);
+      rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+
+      // Late tail of unfinished utterance + empty finish + exact replay all stay blocked.
+      rig.say(wire, "的一般計程車", true);
+      rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      rig.say(wire, "   ", true);
+      rig.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      rig.say(wire, "我要預約明天早上六點半的一般計程車", true);
+      rig.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(rig.toolResponses(wire)).toHaveLength(4);
+
+      // Model speaks clarification; caller replies with reiterated reservation -> still blocks on_demand, allows scheduled.
+      rig.playModelAudio(wire);
+      rig.say(wire, "還是要預約明天早上七點", true);
+      rig.callTool(wire, "c5", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      rig.callTool(wire, "c6", "prepare_booking", SCHEDULED_ARGS);
+      expect(rig.proposals()).toHaveLength(1);
+      expect(rig.proposals()[0]!.callId).toBe("1:c6");
+
+      // New reservation then brief ambiguous reply unlocks for readback + isExplicitConsent.
+      rig.say(wire, "我要預約後天下午兩點", true);
+      rig.callTool(wire, "c7", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(1);
+      rig.say(wire, "對", true);
+      rig.callTool(wire, "c8", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(2);
+      expect(rig.proposals()[1]!.callId).toBe("1:c8");
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("allows immediate, negated reservation, POI names, existing-booking inquiry, change/cancel, and missing transcripts", async () => {
+    const rig = createGeminiRig();
+    try {
+      const wire = await rig.connect();
+
+      // Missing transcripts throughout start of call -> never blocks.
+      rig.callTool(wire, "m1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(1);
+
+      for (const [idx, phrase] of [
+        "我現在就要車",
+        "不要預約，現在就要",
+        "我在七點半便利商店要叫車",
+        "我在三點水餐廳要叫車",
+        "我想查我明天的預約單",
+      ].entries()) {
+        rig.say(wire, phrase);
+        rig.callTool(wire, `ok_${idx}`, "prepare_booking", ON_DEMAND_ARGS);
+      }
+      expect(rig.proposals()).toHaveLength(6);
+
+      // Unlisted store name clarifies at most once, then unlocks on caller reply.
+      rig.say(wire, "我在七點半星光小築要叫車");
+      rig.callTool(wire, "poi_1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(6);
+      rig.say(wire, "那是店名");
+      rig.callTool(wire, "poi_2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(7);
+
+      // Change & cancel are never blocked even during an active reservation mismatch.
+      rig.say(wire, "我要預約明天早上六點半的一般計程車");
+      rig.callTool(
+        wire,
+        "chg_1",
+        "prepare_booking_change",
+        CHANGE_TO_ON_DEMAND_ARGS,
+      );
+      rig.callTool(wire, "can_1", "prepare_booking_cancellation", CANCEL_ARGS);
+      expect(rig.proposals()).toHaveLength(9);
+      expect(rig.toolResponses(wire)).toHaveLength(1);
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("isolates state across calls, keeps isolated confirmation unchanged, and leaks zero PII", async () => {
+    const secretPhone = "0912345678";
+    const rig1 = createGeminiRig();
+    const rig2 = createGeminiRig();
+    try {
+      const wire1 = await rig1.connect("gem-call-1");
+      const wire2 = await rig2.connect("gem-call-2");
+
+      rig1.say(wire1, `電話 ${secretPhone} 我要預約明天早上六點半的一般計程車`);
+      rig1.callTool(wire1, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig1.proposals()).toHaveLength(0);
+
+      // Verify zero transcript or phone leakage in sent toolResponse and emitted events.
+      const serializedResp = JSON.stringify(rig1.toolResponses(wire1));
+      const serializedEvents = JSON.stringify(rig1.events);
+      expect(serializedResp).not.toContain(secretPhone);
+      expect(serializedResp).not.toContain("明天早上六點半");
+      expect(serializedEvents).not.toContain(secretPhone);
+      expect(serializedEvents).not.toContain("明天早上六點半");
+
+      // Separate call rig2 is unaffected.
+      rig2.callTool(wire2, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig2.proposals()).toHaveLength(1);
+
+      // Isolated confirmation child connection keeps exact confirmation behavior and setup.
+      const ac = new AbortController();
+      rig1.session.requestConfirmationDecision(
+        {
+          requestId: randomUUID(),
+          audio: Uint8Array.of(0x7f, 0x7e),
+          instructions: "只判定確認或拒絕",
+        },
+        ac.signal,
+      );
+      const childWire = rig1.wires[1]!;
+      childWire.open();
+      const childSetup = childWire.sent[0] as {
+        setup: {
+          realtimeInputConfig?: {
+            automaticActivityDetection?: { disabled?: boolean };
+          };
+          inputAudioTranscription?: unknown;
+          tools: Array<{ functionDeclarations: Array<{ name: string }> }>;
+        };
+      };
+      expect(
+        childSetup.setup.realtimeInputConfig?.automaticActivityDetection
+          ?.disabled,
+      ).toBe(true);
+      expect(childSetup.setup.inputAudioTranscription).toEqual({});
+      expect(
+        childSetup.setup.tools[0]!.functionDeclarations.map((d) => d.name),
+      ).toEqual(["respond_to_confirmation"]);
+      childWire.message({ setupComplete: { sessionId: "gem-iso-1" } });
+      await Promise.resolve();
+      childWire.message({
+        serverContent: { inputTranscription: { text: "好", finished: true } },
+      });
+      childWire.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "iso_call",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop-1", decision: "confirm" },
+            },
+          ],
+        },
+      });
+      expect(
+        rig1.events.some(
+          (e) =>
+            e.kind === "tool_proposal" &&
+            e.proposal.name === "respond_to_confirmation",
+        ),
+      ).toBe(true);
+      ac.abort();
+    } finally {
+      rig1.session.terminate();
+      rig2.session.terminate();
+    }
+  });
+});
+
+describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: OpenAiRealtimeDuplexSession event sequences", () => {
+  it("preserves mismatch lock across reconnect and allows reused item_id on new socket", async () => {
+    const rig = createOpenAiRig(true);
+    try {
+      const wire1 = await rig.connect("oai-1");
+      rig.say(wire1, "item_1", "我要預約明天早上六點半的一般計程車");
+      rig.callTool(wire1, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(rig.functionOutputs(wire1)).toHaveLength(1);
+      expectClarificationPayload(rig.functionOutputs(wire1)[0]!.response, "c1");
+      expect(rig.responseCreates(wire1)).toHaveLength(1);
+
+      // Reconnect preserves lock when model retries with no new caller speech.
+      const wire2 = await rig.reconnect("oai-2");
+      rig.callTool(wire2, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(rig.functionOutputs(wire2)).toHaveLength(1);
+      expectClarificationPayload(rig.functionOutputs(wire2)[0]!.response, "c2");
+
+      // Reused item_id on new socket is treated as genuinely new caller speech.
+      rig.say(wire2, "item_1", "現在就要");
+      rig.callTool(wire2, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(1);
+      expect(rig.proposals()[0]!.callId).toBe("c3");
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("handles out-of-order late transcripts, replays, late scheduled transcript, and failed post-clarification ASR", async () => {
+    const rig = createOpenAiRig(true);
+    try {
+      const wire = await rig.connect();
+      rig.speechStart(wire, "item_0");
+      rig.speechStop(wire, "item_0");
+
+      rig.say(wire, "item_1", "我要預約明天早上六點半的一般計程車");
+      rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+
+      // Late neutral transcript from older item_0 must NOT unlock.
+      rig.transcribe(wire, "item_0", "你好");
+      rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+
+      // Replayed item_1 transcript must NOT unlock.
+      rig.transcribe(wire, "item_1", "我要預約明天早上六點半的一般計程車");
+      rig.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+
+      // Only one recovery response.create was emitted across all three retries.
+      expect(rig.responseCreates(wire)).toHaveLength(1);
+
+      // Caller reiterates reservation -> still blocks on_demand, allows scheduled.
+      rig.say(wire, "item_2", "明天早上七點預約");
+      rig.callTool(wire, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      rig.callTool(wire, "c5", "prepare_booking", SCHEDULED_ARGS);
+      expect(rig.proposals()).toHaveLength(1);
+      expect(rig.proposals()[0]!.callId).toBe("c5");
+
+      // Failed transcription on a genuine post-clarification caller turn does not stall.
+      rig.say(wire, "item_3", "預約後天下午三點");
+      rig.callTool(wire, "c6", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(1);
+      rig.speechStart(wire, "item_4");
+      rig.speechStop(wire, "item_4");
+      rig.sendServer(wire, {
+        type: "conversation.item.input_audio_transcription.failed",
+        item_id: "item_4",
+        content_index: 0,
+        error: { type: "server_error", message: "asr failed" },
+      });
+      rig.callTool(wire, "c7", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(2);
+      expect(rig.proposals()[1]!.callId).toBe("c7");
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("allows immediate, negated reservation, POI names, existing-booking inquiry, change/cancel, and missing transcription config", async () => {
+    // Missing transcription config -> never blocks and never assumes consent.
+    const noAsr = createOpenAiRig(false);
+    try {
+      const wire = await noAsr.connect();
+      noAsr.callTool(wire, "n1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(noAsr.proposals()).toHaveLength(1);
+      expect(noAsr.session.supportsInputTranscript).toBe(false);
+    } finally {
+      noAsr.session.terminate();
+    }
+
+    const rig = createOpenAiRig(true);
+    try {
+      const wire = await rig.connect();
+      for (const [idx, phrase] of [
+        "我現在就要車",
+        "不要預約，現在就要",
+        "我在七點半便利商店要叫車",
+        "我在三點水餐廳要叫車",
+        "我想查我明天的預約單",
+      ].entries()) {
+        rig.say(wire, `item_ok_${idx}`, phrase);
+        rig.callTool(wire, `ok_${idx}`, "prepare_booking", ON_DEMAND_ARGS);
+      }
+      expect(rig.proposals()).toHaveLength(5);
+
+      // Unlisted store name clarifies at most once.
+      rig.say(wire, "item_poi_1", "我在七點半星光小築要叫車");
+      rig.callTool(wire, "poi_1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(5);
+      rig.say(wire, "item_poi_2", "對");
+      rig.callTool(wire, "poi_2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(6);
+
+      // Change & cancel are never blocked.
+      rig.say(wire, "item_res_1", "我要預約明天早上六點半的一般計程車");
+      rig.callTool(
+        wire,
+        "chg_1",
+        "prepare_booking_change",
+        CHANGE_TO_ON_DEMAND_ARGS,
+      );
+      rig.callTool(wire, "can_1", "prepare_booking_cancellation", CANCEL_ARGS);
+      expect(rig.proposals()).toHaveLength(8);
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("fences interrupted responses, isolates cross-call state, leaves isolated confirmation unchanged, and leaks zero PII in function_call_output", async () => {
+    const secretPhone = "0987654321";
+    const rig1 = createOpenAiRig(true);
+    const rig2 = createOpenAiRig(true);
+    try {
+      const wire1 = await rig1.connect("oai-call-1");
+      const wire2 = await rig2.connect("oai-call-2");
+
+      rig1.say(
+        wire1,
+        "item_pii",
+        `電話 ${secretPhone} 我要預約明天早上六點半的一般計程車`,
+      );
+      // Interrupted response must not emit proposal, output, or mutate tracker.
+      const respId = "resp_interrupted";
+      rig1.sendServer(wire1, {
+        type: "response.created",
+        response: { id: respId, status: "in_progress" },
+      });
+      rig1.session.cancelResponse(respId);
+      rig1.sendServer(wire1, {
+        type: "response.function_call_arguments.done",
+        response_id: respId,
+        item_id: "item_fc_int",
+        output_index: 0,
+        call_id: "c_int",
+        name: "prepare_booking",
+        arguments: JSON.stringify(ON_DEMAND_ARGS),
+      });
+      rig1.sendServer(wire1, {
+        type: "response.done",
+        response: { id: respId, status: "cancelled", output: [] },
+      });
+      expect(rig1.proposals()).toHaveLength(0);
+      expect(rig1.functionOutputs(wire1)).toHaveLength(0);
+
+      // Next active response IS blocked and leaks zero PII in function_call_output.
+      rig1.callTool(wire1, "c_active", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig1.proposals()).toHaveLength(0);
+      const outputs = rig1.functionOutputs(wire1);
+      expect(outputs).toHaveLength(1);
+      const serialized = JSON.stringify(outputs);
+      expect(serialized).not.toContain(secretPhone);
+      expect(serialized).not.toContain("明天早上六點半");
+
+      // Separate call rig2 is unaffected.
+      rig2.callTool(wire2, "c_other", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig2.proposals()).toHaveLength(1);
+
+      // Isolated confirmation path remains untouched.
+      const ac = new AbortController();
+      const requestId = randomUUID();
+      rig1.session.requestConfirmationDecision(
+        {
+          requestId,
+          audio: Uint8Array.of(0x7f, 0x7e),
+          instructions: "confirm",
+        },
+        ac.signal,
+      );
+      rig1.sendServer(wire1, {
+        type: "response.created",
+        response: {
+          id: "resp_iso",
+          status: "in_progress",
+          metadata: { confirmation_request_id: requestId },
+        },
+      });
+      const isoArgs = JSON.stringify({
+        proposal_ref: "prop-1",
+        decision: "confirm",
+      });
+      rig1.sendServer(wire1, {
+        type: "response.function_call_arguments.done",
+        response_id: "resp_iso",
+        item_id: "item_iso",
+        output_index: 0,
+        call_id: "call_iso",
+        name: "respond_to_confirmation",
+        arguments: isoArgs,
+      });
+      rig1.sendServer(wire1, {
+        type: "response.done",
+        response: {
+          id: "resp_iso",
+          status: "completed",
+          metadata: { confirmation_request_id: requestId },
+          output: [
+            {
+              type: "function_call",
+              id: "item_iso",
+              call_id: "call_iso",
+              name: "respond_to_confirmation",
+              arguments: isoArgs,
+            },
+          ],
+        },
+      });
+      expect(
+        rig1.events.some(
+          (e) =>
+            e.kind === "tool_proposal" &&
+            e.confirmationRequestId === requestId &&
+            e.proposal.name === "respond_to_confirmation",
+        ),
+      ).toBe(true);
+      ac.abort();
+    } finally {
+      rig1.session.terminate();
+      rig2.session.terminate();
+    }
+  });
+});

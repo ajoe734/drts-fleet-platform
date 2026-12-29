@@ -6,6 +6,7 @@ import type {
 } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session";
 import { OpenAiRealtimeDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
+import { TIMING_MODE_MISMATCH_CLARIFICATION_ACTION } from "../../../apps/voice-media-worker/src/providers/native-voice/booking-timing-intent";
 
 interface MockTransport {
   readonly transport: NativeVoiceTransportLike;
@@ -60,8 +61,8 @@ const ON_DEMAND_BOOKING_ARGS = {
   passenger_count: 1,
 };
 
-describe("VOICE-RESERVATION-MODE-MISMATCH-20261229 offline baseline reproduction (pre-wiring)", () => {
-  it("GeminiLiveDuplexSession main dialogue omits inputAudioTranscription and emits prepare_booking(on_demand) directly after a reservation utterance", async () => {
+describe("VOICE-RESERVATION-MODE-MISMATCH-20261229 run-36 regression (fixed dual-provider wiring)", () => {
+  it("GeminiLiveDuplexSession enables main-dialogue inputAudioTranscription and blocks consecutive 678ms on_demand calls before new caller speech", async () => {
     const sockets: MockTransport[] = [];
     const events: NativeVoiceDuplexEvent[] = [];
     const session = new GeminiLiveDuplexSession(
@@ -88,10 +89,10 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229 offline baseline reproduction
       const setupFrame = socket.sent[0] as {
         setup?: { inputAudioTranscription?: unknown };
       };
-      // Baseline gap #1: main-dialogue setup does not enable inputAudioTranscription.
-      expect(setupFrame.setup?.inputAudioTranscription).toBeUndefined();
+      expect(setupFrame.setup?.inputAudioTranscription).toEqual({});
+      expect(session.supportsInputTranscript).toBe(false);
 
-      socket.message({ setupComplete: { sessionId: "repro-gemini-1" } });
+      socket.message({ setupComplete: { sessionId: "fixed-gemini-1" } });
       await connecting;
 
       // Caller says they want a reservation for tomorrow morning at 6:30.
@@ -103,12 +104,23 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229 offline baseline reproduction
           },
         },
       });
-      // Model mistakenly emits prepare_booking with timing.mode=on_demand.
+      // Model mistakenly emits prepare_booking(on_demand) twice (42,040ms and 42,718ms, +678ms).
       socket.message({
         toolCall: {
           functionCalls: [
             {
-              id: "call_repro_1",
+              id: "call_42040ms",
+              name: "prepare_booking",
+              args: ON_DEMAND_BOOKING_ARGS,
+            },
+          ],
+        },
+      });
+      socket.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "call_42718ms",
               name: "prepare_booking",
               args: ON_DEMAND_BOOKING_ARGS,
             },
@@ -121,21 +133,47 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229 offline baseline reproduction
         (frame) => "toolResponse" in frame,
       );
 
-      // Baseline gap #2: session still emits the on_demand proposal directly without
-      // returning a clarification toolResponse (requires scope expansion to wire
-      // gemini-live-duplex-session.ts).
-      expect(proposals).toHaveLength(1);
-      expect(proposals[0]!.proposal.name).toBe("prepare_booking");
-      if (proposals[0]!.proposal.name === "prepare_booking") {
-        expect(proposals[0]!.proposal.args.timing.mode).toBe("on_demand");
+      expect(proposals).toHaveLength(0);
+      expect(toolResponses).toHaveLength(2);
+      const [first, second] = toolResponses.map(
+        (frame) =>
+          (
+            frame.toolResponse as {
+              functionResponses: Array<{
+                id: string;
+                name: string;
+                response: Record<string, unknown>;
+              }>;
+            }
+          ).functionResponses[0]!,
+      );
+      expect(first!.id).toBe("call_42040ms");
+      expect(second!.id).toBe("call_42718ms");
+      for (const resp of [first!, second!]) {
+        expect(resp.name).toBe("prepare_booking");
+        expect(resp.response).toMatchObject({
+          tool: "prepare_booking",
+          outcome: "needs_input",
+          retryable: true,
+          data: {
+            clarification_required: true,
+            reason: "timing_mode_mismatch",
+            requested_mode: "on_demand",
+            expected_mode: "scheduled",
+            action_required: TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
+          },
+        });
       }
-      expect(toolResponses).toHaveLength(0);
+      expect(second!.response.data).toEqual(first!.response.data);
+      expect(second!.response.error_message).toEqual(
+        first!.response.error_message,
+      );
     } finally {
       session.terminate();
     }
   });
 
-  it("OpenAiRealtimeDuplexSession emits prepare_booking(on_demand) directly after a reservation input transcript", async () => {
+  it("OpenAiRealtimeDuplexSession blocks consecutive 678ms on_demand calls before new caller speech and emits at most one recovery response.create", async () => {
     const sockets: MockTransport[] = [];
     const events: NativeVoiceDuplexEvent[] = [];
     const session = new OpenAiRealtimeDuplexSession(
@@ -159,10 +197,22 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229 offline baseline reproduction
       socket.message({
         event_id: "evt_created",
         type: "session.created",
-        session: { id: "repro-openai-1", type: "realtime" },
+        session: { id: "fixed-openai-1", type: "realtime" },
       });
       await connecting;
 
+      socket.message({
+        event_id: "evt_ss_1",
+        type: "input_audio_buffer.speech_started",
+        audio_start_ms: 0,
+        item_id: "item_caller_1",
+      });
+      socket.message({
+        event_id: "evt_sp_1",
+        type: "input_audio_buffer.speech_stopped",
+        audio_end_ms: 1500,
+        item_id: "item_caller_1",
+      });
       socket.message({
         event_id: "evt_transcript",
         type: "conversation.item.input_audio_transcription.completed",
@@ -170,20 +220,49 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229 offline baseline reproduction
         content_index: 0,
         transcript: "我要預約明天早上六點半的一般計程車",
       });
+
+      // Turn 1 (42,040ms)
       socket.message({
-        event_id: "evt_resp_created",
+        event_id: "evt_resp_1",
         type: "response.created",
-        response: { id: "resp_1" },
+        response: { id: "resp_1", status: "in_progress" },
       });
       socket.message({
-        event_id: "evt_fc_done",
+        event_id: "evt_fc_1",
         type: "response.function_call_arguments.done",
         response_id: "resp_1",
         item_id: "item_fc_1",
         output_index: 0,
-        call_id: "call_openai_repro_1",
+        call_id: "call_42040ms",
         name: "prepare_booking",
         arguments: JSON.stringify(ON_DEMAND_BOOKING_ARGS),
+      });
+      socket.message({
+        event_id: "evt_done_1",
+        type: "response.done",
+        response: { id: "resp_1", status: "completed", output: [] },
+      });
+
+      // Turn 2 (42,718ms, +678ms, no new caller speech)
+      socket.message({
+        event_id: "evt_resp_2",
+        type: "response.created",
+        response: { id: "resp_2", status: "in_progress" },
+      });
+      socket.message({
+        event_id: "evt_fc_2",
+        type: "response.function_call_arguments.done",
+        response_id: "resp_2",
+        item_id: "item_fc_2",
+        output_index: 0,
+        call_id: "call_42718ms",
+        name: "prepare_booking",
+        arguments: JSON.stringify(ON_DEMAND_BOOKING_ARGS),
+      });
+      socket.message({
+        event_id: "evt_done_2",
+        type: "response.done",
+        response: { id: "resp_2", status: "completed", output: [] },
       });
 
       const proposals = events.filter((e) => e.kind === "tool_proposal");
@@ -193,16 +272,38 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229 offline baseline reproduction
           (frame.item as { type?: string } | undefined)?.type ===
             "function_call_output",
       );
+      const responseCreates = socket.sent.filter(
+        (frame) => frame.type === "response.create",
+      );
 
-      // Baseline gap: session still emits the on_demand proposal directly without
-      // returning a clarification function_call_output (requires scope expansion to wire
-      // openai-realtime-duplex-session.ts).
-      expect(proposals).toHaveLength(1);
-      expect(proposals[0]!.proposal.name).toBe("prepare_booking");
-      if (proposals[0]!.proposal.name === "prepare_booking") {
-        expect(proposals[0]!.proposal.args.timing.mode).toBe("on_demand");
+      expect(proposals).toHaveLength(0);
+      expect(functionOutputs).toHaveLength(2);
+      expect(responseCreates).toHaveLength(1);
+      const [first, second] = functionOutputs.map((frame) => {
+        const item = frame.item as { call_id: string; output: string };
+        return {
+          call_id: item.call_id,
+          parsed: JSON.parse(item.output) as Record<string, unknown>,
+        };
+      });
+      expect(first!.call_id).toBe("call_42040ms");
+      expect(second!.call_id).toBe("call_42718ms");
+      for (const output of [first!, second!]) {
+        expect(output.parsed).toMatchObject({
+          tool: "prepare_booking",
+          outcome: "needs_input",
+          retryable: true,
+          data: {
+            clarification_required: true,
+            reason: "timing_mode_mismatch",
+            requested_mode: "on_demand",
+            expected_mode: "scheduled",
+            action_required: TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
+          },
+        });
       }
-      expect(functionOutputs).toHaveLength(0);
+      expect(second!.parsed.data).toEqual(first!.parsed.data);
+      expect(second!.parsed.error_message).toEqual(first!.parsed.error_message);
     } finally {
       session.terminate();
     }

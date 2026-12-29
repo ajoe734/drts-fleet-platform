@@ -159,11 +159,13 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker &
       expected_mode: "scheduled",
       action_required: TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
     });
+    expect(parsed.error_message).toMatch(/do not retry/i);
 
-    // scheduled calls are always allowed.
+    // scheduled calls are always allowed and clear awaitingClarification.
     expect(
       tracker.checkToolCall(scheduledBookingCall, "call_run36_sched"),
     ).toBeNull();
+    expect(tracker.getSnapshot().awaitingClarification).toBe(false);
   });
 
   it("detects simplified Chinese, future dates without 預約, clock times, location-now+reservation, and streaming chunks", () => {
@@ -174,6 +176,7 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker &
       "下午一點半幫我叫車",
       "凌晨一點要搭車去桃園機場",
       "我現在在台北車站，我要預約明天早上七點",
+      "明天早上七點半便利商店上車",
     ];
     for (const utterance of scheduledCases) {
       expect(classifyCallerTimingUtterance(utterance), utterance).toBe(
@@ -278,7 +281,7 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker &
     split.recordChunk("明天早上", false);
     split.recordChunk("的預約單幫我查一下", true);
     expect(split.getSnapshot().intent).toBe("unknown");
-    expect(split.getSnapshot().scheduledEpoch).toBe(0);
+    expect(split.getSnapshot().awaitingClarification).toBe(false);
     expect(
       split.checkToolCall(onDemandBookingCall, "call_split_inq"),
     ).toBeNull();
@@ -292,31 +295,174 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker &
     expect(tracker.checkToolCall(cancelBookingCall, "call_cancel")).toBeNull();
   });
 
-  it("enforces counter-example 6: clarifies each mismatch only once and re-arms on a new reservation utterance", () => {
-    // (i) Caller clarifies explicitly now
+  it("blocks repeated on_demand retries until a genuine new caller utterance arrives (run-36 678ms fix)", () => {
+    // (i) Consecutive retries at 42,040ms, 42,718ms (+678ms), and a 3rd retry with NO new speech
     const explicit = new BookingTimingIntentTracker();
     explicit.recordUtterance("我要預約明天早上六點半的一般計程車");
-    expect(
-      explicit.checkToolCall(onDemandBookingCall, "call_c1")?.outcome,
-    ).toBe("needs_input");
+    const r1 = explicit.checkToolCall(onDemandBookingCall, "call_42040ms");
+    const r2 = explicit.checkToolCall(onDemandBookingCall, "call_42718ms");
+    const r3 = explicit.checkToolCall(onDemandBookingCall, "call_43000ms");
+    expect(r1?.outcome).toBe("needs_input");
+    expect(r2?.outcome).toBe("needs_input");
+    expect(r3?.outcome).toBe("needs_input");
+    expect(r2?.data).toEqual(r1?.data);
+    expect(r3?.data).toEqual(r1?.data);
+    expect(explicit.getSnapshot()).toMatchObject({
+      intent: "scheduled",
+      awaitingClarification: true,
+      clarificationCount: 3,
+    });
+
+    // Only after the caller explicitly replies "現在就要" does on_demand unlock.
     explicit.recordUtterance("對，現在就要");
     expect(explicit.checkToolCall(onDemandBookingCall, "call_c2")).toBeNull();
 
-    // (ii) Caller replies briefly or transcript is delayed — must NOT loop!
+    // (ii) Ambiguous brief reply after clarification unlocks once (readback + consent govern).
     const brief = new BookingTimingIntentTracker();
     brief.recordUtterance("我要預約明天早上六點半的一般計程車");
     expect(brief.checkToolCall(onDemandBookingCall, "call_b1")?.outcome).toBe(
       "needs_input",
     );
+    expect(
+      brief.checkToolCall(onDemandBookingCall, "call_b1_dup")?.outcome,
+    ).toBe("needs_input");
     brief.recordUtterance("對");
     expect(brief.checkToolCall(onDemandBookingCall, "call_b2")).toBeNull();
 
-    // (iii) Caller starts a brand-new reservation utterance later — re-arms once.
+    // (iii) Brand-new reservation utterance re-locks and blocks consecutive on_demand calls.
     brief.recordUtterance("改預約後天下午三點");
     expect(brief.checkToolCall(onDemandBookingCall, "call_b3")?.outcome).toBe(
       "needs_input",
     );
-    expect(brief.checkToolCall(onDemandBookingCall, "call_b4")).toBeNull();
+    expect(brief.checkToolCall(onDemandBookingCall, "call_b4")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(brief.checkToolCall(scheduledBookingCall, "call_b5")).toBeNull();
+  });
+
+  it("ignores late tail chunks, exact replays, and empty/punctuation-only transcripts while awaiting clarification", () => {
+    const tracker = new BookingTimingIntentTracker();
+    tracker.recordChunk("我要預約明天早上六點半", false);
+    expect(
+      tracker.checkToolCall(onDemandBookingCall, "call_tail_1")?.outcome,
+    ).toBe("needs_input");
+
+    // Late tail of the SAME unfinished pre-clarification utterance must NOT unlock.
+    tracker.recordChunk("的一般計程車", true);
+    expect(
+      tracker.checkToolCall(onDemandBookingCall, "call_tail_2")?.outcome,
+    ).toBe("needs_input");
+
+    // Exact replay of the full pre-clarification utterance must NOT unlock.
+    tracker.recordUtterance("我要預約明天早上六點半的一般計程車");
+    expect(
+      tracker.checkToolCall(onDemandBookingCall, "call_replay")?.outcome,
+    ).toBe("needs_input");
+
+    // Empty / whitespace / punctuation-only chunks must NOT unlock.
+    tracker.recordChunk("", true);
+    tracker.recordChunk("   ", true);
+    tracker.recordChunk("。。。！？", true);
+    expect(
+      tracker.checkToolCall(onDemandBookingCall, "call_empty")?.outcome,
+    ).toBe("needs_input");
+
+    // After clarification prompt is spoken, an open pre-clarification fragment closes so
+    // the caller's genuine brief reply unlocks.
+    const prompted = new BookingTimingIntentTracker();
+    prompted.recordChunk("我要預約明天早上六點半", false);
+    expect(
+      prompted.checkToolCall(onDemandBookingCall, "call_p1")?.outcome,
+    ).toBe("needs_input");
+    prompted.noteClarificationPrompted();
+    prompted.recordChunk("對", true);
+    expect(prompted.checkToolCall(onDemandBookingCall, "call_p2")).toBeNull();
+  });
+
+  it("fences out-of-order OpenAI item_ids, replays, and missing post-clarification transcripts", () => {
+    const tracker = new BookingTimingIntentTracker();
+    tracker.noteSpeechStarted("item_0");
+    tracker.noteSpeechStopped("item_0");
+
+    tracker.noteSpeechStarted("item_1");
+    tracker.noteSpeechStopped("item_1");
+    tracker.recordUtterance("我要預約明天早上六點半", "item_1");
+    expect(tracker.checkToolCall(onDemandBookingCall, "call_o1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Late neutral transcript from earlier item_0 must NOT overwrite or unlock.
+    tracker.recordUtterance("你好我想叫車", "item_0");
+    expect(tracker.checkToolCall(onDemandBookingCall, "call_o2")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Replayed item_1 transcript must NOT unlock.
+    tracker.recordUtterance("我要預約明天早上六點半", "item_1");
+    expect(tracker.checkToolCall(onDemandBookingCall, "call_o3")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Genuine new caller turn item_2 finishes speech, but its transcript never arrives -> do not stall.
+    tracker.noteSpeechStarted("item_2");
+    expect(tracker.checkToolCall(onDemandBookingCall, "call_o4")?.outcome).toBe(
+      "needs_input",
+    );
+    tracker.noteSpeechStopped("item_2");
+    expect(tracker.checkToolCall(onDemandBookingCall, "call_o5")).toBeNull();
+  });
+
+  it("reduces POI/store-name false positives and unlocks unlisted store names in at most one clarification", () => {
+    const knownPoiCases = ["我在七點半便利商店要叫車", "我在三點水餐廳要叫車"];
+    for (const phrase of knownPoiCases) {
+      expect(classifyCallerTimingUtterance(phrase), phrase).toBe("neutral");
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance(phrase);
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "call_poi"),
+        phrase,
+      ).toBeNull();
+    }
+
+    // Unlisted store name triggers at most one clarification and unlocks immediately on caller reply.
+    for (const reply of ["對", "現在就要", "那是店名"]) {
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance("我在七點半星光小築要叫車");
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "call_unlisted_1")?.outcome,
+        reply,
+      ).toBe("needs_input");
+      tracker.recordUtterance(reply);
+      expect(
+        tracker.checkToolCall(onDemandBookingCall, "call_unlisted_2"),
+        reply,
+      ).toBeNull();
+    }
+  });
+
+  it("preserves clarification lock across noteConnectionReset and clears all state on reset", () => {
+    const tracker = new BookingTimingIntentTracker();
+    tracker.noteSpeechStarted("item_conn1");
+    tracker.noteSpeechStopped("item_conn1");
+    tracker.recordUtterance("我要預約明天早上六點半", "item_conn1");
+    expect(tracker.checkToolCall(onDemandBookingCall, "call_r1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    tracker.noteConnectionReset();
+    expect(tracker.checkToolCall(onDemandBookingCall, "call_r2")?.outcome).toBe(
+      "needs_input",
+    );
+
+    tracker.reset();
+    expect(tracker.getSnapshot()).toEqual({
+      intent: "unknown",
+      awaitingClarification: false,
+      clarificationCount: 0,
+      utteranceSeq: 0,
+      clarifiedAtUtteranceSeq: 0,
+    });
+    expect(tracker.checkToolCall(onDemandBookingCall, "call_r3")).toBeNull();
   });
 
   it("does not block when transcript is missing or delayed", () => {
@@ -353,7 +499,7 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker &
     expect(isExplicitConsent("我要預約明天早上六點半")).toBe(false);
   });
 
-  it("never exposes raw transcripts or phone numbers in tracker snapshots or clarification responses", () => {
+  it("never exposes raw transcripts, hashes, or phone numbers in tracker snapshots or clarification responses", () => {
     const tracker = new BookingTimingIntentTracker();
     const secretPhone = "0912345678";
     const secretAddress = "台北市信義區市府路1號";
@@ -361,10 +507,19 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker &
       `我電話是 ${secretPhone}，從 ${secretAddress} 預約明天早上七點半`,
     );
 
-    const snapshotJson = JSON.stringify(tracker.getSnapshot());
+    const snapshot = tracker.getSnapshot();
+    const snapshotJson = JSON.stringify(snapshot);
     const resultJson = JSON.stringify(
       tracker.checkToolCall(onDemandBookingCall, "call_pii_1"),
     );
+
+    expect(Object.keys(snapshot).sort()).toEqual([
+      "awaitingClarification",
+      "clarificationCount",
+      "clarifiedAtUtteranceSeq",
+      "intent",
+      "utteranceSeq",
+    ]);
 
     for (const payload of [snapshotJson, resultJson]) {
       expect(payload).not.toContain(secretPhone);

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   VoiceAgentToolCall,
   VoiceToolExecutionResult,
@@ -12,20 +13,24 @@ export type BookingTimingUtteranceSignal =
 
 export type BookingTimingIntentState = "unknown" | "scheduled" | "immediate";
 
-/** Strictly non-PII tracker state. Never includes raw caller transcripts. */
+/** Strictly non-PII tracker state. Never includes raw caller transcripts or digests. */
 export interface BookingTimingTrackerSnapshot {
   readonly intent: BookingTimingIntentState;
-  readonly scheduledEpoch: number;
-  readonly clarifiedEpoch: number;
+  readonly awaitingClarification: boolean;
+  readonly clarificationCount: number;
+  readonly utteranceSeq: number;
+  readonly clarifiedAtUtteranceSeq: number;
 }
 
 export const TIMING_MODE_MISMATCH_CLARIFICATION_ACTION =
   "請先向來電者確認是要現在出發，還是預約指定日期與時間，確認後再重新呼叫 prepare_booking。";
 
 const TIMING_MODE_MISMATCH_ERROR_MESSAGE =
-  "Caller mentioned a reservation or future time, which conflicts with timing.mode=on_demand. Do not create an on-demand proposal yet. Ask the caller clearly whether they want a car right now or a scheduled reservation at a specific date and time, then call prepare_booking again with the confirmed timing.";
+  "Caller mentioned a reservation or future time, which conflicts with timing.mode=on_demand. Do not create an on-demand proposal and do not retry prepare_booking with on_demand before the caller replies. Ask the caller once whether they want a car right now or a scheduled reservation at a specific date and time (if you have already asked, wait for the caller's reply without repeating the question), then call prepare_booking with mode=scheduled and pickup_at or with the confirmed timing.";
 
 const MAX_FRAGMENT_CHARS = 500;
+const MAX_TRACKED_ITEMS = 256;
+const MEANINGFUL_TEXT_RE = /[\p{L}\p{N}]/u;
 
 // Simplified forms that ASR may emit for timing and booking intent words.
 const SIMPLIFIED_TO_TRADITIONAL: Readonly<Record<string, string>> = {
@@ -100,9 +105,9 @@ const EXISTING_BOOKING_INQUIRY_RE =
 const EXISTING_BOOKING_MUTATION_RE =
   /(?:取消|退掉|刪掉|改單|修改|更改|變更).*(?:預約|訂單|那(?:一)?(?:筆|趟)|明天|後天|這筆)|(?:預約|訂單).*(?:要取消|想取消|幫我取消|要改|想改|幫我改|改成|改到|改期|延後|提前)/u;
 
-// Negation of a reservation or future timing.
+// Negation of a reservation or future timing (including store/place-name clarification).
 const NEGATED_RESERVATION_RE =
-  /(?:不要|不用|不是|別|不用再|不必|不需(?:要)?|非|免)\s*(?:預約|預訂|預定|排程)|(?:不要|不用|不是|別)\s*(?:明天|後天|大後天|下(?:個)?(?:週|星期|禮拜)|晚點|晚一點|稍後)/u;
+  /(?:不要|不用|不是|別|不用再|不必|不需(?:要)?|非|免)\s*(?:預約|預訂|預定|排程)|(?:不要|不用|不是|別)\s*(?:明天|後天|大後天|下(?:個)?(?:週|星期|禮拜)|晚點|晚一點|稍後)|(?:不是時間|是店名|是地名|那是店名|那是地名)/u;
 
 // Strong immediate-departure cues (excluding "馬上幫我預約" style requests).
 const STRONG_IMMEDIATE_RE =
@@ -136,8 +141,24 @@ const CLOCK_AMPM_RE =
   /\b(?:1[0-2]|[1-9])(?::[0-5][0-9])?\s*(?:a\.?m\.?|p\.?m\.?)\b/u;
 
 // Chinese clock hours 0, 2-23 (excludes bare 一點 which is commonly an adverb/location word).
-const CLOCK_ZH_NON_ONE_RE =
-  /(?:早上|上午|清晨|凌晨|半夜|中午|下午|傍晚|晚上|晚間|今晚|今早)?(?:(?:2[0-3]|1[0-9]|[02-9])|(?:零|二|兩|三|四|五|六|七|八|九|十[一二三四五六七八九]?|二十[一二三]?))點(?:半|鐘|整|[0-5]?[0-9]分?|[零一二三四五六七八九十]{1,3}分?)?/u;
+const ZH_HOUR_NON_ONE =
+  "(?:(?:2[0-3]|1[0-9]|[02-9])|(?:零|二|兩|三|四|五|六|七|八|九|十[一二三四五六七八九]?|二十[一二三]?))";
+const ZH_CLOCK_SUFFIX =
+  "(?:半|鐘|整|[0-5]?[0-9]分?|[零一二三四五六七八九十]{1,3}分?)?";
+
+const QUALIFIED_CLOCK_ZH_NON_ONE_RE = new RegExp(
+  `(?:早上|上午|清晨|凌晨|半夜|中午|下午|傍晚|晚上|晚間|今晚|今早)${ZH_HOUR_NON_ONE}點${ZH_CLOCK_SUFFIX}`,
+  "u",
+);
+
+const BARE_CLOCK_ZH_NON_ONE_RE = new RegExp(
+  `(?<![0-9])${ZH_HOUR_NON_ONE}點${ZH_CLOCK_SUFFIX}`,
+  "gu",
+);
+
+// Common POI / store-name suffixes that follow clock-like words without being a departure time.
+const CLOCK_POI_SUFFIX_RE =
+  /^(?:水|檔|便利商店|超商|餐廳|餐館|咖啡|茶館|茶坊|飲料|小吃|麵館|麵店|火鍋|燒烤|烘焙|門市|百貨|商行|小館|食堂|居酒屋|早午餐|水餃|店名|地名)/u;
 
 // Hour 1 is treated as a clock time only when paired with a temporal qualifier or minute/half/o'clock suffix.
 const CLOCK_ZH_ONE_RE =
@@ -154,6 +175,21 @@ function normalizeText(raw: string): string {
     .trim();
 }
 
+function digestNormalized(normalized: string): string {
+  return createHash("sha256").update(normalized, "utf8").digest("hex");
+}
+
+function findBareClockMatchIndex(clause: string): number {
+  for (const match of clause.matchAll(BARE_CLOCK_ZH_NON_ONE_RE)) {
+    const start = match.index;
+    if (start === undefined) continue;
+    const trailing = clause.slice(start + match[0].length);
+    if (CLOCK_POI_SUFFIX_RE.test(trailing)) continue;
+    return start;
+  }
+  return -1;
+}
+
 function hasScheduledSignal(clause: string): boolean {
   return (
     RESERVATION_VERB_RE.test(clause) ||
@@ -161,7 +197,8 @@ function hasScheduledSignal(clause: string): boolean {
     EXPLICIT_CALENDAR_DATE_RE.test(clause) ||
     CLOCK_24H_RE.test(clause) ||
     CLOCK_AMPM_RE.test(clause) ||
-    CLOCK_ZH_NON_ONE_RE.test(clause) ||
+    QUALIFIED_CLOCK_ZH_NON_ONE_RE.test(clause) ||
+    findBareClockMatchIndex(clause) !== -1 ||
     CLOCK_ZH_ONE_RE.test(clause) ||
     FUTURE_TIME_OF_DAY_OR_OFFSET_RE.test(clause)
   );
@@ -184,7 +221,7 @@ function findScheduledMatchIndex(clause: string): number {
     EXPLICIT_CALENDAR_DATE_RE,
     CLOCK_24H_RE,
     CLOCK_AMPM_RE,
-    CLOCK_ZH_NON_ONE_RE,
+    QUALIFIED_CLOCK_ZH_NON_ONE_RE,
     CLOCK_ZH_ONE_RE,
     FUTURE_TIME_OF_DAY_OR_OFFSET_RE,
   ];
@@ -194,6 +231,10 @@ function findScheduledMatchIndex(clause: string): number {
     if (match && (earliest === -1 || match.index < earliest)) {
       earliest = match.index;
     }
+  }
+  const bareIdx = findBareClockMatchIndex(clause);
+  if (bareIdx !== -1 && (earliest === -1 || bareIdx < earliest)) {
+    earliest = bareIdx;
   }
   return earliest;
 }
@@ -260,6 +301,27 @@ export function classifyCallerTimingUtterance(
   return result;
 }
 
+function setBoundedMap<K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+  limit: number,
+): void {
+  if (!map.has(key) && map.size >= limit) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+function addBoundedSet<T>(set: Set<T>, value: T, limit: number): void {
+  if (!set.has(value) && set.size >= limit) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(value);
+}
+
 /**
  * Tracks the caller's latest booking-timing intent across one call from
  * provider input transcription without relying on the model's self-discipline.
@@ -268,57 +330,159 @@ export function classifyCallerTimingUtterance(
  * - Existing-booking inquiries/changes/cancellations never promote to
  *   `"scheduled"`, and streaming fragments that resolve to an existing-booking
  *   reference roll back any provisional scheduled state from that fragment.
- * - Each scheduled intent mismatch triggers clarification at most once so a
- *   caller who clarifies can proceed without getting stuck in a retry loop.
- * - Never logs or exposes raw transcript strings or phone numbers.
+ * - Once a scheduled vs `on_demand` mismatch triggers clarification, every
+ *   repeated `on_demand` call BEFORE a genuine new caller utterance continues
+ *   returning the same clarification response (zero proposals, zero execution).
+ * - Late tails of pre-clarification utterances, out-of-order older `item_id`
+ *   transcripts, empty/punctuation-only transcripts, and exact replays never
+ *   unlock clarification.
+ * - A genuine new caller utterance that switches to immediate or has no
+ *   detectable timing unlocks so existing readback + `isExplicitConsent`
+ *   governance proceeds; a new reservation utterance keeps blocking `on_demand`.
+ * - Never logs or exposes raw transcript strings, hashes, or phone numbers.
  */
 export class BookingTimingIntentTracker {
   private intent: BookingTimingIntentState = "unknown";
-  private scheduledEpoch = 0;
-  private clarifiedEpoch = 0;
+  private awaitingClarification = false;
+  private clarificationCount = 0;
+  private utteranceSeq = 0;
+  private clarifiedAtUtteranceSeq = 0;
+  private lastTranscriptUtteranceSeq = 0;
+  private postClarificationSpeechObserved = false;
 
   private pendingFragment = "";
   private preFragmentState: {
     intent: BookingTimingIntentState;
-    scheduledEpoch: number;
+    awaitingClarification: boolean;
   } | null = null;
-  private fragmentEpochAssigned = false;
+  private fragmentBelongsToPreClarification = false;
+  private lastUtteranceDigest: string | null = null;
+  private clarifiedUtteranceDigest: string | null = null;
+  private readonly itemUtteranceSeqs = new Map<string, number>();
+  private readonly completedItemIds = new Set<string>();
 
   getSnapshot(): BookingTimingTrackerSnapshot {
     return {
       intent: this.intent,
-      scheduledEpoch: this.scheduledEpoch,
-      clarifiedEpoch: this.clarifiedEpoch,
+      awaitingClarification: this.awaitingClarification,
+      clarificationCount: this.clarificationCount,
+      utteranceSeq: this.utteranceSeq,
+      clarifiedAtUtteranceSeq: this.clarifiedAtUtteranceSeq,
     };
   }
 
+  noteSpeechStarted(itemId?: string): void {
+    if (typeof itemId === "string" && itemId.length > 0) {
+      if (!this.itemUtteranceSeqs.has(itemId)) {
+        setBoundedMap(
+          this.itemUtteranceSeqs,
+          itemId,
+          ++this.utteranceSeq,
+          MAX_TRACKED_ITEMS,
+        );
+      }
+      return;
+    }
+    this.endUtterance();
+    this.utteranceSeq += 1;
+  }
+
+  noteSpeechStopped(itemId?: string): void {
+    let seq: number;
+    if (typeof itemId === "string" && itemId.length > 0) {
+      const existing = this.itemUtteranceSeqs.get(itemId);
+      if (existing !== undefined) {
+        seq = existing;
+      } else {
+        seq = ++this.utteranceSeq;
+        setBoundedMap(this.itemUtteranceSeqs, itemId, seq, MAX_TRACKED_ITEMS);
+      }
+    } else {
+      seq = ++this.utteranceSeq;
+    }
+    if (this.awaitingClarification && seq > this.clarifiedAtUtteranceSeq) {
+      this.postClarificationSpeechObserved = true;
+    }
+  }
+
+  noteClarificationPrompted(): void {
+    if (this.awaitingClarification && this.fragmentBelongsToPreClarification) {
+      this.endUtterance();
+    }
+  }
+
   recordChunk(text: string, finished = false): void {
-    if (typeof text === "string" && text.length > 0) {
+    if (typeof text === "string" && MEANINGFUL_TEXT_RE.test(text)) {
       if (this.pendingFragment.length === 0) {
+        const candidateNormalized = normalizeText(text);
+        if (
+          this.awaitingClarification &&
+          this.clarifiedUtteranceDigest !== null &&
+          digestNormalized(candidateNormalized) ===
+            this.clarifiedUtteranceDigest &&
+          !this.fragmentBelongsToPreClarification
+        ) {
+          if (finished) this.endUtterance();
+          return;
+        }
         this.preFragmentState = {
           intent: this.intent,
-          scheduledEpoch: this.scheduledEpoch,
+          awaitingClarification: this.awaitingClarification,
         };
-        this.fragmentEpochAssigned = false;
+        this.utteranceSeq += 1;
+        this.fragmentBelongsToPreClarification = false;
       }
       this.pendingFragment = (this.pendingFragment + text).slice(
         0,
         MAX_FRAGMENT_CHARS,
       );
+      const normalized = normalizeText(this.pendingFragment);
+      this.lastUtteranceDigest = digestNormalized(normalized);
       const signal = classifyCallerTimingUtterance(this.pendingFragment);
-      if (signal === "scheduled") {
-        this.intent = "scheduled";
-        if (!this.fragmentEpochAssigned) {
-          this.scheduledEpoch += 1;
-          this.fragmentEpochAssigned = true;
-        }
-      } else if (signal === "immediate" || signal === "negated_reservation") {
-        this.intent = "immediate";
-      } else if (signal === "existing_booking_reference") {
-        if (this.fragmentEpochAssigned && this.preFragmentState) {
+      if (this.fragmentBelongsToPreClarification) {
+        if (signal === "scheduled") {
+          this.intent = "scheduled";
+          this.clarifiedUtteranceDigest = this.lastUtteranceDigest;
+        } else if (signal === "immediate" || signal === "negated_reservation") {
+          this.intent = "immediate";
+          this.awaitingClarification = false;
+          this.postClarificationSpeechObserved = false;
+        } else if (
+          signal === "existing_booking_reference" &&
+          this.preFragmentState
+        ) {
           this.intent = this.preFragmentState.intent;
-          this.scheduledEpoch = this.preFragmentState.scheduledEpoch;
-          this.fragmentEpochAssigned = false;
+          if (this.intent !== "scheduled") {
+            this.awaitingClarification = false;
+            this.postClarificationSpeechObserved = false;
+          }
+        }
+      } else {
+        const wasAwaiting =
+          this.preFragmentState?.awaitingClarification ??
+          this.awaitingClarification;
+        if (signal === "scheduled") {
+          this.intent = "scheduled";
+          this.awaitingClarification = false;
+          this.postClarificationSpeechObserved = false;
+        } else if (signal === "immediate" || signal === "negated_reservation") {
+          this.intent = "immediate";
+          this.awaitingClarification = false;
+          this.postClarificationSpeechObserved = false;
+        } else if (signal === "existing_booking_reference") {
+          if (wasAwaiting) {
+            this.intent = "unknown";
+            this.awaitingClarification = false;
+            this.postClarificationSpeechObserved = false;
+          } else if (this.preFragmentState) {
+            this.intent = this.preFragmentState.intent;
+            this.awaitingClarification =
+              this.preFragmentState.awaitingClarification;
+          }
+        } else if (wasAwaiting) {
+          this.intent = "unknown";
+          this.awaitingClarification = false;
+          this.postClarificationSpeechObserved = false;
         }
       }
     }
@@ -327,22 +491,106 @@ export class BookingTimingIntentTracker {
     }
   }
 
-  recordUtterance(transcript: string): void {
+  recordUtterance(transcript: string, itemId?: string): void {
+    if (typeof itemId === "string" && itemId.length > 0) {
+      if (this.completedItemIds.has(itemId)) return;
+      addBoundedSet(this.completedItemIds, itemId, MAX_TRACKED_ITEMS);
+
+      let seq = this.itemUtteranceSeqs.get(itemId);
+      if (seq === undefined) {
+        seq = ++this.utteranceSeq;
+        setBoundedMap(this.itemUtteranceSeqs, itemId, seq, MAX_TRACKED_ITEMS);
+      }
+
+      if (
+        typeof transcript !== "string" ||
+        !MEANINGFUL_TEXT_RE.test(transcript)
+      )
+        return;
+
+      if (seq < this.lastTranscriptUtteranceSeq) return;
+
+      const normalized = normalizeText(transcript);
+      const signal = classifyCallerTimingUtterance(transcript);
+
+      if (this.awaitingClarification && seq <= this.clarifiedAtUtteranceSeq) {
+        if (
+          seq === this.clarifiedAtUtteranceSeq &&
+          (signal === "immediate" || signal === "negated_reservation")
+        ) {
+          this.lastTranscriptUtteranceSeq = Math.max(
+            this.lastTranscriptUtteranceSeq,
+            seq,
+          );
+          this.lastUtteranceDigest = digestNormalized(normalized);
+          this.intent = "immediate";
+          this.awaitingClarification = false;
+          this.postClarificationSpeechObserved = false;
+        }
+        return;
+      }
+
+      this.lastTranscriptUtteranceSeq = Math.max(
+        this.lastTranscriptUtteranceSeq,
+        seq,
+      );
+      this.endUtterance();
+      this.lastUtteranceDigest = digestNormalized(normalized);
+
+      if (signal === "scheduled") {
+        this.intent = "scheduled";
+        this.awaitingClarification = false;
+        this.postClarificationSpeechObserved = false;
+      } else if (signal === "immediate" || signal === "negated_reservation") {
+        this.intent = "immediate";
+        this.awaitingClarification = false;
+        this.postClarificationSpeechObserved = false;
+      } else if (this.awaitingClarification) {
+        this.intent = "unknown";
+        this.awaitingClarification = false;
+        this.postClarificationSpeechObserved = false;
+      }
+      return;
+    }
+
     this.endUtterance();
     this.recordChunk(transcript, true);
+  }
+
+  noteConnectionReset(): void {
+    this.endUtterance();
+    this.itemUtteranceSeqs.clear();
+    this.completedItemIds.clear();
   }
 
   endUtterance(): void {
     this.pendingFragment = "";
     this.preFragmentState = null;
-    this.fragmentEpochAssigned = false;
+    this.fragmentBelongsToPreClarification = false;
   }
 
   reset(): void {
     this.intent = "unknown";
-    this.scheduledEpoch = 0;
-    this.clarifiedEpoch = 0;
+    this.awaitingClarification = false;
+    this.clarificationCount = 0;
+    this.utteranceSeq = 0;
+    this.clarifiedAtUtteranceSeq = 0;
+    this.lastTranscriptUtteranceSeq = 0;
+    this.postClarificationSpeechObserved = false;
+    this.lastUtteranceDigest = null;
+    this.clarifiedUtteranceDigest = null;
+    this.itemUtteranceSeqs.clear();
+    this.completedItemIds.clear();
     this.endUtterance();
+  }
+
+  wouldBlockToolCall(call: VoiceAgentToolCall): boolean {
+    if (call.name !== "prepare_booking") return false;
+    if (call.args.timing.mode !== "on_demand") return false;
+    if (this.intent !== "scheduled") return false;
+    if (this.awaitingClarification && this.postClarificationSpeechObserved)
+      return false;
+    return true;
   }
 
   checkToolCall(
@@ -350,11 +598,29 @@ export class BookingTimingIntentTracker {
     correlationRef: string,
   ): VoiceToolExecutionResult | null {
     if (call.name !== "prepare_booking") return null;
+    if (call.args.timing.mode === "scheduled") {
+      this.awaitingClarification = false;
+      this.postClarificationSpeechObserved = false;
+      return null;
+    }
     if (call.args.timing.mode !== "on_demand") return null;
     if (this.intent !== "scheduled") return null;
-    if (this.scheduledEpoch <= this.clarifiedEpoch) return null;
+    if (this.awaitingClarification && this.postClarificationSpeechObserved) {
+      this.intent = "unknown";
+      this.awaitingClarification = false;
+      this.postClarificationSpeechObserved = false;
+      return null;
+    }
 
-    this.clarifiedEpoch = this.scheduledEpoch;
+    if (!this.awaitingClarification) {
+      this.awaitingClarification = true;
+      this.clarifiedAtUtteranceSeq = this.utteranceSeq;
+      this.clarifiedUtteranceDigest = this.lastUtteranceDigest;
+    }
+    if (this.pendingFragment.length > 0) {
+      this.fragmentBelongsToPreClarification = true;
+    }
+    this.clarificationCount += 1;
     return {
       tool: "prepare_booking",
       outcome: "needs_input",
