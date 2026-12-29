@@ -283,6 +283,9 @@ interface HeldChannel extends ExternalMediaRef {
    * older, destroyed one of this name, or did not confirm which tap it
    * recorded. Only a newer answer that this channel still has it refutes that. */
   claimed?: true;
+  /** PBX sent its `StasisStart` before it created a caller whose own came
+   * first. So this channel can have ended long ago. */
+  late?: true;
   /** The ARI socket was down since PBX confirmed it, so an event about it can
    * be lost. */
   eventsMissed?: true;
@@ -618,6 +621,12 @@ export class StasisCallController extends EventEmitter {
   /** Channels that no call lists as its caller, while something may still be
    * asked for them by id. */
   private readonly heldChannels = new Set<HeldChannel>();
+  /** Requests to hang up a caller, a refused channel or a tap that PBX has not
+   * answered. */
+  private readonly hangups = new Set<{
+    held: HeldChannel;
+    done: Promise<void>;
+  }>();
   private readonly openExternalMedia = new Map<string, OpenExternalMedia>();
   private readonly bridgeDestructions = new Map<string, Promise<void>>();
   private readonly pendingCarrierRejections = new Map<
@@ -1079,6 +1088,7 @@ export class StasisCallController extends EventEmitter {
     const priorDestroyedEnd = destroyedCarrierToEvict
       ? this.beginEvictDestroyedCarrierCall(destroyedCarrierToEvict)
       : undefined;
+    this.applyKnown(caller);
     const call: CallState = {
       channelId,
       arrivalSeq: ++this.callArrivalSeq,
@@ -1219,9 +1229,9 @@ export class StasisCallController extends EventEmitter {
       call.bridgeLegDestroyed ||
       call.sessionSuperseded;
     try {
-      await this.requireCaller(call, hasEnded);
-      if (hasEnded()) return;
-      await this.ariClient.answerChannel(channelId);
+      await this.requireCaller(call, hasEnded, () =>
+        this.ariClient.answerChannel(channelId),
+      );
       if (hasEnded()) return;
 
       let bridgeId = `bridge-${admission.sessionId}`;
@@ -1307,9 +1317,9 @@ export class StasisCallController extends EventEmitter {
       // destroy it) instead of leaking it because this attempt had not
       // yet gotten around to recording it.
       call.bridgeId = bridgeId;
-      await this.requireCaller(call, hasEnded);
-      if (hasEnded()) return;
-      await this.ariClient.addChannelToBridge(bridgeId, channelId);
+      await this.requireCaller(call, hasEnded, () =>
+        this.ariClient.addChannelToBridge(bridgeId, channelId),
+      );
 
       if (
         this.stopped ||
@@ -1383,12 +1393,18 @@ export class StasisCallController extends EventEmitter {
       }
       // PBX may have told the end of this caller, or named a later one, since it
       // was asked to add this one.
-      if (this.isInDoubt(call.caller)) {
-        await this.requireCaller(call, hasEnded);
+      let isWaitingForMedia = false;
+      const startWait = () => {
         if (!canAskForMedia()) return;
-      }
+        isWaitingForMedia = true;
+        // From here on the call ends as soon as PBX tells that he is gone.
+        call.phase = "awaiting_media";
+      };
+      if (this.isInDoubt(call.caller))
+        await this.requireCaller(call, hasEnded, startWait);
+      else startWait();
+      if (!isWaitingForMedia || hasEnded()) return;
 
-      call.phase = "awaiting_media";
       if (this.eventsCutOff) call.mediaStartMayBeLost = true;
 
       const mediaRequest = this.openExternalMediaRequest(
@@ -1426,7 +1442,7 @@ export class StasisCallController extends EventEmitter {
           ? { creationtime: externalMediaChannel.creationtime }
           : {}),
       };
-      const createdMedia = this.applyAnswers({
+      const createdMedia = this.applyKnown({
         ...this.externalMediaRef(call, externalMediaChannel.id),
         channel: externalMediaIdentity,
         // Its end can have been told while the ARI socket was down.
@@ -1435,9 +1451,6 @@ export class StasisCallController extends EventEmitter {
       // From here on news about the id counts. Before, only the request did.
       call.externalMediaLeg = createdMedia;
       this.noteChannelNews(externalMediaChannel, call);
-      for (const news of mediaRequest.named.values()) {
-        this.noteMediaLegNews(createdMedia, news);
-      }
       const isWaiting = () =>
         !this.stopped &&
         this.calls.get(channelId) === call &&
@@ -2481,14 +2494,19 @@ export class StasisCallController extends EventEmitter {
       const news = new AbortController();
       call.caller.onNews = () => news.abort();
       try {
-        await this.requireCaller(call, () => !isCurrent());
-        if (!isCurrent()) return;
-        call.pairedCaptureUnconfirmed = true;
-        await this.ariClient.armPairedRecording(
-          call.channelId,
-          captureId,
-          AbortSignal.any([news.signal, AbortSignal.timeout(8_000)]),
+        await this.requireCaller(
+          call,
+          () => !isCurrent(),
+          () => {
+            call.pairedCaptureUnconfirmed = true;
+            return this.ariClient.armPairedRecording!(
+              call.channelId,
+              captureId,
+              AbortSignal.any([news.signal, AbortSignal.timeout(8_000)]),
+            );
+          },
         );
+        if (!call.pairedCaptureUnconfirmed) return;
         // PBX armed whichever channel had the id.
         await this.requireCaller(call, () => !isCurrent());
         delete call.pairedCaptureUnconfirmed;
@@ -2512,14 +2530,18 @@ export class StasisCallController extends EventEmitter {
       const snoopId = `snoop-${direction}-${sessionId}`;
       const recordingName = `rec-${direction}-${sessionId}`;
       try {
-        await this.requireCaller(call, () => !isCurrent());
-        if (!isCurrent()) return;
-        const snoopChannel = await this.ariClient.createSnoopChannel({
-          sourceChannelId: call.channelId,
-          app: this.options.stasisAppName,
-          spy: direction,
-          snoopId,
-        });
+        const snoopChannel = await this.requireCaller(
+          call,
+          () => !isCurrent(),
+          () =>
+            this.ariClient.createSnoopChannel!({
+              sourceChannelId: call.channelId,
+              app: this.options.stasisAppName,
+              spy: direction,
+              snoopId,
+            }),
+        );
+        if (!snoopChannel) return;
         const tap: HeldChannel = {
           channelId: snoopChannel.id,
           channel: this.channelIdentity(snoopChannel),
@@ -2532,8 +2554,23 @@ export class StasisCallController extends EventEmitter {
           // PBX tapped whichever channel had the id. A caller who still has it
           // had it then, too.
           await this.requireCaller(call, () => !isCurrent());
-          // PBX records whichever channel has the id of the tap.
-          if (isCurrent()) await this.requireTap(call, tap, isCurrent);
+          // PBX records whichever channel has the id of the tap. The request
+          // follows in the step in which the answer is judged.
+          if (isCurrent()) {
+            const state = await this.lookUp(tap);
+            if (
+              isCurrent() &&
+              (state !== "present" ||
+                tap.gone ||
+                tap.ended ||
+                this.isUnsettled(tap) ||
+                call.caller.claimed)
+            ) {
+              throw new Error(
+                "PBX did not confirm the recording tap of this caller",
+              );
+            }
+          }
         } catch (error) {
           await this.hangupUnconfirmedTap(call, tap);
           throw error;
@@ -2636,22 +2673,6 @@ export class StasisCallController extends EventEmitter {
     if (this.ariClient.getChannel) tap.claimed = true;
     await this.hangupIfPresent(tap);
     if (tap.claimed && !tap.gone) (call.unconfirmedTaps ??= []).push(tap);
-  }
-
-  /** Unless the call ended meanwhile, rejects if PBX does not confirm that the
-   * id still belongs to the tap on this very caller. */
-  private async requireTap(
-    call: CallState,
-    tap: HeldChannel,
-    isCurrent: () => boolean,
-  ): Promise<void> {
-    const state = await this.lookUp(tap);
-    if (
-      isCurrent() &&
-      (state !== "present" || tap.ended || call.caller.claimed)
-    ) {
-      throw new Error("PBX did not confirm the recording tap of this caller");
-    }
   }
 
   private async handleRecordingTerminal(
@@ -3553,14 +3574,13 @@ export class StasisCallController extends EventEmitter {
     try {
       const [observation] = await Promise.all([
         timestamp,
-        Promise.resolve().then(() =>
+        (async () =>
           this.ariClient.setChannelVariable!(
             call.channelId,
             RECORDING_NOTICE_CLOCK_VARIABLE,
             nonce,
             signal,
-          ),
-        ),
+          ))(),
       ]);
       signal.throwIfAborted();
       if (
@@ -3781,12 +3801,35 @@ export class StasisCallController extends EventEmitter {
   }
 
   private startedChannelRef(event: AriStasisStartEnvelope): HeldChannel {
-    return this.applyAnswers({
+    const started: HeldChannel = this.applyKnown({
       channelId: event.channel.id,
       channel: this.channelIdentity(event.channel),
       ...eventNode(event),
       aliveAt: event.timestamp,
     });
+    const calls = [
+      ...this.calls.values(),
+      ...this.unnamedMediaRequests().map(({ call }) => call),
+    ];
+    if (calls.some((call) => this.isCallCreatedAfter(started, call)))
+      started.late = true;
+    return started;
+  }
+
+  /** PBX created the caller of `call` after it sent the event that told of this
+   * channel. */
+  private isCallCreatedAfter(held: HeldChannel, call: CallState): boolean {
+    return (
+      isSameNode(call, held) &&
+      isEarlier(held.aliveAt, call.carrierChannel.creationtime)
+    );
+  }
+
+  /** Requests for a media leg whose id PBX has not told yet. */
+  private unnamedMediaRequests(): OpenExternalMedia["requests"] {
+    return [...this.openExternalMedia.values()].flatMap(
+      ({ requests }) => requests,
+    );
   }
 
   /** Every caller known under this id: PBX can give the id of an ended
@@ -3920,12 +3963,11 @@ export class StasisCallController extends EventEmitter {
           open.requests.some((request) => request.call !== call),
       );
     if (this.ariClient.getChannel) {
-      const answer = await this.isChannelPresent([media], true).catch(
+      const answer = await this.isChannelPresent([media], media).catch(
         (error: unknown) =>
           error instanceof OvertakenReadbackError ? "overtaken" : "unreadable",
       );
       this.learnExternalMediaTime(media, call);
-      if (answer === true) this.settleDoubt(media);
       if (answer === false) this.setExternalMediaRelease(media, "gone");
       if (answer === "overtaken") return false;
       if (
@@ -4355,6 +4397,15 @@ export class StasisCallController extends EventEmitter {
     return `${channelId}\u0000${carrierChannel.name}\u0000${carrierChannel.creationtime ?? ""}`;
   }
 
+  /** Two PBX can each have a channel of this id, name and creation time. */
+  private nodeChannelKey({
+    channelId,
+    channel,
+    asteriskId,
+  }: ChannelNews): string {
+    return `${asteriskId ?? ""}\u0000${this.endedCarrierChannelKey(channelId, channel)}`;
+  }
+
   private recordEndedCarrierChannel(call: CallState): void {
     if (call.carrierChannel.creationtime === undefined) return;
     const now = Date.now();
@@ -4625,18 +4676,20 @@ export class StasisCallController extends EventEmitter {
 
   /** Reads back whether one of `refs`, which have one id, holds it now, and
    * learns its creation time. Rejects when PBX cannot tell. News about the id
-   * can overtake the answer, which is then too old to rely on: ask again. */
+   * can overtake the answer, which is then too old to rely on: ask again. What
+   * the answer says is noted on `held` at once, so that later news stays. */
   private async isChannelPresent(
     refs: ExternalMediaRef[],
-    retryErrors = false,
-    onReplaced?: () => void,
+    held?: HeldChannel,
   ): Promise<boolean> {
     const { channelId } = refs[0]!;
     const signal = AbortSignal.timeout(CHANNEL_VERIFY_TIMEOUT_MS);
     for (let attempt = 1; ; attempt++) {
       const isLast = attempt >= MAX_CHANNEL_READBACKS || signal.aborted;
       const gaps = this.eventGaps;
-      const known = this.knownHolders(refs[0]!);
+      const known = this.knownUnder(channelId).filter((ref) =>
+        isSameNode(ref, refs[0]!),
+      );
       const readback = { refs, overtaken: false };
       this.openReadbacks.add(readback);
       let observed: AriChannel;
@@ -4645,24 +4698,34 @@ export class StasisCallController extends EventEmitter {
       } catch (error) {
         if (error instanceof AriHttpError && error.status === 404) {
           this.noteAnswer(refs, known);
+          if (held) held.gone = true;
           return false;
         }
-        if (!retryErrors || isLast || signal.aborted) throw error;
+        if (!held || isLast || signal.aborted) throw error;
         continue;
       } finally {
         this.openReadbacks.delete(readback);
       }
       this.noteAnswer(refs, known, observed);
-      const held = refs.filter((ref) => isSameChannel(ref.channel, observed));
-      for (const ref of held) this.learnCreationTime(ref.channel, observed);
-      if (held.length === 0) {
-        onReplaced?.();
+      const same = refs.filter((ref) => isSameChannel(ref.channel, observed));
+      for (const ref of same) this.learnCreationTime(ref.channel, observed);
+      if (same.length === 0) {
+        if (held) {
+          held.claimed = true;
+          held.gone = true;
+        }
         this.noteChannelNews(observed, refs[0]!);
+        return false;
+      }
+      if (this.toldLost({ ...refs[0]!, channel: observed }) === true) {
+        // This answer is older than what told that, or PBX is still ending it.
+        if (held) held.gone = true;
         return false;
       }
       if (!readback.overtaken && gaps === this.eventGaps) {
         // Whoever else was known under this id lost it.
         this.noteChannelNews(observed, refs[0]!);
+        if (held) this.settleDoubt(held);
         return true;
       }
       // If the ARI socket went down or opened again meanwhile, the event that
@@ -4699,20 +4762,24 @@ export class StasisCallController extends EventEmitter {
     );
   }
 
-  /** Every channel known under the id of `asked`, wherever it is kept. What
-   * events named before PBX answered a media request can be its own channel. */
-  private knownHolders(asked: ExternalMediaRef): ExternalMediaRef[] {
+  /** Every channel known under this id, wherever it is kept. What events named
+   * before PBX answered a media request can be its own channel. */
+  private knownUnder(channelId: string): ExternalMediaRef[] {
     return [
-      ...this.heldUnder(asked.channelId),
-      ...this.legsUnder(asked.channelId),
+      ...this.heldUnder(channelId),
+      ...this.knownCarriers(channelId),
+      ...this.legsUnder(channelId),
+      ...this.liveExternalMedia(channelId),
       ...this.externalMediaReleases,
-      ...this.answeredUnder(asked.channelId),
-      ...[...this.openExternalMedia.values()].flatMap(({ requests }) =>
-        requests.flatMap(({ named }) => [...named.values()]),
+      ...this.answeredUnder(channelId),
+      ...[...this.hangups].map(({ held }) => held),
+      ...this.unnamedMediaRequests().flatMap(({ named }) =>
+        [...named.values()].map(({ timestamp, ...ref }) => ({
+          ...ref,
+          endedAt: timestamp,
+        })),
       ),
-    ].filter(
-      (ref) => ref.channelId === asked.channelId && isSameNode(ref, asked),
-    );
+    ].filter((ref) => ref.channelId === channelId);
   }
 
   /** PBX answered that `holder`, or nobody, has the id of `asked`. Two channels
@@ -4730,9 +4797,19 @@ export class StasisCallController extends EventEmitter {
       const channel = this.channelIdentity(holder);
       this.recordAnswer({ channelId, asteriskId, channel }, false);
     }
-    for (const ref of known) {
-      if (!holder || !isSameChannel(ref.channel, holder))
-        this.recordAnswer(ref, true);
+    this.noteLost(
+      asked,
+      known.filter((ref) => !holder || !isSameChannel(ref.channel, holder)),
+    );
+  }
+
+  /** `lost` no longer have the id of `asked`, which are the channels that PBX
+   * was asked about or asked to hang up. */
+  private noteLost(asked: ExternalMediaRef[], lost: ExternalMediaRef[]): void {
+    const { channelId } = asked[0]!;
+    for (const ref of lost) {
+      this.overtakeReadbacks(ref);
+      this.recordAnswer(ref, true);
     }
     for (const release of [...this.externalMediaReleases]) {
       if (release.channelId === channelId && this.toldLost(release) === true)
@@ -4742,7 +4819,10 @@ export class StasisCallController extends EventEmitter {
       ...this.heldUnder(channelId),
       ...this.legsUnder(channelId),
     ]) {
-      if (held.gone || this.toldLost(held) !== true) continue;
+      if (held.gone) continue;
+      const isLost = this.toldLost(held);
+      if (isLost === "maybe") held.claimed = true;
+      if (isLost !== true) continue;
       held.gone = true;
       held.onNews?.();
       // Whoever asked about this very channel goes on from the answer.
@@ -4767,7 +4847,7 @@ export class StasisCallController extends EventEmitter {
   ): void {
     if (!channel) return;
     const now = Date.now();
-    const key = `${asteriskId ?? ""}\u0000${this.endedCarrierChannelKey(channelId, channel)}`;
+    const key = this.nodeChannelKey({ channelId, channel, asteriskId });
     // Final: an answer that names it again is older.
     const wasLost = this.answeredChannels.get(key)?.lost === true;
     this.answeredChannels.delete(key);
@@ -4810,13 +4890,42 @@ export class StasisCallController extends EventEmitter {
       : false;
   }
 
-  /** What PBX already answered about an id holds for a channel that this
-   * controller hears of only later. */
-  private applyAnswers(held: HeldChannel): HeldChannel {
+  /** What is known about an id holds for a channel that this controller hears
+   * of only later. */
+  private applyKnown(held: HeldChannel): HeldChannel {
     const lost = this.toldLost(held);
-    if (lost === "maybe") held.claimed = true;
-    else if (lost) held.gone = true;
+    if (lost === true) {
+      held.gone = true;
+    } else if (
+      lost === "maybe" ||
+      this.knownUnder(held.channelId).some(
+        (other) =>
+          this.canHaveIdOf(other, held) &&
+          // One without a creation time that lost the id can be the older one.
+          (other.channel?.creationtime !== undefined ||
+            this.toldLost(other) !== true),
+      )
+    ) {
+      held.claimed = true;
+    }
     return held;
+  }
+
+  /** The answers to questions that are still open can be older than this news
+   * about the channel. */
+  private overtakeReadbacks(news: ExternalMediaRef): void {
+    for (const readback of this.openReadbacks) {
+      if (
+        readback.refs.some(
+          (ref) =>
+            ref.channelId === news.channelId &&
+            isSameNode(ref, news) &&
+            news.channel !== undefined &&
+            isSameChannel(ref.channel, news.channel),
+        )
+      )
+        readback.overtaken = true;
+    }
   }
 
   /** This PBX named `channel` as the holder of its id, or announced its end. */
@@ -4855,7 +4964,7 @@ export class StasisCallController extends EventEmitter {
     for (const { requests } of this.openExternalMedia.values()) {
       for (const { lost, named } of requests) {
         if (lost) continue;
-        named.set(this.endedCarrierChannelKey(channel.id, channel), news);
+        named.set(this.nodeChannelKey(news), news);
         if (named.size > MAX_ENDED_CARRIER_CHANNELS) {
           named.delete(named.keys().next().value!);
         }
@@ -4939,6 +5048,7 @@ export class StasisCallController extends EventEmitter {
   /** PBX confirmed this channel after all that was known about its id. */
   private settleDoubt(held: HeldChannel): void {
     delete held.claimed;
+    delete held.late;
     delete held.eventsMissed;
     delete held.endUnanswered;
   }
@@ -5184,28 +5294,35 @@ export class StasisCallController extends EventEmitter {
   }
 
   /** Whether PBX still has this channel under its id. */
-  private async lookUp(held: HeldChannel): Promise<ReadbackAnswer> {
-    const answer = held.gone ? "gone" : await this.readBack(held);
-    // Its end can be told while PBX is asked.
-    return held.gone ? "gone" : answer;
+  private lookUp(held: HeldChannel): Promise<ReadbackAnswer> {
+    return this.lookUpThen(held, (state) => state);
+  }
+
+  /** Calls `next` in the very step in which PBX's answer about `held` is
+   * judged. What is asked by id has to be sent there: in any later step the
+   * controller can know already that this channel lost its id. */
+  private async lookUpThen<T>(
+    held: HeldChannel,
+    next: (state: ReadbackAnswer) => T | Promise<T>,
+  ): Promise<T> {
+    for (let look = 1; ; look++) {
+      const answer = held.gone ? "gone" : await this.readBack(held);
+      // Its end or a later channel can be told while PBX is asked.
+      if (held.gone) return next("gone");
+      if (answer !== "present" || !this.isUnsettled(held)) return next(answer);
+      if (look >= MAX_CHANNEL_READBACKS) return next("overtaken");
+    }
   }
 
   /** `lookUp` that asks PBX even about a channel known to be gone, because
    * another one can have its id. That one is noted as `claimed`. */
   private async readBack(held: HeldChannel): Promise<ReadbackAnswer> {
-    if (!this.ariClient.getChannel)
-      return this.isKnownReplaced(held) ? "gone" : "present";
+    if (!this.ariClient.getChannel) return held.claimed ? "gone" : "present";
     try {
       // A copy: the creation time PBX tells must not hide an end event without
       // one.
-      const present = await this.isChannelPresent(
-        [{ ...held, channel: { ...held.channel } }],
-        true,
-        () => (held.claimed = true),
-      );
-      if (present) this.settleDoubt(held);
-      else held.gone = true;
-      return present ? "present" : "gone";
+      const asked = { ...held, channel: { ...held.channel } };
+      return (await this.isChannelPresent([asked], held)) ? "present" : "gone";
     } catch (error) {
       return error instanceof OvertakenReadbackError
         ? "overtaken"
@@ -5213,18 +5330,16 @@ export class StasisCallController extends EventEmitter {
     }
   }
 
-  /** Another channel may have this id now. */
+  /** Another channel may have this id now, although nobody can ask PBX: it was
+   * named, or it can be the media leg of a request that PBX got after this
+   * channel had been told of. */
   private isKnownReplaced(held: HeldChannel): boolean {
     return (
       held.claimed === true ||
-      [
-        ...this.mediaLegsWithIdOf(held),
-        ...this.knownCarriers(held.channelId),
-        // One without a creation time that lost the id can be the older one.
-        ...this.answeredUnder(held.channelId).filter(
-          ({ channel, lost }) => !lost || channel.creationtime !== undefined,
-        ),
-      ].some((other) => this.canHaveIdOf(other, held))
+      (held.late === true &&
+        this.unnamedMediaRequests().some(({ call }) =>
+          this.isCallCreatedAfter(held, call),
+        ))
     );
   }
 
@@ -5237,69 +5352,103 @@ export class StasisCallController extends EventEmitter {
   ): Promise<void> {
     this.heldChannels.add(held);
     try {
-      if (isReplaced()) return;
-      const state = await this.lookUp(held);
-      if (
-        !isReplaced() &&
-        (state === "present" ||
-          // Nothing says that another channel has the id, and no event that
-          // would say so can be lost. Left alone, this one would stay on a line
-          // nobody serves. After `overtaken` PBX is ending it or has given the
-          // id away.
-          (state === "unreadable" &&
-            !held.eventsMissed &&
-            !this.eventsCutOff &&
-            !this.isKnownReplaced(held)))
-      ) {
-        await this.safeHangup(held.channelId);
+      let isDone = isReplaced();
+      while (!isDone) {
+        await this.lookUpThen(held, async (state) => {
+          isDone = true;
+          if (
+            isReplaced() ||
+            (state !== "present" &&
+              // Nothing says that another channel has the id, and no event that
+              // would say so can be lost. Left alone, this one would stay on a
+              // line nobody serves. After `overtaken` PBX is ending it or has
+              // given the id away.
+              (state !== "unreadable" ||
+                held.eventsMissed ||
+                this.eventsCutOff ||
+                this.isKnownReplaced(held)))
+          ) {
+            return;
+          }
+          const underWay = this.hangupUnderWay(held);
+          if (!underWay) return this.hangup(held);
+          // If that one fails, this channel is still there.
+          isDone = false;
+          await underWay;
+        });
       }
     } finally {
       this.heldChannels.delete(held);
     }
   }
 
+  /** The request to hang up this very channel that PBX has not answered. */
+  private hangupUnderWay(held: HeldChannel): Promise<void> | undefined {
+    for (const { held: other, done } of this.hangups) {
+      if (
+        other.channelId === held.channelId &&
+        isSameNode(other, held) &&
+        isSameChannel(other.channel, held.channel)
+      )
+        return done;
+    }
+    return undefined;
+  }
+
+  /** Asks PBX to hang up whichever channel has the id of `held` now, and notes
+   * that `held` lost it. A caller can be refused twice, for one event that came
+   * twice, and what PBX answered before must not hang up a second one. */
+  private async hangup(held: HeldChannel): Promise<void> {
+    this.overtakeReadbacks(held);
+    const done = (async () => {
+      try {
+        await this.ariClient.hangupChannel(held.channelId);
+      } catch (error) {
+        // Cleanup must still proceed.
+        if (!(error instanceof AriHttpError && error.status === 404)) return;
+      }
+      held.gone = true;
+      // A client that cannot read back needs more proof than a name.
+      if (this.ariClient.getChannel) this.noteLost([held], [held]);
+    })();
+    const request = { held, done };
+    this.hangups.add(request);
+    await done;
+    this.hangups.delete(request);
+  }
+
   /** The event has just named the channel that holds the id. Only if another
    * channel is known under it, or PBX has not told the id of a media leg it was
    * asked for, can the event be an old one. */
   private hangupRefused(refused: HeldChannel): Promise<void> {
-    const { channelId } = refused;
-    const unnamed = [...this.openExternalMedia.values()].flatMap(
-      ({ requests }) => requests,
-    );
-    // PBX sent this event before the call began that the leg is for.
-    if (
-      this.ariClient.getChannel &&
-      unnamed.some(({ call }) =>
-        isEarlier(refused.aliveAt, call.carrierChannel.creationtime),
-      )
-    )
-      refused.claimed = true;
-    return unnamed.length > 0 ||
-      this.mediaLegsWithIdOf(refused).length > 0 ||
-      this.knownCarriers(channelId).length > 0 ||
-      this.answeredUnder(channelId).length > 0
+    return this.unnamedMediaRequests().length > 0 ||
+      this.knownUnder(refused.channelId).length > 0
       ? this.hangupIfPresent(refused)
-      : this.safeHangup(channelId);
+      : this.hangup(refused);
   }
 
-  /** PBX answers, bridges and records whichever channel has the id now. Unless
-   * this call ended meanwhile, rejects if PBX does not confirm that it is still
-   * its caller: the event that ended the caller can be late or lost. */
-  private async requireCaller(
+  /** PBX answers, bridges and records whichever channel has the id now. So
+   * `ask` is called as soon as PBX confirmed that it is still the caller of this
+   * call. Unless the call ended meanwhile, rejects if PBX does not: the event
+   * that ended the caller can be late or lost. */
+  private requireCaller<T = void>(
     call: CallState,
     hasEnded: () => boolean | undefined,
-  ): Promise<void> {
-    const state = await this.lookUp(call.caller);
-    // During setup the attempt itself is rejected.
-    if (state === "gone" && call.phase === "media_attached") {
-      void this.endLostCall(call);
-    }
-    if (state === "present" || hasEnded()) return;
-    throw new Error(
-      state === "gone"
-        ? "PBX no longer has this caller under its channel id"
-        : "PBX did not confirm that this caller still has its channel id",
-    );
+    ask?: () => T | Promise<T>,
+  ): Promise<T | undefined> {
+    return this.lookUpThen<T | undefined>(call.caller, (state) => {
+      // During setup the attempt itself is rejected.
+      if (state === "gone" && call.phase === "media_attached") {
+        void this.endLostCall(call);
+      }
+      if (hasEnded()) return undefined;
+      if (state === "present") return ask?.();
+      throw new Error(
+        state === "gone"
+          ? "PBX no longer has this caller under its channel id"
+          : "PBX did not confirm that this caller still has its channel id",
+      );
+    });
   }
 
   /** The ARI socket is down. Until it is open again, no answer of PBX stays
@@ -5342,7 +5491,7 @@ export class StasisCallController extends EventEmitter {
         const state = await this.lookUp(call.caller);
         if (
           state === "present" ||
-          (state !== "gone" && !this.isKnownReplaced(call.caller))
+          (state !== "gone" && !call.caller.claimed)
         ) {
           await this.endLostMediaLeg(call);
           return;
@@ -5440,16 +5589,6 @@ export class StasisCallController extends EventEmitter {
     } finally {
       this.heldChannels.delete(later);
     }
-  }
-
-  /** The media legs known under this channel's id. */
-  private mediaLegsWithIdOf(channel: HeldChannel): ExternalMediaRef[] {
-    return [
-      ...this.liveExternalMedia(channel.channelId),
-      ...[...this.externalMediaReleases].filter(
-        (release) => release.channelId === channel.channelId,
-      ),
-    ];
   }
 
   /** Reports an admission failure (the port itself threw, or its response

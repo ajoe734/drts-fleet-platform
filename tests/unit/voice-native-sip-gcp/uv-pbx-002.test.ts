@@ -28377,4 +28377,488 @@ describe("paired carrier media start phase", () => {
       );
     },
   );
+
+  // Codex2 reopen on 6573c65ea5: nothing is asked of PBX by the id of a channel that is known to have lost it, not even in the step after PBX confirmed it
+  /** Counts what is asked of PBX by the id of `channel` once PBX told, by an
+   * answer the controller has got, that this channel no longer has it. */
+  const watchLost = (channel: AriChannel) => {
+    let isTold = false;
+    let late = 0;
+    const byId = (method: string, { pathname, searchParams }: URL) =>
+      (method === "DELETE" && pathname === `/ari/channels/${channel.id}`) ||
+      (method === "POST" &&
+        (pathname === `/ari/channels/${channel.id}/answer` ||
+          (channel.id === "chan-1" &&
+            pathname === "/ari/channels/externalMedia") ||
+          (pathname.endsWith("/addChannel") &&
+            searchParams.get("channel") === channel.id)));
+    return {
+      late: () => late,
+      isTold: () => isTold,
+      onRequest: (method: string, url: URL) => {
+        if (isTold && byId(method, url)) late += 1;
+      },
+      watch: (f: ReturnType<typeof createReusedEmHttpFixture>) => {
+        const ask = f.ari.getChannel.bind(f.ari);
+        f.ari.getChannel = (...asked) => {
+          const answer = ask(...asked);
+          if (asked[0] === channel.id)
+            answer.then(
+              ({ name }) => (isTold ||= name !== channel.name),
+              () => (isTold = true),
+            );
+          return answer;
+        };
+      },
+    };
+  };
+  const closeGaps = Array.from({ length: 24 }, (_, between) => between);
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (["is answered", "is bridged"] as const).flatMap((step) =>
+        laterOwners.flatMap((pbxHas) =>
+          (["is there", "is gone"] as const).map((first) => ({
+            paired,
+            step,
+            pbxHas,
+            first,
+          })),
+        ),
+      ),
+    ),
+  )(
+    "asks nothing more by the id of chan-1 however closely PBX's two answers follow each other before that caller $step (paired=$paired, PBX has: $pbxHas, the first answer: chan-1 $first)",
+    async ({ paired, step, pbxHas, first }) => {
+      const isKept = pbxHas === "the same channel";
+      const run = async (between: number) => {
+        const pbx = pbxHolds();
+        const slow = slowAnswers(pbx);
+        let lost: ReturnType<typeof watchLost> | undefined;
+        const f = createReusedEmHttpFixture({
+          paired,
+          ...pbx.options,
+          handleGetChannel: slow.handleGetChannel,
+          handleRequest: (method, url) => {
+            lost?.onRequest(method, url);
+            // The caller is asked for again once his bridge is there.
+            if (step === "is bridged" && url.pathname === "/ari/bridges")
+              slow.slow.add("chan-1");
+            return undefined;
+          },
+        });
+        try {
+          const old = callerUnder(f, "chan-1");
+          old.channel.name = "PJSIP/unknown-0000000a";
+          old.args = [];
+          const inbound = f.makeInbound("chan-1");
+          lost = watchLost(inbound.channel);
+          lost.watch(f);
+          pbx.held.set("chan-1", inbound.channel);
+          if (step === "is answered") slow.slow.add("chan-1");
+          await f.fireAri(inbound);
+          await f.waitForCondition(() => slow.asked("chan-1") === 1);
+          const later = callerUnder(f, "chan-1").channel;
+          if (!isKept) pbx.held.delete("chan-1");
+          if (pbxHas === "a later caller") pbx.held.set("chan-1", later);
+          await f.fireAri(old);
+          await f.waitForCondition(() => slow.asked("chan-1") === 2);
+          if (!isKept) pbx.held.set("chan-1", later);
+          slow.slow.clear();
+          const answers = slow.answers["chan-1"]!.slice();
+          if (first === "is gone") answers.reverse();
+          answers[0]!();
+          for (let n = 0; n < between; n++) await Promise.resolve();
+          answers[1]!();
+          if (isKept) {
+            await f.waitForCreateCount(1);
+          } else {
+            await pause();
+            // The request for his media can have been sent just before.
+            const time = f.getCall1EmTime();
+            if (f.getCreateSeq() > 0) {
+              pbx.held.set("em-1", emLeg(1, time));
+              respondEm(f, 1, "em-1", time);
+            }
+            await settled(f);
+          }
+          return [
+            lost.late(),
+            deletesOf(f, "chan-1"),
+            f.bridgeMembers.size,
+            f.mediaSockets.length,
+            ...pbx.held.values(),
+          ];
+        } finally {
+          slow.releaseAll();
+          f.cleanup();
+        }
+      };
+      expect(await Promise.all(closeGaps.map(run))).toEqual(
+        closeGaps.map(() =>
+          isKept
+            ? [0, 0, 1, 0, expect.objectContaining({ id: "chan-1" })]
+            : [
+                0,
+                0,
+                0,
+                0,
+                expect.objectContaining({
+                  id: "chan-1",
+                  name: "PJSIP/carrier-trunk-00000009",
+                }),
+              ],
+        ),
+      );
+    },
+  );
+
+  /** A refused caller under em-1 while PBX has not told the id of Call 1's
+   * media leg, so that PBX is asked who has em-1 before anything is hung up. */
+  const refuseUnderEm1 = async (
+    f: ReturnType<typeof createReusedEmHttpFixture>,
+    pbx: HeldPbx,
+  ) => {
+    const inbound = f.makeInbound("chan-1");
+    pbx.held.set("chan-1", inbound.channel);
+    await f.fireAri(inbound);
+    await f.waitForCreateCount(1);
+    const refused = callerUnder(f, "em-1");
+    refused.args = [];
+    refused.timestamp = f.nextIso(1);
+    pbx.held.set("em-1", refused.channel);
+    const later = () => {
+      const { channel } = callerUnder(f, "em-1");
+      channel.name = "PJSIP/carrier-trunk-00000010";
+      return channel;
+    };
+    return { refused, later };
+  };
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      laterOwners.flatMap((pbxHas) =>
+        (["is there", "is gone"] as const).map((first) => ({
+          paired,
+          pbxHas,
+          first,
+        })),
+      ),
+    ),
+  )(
+    "does not hang up em-1 for a refused caller however closely PBX's answer that he is gone follows the one that he is there (paired=$paired, PBX has: $pbxHas, the first answer: he $first)",
+    async ({ paired, pbxHas, first }) => {
+      const isKept = pbxHas === "the same channel";
+      const run = async (between: number) => {
+        const pbx = pbxHolds();
+        const slow = slowAnswers(pbx);
+        let lost: ReturnType<typeof watchLost> | undefined;
+        const f = createReusedEmHttpFixture({
+          paired,
+          ...pbx.options,
+          handleGetChannel: slow.handleGetChannel,
+          handleRequest: (method, url) => {
+            lost?.onRequest(method, url);
+            return undefined;
+          },
+        });
+        try {
+          const { refused, later } = await refuseUnderEm1(f, pbx);
+          lost = watchLost(refused.channel);
+          lost.watch(f);
+          slow.slow.add("em-1");
+          await f.fireAri(refused);
+          await f.waitForCondition(() => slow.asked("em-1") === 1);
+          const next = later();
+          if (!isKept) pbx.held.delete("em-1");
+          if (pbxHas === "a later caller") pbx.held.set("em-1", next);
+          await f.fireAri(refused);
+          await f.waitForCondition(() => slow.asked("em-1") === 2);
+          if (!isKept) pbx.held.set("em-1", next);
+          slow.slow.clear();
+          const answers = slow.answers["em-1"]!.slice();
+          if (first === "is gone") answers.reverse();
+          answers[0]!();
+          for (let n = 0; n < between; n++) await Promise.resolve();
+          answers[1]!();
+          await pause();
+          return isKept
+            ? [lost.late(), deletesOf(f, "em-1"), pbx.held.has("em-1")]
+            : [lost.late(), first === "is gone" ? deletesOf(f, "em-1") : 0];
+        } finally {
+          slow.releaseAll();
+          f.cleanup();
+        }
+      };
+      expect(await Promise.all(closeGaps.map(run))).toEqual(
+        closeGaps.map(() => (isKept ? [0, 1, false] : [0, 0])),
+      );
+    },
+  );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (["first", "second"] as const).flatMap((answered) =>
+        (
+          [
+            { hangup: "succeeded", until: "a later caller has em-1" },
+            { hangup: "succeeded", until: "PBX still has him" },
+            { hangup: "is on its way", until: "a later caller has em-1" },
+            { hangup: "found nobody", until: "a later caller has em-1" },
+            { hangup: "failed", until: "a later caller has em-1" },
+            { hangup: "failed", until: "PBX still has him" },
+          ] as const
+        ).flatMap((told) =>
+          (["both", "the first", "the second", "neither"] as const).map(
+            (timed) => ({ paired, answered, ...told, timed }),
+          ),
+        ),
+      ),
+    ),
+  )(
+    "hangs up a refused caller whose StasisStart comes twice only once (paired=$paired, the $answered question is answered first, that hangup $hangup, then $until, events with creation time: $timed)",
+    async ({ paired, answered, hangup, until, timed }) => {
+      const pbx = pbxHolds();
+      const slow = slowAnswers(pbx);
+      const underWay = deferred<void>();
+      let deletes = 0;
+      const f = createReusedEmHttpFixture({
+        paired,
+        ...pbx.options,
+        handleGetChannel: slow.handleGetChannel,
+        handleDeleteChannel: async (id) => {
+          if (id !== "em-1") return pbx.options.handleDeleteChannel(id);
+          deletes += 1;
+          if (deletes === 1 && hangup === "failed")
+            return Response.json({}, { status: 503 });
+          if (deletes === 1 && hangup === "found nobody") pbx.held.delete(id);
+          const answer = pbx.options.handleDeleteChannel(id);
+          if (deletes === 1 && hangup === "is on its way")
+            await underWay.promise;
+          return answer;
+        },
+      });
+      try {
+        const { refused, later } = await refuseUnderEm1(f, pbx);
+        const untimed = { ...refused, channel: { ...refused.channel } };
+        delete untimed.channel.creationtime;
+        slow.slow.add("em-1");
+        const isTimed = (event: "the first" | "the second") =>
+          timed === "both" || timed === event;
+        await f.fireAri(isTimed("the first") ? refused : untimed);
+        await f.waitForCondition(() => slow.asked("em-1") === 1);
+        await f.fireAri(isTimed("the second") ? refused : untimed);
+        await f.waitForCondition(() => slow.asked("em-1") === 2);
+        slow.slow.clear();
+        const answers = slow.answers["em-1"]!.slice();
+        if (answered === "second") answers.reverse();
+        answers[0]!();
+        await pause();
+        expect(deletes).toBe(1);
+        const isLeft = until === "PBX still has him";
+        const next = later();
+        // PBX hangs up a channel some time after it said that it will.
+        pbx.held.set("em-1", isLeft ? refused.channel : next);
+        answers[1]!();
+        await pause();
+        underWay.resolve();
+        await pause();
+        const isRetried = hangup === "failed" && isLeft;
+        expect(deletes).toBe(isRetried ? 2 : 1);
+        expect(pbx.held.get("em-1")).toBe(
+          isRetried ? undefined : isLeft ? refused.channel : next,
+        );
+      } finally {
+        underWay.resolve();
+        slow.releaseAll();
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(
+    (["StasisStart", "ChannelVarset"] as const).flatMap((type) =>
+      ([true, false] as const).flatMap((paired) =>
+        (["after", "before"] as const).flatMap((order) =>
+          laterOwners
+            .filter((pbxHas) => pbxHas !== "a later caller")
+            .map((pbxHas) => ({ paired, type, order, pbxHas })),
+        ),
+      ),
+    ),
+  )(
+    "opens no socket and no bridge for em-1, which PBX lost before it answered the request, although another PBX named the same channel $order it (paired=$paired, by its $type, PBX has: $pbxHas)",
+    async ({ paired, type, order, pbxHas }) => {
+      const pbx = pbxHolds();
+      const added: string[] = [];
+      let isUnreadable = false;
+      const f = createReusedEmHttpFixture({
+        paired,
+        ...pbx.options,
+        beforeAddChannel: (_bridgeId, id) => added.push(id),
+        handleGetChannel: (id) =>
+          isUnreadable && id === "em-1"
+            ? Response.json({ message: "busy" }, { status: 503 })
+            : pbx.options.handleGetChannel(id),
+      });
+      const isKept = pbxHas === "the same channel";
+      try {
+        const earlier = callerUnder(f, "em-1");
+        earlier.args = [];
+        const inbound = f.makeInbound("chan-1");
+        pbx.held.set("chan-1", inbound.channel);
+        await f.fireAri(inbound);
+        await f.waitForCreateCount(1);
+        const time = f.getCall1EmTime();
+        const em1 = emLeg(1, time);
+        pbx.held.set("em-1", em1);
+        const start = f.makeEmStart("em-1", "conn-em-1", "session-1", time);
+        const others = {
+          ...(type === "StasisStart"
+            ? start
+            : {
+                type,
+                application: "drts-voice",
+                channel: em1,
+                variable: "FOO",
+                value: "bar",
+                timestamp: start.timestamp,
+              }),
+          asterisk_id: "node-2",
+        };
+        if (order === "before") await f.fireAri(others);
+        await f.fireAri(start);
+        if (order === "after") await f.fireAri(others);
+        const later = callerUnder(f, "em-1").channel;
+        later.name = "PJSIP/carrier-trunk-00000010";
+        if (!isKept) pbx.held.delete("em-1");
+        await f.fireAri(earlier);
+        await f.waitForCondition(() =>
+          f.requests.includes("GET /ari/channels/em-1"),
+        );
+        await pause();
+        if (!isKept) pbx.held.set("em-1", later);
+        isUnreadable = true;
+        respondEm(f, 1, "em-1", time);
+        if (isKept) {
+          await f.waitForMediaSocket(1);
+          await f.waitForCondition(() => f.mediaAttachedEvents.length === 1);
+          expect(added).toEqual(["chan-1", "em-1"]);
+          return;
+        }
+        await settled(f);
+        expect(f.mediaSockets).toHaveLength(0);
+        expect(added).toEqual(["chan-1"]);
+        expect(f.mediaAttachedEvents).toEqual([]);
+        expect(deletesOf(f, "em-1")).toBe(0);
+        expect([...pbx.held.values()]).toEqual([later]);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  const refusals = [
+    "missing_dnis",
+    "unknown_peer",
+    "admission fails",
+    "PBX does not confirm him",
+  ] as const;
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      refusals.flatMap((refusal) =>
+        (
+          [
+            { sent: "after Call 1 began", named: "a key" },
+            { sent: "after Call 1 began", named: "a variable" },
+            { sent: "after Call 1 began", named: "its answer" },
+            { sent: "after Call 1 began", named: "its StasisStart" },
+            { sent: "before Call 1 began", named: "nothing" },
+            { sent: "after Call 1 began", named: "nothing" },
+          ] as const
+        ).map((told) => ({ paired, refusal, ...told })),
+      ),
+    ),
+  )(
+    "hangs up em-1 for a caller who is not served and whom PBX cannot confirm only if nothing says that Call 1's leg can have that id (paired=$paired, $refusal, his StasisStart was sent $sent, em-1 was named by $named)",
+    async ({ paired, refusal, sent, named }) => {
+      const pbx = pbxHolds();
+      let isUnreadable = true;
+      const f = createReusedEmHttpFixture({
+        paired,
+        ...pbx.options,
+        handleGetChannel: (id) =>
+          isUnreadable && id === "em-1"
+            ? Response.json({ message: "busy" }, { status: 503 })
+            : pbx.options.handleGetChannel(id),
+        beforeAdmit: async (id) => {
+          if (id === "em-1" && refusal === "admission fails")
+            throw new Error("refused");
+        },
+      });
+      try {
+        let old = callerUnder(f, "em-1");
+        const inbound = f.makeInbound("chan-1");
+        pbx.held.set("chan-1", inbound.channel);
+        if (sent === "after Call 1 began") {
+          old = callerUnder(f, "em-1");
+          old.timestamp = f.nextIso(1);
+        }
+        if (refusal === "missing_dnis") old.args = [];
+        if (refusal === "unknown_peer")
+          old.channel.name = "PJSIP/unknown-0000000a";
+        await f.fireAri(inbound);
+        await f.waitForCreateCount(1);
+        const time = f.nextIso(1);
+        const em1 = emLeg(1, time);
+        // Without news of the leg he can still be there.
+        const isThere = named === "nothing" && sent === "after Call 1 began";
+        pbx.held.set("em-1", isThere ? old.channel : em1);
+        const start = f.makeEmStart("em-1", "conn-em-1", "session-1", time);
+        const base = {
+          application: "drts-voice",
+          channel: em1,
+          asterisk_id: "node-1",
+          timestamp: start.timestamp,
+        };
+        if (named === "a key") await pressKey(f, em1);
+        if (named === "a variable")
+          await f.fireAri({
+            ...base,
+            type: "ChannelVarset",
+            variable: "FOO",
+            value: "bar",
+          });
+        if (named === "its answer")
+          await f.fireAri({
+            ...base,
+            type: "ChannelStateChange",
+            channel: { ...em1, state: "Up" },
+          });
+        if (named === "its StasisStart") await f.fireAri(start);
+        await f.fireAri(old);
+        await f.waitForCondition(() =>
+          f.rejectedEvents.some(({ channelId }) => channelId === "em-1"),
+        );
+        await pause();
+        expect(deletesOf(f, "em-1")).toBe(isThere ? 1 : 0);
+        expect(pbx.held.get("em-1")).toBe(isThere ? undefined : em1);
+        if (isThere) return;
+        isUnreadable = false;
+        respondEm(f, 1, "em-1", time);
+        await f.waitForMediaSocket(1);
+        if (named !== "its StasisStart") await f.fireAri(start);
+        f.sendMediaStart(0, "conn-em-1");
+        await f.waitForCondition(
+          () => f.native.bridge.get("session-1") !== undefined,
+        );
+        expect(deletesOf(f, "em-1")).toBe(0);
+        await endLeg(f, inbound.channel);
+        await settled(f);
+        expect(pbx.held.size).toBe(0);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
 });
