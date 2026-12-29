@@ -1035,6 +1035,8 @@ export async function openCall({
 // The first three steps use the same stack and a recorded synthetic booking.
 export async function driveCall({
   step,
+  profile,
+  scenarioId,
   resources,
   runId,
   candidateSha,
@@ -1045,6 +1047,19 @@ export async function driveCall({
     call?.runId === runId && call.candidateSha === candidateSha,
     "cross_run",
   );
+  if (scenarioId !== undefined) {
+    const { triggerRows } = await import("../scenario/audio-triggers.mjs");
+    requireCheck(
+      !step &&
+        profile === "media_only_deterministic" &&
+        triggerRows().some((row) => row.id === scenarioId) &&
+        typeof call.triggerScenario === "function",
+      "invalid_trigger",
+    );
+    signal.throwIfAborted();
+    await call.triggerScenario(scenarioId, signal);
+    return { status: "not_run" };
+  }
   requireCheck(SMOKE_STEP_IDS[step.order - 1] === step.id, "step_mismatch");
   signal.throwIfAborted();
   if (step.id === "sip_basic") {

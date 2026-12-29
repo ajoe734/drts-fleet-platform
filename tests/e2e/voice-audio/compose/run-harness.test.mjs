@@ -1135,3 +1135,63 @@ for (const name of ["SIGTERM", "SIGINT"]) {
     assert.ok(report.cleanup.every(({ status }) => status === "released"));
   });
 }
+
+test("the shared SIP driver visits each trigger once after smoke, without changing any smoke verdict", async () => {
+  const { driveCall } = await import("./drive-call.mjs");
+  const { triggerRows } = await import("../scenario/audio-triggers.mjs");
+  const seen = [];
+  const fixture = setup({
+    request: { candidateSha, profile: "media_only_deterministic" },
+    control: {
+      event: "workflow_dispatch",
+      candidateSha,
+      checkoutSha: candidateSha,
+    },
+    approvedScope: scope({ profile: "media_only_deterministic" }),
+    driveCall: () => driveCall,
+    stages: {
+      provider: () => ({
+        acquireResource: () => ({
+          stageId: "provider",
+          runId: "run-harness-test",
+          candidateSha,
+          diagnose() {
+            seen.push("sip");
+          },
+          book() {
+            seen.push("book");
+            return { status: "passed" };
+          },
+          dispatch() {
+            seen.push("dispatch");
+            return { status: "passed" };
+          },
+          triggerScenario(id, signal) {
+            signal.throwIfAborted();
+            seen.push(id);
+            return { status: "passed" };
+          },
+        }),
+      }),
+    },
+  });
+  const result = await runHarness(fixture.options);
+  assert.equal(result.firstFailure, null);
+  assert.deepEqual(seen, [
+    "sip",
+    "book",
+    "dispatch",
+    ...triggerRows().map((row) => row.id),
+  ]);
+  assert.equal(result.status, "blocked");
+  assert.deepEqual(ids(result.results.passed), SMOKE_STEP_IDS.slice(0, 3));
+  assert.deepEqual(
+    result.results.blocked,
+    SMOKE_STEP_IDS.slice(3).map((id) => ({
+      id,
+      reason: "live_not_authorized",
+    })),
+  );
+  assertNoLiveCredit(result);
+  assert.deepEqual(fixture.released(), reverseReleases());
+});
