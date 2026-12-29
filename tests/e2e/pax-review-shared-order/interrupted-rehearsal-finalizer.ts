@@ -1,3 +1,4 @@
+import { safeRequest } from "./safe-request";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import type { Page, Response, TestInfo } from "@playwright/test";
@@ -62,10 +63,13 @@ const OTP_COOLDOWN_MS = 60_000;
 
 async function opsGet(ops: Page, path: string) {
   // Same as the main journey's opsRequest: never leave a pooled socket behind.
-  const response = await ops.request.get(`${OPS}/control-plane-proxy/${path}`, {
-    headers: { connection: "close" },
-    maxRetries: 0,
-  });
+  const response = await safeRequest(ops).get(
+    `${OPS}/control-plane-proxy/${path}`,
+    {
+      headers: { connection: "close" },
+      maxRetries: 0,
+    },
+  );
   if (response.status() !== 200)
     throw new UnresolvedTripError(`Ops readback HTTP${response.status()}`);
   return camel(await response.json()).data;

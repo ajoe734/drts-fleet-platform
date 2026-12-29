@@ -19,19 +19,23 @@ for (const trigger of ["timeout", "disposed"]) {
       },
     });
     const server = createServer((req, res) => {
-      if (!req.headers.cookie?.includes(PROBE_REFRESH) ||
-          !req.headers.cookie.includes(PROBE_SESSION) ||
-          !req.headers["x-serverless-authorization"]?.includes(PROBE_AUTH)) {
+      if (
+        !req.headers.cookie?.includes(PROBE_REFRESH) ||
+        !req.headers.cookie.includes(PROBE_SESSION) ||
+        !req.headers["x-serverless-authorization"]?.includes(PROBE_AUTH)
+      ) {
         res.writeHead(400).end();
         return;
       }
       if (req.url?.includes("/before/record")) {
-        res.end(JSON.stringify({
-          data: {
-            ride: { order: { order_id: "before" } },
-            unexpected: { refresh_token: PROBE_REFRESH },
-          },
-        }));
+        res.end(
+          JSON.stringify({
+            data: {
+              ride: { order: { order_id: "before" } },
+              unexpected: { refresh_token: PROBE_REFRESH },
+            },
+          }),
+        );
         return;
       }
       res.writeHead(200).flushHeaders();
@@ -42,10 +46,16 @@ for (const trigger of ["timeout", "disposed"]) {
     await once(server, "listening");
     try {
       const address = server.address();
-      if (!address || typeof address === "string") throw new Error("No loopback server");
+      if (!address || typeof address === "string")
+        throw new Error("No loopback server");
       process.env.PAX_REVIEW_PASSENGER_ORIGIN = `http://127.0.0.1:${address.port}`;
-      const pax = { request, screenshot: async () => Buffer.from("offline") } as unknown as Page;
-      const progress = createJourneyProgress(info.outputPath("safe-progress.json"));
+      const pax = {
+        request,
+        screenshot: async () => Buffer.from("offline"),
+      } as unknown as Page;
+      const progress = createJourneyProgress(
+        info.outputPath("safe-progress.json"),
+      );
       await recordOrderEvidence("before", "before", { pax }, info);
       await progress.step("readback", () =>
         recordOrderEvidence("after", "after", { pax }, info),

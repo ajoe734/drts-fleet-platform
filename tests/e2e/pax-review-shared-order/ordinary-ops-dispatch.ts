@@ -1,3 +1,5 @@
+import { dispatchResponseDiagnostic } from "./dispatch-diagnostic";
+import { safeRequest } from "./safe-request";
 import { randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import type { ClientRequest } from "node:http";
@@ -218,7 +220,7 @@ export async function assignInOrdinaryWorkspace(
   expect(navigation?.status()).toBe(200);
   await expect(ops.locator(`[data-ops-order-id="${orderId}"]`)).toBeVisible();
   const readTasks = async () => {
-    const response = await ops.request.get(
+    const response = await safeRequest(ops).get(
       `${origin}/control-plane-proxy/driver/tasks`,
     );
     expect(response.status()).toBe(200);
@@ -255,7 +257,10 @@ export async function assignInOrdinaryWorkspace(
     ),
     ops.locator(`[data-drt-operation="ops-dispatch-${operation}"]`).click(),
   ]);
-  expect(response.status(), await response.text()).toBe(201);
+  expect(
+    response.status(),
+    await dispatchResponseDiagnostic(response, reassign),
+  ).toBe(201);
   const body = response.request().postDataJSON();
   expect(body.driverId).toBe(driverId);
   expect(body.vehicleId).toBe(vehicleId);
