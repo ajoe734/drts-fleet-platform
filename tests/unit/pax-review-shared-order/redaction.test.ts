@@ -18,9 +18,15 @@ it("keeps failed Playwright readbacks out of logs, error contexts and attachment
     Object.values(inputs).some((value) => s.includes(value));
   try {
     // Never relay the intentionally failing child, even when testing a vulnerable revision.
+    const linux = process.platform === "linux";
+    // Match the Ubuntu runner's pipe. Only the parent receives workflow
+    // commands. Parse them in memory, never forward them to the outer CI job.
     const child = spawnSync(
-      process.execPath,
+      linux ? "bash" : process.execPath,
       [
+        ...(linux
+          ? ["-o", "pipefail", "-c", '"$@" | cat', "probe", process.execPath]
+          : []),
         createRequire(import.meta.url).resolve("@playwright/test/cli"),
         "test",
         "-c",
@@ -34,7 +40,9 @@ it("keeps failed Playwright readbacks out of logs, error contexts and attachment
         env: {
           ...process.env,
           ...inputs,
-          GITHUB_ACTIONS: "false",
+          GITHUB_ACTIONS: String(linux),
+          RUNNER_OS: "Linux",
+          GITHUB_RUN_ID: "1",
           PAX_REVIEW_SHARED_DEV_SMOKE: "true",
           PLAYWRIGHT_JSON_OUTPUT_FILE: report,
         },
@@ -47,7 +55,15 @@ it("keeps failed Playwright readbacks out of logs, error contexts and attachment
     const specs = JSON.parse(json).suites[0].specs;
     expect(specs.length).toBe(2);
     const leaks = new Set<string>();
-    if (leaked(child.stdout + child.stderr)) leaks.add("stdio");
+    const commands: string[] = [];
+    const output = child.stdout.replace(
+      /^::add-mask::([^\r\n]+)$/gm,
+      (_, value) => {
+        commands.push(value);
+        return "";
+      },
+    );
+    if (leaked(output + child.stderr)) leaks.add("stdio");
     if (leaked(json)) leaks.add("JSON report");
     for (const spec of specs) {
       const result = spec.tests[0].results[0];
@@ -85,6 +101,11 @@ it("keeps failed Playwright readbacks out of logs, error contexts and attachment
         );
     }
     expect([...leaks]).toEqual([]);
+    if (linux) {
+      for (const value of [inputs.PROBE_SESSION, inputs.PROBE_REFRESH])
+        expect(commands.filter((item) => item === value).length).toBe(2);
+      expect(commands.length).toBe(4);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

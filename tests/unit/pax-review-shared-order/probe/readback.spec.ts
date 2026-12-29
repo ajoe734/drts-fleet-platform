@@ -28,6 +28,10 @@ for (const trigger of ["timeout", "disposed"]) {
         return;
       }
       if (req.url?.includes("/before/record")) {
+        res.setHeader("Set-Cookie", [
+          `pax_session=${PROBE_SESSION}; HttpOnly; Path=/`,
+          `pax_refresh=${PROBE_REFRESH}; HttpOnly; Path=/`,
+        ]);
         res.end(
           JSON.stringify({
             data: {

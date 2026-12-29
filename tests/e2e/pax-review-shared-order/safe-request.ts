@@ -1,5 +1,7 @@
 import type { APIRequestContext, APIResponse, Page } from "@playwright/test";
 
+import { maskSetCookies } from "./passenger-cookie-mask";
+
 const guarded = new WeakSet<APIRequestContext>();
 
 function reason(error: unknown) {
@@ -35,6 +37,14 @@ export function safeRequest(page: Page) {
         // appends a call log with cookies, URLs and authorization headers.
         throw new Error(`${method.toUpperCase()}: ${reason(error)}`);
       }
+      // APIRequestContext responses do not fire Page response events.
+      if (response.headersArray)
+        maskSetCookies(
+          response
+            .headersArray()
+            .filter(({ name }) => name.toLowerCase() === "set-cookie")
+            .map(({ value }) => value),
+        );
       const json = response.json?.bind(response);
       if (json) {
         response.json = async () => {
