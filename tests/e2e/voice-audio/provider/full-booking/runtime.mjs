@@ -28,6 +28,7 @@ import {
   connectionCounts,
   judgmentRows,
   providerDiagnostics,
+  socketLifecycle,
 } from "./provider-trace.mjs";
 import db from "./database.ts";
 import { answerFor, converse, until, verdict } from "./conversation.mjs";
@@ -493,13 +494,15 @@ export function workerMessages({
     }
     if (msg.event)
       collector.observe(msg.event, () => Math.max(0, Date.now() - started));
-    if (msg.ready && msg.socket === 1) {
+    const isDialogue =
+      msg.dialogue === true || (msg.dialogue === undefined && msg.socket === 1);
+    if (msg.ready && isDialogue) {
       live.ready = true;
       report.protocol_observed = true;
     }
-    if (msg.socket === 1) onPrompt(msg);
-    if (msg.socket === 1 && msg.busy !== undefined) live.busy = msg.busy;
-    if (msg.complete && msg.socket === 1) live.completed++;
+    if (isDialogue) onPrompt(msg);
+    if (isDialogue && msg.busy !== undefined) live.busy = msg.busy;
+    if (msg.complete && isDialogue) live.completed++;
     if (msg.usage) {
       report.usage.push({ socket: msg.socket, ...msg.usage });
       onProgress?.();
@@ -514,6 +517,7 @@ export function workerMessages({
 
 export function describeCall({ live, report, trace, judged }) {
   report.diagnostics.connections_by_role = connectionCounts(trace);
+  report.diagnostics.socket_lifecycle = socketLifecycle(trace);
   report.diagnostics.tool_calls = providerDiagnostics(trace, report.api);
   report.diagnostics.judgments = judgmentRows(
     judged,

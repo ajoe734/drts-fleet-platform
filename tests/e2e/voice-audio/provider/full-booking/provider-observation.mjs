@@ -34,9 +34,7 @@ const readback = observeReadback({
   gemini: require("./dist/providers/native-voice/gemini-live-duplex-session.js")
     .GeminiLiveDuplexSession.prototype,
 });
-if (process.connected) publishReadback(process, readback);
-
-globalThis.WebSocket = observeVertex(WebSocket, {
+const ObservedWebSocket = observeVertex(WebSocket, {
   readback,
   consent,
   endpoint,
@@ -48,3 +46,8 @@ globalThis.WebSocket = observeVertex(WebSocket, {
     process.exit(78);
   },
 });
+globalThis.WebSocket = ObservedWebSocket;
+if (process.connected)
+  publishReadback(process, readback, 1000, {
+    beforeFinal: () => ObservedWebSocket.flush(500),
+  });

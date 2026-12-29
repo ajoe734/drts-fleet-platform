@@ -75,7 +75,6 @@ import {
   tomorrowTaipeiSlot,
   usageSample,
   maxCallMs,
-  maxTurns,
   maxConnections,
   maxReadbackCorrections,
   maxRepeatedAnswers,
@@ -172,6 +171,7 @@ import {
   ingressOptions,
   observeChild,
   projectLocationDiagnostics,
+  describeCall,
   workerMessages,
 } from "./runtime.mjs";
 
@@ -3273,7 +3273,9 @@ test("Blob decoding orders observation only and never stalls another Vertex sock
   );
   assert.ok(
     !trace.messages.some(
-      (m) => m.socket === 1 && (m.ready || m.complete || m.trace),
+      (m) =>
+        m.socket === 1 &&
+        (m.ready || m.complete || (m.trace && m.trace.openedMs === undefined)),
     ),
   );
   gate.resolve();
@@ -8799,4 +8801,293 @@ test("cross-scenario policies strictly separate B01, B01-reject, and DEV-5 limit
     usage: [],
   });
   assert.equal(b02Over.connections, undefined);
+});
+
+test("Run #37 socket lifecycle, async usage flush, and dialogue vs judgment billing separation", async () => {
+  const endpoint = hosting.hostedNativeVoiceEndpoint({
+    provider: "gemini_vertex",
+    project: profile.project,
+    location: profile.region,
+    modelId: profile.model,
+    apiVersion: profile.protocol,
+  });
+  const dialogueSetup = {
+    setup: {
+      tools: [
+        {
+          functionDeclarations: [
+            { name: "resolve_location" },
+            { name: "prepare_booking" },
+          ],
+        },
+      ],
+    },
+  };
+  const confirmSetup = {
+    setup: {
+      tools: [
+        {
+          functionDeclarations: [{ name: "respond_to_confirmation" }],
+        },
+      ],
+    },
+  };
+  class ControlledSocket extends EventTarget {
+    sent = [];
+    send(data) {
+      this.sent.push(data);
+    }
+    emitMessage(data) {
+      this.dispatchEvent(new MessageEvent("message", { data }));
+    }
+    emitClose(code) {
+      this.dispatchEvent(Object.assign(new Event("close"), { code }));
+    }
+  }
+  const usage1 = {
+    promptTokenCount: 1435,
+    responseTokenCount: 97,
+    totalTokenCount: 1532,
+  };
+  const usage2 = {
+    promptTokenCount: 600,
+    responseTokenCount: 80,
+    totalTokenCount: 680,
+  };
+  const sample1 = usageSample(usage1);
+  const sample2 = usageSample(usage2);
+  const consentUsage = {
+    promptTokenCount: 200,
+    responseTokenCount: 10,
+    totalTokenCount: 210,
+  };
+  const consentSample = usageSample(consentUsage);
+  const makeHarness = ({ isConsent = () => false } = {}) => {
+    let tick = 0;
+    const now = () => ++tick * 10;
+    const created = [];
+    const trace = [];
+    const judged = [];
+    const live = { completed: 0, now };
+    const report = {
+      ...profile,
+      scenario: "B02",
+      candidate_sha: "a".repeat(40),
+      api: [],
+      tools: [],
+      turns: [],
+      failures: [],
+      connections: 0,
+      usage: [],
+      geo_micros: 125,
+      diagnostics: { codes: [], issues: [] },
+    };
+    const abort = new AbortController();
+    const receive = workerMessages({
+      live,
+      report,
+      trace,
+      judged,
+      abort,
+      collector: { observe() {} },
+    });
+    const Observed = observeVertex(
+      class extends ControlledSocket {
+        constructor(url, options) {
+          super(url, options);
+          created.push(this);
+        }
+      },
+      {
+        endpoint,
+        scenario: "B02",
+        contracts,
+        consent: isConsent,
+        publish: (msg) => receive(msg),
+        stop: () => {
+          report.budget_stop = true;
+          abort.abort();
+        },
+        readback: {
+          now,
+          active: () => false,
+          stats: { dialogue: {} },
+          frame() {},
+          nudged() {},
+          respond() {},
+        },
+      },
+    );
+    return { Observed, created, trace, judged, live, report };
+  };
+
+  // Case 1: Reconnected dialogue socket WITHOUT usageMetadata (Run #37 pattern)
+  {
+    const h = makeHarness();
+    const s1 = new h.Observed(endpoint);
+    s1.send(JSON.stringify(dialogueSetup));
+    s1.emitMessage(JSON.stringify({ setupComplete: {} }));
+    s1.emitMessage(
+      JSON.stringify({
+        usageMetadata: usage1,
+        serverContent: { turnComplete: true },
+      }),
+    );
+    s1.emitClose(1006);
+
+    const s2 = new h.Observed(endpoint);
+    s2.send(JSON.stringify(dialogueSetup));
+    s2.emitMessage(JSON.stringify({ setupComplete: {} }));
+    s2.emitClose(1000);
+
+    await h.Observed.flush(500);
+    describeCall(h);
+    h.report.consent = { connections: 1, usage: [] };
+
+    assert.equal(h.report.connections, 2);
+    assert.deepEqual(h.report.diagnostics.connections_by_role, {
+      dialogue: 2,
+      confirmation: 0,
+    });
+    assert.deepEqual(h.report.diagnostics.judgments, []);
+    assert.equal(h.report.usage.length, 1);
+    assert.equal(h.report.usage[0].socket, 1);
+    assert.equal(h.report.usage[0].micros, sample1.micros);
+    assert.equal(h.report.diagnostics.socket_lifecycle.length, 2);
+    const [lc1, lc2] = h.report.diagnostics.socket_lifecycle;
+    assert.equal(lc1.role, "dialogue");
+    assert.equal(lc1.close_code, 1006);
+    assert.equal(lc1.last_event, "closed");
+    assert.equal(lc1.usage_events, 1);
+    assert.equal(lc2.role, "dialogue");
+    assert.equal(lc2.close_code, 1000);
+    assert.equal(lc2.last_event, "closed");
+    assert.equal(lc2.usage_events, 0);
+    assert.ok(lc1.ready_ms !== null && lc2.ready_ms !== null);
+    assert.throws(() => callCost(h.report), /budget_unverified/);
+    assert.equal(formatSafeStructuredLog(h.report), JSON.stringify(h.report));
+
+    // Must never price or pass a call with an unmetered dialogue socket.
+    const summary = {
+      prior_micros: 984_427,
+      run_micros: 0,
+      cumulative_micros: 984_427,
+      calls: [h.report],
+    };
+    const executed = ["B02"];
+    try {
+      Object.assign(h.report, callCost(h.report));
+      summary.run_micros += h.report.cost_micros;
+      summary.cumulative_micros += h.report.cost_micros;
+    } catch {
+      summary.run_micros = summary.cumulative_micros = null;
+      h.report.budget_stop = true;
+    }
+    if (!h.report.budget_stop) executed.push("B03", "C01-B04");
+    assert.equal(h.report.budget_stop, true);
+    assert.equal(summary.run_micros, null);
+    assert.equal(summary.cumulative_micros, null);
+    assert.deepEqual(executed, ["B02"]);
+  }
+
+  // Case 2: Reconnected dialogue socket WITH complete async Blob usageMetadata
+  // delivered right before publishReadback's final "readback_stats" flush.
+  {
+    let consentMode = true;
+    const h = makeHarness({ isConsent: () => consentMode });
+    const consentSock = new h.Observed(endpoint);
+    consentMode = false;
+    const s1 = new h.Observed(endpoint);
+    s1.send(JSON.stringify(dialogueSetup));
+    s1.emitMessage(JSON.stringify({ setupComplete: {} }));
+    s1.emitMessage(JSON.stringify({ usageMetadata: usage1 }));
+    s1.emitClose(1011);
+
+    const s2 = new h.Observed(endpoint);
+    s2.send(JSON.stringify(dialogueSetup));
+    s2.emitMessage(JSON.stringify({ setupComplete: {} }));
+
+    const channel = new EventEmitter();
+    channel.connected = true;
+    const sentMessages = [];
+    const finalReceived = new Promise((resolve) => {
+      channel.send = (msg, cb) => {
+        sentMessages.push(msg);
+        cb?.();
+        if (msg.readback_stats) resolve();
+      };
+    });
+    const fakeReadback = {
+      now: h.live.now,
+      stats: { snapshot_ms: null },
+      onChange: undefined,
+    };
+    const stopPublish = publishReadback(channel, fakeReadback, 60_000, {
+      beforeFinal: () => h.Observed.flush(500),
+    });
+
+    // Deliver both consent and socket-2 usage as async Blobs right before teardown.
+    consentSock.emitMessage(new Blob([JSON.stringify({ usageMetadata: consentUsage })]));
+    s2.emitMessage(new Blob([JSON.stringify({ usageMetadata: usage2 })]));
+    s2.emitClose(1000);
+    // Request final readback stats immediately, before awaiting Blob decode.
+    channel.emit("message", "readback_stats");
+    await finalReceived;
+    stopPublish();
+
+    describeCall(h);
+    assert.equal(h.report.usage.length, 2);
+    assert.equal(h.report.consent.usage.length, 1);
+    assert.equal(h.report.diagnostics.socket_lifecycle[0].usage_events, 1);
+    assert.equal(h.report.diagnostics.socket_lifecycle[1].usage_events, 1);
+    assert.equal(h.report.diagnostics.socket_lifecycle[1].close_code, 1000);
+    const priced = callCost(h.report);
+    assert.equal(
+      priced.usage_upper_micros,
+      sample1.micros + sample2.micros + consentSample.micros,
+    );
+    assert.equal(
+      priced.cost_micros,
+      sample1.micros + sample2.micros + consentSample.micros + 125,
+    );
+    // Dialogue reconnection still fails strict verdict (never treated as passed).
+    assert.equal(h.report.diagnostics.connections_by_role.dialogue, 2);
+    assert.equal(verdict({ ...h.report, ...priced }), false);
+  }
+
+  // Case 3: Isolated judgment socket WITHOUT usageMetadata -> priced at unmeteredJudgmentMicros
+  {
+    const h = makeHarness();
+    const s1 = new h.Observed(endpoint);
+    s1.send(JSON.stringify(dialogueSetup));
+    s1.emitMessage(JSON.stringify({ setupComplete: {} }));
+    s1.emitMessage(JSON.stringify({ usageMetadata: usage1 }));
+
+    const s2 = new h.Observed(endpoint);
+    s2.send(JSON.stringify(confirmSetup));
+    s2.emitMessage(JSON.stringify({ setupComplete: {} }));
+    s2.emitClose(1000);
+
+    await h.Observed.flush(500);
+    describeCall(h);
+    assert.equal(h.report.connections, 2);
+    assert.deepEqual(h.report.diagnostics.connections_by_role, {
+      dialogue: 1,
+      confirmation: 1,
+    });
+    assert.equal(h.report.diagnostics.judgments.length, 1);
+    assert.equal(h.report.diagnostics.judgments[0].socket, 2);
+    assert.equal(h.report.usage.length, 1);
+    assert.equal(h.report.diagnostics.socket_lifecycle[1].role, "confirmation");
+    assert.equal(h.report.diagnostics.socket_lifecycle[1].usage_events, 0);
+    const priced = callCost(h.report);
+    assert.equal(
+      priced.usage_upper_micros,
+      sample1.micros + unmeteredJudgmentMicros,
+    );
+    assert.equal(
+      priced.cost_micros,
+      sample1.micros + unmeteredJudgmentMicros + 125,
+    );
+  }
 });

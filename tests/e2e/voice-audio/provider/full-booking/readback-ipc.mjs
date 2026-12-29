@@ -8,11 +8,17 @@ export function readbackClock(origin = process.hrtime.bigint()) {
 // No serialization or IPC in a media callback. Coalesce bursts, including
 // backpressure, into one outstanding write and a single dirty bit. The
 // final request takes priority over a pending periodic update.
-export function publishReadback(channel, readback, intervalMs = 1000) {
+export function publishReadback(
+  channel,
+  readback,
+  intervalMs = 1000,
+  { beforeFinal } = {},
+) {
   let timer, scheduled;
   let dirty = false,
     writing = false,
-    final = false;
+    final = false,
+    flushed = false;
   function stop() {
     clearInterval(timer);
     clearImmediate(scheduled);
@@ -28,22 +34,38 @@ export function publishReadback(channel, readback, intervalMs = 1000) {
       dirty = false;
       writing = true;
       const terminal = final;
-      const sent = () => {
-        writing = false;
-        if (terminal) stop();
-        else if (dirty) schedule();
+      const send = () => {
+        if (!channel.connected) {
+          writing = false;
+          if (terminal) stop();
+          return;
+        }
+        const sent = () => {
+          writing = false;
+          if (terminal) stop();
+          else if (dirty) schedule();
+        };
+        try {
+          readback.stats.snapshot_ms = readback.now();
+          channel.send(
+            terminal
+              ? { readback_stats: readback.stats }
+              : { readback_snapshot: readback.stats },
+            sent,
+          );
+        } catch {
+          sent();
+        }
       };
-      try {
-        readback.stats.snapshot_ms = readback.now();
-        channel.send(
-          terminal
-            ? { readback_stats: readback.stats }
-            : { readback_snapshot: readback.stats },
-          sent,
-        );
-      } catch {
-        sent();
+      if (terminal && !flushed && beforeFinal) {
+        flushed = true;
+        Promise.resolve()
+          .then(() => beforeFinal())
+          .catch(() => {})
+          .then(send);
+        return;
       }
+      send();
     });
   }
   function changed() {
