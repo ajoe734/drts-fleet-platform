@@ -1373,4 +1373,394 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: BookingTimingIntentTracker (
     resetTiming.recordUtterance("現在就要", 2, 0);
     expect(resetTiming.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
   });
+
+  it("retains observed clues across subsequent split parts and finished chunks without R3 unlock (Codex cd321196d8 Finding 1)", () => {
+    // OpenAI: tr(u1,"in 15 min",0) -> c1 -> tr(u1,"u",1) -> c2 -> tr(u1,"tes",2) -> c3 -> u2 "現在就要" -> c4
+    const seqSplit = new BookingTimingIntentTracker();
+    seqSplit.recordUtterance("in 15 min", 1, 0);
+    expect(seqSplit.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    seqSplit.recordUtterance("u", 1, 1);
+    expect(seqSplit.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    seqSplit.recordUtterance("tes", 1, 2);
+    expect(seqSplit.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+    seqSplit.recordUtterance("現在就要", 2, 0);
+    expect(seqSplit.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
+
+    // Split "ut" + "es", without and with model audio between calls
+    for (const withAudio of [false, true]) {
+      const utSplit = new BookingTimingIntentTracker();
+      utSplit.recordUtterance("in 15 min", 1, 0);
+      expect(
+        utSplit.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome,
+        `ut+es audio=${withAudio}`,
+      ).toBe("needs_input");
+      if (withAudio) utSplit.noteModelAudio();
+      utSplit.recordUtterance("ut", 1, 1);
+      expect(
+        utSplit.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome,
+        `ut+es audio=${withAudio}`,
+      ).toBe("needs_input");
+      if (withAudio) utSplit.noteModelAudio();
+      utSplit.recordUtterance("es", 1, 2);
+      expect(
+        utSplit.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome,
+        `ut+es audio=${withAudio}`,
+      ).toBe("needs_input");
+      utSplit.recordUtterance("現在就要", 2, 0);
+      expect(
+        utSplit.checkToolCall(ON_DEMAND_CALL, "c4"),
+        `ut+es audio=${withAudio}`,
+      ).toBeNull();
+    }
+
+    // Two parts arrive before three consecutive blocked calls, then tail arrives
+    const twoFirst = new BookingTimingIntentTracker();
+    twoFirst.recordUtterance("in 15 min", 1, 0);
+    twoFirst.recordUtterance("u", 1, 1);
+    expect(twoFirst.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(twoFirst.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    expect(twoFirst.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+    twoFirst.recordUtterance("tes", 1, 2);
+    expect(twoFirst.checkToolCall(ON_DEMAND_CALL, "c4")?.outcome).toBe(
+      "needs_input",
+    );
+    twoFirst.recordUtterance("現在就要", 2, 0);
+    expect(twoFirst.checkToolCall(ON_DEMAND_CALL, "c5")).toBeNull();
+
+    // Control: one-shot "in 15 min" + "utes"
+    const oneShot = new BookingTimingIntentTracker();
+    oneShot.recordUtterance("in 15 min", 1, 0);
+    expect(oneShot.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    oneShot.recordUtterance("utes", 1, 1);
+    expect(oneShot.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    oneShot.recordUtterance("現在就要", 2, 0);
+    expect(oneShot.checkToolCall(ON_DEMAND_CALL, "c3")).toBeNull();
+
+    // Same-utterance non-exception clue + immediate tail & gap-prefixed arrival
+    const clueAndImmediate = new BookingTimingIntentTracker();
+    clueAndImmediate.recordUtterance("in 15 min", 1, 0);
+    clueAndImmediate.recordUtterance("u 現在就要", 1, 1);
+    expect(clueAndImmediate.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    const gapPrefixed = new BookingTimingIntentTracker();
+    gapPrefixed.recordUtterance("in 15 min", 1, 1);
+    gapPrefixed.recordUtterance("u", 1, 2);
+    gapPrefixed.recordUtterance("現在就要 ", 1, 0);
+    expect(gapPrefixed.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Exhaustive 3-part split monotonicity across CLUE_SENTENCES
+    for (const sentence of CLUE_SENTENCES) {
+      const chars = Array.from(sentence);
+      if (chars.length < 3) continue;
+      for (let i = 1; i < chars.length - 1; i += 1) {
+        for (let j = i + 1; j < chars.length; j += 1) {
+          const p0 = chars.slice(0, i).join("");
+          const p1 = chars.slice(i, j).join("");
+          const p2 = chars.slice(j).join("");
+
+          const oai = new BookingTimingIntentTracker();
+          oai.recordUtterance(p0, 1, 0);
+          let oaiLocked = oai.getSnapshot().needsClarification;
+          oai.recordUtterance(p1, 1, 1);
+          if (oaiLocked) {
+            expect(
+              oai.getSnapshot().needsClarification,
+              `oai 3-part ${JSON.stringify([p0, p1, p2])} after p1`,
+            ).toBe(true);
+          }
+          oaiLocked = oaiLocked || oai.getSnapshot().needsClarification;
+          oai.recordUtterance(p2, 1, 2);
+          if (oaiLocked) {
+            expect(
+              oai.getSnapshot().needsClarification,
+              `oai 3-part ${JSON.stringify([p0, p1, p2])} after p2`,
+            ).toBe(true);
+          }
+
+          const gem = new BookingTimingIntentTracker();
+          gem.recordChunk(p0, false);
+          let gemLocked = gem.getSnapshot().needsClarification;
+          gem.recordChunk(p1, false);
+          if (gemLocked) {
+            expect(
+              gem.getSnapshot().needsClarification,
+              `gem 3-part ${JSON.stringify([p0, p1, p2])} after p1`,
+            ).toBe(true);
+          }
+          gemLocked = gemLocked || gem.getSnapshot().needsClarification;
+          gem.recordChunk(p2, true);
+          if (gemLocked) {
+            expect(
+              gem.getSnapshot().needsClarification,
+              `gem 3-part ${JSON.stringify([p0, p1, p2])} after p2`,
+            ).toBe(true);
+          }
+
+          const gemTrunc = new BookingTimingIntentTracker();
+          gemTrunc.recordChunk(p0, false);
+          const lockedAt0 = gemTrunc.getSnapshot().needsClarification;
+          gemTrunc.recordChunk(p1, false);
+          const lockedBy1 =
+            lockedAt0 || gemTrunc.getSnapshot().needsClarification;
+          gemTrunc.recordChunk("", true);
+          if (lockedBy1) {
+            expect(
+              gemTrunc.getSnapshot().needsClarification,
+              `gem truncated ${JSON.stringify([p0, p1])} after empty finish`,
+            ).toBe(true);
+          }
+        }
+      }
+    }
+
+    // Gemini truncated finish and direct finish on intermediate chunk
+    const gemTruncRepro = new BookingTimingIntentTracker();
+    gemTruncRepro.recordChunk("in 15 min", false);
+    expect(gemTruncRepro.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    gemTruncRepro.recordChunk("u", false);
+    gemTruncRepro.recordChunk("", true);
+    expect(gemTruncRepro.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+    gemTruncRepro.recordChunk("好", true);
+    expect(gemTruncRepro.checkToolCall(ON_DEMAND_CALL, "c3")?.outcome).toBe(
+      "needs_input",
+    );
+    gemTruncRepro.recordChunk("現在就要", true);
+    expect(gemTruncRepro.checkToolCall(ON_DEMAND_CALL, "c4")).toBeNull();
+
+    const gemDirectFinish = new BookingTimingIntentTracker();
+    gemDirectFinish.recordChunk("in 15 min", false);
+    gemDirectFinish.recordChunk("u", true);
+    expect(gemDirectFinish.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    const gemDirectImmediate = new BookingTimingIntentTracker();
+    gemDirectImmediate.recordChunk("in 15 min", false);
+    gemDirectImmediate.recordChunk("u 現在就要", true);
+    expect(
+      gemDirectImmediate.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome,
+    ).toBe("needs_input");
+
+    // Controls: OpenAI 不要 + 預約，現在就要 forward/reverse (fresh and post-clue)
+    for (const withPriorClue of [false, true]) {
+      for (const order of [
+        [
+          [0, "不要"],
+          [1, "預約，現在就要"],
+        ],
+        [
+          [1, "預約，現在就要"],
+          [0, "不要"],
+        ],
+      ] as const) {
+        const exc = new BookingTimingIntentTracker();
+        const targetSeq = withPriorClue ? 2 : 1;
+        if (withPriorClue) {
+          exc.recordUtterance("明天", 1, 0);
+          expect(exc.checkToolCall(ON_DEMAND_CALL, "c0")?.outcome).toBe(
+            "needs_input",
+          );
+        }
+        for (const [idx, text] of order) {
+          exc.recordUtterance(text, targetSeq, idx);
+        }
+        expect(
+          exc.checkToolCall(ON_DEMAND_CALL, "c1"),
+          `prior=${withPriorClue} order=${JSON.stringify(order)}`,
+        ).toBeNull();
+      }
+    }
+
+    // Controls: Gemini exception and incomplete exception
+    const gemExc1 = new BookingTimingIntentTracker();
+    gemExc1.recordChunk("不要", false);
+    gemExc1.recordChunk("預約，現在就要", true);
+    expect(gemExc1.checkToolCall(ON_DEMAND_CALL, "c1")).toBeNull();
+
+    const gemExc2 = new BookingTimingIntentTracker();
+    gemExc2.recordChunk("不要預約", false);
+    expect(gemExc2.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    gemExc2.recordChunk("，現在就要", true);
+    expect(gemExc2.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+
+    const gemExcOnly = new BookingTimingIntentTracker();
+    gemExcOnly.recordChunk("不要預約", false);
+    gemExcOnly.recordChunk("", true);
+    expect(gemExcOnly.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Control: no-clue neutral does not intervene
+    const noClue = new BookingTimingIntentTracker();
+    noClue.recordUtterance("從台北車站上車", 1, 0);
+    noClue.recordUtterance("到松山機場", 1, 1);
+    expect(noClue.checkToolCall(ON_DEMAND_CALL, "c1")).toBeNull();
+
+    // Reset clears observed effective clue state
+    const resetObserved = new BookingTimingIntentTracker();
+    resetObserved.recordUtterance("in 15 min", 1, 0);
+    resetObserved.recordUtterance("u", 1, 1);
+    expect(resetObserved.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    resetObserved.recordChunk("in 15 min", false);
+    resetObserved.reset();
+    resetObserved.recordUtterance("從台北車站上車", 1, 0);
+    expect(resetObserved.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+    resetObserved.recordChunk("現在就要", true);
+    expect(resetObserved.checkToolCall(ON_DEMAND_CALL, "c3")).toBeNull();
+  });
+
+  it("allows equivalent complete immediate unlock variants on same content_index while preserving conflict guards (Codex cd321196d8 Finding 2)", () => {
+    // Primary repro: u1 POI clue -> c1 -> u2 "現在就要" + "現在就要 " -> c2, c3 allowed
+    const primary = new BookingTimingIntentTracker();
+    primary.recordUtterance("我在七點半便利商店要叫車", 1, 0);
+    expect(primary.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    primary.recordUtterance("現在就要", 2, 0);
+    primary.recordUtterance("現在就要 ", 2, 0);
+    expect(primary.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+    expect(primary.checkToolCall(ON_DEMAND_CALL, "c3")).toBeNull();
+
+    // Second variant delivered after c2 must not re-lock c3
+    const afterC2 = new BookingTimingIntentTracker();
+    afterC2.recordUtterance("我在七點半便利商店要叫車", 1, 0);
+    expect(afterC2.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    afterC2.recordUtterance("現在就要", 2, 0);
+    expect(afterC2.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+    afterC2.recordUtterance("現在就要 ", 2, 0);
+    expect(afterC2.checkToolCall(ON_DEMAND_CALL, "c3")).toBeNull();
+
+    // Equivalent unlock variant pairs (order, punctuation, whitespace, simplified/traditional, sole exception)
+    for (const [v1, v2] of [
+      ["現在就要 ", "現在就要"],
+      ["現在就要", "現在就要。"],
+      ["現在", "現在。"],
+      ["現在。", "現在"],
+      ["現在就要", "现在就要"],
+      ["不要預約，現在就要", "不要預約，現在就要 "],
+      ["不要預約，現在就要", "不要預約，現在就要。"],
+    ] as const) {
+      const tracker = new BookingTimingIntentTracker();
+      tracker.recordUtterance("我在七點半便利商店要叫車", 1, 0);
+      expect(
+        tracker.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome,
+        `${JSON.stringify(v1)} + ${JSON.stringify(v2)}`,
+      ).toBe("needs_input");
+      tracker.recordUtterance(v1, 2, 0);
+      tracker.recordUtterance(v2, 2, 0);
+      expect(
+        tracker.checkToolCall(ON_DEMAND_CALL, "c2"),
+        `${JSON.stringify(v1)} + ${JSON.stringify(v2)} c2`,
+      ).toBeNull();
+      expect(
+        tracker.checkToolCall(ON_DEMAND_CALL, "c3"),
+        `${JSON.stringify(v1)} + ${JSON.stringify(v2)} c3`,
+      ).toBeNull();
+    }
+
+    // Split sole exception with equivalent variant on index 1
+    const splitExc = new BookingTimingIntentTracker();
+    splitExc.recordUtterance("我在七點半便利商店要叫車", 1, 0);
+    expect(splitExc.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+    splitExc.recordUtterance("不要", 2, 0);
+    splitExc.recordUtterance("預約，現在就要", 2, 1);
+    splitExc.recordUtterance("預約，現在就要 ", 2, 1);
+    expect(splitExc.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+
+    // Existing booking inquiry recovery without re-lock or escalation
+    const inquiry = new BookingTimingIntentTracker();
+    inquiry.recordUtterance("我想查我明天的預約單", 1, 0);
+    expect(inquiry.checkToolCall(ON_DEMAND_CALL, "c1")?.data).toMatchObject({
+      clarification_count: 1,
+    });
+    inquiry.noteModelAudio();
+    inquiry.recordUtterance("現在就要", 2, 0);
+    inquiry.recordUtterance("現在就要 ", 2, 0);
+    expect(inquiry.checkToolCall(ON_DEMAND_CALL, "c2")).toBeNull();
+
+    // Negative controls: negation, future clue, neutral/empty, gap, failed part
+    for (const [v1, v2] of [
+      ["現在就要", "現在不行"],
+      ["不是要你馬上派車", "馬上派車"],
+      ["現在就要", "明天"],
+      ["不要預約，現在就要", "不要預訂，現在就要"],
+      ["現在就要", "好"],
+      ["現在就要", ""],
+    ] as const) {
+      const blocked = new BookingTimingIntentTracker();
+      blocked.recordUtterance("我在七點半便利商店要叫車", 1, 0);
+      blocked.recordUtterance(v1, 2, 0);
+      blocked.recordUtterance(v2, 2, 0);
+      expect(
+        blocked.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome,
+        `must block ${JSON.stringify(v1)} + ${JSON.stringify(v2)}`,
+      ).toBe("needs_input");
+    }
+
+    const gapVariant = new BookingTimingIntentTracker();
+    gapVariant.recordUtterance("我在七點半便利商店要叫車", 1, 0);
+    gapVariant.recordUtterance("現在就要", 2, 1);
+    gapVariant.recordUtterance("現在就要 ", 2, 1);
+    expect(gapVariant.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+
+    const failedVariant = new BookingTimingIntentTracker();
+    failedVariant.recordUtterance("我在七點半便利商店要叫車", 1, 0);
+    failedVariant.recordUtterance("現在就要", 2, 0);
+    failedVariant.recordUtterance("現在就要 ", 2, 0);
+    failedVariant.recordUtterancePartFailure(2, 1);
+    expect(failedVariant.checkToolCall(ON_DEMAND_CALL, "c2")?.outcome).toBe(
+      "needs_input",
+    );
+
+    // Cross-part whitespace/punctuation clues preserved
+    const inSpace = new BookingTimingIntentTracker();
+    inSpace.recordUtterance("in", 1, 0);
+    inSpace.recordUtterance(" ", 1, 1);
+    inSpace.recordUtterance("15 minutes", 1, 2);
+    expect(inSpace.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+
+    const timeColon = new BookingTimingIntentTracker();
+    timeColon.recordUtterance("6", 1, 0);
+    timeColon.recordUtterance(":", 1, 1);
+    timeColon.recordUtterance("30 am", 1, 2);
+    expect(timeColon.checkToolCall(ON_DEMAND_CALL, "c1")?.outcome).toBe(
+      "needs_input",
+    );
+  });
 });

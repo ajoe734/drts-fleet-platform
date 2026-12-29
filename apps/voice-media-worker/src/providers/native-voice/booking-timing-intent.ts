@@ -185,8 +185,10 @@ export class BookingTimingIntentTracker {
   private readonly unpositionedUtterances = new Set<number>();
   private readonly utteranceParts = new Map<number, Map<number, Set<string>>>();
   private readonly utteranceClueObserved = new Set<number>();
+  private readonly utteranceEffectiveClueObserved = new Set<number>();
   private readonly utteranceFailedParts = new Map<number, Set<number>>();
   private inProgressChunkHasClue = false;
+  private inProgressChunkHasEffectiveClue = false;
   private currentUtterance = "";
   private prefixOverflowed = false;
   private prefixHadRawClue = false;
@@ -235,19 +237,39 @@ export class BookingTimingIntentTracker {
       }
       if (this.prefixHadRawClue || hasNormalizedClue(this.currentUtterance)) {
         this.inProgressChunkHasClue = true;
+      }
+      if (
+        this.prefixHadEffectiveClue ||
+        hasNormalizedClue(
+          stripNegatedReservationExceptionPreservingLength(
+            this.currentUtterance,
+          ),
+        )
+      ) {
+        this.inProgressChunkHasEffectiveClue = true;
+      }
+      if (this.inProgressChunkHasClue) {
         this.recomputeNeedsClarification();
       }
     }
     if (finished) {
-      if (this.prefixOverflowed || this.currentUtterance.length > 0) {
+      if (
+        this.prefixOverflowed ||
+        this.currentUtterance.length > 0 ||
+        this.inProgressChunkHasClue
+      ) {
         const effectiveTail = this.currentUtterance.replace(
           NEGATED_RESERVATION_EXCEPTION_RE,
           " ",
         );
         const hasRawClue =
-          this.prefixHadRawClue || hasNormalizedClue(this.currentUtterance);
+          this.prefixHadRawClue ||
+          this.inProgressChunkHasClue ||
+          hasNormalizedClue(this.currentUtterance);
         const hasEffectiveClue =
-          this.prefixHadEffectiveClue || hasNormalizedClue(effectiveTail);
+          this.prefixHadEffectiveClue ||
+          this.inProgressChunkHasEffectiveClue ||
+          hasNormalizedClue(effectiveTail);
         const hasEffectiveNegation =
           this.prefixHadEffectiveNegation ||
           NEGATION_CHAR_RE.test(effectiveTail);
@@ -476,6 +498,43 @@ export class BookingTimingIntentTracker {
     }
   }
 
+  private hasNonExceptionClue(
+    text: string,
+    stripAllReservation: boolean,
+  ): boolean {
+    const normalized = normalizeText(text);
+    if (!normalized) return false;
+    const effective = stripAllReservation
+      ? normalized.replace(/預約/gu, " ")
+      : stripNegatedReservationExceptionPreservingLength(normalized);
+    return hasNormalizedClue(effective);
+  }
+
+  private allPartCombinationsUnlock(
+    sortedParts: ReadonlyArray<readonly [number, Set<string>]>,
+  ): boolean {
+    const partVariants = sortedParts.map(([, variants]) => [...variants]);
+    let total = 1;
+    for (const variants of partVariants) {
+      total *= variants.length;
+      if (total > MAX_VARIANT_COMBINATIONS) {
+        return false;
+      }
+    }
+    const dfs = (pos: number, acc: string): boolean => {
+      if (pos === partVariants.length) {
+        return isExplicitImmediateUnlock(acc);
+      }
+      for (const text of partVariants[pos]!) {
+        if (!dfs(pos + 1, acc + text)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    return dfs(0, "");
+  }
+
   private recomputeUtteranceDecision(seq: number): void {
     const parts = this.utteranceParts.get(seq);
     if (!parts || parts.size === 0) {
@@ -483,38 +542,49 @@ export class BookingTimingIntentTracker {
       return;
     }
     const sortedParts = [...parts.entries()].sort((a, b) => a[0] - b[0]);
-    const hasConflict = sortedParts.some(([, variants]) => variants.size > 1);
-    if (hasConflict) {
-      const isClue =
-        this.utteranceClueObserved.has(seq) ||
-        this.hasClueInPartVariants(sortedParts);
-      if (isClue) {
-        this.utteranceClueObserved.add(seq);
-        this.decisiveUtterances.set(seq, "clue");
-      } else {
-        this.decisiveUtterances.delete(seq);
-      }
-      return;
-    }
     const maxPartIndex = sortedParts[sortedParts.length - 1]![0];
     const hasGap = sortedParts.length !== maxPartIndex + 1;
     const failedParts = this.utteranceFailedParts.get(seq);
     const hasFailedPart = failedParts !== undefined && failedParts.size > 0;
-    let merged = "";
-    let prevIndex = -1;
-    for (const [idx, variants] of sortedParts) {
-      if (prevIndex >= 0 && idx !== prevIndex + 1) {
-        merged += "\n";
+    const hasConflict = sortedParts.some(([, variants]) => variants.size > 1);
+
+    let hasCurrentClue: boolean;
+    let hasCurrentEffectiveClue: boolean;
+    if (hasConflict) {
+      hasCurrentClue = this.hasClueInPartVariants(sortedParts, false);
+      hasCurrentEffectiveClue = this.hasClueInPartVariants(
+        sortedParts,
+        true,
+        hasGap,
+      );
+    } else {
+      let merged = "";
+      let prevIndex = -1;
+      for (const [idx, variants] of sortedParts) {
+        if (prevIndex >= 0 && idx !== prevIndex + 1) {
+          merged += "\n";
+        }
+        merged += variants.values().next().value!;
+        prevIndex = idx;
       }
-      merged += variants.values().next().value!;
-      prevIndex = idx;
+      hasCurrentClue = hasFutureTimingClue(merged);
+      hasCurrentEffectiveClue = this.hasNonExceptionClue(merged, hasGap);
     }
-    const isUnlock =
-      !hasGap && !hasFailedPart && isExplicitImmediateUnlock(merged);
-    const isClue = hasFutureTimingClue(merged);
-    if (isClue) {
+
+    if (hasCurrentClue) {
       this.utteranceClueObserved.add(seq);
     }
+    if (hasCurrentEffectiveClue) {
+      this.utteranceEffectiveClueObserved.add(seq);
+    }
+
+    const isUnlock =
+      !hasGap &&
+      !hasFailedPart &&
+      !this.utteranceEffectiveClueObserved.has(seq) &&
+      this.allPartCombinationsUnlock(sortedParts);
+    const isClue = hasCurrentClue || this.utteranceClueObserved.has(seq);
+
     if (isUnlock) {
       this.decisiveUtterances.set(seq, "unlock");
     } else if (isClue) {
@@ -526,30 +596,48 @@ export class BookingTimingIntentTracker {
 
   private hasClueInPartVariants(
     sortedParts: ReadonlyArray<readonly [number, Set<string>]>,
+    effectiveOnly = false,
+    hasGap = false,
   ): boolean {
-    const runs: string[][][] = [];
+    const runs: Array<{ startIndex: number; parts: string[][] }> = [];
     let currentRun: string[][] = [];
+    let currentStartIndex = -1;
     let prevIndex = -1;
     for (const [idx, variants] of sortedParts) {
       const list = [...variants];
       if (prevIndex >= 0 && idx !== prevIndex + 1) {
-        if (currentRun.length > 0) runs.push(currentRun);
+        if (currentRun.length > 0) {
+          runs.push({ startIndex: currentStartIndex, parts: currentRun });
+        }
         currentRun = [];
+        currentStartIndex = -1;
+      }
+      if (currentStartIndex < 0) {
+        currentStartIndex = idx;
       }
       currentRun.push(list);
       prevIndex = idx;
     }
-    if (currentRun.length > 0) runs.push(currentRun);
+    if (currentRun.length > 0) {
+      runs.push({ startIndex: currentStartIndex, parts: currentRun });
+    }
 
-    for (const run of runs) {
-      for (const variants of run) {
-        for (const text of variants) {
-          if (hasFutureTimingClue(text)) return true;
+    const matchPart = (text: string, isPrefixFromZero: boolean): boolean =>
+      effectiveOnly
+        ? this.hasNonExceptionClue(text, hasGap || !isPrefixFromZero)
+        : hasFutureTimingClue(text);
+
+    for (const { startIndex, parts: run } of runs) {
+      for (let i = 0; i < run.length; i += 1) {
+        const isPrefixFromZero = startIndex === 0 && i === 0;
+        for (const text of run[i]!) {
+          if (matchPart(text, isPrefixFromZero)) return true;
         }
       }
       if (run.length < 2) continue;
-      if (hasFutureTimingClue(run.map((v) => v[0]!).join(""))) return true;
-      if (hasFutureTimingClue(run.map((v) => v[v.length - 1]!).join(""))) {
+      const runFromZero = startIndex === 0;
+      if (matchPart(run.map((v) => v[0]!).join(""), runFromZero)) return true;
+      if (matchPart(run.map((v) => v[v.length - 1]!).join(""), runFromZero)) {
         return true;
       }
 
@@ -558,7 +646,7 @@ export class BookingTimingIntentTracker {
       const dfs = (pos: number, acc: string): boolean => {
         if (pos === run.length) {
           visited += 1;
-          return hasFutureTimingClue(acc);
+          return matchPart(acc, runFromZero);
         }
         for (const text of run[pos]!) {
           if (visited >= MAX_VARIANT_COMBINATIONS) {
@@ -574,11 +662,12 @@ export class BookingTimingIntentTracker {
       if (hitCap) {
         let pairChecks = 0;
         for (let i = 0; i < run.length - 1; i += 1) {
+          const isPrefixFromZero = startIndex === 0 && i === 0;
           for (const a of run[i]!) {
             for (const b of run[i + 1]!) {
               if (pairChecks >= MAX_VARIANT_COMBINATIONS) return false;
               pairChecks += 1;
-              if (hasFutureTimingClue(a + b)) return true;
+              if (matchPart(a + b, isPrefixFromZero)) return true;
             }
           }
         }
@@ -676,6 +765,7 @@ export class BookingTimingIntentTracker {
   private endUtterance(): void {
     this.currentUtterance = "";
     this.inProgressChunkHasClue = false;
+    this.inProgressChunkHasEffectiveClue = false;
     this.prefixOverflowed = false;
     this.prefixHadRawClue = false;
     this.prefixHadEffectiveClue = false;
@@ -695,6 +785,7 @@ export class BookingTimingIntentTracker {
     this.unpositionedUtterances.clear();
     this.utteranceParts.clear();
     this.utteranceClueObserved.clear();
+    this.utteranceEffectiveClueObserved.clear();
     this.utteranceFailedParts.clear();
     this.endUtterance();
   }
