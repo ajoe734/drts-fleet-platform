@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -13,7 +20,6 @@ import {
   LIVE,
   manifestBytes,
   manifestSha256,
-  MEDIA_ONLY,
   providerInputDeliveryProjection,
   STAGES,
   VERSION,
@@ -301,7 +307,7 @@ function example({ deterministic = false, caseKey = caseId } = {}) {
     runIdHash: hash("run"),
     caseId: caseKey,
     status: "pass",
-    evidenceLabel: deterministic ? MEDIA_ONLY : LIVE,
+    evidenceLabel: deterministic ? DETERMINISTIC : LIVE,
     execution: {
       startedAt: "2026-12-12T12:00:00.000Z",
       endedAt: "2026-12-12T12:00:01.000Z",
@@ -2300,5 +2306,47 @@ test("VA-A01 requires consent even for a valid WAV and PCMU pair", async () => {
   await assert.rejects(
     verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
     { code: "input_provenance_mismatch" },
+  );
+});
+
+test("the stored v2 media pair retains its original pins and cannot be republished", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "voice-history-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle: fixture } = example({ deterministic: true });
+  const scope = fixture.run.scope;
+  scope.profile = "media_only_deterministic";
+  scope.evidenceClass = "D2_sip_audio_deterministic_provider";
+  fixture.cases[0].evidenceLabel = "D2_deterministic_media_only";
+  const { bundle, pins } = seal(scope, fixture.plan.cases, fixture.cases);
+  // Frozen v2 files are input fixtures, never produced by the current writer.
+  for (const [kind, value] of [
+    ["plans", bundle.plan],
+    ["runs", bundle.run],
+    ["cases", bundle.cases[0]],
+  ]) {
+    await mkdir(join(root, kind));
+    await writeFile(
+      join(root, kind, `${manifestSha256(value)}.json`),
+      manifestBytes(value),
+    );
+  }
+  const runSha = manifestSha256(bundle.run);
+  const { summary, ...read } = await readBundle(root, runSha, pins);
+  assert.deepEqual(read, bundle);
+  assert.equal(summary.runSha256, runSha);
+  assert.equal(summary.scopeSha256, pins.scopeSha256);
+  assert.equal(summary.mediaOnlyPasses, 1);
+  assert.equal(summary.structuralLivePasses, 0);
+  assert.equal(summary.livePasses, 0);
+  await assert.rejects(
+    readBundle(root, runSha, { ...pins, scopeSha256: "0".repeat(64) }),
+    { code: "scope_digest_mismatch" },
+  );
+  await assert.rejects(publishBundle(root, bundle, pins), {
+    code: "unexpected_value",
+  });
+  await assert.rejects(
+    verifyBundleArtifacts(bundle, pins, (uri) => artifactBytes.get(uri)),
+    { code: "unexpected_value" },
   );
 });

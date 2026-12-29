@@ -10,7 +10,6 @@ import {
   LIVE,
   manifestBytes,
   manifestSha256,
-  MEDIA_ONLY,
   providerInputDeliveryProjection,
   STAGES,
   VERSION,
@@ -452,7 +451,7 @@ function passRecord({ runKey }) {
   return {
     version: VERSION,
     status: "pass",
-    evidenceLabel: MEDIA_ONLY,
+    evidenceLabel: DETERMINISTIC,
     execution: {
       startedAt: "2026-12-14T00:10:00.000Z",
       endedAt: "2026-12-14T00:10:01.000Z",
@@ -667,7 +666,7 @@ test("deriveHarnessOutcome maps canonical status/stage onto the harness vocabula
 
 test("deriveFormalStatus only credits a real live-provider pass as formally passed; a media-only pass on a case that owes a D2 report stays not_run", () => {
   const livePass = { status: "pass", evidenceLabel: LIVE };
-  const mediaPass = { status: "pass", evidenceLabel: MEDIA_ONLY };
+  const mediaPass = { status: "pass", evidenceLabel: DETERMINISTIC };
   assert.equal(deriveFormalStatus(livePass, true), "passed");
   assert.equal(deriveFormalStatus(mediaPass, true), "not_run");
   // A case outside the D2 obligation has nothing to gate the pass on here;
@@ -4586,3 +4585,60 @@ for (const status of ["fail", "blocked", "not_run"]) {
     assert.equal(pending(), false);
   });
 }
+
+test("re-pinned profile mismatches get no artifact attestation or report credit", async () => {
+  for (const profile of [
+    "media_only_deterministic",
+    "D2_sip_audio_deterministic_provider",
+    "D2_deterministic_media_only",
+    "D1_contract_unit",
+    "D1_real_db",
+    LIVE,
+  ]) {
+    const args = {
+      candidateSha: CANDIDATE_A,
+      caseId: "VA-L03",
+      runKey: "profile-mismatch",
+      attemptedAt: "2026-12-14T00:00:00.000Z",
+      profile,
+    };
+    const media = profile === LIVE;
+    const input = attempt({
+      ...args,
+      evidenceClass: media ? DETERMINISTIC : LIVE,
+      record: media ? passRecord(args) : livePassRecord(args),
+    });
+    await assert.rejects(genuineArtifactVerificationFor(input), {
+      code: "evidence_profile_mismatch",
+    });
+    const report = reconcileMilestoneEvidence(loadCaseMap(), [input]);
+    assert.equal(report.rejected[0].code, "evidence_profile_mismatch");
+    assert.equal(report.counts.passed, 0);
+    assert.equal(report.cases.length, 86);
+    assert.equal(
+      report.cases.find((row) => row.caseId === args.caseId).attempts.length,
+      0,
+    );
+  }
+});
+
+test("canonical media is a technical success and leaves D2 outstanding", async () => {
+  const args = {
+    candidateSha: CANDIDATE_A,
+    profile: "media_only_deterministic",
+    evidenceClass: DETERMINISTIC,
+    caseId: "VA-L03",
+    runKey: "canonical-media",
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+  };
+  const input = attempt({ ...args, record: passRecord(args) });
+  input.artifactVerification = await genuineArtifactVerificationFor(input);
+  const report = reconcileMilestoneEvidence(loadCaseMap(), [input]);
+  assert.deepEqual(report.rejected, []);
+  const row = report.cases.find((item) => item.caseId === args.caseId);
+  assert.equal(row.formalStatus, "not_run");
+  assert.equal(row.attempts[0].evidenceLabel, args.profile);
+  assert.equal(row.attempts[0].bundleSummary.evidenceClass, args.profile);
+  assert.equal(row.attempts[0].bundleSummary.mediaOnlyPasses, 1);
+  assert.equal(report.counts.passed, 0);
+});

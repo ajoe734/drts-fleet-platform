@@ -7,7 +7,6 @@ import {
   fixtureSha256,
   manifestBytes,
   manifestSha256,
-  MEDIA_ONLY,
   observedShape,
   providerInputDeliveryProjection,
   VERSION,
@@ -411,7 +410,7 @@ function deterministicBundle({ input, bytes, store, trace }) {
     caseId,
     scopeSha256: pins.scopeSha256,
     status: "pass",
-    evidenceLabel: MEDIA_ONLY,
+    evidenceLabel: DETERMINISTIC,
     execution: {
       startedAt: "2026-12-12T12:00:00.000Z",
       endedAt: "2026-12-12T12:00:01.000Z",

@@ -1,13 +1,14 @@
 import { createHmac } from "node:crypto";
 import {
+  archivedMedia,
   caseShape,
   check,
+  decodeManifest,
   DETERMINISTIC,
   fixtureFor,
   hash,
   LIVE,
   manifestSha256,
-  MEDIA_ONLY,
   planShape,
   runShape,
   shape,
@@ -52,8 +53,6 @@ const ascending = (values, path) => {
 };
 
 function validateContext(run, plan, pins) {
-  runShape(run, "run");
-  planShape(plan, "plan");
   pinsShape(pins, "pins");
   const { scope } = run;
   check(
@@ -67,12 +66,24 @@ function validateContext(run, plan, pins) {
     "run.planSha256",
     "plan_digest_mismatch",
   );
+  const live = scope.evidenceClass === LIVE;
   check(
-    (scope.evidenceClass === DETERMINISTIC) ===
-      (scope.provider === "deterministic"),
+    live === (scope.provider !== "deterministic"),
     "run.scope.provider",
     "evidence_class_mismatch",
   );
+  // Only the hosted profiles have a prescribed class. Other profile names
+  // remain bound verbatim by the controller's scope pin.
+  const { profile } = scope;
+  if (
+    [LIVE, DETERMINISTIC, "D1_contract_unit", "D1_real_db"].includes(profile)
+  ) {
+    check(
+      live === (profile === LIVE),
+      "run.scope.profile",
+      "evidence_profile_mismatch",
+    );
+  }
   unique(
     plan.cases.map((entry) => entry.caseId),
     "plan.cases",
@@ -94,7 +105,7 @@ function validateContext(run, plan, pins) {
       path,
       "tool_outside_case_contract",
     );
-    if (scope.evidenceClass !== LIVE) continue;
+    if (!live) continue;
     const evaluator = fixture.required_environment.human_evaluator;
     const minRaters = /dual_rater|output_raters/u.test(evaluator)
       ? 2
@@ -116,7 +127,7 @@ function validateContext(run, plan, pins) {
   }
 }
 
-function validateState(record, path, live) {
+function validateState(record, path, evidenceClass) {
   const {
     status,
     execution,
@@ -131,10 +142,12 @@ function validateState(record, path, live) {
     path,
     "blocker_status_mismatch",
   );
+  const passLabel =
+    evidenceClass === archivedMedia.evidenceClass
+      ? archivedMedia.evidenceLabel
+      : evidenceClass;
   check(
-    status === "pass"
-      ? evidenceLabel === (live ? LIVE : MEDIA_ONLY)
-      : !evidenceLabel,
+    status === "pass" ? evidenceLabel === passLabel : !evidenceLabel,
     path,
     "invalid_evidence_label",
   );
@@ -1004,7 +1017,6 @@ function validateAssessments(record, entry, path) {
 }
 
 function validateCase(record, entry, row, run, pins, path) {
-  caseShape(record, path);
   const { scope } = run;
   const live = scope.evidenceClass === LIVE;
   check(
@@ -1035,7 +1047,7 @@ function validateCase(record, entry, row, run, pins, path) {
     path,
     "unknown_case_assertion",
   );
-  validateState(record, path, live);
+  validateState(record, path, scope.evidenceClass);
   if (!record.execution) return;
   const { observed, startedAt, endedAt, correlation } = record.execution;
   validateCorrelation(observed, correlation, scope, path);
@@ -1086,12 +1098,37 @@ function validateCase(record, entry, row, run, pins, path) {
 }
 
 export function validateBundle({ run, plan, cases }, pins) {
-  validateContext(run, plan, pins);
+  runShape(run, "run");
+  planShape(plan, "plan");
   check(
     Array.isArray(cases) && cases.length === plan.cases.length,
     "cases",
     "incomplete_cohort",
   );
+  for (let index = 0; index < cases.length; index++) {
+    caseShape(cases[index], `cases[${index}]`);
+  }
+  return validateManifests({ run, plan, cases }, pins);
+}
+
+// The archive path starts from a pinned run digest and follows its exact
+// manifest bytes. No caller-supplied option enables historical bundle input.
+export async function decodeStoredBundle(runSha256, pins, readBytes) {
+  async function load(kind, sha256) {
+    hash(sha256, "sha256");
+    return decodeManifest(kind, sha256, await readBytes(kind, sha256));
+  }
+  const run = await load("runs", runSha256);
+  const plan = await load("plans", run.planSha256);
+  const cases = [];
+  for (const entry of run.cases)
+    cases.push(await load("cases", entry.caseSha256));
+  const bundle = { run, plan, cases };
+  return { ...bundle, summary: validateManifests(bundle, pins) };
+}
+
+function validateManifests({ run, plan, cases }, pins) {
+  validateContext(run, plan, pins);
   const counts = Object.fromEntries(STATUSES.map((status) => [status, 0]));
   const seen = {
     attempt: new Set(),
@@ -1181,8 +1218,7 @@ export function validateBundle({ run, plan, cases }, pins) {
     structuralLivePasses:
       evidenceClass === LIVE && budgetVerified ? counts.pass : 0,
     livePasses: 0,
-    mediaOnlyPasses:
-      evidenceClass === DETERMINISTIC && budgetVerified ? counts.pass : 0,
+    mediaOnlyPasses: evidenceClass !== LIVE && budgetVerified ? counts.pass : 0,
     pendingLevels: plan.cases
       .map(({ caseId }) => ({
         caseId,
