@@ -1136,9 +1136,8 @@ for (const name of ["SIGTERM", "SIGINT"]) {
   });
 }
 
-test("the shared SIP driver visits each trigger once after smoke, without changing any smoke verdict", async () => {
+async function sharedTriggerFixture(onTrigger, options = {}) {
   const { driveCall } = await import("./drive-call.mjs");
-  const { triggerRows } = await import("../scenario/audio-triggers.mjs");
   const seen = [];
   const fixture = setup({
     request: { candidateSha, profile: "media_only_deterministic" },
@@ -1148,6 +1147,7 @@ test("the shared SIP driver visits each trigger once after smoke, without changi
       checkoutSha: candidateSha,
     },
     approvedScope: scope({ profile: "media_only_deterministic" }),
+    ...options,
     driveCall: () => driveCall,
     stages: {
       provider: () => ({
@@ -1169,13 +1169,20 @@ test("the shared SIP driver visits each trigger once after smoke, without changi
           triggerScenario(id, signal) {
             signal.throwIfAborted();
             seen.push(id);
-            return { status: "passed" };
+            return onTrigger(id, signal);
           },
         }),
       }),
     },
   });
-  const result = await runHarness(fixture.options);
+  return { fixture, seen, result: await runHarness(fixture.options) };
+}
+
+test("the shared SIP driver visits each trigger once after smoke, without changing any smoke verdict", async () => {
+  const { triggerRows } = await import("../scenario/audio-triggers.mjs");
+  const { fixture, seen, result } = await sharedTriggerFixture(() => ({
+    status: "passed",
+  }));
   assert.equal(result.firstFailure, null);
   assert.deepEqual(seen, [
     "sip",
@@ -1194,4 +1201,29 @@ test("the shared SIP driver visits each trigger once after smoke, without changi
   );
   assertNoLiveCredit(result);
   assert.deepEqual(fixture.released(), reverseReleases());
+});
+
+test("the shared SIP driver releases all stages after a trigger deadline or source failure and never starts a later call", async () => {
+  const { triggerRows } = await import("../scenario/audio-triggers.mjs");
+  for (const reason of ["call_deadline_elapsed", "call_rejected"]) {
+    let active;
+    const scheduler = createManualScheduler();
+    const { fixture, result, seen } = await sharedTriggerFixture(
+      (id, signal) => {
+        active = signal;
+        if (reason === "call_rejected") throw Error("source lost");
+        scheduler.advance(1000);
+      },
+      { scheduler },
+    );
+    assert.deepEqual(seen, ["sip", "book", "dispatch", triggerRows()[0].id]);
+    assert.equal(active.aborted, reason === "call_deadline_elapsed");
+    assert.equal(result.firstFailure.reason, reason);
+    assert.equal(result.firstFailure.stepId, triggerRows()[0].id);
+    assert.equal(result.status, "failed");
+    assertNoLiveCredit(result);
+    assert.deepEqual(fixture.released(), reverseReleases());
+    assert.equal(result.results.blocked.length, 7);
+    assert.equal(result.unsettledStepId, null);
+  }
 });
