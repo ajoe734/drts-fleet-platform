@@ -846,6 +846,8 @@ export function callCost({
     scenarioPolicy = SCENARIO_POLICIES[scenario];
   }
   if (
+    (diagnostics?.usage_flush_failed === true &&
+      (connections > 0 || consent?.connections > 0)) ||
     !Number.isInteger(connections) ||
     connections < 0 ||
     connections > scenarioPolicy.maxConnections ||

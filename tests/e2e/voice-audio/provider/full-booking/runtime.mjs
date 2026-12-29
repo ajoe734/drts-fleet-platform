@@ -197,9 +197,15 @@ export function watchReadback(proc, diagnostics) {
   proc.once("disconnect", () => proc.off("message", receive));
 }
 
-export async function collectReadback(proc, diagnostics) {
+export async function collectReadback(
+  proc,
+  diagnostics,
+  { requireUsageFlush = false } = {},
+) {
   diagnostics.readback ??= null;
   diagnostics.readback_final ??= 0;
+  // A missing terminal reply or failed drain cannot certify complete billing.
+  if (requireUsageFlush) diagnostics.usage_flush_failed = true;
   if (!proc?.connected) return;
   await new Promise((resolve) => {
     const finish = () => {
@@ -213,6 +219,8 @@ export async function collectReadback(proc, diagnostics) {
       if (validReadbackStats(message.readback_stats)) {
         diagnostics.readback = message.readback_stats;
         diagnostics.readback_final = 1;
+        if (requireUsageFlush && message.usage_flushed === true)
+          delete diagnostics.usage_flush_failed;
       }
       finish();
     };
@@ -1000,7 +1008,9 @@ export async function exercise({
     onProgress?.();
     delete live.otpCode;
     try {
-      await collectReadback(media, report.diagnostics);
+      await collectReadback(media, report.diagnostics, {
+        requireUsageFlush: true,
+      });
       await closeChild(media);
       if (media?.exitCode === 78) report.budget_stop = true;
       report.diagnostics.media_killed = Number(media?.signalCode === "SIGKILL");

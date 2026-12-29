@@ -34,7 +34,7 @@ export function publishReadback(
       dirty = false;
       writing = true;
       const terminal = final;
-      const send = () => {
+      const send = (usageFlushed) => {
         if (!channel.connected) {
           writing = false;
           if (terminal) stop();
@@ -49,7 +49,10 @@ export function publishReadback(
           readback.stats.snapshot_ms = readback.now();
           channel.send(
             terminal
-              ? { readback_stats: readback.stats }
+              ? {
+                  readback_stats: readback.stats,
+                  ...(beforeFinal ? { usage_flushed: usageFlushed === true } : {}),
+                }
               : { readback_snapshot: readback.stats },
             sent,
           );
@@ -61,8 +64,7 @@ export function publishReadback(
         flushed = true;
         Promise.resolve()
           .then(() => beforeFinal())
-          .catch(() => {})
-          .then(send);
+          .then(send, () => send(false));
         return;
       }
       send();

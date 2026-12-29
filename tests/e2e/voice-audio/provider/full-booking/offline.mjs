@@ -84,7 +84,10 @@ import {
   unmeteredConsentMicros,
   unmeteredJudgmentMicros,
 } from "./policy.mjs";
-import { sanitizeCallSnapshot } from "./supervise.mjs";
+import {
+  resolveObservedUsageMicros,
+  sanitizeCallSnapshot,
+} from "./supervise.mjs";
 import {
   DEV4_ARCHIVED_LAST_RUN,
   DEV4_ARCHIVED_SPEND_MICROS,
@@ -9055,6 +9058,68 @@ test("Run #37 socket lifecycle, async usage flush, and dialogue vs judgment bill
     assert.equal(verdict({ ...h.report, ...priced }), false);
   }
 
+  // A prior metered frame on the same connection is insufficient if a
+  // later observation could not be drained before the terminal IPC reply.
+  for (const mode of ["ok", "delayed", "rejected", "disconnected"]) {
+    const h = makeHarness();
+    const socket = new h.Observed(endpoint);
+    socket.send(JSON.stringify(dialogueSetup));
+    socket.emitMessage(JSON.stringify({ setupComplete: {} }));
+    socket.emitMessage(JSON.stringify({ usageMetadata: usage1 }));
+    assert.equal(await h.Observed.flush(500), true);
+    let release;
+    const pending = new Promise((resolve) => { release = resolve; });
+    class DelayedBlob extends Blob {
+      async text() {
+        await pending;
+        return super.text();
+      }
+    }
+    const data = JSON.stringify({ usageMetadata: usage2 });
+    socket.emitMessage(mode === "delayed" ? new DelayedBlob([data]) : data);
+    socket.emitClose(1000);
+    const child = Object.assign(new EventEmitter(), { connected: true });
+    const parent = Object.assign(new EventEmitter(), { connected: true });
+    child.send = (msg, cb) => {
+      parent.emit("message", msg);
+      cb();
+    };
+    parent.send = (msg, cb) => {
+      if (mode === "disconnected") parent.emit("disconnect");
+      else child.emit("message", msg);
+      cb();
+    };
+    const observation = observeRoute(h.live.now);
+    const stop = publishReadback(child, observation, 60_000, {
+      beforeFinal: () => {
+        if (mode === "rejected") throw Error("observer_failure");
+        return h.Observed.flush(500);
+      },
+    });
+    try {
+      await collectReadback(parent, h.report.diagnostics, { requireUsageFlush: true });
+      if (mode === "ok") {
+        assert.equal(h.report.usage.length, 2);
+        assert.equal(callCost(h.report).cost_micros, sample1.micros + sample2.micros + 125);
+      } else {
+        if (mode === "delayed") assert.equal(h.report.usage.length, 1);
+        assert.throws(() => callCost(h.report), /budget_unverified/);
+        const snapshot = sanitizeCallSnapshot(h.report);
+        assert.equal(snapshot.diagnostics.usage_flush_failed, true);
+        assert.throws(() => callCost(snapshot), /budget_unverified/);
+      }
+      assert.equal(parent.listenerCount("message"), 0);
+      assert.equal(parent.listenerCount("disconnect"), 0);
+    } finally {
+      stop();
+      observation.restore();
+      release();
+      assert.equal(await h.Observed.flush(500), true);
+    }
+    assert.equal(h.report.usage.length, 2);
+    if (mode !== "ok") assert.throws(() => callCost(h.report), /budget_unverified/);
+  }
+
   // Case 3: Isolated judgment socket WITHOUT usageMetadata -> priced at unmeteredJudgmentMicros
   {
     const h = makeHarness();
@@ -9091,3 +9156,494 @@ test("Run #37 socket lifecycle, async usage flush, and dialogue vs judgment bill
     );
   }
 });
+
+test(
+  "billing flush accounting covers budget_stop, async rejection, zero connections, missing signal, graceful close, SIGKILL, and legacy receipts",
+  { timeout: 15000 },
+  async (t) => {
+    const endpoint = hosting.hostedNativeVoiceEndpoint({
+      provider: "gemini_vertex",
+      project: profile.project,
+      location: profile.region,
+      modelId: profile.model,
+      apiVersion: profile.protocol,
+    });
+    const dialogueSetup = {
+      setup: {
+        tools: [
+          {
+            functionDeclarations: [
+              { name: "resolve_location" },
+              { name: "prepare_booking" },
+            ],
+          },
+        ],
+      },
+    };
+    class ControlledSocket extends EventTarget {
+      sent = [];
+      send(data) {
+        this.sent.push(data);
+      }
+      emitMessage(data) {
+        this.dispatchEvent(new MessageEvent("message", { data }));
+      }
+      emitClose(code) {
+        this.dispatchEvent(Object.assign(new Event("close"), { code }));
+      }
+    }
+    const usage1 = {
+      promptTokenCount: 1435,
+      responseTokenCount: 97,
+      totalTokenCount: 1532,
+    };
+    const usage2 = {
+      promptTokenCount: 600,
+      responseTokenCount: 80,
+      totalTokenCount: 680,
+    };
+    const sample1 = usageSample(usage1);
+    const sample2 = usageSample(usage2);
+    assert.equal(sample1.micros + 125, 5594);
+    assert.equal(sample1.micros + sample2.micros + 125, 8354);
+
+    const makeHarness = () => {
+      let tick = 0;
+      const now = () => ++tick * 10;
+      const trace = [];
+      const judged = [];
+      const live = { completed: 0, now };
+      const report = {
+        ...profile,
+        scenario: "B02",
+        candidate_sha: "a".repeat(40),
+        api: [],
+        tools: [],
+        turns: [],
+        failures: [],
+        connections: 0,
+        usage: [],
+        geo_micros: 125,
+        cost_micros: null,
+        budget_stop: false,
+        stage: "verdict",
+        diagnostics: { codes: [], issues: [] },
+      };
+      const abort = new AbortController();
+      const receive = workerMessages({
+        live,
+        report,
+        trace,
+        judged,
+        abort,
+        collector: { observe() {} },
+      });
+      const Observed = observeVertex(ControlledSocket, {
+        endpoint,
+        scenario: "B02",
+        contracts,
+        consent: () => false,
+        publish: (msg) => receive(msg),
+        stop: () => {
+          report.budget_stop = true;
+          abort.abort();
+        },
+      });
+      return { Observed, live, report };
+    };
+
+    const runChargeBlock = (report) => {
+      const summary = {
+        run_micros: 0,
+        cumulative_micros: 0,
+        stage: "calls",
+      };
+      try {
+        Object.assign(report, callCost(report));
+        summary.run_micros += report.cost_micros;
+        summary.cumulative_micros += report.cost_micros;
+      } catch {
+        summary.run_micros = summary.cumulative_micros = null;
+        report.budget_stop = true;
+      }
+      if (report.budget_stop) summary.stage = "budget_stop";
+      return summary;
+    };
+
+    // 1. Accounting & budget_stop with preserved observed usage across terminal modes.
+    for (const mode of [
+      "ok",
+      "delayed",
+      "rejected_sync",
+      "rejected_async",
+      "disconnected",
+    ]) {
+      const h = makeHarness();
+      const socket = new h.Observed(endpoint);
+      socket.send(JSON.stringify(dialogueSetup));
+      socket.emitMessage(JSON.stringify({ setupComplete: {} }));
+      socket.emitMessage(JSON.stringify({ usageMetadata: usage1 }));
+      assert.equal(await h.Observed.flush(500), true);
+      let release;
+      const pending = new Promise((resolve) => {
+        release = resolve;
+      });
+      class DelayedBlob extends Blob {
+        async text() {
+          await pending;
+          return super.text();
+        }
+      }
+      const data = JSON.stringify({ usageMetadata: usage2 });
+      socket.emitMessage(mode === "delayed" ? new DelayedBlob([data]) : data);
+      socket.emitClose(1000);
+      const child = Object.assign(new EventEmitter(), { connected: true });
+      const parent = Object.assign(new EventEmitter(), { connected: true });
+      child.send = (msg, cb) => {
+        parent.emit("message", msg);
+        cb();
+      };
+      parent.send = (msg, cb) => {
+        if (mode === "disconnected") parent.emit("disconnect");
+        else child.emit("message", msg);
+        cb();
+      };
+      const observation = observeRoute(h.live.now);
+      const stop = publishReadback(child, observation, 60_000, {
+        beforeFinal: () => {
+          if (mode === "rejected_sync") throw Error("observer_failure");
+          if (mode === "rejected_async")
+            return Promise.reject(Error("observer_async_failure"));
+          return h.Observed.flush(500);
+        },
+      });
+      try {
+        await collectReadback(parent, h.report.diagnostics, {
+          requireUsageFlush: true,
+        });
+        const summary = runChargeBlock(h.report);
+        if (mode === "ok") {
+          assert.equal(h.report.usage.length, 2);
+          assert.equal(h.report.cost_micros, 8354);
+          assert.equal(summary.run_micros, 8354);
+          assert.equal(summary.cumulative_micros, 8354);
+          assert.equal(h.report.budget_stop, false);
+          assert.equal(h.report.diagnostics.usage_flush_failed, undefined);
+        } else {
+          const expectedUsageCount = mode === "delayed" ? 1 : 2;
+          const expectedObservedMicros = mode === "delayed" ? 5594 : 8354;
+          assert.equal(h.report.usage.length, expectedUsageCount);
+          assert.equal(h.report.budget_stop, true);
+          assert.equal(summary.stage, "budget_stop");
+          assert.equal(summary.run_micros, null);
+          assert.equal(summary.cumulative_micros, null);
+          assert.equal(h.report.diagnostics.usage_flush_failed, true);
+          const snapshot = sanitizeCallSnapshot(h.report, "a".repeat(40));
+          assert.equal(snapshot.diagnostics.usage_flush_failed, true);
+          assert.equal(
+            resolveObservedUsageMicros([snapshot]),
+            expectedObservedMicros,
+          );
+          assert.throws(() => callCost(snapshot), /budget_unverified/);
+        }
+      } finally {
+        stop();
+        observation.restore();
+        release();
+        assert.equal(await h.Observed.flush(500), true);
+      }
+    }
+
+    // 2. Zero connections remain billable at zero provider cost even if flush failed,
+    // while any opened consent connection still fails closed.
+    assert.deepEqual(
+      callCost({
+        connections: 0,
+        usage: [],
+        geo_micros: 0,
+        diagnostics: { usage_flush_failed: true },
+      }),
+      { usage_upper_micros: 0, cost_micros: 0 },
+    );
+    assert.deepEqual(
+      callCost({
+        connections: 0,
+        usage: [],
+        geo_micros: 125,
+        consent: { connections: 0, usage: [] },
+        diagnostics: { usage_flush_failed: true },
+      }),
+      { usage_upper_micros: 0, cost_micros: 125 },
+    );
+    assert.throws(
+      () =>
+        callCost({
+          connections: 0,
+          usage: [],
+          geo_micros: 0,
+          consent: { connections: 1, usage: [] },
+          diagnostics: { usage_flush_failed: true },
+        }),
+      /budget_unverified/,
+    );
+
+    // 3. Missing or non-boolean success signal fails closed when connections > 0.
+    {
+      const observation = observeRoute();
+      const child = Object.assign(new EventEmitter(), { connected: true });
+      const parent = Object.assign(new EventEmitter(), { connected: true });
+      child.send = (msg, cb) => {
+        parent.emit("message", msg);
+        cb();
+      };
+      parent.send = (msg, cb) => {
+        child.emit("message", msg);
+        cb();
+      };
+      const stopNoHook = publishReadback(child, observation, 60_000);
+      const diagNoHook = {};
+      try {
+        await collectReadback(parent, diagNoHook, { requireUsageFlush: true });
+        assert.equal(diagNoHook.readback_final, 1);
+        assert.ok(diagNoHook.readback);
+        assert.equal(diagNoHook.usage_flush_failed, true);
+        assert.throws(
+          () =>
+            callCost({
+              connections: 1,
+              usage: [{ socket: 1, ...sample1 }],
+              geo_micros: 125,
+              diagnostics: diagNoHook,
+            }),
+          /budget_unverified/,
+        );
+      } finally {
+        stopNoHook();
+        observation.restore();
+      }
+
+      const obsTruthy = observeRoute();
+      const childTruthy = Object.assign(new EventEmitter(), { connected: true });
+      const parentTruthy = Object.assign(new EventEmitter(), {
+        connected: true,
+      });
+      const sentTruthy = [];
+      childTruthy.send = (msg, cb) => {
+        sentTruthy.push(msg);
+        parentTruthy.emit("message", msg);
+        cb();
+      };
+      parentTruthy.send = (msg, cb) => {
+        childTruthy.emit("message", msg);
+        cb();
+      };
+      const stopTruthy = publishReadback(childTruthy, obsTruthy, 60_000, {
+        beforeFinal: () => 1,
+      });
+      const diagTruthy = {};
+      try {
+        await collectReadback(parentTruthy, diagTruthy, {
+          requireUsageFlush: true,
+        });
+        assert.equal(sentTruthy.at(-1).usage_flushed, false);
+        assert.equal(diagTruthy.readback_final, 1);
+        assert.equal(diagTruthy.usage_flush_failed, true);
+        assert.throws(
+          () =>
+            callCost({
+              connections: 1,
+              usage: [{ socket: 1, ...sample1 }],
+              geo_micros: 125,
+              diagnostics: diagTruthy,
+            }),
+          /budget_unverified/,
+        );
+      } finally {
+        stopTruthy();
+        obsTruthy.restore();
+      }
+
+      const obsDirect = observeRoute();
+      try {
+        const validStats = obsDirect.stats;
+        for (const badReply of [
+          { readback_stats: validStats, usage_flushed: "true" },
+          { readback_stats: { invalid: true }, usage_flushed: true },
+        ]) {
+          const p = Object.assign(new EventEmitter(), {
+            connected: true,
+            send(_msg, cb) {
+              this.emit("message", badReply);
+              cb?.();
+            },
+          });
+          const diag = {};
+          await collectReadback(p, diag, { requireUsageFlush: true });
+          assert.equal(diag.usage_flush_failed, true);
+          assert.throws(
+            () =>
+              callCost({
+                connections: 1,
+                usage: [{ socket: 1, ...sample1 }],
+                geo_micros: 125,
+                diagnostics: diag,
+              }),
+            /budget_unverified/,
+          );
+        }
+      } finally {
+        obsDirect.restore();
+      }
+    }
+
+    // 4. Real child IPC: graceful close succeeds; SIGKILL before or during beforeFinal fails closed.
+    const spawnPublisher = (beforeFinalExpr) => {
+      const proc = spawn(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `
+          import { publishReadback } from "./readback-ipc.mjs";
+          import { observeReadback } from "./readback-observation.mjs";
+          const noop = () => {};
+          const gemini = { appendApplicationEvent: noop, requestConfirmationDecision: noop };
+          const route = { handleInboundAudio: noop };
+          const echo = { checkAnswerPacket: noop, canIsolateAnswer: noop, dispose: noop };
+          const observation = observeReadback({ route, echo, gemini });
+          publishReadback(process, observation, 50, { beforeFinal: ${beforeFinalExpr} });
+          gemini.appendApplicationEvent({ event_type: "confirmation_readback_completed" });
+        `,
+        ],
+        {
+          cwd: new URL(".", import.meta.url),
+          stdio: ["ignore", "ignore", "inherit", "ipc"],
+        },
+      );
+      const exited = once(proc, "exit");
+      t.after(async () => {
+        if (proc.exitCode === null && proc.signalCode === null)
+          proc.kill("SIGKILL");
+        await exited;
+      });
+      return { proc, exited };
+    };
+
+    // 4a. Graceful close with verified usage flush.
+    {
+      const { proc, exited } = spawnPublisher("() => Promise.resolve(true)");
+      const diagnostics = {};
+      watchReadback(proc, diagnostics);
+      await once(proc, "message", { signal: t.signal });
+      await collectReadback(proc, diagnostics, { requireUsageFlush: true });
+      assert.equal(diagnostics.readback_final, 1);
+      assert.equal(diagnostics.usage_flush_failed, undefined);
+      assert.equal(
+        callCost({
+          connections: 1,
+          usage: [{ socket: 1, ...sample1 }],
+          geo_micros: 125,
+          diagnostics,
+        }).cost_micros,
+        5594,
+      );
+      proc.disconnect();
+      const [code, signal] = await exited;
+      assert.equal(code, 0);
+      assert.equal(signal, null);
+    }
+
+    // 4b. SIGKILL before collectReadback.
+    {
+      const { proc, exited } = spawnPublisher("() => new Promise(() => {})");
+      const diagnostics = {};
+      watchReadback(proc, diagnostics);
+      await once(proc, "message", { signal: t.signal });
+      proc.kill("SIGKILL");
+      const [, signal] = await exited;
+      assert.equal(signal, "SIGKILL");
+      await collectReadback(proc, diagnostics, { requireUsageFlush: true });
+      assert.equal(diagnostics.readback_final, 0);
+      assert.equal(diagnostics.usage_flush_failed, true);
+      const killedReport = {
+        ...profile,
+        scenario: "B02",
+        candidate_sha: "a".repeat(40),
+        connections: 1,
+        usage: [{ socket: 1, ...sample1 }],
+        geo_micros: 125,
+        diagnostics,
+      };
+      assert.throws(() => callCost(killedReport), /budget_unverified/);
+      const snapshot = sanitizeCallSnapshot(killedReport, "a".repeat(40));
+      assert.equal(snapshot.diagnostics.usage_flush_failed, true);
+      assert.equal(resolveObservedUsageMicros([snapshot]), 5594);
+    }
+
+    // 4c. SIGKILL while beforeFinal is pending.
+    {
+      const { proc, exited } = spawnPublisher(
+        '() => { process.send({ flushing: true }); return new Promise(() => {}); }',
+      );
+      const diagnostics = {};
+      watchReadback(proc, diagnostics);
+      await once(proc, "message", { signal: t.signal });
+      const flushing = new Promise((resolve, reject) => {
+        const onMsg = (msg) => {
+          if (msg?.flushing) {
+            proc.off("message", onMsg);
+            resolve();
+          }
+        };
+        proc.on("message", onMsg);
+        t.signal.addEventListener("abort", () => reject(t.signal.reason), {
+          once: true,
+        });
+      });
+      const collected = collectReadback(proc, diagnostics, {
+        requireUsageFlush: true,
+      });
+      await flushing;
+      proc.kill("SIGKILL");
+      const [, signal] = await exited;
+      assert.equal(signal, "SIGKILL");
+      await collected;
+      assert.equal(diagnostics.readback_final, 0);
+      assert.equal(diagnostics.usage_flush_failed, true);
+      const killedMidFlush = {
+        ...profile,
+        scenario: "B02",
+        candidate_sha: "a".repeat(40),
+        connections: 1,
+        usage: [{ socket: 1, ...sample1 }],
+        geo_micros: 125,
+        diagnostics,
+      };
+      assert.throws(() => callCost(killedMidFlush), /budget_unverified/);
+      const snapshot = sanitizeCallSnapshot(killedMidFlush, "a".repeat(40));
+      assert.equal(snapshot.diagnostics.usage_flush_failed, true);
+      assert.equal(resolveObservedUsageMicros([snapshot]), 5594);
+    }
+
+    // 5. Legacy receipts without usage_flush_failed remain priceable; flag=true blocks pricing.
+    const legacyBase = {
+      connections: 1,
+      usage: [{ socket: 1, ...sample1 }],
+      geo_micros: 125,
+    };
+    assert.equal(callCost(legacyBase).cost_micros, 5594);
+    assert.equal(
+      callCost({ ...legacyBase, diagnostics: { readback_final: 0 } })
+        .cost_micros,
+      5594,
+    );
+    assert.throws(
+      () =>
+        callCost({
+          ...legacyBase,
+          diagnostics: { readback_final: 0, usage_flush_failed: true },
+        }),
+      /budget_unverified/,
+    );
+  },
+);

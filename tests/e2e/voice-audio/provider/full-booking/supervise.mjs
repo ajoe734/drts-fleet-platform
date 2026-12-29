@@ -247,6 +247,8 @@ export function sanitizeCallSnapshot(rawCall, expectedSha) {
   }
   if (rawCall.diagnostics && typeof rawCall.diagnostics === "object") {
     const diag = {};
+    if (rawCall.diagnostics.usage_flush_failed === true)
+      diag.usage_flush_failed = true;
     if (Array.isArray(rawCall.diagnostics.codes)) {
       const codes = rawCall.diagnostics.codes
         .filter((c) => typeof c === "string" && SAFE_UPPER_CODE_RE.test(c))
