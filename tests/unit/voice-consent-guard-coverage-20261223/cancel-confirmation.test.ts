@@ -34,6 +34,13 @@ const providers = {
     };
   },
 };
+/** Consent to a booking. After a cancellation summary it asks for a ride. */
+const RIDE_REQUESTS = [
+  "好，幫我叫車",
+  "好，麻煩幫我訂車",
+  "好，幫我預約",
+  "好的，请帮我下单",
+];
 const attested = (calls: readonly ApiCall[]) =>
   calls.filter(({ context }) => context.confirmationUtterance);
 
@@ -75,6 +82,7 @@ describe.each(Object.keys(providers) as (keyof typeof providers)[])(
       "确定取消",
       "帮我取消",
       "好",
+      "可以，麻煩您，謝謝",
     ])("confirms a cancellation exactly once for %s", async (text) => {
       const { call, calls } = await start({ effect: "cancel_booking" });
       await call.reply("confirm", text);
@@ -99,15 +107,30 @@ describe.each(Object.keys(providers) as (keyof typeof providers)[])(
       expect(attested(calls)).toEqual([]);
     });
 
-    it.each(["取消", "不要取消", "確認不取消", "確認取消嗎？"])(
-      "never cancels for %s",
-      async (text) => {
-        const { call, calls } = await start({ effect: "cancel_booking" });
-        await call.reply("confirm", text);
-        expect(decisions(calls)).toEqual(["unclear"]);
-        expect(attested(calls)).toEqual([]);
-      },
-    );
+    it.each([
+      "取消",
+      "不要取消",
+      "確認不取消",
+      "確認取消嗎？",
+      ...RIDE_REQUESTS,
+      "確認取消，幫我叫車",
+    ])("never cancels for %s", async (text) => {
+      const { call, calls } = await start({ effect: "cancel_booking" });
+      await call.reply("confirm", text);
+      expect(decisions(calls)).toEqual(["unclear"]);
+      expect(attested(calls)).toEqual([]);
+    });
+
+    it.each(
+      ["create_booking", "change_booking", undefined].flatMap((effect) =>
+        RIDE_REQUESTS.map((text) => [effect, text] as const),
+      ),
+    )("still confirms %s for %s", async (effect, text) => {
+      const { call, calls } = await start(effect ? { effect } : {});
+      await call.reply("confirm", text);
+      expect(decisions(calls)).toEqual(["confirm"]);
+      expect(attested(calls)).toHaveLength(1);
+    });
 
     it.each(["reject", "correct", "unclear"] as const)(
       "never raises %s because the cancellation was named",

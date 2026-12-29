@@ -43,15 +43,14 @@ describe("only plain agreement counts as consent", () => {
     "好，确认送出",
     "好好好",
     "OK",
-    "好，幫我叫車",
     " 好 的 ",
     "好的好的",
     "好啊，就這樣",
     "是，沒錯",
     "是，是的",
     "是啊",
-    "好，麻煩幫我叫車",
     "可以，麻煩您，謝謝",
+    "好，幫我送出",
   ])("accepts %s", (text) => {
     expect(isExplicitConsent(text)).toBe(true);
     expect(judge(text)).toEqual(all(true));
@@ -183,6 +182,33 @@ describe("only plain agreement counts as consent", () => {
   });
 });
 
+describe("asking for a ride", () => {
+  it.each([
+    // Reported by the review of 092204b67d, in both scripts
+    "好，幫我叫車",
+    "好，麻煩幫我訂車",
+    "好，幫我預約",
+    "好的，请帮我下单",
+    "好，帮我叫车",
+    "好，麻烦帮我订车",
+    "好，帮我预约",
+    "好的，請幫我下單",
+    // the same request in other places
+    "好，麻煩幫我叫車",
+    "好，幫我安排",
+    "好幫我叫車",
+    "是，幫我訂車",
+    "行，請幫我叫車喔",
+    "可以，謝謝，幫我預約",
+    "好，幫我送出，幫我叫車",
+    "好，幫我叫車，謝謝",
+    "好，幫我叫車，好",
+  ])("%s agrees to a booking and never to a cancellation", (text) => {
+    expect(isExplicitConsent(text)).toBe(true);
+    expect(judge(text)).toEqual({ ...all(true), cancel_booking: false });
+  });
+});
+
 describe("naming the cancellation", () => {
   it.each([
     // Required by VOICE-CONSENT-CANCEL-PHRASE-20261229, in both scripts
@@ -215,6 +241,8 @@ describe("naming the cancellation", () => {
     "对，我要取消",
     "對，取消原單",
     "對我要取消這個預約喔",
+    "好，幫我取消預約",
+    "確認取消，幫我送出",
   ])("%s agrees to a cancellation and to nothing else", (text) =>
     expect(judge(text)).toEqual({ ...all(false), cancel_booking: true }),
   );
@@ -277,6 +305,11 @@ describe("naming the cancellation", () => {
     // asks for something else as well
     "確認取消，幫我叫車",
     "確認取消，確認送出，幫我訂車",
+    "好，幫我叫車，確認取消",
+    "好，取消，幫我預約",
+    "幫我取消，幫我訂車",
+    "确认取消，请帮我下单",
+    "確認取消，幫我安排",
   ])("%s agrees to nothing", (text) => expect(judge(text)).toEqual(all(false)));
 
   it("needs exactly the cancellation effect", () => {
@@ -306,6 +339,7 @@ describe("naming the cancellation", () => {
       `${"嗯".repeat(38)}不`,
       `確認取消${"啊".repeat(35)}吧`,
       `${"是啊,".repeat(12)}吧`,
+      `好${"幫我送出".repeat(9)}吧`,
     ])
       expect(isExplicitConsent(text, "cancel_booking"), text).toBe(false);
     expect(performance.now() - started).toBeLessThan(1_000);
