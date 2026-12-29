@@ -80,6 +80,18 @@ export class VoiceHandoffToolPorts {
     '["POST", `${session}/handoffs/h/pbx-dial-origin`, "handoff"];',
   faultRoute:
     "const replies = {[`${session}/handoffs/h/pbx-media-ack`]: {status: 204}};",
+  ackRegex:
+    "const MEDIA_ACK = /^\\/api\\/callcenter\\/voice\\/sessions\\/([^/]+)\\/handoffs\\/([^/]+)\\/pbx-media-ack$/u;",
+  ackPath:
+    'const ACK_PATH = "/api/callcenter/voice/sessions/session/handoffs/handoff/pbx-media-ack";',
+  ackUrl:
+    "`${api}/api/callcenter/voice/sessions/${encodeURIComponent(session)}/handoffs/${encodeURIComponent(handoff)}/pbx-media-ack`",
+  firstClip: 'first("requestHandoff", askForAgent())',
+  promptClip:
+    'onPrompt("requestHandoff", askForAgent(), ["operation_accepted"])',
+  clipAssertion:
+    'assert.deepEqual(result.commands.map(({ role }) => role), ["requestHandoff", "withdrawHandoff"].slice(0, clips));',
+  oldCall: "client.requestHandoff();",
   env: "LeGaCy_VoiCe_MODE=private-marker",
   flag: 'const cfg = process.env["Voice_Engine_V2"]',
   yaml: "env: {INTENT_ROUTING_ENABLED: true}",
@@ -579,6 +591,161 @@ it("reports a single changed positive endpoint alongside the rejection table", (
       ]);
     }
     files.set(file, original);
+  }
+});
+
+const audio = "tests/e2e/voice-audio/";
+const seat = audio + "asterisk/isolated/api-seat.mjs";
+const seatTest = audio + "scenario/api-seat.test.mjs";
+const triggers = audio + "scenario/audio-triggers.mjs";
+const execution = audio + "scenario/trigger-execution.test.mjs";
+const ackPost = `export function createSeatProbe({ api }) {
+  async function signal(name, { session, handoff, capability, live = true }) {
+    const response = await fetch(${examples.ackUrl}, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: gate.workload(),
+        "x-drts-voice-capability": \`Bearer \${capability}\`,
+      },
+      signal: AbortSignal.timeout(6000),
+      body: JSON.stringify({ mediaAckVersion: 1 }),
+    });
+  }
+}`;
+const clipPlan = `const ROWS = {
+  "VA-H06": { turns: [${examples.firstClip}, onPrompt("withdrawHandoff", source)] },
+  "VA-H07": { turns: [${examples.firstClip}] },
+  "VA-H09": { turns: [...bookThenConfirm(), ${examples.promptClip}] },
+  "VA-H11": { turns: [${examples.firstClip}] },
+};`;
+const clipTest = `test("H06", async (t) => {
+  const plan = await published.prepare("VA-H06");
+  const result = await h.ends();
+  ${examples.clipAssertion}
+});`;
+
+it("keeps all eight isolated media and caller clip references visible at exit 0", () => {
+  const files = fixture();
+  files.set(seat, examples.ackRegex + "\n" + ackPost);
+  files.set(seatTest, examples.ackPath);
+  files.set(triggers, clipPlan);
+  files.set(execution, clipTest);
+  const { references, unresolved, issues, retiredFactories } = checkFixture(
+    files,
+    0,
+  );
+  expect(issues).toEqual([]);
+  expect(unresolved).toEqual([]);
+  expect(retiredFactories).toBe(13);
+  const hits = references.filter(({ file }) => file.startsWith(audio));
+  expect(hits.map(({ file, rule, kind }) => [file, rule, kind])).toEqual([
+    [seat, "route", "isolated_media_ack"],
+    [seat, "route", "isolated_media_ack"],
+    [seatTest, "route", "isolated_media_ack"],
+    ...Array(4).fill([triggers, "compat", "caller_clip_role"]),
+    [execution, "compat", "caller_clip_role"],
+  ]);
+});
+
+it.each([
+  [seat, examples.ackRegex, "MEDIA_ACK", "OTHER"],
+  [seat, examples.ackRegex, "const", "let"],
+  [seat, examples.ackRegex, "const", "export const"],
+  [seat, examples.ackRegex, "pbx-media-ack$", "pbx-media-ack"],
+  [seat, examples.ackRegex, "([^/]+)", "(.*)"],
+  [seat, ackPost, "${api}", "${other}"],
+  [seat, ackPost, "session)", "other)"],
+  [seat, ackPost, "handoff)", "handoffId)"],
+  [seat, ackPost, "pbx-media-ack", "pbx-media-ack/extra"],
+  [seat, ackPost, "signal(", "other("],
+  [seat, ackPost, "createSeatProbe(", "other("],
+  [seat, ackPost, "session, handoff,", "session: handoff, handoff: session,"],
+  [seat, ackPost, "const response", "let response"],
+  [seat, ackPost, "await fetch", "await other"],
+  [seat, ackPost, "fetch(", "fetch?.("],
+  [seat, ackPost, "POST", "GET"],
+  [seat, ackPost, "POST", "P OST"],
+  [seat, ackPost, 'method: "POST"', 'method: "POST", ...rest'],
+  [seat, ackPost, 'method: "POST"', 'method: "POST", ["method"]: "GET"'],
+  [seat, ackPost, 'method: "POST"', 'method: "POST", m\\u0065thod: "GET"'],
+  [seat, ackPost, "mediaAckVersion: 1", "mediaAckVersion: send()"],
+  [seat, ackPost, "});", "}, extra);"],
+  [seatTest, examples.ackPath, "ACK_PATH", "OTHER"],
+  [seatTest, examples.ackPath, "const", "var"],
+  [seatTest, examples.ackPath, "handoff/pbx", "h/pbx"],
+  [seatTest, examples.ackPath, "pbx-media-ack", "pbx-other"],
+  [seatTest, examples.ackPath, "callcenter/voice", "other"],
+  [triggers, clipPlan, "VA-H06", "VA-H05"],
+  [triggers, clipPlan, "first(", "forward("],
+  [triggers, clipPlan, "askForAgent()", "askForAgent(command)"],
+  [triggers, clipPlan, "askForAgent()", "askForAgent(), send()"],
+  [triggers, clipPlan, "turns: [", "turns: [other(), "],
+  [triggers, clipPlan, "turns:", "commands:"],
+  [triggers, clipPlan, "...bookThenConfirm()", "send()"],
+  [triggers, clipPlan, "operation_accepted", "operation_rejected"],
+  [triggers, clipPlan, 'onPrompt("request', 'first("request'],
+  [execution, clipTest, "deepEqual", "notDeepEqual"],
+  [execution, clipTest, "deepEqual(", "deepEqual?.("],
+  [execution, clipTest, "commands", "other"],
+  [execution, clipTest, "=> role", "=> invoke(role)"],
+  [execution, clipTest, "withdrawHandoff", "other"],
+  [execution, clipTest, "0, clips", "1, clips"],
+  [execution, clipTest, "clips))", "clips), send())"],
+  [execution, clipTest, "test(", "invoke("],
+  [execution, clipTest, "test(", "test?.("],
+  [execution, clipTest, "VA-H06", "VA-H07"],
+  [execution, clipTest, "h.ends()", "send()"],
+  [
+    execution,
+    clipTest,
+    examples.clipAssertion,
+    `assert.throws(() => { ${examples.clipAssertion} });`,
+  ],
+] as const)("reports changed reference %# in %s", (file, code, from, to) => {
+  const files = fixture();
+  const changed = code.replace(from, to);
+  expect(changed).not.toBe(code);
+  files.set(file, changed);
+  expect(auditReferences(files).unresolved).toMatchObject([
+    { file, kind: "test_dependency" },
+  ]);
+});
+
+it.each([
+  [seat, `function local() { ${examples.ackRegex} }`],
+  [seatTest, examples.ackRegex],
+  [seat, examples.ackPath],
+  [triggers, `const ROWS = { "VA-H06": { turns: [${examples.promptClip}] } };`],
+  [triggers, examples.firstClip],
+  [triggers, clipTest],
+  [execution, "run(() => " + examples.clipAssertion.slice(0, -1) + ");"],
+  [audio + "scenario/other.mjs", clipTest],
+] as const)("rejects lookalike %# in %s", (file, text) => {
+  const files = fixture();
+  files.set(file, text);
+  expect(auditReferences(files).unresolved).toMatchObject([{ file }]);
+});
+
+it("never masks a neighbouring old call or changes a mutable table into role data", () => {
+  const files = fixture();
+  files.set(seat, examples.ackRegex + examples.oldCall);
+  files.set(seatTest, examples.ackPath + examples.template);
+  files.set(triggers, clipPlan + examples.template + ";" + examples.oldCall);
+  files.set(execution, clipTest + examples.oldCall);
+  const { unresolved } = checkFixture(files, 1);
+  expect(unresolved.map(({ file, rule }) => [file, rule])).toEqual([
+    [seat, "compat"],
+    [seatTest, "route"],
+    [triggers, "route"],
+    [triggers, "compat"],
+    [execution, "compat"],
+  ]);
+  for (const prefix of ["let", "export const"]) {
+    files.set(triggers, clipPlan.replace("const", prefix));
+    expect(
+      auditReferences(files).unresolved.filter((r) => r.file === triggers),
+    ).toHaveLength(4);
   }
 });
 
