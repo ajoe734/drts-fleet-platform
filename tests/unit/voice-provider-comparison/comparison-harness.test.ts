@@ -508,6 +508,27 @@ describe("voice provider comparison harness (offline)", () => {
     expect(sanitized.path_pattern).toBe("/api/voice/<uuid>/tool-executions");
     expect(sanitized).not.toHaveProperty("errorMessage");
     expect(assertSafeComparisonReport(sanitized)).toEqual(sanitized);
+    expect(
+      sanitizeApiEvent({
+        kind: "tool_execution",
+        tool_name: "respond_to_confirmation",
+        outcome: "rejected",
+        error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+        error_message: "do not export this text",
+      }),
+    ).toMatchObject({
+      tool_name: "respond_to_confirmation",
+      outcome: "rejected",
+      error_code: "CONFIRMATION_SOURCE_AMBIGUOUS",
+    });
+    expect(
+      sanitizeApiEvent({
+        kind: "tool_execution",
+        tool_name: "raw caller text",
+        error_code: "Bearer fake-credential-value",
+        outcome: "測試逐字稿",
+      }),
+    ).toMatchObject({ tool_name: null, error_code: null, outcome: null });
   });
 
   it("extracts numeric usage, missing-usage markers, and hashes response ids in usage preload", () => {
