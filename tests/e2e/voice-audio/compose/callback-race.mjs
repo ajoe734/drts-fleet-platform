@@ -299,19 +299,38 @@ export async function callbackAdapter({ run, modules, current, race }) {
             );
           else {
             const judged = peer.state.notes.filter((n) => n.type === "judged");
+            const transcripts = peer.state.notes.filter(
+              (n) => n.type === "transcribed",
+            );
+            const { trustedContext: trusted } = JSON.parse(request.body);
+            const evidence = trusted.confirmationUtterance;
+            const call = session.calls.find(
+              (item) => item.done.call_id === trusted.providerCallId,
+            );
             check(
               judged.length === 1 &&
                 judged[0].session === session &&
                 judged[0].decision === "confirm" &&
                 judged[0].clip === plan.turns[2].key &&
+                transcripts.length === 1 &&
+                transcripts[0].clip === judged[0].clip &&
+                trusted.voiceSessionId === sessionId &&
+                call?.name === tool.name &&
+                call.done.response_id === trusted.providerResponseId &&
+                call.args.decision === "confirm" &&
+                call.args.proposal_ref === prepared.proposal_ref &&
+                evidence?.providerCallId === trusted.providerCallId &&
+                evidence.providerResponseId === trusted.providerResponseId &&
+                evidence.confirmationId === presented.confirmation_id &&
+                evidence.playbackGeneration === arm.playbackGeneration &&
+                evidence.startedAfterPlaybackSeq === arm.sequence &&
+                trusted.sourceUtteranceRefs?.length === 1 &&
+                trusted.sourceUtteranceRefs[0] === evidence.sourceUtteranceRef &&
                 tool.args.decision === "confirm" &&
                 tool.args.proposal_ref === prepared.proposal_ref,
               "trigger_foreign_callback_answer",
             );
-            audit.request = hashId(
-              "tool_call",
-              JSON.parse(request.body).trustedContext.providerCallId,
-            );
+            audit.request = hashId("tool_call", trusted.providerCallId);
           }
           const reply = await barrier(takeover ? "agent" : "callback", forward);
           const body = JSON.parse(reply.body);
@@ -464,11 +483,16 @@ export async function callbackAdapter({ run, modules, current, race }) {
               c.readbackPlaybackId === presented.readback_playback_id &&
               c.playbackGeneration === ack.playback_generation &&
               c.leaseEpoch === seatLease &&
-              c.armedAfterPlaybackSeq != null,
+              c.armedAfterPlaybackSeq != null &&
+              c.armedAfterPlaybackSeq === ack.playback_sequence,
             "trigger_callback_binding",
           );
           await readState();
-          arm = { ...rendered, playbackGeneration: c.playbackGeneration };
+          arm = {
+            ...rendered,
+            playbackGeneration: c.playbackGeneration,
+            sequence: c.armedAfterPlaybackSeq,
+          };
         }
         return reply;
       },

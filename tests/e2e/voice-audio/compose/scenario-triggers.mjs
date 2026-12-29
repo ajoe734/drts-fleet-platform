@@ -11,6 +11,7 @@ import {
   isTriggerPlan,
   loadTriggers,
   triggerRows,
+  triggerText,
   TRIGGER_ROWS,
 } from "../scenario/audio-triggers.mjs";
 import { createCallSource, createRunClock } from "../scenario/call-source.mjs";
@@ -169,7 +170,17 @@ export function triggerClips(plan, playbackAssets) {
         digestBytes(ulaw) === turn.pcmu_sha256,
       "trigger_clip_changed",
     );
-    return { id: turn.key, sha256: turn.pcmu_sha256, ulaw };
+    const clip = { id: turn.key, sha256: turn.pcmu_sha256, ulaw };
+    // The Worker checks a separate transcript of the recognised PCMU.
+    // No transcript is returned by the peer for an unmatched input.
+    if (turn.role === "confirmCallback") {
+      clip.text = triggerText(turn.source);
+      check(
+        clip.text && digestBytes(clip.text) === turn.text_sha256,
+        "trigger_callback_transcript",
+      );
+    }
+    return clip;
   });
 }
 
