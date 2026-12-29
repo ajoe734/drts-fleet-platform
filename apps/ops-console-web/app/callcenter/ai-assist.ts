@@ -127,8 +127,12 @@ function shouldUpdateReceipt(
   if (before !== undefined && after !== undefined && before !== after) {
     return after > before;
   }
-  // Without a strictly newer version, only a current poll may advance
-  // pending to final or supply the version missing from a legacy final.
+  // An intent and its first command receipt can both be v1. A late poll
+  // may finalize that operation without replacing the newer draft.
+  if (before !== undefined && before === after && !wasFinal && nowFinal) {
+    return true;
+  }
+  // Only a current snapshot may advance a receipt without comparable versions.
   if (!acceptSnapshot) return false;
   if (wasFinal) {
     return (
