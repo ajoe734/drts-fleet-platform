@@ -29122,6 +29122,63 @@ describe("paired carrier media start phase", () => {
     },
   );
 
+  it.each(
+    (["while he was admitted", "once connected"] as const).flatMap((ended) =>
+      (["before", "after"] as const).flatMap((refusedCame) =>
+        (["readable", "unreadable"] as const).map((pbxIs) => ({
+          ended,
+          refusedCame,
+          pbxIs,
+        })),
+      ),
+    ),
+  )(
+    "asks PBX who has chan-1 after Call 1 ended $ended before it hangs up a refused caller there, and nothing for one before Call 1 (PBX created this one $refusedCame Call 1's, and is $pbxIs)",
+    async ({ ended, refusedCame, pbxIs }) => {
+      const pbx = pbxHolds();
+      const admission = deferred<void>();
+      const isConnected = ended === "once connected";
+      const f = createReusedEmHttpFixture({
+        paired: false,
+        ...pbx.options,
+        beforeAdmit: () => (isConnected ? undefined : admission.promise),
+      });
+      try {
+        const earlier = callerUnder(f, "chan-1");
+        earlier.args = [];
+        const inbound = f.makeInbound("chan-1");
+        if (isConnected) await openHeldCall1(f, pbx, inbound);
+        else void f.fireAri(inbound);
+        pbx.held.delete("chan-1");
+        await endLeg(f, inbound.channel, "ChannelDestroyed");
+        void endLeg(f, inbound.channel);
+        admission.resolve();
+        await settled(f);
+        const [looks, deletes] = [
+          looksFor(f, "chan-1"),
+          deletesOf(f, "chan-1"),
+        ];
+        const next = callerUnder(f, "chan-1");
+        next.args = [];
+        next.channel.name = "PJSIP/carrier-trunk-00000010";
+        next.channel.creationtime = next.timestamp = f.nextIso(2);
+        pbx.held.set("chan-1", next.channel);
+        if (pbxIs === "unreadable") pbx.setReadable(false);
+        const isThere = refusedCame === "after";
+        await f.fireAri(isThere ? next : earlier);
+        await pause();
+        expect(looksFor(f, "chan-1") - looks).toBe(
+          !isThere ? 0 : pbxIs === "unreadable" ? 3 : 1,
+        );
+        expect(deletesOf(f, "chan-1") - deletes).toBe(isThere ? 1 : 0);
+        expect(pbx.held.has("chan-1")).toBe(!isThere);
+      } finally {
+        admission.resolve();
+        f.cleanup();
+      }
+    },
+  );
+
   it.each([
     { until: "its id is told as em-7", pbxIs: "unreadable" },
     { until: "its id is told as em-7", pbxIs: "readable" },
