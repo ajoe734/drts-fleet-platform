@@ -190,6 +190,109 @@ describe("settings-form helpers", () => {
     });
   });
 
+  it("emits only changed fields from a driver settings page opened earlier and clears with null", () => {
+    const settings = settingsValuesFromRecord(baseSettingsRecord);
+    const profile = profileValuesFromRecord(baseProfileRecord);
+    expect(
+      buildSettingsCommand({ ...settings, maxAcceptRadius: "18" }, settings),
+    ).toEqual({ maxAcceptRadius: 18 });
+    expect(
+      buildSettingsCommand({ ...settings, maxAcceptRadius: "" }, settings),
+    ).toEqual({ maxAcceptRadius: null });
+    expect(
+      buildProfileCommand({ ...profile, profileSurname: "QA" }, profile),
+    ).toEqual({ driverSurname: "QA" });
+    expect(
+      buildProfileCommand({ ...profile, profileEmail: "" }, profile),
+    ).toEqual({ email: null });
+    expect(
+      buildProfileCommand(
+        {
+          ...profile,
+          emergencyName: "",
+          emergencyPhone: "",
+          emergencyRelationship: "",
+        },
+        profile,
+      ),
+    ).toEqual({ emergencyContact: null });
+    expect(
+      buildProfileCommand(
+        { ...profile, emergencyRelationship: "兄弟" },
+        profile,
+      ),
+    ).toEqual({ emergencyContact: { relationship: "兄弟" } });
+    expect(
+      buildProfileCommand(
+        { ...profile, emergencyRelationship: "" },
+        profile,
+      ),
+    ).toEqual({ emergencyContact: { relationship: null } });
+    expect(
+      buildProfileCommand(
+        { ...profile, emergencyPhone: "+886-900-000-099" },
+        profile,
+      ),
+    ).toEqual({ emergencyContact: { phone: "+886-900-000-099" } });
+    const noEmergency = profileValuesFromRecord({
+      ...baseProfileRecord,
+      emergencyContact: null,
+    });
+    expect(
+      buildProfileCommand(
+        {
+          ...noEmergency,
+          emergencyName: "新聯絡人",
+          emergencyPhone: "+886-900-000-088",
+          emergencyRelationship: "朋友",
+        },
+        noEmergency,
+      ),
+    ).toEqual({
+      emergencyContact: {
+        name: "新聯絡人",
+        phone: "+886-900-000-088",
+        relationship: "朋友",
+      },
+    });
+    const emptyRelFromEmpty = buildProfileCommand(
+      {
+        ...noEmergency,
+        emergencyName: "新聯絡人",
+        emergencyPhone: "+886-900-000-088",
+        emergencyRelationship: "",
+      },
+      noEmergency,
+    );
+    expect(emptyRelFromEmpty).toEqual({
+      emergencyContact: {
+        name: "新聯絡人",
+        phone: "+886-900-000-088",
+      },
+    });
+    expect(
+      Object.hasOwn(emptyRelFromEmpty.emergencyContact!, "relationship"),
+    ).toBe(false);
+    const blankRelFromEmpty = buildProfileCommand(
+      {
+        ...noEmergency,
+        emergencyName: "新聯絡人",
+        emergencyPhone: "+886-900-000-088",
+        emergencyRelationship: "  ",
+      },
+      noEmergency,
+    );
+    expect(blankRelFromEmpty).toEqual({
+      emergencyContact: {
+        name: "新聯絡人",
+        phone: "+886-900-000-088",
+      },
+    });
+    expect(
+      Object.hasOwn(blankRelFromEmpty.emergencyContact!, "relationship"),
+    ).toBe(false);
+  });
+
   describe("buildSettingsCommand", () => {
     it("converts radius string to number or null", () => {
       const cmd = buildSettingsCommand({
