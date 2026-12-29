@@ -119,6 +119,10 @@ export class DriverProfileService implements OnModuleInit {
   // saveProfile's local publish distinguishes binding writes from read refreshes.
   private readonly deviceBindingWriteVersions = new Map<string, number>();
 
+  // Highest device-binding write version already dispatched/committed to storage
+  // per driver so a delayed queued persist cannot revert a newer transactional write.
+  private readonly persistedDeviceBindingVersions = new Map<string, number>();
+
   // Counts authoritative DB-backed profile writes published locally per driver
   // so an in-flight read refresh cannot overwrite a newer committed local state.
   // Synchronous device-binding mutations do not bump this counter.
@@ -181,7 +185,9 @@ export class DriverProfileService implements OnModuleInit {
     if (!this.repository?.isEnabled()) {
       return { loaded: false, persisted: null };
     }
-    await this.profileWrites.get(driverId);
+    if (!this.repository.hasActiveTransaction?.()) {
+      await this.profileWrites.get(driverId);
+    }
     const profileWriteVersionBeforeRead =
       this.getProfileWriteVersion(driverId);
     const deviceBindingVersionBeforeRead =
@@ -899,6 +905,20 @@ export class DriverProfileService implements OnModuleInit {
     return this.deviceBindingWriteVersions.get(driverId) ?? 0;
   }
 
+  private getPersistedDeviceBindingVersion(driverId: string): number {
+    return this.persistedDeviceBindingVersions.get(driverId) ?? 0;
+  }
+
+  private markPersistedDeviceBindingVersion(
+    driverId: string,
+    version: number,
+  ): void {
+    const current = this.getPersistedDeviceBindingVersion(driverId);
+    if (version > current) {
+      this.persistedDeviceBindingVersions.set(driverId, version);
+    }
+  }
+
   private getProfileWriteVersion(driverId: string): number {
     return this.profileWriteVersions.get(driverId) ?? 0;
   }
@@ -1033,9 +1053,21 @@ export class DriverProfileService implements OnModuleInit {
     if (!this.repository) return;
 
     const snapshot = this.clone(profile);
-    void this.enqueueProfileWrite(profile.driverId, async () => {
+    const expectedDeviceVersion = this.getDeviceBindingWriteVersion(
+      profile.driverId,
+    );
+    const runDevicePersist = async () => {
+      if (
+        this.getPersistedDeviceBindingVersion(profile.driverId) >=
+        expectedDeviceVersion
+      ) {
+        return;
+      }
       // Only device fields belong to this inherited writer. A snapshot captured
       // before an awaited profile save must not revert its acknowledged fields.
+      const profileWriteVersionBeforeUpsert = this.getProfileWriteVersion(
+        profile.driverId,
+      );
       const current = this.resolveBaseProfile(profile.driverId);
       const committed = await this.repository!.upsert(
         {
@@ -1045,7 +1077,15 @@ export class DriverProfileService implements OnModuleInit {
         },
         { deviceBindingsOnly: true },
       );
-      if (committed) {
+      this.markPersistedDeviceBindingVersion(
+        profile.driverId,
+        expectedDeviceVersion,
+      );
+      if (
+        committed &&
+        this.getProfileWriteVersion(profile.driverId) ===
+          profileWriteVersionBeforeUpsert
+      ) {
         const latest = this.profiles.get(profile.driverId);
         if (latest) {
           this.profiles.set(
@@ -1059,9 +1099,20 @@ export class DriverProfileService implements OnModuleInit {
           this.bumpProfileWriteVersion(profile.driverId);
         }
       }
-    }).catch((error: unknown) => {
-      this.repository!.reportPersistenceFailure(error, context);
-    });
+    };
+
+    if (this.repository.hasActiveTransaction?.()) {
+      void runDevicePersist().catch((error: unknown) => {
+        this.repository!.reportPersistenceFailure(error, context);
+      });
+      return;
+    }
+
+    void this.enqueueProfileWrite(profile.driverId, runDevicePersist).catch(
+      (error: unknown) => {
+        this.repository!.reportPersistenceFailure(error, context);
+      },
+    );
   }
 
   private recordAudit(

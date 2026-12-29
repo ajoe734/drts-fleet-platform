@@ -38,6 +38,10 @@ export class DriverProfileRepository {
     return this.databaseService?.isEnabled() ?? false;
   }
 
+  hasActiveTransaction() {
+    return Boolean(this.databaseService?.getActiveTransactionClient?.());
+  }
+
   async loadAll(): Promise<DriverProfileRecord[]> {
     if (!this.isEnabled()) {
       return [];
@@ -245,24 +249,49 @@ export class DriverProfileRepository {
           "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
           [`ops.phase1_driver_profiles:${profile.driverId}`],
         );
-        const prevResult = await client.query<JsonRecordRow>(
-          "SELECT record FROM ops.phase1_driver_profiles WHERE driver_id = $1",
-          [profile.driverId],
-        );
-        const previous = prevResult.rows[0]
-          ? this.parseRecord<DriverProfileRecord>(
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const prevResult = await client.query<JsonRecordRow>(
+            "SELECT record FROM ops.phase1_driver_profiles WHERE driver_id = $1 FOR UPDATE",
+            [profile.driverId],
+          );
+          if (prevResult.rows[0]) {
+            const previous = this.parseRecord<DriverProfileRecord>(
               prevResult.rows[0].record,
               "ops.phase1_driver_profiles",
-            )
-          : null;
-        const result = await client.query<JsonRecordRow>(sql, params);
-        const record = result?.rows[0]
-          ? this.parseRecord<DriverProfileRecord>(
-              result.rows[0].record,
+            );
+            const result = await client.query<JsonRecordRow>(sql, params);
+            const record = result?.rows[0]
+              ? this.parseRecord<DriverProfileRecord>(
+                  result.rows[0].record,
+                  "ops.phase1_driver_profiles",
+                )
+              : profile;
+            return { previous, record };
+          }
+          const insertResult = await client.query<JsonRecordRow>(
+            `
+              INSERT INTO ops.phase1_driver_profiles (
+                driver_id, updated_at, record
+              ) VALUES ($1, $2, $3::jsonb)
+              ON CONFLICT (driver_id) DO NOTHING
+              RETURNING record
+            `,
+            params,
+          );
+          if (insertResult?.rows[0]) {
+            const record = this.parseRecord<DriverProfileRecord>(
+              insertResult.rows[0].record,
               "ops.phase1_driver_profiles",
-            )
-          : profile;
-        return { previous, record };
+            );
+            return { previous: null, record };
+          }
+          if (insertResult?.rowCount !== 0) {
+            return { previous: null, record: profile };
+          }
+        }
+        throw new Error(
+          `Failed to lock or insert ops.phase1_driver_profiles for driver ${profile.driverId}`,
+        );
       });
     }
 

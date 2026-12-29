@@ -660,6 +660,205 @@ describe("explicit driver surname production profile capture", () => {
       deviceBindings: [{ ...binding, refreshedAt }],
     });
   });
+
+  it("locks existing rows with FOR UPDATE, retries first-insert conflicts, and reports ambient transactions", async () => {
+    const binding = {
+      bindingId: "bind-first-race",
+      deviceId: "dev-first-race",
+      deviceLabel: "First Race",
+      status: "active" as const,
+      issuedAt: "2026-12-29T00:00:00.000Z",
+      refreshedAt: "2026-12-29T00:00:00.000Z",
+      revokedAt: null,
+    };
+    const concurrentRow: DriverProfileRecord = {
+      driverId: "drv-for-update",
+      name: "",
+      phone: null,
+      email: null,
+      photoUrl: null,
+      emergencyContact: null,
+      bankAccount: null,
+      deviceBindings: [binding],
+      updatedAt: "2026-12-29T00:00:01.000Z",
+    };
+    const mergedRow: DriverProfileRecord = {
+      ...concurrentRow,
+      name: "Winner",
+      updatedAt: "2026-12-29T00:00:02.000Z",
+    };
+    let selectCount = 0;
+    const query = vi.fn(async (sql: string) => {
+      if (sql.includes("pg_advisory_xact_lock")) {
+        return { rows: [] };
+      }
+      if (sql.includes("FOR UPDATE")) {
+        selectCount += 1;
+        return selectCount === 1
+          ? { rows: [] }
+          : { rows: [{ record: concurrentRow }] };
+      }
+      if (sql.includes("DO NOTHING")) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.includes("DO UPDATE")) {
+        return { rows: [{ record: mergedRow }] };
+      }
+      throw new Error(`Unexpected SQL: ${sql}`);
+    });
+    const withTransaction = vi.fn(async (fn: (client: unknown) => unknown) =>
+      fn({ query }),
+    );
+    let activeClient: unknown;
+    const repository = new DriverProfileRepository({
+      isEnabled: () => true,
+      getActiveTransactionClient: () => activeClient,
+      query,
+      withTransaction,
+    } as never);
+
+    expect(repository.hasActiveTransaction()).toBe(false);
+    activeClient = { query };
+    expect(repository.hasActiveTransaction()).toBe(true);
+    activeClient = undefined;
+
+    const result = await repository.upsertWithPrevious(mergedRow, {
+      name: "Winner",
+    });
+    expect(result).toEqual({ previous: concurrentRow, record: mergedRow });
+    expect(withTransaction).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls.map((call) => String(call[0]))).toEqual([
+      expect.stringContaining("pg_advisory_xact_lock"),
+      expect.stringContaining("FOR UPDATE"),
+      expect.stringContaining("DO NOTHING"),
+      expect.stringContaining("FOR UPDATE"),
+      expect.stringContaining("DO UPDATE"),
+    ]);
+
+    // Existing row path uses SELECT ... FOR UPDATE then DO UPDATE directly.
+    query.mockClear();
+    const existingResult = await repository.upsertWithPrevious(mergedRow, {
+      name: "Winner",
+    });
+    expect(existingResult).toEqual({
+      previous: concurrentRow,
+      record: mergedRow,
+    });
+    expect(query.mock.calls.map((call) => String(call[0]))).toEqual([
+      expect.stringContaining("pg_advisory_xact_lock"),
+      expect.stringContaining("FOR UPDATE"),
+      expect.stringContaining("DO UPDATE"),
+    ]);
+  });
+
+  it("bypasses profileWrites wait inside ambient transactions while preserving serialization outside transactions", async () => {
+    const driverId = "drv-tx-bypass";
+    const baseProfile: DriverProfileRecord = {
+      driverId,
+      name: "Alpha",
+      phone: null,
+      email: null,
+      photoUrl: null,
+      emergencyContact: null,
+      bankAccount: null,
+      deviceBindings: [],
+      updatedAt: "2026-12-29T00:00:00.000Z",
+    };
+    let inTransaction = false;
+    let resolvePendingPatch!: () => void;
+    let patchStartedResolve!: () => void;
+    const patchStarted = new Promise<void>((resolve) => {
+      patchStartedResolve = resolve;
+    });
+    const deviceUpsertCalls: number[] = [];
+    const repository = new DriverProfileRepository({
+      isEnabled: () => true,
+      getActiveTransactionClient: () => (inTransaction ? {} : undefined),
+      query: async (sql: string, params?: unknown[]) => {
+        if (!params) {
+          return { rows: [{ record: baseProfile }] };
+        }
+        if (sql.includes("WHERE driver_id = $1")) {
+          return { rows: [{ record: baseProfile }] };
+        }
+        if (sql.includes("deviceBindings")) {
+          deviceUpsertCalls.push(deviceUpsertCalls.length + 1);
+          return { rows: [{ record: baseProfile }] };
+        }
+        return { rows: [{ record: baseProfile }] };
+      },
+      withTransaction: async (
+        fn: (client: { query: (sql: string) => Promise<unknown> }) => unknown,
+      ) =>
+        fn({
+          query: vi.fn(async (sql: string) => {
+            if (sql.includes("DO UPDATE")) {
+              patchStartedResolve();
+              await new Promise<void>((resolve) => {
+                resolvePendingPatch = resolve;
+              });
+              return { rows: [{ record: { ...baseProfile, name: "Bravo" } }] };
+            }
+            if (sql.includes("FOR UPDATE")) {
+              return { rows: [{ record: baseProfile }] };
+            }
+            return { rows: [] };
+          }),
+        }),
+    } as never);
+    const service = new DriverProfileService(
+      new AuditNotificationService(),
+      repository,
+    );
+    await service.onModuleInit();
+
+    const patchPromise = service.updateProfile(driverId, { name: "Bravo" });
+    await patchStarted;
+
+    // Inside an ambient transaction, neither prepareProfileAuthority nor
+    // recordDeviceBinding blocks on the pending profileWrites promise.
+    inTransaction = true;
+    await service.prepareProfileAuthority(driverId);
+    service.recordDeviceBinding(driverId, {
+      bindingId: "bind-tx-1",
+      deviceId: "dev-tx-1",
+      deviceLabel: "Tx Device",
+      status: "active",
+      issuedAt: "2026-12-29T00:00:01.000Z",
+      refreshedAt: "2026-12-29T00:00:01.000Z",
+      revokedAt: null,
+    });
+    await Promise.resolve();
+    expect(deviceUpsertCalls).toHaveLength(1);
+
+    // Outside a transaction, recordDeviceBinding waits behind pending profileWrites.
+    inTransaction = false;
+    let nonTxPrepareSettled = false;
+    const nonTxPrepare = service
+      .prepareProfileAuthority(driverId)
+      .then(() => {
+        nonTxPrepareSettled = true;
+      });
+    service.recordDeviceBinding(driverId, {
+      bindingId: "bind-nontx-2",
+      deviceId: "dev-nontx-2",
+      deviceLabel: "Non-Tx Device",
+      status: "active",
+      issuedAt: "2026-12-29T00:00:02.000Z",
+      refreshedAt: "2026-12-29T00:00:02.000Z",
+      revokedAt: null,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(nonTxPrepareSettled).toBe(false);
+    expect(deviceUpsertCalls).toHaveLength(1);
+
+    resolvePendingPatch();
+    await patchPromise;
+    await nonTxPrepare;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(nonTxPrepareSettled).toBe(true);
+    expect(deviceUpsertCalls).toHaveLength(2);
+  });
 });
 
 describe("actual SDK JSON transport to typed controller and repository", () => {
