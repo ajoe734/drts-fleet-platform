@@ -232,6 +232,7 @@ export function createScenarioCall(
   const assets = library.playbackAssets;
   const clips = triggerClips(plan, assets);
   let stopped = false;
+  let selecting = true;
   const hangup = () => {
     if (trace.dialed && !stopped) {
       stopped = true;
@@ -275,9 +276,9 @@ export function createScenarioCall(
       hangup,
     },
     async selectTurn({ phase, audio }) {
-      if (phase !== "completed") return;
+      if (!selecting || phase !== "completed") return;
       const key = await judge?.(audio);
-      if (key == null) return;
+      if (!selecting || key == null) return;
       const role = TRIGGER_ROWS[plan.case_id].roles.find((r) => r.key === key);
       check(role && role.hear !== "readback", "foreign_prompt");
       return { turnId: role.key };
@@ -327,6 +328,13 @@ export function createScenarioCall(
         line.send(command);
       },
     });
+    // The response to cancel_handoff can end mid-speech at BYE. After the
+    // final command there is no caller role to select. Keep observing the
+    // wire, playback receipts and the UA until the dialog has closed.
+    const finishSelection = () => {
+      selecting = false;
+    };
+    run.done.then(finishSelection, finishSelection);
     return run;
   }
   function played(result) {

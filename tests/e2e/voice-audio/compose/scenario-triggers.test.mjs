@@ -220,7 +220,7 @@ async function phone(id, options = {}) {
         },
       };
     },
-    judge: ({ key }) => key,
+    judge: options.judge ?? (({ key }) => key),
     readReceipt: async ({ operationRef }) => ({
       operationRef,
       receiptId: "receipt",
@@ -372,6 +372,38 @@ test("H06 waits for a reservation and matching heard role, and counts only UA co
   h.dialog.hangup();
   h.dialog.hangup();
   assert.equal(h.hangups(), 1);
+});
+
+test("H06 stops selecting turns after withdrawal, but still observes the cancelled queue, BYE and foreign channels", async () => {
+  let judged = 0;
+  const h = await phone("VA-H06", {
+    judge: ({ key }) => {
+      judged++;
+      if (!key) throw Error("the post-cancellation response is not a question");
+      return key;
+    },
+  });
+  await h.admit();
+  await h.reserve();
+  await h.prompt("VA-H06/withdrawHandoff");
+  const result = await h.trigger.done;
+  h.played();
+  await h.tool(
+    "cancel_handoff",
+    { handoff_ref: "h" },
+    { handoff_ref: "h", status: "cancelled" },
+  );
+  await h.prompt();
+  h.frame("ended", { status: 200 });
+  assert.equal(judged, 1);
+  h.dialog.played(result);
+  assert.deepEqual(
+    h.ctx.trace.events.slice(-2).map((e) => e.type),
+    ["handoff_withdrawn", "sip_bye"],
+  );
+  assert.equal(h.sent.length, 2);
+  h.ari("StasisStart", { channel: { id: "other", protocol_id: "other" } });
+  assert.throws(() => h.dialog.healthy(), /trigger_source_error/u);
 });
 
 test("H07 requests only one turn, a different call cannot complete it", async () => {
