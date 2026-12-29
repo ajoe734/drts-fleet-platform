@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "@drts/api-client";
 import type { DriverProfileRecord, DriverSettings } from "@drts/contracts";
 
+import { ApiRequestError } from "../../../../apps/api/src/common/api-envelope";
 import { DatabaseService } from "../../../../apps/api/src/common/db/database.service";
 import { InMemoryDocumentArtifactStore } from "../../../../apps/api/src/common/document-artifacts";
 import { OpsDispatchEventsService } from "../../../../apps/api/src/common/ops-dispatch-events.service";
@@ -125,41 +126,51 @@ async function createInstance(
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
       const requestId = `c060-${label}-${++seq}`;
       let output: unknown;
-      switch (action) {
-        case "GET /api/driver/profile":
-          output = await profileController.getProfile(person, requestId);
-          break;
-        case "POST /api/driver/profile":
-          output = await profileController.createProfile(
-            person,
-            body,
-            requestId,
-          );
-          break;
-        case "PATCH /api/driver/profile":
-          output = await profileController.updateProfile(
-            person,
-            body,
-            requestId,
-          );
-          break;
-        case "GET /api/driver-settings/<driver>":
-          output = await settingsController.getSettings(
-            driverId,
-            person,
-            requestId,
-          );
-          break;
-        case "PATCH /api/driver-settings/<driver>":
-          output = await settingsController.updateSettings(
-            driverId,
-            body,
-            person,
-            requestId,
-          );
-          break;
-        default:
-          throw new Error(`Unexpected SDK call: ${action}`);
+      try {
+        switch (action) {
+          case "GET /api/driver/profile":
+            output = await profileController.getProfile(person, requestId);
+            break;
+          case "POST /api/driver/profile":
+            output = await profileController.createProfile(
+              person,
+              body,
+              requestId,
+            );
+            break;
+          case "PATCH /api/driver/profile":
+            output = await profileController.updateProfile(
+              person,
+              body,
+              requestId,
+            );
+            break;
+          case "GET /api/driver-settings/<driver>":
+            output = await settingsController.getSettings(
+              driverId,
+              person,
+              requestId,
+            );
+            break;
+          case "PATCH /api/driver-settings/<driver>":
+            output = await settingsController.updateSettings(
+              driverId,
+              body,
+              person,
+              requestId,
+            );
+            break;
+          default:
+            throw new Error(`Unexpected SDK call: ${action}`);
+        }
+      } catch (error) {
+        if (error instanceof ApiRequestError) {
+          return new Response(JSON.stringify(error.getResponse()), {
+            status: error.getStatus(),
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        throw error;
       }
       return new Response(JSON.stringify(output), {
         status: 200,
@@ -1554,6 +1565,353 @@ describe.skipIf(!baseDatabaseUrl)(
             await instances[0].database.query(
               "DELETE FROM ops.phase1_driver_settings WHERE driver_id = $1",
               [driverId],
+            );
+          }
+          for (const instance of instances) {
+            await instance.close();
+          }
+        }
+      },
+      60_000,
+    );
+
+    it(
+      "rejects duplicate POST /api/driver/profile atomically across stale and concurrent instances in PostgreSQL",
+      async () => {
+        const driverId = `drv-c060-create-${randomUUID().slice(0, 8)}`;
+        const raceDriverId = `drv-c060-create-race-${randomUUID().slice(0, 8)}`;
+        const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
+        const spawn = async (targetDriverId: string, label: string) => {
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            targetDriverId,
+            label,
+            { maxPoolSize: 1 },
+          );
+          instances.push(instance);
+          return instance;
+        };
+        const countCreateAudits = (
+          instance: Awaited<ReturnType<typeof createInstance>>,
+        ) =>
+          instance.audit
+            .listAuditLogs()
+            .filter((entry) => entry.actionName === "create_driver_profile")
+            .length;
+        try {
+          // Sequential stale-instance duplicate create repro.
+          const instanceA = await spawn(driverId, "create-A");
+          const instanceB = await spawn(driverId, "create-B");
+          expect((await instanceB.client.getDriverProfile()).name).toBe("");
+
+          await instanceA.client.createDriverProfile({ name: "QA Initial" });
+          await instanceA.client.updateDriverProfile({
+            name: "QA Confirmed",
+            driverSurname: "QA",
+            phone: "test-02",
+            emergencyContact: {
+              name: "QA Contact",
+              phone: "tel-2",
+              relationship: "friend",
+            },
+          });
+          const expectedProfile = {
+            name: "QA Confirmed",
+            driverSurname: "QA",
+            phone: "test-02",
+            emergencyContact: {
+              name: "QA Contact",
+              phone: "tel-2",
+              relationship: "friend",
+            },
+          };
+          expect(await instanceA.client.getDriverProfile()).toMatchObject(
+            expectedProfile,
+          );
+
+          await expect(
+            instanceA.client.createDriverProfile({ name: "QA Initial" }),
+          ).rejects.toMatchObject({
+            statusCode: 409,
+            code: "DRIVER_PROFILE_EXISTS",
+          });
+
+          const bCreateAuditsBefore = countCreateAudits(instanceB);
+          expect(bCreateAuditsBefore).toBe(0);
+
+          await expect(
+            instanceB.client.createDriverProfile({ name: "QA Initial" }),
+          ).rejects.toMatchObject({
+            statusCode: 409,
+            code: "DRIVER_PROFILE_EXISTS",
+          });
+          expect(countCreateAudits(instanceB)).toBe(0);
+          expect(
+            instanceB.profileService.findProfileForDriver(driverId),
+          ).toBeNull();
+
+          const instanceC = await spawn(driverId, "create-C");
+          expect(await instanceC.client.getDriverProfile()).toMatchObject(
+            expectedProfile,
+          );
+          await expect(
+            instanceC.client.createDriverProfile({ name: "QA Initial" }),
+          ).rejects.toMatchObject({
+            statusCode: 409,
+            code: "DRIVER_PROFILE_EXISTS",
+          });
+          expect(await instanceB.client.getDriverProfile()).toMatchObject(
+            expectedProfile,
+          );
+
+          // Concurrent cross-instance create race: exactly one succeeds, one gets 409.
+          const raceA = await spawn(raceDriverId, "race-A");
+          const raceB = await spawn(raceDriverId, "race-B");
+          const [resA, resB] = await Promise.allSettled([
+            raceA.client.createDriverProfile({ name: "QA Race A" }),
+            raceB.client.createDriverProfile({ name: "QA Race B" }),
+          ]);
+          const outcomes = [
+            { label: "A", instance: raceA, result: resA, name: "QA Race A" },
+            { label: "B", instance: raceB, result: resB, name: "QA Race B" },
+          ];
+          const winners = outcomes.filter(
+            (item) => item.result.status === "fulfilled",
+          );
+          const losers = outcomes.filter(
+            (item) => item.result.status === "rejected",
+          );
+          expect(winners).toHaveLength(1);
+          expect(losers).toHaveLength(1);
+          const winner = winners[0];
+          const loser = losers[0];
+          if (!winner || !loser || loser.result.status !== "rejected") {
+            throw new Error("Expected exactly one winner and one 409 loser");
+          }
+          expect(loser.result.reason).toMatchObject({
+            statusCode: 409,
+            code: "DRIVER_PROFILE_EXISTS",
+          });
+          expect(countCreateAudits(winner.instance)).toBe(1);
+          expect(countCreateAudits(loser.instance)).toBe(0);
+
+          const raceC = await spawn(raceDriverId, "race-C");
+          expect((await raceC.client.getDriverProfile()).name).toBe(
+            winner.name,
+          );
+
+          // Admin upsert remains allowed on existing rows.
+          await raceC.profileService.upsertAdminProfile(raceDriverId, {
+            name: "QA Admin Updated",
+          });
+          expect((await raceC.client.getDriverProfile()).name).toBe(
+            "QA Admin Updated",
+          );
+        } finally {
+          if (instances[0]) {
+            await instances[0].database.query(
+              "DELETE FROM ops.phase1_driver_profiles WHERE driver_id = ANY($1::text[])",
+              [[driverId, raceDriverId]],
+            );
+            await instances[0].database.query(
+              "DELETE FROM ops.phase1_driver_settings WHERE driver_id = ANY($1::text[])",
+              [[driverId, raceDriverId]],
+            );
+          }
+          for (const instance of instances) {
+            await instance.close();
+          }
+        }
+      },
+      60_000,
+    );
+
+    it(
+      "preserves newly saved emergencyContact.relationship when stale form started empty and leaves relationship blank",
+      async () => {
+        const driverId = `drv-c060-ec-init-${randomUUID().slice(0, 8)}`;
+        const soloDriverId = `drv-c060-ec-solo-${randomUUID().slice(0, 8)}`;
+        const instances: Awaited<ReturnType<typeof createInstance>>[] = [];
+        const spawn = async (targetDriverId: string, label: string) => {
+          const instance = await createInstance(
+            isolatedDatabaseUrl!,
+            targetDriverId,
+            label,
+            { maxPoolSize: 1 },
+          );
+          instances.push(instance);
+          return instance;
+        };
+        try {
+          const instanceA = await spawn(driverId, "ec-init-A");
+          const instanceB = await spawn(driverId, "ec-init-B");
+          await instanceA.client.createDriverProfile({ name: "QA Driver" });
+
+          const initialB = profileValuesFromRecord(
+            await instanceB.client.getDriverProfile(),
+          );
+          expect(initialB).toMatchObject({
+            emergencyName: "",
+            emergencyPhone: "",
+            emergencyRelationship: "",
+          });
+          const initialA = profileValuesFromRecord(
+            await instanceA.client.getDriverProfile(),
+          );
+
+          // A saves emergency contact with relationship "sibling" first.
+          const editA = {
+            ...initialA,
+            emergencyName: "QA Contact",
+            emergencyPhone: "tel-2",
+            emergencyRelationship: "sibling",
+          };
+          expect(validateProfileValues(editA, initialA)).toEqual({});
+          const cmdA = buildProfileCommand(editA, initialA);
+          expect(cmdA).toEqual({
+            emergencyContact: {
+              name: "QA Contact",
+              phone: "tel-2",
+              relationship: "sibling",
+            },
+          });
+          await instanceA.client.updateDriverProfile(cmdA);
+          expect(
+            (await instanceA.client.getDriverProfile()).emergencyContact,
+          ).toEqual({
+            name: "QA Contact",
+            phone: "tel-2",
+            relationship: "sibling",
+          });
+
+          // B started with empty contact, fills same name/phone, leaves relationship blank.
+          const editB = {
+            ...initialB,
+            emergencyName: "QA Contact",
+            emergencyPhone: "tel-2",
+            emergencyRelationship: "",
+          };
+          expect(validateProfileValues(editB, initialB)).toEqual({});
+          const cmdB = buildProfileCommand(editB, initialB);
+          expect(cmdB).toEqual({
+            emergencyContact: {
+              name: "QA Contact",
+              phone: "tel-2",
+            },
+          });
+          if (!cmdB.emergencyContact) {
+            throw new Error("Expected emergencyContact in cmdB");
+          }
+          expect(Object.hasOwn(cmdB.emergencyContact, "relationship")).toBe(
+            false,
+          );
+
+          const patchB = await instanceB.client.updateDriverProfile(cmdB);
+          expect(patchB.emergencyContact).toEqual({
+            name: "QA Contact",
+            phone: "tel-2",
+            relationship: "sibling",
+          });
+
+          const instanceC = await spawn(driverId, "ec-init-C");
+          expect(
+            (await instanceC.client.getDriverProfile()).emergencyContact,
+          ).toEqual({
+            name: "QA Contact",
+            phone: "tel-2",
+            relationship: "sibling",
+          });
+
+          // Explicit clear of relationship from populated baseline writes null.
+          const populated = profileValuesFromRecord(
+            await instanceC.client.getDriverProfile(),
+          );
+          const clearRelCmd = buildProfileCommand(
+            { ...populated, emergencyRelationship: "" },
+            populated,
+          );
+          expect(clearRelCmd).toEqual({
+            emergencyContact: { relationship: null },
+          });
+          expect(
+            (await instanceC.client.updateDriverProfile(clearRelCmd))
+              .emergencyContact,
+          ).toEqual({
+            name: "QA Contact",
+            phone: "tel-2",
+            relationship: null,
+          });
+          expect(
+            (await instanceA.client.getDriverProfile()).emergencyContact,
+          ).toEqual({
+            name: "QA Contact",
+            phone: "tel-2",
+            relationship: null,
+          });
+
+          // Explicit full clear writes emergencyContact: null.
+          const afterRelClear = profileValuesFromRecord(
+            await instanceC.client.getDriverProfile(),
+          );
+          const clearAllCmd = buildProfileCommand(
+            {
+              ...afterRelClear,
+              emergencyName: "",
+              emergencyPhone: "",
+              emergencyRelationship: "",
+            },
+            afterRelClear,
+          );
+          expect(clearAllCmd).toEqual({ emergencyContact: null });
+          expect(
+            (await instanceC.client.updateDriverProfile(clearAllCmd))
+              .emergencyContact,
+          ).toBeNull();
+          expect(
+            (await instanceA.client.getDriverProfile()).emergencyContact,
+          ).toBeNull();
+
+          // First-time contact save without relationship from empty initial stores null.
+          const soloA = await spawn(soloDriverId, "ec-solo-A");
+          await soloA.client.createDriverProfile({ name: "QA Solo Driver" });
+          const soloInitial = profileValuesFromRecord(
+            await soloA.client.getDriverProfile(),
+          );
+          const soloCmd = buildProfileCommand(
+            {
+              ...soloInitial,
+              emergencyName: "QA Solo",
+              emergencyPhone: "tel-solo",
+              emergencyRelationship: "",
+            },
+            soloInitial,
+          );
+          expect(soloCmd).toEqual({
+            emergencyContact: { name: "QA Solo", phone: "tel-solo" },
+          });
+          const soloAck = await soloA.client.updateDriverProfile(soloCmd);
+          expect(soloAck.emergencyContact).toEqual({
+            name: "QA Solo",
+            phone: "tel-solo",
+            relationship: null,
+          });
+          const soloC = await spawn(soloDriverId, "ec-solo-C");
+          expect(
+            (await soloC.client.getDriverProfile()).emergencyContact,
+          ).toEqual({
+            name: "QA Solo",
+            phone: "tel-solo",
+            relationship: null,
+          });
+        } finally {
+          if (instances[0]) {
+            await instances[0].database.query(
+              "DELETE FROM ops.phase1_driver_profiles WHERE driver_id = ANY($1::text[])",
+              [[driverId, soloDriverId]],
+            );
+            await instances[0].database.query(
+              "DELETE FROM ops.phase1_driver_settings WHERE driver_id = ANY($1::text[])",
+              [[driverId, soloDriverId]],
             );
           }
           for (const instance of instances) {

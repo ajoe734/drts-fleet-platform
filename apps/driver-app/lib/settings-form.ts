@@ -241,12 +241,15 @@ export function buildProfileCommand(
       emergencyPatch = { emergencyContact: null };
     }
   } else if (!hasEmergencyInput(initial)) {
+    const partial: Partial<DriverProfileEmergencyContact> = {
+      name: trimmedEmergencyName,
+      phone: trimmedEmergencyPhone,
+      ...(trimmedEmergencyRelationship
+        ? { relationship: trimmedEmergencyRelationship }
+        : {}),
+    };
     emergencyPatch = {
-      emergencyContact: {
-        name: trimmedEmergencyName,
-        phone: trimmedEmergencyPhone,
-        relationship: trimmedEmergencyRelationship || null,
-      },
+      emergencyContact: partial as DriverProfileEmergencyContact,
     };
   } else {
     const partial: Partial<DriverProfileEmergencyContact> = {};

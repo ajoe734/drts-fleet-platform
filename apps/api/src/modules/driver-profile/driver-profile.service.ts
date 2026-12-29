@@ -190,7 +190,9 @@ export class DriverProfileService implements OnModuleInit {
         updatedAt: new Date().toISOString(),
       };
 
-      const saved = await this.saveProfile(created, "create_profile");
+      const saved = await this.saveProfile(created, "create_profile", undefined, {
+        createOnly: true,
+      });
       this.recordAudit(
         {
           actorId: driverId,
@@ -764,6 +766,7 @@ export class DriverProfileService implements OnModuleInit {
     profile: DriverProfileRecord,
     context: string,
     patch?: DriverProfileUpdatePatch,
+    options?: { createOnly?: boolean },
   ) {
     if (!this.repository?.isEnabled()) {
       throw new ApiRequestError(
@@ -774,13 +777,24 @@ export class DriverProfileService implements OnModuleInit {
     }
 
     const beforeWrite = this.profiles.get(profile.driverId);
-    let committed: DriverProfileRecord | undefined;
+    let committed: DriverProfileRecord | null | undefined;
     try {
-      committed = await this.repository.upsert(profile, patch);
+      committed = options?.createOnly
+        ? await this.repository.create(profile)
+        : await this.repository.upsert(profile, patch);
       if (committed) profile = committed;
     } catch (error) {
       this.repository.reportPersistenceFailure(error, context);
       throw error;
+    }
+
+    if (options?.createOnly && committed === null) {
+      throw new ApiRequestError(
+        409,
+        "DRIVER_PROFILE_EXISTS",
+        "Driver profile already exists for this driver.",
+        { driverId: profile.driverId },
+      );
     }
 
     // Device writers keep their existing synchronous local behavior. Preserve

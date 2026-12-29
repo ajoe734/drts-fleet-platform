@@ -54,6 +54,34 @@ export class DriverProfileRepository {
     );
   }
 
+  async create(
+    profile: DriverProfileRecord,
+  ): Promise<DriverProfileRecord | null> {
+    if (!this.isEnabled()) {
+      return null;
+    }
+
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      `
+        INSERT INTO ops.phase1_driver_profiles (
+          driver_id, updated_at, record
+        ) VALUES ($1, $2, $3::jsonb)
+        ON CONFLICT (driver_id) DO NOTHING
+        RETURNING record
+      `,
+      [profile.driverId, profile.updatedAt, JSON.stringify(profile)],
+    );
+    if (result?.rowCount === 0) {
+      return null;
+    }
+    return result?.rows[0]
+      ? this.parseRecord<DriverProfileRecord>(
+          result.rows[0].record,
+          "ops.phase1_driver_profiles",
+        )
+      : profile;
+  }
+
   async upsert(
     profile: DriverProfileRecord,
     patch?: DriverProfileUpsertPatch,

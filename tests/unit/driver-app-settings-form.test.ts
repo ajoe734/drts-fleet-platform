@@ -255,6 +255,42 @@ describe("settings-form helpers", () => {
         relationship: "朋友",
       },
     });
+    const emptyRelFromEmpty = buildProfileCommand(
+      {
+        ...noEmergency,
+        emergencyName: "新聯絡人",
+        emergencyPhone: "+886-900-000-088",
+        emergencyRelationship: "",
+      },
+      noEmergency,
+    );
+    expect(emptyRelFromEmpty).toEqual({
+      emergencyContact: {
+        name: "新聯絡人",
+        phone: "+886-900-000-088",
+      },
+    });
+    expect(
+      Object.hasOwn(emptyRelFromEmpty.emergencyContact!, "relationship"),
+    ).toBe(false);
+    const blankRelFromEmpty = buildProfileCommand(
+      {
+        ...noEmergency,
+        emergencyName: "新聯絡人",
+        emergencyPhone: "+886-900-000-088",
+        emergencyRelationship: "  ",
+      },
+      noEmergency,
+    );
+    expect(blankRelFromEmpty).toEqual({
+      emergencyContact: {
+        name: "新聯絡人",
+        phone: "+886-900-000-088",
+      },
+    });
+    expect(
+      Object.hasOwn(blankRelFromEmpty.emergencyContact!, "relationship"),
+    ).toBe(false);
   });
 
   describe("buildSettingsCommand", () => {
