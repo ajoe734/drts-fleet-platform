@@ -1016,8 +1016,13 @@ def _approval_is_revoked(
 ) -> bool:
     """Return True when acceptance reopening or worker outcomes revoke this approval."""
     acceptance_request = task.get("acceptance_review_request")
-    if isinstance(acceptance_request, dict) and acceptance_request.get("state") == "reopened":
+    if acceptance_request is not None and not isinstance(acceptance_request, dict):
         return True
+    if isinstance(acceptance_request, dict) and acceptance_request.get("state") == "reopened":
+        raw_gen = acceptance_request.get("candidate_generation")
+        req_gen = raw_gen.strip() if isinstance(raw_gen, str) else ""
+        if not req_gen or not generation or req_gen == generation:
+            return True
     outcomes = task.get("worker_outcomes")
     if not isinstance(outcomes, dict):
         return False
@@ -1242,6 +1247,8 @@ def _resolve_merged_pr_ci_provenance(
     repo: str,
     task: dict[str, Any],
     observation: dict[str, Any],
+    *,
+    extra_pre_approval: set[int] | None = None,
 ) -> _MergedDeliveryProvenance:
     """Resolve pre-trigger run exclusions and provenance for a merged dev PR.
 
@@ -1262,6 +1269,8 @@ def _resolve_merged_pr_ci_provenance(
         and observation.get("baseRefName") == "dev"
     )
     own_pre_approval = _pre_approval_run_ids_for(entry, pr_number, head_sha) if is_merged_dev else set()
+    if is_merged_dev and extra_pre_approval:
+        own_pre_approval = own_pre_approval | extra_pre_approval
     own_trigger = _matching_full_ci_trigger(entry, pr_number, head_sha, task_gen)
     own_trigger_pre = set(own_trigger["pre_existing_run_ids"]) if own_trigger is not None else set()
     own_excluded = own_pre_approval | own_trigger_pre
@@ -5487,12 +5496,22 @@ def reconcile_candidate_lifecycle(
         # re-sets it to the same value, so this costs one redundant
         # evaluation and changes nothing else.
         entry = task_bus_entry(bus_state, str(task["id"]))
-        provenance = _resolve_merged_pr_ci_provenance(config, bus_state, status, repo, task, observation)
+        is_merged = str(observation.get("state") or "").upper() == "MERGED"
+        pending_pre_approval = (
+            _observed_pr_run_ids(observation, head_sha=head_sha)
+            if is_merged
+            and observation.get("baseRefName") == "dev"
+            and _should_record_pre_approval_run_ids(task, head_sha, observation)
+            else None
+        )
+        provenance = _resolve_merged_pr_ci_provenance(
+            config, bus_state, status, repo, task, observation,
+            extra_pre_approval=pending_pre_approval,
+        )
         excluded_run_ids = provenance.excluded_run_ids
         git_root = config_path(config, "status_file").parent if config.get("paths", {}).get("status_file") else ROOT
         waiting_on: list[dict[str, Any]] = []
         failed_attempts: set[str] = set()
-        is_merged = str(observation.get("state") or "").upper() == "MERGED"
         verify_merged_pr = (
             is_merged and candidate_approved_for_full_ci(task)
             and task.get("pr_url") == observation.get("url") and task_branch == observation.get("headRefName")

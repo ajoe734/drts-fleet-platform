@@ -16317,3 +16317,262 @@ class PostApprovalProvenanceAndReusedJobTests(unittest.TestCase):
                     excluded_run_ids={52415110712, 52415110738, 52415110756, 52415110770, 52415110776, 52415110777, 52415110781, 52415110832},
                 )
                 self.assertEqual(st, "running")
+
+    def test_older_generation_reopened_request_allows_open_then_merged_and_polluted_recovery(self) -> None:
+        old_request = {
+            "task_id": "OPS-CONSOLE-IMAGE-BUILD-TESTS-20261229",
+            "candidate_sha": "d" * 40,
+            "candidate_generation": "a1e390919f5d42e2873f71fb76f8b146",
+            "reviewed_sha": "d" * 40,
+            "merge_sha": "e" * 40,
+            "reviewer": "Codex",
+            "request_id": "f" * 32,
+            "state": "reopened",
+            "requested_by": "Claude",
+            "requested_at": "2026-12-28T18:00:00Z",
+            "reason": "earlier candidate reopened",
+            "evidence_ref": ".local/earlier.md",
+            "resolved_by": "Codex",
+            "resolved_at": "2026-12-28T18:05:00Z",
+            "resolution": "reopen earlier candidate",
+        }
+        # (a) Clean record with older-generation reopened request: OPEN running sync, then MERGED green syncs.
+        obs, runs, replies, task, draft_ids, post_ids = self._build_4939_fixture()
+        merge_sha = task.pop("__merge_sha")
+        task["acceptance_review_request"] = copy.deepcopy(old_request)
+        key = f"4939:{task['candidate_sha']}"
+        same = {"pr": 4939, "head_sha": task["candidate_sha"], "candidate_generation": task["candidate_generation"]}
+        for r in runs:
+            replies[f"repos/{self.REPO}/actions/runs/{r['id']}/pending_deployments"] = []
+        bus_state = github_bus.default_bus_state()
+        bus_state["tasks"][task["id"]] = {
+            "review_pr": {"number": 4939, "url": obs["url"], "branch": task["candidate_branch"], "head_sha": task["candidate_sha"], "state": "bound"},
+            "pre_approval_run_ids": {key: list(draft_ids)},
+            "full_ci_attested": same,
+            "full_ci_triggered": same,
+            "full_ci_trigger": {**same, "pre_existing_run_ids": list(draft_ids)},
+        }
+        h = self.harness
+        h.write_tasks([task])
+        github_bus.save_bus_state(h.config, bus_state)
+        link = [{"number": 4939, "head": {"sha": task["candidate_sha"], "ref": task["candidate_branch"]}, "base": {"ref": "dev"}}]
+        final_runs = [r for r in runs if r["id"] in (52432496129, 52432495625)]
+        open_obs = {
+            **obs, "state": "OPEN", "mergeCommit": None, "mergedAt": None,
+            "mergeStateStatus": "CLEAN", "autoMergeRequest": {"enabledAt": "2026-12-29T02:22:10Z"},
+            "statusCheckRollup": [{**c, "status": "IN_PROGRESS", "conclusion": ""} for c in obs["statusCheckRollup"]],
+        }
+        open_runs = [{**r, "pull_requests": link, "status": "in_progress", "conclusion": None} for r in final_runs]
+        start_logs = len(h.read_logs())
+        self._run_sync(4939, task["candidate_sha"], open_obs, open_runs, replies, repeat=4)
+        card = h.read_task(task["id"])
+        self.assertEqual((card["status"], card["ci_status"]), ("integrating", "running"))
+        st = github_bus.load_bus_state(h.config)["tasks"][task["id"]]
+        self.assertEqual(st["pre_approval_run_ids"][key], draft_ids)
+        for _ in range(2):
+            self._run_sync(4939, task["candidate_sha"], obs, final_runs, replies, repeat=4)
+            card = h.read_task(task["id"])
+            self.assertEqual((card["status"], card["ci_status"], card.get("merge_sha")), ("done", "success", merge_sha))
+            st = github_bus.load_bus_state(h.config)["tasks"][task["id"]]
+            self.assertEqual(st["pre_approval_run_ids"][key], draft_ids)
+        receipts = [r["merge_sha"] for r in h.read_logs()[start_logs:] if r.get("type") == "candidate_reconciled" and r.get("merge_sha")]
+        self.assertEqual(receipts, [merge_sha])
+
+        # (b) Already-polluted record carrying the same older-generation reopened request recovers cleanly.
+        polluted_pre = sorted({*draft_ids, *post_ids})
+        bus_state_b = github_bus.default_bus_state()
+        bus_state_b["tasks"][task["id"]] = {
+            "review_pr": {"number": 4939, "url": obs["url"], "branch": task["candidate_branch"], "head_sha": task["candidate_sha"], "state": "bound"},
+            "pre_approval_run_ids": {key: list(polluted_pre)},
+            "full_ci_attested": same,
+            "full_ci_triggered": same,
+            "full_ci_trigger": {**same, "pre_existing_run_ids": list(draft_ids)},
+        }
+        h.write_tasks([copy.deepcopy(task)])
+        github_bus.save_bus_state(h.config, bus_state_b)
+        self._run_sync(4939, task["candidate_sha"], obs, runs, replies, repeat=4)
+        card_b = h.read_task(task["id"])
+        self.assertEqual((card_b["status"], card_b["ci_status"], card_b.get("merge_sha")), ("done", "success", merge_sha))
+        st_b = github_bus.load_bus_state(h.config)["tasks"][task["id"]]
+        self.assertEqual(st_b["pre_approval_run_ids"][key], polluted_pre)
+
+    def test_same_generation_or_missing_generation_reopened_request_still_revokes(self) -> None:
+        obs, runs, replies, base_task, draft_ids, post_ids = self._build_4939_fixture()
+        base_task.pop("__merge_sha")
+        key = f"4939:{base_task['candidate_sha']}"
+        same = {"pr": 4939, "head_sha": base_task["candidate_sha"], "candidate_generation": base_task["candidate_generation"]}
+        polluted_pre = sorted({*draft_ids, *post_ids})
+        cases = (
+            ("same_generation", {"state": "reopened", "candidate_generation": base_task["candidate_generation"]}),
+            ("missing_generation", {"state": "reopened"}),
+            ("blank_generation", {"state": "reopened", "candidate_generation": "   "}),
+            ("malformed_non_dict", "reopened"),
+        )
+        for label, bad_request in cases:
+            with self.subTest(case=label):
+                h = SyncGitHubBusEntryPointTests()
+                h.REPO = self.REPO
+                h.setUp()
+                self.addCleanup(h.doCleanups)
+                h.config["github_bus"]["reviewers"] = {"Codex": ["Codex"], "Codex2": ["Codex2"]}
+                self.harness = h
+                task = copy.deepcopy(base_task)
+                task["acceptance_review_request"] = bad_request
+                self.assertTrue(github_bus._approval_is_revoked(
+                    task, head_sha=task["candidate_sha"],
+                    generation=task["candidate_generation"], reviewer=task["reviewer"],
+                ))
+                self.assertTrue(github_bus._should_record_pre_approval_run_ids(task, task["candidate_sha"], obs))
+                bus_state = github_bus.default_bus_state()
+                bus_state["tasks"][task["id"]] = {
+                    "review_pr": {"number": 4939, "url": obs["url"], "branch": task["candidate_branch"], "head_sha": task["candidate_sha"], "state": "bound"},
+                    "pre_approval_run_ids": {key: list(polluted_pre)},
+                    "full_ci_attested": same,
+                    "full_ci_triggered": same,
+                    "full_ci_trigger": {**same, "pre_existing_run_ids": list(draft_ids)},
+                }
+                prov = github_bus._resolve_merged_pr_ci_provenance(
+                    h.config, bus_state, {"tasks": [task]}, self.REPO, task, {**obs, "workflowRuns": runs},
+                )
+                self.assertTrue(any("unrevoked approval" in r for r in prov.missing_reasons), prov.missing_reasons)
+                h.write_tasks([task])
+                github_bus.save_bus_state(h.config, bus_state)
+                self._run_sync(4939, task["candidate_sha"], obs, runs, replies, repeat=4)
+                card = h.read_task(task["id"])
+                self.assertEqual((card["status"], card["ci_status"], card.get("merge_sha")), ("integrating", "running", None))
+
+    def test_cross_card_adoption_with_older_generation_reopened_request_on_origin(self) -> None:
+        obs, runs, replies, orig_base, draft_ids, post_ids = self._build_4939_fixture()
+        merge_sha = orig_base.pop("__merge_sha")
+        sha = orig_base["candidate_sha"]
+        branch = orig_base["candidate_branch"]
+        orig_base.update(status="done", ci_status="success", ci_sha=sha, merge_sha=merge_sha, merge_reachability="verified")
+        base_sha = "1" * 40
+        shared_tree = "2" * 40
+        test_merge_sha = "82fc32640afe055e9a0bdc7018f81dd94a07d188"
+        adopt_replies = {
+            **replies,
+            f"repos/{self.REPO}/commits/{merge_sha}": {
+                "sha": merge_sha, "commit": {"tree": {"sha": shared_tree}}, "parents": [{"sha": base_sha}],
+            },
+            f"repos/{self.REPO}/commits/{sha}": {
+                "sha": sha, "commit": {"tree": {"sha": shared_tree}}, "parents": [{"sha": base_sha}],
+            },
+            f"repos/{self.REPO}/commits/{test_merge_sha}": {
+                "sha": test_merge_sha, "commit": {"tree": {"sha": shared_tree}},
+                "parents": [{"sha": base_sha}, {"sha": sha}],
+            },
+        }
+        key = f"4939:{sha}"
+        old_request = {
+            "task_id": orig_base["id"], "candidate_sha": "d" * 40,
+            "candidate_generation": "a1e390919f5d42e2873f71fb76f8b146",
+            "state": "reopened",
+        }
+        cases = (
+            ("older_gen_clean_origin", old_request, list(draft_ids), ("done", merge_sha)),
+            ("older_gen_polluted_origin", old_request, sorted({*draft_ids, *post_ids}), ("done", merge_sha)),
+            ("same_gen_origin_rejected", {"state": "reopened", "candidate_generation": orig_base["candidate_generation"]}, list(draft_ids), ("integrating", None)),
+            ("missing_gen_origin_rejected", {"state": "reopened"}, list(draft_ids), ("integrating", None)),
+        )
+        for label, req, orig_pre, expected in cases:
+            with self.subTest(case=label):
+                h = SyncGitHubBusEntryPointTests()
+                h.REPO = self.REPO
+                h.setUp()
+                self.addCleanup(h.doCleanups)
+                h.config["github_bus"]["reviewers"] = {"Codex": ["Codex"], "Codex2": ["Codex2"]}
+                self.harness = h
+                orig = copy.deepcopy(orig_base)
+                orig["acceptance_review_request"] = copy.deepcopy(req)
+                recv = self._make_task(
+                    task_id=f"ADOPTER-{label}", owner="Gemini", reviewer="Codex2",
+                    sha=sha, branch=branch, pr=4939,
+                    gen="99998888777766665555444433332222", approved_at="2026-12-29T03:05:00Z",
+                )
+                bus = github_bus.default_bus_state()
+                bus["tasks"][orig["id"]] = {
+                    "review_pr": {"number": 4939, "url": obs["url"], "branch": branch, "head_sha": sha, "state": "merged"},
+                    "pre_approval_run_ids": {key: list(orig_pre)},
+                    "full_ci_attested": {"pr": 4939, "head_sha": sha, "candidate_generation": orig["candidate_generation"]},
+                    "full_ci_trigger": {"pr": 4939, "head_sha": sha, "candidate_generation": orig["candidate_generation"], "pre_existing_run_ids": list(draft_ids)},
+                }
+                bus["tasks"][recv["id"]] = {
+                    "review_pr": {"number": 4939, "url": obs["url"], "branch": branch, "head_sha": sha, "state": "bound"},
+                    "pre_approval_run_ids": {key: sorted({*draft_ids, 52432495625, 52432496129})},
+                }
+                h.write_tasks([orig, recv])
+                github_bus.save_bus_state(h.config, bus)
+                self._run_sync(4939, sha, obs, runs, adopt_replies, repeat=3)
+                card = h.read_task(recv["id"])
+                self.assertEqual((card["status"], card.get("merge_sha")), expected)
+
+    def test_unapproved_review_merged_pr_first_observation_failure_or_cancel_stays_in_review(self) -> None:
+        cases = ("integ_failed", "integ_cancelled", "optional_failed", "foreign_head_sha_lookup_failed")
+        for label in cases:
+            with self.subTest(case=label):
+                h = SyncGitHubBusEntryPointTests()
+                h.REPO = self.REPO
+                h.setUp()
+                self.addCleanup(h.doCleanups)
+                h.config["github_bus"]["reviewers"] = {"Codex": ["Codex"], "Codex2": ["Codex2"]}
+                self.harness = h
+                obs, runs, replies, task, _, _ = self._build_4939_fixture()
+                task.pop("__merge_sha")
+                task.update(status="review", reviewed_sha=None, worker_outcomes={})
+                key = f"4939:{task['candidate_sha']}"
+                if label in ("integ_failed", "integ_cancelled"):
+                    con = "failure" if label == "integ_failed" else "cancelled"
+                    for r in runs:
+                        if r["id"] == 52432495625:
+                            r["conclusion"] = con
+                    for k in obs["statusCheckRollup"]:
+                        if "/52432495625/" in k["detailsUrl"]:
+                            k["conclusion"] = con.upper()
+                            k["status"] = "COMPLETED"
+                elif label == "optional_failed":
+                    opt_run = self._make_run(
+                        run_id=52432499999, name="Ops Shell Remote Acceptance", wf_id=205,
+                        path=".github/workflows/ops-shell-acceptance.yml",
+                        branch=task["candidate_branch"], sha=task["candidate_sha"],
+                        created_at="2026-12-29T02:22:09Z", run_started_at="2026-12-29T02:22:09Z",
+                        updated_at="2026-12-29T02:25:00Z", conclusion="failure",
+                    )
+                    runs.append(opt_run)
+                    obs["statusCheckRollup"].append(
+                        self._make_check(opt_run, "Remote acceptance", 777, "2026-12-29T02:22:20Z", "2026-12-29T02:24:59Z", conclusion="FAILURE")
+                    )
+                elif label == "foreign_head_sha_lookup_failed":
+                    foreign_run = self._make_run(
+                        run_id=99999999999, name="CI", wf_id=101, path=".github/workflows/ci.yml",
+                        branch=task["candidate_branch"], sha="0" * 40,
+                        created_at="2026-12-29T02:22:10Z", run_started_at="2026-12-29T02:22:10Z",
+                        updated_at="2026-12-29T02:23:00Z",
+                    )
+                    runs.append(foreign_run)
+                    obs["statusCheckRollup"].append(
+                        self._make_check(foreign_run, "Smoke acceptance", 999001, "2026-12-29T02:22:15Z", "2026-12-29T02:22:59Z")
+                    )
+                for r in runs:
+                    replies[f"repos/{self.REPO}/actions/runs/{r['id']}/pending_deployments"] = []
+                bus = github_bus.default_bus_state()
+                bus["tasks"][task["id"]] = {
+                    "review_pr": {"number": 4939, "url": obs["url"], "branch": task["candidate_branch"], "head_sha": task["candidate_sha"], "state": "bound"},
+                }
+                h.write_tasks([task])
+                github_bus.save_bus_state(h.config, bus)
+                for _ in range(2):
+                    self._run_sync(4939, task["candidate_sha"], obs, runs, replies, repeat=4)
+                    card = h.read_task(task["id"])
+                    self.assertEqual(card["status"], "review")
+                    self.assertIsNone(card.get("merge_sha"))
+                    if label != "foreign_head_sha_lookup_failed":
+                        self.assertEqual(card.get("ci_status"), "running")
+                st = github_bus.load_bus_state(h.config)["tasks"][task["id"]]
+                if label == "foreign_head_sha_lookup_failed":
+                    self.assertNotIn("pre_approval_run_ids", st)
+                else:
+                    recorded = set(st.get("pre_approval_run_ids", {}).get(key, []))
+                    self.assertTrue({52432495625, 52432496129}.issubset(recorded))
+                    if label == "optional_failed":
+                        self.assertIn(52432499999, recorded)
