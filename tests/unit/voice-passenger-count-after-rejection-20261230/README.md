@@ -4,7 +4,7 @@ F20 電話語音叫車。來電者聽完一位乘客的覆誦，拒絕或更正�
 
 ## 問題與修正範圍
 
-基底為 `origin/dev` 的 `9754d5bf08d2f12ad7dd8e58a7273052bf827c1f`（#4983），已含 #4998 的 `e04a28babcdff5aa8e0cd0aa2399cad5781bbf9b`。原反例來自 `17468c0ffc9554ac9d476f3ac2da0265a818fbd6` 的 `tests/unit/voice-prepare-after-rejection-20261230/passenger-count.test.ts`。
+基底為 `origin/dev` 的 `9754d5bf08d2f12ad7dd8e58a7273052bf827c1f`（#4983），已含 #4998 的 `e04a28babcdff5aa8e0cd0aa2399cad5781bbf9b`。原反例來自提交 `17468c0ffc9554ac9d476f3ac2da0265a818fbd6` 的 `passenger-count.test.ts`（未併入 dev）。
 
 - `native-voice-route.ts` 的 `NativeVoiceCallRoute.enqueueToolProposal` 在呼叫執行器前先查 `tasks.rejection`。原本 `native-provider-recovery.ts` 的 `NativeTasks.record` 略過否定答覆，`preparationTarget` 又只比較兩地和時間，因此第二次準備在本機被視為重複。
 - `NativeTasks.record` 只為一般建單保留當次提案的準備參數，核對呈現與回答的工具、執行編號、提案、確認編號及 API 決定。`isPassengerCorrection` 僅讓省略任務編號、只改人數的請求略過該筆尚未提交的草稿。其他同路線任務和收據仍會阻擋。提案失效、換版或重連時 `retire` 移除狀態，沒有寫入快照。未修改 `preparationTarget`、`canReusePrepareId` 或 #4983 測試。
