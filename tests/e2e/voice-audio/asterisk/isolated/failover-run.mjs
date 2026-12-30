@@ -234,7 +234,9 @@ export async function runFailover(ctx) {
     const worker = ctx.startWorker(directory, password, ports, key);
     cleanups.push(async () => {
       await stop(worker, "SIGTERM", 20000);
-      const outcome = read(`${directory}/worker.log`).match(/Drain complete\. Drained \d+ sessions \(timedOut: (true|false)\)/u);
+      const outcome = read(`${directory}/worker.log`).match(
+        /Drain complete\. Drained \d+ sessions \(timedOut: (true|false)\)/u,
+      );
       if (outcome) summary[role].timedOut = outcome[1] === "true";
     });
     let subscribed = false;

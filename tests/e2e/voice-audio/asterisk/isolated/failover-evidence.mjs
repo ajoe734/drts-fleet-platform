@@ -102,6 +102,7 @@ export function checkOverlap(a, b, rejected, drainUs, overlapUs) {
       a.byeOkUs < b.byeUs,
     "calls_did_not_overlap",
   );
+  const windows = [];
   const tracks = (call, marker, reply) => {
     const counts = {};
     for (const direction of ["caller", "callee"]) {
@@ -121,8 +122,12 @@ export function checkOverlap(a, b, rejected, drainUs, overlapUs) {
       );
       const inbound = direction === "caller";
       const before = countTone(initial, inbound ? CALLER_HZ : reply);
-      const concurrent = countTone(during, inbound ? marker : reply);
+      const heard = during.filter((packet) =>
+        countTone([packet], inbound ? marker : reply),
+      );
+      const concurrent = heard.length;
       check(before >= 6 && concurrent >= 10, "missing_duplex_overlap");
+      windows.push([heard[0].atUs, heard.at(-1).atUs]);
       counts[direction] = {
         packets: packets.length,
         before,
@@ -132,10 +137,17 @@ export function checkOverlap(a, b, rejected, drainUs, overlapUs) {
     }
     return counts;
   };
+  const primary = tracks(a, 700, REPLY_HZ);
+  const standby = tracks(b, 800, 1050);
+  const sharedUs =
+    Math.min(...windows.map(([, end]) => end)) -
+    Math.max(...windows.map(([start]) => start));
+  check(sharedUs > 0, "disjoint_media");
   return {
+    simultaneousMediaMs: sharedUs / 1000,
     overlapMs: (a.byeUs - b.ackUs) / 1000,
-    primary: tracks(a, 700, REPLY_HZ),
-    standby: tracks(b, 800, 1050),
+    primary,
+    standby,
   };
 }
 
@@ -205,7 +217,8 @@ export async function receipt({ database, fixture }, channel, caller) {
     c.record->>'recordingId' AS recorder, c.record->>'endedAt' AS "crmEnd",
     l.ended_at IS NULL AS live, isfinite(l.ended_at) AND l.ended_at >= l.started_at AS ended,
     (SELECT count(*)::int FROM voice.session_event e WHERE e.voice_session_id=s.voice_session_id
-      AND e.event_type='call.ended' AND e.leg_id=l.leg_id AND e.provider_account_id=s.provider_account_id
+      AND e.event_type='call.ended' AND e.source='pbx_handoff' AND e.source_event_id='session-close:' || s.voice_session_id::text
+      AND e.leg_id=l.leg_id AND e.provider_account_id=s.provider_account_id
       AND e.payload->>'carrierChannelId'=s.provider_call_id AND e.payload->>'carrierLegId'=l.leg_id::text) AS endings
     FROM voice.session s JOIN voice.call_admission a USING(voice_session_id,provider_account_id,provider_call_id,line_binding_id)
       JOIN crm.phase1_call_sessions c USING(voice_session_id,call_id)

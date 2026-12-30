@@ -526,6 +526,11 @@ describe("readCapture", () => {
     expect(() => dialog(peer, "standby", "synthetic-call")).toThrow(
       "wrong_sip_source",
     );
+    const wrongBye = Buffer.from(b);
+    wrongBye.write("9", wrongBye.lastIndexOf("2 BYE"));
+    expect(() => dialog(wrongBye, "standby", "synthetic-call")).toThrow(
+      "unexpected_sip_transaction",
+    );
     const address = Buffer.from(b);
     address.write("127.0.0.2", address.indexOf("c=IN IP4 ") + 9);
     expect(() => dialog(address, "standby", "synthetic-call")).toThrow(
@@ -753,6 +758,19 @@ describe("failover evidence", () => {
     expect(() => judge({ ...a, packets: silent })).toThrow(
       "missing_duplex_overlap",
     );
+    const disjoint = b.packets.map((p) =>
+      p.direction === "caller" && p.atUs < 1210000
+        ? { ...p, payload: tone(450, 1) }
+        : p,
+    );
+    const early = a.packets.map((p) =>
+      p.direction === "caller" && p.atUs > 1130000
+        ? { ...p, payload: tone(450, 1) }
+        : p,
+    );
+    expect(() =>
+      judge({ ...a, packets: early }, { ...b, packets: disjoint }),
+    ).toThrow("disjoint_media");
     b.packets.splice(4, 1);
     expect(() => judge()).toThrow("rtp_loss_or_duplicate");
   });

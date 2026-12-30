@@ -139,6 +139,18 @@ export function readCall(bytes, callerSlot, node) {
   const byeOk = step("bye_ok", false, accepted("BYE"));
 
   if (node) {
+    const cseq = invite.sip.headers.cseq;
+    requireValue(
+      /^\d+ INVITE$/u.test(cseq) &&
+        answer.sip.headers.cseq === cseq &&
+        ack.sip.headers.cseq === cseq.replace("INVITE", "ACK") &&
+        /^\d+ BYE$/u.test(bye.sip.headers.cseq) &&
+        byeOk.sip.headers.cseq === bye.sip.headers.cseq &&
+        signalling.filter(
+          ({ sip }) => !(sip.statusCode >= 100 && sip.statusCode < 200),
+        ).length === 5,
+      "unexpected_sip_transaction",
+    );
     for (const message of [invite, answer]) {
       const addresses = message.sip.body
         .split(/\r?\n/u)
@@ -184,6 +196,7 @@ export function readCall(bytes, callerSlot, node) {
     const { sequenceNumber } = packet;
     const ahead = (sequenceNumber - latest[direction]) & 0xffff;
     const follows = latest[direction] === undefined || ahead < 0x8000;
+    if (node) requireValue(atUs <= byeOk.atUs, "rtp_after_bye_ok");
     if (follows && atUs >= bye.atUs) {
       afterBye += 1;
       continue;
