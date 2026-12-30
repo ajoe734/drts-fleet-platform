@@ -6,6 +6,10 @@
 // forwarding, timing, or admission logic.
 // Each library carries at most the preceding call's unambiguously bound
 // session token, so no raw identifier is retained across calls or emitted.
+// Before forwarding or tool observation, `sessions` POSTs also verify
+// contract-defined same-call body identity (`trustedContext.voiceSessionId`
+// for `tool-executions` and `carrierChannelId` contradictions on PBX routes)
+// and reject cross-call reuse of the preceding call's bound session.
 
 export const VOICE_API_SOURCE_CATEGORIES = Object.freeze([
   "bound_other_session",
@@ -66,6 +70,25 @@ const BOOKING_CONTROL_ROUTES = new Set([
   "pbx-booking-commands",
   "pbx-booking-readback-evidence",
 ]);
+const TOP_LEVEL_CARRIER_CHANNEL_ROUTES = new Set([
+  "pbx-handoff-reservation",
+  "pbx-handoff-recovery",
+  "pbx-carrier-recovery",
+  "pbx-recorded-disclosure",
+  "pbx-booking-readback-evidence",
+  "pbx-handoff-carrier-close",
+]);
+const HANDOFF_PROOF_ONLY_ACTIONS = new Set([
+  "pbx-dial-origin",
+  "pbx-completion-prepare",
+  "pbx-completion",
+  "pbx-drop",
+  "pbx-drop-receipt",
+]);
+const HANDOFF_CALLBACK_ACTIONS = new Set([
+  "pbx-callback-offer",
+  "pbx-callback-consent",
+]);
 
 const previousByLibrary = new WeakMap();
 const startByLine = new WeakMap();
@@ -96,6 +119,157 @@ function isObjectLike(value) {
   return (
     (typeof value === "object" && value !== null) || typeof value === "function"
   );
+}
+
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseJsonBody(request) {
+  if (request?.body === undefined || request?.body === null) {
+    return { ok: false, value: undefined };
+  }
+  try {
+    return { ok: true, value: JSON.parse(bodyText(request.body)) };
+  } catch {
+    return { ok: false, value: undefined };
+  }
+}
+
+function isCarrierChannelRoute(rest) {
+  if (rest.length === 1 && TOP_LEVEL_CARRIER_CHANNEL_ROUTES.has(rest[0])) {
+    return true;
+  }
+  if (rest[0] !== "handoffs") return false;
+  if (rest.length === 4 && rest[2] === "pbx-owner" && rest[3] === "verify") {
+    return true;
+  }
+  if (rest.length !== 3) return false;
+  return (
+    HANDOFF_PROOF_ONLY_ACTIONS.has(rest[2]) ||
+    rest[2] === "pbx-dial-failure" ||
+    HANDOFF_CALLBACK_ACTIONS.has(rest[2])
+  );
+}
+
+function collectCarrierChannelContainers(rest, body) {
+  const containers = [];
+  const first = rest[0];
+  if (rest.length === 1 && TOP_LEVEL_CARRIER_CHANNEL_ROUTES.has(first)) {
+    containers.push(body);
+    if (first === "pbx-handoff-carrier-close" && isPlainObject(body.recovery)) {
+      containers.push(body.recovery);
+    }
+    return containers;
+  }
+  if (first !== "handoffs") return containers;
+  if (rest.length === 4 && rest[2] === "pbx-owner" && rest[3] === "verify") {
+    containers.push(body);
+    if (isPlainObject(body.proof)) containers.push(body.proof);
+    return containers;
+  }
+  const action = rest[2];
+  if (HANDOFF_PROOF_ONLY_ACTIONS.has(action)) {
+    if (isPlainObject(body.proof)) containers.push(body.proof);
+    return containers;
+  }
+  if (action === "pbx-dial-failure") {
+    containers.push(body);
+    for (const key of ["prepared", "originated", "planned"]) {
+      if (isPlainObject(body[key]) && isPlainObject(body[key].proof)) {
+        containers.push(body[key].proof);
+      }
+    }
+    return containers;
+  }
+  if (HANDOFF_CALLBACK_ACTIONS.has(action)) {
+    containers.push(body);
+  }
+  return containers;
+}
+
+function inspectSessionBody(
+  rest,
+  id,
+  token,
+  bound,
+  carrier,
+  carrierObserved,
+  request,
+  hashId,
+) {
+  if (rest.length === 1 && rest[0] === "tool-executions") {
+    const parsed = parseJsonBody(request);
+    if (!parsed.ok || !isPlainObject(parsed.value)) {
+      return { bodyOk: false, bodyContradictsRoute: false };
+    }
+    const tc = parsed.value.trustedContext;
+    const bodySessionId = isPlainObject(tc) ? tc.voiceSessionId : undefined;
+    if (!nonEmptyString(bodySessionId)) {
+      return { bodyOk: false, bodyContradictsRoute: false };
+    }
+    const bodySessionToken = diagnostic(() =>
+      hashId("session", bodySessionId),
+    );
+    if (
+      !bodySessionToken ||
+      !token ||
+      bodySessionId !== id ||
+      bodySessionToken !== token
+    ) {
+      const bodyContradictsRoute = Boolean(
+        bound &&
+          bound !== token &&
+          bodySessionToken &&
+          bodySessionToken === bound,
+      );
+      return { bodyOk: false, bodyContradictsRoute };
+    }
+    return { bodyOk: true, bodyContradictsRoute: false };
+  }
+  if (isCarrierChannelRoute(rest)) {
+    const parsed = parseJsonBody(request);
+    if (
+      request?.body !== undefined &&
+      (!parsed.ok || !isPlainObject(parsed.value))
+    ) {
+      return { bodyOk: false, bodyContradictsRoute: false };
+    }
+    if (parsed.ok && isPlainObject(parsed.value)) {
+      let bodyOk = true;
+      let bodyContradictsRoute = false;
+      for (const container of collectCarrierChannelContainers(
+        rest,
+        parsed.value,
+      )) {
+        if (
+          Object.hasOwn(container, "carrierChannelId") &&
+          container.carrierChannelId !== undefined
+        ) {
+          if (!nonEmptyString(container.carrierChannelId)) {
+            bodyOk = false;
+          } else {
+            const chKey = diagnostic(() =>
+              hashId("channel", container.carrierChannelId),
+            );
+            if (!chKey || (carrierObserved && chKey !== carrier)) {
+              bodyOk = false;
+            }
+            if (
+              bound &&
+              bound !== token &&
+              carrierObserved &&
+              chKey === carrier
+            ) {
+              bodyContradictsRoute = true;
+            }
+          }
+        }
+      }
+      return { bodyOk, bodyContradictsRoute };
+    }
+  }
+  return { bodyOk: true, bodyContradictsRoute: false };
 }
 
 function bodyText(body) {
@@ -168,16 +342,27 @@ export function trackTriggerSource(
   { frames = [] } = {},
 ) {
   const hasLibrary = isObjectLike(library);
-  const prior = hasLibrary ? previousByLibrary.get(library)?.known : undefined;
+  const priorEntry = hasLibrary ? previousByLibrary.get(library) : undefined;
   const current = { known: undefined };
   if (hasLibrary) previousByLibrary.set(library, current);
 
   const admitted = new Map();
   const pending = new Map();
+  const reusedPriorChannels = new Set();
   let carrier,
     carrierStasisAtMs = null,
     ambiguous = false,
+    triggerApiObserved = false,
     order = 0;
+
+  function matchesPriorSession(rawSessionId) {
+    const prev = priorEntry?.known;
+    if (!prev || !nonEmptyString(rawSessionId)) return false;
+    return (
+      diagnostic(() => prev.hashId("session", rawSessionId) === prev.token) ===
+      true
+    );
+  }
 
   function uncertainBinding() {
     ambiguous = true;
@@ -185,9 +370,17 @@ export function trackTriggerSource(
   }
 
   function updateKnown() {
-    if (ambiguous || !carrier || pending.get(carrier) || !admitted.has(carrier))
-      {
+    if (
+      ambiguous ||
+      !carrier ||
+      pending.get(carrier) ||
+      !admitted.has(carrier)
+    ) {
       current.known = undefined;
+      return;
+    }
+    if (reusedPriorChannels.has(carrier)) {
+      uncertainBinding();
       return;
     }
     const token = admitted.get(carrier);
@@ -198,7 +391,7 @@ export function trackTriggerSource(
       uncertainBinding();
       return;
     }
-    current.known = { hashId, token };
+    current.known = triggerApiObserved ? { hashId, token } : undefined;
   }
 
   const rawDiagnostics = line.diagnostics;
@@ -258,16 +451,17 @@ export function trackTriggerSource(
           const remaining = (pending.get(key) ?? 1) - 1;
           if (remaining > 0) pending.set(key, remaining);
           else pending.delete(key);
-          const session =
+          const sessionId =
             reply?.statusCode >= 200 && reply.statusCode < 300
               ? diagnostic(() => {
-                  const sessionId = JSON.parse(bodyText(reply.body))?.data
+                  const raw = JSON.parse(bodyText(reply.body))?.data
                     ?.session_id;
-                  return nonEmptyString(sessionId)
-                    ? hashId("session", sessionId)
-                    : undefined;
+                  return nonEmptyString(raw) ? raw : undefined;
                 })
               : undefined;
+          const session = sessionId
+            ? diagnostic(() => hashId("session", sessionId))
+            : undefined;
           if (
             !session ||
             (admitted.has(key) && admitted.get(key) !== session)
@@ -275,6 +469,7 @@ export function trackTriggerSource(
             uncertainBinding();
           } else {
             admitted.set(key, session);
+            if (matchesPriorSession(sessionId)) reusedPriorChannels.add(key);
             updateKnown();
           }
         });
@@ -333,6 +528,8 @@ export function trackTriggerSource(
     const ordinal = ++order;
 
     if (scope === "pbx" && id === "admissions") {
+      triggerApiObserved = true;
+      updateKnown();
       return undefined;
     }
 
@@ -369,17 +566,41 @@ export function trackTriggerSource(
         carrierObserved && token
           ? [...admitted].some(([k, s]) => k !== carrier && s === token)
           : false;
+      const prior = priorEntry?.known;
+      const matchedPrior =
+        prior && hasSessionId
+          ? diagnostic(() => prior.hashId("session", id) === prior.token)
+          : undefined;
+      const reusedPriorSession = Boolean(
+        carrierObserved &&
+          bound &&
+          token &&
+          bound === token &&
+          matchedPrior === true,
+      );
+      const { bodyOk, bodyContradictsRoute } = inspectSessionBody(
+        rest,
+        id,
+        token,
+        bound,
+        carrier,
+        carrierObserved,
+        request,
+        hashId,
+      );
       const verifiedSameSession =
         !ambiguous &&
+        !reusedPriorSession &&
         Boolean(token) &&
         carrierObserved &&
         !carrierPending &&
         bound === token &&
-        !elsewhere;
+        !elsewhere &&
+        bodyOk;
 
       let category = "unknown";
       let admissionState = "unknown";
-      if (!ambiguous && token) {
+      if (!ambiguous && !reusedPriorSession && token) {
         if (!carrierObserved) {
           category = "awaiting_stasis";
           admissionState =
@@ -391,7 +612,8 @@ export function trackTriggerSource(
         } else if (
           (carrierPending && bound) ||
           (bound === token && elsewhere) ||
-          (carrierPending && elsewhere)
+          (carrierPending && elsewhere) ||
+          bodyContradictsRoute
         ) {
           category = "unknown";
           admissionState = "unknown";
@@ -413,13 +635,16 @@ export function trackTriggerSource(
       const sameSessionVerifiable = category === "bound_other_session";
       const sameSession = sameSessionVerifiable ? false : null;
       let previousSessionMatch = null;
-      if (prior && !ambiguous && token && category !== "unknown") {
-        const matchedPrior = diagnostic(
-          () => prior.hashId("session", id) === prior.token,
-        );
-        if (typeof matchedPrior === "boolean" && !(matchedPrior && elsewhere)) {
-          previousSessionMatch = matchedPrior;
-        }
+      if (
+        prior &&
+        !ambiguous &&
+        !reusedPriorSession &&
+        token &&
+        category !== "unknown" &&
+        typeof matchedPrior === "boolean" &&
+        !(matchedPrior && elsewhere)
+      ) {
+        previousSessionMatch = matchedPrior;
       }
 
       return {
@@ -427,6 +652,7 @@ export function trackTriggerSource(
         rawBeforeForeign,
         beforeForeign,
         verifiedSameSession,
+        reusedPriorSession,
         stage,
         lastEventAtMs,
         lastFrameAtMs,
@@ -452,6 +678,7 @@ export function trackTriggerSource(
         diagnostic(() => {
           if (settled) return;
           settled = true;
+          if (snapshot.reusedPriorSession) uncertainBinding();
           extraForeignVoiceApi += 1;
           const afterForeign =
             rawDiagnostics().foreign.voiceApi + extraForeignVoiceApi;
@@ -483,7 +710,6 @@ export function trackTriggerSource(
             !ambiguous &&
             snapshot.verifiedSameSession
           ) {
-            current.known = { hashId, token: snapshot.token };
             return;
           }
           if (
@@ -492,6 +718,14 @@ export function trackTriggerSource(
             !trace.voiceApiSource
           ) {
             recordVoiceApiSource(snapshot, ordinal);
+          }
+        });
+      },
+      completed() {
+        diagnostic(() => {
+          if (!ambiguous && snapshot.verifiedSameSession) {
+            triggerApiObserved = true;
+            updateKnown();
           }
         });
       },

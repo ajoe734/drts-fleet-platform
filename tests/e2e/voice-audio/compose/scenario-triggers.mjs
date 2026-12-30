@@ -454,8 +454,27 @@ export function triggerApi({
   let resend, reservation;
   async function observe(url, request, forward) {
     let reply;
-    const tool =
-      url.endsWith("/tool-executions") && JSON.parse(request.body).toolCall;
+    let tool;
+    if (url.endsWith("/tool-executions")) {
+      try {
+        const rawBody =
+          typeof request?.body === "string"
+            ? request.body
+            : ArrayBuffer.isView(request?.body)
+              ? Buffer.from(
+                  request.body.buffer,
+                  request.body.byteOffset,
+                  request.body.byteLength,
+                ).toString("utf8")
+              : undefined;
+        const parsed = rawBody !== undefined ? JSON.parse(rawBody) : undefined;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          tool = parsed.toolCall;
+        }
+      } catch {
+        tool = undefined;
+      }
+    }
     const confirmation =
       plan.ending &&
       tool?.name === "respond_to_confirmation" &&
@@ -557,6 +576,7 @@ export function triggerApi({
         );
         trace.responseHeldThroughBye = true;
       }
+      ingress?.completed?.();
       return reply;
     } catch (error) {
       if (!lost) onFailure(error);
