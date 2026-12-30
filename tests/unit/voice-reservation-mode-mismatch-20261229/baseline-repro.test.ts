@@ -62,7 +62,84 @@ const ON_DEMAND_BOOKING_ARGS = {
 };
 
 describe("VOICE-RESERVATION-MODE-MISMATCH-20261229 run-36 regression (fixed dual-provider wiring)", () => {
-  it("GeminiLiveDuplexSession omits main-dialogue inputAudioTranscription by default (opt-in enables it) and still blocks consecutive 678ms on_demand calls when transcripts arrive", async () => {
+  it("GeminiLiveDuplexSession omits main-dialogue inputAudioTranscription by default (guarded by N1 without transcripts) and applies R1-R4 when opt-in transcription is enabled", async () => {
+    const defaultSockets: MockTransport[] = [];
+    const defaultEvents: NativeVoiceDuplexEvent[] = [];
+    const defaultSession = new GeminiLiveDuplexSession(
+      () => {
+        const mock = createMockTransport();
+        defaultSockets.push(mock);
+        return mock.transport;
+      },
+      {
+        url: "wss://example.invalid/gemini",
+        headers: {},
+        model: "gemini-live-2.5-flash-native-audio",
+        voice: "Aoede",
+        now: () => new Date("2026-12-29T05:00:00Z"),
+      },
+    );
+    defaultSession.onEvent((event) => defaultEvents.push(event));
+
+    try {
+      const connecting = defaultSession.connect();
+      const socket = defaultSockets[0]!;
+      socket.open();
+      const setupFrame = socket.sent[0] as {
+        setup?: { inputAudioTranscription?: unknown };
+      };
+      expect(setupFrame.setup?.inputAudioTranscription).toBeUndefined();
+      expect(defaultSession.supportsInputTranscript).toBe(false);
+      socket.message({ setupComplete: { sessionId: "fixed-gemini-default" } });
+      await connecting;
+
+      // Without requesting transcription, the mock emits NO inputTranscription.
+      socket.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "call_default_unasked",
+              name: "prepare_booking",
+              args: ON_DEMAND_BOOKING_ARGS,
+            },
+          ],
+        },
+      });
+      expect(
+        defaultEvents.filter((e) => e.kind === "tool_proposal"),
+      ).toHaveLength(0);
+      const defaultReplies = socket.sent.filter(
+        (frame) => "toolResponse" in frame,
+      );
+      expect(defaultReplies).toHaveLength(1);
+      expect(
+        (
+          defaultReplies[0]!.toolResponse as {
+            functionResponses: Array<{
+              id: string;
+              name: string;
+              response: Record<string, unknown>;
+            }>;
+          }
+        ).functionResponses[0]!.response,
+      ).toMatchObject({
+        tool: "prepare_booking",
+        outcome: "needs_input",
+        retryable: true,
+        data: {
+          clarification_required: true,
+          reason: "timing_mode_mismatch",
+          requested_mode: "on_demand",
+          clarification_count: 1,
+          escalation_recommended: false,
+          action_required: TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
+        },
+      });
+    } finally {
+      defaultSession.terminate();
+    }
+
+    // Opt-in transcription enables main-dialogue inputAudioTranscription and R1-R4 (N5).
     const sockets: MockTransport[] = [];
     const events: NativeVoiceDuplexEvent[] = [];
     const session = new GeminiLiveDuplexSession(
@@ -77,6 +154,7 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229 run-36 regression (fixed dual
         model: "gemini-live-2.5-flash-native-audio",
         voice: "Aoede",
         now: () => new Date("2026-12-29T05:00:00Z"),
+        enableMainDialogueInputTranscription: true,
       },
     );
     session.onEvent((event) => events.push(event));
@@ -89,44 +167,11 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229 run-36 regression (fixed dual
       const setupFrame = socket.sent[0] as {
         setup?: { inputAudioTranscription?: unknown };
       };
-      expect(setupFrame.setup?.inputAudioTranscription).toBeUndefined();
+      expect(setupFrame.setup?.inputAudioTranscription).toEqual({});
       expect(session.supportsInputTranscript).toBe(false);
 
-      socket.message({ setupComplete: { sessionId: "fixed-gemini-1" } });
+      socket.message({ setupComplete: { sessionId: "fixed-gemini-opt-in" } });
       await connecting;
-
-      // Also verify opt-in flag still enables main-dialogue inputAudioTranscription.
-      const optInSockets: MockTransport[] = [];
-      const optInSession = new GeminiLiveDuplexSession(
-        () => {
-          const mock = createMockTransport();
-          optInSockets.push(mock);
-          return mock.transport;
-        },
-        {
-          url: "wss://example.invalid/gemini",
-          headers: {},
-          model: "gemini-live-2.5-flash-native-audio",
-          voice: "Aoede",
-          now: () => new Date("2026-12-29T05:00:00Z"),
-          enableMainDialogueInputTranscription: true,
-        },
-      );
-      try {
-        const optInConnecting = optInSession.connect();
-        const optInSocket = optInSockets[0]!;
-        optInSocket.open();
-        const optInSetup = optInSocket.sent[0] as {
-          setup?: { inputAudioTranscription?: unknown };
-        };
-        expect(optInSetup.setup?.inputAudioTranscription).toEqual({});
-        optInSocket.message({
-          setupComplete: { sessionId: "fixed-gemini-opt-in" },
-        });
-        await optInConnecting;
-      } finally {
-        optInSession.terminate();
-      }
 
       // Caller says they want a reservation for tomorrow morning at 6:30.
       socket.message({

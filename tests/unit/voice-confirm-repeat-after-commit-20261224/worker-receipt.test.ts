@@ -1,6 +1,9 @@
 // The worker half: the first yes is stored, its reply is lost, and the caller
 // answers again. Real bridge, route, Gemini session, recovery and executor.
-import type { VoiceToolExecutionResult } from "@drts/contracts";
+import type {
+  VoiceAgentToolCall,
+  VoiceToolExecutionResult,
+} from "@drts/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   openAiAnswer,
@@ -40,14 +43,59 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+/** Prepares a tool request. For default no-transcript Gemini on_demand
+ * bookings, verifies N1 blocks with zero proposal/execution first, plays
+ * non-empty model question audio, waits for a real new caller utterance, and
+ * retries with the same valid locations. */
+async function prepare(
+  backend: ReturnType<typeof storingApi>,
+  name: VoiceAgentToolCall["name"],
+  args: object,
+): Promise<VoiceToolExecutionResult> {
+  const outputsBefore = outputs().length;
+  const preparedBefore = backend.answered.prepared;
+  const callsBefore = backend.calls.length;
+  call.tool(name, args);
+  await call.caller(500);
+  const first = outputs()[outputsBefore];
+  expect(first).toBeDefined();
+  if (name !== "prepare_booking") return first!;
+
+  expect(first).toMatchObject({
+    tool: "prepare_booking",
+    outcome: "needs_input",
+    data: { reason: "timing_mode_mismatch" },
+  });
+  expect(first!.data).not.toHaveProperty("proposal_ref");
+  expect(backend.answered.prepared).toBe(preparedBefore);
+  expect(backend.calls).toHaveLength(callsBefore);
+
+  call.speak(400);
+  await call.caller(500);
+  await call.caller(300, 2_000);
+  await call.caller(400);
+
+  const retryIndex = outputs().length;
+  call.tool(name, args);
+  await call.caller(500);
+  const retry = outputs()[retryIndex];
+  expect(retry).toBeDefined();
+  return retry!;
+}
+
 /** The model has prepared a request, and its summary was played. */
 async function start(backend: ReturnType<typeof storingApi>, effect?: Effect) {
   call = await startCall(backend.api);
   call.model = "mute";
   const [name, args] = PREPARE[effect ?? "create_booking"];
-  call.tool(name, args);
-  await call.caller(500);
-  call.present();
+  const prepared = await prepare(backend, name, args);
+  expect(prepared.outcome).toBe("ok");
+  expect(typeof prepared.data.proposal_ref).toBe("string");
+  expect(prepared.data.proposal_ref).toBe(PROPOSAL);
+  expect(backend.answered.prepared).toBe(1);
+  call.tool("present_confirmation", {
+    proposal_ref: prepared.data.proposal_ref as string,
+  });
   await call.caller(4_000);
   expect(call.readbacks()).toEqual(["completed"]);
 }
@@ -151,9 +199,8 @@ it.each(["confirm", "reject", "correct"] as const)(
     ]);
     expect(backend.calls.at(-1)!.context.sourceUtteranceRefs).toEqual([]);
     // The worker still knows the task, so the same trip is not prepared again.
-    call.tool(...PREPARE.create_booking);
-    await call.caller(500);
-    expect(outputs().at(-1)).toMatchObject({
+    const duplicate = await prepare(backend, ...PREPARE.create_booking);
+    expect(duplicate).toMatchObject({
       outcome: "rejected",
       suggested_next_actions: ["get_operation_status"],
       data: { operation_ref: "op_1" },
