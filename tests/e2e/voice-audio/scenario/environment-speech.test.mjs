@@ -899,10 +899,15 @@ test("a refusal counts only as the reply of the formal API to that very request"
 test("a reply counts only for the request that it names itself", () => {
   const { allowed_error_codes: allowed } = fixtureFor(CASE).reproducible_inputs;
   const [code] = allowed;
-  const own = `execution#answer-4000`;
-  const STORED = [
-    ...["booking_ref", "effect", "operation_ref", "receipt_status"],
-  ];
+  const own = "execution#answer-4000";
+  const STORED = ["booking_ref", "effect", "operation_ref", "receipt_status"];
+  /** Both events without these fields. */
+  const lacking = (events, ...keys) =>
+    events.map((event) =>
+      Object.fromEntries(
+        Object.entries(event).filter(([key]) => !keys.includes(key)),
+      ),
+    );
   const confirm = (reply, change) =>
     answer("confirm", 4_000, refused(code, { ...change, reply }));
   const unclear = (reply, change) =>
@@ -925,13 +930,10 @@ test("a reply counts only for the request that it names itself", () => {
         `${of.name}: a refusal without data, but ${inspect(fields)}`,
         of({ fields }, refused(code)),
       ]),
-      [
-        `${of.name}: nobody knows what the reply said`,
-        of().map(({ reply: _, ...event }) => event),
-      ],
+      [`${of.name}: nobody knows what the reply said`, lacking(of(), "reply")],
       [
         `${of.name}: the request names no execution`,
-        of().map(({ executionIdHash: _, ...event }) => event),
+        lacking(of(), "executionIdHash"),
       ],
       [
         `${of.name}: only the request names another execution`,
@@ -1041,21 +1043,14 @@ test("a reply counts only for the request that it names itself", () => {
     // Nobody replied, so only what was asked for counts.
     [
       "a lost reply to a confirmation",
-      confirm().map(
-        ({
-          reply: _,
-          status: __,
-          apiOutcome: ___,
-          errorCode: ____,
-          ...event
-        }) => event,
-      ),
+      lacking(confirm(), "reply", "status", "apiOutcome", "errorCode"),
       CHANGED,
     ],
     [
       "a lost reply to a reading tool",
-      reading({}, { outcome: "failed" }).map(
-        ({ reply: _, status: __, apiOutcome: ___, ...event }) => event,
+      lacking(
+        reading({}, { outcome: "failed" }),
+        ...["reply", "status", "apiOutcome"],
       ),
       [],
     ],
