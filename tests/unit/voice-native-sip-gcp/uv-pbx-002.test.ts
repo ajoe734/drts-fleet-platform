@@ -32172,6 +32172,8 @@ describe("paired carrier media start phase", () => {
             "it was the end of one on another PBX",
             "it was the end of an earlier one",
             "he entered Stasis again after that",
+            "it did not say when it sent his StasisStart",
+            "it did not say when it sent that end",
           ] as const
         ).map((but) => ({ paired, type, but })),
       ),
@@ -32198,9 +32200,10 @@ describe("paired carrier media start phase", () => {
             channel: end,
             cause: 16,
             asterisk_id: but.endsWith("another PBX") ? "node-2" : "node-1",
-            timestamp: f.nextIso(1),
+            ...(!but.endsWith("that end") && { timestamp: f.nextIso(1) }),
           });
           if (but.startsWith("he entered")) inbound.timestamp = f.nextIso(1);
+          if (but.endsWith("his StasisStart")) delete inbound.timestamp;
           pbx.held.set("chan-1", timedOrNot(channel, times.answer));
           await f.fireAri({
             ...inbound,
