@@ -23,8 +23,12 @@ appId: com.cctechsupport.drts.passenger
     id: app-retry-start
 - extendedWaitUntil:
     visible:
-      id: booking-current-fare
+      id: booking-origin-query
     timeout: 15000
+- assertVisible:
+    id: booking-destination-query
+- assertNotVisible:
+    id: booking-acknowledge-fees
 - assertNotVisible:
     id: app-start-error
 - assertNotVisible:
