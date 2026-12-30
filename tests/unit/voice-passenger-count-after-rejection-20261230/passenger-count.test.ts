@@ -126,6 +126,55 @@ describe("a passenger-count correction on the same route", () => {
     },
   );
 
+  it.each([
+    ["reject", "reject"],
+    ["correct", "correct"],
+    ["reject", "unclear"],
+    ["correct", "unclear"],
+  ] as const)(
+    "keeps %s when the main session repeats %s after the answer was recorded",
+    (decision, repeat) => {
+      const f = draft();
+      f.present();
+      f.answer(decision);
+      f.record(
+        {
+          name: "respond_to_confirmation",
+          args: { proposal_ref, decision: repeat },
+        },
+        "repeat",
+        {},
+        { outcome: "rejected", error_code: "CONFIRMATION_NOT_ARMED" },
+      );
+      expect(f.check()).toBeUndefined();
+      expect(f.check(1)).toMatchObject(blocked);
+    },
+  );
+
+  it.each([
+    { outcome: "rejected", error_code: "OPERATION_PENDING" },
+    { outcome: "pending" },
+    { outcome: "unavailable" },
+  ] as const)(
+    "blocks a correction after an inconclusive repeat %j",
+    (result) => {
+      const f = draft();
+      f.present();
+      f.answer("correct");
+      expect(f.check()).toBeUndefined();
+      f.record(
+        {
+          name: "respond_to_confirmation",
+          args: { proposal_ref, decision: "correct" },
+        },
+        "repeat",
+        {},
+        result,
+      );
+      expect(f.check()).toMatchObject(blocked);
+    },
+  );
+
   it("allows omission of the original task reference while keeping the rest of the request", () => {
     const f = draft(
       {},
@@ -152,6 +201,11 @@ describe("a passenger-count correction on the same route", () => {
     ["wrong tool", {}, { tool: "present_confirmation" }],
     ["pending", {}, { outcome: "pending" }],
     ["refused", {}, { outcome: "rejected" }],
+    [
+      "not armed without an earlier decision",
+      {},
+      { outcome: "rejected", error_code: "CONFIRMATION_NOT_ARMED", data: {} },
+    ],
     ["unavailable", {}, { outcome: "unavailable" }],
   ] as const)(
     "requires a matching decision, refusing %s",

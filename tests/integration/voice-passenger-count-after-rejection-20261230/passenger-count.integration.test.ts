@@ -144,9 +144,13 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
       };
     }
 
-    it.each(["reject", "correct"] as const)(
-      "after %s sends just the new count and plays version 2 without creating an order",
-      async (decision) => {
+    it.each([
+      { decision: "reject", repeat: false },
+      { decision: "correct", repeat: false },
+      { decision: "correct", repeat: true },
+    ] as const)(
+      "after $decision (main session repeats answer: $repeat) sends just the new count and plays version 2 without creating an order",
+      async ({ decision, repeat }) => {
         const { sid, callId } = await h.seedSession();
         await h
           .read()
@@ -248,6 +252,17 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             name: "respond_to_confirmation",
             args: { decision, proposal_ref: original },
           });
+          if (repeat) {
+            const before = dispatched.length;
+            const args = { decision, proposal_ref: original };
+            expect(await tool("respond_to_confirmation", args)).toMatchObject({
+              outcome: "rejected",
+              error_code: "CONFIRMATION_NOT_ARMED",
+            });
+            expect(dispatched.slice(before)).toEqual([
+              { name: "respond_to_confirmation", args },
+            ]);
+          }
           expect(
             (
               await h
