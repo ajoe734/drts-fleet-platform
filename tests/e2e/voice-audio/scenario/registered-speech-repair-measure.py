@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import warnings
 
 HERE = Path(__file__).resolve().parent
@@ -92,12 +93,47 @@ def check_originals(directory, plan):
         raise SystemExit("baseline_changed")
 
 
+def measure_overlay(options, recognisers, plan, item, path, row, manifest, revision):
+    """L01's first turn is mixed by the UA. Keep this separate from the dry score."""
+    # Only base classes for importing the offline mixer, just as in the
+    # trigger-execution tests. No endpoint, sound device or SIP session.
+    sys.modules["pjsua2"] = SimpleNamespace(Call=object, AudioMediaPort=object)
+    import ua_caller as ua
+
+    noise, = [entry["transcoded"] for entry in manifest
+              if entry["source_type"] == "noise_overlay"
+              and entry["partition"] == "dev_tuning"
+              and entry["case_id"] == row["case_id"] and entry["turn_id"] == row["turn_id"]]
+    src = (speech.CORPUS / item["transcoded"]["location"]
+           if "original" in item else path.with_suffix(".ulaw"))
+    mixed = ua.mix(
+        ua.load_clip({"path": src, "sha256": row["pcmu_sha256"]}),
+        [ua.load_clip({"path": speech.CORPUS / noise["location"], "sha256": noise["sha256"]})],
+    )
+    stem = options.overlay_out / row["attempt_id"]
+    wav, ulaw = Path(f"{stem}.wav"), Path(f"{stem}.ulaw")
+    ua.write_wav(wav, mixed)
+    subprocess.run(["node", speech.CORPUS / "wav.mjs", wav, ulaw], check=True, timeout=60)
+    heard, _ = speech.measure(recognisers, ulaw.read_bytes(), {**item, "rules": plan["rules"]}, True)
+    with open(f"{stem}.json", "x", encoding="utf-8") as file:
+        json.dump({
+            "diagnostic_only": True, "source_commit": revision,
+            "turn_id": row["turn_id"], "criterion_sha256": row["criterion_sha256"],
+            "speech_pcmu": row["pcmu_sha256"], "noise_pcmu": noise["sha256"],
+            "wav_sha256": speech.digest(wav), "pcmu_sha256": speech.digest(ulaw),
+            "measurements": heard,
+        }, file, ensure_ascii=False, indent=2)
+    print("overlay", row["attempt_id"], speech.digest(ulaw), flush=True)
+
+
 def main():
     cache = Path.home() / ".cache/drts-voice-001"
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--out", type=Path, help="new private evidence directory")
     mode.add_argument("--replay", type=Path, help="existing record directory")
+    parser.add_argument("--turn", action="append", help="restrict replay to a turn, repeatable")
+    parser.add_argument("--overlay-out", type=Path, help="also measure L01's mix during replay")
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--wheel", type=Path, required=True)
     parser.add_argument("--paraformer", type=Path, required=True)
@@ -105,7 +141,7 @@ def main():
     parser.add_argument("--sense-voice", type=Path, default=cache / "sense-voice")
     options = parser.parse_args()
     for name, path in vars(options).items():
-        if path is not None:
+        if isinstance(path, Path):
             setattr(options, name, path.resolve())
     os.umask(0o077)
     os.environ.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
@@ -115,18 +151,29 @@ def main():
     directory = options.out or options.replay
     reserve(directory.parent)
     plan = json.loads(subprocess.check_output(["node", REPAIR, "--plan"], timeout=90))
+    turns = {item["turn"]["turn_id"] for item in plan["originals"]}
+    if options.out and (options.turn or options.overlay_out):
+        parser.error("--turn and --overlay-out are for replay only")
+    selected = set(options.turn or turns)
+    if not selected <= turns or (options.overlay_out and "utt_l01_01" not in selected):
+        parser.error("unknown turn or missing L01 for overlay")
     print("checkout", revision, "plan", speech.digest(REPAIR), flush=True)
     speech.pin(options.wheel, plan["runtime"].split()[-1])
     for file, expected in speech.PINS.items():
         speech.pin((options.cli if "/" in file else options.kokoro) / file, expected)
     if options.out:
         directory.mkdir(mode=0o700)
+    if options.overlay_out:
+        reserve(options.overlay_out.parent)
+        options.overlay_out.mkdir(mode=0o700)
     manifest = json.loads((speech.CORPUS / "manifest.json").read_bytes())["utterances"]
     with tempfile.TemporaryDirectory(dir=directory.parent, prefix="asr-") as tmp:
         work = Path(tmp)
         recognisers = speech.load_recognisers(options, plan["engines"], work)
         for group in ("originals", "candidates"):
             for item in plan[group]:
+                if item["turn"]["turn_id"] not in selected:
+                    continue
                 reserve(directory)
                 if options.replay:
                     path = directory / (item["record"]["attempt_id"] + ".json")
@@ -137,6 +184,8 @@ def main():
                         speech.pin(path.with_suffix(".ulaw"), row["pcmu_sha256"])
                     if not speech.replay(recognisers, manifest, path, work):
                         raise SystemExit("transcript_mismatch")
+                    if options.overlay_out and row["turn_id"] == "utt_l01_01":
+                        measure_overlay(options, recognisers, plan, item, path, row, manifest, revision)
                 else:
                     record_one(options, recognisers, work, plan, item, revision)
             if options.out and group == "originals":
