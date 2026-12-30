@@ -106,21 +106,25 @@ const isEmptyRefusal = ({ outcome, apiOutcome, errorCode, reply }, allowed) =>
  * then shows neither a change nor a refusal. A request that nobody replied to
  * is judged by what it asked for.
  */
-function isInDoubt({ started, completed }, allowed) {
+function isInDoubt({ started, completed }, { recorded, allowed }) {
   const { status, reply, outcome, apiOutcome, errorCode } = completed;
   if (reply === undefined && !isAccepted(status)) return false;
   if (!isOwnReply({ started, completed })) return true;
   if (allowed.includes(errorCode)) return !isEmptyRefusal(completed, allowed);
   const { name, confirmationDecision: decision } = started;
+  if (name !== ANSWER || !HARMLESS.has(decision) || isStored(completed))
+    return false;
+  // One that the API did not take is a failure of its own, and says no more.
+  if (["failed", "denied"].includes(outcome))
+    return !isDeepStrictEqual(reply.fields, []);
+  const isPresented = ({ presentedProposal: shown }) =>
+    agree(["proposalIdHash", "confirmationIdHash"], shown, reply);
   return (
-    name === ANSWER &&
-    HARMLESS.has(decision) &&
-    !["failed", "denied"].includes(outcome) &&
-    !isStored(completed) &&
-    (apiOutcome !== "ok" ||
-      reply.decisionStatus !== HARMLESS.get(decision) ||
-      !agree(["proposalIdHash"], started, reply) ||
-      !isDeepStrictEqual(reply.fields, LEFT_OPEN_FIELDS))
+    apiOutcome !== "ok" ||
+    reply.decisionStatus !== HARMLESS.get(decision) ||
+    reply.proposalIdHash !== started.proposalIdHash ||
+    !recorded.some(isPresented) ||
+    !isDeepStrictEqual(reply.fields, LEFT_OPEN_FIELDS)
   );
 }
 
@@ -219,7 +223,7 @@ export function environmentFindings({ found, ...call }) {
   // one from before the sound. A request whose reply is in doubt shows neither
   // that something was changed nor that nothing was.
   const doubtful = toolCalls(recorded)
-    .filter((each) => isInDoubt(each, allowed))
+    .filter((each) => isInDoubt(each, record))
     .flatMap((each) => Object.values(each));
   if (doubtful.length) reasons.push(SOUND_REASONS.REPLY);
   if (

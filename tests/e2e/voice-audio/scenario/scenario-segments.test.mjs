@@ -7338,14 +7338,16 @@ test("what the assistant makes of the sound is judged by what was changed", asyn
           IN_DOUBT,
         ]),
     ),
-    ...[{ decision_status: "accepted" }, { proposal_ref: "p2" }].map(
-      (change) => [
-        `an unclear answer is taken as ${inspect(change)}`,
-        (h) =>
-          h.decide("p1", "unclear", { decision_status: "unclear", ...change }),
-        IN_DOUBT,
-      ],
-    ),
+    ...[
+      { decision_status: "accepted" },
+      { proposal_ref: "p2" },
+      { confirmation_id: "confirmation-other" },
+    ].map((change) => [
+      `an unclear answer is taken as ${inspect(change)}`,
+      (h) =>
+        h.decide("p1", "unclear", { decision_status: "unclear", ...change }),
+      IN_DOUBT,
+    ]),
     [
       "an unclear answer is taken, and an order is there",
       (h) =>

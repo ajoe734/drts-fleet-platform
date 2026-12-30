@@ -158,8 +158,8 @@ function bytesOf(audio) {
  * @param scenario The call to make, for a case that describes more than one.
  * @param cancellation `{ bookingRef, hearsReadback }` of such a call. It names
  * the order this call may cancel, and judges whether the heard recordings hold
- * the whole readback. It gets their bytes, not their files. Without both, the caller's answer is never played. See
- * scenario-segments.md.
+ * the whole readback. It gets their bytes, not their files. Without both, the
+ * caller's answer is never played. See scenario-segments.md.
  * @param hearsReadback The same judgement in a call whose one clip answers
  * nothing (VA-C06). Without it that clip is never played.
  */
@@ -1298,8 +1298,11 @@ export function createCallSource({
 
   /** What a tool reply says of itself. None of it is taken from the request. */
   function replyOf({ tool, correlation_ref: ref, outcome, data }) {
-    const { decision_status: decisionStatus, proposal_ref: proposal } =
-      data ?? {};
+    const {
+      decision_status: decisionStatus,
+      proposal_ref: proposal,
+      confirmation_id: confirmationId,
+    } = data ?? {};
     const isAnswer = decisionStatus !== undefined;
     const fields = fieldsOf(data);
     return {
@@ -1309,6 +1312,9 @@ export function createCallSource({
         decisionStatus,
         ...(present(proposal) && {
           proposalIdHash: hashId("proposal", proposal),
+        }),
+        ...(present(confirmationId) && {
+          confirmationIdHash: hashId("confirmation", confirmationId),
         }),
       }),
       // A reply that says nothing was done must not name anything that was.

@@ -320,13 +320,14 @@ VA-C06 要驗證的是：回讀之後的旁人聲、對家人說的話和引述�
 - 回覆寫明的工具或執行編號與請求不同，或沒有寫。
 - 回 `ok` 卻帶錯誤碼，或沒有 `data`。
 - 以上述兩個錯誤碼拒絕，卻帶有任何內容，例如 `receipt_status` 或 `operation_ref`。
-- `unclear`、`reject`、`correct` 的回覆沒有寫明同一提案與對應的 `decision_status`，或帶有 `confirmation_id`、`decision_status`、`proposal_ref` 以外的欄位。只看請求寫的決定，不能證明 API 照著做。
+- `unclear`、`reject`、`correct` 的回覆沒有寫明同一提案、先前呈報過的確認編號與對應的 `decision_status`，或帶有 `confirmation_id`、`decision_status`、`proposal_ref` 以外的欄位。只看請求寫的決定，不能證明 API 照著做。
+- `unclear`、`reject`、`correct` 被拒絕，`data` 卻不是空的。
 
 這個原因適用於通話中的每一個工具，不論在聲音之前或之後。同一筆請求不再另報異動，但其他事件顯示有收據、決定或已存的作業時照常回報。完全沒有收到回覆的 `confirm` 仍算異動。
 
 結果另有四個欄位：
 
-- `source` 並列測試錄音、回讀與聲音的起迄時刻，以及聲音結束後又觀察了多久。有任何原因不符時為 `null`。
+- `source` 並列測試錄音、回讀與聲音的起迄時刻，以及聲音結束後又觀察了多久。`scenario.reasons` 有任何一項時為 `null`。
 - `actual_speaker` 一律為 `null`。測試知道自己播了哪一段，但不知道助理把它聽成誰。
 - `formal_status` 一律為 `not_run`。
 - `missing_evidence` 列出原案的五項關鍵證據與獨立回執。這個模組沒有接收它們的參數，所以離線結果不可能改變前兩個欄位。

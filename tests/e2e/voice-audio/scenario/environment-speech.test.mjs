@@ -110,6 +110,7 @@ const answer = (decision, atMs, { reply, ...completed } = {}, started) =>
         ...(completed.apiOutcome === undefined && {
           decisionStatus: LEFT_OPEN[decision],
           proposalIdHash: OFFER.proposalIdHash,
+          confirmationIdHash: OFFER.confirmationIdHash,
           fields: ANSWERED,
         }),
         ...reply,
@@ -365,6 +366,8 @@ test("a sound counts only after the whole readback of the same open offer", () =
         );
         return call;
       })(),
+      // The answer after it then speaks of a readback that nobody knows.
+      [SOUND_REASONS.REPLY, ...UNREAD],
     ],
     [
       "the offer awaits no reply",
@@ -977,6 +980,19 @@ test("a reply counts only for the request that it names itself", () => {
         `${decision} was taken for the offer ${proposalIdHash}`,
         answer(decision, 4_000, { reply: { proposalIdHash } }),
       ]),
+      ...["confirmation#2", undefined, null, ""].map((confirmationIdHash) => [
+        `${decision} was taken for the readback ${confirmationIdHash}`,
+        answer(decision, 4_000, { reply: { confirmationIdHash } }),
+      ]),
+      ...[ANSWERED, STORED, undefined].map((fields) => [
+        `${decision} was refused with some error, and has ${fields}`,
+        answer(decision, 4_000, refused("OTHER_ERROR", { reply: { fields } })),
+      ]),
+      [
+        `${decision} was refused with some error`,
+        answer(decision, 4_000, refused("OTHER_ERROR")),
+        [],
+      ],
       [
         `${decision}, and an operation is stored`,
         answer(decision, 4_000, {
