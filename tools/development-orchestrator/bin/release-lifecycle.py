@@ -106,7 +106,9 @@ def pointer_moves(manifest: dict, audit_log: Path, pointer: Path) -> tuple[list[
     if not pointer_as_recorded(manifest, pointer):
         return [], math.inf
     try:
-        lines = audit_log.read_text(encoding="utf-8").splitlines()
+        # Prune records make up nearly all of this file, and it is large.
+        with audit_log.open("rb") as audit:
+            lines = [line for line in audit if b'"activate"' in line]
     except OSError:
         lines = []
     moves: list[tuple[float, str]] = []
@@ -114,7 +116,7 @@ def pointer_moves(manifest: dict, audit_log: Path, pointer: Path) -> tuple[list[
     since = timestamp(activated_at)
     for line in reversed(lines):
         try:
-            entry = json.loads(line) if '"activate"' in line else {}
+            entry = json.loads(line)
             if entry.get("mode") != "activate":
                 continue
             if (entry["release"], entry.get("activated_at")) != (release, activated_at):
@@ -159,47 +161,48 @@ def created_at(releases: list[Path]) -> dict[str, float]:
     return {release.name: float(stamp) for release, stamp in zip(releases, times)}
 
 
-def entries_named_by(process: Path, releases_dir: Path, names: re.Pattern) -> set[str]:
+def entries_named_by(process: str, releases_dir: Path, names: re.Pattern) -> set[str]:
     """Entries of the releases directory a process runs from, holds open or was given.
 
-    The kernel reports the working directory and open files as full paths.
-    Arguments and environment come as they were typed, so relative ones are
-    looked up from the working directory and from the shell's idea of it.
+    The kernel reports the working directory, open files and loaded libraries as
+    full paths. Arguments and environment come as they were typed, so relative
+    ones are looked up from the working directory.
     """
-    given, seen = [], []
-    for entry in ("cmdline", "environ"):
+    raw = {}
+    for entry in ("cmdline", "environ", "maps"):
         try:
-            given.append((process / entry).read_bytes().split(b"\0"))
+            with open(f"{process}/{entry}", "rb") as file:
+                raw[entry] = file.read()
         except OSError:
-            given.append([])
-    arguments, environment = given
-    links = [process / "cwd", process / "exe"]
+            raw[entry] = b""
+    links = {}
     try:
-        links.extend((process / "fd").iterdir())
+        opened = [f"fd/{number}" for number in os.listdir(f"{process}/fd")]
     except OSError:
-        pass
-    for link in links:
+        opened = []
+    for entry in ("cwd", "exe", *opened):
         try:
-            seen.append(os.fsencode(os.readlink(link)))
+            links[entry] = os.fsencode(os.readlink(f"{process}/{entry}"))
         except OSError:
-            seen.append(b"")
-    bases = [seen[0] or b"/", *(item[4:] for item in environment if item.startswith(b"PWD=/"))]
-    try:
-        # A set, because a library is mapped several times over.
-        seen.extend({line[line.index(b"/"):] for line in (process / "maps").read_bytes().splitlines() if b"/" in line})
-    except OSError:
-        pass
-    wanted = os.fsencode(releases_dir)
+            pass
+    texts = {text for text in links.values() if names.search(text)}
+    # Nearly every process is done here.
+    if not texts and not any(names.search(text) for text in raw.values()):
+        return set()
+    texts.update(raw["cmdline"].split(b"\0"), (item.partition(b"=")[2] for item in raw["environ"].split(b"\0")))
+    texts.update(line[line.index(b"/"):] for line in raw["maps"].splitlines() if b"/" in line)
+    directory = links.get("cwd", b"/")
+    wanted = os.path.realpath(os.fsencode(releases_dir))
 
     found = set()
-    for text in {*seen, *arguments, *(item.partition(b"=")[2] for item in environment)}:
+    for text in texts:
         for match in names.finditer(text):
             before = text[:match.start()]
             # The text may be the path itself, or hold it: an option, a list, a script.
-            directories = {re.split(rb"""[\s'"=:;,()<>|&]""", before[-PATH_MAX:])[-1]}
+            leading = {re.split(rb"""[\s'"=:;,()<>|&]""", before[-PATH_MAX:])[-1]}
             if len(before) < PATH_MAX:
-                directories.add(before)
-            paths = {os.path.join(base, directory) for base in bases for directory in directories}
+                leading.add(before)
+            paths = [os.path.join(directory, path) for path in leading]
             if any(os.path.realpath(path) == wanted for path in paths):
                 found.add(os.fsdecode(match[0]))
             elif (re.fullmatch(rb"(?:[^\s/][^\s]*/)?releases/|(?:\./)?", before) and text[match.end():match.end() + 1] == b"/"
@@ -234,16 +237,14 @@ def releases_in_use(args: argparse.Namespace, manifest: dict) -> set[str]:
     created = created_at(releases)
     booted = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
     used: set[str] = set()
-    for process in Path("/proc").iterdir():
-        if not process.name.isdigit():
-            continue
+    for process in (f"/proc/{entry}" for entry in os.listdir("/proc") if entry.isdigit()):
         found = entries_named_by(process, args.releases_dir, names)
         used |= found - pointers
         if not found & pointers:
             continue
         try:
             # Counted from the end of the name, which may hold spaces itself.
-            ticks = int((process / "stat").read_bytes().rpartition(b")")[2].split()[19])
+            ticks = int(Path(process, "stat").read_bytes().rpartition(b")")[2].split()[19])
         except (IndexError, OSError):
             continue  # It has just ended.
         started = booted + ticks / os.sysconf("SC_CLK_TCK")
@@ -370,7 +371,7 @@ def checkout_state(release: Path) -> tuple[str, str] | None:
         raise RuntimeError(f"release cannot be read by git: {release.name}: {(head.stderr or changes.stderr).strip()}")
     missing = [line for line in changes.stdout.splitlines() if "D" in line[:2]]
     if missing:
-        raise RuntimeError(f"release is missing {len(missing)} of its files: {release.name}")
+        raise RuntimeError(f"release is missing {len(missing)} of its files, restore them first: {release.name}")
     return head.stdout.strip(), changes.stdout
 
 
@@ -404,9 +405,12 @@ def select_release(args, target, *, verified, expected=None, checkout=None):
         # The caller looked before waiting; a prune may have held the lock.
         if not target.is_dir():
             raise RuntimeError(f"release was removed before it could be selected: {target.name}")
-        found = checkout_state(target)
-        if checkout is not None and found != checkout:
-            raise RuntimeError(f"release changed before it could be selected: {target.name}")
+        # Not for the way back to the release that ran until just now: a
+        # supervisor that is stopped has to get its old release again.
+        if verified or checkout is not None:
+            found = checkout_state(target)
+            if checkout is not None and found != checkout:
+                raise RuntimeError(f"release changed before it could be selected: {target.name}")
         manifest = load_manifest(args.manifest)
         old_active = manifest.get("active")
         pointer = args.releases_dir / POINTER_NAME
