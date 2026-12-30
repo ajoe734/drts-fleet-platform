@@ -1,29 +1,36 @@
-name: Verify signed passenger iPhone preview
+name: Verify passenger retry with isolated simulator data
+
 on:
   workflow_dispatch:
     inputs:
       platform:
-        type: choice
         required: true
-        options: [ios]
-        default: ios
+        type: choice
+        options: [android, ios]
       profile:
-        type: choice
         required: true
-        options: [configured-preview]
-        default: configured-preview
+        type: choice
+        options: [preview, preview-simulator, configured-preview, production]
+
 permissions:
   contents: read
 
 jobs:
-  verify:
+  launch:
     if: inputs.platform == 'ios' && inputs.profile == 'configured-preview'
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 55
+    env:
+      EAS_BUILD_PROFILE: ${{ inputs.profile }}
+      EXPO_PUBLIC_PASSENGER_MODE: ${{ inputs.profile == 'preview-simulator' && 'demo' || 'configured' }}
+      EXPO_PUBLIC_PASSENGER_API_BASE_URL: https://127.0.0.1:39443
+      EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI: drtspassenger://oauth/callback
+      EXPO_NO_TELEMETRY: '1'
+      RCT_NO_LAUNCH_PACKAGER: '1'
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: b32f8951b0670b90ec3676458d1637665cafc094
+          fetch-depth: 3
           persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
@@ -31,99 +38,104 @@ jobs:
           run_install: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-      - run: pnpm --filter '@drts/passenger-app...' install --frozen-lockfile --ignore-scripts
-      - name: Verify the finished device archive
-        working-directory: apps/passenger-app
-        shell: bash
-        env:
-          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-          PASSENGER_APP_EAS_PROJECT_ID: ${{ vars.PASSENGER_APP_EAS_PROJECT_ID }}
-          EXPO_NO_TELEMETRY: '1'
-          EXPECTED_BUILD: '9'
-          EXPECTED_SHA256: 'cab1fe793e372eeef77e80cb8fba24b4ca791bd710eb0b9bd0ee5f18ef60f98e'
-          EXPECTED_BUNDLE: com.cctechsupport.drts.passenger
-          EXPECTED_VERSION: '0.1.0'
+          node-version: 22.23.2
+          cache: pnpm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Resolve the preview bundle inputs
         run: |
           set -euo pipefail
-          umask 077
-          [[ "$EXPECTED_BUILD" =~ ^[0-9]+$ && "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          export SIGNED_SOURCE="$(git rev-parse HEAD)"
-          private="$(mktemp -d "$RUNNER_TEMP/passenger-signature.XXXXXX")"
-          trap 'rm -rf "$private"' EXIT
-          if ! npx --yes eas-cli@21.4.0 build:list --platform ios --distribution internal \
-            --status finished --build-profile configured-preview --git-commit-hash "$SIGNED_SOURCE" \
-            --app-identifier "$EXPECTED_BUNDLE" --app-version "$EXPECTED_VERSION" --app-build-version "$EXPECTED_BUILD" \
-            --json --non-interactive > "$private/builds.json" 2>/dev/null; then
-            echo '::error::Unable to look up the requested finished build.'
-            exit 1
-          fi
-          archive_url="$(jq -er '
-            map(select(.platform == "IOS" and .distribution == "INTERNAL" and .status == "FINISHED" and
-                .isForIosSimulator == false and .buildProfile == "configured-preview" and
-                .gitCommitHash == env.SIGNED_SOURCE and .appVersion == env.EXPECTED_VERSION and
-                (.appBuildVersion | tostring) == env.EXPECTED_BUILD))
-            | select(length == 1) | .[0].artifacts | (.applicationArchiveUrl // .buildUrl)
-            | select(startswith("https://"))' "$private/builds.json" 2>/dev/null)"
-          curl --proto '=https' --proto-redir '=https' --location --fail --silent --retry 2 --max-time 180 \
-            --output "$private/passenger.ipa" "$archive_url"
-          unset archive_url EXPO_TOKEN
-          cd "$private"
-          digest="$(shasum -a 256 passenger.ipa | cut -d' ' -f1)"
-          [[ "$digest" == "$EXPECTED_SHA256" ]] || { echo '::error::IPA digest mismatch.'; exit 1; }
-          ditto -x -k passenger.ipa extracted >/dev/null 2>&1
-          shopt -s nullglob
-          apps=(extracted/Payload/*.app)
-          [[ "${#apps[@]}" -eq 1 ]]
-          app="${apps[0]}"
-          codesign --verify --deep --strict -R='anchor apple generic' "$app" >/dev/null 2>&1 || {
-            echo '::error::Apple device code-signature verification failed.'
-            exit 1
-          }
-          codesign -d --entitlements :- "$app" > signed.plist 2>/dev/null
-          codesign -d --extract-certificates "$app" >/dev/null 2>&1
-          security cms -D -i "$app/embedded.mobileprovision" > profile.plist 2>/dev/null
-          python3 - "$app" <<'PY'
-          import json
-          import os
-          import plistlib
-          import sys
-          from datetime import datetime, timezone
-          from pathlib import Path
-
-          def plist(path):
-              with open(path, "rb") as stream:
-                  return plistlib.load(stream)
-
-          info = plist(Path(sys.argv[1]) / "Info.plist")
-          signed = plist("signed.plist")
-          profile = plist("profile.plist")
-          bundle = os.environ["EXPECTED_BUNDLE"]
-          build = os.environ["EXPECTED_BUILD"]
-          version = os.environ["EXPECTED_VERSION"]
-          if (info.get("CFBundleIdentifier"), info.get("CFBundleVersion"), info.get("CFBundleShortVersionString")) != (bundle, build, version):
-              sys.exit("Unexpected iPhone bundle identifier or version.")
-          if "iPhoneOS" not in info.get("CFBundleSupportedPlatforms", []):
-              sys.exit("Unexpected target platform.")
-          now = datetime.now(timezone.utc).replace(tzinfo=None)
-          devices = profile.get("ProvisionedDevices")
-          if not (profile["CreationDate"] <= now < profile["ExpirationDate"] and isinstance(devices, list) and any(isinstance(d, str) and d.strip() for d in devices)):
-              sys.exit("A currently valid device provisioning profile is required.")
-          allowed_ids = [f"{prefix}.{bundle}" for prefix in profile.get("ApplicationIdentifierPrefix", [])]
-          app_identity = signed.get("application-identifier")
-          if app_identity not in allowed_ids or app_identity != profile["Entitlements"].get("application-identifier"):
-              sys.exit("The profile does not match the signed application identity.")
-          if Path("codesign0").read_bytes() not in profile.get("DeveloperCertificates", []):
-              sys.exit("The signature is not covered by the embedded profile.")
-          receipt = dict(source=os.environ["SIGNED_SOURCE"], platform="ios", profile="configured-preview",
-                         bundleId=bundle, appVersion=version, buildNumber=build, sha256=os.environ["EXPECTED_SHA256"],
-                         verifiedAt=datetime.now(timezone.utc).isoformat(), appleCodeSignatureVerified=True,
-                         embeddedProfileCurrentlyValid=True, provisionedDevicesPresent=True, signingLeafMatchesProfile=True)
-          (Path(os.environ["RUNNER_TEMP"]) / "passenger-signature-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
-          PY
+          source=b32f8951b0670b90ec3676458d1637665cafc094
+          git diff --exit-code "$source" -- apps/passenger-app packages/passenger-client packages/contracts packages/ui-tokens pnpm-lock.yaml
+          printf 'Signed iPhone source %s\n' "$source"
+          node apps/passenger-app/scripts/check-build-connection.mjs
+          pnpm install --frozen-lockfile --ignore-scripts
+          bash tests/e2e/pax-native-ios-preview/make-fixture-tls.sh "$RUNNER_TEMP/fixture-tls"
+      - name: Prepare the iOS app without a development server
+        working-directory: apps/passenger-app
+        run: |
+          set -euo pipefail
+          pnpm exec expo prebuild --platform ios --no-install
+          cd ios
+          printf 'export NODE_BINARY=%q\n' "$(command -v node)" > .xcode.env.local
+          pod install
+      - name: Compile the iPhone simulator app
+        timeout-minutes: 40
+        working-directory: apps/passenger-app/ios
+        run: |
+          set -euo pipefail
+          workspace="$(find . -maxdepth 1 -name '*.xcworkspace' -print -quit)"
+          project="$(find . -maxdepth 1 -name '*.xcodeproj' -print -quit)"
+          scheme="$(xcodebuild -list -json -project "$project" | jq -er '.project.schemes[0]')"
+          xcodebuild -workspace "$workspace" -scheme "$scheme" \
+            -configuration Release -destination 'generic/platform=iOS Simulator' ARCHS=arm64 \
+            -derivedDataPath "$RUNNER_TEMP/passenger-derived-data" \
+            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- \
+            -jobs 3 -quiet build
+      - name: Install the app on an iPhone simulator
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          sim_id="$(xcrun simctl list devices available -j | jq -er '
+            [.devices[][] | select(.isAvailable and (.name | startswith("iPhone")))]
+            | (map(select(.name == "iPhone 16")) + .)[0].udid
+          ')"
+          printf 'PASSENGER_SIMULATOR_ID=%s\n' "$sim_id" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/passenger-screens"
+          xcrun simctl boot "$sim_id"
+          xcrun simctl bootstatus "$sim_id" -b
+          xcrun simctl ui "$sim_id" appearance light
+          xcrun simctl keychain "$sim_id" add-root-cert "$RUNNER_TEMP/fixture-tls/ca.pem"
+          xcrun simctl list devices available | grep -E -- '^-- iOS |iPhone 16 \(' | cut -d'(' -f1
+          app="$(find "$RUNNER_TEMP/passenger-derived-data/Build/Products/Release-iphonesimulator" \
+            -maxdepth 1 -name '*.app' -print -quit)"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" == com.cctechsupport.drts.passenger ]]
+          test -s "$app/main.jsbundle"
+          codesign --verify "$app"
+          xcrun simctl install "$sim_id" "$app"
+      - name: Verify passenger screens on iPhone
+        timeout-minutes: 14
+        env:
+          MAESTRO_CLI_NO_ANALYTICS: '1'
+          MAESTRO_DRIVER_STARTUP_TIMEOUT: '300000'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 \
+            --output passenger-maestro.zip \
+            https://github.com/mobile-dev-inc/Maestro/releases/download/cli-2.13.0/maestro.zip
+          printf '%s  %s\n' ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff passenger-maestro.zip |
+            shasum -a 256 -c -
+          unzip -q passenger-maestro.zip -d passenger-maestro
+          screen_output="$RUNNER_TEMP/passenger-screens"
+          cd "$GITHUB_WORKSPACE"
+          testdir="$GITHUB_WORKSPACE/tests/e2e/pax-native-ios-preview"
+          flow="$testdir/ios-retry-flow.yml"
+          node --import tsx "$testdir/fixture.mts" "$RUNNER_TEMP/fixture-tls" &
+          pid=$!
+          trap 'kill "$pid" || true; wait "$pid" || true' EXIT
+          curl --cacert "$RUNNER_TEMP/fixture-tls/ca.pem" --retry 5 --retry-connrefused \
+            --fail --silent --show-error --max-time 10 "$EXPO_PUBLIC_PASSENGER_API_BASE_URL/api/passenger-app/auth/providers" |
+            jq -e '.data.providers|index("email")'
+          cd "$screen_output"
+          "$RUNNER_TEMP/passenger-maestro/maestro/bin/maestro" --device "$PASSENGER_SIMULATOR_ID" \
+            test --test-output-dir "$screen_output" --debug-output "$screen_output" "$flow"
+      - name: Capture the final frame for troubleshooting
+        if: always() && env.PASSENGER_SIMULATOR_ID != ''
+        run: |
+          mkdir -p "$RUNNER_TEMP/passenger-screens"
+          xcrun simctl io "$PASSENGER_SIMULATOR_ID" screenshot "$RUNNER_TEMP/passenger-screens/last-frame.png" || true
+      - name: Check for Keychain identity errors
+        if: failure() && env.PASSENGER_SIMULATOR_ID != ''
+        run: |
+          xcrun simctl spawn "$PASSENGER_SIMULATOR_ID" log show --last 5m --style compact \
+            --predicate '(process == "securityd" OR process == "SpringBoard" OR process == "runningboardd") AND (eventMessage CONTAINS "-34018" OR eventMessage CONTAINS[c] "com.cctechsupport.drts.passenger" OR eventMessage CONTAINS[c] "entitlement")' | tail -n 30
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: passenger-ios-signature-verification
-          path: ${{ runner.temp }}/passenger-signature-receipt.json
-          if-no-files-found: error
+          name: passenger-ios-retry
+          path: ${{ runner.temp }}/passenger-screens/**/*.png
+          if-no-files-found: ignore
           retention-days: 7
