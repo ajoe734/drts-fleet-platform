@@ -205,18 +205,28 @@ const chargeShape = shape({
   geoUsdMicros: nat,
 });
 
+// Partial readings can only raise the amount retained on refusal. A missing
+// or malformed field cannot offset a charge, nor prove a zero settlement.
+const amount = (value) =>
+  Number.isSafeInteger(value) && value > 0 ? value : 0;
+const sumRows = (rows, cost) =>
+  Array.isArray(rows) ? rows.reduce((sum, row) => sum + cost(row), 0) : 0;
+
 function caseCost(row) {
-  const { jobCpuUsdMicros, jobMemoryUsdMicros, ttsUsdMicros, geoUsdMicros } =
-    row;
-  let cost = jobCpuUsdMicros + jobMemoryUsdMicros + ttsUsdMicros + geoUsdMicros;
-  for (const item of row.connections)
-    cost +=
-      item.audioInputUsdMicros +
-      item.audioOutputUsdMicros +
-      item.textInputUsdMicros +
-      item.textOutputUsdMicros;
-  nat(cost, "cost");
-  return cost;
+  return (
+    amount(row?.jobCpuUsdMicros) +
+    amount(row?.jobMemoryUsdMicros) +
+    amount(row?.ttsUsdMicros) +
+    amount(row?.geoUsdMicros) +
+    sumRows(
+      row?.connections,
+      (item) =>
+        amount(item?.audioInputUsdMicros) +
+        amount(item?.audioOutputUsdMicros) +
+        amount(item?.textInputUsdMicros) +
+        amount(item?.textOutputUsdMicros),
+    )
+  );
 }
 
 function checkCase(row, record, artifacts, { runId, attempt, jobId }) {
@@ -275,12 +285,14 @@ function checkCase(row, record, artifacts, { runId, attempt, jobId }) {
   );
 }
 
-// The independently pinned final bill is separate from the bundle and from
-// the v1 receipt. It names the published run digest, avoiding a circular pin.
-function readCosts(control, bytes) {
-  verifyArtifactBytes(control.costReceipt, bytes);
-  const raw = Buffer.from(bytes);
-  const bill = JSON.parse(raw.toString("utf8"));
+function readReceipt(reference, bytes) {
+  verifyArtifactBytes(reference, bytes);
+  return JSON.parse(Buffer.from(bytes).toString("utf8"));
+}
+
+// The cost source pins the bytes independently. Only a canonical, fully
+// bound bill can settle, even if its amount was already visible.
+function checkBill(control, bytes, bill) {
   const { cases, billedUsdMicros } = bill;
   nat(billedUsdMicros, "billed");
   const expected = {
@@ -295,8 +307,7 @@ function readCosts(control, bytes) {
     billedUsdMicros,
     cases,
   };
-  need(raw.equals(manifestBytes(expected)));
-  return bill;
+  need(Buffer.from(bytes).equals(manifestBytes(expected)));
 }
 
 // One incomplete source must not hide an overrun reported by another.
@@ -309,19 +320,28 @@ function reading(read) {
   }
 }
 
-// validateBundle rejects an overrun with no COST_BUDGET failure marker.
-// Retain that observed amount even if both external receipts are missing.
-function readUsage(bundle, pins) {
-  try {
-    return validateBundle(bundle, pins);
-  } catch (error) {
-    if (error.code !== "cost_ceiling_exceeded") return null;
-    const billedUsdMicros = bundle.cases.reduce(
-      (sum, row) => sum + (row.execution?.observed.usage?.billedUsdMicros ?? 0),
-      0,
-    );
-    return { billedUsdMicros, budgetExceeded: true, budgetVerified: false };
-  }
+function readCosts(control, evidence) {
+  const bill = reading(() =>
+    readReceipt(control.costReceipt, evidence.costBytes),
+  );
+  const total = sumRows(bill?.cases, caseCost);
+  const usage = reading(() =>
+    sumRows(evidence.source.bundle.cases, (row) =>
+      amount(row?.execution?.observed?.usage?.billedUsdMicros),
+    ),
+  );
+  const record = reading(() => evidence.record.settledUsdMicros);
+  const receipt = reading(() =>
+    readReceipt(evidence.record.settlementReceipt, evidence.receiptBytes),
+  );
+  const reported = Math.max(
+    amount(bill?.billedUsdMicros),
+    total,
+    usage ?? 0,
+    amount(record),
+    amount(receipt?.settledUsdMicros),
+  );
+  return { bill, total, reported };
 }
 
 /**
@@ -329,19 +349,37 @@ function readUsage(bundle, pins) {
  * function never writes a ledger, generates a pin, or releases a reservation.
  */
 export async function verifyD2Settlement(control, evidence, pin) {
+  const locked = reading(() => structuredClone(control));
+  const snapshot = reading(() => structuredClone(evidence));
+  // Even an unclonable input may contain a readable overrun. Only the
+  // snapshots can pass the checks below, never the diagnostic fallback.
+  const { bill, total, reported } = readCosts(
+    locked ?? control,
+    snapshot ?? evidence,
+  );
   let originalConclusion = null;
   let hold = policy.perRunUsdMicros;
-  let reported = 0;
   let reason = "invalid_control";
   try {
-    positive(control.holdUsdMicros, "hold");
-    hold = control.holdUsdMicros;
-    conclusion(control.uploadControl.conclusion, "conclusion");
-    originalConclusion = control.uploadControl.conclusion;
-    const locked = structuredClone(control);
     const approved = preflightApprovedD2(locked.request, locked.preflight);
-    if (approved.ok) hold = Math.max(hold, approved.holdUsdMicros);
-    const snapshot = structuredClone(evidence);
+    if (approved.ok) hold = approved.holdUsdMicros;
+    else if (
+      reading(() => {
+        positive(locked.holdUsdMicros, "hold");
+        verifyArtifactBytes(
+          locked.budgetReservation,
+          manifestBytes(reservation(locked)),
+        );
+        return true;
+      })
+    )
+      hold = locked.holdUsdMicros;
+    const { uploadControl } = locked;
+    conclusion(uploadControl.conclusion, "conclusion");
+    originalConclusion = uploadControl.conclusion;
+    controlShape(locked, "control");
+    evidenceShape(snapshot, "evidence");
+    const independent = structuredClone(pin);
     const {
       run,
       job,
@@ -352,45 +390,28 @@ export async function verifyD2Settlement(control, evidence, pin) {
       record,
       receiptBytes,
     } = snapshot;
-    const independent = structuredClone(pin);
-    const { uploadControl } = locked;
     const bundle = source?.bundle;
-    const bill = reading(() => readCosts(locked, costBytes));
-    const summary = readUsage(bundle, uploadControl.pins);
-    const total = reading(() => {
-      list(chargeShape, 1)(bill.cases, "charges");
-      const cost = bill.cases.reduce((sum, row) => sum + caseCost(row), 0);
-      nat(cost, "total");
-      return cost;
-    });
-    reported = Math.max(
-      summary?.billedUsdMicros ?? 0,
-      bill?.billedUsdMicros ?? 0,
-      total ?? 0,
-      Number.isSafeInteger(record?.settledUsdMicros)
-        ? record.settledUsdMicros
-        : 0,
-    );
 
-    controlShape(locked, "control");
-    evidenceShape(snapshot, "evidence");
     reason = "github_mismatch";
     need(githubMatches(locked, run, job));
     reason = "approval_mismatch";
     checkApproval(locked, approved, bundle, artifacts);
 
     reason = "usage_unverified";
+    const summary = validateBundle(bundle, uploadControl.pins);
     need(
-      summary?.evidenceClass === LIVE &&
+      summary.evidenceClass === LIVE &&
         summary.runSha256 === uploadControl.runSha256 &&
         summary.casesWithUnverifiedUsage === 0 &&
         summary.budgetVerified &&
         !summary.budgetExceeded,
     );
     reason = "cost_receipt_unverified";
-    need(bill);
+    checkBill(locked, costBytes, bill);
     reason = "charges_unverified";
-    need(total !== null && bill.cases.length === bundle.cases.length);
+    list(chargeShape, 1)(bill.cases, "charges");
+    nat(total, "total");
+    need(bill.cases.length === bundle.cases.length);
     for (const [i, row] of bill.cases.entries())
       checkCase(row, bundle.cases[i], artifacts, locked);
     need(total === bill.billedUsdMicros && total === summary.billedUsdMicros);
