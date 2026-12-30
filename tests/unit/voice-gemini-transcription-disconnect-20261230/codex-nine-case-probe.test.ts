@@ -3365,4 +3365,475 @@ describe("Round 6 Codex regressions: N3 route-level in-flight reject/correct (ma
       c.route.close();
     }
   });
+
+  const makeWave24kBase64 = (sampleCount: number, amplitude = 6500): string => {
+    const pcm = new Int16Array(sampleCount);
+    for (let i = 0; i < sampleCount; i += 1) {
+      pcm[i] = Math.round(
+        amplitude * Math.sin((2 * Math.PI * 331 * i) / 24000),
+      );
+    }
+    return Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength).toString(
+      "base64",
+    );
+  };
+
+  const makeLowAmplitude24kBase64 = (sampleCount: number, value = 2): string =>
+    Buffer.from(
+      Int16Array.from({ length: sampleCount }, () => value).buffer,
+    ).toString("base64");
+
+  describe("Round 8 Codex regressions: route-level PCM remainder isolation & 65-batch confirmation map", () => {
+    it.each(
+      [false, true].flatMap((pairedPlayout) =>
+        [481, 482, 1024, 4096].map((sampleCount) => ({
+          pairedPlayout,
+          sampleCount,
+        })),
+      ),
+    )(
+      "Finding 1 (route, pairedPlayout=$pairedPlayout): $sampleCount stale pre-ask PCM samples cannot unlock on post-ask silence",
+      async ({ pairedPlayout, sampleCount }) => {
+        const c = createProbeCall(
+          `r8-stale-${pairedPlayout ? "paired" : "std"}-${sampleCount}`,
+        );
+        try {
+          if (pairedPlayout) c.media.startPairedPlayout("ulaw", () => true);
+          await c.flushAsync();
+          c.sendModelAudio(makeWave24kBase64(sampleCount), false);
+          await c.flushAsync(60);
+          c.sendToolCall("ask");
+          await c.flushAsync(60);
+          expect(c.responseFor("ask")).toMatchObject({
+            outcome: "needs_input",
+            data: { reason: "timing_mode_mismatch" },
+          });
+          c.sendModelAudio(MODEL_20MS_SILENT_PCM, true);
+          await c.flushAsync(180);
+          for (let i = 0; i < 12; i += 1) {
+            c.route.handleInboundAudio(SPEECH_FRAME);
+            await c.flushAsync(20);
+          }
+          for (let i = 0; i < 40; i += 1) {
+            c.route.handleInboundAudio(SILENCE_FRAME);
+            await c.flushAsync(20);
+          }
+          c.sendToolCall("now");
+          await c.flushAsync();
+          expect(c.responseFor("now")).toMatchObject({
+            outcome: "needs_input",
+            data: { reason: "timing_mode_mismatch" },
+          });
+          expect(c.stats().proposals).toBe(0);
+          expect(c.stats().executions).toBe(0);
+        } finally {
+          c.route.close();
+        }
+      },
+    );
+
+    it.each([false, true])(
+      "Finding 1 controls (route, pairedPlayout=%s): aligned/ended/silent stay blocked, real audio unlocks once",
+      async (pairedPlayout) => {
+        for (const variant of [
+          { name: "aligned480", data: makeWave24kBase64(480), end: false },
+          { name: "ended481", data: makeWave24kBase64(481), end: true },
+          {
+            name: "silent481",
+            data: makeLowAmplitude24kBase64(481, 0),
+            end: false,
+          },
+        ]) {
+          const c = createProbeCall(
+            `r8-ctrl-${pairedPlayout ? "p" : "s"}-${variant.name}`,
+          );
+          try {
+            if (pairedPlayout) c.media.startPairedPlayout("ulaw", () => true);
+            await c.flushAsync();
+            c.sendModelAudio(variant.data, variant.end);
+            await c.flushAsync(60);
+            c.sendToolCall("ask");
+            await c.flushAsync(60);
+            c.sendModelAudio(MODEL_20MS_SILENT_PCM, true);
+            await c.flushAsync(180);
+            c.sendSpeech(12);
+            c.sendSilence(40);
+            c.sendToolCall("now");
+            await c.flushAsync();
+            expect(c.responseFor("now")).toMatchObject({
+              outcome: "needs_input",
+            });
+            expect(c.stats().proposals).toBe(0);
+            expect(c.stats().executions).toBe(0);
+          } finally {
+            c.route.close();
+          }
+        }
+
+        const cReal = createProbeCall(`r8-real-${pairedPlayout ? "p" : "s"}`);
+        try {
+          if (pairedPlayout) cReal.media.startPairedPlayout("ulaw", () => true);
+          await cReal.flushAsync();
+          cReal.sendModelAudio(makeWave24kBase64(481), false);
+          await cReal.flushAsync(60);
+          cReal.sendToolCall("ask");
+          await cReal.flushAsync(60);
+          cReal.sendModelAudio(makeWave24kBase64(480), true);
+          await cReal.flushAsync(180);
+          cReal.sendSpeech(12);
+          cReal.sendSilence(40);
+          cReal.sendToolCall("now");
+          await cReal.flushAsync();
+          cReal.sendToolCall("retry");
+          await cReal.flushAsync();
+          expect(cReal.responseFor("now")).toMatchObject({ outcome: "ok" });
+          expect(cReal.responseFor("retry")).toMatchObject({
+            outcome: "needs_input",
+          });
+          expect(cReal.stats().proposals).toBe(1);
+          expect(cReal.stats().executions).toBe(1);
+        } finally {
+          cReal.route.close();
+        }
+      },
+    );
+
+    it.each([false, true])(
+      "Finding 1 (route, pairedPlayout=%s): low-amp post-ask audio, MEDIA_XOFF, same-message, scheduled, and re-ask stay blocked",
+      async (pairedPlayout) => {
+        // Low-amplitude post-ask audio after stale remainder.
+        const cLow = createProbeCall(`r8-low-${pairedPlayout ? "p" : "s"}`);
+        try {
+          if (pairedPlayout) cLow.media.startPairedPlayout("ulaw", () => true);
+          await cLow.flushAsync();
+          cLow.sendModelAudio(makeWave24kBase64(481), false);
+          await cLow.flushAsync(60);
+          cLow.sendToolCall("ask");
+          await cLow.flushAsync(60);
+          cLow.sendModelAudio(makeLowAmplitude24kBase64(480, 2), true);
+          await cLow.flushAsync(180);
+          cLow.sendSpeech(12);
+          cLow.sendSilence(40);
+          cLow.sendToolCall("now");
+          await cLow.flushAsync();
+          expect(cLow.responseFor("now")).toMatchObject({
+            outcome: "needs_input",
+          });
+          expect(cLow.stats().proposals).toBe(0);
+          expect(cLow.stats().executions).toBe(0);
+        } finally {
+          cLow.route.close();
+        }
+
+        // MEDIA_XOFF with stale pre-ask remainder.
+        const cXoff = createProbeCall(`r8-xoff-${pairedPlayout ? "p" : "s"}`);
+        try {
+          if (pairedPlayout) cXoff.media.startPairedPlayout("ulaw", () => true);
+          await cXoff.flushAsync();
+          cXoff.carrier.receive("MEDIA_XOFF");
+          cXoff.sendModelAudio(makeWave24kBase64(481), false);
+          await cXoff.flushAsync(60);
+          cXoff.sendToolCall("ask");
+          await cXoff.flushAsync(60);
+          cXoff.sendModelAudio(MODEL_20MS_SILENT_PCM, true);
+          cXoff.carrier.receive("MEDIA_XON");
+          await cXoff.flushAsync(180);
+          cXoff.sendSpeech(12);
+          cXoff.sendSilence(40);
+          cXoff.sendToolCall("now");
+          await cXoff.flushAsync();
+          expect(cXoff.responseFor("now")).toMatchObject({
+            outcome: "needs_input",
+          });
+          expect(cXoff.stats().proposals).toBe(0);
+          expect(cXoff.stats().executions).toBe(0);
+        } finally {
+          cXoff.route.close();
+        }
+
+        // Legitimate post-ask split chunks queued behind MEDIA_XOFF unlock once.
+        const cXoffOk = createProbeCall(
+          `r8-xoff-ok-${pairedPlayout ? "p" : "s"}`,
+        );
+        try {
+          if (pairedPlayout) {
+            cXoffOk.media.startPairedPlayout("ulaw", () => true);
+          }
+          await cXoffOk.flushAsync();
+          cXoffOk.sendToolCall("ask");
+          await cXoffOk.flushAsync(60);
+          cXoffOk.carrier.receive("MEDIA_XOFF");
+          cXoffOk.sendModelAudio(
+            Buffer.from(Int16Array.of(6500, 6500).buffer).toString("base64"),
+            false,
+          );
+          cXoffOk.sendModelAudio(
+            Buffer.from(Int16Array.of(6500).buffer).toString("base64"),
+            false,
+          );
+          cXoffOk.sendModelAudio(MODEL_20MS_SILENT_PCM, true);
+          cXoffOk.carrier.receive("MEDIA_XON");
+          await cXoffOk.flushAsync(180);
+          cXoffOk.sendSpeech(12);
+          cXoffOk.sendSilence(40);
+          cXoffOk.sendToolCall("now");
+          await cXoffOk.flushAsync();
+          expect(cXoffOk.responseFor("now")).toMatchObject({ outcome: "ok" });
+          expect(cXoffOk.stats().proposals).toBe(1);
+          expect(cXoffOk.stats().executions).toBe(1);
+        } finally {
+          cXoffOk.route.close();
+        }
+
+        // Same-message stale audio + ask.
+        const cSame = createProbeCall(`r8-same-${pairedPlayout ? "p" : "s"}`);
+        try {
+          if (pairedPlayout) cSame.media.startPairedPlayout("ulaw", () => true);
+          await cSame.flushAsync();
+          cSame.primary.message({
+            toolCall: {
+              functionCalls: [
+                { id: "ask", name: "prepare_booking", args: ON_DEMAND_ARGS },
+              ],
+            },
+            serverContent: {
+              modelTurn: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: "audio/pcm;rate=24000",
+                      data: makeWave24kBase64(481),
+                    },
+                  },
+                ],
+              },
+            },
+          });
+          await cSame.flushAsync(60);
+          expect(cSame.responseFor("ask")).toMatchObject({
+            outcome: "needs_input",
+          });
+          cSame.sendModelAudio(MODEL_20MS_SILENT_PCM, true);
+          await cSame.flushAsync(180);
+          cSame.sendSpeech(12);
+          cSame.sendSilence(40);
+          cSame.sendToolCall("now");
+          await cSame.flushAsync();
+          expect(cSame.responseFor("now")).toMatchObject({
+            outcome: "needs_input",
+          });
+          expect(cSame.stats().proposals).toBe(0);
+          expect(cSame.stats().executions).toBe(0);
+        } finally {
+          cSame.route.close();
+        }
+
+        // Interleaved scheduled + re-ask with stale remainder.
+        const cReask = createProbeCall(`r8-reask-${pairedPlayout ? "p" : "s"}`);
+        try {
+          if (pairedPlayout) {
+            cReask.media.startPairedPlayout("ulaw", () => true);
+          }
+          await cReask.flushAsync();
+          cReask.sendToolCall("ask1");
+          await cReask.flushAsync(40);
+          cReask.sendModelAudio(makeWave24kBase64(481), false);
+          await cReask.flushAsync(40);
+          cReask.sendToolCall("ask2");
+          await cReask.flushAsync(40);
+          cReask.sendModelAudio(MODEL_20MS_SILENT_PCM, true);
+          await cReask.flushAsync(180);
+          cReask.sendSpeech(12);
+          cReask.sendSilence(40);
+          cReask.sendToolCall("now");
+          await cReask.flushAsync();
+          expect(cReask.responseFor("ask1")).toMatchObject({
+            data: { clarification_count: 1 },
+          });
+          expect(cReask.responseFor("ask2")).toMatchObject({
+            data: { clarification_count: 2 },
+          });
+          expect(cReask.responseFor("now")).toMatchObject({
+            outcome: "needs_input",
+            data: { clarification_count: 2 },
+          });
+          expect(cReask.stats().proposals).toBe(0);
+          expect(cReask.stats().executions).toBe(0);
+        } finally {
+          cReask.route.close();
+        }
+      },
+    );
+
+    it.each(["reject", "correct"] as const)(
+      "Finding 1 (confirmation route, %s): stale wave(481) before batch [decision, ask] stays blocked on post-decision silence",
+      async (decision) => {
+        const c = await startArmedScheduledNoPriorAsk(
+          `r8-conf-stale-${decision}`,
+          0,
+        );
+        try {
+          c.sendCall("old_ask", "prepare_booking", ON_DEMAND_ARGS);
+          await c.flushAsync(20);
+          c.primary.message({
+            serverContent: {
+              modelTurn: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: "audio/pcm;rate=24000",
+                      data: makeWave24kBase64(481),
+                    },
+                  },
+                ],
+              },
+            },
+          });
+          await c.flushAsync(20);
+          c.sendBatch([
+            {
+              id: "resp",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_one", decision },
+            },
+            { id: "new_ask", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ]);
+          await c.flushAsync(60);
+          expect(c.responseFor("new_ask")).toMatchObject({
+            outcome: "needs_input",
+            data: { reason: "timing_mode_mismatch" },
+          });
+          c.sendModelAudio(MODEL_20MS_SILENT_PCM);
+          await c.flushAsync(180);
+          c.sendSpeech(12);
+          c.sendSilence(40);
+          c.sendCall("now", "prepare_booking", ON_DEMAND_ARGS);
+          await c.flushAsync();
+          expect(c.responseFor("now")).toMatchObject({
+            outcome: "needs_input",
+            data: { reason: "timing_mode_mismatch" },
+          });
+          expect(c.onDemandProposals()).toHaveLength(0);
+          expect(c.onDemandExecutions()).toHaveLength(0);
+        } finally {
+          c.route.close();
+        }
+      },
+    );
+
+    it.each(
+      ([1, 64, 65] as const).flatMap((count) =>
+        (["reject", "correct"] as const).map((decision) => ({
+          count,
+          decision,
+        })),
+      ),
+    )(
+      "Finding 2 (confirmation route, respondDelayMs=0): batch of $count $decision + ask unlocks now once and blocks retry",
+      async ({ count, decision }) => {
+        const c = await startArmedScheduledNoPriorAsk(
+          `r8-conf-batch-${count}-${decision}`,
+          0,
+        );
+        try {
+          c.sendBatch([
+            ...Array.from({ length: count }, (_, i) => ({
+              id: `r${i}`,
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_one", decision },
+            })),
+            { id: "ask", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ]);
+          await c.flushAsync(200);
+          expect(c.responseFor("ask")).toMatchObject({
+            outcome: "needs_input",
+            data: { reason: "timing_mode_mismatch" },
+          });
+          for (let i = 0; i < count; i += 1) {
+            expect(c.responseFor(`r${i}`)).toBeDefined();
+          }
+          await playPacedAudioAndCallerSpeech(c, 1);
+          c.sendCall("now", "prepare_booking", ON_DEMAND_ARGS);
+          await c.flushAsync();
+          c.sendCall("retry", "prepare_booking", ON_DEMAND_ARGS);
+          await c.flushAsync();
+          expect(c.responseFor("now")).toMatchObject({ outcome: "ok" });
+          expect(c.responseFor("retry")).toMatchObject({
+            outcome: "needs_input",
+            data: { reason: "timing_mode_mismatch" },
+          });
+          expect(c.onDemandProposals()).toHaveLength(1);
+          expect(c.onDemandExecutions()).toHaveLength(1);
+        } finally {
+          c.route.close();
+        }
+      },
+    );
+
+    it.each(
+      ([1, 64, 65] as const).flatMap((count) =>
+        (["reject", "correct"] as const).map((decision) => ({
+          count,
+          decision,
+        })),
+      ),
+    )(
+      "Finding 2 N4 (confirmation route, respondDelayMs=0): batch of $count $decision + ask2 keeps counts 1,2,3,4 with handoff at 3",
+      async ({ count, decision }) => {
+        const c = await startArmedScheduledNoPriorAsk(
+          `r8-conf-n4-${count}-${decision}`,
+          0,
+        );
+        try {
+          c.sendCall("ask1", "prepare_booking", ON_DEMAND_ARGS);
+          await c.flushAsync(20);
+          c.sendModelAudio(makeWave24kBase64(480));
+          await c.flushAsync(60);
+          c.sendSilence(10);
+          c.sendBatch([
+            ...Array.from({ length: count }, (_, i) => ({
+              id: `r${i}`,
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_one", decision },
+            })),
+            { id: "ask2", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ]);
+          await c.flushAsync(200);
+          for (let i = 0; i < count; i += 1) {
+            expect(c.responseFor(`r${i}`)).toBeDefined();
+          }
+          c.sendModelAudio(makeWave24kBase64(480));
+          await c.flushAsync(60);
+          c.sendSilence(10);
+          c.sendCall("ask3", "prepare_booking", ON_DEMAND_ARGS);
+          await c.flushAsync(20);
+          c.sendModelAudio(makeWave24kBase64(480));
+          await c.flushAsync(60);
+          c.sendSilence(10);
+          c.sendCall("ask4", "prepare_booking", ON_DEMAND_ARGS);
+          await c.flushAsync(20);
+          const responses = ["ask1", "ask2", "ask3", "ask4"].map((id) =>
+            c.responseFor(id),
+          );
+          expect(
+            responses.map(
+              (r) =>
+                (r?.data as { clarification_count: number })
+                  .clarification_count,
+            ),
+          ).toEqual([1, 2, 3, 4]);
+          expect(responses[2]).toMatchObject({
+            suggested_next_actions: ["prepare_booking", "request_handoff"],
+            data: { clarification_count: 3, escalation_recommended: true },
+          });
+          expect(responses[3]).toMatchObject({
+            suggested_next_actions: ["prepare_booking", "request_handoff"],
+            data: { clarification_count: 4, escalation_recommended: true },
+          });
+        } finally {
+          c.route.close();
+        }
+      },
+    );
+  });
 });

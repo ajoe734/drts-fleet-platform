@@ -2528,3 +2528,573 @@ describe("Round 7 Codex regressions: same-decision confirmation settlement prese
     },
   );
 });
+
+describe("Round 8 Codex regressions: PCM remainder isolation & confirmation map capacity", () => {
+  const MODEL_20MS_SILENT_PCM = Buffer.from(
+    new Int16Array(480).buffer,
+  ).toString("base64");
+
+  const makeWave24kBase64 = (sampleCount: number, amplitude = 6500): string => {
+    const pcm = new Int16Array(sampleCount);
+    for (let i = 0; i < sampleCount; i += 1) {
+      pcm[i] = Math.round(
+        amplitude * Math.sin((2 * Math.PI * 331 * i) / 24000),
+      );
+    }
+    return Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength).toString(
+      "base64",
+    );
+  };
+
+  const makeLowAmplitude24kBase64 = (sampleCount: number, value = 2): string =>
+    Buffer.from(
+      Int16Array.from({ length: sampleCount }, () => value).buffer,
+    ).toString("base64");
+
+  const makeRespondResult = (
+    status: "rejected" | "corrected" | "not_armed",
+    correlationRef = "exec_r8",
+  ): VoiceToolExecutionResult =>
+    status === "not_armed"
+      ? {
+          tool: "respond_to_confirmation",
+          outcome: "rejected",
+          error_code: "CONFIRMATION_NOT_ARMED",
+          error_message: "Confirmation is no longer armed.",
+          retryable: false,
+          correlation_ref: correlationRef,
+        }
+      : {
+          tool: "respond_to_confirmation",
+          outcome: "ok",
+          data: {
+            decision_status: status,
+            proposal_ref: "prop_one",
+            confirmation_id: "conf_first",
+          },
+          correlation_ref: correlationRef,
+        };
+
+  const sendRawModelAudio = (
+    wire: RealisticGeminiWire,
+    data: string,
+    turnComplete: boolean,
+  ) =>
+    wire.message({
+      serverContent: {
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data } }],
+        },
+        ...(turnComplete ? { turnComplete: true } : {}),
+      },
+    });
+
+  it.each([481, 482, 1024, 4096])(
+    "Finding 1 (direct): %i stale pre-ask PCM samples without turnComplete cannot unlock on post-ask silence",
+    async (sampleCount) => {
+      const rig = createGeminiSessionRig(false);
+      try {
+        const wire = await rig.connect(`gem-r8-stale-${sampleCount}`);
+        sendRawModelAudio(wire, makeWave24kBase64(sampleCount), false);
+        rig.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+        expect(
+          geminiToolResponses(wire).find((r) => r.id === "ask")?.response,
+        ).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+        sendRawModelAudio(wire, MODEL_20MS_SILENT_PCM, true);
+        rig.session.sendAudioFrame(SPEECH_FRAME);
+        rig.session.sendAudioFrame(SILENCE_FRAME);
+        rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+        expect(
+          geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+        ).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+        expect(rig.proposals()).toHaveLength(0);
+      } finally {
+        rig.session.terminate();
+      }
+    },
+  );
+
+  it.each([
+    {
+      label: "480 samples (aligned)",
+      data: () => makeWave24kBase64(480),
+      endOldTurn: false,
+    },
+    {
+      label: "481 samples with turnComplete",
+      data: () => makeWave24kBase64(481),
+      endOldTurn: true,
+    },
+    {
+      label: "all-zero 481 samples",
+      data: () => makeLowAmplitude24kBase64(481, 0),
+      endOldTurn: false,
+    },
+  ])(
+    "Finding 1 control (direct): $label stays blocked on post-ask silence",
+    async ({ data, endOldTurn }) => {
+      const rig = createGeminiSessionRig(false);
+      try {
+        const wire = await rig.connect("gem-r8-ctrl");
+        sendRawModelAudio(wire, data(), endOldTurn);
+        rig.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+        sendRawModelAudio(wire, MODEL_20MS_SILENT_PCM, true);
+        rig.session.sendAudioFrame(SPEECH_FRAME);
+        rig.session.sendAudioFrame(SILENCE_FRAME);
+        rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+        expect(
+          geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+        ).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+        expect(rig.proposals()).toHaveLength(0);
+      } finally {
+        rig.session.terminate();
+      }
+    },
+  );
+
+  it("Finding 1 (direct): genuine post-ask audio unlocks once and blocks retry", async () => {
+    const rig = createGeminiSessionRig(false);
+    try {
+      const wire = await rig.connect("gem-r8-real-audio");
+      sendRawModelAudio(wire, makeWave24kBase64(481), false);
+      rig.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+      sendRawModelAudio(wire, makeWave24kBase64(480), true);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
+      rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      rig.callTool(wire, "retry", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(1);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "retry")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("Finding 1 (direct): below-ulaw-precision post-ask audio after stale remainder stays blocked", async () => {
+    const rig = createGeminiSessionRig(false);
+    try {
+      const wire = await rig.connect("gem-r8-low-amp");
+      sendRawModelAudio(wire, makeWave24kBase64(481), false);
+      rig.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+      sendRawModelAudio(wire, makeLowAmplitude24kBase64(480, 2), true);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
+      rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+      expect(rig.proposals()).toHaveLength(0);
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("Finding 1 (direct): same-message stale audio with ask stays blocked on subsequent silence", async () => {
+    const rig = createGeminiSessionRig(false);
+    try {
+      const wire = await rig.connect("gem-r8-same-msg");
+      wire.message({
+        toolCall: {
+          functionCalls: [
+            { id: "ask", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+        serverContent: {
+          modelTurn: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: "audio/pcm;rate=24000",
+                  data: makeWave24kBase64(481),
+                },
+              },
+            ],
+          },
+        },
+      });
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "ask")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+      sendRawModelAudio(wire, MODEL_20MS_SILENT_PCM, true);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
+      rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+      expect(rig.proposals()).toHaveLength(0);
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("Finding 1 (direct): interleaved scheduled and re-ask isolate stale remainder and keep N4 count", async () => {
+    const rig = createGeminiSessionRig(false);
+    try {
+      const wire = await rig.connect("gem-r8-sched-reask");
+      sendRawModelAudio(wire, makeWave24kBase64(481), false);
+      rig.callTool(wire, "sched", "prepare_booking", SCHEDULED_ARGS);
+      rig.callTool(wire, "ask1", "prepare_booking", ON_DEMAND_ARGS);
+      sendRawModelAudio(wire, makeWave24kBase64(481), false);
+      rig.callTool(wire, "ask2", "prepare_booking", ON_DEMAND_ARGS);
+      sendRawModelAudio(wire, MODEL_20MS_SILENT_PCM, true);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
+      rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "ask1")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { clarification_count: 1 },
+      });
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "ask2")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { clarification_count: 2 },
+      });
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch", clarification_count: 2 },
+      });
+      expect(
+        rig
+          .proposals()
+          .filter(
+            (e) =>
+              e.kind === "tool_proposal" &&
+              e.proposal.name === "prepare_booking" &&
+              e.proposal.args.timing.mode === "on_demand",
+          ),
+      ).toHaveLength(0);
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("Finding 1 (direct): re-ask after real audio + stale tail stays blocked and preserves N4 counts 1, 2", async () => {
+    const rig = createGeminiSessionRig(false);
+    try {
+      const wire = await rig.connect("gem-r8-reask-n4");
+      rig.callTool(wire, "ask1", "prepare_booking", ON_DEMAND_ARGS);
+      sendRawModelAudio(wire, makeWave24kBase64(481), false);
+      rig.callTool(wire, "ask2", "prepare_booking", ON_DEMAND_ARGS);
+      sendRawModelAudio(wire, MODEL_20MS_SILENT_PCM, true);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
+      rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "ask1")?.response,
+      ).toMatchObject({ data: { clarification_count: 1 } });
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "ask2")?.response,
+      ).toMatchObject({ data: { clarification_count: 2 } });
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch", clarification_count: 2 },
+      });
+      expect(rig.proposals()).toHaveLength(0);
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("Finding 1 (direct): legitimate post-ask multi-chunk PCM downsampling unlocks once", async () => {
+    const rig = createGeminiSessionRig(false);
+    try {
+      const wire = await rig.connect("gem-r8-legit-split");
+      rig.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+      // First chunk has 1 non-zero sample (amplitude 6500 at phase pi/2 -> >0);
+      // second chunk completes the 3-sample group.
+      const singleLoud = Buffer.from(Int16Array.of(6500).buffer).toString(
+        "base64",
+      );
+      sendRawModelAudio(wire, singleLoud, false);
+      sendRawModelAudio(wire, MODEL_20MS_SILENT_PCM, true);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
+      rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      rig.callTool(wire, "retry", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(1);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "retry")?.response,
+      ).toMatchObject({ outcome: "needs_input" });
+
+      // 2 samples + 1 sample within the same question cycle.
+      rig.callTool(wire, "ask2", "prepare_booking", ON_DEMAND_ARGS);
+      sendRawModelAudio(
+        wire,
+        Buffer.from(Int16Array.of(6500, 6500).buffer).toString("base64"),
+        false,
+      );
+      sendRawModelAudio(wire, singleLoud, true);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
+      rig.callTool(wire, "now2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(2);
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  const batchCounts = [1, 63, 64, 65, 66, 200] as const;
+  const decisions = [
+    { decision: "reject", status: "rejected" },
+    { decision: "correct", status: "corrected" },
+  ] as const;
+
+  it.each(
+    batchCounts.flatMap((count) =>
+      decisions.map(({ decision, status }) => ({ count, decision, status })),
+    ),
+  )(
+    "Finding 2 (direct submitToolResult): batch of $count $decision + ask preserves ask after settling all results",
+    async ({ count, decision, status }) => {
+      const rig = createGeminiSessionRig(false);
+      try {
+        const wire = await rig.connect(`gem-r8-map-${count}-${decision}`);
+        const calls = [
+          ...Array.from({ length: count }, (_, i) => ({
+            id: `r${i}`,
+            name: "respond_to_confirmation",
+            args: { proposal_ref: "prop_one", decision },
+          })),
+          { id: "ask", name: "prepare_booking", args: ON_DEMAND_ARGS },
+        ];
+        wire.message({ toolCall: { functionCalls: calls } });
+        expect(
+          geminiToolResponses(wire).find((r) => r.id === "ask")?.response,
+        ).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+        for (let i = 0; i < count; i += 1) {
+          rig.session.submitToolResult(
+            `1:r${i}`,
+            makeRespondResult(i === 0 ? status : "not_armed", `exec_r${i}`),
+          );
+        }
+        sendRawModelAudio(wire, makeWave24kBase64(480), true);
+        rig.session.sendAudioFrame(SPEECH_FRAME);
+        rig.session.sendAudioFrame(SILENCE_FRAME);
+        wire.message({
+          toolCall: {
+            functionCalls: [
+              { id: "now", name: "prepare_booking", args: ON_DEMAND_ARGS },
+              { id: "retry", name: "prepare_booking", args: ON_DEMAND_ARGS },
+            ],
+          },
+        });
+        const onDemandProposals = rig
+          .proposals()
+          .filter(
+            (e) =>
+              e.kind === "tool_proposal" &&
+              e.proposal.name === "prepare_booking" &&
+              e.proposal.args.timing.mode === "on_demand",
+          );
+        expect(onDemandProposals).toHaveLength(1);
+        expect(onDemandProposals[0]).toMatchObject({ callId: "1:now" });
+        expect(
+          geminiToolResponses(wire).find((r) => r.id === "retry")?.response,
+        ).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+      } finally {
+        rig.session.terminate();
+      }
+    },
+  );
+
+  it("Finding 2 (direct sendToolResponse): 65 pending reject + ask preserves ask", async () => {
+    const rig = createGeminiSessionRig(false);
+    try {
+      const wire = await rig.connect("gem-r8-send-tool-resp-65");
+      const calls = [
+        ...Array.from({ length: 65 }, (_, i) => ({
+          id: `r${i}`,
+          name: "respond_to_confirmation",
+          args: { proposal_ref: "prop_one", decision: "reject" },
+        })),
+        { id: "ask", name: "prepare_booking", args: ON_DEMAND_ARGS },
+      ];
+      wire.message({ toolCall: { functionCalls: calls } });
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "ask")?.response,
+      ).toMatchObject({ outcome: "needs_input" });
+      rig.session.sendToolResponse(
+        "1:r0",
+        makeRespondResult("rejected", "exec_r0") as unknown as Record<
+          string,
+          unknown
+        >,
+      );
+      sendRawModelAudio(wire, makeWave24kBase64(480), true);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
+      rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      const onDemandProposals = rig
+        .proposals()
+        .filter(
+          (e) =>
+            e.kind === "tool_proposal" &&
+            e.proposal.name === "prepare_booking" &&
+            e.proposal.args.timing.mode === "on_demand",
+        );
+      expect(onDemandProposals).toHaveLength(1);
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it.each(
+    ([1, 64, 65] as const).flatMap((count) =>
+      decisions.map(({ decision, status }) => ({ count, decision, status })),
+    ),
+  )(
+    "Finding 2 N4 (direct): batch of $count $decision + ask2 keeps clarification counts 1,2,3,4 with handoff at 3",
+    async ({ count, decision, status }) => {
+      const rig = createGeminiSessionRig(false);
+      try {
+        const wire = await rig.connect(`gem-r8-n4-${count}-${decision}`);
+        rig.callTool(wire, "ask1", "prepare_booking", ON_DEMAND_ARGS);
+        sendRawModelAudio(wire, makeWave24kBase64(480), true);
+        rig.session.sendAudioFrame(SILENCE_FRAME);
+        wire.message({
+          toolCall: {
+            functionCalls: [
+              ...Array.from({ length: count }, (_, i) => ({
+                id: `r${i}`,
+                name: "respond_to_confirmation",
+                args: { proposal_ref: "prop_one", decision },
+              })),
+              { id: "ask2", name: "prepare_booking", args: ON_DEMAND_ARGS },
+            ],
+          },
+        });
+        for (let i = 0; i < count; i += 1) {
+          rig.session.submitToolResult(
+            `1:r${i}`,
+            makeRespondResult(i === 0 ? status : "not_armed", `exec_r${i}`),
+          );
+        }
+        sendRawModelAudio(wire, makeWave24kBase64(480), true);
+        rig.session.sendAudioFrame(SILENCE_FRAME);
+        rig.callTool(wire, "ask3", "prepare_booking", ON_DEMAND_ARGS);
+        sendRawModelAudio(wire, makeWave24kBase64(480), true);
+        rig.session.sendAudioFrame(SILENCE_FRAME);
+        rig.callTool(wire, "ask4", "prepare_booking", ON_DEMAND_ARGS);
+        const responses = ["ask1", "ask2", "ask3", "ask4"].map(
+          (id) => geminiToolResponses(wire).find((r) => r.id === id)!.response,
+        );
+        expect(
+          responses.map(
+            (r) =>
+              (r.data as { clarification_count: number }).clarification_count,
+          ),
+        ).toEqual([1, 2, 3, 4]);
+        expect(responses[2]).toMatchObject({
+          suggested_next_actions: ["prepare_booking", "request_handoff"],
+          data: {
+            clarification_count: 3,
+            escalation_recommended: true,
+            action_required: TIMING_MODE_MISMATCH_ESCALATION_ACTION,
+          },
+        });
+        expect(responses[3]).toMatchObject({
+          suggested_next_actions: ["prepare_booking", "request_handoff"],
+          data: {
+            clarification_count: 4,
+            escalation_recommended: true,
+            action_required: TIMING_MODE_MISMATCH_ESCALATION_ACTION,
+          },
+        });
+      } finally {
+        rig.session.terminate();
+      }
+    },
+  );
+
+  it("Finding 2 controls (direct): result-only confirm->rejected, new reject after ask, and reconnect still clear", async () => {
+    const rig = createGeminiSessionRig(false);
+    try {
+      const wire1 = await rig.connect("gem-r8-ctrl-clear-1");
+      // 1. Result-only confirm settling as rejected still clears.
+      rig.callTool(wire1, "c1", "respond_to_confirmation", {
+        proposal_ref: "prop_one",
+        decision: "confirm",
+      });
+      rig.callTool(wire1, "ask1", "prepare_booking", ON_DEMAND_ARGS);
+      sendRawModelAudio(wire1, makeWave24kBase64(480), true);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
+      rig.session.submitToolResult("1:c1", makeRespondResult("rejected"));
+      rig.callTool(wire1, "now1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        geminiToolResponses(wire1).find((r) => r.id === "now1")?.response,
+      ).toMatchObject({ outcome: "needs_input" });
+
+      // 2. New reject arriving after ask still clears.
+      sendRawModelAudio(wire1, makeWave24kBase64(480), true);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
+      rig.callTool(wire1, "rej2", "respond_to_confirmation", {
+        proposal_ref: "prop_one",
+        decision: "reject",
+      });
+      rig.callTool(wire1, "now2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        geminiToolResponses(wire1).find((r) => r.id === "now2")?.response,
+      ).toMatchObject({ outcome: "needs_input" });
+
+      // 3. Reconnect clears pending ask record.
+      sendRawModelAudio(wire1, makeWave24kBase64(480), true);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
+      const wire2 = await rig.reconnect("gem-r8-ctrl-clear-2");
+      rig.callTool(wire2, "now3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        geminiToolResponses(wire2).find((r) => r.id === "now3")?.response,
+      ).toMatchObject({ outcome: "needs_input" });
+      expect(
+        rig
+          .proposals()
+          .filter(
+            (e) =>
+              e.kind === "tool_proposal" &&
+              e.proposal.name === "prepare_booking",
+          ),
+      ).toHaveLength(0);
+    } finally {
+      rig.session.terminate();
+    }
+  });
+});

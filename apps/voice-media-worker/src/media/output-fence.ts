@@ -103,6 +103,7 @@ export interface OutboundAudioTransmissionWatch {
   readonly buffer: ArrayBufferLike;
   readonly byteOffset: number;
   readonly byteLength: number;
+  readonly onAdmitted?: () => void;
   readonly onTransmitted: (piece: Uint8Array) => void;
 }
 
@@ -339,6 +340,7 @@ export class VoiceMediaOutputFence {
       return false;
     }
     const trackedPlayback = playback;
+    let onObservedAdmitted: (() => void) | undefined;
     let onObservedTransmitted: ((piece: Uint8Array) => void) | undefined;
     if (bytes.byteLength > 0 && activeTransmissionWatches.length > 0) {
       const byteEnd = bytes.byteOffset + bytes.byteLength;
@@ -349,12 +351,14 @@ export class VoiceMediaOutputFence {
           bytes.byteOffset >= watch.byteOffset &&
           byteEnd <= watch.byteOffset + watch.byteLength
         ) {
+          onObservedAdmitted = watch.onAdmitted;
           onObservedTransmitted = watch.onTransmitted;
           break;
         }
       }
     }
     let settled = false;
+    let discarded = false;
     // Fires at most once, later, only if the sink reports this exact chunk
     // "queued" below -- moves its own `durationMs` out of `queuedAudioMs`
     // and into `sentAudioMs` the instant the sink confirms it actually
@@ -408,6 +412,7 @@ export class VoiceMediaOutputFence {
     const markDiscarded = () => {
       if (settled) return;
       settled = true;
+      discarded = true;
       trackedPlayback.queuedAudioMs = Math.max(
         0,
         trackedPlayback.queuedAudioMs - durationMs,
@@ -471,6 +476,7 @@ export class VoiceMediaOutputFence {
       playback.sentAudioMs += durationMs;
       onWireSettlement?.(false);
     }
+    if (!discarded) onObservedAdmitted?.();
     return true;
   }
 
