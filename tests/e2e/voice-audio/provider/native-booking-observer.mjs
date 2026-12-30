@@ -1585,12 +1585,34 @@ const READBACK_TOO_LONG_MSG_SHORTEN_STOP =
 const READBACK_TOO_LONG_MSG_HANDOFF =
   "這份確認摘要太長，無法在一次覆誦內播完，尚未建立提案。請轉人工協助。";
 
-const UNUSABLE_LOCATION_SUFFIX =
-  " Follow data.locations for each stop: send next_call.args as given, adding only what fill lists, or reuse its location_ref. Do not ask the caller to repeat a location they already gave. Ask only when status is candidate_choice_required, details_required or caller_confirmation_required. The last one means the caller turned this place down earlier in the call: select it only after they say it is right, otherwise refine with their answer.";
-const UNUSABLE_LOCATION_BASE_BOOKING =
-  "Pickup or dropoff location_ref is invalid or expired. Call resolve_location with mode=select to obtain a valid location_ref, then retry.";
-const UNUSABLE_LOCATION_BASE_CHANGE =
-  "Updated pickup or dropoff location_ref is invalid or expired. Call resolve_location with mode=select to obtain a valid location_ref, then retry.";
+function buildExpectedUnusableLocationGuidance(
+  tool,
+  locations,
+  resolveBeforeRetry,
+) {
+  const steps = Object.values(locations);
+  const hasStatus = (status) => steps.some((step) => step.status === status);
+  return [
+    "location_ref 無效或已過期。這次未產生提案，不可用原參數重試、捏造或沿用 proposal_ref，也不可呼叫 present_confirmation。",
+    resolveBeforeRetry.length > 0 &&
+      `下一步對 ${resolveBeforeRetry.join("、")} 逐一呼叫 resolve_location。照 data.locations 各自的 next_call.args 傳送，只補 fill 列出的欄位。沒有 fill 就直接執行，不要重問。`,
+    hasStatus("search_required") &&
+      "search_required 請用來電者已說的地點填入 description，先用 mode=search 重新查詢。",
+    hasStatus("candidate_choice_required") &&
+      "candidate_choice_required 請先問清楚候選地點或接送點，不要自行挑選。",
+    hasStatus("details_required") &&
+      "details_required 請先問缺少的線索，再用 mode=refine 更新。",
+    hasStatus("caller_confirmation_required") &&
+      "caller_confirmation_required 表示來電者曾否決此地，須先取得明確肯定才能選取，否則依回答用 mode=refine 修正。",
+    resolveBeforeRetry.length > 0 &&
+      "候選明確後用 mode=select，帶入最新的 candidate_ref、location_task_ref，並將 resolution_version 填入 expected_resolution_version。只用選取成功回傳的 data.location_ref。",
+    hasStatus("already_selected") &&
+      "already_selected 只用該地點在本次回應中的 location_ref。",
+    `取得所需的有效 location_ref 後才重試 ${tool}。只有成功回傳 proposal_ref 並指示確認時，才能用該值呼叫 present_confirmation。`,
+  ]
+    .filter(Boolean)
+    .join("");
+}
 
 const ALLOWED_RESOLVE_LOCATION_REASONS = new Set([
   "Live geo provider is unavailable.",
@@ -1676,7 +1698,7 @@ const isAllowedDiscriminatingQuestion = (
 };
 
 const PICKUP_TIME_OUT_OF_RANGE_RE =
-  /^上車時間 \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2}) 無法預約，須在 5 分鐘後到 30 天內。現在是台北時間 \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00。請重新詢問乘客上車的日期與時間，再用新的 pickup_at 呼叫 (?:prepare_booking|prepare_booking_change)。這不是地點或服務範圍的問題。$/u;
+  /^上車時間 \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2}) 無法預約，須在 5 分鐘後到 30 天內。現在是台北時間 (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00)。請重新詢問乘客上車的日期與時間，再用新的 pickup_at 呼叫 (prepare_booking|prepare_booking_change)。這不是地點或服務範圍的問題。$/u;
 
 const UNKNOWN_TOOL_MSG_RE =
   /^Tool does not exist\. Use only declared tools: ([a-z0-9_, ]+)\.$/u;
@@ -1828,25 +1850,19 @@ function isAllowedToolErrorMessage(resp, sensitiveTracker) {
     if (
       (resp.tool === "prepare_booking" ||
         resp.tool === "prepare_booking_change") &&
-      (resp.error_code === "LOCATION_AMBIGUOUS" ||
-        resp.error_code === "PICKUP_NOT_SERVICEABLE")
-    ) {
-      const base =
-        resp.tool === "prepare_booking"
-          ? UNUSABLE_LOCATION_BASE_BOOKING
-          : UNUSABLE_LOCATION_BASE_CHANGE;
-      const hasLocations =
-        isObject(resp.data) && Object.hasOwn(resp.data, "locations");
-      const expected = hasLocations ? `${base}${UNUSABLE_LOCATION_SUFFIX}` : base;
-      if (msg === expected) return true;
-    }
-    if (
-      (resp.tool === "prepare_booking" ||
-        resp.tool === "prepare_booking_change") &&
       resp.error_code === "PICKUP_NOT_SERVICEABLE" &&
-      PICKUP_TIME_OUT_OF_RANGE_RE.test(msg)
+      isObject(resp.data) &&
+      resp.data.reason === "pickup_time_out_of_range" &&
+      typeof resp.data.current_time === "string"
     ) {
-      return true;
+      const match = PICKUP_TIME_OUT_OF_RANGE_RE.exec(msg);
+      if (
+        match &&
+        match[1] === resp.data.current_time &&
+        match[2] === resp.tool
+      ) {
+        return true;
+      }
     }
     if (
       resp.tool === "prepare_booking_cancellation" &&
@@ -1898,6 +1914,11 @@ const ALLOWED_EVIDENCE_KEYS = new Set([
   "effectiveFrom",
   "effectiveTo",
   "facts",
+]);
+const ALLOWED_LOCATION_RECOVERY_DATA_KEYS = new Set([
+  "proposal_created",
+  "resolve_before_retry",
+  "locations",
 ]);
 const ALLOWED_LOCATION_RECOVERY_FILL_KEYS = new Set([
   "description",
@@ -1963,8 +1984,20 @@ const ALLOWED_LOCATION_RECOVERY_STEP_KEYS_BY_STATUS = new Map([
       "fill",
     ]),
   ],
-  ["select_required", new Set(["status", "label", "next_call", "fill"])],
+  ["select_required", new Set(["status", "label", "next_call"])],
 ]);
+
+const hasExactKeys = (obj, requiredKeys) => {
+  const keys = Object.keys(obj);
+  return (
+    keys.length === requiredKeys.length &&
+    requiredKeys.every((k) => Object.hasOwn(obj, k))
+  );
+};
+const stringArraysEqual = (actual, expected) =>
+  Array.isArray(actual) &&
+  actual.length === expected.length &&
+  actual.every((entry, idx) => entry === expected[idx]);
 
 const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
 const ISO_DATETIME_RE =
@@ -2698,10 +2731,16 @@ function copyLocationClues(value, sensitiveTracker) {
 function copyLocationRecoverySteps(value, sensitiveTracker) {
   if (!isObject(value)) return INVALID_FIELD;
   const keys = Object.keys(value);
-  if (keys.length === 0 || keys.length > 2) return INVALID_FIELD;
+  if (
+    !(
+      (keys.length === 1 && ALLOWED_LOCATION_FIELDS.has(keys[0])) ||
+      (keys.length === 2 && keys[0] === "pickup" && keys[1] === "dropoff")
+    )
+  ) {
+    return INVALID_FIELD;
+  }
   const out = {};
   for (const fieldKey of keys) {
-    if (!ALLOWED_LOCATION_FIELDS.has(fieldKey)) return INVALID_FIELD;
     const rawStep = value[fieldKey];
     if (!isObject(rawStep)) return INVALID_FIELD;
     const allowedStepKeys = ALLOWED_LOCATION_RECOVERY_STEP_KEYS_BY_STATUS.get(
@@ -2729,7 +2768,7 @@ function copyLocationRecoverySteps(value, sensitiveTracker) {
         return isSafePositiveInt(raw) ? raw : INVALID_FIELD;
       }
       if (key === "expires_at") {
-        return raw === null || isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+        return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
       }
       if (key === "operational_status") {
         return typeof raw === "string" &&
@@ -2870,6 +2909,123 @@ function copyLocationRecoverySteps(value, sensitiveTracker) {
       return INVALID_FIELD;
     });
     if (!step) return INVALID_FIELD;
+    if (step.status === "search_required") {
+      if (
+        !hasExactKeys(step, ["status", "next_call", "fill"]) ||
+        step.next_call.args.mode !== "search" ||
+        !hasExactKeys(step.next_call.args, ["field", "mode"]) ||
+        !stringArraysEqual(step.fill, ["description"])
+      ) {
+        return INVALID_FIELD;
+      }
+    } else if (step.status === "already_selected") {
+      if (
+        !hasExactKeys(step, [
+          "status",
+          "location_task_ref",
+          "resolution_version",
+          "location_ref",
+          "expires_at",
+        ])
+      ) {
+        return INVALID_FIELD;
+      }
+    } else if (step.status === "details_required") {
+      if (
+        !hasExactKeys(step, [
+          "status",
+          "operational_status",
+          "unresolved_constraints",
+          "next_call",
+          "fill",
+        ]) ||
+        step.next_call.args.mode !== "refine" ||
+        !hasExactKeys(step.next_call.args, [
+          "field",
+          "mode",
+          "location_task_ref",
+          "expected_resolution_version",
+        ]) ||
+        !stringArraysEqual(step.fill, ["description", "clue_updates"])
+      ) {
+        return INVALID_FIELD;
+      }
+    } else if (step.status === "candidate_choice_required") {
+      const isMultiCandidate =
+        hasExactKeys(step, ["status", "candidates", "next_call", "fill"]) &&
+        step.candidates.length >= 2 &&
+        step.next_call.args.mode === "select" &&
+        hasExactKeys(step.next_call.args, [
+          "field",
+          "mode",
+          "location_task_ref",
+          "expected_resolution_version",
+        ]) &&
+        stringArraysEqual(step.fill, ["candidate_ref"]);
+      const isMultiPickupPoint =
+        hasExactKeys(step, [
+          "status",
+          "label",
+          "pickup_point_options",
+          "next_call",
+          "fill",
+        ]) &&
+        step.pickup_point_options.length >= 2 &&
+        step.next_call.args.mode === "select" &&
+        hasExactKeys(step.next_call.args, [
+          "field",
+          "mode",
+          "location_task_ref",
+          "expected_resolution_version",
+          "candidate_ref",
+        ]) &&
+        stringArraysEqual(step.fill, ["pickup_point_ref"]);
+      if (!isMultiCandidate && !isMultiPickupPoint) {
+        return INVALID_FIELD;
+      }
+    } else if (step.status === "caller_confirmation_required") {
+      const hasPoints = Object.hasOwn(step, "pickup_point_options");
+      if (
+        !hasExactKeys(
+          step,
+          hasPoints
+            ? ["status", "candidates", "pickup_point_options", "next_call", "fill"]
+            : ["status", "candidates", "next_call", "fill"],
+        ) ||
+        step.candidates.length !== 1 ||
+        step.candidates[0].turned_down_earlier !== true ||
+        (hasPoints && step.pickup_point_options.length < 2) ||
+        step.next_call.args.mode !== "select" ||
+        !hasExactKeys(step.next_call.args, [
+          "field",
+          "mode",
+          "location_task_ref",
+          "expected_resolution_version",
+        ]) ||
+        !stringArraysEqual(
+          step.fill,
+          hasPoints ? ["candidate_ref", "pickup_point_ref"] : ["candidate_ref"],
+        )
+      ) {
+        return INVALID_FIELD;
+      }
+    } else if (step.status === "select_required") {
+      if (
+        !hasExactKeys(step, ["status", "label", "next_call"]) ||
+        step.next_call.args.mode !== "select" ||
+        !hasExactKeys(step.next_call.args, [
+          "field",
+          "mode",
+          "location_task_ref",
+          "expected_resolution_version",
+          "candidate_ref",
+        ])
+      ) {
+        return INVALID_FIELD;
+      }
+    } else {
+      return INVALID_FIELD;
+    }
     Object.defineProperty(out, fieldKey, {
       value: step,
       writable: true,
@@ -2878,6 +3034,50 @@ function copyLocationRecoverySteps(value, sensitiveTracker) {
     });
   }
   return out;
+}
+
+function copyLocationRecoveryResponseData(data, sensitiveTracker) {
+  const copied = copyStrictObject(
+    data,
+    ALLOWED_LOCATION_RECOVERY_DATA_KEYS,
+    (key, raw) => {
+      if (raw === undefined) return OMIT_FIELD;
+      if (key === "proposal_created") {
+        return raw === false ? false : INVALID_FIELD;
+      }
+      if (key === "resolve_before_retry") {
+        return copyStringArray(
+          raw,
+          2,
+          (entry) =>
+            typeof entry === "string" && ALLOWED_LOCATION_FIELDS.has(entry),
+        );
+      }
+      if (key === "locations") {
+        return copyLocationRecoverySteps(raw, sensitiveTracker);
+      }
+      return INVALID_FIELD;
+    },
+  );
+  if (
+    !copied ||
+    !hasExactKeys(copied, [
+      "proposal_created",
+      "resolve_before_retry",
+      "locations",
+    ])
+  ) {
+    return null;
+  }
+  const expectedResolveBeforeRetry = Object.entries(copied.locations)
+    .filter(([, step]) => !Object.hasOwn(step, "location_ref"))
+    .map(([field]) => field);
+  if (
+    !stringArraysEqual(copied.resolve_before_retry, expectedResolveBeforeRetry)
+  ) {
+    return null;
+  }
+  return copied;
 }
 
 function copyLocationCandidates(value, sensitiveTracker) {
@@ -3365,38 +3565,57 @@ function copyToolResponseData(
         );
       }
       if (outcome === "rejected") {
-        const allowed = new Set(["revalidation_required", "task_ref"]);
+        const hasLocationRecoveryKey =
+          Object.hasOwn(data, "proposal_created") ||
+          Object.hasOwn(data, "resolve_before_retry") ||
+          Object.hasOwn(data, "locations");
+        if (hasLocationRecoveryKey) {
+          if (
+            errorCode !== "LOCATION_AMBIGUOUS" &&
+            errorCode !== "PICKUP_NOT_SERVICEABLE"
+          ) {
+            return null;
+          }
+          return copyLocationRecoveryResponseData(data, sensitiveTracker);
+        }
         if (
-          errorCode === "LOCATION_AMBIGUOUS" ||
-          errorCode === "PICKUP_NOT_SERVICEABLE"
+          errorCode === "PICKUP_NOT_SERVICEABLE" &&
+          (Object.hasOwn(data, "reason") || Object.hasOwn(data, "current_time"))
         ) {
-          allowed.add("locations");
+          const copied = copyStrictObject(
+            data,
+            new Set(["reason", "current_time"]),
+            (key, raw) => {
+              if (raw === undefined) return OMIT_FIELD;
+              if (key === "reason") {
+                return raw === "pickup_time_out_of_range" ? raw : INVALID_FIELD;
+              }
+              if (key === "current_time") {
+                return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+              }
+              return INVALID_FIELD;
+            },
+          );
+          return copied && hasExactKeys(copied, ["reason", "current_time"])
+            ? copied
+            : null;
         }
-        if (errorCode === "PICKUP_NOT_SERVICEABLE") {
-          allowed.add("reason");
-          allowed.add("current_time");
-        }
-        return copyStrictObject(data, allowed, (key, raw) => {
-          if (raw === undefined) return OMIT_FIELD;
-          if (key === "locations") {
-            return copyLocationRecoverySteps(raw, sensitiveTracker);
-          }
-          if (key === "reason") {
-            return raw === "pickup_time_out_of_range" ? raw : INVALID_FIELD;
-          }
-          if (key === "current_time") {
-            return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
-          }
-          if (key === "revalidation_required") {
-            return typeof raw === "boolean" ? raw : INVALID_FIELD;
-          }
-          if (key === "task_ref") {
-            return isOpaqueRef(raw, sensitiveTracker, extractTaskRefDynamic)
-              ? raw
-              : INVALID_FIELD;
-          }
-          return INVALID_FIELD;
-        });
+        return copyStrictObject(
+          data,
+          new Set(["revalidation_required", "task_ref"]),
+          (key, raw) => {
+            if (raw === undefined) return OMIT_FIELD;
+            if (key === "revalidation_required") {
+              return typeof raw === "boolean" ? raw : INVALID_FIELD;
+            }
+            if (key === "task_ref") {
+              return isOpaqueRef(raw, sensitiveTracker, extractTaskRefDynamic)
+                ? raw
+                : INVALID_FIELD;
+            }
+            return INVALID_FIELD;
+          },
+        );
       }
       return null;
     }
@@ -3486,54 +3705,70 @@ function copyToolResponseData(
         );
       }
       if (outcome === "rejected") {
-        const allowed = new Set([
-          "booking_ref",
-          "status",
-          "revalidation_required",
-          "task_ref",
-        ]);
+        const hasLocationRecoveryKey =
+          Object.hasOwn(data, "proposal_created") ||
+          Object.hasOwn(data, "resolve_before_retry") ||
+          Object.hasOwn(data, "locations");
+        if (hasLocationRecoveryKey) {
+          if (errorCode !== "LOCATION_AMBIGUOUS") {
+            return null;
+          }
+          return copyLocationRecoveryResponseData(data, sensitiveTracker);
+        }
         if (
-          errorCode === "LOCATION_AMBIGUOUS" ||
-          errorCode === "PICKUP_NOT_SERVICEABLE"
+          errorCode === "PICKUP_NOT_SERVICEABLE" &&
+          (Object.hasOwn(data, "reason") || Object.hasOwn(data, "current_time"))
         ) {
-          allowed.add("locations");
+          const copied = copyStrictObject(
+            data,
+            new Set(["reason", "current_time"]),
+            (key, raw) => {
+              if (raw === undefined) return OMIT_FIELD;
+              if (key === "reason") {
+                return raw === "pickup_time_out_of_range" ? raw : INVALID_FIELD;
+              }
+              if (key === "current_time") {
+                return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
+              }
+              return INVALID_FIELD;
+            },
+          );
+          return copied && hasExactKeys(copied, ["reason", "current_time"])
+            ? copied
+            : null;
         }
-        if (errorCode === "PICKUP_NOT_SERVICEABLE") {
-          allowed.add("reason");
-          allowed.add("current_time");
-        }
-        return copyStrictObject(data, allowed, (key, raw) => {
-          if (raw === undefined) return OMIT_FIELD;
-          if (key === "locations") {
-            return copyLocationRecoverySteps(raw, sensitiveTracker);
-          }
-          if (key === "reason") {
-            return raw === "pickup_time_out_of_range" ? raw : INVALID_FIELD;
-          }
-          if (key === "current_time") {
-            return isIsoTimestamp(raw) ? raw : INVALID_FIELD;
-          }
-          if (key === "task_ref") {
-            return isOpaqueRef(raw, sensitiveTracker, extractTaskRefDynamic)
-              ? raw
-              : INVALID_FIELD;
-          }
-          if (key === "booking_ref") {
-            return isOpaqueRef(raw, sensitiveTracker, extractOrderIdDynamic)
-              ? raw
-              : INVALID_FIELD;
-          }
-          if (key === "status") {
-            return typeof raw === "string" &&
-              ALLOWED_CONFIRMATION_ROW_STATUSES.has(raw)
-              ? raw
-              : INVALID_FIELD;
-          }
-          if (key === "revalidation_required") {
-            return typeof raw === "boolean" ? raw : INVALID_FIELD;
-          }
-          return INVALID_FIELD;
-        });
+        return copyStrictObject(
+          data,
+          new Set([
+            "booking_ref",
+            "status",
+            "revalidation_required",
+            "task_ref",
+          ]),
+          (key, raw) => {
+            if (raw === undefined) return OMIT_FIELD;
+            if (key === "task_ref") {
+              return isOpaqueRef(raw, sensitiveTracker, extractTaskRefDynamic)
+                ? raw
+                : INVALID_FIELD;
+            }
+            if (key === "booking_ref") {
+              return isOpaqueRef(raw, sensitiveTracker, extractOrderIdDynamic)
+                ? raw
+                : INVALID_FIELD;
+            }
+            if (key === "status") {
+              return typeof raw === "string" &&
+                ALLOWED_CONFIRMATION_ROW_STATUSES.has(raw)
+                ? raw
+                : INVALID_FIELD;
+            }
+            if (key === "revalidation_required") {
+              return typeof raw === "boolean" ? raw : INVALID_FIELD;
+            }
+            return INVALID_FIELD;
+          },
+        );
       }
       return null;
     }
@@ -3893,9 +4128,6 @@ function projectFunctionResponse(r, sensitiveTracker) {
     if (typeof resp.error_message !== "string" || resp.error_message.length > 1000) {
       return { status: "malformed" };
     }
-    if (!isAllowedToolErrorMessage(resp, sensitiveTracker)) {
-      return { status: "prohibited" };
-    }
   }
   if (Object.hasOwn(resp, "retryable") && resp.retryable !== undefined) {
     if (typeof resp.retryable !== "boolean") return { status: "malformed" };
@@ -3933,6 +4165,41 @@ function projectFunctionResponse(r, sensitiveTracker) {
     sensitiveTracker,
   );
   if (copiedData === null) {
+    return { status: "prohibited" };
+  }
+  const isLocationRecovery =
+    (resp.tool === "prepare_booking" ||
+      resp.tool === "prepare_booking_change") &&
+    resp.outcome === "rejected" &&
+    Object.hasOwn(copiedData, "locations");
+  if (isLocationRecovery) {
+    const expectedNextAction =
+      copiedData.resolve_before_retry.length > 0
+        ? "resolve_location"
+        : resp.tool;
+    if (
+      !Array.isArray(resp.suggested_next_actions) ||
+      resp.suggested_next_actions.length !== 1 ||
+      resp.suggested_next_actions[0] !== expectedNextAction
+    ) {
+      return { status: "prohibited" };
+    }
+    const expectedGuidance = buildExpectedUnusableLocationGuidance(
+      resp.tool,
+      copiedData.locations,
+      copiedData.resolve_before_retry,
+    );
+    if (
+      typeof resp.error_message !== "string" ||
+      resp.error_message !== expectedGuidance
+    ) {
+      return { status: "prohibited" };
+    }
+  } else if (
+    Object.hasOwn(resp, "error_message") &&
+    resp.error_message !== undefined &&
+    !isAllowedToolErrorMessage(resp, sensitiveTracker)
+  ) {
     return { status: "prohibited" };
   }
   const copiedResponse = {};
