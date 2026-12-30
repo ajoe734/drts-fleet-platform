@@ -256,16 +256,75 @@ def measure(recognisers, ulaw, plan, full):
     return heard, True, passed_both
 
 
+def replay_early_stopped(recognisers, ulaw, plan, recorded_measurements):
+    import audioop
+
+    is_diag = bool(plan.get("diagnostic_only"))
+    numbers_ok = plan.get("numbers_read_by_recipe") is not False
+    positions = plan["rules"]["positions_ms"]
+    allowed = len(positions) - plan["rules"]["minimum_positions"]
+    pcm, _ = audioop.ratecv(audioop.ulaw2lin(ulaw, 2), 2, 1, 8000, 16000, None)
+    heard = {name: [] for name in recognisers}
+    certain_fail = False
+
+    for name, recogniser in recognisers.items():
+        failed = 0
+        for entry in recorded_measurements[name]:
+            position = entry["position_ms"]
+            text = hear(recogniser, pcm, position)
+            heard[name].append({"position_ms": position, "text": text})
+            verdict = judge_text(plan["turn_id"], text, diagnostic=is_diag)
+            if not (bool(verdict["ok"]) and numbers_ok):
+                failed += 1
+        if failed > allowed:
+            certain_fail = True
+    return heard, certain_fail
+
+
+def validate_replay_measurements(record, recognisers, positions, record_file):
+    if not isinstance(record.get("stopped_early"), bool):
+        raise SystemExit(f"stopped_early_invalid: {record_file}")
+    measurements = record.get("measurements")
+    if not isinstance(measurements, dict) or set(measurements.keys()) != set(recognisers.keys()):
+        raise SystemExit(f"recognizers_invalid: {record_file}")
+    for name in recognisers:
+        runs = measurements[name]
+        if (
+            not isinstance(runs, list)
+            or [entry.get("position_ms") if isinstance(entry, dict) else None for entry in runs]
+            != positions[: len(runs)]
+            or not all(isinstance(entry.get("text"), str) for entry in runs)
+        ):
+            raise SystemExit(f"positions_invalid: {record_file}:{name}")
+    is_complete = all(len(measurements[name]) == len(positions) for name in recognisers)
+    if record["stopped_early"] != (not is_complete):
+        raise SystemExit(f"positions_incomplete: {record_file}")
+    return is_complete
+
+
 def replay(recognisers, manifest, record_file, work):
     record = json.loads(Path(record_file).read_text(encoding="utf-8"))
-    is_diag = record["origin"] == "diagnostic_probe"
-    plan = describe(record["turn_id"], diagnostic=is_diag)
+    origin = record.get("origin")
+    is_diag = origin == "diagnostic_probe"
+    if origin in ("candidate", "diagnostic_probe"):
+        plan = describe(record["turn_id"], record["recipe"], str(record["voice"]), diagnostic=is_diag)
+        if record.get("synthesis") != plan["synthesis"]:
+            raise SystemExit(f"synthesis_mismatch: {record_file}")
+        if record.get("input_sha256") != plan["input_sha256"]:
+            raise SystemExit(f"input_sha256_mismatch: {record_file}")
+    elif origin == "corpus":
+        plan = describe(record["turn_id"], diagnostic=False)
+    else:
+        raise SystemExit(f"origin_invalid: {record_file}")
     accepted = plan.get("accepted_criterion_sha256s", [plan["criterion_sha256"]])
     if record["criterion_sha256"] not in accepted:
         raise SystemExit(f"criterion_mismatch: {record_file}")
+    is_complete = validate_replay_measurements(
+        record, recognisers, plan["rules"]["positions_ms"], record_file
+    )
     wav = Path(record_file).with_suffix(".wav")
     kept_ulaw = Path(record_file).with_suffix(".ulaw")
-    if record["origin"] == "corpus":
+    if origin == "corpus":
         entry = next(
             (
                 e
@@ -295,9 +354,23 @@ def replay(recognisers, manifest, record_file, work):
     kept_bytes = kept_ulaw.read_bytes()
     if retranscoded.read_bytes() != kept_bytes:
         raise SystemExit(f"pcmu_transcode_mismatch: {kept_ulaw}")
-    heard, _, _ = measure(recognisers, kept_bytes, plan, True)
+    if is_complete:
+        heard, complete, _ = measure(recognisers, kept_bytes, plan, True)
+        same = complete and (heard == record["measurements"])
+        print(record["attempt_id"], "same" if same else "DIFFERENT", flush=True)
+        return same
+    heard, certain_fail = replay_early_stopped(
+        recognisers, kept_bytes, plan, record["measurements"]
+    )
     same = heard == record["measurements"]
-    print(record["attempt_id"], "same" if same else "DIFFERENT", flush=True)
+    if same and not certain_fail:
+        raise SystemExit(f"stopped_before_result_was_certain: {record_file}")
+    print(
+        record["attempt_id"],
+        "same" if same else "DIFFERENT",
+        "stopped_early=true complete=false adoptable=false",
+        flush=True,
+    )
     return same
 
 
@@ -322,7 +395,26 @@ def main():
 
     if options.replay == (options.out is not None):
         parser.error("give either --out or --replay")
-    if not options.attempts and not options.verify_corpus:
+    if options.replay:
+        conflicting = [
+            flag
+            for flag, active in (
+                ("--verify-corpus", bool(options.verify_corpus)),
+                ("--diagnostic", options.diagnostic),
+                ("--full", options.full),
+                ("--keep-audio", options.keep_audio),
+                ("--stop-on-pass", options.stop_on_pass),
+                ("--skip-existing", options.skip_existing),
+            )
+            if active
+        ]
+        if conflicting:
+            parser.error(
+                f"--replay cannot be combined with {', '.join(conflicting)}"
+            )
+        if not options.attempts:
+            parser.error("--replay requires at least one record JSON file")
+    elif not options.attempts and not options.verify_corpus:
         parser.error("provide at least one attempt or --verify-corpus <turn>")
     options.out = options.out or Path.cwd()
     for name in ("out", "cli", "wheel", "paraformer", "kokoro", "sense_voice"):
@@ -360,8 +452,10 @@ def main():
         recognisers = load_recognisers(options, ref["engines"], work)
 
         if options.replay:
+            if not options.attempts:
+                raise SystemExit("replay_empty_attempts")
             same = [replay(recognisers, manifest, file, work) for file in options.attempts]
-            raise SystemExit(0 if all(same) else 1)
+            raise SystemExit(0 if (same and all(same)) else 1)
 
         options.out.mkdir(parents=True, exist_ok=True)
         passed_turns = set()

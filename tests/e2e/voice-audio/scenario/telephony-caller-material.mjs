@@ -12,6 +12,7 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import {
   calibrationSeeds,
   callerScript,
+  proceduralNoiseWav,
   readsNumbers,
   synthesisInput,
   synthesisRecipe,
@@ -43,10 +44,94 @@ const MANIFEST_URL = new URL(
   "../../../fixtures/voice-audio-e2e/manifest.json",
   import.meta.url,
 );
+const MANIFEST_SCHEMA_URL = new URL(
+  "../../../fixtures/voice-audio-e2e/manifest.schema.json",
+  import.meta.url,
+);
+const BOOKING_RESPONSES_MANIFEST_URL = new URL(
+  "../../../fixtures/voice-audio-e2e/booking-responses/manifest.json",
+  import.meta.url,
+);
+const TRIGGER_AUDIO_MANIFEST_URL = new URL(
+  "trigger-audio/manifest.json",
+  import.meta.url,
+);
 const SHARED_CRITERIA_URL = new URL(
   "speech-eligibility-criteria.json",
   import.meta.url,
 );
+
+const CANONICAL_MANIFEST_SCHEMA = JSON.parse(
+  readFileSync(MANIFEST_SCHEMA_URL, "utf8"),
+);
+const CANONICAL_MANIFEST = JSON.parse(readFileSync(MANIFEST_URL, "utf8"));
+const BOOKING_RESPONSES_MANIFEST = JSON.parse(
+  readFileSync(BOOKING_RESPONSES_MANIFEST_URL, "utf8"),
+);
+const TRIGGER_AUDIO_MANIFEST = JSON.parse(
+  readFileSync(TRIGGER_AUDIO_MANIFEST_URL, "utf8"),
+);
+const PROCEDURAL_NOISE_WAV = proceduralNoiseWav();
+const PROCEDURAL_NOISE_PCMU = transcodeWavToPcmu(PROCEDURAL_NOISE_WAV).bytes;
+
+// Complete repo-wide audio attribution table mirroring validate.mjs:34-47 plus
+// trigger-audio/manifest.json and the canonical manifest.json so subset
+// manifests can never hide a borrowed clip or procedural white noise.
+const KNOWN_REPO_AUDIO_ASSETS = Object.freeze([
+  ...[...ttsSeeds, ...calibrationSeeds].map((seed) =>
+    Object.freeze({
+      wavSha256: seed.wavSha256,
+      pcmuSha256: seed.pcmuSha256,
+      caseId: seed.caseId,
+      turnId: seed.turnId,
+      alwaysForeign: false,
+    }),
+  ),
+  Object.freeze({
+    wavSha256: sha256(PROCEDURAL_NOISE_WAV),
+    pcmuSha256: sha256(PROCEDURAL_NOISE_PCMU),
+    caseId: "VA-L01",
+    turnId: "utt_l01_01:procedural_noise",
+    alwaysForeign: true,
+  }),
+  ...(BOOKING_RESPONSES_MANIFEST.clips ?? []).map((clip) =>
+    Object.freeze({
+      wavSha256: clip.original?.sha256 ?? null,
+      pcmuSha256: clip.transcoded?.sha256 ?? null,
+      caseId: clip.case_id,
+      turnId: clip.turn_id,
+      alwaysForeign: true,
+    }),
+  ),
+  ...(TRIGGER_AUDIO_MANIFEST.clips ?? []).map((clip) =>
+    Object.freeze({
+      wavSha256: clip.wav?.sha256 ?? null,
+      pcmuSha256: clip.pcmu?.sha256 ?? null,
+      caseId: clip.case_id,
+      turnId: clip.turn,
+      alwaysForeign: true,
+    }),
+  ),
+  ...Object.entries(TRIGGER_AUDIO_MANIFEST.corpus_listening ?? {}).map(
+    ([hash, entry]) =>
+      Object.freeze({
+        wavSha256: null,
+        pcmuSha256: hash,
+        caseId: entry.case_id,
+        turnId: entry.turn,
+        alwaysForeign: false,
+      }),
+  ),
+  ...(CANONICAL_MANIFEST.utterances ?? []).map((u) =>
+    Object.freeze({
+      wavSha256: u.original?.sha256 ?? null,
+      pcmuSha256: u.transcoded?.sha256 ?? null,
+      caseId: u.case_id,
+      turnId: u.turn_id,
+      alwaysForeign: u.source_type === "noise_overlay",
+    }),
+  ),
+]);
 
 export const TASK_ID = "VCS-TELEPHONY-001-DEV-12";
 export const PARENT_TASK_ID = "VCS-TELEPHONY-001";
@@ -920,6 +1005,7 @@ export function readSpecification({
     round1_legacy_traditional_to_simplified: buildRound1LegacyT2SPairs(
       sharedCriteriaData.rules.traditional_to_simplified,
     ),
+    manifest_schema: CANONICAL_MANIFEST_SCHEMA,
     engines: sharedCriteriaData.engines,
     recognizer_runtime: sharedCriteriaData.recognizer_runtime,
     recipes: sharedCriteriaData.recipes,
@@ -1005,6 +1091,109 @@ export function acceptedCriterionSha256s(spec, turnSpec) {
   return out;
 }
 
+function checkConstObjectMap(def, value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const props = def.properties ?? {};
+  const required = def.required ?? [];
+  for (const key of required) {
+    if (!Object.hasOwn(value, key)) return false;
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    if (!Object.hasOwn(props, key)) {
+      if (def.additionalProperties === false) return false;
+      continue;
+    }
+    if (props[key].const !== undefined && entry !== props[key].const) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Checks whether a Kokoro synthesis object (plus `input_sha256`) satisfies
+ * the live `manifest.schema.json` `$defs.kokoro_synthesis` constraint.
+ */
+export function checkManifestSynthesisSchema(
+  manifestSchema,
+  synthesis,
+  inputSha256,
+) {
+  const kokoroDef = manifestSchema?.$defs?.kokoro_synthesis;
+  check(kokoroDef?.properties, "manifest_schema_kokoro_def_missing");
+  const issues = [];
+  if (!synthesis || typeof synthesis !== "object" || Array.isArray(synthesis)) {
+    return {
+      compatible: false,
+      issues: ["manifest_schema_kokoro_synthesis_missing"],
+    };
+  }
+  const candidate = { ...synthesis, input_sha256: inputSha256 };
+  const props = kokoroDef.properties;
+  for (const key of kokoroDef.required ?? []) {
+    if (!Object.hasOwn(candidate, key)) {
+      issues.push(`manifest_schema_missing_field:${key}`);
+    }
+  }
+  if (kokoroDef.additionalProperties === false) {
+    for (const key of Object.keys(candidate)) {
+      if (!Object.hasOwn(props, key)) {
+        issues.push(`manifest_schema_unexpected_field:${key}`);
+      }
+    }
+  }
+  if (
+    typeof synthesis.command !== "string" ||
+    new RegExp(props.command.pattern, "u").exec(synthesis.command)?.[0] !==
+      synthesis.command
+  ) {
+    issues.push("manifest_schema_kokoro_command_incompatible");
+  }
+  if (synthesis.version !== props.version.const) {
+    issues.push("manifest_schema_kokoro_version_incompatible");
+  }
+  if (synthesis.model_sha256 !== props.model_sha256.const) {
+    issues.push("manifest_schema_kokoro_model_incompatible");
+  }
+  if (typeof inputSha256 !== "string" || !/^[a-f0-9]{64}$/u.test(inputSha256)) {
+    issues.push("manifest_schema_input_sha256_invalid");
+  }
+  if (
+    synthesis.rule_files !== undefined &&
+    !checkConstObjectMap(props.rule_files, synthesis.rule_files)
+  ) {
+    issues.push("manifest_schema_rule_files_incompatible");
+  }
+  if (
+    synthesis.lexicon_files !== undefined &&
+    !checkConstObjectMap(props.lexicon_files, synthesis.lexicon_files)
+  ) {
+    issues.push("manifest_schema_lexicon_files_incompatible");
+  }
+  return { compatible: issues.length === 0, issues };
+}
+
+function matchesTtsSeed(
+  turnSpec,
+  synthesis,
+  inputSha256,
+  wavSha256,
+  pcmuSha256,
+) {
+  return ttsSeeds.some(
+    (seed) =>
+      seed.caseId === turnSpec.case_id &&
+      seed.turnId === turnSpec.turn_id &&
+      seed.source === "cases_86" &&
+      isDeepStrictEqual(
+        { ...synthesis, input_sha256: inputSha256 },
+        { ...synthesisRecipe(seed), input_sha256: seed.inputSha256 },
+      ) &&
+      seed.wavSha256 === wavSha256 &&
+      seed.pcmuSha256 === pcmuSha256,
+  );
+}
+
 /**
  * Generates the pinned Kokoro synthesis command for a turn, refusing blocked
  * turns (dialect / instruction-only / multi-stage non-diagnostic).
@@ -1044,6 +1233,13 @@ export function describeAttempt(
       check(spec.recipe_files[name] === hash, `recipe_file_unpinned:${name}`);
     }
   }
+  const schemaCheck = synthesis
+    ? checkManifestSynthesisSchema(
+        spec.manifest_schema ?? CANONICAL_MANIFEST_SCHEMA,
+        synthesis,
+        inputSha,
+      )
+    : null;
   return {
     turn_id: turnSpec.turn_id,
     case_id: turnSpec.case_id,
@@ -1064,6 +1260,8 @@ export function describeAttempt(
     criterion_sha256: criterionSha256(spec, turnSpec),
     accepted_criterion_sha256s: acceptedCriterionSha256s(spec, turnSpec),
     synthesis,
+    manifest_schema_compatible: schemaCheck ? schemaCheck.compatible : null,
+    manifest_schema_issues: schemaCheck ? schemaCheck.issues : [],
     numbers_read_by_recipe: synthesis
       ? readsNumbers(script, synthesis.command)
       : null,
@@ -1350,17 +1548,20 @@ export function judgeRecord(spec, record) {
     throw new Error(`h11_trigger_reuse_forbidden:${id}`);
   }
 
-  // Reject borrowing any known seed clip belonging to another case or turn,
-  // even when reportFromFiles is given a subset manifest omitting that turn.
-  const knownSeed = [...ttsSeeds, ...calibrationSeeds].find(
-    (seed) =>
-      (seed.wavSha256 === record.wav_sha256 ||
-        seed.pcmuSha256 === record.pcmu_sha256) &&
-      (seed.caseId !== record.case_id || seed.turnId !== record.turn_id),
+  // Reject borrowing any known repo audio asset belonging to another case,
+  // turn, auxiliary catalog, trigger audio, or procedural white noise — even
+  // when reportFromFiles is given a subset manifest omitting that turn.
+  const knownAsset = KNOWN_REPO_AUDIO_ASSETS.find(
+    (asset) =>
+      (asset.wavSha256 === record.wav_sha256 ||
+        asset.pcmuSha256 === record.pcmu_sha256) &&
+      (asset.alwaysForeign ||
+        asset.caseId !== record.case_id ||
+        asset.turnId !== record.turn_id),
   );
   check(
-    !knownSeed,
-    `cross_case_audio_borrowed:${id}:${knownSeed?.caseId}/${knownSeed?.turnId}`,
+    !knownAsset,
+    `cross_case_audio_borrowed:${id}:${knownAsset?.caseId}/${knownAsset?.turnId}`,
   );
 
   // Enforce origin rules.
@@ -1398,6 +1599,9 @@ export function judgeRecord(spec, record) {
   );
 
   let numbersSkipped = false;
+  let manifestSchemaCompatible = null;
+  let manifestSchemaIssues = [];
+  let ttsSeedRegistered = false;
   if (record.origin === "candidate" || isDiagnostic) {
     const described = describeAttempt(
       spec,
@@ -1410,9 +1614,28 @@ export function judgeRecord(spec, record) {
       isDeepStrictEqual(record.synthesis, described.synthesis),
       `synthesis_mismatch:${id}`,
     );
+    manifestSchemaCompatible = described.manifest_schema_compatible;
+    manifestSchemaIssues = described.manifest_schema_issues;
+    if (record.origin === "candidate") {
+      ttsSeedRegistered = matchesTtsSeed(
+        turnSpec,
+        record.synthesis,
+        record.input_sha256,
+        record.wav_sha256,
+        record.pcmu_sha256,
+      );
+    }
     if (!described.numbers_read_by_recipe) {
       numbersSkipped = true;
     }
+  } else if (record.origin === "corpus") {
+    ttsSeedRegistered = ttsSeeds.some(
+      (seed) =>
+        seed.caseId === turnSpec.case_id &&
+        seed.turnId === turnSpec.turn_id &&
+        seed.wavSha256 === record.wav_sha256 &&
+        seed.pcmuSha256 === record.pcmu_sha256,
+    );
   }
 
   const { positions_ms: positions, minimum_positions: minimum } = spec.rules;
@@ -1482,12 +1705,20 @@ export function judgeRecord(spec, record) {
   );
 
   // Diagnostic probes and blocked turns are NEVER eligible, adoptable, or ready.
+  // Recognition-eligible candidates whose synthesis command violates
+  // manifest.schema.json stay eligible=true for measurement truth, but
+  // adoptable=false and directly_registrable=false until fixed.
   const eligible =
     !isDiagnostic &&
     turnSpec.synthesizable &&
     !numbersSkipped &&
     complete &&
     all.every((e) => e.passed >= minimum);
+  const adoptable =
+    eligible &&
+    record.origin === "candidate" &&
+    manifestSchemaCompatible === true;
+  const directlyRegistrable = adoptable && ttsSeedRegistered;
 
   return {
     attempt_id: id,
@@ -1504,9 +1735,13 @@ export function judgeRecord(spec, record) {
     pcmu_sha256: record.pcmu_sha256,
     diagnostic_only: isDiagnostic,
     numbers_read_by_recipe: !numbersSkipped,
+    manifest_schema_compatible: manifestSchemaCompatible,
+    manifest_schema_issues: manifestSchemaIssues,
+    tts_seed_registered: ttsSeedRegistered,
     complete,
     eligible,
-    adoptable: eligible && record.origin === "candidate",
+    adoptable,
+    directly_registrable: directlyRegistrable,
     ready: false,
     engines,
   };
@@ -1598,6 +1833,7 @@ export function buildReport({ spec, records, utterances, readAudio }) {
     );
   }
 
+  const sortedAttemptsByTurn = new Map();
   const turns = spec.turns.map((turnSpec) => {
     const attempts = judged.filter((a) => a.turn_id === turnSpec.turn_id);
     if (turnSpec.synthesizable) {
@@ -1620,6 +1856,10 @@ export function buildReport({ spec, records, utterances, readAudio }) {
         `registered_clip_duplicated:${turnSpec.turn_id}`,
       );
       const reg = registered[0];
+      check(
+        reg.source_type !== "noise_overlay",
+        `registered_clip_source_invalid:${turnSpec.turn_id}`,
+      );
       current =
         attempts.find(
           (a) =>
@@ -1628,9 +1868,36 @@ export function buildReport({ spec, records, utterances, readAudio }) {
             a.wav_sha256 === reg.original?.sha256 &&
             a.pcmu_sha256 === reg.transcoded?.sha256,
         ) ?? null;
+      if (current && current.origin === "candidate") {
+        const sourceOk =
+          reg.source_type === undefined || reg.source_type === "synthetic_tts";
+        const refOk =
+          reg.source_ref === undefined || reg.source_ref === "cases_86";
+        const schemaOk = current.manifest_schema_compatible === true;
+        const synthesisOk =
+          reg.synthesis === undefined ||
+          isDeepStrictEqual(
+            { ...current.synthesis, input_sha256: current.input_sha256 },
+            reg.synthesis,
+          );
+        check(
+          sourceOk && refOk && schemaOk && synthesisOk,
+          `registered_clip_synthesis_mismatch:${current.attempt_id}`,
+        );
+      }
     }
 
+    const sortedAttempts = [...attempts].sort(byResult);
+    sortedAttemptsByTurn.set(turnSpec.turn_id, sortedAttempts);
     const adoptable = attempts.filter((a) => a.adoptable).sort(byResult);
+    const schemaBlockedEligible = attempts
+      .filter(
+        (a) =>
+          a.eligible &&
+          a.origin === "candidate" &&
+          !a.manifest_schema_compatible,
+      )
+      .sort(byResult);
     const diagnosticProbes = attempts
       .filter((a) => a.diagnostic_only)
       .sort(byResult);
@@ -1642,7 +1909,7 @@ export function buildReport({ spec, records, utterances, readAudio }) {
         }
       }
     }
-    const closest = attempts.length ? [...attempts].sort(byResult)[0] : null;
+    const closest = sortedAttempts.length ? sortedAttempts[0] : null;
     const prev = spec.previous_round_baseline.per_turn[turnSpec.turn_id];
 
     let status;
@@ -1652,6 +1919,8 @@ export function buildReport({ spec, records, utterances, readAudio }) {
       status = "registered_clip_unmeasured";
     } else if (adoptable.length > 0) {
       status = "candidate_eligible";
+    } else if (schemaBlockedEligible.length > 0) {
+      status = "candidate_recognition_eligible_schema_blocked";
     } else if (!turnSpec.synthesizable) {
       status = turnSpec.disposition;
     } else {
@@ -1672,6 +1941,16 @@ export function buildReport({ spec, records, utterances, readAudio }) {
       missingItems.push("已登錄音檔尚未完成本規格雙辨識量測");
     } else if (corpusRegistered && current && !current.eligible) {
       missingItems.push("已登錄音檔未通過雙辨識各 ≥8/11 門檻");
+    } else if (status === "candidate_eligible") {
+      if (!adoptable[0].tts_seed_registered) {
+        missingItems.push(
+          "尚未於 tests/fixtures/voice-audio-e2e/sources.mjs 的 ttsSeeds 登錄核定 seed（需與 manifest.json 及 seeds/ 同步接回）",
+        );
+      }
+    } else if (status === "candidate_recognition_eligible_schema_blocked") {
+      missingItems.push(
+        "現有辨識合格候選配方不符 tests/fixtures/voice-audio-e2e/manifest.schema.json 的 kokoro_synthesis.command（僅允許省略 --kokoro-length-scale 或 --kokoro-length-scale=1.1），不可直接登錄；另須於 sources.mjs 的 ttsSeeds 與 manifest.json 同步接回",
+      );
     } else if (!corpusRegistered && adoptable.length === 0) {
       missingItems.push("本輪尚無通過雙辨識各 ≥8/11 的合成候選");
     }
@@ -1693,13 +1972,22 @@ export function buildReport({ spec, records, utterances, readAudio }) {
         ? {
             attempt_id: current?.attempt_id ?? null,
             origin: current?.origin ?? null,
+            source_type: registered[0].source_type ?? null,
+            source_ref: registered[0].source_ref ?? null,
             recipe: current?.recipe ?? null,
             voice: current?.voice ?? null,
-            synthesis_command: current?.synthesis?.command ?? null,
+            synthesis_command:
+              current?.synthesis?.command ??
+              registered[0].synthesis?.command ??
+              null,
             wav_sha256: registered[0].original.sha256,
             pcmu_sha256: registered[0].transcoded.sha256,
+            manifest_schema_compatible:
+              current?.manifest_schema_compatible ?? null,
+            tts_seed_registered: Boolean(current?.tts_seed_registered),
             measured: current !== null,
             eligible: Boolean(current?.eligible),
+            engines: current?.engines ?? null,
           }
         : null,
       status,
@@ -1710,6 +1998,7 @@ export function buildReport({ spec, records, utterances, readAudio }) {
       complete_attempts: attempts.filter((a) => a.complete).length,
       positions: attempts.reduce((sum, a) => sum + total(a, "measured"), 0),
       adoptable,
+      schema_blocked_candidates: schemaBlockedEligible,
       diagnostic_probes: diagnosticProbes,
       closest: closest
         ? { attempt_id: closest.attempt_id, engines: closest.engines }
@@ -1732,6 +2021,27 @@ export function buildReport({ spec, records, utterances, readAudio }) {
   });
 
   const tally = (pred) => turns.filter(pred).length;
+  const formatAttemptSummary = (
+    a,
+    { registered = false, ready = false } = {},
+  ) => ({
+    attempt_id: a.attempt_id,
+    origin: a.origin,
+    registered,
+    ready,
+    eligible: a.eligible,
+    adoptable: a.adoptable,
+    manifest_schema_compatible: a.manifest_schema_compatible,
+    manifest_schema_issues: a.manifest_schema_issues,
+    tts_seed_registered: a.tts_seed_registered,
+    engines: a.engines,
+    wav_sha256: a.wav_sha256,
+    pcmu_sha256: a.pcmu_sha256,
+    recipe: a.recipe,
+    voice: a.voice,
+    synthesis_command: a.synthesis?.command ?? null,
+  });
+
   return {
     schema_version: SCHEMA_VERSION,
     task_id: TASK_ID,
@@ -1758,30 +2068,31 @@ export function buildReport({ spec, records, utterances, readAudio }) {
         (t) => t.status === "registered_clip_eligible",
       ),
       candidate_eligible: tally((t) => t.status === "candidate_eligible"),
+      candidate_recognition_eligible_schema_blocked: tally(
+        (t) => t.status === "candidate_recognition_eligible_schema_blocked",
+      ),
       gap: tally((t) => t.status === "gap"),
       blocked: tally((t) => !t.synthesizable && !t.corpus_registered),
       attempts: judged.length,
     },
     handoff_for_corpus_writer: turns.map((t) => {
-      const formatAlternative = (a) => ({
-        attempt_id: a.attempt_id,
-        origin: a.origin,
-        registered: false,
-        ready: false,
-        wav_sha256: a.wav_sha256,
-        pcmu_sha256: a.pcmu_sha256,
-        recipe: a.recipe,
-        voice: a.voice,
-        synthesis_command: a.synthesis?.command ?? null,
-      });
       let bound;
       let alternativeCandidates = [];
+      let registrationPrerequisites = [];
       if (t.status === "registered_clip_eligible") {
         const reg = t.registered_clip;
         bound = {
           selected_attempt_id: reg.attempt_id,
           selected_origin: reg.origin,
+          selected_source_type: reg.source_type,
           selected_registered: true,
+          selected_engines: reg.engines,
+          selected_manifest_schema_compatible:
+            reg.manifest_schema_compatible === null
+              ? null
+              : Boolean(reg.manifest_schema_compatible),
+          selected_tts_seed_registered: reg.tts_seed_registered,
+          directly_registrable: true,
           wav_sha256: reg.wav_sha256,
           pcmu_sha256: reg.pcmu_sha256,
           recipe: reg.recipe,
@@ -1790,44 +2101,106 @@ export function buildReport({ spec, records, utterances, readAudio }) {
         };
         alternativeCandidates = t.adoptable
           .filter((a) => a.attempt_id !== reg.attempt_id)
-          .map(formatAlternative);
+          .map((a) =>
+            formatAttemptSummary(a, { registered: false, ready: false }),
+          );
       } else if (t.status === "registered_clip_unmeasured") {
+        const reg = t.registered_clip;
         bound = {
           selected_attempt_id: null,
           selected_origin: "corpus",
+          selected_source_type: reg.source_type,
           selected_registered: true,
-          wav_sha256: t.registered_clip.wav_sha256,
-          pcmu_sha256: t.registered_clip.pcmu_sha256,
+          selected_engines: null,
+          selected_manifest_schema_compatible: null,
+          selected_tts_seed_registered: reg.tts_seed_registered,
+          directly_registrable: false,
+          wav_sha256: reg.wav_sha256,
+          pcmu_sha256: reg.pcmu_sha256,
           recipe: null,
           voice: null,
-          synthesis_command: null,
+          synthesis_command: reg.synthesis_command,
         };
-        alternativeCandidates = t.adoptable.map(formatAlternative);
+        alternativeCandidates = t.adoptable.map((a) =>
+          formatAttemptSummary(a, { registered: false, ready: false }),
+        );
+        registrationPrerequisites = [
+          "以本規格雙辨識量測已登錄音檔並通過各 ≥8/11",
+        ];
       } else if (t.status === "candidate_eligible") {
         const best = t.adoptable[0];
         bound = {
           selected_attempt_id: best.attempt_id,
           selected_origin: best.origin,
+          selected_source_type: "synthetic_tts",
           selected_registered: false,
+          selected_engines: best.engines,
+          selected_manifest_schema_compatible: best.manifest_schema_compatible,
+          selected_tts_seed_registered: best.tts_seed_registered,
+          directly_registrable: best.directly_registrable,
           wav_sha256: best.wav_sha256,
           pcmu_sha256: best.pcmu_sha256,
           recipe: best.recipe,
           voice: best.voice,
           synthesis_command: best.synthesis?.command ?? null,
         };
-        alternativeCandidates = t.adoptable.slice(1).map(formatAlternative);
-      } else {
+        alternativeCandidates = t.adoptable
+          .slice(1)
+          .map((a) =>
+            formatAttemptSummary(a, { registered: false, ready: false }),
+          );
+        registrationPrerequisites = best.directly_registrable
+          ? [
+              "由 VOICE-E2E-86-RUN-001 寫入 tests/fixtures/voice-audio-e2e/manifest.json 並通過 validateCorpus",
+            ]
+          : [
+              "由 VOICE-E2E-86-RUN-001 將核定 seed 寫入 tests/fixtures/voice-audio-e2e/sources.mjs 的 ttsSeeds",
+              "放置 WAV/PCMU 至 tests/fixtures/voice-audio-e2e/seeds/ 並登錄 tests/fixtures/voice-audio-e2e/manifest.json",
+              "通過 validateCorpus 驗證",
+            ];
+      } else if (t.status === "candidate_recognition_eligible_schema_blocked") {
         bound = {
           selected_attempt_id: null,
           selected_origin: null,
+          selected_source_type: null,
           selected_registered: false,
+          selected_engines: null,
+          selected_manifest_schema_compatible: null,
+          selected_tts_seed_registered: false,
+          directly_registrable: false,
           wav_sha256: null,
           pcmu_sha256: null,
           recipe: null,
           voice: null,
           synthesis_command: null,
         };
+        registrationPrerequisites = [
+          "現有辨識合格候選配方不符 tests/fixtures/voice-audio-e2e/manifest.schema.json 的 kokoro_synthesis.command（僅允許省略 --kokoro-length-scale 或 --kokoro-length-scale=1.1），須改用相容配方重測達標或由原規範決策修訂 schema",
+          "由 VOICE-E2E-86-RUN-001 將核定 seed 寫入 tests/fixtures/voice-audio-e2e/sources.mjs 的 ttsSeeds",
+          "放置 WAV/PCMU 至 tests/fixtures/voice-audio-e2e/seeds/ 並登錄 tests/fixtures/voice-audio-e2e/manifest.json",
+          "通過 validateCorpus 驗證",
+        ];
+      } else {
+        bound = {
+          selected_attempt_id: null,
+          selected_origin: null,
+          selected_source_type: null,
+          selected_registered: false,
+          selected_engines: null,
+          selected_manifest_schema_compatible: null,
+          selected_tts_seed_registered: false,
+          directly_registrable: false,
+          wav_sha256: null,
+          pcmu_sha256: null,
+          recipe: null,
+          voice: null,
+          synthesis_command: null,
+        };
+        registrationPrerequisites = [...t.missing_items];
       }
+      const bestOther = (sortedAttemptsByTurn.get(t.turn_id) ?? []).find(
+        (a) => a.attempt_id !== bound.selected_attempt_id,
+      );
       return {
         turn_id: t.turn_id,
         case_id: t.case_id,
@@ -1836,7 +2209,14 @@ export function buildReport({ spec, records, utterances, readAudio }) {
         session_slot: t.session_slot,
         input_sha256: t.input_sha256,
         ...bound,
+        best_other_attempt: bestOther
+          ? formatAttemptSummary(bestOther, { registered: false, ready: false })
+          : null,
         alternative_candidates: alternativeCandidates,
+        schema_blocked_candidates: t.schema_blocked_candidates.map((a) =>
+          formatAttemptSummary(a, { registered: false, ready: false }),
+        ),
+        registration_prerequisites: registrationPrerequisites,
         refusal_reasons: t.refusal_reasons,
         minimal_complement: t.minimal_complement,
       };
@@ -2025,11 +2405,22 @@ async function main(args) {
   if (values.out) writeFileSync(values.out, text, { flag: "wx" });
   report.turns.forEach((row, i) => {
     const handoff = report.handoff_for_corpus_writer[i];
-    const scores = row.closest
-      ? Object.entries(row.closest.engines).map(
-          ([name, { passed, measured }]) => `${name}=${passed}/${measured}`,
-        )
-      : ["not_synthesized"];
+    const formatEngineScores = (engines) =>
+      Object.entries(engines).map(
+        ([name, { passed, measured }]) => `${name}=${passed}/${measured}`,
+      );
+    const scores = handoff.selected_engines
+      ? formatEngineScores(handoff.selected_engines)
+      : row.status === "registered_clip_unmeasured"
+        ? ["selected=unmeasured"]
+        : row.attempts === 0
+          ? ["not_synthesized"]
+          : ["selected=none"];
+    const bestOther = handoff.best_other_attempt
+      ? [
+          `best_other=${handoff.best_other_attempt.attempt_id}(${formatEngineScores(handoff.best_other_attempt.engines).join(",")},registered=false,ready=false)`,
+        ]
+      : [];
     console.log(
       [
         row.turn_id,
@@ -2038,6 +2429,7 @@ async function main(args) {
         handoff.selected_attempt_id ?? "-",
         `attempts=${row.attempts}`,
         ...scores,
+        ...bestOther,
         row.refusal_reasons.join(","),
       ].join("\t"),
     );

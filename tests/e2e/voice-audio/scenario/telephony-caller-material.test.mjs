@@ -14,13 +14,18 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   callerScript,
+  proceduralNoiseWav,
   synthesisInput,
 } from "../../../fixtures/voice-audio-e2e/sources.mjs";
-import { sha256 } from "../../../fixtures/voice-audio-e2e/validate.mjs";
+import {
+  sha256,
+  validateCorpus,
+} from "../../../fixtures/voice-audio-e2e/validate.mjs";
 import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import {
   acceptedCriterionSha256s,
   buildReport,
+  checkManifestSynthesisSchema,
   criterionSha256,
   describeAttempt,
   DEV47_H11_TRIGGER_FORBIDDEN,
@@ -51,6 +56,16 @@ const measureScriptPath = fileURLToPath(
 );
 const manifestDir = fileURLToPath(
   new URL("../../../fixtures/voice-audio-e2e", import.meta.url),
+);
+const bookingResponsesDir = join(manifestDir, "booking-responses");
+const bookingResponsesManifest = JSON.parse(
+  readFileSync(join(bookingResponsesDir, "manifest.json"), "utf8"),
+);
+const triggerAudioDir = fileURLToPath(
+  new URL("trigger-audio", import.meta.url),
+);
+const triggerAudioManifest = JSON.parse(
+  readFileSync(join(triggerAudioDir, "manifest.json"), "utf8"),
 );
 
 const casesData = JSON.parse(readFileSync(casesUrl, "utf8"));
@@ -869,7 +884,12 @@ test("pinned real-VM transcripts reproduce utt_h02_01 pass, near-hit negation re
   );
   const jPass = judgeRecord(spec, h02Pass.record);
   assert.equal(jPass.eligible, true);
-  assert.equal(jPass.adoptable, true);
+  assert.equal(jPass.manifest_schema_compatible, false);
+  assert.deepEqual(jPass.manifest_schema_issues, [
+    "manifest_schema_kokoro_command_incompatible",
+  ]);
+  assert.equal(jPass.adoptable, false);
+  assert.equal(jPass.directly_registrable, false);
   assert.equal(jPass.ready, false);
   assert.equal(jPass.engines.Paraformer.passed, 10);
   assert.equal(jPass.engines.Paraformer.exact, 0);
@@ -1519,7 +1539,7 @@ test("handoff_for_corpus_writer binds ready, status, origin, hashes, and recipe 
       Paraformer: firstPositions(10, h02Base, h02Homophone),
       SenseVoice: firstPositions(10, h02Base, h02Homophone),
     },
-    { recipe: "slow-1.15", voice: 90 },
+    { recipe: "slow-1.1", voice: 90 },
   );
   const high = makeAttempt("utt_h02_01", h02Base, {
     recipe: "registered",
@@ -1548,9 +1568,18 @@ test("handoff_for_corpus_writer binds ready, status, origin, hashes, and recipe 
   assert.equal(lowHandoff.selected_registered, true);
   assert.equal(lowHandoff.wav_sha256, low.record.wav_sha256);
   assert.equal(lowHandoff.pcmu_sha256, low.record.pcmu_sha256);
-  assert.equal(lowHandoff.recipe, "slow-1.15");
+  assert.equal(lowHandoff.recipe, "slow-1.1");
   assert.equal(lowHandoff.voice, 90);
   assert.equal(lowHandoff.synthesis_command, low.record.synthesis.command);
+  assert.equal(lowHandoff.selected_engines.Paraformer.passed, 10);
+  assert.equal(lowHandoff.selected_engines.SenseVoice.passed, 10);
+  assert.equal(
+    lowHandoff.best_other_attempt.attempt_id,
+    high.record.attempt_id,
+  );
+  assert.equal(lowHandoff.best_other_attempt.engines.Paraformer.passed, 11);
+  assert.equal(lowHandoff.best_other_attempt.registered, false);
+  assert.equal(lowHandoff.best_other_attempt.ready, false);
   assert.equal(lowHandoff.alternative_candidates.length, 1);
   assert.equal(
     lowHandoff.alternative_candidates[0].attempt_id,
@@ -1944,6 +1973,687 @@ print("OK")
     );
     assert.equal(pyReplay.status, 0, pyReplay.stderr || pyReplay.stdout);
     assert.equal(pyReplay.stdout.trim().split("\n").at(-1), "OK");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("H02 distinguishes recognition eligibility from manifest.schema.json compatibility and ttsSeeds registration", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "telephony-caller-schema-"));
+  try {
+    mkdirSync(join(dir, "seeds"), { recursive: true });
+    const audio = tone(808);
+    const { originalFormat, transcodedFormat } = transcodeWavToPcmu(audio.wav);
+    const wavRel = "seeds/h02-probe.wav";
+    const ulawRel = "seeds/h02-probe.ulaw";
+    writeFileSync(join(dir, wavRel), audio.wav);
+    writeFileSync(join(dir, ulawRel), audio.pcmu);
+
+    const buildManifestEntry = (described) => ({
+      schema_version: "1.0.0",
+      utterances: [
+        {
+          utterance_id: "utt_" + "a".repeat(32),
+          case_id: "VA-H02",
+          turn_id: "utt_h02_01",
+          speaker_id: "spk_" + "b".repeat(32),
+          script_family_id: "script_" + "c".repeat(32),
+          recording_session_id: "rec_" + "d".repeat(32),
+          partition: "dev_tuning",
+          source_type: "synthetic_tts",
+          source_ref: "cases_86",
+          synthesis: {
+            ...described.synthesis,
+            input_sha256: described.input_sha256,
+          },
+          rights: {
+            status: "synthetic_test_only",
+            license: "internal_repo_synthetic_test_only_no_pii",
+            consent_evidence: null,
+          },
+          language_stratum: "cmn_tw_mandarin",
+          accent: "synthetic_mandarin_unspecified",
+          speech_rate: "normal",
+          noise_profile: "quiet_indoor",
+          original: {
+            location: wavRel,
+            sha256: sha256(audio.wav),
+            ...originalFormat,
+          },
+          transcoded: {
+            location: ulawRel,
+            sha256: sha256(audio.pcmu),
+            ...transcodedFormat,
+          },
+          scoring_only: { semantic_tags: [] },
+        },
+      ],
+    });
+
+    // 1. Exact Codex repro: slow-1.15 fails manifest.schema.json inside validateCorpus.
+    const desc115 = describeAttempt(spec, "utt_h02_01", "slow-1.15", 90);
+    assert.equal(desc115.manifest_schema_compatible, false);
+    assert.deepEqual(desc115.manifest_schema_issues, [
+      "manifest_schema_kokoro_command_incompatible",
+    ]);
+    await assert.rejects(
+      () => validateCorpus(buildManifestEntry(desc115), { assetRoot: dir }),
+      /manifest_schema_invalid: manifest\.utterances\[0\]/,
+    );
+
+    // 2. Control: slow-1.1 and registered pass manifest.schema.json and stop only at ttsSeeds.
+    for (const [recipe, voice] of [
+      ["slow-1.1", 90],
+      ["registered", 90],
+    ]) {
+      const descOk = describeAttempt(spec, "utt_h02_01", recipe, voice);
+      assert.equal(descOk.manifest_schema_compatible, true, recipe);
+      assert.deepEqual(descOk.manifest_schema_issues, [], recipe);
+      await assert.rejects(
+        () => validateCorpus(buildManifestEntry(descOk), { assetRoot: dir }),
+        /utterances\[0\]: tts_recipe_audio_mismatch/,
+      );
+    }
+
+    // 3. Direct checkManifestSynthesisSchema rejects wrong version/model/extra field.
+    assert.equal(
+      checkManifestSynthesisSchema(
+        spec.manifest_schema,
+        { ...desc115.synthesis, version: "wrong" },
+        desc115.input_sha256,
+      ).issues.includes("manifest_schema_kokoro_version_incompatible"),
+      true,
+    );
+
+    // 4. buildReport with only slow-1.15 passing reports schema-blocked (never adoptable or selected).
+    const h02SchemaBlocked = makeAttempt(
+      "utt_h02_01",
+      {},
+      { recipe: "slow-1.15", voice: 90 },
+    );
+    const blockedReport = buildFullReport([h02SchemaBlocked]);
+    assert.equal(blockedReport.summary.candidate_eligible, 0);
+    assert.equal(
+      blockedReport.summary.candidate_recognition_eligible_schema_blocked,
+      1,
+    );
+    assert.equal(blockedReport.summary.ready, 0);
+    const blockedTurn = blockedReport.turns.find(
+      (t) => t.turn_id === "utt_h02_01",
+    );
+    assert.equal(
+      blockedTurn.status,
+      "candidate_recognition_eligible_schema_blocked",
+    );
+    assert.equal(blockedTurn.ready, false);
+    assert.equal(blockedTurn.adoptable.length, 0);
+    assert.equal(blockedTurn.schema_blocked_candidates.length, 1);
+    const blockedHandoff = blockedReport.handoff_for_corpus_writer.find(
+      (h) => h.turn_id === "utt_h02_01",
+    );
+    assert.equal(blockedHandoff.selected_attempt_id, null);
+    assert.equal(blockedHandoff.selected_origin, null);
+    assert.equal(blockedHandoff.selected_registered, false);
+    assert.equal(blockedHandoff.directly_registrable, false);
+    assert.equal(blockedHandoff.ready, false);
+    assert.equal(blockedHandoff.schema_blocked_candidates.length, 1);
+    assert.ok(
+      blockedHandoff.registration_prerequisites.some((p) =>
+        p.includes("manifest.schema.json"),
+      ),
+    );
+    assert.ok(
+      blockedHandoff.registration_prerequisites.some((p) =>
+        p.includes("ttsSeeds"),
+      ),
+    );
+
+    // 5. buildReport with schema-compatible slow-1.1 passing is candidate_eligible
+    //    but still directly_registrable=false until ttsSeeds is updated.
+    const h02Compat = makeAttempt(
+      "utt_h02_01",
+      {},
+      { recipe: "slow-1.1", voice: 90 },
+    );
+    const compatReport = buildFullReport([h02Compat]);
+    const compatHandoff = compatReport.handoff_for_corpus_writer.find(
+      (h) => h.turn_id === "utt_h02_01",
+    );
+    assert.equal(compatHandoff.status, "candidate_eligible");
+    assert.equal(compatHandoff.ready, false);
+    assert.equal(compatHandoff.selected_manifest_schema_compatible, true);
+    assert.equal(compatHandoff.selected_tts_seed_registered, false);
+    assert.equal(compatHandoff.directly_registrable, false);
+    assert.ok(
+      compatHandoff.registration_prerequisites.some((p) =>
+        p.includes("ttsSeeds"),
+      ),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reportFromFiles rejects booking-responses, trigger-audio, and procedural white noise even under subset manifests", async () => {
+  const b01Clip = bookingResponsesManifest.clips.find(
+    (c) => c.case_id === "VA-B01" && c.original.location.includes("b01-pickup"),
+  );
+  const a01Clip = triggerAudioManifest.clips.find(
+    (c) => c.case_id === "VA-A01" && c.turn === "main",
+  );
+  const noiseWav = proceduralNoiseWav();
+  const noisePcmu = transcodeWavToPcmu(noiseWav).bytes;
+  const noiseWavSha = sha256(noiseWav);
+  const noisePcmuSha = sha256(noisePcmu);
+  assert.ok(b01Clip && a01Clip);
+
+  const dir = mkdtempSync(join(tmpdir(), "telephony-caller-foreign-"));
+  try {
+    const h05Clip = manifest.utterances.find(
+      (u) => u.case_id === "VA-H05" && u.turn_id === "utt_h05_01",
+    );
+    mkdirSync(join(dir, "seeds"), { recursive: true });
+    copyFileSync(
+      join(manifestDir, h05Clip.original.location),
+      join(dir, h05Clip.original.location),
+    );
+    copyFileSync(
+      join(manifestDir, h05Clip.transcoded.location),
+      join(dir, h05Clip.transcoded.location),
+    );
+    const subsetManifestPath = join(dir, "manifest.json");
+    const subsetBytes = JSON.stringify({
+      schema_version: manifest.schema_version,
+      utterances: [h05Clip],
+    });
+    writeFileSync(subsetManifestPath, subsetBytes);
+    const h10Gap = makeAttempt("utt_h10_01", "聽不懂");
+
+    const cases = [
+      {
+        name: "b01-pickup-both",
+        manifest: undefined,
+        wavSha: b01Clip.original.sha256,
+        pcmuSha: b01Clip.transcoded.sha256,
+        wavBytes: readFileSync(join(manifestDir, b01Clip.original.location)),
+        pcmuBytes: readFileSync(join(manifestDir, b01Clip.transcoded.location)),
+        expect: /cross_case_audio_borrowed:.*VA-B01\/utt_b01_01/,
+      },
+      {
+        name: "b01-pickup-pcmu-only",
+        manifest: undefined,
+        wavSha: "a".repeat(64),
+        pcmuSha: b01Clip.transcoded.sha256,
+        expect: /cross_case_audio_borrowed:.*VA-B01\/utt_b01_01/,
+      },
+      {
+        name: "a01-trigger-both",
+        manifest: undefined,
+        wavSha: a01Clip.wav.sha256,
+        pcmuSha: a01Clip.pcmu.sha256,
+        wavBytes: readFileSync(join(triggerAudioDir, a01Clip.wav.location)),
+        pcmuBytes: readFileSync(join(triggerAudioDir, a01Clip.pcmu.location)),
+        expect: /cross_case_audio_borrowed:.*VA-A01\/main/,
+      },
+      {
+        name: "a01-trigger-wav-only",
+        manifest: undefined,
+        wavSha: a01Clip.wav.sha256,
+        pcmuSha: "b".repeat(64),
+        expect: /cross_case_audio_borrowed:.*VA-A01\/main/,
+      },
+      {
+        name: "noise-subset-both",
+        manifest: subsetManifestPath,
+        wavSha: noiseWavSha,
+        pcmuSha: noisePcmuSha,
+        wavBytes: noiseWav,
+        pcmuBytes: noisePcmu,
+        expect:
+          /cross_case_audio_borrowed:.*VA-L01\/utt_l01_01:procedural_noise/,
+      },
+      {
+        name: "noise-subset-pcmu-only",
+        manifest: subsetManifestPath,
+        wavSha: "c".repeat(64),
+        pcmuSha: noisePcmuSha,
+        expect:
+          /cross_case_audio_borrowed:.*VA-L01\/utt_l01_01:procedural_noise/,
+      },
+    ];
+
+    for (const tc of cases) {
+      const recDir = join(dir, tc.name);
+      mkdirSync(recDir);
+      const forged = makeAttempt(
+        "utt_h02_01",
+        {},
+        {
+          recipe: "slow-1.1",
+          voice: 90,
+          wav_sha256: tc.wavSha,
+          pcmu_sha256: tc.pcmuSha,
+        },
+      );
+      writeFileSync(
+        join(recDir, `${forged.record.attempt_id}.json`),
+        JSON.stringify(forged.record),
+      );
+      if (tc.wavBytes) {
+        writeFileSync(
+          join(recDir, `${forged.record.attempt_id}.wav`),
+          tc.wavBytes,
+        );
+      }
+      if (tc.pcmuBytes) {
+        writeFileSync(
+          join(recDir, `${forged.record.attempt_id}.ulaw`),
+          tc.pcmuBytes,
+        );
+      }
+      writeFileSync(
+        join(recDir, `${h10Gap.record.attempt_id}.json`),
+        JSON.stringify(h10Gap.record),
+      );
+      await assert.rejects(
+        () => reportFromFiles({ records: recDir, manifest: tc.manifest }),
+        tc.expect,
+        tc.name,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("registered dual-take binds selected scores to registered clip, rejects synthesis conflicts, and CLI separates best_other", () => {
+  const h02Base = callerScript("VA-H02", "utt_h02_01");
+  const h02Homophone = h02Base.replace("行李箱", "行立箱");
+  const v68 = makeAttempt(
+    "utt_h02_01",
+    {
+      Paraformer: firstPositions(8, h02Base, h02Homophone),
+      SenseVoice: firstPositions(8, h02Base, h02Homophone),
+    },
+    {
+      attempt_id: "utt_h02_01.v68.1",
+      recipe: "registered",
+      voice: 68,
+    },
+  );
+  const v90High = makeAttempt(
+    "utt_h02_01",
+    {
+      Paraformer: firstPositions(10, h02Base, h02Homophone),
+      SenseVoice: firstPositions(10, h02Base, h02Homophone),
+    },
+    {
+      attempt_id: "utt_h02_01.slow-1.1.v90.1",
+      recipe: "slow-1.1",
+      voice: 90,
+    },
+  );
+  const regEntry = {
+    case_id: "VA-H02",
+    turn_id: "utt_h02_01",
+    source_type: "synthetic_tts",
+    source_ref: "cases_86",
+    synthesis: {
+      ...v68.record.synthesis,
+      input_sha256: v68.record.input_sha256,
+    },
+    original: { sha256: v68.record.wav_sha256 },
+    transcoded: { sha256: v68.record.pcmu_sha256 },
+  };
+  const regUtterances = [...unregisteredUtterances, regEntry];
+
+  // 1. Matching registered v68.1 (8/11) vs higher unregistered v90.1 (10/11).
+  const rep = buildFullReport([v68, v90High], { utterances: regUtterances });
+  const h = rep.handoff_for_corpus_writer.find(
+    (x) => x.turn_id === "utt_h02_01",
+  );
+  assert.equal(h.status, "registered_clip_eligible");
+  assert.equal(h.ready, true);
+  assert.equal(h.selected_attempt_id, "utt_h02_01.v68.1");
+  assert.equal(h.recipe, "registered");
+  assert.equal(h.voice, 68);
+  assert.equal(h.selected_engines.Paraformer.passed, 8);
+  assert.equal(h.selected_engines.SenseVoice.passed, 8);
+  assert.equal(h.best_other_attempt.attempt_id, "utt_h02_01.slow-1.1.v90.1");
+  assert.equal(h.best_other_attempt.engines.Paraformer.passed, 10);
+  assert.equal(h.best_other_attempt.engines.SenseVoice.passed, 10);
+  assert.equal(h.best_other_attempt.registered, false);
+  assert.equal(h.best_other_attempt.ready, false);
+
+  // 2. Tampering candidate recipe/voice/synthesis to slow-1.1/78 while manifest is sid=68 must throw.
+  const desc78 = describeAttempt(spec, "utt_h02_01", "slow-1.1", 78);
+  const tampered = {
+    audio: v68.audio,
+    record: {
+      ...v68.record,
+      recipe: "slow-1.1",
+      voice: 78,
+      synthesis: desc78.synthesis,
+    },
+  };
+  assert.throws(
+    () => buildFullReport([tampered, v90High], { utterances: regUtterances }),
+    /registered_clip_synthesis_mismatch:utt_h02_01\.v68\.1/,
+  );
+
+  // 3. Corpus origin with reg.synthesis binds selected_engines, command, and best_other_attempt.
+  const corpusAudio = tone(812);
+  const corpusRec = makeAttempt(
+    "utt_h02_01",
+    {
+      Paraformer: firstPositions(8, h02Base, h02Homophone),
+      SenseVoice: firstPositions(8, h02Base, h02Homophone),
+    },
+    {
+      attempt_id: "utt_h02_01.corpus.812",
+      origin: "corpus",
+      recipe: null,
+      voice: null,
+      synthesis: null,
+      wav_sha256: sha256(corpusAudio.wav),
+      pcmu_sha256: sha256(corpusAudio.pcmu),
+    },
+  );
+  corpusRec.audio = corpusAudio;
+  const corpusDesc = describeAttempt(spec, "utt_h02_01", "registered", 68);
+  const corpusRep = buildFullReport([corpusRec, v90High], {
+    utterances: [
+      ...unregisteredUtterances,
+      {
+        case_id: "VA-H02",
+        turn_id: "utt_h02_01",
+        source_type: "synthetic_tts",
+        source_ref: "cases_86",
+        synthesis: {
+          ...corpusDesc.synthesis,
+          input_sha256: corpusDesc.input_sha256,
+        },
+        original: { sha256: corpusRec.record.wav_sha256 },
+        transcoded: { sha256: corpusRec.record.pcmu_sha256 },
+      },
+    ],
+  });
+  const ch = corpusRep.handoff_for_corpus_writer.find(
+    (x) => x.turn_id === "utt_h02_01",
+  );
+  assert.equal(ch.selected_origin, "corpus");
+  assert.equal(ch.synthesis_command, corpusDesc.synthesis.command);
+  assert.equal(ch.selected_engines.Paraformer.passed, 8);
+  assert.equal(ch.best_other_attempt.attempt_id, "utt_h02_01.slow-1.1.v90.1");
+
+  // 4. Real CLI output prints v68.1's own 8/11 scores and lists v90.1 separately as best_other.
+  //    Bypass validateCorpus only at the simulated manifest boundary so the real CLI formatting runs unmodified.
+  const dir = mkdtempSync(join(tmpdir(), "telephony-caller-cli-bind-"));
+  try {
+    const recDir = join(dir, "records");
+    mkdirSync(recDir);
+    mkdirSync(join(dir, "seeds"), { recursive: true });
+    const h10Gap = makeAttempt("utt_h10_01", "聽不懂");
+    for (const item of [v68, v90High, h10Gap]) {
+      writeFileSync(
+        join(recDir, `${item.record.attempt_id}.json`),
+        JSON.stringify(item.record),
+      );
+      writeFileSync(
+        join(recDir, `${item.record.attempt_id}.wav`),
+        item.audio.wav,
+      );
+      writeFileSync(
+        join(recDir, `${item.record.attempt_id}.ulaw`),
+        item.audio.pcmu,
+      );
+    }
+    writeFileSync(join(dir, "seeds/v68.wav"), v68.audio.wav);
+    writeFileSync(join(dir, "seeds/v68.ulaw"), v68.audio.pcmu);
+    const simManifestPath = join(dir, "manifest.json");
+    writeFileSync(
+      simManifestPath,
+      JSON.stringify({
+        schema_version: "1.0.0",
+        utterances: [
+          {
+            ...regEntry,
+            original: {
+              location: "seeds/v68.wav",
+              sha256: v68.record.wav_sha256,
+            },
+            transcoded: {
+              location: "seeds/v68.ulaw",
+              sha256: v68.record.pcmu_sha256,
+            },
+          },
+        ],
+      }),
+    );
+    const loaderPath = join(dir, "bypass-validate.mjs");
+    writeFileSync(
+      loaderPath,
+      `
+import { registerHooks } from "node:module";
+registerHooks({
+  load(url, context, nextLoad) {
+    if (url.endsWith("/tests/fixtures/voice-audio-e2e/validate.mjs")) {
+      const res = nextLoad(url, context);
+      const src = res.source.toString().replace(
+        "export async function validateCorpus(",
+        "export async function validateCorpus() { return { playbackAssets: [], sourceCounts: {}, humanHoldout: {} }; } async function _origValidateCorpus(",
+      );
+      return { format: "module", source: src, shortCircuit: true };
+    }
+    return nextLoad(url, context);
+  },
+});
+`,
+    );
+    const cliRun = spawnSync(
+      "node",
+      [
+        "--import",
+        loaderPath,
+        scriptPath,
+        "--records",
+        recDir,
+        "--manifest",
+        simManifestPath,
+      ],
+      { encoding: "utf8", timeout: 30000 },
+    );
+    assert.equal(cliRun.status, 0, cliRun.stderr || cliRun.stdout);
+    const h02Line = cliRun.stdout
+      .split("\n")
+      .find((line) => line.startsWith("utt_h02_01\t"));
+    assert.ok(h02Line, cliRun.stdout);
+    assert.match(
+      h02Line,
+      /utt_h02_01\.v68\.1\tattempts=2\tParaformer=8\/11\tSenseVoice=8\/11\tbest_other=utt_h02_01\.slow-1\.1\.v90\.1\(Paraformer=10\/11,SenseVoice=10\/11,registered=false,ready=false\)/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("measure.py rejects conflicting or empty --replay flags and replays early-stopped records position-by-position", () => {
+  const dir = mkdtempSync(join(tmpdir(), "telephony-caller-py-replay-"));
+  try {
+    // 1. CLI rejects --replay combined with recording flags and empty --replay.
+    const badCombos = [
+      ["--replay", "--verify-corpus", "utt_h12_01"],
+      ["--replay"],
+      ["--replay", "--full", "dummy.json"],
+      ["--replay", "--keep-audio", "dummy.json"],
+      ["--replay", "--diagnostic", "dummy.json"],
+      ["--replay", "--stop-on-pass", "dummy.json"],
+      ["--replay", "--skip-existing", "dummy.json"],
+    ];
+    for (const flags of badCombos) {
+      const proc = spawnSync(
+        "python3",
+        [
+          "-B",
+          measureScriptPath,
+          ...flags,
+          "--cli",
+          dir,
+          "--wheel",
+          dir,
+          "--paraformer",
+          dir,
+        ],
+        { encoding: "utf8", timeout: 30000 },
+      );
+      assert.equal(proc.status, 2, `${flags.join(" ")}: ${proc.stderr}`);
+      assert.match(proc.stderr, /--replay/);
+    }
+
+    // 2. Deterministic v93.4-shaped early-stop record (PA 7 measured with 4 failures, SV 0).
+    const h10Ok = "没关系那你们下午两点到四点回拨我这支电话就好";
+    const h10Homophone = "没关系那你们下午两点到四点回拨我这只电话就好";
+    const paMap = {
+      0: h10Ok,
+      100: h10Ok,
+      200: h10Homophone,
+      300: h10Homophone,
+      400: h10Ok,
+      500: h10Homophone,
+      600: h10Homophone,
+    };
+    const earlyAudio = tone(934);
+    const earlyRec = makeAttempt(
+      "utt_h10_01",
+      {},
+      {
+        attempt_id: "utt_h10_01.registered.v93.early",
+        recipe: "registered",
+        voice: 93,
+        wav_sha256: sha256(earlyAudio.wav),
+        pcmu_sha256: sha256(earlyAudio.pcmu),
+        stopped_early: true,
+        measurements: {
+          Paraformer: Object.entries(paMap).map(([ms, text]) => ({
+            position_ms: Number(ms),
+            text,
+          })),
+          SenseVoice: [],
+        },
+      },
+    );
+    const judgedEarly = judgeRecord(spec, earlyRec.record);
+    assert.equal(judgedEarly.complete, false);
+    assert.equal(judgedEarly.eligible, false);
+    assert.equal(judgedEarly.adoptable, false);
+    assert.equal(judgedEarly.ready, false);
+
+    const writeRec = (name, rec, audio) => {
+      const p = join(dir, `${name}.json`);
+      writeFileSync(p, JSON.stringify(rec));
+      writeFileSync(join(dir, `${name}.wav`), audio.wav);
+      writeFileSync(join(dir, `${name}.ulaw`), audio.pcmu);
+      return p;
+    };
+    const earlyPath = writeRec("early", earlyRec.record, earlyAudio);
+    const earlyDiffRec = structuredClone(earlyRec.record);
+    earlyDiffRec.measurements.Paraformer[0].text = h10Homophone;
+    const earlyDiffPath = writeRec("early_diff", earlyDiffRec, earlyAudio);
+
+    const invalidEarlyRec = structuredClone(earlyRec.record);
+    invalidEarlyRec.measurements.Paraformer =
+      invalidEarlyRec.measurements.Paraformer.slice(0, 4); // only 2 failures -> uncertain!
+    const invalidEarlyPath = writeRec(
+      "early_invalid",
+      invalidEarlyRec,
+      earlyAudio,
+    );
+
+    const badSynthRec = structuredClone(earlyRec.record);
+    badSynthRec.synthesis = describeAttempt(
+      spec,
+      "utt_h10_01",
+      "slow-1.1",
+      93,
+    ).synthesis;
+    const badSynthPath = writeRec("bad_synth", badSynthRec, earlyAudio);
+
+    const completeRec = makeAttempt("utt_h10_01", h10Homophone, {
+      attempt_id: "utt_h10_01.registered.v93.full",
+      recipe: "registered",
+      voice: 93,
+      wav_sha256: sha256(earlyAudio.wav),
+      pcmu_sha256: sha256(earlyAudio.pcmu),
+    });
+    const completePath = writeRec("complete", completeRec.record, earlyAudio);
+
+    const pyTest = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `
+import contextlib, importlib.util, io, pathlib, sys
+spec = importlib.util.spec_from_file_location("m", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+work = pathlib.Path(sys.argv[2])
+pa_map = {
+    0: "没关系那你们下午两点到四点回拨我这支电话就好",
+    100: "没关系那你们下午两点到四点回拨我这支电话就好",
+    200: "没关系那你们下午两点到四点回拨我这只电话就好",
+    300: "没关系那你们下午两点到四点回拨我这只电话就好",
+    400: "没关系那你们下午两点到四点回拨我这支电话就好",
+    500: "没关系那你们下午两点到四点回拨我这只电话就好",
+    600: "没关系那你们下午两点到四点回拨我这只电话就好",
+}
+recs = {"Paraformer": object(), "SenseVoice": object()}
+plan = mod.describe("utt_h10_01", "registered", "93")
+mod.hear = lambda r, _p, pos: pa_map.get(pos, "没关系那你们下午两点到四点回拨我这只电话就好")
+heard, complete, passed = mod.measure(recs, pathlib.Path(sys.argv[3]).with_suffix(".ulaw").read_bytes(), plan, False)
+assert complete is False and passed is False
+assert len(heard["Paraformer"]) == 7 and len(heard["SenseVoice"]) == 0
+
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    assert mod.replay(recs, [], sys.argv[3], work) is True
+assert "same stopped_early=true complete=false adoptable=false" in buf.getvalue(), buf.getvalue()
+
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    assert mod.replay(recs, [], sys.argv[4], work) is False
+assert "DIFFERENT stopped_early=true complete=false adoptable=false" in buf.getvalue(), buf.getvalue()
+
+for path, expected in [
+    (sys.argv[5], "stopped_before_result_was_certain"),
+    (sys.argv[6], "synthesis_mismatch"),
+]:
+    try:
+        mod.replay(recs, [], path, work)
+        raise AssertionError(f"expected failure for {path}")
+    except SystemExit as exc:
+        assert expected in str(exc), (path, str(exc), expected)
+
+mod.hear = lambda _r, _p, _pos: "没关系那你们下午两点到四点回拨我这只电话就好"
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    assert mod.replay(recs, [], sys.argv[7], work) is True
+out = buf.getvalue().strip()
+assert out.endswith(" same") and "stopped_early=true" not in out, out
+print("OK")
+`,
+        measureScriptPath,
+        dir,
+        earlyPath,
+        earlyDiffPath,
+        invalidEarlyPath,
+        badSynthPath,
+        completePath,
+      ],
+      { encoding: "utf8", timeout: 60000 },
+    );
+    assert.equal(pyTest.status, 0, pyTest.stderr || pyTest.stdout);
+    assert.equal(pyTest.stdout.trim().split("\n").at(-1), "OK");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
