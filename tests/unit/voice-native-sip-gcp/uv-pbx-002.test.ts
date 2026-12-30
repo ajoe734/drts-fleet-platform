@@ -36462,6 +36462,30 @@ describe("paired carrier media start phase", () => {
     },
   );
 
+  it.each(eitherTime.map((paired) => ({ paired })))(
+    "begins nothing for a caller whose StasisStart comes after that of one who entered later, whom PBX no longer had (paired=$paired)",
+    async ({ paired }) => {
+      const pbx = scriptedPbx();
+      const c = callersInTurn(pbx, { paired, isTimed: false });
+      const { f } = c;
+      try {
+        await c.start(0);
+        await c.connect();
+        const [between, last] = [c.callers[1]!, c.callers[2]!];
+        pbx.held.delete("chan-1");
+        await f.fireAri(last.inbound);
+        await untilOver(f);
+        expect(c.getAdmissions()).toBe(1);
+        await f.fireAri(between.inbound);
+        await untilOver(f);
+        expect(c.getAdmissions()).toBe(1);
+        expect(answersOf(f)).toBe(1);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
   /** When someone entered Stasis, left it and ended, in ms. Those before the
    * last one are never admitted. */
   type InTurn = {
