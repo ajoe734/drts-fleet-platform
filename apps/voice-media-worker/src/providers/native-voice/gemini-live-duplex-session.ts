@@ -75,6 +75,13 @@ export interface GeminiLiveSessionOptions {
    * current `Asia/Taipei` time context. Never used for isolated confirmation
    * setups. Defaults to `() => new Date()`. */
   now?: VoiceClock;
+  /** Opt-in flag to send `inputAudioTranscription: {}` on the main dialogue
+   * socket. Defaults to `false` because Vertex `gemini-live-2.5-flash-native-audio`
+   * (`v1beta1`) deterministically drops the main dialogue socket with WebSocket
+   * `1011` / HTTP `500` / gRPC `13` (`INTERNAL`) on Turn 2 when enabled alongside
+   * automatic VAD and function declarations (reproduced in DEV-5 Runs #37 and
+   * #38). Isolated confirmation sockets always enable `inputAudioTranscription: {}`. */
+  enableMainDialogueInputTranscription?: boolean;
 }
 
 /**
@@ -626,9 +633,11 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
                   realtimeInputConfig: {
                     automaticActivityDetection: { disabled: true },
                   },
+                  inputAudioTranscription: {},
                 }
-              : {}),
-            inputAudioTranscription: {},
+              : this.options.enableMainDialogueInputTranscription
+                ? { inputAudioTranscription: {} }
+                : {}),
             tools: [{ functionDeclarations }],
           },
         }),
