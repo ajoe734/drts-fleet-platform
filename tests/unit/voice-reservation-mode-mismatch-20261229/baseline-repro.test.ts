@@ -62,7 +62,7 @@ const ON_DEMAND_BOOKING_ARGS = {
 };
 
 describe("VOICE-RESERVATION-MODE-MISMATCH-20261229 run-36 regression (fixed dual-provider wiring)", () => {
-  it("GeminiLiveDuplexSession enables main-dialogue inputAudioTranscription and blocks consecutive 678ms on_demand calls before new caller speech", async () => {
+  it("GeminiLiveDuplexSession omits main-dialogue inputAudioTranscription by default (opt-in enables it) and still blocks consecutive 678ms on_demand calls when transcripts arrive", async () => {
     const sockets: MockTransport[] = [];
     const events: NativeVoiceDuplexEvent[] = [];
     const session = new GeminiLiveDuplexSession(
@@ -89,11 +89,44 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229 run-36 regression (fixed dual
       const setupFrame = socket.sent[0] as {
         setup?: { inputAudioTranscription?: unknown };
       };
-      expect(setupFrame.setup?.inputAudioTranscription).toEqual({});
+      expect(setupFrame.setup?.inputAudioTranscription).toBeUndefined();
       expect(session.supportsInputTranscript).toBe(false);
 
       socket.message({ setupComplete: { sessionId: "fixed-gemini-1" } });
       await connecting;
+
+      // Also verify opt-in flag still enables main-dialogue inputAudioTranscription.
+      const optInSockets: MockTransport[] = [];
+      const optInSession = new GeminiLiveDuplexSession(
+        () => {
+          const mock = createMockTransport();
+          optInSockets.push(mock);
+          return mock.transport;
+        },
+        {
+          url: "wss://example.invalid/gemini",
+          headers: {},
+          model: "gemini-live-2.5-flash-native-audio",
+          voice: "Aoede",
+          now: () => new Date("2026-12-29T05:00:00Z"),
+          enableMainDialogueInputTranscription: true,
+        },
+      );
+      try {
+        const optInConnecting = optInSession.connect();
+        const optInSocket = optInSockets[0]!;
+        optInSocket.open();
+        const optInSetup = optInSocket.sent[0] as {
+          setup?: { inputAudioTranscription?: unknown };
+        };
+        expect(optInSetup.setup?.inputAudioTranscription).toEqual({});
+        optInSocket.message({
+          setupComplete: { sessionId: "fixed-gemini-opt-in" },
+        });
+        await optInConnecting;
+      } finally {
+        optInSession.terminate();
+      }
 
       // Caller says they want a reservation for tomorrow morning at 6:30.
       socket.message({

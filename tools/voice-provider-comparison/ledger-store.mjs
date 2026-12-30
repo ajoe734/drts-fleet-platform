@@ -717,6 +717,8 @@ export function createPersistentLedgerHandle(ledgerPath) {
     },
     recordIncrementalSpend({
       provider,
+      callId,
+      usageRejection = null,
       deltaUsd = 0,
       previousReservedUsd = undefined,
       reservationReleaseUsd = 0,
@@ -933,6 +935,19 @@ export function createPersistentLedgerHandle(ledgerPath) {
               stopped = true;
               stopReason = "budget_headroom_exhausted_mid_call";
             }
+          }
+          // Persist the diagnostic, charge and stop under one lock, even if
+          // the worker exits before the end_call settlement.
+          if (usageRejection) {
+            stopped = true;
+            stopReason ??= "invalid_usage_report";
+            fresh.entries.push({
+              ts: new Date().toISOString(),
+              event: "gemini:invalid_usage_report",
+              call_id: callId,
+              charged_upper_bound_usd: deltaUsd,
+              usage_rejection: usageRejection,
+            });
           }
           if (stopped) {
             g.stopped = true;

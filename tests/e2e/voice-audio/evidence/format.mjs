@@ -4,8 +4,13 @@ import { scanTextForDeniedPatterns } from "../../../../tools/voice-d2-live-provi
 
 export const VERSION = 2;
 export const LIVE = "D2_sip_audio_live_provider";
-export const DETERMINISTIC = "D2_sip_audio_deterministic_provider";
-export const MEDIA_ONLY = "D2_deterministic_media_only";
+export const DETERMINISTIC = "media_only_deterministic";
+// Only the content-addressed store may read this old v2 pair. Neither
+// string is a current class, pass label or profile.
+export const archivedMedia = Object.freeze({
+  evidenceClass: "D2_sip_audio_deterministic_provider",
+  evidenceLabel: "D2_deterministic_media_only",
+});
 export const STATUSES = Object.freeze(["pass", "fail", "blocked", "not_run"]);
 export const STAGES = Object.freeze([
   "SIP_SIGNALING",
@@ -197,7 +202,8 @@ export function manifestBytes(manifest) {
 export const manifestSha256 = (manifest) =>
   digestBytes(manifestBytes(manifest));
 
-export const scopeShape = shape(
+const currentClass = oneOf(LIVE, DETERMINISTIC);
+const storedScopeShape = shape(
   {
     candidateSha: commitSha,
     candidateIdHash: hash,
@@ -215,7 +221,7 @@ export const scopeShape = shape(
     toolSchemaSha256: hash,
     environment: oneOf("isolated_hosted"),
     runNamespaceHash: hash,
-    evidenceClass: oneOf(LIVE, DETERMINISTIC),
+    evidenceClass: oneOf(LIVE, DETERMINISTIC, archivedMedia.evidenceClass),
     provider: oneOf("openai_realtime", "gemini_live", "deterministic"),
     model: slug,
     region: slug,
@@ -236,6 +242,33 @@ export const scopeShape = shape(
     pricingSha256: hash,
   },
 );
+
+export function scopeShape(scope, path) {
+  storedScopeShape(scope, path);
+  currentClass(scope.evidenceClass, `${path}.evidenceClass`);
+}
+
+// The hosted preflight checks a proposed profile after pricing the scope.
+// Enforce the binding here for both current and archived run manifests.
+function runScope(scope, path) {
+  storedScopeShape(scope, path);
+  const { evidenceClass, provider, profile } = scope;
+  const live = evidenceClass === LIVE;
+  check(
+    live === (provider !== "deterministic"),
+    `${path}.provider`,
+    "evidence_class_mismatch",
+  );
+  // Other independently pinned identifiers stay in their own scopes.
+  const hosted = [LIVE, DETERMINISTIC, "D1_contract_unit", "D1_real_db"];
+  check(
+    profile !== archivedMedia.evidenceClass &&
+      profile !== archivedMedia.evidenceLabel &&
+      (!hosted.includes(profile) || live === (profile === LIVE)),
+    `${path}.profile`,
+    "evidence_profile_mismatch",
+  );
+}
 
 const outcome = oneOf("succeeded", "denied", "failed", "committed", "replayed");
 const plannedTool = shape(
@@ -620,7 +653,7 @@ const checkpoint = shape({
   result: oneOf("pass", "fail"),
   trace: controlledArtifact,
 });
-export const caseShape = shape(
+const storedCaseShape = shape(
   {
     version: oneOf(VERSION),
     scopeSha256: hash,
@@ -629,7 +662,7 @@ export const caseShape = shape(
     status: oneOf(...STATUSES),
   },
   {
-    evidenceLabel: oneOf(LIVE, MEDIA_ONLY),
+    evidenceLabel: oneOf(LIVE, DETERMINISTIC, archivedMedia.evidenceLabel),
     execution: shape({
       startedAt: timestamp,
       endedAt: timestamp,
@@ -698,10 +731,47 @@ const runCase = shape(
     }),
   },
 );
-export const runShape = shape({
+const storedRunShape = shape({
   version: oneOf(VERSION),
   runIdHash: hash,
-  scope: scopeShape,
+  scope: runScope,
   planSha256: hash,
   cases: list(runCase, 1, fixtures.size),
 });
+
+export function caseShape(record, path) {
+  storedCaseShape(record, path);
+  if (Object.hasOwn(record, "evidenceLabel"))
+    currentClass(record.evidenceLabel, `${path}.evidenceLabel`);
+}
+
+export function runShape(run, path) {
+  storedRunShape(run, path);
+  currentClass(run.scope.evidenceClass, `${path}.scope.evidenceClass`);
+}
+
+// Only the decoder sees the wider v2 shapes. Verify the original bytes before
+// accepting a historical spelling, without normalizing any hashed field.
+const storedShapes = {
+  runs: storedRunShape,
+  cases: storedCaseShape,
+  plans: planShape,
+};
+export function decodeManifest(kind, sha256, bytes) {
+  check(Object.hasOwn(storedShapes, kind), "manifest", "unexpected_value");
+  check(
+    Buffer.isBuffer(bytes) && digestBytes(bytes) === sha256,
+    kind,
+    "manifest_file_digest_mismatch",
+  );
+  let value;
+  try {
+    value = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    check(false, kind, "invalid_manifest_json");
+  }
+  storedShapes[kind](value, kind);
+  // This rejects duplicate keys, unsafe numbers, and same-value alternate encodings.
+  check(bytes.equals(manifestBytes(value)), kind, "noncanonical_manifest_file");
+  return value;
+}

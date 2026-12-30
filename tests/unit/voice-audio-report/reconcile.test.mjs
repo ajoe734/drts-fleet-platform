@@ -10,7 +10,6 @@ import {
   LIVE,
   manifestBytes,
   manifestSha256,
-  MEDIA_ONLY,
   providerInputDeliveryProjection,
   STAGES,
   VERSION,
@@ -452,7 +451,7 @@ function passRecord({ runKey }) {
   return {
     version: VERSION,
     status: "pass",
-    evidenceLabel: MEDIA_ONLY,
+    evidenceLabel: DETERMINISTIC,
     execution: {
       startedAt: "2026-12-14T00:10:00.000Z",
       endedAt: "2026-12-14T00:10:01.000Z",
@@ -667,7 +666,7 @@ test("deriveHarnessOutcome maps canonical status/stage onto the harness vocabula
 
 test("deriveFormalStatus only credits a real live-provider pass as formally passed; a media-only pass on a case that owes a D2 report stays not_run", () => {
   const livePass = { status: "pass", evidenceLabel: LIVE };
-  const mediaPass = { status: "pass", evidenceLabel: MEDIA_ONLY };
+  const mediaPass = { status: "pass", evidenceLabel: DETERMINISTIC };
   assert.equal(deriveFormalStatus(livePass, true), "passed");
   assert.equal(deriveFormalStatus(mediaPass, true), "not_run");
   // A case outside the D2 obligation has nothing to gate the pass on here;
@@ -4586,3 +4585,136 @@ for (const status of ["fail", "blocked", "not_run"]) {
     assert.equal(pending(), false);
   });
 }
+
+function profileAttempt(profile, live, change = {}) {
+  const args = {
+    candidateSha: CANDIDATE_A,
+    profile,
+    caseId: "VA-L03",
+    runKey: `profile-${profile}`,
+  };
+  const scope = buildScope({
+    ...args,
+    evidenceClass: live ? LIVE : DETERMINISTIC,
+  });
+  const record = live ? livePassRecord(args) : passRecord(args);
+  Object.assign(scope, change.scope);
+  if (change.label) record.evidenceLabel = change.label;
+  if (change.mode) record.execution.observed.provider.mode = change.mode;
+  return {
+    candidateSha: args.candidateSha,
+    profile,
+    attemptedAt: "2026-12-14T00:00:00.000Z",
+    ...buildBundle({ ...args, scope, record }),
+  };
+}
+
+test("re-pinned mismatches and historical media get no artifact attestation or report credit", async () => {
+  const oldClass = "D2_sip_audio_deterministic_provider";
+  const oldLabel = "D2_deterministic_media_only";
+  const badProfile = "evidence_profile_mismatch";
+  const map = loadCaseMap();
+  for (const [input, code] of [
+    ...[
+      DETERMINISTIC,
+      "D1_contract_unit",
+      "D1_real_db",
+      oldClass,
+      oldLabel,
+    ].map((profile) => [profileAttempt(profile, true), badProfile]),
+    ...[LIVE, oldClass, oldLabel].map((profile) => [
+      profileAttempt(profile, false),
+      badProfile,
+    ]),
+    [
+      profileAttempt(LIVE, true, { scope: { provider: "deterministic" } }),
+      "evidence_class_mismatch",
+    ],
+    [
+      profileAttempt(DETERMINISTIC, false, {
+        scope: { provider: "openai_realtime" },
+      }),
+      "evidence_class_mismatch",
+    ],
+    [
+      profileAttempt(LIVE, true, { mode: "deterministic_media" }),
+      "provider_scope_mismatch",
+    ],
+    [
+      profileAttempt(DETERMINISTIC, false, { mode: "native_live" }),
+      "provider_scope_mismatch",
+    ],
+    [
+      profileAttempt(LIVE, true, { label: DETERMINISTIC }),
+      "invalid_evidence_label",
+    ],
+    [
+      profileAttempt(DETERMINISTIC, false, { label: LIVE }),
+      "invalid_evidence_label",
+    ],
+    [
+      profileAttempt(DETERMINISTIC, false, {
+        scope: { evidenceClass: oldClass },
+        label: oldLabel,
+      }),
+      "unexpected_value",
+    ],
+    [
+      profileAttempt(DETERMINISTIC, false, { label: oldLabel }),
+      "unexpected_value",
+    ],
+  ]) {
+    await assert.rejects(genuineArtifactVerificationFor(input), { code });
+    const report = reconcileMilestoneEvidence(map, [input]);
+    assert.deepEqual(
+      report.rejected.map((item) => item.code),
+      [code],
+    );
+    assert.deepEqual(report.scopeReports, []);
+    assert.equal(report.counts.passed, 0);
+    assert.equal(report.counts.not_run, 77);
+    assert.equal(report.cases.length, 86);
+    assert.deepEqual(
+      report.cases.find((row) => row.caseId === "VA-L03").attempts,
+      [],
+    );
+  }
+});
+
+test("D1, canonical media and separately pinned profiles never borrow a live pass", async () => {
+  const inputs = [
+    profileAttempt("media_only_deterministic", false),
+    profileAttempt("D1_contract_unit", false),
+    profileAttempt("D1_real_db", false),
+    profileAttempt(PROFILE_MEDIA, false),
+    profileAttempt(LIVE, true),
+    profileAttempt(PROFILE_LIVE, true),
+  ];
+  for (const input of inputs) {
+    input.artifactVerification = await genuineArtifactVerificationFor(input);
+  }
+  const report = reconcileMilestoneEvidence(loadCaseMap(), inputs);
+  assert.deepEqual(report.rejected, []);
+  const row = report.cases.find((item) => item.caseId === "VA-L03");
+  assert.equal(row.formalStatus, "per_scope");
+  assert.equal(report.counts.passed, 0);
+  assert.equal(report.scopeReports.length, inputs.length);
+  for (const { profile, pins, artifactVerification } of inputs) {
+    const live = profile === LIVE || profile === PROFILE_LIVE;
+    const expected = live ? LIVE : "media_only_deterministic";
+    const scope = report.scopeReports.find((item) => item.profile === profile);
+    const entry = row.attempts.find((item) => item.profile === profile);
+    assert.equal(scope.scopeSha256, pins.scopeSha256);
+    assert.equal(scope.denominator, 86);
+    assert.equal(scope.counts.not_applicable, 9);
+    assert.equal(scope.counts.not_run, live ? 76 : 77);
+    assert.equal(scope.counts.passed, Number(live));
+    assert.equal(entry.formalStatus, live ? "passed" : "not_run");
+    assert.equal(entry.evidenceLabel, expected);
+    assert.equal(entry.bundleSummary.evidenceClass, expected);
+    assert.equal(entry.bundleSummary.mediaOnlyPasses, Number(!live));
+    assert.equal(entry.bundleSummary.structuralLivePasses, Number(live));
+    assert.equal(artifactVerification.livePasses, Number(live));
+    assert.equal(entry.artifactsVerified, true);
+  }
+});
