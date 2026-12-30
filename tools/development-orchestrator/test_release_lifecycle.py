@@ -478,11 +478,10 @@ class ReleaseLifecycleTests(unittest.TestCase):
     def test_prune_looks_again_before_each_removal(self) -> None:
         """Neither git nor a new process waits for the activation lock.
 
-        Both arrive after the list was made: at the first `git status`, and in
-        the second case only once the routine lock is off.
+        Both arrive after the list was made: at the first `git status`, at the
+        second one of the same release, or only once the routine lock is off.
         """
-        moments = {"while listing": "status --porcelain", "after unlocking": "worktree unlock"}
-        for label, moment in moments.items():
+        for label in ("while listing", "while looking again", "after unlocking"):
             with self.subTest(label), tempfile.TemporaryDirectory() as tmpdir:
                 names = ("orchestrator-relocked", "orchestrator-opened", "orchestrator-old")
                 repo, artifact_root = self._repo_with_old_releases(
@@ -491,11 +490,15 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 relocked, opened, pid_file = releases / names[0], releases / names[1], Path(tmpdir) / "reader"
                 manual = f"""$GIT -C {repo} worktree lock --reason 'manual preserve' {relocked}"""
                 reader = f"tail -f {opened}/README </dev/null >/dev/null 2>&1 & echo $! >{pid_file}"
-                if moment == "worktree unlock":
+                if label == "after unlocking":
                     script = (f"case \"$*\" in\n*'worktree unlock {relocked}') $GIT \"$@\"; {manual}; exit;;\n"
                               f"*'worktree unlock {opened}') {reader};;\nesac")
                 else:
-                    script = (f"case \"$*\" in *'{moment}'*) if [ ! -e {pid_file} ]; then {reader}\n"
+                    seen = Path(tmpdir) / "seen"
+                    if label == "while listing":
+                        seen.touch()
+                    script = (f"case \"$*\" in *'{relocked} status --porcelain') if [ ! -e {seen} ]; then touch {seen}\n"
+                              f"elif [ ! -e {pid_file} ]; then {reader}\n"
                               f"$GIT -C {repo} worktree unlock {relocked}; {manual}; fi;; esac")
                 try:
                     with self._git_shim(tmpdir, script):
@@ -512,12 +515,29 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 locks = self._locks(repo)
                 self.assertEqual(locks["orchestrator-relocked"], "manual preserve")
                 self.assertEqual(locks["orchestrator-opened"], "Reviewed tooling release")
-                if label == "while listing":
+                if label != "after unlocking":
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(entries["orchestrator-relocked"]["reason"], "held_by_lock")
                 else:
                     self.assertIn("manual preserve", entries["orchestrator-relocked"]["error"])
                     self.assertNotIn("lock not restored", result.stderr)
+
+    def test_prune_keeps_a_release_that_got_a_worktree_inside_it(self) -> None:
+        """Git would delete it along with the release when it sits in an ignored directory."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(tmpdir, {"orchestrator-old": "Reviewed tooling release"})
+            (repo / ".git" / "info" / "exclude").write_text("scratch/\n", encoding="utf-8")
+            old = artifact_root.resolve() / "releases" / "orchestrator-old"
+            nested = old / "scratch" / "tree"
+            nested.parent.mkdir()
+            os.utime(old, (time.time() - 5 * 86400,) * 2)
+            script = (f"case \"$*\" in *'{old} status --porcelain') [ -e {nested} ] ||\n"
+                      f"$GIT -C {repo} worktree add -q --detach {nested} >/dev/null 2>&1;; esac")
+            with self._git_shim(tmpdir, script):
+                _, entries = self._prune(repo, artifact_root)
+            self.assertEqual(entries["orchestrator-old"]["reason"], "nested_git_worktree")
+            self.assertTrue((nested / "README").is_file())
+            self.assertEqual(self._locks(repo)["orchestrator-old"], "Reviewed tooling release")
 
     @unittest.skipIf(os.geteuid() == 0, "root can delete from a read-only directory")
     def test_a_release_that_cannot_be_deleted_whole_is_left_whole_and_locked(self) -> None:
