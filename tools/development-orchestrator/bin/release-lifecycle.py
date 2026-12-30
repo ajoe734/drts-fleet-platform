@@ -7,6 +7,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -23,6 +24,13 @@ SOURCE_ROOT = Path(__file__).resolve().parents[3]
 # could be wrong. Its last genuine consumer was the Claude Code hook path,
 # which ORCH-HOOK-PATH-001 moved off the pointer entirely.
 POINTER_NAME = "active"
+
+# Release worktrees are created with `git worktree add --lock` so that generic
+# worktree cleanup leaves them alone. Those two reasons -- the one
+# reviewed_release.py writes and git's own default -- say nothing about how long
+# to keep the release, so retention may lift them. Any other reason was typed by
+# someone who wanted that release kept.
+ROUTINE_LOCK_REASONS = frozenset({"", "added with --lock", "Reviewed tooling release"})
 
 
 def now() -> str:
@@ -45,15 +53,51 @@ def release_dirs(releases_dir: Path) -> list[Path]:
     ) if releases_dir.exists() else []
 
 
-def registered_worktree_paths(repo_root: Path) -> set[Path]:
+def registered_worktrees(repo_root: Path) -> dict[Path, str | None]:
+    """Every registered worktree with its lock reason, or None when unlocked."""
     result = subprocess.run(
         ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
         check=False, capture_output=True, text=True,
     )
-    return {
-        Path(line.removeprefix("worktree ")).resolve()
-        for line in result.stdout.splitlines() if line.startswith("worktree ")
+    worktrees: dict[Path, str | None] = {}
+    current = None
+    for line in result.stdout.splitlines():
+        if line.startswith("worktree "):
+            current = Path(line.removeprefix("worktree ")).resolve()
+            worktrees[current] = None
+        elif current is not None and (line == "locked" or line.startswith("locked ")):
+            worktrees[current] = line.removeprefix("locked").strip()
+    return worktrees
+
+
+def releases_in_use(names: set[str], proc: Path = Path("/proc")) -> set[str]:
+    """Releases some live process still runs from.
+
+    The pointer moves on activation but running processes do not: on 2026-12-30
+    the dashboard was still serving from a release four activations old. Command lines are readable for every process. The other
+    entries are readable only for our own, which is who runs releases.
+    """
+    # The whole path component, so a release is not kept for a longer name.
+    needles = {
+        name: re.compile(rb"/releases/" + re.escape(os.fsencode(name)) + rb"(?![\w.-])") for name in names
     }
+    used: set[str] = set()
+    for process in proc.iterdir():
+        if not process.name.isdigit() or int(process.name) == os.getpid():
+            continue
+        seen = []
+        for entry in ("cwd", "exe"):
+            try:
+                seen.append(os.fsencode(os.readlink(process / entry)))
+            except OSError:
+                pass
+        for entry in ("cmdline", "environ", "maps"):
+            try:
+                seen.append((process / entry).read_bytes())
+            except OSError:
+                pass
+        used.update(name for name, needle in needles.items() if any(needle.search(text) for text in seen))
+    return used
 
 
 def protected_names(manifest: dict, releases_dir: Path, keep: int) -> set[str]:
@@ -216,10 +260,42 @@ def _audit(args: argparse.Namespace, payload: dict) -> None:
         print(f"WARNING: could not write audit record: {exc}", file=sys.stderr)
 
 
+def remove_release(repo_root: Path, path: str, lock_reason: str | None) -> str | None:
+    """Remove one release worktree; the error text, or None once it is gone."""
+    def git(*command: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", *command],
+            check=False, capture_output=True, text=True,
+        )
+
+    if lock_reason is not None:
+        unlocked = git("unlock", path)
+        if unlocked.returncode != 0:
+            return unlocked.stderr.strip() or "unlock failed"
+    # Never --force: git's own refusal of a modified tree is the last check.
+    removed = git("remove", path)
+    if removed.returncode == 0:
+        return None
+    if lock_reason is not None:
+        git("lock", "--reason", lock_reason, path)
+    return removed.stderr.strip() or "remove failed"
+
+
 def prune(args: argparse.Namespace) -> int:
+    if not args.apply:
+        return _prune(args)
+    # Activation takes the same lock, so a rollback cannot select a release
+    # between the moment it is judged unused and the moment it is removed.
+    with activation_lock(args.releases_dir) as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        return _prune(args)
+
+
+def _prune(args: argparse.Namespace) -> int:
     manifest = load_manifest(args.manifest)
     protected = protected_names(manifest, args.releases_dir, args.keep)
-    worktrees = registered_worktree_paths(args.repo_root)
+    worktrees = registered_worktrees(args.repo_root)
+    in_use = releases_in_use({release.name for release in release_dirs(args.releases_dir)})
     candidates = []
     for release in release_dirs(args.releases_dir):
         reason = None
@@ -229,10 +305,13 @@ def prune(args: argparse.Namespace) -> int:
             reason = "retained_by_policy"
         elif age_seconds < args.min_age_hours * 3600:
             reason = "grace_period"
+        elif release.name in in_use:
+            reason = "in_use"
         else:
             release_path = release.resolve()
             nested_worktrees = [path for path in worktrees if release_path in path.parents]
             is_worktree = release_path in worktrees
+            lock_reason = worktrees.get(release_path)
             status = subprocess.run(
                 ["git", "-C", str(release), "status", "--porcelain"],
                 check=False, capture_output=True, text=True,
@@ -243,6 +322,8 @@ def prune(args: argparse.Namespace) -> int:
                 reason = "unreadable_git_worktree"
             elif status.stdout.strip():
                 reason = "dirty_git_worktree"
+            elif lock_reason is not None and lock_reason not in ROUTINE_LOCK_REASONS:
+                reason = "held_by_lock"
             elif is_worktree:
                 cleanup_action = "git_worktree_remove"
             else:
@@ -250,20 +331,27 @@ def prune(args: argparse.Namespace) -> int:
         candidates.append({"release": release.name, "path": str(release), "age_seconds": int(age_seconds), "eligible": reason is None, "reason": reason, "cleanup_action": cleanup_action})
 
     payload = {"ts": now(), "mode": "apply" if args.apply else "dry_run", "protected": sorted(protected), "releases": candidates}
+    failed = False
+    if args.apply:
+        # Written first as well, so a pass killed halfway still leaves a trace.
+        _audit(args, {"ts": payload["ts"], "mode": "apply_started",
+                      "eligible": [item["release"] for item in candidates if item["eligible"]]})
+        for candidate in candidates:
+            if not candidate["eligible"]:
+                continue
+            # A release that cannot be removed must not shield the ones after
+            # it: one locked worktree used to end the pass, every pass.
+            error = remove_release(
+                args.repo_root, candidate["path"], worktrees.get(Path(candidate["path"]).resolve())
+            )
+            candidate["removed"] = error is None
+            if error is not None:
+                failed = True
+                candidate["error"] = error
+                print(f"ERROR: failed to remove {candidate['release']}: {error}", file=sys.stderr)
     _audit(args, payload)
     print(json.dumps(payload, indent=2, sort_keys=True))
-
-    if args.apply:
-        for candidate in candidates:
-            if candidate["eligible"]:
-                result = subprocess.run(
-                    ["git", "-C", str(args.repo_root), "worktree", "remove", candidate["path"]],
-                    check=False, capture_output=True, text=True,
-                )
-                if result.returncode != 0:
-                    print(f"ERROR: failed to remove {candidate['release']}: {result.stderr.strip()}", file=sys.stderr)
-                    return result.returncode
-    return 0
+    return 1 if failed else 0
 
 
 def main() -> int:

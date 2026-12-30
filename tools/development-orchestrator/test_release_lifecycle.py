@@ -1,9 +1,11 @@
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -87,6 +89,103 @@ class ReleaseLifecycleTests(unittest.TestCase):
             entry = next(item for item in json.loads(result.stdout)["releases"] if item["release"] == "orchestrator-old")
             self.assertTrue(entry["eligible"])
             self.assertEqual(entry["cleanup_action"], "git_worktree_remove")
+
+    def _repo_with_old_releases(self, tmpdir: str, locks: dict[str, str | None]) -> tuple[Path, Path]:
+        """One live release plus old ones; a lock of None means not locked."""
+        repo = Path(tmpdir) / "repo"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "README").write_text("release test\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README"], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                        "commit", "-qm", "initial"], check=True)
+        artifact_root = repo / ".artifacts"
+        releases = artifact_root / "releases"
+        releases.mkdir(parents=True)
+        for age, (name, reason) in enumerate({"orchestrator-live": None, **locks}.items()):
+            lock = [] if reason is None else ["--lock", "--reason", reason] if reason else ["--lock"]
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--detach", *lock,
+                            str(releases / name), "HEAD"], check=True)
+            stamp = (releases / name).stat().st_mtime - age * 2 * 86400
+            os.utime(releases / name, (stamp, stamp))
+        activated = subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root),
+                                    "activate", "--skip-verify", "orchestrator-live"],
+                                   capture_output=True, text=True, check=False)
+        self.assertEqual(activated.returncode, 0, activated.stderr)
+        return repo, artifact_root
+
+    def _prune(self, repo: Path, artifact_root: Path) -> tuple[subprocess.CompletedProcess, dict[str, dict]]:
+        result = subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root),
+                                 "--keep", "1", "--apply", "prune"], capture_output=True, text=True, check=False)
+        return result, {item["release"]: item for item in json.loads(result.stdout)["releases"]}
+
+    def test_prune_removes_releases_locked_when_they_were_prepared(self) -> None:
+        """Every reviewed release is created locked, so none was ever removed.
+
+        `git worktree remove` refuses a locked tree. The first one ended the
+        pass, and 31 releases, 4.4 GB, sat behind it on 2026-12-30.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(
+                tmpdir, {"orchestrator-a": "Reviewed tooling release", "orchestrator-b": "", "orchestrator-c": None})
+            result, entries = self._prune(repo, artifact_root)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name in ("orchestrator-a", "orchestrator-b", "orchestrator-c"):
+                self.assertTrue(entries[name]["removed"], name)
+                self.assertFalse((artifact_root / "releases" / name).exists(), name)
+            self.assertTrue((artifact_root / "releases" / "orchestrator-live").is_dir())
+
+    def test_prune_keeps_a_release_someone_locked_on_purpose(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(
+                tmpdir, {"orchestrator-held": "preserve until operator decides", "orchestrator-old": None})
+            result, entries = self._prune(repo, artifact_root)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(entries["orchestrator-held"]["reason"], "held_by_lock")
+            self.assertTrue((artifact_root / "releases" / "orchestrator-held").is_dir())
+            self.assertFalse((artifact_root / "releases" / "orchestrator-old").exists())
+
+    def test_prune_keeps_a_release_a_process_still_runs_from(self) -> None:
+        """Unlocking alone would have deleted the tree under the live dashboard."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(
+                tmpdir, {"orchestrator-served": "Reviewed tooling release"})
+            served = artifact_root / "releases" / "orchestrator-served"
+            process = subprocess.Popen(["sleep", "60"], cwd=served)
+            try:
+                result, entries = self._prune(repo, artifact_root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(entries["orchestrator-served"]["reason"], "in_use")
+                self.assertTrue(served.is_dir())
+            finally:
+                process.kill()
+                process.wait()
+
+            _, entries = self._prune(repo, artifact_root)
+            self.assertTrue(entries["orchestrator-served"]["removed"])
+
+    def test_one_release_that_cannot_be_removed_does_not_stop_the_rest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(
+                tmpdir, {"orchestrator-stuck": "Reviewed tooling release", "orchestrator-old": None})
+            shim = Path(tmpdir) / "bin" / "git"
+            shim.parent.mkdir()
+            shim.write_text(
+                "#!/bin/sh\ncase \"$*\" in *'worktree remove'*orchestrator-stuck) echo refused >&2; exit 128;; esac\n"
+                f"exec {shutil.which('git')} \"$@\"\n", encoding="utf-8")
+            shim.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": f"{shim.parent}{os.pathsep}{os.environ['PATH']}"}):
+                result, entries = self._prune(repo, artifact_root)
+
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("orchestrator-stuck: refused", result.stderr)
+            self.assertFalse(entries["orchestrator-stuck"]["removed"])
+            self.assertTrue(entries["orchestrator-old"]["removed"])
+            self.assertFalse((artifact_root / "releases" / "orchestrator-old").exists())
+            listed = subprocess.run(["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+                                    capture_output=True, text=True, check=True).stdout
+            self.assertIn("locked Reviewed tooling release", listed)
 
     def _repo_with_release(self, tmpdir: str, name: str, *, on_integration_branch: bool = True,
                            tests_pass: bool = True) -> tuple[Path, Path]:

@@ -168,7 +168,8 @@ def prune_stale_releases(config: dict[str, Any], settings: dict[str, Any] | None
 
     bin/release-lifecycle.py already implements this correctly -- it protects
     every pointed-to release, the manifest's rollback entries, the N most
-    recent, anything with a dirty or nested worktree, and anything inside a
+    recent, anything with a dirty or nested worktree, anything a process still
+    runs from or someone locked with a reason of their own, and anything inside a
     grace period, and it appends an audit record either way. It defaults to a
     dry run, and no caller ever passed --apply, so 14 releases and 902 MB
     accumulated behind a working tool.
@@ -207,15 +208,19 @@ def prune_stale_releases(config: dict[str, Any], settings: dict[str, Any] | None
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return {"enabled": True, "ok": False, "error": str(exc)[:240]}
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip().replace("\n", " | ")
-        return {"enabled": True, "ok": False, "error": detail[:240]}
     try:
         payload = json.loads(result.stdout or "{}")
     except json.JSONDecodeError:
-        return {"enabled": True, "ok": True, "removed": None}
-    removed = [entry["release"] for entry in payload.get("releases", []) if entry.get("eligible")]
-    return {"enabled": True, "ok": True, "removed": len(removed), "releases": removed[:10]}
+        payload = None
+    outcome: dict[str, Any] = {"enabled": True, "ok": result.returncode == 0, "removed": None}
+    if payload is not None:
+        removed = [entry["release"] for entry in payload.get("releases", []) if entry.get("removed")]
+        outcome.update({"removed": len(removed), "releases": removed[:10]})
+    if result.returncode != 0:
+        # One release failing no longer stops the rest, so report both halves.
+        detail = (result.stderr or result.stdout or "").strip().replace("\n", " | ")
+        outcome["error"] = detail[:240]
+    return outcome
 
 
 def _prune_empty_dirs(root: Path) -> None:
