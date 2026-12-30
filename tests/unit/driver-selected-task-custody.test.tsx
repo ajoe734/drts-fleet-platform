@@ -163,7 +163,20 @@ function view(record: DriverTaskRecord): UnifiedDriverTaskView {
     nativeStatus: record.forwardedStatus ?? null,
     localStatus: record.status,
     driverActionState:
-      record.status === "completed" ? "completed" : "in_progress",
+      record.status === "pending_acceptance"
+        ? "action_required"
+        : record.status === "completed"
+          ? "completed"
+          : "in_progress",
+    ...(record.forwardedStatus === "broadcasted"
+      ? {
+          offerEpoch: 2,
+          availableActions: [
+            { action: "accept", enabled: true, riskLevel: "low" as const },
+            { action: "reject", enabled: true, riskLevel: "medium" as const },
+          ],
+        }
+      : {}),
     allowedActions:
       record.status === "pending_acceptance"
         ? ["accept", "reject"]
@@ -222,6 +235,7 @@ function createHarness(
   const push = vi.fn();
   const alerts = vi.fn();
   let failList = false;
+  let nextPostHold: Promise<void> | null = null;
   let nextListHold: { wait: Promise<void>; started: () => void } | null = null;
   const activeHeartbeat = {
     status: "active",
@@ -252,6 +266,13 @@ function createHarness(
           ),
           { status, headers: { "Content-Type": "application/json" } },
         );
+      if (method === "POST" && nextPostHold) {
+        const hold = nextPostHold;
+        nextPostHold = null;
+        await hold;
+        if (pathname.startsWith("/api/driver/forwarded-orders/"))
+          return response(null, 503);
+      }
       if (pathname === "/api/driver/tasks") {
         // A delayed response can already contain the pre-reassignment list.
         const snapshot = response({ items: records });
@@ -473,6 +494,11 @@ function createHarness(
     failList: () => {
       failList = true;
     },
+    holdNextPost: () => {
+      const hold = deferred<void>();
+      nextPostHold = hold.promise;
+      return { release: hold.resolve };
+    },
     holdNextList: () => {
       const started = deferred<void>();
       const hold = deferred<void>();
@@ -600,6 +626,8 @@ describe("Driver selected task custody through normal screens and SDK", () => {
       try {
         let held!: ReturnType<typeof h.holdNextList>;
         const clickAccept = () => {
+          expect(shownTrip("original")).not.toBeNull();
+          expect(screen.queryByText("original")).toBeNull();
           expect(
             screen.getByTestId("driver-trip-order-order-original"),
           ).toBeTruthy();
@@ -628,6 +656,11 @@ describe("Driver selected task custody through normal screens and SDK", () => {
         h.reorder();
         await act(async () => {
           await vi.advanceTimersByTimeAsync(16_000);
+        });
+        expect(refresh().disabled).toBe(true);
+        expect(accept().disabled).toBe(true);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2_000);
         });
         expect(refresh().disabled).toBe(true);
         expect(accept().disabled).toBe(true);
@@ -660,44 +693,90 @@ describe("Driver selected task custody through normal screens and SDK", () => {
     },
   );
 
-  it("keeps the new acceptance locked when the previous rejection finishes", async () => {
-    const h = createHarness(
-      [
-        task("first", "pending_acceptance"),
-        task("second", "pending_acceptance"),
-      ],
-      "first",
-    );
-    const mounted = render(<h.Trip />);
-    await expectSelectedTask("first");
-    fireEvent.click(screen.getByRole("button", { name: "婉拒任務" }));
-    const previous = h.holdNextList();
-    fireEvent.click(screen.getByRole("button", { name: "確認婉拒" }));
-    await act(async () => previous.started);
-    expect(refresh().disabled).toBe(true);
+  it.each([
+    ["owned rejection", "/api/driver/tasks/first/reject"],
+    ["forwarded acceptance", "/api/driver/forwarded-orders/first/accept"],
+    ["forwarded rejection", "/api/driver/forwarded-orders/first/reject"],
+    ["completion replay", "/api/driver/tasks/first/complete"],
+  ] as const)(
+    "keeps the new acceptance locked when the previous %s finishes",
+    async (action, path) => {
+      const replay = action === "completion replay";
+      const forwarded = action.startsWith("forwarded");
+      const first = task(
+        "first",
+        replay ? "on_trip" : "pending_acceptance",
+        forwarded,
+      );
+      if (forwarded) first.forwardedStatus = "broadcasted";
+      if (replay) {
+        const completedAt = "2026-10-29T08:02:00.000Z";
+        window.sessionStorage.setItem(
+          "drts.driver.pendingTaskCompletion",
+          JSON.stringify({
+            taskId: first.taskId,
+            driverId: first.driverId,
+            requestId: "replay-first",
+            command: { completedAt },
+            createdAt: completedAt,
+            updatedAt: completedAt,
+          }),
+        );
+      }
+      const h = createHarness(
+        [first, task("second", "pending_acceptance")],
+        "first",
+      );
+      // Let owned rejection reach readback; hold other writes at the HTTP boundary.
+      const post = action === "owned rejection" ? null : h.holdNextPost();
+      const mounted = render(<h.Trip />);
+      await expectSelectedTask("first");
+      const readback = post ? null : h.holdNextList();
+      if (action === "forwarded acceptance") {
+        fireEvent.click(screen.getByRole("button", { name: "接受平台訂單" }));
+      } else if (!replay) {
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: forwarded ? "婉拒平台訂單" : "婉拒任務",
+          }),
+        );
+        fireEvent.click(screen.getByRole("button", { name: "確認婉拒" }));
+      }
+      if (readback) await act(async () => readback.started);
+      await waitFor(() =>
+        expect(h.requests.find((r) => r.method === "POST")?.pathname).toBe(
+          path,
+        ),
+      );
+      if (forwarded)
+        expect(
+          h.requests.find((r) => r.method === "POST")?.body.expectedOfferEpoch,
+        ).toBe(2);
+      expect(refresh().disabled).toBe(true);
 
-    h.select("second");
-    mounted.rerender(<h.Trip />);
-    await expectSelectedTask("second");
-    expect(accept().disabled).toBe(false);
-    const next = h.holdNextList();
-    fireEvent.click(accept());
-    await act(async () => next.started);
-    const alerts = h.alerts.mock.calls.length;
-    await act(async () => previous.release());
-    expect(refresh().disabled).toBe(true);
-    expect(accept().disabled).toBe(true);
-    expect(h.alerts).toHaveBeenCalledTimes(alerts);
-    await act(async () => next.release());
-    await expectSelectedTask("second");
-    expect(refresh().disabled).toBe(false);
-    expect(
-      h.requests.filter((r) => r.method === "POST").map((r) => r.pathname),
-    ).toEqual([
-      "/api/driver/tasks/first/reject",
-      "/api/driver/tasks/second/accept",
-    ]);
-  });
+      h.select("second");
+      mounted.rerender(<h.Trip />);
+      await expectSelectedTask("second");
+      expect(accept().disabled).toBe(false);
+      const next = h.holdNextList();
+      fireEvent.click(accept());
+      await act(async () => next.started);
+      const alerts = h.alerts.mock.calls.length;
+      await act(async () => {
+        post?.release();
+        readback?.release();
+      });
+      expect(refresh().disabled).toBe(true);
+      expect(accept().disabled).toBe(true);
+      expect(h.alerts).toHaveBeenCalledTimes(alerts);
+      await act(async () => next.release());
+      await expectSelectedTask("second");
+      expect(refresh().disabled).toBe(false);
+      expect(
+        h.requests.filter((r) => r.method === "POST").map((r) => r.pathname),
+      ).toEqual([path, "/api/driver/tasks/second/accept"]);
+    },
+  );
 
   it("isolates an old acceptance from a new departure after reopening the same task", async () => {
     const h = createHarness(
