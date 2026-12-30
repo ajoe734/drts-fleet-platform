@@ -4,7 +4,6 @@ import {
   callerFilter,
 } from "./concurrent-calls.mjs";
 import { positionBeforeCall } from "./dispatch-isolation.mjs";
-import { pairedObservation } from "./paired-observation.mjs";
 import { bookingMaterials } from "./booking-caller.mjs";
 import {
   saveBatchPresentation,
@@ -19,6 +18,7 @@ import {
   observeDuplexReadback,
   replyComplete,
 } from "./booking-integration.mjs";
+import { pairedObservation } from "./paired-observation.mjs";
 import {
   useRefusal,
   rejectionClip,
@@ -267,12 +267,20 @@ async function pollSettlement(signal, limit, read) {
     signal?.throwIfAborted();
     // A database or offer read may finish after the deadline. Stage all
     // evidence, including the pins used by the next step, until it returns.
-    const changes = [];
-    const result = await read((publish) => changes.push(publish));
+    const attempt = { updates: [] };
+    let result, remaining;
+    try {
+      result = await read(attempt);
+    } finally {
+      // A timely work_failed still replaces the previous pending report.
+      // An exception must never commit the receipt, job, or recording pins.
+      remaining = deadline - performance.now();
+      if (!signal?.aborted && (limit === 0 || remaining > 0))
+        attempt.diagnostic?.();
+    }
     signal?.throwIfAborted();
-    const remaining = deadline - performance.now();
     if (limit !== 0 && remaining <= 0) break;
-    for (const publish of changes) publish();
+    for (const publish of attempt.updates) publish();
     if (result) return result;
     if (limit === 0) break; // an explicit single read, with no retry
     await delay(Math.min(250, remaining), undefined, { signal });
@@ -331,6 +339,8 @@ function pinRecording(channel, session, { events, proof } = {}) {
   return {
     leg: consent.carrierLegId,
     asteriskId: consent.asteriskId,
+    createdAt: Date.parse(created),
+    protocolId: start.channel.protocol_id,
     origin,
     through: disclosure.endMs,
   };
@@ -406,14 +416,16 @@ export function bookingReadback(run, fixture, store, tools) {
     return close;
   }
 
-  async function settlement(trace, defer) {
+  async function settlement(trace, attempt) {
     const state = await store.readSettlement(run, pinned.armed.session);
     const { report } = state;
+    attempt.diagnostic = () => {
+      trace.settlement = { ...report };
+    };
     for (const status of [report.recording, report.dispatch])
       requireCheck(!["failed", "dead_letter"].includes(status), "work_failed");
     const close = await recorderClose(state.legId);
-    defer(() => {
-      trace.settlement = { ...report };
+    attempt.updates.push(() => {
       if (close) {
         pinned.close = close;
         trace.closure = digestBytes(JSON.stringify(close));
@@ -455,8 +467,8 @@ export function bookingReadback(run, fixture, store, tools) {
     // a command, an order binding or dispatch work during finalization.
     async verifyRefusalRecording(signal, trace, limit = 8000) {
       requireCheck(pinned && !accepted && pinned.rejected, "missing_refusal");
-      const result = await pollSettlement(signal, limit, async (defer) => {
-        const { close, report, evidenceRef } = await settlement(trace, defer);
+      const result = await pollSettlement(signal, limit, async (attempt) => {
+        const { close, report, evidenceRef } = await settlement(trace, attempt);
         requireCheck(
           report.order_bound == null && report.dispatch == null,
           "unexpected_booking",
@@ -470,7 +482,7 @@ export function bookingReadback(run, fixture, store, tools) {
           "lost_recording",
         );
         await effects(0);
-        defer(() => {
+        attempt.updates.push(() => {
           pinned.recordingRef = evidenceRef;
           trace.recordingRefSha256 = digestBytes(evidenceRef);
         });
@@ -597,7 +609,7 @@ export function bookingReadback(run, fixture, store, tools) {
       trace.command = digestBytes(accepted.receipt);
       trace.work = digestBytes(accepted.work);
       let snapshot, events;
-      const result = await pollSettlement(signal, limit, async (defer) => {
+      const result = await pollSettlement(signal, limit, async (attempt) => {
         // Only inspect the ARI log already available when this read starts.
         // Never fetch more evidence after the last poll.
         if (observation) {
@@ -607,8 +619,8 @@ export function bookingReadback(run, fixture, store, tools) {
             events = undefined;
           }
         }
-        const { close, report, evidenceRef } = await settlement(trace, defer);
-        defer(() => {
+        const { close, report, evidenceRef } = await settlement(trace, attempt);
+        attempt.updates.push(() => {
           snapshot = {
             closureSeen: Boolean(close),
             completed:
@@ -639,7 +651,7 @@ export function bookingReadback(run, fixture, store, tools) {
           !accepted.recordingRef || accepted.recordingRef === evidenceRef,
           "lost_recording",
         );
-        defer(() => {
+        attempt.updates.push(() => {
           accepted.recordingRef = evidenceRef;
           trace.recordingRefSha256 = digestBytes(evidenceRef);
         });
@@ -661,6 +673,10 @@ export function bookingReadback(run, fixture, store, tools) {
           channel,
           recording.asteriskId,
           snapshot,
+          {
+            createdAt: recording.createdAt,
+            protocolId: recording.protocolId ?? call?.callId,
+          },
         );
       }
       return result;
@@ -671,8 +687,8 @@ export function bookingReadback(run, fixture, store, tools) {
         return { status: "blocked", reason: "missing_booking_receipt" };
       }
       const { order, presentation, receipt, work } = accepted;
-      return pollSettlement(signal, limit, async (defer) => {
-        const { close, report, evidenceRef } = await settlement(trace, defer);
+      return pollSettlement(signal, limit, async (attempt) => {
+        const { close, report, evidenceRef } = await settlement(trace, attempt);
         if (accepted.recordingRef !== undefined) {
           requireCheck(
             evidenceRef === accepted.recordingRef &&
@@ -681,7 +697,7 @@ export function bookingReadback(run, fixture, store, tools) {
               report.order_bound === true,
             "lost_recording",
           );
-          defer(() => {
+          attempt.updates.push(() => {
             trace.recordingRefSha256 = digestBytes(evidenceRef);
           });
         }
@@ -712,7 +728,7 @@ export function bookingReadback(run, fixture, store, tools) {
         // Pin even a job first observed under lease. A later poll must
         // reconcile the same job, receipt and work, including the offer.
         const job = accepted.job ?? s.job_id;
-        defer(() => {
+        attempt.updates.push(() => {
           trace.effects = { ...counts };
           if (job) accepted.job ??= job;
         });
@@ -754,7 +770,7 @@ export function bookingReadback(run, fixture, store, tools) {
           "dispatch_mismatch",
         );
         await effects(1);
-        defer(() => {
+        attempt.updates.push(() => {
           trace.offer = offer;
         });
         return { status: "passed" };

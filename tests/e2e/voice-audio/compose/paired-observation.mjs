@@ -74,7 +74,7 @@ function arrivals(call, direction) {
   return { pairs, peakUs, gaps, emptySlots, longest };
 }
 
-function carrierEnds(events, caller, asteriskId) {
+function carrierEnds(events, caller, asteriskId, start) {
   if (!Array.isArray(events) || !identity(caller) || !identity(asteriskId))
     return null;
   let count = 0;
@@ -86,6 +86,24 @@ function carrierEnds(events, caller, asteriskId) {
     if (identity(channel) && channel !== caller) continue;
     if (identity(pbx) && pbx !== asteriskId) continue;
     if (!identity(channel) || !identity(pbx)) return null;
+    // An ARI channel id can be reused. Reject explicit evidence of another
+    // SIP dialog or lifetime, even when the node and channel ids match.
+    if (event.channel.protocol_id != null) {
+      if (!identity(start?.protocolId) || !identity(event.channel.protocol_id))
+        return null;
+      if (event.channel.protocol_id !== start.protocolId) continue;
+    }
+    if (event.channel.creationtime != null) {
+      const created = Date.parse(event.channel.creationtime);
+      if (!Number.isFinite(start?.createdAt) || !Number.isFinite(created))
+        return null;
+      if (created !== start.createdAt) continue;
+    }
+    if (event.timestamp != null && Number.isFinite(start?.createdAt)) {
+      const ended = Date.parse(event.timestamp);
+      if (!Number.isFinite(ended)) return null;
+      if (ended < start.createdAt) continue;
+    }
     count++;
   }
   return count;
@@ -100,7 +118,14 @@ function observe(read) {
   }
 }
 
-export function pairedObservation(call, events, caller, asteriskId, snapshot) {
+export function pairedObservation(
+  call,
+  events,
+  caller,
+  asteriskId,
+  snapshot,
+  start,
+) {
   const flag = (key) =>
     observe(() => {
       const value = snapshot?.[key];
@@ -111,7 +136,9 @@ export function pairedObservation(call, events, caller, asteriskId, snapshot) {
   return {
     caller: observe(() => arrivals(call, "caller")),
     callee: observe(() => arrivals(call, "callee")),
-    sameCarrierEnds: observe(() => carrierEnds(events, caller, asteriskId)),
+    sameCarrierEnds: observe(() =>
+      carrierEnds(events, caller, asteriskId, start),
+    ),
     closureSeen: flag("closureSeen"),
     completed: flag("completed"),
     orderBound: flag("orderBound"),

@@ -980,6 +980,74 @@ test("missing recording retains the last same-call facts, even when no receipt c
   assert.equal((await b.readback.dispatch(undefined, 0)).status, "blocked");
 });
 
+test("a reused channel id does not make an older hangup part of the new call", async () => {
+  const b = await pendingFinalization();
+  const trace = {};
+  const observation = captureForBooking(trace);
+  const events = observation.events();
+  const end = events[0];
+  events.push(
+    { ...end, channel: { id: "channel", protocol_id: "foreign-sip-call" } },
+    {
+      ...end,
+      channel: { id: "channel", creationtime: "2026-12-24T10:00:00.000Z" },
+    },
+    { ...end, timestamp: "2026-12-25T23:59:30.000Z" },
+    {
+      ...end,
+      channel: {
+        id: "channel",
+        protocol_id: observation.call.callId,
+        creationtime: "2026-12-25T23:59:30.001Z",
+      },
+    },
+  );
+  b.journal.length = 0;
+  assert.equal(
+    (await b.readback.afterHangup(undefined, trace, 0, observation)).status,
+    "blocked",
+  );
+  assert.equal(trace.pairedObservation.sameCarrierEnds, 2);
+  assert.doesNotMatch(
+    JSON.stringify(trace.pairedObservation),
+    /sip-call|channel|2026-/,
+  );
+});
+
+for (const [field, status] of [
+  ["recording", "failed"],
+  ["dispatch", "dead_letter"],
+]) {
+  test(
+    "the last timely " +
+      field +
+      " failure replaces a pending report without granting credit",
+    async () => {
+      const b = await pendingFinalization();
+      const trace = {};
+      let reads = 0;
+      b.store.readSettlement = async () =>
+        ++reads === 1
+          ? {
+              legId: "leg",
+              evidenceRef: null,
+              report: { recording: "pending", dispatch: "pending" },
+            }
+          : {
+              ...b.settlement,
+              report: { ...b.settlement.report, [field]: status },
+            };
+      await assert.rejects(
+        b.readback.afterHangup(undefined, trace),
+        /work_failed/,
+      );
+      assert.equal(trace.settlement[field], status);
+      assert.equal(trace.recordingRefSha256, undefined);
+      assert.equal(trace.pairedObservation, undefined);
+    },
+  );
+}
+
 test("a different SIP dialog and unavailable ARI log cannot change a blocked outcome", async () => {
   const b = await pendingFinalization();
   const trace = {};
