@@ -32866,7 +32866,10 @@ describe("paired carrier media start phase", () => {
           );
           expect(next.channel.name).toBe(first.channel.name);
           const tellNext = () =>
-            f.fireAri({ ...next, channel: timedOrNot(next.channel, times.next) });
+            f.fireAri({
+              ...next,
+              channel: timedOrNot(next.channel, times.next),
+            });
           pbx.held.set("chan-1", first.channel);
           await f.fireAri({
             ...first,
@@ -32940,6 +32943,102 @@ describe("paired carrier media start phase", () => {
 
   it.each(
     ([true, false] as const).flatMap((paired) =>
+      (["nothing", ...toldEnds] as const).flatMap((told) =>
+        (["after", "during"] as const).map((when) => ({ paired, told, when })),
+      ),
+    ),
+  )(
+    "serves a caller after two of his name who were gone when PBX was asked about them (paired=$paired, PBX tells $told of each, the second came $when the admission of the first)",
+    async ({ paired, told, when }) => {
+      const run = async (times: { start: boolean; end: boolean }) => {
+        const pbx = pbxHolds();
+        const admission = deferred<void>();
+        if (when === "after") admission.resolve();
+        let admissions = 0;
+        const f = patient(
+          createReusedEmHttpFixture({
+            paired,
+            ...pbx.options,
+            handleGetChannel: (channelId) => {
+              const answer = pbx.options.handleGetChannel(channelId);
+              // PBX names the second one once, and then he is gone too.
+              if (pbx.held.get(channelId) === callers[1]!.channel)
+                pbx.held.delete(channelId);
+              return answer;
+            },
+            beforeAdmit: () =>
+              ++admissions === 1 ? admission.promise : undefined,
+            sessionOf: () => `session-${admissions}`,
+          }),
+        );
+        const begin = later(new Date().toISOString(), -3_000);
+        const callers = [0, 200, 400].map((ms) =>
+          enteredAt(f.makeInbound("chan-1"), later(begin, ms), 20),
+        );
+        try {
+          const start = (inbound: Inbound) =>
+            f.fireAri({
+              ...inbound,
+              channel: timedOrNot(inbound.channel, times.start),
+            });
+          const tellEnd = async (gone: Inbound) => {
+            if (told === "nothing") return;
+            await f.fireAri({
+              type: told,
+              application: "drts-voice",
+              channel: {
+                ...timedOrNot(gone.channel, times.end),
+                state: "Down",
+              },
+              cause: 16,
+              asterisk_id: "node-1",
+              timestamp: later(gone.timestamp, 50),
+            });
+            await pause();
+          };
+          const [first, second, third] = callers as [Inbound, Inbound, Inbound];
+          await start(first);
+          await pause();
+          if (when === "after") await tellEnd(first);
+          else pbx.held.set("chan-1", second.channel);
+          await start(second);
+          await pause();
+          if (when === "during") await tellEnd(first);
+          await tellEnd(second);
+          admission.resolve();
+          await pause();
+          expect(doneFor(f)).toEqual({
+            answers: 0,
+            media: 0,
+            hangups: 0,
+            active: 0,
+            bridges: 0,
+          });
+          pbx.held.set("chan-1", third.channel);
+          await start(third);
+          await connect(f, pbx, 1, `session-${admissions}`);
+          return doneFor(f);
+        } finally {
+          f.cleanup();
+        }
+      };
+      const cases = eitherTime.flatMap((start) =>
+        eitherTime.map((end) => ({ start, end })),
+      );
+      expect(await Promise.all(cases.map(run))).toEqual(
+        cases.map(() => ({
+          answers: 1,
+          media: 1,
+          hangups: 0,
+          active: 1,
+          bridges: 1,
+        })),
+      );
+    },
+  );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
       (["unknown_peer", "missing_dnis", "worker_draining"] as const).map(
         (reason) => ({ paired, reason }),
       ),
@@ -32969,7 +33068,10 @@ describe("paired carrier media start phase", () => {
           creationtime: later(startedAt, 100),
         };
         pbx.held.set("chan-1", next);
-        await f.fireAri({ ...first, channel: timedOrNot(first.channel, false) });
+        await f.fireAri({
+          ...first,
+          channel: timedOrNot(first.channel, false),
+        });
         await pause();
         expect(f.rejectedEvents).toEqual([
           expect.objectContaining({ channelId: "chan-1" }),

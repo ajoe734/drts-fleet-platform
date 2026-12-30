@@ -5098,7 +5098,10 @@ export class StasisCallController extends EventEmitter {
 
   private recordAnswer(
     ref: ExternalMediaRef &
-      Pick<AnsweredChannel, "leftAt" | "hangupAskedAt" | "servedAt">,
+      Pick<
+        AnsweredChannel,
+        "leftAt" | "hangupAskedAt" | "servedAt" | "lostBy"
+      >,
     lost: boolean,
     confirmed = false,
   ): AnsweredChannel | undefined {
@@ -5118,7 +5121,13 @@ export class StasisCallController extends EventEmitter {
       expiresAt: now + ENDED_CARRIER_CHANNEL_TTL_MS,
     };
     if (lost) {
-      const knownAt = [ref.endedAt, ref.leftAt, ref.hangupAskedAt, ref.servedAt];
+      const knownAt = [
+        ref.endedAt,
+        ref.leftAt,
+        ref.hangupAskedAt,
+        ref.servedAt,
+        ref.lostBy,
+      ];
       const until = ref.startedAt ?? knownAt.reduce(latest, undefined);
       answered.lostBy =
         !until || (earlier?.lost && !earlier.lostBy)
