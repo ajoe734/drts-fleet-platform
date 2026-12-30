@@ -36,7 +36,7 @@ import { startAriRelay } from "./ari-relay.mjs";
 import { readCapture } from "./capture.mjs";
 import { runFailover } from "./failover-run.mjs";
 import { startIdentityServer } from "./google-identity.mjs";
-import { ENTITY_ID, prepareStaging } from "./staging.mjs";
+import { ENTITY_ID, nodes, prepareStaging } from "./staging.mjs";
 
 const run = promisify(execFile);
 const here = import.meta.dirname;
@@ -333,7 +333,12 @@ function startWorker(
         NODE_ENV: "test",
         VOICE_MEDIA_PORT: String(ports.worker),
         VOICE_MEDIA_INTERNAL_KEY: key,
-        VOICE_ISOLATED_FAILOVER: String(ports !== PORTS),
+        VOICE_ISOLATED_FAILOVER:
+          ports === nodes.primary
+            ? "primary"
+            : ports === nodes.standby
+              ? "standby"
+              : "",
         // The API serves its routes under /api, and the Worker does not add it.
         VOICE_API_BASE_URL: `http://127.0.0.1:${apiPort}/api`,
         VOICE_API_WORKLOAD_AUDIENCE: api,

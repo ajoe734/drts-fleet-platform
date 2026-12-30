@@ -58,9 +58,9 @@ function checkProvider(stats, call, ended) {
   check(
     stats.opened === 1 &&
       stats.open === Number(!ended) &&
-      stats.inputBytes > 0 &&
+      stats.inputFrames >= 6 &&
       stats.replies === 1 &&
-      stats.toolResults.length === 1,
+      (!ended || stats.markers >= 10),
     "unexpected_provider_session",
   );
   check(
@@ -144,7 +144,6 @@ export async function runFailover(ctx) {
     exited,
     database,
     fixture,
-    readback,
     endpoint,
     app,
   } = ctx;
@@ -258,6 +257,10 @@ export async function runFailover(ctx) {
       return response.status;
     }
     const facts = (summary[role] = { entity, version: info.system.version });
+    cleanups.push(() => {
+      facts.ariEvents = events.map(e => e.type);
+      facts.gaps = gaps;
+    });
     return {
       role,
       ports,
@@ -381,30 +384,21 @@ export async function runFailover(ctx) {
     call.channel = start.channel.id;
     if (role === "reject") return call;
     call.bound = await until(
-      `${role} queue receipt`,
+      `${role} admission receipt`,
       async () => {
         check(!exited(ua), `${role} ended before receipt`);
         return receipt(ctx, call.channel, caller);
       },
       15000,
     );
-    const { session, leg, call: crm, handoff, lease } = call.bound;
-    const queued = await readback.handoff({
-      sessionId: session,
-      handoffId: handoff,
-      phase: "queued",
-      initialLease: lease,
-      lease,
-    });
+    const { session, leg, call: crm } = call.bound;
     node.facts.ids = {
       sip: hash("call", call.callId),
       channel: hash("channel", call.channel),
       session: hash("session", session),
       leg: hash("leg", leg),
       crm: hash("crm", crm),
-      handoff: hash("handoff", handoff),
     };
-    node.facts.queued = queued.publicStatus;
     await until(`${role} audible reply`, () => call.frames >= 12, 10000);
     return call;
   }
@@ -459,8 +453,7 @@ export async function runFailover(ctx) {
       10000,
     );
     const {
-      state,
-      queue,
+      owner,
       media,
       dialog: dialogState,
       crm,
@@ -469,8 +462,7 @@ export async function runFailover(ctx) {
       recording,
     } = row;
     facts.terminal = {
-      state,
-      queue,
+      owner,
       media,
       dialog: dialogState,
       crm,
@@ -493,7 +485,7 @@ export async function runFailover(ctx) {
       recordingEligible: stats.admissions[0].recording,
       closure: stats.closures[0].status,
       providerSessions: stats.opened,
-      toolCalls: stats.toolResults.length,
+      markerFrames: stats.markers,
     };
     // SIGTERM joins the actual POST /drain promise, whose result the formal
     // server logs only in its shutdown handler. Exit code alone hides timeouts.

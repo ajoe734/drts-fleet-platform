@@ -2,12 +2,13 @@
 // reads the provider session count over IPC while the Worker is still up.
 
 import { main } from "../../../../../apps/voice-media-worker/dist/server.js";
+import { audioProvider } from "./failover-provider.mjs";
 import { createProviderDouble } from "./provider-double.mjs";
 
 // The Worker turns a refused API call into a hangup without a word. Keep each
 // request's outcome in this run's private log, and the body of a refusal.
 const { fetch: send } = globalThis;
-const failover = process.env.VOICE_ISOLATED_FAILOVER === "true";
+const failover = process.env.VOICE_ISOLATED_FAILOVER;
 const admissions = [];
 const closures = [];
 globalThis.fetch = async (input, init) => {
@@ -42,9 +43,11 @@ globalThis.fetch = async (input, init) => {
   }
 };
 
-const provider = createProviderDouble({
-  reply: process.env.VOICE_ISOLATED_PROVIDER_REPLY !== "false",
-});
+const provider = failover
+  ? audioProvider(failover)
+  : createProviderDouble({
+      reply: process.env.VOICE_ISOLATED_PROVIDER_REPLY !== "false",
+    });
 process.on("message", (message) => {
   if (message === "provider-stats")
     process.send({
@@ -52,24 +55,4 @@ process.on("message", (message) => {
       ...(failover && { admissions, closures }),
     });
 });
-// Keep the same provider turn audible across the rejection and second
-// admission. Only the synthetic provider emits a longer reply. No additional
-// tool request, media socket or call is created.
-function longReply(...args) {
-  const socket = provider.transportFactory(...args);
-  const listen = socket.addEventListener;
-  socket.addEventListener = (name, receive) => {
-    if (name !== "message") return listen(name, receive);
-    listen(name, (message) => {
-      const event = JSON.parse(message.data);
-      if (event.type !== "response.output_audio.delta") return receive(message);
-      const chunk = Buffer.from(event.delta, "base64");
-      event.delta = Buffer.concat(Array(6).fill(chunk)).toString("base64");
-      receive({ data: JSON.stringify(event) });
-    });
-  };
-  return socket;
-}
-await main({
-  nativeVoiceTransportFactory: failover ? longReply : provider.transportFactory,
-});
+await main({ nativeVoiceTransportFactory: provider.transportFactory });

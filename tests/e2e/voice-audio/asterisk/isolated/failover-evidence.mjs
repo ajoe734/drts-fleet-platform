@@ -102,7 +102,7 @@ export function checkOverlap(a, b, rejected, drainUs, overlapUs) {
       a.byeOkUs < b.byeUs,
     "calls_did_not_overlap",
   );
-  const tracks = (call, marker) => {
+  const tracks = (call, marker, reply) => {
     const counts = {};
     for (const direction of ["caller", "callee"]) {
       const packets = call.packets.filter((p) => p.direction === direction);
@@ -120,8 +120,8 @@ export function checkOverlap(a, b, rejected, drainUs, overlapUs) {
         (p) => p.atUs >= overlapUs && p.atUs < a.byeUs,
       );
       const inbound = direction === "caller";
-      const before = countTone(initial, inbound ? CALLER_HZ : REPLY_HZ);
-      const concurrent = countTone(during, inbound ? marker : REPLY_HZ);
+      const before = countTone(initial, inbound ? CALLER_HZ : reply);
+      const concurrent = countTone(during, inbound ? marker : reply);
       check(before >= 6 && concurrent >= 10, "missing_duplex_overlap");
       counts[direction] = {
         packets: packets.length,
@@ -134,8 +134,8 @@ export function checkOverlap(a, b, rejected, drainUs, overlapUs) {
   };
   return {
     overlapMs: (a.byeUs - b.ackUs) / 1000,
-    primary: tracks(a, 700),
-    standby: tracks(b, 800),
+    primary: tracks(a, 700, REPLY_HZ),
+    standby: tracks(b, 800, 1050),
   };
 }
 
@@ -158,7 +158,7 @@ export function checkResources({
     check(value === 0, `unclean_${name}`);
 }
 
-// These are non-recorded queue calls. Count the whole fresh database so
+// These are non-recorded audio calls. Count the whole fresh database so
 // that an unexpected third call, booking or unbound work item cannot hide
 // behind the expected channel IDs.
 export async function effects(db) {
@@ -180,10 +180,11 @@ export async function effects(db) {
 }
 
 export function checkEffects(counts, admitted, closed) {
-  for (const name of ["admissions", "sessions", "calls", "legs", "handoffs"])
+  for (const name of ["admissions", "sessions", "calls", "legs"])
     check(counts[name] === admitted, `unexpected_${name}`);
   check(counts.endings === closed, "unexpected_endings");
   for (const name of [
+    "handoffs",
     "checkpoints",
     "recordings",
     "intents",
@@ -198,9 +199,9 @@ export function checkEffects(counts, admitted, closed) {
 export async function receipt({ database, fixture }, channel, caller) {
   const { rows } = await database.query(
     `SELECT s.voice_session_id AS session, s.call_id AS call,
-    h.handoff_id AS handoff, l.leg_id AS leg, s.lease_epoch AS lease,
+    l.leg_id AS leg, s.control_owner AS owner,
     s.dialog_state AS dialog, s.media_state AS media, c.status AS crm,
-    h.state, h.queue_status AS queue, s.commit_status AS commit, s.recording_state AS recording,
+    s.commit_status AS commit, s.recording_state AS recording,
     c.record->>'recordingId' AS recorder, c.record->>'endedAt' AS "crmEnd",
     l.ended_at IS NULL AS live, isfinite(l.ended_at) AND l.ended_at >= l.started_at AS ended,
     (SELECT count(*)::int FROM voice.session_event e WHERE e.voice_session_id=s.voice_session_id
@@ -209,11 +210,10 @@ export async function receipt({ database, fixture }, channel, caller) {
     FROM voice.session s JOIN voice.call_admission a USING(voice_session_id,provider_account_id,provider_call_id,line_binding_id)
       JOIN crm.phase1_call_sessions c USING(voice_session_id,call_id)
       JOIN voice.call_leg l USING(voice_session_id,provider_account_id)
-      JOIN voice.handoff h USING(voice_session_id,call_id)
     WHERE s.provider_account_id=$1 AND s.provider_call_id=$2 AND s.line_binding_id=$3 AND s.resource_scope_id=$4
       AND s.route_profile_id=$5 AND s.route_profile_version=$6 AND c.record->>'callerPhone'=$7
       AND l.provider_leg_id=s.provider_call_id AND l.leg_role='inbound_carrier'
-      AND a.outcome='admitted' AND h.resource_scope_id=s.resource_scope_id`,
+      AND a.outcome='admitted'`,
     [
       fixture.providerAccountId,
       channel,
@@ -231,9 +231,7 @@ export async function receipt({ database, fixture }, channel, caller) {
 export function checkReceipt(row, bound, ended) {
   check(
     row &&
-      ["session", "call", "handoff", "leg"].every(
-        (k) => row[k] && row[k] === bound[k],
-      ),
+      ["session", "call", "leg"].every((k) => row[k] && row[k] === bound[k]),
     "changed_receipt",
   );
   // V0086 leaves the default 'starting' on unrecorded calls. Require the
@@ -250,7 +248,7 @@ export function checkReceipt(row, bound, ended) {
         row.dialog !== "closed" &&
         row.media !== "ended" &&
         row.crm === "active" &&
-        row.state === "queued" &&
+        row.owner === "ai" &&
         row.endings === 0,
       "call_not_live",
     );
@@ -261,9 +259,7 @@ export function checkReceipt(row, bound, ended) {
         row.dialog === "closed" &&
         row.media === "ended" &&
         row.crm === "closed" &&
-        Number.isFinite(Date.parse(row.crmEnd)) &&
-        row.state === "abandoned" &&
-        row.queue === "caller_dropped",
+        Number.isFinite(Date.parse(row.crmEnd)),
       "incomplete_closure",
     );
   }

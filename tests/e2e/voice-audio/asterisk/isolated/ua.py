@@ -7,7 +7,6 @@ raw Call-ID goes only to the runner's memory, never to a file.
 import json
 import os
 import select
-import struct
 import sys
 import time
 from pathlib import Path
@@ -25,14 +24,15 @@ CALL_SECONDS = 40
 class OneClipPort(AudioPort):
     """Plays the first clip, then silence, and counts every return marker."""
 
-    def __init__(self, clip):
+    def __init__(self, clip, return_hz):
+        self.return_hz = return_hz
         super().__init__(clip, clip)
         self.interrupt.clear()
         self.heard = 0
 
     def onFrameReceived(self, frame):
         super().onFrameReceived(frame)
-        if self.received and has_tone(bytes(self.received[-1]), RETURN_HZ):
+        if self.received and has_tone(bytes(self.received[-1]), self.return_hz):
             self.heard += 1
 
 
@@ -70,7 +70,7 @@ def run(directory, caller, role="single"):
         account = pj.Account()
         account.create(config)
         call = Call(account)
-        port = OneClipPort(clip)
+        port = OneClipPort(clip, 1050 if role == "standby" else RETURN_HZ)
         options = pj.CallOpParam(True)
         options.opt.audioCount = 1
         options.opt.videoCount = options.opt.textCount = 0
@@ -100,10 +100,8 @@ def run(directory, caller, role="single"):
                 report(event="return", frames=reported)
             order = command() or ("abort" if time.monotonic() > deadline else None)
             if order == "overlap" and role in ("primary", "standby"):
-                # Audible in PCMU but below the provider double's speech threshold.
                 hz = 700 if role == "primary" else 800
-                marker = struct.pack("<160h", *(n // 9 for n in struct.unpack("<160h", tone(hz))))
-                port.first.extend([marker] * 25)
+                port.first.extend([tone(hz)] * 25)
                 order = None
             if order == "say-after-ack":
                 # The initial 450 Hz clip ends while AI still owns the call.
