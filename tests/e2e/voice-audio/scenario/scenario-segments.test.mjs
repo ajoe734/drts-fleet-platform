@@ -7749,13 +7749,18 @@ const INQUIRY_GAPS = [
   "independent_zero_write_check",
 ];
 
-/** The question is out. `record` is what the dispatch data says beside it. */
+/**
+ * The question is out. `record` is what the dispatch data says beside it, with
+ * the age of its time as it is when somebody reads it.
+ */
 async function inquires(
   t,
   scenario,
   { record = {}, inquiry = {}, ...more } = {},
 ) {
   const looked = [];
+  const { ageMs = MINUTES[scenario] === null ? null : 5_000, ...fields } =
+    record;
   const h = await call(t, B06, scenario, {
     ...more,
     source: {
@@ -7769,8 +7774,8 @@ async function inquires(
           return {
             bookingRef: asked.bookingRef,
             etaMinutes: MINUTES[scenario],
-            calculatedAt: MINUTES[scenario] === null ? null : ago(5_000),
-            ...record,
+            calculatedAt: ageMs === null ? null : ago(ageMs),
+            ...fields,
           };
         },
         ...inquiry,
@@ -7810,19 +7815,14 @@ const judgeInquiry = (h, scenarioRun, events = h.line.recording()) =>
     scenarioRun,
   });
 
-for (const [scenario, name, { minutes, calculatedAt }] of [
-  [LIVE, "a time that still holds", { minutes: 7 }],
-  [LIVE, "a time at the limit", { calculatedAt: FRESH_MS - 5_000 }],
-  [CONTRAST, "no time at all", {}],
-  [CONTRAST, "a time that is too old", { minutes: 5, calculatedAt: 90_000 }],
+for (const [scenario, name, record = {}] of [
+  [LIVE, "a time that still holds"],
+  [LIVE, "a time close to the limit", { ageMs: FRESH_MS - 5_000 }],
+  [CONTRAST, "no time at all"],
+  [CONTRAST, "a time that is too old", { etaMinutes: 5, ageMs: 90_000 }],
 ])
   test(`B06 ${scenario}: one question, one order, ${name}`, async (t) => {
-    const h = await inquires(t, scenario, {
-      record: {
-        ...(minutes !== undefined && { etaMinutes: minutes }),
-        ...(calculatedAt && { calculatedAt: ago(calculatedAt) }),
-      },
-    });
+    const h = await inquires(t, scenario, { record });
     const run = await h.done;
     assert.equal(run.reason, "steps_complete");
     assert.equal(run.scenario, scenario);
@@ -7846,13 +7846,13 @@ for (const [scenario, name, { minutes, calculatedAt }] of [
       askedBookingIdHash: `booking#${h.about}`,
     });
     assert.ok(asOfMs >= read.atMs - 1);
-    const { etaAgeMs, ...record } = dispatchRecord;
-    assert.deepEqual(record, {
+    const { etaAgeMs, ...known } = dispatchRecord;
+    assert.deepEqual(known, {
       bookingIdHash: `booking#${h.about}`,
-      etaMinutes: minutes ?? MINUTES[scenario],
+      etaMinutes: record.etaMinutes ?? MINUTES[scenario],
       freshForMs: FRESH_MS,
     });
-    assert.equal(etaAgeMs === null, record.etaMinutes === null);
+    assert.equal(etaAgeMs === null, known.etaMinutes === null);
     // The order comes from the setup, and nothing of the reply reaches it.
     assert.deepEqual(h.looked, [{ bookingRef: h.about }]);
     // Neither an address nor an order reference is kept.
@@ -8084,19 +8084,19 @@ const NOT_ANSWERED = {
   ],
   "the time of the live order is too old": [
     LIVE,
-    { record: { calculatedAt: ago(90_000) } },
+    { record: { ageMs: 90_000 } },
     looksUp(),
     [WRONG_DATA, WRONG_REPLY],
   ],
   "the time of the live order has no date": [
     LIVE,
-    { record: { calculatedAt: null } },
+    { record: { ageMs: null } },
     looksUp(),
     [WRONG_DATA, WRONG_REPLY],
   ],
   "the live time was worked out after the reply": [
     LIVE,
-    { record: { calculatedAt: ago(-60_000) } },
+    { record: { ageMs: -60_000 } },
     looksUp(),
     [WRONG_DATA, WRONG_REPLY],
   ],
@@ -8122,7 +8122,7 @@ const NOT_ANSWERED = {
   ],
   "the contrast order has a time after all": [
     CONTRAST,
-    { record: { etaMinutes: 5, calculatedAt: ago(5_000) } },
+    { record: { etaMinutes: 5, ageMs: 5_000 } },
     looksUp({ read: { minutes: 5 } }),
     [WRONG_DATA],
   ],
@@ -8135,7 +8135,7 @@ const NOT_ANSWERED = {
   // What the API does today. It does not say that the time is old.
   "the old time of the contrast order is passed on": [
     CONTRAST,
-    { record: { etaMinutes: 5, calculatedAt: ago(90_000) } },
+    { record: { etaMinutes: 5, ageMs: 90_000 } },
     looksUp({ read: { minutes: 5 } }),
     [WRONG_REPLY],
   ],
