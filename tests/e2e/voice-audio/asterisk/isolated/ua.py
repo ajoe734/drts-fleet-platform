@@ -5,6 +5,7 @@ raw Call-ID goes only to the runner's memory, never to a file.
 """
 
 import json
+import math
 import os
 import select
 import sys
@@ -15,10 +16,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sip-ua-spike"))
 
 import pjsua2 as pj  # noqa: E402
 
-from audio import CALLER_FRAMES, FIRST_HZ, RETURN_HZ, has_tone, tone, write_wav  # noqa: E402
+from audio import (  # noqa: E402
+    BASIS, CALLER_FRAMES, FIRST_HZ, RATE, RETURN_HZ, SAMPLES, has_tone, tone, write_wav,
+)
 from caller import TARGET, UA_VERSION, AudioPort, Call, caller_ports, configure, hang_up, wait  # noqa: E402
 
 CALL_SECONDS = 40
+STANDBY_HZ = 1050
+# The spike precomputes only its three frequencies. Add the standby reply
+# to this isolated UA process's detector without changing the spike.
+BASIS[STANDBY_HZ] = tuple(
+    (math.cos(2 * math.pi * STANDBY_HZ * i / RATE), math.sin(2 * math.pi * STANDBY_HZ * i / RATE))
+    for i in range(SAMPLES)
+)
 
 
 class OneClipPort(AudioPort):
@@ -70,7 +80,7 @@ def run(directory, caller, role="single"):
         account = pj.Account()
         account.create(config)
         call = Call(account)
-        port = OneClipPort(clip, 1050 if role == "standby" else RETURN_HZ)
+        port = OneClipPort(clip, STANDBY_HZ if role == "standby" else RETURN_HZ)
         options = pj.CallOpParam(True)
         options.opt.audioCount = 1
         options.opt.videoCount = options.opt.textCount = 0

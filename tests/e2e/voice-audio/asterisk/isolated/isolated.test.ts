@@ -466,7 +466,7 @@ describe("readCapture", () => {
     const rtp = (ssrc: number, at: number, index: number, clip: Buffer) =>
       encodeRtpPacket({
         sequenceNumber: index,
-        // The pbxSip sends nothing while it has no audio, then marks the next packet.
+        // The PBX sends nothing while it has no audio, then marks the next packet.
         timestamp: (index + (index >= 5 ? at : 0)) * FRAME,
         ssrc,
         payload: clip.subarray(index * FRAME, (index + 1) * FRAME),
