@@ -465,7 +465,6 @@ export function triggerApi({
     const through = line.observeFetch(async () => {
       // observeFetch has already joined the request to ARI admission and
       // the provider wire. A foreign tool must not reach the product API.
-      ingress?.entered?.();
       healthy();
       reply = await forward();
       if (

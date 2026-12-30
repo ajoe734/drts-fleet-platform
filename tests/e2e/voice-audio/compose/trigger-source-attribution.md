@@ -24,9 +24,14 @@ API 請求到達時刻、路由類別、當時的 `StasisStart` 與 admission �
 
 ## `trace.voiceApiSource` 固定欄位
 
-僅於首筆 `foreign.voiceApi`（`0 -> 1`）發生時記錄；正常通話、純 ARI 錯誤
-或未觀測工具錯誤不寫入此欄。所有字串皆來自封閉 allowlist，缺件或矛盾一律記
-`"unknown"` 或 `null`。
+僅於首筆 `foreign.voiceApi`（`0 -> 1`）發生時記錄；每筆請求僅以自身
+同步觀測到的 `beforeForeign`／`afterForeign` 增量單次結算（`settled`），
+不在後續非同步回呼重評，也禁止借用其他請求的快照。若 `scope === "sessions"`
+但缺少或為空 session ID（例如 `sessions//recording-events`、`sessions/`、
+`sessions`），仍保留該筆的 `requestKind`、`stage`、`carrierObserved`、
+`ordinal` 與相對時序，歸屬相關欄位維持 `"unknown"`、`false`、`null`。
+正常通話、純 ARI 錯誤或未觀測工具錯誤不寫入此欄。所有字串皆來自封閉
+allowlist，缺件或矛盾一律記 `"unknown"` 或 `null`。
 
 | 欄位                    | 意義與允許值                                                                                                                                                                        |
 | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -63,5 +68,6 @@ timeout 90s node --no-warnings --test tests/e2e/voice-audio/compose/trigger-sour
 | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | -------------------------------------------------- |
 | A01 `foreign.voiceApi=1` 無法區分來源   | `scenario-triggers.mjs`（`createScenarioCall`、`triggerApi`）；新增 `trigger-source-attribution.mjs`                 | `930729729b` 基準 9/9（6 種拒絕產生相同 `sourceError`）→ 新增 `trace.voiceApiSource` 精確分類，3 正向與 15 負向全數符合 | `.local/voice-3502-20261230/dev52/baseline-before.json`；`trigger-source-attribution.test.mjs` | 原 A01 歷史收據無到達時刻，歷史來源仍未知          |
 | 真跨通與未知維持拒絕、零轉送、去識別    | `trigger-source-attribution.mjs`（閉合 allowlist、不改變 `healthy()` 判斷）                                            | 所有負向維持 `trigger_source_error`、`forwarded=0`、`played=0`、`commands=0`；敏感字串零外洩                            | `trigger-source-attribution.test.mjs`；`.local/voice-3502-20261230/dev52/verification.md`    | 不構成 D2 live 或 D3 證據                          |
+| Codex2 F1：空 session ID 與交錯同步歸因 | `trigger-source-attribution.mjs`（不跳過空 ID `sessions`、單次 `settled` 同步增量判定）；`scenario-triggers.mjs` 移除非同步重複 `entered()` | `e8ce865833` 紅燈（單筆空 ID 漏記；合法 `events@563` 與空 ID `recording-events@564` 交錯錯歸 `events`/`ordinal=2`/`563`）→ 修正版正確歸因該筆 `recording_events`、`category="unknown"`、保留時序且零轉送／工具／確認 | `trigger-source-attribution.test.mjs`；`.local/voice-3502-20261230/dev52/verification.md`    | 不推定歷史 `dev49/isolated-r2` 或 `dev52/isolated-r1` 實跑起因 |
 | DEV-47 三方合併相容（不接手 H11）       | `scenario-triggers.mjs` 僅 3 處最小變更（`import` 置於 `createUaCaller` 後）                                           | `git merge-tree --write-tree HEAD 9b85cc04820ecadd2b8a3332695fce4de0872f69` 驗證無衝突並於暫存合併樹執行測試            | `.local/voice-3502-20261230/dev52/merge-trial-dev47.txt`                                     | 未修改或推送 DEV-47 分支                           |
 | 同 SHA 獨立審查、完整 CI、合併 `dev`    | 草稿 PR 交接至 `Codex2`                                                                                                | 待審查與 GitHub bus 觸發完整 CI                                                                                         | 見 PR 與 `verification.md`                                                                   | 僅依實際 run 結果更新，不預填通過                  |

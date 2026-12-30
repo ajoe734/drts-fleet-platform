@@ -782,3 +782,369 @@ test("offline discovery collects trigger-source-attribution.test.mjs", () => {
     ),
   );
 });
+
+async function runInterleavedScenario(t, { withPrior = false, readCall } = {}) {
+  const library = await loadScenarioTriggers({ candidateSha, env: {} });
+  let forwarded = 0;
+  let rejectionCount = 0;
+  let played = 0;
+  const proxy = await observeBookingApi({
+    baseUrl: "http://127.0.0.1:1/api",
+    port: 0,
+    candidateSha,
+    inline: true,
+  });
+
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(new URL(url).hostname, "127.0.0.1");
+    const admission = new URL(url).pathname.endsWith("/pbx/admissions");
+    const request = JSON.parse(Buffer.from(init.body).toString());
+    if (!admission) forwarded++;
+    const reply = formalReply(
+      admission
+        ? { sessionId: request.providerCallId === "old-leg" ? previous : current }
+        : {},
+    );
+    reply.headers.set("x-drts-candidate-sha", candidateSha);
+    return reply;
+  });
+
+  const send = (path, body = {}) =>
+    proxy.forward(
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        url: "/api/callcenter/voice/" + path,
+      },
+      Buffer.from(JSON.stringify(body)),
+    );
+  const admit = (id) => send("pbx/admissions", { providerCallId: id });
+  const post = (id, path, body = {}) =>
+    send("sessions/" + encodeURIComponent(id) + "/" + path, body);
+
+  async function open(id, leg) {
+    const controller = new AbortController();
+    let now = 0;
+    let frame;
+    const clock = { now: () => now, at: () => () => {} };
+    const ctx = await prepareScenario({ library, id, clock });
+    const dialog = createScenarioCall(ctx, {
+      signal: controller.signal,
+      makeUa({ onFrame }) {
+        frame = onFrame;
+        return {
+          dial() {},
+          play() {
+            played++;
+          },
+          hangup() {},
+        };
+      },
+    });
+    const trigger = dialog.start();
+    const api = triggerApi({
+      context: ctx,
+      line: dialog.line,
+      healthy: dialog.healthy,
+      trigger,
+      readCall,
+      onFailure: (error) => {
+        assert.equal(error.code, "trigger_source_error");
+        rejectionCount++;
+      },
+    });
+    const detach = proxy.onVoice((...args) => api.observe(...args));
+    const channel = { id: leg, protocol_id: ctx.callId };
+    const ari = (type, fields = {}) =>
+      dialog.line.observeAri(JSON.stringify({ type, channel, ...fields }));
+    const emit = (type, atMs, fields = {}) => frame({ type, atMs, ...fields });
+    now = 290;
+    emit("calling", 284, { callId: ctx.callId });
+    const stasis = () => ari("StasisStart");
+    function bridge() {
+      now = 350;
+      emit("answered", 336, { status: 200 });
+      ari("ChannelEnteredBridge", { bridge: { id: "bridge" } });
+      emit("rtp", 349, { direction: "ua_to_pbx_rtp" });
+      emit("rtp", 349, { direction: "pbx_to_ua_rtp" });
+      now = 563;
+      emit("speech_started", 563, { id: 1 });
+    }
+    async function close() {
+      controller.abort();
+      dialog.hangup();
+      await trigger.done;
+      detach();
+    }
+    return { stasis, bridge, close, ctx, dialog, trigger, setNow: (v) => (now = v) };
+  }
+
+  let active;
+  t.after(async () => {
+    await active?.close();
+    await proxy.close();
+  });
+
+  if (withPrior) {
+    const old = await open("VA-R01", "old-leg");
+    old.stasis();
+    old.bridge();
+    await admit("old-leg");
+    assert.equal((await post(previous, "events")).statusCode, 201);
+    await old.close();
+    forwarded = 0;
+  }
+
+  active = await open("VA-A01", "current-leg");
+  active.stasis();
+  active.bridge();
+  await admit("current-leg");
+  return {
+    send,
+    post,
+    setNow: active.setNow,
+    stats: () => ({
+      forwarded,
+      played,
+      rejectionCount,
+      commands: active.trigger.commands().length,
+      foreign: active.dialog.line.diagnostics().foreign,
+      sourceError: structuredClone(active.ctx.trace.sourceError),
+      voiceApiSource: structuredClone(active.ctx.trace.voiceApiSource),
+    }),
+  };
+}
+
+for (const spec of [
+  {
+    name: "empty session id without prior call",
+    withPrior: false,
+    sendReq: (h) => h.post("", "recording-events"),
+    requestKind: "recording_events",
+  },
+  {
+    name: "empty session id after bound prior call",
+    withPrior: true,
+    sendReq: (h) => h.post("", "recording-events"),
+    requestKind: "recording_events",
+  },
+  {
+    name: "missing session segment /sessions",
+    withPrior: false,
+    sendReq: (h) => h.send("sessions"),
+    requestKind: "other_session_post",
+  },
+  {
+    name: "missing session segment /sessions/",
+    withPrior: false,
+    sendReq: (h) => h.send("sessions/"),
+    requestKind: "other_session_post",
+  },
+]) {
+  test("single missing or empty session id records unknown attribution: " + spec.name, async (t) => {
+    const h = await runInterleavedScenario(t, { withPrior: spec.withPrior });
+    const [res] = await Promise.allSettled([spec.sendReq(h)]);
+    assert.equal(res.status, "rejected");
+    assert.equal(res.reason?.code, "trigger_source_error");
+    const s = h.stats();
+    assert.equal(s.rejectionCount, 1);
+    assert.equal(s.forwarded, 0);
+    assert.equal(s.played, 0);
+    assert.equal(s.commands, 0);
+    assert.deepEqual(s.sourceError, EXPECTED_SOURCE_ERROR);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+    assert.deepEqual(s.voiceApiSource, {
+      category: "unknown",
+      requestKind: spec.requestKind,
+      stage: "session_ready",
+      carrierObserved: true,
+      admissionState: "unknown",
+      sameSessionVerifiable: false,
+      sameSession: null,
+      previousSessionMatch: null,
+      ordinal: 2,
+      atMs: 563,
+      sinceLastEventMs: 213,
+      sinceLastFrameMs: 0,
+      sinceCarrierStasisMs: 273,
+    });
+    assertClosedVocabulary(s.voiceApiSource);
+  });
+}
+
+test("interleaved valid events then empty-id recording-events attributes strictly to the empty-id request", async (t) => {
+  const h = await runInterleavedScenario(t);
+  const a = h.post(current, "events", {
+    phone: secretPhone,
+    transcript: secretTranscript,
+  });
+  h.setNow(564);
+  const b = h.post("", "recording-events", { detail: secretErrorText });
+  const results = await Promise.allSettled([a, b]);
+  assert.deepEqual(
+    results.map((r) => [r.status, r.reason?.code]),
+    [
+      ["rejected", "trigger_source_error"],
+      ["rejected", "trigger_source_error"],
+    ],
+  );
+  const s = h.stats();
+  assert.equal(s.rejectionCount, 2);
+  assert.equal(s.forwarded, 0);
+  assert.equal(s.played, 0);
+  assert.equal(s.commands, 0);
+  assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+  assert.deepEqual(s.sourceError, EXPECTED_SOURCE_ERROR);
+  assert.deepEqual(s.voiceApiSource, {
+    category: "unknown",
+    requestKind: "recording_events",
+    stage: "session_ready",
+    carrierObserved: true,
+    admissionState: "unknown",
+    sameSessionVerifiable: false,
+    sameSession: null,
+    previousSessionMatch: null,
+    ordinal: 3,
+    atMs: 564,
+    sinceLastEventMs: 214,
+    sinceLastFrameMs: 1,
+    sinceCarrierStasisMs: 274,
+  });
+  assertClosedVocabulary(s.voiceApiSource);
+  const serialized = JSON.stringify(s.voiceApiSource);
+  for (const secret of [current, secretPhone, secretTranscript, secretErrorText]) {
+    assert.equal(serialized.includes(secret), false, `leaked ${secret}`);
+  }
+});
+
+test("interleaved valid confirmation tool-executions then empty-id recording-events blocks both with zero reads and attributes to recording_events", async (t) => {
+  let readCallCount = 0;
+  const h = await runInterleavedScenario(t, {
+    readCall: async () => {
+      readCallCount++;
+      throw Error("must not read call when interleaved foreign request arrives");
+    },
+  });
+  const a = h.post(current, "tool-executions", {
+    toolCall: {
+      name: "respond_to_confirmation",
+      args: { decision: "confirm", proposal_ref: "prop-secret-interleaved" },
+    },
+    trustedContext: { voiceSessionId: current, providerCallId: "current-leg" },
+  });
+  h.setNow(564);
+  const b = h.post("", "recording-events");
+  const results = await Promise.allSettled([a, b]);
+  assert.deepEqual(
+    results.map((r) => [r.status, r.reason?.code]),
+    [
+      ["rejected", "trigger_source_error"],
+      ["rejected", "trigger_source_error"],
+    ],
+  );
+  const s = h.stats();
+  assert.equal(readCallCount, 0);
+  assert.equal(s.forwarded, 0);
+  assert.equal(s.played, 0);
+  assert.equal(s.commands, 0);
+  assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+  assert.equal(s.voiceApiSource.category, "unknown");
+  assert.equal(s.voiceApiSource.requestKind, "recording_events");
+  assert.equal(s.voiceApiSource.ordinal, 3);
+  assert.equal(s.voiceApiSource.atMs, 564);
+  assertClosedVocabulary(s.voiceApiSource);
+  assert.equal(
+    JSON.stringify(s.voiceApiSource).includes("prop-secret-interleaved"),
+    false,
+  );
+});
+
+test("interleaved valid events then true cross-session recording-events attributes strictly to bound_other_session", async (t) => {
+  const h = await runInterleavedScenario(t);
+  const a = h.post(current, "events");
+  h.setNow(564);
+  const b = h.post(unrelated, "recording-events");
+  const results = await Promise.allSettled([a, b]);
+  assert.deepEqual(
+    results.map((r) => [r.status, r.reason?.code]),
+    [
+      ["rejected", "trigger_source_error"],
+      ["rejected", "trigger_source_error"],
+    ],
+  );
+  const s = h.stats();
+  assert.equal(s.forwarded, 0);
+  assert.equal(s.played, 0);
+  assert.equal(s.commands, 0);
+  assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+  assert.deepEqual(s.voiceApiSource, {
+    category: "bound_other_session",
+    requestKind: "recording_events",
+    stage: "session_ready",
+    carrierObserved: true,
+    admissionState: "bound",
+    sameSessionVerifiable: true,
+    sameSession: false,
+    previousSessionMatch: null,
+    ordinal: 3,
+    atMs: 564,
+    sinceLastEventMs: 214,
+    sinceLastFrameMs: 1,
+    sinceCarrierStasisMs: 274,
+  });
+  assertClosedVocabulary(s.voiceApiSource);
+});
+
+test("interleaved two foreign requests locks attribution onto the first 0->1 empty-id request", async (t) => {
+  const h = await runInterleavedScenario(t);
+  const a = h.post("", "recording-events");
+  h.setNow(564);
+  const b = h.post(unrelated, "events");
+  const results = await Promise.allSettled([a, b]);
+  assert.deepEqual(
+    results.map((r) => [r.status, r.reason?.code]),
+    [
+      ["rejected", "trigger_source_error"],
+      ["rejected", "trigger_source_error"],
+    ],
+  );
+  const s = h.stats();
+  assert.equal(s.forwarded, 0);
+  assert.equal(s.played, 0);
+  assert.equal(s.commands, 0);
+  assert.deepEqual(s.foreign, { ari: 0, voiceApi: 2 });
+  assert.deepEqual(s.voiceApiSource, {
+    category: "unknown",
+    requestKind: "recording_events",
+    stage: "session_ready",
+    carrierObserved: true,
+    admissionState: "unknown",
+    sameSessionVerifiable: false,
+    sameSession: null,
+    previousSessionMatch: null,
+    ordinal: 2,
+    atMs: 563,
+    sinceLastEventMs: 213,
+    sinceLastFrameMs: 0,
+    sinceCarrierStasisMs: 273,
+  });
+  assertClosedVocabulary(s.voiceApiSource);
+});
+
+test("concurrent normal same-session requests forward cleanly without voiceApiSource", async (t) => {
+  const h = await runInterleavedScenario(t);
+  const replies = await Promise.all([
+    h.post(current, "events"),
+    h.post(current, "recording-events"),
+  ]);
+  assert.deepEqual(
+    replies.map((r) => r.statusCode),
+    [201, 201],
+  );
+  const s = h.stats();
+  assert.equal(s.forwarded, 2);
+  assert.equal(s.rejectionCount, 0);
+  assert.deepEqual(s.foreign, { ari: 0, voiceApi: 0 });
+  assert.equal(s.sourceError, undefined);
+  assert.equal(s.voiceApiSource, undefined);
+});

@@ -250,7 +250,7 @@ export function trackTriggerSource(
       };
     }
 
-    if (scope !== "sessions" || !nonEmptyString(id)) return undefined;
+    if (scope !== "sessions") return undefined;
 
     const snapshot = diagnostic(() => {
       const at = safeNonNegInt(clock?.now?.());
@@ -264,20 +264,24 @@ export function trackTriggerSource(
       const lastEventAtMs = safeNonNegInt(line.recording().at(-1)?.atMs);
       const lastFrameAtMs = safeNonNegInt(frames.at(-1)?.atMs);
       const requestKind = classifySessionRequest(rest);
-      const token = hashId("session", id);
+      const hasSessionId = nonEmptyString(id);
+      const token = hasSessionId
+        ? diagnostic(() => hashId("session", id))
+        : undefined;
       const carrierObserved = Boolean(carrier);
       const bound = carrierObserved ? admitted.get(carrier) : undefined;
       const carrierPending = carrierObserved
         ? Boolean(pending.get(carrier))
         : false;
       const anyPending = [...pending.values()].some((n) => n > 0);
-      const elsewhere = carrierObserved
-        ? [...admitted].some(([k, s]) => k !== carrier && s === token)
-        : false;
+      const elsewhere =
+        carrierObserved && token
+          ? [...admitted].some(([k, s]) => k !== carrier && s === token)
+          : false;
 
       let category = "unknown";
       let admissionState = "unknown";
-      if (!ambiguous) {
+      if (!ambiguous && token) {
         if (!carrierObserved) {
           category = "awaiting_stasis";
           admissionState =
@@ -311,7 +315,7 @@ export function trackTriggerSource(
       const sameSessionVerifiable = category === "bound_other_session";
       const sameSession = sameSessionVerifiable ? false : null;
       let previousSessionMatch = null;
-      if (prior && !ambiguous && category !== "unknown") {
+      if (prior && !ambiguous && token && category !== "unknown") {
         const matchedPrior = diagnostic(
           () => prior.hashId("session", id) === prior.token,
         );
@@ -341,19 +345,18 @@ export function trackTriggerSource(
     });
     if (!snapshot) return undefined;
 
-    let recorded = false;
+    let settled = false;
     return {
       entered() {
         diagnostic(() => {
-          if (recorded) return;
+          if (settled) return;
+          settled = true;
           const afterForeign = line.diagnostics().foreign.voiceApi;
-          if (snapshot.beforeForeign !== 0) {
-            recorded = true;
-            return;
-          }
           if (
+            snapshot.beforeForeign === 0 &&
             afterForeign === 0 &&
             !ambiguous &&
+            snapshot.token &&
             snapshot.carrierObserved &&
             !snapshot.carrierPending &&
             snapshot.bound === snapshot.token &&
@@ -362,8 +365,11 @@ export function trackTriggerSource(
             current.known = { hashId, token: snapshot.token };
             return;
           }
-          if (afterForeign === 1 && !trace.voiceApiSource) {
-            recorded = true;
+          if (
+            snapshot.beforeForeign === 0 &&
+            afterForeign === 1 &&
+            !trace.voiceApiSource
+          ) {
             trace.voiceApiSource = {
               category: snapshot.category,
               requestKind: snapshot.requestKind,
