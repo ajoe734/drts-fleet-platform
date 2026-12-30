@@ -8,7 +8,7 @@ export LC_ALL=C
 umask 077
 
 if (( $# < 3 )); then
-  echo "Usage: $0 NEW_PRIVATE_EVIDENCE_DIRECTORY PBX_PACKAGE BUILD_DIRECTORY [refusal|completed|interrupted|no-return|caller-first|seat-first ...]" >&2
+  echo "Usage: $0 NEW_PRIVATE_EVIDENCE_DIRECTORY PBX_PACKAGE BUILD_DIRECTORY [refusal|completed|interrupted|no-return|caller-first|seat-first|failover ...]" >&2
   exit 2
 fi
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -54,7 +54,12 @@ if [[ $(cat -- "$key_file" 2>/dev/null) != "$key" ]]; then
   echo "$key" >"$key_file"
 fi
 
-docker build --quiet --tag drts-sip-ua-spike:local - \
+# A cache-only run never retags another worker's image or fetches a replacement.
+if [[ ${VOICE_ISOLATED_USE_CACHE:-0} == 1 ]]; then
+  docker image inspect --format '{{.Id}}' drts-sip-ua-spike:local >"$evidence/spike-image-id.txt"
+  docker image inspect --format '{{.Id}}' drts-voice-asterisk:local >"$evidence/image-id.txt"
+else
+  docker build --quiet --tag drts-sip-ua-spike:local - \
   <"$here/../../sip-ua-spike/Dockerfile.isolated-tools" >"$evidence/spike-image-id.txt"
 # initdb needs an account for the user the container runs as.
 docker build --quiet --tag drts-voice-asterisk:local --build-arg "RUN_UID=$(id -u)" - \
@@ -64,10 +69,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends postgresql-16 p
 ARG RUN_UID
 RUN getent passwd "$RUN_UID" || useradd --uid "$RUN_UID" runner
 DOCKERFILE
+fi
 
+name="drts-voice-asterisk-${sha:0:12}-$(cat /proc/sys/kernel/random/uuid)"
+existing=$(docker ps -aq --filter "name=^/$name$")
+if [[ -n $existing ]]; then
+  echo "Container name already in use: $name" >&2
+  exit 2
+fi
+printf '%s\n' "$name" >"$evidence/container-name.txt"
 # The timeout runs inside: when it ends, the container's init exits and takes every process along.
 # shellcheck disable=SC2016
-docker run --rm --init --name drts-voice-asterisk --network none --read-only \
+docker run --pull never --rm --init --name "$name" --network none --read-only \
   --cap-drop ALL --cap-add NET_RAW --user "$(id -u):$(id -g)" \
   --cpus 4 --memory 4g --pids-limit 1024 \
   --tmpfs "/work:exec,mode=0700,uid=$(id -u),gid=$(id -g),size=2g" --tmpfs /tmp \
@@ -75,7 +88,7 @@ docker run --rm --init --name drts-voice-asterisk --network none --read-only \
   --volume "$build:/repo:ro" --volume "$package:/drts-pbx.tar.gz:ro" \
   --volume "$(realpath -- "$(command -v node)"):/usr/local/bin/node:ro" \
   --volume "$evidence:/evidence" \
-  drts-voice-asterisk:local timeout -k 5s 400s bash -euo pipefail -c '
+  "$(cat "$evidence/image-id.txt")" timeout -k 5s 400s bash -euo pipefail -c '
     if [[ $(ls /sys/class/net) != lo || -n $(ip route) ]]; then
       echo "Expected a namespace with only loopback and no route." >&2
       exit 1
