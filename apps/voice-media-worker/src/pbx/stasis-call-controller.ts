@@ -552,7 +552,6 @@ function canFollow(other: ExternalMediaRef, held: ExternalMediaRef): boolean {
     isSameNode(other, held) &&
     !canBeSame(held, other) &&
     !isEarlier(other.channel.creationtime, heldSince) &&
-    !isEarlier(other.startedAt, heldSince) &&
     !isEarlier(other.endedAt, heldSince)
   );
 }
@@ -5289,13 +5288,10 @@ export class StasisCallController extends EventEmitter {
         event.type === "ChannelHangupRequest",
       );
     }
-    // One creation time is not enough to tell whether that is the next channel.
+    // Without both creation times nothing else tells that this is the next one.
     const isNextStart = (ref: ExternalMediaRef) =>
       event?.type === "StasisStart" &&
       isSameNode(ref, news) &&
-      isSameChannel(ref.channel, channel) &&
-      (ref.channel?.creationtime === undefined ||
-        channel.creationtime === undefined) &&
       isEarlier(ref.startedAt, timestamp);
     for (const readback of this.openReadbacks) {
       const about = readback.refs.filter(

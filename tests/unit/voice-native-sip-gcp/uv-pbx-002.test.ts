@@ -33415,6 +33415,9 @@ describe("paired carrier media start phase", () => {
           "StasisStart of the next one",
           "StasisEnd of the next one",
           "StasisEnd of the next one, who was not recorded",
+          "StasisEnd of the next one, who was destroyed",
+          "StasisEnd of the next one, who was refused",
+          "StasisEnd of the next one, whose start alone was timed",
         ] as const
       ).map((follows) => ({ isTimed, follows })),
     ),
@@ -33429,30 +33432,40 @@ describe("paired carrier media start phase", () => {
         sessionOf: () => `session-${admissions}`,
       });
       try {
-        const isNextRecorded = !follows.endsWith("not recorded");
-        const enter = async (inbound: Inbound, n: number) => {
-          pbx.held.set("chan-1", inbound.channel);
+        const isFirstLast = follows !== "StasisStart of the next one";
+        const isNextRecorded = follows.endsWith("of the next one");
+        const isNextRefused = follows.endsWith("refused");
+        const enter = async (inbound: Inbound, n: 1 | 2) => {
+          const { timestamp, channel } = inbound;
+          const caller = { inbound, endedAt: later(timestamp, 145) };
+          pbx.held.set("chan-1", channel);
           await f.fireAri({
             ...inbound,
-            channel: timedOrNot(inbound.channel, isTimed),
+            channel: timedOrNot(
+              channel,
+              isTimed || (n === 2 && follows.endsWith("alone was timed")),
+            ),
           });
+          if (n === 2 && isNextRefused) return caller;
           await connect(f, pbx, n, `session-${n}`);
-          const endedAt = later(inbound.timestamp, 145);
-          if (n === 2 && !isNextRecorded) return { endedAt, inbound };
+          if (n === 2 && !isNextRecorded) return caller;
           await f.gateway.activateAuthorizedRecording(
             `session-${n}`,
             `token-${n}`,
           );
-          const captureId = f.getArmedCaptureId();
           Object.assign(
             stored,
-            finalCapture(captureId, later(endedAt, -45), endedAt),
+            finalCapture(
+              f.getArmedCaptureId(),
+              later(caller.endedAt, -45),
+              caller.endedAt,
+            ),
           );
-          return { captureId, endedAt, inbound };
+          return caller;
         };
         const tell = (
-          type: "StasisEnd" | "ChannelHangupRequest",
-          { inbound, endedAt }: Awaited<ReturnType<typeof enter>>,
+          type: (typeof toldEnds)[number],
+          { inbound, endedAt }: { inbound: Inbound; endedAt: string },
         ) =>
           f.fireAri({
             type,
@@ -33468,17 +33481,16 @@ describe("paired carrier media start phase", () => {
           enteredAt(f.makeInbound("chan-1"), startedAt, 20),
           1,
         );
+        const isOver = () => f.gateway.controller.activeCarrierCalls === 0;
         await tell("ChannelHangupRequest", first);
-        await f.waitForCondition(
-          () => f.gateway.controller.activeCarrierCalls === 0,
-        );
+        await f.waitForCondition(isOver);
         const second = await enter(
-          enteredAt(f.makeInbound("chan-1"), later(first.endedAt, 20), 10),
+          {
+            ...enteredAt(f.makeInbound("chan-1"), later(first.endedAt, 20), 10),
+            ...(isNextRefused && { args: ["", ""] }),
+          },
           2,
         );
-        expect(second.captureId).not.toBe(first.captureId);
-        const isFirstLast = follows !== "StasisStart of the next one";
-        const nextTracks = isNextRecorded ? bothTracks("session-2") : [];
         const tellAndRead = async (
           who: typeof first,
           tracks: Record<string, unknown>[],
@@ -33490,15 +33502,92 @@ describe("paired carrier media start phase", () => {
           expect(segments).toEqual(tracks);
         };
         if (!isFirstLast) await tellAndRead(first, bothTracks("session-1"));
-        expect(secondFrameIsSent(f, "session-2")).toBe(true);
-        await tell("ChannelHangupRequest", second);
-        await f.waitForCondition(
-          () => f.gateway.controller.activeCarrierCalls === 0,
+        if (!isNextRefused)
+          expect(secondFrameIsSent(f, "session-2")).toBe(true);
+        if (follows.endsWith("recorded") || isNextRecorded) {
+          await tell("ChannelHangupRequest", second);
+          await f.waitForCondition(isOver);
+        } else {
+          pbx.held.delete("chan-1");
+        }
+        if (follows.includes("destroyed"))
+          await tell("ChannelDestroyed", second);
+        await tellAndRead(
+          second,
+          isNextRecorded ? bothTracks("session-2") : [],
         );
-        await tellAndRead(second, nextTracks);
         if (isFirstLast) await tellAndRead(first, bothTracks("session-1"));
         await settled(f);
         expect(reads).toHaveLength(isNextRecorded ? 6 : 3);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(
+    eitherTime.flatMap((isTimed) =>
+      (
+        [
+          "a later one ends, whose StasisStart never came,",
+          "another PBX tells the StasisStart of one like him",
+        ] as const
+      ).map((before) => ({ isTimed, before })),
+    ),
+  )(
+    "reads the recording of a caller who hung up although $before before his own StasisEnd comes (creation times in his events: $isTimed)",
+    async ({ isTimed, before }) => {
+      const pbx = pbxHolds();
+      const { f, stored, reads, segments } = recordingFixture(pbx.options);
+      try {
+        const startedAt = later(new Date().toISOString(), -3_000);
+        const endedAt = later(startedAt, 145);
+        const inbound = enteredAt(f.makeInbound("chan-1"), startedAt, 20);
+        const channel = timedOrNot(inbound.channel, isTimed);
+        pbx.held.set("chan-1", inbound.channel);
+        await f.fireAri({ ...inbound, channel });
+        await connect(f, pbx, 1, "session-1");
+        await f.gateway.activateAuthorizedRecording("session-1", "token-1");
+        Object.assign(
+          stored,
+          finalCapture(f.getArmedCaptureId(), later(endedAt, -45), endedAt),
+        );
+        const tell = (
+          type: "ChannelHangupRequest" | "StasisEnd",
+          named: AriChannel,
+          timestamp: string,
+        ) =>
+          f.fireAri({
+            type,
+            application: "drts-voice",
+            channel: named,
+            cause: 16,
+            asterisk_id: "node-1",
+            timestamp,
+          });
+        await tell("ChannelHangupRequest", channel, endedAt);
+        await f.waitForCondition(
+          () => f.gateway.controller.activeCarrierCalls === 0,
+        );
+        if (before.startsWith("another PBX"))
+          await f.fireAri({
+            ...inbound,
+            channel,
+            timestamp: later(startedAt, 50),
+            asterisk_id: "node-2",
+          });
+        else
+          await tell(
+            "StasisEnd",
+            { ...inbound.channel, creationtime: later(startedAt, 300) },
+            later(startedAt, 400),
+          );
+        await pause();
+        expect({ reads, segments }).toEqual({ reads: [], segments: [] });
+        await tell("StasisEnd", channel, endedAt);
+        await f.waitForCondition(() => segments.length > 0);
+        expect(segments).toEqual(bothTracks("session-1"));
+        expect(reads).toHaveLength(3);
       } finally {
         f.cleanup();
       }
@@ -33542,21 +33631,32 @@ describe("paired carrier media start phase", () => {
   it.each(
     ([true, false] as const).flatMap((paired) =>
       ([1, 2] as const).flatMap((question) =>
-        allTimes
-          .filter(({ answer }) => answer)
-          .map(({ start: first, end: next }) => ({
-            paired,
-            question,
-            first,
-            next,
-          })),
+        (["before", "after"] as const).flatMap((order) =>
+          eitherTime.flatMap((first) =>
+            eitherTime.map((next) => ({
+              paired,
+              question,
+              order,
+              first,
+              next,
+            })),
+          ),
+        ),
       ),
     ),
   )(
-    "acts for no caller whose id PBX gave to the next one of his name after it named him, and serves that one (paired=$paired, question $question, creation times: $first, $next)",
-    async ({ paired, question, first: isFirstTimed, next: isNextTimed }) => {
+    "acts for no caller whose id PBX gave to the next one of his name after it named him, and serves that one (paired=$paired, question $question, answered $order the next question, creation times: $first, $next)",
+    async ({
+      paired,
+      question,
+      order,
+      first: isFirstTimed,
+      next: isNextTimed,
+    }) => {
       const pbx = pbxHolds();
       const answer = deferred<void>();
+      const nextAnswer = deferred<void>();
+      if (order === "after") nextAnswer.resolve();
       let questions = 0;
       let admissions = 0;
       const f = patient(
@@ -33565,8 +33665,11 @@ describe("paired carrier media start phase", () => {
           ...pbx.options,
           handleGetChannel: async (channelId) => {
             const named = pbx.options.handleGetChannel(channelId);
-            if (channelId === "chan-1" && ++questions === question)
+            if (channelId === "chan-1") questions += 1;
+            if (channelId === "chan-1" && questions === question)
               await answer.promise;
+            else if (channelId === "chan-1" && questions === question + 1)
+              await nextAnswer.promise;
             return named;
           },
           beforeAdmit: () => void ++admissions,
@@ -33595,6 +33698,8 @@ describe("paired carrier media start phase", () => {
         });
         await pause();
         answer.resolve();
+        await pause();
+        nextAnswer.resolve();
         await connect(f, pbx, 1, "session-2");
         await pause();
         expect(doneFor(f)).toEqual({
@@ -33859,6 +33964,65 @@ describe("paired carrier media start phase", () => {
           isHeard: true,
         })),
       );
+    },
+  );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      eitherTime.map((isNextTimed) => ({ paired, isNextTimed })),
+    ),
+  )(
+    "does not hang up the next one of his name who comes while the call of a caller whose media PBX refused is cleaned up (paired=$paired, creation time of the next one: $isNextTimed)",
+    async ({ paired, isNextTimed }) => {
+      const pbx = pbxHolds();
+      const cleanup = deferred<void>();
+      let admissions = 0;
+      const f = patient(
+        createReusedEmHttpFixture({
+          paired,
+          ...pbx.options,
+          beforeAdmit: () => void ++admissions,
+          sessionOf: () => `session-${admissions}`,
+          handleRequest: (method, url) => {
+            const [, , kind, id] = url.pathname.split("/");
+            if (method !== "DELETE" || kind !== "bridges") return undefined;
+            return cleanup.promise.then(() => {
+              f.bridgeMembers.delete(id!);
+              return new Response(null, { status: 204 });
+            });
+          },
+        }),
+      );
+      try {
+        const startedAt = later(new Date().toISOString(), -3_000);
+        const first = enteredAt(f.makeInbound("chan-1"), startedAt, 20);
+        const next = enteredAt(
+          f.makeInbound("chan-1"),
+          later(startedAt, 200),
+          20,
+        );
+        pbx.held.set("chan-1", first.channel);
+        await f.fireAri({
+          ...first,
+          channel: timedOrNot(first.channel, false),
+        });
+        await f.waitForCreateCount(1);
+        f.createGates[0]!.reject(new AriHttpError(400, "refused"));
+        await pause();
+        pbx.held.set("chan-1", next.channel);
+        await f.fireAri({
+          ...next,
+          channel: timedOrNot(next.channel, isNextTimed),
+        });
+        await pause();
+        cleanup.resolve();
+        await connect(f, pbx, 2, "session-2");
+        await pause();
+        expect(deletesOf(f, "chan-1")).toBe(0);
+        expect(pbx.held.get("chan-1")).toBe(next.channel);
+      } finally {
+        f.cleanup();
+      }
     },
   );
 });
