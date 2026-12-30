@@ -34083,7 +34083,9 @@ describe("paired carrier media start phase", () => {
   /** Three callers of one name who had chan-1 one after the other: each entered
    * Stasis 200 ms after the one before him and left it 150 ms later. */
   const callersInTurn = (
-    pbx: Pick<ReturnType<typeof pbxHolds>, "held" | "setReadable" | "options">,
+    pbx: HeldPbx & {
+      options: Partial<Parameters<typeof createReusedEmHttpFixture>[0]>;
+    },
     {
       isTimed,
       sessions = ["session-1", "session-2", "session-3"],
@@ -34105,8 +34107,7 @@ describe("paired carrier media start phase", () => {
     const callers = [0, 200, 400].map((ms) => {
       const inbound = enteredAt(f.makeInbound("chan-1"), later(begin, ms), 20);
       return {
-        ...inbound,
-        channel: timedOrNot(inbound.channel, isTimed),
+        inbound: { ...inbound, channel: timedOrNot(inbound.channel, isTimed) },
         held: inbound.channel,
         endedAt: later(inbound.timestamp, 150),
       };
@@ -34115,9 +34116,9 @@ describe("paired carrier media start phase", () => {
       f,
       callers,
       start: async (n: number, isRefused = false) => {
-        const { held, endedAt: _, ...event } = callers[n]!;
+        const { inbound, held } = callers[n]!;
         pbx.held.set("chan-1", held);
-        await f.fireAri({ ...event, ...(isRefused && { args: ["", ""] }) });
+        await f.fireAri({ ...inbound, ...(isRefused && { args: ["", ""] }) });
       },
       connect: () => connect(f, pbx, ++connections, sessions[admissions - 1]!),
       record: async (n: number) => {
@@ -34136,11 +34137,11 @@ describe("paired carrier media start phase", () => {
         type: (typeof toldEnds)[number] = "StasisEnd",
         early = 0,
       ) => {
-        const { channel, endedAt } = callers[n]!;
+        const { inbound, endedAt } = callers[n]!;
         await f.fireAri({
           type,
           application: "drts-voice",
-          channel: { ...channel, state: "Down" },
+          channel: { ...inbound.channel, state: "Down" },
           cause: 16,
           asterisk_id: "node-1",
           timestamp: later(endedAt, -early),
@@ -34376,8 +34377,8 @@ describe("paired carrier media start phase", () => {
     const pbx = pbxHolds();
     const c = callersInTurn(pbx, { isTimed: false });
     try {
-      for (const caller of c.callers)
-        Object.assign(caller, { timestamp: undefined });
+      for (const { inbound } of c.callers)
+        Object.assign(inbound, { timestamp: undefined });
       await c.start(0);
       await c.connect();
       await c.record(0);
@@ -34402,8 +34403,8 @@ describe("paired carrier media start phase", () => {
     try {
       await c.start(0);
       await c.connect();
-      const { timestamp, endedAt } = callers[0]!;
-      Object.assign(callers[0]!, { timestamp: later(timestamp, 50) });
+      const { inbound, endedAt } = callers[0]!;
+      inbound.timestamp = later(inbound.timestamp, 50);
       await c.start(0);
       await pause();
       expect(ended).toEqual([]);
@@ -34559,11 +34560,11 @@ describe("paired carrier media start phase", () => {
         f.fireAri({
           type: "ChannelDtmfReceived",
           application: "drts-voice",
-          channel: callers[n]!.channel,
+          channel: callers[n]!.inbound.channel,
           digit,
           duration_ms: 100,
           asterisk_id: "node-1",
-          timestamp: later(callers[n]!.timestamp, ms),
+          timestamp: later(callers[n]!.inbound.timestamp, ms),
         });
       try {
         await c.start(0);
