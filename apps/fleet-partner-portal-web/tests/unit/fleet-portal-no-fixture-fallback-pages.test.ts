@@ -30,13 +30,16 @@ const client = {
   getFleetPortalQualityMetrics: vi.fn(),
 };
 
+let mockRequestHeaders = new Headers({
+  "x-drts-fleet-pathname": "/dashboard",
+});
+
 function createLoader() {
   const cache = new Map<string, unknown>();
   const mocks: Record<string, unknown> = {
     "server-only": {},
     "next/headers": {
-      headers: async () =>
-        new Headers({ "x-drts-fleet-pathname": "/dashboard" }),
+      headers: async () => mockRequestHeaders,
       cookies: async () => ({ get: () => undefined }),
     },
     "next/navigation": {
@@ -176,6 +179,7 @@ function elements(
 beforeEach(() => {
   vi.resetAllMocks();
   vi.stubEnv("DRTS_HOST_PARTNER_ID", "");
+  mockRequestHeaders = new Headers({ "x-drts-fleet-pathname": "/dashboard" });
   client.listFleetPortalDrivers.mockResolvedValue([]);
   client.listFleetPortalSupplySubmissions.mockResolvedValue([]);
   client.getList.mockResolvedValue([]);
@@ -393,4 +397,181 @@ describe("FleetSupplySubmissionDetailPage single-item loading and access control
     expect(client.listFleetPortalSupplySubmissions).not.toHaveBeenCalled();
     expect(client.listFleetPortalReadiness).not.toHaveBeenCalled();
   });
+});
+
+describe("RootLayout supply submission detail badge skip and route boundaries", () => {
+  it.each([
+    "/supply/submissions/sub-drv-page-1",
+    "/supply/submissions/17a70d0b-0129-45a7-8080-05f7a74684cd",
+  ])(
+    "skips loadNavBadges on detail route %s while preserving full portal navigation",
+    async (pathname) => {
+      mockRequestHeaders = new Headers({ "x-drts-fleet-pathname": pathname });
+      const tree = await RootLayout({ children: null });
+      const shell = elements(tree).find(
+        (element) => element.type === FleetPortalShell,
+      );
+
+      expect(shell).toBeDefined();
+      expect(shell!.props.hostOnly).toBe(false);
+      expect(client.listFleetPortalSupplySubmissions).not.toHaveBeenCalled();
+      expect(client.listFleetPortalDrivers).not.toHaveBeenCalled();
+      expect(client.getList).not.toHaveBeenCalled();
+      expect(client.listFleetPortalReadiness).not.toHaveBeenCalled();
+
+      const nav = shell!.props.fleetNav as { key?: string; badge?: string }[];
+      for (const expectedKey of [
+        "dashboard",
+        "supply",
+        "supply-submissions",
+        "drivers",
+        "vehicles",
+        "trips",
+        "revenue",
+        "statements",
+        "documents",
+        "training",
+        "cases",
+        "quality",
+      ]) {
+        expect(nav.some((item) => item.key === expectedKey)).toBe(true);
+      }
+      expect(nav.find((item) => item.key === "drivers")?.badge).toBeUndefined();
+      expect(
+        nav.find((item) => item.key === "documents")?.badge,
+      ).toBeUndefined();
+      expect(nav.find((item) => item.key === "cases")?.badge).toBeUndefined();
+    },
+  );
+
+  it.each([
+    ["development", "true", true],
+    ["production", "true", false],
+  ])(
+    "preserves demo nav gating on detail route when DRTS_ENV=%s FLEET_DOCUMENT_DEMO_ENABLED=%s",
+    async (env, flag, visible) => {
+      mockRequestHeaders = new Headers({
+        "x-drts-fleet-pathname": "/supply/submissions/sub-drv-page-1",
+      });
+      vi.stubEnv("DRTS_ENV", env);
+      vi.stubEnv("FLEET_DOCUMENT_DEMO_ENABLED", flag);
+
+      const tree = await RootLayout({ children: null });
+      const shell = elements(tree).find(
+        (element) => element.type === FleetPortalShell,
+      );
+      expect(shell).toBeDefined();
+      const nav = shell!.props.fleetNav as { href?: string }[];
+      expect(nav.some((item) => item.href === "/demo")).toBe(visible);
+      expect(client.listFleetPortalSupplySubmissions).not.toHaveBeenCalled();
+      expect(client.listFleetPortalDrivers).not.toHaveBeenCalled();
+      expect(client.getList).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    "/supply/submissions",
+    "/supply/submissions/",
+    "/supply/submissions/sub-1/extra",
+    "/supply/submissions/sub-1/",
+    "/supply/submissions/.",
+    "/supply/submissions/..",
+    "/supply/submissions/ ",
+    "/supply/submissions-extra/sub-1",
+    "/supply",
+    "/supply/renewals/new",
+    "/dashboard",
+    null,
+  ])(
+    "still loads live nav badges on non-detail route %s",
+    async (pathname) => {
+      mockRequestHeaders =
+        pathname === null
+          ? new Headers()
+          : new Headers({ "x-drts-fleet-pathname": pathname });
+      client.listFleetPortalDrivers.mockResolvedValue([
+        {
+          driverId: "drv-1",
+          fleetPartnerId: "fleet-unit-test",
+          name: "Driver One",
+          currentVehiclePlateNo: "ABC-1001",
+          workState: "available",
+          licensesValid: true,
+          supportedServiceBuckets: ["standard_taxi"],
+          dispatchEligible: true,
+        },
+      ]);
+      client.listFleetPortalSupplySubmissions.mockResolvedValue([
+        {
+          submission: { submissionId: "sub-1" },
+          documents: [
+            {
+              documentId: "doc-1",
+              submissionId: "sub-1",
+              documentType: "insurance_policy",
+              reviewStatus: "pending",
+            },
+          ],
+        },
+      ]);
+      client.getList.mockResolvedValue([{ caseId: "case-1" }]);
+
+      const tree = await RootLayout({ children: null });
+      const shell = elements(tree).find(
+        (element) => element.type === FleetPortalShell,
+      );
+      expect(shell).toBeDefined();
+      expect(client.listFleetPortalSupplySubmissions).toHaveBeenCalledTimes(1);
+      expect(client.listFleetPortalDrivers).toHaveBeenCalledTimes(1);
+      expect(client.getList).toHaveBeenCalledTimes(1);
+
+      const nav = shell!.props.fleetNav as { key?: string; badge?: string }[];
+      expect(nav.find((item) => item.key === "drivers")?.badge).toBe("1");
+      expect(nav.find((item) => item.key === "documents")?.badge).toBe("1");
+      expect(nav.find((item) => item.key === "cases")?.badge).toBe("1");
+    },
+  );
+
+  it.each(["/login", "/invite", "/forgot-password", "/reset-password"])(
+    "preserves standalone public entry page %s with no shell or badge reads",
+    async (pathname) => {
+      mockRequestHeaders = new Headers({ "x-drts-fleet-pathname": pathname });
+      const tree = await RootLayout({ children: null });
+      expect(
+        elements(tree).some((element) => element.type === FleetPortalShell),
+      ).toBe(false);
+      expect(client.listFleetPortalSupplySubmissions).not.toHaveBeenCalled();
+      expect(client.listFleetPortalDrivers).not.toHaveBeenCalled();
+      expect(client.getList).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [
+      "host route",
+      new Headers({ "x-drts-fleet-pathname": "/host/vehicles" }),
+    ],
+    [
+      "host header on detail route",
+      new Headers({
+        "x-drts-fleet-pathname": "/supply/submissions/sub-1",
+        "x-host-partner-id": "host-partner-1",
+      }),
+    ],
+  ])(
+    "preserves hostOnly mode for %s with empty fleetNav and no badge reads",
+    async (_label, requestHeaders) => {
+      mockRequestHeaders = requestHeaders;
+      const tree = await RootLayout({ children: null });
+      const shell = elements(tree).find(
+        (element) => element.type === FleetPortalShell,
+      );
+      expect(shell).toBeDefined();
+      expect(shell!.props.hostOnly).toBe(true);
+      expect(shell!.props.fleetNav).toEqual([]);
+      expect(client.listFleetPortalSupplySubmissions).not.toHaveBeenCalled();
+      expect(client.listFleetPortalDrivers).not.toHaveBeenCalled();
+      expect(client.getList).not.toHaveBeenCalled();
+    },
+  );
 });
