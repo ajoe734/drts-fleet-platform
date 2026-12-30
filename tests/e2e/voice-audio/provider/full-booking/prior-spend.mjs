@@ -119,18 +119,48 @@ export const dev5PinnedRun37 = Object.freeze({
   sha: "986faee7be3f5ca367571f9594003f23151cf44d",
   branch: "gemini2/voice-e2e-live-provider-001-dev-5",
   conclusion: "failure",
+  prior_micros: 984_427,
   micros: 200_000,
   receipt: "9446ec5149ba04fad5696dc8d2a92b5e724e9f30bc7ab689fc5cc56dc23762f3",
   unmetered_upper_bound: true,
   evidence_readme_sha256:
     "8b117dd2a1552017c45b22e377f76343423186986b480b1b67f5570b41284b31",
 });
-// DEV-5 authorizes exactly one run number, full branch name and prior spend
-// before cloud authentication. Any merge push or subsequent run stops here.
-export const dev5Authorized = Object.freeze({
+// DEV-5 Run #38 (52623659999, be5cc7f69e) stopped in B02 after Vertex Live
+// closed socket 1 with 1011 (INTERNAL) and pre-snapshot reconnect rejected
+// socket 2 before terminal usage flush (run_micros: null, passed: false,
+// calls[0].budget_stop: true). Pinned by run id, SHA, branch, prior_micros
+// (1,184,427), receipt sha256, and Cloud Monitoring conservative upper bound
+// (1,387 in + 47 out = 4,725 micros + 20,000 consent + 58,580 compute +
+// 38,400 TTS = 121,705 -> 200,000 micros; cumulative 1,384,427 micros).
+// Upper-bound estimate only; never treated as a metered bill/invoice.
+// Evidence: .local/voice-e2e-live-provider-001-dev-5/run38-rootcause-20261229/README.md
+export const dev5PinnedRun38 = Object.freeze({
   number: 38,
+  id: 52623659999,
+  sha: "be5cc7f69e25937a37ebaffe694777a7b1ed561f",
   branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-  micros: 1_184_427,
+  conclusion: "failure",
+  prior_micros: 1_184_427,
+  micros: 200_000,
+  receipt: "714487d5a87521ccd608e42b30b6f42f6e2a68d8b689bbb2c4173b2070af4998",
+  unmetered_upper_bound: true,
+  evidence_readme_sha256:
+    "8cc48d79e5ab5e06f4bddab5968991867fdc3308de2b75aa168f0c0f09261137",
+});
+export const dev5PinnedRuns = Object.freeze([
+  dev5PinnedRun36,
+  dev5PinnedRun37,
+  dev5PinnedRun38,
+]);
+// Run #38 is closed and pinned above. Run #39 remains unauthorized pending
+// PR #4983 merge, 2-round isolated walkthrough, Codex2 same-SHA review, and
+// explicit Supervisor ruling. number: null revokes Run #38 and blocks every
+// run number before cloud auth.
+export const dev5Authorized = Object.freeze({
+  number: null,
+  branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+  micros: 1_384_427,
 });
 const pinnedRuns = Object.freeze([
   {
@@ -583,7 +613,7 @@ function validateDynamicReceipt(
   return receiptCost(receipt, run, expectedCases);
 }
 
-function verifyPinnedDev5Receipt(run, pin, { receiptFor, savedFor }) {
+function verifyPinnedDev5Receipt(run, pin, spent, { receiptFor, savedFor }) {
   if (
     run.number !== pin.number ||
     run.databaseId !== pin.id ||
@@ -592,6 +622,8 @@ function verifyPinnedDev5Receipt(run, pin, { receiptFor, savedFor }) {
     run.conclusion !== pin.conclusion
   )
     throw Error("budget_history_invalid");
+  if (pin.prior_micros !== undefined && spent !== pin.prior_micros)
+    throw Error("budget_spend_mismatch");
   const live = receiptFor(run);
   const bytes = live ?? savedFor(run);
   if (bytes == null || (typeof bytes !== "string" && !Buffer.isBuffer(bytes)))
@@ -614,6 +646,8 @@ function verifyPinnedDev5Receipt(run, pin, { receiptFor, savedFor }) {
     receipt.passed !== false ||
     receipt.calls_complete !== false ||
     receipt.unauthorized_mutation_observed !== false ||
+    (pin.prior_micros !== undefined &&
+      receipt.prior_micros !== pin.prior_micros) ||
     !Array.isArray(receipt.calls) ||
     receipt.calls.length !== 1
   )
@@ -623,6 +657,7 @@ function verifyPinnedDev5Receipt(run, pin, { receiptFor, savedFor }) {
       receipt.run_micros !== null ||
       receipt.cumulative_micros !== null ||
       receipt.calls[0]?.cost_micros !== null ||
+      receipt.calls[0]?.budget_stop !== true ||
       receipt.calls[0]?.stall_code !== "handoff_wait" ||
       typeof pin.evidence_readme_sha256 !== "string" ||
       !/^[a-f0-9]{64}$/.test(pin.evidence_readme_sha256)
@@ -651,9 +686,7 @@ export function priorSpend(
     dev5PinnedTimeoutRun = dev5Auth === dev5Authorized
       ? dev5PinnedTimeoutRun35
       : null,
-    dev5PinnedReceiptRuns = dev5Auth === dev5Authorized
-      ? [dev5PinnedRun36, dev5PinnedRun37]
-      : [],
+    dev5PinnedReceiptRuns = dev5Auth === dev5Authorized ? dev5PinnedRuns : [],
   } = {},
 ) {
   const number = Number(env.GITHUB_RUN_NUMBER);
@@ -688,6 +721,32 @@ export function priorSpend(
       .sort((a, b) => a.number - b.number);
     if (history.length !== number - 1) throw Error("budget_history_missing");
     // DEV-5's own ledger starts from 0 after DEV-4's archived run 34.
+    const pinnedNumbers = new Set();
+    const pinnedIds = new Set();
+    if (dev5PinnedTimeoutRun) {
+      if (
+        !Number.isSafeInteger(dev5PinnedTimeoutRun.number) ||
+        !Number.isSafeInteger(dev5PinnedTimeoutRun.id)
+      )
+        throw Error("budget_history_invalid");
+      pinnedNumbers.add(dev5PinnedTimeoutRun.number);
+      pinnedIds.add(dev5PinnedTimeoutRun.id);
+    }
+    if (Array.isArray(dev5PinnedReceiptRuns)) {
+      for (const pin of dev5PinnedReceiptRuns) {
+        if (
+          !pin ||
+          !Number.isSafeInteger(pin.number) ||
+          !Number.isSafeInteger(pin.id) ||
+          pinnedNumbers.has(pin.number) ||
+          pinnedIds.has(pin.id)
+        )
+          throw Error("budget_history_invalid");
+        pinnedNumbers.add(pin.number);
+        pinnedIds.add(pin.id);
+      }
+    }
+    const seenDatabaseIds = new Set();
     let spent = 0;
     for (const [index, run] of history.entries()) {
       if (
@@ -696,9 +755,11 @@ export function priorSpend(
         run.status !== "completed" ||
         run.event !== "pull_request" ||
         !Number.isSafeInteger(run.databaseId) ||
+        seenDatabaseIds.has(run.databaseId) ||
         !/^[a-f0-9]{40}$/.test(run.headSha)
       )
         throw Error("budget_history_invalid");
+      seenDatabaseIds.add(run.databaseId);
       if (run.number <= DEV4_ARCHIVED_LAST_RUN) {
         assertMatchesDev4Archive(run);
         continue;
@@ -724,7 +785,7 @@ export function priorSpend(
         ? dev5PinnedReceiptRuns.find((pin) => pin?.number === run.number)
         : undefined;
       if (pinnedReceipt) {
-        spent += verifyPinnedDev5Receipt(run, pinnedReceipt, {
+        spent += verifyPinnedDev5Receipt(run, pinnedReceipt, spent, {
           receiptFor,
           savedFor,
         });
@@ -853,7 +914,8 @@ export function checkHistory(env, gh = runGh) {
   const headRef = String(env.GITHUB_HEAD_REF ?? "");
   if (
     headRef.endsWith(`/${DEV5_BRANCH_SUFFIX}`) &&
-    (Number(env.GITHUB_RUN_NUMBER) !== dev5Authorized.number ||
+    (!Number.isSafeInteger(dev5Authorized.number) ||
+      Number(env.GITHUB_RUN_NUMBER) !== dev5Authorized.number ||
       headRef !== dev5Authorized.branch)
   )
     throw Error("budget_run_unauthorized");

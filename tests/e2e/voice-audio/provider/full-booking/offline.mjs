@@ -96,6 +96,8 @@ import {
   dev5Authorized,
   dev5PinnedRun36,
   dev5PinnedRun37,
+  dev5PinnedRun38,
+  dev5PinnedRuns,
   dev5PinnedTimeoutRun35,
   priorSpend as priceHistory,
 } from "./prior-spend.mjs";
@@ -5900,15 +5902,29 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     })),
   };
   assert.deepEqual(dev5Authorized, {
-    number: 38,
+    number: null,
     branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-    micros: 1_184_427,
+    micros: 1_384_427,
   });
   assert.equal(dev5PinnedTimeoutRun35.micros, 800_000);
+  assert.deepEqual(dev5PinnedRun38, {
+    number: 38,
+    id: 52623659999,
+    sha: "be5cc7f69e25937a37ebaffe694777a7b1ed561f",
+    branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+    conclusion: "failure",
+    prior_micros: 1_184_427,
+    micros: 200_000,
+    receipt: "714487d5a87521ccd608e42b30b6f42f6e2a68d8b689bbb2c4173b2070af4998",
+    unmetered_upper_bound: true,
+    evidence_readme_sha256:
+      "8cc48d79e5ab5e06f4bddab5968991867fdc3308de2b75aa168f0c0f09261137",
+  });
   const env36 = { ...env35, GITHUB_RUN_NUMBER: "36" };
   const env37 = { ...env35, GITHUB_RUN_NUMBER: "37" };
   const env38 = { ...env35, GITHUB_RUN_NUMBER: "38" };
   const env39 = { ...env35, GITHUB_RUN_NUMBER: "39" };
+  const env40 = { ...env35, GITHUB_RUN_NUMBER: "40" };
   const pinnedRun35 = {
     number: 35,
     databaseId: 52011724037,
@@ -5939,77 +5955,180 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     status: "completed",
     event: "pull_request",
   };
-  // Authorized Run #38 accepts ONLY pinned Run #35 (800,000 upper-bound estimate),
-  // pinned Run #36 (184,427 exact receipt bytes via saved archive), and pinned
-  // Run #37 (200,000 Cloud Monitoring upper-bound with saved receipt bytes).
+  const pinnedRun38 = {
+    number: 38,
+    databaseId: dev5PinnedRun38.id,
+    headSha: dev5PinnedRun38.sha,
+    headBranch: dev5PinnedRun38.branch,
+    conclusion: dev5PinnedRun38.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
+  const prior38 = [
+    ...archiveEntries,
+    pinnedRun35,
+    pinnedRun36,
+    pinnedRun37,
+    pinnedRun38,
+  ];
+  const run39Opts = (micros = 1_384_427, pins = dev5PinnedRuns) => ({
+    dev5Auth: { number: 39, branch: dev5Authorized.branch, micros },
+    dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
+    dev5PinnedReceiptRuns: pins,
+  });
+  // Hypothetical Run #39 accepts ONLY pinned Runs #35 (800,000 estimate),
+  // #36 (184,427 exact receipt), #37 (200,000 upper bound), and #38
+  // (200,000 upper bound, cumulative 1,384,427).
   assert.equal(
-    priceHistory(
-      env38,
-      [...archiveEntries, pinnedRun35, pinnedRun36, pinnedRun37],
-      () => null,
-      () => null,
-    ),
-    1_184_427,
+    priceHistory(env39, prior38, () => null, () => null, undefined, run39Opts()),
+    1_384_427,
   );
   // Tampered Run #35 SHA or databaseId still fails closed.
   assert.throws(
     () =>
       priceHistory(
-        env38,
+        env39,
         [
           ...archiveEntries,
           { ...pinnedRun35, headSha: "a".repeat(40) },
           pinnedRun36,
           pinnedRun37,
+          pinnedRun38,
         ],
         () => null,
         () => null,
+        undefined,
+        run39Opts(),
       ),
     /budget_receipt_invalid/,
   );
   assert.throws(
     () =>
       priceHistory(
-        env38,
+        env39,
         [
           ...archiveEntries,
           { ...pinnedRun35, databaseId: 52011724038 },
           pinnedRun36,
           pinnedRun37,
+          pinnedRun38,
         ],
         () => null,
         () => null,
+        undefined,
+        run39Opts(),
       ),
     /budget_receipt_invalid/,
   );
-  // Tampered Run #36 or #37 SHA fails closed.
+  // Tampered Run #36, #37, or #38 SHA / id / branch / conclusion fails closed.
+  for (const [idx, patch] of [
+    [1, { headSha: "f".repeat(40) }],
+    [2, { headSha: "e".repeat(40) }],
+    [3, { headSha: "d".repeat(40) }],
+    [3, { databaseId: pinnedRun38.databaseId + 1 }],
+    [3, { headBranch: "gemini/voice-e2e-live-provider-001-dev-5" }],
+    [3, { conclusion: "success" }],
+  ]) {
+    const mutated = [pinnedRun35, pinnedRun36, pinnedRun37, pinnedRun38];
+    mutated[idx] = { ...mutated[idx], ...patch };
+    assert.throws(
+      () =>
+        priceHistory(
+          env39,
+          [...archiveEntries, ...mutated],
+          () => null,
+          () => null,
+          undefined,
+          run39Opts(),
+        ),
+      /budget_history_invalid/,
+    );
+  }
+  // Wrong cumulative / prior spend amounts fail closed.
+  for (const badMicros of [1_184_427, 1_384_426, 1_384_428]) {
+    assert.throws(
+      () =>
+        priceHistory(
+          env39,
+          prior38,
+          () => null,
+          () => null,
+          undefined,
+          run39Opts(badMicros),
+        ),
+      /budget_spend_mismatch/,
+    );
+  }
   assert.throws(
     () =>
       priceHistory(
-        env38,
-        [
-          ...archiveEntries,
-          pinnedRun35,
-          { ...pinnedRun36, headSha: "f".repeat(40) },
-          pinnedRun37,
-        ],
+        env39,
+        prior38,
         () => null,
         () => null,
+        undefined,
+        run39Opts(1_384_427, [
+          dev5PinnedRun36,
+          dev5PinnedRun37,
+          { ...dev5PinnedRun38, prior_micros: 1_184_426 },
+        ]),
+      ),
+    /budget_spend_mismatch/,
+  );
+  // Duplicate Run #38 entries, duplicate databaseIds, and duplicate pins fail closed.
+  assert.throws(
+    () =>
+      priceHistory(
+        env39,
+        [...prior38, pinnedRun38],
+        () => null,
+        () => null,
+        undefined,
+        run39Opts(),
+      ),
+    /budget_history_missing/,
+  );
+  assert.throws(
+    () =>
+      priceHistory(
+        env39,
+        [...archiveEntries, pinnedRun35, pinnedRun36, pinnedRun38, pinnedRun38],
+        () => null,
+        () => null,
+        undefined,
+        run39Opts(),
       ),
     /budget_history_invalid/,
   );
   assert.throws(
     () =>
       priceHistory(
-        env38,
+        env40,
         [
-          ...archiveEntries,
-          pinnedRun35,
-          pinnedRun36,
-          { ...pinnedRun37, headSha: "e".repeat(40) },
+          ...prior38,
+          { ...pinnedRun38, number: 39 },
         ],
         () => null,
         () => null,
+        undefined,
+        {
+          dev5Auth: { number: 40, branch: dev5Authorized.branch, micros: 1_384_427 },
+          dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
+          dev5PinnedReceiptRuns: dev5PinnedRuns,
+        },
+      ),
+    /budget_history_invalid/,
+  );
+  assert.throws(
+    () =>
+      priceHistory(
+        env39,
+        prior38,
+        () => null,
+        () => null,
+        undefined,
+        run39Opts(1_384_427, [...dev5PinnedRuns, dev5PinnedRun38]),
       ),
     /budget_history_invalid/,
   );
@@ -6017,8 +6136,8 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   assert.throws(
     () =>
       priorSpend(
-        env38,
-        [...archiveEntries, pinnedRun35, pinnedRun36, pinnedRun37],
+        env39,
+        prior38,
         (r) =>
           r.number === 35
             ? {
@@ -6032,51 +6151,42 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
               }
             : null,
         () => null,
+        run39Opts(),
       ),
     /budget_spend_mismatch/,
   );
-  // Default single-run gate rejects run 35/36/37 (old), run 39 (next), wrong owner
-  // prefix, and spend mismatches BEFORE cloud authentication.
-  assert.throws(
-    () =>
-      priorSpend(
-        env35,
-        archiveEntries,
-        () => null,
-        () => null,
-      ),
-    /budget_run_unauthorized/,
-  );
-  assert.throws(
-    () =>
-      priorSpend(
-        env36,
-        [...archiveEntries, pinnedRun35],
-        () => null,
-        () => null,
-      ),
-    /budget_run_unauthorized/,
-  );
-  assert.throws(
-    () =>
-      priorSpend(
-        env37,
-        [...archiveEntries, pinnedRun35, pinnedRun36],
-        () => null,
-        () => null,
-      ),
-    /budget_run_unauthorized/,
-  );
-  assert.throws(
-    () =>
-      priorSpend(
-        env39,
-        [...archiveEntries, pinnedRun35, pinnedRun36, pinnedRun37],
-        () => null,
-        () => null,
-      ),
-    /budget_run_unauthorized/,
-  );
+  // Default single-run gate (number: null) rejects runs 35/36/37/38 (closed)
+  // AND run 39 (prohibited) BEFORE cloud authentication.
+  for (const [envRun, hist] of [
+    [env35, archiveEntries],
+    [env36, [...archiveEntries, pinnedRun35]],
+    [env37, [...archiveEntries, pinnedRun35, pinnedRun36]],
+    [env38, [...archiveEntries, pinnedRun35, pinnedRun36, pinnedRun37]],
+    [env39, prior38],
+  ]) {
+    assert.throws(
+      () =>
+        priorSpend(
+          envRun,
+          hist,
+          () => null,
+          () => null,
+        ),
+      /budget_run_unauthorized/,
+    );
+    assert.throws(
+      () =>
+        checkHistory(
+          {
+            ...envRun,
+            GITHUB_REPOSITORY: "owner/repo",
+            RUNNER_TEMP: tmpdir(),
+          },
+          () => assert.fail("unauthorized DEV-5 run must not invoke gh"),
+        ),
+      /budget_run_unauthorized/,
+    );
+  }
   // Simulate a synchronize merge push from origin/dev on the same branch.
   assert.equal(
     needsIsolatedCall(
@@ -6088,19 +6198,7 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     ),
     true,
   );
-  assert.throws(
-    () =>
-      checkHistory(
-        {
-          ...env39,
-          GITHUB_REPOSITORY: "owner/repo",
-          RUNNER_TEMP: tmpdir(),
-        },
-        () => assert.fail("unauthorized DEV-5 run must not invoke gh"),
-      ),
-    /budget_run_unauthorized/,
-  );
-  // Prior owner's branch is rejected for authorized Run #38 without invoking gh.
+  // Prior owner's branch is rejected for both Run #38 and #39 without invoking gh.
   const priorOwnerEnv38 = {
     ...env38,
     GITHUB_HEAD_REF: "gemini/voice-e2e-live-provider-001-dev-5",

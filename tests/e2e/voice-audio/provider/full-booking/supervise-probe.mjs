@@ -39,6 +39,8 @@ import {
   dev5Authorized,
   dev5PinnedRun36,
   dev5PinnedRun37,
+  dev5PinnedRun38,
+  dev5PinnedRuns,
   dev5PinnedTimeoutRun35,
   priorSpend as rawPriorSpend,
 } from "./prior-spend.mjs";
@@ -824,9 +826,9 @@ test("process-tree, postmaster, and temp-dir cleanup succeed on both deadline ab
 
 test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collect.py bad sources", async () => {
   assert.deepEqual(dev5Authorized, {
-    number: 38,
+    number: null,
     branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-    micros: 1_184_427,
+    micros: 1_384_427,
   });
   assert.equal(dev5PinnedTimeoutRun35.micros, 800_000);
   assert.equal(
@@ -842,11 +844,25 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
   );
   assert.equal(dev5PinnedRun37.id, 52541053231);
   assert.equal(dev5PinnedRun37.sha, "986faee7be3f5ca367571f9594003f23151cf44d");
+  assert.equal(dev5PinnedRun37.prior_micros, 984_427);
   assert.equal(dev5PinnedRun37.micros, 200_000);
   assert.equal(
     dev5PinnedRun37.receipt,
     "9446ec5149ba04fad5696dc8d2a92b5e724e9f30bc7ab689fc5cc56dc23762f3",
   );
+  assert.deepEqual(dev5PinnedRun38, {
+    number: 38,
+    id: 52623659999,
+    sha: "be5cc7f69e25937a37ebaffe694777a7b1ed561f",
+    branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+    conclusion: "failure",
+    prior_micros: 1_184_427,
+    micros: 200_000,
+    receipt: "714487d5a87521ccd608e42b30b6f42f6e2a68d8b689bbb2c4173b2070af4998",
+    unmetered_upper_bound: true,
+    evidence_readme_sha256:
+      "8cc48d79e5ab5e06f4bddab5968991867fdc3308de2b75aa168f0c0f09261137",
+  });
   const ctx = buildRun35Context();
   const run36 = {
     number: 36,
@@ -868,6 +884,16 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     status: "completed",
     event: "pull_request",
   };
+  const run38 = {
+    number: 38,
+    databaseId: dev5PinnedRun38.id,
+    headSha: dev5PinnedRun38.sha,
+    headBranch: dev5PinnedRun38.branch,
+    conclusion: dev5PinnedRun38.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
   const run36Bytes = gunzipSync(
     readFileSync(join(HERE, "receipts", `${dev5PinnedRun36.id}.json.gz`)),
   );
@@ -882,10 +908,35 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     createHash("sha256").update(run37Bytes).digest("hex"),
     dev5PinnedRun37.receipt,
   );
+  const run38Bytes = gunzipSync(
+    readFileSync(join(HERE, "receipts", `${dev5PinnedRun38.id}.json.gz`)),
+  );
+  assert.equal(
+    createHash("sha256").update(run38Bytes).digest("hex"),
+    dev5PinnedRun38.receipt,
+  );
+  const run38Json = JSON.parse(run38Bytes.toString("utf8"));
+  assert.equal(run38Json.prior_micros, 1_184_427);
+  assert.equal(run38Json.run_micros, null);
+  assert.equal(run38Json.cumulative_micros, null);
+  assert.equal(run38Json.passed, false);
+  assert.equal(run38Json.calls_complete, false);
+  assert.equal(run38Json.unauthorized_mutation_observed, false);
+  assert.equal(run38Json.calls[0].cost_micros, null);
+  assert.equal(run38Json.calls[0].budget_stop, true);
+  assert.equal(run38Json.calls[0].stall_code, "handoff_wait");
   const env37 = { ...ctx.env36, GITHUB_RUN_NUMBER: "37" };
   const env38 = { ...ctx.env36, GITHUB_RUN_NUMBER: "38" };
+  const env39 = { ...ctx.env36, GITHUB_RUN_NUMBER: "39" };
+  const env40 = { ...ctx.env36, GITHUB_RUN_NUMBER: "40" };
   const prior36 = [...ctx.prior35, run36];
   const prior37 = [...prior36, run37];
+  const prior38 = [...prior37, run38];
+  const run39Opts = (micros = 1_384_427, pins = dev5PinnedRuns) => ({
+    dev5Auth: { branch: dev5Authorized.branch, number: 39, micros },
+    dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
+    dev5PinnedReceiptRuns: pins,
+  });
   const reject = (label, fn, expected) => {
     assert.throws(fn, (err) => err.message === expected, label);
   };
@@ -909,37 +960,48 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     ...fields,
   });
 
-  // Authorized Run #38 accepts pinned Run #35 (800,000 estimate) + pinned Run #36
-  // (184,427 exact receipt bytes) + pinned Run #37 (200,000 Cloud Monitoring upper
-  // bound with exact receipt bytes, both via live artifact and saved fallback).
+  // Hypothetical Run #39 accepts pinned Run #35 (800,000 estimate) + pinned Run #36
+  // (184,427 exact receipt) + pinned Run #37 (200,000 upper bound) + pinned Run #38
+  // (200,000 upper bound, cumulative 1,384,427), via both live and saved fallback.
   assert.equal(
     rawPriorSpend(
-      env38,
-      prior37,
+      env39,
+      prior38,
       (r) =>
-        r.number === 36 ? run36Bytes : r.number === 37 ? run37Bytes : null,
+        r.number === 36
+          ? run36Bytes
+          : r.number === 37
+            ? run37Bytes
+            : r.number === 38
+              ? run38Bytes
+              : null,
       () => ctx.job35,
+      undefined,
+      run39Opts(),
     ),
-    1_184_427,
+    1_384_427,
   );
   assert.equal(
-    rawPriorSpend(env38, prior37, missing, () => ctx.job35),
-    1_184_427,
+    rawPriorSpend(env39, prior38, missing, () => ctx.job35, undefined, run39Opts()),
+    1_384_427,
   );
-  // Tampered Run #35, #36, or #37 metadata/bytes fail closed even with default dev5Authorized.
+  // Tampered Run #35, #36, #37, or #38 metadata/bytes fail closed.
   reject(
     "tampered_pinned_run35",
     () =>
       rawPriorSpend(
-        env38,
+        env39,
         [
           ...ctx.archive,
           { ...ctx.run35, headSha: "d".repeat(40) },
           run36,
           run37,
+          run38,
         ],
         missing,
         () => ctx.job35,
+        undefined,
+        run39Opts(),
       ),
     "budget_receipt_invalid",
   );
@@ -947,10 +1009,12 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "tampered_pinned_run36_sha",
     () =>
       rawPriorSpend(
-        env38,
-        [...ctx.prior35, { ...run36, headSha: "e".repeat(40) }, run37],
+        env39,
+        [...ctx.prior35, { ...run36, headSha: "e".repeat(40) }, run37, run38],
         missing,
         () => ctx.job35,
+        undefined,
+        run39Opts(),
       ),
     "budget_history_invalid",
   );
@@ -958,10 +1022,17 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "tampered_pinned_run36_id",
     () =>
       rawPriorSpend(
-        env38,
-        [...ctx.prior35, { ...run36, databaseId: run36.databaseId + 1 }, run37],
+        env39,
+        [
+          ...ctx.prior35,
+          { ...run36, databaseId: run36.databaseId + 1 },
+          run37,
+          run38,
+        ],
         missing,
         () => ctx.job35,
+        undefined,
+        run39Opts(),
       ),
     "budget_history_invalid",
   );
@@ -969,10 +1040,12 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "tampered_pinned_run36_conclusion",
     () =>
       rawPriorSpend(
-        env38,
-        [...ctx.prior35, { ...run36, conclusion: "success" }, run37],
+        env39,
+        [...ctx.prior35, { ...run36, conclusion: "success" }, run37, run38],
         missing,
         () => ctx.job35,
+        undefined,
+        run39Opts(),
       ),
     "budget_history_invalid",
   );
@@ -980,13 +1053,15 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "tampered_pinned_run36_bytes",
     () =>
       rawPriorSpend(
-        env38,
-        prior37,
+        env39,
+        prior38,
         (r) =>
           r.number === 36
             ? Buffer.concat([run36Bytes, Buffer.from(" ")])
             : null,
         () => ctx.job35,
+        undefined,
+        run39Opts(),
       ),
     "budget_receipt_invalid",
   );
@@ -994,10 +1069,12 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "tampered_pinned_run37_sha",
     () =>
       rawPriorSpend(
-        env38,
-        [...prior36, { ...run37, headSha: "f".repeat(40) }],
+        env39,
+        [...prior36, { ...run37, headSha: "f".repeat(40) }, run38],
         missing,
         () => ctx.job35,
+        undefined,
+        run39Opts(),
       ),
     "budget_history_invalid",
   );
@@ -1005,10 +1082,12 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "tampered_pinned_run37_id",
     () =>
       rawPriorSpend(
-        env38,
-        [...prior36, { ...run37, databaseId: run37.databaseId + 1 }],
+        env39,
+        [...prior36, { ...run37, databaseId: run37.databaseId + 1 }, run38],
         missing,
         () => ctx.job35,
+        undefined,
+        run39Opts(),
       ),
     "budget_history_invalid",
   );
@@ -1016,13 +1095,99 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "tampered_pinned_run37_bytes",
     () =>
       rawPriorSpend(
-        env38,
-        prior37,
+        env39,
+        prior38,
         (r) =>
           r.number === 37
             ? Buffer.concat([run37Bytes, Buffer.from(" ")])
             : null,
         () => ctx.job35,
+        undefined,
+        run39Opts(),
+      ),
+    "budget_receipt_invalid",
+  );
+  reject(
+    "tampered_pinned_run38_sha",
+    () =>
+      rawPriorSpend(
+        env39,
+        [...prior37, { ...run38, headSha: "c".repeat(40) }],
+        missing,
+        () => ctx.job35,
+        undefined,
+        run39Opts(),
+      ),
+    "budget_history_invalid",
+  );
+  reject(
+    "tampered_pinned_run38_id",
+    () =>
+      rawPriorSpend(
+        env39,
+        [...prior37, { ...run38, databaseId: run38.databaseId + 1 }],
+        missing,
+        () => ctx.job35,
+        undefined,
+        run39Opts(),
+      ),
+    "budget_history_invalid",
+  );
+  reject(
+    "tampered_pinned_run38_branch",
+    () =>
+      rawPriorSpend(
+        env39,
+        [
+          ...prior37,
+          { ...run38, headBranch: "gemini/voice-e2e-live-provider-001-dev-5" },
+        ],
+        missing,
+        () => ctx.job35,
+        undefined,
+        run39Opts(),
+      ),
+    "budget_history_invalid",
+  );
+  reject(
+    "tampered_pinned_run38_conclusion",
+    () =>
+      rawPriorSpend(
+        env39,
+        [...prior37, { ...run38, conclusion: "success" }],
+        missing,
+        () => ctx.job35,
+        undefined,
+        run39Opts(),
+      ),
+    "budget_history_invalid",
+  );
+  reject(
+    "tampered_pinned_run38_bytes",
+    () =>
+      rawPriorSpend(
+        env39,
+        prior38,
+        (r) =>
+          r.number === 38
+            ? Buffer.concat([run38Bytes, Buffer.from(" ")])
+            : null,
+        () => ctx.job35,
+        undefined,
+        run39Opts(),
+      ),
+    "budget_receipt_invalid",
+  );
+  reject(
+    "missing_pinned_run38_live_and_saved",
+    () =>
+      rawPriorSpend(
+        env39,
+        prior38,
+        missing,
+        () => ctx.job35,
+        () => null,
+        run39Opts(),
       ),
     "budget_receipt_invalid",
   );
@@ -1030,15 +1195,138 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "missing_pinned_run36_live_and_saved",
     () =>
       rawPriorSpend(
-        env38,
-        prior37,
+        env39,
+        prior38,
         missing,
         () => ctx.job35,
         () => null,
+        run39Opts(),
       ),
     "budget_receipt_invalid",
   );
-  // Old Run #36, old Run #37, and next Run #39 are all unauthorized.
+  // Fabricated Run #38 receipt masquerading as metered bill, passed, without
+  // budget_stop, or with altered prior_micros must fail closed even when pinned
+  // hash matches the fabricated bytes.
+  for (const [label, patch] of [
+    ["fabricated_run38_metered_amount", { run_micros: 200_000 }],
+    ["fabricated_run38_passed", { passed: true }],
+    [
+      "fabricated_run38_no_budget_stop",
+      { calls: [{ ...run38Json.calls[0], budget_stop: false }] },
+    ],
+    ["fabricated_run38_wrong_prior_micros", { prior_micros: 1_184_426 }],
+  ]) {
+    const forgedBytes = Buffer.from(JSON.stringify({ ...run38Json, ...patch }));
+    const forgedHash = createHash("sha256").update(forgedBytes).digest("hex");
+    reject(
+      label,
+      () =>
+        rawPriorSpend(
+          env39,
+          prior38,
+          (r) => (r.number === 38 ? forgedBytes : null),
+          () => ctx.job35,
+          undefined,
+          run39Opts(1_384_427, [
+            dev5PinnedRun36,
+            dev5PinnedRun37,
+            { ...dev5PinnedRun38, receipt: forgedHash },
+          ]),
+        ),
+      "budget_receipt_invalid",
+    );
+  }
+  // Wrong amount checks (auth total and pin prior_micros).
+  for (const badTotal of [1_184_427, 1_384_426, 1_384_428]) {
+    reject(
+      `wrong_total_${badTotal}`,
+      () =>
+        rawPriorSpend(
+          env39,
+          prior38,
+          missing,
+          () => ctx.job35,
+          undefined,
+          run39Opts(badTotal),
+        ),
+      "budget_spend_mismatch",
+    );
+  }
+  reject(
+    "wrong_pin_prior_micros",
+    () =>
+      rawPriorSpend(
+        env39,
+        prior38,
+        missing,
+        () => ctx.job35,
+        undefined,
+        run39Opts(1_384_427, [
+          dev5PinnedRun36,
+          dev5PinnedRun37,
+          { ...dev5PinnedRun38, prior_micros: 1_184_426 },
+        ]),
+      ),
+    "budget_spend_mismatch",
+  );
+  // Duplicate accounting checks.
+  reject(
+    "duplicate_run38_appended",
+    () =>
+      rawPriorSpend(
+        env39,
+        [...prior38, run38],
+        missing,
+        () => ctx.job35,
+        undefined,
+        run39Opts(),
+      ),
+    "budget_history_missing",
+  );
+  reject(
+    "duplicate_run38_replacing_37",
+    () =>
+      rawPriorSpend(
+        env39,
+        [...prior36, run38, run38],
+        missing,
+        () => ctx.job35,
+        undefined,
+        run39Opts(),
+      ),
+    "budget_history_invalid",
+  );
+  reject(
+    "duplicate_run38_database_id_on_39",
+    () =>
+      rawPriorSpend(
+        env40,
+        [...prior38, { ...run38, number: 39 }],
+        missing,
+        () => ctx.job35,
+        undefined,
+        {
+          dev5Auth: { branch: dev5Authorized.branch, number: 40, micros: 1_384_427 },
+          dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
+          dev5PinnedReceiptRuns: dev5PinnedRuns,
+        },
+      ),
+    "budget_history_invalid",
+  );
+  reject(
+    "duplicate_run38_pin_entry",
+    () =>
+      rawPriorSpend(
+        env39,
+        prior38,
+        missing,
+        () => ctx.job35,
+        undefined,
+        run39Opts(1_384_427, [...dev5PinnedRuns, dev5PinnedRun38]),
+      ),
+    "budget_history_invalid",
+  );
+  // Closed Runs #36/#37/#38 and prohibited Run #39 are ALL unauthorized by default.
   reject(
     "old_run_36",
     () => rawPriorSpend(ctx.env36, ctx.prior35, missing, () => ctx.job35),
@@ -1050,11 +1338,16 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "budget_run_unauthorized",
   );
   reject(
-    "unapproved_next",
+    "closed_run_38",
+    () => rawPriorSpend(env38, prior37, missing, () => ctx.job35),
+    "budget_run_unauthorized",
+  );
+  reject(
+    "unapproved_next_39",
     () =>
       priorSpend(
-        { ...ctx.env36, GITHUB_RUN_NUMBER: "39" },
-        prior37,
+        env39,
+        prior38,
         () => assert.fail(),
         () => assert.fail(),
       ),
@@ -1064,12 +1357,69 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     "second_attempt",
     () =>
       priorSpend(
-        { ...env38, GITHUB_RUN_ATTEMPT: "2" },
-        prior37,
+        { ...env39, GITHUB_RUN_ATTEMPT: "2" },
+        prior38,
         missing,
         () => ctx.job35,
+        run39Opts(),
       ),
     "budget_exhausted",
+  );
+  // Unpinned run with Run #38's exact run_micros:null / budget_stop:true receipt MUST fail closed!
+  reject(
+    "unknown_unpinned_run39_with_run38_null_receipt",
+    () =>
+      rawPriorSpend(
+        env40,
+        [
+          ...prior38,
+          {
+            ...run38,
+            number: 39,
+            databaseId: 52999999997,
+          },
+        ],
+        (r) =>
+          r.number === 39
+            ? JSON.stringify({
+                ...run38Json,
+                run_id: "52999999997",
+              })
+            : null,
+        () => ctx.job35,
+        undefined,
+        {
+          dev5Auth: { branch: dev5Authorized.branch, number: 40, micros: 1_384_427 },
+          dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
+          dev5PinnedReceiptRuns: dev5PinnedRuns,
+        },
+      ),
+    "budget_receipt_invalid",
+  );
+  // Unpinned run with no receipt and no skipped job MUST fail closed!
+  reject(
+    "unknown_unpinned_run39_missing_receipt",
+    () =>
+      rawPriorSpend(
+        env40,
+        [
+          ...prior38,
+          {
+            ...run38,
+            number: 39,
+            databaseId: 52999999996,
+          },
+        ],
+        missing,
+        () => [],
+        undefined,
+        {
+          dev5Auth: { branch: dev5Authorized.branch, number: 40, micros: 1_384_427 },
+          dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
+          dev5PinnedReceiptRuns: dev5PinnedRuns,
+        },
+      ),
+    "budget_receipt_invalid",
   );
   // Unpinned run with Run #37's exact run_micros:null receipt MUST still fail closed!
   reject(
