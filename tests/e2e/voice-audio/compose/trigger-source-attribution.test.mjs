@@ -16,6 +16,7 @@ import {
   triggerApi,
 } from "./scenario-triggers.mjs";
 import {
+  isToolExecutionRoute,
   VOICE_API_ADMISSION_STATES,
   VOICE_API_CALL_STAGES,
   VOICE_API_REQUEST_KINDS,
@@ -792,6 +793,8 @@ async function runInterleavedScenario(
     priorLeg = "old-leg",
     currentLeg = "current-leg",
     admitSession,
+    admitReply,
+    priorPost,
     holdOld = false,
     readCall,
   } = {},
@@ -821,13 +824,15 @@ async function runInterleavedScenario(
     }
     const reply = formalReply(
       admission
-        ? {
-            sessionId: admitSession
-              ? admitSession(request)
-              : request.providerCallId === "old-leg"
-                ? previous
-                : current,
-          }
+        ? admitReply
+          ? admitReply(request)
+          : {
+              sessionId: admitSession
+                ? admitSession(request)
+                : request.providerCallId === "old-leg"
+                  ? previous
+                  : current,
+            }
         : {},
     );
     reply.headers.set("x-drts-candidate-sha", candidateSha);
@@ -917,14 +922,25 @@ async function runInterleavedScenario(
     const old = await open("VA-R01", priorLeg);
     old.stasis();
     old.bridge();
-    await admit(priorLeg);
+    const oldAdmit = await admit(priorLeg);
+    if (admitReply) {
+      const oldWire = JSON.parse(oldAdmit.body.toString()).data;
+      const expectedOld = admitReply({ providerCallId: priorLeg });
+      assert.equal(oldWire.session_id, expectedOld.sessionId);
+      assert.equal(oldWire.carrier_leg_id, expectedOld.carrierLegId);
+      assert.equal(oldWire.brand_id, expectedOld.brandId);
+    }
     if (holdOld) {
       holdOldResponse = true;
       oldPending = post(previous, "events");
       await started.promise;
       holdOldResponse = false;
     } else {
-      assert.equal((await post(previous, "events")).statusCode, 201);
+      assert.equal(
+        (priorPost ? await priorPost(post) : await post(previous, "events"))
+          .statusCode,
+        201,
+      );
     }
     await old.close();
     forwarded = 0;
@@ -933,7 +949,14 @@ async function runInterleavedScenario(
   active = await open("VA-A01", currentLeg);
   active.stasis();
   active.bridge();
-  await admit(currentLeg);
+  const currAdmit = await admit(currentLeg);
+  if (admitReply) {
+    const currWire = JSON.parse(currAdmit.body.toString()).data;
+    const expectedCurr = admitReply({ providerCallId: currentLeg });
+    assert.equal(currWire.session_id, expectedCurr.sessionId);
+    assert.equal(currWire.carrier_leg_id, expectedCurr.carrierLegId);
+    assert.equal(currWire.brand_id, expectedCurr.brandId);
+  }
   if (oldPending) {
     hold.resolve();
     assert.equal((await oldPending).statusCode, 201);
@@ -1757,6 +1780,7 @@ async function runBindingIntegrityScenario(
     initialNow = 290,
     readCall,
     admitSession = () => current,
+    admitReply,
   } = {},
 ) {
   const library = await loadScenarioTriggers({ candidateSha, env: {} });
@@ -1779,7 +1803,11 @@ async function runBindingIntegrityScenario(
     const request = JSON.parse(Buffer.from(init.body).toString());
     if (!admission) forwarded++;
     const reply = formalReply(
-      admission ? { sessionId: admitSession(request) } : {},
+      admission
+        ? admitReply
+          ? admitReply(request)
+          : { sessionId: admitSession(request) }
+        : {},
     );
     reply.headers.set("x-drts-candidate-sha", candidateSha);
     return reply;
@@ -2279,10 +2307,13 @@ function schemaShapedToolConfirm(sessionId, providerCallId) {
   };
 }
 
-function schemaShapedDisclosure(carrierChannelId) {
+function schemaShapedDisclosure(
+  carrierChannelId,
+  carrierLegId = "22222222-2222-4222-8222-222222222222",
+) {
   return {
     captureId: "11111111-1111-4111-8111-111111111111",
-    carrierLegId: "22222222-2222-4222-8222-222222222222",
+    carrierLegId,
     carrierChannelId,
     asteriskId: "ast-local-1",
     markerId: "33333333-3333-4333-8333-333333333333",
@@ -2299,15 +2330,19 @@ function schemaShapedDisclosure(carrierChannelId) {
   };
 }
 
-function schemaShapedClosure() {
+function schemaShapedClosure({
+  brandId = "brand-1",
+  callId = "call-1",
+  legId = "leg-1",
+} = {}) {
   return {
     kind: "closure",
     eventKey: "evt-close-1",
     scope: {
-      brandId: "brand-1",
-      callId: "call-1",
+      brandId,
+      callId,
       recordingId: "rec-1",
-      legId: "leg-1",
+      legId,
     },
     payload: {
       closedEventId: "closed-1",
@@ -2762,5 +2797,486 @@ test("F6: controls preserve distinct sessions, same-call duplicate readmission, 
     assert.equal(res.statusCode, 201);
     assert.equal(h.stats().forwarded, 1);
     assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 0 });
+  }
+});
+
+const f5aBrand1 = "brand-sentinel-1111";
+const f5aOtherBrand = "brand-sentinel-9999";
+const f5aLegA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const f5aLegB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+function f5aAdmitReply(request) {
+  return {
+    sessionId: request.providerCallId === "old-leg" ? previous : current,
+    brandId: f5aBrand1,
+    carrierLegId: request.providerCallId === "old-leg" ? f5aLegA : f5aLegB,
+  };
+}
+
+function assertNoF5aSecrets(source) {
+  assertClosedVocabulary(source);
+  const serialized = JSON.stringify(source);
+  for (const secret of [
+    previous,
+    current,
+    unrelated,
+    f5aBrand1,
+    f5aOtherBrand,
+    f5aLegA,
+    f5aLegB,
+  ]) {
+    assert.equal(serialized.includes(secret), false, `leaked ${secret}`);
+  }
+}
+
+test("F5a: interleaved prior recording closure replayed on current route rejects without leaking identity", async (t) => {
+  const closureA = schemaShapedClosure({ brandId: f5aBrand1, legId: f5aLegA });
+  const h = await runInterleavedScenario(t, {
+    withPrior: true,
+    admitReply: f5aAdmitReply,
+    priorPost: (post) => post(previous, "recording-events", closureA),
+  });
+  await assert.rejects(
+    h.post(current, "recording-events", closureA),
+    (err) => err.code === "trigger_source_error",
+  );
+  const s = h.stats();
+  assert.equal(s.rejectionCount, 1);
+  assert.equal(s.forwarded, 0);
+  assert.equal(s.played, 0);
+  assert.equal(s.commands, 0);
+  assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+  assert.deepEqual(s.sourceError, EXPECTED_SOURCE_ERROR);
+  assert.deepEqual(
+    s.voiceApiSource,
+    EXPECTED_F5_SESSION_READY_UNKNOWN("recording_events"),
+  );
+  assertNoF5aSecrets(s.voiceApiSource);
+});
+
+test("F5a: controls preserve prior-route rejection and current-route recording closure with distinct scope.callId", async (t) => {
+  const closureA = schemaShapedClosure({ brandId: f5aBrand1, legId: f5aLegA });
+  {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+      priorPost: (post) => post(previous, "recording-events", closureA),
+    });
+    await assert.rejects(
+      h.post(previous, "recording-events", closureA),
+      (err) => err.code === "trigger_source_error",
+    );
+    const s = h.stats();
+    assert.equal(s.rejectionCount, 1);
+    assert.equal(s.forwarded, 0);
+    assert.equal(s.voiceApiSource.category, "bound_other_session");
+    assert.equal(s.voiceApiSource.previousSessionMatch, true);
+    assert.equal(s.voiceApiSource.sameSessionVerifiable, true);
+    assert.equal(s.voiceApiSource.sameSession, false);
+    assertNoF5aSecrets(s.voiceApiSource);
+  }
+  {
+    const closureB = schemaShapedClosure({
+      brandId: f5aBrand1,
+      callId: "recording-call-id-not-sip-call-id",
+      legId: f5aLegB,
+    });
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+      priorPost: (post) => post(previous, "recording-events", closureA),
+    });
+    const res = await h.post(current, "recording-events", closureB);
+    assert.equal(res.statusCode, 201);
+    assert.equal(h.stats().forwarded, 1);
+    assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 0 });
+    assert.equal(h.stats().voiceApiSource, undefined);
+  }
+});
+
+for (const spec of [
+  {
+    name: "recording-events only wrong scope.legId",
+    path: "recording-events",
+    body: schemaShapedClosure({ brandId: f5aBrand1, legId: f5aLegA }),
+    requestKind: "recording_events",
+  },
+  {
+    name: "recording-events only wrong scope.brandId",
+    path: "recording-events",
+    body: schemaShapedClosure({ brandId: f5aOtherBrand, legId: f5aLegB }),
+    requestKind: "recording_events",
+  },
+  {
+    name: "recording-events segment payload wrong legId",
+    path: "recording-events",
+    body: {
+      kind: "segment",
+      eventKey: "evt-seg-1",
+      scope: {
+        brandId: f5aBrand1,
+        callId: "rec-call-1",
+        recordingId: "rec-1",
+        legId: f5aLegB,
+      },
+      payload: {
+        brandId: f5aBrand1,
+        callId: "rec-call-1",
+        recordingId: "rec-1",
+        legId: f5aLegA,
+      },
+    },
+    requestKind: "recording_events",
+  },
+  {
+    name: "recording-events finalized payload.scope wrong brandId",
+    path: "recording-events",
+    body: {
+      kind: "finalized",
+      eventKey: "evt-fin-1",
+      scope: {
+        brandId: f5aBrand1,
+        callId: "rec-call-1",
+        recordingId: "rec-1",
+        legId: f5aLegB,
+      },
+      payload: {
+        scope: {
+          brandId: f5aOtherBrand,
+          callId: "rec-call-1",
+          recordingId: "rec-1",
+          legId: f5aLegB,
+        },
+      },
+    },
+    requestKind: "recording_events",
+  },
+  {
+    name: "pbx-recorded-disclosure matching carrierChannelId but wrong carrierLegId",
+    path: "pbx-recorded-disclosure",
+    body: schemaShapedDisclosure("current-leg", f5aLegA),
+    requestKind: "recorded_disclosure",
+  },
+  {
+    name: "pbx-booking-readback-evidence matching carrierChannelId but wrong carrierLegId",
+    path: "pbx-booking-readback-evidence",
+    body: { carrierChannelId: "current-leg", carrierLegId: f5aLegA },
+    requestKind: "booking_control",
+  },
+  {
+    name: "pbx-handoff-carrier-close top-level wrong carrierLegId",
+    path: "pbx-handoff-carrier-close",
+    body: { carrierChannelId: "current-leg", carrierLegId: f5aLegA },
+    requestKind: "handoff",
+  },
+  {
+    name: "pbx-handoff-carrier-close recovery wrong carrierLegId",
+    path: "pbx-handoff-carrier-close",
+    body: {
+      carrierChannelId: "current-leg",
+      carrierLegId: f5aLegB,
+      recovery: { carrierChannelId: "current-leg", carrierLegId: f5aLegA },
+    },
+    requestKind: "handoff",
+  },
+]) {
+  test("F5a: rejects " + spec.name, async (t) => {
+    const h = await runBindingIntegrityScenario(t, {
+      admitReply: f5aAdmitReply,
+    });
+    h.stasis();
+    h.bridge();
+    await h.admit("current-leg");
+    await assert.rejects(
+      h.post(current, spec.path, spec.body),
+      (err) => err.code === "trigger_source_error",
+    );
+    const s = h.stats();
+    assertCleanRejectionNoToolEffects(
+      s,
+      EXPECTED_F5_SESSION_READY_UNKNOWN(spec.requestKind),
+    );
+    assertNoF5aSecrets(s.voiceApiSource);
+  });
+}
+
+test("F5a: positive controls forward matching disclosure and tolerate omitted optional admission fields", async (t) => {
+  {
+    const h = await runBindingIntegrityScenario(t, {
+      admitReply: f5aAdmitReply,
+    });
+    h.stasis();
+    h.bridge();
+    await h.admit("current-leg");
+    const res = await h.post(
+      current,
+      "pbx-recorded-disclosure",
+      schemaShapedDisclosure("current-leg", f5aLegB),
+    );
+    assert.equal(res.statusCode, 201);
+    assert.equal(h.stats().forwarded, 1);
+    assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 0 });
+    assert.equal(h.stats().voiceApiSource, undefined);
+  }
+  {
+    const h = await runBindingIntegrityScenario(t, {
+      admitReply: () => ({ sessionId: current }),
+    });
+    h.stasis();
+    h.bridge();
+    await h.admit("current-leg");
+    const r1 = await h.post(
+      current,
+      "recording-events",
+      schemaShapedClosure({ brandId: f5aOtherBrand, legId: f5aLegA }),
+    );
+    const r2 = await h.post(
+      current,
+      "pbx-recorded-disclosure",
+      schemaShapedDisclosure("current-leg", f5aLegA),
+    );
+    assert.equal(r1.statusCode, 201);
+    assert.equal(r2.statusCode, 201);
+    assert.equal(h.stats().forwarded, 2);
+    assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 0 });
+  }
+});
+
+test("F5a: same-channel re-admission accepts identical carrierLegId/brandId and rejects conflicts", async (t) => {
+  {
+    const h = await runBindingIntegrityScenario(t, {
+      admitReply: f5aAdmitReply,
+    });
+    h.stasis();
+    h.bridge();
+    await h.admit("current-leg");
+    await h.admit("current-leg");
+    const res = await h.post(
+      current,
+      "recording-events",
+      schemaShapedClosure({ brandId: f5aBrand1, legId: f5aLegB }),
+    );
+    assert.equal(res.statusCode, 201);
+    assert.equal(h.stats().forwarded, 1);
+    assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 0 });
+  }
+  for (const second of [
+    { sessionId: current, brandId: f5aBrand1, carrierLegId: f5aLegA },
+    { sessionId: current, brandId: f5aOtherBrand, carrierLegId: f5aLegB },
+  ]) {
+    let calls = 0;
+    const h = await runBindingIntegrityScenario(t, {
+      admitReply: () =>
+        ++calls === 1
+          ? { sessionId: current, brandId: f5aBrand1, carrierLegId: f5aLegB }
+          : second,
+    });
+    h.stasis();
+    h.bridge();
+    await h.admit("current-leg");
+    await h.admit("current-leg");
+    await assert.rejects(
+      h.post(current, "events", {}),
+      (err) => err.code === "trigger_source_error",
+    );
+    const s = h.stats();
+    assertCleanRejectionNoToolEffects(s, {
+      ...EXPECTED_F5_SESSION_READY_UNKNOWN("events"),
+      ordinal: 3,
+    });
+    assertNoF5aSecrets(s.voiceApiSource);
+  }
+});
+
+test("F5b: trailing-slash tool-executions and extra segment reject before tool observation", async (t) => {
+  for (const spec of [
+    {
+      path: "tool-executions/",
+      body: (h) =>
+        schemaShapedToolConfirm(
+          unrelated,
+          h.observeWire("respond_to_confirmation"),
+        ),
+    },
+    {
+      path: "tool-executions",
+      body: (h) =>
+        schemaShapedToolConfirm(
+          unrelated,
+          h.observeWire("respond_to_confirmation"),
+        ),
+    },
+    {
+      path: "tool-executions/extra",
+      body: (h) =>
+        schemaShapedToolConfirm(
+          current,
+          h.observeWire("respond_to_confirmation"),
+        ),
+    },
+  ]) {
+    let readCallCount = 0;
+    const h = await runBindingIntegrityScenario(t, {
+      readCall: async () => {
+        readCallCount++;
+        throw Error("must not read call on rejected tool-executions route");
+      },
+    });
+    h.stasis();
+    h.bridge();
+    await h.admit("current-leg");
+    h.connectProvider();
+    const before = h.stats();
+    await assert.rejects(
+      h.post(current, spec.path, spec.body(h)),
+      (err) => err.code === "trigger_source_error",
+    );
+    assert.equal(readCallCount, 0);
+    const s = h.stats();
+    assert.equal(s.played - before.played, 0);
+    assert.equal(s.commands - before.commands, 0);
+    assertCleanRejectionNoToolEffects(
+      { ...s, played: 0, commands: 0 },
+      {
+        ...EXPECTED_F5_SESSION_READY_UNKNOWN("tool_executions"),
+        stage: "ready",
+        sinceLastEventMs: 0,
+      },
+    );
+  }
+});
+
+test("F5b: trailing-slash PBX and recording routes reject body identity contradictions", async (t) => {
+  for (const spec of [
+    {
+      path: "pbx-recorded-disclosure/",
+      body: schemaShapedDisclosure("other-leg", f5aLegB),
+      requestKind: "recorded_disclosure",
+    },
+    {
+      path: "pbx-recorded-disclosure/",
+      body: schemaShapedDisclosure("current-leg", f5aLegA),
+      requestKind: "recorded_disclosure",
+    },
+    {
+      path: "recording-events/",
+      body: schemaShapedClosure({ brandId: f5aBrand1, legId: f5aLegA }),
+      requestKind: "recording_events",
+    },
+  ]) {
+    const h = await runBindingIntegrityScenario(t, {
+      admitReply: f5aAdmitReply,
+    });
+    h.stasis();
+    h.bridge();
+    await h.admit("current-leg");
+    await assert.rejects(
+      h.post(current, spec.path, spec.body),
+      (err) => err.code === "trigger_source_error",
+    );
+    const s = h.stats();
+    assertCleanRejectionNoToolEffects(
+      s,
+      EXPECTED_F5_SESSION_READY_UNKNOWN(spec.requestKind),
+    );
+    assertNoF5aSecrets(s.voiceApiSource);
+  }
+});
+
+test("F5b: positive controls forward valid trailing-slash tool-executions, disclosure, and recording-events and detect confirm toolCall route", async (t) => {
+  assert.equal(
+    isToolExecutionRoute(
+      "http://127.0.0.1:1/api/callcenter/voice/sessions/s/tool-executions/",
+      { method: "POST" },
+    ),
+    true,
+  );
+  assert.equal(
+    isToolExecutionRoute(
+      "http://127.0.0.1:1/api/callcenter/voice/sessions/s/tool-executions",
+      { method: "POST" },
+    ),
+    true,
+  );
+  assert.equal(
+    isToolExecutionRoute(
+      "http://127.0.0.1:1/api/callcenter/voice/sessions/s/tool-executions/extra",
+      { method: "POST" },
+    ),
+    true,
+  );
+  assert.equal(
+    isToolExecutionRoute(
+      "http://127.0.0.1:1/api/callcenter/voice/sessions/s/tool-executions/",
+      { method: "GET" },
+    ),
+    false,
+  );
+  assert.equal(
+    isToolExecutionRoute(
+      "http://127.0.0.1:1/api/callcenter/voice/sessions/s/events/",
+      { method: "POST" },
+    ),
+    false,
+  );
+  {
+    const h = await runBindingIntegrityScenario(t, {
+      admitReply: f5aAdmitReply,
+    });
+    h.stasis();
+    h.bridge();
+    await h.admit("current-leg");
+    h.connectProvider();
+    const wireId = h.observeWire("respond_to_confirmation");
+    const r1 = await h.post(
+      current,
+      "tool-executions/",
+      schemaShapedToolConfirm(current, wireId),
+    );
+    const r2 = await h.post(
+      current,
+      "pbx-recorded-disclosure/",
+      schemaShapedDisclosure("current-leg", f5aLegB),
+    );
+    const r3 = await h.post(
+      current,
+      "recording-events/",
+      schemaShapedClosure({ brandId: f5aBrand1, legId: f5aLegB }),
+    );
+    assert.equal(r1.statusCode, 201);
+    assert.equal(r2.statusCode, 201);
+    assert.equal(r3.statusCode, 201);
+    assert.equal(h.stats().forwarded, 3);
+    assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 0 });
+    assert.equal(h.stats().voiceApiSource, undefined);
+  }
+  {
+    let readCallCount = 0;
+    const api = triggerApi({
+      context: { plan: { ending: "hangup" }, hashId: () => "h", trace: {} },
+      line: { observeFetch: (f) => f },
+      healthy() {},
+      trigger: { commands: () => [] },
+      readCall: async () => {
+        readCallCount++;
+        return null;
+      },
+      onFailure() {},
+    });
+    await assert.rejects(
+      api.observe(
+        "http://127.0.0.1:1/api/callcenter/voice/sessions/s/tool-executions/",
+        {
+          method: "POST",
+          body: JSON.stringify(schemaShapedToolConfirm("s", "w1")),
+        },
+        async () => ({
+          statusCode: 200,
+          body: Buffer.from(JSON.stringify({ data: {} })),
+        }),
+      ),
+      (err) => err.code === "unbound_trigger_receipt",
+    );
+    assert.equal(readCallCount, 1);
   }
 });

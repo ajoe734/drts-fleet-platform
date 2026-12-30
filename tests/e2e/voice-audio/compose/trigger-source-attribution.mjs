@@ -8,8 +8,12 @@
 // session token, so no raw identifier is retained across calls or emitted.
 // Before forwarding or tool observation, `sessions` POSTs also verify
 // contract-defined same-call body identity (`trustedContext.voiceSessionId`
-// for `tool-executions` and `carrierChannelId` contradictions on PBX routes)
-// and reject cross-call reuse of the preceding call's bound session.
+// for `tool-executions`, optional admitted `carrier_leg_id`/`brand_id`
+// contradictions on recording and PBX routes without comparing SIP Call-ID
+// to recording `scope.callId`, and `carrierChannelId` contradictions on PBX
+// routes), normalize trailing empty route segments to stay aligned with
+// `call-source.mjs`, and reject cross-call reuse of the preceding call's
+// bound session.
 
 export const VOICE_API_SOURCE_CATEGORIES = Object.freeze([
   "bound_other_session",
@@ -78,6 +82,12 @@ const TOP_LEVEL_CARRIER_CHANNEL_ROUTES = new Set([
   "pbx-booking-readback-evidence",
   "pbx-handoff-carrier-close",
 ]);
+const CARRIER_LEG_TOP_LEVEL_ROUTES = new Set([
+  "pbx-carrier-recovery",
+  "pbx-recorded-disclosure",
+  "pbx-booking-readback-evidence",
+  "pbx-handoff-carrier-close",
+]);
 const HANDOFF_PROOF_ONLY_ACTIONS = new Set([
   "pbx-dial-origin",
   "pbx-completion-prepare",
@@ -136,15 +146,20 @@ function parseJsonBody(request) {
   }
 }
 
-function isCarrierChannelRoute(rest) {
-  if (rest.length === 1 && TOP_LEVEL_CARRIER_CHANNEL_ROUTES.has(rest[0])) {
+function trimTrailingEmpty(segments) {
+  let end = segments.length;
+  while (end > 0 && segments[end - 1] === "") end -= 1;
+  return segments.slice(0, end);
+}
+
+function isPbxIdentityRoute(rest) {
+  if (TOP_LEVEL_CARRIER_CHANNEL_ROUTES.has(rest[0])) {
     return true;
   }
   if (rest[0] !== "handoffs") return false;
-  if (rest.length === 4 && rest[2] === "pbx-owner" && rest[3] === "verify") {
+  if (rest[2] === "pbx-owner" && rest[3] === "verify") {
     return true;
   }
-  if (rest.length !== 3) return false;
   return (
     HANDOFF_PROOF_ONLY_ACTIONS.has(rest[2]) ||
     rest[2] === "pbx-dial-failure" ||
@@ -152,38 +167,105 @@ function isCarrierChannelRoute(rest) {
   );
 }
 
-function collectCarrierChannelContainers(rest, body) {
+function hasExactPbxIdentityLength(rest) {
+  if (TOP_LEVEL_CARRIER_CHANNEL_ROUTES.has(rest[0])) {
+    return rest.length === 1;
+  }
+  if (rest[0] !== "handoffs") return false;
+  if (rest[2] === "pbx-owner" && rest[3] === "verify") {
+    return rest.length === 4;
+  }
+  return rest.length === 3;
+}
+
+function collectPbxIdentityContainers(rest, body) {
   const containers = [];
   const first = rest[0];
-  if (rest.length === 1 && TOP_LEVEL_CARRIER_CHANNEL_ROUTES.has(first)) {
-    containers.push(body);
+  if (TOP_LEVEL_CARRIER_CHANNEL_ROUTES.has(first)) {
+    containers.push({
+      container: body,
+      checkChannel: true,
+      checkCarrierLeg: CARRIER_LEG_TOP_LEVEL_ROUTES.has(first),
+      checkSessionId: false,
+    });
     if (first === "pbx-handoff-carrier-close" && isPlainObject(body.recovery)) {
-      containers.push(body.recovery);
+      containers.push({
+        container: body.recovery,
+        checkChannel: true,
+        checkCarrierLeg: true,
+        checkSessionId: false,
+      });
     }
     return containers;
   }
   if (first !== "handoffs") return containers;
-  if (rest.length === 4 && rest[2] === "pbx-owner" && rest[3] === "verify") {
-    containers.push(body);
-    if (isPlainObject(body.proof)) containers.push(body.proof);
+  if (rest[2] === "pbx-owner" && rest[3] === "verify") {
+    containers.push({
+      container: body,
+      checkChannel: true,
+      checkCarrierLeg: false,
+      checkSessionId: false,
+    });
+    if (isPlainObject(body.proof)) {
+      containers.push({
+        container: body.proof,
+        checkChannel: true,
+        checkCarrierLeg: false,
+        checkSessionId: false,
+      });
+    }
     return containers;
   }
   const action = rest[2];
   if (HANDOFF_PROOF_ONLY_ACTIONS.has(action)) {
-    if (isPlainObject(body.proof)) containers.push(body.proof);
+    if (isPlainObject(body.proof)) {
+      containers.push({
+        container: body.proof,
+        checkChannel: true,
+        checkCarrierLeg: false,
+        checkSessionId: false,
+      });
+    }
     return containers;
   }
   if (action === "pbx-dial-failure") {
-    containers.push(body);
+    containers.push({
+      container: body,
+      checkChannel: true,
+      checkCarrierLeg: false,
+      checkSessionId: false,
+    });
     for (const key of ["prepared", "originated", "planned"]) {
       if (isPlainObject(body[key]) && isPlainObject(body[key].proof)) {
-        containers.push(body[key].proof);
+        containers.push({
+          container: body[key].proof,
+          checkChannel: true,
+          checkCarrierLeg: false,
+          checkSessionId: false,
+        });
       }
     }
     return containers;
   }
   if (HANDOFF_CALLBACK_ACTIONS.has(action)) {
-    containers.push(body);
+    containers.push({
+      container: body,
+      checkChannel: true,
+      checkCarrierLeg: false,
+      checkSessionId: false,
+    });
+    if (action === "pbx-callback-consent" && isPlainObject(body.evidence)) {
+      for (const key of ["playback", "input"]) {
+        if (isPlainObject(body.evidence[key])) {
+          containers.push({
+            container: body.evidence[key],
+            checkChannel: true,
+            checkCarrierLeg: true,
+            checkSessionId: true,
+          });
+        }
+      }
+    }
   }
   return containers;
 }
@@ -193,12 +275,14 @@ function inspectSessionBody(
   id,
   token,
   bound,
+  boundCarrierLeg,
+  boundBrand,
   carrier,
   carrierObserved,
   request,
   hashId,
 ) {
-  if (rest.length === 1 && rest[0] === "tool-executions") {
+  if (rest[0] === "tool-executions") {
     const parsed = parseJsonBody(request);
     if (!parsed.ok || !isPlainObject(parsed.value)) {
       return { bodyOk: false, bodyContradictsRoute: false };
@@ -225,9 +309,9 @@ function inspectSessionBody(
       );
       return { bodyOk: false, bodyContradictsRoute };
     }
-    return { bodyOk: true, bodyContradictsRoute: false };
+    return { bodyOk: rest.length === 1, bodyContradictsRoute: false };
   }
-  if (isCarrierChannelRoute(rest)) {
+  if (rest[0] === "recording-events") {
     const parsed = parseJsonBody(request);
     if (
       request?.body !== undefined &&
@@ -235,14 +319,102 @@ function inspectSessionBody(
     ) {
       return { bodyOk: false, bodyContradictsRoute: false };
     }
+    let bodyOk = rest.length === 1;
+    let bodyContradictsRoute = false;
     if (parsed.ok && isPlainObject(parsed.value)) {
-      let bodyOk = true;
-      let bodyContradictsRoute = false;
-      for (const container of collectCarrierChannelContainers(
-        rest,
-        parsed.value,
-      )) {
+      const scopeContainers = [];
+      if (
+        Object.hasOwn(parsed.value, "scope") &&
+        parsed.value.scope !== undefined
+      ) {
+        if (!isPlainObject(parsed.value.scope)) {
+          bodyOk = false;
+        } else {
+          scopeContainers.push(parsed.value.scope);
+        }
+      }
+      if (isPlainObject(parsed.value.payload)) {
         if (
+          Object.hasOwn(parsed.value.payload, "scope") &&
+          parsed.value.payload.scope !== undefined
+        ) {
+          if (!isPlainObject(parsed.value.payload.scope)) {
+            bodyOk = false;
+          } else {
+            scopeContainers.push(parsed.value.payload.scope);
+          }
+        }
+        if (
+          (Object.hasOwn(parsed.value.payload, "legId") &&
+            parsed.value.payload.legId !== undefined) ||
+          (Object.hasOwn(parsed.value.payload, "brandId") &&
+            parsed.value.payload.brandId !== undefined)
+        ) {
+          scopeContainers.push(parsed.value.payload);
+        }
+      }
+      for (const container of scopeContainers) {
+        if (
+          Object.hasOwn(container, "legId") &&
+          container.legId !== undefined
+        ) {
+          if (!nonEmptyString(container.legId)) {
+            bodyOk = false;
+          } else {
+            const legKey = diagnostic(() =>
+              hashId("carrier_leg", container.legId),
+            );
+            if (!legKey || (boundCarrierLeg && legKey !== boundCarrierLeg)) {
+              bodyOk = false;
+            }
+            if (
+              bound &&
+              bound !== token &&
+              boundCarrierLeg &&
+              legKey === boundCarrierLeg
+            ) {
+              bodyContradictsRoute = true;
+            }
+          }
+        }
+        if (
+          Object.hasOwn(container, "brandId") &&
+          container.brandId !== undefined
+        ) {
+          if (!nonEmptyString(container.brandId)) {
+            bodyOk = false;
+          } else {
+            const brandKey = diagnostic(() =>
+              hashId("brand", container.brandId),
+            );
+            if (!brandKey || (boundBrand && brandKey !== boundBrand)) {
+              bodyOk = false;
+            }
+          }
+        }
+      }
+    }
+    return { bodyOk, bodyContradictsRoute };
+  }
+  if (isPbxIdentityRoute(rest)) {
+    const parsed = parseJsonBody(request);
+    if (
+      request?.body !== undefined &&
+      (!parsed.ok || !isPlainObject(parsed.value))
+    ) {
+      return { bodyOk: false, bodyContradictsRoute: false };
+    }
+    let bodyOk = hasExactPbxIdentityLength(rest);
+    let bodyContradictsRoute = false;
+    if (parsed.ok && isPlainObject(parsed.value)) {
+      for (const {
+        container,
+        checkChannel,
+        checkCarrierLeg,
+        checkSessionId,
+      } of collectPbxIdentityContainers(rest, parsed.value)) {
+        if (
+          checkChannel &&
           Object.hasOwn(container, "carrierChannelId") &&
           container.carrierChannelId !== undefined
         ) {
@@ -265,9 +437,67 @@ function inspectSessionBody(
             }
           }
         }
+        if (
+          checkCarrierLeg &&
+          Object.hasOwn(container, "carrierLegId") &&
+          container.carrierLegId !== undefined
+        ) {
+          if (!nonEmptyString(container.carrierLegId)) {
+            bodyOk = false;
+          } else {
+            const legKey = diagnostic(() =>
+              hashId("carrier_leg", container.carrierLegId),
+            );
+            if (!legKey || (boundCarrierLeg && legKey !== boundCarrierLeg)) {
+              bodyOk = false;
+            }
+            if (
+              bound &&
+              bound !== token &&
+              boundCarrierLeg &&
+              legKey === boundCarrierLeg
+            ) {
+              bodyContradictsRoute = true;
+            }
+          }
+        }
+        if (
+          checkSessionId &&
+          Object.hasOwn(container, "sessionId") &&
+          container.sessionId !== undefined
+        ) {
+          if (!nonEmptyString(container.sessionId)) {
+            bodyOk = false;
+          } else {
+            const sKey = diagnostic(() =>
+              hashId("session", container.sessionId),
+            );
+            if (
+              !sKey ||
+              !token ||
+              container.sessionId !== id ||
+              sKey !== token
+            ) {
+              bodyOk = false;
+            }
+            if (bound && bound !== token && sKey && sKey === bound) {
+              bodyContradictsRoute = true;
+            }
+          }
+        }
       }
-      return { bodyOk, bodyContradictsRoute };
     }
+    return { bodyOk, bodyContradictsRoute };
+  }
+  if (
+    (rest[0] === "confirmations" &&
+      rest[2] === "readback-completed" &&
+      rest.length !== 3) ||
+    (rest[0] === "handoffs" &&
+      (rest[2] === "pbx-takeover" || rest[2] === "pbx-media-ack") &&
+      rest.length !== 3)
+  ) {
+    return { bodyOk: false, bodyContradictsRoute: false };
   }
   return { bodyOk: true, bodyContradictsRoute: false };
 }
@@ -295,8 +525,7 @@ async function readResponseText(response) {
 function classifySessionRequest(rest) {
   const [first, , third] = rest;
   if (first === "events" && rest.length === 1) return "events";
-  if (first === "tool-executions" && rest.length === 1)
-    return "tool_executions";
+  if (first === "tool-executions") return "tool_executions";
   if (first === "pbx-recorded-disclosure" && rest.length === 1)
     return "recorded_disclosure";
   if (RECORDING_ROUTES.has(first) && rest.length === 1)
@@ -332,8 +561,21 @@ function parseVoiceApiRoute(url, request) {
     const match = VOICE_API_ROUTE.exec(new URL(String(url)).pathname);
     if (!match) return undefined;
     const parts = match[1].split("/").map(decodeURIComponent);
-    return { scope: parts[0], id: parts[1], rest: parts.slice(2) };
+    return {
+      scope: parts[0],
+      id: parts[1],
+      rest: trimTrailingEmpty(parts.slice(2)),
+    };
   });
+}
+
+export function isToolExecutionRoute(url, request) {
+  const parsed = parseVoiceApiRoute(url, request);
+  return Boolean(
+    parsed &&
+      parsed.scope === "sessions" &&
+      parsed.rest[0] === "tool-executions",
+  );
 }
 
 export function trackTriggerSource(
@@ -383,9 +625,13 @@ export function trackTriggerSource(
       uncertainBinding();
       return;
     }
-    const token = admitted.get(carrier);
+    const binding = admitted.get(carrier);
+    const token = binding.session;
     const sharedWithOtherLeg = [...admitted].some(
-      ([k, s]) => k !== carrier && s === token,
+      ([k, b]) =>
+        k !== carrier &&
+        (b.session === token ||
+          (binding.carrierLeg && b.carrierLeg === binding.carrierLeg)),
     );
     if (sharedWithOtherLeg) {
       uncertainBinding();
@@ -451,24 +697,65 @@ export function trackTriggerSource(
           const remaining = (pending.get(key) ?? 1) - 1;
           if (remaining > 0) pending.set(key, remaining);
           else pending.delete(key);
-          const sessionId =
+          const admissionData =
             reply?.statusCode >= 200 && reply.statusCode < 300
               ? diagnostic(() => {
-                  const raw = JSON.parse(bodyText(reply.body))?.data
-                    ?.session_id;
-                  return nonEmptyString(raw) ? raw : undefined;
+                  const data = JSON.parse(bodyText(reply.body))?.data;
+                  return isPlainObject(data) ? data : undefined;
                 })
+              : undefined;
+          const sessionId =
+            admissionData && nonEmptyString(admissionData.session_id)
+              ? admissionData.session_id
               : undefined;
           const session = sessionId
             ? diagnostic(() => hashId("session", sessionId))
             : undefined;
+          let carrierLeg;
+          if (
+            admissionData &&
+            Object.hasOwn(admissionData, "carrier_leg_id") &&
+            admissionData.carrier_leg_id !== undefined
+          ) {
+            carrierLeg = nonEmptyString(admissionData.carrier_leg_id)
+              ? (diagnostic(() =>
+                  hashId("carrier_leg", admissionData.carrier_leg_id),
+                ) ?? null)
+              : null;
+          }
+          let brand;
+          if (
+            admissionData &&
+            Object.hasOwn(admissionData, "brand_id") &&
+            admissionData.brand_id !== undefined
+          ) {
+            brand = nonEmptyString(admissionData.brand_id)
+              ? (diagnostic(() => hashId("brand", admissionData.brand_id)) ??
+                null)
+              : null;
+          }
+          const prevBinding = admitted.get(key);
+          const conflictingReadmit = Boolean(
+            prevBinding &&
+              (prevBinding.session !== session ||
+                (prevBinding.carrierLeg &&
+                  carrierLeg &&
+                  prevBinding.carrierLeg !== carrierLeg) ||
+                (prevBinding.brand && brand && prevBinding.brand !== brand)),
+          );
           if (
             !session ||
-            (admitted.has(key) && admitted.get(key) !== session)
+            carrierLeg === null ||
+            brand === null ||
+            conflictingReadmit
           ) {
             uncertainBinding();
           } else {
-            admitted.set(key, session);
+            admitted.set(key, {
+              session,
+              carrierLeg: carrierLeg ?? prevBinding?.carrierLeg,
+              brand: brand ?? prevBinding?.brand,
+            });
             if (matchesPriorSession(sessionId)) reusedPriorChannels.add(key);
             updateKnown();
           }
@@ -557,14 +844,17 @@ export function trackTriggerSource(
         ? diagnostic(() => hashId("session", id))
         : undefined;
       const carrierObserved = Boolean(carrier);
-      const bound = carrierObserved ? admitted.get(carrier) : undefined;
+      const boundBinding = carrierObserved ? admitted.get(carrier) : undefined;
+      const bound = boundBinding?.session;
+      const boundCarrierLeg = boundBinding?.carrierLeg;
+      const boundBrand = boundBinding?.brand;
       const carrierPending = carrierObserved
         ? Boolean(pending.get(carrier))
         : false;
       const anyPending = [...pending.values()].some((n) => n > 0);
       const elsewhere =
         carrierObserved && token
-          ? [...admitted].some(([k, s]) => k !== carrier && s === token)
+          ? [...admitted].some(([k, b]) => k !== carrier && b.session === token)
           : false;
       const prior = priorEntry?.known;
       const matchedPrior =
@@ -583,6 +873,8 @@ export function trackTriggerSource(
         id,
         token,
         bound,
+        boundCarrierLeg,
+        boundBrand,
         carrier,
         carrierObserved,
         request,

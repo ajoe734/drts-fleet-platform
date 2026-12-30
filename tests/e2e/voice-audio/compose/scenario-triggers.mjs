@@ -23,6 +23,7 @@ import {
 } from "../scenario/trigger-execution.mjs";
 import { createUaCaller } from "../scenario/ua-caller.mjs";
 import {
+  isToolExecutionRoute,
   observeTriggerIngress,
   trackTriggerSource,
 } from "./trigger-source-attribution.mjs";
@@ -455,7 +456,7 @@ export function triggerApi({
   async function observe(url, request, forward) {
     let reply;
     let tool;
-    if (url.endsWith("/tool-executions")) {
+    if (isToolExecutionRoute(url, request)) {
       try {
         const rawBody =
           typeof request?.body === "string"
