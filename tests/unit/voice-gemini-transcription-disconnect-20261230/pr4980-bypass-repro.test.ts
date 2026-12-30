@@ -24,14 +24,8 @@ interface RealisticVertexMock {
  * Models Vertex AI Live API (`BidiGenerateContent`) input-transcription gating:
  * the server ONLY emits `serverContent.inputTranscription` when the effective
  * `setup` frame contains `inputAudioTranscription`.
- *
- * When `stripMainDialogueTranscription` is `true`, this models draft PR #4980
- * (`4ea80cb3298b05591d16fb7d5f95f6275d7d688e`), which omits
- * `inputAudioTranscription` on main dialogue setups by default (leaving
- * isolated confirmation sockets untouched).
  */
 function createRealisticVertexMockTransport(options: {
-  stripMainDialogueTranscription: boolean;
   simulatedCallerTranscript: string;
 }): RealisticVertexMock {
   const listeners = new Map<
@@ -59,18 +53,6 @@ function createRealisticVertexMockTransport(options: {
           const setupCopy: Record<string, unknown> = structuredClone(
             parsed.setup as Record<string, unknown>,
           );
-          const isIsolatedConfirmation =
-            (
-              setupCopy.realtimeInputConfig as
-                | { automaticActivityDetection?: { disabled?: boolean } }
-                | undefined
-            )?.automaticActivityDetection?.disabled === true;
-          if (
-            options.stripMainDialogueTranscription &&
-            !isIsolatedConfirmation
-          ) {
-            delete setupCopy.inputAudioTranscription;
-          }
           effectiveSetup = setupCopy;
           serverInputTranscriptionEnabled =
             setupCopy.inputAudioTranscription !== undefined;
@@ -121,14 +103,13 @@ const ON_DEMAND_BOOKING_ARGS = {
 
 const RESERVATION_UTTERANCE = "我要預約明天早上六點半的一般計程車";
 
-describe("VOICE-GEMINI-TRANSCRIPTION-DISCONNECT-20261230: PR #4980 bypass repro", () => {
-  it("allows prepare_booking(on_demand) when PR #4980 omits main-dialogue inputAudioTranscription and server emits no inputTranscription", async () => {
+describe("VOICE-GEMINI-TRANSCRIPTION-DISCONNECT-20261230: PR #4980 bypass regression (fixed by N1-N5)", () => {
+  it("blocks prepare_booking(on_demand) when default Gemini setup omits main-dialogue inputAudioTranscription and server emits no inputTranscription", async () => {
     const mocks: RealisticVertexMock[] = [];
     const events: NativeVoiceDuplexEvent[] = [];
     const session = new GeminiLiveDuplexSession(
       () => {
         const mock = createRealisticVertexMockTransport({
-          stripMainDialogueTranscription: true,
           simulatedCallerTranscript: RESERVATION_UTTERANCE,
         });
         mocks.push(mock);
@@ -152,7 +133,7 @@ describe("VOICE-GEMINI-TRANSCRIPTION-DISCONNECT-20261230: PR #4980 bypass repro"
       expect(mock.getEffectiveSetup()?.inputAudioTranscription).toBeUndefined();
       expect(mock.isInputTranscriptionEnabled()).toBe(false);
 
-      mock.message({ setupComplete: { sessionId: "pr4980-bypass-1" } });
+      mock.message({ setupComplete: { sessionId: "pr4980-fixed-1" } });
       await connecting;
 
       // Caller says they want a reservation for tomorrow; because setup omitted
@@ -164,7 +145,7 @@ describe("VOICE-GEMINI-TRANSCRIPTION-DISCONNECT-20261230: PR #4980 bypass repro"
         toolCall: {
           functionCalls: [
             {
-              id: "call_pr4980_bypass",
+              id: "call_pr4980_fixed",
               name: "prepare_booking",
               args: ON_DEMAND_BOOKING_ARGS,
             },
@@ -177,29 +158,45 @@ describe("VOICE-GEMINI-TRANSCRIPTION-DISCONNECT-20261230: PR #4980 bypass repro"
         (frame) => "toolResponse" in frame,
       );
 
-      // PR #4980 breaks R1-R4 completely on Gemini main dialogue: on_demand slips through.
-      expect(proposals).toHaveLength(1);
-      const proposal = proposals[0]!;
-      if (proposal.kind !== "tool_proposal") {
-        throw new Error("Expected tool_proposal event");
-      }
-      expect(proposal.proposal.name).toBe("prepare_booking");
-      expect(proposal.proposal.args).toMatchObject({
-        timing: { mode: "on_demand" },
+      // Previously (PR #4980 alone) on_demand slipped through (1 proposal, 0 needs_input).
+      // With N1-N4 ImmediateBookingQuestionGuard, on_demand is blocked until asked and answered.
+      expect(proposals).toHaveLength(0);
+      expect(toolResponses).toHaveLength(1);
+      const response = (
+        toolResponses[0]!.toolResponse as {
+          functionResponses: Array<{
+            id: string;
+            name: string;
+            response: Record<string, unknown>;
+          }>;
+        }
+      ).functionResponses[0]!;
+      expect(response.id).toBe("call_pr4980_fixed");
+      expect(response.name).toBe("prepare_booking");
+      expect(response.response).toMatchObject({
+        tool: "prepare_booking",
+        outcome: "needs_input",
+        retryable: true,
+        data: {
+          clarification_required: true,
+          reason: "timing_mode_mismatch",
+          requested_mode: "on_demand",
+          clarification_count: 1,
+          escalation_recommended: false,
+          action_required: TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
+        },
       });
-      expect(toolResponses).toHaveLength(0);
     } finally {
       session.terminate();
     }
   });
 
-  it("blocks prepare_booking(on_demand) on current dev baseline when inputAudioTranscription: {} is sent and server emits inputTranscription", async () => {
+  it("keeps R1-R4 active (expected_mode=scheduled) when opt-in enableMainDialogueInputTranscription is true and server emits inputTranscription", async () => {
     const mocks: RealisticVertexMock[] = [];
     const events: NativeVoiceDuplexEvent[] = [];
     const session = new GeminiLiveDuplexSession(
       () => {
         const mock = createRealisticVertexMockTransport({
-          stripMainDialogueTranscription: false,
           simulatedCallerTranscript: RESERVATION_UTTERANCE,
         });
         mocks.push(mock);
@@ -211,6 +208,7 @@ describe("VOICE-GEMINI-TRANSCRIPTION-DISCONNECT-20261230: PR #4980 bypass repro"
         model: "gemini-live-2.5-flash-native-audio",
         voice: "Aoede",
         now: () => new Date("2026-12-30T05:00:00Z"),
+        enableMainDialogueInputTranscription: true,
       },
     );
     session.onEvent((event) => events.push(event));
@@ -223,7 +221,7 @@ describe("VOICE-GEMINI-TRANSCRIPTION-DISCONNECT-20261230: PR #4980 bypass repro"
       expect(mock.getEffectiveSetup()?.inputAudioTranscription).toEqual({});
       expect(mock.isInputTranscriptionEnabled()).toBe(true);
 
-      mock.message({ setupComplete: { sessionId: "dev-baseline-1" } });
+      mock.message({ setupComplete: { sessionId: "opt-in-r1-r4-1" } });
       await connecting;
 
       mock.simulateCallerTurn();
@@ -231,7 +229,7 @@ describe("VOICE-GEMINI-TRANSCRIPTION-DISCONNECT-20261230: PR #4980 bypass repro"
         toolCall: {
           functionCalls: [
             {
-              id: "call_dev_baseline",
+              id: "call_opt_in_r1_r4",
               name: "prepare_booking",
               args: ON_DEMAND_BOOKING_ARGS,
             },
@@ -255,7 +253,7 @@ describe("VOICE-GEMINI-TRANSCRIPTION-DISCONNECT-20261230: PR #4980 bypass repro"
           }>;
         }
       ).functionResponses[0]!;
-      expect(response.id).toBe("call_dev_baseline");
+      expect(response.id).toBe("call_opt_in_r1_r4");
       expect(response.name).toBe("prepare_booking");
       expect(response.response).toMatchObject({
         tool: "prepare_booking",
@@ -276,8 +274,9 @@ describe("VOICE-GEMINI-TRANSCRIPTION-DISCONNECT-20261230: PR #4980 bypass repro"
     }
   });
 
-  it("confirms production composition relies on GeminiLiveDuplexSession default main-dialogue inputAudioTranscription (no opt-in flag is wired)", async () => {
+  it("confirms production composition omits main-dialogue transcription, blocks unasked on_demand via N1, and keeps isolated confirmation transcription enabled", async () => {
     const mocks: RealisticVertexMock[] = [];
+    const events: NativeVoiceDuplexEvent[] = [];
     const factory = composeNativeVoiceDuplexSessionFactoryForProvider(
       "gemini_live",
       {
@@ -290,7 +289,6 @@ describe("VOICE-GEMINI-TRANSCRIPTION-DISCONNECT-20261230: PR #4980 bypass repro"
         },
         transportFactory: () => {
           const mock = createRealisticVertexMockTransport({
-            stripMainDialogueTranscription: false,
             simulatedCallerTranscript: RESERVATION_UTTERANCE,
           });
           mocks.push(mock);
@@ -301,21 +299,58 @@ describe("VOICE-GEMINI-TRANSCRIPTION-DISCONNECT-20261230: PR #4980 bypass repro"
     expect(factory).toBeDefined();
 
     const stubFence = {} as VoiceMediaOutputFence;
-    const session = factory!("sess-comp-1", stubFence, []);
+    const session = factory!(
+      "sess-comp-1",
+      stubFence,
+      [],
+    ) as GeminiLiveDuplexSession;
+    session.onEvent((event) => events.push(event));
     try {
       const connecting = session.connect();
       const mock = mocks[0]!;
       mock.open();
 
-      const setup = mock.getEffectiveSetup();
-      expect(setup?.inputAudioTranscription).toEqual({});
+      expect(mock.getEffectiveSetup()?.inputAudioTranscription).toBeUndefined();
+      expect(mock.isInputTranscriptionEnabled()).toBe(false);
 
-      // Same session under PR #4980 (no opt-in flag passed anywhere in
-      // dialogue-provider-composition.ts) would lose inputAudioTranscription.
-      expect(mock.isInputTranscriptionEnabled()).toBe(true);
-
-      mock.message({ setupComplete: { sessionId: "comp-baseline-1" } });
+      mock.message({ setupComplete: { sessionId: "comp-default-1" } });
       await connecting;
+
+      // Without transcription, caller says reservation and model emits on_demand -> blocked by N1.
+      mock.simulateCallerTurn();
+      mock.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "call_comp_n1",
+              name: "prepare_booking",
+              args: ON_DEMAND_BOOKING_ARGS,
+            },
+          ],
+        },
+      });
+      expect(events.filter((e) => e.kind === "tool_proposal")).toHaveLength(0);
+      expect(
+        mock.rawSent.filter((frame) => "toolResponse" in frame),
+      ).toHaveLength(1);
+
+      // Isolated confirmation child socket still sends inputAudioTranscription: {}.
+      const abort = new AbortController();
+      session.requestConfirmationDecision(
+        {
+          requestId: "req-confirm-1",
+          audio: new Uint8Array(160).fill(0x3f),
+          instructions: "confirm test",
+        },
+        abort.signal,
+      );
+      const childMock = mocks[1]!;
+      childMock.open();
+      expect(childMock.getEffectiveSetup()?.inputAudioTranscription).toEqual(
+        {},
+      );
+      expect(childMock.isInputTranscriptionEnabled()).toBe(true);
+      abort.abort();
     } finally {
       session.terminate();
     }

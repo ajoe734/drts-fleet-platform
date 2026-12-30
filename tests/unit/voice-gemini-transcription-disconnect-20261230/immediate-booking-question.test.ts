@@ -1,0 +1,1104 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { VoiceToolExecutionResult } from "@drts/contracts";
+import {
+  TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
+  TIMING_MODE_MISMATCH_ESCALATION_ACTION,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/booking-timing-intent";
+import { ImmediateBookingQuestionGuard } from "../../../apps/voice-media-worker/src/providers/native-voice/immediate-booking-question";
+import type {
+  NativeVoiceDuplexEvent,
+  NativeVoiceTransportEvent,
+  NativeVoiceTransportLike,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
+import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session";
+import { OpenAiRealtimeDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
+import { ExternalMediaSocket } from "../../../apps/voice-media-worker/src/pbx/external-media-socket";
+import type { PbxWebSocketEvent } from "../../../apps/voice-media-worker/src/pbx/pbx-websocket-transport";
+import { createNativeToolCallExecutor } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
+import { NativeVoiceCallRoute } from "../../../apps/voice-media-worker/src/server/native-voice-route";
+import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
+import { makeSpeechMuLawFrame } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
+
+const SESSION_ID = "n1-n5-route-session";
+const FRAME_BYTES = 160;
+const SILENCE_FRAME = new Uint8Array(FRAME_BYTES).fill(0xff);
+const SPEECH_FRAME = makeSpeechMuLawFrame();
+
+const ON_DEMAND_ARGS = {
+  pickup_location_ref: "loc_pickup_verified",
+  dropoff_location_ref: "loc_dropoff_verified",
+  timing: { mode: "on_demand" as const },
+  passenger_count: 1,
+};
+
+const SCHEDULED_ARGS = {
+  pickup_location_ref: "loc_pickup_verified",
+  dropoff_location_ref: "loc_dropoff_verified",
+  timing: {
+    mode: "scheduled" as const,
+    pickup_at: "2026-12-31T06:30:00+08:00",
+    time_zone: "Asia/Taipei",
+  },
+  passenger_count: 1,
+};
+
+const NON_EMPTY_MODEL_PCM = Buffer.from(
+  Int16Array.from({ length: 6 }, (_, i) => (i % 2 === 0 ? 4_000 : -4_000))
+    .buffer,
+).toString("base64");
+
+const ALL_ZERO_MODEL_PCM = Buffer.from(new Int16Array(6).buffer).toString(
+  "base64",
+);
+
+const SHORT_MODEL_PCM = Buffer.from(
+  Int16Array.of(5_000, -5_000).buffer,
+).toString("base64");
+
+const RESERVATION_TEXT = "我要預約明天早上六點半的一般計程車 0912345678";
+const IMMEDIATE_TEXT = "我現在就要出發";
+
+type WireListener = (event: NativeVoiceTransportEvent) => void;
+
+class RealisticGeminiWire implements NativeVoiceTransportLike {
+  readonly sent: Record<string, unknown>[] = [];
+  private readonly listeners = new Map<string, WireListener[]>();
+  private transcriptionRequested = false;
+
+  addEventListener(type: string, listener: WireListener) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(listener);
+    this.listeners.set(type, list);
+  }
+
+  send(data: string | Uint8Array) {
+    if (typeof data !== "string") return;
+    const parsed = JSON.parse(data) as Record<string, unknown>;
+    this.sent.push(parsed);
+    const setup = parsed.setup as Record<string, unknown> | undefined;
+    if (setup) {
+      this.transcriptionRequested = setup.inputAudioTranscription !== undefined;
+    }
+  }
+
+  close() {
+    this.emit("close");
+  }
+
+  open(sessionId = "gem-wire") {
+    this.emit("open");
+    this.message({ setupComplete: { sessionId } });
+  }
+
+  message(payload: Record<string, unknown>) {
+    this.emit("message", { data: JSON.stringify(payload) });
+  }
+
+  isTranscriptionRequested(): boolean {
+    return this.transcriptionRequested;
+  }
+
+  /** Emits inputTranscription ONLY if setup requested inputAudioTranscription. */
+  emitTranscriptIfRequested(text: string, finished = true) {
+    if (!this.transcriptionRequested) return;
+    this.message({ serverContent: { inputTranscription: { text, finished } } });
+  }
+
+  private emit(type: string, event: NativeVoiceTransportEvent = {}) {
+    for (const listener of this.listeners.get(type) ?? []) listener(event);
+  }
+}
+
+class RealisticOpenAiWire implements NativeVoiceTransportLike {
+  readonly sent: Record<string, unknown>[] = [];
+  private readonly listeners = new Map<string, WireListener[]>();
+  private transcriptionRequested = false;
+  private seq = 0;
+
+  addEventListener(type: string, listener: WireListener) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(listener);
+    this.listeners.set(type, list);
+  }
+
+  send(data: string | Uint8Array) {
+    if (typeof data !== "string") return;
+    const parsed = JSON.parse(data) as Record<string, unknown>;
+    this.sent.push(parsed);
+    if (parsed.type === "session.update") {
+      const session = parsed.session as
+        | { audio?: { input?: { transcription?: unknown } } }
+        | undefined;
+      this.transcriptionRequested =
+        session?.audio?.input?.transcription != null;
+    }
+  }
+
+  close() {
+    this.emit("close");
+  }
+
+  open(sessionId = "oai-wire") {
+    this.emit("open");
+    this.sendServer({
+      type: "session.created",
+      session: { id: sessionId, type: "realtime" },
+    });
+  }
+
+  sendServer(payload: Record<string, unknown>) {
+    this.emit("message", {
+      data: JSON.stringify({ event_id: `oai_${++this.seq}`, ...payload }),
+    });
+  }
+
+  isTranscriptionRequested(): boolean {
+    return this.transcriptionRequested;
+  }
+
+  /** Emits input_audio_transcription.completed ONLY when configured. */
+  emitTranscriptIfRequested(itemId: string, transcript: string) {
+    if (!this.transcriptionRequested) return;
+    this.sendServer({
+      type: "conversation.item.input_audio_transcription.completed",
+      item_id: itemId,
+      content_index: 0,
+      transcript,
+    });
+  }
+
+  private emit(type: string, event: NativeVoiceTransportEvent = {}) {
+    for (const listener of this.listeners.get(type) ?? []) listener(event);
+  }
+}
+
+function geminiToolResponses(wire: RealisticGeminiWire) {
+  return wire.sent
+    .filter((frame) => "toolResponse" in frame)
+    .flatMap(
+      (frame) =>
+        (
+          frame.toolResponse as {
+            functionResponses: Array<{
+              id: string;
+              name: string;
+              response: Record<string, unknown>;
+            }>;
+          }
+        ).functionResponses,
+    );
+}
+
+function openAiFunctionOutputs(wire: RealisticOpenAiWire) {
+  return wire.sent
+    .filter(
+      (frame) =>
+        frame.type === "conversation.item.create" &&
+        (frame.item as { type?: string } | undefined)?.type ===
+          "function_call_output",
+    )
+    .map((frame) => {
+      const item = frame.item as { call_id: string; output: string };
+      return {
+        call_id: item.call_id,
+        response: JSON.parse(item.output) as Record<string, unknown>,
+      };
+    });
+}
+
+function createGeminiSessionRig(enableMainDialogueInputTranscription = false) {
+  const wires: RealisticGeminiWire[] = [];
+  const events: NativeVoiceDuplexEvent[] = [];
+  const session = new GeminiLiveDuplexSession(
+    () => {
+      const wire = new RealisticGeminiWire();
+      wires.push(wire);
+      return wire;
+    },
+    {
+      url: "wss://example.invalid/gemini",
+      headers: {},
+      model: "gemini-live-2.5-flash-native-audio",
+      voice: "Aoede",
+      now: () => new Date("2026-12-30T05:00:00Z"),
+      ...(enableMainDialogueInputTranscription
+        ? { enableMainDialogueInputTranscription: true }
+        : {}),
+    },
+  );
+  session.onEvent((event) => events.push(event));
+
+  const connect = async (sessionId = "gem-1") => {
+    const p = session.connect();
+    const wire = wires.at(-1)!;
+    wire.open(sessionId);
+    await p;
+    return wire;
+  };
+  const reconnect = async (sessionId = "gem-2") => {
+    const p = session.reconnect();
+    const wire = wires.at(-1)!;
+    wire.open(sessionId);
+    await p;
+    return wire;
+  };
+  const callTool = (
+    wire: RealisticGeminiWire,
+    id: string,
+    name: string,
+    args: Record<string, unknown>,
+  ) => wire.message({ toolCall: { functionCalls: [{ id, name, args }] } });
+  const playModelAudio = (
+    wire: RealisticGeminiWire,
+    data = NON_EMPTY_MODEL_PCM,
+  ) =>
+    wire.message({
+      serverContent: {
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data } }],
+        },
+        turnComplete: true,
+      },
+    });
+  const proposals = () => events.filter((e) => e.kind === "tool_proposal");
+  return {
+    session,
+    wires,
+    events,
+    connect,
+    reconnect,
+    callTool,
+    playModelAudio,
+    proposals,
+  };
+}
+
+class CarrierWire {
+  private readonly listeners = new Map<
+    string,
+    Array<(event: PbxWebSocketEvent) => void>
+  >();
+  private playedUntil = 0;
+  private queueGeneration = 0;
+
+  addEventListener(type: string, listener: (event: PbxWebSocketEvent) => void) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(listener);
+    this.listeners.set(type, list);
+  }
+
+  send(data: string | Uint8Array) {
+    if (typeof data !== "string") {
+      this.playedUntil =
+        Math.max(this.playedUntil, performance.now()) + data.byteLength / 8;
+      return;
+    }
+    if (data.startsWith("FLUSH_MEDIA")) {
+      this.queueGeneration++;
+      this.playedUntil = performance.now();
+      return;
+    }
+    const marker = /^STOP_MEDIA_BUFFERING (\S+)/.exec(data)?.[1];
+    if (!marker) return;
+    const generation = this.queueGeneration;
+    setTimeout(
+      () => {
+        if (generation !== this.queueGeneration) return;
+        this.receive(`MEDIA_BUFFERING_COMPLETED ${marker}`);
+      },
+      Math.max(0, this.playedUntil - performance.now()),
+    );
+  }
+
+  close() {}
+
+  receive(data: string) {
+    for (const listener of this.listeners.get("message") ?? []) {
+      listener({ data });
+    }
+  }
+}
+
+function createRoutePbx() {
+  const carrier = new CarrierWire();
+  const media = new ExternalMediaSocket(
+    "conn-n1n5",
+    carrier as never,
+    {
+      handleExternalMediaTextFrame: (_connectionId: string, text: string) =>
+        text === "MEDIA_START"
+          ? {
+              kind: "media_start",
+              sessionId: SESSION_ID,
+              optimalFrameSize: 160,
+            }
+          : {
+              kind: "media_buffering_completed",
+              sessionId: SESSION_ID,
+              markerId: text.split(" ")[1],
+            },
+    } as never,
+  );
+  carrier.receive("MEDIA_START");
+  return {
+    pbx: {
+      sendAudio: (
+        _session: string,
+        chunk: Uint8Array,
+        sent?: () => void,
+        dropped?: () => void,
+      ) => media.sendAudio(chunk, sent, dropped),
+      flush: () => media.flush(),
+      capturePlaybackFence: () => media.capturePlaybackFence(),
+      awaitPlaybackBoundary: (
+        _session: string,
+        fence: Parameters<typeof media.awaitPlaybackBoundary>[0],
+        signal: AbortSignal,
+      ) => media.awaitPlaybackBoundary(fence, signal),
+      isRecordingNoticeCurrent: (
+        _session: string,
+        fence: Parameters<typeof media.isPlaybackFenceCurrent>[0],
+      ) => media.isPlaybackFenceCurrent(fence),
+    },
+    media,
+  };
+}
+
+function createRouteApiClient(
+  tools: string[],
+  customHandler?: (
+    name: string,
+    args: Record<string, unknown>,
+  ) => VoiceToolExecutionResult,
+) {
+  return {
+    getSession: async () => ({
+      session: {
+        voiceSessionId: SESSION_ID,
+        resourceScopeId: "scope",
+        routeProfileVersion: 1,
+        leaseEpoch: 1,
+        sessionVersion: 1,
+        controlOwner: "ai",
+        conversationMode: "active",
+      },
+    }),
+    issueCapability: async () => ({ token: "capability" }),
+    executeToolCall: async (
+      _session: string,
+      _token: string,
+      request: { toolCall: { name: string; args: Record<string, unknown> } },
+    ): Promise<VoiceToolExecutionResult> => {
+      const { name, args } = request.toolCall;
+      tools.push(name);
+      if (customHandler) return customHandler(name, args);
+      return {
+        tool: name,
+        outcome: "ok",
+        data: {},
+        correlation_ref: `exec_${tools.length}`,
+      } as VoiceToolExecutionResult;
+    },
+    markConfirmationReadbackCompleted: vi.fn(),
+  } as unknown as VoiceApiClient;
+}
+
+function setupGeminiRoute(options?: {
+  enableMainDialogueInputTranscription?: boolean;
+  customHandler?: (
+    name: string,
+    args: Record<string, unknown>,
+  ) => VoiceToolExecutionResult;
+}) {
+  const { pbx } = createRoutePbx();
+  const tools: string[] = [];
+  const client = createRouteApiClient(tools, options?.customHandler);
+  const execute = createNativeToolCallExecutor(client);
+  const wires: RealisticGeminiWire[] = [];
+  let sessionRef!: GeminiLiveDuplexSession;
+  const route = new NativeVoiceCallRoute({
+    sessionId: SESSION_ID,
+    scopeId: "scope",
+    principalId: "native_voice_provider",
+    pbx,
+    outputSampleRateHz: 8_000,
+    createDuplexSession: () => {
+      sessionRef = new GeminiLiveDuplexSession(
+        () => {
+          const wire = new RealisticGeminiWire();
+          wires.push(wire);
+          return wire;
+        },
+        {
+          url: "wss://example.invalid/gemini",
+          headers: {},
+          model: "gemini-live-2.5-flash-native-audio",
+          voice: "Aoede",
+          now: () => new Date("2026-12-30T05:00:00Z"),
+          ...(options?.enableMainDialogueInputTranscription
+            ? { enableMainDialogueInputTranscription: true }
+            : {}),
+        },
+      );
+      return sessionRef;
+    },
+    executeToolCall: (proposal, callId, signal, meta) =>
+      execute(SESSION_ID, proposal, callId, signal, meta),
+    playConfirmationReadback: async () => true,
+  });
+  const primary = wires[0]!;
+  primary.open("gem-route-1");
+  return { route, session: sessionRef, primary, wires, tools };
+}
+
+function setupOpenAiRoute() {
+  const { pbx } = createRoutePbx();
+  const tools: string[] = [];
+  const client = createRouteApiClient(tools);
+  const execute = createNativeToolCallExecutor(client);
+  const wires: RealisticOpenAiWire[] = [];
+  const route = new NativeVoiceCallRoute({
+    sessionId: SESSION_ID,
+    scopeId: "scope",
+    principalId: "native_voice_provider",
+    pbx,
+    outputSampleRateHz: 8_000,
+    createDuplexSession: () => {
+      const session = new OpenAiRealtimeDuplexSession(
+        () => {
+          const wire = new RealisticOpenAiWire();
+          wires.push(wire);
+          return wire;
+        },
+        "wss://example.invalid/openai",
+        "offline-test-token",
+        undefined,
+        { now: () => new Date("2026-12-30T05:00:00Z") },
+      );
+      session.configureInputTranscription("whisper-1");
+      return session;
+    },
+    executeToolCall: (proposal, callId, signal, meta) =>
+      execute(SESSION_ID, proposal, callId, signal, meta),
+    playConfirmationReadback: async () => true,
+  });
+  const primary = wires[0]!;
+  primary.open("oai-route-1");
+  return { route, primary, wires, tools };
+}
+
+const flushAsync = async (ms = 20) => {
+  await vi.advanceTimersByTimeAsync(ms);
+};
+
+describe("ImmediateBookingQuestionGuard unit state machine (N1-N4)", () => {
+  it("enforces N1 -> N2 -> N3 -> N4 strictly with zero PII in snapshots/responses", () => {
+    const guard = new ImmediateBookingQuestionGuard();
+    const onDemand = { name: "prepare_booking" as const, args: ON_DEMAND_ARGS };
+    const scheduled = {
+      name: "prepare_booking" as const,
+      args: SCHEDULED_ARGS,
+    };
+
+    // N1: initial on_demand blocked
+    const r1 = guard.checkToolCall(onDemand, "c1");
+    expect(r1).toMatchObject({
+      tool: "prepare_booking",
+      outcome: "needs_input",
+      retryable: true,
+      suggested_next_actions: ["prepare_booking"],
+      data: {
+        clarification_required: true,
+        reason: "timing_mode_mismatch",
+        requested_mode: "on_demand",
+        clarification_count: 1,
+        escalation_recommended: false,
+        action_required: TIMING_MODE_MISMATCH_CLARIFICATION_ACTION,
+      },
+    });
+    expect(r1?.data).not.toHaveProperty("expected_mode");
+
+    // Consecutive retry without model audio stays blocked and does not increment count.
+    const r1Retry = guard.checkToolCall(onDemand, "c2");
+    expect(r1Retry?.data.clarification_count).toBe(1);
+
+    // Model audio moves to awaiting_caller; caller speech moves to ready.
+    guard.noteModelAudio();
+    expect(guard.getSnapshot().phase).toBe("awaiting_caller");
+    const r2 = guard.checkToolCall(onDemand, "c3");
+    expect(r2?.data.clarification_count).toBe(2);
+    expect(guard.getSnapshot().phase).toBe("awaiting_audio");
+
+    guard.noteModelAudio();
+    guard.noteCallerSpeech();
+    expect(guard.getSnapshot().phase).toBe("ready");
+    expect(guard.checkToolCall(onDemand, "c4")).toBeNull();
+
+    // N3: scheduled clears record without blocking.
+    expect(guard.checkToolCall(scheduled, "c5")).toBeNull();
+    expect(guard.getSnapshot().phase).toBe("idle");
+
+    // N4: 3rd clarification across the call escalates while still blocking.
+    const r3 = guard.checkToolCall(onDemand, "c6");
+    expect(r3).toMatchObject({
+      outcome: "needs_input",
+      suggested_next_actions: ["prepare_booking", "request_handoff"],
+      data: {
+        clarification_count: 3,
+        escalation_recommended: true,
+        action_required: TIMING_MODE_MISMATCH_ESCALATION_ACTION,
+      },
+    });
+
+    // Privacy invariant: only fixed fields, no transcript/audio/phone keys.
+    expect(Object.keys(guard.getSnapshot()).sort()).toEqual([
+      "clarificationCount",
+      "escalationRequired",
+      "phase",
+    ]);
+    guard.reset();
+    expect(guard.getSnapshot()).toEqual({
+      phase: "idle",
+      clarificationCount: 0,
+      escalationRequired: false,
+    });
+  });
+});
+
+describe("GeminiLiveDuplexSession direct N1-N4 enforcement (no transcripts)", () => {
+  it("blocks reservation->on_demand, consecutive retries, missing/empty/zero/same-message audio, missing/silent caller speech, and interrupted", async () => {
+    const rig = createGeminiSessionRig(false);
+    try {
+      const wire = await rig.connect();
+      expect(wire.isTranscriptionRequested()).toBe(false);
+
+      // Realistic mock never sends inputTranscription when unrequested.
+      wire.emitTranscriptIfRequested(RESERVATION_TEXT);
+
+      // N1: first on_demand blocked; consecutive retry stays at count 1.
+      rig.callTool(wire, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      rig.callTool(wire, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(geminiToolResponses(wire).map((r) => r.response.data)).toEqual([
+        expect.objectContaining({ clarification_count: 1 }),
+        expect.objectContaining({ clarification_count: 1 }),
+      ]);
+
+      // Empty parts, <3 samples, and all-zero silent PCM do NOT advance Step 2.
+      wire.message({ serverContent: { modelTurn: { parts: [] } } });
+      rig.playModelAudio(wire, SHORT_MODEL_PCM);
+      rig.playModelAudio(wire, ALL_ZERO_MODEL_PCM);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.callTool(wire, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(geminiToolResponses(wire).at(-1)?.response.data).toMatchObject({
+        clarification_count: 1,
+      });
+
+      // Same-message toolCall + non-empty audio does NOT advance Step 2.
+      wire.message({
+        toolCall: {
+          functionCalls: [
+            { id: "c4", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+        serverContent: {
+          modelTurn: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: "audio/pcm;rate=24000",
+                  data: NON_EMPTY_MODEL_PCM,
+                },
+              },
+            ],
+          },
+        },
+      });
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.callTool(wire, "c5", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+
+      // Non-empty model audio advances Step 2, but silence / empty frame / interrupted do NOT advance Step 3.
+      rig.playModelAudio(wire, NON_EMPTY_MODEL_PCM);
+      rig.session.sendAudioFrame(new Uint8Array(0));
+      rig.session.sendAudioFrame(SILENCE_FRAME);
+      wire.message({ serverContent: { interrupted: true } });
+      wire.message({ serverContent: { turnComplete: true } });
+      rig.callTool(wire, "c6", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(geminiToolResponses(wire).at(-1)?.response.data).toMatchObject({
+        clarification_count: 2,
+      });
+
+      // Genuine non-empty model audio + caller speech completes N2 -> allowed.
+      rig.playModelAudio(wire, NON_EMPTY_MODEL_PCM);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.callTool(wire, "c7", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(1);
+      expect(rig.proposals()[0]).toMatchObject({
+        callId: "1:c7",
+        proposal: { name: "prepare_booking", args: ON_DEMAND_ARGS },
+      });
+      const serialized = JSON.stringify(geminiToolResponses(wire));
+      expect(serialized).not.toContain("0912345678");
+      expect(serialized).not.toContain("我要預約");
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("clears ask record on reconnect, scheduled, and confirmation rejection/correction (N3), and escalates on 3rd ask (N4)", async () => {
+    const rig = createGeminiSessionRig(false);
+    try {
+      const wire1 = await rig.connect("g1");
+      // Complete N2 -> ready
+      rig.callTool(wire1, "c1", "prepare_booking", ON_DEMAND_ARGS);
+      rig.playModelAudio(wire1);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+
+      // Reconnect clears ready record -> next on_demand blocked (count 2).
+      const wire2 = await rig.reconnect("g2");
+      rig.callTool(wire2, "c2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(geminiToolResponses(wire2).at(-1)?.response.data).toMatchObject({
+        clarification_count: 2,
+      });
+
+      // Complete N2 -> ready, then scheduled is unaffected and clears record.
+      rig.playModelAudio(wire2);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.callTool(wire2, "c_sched", "prepare_booking", SCHEDULED_ARGS);
+      expect(rig.proposals()).toHaveLength(1);
+      expect(rig.proposals()[0]).toMatchObject({ callId: "2:c_sched" });
+
+      // Next on_demand after scheduled must ask again -> 3rd clarification escalates (N4).
+      rig.callTool(wire2, "c3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(geminiToolResponses(wire2).at(-1)?.response).toMatchObject({
+        outcome: "needs_input",
+        suggested_next_actions: ["prepare_booking", "request_handoff"],
+        data: {
+          clarification_count: 3,
+          escalation_recommended: true,
+          action_required: TIMING_MODE_MISMATCH_ESCALATION_ACTION,
+        },
+      });
+
+      // Complete N2 -> ready, then relayConfirmationResult(rejected) clears record.
+      rig.playModelAudio(wire2);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.relayConfirmationResult({
+        tool: "respond_to_confirmation",
+        outcome: "ok",
+        data: {
+          decision_status: "rejected",
+          proposal_ref: "prop_1",
+          confirmation_id: "conf_1",
+        },
+        correlation_ref: "corr_rej",
+      });
+      rig.callTool(wire2, "c4", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(1);
+      expect(geminiToolResponses(wire2).at(-1)?.response.data).toMatchObject({
+        clarification_count: 4,
+        escalation_recommended: true,
+      });
+
+      // Complete N2 -> ready, then relayConfirmationResult(corrected) clears record.
+      rig.playModelAudio(wire2);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.relayConfirmationResult({
+        tool: "respond_to_confirmation",
+        outcome: "ok",
+        data: {
+          decision_status: "corrected",
+          proposal_ref: "prop_2",
+          confirmation_id: "conf_2",
+        },
+        correlation_ref: "corr_corr",
+      });
+      rig.callTool(wire2, "c5", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(1);
+    } finally {
+      rig.session.terminate();
+    }
+  });
+});
+
+describe("NativeVoiceCallRoute integration: default Gemini (N1-N4) vs transcript-enabled Gemini & OpenAI (N5)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("default Gemini route blocks on_demand until model audio + genuine caller speech, ignores silence/clear/interrupted, allows after answer, and re-asks after rejection", async () => {
+    const h = setupGeminiRoute();
+    try {
+      await flushAsync();
+      expect(h.primary.isTranscriptionRequested()).toBe(false);
+      h.primary.emitTranscriptIfRequested(RESERVATION_TEXT);
+
+      // Scheduled works immediately on turn 1.
+      h.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "c_sched_1", name: "prepare_booking", args: SCHEDULED_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      expect(h.tools).toEqual(["prepare_booking"]);
+
+      // on_demand blocked until full N2 sequence.
+      h.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "c_od_1", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      expect(h.tools).toEqual(["prepare_booking"]);
+
+      // Non-empty model audio, then only silence + interrupted + no caller speech -> still blocked.
+      h.primary.message({
+        serverContent: {
+          modelTurn: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: "audio/pcm;rate=24000",
+                  data: NON_EMPTY_MODEL_PCM,
+                },
+              },
+            ],
+          },
+          turnComplete: true,
+        },
+      });
+      h.route.handleInboundAudio(SILENCE_FRAME);
+      h.primary.message({ serverContent: { interrupted: true } });
+      h.primary.message({ serverContent: { turnComplete: true } });
+      // sink.clear() without preceding non-silent frame must NOT advance Step 3.
+      h.session.holdEmptyTurnNudge();
+      h.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "c_od_2", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      expect(h.tools).toEqual(["prepare_booking"]);
+
+      // Model plays audio again, then genuine caller speech frame triggers route's non-echo VAD hook.
+      h.primary.message({
+        serverContent: {
+          modelTurn: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: "audio/pcm;rate=24000",
+                  data: NON_EMPTY_MODEL_PCM,
+                },
+              },
+            ],
+          },
+          turnComplete: true,
+        },
+      });
+      h.route.handleInboundAudio(SPEECH_FRAME);
+      for (let i = 0; i < 4; i += 1) {
+        h.route.handleInboundAudio(SILENCE_FRAME);
+      }
+
+      // Caller answered "now" -> on_demand proceeds to API execution.
+      h.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "c_od_3", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      expect(h.tools).toEqual(["prepare_booking", "prepare_booking"]);
+
+      // Caller rejects confirmation readback -> record cleared -> next on_demand blocked again.
+      h.session.relayConfirmationResult({
+        tool: "respond_to_confirmation",
+        outcome: "ok",
+        data: {
+          decision_status: "rejected",
+          proposal_ref: "prop_route_1",
+          confirmation_id: "conf_route_1",
+        },
+        correlation_ref: "corr_route_rej",
+      });
+      h.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "c_od_4", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      expect(h.tools).toEqual(["prepare_booking", "prepare_booking"]);
+      expect(geminiToolResponses(h.primary).at(-1)?.response).toMatchObject({
+        outcome: "needs_input",
+        suggested_next_actions: ["prepare_booking", "request_handoff"],
+        data: {
+          reason: "timing_mode_mismatch",
+          requested_mode: "on_demand",
+          clarification_count: 3,
+          escalation_recommended: true,
+          action_required: TIMING_MODE_MISMATCH_ESCALATION_ACTION,
+        },
+      });
+
+      // After completing N2 again, caller correcting confirmation readback also clears the record (N3).
+      h.primary.message({
+        serverContent: {
+          modelTurn: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: "audio/pcm;rate=24000",
+                  data: NON_EMPTY_MODEL_PCM,
+                },
+              },
+            ],
+          },
+          turnComplete: true,
+        },
+      });
+      h.route.handleInboundAudio(SPEECH_FRAME);
+      for (let i = 0; i < 4; i += 1) {
+        h.route.handleInboundAudio(SILENCE_FRAME);
+      }
+      h.session.relayConfirmationResult({
+        tool: "respond_to_confirmation",
+        outcome: "ok",
+        data: {
+          decision_status: "corrected",
+          proposal_ref: "prop_route_2",
+          confirmation_id: "conf_route_2",
+        },
+        correlation_ref: "corr_route_corr",
+      });
+      h.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "c_od_5", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      expect(h.tools).toEqual(["prepare_booking", "prepare_booking"]);
+      expect(geminiToolResponses(h.primary).at(-1)?.response).toMatchObject({
+        outcome: "needs_input",
+        suggested_next_actions: ["prepare_booking", "request_handoff"],
+        data: {
+          reason: "timing_mode_mismatch",
+          requested_mode: "on_demand",
+          clarification_count: 4,
+          escalation_recommended: true,
+          action_required: TIMING_MODE_MISMATCH_ESCALATION_ACTION,
+        },
+      });
+    } finally {
+      h.route.close();
+    }
+  });
+
+  it("N5 opt-in Gemini route (transcription enabled) does NOT apply N1-N3: normal immediate passes immediately, reservation clue before/together blocks, late transcript matches timing-39", async () => {
+    // Normal immediate booking passes immediately on turn 1.
+    const immediate = setupGeminiRoute({
+      enableMainDialogueInputTranscription: true,
+    });
+    try {
+      await flushAsync();
+      expect(immediate.primary.isTranscriptionRequested()).toBe(true);
+      immediate.primary.emitTranscriptIfRequested(IMMEDIATE_TEXT);
+      immediate.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "g_now", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      expect(immediate.tools).toEqual(["prepare_booking"]);
+    } finally {
+      immediate.route.close();
+    }
+
+    // Reservation clue before tool call blocks with expected_mode=scheduled.
+    const before = setupGeminiRoute({
+      enableMainDialogueInputTranscription: true,
+    });
+    try {
+      await flushAsync();
+      before.primary.emitTranscriptIfRequested(RESERVATION_TEXT);
+      before.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "g_before", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      expect(before.tools).toEqual([]);
+      expect(
+        geminiToolResponses(before.primary).at(-1)?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { expected_mode: "scheduled", reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      before.route.close();
+    }
+
+    // Reservation clue in the same message blocks.
+    const together = setupGeminiRoute({
+      enableMainDialogueInputTranscription: true,
+    });
+    try {
+      await flushAsync();
+      together.primary.message({
+        serverContent: {
+          inputTranscription: { text: RESERVATION_TEXT, finished: true },
+        },
+        toolCall: {
+          functionCalls: [
+            { id: "g_together", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      expect(together.tools).toEqual([]);
+    } finally {
+      together.route.close();
+    }
+
+    // Late transcript arriving after tool call (timing-39 parity): R1-R4 only sees prior text.
+    const late = setupGeminiRoute({
+      enableMainDialogueInputTranscription: true,
+    });
+    try {
+      await flushAsync();
+      late.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "g_late", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      late.primary.emitTranscriptIfRequested(RESERVATION_TEXT);
+      await flushAsync();
+      expect(late.tools).toEqual(["prepare_booking"]);
+    } finally {
+      late.route.close();
+    }
+  });
+
+  it("N5 OpenAI route (transcription enabled) does NOT apply N1-N3: normal immediate passes, reservation clue blocks per R1-R4, scheduled unaffected", async () => {
+    const h = setupOpenAiRoute();
+    try {
+      await flushAsync();
+      expect(h.primary.isTranscriptionRequested()).toBe(true);
+
+      // Normal immediate booking allowed on turn 1 (no N1 gate).
+      h.primary.sendServer({
+        type: "input_audio_buffer.speech_started",
+        audio_start_ms: 0,
+        item_id: "u_now",
+      });
+      h.primary.sendServer({
+        type: "input_audio_buffer.speech_stopped",
+        audio_end_ms: 800,
+        item_id: "u_now",
+      });
+      h.primary.emitTranscriptIfRequested("u_now", IMMEDIATE_TEXT);
+      h.primary.sendServer({
+        type: "response.created",
+        response: { id: "r_now", status: "in_progress" },
+      });
+      h.primary.sendServer({
+        type: "response.function_call_arguments.done",
+        response_id: "r_now",
+        item_id: "fc_now",
+        output_index: 0,
+        call_id: "oai_now",
+        name: "prepare_booking",
+        arguments: JSON.stringify(ON_DEMAND_ARGS),
+      });
+      h.primary.sendServer({
+        type: "response.done",
+        response: { id: "r_now", status: "completed", output: [] },
+      });
+      await flushAsync();
+      expect(h.tools).toEqual(["prepare_booking"]);
+
+      // Reservation clue blocks subsequent on_demand per R1-R4.
+      h.primary.sendServer({
+        type: "input_audio_buffer.speech_started",
+        audio_start_ms: 1000,
+        item_id: "u_res",
+      });
+      h.primary.sendServer({
+        type: "input_audio_buffer.speech_stopped",
+        audio_end_ms: 2000,
+        item_id: "u_res",
+      });
+      h.primary.emitTranscriptIfRequested("u_res", RESERVATION_TEXT);
+      h.primary.sendServer({
+        type: "response.created",
+        response: { id: "r_res", status: "in_progress" },
+      });
+      h.primary.sendServer({
+        type: "response.function_call_arguments.done",
+        response_id: "r_res",
+        item_id: "fc_res",
+        output_index: 0,
+        call_id: "oai_res",
+        name: "prepare_booking",
+        arguments: JSON.stringify(ON_DEMAND_ARGS),
+      });
+      h.primary.sendServer({
+        type: "response.done",
+        response: { id: "r_res", status: "completed", output: [] },
+      });
+      await flushAsync();
+      expect(h.tools).toEqual(["prepare_booking"]);
+      expect(openAiFunctionOutputs(h.primary).at(-1)?.response).toMatchObject({
+        outcome: "needs_input",
+        data: { expected_mode: "scheduled", reason: "timing_mode_mismatch" },
+      });
+
+      // scheduled remains unaffected.
+      h.primary.sendServer({
+        type: "response.created",
+        response: { id: "r_sched", status: "in_progress" },
+      });
+      h.primary.sendServer({
+        type: "response.function_call_arguments.done",
+        response_id: "r_sched",
+        item_id: "fc_sched",
+        output_index: 0,
+        call_id: "oai_sched",
+        name: "prepare_booking",
+        arguments: JSON.stringify(SCHEDULED_ARGS),
+      });
+      h.primary.sendServer({
+        type: "response.done",
+        response: { id: "r_sched", status: "completed", output: [] },
+      });
+      await flushAsync();
+      expect(h.tools).toEqual(["prepare_booking", "prepare_booking"]);
+    } finally {
+      h.route.close();
+    }
+  });
+});

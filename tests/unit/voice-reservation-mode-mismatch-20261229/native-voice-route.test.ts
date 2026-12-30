@@ -257,6 +257,7 @@ function setup() {
           model: "models/test",
           voice: "Aoede",
           now: () => new Date("2026-12-29T05:00:00Z"),
+          enableMainDialogueInputTranscription: true,
         },
       ),
     executeToolCall: (proposal, callId, signal, meta) =>

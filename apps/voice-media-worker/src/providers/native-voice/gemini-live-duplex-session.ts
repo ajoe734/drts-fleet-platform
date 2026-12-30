@@ -8,6 +8,7 @@ import {
 
 import { muLawToPcm16, pcm16ToMuLaw } from "../../media/audio-codec";
 import { BookingTimingIntentTracker } from "./booking-timing-intent";
+import { ImmediateBookingQuestionGuard } from "./immediate-booking-question";
 import {
   buildMainDialogueSystemInstructions,
   type VoiceClock,
@@ -39,6 +40,7 @@ const TRANSCRIPT_LIMIT_MS = 2_500;
 const TRANSCRIPT_PAUSE_MS = 800;
 const TRANSCRIPT_FINISHED_PAUSE_MS = 200;
 const MAX_TRANSCRIPT_CHARS = 500;
+const CALLER_SPEECH_RMS_THRESHOLD = 400;
 
 type JsonObject = Record<string, unknown>;
 
@@ -76,11 +78,13 @@ export interface GeminiLiveSessionOptions {
    * setups. Defaults to `() => new Date()`. */
   now?: VoiceClock;
   /** Opt-in flag to send `inputAudioTranscription: {}` on the main dialogue
-   * socket. Defaults to `false` because Vertex `gemini-live-2.5-flash-native-audio`
-   * (`v1beta1`) deterministically drops the main dialogue socket with WebSocket
-   * `1011` / HTTP `500` / gRPC `13` (`INTERNAL`) on Turn 2 when enabled alongside
-   * automatic VAD and function declarations (reproduced in DEV-5 Runs #37 and
-   * #38). Isolated confirmation sockets always enable `inputAudioTranscription: {}`. */
+   * socket. Defaults to `false`. DEV-5 Runs #37 and #38 closed with WebSocket
+   * `1011` / HTTP `500` / gRPC `13` (`INTERNAL`) when enabled, while Runs #36
+   * and #39 did not when omitted (correlation only, not proven causal). When
+   * omitted (`false`), `ImmediateBookingQuestionGuard` (N1-N4) guards
+   * `prepare_booking(on_demand)` without relying on transcripts. When `true`,
+   * `BookingTimingIntentTracker` (R1-R4) applies instead (N5). Isolated
+   * confirmation sockets always enable `inputAudioTranscription: {}`. */
   enableMainDialogueInputTranscription?: boolean;
 }
 
@@ -98,6 +102,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   private readonly toolCalls = new Map<string, string | null>();
   private readonly turnToolCallIds = new Set<string>();
   private readonly bookingTimingIntent = new BookingTimingIntentTracker();
+  private readonly immediateBookingQuestion =
+    new ImmediateBookingQuestionGuard();
+  private lastInboundFrameNonSilent = false;
   private connection: Connection | null = null;
   private pendingConnect: Promise<void> | null = null;
   private connectAbort: AbortController | null = null;
@@ -279,7 +286,24 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         audio: { mimeType: INPUT_MIME, data: data.toString("base64") },
       },
     });
-    if (this.connection === connection) this.previousInput = previousInput;
+    if (this.connection === connection) {
+      this.previousInput = previousInput;
+      if (!this.isolatedInstructions) {
+        const nonSilent = samples.some((sample) => sample !== 0);
+        this.lastInboundFrameNonSilent = nonSilent;
+        // When no route empty-turn hook is attached (direct session usage),
+        // detect caller speech directly from inbound PCM energy.
+        // When attached to NativeVoiceCallRoute (`this.canNudge` set), defer to
+        // `holdEmptyTurnNudge()` so the route's echo gate filters out model echo.
+        if (
+          !this.canNudge &&
+          nonSilent &&
+          audibleLevel(samples) >= CALLER_SPEECH_RMS_THRESHOLD
+        ) {
+          this.immediateBookingQuestion.noteCallerSpeech();
+        }
+      }
+    }
   }
 
   commitInput(): void {
@@ -308,6 +332,14 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   // never answer the rest. Caller speech defers the prompt, it does not
   // settle it. Only model output or another prompt does.
   holdEmptyTurnNudge(): void {
+    this.holdNudgeInternal();
+    if (!this.isolatedInstructions && this.lastInboundFrameNonSilent) {
+      this.lastInboundFrameNonSilent = false;
+      this.immediateBookingQuestion.noteCallerSpeech();
+    }
+  }
+
+  private holdNudgeInternal(): void {
     if (!this.nudgeTimer) return;
     this.cancelEmptyTurnNudge();
     this.nudgeHeld = true;
@@ -511,6 +543,13 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   /** Give the continuing call the actual result as context, never as a
    * response to an unrelated function on that socket. */
   relayConfirmationResult(result: VoiceToolExecutionResult): void {
+    if (
+      !this.isolatedInstructions &&
+      result.tool === "respond_to_confirmation" &&
+      isConfirmationRejectedOrCorrected(result)
+    ) {
+      this.immediateBookingQuestion.clearRecord();
+    }
     this.sendClientText(
       `[CONFIRMATION_RESULT] ${JSON.stringify(result)}`,
       true,
@@ -538,6 +577,13 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     const wireId = callId.slice(prefix.length);
     const name = this.toolCalls.get(wireId);
     if (!name) throw new Error("Gemini Live tool call is no longer active");
+    if (
+      !this.isolatedInstructions &&
+      name === "respond_to_confirmation" &&
+      isConfirmationRejectedOrCorrected(response)
+    ) {
+      this.immediateBookingQuestion.clearRecord();
+    }
     this.toolCalls.set(wireId, null);
     this.send({
       toolResponse: { functionResponses: [{ id: wireId, name, response }] },
@@ -551,6 +597,13 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     result: VoiceToolExecutionResult,
     relay = true,
   ): void {
+    if (
+      !this.isolatedInstructions &&
+      result.tool === "respond_to_confirmation" &&
+      isConfirmationRejectedOrCorrected(result)
+    ) {
+      this.immediateBookingQuestion.clearRecord();
+    }
     if (callId === this.evaluation?.callId) {
       this.evaluation.submit?.(result, relay);
       return;
@@ -581,7 +634,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   terminate(reason: NativeVoiceEndedReason = "closed_by_caller"): void {
     if (this.terminated) return;
     this.terminated = true;
+    this.lastInboundFrameNonSilent = false;
     this.bookingTimingIntent.reset();
+    this.immediateBookingQuestion.reset();
     this.disconnect(reason);
   }
 
@@ -714,16 +769,21 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         asObject(message.inputTranscription);
       if (this.isolatedInstructions)
         this.receiveIsolatedTranscript(inputTranscription);
-      else if (inputTranscription)
+      else if (
+        inputTranscription &&
+        this.options.enableMainDialogueInputTranscription
+      )
         this.receiveMainDialogueTranscript(inputTranscription);
       if (content?.interrupted === true) {
         this.muteCurrentTurn();
       }
       const calls = asObject(message.toolCall)?.functionCalls;
-      if (Array.isArray(calls))
-        this.receiveTools(connection, calls, cancelledIds);
+      const blockedImmediateBooking = Array.isArray(calls)
+        ? this.receiveTools(connection, calls, cancelledIds)
+        : false;
       const parts = asObject(content?.modelTurn)?.parts;
-      if (Array.isArray(parts)) this.receiveAudio(connection, parts);
+      if (Array.isArray(parts))
+        this.receiveAudio(connection, parts, blockedImmediateBooking);
       if (this.connection !== connection) return;
       // turnComplete may wait for the assumed end of the playback.
       if (content?.generationComplete === true) this.finishAudio();
@@ -780,13 +840,13 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     connection: Connection,
     calls: unknown[],
     cancelledIds?: ReadonlySet<string>,
-  ): void {
+  ): boolean {
     if (
       this.isolatedInstructions &&
       (calls.length !== 1 || this.toolCalls.size)
     ) {
       this.disconnect("closed_by_provider");
-      return;
+      return false;
     }
     // Even a rejected or replayed call is activity. It may never
     // generate a responseId or a tool_proposal event.
@@ -794,8 +854,10 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       this.receivedToolCall = true;
       this.noteModelOutput();
     }
+    let blockedImmediateBooking = false;
     for (const raw of calls) {
-      if (this.connection !== connection || this.mutedTurn) return;
+      if (this.connection !== connection || this.mutedTurn)
+        return blockedImmediateBooking;
       const call = asObject(raw);
       const id = call?.id;
       // Validate before adding the generation prefix, which would hide
@@ -851,11 +913,16 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         throw new Error("Gemini Live tool replay limit");
       const callId = `${connection.generation}:${id}`;
       if (!this.isolatedInstructions) {
-        const timingClarification = this.bookingTimingIntent.checkToolCall(
-          result.data,
-          callId,
+        const useTranscriptGuard = Boolean(
+          this.options.enableMainDialogueInputTranscription,
         );
+        const timingClarification = useTranscriptGuard
+          ? this.bookingTimingIntent.checkToolCall(result.data, callId)
+          : this.immediateBookingQuestion.checkToolCall(result.data, callId);
         if (timingClarification) {
+          if (!useTranscriptGuard) {
+            blockedImmediateBooking = true;
+          }
           this.toolCalls.set(id, null);
           this.send({
             toolResponse: {
@@ -870,7 +937,8 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       this.toolCalls.set(id, result.data.name);
       this.turnToolCallIds.add(id);
       const responseId = this.startTurn();
-      if (this.connection !== connection || this.mutedTurn) return;
+      if (this.connection !== connection || this.mutedTurn)
+        return blockedImmediateBooking;
       this.emit({
         kind: "tool_proposal",
         responseId,
@@ -879,9 +947,14 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         proposal: result.data,
       });
     }
+    return blockedImmediateBooking;
   }
 
-  private receiveAudio(connection: Connection, parts: unknown[]): void {
+  private receiveAudio(
+    connection: Connection,
+    parts: unknown[],
+    skipImmediateAudioNotice = false,
+  ): void {
     for (const part of parts) {
       if (this.connection !== connection || this.mutedTurn) return;
       const inline = asObject(asObject(part)?.inlineData);
@@ -913,6 +986,13 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       this.emittedAudio = true;
       if (!this.isolatedInstructions) {
         this.bookingTimingIntent.noteModelAudio();
+        if (
+          !skipImmediateAudioNotice &&
+          samples.some((sample) => sample !== 0)
+        ) {
+          this.lastInboundFrameNonSilent = false;
+          this.immediateBookingQuestion.noteModelAudio();
+        }
       }
       this.emit({
         kind: "audio_output",
@@ -950,7 +1030,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
 
   private muteCurrentTurn(): void {
     if (this.mutedTurn) return;
-    this.holdEmptyTurnNudge();
+    this.holdNudgeInternal();
     this.mutedTurn = true;
     this.turnToolCallIds.clear();
     for (const id of this.toolCalls.keys()) this.toolCalls.set(id, null);
@@ -1010,6 +1090,10 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
 
   private disconnect(reason?: NativeVoiceEndedReason): void {
     this.cancelEmptyTurnNudge();
+    this.lastInboundFrameNonSilent = false;
+    if (!this.isolatedInstructions) {
+      this.immediateBookingQuestion.clearRecord();
+    }
     this.evaluation?.close(false);
     const connection = this.connection;
     const oldResponse = this.responseId;
@@ -1061,4 +1145,21 @@ function asObject(value: unknown): JsonObject | null {
 
 function isTokenCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function audibleLevel(pcm: Int16Array): number {
+  if (!pcm.length) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < pcm.length; i += 1) {
+    const sample = pcm[i]!;
+    sumSq += sample * sample;
+  }
+  return Math.sqrt(sumSq / pcm.length);
+}
+
+function isConfirmationRejectedOrCorrected(value: unknown): boolean {
+  const result = asObject(value);
+  if (result?.outcome !== "ok") return false;
+  const status = asObject(result.data)?.decision_status;
+  return status === "rejected" || status === "corrected";
 }
