@@ -33085,8 +33085,12 @@ describe("paired carrier media start phase", () => {
 
   /** Ends that PBX sent before this caller entered Stasis. `own`: with his
    * creation time, so that was an earlier stay of his. */
-  const earlierEnds = toldEnds.flatMap((type) => [
-    { type, sent: "before he was created" as const },
+  interface EarlierEnd {
+    type: (typeof toldEnds)[number];
+    sent: "before he was created" | "before he entered Stasis again";
+  }
+  const earlierEnds = toldEnds.flatMap((type): EarlierEnd[] => [
+    { type, sent: "before he was created" },
     // PBX destroys him only once.
     ...(type === "ChannelDestroyed"
       ? []
@@ -33094,7 +33098,7 @@ describe("paired carrier media start phase", () => {
   ]);
   const earlierEnd = (
     { channel, timestamp }: Inbound,
-    { type, sent }: (typeof earlierEnds)[number],
+    { type, sent }: EarlierEnd,
     isTimed: boolean,
   ) => {
     const isOwn = sent === "before he entered Stasis again";
