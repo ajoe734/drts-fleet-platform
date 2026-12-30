@@ -596,6 +596,9 @@ test("VA-B01 runs on observed frames only and its full recording verifies", asyn
   assert.equal(verify(events).passed, true);
   const [receipt] = h.seen("receipt_committed");
   assert.equal(receipt.receiptIdHash, "receipt#receipt-of-operation-p1");
+  // Only the calls of a case that has more than one keep these.
+  for (const field of ["reply", "executionIdHash"])
+    assert.ok(events.every((event) => !Object.hasOwn(event, field)));
   assert.deepEqual(h.reads, [
     {
       sessionId: SESSION,

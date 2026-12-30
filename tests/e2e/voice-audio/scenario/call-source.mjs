@@ -22,6 +22,7 @@ import {
   SCENARIO_REASONS,
   sessionProblems,
   shownOrders,
+  SOURCE_FAILED,
 } from "./scenario-segments.mjs";
 import { compileCase } from "./timeline.mjs";
 
@@ -211,9 +212,13 @@ export function createCallSource({
 
   // An observation path that broke is not a silent gap. The case stops.
   function fail(reason) {
+    const isFirst = !blind && reason !== CLIP_REFUSED;
     failure ??= reason;
-    blind ||= reason !== CLIP_REFUSED;
+    blind ||= isFirst;
     observer?.error();
+    // Once the last clip is sent, nobody waits for that error any more. The
+    // check after the call has the recording only.
+    if (gated && isFirst) during(SOURCE_FAILED, { reason });
   }
 
   // ---- events -------------------------------------------------------------

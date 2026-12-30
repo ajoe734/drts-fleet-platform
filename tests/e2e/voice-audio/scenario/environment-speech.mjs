@@ -111,9 +111,8 @@ function isInDoubt({ started, completed }, { recorded, allowed }) {
   if (reply === undefined && !isAccepted(status)) return false;
   if (!isOwnReply({ started, completed })) return true;
   if (allowed.includes(errorCode)) return !isEmptyRefusal(completed, allowed);
-  const { name, confirmationDecision: decision } = started;
-  if (name !== ANSWER || !HARMLESS.has(decision) || isStored(completed))
-    return false;
+  const { confirmationDecision: decision } = started;
+  if (!HARMLESS.has(decision) || isStored(completed)) return false;
   // One that the API did not take is a failure of its own, and says no more.
   if (["failed", "denied"].includes(outcome))
     return !isDeepStrictEqual(reply.fields, []);

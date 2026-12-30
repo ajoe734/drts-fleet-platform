@@ -128,6 +128,8 @@ export const CLIP_PLAYED = "caller_clip_played";
 export const READBACK_HEARD = "readback_heard";
 /** The offer that was read back ended before the API was given a decision. */
 export const OFFER_WITHDRAWN = "offer_withdrawn";
+/** Something was wrong with what the source was given. Its `failure` says what. */
+export const SOURCE_FAILED = "source_failed";
 
 // ---- What the formal API reads back before a cancellation -------------------
 
@@ -742,7 +744,14 @@ export function scenarioFindings({ row, callIdHash, run, recorded, accepted }) {
   const parts = scenariosOf(row)?.partsOf.get(scenario);
   if (!parts) return { reasons: [scenario ? UNKNOWN : REQUIRED], gaps };
   const reasons = [];
-  if (gaps.length || reason !== "steps_complete" || run.case_id !== row.case_id)
+  // The run is over with the last clip. What goes wrong after that is only in
+  // the recording.
+  if (
+    gaps.length ||
+    reason !== "steps_complete" ||
+    run.case_id !== row.case_id ||
+    recorded.some(({ type }) => type === SOURCE_FAILED)
+  )
     reasons.push("scenario_not_completed");
 
   const sessionIdHash = accepted.find(

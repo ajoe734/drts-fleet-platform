@@ -938,7 +938,7 @@ DEV-5 試過 27 個人聲，「地點」都被寫成「的點」。原因是模�
 基準為 `491d3bdcf1b2387a407115f05afccf084a07f8f1`。B05 有三個場次，G03 有主句與另測，各是一通電話。本卡登錄六段錄音，`executeCase` 與 `createCallSource` 新增 `scenario` 參數，用來選定其中一通。錄音雜湊、放行條件、反例、仍缺的觀測與驗收對照都在[場次說明](./scenario-segments.md)。
 
 - 缺件由 36 案 50 段改為 34 案 47 段。另外兩案的語音已齊備，但未指定場次時停在 `scenario_required`。可直接訂閱的仍是 50 案。
-- 等待提案的步驟多比對 `effect`。確認語音另要求 `currentPlayback` 快照的 `readbackHeard` 為 `true`。指定場次的來源另送 `caller_clip_played` 與 `offer_withdrawn`，分別表示 UA 已播完一段、讀回的提案在提出確認前失效，兩者都不改變通話狀態。
+- 等待提案的步驟多比對 `effect`。確認語音另要求 `currentPlayback` 快照的 `readbackHeard` 為 `true`。指定場次的來源另送 `caller_clip_played` 與 `offer_withdrawn`，分別表示 UA 已播完一段、讀回的提案在提出確認前失效。有語音等待回讀的場次另有 `source_failed`，表示來源出錯。三者都不改變通話狀態。
 - 指定場次時，結果多一個 `scenario` 欄位，並列出該場次所有沒有觀測到的事件。其他案例的結果不變。
 
 ### VOICE-E2E-86-RUN-001-DEV-14 分開 C06 的三種聲音

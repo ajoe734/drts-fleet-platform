@@ -1003,6 +1003,41 @@ test("a reply counts only for the request that it names itself", () => {
         CHANGED,
       ],
     ]),
+    [
+      "a refusal that the API calls something else",
+      confirm({}, { apiOutcome: "unavailable" }),
+    ],
+    [
+      "only the event of the reply names another tool",
+      reading({}, { name: "list_bookings" }),
+    ],
+    [
+      "the reply came after the call",
+      [
+        { type: "sip_bye", atMs: 3_900 },
+        ...reading({ executionIdHash: "execution#other" }),
+      ],
+    ],
+    // What was asked for was a change, and the API does not say it refused.
+    [
+      "a confirmation was taken, without a receipt",
+      answer("confirm", 4_000, { reply: { decisionStatus: "accepted" } }),
+      CHANGED,
+    ],
+    [
+      "another tool asked to confirm, and was refused",
+      asked(
+        "get_booking",
+        "read",
+        4_000,
+        {
+          confirmationDecision: "confirm",
+          proposalIdHash: OFFER.proposalIdHash,
+        },
+        { confirmationDecision: "confirm", ...refused(code) },
+      ),
+      CHANGED,
+    ],
     // Nobody replied, so only what was asked for counts.
     [
       "a lost reply to a confirmation",
@@ -1044,6 +1079,37 @@ test("a reply counts only for the request that it names itself", () => {
     assert.deepEqual(reasons, expected, name);
     assert.equal(source === null, expected.length > 0, name);
   }
+  // Another offer was read back as well. A reply is about one of the two.
+  const next = {
+    ...OFFER,
+    proposalIdHash: "proposal#2",
+    playbackIdHash: "playback#2",
+    confirmationIdHash: "confirmation#2",
+  };
+  const { proposalIdHash, confirmationIdHash } = next;
+  for (const [started, reply, expected] of [
+    [{}, {}, []],
+    [{ proposalIdHash }, { proposalIdHash, confirmationIdHash }, []],
+    [{}, { proposalIdHash, confirmationIdHash }, IN_DOUBT],
+    [{}, { confirmationIdHash }, IN_DOUBT],
+    [{ proposalIdHash }, { proposalIdHash }, IN_DOUBT],
+  ])
+    assert.deepEqual(
+      reasonsOf(
+        adding(
+          ...asked(
+            "present_confirmation",
+            "next",
+            3_800,
+            { proposalIdHash },
+            { presentedProposal: next },
+          ),
+          ...answer("unclear", 4_000, { reply }, started),
+        ),
+      ),
+      expected,
+      inspect([started, reply]),
+    );
   // The same holds for the reply that presented the offer.
   const PRESENT = { name: "present_confirmation" };
   const { reply } = goodCall().events.find(

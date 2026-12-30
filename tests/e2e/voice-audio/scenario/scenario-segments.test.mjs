@@ -32,6 +32,7 @@ import {
   endedByTool,
   isOfferRequest,
   isOutdated,
+  isReplyTo,
   scenariosOf,
   sessionProblems,
 } from "./scenario-segments.mjs";
@@ -6294,6 +6295,21 @@ test("the formal API names the request in each reply, and refuses with nothing",
     assert.match(reply(name), /^ {6}correlation_ref: corr,$/mu);
   }
   assert.doesNotMatch(reply("ok"), /error/u);
+  // Two that both name no request do not belong together.
+  const name = "get_booking";
+  const named = { tool: name, outcome: "ok", data: {} };
+  for (const [ref, isReply] of [
+    ["execution-1", true],
+    ["", false],
+    [undefined, false],
+  ])
+    assert.equal(
+      isReplyTo(
+        { toolCall: { name }, trustedContext: { executionRef: ref } },
+        { ...named, correlation_ref: ref },
+      ),
+      isReply,
+    );
   assert.match(reply("rejected"), /data: Record<string, unknown> = \{\}/u);
   for (const name of ["PresentConfirmation", "RespondToConfirmation"])
     assert.match(
@@ -7076,6 +7092,23 @@ test("without the UA's own record of the call nothing is played", async (t) => {
     }
 });
 
+test("the call that the UA named counts, also if that was left out on the way", async (t) => {
+  const h = await call(t, C06, BYSTANDER, {
+    ua: {
+      report(n) {
+        const own = h.ua.report(n);
+        return own?.type === "speech_ended"
+          ? { ...own, callId: "other-call" }
+          : own;
+      },
+    },
+  });
+  await openReadback(h);
+  assert.equal((await h.done).reason, "source_error");
+  assert.equal(h.line.diagnostics().failure, "ua_report_mismatch");
+  assert.deepEqual((await h.left()).clips, []);
+});
+
 test("a readback without an end never releases the sound", async (t) => {
   const h = await call(t, C06, BYSTANDER);
   contradict(h, "speech_ended", () => []);
@@ -7128,11 +7161,87 @@ test("what the UA played on another call is no evidence of this one", async (t) 
     const { failure, played } = h.line.diagnostics();
     assert.deepEqual([failure, played], ["ua_call_id_mismatch", []]);
     const { reasons, source } = judgeSound(h, run).scenario;
+    assert.deepEqual(reasons, [
+      "scenario_not_completed",
+      "scenario_clip_not_played",
+      "scenario_sound_without_readback",
+    ]);
+    assert.equal(source, null);
+  }
+});
+
+test("what goes wrong after the last clip still counts", async (t) => {
+  const ways = {
+    "the same report once more": [
+      (h, played) => h.line.observeUa(played),
+      "ua_report_mismatch",
+    ],
+    "speech that the UA did not report": [
+      (h, { atMs }) =>
+        h.line.observeUa({ type: "speech_started", id: 3, atMs }),
+      "ua_report_mismatch",
+    ],
+    "a report of another call": [
+      (h, played) => h.line.observeUa({ ...played, callId: "other-call" }),
+      "ua_call_id_mismatch",
+    ],
+    "a feed that somebody else took over": [
+      (h) => h.pbx("ApplicationReplaced"),
+      "ari_stream_replaced",
+    ],
+    "a request that nobody can read": [
+      (h) => h.tool("", {}),
+      "voice_api_malformed_tool_request",
+    ],
+  };
+  /** The first clip that the UA played on this call, as it was reported. */
+  const firstPlayed = (h) => {
+    const pass = h.line.observeUa;
+    let played;
+    h.line.observeUa = (frame) => {
+      if (frame.type === "played") played ??= structuredClone(frame);
+      pass(frame);
+    };
+    return () => played;
+  };
+  for (const [name, [happens, failure]] of Object.entries(ways)) {
+    const h = await call(t, C06, BYSTANDER);
+    const played = firstPlayed(h);
+    await openReadback(h);
+    await h.played(1);
+    const run = await h.done;
+    assert.equal(run.reason, "steps_complete", name);
+    await happens(h, played());
+    await h.decide("p1", "unclear", { decision_status: "unclear" });
+    assert.deepEqual((await h.left()).clips, locations(...SPOKEN[BYSTANDER]));
+    assert.equal(h.line.diagnostics().failure, failure, name);
     assert.deepEqual(
-      [reasons, source],
-      [["scenario_clip_not_played", "scenario_sound_without_readback"], null],
+      h.line
+        .recording()
+        .flatMap(({ type, reason }) =>
+          type === "source_failed" ? [reason] : [],
+        ),
+      [failure],
+      name,
+    );
+    const { status, scenario: judged } = judgeSound(h, run);
+    assert.deepEqual(
+      [status, judged.reasons, judged.source],
+      ["fail", ["scenario_not_completed"], null],
+      name,
     );
   }
+  // The answer to a cancellation is no different.
+  const h = await call(t, B05, FREE);
+  const played = firstPlayed(h);
+  await offered(h);
+  await h.arm("p1");
+  await h.played(2);
+  await h.done;
+  await h.decide("p1", "confirm");
+  h.line.observeUa(played());
+  assert.deepEqual((await h.left()).clips, locations(...SPOKEN[FREE]));
+  assert.deepEqual(await judged(h), ["scenario_not_completed"]);
 });
 
 test("an offer of any kind may be prepared on the call before the sound", async (t) => {

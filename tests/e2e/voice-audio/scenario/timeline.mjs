@@ -5,6 +5,7 @@ import {
   OFFER_WITHDRAWN,
   READBACK_HEARD,
   SCENARIO_REASONS,
+  SOURCE_FAILED,
   isRegisteredMedia,
   matchesPart,
   scenariosOf,
@@ -705,8 +706,8 @@ function applySipBye(state, event) {
 
 /**
  * The caller's UA sent the last frame of a clip, the caller heard a readback to
- * its end, or an offer that was read back ended. None of them changes the state
- * of the call.
+ * its end, an offer that was read back ended, or the source of all this failed.
+ * None of them changes the state of the call.
  */
 function applyScenarioNote(state, event) {
   const call = getCall(state, event.callIdHash);
@@ -753,6 +754,7 @@ const correlationFields = {
   [CLIP_PLAYED]: ["clipSha256"],
   [READBACK_HEARD]: ["proposalIdHash", "confirmationIdHash", "playbackIdHash"],
   [OFFER_WITHDRAWN]: ["proposalIdHash"],
+  [SOURCE_FAILED]: ["reason"],
   handoff_requested: ["attemptIdHash", "queueIdHash"],
   handoff_connected: ["attemptIdHash"],
   handoff_media_ack: ["attemptIdHash"],
@@ -808,6 +810,7 @@ export function applyEvent(state, event) {
     case CLIP_PLAYED:
     case READBACK_HEARD:
     case OFFER_WITHDRAWN:
+    case SOURCE_FAILED:
       return applyScenarioNote(state, event);
     case "handoff_requested":
       return applyHandoffRequested(state, event);
