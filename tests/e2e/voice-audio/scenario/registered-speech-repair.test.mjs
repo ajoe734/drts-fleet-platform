@@ -6,12 +6,17 @@ import {
   synthesisInput,
 } from "../../../fixtures/voice-audio-e2e/sources.mjs";
 import { sha256 } from "../../../fixtures/voice-audio-e2e/validate.mjs";
+import {
+  inspectWav,
+  transcodeWavToPcmu,
+} from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import { fixtureFor } from "../evidence/format.mjs";
 import { TIMEOUT_VARIANT, loadTriggers } from "./audio-triggers.mjs";
 import {
   checkTriggerUse,
   measurementPlan,
   usage,
+  verifyOverlay,
   verifyRecording,
 } from "./registered-speech-repair.mjs";
 import {
@@ -225,6 +230,43 @@ test("B01 diagnostics distinguish two literal place prefixes and the exact house
   });
   assert.equal(result.engines.Paraformer.house_number.right, 11);
   assert.equal(result.engines.SenseVoice.house_number.wrong, 11);
+});
+
+test("L01 mix diagnostics require both parents and never give the dry clip a score", () => {
+  const { record, audio } = fixture(original("utt_l01_01"));
+  const noise = sha256("test noise");
+  // Pure unit input. The actual UA noise mix is measured by --overlay-out.
+  const wav = Buffer.from(audio.wav);
+  inspectWav(wav).pcm.writeInt16LE(1000, 0);
+  const pcmu = transcodeWavToPcmu(wav).bytes;
+  const mix = {
+    diagnostic_only: true,
+    source_commit: source,
+    turn_id: record.turn_id,
+    criterion_sha256: record.criterion_sha256,
+    speech_pcmu: record.pcmu_sha256,
+    noise_pcmu: noise,
+    wav_sha256: sha256(wav),
+    pcmu_sha256: sha256(pcmu),
+    measurements: structuredClone(record.measurements),
+  };
+  mix.measurements.Paraformer[0].text = "";
+  const check = (changes) =>
+    verifyOverlay(record, noise, { ...mix, ...changes }, { wav, pcmu }, source);
+  const result = check({});
+  assert.deepEqual(result.passed, { Paraformer: 10, SenseVoice: 11 });
+  assert.equal(result.eligible, undefined);
+  for (const key of [
+    "speech_pcmu",
+    "noise_pcmu",
+    "wav_sha256",
+    "pcmu_sha256",
+    "source_commit",
+  ])
+    assert.throws(() => check({ [key]: sha256("other") }), /overlay_mismatch/u);
+  assert.throws(() => check({ diagnostic_only: false }), /overlay_mismatch/u);
+  mix.measurements.SenseVoice.pop();
+  assert.throws(() => check({}), /overlay_positions/u);
 });
 
 test("formal plans retain caller order, B03 gap, L01 noise and the separate B01 refusal", async () => {
