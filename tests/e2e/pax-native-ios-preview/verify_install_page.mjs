@@ -3,7 +3,6 @@
  * Only the simulated browser opens the page. No external handler or device is used.
  * Called by verify_delivery.py before the manifest and IPA checks.
  */
-import { chromium, devices } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -24,6 +23,7 @@ export function matchesInstallRequest(rawUrl, expected) {
 }
 
 async function verify(result) {
+  const { chromium, devices } = await import("@playwright/test");
   // Read private inputs over stdin so they cannot leak via process listings.
   const { pageURL, expected } = JSON.parse(readFileSync(0, "utf8"));
   if (
