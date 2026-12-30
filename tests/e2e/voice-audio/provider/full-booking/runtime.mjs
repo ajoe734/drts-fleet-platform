@@ -804,6 +804,9 @@ export async function exercise({
         orderStatus: baseline.orderStatus,
         pickupAt: baseline.pickupAt,
         passengerHash: baseline.passengerHash,
+        holdId: baseline.holdId,
+        holdExpiresAt: baseline.holdExpiresAt,
+        orderSnapshot: baseline.orderSnapshot,
       };
     }
     report.stage = "driver_app";
@@ -985,7 +988,13 @@ export async function exercise({
         acceptedBaseline.orderVersion !== lifecycleDelta.orderVersion + 1 ||
         acceptedBaseline.activeAssignmentStatus !== "accepted" ||
         acceptedBaseline.activeTaskStatus !== "accepted" ||
-        acceptedBaseline.holdStatus !== "released"
+        acceptedBaseline.holdStatus !== "released" ||
+        acceptedBaseline.holdId !== lifecycleDelta.holdId ||
+        !acceptedBaseline.holdExpiresAt ||
+        !matchesTaipeiSlot(
+          acceptedBaseline.holdExpiresAt,
+          lifecycleDelta.holdExpiresAt,
+        )
       )
         throw Error("driver_acceptance_mismatch");
       report.driver_acceptance = {
@@ -1002,6 +1011,9 @@ export async function exercise({
         orderStatus: acceptedBaseline.orderStatus,
         pickupAt: acceptedBaseline.pickupAt,
         passengerHash: acceptedBaseline.passengerHash,
+        holdId: acceptedBaseline.holdId,
+        holdExpiresAt: acceptedBaseline.holdExpiresAt,
+        orderSnapshot: acceptedBaseline.orderSnapshot,
       };
     }
   } finally {

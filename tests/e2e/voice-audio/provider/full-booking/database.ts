@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { isDeepStrictEqual } from "node:util";
 import { JwtAuthService } from "../../../../../apps/api/src/common/auth/jwt-auth.service";
 import { OpsDispatchEventsService } from "../../../../../apps/api/src/common/ops-dispatch-events.service";
 import { AuditNotificationService } from "../../../../../apps/api/src/modules/audit-notification/audit-notification.service";
@@ -32,6 +33,55 @@ function matchesTaipeiSlot(actualIso: string, expectedIso: string): boolean {
     Number.isFinite(actualMs) &&
     Number.isFinite(expectedMs) &&
     actualMs === expectedMs
+  );
+}
+
+// Mirrors isB03TimingOnlyChangeProposal in ./policy.mjs (kept local because
+// full-booking/tsconfig.json has no .d.ts for policy.mjs).
+function isB03TimingOnlyChangeProposal(
+  payload: unknown,
+  options: {
+    orderId?: string | undefined;
+    expectedOrderVersion?: number | undefined;
+    expectedPickupAt?: string | undefined;
+  } = {},
+): boolean {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload))
+    return false;
+  const rec = payload as Record<string, unknown>;
+  if (options.orderId !== undefined) {
+    if (rec.bookingRef !== options.orderId) return false;
+  } else if (typeof rec.bookingRef !== "string" || !rec.bookingRef.trim()) {
+    return false;
+  }
+  if (options.expectedOrderVersion !== undefined) {
+    if (
+      typeof rec.expectedAggregateVersion !== "number" ||
+      !Number.isSafeInteger(rec.expectedAggregateVersion) ||
+      rec.expectedAggregateVersion !== options.expectedOrderVersion
+    )
+      return false;
+  }
+  const changes = rec.changes;
+  if (!changes || typeof changes !== "object" || Array.isArray(changes))
+    return false;
+  const changesRec = changes as Record<string, unknown>;
+  const definedKeys = Object.keys(changesRec).filter(
+    (key) => changesRec[key] !== undefined,
+  );
+  if (definedKeys.length !== 1 || definedKeys[0] !== "timing") return false;
+  const timing = changesRec.timing;
+  if (!timing || typeof timing !== "object" || Array.isArray(timing))
+    return false;
+  const timingRec = timing as Record<string, unknown>;
+  if (timingRec.mode !== "scheduled") return false;
+  const pickupAt = timingRec.pickup_at ?? timingRec.pickupAt;
+  if (typeof pickupAt !== "string") return false;
+  if (options.expectedPickupAt)
+    return matchesTaipeiSlot(pickupAt, options.expectedPickupAt);
+  return (
+    /(?:Z|[+-]\d{2}:\d{2})$/.test(pickupAt) &&
+    Number.isFinite(Date.parse(pickupAt))
   );
 }
 
@@ -164,6 +214,10 @@ interface Slot {
   operation_ref: string | null;
   proposal_status: string | null;
   proposal_current: boolean | null;
+  proposal_payload: Record<string, unknown> | null;
+  proposal_booking_ref: string | null;
+  proposal_expected_version: number | null;
+  change_timing_only: boolean | null;
   receipt_status: string | null;
   order_id: string | null;
   order_status: string | null;
@@ -177,24 +231,31 @@ interface Slot {
   job_id: string | null;
 }
 
-type RawSlotRow = Omit<Slot, "order_passenger_sha256"> & {
+type RawSlotRow = Omit<
+  Slot,
+  | "order_passenger_sha256"
+  | "proposal_booking_ref"
+  | "proposal_expected_version"
+  | "change_timing_only"
+> & {
   order_passenger: unknown;
 };
+
+type QueryExecutor = Pick<VoiceAudioDatabaseRun["database"], "query">;
 
 export interface ReadSlotOptions {
   purpose?: "create_booking" | "change_booking" | "cancel_booking";
   orderId?: string;
 }
 
-// Keep tracking the *presented* slot when rejection clears active_confirmation_id.
-export async function readSlot(
-  run: VoiceAudioDatabaseRun,
+export async function readSlotInExecutor(
+  executor: QueryExecutor,
   fixture: VoiceAudioFixture,
   channel: string,
   presented?: string,
   options?: ReadSlotOptions,
 ): Promise<Slot | undefined> {
-  const { rows } = await run.database.query<RawSlotRow>(
+  const { rows } = await executor.query<RawSlotRow>(
     `
     SELECT s.voice_session_id, s.call_id, s.input_epoch, s.dialog_state, s.media_state, s.control_owner,
            s.confirmation_state, s.session_version, s.active_confirmation_id,
@@ -217,7 +278,7 @@ export async function readSlot(
                AND ig.account_verified = true) AS identity_grant_count,
            c.confirmation_id,c.state,c.decision,c.armed_after_playback_seq,c.playback_generation,
            c.readback_playback_id,c.proposal_id,c.confirmation_purpose,
-           p.effect,p.payload#>>'{timing,mode}' AS timing,
+           p.effect,coalesce(p.payload#>>'{timing,mode}', p.payload#>>'{changes,timing,mode}') AS timing,
            coalesce(p.payload#>>'{timing,pickupAt}', p.payload#>>'{timing,pickup_at}',
                     p.payload#>>'{changes,timing,pickupAt}', p.payload#>>'{changes,timing,pickup_at}') AS pickup_at,
            (p.payload#>>'{pickupLocation,address,placeId}'='audio-pickup' AND
@@ -225,6 +286,7 @@ export async function readSlot(
             p.payload->>'passengerCount'='1') AS route_matches,
            p.intent_id,p.proposal_ref,p.operation_ref,p.status AS proposal_status,
            p.expires_at > now() AS proposal_current,
+           p.payload AS proposal_payload,
            CASE WHEN p.effect='create_booking' THEN r.status
                 WHEN r.status IS NOT NULL THEN r.status
                 WHEN i.status='committed' THEN 'succeeded'
@@ -268,12 +330,53 @@ export async function readSlot(
   if (rows.length > 1) throw Error("ambiguous_binding");
   const row = rows[0];
   if (!row) return undefined;
-  const { order_passenger, ...rest } = row;
+  const { order_passenger, proposal_payload, ...rest } = row;
+  const payload =
+    proposal_payload &&
+    typeof proposal_payload === "object" &&
+    !Array.isArray(proposal_payload)
+      ? (proposal_payload as Record<string, unknown>)
+      : null;
+  const proposalBookingRef =
+    typeof payload?.bookingRef === "string" ? payload.bookingRef : null;
+  const rawExpectedVersion = payload?.expectedAggregateVersion;
+  const proposalExpectedVersion =
+    typeof rawExpectedVersion === "number" &&
+    Number.isSafeInteger(rawExpectedVersion)
+      ? rawExpectedVersion
+      : null;
+  const changeTimingOnly =
+    row.effect === "change_booking"
+      ? isB03TimingOnlyChangeProposal(payload, {
+          orderId: options?.orderId,
+        })
+      : null;
   return {
     ...rest,
+    proposal_payload: payload,
+    proposal_booking_ref: proposalBookingRef,
+    proposal_expected_version: proposalExpectedVersion,
+    change_timing_only: changeTimingOnly,
     order_passenger_sha256:
       order_passenger != null ? hash(JSON.stringify(order_passenger)) : null,
   };
+}
+
+// Keep tracking the *presented* slot when rejection clears active_confirmation_id.
+export async function readSlot(
+  run: VoiceAudioDatabaseRun,
+  fixture: VoiceAudioFixture,
+  channel: string,
+  presented?: string,
+  options?: ReadSlotOptions,
+): Promise<Slot | undefined> {
+  return readSlotInExecutor(
+    run.database,
+    fixture,
+    channel,
+    presented,
+    options,
+  );
 }
 
 // The two background jobs of a call that has ended, and what they left behind.
@@ -543,7 +646,7 @@ async function requireCrossCallIdentityGrant(
   };
 }
 
-function assertCancelPolicyFields(
+export function assertCancelPolicyFields(
   proposal: {
     policy_version: string;
     amount_minor: number | null;
@@ -553,26 +656,54 @@ function assertCancelPolicyFields(
   },
   orderRecord: Record<string, unknown>,
 ) {
-  const runtimeProfile = String(orderRecord.runtimeProfileCode ?? "ordinary_taxi");
+  const runtimeProfile = orderRecord.runtimeProfileCode;
+  if (typeof runtimeProfile !== "string" || !runtimeProfile)
+    throw Error("cancel_policy_mismatch");
+  const rawFee = orderRecord.cancellationFeeMinor;
+  let expectedFeeKnown: boolean;
+  let expectedFeeMinor: number | null;
+  let expectedAmountBasis: "fixed" | "estimate";
+  if (typeof rawFee === "number" && Number.isFinite(rawFee)) {
+    expectedFeeKnown = true;
+    expectedFeeMinor = Math.max(0, Math.trunc(rawFee));
+    expectedAmountBasis = "fixed";
+  } else if (rawFee === undefined || rawFee === null) {
+    expectedFeeKnown = false;
+    expectedFeeMinor = null;
+    expectedAmountBasis = "estimate";
+  } else {
+    throw Error("cancel_policy_mismatch");
+  }
   const expectedPrefix = `cancel-policy-v1:${runtimeProfile}`;
   if (
     proposal.policy_version !== expectedPrefix ||
     proposal.currency !== "TWD" ||
-    (proposal.amount_basis !== "fixed" && proposal.amount_basis !== "estimate")
+    proposal.amount_basis !== expectedAmountBasis
   )
     throw Error("cancel_policy_mismatch");
-  const feeKnown = Boolean(proposal.payload.feeKnown);
+  if (
+    typeof orderRecord.orderId === "string" &&
+    proposal.payload.bookingRef !== undefined &&
+    proposal.payload.bookingRef !== orderRecord.orderId
+  )
+    throw Error("cancel_policy_mismatch");
+  if (
+    typeof proposal.payload.feeKnown !== "boolean" ||
+    proposal.payload.feeKnown !== expectedFeeKnown
+  )
+    throw Error("cancel_fee_inconsistent");
   const feeMinor =
     proposal.payload.feeMinor === undefined
       ? null
       : (proposal.payload.feeMinor as number | null);
-  if (feeKnown) {
+  if (expectedFeeKnown) {
     if (
       typeof feeMinor !== "number" ||
       !Number.isSafeInteger(feeMinor) ||
-      feeMinor < 0 ||
-      proposal.amount_minor !== feeMinor ||
-      proposal.amount_basis !== "fixed"
+      feeMinor !== expectedFeeMinor ||
+      typeof proposal.amount_minor !== "number" ||
+      !Number.isSafeInteger(proposal.amount_minor) ||
+      proposal.amount_minor !== expectedFeeMinor
     )
       throw Error("cancel_fee_inconsistent");
   } else if (feeMinor !== null || proposal.amount_minor !== null) {
@@ -581,9 +712,9 @@ function assertCancelPolicyFields(
   return {
     policy_version: proposal.policy_version,
     currency: proposal.currency,
-    fee_known: feeKnown,
-    fee_minor: feeMinor,
-    amount_basis: proposal.amount_basis,
+    fee_known: expectedFeeKnown,
+    fee_minor: expectedFeeMinor,
+    amount_basis: expectedAmountBasis,
   };
 }
 
@@ -620,10 +751,24 @@ async function readDispatchSummary(tx: Tx, orderId: string) {
   return { jobs, assignments, tasks };
 }
 
+export interface HoldExpectationOptions {
+  releasedAt?: string | null | undefined;
+  previousHold?: { holdId: string; holdExpiresAt: string } | null | undefined;
+}
+
+function isExplicitIsoInstant(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /(?:Z|[+-]\d{2}:\d{2})$/.test(value) &&
+    Number.isFinite(Date.parse(value))
+  );
+}
+
 export function assertHoldForDispatchExpectation(
   orderRecord: Record<string, unknown>,
   expectedPickupAt: string,
   dispatchExpectation: "immediate_offer" | "deferred_hold",
+  options: HoldExpectationOptions = {},
 ) {
   const holdStatus = String(orderRecord.reservationHoldStatus ?? "");
   const holdId = orderRecord.reservationHoldId;
@@ -633,30 +778,219 @@ export function assertHoldForDispatchExpectation(
   if (
     typeof holdId !== "string" ||
     !holdId ||
-    typeof holdExpiresAt !== "string" ||
-    !Number.isFinite(Date.parse(holdExpiresAt)) ||
+    !isExplicitIsoInstant(holdExpiresAt) ||
     !matchesTaipeiSlot(String(windowStart ?? ""), expectedPickupAt) ||
-    typeof windowEnd !== "string" ||
-    !Number.isFinite(Date.parse(windowEnd))
+    !isExplicitIsoInstant(windowEnd) ||
+    !matchesTaipeiSlot(
+      windowEnd,
+      new Date(Date.parse(expectedPickupAt) + 30 * 60_000).toISOString(),
+    )
   )
     throw Error("invalid_reservation_hold");
+  if (options.previousHold && holdId !== options.previousHold.holdId)
+    throw Error("reservation_hold_id_changed");
+  const matchesWindowEnd = matchesTaipeiSlot(holdExpiresAt, windowEnd);
+  let matchesRelease = false;
   if (dispatchExpectation === "deferred_hold") {
-    if (
-      holdStatus !== "requested" ||
-      !matchesTaipeiSlot(holdExpiresAt, windowEnd)
-    )
-      throw Error("unexpected_hold_status");
-  } else if (holdStatus !== "released") {
+    if (holdStatus !== "requested") throw Error("unexpected_hold_status");
+    if (!matchesWindowEnd) throw Error("invalid_reservation_hold_expiry");
+  } else {
     // Immediate offer transitions reservationHoldStatus requested -> released
-    // inside createDispatchAssignment (owned-mobility.service.ts:16041-16054)
-    // and keeps released through driver acceptance and dispatched edits.
-    throw Error("unexpected_hold_status");
+    // inside createDispatchAssignment (owned-mobility.service.ts:16412) setting
+    // reservationHoldExpiresAt = assignment release timestamp, and B03 keeps
+    // the exact holdId and release timestamp (voice-order-preparation.ts:82).
+    if (holdStatus !== "released") throw Error("unexpected_hold_status");
+    const expectedReleaseAt =
+      options.releasedAt ?? options.previousHold?.holdExpiresAt;
+    if (!isExplicitIsoInstant(expectedReleaseAt))
+      throw Error("missing_hold_release_timestamp");
+    if (
+      options.previousHold &&
+      !matchesTaipeiSlot(holdExpiresAt, options.previousHold.holdExpiresAt)
+    )
+      throw Error("reservation_hold_expiry_changed");
+    matchesRelease = matchesTaipeiSlot(holdExpiresAt, expectedReleaseAt);
+    if (!matchesRelease) throw Error("invalid_reservation_hold_expiry");
   }
   return {
     hold_status: holdStatus,
     has_hold_id: true,
-    hold_expires_matches_window_end: matchesTaipeiSlot(holdExpiresAt, windowEnd),
+    hold_expires_matches_window_end: matchesWindowEnd,
+    hold_expires_matches_release: matchesRelease,
   };
+}
+
+export interface OrderImmutableSnapshot {
+  pickup: unknown;
+  dropoff: unknown;
+  passenger: unknown;
+  luggageCount: number | null;
+  notes: string | null;
+  runtimeProfileCode: string | null;
+  serviceProductCode: string | null;
+  timingMode: string | null;
+  dispatchSemantics: string | null;
+  bookingRequirements: {
+    passengerCount: unknown;
+    luggageCount: unknown;
+    luggageSize: unknown;
+    requiredCapabilities: unknown;
+    bookerContact: unknown;
+    passengerContact: unknown;
+    driverContactRole: unknown;
+  } | null;
+  qualificationPickupAddress: unknown;
+  qualificationDropoffAddress: unknown;
+  serviceAreaCodes: unknown;
+}
+
+export function extractOrderImmutableSnapshot(
+  rec: Record<string, unknown>,
+): OrderImmutableSnapshot {
+  const req =
+    rec.bookingRequirements &&
+    typeof rec.bookingRequirements === "object" &&
+    !Array.isArray(rec.bookingRequirements)
+      ? (rec.bookingRequirements as Record<string, unknown>)
+      : null;
+  const qual =
+    rec.bookingQualification &&
+    typeof rec.bookingQualification === "object" &&
+    !Array.isArray(rec.bookingQualification)
+      ? (rec.bookingQualification as Record<string, unknown>)
+      : null;
+  const qualPickup =
+    qual?.pickup && typeof qual.pickup === "object"
+      ? (qual.pickup as Record<string, unknown>)
+      : null;
+  const qualDropoff =
+    qual?.dropoff && typeof qual.dropoff === "object"
+      ? (qual.dropoff as Record<string, unknown>)
+      : null;
+  const qualArea =
+    qual?.serviceArea && typeof qual.serviceArea === "object"
+      ? (qual.serviceArea as Record<string, unknown>)
+      : null;
+  return {
+    pickup: rec.pickup ?? null,
+    dropoff: rec.dropoff ?? null,
+    passenger: rec.passenger ?? null,
+    luggageCount:
+      typeof rec.luggageCount === "number" ? rec.luggageCount : null,
+    notes: typeof rec.notes === "string" ? rec.notes : null,
+    runtimeProfileCode:
+      typeof rec.runtimeProfileCode === "string"
+        ? rec.runtimeProfileCode
+        : null,
+    serviceProductCode:
+      typeof rec.serviceProductCode === "string"
+        ? rec.serviceProductCode
+        : null,
+    timingMode: typeof rec.timingMode === "string" ? rec.timingMode : null,
+    dispatchSemantics:
+      typeof rec.dispatchSemantics === "string" ? rec.dispatchSemantics : null,
+    bookingRequirements: req
+      ? {
+          passengerCount: req.passengerCount ?? null,
+          luggageCount: req.luggageCount ?? null,
+          luggageSize: req.luggageSize ?? null,
+          requiredCapabilities: req.requiredCapabilities ?? null,
+          bookerContact: req.bookerContact ?? null,
+          passengerContact: req.passengerContact ?? null,
+          driverContactRole: req.driverContactRole ?? null,
+        }
+      : null,
+    qualificationPickupAddress: qualPickup?.address ?? null,
+    qualificationDropoffAddress: qualDropoff?.address ?? null,
+    serviceAreaCodes: qualArea?.serviceAreaCodes ?? null,
+  };
+}
+
+function normalizeQualificationForCompare(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const rec = value as Record<string, unknown>;
+  if (!isExplicitIsoInstant(rec.requestedAt)) return null;
+  return {
+    ...rec,
+    requestedAt: new Date(Date.parse(rec.requestedAt)).toISOString(),
+  };
+}
+
+type PersistedProposalRow = {
+  proposal_id: string;
+  proposal_ref: string;
+  voice_session_id: string;
+  intent_id: string;
+  task_ref: string;
+  operation_ref: string;
+  proposal_version: number;
+  effect: string;
+  confirmation_purpose: string;
+  status: string;
+  payload: Record<string, unknown>;
+  payload_hash: string;
+  policy_version: string;
+  location_evidence_refs: unknown;
+  amount_minor: number | null;
+  currency: string | null;
+  amount_basis: string | null;
+  readback_version: string;
+  authoritative_readback: string;
+};
+
+type PersistedConfirmationRow = {
+  confirmation_id: string;
+  voice_session_id: string;
+  intent_id: string;
+  proposal_id: string;
+  action: string;
+  confirmation_purpose: string;
+  confirmation_method: string;
+  snapshot_hash: string;
+  state: string;
+  decision: string | null;
+  confirmed_at: string | Date | null;
+  readback_playback_id: string | null;
+  playback_generation: number | null;
+  armed_after_playback_seq: string | number | null;
+  source_utterance_refs: unknown;
+};
+
+const PROPOSAL_COLUMNS = `proposal_id, proposal_ref, voice_session_id, intent_id, task_ref, operation_ref, proposal_version, effect, confirmation_purpose, status, payload, payload_hash, policy_version, location_evidence_refs, amount_minor, currency, amount_basis, readback_version, authoritative_readback`;
+const CONFIRMATION_COLUMNS = `confirmation_id, voice_session_id, intent_id, proposal_id, action, confirmation_purpose, confirmation_method, snapshot_hash, state, decision, confirmed_at, readback_playback_id, playback_generation, armed_after_playback_seq, source_utterance_refs`;
+
+function assertMatchesPresentation(
+  proposal: PersistedProposalRow,
+  confirmation: PersistedConfirmationRow,
+  presentation: Presentation,
+) {
+  const prepared = presentation.proposal;
+  if (
+    proposal.proposal_id !== prepared.proposalId ||
+    proposal.task_ref !== prepared.taskRef ||
+    Number(proposal.proposal_version) !== prepared.proposalVersion ||
+    proposal.payload_hash !== prepared.payloadHash ||
+    proposal.policy_version !== prepared.policyVersion ||
+    !isDeepStrictEqual(proposal.payload, prepared.payload) ||
+    proposal.readback_version !== prepared.readbackVersion ||
+    proposal.authoritative_readback !== prepared.authoritativeReadback ||
+    confirmation.readback_playback_id !== presentation.playbackId ||
+    Number(confirmation.playback_generation) !==
+      presentation.playbackGeneration ||
+    Number(confirmation.armed_after_playback_seq) !==
+      presentation.playbackSequence ||
+    !isDeepStrictEqual(
+      confirmation.source_utterance_refs,
+      presentation.sourceUtteranceRefs,
+    )
+  )
+    throw Error("presentation_mismatch");
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
 }
 
 export async function readOrderBaseline(
@@ -690,6 +1024,15 @@ export async function readOrderBaseline(
           : null,
       passengerHash: hash(JSON.stringify(rec.passenger ?? null)),
       holdStatus: String(rec.reservationHoldStatus ?? ""),
+      holdId:
+        typeof rec.reservationHoldId === "string"
+          ? rec.reservationHoldId
+          : null,
+      holdExpiresAt:
+        typeof rec.reservationHoldExpiresAt === "string"
+          ? rec.reservationHoldExpiresAt
+          : null,
+      orderSnapshot: extractOrderImmutableSnapshot(rec),
       jobs: jobs.length,
       assignments: assignments.length,
       tasks: tasks.length,
@@ -703,7 +1046,9 @@ export async function readScheduledBooking(
   run: VoiceAudioDatabaseRun,
   fixture: VoiceAudioFixture,
   input: {
-    slot: Slot;
+    channel?: string;
+    presented?: string;
+    slot?: Slot;
     presentation: Presentation;
     hangup: {
       voiceSessionId: string;
@@ -715,16 +1060,119 @@ export async function readScheduledBooking(
     dispatchExpectation: "immediate_offer" | "deferred_hold";
   },
 ) {
-  const { slot, expectedPickupAt, dispatchExpectation } = input;
-  if (
-    !slot.confirmation_id ||
-    !slot.intent_id ||
-    !slot.proposal_ref ||
-    !slot.operation_ref ||
-    !slot.order_id
-  )
-    throw Error("missing_booking");
+  const { presentation, expectedPickupAt, dispatchExpectation, hangup } = input;
+  if (!presentation?.proposal) throw Error("missing_presentation");
   return withRepeatableReadOnly(run, async (tx) => {
+    const slot = input.channel
+      ? await readSlotInExecutor(tx, fixture, input.channel, input.presented, {
+          purpose: "create_booking",
+        })
+      : input.slot;
+    if (
+      !slot ||
+      !slot.confirmation_id ||
+      !slot.intent_id ||
+      !slot.proposal_ref ||
+      !slot.operation_ref ||
+      !slot.order_id ||
+      slot.effect !== "create_booking" ||
+      slot.timing !== "scheduled" ||
+      slot.route_matches !== true ||
+      slot.state !== "consumed" ||
+      slot.decision !== "confirm" ||
+      slot.proposal_status !== "consumed" ||
+      slot.receipt_status !== "succeeded"
+    )
+      throw Error("missing_booking");
+    const { rows: proposals } = await tx.query<PersistedProposalRow>(
+      `SELECT ${PROPOSAL_COLUMNS} FROM voice.proposal WHERE proposal_ref = $1`,
+      [slot.proposal_ref],
+    );
+    const [proposal] = proposals;
+    if (
+      !proposal ||
+      proposals.length !== 1 ||
+      proposal.status !== "consumed" ||
+      proposal.effect !== "create_booking" ||
+      proposal.confirmation_purpose !== "create_booking" ||
+      proposal.voice_session_id !== slot.voice_session_id ||
+      proposal.intent_id !== slot.intent_id ||
+      proposal.operation_ref !== slot.operation_ref
+    )
+      throw Error("proposal_state_mismatch");
+    const { rows: confirmations } = await tx.query<PersistedConfirmationRow>(
+      `SELECT ${CONFIRMATION_COLUMNS} FROM voice.confirmation WHERE confirmation_id = $1`,
+      [slot.confirmation_id],
+    );
+    const [confirmation] = confirmations;
+    if (
+      !confirmation ||
+      confirmations.length !== 1 ||
+      confirmation.confirmation_id !== slot.confirmation_id ||
+      confirmation.voice_session_id !== slot.voice_session_id ||
+      confirmation.intent_id !== slot.intent_id ||
+      confirmation.proposal_id !== proposal.proposal_id ||
+      confirmation.action !== "create_booking" ||
+      confirmation.confirmation_purpose !== "create_booking" ||
+      confirmation.confirmation_method !== "speech_llm" ||
+      confirmation.snapshot_hash !== proposal.payload_hash ||
+      confirmation.state !== "consumed" ||
+      confirmation.decision !== "confirm" ||
+      !confirmation.confirmed_at
+    )
+      throw Error("confirmation_state_mismatch");
+    assertMatchesPresentation(proposal, confirmation, presentation);
+    const { rows: intents } = await tx.query<{
+      intent_id: string;
+      status: string;
+      action: string;
+      effect: string;
+      operation_ref: string;
+      task_ref: string;
+      bound_order_id: string | null;
+      target_resource_ref: string | null;
+    }>(
+      `SELECT intent_id, status, action, effect, operation_ref, task_ref, bound_order_id, target_resource_ref
+         FROM voice.intent WHERE intent_id = $1`,
+      [slot.intent_id],
+    );
+    const [intent] = intents;
+    if (
+      !intent ||
+      intents.length !== 1 ||
+      intent.status !== "committed" ||
+      intent.action !== "create_owned_order" ||
+      intent.effect !== "create_booking" ||
+      intent.operation_ref !== slot.operation_ref ||
+      intent.task_ref !== proposal.task_ref ||
+      intent.bound_order_id !== slot.order_id ||
+      intent.target_resource_ref !== slot.order_id
+    )
+      throw Error("intent_state_mismatch");
+    const { rows: receipts } = await tx.query<{
+      status: string;
+      order_id: string | null;
+      call_id: string;
+    }>(
+      `SELECT status, order_id, call_id FROM voice.command_receipt
+        WHERE intent_id = $1 AND action = 'create_owned_order'`,
+      [slot.intent_id],
+    );
+    const [receipt] = receipts;
+    if (
+      !receipt ||
+      receipts.length !== 1 ||
+      receipt.status !== "succeeded" ||
+      receipt.order_id !== slot.order_id ||
+      receipt.call_id !== presentation.callId
+    )
+      throw Error("booking_receipt_mismatch");
+    const { rows: crmRows } = await tx.query<{ caller_phone: string | null }>(
+      `SELECT nullif(record->>'callerPhone', '') AS caller_phone
+         FROM crm.phase1_call_sessions WHERE call_id = $1`,
+      [slot.call_id],
+    );
+    const callerPhone = crmRows[0]?.caller_phone ?? null;
     const { rows: orders } = await tx.query<OrderRow>(
       `SELECT order_id, status, record FROM ops.phase1_owned_orders WHERE order_id = $1`,
       [slot.order_id],
@@ -732,34 +1180,148 @@ export async function readScheduledBooking(
     const [order] = orders;
     if (!order || orders.length !== 1) throw Error("missing_order");
     const rec = order.record;
-    const qualification = (rec.bookingQualification ?? {}) as Record<
-      string,
-      unknown
-    >;
+    const bookingActor = asRecord(rec.bookingActor);
+    if (
+      rec.callId !== presentation.callId ||
+      rec.voiceIntentId !== slot.intent_id ||
+      rec.customerConfirmationId !== slot.confirmation_id ||
+      rec.brandId !== fixture.brandId ||
+      rec.resourceScopeId !== fixture.scopeId ||
+      bookingActor.type !== "voice_agent" ||
+      bookingActor.voiceSessionId !== slot.voice_session_id ||
+      bookingActor.principalId !== presentation.principalId
+    )
+      throw Error("scheduled_booking_mismatch");
+    const payload = asRecord(proposal.payload);
+    const req = asRecord(rec.bookingRequirements);
+    const qualification = asRecord(rec.bookingQualification);
     const orderVersion = Number(rec.aggregateVersion ?? 0);
+    const expectedWindowEnd = new Date(
+      Date.parse(expectedPickupAt) + 30 * 60_000,
+    ).toISOString();
+    const payloadTiming = asRecord(payload.timing);
+    const payloadPickupAt = String(
+      payloadTiming.pickup_at ?? payloadTiming.pickupAt ?? "",
+    );
     if (
       rec.timingMode !== "scheduled" ||
       rec.dispatchSemantics !== "reservation" ||
       rec.serviceProductCode !== "taxi_reservation" ||
-      rec.brandId !== fixture.brandId ||
-      rec.resourceScopeId !== fixture.scopeId ||
+      rec.runtimeProfileCode !== "ordinary_taxi" ||
+      qualification.runtimeProfileCode !== "ordinary_taxi" ||
+      qualification.serviceProductCode !== "taxi_reservation" ||
+      qualification.timingMode !== "scheduled" ||
+      qualification.timeZone !== "Asia/Taipei" ||
+      qualification.resourceScopeId !== fixture.scopeId ||
+      payloadTiming.mode !== "scheduled" ||
+      !matchesTaipeiSlot(payloadPickupAt, expectedPickupAt) ||
       !matchesTaipeiSlot(String(rec.reservationWindowStart ?? ""), expectedPickupAt) ||
       !matchesTaipeiSlot(String(qualification.requestedAt ?? ""), expectedPickupAt) ||
+      !matchesTaipeiSlot(String(rec.reservationWindowEnd ?? ""), expectedWindowEnd) ||
       orderVersion < 1
     )
       throw Error("scheduled_booking_mismatch");
-    const hold = assertHoldForDispatchExpectation(
-      rec,
-      expectedPickupAt,
-      dispatchExpectation,
-    );
+    // Proposal <-> Requirements <-> Order consistency
+    const expectedPassengerCount = payload.passengerCount ?? 1;
+    const expectedLuggageCount = payload.luggageCount ?? 0;
+    const expectedLuggageSize = payload.luggageSize ?? "standard";
+    const expectedCapabilities = payload.requiredCapabilities ?? [];
+    const expectedNotes =
+      typeof payload.passengerInstructions === "string"
+        ? payload.passengerInstructions
+        : typeof payload.pickupNotes === "string"
+          ? payload.pickupNotes
+          : null;
+    const scopeVersion = Number(qualification.scopeVersion ?? 0);
+    const validationReference = String(req.validationReference ?? "");
+    const bookerContact = asRecord(req.bookerContact);
+    const passengerContact = asRecord(req.passengerContact);
+    if (
+      req.passengerCount !== expectedPassengerCount ||
+      req.luggageCount !== expectedLuggageCount ||
+      rec.luggageCount !== expectedLuggageCount ||
+      req.luggageSize !== expectedLuggageSize ||
+      !isDeepStrictEqual(req.requiredCapabilities, expectedCapabilities) ||
+      req.driverContactRole !== "passenger" ||
+      (rec.notes ?? null) !== expectedNotes ||
+      !Number.isSafeInteger(scopeVersion) ||
+      scopeVersion <= 0 ||
+      proposal.policy_version !== `scope-v${scopeVersion}` ||
+      !isDeepStrictEqual(payload.qualificationScope, {
+        resourceScopeId: qualification.resourceScopeId,
+        scopeVersion,
+      }) ||
+      validationReference === proposal.proposal_ref ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+        validationReference,
+      ) ||
+      (presentation.catalog &&
+        req.policyVersion !==
+          `voice-v1:${scopeVersion}:${presentation.catalog.runtimePolicyUpdatedAt}:${presentation.catalog.serviceProductUpdatedAt}`) ||
+      (callerPhone &&
+        (passengerContact.phone !== callerPhone ||
+          bookerContact.phone !== callerPhone ||
+          !isDeepStrictEqual(rec.passenger, req.passengerContact)))
+    )
+      throw Error("booking_requirements_mismatch");
+    // Proposal <-> Qualification <-> Order location & service area consistency
+    const locRefs = proposal.location_evidence_refs;
+    const qualPickup = asRecord(qualification.pickup);
+    const qualDropoff = asRecord(qualification.dropoff);
+    const qualPickupAddr = asRecord(qualPickup.address);
+    const qualDropoffAddr = asRecord(qualDropoff.address);
+    const serviceArea = asRecord(qualification.serviceArea);
+    const stops = Array.isArray(serviceArea.stops) ? serviceArea.stops : [];
+    const expectedCodes = [fixture.areaCode];
+    if (
+      !Array.isArray(locRefs) ||
+      locRefs.length !== 2 ||
+      !locRefs.every((r) => typeof r === "string" && r.trim().length > 0) ||
+      locRefs[0] === locRefs[1] ||
+      qualPickup.locationRef !== locRefs[0] ||
+      qualDropoff.locationRef !== locRefs[1] ||
+      qualPickup.operationalStatus !== "eligible" ||
+      qualDropoff.operationalStatus !== "eligible" ||
+      !isDeepStrictEqual(qualPickup, payload.pickupLocation) ||
+      !isDeepStrictEqual(qualDropoff, payload.dropoffLocation) ||
+      !isDeepStrictEqual(rec.pickup, qualPickup.address) ||
+      !isDeepStrictEqual(rec.dropoff, qualDropoff.address) ||
+      serviceArea.serviceProductType !== "taxi_reservation" ||
+      !isDeepStrictEqual(serviceArea.serviceAreaCodes, expectedCodes) ||
+      stops.length !== 2
+    )
+      throw Error("booking_qualification_mismatch");
+    for (const [idx, kind, addr] of [
+      [0, "pickup", qualPickupAddr],
+      [1, "dropoff", qualDropoffAddr],
+    ] as const) {
+      const stop = asRecord(stops[idx]);
+      if (
+        stop.kind !== kind ||
+        !isDeepStrictEqual(stop.location, { lat: addr.lat, lng: addr.lng }) ||
+        !isDeepStrictEqual(stop.serviceAreaCodes, expectedCodes)
+      )
+        throw Error("booking_qualification_mismatch");
+    }
     const { jobs, assignments, tasks } = await readDispatchSummary(
       tx,
       order.order_id,
     );
+    const hold = assertHoldForDispatchExpectation(
+      rec,
+      expectedPickupAt,
+      dispatchExpectation,
+      dispatchExpectation === "immediate_offer"
+        ? { releasedAt: String(assignments[0]?.record?.createdAt ?? "") }
+        : {},
+    );
+    const expectedRecordingId = hash(
+      JSON.stringify([hangup.voiceSessionId, hangup.pbxCarrierLegId]),
+    );
     const recordingBound =
-      typeof rec.recordingId === "string" &&
-      typeof rec.recordingEvidenceRef === "string";
+      rec.recordingId === expectedRecordingId &&
+      typeof rec.recordingEvidenceRef === "string" &&
+      rec.recordingEvidenceRef.trim().length > 0;
     if (!recordingBound) throw Error("recording_unbound");
     if (dispatchExpectation === "immediate_offer") {
       const [job] = jobs;
@@ -772,26 +1334,29 @@ export async function readScheduledBooking(
         tasks.length !== 1 ||
         job?.status !== "assigned" ||
         assignment?.status !== "assigned" ||
-        task?.status !== "pending_acceptance"
+        task?.status !== "pending_acceptance" ||
+        assignment.dispatch_job_id !== job.dispatch_job_id ||
+        task.dispatch_job_id !== job.dispatch_job_id ||
+        task.assignment_id !== assignment.assignment_id ||
+        assignment.task_id !== task.task_id
       )
         throw Error("dispatch_link");
-      const assignmentMatches = matchesTaipeiSlot(
-        String(
-          ((assignment.record.bookingQualification ?? {}) as Record<
-            string,
-            unknown
-          >).requestedAt ?? "",
-        ),
-        expectedPickupAt,
+      const orderQualNorm = normalizeQualificationForCompare(qualification);
+      const assignmentQualNorm = normalizeQualificationForCompare(
+        assignment.record.bookingQualification,
       );
-      const taskMatches = matchesTaipeiSlot(
-        String(
-          ((task.record.bookingQualification ?? {}) as Record<string, unknown>)
-            .requestedAt ?? "",
-        ),
-        expectedPickupAt,
+      const taskQualNorm = normalizeQualificationForCompare(
+        task.record.bookingQualification,
       );
-      if (!assignmentMatches || !taskMatches)
+      if (
+        !orderQualNorm ||
+        assignment.record.serviceProductCode !== rec.serviceProductCode ||
+        task.record.serviceProductCode !== rec.serviceProductCode ||
+        !isDeepStrictEqual(assignmentQualNorm, orderQualNorm) ||
+        !isDeepStrictEqual(taskQualNorm, orderQualNorm) ||
+        !isDeepStrictEqual(assignment.record.bookingRequirements, req) ||
+        !isDeepStrictEqual(task.record.bookingRequirements, req)
+      )
         throw Error("dispatch_qualification_mismatch");
     } else if (assignments.some((a) => a.status === "assigned")) {
       throw Error("unexpected_immediate_offer");
@@ -819,7 +1384,9 @@ export async function readScheduledBooking(
       assignment_status: assignments[0]?.status ?? null,
       task_status: tasks[0]?.status ?? null,
       recording_bound: recordingBound,
-      snapshot_sha256: hash(JSON.stringify({ order_id: order.order_id, orderVersion, hold })),
+      snapshot_sha256: hash(
+        JSON.stringify({ order_id: order.order_id, orderVersion, hold }),
+      ),
     };
     return {
       summary,
@@ -830,6 +1397,9 @@ export async function readScheduledBooking(
       taskId: tasks[0]?.task_id ?? null,
       pickupAt: String(rec.reservationWindowStart),
       passengerHash: hash(JSON.stringify(rec.passenger ?? null)),
+      holdId: String(rec.reservationHoldId),
+      holdExpiresAt: String(rec.reservationHoldExpiresAt),
+      orderSnapshot: extractOrderImmutableSnapshot(rec),
     };
   });
 }
@@ -838,27 +1408,40 @@ export async function readChangedBooking(
   run: VoiceAudioDatabaseRun,
   fixture: VoiceAudioFixture,
   input: {
-    slot: Slot;
+    channel?: string;
+    presented?: string;
+    slot?: Slot;
+    presentation?: Presentation;
     previousOrderId: string;
     previousOrderVersion: number;
     previousProposalRef: string;
+    previousHold?: { holdId: string; holdExpiresAt: string };
+    previousOrder?: OrderImmutableSnapshot;
     expectedPickupAt: string;
     dispatchExpectation: "immediate_offer" | "deferred_hold";
     requireCrossCallGrant: boolean;
   },
 ) {
   const {
-    slot,
+    presentation,
     previousOrderId,
     previousOrderVersion,
     previousProposalRef,
+    previousHold,
+    previousOrder,
     expectedPickupAt,
     dispatchExpectation,
     requireCrossCallGrant,
   } = input;
-  if (!slot.confirmation_id || !slot.proposal_ref || !slot.intent_id)
-    throw Error("missing_change");
   return withRepeatableReadOnly(run, async (tx) => {
+    const slot = input.channel
+      ? await readSlotInExecutor(tx, fixture, input.channel, input.presented, {
+          purpose: "change_booking",
+          orderId: previousOrderId,
+        })
+      : input.slot;
+    if (!slot || !slot.confirmation_id || !slot.proposal_ref || !slot.intent_id)
+      throw Error("missing_change");
     const grant = requireCrossCallGrant
       ? await requireCrossCallIdentityGrant(
           tx,
@@ -866,24 +1449,53 @@ export async function readChangedBooking(
           previousOrderId,
         )
       : null;
-    const { rows: oldProposals } = await tx.query<{ status: string }>(
-      `SELECT status FROM voice.proposal WHERE proposal_ref = $1`,
-      [previousProposalRef],
-    );
-    const { rows: newProposals } = await tx.query<{
+    const { rows: oldProposals } = await tx.query<{
       status: string;
       payload: Record<string, unknown>;
-    }>(
-      `SELECT status, payload FROM voice.proposal WHERE proposal_ref = $1`,
+    }>(`SELECT status, payload FROM voice.proposal WHERE proposal_ref = $1`, [
+      previousProposalRef,
+    ]);
+    const { rows: newProposals } = await tx.query<PersistedProposalRow>(
+      `SELECT ${PROPOSAL_COLUMNS} FROM voice.proposal WHERE proposal_ref = $1`,
       [slot.proposal_ref],
     );
+    const [oldProposal] = oldProposals;
+    const [newProposal] = newProposals;
     if (
-      oldProposals[0]?.status !== "consumed" ||
-      newProposals[0]?.status !== "consumed" ||
-      Number(newProposals[0]?.payload?.expectedAggregateVersion ?? -1) !==
+      !oldProposal ||
+      oldProposal.status !== "consumed" ||
+      !newProposal ||
+      newProposal.status !== "consumed" ||
+      newProposal.effect !== "change_booking" ||
+      newProposal.confirmation_purpose !== "change_booking" ||
+      Number(newProposal.payload?.expectedAggregateVersion ?? -1) !==
         previousOrderVersion
     )
       throw Error("proposal_state_mismatch");
+    if (
+      !isB03TimingOnlyChangeProposal(newProposal.payload, {
+        orderId: previousOrderId,
+        expectedOrderVersion: previousOrderVersion,
+        expectedPickupAt,
+      }) ||
+      (Array.isArray(newProposal.location_evidence_refs) &&
+        newProposal.location_evidence_refs.length > 0)
+    )
+      throw Error("change_not_timing_only");
+    const { rows: confirmations } = await tx.query<PersistedConfirmationRow>(
+      `SELECT ${CONFIRMATION_COLUMNS} FROM voice.confirmation WHERE confirmation_id = $1`,
+      [slot.confirmation_id],
+    );
+    const [confirmation] = confirmations;
+    if (
+      !confirmation ||
+      confirmation.state !== "consumed" ||
+      confirmation.decision !== "confirm" ||
+      confirmation.snapshot_hash !== newProposal.payload_hash
+    )
+      throw Error("confirmation_state_mismatch");
+    if (presentation)
+      assertMatchesPresentation(newProposal, confirmation, presentation);
     const { rows: receipts } = await tx.query<{
       status: string;
       order_id: string | null;
@@ -906,10 +1518,8 @@ export async function readChangedBooking(
     const [order] = orders;
     if (!order || orders.length !== 1) throw Error("missing_order");
     const rec = order.record;
-    const qualification = (rec.bookingQualification ?? {}) as Record<
-      string,
-      unknown
-    >;
+    const qualification = asRecord(rec.bookingQualification);
+    const req = asRecord(rec.bookingRequirements);
     const orderVersion = Number(rec.aggregateVersion ?? 0);
     if (
       rec.brandId !== fixture.brandId ||
@@ -919,11 +1529,54 @@ export async function readChangedBooking(
       !matchesTaipeiSlot(String(qualification.requestedAt ?? ""), expectedPickupAt)
     )
       throw Error("change_booking_mismatch");
-    const hold = assertHoldForDispatchExpectation(
-      rec,
-      expectedPickupAt,
-      dispatchExpectation,
-    );
+    // Enforce that non-timing order fields remain unchanged.
+    const currentSnap = extractOrderImmutableSnapshot(rec);
+    if (previousOrder) {
+      if (!isDeepStrictEqual(currentSnap, previousOrder))
+        throw Error("change_mutated_non_timing_field");
+    } else {
+      const oldPayload = asRecord(oldProposal.payload);
+      const expectedPax = oldPayload.passengerCount ?? 1;
+      const expectedLuggage = oldPayload.luggageCount ?? 0;
+      const expectedLuggageSize = oldPayload.luggageSize ?? "standard";
+      const expectedCaps = oldPayload.requiredCapabilities ?? [];
+      const expectedNotes =
+        typeof oldPayload.passengerInstructions === "string"
+          ? oldPayload.passengerInstructions
+          : typeof oldPayload.pickupNotes === "string"
+            ? oldPayload.pickupNotes
+            : null;
+      if (
+        (req.passengerCount !== undefined &&
+          req.passengerCount !== expectedPax) ||
+        (req.luggageCount !== undefined &&
+          req.luggageCount !== expectedLuggage) ||
+        (rec.luggageCount !== undefined &&
+          rec.luggageCount !== expectedLuggage) ||
+        (req.luggageSize !== undefined &&
+          req.luggageSize !== expectedLuggageSize) ||
+        (req.requiredCapabilities !== undefined &&
+          !isDeepStrictEqual(req.requiredCapabilities, expectedCaps)) ||
+        (rec.notes ?? null) !== expectedNotes
+      )
+        throw Error("change_mutated_non_timing_field");
+      if (
+        oldPayload.pickupLocation &&
+        !isDeepStrictEqual(
+          currentSnap.pickup,
+          asRecord(oldPayload.pickupLocation).address,
+        )
+      )
+        throw Error("change_mutated_non_timing_field");
+      if (
+        oldPayload.dropoffLocation &&
+        !isDeepStrictEqual(
+          currentSnap.dropoff,
+          asRecord(oldPayload.dropoffLocation).address,
+        )
+      )
+        throw Error("change_mutated_non_timing_field");
+    }
     const { jobs, assignments, tasks } = await readDispatchSummary(
       tx,
       previousOrderId,
@@ -939,23 +1592,35 @@ export async function readChangedBooking(
       (activeAssignments.length !== 1 || activeTasks.length !== 1)
     )
       throw Error("dispatch_link");
-    const assignmentMatches = activeAssignments.every((a) =>
-      matchesTaipeiSlot(
-        String(
-          ((a.record.bookingQualification ?? {}) as Record<string, unknown>)
-            .requestedAt ?? "",
-        ),
-        expectedPickupAt,
-      ),
+    const hold = assertHoldForDispatchExpectation(
+      rec,
+      expectedPickupAt,
+      dispatchExpectation,
+      {
+        releasedAt:
+          dispatchExpectation === "immediate_offer"
+            ? String(activeAssignments[0]?.record?.createdAt ?? "")
+            : undefined,
+        previousHold,
+      },
     );
-    const taskMatches = activeTasks.every((t) =>
-      matchesTaipeiSlot(
-        String(
-          ((t.record.bookingQualification ?? {}) as Record<string, unknown>)
-            .requestedAt ?? "",
-        ),
-        expectedPickupAt,
-      ),
+    const assignmentMatches = activeAssignments.every(
+      (a) =>
+        matchesTaipeiSlot(
+          String(asRecord(a.record.bookingQualification).requestedAt ?? ""),
+          expectedPickupAt,
+        ) &&
+        (a.record.bookingRequirements === undefined ||
+          isDeepStrictEqual(a.record.bookingRequirements, req)),
+    );
+    const taskMatches = activeTasks.every(
+      (t) =>
+        matchesTaipeiSlot(
+          String(asRecord(t.record.bookingQualification).requestedAt ?? ""),
+          expectedPickupAt,
+        ) &&
+        (t.record.bookingRequirements === undefined ||
+          isDeepStrictEqual(t.record.bookingRequirements, req)),
     );
     if (!assignmentMatches || !taskMatches)
       throw Error("dispatch_qualification_stale");
@@ -980,7 +1645,9 @@ export async function readChangedBooking(
       assignments: assignments.length,
       tasks: tasks.length,
       cross_call_grant: grant,
-      snapshot_sha256: hash(JSON.stringify({ previousOrderId, orderVersion, hold })),
+      snapshot_sha256: hash(
+        JSON.stringify({ previousOrderId, orderVersion, hold }),
+      ),
     };
     return {
       summary,
@@ -989,6 +1656,9 @@ export async function readChangedBooking(
       proposalRef: slot.proposal_ref!,
       pickupAt: String(rec.reservationWindowStart),
       passengerHash: hash(JSON.stringify(rec.passenger ?? null)),
+      holdId: String(rec.reservationHoldId),
+      holdExpiresAt: String(rec.reservationHoldExpiresAt),
+      orderSnapshot: currentSnap,
     };
   });
 }
@@ -1021,6 +1691,13 @@ export async function readCancelPreviewSnapshot(
     );
     const [proposal] = proposals;
     if (!proposal || proposal.status === "consumed")
+      throw Error("preview_proposal_invalid");
+    if (
+      proposal.payload?.bookingRef !== input.orderId ||
+      (proposal.payload?.expectedAggregateVersion !== undefined &&
+        Number(proposal.payload.expectedAggregateVersion) !==
+          input.expectedOrderVersion)
+    )
       throw Error("preview_proposal_invalid");
     const { rows: confirmations } = await tx.query<{ count: number }>(
       `SELECT count(*)::int AS count FROM voice.confirmation
@@ -1071,17 +1748,30 @@ export async function readCancelledBooking(
   run: VoiceAudioDatabaseRun,
   fixture: VoiceAudioFixture,
   input: {
-    slot: Slot;
+    channel?: string;
+    presented?: string;
+    slot?: Slot;
+    presentation?: Presentation;
     previousOrderId: string;
     previousOrderVersion: number;
     requireCrossCallGrant: boolean;
   },
 ) {
-  const { slot, previousOrderId, previousOrderVersion, requireCrossCallGrant } =
-    input;
-  if (!slot.confirmation_id || !slot.proposal_ref || !slot.intent_id)
-    throw Error("missing_cancel");
+  const {
+    presentation,
+    previousOrderId,
+    previousOrderVersion,
+    requireCrossCallGrant,
+  } = input;
   return withRepeatableReadOnly(run, async (tx) => {
+    const slot = input.channel
+      ? await readSlotInExecutor(tx, fixture, input.channel, input.presented, {
+          purpose: "cancel_booking",
+          orderId: previousOrderId,
+        })
+      : input.slot;
+    if (!slot || !slot.confirmation_id || !slot.proposal_ref || !slot.intent_id)
+      throw Error("missing_cancel");
     const grant = requireCrossCallGrant
       ? await requireCrossCallIdentityGrant(
           tx,
@@ -1089,21 +1779,36 @@ export async function readCancelledBooking(
           previousOrderId,
         )
       : null;
-    const { rows: proposals } = await tx.query<{
-      status: string;
-      policy_version: string;
-      amount_minor: number | null;
-      currency: string | null;
-      amount_basis: string | null;
-      payload: Record<string, unknown>;
-    }>(
-      `SELECT status, policy_version, amount_minor, currency, amount_basis, payload
-         FROM voice.proposal WHERE proposal_ref = $1`,
+    const { rows: proposals } = await tx.query<PersistedProposalRow>(
+      `SELECT ${PROPOSAL_COLUMNS} FROM voice.proposal WHERE proposal_ref = $1`,
       [slot.proposal_ref],
     );
     const [proposal] = proposals;
-    if (!proposal || proposal.status !== "consumed")
+    if (
+      !proposal ||
+      proposal.status !== "consumed" ||
+      proposal.effect !== "cancel_booking" ||
+      proposal.confirmation_purpose !== "cancel_booking" ||
+      proposal.payload?.bookingRef !== previousOrderId ||
+      (proposal.payload?.expectedAggregateVersion !== undefined &&
+        Number(proposal.payload.expectedAggregateVersion) !==
+          previousOrderVersion)
+    )
       throw Error("cancel_proposal_mismatch");
+    const { rows: confirmations } = await tx.query<PersistedConfirmationRow>(
+      `SELECT ${CONFIRMATION_COLUMNS} FROM voice.confirmation WHERE confirmation_id = $1`,
+      [slot.confirmation_id],
+    );
+    const [confirmation] = confirmations;
+    if (
+      !confirmation ||
+      confirmation.state !== "consumed" ||
+      confirmation.decision !== "confirm" ||
+      confirmation.snapshot_hash !== proposal.payload_hash
+    )
+      throw Error("confirmation_state_mismatch");
+    if (presentation)
+      assertMatchesPresentation(proposal, confirmation, presentation);
     const { rows: receipts } = await tx.query<{
       status: string;
       order_id: string | null;
@@ -1159,7 +1864,9 @@ export async function readCancelledBooking(
       tasks: tasks.length,
       ...fee,
       cross_call_grant: grant,
-      snapshot_sha256: hash(JSON.stringify({ previousOrderId, orderVersion, status: order.status })),
+      snapshot_sha256: hash(
+        JSON.stringify({ previousOrderId, orderVersion, status: order.status }),
+      ),
     };
     return {
       summary,

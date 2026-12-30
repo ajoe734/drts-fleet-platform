@@ -55,12 +55,9 @@ const keywords = {
   repeat: /完整.*[資资]料/,
   pardon: /[沒没][聽听][清清]楚/,
   b02_request: /明天.*(六[點点]半|6[點点]半|6:30).*[計计]程[車车]/,
-  b02_timing: /明天.*(六[點点]半|6[點点]半|6:30)/,
   b03_request: /(改|換|换).*(九[點点]|9[點点]|9:00)/,
-  b03_timing: /(改|換|换).*(九[點点]|9[點点]|9:00)/,
   c01_request:
     /先.*[問问].*取消.*(多少[錢钱]|費用|费用)|取消.*(多少[錢钱]|費用|费用).*先不/,
-  b04_cancel: /(正式)?取消.*([預预][約约]|明天|九[點点]|改期)/,
   phone: /(手[機机]|號[碼码]|号码|簡訊|短信|驗[證证]|验证)/,
 };
 
@@ -357,7 +354,7 @@ export function createOtpSynthesizer(python = interpreter) {
 export async function synthesizeConfirmAlternates(cut, { say, hear }) {
   const specs = [
     ["confirm_reask_1", callerVoices.A, 0.85],
-    ["confirm_reask_2", callerVoices.B, 1.0],
+    ["confirm_reask_2", callerVoices.A, 0.92],
   ];
   const alternates = new Map();
   const text = phrases.confirm;

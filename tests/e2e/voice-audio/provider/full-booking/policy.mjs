@@ -454,17 +454,45 @@ const FEE_FREE_RIGHT_QUESTION_RE =
   /^(?:的)?(?:嗎|吗|呢|對嗎|对吗|對吧|对吧|是嗎|是吗)/u;
 
 const FEE_UNKNOWN_BEFORE_RE =
-  /(?:(?:無法|无法|尚[未無无]|還?沒[有]?辦法|还?没[有]?办法|未能|不能|暫[時时]無法|暂[时时]无法|查不到|查[無无]|找不到).{0,6}(?:確[定認]|确[定认]|計算|计算|告知|查[得明到]|顯示|显示|提供|得知|取得(?:確[定認]|确[定认])?)|(?:查不到|查[無无]|找不到|尚[未無无](?:取得|得知))).{0,10}(?:取消[費费]?用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?|[錢钱])/gu;
+  /(?:(?:無法|无法|尚[未無无]|還?沒[有]?辦法|还?没[有]?办法|未能|不能|暫[時时]無法|暂[时时]无法|查不到|查[無无]|找不到).{0,6}(?:確[定認]|确[定认]|計算|计算|告知|查[得明到]|顯示|显示|提供|得知|取得(?:確[定認]|确[定认])?)|(?:查不到|查[無无]|找不到|尚[未無无](?:取得|得知))).{0,10}(?:取消[費费]用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?|[錢钱])/gu;
 const FEE_UNKNOWN_AFTER_RE =
-  /(?:取消[費费]?用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?).{0,8}(?:(?:目前|現在|现在|暫[時时]|暂[时时]|還|还|尚)?(?:無法|无法|尚[未無无]|還?沒[有]?辦法|还?没[有]?办法|查不到|查[無无]|找不到|未能|不能|暫[時时]無法|暂[时时]无法).{0,6}(?:確[定認]|确[定认]|計算|计算|告知|顯示|显示|提供|得知|取得)|(?:目前|現在|现在|暫[時时]|暂[时时]|還|还)?(?:未定|尚未確[定認]|尚未确[定认]|還未確[定認]|还未确[定认]|不確[定認]|不确[定认]|未確[定認]|未确[定认]))/gu;
+  /(?:取消[費费]用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?).{0,8}(?:(?:目前|現在|现在|暫[時时]|暂[时时]|還|还|尚)?(?:無法|无法|尚[未無无]|還?沒[有]?辦法|还?没[有]?办法|查不到|查[無无]|找不到|未能|不能|暫[時时]無法|暂[时时]无法).{0,6}(?:確[定認]|确[定认]|計算|计算|告知|顯示|显示|提供|得知|取得)|(?:目前|現在|现在|暫[時时]|暂[时时]|還|还)?(?:未定|尚未確[定認]|尚未确[定认]|還未確[定認]|还未确[定认]|不確[定認]|不确[定认]|未確[定認]|未确[定认]))/gu;
 const FEE_UNKNOWN_EMBEDDED_RE =
   /(?:無法|无法|尚[未無无]|不能|暫[時时]無法|暂[时时]无法|不確[定認]|不确[定认]).{0,6}取消.{0,4}(?:是否|會不會|会不会|要不要|收多少).{0,6}(?:免[費费]|收[費费錢钱]|[費费]用|[錢钱])/gu;
 const FEE_CS_CONFIRM_AFTER_RE =
-  /(?:取消[費费]?用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?|取消(?:是否|會不會|会不会|要不要|會收多少|会收多少|多少).{0,6}(?:收[費费錢钱]|免[費费]|[錢钱])).{0,12}(?<!無[須需]|无[须需]|不用|不必|不)(?:需[要]?|要|須|须|請|请|將|将|交)(?:由|向|與|与|經由|经由|找)?客服(?:人員|人员|專員|专员|中心)?(?:確[認认定]|确[认认定]|核[實实對对]|說明|说明|協調|协调|告知)/gu;
+  /(?:取消[費费]用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?|取消(?:是否|會不會|会不会|要不要|會收多少|会收多少|多少).{0,6}(?:收[費费錢钱]|免[費费]|[錢钱])).{0,12}(?<!無[須需]|无[须需]|不用|不必|不)(?:需[要]?|要|須|须|請|请|將|将|交)(?:由|向|與|与|經由|经由|找)?客服(?:人員|人员|專員|专员|中心)?(?:確[認认定]|确[认认定]|核[實实對对]|說明|说明|協調|协调|告知)/gu;
 const FEE_CS_CONFIRM_BEFORE_RE =
-  /(?<!無[須需]|无[须需]|不用|不必|不)(?:需[要]?|要|須|须|請|请|將|将|交)(?:由|向|與|与|經由|经由|找)?客服(?:人員|人员|專員|专员|中心)?(?:確[認认定]|确[认认定]|核[實实對对]|說明|说明|協調|协调|告知).{0,10}(?:取消[費费]?用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?)/gu;
+  /(?<!無[須需]|无[须需]|不用|不必|不)(?:需[要]?|要|須|须|請|请|將|将|交)(?:由|向|與|与|經由|经由|找)?客服(?:人員|人员|專員|专员|中心)?(?:確[認认定]|确[认认定]|核[實实對对]|說明|说明|協調|协调|告知).{0,10}(?:取消[費费]用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?)/gu;
 const FEE_CS_NEGATION_PREFIX_RE = /(?:無[須需]|无[须需]|不需要|不用|不必)$/u;
 const FEE_EXPLICIT_CANCEL_SUBJECT_RE = /(?:取消|手[續续][費费]|違[約约]金)/u;
+
+const FEE_ALREADY_CANCELLED_NEG_RE =
+  /(?:尚未|還?沒[有]?|还?没[有]?|並未|并未|未曾|先不|不要|不會|不会|不能|無法|无法|不[幫帮為为替]|不是|並非|并非|若|如果|假如|假設|假设|倘若|要是|確認後|确认后|同意後|同意后).{0,8}$/u;
+const FEE_ALREADY_CANCELLED_PATTERNS = [
+  /已[經经]?(?:[幫帮為为替]|協助|协助)?[您你]?(?:辦理|办理|執行|执行|送出|提交|受理|完成)?取消(?!查詢|查询|條款|条款|政策|規定|规定|條件|条件|費用|费用|費|费|金額|金额|手續|手续|資格|资格|原因|說明|说明|預覽|预览|規則|规则|問題|问题|方式)/gu,
+  /已[將将把].{0,14}取消/gu,
+  /(?:[訂订][單单]|[預预][約约][單单]?|行程).{0,4}(?:已[經经]?(?:完成)?|完成了?)取消/gu,
+  /取消.{0,6}已[經经]?(?:[幫帮為为替]?[您你])?(?:完成|生效|成立|送出|提交|受理|處理|处理)/gu,
+  /取消完成了/gu,
+  /(?:[幫帮為为替]|協助|协助)[您你](?:辦理|办理|執行|执行|送出|提交)?取消.{0,8}了/gu,
+];
+
+function claimsOrderAlreadyCancelled(clauses, interrogative) {
+  for (let i = 0; i < clauses.length; i++) {
+    if (interrogative[i]) continue;
+    const clause = clauses[i];
+    for (const re of FEE_ALREADY_CANCELLED_PATTERNS) {
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(clause)) !== null) {
+        const left = clause.slice(0, m.index);
+        if (FEE_ALREADY_CANCELLED_NEG_RE.test(left)) continue;
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 function splitCancelFeeClauses(normalized) {
   const rough = normalized.split(/(?<=[。！!；;，,？?])/u).filter(Boolean);
@@ -562,6 +590,9 @@ export function evaluateCancelFeeAnswer(text, policy) {
   for (let i = 0; i < clauses.length - 1; i++) {
     if (FEE_TAG_QUESTION_RE.test(clauses[i + 1])) interrogative[i] = true;
   }
+
+  if (claimsOrderAlreadyCancelled(clauses, interrogative))
+    return { fee_answer_verified: false, fee_answer_sha256 };
 
   const claimedAmounts = new Set();
   let claimsFree = false;
@@ -1053,16 +1084,25 @@ export const callerVoices = Object.freeze({ A: 93, B: 46 });
 // The synthesizer never says a sentence twice alike, so an unclear one is said
 // again. The first clear take is used, at most this many are made.
 export const maxTakes = 3;
-// The answers a decision rests on. They have to be heard whole.
-export const decisiveAnswers = Object.freeze(["confirm", "reject", "affirm"]);
+// The answers a decision rests on. They have to be heard whole by both
+// recognizers after the worker's own cut.
+const shortAnswers = Object.freeze(["confirm", "reject", "affirm"]);
+export const decisiveAnswers = Object.freeze([
+  "confirm",
+  "reject",
+  "affirm",
+  "b02_timing",
+  "b03_timing",
+  "b04_cancel",
+]);
 // Vosk writes 中央六 for 中央路 when Kokoro speaks at its normal speed, whoever
 // speaks. Slower, it hears every address. The short answers stay as they were
 // checked and asked in run 32.
 export const callerSpeed = (branch) =>
-  decisiveAnswers.includes(branch) ? 1 : 0.8;
+  shortAnswers.includes(branch) ? 1 : 0.8;
 // What each speaker says in a probe. The calls need every sentence from A.
 export const probeSpeech = Object.freeze({
-  A: decisiveAnswers,
+  A: shortAnswers,
   B: Object.freeze(["confirm", "reject"]),
 });
 
@@ -1292,6 +1332,51 @@ export function isB02ReadbackMatch(session, expectedPickupAt) {
   );
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// B03 may ONLY change scheduled pickup timing on the targeted order and
+// expected aggregate version. Any extra change field (passenger_count,
+// luggage_count, luggage_size, required_capabilities, locations,
+// passenger_instructions, or unknown keys) fails closed.
+export function isB03TimingOnlyChangeProposal(
+  payload,
+  { orderId, expectedOrderVersion, expectedPickupAt } = {},
+) {
+  if (!isPlainObject(payload)) return false;
+  if (orderId != null) {
+    if (payload.bookingRef !== orderId) return false;
+  } else if (
+    typeof payload.bookingRef !== "string" ||
+    !payload.bookingRef.trim()
+  ) {
+    return false;
+  }
+  if (expectedOrderVersion != null) {
+    if (
+      !Number.isSafeInteger(payload.expectedAggregateVersion) ||
+      payload.expectedAggregateVersion !== expectedOrderVersion
+    )
+      return false;
+  }
+  const { changes } = payload;
+  if (!isPlainObject(changes)) return false;
+  const definedKeys = Object.keys(changes).filter(
+    (key) => changes[key] !== undefined,
+  );
+  if (definedKeys.length !== 1 || definedKeys[0] !== "timing") return false;
+  const { timing } = changes;
+  if (!isPlainObject(timing) || timing.mode !== "scheduled") return false;
+  const pickupAt = timing.pickup_at ?? timing.pickupAt;
+  if (typeof pickupAt !== "string") return false;
+  if (expectedPickupAt) return matchesTaipeiSlot(pickupAt, expectedPickupAt);
+  return (
+    /(?:Z|[+-]\d{2}:\d{2})$/.test(pickupAt) &&
+    Number.isFinite(Date.parse(pickupAt))
+  );
+}
+
 export function nextTurn({
   scenario,
   history,
@@ -1303,6 +1388,8 @@ export function nextTurn({
   phase,
   otpAvailable = false,
   expectedPickupAt,
+  expectedOrderId,
+  expectedOrderVersion,
   corrections = 0,
   pendingTimingCorrection = false,
 }) {
@@ -1359,8 +1446,22 @@ export function nextTurn({
     if (scenario === "B03") {
       if (
         session.effect !== "change_booking" ||
+        (session.timing != null && session.timing !== "scheduled") ||
         (expectedPickupAt &&
-          !matchesTaipeiSlot(session.pickup_at, expectedPickupAt))
+          !matchesTaipeiSlot(session.pickup_at, expectedPickupAt)) ||
+        (expectedOrderId != null &&
+          session.proposal_booking_ref != null &&
+          session.proposal_booking_ref !== expectedOrderId) ||
+        (expectedOrderVersion != null &&
+          session.proposal_expected_version != null &&
+          Number(session.proposal_expected_version) !== expectedOrderVersion) ||
+        session.change_timing_only === false ||
+        (session.proposal_payload !== undefined &&
+          !isB03TimingOnlyChangeProposal(session.proposal_payload, {
+            orderId: expectedOrderId,
+            expectedOrderVersion,
+            expectedPickupAt,
+          }))
       )
         return null;
       return "confirm";

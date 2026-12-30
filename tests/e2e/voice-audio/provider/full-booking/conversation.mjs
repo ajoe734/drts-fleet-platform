@@ -5,6 +5,7 @@ import db from "./database.ts";
 import {
   evaluateCancelFeeAnswer,
   isB02ReadbackMatch,
+  isB03TimingOnlyChangeProposal,
   matchesTaipeiSlot,
   nextTurn,
   policyForScenario,
@@ -286,6 +287,8 @@ export async function converse({
       phase,
       otpAvailable: !!live.otpCode,
       expectedPickupAt,
+      expectedOrderId: lifecycle?.orderId,
+      expectedOrderVersion: lifecycle?.orderVersion,
       corrections,
       pendingTimingCorrection,
     });
@@ -304,6 +307,17 @@ export async function converse({
     }
     const armed = live.armed;
     const pinned = await capturePresentation(run, s, armed);
+    if (
+      report.scenario === "B03" &&
+      (!isB03TimingOnlyChangeProposal(pinned?.proposal?.payload, {
+        orderId: lifecycle?.orderId,
+        expectedOrderVersion: lifecycle?.orderVersion,
+        expectedPickupAt,
+      }) ||
+        (Array.isArray(pinned?.proposal?.locationEvidenceRefs) &&
+          pinned.proposal.locationEvidenceRefs.length > 0))
+    )
+      return;
     if (
       live.armed !== armed ||
       !playback.drained ||
@@ -623,6 +637,10 @@ export async function converse({
       ready: live.ready,
       armed: live.armed,
       drained: playback.drained,
+      phase,
+      expectedPickupAt,
+      expectedOrderId: lifecycle?.orderId,
+      expectedOrderVersion: lifecycle?.orderVersion,
     });
     if (next && report.playback) report.playback.received_frames = rx.count;
     return next;
