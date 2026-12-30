@@ -160,14 +160,27 @@ export function validateShaConsistency(evidence, expectedSha) {
   return failures;
 }
 
+function isRunUrl(value) {
+  // The URL parser can silently strip controls, turn backslashes into slashes,
+  // or read a path as the host in "https:///path". Check the submitted text first.
+  if (typeof value !== 'string' || /[\s\p{Cc}\\]/u.test(value)) return false;
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1];
+  if (!authority || authority.endsWith(':')) return false;
+  try {
+    return new URL(value).hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 export function validateDeployUrls(evidence) {
   const failures = [];
   const devUrl = evidence?.dev_deploy?.run_url;
   const opsUrl = evidence?.operational_acceptance?.run_url;
-  if (!isNonEmptyString(devUrl) || !/^https?:\/\//.test(devUrl)) {
+  if (!isRunUrl(devUrl)) {
     failures.push('DEV_DEPLOY_RUN_URL_MISSING');
   }
-  if (!isNonEmptyString(opsUrl) || !/^https?:\/\//.test(opsUrl)) {
+  if (!isRunUrl(opsUrl)) {
     failures.push('OPERATIONAL_ACCEPTANCE_RUN_URL_MISSING');
   }
   return failures;
@@ -261,7 +274,8 @@ export function validateCohort(evidence, enabledLanguages) {
   }
 
   const total = cohort.total_incoming_calls;
-  if (!Number.isFinite(total) || total <= 0) {
+  // Even safe per-language counts can add up to a rounded, unsafe total.
+  if (!isCallCount(total) || total === 0) {
     failures.push('COHORT_TOTAL_INVALID');
     return failures;
   }
@@ -318,7 +332,8 @@ export function validateCohort(evidence, enabledLanguages) {
   }
 
   const humanExceptionCount = cohort.human_exception_count;
-  if (!Number.isFinite(humanExceptionCount) || humanExceptionCount < 0) {
+  const hasValidExceptionCount = isCallCount(humanExceptionCount);
+  if (!hasValidExceptionCount) {
     failures.push('COHORT_HUMAN_EXCEPTION_COUNT_INVALID');
   } else if (countsValid && humanExceptionCount !== languageExceptionSum) {
     failures.push(
@@ -329,9 +344,9 @@ export function validateCohort(evidence, enabledLanguages) {
   const reportedRate = cohort.human_exception_rate;
   if (!Number.isFinite(reportedRate)) {
     failures.push('COHORT_HUMAN_EXCEPTION_RATE_MISSING');
-  } else if (Number.isFinite(humanExceptionCount) && total > 0) {
+  } else if (hasValidExceptionCount) {
     const expectedRate = humanExceptionCount / total;
-    if (Math.abs(expectedRate - reportedRate) > RATE_EPSILON) {
+    if (reportedRate < 0 || reportedRate > 1 || Math.abs(expectedRate - reportedRate) > RATE_EPSILON) {
       failures.push(
         `COHORT_HUMAN_EXCEPTION_RATE_NOT_FULL_COHORT:expected=${expectedRate.toFixed(4)}:reported=${reportedRate}`,
       );
