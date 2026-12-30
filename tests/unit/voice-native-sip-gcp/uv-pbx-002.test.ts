@@ -36218,11 +36218,17 @@ describe("paired carrier media start phase", () => {
         { first: false, next: true },
         { first: true, next: false },
         { first: false, next: false },
-      ].map((times) => ({ answer, times })),
+      ].flatMap((times) =>
+        (["refused", "served"] as const).map((before) => ({
+          answer,
+          times,
+          before,
+        })),
+      ),
     ),
   )(
-    "asks PBX who has the id before it admits a caller if an end that can be his was told first ($answer, creation times: $times)",
-    async ({ answer, times }) => {
+    "asks PBX who has the id before it admits a caller if an end that can be his was told first ($answer, creation times: $times, the one before him was $before)",
+    async ({ answer, times, before }) => {
       const isServed =
         answer === "PBX cannot tell" || answer === "he has the id";
       await inEitherMode(async (paired, type) => {
@@ -36230,9 +36236,21 @@ describe("paired carrier media start phase", () => {
         const { f, pbx, next } = c;
         c.atOnce();
         try {
-          await c.start(0, true);
-          await f.waitForCondition(() => pbx.held.size === 0);
-          await c.tell(0, type);
+          if (before === "refused") {
+            await c.start(0, true);
+            await f.waitForCondition(() => pbx.held.size === 0);
+            await c.tell(0, type);
+          } else {
+            await c.start(0);
+            await c.connect();
+            pbx.held.delete("chan-1");
+            await c.tell(0, type);
+            await c.tell(0);
+            await f.waitForCondition(
+              () => c.done().active === 0 && f.bridgeMembers.size === 0,
+            );
+          }
+          const served = c.done().media;
           if (answer === "he left meanwhile")
             next.endedAt = next.inbound.timestamp;
           const isAsked =
@@ -36250,20 +36268,20 @@ describe("paired carrier media start phase", () => {
             expect({ paired, type, ...c.done() }).toEqual({
               paired,
               type,
-              ...doneTimes(0),
+              ...doneTimes(served),
             });
           }
           if (answer === "he left meanwhile") await c.tell(1);
           if (answer === "no channel has the id") pbx.held.delete("chan-1");
           c.goOn();
           if (isServed) {
-            await f.waitForCondition(() => c.getAdmissions() === 1);
+            await f.waitForCondition(() => c.getAdmissions() === served + 1);
             await c.connect();
           } else await untilOver(f);
           expect({ paired, type, ...c.done() }).toEqual({
             paired,
             type,
-            ...(isServed ? doneTimes(1, 1) : doneTimes(0)),
+            ...(isServed ? doneTimes(served + 1, 1) : doneTimes(served)),
           });
         } finally {
           f.cleanup();
@@ -36360,4 +36378,377 @@ describe("paired carrier media start phase", () => {
       );
     },
   );
+
+  /** When someone entered Stasis, left it and ended, in ms. Those before the
+   * last one are never admitted. */
+  type InTurn = {
+    enters: number;
+    leaves?: number;
+    ends?: number;
+    isTimed: boolean;
+    isEndTimed?: boolean;
+    hasOtherName?: boolean;
+    node?: string;
+  };
+  /** Tells the `order`: S is the StasisStart, L the StasisEnd, H the request to
+   * hang up and D the end of the channel of whoever has that number. PBX has only
+   * the last one when it is asked. */
+  const tellInTurn = async (paired: boolean, whos: InTurn[], order: string) => {
+    const last = whos.length - 1;
+    const pbx = pbxHolds();
+    let isLast = false;
+    let admissions = 0;
+    const f = createReusedEmHttpFixture({
+      paired,
+      ...pbx.options,
+      beforeAdmit: () => {
+        if (!isLast) return new Promise(() => undefined);
+        admissions += 1;
+        return undefined;
+      },
+    });
+    const begin = later(new Date().toISOString(), -3_000);
+    const callers = whos.map((who) => {
+      const inbound = enteredAt(
+        f.makeInbound("chan-1"),
+        later(begin, who.enters),
+        // Whoever follows was created when the one before him ended.
+        who === whos[last] ? 0 : 10,
+      );
+      if (who.hasOtherName) inbound.channel.name += "1";
+      return { ...inbound, asterisk_id: who.node ?? "node-1" };
+    });
+    pbx.held.set("chan-1", callers[last]!.channel);
+    try {
+      for (const step of order.split(" ")) {
+        const n = Number(step[1]);
+        const who = whos[n]!;
+        const { channel, asterisk_id } = callers[n]!;
+        if (step[0] === "S") {
+          isLast = n === last;
+          await f.fireAri({
+            ...callers[n]!,
+            channel: timedOrNot(channel, who.isTimed),
+          });
+        } else {
+          const at = step[0] === "L" ? (who.leaves ?? who.ends!) : who.ends!;
+          await f.fireAri({
+            type: toldEnds.find((type) =>
+              type.startsWith(
+                step[0] === "L"
+                  ? "Stasis"
+                  : step[0] === "H"
+                    ? "ChannelH"
+                    : "ChannelD",
+              ),
+            )!,
+            application: "drts-voice",
+            channel: timedOrNot(channel, who.isEndTimed ?? who.isTimed),
+            cause: 16,
+            asterisk_id,
+            timestamp: later(begin, at),
+          });
+        }
+        await pause();
+      }
+      await pause();
+      return {
+        paired,
+        admissions,
+        answers: answersOf(f),
+        active: f.gateway.controller.activeCarrierCalls,
+        isThere: pbx.held.has("chan-1"),
+      };
+    } finally {
+      f.cleanup();
+    }
+  };
+  const isServed = { admissions: 1, answers: 1, active: 1, isThere: true };
+  const isRefused = { admissions: 0, answers: 0, active: 0, isThere: false };
+  const [hasTime, noTime] = [{ isTimed: true }, { isTimed: false }];
+
+  it.each<[string, string, InTurn[]]>([
+    [
+      "the one before him had left when he entered, and so had the one before that",
+      "S0 L0 D0 S1 L1 D1 S2",
+      [
+        { enters: 0, ends: 100, ...noTime },
+        { enters: 100, leaves: 100, ends: 200, ...noTime },
+        { enters: 200, ...hasTime },
+      ],
+    ],
+    [
+      "the one before him entered when an untimed one left, and left when he entered",
+      "S0 L0 S1 L1 S2",
+      [
+        { enters: 0, ends: 100, ...noTime },
+        { enters: 100, ends: 200, ...noTime },
+        { enters: 200, ...hasTime },
+      ],
+    ],
+    [
+      "one had left before the one before him entered",
+      "S0 L0 S1 L1 S2",
+      [
+        { enters: 0, ends: 50, ...noTime },
+        { enters: 100, ends: 200, ...noTime },
+        { enters: 200, ...hasTime },
+      ],
+    ],
+    [
+      "nothing but the end of the one before the one before him was told",
+      "D0 S1 D1 S2",
+      [
+        { enters: 0, ends: 100, ...hasTime },
+        { enters: 100, ends: 200, ...hasTime },
+        { enters: 200, ...noTime },
+      ],
+    ],
+    [
+      "the one before him entered in that millisecond, too",
+      "S0 L0 S1",
+      [
+        { enters: 100, ends: 100, ...hasTime },
+        { enters: 100, ...hasTime },
+      ],
+    ],
+    [
+      "the one before him entered in that millisecond, too, and his end was told first",
+      "L0 S0 S1",
+      [
+        { enters: 100, ends: 100, ...hasTime },
+        { enters: 100, ...noTime },
+      ],
+    ],
+    [
+      "the end of the one before him tells no creation time",
+      "S0 D0 S1",
+      [
+        { enters: 0, ends: 100, ...hasTime, isEndTimed: false },
+        { enters: 100, ...hasTime },
+      ],
+    ],
+    [
+      "one of the same id ended on another PBX then",
+      "D0 S1",
+      [
+        { enters: 0, ends: 100, ...noTime, node: "node-2" },
+        { enters: 100, ...noTime },
+      ],
+    ],
+    [
+      "the one before him is told of only after him, and then the end of the one before that",
+      "S0 D1 S2 S1 D0",
+      [
+        { enters: 0, ends: 50, ...noTime },
+        { enters: 50, ends: 100, ...noTime },
+        { enters: 100, ...hasTime },
+      ],
+    ],
+  ])(
+    "serves a caller who entered Stasis when %s (%s)",
+    async (_who, order, whos) => {
+      expect(
+        await Promise.all(
+          eitherTime.map((paired) => tellInTurn(paired, whos, order)),
+        ),
+      ).toEqual(eitherTime.map((paired) => ({ paired, ...isServed })));
+    },
+  );
+
+  it.each<[string, string, InTurn[]]>([
+    [
+      "the one before him left as soon as he entered",
+      "S0 L0 D0 S1 L1 D1 L2 S2",
+      [
+        { enters: 0, leaves: 50, ends: 100, ...noTime },
+        { enters: 100, leaves: 100, ends: 200, ...noTime },
+        { enters: 200, ends: 200, ...noTime },
+      ],
+    ],
+    [
+      "the one before him, of whose end nothing was told, does not match it",
+      "S0 S1 L2 S2",
+      [
+        { enters: 0, ...noTime },
+        { enters: 100, ...hasTime },
+        { enters: 200, ends: 200, ...noTime },
+      ],
+    ],
+    [
+      "the one before him left at once, and one of another name before that",
+      "S0 S1 L1 L2 S2",
+      [
+        { enters: 0, ...noTime, hasOtherName: true },
+        { enters: 100, ends: 100, ...noTime },
+        { enters: 200, ends: 200, ...noTime },
+      ],
+    ],
+    [
+      "another one had the id after the one before him, as his end tells",
+      "S0 L1 D2 S2",
+      [
+        { enters: 0, ...noTime },
+        { enters: 100, ends: 150, ...hasTime },
+        { enters: 200, ends: 200, ...noTime },
+      ],
+    ],
+    [
+      "only his end tells when he was created",
+      "S0 L1 S1",
+      [
+        { enters: 0, ...noTime },
+        { enters: 100, ends: 100, ...noTime, isEndTimed: true },
+      ],
+    ],
+    [
+      "the one before him is on another PBX",
+      "L0 S0 D1 S1",
+      [
+        { enters: 0, ends: 0, ...noTime, node: "node-2" },
+        { enters: 100, ends: 100, ...noTime },
+      ],
+    ],
+  ])(
+    "begins nothing for a caller whose own end PBX sent when he entered Stasis and told first: %s (%s)",
+    async (_who, order, whos) => {
+      expect(
+        await Promise.all(
+          eitherTime.map((paired) => tellInTurn(paired, whos, order)),
+        ),
+      ).toEqual(eitherTime.map((paired) => ({ paired, ...isRefused })));
+    },
+  );
+
+  it.each(
+    eitherTime.flatMap((paired) =>
+      (
+        [
+          "after the call of that one",
+          "while PBX is asked about that one",
+          "and then he was connected for more than a minute",
+        ] as const
+      ).flatMap((when) => toldEnds.map((type) => ({ paired, when, type }))),
+    ),
+  )(
+    "serves a caller who was created when the one before him left, who had been there for more than a minute ($when, $type, paired=$paired)",
+    async ({ paired, when, type }) => {
+      const c = twoInTurn({
+        paired,
+        isNamesake: true,
+        times: { first: false, next: true },
+      });
+      const { f, pbx, next } = c;
+      c.atOnce();
+      const { now } = Date;
+      /** What is kept for a minute is dropped with the next event. */
+      const passMinutes = async (n: number) => {
+        vi.spyOn(Date, "now").mockImplementation(() => now() + n * 60_001);
+        await f.fireAri({
+          type: "ChannelDestroyed",
+          application: "drts-voice",
+          asterisk_id: "node-1",
+          channel: callerUnder(f, `other-${n}`).channel,
+          timestamp: f.nextIso(1),
+        });
+      };
+      try {
+        await c.start(0);
+        await c.connect();
+        await passMinutes(1);
+        if (when === "after the call of that one") {
+          pbx.held.delete("chan-1");
+          await c.tell(0, type);
+          await c.tell(0);
+          await f.waitForCondition(
+            () => c.done().active === 0 && f.bridgeMembers.size === 0,
+          );
+          await c.start(1);
+        } else {
+          c.stopAt("PBX is asked who has the id");
+          await c.start(1);
+          await c.reached();
+          await c.tell(0, type);
+          c.goOn();
+        }
+        await f.waitForCondition(() => c.getAdmissions() === 2);
+        await c.connect();
+        if (when.startsWith("and then")) {
+          await passMinutes(2);
+          if (paired) await c.record(1);
+          await c.tell(0, type);
+        }
+        expect(c.done()).toEqual(doneTimes(2, 1));
+        expect(pbx.held.get("chan-1")).toEqual(next.held);
+      } finally {
+        vi.mocked(Date.now).mockRestore?.();
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(
+    eitherTime.flatMap((paired) => toldEnds.map((type) => ({ paired, type }))),
+  )(
+    "ends the call of a connected caller at once if PBX no longer has him when it tells an end that can be that of the one before him (paired=$paired, $type)",
+    async ({ paired, type }) => {
+      const c = twoInTurn({
+        paired,
+        isNamesake: true,
+        times: { first: false, next: true },
+      });
+      const { f, pbx } = c;
+      c.atOnce();
+      try {
+        await c.start(0);
+        await c.connect();
+        await c.tell(0, "ChannelHangupRequest", 10);
+        await f.waitForCondition(() => pbx.held.size === 0);
+        await c.start(1);
+        await c.connect();
+        pbx.held.delete("chan-1");
+        await c.tell(0, type);
+        await settled(f);
+        expect(c.done()).toEqual(doneTimes(2));
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it("keeps when at most 1024 ids were given and taken for 60 s, and the last 64 events of an id once each", async () => {
+    const f = createReusedEmHttpFixture({ paired: false });
+    const now = vi.spyOn(Date, "now");
+    try {
+      const { stasisNotes } = f.gateway.controller as unknown as {
+        stasisNotes: Map<string, { notes: { startedAt: string }[] }>;
+      };
+      const begin = new Date().toISOString();
+      const tell = (n: number, id = `other-${n}`) =>
+        f.fireAri({
+          type: "ChannelHangupRequest",
+          application: "drts-voice",
+          asterisk_id: "node-1",
+          channel: timedOrNot(callerUnder(f, id).channel, false),
+          timestamp: later(begin, n),
+        });
+      for (let n = 0; n < 70; n += 1) {
+        await tell(n, "chan-1");
+        await tell(n, "chan-1");
+      }
+      expect(
+        stasisNotes.get("chan-1")!.notes.map(({ startedAt }) => startedAt),
+      ).toEqual(Array.from({ length: 64 }, (_, n) => later(begin, n + 6)));
+      for (let n = 0; n < 1_050; n += 1) await tell(n);
+      expect(stasisNotes.size).toBe(1_024);
+      expect([...stasisNotes.keys()][0]).toBe("other-26");
+      const afterwards = Date.now() + 60_001;
+      now.mockImplementation(() => afterwards);
+      await tell(1_050);
+      expect([...stasisNotes.keys()]).toEqual(["other-1050"]);
+    } finally {
+      now.mockRestore();
+      f.cleanup();
+    }
+  });
 });

@@ -613,22 +613,23 @@ function earliestEnd(media: ExternalMediaRef): string | undefined {
   return media.channel?.creationtime ?? media.aliveAt;
 }
 
+/** A copy without anything else that is known of it. */
+function stayOf({ channelId, channel, asteriskId, startedAt }: Stay): Stay {
+  return { channelId, channel: { ...channel }, asteriskId, startedAt };
+}
+
 /** How well an end that PBX told fits a channel that was in Stasis then. 0: it
  * is that of another one. 1: only one of them tells a creation time. 2: neither
- * does, like all events of such a channel. 3: the channel of that end existed
- * when this one entered Stasis, and still did later, so it is this one. 4: both
- * tell the same creation time. */
+ * does, like all events of such a channel. 3: both tell the same one. */
 function fitOfEnd(
-  held: Stay & Pick<HeldChannel, "answeredTime">,
-  { channel, timestamp }: Pick<EndOf, "channel" | "timestamp">,
+  held: Stay,
+  { channel }: Pick<EndOf, "channel">,
 ): number {
   if (held.channel.name !== channel.name) return 0;
   const told = channel.creationtime;
-  const own = held.channel.creationtime ?? (told && held.answeredTime);
-  if (told === (own ?? undefined)) return told === undefined ? 2 : 4;
-  if (told === undefined) return 1;
-  if (own || isEarlier(held.startedAt, told)) return 0;
-  return isEarlier(held.startedAt, timestamp) ? 3 : 1;
+  const own = held.channel.creationtime;
+  if (told === own) return told === undefined ? 2 : 3;
+  return told && (own || isEarlier(held.startedAt, told)) ? 0 : 1;
 }
 
 /** Whether another channel can have been given the id of `held`. Two channels
@@ -5698,7 +5699,7 @@ export class StasisCallController extends EventEmitter {
       isFinal,
       isToldFirst,
       type: end.type,
-      others: this.neighboursOf(held, end.timestamp),
+      others: this.neighboursOf(held, end.timestamp).map(stayOf),
     };
     (held.toldEnds ??= []).push(told);
     return told;
@@ -5710,10 +5711,20 @@ export class StasisCallController extends EventEmitter {
     if (Number.isNaN(at)) return;
     const { channelId } = stay;
     const now = Date.now();
-    const notes = this.stasisNotes.get(channelId)?.notes ?? [];
+    // PBX can send the same one again.
+    const notes = (this.stasisNotes.get(channelId)?.notes ?? []).filter(
+      (note) =>
+        note.type !== type ||
+        note.at !== at ||
+        note.asteriskId !== stay.asteriskId ||
+        !isSameCarrierChannel(note.channel, stay.channel),
+    );
     this.stasisNotes.delete(channelId);
     this.stasisNotes.set(channelId, {
-      notes: [...notes.slice(1 - MAX_STASIS_NOTES), { ...stay, type, at }],
+      notes: [
+        ...notes.slice(1 - MAX_STASIS_NOTES),
+        { ...stayOf(stay), type, at },
+      ],
       expiresAt: now + ENDED_CARRIER_CHANNEL_TTL_MS,
     });
     for (const [oldId, { expiresAt }] of this.stasisNotes) {
@@ -5811,9 +5822,7 @@ export class StasisCallController extends EventEmitter {
       const fit = fitOfEnd(other, told);
       const enteredAt = parseAriTime(other.startedAt);
       if (enteredAt < createdAt && createdAt < at) return false;
-      return fit === his && enteredAt < at
-        ? isToldFirst || his === 1
-        : fit > his;
+      return fit === his ? isToldFirst || his === 1 : fit > his;
     });
   }
 
