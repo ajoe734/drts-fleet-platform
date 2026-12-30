@@ -6,7 +6,7 @@ const external = vi.hoisted(() => ({
   write: vi.fn(async () => {}),
   clear: vi.fn(async () => {}),
   initialURL: null as string | null,
-  openURL: vi.fn(async (_url: string) => {}),
+  openURL: vi.fn<(url: string) => Promise<void>>(async () => {}),
 }));
 vi.mock("react-native-safe-area-context", () => ({
   SafeAreaView: "SafeAreaView",

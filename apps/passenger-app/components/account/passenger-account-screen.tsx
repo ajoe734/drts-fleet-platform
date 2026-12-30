@@ -427,56 +427,56 @@ export function PassengerAccountScreen({
                 onValueChange={setConsent}
               />
               {action("account-save", "儲存個人資料", save)}
-              {policy ? (
-                (() => {
-                  const policyNeedsConsent = needsLegalPolicyConsent(
-                    account,
-                    policy,
-                  );
-                  const policyUpdated =
-                    policyNeedsConsent &&
-                    (Boolean(account.termsVersion) ||
-                      Boolean(account.privacyVersion));
-                  return (
-                    <View>
-                      <Text
-                        testID="account-policy-status"
-                        accessibilityRole={policyUpdated ? "alert" : "text"}
-                      >
-                        {!policyNeedsConsent
-                          ? `已同意目前版本服務條款（${policy.termsVersion}）與隱私權政策（${policy.privacyVersion}）。`
-                          : policyUpdated
-                            ? `服務條款或隱私權政策已更新（服務條款 ${policy.termsVersion}／隱私權政策 ${policy.privacyVersion}），請重新閱讀並同意。`
-                            : `尚未同意目前版本服務條款（${policy.termsVersion}）與隱私權政策（${policy.privacyVersion}），請閱讀並勾選同意。`}
-                      </Text>
-                      {action("account-open-terms", "閱讀服務條款", () =>
-                        openPolicy("terms"),
-                      )}
-                      {action("account-open-privacy", "閱讀隱私權政策", () =>
-                        openPolicy("privacy"),
-                      )}
-                      {policyNeedsConsent && (
-                        <>
-                          <Text>我已閱讀並同意</Text>
-                          <Switch
-                            testID="account-policy-consent"
-                            accessibilityLabel="我已閱讀並同意條款與隱私權"
-                            value={policyAgreed}
-                            disabled={busy}
-                            onValueChange={setPolicyAgreed}
-                          />
-                          {action(
-                            "account-save-policy",
-                            "記錄條款與隱私權同意",
-                            acknowledgePolicy,
-                            busy || !policyAgreed,
-                          )}
-                        </>
-                      )}
-                    </View>
-                  );
-                })()
-              ) : null}
+              {policy
+                ? (() => {
+                    const policyNeedsConsent = needsLegalPolicyConsent(
+                      account,
+                      policy,
+                    );
+                    const policyUpdated =
+                      policyNeedsConsent &&
+                      (Boolean(account.termsVersion) ||
+                        Boolean(account.privacyVersion));
+                    return (
+                      <View>
+                        <Text
+                          testID="account-policy-status"
+                          accessibilityRole={policyUpdated ? "alert" : "text"}
+                        >
+                          {!policyNeedsConsent
+                            ? `已同意目前版本服務條款（${policy.termsVersion}）與隱私權政策（${policy.privacyVersion}）。`
+                            : policyUpdated
+                              ? `服務條款或隱私權政策已更新（服務條款 ${policy.termsVersion}／隱私權政策 ${policy.privacyVersion}），請重新閱讀並同意。`
+                              : `尚未同意目前版本服務條款（${policy.termsVersion}）與隱私權政策（${policy.privacyVersion}），請閱讀並勾選同意。`}
+                        </Text>
+                        {action("account-open-terms", "閱讀服務條款", () =>
+                          openPolicy("terms"),
+                        )}
+                        {action("account-open-privacy", "閱讀隱私權政策", () =>
+                          openPolicy("privacy"),
+                        )}
+                        {policyNeedsConsent && (
+                          <>
+                            <Text>我已閱讀並同意</Text>
+                            <Switch
+                              testID="account-policy-consent"
+                              accessibilityLabel="我已閱讀並同意條款與隱私權"
+                              value={policyAgreed}
+                              disabled={busy}
+                              onValueChange={setPolicyAgreed}
+                            />
+                            {action(
+                              "account-save-policy",
+                              "記錄條款與隱私權同意",
+                              acknowledgePolicy,
+                              busy || !policyAgreed,
+                            )}
+                          </>
+                        )}
+                      </View>
+                    );
+                  })()
+                : null}
               {!!providerError && (
                 <Text testID="account-provider-error">{providerError}</Text>
               )}
