@@ -884,6 +884,13 @@ for (const [label, corrupt] of [
       }),
   ],
   [
+    "changed leg without a closure",
+    (b) => {
+      b.carrier.leg_id = b.settlement.legId = "other";
+      b.journal.length = 0;
+    },
+  ],
+  [
     "changed leg with a matching journal",
     (b) => {
       b.carrier.leg_id =
@@ -927,6 +934,216 @@ async function pendingFinalization() {
   await b.readback.booking(b.answer);
   return b;
 }
+
+function captureForBooking(trace) {
+  const callId = "isolated-sip-call";
+  trace.call = digestBytes(callId);
+  const ends = [
+    { type: "StasisEnd", asterisk_id: "switch", channel: { id: "channel" } },
+    { type: "StasisEnd", asterisk_id: "switch", channel: { id: "other-leg" } },
+    { type: "StasisEnd", asterisk_id: "unrelated", channel: { id: "channel" } },
+  ];
+  const packets = [0, 1].map((i) => ({
+    direction: "caller",
+    ssrc: 2,
+    payloadType: 0,
+    timestamp: 160 * i,
+    sequenceNumber: i,
+    atUs: 10 + i * 56_000,
+    payload: Buffer.alloc(160),
+  }));
+  return { call: { callId, packets }, events: () => ends };
+}
+
+test("missing recording retains the last same-call facts, even when no receipt could be issued", async () => {
+  const b = await pendingFinalization();
+  const trace = {};
+  const observation = captureForBooking(trace);
+  b.journal.length = 0;
+  b.settlement.report.order_bound = false;
+  observation.events().push(observation.events()[0]);
+  const result = await b.readback.afterHangup(undefined, trace, 0, observation);
+  assert.deepEqual(result, {
+    status: "blocked",
+    reason: "missing_recording_proof",
+  });
+  assert.deepEqual(trace.pairedObservation, {
+    caller: { pairs: 1, peakUs: 56000, gaps: 1, emptySlots: 1, longest: 1 },
+    callee: null,
+    sameCarrierEnds: 2,
+    closureSeen: false,
+    completed: true,
+    orderBound: false,
+    evidenceSeen: true,
+  });
+  assert.equal(trace.recordingRefSha256, undefined);
+  assert.equal((await b.readback.dispatch(undefined, 0)).status, "blocked");
+});
+
+test("a different SIP dialog and unavailable ARI log cannot change a blocked outcome", async () => {
+  const b = await pendingFinalization();
+  const trace = {};
+  const observation = captureForBooking(trace);
+  observation.call.callId = "other-call";
+  observation.events = () => {
+    throw Error("private details");
+  };
+  b.settlement.evidenceRef = null;
+  b.settlement.report.order_bound = null;
+  b.settlement.report.recording = "leased";
+  assert.equal(
+    (await b.readback.afterHangup(undefined, trace, 0, observation)).reason,
+    "missing_recording_proof",
+  );
+  assert.deepEqual(trace.pairedObservation, {
+    caller: null,
+    callee: null,
+    sameCarrierEnds: null,
+    closureSeen: true,
+    completed: false,
+    orderBound: null,
+    evidenceSeen: false,
+  });
+  assert.doesNotMatch(JSON.stringify(trace), /private details|other-call/);
+});
+
+test("timing diagnostics never suppress the original journal failure or add fields to a passing receipt", async () => {
+  const b = await pendingFinalization();
+  const trace = {};
+  const observation = captureForBooking(trace);
+  observation.events = () => {
+    throw Error("timing unavailable");
+  };
+  b.settlement.legId = "unrelated";
+  await assert.rejects(
+    b.readback.afterHangup(undefined, trace, 0, observation),
+    /unbound_carrier/,
+  );
+  b.settlement.legId = "leg";
+  assert.equal(
+    (await b.readback.afterHangup(undefined, trace, 0, observation)).status,
+    "passed",
+  );
+  assert.equal(trace.pairedObservation, undefined);
+});
+
+for (const mode of ["late", "aborted"]) {
+  test(
+    mode + " settlement cannot leave booking or dispatch evidence",
+    async (t) => {
+      const b = await pendingFinalization();
+      const stop = new AbortController();
+      const trace = {};
+      const observation = captureForBooking(trace);
+      let now = 100;
+      t.mock.method(performance, "now", () => now);
+      const read = b.store.readSettlement;
+      b.store.readSettlement = async () => {
+        if (mode === "aborted") stop.abort();
+        else now += 8001;
+        return b.settlement;
+      };
+      const pending = b.readback.afterHangup(
+        stop.signal,
+        trace,
+        undefined,
+        observation,
+      );
+      if (mode === "aborted")
+        await assert.rejects(pending, { name: "AbortError" });
+      else {
+        assert.equal((await pending).reason, "missing_recording_proof");
+        assert.equal(trace.pairedObservation.closureSeen, null);
+        assert.equal(trace.pairedObservation.evidenceSeen, null);
+      }
+      assert.equal(trace.recordingRefSha256, undefined);
+      assert.equal(trace.settlement, undefined);
+      assert.equal(trace.closure, undefined);
+      b.store.readSettlement = read;
+      assert.equal((await b.readback.dispatch(undefined, 0)).status, "blocked");
+    },
+  );
+}
+
+test("a late poll cannot backfill the last incomplete on-time observation", async (t) => {
+  const b = await pendingFinalization();
+  const trace = {};
+  const observation = captureForBooking(trace);
+  let now = 10,
+    reads = 0;
+  t.mock.method(performance, "now", () => now);
+  b.store.readSettlement = async () => {
+    if (++reads === 1)
+      return {
+        legId: "leg",
+        evidenceRef: null,
+        report: {
+          recording: "pending",
+          order_bound: null,
+          dispatch: "pending",
+        },
+      };
+    now += 8000;
+    return b.settlement;
+  };
+  const booking = await b.readback.afterHangup(
+    undefined,
+    trace,
+    undefined,
+    observation,
+  );
+  assert.equal(booking.status, "blocked");
+  assert.equal(reads, 2);
+  assert.equal(trace.settlement.recording, "pending");
+  assert.equal(trace.pairedObservation.closureSeen, true);
+  assert.equal(trace.pairedObservation.completed, false);
+  assert.equal(trace.pairedObservation.orderBound, null);
+  assert.equal(trace.pairedObservation.evidenceSeen, false);
+  assert.equal(trace.recordingRefSha256, undefined);
+});
+
+test("an offer returned after its deadline is not published", async (t) => {
+  const b = await pendingFinalization();
+  await b.readback.afterHangup(undefined, {}, 0);
+  let now = 10;
+  t.mock.method(performance, "now", () => now);
+  const offered = b.store.offered;
+  b.store.offered = async (...args) => {
+    now += 38_001;
+    return offered(...args);
+  };
+  const trace = {};
+  assert.equal(
+    (await b.readback.dispatch(undefined, undefined, trace)).status,
+    "blocked",
+  );
+  assert.deepEqual(trace, {});
+});
+
+test("a refused call cannot pin the recording of a cancelled observation", async () => {
+  const b = exampleBooking();
+  await b.present();
+  b.reject();
+  await b.readback.booking(b.answer);
+  b.settlement.report.order_bound = null;
+  b.settlement.report.dispatch = null;
+  const trace = {};
+  const stop = new AbortController();
+  const effects = b.store.effects;
+  b.store.effects = async (...args) => {
+    stop.abort();
+    return effects(...args);
+  };
+  await assert.rejects(
+    b.readback.verifyRefusalRecording(stop.signal, trace, 0),
+    { name: "AbortError" },
+  );
+  assert.deepEqual(trace, {});
+  b.store.effects = effects;
+  b.settlement.evidenceRef = "actual-refusal";
+  await b.readback.verifyRefusalRecording(undefined, trace, 0);
+  assert.equal(trace.recordingRefSha256, digestBytes("actual-refusal"));
+});
 
 for (const [name, change] of [
   ["leased recording", (x) => (x.report.recording = "leased")],

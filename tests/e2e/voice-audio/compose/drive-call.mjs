@@ -4,6 +4,7 @@ import {
   callerFilter,
 } from "./concurrent-calls.mjs";
 import { positionBeforeCall } from "./dispatch-isolation.mjs";
+import { pairedObservation } from "./paired-observation.mjs";
 import { bookingMaterials } from "./booking-caller.mjs";
 import {
   saveBatchPresentation,
@@ -264,11 +265,16 @@ async function pollSettlement(signal, limit, read) {
   const deadline = performance.now() + limit;
   do {
     signal?.throwIfAborted();
-    const result = await read();
+    // A database or offer read may finish after the deadline. Stage all
+    // evidence, including the pins used by the next step, until it returns.
+    const changes = [];
+    const result = await read((publish) => changes.push(publish));
     signal?.throwIfAborted();
-    if (result) return result;
     const remaining = deadline - performance.now();
-    if (remaining <= 0) break;
+    if (limit !== 0 && remaining <= 0) break;
+    for (const publish of changes) publish();
+    if (result) return result;
+    if (limit === 0) break; // an explicit single read, with no retry
     await delay(Math.min(250, remaining), undefined, { signal });
   } while (performance.now() < deadline);
   return missingRecording;
@@ -322,7 +328,12 @@ function pinRecording(channel, session, { events, proof } = {}) {
       disclosure.endMs > 0,
     "unbound_pbx_consent",
   );
-  return { leg: consent.carrierLegId, origin, through: disclosure.endMs };
+  return {
+    leg: consent.carrierLegId,
+    asteriskId: consent.asteriskId,
+    origin,
+    through: disclosure.endMs,
+  };
 }
 
 // The C04 store reads the current run's database. Keep the original
@@ -362,6 +373,7 @@ export function bookingReadback(run, fixture, store, tools) {
       carrier?.ended === true && legId && carrier.leg_id === legId,
       "unbound_carrier",
     );
+    requireCheck(pinned.recording.leg === legId, "unbound_recording");
     const journal = await new store.VoiceBookingRepository(
       run.database,
     ).readRecordingContinuation(armed.session);
@@ -385,25 +397,28 @@ export function bookingReadback(run, fixture, store, tools) {
         closure.scope.legId === legId &&
         closure.scope.recordingId ===
           digestBytes(JSON.stringify([armed.session, legId])) &&
-        pinned.recording.leg === legId &&
         Number.isSafeInteger(endMs) &&
         endMs >= pinned.recording.through &&
         Date.parse(endedAt) - pinned.recording.origin === endMs &&
         (!pinned.close || isDeepStrictEqual(pinned.close, close)),
       "unbound_recording",
     );
-    pinned.close = close;
     return close;
   }
 
-  async function settlement(trace) {
+  async function settlement(trace, defer) {
     const state = await store.readSettlement(run, pinned.armed.session);
     const { report } = state;
-    trace.settlement = report;
     for (const status of [report.recording, report.dispatch])
       requireCheck(!["failed", "dead_letter"].includes(status), "work_failed");
     const close = await recorderClose(state.legId);
-    if (close) trace.closure = digestBytes(JSON.stringify(close));
+    defer(() => {
+      trace.settlement = { ...report };
+      if (close) {
+        pinned.close = close;
+        trace.closure = digestBytes(JSON.stringify(close));
+      }
+    });
     return { ...state, close };
   }
   return Object.freeze({
@@ -440,8 +455,8 @@ export function bookingReadback(run, fixture, store, tools) {
     // a command, an order binding or dispatch work during finalization.
     async verifyRefusalRecording(signal, trace, limit = 8000) {
       requireCheck(pinned && !accepted && pinned.rejected, "missing_refusal");
-      const result = await pollSettlement(signal, limit, async () => {
-        const { close, report, evidenceRef } = await settlement(trace);
+      const result = await pollSettlement(signal, limit, async (defer) => {
+        const { close, report, evidenceRef } = await settlement(trace, defer);
         requireCheck(
           report.order_bound == null && report.dispatch == null,
           "unexpected_booking",
@@ -455,8 +470,10 @@ export function bookingReadback(run, fixture, store, tools) {
           "lost_recording",
         );
         await effects(0);
-        pinned.recordingRef = evidenceRef;
-        trace.recordingRefSha256 = digestBytes(evidenceRef);
+        defer(() => {
+          pinned.recordingRef = evidenceRef;
+          trace.recordingRefSha256 = digestBytes(evidenceRef);
+        });
         return true;
       });
       requireCheck(result === true, "missing_recording_proof");
@@ -572,15 +589,41 @@ export function bookingReadback(run, fixture, store, tools) {
       });
       return { status: "passed" };
     },
-    async afterHangup(signal, trace, limit = 8000) {
+    async afterHangup(signal, trace, limit = 8000, observation) {
       if (!accepted) {
         await effects(0);
         return { status: "blocked", reason: "booking_rejected" };
       }
       trace.command = digestBytes(accepted.receipt);
       trace.work = digestBytes(accepted.work);
-      return pollSettlement(signal, limit, async () => {
-        const { close, report, evidenceRef } = await settlement(trace);
+      let snapshot, events;
+      const result = await pollSettlement(signal, limit, async (defer) => {
+        // Only inspect the ARI log already available when this read starts.
+        // Never fetch more evidence after the last poll.
+        if (observation) {
+          try {
+            events = observation.events().slice();
+          } catch {
+            events = undefined;
+          }
+        }
+        const { close, report, evidenceRef } = await settlement(trace, defer);
+        defer(() => {
+          snapshot = {
+            closureSeen: Boolean(close),
+            completed:
+              report.recording == null
+                ? null
+                : report.recording === "completed",
+            orderBound: report.order_bound,
+            evidenceSeen:
+              evidenceRef === null
+                ? false
+                : typeof evidenceRef === "string"
+                  ? Boolean(evidenceRef.trim())
+                  : null,
+          };
+        });
         // Closure records the cutoff. Finalization and the order binding
         // commit later. Keep the existing deadline while waiting for both.
         if (
@@ -596,10 +639,31 @@ export function bookingReadback(run, fixture, store, tools) {
           !accepted.recordingRef || accepted.recordingRef === evidenceRef,
           "lost_recording",
         );
-        accepted.recordingRef = evidenceRef;
-        trace.recordingRefSha256 = digestBytes(evidenceRef);
+        defer(() => {
+          accepted.recordingRef = evidenceRef;
+          trace.recordingRefSha256 = digestBytes(evidenceRef);
+        });
         return { status: "passed" };
       });
+      if (observation && result.reason === "missing_recording_proof") {
+        const { channel, recording } = pinned;
+        let call;
+        try {
+          const capture = observation.call;
+          if (capture?.callId && digestBytes(capture.callId) === trace.call)
+            call = capture;
+        } catch {
+          // Diagnostics must not replace the original failure.
+        }
+        trace.pairedObservation = pairedObservation(
+          call,
+          events,
+          channel,
+          recording.asteriskId,
+          snapshot,
+        );
+      }
+      return result;
     },
     async dispatch(signal, limit = 38_000, trace = {}) {
       if (!accepted) {
@@ -607,8 +671,8 @@ export function bookingReadback(run, fixture, store, tools) {
         return { status: "blocked", reason: "missing_booking_receipt" };
       }
       const { order, presentation, receipt, work } = accepted;
-      return pollSettlement(signal, limit, async () => {
-        const { close, report, evidenceRef } = await settlement(trace);
+      return pollSettlement(signal, limit, async (defer) => {
+        const { close, report, evidenceRef } = await settlement(trace, defer);
         if (accepted.recordingRef !== undefined) {
           requireCheck(
             evidenceRef === accepted.recordingRef &&
@@ -617,7 +681,9 @@ export function bookingReadback(run, fixture, store, tools) {
               report.order_bound === true,
             "lost_recording",
           );
-          trace.recordingRefSha256 = digestBytes(evidenceRef);
+          defer(() => {
+            trace.recordingRefSha256 = digestBytes(evidenceRef);
+          });
         }
         const s = await reread();
         requireCheck(
@@ -642,21 +708,21 @@ export function bookingReadback(run, fixture, store, tools) {
             ["pending", "leased", "completed"].includes(rows[0].status),
           "dispatch_mismatch",
         );
-        trace.effects = await store.effects(run);
+        const counts = await store.effects(run);
         // Pin even a job first observed under lease. A later poll must
         // reconcile the same job, receipt and work, including the offer.
-        if (s.job_id) accepted.job ??= s.job_id;
-        checkBookingCounts(
-          trace.effects,
-          Boolean(accepted.job || trace.effects.jobs),
-          rows[0].status,
-        );
+        const job = accepted.job ?? s.job_id;
+        defer(() => {
+          trace.effects = { ...counts };
+          if (job) accepted.job ??= job;
+        });
+        checkBookingCounts(counts, Boolean(job || counts.jobs), rows[0].status);
         // A commit may land between reads. Re-read until the work, slot and
         // settlement agree, then use the transactional offer verifier.
         if (
           report.dispatch !== rows[0].status ||
           s.work_status !== rows[0].status ||
-          Boolean(s.job_id) !== Boolean(trace.effects.jobs)
+          Boolean(s.job_id) !== Boolean(counts.jobs)
         )
           return;
         if (
@@ -687,8 +753,10 @@ export function bookingReadback(run, fixture, store, tools) {
             offer.assignment_sha256,
           "dispatch_mismatch",
         );
-        trace.offer = offer;
         await effects(1);
+        defer(() => {
+          trace.offer = offer;
+        });
         return { status: "passed" };
       });
     },
@@ -1793,7 +1861,10 @@ async function runBooking({
         (leg || (await current.emptyPbx(signal))),
       "booking_not_closed",
     );
-    const booked = await readback.afterHangup(signal, trace);
+    const booked = await readback.afterHangup(signal, trace, undefined, {
+      call: captureData,
+      events: ownEvents,
+    });
     requireCheck(
       !state.failed &&
         !current.gap &&
