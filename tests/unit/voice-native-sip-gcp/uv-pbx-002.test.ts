@@ -34391,6 +34391,35 @@ describe("paired carrier media start phase", () => {
     }
   });
 
+  it("tells a handoff when a caller ended although his StasisStart came once more and PBX sent it later", async () => {
+    const pbx = pbxHolds();
+    const c = callersInTurn(pbx, { isTimed: true });
+    const { f, callers } = c;
+    const ended: unknown[] = [];
+    f.gateway.controller.on("call.handoff_carrier_ended", (end) =>
+      ended.push(end),
+    );
+    try {
+      await c.start(0);
+      await c.connect();
+      const { timestamp, endedAt } = callers[0]!;
+      Object.assign(callers[0]!, { timestamp: later(timestamp, 50) });
+      await c.start(0);
+      await pause();
+      expect(ended).toEqual([]);
+      await c.tell(0);
+      await settled(f);
+      expect(ended).toEqual([
+        expect.objectContaining({
+          sessionId: "session-1",
+          occurredAt: endedAt,
+        }),
+      ]);
+    } finally {
+      f.cleanup();
+    }
+  });
+
   it("keeps the ends of at most 1,024 recordings, each for 30 seconds", async () => {
     const pbx = pbxHolds();
     const c = callersInTurn(pbx, { isTimed: false });
@@ -34602,7 +34631,8 @@ describe("paired carrier media start phase", () => {
           await f.waitForCondition(() => script.reads === asked);
         else await pause();
         pbx.held.delete("chan-1");
-        if (!when.endsWith("only then")) await c.tell(1);
+        // He left in the very millisecond in which he entered.
+        if (!when.endsWith("only then")) await c.tell(1, "StasisEnd", 150);
         // Nothing told by then that this end was of another caller.
         const early = when.endsWith("only then") && !isTimed ? [nextEnd] : [];
         expect(f.recordingEndedEvents).toEqual(early);
