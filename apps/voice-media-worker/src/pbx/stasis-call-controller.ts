@@ -230,6 +230,8 @@ interface PendingRecordingEnd {
   /** When PBX sent the `StasisEnd` that was taken for his. If it tells one that
    * it sent earlier, that one was of a later caller of whom nothing was known. */
   endedAt?: string | undefined;
+  /** PBX refuted that end, which can be another one's: his own is still to come. */
+  isRefuted?: boolean;
 }
 
 interface PendingExternalMediaStart {
@@ -852,8 +854,9 @@ export class StasisCallController extends EventEmitter {
   get hasPendingDrainWork(): boolean {
     if (this.calls.size > 0 || this.pendingDrainOperations > 0) return true;
     const now = Date.now();
-    for (const { expiresAt, endedAt } of this.pendingRecordingEnds.values()) {
-      if (expiresAt > now && endedAt === undefined) return true;
+    for (const recording of this.pendingRecordingEnds.values()) {
+      const { expiresAt, endedAt, isRefuted } = recording;
+      if (expiresAt > now && (endedAt === undefined || isRefuted)) return true;
     }
     for (const recording of this.recordingNameToCall.values()) {
       if (recording.drainUntil !== undefined && recording.drainUntil > now)
@@ -3466,8 +3469,7 @@ export class StasisCallController extends EventEmitter {
     recording: PendingRecordingEnd,
     event: AriStasisEndEvent,
   ): void {
-    const { sessionId, pairedCaptureId } = recording;
-    if (this.emitTrustedRecordingEnd(sessionId, event, pairedCaptureId))
+    if (this.emitTrustedRecordingEnd(recording, event))
       recording.endedAt = event.timestamp;
   }
 
@@ -3641,10 +3643,10 @@ export class StasisCallController extends EventEmitter {
   }
 
   private emitTrustedRecordingEnd(
-    sessionId: string,
+    recording: PendingRecordingEnd,
     event: AriStasisEndEvent,
-    pairedCaptureId?: string,
   ): boolean {
+    const { sessionId, pairedCaptureId, caller } = recording;
     const endedAt = parseAriTime(event.timestamp);
     const createdAt = parseAriTime(event.channel.creationtime);
     if (
@@ -3656,27 +3658,31 @@ export class StasisCallController extends EventEmitter {
     }
     const end = new Date(endedAt).toISOString();
     if (pairedCaptureId) {
-      void this.trackDrainOperation(() =>
-        this.publishFinalPairedRecording(
+      void this.trackDrainOperation(async () => {
+        const isRefuted = await this.publishFinalPairedRecording(
           sessionId,
           event.channel.id,
           pairedCaptureId,
           end,
-        ),
-      );
+        );
+        if (recording.endedAt === event.timestamp)
+          recording.isRefuted =
+            isRefuted && caller.channel.creationtime === undefined;
+      });
     } else {
       this.emit("call.recording_call_ended", { sessionId, endedAt: end });
     }
     return true;
   }
 
+  /** Resolves true if PBX has no recording that ended then. */
   private async publishFinalPairedRecording(
     sessionId: string,
     channelId: string,
     captureId: string,
     endedAt: string,
-  ): Promise<void> {
-    if (!this.ariClient.readFinalPairedRecording) return;
+  ): Promise<boolean> {
+    if (!this.ariClient.readFinalPairedRecording) return false;
     const signal = AbortSignal.timeout(12_000);
     try {
       let capture: PbxTerminalPairedCapture;
@@ -3724,12 +3730,14 @@ export class StasisCallController extends EventEmitter {
           pairedCaptureId: captureId,
         });
       }
-    } catch {
+      return false;
+    } catch (error) {
       this.emit("call.recording_segment_failed", {
         sessionId,
         name: captureId,
         reason: "paired_recording_final_unavailable",
       });
+      return error instanceof AriHttpError && error.status === 409;
     }
   }
 

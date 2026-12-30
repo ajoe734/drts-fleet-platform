@@ -34392,6 +34392,52 @@ describe("paired carrier media start phase", () => {
     }
   });
 
+  it.each([
+    // The end that PBX tells is the one before which it cut his recording.
+    { isTimed: false, told: "his own", reads: 3, isWaiting: false },
+    { isTimed: false, told: "that of the next one", reads: 1, isWaiting: true },
+    { isTimed: true, told: "that of the next one", reads: 0, isWaiting: true },
+    // Only the end of a caller without a creation time can be another one's.
+    { isTimed: false, told: "one that PBX refutes", reads: 1, isWaiting: true },
+    { isTimed: true, told: "one that PBX refutes", reads: 1, isWaiting: false },
+    { isTimed: false, told: "one in an outage", reads: 0, isWaiting: false },
+  ])(
+    "waits up to 30 seconds for the StasisEnd of a recorded caller unless PBX told it (told: $told, creation times: $isTimed)",
+    async ({ isTimed, told, reads, isWaiting }) => {
+      const pbx = pbxHolds();
+      const c = callersInTurn(pbx, { isTimed });
+      const { f } = c;
+      const { controller } = f.gateway;
+      const { pendingRecordingEnds: kept } = controller as unknown as {
+        pendingRecordingEnds: Map<string, { expiresAt: number }>;
+      };
+      try {
+        await c.start(0);
+        await c.connect();
+        await c.record(0);
+        await c.tell(0, "ChannelHangupRequest", 10);
+        await f.waitForCondition(() => f.bridgeMembers.size === 0);
+        expect(controller.hasPendingDrainWork).toBe(true);
+        if (told === "one in an outage")
+          Object.assign(f.ari, {
+            readFinalPairedRecording: () =>
+              Promise.reject(new AriHttpError(503, "busy")),
+          });
+        await c.tell(
+          told === "that of the next one" ? 1 : 0,
+          "StasisEnd",
+          told === "one that PBX refutes" ? 1 : 0,
+        );
+        expect(c.takeRead().reads).toBe(reads);
+        expect(controller.hasPendingDrainWork).toBe(isWaiting);
+        for (const recording of kept.values()) recording.expiresAt = Date.now();
+        expect(controller.hasPendingDrainWork).toBe(false);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
   it("tells a handoff when a caller ended although his StasisStart came once more and PBX sent it later", async () => {
     const pbx = pbxHolds();
     const c = callersInTurn(pbx, { isTimed: true });
@@ -34510,11 +34556,17 @@ describe("paired carrier media start phase", () => {
             await pause();
             pbx.held.delete("chan-1");
           }
+          const { status } = f.gateway;
           await c.tell(0);
           const own = c.takeRead();
           for (const n of [0, 1]) await c.tell(n);
           await settled(f);
-          return { next, own, again: c.takeRead() };
+          return {
+            next,
+            isWaiting: status.pendingCarrierWork,
+            own,
+            again: c.takeRead(),
+          };
         } finally {
           f.cleanup();
         }
@@ -34533,6 +34585,7 @@ describe("paired carrier media start phase", () => {
                   },
                 ],
               },
+          isWaiting: true,
           own: allRead("session-1"),
           again: nothingRead,
         })),
