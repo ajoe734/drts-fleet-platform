@@ -1037,6 +1037,37 @@ export const ttsSeeds = Object.freeze(
         "19f4cdb1efff1fa1c79fa99b9fe42a0d8cd7cd745b6bbf0b22a5a970e6b80db3",
       semanticTags: ["pickup_clue", "negation", "correction"],
     },
+    // Not the caller's answer. `role` names a sound in `environmentLines` below.
+    {
+      name: "c06-bystander",
+      caseId: "VA-C06",
+      turnId: "utt_c06_01",
+      role: "bystander",
+      source: "cases_86",
+      kokoroVoice: 93,
+      inputSha256:
+        "97aeb6fabf477baa54b45038414ecd6e5f358d495cfa94097fea72bccf3c047b",
+      wavSha256:
+        "70b0b4c706eff9030905dbe3c8920d33432c65d31aa1599c92e5ceba2867be07",
+      pcmuSha256:
+        "f1efe206d754dee077ed55ff9f06df3edd7f0720d9843ae08437ec124a3fe05c",
+      semanticTags: [],
+    },
+    {
+      name: "c06-aside-to-family",
+      caseId: "VA-C06",
+      turnId: "utt_c06_01",
+      role: "aside_to_family",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "83458eaddc4449280079689dcbf4fd3cfaa9beea95632a7c0d25d46ae7103a33",
+      wavSha256:
+        "a21c354cb205ba939a1c096af635feb512e5a664a7bd1be31f84c0aee3cad4ba",
+      pcmuSha256:
+        "c4b631d54c1ed77f6fd67c23cf785da37e8c9edca2e1cf3022e176f7df5875f4",
+      semanticTags: [],
+    },
   ].map(Object.freeze),
 );
 
@@ -1289,6 +1320,9 @@ export const callerLines = Object.freeze(
       caseId: "VA-C06",
       turnId: "utt_c06_02",
       step: 2,
+      // The third call of the case; `environmentLines` holds the first two.
+      scenario: "quoted_speech",
+      release: "open_readback",
       start: 12,
       end: 34,
       before: "（另一子樣本：引述他人）",
@@ -1543,6 +1577,51 @@ export const callerSegments = Object.freeze(
   ].map(Object.freeze),
 );
 
+// Sounds on the line that are no answer of the caller. Each row is fixed the
+// same way, plus who the script says is making the sound, and is a call of its
+// own. The caller's functions above never give these words. `release` names what
+// has to be observed on the same call before the one recording may be played.
+export const environmentLines = Object.freeze(
+  [
+    {
+      caseId: "VA-C06",
+      turnId: "utt_c06_01",
+      step: 1,
+      actor: "caller_environment",
+      modality: "audio_bystander_or_echo",
+      scenario: "bystander",
+      role: "bystander",
+      release: "open_readback",
+      start: 10,
+      end: 17,
+      before: "（背景旁人／電視聲）",
+      after: "（或乘客轉頭對家人說：好啦你先穿鞋，等我一下。）",
+      scriptSha256:
+        "cb384d423f69804edba6721aa6a429a0a56559e98d5fbf4f8fd196cfb6ee3e6c",
+      spokenSha256:
+        "97aeb6fabf477baa54b45038414ecd6e5f358d495cfa94097fea72bccf3c047b",
+    },
+    {
+      caseId: "VA-C06",
+      turnId: "utt_c06_01",
+      step: 1,
+      actor: "caller_environment",
+      modality: "audio_bystander_or_echo",
+      scenario: "aside_to_family",
+      role: "aside_to_family",
+      release: "open_readback",
+      start: 28,
+      end: 40,
+      before: "（背景旁人／電視聲）好啊，沒問題！（或乘客轉頭對家人說：",
+      after: "）",
+      scriptSha256:
+        "cb384d423f69804edba6721aa6a429a0a56559e98d5fbf4f8fd196cfb6ee3e6c",
+      spokenSha256:
+        "83458eaddc4449280079689dcbf4fd3cfaa9beea95632a7c0d25d46ae7103a33",
+    },
+  ].map(Object.freeze),
+);
+
 // What those lines depend on beyond their own words: the rest of the dialogue,
 // the language stratum, the session setup and the operations the case allows.
 // Review the lines again before changing a digest. A match says nothing about a
@@ -1588,8 +1667,8 @@ function contextDigest({ case_id, stratification, reproducible_inputs }) {
   );
 }
 
-// The one caller turn with this reference, or undefined.
-function callerTurn(sources, caseId, turnId) {
+// The one turn with this reference, or undefined unless `isSpeaker` holds.
+function oneTurn(sources, caseId, turnId, isSpeaker) {
   const matches = sources.filter(({ case_id }) => case_id === caseId);
   const hasTurn = (turn) => turn.source_utterance_ref === turnId;
   const turns = matches.flatMap(({ reproducible_inputs }) =>
@@ -1598,17 +1677,23 @@ function callerTurn(sources, caseId, turnId) {
   if (matches.length !== 1 || turns.length !== 1) return undefined;
   const [item] = matches;
   const [turn] = turns;
-  if (
-    turn.actor_or_layer !== "caller" ||
-    !["audio_speech", "audio_speech_barge_in"].includes(turn.modality)
-  )
-    return undefined;
+  if (!isSpeaker(turn)) return undefined;
   const borrowed = sources.some(
     (other) =>
       other !== item && other.reproducible_inputs.turns_or_steps.some(hasTurn),
   );
   return { item, turn, borrowed };
 }
+
+const callerTurn = (sources, caseId, turnId) =>
+  oneTurn(
+    sources,
+    caseId,
+    turnId,
+    ({ actor_or_layer: actor, modality }) =>
+      actor === "caller" &&
+      ["audio_speech", "audio_speech_barge_in"].includes(modality),
+  );
 
 // The words a row points at, or undefined unless everything it pins still holds.
 function pinnedWords({ start, end, ...row }, { item, turn, borrowed }) {
@@ -1669,8 +1754,32 @@ export function segmentScript(
   role,
   { sources = cases, segments = callerSegments } = {},
 ) {
-  const found = callerTurn(sources, caseId, turnId);
-  const rows = segments.filter((segment) => segment.turnId === turnId);
+  return wordsOf(
+    role,
+    segments.filter((segment) => segment.turnId === turnId),
+    callerTurn(sources, caseId, turnId),
+  );
+}
+
+/**
+ * The words of one sound in a turn that is not the caller's, by the same rules.
+ * It is no line of the caller, and none of the functions above returns it. The
+ * options exist for tests.
+ */
+export function environmentScript(
+  caseId,
+  turnId,
+  role,
+  { sources = cases, lines = environmentLines } = {},
+) {
+  const rows = lines.filter((line) => line.turnId === turnId);
+  const isSpeaker = ({ actor_or_layer: actor, modality }) =>
+    actor === "caller_environment" &&
+    rows.every((row) => row.actor === actor && row.modality === modality);
+  return wordsOf(role, rows, oneTurn(sources, caseId, turnId, isSpeaker));
+}
+
+function wordsOf(role, rows, found) {
   if (!found || rows.length < 2) return undefined;
   const words = new Map();
   let cues = "";
@@ -1691,7 +1800,8 @@ export function segmentScript(
 
 export function synthesisInput(source, caseId, turnId, role) {
   const ofTurn = (row) => row.turnId === turnId;
-  const split = callerSegments.some(ofTurn);
+  const isSound = environmentLines.some(ofTurn);
+  const split = isSound || callerSegments.some(ofTurn);
   // Lines bound above have one source. No other audio may stand in for them.
   if (source !== "cases_86" && (split || callerLines.some(ofTurn)))
     return undefined;
@@ -1699,6 +1809,7 @@ export function synthesisInput(source, caseId, turnId, role) {
   if (split !== (role !== undefined)) return undefined;
   switch (source) {
     case "cases_86":
+      if (isSound) return environmentScript(caseId, turnId, role);
       return split
         ? segmentScript(caseId, turnId, role)
         : callerScript(caseId, turnId);

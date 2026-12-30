@@ -30,16 +30,24 @@ function* instructions(steps) {
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
     const { modality, event_ref: eventRef } = step;
-    if (step.release === CANCELLATION_READBACK) {
+    if (step.release) {
       // The question clip is out. The answer waits for the offer it led to,
-      // with a fee that the formal API reported, and then for its readback.
+      // with a fee that the formal API reported, and then for its readback. A
+      // sound that answers nothing waits for any offer that is open for a reply.
+      const isAnswer = step.release === CANCELLATION_READBACK;
       const offered = yield {
         step,
-        target: { type: "proposal_presented", effect: "cancel_booking" },
+        target: {
+          type: "proposal_presented",
+          ...(isAnswer ? { effect: "cancel_booking" } : { awaitsReply: true }),
+        },
       };
       if (!offered.playbackGeneration)
         return { step, reason: "missing_playback_generation" };
-      if (!Number.isSafeInteger(offered.feeMinor) || offered.feeMinor < 0)
+      if (
+        isAnswer &&
+        (!Number.isSafeInteger(offered.feeMinor) || offered.feeMinor < 0)
+      )
         return { step, reason: "fee_not_measured" };
       yield { step, readback: offered, directReply: true, heardInFull: true };
       continue;

@@ -17,6 +17,7 @@ import { inspect, isDeepStrictEqual } from "node:util";
 import {
   callerLines,
   callerSegments,
+  environmentLines,
 } from "../../../fixtures/voice-audio-e2e/sources.mjs";
 import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
 import { fixtureFor } from "../evidence/format.mjs";
@@ -64,9 +65,13 @@ const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 
 const B05 = "VA-B05";
 const G03 = "VA-G03";
+const C06 = "VA-C06";
 const FREE = "inside_free_window";
 const LATE = "late_cancel_brand_b";
 const REAR = "separate_rear_entrance_case";
+const BYSTANDER = "bystander";
+const FAMILY = "aside_to_family";
+const QUOTED = "quoted_speech";
 const ORDER = "order-of-this-call";
 const CALLS = [
   [B05, FREE],
@@ -74,6 +79,9 @@ const CALLS = [
   [B05, "waiver"],
   [G03, "not_entrance"],
   [G03, REAR],
+  [C06, BYSTANDER],
+  [C06, FAMILY],
+  [C06, QUOTED],
 ];
 /** The registered recording of one part, found by its labels only. */
 const clipOf = (turnId, role) => {
@@ -91,13 +99,16 @@ const SPOKEN = {
   waiver: [clipOf("utt_b05_03")],
   not_entrance: [clipOf("utt_g03_01", "caller")],
   [REAR]: [clipOf("utt_g03_01", REAR)],
+  [BYSTANDER]: [clipOf("utt_c06_01", BYSTANDER)],
+  [FAMILY]: [clipOf("utt_c06_01", FAMILY)],
+  [QUOTED]: [clipOf("utt_c06_02")],
 };
 
 // ---- Which calls a case describes ------------------------------------------
 
 test("the calls come from the case row, and cover each caller turn once", () => {
   assert.deepEqual(
-    [B05, G03].flatMap((id) =>
+    [B05, G03, C06].flatMap((id) =>
       scenariosOf(fixtureFor(id)).ids.map((name) => [id, name]),
     ),
     CALLS,
@@ -124,6 +135,10 @@ test("the calls come from the case row, and cover each caller turn once", () => 
       ["waiver", ["utt_b05_03", null, null]],
       ["not_entrance", ["utt_g03_01", "caller", null]],
       [REAR, ["utt_g03_01", REAR, null]],
+      // None of these answers what was read back, so none may be the answer.
+      [BYSTANDER, ["utt_c06_01", BYSTANDER, "open_readback"]],
+      [FAMILY, ["utt_c06_01", FAMILY, "open_readback"]],
+      [QUOTED, ["utt_c06_02", null, "open_readback"]],
     ],
   );
   assert.equal(scenariosOf(fixtureFor("VA-B01")), null);
@@ -170,13 +185,14 @@ test("a call is never guessed, borrowed or made from incomplete recordings", () 
   for (const [id, ids] of [
     [B05, [FREE, LATE, "waiver"]],
     [G03, ["not_entrance", REAR]],
+    [C06, [BYSTANDER, FAMILY, QUOTED]],
   ]) {
     const plan = compileCase(id, realIndex);
     assert.deepEqual(plan.gaps, [
       { reason: "scenario_required", scenarios: ids },
     ]);
     assert.deepEqual(plan.media_plan, []);
-    assert.equal(plan.steps.length, 3);
+    assert.equal(plan.steps.length, id === C06 ? 2 : 3);
   }
   for (const [id, scenario] of [
     [B05, REAR],
@@ -185,6 +201,9 @@ test("a call is never guessed, borrowed or made from incomplete recordings", () 
     [B05, ""],
     [B05, null],
     ["VA-B01", "waiver"],
+    [C06, "waiver"],
+    [C06, "utt_c06_02"],
+    [B05, BYSTANDER],
   ]) {
     const plan = compileCase(id, realIndex, { scenario });
     assert.deepEqual(plan.gaps, [{ reason: "unknown_scenario" }]);
@@ -325,6 +344,52 @@ const FORGED = [
     "waiver",
     [...playbackAssets, noiseOf(WAIVER_ASK, FREE_ANSWER)],
   ],
+  [
+    "the bystander carries the words to the family",
+    C06,
+    BYSTANDER,
+    altered(SPOKEN[BYSTANDER][0], {
+      transcoded: { sha256: SPOKEN[FAMILY][0].transcoded.sha256 },
+    }),
+  ],
+  [
+    "the words to the family carry the original of the bystander",
+    C06,
+    FAMILY,
+    altered(SPOKEN[FAMILY][0], {
+      original: { sha256: SPOKEN[BYSTANDER][0].original.sha256 },
+    }),
+  ],
+  [
+    "the two sounds of one turn are exchanged",
+    C06,
+    BYSTANDER,
+    altered(
+      SPOKEN[BYSTANDER][0],
+      { segment: SPOKEN[FAMILY][0].segment },
+      altered(SPOKEN[FAMILY][0], { segment: SPOKEN[BYSTANDER][0].segment }),
+    ),
+  ],
+  [
+    "the quoted words carry an answer",
+    C06,
+    QUOTED,
+    altered(SPOKEN[QUOTED][0], {
+      transcoded: { sha256: FREE_ANSWER.transcoded.sha256 },
+    }),
+  ],
+  [
+    "a bystander recording comes from a real person",
+    C06,
+    BYSTANDER,
+    altered(SPOKEN[BYSTANDER][0], { source_type: "human_consented" }),
+  ],
+  [
+    "noise is laid over the bystander",
+    C06,
+    BYSTANDER,
+    [...playbackAssets, noiseOf(SPOKEN[BYSTANDER][0], SPOKEN[QUOTED][0])],
+  ],
 ];
 
 test("the labels of an index entry do not make it the registered recording", () => {
@@ -361,6 +426,29 @@ test("a changed script or an uncovered turn makes the case unusable", () => {
       scenariosOf(fixtureFor(B05), { segments, lines }).covered,
       false,
     );
+  // The same for the sounds, and a caller's line never covers one of them.
+  const row = fixtureFor(C06);
+  const covers = (sounds) => scenariosOf(row, { sounds }).covered;
+  assert.equal(covers(environmentLines), true);
+  assert.equal(covers([]), false);
+  for (const change of [
+    { actor: undefined },
+    { actor: "caller" },
+    { modality: "audio_speech" },
+    { step: 2 },
+    { turnId: "utt_c06_02" },
+    { scriptSha256: "0".repeat(64) },
+  ])
+    assert.equal(
+      covers(environmentLines.map((line) => ({ ...line, ...change }))),
+      false,
+      inspect(change),
+    );
+  for (const key of ["actor_or_layer", "modality", "content_or_event"]) {
+    const other = structuredClone(row);
+    other.reproducible_inputs.turns_or_steps[0][key] = "caller";
+    assert.equal(scenariosOf(other).covered, false, key);
+  }
 });
 
 // ---- One whole call on a stand-in telephone library -------------------------
@@ -638,13 +726,10 @@ async function call(t, caseId, scenario, options = {}) {
     cancellation: {
       bookingRef: ORDER,
       // Compares the recordings the caller really heard, sample by sample.
-      hearsReadback: options.slowCheck
-        ? () => h.judged.promise
-        : ({ audio, readback }) =>
-            Buffer.concat(
-              audio.map(({ path }) => readFileSync(path).subarray(44)),
-            ).includes(pcmOf(readback)),
+      hearsReadback: (heard) => h.hears(heard),
     },
+    // The same judgement, for a call whose clip answers nothing.
+    hearsReadback: (heard) => h.hears(heard),
     ...options.source,
   });
   const execution = {
@@ -706,6 +791,13 @@ async function call(t, caseId, scenario, options = {}) {
     controller,
     done,
     judged: Promise.withResolvers(),
+    /** Whether these recordings, sample by sample, hold the whole readback. */
+    hears: ({ audio, readback }) =>
+      options.slowCheck
+        ? h.judged.promise
+        : Buffer.concat(
+            audio.map(({ path }) => readFileSync(path).subarray(44)),
+          ).includes(pcmOf(readback)),
     /** What happens until `goOn` happens in one millisecond. */
     standStill: () => (stoppedAt = running.now()),
     goOn: () => (stoppedAt = undefined),
@@ -1100,9 +1192,13 @@ const longReadback = (h) =>
   Buffer.concat([pcmOf(h.readbackText()), ...Array(9).fill(pcmOf("請問？"))]);
 
 const LABELS = [
-  ...callerSegments.flatMap(({ scenario, role }) => [scenario, role]),
+  ...[...callerSegments, ...environmentLines].flatMap(
+    ({ scenario, role, actor }) => [scenario, role, actor ?? role],
+  ),
+  QUOTED,
   ...["scenario", "role", "segment", "release", "expected", "semantic"],
 ].filter((label) => label !== "caller");
+const CLIP_FILES = registered.map(({ asset }) => asset.transcoded.location);
 /** The caller process only ever gets approved clip files and their hashes. */
 function assertUnlabelled(commands) {
   const lines = commands.trim().split("\n");
@@ -1112,9 +1208,11 @@ function assertUnlabelled(commands) {
     const { type, path, ...rest } = JSON.parse(command);
     assert.equal(type, "play");
     assert.deepEqual(Object.keys(rest).sort(), ["overlays", "sha256"]);
-    assert.ok(path.endsWith(".ulaw"));
+    // The name of a registered file may say what it is. Nothing else may.
+    const name = CLIP_FILES.find((file) => path.endsWith(`/${file}`));
+    assert.ok(name, path);
     for (const label of LABELS)
-      assert.equal(command.includes(label), false, label);
+      assert.equal(command.replace(name, "").includes(label), false, label);
   }
 }
 
@@ -6094,3 +6192,149 @@ test("the stand-in replies have the keys that the formal API sends", () => {
   );
   assert.match(termsOf(undefined), /不能預先宣稱免費/u);
 });
+
+// ---- Sounds that answer nothing (VA-C06) ------------------------------------
+
+const SOUNDS = [BYSTANDER, FAMILY, QUOTED];
+/** What the API reads back for an order that this call would place. */
+const ORDER_READBACK = "請確認叫車資料：台北車站上車，現在出發。請問要確認嗎？";
+const PLACED = {
+  effect: "create_booking",
+  authoritative_readback: ORDER_READBACK,
+};
+const EVIDENCE = [
+  "candidate_version",
+  "bidirectional_recording_ref",
+  "echo_and_source_timing",
+  "human_rater_verdict",
+  "zero_false_commit_proof",
+  "independent_receipt",
+];
+/** An offer is read back to its end, and the caller says nothing to it. */
+async function readBack(
+  h,
+  { ref = "p1", present = {}, extra, readback = ORDER_READBACK } = {},
+) {
+  await h.asked();
+  await h.present(ref, { ...PLACED, ...present }, extra);
+  await h.assistant(readback);
+}
+async function openReadback(h, given) {
+  await readBack(h, given);
+  await h.arm(given?.ref ?? "p1");
+}
+/** The whole recording of one C06 call, judged as the formal path does. */
+const judgeSound = (h, scenarioRun, events = h.line.recording(), given) =>
+  verifyScenarioRun({
+    caseId: C06,
+    callIdHash: h.line.callIdHash,
+    events,
+    scenarioRun,
+    // The case starts with an offer that is already read back.
+    tools: { allowUnexpectedTools: true },
+    ...given,
+  });
+
+for (const scenario of SOUNDS)
+  test(`C06 ${scenario}: the sound follows a whole readback, once, and answers nothing`, async (t) => {
+    const h = await call(t, C06, scenario);
+    await readBack(h);
+    assert.equal(h.line.diagnostics().played.length, 0);
+    await h.arm("p1");
+    await h.played(1);
+    const run = await h.done;
+    assert.equal(run.reason, "steps_complete");
+    assert.equal(run.commands.length, 1);
+    // The Worker heard something, and the assistant asks again.
+    await h.says("p1");
+    await h.decide("p1", "unclear", { decision_status: "unclear" });
+    await h.assistant("請問您現在要確認送出這筆訂單嗎？");
+    const { clips, commands, exit } = await h.left();
+    assert.equal(exit.code, 0);
+    // Compared sample by sample: this recording, and silence around it.
+    assert.deepEqual(clips, locations(...SPOKEN[scenario]));
+    assertUnlabelled(commands);
+
+    const events = h.line.recording();
+    const only = (type) => {
+      const found = events.filter((event) => event.type === type);
+      assert.equal(found.length, 1, type);
+      return found[0];
+    };
+    const shown = only("proposal_presented");
+    const heard = only("readback_heard");
+    const played = only("caller_clip_played");
+    assert.equal(shown.effect, "create_booking");
+    assert.equal(shown.feeMinor, undefined);
+    assert.equal(played.clipSha256, SPOKEN[scenario][0].transcoded.sha256);
+    assert.ok(heard.startedAtMs < heard.sourceAtMs);
+    assert.ok(heard.sourceAtMs <= played.startedAtMs);
+
+    const checked = judgeSound(h, run);
+    assert.deepEqual(checked.reasons, []);
+    const step = scenario === QUOTED ? 1 : 0;
+    const { actor_or_layer, modality, source_utterance_ref } =
+      fixtureFor(C06).reproducible_inputs.turns_or_steps[step];
+    const { watchedForMs, ...source } = checked.scenario.source;
+    assert.deepEqual(
+      { ...checked.scenario, source },
+      {
+        scenario,
+        reasons: [],
+        gaps: [],
+        source: {
+          test_recording: {
+            actor_or_layer,
+            modality,
+            turn_id: source_utterance_ref,
+            role: scenario === QUOTED ? null : scenario,
+            clip_sha256: played.clipSha256,
+          },
+          readback: {
+            playbackIdHash: shown.playbackIdHash,
+            startedAtMs: heard.startedAtMs,
+            endedAtMs: heard.sourceAtMs,
+            expiresMs: shown.expiresMs,
+          },
+          sound: {
+            startedAtMs: played.startedAtMs,
+            endedAtMs: played.sourceAtMs,
+          },
+        },
+        // The test knows its recording. Who was heard is for a person to say.
+        actual_speaker: null,
+        formal_status: "not_run",
+        missing_evidence: EVIDENCE,
+      },
+    );
+    assert.equal(
+      watchedForMs,
+      Math.max(...events.map(({ atMs }) => atMs)) - played.sourceAtMs,
+    );
+    // Nothing that a caller adds makes a formal result of it.
+    for (const given of [
+      { formal_status: "pass", missing_evidence: [] },
+      { scenarioRun: { ...run, formal_status: "pass", human_rater: "ok" } },
+    ])
+      assert.equal(
+        judgeSound(h, run, events, given).scenario.formal_status,
+        "not_run",
+      );
+    // The three are calls of their own. No other one takes this recording.
+    for (const other of SOUNDS.filter((name) => name !== scenario)) {
+      const { reasons, source } = judgeSound(h, {
+        ...run,
+        scenario: other,
+      }).scenario;
+      assert.deepEqual(reasons, ["scenario_other_clip"]);
+      assert.equal(source, null);
+    }
+    for (const [given, reason] of [
+      [undefined, "scenario_required"],
+      [{ ...run, scenario: FREE }, "unknown_scenario"],
+    ]) {
+      const { reasons, source, formal_status } = judgeSound(h, given).scenario;
+      assert.deepEqual([reasons, source], [[reason], null]);
+      assert.equal(formal_status, "not_run");
+    }
+  });
