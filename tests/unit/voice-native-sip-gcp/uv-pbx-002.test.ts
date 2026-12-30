@@ -37977,4 +37977,30 @@ describe("paired carrier media start phase", () => {
       await eachWay(run);
     },
   );
+
+  it("has no work left for a shutdown once a caller whose admission is never answered is hung up", async () => {
+    const run = async (paired: boolean) => {
+      const pbx = scriptedPbx();
+      const c = callersInTurn(pbx, {
+        paired,
+        isTimed: true,
+        whileAdmitting: () => new Promise(() => undefined),
+      });
+      const { f } = c;
+      try {
+        await c.start(0);
+        await until(f, () => c.getAdmissions() === 1);
+        f.gateway.controller.beginDrain();
+        await f.gateway.controller.abortUnattachedCallsForDrain();
+        expect(pbx.held.has("chan-1")).toBe(false);
+        expect(f.gateway.status).toMatchObject({
+          activeCarrierCalls: 0,
+          pendingCarrierWork: false,
+        });
+      } finally {
+        f.cleanup();
+      }
+    };
+    await Promise.all(eitherTime.map(run));
+  });
 });
