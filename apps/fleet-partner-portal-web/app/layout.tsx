@@ -21,6 +21,30 @@ export const metadata: Metadata = {
 
 export const dynamic = "force-dynamic";
 
+const SUPPLY_SUBMISSION_DETAIL_PREFIX = "/supply/submissions/";
+
+function isSupplySubmissionDetailPath(
+  pathname: string | null | undefined,
+): boolean {
+  if (!pathname || !pathname.startsWith(SUPPLY_SUBMISSION_DETAIL_PREFIX)) {
+    return false;
+  }
+  const submissionId = pathname.slice(SUPPLY_SUBMISSION_DETAIL_PREFIX.length);
+  if (
+    submissionId.length === 0 ||
+    submissionId.includes("/") ||
+    submissionId.includes("?") ||
+    submissionId.includes("#")
+  ) {
+    return false;
+  }
+  return (
+    submissionId !== "." &&
+    submissionId !== ".." &&
+    submissionId.trim().length > 0
+  );
+}
+
 export default async function RootLayout({
   children,
 }: {
@@ -28,10 +52,11 @@ export default async function RootLayout({
 }) {
   const locale = await getServerLocale();
   const requestHeaders = await headers();
+  const requestPathname = requestHeaders.get("x-drts-fleet-pathname");
   // Public account-entry pages (/login, /invite, /forgot-password,
   // /reset-password) stand alone: no portal chrome or nav-badge API reads
   // for a visitor who has no session yet.
-  if (isFleetPublicEntryPagePath(requestHeaders.get("x-drts-fleet-pathname"))) {
+  if (isFleetPublicEntryPagePath(requestPathname)) {
     return (
       <html lang={locale}>
         <body style={{ margin: 0, minHeight: "100dvh" }}>
@@ -42,18 +67,26 @@ export default async function RootLayout({
     );
   }
   const hostOnly =
-    isHostPortalPath(requestHeaders.get("x-drts-fleet-pathname") ?? "") ||
+    isHostPortalPath(requestPathname ?? "") ||
     Boolean(
       requestHeaders.get("x-host-partner-id")?.trim() ||
       process.env.DRTS_HOST_PARTNER_ID?.trim(),
     );
   const env = normalizeServerRuntimeEnv(process.env.DRTS_ENV);
+  // Supply submission detail pages (/supply/submissions/<id>) load only the
+  // single requested submission. Skip nav-badge aggregation here so opening
+  // a renewal detail does not pull the full-fleet submissions list, drivers,
+  // and cases payloads while keeping full portal navigation intact.
+  const navBadges =
+    hostOnly || isSupplySubmissionDetailPath(requestPathname)
+      ? undefined
+      : await loadNavBadges();
   // The document demo ("文件示範 · SIMULATION") is a scoped, clearly-labelled
   // local simulation (see app/demo). Require an explicit opt-in in a known
   // non-production tier; absent or invalid deployment configuration hides it.
   const fleetNav = hostOnly
     ? []
-    : buildFleetPortalNav(locale, await loadNavBadges(), {
+    : buildFleetPortalNav(locale, navBadges, {
         demoEnabled:
           process.env.FLEET_DOCUMENT_DEMO_ENABLED === "true" &&
           env !== "production" &&
