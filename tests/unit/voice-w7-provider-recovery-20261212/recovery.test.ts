@@ -30,7 +30,11 @@ import {
 } from "../../../apps/voice-media-worker/src/dialogue/dialogue-provider-composition";
 import { VoiceDialogueState } from "../../../apps/voice-media-worker/src/dialogue/dialogue-state";
 import { MEDIA_WEBSOCKET_CONNECTION_ID_VAR } from "../../../apps/voice-media-worker/src/pbx/external-media-protocol";
-import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
+import * as pbxGateway from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
+import * as handoffWorker from "../../../apps/voice-media-worker/src/handoff/pbx-handoff-worker";
+import { main } from "../../../apps/voice-media-worker/src/server";
+import { MediaWorkerServer } from "../../../apps/voice-media-worker/src/server/media-worker-server";
+import * as apiFactory from "../../../apps/voice-media-worker/src/server/voice-api-client-factory";
 import type {
   NativeVoiceTransportLike,
   NativeAudioDuplexSession,
@@ -488,7 +492,7 @@ it.each([
   media.close.mockImplementation(() => {});
   const teardown = deferred();
   if (!order.includes("during teardown")) teardown.release();
-  const gateway = new PbxGateway(
+  const gateway = new pbxGateway.PbxGateway(
     {
       stasisAppName: carrier.application,
       carrierEndpointName: "carrier",
@@ -1224,31 +1228,20 @@ async function withMain(
   f: ReturnType<typeof fixture>,
   run: () => Promise<void>,
 ) {
-  vi.resetModules();
-  const start = vi.fn(async () => 0);
-  vi.doMock(
-    "../../../apps/voice-media-worker/src/server/media-worker-server",
-    () => ({
-      MediaWorkerServer: class {
-        start = start;
-      },
-    }),
-  );
-  vi.doMock("../../../apps/voice-media-worker/src/pbx/pbx-gateway", () => ({
-    createPbxGatewayFromEnv: () => f.pbx,
-  }));
-  vi.doMock(
-    "../../../apps/voice-media-worker/src/server/voice-api-client-factory",
-    () => ({
-      createVoiceApiClient: () => f.api,
-    }),
-  );
-  vi.doMock(
-    "../../../apps/voice-media-worker/src/handoff/pbx-handoff-worker",
-    () => ({
-      attachPbxHandoffWorker: () => () => undefined,
-    }),
-  );
+  // A late dynamic import after a timeout could start main with the next
+  // call's mocks. Keep the module loaded and bind only this call's I/O.
+  const start = vi
+    .spyOn(MediaWorkerServer.prototype, "start")
+    .mockResolvedValue(0);
+  const gateway = vi
+    .spyOn(pbxGateway, "createPbxGatewayFromEnv")
+    .mockReturnValue(f.pbx as unknown as pbxGateway.PbxGateway);
+  const client = vi
+    .spyOn(apiFactory, "createVoiceApiClient")
+    .mockReturnValue(f.api);
+  const handoff = vi
+    .spyOn(handoffWorker, "attachPbxHandoffWorker")
+    .mockReturnValue(() => undefined);
   vi.stubEnv("VOICE_NATIVE_ROUTE_ENABLED", "true");
   vi.stubEnv("VOICE_NATIVE_PROVIDER", "openai_realtime");
   vi.stubEnv("VOICE_NATIVE_REALTIME_API_KEY", "offline");
@@ -1259,10 +1252,9 @@ async function withMain(
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   try {
-    const { main } =
-      await import("../../../apps/voice-media-worker/src/server");
     await main({ nativeVoiceTransportFactory: f.transportFactory });
     expect(start).toHaveBeenCalledOnce();
+    expect(f.pbx.start).toHaveBeenCalledOnce();
     await run();
   } finally {
     f.pbx.emit("media.closed", { sessionId: "voice" });
@@ -1274,16 +1266,10 @@ async function withMain(
     log.mockRestore();
     warn.mockRestore();
     vi.unstubAllEnvs();
-    vi.doUnmock(
-      "../../../apps/voice-media-worker/src/server/media-worker-server",
-    );
-    vi.doUnmock("../../../apps/voice-media-worker/src/pbx/pbx-gateway");
-    vi.doUnmock(
-      "../../../apps/voice-media-worker/src/server/voice-api-client-factory",
-    );
-    vi.doUnmock(
-      "../../../apps/voice-media-worker/src/handoff/pbx-handoff-worker",
-    );
+    handoff.mockRestore();
+    client.mockRestore();
+    gateway.mockRestore();
+    start.mockRestore();
   }
 }
 
