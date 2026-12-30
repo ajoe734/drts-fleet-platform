@@ -1307,8 +1307,10 @@ function acceptsOwnedTripRoutePair(
 }
 
 type TripSubmission = {
+  action: string;
   driverId: string;
   isCurrent: () => boolean;
+  endWrite: () => void;
   finish: () => void;
 };
 
@@ -1379,10 +1381,16 @@ export default function TripScreen() {
   const [error, setError] = useState<string | (() => string) | null>(null);
   const [submittingAction, setSubmittingAction] = useState<string | null>(null);
   const submissionRef = useRef<TripSubmission | null>(null);
+  // A pending write follows its task across navigation. Once it settles,
+  // only the current screen stays locked for the subsequent readback.
+  const pendingWritesRef = useRef(new Map<string, TripSubmission>());
 
   // All actions acquire synchronously, before React updates the buttons.
   // Object identity distinguishes successive submissions of the same task.
-  function beginSubmission(action: string): TripSubmission | null {
+  function beginSubmission(
+    action: string,
+    source: "press" | "replay" = "press",
+  ): TripSubmission | null {
     const taskId = taskDetail?.taskId;
     if (!taskId || submissionRef.current || !isDriverIdentityProvisioned())
       return null;
@@ -1395,15 +1403,22 @@ export default function TripScreen() {
       getDriverId() === driverId;
     if (!isCurrentTask()) return null;
     const submission: TripSubmission = {
+      action,
       driverId,
       isCurrent: () => submissionRef.current === submission && isCurrentTask(),
+      endWrite() {
+        if (pendingWritesRef.current.get(taskId) === submission)
+          pendingWritesRef.current.delete(taskId);
+      },
       finish() {
+        submission.endWrite();
         if (submissionRef.current !== submission) return;
         submissionRef.current = null;
         if (tripMountedRef.current) setSubmittingAction(null);
       },
     };
     submissionRef.current = submission;
+    if (source === "press") pendingWritesRef.current.set(taskId, submission);
     setSubmittingAction(action);
     return submission;
   }
@@ -2307,6 +2322,7 @@ export default function TripScreen() {
 
   useEffect(() => {
     const unregister = registerProtectedCacheClearHandler(() => {
+      pendingWritesRef.current.clear();
       tripLoadGenerationRef.current += 1;
       tripLoadPendingRef.current = false;
       trackedTripTaskIdRef.current = null;
@@ -2914,8 +2930,11 @@ export default function TripScreen() {
   // Reset before the first actionable commit can receive a press. A passive
   // reset here can erase an acceptance that is already reading back its task.
   useLayoutEffect(() => {
-    submissionRef.current = null;
-    setSubmittingAction(null);
+    const pending = taskDetail?.taskId
+      ? pendingWritesRef.current.get(taskDetail.taskId)
+      : null;
+    submissionRef.current = pending ?? null;
+    setSubmittingAction(pending?.action ?? null);
     resetCompletionDraft();
     setForwardedActionResult(null);
   }, [taskDetail?.taskId]);
@@ -3219,7 +3238,9 @@ export default function TripScreen() {
   const replayProps: Parameters<typeof TripCompletionReplay>[0] = {
     activeTaskId: replayEligibleTaskId,
     submittingAction,
-    beginSubmission,
+    // The keyed replay hook unmounts on navigation. The API client already
+    // shares the pending request with the next instance by requestId.
+    beginSubmission: (action) => beginSubmission(action, "replay"),
     getPendingCompletion: async () => {
       const pending = await getPendingDriverTaskCompletion();
       claimedPendingCompletionRef.current = pending
@@ -3648,6 +3669,7 @@ export default function TripScreen() {
           return;
       }
 
+      submission.endWrite();
       if (!isCurrentTask()) return;
       if (updatedTaskReceipt) {
         setScopedActionReceipt({
@@ -3696,6 +3718,7 @@ export default function TripScreen() {
       }
       await loadTrip(false);
     } catch (actionError) {
+      submission.endWrite();
       const actionErrorMessage = getErrorMessage(actionError);
 
       if (getDriverIdentityIssue()) {
@@ -3741,6 +3764,7 @@ export default function TripScreen() {
         reasonCode: "driver_rejected",
         ...(reasonNote ? { reasonNote } : {}),
       });
+      submission.endWrite();
       if (!isCurrentAction()) return;
       if (rejected.actionReceipt) {
         setScopedActionReceipt({
@@ -3755,6 +3779,7 @@ export default function TripScreen() {
       if (isCurrentAction())
         Alert.alert(driverMessage("m1144"), driverMessage("m0565"));
     } catch (actionError) {
+      submission.endWrite();
       if (getDriverIdentityIssue()) {
         await routeToOnboardingAfterSessionFailure();
         return;
@@ -3811,6 +3836,7 @@ export default function TripScreen() {
               expectedOfferEpoch: actionOfferEpoch,
             })
           : await acceptForwardedDriverOffer(actionTaskId);
+      submission.endWrite();
       if (!isCurrentAction()) return;
       setForwardedActionResult(result);
       if (result.actionReceipt) {
@@ -3828,6 +3854,7 @@ export default function TripScreen() {
       );
       await loadTrip(false);
     } catch (acceptError) {
+      submission.endWrite();
       if (getDriverIdentityIssue()) {
         await routeToOnboardingAfterSessionFailure();
         return;
@@ -3989,6 +4016,7 @@ export default function TripScreen() {
               actionTaskId,
               "driver_declined_forwarded_offer",
             );
+      submission.endWrite();
       if (!isCurrentAction()) return;
       setPendingForwardedReject(null);
       if (result.outcome === "rejected") {
@@ -4034,6 +4062,7 @@ export default function TripScreen() {
       );
       await loadTrip(false);
     } catch (rejectError) {
+      submission.endWrite();
       if (getDriverIdentityIssue()) {
         await routeToOnboardingAfterSessionFailure();
         return;
