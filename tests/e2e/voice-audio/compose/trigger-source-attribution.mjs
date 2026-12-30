@@ -1,5 +1,7 @@
-// De-identified shadow observer of the createScenarioCall / triggerApi
-// boundary. Never modifies admission, forwarding, timing, or rejection logic.
+// De-identified observer of the createScenarioCall / triggerApi boundary.
+// Fails closed on unverifiable `sessions` POSTs (missing session segment or
+// before carrier StasisStart) via line.diagnostics().foreign.voiceApi without
+// altering valid same-session forwarding, timing, or admission logic.
 // Each library carries at most the preceding call's unambiguously bound
 // session token, so no raw identifier is retained across calls or emitted.
 
@@ -177,6 +179,19 @@ export function trackTriggerSource(
     current.known = { hashId, token };
   }
 
+  const rawDiagnostics = line.diagnostics;
+  let extraForeignVoiceApi = 0;
+  line.diagnostics = () => {
+    const d = rawDiagnostics();
+    if (extraForeignVoiceApi > 0) {
+      d.foreign = {
+        ...d.foreign,
+        voiceApi: d.foreign.voiceApi + extraForeignVoiceApi,
+      };
+    }
+    return d;
+  };
+
   const ari = line.observeAri;
   line.observeAri = (text) => {
     const result = ari(text);
@@ -253,9 +268,10 @@ export function trackTriggerSource(
     if (scope !== "sessions") return undefined;
 
     const snapshot = diagnostic(() => {
-      const at = safeNonNegInt(clock?.now?.());
-      const diagBefore = line.diagnostics();
-      const beforeForeign = diagBefore.foreign.voiceApi;
+      const at = safeNonNegInt(diagnostic(() => clock?.now?.()));
+      const diagBefore = rawDiagnostics();
+      const rawBeforeForeign = diagBefore.foreign.voiceApi;
+      const beforeForeign = rawBeforeForeign + extraForeignVoiceApi;
       const rawStage =
         diagBefore.waitingFor === null ? "ready" : diagBefore.waitingFor;
       const stage = VOICE_API_CALL_STAGES.includes(rawStage)
@@ -269,6 +285,7 @@ export function trackTriggerSource(
         ? diagnostic(() => hashId("session", id))
         : undefined;
       const carrierObserved = Boolean(carrier);
+      const unverified = !hasSessionId || !carrierObserved;
       const bound = carrierObserved ? admitted.get(carrier) : undefined;
       const carrierPending = carrierObserved
         ? Boolean(pending.get(carrier))
@@ -326,7 +343,9 @@ export function trackTriggerSource(
 
       return {
         at,
+        rawBeforeForeign,
         beforeForeign,
+        unverified,
         stage,
         lastEventAtMs,
         lastFrameAtMs,
@@ -351,7 +370,14 @@ export function trackTriggerSource(
         diagnostic(() => {
           if (settled) return;
           settled = true;
-          const afterForeign = line.diagnostics().foreign.voiceApi;
+          const rawAfterForeign = rawDiagnostics().foreign.voiceApi;
+          if (
+            snapshot.unverified &&
+            rawAfterForeign === snapshot.rawBeforeForeign
+          ) {
+            extraForeignVoiceApi += 1;
+          }
+          const afterForeign = rawAfterForeign + extraForeignVoiceApi;
           if (
             snapshot.beforeForeign === 0 &&
             afterForeign === 0 &&

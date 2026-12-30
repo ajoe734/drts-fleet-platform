@@ -1148,3 +1148,530 @@ test("concurrent normal same-session requests forward cleanly without voiceApiSo
   assert.equal(s.sourceError, undefined);
   assert.equal(s.voiceApiSource, undefined);
 });
+
+async function runUnboundScenario(
+  t,
+  {
+    withPrior = false,
+    mode,
+    readCall,
+  },
+) {
+  const library = await loadScenarioTriggers({ candidateSha, env: {} });
+  let forwarded = 0;
+  let rejectionCount = 0;
+  let played = 0;
+  let holdAdmission = false;
+  let admissionFailure = false;
+  let missingProviderCallId = false;
+  const hold = Promise.withResolvers();
+  const started = Promise.withResolvers();
+
+  const proxy = await observeBookingApi({
+    baseUrl: "http://127.0.0.1:1/api",
+    port: 0,
+    candidateSha,
+    inline: true,
+  });
+
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(new URL(url).hostname, "127.0.0.1");
+    const admission = new URL(url).pathname.endsWith("/pbx/admissions");
+    const request = JSON.parse(Buffer.from(init.body).toString());
+    if (!admission) forwarded++;
+    if (admission && holdAdmission) {
+      started.resolve();
+      await hold.promise;
+    }
+    if (admission && admissionFailure) {
+      const reply = new Response(
+        JSON.stringify({
+          error: { code: "UPSTREAM_FAIL", message: secretErrorText },
+        }),
+        { status: 500, headers: { "content-type": "application/json" } },
+      );
+      reply.headers.set("x-drts-candidate-sha", candidateSha);
+      return reply;
+    }
+    const reply = formalReply(
+      admission
+        ? {
+            sessionId:
+              request.providerCallId === "old-leg" ? previous : current,
+          }
+        : {},
+    );
+    reply.headers.set("x-drts-candidate-sha", candidateSha);
+    return reply;
+  });
+
+  const send = (path, body = {}) =>
+    proxy.forward(
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        url: "/api/callcenter/voice/" + path,
+      },
+      Buffer.from(JSON.stringify(body)),
+    );
+  const admit = (id) =>
+    send("pbx/admissions", missingProviderCallId ? {} : { providerCallId: id });
+  const post = (id, path, body = {}) =>
+    send("sessions/" + encodeURIComponent(id) + "/" + path, body);
+
+  async function open(id, leg, { emitCalling = true, initialNow = 290 } = {}) {
+    const controller = new AbortController();
+    let now = initialNow;
+    let frame;
+    const clock = { now: () => now, at: () => () => {} };
+    const ctx = await prepareScenario({ library, id, clock });
+    const dialog = createScenarioCall(ctx, {
+      signal: controller.signal,
+      makeUa({ onFrame }) {
+        frame = onFrame;
+        return {
+          dial() {},
+          play() {
+            played++;
+          },
+          hangup() {},
+        };
+      },
+    });
+    const trigger = dialog.start();
+    const api = triggerApi({
+      context: ctx,
+      line: dialog.line,
+      healthy: dialog.healthy,
+      trigger,
+      readCall,
+      onFailure: (error) => {
+        assert.equal(error.code, "trigger_source_error");
+        rejectionCount++;
+      },
+    });
+    const detach = proxy.onVoice((...args) => api.observe(...args));
+    const channel = { id: leg, protocol_id: ctx.callId };
+    const ari = (type, fields = {}) =>
+      dialog.line.observeAri(JSON.stringify({ type, channel, ...fields }));
+    const emit = (type, atMs, fields = {}) => frame({ type, atMs, ...fields });
+    if (emitCalling) {
+      now = 290;
+      emit("calling", 284, { callId: ctx.callId });
+    }
+    const stasis = () => ari("StasisStart");
+    function bridge() {
+      now = 350;
+      emit("answered", 336, { status: 200 });
+      ari("ChannelEnteredBridge", { bridge: { id: "bridge" } });
+      emit("rtp", 349, { direction: "ua_to_pbx_rtp" });
+      emit("rtp", 349, { direction: "pbx_to_ua_rtp" });
+      now = 563;
+      emit("speech_started", 563, { id: 1 });
+    }
+    async function close() {
+      controller.abort();
+      dialog.hangup();
+      await trigger.done;
+      detach();
+    }
+    return {
+      stasis,
+      bridge,
+      close,
+      ctx,
+      dialog,
+      trigger,
+      setNow: (v) => (now = v),
+    };
+  }
+
+  let active;
+  let pending;
+  t.after(async () => {
+    hold.resolve();
+    await active?.close();
+    await proxy.close();
+  });
+
+  if (withPrior) {
+    const old = await open("VA-R01", "old-leg");
+    old.stasis();
+    old.bridge();
+    await admit("old-leg");
+    assert.equal((await post(previous, "events")).statusCode, 201);
+    await old.close();
+    forwarded = 0;
+  }
+
+  if (mode === "beforeStasis" || mode === "malformedAdmissionBeforeStasis") {
+    active = await open("VA-A01", "current-leg", {
+      emitCalling: false,
+      initialNow: 118,
+    });
+    if (mode === "malformedAdmissionBeforeStasis") {
+      missingProviderCallId = true;
+      await admit("current-leg");
+      missingProviderCallId = false;
+    }
+  } else {
+    active = await open("VA-A01", "current-leg");
+    active.stasis();
+    active.bridge();
+    if (mode === "pending") {
+      holdAdmission = true;
+      pending = admit("current-leg");
+      await started.promise;
+      active.setNow(564);
+    } else if (mode === "failedAdmission") {
+      admissionFailure = true;
+      const failedReply = await admit("current-leg");
+      assert.equal(failedReply.statusCode, 500);
+      admissionFailure = false;
+    } else if (mode === "bound") {
+      await admit("current-leg");
+    }
+  }
+
+  const releasePending = async () => {
+    if (!pending) return null;
+    hold.resolve();
+    const res = await pending;
+    pending = undefined;
+    return res;
+  };
+
+  return {
+    send,
+    post,
+    setNow: active.setNow,
+    releasePending,
+    healthy: active.dialog.healthy,
+    stats: () => ({
+      forwarded,
+      played,
+      rejectionCount,
+      commands: active.trigger.commands().length,
+      foreign: active.dialog.line.diagnostics().foreign,
+      sourceError: structuredClone(active.ctx.trace.sourceError),
+      voiceApiSource: structuredClone(active.ctx.trace.voiceApiSource),
+    }),
+  };
+}
+
+test("pending admission rejects missing session segment /sessions before forwarding and stays rejected after admission resolves", async (t) => {
+  let readCallCount = 0;
+  const h = await runUnboundScenario(t, {
+    mode: "pending",
+    readCall: async () => {
+      readCallCount++;
+      throw Error("must not read call for unverifiable missing session segment");
+    },
+  });
+  await assert.rejects(
+    h.send("sessions", {
+      phone: secretPhone,
+      transcript: secretTranscript,
+      detail: secretErrorText,
+    }),
+    (err) => err.code === "trigger_source_error",
+  );
+  const expected = {
+    category: "unknown",
+    requestKind: "other_session_post",
+    stage: "session_ready",
+    carrierObserved: true,
+    admissionState: "unknown",
+    sameSessionVerifiable: false,
+    sameSession: null,
+    previousSessionMatch: null,
+    ordinal: 2,
+    atMs: 564,
+    sinceLastEventMs: 214,
+    sinceLastFrameMs: 1,
+    sinceCarrierStasisMs: 274,
+  };
+  const beforeRelease = h.stats();
+  assert.equal(beforeRelease.rejectionCount, 1);
+  assert.equal(beforeRelease.forwarded, 0);
+  assert.equal(beforeRelease.played, 0);
+  assert.equal(beforeRelease.commands, 0);
+  assert.equal(readCallCount, 0);
+  assert.deepEqual(beforeRelease.foreign, { ari: 0, voiceApi: 1 });
+  assert.deepEqual(beforeRelease.sourceError, EXPECTED_SOURCE_ERROR);
+  assert.deepEqual(beforeRelease.voiceApiSource, expected);
+  assertClosedVocabulary(beforeRelease.voiceApiSource);
+  const serialized = JSON.stringify(beforeRelease.voiceApiSource);
+  for (const secret of [current, secretPhone, secretTranscript, secretErrorText]) {
+    assert.equal(serialized.includes(secret), false, `leaked ${secret}`);
+  }
+
+  const admitRes = await h.releasePending();
+  assert.equal(admitRes.statusCode, 201);
+  assert.throws(() => h.healthy(), /trigger_source_error/u);
+  const afterRelease = h.stats();
+  assert.equal(afterRelease.forwarded, 0);
+  assert.deepEqual(afterRelease.foreign, { ari: 0, voiceApi: 1 });
+  assert.deepEqual(afterRelease.voiceApiSource, expected);
+
+  await assert.rejects(
+    h.post(current, "events"),
+    (err) => err.code === "trigger_source_error",
+  );
+  assert.equal(h.stats().forwarded, 0);
+  assert.equal(readCallCount, 0);
+});
+
+for (const spec of [
+  {
+    name: "before StasisStart at 118ms without prior call",
+    withPrior: false,
+    mode: "beforeStasis",
+    expected: {
+      category: "unknown",
+      requestKind: "other_session_post",
+      stage: "sip_invite",
+      carrierObserved: false,
+      admissionState: "unknown",
+      sameSessionVerifiable: false,
+      sameSession: null,
+      previousSessionMatch: null,
+      ordinal: 1,
+      atMs: 118,
+      sinceLastEventMs: null,
+      sinceLastFrameMs: null,
+      sinceCarrierStasisMs: null,
+    },
+  },
+  {
+    name: "before StasisStart at 118ms after bound prior call",
+    withPrior: true,
+    mode: "beforeStasis",
+    expected: {
+      category: "unknown",
+      requestKind: "other_session_post",
+      stage: "sip_invite",
+      carrierObserved: false,
+      admissionState: "unknown",
+      sameSessionVerifiable: false,
+      sameSession: null,
+      previousSessionMatch: null,
+      ordinal: 1,
+      atMs: 118,
+      sinceLastEventMs: null,
+      sinceLastFrameMs: null,
+      sinceCarrierStasisMs: null,
+    },
+  },
+  {
+    name: "after stasis and bridge before sending admission at 563ms",
+    withPrior: false,
+    mode: "beforeAdmission",
+    expected: {
+      category: "unknown",
+      requestKind: "other_session_post",
+      stage: "session_ready",
+      carrierObserved: true,
+      admissionState: "unknown",
+      sameSessionVerifiable: false,
+      sameSession: null,
+      previousSessionMatch: null,
+      ordinal: 1,
+      atMs: 563,
+      sinceLastEventMs: 213,
+      sinceLastFrameMs: 0,
+      sinceCarrierStasisMs: 273,
+    },
+  },
+  {
+    name: "after failed admission at 563ms",
+    withPrior: false,
+    mode: "failedAdmission",
+    expected: {
+      category: "unknown",
+      requestKind: "other_session_post",
+      stage: "session_ready",
+      carrierObserved: true,
+      admissionState: "unknown",
+      sameSessionVerifiable: false,
+      sameSession: null,
+      previousSessionMatch: null,
+      ordinal: 2,
+      atMs: 563,
+      sinceLastEventMs: 213,
+      sinceLastFrameMs: 0,
+      sinceCarrierStasisMs: 273,
+    },
+  },
+  {
+    name: "after binding (bound control)",
+    withPrior: false,
+    mode: "bound",
+    expected: {
+      category: "unknown",
+      requestKind: "other_session_post",
+      stage: "session_ready",
+      carrierObserved: true,
+      admissionState: "unknown",
+      sameSessionVerifiable: false,
+      sameSession: null,
+      previousSessionMatch: null,
+      ordinal: 2,
+      atMs: 563,
+      sinceLastEventMs: 213,
+      sinceLastFrameMs: 0,
+      sinceCarrierStasisMs: 273,
+    },
+  },
+]) {
+  test("missing session segment /sessions rejected fail-closed: " + spec.name, async (t) => {
+    const h = await runUnboundScenario(t, {
+      withPrior: spec.withPrior,
+      mode: spec.mode,
+    });
+    await assert.rejects(
+      h.send("sessions"),
+      (err) => err.code === "trigger_source_error",
+    );
+    const s = h.stats();
+    assert.equal(s.rejectionCount, 1);
+    assert.equal(s.forwarded, 0);
+    assert.equal(s.played, 0);
+    assert.equal(s.commands, 0);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+    assert.deepEqual(s.sourceError, EXPECTED_SOURCE_ERROR);
+    assert.deepEqual(s.voiceApiSource, spec.expected);
+    assertClosedVocabulary(s.voiceApiSource);
+  });
+}
+
+for (const spec of [
+  {
+    name: "trailing-slash /sessions/",
+    sendReq: (h) => h.send("sessions/"),
+    requestKind: "other_session_post",
+  },
+  {
+    name: "empty-id recording-events",
+    sendReq: (h) => h.post("", "recording-events"),
+    requestKind: "recording_events",
+  },
+]) {
+  test("pending admission control rejects without double counting foreign.voiceApi: " + spec.name, async (t) => {
+    const h = await runUnboundScenario(t, { mode: "pending" });
+    await assert.rejects(
+      spec.sendReq(h),
+      (err) => err.code === "trigger_source_error",
+    );
+    const expected = {
+      category: "unknown",
+      requestKind: spec.requestKind,
+      stage: "session_ready",
+      carrierObserved: true,
+      admissionState: "unknown",
+      sameSessionVerifiable: false,
+      sameSession: null,
+      previousSessionMatch: null,
+      ordinal: 2,
+      atMs: 564,
+      sinceLastEventMs: 214,
+      sinceLastFrameMs: 1,
+      sinceCarrierStasisMs: 274,
+    };
+    const s = h.stats();
+    assert.equal(s.rejectionCount, 1);
+    assert.equal(s.forwarded, 0);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+    assert.deepEqual(s.sourceError, EXPECTED_SOURCE_ERROR);
+    assert.deepEqual(s.voiceApiSource, expected);
+    assertClosedVocabulary(s.voiceApiSource);
+    assert.equal((await h.releasePending()).statusCode, 201);
+    assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 1 });
+    assert.equal(h.stats().forwarded, 0);
+  });
+}
+
+test("interleaved unbound /sessions then unrelated events during pending admission locks onto first request", async (t) => {
+  const h = await runUnboundScenario(t, { mode: "pending" });
+  const a = h.send("sessions");
+  h.setNow(565);
+  const b = h.post(unrelated, "events");
+  const results = await Promise.allSettled([a, b]);
+  assert.deepEqual(
+    results.map((r) => [r.status, r.reason?.code]),
+    [
+      ["rejected", "trigger_source_error"],
+      ["rejected", "trigger_source_error"],
+    ],
+  );
+  const s = h.stats();
+  assert.equal(s.rejectionCount, 2);
+  assert.equal(s.forwarded, 0);
+  assert.equal(s.played, 0);
+  assert.equal(s.commands, 0);
+  assert.deepEqual(s.foreign, { ari: 0, voiceApi: 2 });
+  assert.deepEqual(s.sourceError, EXPECTED_SOURCE_ERROR);
+  assert.deepEqual(s.voiceApiSource, {
+    category: "unknown",
+    requestKind: "other_session_post",
+    stage: "session_ready",
+    carrierObserved: true,
+    admissionState: "unknown",
+    sameSessionVerifiable: false,
+    sameSession: null,
+    previousSessionMatch: null,
+    ordinal: 2,
+    atMs: 564,
+    sinceLastEventMs: 214,
+    sinceLastFrameMs: 1,
+    sinceCarrierStasisMs: 274,
+  });
+  assertClosedVocabulary(s.voiceApiSource);
+  assert.equal((await h.releasePending()).statusCode, 201);
+  assert.equal(h.stats().forwarded, 0);
+});
+
+test("malformed admission before StasisStart still rejects session POST fail-closed", async (t) => {
+  const h = await runUnboundScenario(t, {
+    mode: "malformedAdmissionBeforeStasis",
+  });
+  await assert.rejects(
+    h.post(current, "events"),
+    (err) => err.code === "trigger_source_error",
+  );
+  const s = h.stats();
+  assert.equal(s.rejectionCount, 1);
+  assert.equal(s.forwarded, 0);
+  assert.equal(s.played, 0);
+  assert.equal(s.commands, 0);
+  assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+  assert.deepEqual(s.sourceError, EXPECTED_SOURCE_ERROR);
+  assert.deepEqual(s.voiceApiSource, {
+    category: "unknown",
+    requestKind: "events",
+    stage: "sip_invite",
+    carrierObserved: false,
+    admissionState: "unknown",
+    sameSessionVerifiable: false,
+    sameSession: null,
+    previousSessionMatch: null,
+    ordinal: 2,
+    atMs: 118,
+    sinceLastEventMs: null,
+    sinceLastFrameMs: null,
+    sinceCarrierStasisMs: null,
+  });
+  assertClosedVocabulary(s.voiceApiSource);
+});
+
+test("positive control: valid same-session request after pending admission resolves forwards once cleanly", async (t) => {
+  const h = await runUnboundScenario(t, { mode: "pending" });
+  assert.equal((await h.releasePending()).statusCode, 201);
+  assert.equal((await h.post(current, "events")).statusCode, 201);
+  const s = h.stats();
+  assert.equal(s.forwarded, 1);
+  assert.equal(s.rejectionCount, 0);
+  assert.deepEqual(s.foreign, { ari: 0, voiceApi: 0 });
+  assert.equal(s.sourceError, undefined);
+  assert.equal(s.voiceApiSource, undefined);
+});
