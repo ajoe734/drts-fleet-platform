@@ -71,6 +71,7 @@ import {
 } from "../../../apps/voice-media-worker/src/pbx/ari-http-client";
 import { ExternalMediaSocket } from "../../../apps/voice-media-worker/src/pbx/external-media-socket";
 import { PbxGateway } from "../../../apps/voice-media-worker/src/pbx/pbx-gateway";
+import { createPbxRecordingContinuationSource } from "../../../apps/voice-media-worker/src/recording/pbx-recording-source";
 import { MediaWorkerServer } from "../../../apps/voice-media-worker/src/server/media-worker-server";
 import {
   attachNativeVoiceCallBridge,
@@ -33300,11 +33301,11 @@ describe("paired carrier media start phase", () => {
         paired: true,
         withPairedRecordingMethods: true,
         ...options,
-        handleRequest: (_method, url) => {
+        handleRequest: (method, url) => {
           const name = /^\/ari\/recordings\/stored\/([^/]+)\/file$/.exec(
             url.pathname,
           )?.[1];
-          if (!name) return undefined;
+          if (!name) return options.handleRequest?.(method, url);
           reads.push(name);
           const file = stored[name];
           return Promise.resolve(
@@ -34115,6 +34116,7 @@ describe("paired carrier media start phase", () => {
     return {
       f,
       callers,
+      stored,
       start: async (n: number, isRefused = false) => {
         const { inbound, held } = callers[n]!;
         pbx.held.set("chan-1", held);
@@ -34795,4 +34797,578 @@ describe("paired carrier media start phase", () => {
       }
     },
   );
+
+  // Codex2 reopen on 1df89dad0a: a later StasisStart can be his own once more, two callers can share one millisecond, and separate recordings are closed only once
+  type CallersInTurn = ReturnType<typeof callersInTurn>;
+  /** PBX tells the `StasisStart` of the first caller once more, as sent 50 ms
+   * after the other one. */
+  const enterAgain = ({ f, callers }: CallersInTurn, isTimed = false) => {
+    const { inbound, held } = callers[0]!;
+    return f.fireAri({
+      ...inbound,
+      channel: timedOrNot(held, isTimed),
+      timestamp: later(inbound.timestamp, 50),
+    });
+  };
+  const recordFirst = async (c: CallersInTurn) => {
+    await c.start(0);
+    await c.connect();
+    await c.record(0);
+  };
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (["before he left", "after PBX told his end"] as const).flatMap(
+        (answered) => toldEnds.map((type) => ({ paired, answered, type })),
+      ),
+    ),
+  )(
+    "ends the recording of a caller with his own StasisEnd after his StasisStart came once more, sent later, and PBX confirmed him $answered (paired=$paired, $type first)",
+    async ({ paired, answered, type }) => {
+      const run = async (isTimed: boolean) => {
+        const pbx = scriptedPbx();
+        const { script } = pbx;
+        const answer = deferred<void>();
+        const c = callersInTurn(pbx, {
+          paired,
+          recordingEligible: true,
+          isTimed: false,
+        });
+        const { f } = c;
+        try {
+          await recordFirst(c);
+          script.next.push(once(answer.promise));
+          const asked = script.reads + 1;
+          await enterAgain(c, isTimed);
+          await f.waitForCondition(() => script.reads === asked);
+          if (answered === "before he left") {
+            answer.resolve();
+            await pause();
+            expect(f.gateway.controller.activeCarrierCalls).toBe(1);
+            expect(secondFrameIsSent(f, "session-1")).toBe(true);
+          }
+          pbx.held.delete("chan-1");
+          if (type !== "StasisEnd") await c.tell(0, type, 10);
+          await c.tell(0);
+          answer.resolve();
+          await settled(f);
+          await pause();
+          return {
+            ...c.takeRead(),
+            ends: f.recordingEndedEvents.map(({ sessionId }) => sessionId),
+            ended: f.endedEvents.map(({ sessionId }) => sessionId),
+            admissions: c.getAdmissions(),
+            bridges: f.bridgeMembers.size,
+          };
+        } finally {
+          f.cleanup();
+        }
+      };
+      expect(await Promise.all(eitherTime.map(run))).toEqual(
+        eitherTime.map(() => ({
+          ...(paired ? allRead("session-1") : nothingRead),
+          ends: ["session-1"],
+          ended: ["session-1"],
+          admissions: 1,
+          bridges: 0,
+        })),
+      );
+    },
+  );
+
+  it.each(["connected", "gone"] as const)(
+    "reads the recording of a caller whose StasisStart came once more while PBX could not tell who has the id, once a handoff that asked whether he is %s was told that he has it",
+    async (question) => {
+      const pbx = pbxHolds();
+      const c = callersInTurn(pbx, { isTimed: false });
+      const { f } = c;
+      const { controller } = f.gateway;
+      const signal = AbortSignal.timeout(1_000);
+      try {
+        await recordFirst(c);
+        pbx.setReadable(false);
+        await enterAgain(c);
+        await pause();
+        pbx.setReadable(true);
+        if (question === "connected")
+          await controller.verifyHandoffCarrierConnected(
+            "session-1",
+            "chan-1",
+            signal,
+          );
+        else await controller.verifyHandoffChannelGone("chan-1", signal);
+        pbx.held.delete("chan-1");
+        await c.tell(0);
+        expect(c.takeRead()).toEqual(allRead("session-1"));
+        await settled(f);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(
+    (["his own StasisEnd", "that of the next one"] as const).flatMap((first) =>
+      ([true, false] as const).map((isNamed) => ({ first, isNamed })),
+    ),
+  )(
+    "reads the recording of a caller who entered again and then was followed by the next one of his name while PBX was asked ($first first, PBX names the next one: $isNamed)",
+    async ({ first, isNamed }) => {
+      const pbx = scriptedPbx();
+      const { script } = pbx;
+      const answer = deferred<void>();
+      const c = callersInTurn(pbx, { isTimed: false });
+      const { f } = c;
+      try {
+        await recordFirst(c);
+        script.next.push(once(answer.promise));
+        const asked = script.reads + 1;
+        await enterAgain(c);
+        await f.waitForCondition(() => script.reads === asked);
+        await c.start(1, true);
+        if (!isNamed) pbx.held.delete("chan-1");
+        answer.resolve();
+        await pause();
+        pbx.held.delete("chan-1");
+        const order = first === "his own StasisEnd" ? [0, 1] : [1, 0];
+        for (const n of order) {
+          await c.tell(n);
+          expect(c.takeRead()).toEqual(
+            n === 0 ? allRead("session-1") : nothingRead,
+          );
+        }
+        await settled(f);
+        expect(f.endedEvents.map(({ sessionId }) => sessionId)).toEqual([
+          "session-1",
+        ]);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  describe("a StasisEnd of which PBX never tells whose it was", () => {
+    const answers = [
+      "nobody has the id",
+      "it is busy",
+      "one of that name has it",
+    ] as const;
+    /** The first caller is recorded, and another StasisStart of his name came
+     * when PBX had nobody or could not tell. */
+    const inDoubt = async (pbxSays: (typeof answers)[number]) => {
+      vi.useFakeTimers({
+        toFake: ["setTimeout", "clearTimeout", "Date"],
+        shouldAdvanceTime: true,
+      });
+      const pbx = pbxHolds();
+      const c = callersInTurn(pbx, { isTimed: false });
+      const { held } = c.callers[0]!;
+      await recordFirst(c);
+      if (pbxSays === "it is busy") pbx.setReadable(false);
+      else if (pbxSays === "nobody has the id") pbx.held.delete("chan-1");
+      else pbx.held.set("chan-1", timedOrNot(held, false));
+      return { pbx, c, controller: c.f.gateway.controller };
+    };
+    const over = () => vi.advanceTimersByTimeAsync(30_000);
+
+    it.each(answers)(
+      "ends the recording when the wait for a better one is over (PBX: %s)",
+      async (pbxSays) => {
+        const { pbx, c, controller } = await inDoubt(pbxSays);
+        try {
+          await enterAgain(c);
+          await pause();
+          pbx.held.delete("chan-1");
+          await c.tell(0);
+          expect(controller.activeCarrierCalls).toBe(0);
+          expect(c.takeRead()).toEqual(nothingRead);
+          expect(controller.hasPendingDrainWork).toBe(true);
+          await over();
+          await pause();
+          expect(c.takeRead()).toEqual(allRead("session-1"));
+          expect(controller.hasPendingDrainWork).toBe(false);
+        } finally {
+          c.f.cleanup();
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it.each(answers)(
+      "gives way to the caller's own (PBX: %s)",
+      async (pbxSays) => {
+        const { pbx, c, controller } = await inDoubt(pbxSays);
+        const { inbound } = c.callers[1]!;
+        try {
+          await c.f.fireAri(inbound);
+          await pause();
+          pbx.held.delete("chan-1");
+          await c.tell(1);
+          expect(c.takeRead()).toEqual(nothingRead);
+          await c.tell(0);
+          expect(c.takeRead()).toEqual(allRead("session-1"));
+          expect(controller.hasPendingDrainWork).toBe(false);
+          await over();
+          await pause();
+          expect(c.takeRead()).toEqual(nothingRead);
+        } finally {
+          c.f.cleanup();
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it("is dropped when the Worker stops", async () => {
+      const { pbx, c, controller } = await inDoubt("it is busy");
+      try {
+        await enterAgain(c);
+        await pause();
+        pbx.held.delete("chan-1");
+        await c.tell(0);
+        controller.stop();
+        await over();
+        await pause();
+        expect(c.takeRead()).toEqual(nothingRead);
+        expect(controller.hasPendingDrainWork).toBe(false);
+      } finally {
+        c.f.cleanup();
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  /** The next caller is created and enters Stasis in the very millisecond in
+   * which the first one left. */
+  const followAtOnce = (
+    { callers }: CallersInTurn,
+    { isNamesake, isTimed }: { isNamesake: boolean; isTimed: boolean },
+  ) => {
+    const { endedAt } = callers[0]!;
+    const next = callers[1]!;
+    const { name } = next.held;
+    next.held = {
+      ...next.held,
+      name: isNamesake ? name : `${name}1`,
+      creationtime: endedAt,
+    };
+    next.inbound = {
+      ...next.inbound,
+      timestamp: endedAt,
+      channel: timedOrNot(next.held, isTimed),
+    };
+    next.endedAt = later(endedAt, 150);
+  };
+
+  it.each(
+    (["is served", "hung up"] as const).flatMap((first) =>
+      ([true, false] as const).flatMap((isNamesake) =>
+        eitherTime.flatMap((isTimed) =>
+          (["is served", "has no DNIS"] as const).map((next) => ({
+            first,
+            isNamesake,
+            isTimed,
+            next,
+          })),
+        ),
+      ),
+    ),
+  )(
+    "reads the recording of a caller who left in the millisecond in which the next one was created and entered Stasis (the first caller $first, the next one $next, same name: $isNamesake, creation time of the next one: $isTimed)",
+    async ({ first, isNamesake, isTimed, next }) => {
+      const pbx = pbxHolds();
+      const c = callersInTurn(pbx, { isTimed: false });
+      const { f } = c;
+      const isServed = next === "is served";
+      followAtOnce(c, { isNamesake, isTimed });
+      try {
+        await recordFirst(c);
+        if (first === "hung up") {
+          await c.tell(0, "ChannelHangupRequest", 10);
+          await f.waitForCondition(
+            () => pbx.held.size === 0 && f.bridgeMembers.size === 0,
+          );
+        }
+        await c.start(1, !isServed);
+        if (isServed) {
+          await c.connect();
+          await c.record(1);
+        } else {
+          await f.waitForCondition(() => pbx.held.size === 0);
+        }
+        await c.tell(0);
+        expect(c.takeRead()).toEqual(allRead("session-1"));
+        // Without a name or a time of its own, that end could be his, too.
+        if (isServed && (isTimed || !isNamesake)) {
+          expect(f.gateway.controller.activeCarrierCalls).toBe(1);
+          expect(secondFrameIsSent(f, "session-2")).toBe(true);
+        }
+        pbx.held.delete("chan-1");
+        await c.tell(1);
+        expect(c.takeRead()).toEqual(
+          isServed ? allRead("session-2") : nothingRead,
+        );
+        await settled(f);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each([
+    // The name tells whose end it was, or that he was created before he entered.
+    { next: "has another name", isNamesake: false, age: 0, early: 0, reads: 0 },
+    {
+      next: "was created before",
+      isNamesake: true,
+      age: 5,
+      early: 0,
+      reads: 0,
+    },
+    // Only PBX can tell that the first caller did not leave then.
+    { next: "is just like him", isNamesake: true, age: 0, early: 5, reads: 1 },
+  ])(
+    "does not end the recording of a caller with the StasisEnd of the next one who left in the millisecond in which he entered (he $next)",
+    async ({ isNamesake, age, early, reads }) => {
+      const pbx = pbxHolds();
+      const c = callersInTurn(pbx, { isTimed: false });
+      const { f, callers } = c;
+      const [first, second] = [callers[0]!, callers[1]!];
+      followAtOnce(c, { isNamesake, isTimed: false });
+      second.inbound.timestamp = later(first.endedAt, age);
+      second.endedAt = second.inbound.timestamp;
+      first.endedAt = later(first.endedAt, -early);
+      try {
+        await recordFirst(c);
+        await c.tell(0, "ChannelHangupRequest", 10);
+        await f.waitForCondition(() => pbx.held.size === 0);
+        await c.start(1, true);
+        await f.waitForCondition(() => pbx.held.size === 0);
+        await c.tell(1);
+        expect(c.takeRead().reads).toBe(reads);
+        expect(f.gateway.controller.hasPendingDrainWork).toBe(true);
+        expect(f.recordingEndedEvents).toEqual([]);
+        await c.tell(0);
+        expect(c.takeRead()).toEqual(allRead("session-1"));
+        await settled(f);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  /** The first caller, with a recording of each direction that PBX taps from
+   * now on, and what is sealed of it. The next one of his name was created
+   * after 80 ms, entered Stasis after 100 ms and left it after 200 ms. */
+  const separatelyRecorded = async (
+    isTimed: boolean,
+    {
+      endsAfter = 20,
+      isEntryTimed = true,
+    }: { endsAfter?: number; isEntryTimed?: boolean } = {},
+  ) => {
+    const pbx = pbxHolds();
+    const taps: AriChannel[] = [];
+    const c = callersInTurn(pbx, {
+      paired: false,
+      recordingEligible: true,
+      isTimed,
+      attachRecording: async () => ({ close: vi.fn() }),
+      handleRequest: (method, url): Promise<Response> | undefined => {
+        const [, , kind, , action] = url.pathname.split("/");
+        if (kind === "recordings")
+          return Promise.resolve(new Response(null, { status: 204 }));
+        if (method !== "POST" || kind !== "channels") return undefined;
+        if (action === "record")
+          return Promise.resolve(
+            Response.json({ name: url.searchParams.get("name") }),
+          );
+        if (action !== "snoop") return undefined;
+        const tap = {
+          id: url.searchParams.get("snoopId")!,
+          name: `Snoop/${taps.length}`,
+          creationtime: new Date().toISOString(),
+          state: "Up",
+        };
+        taps.push(tap);
+        pbx.held.set(tap.id, tap);
+        return Promise.resolve(Response.json(tap));
+      },
+    });
+    const { f, callers, stored } = c;
+    if (!isEntryTimed)
+      Object.assign(callers[0]!.inbound, { timestamp: undefined });
+    await recordFirst(c);
+    await f.waitForCondition(() => taps.length === 2);
+    const { calls } = f.gateway.controller as unknown as {
+      calls: Map<string, { directionalRecording: { startedAt: string } }>;
+    };
+    const { startedAt } = calls.get("chan-1")!.directionalRecording;
+    const [first, next] = [callers[0]!, callers[1]!];
+    first.endedAt = later(startedAt, endsAfter);
+    next.held.creationtime = later(startedAt, 80);
+    next.inbound = {
+      ...next.inbound,
+      timestamp: later(startedAt, 100),
+      channel: timedOrNot(next.held, isTimed),
+    };
+    if (!isEntryTimed) Object.assign(next.inbound, { timestamp: undefined });
+    next.endedAt = later(startedAt, 200);
+
+    const scope = {
+      brandId: "fixture-brand",
+      callId: "call-1",
+      recordingId: "recording-1",
+      legId: "carrier-leg-1",
+    };
+    const forked: string[] = [];
+    const closed: (number | undefined)[] = [];
+    const source = createPbxRecordingContinuationSource(f.gateway);
+    const { close } = source.subscribe("session-1", scope, {
+      fork: async ({ credential }) => {
+        const { channels } = await source.ingress.authorize(credential, scope);
+        forked.push(...channels);
+      },
+      closed: async (credential) => {
+        closed.push((await source.closure.resolve(credential, scope))?.endMs);
+      },
+    });
+    /** PBX recorded 20 ms of one direction, or could not. */
+    const finish = async (direction: "in" | "out", isRecorded = true) => {
+      stored[`rec-${direction}-session-1`] = wavOf20Ms();
+      await f.fireAri({
+        type: isRecorded ? "RecordingFinished" : "RecordingFailed",
+        application: "drts-voice",
+        recording: {
+          name: `rec-${direction}-session-1`,
+          format: "wav",
+          state: isRecorded ? "done" : "failed",
+          target_uri: `channel:snoop-${direction}-session-1`,
+        },
+        asterisk_id: "node-1",
+        timestamp: later(startedAt, 25),
+      });
+      await pause();
+    };
+    return {
+      ...c,
+      ownEnd: { sessionId: "session-1", endedAt: first.endedAt },
+      forked,
+      closed,
+      finish,
+      /** PBX has the next caller only until it told his end. */
+      follow: async () => {
+        await c.tell(1);
+        await f.fireAri({ ...next.inbound, args: ["", ""] });
+        await pause();
+      },
+      hangUp: () => pbx.held.delete("chan-1"),
+      cleanup: () => {
+        close();
+        f.cleanup();
+      },
+    };
+  };
+
+  it.each(
+    (["is served", "hung up"] as const).flatMap((first) =>
+      eitherTime.flatMap((isTimed) =>
+        [
+          ["the next one", "PBX has both recordings", "the caller"],
+          ["the next one", "the caller", "PBX has both recordings"],
+          ["PBX has both recordings", "the next one", "the caller"],
+          ["PBX has both recordings", "the caller", "the next one"],
+          ["the caller", "PBX has both recordings"],
+          ["the caller", "the next one", "PBX has both recordings"],
+        ].map((order) => ({ first, isTimed, order })),
+      ),
+    ),
+  )(
+    "seals the separate recordings of a caller with his own StasisEnd (told in turn: $order, the first caller $first, creation times: $isTimed)",
+    async ({ first, isTimed, order }) => {
+      const c = await separatelyRecorded(isTimed);
+      const { f, ownEnd } = c;
+      try {
+        c.hangUp();
+        if (first === "hung up") await c.tell(0, "ChannelHangupRequest", 2);
+        for (const told of order) {
+          if (told === "the caller") await c.tell(0);
+          else if (told === "the next one") await c.follow();
+          else
+            for (const direction of ["in", "out"] as const)
+              await c.finish(direction);
+        }
+        await settled(f);
+        expect({
+          ends: f.recordingEndedEvents,
+          forked: c.forked,
+          closed: c.closed,
+        }).toEqual({
+          ends: [ownEnd],
+          forked: ["inbound", "outbound"],
+          closed: [20],
+        });
+      } finally {
+        c.cleanup();
+      }
+    },
+  );
+
+  it.each(["in", "out"] as const)(
+    "waits for no better end of separate recordings if PBX has none of the %s direction",
+    async (direction) => {
+      const c = await separatelyRecorded(false);
+      const { f, ownEnd } = c;
+      try {
+        c.hangUp();
+        await c.tell(0);
+        expect(f.recordingEndedEvents).toEqual([]);
+        expect(f.gateway.controller.hasPendingDrainWork).toBe(true);
+        await c.finish(direction, false);
+        expect(f.recordingEndedEvents).toEqual([ownEnd]);
+        await c.finish(direction === "in" ? "out" : "in");
+        await settled(f);
+        expect(c.closed).toEqual([]);
+      } finally {
+        c.cleanup();
+      }
+    },
+  );
+
+  it("admits the next one of his name after a separately recorded caller although PBX has not told yet what it recorded, or when either entered Stasis", async () => {
+    const c = await separatelyRecorded(false, { isEntryTimed: false });
+    try {
+      c.hangUp();
+      await c.tell(0);
+      expect(c.f.recordingEndedEvents).toEqual([]);
+      await c.start(1);
+      await c.f.waitForCondition(() => c.getAdmissions() === 2);
+    } finally {
+      c.cleanup();
+    }
+  });
+
+  it("does not seal separate recordings that end before every StasisEnd PBX told, but still tells the first one when the wait is over", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date"],
+      shouldAdvanceTime: true,
+    });
+    const c = await separatelyRecorded(false, { endsAfter: 21 });
+    const { f, ownEnd } = c;
+    const { controller } = f.gateway;
+    try {
+      c.hangUp();
+      await c.tell(0);
+      await c.finish("in");
+      await c.finish("out");
+      expect(f.recordingEndedEvents).toEqual([]);
+      expect(controller.hasPendingDrainWork).toBe(true);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(f.recordingEndedEvents).toEqual([ownEnd]);
+      expect(controller.hasPendingDrainWork).toBe(false);
+      expect(c.closed).toEqual([]);
+    } finally {
+      c.cleanup();
+      vi.useRealTimers();
+    }
+  });
 });
