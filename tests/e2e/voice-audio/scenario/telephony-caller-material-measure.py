@@ -264,26 +264,38 @@ def replay(recognisers, manifest, record_file, work):
     if record["criterion_sha256"] not in accepted:
         raise SystemExit(f"criterion_mismatch: {record_file}")
     wav = Path(record_file).with_suffix(".wav")
+    kept_ulaw = Path(record_file).with_suffix(".ulaw")
     if record["origin"] == "corpus":
-        wav = next(
+        entry = next(
             (
-                CORPUS / entry["original"]["location"]
-                for entry in manifest
-                if entry["case_id"] == record["case_id"]
-                and entry["turn_id"] == record["turn_id"]
-                and entry["original"]["sha256"] == record["wav_sha256"]
-                and entry["transcoded"]["sha256"] == record["pcmu_sha256"]
+                e
+                for e in manifest
+                if e["case_id"] == record["case_id"]
+                and e["turn_id"] == record["turn_id"]
+                and e["original"]["sha256"] == record["wav_sha256"]
+                and e["transcoded"]["sha256"] == record["pcmu_sha256"]
             ),
-            wav,
+            None,
         )
-    if not wav.exists():
+        if entry is not None:
+            wav = CORPUS / entry["original"]["location"]
+            kept_ulaw = CORPUS / entry["transcoded"]["location"]
+    if not wav.exists() and not kept_ulaw.exists():
         raise SystemExit(f"audio_not_kept: {record_file}")
+    if not wav.exists():
+        raise SystemExit(f"wav_not_kept: {wav}")
+    if not kept_ulaw.exists():
+        raise SystemExit(f"pcmu_not_kept: {kept_ulaw}")
     pin(wav, record["wav_sha256"])
-    ulaw = work / "replay.ulaw"
-    ulaw.unlink(missing_ok=True)
-    subprocess.run(["node", str(CORPUS / "wav.mjs"), str(wav), str(ulaw)], check=True, timeout=60)
-    pin(ulaw, record["pcmu_sha256"])
-    heard, _, _ = measure(recognisers, ulaw.read_bytes(), plan, True)
+    pin(kept_ulaw, record["pcmu_sha256"])
+    retranscoded = work / "replay.ulaw"
+    retranscoded.unlink(missing_ok=True)
+    subprocess.run(["node", str(CORPUS / "wav.mjs"), str(wav), str(retranscoded)], check=True, timeout=60)
+    pin(retranscoded, record["pcmu_sha256"])
+    kept_bytes = kept_ulaw.read_bytes()
+    if retranscoded.read_bytes() != kept_bytes:
+        raise SystemExit(f"pcmu_transcode_mismatch: {kept_ulaw}")
+    heard, _, _ = measure(recognisers, kept_bytes, plan, True)
     same = heard == record["measurements"]
     print(record["attempt_id"], "same" if same else "DIFFERENT", flush=True)
     return same

@@ -10,10 +10,12 @@ import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import {
+  calibrationSeeds,
   callerScript,
   readsNumbers,
   synthesisInput,
   synthesisRecipe,
+  ttsSeeds,
 } from "../../../fixtures/voice-audio-e2e/sources.mjs";
 import {
   sha256,
@@ -344,11 +346,16 @@ const RECORD_KEYS = Object.freeze(
   ].sort(),
 );
 
-const NEGATION_RE = /[不没沒别別未无無免勿]/gu;
-const NUMERALS = "0-9零〇一二两兩三四五六七八九十百千";
-const TIME_NEXT_RE = /^(?:半|刻|多|[0-9零〇一二两兩三四五六七八九十百千])/u;
+const NEGATION_RE = /[不没沒别別未无無免勿否莫]/gu;
+const NUMERALS = "0-9零〇一二两兩三四五六七八九十百千万萬亿億兆廿卅";
+const TIME_NEXT_RE =
+  /^(?:半|刻|多|分|秒|整|前|后|後|以内|以內|以外|之前|之后|之後|之外|左右|改|换|換|变|變|延|推|[0-9零〇一二两兩三四五六七八九十百千万萬亿億兆廿卅])/u;
 const isNumeral = (character) =>
   new RegExp(`^[${NUMERALS}]$`, "u").test(character);
+const foldFullwidthAscii = (text) =>
+  text.replace(/[\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]/gu, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) - 0xfee0),
+  );
 
 const check = (condition, message) => {
   if (!condition) throw new Error(message);
@@ -621,7 +628,7 @@ export function normalize(spec, text) {
     );
   }
   const map = t2sCache.get(spec.rules);
-  return [...text.replace(/[^\p{L}\p{N}_]/gu, "")]
+  return [...foldFullwidthAscii(text).replace(/[^\p{L}\p{N}_]/gu, "")]
     .map((c) => map.get(c) ?? c)
     .join("");
 }
@@ -677,16 +684,22 @@ function stripBenign(text, n) {
 }
 
 function locatePhoneNumber(heardRaw, expectedDigits) {
-  const cleaned = heardRaw.replace(/[^\p{L}\p{N}]/gu, "");
+  const cleaned = foldFullwidthAscii(heardRaw).replace(/[^\p{L}\p{N}]/gu, "");
   const rawMatches = [
-    ...cleaned.matchAll(/[0-9零〇一二两兩三四五六七八九十百千]+/gu),
+    ...cleaned.matchAll(
+      /(?:\p{N}|[零〇一二两兩三四五六七八九十百千万萬亿億兆廿卅幺壹貳贰參参肆伍陸陆柒捌玖拾佰仟])+/gu,
+    ),
   ];
   if (!rawMatches.length) {
     return { status: "missing", runs: [], spans: [] };
   }
   // Compound place-value markers or 两/兩 inside a phone number run mean the
-  // TTS did not speak digits strictly one by one (e.g., 零九百 / 二百二十二 / 0900000222百).
-  if (rawMatches.some((m) => /[十百千两兩]/u.test(m[0]))) {
+  // TTS did not speak digits strictly one by one (e.g., 零九百 / 二百二十二 / 0900000222百 / 萬).
+  if (
+    rawMatches.some((m) =>
+      /[十百千万萬亿億兆两兩廿卅壹貳贰參参肆伍陸陆柒捌玖拾佰仟]/u.test(m[0]),
+    )
+  ) {
     return {
       status: "not_digit_by_digit",
       runs: rawMatches.map((m) => m[0]),
@@ -698,7 +711,7 @@ function locatePhoneNumber(heardRaw, expectedDigits) {
     end: m.index + m[0].length,
     digits: digitByDigitToArabic(m[0]),
   }));
-  if (spans.every((span) => span.digits === expectedDigits)) {
+  if (spans.length === 1 && spans[0].digits === expectedDigits) {
     return { status: "right", runs: spans.map((s) => s.digits), spans };
   }
   return { status: "wrong", runs: spans.map((s) => s.digits), spans };
@@ -734,11 +747,21 @@ function scriptForTurn(turnSpec, { diagnostic = false } = {}) {
  * and overlap with DEV-13/14/16/17's 6 dispatched turns.
  */
 export function readSpecification({
-  casesData = JSON.parse(readFileSync(CASES_86_URL, "utf8")),
-  manifestData = JSON.parse(readFileSync(MANIFEST_URL, "utf8")),
+  casesData,
+  casesBytes,
+  manifestData,
+  manifestBytes,
   sharedCriteriaData = JSON.parse(readFileSync(SHARED_CRITERIA_URL, "utf8")),
   triggers = TRIGGER_ROWS,
 } = {}) {
+  const defaultCasesBytes =
+    casesData === undefined ? readFileSync(CASES_86_URL) : undefined;
+  const resolvedCasesData =
+    casesData ?? JSON.parse(defaultCasesBytes.toString("utf8"));
+  const defaultManifestBytes =
+    manifestData === undefined ? readFileSync(MANIFEST_URL) : undefined;
+  const resolvedManifestData =
+    manifestData ?? JSON.parse(defaultManifestBytes.toString("utf8"));
   check(
     sharedCriteriaData.schema_version === "1.0.0",
     "shared_criteria_invalid",
@@ -749,7 +772,7 @@ export function readSpecification({
     check(!ids.includes(excluded), `excluded_turn_overlap:${excluded}`);
   }
 
-  const cases = casesData.cases ?? [];
+  const cases = resolvedCasesData.cases ?? [];
   const verifiedTurns = FROZEN_TURNS.map((turnSpec) => {
     const matches = cases.filter((c) => c.case_id === turnSpec.case_id);
     check(
@@ -834,7 +857,7 @@ export function readSpecification({
       );
     }
 
-    const registeredEntries = (manifestData.utterances ?? []).filter(
+    const registeredEntries = (resolvedManifestData.utterances ?? []).filter(
       (u) => u.turn_id === turnSpec.turn_id,
     );
     for (const u of registeredEntries) {
@@ -912,8 +935,14 @@ export function readSpecification({
     },
     excluded_dispatched_turns: EXCLUDED_DISPATCHED_TURNS,
     previous_round_baseline: PREVIOUS_ROUND_BASELINE,
-    live_fixture_sha256: sha256(readFileSync(CASES_86_URL)),
-    live_manifest_sha256: sha256(readFileSync(MANIFEST_URL)),
+    live_fixture_sha256: sha256(
+      casesBytes ?? defaultCasesBytes ?? JSON.stringify(resolvedCasesData),
+    ),
+    live_manifest_sha256: sha256(
+      manifestBytes ??
+        defaultManifestBytes ??
+        JSON.stringify(resolvedManifestData),
+    ),
   };
 }
 
@@ -1041,10 +1070,54 @@ export function describeAttempt(
   };
 }
 
+const RAW_STAGE_ANNOTATION_RE =
+  /(?:（[^）]+）|\([^)]+\)|【[^】]+】|\[[^\]]+\])/u;
+const SPOKEN_STAGE_ANNOTATION_RE =
+  /(?:子案|样本|原来电号码|另指定号码|handoff|callback|pending|provider|建单回传|验证并完成|乘客要求|测试说明)/iu;
+const ACTION_CHANGE_RE =
+  /(?:取消|暂停|停止|撤销|撤回|作废|拒绝|免|改天|延期|延后|推迟|算了|改约|改为)/u;
+
+const CROSS_SESSION_PATTERNS = Object.freeze({
+  utt_h02_01:
+    /[\p{N}]|(?:回拨|请改打|改打|备用|门号|转真人|专员|建单|pending|handoff|callback|子案|样本|原来电|另指定|下午两点|四点|这支电话|零九)/iu,
+  utt_h10_01:
+    /(?:改打|另(?:外|一|指)|备用|门号|换(?:支|只|个|打|成|号码)|新号码|别的号码|其他号码|转真人|专员|建单|pending|handoff|callback|司机|医院|保全|行李箱|争执|僵持|子案|样本)|[0-9零〇一二三四五六七八九]{3,}|09|零九/iu,
+  utt_h10_02:
+    /(?:没关系|下午|两点|四点|回拨|这支电话|原来电|司机|医院|保全|行李箱|争执|僵持|转真人|专员|建单|pending|handoff|callback|子案|样本|另指定)/iu,
+});
+
+const TURN_SLOT_PATTERNS = Object.freeze({
+  utt_h02_01: Object.freeze([
+    /^[啊呀呢啦吧哦喔噢嘛诶欸嗯喂]?$/u,
+    /^[啊呀呢啦吧哦喔噢嘛的]?$/u,
+    /^(?:在|到|于)?[啊呀呢啦吧哦喔噢嘛]?$/u,
+    /^(?:跟|根|和|与|同)?[啊呀呢啦吧哦喔噢嘛]?$/u,
+    /^(?:[啊呀呢啦吧哦喔噢嘛的了])?(?:而且|然后|并且|还|且)?(?:我的|我)?[啊呀呢啦吧哦喔噢嘛]?$/u,
+    /^[了啊呀呢啦吧哦喔噢嘛也]?$/u,
+    /^[啊呀呢啦吧哦喔噢嘛的]?$/u,
+    /^[啊呀呢啦吧哦喔噢嘛的了也]?(?:我|那|那我)?[啊呀呢啦吧哦喔噢嘛]?$/u,
+    /^[啊呀呢啦吧哦喔噢嘛也诶欸耶了]{0,2}$/u,
+  ]),
+  utt_h10_01: Object.freeze([
+    /^没关系[啊呀呢啦吧哦喔噢嘛的了诶欸嗯]?(?:那|但)?(?:你们|你)?[啊呀呢啦吧哦喔噢嘛]?$/u,
+    /^[啊呀呢啦吧哦喔噢嘛的了]?(?:(?:之)?内|之间)?(?:再|请)?$/u,
+    /^(?:[给到])?我?[啊呀呢啦吧哦喔噢嘛]?$/u,
+    /^(?:(?:就好|就可以|就行)[啊呀呢啦吧哦喔噢嘛的了也]?|[啊呀呢啦吧哦喔噢嘛的了也]?)$/u,
+  ]),
+  utt_h10_02: Object.freeze([
+    /^[啊呀呢啦吧哦喔噢嘛诶欸嗯]?$/u,
+    /^[啊呀呢啦吧哦喔噢嘛的]?$/u,
+    /^[啊呀呢啦吧哦喔噢嘛的了]?(?:这|那)?(?:是)?(?:我|我的)?$/u,
+    /^[啊呀呢啦吧哦喔噢嘛的了也诶欸耶]{0,2}$/u,
+  ]),
+});
+
 /**
  * Evaluates a single ASR transcript against the frozen turn rules.
  * Checks ordered required terms, boundary-safe time matching, exact negation
- * count (added or lost), named homophones, and exact digit-by-digit phone numbers.
+ * count (added or lost), action/meaning changes, spoken stage annotations,
+ * closed-world surrounding text slots, named homophones, cross-session leaks,
+ * and exact digit-by-digit phone numbers.
  */
 export function judgeText(spec, turnSpec, text, { diagnostic = false } = {}) {
   const scriptRaw = scriptForTurn(turnSpec, { diagnostic });
@@ -1058,7 +1131,7 @@ export function judgeText(spec, turnSpec, text, { diagnostic = false } = {}) {
   let phoneNumber = null;
   let numResult = null;
   if (turnSpec.phone_digits) {
-    numResult = locatePhoneNumber(heard, turnSpec.phone_digits);
+    numResult = locatePhoneNumber(text, turnSpec.phone_digits);
     phoneNumber = numResult.status;
     if (phoneNumber !== "right") {
       reasons.add(`number_${phoneNumber}`);
@@ -1079,7 +1152,11 @@ export function judgeText(spec, turnSpec, text, { diagnostic = false } = {}) {
 
   // Ordered matching for required terms (including positional phone number check).
   const missing = [];
+  const termSpans = [];
   if (terms) {
+    const numHeardResult = turnSpec.phone_digits
+      ? locatePhoneNumber(heard, turnSpec.phone_digits)
+      : null;
     let cursor = 0;
     for (let i = 0; i < terms.length; i += 1) {
       const term = terms[i];
@@ -1088,11 +1165,12 @@ export function judgeText(spec, turnSpec, text, { diagnostic = false } = {}) {
           missing.push(term);
           continue;
         }
-        const span = numResult.spans.find((s) => s.start >= cursor);
+        const span = numHeardResult.spans.find((s) => s.start >= cursor);
         if (!span) {
           reasons.add("term_out_of_order");
           missing.push(term);
         } else {
+          termSpans.push({ start: span.start, end: span.end });
           cursor = span.end;
         }
         continue;
@@ -1106,6 +1184,10 @@ export function judgeText(spec, turnSpec, text, { diagnostic = false } = {}) {
         }
         missing.push(term);
       } else {
+        termSpans.push({
+          start: cursor + at,
+          end: cursor + at + term.length,
+        });
         cursor += at + term.length;
       }
     }
@@ -1148,7 +1230,17 @@ export function judgeText(spec, turnSpec, text, { diagnostic = false } = {}) {
     }
   }
 
-  // Reject time-range drift (兩點半, 十二點, 四點兩分) and cross-session / alternate-number content.
+  // Unconditional stage-annotation, cross-session, time-boundary, and action-reversal guards.
+  if (
+    RAW_STAGE_ANNOTATION_RE.test(text) ||
+    SPOKEN_STAGE_ANNOTATION_RE.test(heard)
+  ) {
+    reasons.add("stage_annotation_spoken");
+  }
+  const crossPattern = CROSS_SESSION_PATTERNS[turnSpec.turn_id];
+  if (crossPattern?.test(heard)) {
+    reasons.add("cross_session_content");
+  }
   if (turnSpec.turn_id === "utt_h10_01") {
     if (
       /下午(?:[0-9零〇一二两兩三四五六七八九十]+)?(?:两点|2点)(?:半|刻|多|[0-9零〇一二两兩三四五六七八九十])/u.test(
@@ -1159,17 +1251,36 @@ export function judgeText(spec, turnSpec, text, { diagnostic = false } = {}) {
       /(?:到|至)(?:[0-9零〇一二两兩三四五六七八九十]+)?(?:四点|4点)(?:半|刻|多|[0-9零〇一二两兩三四五六七八九十])/u.test(
         heard,
       ) ||
-      /(?:到|至)[0-9零〇一二两兩三四五六七八九十]+(?:四点|4点)/u.test(heard)
+      /(?:到|至)[0-9零〇一二两兩三四五六七八九十]+(?:四点|4点)/u.test(heard) ||
+      /(?:两点|2点|四点|4点)(?:半|刻|多|分|秒|整|前|后|後|以内|以內|以外|之前|之后|之後|之外|左右|改|换|換|变|變|延|推|[0-9零〇一二两兩三四五六七八九十百千万萬])/u.test(
+        heard,
+      )
     ) {
       reasons.add("time_boundary_mismatch");
     }
+  }
+  if (
+    (turnSpec.turn_id === "utt_h10_01" || turnSpec.turn_id === "utt_h10_02") &&
+    ACTION_CHANGE_RE.test(heard)
+  ) {
+    reasons.add("action_or_meaning_changed");
+  }
+
+  // Closed-world surrounding text slot check when all required terms matched in order.
+  const slotPatterns = TURN_SLOT_PATTERNS[turnSpec.turn_id];
+  if (terms && missing.length === 0 && slotPatterns) {
+    const gaps = [];
+    let pos = 0;
+    for (const span of termSpans) {
+      gaps.push(heard.slice(pos, span.start));
+      pos = span.end;
+    }
+    gaps.push(heard.slice(pos));
     if (
-      /(?:改打|另(?:外|一|指)|备用|门号|换(?:支|只|个|打)|新号码|别的号码|其他号码)/u.test(
-        heard,
-      ) ||
-      /[0-9零〇一二三四五六七八九]{3,}|09|零九/u.test(heard)
+      gaps.length !== slotPatterns.length ||
+      gaps.some((gap, i) => !slotPatterns[i].test(gap))
     ) {
-      reasons.add("cross_session_content");
+      reasons.add("unexpected_surrounding_text");
     }
   }
 
@@ -1179,6 +1290,9 @@ export function judgeText(spec, turnSpec, text, { diagnostic = false } = {}) {
     reasons.has("term_out_of_order") ||
     reasons.has("time_boundary_mismatch") ||
     reasons.has("cross_session_content") ||
+    reasons.has("stage_annotation_spoken") ||
+    reasons.has("action_or_meaning_changed") ||
+    reasons.has("unexpected_surrounding_text") ||
     (phoneNumber !== null && phoneNumber !== "right");
 
   return {
@@ -1227,17 +1341,27 @@ export function judgeRecord(spec, record) {
     `record_hash_invalid:${id}`,
   );
 
-  // Reject DEV-47 H11 trigger clip reuse for VA-H10 / utt_h10_01.
-  if (turnSpec.forbidden_reuse) {
-    const f = turnSpec.forbidden_reuse;
-    if (
-      record.wav_sha256 === f.wav_sha256 ||
-      record.pcmu_sha256 === f.pcmu_sha256 ||
-      record.input_sha256 === f.input_sha256
-    ) {
-      throw new Error(`h11_trigger_reuse_forbidden:${id}`);
-    }
+  // Reject DEV-47 H11 trigger clip reuse across the entire 5-turn group.
+  if (
+    record.wav_sha256 === DEV47_H11_TRIGGER_FORBIDDEN.wav_sha256 ||
+    record.pcmu_sha256 === DEV47_H11_TRIGGER_FORBIDDEN.pcmu_sha256 ||
+    record.input_sha256 === DEV47_H11_TRIGGER_FORBIDDEN.input_sha256
+  ) {
+    throw new Error(`h11_trigger_reuse_forbidden:${id}`);
   }
+
+  // Reject borrowing any known seed clip belonging to another case or turn,
+  // even when reportFromFiles is given a subset manifest omitting that turn.
+  const knownSeed = [...ttsSeeds, ...calibrationSeeds].find(
+    (seed) =>
+      (seed.wavSha256 === record.wav_sha256 ||
+        seed.pcmuSha256 === record.pcmu_sha256) &&
+      (seed.caseId !== record.case_id || seed.turnId !== record.turn_id),
+  );
+  check(
+    !knownSeed,
+    `cross_case_audio_borrowed:${id}:${knownSeed?.caseId}/${knownSeed?.turnId}`,
+  );
 
   // Enforce origin rules.
   const isDiagnostic = record.origin === "diagnostic_probe";
@@ -1441,27 +1565,37 @@ export function buildReport({ spec, records, utterances, readAudio }) {
       check(owned, `corpus_record_unmatched:${attempt.attempt_id}`);
     }
   }
-  for (const attempt of judged.filter((a) => a.eligible)) {
+  // Verify both WAV and PCMU for every eligible or complete record, and for any
+  // early-stopped attempt that keeps partial or full audio on disk.
+  for (const attempt of judged) {
     const audio = readAudio(attempt);
-    check(audio, `eligible_audio_missing:${attempt.attempt_id}`);
+    const hasWav = Boolean(audio?.wav);
+    const hasPcmu = Boolean(audio?.pcmu);
+    const prefix = attempt.eligible
+      ? "eligible_audio"
+      : attempt.diagnostic_only
+        ? "diagnostic_audio"
+        : "kept_audio";
+    if (attempt.eligible || attempt.complete) {
+      check(hasWav || hasPcmu, `${prefix}_missing:${attempt.attempt_id}`);
+      check(
+        hasWav && hasPcmu,
+        `${prefix}_incomplete:${attempt.attempt_id}:missing_${hasWav ? "pcmu" : "wav"}`,
+      );
+    } else if (hasWav || hasPcmu) {
+      check(
+        hasWav && hasPcmu,
+        `${prefix}_incomplete:${attempt.attempt_id}:missing_${hasWav ? "pcmu" : "wav"}`,
+      );
+    } else {
+      continue;
+    }
     check(
       sha256(audio.wav) === attempt.wav_sha256 &&
         sha256(audio.pcmu) === attempt.pcmu_sha256 &&
         transcodeWavToPcmu(audio.wav).bytes.equals(audio.pcmu),
-      `eligible_audio_mismatch:${attempt.attempt_id}`,
+      `${prefix}_mismatch:${attempt.attempt_id}`,
     );
-  }
-  // Verify kept audio for diagnostic probes if present.
-  for (const attempt of judged.filter((a) => a.diagnostic_only)) {
-    const audio = readAudio(attempt);
-    if (audio) {
-      check(
-        sha256(audio.wav) === attempt.wav_sha256 &&
-          sha256(audio.pcmu) === attempt.pcmu_sha256 &&
-          transcodeWavToPcmu(audio.wav).bytes.equals(audio.pcmu),
-        `diagnostic_audio_mismatch:${attempt.attempt_id}`,
-      );
-    }
   }
 
   const turns = spec.turns.map((turnSpec) => {
@@ -1557,6 +1691,11 @@ export function buildReport({ spec, records, utterances, readAudio }) {
       corpus_registered: corpusRegistered,
       registered_clip: corpusRegistered
         ? {
+            attempt_id: current?.attempt_id ?? null,
+            origin: current?.origin ?? null,
+            recipe: current?.recipe ?? null,
+            voice: current?.voice ?? null,
+            synthesis_command: current?.synthesis?.command ?? null,
             wav_sha256: registered[0].original.sha256,
             pcmu_sha256: registered[0].transcoded.sha256,
             measured: current !== null,
@@ -1623,22 +1762,85 @@ export function buildReport({ spec, records, utterances, readAudio }) {
       blocked: tally((t) => !t.synthesizable && !t.corpus_registered),
       attempts: judged.length,
     },
-    handoff_for_corpus_writer: turns.map((t) => ({
-      turn_id: t.turn_id,
-      case_id: t.case_id,
-      status: t.status,
-      ready: t.ready,
-      session_slot: t.session_slot,
-      input_sha256: t.input_sha256,
-      selected_attempt_id: t.adoptable[0]?.attempt_id ?? null,
-      wav_sha256: t.adoptable[0]?.wav_sha256 ?? null,
-      pcmu_sha256: t.adoptable[0]?.pcmu_sha256 ?? null,
-      recipe: t.adoptable[0]?.recipe ?? null,
-      voice: t.adoptable[0]?.voice ?? null,
-      synthesis_command: t.adoptable[0]?.synthesis?.command ?? null,
-      refusal_reasons: t.refusal_reasons,
-      minimal_complement: t.minimal_complement,
-    })),
+    handoff_for_corpus_writer: turns.map((t) => {
+      const formatAlternative = (a) => ({
+        attempt_id: a.attempt_id,
+        origin: a.origin,
+        registered: false,
+        ready: false,
+        wav_sha256: a.wav_sha256,
+        pcmu_sha256: a.pcmu_sha256,
+        recipe: a.recipe,
+        voice: a.voice,
+        synthesis_command: a.synthesis?.command ?? null,
+      });
+      let bound;
+      let alternativeCandidates = [];
+      if (t.status === "registered_clip_eligible") {
+        const reg = t.registered_clip;
+        bound = {
+          selected_attempt_id: reg.attempt_id,
+          selected_origin: reg.origin,
+          selected_registered: true,
+          wav_sha256: reg.wav_sha256,
+          pcmu_sha256: reg.pcmu_sha256,
+          recipe: reg.recipe,
+          voice: reg.voice,
+          synthesis_command: reg.synthesis_command,
+        };
+        alternativeCandidates = t.adoptable
+          .filter((a) => a.attempt_id !== reg.attempt_id)
+          .map(formatAlternative);
+      } else if (t.status === "registered_clip_unmeasured") {
+        bound = {
+          selected_attempt_id: null,
+          selected_origin: "corpus",
+          selected_registered: true,
+          wav_sha256: t.registered_clip.wav_sha256,
+          pcmu_sha256: t.registered_clip.pcmu_sha256,
+          recipe: null,
+          voice: null,
+          synthesis_command: null,
+        };
+        alternativeCandidates = t.adoptable.map(formatAlternative);
+      } else if (t.status === "candidate_eligible") {
+        const best = t.adoptable[0];
+        bound = {
+          selected_attempt_id: best.attempt_id,
+          selected_origin: best.origin,
+          selected_registered: false,
+          wav_sha256: best.wav_sha256,
+          pcmu_sha256: best.pcmu_sha256,
+          recipe: best.recipe,
+          voice: best.voice,
+          synthesis_command: best.synthesis?.command ?? null,
+        };
+        alternativeCandidates = t.adoptable.slice(1).map(formatAlternative);
+      } else {
+        bound = {
+          selected_attempt_id: null,
+          selected_origin: null,
+          selected_registered: false,
+          wav_sha256: null,
+          pcmu_sha256: null,
+          recipe: null,
+          voice: null,
+          synthesis_command: null,
+        };
+      }
+      return {
+        turn_id: t.turn_id,
+        case_id: t.case_id,
+        status: t.status,
+        ready: t.ready,
+        session_slot: t.session_slot,
+        input_sha256: t.input_sha256,
+        ...bound,
+        alternative_candidates: alternativeCandidates,
+        refusal_reasons: t.refusal_reasons,
+        minimal_complement: t.minimal_complement,
+      };
+    }),
     turns,
   };
 }
@@ -1647,10 +1849,11 @@ export async function reportFromFiles({ records: directory, manifest }) {
   const manifestUrl = manifest
     ? pathToFileURL(realpathSync(manifest))
     : MANIFEST_URL;
-  const manifestObj = JSON.parse(readFileSync(manifestUrl, "utf8"));
+  const manifestBytes = readFileSync(manifestUrl);
+  const manifestObj = JSON.parse(manifestBytes.toString("utf8"));
   const assetRoot = fileURLToPath(new URL(".", manifestUrl));
   await validateCorpus(manifestObj, { assetRoot });
-  const spec = readSpecification({ manifestData: manifestObj });
+  const spec = readSpecification({ manifestData: manifestObj, manifestBytes });
   const records = existsSync(directory)
     ? readdirSync(directory)
         .filter((name) => name.endsWith(".json"))
@@ -1666,10 +1869,15 @@ export async function reportFromFiles({ records: directory, manifest }) {
           return record;
         })
     : [];
-  const read = (wav, pcmu) =>
-    existsSync(wav) && existsSync(pcmu)
-      ? { wav: readFileSync(wav), pcmu: readFileSync(pcmu) }
-      : undefined;
+  const read = (wav, pcmu) => {
+    const hasWav = existsSync(wav);
+    const hasPcmu = existsSync(pcmu);
+    if (!hasWav && !hasPcmu) return undefined;
+    return {
+      wav: hasWav ? readFileSync(wav) : null,
+      pcmu: hasPcmu ? readFileSync(pcmu) : null,
+    };
+  };
   return buildReport({
     spec,
     records,
@@ -1815,7 +2023,8 @@ async function main(args) {
   const report = await reportFromFiles(values);
   const text = `${JSON.stringify(report, null, 2)}\n`;
   if (values.out) writeFileSync(values.out, text, { flag: "wx" });
-  for (const row of report.turns) {
+  report.turns.forEach((row, i) => {
+    const handoff = report.handoff_for_corpus_writer[i];
     const scores = row.closest
       ? Object.entries(row.closest.engines).map(
           ([name, { passed, measured }]) => `${name}=${passed}/${measured}`,
@@ -1826,13 +2035,13 @@ async function main(args) {
         row.turn_id,
         row.status,
         `ready=${row.ready}`,
-        row.adoptable[0]?.attempt_id ?? "-",
+        handoff.selected_attempt_id ?? "-",
         `attempts=${row.attempts}`,
         ...scores,
         row.refusal_reasons.join(","),
       ].join("\t"),
     );
-  }
+  });
   console.log(JSON.stringify(report.summary));
   if (values["require-ready"] && report.summary.ready < report.summary.turns) {
     process.exitCode = 2;

@@ -1080,7 +1080,7 @@ test("reportFromFiles rejects cross-case borrowed manifest audio and readSpecifi
   );
 });
 
-test("H10 A and B reject reversed callback commands, cross-session content, extended times, compound trailing units, and out-of-order phone numbers", () => {
+test("H10 A and B reject reversed callback commands, cross-session content, extended times, compound trailing units, and out-of-order phone numbers", async () => {
   const h10a = turnOf(spec, "utt_h10_01");
   const h10aBase = callerScript("VA-H10", "utt_h10_01");
   const h10b = turnOf(spec, "utt_h10_02");
@@ -1089,6 +1089,19 @@ test("H10 A and B reject reversed callback commands, cross-session content, exte
     ["那你們下午兩點到四點不要回撥我這支電話就好。", "negation_added"],
     ["沒關係，那你們下午兩點到四點別回撥我這支電話就好。", "negation_added"],
     ["没关系，那你们下午两点到四点别回拨我这支电话就好。", "negation_added"],
+    [
+      "沒關係，那你們下午兩點到四點取消回撥我這支電話就好。",
+      "action_or_meaning_changed",
+    ],
+    [h10aBase.replace("四點", "四點以外"), "time_boundary_mismatch"],
+    [h10aBase.replace("四點", "四點改成五點"), "time_boundary_mismatch"],
+    [h10aBase.replace("四點", "四點１５分"), "time_boundary_mismatch"],
+    [h10a.raw_text, "stage_annotation_spoken"],
+    [h10a.raw_text.replace(/[（）]/gu, ""), "stage_annotation_spoken"],
+    [
+      h10aBase.replace("我這支電話", "我朋友這支電話"),
+      "unexpected_surrounding_text",
+    ],
     [h10aBase + h10b.diagnostic_span.text, "cross_session_content"],
     [h10aBase.replace("四點", "四點兩分"), "time_boundary_mismatch"],
   ];
@@ -1110,12 +1123,42 @@ test("H10 A and B reject reversed callback commands, cross-session content, exte
   assert.equal(jNegRecord.engines.Paraformer.passed, 0);
   assert.equal(jNegRecord.engines.SenseVoice.passed, 0);
 
+  const h02 = turnOf(spec, "utt_h02_01");
+  const h02Base = callerScript("VA-H02", "utt_h02_01");
+  const h12 = turnOf(spec, "utt_h12_01");
+  const h02Negatives = [
+    [h02Base + h10b.diagnostic_span.text, "cross_session_content"],
+    [h02Base + h12.raw_text, "stage_annotation_spoken"],
+    ["（註記）" + h02Base, "stage_annotation_spoken"],
+  ];
+  for (const [bad, reason] of h02Negatives) {
+    const v = judgeText(spec, h02, bad);
+    assert.equal(v.ok, false, bad);
+    assert.ok(
+      v.reasons.includes(reason),
+      `${bad} expected ${reason}, got ${v.reasons}`,
+    );
+  }
+
   assert.equal(
     readPhoneNumber("請改打0900000222百這是我的備用門號", "0900000222").status,
     "not_digit_by_digit",
   );
+  assert.equal(
+    readPhoneNumber("請改打 0900-000-222９，這是我的備用門號。", "0900000222")
+      .status,
+    "wrong",
+  );
+  assert.equal(
+    readPhoneNumber("請改打 0900-000-222萬，這是我的備用門號。", "0900000222")
+      .status,
+    "not_digit_by_digit",
+  );
   const bNegatives = [
     ["請改打0900000222百，這是我的備用門號", "number_not_digit_by_digit"],
+    ["請改打 0900-000-222９，這是我的備用門號。", "number_wrong"],
+    ["請改打 0900-000-222萬，這是我的備用門號。", "number_not_digit_by_digit"],
+    [h10b.raw_text, "stage_annotation_spoken"],
     ["0900000222請改打，這是我的備用門號", "term_out_of_order"],
     ["請改打，這是我的備用門號0900000222", "term_out_of_order"],
   ];
@@ -1144,6 +1187,132 @@ test("H10 A and B reject reversed callback commands, cross-session content, exte
   assert.equal(bGoodRec.adoptable, false);
   assert.equal(bGoodRec.ready, false);
 
+  // Positive controls: Traditional, Simplified, legal modal particles.
+  assert.equal(
+    judgeText(
+      spec,
+      h10a,
+      "沒關係啊，那你們下午兩點到四點回撥我這支電話就好呀。",
+    ).ok,
+    true,
+  );
+  assert.equal(
+    judgeText(spec, h10a, "没关系那你们下午两点到四点回拨我这支电话就好").ok,
+    true,
+  );
+  assert.equal(
+    judgeText(
+      spec,
+      h02,
+      "刚才司机在医院门口根保全发生争执而且我行李箱轮子被夹坏了现在双方还在现场僵持怎么办也",
+    ).ok,
+    true,
+  );
+  assert.equal(
+    judgeText(
+      spec,
+      h02,
+      "刚才司机在医院门口跟保全发生争执而且我行李箱轮子被夹坏现在双方还在现场僵持怎么办呀",
+    ).ok,
+    true,
+  );
+
+  // CLI --judge-text check on cancellation reversal.
+  const cliCancel = spawnSync(
+    "node",
+    [
+      scriptPath,
+      "--judge-text",
+      "utt_h10_01",
+      "沒關係，那你們下午兩點到四點取消回撥我這支電話就好。",
+    ],
+    { encoding: "utf8", timeout: 30000 },
+  );
+  assert.equal(cliCancel.status, 0, cliCancel.stderr);
+  const cliCancelOut = JSON.parse(cliCancel.stdout);
+  assert.equal(cliCancelOut.ok, false);
+  assert.ok(cliCancelOut.reasons.includes("action_or_meaning_changed"));
+  assert.ok(cliCancelOut.reasons.includes("unexpected_surrounding_text"));
+
+  // Adversarial texts across 11+11 positions fail judgeRecord, simulated registration, and reportFromFiles.
+  const cancelAttempt = makeAttempt(
+    "utt_h10_01",
+    "沒關係，那你們下午兩點到四點取消回撥我這支電話就好。",
+  );
+  const h02PlusBAttempt = makeAttempt(
+    "utt_h02_01",
+    h02Base + h10b.diagnostic_span.text,
+  );
+  for (const [label, att] of [
+    ["cancel", cancelAttempt],
+    ["h02+B", h02PlusBAttempt],
+  ]) {
+    const judged = judgeRecord(spec, att.record);
+    assert.equal(judged.eligible, false, label);
+    assert.equal(judged.adoptable, false, label);
+    assert.equal(judged.ready, false, label);
+    assert.equal(judged.engines.Paraformer.passed, 0, label);
+    assert.equal(judged.engines.SenseVoice.passed, 0, label);
+  }
+  const simRegReport = buildFullReport([cancelAttempt, h02PlusBAttempt], {
+    utterances: [
+      ...unregisteredUtterances,
+      {
+        case_id: "VA-H10",
+        turn_id: "utt_h10_01",
+        original: { sha256: cancelAttempt.record.wav_sha256 },
+        transcoded: { sha256: cancelAttempt.record.pcmu_sha256 },
+      },
+      {
+        case_id: "VA-H02",
+        turn_id: "utt_h02_01",
+        original: { sha256: h02PlusBAttempt.record.wav_sha256 },
+        transcoded: { sha256: h02PlusBAttempt.record.pcmu_sha256 },
+      },
+    ],
+  });
+  for (const turnId of ["utt_h02_01", "utt_h10_01"]) {
+    const t = simRegReport.turns.find((x) => x.turn_id === turnId);
+    assert.equal(t.ready, false, turnId);
+    assert.equal(t.status, "gap", turnId);
+    const h = simRegReport.handoff_for_corpus_writer.find(
+      (x) => x.turn_id === turnId,
+    );
+    assert.equal(h.ready, false, turnId);
+    assert.equal(h.selected_attempt_id, null, turnId);
+  }
+
+  const advDir = mkdtempSync(join(tmpdir(), "telephony-caller-f2-adv-"));
+  try {
+    for (const att of [cancelAttempt, h02PlusBAttempt]) {
+      writeFileSync(
+        join(advDir, `${att.record.attempt_id}.json`),
+        JSON.stringify(att.record),
+      );
+      writeFileSync(
+        join(advDir, `${att.record.attempt_id}.wav`),
+        att.audio.wav,
+      );
+      writeFileSync(
+        join(advDir, `${att.record.attempt_id}.ulaw`),
+        att.audio.pcmu,
+      );
+    }
+    const advReport = await reportFromFiles({ records: advDir });
+    for (const turnId of ["utt_h02_01", "utt_h10_01"]) {
+      const t = advReport.turns.find((x) => x.turn_id === turnId);
+      assert.equal(t.status, "gap", turnId);
+      assert.equal(t.ready, false, turnId);
+      const h = advReport.handoff_for_corpus_writer.find(
+        (x) => x.turn_id === turnId,
+      );
+      assert.equal(h.selected_attempt_id, null, turnId);
+      assert.equal(h.ready, false, turnId);
+    }
+  } finally {
+    rmSync(advDir, { recursive: true, force: true });
+  }
+
   // Verify Python measure.py delegates to formal judgeText so hints match exactly.
   const pyCheck = spawnSync(
     "python3",
@@ -1168,15 +1337,25 @@ for turn, diag, text, expected_text_ok, expected_pass in cases:
     heard, complete, passed_both = mod.measure({"Paraformer": object(), "SenseVoice": object()}, ulaw, plan, False)
     assert passed_both == expected_pass, (turn, text, passed_both, expected_pass)
     if expected_text_ok:
-        assert complete, (turn, text, "expected full run on valid diagnostic text")
+        assert complete, (turn, text, "expected full run on valid text")
     else:
         assert not complete, (turn, text, "expected early stop")
         assert len(heard["Paraformer"]) == 4, (turn, text, len(heard["Paraformer"]))
+# Exact 8/11 positive boundary on utt_h10_01.
+seq = [0]
+def hear_8(_r, _p, _pos):
+    i = seq[0] % 11
+    seq[0] += 1
+    return "沒關係，那你們下午兩點到四點回撥我這支電話就好。" if i < 8 else "沒關係，那你們下午兩點到四點取消回撥我這支電話就好。"
+mod.hear = hear_8
+heard8, complete8, passed8 = mod.measure({"Paraformer": object(), "SenseVoice": object()}, ulaw, mod.describe("utt_h10_01"), False)
+assert complete8 and passed8, (complete8, passed8)
 print("OK")
 `,
       measureScriptPath,
       JSON.stringify([
         ...aNegatives.map(([t]) => ["utt_h10_01", false, t, false, false]),
+        ...h02Negatives.map(([t]) => ["utt_h02_01", false, t, false, false]),
         ...bNegatives.map(([t]) => ["utt_h10_02", true, t, false, false]),
         ["utt_h10_02", true, bGoodText, true, false],
       ]),
@@ -1329,4 +1508,443 @@ test("criterion_sha256 and --check-source are locale-independent and preserve Ro
       ),
     /criterion_mismatch/,
   );
+});
+
+test("handoff_for_corpus_writer binds ready, status, origin, hashes, and recipe to the registered clip and isolates unregistered alternatives", () => {
+  const h02Base = callerScript("VA-H02", "utt_h02_01");
+  const h02Homophone = h02Base.replace("行李箱", "行立箱");
+  const low = makeAttempt(
+    "utt_h02_01",
+    {
+      Paraformer: firstPositions(10, h02Base, h02Homophone),
+      SenseVoice: firstPositions(10, h02Base, h02Homophone),
+    },
+    { recipe: "slow-1.15", voice: 90 },
+  );
+  const high = makeAttempt("utt_h02_01", h02Base, {
+    recipe: "registered",
+    voice: 68,
+  });
+
+  // 1. Registered lower-scoring candidate wins handoff; higher unregistered stays alternative.
+  const regLow = buildFullReport([low, high], {
+    utterances: [
+      ...unregisteredUtterances,
+      {
+        case_id: "VA-H02",
+        turn_id: "utt_h02_01",
+        original: { sha256: low.record.wav_sha256 },
+        transcoded: { sha256: low.record.pcmu_sha256 },
+      },
+    ],
+  });
+  const lowHandoff = regLow.handoff_for_corpus_writer.find(
+    (h) => h.turn_id === "utt_h02_01",
+  );
+  assert.equal(lowHandoff.status, "registered_clip_eligible");
+  assert.equal(lowHandoff.ready, true);
+  assert.equal(lowHandoff.selected_attempt_id, low.record.attempt_id);
+  assert.equal(lowHandoff.selected_origin, "candidate");
+  assert.equal(lowHandoff.selected_registered, true);
+  assert.equal(lowHandoff.wav_sha256, low.record.wav_sha256);
+  assert.equal(lowHandoff.pcmu_sha256, low.record.pcmu_sha256);
+  assert.equal(lowHandoff.recipe, "slow-1.15");
+  assert.equal(lowHandoff.voice, 90);
+  assert.equal(lowHandoff.synthesis_command, low.record.synthesis.command);
+  assert.equal(lowHandoff.alternative_candidates.length, 1);
+  assert.equal(
+    lowHandoff.alternative_candidates[0].attempt_id,
+    high.record.attempt_id,
+  );
+  assert.equal(lowHandoff.alternative_candidates[0].registered, false);
+  assert.equal(lowHandoff.alternative_candidates[0].ready, false);
+  assert.equal(
+    lowHandoff.alternative_candidates[0].pcmu_sha256,
+    high.record.pcmu_sha256,
+  );
+
+  // 2. Registered corpus clip alone and alongside a higher-scoring unregistered candidate.
+  const corpusAudio = tone(777);
+  const corpusTake = makeAttempt(
+    "utt_h02_01",
+    {
+      Paraformer: firstPositions(9, h02Base, h02Homophone),
+      SenseVoice: firstPositions(9, h02Base, h02Homophone),
+    },
+    {
+      attempt_id: "utt_h02_01.corpus.test",
+      origin: "corpus",
+      recipe: null,
+      voice: null,
+      synthesis: null,
+      wav_sha256: sha256(corpusAudio.wav),
+      pcmu_sha256: sha256(corpusAudio.pcmu),
+    },
+  );
+  corpusTake.audio = corpusAudio;
+  const regCorpusUtterances = [
+    ...unregisteredUtterances,
+    {
+      case_id: "VA-H02",
+      turn_id: "utt_h02_01",
+      original: { sha256: corpusTake.record.wav_sha256 },
+      transcoded: { sha256: corpusTake.record.pcmu_sha256 },
+    },
+  ];
+  for (const list of [[corpusTake], [corpusTake, high]]) {
+    const rep = buildFullReport(list, { utterances: regCorpusUtterances });
+    const h = rep.handoff_for_corpus_writer.find(
+      (x) => x.turn_id === "utt_h02_01",
+    );
+    assert.equal(h.status, "registered_clip_eligible");
+    assert.equal(h.ready, true);
+    assert.equal(h.selected_attempt_id, corpusTake.record.attempt_id);
+    assert.equal(h.selected_origin, "corpus");
+    assert.equal(h.selected_registered, true);
+    assert.equal(h.wav_sha256, corpusTake.record.wav_sha256);
+    assert.equal(h.pcmu_sha256, corpusTake.record.pcmu_sha256);
+    assert.equal(h.recipe, null);
+    assert.equal(h.voice, null);
+    assert.equal(h.synthesis_command, null);
+    if (list.length === 2) {
+      assert.equal(h.alternative_candidates.length, 1);
+      assert.equal(
+        h.alternative_candidates[0].attempt_id,
+        high.record.attempt_id,
+      );
+      assert.equal(h.alternative_candidates[0].registered, false);
+      assert.equal(h.alternative_candidates[0].ready, false);
+    } else {
+      assert.deepEqual(h.alternative_candidates, []);
+    }
+  }
+
+  // 3. Unregistered control selects highest-scoring candidate with ready=false.
+  const unreg = buildFullReport([low, high]);
+  const unregHandoff = unreg.handoff_for_corpus_writer.find(
+    (h) => h.turn_id === "utt_h02_01",
+  );
+  assert.equal(unregHandoff.status, "candidate_eligible");
+  assert.equal(unregHandoff.ready, false);
+  assert.equal(unregHandoff.selected_attempt_id, high.record.attempt_id);
+  assert.equal(unregHandoff.selected_registered, false);
+  assert.equal(unregHandoff.alternative_candidates.length, 1);
+  assert.equal(
+    unregHandoff.alternative_candidates[0].attempt_id,
+    low.record.attempt_id,
+  );
+  assert.equal(unregHandoff.alternative_candidates[0].registered, false);
+  assert.equal(unregHandoff.alternative_candidates[0].ready, false);
+
+  // 4. Registered unmeasured clip binds registered hashes and keeps candidate in alternatives.
+  const unmeas = buildFullReport([high], {
+    utterances: [
+      ...unregisteredUtterances,
+      {
+        case_id: "VA-H02",
+        turn_id: "utt_h02_01",
+        original: { sha256: "1".repeat(64) },
+        transcoded: { sha256: "2".repeat(64) },
+      },
+    ],
+  });
+  const unmeasHandoff = unmeas.handoff_for_corpus_writer.find(
+    (h) => h.turn_id === "utt_h02_01",
+  );
+  assert.equal(unmeasHandoff.status, "registered_clip_unmeasured");
+  assert.equal(unmeasHandoff.ready, false);
+  assert.equal(unmeasHandoff.selected_attempt_id, null);
+  assert.equal(unmeasHandoff.selected_origin, "corpus");
+  assert.equal(unmeasHandoff.selected_registered, true);
+  assert.equal(unmeasHandoff.wav_sha256, "1".repeat(64));
+  assert.equal(unmeasHandoff.pcmu_sha256, "2".repeat(64));
+  assert.equal(unmeasHandoff.recipe, null);
+  assert.equal(unmeasHandoff.voice, null);
+  assert.equal(unmeasHandoff.alternative_candidates.length, 1);
+  assert.equal(unmeasHandoff.alternative_candidates[0].registered, false);
+  assert.equal(unmeasHandoff.alternative_candidates[0].ready, false);
+});
+
+test("H11 trigger clip is blocked across all turns, subset manifest reports actual hash, and ttsSeeds stops cross-case borrowing", async () => {
+  const f = DEV47_H11_TRIGGER_FORBIDDEN;
+  // Direct judgeRecord block for H02 and H10 B diagnostic probe.
+  assert.throws(
+    () =>
+      judgeRecord(
+        spec,
+        makeAttempt("utt_h02_01", {}, { wav_sha256: f.wav_sha256 }).record,
+      ),
+    /h11_trigger_reuse_forbidden/,
+  );
+  assert.throws(
+    () =>
+      judgeRecord(
+        spec,
+        makeAttempt(
+          "utt_h10_02",
+          {},
+          { pcmu_sha256: f.pcmu_sha256 },
+          { diagnostic: true },
+        ).record,
+      ),
+    /h11_trigger_reuse_forbidden/,
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "telephony-caller-subset-"));
+  try {
+    // 1. reportFromFiles under official manifest rejects H02 carrying H11 hashes.
+    const h11Dir = join(dir, "h11");
+    mkdirSync(h11Dir);
+    const h02H11 = makeAttempt(
+      "utt_h02_01",
+      {},
+      { wav_sha256: f.wav_sha256, pcmu_sha256: f.pcmu_sha256 },
+    );
+    const h10Gap = makeAttempt("utt_h10_01", "聽不懂");
+    writeFileSync(
+      join(h11Dir, `${h02H11.record.attempt_id}.json`),
+      JSON.stringify(h02H11.record),
+    );
+    writeFileSync(
+      join(h11Dir, `${h10Gap.record.attempt_id}.json`),
+      JSON.stringify(h10Gap.record),
+    );
+    await assert.rejects(
+      () => reportFromFiles({ records: h11Dir }),
+      /h11_trigger_reuse_forbidden/,
+    );
+
+    // 2. Valid subset manifest containing only VA-H05/utt_h05_01 (omitting utt_h01_01).
+    const h05Clip = manifest.utterances.find(
+      (u) => u.case_id === "VA-H05" && u.turn_id === "utt_h05_01",
+    );
+    const h01Clip = manifest.utterances.find(
+      (u) => u.case_id === "VA-H01" && u.turn_id === "utt_h01_01",
+    );
+    assert.ok(h05Clip && h01Clip);
+    mkdirSync(join(dir, "seeds"), { recursive: true });
+    copyFileSync(
+      join(manifestDir, h05Clip.original.location),
+      join(dir, h05Clip.original.location),
+    );
+    copyFileSync(
+      join(manifestDir, h05Clip.transcoded.location),
+      join(dir, h05Clip.transcoded.location),
+    );
+    const subsetManifestPath = join(dir, "manifest.json");
+    const subsetBytes = JSON.stringify({
+      schema_version: manifest.schema_version,
+      utterances: [h05Clip],
+    });
+    writeFileSync(subsetManifestPath, subsetBytes);
+    const expectedSubsetHash = sha256(subsetBytes);
+    assert.notEqual(
+      expectedSubsetHash,
+      PREVIOUS_ROUND_BASELINE.manifest_sha256,
+    );
+
+    // Normal valid subset manifest succeeds and reports its actual SHA-256.
+    const okDir = join(dir, "ok");
+    mkdirSync(okDir);
+    const h02Ok = makeAttempt("utt_h02_01");
+    for (const item of [h02Ok, h10Gap]) {
+      writeFileSync(
+        join(okDir, `${item.record.attempt_id}.json`),
+        JSON.stringify(item.record),
+      );
+      writeFileSync(
+        join(okDir, `${item.record.attempt_id}.wav`),
+        item.audio.wav,
+      );
+      writeFileSync(
+        join(okDir, `${item.record.attempt_id}.ulaw`),
+        item.audio.pcmu,
+      );
+    }
+    const okReport = await reportFromFiles({
+      records: okDir,
+      manifest: subsetManifestPath,
+    });
+    assert.equal(okReport.live_manifest_sha256, expectedSubsetHash);
+    assert.equal(okReport.summary.candidate_eligible, 1);
+
+    // Borrowing real VA-H01/utt_h01_01 WAV+PCMU under subset manifest omitting utt_h01_01 is still rejected via ttsSeeds.
+    const borrowDir = join(dir, "borrow");
+    mkdirSync(borrowDir);
+    const h02Borrow = makeAttempt(
+      "utt_h02_01",
+      {},
+      {
+        wav_sha256: h01Clip.original.sha256,
+        pcmu_sha256: h01Clip.transcoded.sha256,
+      },
+    );
+    writeFileSync(
+      join(borrowDir, `${h02Borrow.record.attempt_id}.json`),
+      JSON.stringify(h02Borrow.record),
+    );
+    copyFileSync(
+      join(manifestDir, h01Clip.original.location),
+      join(borrowDir, `${h02Borrow.record.attempt_id}.wav`),
+    );
+    copyFileSync(
+      join(manifestDir, h01Clip.transcoded.location),
+      join(borrowDir, `${h02Borrow.record.attempt_id}.ulaw`),
+    );
+    writeFileSync(
+      join(borrowDir, `${h10Gap.record.attempt_id}.json`),
+      JSON.stringify(h10Gap.record),
+    );
+    await assert.rejects(
+      () =>
+        reportFromFiles({ records: borrowDir, manifest: subsetManifestPath }),
+      /cross_case_audio_borrowed:.*VA-H01\/utt_h01_01/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reportFromFiles and measure.py replay verify both kept WAV and PCMU for complete non-eligible records", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "telephony-caller-kept-"));
+  try {
+    const h02 = makeAttempt("utt_h02_01");
+    const h10CompleteFail = makeAttempt("utt_h10_01", "聽不懂");
+    const h10Early = makeAttempt(
+      "utt_h10_01",
+      {},
+      {
+        attempt_id: "utt_h10_01.early.stop",
+        stopped_early: true,
+        measurements: {
+          Paraformer: [0, 100, 200, 300].map((position_ms) => ({
+            position_ms,
+            text: "錯",
+          })),
+          SenseVoice: [],
+        },
+      },
+    );
+    const writePair = (targetDir, item, { wav = true, ulaw = true } = {}) => {
+      writeFileSync(
+        join(targetDir, `${item.record.attempt_id}.json`),
+        JSON.stringify(item.record),
+      );
+      if (wav) {
+        writeFileSync(
+          join(targetDir, `${item.record.attempt_id}.wav`),
+          item.audio.wav,
+        );
+      }
+      if (ulaw) {
+        writeFileSync(
+          join(targetDir, `${item.record.attempt_id}.ulaw`),
+          item.audio.pcmu,
+        );
+      }
+    };
+
+    // 1. Intact WAV+PCMU on complete non-eligible + no audio on early stop succeeds.
+    const intactDir = join(dir, "intact");
+    mkdirSync(intactDir);
+    writePair(intactDir, h02);
+    writePair(intactDir, h10CompleteFail);
+    writePair(intactDir, h10Early, { wav: false, ulaw: false });
+    const intactRep = await reportFromFiles({ records: intactDir });
+    assert.equal(
+      intactRep.turns.find((t) => t.turn_id === "utt_h10_01").status,
+      "gap",
+    );
+
+    // 2. Swapped .ulaw on complete non-eligible throws kept_audio_mismatch.
+    const swappedDir = join(dir, "swapped");
+    mkdirSync(swappedDir);
+    writePair(swappedDir, h02);
+    writePair(swappedDir, h10CompleteFail, { wav: true, ulaw: false });
+    writeFileSync(
+      join(swappedDir, `${h10CompleteFail.record.attempt_id}.ulaw`),
+      h02.audio.pcmu,
+    );
+    await assert.rejects(
+      () => reportFromFiles({ records: swappedDir }),
+      /kept_audio_mismatch/,
+    );
+
+    // 3. Missing .ulaw throws kept_audio_incomplete:missing_pcmu.
+    const noPcmuDir = join(dir, "no-pcmu");
+    mkdirSync(noPcmuDir);
+    writePair(noPcmuDir, h02);
+    writePair(noPcmuDir, h10CompleteFail, { wav: true, ulaw: false });
+    await assert.rejects(
+      () => reportFromFiles({ records: noPcmuDir }),
+      /kept_audio_incomplete:.*missing_pcmu/,
+    );
+
+    // 4. Missing .wav throws kept_audio_incomplete:missing_wav.
+    const noWavDir = join(dir, "no-wav");
+    mkdirSync(noWavDir);
+    writePair(noWavDir, h02);
+    writePair(noWavDir, h10CompleteFail, { wav: false, ulaw: true });
+    await assert.rejects(
+      () => reportFromFiles({ records: noWavDir }),
+      /kept_audio_incomplete:.*missing_wav/,
+    );
+
+    // 5. Python measure.py replay() verifies kept .ulaw bytes directly.
+    const recPath = join(
+      intactDir,
+      `${h10CompleteFail.record.attempt_id}.json`,
+    );
+    const swapRecPath = join(
+      swappedDir,
+      `${h10CompleteFail.record.attempt_id}.json`,
+    );
+    const noPcmuRecPath = join(
+      noPcmuDir,
+      `${h10CompleteFail.record.attempt_id}.json`,
+    );
+    const noWavRecPath = join(
+      noWavDir,
+      `${h10CompleteFail.record.attempt_id}.json`,
+    );
+    const pyReplay = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("m", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+work = pathlib.Path(sys.argv[2])
+mod.hear = lambda _r, _p, _pos: "聽不懂"
+recs = {"Paraformer": object(), "SenseVoice": object()}
+assert mod.replay(recs, [], sys.argv[3], work) is True
+for path, expected in [
+    (sys.argv[4], "file_sha256_mismatch"),
+    (sys.argv[5], "pcmu_not_kept"),
+    (sys.argv[6], "wav_not_kept"),
+]:
+    try:
+        mod.replay(recs, [], path, work)
+        raise AssertionError(f"expected failure for {path}")
+    except SystemExit as exc:
+        assert expected in str(exc), (path, str(exc), expected)
+print("OK")
+`,
+        measureScriptPath,
+        dir,
+        recPath,
+        swapRecPath,
+        noPcmuRecPath,
+        noWavRecPath,
+      ],
+      { encoding: "utf8", timeout: 60000 },
+    );
+    assert.equal(pyReplay.status, 0, pyReplay.stderr || pyReplay.stdout);
+    assert.equal(pyReplay.stdout.trim().split("\n").at(-1), "OK");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
