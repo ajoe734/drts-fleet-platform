@@ -54,7 +54,7 @@
 
 ### 地名和門牌的共同限制
 
-退修前合併 DEV-9（含 trial）、DEV-10（含登錄檔重測）和本卡九組原始紀錄，依 PCMU SHA-256 去重，重複的兩組逐格結果相同。406 段共 2,714 格（SenseVoice 570、Paraformer 2,144，含提前停止的舊量測），「示例」和阿拉伯數字 `[0-9]` 各出現 0 次。以 `scoreTake` 單獨替換 G09 的「58號」為「五十八號」，其餘字全對，門牌值各 11/11，必要詞仍各 0/11。
+退修前合併 DEV-9（含 trial）、DEV-10（含登錄檔重測）和本卡九組原始紀錄，依 PCMU SHA-256 去重，重複的兩組逐格結果相同。406 段共 2,714 格（SenseVoice 570、Paraformer 2,144，含提前停止的舊量測），「示例」和阿拉伯數字 `[0-9]` 各出現 0 次。以 `scoreTake` 單獨替換 G09 的「58號」為「五十八號」，其餘字全對，門牌值各 11/11，含門牌的地址詞仍各 0/11。
 
 因此 M02 第一段、G02 第一段、G07、G09 第一段均先由原卡決定上表列出的寫法或判準。現有證據不支持以再錄音或換聲音作為最小補件。決定前維持 `speech_rejected`，不接受同音詞或數字換寫。若日後有核定變更，須重新綁定原句、判準、音檔與雙辨識結果。
 
@@ -140,11 +140,21 @@ timeout 90s node "$P.mjs" --previous "$R" --records "$OUT"
 | 2 四段最小補件（驗收 2）   | 原列達標錄音，現分別列出地名或數字判準決定。重算舊 406 段及加入 G02 後的 407 段，兩次均無「示例」及阿拉伯數字。門牌對照僅模擬辨識文字。                                                                                                  | `rework-terms.log` 記錄初查與 G09 對照，`rework-count.py` 依 PCMU 去重，結果見 `rework-report.log`，exit 0。原判準未改。 |
 | 3 讀回拒收（驗收 3）       | 審查的 `mut.sh` 第 19 號變體移除 `speech_rejected` 後，原測試 exit 0，新測試 exit 1，失敗點為 `records distinguish`。正常 12/12。暫存目錄只模擬波形與辨識文字，實測轉碼、檔案、評分及清單分類，涵蓋拒收、不支援配方、未登錄和損毀 PCMU。 | `rework-before.log`、`rework-tests.log`。新增案例直接呼叫 `inventory({ records })`，正常 exit 0。                        |
 
+退修後在開發 VM 另跑以下檢查。六個相關測試檔含本卡、判準、時間線、執行器、台詞及正式語料庫，395/395 通過，失敗、取消、略過和待辦均 0（`rework-regression.log`，exit 0）。與首輪 957 項的範圍不同。下列實檔檢查用 `a9332f6153b4f5703330eafb44603c40d9647ec2`，僅文件有更新。
+
+- `rework-probe.log`（exit 0）核對十組實檔、報告及本頁分數與雜湊。改詞典雜湊、移除詞典、借用 G09 命令、改掛輪次、修改一格文字、自帶判定或改 PCMU 雜湊都會被拒收。
+- `rework-lexicon.log`（exit 0）確認原配方未變，私有詞典與交接檔逐位元組相同。漏掉末尾換行、只寫「一側」或改回第一聲，均在合成前被 `speech.pin` 拒絕。
+
 ```bash
 D="$L/VCS-LANGGEOQA-001-DEV-4-review-claude"
 timeout 30s python3 "$E/rework-count.py"
 timeout 45s node "$D/probe.mjs" "$PWD"
 timeout 80s bash "$D/mut.sh" "$D" 19
+timeout 180s nice -n 12 node "$E/rework-probe.mjs" "$P" "$R"
+timeout 60s "$PY" -B "$E/rework-lexicon.py" "$P"
+S=tests/e2e/voice-audio/scenario
+F=tests/fixtures/voice-audio-e2e
+timeout -k 45s 1800s nice -n 12 node --unhandled-rejections=strict --test --test-concurrency=2 --test-reporter=spec "$P.test.mjs" "$S"/{speech-eligibility,timeline,execution}.test.mjs "$F"/{caller-lines,corpus}.test.mjs
 ```
 
 ### 首輪基準
