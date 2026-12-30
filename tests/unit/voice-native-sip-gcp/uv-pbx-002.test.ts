@@ -34296,12 +34296,15 @@ describe("paired carrier media start phase", () => {
               () => pbx.held.size === 0 && f.bridgeMembers.size === 0,
             );
           }
+          // A refused one left in the very millisecond in which he entered.
+          const tellEnd = (n: number) =>
+            c.tell(n, "StasisEnd", n > 0 && isRefused ? 150 : 0);
           const told = [];
           for (const n of order) {
-            await c.tell(n);
+            await tellEnd(n);
             told.push(c.takeRead());
           }
-          for (const n of order) await c.tell(n);
+          for (const n of order) await tellEnd(n);
           await settled(f);
           return { told, again: c.takeRead() };
         } finally {
@@ -34368,6 +34371,54 @@ describe("paired carrier media start phase", () => {
       }
     },
   );
+
+  it("admits the next one of his name after a recorded caller although PBX does not tell when either entered Stasis", async () => {
+    const pbx = pbxHolds();
+    const c = callersInTurn(pbx, { isTimed: false });
+    try {
+      for (const caller of c.callers)
+        Object.assign(caller, { timestamp: undefined });
+      await c.start(0);
+      await c.connect();
+      await c.record(0);
+      await c.tell(0);
+      expect(c.takeRead()).toEqual(allRead("session-1"));
+      await settled(c.f);
+      await c.start(1);
+      await c.f.waitForCondition(() => c.getAdmissions() === 2);
+    } finally {
+      c.f.cleanup();
+    }
+  });
+
+  it("keeps the ends of at most 1,024 recordings, each for 30 seconds", async () => {
+    const pbx = pbxHolds();
+    const c = callersInTurn(pbx, { isTimed: false });
+    const { pendingRecordingEnds: kept } = c.f.gateway
+      .controller as unknown as {
+      pendingRecordingEnds: Map<string, { expiresAt: number }>;
+    };
+    const recordNext = async (n: number) => {
+      await c.start(n);
+      await c.connect();
+      await c.record(n);
+      await c.tell(n);
+      await settled(c.f);
+      return kept.size;
+    };
+    try {
+      expect(await recordNext(0)).toBe(1);
+      const [first] = kept.values();
+      expect(first!.expiresAt - Date.now()).toBeLessThanOrEqual(30_000);
+      first!.expiresAt = Date.now() - 1;
+      expect(await recordNext(1)).toBe(1);
+      const [second] = kept.values();
+      for (let n = 0; n < 1_024; n++) kept.set(`other ${n}`, { ...second! });
+      expect(await recordNext(2)).toBe(1_024);
+    } finally {
+      c.f.cleanup();
+    }
+  });
 
   it.each(eitherTime)(
     "reads the recording of a caller whose StasisEnd shows only then that the next one of his name, whom PBX destroyed, left too (creation times: %s)",
