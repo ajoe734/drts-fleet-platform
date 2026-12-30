@@ -12,24 +12,25 @@ import {
   sha256,
   validateCorpus,
 } from "../../../fixtures/voice-audio-e2e/validate.mjs";
-import {
-  buildReport,
-  judgeRecord,
-  criterionSha256,
-  describeAttempt,
-  readCriteria,
-} from "./speech-eligibility.mjs";
-
 import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import { bookingMaterials } from "../compose/booking-caller.mjs";
 import { loadSmokePlan } from "../compose/smoke-plan.mjs";
 import { fixtureFor, fixtureSha256 } from "../evidence/format.mjs";
 import {
+  TIMEOUT_VARIANT,
   TRIGGER_ROWS,
   loadTriggers,
   triggerRows,
   triggerText,
 } from "./audio-triggers.mjs";
+import {
+  buildReport,
+  criterionSha256,
+  describeAttempt,
+  judgeRecord,
+  normalize,
+  readCriteria,
+} from "./speech-eligibility.mjs";
 import { compileAllCases, indexPlaybackAssets } from "./timeline.mjs";
 import { HANGUP_BASES, executeTriggers } from "./trigger-execution.mjs";
 
@@ -243,6 +244,13 @@ export function checkTriggerUse(id, plan) {
 }
 
 export async function triggerEvidence() {
+  check(
+    isDeepStrictEqual(
+      borrowed.map((row) => row.id).sort(),
+      ["VA-H09", "VA-R09", "VA-S05", TIMEOUT_VARIANT].sort(),
+    ),
+    "request_consumers_changed",
+  );
   const library = await loadTriggers({ env: {} });
   const uses = [];
   for (const { id } of borrowed) {
@@ -291,7 +299,7 @@ export async function triggerEvidence() {
       current: registered(row.turn).transcoded.sha256 === pcmu_sha256,
       consumers: uses.flatMap(({ roles }) =>
         roles
-          .filter(({ source }) => source.turn === row.turn)
+          .filter(({ pcmu_sha256: digest }) => digest === pcmu_sha256)
           .map(({ key }) => key),
       ),
     }));
@@ -335,11 +343,26 @@ export async function usage() {
   });
   const triggers = await triggerEvidence();
   const ids = new Set([...direct, ...triggers.uses].map((s) => s.case_id));
+  const booking = rows.filter((r) => r.origin === "original_case_turn");
+  for (const [branch, id] of [
+    ["request", request],
+    ["confirm", "utt_b01_02"],
+    ["reject", refusal],
+  ]) {
+    const row = booking.find((r) => r.branch === branch);
+    const clip = registered(id);
+    check(
+      row?.media?.turn_id === id &&
+        row.media.original_sha256 === clip.original.sha256 &&
+        row.media.transcoded_sha256 === clip.transcoded.sha256,
+      `wrong_booking_clip:${branch}`,
+    );
+  }
   return {
     fixture_sha256: fixtureSha256,
     direct,
     ...triggers,
-    booking: rows.filter((r) => r.origin === "original_case_turn"),
+    booking,
     smoke: smoke.flatMap(({ order, id, cases, variants, checks }) => {
       const selected = [...cases, ...variants].filter((r) =>
         ids.has(r.case_id ?? r.id),
@@ -347,6 +370,33 @@ export async function usage() {
       return selected.length ? [{ order, id, checks, selected }] : [];
     }),
   };
+}
+
+// Diagnostic counts only. A correctly spoken number in Chinese numerals
+// does not satisfy the address, and one 示例 cannot cover both stops.
+function literalCounts(item, measurements, engines) {
+  const criteria = readCriteria();
+  const words = ["示例", "訂"].filter((w) => item.script.includes(w));
+  const counts = {};
+  for (const word of words) {
+    const count = (text) =>
+      normalize(criteria, text).split(normalize(criteria, word)).length - 1;
+    const required = count(item.script);
+    counts[word] = { required };
+    for (const [name, rows] of Object.entries(measurements))
+      counts[word][name] = rows.filter(
+        ({ text }) => count(text) === required,
+      ).length;
+  }
+  if (item.turn.house_number) {
+    const number = { required: 1 };
+    for (const [name, result] of Object.entries(engines))
+      number[name] =
+        result.house_number.right -
+        (result.reasons.house_number_in_chinese_numerals ?? 0);
+    counts[item.turn.house_number + "號"] = number;
+  }
+  return counts;
 }
 
 /** Also check every REJECTED take. buildReport normally only requires the
@@ -383,7 +433,14 @@ export function verifyRecording(expected, record, audio, source) {
       transcodeWavToPcmu(audio.wav).bytes.equals(audio.pcmu),
     `audio_mismatch:${judged.attempt_id}`,
   );
-  return judged;
+  return {
+    ...judged,
+    literal_counts: literalCounts(
+      expected,
+      record.measurements,
+      judged.engines,
+    ),
+  };
 }
 
 function listeningEntry({ turn_id, engines }) {
@@ -430,6 +487,15 @@ export async function reportFromDirectory(directory, source) {
         }
       : { wav: read(path + ".wav"), pcmu: read(path + ".ulaw") };
     const result = verifyRecording(item, record, files, source);
+    const direct = evidence.direct.find((r) => r.turn_id === result.turn_id);
+    result.direct_use = {
+      case_id: direct.case_id,
+      step: direct.step,
+      actor: direct.actor,
+    };
+    result.booking_branches = evidence.booking
+      .filter((r) => r.media.turn_id === result.turn_id)
+      .map((r) => r.branch);
     if (result.turn_id === request) {
       const entry = listeningEntry(result);
       if (result.origin === "corpus")

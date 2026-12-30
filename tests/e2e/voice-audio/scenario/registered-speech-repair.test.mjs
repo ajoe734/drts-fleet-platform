@@ -210,6 +210,23 @@ test("a rejected attempt still needs its own bytes, recipe and voice", () => {
   );
 });
 
+test("B01 diagnostics distinguish two literal place prefixes and the exact house number", () => {
+  const item = original(b01);
+  const { record, audio } = fixture(item);
+  for (const row of record.measurements.Paraformer)
+    row.text = item.script.replace("示例", "市立").replace("20號", "二十號");
+  for (const row of record.measurements.SenseVoice)
+    row.text = item.script.replace("20號", "120號");
+  const result = verifyRecording(item, record, audio, source);
+  assert.equal(result.eligible, false);
+  assert.deepEqual(result.literal_counts, {
+    示例: { required: 2, Paraformer: 0, SenseVoice: 11 },
+    "20號": { required: 1, Paraformer: 0, SenseVoice: 0 },
+  });
+  assert.equal(result.engines.Paraformer.house_number.right, 11);
+  assert.equal(result.engines.SenseVoice.house_number.wrong, 11);
+});
+
 test("formal plans retain caller order, B03 gap, L01 noise and the separate B01 refusal", async () => {
   const evidence = await usage();
   assert.equal(evidence.direct.length, 13);
@@ -287,6 +304,11 @@ test("formal plans retain caller order, B03 gap, L01 noise and the separate B01 
   );
   assert.equal(current.length, 4);
   assert.equal(evidence.corpus_listening.length, 7);
+  assert.ok(
+    evidence.corpus_listening
+      .filter((r) => !r.current)
+      .every((r) => r.consumers.length === 0),
+  );
 });
 
 let library;
