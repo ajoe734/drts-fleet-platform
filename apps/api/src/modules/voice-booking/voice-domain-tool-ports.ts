@@ -3604,7 +3604,8 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       if (event && (!existing || event.intentId !== existing.intentId)) {
         // An implicit correction kept the original operation. Check the
         // stored event against that intent once we hold the call lock.
-        if (!implicitBooking || event.voiceSessionId !== sid) return conflict();
+        if (existing || !implicitBooking || event.voiceSessionId !== sid)
+          return conflict();
         replayIntent = event.intentId;
       }
       // Booking comparisons always require the stored trip set. A replay
@@ -3723,30 +3724,44 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
           : null;
       // A new trip with two unrelated selections still uses normal allocation.
       // One matching stop alone must never authorize the other.
-      const resume =
-        declined &&
+      const sharesStop = (prior: VoiceProposalRecord) =>
         owners.some(
-          (row, i) =>
-            row.locationRef === declined.locationEvidenceRefs[i] ||
-            row.taskRef === declined.taskRef ||
-            Object.hasOwn(declined.resourceVersions, row.locationTaskRef),
-        )
-          ? declined
-          : null;
+          (row) =>
+            row.taskRef === prior.taskRef ||
+            prior.locationEvidenceRefs.includes(row.locationRef!) ||
+            Object.hasOwn(prior.resourceVersions, row.locationTaskRef),
+        );
+      const resume = declined && sharesStop(declined) ? declined : null;
       if (resume) {
         if (
           isRebook(resume) ||
           !["prepared", "invalidated"].includes(resume.status) ||
           resume.locationEvidenceRefs.length !== 2 ||
           resume.payload.taskRef !== resume.taskRef ||
+          !isDeepStrictEqual(
+            resume.payload.qualificationScope,
+            details.payload.qualificationScope,
+          ) ||
+          !isDeepStrictEqual(
+            resume.payload.scopeOwner,
+            details.payload.scopeOwner,
+          ) ||
           computePayloadHash(resume.payload) !== resume.payloadHash ||
-          !owners.every(
-            (row, i) =>
+          !owners.every((row, i) => {
+            if (
               row.taskRef === resume.taskRef ||
-              row.locationRef === resume.locationEvidenceRefs[i] ||
-              Number(resume.resourceVersions[row.locationTaskRef]) <
-                row.resolutionVersion,
-          )
+              row.locationRef === resume.locationEvidenceRefs[i]
+            )
+              return true;
+            const original = Number(
+              resume.resourceVersions[row.locationTaskRef],
+            );
+            return (
+              Number.isSafeInteger(original) &&
+              original > 0 &&
+              original < row.resolutionVersion
+            );
+          })
         )
           return conflict();
         details.taskRef = resume.taskRef;
@@ -3967,16 +3982,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         // The very same evidence must never issue a second action, even
         // for a snapshot written before task ownership was enforced.
         const separate = (prior: VoiceProposalRecord) => {
-          if (
-            resume &&
-            owners.some(
-              (row) =>
-                row.taskRef === prior.taskRef ||
-                prior.locationEvidenceRefs.includes(row.locationRef!) ||
-                Object.hasOwn(prior.resourceVersions, row.locationTaskRef),
-            )
-          )
-            return false;
+          if (resume && sharesStop(prior)) return false;
           return (
             (sameTask &&
               (task
@@ -4189,6 +4195,7 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       }
       const directGen1Edit = directGen1NoSnapshot && matches.length > 0;
       if (
+        !resume &&
         !task?.operationRef &&
         !waitingEdit &&
         !firstGenerationReplay &&

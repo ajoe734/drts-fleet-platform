@@ -154,7 +154,7 @@ describe.skipIf(!connectionString)(
             data: { task_ref: task, operation_ref: operation },
           });
           expect(second.data.authoritative_readback).toContain("乘客 2 位");
-          const gateway = observed.mock.contexts[0]!;
+          const gateway = observed.mock.contexts[0] as VoiceToolGatewayService;
           const [request] = observed.mock.calls[0]!;
           expect(await gateway.executeToolCall(request)).toEqual(second);
           expect(
@@ -220,6 +220,54 @@ describe.skipIf(!connectionString)(
         expect(await call.counts()).toEqual({ proposals: 2, orders: 0 });
       },
     );
+
+    it("keeps the original dropoff when a new pickup is selected on the booking task", async () => {
+      const { call, task, operation, dropoff } = await draft("reject");
+      call.geo.answers.pickup = [place("NEW", { lat: 25.061, lng: 121.521 })];
+      const pickup = await call.select(await call.search("pickup", task));
+      expect(pickup.outcome).toBe("ok");
+      const second = await call.book(String(pickup.data.location_ref), dropoff);
+      expect(second).toMatchObject({
+        outcome: "ok",
+        data: { task_ref: task, operation_ref: operation },
+      });
+      expect(await call.counts()).toEqual({ proposals: 2, orders: 0 });
+    });
+
+    it("does not combine the stops of two declined booking tasks", async () => {
+      const { call, pickup, dropoff, task } = await draft("reject");
+      const from = await call.select(await call.search("pickup"));
+      const to = await call.select(await call.search("dropoff"));
+      const otherPickup = String(from.data.location_ref);
+      const otherDropoff = String(to.data.location_ref);
+      const other = await call.book(otherPickup, otherDropoff, {
+        timing: scheduled(),
+      });
+      expect(other.outcome, JSON.stringify(other)).toBe("ok");
+      expect(other.data.task_ref).not.toBe(task);
+      const proposal = String(other.data.proposal_ref);
+      const shown = await call.present(proposal);
+      const refused = await call.answer(
+        proposal,
+        String(shown.data.confirmation_id),
+        "reject",
+      );
+      expect(refused.data.decision_status).toBe("rejected");
+      for (const [start, end] of [
+        [pickup, otherDropoff],
+        [otherPickup, dropoff],
+      ] as const) {
+        expect(
+          await call.book(start, end, { timing: scheduled() }),
+        ).toMatchObject({
+          outcome: "rejected",
+          error_code: "RESOURCE_NOT_ACCESSIBLE",
+          suggested_next_actions: ["resolve_location"],
+        });
+      }
+      expect(await call.counts()).toEqual({ proposals: 2, orders: 0 });
+      expect(await h.repository.listSessionIntents(call.sid)).toHaveLength(2);
+    });
 
     it("never infers ownership from one matching stop or an explicit foreign task", async () => {
       const { call, pickup, dropoff } = await draft("reject");
