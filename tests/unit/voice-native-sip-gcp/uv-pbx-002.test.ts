@@ -37614,4 +37614,101 @@ describe("paired carrier media start phase", () => {
       f.cleanup();
     }
   });
+
+  it.each(
+    waits.flatMap((wait) =>
+      eitherTime.map((isToldInTime) => ({ wait, isToldInTime })),
+    ),
+  )(
+    "judges whose end PBX told while it was asked by all that is known when it answers ($wait; it told in time that another one had the id before: $isToldInTime)",
+    async ({ wait, isToldInTime }) => {
+      const run = async (paired: boolean, isDestroyed: boolean) => {
+        const isAskedAboutHim = wait === "it is asked about him";
+        const pbx = scriptedPbx();
+        const c = callersInTurn(pbx, { paired, isTimed: false });
+        const { f } = c;
+        const [older, before, he] = [
+          c.callers[0]!,
+          c.callers[1]!,
+          c.callers[2]!,
+        ];
+        older.endedAt = before.inbound.timestamp;
+        before.endedAt = he.inbound.timestamp;
+        he.held.creationtime = he.inbound.timestamp;
+        he.inbound.channel = he.held;
+        const gate = deferred<void>();
+        const ask = async () => {
+          const asked = pbx.script.reads + 1;
+          pbx.script.next.push(once(gate.promise));
+          await c.start(2);
+          await f.waitForCondition(() => pbx.script.reads === asked);
+        };
+        try {
+          await c.start(1);
+          await c.connect();
+          pbx.held.set("chan-1", he.held);
+          if (!isAskedAboutHim) await ask();
+          await c.tell(1, isAskedAboutHim ? "StasisEnd" : toldEnds[1]);
+          await f.waitForCondition(() => f.bridgeMembers.size === 0);
+          if (isAskedAboutHim) {
+            await settled(f);
+            await ask();
+          }
+          // Until the first one is known, this looks like the end of the second.
+          await c.tell(0, "ChannelDestroyed");
+          await c.tell(1, toldEnds[isDestroyed ? 2 : isAskedAboutHim ? 1 : 0]);
+          if (isToldInTime) await f.fireAri(older.inbound);
+          gate.resolve();
+          if (isToldInTime) {
+            await f.waitForCondition(() => c.getAdmissions() === 2);
+            await c.connect();
+          } else await untilOver(f);
+          expect({
+            paired,
+            isDestroyed,
+            admissions: c.getAdmissions(),
+            active: f.gateway.controller.activeCarrierCalls,
+            isHis: pbx.held.get("chan-1") === he.held,
+          }).toEqual({
+            paired,
+            isDestroyed,
+            admissions: isToldInTime ? 2 : 1,
+            active: isToldInTime ? 1 : 0,
+            isHis: isToldInTime,
+          });
+        } finally {
+          f.cleanup();
+        }
+      };
+      await eachWay(run);
+    },
+  );
+
+  it.each<[string, InTurn[]]>([
+    [
+      "D0 S1 D1 S2",
+      [
+        { enters: 0, ends: 100, ...hasTime },
+        { enters: 100, ends: 200, ...noTime },
+        { enters: 200, ...hasTime },
+      ],
+    ],
+    [
+      "L0 S1 H1 S2",
+      [
+        { enters: 0, ends: 100, ...hasTime },
+        { enters: 100, ends: 200, ...noTime },
+        { enters: 200, ...hasTime },
+      ],
+    ],
+  ])(
+    "asks PBX who has the id if an end that hardly fits is all that tells that the one before him had left (%s)",
+    async (order, whos) => {
+      expect(
+        await Promise.all(
+          eitherTime.map((paired) => tellInTurn(paired, whos, order)),
+        ),
+      ).toEqual(eitherTime.map((paired) => ({ paired, ...isServed })));
+    },
+  );
 });

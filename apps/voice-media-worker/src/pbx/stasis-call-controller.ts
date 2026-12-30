@@ -1269,7 +1269,7 @@ export class StasisCallController extends EventEmitter {
         isAsked = true;
         isGone =
           (await this.whileHeld(caller, () => this.lookUp(caller))) ===
-            "gone" || caller.ended === true;
+            "gone" || this.isToldToEnd(caller);
       } else if (
         holder === asked ||
         !this.canClaimIdOfLiveCaller(holder, event)
@@ -5732,6 +5732,14 @@ export class StasisCallController extends EventEmitter {
     });
   }
 
+  /** Whether PBX told an end since he was held that was his own as far as is
+   * known by now. `ended` is what it looked like when that was told. */
+  private isToldToEnd(held: HeldChannel): boolean {
+    return (held.toldEnds ?? []).some(
+      (end) => !end.isToldFirst && !this.isOfAnother(held, end),
+    );
+  }
+
   private noteToldEnd(
     held: HeldChannel,
     end: EndOf,
@@ -5840,8 +5848,9 @@ export class StasisCallController extends EventEmitter {
       const fit = fitOfEnd(stay, own);
       if (end.type !== "StasisEnd" && type === "StasisEnd" && fit > 0)
         return false;
+      // One that only half fits can be that of a caller of whom nothing was told.
       return (
-        at > enteredAt || (fit > 0 && this.othersAt(stay, own).length === 0)
+        at > enteredAt || (fit > 1 && this.othersAt(stay, own).length === 0)
       );
     });
   }
@@ -6529,7 +6538,8 @@ export class StasisCallController extends EventEmitter {
       // Nothing more is done for that call while PBX is asked again.
       if (isLost) holder.bridgeLegDestroyed = true;
       // Unreadable: serve a caller like any other.
-      const isThere = (await this.lookUp(later)) !== "gone" && !later.ended;
+      const isThere =
+        (await this.lookUp(later)) !== "gone" && !this.isToldToEnd(later);
       if (this.stopped) return isThere;
       if (isThere) {
         if (isListed()) this.markCallLost(holder);
