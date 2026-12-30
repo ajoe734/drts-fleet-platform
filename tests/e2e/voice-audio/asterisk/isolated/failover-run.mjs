@@ -166,6 +166,12 @@ export async function runFailover(ctx) {
     summary.effects[name] = counts;
     checkEffects(counts, count, closed);
   };
+  summary.line = {
+    binding: hash("line", fixture.lineBindingId),
+    scope: hash("scope", fixture.scopeId),
+    route: hash("route", fixture.routeProfileId),
+    version: fixture.routeProfileVersion,
+  };
   summary.effects = {};
   summary.ready = {};
 
@@ -231,7 +237,7 @@ export async function runFailover(ctx) {
     cleanups.push(() => relay.close());
     const facts = (summary[role] = { entity, version: info.system.version });
     const key = ctx.secret();
-    const worker = ctx.startWorker(directory, password, ports, key);
+    const worker = ctx.startWorker(directory, password, role, key);
     cleanups.push(async () => {
       await stop(worker, "SIGTERM", 20000);
       const outcome = read(`${directory}/worker.log`).match(
@@ -450,6 +456,7 @@ export async function runFailover(ctx) {
     const decoded = dialog(await call.finish(), node.role, call.callId);
     const { facts } = node;
     facts.sip = {
+      answeredMs: ms(decoded.answeredUs),
       inviteMs: ms(decoded.inviteUs),
       ackMs: ms(decoded.ackUs),
       byeMs: ms(decoded.byeUs),
@@ -570,6 +577,10 @@ export async function runFailover(ctx) {
       () => a.frames >= initial[0] + 32 && b.frames >= initial[1] + 32,
       5000,
     );
+    summary.heardDuringOverlap = {
+      primary: a.frames - initial[0],
+      standby: b.frames - initial[1],
+    };
     const first = await finish(primary, a, [a, attempt]);
     await live(standby, b, [b]);
     await snapshot("onlyB", 2, 1);
@@ -597,7 +608,8 @@ export async function runFailover(ctx) {
     }
     if (failures.length) {
       summary.cleanupFailures = failures;
-      if (!summary.error) throw new Error(failures.join(", "));
     }
   }
+  if (summary.cleanupFailures)
+    throw new Error(summary.cleanupFailures.join(", "));
 }

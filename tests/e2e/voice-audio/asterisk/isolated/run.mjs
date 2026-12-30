@@ -317,9 +317,10 @@ function startWorker(
   identityOrigin,
   reply,
   apiPort,
-  ports = PORTS,
+  role,
   key = secret(),
 ) {
+  const ports = role ? nodes[role] : PORTS;
   const output = log(`${directory}/worker.log`);
   return spawn(
     process.execPath,
@@ -333,12 +334,7 @@ function startWorker(
         NODE_ENV: "test",
         VOICE_MEDIA_PORT: String(ports.worker),
         VOICE_MEDIA_INTERNAL_KEY: key,
-        VOICE_ISOLATED_FAILOVER:
-          ports === nodes.primary
-            ? "primary"
-            : ports === nodes.standby
-              ? "standby"
-              : "",
+        VOICE_ISOLATED_FAILOVER: role ?? "",
         // The API serves its routes under /api, and the Worker does not add it.
         VOICE_API_BASE_URL: `http://127.0.0.1:${apiPort}/api`,
         VOICE_API_WORKLOAD_AUDIENCE: api,
@@ -1053,14 +1049,14 @@ try {
             stop,
             exited,
             until,
-            startWorker: (directory, password, ports, key) =>
+            startWorker: (directory, password, role, key) =>
               startWorker(
                 directory,
                 password,
                 identity.origin,
                 true,
                 PORTS.api,
-                ports,
+                role,
                 key,
               ),
             app: APP,
