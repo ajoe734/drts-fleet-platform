@@ -4154,10 +4154,7 @@ export function verifyScenarioCalls({ caseId, calls = [] } = {}) {
   };
   const reused = [
     ...OWN_TO_ONE_CALL.filter((key) =>
-      isShared(({ callIdHash, events }) => [
-        ...(key === "callIdHash" ? [callIdHash] : []),
-        ...(events ?? []).map((event) => event?.[key]),
-      ]),
+      isShared(({ events }) => (events ?? []).map((event) => event?.[key])),
     ),
     ...(isShared((_, { scenario }) => [scenario?.bookingIdHash])
       ? ["bookingIdHash"]

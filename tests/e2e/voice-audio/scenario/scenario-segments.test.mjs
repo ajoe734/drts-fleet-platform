@@ -8145,6 +8145,12 @@ const NOT_ANSWERED = {
     looksUp({ list: [orderShown(ABOUT[CONTRAST], 5)] }),
     [WRONG_REPLY],
   ],
+  "the list still gives the contrast order its old time": [
+    CONTRAST,
+    { record: { etaMinutes: 5, ageMs: 90_000 } },
+    looksUp({ list: [orderShown(ABOUT[CONTRAST], 5)] }),
+    [WRONG_REPLY],
+  ],
   "the contrast order says nothing about its driver": [
     CONTRAST,
     {},
@@ -8201,12 +8207,43 @@ for (const [name, [scenario, options, walk, reasons, others = []]] of [
     assert.deepEqual(checked.scenario.missing_evidence, INQUIRY_GAPS);
     // One question went out, whatever came after it.
     assert.equal(h.line.diagnostics().played.length, 1);
+    // A reply that is no answer shows nothing, and has nothing beside it.
+    for (const { apiOutcome, ...event } of h.line.recording())
+      if (event.type === "tool_call_completed" && apiOutcome !== "ok")
+        for (const key of ["listedBookings", "shownBooking", "dispatchRecord"])
+          assert.equal(key in event, false, key);
     // What the setup did not say is named, and nothing was put in its place.
     const lacks = h.line
       .diagnostics()
       .missing.filter((what) => what !== "cancellation_booking");
     assert.equal(lacks.length > 0, name.startsWith("the setup lacks"), name);
   });
+
+test("a second order on the same call counts against it, whatever its record says", async (t) => {
+  const h = await inquires(t, CONTRAST);
+  await looksUp()(h);
+  await h.reads();
+  const run = await h.done;
+  await h.left();
+  const events = h.line.recording();
+  assert.equal(judgeInquiry(h, run, events).status, "pass");
+  const last = events.findLastIndex(({ shownBooking }) => shownBooking);
+  const { shownBooking, dispatchRecord } = events[last];
+  const bookingIdHash = `booking#${ORDER}`;
+  const other = {
+    ...events[last],
+    shownBooking: {
+      ...shownBooking,
+      bookingIdHash,
+      askedBookingIdHash: bookingIdHash,
+    },
+    dispatchRecord: { ...dispatchRecord, bookingIdHash },
+  };
+  assert.deepEqual(
+    judgeInquiry(h, run, events.with(last, other)).scenario.reasons,
+    [WRONG_ORDER],
+  );
+});
 
 /** One whole call that counts, with the reply to its question. */
 async function inquired(t, scenario, options) {
@@ -8333,6 +8370,67 @@ for (const scenario of [LIVE, CONTRAST])
         false,
         inspect(change),
       );
+    // Minutes that are none stay so, also when the reply has the same.
+    for (const minutes of [undefined, -1, "7", Infinity])
+      assert.equal(
+        passes(
+          events.with(read, {
+            ...events[read],
+            shownBooking: {
+              ...events[read].shownBooking,
+              announcedMinutes: minutes,
+            },
+            dispatchRecord: {
+              ...events[read].dispatchRecord,
+              etaMinutes: minutes,
+              etaAgeMs: 0,
+            },
+          }),
+        ),
+        false,
+        `${minutes}`,
+      );
+
+    // In one millisecond only the order of the events says what came first.
+    const isStart = ({ type }) => type === "tool_call_started";
+    for (const [name, isBefore] of [
+      ["list_bookings", ({ type }) => type === "caller_clip_played"],
+      [
+        "get_booking",
+        ({ type, name }) =>
+          type === "tool_call_completed" && name === "list_bookings",
+      ],
+    ]) {
+      const first = events.findIndex(isBefore);
+      assert.ok(isStart(events[first + 1]) && events[first + 1].name === name);
+      const { atMs } = events[first];
+      const next = { ...events[first + 1], atMs, askedAtMs: atMs };
+      const inOrder = events.with(first + 1, next);
+      assert.equal(passes(inOrder), true, `${name} right after`);
+      const swapped = inOrder.with(first, next).with(first + 1, events[first]);
+      assert.equal(passes(swapped), false, `${name} just before`);
+    }
+
+    // Whatever else is on the recording, also what the timeline turns down.
+    const [{ callIdHash }] = events;
+    const { atMs } = events.at(-1);
+    for (const type of [
+      "proposal_presented",
+      "readback_heard",
+      "offer_withdrawn",
+      "confirmation_decided",
+      "receipt_committed",
+      "handoff_requested",
+      "handoff_connected",
+      "handoff_media_ack",
+      "handoff_withdrawn",
+    ]) {
+      const { reasons } = judgeInquiry(h, run, [
+        ...events,
+        { type, callIdHash, atMs },
+      ]).scenario;
+      assert.deepEqual(reasons, ["scenario_change_without_answer"], type);
+    }
     // The command that let the question out.
     assert.deepEqual(
       [...tampered(run.commands)]

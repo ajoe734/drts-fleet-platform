@@ -1003,7 +1003,8 @@ export function announcedMinutes(announcement) {
  */
 function arrivalData({ etaMinutes, etaAgeMs, freshForMs } = {}) {
   if (etaMinutes === null) return "unknown";
-  if (!(etaMinutes >= 0 && isCount(etaAgeMs) && isPositive(freshForMs)))
+  const isTime = Number.isFinite(etaMinutes) && etaMinutes >= 0;
+  if (!(isTime && isCount(etaAgeMs) && isPositive(freshForMs)))
     return undefined;
   return etaAgeMs <= freshForMs ? "live" : "stale";
 }
