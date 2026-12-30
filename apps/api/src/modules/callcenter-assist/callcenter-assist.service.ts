@@ -257,6 +257,9 @@ export class CallcenterAssistService {
       voiceResources && voiceResources.voiceTaskReceipts.length > 0
         ? voiceResources.voiceTaskReceipts.map((receipt) => ({
             operationRef: receipt.operationRef,
+            ...(receipt.receiptVersion !== undefined
+              ? { receiptVersion: receipt.receiptVersion }
+              : {}),
             taskRef: receipt.taskRef,
             effect: receipt.effect,
             status: receipt.status,

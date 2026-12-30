@@ -84,6 +84,7 @@ export interface CallcenterAssistDraft {
   handoffMediaAcked?: boolean;
   authoritativeReceipts?: Array<{
     operationRef: string;
+    receiptVersion?: number;
     taskRef?: string;
     effect: string;
     status: "accepted" | "pending" | "succeeded" | "rejected" | "failed";
