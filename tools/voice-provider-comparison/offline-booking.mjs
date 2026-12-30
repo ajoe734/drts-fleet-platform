@@ -118,48 +118,93 @@ export function bookingProtocol({
   hypothetical,
 }) {
   const openai = provider === "openai_realtime";
+  stats.timingClarifications ??= 0;
+  stats.protocolEvents ??= [];
   const locations = {};
   let bookingRef;
   let proposalRef;
   let waitingForAnswer = false;
+  let awaitingTimingAnswer = false;
+  let mainDialogueTranscription = openai;
   let isolated = false;
   let heardAudio = false;
   let speaking = false;
   let quiet = 0;
   let next;
+  function sendReply(calls = [], metadata) {
+    if (!isolated && calls.length === 0)
+      stats.protocolEvents.push("model_audio");
+    reply(calls, metadata);
+  }
+  function prepareBookingCall() {
+    return [
+      {
+        name: "prepare_booking",
+        args: {
+          pickup_location_ref: locations.pickup.location_ref,
+          dropoff_location_ref: locations.dropoff.location_ref,
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+      },
+    ];
+  }
   function respond() {
     const action = next;
     next = undefined;
-    if (action) reply(action);
+    if (action) sendReply(action);
   }
   function result({ tool, data, outcome }) {
     if (tool === "resolve_location") {
+      stats.protocolEvents.push(`resolve_location:${outcome}`);
       locations[data.field] = data;
       if (stops.every((f) => locations[f]?.location_ref)) {
-        next = [
-          {
-            name: "prepare_booking",
-            args: {
-              pickup_location_ref: locations.pickup.location_ref,
-              dropoff_location_ref: locations.dropoff.location_ref,
-              timing: { mode: "on_demand" },
-              passenger_count: 1,
-            },
-          },
-        ];
+        next = prepareBookingCall();
       } else if (stops.every((f) => locations[f]?.candidates)) {
-        // S4 has one unambiguous route and no caller selection turn.
-        next = hypothetical ? locationCalls() : [];
+        // S4 has one unambiguous route and no caller selection turn. Default
+        // no-transcript Gemini also selects on Turn 1 so N1 asks on Turn 1 and
+        // the real Turn 2 caller utterance unlocks the retry.
+        next =
+          hypothetical || (!openai && !mainDialogueTranscription)
+            ? locationCalls()
+            : [];
       }
     } else if (
       tool === "prepare_booking" ||
       tool === "prepare_booking_cancellation"
     ) {
-      proposalRef = data.proposal_ref;
-      next = [
-        { name: "present_confirmation", args: { proposal_ref: proposalRef } },
-      ];
+      if (
+        tool === "prepare_booking" &&
+        outcome === "needs_input" &&
+        data?.reason === "timing_mode_mismatch"
+      ) {
+        if (data?.proposal_ref !== undefined) {
+          throw new Error("timing_mode_mismatch must not include proposal_ref");
+        }
+        stats.timingClarifications++;
+        stats.protocolEvents.push("prepare_booking:timing_mode_mismatch");
+        awaitingTimingAnswer = true;
+        next = [];
+      } else if (
+        outcome === "ok" &&
+        typeof data?.proposal_ref === "string" &&
+        data.proposal_ref.length > 0
+      ) {
+        proposalRef = data.proposal_ref;
+        stats.protocolEvents.push(`${tool}:ok`);
+        next = [
+          { name: "present_confirmation", args: { proposal_ref: proposalRef } },
+        ];
+      } else {
+        stats.protocolEvents.push(`${tool}:${outcome ?? "error"}`);
+        next = [];
+      }
+    } else if (tool === "present_confirmation") {
+      stats.protocolEvents.push(`${tool}:${outcome ?? "error"}`);
     } else if (tool === "respond_to_confirmation") {
+      stats.protocolEvents.push(
+        `${isolated ? "isolated_" : ""}respond_to_confirmation:${outcome ?? "error"}`,
+      );
       if (outcome === "ok") bookingRef = data.booking_ref;
       waitingForAnswer = false;
       next = [];
@@ -168,16 +213,21 @@ export function bookingProtocol({
   }
   function callerTurn() {
     stats.callerTurns++;
+    stats.protocolEvents.push("caller_turn");
     if (waitingForAnswer) return; // Only the worker can initiate an isolated decision.
-    if (bookingRef && hypothetical) return reply();
+    if (awaitingTimingAnswer) {
+      awaitingTimingAnswer = false;
+      return sendReply(prepareBookingCall());
+    }
+    if (bookingRef && hypothetical) return sendReply();
     if (bookingRef)
-      return reply([
+      return sendReply([
         {
           name: "prepare_booking_cancellation",
           args: { booking_ref: bookingRef },
         },
       ]);
-    reply(locationCalls());
+    sendReply(locationCalls());
   }
 
   function locationCalls() {
@@ -199,7 +249,8 @@ export function bookingProtocol({
   }
   function decide(metadata) {
     stats.decisions++;
-    reply(
+    stats.protocolEvents.push("isolated_decision");
+    sendReply(
       [
         {
           name: "respond_to_confirmation",
@@ -214,11 +265,23 @@ export function bookingProtocol({
     if (msg.setup || msg.type === "session.update") {
       if (openai) {
         isolated = msg.session.audio?.input?.turn_detection === null;
+        if (!isolated) {
+          mainDialogueTranscription = Boolean(
+            msg.session?.audio?.input?.transcription,
+          );
+          stats.mainDialogueInputTranscription = mainDialogueTranscription;
+        }
         send({ type: "session.updated", session: msg.session });
       } else {
         isolated =
           msg.setup.realtimeInputConfig?.automaticActivityDetection
             ?.disabled === true;
+        if (!isolated) {
+          mainDialogueTranscription = Boolean(
+            msg.setup.inputAudioTranscription,
+          );
+          stats.mainDialogueInputTranscription = mainDialogueTranscription;
+        }
         if (isolated)
           proposalRef = JSON.parse(
             msg.setup.systemInstruction.parts[0].text.split("\n").at(-1),
@@ -284,8 +347,9 @@ export function bookingProtocol({
       if (
         text?.startsWith("[APPLICATION_EVENT:confirmation_readback_completed]")
       ) {
+        stats.protocolEvents.push("readback_completed");
         waitingForAnswer = true;
-        reply();
+        sendReply();
       } else if (text?.startsWith("[CONFIRMATION_RESULT] "))
         result(JSON.parse(text.slice("[CONFIRMATION_RESULT] ".length)));
     }

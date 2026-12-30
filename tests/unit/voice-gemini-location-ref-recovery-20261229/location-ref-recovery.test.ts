@@ -3,6 +3,7 @@ import {
   voiceToolExecutionResultSchema,
   type VoiceAgentToolCall,
 } from "@drts/contracts";
+import { pcm16ToMuLaw } from "../../../apps/voice-media-worker/src/media/audio-codec";
 import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session";
 import {
   P1,
@@ -54,12 +55,84 @@ describe("Gemini Live recovery after prepare_booking rejects a location_ref", ()
       return voiceToolExecutionResultSchema.parse(reply.response);
     };
 
-    const refused = await tool("prepare", "prepare_booking", {
+    const onDemandArgs = {
       pickup_location_ref: "locref_unknown",
       dropoff_location_ref: "dropoff",
       timing: { mode: "on_demand" },
       passenger_count: 1,
+    };
+    const nonEmptyModelPcm = Buffer.from(
+      Int16Array.from([4_000, -4_000, 4_000, -4_000, 4_000, -4_000]).buffer,
+    ).toString("base64");
+    const callerSpeechUlaw = pcm16ToMuLaw(
+      Int16Array.from({ length: 160 }, (_, i) =>
+        i % 2 === 0 ? 4_000 : -4_000,
+      ),
+    );
+    const emitModelAudio = () =>
+      socket.frame({
+        serverContent: {
+          modelTurn: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: "audio/pcm;rate=24000",
+                  data: nonEmptyModelPcm,
+                },
+              },
+            ],
+          },
+        },
+      });
+    const runSpy = vi.spyOn(api, "run");
+
+    socket.frame({
+      toolCall: {
+        functionCalls: [
+          { id: "prepare-ask", name: "prepare_booking", args: onDemandArgs },
+        ],
+      },
     });
+    expect(calls).toHaveLength(0);
+    expect(api.proposals.size).toBe(0);
+    expect(
+      JSON.parse(socket.sent.at(-1)!).toolResponse.functionResponses[0]
+        .response,
+    ).toMatchObject({
+      tool: "prepare_booking",
+      outcome: "needs_input",
+      data: { reason: "timing_mode_mismatch" },
+    });
+
+    emitModelAudio();
+    socket.frame({
+      toolCall: {
+        functionCalls: [
+          {
+            id: "prepare-no-caller",
+            name: "prepare_booking",
+            args: onDemandArgs,
+          },
+        ],
+      },
+    });
+    expect(calls).toHaveLength(0);
+    expect(
+      JSON.parse(socket.sent.at(-1)!).toolResponse.functionResponses[0]
+        .response,
+    ).toMatchObject({
+      tool: "prepare_booking",
+      outcome: "needs_input",
+      data: { reason: "timing_mode_mismatch" },
+    });
+
+    emitModelAudio();
+    session.sendAudioFrame(callerSpeechUlaw);
+
+    const refused = await tool("prepare", "prepare_booking", onDemandArgs);
+    expect(
+      runSpy.mock.calls.filter(([name]) => name === "prepare_booking"),
+    ).toHaveLength(1);
     const invented = await tool("present", "present_confirmation", {
       proposal_ref: "prop_invented",
     });

@@ -155,6 +155,7 @@ function createGeminiRig() {
       model: "gemini-live-2.5-flash-native-audio",
       voice: "Aoede",
       now: () => new Date("2026-12-29T05:00:00Z"),
+      enableMainDialogueInputTranscription: true,
     },
   );
   session.onEvent((event) => events.push(event));

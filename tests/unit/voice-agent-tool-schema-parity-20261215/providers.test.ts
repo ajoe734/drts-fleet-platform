@@ -7,8 +7,16 @@ import type {
   NativeVoiceDuplexEvent,
   NativeVoiceTransportLike,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
+import { pcm16ToMuLaw } from "../../../apps/voice-media-worker/src/media/audio-codec";
 import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session";
 import { OpenAiRealtimeDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/openai-realtime-duplex-session";
+
+const NON_EMPTY_MODEL_PCM = Buffer.from(
+  Int16Array.from([4_000, -4_000, 4_000, -4_000, 4_000, -4_000]).buffer,
+).toString("base64");
+const CALLER_SPEECH_ULAW = pcm16ToMuLaw(
+  Int16Array.from({ length: 160 }, (_, i) => (i % 2 === 0 ? 4_000 : -4_000)),
+);
 
 // Only the WebSocket boundary is simulated. Use real setup, parser and output events.
 class Wire implements NativeVoiceTransportLike {
@@ -544,6 +552,50 @@ describe.each(["Gemini", "OpenAI"])("%s native tool recovery", (provider) => {
           valid === search
             ? { ...search, candidate_ref: null, clue_updates: [] }
             : valid;
+        if (
+          gemini &&
+          name === "prepare_booking" &&
+          (valid as { timing?: { mode?: string } }).timing?.mode === "on_demand"
+        ) {
+          const emitAudio = () =>
+            wire.message({
+              serverContent: {
+                modelTurn: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType: "audio/pcm;rate=24000",
+                        data: NON_EMPTY_MODEL_PCM,
+                      },
+                    },
+                  ],
+                },
+              },
+            });
+          call("ask", corrected);
+          expect(events.filter((e) => e.kind === "tool_proposal")).toEqual([]);
+          expect(parseReply(wire.sent.at(-1)!)).toMatchObject({
+            tool: "prepare_booking",
+            outcome: "needs_input",
+            data: {
+              reason: "timing_mode_mismatch",
+              requested_mode: "on_demand",
+            },
+          });
+          emitAudio();
+          call("ask-no-caller", corrected);
+          expect(events.filter((e) => e.kind === "tool_proposal")).toEqual([]);
+          expect(parseReply(wire.sent.at(-1)!)).toMatchObject({
+            tool: "prepare_booking",
+            outcome: "needs_input",
+            data: {
+              reason: "timing_mode_mismatch",
+              requested_mode: "on_demand",
+            },
+          });
+          emitAudio();
+          session.sendAudioFrame(CALLER_SPEECH_ULAW);
+        }
         call("fixed", corrected);
         call("fixed", corrected);
         expect(

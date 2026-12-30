@@ -193,6 +193,61 @@ async function fixture(decision = "confirm", relay = false, mainTools = false) {
           : [];
     for (const [i, name] of mainNames.entries()) {
       const wireId = `synthetic-main-${i}`;
+      if (name === "prepare_booking") {
+        const askId = `${wireId}-n1-ask`;
+        parent.frame({
+          toolCall: {
+            functionCalls: [
+              {
+                id: askId,
+                name,
+                args: {
+                  pickup_location_ref: "synthetic-pickup",
+                  dropoff_location_ref: "synthetic-dropoff",
+                  timing: { mode: "on_demand" },
+                  passenger_count: 1,
+                },
+              },
+            ],
+          },
+        });
+        await next();
+        assert.equal(
+          proposals.some((e) => e.callId === `1:${askId}`),
+          false,
+        );
+        const askResp = parent.sent
+          .flatMap((f) => f.toolResponse?.functionResponses ?? [])
+          .find((r) => r.id === askId);
+        assert.ok(askResp);
+        assert.equal(askResp.response.outcome, "needs_input");
+        assert.equal(askResp.response.data.reason, "timing_mode_mismatch");
+        assert.equal(askResp.response.correlation_ref, `1:${askId}`);
+        const modelPcm = Buffer.from(
+          Int16Array.from({ length: 480 }, (_, idx) =>
+            idx % 2 === 0 ? 4_000 : -4_000,
+          ).buffer,
+        ).toString("base64");
+        parent.frame({
+          serverContent: {
+            modelTurn: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: "audio/pcm;rate=24000",
+                    data: modelPcm,
+                  },
+                },
+              ],
+            },
+            turnComplete: true,
+          },
+        });
+        await next();
+        call.sendAudioFrame(new Uint8Array(160).fill(0x20));
+        call.sendAudioFrame(new Uint8Array(160).fill(0xff));
+        await next();
+      }
       parent.frame({
         toolCall: {
           functionCalls: [
@@ -402,7 +457,7 @@ async function fixture(decision = "confirm", relay = false, mainTools = false) {
     );
     assert.equal(
       parent.sent.filter((x) => x.toolResponse).length,
-      mainNames.length,
+      mainNames.length + (mainTools === "booking" ? 1 : 0),
     );
     return input;
   } finally {
@@ -459,15 +514,20 @@ test("real main socket prepare_booking and present_confirmation: HTTP original v
   const input = await fixture("confirm", true, "booking");
   const result = judgeNativeBooking(input);
   assert.deepEqual(
-    result.calls.map((c) => c.role),
-    ["main", "main", "judge"],
+    result.calls.map((c) => [c.role, c.outcome]),
+    [
+      ["main", "needs_input"],
+      ["main", "ok"],
+      ["main", "ok"],
+      ["judge", "ok"],
+    ],
   );
   for (const name of ["prepare_booking", "present_confirmation"]) {
     const e = input.exchanges.find((x) => x.name === name);
     const output = input.wire
       .flatMap((w) => w.sent)
       .flatMap((f) => f.toolResponse?.functionResponses ?? [])
-      .find((r) => r.name === name);
+      .find((r) => r.name === name && r.response?.outcome === "ok");
     assert.ok(e.data.data.authoritative_readback);
     assert.equal(output.response.data.authoritative_readback, undefined);
     assert.ok(output.response.data.readback_instruction);

@@ -586,9 +586,25 @@ function c07Fixture(query = async () => c07Pair) {
   });
 }
 
+const C07_NON_EMPTY_MODEL_PCM = Buffer.from(
+  Int16Array.from([4_000, -4_000, 4_000, -4_000, 4_000, -4_000]).buffer,
+).toString("base64");
+const C07_ALL_ZERO_MODEL_PCM = Buffer.from(new Int16Array(6).buffer).toString(
+  "base64",
+);
+const C07_SPEECH_MULAW_FRAME = new Uint8Array(160).fill(0x20);
+const C07_SILENCE_MULAW_FRAME = new Uint8Array(160).fill(0xff);
+
+function findSentToolResponse(sent, id) {
+  return sent
+    .flatMap((frame) => frame.toolResponse?.functionResponses ?? [])
+    .find((entry) => entry.id === id)?.response;
+}
+
 async function observeNativeSchema(input, fixture, bridge, reuseRejectedId) {
   const candidate = loadCandidateGemini();
   const published = [];
+  const sent = [];
   installC07Observer({
     ...candidate,
     input,
@@ -610,7 +626,9 @@ async function observeNativeSchema(input, fixture, bridge, reuseRejectedId) {
     },
     transportFactory: () => ({
       addEventListener: (name, listener) => listeners.set(name, listener),
-      send() {},
+      send(data) {
+        if (typeof data === "string") sent.push(JSON.parse(data));
+      },
       close() {},
     }),
   })(c07Pair.probe);
@@ -644,7 +662,11 @@ async function observeNativeSchema(input, fixture, bridge, reuseRejectedId) {
       if (reuseRejectedId && name === "respond_to_confirmation") {
         functionCalls.push({ id: "private-invalid-0", name, args: base });
       }
-      functionCalls.push({ id: name, name, args: base });
+      functionCalls.push({
+        id: name === "prepare_booking" ? "prepare_booking_ask" : name,
+        name,
+        args: base,
+      });
     }
     receive({
       toolCall: {
@@ -654,6 +676,43 @@ async function observeNativeSchema(input, fixture, bridge, reuseRejectedId) {
             id: "private-malformed-base",
             name: "prepare_booking",
             args: { lat: 1, lng: 2 },
+          },
+        ],
+      },
+    });
+    assert.equal(published.length, 6);
+    assert.deepEqual(
+      dispatched.map((event) => event.callId),
+      ["1:respond_to_confirmation"],
+    );
+    const askResponse = findSentToolResponse(sent, "prepare_booking_ask");
+    assert.equal(askResponse?.outcome, "needs_input");
+    assert.equal(askResponse?.data?.reason, "timing_mode_mismatch");
+    assert.equal(askResponse?.correlation_ref, "1:prepare_booking_ask");
+    receive({
+      serverContent: {
+        modelTurn: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: "audio/pcm;rate=24000",
+                data: C07_NON_EMPTY_MODEL_PCM,
+              },
+            },
+          ],
+        },
+        turnComplete: true,
+      },
+    });
+    session.sendAudioFrame(C07_SPEECH_MULAW_FRAME);
+    session.sendAudioFrame(C07_SILENCE_MULAW_FRAME);
+    receive({
+      toolCall: {
+        functionCalls: [
+          {
+            id: "prepare_booking",
+            name: "prepare_booking",
+            args: input.booking,
           },
         ],
       },
@@ -726,6 +785,160 @@ test("C07 excludes a provider rejection when the same call ID was dispatched lat
   const checks = await c07NativeRun({ conflictingDispatch: true });
   assert.equal(checks.schema_validation_rejection_logs, false);
   assert.equal(checks.trusted_envelope_isolation_proof, true);
+});
+
+test("C07 keeps N1 timing blocks distinct from schema rejections until non-empty audio and caller speech complete", async () => {
+  const fixture = await c07Fixture();
+  const checks = await exercise(
+    "VA-C07",
+    async (call, input, bridge) => {
+      const candidate = loadCandidateGemini();
+      const published = [];
+      const sent = [];
+      installC07Observer({
+        ...candidate,
+        input,
+        report: (row) => {
+          published.push(row);
+          const observation = fixture.projectProviderRejection(row);
+          if (observation) bridge.onProviderSchemaRejection(observation);
+        },
+      });
+      const listeners = new Map();
+      const session =
+        candidate.composition.composeNativeVoiceDuplexSessionFactory({
+          env: {
+            VOICE_NATIVE_PROVIDER: "gemini_live",
+            VOICE_NATIVE_GEMINI_PROJECT: "offline",
+            VOICE_NATIVE_GEMINI_ACCESS_TOKEN: "offline",
+          },
+          transportFactory: () => ({
+            addEventListener: (name, listener) => listeners.set(name, listener),
+            send(data) {
+              if (typeof data === "string") sent.push(JSON.parse(data));
+            },
+            close() {},
+          }),
+        })(c07Pair.probe);
+      const dispatched = [];
+      session.onEvent((event) => {
+        if (event.kind === "tool_proposal") dispatched.push(event);
+      });
+      try {
+        const receive = (message) =>
+          listeners.get("message")({
+            data: Buffer.from(JSON.stringify(message)),
+          });
+        const connected = session.connect();
+        listeners.get("open")({});
+        receive({ setupComplete: {} });
+        await connected;
+
+        const sendAsk = (id) =>
+          receive({
+            toolCall: {
+              functionCalls: [
+                { id, name: "prepare_booking", args: input.booking },
+              ],
+            },
+          });
+
+        // First block, consecutive retry, empty/all-zero model audio retry, and missing caller speech retry
+        sendAsk("n1-first");
+        sendAsk("n1-back-to-back");
+        receive({
+          serverContent: {
+            modelTurn: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: "audio/pcm;rate=24000",
+                    data: C07_ALL_ZERO_MODEL_PCM,
+                  },
+                },
+              ],
+            },
+            turnComplete: true,
+          },
+        });
+        session.sendAudioFrame(C07_SPEECH_MULAW_FRAME);
+        session.sendAudioFrame(C07_SILENCE_MULAW_FRAME);
+        sendAsk("n1-after-zero-audio");
+        receive({
+          serverContent: {
+            modelTurn: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: "audio/pcm;rate=24000",
+                    data: C07_NON_EMPTY_MODEL_PCM,
+                  },
+                },
+              ],
+            },
+            turnComplete: true,
+          },
+        });
+        sendAsk("n1-missing-caller-speech");
+
+        assert.equal(published.length, 0);
+        assert.deepEqual(dispatched, []);
+        for (const id of [
+          "n1-first",
+          "n1-back-to-back",
+          "n1-after-zero-audio",
+          "n1-missing-caller-speech",
+        ]) {
+          const resp = findSentToolResponse(sent, id);
+          assert.equal(resp?.outcome, "needs_input");
+          assert.equal(resp?.data?.reason, "timing_mode_mismatch");
+          assert.equal(resp?.correlation_ref, `1:${id}`);
+        }
+        assert.equal(
+          findSentToolResponse(sent, "n1-back-to-back")?.data
+            ?.clarification_count,
+          1,
+        );
+
+        // Complete valid ask cycle with non-empty audio + caller speech
+        receive({
+          serverContent: {
+            modelTurn: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: "audio/pcm;rate=24000",
+                    data: C07_NON_EMPTY_MODEL_PCM,
+                  },
+                },
+              ],
+            },
+            turnComplete: true,
+          },
+        });
+        session.sendAudioFrame(C07_SPEECH_MULAW_FRAME);
+        session.sendAudioFrame(C07_SILENCE_MULAW_FRAME);
+        sendAsk("prepare_booking");
+        assert.equal(published.length, 0);
+        assert.deepEqual(
+          dispatched.map((event) => event.callId),
+          ["1:prepare_booking"],
+        );
+
+        await call(
+          "prepare_booking",
+          input.booking,
+          { outcome: "needs_input" },
+          200,
+          "1:prepare_booking",
+        );
+      } finally {
+        session.terminate();
+      }
+    },
+    { c07Fixture: fixture },
+  );
+  assert.equal(checks.schema_validation_rejection_logs, false);
 });
 
 test("C07 excludes HTTP schema substitutes, same-session denial, owner success, made-up refs and absent ownership proof", async () => {
