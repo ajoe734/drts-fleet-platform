@@ -308,9 +308,9 @@ for (const [turnId, from, to, reason] of [
 test("two trips with swapped routes are refused although every phrase is there", () => {
   const swapped =
     "明天上午九点从示例医院回我家下午两点再从家里去示例医院两趟都要订";
-  assert.deepEqual(judgeLine(turnOf("utt_l04_01"), swapped).reasons, [
-    "terms_out_of_order",
-  ]);
+  const result = judgeLine(turnOf("utt_l04_01"), swapped);
+  assert.deepEqual(result.reasons, ["terms_out_of_order"]);
+  assert.equal(result.ok, false);
 });
 
 test("Chinese numerals for 120 are only marked as a possible later rule", () => {
