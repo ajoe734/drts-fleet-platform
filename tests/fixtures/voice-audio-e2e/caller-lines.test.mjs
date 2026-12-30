@@ -7,6 +7,8 @@ import {
   callerLines,
   callerScript,
   callerSegments,
+  environmentLines,
+  environmentScript,
   segmentScript,
   synthesisInput,
 } from "./sources.mjs";
@@ -82,6 +84,16 @@ const splitTurns = {
     "）",
   ],
 };
+// The same for a turn that is not the caller's, with a sound in each piece.
+const soundTurns = {
+  utt_c06_01: [
+    "（背景旁人／電視聲）",
+    ["bystander", "bystander", "好啊，沒問題！"],
+    "（或乘客轉頭對家人說：",
+    ["aside_to_family", "aside_to_family", "好啦你先穿鞋，等我一下。"],
+    "）",
+  ],
+};
 // No single line is agreed: two lines, a branch, another speaker, controlled
 // input, a callback number, no words at all, or speech that is not Mandarin.
 const refused = [
@@ -96,16 +108,21 @@ const refused = [
 
 const turnsOf = (item) => item.reproducible_inputs.turns_or_steps;
 
-/** The words of a reviewed row, whichever of the two lists it is in. */
-const readRow = ({ caseId, turnId, role }, sources, lines) =>
-  role === undefined
+/** The list that this reviewed row is in. */
+const listOf = ({ role, actor }) =>
+  actor ? environmentLines : role ? callerSegments : callerLines;
+/** The words of a reviewed row, whichever of the three lists it is in. */
+const readRow = ({ caseId, turnId, role, actor }, sources, lines) => {
+  if (actor) return environmentScript(caseId, turnId, role, { sources, lines });
+  return role === undefined
     ? callerScript(caseId, turnId, { sources, lines })
     : segmentScript(caseId, turnId, role, { sources, segments: lines });
+};
 
 /** Reads one turn after `edit` changed copies of the cases and of its row. */
 function withEdit(line, edit, { read = line } = {}) {
   const sources = structuredClone(cases);
-  const lines = structuredClone(line.role ? callerSegments : callerLines);
+  const lines = structuredClone(listOf(line));
   const item = sources.find(({ case_id }) => case_id === line.caseId);
   const row = lines.find(
     ({ turnId, role }) => turnId === line.turnId && role === line.role,
@@ -146,12 +163,27 @@ test("every reviewed line is exactly the caller's words between the cues", () =>
 });
 
 test("a turn with two lines gives each of them by its role alone", () => {
-  assert.deepEqual(
-    [...new Set(callerSegments.map(({ turnId }) => turnId))],
-    Object.keys(splitTurns),
-  );
-  for (const [turnId, pieces] of Object.entries(splitTurns)) {
-    const rows = callerSegments.filter((row) => row.turnId === turnId);
+  for (const [list, turns] of [
+    [callerSegments, splitTurns],
+    [environmentLines, soundTurns],
+  ])
+    assert.deepEqual(
+      [...new Set(list.map(({ turnId }) => turnId))],
+      Object.keys(turns),
+    );
+  const scriptOf = {
+    ...Object.fromEntries(
+      Object.keys(splitTurns).map((turnId) => [turnId, segmentScript]),
+    ),
+    utt_c06_01: environmentScript,
+  };
+  for (const [turnId, pieces] of Object.entries({
+    ...splitTurns,
+    ...soundTurns,
+  })) {
+    const rows = [...callerSegments, ...environmentLines].filter(
+      (row) => row.turnId === turnId,
+    );
     const [{ caseId }] = rows;
     const script = audioTurns.get(caseId).get(turnId).content_or_event;
     assert.equal(pieces.map((piece) => [piece].flat().at(-1)).join(""), script);
@@ -167,14 +199,14 @@ test("a turn with two lines gives each of them by its role alone", () => {
       rows.map(({ scenario, role, start, end }) => [
         scenario,
         role,
-        segmentScript(caseId, turnId, role),
+        scriptOf[turnId](caseId, turnId, role),
         start,
         end,
       ]),
       spans,
     );
     for (const row of rows) {
-      const spoken = segmentScript(caseId, turnId, row.role);
+      const spoken = scriptOf[turnId](caseId, turnId, row.role);
       assert.equal(row.scriptSha256, sha256(script));
       assert.equal(row.spokenSha256, sha256(spoken));
       assert.equal(
@@ -219,9 +251,57 @@ test("a turn with two lines gives each of them by its role alone", () => {
     }
 });
 
+test("a sound that is not the caller's is never one of the caller's lines", () => {
+  const roles = environmentLines.map(({ role }) => role);
+  for (const { caseId, turnId, role, actor, modality } of environmentLines) {
+    const turn = audioTurns.get(caseId).get(turnId);
+    assert.deepEqual([turn.actor_or_layer, turn.modality], [actor, modality]);
+    assert.equal(actor, "caller_environment");
+    assert.ok(environmentScript(caseId, turnId, role));
+    // Nor when its own rows are given to the functions for the caller.
+    for (const words of [
+      callerScript(caseId, turnId),
+      callerScript(caseId, turnId, { lines: environmentLines }),
+      segmentScript(caseId, turnId, role),
+      segmentScript(caseId, turnId, role, { segments: environmentLines }),
+      synthesisInput("cases_86", caseId, turnId),
+    ])
+      assert.equal(words, undefined);
+  }
+  for (const { caseId, turnId, role } of [...callerLines, ...callerSegments])
+    for (const other of [role, ...roles])
+      assert.equal(environmentScript(caseId, turnId, other), undefined);
+  // A row has to name who the case says is making the sound, and that is never
+  // the caller, also when the row and the case agree on it.
+  const caller = { actor: "caller", modality: "audio_speech" };
+  const lines = callerSegments.map((row) => ({ ...row, ...caller }));
+  for (const { caseId, turnId, role } of lines) {
+    const turn = audioTurns.get(caseId).get(turnId);
+    assert.deepEqual(
+      [turn.actor_or_layer, turn.modality],
+      [caller.actor, caller.modality],
+    );
+    assert.equal(environmentScript(caseId, turnId, role, { lines }), undefined);
+  }
+  for (const line of environmentLines)
+    for (const edit of [
+      ({ row }) => (row.actor = caller.actor),
+      ({ row }) => (row.modality = caller.modality),
+    ])
+      assert.equal(withEdit(line, edit), undefined, line.role);
+  // The quoted words are the caller's own, in the third call of the case.
+  assert.equal(callerScript("VA-C06", "utt_c06_02"), expected.utt_c06_02[1]);
+  assert.deepEqual(
+    callerLines
+      .filter(({ release }) => release !== undefined)
+      .map(({ turnId, scenario, release }) => [turnId, scenario, release]),
+    [["utt_c06_02", "quoted_speech", "open_readback"]],
+  );
+});
+
 test("rows of one turn that swap places or share a role give no words", () => {
-  for (const line of callerSegments) {
-    const partner = callerSegments.find(
+  for (const line of [...callerSegments, ...environmentLines]) {
+    const partner = listOf(line).find(
       ({ turnId, role }) => turnId === line.turnId && role !== line.role,
     );
     for (const edit of [
@@ -334,7 +414,9 @@ for (const [label, edit] of [
   ["a turn that moved to another step", ({ turn }) => (turn.step += 1)],
   [
     "another speaker",
-    ({ turn }) => (turn.actor_or_layer = "caller_environment"),
+    ({ turn }) =>
+      (turn.actor_or_layer =
+        turn.actor_or_layer === "caller" ? "caller_environment" : "caller"),
   ],
   [
     "another way of speaking",
@@ -398,8 +480,8 @@ for (const [label, edit] of [
     for (const line of callerLines)
       assert.equal(withEdit(line, edit), undefined, line.turnId);
     // One bad row takes the other line of its turn with it.
-    for (const line of callerSegments)
-      for (const read of callerSegments.filter(
+    for (const line of [...callerSegments, ...environmentLines])
+      for (const read of listOf(line).filter(
         ({ turnId }) => turnId === line.turnId,
       ))
         assert.equal(
@@ -412,7 +494,7 @@ for (const [label, edit] of [
 
 test("a neighbouring turn with other words or another place refuses the line", () => {
   let checked = 0;
-  for (const line of [...callerLines, ...callerSegments])
+  for (const line of [...callerLines, ...callerSegments, ...environmentLines])
     for (const { source_utterance_ref: ref, step } of turnsOf(
       cases.find(({ case_id }) => case_id === line.caseId),
     )) {

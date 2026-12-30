@@ -231,6 +231,40 @@ test("with snapshots the caller also reports speech that is still going on", asy
   }
 });
 
+test("the caller keeps a record of its own of what it reported on a call", async (t) => {
+  const { ua } = start(t);
+  assert.equal(ua.report(0), undefined);
+  // A directory holds the recordings of one call, so the next one ends early.
+  for (const [callId, last] of [
+    ["one@test", "speech_ended"],
+    ["two@test", "answered"],
+  ]) {
+    const said = [];
+    const until = (type) =>
+      new Promise((resolve) => {
+        ua.onFrame = (frame) => {
+          said.push(structuredClone(frame));
+          if (frame.type === type) resolve();
+          // Whoever gets a report may change it, and what is in it.
+          if (frame.audio) frame.audio.sha256 = "0".repeat(64);
+          frame.type = "something else";
+        };
+      });
+    const told = until(last);
+    ua.dial(callId);
+    await told;
+    assert.equal(said[0].callId, callId);
+    for (let n = 0; n <= said.length; n++) {
+      assert.deepEqual(ua.report(n), said[n]);
+      if (said[n]) ua.report(n).type = "something else";
+      assert.deepEqual(ua.report(n), said[n]);
+    }
+    const closed = until("closed");
+    ua.hangup();
+    await closed;
+  }
+});
+
 test("a changed clip, an unknown clip and a failed call cannot be spoken", async (t) => {
   const clip = clipFor("utt_c04_01");
   const media = {

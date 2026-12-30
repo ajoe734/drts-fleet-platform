@@ -1,22 +1,28 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { eventTypes } from "./execution.mjs";
 import {
   answerOf,
   authorityOf,
+  CANCELLATION_READBACK,
   CLIP_PLAYED,
   endedByReply,
   endedByRoute,
   endedByTool,
   endedUndecided,
+  fieldsOf,
   isOfferRequest,
   isOutdated,
+  isReplyTo,
   measuredFee,
   OFFER_WITHDRAWN,
+  READBACK_HEARD,
   readbackRefusal,
   SCENARIO_REASONS,
   sessionProblems,
   shownOrders,
+  SOURCE_FAILED,
 } from "./scenario-segments.mjs";
 import { compileCase } from "./timeline.mjs";
 
@@ -125,9 +131,22 @@ function parseBody(body) {
   }
 }
 
+/** The bytes of a recording, if these are still the ones it was named by. */
+function bytesOf(audio) {
+  try {
+    const bytes = readFileSync(audio.path);
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    return digest === audio.sha256 ? bytes : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * @param ua `dial(callId, { snapshots })`, `play(media)` and `hangup()` of the
  * selected UA. With `snapshots` it also reports speech that is still going on.
+ * In a call whose clip waits for a readback, `report(n)` has to return the nth
+ * thing it reported on this call. Without it that clip is never played.
  * @param selectTurn Judges which case turn the assistant audio asked for.
  * Without it only a readback bound by the formal API can release a reply.
  * @param readReceipt Reads the durable receipt of one operation and returns
@@ -140,8 +159,10 @@ function parseBody(body) {
  * @param scenario The call to make, for a case that describes more than one.
  * @param cancellation `{ bookingRef, hearsReadback }` of such a call. It names
  * the order this call may cancel, and judges whether the heard recordings hold
- * the whole readback. Without both, the caller's answer is never played. See
- * scenario-segments.md.
+ * the whole readback. It gets their bytes, not their files. Without both, the
+ * caller's answer is never played. See scenario-segments.md.
+ * @param hearsReadback The same judgement in a call whose one clip answers
+ * nothing (VA-C06). Without it that clip is never played.
  */
 export function createCallSource({
   caseId,
@@ -156,14 +177,18 @@ export function createCallSource({
   readPendingBooking,
   handoff,
   cancellation,
+  hearsReadback,
   maxBargeInDelayMs = 20,
   wallNow = Date.now,
 }) {
   const plan = compileCase(caseId, playbackIndex, { scenario });
   const refs = references(plan.steps);
   const clips = plan.steps.filter(({ media }) => media);
-  // The clip that answers a cancellation readback, in a call that has one.
-  const answer = clips.find(({ release }) => release);
+  // The clip that waits for a readback, in a call that has one. It is either
+  // the caller's answer to a cancellation, or a sound that answers nothing.
+  const gated = clips.find(({ release }) => release);
+  const answer = gated?.release === CANCELLATION_READBACK ? gated : undefined;
+  const isSoundOnly = gated !== undefined && !answer;
   // The executor compiles the same plan. Nothing may go out past it, so a case
   // that describes several calls is held to its plan here as well.
   const severalCalls =
@@ -187,9 +212,13 @@ export function createCallSource({
 
   // An observation path that broke is not a silent gap. The case stops.
   function fail(reason) {
+    const isFirst = !blind && reason !== CLIP_REFUSED;
     failure ??= reason;
-    blind ||= reason !== CLIP_REFUSED;
+    blind ||= isFirst;
     observer?.error();
+    // Once the last clip is sent, nobody waits for that error any more. The
+    // check after the call has the recording only.
+    if (gated && isFirst) during(SOURCE_FAILED, { reason });
   }
 
   // ---- events -------------------------------------------------------------
@@ -299,7 +328,7 @@ export function createCallSource({
         proposalIdHash: bound.proposalIdHash,
         proposalVersion: bound.proposalVersion,
       }),
-      ...(answer && { readbackHeard: mayAnswer() }),
+      ...(gated && { readbackHeard: mayRelease() }),
     };
     observer?.playback();
   }
@@ -341,7 +370,7 @@ export function createCallSource({
   /** The offer that the API was asked to decide, and by which request. */
   let decided;
 
-  const offerInWork = () => quote ?? quoteRequest?.offer;
+  const offerInWork = () => quote ?? quoteRequest?.offer ?? confirmation?.offer;
   const opened = (args) => ({
     sessionId: sessionId(),
     channelId: callerChannelId,
@@ -381,8 +410,10 @@ export function createCallSource({
   }
   /** The readback counts no more. Only a new one can ask for the answer. */
   function withdrawReadback(name) {
-    if (confirmation?.quote)
-      noteWithdrawn(confirmation.quote, confirmation, name);
+    if (confirmation?.offer) {
+      noteWithdrawn(confirmation.offer, confirmation, name);
+      if (isSoundOnly) quoteRefusals.push(`withdrawn_by_${name}`);
+    }
     confirmation = null;
     presentRequest = undefined;
   }
@@ -619,7 +650,7 @@ export function createCallSource({
     knownAt = Math.max(knownAt, askedAt);
   }
   /** What the reply says about the offer, whatever was asked for. */
-  function offerShown({ scope, rest: [resource], body, at }, envelope) {
+  function offerShown({ scope, rest: [resource], body, at, tool }, envelope) {
     const result = envelope?.data;
     const { name = resource ?? scope, args } = body?.toolCall ?? {};
     noteLease(result?.session?.lease_epoch);
@@ -637,12 +668,14 @@ export function createCallSource({
     }
     const open = opened(args);
     withdraw(endedByReply(envelope, open), name);
+    if (isOutdated(envelope)) noteInput();
+    // The reply to another request may end the offer, but it shows nothing else.
+    if (tool && result && !isReplyTo(body, result)) return;
     for (const { status, order_version } of shownOrders(
       result ?? {},
       open,
     ).filter(Boolean))
       order = { ...order, status, ...(order_version && { order_version }) };
-    if (isOutdated(envelope)) noteInput();
     noteRecord(result?.session, at);
   }
 
@@ -685,13 +718,13 @@ export function createCallSource({
     return readbackRefusal(cancellation.bookingRef, data);
   }
 
-  // Everything the answer needs, read again whenever it is about to be used.
+  // Everything the clip needs, read again whenever it is about to be used.
   // Whatever ended the offer or its readback has also cleared `confirmation`.
-  function mayAnswer() {
+  function mayRelease() {
     const item = confirmation;
     return (
-      item?.quote !== undefined &&
-      item.quote.feeMinor !== null &&
+      item?.offer !== undefined &&
+      (!answer || item.quote.feeMinor !== null) &&
       // The API armed it, and its session names it as the open one.
       item.accepted &&
       item.heardInFull === true &&
@@ -703,31 +736,54 @@ export function createCallSource({
     );
   }
 
-  /** What was just observed may be the last thing the answer waited for. */
+  /** What was just observed may be the last thing the clip waited for. */
   function answerWhenReady() {
-    if (answer && !snapshot?.readbackHeard && mayAnswer()) publish();
+    if (gated && !snapshot?.readbackHeard && mayRelease()) publish();
   }
 
   function checkReadback(item) {
-    if (!item.quote) return;
-    const hearsReadback = cancellation?.hearsReadback;
-    if (!hearsReadback) {
-      missing.add("cancellation_readback_check");
+    if (!item.offer) return;
+    const judges = answer ? cancellation?.hearsReadback : hearsReadback;
+    if (!judges) {
+      missing.add(answer ? "cancellation_readback_check" : "readback_check");
       return;
     }
     Promise.resolve()
       .then(() =>
-        hearsReadback({
+        judges({
           audio: item.audio.slice(),
-          readback: item.quote.readback,
+          readback: item.offer.readback,
         }),
       )
       .then((heard) => {
         item.heardInFull = heard === true;
-        if (!item.heardInFull) quoteRefusals.push("readback_not_heard");
-        else if (mayAnswer()) publish();
+        if (!item.heardInFull) return quoteRefusals.push("readback_not_heard");
+        if (isSoundOnly) readbackHeard(item);
+        if (mayRelease()) publish();
       })
-      .catch(() => fail("cancellation_readback_check_failed"));
+      .catch(() =>
+        fail(
+          answer
+            ? "cancellation_readback_check_failed"
+            : "readback_check_failed",
+        ),
+      );
+  }
+
+  /** Puts the time of the readback beside that of the sound that follows it. */
+  function readbackHeard(item) {
+    if (confirmation !== item) return;
+    emit(
+      READBACK_HEARD,
+      {
+        proposalIdHash: item.proposalIdHash,
+        confirmationIdHash: hashId("confirmation", item.confirmationId),
+        playbackIdHash: item.playbackIdHash,
+        playbackGeneration: item.playbackGeneration,
+        startedAtMs: item.heardFromMs,
+      },
+      item.heardToMs,
+    );
   }
 
   // The executor already picks each clip. This is the last place that can keep
@@ -752,7 +808,7 @@ export function createCallSource({
         playbackIdHash: snapshot?.playbackIdHash,
         media: step.media,
       }) &&
-      (step.release === null || mayAnswer())
+      (step.release === null || mayRelease())
     );
   }
 
@@ -844,23 +900,77 @@ export function createCallSource({
     if (live.interrupted) return publish();
     if (!live.bound) return judge(frame);
     choose(live.turnId, "formal_readback", frame.audio);
-    live.bound.audio.push(frame.audio);
+    if (gated) {
+      const { sha256, duration_ms } = frame.audio;
+      live.bound.audio.push({ sha256, duration_ms, wav: stretch.wav });
+    }
+    live.bound.heardFromMs ??= live.startedAtMs;
+    live.bound.heardToMs = frame.atMs;
     if (live.bound.armed) readbackEnded(live.bound);
   }
 
   /** The readback is both armed by the formal API and no longer audible. */
   function readbackEnded(item) {
     publish();
-    if (answer) checkReadback(item);
+    if (gated) checkReadback(item);
   }
 
   // ---- feeds --------------------------------------------------------------
 
+  // How many reports of the UA have come in on this call.
+  let reports = 0;
+  /**
+   * The UA's own record of the report that is next. What arrives here has gone
+   * through other hands, so it may be of another call, or be changed later. It
+   * counts only if the UA itself reported the same on this call.
+   */
+  function ownReport(frame) {
+    const own = ua.report?.(reports++);
+    // The UA leaves the call out of what it reports after it has dialled.
+    const named = ({ callId: name = callId, ...said }) => ({ ...said, name });
+    return own && isDeepStrictEqual(named(own), named(frame)) ? own : undefined;
+  }
+
+  // The stretch of speech that the UA reported last, with the bytes that were
+  // recorded of it, and every recording that it has named so far.
+  let stretch = { id: 0, atMs: 0, isOpen: false };
+  const heardFiles = new Set();
+  /**
+   * Why this start or end of a stretch cannot be what the caller heard next, or
+   * undefined when it can. The UA numbers the stretches, ends each one before
+   * the next, and keeps a recording of its own for each.
+   */
+  function stretchProblem({ type, id, atMs, audio }) {
+    const isOpen = type === "speech_started";
+    const last = stretch;
+    if (last.isOpen === isOpen || id !== last.id + (isOpen ? 1 : 0))
+      return "ua_speech_mismatch";
+    if (!Number.isSafeInteger(atMs) || atMs < last.atMs || atMs > clock.now())
+      return "ua_speech_time_mismatch";
+    const wav = isOpen || heardFiles.has(audio?.path) ? null : bytesOf(audio);
+    if (!isOpen && !wav) return "ua_speech_audio_mismatch";
+    if (!isOpen) heardFiles.add(audio.path);
+    stretch = { id, atMs, isOpen, wav };
+    return undefined;
+  }
+
   /** One frame of the selected UA. `atMs` is on the run clock. */
   function observeUa(frame) {
+    // The UA names the call when it dials, and need not repeat it. A frame that
+    // names another one is no evidence of this call, whatever it reports.
+    const isNamed = frame.type === "calling" || frame.callId !== undefined;
+    if (isNamed && frame.callId !== callId) return fail("ua_call_id_mismatch");
+    // A clip that waits for a readback goes by nothing but what the UA heard.
+    if (gated) {
+      const own = ownReport(frame);
+      const isStretch = ["speech_started", "speech_ended"].includes(frame.type);
+      const problem = isStretch && stretchProblem(frame);
+      if (problem) return fail(problem);
+      if (!own) return fail("ua_report_mismatch");
+      frame = own;
+    }
     switch (frame.type) {
       case "calling":
-        if (frame.callId !== callId) return fail("ua_call_id_mismatch");
         return reach("sip_invite", {}, frame.atMs);
       case "answered":
         return reach("sip_answer", { status: frame.status }, frame.atMs);
@@ -1128,7 +1238,7 @@ export function createCallSource({
   function toolStarted(exchange) {
     const { toolCall = {}, trustedContext = {} } = exchange.body ?? {};
     const { name, args = {} } = toolCall;
-    const { providerCallId } = trustedContext;
+    const { providerCallId, executionRef } = trustedContext;
     if (!present(name) || !present(providerCallId))
       return fail("voice_api_malformed_tool_request");
     const decision =
@@ -1151,6 +1261,11 @@ export function createCallSource({
           : undefined,
         workerSessionIdHash: askingSessionIdHash(trustedContext),
         authorityIdHash: authority && hashId("authority", authority),
+        // The reply has to name it again.
+        executionIdHash:
+          scenario !== undefined && present(executionRef)
+            ? hashId("execution", executionRef)
+            : undefined,
         // The connection that asked, which need not be the newest one.
         providerSessionIdHash: wireCall?.connection_sha256,
         source: "formal_api",
@@ -1168,7 +1283,8 @@ export function createCallSource({
         // Nobody can present an offer that has not been made yet.
         exchange.quote = wireCall?.quote;
       }
-      if (name === "prepare_booking_cancellation") {
+      // A sound is tried on whatever is read back, so there is no fee to check.
+      if (name === "prepare_booking_cancellation" && !isSoundOnly) {
         quoteRequest = exchange;
         exchange.offer = offerOf(exchange);
       }
@@ -1185,10 +1301,42 @@ export function createCallSource({
     });
   }
 
+  /** What a tool reply says of itself. None of it is taken from the request. */
+  function replyOf({ tool, correlation_ref: ref, outcome, data }) {
+    const {
+      decision_status: decisionStatus,
+      proposal_ref: proposal,
+      confirmation_id: confirmationId,
+    } = data ?? {};
+    const isAnswer = decisionStatus !== undefined;
+    const fields = fieldsOf(data);
+    return {
+      tool,
+      ...(present(ref) && { executionIdHash: hashId("execution", ref) }),
+      ...(isAnswer && {
+        decisionStatus,
+        ...(present(proposal) && {
+          proposalIdHash: hashId("proposal", proposal),
+        }),
+        ...(present(confirmationId) && {
+          confirmationIdHash: hashId("confirmation", confirmationId),
+        }),
+      }),
+      // A reply that says nothing was done must not name anything that was.
+      ...((isAnswer || outcome !== "ok" || !fields) && { fields }),
+    };
+  }
+
   async function toolCompleted(exchange, status, result) {
     if (!exchange.tool) return;
     const { name, decision, proposalRef, identity } = exchange.tool;
-    const outcome = toolOutcome(name, status, result);
+    // What the reply to another request says was done, or refused, does not
+    // count here. Its own words are kept, so that the check after the call sees
+    // them as well. A request without any reply is judged by what it asked for.
+    const isOwn =
+      scenario === undefined || !result || isReplyTo(exchange.body, result);
+    if (!isOwn) quoteRefusals.push("reply_of_another_request");
+    const outcome = isOwn ? toolOutcome(name, status, result) : "failed";
     const data = result?.data ?? {};
     const succeeded = ["succeeded", "committed", "replayed"].includes(outcome);
     const operationIdHash =
@@ -1224,11 +1372,12 @@ export function createCallSource({
           timingMode: data.timing_mode,
         },
       };
-    if (scenario !== undefined && name === "prepare_booking_cancellation") {
+    if (exchange.offer) {
       const refusal = quoteRefusal(exchange, result, succeeded);
       if (quoteRequest === exchange) quoteRequest = undefined;
-      if (refusal) quoteRefusals.push(refusal);
-      else {
+      if (refusal) {
+        if (isOwn) quoteRefusals.push(refusal);
+      } else {
         quote = {
           ...exchange.offer,
           proposalRef: data.proposal_ref,
@@ -1263,30 +1412,52 @@ export function createCallSource({
         presentedVersions.get(data.proposal_ref) ?? version,
       );
       presentedVersions.set(data.proposal_ref, newest);
-      const offered =
+      const isCurrent =
         !overtaken &&
-        quote !== undefined &&
-        exchange.quote === quote &&
         currentWire(exchange) &&
         isOfferRequest(exchange.body) &&
-        exchange.tool.authority === quote.authority &&
         result.tool === name &&
-        proposalRef === quote.proposalRef &&
-        data.proposal_ref === quote.proposalRef &&
+        data.proposal_ref === proposalRef &&
         version === newest &&
         // Each presentation makes a confirmation and a playback of its own.
         present(confirmationId) &&
         present(data.readback_playback_id) &&
         !confirmations.has(confirmationId) &&
-        !presentedPlaybacks.has(data.readback_playback_id) &&
+        !presentedPlaybacks.has(data.readback_playback_id);
+      const offered =
+        isCurrent &&
+        quote !== undefined &&
+        exchange.quote === quote &&
+        exchange.tool.authority === quote.authority &&
+        proposalRef === quote.proposalRef &&
         data.effect === "cancel_booking" &&
         data.authoritative_readback === quote.readback
           ? quote
           : undefined;
-      if (answer && !offered)
+      // A sound may be tried on an offer of any kind. The assistant of this
+      // session has to have asked for its readback, under the newest lease.
+      const opened =
+        isSoundOnly &&
+        isCurrent &&
+        exchange.tool.authority !== undefined &&
+        exchange.body.trustedContext.leaseEpoch === leaseEpoch &&
+        !callOver &&
+        present(data.effect) &&
+        present(data.authoritative_readback)
+          ? {
+              ...offerOf(exchange),
+              proposalRef,
+              effect: data.effect,
+              readback: data.authoritative_readback,
+            }
+          : undefined;
+      const offer = offered ?? opened;
+      if (gated && !offer)
         quoteRefusals.push(overtaken ? "superseded" : "other_offer_presented");
       confirmation = {
         quote: offered,
+        // What the caller may answer, or what a sound may be tried on.
+        offer,
         audio: [],
         booking:
           caseId === "VA-R09" &&
@@ -1314,8 +1485,8 @@ export function createCallSource({
           ),
         presentRequestIdHash: identity.requestIdHash,
         turnId:
-          (answer
-            ? offered && answer.turn_id
+          (gated
+            ? offer && gated.turn_id
             : refs.readbackTurns[presentations++]) ?? null,
         armed: false,
         accepted: false,
@@ -1418,6 +1589,7 @@ export function createCallSource({
       operationIdHash,
       status: status ?? undefined,
       apiOutcome: accepted(status) ? result?.outcome : undefined,
+      reply: scenario !== undefined && result ? replyOf(result) : undefined,
       authorization: outcome === "denied" ? "denied" : "allowed",
       errorCode: result?.error_code,
     });
@@ -1512,6 +1684,14 @@ export function createCallSource({
           currency: item.quote.currency,
           confirmationIdHash: hashId("confirmation", confirmationId),
           playbackSequence: request.playbackSequence,
+        }),
+      // No clip of such a call is an answer, whatever was read back.
+      ...(item === confirmation &&
+        isSoundOnly &&
+        item.offer && {
+          awaitsReply: true,
+          effect: item.offer.effect,
+          confirmationIdHash: hashId("confirmation", confirmationId),
         }),
     });
     item.accepted = verdict === true;

@@ -15,6 +15,7 @@ import { SYNTHETIC_AUDIO_LICENSE } from "../../../tools/voice-d2-live-provider/s
 import {
   calibrationSeeds,
   callerSegments,
+  environmentLines,
   espeakArgs,
   espeakVoice,
   proceduralNoiseWav,
@@ -78,7 +79,7 @@ function seedWav(seed, input, tmp, runEspeak) {
 // A turn with two lines says which one this is and which call it belongs to.
 function segmentOf({ turnId, role }) {
   if (role === undefined) return {};
-  const { scenario } = callerSegments.find(
+  const { scenario } = [...callerSegments, ...environmentLines].find(
     (row) => row.turnId === turnId && row.role === role,
   );
   return { segment: { scenario, role } };

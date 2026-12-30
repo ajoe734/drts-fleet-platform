@@ -865,6 +865,9 @@ export function createUaCaller({
   const dtmfReceipts = [];
   const dtmfWaiting = [];
   let dtmfFailure = null;
+  // Every report of this call, as the caller process wrote it. `onFrame` gets
+  // an object of its own, so whoever passes that on cannot change this record.
+  const reports = [];
 
   function settleDtmfFailure(error) {
     dtmfFailure ??= error;
@@ -919,6 +922,7 @@ export function createUaCaller({
   }
 
   function deliver(frame) {
+    reports.push(structuredClone(frame));
     if (frame.type === "played") unplayed--;
     if (frame.type === "speech_started" && Number.isInteger(frame.id)) {
       activeSpeechId = frame.id;
@@ -1080,6 +1084,7 @@ export function createUaCaller({
       pendingDtmf.length = 0;
       dtmfReceipts.length = 0;
       dtmfFailure = null;
+      reports.length = 0;
       const options = snapshots ? ["--snapshots"] : [];
       if (callerSlot) options.push(`--slot=${callerSlot}`);
       if (numberedLine) options.push("--numbered");
@@ -1184,6 +1189,8 @@ export function createUaCaller({
       return verified;
     },
     hangup: () => command({ type: "hangup" }),
+    /** The nth report of this call, from 0, as a copy, or undefined. */
+    report: (n) => structuredClone(reports[n]),
     /**
      * Settles once every clip was spoken or the call is over. executeCase is
      * done when it has sent the last clip, so wait here before hanging up.

@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   callerLines,
   callerSegments,
+  environmentLines,
   ttsSeeds,
 } from "../../../fixtures/voice-audio-e2e/sources.mjs";
 
@@ -16,6 +17,11 @@ const RELEASES = Object.freeze({
   after_verified_playout: "cancellation_readback",
 });
 export const CANCELLATION_READBACK = RELEASES.after_verified_playout;
+/**
+ * The readback of any open offer, heard on the same call. The rows of the
+ * sounds in VA-C06 name it, because none of them answers what was read back.
+ */
+export const OPEN_READBACK = "open_readback";
 
 /** Reasons that stop a case because of the chosen call, before any dialling. */
 export const SCENARIO_REASONS = Object.freeze({
@@ -35,10 +41,15 @@ const isCallerTurn = (step) => Boolean(step.source_utterance_ref);
  */
 export function scenariosOf(
   { case_id: caseId, reproducible_inputs: inputs },
-  { segments = callerSegments, lines = callerLines } = {},
+  {
+    segments = callerSegments,
+    sounds = environmentLines,
+    lines = callerLines,
+  } = {},
 ) {
   const rows = [
     ...segments,
+    ...sounds,
     ...lines.filter(({ scenario }) => scenario !== undefined),
   ].filter((row) => row.caseId === caseId);
   if (!rows.length) return null;
@@ -51,18 +62,20 @@ export function scenariosOf(
     covered &&=
       own.length > 0 &&
       own.every(
-        (row) =>
+        ({ actor = "caller", modality = step.modality, ...row }) =>
+          actor === step.actor_or_layer &&
+          modality === step.modality &&
           row.step === step.step &&
           row.scriptSha256 === digest(step.content_or_event),
       );
-    for (const { scenario, turnId, role } of own) {
+    for (const { scenario, turnId, role, release } of own) {
       const parts = scenarios.get(scenario) ?? [];
       // A turn that is one whole line has no role and one unlabelled recording.
       parts.push({
         step: step.step,
         turnId,
         role: role ?? null,
-        release: RELEASES[role] ?? null,
+        release: RELEASES[role] ?? release ?? null,
       });
       scenarios.set(scenario, parts);
     }
@@ -111,8 +124,12 @@ export function isRegisteredMedia(caseId, { step, turnId, role }, media) {
 
 /** What the UA reports once it has sent the last frame of a caller clip. */
 export const CLIP_PLAYED = "caller_clip_played";
+/** The caller heard the whole readback of an offer that is still open. */
+export const READBACK_HEARD = "readback_heard";
 /** The offer that was read back ended before the API was given a decision. */
 export const OFFER_WITHDRAWN = "offer_withdrawn";
+/** Something was wrong with what the source was given. Its `failure` says what. */
+export const SOURCE_FAILED = "source_failed";
 
 // ---- What the formal API reads back before a cancellation -------------------
 
@@ -510,6 +527,28 @@ export const isOfferRequest = (body) => {
   );
 };
 
+/** The names of what the `data` of a reply holds, or null when it is none. */
+export const fieldsOf = (data) =>
+  data !== null && typeof data === "object" && !Array.isArray(data)
+    ? Object.keys(data).sort()
+    : null;
+/**
+ * Whether a tool reply is the one to this request. The API names the tool and
+ * the execution of the request in each of its replies, next to `data`, and
+ * gives no error code when it says "ok". A test compares that with its source.
+ * Any other reply says nothing about this request, neither that something was
+ * done nor that it was refused.
+ */
+export const isReplyTo = (
+  { toolCall, trustedContext },
+  { tool, correlation_ref: ref, data, outcome, error_code: error },
+) =>
+  present(ref) &&
+  ref === trustedContext?.executionRef &&
+  tool === toolCall?.name &&
+  fieldsOf(data) !== null &&
+  (outcome !== "ok" || error === undefined);
+
 /**
  * For whom one tool request speaks, as one value to compare, or undefined when
  * the assistant did not ask as the contract says. An offer, its readback and
@@ -590,30 +629,48 @@ const OFFER_KEYS = Object.freeze({
   ],
 });
 /** What the reply to `present_confirmation` and the readback both name. */
-const PRESENTED_KEYS = [
+export const PRESENTED_KEYS = [
   "proposalIdHash",
   "proposalVersion",
   "playbackIdHash",
   "confirmationIdHash",
 ];
-const agree = (keys, one, other) =>
-  keys.every((key) => one?.[key] !== undefined && one[key] === other?.[key]);
+/** Two records that both leave a field empty do not agree on anything. */
+export const agree = (keys, one, other) =>
+  keys.every(
+    (key) =>
+      ![undefined, null, ""].includes(one?.[key]) && one[key] === other?.[key],
+  );
 /** What each request says that the assistant made on its own provider line. */
 const ON_THE_LINE = { source: "formal_api", origin: "provider_wire" };
 /** Which provider call a request passes on. Both of its events say the same. */
 const ORIGIN_KEYS = ["origin", "providerSessionIdHash"];
+/** Whether the assistant of this very session asked for this on its line. */
+export const isAskedOnTheLine = (each, name, workerSessionIdHash, asker) =>
+  isCarried(each, { name, ...ON_THE_LINE, workerSessionIdHash, ...asker });
+/** The same as `isReplyTo`, from what the recording keeps of both. */
+export const isOwnReply = ({ started, completed }) =>
+  agree(["executionIdHash"], started, completed.reply) &&
+  completed.executionIdHash === started.executionIdHash &&
+  completed.reply.tool === started.name &&
+  completed.name === started.name &&
+  completed.reply.fields !== null &&
+  (completed.apiOutcome !== "ok" || completed.errorCode === undefined);
 /** Whether both events of one request, and its reply, are what they should be. */
-const isCarried = ({ started, completed } = {}, asked, replied = {}) =>
+export const isCarried = ({ started, completed } = {}, asked, replied = {}) =>
   agree(Object.keys(asked), started, asked) &&
   agree(Object.keys(asked), completed, asked) &&
-  ORIGIN_KEYS.every((key) => completed[key] === started[key]) &&
+  isOwnReply({ started, completed }) &&
+  [...ORIGIN_KEYS, "requestIdHash"].every(
+    (key) => completed[key] === started[key],
+  ) &&
   Object.entries({
     apiOutcome: "ok",
     authorization: "allowed",
     ...replied,
   }).every(([key, value]) => completed[key] === value);
 
-const isClip = ({ type }) => type === CLIP_PLAYED;
+export const isClip = ({ type }) => type === CLIP_PLAYED;
 const isQuote = ({ cancellationQuote }) => cancellationQuote !== undefined;
 const isResult = ({ confirmedResult }) => confirmedResult !== undefined;
 /**
@@ -622,7 +679,17 @@ const isResult = ({ confirmedResult }) => confirmedResult !== undefined;
  */
 const isAskedSince = ({ askedAtMs, atMs }, sinceMs) =>
   Number.isSafeInteger(askedAtMs) && askedAtMs >= sinceMs && askedAtMs <= atMs;
-const isChange = ({ type, decision, confirmationDecision }) =>
+/**
+ * Gemini passes the answer on through a connection of its own, which leaves no
+ * trace on the provider line. A request that did leave one names its connection
+ * and the time when the model asked. Anything in between is in doubt.
+ */
+export const isTracedWhole = (started) =>
+  [...ORIGIN_KEYS, "askedAtMs"].every((key) => started[key] === undefined) ||
+  (started.origin === ON_THE_LINE.origin &&
+    agree(["providerSessionIdHash"], started, started) &&
+    isAskedSince(started, 0));
+export const isChange = ({ type, decision, confirmationDecision }) =>
   type === "receipt_committed" ||
   (type === "confirmation_decided" && decision === "confirm") ||
   (type === "tool_call_started" && confirmationDecision === "confirm");
@@ -641,7 +708,7 @@ function carriesOut({ outcome, confirmedResult: result }, quote) {
 }
 
 /** Each finished tool call with both of its events, in order of completion. */
-const toolCalls = (events) =>
+export const toolCalls = (events) =>
   events.flatMap((completed, at) => {
     const started = events
       .slice(0, at)
@@ -677,7 +744,14 @@ export function scenarioFindings({ row, callIdHash, run, recorded, accepted }) {
   const parts = scenariosOf(row)?.partsOf.get(scenario);
   if (!parts) return { reasons: [scenario ? UNKNOWN : REQUIRED], gaps };
   const reasons = [];
-  if (gaps.length || reason !== "steps_complete" || run.case_id !== row.case_id)
+  // The run is over with the last clip. What goes wrong after that is only in
+  // the recording.
+  if (
+    gaps.length ||
+    reason !== "steps_complete" ||
+    run.case_id !== row.case_id ||
+    recorded.some(({ type }) => type === SOURCE_FAILED)
+  )
     reasons.push("scenario_not_completed");
 
   const sessionIdHash = accepted.find(
@@ -718,14 +792,8 @@ export function scenarioFindings({ row, callIdHash, run, recorded, accepted }) {
     events
       .map((event) => accepted.indexOf(event))
       .every((at, i, all) => at > (all[i - 1] ?? -1));
-  /** Whether the assistant of this very session asked for this on its line. */
   const isAsked = (each, name, asker) =>
-    isCarried(each, {
-      name,
-      ...ON_THE_LINE,
-      workerSessionIdHash: sessionIdHash,
-      ...asker,
-    });
+    isAskedOnTheLine(each, name, sessionIdHash, asker);
   const quotes = calls.filter(
     (each) =>
       isQuote(each.completed) &&
@@ -847,16 +915,14 @@ export function scenarioFindings({ row, callIdHash, run, recorded, accepted }) {
     workerSessionIdHash: sessionIdHash,
     authorityIdHash,
   };
-  // Gemini passes the answer on through a connection of its own, which leaves
-  // no trace on the provider line. One that did leave a trace is the same one,
-  // and then the time when the model asked is known as well.
+  // One that did leave a trace is from the connection of the offer.
   const isOfOffer = (change) =>
     agree(OFFER_KEYS[change.type], change, expected) &&
     (change.type !== "tool_call_started" ||
-      [...ORIGIN_KEYS, "askedAtMs"].every((key) => change[key] === undefined) ||
-      (change.origin === ON_THE_LINE.origin &&
-        change.providerSessionIdHash === providerSessionIdHash &&
-        isAskedSince(change, 0)));
+      (isTracedWhole(change) &&
+        [undefined, providerSessionIdHash].includes(
+          change.providerSessionIdHash,
+        )));
   if (!changes.every(isOfOffer))
     reasons.push("scenario_change_of_another_offer");
   // One answer allows one decision, and that makes one stored change.

@@ -17,6 +17,7 @@ import {
   callerLines,
   callerScript,
   callerSegments,
+  environmentLines,
   numberRulesArg,
   synthesisInput,
   synthesisRecipe,
@@ -57,8 +58,10 @@ const lineTurns = [
   "utt_c10_03",
   "utt_g09_02",
 ];
-// Turns with two lines, and so with two recordings. `callerSegments` cut them.
-const splitTurns = ["utt_b05_01", "utt_b05_02", "utt_g03_01"];
+// Turns with two lines, and so with two recordings. `callerSegments` cut them,
+// and `environmentLines` the last one, where nobody answers the assistant.
+const splitTurns = ["utt_b05_01", "utt_b05_02", "utt_g03_01", "utt_c06_01"];
+const splitRows = [...callerSegments, ...environmentLines];
 // Kokoro recordings that both offline recognisers heard at most silence offsets,
 // except utt_c12_01: they write its 訂 as 定, so it proves no understanding.
 const kokoroTurns = [
@@ -109,7 +112,7 @@ const lexiconTurn = "utt_g09_02";
 const lexiconFile = "zh-tw-location.txt";
 const ttsCount = espeakTurns.length + kokoroTurns.length;
 const segmentIn = ({ turn_id, segment }) =>
-  callerSegments.find(
+  splitRows.find(
     ({ turnId, role }) => turnId === turn_id && role === segment?.role,
   );
 const sourceTypes = [...Array(ttsCount).fill("synthetic_tts"), "noise_overlay"];
@@ -698,6 +701,14 @@ test("a turn with two lines needs both labels of the recorded line", async () =>
         "seeds/g03-rear-entrance.wav",
         "68",
       ],
+      ["utt_c06_01", "bystander", "bystander", "seeds/c06-bystander.wav", "93"],
+      [
+        "utt_c06_01",
+        "aside_to_family",
+        "aside_to_family",
+        "seeds/c06-aside-to-family.wav",
+        "68",
+      ],
     ],
   );
   const labels = split.map(({ segment }) => segment);
@@ -719,7 +730,7 @@ test("a turn with two lines needs both labels of the recorded line", async () =>
     for (const scenario of scenarios)
       for (const role of roles) {
         if (scenario === own.scenario && role === own.role) continue;
-        const elsewhere = callerSegments.some(
+        const elsewhere = splitRows.some(
           (segment) =>
             segment.turnId === row.turn_id &&
             segment.scenario === scenario &&
@@ -762,7 +773,7 @@ test("a turn with two lines needs both labels of the recorded line", async () =>
       /tts_recipe_audio_mismatch/,
     );
   // No other turn takes a label, not even the third call of the same case.
-  for (const turnId of ["utt_b05_03", "utt_b01_02"])
+  for (const turnId of ["utt_b05_03", "utt_b01_02", "utt_c06_02"])
     for (const segment of labels)
       await assert.rejects(
         validateCorpus(
