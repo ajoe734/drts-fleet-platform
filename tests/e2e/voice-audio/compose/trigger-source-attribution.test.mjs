@@ -4776,3 +4776,494 @@ test("F5 (Round 8): rejects carrier_leg_id bound to another admitted channel whe
     assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 2 });
   }
 });
+
+// ---------------------------------------------------------------------------
+// Round 9 — F5 UUID canonicalization for carrier_leg_id across all routes,
+// while preserving non-UUID opaque leg semantics and F7 positive evidence.
+// ---------------------------------------------------------------------------
+
+function assertNoF5UuidSecrets(source) {
+  assertNoF5aSecrets(source);
+  const lowered = JSON.stringify(source).toLowerCase();
+  for (const leg of [f5aLegA, f5aLegB, f5aLegC, f5aLegD]) {
+    assert.equal(lowered.includes(leg.replace(/-/g, "")), false, `leaked compact ${leg}`);
+  }
+  for (const opaque of ["opaque-leg-a", "opaque-leg-b"]) {
+    assert.equal(lowered.includes(opaque), false, `leaked ${opaque}`);
+  }
+}
+
+test("F5 (Round 9): canonicalizes UUID carrier_leg_id across events, disclosure, recording, and PBX routes", async (t) => {
+  const legAUpper = f5aLegA.toUpperCase();
+  const legAMixed = "AaAaAaAa-aAaA-4AaA-8aAa-AaAaAaAaAaAa";
+  const legABraced = `{${f5aLegA}}`;
+  const legACompact = f5aLegA.replace(/-/g, "");
+  const legAPadded = `  ${legAUpper}\t`;
+  const legBUpper = f5aLegB.toUpperCase();
+
+  const omitCurrentWithOldLeg = (req) =>
+    req.providerCallId === "old-leg"
+      ? f5aAdmitReply(req)
+      : { sessionId: current, brandId: f5aBrand1, recordingEligible: false };
+
+  const routeSpecs = (leg) => [
+    {
+      name: "events",
+      path: "events",
+      body: { ...makeControlEventCommand(leg), sourceEventId: "current-event-2" },
+      requestKind: "events",
+    },
+    {
+      name: "events/",
+      path: "events/",
+      body: { ...makeControlEventCommand(leg), sourceEventId: "current-event-2" },
+      requestKind: "events",
+    },
+    {
+      name: "pbx-recorded-disclosure",
+      path: "pbx-recorded-disclosure",
+      body: schemaShapedDisclosure("current-leg", leg),
+      requestKind: "recorded_disclosure",
+    },
+    {
+      name: "pbx-recorded-disclosure/",
+      path: "pbx-recorded-disclosure/",
+      body: schemaShapedDisclosure("current-leg", leg),
+      requestKind: "recorded_disclosure",
+    },
+    {
+      name: "pbx-recording-events",
+      path: "pbx-recording-events",
+      body: makeSpeechConsentPayload(leg),
+      requestKind: "recording_events",
+    },
+    {
+      name: "pbx-recording-events/",
+      path: "pbx-recording-events/",
+      body: makeSpeechConsentPayload(leg),
+      requestKind: "recording_events",
+    },
+    {
+      name: "recording-events",
+      path: "recording-events",
+      body: schemaShapedClosure({ brandId: f5aBrand1, legId: leg }),
+      requestKind: "recording_events",
+    },
+    {
+      name: "recording-events/",
+      path: "recording-events/",
+      body: schemaShapedClosure({ brandId: f5aBrand1, legId: leg }),
+      requestKind: "recording_events",
+    },
+    {
+      name: "pbx-booking-readback-evidence",
+      path: "pbx-booking-readback-evidence",
+      body: { carrierChannelId: "current-leg", carrierLegId: leg },
+      requestKind: "booking_control",
+    },
+    {
+      name: "pbx-handoff-carrier-close",
+      path: "pbx-handoff-carrier-close",
+      body: { carrierChannelId: "current-leg", carrierLegId: leg },
+      requestKind: "handoff",
+    },
+  ];
+
+  // 1. withPrior: true, bound current leg B, uppercase prior leg A across routes
+  for (const spec of routeSpecs(legAUpper)) {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+    });
+    await assert.rejects(
+      h.post(current, spec.path, spec.body),
+      (err) => err.code === "trigger_source_error",
+      `prior bound upper ${spec.name}`,
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 0, spec.name);
+    assert.equal(s.played, 0, spec.name);
+    assert.equal(s.commands, 0, spec.name);
+    assert.equal(s.rejectionCount, 1, spec.name);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 }, spec.name);
+    assert.deepEqual(
+      s.voiceApiSource,
+      EXPECTED_F5_SESSION_READY_UNKNOWN(spec.requestKind),
+      spec.name,
+    );
+    assertNoF5UuidSecrets(s.voiceApiSource);
+  }
+
+  // 2. withPrior: true, current omits carrierLegId, uppercase prior leg A across routes
+  for (const spec of routeSpecs(legAUpper)) {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: omitCurrentWithOldLeg,
+    });
+    await assert.rejects(
+      h.post(current, spec.path, spec.body),
+      (err) => err.code === "trigger_source_error",
+      `prior omit upper ${spec.name}`,
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 0, spec.name);
+    assert.equal(s.played, 0, spec.name);
+    assert.equal(s.commands, 0, spec.name);
+    assert.equal(s.rejectionCount, 1, spec.name);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 }, spec.name);
+    assert.deepEqual(
+      s.voiceApiSource,
+      EXPECTED_F5_SESSION_READY_UNKNOWN(spec.requestKind),
+      spec.name,
+    );
+    assertNoF5UuidSecrets(s.voiceApiSource);
+  }
+
+  // 3. withPrior: false + admit old-leg, current omits carrierLegId, uppercase old leg A across routes
+  for (const spec of routeSpecs(legAUpper)) {
+    const h = await runInterleavedScenario(t, {
+      withPrior: false,
+      admitReply: omitCurrentWithOldLeg,
+    });
+    await h.admit("old-leg");
+    await assert.rejects(
+      h.post(current, spec.path, spec.body),
+      (err) => err.code === "trigger_source_error",
+      `other-channel omit upper ${spec.name}`,
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 0, spec.name);
+    assert.equal(s.played, 0, spec.name);
+    assert.equal(s.commands, 0, spec.name);
+    assert.equal(s.rejectionCount, 1, spec.name);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 }, spec.name);
+    assert.deepEqual(
+      s.voiceApiSource,
+      { ...EXPECTED_F5_SESSION_READY_UNKNOWN(spec.requestKind), ordinal: 3 },
+      spec.name,
+    );
+    assertNoF5UuidSecrets(s.voiceApiSource);
+  }
+
+  // 4. PG UUID encodings (mixed, braced, compact, ASCII whitespace-padded) + reverse casing
+  for (const [label, variant] of [
+    ["mixed", legAMixed],
+    ["braced", legABraced],
+    ["compact", legACompact],
+    ["padded", legAPadded],
+  ]) {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: omitCurrentWithOldLeg,
+    });
+    await assert.rejects(
+      h.post(current, "events", makeControlEventCommand(variant)),
+      (err) => err.code === "trigger_source_error",
+      label,
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 0, label);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 }, label);
+    assert.deepEqual(
+      s.voiceApiSource,
+      EXPECTED_F5_SESSION_READY_UNKNOWN("events"),
+      label,
+    );
+    assertNoF5UuidSecrets(s.voiceApiSource);
+  }
+  {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: (req) => ({
+        sessionId: req.providerCallId === "old-leg" ? previous : current,
+        brandId: f5aBrand1,
+        carrierLegId: req.providerCallId === "old-leg" ? legAUpper : legBUpper,
+      }),
+    });
+    await assert.rejects(
+      h.post(current, "events", makeControlEventCommand(f5aLegA)),
+      (err) => err.code === "trigger_source_error",
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 0);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+    assert.deepEqual(
+      s.voiceApiSource,
+      EXPECTED_F5_SESSION_READY_UNKNOWN("events"),
+    );
+    assertNoF5UuidSecrets(s.voiceApiSource);
+  }
+
+  // 5. Cross-call admission reuse, two-channel shared UUID, and foreign route contradiction
+  {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: (req) => ({
+        sessionId: req.providerCallId === "old-leg" ? previous : current,
+        brandId: f5aBrand1,
+        carrierLegId: req.providerCallId === "old-leg" ? f5aLegA : legAUpper,
+      }),
+    });
+    await assert.rejects(
+      h.post(current, "events", makeControlEventCommand(undefined)),
+      (err) => err.code === "trigger_source_error",
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 0);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+    assert.deepEqual(
+      s.voiceApiSource,
+      EXPECTED_F5_SESSION_READY_UNKNOWN("events"),
+    );
+    assertNoF5UuidSecrets(s.voiceApiSource);
+  }
+  {
+    const h = await runBindingIntegrityScenario(t, {
+      admitReply: (req) => ({
+        sessionId: req.providerCallId === "other-leg" ? previous : current,
+        brandId: f5aBrand1,
+        carrierLegId: req.providerCallId === "other-leg" ? legBUpper : f5aLegB,
+      }),
+    });
+    h.stasis();
+    h.bridge();
+    await h.admit("current-leg");
+    await h.admit("other-leg");
+    await assert.rejects(
+      h.post(current, "events", makeControlEventCommand(f5aLegB)),
+      (err) => err.code === "trigger_source_error",
+    );
+    const s = h.stats();
+    assertCleanRejectionNoToolEffects(s, {
+      ...EXPECTED_F5_SESSION_READY_UNKNOWN("events"),
+      ordinal: 3,
+    });
+    assertNoF5UuidSecrets(s.voiceApiSource);
+  }
+  {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+    });
+    await assert.rejects(
+      h.post(previous, "events", makeControlEventCommand(legBUpper)),
+      (err) => err.code === "trigger_source_error",
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 0);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+    assert.equal(s.voiceApiSource.category, "unknown");
+    assert.equal(s.voiceApiSource.previousSessionMatch, null);
+    assertNoF5UuidSecrets(s.voiceApiSource);
+  }
+});
+
+test("F5 (Round 9): preserves same-call UUID casing, multi-leg/omitted controls, non-UUID opaque legs, and F7 positive evidence", async (t) => {
+  const legAUpper = f5aLegA.toUpperCase();
+  const legBUpper = f5aLegB.toUpperCase();
+  const legCUpper = f5aLegC.toUpperCase();
+  const legDUpper = f5aLegD.toUpperCase();
+
+  // 1. Same-call UUID casing, multi-leg, omitted/null, and same-channel re-admission
+  {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+    });
+    assert.equal(
+      (await h.post(current, "events", makeControlEventCommand(legBUpper)))
+        .statusCode,
+      201,
+    );
+    assert.equal(
+      (await h.post(current, "events", makeControlEventCommand(f5aLegD)))
+        .statusCode,
+      201,
+    );
+    assert.equal(
+      (await h.post(current, "events", makeControlEventCommand(legDUpper)))
+        .statusCode,
+      201,
+    );
+    assert.equal(
+      (await h.post(current, "events", makeControlEventCommand(undefined)))
+        .statusCode,
+      201,
+    );
+    assert.equal(
+      (await h.post(current, "events", makeControlEventCommand(null)))
+        .statusCode,
+      201,
+    );
+    assert.equal(
+      (
+        await h.post(
+          current,
+          "pbx-recorded-disclosure",
+          schemaShapedDisclosure("current-leg", legBUpper),
+        )
+      ).statusCode,
+      201,
+    );
+    assert.equal(
+      (
+        await h.post(
+          current,
+          "pbx-recording-events",
+          makeSpeechConsentPayload(legBUpper),
+        )
+      ).statusCode,
+      201,
+    );
+    assert.equal(
+      (
+        await h.post(
+          current,
+          "recording-events",
+          schemaShapedClosure({ brandId: f5aBrand1, legId: legBUpper }),
+        )
+      ).statusCode,
+      201,
+    );
+    assert.equal(
+      (
+        await h.send(
+          "recording-confirmation-evidence/query",
+          makeRecordingQueryBody(f5aBrand1, legBUpper),
+        )
+      ).statusCode,
+      201,
+    );
+    assert.equal(h.stats().forwarded, 9);
+    assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 0 });
+  }
+  {
+    let count = 0;
+    const h = await runBindingIntegrityScenario(t, {
+      admitReply: () => ({
+        sessionId: current,
+        brandId: f5aBrand1,
+        carrierLegId: count++ === 0 ? f5aLegB : legBUpper,
+      }),
+    });
+    h.stasis();
+    h.bridge();
+    await h.admit("current-leg");
+    await h.admit("current-leg");
+    assert.equal(
+      (await h.post(current, "events", makeControlEventCommand(f5aLegB)))
+        .statusCode,
+      201,
+    );
+    assert.equal(h.stats().forwarded, 1);
+    assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 0 });
+  }
+
+  // 2. Non-UUID opaque legs & malformed UUID-like strings remain exact
+  {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: (req) => ({
+        sessionId: req.providerCallId === "old-leg" ? previous : current,
+        brandId: f5aBrand1,
+        carrierLegId:
+          req.providerCallId === "old-leg" ? "opaque-leg-a" : "opaque-leg-b",
+      }),
+    });
+    for (const nonMatch of [
+      "OPAQUE-LEG-A",
+      `{${f5aLegA}`,
+      f5aLegA.replace("-", "--"),
+      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa-aa",
+    ]) {
+      assert.equal(
+        (await h.post(current, "events", makeControlEventCommand(nonMatch)))
+          .statusCode,
+        201,
+        nonMatch,
+      );
+    }
+    await assert.rejects(
+      h.post(current, "events", makeControlEventCommand("opaque-leg-a")),
+      (err) => err.code === "trigger_source_error",
+    );
+    await assert.rejects(
+      h.post(
+        current,
+        "pbx-recording-events",
+        makeSpeechConsentPayload("OPAQUE-LEG-B"),
+      ),
+      (err) => err.code === "trigger_source_error",
+    );
+    assert.equal(h.stats().forwarded, 4);
+    assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 2 });
+    assertNoF5UuidSecrets(h.stats().voiceApiSource);
+  }
+  {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+    });
+    for (const malformed of [
+      `{${f5aLegA}`,
+      f5aLegA.replace("-", "--"),
+      "aaaaaaaaa-aaa-4aaa-8aaa-aaaaaaaaaaaa",
+    ]) {
+      assert.equal(
+        (await h.post(current, "events", makeControlEventCommand(malformed)))
+          .statusCode,
+        201,
+        malformed,
+      );
+    }
+    assert.equal(h.stats().forwarded, 3);
+    assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 0 });
+  }
+
+  // 3. F7 positive evidence preserved with UUID canonicalization
+  {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: (req) =>
+        req.providerCallId === "old-leg"
+          ? f5aAdmitReply(req)
+          : { sessionId: current, brandId: f5aBrand1, recordingEligible: false },
+    });
+    for (const leg of [legBUpper, legCUpper]) {
+      await assert.rejects(
+        h.send(
+          "recording-confirmation-evidence/query",
+          makeRecordingQueryBody(f5aBrand1, leg),
+        ),
+        (err) => err.code === "trigger_source_error",
+      );
+    }
+    const s = h.stats();
+    assert.equal(s.forwarded, 0);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 2 });
+    assert.equal(s.voiceApiSource.category, "unknown");
+    assert.equal(s.voiceApiSource.requestKind, "recording_confirmation_query");
+    assertNoF5UuidSecrets(s.voiceApiSource);
+  }
+  {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+    });
+    await assert.rejects(
+      h.send(
+        "recording-confirmation-evidence/query",
+        makeRecordingQueryBody(f5aBrand1, legAUpper),
+      ),
+      (err) => err.code === "trigger_source_error",
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 0);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+    assert.equal(s.voiceApiSource.category, "bound_other_session");
+    assert.equal(s.voiceApiSource.sameSessionVerifiable, true);
+    assert.equal(s.voiceApiSource.sameSession, false);
+    assert.equal(s.voiceApiSource.previousSessionMatch, true);
+    assertNoF5UuidSecrets(s.voiceApiSource);
+  }
+});

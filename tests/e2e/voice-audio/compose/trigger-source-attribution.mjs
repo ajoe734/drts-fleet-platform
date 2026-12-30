@@ -23,8 +23,10 @@
 // omitted `carrier_leg_id`, without comparing SIP Call-ID to recording
 // `scope.callId`, and `carrierChannelId` contradictions on PBX routes),
 // normalize trailing empty route segments to stay aligned with
-// `call-source.mjs`, and reject cross-call reuse of the preceding call's
-// bound session or carrier leg.
+// `call-source.mjs`, canonicalize UUID-shaped `carrier_leg_id` values to
+// lowercase dashed form before hashing (leaving non-UUID opaque leg IDs
+// exact), and reject cross-call reuse of the preceding call's bound session
+// or carrier leg.
 
 export const VOICE_API_SOURCE_CATEGORIES = Object.freeze([
   "bound_other_session",
@@ -136,6 +138,38 @@ function relativeMs(nowMs, earlierMs) {
 
 function nonEmptyString(value) {
   return typeof value === "string" && value.length > 0;
+}
+
+const UUID_WRAPPER = /^[ \t\n\r\f\v]*(\{)?([0-9a-fA-F-]+)(\})?[ \t\n\r\f\v]*$/u;
+const UUID_HEX_PAIRS = /^(?:[0-9a-fA-F]{2}-?){15}[0-9a-fA-F]{2}$/u;
+
+function canonicalizeCarrierLegId(value) {
+  if (!nonEmptyString(value)) return value;
+  const wrapped = UUID_WRAPPER.exec(value);
+  if (!wrapped) return value;
+  const [, openBrace, body, closeBrace] = wrapped;
+  if (Boolean(openBrace) !== Boolean(closeBrace)) return value;
+  if (body.length < 32 || body.length > 47 || !UUID_HEX_PAIRS.test(body)) {
+    return value;
+  }
+  const hex = body.replace(/-/gu, "").toLowerCase();
+  return (
+    hex.slice(0, 8) +
+    "-" +
+    hex.slice(8, 12) +
+    "-" +
+    hex.slice(12, 16) +
+    "-" +
+    hex.slice(16, 20) +
+    "-" +
+    hex.slice(20)
+  );
+}
+
+function hashCarrierLeg(hashId, value) {
+  return diagnostic(() =>
+    hashId("carrier_leg", canonicalizeCarrierLegId(value)),
+  );
 }
 
 function isObjectLike(value) {
@@ -317,9 +351,7 @@ function inspectSessionBody(
       if (!nonEmptyString(parsed.value.legId)) {
         bodyOk = false;
       } else {
-        const legKey = diagnostic(() =>
-          hashId("carrier_leg", parsed.value.legId),
-        );
+        const legKey = hashCarrierLeg(hashId, parsed.value.legId);
         if (
           !legKey ||
           matchesPriorCarrierLeg(parsed.value.legId) ||
@@ -428,9 +460,7 @@ function inspectSessionBody(
         if (!nonEmptyString(payload.callerLegId)) {
           bodyOk = false;
         } else {
-          const legKey = diagnostic(() =>
-            hashId("carrier_leg", payload.callerLegId),
-          );
+          const legKey = hashCarrierLeg(hashId, payload.callerLegId);
           if (
             !legKey ||
             (boundCarrierLeg && legKey !== boundCarrierLeg) ||
@@ -502,9 +532,7 @@ function inspectSessionBody(
           if (!nonEmptyString(container.legId)) {
             bodyOk = false;
           } else {
-            const legKey = diagnostic(() =>
-              hashId("carrier_leg", container.legId),
-            );
+            const legKey = hashCarrierLeg(hashId, container.legId);
             if (
               !legKey ||
               (boundCarrierLeg && legKey !== boundCarrierLeg) ||
@@ -591,9 +619,7 @@ function inspectSessionBody(
           if (!nonEmptyString(container.carrierLegId)) {
             bodyOk = false;
           } else {
-            const legKey = diagnostic(() =>
-              hashId("carrier_leg", container.carrierLegId),
-            );
+            const legKey = hashCarrierLeg(hashId, container.carrierLegId);
             if (
               !legKey ||
               (boundCarrierLeg && legKey !== boundCarrierLeg) ||
@@ -803,11 +829,8 @@ export function trackTriggerSource(
   function matchesPriorCarrierLeg(rawCarrierLegId) {
     const prev = priorEntry?.known;
     if (!prev?.carrierLeg || !nonEmptyString(rawCarrierLegId)) return false;
-    return (
-      diagnostic(
-        () => prev.hashId("carrier_leg", rawCarrierLegId) === prev.carrierLeg,
-      ) === true
-    );
+    const legKey = hashCarrierLeg(prev.hashId, rawCarrierLegId);
+    return legKey !== undefined && legKey === prev.carrierLeg;
   }
 
   function matchesOtherChannelCarrierLeg(legKey) {
@@ -936,9 +959,7 @@ export function trackTriggerSource(
             admissionData.carrier_leg_id !== undefined
           ) {
             carrierLeg = nonEmptyString(admissionData.carrier_leg_id)
-              ? (diagnostic(() =>
-                  hashId("carrier_leg", admissionData.carrier_leg_id),
-                ) ?? null)
+              ? (hashCarrierLeg(hashId, admissionData.carrier_leg_id) ?? null)
               : null;
           }
           let brand;
@@ -1116,7 +1137,7 @@ export function trackTriggerSource(
         const hasValidScope =
           nonEmptyString(queryLegId) && nonEmptyString(queryBrandId);
         const legKey = hasValidScope
-          ? diagnostic(() => hashId("carrier_leg", queryLegId))
+          ? hashCarrierLeg(hashId, queryLegId)
           : undefined;
         const brandKey = hasValidScope
           ? diagnostic(() => hashId("brand", queryBrandId))
@@ -1129,12 +1150,13 @@ export function trackTriggerSource(
           carrierObserved && bound
             ? [...admitted].some(([k, b]) => k !== carrier && b.session === bound)
             : false;
-        const matchedPriorLeg =
+        const priorLegKey =
           prior?.carrierLeg && hasValidScope
-            ? diagnostic(
-                () =>
-                  prior.hashId("carrier_leg", queryLegId) === prior.carrierLeg,
-              )
+            ? hashCarrierLeg(prior.hashId, queryLegId)
+            : undefined;
+        const matchedPriorLeg =
+          priorLegKey !== undefined
+            ? priorLegKey === prior.carrierLeg
             : undefined;
         const priorBrandConflict =
           matchedPriorLeg === true &&
