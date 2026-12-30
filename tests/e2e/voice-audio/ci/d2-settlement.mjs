@@ -31,6 +31,7 @@ const controlShape = shape({
   pricingSha256: hash,
   holdUsdMicros: positive,
   budgetReservation: controlledArtifact,
+  costReceipt: supplied,
   request: supplied,
   preflight: supplied,
   uploadControl: supplied,
@@ -114,9 +115,8 @@ function reservation({ runId, attempt, candidateSha, holdUsdMicros }) {
 
 // Recheck the protected pre-execution snapshot at its original clock. The
 // workflow's public preflight summary cannot supply any of these inputs.
-function checkApproval(control, bundle, artifacts) {
+function checkApproval(control, approved, bundle, artifacts) {
   const { request, preflight, uploadControl } = control;
-  const approved = preflightApprovedD2(request, preflight);
   const { approval, environment, hosted } = preflight;
   need(
     approved.ok &&
@@ -214,13 +214,17 @@ function checkCase(row, record, artifacts) {
     );
     return;
   }
-  const { usage, provider } = execution.observed;
+  const { usage, provider, tools, media } = execution.observed;
   need(row.attemptIdHash === execution.correlation.attemptIdHash);
   // Failed and cancelled calls need the same connection coverage as passes.
   // A reconnect is a different charge even when both calls have identical totals.
   const sessions = new Set(
     provider?.events.map((event) => event.sessionIdHash),
   );
+  for (const tool of tools ?? [])
+    need(sessions.has(tool.providerSessionIdHash));
+  if (media?.assistantOutput)
+    need(sessions.has(media.assistantOutput.providerSessionIdHash));
   need(
     sessions.size === usage.providerSessions &&
       sessions.size === row.connections.length,
@@ -247,8 +251,8 @@ function checkCase(row, record, artifacts) {
 
 // The independently pinned final bill is separate from the bundle and from
 // the v1 receipt. It names the published run digest, avoiding a circular pin.
-function readCosts(control, costReceipt, bytes) {
-  verifyArtifactBytes(costReceipt, bytes);
+function readCosts(control, bytes) {
+  verifyArtifactBytes(control.costReceipt, bytes);
   const raw = Buffer.from(bytes);
   const bill = JSON.parse(raw.toString("utf8"));
   const { cases, billedUsdMicros } = bill;
@@ -269,6 +273,16 @@ function readCosts(control, costReceipt, bytes) {
   return bill;
 }
 
+// One incomplete source must not hide an overrun reported by another.
+// An absent reading is never eligible for settlement, even at zero.
+function reading(read) {
+  try {
+    return read();
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Compare private, independently obtained snapshots after teardown. This
  * function never writes a ledger, generates a pin, or releases a reservation.
@@ -284,8 +298,8 @@ export async function verifyD2Settlement(control, evidence, pin) {
     conclusion(control.uploadControl.conclusion, "conclusion");
     originalConclusion = control.uploadControl.conclusion;
     const locked = structuredClone(control);
-    const { costReceipt, ...context } = locked;
-    controlShape(context, "control");
+    const approved = preflightApprovedD2(locked.request, locked.preflight);
+    if (approved.ok) hold = Math.max(hold, approved.holdUsdMicros);
     const {
       run,
       job,
@@ -298,38 +312,48 @@ export async function verifyD2Settlement(control, evidence, pin) {
     } = structuredClone(evidence);
     const independent = structuredClone(pin);
     const { uploadControl } = locked;
-    const { bundle } = source;
+    const bundle = source?.bundle;
+    const bill = reading(() => readCosts(locked, costBytes));
+    const summary = reading(() => validateBundle(bundle, uploadControl.pins));
+    const total = reading(() => {
+      list(chargeShape, 1)(bill.cases, "charges");
+      const cost = bill.cases.reduce((sum, row) => sum + caseCost(row), 0);
+      nat(cost, "total");
+      return cost;
+    });
+    reported = Math.max(
+      summary?.billedUsdMicros ?? 0,
+      bill?.billedUsdMicros ?? 0,
+      total ?? 0,
+      Number.isSafeInteger(record?.settledUsdMicros)
+        ? record.settledUsdMicros
+        : 0,
+    );
 
+    reason = "cost_receipt_unverified";
+    need(locked.costReceipt);
+    reason = "invalid_control";
+    controlShape(locked, "control");
     reason = "github_mismatch";
     need(githubMatches(locked, run, job));
     reason = "approval_mismatch";
-    checkApproval(locked, bundle, artifacts);
+    checkApproval(locked, approved, bundle, artifacts);
 
     reason = "usage_unverified";
-    const summary = validateBundle(bundle, uploadControl.pins);
-    reported = summary.billedUsdMicros;
     need(
-      summary.evidenceClass === LIVE &&
-        summary.runSha256 === uploadControl.runSha256,
-    );
-    reason = "cost_receipt_unverified";
-    const bill = readCosts(locked, costReceipt, costBytes);
-    reported = Math.max(reported, bill.billedUsdMicros);
-    reason = "charges_unverified";
-    list(chargeShape, 1)(bill.cases, "charges");
-    const total = bill.cases.reduce((sum, row) => sum + caseCost(row), 0);
-    nat(total, "total");
-    reported = Math.max(reported, total);
-    need(bill.cases.length === bundle.cases.length);
-    for (const [i, row] of bill.cases.entries())
-      checkCase(row, bundle.cases[i], artifacts);
-    need(total === bill.billedUsdMicros && total === summary.billedUsdMicros);
-    reason = "usage_unverified";
-    need(
-      !summary.casesWithUnverifiedUsage &&
+      summary?.evidenceClass === LIVE &&
+        summary.runSha256 === uploadControl.runSha256 &&
+        summary.casesWithUnverifiedUsage === 0 &&
         summary.budgetVerified &&
         !summary.budgetExceeded,
     );
+    reason = "cost_receipt_unverified";
+    need(bill);
+    reason = "charges_unverified";
+    need(total !== null && bill.cases.length === bundle.cases.length);
+    for (const [i, row] of bill.cases.entries())
+      checkCase(row, bundle.cases[i], artifacts);
+    need(total === bill.billedUsdMicros && total === summary.billedUsdMicros);
     reason = "zero_unverified";
     need(
       total === 0
@@ -340,7 +364,6 @@ export async function verifyD2Settlement(control, evidence, pin) {
 
     reason = "record_mismatch";
     nat(record.settledUsdMicros, "settled");
-    reported = Math.max(reported, record.settledUsdMicros);
     const settlement = { ...reservation(locked), settledUsdMicros: total };
     const { settlementReceipt, ...fields } = record;
     const expected = manifestBytes(settlement);
