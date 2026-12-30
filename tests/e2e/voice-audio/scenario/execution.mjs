@@ -1,4 +1,8 @@
 import {
+  CANCELLATION_READBACK,
+  SCENARIO_REASONS,
+} from "./scenario-segments.mjs";
+import {
   REJECTIONS,
   applyEvent,
   beginWait,
@@ -26,6 +30,20 @@ function* instructions(steps) {
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
     const { modality, event_ref: eventRef } = step;
+    if (step.release === CANCELLATION_READBACK) {
+      // The question clip is out. The answer waits for the offer it led to,
+      // with a fee that the formal API reported, and then for its readback.
+      const offered = yield {
+        step,
+        target: { type: "proposal_presented", effect: "cancel_booking" },
+      };
+      if (!offered.playbackGeneration)
+        return { step, reason: "missing_playback_generation" };
+      if (!Number.isSafeInteger(offered.feeMinor) || offered.feeMinor < 0)
+        return { step, reason: "fee_not_measured" };
+      yield { step, readback: offered, directReply: true, heardInFull: true };
+      continue;
+    }
     if (step.media) {
       // A clarification can change the assistant clip, but it cannot renew
       // the proposal or release an unbound confirmation (VA-C10).
@@ -79,6 +97,13 @@ function* instructions(steps) {
   }
 }
 
+// Two lines of one turn differ only in their role, so diagnostics name it.
+const turnOf = ({ step, turn_id, role }) => ({
+  step,
+  turn_id,
+  ...(role && { role }),
+});
+
 function matchesAudio(audio, pending, call) {
   const { step, eventRef, readback } = pending;
   const { playbackGeneration, playbackIdHash, atMs } = audio;
@@ -99,6 +124,7 @@ function matchesAudio(audio, pending, call) {
   }
   if (audio.phase !== "completed") return false;
   if (!readback) return true;
+  if (pending.heardInFull && audio.readbackHeard !== true) return false;
   return (
     (!pending.directReply || playbackIdHash === readback.playbackIdHash) &&
     playbackGeneration === readback.playbackGeneration &&
@@ -111,9 +137,11 @@ function matchesAudio(audio, pending, call) {
  * Run one case against an in-process observation source. The clock, source
  * and command receiver use synchronous callbacks (see execution.md). Resolves
  * with step diagnostics only, never a verdict about a call or business result.
+ * `scenario` picks the call of a case that describes more than one.
  */
 export async function executeCase({
   caseId,
+  scenario,
   playbackIndex,
   callIdHash,
   source,
@@ -122,13 +150,14 @@ export async function executeCase({
   send,
   signal,
 }) {
-  const plan = compileCase(caseId, playbackIndex);
+  const plan = compileCase(caseId, playbackIndex, { scenario });
   const commands = [];
   const rejections = [];
   const mediaWaits = [];
   let state = createTimelineState();
   const result = (reason, gaps) => ({
     case_id: caseId,
+    ...(scenario !== undefined && { scenario }),
     reason,
     gaps,
     commands,
@@ -136,10 +165,19 @@ export async function executeCase({
     mediaWaits,
     state,
   });
-  if (plan.gaps.length) return result("missing_material", plan.gaps);
+  if (plan.gaps.length) {
+    const [{ reason }] = plan.gaps;
+    const unusable = Object.values(SCENARIO_REASONS).includes(reason);
+    return result(unusable ? reason : "missing_material", plan.gaps);
+  }
   if (signal?.aborted) return result("cancelled", []);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)
     throw new TypeError("A positive bounded timeoutMs is required");
+  // The source knows which call it dials. Two different calls never mix.
+  if (source.scenario !== scenario)
+    return result(SCENARIO_REASONS.MISMATCH, [
+      { reason: SCENARIO_REASONS.MISMATCH },
+    ]);
 
   const cursor = instructions(plan.steps);
   const retired = new Set();
@@ -175,7 +213,7 @@ export async function executeCase({
   function stopWaiting(reason) {
     const { step, mediaWait } = pending;
     const gaps = mediaWait
-      ? [{ reason, step: step.step, turn_id: step.turn_id }]
+      ? [{ reason, ...turnOf(step) }]
       : runTimeline([], state).gaps;
     finish(reason, gaps);
   }
@@ -191,15 +229,23 @@ export async function executeCase({
     cancelAlarm();
     const { value, done: complete } = cursor.next(event);
     if (complete) {
-      if (value)
-        finish(value.reason, [
-          {
+      if (value) {
+        // Each call of a case reports every event it did not observe itself.
+        const later =
+          scenario === undefined
+            ? []
+            : plan.steps
+                .slice(plan.steps.indexOf(value.step) + 1)
+                .filter((step) => step.event_ref);
+        finish(
+          value.reason,
+          [value.step, ...later].map((step) => ({
             reason: value.reason,
-            step: value.step.step,
-            event_ref: value.step.event_ref,
-          },
-        ]);
-      else finish("steps_complete");
+            step: step.step,
+            event_ref: step.event_ref,
+          })),
+        );
+      } else finish("steps_complete");
       return;
     }
     pending = value;
@@ -219,8 +265,7 @@ export async function executeCase({
       );
     } else {
       pending.mediaWait = {
-        step: step.step,
-        turn_id: step.turn_id,
+        ...turnOf(step),
         startedAtMs: state.atMs,
         deadlineMs: pending.deadlineMs,
         lastObserved: null,
@@ -409,6 +454,9 @@ export async function executeCase({
         playback: onClock(playback),
         end: onClock(() => stopWaiting("missing_event")),
         error: onClock(() => finish("source_error")),
+        // Lets the source refuse a clip once this run has stopped, even
+        // before the subscription ends.
+        running: () => !stopped,
       });
     }
     if (settled) {

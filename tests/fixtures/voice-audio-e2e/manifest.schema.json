@@ -221,6 +221,29 @@
           "type": "string",
           "pattern": "^utt_[a-z][0-9]{2}_[0-9]{2}$"
         },
+        "segment": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scenario", "role"],
+          "properties": {
+            "scenario": {
+              "enum": [
+                "inside_free_window",
+                "late_cancel_brand_b",
+                "not_entrance",
+                "separate_rear_entrance_case"
+              ]
+            },
+            "role": {
+              "enum": [
+                "fee_question_no_commit",
+                "after_verified_playout",
+                "caller",
+                "separate_rear_entrance_case"
+              ]
+            }
+          }
+        },
         "speaker_id": {
           "type": "string",
           "pattern": "^spk_[a-f0-9]{32}$"

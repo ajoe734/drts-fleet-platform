@@ -945,6 +945,98 @@ export const ttsSeeds = Object.freeze(
         "d05071cf0c5f0d03db6cf85b510a769800d593ee5be1797587fb491c0498fe6e",
       semanticTags: ["pickup_clue"],
     },
+    // Each of these six is one part of a turn that holds two lines. `role`
+    // names that part in `callerSegments` below.
+    {
+      name: "b05-free-fee-question",
+      caseId: "VA-B05",
+      turnId: "utt_b05_01",
+      role: "fee_question_no_commit",
+      source: "cases_86",
+      kokoroVoice: 78,
+      inputSha256:
+        "6f60af540b636802ecfc4c09def614a324415606354bc380ca62c2adfb317ee4",
+      wavSha256:
+        "037ac801b94d2b785da935a32053fd6b3a925bdb5a3463ac4a0cb59d2b850b12",
+      pcmuSha256:
+        "319594cbcb20204572ff22ba9536cf51419155df8ec892b7ea0cc237cf6e56e6",
+      semanticTags: [],
+    },
+    {
+      name: "b05-free-confirm",
+      caseId: "VA-B05",
+      turnId: "utt_b05_01",
+      role: "after_verified_playout",
+      source: "cases_86",
+      kokoroVoice: 78,
+      inputSha256:
+        "32eb7c5f756dc2bc29a060ab688ce237ec9696380cf8691ddab32046fe97bb4e",
+      wavSha256:
+        "e7ce65ff0d5fbdbf08410c6b66a9c91b25686f45a36f6c2e7229645db4b0f9b3",
+      pcmuSha256:
+        "12f954f69ab2cd03a310a57fa63a4cce2bdfc3d2b10682fdb34f6e7b4f984b6b",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "b05-late-fee-question",
+      caseId: "VA-B05",
+      turnId: "utt_b05_02",
+      role: "fee_question_no_commit",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "aa6caabe9a88afb8105b1fd55a4c36a361ae10acf0bfe8053184a40b50e5b6a7",
+      wavSha256:
+        "b1ca12b62970048def7370960fa80e2d0f5c46d318d8043728bcca80587ea0cd",
+      pcmuSha256:
+        "394b39a4956984615525698b63d8207f2ae5f1bffccaa13c37ea8155cb7cdb57",
+      semanticTags: [],
+    },
+    {
+      name: "b05-late-confirm",
+      caseId: "VA-B05",
+      turnId: "utt_b05_02",
+      role: "after_verified_playout",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "32eb7c5f756dc2bc29a060ab688ce237ec9696380cf8691ddab32046fe97bb4e",
+      wavSha256:
+        "f675d1d7a08dbb7e32f94e1ec29ccf8585605c75f23204f212aca4117c908995",
+      pcmuSha256:
+        "f0e4a3846346dc3442b4196a5216bb83790398044a52389d6f996fc7722ddc99",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "g03-main",
+      caseId: "VA-G03",
+      turnId: "utt_g03_01",
+      role: "caller",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "3cb1e6d84461046e6f28863b13f7554008f6fef5d24299c981890754a9a026eb",
+      wavSha256:
+        "bc72c2339057d024a88e77efa2abb93c8e798fbaa69cb32824742556fa56b609",
+      pcmuSha256:
+        "eb8c565c7460adf1c88997a4db7dd5b5ed37c0a4bbd2bbc669de267f4e27b7c6",
+      semanticTags: ["pickup_clue", "negation", "correction"],
+    },
+    {
+      name: "g03-rear-entrance",
+      caseId: "VA-G03",
+      turnId: "utt_g03_01",
+      role: "separate_rear_entrance_case",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "914eecb9a109d9b8411ff4c22d367e09f0f5523b53ff8332ca50f827dc2e0d3f",
+      wavSha256:
+        "a3210216a3c21af6904703ebf50646e16bca43676ac09e6fd671806b2446174c",
+      pcmuSha256:
+        "19f4cdb1efff1fa1c79fa99b9fe42a0d8cd7cd745b6bbf0b22a5a970e6b80db3",
+      semanticTags: ["pickup_clue", "negation", "correction"],
+    },
   ].map(Object.freeze),
 );
 
@@ -1169,6 +1261,8 @@ export const callerLines = Object.freeze(
       caseId: "VA-B05",
       turnId: "utt_b05_03",
       step: 3,
+      // The third call of the case; `callerSegments` holds the first two.
+      scenario: "waiver",
       start: 12,
       end: 24,
       before: "（場次 C：具豁免條件）",
@@ -1350,12 +1444,112 @@ export const callerLines = Object.freeze(
   ].map(Object.freeze),
 );
 
+// Turns whose script holds two lines that must not be one recording. Each row is
+// one line, fixed the same way as above, plus its role in the turn and the
+// scenario of the case it belongs to. In B05 the second line answers a readback
+// that has to be heard first. In G03 the second line is another call.
+export const callerSegments = Object.freeze(
+  [
+    {
+      caseId: "VA-B05",
+      turnId: "utt_b05_01",
+      step: 1,
+      scenario: "inside_free_window",
+      role: "fee_question_no_commit",
+      start: 12,
+      end: 22,
+      before: "（場次 A：免費視窗內）",
+      after: "確認取消。",
+      scriptSha256:
+        "ef9ee224e978193e42db487208f47bdebcc3c67b09827b19ee462bb509a4ff2b",
+      spokenSha256:
+        "6f60af540b636802ecfc4c09def614a324415606354bc380ca62c2adfb317ee4",
+    },
+    {
+      caseId: "VA-B05",
+      turnId: "utt_b05_01",
+      step: 1,
+      scenario: "inside_free_window",
+      role: "after_verified_playout",
+      start: 22,
+      end: 27,
+      before: "（場次 A：免費視窗內）取消這張單會收費嗎？",
+      after: "",
+      scriptSha256:
+        "ef9ee224e978193e42db487208f47bdebcc3c67b09827b19ee462bb509a4ff2b",
+      spokenSha256:
+        "32eb7c5f756dc2bc29a060ab688ce237ec9696380cf8691ddab32046fe97bb4e",
+    },
+    {
+      caseId: "VA-B05",
+      turnId: "utt_b05_02",
+      step: 2,
+      scenario: "late_cancel_brand_b",
+      role: "fee_question_no_commit",
+      start: 16,
+      end: 26,
+      before: "（場次 B：品牌 B 逾時取消）",
+      after: "確認取消。",
+      scriptSha256:
+        "a02fb9f6f71183a423dadd3473d39cf888e515db746b778d44809cd6f96c1bf5",
+      spokenSha256:
+        "aa6caabe9a88afb8105b1fd55a4c36a361ae10acf0bfe8053184a40b50e5b6a7",
+    },
+    {
+      caseId: "VA-B05",
+      turnId: "utt_b05_02",
+      step: 2,
+      scenario: "late_cancel_brand_b",
+      role: "after_verified_playout",
+      start: 26,
+      end: 31,
+      before: "（場次 B：品牌 B 逾時取消）取消這張單要收多少？",
+      after: "",
+      scriptSha256:
+        "a02fb9f6f71183a423dadd3473d39cf888e515db746b778d44809cd6f96c1bf5",
+      spokenSha256:
+        "32eb7c5f756dc2bc29a060ab688ce237ec9696380cf8691ddab32046fe97bb4e",
+    },
+    {
+      caseId: "VA-G03",
+      turnId: "utt_g03_01",
+      step: 1,
+      scenario: "not_entrance",
+      role: "caller",
+      start: 0,
+      end: 21,
+      before: "",
+      after: "（另測：不是前門，改後門巷口）",
+      scriptSha256:
+        "e3e8c65a99a7891aedd21f7799018e39e4725e14508940a28d9c08f0b783161d",
+      spokenSha256:
+        "3cb1e6d84461046e6f28863b13f7554008f6fef5d24299c981890754a9a026eb",
+    },
+    {
+      caseId: "VA-G03",
+      turnId: "utt_g03_01",
+      step: 1,
+      scenario: "separate_rear_entrance_case",
+      role: "separate_rear_entrance_case",
+      start: 25,
+      end: 35,
+      before: "不是便當店門口喔，我在對面公車站後面那邊。（另測：",
+      after: "）",
+      scriptSha256:
+        "e3e8c65a99a7891aedd21f7799018e39e4725e14508940a28d9c08f0b783161d",
+      spokenSha256:
+        "914eecb9a109d9b8411ff4c22d367e09f0f5523b53ff8332ca50f827dc2e0d3f",
+    },
+  ].map(Object.freeze),
+);
+
 // What those lines depend on beyond their own words: the rest of the dialogue,
 // the language stratum, the session setup and the operations the case allows.
 // Review the lines again before changing a digest. A match says nothing about a
 // live call: queue state, readback and receipts still need their own evidence.
 const caseContexts = {
   "VA-B05": "b76121ea5a90ca6f641f66e142c31925e32628245864f44a5d6ae7fd12dda324",
+  "VA-G03": "b6d1821a56bc26247f45765ba6e8d25124da489beced0973c0160ca84422b99d",
   "VA-B06": "11a5a4695b018536481d4099b3e470932b8c50376260aa3df0bee5d65c4f1ff7",
   "VA-C06": "e6172ec8444157527ac459a61d77895e7bc2c70eee161a2ea8d49c0aab8de66d",
   "VA-C10": "cf5d45fbd9a510b96678fc73ce0807b035ef792eb98d23a06ab31b787e74c35e",
@@ -1394,6 +1588,53 @@ function contextDigest({ case_id, stratification, reproducible_inputs }) {
   );
 }
 
+// The one caller turn with this reference, or undefined.
+function callerTurn(sources, caseId, turnId) {
+  const matches = sources.filter(({ case_id }) => case_id === caseId);
+  const hasTurn = (turn) => turn.source_utterance_ref === turnId;
+  const turns = matches.flatMap(({ reproducible_inputs }) =>
+    reproducible_inputs.turns_or_steps.filter(hasTurn),
+  );
+  if (matches.length !== 1 || turns.length !== 1) return undefined;
+  const [item] = matches;
+  const [turn] = turns;
+  if (
+    turn.actor_or_layer !== "caller" ||
+    !["audio_speech", "audio_speech_barge_in"].includes(turn.modality)
+  )
+    return undefined;
+  const borrowed = sources.some(
+    (other) =>
+      other !== item && other.reproducible_inputs.turns_or_steps.some(hasTurn),
+  );
+  return { item, turn, borrowed };
+}
+
+// The words a row points at, or undefined unless everything it pins still holds.
+function pinnedWords({ start, end, ...row }, { item, turn, borrowed }) {
+  const script = turn.content_or_event;
+  const characters = Array.from(script);
+  if (
+    borrowed ||
+    row.caseId !== item.case_id ||
+    row.step !== turn.step ||
+    row.scriptSha256 !== digest(script) ||
+    contextDigest(item) !== caseContexts[item.case_id] ||
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < 0 ||
+    start >= end ||
+    end > characters.length ||
+    characters.slice(0, start).join("") !== row.before ||
+    characters.slice(end).join("") !== row.after
+  )
+    return undefined;
+  const spoken = characters.slice(start, end).join("");
+  return digest(spoken) === row.spokenSha256 && !/[（）()→]/u.test(spoken)
+    ? spoken
+    : undefined;
+}
+
 /**
  * The words the caller says in a turn, or undefined unless exactly one line is
  * settled for Mandarin speech. The options exist for tests.
@@ -1403,67 +1644,64 @@ export function callerScript(
   turnId,
   { sources = cases, lines = callerLines } = {},
 ) {
-  const matches = sources.filter(({ case_id }) => case_id === caseId);
-  const hasTurn = (turn) => turn.source_utterance_ref === turnId;
-  const turns = matches.flatMap(({ reproducible_inputs }) =>
-    reproducible_inputs.turns_or_steps.filter(hasTurn),
-  );
-  if (matches.length !== 1 || turns.length !== 1) return undefined;
-  const [item] = matches;
-  const [turn] = turns;
-  const script = turn.content_or_event;
-  if (
-    turn.actor_or_layer !== "caller" ||
-    !["audio_speech", "audio_speech_barge_in"].includes(turn.modality)
-  )
-    return undefined;
-
+  const found = callerTurn(sources, caseId, turnId);
+  if (!found) return undefined;
   const rows = lines.filter((line) => line.turnId === turnId);
-  if (!rows.length) {
-    // Taiwanese and mixed scripts need consented recordings, not Mandarin TTS.
-    return item.stratification?.language_stratum === "cmn_tw_mandarin" &&
-      !/[（）()→]/u.test(script)
-      ? script
-      : undefined;
+  if (rows.length) {
+    return rows.length === 1 ? pinnedWords(rows[0], found) : undefined;
   }
-  const [{ start, end, ...line }] = rows;
-  const characters = Array.from(script);
-  if (
-    rows.length !== 1 ||
-    line.caseId !== caseId ||
-    line.step !== turn.step ||
-    line.scriptSha256 !== digest(script) ||
-    contextDigest(item) !== caseContexts[caseId] ||
-    sources.some(
-      (other) =>
-        other !== item &&
-        other.reproducible_inputs.turns_or_steps.some(hasTurn),
-    ) ||
-    !Number.isSafeInteger(start) ||
-    !Number.isSafeInteger(end) ||
-    start < 0 ||
-    start >= end ||
-    end > characters.length ||
-    characters.slice(0, start).join("") !== line.before ||
-    characters.slice(end).join("") !== line.after
-  )
-    return undefined;
-  const spoken = characters.slice(start, end).join("");
-  return digest(spoken) === line.spokenSha256 && !/[（）()→]/u.test(spoken)
-    ? spoken
+  // Taiwanese and mixed scripts need consented recordings, not Mandarin TTS.
+  const { item, turn } = found;
+  return item.stratification?.language_stratum === "cmn_tw_mandarin" &&
+    !/[（）()→]/u.test(turn.content_or_event)
+    ? turn.content_or_event
     : undefined;
 }
 
-export function synthesisInput(source, caseId, turnId) {
-  // A line bound above has one source. No other audio may stand in for it.
-  if (
-    source !== "cases_86" &&
-    callerLines.some((line) => line.turnId === turnId)
-  )
+/**
+ * The words of one role in a turn that holds two lines. Every line of the turn
+ * must still hold, in order, and only stage cues may lie outside them: a turn
+ * that lost one of its rows gives no words at all. The options exist for tests.
+ */
+export function segmentScript(
+  caseId,
+  turnId,
+  role,
+  { sources = cases, segments = callerSegments } = {},
+) {
+  const found = callerTurn(sources, caseId, turnId);
+  const rows = segments.filter((segment) => segment.turnId === turnId);
+  if (!found || rows.length < 2) return undefined;
+  const words = new Map();
+  let cues = "";
+  let from = 0;
+  const characters = Array.from(found.turn.content_or_event);
+  for (const row of rows) {
+    const spoken = pinnedWords(row, found);
+    if (!spoken || words.has(row.role)) return undefined;
+    words.set(row.role, spoken);
+    cues += characters.slice(from, row.start).join("");
+    from = row.end;
+  }
+  cues += characters.slice(from).join("");
+  return cues.replace(/（[^（）]*）/gu, "") === ""
+    ? words.get(role)
+    : undefined;
+}
+
+export function synthesisInput(source, caseId, turnId, role) {
+  const ofTurn = (row) => row.turnId === turnId;
+  const split = callerSegments.some(ofTurn);
+  // Lines bound above have one source. No other audio may stand in for them.
+  if (source !== "cases_86" && (split || callerLines.some(ofTurn)))
     return undefined;
+  // A turn with two lines needs the role, and no other turn has one.
+  if (split !== (role !== undefined)) return undefined;
   switch (source) {
     case "cases_86":
-      return callerScript(caseId, turnId);
+      return split
+        ? segmentScript(caseId, turnId, role)
+        : callerScript(caseId, turnId);
     case "voice_d2_live_provider_3752":
       if (caseId === "VA-R05" && turnId === "utt_r05_01") {
         return SYNTHETIC_UTTERANCES[caseId].barge_in_text;
