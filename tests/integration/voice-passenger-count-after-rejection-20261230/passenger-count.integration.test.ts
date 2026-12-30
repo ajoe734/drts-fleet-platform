@@ -280,13 +280,23 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
             status: "invalidated",
             proposalVersion: 1,
           });
-          expect(await h.repository.findProposalByRef(next)).toMatchObject({
+          const revised = await h.repository.findProposalByRef(next);
+          expect(revised).toMatchObject({
             intentId: prior!.intentId,
             proposalVersion: 2,
             locationEvidenceRefs: prior!.locationEvidenceRefs,
             payload: { passengerCount: 2, timing: prior!.payload.timing },
           });
-          expect(await present(next, 2)).not.toBe(confirmation);
+          const nextConfirmation = await present(next, 2);
+          expect(nextConfirmation).not.toBe(confirmation);
+          expect(
+            await h.repository.findActiveSessionConfirmation(sid),
+          ).toMatchObject({
+            confirmationId: nextConfirmation,
+            proposalId: revised!.proposalId,
+            state: "awaiting_answer",
+            consumedCommandId: null,
+          });
           expect(await h.repository.listSessionIntents(sid)).toHaveLength(1);
           expect(
             (

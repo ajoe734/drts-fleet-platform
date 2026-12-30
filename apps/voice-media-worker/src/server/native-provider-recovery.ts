@@ -1086,7 +1086,9 @@ class NativeTasks {
     if (call.name === "present_confirmation" && result.outcome === "ok") {
       this.bookingReadback =
         result.tool === call.name &&
+        !result.error_code &&
         result.correlation_ref === executionRef &&
+        (effect == null || effect === "create_booking") &&
         proposal_ref === call.args.proposal_ref &&
         this.bookingDrafts.has(proposal_ref) &&
         validRef(confirmation_id)
@@ -1220,6 +1222,7 @@ class NativeTasks {
     if (
       call.name === "prepare_booking" &&
       !task_ref.startsWith("task_rebook_") &&
+      !proposal_ref.startsWith("prop_new_rebook_") &&
       result.data.booking_ref == null &&
       result.data.replacement_summary == null
     )
@@ -1324,7 +1327,7 @@ class NativeTasks {
       return false;
     const previous = this.bookingDrafts.get(ref);
     return (
-      previous &&
+      !!previous &&
       previous.passenger_count !== args.passenger_count &&
       isDeepStrictEqual(
         {
