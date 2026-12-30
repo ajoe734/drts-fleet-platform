@@ -258,7 +258,7 @@ export async function runFailover(ctx) {
     }
     const facts = (summary[role] = { entity, version: info.system.version });
     cleanups.push(() => {
-      facts.ariEvents = events.map(e => e.type);
+      facts.ariEvents = events.map((e) => e.type);
       facts.gaps = gaps;
     });
     return {
