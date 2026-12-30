@@ -33,6 +33,10 @@
 取原文，對照 [來源](../../../fixtures/voice-audio-e2e/sources.mjs) 和 [清單](../../../fixtures/voice-audio-e2e/manifest.json)。
 原件人聲與場次留在 `usage.direct`。新合成依同一案已保留的 Kokoro 聲線選擇，C03 兩輪統一用 68，
 沒有同案 Kokoro 對照的 G04 採 G01 首輪聽對「叫車」的 93。不同聲線、場次、分支或錄音不能共用分數。
+保留原登錄者的場次與聲線對照，依 [seed.mjs](../../../fixtures/voice-audio-e2e/seed.mjs)
+以合成版本區分場次，以版本加聲線區分說話者。11 份 eSpeak 現檔屬 `rec_b5bff888…`，
+新錄音沿用既有 Kokoro 版本 `rec_81112b8c…`。68 參照 B01、B02、C02 次輪與 C12，
+52、3、63 分別參照 B03 次輪、G05 次輪和 L01 第三輪。新試錄不改寫任何舊身分。
 
 | 回合       |  新人聲 | 使用條件及要重測的失誤                                                                                                                                                      |
 | ---------- | ------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -63,6 +67,59 @@ Paraformer、SenseVoice 各至少 8/11。短句整句相同，長句逐字核對
 門牌值讀對但寫成中文數字仍不合格。`literal_counts` 只診斷兩處「示例」、原寫法門牌與「訂」，
 不改分數。`closest_new_take` 用正式排序只比較新錄音，可能仍是拒收。
 只有 `eligible_new_takes` 能交給統一登錄者複驗。
+
+## 本次量測與接回結論
+
+**12 段逐一拒收，沒有新檔可登錄。** 13 份現檔重聽後有 286 格與舊紀錄相同
+（`E/registered-comparison.json`）。除 G01 首輪為 10/11、11/11 外，其餘每份都是 0/11、0/11。
+舊試驗會在無法達標時停止，例如 C03 第二輪舊候選 123 份只跑了 Paraformer 492 格，
+僅 1 格寫出「訂」，沒有一格整句正確。這次所有原件與新檔都跑完 22 格，共 880 格。
+
+下表列正式排序的每段最佳新錄音。分數依序為 Paraformer、SenseVoice 各 11 格的通過數，
+雜湊依序為 WAV 和 PCMU 的 SHA-256 前八碼。其餘試過的參數、各別雜湊與未聽對的必要詞
+可在 `E/report.json` 的 `attempts` 按回合查閱。
+
+| 回合   | 試錄數 | 最佳配方          | 分數  | WAV / PCMU          | 該檔拒收依據                                                                  |
+| ------ | -----: | ----------------- | ----- | ------------------- | ----------------------------------------------------------------------------- |
+| B01_01 |      3 | rules+slow-1.1    | 0 / 0 | d6beebc0 / 6c71540b | 兩端地名都沒聽全，Paraformer 也未認出「叫車」。                               |
+| B02_01 |      2 | rules+slow-1.1    | 0 / 0 | 6eede3d8 / 0e8742aa | 明早六點半與兩件大行李均正確，兩個地名均缺。                                  |
+| B03_01 |      2 | pause-2           | 0 / 0 | 5d3002ab / e1c66df4 | 時間、人數與「訂單」正確，兩者都缺完整上車點。「加輪椅」分別為 11 格與 0 格。 |
+| C02_01 |      2 | rules+pause-2     | 0 / 0 | e6239e9b / 2fb6da44 | 只對「現在」，未辨出完整起訖與「叫車」。                                      |
+| C03_01 |      2 | slow-1.1          | 0 / 0 | bd79d565 / 75fce4a4 | 改約時間分別對 2、11 格，改目的地兩者都為 0 格。                              |
+| C03_02 |      3 | slow-1.05+pause-1 | 0 / 3 | 663d50a0 / 33acec75 | Paraformer 11 格與 SenseVoice 8 格誤辨「訂」。                                |
+| C12_01 |      3 | pause-2           | 0 / 0 | c9d55082 / f3641c58 | 「等等」與「撤掉」正確，22 格都把「訂」寫成「定」。                           |
+| G01_02 |      2 | pause-2           | 0 / 0 | 598056b2 / b166cee0 | 「這邊」正確，行政區全稱均缺。                                                |
+| G04_01 |      2 | slow-1.1          | 0 / 0 | 72d41e49 / 96e4ed08 | 「叫車」正確，購物中心全稱均缺。                                              |
+| G05_01 |      2 | pause-2           | 0 / 0 | adcb7720 / f9473e50 | 缺完整醫院名與「推輪椅」。不能過分隔島的原話只對 2、5 格。                    |
+| L01_01 |      2 | pause-2           | 0 / 0 | dd208c53 / 826e0e93 | 改九點分別對 10、11 格，醫院全稱均缺。                                        |
+| L01_02 |      2 | rules+pause-2     | 0 / 0 | 6ea03970 / d4424a94 | 22 格聽出 10 的值，均未寫出「10號」。另一減速版 22 格都漏門牌。               |
+
+B01 三配方的 66 格全聽出門牌值，但沒有一格符合「20號」，也沒有一格寫對兩處「示例」。
+`trigger_review` 逐檔對照正式 `LISTENING_RULE` 與所有借用者。三個新 PCMU 各得 0、0，
+均未登錄，不能填任何一案的 request。C12 三份共 66 格都保留「不要」，62 格成「定」、
+4 格成「進」，不能用在任一拒絕分支。原句、地點、數字、否定與門檻均未改寫。
+
+### 量測版本與檔案
+
+- `E/measurement.commit` 為 `a386e1423c9f34287d136d3d18b34e8f921d40c7`。
+  `E/measure.log` 記錄首批 13 份現檔和 11 份新錄音，2700 秒限時到期。
+  `E/resume.sh` 從該提交載入相同程式，核對程式、既有檔案與計畫後續做餘下 16 份。
+  `E/continuation.log` 記錄控制版本 `6d6090e93043b4e2d8942fcc23ea820b4487ab33`。
+  前後計畫 SHA-256 同為 `46291c0fc1d9ffb753b2745f53f5f97f88eda599e380d027e0f8c3944fcad87b`。
+- C02 停頓版中斷的 WAV 和 PCMU 各自隔離在 `E/interrupted-*`，重新合成的兩檔另有雜湊。
+  `E/file-comparison.json` 顯示 27 份的兩種雜湊均未重用 399 筆舊試驗。
+  G01_02、G04_01 各有一份與舊批同名的 `slow-1.1.v93.1`，均為重新實測的另一份錄音。
+- `E/records.sha256` 索引 40 筆紀錄和 27 對音檔。嚴格重判退出 2。
+  `records_sha256` 為 `f6d7757c98e1f73f50fc385c1eead902cf0e11b8704c6cb4e0e8c97ddcf4cdaf`。
+  `E/report.json` SHA-256 為 `f87c008dbc13c016a76c840841b4b9b9d0a1881eca304b22a3bbd0af26956ffa`。
+- L01 首輪 3 份原聲重播逐格相同。另將 3 份各自和正式噪音 `755b5bbe` 混合，
+  另測 66 格，全數拒收。對應的 PCMU 為現檔 `8f3c7a1a`、減速 `6c13a24c`、停頓 `144ac0e3`。
+  詳見 `E/replay-l01.log`、`E/mix/` 與 `attempts[].overlay`，移除混音診斷後和
+  `E/dry.json` 完全一致。其他回合的原聲重播紀錄見 `E/replay-other.log`。
+- 複查 `origin/dev` 的 `e6a6264020bd473aa62bb5c4537b04d2327eb408`，本卡取用的案例、
+  語料、scenario、COMPOSE、合成工具與離線工作流程均與量測基底相同。
+  交審 SHA 見 `E/candidate.commit`，該 SHA 的離線測試清單、收據和結果見
+  `E/offline/{plan,receipt,summary}.json`。這些是開發 VM 的離線結果，未執行正式驗收。
 
 ## B01 借用限制
 
@@ -116,10 +173,14 @@ measure=(nice -n 12 "$HOME/.cache/drts-voice-001/venv/bin/python" -B
   --wheel "$T/wheel.whl"
   --paraformer "$L/voice-closeout-20261226/coverage/cache/paraformer")
 timeout 90s node "$S/registered-speech-repair.mjs" --usage > "$D/usage.json"
+timeout 90s node "$S/registered-speech-repair.mjs" --plan | sha256sum --check "$E/plan.sha256"
+(cd "$E/records" && sha256sum --quiet --check ../records.sha256)
+(cd "$E/mix" && sha256sum --quiet --check ../mix.sha256)
 timeout 120s node "$S/speech-eligibility.mjs" --records "$E/baseline" \
   --out "$D/rejudged.json" --require-eligible || test "$?" = 2
 cmp "$D/rejudged.json" "$E/rejudged.json"
 timeout 180s node "$S/registered-speech-repair.mjs" --records "$E/records" \
+  --overlay "$E/mix" --overlay-source "$(cat "$E/mix-audit.commit")" \
   --source "$(cat "$E/measurement.commit")" --out "$D/report.json" --require-eligible || test "$?" = 2
 cmp "$D/report.json" "$E/report.json"
 timeout -k 15s 9000s "${measure[@]}" --replay "$E/records"
@@ -143,6 +204,9 @@ L01 首輪的噪音另由 [ua_caller.py](ua_caller.py) 的 `load_clip` 與 `mix`
 
 ```bash
 timeout -k 15s 1800s "${measure[@]}" --replay "$E/records" --turn utt_l01_01 --overlay-out "$D/mix"
+timeout 180s node "$S/registered-speech-repair.mjs" --records "$E/records" \
+  --overlay "$D/mix" --overlay-source "$(git rev-parse HEAD)" \
+  --source "$(cat "$E/measurement.commit")" --out "$D/mixed.json" --require-eligible || test "$?" = 2
 ```
 
 [單元測試](registered-speech-repair.test.mjs) 使用正式來源與判定器。
