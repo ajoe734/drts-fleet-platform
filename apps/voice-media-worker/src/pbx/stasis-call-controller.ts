@@ -4814,9 +4814,10 @@ export class StasisCallController extends EventEmitter {
 
   /** What PBX answered about the channels under this id. */
   private answeredUnder(channelId: string): AnsweredChannel[] {
-    return [...this.answeredChannels.values()].filter(
-      (answered) => answered.channelId === channelId,
-    );
+    const under: AnsweredChannel[] = [];
+    for (const answered of this.answeredChannels.values())
+      if (answered.channelId === channelId) under.push(answered);
+    return under;
   }
 
   /** Every channel known under this id, wherever it is kept. */
