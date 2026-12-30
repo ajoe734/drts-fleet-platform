@@ -30,7 +30,14 @@ export default async function FleetPortalIndex({
       <CanvasPageHeader
         theme={theme}
         title={t("dashboard.title", locale)}
-        subtitle={t("dashboard.subtitle", locale)}
+        subtitle={
+          dashboard.fleetPartnerId
+            ? t("dashboard.subtitle", locale, {
+                fleetPartnerId: dashboard.fleetPartnerId,
+                period: dashboard.periodMonth,
+              })
+            : dashboard.periodMonth
+        }
         actions={
           <>
             <a
@@ -61,16 +68,13 @@ export default async function FleetPortalIndex({
         <div
           style={{
             display: "flex",
-            justifyContent: "space-between",
+            justifyContent: "flex-end",
             alignItems: "center",
             fontSize: 12,
             color: theme.textMuted,
             fontFamily: theme.monoFamily,
           }}
         >
-          <span>
-            {t("revenue.period", locale)}: {dashboard.periodMonth}
-          </span>
           <span>
             {t("shell.api.lastChecked", locale)}:{" "}
             {dashboard.dataTimestamp.slice(0, 19).replace("T", " ")}

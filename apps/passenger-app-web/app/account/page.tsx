@@ -1,4 +1,6 @@
 "use client";
+import { usePassengerAuth, usePassengerLocale } from "../../lib/i18n";
+import { localizePassengerText } from "../../lib/locale-presentation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
@@ -16,7 +18,6 @@ import {
   type OtpPurpose,
 } from "../../lib/auth/otp-state";
 import { clearAuthReturnTarget, loginPath } from "../../lib/auth/return-path";
-import { t, providerLabel } from "../../lib/auth/translations";
 import {
   AuthScreen,
   AuthAlert,
@@ -30,6 +31,9 @@ import { OtpFlow } from "../../components/auth/otp-flow";
 
 type Screen = "account" | "identities" | "logout" | "delete" | "deleted";
 export default function AccountPage() {
+  const { providerLabel, t } = usePassengerAuth();
+  const { locale } = usePassengerLocale();
+
   const router = useRouter();
   const [client] = useState(createAuthClient);
   const [account, setAccount] = useState<PassengerAccount | null>(null);
@@ -38,7 +42,9 @@ export default function AccountPage() {
   const [screen, setScreen] = useState<Screen>("account");
   const [pending, setPending] = useState(false);
   const busy = useRef(false);
-  const [error, setError] = useState("");
+  const [errorText, setError] = useState("");
+  // Stored in the language it was raised in; compare and show the current one.
+  const error = localizePassengerText(errorText, locale);
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");

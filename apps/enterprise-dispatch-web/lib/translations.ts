@@ -855,6 +855,17 @@ const en = {
   "login.title": "Enterprise Dispatch Sign-In",
   "login.subtitle":
     "Sign in with your organization's managed identity, or with an email and password if your account has one.",
+  "login.error.stateMismatch":
+    "This sign-in does not match the one you started. Please sign in again.",
+  "login.error.stateExpired":
+    "The sign-in expired or its state was lost. Please sign in again.",
+  "login.error.cancelled":
+    "Google sign-in was cancelled. Sign in again to continue.",
+  "login.error.unavailable":
+    "The sign-in service is temporarily unavailable. Please try again later.",
+  "login.error.exchangeDenied":
+    "Google sign-in could not be completed. Check that you are using the Google account that was invited, then try again. If your invitation link has expired or was already used, ask your administrator to send a new one.",
+  "login.error.default": "Sign-in failed. Please try again.",
   "login.password.divider": "Or sign in with email and password",
   "login.password.emailLabel": "Email",
   "login.password.passwordLabel": "Password",
@@ -1727,6 +1738,13 @@ const zh: Record<TranslationKey, string> = {
   "login.title": "企業派車登入",
   "login.subtitle":
     "使用貴組織的受控身分登入；若此帳號已設定密碼，也可以用電子郵件與密碼登入。",
+  "login.error.stateMismatch": "登入狀態不符，請重新登入。",
+  "login.error.stateExpired": "登入已逾時或登入狀態已遺失，請重新登入。",
+  "login.error.cancelled": "您已取消 Google 登入。如要繼續，請重新登入。",
+  "login.error.unavailable": "登入服務暫時無法使用，請稍後再試。",
+  "login.error.exchangeDenied":
+    "無法完成 Google 登入。請確認使用的是受邀的 Google 帳號後再試一次；若邀請連結已失效或已使用過，請聯絡管理員重新寄送邀請。",
+  "login.error.default": "登入失敗，請重新嘗試。",
   "login.password.divider": "或使用電子郵件與密碼登入",
   "login.password.emailLabel": "電子郵件",
   "login.password.passwordLabel": "密碼",
@@ -1848,6 +1866,28 @@ export function t(
     const value = params[token];
     return value === undefined ? `{${token}}` : String(value);
   });
+}
+
+const LOGIN_ERROR_KEYS: Record<string, TranslationKey> = {
+  AUTH_STATE_MISMATCH: "login.error.stateMismatch",
+  AUTH_STATE_EXPIRED: "login.error.stateExpired",
+  AUTH_LOGIN_CANCELLED: "login.error.cancelled",
+  AUTH_CALLBACK_UNAVAILABLE: "login.error.unavailable",
+  AUTH_SESSION_EXCHANGE_DENIED: "login.error.exchangeDenied",
+};
+
+/** The text for `?error=` on /login and /auth-required. The value comes from
+ * the URL, so it is only ever looked up here and never shown. */
+export function loginErrorMessage(
+  error: string | string[] | undefined,
+  locale: Locale = "zh",
+): string | null {
+  const code = Array.isArray(error) ? error[0] : error;
+  if (!code) return null;
+  const key = Object.hasOwn(LOGIN_ERROR_KEYS, code)
+    ? LOGIN_ERROR_KEYS[code]
+    : undefined;
+  return t(key ?? "login.error.default", undefined, locale);
 }
 
 const KNOWN_TENANT_ROLE_KEYS: Record<string, TranslationKey> = {

@@ -12,6 +12,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  admitCallAhead,
   probeUpstreamApiHealth,
   resolveProfileModelVersion,
 } from "../../../tools/voice-d2-live-provider/job-runner.mjs";
@@ -157,7 +158,12 @@ for (const audience of [undefined, ""]) {
  * Runs the real job entrypoint offline. fetch and socket listening are doubled,
  * and the worker is a script that records its API settings and exits.
  */
-function runJobOffline({ audience, dryRun }) {
+function runJobOffline({
+  audience,
+  dryRun,
+  cases = "VA-A02",
+  workerReady = false,
+}) {
   const dir = mkdtempSync(join(tmpdir(), "voice-d2-job-runner-"));
   try {
     const preload = join(dir, "preload.mjs");
@@ -190,6 +196,10 @@ globalThis.fetch = async (input, init = {}) => {
     return authorized
       ? new Response("{}", { headers: { "x-drts-candidate-sha": "${CANDIDATE_SHA}" } })
       : new Response("Forbidden", { status: 403 });
+  if (${JSON.stringify(workerReady)} && url.hostname === "127.0.0.1" && url.pathname === "/health")
+    return new Response("{}", { status: 200 });
+  if (${JSON.stringify(workerReady)} && url.hostname === "127.0.0.1" && url.pathname === "/ready")
+    return new Response("{}", { status: 503 });
   throw new Error("offline_network_disabled");
 };
 `,
@@ -223,7 +233,7 @@ if (VOICE_API_BASE_URL)
         env: {
           PATH: process.env.PATH ?? "",
           CANDIDATE_SHA,
-          CASES: "VA-A02",
+          CASES: cases,
           DRY_RUN: String(dryRun),
           D2_CANDIDATE_ROOT: join(dir, "absent"),
           D2_WORKER_ENTRYPOINT: dryRun ? join(dir, "absent.mjs") : worker,
@@ -246,6 +256,7 @@ if (VOICE_API_BASE_URL)
     const bundle = JSON.parse(run.stdout.trim().split("\n").at(-1));
     assert.equal(bundle.d2_harness_channel, "sanitized_bundle");
     return {
+      bundle,
       preflight: bundle.manifest.iam_preflight,
       fetched: readFileSync(fetchLog, "utf8")
         .trim()
@@ -286,6 +297,76 @@ test("the job probes health and starts its worker with VOICE_API_WORKLOAD_AUDIEN
     VOICE_API_BASE_URL: "http://127.0.0.1:4000/api",
     VOICE_API_WORKLOAD_AUDIENCE: API_BASE_URL,
   });
+});
+
+test("live VA-R05 and VA-R06 without fixture pgservice report fixture_unavailable without starting synthetic calls", () => {
+  const { bundle, fetched } = runJobOffline({
+    audience: API_BASE_URL,
+    dryRun: false,
+    cases: "VA-R05,VA-R06",
+    workerReady: true,
+  });
+  const byId = Object.fromEntries(
+    bundle.case_results.case_results.map((row) => [row.case_id, row]),
+  );
+  assert.equal(byId["VA-R05"].status, "not_run");
+  assert.equal(byId["VA-R05"].reason, "fixture_unavailable");
+  assert.deepEqual(bundle.manifest.iam_preflight.worker_boot.fixture_gaps, {
+    "VA-R05": "fixture_database_not_mounted",
+  });
+  assert.equal(byId["VA-R06"].status, "not_run");
+  assert.equal(byId["VA-R06"].reason, "fixture_unavailable");
+  assert.equal(
+    bundle.manifest.iam_preflight.worker_boot.executed_synthetic_calls,
+    0,
+  );
+  assert.equal(
+    fetched.some(({ url }) => url.includes("texttospeech.googleapis.com")),
+    false,
+  );
+});
+
+test("a live report names every case, each with the reason it did not run", () => {
+  const reasons = ({ bundle }) =>
+    Object.fromEntries(
+      bundle.case_results.case_results.map(({ case_id, status, reason }) => {
+        assert.equal(status, "not_run", case_id);
+        return [case_id, reason];
+      }),
+    );
+  const live = { audience: API_BASE_URL, dryRun: false };
+  const unselected = {
+    "VA-R03": "not_selected",
+    "VA-A01": "not_selected",
+    "VA-A02": "not_selected",
+    "VA-A04": "not_selected",
+    "VA-A05": "not_selected",
+  };
+  assert.deepEqual(
+    reasons(
+      runJobOffline({
+        ...live,
+        cases: "VA-R01,VA-R05,VA-R06",
+        workerReady: true,
+      }),
+    ),
+    {
+      ...unselected,
+      "VA-R01": "provider_protocol_has_no_arguments_delta",
+      "VA-R05": "fixture_unavailable",
+      "VA-R06": "fixture_unavailable",
+    },
+  );
+  // The worker never came up, so nothing was observed for the selected cases.
+  assert.deepEqual(
+    reasons(runJobOffline({ ...live, cases: "VA-R01,VA-R05,VA-R06" })),
+    {
+      ...unselected,
+      "VA-R01": "provider_protocol_has_no_arguments_delta",
+      "VA-R05": "no_hosted_evidence",
+      "VA-R06": "no_hosted_evidence",
+    },
+  );
 });
 
 test("without VOICE_API_WORKLOAD_AUDIENCE the job reports the IAM rejection and asks for no token", () => {
@@ -342,4 +423,81 @@ test("resolveProfileModelVersion reports provider-specific model IDs", () => {
     }),
     "gemini-live-custom",
   );
+});
+
+test("admitCallAhead asks as the worker does, and trusts only the version under test", async () => {
+  const run = async ({ audience, answer } = {}) => {
+    const calls = [];
+    const admitted = await admitCallAhead({
+      apiBaseUrl: `${API_BASE_URL}/api/`,
+      audience,
+      expectedCandidateSha: CANDIDATE_SHA,
+      account: "carrier",
+      channel: "d2-r05-channel",
+      dnis: "1001",
+      fetchImpl: async (url, init) => {
+        calls.push({
+          url: String(url),
+          method: init.method,
+          authorization: new Headers(init.headers).get("authorization"),
+          body: init.body && JSON.parse(init.body),
+        });
+        if (new URL(url).hostname === "metadata.google.internal") {
+          return new Response("fake-oidc-token\n");
+        }
+        const {
+          status = 201,
+          sha = CANDIDATE_SHA,
+          data = { sessionId: "session" },
+        } = answer ?? {};
+        return Response.json(
+          { data },
+          { status, headers: sha ? { "x-drts-candidate-sha": sha } : {} },
+        );
+      },
+    });
+    return { admitted, calls };
+  };
+
+  const request = {
+    url: `${API_BASE_URL}/api/callcenter/voice/pbx/admissions`,
+    method: "POST",
+    body: {
+      providerAccountId: "carrier",
+      dnis: "1001",
+      providerCallId: "d2-r05-channel",
+    },
+  };
+  const local = await run();
+  assert.deepEqual(local.admitted, {
+    account: "carrier",
+    channel: "d2-r05-channel",
+    session: "session",
+  });
+  assert.deepEqual(local.calls, [{ ...request, authorization: null }]);
+
+  const hosted = await run({ audience: "https://api.example.invalid" });
+  assert.equal(hosted.admitted.session, "session");
+  assert.match(
+    hosted.calls[0].url,
+    /identity\?audience=https%3A%2F%2Fapi\.example\.invalid$/,
+  );
+  assert.deepEqual(hosted.calls.slice(1), [
+    { ...request, authorization: "Bearer fake-oidc-token" },
+  ]);
+
+  for (const answer of [
+    { status: 403 },
+    { status: 503 },
+    { sha: "0".repeat(40) },
+    { sha: null },
+    { data: {} },
+    { data: null },
+  ]) {
+    assert.equal(
+      (await run({ answer })).admitted,
+      null,
+      JSON.stringify(answer),
+    );
+  }
 });

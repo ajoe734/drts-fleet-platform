@@ -11,11 +11,13 @@
 # docs/03-runbooks/dev-scheduled-tasks-20261001.md: deploy the two
 # prerequisite fixes first (SR-MAIL-RETRY-SCHEDULE-20261001,
 # SEC-INTERNAL-KEY-WIF-PROXY-REPLAY-20261001), then update the
-# WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS registry secret with the
-# three-entry JSON in docs/02-architecture/internal-key-exceptions.md §8.2
-# (which includes the service account this script creates), then run this
-# script. See that runbook for why the order matters and how to confirm the
-# jobs actually fire successfully afterward.
+# WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS registry secret by following
+# section 2 of docs/03-runbooks/dev-scheduled-tasks-20261001.md, then run this
+# script. Section 2 starts from the live value and adds only what is missing.
+# Never replace the whole secret with a JSON block copied from a document: the
+# live value holds entries those blocks lack. See that runbook for why the
+# order matters and how to confirm the jobs actually fire successfully
+# afterward.
 #
 # What it does NOT do, on purpose:
 #   - it does not touch WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS or any
@@ -192,14 +194,19 @@ fi
 cat <<EOF
 
 === Next steps (not performed by this script) ===
-1. If not already done, update the WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS
-   secret with the three-entry JSON in
-   docs/02-architecture/internal-key-exceptions.md §8.2 (includes entry C for
-   ${SCHEDULER_SA}; when opting in to DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED=true,
-   add exact routeScope "POST internal/scheduled-tasks/driver-onboarding-notifications/drain"
-   and system scope "driver:onboarding:notify" with audience "${API_ORIGIN}" per
-   docs/03-runbooks/dev-scheduled-tasks-20261001.md §5), then redeploy or otherwise
-   refresh the API's secret mount so it picks up the new version.
+1. If not already done, give ${SCHEDULER_SA}
+   its routes and scopes in the WORKLOAD_IDENTITY_GOOGLE_SERVICE_PRINCIPALS
+   secret by following section 2 of docs/03-runbooks/dev-scheduled-tasks-20261001.md.
+   It starts from the live value and adds only what is missing. Never replace
+   the whole secret with a JSON block copied from a document: the live value
+   holds entries those blocks lack, and replacing it stops those callers.
+   When opting in to DRIVER_ONBOARDING_NOTIFICATIONS_ENABLED=true, the commands
+   in section 2 do not cover that job. Add to the same entry, in the same
+   add-only way, the exact routeScope
+   "POST internal/scheduled-tasks/driver-onboarding-notifications/drain" and the
+   system scope "driver:onboarding:notify" (audience "${API_ORIGIN}"; see
+   section 5.2 of that runbook).
+   Then redeploy the API so it loads the new secret version.
 2. Verify each job actually reaches the API once the registry above is live.
    \`gcloud scheduler jobs run\` only dispatches the job -- it returns before
    the target responds -- and lastAttemptTime/state alone cannot tell a

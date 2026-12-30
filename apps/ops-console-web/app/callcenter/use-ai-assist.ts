@@ -20,12 +20,14 @@ import {
   emptyAssistForm,
   frequentPlaceToAddress,
   matchFrequentPlace,
+  reconcileAssistDraft,
   sameAddress,
   type FrequentPlaceView,
   type AssistAccuracyView,
   type AssistDraftView,
   type AssistField,
   type AssistFormState,
+  type AssistSnapshot,
   type HandoffQueueItemView,
 } from "./ai-assist";
 import type { AssistAddressStatus } from "./ai-assist-panel";
@@ -65,7 +67,8 @@ export function useCallcenterAiAssist({
   onApplyPassenger,
   onApplyAddress,
 }: UseCallcenterAiAssistOptions) {
-  const [draft, setDraft] = useState<AssistDraftView | null>(null);
+  const [snapshot, setSnapshot] = useState<AssistSnapshot | null>(null);
+  const draft = snapshot?.draft.callId === callId ? snapshot.draft : null;
   const [loadState, setLoadState] = useState<
     "idle" | "loading" | "ready" | "error"
   >("idle");
@@ -208,7 +211,7 @@ export function useCallcenterAiAssist({
     const fresh = emptyAssistForm(callId);
     formRef.current = fresh;
     setForm(fresh);
-    setDraft(null);
+    setSnapshot(null);
     setLoadState(callId ? "loading" : "idle");
     setAddressStatus({ pickup: "idle", dropoff: "idle" });
     appliedAddressRef.current = { pickup: null, dropoff: null };
@@ -223,19 +226,39 @@ export function useCallcenterAiAssist({
       return;
     }
     let cancelled = false;
+    // Cleanup invalidates this whole poll sequence. The selected call's
+    // version and receipts survive a close/reopen of the same call.
+    let issued = 0;
+    let settled = 0;
+    let accepted = 0;
     const load = async () => {
+      const request = ++issued;
       try {
-        const result = await getOpsClient().get<{
+        const { draft: next } = await getOpsClient().get<{
           draft: AssistDraftView | null;
         }>(`/api/callcenter/sessions/${encodeURIComponent(callId)}/assist`);
-        if (cancelled) return;
-        setLoadState("ready");
-        if (result.draft && result.draft.callId === callId) {
-          setDraft(result.draft);
-          ingestDraft(result.draft);
+        if (cancelled || (next && next.callId !== callId)) return;
+        if (request > settled) {
+          settled = request;
+          setLoadState("ready");
+        }
+        if (!next) return;
+        const version = formRef.current.draftVersion;
+        const acceptSnapshot =
+          next.draftVersion > version ||
+          (next.draftVersion === version && request > accepted);
+        setSnapshot((current) =>
+          reconcileAssistDraft(current, next, acceptSnapshot),
+        );
+        if (acceptSnapshot) {
+          accepted = request;
+          ingestDraft(next);
         }
       } catch {
-        if (!cancelled) setLoadState("error");
+        if (!cancelled && request > settled) {
+          settled = request;
+          setLoadState("error");
+        }
       }
     };
     void load();

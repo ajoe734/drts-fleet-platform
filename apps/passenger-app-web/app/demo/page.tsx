@@ -1,11 +1,14 @@
 "use client";
+import { usePassengerMessages } from "../../lib/i18n";
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { DEMO_T as T } from "../../lib/demo/translations";
+
 import { startDemo } from "../../lib/demo/store";
 import { AuthScreen, AuthAlert, P5Btn, P5Card } from "../../components/auth/ui";
 
 export default function DemoPage() {
+  const { demoLocal: T } = usePassengerMessages();
+
   const router = useRouter();
   const [error, setError] = useState("");
   return (

@@ -17,6 +17,9 @@ const {
   recordDriverLocationBatch,
   getDriverDeviceId,
   getDriverId,
+  isDriverIdentityProvisioned,
+  getDriverSessionEpoch,
+  subscribeDriverSessionEpoch,
   recoverDriverSessionFromApiError,
   formatDriverError,
 } = vi.hoisted(() => ({
@@ -26,6 +29,9 @@ const {
   >(),
   getDriverDeviceId: vi.fn<() => Promise<string>>(),
   getDriverId: vi.fn<() => string>(),
+  isDriverIdentityProvisioned: vi.fn<() => boolean>(),
+  getDriverSessionEpoch: vi.fn<() => number>(),
+  subscribeDriverSessionEpoch: vi.fn<(listener: () => void) => () => void>(),
   recoverDriverSessionFromApiError: vi.fn<
     (error: unknown) => Promise<boolean>
   >(),
@@ -47,6 +53,9 @@ vi.mock("@/lib/api-client", () => ({
   }),
   getDriverDeviceId,
   getDriverId,
+  isDriverIdentityProvisioned,
+  getDriverSessionEpoch,
+  subscribeDriverSessionEpoch,
   recoverDriverSessionFromApiError,
   formatDriverError,
   registerProtectedCacheClearHandler: vi.fn().mockReturnValue(() => {}),
@@ -99,12 +108,21 @@ class MemoryQueueStore {
     });
   }
 
-  async getReadyBatch(limit: number, nowIso: string): Promise<QueueEventRow[]> {
+  async getReadyBatch(
+    driverId: string,
+    limit: number,
+    nowIso: string,
+  ): Promise<QueueEventRow[]> {
+    const normalizedDriverId = driverId.trim();
+    if (!normalizedDriverId || limit <= 0) {
+      return [];
+    }
     return [...this.rows.values()]
       .filter(
         (row) =>
           (row.status === "pending" || row.status === "failed_retryable") &&
-          (row.nextAttemptAt == null || row.nextAttemptAt <= nowIso),
+          (row.nextAttemptAt == null || row.nextAttemptAt <= nowIso) &&
+          row.payload.driverId === normalizedDriverId,
       )
       .sort((left, right) => left.sequenceNo - right.sequenceNo)
       .slice(0, limit);
@@ -181,9 +199,13 @@ class MemoryQueueStore {
     return this.sequenceNo;
   }
 
-  async resetSendingToPending(): Promise<void> {
+  async resetSendingToPending(eventIds?: string[]): Promise<void> {
+    if (eventIds !== undefined && eventIds.length === 0) {
+      return;
+    }
+    const targetIds = eventIds ? new Set(eventIds) : null;
     for (const row of this.rows.values()) {
-      if (row.status === "sending") {
+      if (row.status === "sending" && (!targetIds || targetIds.has(row.eventId))) {
         row.status = "pending";
       }
     }
@@ -245,6 +267,9 @@ describe("driver location offline queue", () => {
     store = new MemoryQueueStore();
     getDriverDeviceId.mockResolvedValue("device-001");
     getDriverId.mockReturnValue("driver-001");
+    isDriverIdentityProvisioned.mockReturnValue(true);
+    getDriverSessionEpoch.mockReturnValue(1);
+    subscribeDriverSessionEpoch.mockReturnValue(() => {});
     recoverDriverSessionFromApiError.mockResolvedValue(false);
     recordDriverLocationBatch.mockImplementation(async (request) => ({
       items: request.items.map((item) => ({
@@ -392,6 +417,328 @@ describe("driver location offline queue", () => {
     expect(lastErr ?? "").not.toContain("secret-token-123");
     expect(lastErr ?? "").not.toContain("eyJhbGciOiJIUzI1NiJ9");
     expect(lastErr ?? "").toContain("[REDACTED]");
+  });
+
+  it("P1-1b: pins source driverId before async awaits during enqueue and rejects missing identity", async () => {
+    const queueModule = await import("../../lib/driver-location-offline-queue");
+    let currentDriver = "drv-a";
+    let provisioned = true;
+    let epoch = 1;
+    getDriverId.mockImplementation(() => {
+      if (!provisioned) throw new Error("not provisioned");
+      return currentDriver;
+    });
+    isDriverIdentityProvisioned.mockImplementation(() => provisioned);
+    getDriverSessionEpoch.mockImplementation(() => epoch);
+
+    // 1) Missing identity (unprovisioned) rejects before sequence reservation or enqueue.
+    provisioned = false;
+    const reserveSpy = vi.spyOn(store, "reserveSequenceNo");
+    await expect(
+      queueModule.enqueueDriverLocationEvent({
+        taskId: "task-orphan",
+        recordedAt: now.toISOString(),
+        lat: 25.033,
+        lng: 121.56,
+        accuracyM: 5,
+        workState: "on_trip",
+        appState: "background",
+        transportMode: "background",
+        networkType: "unknown",
+      }),
+    ).rejects.toThrow(/not provisioned/i);
+    await expect(
+      queueModule.enqueueDriverLocationEvent({
+        driverId: "   ",
+        taskId: "task-blank",
+        recordedAt: now.toISOString(),
+        lat: 25.033,
+        lng: 121.56,
+        accuracyM: 5,
+        workState: "on_trip",
+        appState: "background",
+        transportMode: "background",
+        networkType: "unknown",
+      }),
+    ).rejects.toThrow(/missing/i);
+    await expect(
+      queueModule.enqueueDriverLocationEvent({
+        driverId: null,
+        taskId: "task-null",
+        recordedAt: now.toISOString(),
+        lat: 25.033,
+        lng: 121.56,
+        accuracyM: 5,
+        workState: "on_trip",
+        appState: "background",
+        transportMode: "background",
+        networkType: "unknown",
+      }),
+    ).rejects.toThrow(/missing/i);
+    expect(reserveSpy).not.toHaveBeenCalled();
+    expect(store.snapshot()).toHaveLength(0);
+
+    // 2) Implicit enqueue under Driver A switched to Driver B mid-deviceId lookup stays pinned to A.
+    provisioned = true;
+    currentDriver = "drv-a";
+    let releaseDeviceId!: (value: string) => void;
+    let enteredDeviceId!: () => void;
+    const deviceIdReady = new Promise<void>((resolve) => {
+      enteredDeviceId = resolve;
+    });
+    getDriverDeviceId.mockImplementationOnce(() => {
+      enteredDeviceId();
+      return new Promise<string>((resolve) => {
+        releaseDeviceId = resolve;
+      });
+    });
+
+    const enqueuePromise = queueModule.enqueueDriverLocationEvent({
+      taskId: "task-a",
+      vehicleId: "VEH-a",
+      recordedAt: now.toISOString(),
+      lat: 25.033,
+      lng: 121.56,
+      accuracyM: 5,
+      workState: "on_trip",
+      appState: "background",
+      transportMode: "background",
+      networkType: "unknown",
+    });
+    await deviceIdReady;
+
+    // Logout A and sign in B before deviceId resolves.
+    provisioned = false;
+    epoch += 1;
+    currentDriver = "drv-b";
+    provisioned = true;
+    epoch += 1;
+    releaseDeviceId("device-shared");
+
+    const saved = await enqueuePromise;
+    expect(saved.driverId).toBe("drv-a");
+    expect(store.snapshot()).toHaveLength(1);
+    expect(store.snapshot()[0]?.payload.driverId).toBe("drv-a");
+
+    // Flushing as B sends 0 rows and keeps A's row intact.
+    await queueModule.flushDriverLocationQueue();
+    expect(recordDriverLocationBatch).not.toHaveBeenCalled();
+    expect(store.snapshot()).toHaveLength(1);
+
+    // Switching back to A replays A's row cleanly.
+    currentDriver = "drv-a";
+    epoch += 1;
+    await queueModule.flushDriverLocationQueue();
+    expect(recordDriverLocationBatch).toHaveBeenCalledTimes(1);
+    expect(recordDriverLocationBatch.mock.calls[0][0].items).toEqual([
+      expect.objectContaining({
+        driverId: "drv-a",
+        taskId: "task-a",
+        vehicleId: "VEH-a",
+      }),
+    ]);
+    expect(store.snapshot()).toHaveLength(0);
+  });
+
+  it.each([false, true])(
+    "P1-1b: rejects a draft for A before reserving a sequence if the device is signed out or belongs to B (provisioned: %s)",
+    async (provisioned) => {
+      const queue = await import("../../lib/driver-location-offline-queue");
+      const reserve = vi.spyOn(store, "reserveSequenceNo");
+      isDriverIdentityProvisioned.mockReturnValue(provisioned);
+      getDriverId.mockReturnValue("drv-b");
+      await expect(
+        queue.enqueueDriverLocationEvent({
+          driverId: "drv-a",
+          taskId: "task-a",
+          recordedAt: now.toISOString(),
+          lat: 25.033,
+          lng: 121.563,
+          accuracyM: 5,
+          workState: "on_trip",
+          appState: "background",
+          transportMode: "background",
+          networkType: "unknown",
+        }),
+      ).rejects.toThrow(/identity/i);
+      expect(reserve).not.toHaveBeenCalled();
+      expect(store.snapshot()).toHaveLength(0);
+      expect(recordDriverLocationBatch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("P1-1c: isolates flush batches across session switch, markSending, stale 401, and late 200", async () => {
+    const queueModule = await import("../../lib/driver-location-offline-queue");
+    let currentDriver = "drv-a";
+    let provisioned = true;
+    let epoch = 1;
+    getDriverId.mockImplementation(() => {
+      if (!provisioned) throw new Error("not provisioned");
+      return currentDriver;
+    });
+    isDriverIdentityProvisioned.mockImplementation(() => provisioned);
+    getDriverSessionEpoch.mockImplementation(() => epoch);
+
+    // Signed-out flush is a safe no-op.
+    provisioned = false;
+    const readySpy = vi.spyOn(store, "getReadyBatch");
+    await queueModule.flushDriverLocationQueue();
+    expect(readySpy).not.toHaveBeenCalled();
+    expect(recordDriverLocationBatch).not.toHaveBeenCalled();
+
+    // Seed one row for A and one row for B.
+    provisioned = true;
+    currentDriver = "drv-a";
+    await store.enqueue(
+      createStoredRow(1, {
+        payload: { ...createStoredRow(1).payload, driverId: "drv-a", taskId: "task-a" },
+      }),
+    );
+    await store.enqueue(
+      createStoredRow(2, {
+        payload: { ...createStoredRow(2).payload, driverId: "drv-b", taskId: "task-b" },
+      }),
+    );
+
+    // Switch after getReadyBatch (before markSending): no markSending, no HTTP.
+    const markSendingSpy = vi.spyOn(store, "markSending");
+    const origGetReady = store.getReadyBatch.bind(store);
+    readySpy.mockImplementationOnce(async (driverId, limit, nowIso) => {
+      const rows = await origGetReady(driverId, limit, nowIso);
+      currentDriver = "drv-b";
+      epoch += 1;
+      return rows;
+    });
+    await queueModule.flushDriverLocationQueue();
+    expect(markSendingSpy).not.toHaveBeenCalled();
+    expect(recordDriverLocationBatch).not.toHaveBeenCalled();
+    expect(store.snapshot().map((r) => [r.payload.driverId, r.status])).toEqual([
+      ["drv-a", "pending"],
+      ["drv-b", "pending"],
+    ]);
+
+    // Switch after markSending (before HTTP send): A row reset to pending, no HTTP.
+    currentDriver = "drv-a";
+    epoch += 1;
+    const origMarkSending = store.markSending.bind(store);
+    markSendingSpy.mockImplementationOnce(async (ids) => {
+      await origMarkSending(ids);
+      currentDriver = "drv-b";
+      epoch += 1;
+    });
+    await queueModule.flushDriverLocationQueue();
+    expect(recordDriverLocationBatch).not.toHaveBeenCalled();
+    expect(store.snapshot().map((r) => [r.payload.driverId, r.status])).toEqual([
+      ["drv-a", "pending"],
+      ["drv-b", "pending"],
+    ]);
+
+    // In-flight HTTP 401 for A finishes after switch to B: must NOT call recoverDriverSessionFromApiError; A returns to pending.
+    currentDriver = "drv-a";
+    epoch += 1;
+    let rejectInFlight401!: (error: Error) => void;
+    let httpEntered!: () => void;
+    const httpReady = new Promise<void>((resolve) => {
+      httpEntered = resolve;
+    });
+    recordDriverLocationBatch.mockImplementationOnce(() => {
+      httpEntered();
+      return new Promise((_, reject) => {
+        rejectInFlight401 = reject;
+      });
+    });
+    const flushA401 = queueModule.flushDriverLocationQueue();
+    await httpReady;
+    currentDriver = "drv-b";
+    epoch += 1;
+    rejectInFlight401(new Error("API error 401: expired token for A"));
+    await flushA401;
+    expect(recoverDriverSessionFromApiError).not.toHaveBeenCalled();
+    expect(store.snapshot().map((r) => [r.payload.driverId, r.status])).toEqual([
+      ["drv-a", "pending"],
+      ["drv-b", "pending"],
+    ]);
+
+    // Late HTTP 200 for A finishes after switch to B: deletes ONLY A's row, never B's.
+    currentDriver = "drv-a";
+    epoch += 1;
+    let resolveInFlight200!: (response: DriverLocationHeartbeatBatchResponse) => void;
+    let http200Entered!: () => void;
+    const http200Ready = new Promise<void>((resolve) => {
+      http200Entered = resolve;
+    });
+    recordDriverLocationBatch.mockImplementationOnce(() => {
+      http200Entered();
+      return new Promise((resolve) => {
+        resolveInFlight200 = resolve;
+      });
+    });
+    const flushA200 = queueModule.flushDriverLocationQueue();
+    await http200Ready;
+    currentDriver = "drv-b";
+    epoch += 1;
+    resolveInFlight200({
+      items: [
+        {
+          eventId: "device-001:1",
+          accepted: true,
+          duplicate: false,
+          currentLocationUpdated: true,
+          serverReceivedAt: now.toISOString(),
+        },
+      ],
+    });
+    await flushA200;
+    expect(store.snapshot().map((r) => [r.payload.driverId, r.status])).toEqual([
+      ["drv-b", "pending"],
+    ]);
+
+    // Now B flushes its own row cleanly.
+    await queueModule.flushDriverLocationQueue();
+    expect(store.snapshot()).toHaveLength(0);
+    expect(recordDriverLocationBatch).toHaveBeenLastCalledWith({
+      items: [expect.objectContaining({ driverId: "drv-b", taskId: "task-b" })],
+    });
+  });
+
+  it("reports a send the phone database refused and sends with the next event", async () => {
+    const queueModule = await import("../../lib/driver-location-offline-queue");
+    const consoleError = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    const enqueue = (second: number) =>
+      queueModule.enqueueDriverLocationEvent({
+        taskId: "task-001",
+        recordedAt: `2026-06-20T08:00:0${second}.000Z`,
+        lat: 25.03,
+        lng: 121.56,
+        accuracyM: 8,
+        workState: "on_trip",
+        appState: "background",
+        transportMode: "background",
+        networkType: "unknown",
+      });
+
+    vi.spyOn(store, "getReadyBatch").mockRejectedValueOnce(
+      new Error("database is locked"),
+    );
+    await enqueue(1);
+    await vi.waitFor(() =>
+      expect(consoleError).toHaveBeenCalledExactlyOnceWith(
+        "Driver location queue flush failed",
+        "database is locked",
+      ),
+    );
+    expect(store.snapshot().map((row) => row.status)).toEqual(["pending"]);
+
+    await enqueue(2);
+    await vi.waitFor(() => expect(store.snapshot()).toHaveLength(0));
+    expect(
+      recordDriverLocationBatch.mock.calls.map(([request]) =>
+        request.items.map((item) => item.sequenceNo),
+      ),
+    ).toEqual([[1, 2]]);
+    consoleError.mockRestore();
   });
 
   it("compresses oversized queues while preserving key state changes and minute samples", async () => {
@@ -673,6 +1020,9 @@ describe("driver location sequence numbers in the SQLite store", () => {
     openDatabaseAsync.mockImplementation(async (name) => connect(name));
     getDriverDeviceId.mockResolvedValue("device-001");
     getDriverId.mockReturnValue("driver-001");
+    isDriverIdentityProvisioned.mockReturnValue(true);
+    getDriverSessionEpoch.mockReturnValue(1);
+    subscribeDriverSessionEpoch.mockReturnValue(() => {});
     recoverDriverSessionFromApiError.mockResolvedValue(false);
     recordDriverLocationBatch.mockImplementation((request) =>
       server.recordBatch(request),
@@ -838,5 +1188,110 @@ describe("driver location sequence numbers in the SQLite store", () => {
     await openApp();
     const [event] = await recordLocations(1);
     expect(event.sequenceNo).toBeGreaterThan(INSTALL_TIME + 60_000);
+  });
+
+  it("filters SQLite ready batches by driver before LIMIT when residual A rows exceed 50", async () => {
+    let currentDriver = "drv-a";
+    let sessionEpoch = 1;
+    const epochListeners = new Set<() => void>();
+    getDriverId.mockImplementation(() => currentDriver);
+    isDriverIdentityProvisioned.mockReturnValue(true);
+    getDriverSessionEpoch.mockImplementation(() => sessionEpoch);
+    subscribeDriverSessionEpoch.mockImplementation((listener) => {
+      epochListeners.add(listener);
+      return () => epochListeners.delete(listener);
+    });
+
+    const delivered: Array<{ actor: string; items: DriverLocationHeartbeatEnvelope[] }> = [];
+    let failAll = true;
+    recordDriverLocationBatch.mockImplementation(async (request) => {
+      if (failAll) {
+        throw new Error("API error 503: offline");
+      }
+      if (request.items.some((item) => item.driverId !== currentDriver)) {
+        throw new Error("API error 403: DRIVER_IDENTITY_MISMATCH");
+      }
+      delivered.push({ actor: currentDriver, items: request.items });
+      return server.recordBatch(request);
+    });
+
+    await openApp();
+    await queue.initializeDriverLocationOfflineQueue();
+
+    // Enqueue 55 rows for Driver A while offline.
+    const aEvents: DriverLocationHeartbeatEnvelope[] = [];
+    for (let i = 0; i < 55; i += 1) {
+      now += 1_000;
+      aEvents.push(
+        await queue.enqueueDriverLocationEvent({
+          taskId: "task-a",
+          recordedAt: new Date(now).toISOString(),
+          lat: 25.033,
+          lng: 121.5 + i * 0.0001,
+          accuracyM: 5,
+          workState: "on_trip",
+          appState: "background",
+          transportMode: "background",
+          networkType: "unknown",
+        }),
+      );
+    }
+    await queue.flushDriverLocationQueue();
+    expect(queuedRows()).toHaveLength(55);
+
+    // Switch to Driver B after backoff expires; B gets 3 rows.
+    now += 120_000;
+    failAll = false;
+    currentDriver = "drv-b";
+    sessionEpoch += 1;
+    for (const listener of [...epochListeners]) listener();
+
+    const bEvents: DriverLocationHeartbeatEnvelope[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      now += 1_000;
+      bEvents.push(
+        await queue.enqueueDriverLocationEvent({
+          taskId: "task-b",
+          recordedAt: new Date(now).toISOString(),
+          lat: 25.033,
+          lng: 121.563 + i * 0.0001,
+          accuracyM: 5,
+          workState: "on_trip",
+          appState: "background",
+          transportMode: "background",
+          networkType: "unknown",
+        }),
+      );
+    }
+    await queue.flushDriverLocationQueue();
+
+    // B must deliver ONLY B's 3 rows despite 55 older ready rows for A.
+    const bDelivered = delivered
+      .filter((batch) => batch.actor === "drv-b")
+      .flatMap((batch) => batch.items);
+    expect(bDelivered.map((item) => item.eventId)).toEqual(
+      bEvents.map((event) => event.eventId),
+    );
+    expect(queuedRows()).toHaveLength(55);
+
+    // Switch back to A: two flushes deliver 50 then 5 in strict sequence order.
+    currentDriver = "drv-a";
+    sessionEpoch += 1;
+    for (const listener of [...epochListeners]) listener();
+    await queue.flushDriverLocationQueue();
+    await queue.flushDriverLocationQueue();
+
+    const aDelivered = delivered
+      .filter((batch) => batch.actor === "drv-a")
+      .flatMap((batch) => batch.items);
+    expect(aDelivered.map((item) => item.eventId)).toEqual(
+      aEvents.map((event) => event.eventId),
+    );
+    expect(
+      delivered.every((batch) =>
+        batch.items.every((item) => item.driverId === batch.actor),
+      ),
+    ).toBe(true);
+    expect(queuedRows()).toEqual([]);
   });
 });

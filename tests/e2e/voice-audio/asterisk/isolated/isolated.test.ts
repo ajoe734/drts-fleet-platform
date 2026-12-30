@@ -11,7 +11,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { connect, createServer, type AddressInfo, type Socket } from "node:net";
+import { connect, createServer, type AddressInfo, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -44,7 +44,19 @@ import {
   // @ts-expect-error -- untyped harness module
 } from "./provider-double.mjs";
 // @ts-expect-error -- untyped harness module
-import { amendTemplate, ENTITY_ID, prepareStaging } from "./staging.mjs";
+import { amendTemplate, ENTITY_ID, nodes, prepareStaging } from "./staging.mjs";
+
+import {
+  checkDrain,
+  checkEffects,
+  checkNodes,
+  checkOverlap,
+  checkReceipt,
+  checkResources,
+  dialog,
+  refusal,
+  // @ts-expect-error -- untyped harness module
+} from "./failover-evidence.mjs";
 
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => {
@@ -195,6 +207,50 @@ describe("startAriRelay", () => {
     ]);
     expect([events, gaps]).toEqual([[], []]);
   });
+
+  test.each([1, 23])(
+    "disables Nagle on the PBX media socket and preserves masked audio split after frame %i",
+    async (split) => {
+      const noDelay = vi.spyOn(Socket.prototype, "setNoDelay");
+      cleanups.push(() => noDelay.mockRestore());
+      const seen: Buffer[] = [];
+      const { pbx, worker, received, media, events, gaps } = await relayTo(
+        (socket) => {
+          socket.on("data", (chunk) => seen.push(chunk));
+          socket.write(UPGRADE);
+        },
+      );
+      worker.write("GET /media/isolated HTTP/1.1\r\n\r\n");
+      await vi.waitFor(() =>
+        expect(Buffer.concat(received).toString()).toBe(UPGRADE),
+      );
+      // Check the destination and setting before audio, independent of ACK timing.
+      expect(noDelay.mock.calls).toEqual([[true]]);
+      expect(noDelay.mock.contexts).toEqual([
+        expect.objectContaining({ remotePort: pbx[0]!.localPort }),
+      ]);
+
+      const frames = Array.from({ length: 50 }, (_, index) => {
+        const mask = Buffer.from([53, 90, 47, 22]);
+        const payload = Buffer.alloc(160, index).map(
+          (byte, at) => byte ^ mask[at % 4]!,
+        );
+        return Buffer.concat([
+          Buffer.from([0x82, 0xfe, 0, 160]),
+          mask,
+          payload,
+        ]);
+      });
+      const first = Buffer.concat(frames.slice(0, split));
+      worker.write(first);
+      await vi.waitFor(() => expect(Buffer.concat(seen)).toEqual(first));
+      worker.write(Buffer.concat(frames.slice(split)));
+      await vi.waitFor(() =>
+        expect(Buffer.concat(seen)).toEqual(Buffer.concat(frames)),
+      );
+      expect([media, events, gaps]).toEqual([[], [], []]);
+    },
+  );
 
   test("passes other requests through unchanged and unread", async () => {
     const request = "GET /ari/channels HTTP/1.1\r\nHost: pbx\r\n\r\nbody";
@@ -368,13 +424,26 @@ describe("readCapture", () => {
     return Buffer.concat([header, ...records]);
   }
 
-  function call({ reply, reason = "" }: { reply: boolean; reason?: string }) {
+  function call({
+    reply,
+    reason = "",
+    standby = false,
+    pbxRtp = standby ? 16020 : 16010,
+  }: {
+    reply: boolean;
+    reason?: string;
+    standby?: boolean;
+    pbxRtp?: number;
+  }) {
+    const pbxSip = standby ? 15080 : PBX;
+    const uaSip = standby ? 15062 : UA;
+    const uaRtp = standby ? 16002 : 16000;
     const party = {
       targetHost: "127.0.0.1",
-      targetPort: PBX,
+      targetPort: pbxSip,
       localHost: "127.0.0.1",
-      localSipPort: UA,
-      localRtpPort: 16000,
+      localSipPort: uaSip,
+      localRtpPort: uaRtp,
       fromUser: "synthetic-caller",
       toUser: "media-spike",
       callId: "synthetic-call",
@@ -386,8 +455,8 @@ describe("readCapture", () => {
     const invite = buildSipInvite(party);
     const answer = buildSip200Ok(parseSipMessage(invite), {
       localHost: "127.0.0.1",
-      localSipPort: PBX,
-      localRtpPort: 16010,
+      localSipPort: pbxSip,
+      localRtpPort: pbxRtp,
       toTag: "b",
     });
     const bye = buildSipBye(party).replace(
@@ -405,14 +474,14 @@ describe("readCapture", () => {
       });
     const FRAME = 160;
     const datagrams: Datagram[] = [
-      [0, UA, PBX, Buffer.from(invite)],
-      [10, PBX, UA, Buffer.from(answer)],
-      [12, UA, PBX, Buffer.from(buildSipAck(party))],
-      [1000, UA, PBX, Buffer.from(bye)],
+      [0, uaSip, pbxSip, Buffer.from(invite)],
+      [10, pbxSip, uaSip, Buffer.from(answer)],
+      [12, uaSip, pbxSip, Buffer.from(buildSipAck(party))],
+      [1000, uaSip, pbxSip, Buffer.from(bye)],
       [
         1001,
-        PBX,
-        UA,
+        pbxSip,
+        uaSip,
         Buffer.from(
           `SIP/2.0 200 OK\r\nCall-ID: synthetic-call\r\nCSeq: 2 BYE\r\n\r\n`,
         ),
@@ -422,21 +491,77 @@ describe("readCapture", () => {
       const callerClip = tone(CALLER_HZ, 10);
       datagrams.push([
         20 + index * 20,
-        16000,
-        16010,
+        uaRtp,
+        pbxRtp,
         rtp(1, 0, index, callerClip),
       ]);
       if (!reply) continue;
       const pause = index >= 5 ? 15 : 0;
       datagrams.push([
         25 + (index + pause) * 20,
-        16010,
-        16000,
+        pbxRtp,
+        uaRtp,
         rtp(2, 15, index, tone(REPLY_HZ, 10)),
       ]);
     }
     return pcap(datagrams.sort((a, b) => a[0] - b[0]));
   }
+
+  test("pins signalling, caller slot, call ID and SDP to the selected PBX", () => {
+    const a = call({ reply: true });
+    const b = call({ reply: true, standby: true });
+    expect(dialog(a, "primary", "synthetic-call").packets).toHaveLength(20);
+    expect(dialog(b, "standby", "synthetic-call").packets).toHaveLength(20);
+    expect(() => dialog(a, "standby", "synthetic-call")).toThrow();
+    expect(() => dialog(a, "primary", "other")).toThrow("wrong_sip_dialog");
+    expect(() =>
+      dialog(
+        call({ reply: true, standby: true, pbxRtp: 16010 }),
+        "standby",
+        "synthetic-call",
+      ),
+    ).toThrow("wrong_pbx_rtp_port");
+    const peer = Buffer.from(b);
+    peer.writeUInt16BE(15060, 24 + 16 + 36);
+    expect(() => dialog(peer, "standby", "synthetic-call")).toThrow(
+      "wrong_sip_source",
+    );
+    const wrongBye = Buffer.from(b);
+    wrongBye.write("9", wrongBye.lastIndexOf("2 BYE"));
+    expect(() => dialog(wrongBye, "standby", "synthetic-call")).toThrow(
+      "unexpected_sip_transaction",
+    );
+    const address = Buffer.from(b);
+    address.write("127.0.0.2", address.indexOf("c=IN IP4 ") + 9);
+    expect(() => dialog(address, "standby", "synthetic-call")).toThrow(
+      "wrong_sdp_source",
+    );
+  });
+
+  test("a refusal needs the correct peer, final error, Call-ID and ACK", () => {
+    const sip = (line: string, cseq: string) =>
+      Buffer.from(`${line}\r\nCall-ID: rejected\r\nCSeq: 9 ${cseq}\r\n\r\n`);
+    const messages: Datagram[] = [
+      [
+        1,
+        15063,
+        15060,
+        sip("INVITE sip:media-spike@127.0.0.1 SIP/2.0", "INVITE"),
+      ],
+      [2, 15060, 15063, sip("SIP/2.0 503 Unavailable", "INVITE")],
+      [3, 15063, 15060, sip("ACK sip:media-spike@127.0.0.1 SIP/2.0", "ACK")],
+    ];
+    const ua = { status: 503, callId: "rejected" };
+    expect(refusal(pcap(messages), ua).status).toBe(503);
+    expect(() => refusal(pcap(messages.slice(0, 2)), ua)).toThrow(
+      "missing_refusal_ack",
+    );
+    expect(() => refusal(pcap(messages), { ...ua, callId: "A" })).toThrow(
+      "wrong_refusal_dialog",
+    );
+    messages[1]![1] = 15080;
+    expect(() => refusal(pcap(messages), ua)).toThrow("wrong_refusal_peer");
+  });
 
   test("reads both directions, and a pause of the PBX is not loss", () => {
     const { callId, inviteMs, answeredMs, endedMs, uaToPbx, pbxToUa } =
@@ -508,6 +633,23 @@ describe("prepareStaging", () => {
     expect(readdirSync(join(root, "spool/recording"))).toEqual([]);
   });
 
+  test("only the named standby gets the second loopback transport", () => {
+    const root = stage();
+    expect(() => prepareStaging(root, { dnis: "123", node: "remote" })).toThrow(
+      "Invalid isolated PBX node",
+    );
+    prepareStaging(root, { dnis: "123", node: "standby" });
+    expect(read(root, "asterisk.conf")).toContain(
+      `entityid=${nodes.standby.entity}\nsystemname=standby`,
+    );
+    expect(read(root, "http.conf")).toContain(
+      "bindaddr=127.0.0.1\nbindport=18188",
+    );
+    expect(read(root, "pjsip.conf")).toContain("bind=127.0.0.1:15080");
+    expect(read(root, "pjsip.conf")).toContain("match=127.0.0.1/32");
+    expect(read(root, "rtp.conf")).toContain("rtpstart=16020\nrtpend=16029");
+  });
+
   test("leaves a named module out", () => {
     const root = stage();
     prepareStaging(root, { dnis: "886200000001", noload: ["res_srtp.so"] });
@@ -547,4 +689,161 @@ test("verify_pbx.py refuses a package that is not the pinned one", () => {
   expect(stderr).toBe(
     "PBX package refused: PBX package archive size mismatch\n",
   );
+});
+
+describe("failover evidence", () => {
+  function stream(
+    callId: string,
+    offset: number,
+    marker: number,
+    reply: number,
+  ) {
+    const packets = ["caller", "callee"].flatMap((direction) =>
+      Array.from({ length: 70 }, (_, i) => {
+        const atUs = offset + i * 20000;
+        const hz =
+          direction === "callee" ? reply : atUs >= 900000 ? marker : 450;
+        return {
+          direction,
+          atUs,
+          sequenceNumber: i,
+          timestamp: i * 160,
+          ssrc: direction === "caller" ? 1 : 2,
+          payloadType: 0,
+          payload: tone(hz, 1),
+        };
+      }),
+    );
+    return {
+      callId,
+      inviteUs: offset - 10000,
+      ackUs: offset,
+      byeUs: offset + 1400000,
+      byeOkUs: offset + 1401000,
+      packets,
+    };
+  }
+  test("requires two real node identities in the expected order", () => {
+    const { primary, standby } = nodes;
+    checkNodes(primary.entity, standby.entity);
+    expect(() => checkNodes(primary.entity, primary.entity)).toThrow(
+      "same_pbx",
+    );
+    expect(() => checkNodes(standby.entity, primary.entity)).toThrow(
+      "wrong_pbx_identity",
+    );
+  });
+  test("rejects sequential or replayed calls, missing return markers and lost RTP", () => {
+    const a = stream("A", 10000, 700, 950);
+    const b = stream("B", 600000, 800, 1050);
+    const judge = (first = a, second = b) =>
+      checkOverlap(
+        first,
+        second,
+        { callId: "R", inviteUs: 400000, ackUs: 450000 },
+        300000,
+        900000,
+      );
+    expect(judge().overlapMs).toBe(810);
+    expect(() => judge(a, { ...b, callId: "A" })).toThrow("reused_dialog");
+    expect(() => judge({ ...a, byeUs: 500000 })).toThrow(
+      "calls_did_not_overlap",
+    );
+    expect(() => judge(stream("A", 10000, 800, 950))).toThrow(
+      "missing_duplex_overlap",
+    );
+    const silent = a.packets.filter(
+      (p) => p.direction !== "callee" || p.atUs < 900000,
+    );
+    expect(() => judge({ ...a, packets: silent })).toThrow(
+      "missing_duplex_overlap",
+    );
+    const disjoint = b.packets.map((p) =>
+      p.direction === "caller" && p.atUs < 1210000
+        ? { ...p, payload: tone(450, 1) }
+        : p,
+    );
+    const early = a.packets.map((p) =>
+      p.direction === "caller" && p.atUs > 1130000
+        ? { ...p, payload: tone(450, 1) }
+        : p,
+    );
+    expect(() =>
+      judge({ ...a, packets: early }, { ...b, packets: disjoint }),
+    ).toThrow("disjoint_media");
+    b.packets.splice(4, 1);
+    expect(() => judge()).toThrow("rtp_loss_or_duplicate");
+  });
+  test("incomplete evidence or a successful process exit with a drain timeout fails", () => {
+    const log =
+      "Drain complete. Drained 0 sessions (timedOut: false). Exiting.";
+    expect(checkDrain(log, 0).timedOut).toBe(false);
+    expect(() => checkDrain(log.replace("false", "true"), 0)).toThrow(
+      "timedOut: true",
+    );
+    expect(() => checkDrain("", 0)).toThrow("missing_drain_result");
+    expect(() => checkDrain(log, 1)).toThrow("missing_drain_result");
+    const clean = {
+      channels: 0,
+      bridges: 0,
+      stored: 0,
+      files: 0,
+      gaps: 0,
+      open: 0,
+    };
+    checkResources(clean);
+    for (const key of Object.keys(clean))
+      expect(() => checkResources({ ...clean, [key]: 1 })).toThrow(
+        "unclean_" + key,
+      );
+  });
+  test("counts all side effects and requires a single durable close per admitted leg", () => {
+    const counts = {
+      admissions: 2,
+      calls: 2,
+      sessions: 2,
+      handoffs: 0,
+      legs: 2,
+      endings: 2,
+      checkpoints: 0,
+      recordings: 0,
+      intents: 0,
+      confirmations: 0,
+      commands: 0,
+      work: 0,
+      orders: 0,
+    };
+    checkEffects(counts, 2, 2);
+    for (const [key, count] of Object.entries(counts))
+      expect(() => checkEffects({ ...counts, [key]: count + 1 }, 2, 2)).toThrow(
+        "unexpected_" + key,
+      );
+    const row = {
+      session: "s",
+      call: "c",
+      leg: "l",
+      commit: "none",
+      recording: "starting",
+      recorder: null,
+      ended: true,
+      endings: 1,
+      dialog: "closed",
+      media: "ended",
+      crm: "closed",
+      crmEnd: "2026-12-30T00:00:00Z",
+    };
+    checkReceipt(row, row, true);
+    expect(() => checkReceipt({ ...row, leg: "other" }, row, true)).toThrow(
+      "changed_receipt",
+    );
+    expect(() => checkReceipt({ ...row, endings: 2 }, row, true)).toThrow(
+      "incomplete_closure",
+    );
+    expect(() =>
+      checkReceipt({ ...row, recording: "finalizing" }, row, true),
+    ).toThrow("unexpected_transaction_or_recording");
+    expect(() =>
+      checkReceipt({ ...row, commit: "pending" }, row, true),
+    ).toThrow("unexpected_transaction_or_recording");
+  });
 });

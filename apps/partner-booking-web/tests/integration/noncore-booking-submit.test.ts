@@ -15,6 +15,7 @@ import ProgramSite from "@/app/[tenantSlug]/program/site/page";
 import { PartnerBookingForm } from "@/components/partner-booking-form";
 import {
   createDefaultPartnerBookingDraft,
+  getPartnerMapSubmitGate,
   type PartnerBookingDraftValues,
   type PartnerBookingSubmission,
 } from "@/lib/partner-booking-form";
@@ -617,6 +618,350 @@ describe("actual PartnerBookingForm", () => {
       );
     },
   );
+
+  it.each(["pickup", "dropoff"] as const)(
+    "F08 rejects a stale %s before booking, but keeps the new text for outage review",
+    async (side) => {
+      const f = transport("travel_agency_transfer");
+      const text = "新北市合成接送點";
+      const input = {
+        ...f.submission,
+        draft: { ...f.submission.draft, [side + "Address"]: text },
+      };
+      expect(await f.submit(input)).toMatchObject({
+        ok: false,
+        errorCode: "PARTNER_BOOKING_INVALID",
+      });
+      expect(f.commands).toHaveLength(0);
+      const result = await f.submit({
+        ...input,
+        providerState: {
+          available: false,
+          degraded: true,
+          reasonCode: "request_failed",
+        },
+      });
+      expect(result.ok).toBe(true);
+      expect(f.commands).toHaveLength(1);
+      expect(f.commands[0]?.[side]).toEqual({
+        address: text,
+        surface: "partner_booking",
+      });
+      const other = side === "pickup" ? "dropoff" : "pickup";
+      expect(f.commands[0]?.[other]).toEqual(f.submission[other]);
+      expect(f.commands[0]?.mapFallbackReview).toMatchObject({
+        reasonCode: "dispatch_manual_review_required",
+        providerAvailable: false,
+      });
+    },
+  );
+
+  it("F08 rejects stale pickup and dropoff together before booking, and drops both stale coordinates on outage review", async () => {
+    const f = transport("travel_agency_transfer");
+    const pickupText = "新北市合成上車點 A";
+    const dropoffText = "新北市合成下車點 B";
+    const input = {
+      ...f.submission,
+      draft: {
+        ...f.submission.draft,
+        pickupAddress: pickupText,
+        dropoffAddress: dropoffText,
+      },
+    };
+    expect(await f.submit(input)).toMatchObject({
+      ok: false,
+      errorCode: "PARTNER_BOOKING_INVALID",
+    });
+    expect(f.commands).toHaveLength(0);
+    const result = await f.submit({
+      ...input,
+      providerState: {
+        available: false,
+        degraded: true,
+        reasonCode: "request_failed",
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(f.commands).toHaveLength(1);
+    expect(f.commands[0]?.pickup).toEqual({
+      address: pickupText,
+      surface: "partner_booking",
+    });
+    expect(f.commands[0]?.dropoff).toEqual({
+      address: dropoffText,
+      surface: "partner_booking",
+    });
+    expect(f.commands[0]?.pickup).not.toHaveProperty("lat");
+    expect(f.commands[0]?.pickup).not.toHaveProperty("lng");
+    expect(f.commands[0]?.dropoff).not.toHaveProperty("lat");
+    expect(f.commands[0]?.dropoff).not.toHaveProperty("lng");
+    expect(f.commands[0]?.mapFallbackReview).toMatchObject({
+      reasonCode: "dispatch_manual_review_required",
+      providerAvailable: false,
+    });
+  }, 15000);
+
+  it("F08 preserves outside_service_area and empty-text blocking during map outage while blocking stale edits when healthy", () => {
+    const pickupPin = {
+      address: "Taipei 101",
+      coordinateSource: "provider_candidate" as const,
+      lat: 25.033,
+      lng: 121.5654,
+    };
+    const dropoffPin = {
+      address: "Taipei Main Station",
+      coordinateSource: "provider_candidate" as const,
+      lat: 25.047762,
+      lng: 121.517017,
+    };
+    const providerDown = {
+      available: false,
+      degraded: true,
+      reasonCode: "provider_unhealthy" as const,
+    };
+    const providerUp = {
+      available: true,
+      degraded: false,
+      reasonCode: "available" as const,
+    };
+    const notServiceable = {
+      decision: "not_serviceable" as const,
+      serviceProductType: "credit_card_airport_transfer" as const,
+      evaluatedAt: "2026-12-27T00:00:00.000Z",
+      stops: [],
+      serviceAreaCodes: [],
+      geometryVersionRefs: [],
+      reasonCodes: ["out_of_area"],
+      reasonMessages: [],
+    };
+    const serviceable = {
+      ...notServiceable,
+      decision: "serviceable" as const,
+      serviceAreaCodes: ["TPE"],
+      reasonCodes: ["ok"],
+    };
+
+    expect(
+      getPartnerMapSubmitGate({
+        draft: {
+          pickupAddress: "Taipei 101",
+          dropoffAddress: "Taoyuan Airport T1",
+        },
+        pickup: pickupPin,
+        dropoff: dropoffPin,
+        serviceability: notServiceable,
+        providerState: providerDown,
+      }),
+    ).toEqual({
+      blocking: true,
+      code: "outside_service_area",
+    });
+
+    expect(
+      getPartnerMapSubmitGate({
+        draft: {
+          pickupAddress: "",
+          dropoffAddress: "Taoyuan Airport T1",
+        },
+        pickup: pickupPin,
+        dropoff: dropoffPin,
+        serviceability: serviceable,
+        providerState: providerDown,
+      }),
+    ).toEqual({
+      blocking: true,
+      code: "coordinates_required",
+    });
+
+    expect(
+      getPartnerMapSubmitGate({
+        draft: {
+          pickupAddress: "Taipei 101",
+          dropoffAddress: "Edited Dropoff Address",
+        },
+        pickup: pickupPin,
+        dropoff: dropoffPin,
+        serviceability: serviceable,
+        providerState: providerUp,
+      }),
+    ).toEqual({
+      blocking: true,
+      code: "coordinates_required",
+    });
+  });
+
+  it.each(["single", "tour"] as const)(
+    "F08 waits for a new map selection after a %s transfer address edit",
+    async (mode) => {
+      vi.stubGlobal("React", React);
+      const f = transport("travel_agency_transfer");
+      const action = vi.fn(f.submit);
+      const { container } = render(
+        React.createElement(PartnerBookingForm, {
+          brand: BRAND_TEMPLATES.ACME,
+          entry: f.entry,
+          eligibilityVerificationId: null,
+          initialDraft: draftFor(),
+          submitBookingAction: action,
+        }),
+      );
+      const tour = mode === "tour";
+      if (tour) {
+        fireEvent.click(
+          screen.getByRole("button", { name: "載入模擬團務計畫" }),
+        );
+        fireEvent.change(screen.getByLabelText("選定規劃車位"), {
+          target: { value: "SIM-slot-B" },
+        });
+        fireEvent.click(screen.getByRole("button", { name: "新增停靠點" }));
+        const stopPicker = within(
+          screen.getByRole("region", { name: "停靠地點 1" }),
+        );
+        fireEvent.change(stopPicker.getByRole("textbox", { name: "搜尋地址" }), {
+          target: { value: "taipei main" },
+        });
+        fireEvent.click(stopPicker.getByRole("button", { name: "搜尋" }));
+        fireEvent.click(
+          await stopPicker.findByRole("button", {
+            name: /Taipei Main Station/,
+          }),
+        );
+      }
+      await chooseActualMapLocations(container);
+      const submit = screen.getByRole("button", {
+        name: "建立預約",
+      }) as HTMLButtonElement;
+      await waitFor(() => expect(submit.disabled).toBe(false));
+      const pickup = screen.getByLabelText("上車地點") as HTMLInputElement;
+      const dropoff = screen.getByLabelText("下車地點") as HTMLInputElement;
+      const changed = tour ? dropoff : pickup;
+      const kept = tour ? pickup : dropoff;
+      const saved = kept.value;
+      const description = (control: HTMLElement) =>
+        (control.getAttribute("aria-describedby") ?? "")
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((id) => document.getElementById(id)?.textContent ?? "")
+          .join(" ");
+      fireEvent.change(changed, { target: { value: "改到板橋" } });
+      expect(submit.disabled).toBe(true);
+      expect(
+        screen.getByTestId("partner-booking-review-summary").textContent,
+      ).toBe("此訂單在繼續前，必須先確認上下車座標。");
+      expect(description(changed)).toContain(
+        "此訂單在繼續前，必須先確認上下車座標。",
+      );
+      expect(description(kept)).not.toContain(
+        "此訂單在繼續前，必須先確認上下車座標。",
+      );
+      fireEvent.submit(submit.closest("form")!);
+      expect(action).not.toHaveBeenCalled();
+      const reselect = async (index: number, query: string, label: RegExp) => {
+        const picker = within(
+          container.querySelectorAll<HTMLElement>("[data-address-map-picker]")[
+            index
+          ]!,
+        );
+        fireEvent.click(picker.getByRole("button", { name: "清除" }));
+        expect(submit.disabled).toBe(true);
+        fireEvent.change(picker.getByRole("textbox", { name: "搜尋地址" }), {
+          target: { value: query },
+        });
+        fireEvent.click(picker.getByRole("button", { name: "搜尋" }));
+        fireEvent.click(await picker.findByRole("button", { name: label }));
+      };
+      if (tour) fireEvent.change(kept, { target: { value: "改到台北車站" } });
+      await reselect(tour ? 1 : 0, "banqiao", /Banqiao District Office/);
+      if (tour) {
+        expect(kept.value).toBe("改到台北車站");
+        expect(submit.disabled).toBe(true);
+        await reselect(0, "taipei main", /Taipei Main Station/);
+      } else {
+        expect(kept.value).toBe(saved);
+      }
+      await waitFor(() => expect(submit.disabled).toBe(false));
+      fireEvent.click(submit);
+      await screen.findByTestId("partner-booking-confirmation");
+      expect(f.commands).toHaveLength(1);
+      expect(f.commands[0]?.[tour ? "dropoff" : "pickup"]).toMatchObject({
+        address: changed.value,
+        lat: 25.011,
+        lng: 121.4636,
+      });
+      expect(f.commands[0]?.[tour ? "pickup" : "dropoff"]).toMatchObject({
+        address: kept.value,
+        lat: 25.047762,
+        lng: 121.517017,
+      });
+      if (tour) {
+        expect(f.commands[0]?.partnerBookingDetails).toMatchObject({
+          planBatchId: "SIM-batch-A",
+          planVehicleId: "SIM-slot-B",
+          groupSize: 2,
+        });
+        const details = f.commands[0]?.partnerBookingDetails as {
+          routeStops?: unknown[];
+        };
+        expect(details.routeStops).toHaveLength(1);
+      }
+    },
+    15000,
+  );
+
+  it("F08 allows outage manual-review submission from the form with text-only endpoints and no stale coordinates", async () => {
+    vi.stubGlobal("React", React);
+    vi.stubEnv("NEXT_PUBLIC_ADDRESS_PICKER_PROVIDER_MODE", "unavailable");
+    const f = transport("travel_agency_transfer");
+    const action = vi.fn(f.submit);
+    const { container } = render(
+      React.createElement(PartnerBookingForm, {
+        brand: BRAND_TEMPLATES.ACME,
+        entry: f.entry,
+        eligibilityVerificationId: null,
+        initialDraft: draftFor(),
+        submitBookingAction: action,
+      }),
+    );
+    const pickupPicker = within(
+      container.querySelectorAll<HTMLElement>("[data-address-map-picker]")[0]!,
+    );
+    fireEvent.change(pickupPicker.getByRole("textbox", { name: "搜尋地址" }), {
+      target: { value: "taipei 101" },
+    });
+    fireEvent.click(pickupPicker.getByRole("button", { name: "搜尋" }));
+    fireEvent.change(screen.getByLabelText("上車地點"), {
+      target: { value: "新北市合成上車點 A" },
+    });
+    fireEvent.change(screen.getByLabelText("下車地點"), {
+      target: { value: "新北市合成下車點 B" },
+    });
+    const submit = screen.getByRole("button", {
+      name: "建立預約",
+    }) as HTMLButtonElement;
+    await waitFor(() => expect(submit.disabled).toBe(false));
+    await screen.findByText(/地圖服務中斷/);
+    fireEvent.click(submit);
+    await screen.findByTestId("partner-booking-confirmation");
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(action.mock.calls[0]?.[0]).toMatchObject({
+      pickup: null,
+      dropoff: null,
+      providerState: { available: false },
+    });
+    expect(f.commands).toHaveLength(1);
+    expect(f.commands[0]?.pickup).toEqual({
+      address: "新北市合成上車點 A",
+      surface: "partner_booking",
+    });
+    expect(f.commands[0]?.dropoff).toEqual({
+      address: "新北市合成下車點 B",
+      surface: "partner_booking",
+    });
+    expect(f.commands[0]?.mapFallbackReview).toMatchObject({
+      reasonCode: "dispatch_manual_review_required",
+      providerAvailable: false,
+    });
+  }, 15000);
 
   it("submits real map payload, preserves its command on retry and gives edited bookings a new key", async () => {
     vi.stubGlobal("React", React);

@@ -1,13 +1,17 @@
 import {
   buildProviderToolCatalog,
   parseVoiceProviderToolCall,
-  VOICE_BASELINE_SYSTEM_INSTRUCTIONS,
   type DurableApplicationEvent,
   type VoiceToolExecutionResult,
   type VoiceVerificationMethod,
 } from "@drts/contracts";
 
 import { muLawToPcm16, pcm16ToMuLaw } from "../../media/audio-codec";
+import { BookingTimingIntentTracker } from "./booking-timing-intent";
+import {
+  buildMainDialogueSystemInstructions,
+  type VoiceClock,
+} from "./current-time-context";
 import type {
   NativeAudioDuplexSession,
   NativeConfirmationInput,
@@ -67,6 +71,17 @@ export interface GeminiLiveSessionOptions {
    * unchanged. Never applied to an isolated confirmation-only setup,
    * which already filters to `respond_to_confirmation` alone. */
   availableVerificationMethods?: readonly VoiceVerificationMethod[];
+  /** Optional clock invoked on each main-dialogue setup/reconnect to inject
+   * current `Asia/Taipei` time context. Never used for isolated confirmation
+   * setups. Defaults to `() => new Date()`. */
+  now?: VoiceClock;
+  /** Opt-in flag to send `inputAudioTranscription: {}` on the main dialogue
+   * socket. Defaults to `false` because Vertex `gemini-live-2.5-flash-native-audio`
+   * (`v1beta1`) deterministically drops the main dialogue socket with WebSocket
+   * `1011` / HTTP `500` / gRPC `13` (`INTERNAL`) on Turn 2 when enabled alongside
+   * automatic VAD and function declarations (reproduced in DEV-5 Runs #37 and
+   * #38). Isolated confirmation sockets always enable `inputAudioTranscription: {}`. */
+  enableMainDialogueInputTranscription?: boolean;
 }
 
 /**
@@ -82,6 +97,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   >();
   private readonly toolCalls = new Map<string, string | null>();
   private readonly turnToolCallIds = new Set<string>();
+  private readonly bookingTimingIntent = new BookingTimingIntentTracker();
   private connection: Connection | null = null;
   private pendingConnect: Promise<void> | null = null;
   private connectAbort: AbortController | null = null;
@@ -565,6 +581,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   terminate(reason: NativeVoiceEndedReason = "closed_by_caller"): void {
     if (this.terminated) return;
     this.terminated = true;
+    this.bookingTimingIntent.reset();
     this.disconnect(reason);
   }
 
@@ -607,7 +624,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
                 {
                   text:
                     this.isolatedInstructions ??
-                    VOICE_BASELINE_SYSTEM_INSTRUCTIONS.join("\n"),
+                    buildMainDialogueSystemInstructions(this.options.now),
                 },
               ],
             },
@@ -618,7 +635,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
                   },
                   inputAudioTranscription: {},
                 }
-              : {}),
+              : this.options.enableMainDialogueInputTranscription
+                ? { inputAudioTranscription: {} }
+                : {}),
             tools: [{ functionDeclarations }],
           },
         }),
@@ -690,12 +709,16 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         }
       }
       const content = asObject(message.serverContent);
+      const inputTranscription =
+        asObject(content?.inputTranscription) ??
+        asObject(message.inputTranscription);
       if (this.isolatedInstructions)
-        this.receiveIsolatedTranscript(
-          asObject(content?.inputTranscription) ??
-            asObject(message.inputTranscription),
-        );
-      if (content?.interrupted === true) this.muteCurrentTurn();
+        this.receiveIsolatedTranscript(inputTranscription);
+      else if (inputTranscription)
+        this.receiveMainDialogueTranscript(inputTranscription);
+      if (content?.interrupted === true) {
+        this.muteCurrentTurn();
+      }
       const calls = asObject(message.toolCall)?.functionCalls;
       if (Array.isArray(calls))
         this.receiveTools(connection, calls, cancelledIds);
@@ -736,6 +759,13 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       );
     heard.finished = transcription.finished === true;
     this.onIsolatedTranscript?.();
+  }
+
+  private receiveMainDialogueTranscript(transcription: JsonObject): void {
+    this.bookingTimingIntent.recordChunk(
+      typeof transcription.text === "string" ? transcription.text : "",
+      transcription.finished === true,
+    );
   }
 
   private startTurn(): string {
@@ -819,11 +849,28 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       if (cancelledIds?.has(id) || this.toolCalls.has(id)) continue;
       if (this.toolCalls.size >= MAX_TOOL_CALLS)
         throw new Error("Gemini Live tool replay limit");
+      const callId = `${connection.generation}:${id}`;
+      if (!this.isolatedInstructions) {
+        const timingClarification = this.bookingTimingIntent.checkToolCall(
+          result.data,
+          callId,
+        );
+        if (timingClarification) {
+          this.toolCalls.set(id, null);
+          this.send({
+            toolResponse: {
+              functionResponses: [
+                { id, name: result.data.name, response: timingClarification },
+              ],
+            },
+          });
+          continue;
+        }
+      }
       this.toolCalls.set(id, result.data.name);
       this.turnToolCallIds.add(id);
       const responseId = this.startTurn();
       if (this.connection !== connection || this.mutedTurn) return;
-      const callId = `${connection.generation}:${id}`;
       this.emit({
         kind: "tool_proposal",
         responseId,
@@ -858,10 +905,15 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         }
       }
       if (!samples.length) continue;
-      if (!this.emittedAudio) this.noteModelOutput();
+      if (!this.emittedAudio) {
+        this.noteModelOutput();
+      }
       const responseId = this.startTurn();
       if (this.connection !== connection || this.mutedTurn) return;
       this.emittedAudio = true;
+      if (!this.isolatedInstructions) {
+        this.bookingTimingIntent.noteModelAudio();
+      }
       this.emit({
         kind: "audio_output",
         responseId,

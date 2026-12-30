@@ -1,5 +1,6 @@
 """Validate downloaded hosted restore evidence, not capacity/restart acceptance."""
 import argparse
+import math
 from pathlib import Path
 import re
 import sys
@@ -31,6 +32,13 @@ def validate(folder, candidate, run_id, attempt):
     for key in ("rto_runnable_seconds", "rto_readable_seconds", "readback_query_seconds"):
         require(type(restore.get(key)) in (int, float) and 0 < restore[key] < 3600, "timing_missing")
     require(restore["rto_readable_seconds"] >= restore["rto_runnable_seconds"], "rto_order_invalid")
+    # restore_drill.run() reads one monotonic clock throughout: the successful
+    # query starts after the runnable reading and ends before the readable one,
+    # so it cannot outlast the time between them. The three recorded durations
+    # and this subtraction each round by at most half an ulp of the largest
+    # value (readable); those two ulps are the whole allowance.
+    window = restore["rto_readable_seconds"] - restore["rto_runnable_seconds"]
+    require(restore["readback_query_seconds"] - window <= 2 * math.ulp(restore["rto_readable_seconds"]), "readback_query_exceeds_window")
     require(sweep.get("status") == "sweep_passed" and sweep.get("remaining_drill_instances") == [] and sweep.get("unexpected_destinations") == [], "sweep_failed")
     require(any(r.get("destination") == restore["target"] and r.get("insert_id") for r in sweep.get("create_audit_records", [])), "clone_audit_missing")
     return {"restore_readback": "passed", "capacity": "not_evaluated", "scheduled_restart": "not_evaluated"}

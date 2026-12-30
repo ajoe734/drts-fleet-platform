@@ -25,7 +25,7 @@ export const GOOGLE_TASK_ID =
 export const GOOGLE_PARENT_TASK_ID =
   "PAX-NATIVE-GOOGLE-REGISTERED-LOGIN-RETURN-20261123";
 export const ANDROID_TASK_ID =
-  "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-6";
+  "PAX-NATIVE-3DS-RETURN-TO-PAYMENT-METHODS-20261123-DEV-7";
 
 export const HOSTS = Object.freeze({
   api: "api.pax-ios.test",
@@ -52,7 +52,28 @@ export const POLICY_VERSION = "sim-1";
 const API = "/api/passenger-app";
 const ORDER_RESULT_PATH = `${API}/payment-methods/ecpay/order-result`;
 const RETURN_PAGE_PATH = "/account/payment-methods";
-const PASSENGER_ID = "sim-passenger-1";
+/**
+ * Two made-up passengers; the names A and B are only used here and in the log.
+ * `cardPrefix` tells their cards apart on the screen.
+ */
+const PASSENGERS = Object.freeze({
+  A: {
+    account: "A",
+    id: "sim-passenger-1",
+    name: "模擬乘客",
+    subject: "sim-subject",
+    identityId: "sim-identity-1",
+    cardPrefix: "sim-card-",
+  },
+  B: {
+    account: "B",
+    id: "sim-passenger-2",
+    name: "第二位模擬乘客",
+    subject: "sim-subject-2",
+    identityId: "sim-identity-2",
+    cardPrefix: "sim-card-b-",
+  },
+});
 const GOOGLE_PAGE_PATH = "/google/authorize";
 const GOOGLE_RETURN_PATH = "/auth/callback/google";
 /** A Google web client returns to a registered HTTPS address, never to an App. */
@@ -69,8 +90,11 @@ export const encodeGoogleState = (rawState) =>
  * script cannot open the App and only the page's own link is left. When the
  * script works the page closes at once and that link could never be tapped.
  *
- * The Google scenarios come last and sign out first: the ones before them share
- * the sign-in of `login_return`.
+ * `oneCardEach` starts the scenario with one card for each passenger, whatever
+ * the scenarios before it left.
+ *
+ * The last five sign out first: the ones before them share the sign-in of
+ * `login_return`.
  */
 export const SCENARIOS = Object.freeze({
   cold_start_signed_out: {
@@ -112,6 +136,20 @@ export const SCENARIOS = Object.freeze({
     acceptance: "App 已結束時由付款返回連結冷啟動（已登入）",
     check: checkColdStartSignedIn,
   },
+  account_switch_pending: {
+    acceptance:
+      "3DS 待確認時換帳號，前一位乘客的卡片、待確認狀態與付款返回連結都不影響下一位",
+    cardAppears: false,
+    oneCardEach: true,
+    check: checkAccountSwitchPending,
+  },
+  pending_dismissed: {
+    acceptance:
+      "取消 3DS 後重開 App 並關閉待確認狀態，可重新綁卡且清單只多一張卡",
+    cardAppears: true,
+    oneCardEach: true,
+    check: checkPendingDismissed,
+  },
   google_login_return: {
     acceptance: "Google 登入經正式 HTTPS 回呼頁自動返回 App 並完成登入",
     check: checkGoogleLoginReturn,
@@ -127,6 +165,40 @@ export const SCENARIOS = Object.freeze({
   },
 });
 
+/**
+ * Only Android ends an App's process and keeps its place among the recent apps.
+ * A link is then handed to that old place, which keeps the link it was first
+ * opened with. See tests/e2e/pax-native-android-return/README.md.
+ */
+export const ANDROID_SCENARIOS = Object.freeze({
+  reopened_from_recents: {
+    acceptance: "從最近使用清單重開 App 時不沿用舊的付款返回連結",
+    after: "cold_start_signed_in",
+    check: checkReopenedFromRecents,
+  },
+  system_ended_payment: {
+    acceptance: "Android 結束 App 程序後由付款返回連結直接開到付款方式頁",
+    after: "reopened_from_recents",
+    check: checkColdStartSignedIn,
+  },
+  // Signs out first, so it follows the scenarios that share a sign-in.
+  system_ended_login: {
+    acceptance: "Android 結束 App 程序後由登入返回連結回到登入畫面且可再次登入",
+    after: "google_cancelled",
+    check: checkSystemEndedLogin,
+  },
+});
+const ALL_SCENARIOS = Object.freeze({ ...SCENARIOS, ...ANDROID_SCENARIOS });
+
+/** In the order they run: Android puts its own ones between the shared ones. */
+export function scenariosOf(platform = "ios") {
+  const names = Object.keys(SCENARIOS);
+  if (platform === "android")
+    for (const [name, { after }] of Object.entries(ANDROID_SCENARIOS))
+      names.splice(names.indexOf(after) + 1, 0, name);
+  return names;
+}
+
 /* ------------------------------------------------------------------ checks */
 
 const isList = (event) =>
@@ -134,24 +206,46 @@ const isList = (event) =>
   event.method === "GET" &&
   event.path === `${API}/payment-methods` &&
   !event.query?.binding_session;
+/** Only the home screen asks for fares. It reads the card list as well. */
+const isHome = (event) =>
+  event.caller === "app" && event.path === `${API}/fares`;
 const isBind = (event) =>
   event.caller === "app" &&
   event.method === "POST" &&
   event.path === `${API}/payment-methods`;
+const isActionRequiredBind = (event) =>
+  isBind(event) &&
+  event.status === 200 &&
+  event.note?.result === "action_required";
 const isPage = (host) => (event) => event.host === host && event.status === 200;
-const isThreeDsPage = isPage(HOSTS.threeDs);
+const isThreeDsPage = (event) =>
+  isPage(HOSTS.threeDs)(event) && event.path === "/verify";
 const isLoginPage = (event) =>
   isPage(HOSTS.login)(event) && event.path === "/authorize";
 const isGooglePage = (event) =>
   isPage(HOSTS.login)(event) && event.path === GOOGLE_PAGE_PATH;
 const isGoogleReturnPage = (event) =>
   isPage(HOSTS.web)(event) && event.path === GOOGLE_RETURN_PATH;
-const isGoogleStart = (event) =>
+const isOAuthStep = (provider, step) => (event) =>
   event.caller === "app" &&
-  event.path === `${API}/auth/oauth/google/start` &&
+  event.path === `${API}/auth/oauth/${provider}/${step}` &&
   event.status === 200;
+const isLineStart = isOAuthStep("line", "start");
+const isGoogleStart = isOAuthStep("google", "start");
+const sameLogin = (event, start) =>
+  start.note?.login != null && event.note?.login === start.note.login;
+const sameBinding = (event, bind) =>
+  bind.note?.binding != null && event.note?.binding === bind.note.binding;
 const isReturnPage = (event) =>
   isPage(HOSTS.web)(event) && event.path === RETURN_PAGE_PATH;
+const isAccountRead = (event) =>
+  event.caller === "app" &&
+  event.method === "GET" &&
+  event.path === `${API}/me` &&
+  event.status === 200;
+/** The same request, made with the session of this passenger. */
+const as = (account, matches) => (event) =>
+  matches(event) && event.note?.account === account;
 
 /**
  * The App runs once it has sent a request after the last `cold_start` marker.
@@ -165,12 +259,20 @@ function hasColdStarted(own) {
     opened !== -1 && own.slice(opened).some((event) => event.caller === "app")
   );
 }
-const hasSent = (isWanted) => (own) => own.some(isWanted);
-/** A second Google sign-in must not be satisfied by the pages of the first. */
-const hasSentForLastGoogleSignIn = (isWanted) => (own) => {
-  const start = own.findLastIndex(isGoogleStart);
-  return start !== -1 && own.slice(start).some(isWanted);
-};
+/** After the last `isStart`, or at all when there was none. */
+const hasSentAfter = (isStart, isWanted) => (own) =>
+  own.slice(own.findLastIndex(isStart) + 1).some(isWanted);
+/** A second attempt must not be satisfied by a page from an earlier session. */
+const hasSentSinceLast =
+  (isStart, isWanted, matchesStart = () => true) =>
+  (own) => {
+    const startIndex = own.findLastIndex(isStart);
+    if (startIndex === -1) return false;
+    const start = own[startIndex];
+    return own
+      .slice(startIndex + 1)
+      .some((event) => isWanted(event) && matchesStart(event, start));
+  };
 
 /**
  * What the flow waits for through `/wait/<name>` instead of on the screen,
@@ -180,12 +282,21 @@ const hasSentForLastGoogleSignIn = (isWanted) => (own) => {
  * has taken longer than the 90 seconds the screen check allows. See README.md.
  */
 const WAITS = Object.freeze({
-  login_page: hasSent(isLoginPage),
-  card_form: hasSent(isPage(HOSTS.cardSdk)),
-  three_ds_page: hasSent(isThreeDsPage),
-  return_page: hasSent(isReturnPage),
-  google_page: hasSentForLastGoogleSignIn(isGooglePage),
-  google_return_page: hasSentForLastGoogleSignIn(isGoogleReturnPage),
+  login_page: hasSentSinceLast(isLineStart, isLoginPage, sameLogin),
+  // Every way to the card form passes a screen that reads the account.
+  card_form: hasSentAfter(isAccountRead, isPage(HOSTS.cardSdk)),
+  three_ds_page: hasSentSinceLast(
+    isActionRequiredBind,
+    isThreeDsPage,
+    sameBinding,
+  ),
+  return_page: hasSentAfter(isBind, isReturnPage),
+  google_page: hasSentSinceLast(isGoogleStart, isGooglePage, sameLogin),
+  google_return_page: hasSentSinceLast(
+    isGoogleStart,
+    isGoogleReturnPage,
+    sameLogin,
+  ),
   cold_start: hasColdStarted,
 });
 
@@ -206,9 +317,12 @@ function reader(events) {
       return found;
     },
     mark(label) {
+      return this.markAfter(label, null);
+    },
+    markAfter(label, after) {
       return this.need(
         `flow marker ${label}`,
-        null,
+        after,
         (event) => event.caller === "flow" && event.path === label,
       );
     },
@@ -235,17 +349,16 @@ function finish(read, evidence) {
 }
 
 /** Bind, open 3DS, answer it, formal return page, tap, then a new list read. */
-function checkReturn(events, { returnStatus, newCards }) {
-  const read = reader(events);
+function readReturn(read, after, { returnStatus, newCards }) {
   const bind = read.need(
     "card binding that asks for 3DS",
-    null,
-    (event) => isBind(event) && event.note?.result === "action_required",
+    after,
+    isActionRequiredBind,
   );
   const threeDs = read.need(
     "3DS page opened in the payment browser",
     bind,
-    isThreeDsPage,
+    (event) => isThreeDsPage(event) && sameBinding(event, bind),
   );
   const answer = read.need(
     "3DS form posted to the passenger web site",
@@ -261,7 +374,7 @@ function checkReturn(events, { returnStatus, newCards }) {
     answer,
     (event) => isReturnPage(event) && event.query?.ecpay_3ds === returnStatus,
   );
-  const tap = read.mark("return_tap");
+  const tap = read.markAfter("return_tap", after);
   if (page && tap && tap.seq < page.seq)
     read.problems.push("the return was tapped before the return page loaded");
   // A list read while the browser is open would make the later one ambiguous.
@@ -283,15 +396,16 @@ function checkReturn(events, { returnStatus, newCards }) {
         `the list after the return has ${added} new card(s), expected ${newCards}`,
       );
   }
-  const requery = newCards === 0 ? checkRequery(read, list) : undefined;
+  return { bind, threeDs, answer, page, tap, list };
+}
+function checkReturn(events, expected) {
+  const read = reader(events);
+  const found = readReturn(read, null, expected);
   return finish(read, {
-    bind,
-    threeDs,
-    answer,
-    page,
-    tap,
-    list,
-    ...(newCards === 0 ? { requery } : {}),
+    ...found,
+    ...(expected.newCards === 0
+      ? { requery: checkRequery(read, found.list) }
+      : {}),
   });
 }
 function checkRequery(read, after) {
@@ -312,12 +426,12 @@ function checkClosedBrowser(events) {
   const bind = read.need(
     "card binding that asks for 3DS",
     null,
-    (event) => isBind(event) && event.note?.result === "action_required",
+    isActionRequiredBind,
   );
   const threeDs = read.need(
     "3DS page opened in the payment browser",
     bind,
-    isThreeDsPage,
+    (event) => isThreeDsPage(event) && sameBinding(event, bind),
   );
   const close = read.mark("close_browser");
   if (
@@ -336,39 +450,237 @@ function checkClosedBrowser(events) {
   const requery = checkRequery(read, list);
   return finish(read, { bind, threeDs, close, list, requery });
 }
-function checkLoginReturn(events) {
-  const read = reader(events);
-  const start = read.need(
-    "sign-in started by the App",
-    null,
-    (event) =>
-      event.caller === "app" &&
-      event.path === `${API}/auth/oauth/line/start` &&
-      event.status === 200,
-  );
+/** The four requests of one LINE sign-in; `account` says whose it must be. */
+function readLineSignIn(read, after, account) {
+  const whose = (what) => (account ? `${what} as ${account}` : what);
+  const own = (matches) => (account ? as(account, matches) : matches);
+  const start = read.need("sign-in started by the App", after, isLineStart);
+  const forThisLogin = (matches) => (event) =>
+    matches(event) && sameLogin(event, start);
   const page = read.need(
     "sign-in page opened in the browser",
     start,
-    isLoginPage,
+    forThisLogin(isLoginPage),
   );
   const callback = read.need(
-    "App exchanged the returned code",
+    whose("App exchanged the returned code"),
     page,
-    (event) =>
-      event.caller === "app" &&
-      event.path === `${API}/auth/oauth/line/callback` &&
-      event.status === 200,
+    forThisLogin(own(isOAuthStep("line", "callback"))),
   );
-  const account = read.need(
-    "App read the account after signing in",
+  const accountRead = read.need(
+    whose("App read the account after signing in"),
     callback,
-    (event) =>
-      event.caller === "app" &&
-      event.method === "GET" &&
-      event.path === `${API}/me` &&
-      event.status === 200,
+    forThisLogin(own(isAccountRead)),
   );
-  return finish(read, { start, page, callback, account });
+  return { start, page, callback, account: accountRead };
+}
+function checkLoginReturn(events) {
+  const read = reader(events);
+  return finish(read, readLineSignIn(read, null));
+}
+/**
+ * A leaves a 3DS check unconfirmed and signs out, B signs in on the same phone,
+ * opens A's return link in the running App and again to start it, and then A
+ * comes back. Both have one card from the start, so B's own card would confirm
+ * a check of A that is still there; the screen checks look for that success.
+ */
+function checkAccountSwitchPending(events) {
+  const read = reader(events);
+  const signedOut = read.mark("signed_out");
+  const first = readLineSignIn(read, signedOut, "A");
+  const cancelled = readReturn(read, first.account, {
+    returnStatus: "failed",
+    newCards: 0,
+  });
+  const signOut = (account, after) =>
+    read.need(
+      `sign-out of ${account} in the App`,
+      after,
+      as(
+        account,
+        (event) =>
+          event.caller === "app" &&
+          event.path === `${API}/auth/logout` &&
+          event.status === 200,
+      ),
+    );
+  const listOf = (account, what, after) =>
+    read.need(`${account}'s card list ${what}`, after, as(account, isList));
+
+  const leaves = signOut("A", cancelled.list);
+  const second = readLineSignIn(read, leaves, "B");
+  const opened = read.markAfter("b_payment_screen", second.account);
+  const list = listOf("B", "on the payment screen", opened);
+  const form = read.need(
+    "card form opened as B",
+    list,
+    as(
+      "B",
+      (event) =>
+        event.path === `${API}/payment-methods` &&
+        Boolean(event.query?.binding_session) &&
+        event.status === 200,
+    ),
+  );
+  const link = read.markAfter("old_link_opened", form);
+  const listAfterLink = listOf("B", "after A's old return link", link);
+  const started = readColdStart(read, listAfterLink, "B");
+  const openedAgain = read.markAfter("b_payment_screen_again", started.seen);
+  const listAgain = listOf("B", "after that link started the App", openedAgain);
+  const leavesAgain = signOut("B", listAgain);
+
+  const third = readLineSignIn(read, leavesAgain, "A");
+  const back = read.markAfter("a_payment_screen", third.account);
+  const listOfA = listOf("A", "after coming back", back);
+
+  for (const [account, other, from, to] of [
+    ["A", "B", first.callback, leaves],
+    ["B", "A", second.callback, leavesAgain],
+    ["A", "B", third.callback, { seq: Infinity }],
+  ])
+    if (
+      to &&
+      read.between(
+        from,
+        to,
+        as(other, () => true),
+      ).length > 0
+    )
+      read.problems.push(
+        `the App used ${other}'s session while ${account} was signed in`,
+      );
+  if (events.some((event) => isList(event) && (event.note?.cards ?? 1) !== 1))
+    read.problems.push(
+      "a card list did not hold exactly the passenger's own card",
+    );
+  if (events.some((event) => isBind(event) && event.note?.account !== "A"))
+    read.problems.push("a card binding was sent that was not A's own");
+  else checkBindings(read, events, 1);
+  return finish(read, {
+    signedOut,
+    ...first,
+    ...named("cancelled", cancelled),
+    signOutA: leaves,
+    ...named("b", second),
+    paymentB: opened,
+    listB: list,
+    formB: form,
+    oldLink: link,
+    listAfterLink,
+    ...named("bLink", started),
+    paymentBAgain: openedAgain,
+    listBAgain: listAgain,
+    signOutB: leavesAgain,
+    ...named("a", third),
+    paymentA: back,
+    listA: listOfA,
+  });
+}
+/** Cancel 3DS, open the App again, close the unconfirmed check, bind again. */
+function checkPendingDismissed(events) {
+  const read = reader(events);
+  const signedOut = read.mark("signed_out");
+  const signIn = readLineSignIn(read, signedOut, "A");
+  const cancelled = readReturn(read, signIn.account, {
+    returnStatus: "failed",
+    newCards: 0,
+  });
+  const started = readColdStart(read, cancelled.list, "A");
+  const list = read.need(
+    "App list read on the payment screen after it was opened again",
+    started.seen,
+    as("A", isList),
+  );
+  const dismissed = read.markAfter("dismiss_pending", list);
+  const bound = readReturn(read, dismissed, {
+    returnStatus: "completed",
+    newCards: 1,
+  });
+  if (
+    cancelled.bind &&
+    bound.bind &&
+    cancelled.bind.note.cards !== bound.bind.note.cards
+  )
+    read.problems.push("the list changed between the two card bindings");
+  checkBindings(read, events, 2);
+  return finish(read, {
+    signedOut,
+    ...signIn,
+    ...named("cancelled", cancelled),
+    ...started,
+    listAgain: list,
+    dismissed,
+    ...named("bound", bound),
+  });
+}
+/** Steps that occur more than once in a scenario, under names of their own. */
+const named = (prefix, steps) =>
+  Object.fromEntries(
+    Object.entries(steps).map(([name, event]) => [
+      `${prefix}${name[0].toUpperCase()}${name.slice(1)}`,
+      event,
+    ]),
+  );
+/**
+ * The account is read before the flow leaves the first screen, so a read by the
+ * account screen of an App that never ended does not count as a start.
+ */
+function readColdStart(read, after, account) {
+  const open = read.markAfter("cold_start", after);
+  const restored = read.need(
+    "App read the account after it was opened again",
+    open,
+    as(account, isAccountRead),
+  );
+  const seen = read.markAfter("cold_start_seen", restored);
+  return { open, restored, seen };
+}
+function checkBindings(read, events, expected) {
+  const sent = events.filter(isBind).length;
+  if (sent > expected)
+    read.problems.push(
+      `the App sent ${sent} card bindings, expected ${expected}`,
+    );
+}
+/** The link belongs to a sign-in that ended with the App's process. */
+function checkSystemEndedLogin(events) {
+  const read = reader(events);
+  const start = read.need(
+    "sign-in started before the App ended",
+    null,
+    isLineStart,
+  );
+  const page = read.need(
+    "sign-in page opened in the browser before the App ended",
+    start,
+    (event) => isLoginPage(event) && sameLogin(event, start),
+  );
+  const open = read.mark("cold_start");
+  if (page && open && open.seq < page.seq)
+    read.problems.push("the App was started before the sign-in page loaded");
+  const providers = read.need(
+    "sign-in options read after the cold start",
+    open,
+    (event) => event.caller === "app" && event.path === `${API}/auth/providers`,
+  );
+  const again = readLineSignIn(read, providers);
+  const usesSession = (event) =>
+    event.caller === "app" &&
+    (isList(event) ||
+      isHome(event) ||
+      [`${API}/me`, `${API}/auth/oauth/line/callback`].includes(event.path));
+  if (read.between(open, again.start, usesSession).length > 0)
+    read.problems.push("the old sign-in link gave the App a session");
+  return finish(read, {
+    start,
+    page,
+    open,
+    providers,
+    startAgain: again.start,
+    pageAgain: again.page,
+    callback: again.callback,
+    account: again.account,
+  });
 }
 /** The five requests of one Google sign-in, all of the same transaction. */
 function readGoogleSignIn(read, after) {
@@ -514,12 +826,12 @@ function checkColdStartSignedIn(events) {
   const bind = read.need(
     "card binding that asks for 3DS",
     null,
-    (event) => isBind(event) && event.note?.result === "action_required",
+    isActionRequiredBind,
   );
   const threeDs = read.need(
     "3DS page opened in the payment browser",
     bind,
-    isThreeDsPage,
+    (event) => isThreeDsPage(event) && sameBinding(event, bind),
   );
   const page = read.need(
     "formal return page opened in Safari",
@@ -548,11 +860,68 @@ function checkColdStartSignedIn(events) {
   if (events.filter(isBind).length > 1)
     read.problems.push("the App sent another card binding");
   const requery = checkRequery(read, list);
+  if (read.between(open, requery, isHome).length > 0)
+    read.problems.push("the App opened the home screen, not the payment one");
   return finish(read, { bind, threeDs, page, open, account, list, requery });
+}
+/**
+ * The first cold start is by the link, so that link is the one Android keeps.
+ * The second one is by the passenger, from the recent apps.
+ */
+function checkReopenedFromRecents(events) {
+  const read = reader(events);
+  const bind = read.need(
+    "card binding that asks for 3DS",
+    null,
+    (event) => isBind(event) && event.note?.result === "action_required",
+  );
+  const page = read.need(
+    "formal return page opened in the browser",
+    bind,
+    (event) => isReturnPage(event) && event.query?.ecpay_3ds === "completed",
+  );
+  const open = read.mark("cold_start");
+  if (page && open && open.seq < page.seq)
+    read.problems.push("the App was started before the return page loaded");
+  const list = read.need(
+    "App list read after the cold start",
+    open,
+    (event) => isList(event) && event.status === 200,
+  );
+  const reopen = read.mark("reopened");
+  if (read.between(open, reopen, isHome).length > 0)
+    read.problems.push("the link did not open the payment screen first");
+  const home = read.need(
+    "home screen after opening the App from the recent apps",
+    reopen,
+    isHome,
+  );
+  const ask = read.mark("open_payment_screen");
+  if (home && ask && ask.seq < home.seq)
+    read.problems.push("the passenger left before the home screen opened");
+  const listAgain = read.need(
+    "App list read on the payment screen the passenger opened",
+    ask,
+    (event) => isList(event) && event.status === 200,
+  );
+  if (bind && listAgain && listAgain.note.cards !== bind.note.cards)
+    read.problems.push("the list changed without a finished 3DS");
+  if (events.filter(isBind).length > 1)
+    read.problems.push("the App sent another card binding");
+  return finish(read, {
+    bind,
+    page,
+    open,
+    list,
+    reopen,
+    home,
+    ask,
+    listAgain,
+  });
 }
 
 export function checkScenario(name, events) {
-  const scenario = SCENARIOS[name];
+  const scenario = ALL_SCENARIOS[name];
   if (!scenario) throw new Error(`unknown scenario: ${name}`);
   const own = events.filter((event) => event.scenario === name);
   const result = scenario.check(own);
@@ -588,8 +957,8 @@ function readGoogleReturn(name, events, byTap) {
 }
 
 /**
- * Only what the receipt says differs between the two; scenarios and checks are
- * the same. See tests/e2e/pax-native-android-return/README.md.
+ * What the receipt says differs between the two, and Android has scenarios of
+ * its own; the shared ones and their checks are the same.
  */
 const PLATFORMS = Object.freeze({
   ios: {
@@ -601,8 +970,6 @@ const PLATFORMS = Object.freeze({
       appleCertificate: false,
       note: "Ad-hoc simulator signature only; it cannot be installed on a phone.",
     },
-    observe: () => ({}),
-    notVerified: {},
   },
   android: {
     task: ANDROID_TASK_ID,
@@ -613,19 +980,6 @@ const PLATFORMS = Object.freeze({
       googlePlay: false,
       note: "Signed with the public debug key of Expo's project template, which Google Play refuses.",
     },
-    observe(events) {
-      const own = events.filter(
-        (event) => event.scenario === "observe_system_ended_app",
-      );
-      let screen = "not_observed";
-      // Sent by run-emulator.sh when Android's own log shows the App's end.
-      if (wasMarked(own, "app_restarted")) {
-        if (wasMarked(own, "system_ended_payment")) screen = "payment_methods";
-        else if (wasMarked(own, "system_ended_home")) screen = "home";
-      }
-      return { afterAndroidEndedTheApp: screen };
-    },
-    notVerified: { releaseSigning: "unverified" },
   },
 });
 const wasMarked = (events, label) =>
@@ -635,7 +989,7 @@ const wasMarked = (events, label) =>
 export function buildReceipt({ build, ui, events, platform = "ios" }) {
   const phone = PLATFORMS[platform];
   if (!phone) throw new Error(`unknown platform: ${platform}`);
-  const scenarios = Object.keys(SCENARIOS).map((name) => {
+  const scenarios = scenariosOf(platform).map((name) => {
     const server = checkScenario(name, events);
     const screen = ui[name] ?? "not_run";
     return {
@@ -675,11 +1029,10 @@ export function buildReceipt({ build, ui, events, platform = "ios" }) {
         events,
         "cold_login_link_unmatched",
       ),
-      ...phone.observe(events),
     },
     notVerified: {
-      ...phone.notVerified,
       physicalDevice: "unverified",
+      releaseSigning: "unverified",
       ecpayStage: "unverified",
       googleRegistration: "unverified",
       production: "unverified",
@@ -726,10 +1079,16 @@ export function createLocalService({
   let scenario = "setup";
   let cardAppears = false;
   let cardNumber = 0;
-  const cards = [];
+  const passengers = Object.fromEntries(
+    Object.entries(PASSENGERS).map(([account, passenger]) => [
+      account,
+      { ...passenger, cards: [] },
+    ]),
+  );
+  // 3DS page to the passenger who was sent there.
   const transactions = new Map();
   const logins = new Map();
-  // Token to the sign-in it came from.
+  // Token to the sign-in it came from, which knows its passenger.
   const accessTokens = new Map();
   const refreshTokens = new Map();
   const newId = (prefix) => `${prefix}-${randomBytes(12).toString("hex")}`;
@@ -753,10 +1112,10 @@ export function createLocalService({
     events.push(event);
     return event;
   }
-  function addCard() {
+  function addCard({ cards, cardPrefix }, label = scenario) {
     cardNumber += 1;
     cards.push({
-      payment_method_id: `sim-card-${scenario}`,
+      payment_method_id: `${cardPrefix}${label}`,
       last4: String(cardNumber).padStart(4, "0"),
       card_type: "模擬卡",
       expiry_month: "12",
@@ -788,6 +1147,9 @@ export function createLocalService({
         transactionId: newId("sim-login"),
         state: provider === "google" ? encodeGoogleState(rawState) : rawState,
         code: newId("sim-code"),
+        // Only the simulated LINE page offers this one.
+        secondCode: newId("sim-code"),
+        passenger: passengers.A,
         used: false,
       };
       logins.set(login.state, login);
@@ -812,19 +1174,22 @@ export function createLocalService({
     if (!login || login.used) return fail(401, "invalid_grant");
     login.used = true;
     event.note = { login: login.number };
+    const second = provider === "line" && body.code === login.secondCode;
     if (
       login.provider !== provider ||
       body.provider !== provider ||
       login.state !== body.state ||
-      login.code !== body.code
+      (login.code !== body.code && !second)
     )
       return fail(401, "invalid_grant");
+    if (second) login.passenger = passengers.B;
+    event.note.account = login.passenger.account;
     return {
       status: 200,
       body: {
         data: {
           result: "logged_in",
-          drts_passenger_id: PASSENGER_ID,
+          drts_passenger_id: login.passenger.id,
           ...issueSession(login),
         },
       },
@@ -849,11 +1214,15 @@ export function createLocalService({
         const login = refreshTokens.get(body?.refreshToken);
         if (!refreshTokens.delete(body?.refreshToken))
           return fail(401, "invalid_grant");
+        event.note = { account: login.passenger.account };
         return ok(issueSession(login));
       }
-      case `POST ${API}/auth/logout`:
+      case `POST ${API}/auth/logout`: {
+        const login = refreshTokens.get(body?.refreshToken);
+        if (login) event.note = { account: login.passenger.account };
         refreshTokens.delete(body?.refreshToken);
         return ok({ success: true });
+      }
       case `POST ${ORDER_RESULT_PATH}`: {
         const [id, answer] = String(body?.Data ?? "").split("|");
         const transaction = transactions.get(id);
@@ -861,19 +1230,26 @@ export function createLocalService({
           return fail(400, "validation_error");
         transaction.answered = true;
         if (answer !== "complete") return ok({ status: "failed" });
-        if (cardAppears) addCard();
-        event.note = { cards: cards.length };
+        const { passenger } = transaction;
+        if (cardAppears) addCard(passenger);
+        event.note = {
+          account: passenger.account,
+          cards: passenger.cards.length,
+        };
         return ok({ status: "completed" });
       }
     }
     if (!session) return fail(401, "unauthorized");
+    const { passenger } = session;
+    const { account, cards } = passenger;
+    event.note = { account };
     switch (route) {
       case `GET ${API}/me`:
-        event.note = { login: session.number };
+        event.note = { login: session.number, account };
         return ok({
           account: {
-            drts_passenger_id: PASSENGER_ID,
-            display_name: "模擬乘客",
+            drts_passenger_id: passenger.id,
+            display_name: passenger.name,
             contact_phone_verified: false,
             terms_version: POLICY_VERSION,
             privacy_version: POLICY_VERSION,
@@ -885,10 +1261,10 @@ export function createLocalService({
         return ok({
           identities: [
             {
-              drts_passenger_id: PASSENGER_ID,
+              drts_passenger_id: passenger.id,
               provider: session.provider,
-              subject: "sim-subject",
-              identity_id: "sim-identity-1",
+              subject: passenger.subject,
+              identity_id: passenger.identityId,
             },
           ],
         });
@@ -901,14 +1277,20 @@ export function createLocalService({
             server_type: "Stage",
             sandbox: true,
           });
-        event.note = { cards: cards.length };
+        event.note = { account, cards: cards.length };
         return ok({ methods: cards });
       case `POST ${API}/payment-methods`: {
         if (!String(body?.providerToken ?? "").startsWith("simulated-"))
           return fail(400, "invalid_payment_credential");
         const id = newId("sim-3ds");
-        transactions.set(id, { answered: false });
-        event.note = { result: "action_required", cards: cards.length };
+        const binding = transactions.size + 1;
+        transactions.set(id, { number: binding, answered: false, passenger });
+        event.note = {
+          account,
+          result: "action_required",
+          cards: cards.length,
+          binding,
+        };
         return ok({
           status: "action_required",
           next_action_url: `https://${HOSTS.threeDs}/verify?id=${id}`,
@@ -1030,7 +1412,8 @@ export function createLocalService({
     }
     if (host === HOSTS.login && url.pathname === "/authorize") {
       const login = logins.get(url.searchParams.get("state"));
-      if (login?.provider === "line")
+      if (login?.provider === "line") {
+        event.note = { login: login.number };
         return send(
           response,
           event,
@@ -1038,13 +1421,27 @@ export function createLocalService({
           html,
           page(
             "模擬第三方登入",
-            `<a href="${OAUTH_CALLBACK_URI}?code=${login.code}&amp;state=${login.state}">以測試帳號登入</a>`,
+            [
+              [login.code, "以測試帳號登入"],
+              [login.secondCode, "以第二位乘客登入"],
+            ]
+              .map(
+                ([code, label]) =>
+                  `<a href="${OAUTH_CALLBACK_URI}?code=${code}&amp;state=${login.state}">${label}</a>`,
+              )
+              .join(""),
           ),
         );
+      }
     }
     if (host === HOSTS.threeDs && url.pathname === "/verify") {
       const id = url.searchParams.get("id");
-      if (transactions.has(id)) {
+      const transaction = transactions.get(id);
+      if (transaction) {
+        event.note = {
+          account: transaction.passenger.account,
+          binding: transaction.number,
+        };
         // ECPay posts its result to the merchant from the passenger's browser.
         const form = (answer, label) =>
           `<form method="post" action="https://${HOSTS.web}${ORDER_RESULT_PATH}">
@@ -1089,12 +1486,23 @@ export function createLocalService({
     if (action === "scenario") {
       scenario = name;
       cardAppears = SCENARIOS[name]?.cardAppears === true;
+      if (SCENARIOS[name]?.oneCardEach)
+        for (const passenger of Object.values(passengers)) {
+          passenger.cards.length = 0;
+          addCard(passenger, "own");
+        }
       return reply(200, { scenario });
     }
     if (action === "mark") {
       const mark = { pathname: name, searchParams: new URLSearchParams() };
       record("flow", request, mark, "control").status = 200;
       return reply(200, { marked: name });
+    }
+    if (action === "served" && WAITS[name]) {
+      const served = WAITS[name](
+        events.filter((event) => event.scenario === scenario),
+      );
+      return reply(200, { served });
     }
     if (action === "wait" && WAITS[name]) {
       const giveUpAt = Date.now() + pageWaitMs;
@@ -1108,11 +1516,12 @@ export function createLocalService({
       };
       return look();
     }
+    // For the passenger whose 3DS was answered without a card: always A.
     if (action === "deliver-card") {
-      addCard();
-      return reply(200, { cards: cards.length });
+      addCard(passengers.A);
+      return reply(200, { cards: passengers.A.cards.length });
     }
-    if (action === "check" && SCENARIOS[name])
+    if (action === "check" && ALL_SCENARIOS[name])
       return reply(200, checkScenario(name, events));
     return reply(404, { error: "unknown control action" });
   }
@@ -1187,9 +1596,11 @@ if (
   else if (command === "hosts")
     console.log([...Object.values(HOSTS), ...REFUSED_HOSTS].join("\n"));
   else if (command === "scenarios")
-    console.log(Object.keys(SCENARIOS).join("\n"));
+    console.log(scenariosOf(rest[0]).join("\n"));
   else {
-    console.error("usage: local-service.mjs serve|receipt|hosts|scenarios");
+    console.error(
+      "usage: local-service.mjs serve|receipt|hosts|scenarios [android]",
+    );
     process.exitCode = 2;
   }
 }

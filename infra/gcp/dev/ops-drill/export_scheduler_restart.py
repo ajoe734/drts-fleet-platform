@@ -977,7 +977,7 @@ def export_scheduler_restart(
 
     restart_receipt = {
         "receipt_id": f"deploy-run-{deploy_run_id}",
-        "restart_type": "controlled_revision_restart",
+        "restart_type": "deployment_rollout",
         "project": project,
         "region": region,
         "service": service,

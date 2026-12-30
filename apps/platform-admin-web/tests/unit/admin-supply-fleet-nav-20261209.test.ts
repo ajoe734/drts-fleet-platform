@@ -16,6 +16,7 @@ import type {
   VehicleContractRecord,
   VehicleRegistryRecord,
 } from "@drts/contracts";
+import * as contracts from "@drts/contracts";
 import * as canvas from "@drts/ui-web";
 import * as apiClientModule from "@drts/api-client";
 import { ApiClient } from "@drts/api-client";
@@ -74,6 +75,7 @@ function loadSupplyReviewQueuePage() {
   const load = createUiModuleLoader(appRoot, {
     react: React,
     "react/jsx-runtime": jsxRuntime,
+    "@drts/contracts": contracts,
     "@drts/ui-web": canvas,
     "@drts/api-client": apiClientModule,
     "next/link": {

@@ -55,7 +55,7 @@ describe("typed profile surname draft and omission contract", () => {
           { ...saved, profileEmail: "changed@example.com" },
           saved,
         ).driverSurname,
-      ).toBe(surname);
+      ).toBeUndefined();
     },
   );
   it.each(["", " \t\n "])(

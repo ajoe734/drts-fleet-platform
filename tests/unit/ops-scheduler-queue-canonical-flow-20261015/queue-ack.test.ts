@@ -321,13 +321,13 @@ describe("original OpsQueue canonical commands", () => {
       serviceAreaCodes: ["TPE"],
       activeFareVersionId: "controlled-fare",
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
     });
     multi.activateAuthorization(authorization.authorizationId);
     multi.addAuthorizedVehicle(authorization.authorizationId, {
       vehicleId: command.vehicleId,
       effectiveFrom: "2026-01-01T00:00:00.000Z",
-      effectiveUntil: "2027-01-01T00:00:00.000Z",
+      effectiveUntil: "2036-12-31T23:59:59.000Z",
     });
     const controller = new MultiTaxiController(multi);
     await expect(

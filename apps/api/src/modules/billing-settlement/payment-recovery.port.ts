@@ -25,8 +25,18 @@ export type PaymentRecoveryResult = {
   passengerLedgerManaged?: true;
 };
 
+/** No operator re-presentation policy exists: who may charge a card again, how
+ * often, and after which decline. The PSP itself is connected. */
+export const PAYMENT_RECAPTURE_POLICY_NOT_APPROVED =
+  "payment_recapture_policy_not_approved";
+
 export interface PaymentRecoveryPort {
   isAvailable(action: PaymentRecoveryAction): boolean;
+  /** Reason code while an action waits for a policy decision. It holds for
+   * every payment status and operator, so it is reported before either. */
+  policyHoldReasonCode(action: PaymentRecoveryAction): string | null;
+  /** Whether this deployment runs a payment's pending capture or readback. */
+  runsPendingOperations(): boolean;
   recover(
     action: PaymentRecoveryAction,
     payment: PaymentRecoverySubject,
@@ -47,16 +57,23 @@ export class UnavailablePaymentRecoveryPort implements PaymentRecoveryPort {
     return false;
   }
 
+  policyHoldReasonCode() {
+    return null;
+  }
+
+  runsPendingOperations() {
+    return false;
+  }
+
   async recover(): Promise<PaymentRecoveryResult> {
     throw new Error("Payment recovery adapter is not provisioned.");
   }
 }
 
 /**
- * `retry_capture` would re-present a failed charge to a real card/PSP
- * processor; no such processor is integrated anywhere in this repository
- * (confirmed by inventory in docs/04-uat/audit-recovery-providers-20261002.md),
- * so it stays unavailable pending SR-LIVE-FINANCE-001's authorized sandbox.
+ * Internal handoff only, with no charge core behind it: it neither captures
+ * nor runs pending operations. The module wires the passenger-core adapter
+ * below instead.
  *
  * `begin_manual_recovery` has no external side effect: it only records that
  * an operator is taking the failed payment outside the automated system for
@@ -72,6 +89,14 @@ export class PlatformManualPaymentRecoveryPort implements PaymentRecoveryPort {
     return action === "begin_manual_recovery";
   }
 
+  policyHoldReasonCode() {
+    return null;
+  }
+
+  runsPendingOperations() {
+    return false;
+  }
+
   async recover(action: PaymentRecoveryAction): Promise<PaymentRecoveryResult> {
     if (action !== "begin_manual_recovery") {
       throw new Error("Payment recovery adapter is not provisioned.");
@@ -83,6 +108,10 @@ export class PlatformManualPaymentRecoveryPort implements PaymentRecoveryPort {
 /** First-party manual recovery goes through the same fenced charge writer and
  * durable notice as automatic exhaustion. Legacy guest/partner payments keep
  * their existing internal manual handoff; neither path invents a PSP capture.
+ *
+ * `retry_capture` stays closed although the PSP adapter exists: the charge
+ * worker already spends the approved retry budget, and charging a card again on
+ * an operator's request needs its own policy, which is not approved.
  */
 @Injectable()
 export class PassengerCoreManualPaymentRecoveryPort implements PaymentRecoveryPort {
@@ -90,6 +119,17 @@ export class PassengerCoreManualPaymentRecoveryPort implements PaymentRecoveryPo
 
   isAvailable(action: PaymentRecoveryAction): boolean {
     return action === "begin_manual_recovery";
+  }
+
+  policyHoldReasonCode(action: PaymentRecoveryAction): string | null {
+    return action === "retry_capture"
+      ? PAYMENT_RECAPTURE_POLICY_NOT_APPROVED
+      : null;
+  }
+
+  /** Same condition that starts the charge worker's capture polling. */
+  runsPendingOperations(): boolean {
+    return this.passengerPayments.isCaptureConfigured();
   }
 
   async recover(
