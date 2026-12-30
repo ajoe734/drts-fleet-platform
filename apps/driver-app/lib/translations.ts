@@ -1567,10 +1567,6 @@ export const DRIVER_UI_MESSAGES = {
     zhTW: "未啟用",
     en: "Inactive",
   },
-  m0393: {
-    zhTW: "未啟用裝置無法接收派單。請使用車隊發放的代碼，避免使用個人帳號註冊。",
-    en: "An inactive device cannot receive dispatches. Use the code issued by your fleet instead of registering with a personal account.",
-  },
   m0394: {
     zhTW: "未設定到期時間",
     en: "No expiry time set",

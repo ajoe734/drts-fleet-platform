@@ -123,6 +123,7 @@ describe("complete Driver language resources", () => {
     const entries = Object.entries(DRIVER_UI_MESSAGES);
     // Keep every surviving message at its original ID.
     const retiredActivationMessages = new Set([
+      "m0393",
       "m1391",
       "m1589",
       "m1590",
