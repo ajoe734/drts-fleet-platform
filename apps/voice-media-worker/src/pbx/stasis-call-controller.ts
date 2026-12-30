@@ -5451,7 +5451,11 @@ export class StasisCallController extends EventEmitter {
     if (
       lost.some(({ channel, lostBy }) =>
         channel.creationtime === undefined
-          ? since === undefined || parseAriTime(since) <= parseAriTime(lostBy)
+          ? since === undefined ||
+            isEarlier(since, lostBy) ||
+            // The events of this one do tell when it was created.
+            (parseAriTime(since) === parseAriTime(lostBy) &&
+              ref.channel?.creationtime === undefined)
           : channel.creationtime === createdAt,
       )
     )

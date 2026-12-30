@@ -35870,9 +35870,12 @@ describe("paired carrier media start phase", () => {
     Promise.all(
       eitherTime.flatMap((paired) => toldEnds.map((type) => run(paired, type))),
     );
-  /** What is still there afterwards is what the case compares. */
-  const untilOver = (f: ReturnType<typeof createReusedEmHttpFixture>) =>
-    settled(f).catch(() => undefined);
+  /** What is still there afterwards is what the case compares. There can be
+   * nothing yet, too. */
+  const untilOver = async (f: ReturnType<typeof createReusedEmHttpFixture>) => {
+    await pause();
+    await settled(f).catch(() => undefined);
+  };
 
   it.each(
     (["is still cleaned up after", "is gone", "was refused"] as const).flatMap(
@@ -36290,6 +36293,86 @@ describe("paired carrier media start phase", () => {
     },
   );
 
+  it.each(
+    eitherTime.flatMap((paired) => toldEnds.map((type) => ({ paired, type }))),
+  )(
+    "begins nothing for a caller whose own end, without a creation time, PBX tells while it is asked whose the end was that it told first (paired=$paired, $type)",
+    async ({ paired, type }) => {
+      const c = twoInTurn({
+        paired,
+        isNamesake: true,
+        times: { first: false, next: true },
+      });
+      const { f, pbx, next } = c;
+      c.atOnce();
+      try {
+        await c.start(0, true);
+        await f.waitForCondition(() => pbx.held.size === 0);
+        await c.tell(0);
+        c.stopAt("PBX is asked who has the id");
+        await c.start(1);
+        await c.reached();
+        next.inbound.channel = timedOrNot(next.held, false);
+        await c.tell(1, type, 1);
+        c.goOn();
+        await untilOver(f);
+        expect(c.done()).toEqual(doneTimes(0));
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(
+    steps
+      .slice(1)
+      .flatMap((step) =>
+        eitherTime.map((isStartTimed) => ({ step, isStartTimed })),
+      ),
+  )(
+    "serves a caller although PBX tells while $step that the one before him left when he entered Stasis, and only one of that end and both StasisStarts tells a creation time (these: $isStartTimed)",
+    async ({ step, isStartTimed }) => {
+      const isConnected = step === "he is connected";
+      await inEitherMode(async (paired, type) => {
+        const c = twoInTurn({
+          paired,
+          isNamesake: true,
+          times: { first: isStartTimed, next: isStartTimed },
+        });
+        const { f, pbx, first, next } = c;
+        c.atOnce();
+        try {
+          await c.start(0);
+          await c.connect();
+          await c.tell(0, "ChannelHangupRequest", 10);
+          await f.waitForCondition(
+            () => pbx.held.size === 0 && f.bridgeMembers.size === 0,
+          );
+          if (!isConnected && step !== "media is created for him")
+            c.stopAt(step);
+          await c.start(1);
+          if (isConnected) await c.connect();
+          else if (step === "media is created for him")
+            await f.waitForCreateCount(2);
+          else await c.reached();
+          first.inbound.channel = timedOrNot(first.held, !isStartTimed);
+          await c.tell(0, type);
+          c.goOn();
+          if (!isConnected) await c.connect();
+          await pause();
+          expect({
+            paired,
+            type,
+            ...c.done(),
+            held: pbx.held.get("chan-1"),
+          }).toEqual({ paired, type, ...doneTimes(2, 1), held: next.held });
+        } finally {
+          f.cleanup();
+        }
+      });
+    },
+  );
+
   it.each(everyTimes)(
     "serves a caller although one who had the id before him is told of only while PBX is asked about the one before that (creation times: $first, $next)",
     async ({ first, next }) => {
@@ -36389,10 +36472,12 @@ describe("paired carrier media start phase", () => {
     isEndTimed?: boolean;
     hasOtherName?: boolean;
     node?: string;
+    /** PBX still has him when his StasisStart is told. */
+    isStillThere?: boolean;
   };
   /** Tells the `order`: S is the StasisStart, L the StasisEnd, H the request to
    * hang up and D the end of the channel of whoever has that number. PBX has only
-   * the last one when it is asked. */
+   * the last one when it is asked, unless one is still there. */
   const tellInTurn = async (paired: boolean, whos: InTurn[], order: string) => {
     const last = whos.length - 1;
     const pbx = pbxHolds();
@@ -36426,6 +36511,8 @@ describe("paired carrier media start phase", () => {
         const { channel, asterisk_id } = callers[n]!;
         if (step[0] === "S") {
           isLast = n === last;
+          if (who.isStillThere || (isLast && whos.some((o) => o.isStillThere)))
+            pbx.held.set("chan-1", channel);
           await f.fireAri({
             ...callers[n]!,
             channel: timedOrNot(channel, who.isTimed),
@@ -36545,6 +36632,32 @@ describe("paired carrier media start phase", () => {
         { enters: 100, ...hasTime },
       ],
     ],
+    [
+      "an untimed one before him entered in that millisecond, too, and his end was told first",
+      "L0 S0 S1",
+      [
+        { enters: 100, ends: 100, ...noTime, isStillThere: true },
+        { enters: 100, ...hasTime },
+      ],
+    ],
+    [
+      "the one before him left, who had entered when one of another name ended",
+      "D0 S1 D1 S2",
+      [
+        { enters: 0, ends: 100, ...noTime, hasOtherName: true },
+        { enters: 100, ends: 200, ...noTime },
+        { enters: 200, ...hasTime },
+      ],
+    ],
+    [
+      "the one before him left, after one of the same id had ended on another PBX",
+      "S0 D1 D0 S2",
+      [
+        { enters: 0, ends: 100, ...noTime },
+        { enters: 10, ends: 50, ...noTime, node: "node-2" },
+        { enters: 100, ...hasTime },
+      ],
+    ],
   ])(
     "serves a caller who entered Stasis when %s (%s)",
     async (_who, order, whos) => {
@@ -36604,6 +36717,14 @@ describe("paired carrier media start phase", () => {
     [
       "the one before him is on another PBX",
       "L0 S0 D1 S1",
+      [
+        { enters: 0, ends: 0, ...noTime, node: "node-2" },
+        { enters: 100, ends: 100, ...noTime },
+      ],
+    ],
+    [
+      "the one before him was asked to hang up on another PBX",
+      "H0 S0 D1 S1",
       [
         { enters: 0, ends: 0, ...noTime, node: "node-2" },
         { enters: 100, ends: 100, ...noTime },
