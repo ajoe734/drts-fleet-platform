@@ -171,8 +171,17 @@ test("registered G09 B does not release A or play B on a missing first step", as
       assert.equal(row.adjacent.length, 1);
       assert.equal(row.adjacent[0].transcoded_sha256, g09b.transcoded.sha256);
     }
-    if (row.turn_id === "utt_m08_02")
+    if (row.turn_id === "utt_m08_02") {
       assert.equal(row.reason, "no_caller_line");
+      assert.equal(row.capture.line_review, "script_required");
+    }
+    if (!row.script) {
+      assert.equal(row.capture.authorization, "human_consented");
+      assert.equal(
+        row.capture.language_stratum,
+        row.stratification.language_stratum,
+      );
+    }
   }
   for (const caseId of ids) {
     const result = await executeCase({
@@ -191,6 +200,7 @@ test("registered G09 B does not release A or play B on a missing first step", as
       },
     });
     assert.equal(result.reason, "missing_material");
+    assert.deepEqual(result.commands, []);
   }
 });
 
@@ -346,7 +356,13 @@ test("G09 assignments require two distinct calls and sessions in the original ro
       case_id: "VA-G09",
       callIdHash: "call" + step,
       sessionIdHash: "session" + step,
-      media: { step, turn_id: source_utterance_ref },
+      media: {
+        step,
+        turn_id: source_utterance_ref,
+        // Only the call/session boundary is exercised. A has no registered audio.
+        original_sha256: step === 1 ? "a".repeat(64) : g09b.original.sha256,
+        transcoded_sha256: step === 1 ? "b".repeat(64) : g09b.transcoded.sha256,
+      },
     }),
   );
   const [a, b] = commands;
@@ -360,7 +376,68 @@ test("G09 assignments require two distinct calls and sessions in the original ro
     [a, { ...b, sessionIdHash: a.sessionIdHash }],
     [a, { ...b, sessionIdHash: "" }],
     [a, { ...b, type: "hangup" }],
+    [{ ...a, media: { ...a.media, original_sha256: g09b.original.sha256 } }, b],
+    [
+      {
+        ...a,
+        media: { ...a.media, transcoded_sha256: g09b.transcoded.sha256 },
+      },
+      b,
+    ],
+    [a, { ...b, media: { ...b.media, transcoded_sha256: "c".repeat(64) } }],
   ]) {
     assert.throws(() => checkG09Calls(invalid));
   }
+});
+
+test("fixed pre-measurement criteria bind terms, thresholds, normalization and both models", () => {
+  for (const [id, hash] of Object.entries({
+    utt_m02_01:
+      "0407355b0b60ba4a39b90b97c5899365a0f125898ba403a25fcbd2e0ecef7d57",
+    utt_g02_01:
+      "aa626684d7bdba1bb544cdb9bad158ef416e09561f3a26a6b4c42288cb25c87f",
+    utt_g02_02:
+      "ff7b875568887c700dba6f949223ed336ff4ac8026b341e220eebb08f639426d",
+    utt_g06_01:
+      "3e5ed98c67ca0be8f3e1c08a7c58ebc0413d979330c31cf3db652ba770816dd9",
+    utt_g07_01:
+      "3143f96fe0383e3f4d7cde3de210187a7ebb503016f949b41af5a4f086ed0d46",
+    utt_g09_01:
+      "911da75d502a77adb29290fa1a6e726d18605c33e517b337a4e418bceeee2153",
+  }))
+    assert.equal(observation(id).criterion_sha256, hash);
+});
+
+test("measured G02 short line at 1.15 is diagnostic only", () => {
+  // Measured text on PCMU ea38e3fd... at the 11 positions, in order.
+  const full = "跟超商同一侧那家";
+  const heard = [
+    full,
+    full,
+    "跟超上同一侧那家",
+    full,
+    "跟超上同一侧那家",
+    "跟超上同一侧那家",
+    full,
+    full,
+    "跟超上同一测那家",
+    "跟超商同一测那家",
+    "跟超商同一测那家",
+  ];
+  const record = observation("utt_g02_02", (_, name, i) =>
+    name === "SenseVoice" ? heard[i] : full,
+  );
+  Object.assign(record, planAttempt("utt_g02_02:slow-1.15:68:1").record, {
+    source_commit: "0152d81c3ed6e0fcc9e7e8ab939b466b30ba1ff3",
+    wav_sha256:
+      "33fb049635753e847eeb38204d61e66c3de84af574cf3913b711b0a46fd2c8aa",
+    pcmu_sha256:
+      "ea38e3fd63e3baaf9a3bb2b088d44a8345cb9bfd1bf910c1457e3e3160ed8090",
+  });
+  const result = scoreTake(record);
+  assert.equal(result.engines.Paraformer.passed, 11);
+  assert.equal(result.engines.SenseVoice.passed, 5);
+  assert.equal(result.faithful, false);
+  assert.equal(result.command_supported, false);
+  assert.equal(scoreTake(observation("utt_g09_01")).command_supported, true);
 });

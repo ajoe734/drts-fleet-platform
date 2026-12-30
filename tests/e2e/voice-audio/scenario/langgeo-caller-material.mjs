@@ -26,6 +26,19 @@ const casesFile = new URL(
   import.meta.url,
 );
 const fixtures = JSON.parse(readFileSync(casesFile)).cases;
+const manifestFile = new URL(
+  "../../../fixtures/voice-audio-e2e/manifest.json",
+  import.meta.url,
+);
+const manifestBytes = readFileSync(manifestFile);
+const manifest = JSON.parse(manifestBytes);
+const schema = JSON.parse(
+  readFileSync(new URL("manifest.schema.json", manifestFile)),
+);
+const supportedCommand = new RegExp(
+  schema.$defs.kokoro_synthesis.properties.command.pattern,
+  "u",
+);
 const owner = "VCS-LANGGEOQA-001";
 const scope = [
   "utt_m01_01",
@@ -165,11 +178,11 @@ export function planAttempt(attempt) {
     "number_rules_required",
   );
   return {
-    turn,
+    turn: structuredClone(turn),
     script,
     original_sha256,
     step,
-    rules: criteria.rules,
+    rules: structuredClone(criteria.rules),
     record: {
       attempt_id: `${turn_id}.${recipe}.v${voice}.${take}`,
       evidence_kind: "offline_two_recognizers",
@@ -188,6 +201,7 @@ export function planAttempt(attempt) {
 // score and the stricter full-line check distinct so omissions remain visible.
 export function scoreTake(record) {
   const { turn_id, recipe, voice, take } = record;
+  assert.ok(Number.isSafeInteger(take), "take_invalid");
   const plan = planAttempt([turn_id, recipe, voice, take].join(":"));
   const result = judgeRecord(criteria, record);
   assert.equal(record.attempt_id, plan.record.attempt_id, "attempt_mismatch");
@@ -195,7 +209,13 @@ export function scoreTake(record) {
   const faithful = Object.values(result.engines).every(
     (engine) => engine.exact >= criteria.rules.minimum_positions,
   );
-  return { ...result, faithful: result.eligible && faithful };
+  const { eligible, ...details } = result;
+  return {
+    ...details,
+    meets_term_threshold: eligible,
+    faithful: eligible && faithful,
+    command_supported: supportedCommand.test(record.synthesis.command),
+  };
 }
 
 export function verifyAudio(record, wav, pcmu) {
@@ -299,6 +319,10 @@ function previousReasons(directory) {
 export function checkG09Calls(commands) {
   assert.equal(commands.length, 2, "two_g09_calls_required");
   const [a, b] = commands;
+  for (const field of ["original_sha256", "transcoded_sha256"]) {
+    assert.match(a.media[field], /^[0-9a-f]{64}$/u);
+    assert.notEqual(a.media[field], b.media[field], "reused_g09_media");
+  }
   for (const [index, command] of commands.entries()) {
     assert.equal(command.type, "play");
     assert.equal(command.case_id, "VA-G09");
@@ -307,6 +331,20 @@ export function checkG09Calls(commands) {
       index === 0 ? "utt_g09_01" : "utt_g09_02",
     );
     assert.equal(command.media.step, index + 1);
+    // Validate the identity when the command references existing corpus media.
+    const seed = ttsSeeds.find((seed) => seed.turnId === command.media.turn_id);
+    if (seed) {
+      assert.equal(
+        command.media.original_sha256,
+        seed.wavSha256,
+        "g09_original",
+      );
+      assert.equal(
+        command.media.transcoded_sha256,
+        seed.pcmuSha256,
+        "g09_transcoded",
+      );
+    }
     for (const key of ["callIdHash", "sessionIdHash"]) {
       assert.ok(
         typeof command[key] === "string" &&
@@ -318,15 +356,9 @@ export function checkG09Calls(commands) {
   }
 }
 
-const manifestFile = new URL(
-  "../../../fixtures/voice-audio-e2e/manifest.json",
-  import.meta.url,
-);
-const manifestBytes = readFileSync(manifestFile);
-const manifest = JSON.parse(manifestBytes);
-
 export async function inventory({ previous, records, expected } = {}) {
-  const { playbackAssets, sourceCounts } = await validateCorpus(manifest);
+  const { playbackAssets, sourceCounts, humanHoldout } =
+    await validateCorpus(manifest);
   const plans = compileAllCases(indexPlaybackAssets(playbackAssets));
   const prior = previous ? previousReasons(previous) : null;
   const takes = records ? readTakes(records) : [];
@@ -350,6 +382,8 @@ export async function inventory({ previous, records, expected } = {}) {
     else if (!script) reason = "consented_language_source_required";
     else if (!attempts.length) reason = "measurement_required";
     else if (!faithful) reason = "speech_rejected";
+    else if (!attempts.some((a) => a.faithful && a.command_supported))
+      reason = "unsupported_recipe";
     else reason = "unregistered_candidate";
     return {
       ...row,
@@ -358,6 +392,21 @@ export async function inventory({ previous, records, expected } = {}) {
       missing,
       reason,
       attempts,
+      ...(turn_id === "utt_g09_01" ? { separate_call_from: "utt_g09_02" } : {}),
+      ...(!script
+        ? {
+            capture: {
+              line_review:
+                turn_id === "utt_m08_02"
+                  ? "script_required"
+                  : /[（）→]/u.test(row.original)
+                    ? "verify_spoken_span"
+                    : "verbatim",
+              authorization: "human_consented",
+              language_stratum: row.stratification.language_stratum,
+            },
+          }
+        : {}),
       formal_status: "not_run",
       required_terms: script ? required[turn_id] : undefined,
       // Expose already registered adjacent turns for the writer, never splice them in.
@@ -373,6 +422,7 @@ export async function inventory({ previous, records, expected } = {}) {
     previous_sha: prior?.sha ?? null,
     records_sha256: fingerprint,
     sourceCounts,
+    humanHoldout,
     cases: plans.length,
     missing_total: plans.flatMap((p) => p.gaps).length,
     missing_in_scope: turns.filter((t) => t.missing).length,
