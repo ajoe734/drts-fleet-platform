@@ -33415,7 +33415,7 @@ describe("paired carrier media start phase", () => {
           "StasisStart of the next one",
           "StasisEnd of the next one",
           "StasisEnd of the next one, who was not recorded",
-          "StasisEnd of the next one, who was destroyed",
+          "StasisEnd of the next one, who was destroyed before he was admitted",
           "StasisEnd of the next one, who was refused",
           "StasisEnd of the next one, whose start alone was timed",
         ] as const
@@ -33424,11 +33424,14 @@ describe("paired carrier media start phase", () => {
   )(
     "reads the recording of each caller who had chan-1 and one name, although the StasisEnd of the first follows the $follows (creation times in events: $isTimed)",
     async ({ isTimed, follows }) => {
+      const isNextDestroyed = follows.includes("destroyed");
       const pbx = pbxHolds();
+      const admission = deferred<void>();
       let admissions = 0;
       const { f, stored, reads, segments } = recordingFixture({
         ...pbx.options,
-        beforeAdmit: () => void (admissions += 1),
+        beforeAdmit: () =>
+          ++admissions === 2 && isNextDestroyed ? admission.promise : undefined,
         sessionOf: () => `session-${admissions}`,
       });
       try {
@@ -33446,7 +33449,7 @@ describe("paired carrier media start phase", () => {
               isTimed || (n === 2 && follows.endsWith("alone was timed")),
             ),
           });
-          if (n === 2 && isNextRefused) return caller;
+          if (n === 2 && (isNextRefused || isNextDestroyed)) return caller;
           await connect(f, pbx, n, `session-${n}`);
           if (n === 2 && !isNextRecorded) return caller;
           await f.gateway.activateAuthorizedRecording(
@@ -33502,7 +33505,7 @@ describe("paired carrier media start phase", () => {
           expect(segments).toEqual(tracks);
         };
         if (!isFirstLast) await tellAndRead(first, bothTracks("session-1"));
-        if (!isNextRefused)
+        if (!isNextRefused && !isNextDestroyed)
           expect(secondFrameIsSent(f, "session-2")).toBe(true);
         if (follows.endsWith("recorded") || isNextRecorded) {
           await tell("ChannelHangupRequest", second);
@@ -33510,8 +33513,7 @@ describe("paired carrier media start phase", () => {
         } else {
           pbx.held.delete("chan-1");
         }
-        if (follows.includes("destroyed"))
-          await tell("ChannelDestroyed", second);
+        if (isNextDestroyed) await tell("ChannelDestroyed", second);
         await tellAndRead(
           second,
           isNextRecorded ? bothTracks("session-2") : [],
@@ -34020,6 +34022,53 @@ describe("paired carrier media start phase", () => {
         await pause();
         expect(deletesOf(f, "chan-1")).toBe(0);
         expect(pbx.held.get("chan-1")).toBe(next.channel);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      eitherTime.map((isNextTimed) => ({ paired, isNextTimed })),
+    ),
+  )(
+    "connects no media for a caller if PBX could not tell who has his id when the next one of his name came (paired=$paired, creation time of the next one: $isNextTimed)",
+    async ({ paired, isNextTimed }) => {
+      const pbx = pbxHolds();
+      const f = patient(createReusedEmHttpFixture({ paired, ...pbx.options }));
+      try {
+        const startedAt = later(new Date().toISOString(), -3_000);
+        const first = enteredAt(f.makeInbound("chan-1"), startedAt, 20);
+        const next = enteredAt(
+          f.makeInbound("chan-1"),
+          later(startedAt, 200),
+          20,
+        );
+        pbx.held.set("chan-1", first.channel);
+        await f.fireAri({
+          ...first,
+          channel: timedOrNot(first.channel, false),
+        });
+        await f.waitForCreateCount(1);
+        pbx.held.set("chan-1", next.channel);
+        pbx.setReadable(false);
+        await f.fireAri({
+          ...next,
+          channel: timedOrNot(next.channel, isNextTimed),
+        });
+        await pause();
+        pbx.setReadable(true);
+        const em1 = emLeg(1, f.getCall1EmTime());
+        pbx.held.set("em-1", em1);
+        respondEm(f, 1, "em-1", em1.creationtime);
+        await f.fireAri(
+          f.makeEmStart("em-1", "conn-em-1", "session-1", em1.creationtime!),
+        );
+        await settled(f);
+        expect(f.mediaAttachedEvents).toEqual([]);
+        expect([...pbx.held.values()]).toEqual([next.channel]);
+        expect(deletesOf(f, "chan-1")).toBe(0);
       } finally {
         f.cleanup();
       }
