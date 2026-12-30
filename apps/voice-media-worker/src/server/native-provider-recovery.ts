@@ -23,6 +23,10 @@ import {
 
 type Session = GetSessionResult["session"];
 type Task = NonNullable<VoiceDialogueSnapshotContent["tasks"]>[number];
+type BookingArgs = Extract<
+  VoiceAgentToolCall,
+  { name: "prepare_booking" }
+>["args"];
 
 const taskEffects: Record<Task["kind"], readonly string[]> = {
   booking: ["create_booking"],
@@ -354,6 +358,16 @@ function locationEditDidNotWrite(
  * is discarded when replacing a provider connection. */
 class NativeTasks {
   private readonly fresh = new Map<string, Task>();
+  private readonly bookingDrafts = new Map<string, BookingArgs>();
+  // The API considers only the latest confirmation on this call. Never
+  // restore a caller's decision or transfer it to a new proposal.
+  private bookingReadback:
+    | {
+        proposalRef: string;
+        confirmationId: string;
+        declined: boolean;
+      }
+    | undefined;
   private readonly retired = new Set<string>();
   private readonly known = new Map<string, Task>();
   private readonly effects = new Map<string, string>();
@@ -442,6 +456,9 @@ class NativeTasks {
   }
 
   retire(proposalRef: string) {
+    if (this.bookingReadback?.proposalRef === proposalRef)
+      this.bookingReadback = undefined;
+    this.bookingDrafts.delete(proposalRef);
     this.fresh.delete(proposalRef);
     this.retired.add(proposalRef);
   }
@@ -1064,7 +1081,54 @@ class NativeTasks {
         this.unverifiedSelections.add(location_ref);
       return changed;
     }
-    const { operation_ref, task_ref, proposal_ref, effect } = result.data;
+    const { operation_ref, task_ref, proposal_ref, effect, confirmation_id } =
+      result.data;
+    if (call.name === "present_confirmation" && result.outcome === "ok") {
+      this.bookingReadback =
+        result.tool === call.name &&
+        !result.error_code &&
+        result.correlation_ref === executionRef &&
+        (effect == null || effect === "create_booking") &&
+        proposal_ref === call.args.proposal_ref &&
+        this.bookingDrafts.has(proposal_ref) &&
+        validRef(confirmation_id)
+          ? {
+              proposalRef: proposal_ref,
+              confirmationId: confirmation_id,
+              declined: false,
+            }
+          : undefined;
+      return;
+    }
+    if (call.name === "respond_to_confirmation" && this.bookingReadback) {
+      const { decision } = call.args;
+      const readback = this.bookingReadback;
+      const matchesReadback =
+        call.args.proposal_ref === readback.proposalRef &&
+        result.tool === call.name &&
+        result.correlation_ref === executionRef;
+      // The main session can repeat an answer already recorded by the
+      // isolated session. With no active confirmation the API wrote nothing.
+      if (
+        matchesReadback &&
+        decision !== "confirm" &&
+        result.outcome === "rejected" &&
+        result.error_code === "CONFIRMATION_NOT_ARMED"
+      )
+        return;
+      // A replacement abandonment or a repeated receipt carries additional
+      // fields. Only the ordinary API decision can open a count correction.
+      readback.declined =
+        matchesReadback &&
+        (decision === "reject" || decision === "correct") &&
+        result.outcome === "ok" &&
+        !result.error_code &&
+        isDeepStrictEqual(result.data, {
+          proposal_ref: readback.proposalRef,
+          confirmation_id: readback.confirmationId,
+          decision_status: decision === "reject" ? "rejected" : "corrected",
+        });
+    }
     if (
       call.name === "respond_to_confirmation" &&
       call.args.decision === "confirm"
@@ -1166,6 +1230,14 @@ class NativeTasks {
     const target = preparationTarget(call);
     if (target) this.targets.set(task.taskRef, target);
     this.fresh.set(proposal_ref, task);
+    if (
+      call.name === "prepare_booking" &&
+      !task_ref.startsWith("task_rebook_") &&
+      !proposal_ref.startsWith("prop_new_rebook_") &&
+      result.data.booking_ref == null &&
+      result.data.replacement_summary == null
+    )
+      this.bookingDrafts.set(proposal_ref, call.args);
     return task;
   }
 
@@ -1253,6 +1325,32 @@ class NativeTasks {
     );
   }
 
+  private isPassengerCorrection(task: Task, args: BookingArgs) {
+    const ref = task.activeProposalRef;
+    if (
+      !ref ||
+      task.status !== "prepared" ||
+      !this.bookingReadback?.declined ||
+      this.bookingReadback.proposalRef !== ref ||
+      this.fresh.get(ref) !== task ||
+      this.hasUnavailableStop(ref)
+    )
+      return false;
+    const previous = this.bookingDrafts.get(ref);
+    return (
+      !!previous &&
+      previous.passenger_count !== args.passenger_count &&
+      isDeepStrictEqual(
+        {
+          ...previous,
+          task_ref: undefined,
+          passenger_count: args.passenger_count,
+        },
+        { ...args, task_ref: undefined },
+      )
+    );
+  }
+
   rejection(
     call: VoiceAgentToolCall,
     callId: string,
@@ -1311,6 +1409,14 @@ class NativeTasks {
         // Another server-issued task can describe the same route. A
         // model-supplied string alone cannot split a draft or a receipt.
         if (ref && kind === "booking" && this.collectingBookings.has(ref))
+          return false;
+        // Let the API verify ownership under lock. Skip only this draft:
+        // a second task or receipt on the same route still blocks the call.
+        if (
+          !ref &&
+          call.name === "prepare_booking" &&
+          this.isPassengerCorrection(t, call.args)
+        )
           return false;
         const existing = this.targets.get(t.taskRef);
         // A successful receipt identifies the result, not the original
