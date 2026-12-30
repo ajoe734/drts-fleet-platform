@@ -17,6 +17,7 @@ import { bookingMaterials } from "../compose/booking-caller.mjs";
 import { loadSmokePlan } from "../compose/smoke-plan.mjs";
 import { fixtureFor, fixtureSha256 } from "../evidence/format.mjs";
 import {
+  LISTENING_RULE,
   TIMEOUT_VARIANT,
   TRIGGER_ROWS,
   loadTriggers,
@@ -28,6 +29,7 @@ import {
   criterionSha256,
   describeAttempt,
   judgeRecord,
+  judgeText,
   normalize,
   readCriteria,
 } from "./speech-eligibility.mjs";
@@ -443,17 +445,78 @@ export function verifyRecording(expected, record, audio, source) {
   };
 }
 
-function listeningEntry({ turn_id, engines }) {
-  return {
+function listeningEntry({ turn_id, engines, eligible }) {
+  const entry = {
     case_id: registered(turn_id).case_id,
     turn: turn_id,
     paddings: engines.Paraformer.measured,
     paraformer: engines.Paraformer.passed,
     sense_voice: engines.SenseVoice.passed,
   };
+  // New hashes are never inserted into the trigger manifest. Check that
+  // its own listening rule and the formal verdict agree for this exact take.
+  const { recognisers, paddings, required } = LISTENING_RULE;
+  check(
+    entry.paddings === paddings &&
+      engines.SenseVoice.measured === paddings &&
+      recognisers.every((name) => entry[name] >= required) === eligible,
+    "trigger_listening_rule_mismatch",
+  );
+  return entry;
 }
 
-export async function reportFromDirectory(directory, source) {
+// A mix is a diagnostic of playback only. It has its own provenance, audio
+// and transcript, and never enters buildReport or competes with the dry clip.
+export function verifyOverlay(dry, noise, mix, audio, source) {
+  const criteria = readCriteria();
+  const turn = criteria.turns.find((t) => t.turn_id === "utt_l01_01");
+  check(
+    mix.diagnostic_only === true &&
+      mix.source_commit === source &&
+      mix.turn_id === turn.turn_id &&
+      dry.turn_id === turn.turn_id &&
+      mix.criterion_sha256 === criterionSha256(criteria, turn) &&
+      mix.speech_pcmu === dry.pcmu_sha256 &&
+      mix.noise_pcmu === noise &&
+      mix.pcmu_sha256 !== dry.pcmu_sha256 &&
+      mix.pcmu_sha256 === sha256(audio.pcmu) &&
+      mix.wav_sha256 === sha256(audio.wav) &&
+      transcodeWavToPcmu(audio.wav).bytes.equals(audio.pcmu),
+    "overlay_mismatch",
+  );
+  const { measurements, ...diagnostic } = mix;
+  const engines = Object.keys(criteria.engines).sort();
+  check(
+    isDeepStrictEqual(Object.keys(measurements).sort(), engines),
+    "overlay_engines",
+  );
+  diagnostic.passed = {};
+  for (const name of engines) {
+    const rows = measurements[name];
+    check(
+      isDeepStrictEqual(
+        rows.map((r) => r.position_ms),
+        criteria.rules.positions_ms,
+      ) && rows.every((r) => typeof r.text === "string"),
+      "overlay_positions",
+    );
+    diagnostic.passed[name] = rows.filter(
+      (r) => judgeText(criteria, turn, r.text).ok,
+    ).length;
+  }
+  return diagnostic;
+}
+
+export async function reportFromDirectory(
+  directory,
+  source,
+  overlay,
+  overlaySource,
+) {
+  check(
+    overlay ? /^[a-f0-9]{40}$/u.test(overlaySource) : !overlaySource,
+    "overlay_source_required_with_overlay",
+  );
   const plan = measurementPlan();
   const items = [...plan.originals, ...plan.candidates];
   const expected = items.flatMap(({ record: r }) =>
@@ -496,6 +559,17 @@ export async function reportFromDirectory(directory, source) {
     result.booking_branches = evidence.booking
       .filter((r) => r.media.turn_id === result.turn_id)
       .map((r) => r.branch);
+    if (overlay && direct.overlays.length) {
+      const path = join(overlay, id);
+      check(direct.overlays.length === 1, "unexpected_overlay");
+      result.overlay = verifyOverlay(
+        result,
+        direct.overlays[0].transcoded_sha256,
+        JSON.parse(read(path + ".json")),
+        { wav: read(path + ".wav"), pcmu: read(path + ".ulaw") },
+        overlaySource,
+      );
+    }
     if (result.turn_id === request) {
       const entry = listeningEntry(result);
       if (result.origin === "corpus")
@@ -506,6 +580,7 @@ export async function reportFromDirectory(directory, source) {
       else check(!listening[result.pcmu_sha256], "unexpected_registration");
       result.trigger_review = {
         measured: entry,
+        rule: LISTENING_RULE,
         consumers: evidence.uses.map((use) => use.roles[0].key),
         registered: result.origin === "corpus",
       };
@@ -563,6 +638,8 @@ async function main() {
       usage: { type: "boolean" },
       records: { type: "string" },
       source: { type: "string" },
+      overlay: { type: "string" },
+      "overlay-source": { type: "string" },
       out: { type: "string" },
       "require-eligible": { type: "boolean" },
     },
@@ -580,7 +657,12 @@ async function main() {
     values.records && /^[a-f0-9]{40}$/u.test(values.source) && values.out,
     "use --plan, --usage, or --records DIR --source SHA --out FILE [--require-eligible]",
   );
-  const report = await reportFromDirectory(values.records, values.source);
+  const report = await reportFromDirectory(
+    values.records,
+    values.source,
+    values.overlay,
+    values["overlay-source"],
+  );
   writeFileSync(values.out, JSON.stringify(report, null, 2) + "\n", {
     flag: "wx",
     mode: 0o600,
