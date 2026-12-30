@@ -251,7 +251,9 @@ export function createCallSource({
   // Goes up whenever a connection ends, so that none of its calls stays valid.
   let connections = 0;
   let callerBridgeId;
-  const wireCalls = new Map();
+  // What the provider asked for, one entry for each connection, call and tool.
+  const wireCalls = [];
+  const firstSigns = new Map();
   const admissions = new Map();
   const sessionId = () => admissions.get(callerChannelId);
   const sessionIdHash = () => hashId("session", sessionId());
@@ -344,6 +346,19 @@ export function createCallSource({
     inputSequence: newInput.sequence,
     args,
   });
+  /** How many clips of this call the UA has sent to their last frame. */
+  function clipsPlayed() {
+    const next = clips.findIndex(
+      ({ media }, i) => played[i]?.sha256 !== media.transcoded_sha256,
+    );
+    return next < 0 ? clips.length : next;
+  }
+  /**
+   * Whether the whole answer had been said when this many clips were out. A
+   * model that decides sooner did not decide on it, however late it is passed on.
+   */
+  const isAnswerSaid = (count) =>
+    answer !== undefined && count > clips.indexOf(answer);
   /** Whether a record from after the caller's last words shows it all open. */
   const isShownOpen = () =>
     knownAt > newInput.at && sessionProblems(known, opened()).length === 0;
@@ -387,15 +402,50 @@ export function createCallSource({
   const isNewInput = ({ ours, rest: [resource], body }) =>
     ours && resource === "events" && body?.eventType === "speech_start";
   /** What the assistant is asked to pass on about this very offer. */
-  const decisionOn = ({ ours, body }) => {
+  const decisionOn = ({ ours, wire, body }) => {
     const { name, args } = body?.toolCall ?? {};
+    // Gemini judges the answer on a connection of its own, under another call
+    // ID. Only there the request itself is the first that can be seen of it.
+    const unseen = provider === "gemini_vertex" ? clipsPlayed() : undefined;
     return ours &&
       name === "respond_to_confirmation" &&
+      isAnswerSaid(wire?.clipsPlayed ?? unseen) &&
       confirmation?.answered &&
       args?.proposal_ref === quote.proposalRef
       ? args.decision
       : undefined;
   };
+
+  /**
+   * How far the call was when this provider response, or this call in it, was
+   * first seen. The model answers what it had heard by then, however late the
+   * rest of its request comes, and however often the provider repeats it.
+   */
+  function firstSignOf(observation) {
+    const { connection_sha256: connection } = observation;
+    const now = { askedAtMs: clock.now(), clipsPlayed: clipsPlayed(), quote };
+    const keys = [observation.provider_turn_sha256, observation.call_id_sha256]
+      .filter(present)
+      .map((ref) => `${connection}/${ref}`);
+    for (const key of keys) if (!firstSigns.has(key)) firstSigns.set(key, now);
+    // In the order in which they were seen. One millisecond can hold several.
+    return [...firstSigns].find(([key]) => keys.includes(key))?.[1] ?? now;
+  }
+  /**
+   * The model asked for a tool. The Worker may pass that on much later, so what
+   * it ends is over from here on, and nothing is certain before the Worker sent
+   * the request or turned the model down. After the answer it is up to the API,
+   * except for a decision that did not wait for the whole answer.
+   */
+  function toolAsked(call) {
+    const { tool_name: name } = call;
+    call.isWaiting = endedByTool(name) !== undefined;
+    if (
+      !confirmation?.answered ||
+      (name === "respond_to_confirmation" && !isAnswerSaid(call.clipsPlayed))
+    )
+      withdraw(endedByTool(name), name);
+  }
 
   /** What this request may end in the API, and under which name. */
   function endedBy(exchange) {
@@ -556,7 +606,7 @@ export function createCallSource({
       )
     )
       return "other_booking";
-    if (!exchange.asked) return "question_not_played";
+    if (exchange.tool.wire.clipsPlayed < 1) return "question_not_played";
     if (!(Date.parse(data.expires_at) > wallNow())) return "offer_expired";
     return readbackRefusal(cancellation.bookingRef, data);
   }
@@ -573,9 +623,15 @@ export function createCallSource({
       item.heardInFull === true &&
       live?.bound === item &&
       undecided.size === 0 &&
+      !wireCalls.some(({ isWaiting }) => isWaiting) &&
       isShownOpen() &&
       clock.now() < item.expiresMs
     );
+  }
+
+  /** What was just observed may be the last thing the answer waited for. */
+  function answerWhenReady() {
+    if (answer && !snapshot?.readbackHeard && mayAnswer()) publish();
   }
 
   function checkReadback(item) {
@@ -820,8 +876,9 @@ export function createCallSource({
       scenario !== undefined &&
       (isLost(providerSessionIdHash) || isReplaced)
     ) {
-      // Gemini passes the answer on through a second connection of its own.
-      if (!confirmation?.answered) withdrawQuote(type);
+      // Gemini passes the answer on through a second connection of its own,
+      // which it opens once the caller has said all of it.
+      if (!isAnswerSaid(clipsPlayed())) withdrawQuote(type);
       connections += 1;
       // Until the next one is there, no request can come from this session.
       providerSessionIdHash = undefined;
@@ -831,25 +888,46 @@ export function createCallSource({
     if (type === "provider_connected") {
       providerSessionIdHash = connection;
       readyWhenBound();
-    } else if (type === "arguments_complete") {
-      wireCalls.set(observation.call_id_sha256, {
-        ...observation,
-        connections,
-      });
     }
+    observeCalls(type, observation);
+    answerWhenReady();
+  }
+
+  function observeCalls(type, observation) {
+    const { connection_sha256: connection, call_id_sha256: id } = observation;
+    const sign = scenario === undefined ? {} : firstSignOf(observation);
+    const known = wireCalls.filter(
+      (call) => call.connection_sha256 === connection,
+    );
+    const sameCall = known.filter((call) => call.call_id_sha256 === id);
+    if (
+      type === "arguments_complete" &&
+      !sameCall.some(({ tool_name: name }) => name === observation.tool_name)
+    ) {
+      const call = { ...observation, ...sign, connections };
+      wireCalls.push(call);
+      if (scenario !== undefined) toolAsked(call);
+    }
+    // The Worker answered the model by itself, or can send it nothing any more.
+    if (type === "tool_result_sent")
+      for (const call of sameCall) call.isWaiting = false;
+    if (type === "provider_disconnected")
+      for (const call of known) call.isWaiting = false;
   }
 
   // Gemini's adapter sends `<connection generation>:<wire ID>`. The provider
   // observation hashes the wire ID alone.
-  function wireCallOf(name, { providerCallId, providerConnectionGeneration }) {
+  function wireCallOf({ toolCall, trustedContext }) {
+    const { providerCallId, providerConnectionGeneration } =
+      trustedContext ?? {};
     const prefix =
       provider === "gemini_vertex" ? `${providerConnectionGeneration}:` : "";
-    if (!providerCallId.startsWith(prefix)) return undefined;
+    if (!present(providerCallId) || !providerCallId.startsWith(prefix))
+      return undefined;
     const wireId = providerCallId.slice(prefix.length);
-    const call = wireCalls.get(
-      createHash("sha256").update(wireId).digest("hex"),
-    );
-    return call?.tool_name === name ? call : undefined;
+    const id = createHash("sha256").update(wireId).digest("hex");
+    const call = wireCalls.findLast((one) => one.call_id_sha256 === id);
+    return call?.tool_name === toolCall?.name ? call : undefined;
   }
 
   // ---- formal Voice API ---------------------------------------------------
@@ -893,7 +971,7 @@ export function createCallSource({
     const { identity } = exchange.tool;
     return (
       identity.origin === "provider_wire" &&
-      exchange.tool.connections === connections &&
+      exchange.tool.wire.connections === connections &&
       present(providerSessionIdHash) &&
       identity.providerSessionIdHash === providerSessionIdHash &&
       identity.workerSessionIdHash === sessionIdHash() &&
@@ -981,7 +1059,7 @@ export function createCallSource({
     const decision =
       name === "respond_to_confirmation" ? args.decision : undefined;
     const toolCallIdHash = hashId("tool_call", providerCallId);
-    const wireCall = wireCallOf(name, trustedContext);
+    const wireCall = exchange.wire;
     const authority =
       scenario === undefined ? undefined : authorityOf(trustedContext);
     if (!wireCall) unmatchedTools.push({ name, toolCallIdHash });
@@ -989,7 +1067,7 @@ export function createCallSource({
       name,
       decision,
       proposalRef: args.proposal_ref,
-      connections: wireCall?.connections,
+      wire: wireCall,
       authority,
       identity: {
         toolCallIdHash,
@@ -1013,19 +1091,18 @@ export function createCallSource({
       if (name === "present_confirmation") {
         presentRequest = exchange;
         // Nobody can present an offer that has not been made yet.
-        exchange.quote = quote;
+        exchange.quote = wireCall?.quote;
       }
       if (name === "prepare_booking_cancellation") {
         quoteRequest = exchange;
         exchange.offer = offerOf(exchange);
-        exchange.asked = played.some(
-          ({ sha256 }) => sha256 === clips[0]?.media.transcoded_sha256,
-        );
       }
     }
     during("tool_call_started", {
       ...exchange.tool.identity,
       name,
+      // When the model asked, which may be long before this request.
+      askedAtMs: wireCall?.askedAtMs,
       confirmationDecision: decision,
       proposalIdHash: present(args.proposal_ref)
         ? hashId("proposal", args.proposal_ref)
@@ -1462,6 +1539,11 @@ export function createCallSource({
   function requested(exchange) {
     const { scope, id, rest, read } = exchange;
     exchange.ours = scope === "sessions" && id === sessionId();
+    if (exchange.ours && rest[0] === "tool-executions" && exchange.body) {
+      exchange.wire = wireCallOf(exchange.body);
+      // From here on the request says what is under way.
+      if (exchange.wire) exchange.wire.isWaiting = false;
+    }
     if (scenario !== undefined) offerAsked(exchange);
     if (scope !== "sessions" || read) return;
     if (!exchange.ours) foreign.voiceApi++;
@@ -1522,8 +1604,7 @@ export function createCallSource({
           response.status,
           parseBody(await response.clone().text()),
         );
-        // This reply may have been the last thing the answer waited for.
-        if (answer && !snapshot?.readbackHeard && mayAnswer()) publish();
+        answerWhenReady();
       });
       return response;
     };

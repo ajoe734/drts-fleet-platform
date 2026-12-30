@@ -600,10 +600,13 @@ const agree = (keys, one, other) =>
   keys.every((key) => one?.[key] !== undefined && one[key] === other?.[key]);
 /** What each request says that the assistant made on its own provider line. */
 const ON_THE_LINE = { source: "formal_api", origin: "provider_wire" };
+/** Which provider call a request passes on. Both of its events say the same. */
+const ORIGIN_KEYS = ["origin", "providerSessionIdHash"];
 /** Whether both events of one request, and its reply, are what they should be. */
 const isCarried = ({ started, completed } = {}, asked, replied = {}) =>
   agree(Object.keys(asked), started, asked) &&
   agree(Object.keys(asked), completed, asked) &&
+  ORIGIN_KEYS.every((key) => completed[key] === started[key]) &&
   Object.entries({
     apiOutcome: "ok",
     authorization: "allowed",
@@ -613,6 +616,12 @@ const isCarried = ({ started, completed } = {}, asked, replied = {}) =>
 const isClip = ({ type }) => type === CLIP_PLAYED;
 const isQuote = ({ cancellationQuote }) => cancellationQuote !== undefined;
 const isResult = ({ confirmedResult }) => confirmedResult !== undefined;
+/**
+ * Whether the model first asked for this at `sinceMs` or later. The Worker can
+ * pass it on long after that, so the time of the request itself shows nothing.
+ */
+const isAskedSince = ({ askedAtMs, atMs }, sinceMs) =>
+  Number.isSafeInteger(askedAtMs) && askedAtMs >= sinceMs && askedAtMs <= atMs;
 const isChange = ({ type, decision, confirmationDecision }) =>
   type === "receipt_committed" ||
   (type === "confirmation_decided" && decision === "confirm") ||
@@ -657,16 +666,17 @@ const toolCalls = (events) =>
  * the events of the case that nobody observed.
  */
 export function scenarioFindings({ row, callIdHash, run, recorded, accepted }) {
-  const { scenario, commands: sent = [], reason, state } = run;
-  const parts = scenariosOf(row)?.partsOf.get(scenario);
-  if (!parts) return { reasons: [SCENARIO_REASONS.UNKNOWN], gaps: [] };
-  const reasons = [];
+  const { scenario, commands: sent = [], reason, state } = run ?? {};
   // Nothing on this line can witness an event that such a case describes. The
   // name of a tool, the label of an event and the run's own word do not show
   // that it happened, so each call keeps all of them open.
   const gaps = row.reproducible_inputs.turns_or_steps
     .filter((step) => !isCallerTurn(step))
     .map(({ step, event_ref }) => ({ step, event_ref }));
+  const { REQUIRED, UNKNOWN } = SCENARIO_REASONS;
+  const parts = scenariosOf(row)?.partsOf.get(scenario);
+  if (!parts) return { reasons: [scenario ? UNKNOWN : REQUIRED], gaps };
+  const reasons = [];
   if (gaps.length || reason !== "steps_complete" || run.case_id !== row.case_id)
     reasons.push("scenario_not_completed");
 
@@ -720,6 +730,7 @@ export function scenarioFindings({ row, callIdHash, run, recorded, accepted }) {
     (each) =>
       isQuote(each.completed) &&
       isAsked(each, "prepare_booking_cancellation") &&
+      isAskedSince(each.started, heard[0]?.sourceAtMs) &&
       inOrder(heard[0], each.started),
   );
   const fees = recorded
@@ -732,11 +743,14 @@ export function scenarioFindings({ row, callIdHash, run, recorded, accepted }) {
 
   const gate = parts.findIndex(({ release }) => release !== null);
   // Asking about a fee never allows a change. Only the answer clip does, once
-  // the caller has said all of it.
+  // the caller has said all of it, also for the model that asks for the change.
   const changes = recorded.filter(isChange);
   const answered = gate >= 0 && wentOut(gate);
   if (
-    changes.some(({ atMs }) => !answered || !(atMs >= heard[gate].sourceAtMs))
+    changes.some(
+      ({ atMs, askedAtMs = atMs }) =>
+        !answered || !(Math.min(askedAtMs, atMs) >= heard[gate].sourceAtMs),
+    )
   )
     reasons.push("scenario_change_without_answer");
   const answer = sent[gate];
@@ -764,7 +778,7 @@ export function scenarioFindings({ row, callIdHash, run, recorded, accepted }) {
       if (
         event.type !== "tool_call_started" ||
         event === own.started ||
-        !(event.atMs < answer.atMs) ||
+        !(Math.min(event.askedAtMs ?? Infinity, event.atMs) < answer.atMs) ||
         endedByTool(event.name) !== ends
       )
         return false;
@@ -790,6 +804,8 @@ export function scenarioFindings({ row, callIdHash, run, recorded, accepted }) {
     !agree(PRESENTED_KEYS, shown?.completed.presentedProposal, offer) ||
     !agree(["proposalIdHash"], shown.started, offer) ||
     !inOrder(quoted?.completed, shown.started) ||
+    // The model cannot have known the offer before its reply.
+    !isAskedSince(shown.started, quoted.completed.atMs) ||
     !agree(["playbackIdHash", "playbackGeneration"], offer, answer) ||
     Math.max(...versions) !== offer.proposalVersion ||
     !(offer.atMs <= answer.atMs && answer.atMs < offer.expiresMs) ||
@@ -832,10 +848,15 @@ export function scenarioFindings({ row, callIdHash, run, recorded, accepted }) {
     authorityIdHash,
   };
   // Gemini passes the answer on through a connection of its own, which leaves
-  // no trace on the provider line. One that did leave a trace is the same one.
+  // no trace on the provider line. One that did leave a trace is the same one,
+  // and then the time when the model asked is known as well.
   const isOfOffer = (change) =>
     agree(OFFER_KEYS[change.type], change, expected) &&
-    [undefined, providerSessionIdHash].includes(change.providerSessionIdHash);
+    (change.type !== "tool_call_started" ||
+      [...ORIGIN_KEYS, "askedAtMs"].every((key) => change[key] === undefined) ||
+      (change.origin === ON_THE_LINE.origin &&
+        change.providerSessionIdHash === providerSessionIdHash &&
+        isAskedSince(change, 0)));
   if (!changes.every(isOfOffer))
     reasons.push("scenario_change_of_another_offer");
   // One answer allows one decision, and that makes one stored change.

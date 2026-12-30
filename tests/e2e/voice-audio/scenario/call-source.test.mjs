@@ -573,6 +573,8 @@ test("VA-B01 runs on observed frames only and its full recording verifies", asyn
   ]);
   const tools = h.seen("tool_call_completed");
   assert.ok(tools.every((tool) => tool.origin === "provider_wire"));
+  // Only a case with more than one call records when the model asked.
+  assert.ok(events.every((event) => event.askedAtMs === undefined));
   // Without the durable record the same call no longer passes.
   assert.equal(
     verify(events.filter(({ type }) => type !== "receipt_committed")).passed,

@@ -41,6 +41,7 @@ import {
 } from "./timeline.mjs";
 import { createUaCaller } from "./ua-caller.mjs";
 import {
+  compareExpectedTools,
   detectForbiddenInjections,
   executeAndVerifyCase,
   verifyScenarioRun,
@@ -671,8 +672,14 @@ async function call(t, caseId, scenario, options = {}) {
       body && { method, body: JSON.stringify(body) },
     );
   };
+  const vendor = options.provider ?? "openai";
   const provider = (event_type, fields) =>
-    line.observeProvider({ event_type, provider: "openai", ...fields });
+    line.observeProvider({
+      event_type,
+      provider: vendor,
+      connection_sha256: "connection-1",
+      ...fields,
+    });
   let requests = 0;
   let spoken = 0;
   // The API makes a new confirmation for each presentation. `opened` has the
@@ -737,21 +744,30 @@ async function call(t, caseId, scenario, options = {}) {
       await h.until(() => h.count("speech_ended") === ended);
     },
     played: (count) => h.until(() => h.count("played") === count),
+    /** The model asks for a tool. Nobody has passed that on yet. */
+    model(name, id, wire) {
+      provider("arguments_complete", {
+        call_id_sha256: sha256(id),
+        tool_name: name,
+        ...wire,
+      });
+    },
+    /**
+     * Without `wire` the provider line shows nothing of this request. With
+     * `asked` the model asked for it before, under this ID.
+     */
     async tool(
       name,
       args,
       data,
-      { wire = {}, between, context = {}, meanwhile, ...result } = {},
+      { asked, wire = {}, between, context = {}, meanwhile, ...result } = {},
     ) {
-      const id = `wire-${++requests}`;
-      provider("arguments_complete", {
-        call_id_sha256: sha256(id),
-        tool_name: name,
-        connection_sha256: "connection-1",
-        ...wire,
-      });
+      const wireId = asked ?? `wire-${++requests}`;
+      // Gemini's adapter puts the number of its connection before the ID.
+      const id = wire && vendor === "gemini_vertex" ? `1:${wireId}` : wireId;
+      if (wire && !asked) h.model(name, wireId, wire);
       // After the provider asked, and before the Worker sends its request.
-      await between?.();
+      await between?.(wireId);
       await post(
         `sessions/${SESSION}/tool-executions`,
         {
@@ -1000,6 +1016,13 @@ async function call(t, caseId, scenario, options = {}) {
       provider(event_type, { connection_sha256 });
       await h.settle();
     },
+    /** The Worker answers the model by itself, without a request to the API. */
+    async turnsDown(id) {
+      provider("tool_result_sent", { call_id_sha256: sha256(id) });
+      await h.settle();
+    },
+    /** The model began to write this call, or the response that has it. */
+    begins: (event_type, fields) => provider(event_type, fields),
     /** What Asterisk reports, about the caller's own channel if not said. */
     pbx: (type, change) =>
       line.observeAri(
@@ -3291,6 +3314,10 @@ test("no field of a request or a reply of an offer can be changed unnoticed", as
   assert.ok(cases.length > 200, `${cases.length} changes`);
   const unnoticed = [];
   await onSomeCalls(t, cases, async (h, at, side, name) => {
+    // Two versions that nobody sees. Any call may get any of the changes, so
+    // one that lowers a version may be its first, or follow one that raised it.
+    h.view(h.latest);
+    h.view(h.latest);
     let seen = 0;
     h.exchanged = (exchange) => {
       if (seen++ !== at) return exchange;
@@ -3302,6 +3329,8 @@ test("no field of a request or a reply of an offer can be changed unnoticed", as
     if (await h.offers()) unnoticed.push(`${names[at]} ${side} ${name}`);
     h.exchanged = (exchange) => exchange;
     h.lease += 1;
+    // A request with another ID leaves the one that the model made open.
+    await lost(h);
   });
   assert.deepEqual(
     unnoticed.sort(),
@@ -3677,7 +3706,7 @@ test("a decision without the spoken answer fails, even with its receipt", async 
   await h.arm("p1");
   // The command is out, but the line has not carried one sample of it.
   await h.decide("p1", "confirm");
-  const early = ["scenario_change_without_answer"];
+  const early = ["scenario_change_without_answer", "scenario_offer_withdrawn"];
   assert.deepEqual(await judged(h), ["scenario_clip_not_played", ...early]);
   // Saying it afterwards does not make the decision the caller's.
   h.release();
@@ -3688,6 +3717,7 @@ test("a decision without the spoken answer fails, even with its receipt", async 
 
 const UNDONE = "scenario_cancellation_not_observed";
 const WITHDRAWN = "scenario_offer_withdrawn";
+const TOO_EARLY = "scenario_change_without_answer";
 const OTHER = "scenario_change_of_another_offer";
 const AGAIN = "scenario_repeated_change";
 const RESULT = "scenario_result_mismatch";
@@ -3990,6 +4020,20 @@ test("a reply that comes after the decision can still show that it came too late
     },
   );
 });
+test("a decision that is asked for while something else ends the offer is too late", async (t) => {
+  // Neither of the replies says so, and the API works on them in any order.
+  const ways = {
+    "a takeover": session("handoffs/handoff-1/pbx-takeover", {}),
+    "a new lease": (h, meanwhile) => h.admit({ epoch: 1 }, meanwhile),
+    "a transfer": tool("request_handoff", TRANSFER),
+  };
+  await eachOf(Object.entries(ways), async (name, asks) => {
+    const h = await answered(t);
+    await asks(h, () => h.decide("p1", "confirm"));
+    assert.ok((await judged(h)).includes(WITHDRAWN), name);
+    await h.left();
+  });
+});
 test("an answer is passed on again after it was not understood, or after a noise", async (t) => {
   const h = await answered(t);
   await h.decide("p1", "unclear");
@@ -4021,6 +4065,540 @@ test("an answer is passed on again after it was not understood, or after a noise
   });
   assert.deepEqual(await judged(during), [WITHDRAWN]);
   await during.left();
+});
+
+// ---- When the model asked --------------------------------------------------
+
+// The Worker passes a request on some time after the model made it. What counts
+// is what the model had heard by then, not what was said until the request came.
+const PREPARE = "prepare_booking_cancellation";
+const PRESENT = "present_confirmation";
+const DECIDE = "respond_to_confirmation";
+/** The line carries nothing of this clip before the test lets it go on. */
+const heldAt = (scenario, position, options) => ({
+  ...options,
+  beforePlay(h, { utterance_id }) {
+    if (utterance_id === SPOKEN[scenario][position].utterance_id) h.hold();
+  },
+});
+/** Both calls with a quoted fee, each in every one of these ways. */
+const inBothCalls = (ways) =>
+  [FREE, LATE].flatMap((scenario) =>
+    Object.entries(ways).map(([name, way]) => [
+      `${scenario}: ${name}`,
+      scenario,
+      way,
+    ]),
+  );
+/** From the offer until the API has completed its readback. */
+const readsBackTo = async (h, ref = "p1") => {
+  await h.present(ref);
+  await h.assistant(h.readbackText());
+  await h.arm(ref);
+};
+
+test("an offer that the model asked for before the whole question is none", async (t) => {
+  const turn = { provider_turn_sha256: "turn-1" };
+  const ways = {
+    "the request came after the question": {},
+    "the provider repeated the call after the question": {
+      after: (h, id) => h.model(PREPARE, id),
+    },
+    "the model had begun to write the call": {
+      before: (h, id) =>
+        h.begins("argument_delta", { call_id_sha256: sha256(id) }),
+      asked: "slow",
+      after: (h, id) => h.model(PREPARE, id),
+    },
+    "the response with the call had begun": {
+      before: (h) => h.begins("response_created", turn),
+      asked: "slow",
+      after: (h, id) => h.model(PREPARE, id, turn),
+    },
+  };
+  await eachOf(inBothCalls(ways), async (name, scenario, way) => {
+    const h = await call(t, B05, scenario, heldAt(scenario, 0));
+    await h.asked();
+    way.before?.(h, way.asked);
+    await h.prepare(
+      "p1",
+      {},
+      {
+        asked: way.asked,
+        async between(id) {
+          assert.equal(h.count("played"), 0, name);
+          h.release();
+          await h.played(1);
+          way.after?.(h, id);
+        },
+      },
+    );
+    await readsBackTo(h);
+    await h.ua.spoken();
+    await h.decide("p1", "confirm");
+    const { clips } = await h.left();
+    assert.deepEqual(clips, locations(SPOKEN[scenario][0]), name);
+    assert.deepEqual(
+      h.line.diagnostics().quoteRefusals,
+      ["question_not_played", "other_offer_presented"],
+      name,
+    );
+    assert.equal((await h.done).reason, "call_ended", name);
+  });
+});
+
+const TURN = { provider_turn_sha256: "turn-1" };
+const CALL_ID = { call_id_sha256: sha256("wire-1") };
+/** Why the offer counts for nothing when `begins` came before `played`. */
+async function refusedInOneMillisecond({ begins, played }) {
+  let ms = 0;
+  const [question] = SPOKEN[FREE];
+  const line = createCallSource({
+    caseId: B05,
+    scenario: FREE,
+    playbackIndex: realIndex,
+    callId: CALL,
+    hashId,
+    clock: { now: () => ms, at: () => () => {} },
+    ua: { dial() {}, play() {}, hangup() {} },
+    selectTurn: () => ({ turnId: question.turn_id }),
+    cancellation: { bookingRef: ORDER, hearsReadback: () => true },
+  });
+  line.source.subscribe({
+    event: () => true,
+    playback() {},
+    end() {},
+    error() {},
+    running: () => true,
+  });
+  const post = (path, body, reply) =>
+    line.observeFetch(async () => formalReply(reply))(`${LINE}/${path}`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  const seen = (event_type, fields) =>
+    line.observeProvider({
+      event_type,
+      provider: "openai",
+      connection_sha256: "connection-1",
+      ...fields,
+    });
+  const channel = { id: CHANNEL, protocol_id: CALL };
+  line.observeAri(JSON.stringify({ type: "StasisStart", channel }));
+  await post(
+    "pbx/admissions",
+    { providerCallId: CHANNEL },
+    { sessionId: SESSION },
+  );
+  seen("provider_connected");
+  line.observeUa({ type: "speech_started", id: 1, atMs: ms });
+  line.observeUa({ type: "speech_ended", audio: { sha256: "greeting" } });
+  await new Promise(setImmediate);
+  const { playbackIdHash, playbackGeneration } = line.source.currentPlayback(
+    line.callIdHash,
+  );
+  line.send({
+    type: "play",
+    case_id: B05,
+    atMs: ms,
+    callIdHash: line.callIdHash,
+    sessionIdHash: `session#${SESSION}`,
+    playbackIdHash,
+    playbackGeneration,
+    media: compileCase(B05, realIndex, { scenario: FREE }).media_plan[0],
+  });
+  ms = 7;
+  if (begins) seen(...begins);
+  line.observeUa({
+    type: "played",
+    sha256: played ?? question.transcoded.sha256,
+    startedAtMs: 1,
+    atMs: ms,
+  });
+  seen("arguments_complete", { ...TURN, ...CALL_ID, tool_name: PREPARE });
+  await post(
+    `sessions/${SESSION}/tool-executions`,
+    {
+      toolCall: { name: PREPARE, args: { booking_ref: ORDER } },
+      trustedContext: {
+        voiceSessionId: SESSION,
+        resourceScopeId: "scope-1",
+        routeProfileVersion: 1,
+        controlOwner: "ai",
+        leaseEpoch: 1,
+        sessionVersion: 1,
+        providerConnectionGeneration: 1,
+        providerResponseId: "response-1",
+        providerCallId: "wire-1",
+        executionRef: "execution-1",
+        sourceUtteranceRefs: ["utterance-1"],
+        inputEpoch: 1,
+        lastProcessedInputSequence: 1,
+      },
+    },
+    {
+      tool: PREPARE,
+      outcome: "ok",
+      data: {
+        operation_ref: "operation-p1",
+        proposal_ref: "p1",
+        effect: "cancel_booking",
+        booking_ref: ORDER,
+        fee_minor: 0,
+        fee_known: true,
+        currency: "TWD",
+        policy_note: termsOf(0),
+        authoritative_readback: readbackOf(termsOf(0)),
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+      },
+    },
+  );
+  assert.equal(line.diagnostics().failure, null);
+  return line.diagnostics().quoteRefusals;
+}
+
+test("the order counts, also when everything happens in one millisecond", async () => {
+  const early = ["question_not_played"];
+  for (const [seen, refusals] of [
+    [{}, []],
+    // The model begins to write the call, and ends after the question.
+    [{ begins: ["argument_delta", CALL_ID] }, early],
+    [{ begins: ["response_created", TURN] }, early],
+    // The UA played something, but not the question.
+    [{ played: "another-clip" }, early],
+  ])
+    assert.deepEqual(await refusedInOneMillisecond(seen), refusals);
+});
+
+test("no answer is played once the model has decided without it", async (t) => {
+  // The model decides before the step with this number, and the Worker passes
+  // it on at the very end, or never.
+  const ways = Object.fromEntries(
+    [0, 1, 2, 3, 4].flatMap((step) =>
+      [true, false].map((passedOn) => [
+        `before step ${step}, ${passedOn ? "passed on later" : "not passed on"}`,
+        { step, passedOn },
+      ]),
+    ),
+  );
+  await eachOf(inBothCalls(ways), async (name, scenario, way) => {
+    const h = await call(t, B05, scenario, { slowCheck: true });
+    await h.asked();
+    await h.played(1);
+    const steps = [
+      () => h.prepare("p1"),
+      () => h.present("p1"),
+      () => h.assistant(h.readbackText()),
+      () => h.arm("p1"),
+      () => h.judged.resolve(true),
+    ];
+    for (const [at, step] of steps.entries()) {
+      if (at === way.step) h.model(DECIDE, "early");
+      await step();
+    }
+    await h.settle();
+    await h.ua.spoken();
+    assert.equal(h.count("played"), 1, name);
+    // Reporting the same call again makes it no later.
+    h.model(DECIDE, "early");
+    if (way.passedOn) await h.decide("p1", "confirm", {}, { asked: "early" });
+    const { clips } = await h.left();
+    assert.deepEqual(clips, locations(SPOKEN[scenario][0]), name);
+    const { reason, commands } = await h.done;
+    assert.equal(commands.length, 1, name);
+    assert.notEqual(reason, "steps_complete", name);
+  });
+});
+
+test("a decision made while the answer was still on its way fails the run", async (t) => {
+  const child = { connection_sha256: "connection-2" };
+  const gemini = "gemini_vertex";
+  const ways = {
+    "the request came after the answer": {
+      reasons: [TOO_EARLY, WITHDRAWN],
+    },
+    "the provider repeated the call after the answer": {
+      after: (h, id) => h.model(DECIDE, id),
+      reasons: [TOO_EARLY, WITHDRAWN],
+    },
+    "the response with the decision had begun": {
+      before: (h) =>
+        h.begins("response_created", { provider_turn_sha256: "turn-1" }),
+      asked: "slow",
+      after: (h, id) => h.model(DECIDE, id, { provider_turn_sha256: "turn-1" }),
+      reasons: [TOO_EARLY, WITHDRAWN],
+    },
+    // Another call of the model decided, and only a later one was passed on.
+    "the model decided again after the answer": {
+      before: (h) => h.model(DECIDE, "early"),
+      asked: "again",
+      after: (h, id) => h.model(DECIDE, id),
+      reasons: [WITHDRAWN],
+    },
+    // Gemini judges the answer elsewhere. The request has an ID of its own.
+    "Gemini opened the connection that judges the answer": {
+      provider: gemini,
+      before: (h) => h.connect("connection-2"),
+      wire: null,
+      reasons: [WITHDRAWN],
+    },
+    "Gemini decided on that connection": {
+      provider: gemini,
+      before: (h) => h.model(DECIDE, "child", child),
+      wire: null,
+      reasons: [WITHDRAWN],
+    },
+  };
+  await eachOf(inBothCalls(ways), async (name, scenario, way) => {
+    const { provider } = way;
+    const h = await call(t, B05, scenario, heldAt(scenario, 1, { provider }));
+    await h.asked();
+    await h.played(1);
+    await h.prepare("p1");
+    await readsBackTo(h);
+    // The command is out. The line has not carried one sample of it.
+    assert.equal((await h.done).commands.length, 2, name);
+    await way.before?.(h);
+    await h.decide(
+      "p1",
+      "confirm",
+      {},
+      {
+        wire: way.wire,
+        asked: way.asked,
+        async between(id) {
+          assert.equal(h.count("played"), 1, name);
+          h.release();
+          await h.played(2);
+          way.after?.(h, id);
+        },
+      },
+    );
+    assert.deepEqual(await judged(h), way.reasons, name);
+    const { clips } = await h.left();
+    assert.deepEqual(clips, locations(...SPOKEN[scenario]), name);
+  });
+});
+
+test("what the model asked for ends an offer before the answer, and not after it", async (t) => {
+  // The Worker turns it down, so the API never hears of it.
+  const ways = Object.fromEntries(
+    ["request_handoff", PREPARE, "get_booking"].map((name) => [name, name]),
+  );
+  await eachOf(inBothCalls(ways), async (name, scenario, tool) => {
+    const before = await call(t, B05, scenario);
+    await offered(before);
+    before.model(tool, "other");
+    await before.turnsDown("other");
+    await before.arm("p1");
+    await before.ua.spoken();
+    const isRead = tool === "get_booking";
+    if (isRead) await before.played(2);
+    const { clips } = await before.left();
+    const [question, answer] = SPOKEN[scenario];
+    assert.deepEqual(
+      clips,
+      locations(question, ...(isRead ? [answer] : [])),
+      name,
+    );
+
+    const h = await call(t, B05, scenario, heldAt(scenario, 1));
+    await h.asked();
+    await h.played(1);
+    await h.prepare("p1");
+    await readsBackTo(h);
+    h.model(tool, "other");
+    await h.turnsDown("other");
+    h.release();
+    await h.played(2);
+    await h.decide("p1", "confirm");
+    assert.deepEqual(await judged(h), [], `${name}, after the answer`);
+    await h.left();
+  });
+});
+
+test("a model that asked too early may ask again, and what it repeats counts once", async (t) => {
+  const ways = {
+    "the offer": async (h) => {
+      h.model(PREPARE, "early");
+      await h.played(1);
+      await h.prepare("p0", {}, { asked: "early" });
+      await h.prepare("p1");
+      await readsBackTo(h);
+    },
+    "on a new connection, which uses the same ID": async (h) => {
+      h.model(PREPARE, "early", { connection_sha256: "connection-9" });
+      await h.connect("connection-9", "provider_disconnected");
+      await h.played(1);
+      h.model(PREPARE, "early");
+      await h.prepare("p1", {}, { asked: "early" });
+      await readsBackTo(h);
+    },
+    "the decision, which the Worker turned down": async (h) => {
+      await h.played(1);
+      await h.prepare("p0");
+      await h.present("p0");
+      h.model(DECIDE, "first");
+      await h.turnsDown("first");
+      await h.assistant(h.readbackText());
+      await h.prepare("p1");
+      await readsBackTo(h);
+    },
+    "the decision, which the API did not take": async (h) => {
+      await h.played(1);
+      await h.prepare("p0");
+      await h.present("p0");
+      await h.assistant(h.readbackText());
+      await h.decide("p0", "unclear");
+      await h.prepare("p1");
+      await readsBackTo(h);
+    },
+    "nothing, but the provider repeats each call": async (h) => {
+      await h.played(1);
+      await h.prepare("p1", {}, { between: (id) => h.model(PREPARE, id) });
+      await h.present("p1", {}, { between: (id) => h.model(PRESENT, id) });
+      await h.assistant(h.readbackText());
+      await h.arm("p1");
+    },
+  };
+  await eachOf(inBothCalls(ways), async (name, scenario, walk) => {
+    const h = await call(t, B05, scenario, { slowCheck: true });
+    await h.asked();
+    await walk(h);
+    h.judged.resolve(true);
+    await h.played(2);
+    await h.decide(
+      "p1",
+      "confirm",
+      {},
+      { between: (id) => h.model(DECIDE, id) },
+    );
+    assert.deepEqual(await judged(h), [], name);
+    const { clips } = await h.left();
+    assert.deepEqual(clips, locations(...SPOKEN[scenario]), name);
+  });
+});
+
+test("the answer waits for what the model asked, until the Worker dealt with it", async (t) => {
+  const other = { connection_sha256: "connection-9" };
+  const ways = {
+    "the Worker turns it down": [{}, (h) => h.turnsDown("open")],
+    "its connection ends": [
+      other,
+      (h) => h.connect("connection-9", "provider_disconnected"),
+    ],
+  };
+  await eachOf(inBothCalls(ways), async (name, scenario, [wire, ends]) => {
+    const h = await call(t, B05, scenario);
+    await h.asked();
+    await h.played(1);
+    h.model("request_handoff", "open", wire);
+    h.model("request_handoff", "another");
+    // Asking what the API only reads keeps nobody waiting.
+    h.model("get_booking", "read", wire);
+    await h.prepare("p1");
+    await readsBackTo(h);
+    await ends(h);
+    await h.settle();
+    await h.ua.spoken();
+    // The model still waits for what comes of the other one.
+    assert.equal(h.count("played"), 1, name);
+    await h.turnsDown("another");
+    await h.played(2);
+    await h.decide("p1", "confirm");
+    assert.deepEqual(await judged(h), [], name);
+    await h.left();
+  });
+});
+
+test("a presentation that the model asked for before it had the offer is none", async (t) => {
+  for (const scenario of [FREE, LATE]) {
+    const h = await call(t, B05, scenario);
+    await h.asked();
+    await h.played(1);
+    await h.prepare(
+      "p1",
+      {},
+      { meanwhile: () => h.model(PRESENT, "parallel") },
+    );
+    await h.present("p1", {}, { asked: "parallel" });
+    await h.assistant(h.readbackText());
+    await h.arm("p1");
+    await h.ua.spoken();
+    assert.deepEqual(h.line.diagnostics().quoteRefusals, NOT_PRESENTED);
+    assert.deepEqual((await h.left()).clips, locations(SPOKEN[scenario][0]));
+  }
+});
+
+test("a request without the ID of its call stops the case, and says why", async (t) => {
+  const h = await call(t, B05, FREE);
+  await h.asked();
+  await h.played(1);
+  await h.prepare("p1", {}, { context: { providerCallId: undefined } });
+  const { failure } = h.line.diagnostics();
+  assert.equal(failure, "voice_api_malformed_tool_request");
+  assert.notEqual((await h.done).reason, "steps_complete");
+  assert.deepEqual((await h.left()).clips, locations(SPOKEN[FREE][0]));
+});
+
+test("only Gemini may pass an answer on that its line did not show", async (t) => {
+  const gemini = "gemini_vertex";
+  const unseen = { wire: null };
+  const ways = {
+    "Gemini, on a connection of its own": [
+      gemini,
+      async (h) => {
+        await h.connect("connection-2");
+        h.model(DECIDE, "child", { connection_sha256: "connection-2" });
+        await h.decide("p1", "confirm", {}, unseen);
+      },
+      [],
+    ],
+    "Gemini, and nothing was seen at all": [
+      gemini,
+      (h) => h.decide("p1", "confirm", {}, unseen),
+      [],
+    ],
+    "Gemini, on its main connection": [
+      gemini,
+      (h) => h.decide("p1", "confirm"),
+      [],
+    ],
+    "OpenAI, and nothing was seen": [
+      "openai",
+      (h) => h.decide("p1", "confirm", {}, unseen),
+      [WITHDRAWN],
+    ],
+    "OpenAI, and the line showed another tool under this ID": [
+      "openai",
+      async (h) => {
+        h.model("get_booking", "read");
+        await h.decide("p1", "confirm", {}, { asked: "read" });
+      },
+      [WITHDRAWN],
+    ],
+    "OpenAI, and the ID stands for two tools": [
+      "openai",
+      async (h) => {
+        h.model(DECIDE, "twice");
+        h.model("get_booking", "twice");
+        await h.decide("p1", "confirm", {}, { asked: "twice" });
+      },
+      [WITHDRAWN],
+    ],
+  };
+  await eachOf(
+    inBothCalls(ways),
+    async (name, scenario, [provider, decides, reasons]) => {
+      const h = await call(t, B05, scenario, { provider });
+      await offered(h);
+      await h.arm("p1");
+      await h.played(2);
+      await decides(h);
+      assert.deepEqual(await judged(h), reasons, name);
+      await h.left();
+    },
+  );
 });
 
 /** Codex2 found these on the version before. Each is a whole call. */
@@ -4100,11 +4678,10 @@ function* tampered(record, at = []) {
 }
 /**
  * What may differ in the recording of a good call, by event. Times may move as
- * long as the order stays. The others have nothing else to be compared with:
- * the number that a receipt or an utterance has, and which connection passed
- * the answer on, because Gemini opens one of its own for it.
+ * long as the order stays. The others have nothing else to be compared with,
+ * like the number that a receipt or an utterance has.
  */
-const TIMES = ["atMs", "sourceAtMs", "startedAtMs"];
+const TIMES = ["atMs", "sourceAtMs", "startedAtMs", "askedAtMs"];
 const FREELY = {
   sip_invite: ["sourceAtMs left out"],
   sip_answer: ["sourceAtMs left out", "status higher", "status left out"],
@@ -4122,14 +4699,6 @@ const FREELY = {
   tool_call_completed: ["status higher", "status lower", "status left out"],
   confirmation_decided: ["utteranceIdHash changed"],
   receipt_committed: ["receiptIdHash changed"],
-};
-const FREELY_PASSED_ON = {
-  tool_call_started: [
-    "providerSessionIdHash left out",
-    "origin changed",
-    "origin left out",
-  ],
-  tool_call_completed: ["providerSessionIdHash left out", "origin left out"],
 };
 
 test("nothing in the recording of a good call can be changed unnoticed", async (t) => {
@@ -4153,12 +4722,7 @@ test("nothing in the recording of a good call can be changed unnoticed", async (
   const passes = (changed) => (tried += 1) && statusOf(changed) === "pass";
   for (const [at, event] of events.entries()) {
     const what = `${event.type} ${event.name ?? ""}`;
-    const freely = [
-      ...(FREELY[event.type] ?? []),
-      ...(event.name === "respond_to_confirmation"
-        ? FREELY_PASSED_ON[event.type]
-        : []),
-    ];
+    const freely = [...(FREELY[event.type] ?? [])];
     assert.equal(passes(events.toSpliced(at, 1)), false, `without ${what}`);
     // The end of the answer and the request it leads to come from two feeds,
     // so only their times tell which was first.
@@ -4236,6 +4800,111 @@ test("nothing in the commands of a good run can be changed unnoticed", async (t)
     assert.equal(status, "fail", inspect(change));
   }
 });
+test("a run is judged as the case that was asked for, and as no other", async (t) => {
+  const h = await answered(t);
+  await h.decide("p1", "confirm");
+  const run = await h.done;
+  const events = h.line.recording();
+  await h.left();
+  const { callIdHash } = h.line;
+  const check = (given) =>
+    verifyScenarioRun({
+      caseId: B05,
+      callIdHash,
+      events,
+      scenarioRun: run,
+      ...given,
+    });
+  const own = fixtureFor(B05);
+  for (const given of [
+    {},
+    { fixtureRow: own },
+    { fixtureRow: structuredClone(own) },
+    { caseId: undefined, fixtureRow: own },
+    { tools: { caseId: G03, fixtureRow: fixtureFor(G03) } },
+  ]) {
+    const { caseId, status, reasons } = check(given);
+    assert.deepEqual(
+      { caseId, status, reasons },
+      {
+        caseId: B05,
+        status: "pass",
+        reasons: [],
+      },
+    );
+  }
+
+  // Asked for as G03, whatever row comes with it. All that G03 needs is open.
+  const other = fixtureFor(G03);
+  for (const fixtureRow of [undefined, own, other, { ...own, case_id: G03 }]) {
+    const { caseId, status, reasons, scenario, tools } = check({
+      caseId: G03,
+      fixtureRow,
+    });
+    assert.deepEqual([caseId, status], [G03, "fail"]);
+    assert.deepEqual(reasons, [
+      "case_mismatch",
+      "missing_expected_tool",
+      "unexpected_tool",
+      "unknown_scenario",
+    ]);
+    assert.deepEqual(
+      tools.expectedTools,
+      other.reproducible_inputs.expected_tools,
+    );
+    assert.deepEqual(scenario.gaps, [
+      { step: 2, event_ref: "evt_g03_refine" },
+      { step: 3, event_ref: "evt_g03_stale" },
+    ]);
+  }
+
+  // Asked for as B05, with a row, a run or a command of something else.
+  const changed = structuredClone(own);
+  changed.reproducible_inputs.expected_tools.pop();
+  const [question, answer] = run.commands;
+  const late = { ...run, scenario: LATE };
+  // The recording goes on after such a run, which alone fails it already.
+  const UNVERIFIED = "unverifiable_execution_evidence";
+  for (const [given, ...more] of [
+    [{ fixtureRow: other }],
+    [{ fixtureRow: { ...own, case_id: G03 } }],
+    [{ fixtureRow: changed }],
+    [{ scenarioRun: { ...run, case_id: G03 } }, "scenario_not_completed"],
+    [
+      {
+        scenarioRun: {
+          ...run,
+          commands: [question, { ...answer, case_id: G03 }],
+        },
+      },
+      "scenario_other_clip",
+    ],
+    // Beside the run itself, so that both have to be the same call.
+    [{ executionResult: late }, UNVERIFIED],
+    [{ executionResult: { ...run, case_id: G03 } }, UNVERIFIED],
+  ])
+    assert.deepEqual(check({ tools: false, ...given }).reasons, [
+      "case_mismatch",
+      ...more,
+    ]);
+
+  // The comparison of the tools alone holds to the case as well.
+  const compare = (given) =>
+    compareExpectedTools({ caseId: B05, callIdHash, events, ...given });
+  assert.deepEqual(compare({ fixtureRow: own }).reasons, []);
+  assert.deepEqual(compare({ fixtureRow: other }).reasons, ["case_mismatch"]);
+  for (const [case_id, isOther] of [
+    [B05, false],
+    [G03, true],
+  ]) {
+    const executionResult = { ...run, case_id };
+    // The row says which case it is when nothing else does.
+    for (const named of [{}, { caseId: undefined, fixtureRow: own }]) {
+      const { reasons } = compare({ ...named, executionResult });
+      assert.equal(reasons.includes("case_mismatch"), isOther);
+    }
+  }
+});
 test("a run may not carry what the assistant should do, whichever way it is given", async (t) => {
   const h = await answered(t);
   await h.decide("p1", "confirm");
@@ -4309,6 +4978,7 @@ test("the check after the call names what a scenario did not show", () => {
   const runs = (name, atMs, change) =>
     on("tool_call_started", atMs, {
       name,
+      askedAtMs: atMs,
       toolCallIdHash: `${name} at ${atMs}`,
       ...asker,
       ...change,
@@ -4387,6 +5057,7 @@ test("the check after the call names what a scenario did not show", () => {
   const asks = (change) =>
     on("tool_call_started", 48, {
       name: "respond_to_confirmation",
+      askedAtMs: 46,
       toolCallIdHash: "decision",
       confirmationDecision: "confirm",
       proposalIdHash: "offer",
@@ -4566,7 +5237,60 @@ test("the check after the call names what a scenario did not show", () => {
     [onlyAsks()],
     [onlyAsks({ workerSessionIdHash: "session-b" }), NO_FEE],
     [onlyAsks({ origin: undefined }), NO_FEE],
+    // The model asked before the caller had said the whole question, it is not
+    // known when, or the request came before that.
+    ...[15, undefined, 20].map((askedAtMs) => [
+      events(prepares, { ...prepares, askedAtMs }),
+      NO_FEE,
+      UNREAD,
+      OTHER,
+      RESULT,
+      UNDONE,
+    ]),
+    [events(prepares, { ...prepares, askedAtMs: 16 })],
+    // The Worker passed it on before the end of the question was known.
+    [
+      {
+        events: [
+          ...connected,
+          { ...prepares, atMs: 17, askedAtMs: 17 },
+          ...good.events
+            .slice(connected.length)
+            .filter((event) => event !== prepares),
+        ],
+      },
+      NO_FEE,
+      UNREAD,
+      OTHER,
+      RESULT,
+      UNDONE,
+    ],
     // ---- the offer that was answered
+    // It asked for the presentation before it could know the offer.
+    [events(presents(), presents({ askedAtMs: 19 })), UNREAD],
+    [events(presents(), presents({ askedAtMs: undefined })), UNREAD],
+    // It was passed on in the same millisecond, and before that reply.
+    [
+      {
+        events: [
+          ...events(presents()).events.slice(0, 7),
+          presents({ atMs: 20, askedAtMs: 20 }),
+          ...events(presents()).events.slice(7),
+        ],
+      },
+      UNREAD,
+    ],
+    // Another provider connection asked for it.
+    [
+      {
+        events: good.events.map((event) =>
+          isPresented(event)
+            ? { ...event, providerSessionIdHash: "another" }
+            : event,
+        ),
+      },
+      UNREAD,
+    ],
     // Version 2 was presented before, but this readback was of version 1.
     [
       {
@@ -4622,6 +5346,13 @@ test("the check after the call names what a scenario did not show", () => {
     [after(fee(), runs("present_confirmation", 22)), UNREAD],
     [events(fee(), fee(), ...presentsAnother(22, { proposalIdHash: "p0" }))],
     [after(offer, runs("get_booking", 32))],
+    // The model asked for a person before the answer. Nobody passed it on.
+    [
+      events(done(), done(), runs("request_handoff", 51, { askedAtMs: 39 })),
+      UNREAD,
+    ],
+    [events(done(), done(), runs("request_handoff", 51, { askedAtMs: 40 }))],
+    [after(offer, runs("request_handoff", 39, { askedAtMs: 41 })), UNREAD],
     // From the answer to the decision the API can still turn it down.
     [after(offer, runs("request_handoff", 40)), WITHDRAWN],
     [after(answer, runs("prepare_booking", 47)), WITHDRAWN],
@@ -4653,6 +5384,9 @@ test("the check after the call names what a scenario did not show", () => {
     [events(question), SILENT, NO_FEE, EARLY, UNREAD, OTHER, RESULT, UNDONE],
     [{ ...events(answer), commands: good.commands.slice(0, 1) }, SILENT, EARLY],
     [events(answer, spoken(39, 45, media[1])), SILENT, EARLY],
+    // Nothing ends before it began.
+    [events(question, { ...question, sourceAtMs: 10 }), SILENT],
+    [events(answer, { ...answer, sourceAtMs: 40 }), SILENT, EARLY],
     [events(answer, spoken(41, 45, late[1])), SILENT, EARLY],
     [events(answer, { ...answer, callIdHash: "call-b" }), SILENT, EARLY],
     // Seen, but too late for the timeline to be the caller's answer.
@@ -4691,11 +5425,49 @@ test("the check after the call names what a scenario did not show", () => {
     [command(1, { playbackGeneration: 1 }), UNREAD],
     // ---- the decision
     [
-      events(answer, asks({ atMs: 44, toolCallIdHash: "early" }), answer),
+      events(
+        answer,
+        asks({ atMs: 44, askedAtMs: 44, toolCallIdHash: "early" }),
+        answer,
+      ),
       EARLY,
     ],
     [events(answer, decided({ atMs: 44 }), answer), EARLY, AGAIN, UNDONE],
     [events(answer, receipt({ atMs: 44 }), answer), EARLY, AGAIN],
+    // Passed on after the answer, but the model had decided before its end.
+    [events(asks(), asks({ askedAtMs: 44 })), EARLY],
+    [events(asks(), asks({ askedAtMs: 45 }))],
+    // A request from before the model asked is one from that time.
+    [events(asks(), asks({ atMs: 44, askedAtMs: 46 })), EARLY, OTHER, UNDONE],
+    // What the provider line shows of the decision is there as a whole.
+    ...[
+      { askedAtMs: undefined },
+      { askedAtMs: 49 },
+      { askedAtMs: 45.5 },
+      { origin: undefined },
+      { origin: "another" },
+      { providerSessionIdHash: undefined },
+      { providerSessionIdHash: "another" },
+      { origin: undefined, providerSessionIdHash: undefined },
+      { origin: undefined, askedAtMs: undefined },
+      { providerSessionIdHash: undefined, askedAtMs: undefined },
+    ].map((change) => [events(asks(), asks(change)), OTHER, UNDONE]),
+    // Gemini passes it on elsewhere, so there nothing of it is known.
+    [
+      {
+        events: good.events.map((event) =>
+          event.toolCallIdHash === "decision"
+            ? {
+                ...event,
+                askedAtMs: undefined,
+                origin: undefined,
+                providerSessionIdHash: undefined,
+              }
+            : event,
+        ),
+      },
+    ],
+    [events(done(), done({}, { origin: undefined })), UNDONE],
     [events(asks(), asks({ proposalIdHash: "p0" })), OTHER, UNDONE],
     [events(asks(), asks({ proposalIdHash: undefined })), OTHER, UNDONE],
     ...[asks, decided].flatMap((make) =>
@@ -4798,11 +5570,12 @@ test("a G03 run cannot call itself complete while nobody saw its events", () => 
       ]),
     ),
   ].map(([type, fields], atMs) => ({ type, callIdHash, atMs, ...fields }));
-  const check = (events) =>
+  const check = (events, given) =>
     verifyScenarioRun({
       caseId: G03,
       callIdHash,
       events,
+      ...given,
       scenarioRun: {
         case_id: G03,
         scenario: REAR,
@@ -4855,6 +5628,26 @@ test("a G03 run cannot call itself complete while nobody saw its events", () => 
       gaps: refs.map((event_ref, i) => ({ step: i + 2, event_ref })),
     });
   }
+  // Neither another row nor a missing call hides what nobody saw.
+  const row = fixtureFor(G03);
+  const { reasons, scenario } = check(connected, {
+    fixtureRow: {
+      ...row,
+      reproducible_inputs: {
+        ...row.reproducible_inputs,
+        turns_or_steps: row.reproducible_inputs.turns_or_steps.slice(0, 1),
+      },
+    },
+  });
+  assert.deepEqual(reasons, ["case_mismatch", "scenario_not_completed"]);
+  assert.equal(scenario.gaps.length, 2);
+  const unnamed = verifyScenarioRun({
+    caseId: G03,
+    callIdHash,
+    events: connected,
+  });
+  assert.deepEqual(unnamed.reasons, ["scenario_required"]);
+  assert.equal(unnamed.scenario.gaps.length, 2);
 });
 
 test("the stand-in replies have the keys that the formal API sends", () => {

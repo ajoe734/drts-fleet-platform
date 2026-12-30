@@ -1,10 +1,7 @@
+import { isDeepStrictEqual } from "node:util";
 import { REJECTIONS, createTimelineState, runTimeline } from "./timeline.mjs";
 import { executeCase } from "./execution.mjs";
-import {
-  SCENARIO_REASONS,
-  scenarioFindings,
-  scenariosOf,
-} from "./scenario-segments.mjs";
+import { scenarioFindings, scenariosOf } from "./scenario-segments.mjs";
 import { fixtureFor } from "../evidence/format.mjs";
 
 export const VERIFICATION_STATUSES = Object.freeze(["pass", "fail"]);
@@ -36,6 +33,7 @@ export const VERIFICATION_REASONS = Object.freeze({
   FORBIDDEN_PREBUILT_ORDER: "forbidden_prebuilt_order",
   FORBIDDEN_COMMAND_PAYLOAD: "forbidden_command_payload",
   UNKNOWN_CASE: "unknown_case",
+  CASE_MISMATCH: "case_mismatch",
   MISSING_CALL: "missing_call",
   SESSION_NOT_READY: "session_not_ready",
   NO_RECORDED_EVENTS: "no_recorded_events",
@@ -625,6 +623,13 @@ function extractToolsForCall(timeline, callIdHash) {
   };
 }
 
+/** Whether a run, or something that it sent, names another case than this. */
+const isOfOtherCase = (run, caseId) =>
+  Boolean(run && caseId) &&
+  [run, ...(run.commands ?? [])].some(
+    ({ case_id: named = caseId }) => named !== caseId,
+  );
+
 /**
  * Pure post-hoc comparison of recorded tool observations against a case's
  * `expected_tools` and `allowed_error_codes`. Never injects or triggers tools.
@@ -644,7 +649,12 @@ export function compareExpectedTools({
     events: executionInjectionEvidence(events, executionResult),
     commands: executionResult?.commands ?? [],
   });
-  const row = fixtureRow ?? (caseId ? fixtureFor(caseId) : null);
+  // The case that was asked for decides, never the row of another one.
+  const isOtherRow =
+    Boolean(caseId && fixtureRow) && fixtureRow.case_id !== caseId;
+  const row = isOtherRow
+    ? fixtureFor(caseId)
+    : (fixtureRow ?? (caseId ? fixtureFor(caseId) : null));
   const timeline = resolveTimeline({ events, executionResult, callIdHash });
   const { call, observedTools, openTools } = extractToolsForCall(
     timeline,
@@ -691,6 +701,9 @@ export function compareExpectedTools({
   const reasons = evidenceReasons(injection, timeline);
   if (!row) {
     reasons.push(VERIFICATION_REASONS.UNKNOWN_CASE);
+  }
+  if (isOtherRow || isOfOtherCase(executionResult, caseId ?? row?.case_id)) {
+    reasons.push(VERIFICATION_REASONS.CASE_MISMATCH);
   }
   if (!timeline.hasInput) {
     reasons.push(VERIFICATION_REASONS.NO_RECORDED_EVENTS);
@@ -3935,8 +3948,6 @@ function checkCleanTeardown(state, callIdHash) {
 function checkScenario({ row, run, callIdHash, events }) {
   if (!row || !scenariosOf(row)) return null;
   const { scenario = null } = run ?? {};
-  if (scenario === null)
-    return { scenario, reasons: [SCENARIO_REASONS.REQUIRED], gaps: [] };
   // Judged on what was recorded alone. What the run itself took of it ends
   // with the last clip, before the caller's decision.
   const { acceptedEvents } = resolveTimeline({ events, callIdHash });
@@ -3958,11 +3969,13 @@ function checkScenario({ row, run, callIdHash, events }) {
  * Aggregated offline post-hoc verifier across injection guards, `expected_tools`,
  * confirmation stop-points, proposal correction/invalidation, handoff lifecycle,
  * teardown completeness and, for a case with more than one call, its scenario.
+ * `caseId` names the case, and it is judged by its original row alone. A
+ * `fixtureRow`, a run or a command of anything else fails the check.
  * `scenarioRun` is the `executeCase` result that chose and played the clips. Give
  * it when `events` is the whole recording, which goes on after that result.
  */
 export function verifyScenarioRun({
-  caseId,
+  caseId: givenCaseId,
   callIdHash,
   events,
   executionResult,
@@ -3976,6 +3989,13 @@ export function verifyScenarioRun({
 } = {}) {
   // Whichever of them played the clips, nothing may be slipped in through it.
   const runs = [...new Set([executionResult, scenarioRun])].filter(Boolean);
+  const caseId = givenCaseId ?? fixtureRow?.case_id;
+  const row = fixtureFor(caseId);
+  const isOneCase =
+    (!fixtureRow || isDeepStrictEqual(fixtureRow, row)) &&
+    runs.every(
+      (run) => !isOfOtherCase(run, caseId) && run.scenario === runs[0].scenario,
+    );
   const injection = detectForbiddenInjections({
     events: [
       ...(events ?? []),
@@ -3990,7 +4010,7 @@ export function verifyScenarioRun({
       ? null
       : compareExpectedTools({
           ...tools,
-          fixtureRow,
+          fixtureRow: row,
           caseId,
           callIdHash,
           events,
@@ -4028,7 +4048,7 @@ export function verifyScenarioRun({
     : null;
 
   const scenarioResult = checkScenario({
-    row: fixtureRow ?? fixtureFor(caseId),
+    row,
     run: scenarioRun ?? executionResult,
     callIdHash,
     events,
@@ -4044,6 +4064,7 @@ export function verifyScenarioRun({
 
   const reasons = [
     ...injection.violations.map((v) => v.code),
+    ...(isOneCase ? [] : [VERIFICATION_REASONS.CASE_MISMATCH]),
     ...(timeline.insufficientEvidence || evidenceMismatch
       ? [VERIFICATION_REASONS.UNVERIFIABLE_EXECUTION_EVIDENCE]
       : []),
