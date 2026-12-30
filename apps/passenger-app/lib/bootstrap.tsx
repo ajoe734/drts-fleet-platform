@@ -15,6 +15,9 @@ import {
   Text,
   View,
 } from "react-native";
+import { PASSENGER_SUPPORT_PHONE } from "@drts/passenger-client";
+import { PASSENGER_P5_COLORS as p5 } from "@drts/ui-tokens";
+import { PassengerScreenHeader } from "../components/application/passenger-screen-header";
 import Constants from "expo-constants";
 import * as FileSystem from "expo-file-system";
 import * as Linking from "expo-linking";
@@ -147,17 +150,8 @@ function NativePassengerPolicyConsentOverlay({
     setError("");
   }, [state.identityVersion, policy?.termsVersion, policy?.privacyVersion]);
 
-  if (!policy) {
-    return (
-      <Text
-        testID="passenger-policy-config-missing"
-        accessibilityRole="alert"
-        style={styles.banner}
-      >
-        服務條款與隱私權政策設定尚未完成，目前無法記錄同意狀態，請聯絡服務提供者。
-      </Text>
-    );
-  }
+  // In an unconfigured preview the account screen explains why consent is unavailable.
+  if (!policy) return null;
 
   const account = state.account;
   const consentRequired =
@@ -331,6 +325,48 @@ function NativePassengerPolicyConsentOverlay({
   );
 }
 
+function PassengerStartupUnavailable() {
+  const [callFailed, setCallFailed] = useState(false);
+  async function callSupport() {
+    try {
+      await Linking.openURL(`tel:${PASSENGER_SUPPORT_PHONE}`);
+    } catch {
+      setCallFailed(true);
+    }
+  }
+
+  return (
+    <ScrollView testID="passenger-bootstrap-unavailable" style={styles.screen}>
+      <PassengerScreenHeader title="無法啟動 App" />
+      <View style={styles.gate}>
+        <Text accessibilityRole="alert" style={styles.message}>
+          這個版本無法連線到叫車服務。請聯絡客服取得可用的安裝版本。
+        </Text>
+        <Pressable
+          testID="passenger-bootstrap-support"
+          accessibilityRole="button"
+          style={styles.support}
+          onPress={callSupport}
+        >
+          <Text style={styles.supportLabel}>
+            聯絡客服 {PASSENGER_SUPPORT_PHONE}
+          </Text>
+        </Pressable>
+        {callFailed && (
+          <Text
+            testID="passenger-bootstrap-call-error"
+            accessibilityRole="alert"
+            selectable
+            style={styles.message}
+          >
+            無法開啟電話，請手動撥打 {PASSENGER_SUPPORT_PHONE}。
+          </Text>
+        )}
+      </View>
+    </ScrollView>
+  );
+}
+
 /** Expo entry owns one runtime per mount; the actual Application owns its provider lifecycle. */
 export function NativePassengerBootstrap() {
   const [bootstrap] = useState(() => {
@@ -342,14 +378,7 @@ export function NativePassengerBootstrap() {
       return null;
     }
   });
-  if (!bootstrap)
-    return (
-      <View testID="passenger-bootstrap-unavailable">
-        <Text accessibilityRole="alert">
-          應用程式設定尚未完成，請聯絡服務提供者。
-        </Text>
-      </View>
-    );
+  if (!bootstrap) return <PassengerStartupUnavailable />;
   return (
     <View style={{ flex: 1 }} testID="passenger-bootstrap">
       {bootstrap.mode === "demo" && (
@@ -372,7 +401,21 @@ export function NativePassengerBootstrap() {
 }
 
 const styles = StyleSheet.create({
-  banner: { padding: 12 },
+  screen: { flex: 1, backgroundColor: p5.bg },
+  message: { color: p5.ink, fontSize: 16, lineHeight: 24 },
+  support: {
+    minHeight: 48,
+    justifyContent: "center",
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: p5.brand,
+  },
+  supportLabel: {
+    color: p5.surface,
+    fontSize: 16,
+    fontWeight: "700",
+    textAlign: "center",
+  },
   gate: { padding: 20, gap: 12 },
   title: { fontSize: 22, fontWeight: "600" },
   description: { fontSize: 15 },
