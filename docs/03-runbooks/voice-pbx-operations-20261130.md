@@ -38,3 +38,30 @@ Gateway 的 `/health` 是程序 liveness。設定 PBX 後，`/ready` 在 ARI 已
 - `uv-native-003.test.ts` 驗證缺少有效 provider 完成事件時不送建單，以及只播報已匹配的 durable receipt。`uv-exec-015.test.ts` 重播提交確認逾時／結果不明後的查詢流程，驗證重用同一 receipt。
 - `uv-rec-002.test.ts` 注入儲存讀取故障，驗證不寫入最終封存紀錄也不產生 finalized 事件。`uv-pbx-003-callback.test.ts` 驗證同意與 receipt 原子寫入、寫入失敗回復，以及接手後重播已接受的回撥。
 - 離線證據記錄 ARI transport、HTTP readiness、drain 與 immutable recording fixture 的真實執行路徑。需要電信商或雲端的證據，引用外部驗收項和具名核准後的實驗紀錄。
+
+## 雙 Asterisk 迴路演練（UV-LIVE-002-DEV-2）
+
+這項檢查驗證 F20 切換期間的通話與結案資料。只由測試端選擇下一通的 SIP 目的地，沒有接入電信商、實際電話線、GCP 跨區路由或試營運環境。原 86 案及驗收分母維持不變。
+
+在開發 VM 的乾淨任務分支執行。以下使用已驗封包、快取的兩個 Docker 映像及這張卡專用的建置目錄。第一次會以鎖檔建置正式 API 和 Worker。之後可依內容重用同一個建置目錄，請勿同時使用。每次輸出到新的私人證據目錄。
+
+```bash
+set -euo pipefail
+df -h /
+test "$(df -BM --output=avail / | tail -1 | tr -dc 0-9)" -ge 20480
+base=/home/lupin/workspace/drts-fleet-platform/.local
+pbx=$base/dev-fix-81ecbb397f653e13/pbx-build-4/check-2/drts-pbx.tar.gz
+out=$base/uv-live-002-dev-2
+mkdir -p -m 700 "$out"
+dir=$out/run-$(cat /proc/sys/kernel/random/uuid)
+d=tests/e2e/voice-audio/asterisk/isolated
+VOICE_ISOLATED_USE_CACHE=1 timeout -k 20s 2400s "$d/run-isolated.sh" "$dir" "$pbx" "$out/build" failover
+(cd "$dir" && sha256sum -c SHA256SUMS)
+jq '{candidateSha, schema, failover, leftovers, failures}' "$dir/summary.json"
+```
+
+- 執行器檢查容器名稱未被使用，以獨立名稱、唯讀掛載、tmpfs 和 `--network none` 啟動。容器內只允許迴路和空路由表。兩台 PBX 各有自己的設定、通道前綴、ARI、Gateway 和 RTP 範圍，使用同一個 API、PostGIS、合成線路及路由版本。外部身分端點和語音供應商由本機替身提供。
+- 核對兩端 ARI 節點及 `/ready`。A 先通話，新呼入目標切到備機，主機接受 `POST /drain` 後仍保有 A，`/ready` 回 503 和 `draining`。另送主機一通必須收到 SIP 拒絕和 ACK，資料庫不得增加業務紀錄。備機保持 200 並接通 B。
+- 兩端同時持有原橋接時才發出 700／800 Hz 標記，分別從供應商替身及雙向封包確認，UA 也要聽到各自的 950／1050 Hz 回音。A 先掛斷並持久結案，B 仍在原通道，之後才掛斷 B。核對每通各一筆接通、一條來電通道、一筆結案事件與 CRM 終態。
+- 這是無交易、無錄音的語音通話。API 必須回覆 `recordingEligible=false`。V0086 的 `recording_state` 保持未啟用錄音時的初值 `starting`，同時查無錄音、封存工作、意圖、交易或訂單。排空逾時、未取得排空結果、遺失封包、殘留資源或缺少任何必要觀測都會失敗。失敗時保留原始錯誤與 Worker 日誌。只交付去識別摘要，封包、音訊與完整日誌留在私人目錄。
+- 以指令退出碼及本次 SHA 的 `summary.json` 核對 `failover`、`failures`、`leftovers`。單獨指定 `failover` 時，原單通組的 `complete` 和 `seatComplete` 均為 false。省略模式仍執行原四案。可另加 `refusal completed interrupted no-return caller-first seat-first` 跑完整隔離回歸。
