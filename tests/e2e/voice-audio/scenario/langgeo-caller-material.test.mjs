@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
   callerScript,
@@ -9,8 +11,10 @@ import {
   sha256,
   validateCorpus,
 } from "../../../fixtures/voice-audio-e2e/validate.mjs";
+import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import { executeCase } from "./execution.mjs";
 import { compileCase, indexPlaybackAssets } from "./timeline.mjs";
+import { toneWav } from "./trigger-audio/stand-ins.mjs";
 import {
   checkG09Calls,
   inventory,
@@ -206,10 +210,12 @@ test("registered G09 B does not release A or play B on a missing first step", as
 
 // ASR is the only simulated boundary in the scoring tests. These objects
 // exercise the production scorer, never the recording evidence directory.
-function observation(id, replace = (s) => s) {
-  const { script, rules, record } = planAttempt(
-    id + ":" + (id === "utt_g09_01" ? "rules" : "registered") + ":68:1",
-  );
+function observation(
+  id,
+  replace = (s) => s,
+  recipe = id === "utt_g09_01" ? "rules" : "registered",
+) {
+  const { script, rules, record } = planAttempt(`${id}:${recipe}:68:1`);
   return {
     ...record,
     source_commit: "a".repeat(40),
@@ -226,6 +232,100 @@ function observation(id, replace = (s) => s) {
     ),
   };
 }
+
+test("only G02 step 3 can use the pinned 同一側 reading at default speed", () => {
+  const plan = planAttempt("utt_g02_02:tongyice:68:1");
+  const base = planAttempt("utt_g02_02:registered:68:1");
+  assert.equal(plan.script, "跟超商同一側那家。");
+  assert.equal(plan.record.criterion_sha256, base.record.criterion_sha256);
+  assert.equal(plan.lexicon, "同一側 ㄊ 中 2 ㄧ 2 ㄘ ㄜ 4\n");
+  const { synthesis } = plan.record;
+  assert.deepEqual(synthesis.lexicon_files, {
+    "zh-tw-tongyice.txt": sha256(plan.lexicon),
+  });
+  assert.equal(
+    synthesis.command,
+    base.record.synthesis.command.replace(
+      "lexicon-zh.txt",
+      "lexicon-zh.txt,zh-tw-tongyice.txt",
+    ),
+  );
+  for (const attempt of [
+    "utt_g02_01:tongyice:68:1",
+    "utt_g02_02:tongyice:93:1",
+  ])
+    assert.throws(() => planAttempt(attempt), /lexicon_not_approved/u);
+  const row = observation("utt_g02_02", () => "跟超商同一侧那家", "tongyice");
+  const score = scoreTake(row);
+  assert.equal(score.faithful, true);
+  assert.equal(score.command_supported, false);
+  assert.deepEqual(score.synthesis, synthesis);
+  for (const invalid of [
+    base.record.synthesis,
+    { ...synthesis, command: base.record.synthesis.command },
+    { ...synthesis, lexicon_files: { "zh-tw-tongyice.txt": sha256("一側") } },
+    { ...synthesis, lexicon_files: {} },
+  ]) {
+    assert.throws(
+      () => scoreTake({ ...row, synthesis: invalid }),
+      /synthesis_mismatch/u,
+    );
+  }
+  assert.throws(
+    () => scoreTake({ ...row, recipe: ["tongyice"] }),
+    /recipe_invalid/u,
+  );
+  assert.throws(
+    () => scoreTake({ ...observation("utt_g02_01"), synthesis }),
+    /synthesis_mismatch/u,
+  );
+});
+
+test("records distinguish rejected speech, unsupported recipes and unregistered candidates", async (t) => {
+  // Only the waveform and ASR text are stand-ins. Read real triplets through
+  // the normal file, transcoding, scoring and corpus reconciliation path.
+  const records = mkdtempSync(join(tmpdir(), "langgeo-"));
+  t.after(() => rmSync(records, { recursive: true, force: true }));
+  let n = 0;
+  function save(row) {
+    const stem = join(records, row.attempt_id);
+    const wav = toneWav(3, ++n);
+    const pcmu = transcodeWavToPcmu(wav).bytes;
+    writeFileSync(stem + ".wav", wav);
+    writeFileSync(stem + ".ulaw", pcmu);
+    writeFileSync(
+      stem + ".json",
+      JSON.stringify({
+        ...row,
+        wav_sha256: sha256(wav),
+        pcmu_sha256: sha256(pcmu),
+      }),
+    );
+    return stem;
+  }
+  for (const { turn_id } of sourceRows().filter((r) => r.script)) {
+    save(observation(turn_id, (s) => (turn_id === "utt_g06_01" ? s : "")));
+  }
+  // A failed standard command and a faithful extended command must not
+  // jointly qualify as one faithful standard recording.
+  const stem = save(observation("utt_g02_02", undefined, "tongyice"));
+  const report = await inventory({ records });
+  assert.equal(report.counts_as_d2_or_d3, false);
+  const byId = new Map(report.turns.map((row) => [row.turn_id, row]));
+  for (const [id, reason] of [
+    ["utt_g02_01", "speech_rejected"],
+    ["utt_g02_02", "unsupported_recipe"],
+    ["utt_g06_01", "unregistered_candidate"],
+  ]) {
+    const row = byId.get(id);
+    assert.equal(row.reason, reason);
+    assert.equal(row.registered, null);
+    assert.equal(row.missing, true);
+    assert.equal(row.formal_status, "not_run");
+  }
+  writeFileSync(stem + ".ulaw", Buffer.alloc(160));
+  await assert.rejects(inventory({ records }), /pcmu_mismatch/u);
+});
 
 test("both engines individually need 8/11, including simplified 側", () => {
   for (const { turn_id } of sourceRows().filter((r) => r.script)) {

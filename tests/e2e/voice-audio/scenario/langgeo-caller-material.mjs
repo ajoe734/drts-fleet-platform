@@ -220,6 +220,7 @@ export function planAttempt(attempt) {
 // score and the stricter full-line check distinct so omissions remain visible.
 export function scoreTake(record) {
   const { turn_id, recipe, voice, take } = record;
+  assert.equal(typeof recipe, "string", "recipe_invalid");
   assert.ok(Number.isSafeInteger(take), "take_invalid");
   const plan = planAttempt([turn_id, recipe, voice, take].join(":"));
   // Verify the entire extended command and digest before asking the shared
