@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { stripTypeScriptTypes } from "node:module";
+import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 import { inspect, isDeepStrictEqual } from "node:util";
 import {
@@ -24,10 +24,15 @@ import { createCallSource, createRunClock } from "./call-source.mjs";
 import { executeCase } from "./execution.mjs";
 import { formalReply } from "./formal-wire.mjs";
 import {
+  answerOf,
+  authorityOf,
   endedByReply,
   endedByRoute,
   endedByTool,
+  isOfferRequest,
+  isOutdated,
   scenariosOf,
+  sessionProblems,
 } from "./scenario-segments.mjs";
 import {
   compileCase,
@@ -365,16 +370,24 @@ const PJSUA2 = String.raw`
 import os, sys, time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+
+# Whatever else the caller asks of the library is there and does nothing.
+class Stub:
+    def __init__(self, *_): pass
+    def __call__(self, *_): return Stub()
+    def __getattr__(self, name):
+        value = Stub()
+        setattr(self, name, value)
+        return value
 
 PJMEDIA_TYPE_AUDIO, PJSUA_CALL_MEDIA_ACTIVE = 1, 1
 PJSIP_INV_STATE_CONFIRMED, PJSIP_INV_STATE_DISCONNECTED = 5, 6
 PJMEDIA_FRAME_TYPE_AUDIO, PJMEDIA_FORMAT_L16, PJMEDIA_SRTP_DISABLED, PJSIP_TRANSPORT_UDP = 1, 2, 0, 1
-EpConfig = TransportConfig = AccountConfig = MediaFormatAudio = Account = MagicMock
-CallOpParam = lambda *_: MagicMock()
+EpConfig = TransportConfig = AccountConfig = MediaFormatAudio = Account = Stub
+CallOpParam = Stub
 Error = type("Error", (Exception,), {})
 line = Path(os.environ["FAKE_LINE"])
-calls, ports, heard, spoken = [], [], [], 0
+calls, ports, heard, spoken, quiet = [], [], [], 0, 0
 sent = open(line / "sent.pcm", "wb")
 
 class Commands:
@@ -401,7 +414,7 @@ class Call:
     def makeCall(self, target, options): self.call_id_header = options.opt.customCallId
     def getInfo(self):
         return SimpleNamespace(state=self.state, lastStatusCode=200, callIdString=self.call_id_header, media=self.media)
-    def getAudioMedia(self, _): return MagicMock()
+    def getAudioMedia(self, _): return Stub()
     def isActive(self): return self.state != PJSIP_INV_STATE_DISCONNECTED
     def getStreamStat(self, _):
         packets = SimpleNamespace(pkt=1)
@@ -409,18 +422,19 @@ class Call:
     def hangup(self, _): self.state = PJSIP_INV_STATE_DISCONNECTED
 
 class Endpoint:
-    def __getattr__(self, _): return MagicMock()
+    def __getattr__(self, _): return Stub()
     def libVersion(self): return SimpleNamespace(full="2.17")
     def codecEnum2(self): return [SimpleNamespace(codecId="PCMU/8000/1")]
     def libHandleEvents(self, _):
-        global heard, spoken
+        global heard, spoken, quiet
         call = calls[0]
         if call.state == 1:
             call.state = PJSIP_INV_STATE_CONFIRMED
             call.media = [SimpleNamespace(type=1, status=1)]
             call.onCallMediaState(None)
         call.onCallState(None)
-        time.sleep(0.0002)
+        # A line that has been silent for a while needs no busy machine.
+        time.sleep(0.0002 if quiet < 100 else 0.002)
         if not call.isActive() or not getattr(ports[0], "started", False): return
         # Nothing gets through while the line is held.
         if (line / "held").exists(): return
@@ -432,13 +446,19 @@ class Endpoint:
             pcm = following.read_bytes()
             heard = [pcm[i:i + 320] for i in range(0, len(pcm), 320)]
             spoken += 1
+        quiet = 0 if heard or any(frame.buf.data) else quiet + 1
         ports[0].onFrameReceived(SimpleNamespace(type=1, size=320, buf=Buffer(heard.pop(0) if heard else bytes(320))))
     def libDestroy(self): sent.close()
 `;
 
 const FRAME = 160;
+const recorded = new Map();
 /** A recording that stands for exactly these words, and for no others. */
 function pcmOf(text) {
+  if (!recorded.has(text)) recorded.set(text, record(text));
+  return recorded.get(text);
+}
+function record(text) {
   const [shift, ...bits] = createHash("sha256").update(text).digest();
   const pcm = Buffer.alloc((Array.from(text).length + 5) * FRAME * 2);
   for (let i = 0; i < pcm.length / 2; i++) {
@@ -448,8 +468,9 @@ function pcmOf(text) {
   }
   return pcm;
 }
+/** A whole call is long, so its samples are not kept as separate numbers. */
 const samplesOf = (pcm) =>
-  Array.from({ length: pcm.length / 2 }, (_, i) => pcm.readInt16LE(i * 2));
+  new Int16Array(new Uint8Array(pcm).buffer, 0, pcm.length >> 1);
 /** The registered PCMU bytes, decoded as the caller decodes them. */
 const pcmuOf = ({ transcoded }) =>
   Array.from(readFileSync(new URL(transcoded.location, assetRoot)), (byte) => {
@@ -466,16 +487,18 @@ const registered = playbackAssets
 /** Splits what the caller sent at each registered clip, in order. */
 function clipsIn(samples) {
   const found = [];
-  let at = samples.findIndex((value) => value !== 0);
+  const heardFrom = (start) => {
+    for (let i = start; i < samples.length; i++) if (samples[i] !== 0) return i;
+    return -1;
+  };
+  let at = heardFrom(0);
   while (at >= 0) {
     const match = registered.find(({ pcm, lead }) =>
       pcm.every((value, i) => value === samples[at - lead + i]),
     );
     if (!match) return [...found, `unknown at ${at}`];
     found.push(match.asset.original.location);
-    const end = at - match.lead + match.pcm.length;
-    const next = samples.slice(end).findIndex((value) => value !== 0);
-    at = next < 0 ? -1 : end + next;
+    at = heardFrom(at - match.lead + match.pcm.length);
   }
   return found;
 }
@@ -637,7 +660,8 @@ async function call(t, caseId, scenario, options = {}) {
   done.catch(() => {}); // A test that expects this asserts it on `h.done`.
 
   /** `meanwhile` runs after the API got the request and before it replies. */
-  const post = async (path, body, reply, meanwhile, method = "POST") => {
+  const post = async (path, asked, replied, meanwhile, method = "POST") => {
+    const { body, reply } = h.exchanged({ body: asked, reply: replied });
     const api = line.observeFetch(async () => {
       await meanwhile?.();
       return reply instanceof Response ? reply : formalReply(reply);
@@ -656,9 +680,15 @@ async function call(t, caseId, scenario, options = {}) {
   const opened = new Map();
   const armedAt = new Map();
   const newest = (ref) => opened.get(ref) ?? `confirmation-${ref}`;
+  let versions = 0;
   const h = {
     /** The lease under which the Worker asks, and the API answers. */
     lease: 1,
+    /** Sees each request with its reply, and may change them on the way. */
+    exchanged: (exchange) => exchange,
+    /** How often the caller was heard, and the last event about it. */
+    epoch: 1,
+    sequence: 1,
     /** Fields of the trusted context that the next requests get instead. */
     context: {},
     line,
@@ -733,13 +763,13 @@ async function call(t, caseId, scenario, options = {}) {
             routeProfileVersion: 1,
             controlOwner: "ai",
             leaseEpoch: h.lease,
-            sessionVersion: requests,
+            sessionVersion: Math.max(versions, 1),
             providerResponseId: `response-${id}`,
             providerCallId: id,
             executionRef: `execution-${id}`,
             sourceUtteranceRefs: [`utterance-${id}`],
-            inputEpoch: 1,
-            lastProcessedInputSequence: requests,
+            inputEpoch: h.epoch,
+            lastProcessedInputSequence: h.sequence,
             providerConnectionGeneration: 1,
             ...h.context,
             ...(typeof context === "function" ? context(id) : context),
@@ -790,6 +820,7 @@ async function call(t, caseId, scenario, options = {}) {
       const again = opened.has(ref) ? `-${requests + 1}` : "";
       opened.set(ref, change.confirmation_id ?? `confirmation-${ref}${again}`);
       h.latest = ref;
+      h.presentedAt = clock.now();
       return h.tool(
         "present_confirmation",
         { proposal_ref: ref },
@@ -810,14 +841,36 @@ async function call(t, caseId, scenario, options = {}) {
     view: (ref, change = {}) => ({
       session: {
         voiceSessionId: SESSION,
-        leaseEpoch: h.lease,
-        conversationMode: "active",
-        controlOwner: "ai",
+        callId: "call-1",
+        providerAccountId: "line-account-1",
+        providerCallId: CHANNEL,
+        resourceScopeId: "scope-1",
+        lineBindingId: "line-1",
+        routeProfileId: "route-1",
+        routeProfileVersion: 1,
         dialogState: "confirming",
+        mediaState: "active",
+        controlOwner: "ai",
+        leaseEpoch: h.lease,
+        // Each change of the record gives it a new version.
+        sessionVersion: ++versions,
+        commitStatus: "none",
+        recordingState: "recording",
         confirmationState: armedAt.has(newest(ref))
           ? "awaiting_answer"
           : "readback_playing",
+        outcome: null,
+        pendingInput: false,
+        inputEpoch: h.epoch,
+        lastResolvedInputEpoch: h.epoch,
+        lastAppliedControlSequence: h.sequence,
+        dialogueSnapshotFenceVersion: 0,
+        dialogueSnapshotHistoryUnavailableFloor: 0,
+        conversationMode: "active",
         activeConfirmationId: newest(ref),
+        replyLanguagePreference: null,
+        createdAt: "2026-12-30T00:00:00.000Z",
+        updatedAt: "2026-12-30T00:00:01.000Z",
         ...change,
       },
     }),
@@ -825,6 +878,39 @@ async function call(t, caseId, scenario, options = {}) {
     async sees(ref, change, meanwhile) {
       await h.session("", undefined, h.view(ref, change), meanwhile);
     },
+    /**
+     * The Worker reports that the caller says something new. With a `gap` an
+     * event before it is missing, so the API keeps this one for later and shows
+     * the session as it was.
+     */
+    async says(ref, { gap = false, reply, meanwhile } = {}) {
+      const steps = gap ? 2 : 1;
+      h.sequence += steps;
+      h.epoch += 1;
+      const heard = gap
+        ? {
+            inputEpoch: h.epoch - 1,
+            lastAppliedControlSequence: h.sequence - steps,
+          }
+        : { pendingInput: true };
+      await h.session(
+        "events",
+        { eventType: "speech_start", sequence: h.sequence },
+        reply ?? {
+          applied: !gap,
+          gap,
+          ...h.view(ref, { ...heard, lastResolvedInputEpoch: h.epoch - 1 }),
+        },
+        meanwhile,
+      );
+    },
+    /** It had nothing to do with the offer, and the API leaves that open. */
+    ignores: (ref) =>
+      h.session(
+        "input-resolutions",
+        { resolution: "irrelevant", inputEpoch: h.epoch },
+        h.view(ref),
+      ),
     /** Asks for the capability that each request of the Worker needs. */
     async allowed(change = {}, reply = { token: "stand-in" }) {
       const body = { voiceSessionId: SESSION, leaseEpoch: h.lease, ...change };
@@ -883,10 +969,10 @@ async function call(t, caseId, scenario, options = {}) {
       });
     },
     /** What the API replies when it has carried out, or kept, the decision. */
-    decide: (ref, decision, change = {}, extra = {}) =>
+    decide: (ref, decision, change = {}, { args, ...extra } = {}) =>
       h.tool(
         "respond_to_confirmation",
-        { proposal_ref: ref, decision },
+        { proposal_ref: ref, decision, ...args },
         decision === "confirm"
           ? {
               effect: "cancel_booking",
@@ -1117,10 +1203,14 @@ const answers = (name, walk, options) =>
     await walk(h);
     await h.played(2);
     assert.equal((await h.done).reason, "steps_complete");
-    // Whatever comes after the answer is not about its offer any more.
-    await h.session("events", ZERO);
+    // Gemini passes the answer on through one more connection. Key 0 still
+    // ends the offer, as long as nobody asked the API for the decision.
     await h.connect("connection-2");
     assert.deepEqual(h.line.diagnostics().quoteRefusals, []);
+    await h.session("events", ZERO);
+    assert.deepEqual(h.line.diagnostics().quoteRefusals, [
+      "withdrawn_by_events",
+    ]);
     assert.deepEqual((await h.left()).clips, locations(...SPOKEN[FREE]));
   });
 answers(
@@ -1169,7 +1259,17 @@ answers(
       { ...over, booking_ref: ORDER, status: "assigned" },
     );
     await h.tool("get_booking", {}, over);
-    await h.tool("list_bookings", {}, { bookings: [over] });
+    await h.tool(
+      "list_bookings",
+      {},
+      { bookings: [over, { booking_ref: ORDER, status: "assigned" }] },
+    );
+    // A list that was asked for in part says nothing about what is not on it.
+    await h.tool("list_bookings", { hint: "明天" }, { bookings: [over] });
+    await h.tool("get_booking", over, undefined, {
+      outcome: "rejected",
+      error_code: "RESOURCE_NOT_ACCESSIBLE",
+    });
     for (const [ref, status] of [
       ["operation-p0", "succeeded"],
       ...["drafting", "collecting", "qualified"].map((s) => [
@@ -1191,11 +1291,11 @@ answers(
     ])
       h.pbx(type, { channel: { id: "another-channel" }, bridge: { id: "b" } });
     await h.tool("get_handoff_status", {}, { conversation_mode: "active" });
+    await h.says("p1");
+    await h.ignores("p1");
     for (const [path, body, reply] of [
-      ["events", { eventType: "speech_start" }],
       ["events", { eventType: "dtmf", payload: { digit: "5" } }],
       ["events", { eventType: "dtmf.received", payload: { digit: "#" } }],
-      ["input-resolutions", { resolution: "irrelevant" }],
       ["pbx-handoff-reservation", {}, { reservation: null }],
       ["pbx-handoff-recovery", {}, { binding: null }],
       ["recording-events", {}],
@@ -1217,6 +1317,7 @@ answers(
       await h.session(path, body, reply);
     await h.admit({ providerCallId: "1766480000.2", sessionId: "session-2" });
     await h.allowed();
+    await h.allowed({ resourceScopeId: "scope-1", routeProfileVersion: 1 });
     // The lease of another call of the same Worker.
     await h.allowed({ voiceSessionId: "session-2", leaseEpoch: 7 });
     await h.allowed({ voiceSessionId: "session-2" }, turnedAway(403));
@@ -1418,7 +1519,11 @@ const keepsSilent = (
     assert.equal(result.reason, reason);
     assert.equal(result.commands.length, 1);
     const { quoteRefusals, missing } = h.line.diagnostics();
-    assert.deepEqual(quoteRefusals, refusals);
+    // The caller hangs up at the end, which also ends an offer that is open.
+    assert.deepEqual(
+      quoteRefusals.filter((name) => name !== "withdrawn_by_sip_bye"),
+      refusals,
+    );
     assert.deepEqual(missing, options.missing ?? []);
   });
 /** The question, one offer and what the caller hears of it, then the API. */
@@ -1774,6 +1879,7 @@ keepsSilent(
   { refusals: ["withdrawn_by_respond_to_confirmation"] },
 );
 
+const OWNED = { error_code: "VOICE_SESSION_NOT_OWNER" };
 const TRANSFER = { handoff_ref: "handoff-1", status: "queued" };
 const ZERO = { eventType: "dtmf", payload: { digit: "0" } };
 const CORRECTED = { resolution: "relevant", inputEpoch: 1 };
@@ -1801,7 +1907,7 @@ for (const [name, ends, refusals] of [
         outcome: "rejected",
         errorCode: "PROPOSAL_EXPIRED",
       }),
-    [],
+    ["withdrawn_by_present_confirmation"],
   ],
   [
     "the line was admitted to another session",
@@ -1893,7 +1999,7 @@ for (const [name, walk, refusals] of [
   [
     "a newer request to present the offer was refused before the older one succeeded",
     during(undefined, refusedAgain),
-    ["superseded"],
+    ["withdrawn_by_present_confirmation", "superseded"],
   ],
   [
     "two requests to present the offer overlapped",
@@ -2492,6 +2598,116 @@ const nextLease = (use) => (h) => {
 };
 const OFFER = "offer"; // It has to be prepared again.
 const READBACK = "readback"; // It is enough to present the offer again.
+const OVER = "call"; // Nothing can be offered or said on this call any more.
+const WAIT = "wait"; // The same readback counts again once this is settled.
+/**
+ * The errors of a tool in the contract, and the ones that the API itself sends
+ * about a session, with how much of an open offer they end.
+ */
+const ERRORS = {
+  IDENTITY_REQUIRED: undefined,
+  GRANT_EXPIRED: OFFER,
+  RESOURCE_NOT_ACCESSIBLE: undefined,
+  LOCATION_AMBIGUOUS: undefined,
+  PICKUP_NOT_SERVICEABLE: undefined,
+  PROPOSAL_EXPIRED: OFFER,
+  ORDER_VERSION_CHANGED: OFFER,
+  CONFIRMATION_NOT_ARMED: OFFER,
+  CONFIRMATION_SOURCE_AMBIGUOUS: OFFER,
+  NEWER_INPUT_PENDING: WAIT,
+  HANDOFF_WAIT_ACTIVE: OFFER,
+  OWNER_CHANGED: OFFER,
+  OPERATION_PENDING: undefined,
+  NO_AGENT_AVAILABLE: undefined,
+  TOO_LATE_CONNECTING: OFFER,
+  REFUND_REVIEW_REQUIRED: undefined,
+  REFUND_NOT_ELIGIBLE: undefined,
+  CAPABILITY_UNAVAILABLE: undefined,
+  VOICE_SESSION_NOT_OWNER: OFFER,
+  VOICE_GRANT_EXPIRED: OFFER,
+  VOICE_UNRESOLVED_INPUT: WAIT,
+  VOICE_DRAFT_STALE: WAIT,
+};
+const conflict = (code) => Response.json({ error: { code } }, { status: 409 });
+const hidden = (name, args, reply) => (h, meanwhile) =>
+  h.tool(name, args, undefined, { ...reply, meanwhile });
+const camelCase = (column) =>
+  column.replace(/_(\w)/gu, (_, letter) => letter.toUpperCase());
+/**
+ * The columns of the API's record of a session, with values that stop an answer
+ * and how much of the offer they end. Whoever adds a column to the API has to
+ * say here what it means for an open offer.
+ */
+const COLUMNS = {
+  voice_session_id: [["voice-session-2", OFFER]],
+  call_id: [["call-2", OFFER]],
+  provider_account_id: [["line-account-2", OFFER]],
+  provider_call_id: [["1766480000.2", OFFER]],
+  resource_scope_id: [["scope-2", OFFER]],
+  line_binding_id: [["line-2", OFFER]],
+  route_profile_id: [["route-2", OFFER]],
+  route_profile_version: [[2, OFFER]],
+  dialog_state: [
+    ["closed", OVER],
+    ["handoff_wait", OFFER],
+    ["human_controlled", OFFER],
+    ["a new state", OFFER],
+  ],
+  media_state: [
+    ["ended", OVER],
+    ["reconnecting", WAIT],
+    ["a new state", WAIT],
+  ],
+  control_owner: [
+    ["human", OFFER],
+    ["coordinator", OFFER],
+  ],
+  lease_epoch: [[0, READBACK]],
+  // Each change of the record has a version of its own. An older record that
+  // comes late does not count, see the test about it.
+  session_version: [],
+  commit_status: [
+    ["pending", WAIT],
+    ["a new state", WAIT],
+  ],
+  confirmation_state: [
+    ["absent", READBACK],
+    ["accepted", READBACK],
+    ["invalidated", READBACK],
+    ["consumed", READBACK],
+  ],
+  pending_input: [[true, WAIT]],
+  input_epoch: [[99, WAIT]],
+  last_resolved_input_epoch: [[0, WAIT]],
+  last_applied_control_sequence: [[null, WAIT]],
+  conversation_mode: [
+    ["handoff_wait", OFFER],
+    ["connecting", OFFER],
+    ["human", OFFER],
+    ["closing", OVER],
+    ["closed", OVER],
+  ],
+  active_confirmation_id: [
+    ["confirmation-2", READBACK],
+    [null, READBACK],
+  ],
+};
+/** These name the readback together, so none of them may be missing. */
+const NAMING_COLUMNS = [
+  "lease_epoch",
+  "active_confirmation_id",
+  "confirmation_state",
+];
+/** What says nothing about an open offer, with another value it may have. */
+const FREE_COLUMNS = {
+  recording_state: "stopped",
+  outcome: "auto_booking_created",
+  dialogue_snapshot_fence_version: 7,
+  dialogue_snapshot_history_unavailable_floor: 7,
+  reply_language_preference: "en",
+  created_at: "2026-12-29T00:00:00.000Z",
+  updated_at: "2026-12-31T00:00:00.000Z",
+};
 /**
  * What may end an open cancellation in the API, and how much of it. The last
  * column is there when only the reply tells.
@@ -2541,12 +2757,6 @@ const ENDINGS = [
     "reply",
   ],
   [
-    "a session of another owner",
-    tool("get_booking", {}, { errorCode: "VOICE_SESSION_NOT_OWNER" }),
-    OFFER,
-    "reply",
-  ],
-  [
     "a request of a former owner",
     session(
       "recording-events",
@@ -2569,14 +2779,7 @@ const ENDINGS = [
     "reply",
   ],
   ...[
-    [{ conversationMode: "human_active" }, OFFER],
-    [{ controlOwner: "human" }, OFFER],
-    [{ dialogState: "closed" }, OFFER],
-    [{ voiceSessionId: "voice-session-2" }, OFFER],
-    [{ confirmationState: "invalidated" }, READBACK],
-    [{ confirmationState: "consumed" }, READBACK],
     [{ confirmationState: undefined }, READBACK],
-    [{ activeConfirmationId: "confirmation-2" }, READBACK],
     [{ activeConfirmationId: null, confirmationState: "absent" }, READBACK],
     [{ activeConfirmationId: undefined }, READBACK],
     [{ leaseEpoch: undefined }, READBACK],
@@ -2591,17 +2794,144 @@ const ENDINGS = [
     return [
       ["an order", tool("get_booking", order)],
       ["a list with an order", tool("list_bookings", { bookings: [order] })],
-    ].map(([what, ends]) => [
-      `${what} that is ${status}`,
-      ends,
-      OFFER,
-      "reply",
-    ]);
+    ].map(([what, ends]) => [`${what} that is ${status}`, ends, OVER, "reply"]);
   }),
+  // The API refuses to cancel an order that this session may not see.
+  [
+    "an order that is out of reach",
+    hidden("get_booking", { booking_ref: ORDER }, { outcome: "rejected" }),
+    OFFER,
+    "reply",
+  ],
+  [
+    "an order that cannot be read",
+    hidden("get_booking", { booking_ref: ORDER }, { outcome: "unavailable" }),
+    OFFER,
+    "reply",
+  ],
+  [
+    "an order whose reply names another one",
+    hidden(
+      "get_booking",
+      { booking_ref: ORDER },
+      { data: { booking_ref: "another-order", status: "assigned" } },
+    ),
+    OFFER,
+    "reply",
+  ],
+  [
+    "a list without the order",
+    hidden("list_bookings", {}, { data: { bookings: [] } }),
+    OFFER,
+    "reply",
+  ],
+  [
+    "a list that needs the caller to prove who it is",
+    hidden(
+      "list_bookings",
+      { hint: "明天" },
+      { outcome: "needs_identity", data: { bookings: [] } },
+    ),
+    OFFER,
+    "reply",
+  ],
+  [
+    "an order in an unknown state",
+    tool("list_bookings", {
+      bookings: [{ booking_ref: ORDER, status: "unknown" }],
+    }),
+    OFFER,
+    "reply",
+  ],
+  ...[{ status: "driving" }, { order_version: 2 }].map((change) => [
+    `an order that came to have ${JSON.stringify(change)}`,
+    async (h, meanwhile) => {
+      const order = { booking_ref: ORDER, status: "assigned" };
+      await h.tool("get_booking", {}, { ...order, order_version: 1 });
+      await h.tool(
+        "get_booking",
+        {},
+        { ...order, order_version: 1, ...change },
+        { meanwhile },
+      );
+    },
+    OFFER,
+    "changed",
+  ]),
+  ...[
+    { voiceSessionId: "voice-session-2" },
+    { resourceScopeId: "scope-2" },
+    { routeProfileVersion: 2 },
+    { controlOwner: "human" },
+    { providerConnectionGeneration: 2 },
+  ].map((context) => [
+    `a question that is asked with ${inspect(context)}`,
+    (h, meanwhile) => h.tool("get_booking", {}, {}, { context, meanwhile }),
+    OFFER,
+  ]),
+  ...[{ resourceScopeId: "scope-2" }, { routeProfileVersion: 2 }].map(
+    (change) => [
+      `a capability that is asked for with ${inspect(change)}`,
+      (h) => h.allowed(change),
+      OFFER,
+    ],
+  ),
+  // ---- Nothing is over, but the API takes no answer before this is settled.
+  [
+    "a caller who says something new",
+    (h, meanwhile) => h.says(h.latest, { meanwhile }),
+    WAIT,
+  ],
+  [
+    "a caller of whom the API has not heard everything",
+    (h, meanwhile) => h.says(h.latest, { gap: true, meanwhile }),
+    WAIT,
+  ],
+  [
+    "an event about the caller that got no reply",
+    (h) => h.says(h.latest, { reply: turnedAway(500) }),
+    WAIT,
+  ],
+  // ---- What the API answers instead of what it was asked for.
+  ...Object.entries(ERRORS).flatMap(([code, left]) =>
+    left === undefined
+      ? []
+      : [[`the error ${code}`, tool("get_booking", {}, { error_code: code })]]
+          .concat(
+            left === OFFER || code.startsWith("VOICE_")
+              ? [
+                  [
+                    `a capability that is refused with ${code}`,
+                    (h) => h.allowed({}, conflict(code)),
+                  ],
+                ]
+              : [],
+          )
+          .map((ending) => [...ending, left, "reply"]),
+  ),
+  [
+    "a record from before the last words of the caller",
+    async (h) => {
+      await h.says(h.latest);
+      await h.sees(h.latest, { lastAppliedControlSequence: h.sequence - 1 });
+    },
+    WAIT,
+    "reply",
+  ],
+  // ---- Every column that the API reads. The other ones are in COLUMNS.
+  ...Object.entries(COLUMNS).flatMap(([column, values]) =>
+    values.map(([value, left]) => [
+      `a session whose ${column} is ${JSON.stringify(value)}`,
+      shows({ [camelCase(column)]: value }),
+      left,
+      "reply",
+    ]),
+  ),
   ...[
     ["succeeded", { status: "succeeded" }],
     ["committing", { status: "committing" }],
     ["not to be found", undefined, { outcome: "failed" }],
+    ["open in a failed reply", { status: "qualified" }, { outcome: "failed" }],
   ].map(([what, data, reply]) => [
     `an operation that is ${what}`,
     (h) =>
@@ -2661,7 +2991,7 @@ const ENDINGS = [
   ].map(([what, type, change]) => [
     `a caller who ${what}`,
     async (h) => h.pbx(type, change),
-    OFFER,
+    OVER,
   ]),
   [
     "a provider session that came back",
@@ -2677,7 +3007,9 @@ const ENDINGS = [
     OFFER,
   ],
 ];
-test("what may end an offer keeps the answer back, from the request to the reply", async (t) => {
+const isPermanent = ([, , left]) => left === OVER;
+/** A call in which nothing but the source keeps an answer off the line. */
+async function reoffering(t) {
   const h = await call(t, B05, FREE, {
     beforePlay: (h) => h.beforePlay?.(),
     run: careless(),
@@ -2689,46 +3021,350 @@ test("what may end an offer keeps the answer back, from the request to the reply
   await h.present("early");
   h.generation = 0;
   let last;
-  /** Reads an offer back. Then only its answer is missing, if it is open. */
-  const readBack = async () => {
-    await h.present(last);
-    await h.assistant(h.readbackText());
-    await h.arm(last, ++h.generation);
-    return h.line.source.currentPlayback(h.line.callIdHash).readbackHeard;
-  };
-  const prepare = async () => {
-    last = `p${h.generation}`;
-    await h.connect("connection-1");
-    await h.prepare(last);
-  };
-  const offer = async () => {
-    await prepare();
-    return readBack();
-  };
-  for (const [name, ends, left, when] of ENDINGS) {
-    const stops = () => refuses(h, [[name, play(h, B05, FREE, 1)]]);
-    assert.equal(await offer(), true, name);
-    await ends(h, async () => {
-      if (when === undefined) stops();
-      // The API may still end an offer that was made after the request. Only a
-      // request that asks for nothing but an answer leaves it open meanwhile.
-      const open = when !== undefined;
-      assert.equal(await offer(), open, `${name}, before its reply`);
-    });
-    stops();
-    assert.equal(await readBack(), left === READBACK, `${name}, once more`);
+  return Object.assign(h, {
+    /** Whether the newest readback, since it was armed, may be answered. */
+    isOpen() {
+      const heard = h.line.source.currentPlayback(h.line.callIdHash);
+      return heard.startedAtMs >= h.presentedAt && heard.readbackHeard;
+    },
+    stops: (name) => refuses(h, [[name, play(h, B05, FREE, 1)]]),
+    async prepares() {
+      last = `p${h.generation}`;
+      await h.connect("connection-1");
+      await h.prepare(last);
+    },
+    /** Reads the offer back. Then only its answer is missing, if it is open. */
+    async readsBack(viewed) {
+      await h.present(last);
+      await h.assistant(h.readbackText());
+      await h.arm(last, ++h.generation, {}, viewed);
+      return h.isOpen();
+    },
+    async offers() {
+      await h.prepares();
+      return h.readsBack();
+    },
+  });
+}
+/** Goes through these on a few calls at the same time, one after another. */
+async function onSomeCalls(t, cases, check) {
+  const left = [...cases];
+  const calls = Array.from({ length: 4 }, async () => {
+    const h = await reoffering(t);
+    while (left.length) await check(h, ...left.shift());
+    assert.deepEqual((await h.left()).clips, locations(SPOKEN[FREE][0]));
+  });
+  await Promise.all(calls);
+}
+test("what may end an offer keeps the answer back, from the request to the reply", async (t) => {
+  const cases = ENDINGS.filter((ending) => !isPermanent(ending));
+  await onSomeCalls(t, cases, async (h, name, ends, left, when) => {
+    const again = [READBACK, WAIT].includes(left);
+    assert.equal(await h.offers(), true, name);
+    // A record from before a newer one says only what is over.
+    const isRecord = left === WAIT && when === "reply";
+    await ends(
+      h,
+      isRecord
+        ? undefined
+        : async () => {
+            if (when === undefined) h.stops(name);
+            // The API may still end an offer that was made after the request.
+            // Only a request that asks for nothing but an answer leaves it
+            // open meanwhile.
+            const open = when !== undefined;
+            assert.equal(await h.offers(), open, `${name}, before its reply`);
+          },
+    );
+    h.stops(name);
+    assert.equal(await h.readsBack(), again, `${name}, once more`);
     // The same between the offer and its readback, and before it is armed.
-    await prepare();
+    await h.prepares();
     await ends(h);
-    assert.equal(await readBack(), left === READBACK, `${name}, in between`);
-    await prepare();
-    await h.present(last);
+    assert.equal(await h.readsBack(), again, `${name}, in between`);
+    await h.prepares();
+    await h.present(h.latest);
     await ends(h);
     await h.assistant(h.readbackText());
-    await h.arm(last, ++h.generation, {}, null);
-    refuses(h, [[`${name}, before the end`, play(h, B05, FREE, 1)]]);
-  }
-  assert.deepEqual((await h.left()).clips, locations(SPOKEN[FREE][0]));
+    await h.arm(h.latest, ++h.generation, {}, null);
+    h.stops(`${name}, before the end`);
+    // The API shows the same readback as the open one again.
+    await h.sees(h.latest);
+    assert.equal(h.isOpen(), left === WAIT, `${name}, and then a new record`);
+  });
+});
+
+test("a call that is over gets no offer and no clip any more", async (t) => {
+  await Promise.all(
+    ENDINGS.filter(isPermanent).map(async ([name, ends]) => {
+      const h = await reoffering(t);
+      assert.equal(await h.offers(), true, name);
+      await ends(h);
+      h.stops(name);
+      assert.equal(await h.offers(), false, `${name}, then another offer`);
+      h.stops(`${name}, and its answer`);
+      assert.deepEqual(h.line.diagnostics().quoteRefusals.slice(-2), [
+        "call_over",
+        "other_offer_presented",
+      ]);
+      const before = await call(t, B05, FREE, {
+        beforePlay: (h) => h.beforePlay?.(),
+        run: careless(),
+      });
+      await before.asked();
+      await ends(before);
+      refuses(before, [[`${name}, before`, play(before, B05, FREE, 0)]]);
+      assert.deepEqual((await before.left()).clips, []);
+      assert.deepEqual((await h.left()).clips, locations(SPOKEN[FREE][0]));
+    }),
+  );
+});
+
+test("each column of the API's record is known, and the others stop nothing", async (t) => {
+  const row = cut(
+    apiSource("voice-session.repository"),
+    /^(?:export )?(?:type|interface) VoiceSessionRow [^]*?^\}/mu,
+  );
+  const columns = Array.from(
+    row.matchAll(/^ {2}(\w+)\??:/gmu),
+    ([, key]) => key,
+  );
+  assert.ok(columns.length > 20);
+  assert.deepEqual(
+    Object.keys({ ...COLUMNS, ...FREE_COLUMNS }).sort(),
+    columns.sort(),
+  );
+  const h = await reoffering(t);
+  assert.deepEqual(
+    Object.keys(h.view("p").session)
+      .map((key) => key.replace(/[A-Z]/gu, (letter) => `_${letter}`))
+      .map((key) => key.toLowerCase())
+      .sort(),
+    columns,
+  );
+  /** Whether a readback is open after the API showed this meanwhile. */
+  const isOpenWith = async (change) => {
+    await h.prepares();
+    await h.present(h.latest);
+    await h.sees(h.latest, change);
+    await h.assistant(h.readbackText());
+    await h.arm(h.latest, ++h.generation, {}, null);
+    return h.isOpen();
+  };
+  for (const [column, value] of Object.entries(FREE_COLUMNS))
+    assert.equal(
+      await isOpenWith({ [camelCase(column)]: value }),
+      true,
+      column,
+    );
+  // A column that is left out this time keeps the value it had.
+  for (const column of columns)
+    assert.equal(
+      await isOpenWith({ [camelCase(column)]: undefined }),
+      !NAMING_COLUMNS.includes(column),
+      column,
+    );
+  // One that no record ever had is no proof.
+  const open = {
+    sessionId: SESSION,
+    channelId: CHANNEL,
+    offer: { resourceScopeId: "scope-1", routeProfileVersion: 1 },
+    confirmation: { confirmationId: "confirmation-p", leaseEpoch: h.lease },
+  };
+  const shown = Object.fromEntries(
+    Object.entries(h.view("p").session).map(([key, value]) => [
+      key.replace(/[A-Z]/gu, (letter) => `_${letter.toLowerCase()}`),
+      value,
+    ]),
+  );
+  assert.deepEqual(sessionProblems(shown, open), []);
+  for (const column of columns)
+    assert.deepEqual(
+      sessionProblems({ ...shown, [column]: undefined }, open).map(
+        (problem) => problem.column,
+      ),
+      [
+        ...(column in COLUMNS ? [column] : []),
+        // This one is compared with the other.
+        ...(column === "input_epoch" ? ["last_resolved_input_epoch"] : []),
+      ],
+      column,
+    );
+  // These are compared as numbers, so nothing else may stand for one.
+  for (const column of [
+    "session_version",
+    "input_epoch",
+    "last_applied_control_sequence",
+  ])
+    for (const value of [null, "1", -1])
+      assert.ok(
+        sessionProblems({ ...shown, [column]: value }, open).some(
+          (problem) => problem.column === column,
+        ),
+        `${column} ${value}`,
+      );
+  await h.left();
+});
+
+/**
+ * What may differ in the requests and replies that lead to an answer, because
+ * it says nothing about the offer: the numbers that name one request, one task
+ * or one playback, the text of a capability, and what COLUMNS leaves out. A
+ * reply may have more than this. A column that is left out keeps its value.
+ */
+const freelyAsked = [
+  "executionRef changed",
+  "inputEpoch higher",
+  "inputEpoch lower",
+  "lastProcessedInputSequence higher",
+  "lastProcessedInputSequence lower",
+  "providerResponseId changed",
+  "sessionVersion higher",
+  "sessionVersion lower",
+  "sourceUtteranceRefs.0 changed",
+  "sourceUtteranceRefs.0 left out",
+  "sourceUtteranceRefs.extra added",
+].map((name) => `body trustedContext.${name}`);
+const FREELY_EXCHANGED = {
+  offer: [
+    ...freelyAsked,
+    "reply data.extra added",
+    "reply data.operation_ref changed",
+    "reply data.task_ref changed",
+    "reply data.task_ref left out",
+    "reply extra added",
+  ],
+  presentation: [
+    ...freelyAsked,
+    "reply data.extra added",
+    // The timeline compares a version with the ones before it.
+    "reply data.proposal_version higher",
+    "reply data.proposal_version lower",
+    "reply data.readback_playback_id changed",
+    "reply extra added",
+  ],
+  record: [
+    "reply extra added",
+    "reply session.extra added",
+    "reply session.lastAppliedControlSequence higher",
+    "reply session.lastAppliedControlSequence lower",
+    "reply session.sessionVersion higher",
+    "reply session.sessionVersion lower",
+    ...Object.entries(FREE_COLUMNS).flatMap(([column, value]) =>
+      (typeof value === "number" ? ["higher", "lower"] : ["changed"]).map(
+        (how) => `reply session.${camelCase(column)} ${how}`,
+      ),
+    ),
+    ...Object.keys({ ...COLUMNS, ...FREE_COLUMNS })
+      .filter((column) => !NAMING_COLUMNS.includes(column))
+      .map((column) => `reply session.${camelCase(column)} left out`),
+  ],
+  capability: [
+    "body extra added",
+    "body leaseEpoch left out",
+    "body leaseEpoch lower",
+    // It is then the capability of another call.
+    "body voiceSessionId changed",
+    "body voiceSessionId left out",
+    "reply extra added",
+    "reply token changed",
+    "reply token left out",
+  ],
+  completion: ["body extra added", "reply extra added"],
+};
+test("no field of a request or a reply of an offer can be changed unnoticed", async (t) => {
+  const exchanges = [];
+  const first = await reoffering(t);
+  first.exchanged = (exchange) => {
+    exchanges.push(exchange);
+    return exchange;
+  };
+  assert.equal(await first.offers(), true);
+  await first.left();
+  const names = Object.keys(FREELY_EXCHANGED);
+  assert.equal(exchanges.length, names.length);
+  const cases = exchanges.flatMap((exchange, at) =>
+    ["body", "reply"].flatMap((side) =>
+      Array.from(tampered(exchange[side] ?? {}), ([name]) => [at, side, name]),
+    ),
+  );
+  assert.ok(cases.length > 200, `${cases.length} changes`);
+  const unnoticed = [];
+  await onSomeCalls(t, cases, async (h, at, side, name) => {
+    let seen = 0;
+    h.exchanged = (exchange) => {
+      if (seen++ !== at) return exchange;
+      const changed = Object.fromEntries(tampered(exchange[side] ?? {}));
+      assert.ok(name in changed, name);
+      return { ...exchange, [side]: changed[name] };
+    };
+    // A number of a lease that was seen once is over for all later offers.
+    if (await h.offers()) unnoticed.push(`${names[at]} ${side} ${name}`);
+    h.exchanged = (exchange) => exchange;
+    h.lease += 1;
+  });
+  assert.deepEqual(
+    unnoticed.sort(),
+    Object.entries(FREELY_EXCHANGED)
+      .flatMap(([name, free]) => free.map((change) => `${name} ${change}`))
+      .sort(),
+  );
+});
+
+test("each error of a tool is known, and the others leave the offer open", () => {
+  const contract = readFileSync(
+    new URL(
+      "../../../../packages/contracts/src/voice-agent-tools.ts",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const codes = Array.from(
+    cut(
+      contract,
+      /^export const voiceToolErrorCodeSchema[^]*?^\]\);$/mu,
+    ).matchAll(/"(\w+)"/gu),
+    ([, code]) => code,
+  );
+  assert.deepEqual(
+    Object.keys(ERRORS).filter((code) => !code.startsWith("VOICE_")),
+    codes,
+  );
+  for (const [code, left] of Object.entries(ERRORS))
+    for (const envelope of [
+      { data: { error_code: code } },
+      { error: { code } },
+    ]) {
+      assert.equal(endedByReply(envelope), left === OFFER ? OFFER : undefined);
+      assert.equal(isOutdated(envelope), left === WAIT, code);
+    }
+  assert.equal(isOutdated(undefined), false);
+});
+
+test("a record that comes late does not undo a newer one", async (t) => {
+  const h = await reoffering(t);
+  assert.equal(await h.offers(), true);
+  const older = h.view(h.latest);
+  await h.says(h.latest);
+  await h.session("", undefined, older);
+  h.stops("after an older record");
+  // Asked for before the caller spoke, and answered after that.
+  await h.offers();
+  await h.sees(h.latest, {}, () => h.says(h.latest));
+  h.stops("after a record that was asked for too early");
+  // The caller said nothing here, so only the versions tell the two apart.
+  await h.offers();
+  const before = h.view(h.latest);
+  await h.sees(h.latest, { mediaState: "reconnecting" });
+  await h.session("", undefined, before);
+  h.stops("after a record from before the line was lost");
+  await h.sees(h.latest);
+  assert.equal(h.isOpen(), true);
+  await h.says(h.latest);
+  await h.ignores(h.latest);
+  h.line.send(play(h, B05, FREE, 1));
+  await h.played(2);
+  assert.deepEqual((await h.left()).clips, locations(...SPOKEN[FREE]));
 });
 
 test("only what the contract and the API know as harmless leaves an offer open", () => {
@@ -2769,6 +3405,153 @@ test("only what the contract and the API know as harmless leaves an offer open",
   assert.deepEqual(left(READBACK), ["dialogue-snapshot", "input-resolutions"]);
   assert.equal(endedByReply(), undefined);
   assert.equal(endedByReply({ data: null }), undefined);
+});
+
+test("a request that breaks the contract speaks for nobody", async () => {
+  const contracts = new URL(
+    "../../../../packages/contracts/src/",
+    import.meta.url,
+  ).href;
+  const hooks = registerHooks({
+    resolve: (specifier, context, next) =>
+      context.parentURL?.startsWith(contracts) && specifier.startsWith(".")
+        ? next(`${specifier.replace(/\.js$/u, "")}.ts`, context)
+        : next(specifier, context),
+    load: (url, context, next) =>
+      url.startsWith(contracts)
+        ? {
+            format: "module",
+            shortCircuit: true,
+            source: stripTypeScriptTypes(readFileSync(new URL(url), "utf8"), {
+              mode: "transform",
+            }),
+          }
+        : next(url, context),
+  });
+  const {
+    trustedExecutionContextSchema: contract,
+    voiceToolExecutionRequestSchema: request,
+  } = await import(`${contracts}voice-agent-tools.ts`);
+  hooks.deregister();
+  const context = {
+    voiceSessionId: SESSION,
+    resourceScopeId: "scope-1",
+    routeProfileVersion: 1,
+    principalGrantRef: "grant-1",
+    controlOwner: "ai",
+    leaseEpoch: 1,
+    sessionVersion: 1,
+    providerConnectionGeneration: 1,
+    providerResponseId: "response-1",
+    providerCallId: "wire-1",
+    executionRef: "execution-1",
+    sourceUtteranceRefs: ["utterance-1"],
+    confirmationUtterance: {
+      requestId: "00000000-0000-4000-8000-000000000000",
+      providerResponseId: "response-1",
+      providerItemId: "item-1",
+      providerCallId: "wire-1",
+      sourceUtteranceRef: "utterance-1",
+      callerLegId: SESSION,
+      confirmationId: "confirmation-1",
+      startedAfterPlaybackSeq: 9,
+      playbackGeneration: 1,
+      echoFiltered: true,
+    },
+    inputEpoch: 1,
+    lastProcessedInputSequence: 1,
+    confirmationEvidenceRef: "evidence-1",
+  };
+  assert.deepEqual(
+    Object.keys(contract.shape).sort(),
+    Object.keys(context).sort(),
+  );
+  const values = [
+    ...[undefined, null, true, false, 0, 1, -1, 1.5, "", " ", "1", {}, []],
+    ...["ai", "human", ` ${SESSION} `],
+    ...[160, 161, 600, 601].map((length) => "x".repeat(length)),
+    ...["", "utterance-1"].map((ref) => [ref]),
+    ...[64, 65].map((length) => Array(length).fill("utterance-1")),
+    "00000000-0000-0000-0000-000000000000",
+    "ABCDEFAB-CDEF-4ABC-8DEF-ABCDEFABCDEF",
+    "abcdefabcdef4abc8defabcdefabcdef",
+    "abcdefab-cdef-4abc-8def-abcdefabcdeg",
+  ];
+  let taken = 0;
+  let refused = 0;
+  const compare = (changed) => {
+    const isValid = contract.safeParse(changed).success;
+    const what = inspect(changed, { breakLength: Infinity });
+    if (isValid) taken += 1;
+    else refused += 1;
+    assert.equal(
+      authorityOf(changed) !== undefined,
+      isValid && changed.controlOwner === "ai",
+      what,
+    );
+    if (!isValid) assert.equal(answerOf(changed), undefined, what);
+  };
+  const { confirmationUtterance: heard, ...rest } = context;
+  assert.notEqual(answerOf(context), undefined);
+  assert.equal(answerOf(rest), undefined);
+  for (const [record, put] of [
+    [context, (changed) => changed],
+    [heard, (confirmationUtterance) => ({ ...rest, confirmationUtterance })],
+  ]) {
+    compare(put({ ...record, extra: undefined }));
+    compare(put({ ...record, extra: 1 }));
+    for (const key of Object.keys(record)) {
+      compare(put({ ...record, [key]: undefined }));
+      compare(
+        put(
+          Object.fromEntries(
+            Object.entries(record).filter(([other]) => other !== key),
+          ),
+        ),
+      );
+      for (const value of values) compare(put({ ...record, [key]: value }));
+    }
+  }
+  assert.ok(taken > 50 && refused > 400, `${taken} and ${refused}`);
+  assert.equal(authorityOf(undefined), undefined);
+  assert.equal(answerOf(undefined), undefined);
+
+  // The whole request, for the tools that lead to a cancellation.
+  const asked = (name, args) => ({
+    toolCall: { name, args },
+    trustedContext: context,
+    deadlineMs: 1000,
+  });
+  const agrees = (body) =>
+    assert.equal(
+      isOfferRequest(body),
+      request.safeParse(body).success,
+      inspect(body, { depth: 4, breakLength: Infinity }),
+    );
+  for (const whole of [
+    asked("prepare_booking_cancellation", {
+      booking_ref: ORDER,
+      task_ref: "task-1",
+      reason: "行程改了",
+    }),
+    asked("present_confirmation", { proposal_ref: "p1" }),
+    ...["confirm", "reject", "correct", "unclear"].map((decision) =>
+      asked("respond_to_confirmation", { proposal_ref: "p1", decision }),
+    ),
+  ]) {
+    assert.equal(isOfferRequest(whole), true);
+    for (const [, body] of tampered(whole)) agrees(body);
+    for (const [key, value] of Object.entries(whole.toolCall.args))
+      for (const other of [...values, value]) {
+        const args = { ...whole.toolCall.args, [key]: other };
+        agrees({ ...whole, toolCall: { ...whole.toolCall, args } });
+      }
+    for (const deadlineMs of [...values, 30_000, 30_001])
+      agrees({ ...whole, deadlineMs });
+  }
+  // The other tools are none of these, whatever the contract says.
+  assert.equal(isOfferRequest(asked("list_bookings", {})), false);
+  assert.equal(isOfferRequest(undefined), false);
 });
 
 test("an executor that cannot say whether it still runs gets no clip out", async (t) => {
@@ -2904,6 +3687,7 @@ test("a decision without the spoken answer fails, even with its receipt", async 
 });
 
 const UNDONE = "scenario_cancellation_not_observed";
+const WITHDRAWN = "scenario_offer_withdrawn";
 const OTHER = "scenario_change_of_another_offer";
 const AGAIN = "scenario_repeated_change";
 const RESULT = "scenario_result_mismatch";
@@ -2931,7 +3715,7 @@ for (const [name, decide, reasons] of [
   [
     "another offer was confirmed",
     (h) => h.decide("p0", "confirm"),
-    [OTHER, RESULT, UNDONE],
+    [WITHDRAWN, OTHER, RESULT, UNDONE],
   ],
   [
     "both offers were confirmed",
@@ -3002,6 +3786,11 @@ for (const [name, decide, reasons] of [
   ],
   // What the API would not take as this caller's answer to this readback.
   [
+    "the decision comes with more than the contract knows",
+    (h) => h.decide("p1", "confirm", {}, { args: { booking_ref: ORDER } }),
+    [OTHER, UNDONE],
+  ],
+  [
     "the answer is about another readback",
     async (h) => {
       const context = h.heard("p1", { confirmationId: "confirmation-p0" });
@@ -3049,7 +3838,11 @@ for (const [name, decide, reasons] of [
       UNDONE,
     ],
   ]),
-  ["the offer was turned down", (h) => h.decide("p1", "reject"), [UNDONE]],
+  [
+    "the offer was turned down",
+    (h) => h.decide("p1", "reject"),
+    [WITHDRAWN, UNDONE],
+  ],
   [
     "the cancellation is still under way",
     (h) => h.decide("p1", "confirm", { receipt_status: "pending" }),
@@ -3066,19 +3859,243 @@ for (const [name, decide, reasons] of [
     assert.deepEqual((await h.left()).clips, locations(...SPOKEN[FREE]));
   });
 
+/** B05 A, from the greeting until the caller has said the whole answer. */
+async function answered(t, options) {
+  const h = await call(t, B05, FREE, options);
+  await h.asked();
+  await h.played(1);
+  await h.present("early");
+  await h.prepare("p1");
+  await h.present("p1");
+  await h.assistant(h.readbackText());
+  await h.arm("p1");
+  h.generation = 1;
+  await h.played(2);
+  return h;
+}
+/** Runs these a few at a time. Each of them needs a whole call. */
+async function eachOf(cases, check) {
+  const left = [...cases];
+  const next = async () => {
+    while (left.length) await check(...left.shift());
+  };
+  await Promise.all(Array.from({ length: 10 }, next));
+}
+// The API takes a decision also while these are not settled. They only matter
+// for what the caller hears.
+const ONLY_BEFORE = new Set([
+  'a session whose media_state is "reconnecting"',
+  'a session whose media_state is "a new state"',
+  'a session whose commit_status is "pending"',
+  'a session whose commit_status is "a new state"',
+  "a session whose last_resolved_input_epoch is 0",
+  // Gemini passes the answer on through one more connection of its own.
+  "a provider session that came back",
+]);
+/**
+ * One function judges the replies, before the answer and after it. The test
+ * before the answer goes through all of them. Here each needs a whole call, so
+ * one for each column, and one refusal of a kind, stands for the others.
+ */
+const KINDS =
+  /^(a session whose \w+|the error|a capability that is refused|a \w+ that the API turns away) /u;
+function oneOfEachKind(cases) {
+  const seen = new Set();
+  return cases.filter(([name, , left]) => {
+    const kind = name.match(KINDS)?.[1] ?? name;
+    if (seen.has(`${kind}, ${left}`)) return ONLY_BEFORE.has(name);
+    return seen.add(`${kind}, ${left}`);
+  });
+}
+test("what ended the offer after the answer, and before the decision, fails the run", async (t) => {
+  const cases = oneOfEachKind(ENDINGS);
+  assert.ok(cases.length > 90);
+  await eachOf(cases, async (name, ends) => {
+    const h = await answered(t);
+    await ends(h);
+    // The Worker reads the session once more before it asks for the decision.
+    await h.decide("p1", "confirm");
+    const reasons = await judged(h);
+    assert.equal(reasons.includes(WITHDRAWN), !ONLY_BEFORE.has(name), name);
+    if (ONLY_BEFORE.has(name)) assert.deepEqual(reasons, [], name);
+    assert.deepEqual((await h.left()).clips, locations(...SPOKEN[FREE]), name);
+  });
+});
+test("a caller who hung up is asked nothing, and decides nothing any more", async (t) => {
+  // The API is told of neither, so only the caller's own end of the line tells.
+  const ways = {
+    "the caller hangs up": async (h) => {
+      h.ua.hangup();
+      await h.until(() => h.count("ended") === 1);
+    },
+    "the caller process ends": async (h) =>
+      h.line.observeUa({ type: "closed", atMs: h.clock.now() }),
+  };
+  for (const [name, ends] of Object.entries(ways)) {
+    const before = await call(t, B05, FREE, {
+      beforePlay: (h) => h.beforePlay?.(),
+      run: careless(),
+    });
+    await before.asked();
+    await ends(before);
+    refuses(before, [[name, play(before, B05, FREE, 0)]]);
+    assert.deepEqual((await before.left()).clips, [], name);
+    const h = await answered(t);
+    await ends(h);
+    await h.decide("p1", "confirm");
+    assert.ok((await judged(h)).includes(WITHDRAWN), name);
+    await h.left();
+  }
+});
+test("a decision uses the offer up, so nothing after it ends the offer", async (t) => {
+  const h = await answered(t);
+  await h.decide("p1", "confirm");
+  assert.deepEqual(await judged(h), []);
+  for (const [name, ends] of ENDINGS) {
+    await ends(h);
+    assert.equal((await judged(h)).includes(WITHDRAWN), false, name);
+  }
+  await h.left();
+});
+test("a reply that comes after the decision can still show that it came too late", async (t) => {
+  const order = { booking_ref: ORDER, status: "cancelled" };
+  const consumed = {
+    confirmationState: "consumed",
+    activeConfirmationId: null,
+    dialogState: "closed",
+  };
+  const operation = { operation_ref: "operation-p1", status: "succeeded" };
+  await eachOf(
+    [
+      ["no confirmation", shows({ activeConfirmationId: null }), true],
+      ["an invalidated one", shows({ confirmationState: "invalidated" }), true],
+      ["a person", shows({ controlOwner: "human" }), true],
+      ["another owner", tool("get_booking", {}, OWNED), true],
+      [
+        "an order out of reach",
+        hidden("get_booking", { booking_ref: ORDER }, { outcome: "rejected" }),
+        true,
+      ],
+      // This is what the decision itself does.
+      ["a used confirmation", shows(consumed), false],
+      ["an open readback", shows({}), false],
+      ["a cancelled order", tool("get_booking", order), false],
+      ["a finished operation", tool("get_operation_status", operation), false],
+    ],
+    async (name, asks, isLate) => {
+      const h = await answered(t);
+      await asks(h, () => h.decide("p1", "confirm"));
+      assert.equal((await judged(h)).includes(WITHDRAWN), isLate, name);
+      await h.left();
+    },
+  );
+});
+test("an answer is passed on again after it was not understood, or after a noise", async (t) => {
+  const h = await answered(t);
+  await h.decide("p1", "unclear");
+  await h.says("p1");
+  await h.ignores("p1");
+  await h.connect("connection-2");
+  await h.connect("connection-2", "provider_disconnected");
+  await h.decide("p1", "confirm");
+  assert.deepEqual(await judged(h), []);
+  assert.deepEqual(h.line.diagnostics().quoteRefusals, [
+    "other_offer_presented",
+  ]);
+  await h.left();
+  // The same decision with an earlier input is one that the API turns down.
+  const late = await answered(t);
+  await late.says("p1");
+  await late.ignores("p1");
+  late.epoch -= 1;
+  await late.decide("p1", "confirm");
+  assert.deepEqual(await judged(late), [WITHDRAWN]);
+  await late.left();
+  // So is one that is asked for while the API is still told of new words.
+  const during = await answered(t);
+  await during.says("p1", {
+    meanwhile: () => {
+      during.epoch -= 1;
+      return during.decide("p1", "confirm");
+    },
+  });
+  assert.deepEqual(await judged(during), [WITHDRAWN]);
+  await during.left();
+});
+
+/** Codex2 found these on the version before. Each is a whole call. */
+for (const scenario of [FREE, LATE]) {
+  const lookedInto = { slowCheck: true };
+  for (const [name, { before, once, present, view, then }] of Object.entries({
+    "the caller had gone before the offer": {
+      before: async (h) => h.pbx("ChannelDestroyed"),
+    },
+    "the session has another channel": { view: { providerCallId: "other" } },
+    "the media of the session ended": { view: { mediaState: "ended" } },
+    "the session has another scope": { view: { resourceScopeId: "scope-2" } },
+    "the session has another route": { view: { routeProfileVersion: 2 } },
+    "nobody judged what the caller said": {
+      view: { pendingInput: true, inputEpoch: 2, lastResolvedInputEpoch: 1 },
+    },
+    "the order is out of reach": {
+      then: hidden(
+        "get_booking",
+        { booking_ref: ORDER },
+        { outcome: "rejected", error_code: "RESOURCE_NOT_ACCESSIBLE" },
+      ),
+    },
+    "a playback is presented a second time": {
+      once: (h) => h.present("p1"),
+      present: { readback_playback_id: "readback-p1" },
+    },
+  }))
+    test(`${scenario}: no answer is played when ${name}`, async (t) => {
+      const h = await call(t, B05, scenario, lookedInto);
+      await h.asked();
+      await h.played(1);
+      await before?.(h);
+      await h.prepare("p1");
+      await once?.(h);
+      await h.present("p1", present);
+      await h.assistant(h.readbackText());
+      await h.arm("p1", 2);
+      await h.sees("p1", view);
+      await then?.(h);
+      h.judged.resolve(true);
+      await h.settle();
+      await h.ua.spoken();
+      assert.deepEqual((await h.left()).clips, locations(SPOKEN[scenario][0]));
+    });
+}
+
 /** Every way to change one field of this record, and where it is. */
 function* tampered(record, at = []) {
+  yield [
+    `${[...at, "extra"].join(".")} added`,
+    Array.isArray(record) ? [...record, "extra"] : { ...record, extra: "x" },
+  ];
   for (const [key, value] of Object.entries(record)) {
     const path = [...at, key].join(".");
     const rest = Object.entries(record).filter(([other]) => other !== key);
-    yield [`${path} left out`, Object.fromEntries(rest)];
+    const withValue = (other) =>
+      Array.isArray(record)
+        ? record.with(key, other)
+        : { ...record, [key]: other };
+    yield [
+      `${path} left out`,
+      Array.isArray(record)
+        ? record.toSpliced(key, 1)
+        : Object.fromEntries(rest),
+    ];
     if (value && typeof value === "object")
       for (const [name, inner] of tampered(value, [...at, key]))
-        yield [name, { ...record, [key]: inner }];
+        yield [name, withValue(inner)];
+    else if (typeof value === "boolean")
+      yield [`${path} changed`, withValue(!value)];
     else if (typeof value === "number") {
-      yield [`${path} higher`, { ...record, [key]: value + 1 }];
-      yield [`${path} lower`, { ...record, [key]: value - 1 }];
-    } else yield [`${path} changed`, { ...record, [key]: `${value}x` }];
+      yield [`${path} higher`, withValue(value + 1)];
+      yield [`${path} lower`, withValue(value - 1)];
+    } else yield [`${path} changed`, withValue(`${value}x`)];
   }
 }
 /**
@@ -3159,12 +4176,107 @@ test("nothing in the recording of a good call can be changed unnoticed", async (
     for (const [name, changed] of tampered(fields)) {
       const [path, how] = name.split(/ (.*)/u);
       if (TIMES.includes(path) && how !== "left out") continue;
+      if (how === "added") continue; // A recording may know more than this.
       if (name === "atMs left out") continue; // The timeline refuses to run.
       if (passes(events.with(at, { type, ...changed }))) unnoticed.push(name);
     }
     assert.deepEqual(unnoticed.sort(), freely.sort(), what);
   }
   assert.ok(tried > 200, `${tried} changes`);
+});
+
+// The number of a playback that no event names, because the question is asked
+// after a greeting and not after a readback.
+const FREELY_SENT = [
+  "0.atMs lower",
+  "0.playbackGeneration higher",
+  "0.playbackGeneration lower",
+  "0.playbackIdHash changed",
+];
+test("nothing in the commands of a good run can be changed unnoticed", async (t) => {
+  const h = await answered(t);
+  await h.decide("p1", "confirm");
+  const run = await h.done;
+  const events = h.line.recording();
+  await h.left();
+  const statusOf = (given) =>
+    verifyScenarioRun({
+      caseId: B05,
+      callIdHash: h.line.callIdHash,
+      events,
+      ...given,
+    }).status;
+  assert.equal(statusOf({ scenarioRun: run }), "pass");
+  const changes = [...tampered(run.commands)];
+  assert.ok(changes.length > 60, `${changes.length} changes`);
+  assert.deepEqual(
+    changes
+      .filter(([, commands]) => {
+        const changed = { ...run, commands };
+        return statusOf({ scenarioRun: changed }) === "pass";
+      })
+      .map(([name]) => name)
+      // A clip may be asked for a moment earlier or later.
+      .filter((name) => !/atMs (?:higher|lower)$/u.test(name))
+      .sort(),
+    FREELY_SENT.filter((name) => !name.includes("atMs")),
+  );
+  // What the first clip replied to is free, but it has to be there.
+  const [question, answer] = run.commands;
+  for (const change of [
+    { playbackIdHash: undefined },
+    { playbackIdHash: null },
+    { playbackGeneration: undefined },
+    { playbackGeneration: "1" },
+    { atMs: undefined },
+    { atMs: `${question.atMs}` },
+  ]) {
+    const commands = [{ ...question, ...change }, answer];
+    const status = statusOf({ scenarioRun: { ...run, commands } });
+    assert.equal(status, "fail", inspect(change));
+  }
+});
+test("a run may not carry what the assistant should do, whichever way it is given", async (t) => {
+  const h = await answered(t);
+  await h.decide("p1", "confirm");
+  const run = await h.done;
+  const events = h.line.recording();
+  await h.left();
+  const oracle = { ...events[0], type: "oracle_tool_call" };
+  const add = (position, change) => ({
+    commands: run.commands.with(position, {
+      ...run.commands[position],
+      ...change,
+    }),
+  });
+  for (const [change, code] of [
+    ...[0, 1].flatMap((position) => [
+      [add(position, { text: "確認取消。" }), "forbidden_command_payload"],
+      [
+        add(position, {
+          media: {
+            ...run.commands[position].media,
+            expected_tools: ["respond_to_confirmation"],
+          },
+        }),
+        "forbidden_command_payload",
+      ],
+    ]),
+    [{ recordedEvidence: [oracle] }, "forbidden_tool_injection"],
+    [
+      { outcomes: [{ event: { ...events[0], textInjection: true } }] },
+      "forbidden_text_injection",
+    ],
+  ]) {
+    const { status, reasons } = verifyScenarioRun({
+      caseId: B05,
+      callIdHash: h.line.callIdHash,
+      events,
+      scenarioRun: { ...run, ...change },
+    });
+    assert.equal(status, "fail");
+    assert.ok(reasons.includes(code), `${code} in ${reasons}`);
+  }
 });
 
 test("the check after the call names what a scenario did not show", () => {
@@ -3396,6 +4508,13 @@ test("the check after the call names what a scenario did not show", () => {
   const SILENT = "scenario_clip_not_played";
   const NO_FEE = "scenario_fee_not_observed";
   const after = (event, change) => events(event, event, change);
+  const withdrawn = (atMs, change) =>
+    on("offer_withdrawn", atMs, {
+      proposalIdHash: "offer",
+      ...confirmation,
+      reason: "events",
+      ...change,
+    });
   /** One more presentation, and its reply. */
   const presentsAnother = (atMs, change) => [
     runs("present_confirmation", atMs),
@@ -3466,8 +4585,12 @@ test("the check after the call names what a scenario did not show", () => {
       events(fee(), fee(), ...presentsAnother(22, { proposalVersion: 2 })),
       UNREAD,
     ],
-    // A later version matters only if it came before the answer.
-    [events(answer, ...presentsAnother(41, { proposalVersion: 2 }), answer)],
+    // A later version matters only if it came before the decision.
+    [
+      events(answer, ...presentsAnother(41, { proposalVersion: 2 }), answer),
+      WITHDRAWN,
+    ],
+    [events(done(), done(), ...presentsAnother(51, { proposalVersion: 2 }))],
     [presented({ effect: "create_booking" }), UNREAD],
     [presented({ feeMinor: null }), UNREAD],
     [presented({ playbackIdHash: "greeting" }), UNREAD, OTHER, UNDONE],
@@ -3499,8 +4622,32 @@ test("the check after the call names what a scenario did not show", () => {
     [after(fee(), runs("present_confirmation", 22)), UNREAD],
     [events(fee(), fee(), ...presentsAnother(22, { proposalIdHash: "p0" }))],
     [after(offer, runs("get_booking", 32))],
-    // After the answer has begun it is not the caller's offer that changes.
-    [after(offer, runs("request_handoff", 40))],
+    // From the answer to the decision the API can still turn it down.
+    [after(offer, runs("request_handoff", 40)), WITHDRAWN],
+    [after(answer, runs("prepare_booking", 47)), WITHDRAWN],
+    [after(asks(), runs("request_handoff", 48))],
+    [after(answer, runs("get_booking", 47))],
+    [
+      after(
+        answer,
+        runs("respond_to_confirmation", 47, {
+          confirmationDecision: "unclear",
+          proposalIdHash: "offer",
+        }),
+      ),
+    ],
+    // The source saw it end. It names the readback that was answered, or only
+    // the offer. What it says of an earlier one does not matter.
+    ...[
+      [{}, WITHDRAWN],
+      [{ confirmationIdHash: undefined }, WITHDRAWN],
+      [{ confirmationIdHash: "earlier" }],
+      [{ proposalIdHash: "p0" }],
+    ].map(([change, ...reasons]) => [
+      after(answer, withdrawn(47, change)),
+      ...reasons,
+    ]),
+    [after(fee(), withdrawn(21, { confirmationIdHash: undefined }))],
     // ---- the clips
     [events(answer), SILENT, EARLY],
     [events(question), SILENT, NO_FEE, EARLY, UNREAD, OTHER, RESULT, UNDONE],
@@ -3526,6 +4673,7 @@ test("the check after the call names what a scenario did not show", () => {
       SILENT,
       EARLY,
       UNREAD,
+      WITHDRAWN,
     ],
     [
       {
@@ -3667,6 +4815,8 @@ test("a G03 run cannot call itself complete while nobody saw its events", () => 
             atMs: 5,
             callIdHash,
             sessionIdHash: "session-a",
+            playbackIdHash: "greeting",
+            playbackGeneration: 1,
             media: media_plan[0],
           },
         ],

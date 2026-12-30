@@ -2,6 +2,7 @@ import { fixtureFor, fixtureSha256 } from "../evidence/format.mjs";
 import { loadCaseMap } from "../case-map/case-map.mjs";
 import {
   CLIP_PLAYED,
+  OFFER_WITHDRAWN,
   SCENARIO_REASONS,
   isRegisteredMedia,
   matchesPart,
@@ -701,8 +702,11 @@ function applySipBye(state, event) {
   return accept(next, event);
 }
 
-/** The caller's UA sent the last frame of a clip. It changes no call state. */
-function applyClipPlayed(state, event) {
+/**
+ * The caller's UA sent the last frame of a clip, or an offer that the caller
+ * may have answered ended. Neither changes the state of the call.
+ */
+function applyScenarioNote(state, event) {
   const call = getCall(state, event.callIdHash);
   if (!call) return reject(state, REJECTIONS.UNKNOWN_CALL, event);
   if (!callActive(call))
@@ -745,6 +749,7 @@ const correlationFields = {
   confirmation_decided: ["proposalIdHash"],
   receipt_committed: ["operationIdHash", "receiptIdHash"],
   [CLIP_PLAYED]: ["clipSha256"],
+  [OFFER_WITHDRAWN]: ["proposalIdHash"],
   handoff_requested: ["attemptIdHash", "queueIdHash"],
   handoff_connected: ["attemptIdHash"],
   handoff_media_ack: ["attemptIdHash"],
@@ -798,7 +803,8 @@ export function applyEvent(state, event) {
     case "receipt_committed":
       return applyReceiptCommitted(state, event);
     case CLIP_PLAYED:
-      return applyClipPlayed(state, event);
+    case OFFER_WITHDRAWN:
+      return applyScenarioNote(state, event);
     case "handoff_requested":
       return applyHandoffRequested(state, event);
     case "handoff_connected":

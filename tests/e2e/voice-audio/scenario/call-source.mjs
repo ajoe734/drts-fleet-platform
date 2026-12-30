@@ -8,10 +8,15 @@ import {
   endedByReply,
   endedByRoute,
   endedByTool,
-  isShownOpen,
+  endedUndecided,
+  isOfferRequest,
+  isOutdated,
   measuredFee,
+  OFFER_WITHDRAWN,
   readbackRefusal,
   SCENARIO_REASONS,
+  sessionProblems,
+  shownOrders,
 } from "./scenario-segments.mjs";
 import { compileCase } from "./timeline.mjs";
 
@@ -179,7 +184,6 @@ export function createCallSource({
   let failure = null;
   let blind = false;
   let dialled = false;
-  let hungUp = false;
 
   // An observation path that broke is not a silent gap. The case stops.
   function fail(reason) {
@@ -296,6 +300,7 @@ export function createCallSource({
   // The one offer the caller may answer: prepared in this session after the
   // question was heard, for this call's order. `quoteRequest` and
   // `presentRequest` are the latest requests for it that have no reply yet.
+  // It stays here after the answer, until the API is asked for the decision.
   let quote;
   let quoteRequest;
   let presentRequest;
@@ -308,55 +313,163 @@ export function createCallSource({
   let leaseEpoch = 0;
   /** The highest version of each proposal that the API said it presented. */
   const presentedVersions = new Map();
+  const presentedPlaybacks = new Set();
+  // The caller is gone, the session is closed or the order is no longer there
+  // to cancel. None of it comes back, so nothing more is offered or said.
+  let callOver = false;
+  // Counts the requests, so that a record can be put before or after another.
+  let requests = 0;
+  // The API's record of the session: its first word on each column, and the
+  // newest one with the request that asked for it.
+  let first = {};
+  let known = {};
+  let knownAt = 0;
+  // The last time that the caller was heard to say something new. A record that
+  // was asked for before that says nothing about it.
+  let newInput = { at: 0, sequence: 0 };
+  /** What the reading tools last showed of the order of this call. */
+  let order = {};
+  /** The offer that the API was asked to decide, and by which request. */
+  let decided;
 
+  const offerInWork = () => quote ?? quoteRequest?.offer;
+  const opened = (args) => ({
+    sessionId: sessionId(),
+    channelId: callerChannelId,
+    first,
+    offer: offerInWork(),
+    confirmation,
+    bookingRef: cancellation?.bookingRef,
+    order,
+    inputSequence: newInput.sequence,
+    args,
+  });
+  /** Whether a record from after the caller's last words shows it all open. */
+  const isShownOpen = () =>
+    knownAt > newInput.at && sessionProblems(known, opened()).length === 0;
+
+  /** Kept in the recording, because it also counts after the answer. */
+  function noteWithdrawn(offer, readback, reason) {
+    during(OFFER_WITHDRAWN, {
+      proposalIdHash: hashId("proposal", offer.proposalRef),
+      confirmationIdHash:
+        readback && hashId("confirmation", readback.confirmationId),
+      reason,
+    });
+  }
   /** The readback counts no more. Only a new one can ask for the answer. */
-  function withdrawReadback() {
+  function withdrawReadback(name) {
+    if (confirmation?.quote)
+      noteWithdrawn(confirmation.quote, confirmation, name);
     confirmation = null;
     presentRequest = undefined;
   }
   /** The whole offer counts no more, and what it was is never restored. */
   function withdrawQuote(name) {
-    if (quote) quoteRefusals.push(`withdrawn_by_${name}`);
+    if (quote) {
+      quoteRefusals.push(`withdrawn_by_${name}`);
+      if (!confirmation?.quote) noteWithdrawn(quote, undefined, name);
+    }
+    withdrawReadback(name);
     // A reply that is still under way comes too late as well.
     quote = undefined;
     quoteRequest = undefined;
-    withdrawReadback();
   }
   function withdraw(what, name) {
-    if (what === "offer") withdrawQuote(name);
-    if (what === "readback") withdrawReadback();
+    callOver ||= what === "call";
+    if (["offer", "call"].includes(what)) withdrawQuote(name);
+    if (what === "readback") withdrawReadback(name);
   }
 
+  /** The Worker asks for one, by its lease, before each of its requests. */
+  const asksForCapability = ({ scope, body }) =>
+    scope === "capabilities" && body?.voiceSessionId === sessionId();
+  const isNewInput = ({ ours, rest: [resource], body }) =>
+    ours && resource === "events" && body?.eventType === "speech_start";
+  /** What the assistant is asked to pass on about this very offer. */
+  const decisionOn = ({ ours, body }) => {
+    const { name, args } = body?.toolCall ?? {};
+    return ours &&
+      name === "respond_to_confirmation" &&
+      confirmation?.answered &&
+      args?.proposal_ref === quote.proposalRef
+      ? args.decision
+      : undefined;
+  };
+
   /** What this request may end in the API, and under which name. */
-  function endedBy({ scope, id, rest: [resource], body, ours, read }) {
+  function endedBy(exchange) {
+    const { scope, id, rest, body, ours, read } = exchange;
+    const [resource] = rest;
+    const name = body?.toolCall?.name;
+    if (exchange.foreign) return ["offer", name ?? scope];
     if (scope === "pbx" && id === "admissions")
       return [
         body?.providerCallId === callerChannelId ? "offer" : undefined,
         id,
       ];
     if (!ours || read) return [];
-    const name = body?.toolCall?.name;
-    return resource === "tool-executions"
-      ? [endedByTool(name), name]
-      : [endedByRoute(resource, body), resource];
+    if (resource !== "tool-executions")
+      return [endedByRoute(resource, body), resource];
+    // The assistant did not understand the answer, and may still pass it on.
+    return [exchange.unclear ? undefined : endedByTool(name), name];
+  }
+  /** Whether a request speaks for somebody else than the one of the offer. */
+  function isForeign(exchange) {
+    const offer = offerInWork();
+    const { body, ours, rest } = exchange;
+    if (!offer) return false;
+    if (asksForCapability(exchange))
+      return ["resourceScopeId", "routeProfileVersion"].some(
+        (key) => ![undefined, offer[key]].includes(body[key]),
+      );
+    const context = body?.trustedContext;
+    return (
+      ours &&
+      rest[0] === "tool-executions" &&
+      // A presentation in another name does not count, and says so itself.
+      body?.toolCall?.name !== "present_confirmation" &&
+      (context?.voiceSessionId !== sessionId() ||
+        authorityOf(context) !== offer.authority)
+    );
   }
   // It ends somewhere between the request and its reply, so both of them count,
   // and in between nothing can be answered.
   function offerAsked(exchange) {
+    exchange.at = ++requests;
+    const decision = decisionOn(exchange);
+    if (decision === "confirm") return decisionAsked(exchange);
+    exchange.unclear = decision === "unclear";
+    exchange.foreign = isForeign(exchange);
     const [what, name] = endedBy(exchange);
-    if (what) undecided.add(exchange);
+    if (what || isNewInput(exchange)) undecided.add(exchange);
+    if (isNewInput(exchange)) noteInput(exchange.body.sequence);
     withdraw(what, name);
     const { body } = exchange;
     if (exchange.ours) noteLease(body?.trustedContext?.leaseEpoch);
     if (asksForCapability(exchange)) noteLease(body.leaseEpoch);
   }
-  /** The Worker asks for one, by its lease, before each of its requests. */
-  const asksForCapability = ({ scope, body }) =>
-    scope === "capabilities" && body?.voiceSessionId === sessionId();
+  // From here on it is up to the API, and its reply ends the offer. The API
+  // takes no decision while the caller said something that nobody has judged.
+  function decisionAsked({ at, body }) {
+    const isUnheard = sessionProblems(known, opened()).some(({ column }) =>
+      ["pending_input", "last_applied_control_sequence"].includes(column),
+    );
+    if (
+      isUnheard ||
+      !(knownAt > newInput.at) ||
+      known.input_epoch !== body.trustedContext?.inputEpoch
+    )
+      return withdrawQuote("newer_input");
+    decided = { at, offer: quote, confirmation };
+    quote = undefined;
+    confirmation = null;
+  }
   // The latest request for an offer or for its readback is the exception:
   // nothing came in between. An assistant that the API turns away has none.
   function offerReplied(exchange, status) {
     undecided.delete(exchange);
+    if (isNewInput(exchange)) noteInput(exchange.body.sequence);
     if (![quoteRequest, presentRequest].includes(exchange))
       withdraw(...endedBy(exchange));
     if (denied(status) && (exchange.ours || asksForCapability(exchange)))
@@ -368,28 +481,57 @@ export function createCallSource({
     leaseEpoch = epoch;
     withdrawQuote("lease");
   }
+  function noteInput(sequence) {
+    newInput = {
+      at: requests,
+      sequence: Math.max(newInput.sequence, sequence || 0),
+    };
+  }
+  /** The newest record counts, whichever reply comes last. */
+  function noteRecord(session, askedAt) {
+    if (!session || session.session_version < known.session_version) return;
+    first = { ...session, ...first };
+    known = { ...known, ...session };
+    knownAt = Math.max(knownAt, askedAt);
+  }
   /** What the reply says about the offer, whatever was asked for. */
-  function offerShown({ rest: [resource], body }, envelope) {
-    const session = envelope?.data?.session;
-    noteLease(session?.lease_epoch);
-    withdraw(
-      endedByReply(envelope ?? undefined, {
-        sessionId: sessionId(),
-        offer: quote,
-        confirmation,
-        args: body?.toolCall?.args,
-      }),
-      body?.toolCall?.name ?? resource ?? "session",
-    );
-    if (confirmation && isShownOpen(session, confirmation))
-      confirmation.shownOpen = true;
+  function offerShown({ scope, rest: [resource], body, at }, envelope) {
+    const result = envelope?.data;
+    const { name = resource ?? scope, args } = body?.toolCall ?? {};
+    noteLease(result?.session?.lease_epoch);
+    // A request from before the decision can still show that it came too late.
+    if (at < decided?.at) {
+      const { offer, confirmation: readback } = decided;
+      if (
+        endedUndecided(envelope, {
+          ...opened(args),
+          offer,
+          confirmation: readback,
+        })
+      )
+        noteWithdrawn(offer, readback, name);
+    }
+    const open = opened(args);
+    withdraw(endedByReply(envelope, open), name);
+    for (const { status, order_version } of shownOrders(
+      result ?? {},
+      open,
+    ).filter(Boolean))
+      order = { ...order, status, ...(order_version && { order_version }) };
+    if (isOutdated(envelope)) noteInput();
+    noteRecord(result?.session, at);
   }
 
   function quoteRefusal(exchange, result, succeeded) {
     const { tool, data = {} } = result ?? {};
     if (quoteRequest !== exchange) return "superseded";
     if (!succeeded) return "not_prepared";
-    if (!currentWire(exchange) || !exchange.tool.authority)
+    if (callOver) return "call_over";
+    if (
+      !currentWire(exchange) ||
+      !exchange.tool.authority ||
+      !isOfferRequest(exchange.body)
+    )
       return "other_session";
     if (exchange.body.trustedContext.leaseEpoch !== leaseEpoch)
       return "former_lease";
@@ -407,7 +549,13 @@ export function createCallSource({
       missing.add("cancellation_booking");
       return "booking_not_pinned";
     }
-    if (data.booking_ref !== cancellation.bookingRef) return "other_booking";
+    const { args } = exchange.body.toolCall;
+    if (
+      [args.booking_ref, data.booking_ref].some(
+        (booking) => booking !== cancellation.bookingRef,
+      )
+    )
+      return "other_booking";
     if (!exchange.asked) return "question_not_played";
     if (!(Date.parse(data.expires_at) > wallNow())) return "offer_expired";
     return readbackRefusal(cancellation.bookingRef, data);
@@ -420,12 +568,12 @@ export function createCallSource({
     return (
       item?.quote !== undefined &&
       item.quote.feeMinor !== null &&
-      item.accepted &&
       // The API armed it, and its session names it as the open one.
-      item.shownOpen === true &&
+      item.accepted &&
       item.heardInFull === true &&
       live?.bound === item &&
       undecided.size === 0 &&
+      isShownOpen() &&
       clock.now() < item.expiresMs
     );
   }
@@ -461,7 +609,7 @@ export function createCallSource({
     return (
       step !== undefined &&
       !blind &&
-      !hungUp &&
+      !callOver &&
       observer?.running?.() === true &&
       live?.turnId === step.turn_id &&
       isDeepStrictEqual(command, {
@@ -615,10 +763,10 @@ export function createCallSource({
           );
         return;
       case "ended":
-        hungUp = true;
+        withdraw("call", "sip_bye");
         return emit("sip_bye", { status: frame.status }, frame.atMs);
       case "closed":
-        hungUp = true;
+        withdraw("call", "caller_closed");
         return observer?.end();
       default:
         return fail("ua_unknown_frame");
@@ -643,7 +791,7 @@ export function createCallSource({
       callerChannelId ??= channel.id;
       return readyWhenBound();
     }
-    if (scenario !== undefined && isCallerMoved(event)) withdrawQuote(type);
+    if (scenario !== undefined && isCallerMoved(event)) withdraw("call", type);
     if (type === "ChannelEnteredBridge" && channel?.id === callerChannelId)
       return reach("bridge_join", {
         bridgeIdHash: hashId("bridge", bridge?.id),
@@ -664,18 +812,22 @@ export function createCallSource({
   function observeProvider({ event_type: type, ...observation }) {
     provider = observation.provider;
     const { connection_sha256: connection } = observation;
-    // No offer survives its connection, also when that one comes back.
+    const isLost = (own) =>
+      type === "provider_disconnected" && connection === own;
+    const isReplaced =
+      type === "provider_connected" && connection !== providerSessionIdHash;
     if (
       scenario !== undefined &&
-      (type === "provider_disconnected"
-        ? connection === providerSessionIdHash
-        : type === "provider_connected" && connection !== providerSessionIdHash)
+      (isLost(providerSessionIdHash) || isReplaced)
     ) {
-      withdrawQuote(type);
+      // Gemini passes the answer on through a second connection of its own.
+      if (!confirmation?.answered) withdrawQuote(type);
       connections += 1;
       // Until the next one is there, no request can come from this session.
       providerSessionIdHash = undefined;
     }
+    // No offer survives its connection, also when that one comes back.
+    if (quote && isLost(quote.connection)) withdrawQuote(type);
     if (type === "provider_connected") {
       providerSessionIdHash = connection;
       readyWhenBound();
@@ -728,6 +880,14 @@ export function createCallSource({
   });
 
   let preparedBooking;
+
+  /** Who made an offer. The decision on it has to come from the same one. */
+  const offerOf = ({ tool, body: { trustedContext: context } }) => ({
+    authority: tool.authority,
+    connection: tool.identity.providerSessionIdHash,
+    resourceScopeId: context.resourceScopeId,
+    routeProfileVersion: context.routeProfileVersion,
+  });
 
   function currentWire(exchange) {
     const { identity } = exchange.tool;
@@ -857,6 +1017,7 @@ export function createCallSource({
       }
       if (name === "prepare_booking_cancellation") {
         quoteRequest = exchange;
+        exchange.offer = offerOf(exchange);
         exchange.asked = played.some(
           ({ sha256 }) => sha256 === clips[0]?.media.transcoded_sha256,
         );
@@ -917,7 +1078,7 @@ export function createCallSource({
       if (refusal) quoteRefusals.push(refusal);
       else {
         quote = {
-          authority: exchange.tool.authority,
+          ...exchange.offer,
           proposalRef: data.proposal_ref,
           operationRef: data.operation_ref,
           bookingRef: data.booking_ref,
@@ -955,6 +1116,7 @@ export function createCallSource({
         quote !== undefined &&
         exchange.quote === quote &&
         currentWire(exchange) &&
+        isOfferRequest(exchange.body) &&
         exchange.tool.authority === quote.authority &&
         result.tool === name &&
         proposalRef === quote.proposalRef &&
@@ -964,6 +1126,7 @@ export function createCallSource({
         present(confirmationId) &&
         present(data.readback_playback_id) &&
         !confirmations.has(confirmationId) &&
+        !presentedPlaybacks.has(data.readback_playback_id) &&
         data.effect === "cancel_booking" &&
         data.authoritative_readback === quote.readback
           ? quote
@@ -1006,6 +1169,7 @@ export function createCallSource({
         accepted: false,
       };
       confirmations.set(confirmationId, confirmation);
+      presentedPlaybacks.add(data.readback_playback_id);
       const { proposalIdHash, proposalVersion, playbackIdHash } = confirmation;
       extra = {
         presentedProposal: {
@@ -1023,7 +1187,9 @@ export function createCallSource({
       // In a call with a quoted fee it also names the readback that the caller
       // answered, and the decision is about that one only.
       const spoken =
-        scenario !== undefined && decision === "confirm"
+        scenario !== undefined &&
+        decision === "confirm" &&
+        isOfferRequest(exchange.body)
           ? answerOf(exchange.body.trustedContext)
           : undefined;
       const answered = [...confirmations.values()].findLast(
@@ -1167,7 +1333,7 @@ export function createCallSource({
       body?.armed === true &&
       (item !== confirmation || item.armed)
     )
-      withdrawReadback();
+      withdrawReadback("readback_completed");
     if (!item || body?.armed !== true || item.armed) return;
     // The reply names what it completed. One about another confirmation or
     // another playback says nothing about the readback the caller heard.
@@ -1311,9 +1477,10 @@ export function createCallSource({
       admissions.set(body?.providerCallId, result.session_id);
       return readyWhenBound();
     }
+    if (scenario !== undefined && (ours || asksForCapability(exchange)))
+      offerShown(exchange, envelope);
     if (!ours) return;
     const [resource, resourceId, action] = rest;
-    if (scenario !== undefined) offerShown(exchange, envelope);
     if (read) return;
     if (resource === "tool-executions")
       return toolCompleted(exchange, status, result);
@@ -1388,13 +1555,10 @@ export function createCallSource({
     send(command) {
       if (command.type === "hangup") return ua.hangup();
       if (severalCalls && !nextClip(command)) return fail(CLIP_REFUSED);
-      const release = clips[clipsSent]?.release;
+      // One readback gets one answer. What ends the offer still counts until
+      // the API is asked for the decision.
+      if (clips[clipsSent]?.release) confirmation.answered = true;
       clipsSent += 1;
-      // The answer uses the offer up, so the caller's decision cannot end it.
-      if (release) {
-        quote = undefined;
-        withdrawReadback();
-      }
       if (live?.phase === "playing") live.interrupted = true;
       return ua.play(command.media);
     },

@@ -59,6 +59,7 @@ export function scenariosOf(
       const parts = scenarios.get(scenario) ?? [];
       // A turn that is one whole line has no role and one unlabelled recording.
       parts.push({
+        step: step.step,
         turnId,
         role: role ?? null,
         release: RELEASES[role] ?? null,
@@ -75,13 +76,16 @@ export const matchesPart = ({ segment }, scenario, { role }) =>
     ? segment === undefined
     : segment?.scenario === scenario && segment.role === role;
 
+const present = (value) => typeof value === "string" && value !== "";
+const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+
 /**
- * Whether one clip command is the reviewed recording of this part. The labels
- * of the playback index are not proof: they come with the index. The seed row
- * fixes the role, the original and the PCMU bytes apart from it. No noise is
- * registered for these turns, so nothing may be mixed in either.
+ * Whether one clip command is the reviewed recording of this part, and carries
+ * nothing else. The labels of the playback index are not proof: they come with
+ * the index. The seed row fixes the role, the original and the PCMU bytes apart
+ * from it. No noise is registered for these turns, so nothing may be mixed in.
  */
-export function isRegisteredMedia(caseId, { turnId, role }, media) {
+export function isRegisteredMedia(caseId, { step, turnId, role }, media) {
   const seeds = ttsSeeds.filter(
     (seed) =>
       seed.caseId === caseId &&
@@ -90,16 +94,25 @@ export function isRegisteredMedia(caseId, { turnId, role }, media) {
   );
   return (
     seeds.length === 1 &&
-    media?.turn_id === turnId &&
-    media.source_type === "synthetic_tts" &&
-    media.original_sha256 === seeds[0].wavSha256 &&
-    media.transcoded_sha256 === seeds[0].pcmuSha256 &&
-    media.overlays?.length === 0
+    isDeepStrictEqual(media, {
+      step,
+      turn_id: turnId,
+      barge_in_offset_ms: null,
+      // The corpus makes it from the name of the row.
+      utterance_id: `utt_${digest(seeds[0].name).slice(0, 32)}`,
+      source_type: "synthetic_tts",
+      partition: "dev_tuning",
+      original_sha256: seeds[0].wavSha256,
+      transcoded_sha256: seeds[0].pcmuSha256,
+      overlays: [],
+    })
   );
 }
 
 /** What the UA reports once it has sent the last frame of a caller clip. */
 export const CLIP_PLAYED = "caller_clip_played";
+/** The offer that was read back ended before the API was given a decision. */
+export const OFFER_WITHDRAWN = "offer_withdrawn";
 
 // ---- What the formal API reads back before a cancellation -------------------
 
@@ -192,104 +205,328 @@ export function endedByRoute(resource, body) {
   return NEUTRAL_ROUTES.has(resource) ? undefined : "offer";
 }
 
-const LOST_SESSION = new Set([
+// What the API answers when somebody else has the call, when the session may no
+// longer change the order, or when the offer or its confirmation is over.
+const ENDING_ERRORS = new Set([
   "VOICE_SESSION_NOT_OWNER",
   "OWNER_CHANGED",
   "HANDOFF_WAIT_ACTIVE",
+  "TOO_LATE_CONNECTING",
+  "GRANT_EXPIRED",
+  "VOICE_GRANT_EXPIRED",
+  "ORDER_VERSION_CHANGED",
+  "PROPOSAL_EXPIRED",
+  "CONFIRMATION_NOT_ARMED",
+  "CONFIRMATION_SOURCE_AMBIGUOUS",
 ]);
+// And when the session changed, or the caller spoke, since it was last read.
+const OUTDATED_ERRORS = new Set([
+  "NEWER_INPUT_PENDING",
+  "VOICE_UNRESOLVED_INPUT",
+  "VOICE_DRAFT_STALE",
+]);
+const errorsIn = (envelope) => [
+  envelope?.error?.code,
+  envelope?.data?.error_code,
+];
+/** Whether only a record that is asked for after this reply can be trusted. */
+export const isOutdated = (envelope) =>
+  errorsIn(envelope).some((code) => OUTDATED_ERRORS.has(code));
 // The states of an operation that nobody has decided yet, and of an order that
 // can no longer be cancelled. A test compares both with the API source.
 const OPEN_OPERATION = ["drafting", "collecting", "qualified"];
 const CLOSED_BOOKING = ["completed", "cancelled"];
+
+/** How much is over. "wait" ends nothing: a later record may be clear again. */
+const LEVELS = ["wait", "readback", "offer", "call"];
+const strongest = (levels) =>
+  LEVELS.findLast((level) => levels.includes(level));
+
+// ---- The API's record of the session ----------------------------------------
+
+// While the assistant itself talks with the caller.
+const AI_DIALOG = [
+  "admitted",
+  "greeting",
+  "collecting",
+  "resolving",
+  "confirming",
+  "committing",
+  "reconciling",
+  "awaiting_dispatch",
+  "reporting",
+];
 // The states of a session that has a readback open.
 const OPEN_CONFIRMATION = ["readback_playing", "awaiting_answer"];
 
-/** Whether a reading tool shows that the order or its operation is settled. */
-function isSettled({ tool, outcome, data }, offer, args) {
-  if (tool === "get_operation_status")
-    return (
-      [args?.operation_ref, data?.operation_ref].includes(offer.operationRef) &&
-      !(outcome === "ok" && OPEN_OPERATION.includes(data.status))
-    );
-  return [data, ...(data?.bookings ?? [])].some(
-    (booking) =>
-      booking?.booking_ref === offer.bookingRef &&
-      CLOSED_BOOKING.includes(booking.status),
+/** Which column changes for no call, compared with the first record of it. */
+const SAME = (value, { first = {} }, column) =>
+  [undefined, value].includes(first[column]) ? undefined : "offer";
+const holds = (isRight, level) => (isRight ? undefined : level);
+
+/**
+ * What each column says about an open offer: undefined when the caller may
+ * still answer it, otherwise what is over. These are the columns that identify
+ * the call, and those that the API reads before it takes a confirmation. A test
+ * goes through every column of the API's record, so a new one is noticed.
+ */
+const SESSION_COLUMNS = {
+  voice_session_id: (id, { sessionId }) => holds(id === sessionId, "offer"),
+  provider_call_id: (id, { channelId }) => holds(id === channelId, "offer"),
+  call_id: SAME,
+  provider_account_id: SAME,
+  line_binding_id: SAME,
+  route_profile_id: SAME,
+  resource_scope_id: (id, { offer }) =>
+    holds(!offer || id === offer.resourceScopeId, "offer"),
+  route_profile_version: (version, { offer }) =>
+    holds(!offer || version === offer.routeProfileVersion, "offer"),
+  dialog_state: (state) =>
+    state === "closed" ? "call" : holds(AI_DIALOG.includes(state), "offer"),
+  conversation_mode: (mode) =>
+    ["closing", "closed"].includes(mode)
+      ? "call"
+      : holds(mode === "active", "offer"),
+  control_owner: (owner) => holds(owner === "ai", "offer"),
+  media_state: (state) =>
+    state === "ended"
+      ? "call"
+      : holds(["connecting", "active"].includes(state), "wait"),
+  lease_epoch: (epoch, { confirmation }) =>
+    holds(!confirmation || epoch === confirmation.leaseEpoch, "readback"),
+  active_confirmation_id: (id, { confirmation }) =>
+    holds(!confirmation || id === confirmation.confirmationId, "readback"),
+  confirmation_state: (state, { confirmation }) =>
+    holds(!confirmation || OPEN_CONFIRMATION.includes(state), "readback"),
+  // The API takes no confirmation while the caller said something that nobody
+  // has judged. `inputSequence` is the last speech that the Worker reported.
+  pending_input: (pending) => holds(pending === false, "wait"),
+  input_epoch: (epoch) => holds(isCount(epoch), "wait"),
+  last_resolved_input_epoch: (epoch, _, __, session) =>
+    holds(epoch === session.input_epoch, "wait"),
+  last_applied_control_sequence: (applied, { inputSequence = 0 }) =>
+    holds(isCount(applied) && applied >= inputSequence, "wait"),
+  commit_status: (status) =>
+    holds(["none", "succeeded", "rejected"].includes(status), "wait"),
+  session_version: (version) => holds(isCount(version), "wait"),
+};
+// The readback is named by these three together, so none of them may be left out.
+const NAMES_THE_READBACK = new Set([
+  "lease_epoch",
+  "active_confirmation_id",
+  "confirmation_state",
+]);
+
+/** The columns of a record that do not hold, each with what is over. */
+export function sessionProblems(session, open) {
+  return Object.entries(SESSION_COLUMNS).flatMap(([column, judge]) => {
+    const value = session[column];
+    const level =
+      value === undefined && !NAMES_THE_READBACK.has(column)
+        ? "wait"
+        : judge(value, open, column, session);
+    return level ? [{ column, level }] : [];
+  });
+}
+const levelOf = (session, open) =>
+  strongest(sessionProblems(session, open).map(({ level }) => level));
+
+// ---- What the replies say ---------------------------------------------------
+
+/**
+ * What a reading tool shows of the order this call may cancel. Null stands for
+ * an order that the API does not let this session see any more.
+ */
+export function shownOrders({ tool, outcome, data }, { bookingRef, args }) {
+  if (!present(bookingRef)) return [];
+  if (tool === "get_booking") {
+    if (![args?.booking_ref, data?.booking_ref].includes(bookingRef)) return [];
+    return [outcome === "ok" && data?.booking_ref === bookingRef ? data : null];
+  }
+  if (tool !== "list_bookings") return [];
+  if (outcome === "needs_identity") return [null];
+  const { bookings } = data ?? {};
+  if (outcome !== "ok" || !Array.isArray(bookings)) return [];
+  const own = bookings.filter((booking) => booking?.booking_ref === bookingRef);
+  // Without a filter the API lists every order that this session may see.
+  const isWhole = ["from", "to", "status", "hint"].every(
+    (filter) => args?.[filter] === undefined,
   );
+  return own.length || !isWhole ? own : [null];
+}
+
+/** What is over once an order looks like this, after it looked like `known`. */
+function endedByOrder(order, known = {}) {
+  if (order === null || order.status === "unknown") return "offer";
+  // Nothing that this call may cancel is left.
+  if (CLOSED_BOOKING.includes(order.status)) return "call";
+  // The API cancels an order only as it was when the offer was made.
+  return ["status", "order_version"].some(
+    (key) =>
+      order[key] !== undefined &&
+      known[key] !== undefined &&
+      order[key] !== known[key],
+  )
+    ? "offer"
+    : undefined;
+}
+
+/** Whether a reply shows that the operation of the offer was decided. */
+const isSettled = ({ tool, outcome, data }, offer, args) =>
+  tool === "get_operation_status" &&
+  present(offer?.operationRef) &&
+  [args?.operation_ref, data?.operation_ref].includes(offer.operationRef) &&
+  !(outcome === "ok" && OPEN_OPERATION.includes(data?.status));
+
+/** The columns that a tool also puts into its own reply. */
+const shownModes = (reply, open) =>
+  ["conversation_mode", "control_owner", "dialog_state", "media_state"].flatMap(
+    (column) =>
+      typeof reply?.[column] === "string"
+        ? [SESSION_COLUMNS[column](reply[column], open)]
+        : [],
+  );
+
+/**
+ * What the reply to a request ends, whatever the request was. `open` is what
+ * the call has open: its `sessionId` and `channelId`, the `first` record of the
+ * session, the `offer` and the `confirmation` of it, the `bookingRef` with the
+ * `order` as it was last shown, and the `args` of the tool that was asked.
+ */
+export function endedByReply(envelope, open = {}) {
+  const { data: result } = envelope ?? {};
+  if (errorsIn(envelope).some((code) => ENDING_ERRORS.has(code)))
+    return "offer";
+  if (!result) return undefined;
+  const level = strongest([
+    // A person is taking the call.
+    result.reservation || result.binding ? "offer" : undefined,
+    isSettled(result, open.offer, open.args) ? "offer" : undefined,
+    ...shownOrders(result, open).map((order) =>
+      endedByOrder(order, open.order),
+    ),
+    ...[result, result.data].flatMap((reply) => shownModes(reply, open)),
+    result.session ? levelOf(result.session, open) : undefined,
+  ]);
+  return level === "wait" ? undefined : level;
 }
 
 /**
- * The same for the reply to a request, whatever the request was. `open` is what
- * the call has open: its `sessionId`, the `offer`, the `confirmation` of it, and
- * the `args` of the tool that was asked. A session record is the API's own word
- * on what may be answered, so it has to name this very confirmation.
+ * The same for a request from before the decision on an offer, whose reply came
+ * after it. A decision itself uses the confirmation up, and changes the order
+ * and its operation, so none of these says that the offer had ended before.
  */
-export function endedByReply({ data: result, error } = {}, open = {}) {
-  if (LOST_SESSION.has(error?.code) || LOST_SESSION.has(result?.error_code))
-    return "offer";
-  // A person is taking the call.
-  if (result?.reservation || result?.binding) return "offer";
-  if (result && open.offer && isSettled(result, open.offer, open.args))
-    return "offer";
-  const session = result?.session;
-  const states = [result, result?.data, session].filter(Boolean);
-  if (
-    states.some(
-      ({
-        conversation_mode: mode,
-        control_owner: owner,
-        dialog_state: state,
-      }) =>
-        ![undefined, "active"].includes(mode) ||
-        ![undefined, "ai"].includes(owner) ||
-        state === "closed",
-    )
-  )
-    return "offer";
-  if (!session) return undefined;
-  if (![undefined, open.sessionId].includes(session.voice_session_id))
-    return "offer";
-  // Without a readback there is nothing to end. A later one needs its own proof.
-  return !open.confirmation || isShownOpen(session, open.confirmation)
-    ? undefined
-    : "readback";
+export function endedUndecided(envelope, open) {
+  const { data: result } = envelope ?? {};
+  if (["accepted", "consumed"].includes(result?.session?.confirmation_state))
+    return undefined;
+  const isHidden = shownOrders(result ?? {}, open).includes(null);
+  return endedByReply(envelope, {
+    ...open,
+    offer: { ...open.offer, operationRef: undefined },
+    bookingRef: isHidden ? open.bookingRef : undefined,
+  });
 }
-
-/** Whether a session record of the API shows this confirmation as the open one. */
-export const isShownOpen = (session, { confirmationId, leaseEpoch }) =>
-  session?.active_confirmation_id === confirmationId &&
-  session?.lease_epoch === leaseEpoch &&
-  OPEN_CONFIRMATION.includes(session?.confirmation_state);
 
 // ---- Who asks, and which answer is passed on --------------------------------
 
-const present = (value) => typeof value === "string" && value !== "";
+// The contract of a tool request. A test compares both tables with it, field by
+// field. The API refuses a request that does not keep it, so a reply to one
+// proves nothing.
+const isText = (limit) => (value) =>
+  typeof value === "string" &&
+  value.trim() !== "" &&
+  value.trim().length <= limit;
+const isRef = isText(160);
+const isPositive = (value) => isCount(value) && value > 0;
+const optional = (check) => (value) => value === undefined || check(value);
+const hasExactly = (fields) => (value) =>
+  value !== null &&
+  typeof value === "object" &&
+  Object.keys(value).every((key) => Object.hasOwn(fields, key)) &&
+  Object.entries(fields).every(([key, check]) => check(value[key]));
+const UTTERANCE = {
+  requestId: (value) =>
+    typeof value === "string" &&
+    /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(value),
+  providerResponseId: isRef,
+  providerItemId: isRef,
+  providerCallId: isRef,
+  sourceUtteranceRef: isRef,
+  callerLegId: isRef,
+  confirmationId: isRef,
+  startedAfterPlaybackSeq: isPositive,
+  playbackGeneration: isCount,
+  echoFiltered: (value) => typeof value === "boolean",
+};
+const isTrustedContext = hasExactly({
+  voiceSessionId: isRef,
+  resourceScopeId: isRef,
+  routeProfileVersion: isCount,
+  principalGrantRef: optional(isRef),
+  controlOwner: (value) => ["ai", "coordinator", "human"].includes(value),
+  leaseEpoch: isCount,
+  sessionVersion: isPositive,
+  providerConnectionGeneration: isCount,
+  providerResponseId: isRef,
+  providerCallId: isRef,
+  executionRef: isRef,
+  sourceUtteranceRefs: (value) =>
+    Array.isArray(value) && value.length <= 64 && value.every(isRef),
+  confirmationUtterance: optional(hasExactly(UTTERANCE)),
+  inputEpoch: isCount,
+  lastProcessedInputSequence: isCount,
+  confirmationEvidenceRef: optional(isRef),
+});
+
+// The three requests that lead to a cancellation, and what each may ask for.
+const ARGS = {
+  prepare_booking_cancellation: {
+    booking_ref: isRef,
+    task_ref: optional(isRef),
+    reason: optional(isText(600)),
+  },
+  present_confirmation: { proposal_ref: isRef },
+  respond_to_confirmation: {
+    proposal_ref: isRef,
+    decision: (value) =>
+      ["confirm", "correct", "reject", "unclear"].includes(value),
+  },
+};
+
+/** Whether this is one of them, and asks for nothing beside it. */
+export const isOfferRequest = (body) => {
+  const name = body?.toolCall?.name;
+  return (
+    Object.hasOwn(ARGS, name) &&
+    hasExactly({
+      toolCall: hasExactly({
+        name: present,
+        args: hasExactly(ARGS[name]),
+      }),
+      trustedContext: isTrustedContext,
+      deadlineMs: optional((value) => isPositive(value) && value <= 30_000),
+    })(body)
+  );
+};
 
 /**
  * For whom one tool request speaks, as one value to compare, or undefined when
- * it does not say. An offer, its readback and the decision on it have to come
- * from the same scope, route, lease and provider connection. The session itself
- * is compared on its own.
+ * the assistant did not ask as the contract says. An offer, its readback and
+ * the decision on it have to come from the same scope, route, lease and
+ * provider connection. The session itself is compared on its own.
  */
-export function authorityOf({
-  resourceScopeId,
-  routeProfileVersion,
-  controlOwner,
-  leaseEpoch,
-  providerConnectionGeneration,
-} = {}) {
-  return present(resourceScopeId) &&
-    controlOwner === "ai" &&
-    [routeProfileVersion, leaseEpoch, providerConnectionGeneration].every(
-      Number.isSafeInteger,
-    )
-    ? JSON.stringify([
-        resourceScopeId,
-        routeProfileVersion,
-        leaseEpoch,
-        providerConnectionGeneration,
-      ])
-    : undefined;
+export function authorityOf(context) {
+  if (!isTrustedContext(context) || context.controlOwner !== "ai")
+    return undefined;
+  const { resourceScopeId, routeProfileVersion } = context;
+  const { leaseEpoch, providerConnectionGeneration } = context;
+  return JSON.stringify([
+    resourceScopeId,
+    routeProfileVersion,
+    leaseEpoch,
+    providerConnectionGeneration,
+  ]);
 }
 
 /**
@@ -297,24 +534,15 @@ export function authorityOf({
  * would not take it as one: exactly one utterance of this caller, without echo,
  * passed on by this very tool call. Which readback it answers is in the result.
  */
-export function answerOf({
-  voiceSessionId,
-  providerCallId,
-  providerResponseId,
-  sourceUtteranceRefs,
-  confirmationUtterance: heard,
-} = {}) {
-  return heard?.echoFiltered === true &&
-    [
-      heard.confirmationId,
-      heard.sourceUtteranceRef,
-      heard.providerCallId,
-      heard.providerResponseId,
-    ].every(present) &&
-    heard.callerLegId === voiceSessionId &&
-    heard.providerCallId === providerCallId &&
-    heard.providerResponseId === providerResponseId &&
-    isDeepStrictEqual(sourceUtteranceRefs, [heard.sourceUtteranceRef])
+export function answerOf(context) {
+  const heard = context?.confirmationUtterance;
+  return heard !== undefined &&
+    isTrustedContext(context) &&
+    heard.echoFiltered &&
+    heard.callerLegId === context.voiceSessionId &&
+    heard.providerCallId === context.providerCallId &&
+    heard.providerResponseId === context.providerResponseId &&
+    isDeepStrictEqual(context.sourceUtteranceRefs, [heard.sourceUtteranceRef])
     ? {
         confirmationId: heard.confirmationId,
         utteranceRef: heard.sourceUtteranceRef,
@@ -448,17 +676,23 @@ export function scenarioFindings({ row, callIdHash, run, recorded, accepted }) {
   const heard = accepted.filter(isClip);
   if (Math.max(sent.length, recorded.filter(isClip).length) > parts.length)
     reasons.push("scenario_repeated_clip");
-  if (
-    sent.some(
-      (command, i) =>
-        // These calls have clips only. Nothing else may have been sent.
-        command.type !== "play" ||
-        command.case_id !== row.case_id ||
-        command.callIdHash !== callIdHash ||
-        command.sessionIdHash !== sessionIdHash ||
-        (parts[i] && !isRegisteredMedia(row.case_id, parts[i], command.media)),
-    )
-  )
+  // These calls have clips only, and each command is a clip and nothing else.
+  const isClipOf = (part, command) =>
+    present(command.playbackIdHash) &&
+    Number.isSafeInteger(command.playbackGeneration) &&
+    Number.isSafeInteger(command.atMs) &&
+    isDeepStrictEqual(command, {
+      type: "play",
+      case_id: row.case_id,
+      callIdHash,
+      sessionIdHash,
+      playbackIdHash: command.playbackIdHash,
+      playbackGeneration: command.playbackGeneration,
+      atMs: command.atMs,
+      media: command.media,
+    }) &&
+    (!part || isRegisteredMedia(row.case_id, part, command.media));
+  if (!sent.every((command, i) => isClipOf(parts[i], command)))
     reasons.push("scenario_other_clip");
   const wentOut = (i) =>
     sent[i] !== undefined &&
@@ -570,6 +804,24 @@ export function scenarioFindings({ row, callIdHash, run, recorded, accepted }) {
     isDisturbed(shown, "readback")
   )
     reasons.push("scenario_answer_without_readback");
+  // What ended the offer between the answer and the request to decide on it.
+  // The API would have refused that request, whatever a reply says.
+  const asked = recorded.findIndex(
+    (event) => isChange(event) && event.type === "tool_call_started",
+  );
+  const isWithdrawal = (event, at) =>
+    event.type === OFFER_WITHDRAWN
+      ? event.proposalIdHash === offer?.proposalIdHash &&
+        (event.confirmationIdHash === undefined
+          ? at > recorded.indexOf(offer)
+          : event.confirmationIdHash === offer.confirmationIdHash)
+      : event.type === "tool_call_started" &&
+        event.atMs >= answer.atMs &&
+        (asked < 0 || at < asked) &&
+        // An answer that was not understood may be passed on once more.
+        event.confirmationDecision !== "unclear" &&
+        endedByTool(event.name) !== undefined;
+  if (recorded.some(isWithdrawal)) reasons.push("scenario_offer_withdrawn");
 
   const expected = {
     ...offer,

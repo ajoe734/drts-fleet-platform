@@ -3974,9 +3974,14 @@ export function verifyScenarioRun({
   scenarioRun = null,
   requireCleanTeardown = false,
 } = {}) {
+  // Whichever of them played the clips, nothing may be slipped in through it.
+  const runs = [...new Set([executionResult, scenarioRun])].filter(Boolean);
   const injection = detectForbiddenInjections({
-    events: executionInjectionEvidence(events, executionResult),
-    commands: executionResult?.commands ?? [],
+    events: [
+      ...(events ?? []),
+      ...runs.flatMap((run) => executionInjectionEvidence([], run)),
+    ],
+    commands: runs.flatMap(({ commands }) => commands ?? []),
     sideEffects: confirmation?.sideEffects ?? null,
   });
 
