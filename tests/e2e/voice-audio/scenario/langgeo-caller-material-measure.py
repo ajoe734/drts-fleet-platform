@@ -21,6 +21,23 @@ def check_space():
         raise SystemExit("less than 20 GiB free")
 
 
+def synthesis_options(options, plan, work):
+    """Run the recorded relative command without writing to the shared model."""
+    if "lexicon" not in plan:
+        return options
+    record = plan["record"]
+    folder = work / record["attempt_id"]
+    folder.mkdir()
+    for asset in ("model.onnx", "voices.bin", "tokens.txt", "espeak-ng-data",
+                  "lexicon-us-en.txt", "lexicon-zh.txt"):
+        (folder / asset).symlink_to(options.kokoro / asset)
+    [(name, digest)] = record["synthesis"]["lexicon_files"].items()
+    path = folder / name
+    path.write_bytes(plan["lexicon"].encode("utf-8"))
+    speech.pin(path, digest)
+    return argparse.Namespace(**{**vars(options), "kokoro": folder})
+
+
 def render(options, plan, work, engines, commit):
     check_space()
     record = plan["record"]
@@ -37,7 +54,8 @@ def render(options, plan, work, engines, commit):
             raise SystemExit(f"take_already_exists: {name}")
         for file, digest in record["synthesis"].get("rule_files", {}).items():
             speech.pin(options.kokoro / file, digest)
-        speech.synthesise(options, {**record, "script": plan["script"]}, work / wav.name)
+        speech.synthesise(synthesis_options(options, plan, work),
+                          {**record, "script": plan["script"]}, work / wav.name)
         # An interrupted attempt must never overwrite an earlier original.
         with wav.open("xb") as target:
             target.write((work / wav.name).read_bytes())

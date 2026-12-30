@@ -139,6 +139,13 @@ export function sourceRows(cases = fixtures) {
 
 const rows = sourceRows();
 const criteria = readCriteria();
+// Local extension of the default voice settings. The shared corpus only
+// approves its own G09 lexicon, so keep this one out of the seed registry.
+criteria.recipes.tongyice = criteria.recipes.registered;
+const lexiconName = "zh-tw-tongyice.txt";
+const lexiconText = "同一側 ㄊ 中 2 ㄧ 2 ㄘ ㄜ 4\n";
+const lexiconHash =
+  "77fa687c5cde8a480ed7deb01895f82e900bb6bc41d306503ab3f6cbcf62f6cd";
 // normalize() caches by rules identity while readCriteria checks its own
 // scripts. Use a fresh key for the additional OpenCC t2s character pairs.
 criteria.rules = {
@@ -170,6 +177,17 @@ export function planAttempt(attempt) {
     "attempt_invalid",
   );
   const spec = describeAttempt(criteria, turn_id, recipe, voice);
+  if (recipe === "tongyice") {
+    assert.ok(turn_id === "utt_g02_02" && voice === 68, "lexicon_not_approved");
+    assert.equal(sha256(lexiconText), lexiconHash, "lexicon_mismatch");
+    const base = "--kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt";
+    assert.ok(spec.synthesis.command.includes(base + " "), "lexicon_order");
+    spec.synthesis.command = spec.synthesis.command.replace(
+      base,
+      base + "," + lexiconName,
+    );
+    spec.synthesis.lexicon_files = { [lexiconName]: lexiconHash };
+  }
   const { script, original_sha256, step } = rows.find(
     (row) => row.turn_id === turn_id,
   );
@@ -179,6 +197,7 @@ export function planAttempt(attempt) {
   );
   return {
     turn: structuredClone(turn),
+    ...(recipe === "tongyice" ? { lexicon: lexiconText } : {}),
     script,
     original_sha256,
     step,
@@ -203,7 +222,19 @@ export function scoreTake(record) {
   const { turn_id, recipe, voice, take } = record;
   assert.ok(Number.isSafeInteger(take), "take_invalid");
   const plan = planAttempt([turn_id, recipe, voice, take].join(":"));
-  const result = judgeRecord(criteria, record);
+  // Verify the entire extended command and digest before asking the shared
+  // judge to check the base settings and the unchanged observations.
+  let input = record;
+  if (plan.lexicon) {
+    assert.deepEqual(
+      record.synthesis,
+      plan.record.synthesis,
+      "synthesis_mismatch",
+    );
+    const { synthesis } = describeAttempt(criteria, turn_id, recipe, voice);
+    input = { ...record, synthesis };
+  }
+  const result = judgeRecord(criteria, input);
   assert.equal(record.attempt_id, plan.record.attempt_id, "attempt_mismatch");
   assert.ok(result.complete, "incomplete_measurement");
   const faithful = Object.values(result.engines).every(
@@ -212,6 +243,7 @@ export function scoreTake(record) {
   const { eligible, ...details } = result;
   return {
     ...details,
+    synthesis: record.synthesis,
     meets_term_threshold: eligible,
     faithful: eligible && faithful,
     command_supported: supportedCommand.test(record.synthesis.command),
