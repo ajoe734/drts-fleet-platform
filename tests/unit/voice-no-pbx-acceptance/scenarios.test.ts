@@ -313,7 +313,10 @@ describe("no PBX scenario additions — D1 contract only", () => {
           )
         ) {
           const s = sessions.get(String(values[0]));
-          return sqlResult("SELECT", s ? [{ voice_session_id: s.voice_session_id }] : []);
+          return sqlResult(
+            "SELECT",
+            s ? [{ voice_session_id: s.voice_session_id }] : [],
+          );
         }
         if (
           sql.includes("FROM voice.session WHERE voice_session_id = $1") &&
@@ -409,7 +412,9 @@ describe("no PBX scenario additions — D1 contract only", () => {
           sql.includes("UPDATE voice.confirmation") &&
           sql.includes("SET state = 'consumed'")
         ) {
-          const c = confirmations.find((row) => row.confirmation_id === values[0]);
+          const c = confirmations.find(
+            (row) => row.confirmation_id === values[0],
+          );
           if (c) {
             c.state = "consumed";
             c.decision = "confirm";
@@ -436,7 +441,9 @@ describe("no PBX scenario additions — D1 contract only", () => {
         }
         if (
           sql.includes("FROM voice.confirmation") &&
-          sql.includes("state IN ('readback_playing', 'awaiting_answer', 'accepted')")
+          sql.includes(
+            "state IN ('readback_playing', 'awaiting_answer', 'accepted')",
+          )
         ) {
           const active = confirmations
             .filter(
@@ -469,6 +476,20 @@ describe("no PBX scenario additions — D1 contract only", () => {
           }
           return sqlResult("UPDATE", []);
         }
+        if (sql.includes("FROM voice.line_binding")) {
+          return sqlResult("SELECT", [
+            {
+              line_binding_id: String(values[0] ?? "fixture-line"),
+              dnis: "0255501001",
+              brand_id: "brand-fixture",
+            },
+          ]);
+        }
+        if (sql.includes("FROM admin.feature_flags")) {
+          return sql.includes("ANY($1")
+            ? sqlResult("SELECT", [])
+            : sqlResult("SELECT", [{ enabled: false }]);
+        }
         return sqlResult("SELECT", []);
       },
       release: () => {},
@@ -489,7 +510,8 @@ describe("no PBX scenario additions — D1 contract only", () => {
       trustedContext: context(sessionB).trusted,
     });
     expect(presented.ok).toBe(true);
-    if (!presented.ok) throw new Error("expected presentProposalConfirmation to succeed");
+    if (!presented.ok)
+      throw new Error("expected presentProposalConfirmation to succeed");
     expect(
       await service.markProposalReadbackCompleted({
         voiceSessionId: sessionB!,

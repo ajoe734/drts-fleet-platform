@@ -103,6 +103,9 @@ export interface GetAuthProvidersQuery {}
 
 export interface AuthProvidersResponse {
   providers: AuthProvider[];
+  /** Native app login callbacks that every listed Google, Facebook and LINE
+   * login accepts. Older API versions do not report it. */
+  nativeCallbackUris?: string[];
 }
 
 export interface RefreshSessionCommand {

@@ -337,15 +337,15 @@ export async function runHarness({
     return result();
   }
 
-  async function call(step, stepId) {
+  async function call(step, stepId, limitMs = timeouts.callMs) {
     const controller = new AbortController();
-    const deadlineMs = scheduler.now() + timeouts.callMs;
+    const deadlineMs = scheduler.now() + limitMs;
     const work = (async () =>
       driveCall({
         runId,
         candidateSha,
         profile,
-        step,
+        ...(step ? { step } : { scenarioId: stepId }),
         resources: lifecycle.resources,
         signal: controller.signal,
         now: () => scheduler.now(),
@@ -366,7 +366,7 @@ export async function runHarness({
     try {
       outcome = await within(
         Promise.race([work, cancelled]),
-        timeouts.callMs,
+        limitMs,
         scheduler,
       );
     } finally {
@@ -407,6 +407,7 @@ export async function runHarness({
   }
 
   try {
+    const callBudgetEnd = scheduler.now() + steps.length * timeouts.callMs;
     for (const [index, row] of steps.entries()) {
       if (cancellation.cancelled)
         fail("call", cancellation.reason, { stepId: row.id });
@@ -422,6 +423,47 @@ export async function runHarness({
       Object.assign(row, { status, reason });
       if (status === "failed") fail("call", reason, { stepId: row.id, error });
     }
+    // Supplement the ten unchanged verdicts only on the pinned, zero-cost
+    // media profile. Use the unused part of the existing ten-call budget.
+    if (
+      !firstFailure &&
+      profile === "media_only_deterministic" &&
+      approvedScope.costCeilingUsdMicros === 0 &&
+      typeof lifecycle.resources.get("provider")?.triggerScenario ===
+        "function" &&
+      steps.slice(0, 3).every((row) => row.status === "passed") &&
+      steps
+        .slice(3)
+        .every(
+          (row) =>
+            row.status === "blocked" && row.reason === "live_not_authorized",
+        )
+    ) {
+      const { triggerRows } = await import("../scenario/audio-triggers.mjs");
+      for (const { id } of triggerRows()) {
+        const left = callBudgetEnd - scheduler.now();
+        if (cancellation.cancelled || left <= 0) {
+          fail(
+            "call",
+            cancellation.cancelled
+              ? cancellation.reason
+              : "call_deadline_elapsed",
+            { stepId: id },
+          );
+          break;
+        }
+        const result = await call(null, id, Math.min(left, timeouts.callMs));
+        if (result.status !== "not_run") {
+          fail("call", result.reason ?? "invalid_diagnostic_result", {
+            stepId: id,
+            error: result.error,
+          });
+          break;
+        }
+      }
+    }
+  } catch (error) {
+    fail("call", "trigger_setup_failed", { error });
   } finally {
     cleanup = await lifecycle.dispose();
   }

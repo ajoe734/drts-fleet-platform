@@ -46,6 +46,8 @@ const en: Dict = {
   "login.subtitle":
     "Use the Google account your fleet invited. Your drivers, vehicles, trips and statements appear after sign-in.",
   "login.google": "Sign in with Google",
+  "login.retryInvitation": "Choose a Google account again",
+  "login.regular": "Already accepted? Use regular sign-in",
   "login.error.title": "Sign-in did not complete.",
   "login.sessionExpired":
     "Your sign-in has expired or is no longer valid. Sign in again to continue.",
@@ -285,7 +287,7 @@ const en: Dict = {
   "referral.nav.statements": "Statements",
 
   "dashboard.title": "Fleet Operations Overview",
-  "dashboard.subtitle": "Metro Fleet · Jun 2026 · METRO_FLEET",
+  "dashboard.subtitle": "Fleet {fleetPartnerId} · Period: {period}",
   "dashboard.recruit": "Recruit drivers",
   "dashboard.attention": "Needs your attention",
   "dashboard.attentionSub":
@@ -641,11 +643,18 @@ const en: Dict = {
   "service.airport": "Airport transfer",
   "service.insurance": "Insurance replacement",
   "service.travel": "Travel partner",
+  "service.taxiReservation": "Taxi reservation",
+  "service.enterpriseDispatch": "Enterprise dispatch",
+  "service.creditCardAirportTransfer": "Credit card airport transfer",
+  "service.insuranceReplacementVehicle": "Insurance replacement vehicle",
+  "service.travelAgencyTransfer": "Travel agency transfer",
+  "service.thirdPartyForwardedOrder": "Third-party forwarded order",
 
   "table.driver": "Driver",
   "table.status": "Status",
   "table.serviceEligibility": "Service eligibility",
   "table.vehicleEligibility": "Vehicle eligibility",
+  "table.noData": "No data",
   "table.trips30d": "Trips (30d)",
   "table.rating": "Rating",
   "table.plate": "Plate",
@@ -1025,7 +1034,7 @@ const en: Dict = {
   // ── Fleet staff invitation acceptance (FLEET-ONB-008) ──
   "invite.title": "Accept Fleet Staff Invitation",
   "invite.description":
-    "Your fleet invited you to the Fleet Partner Portal. Bind your Google account, or set a password below.",
+    "Choose the Google account that received the invitation or set a fleet password below. Each invitation can be used only once.",
   "invite.cta": "Accept invitation with Google",
   "invite.invalidLink":
     "This invitation link is invalid or missing. Please check with your fleet administrator.",
@@ -1059,6 +1068,8 @@ const zh: Dict = {
   "login.subtitle":
     "請使用車行邀請的 Google 帳號登入。登入後才會顯示司機、車輛、趟次與對帳單。",
   "login.google": "使用 Google 登入",
+  "login.retryInvitation": "重新選擇 Google 帳號",
+  "login.regular": "已接受邀請？改用一般登入",
   "login.error.title": "登入沒有完成。",
   "login.sessionExpired": "登入已失效，請重新登入後繼續。",
   "login.securityNote":
@@ -1293,7 +1304,7 @@ const zh: Dict = {
   "error.unknown": "unknown",
 
   "dashboard.title": "車行營運總覽",
-  "dashboard.subtitle": "大都會車隊 · 2026 年 6 月 · METRO_FLEET",
+  "dashboard.subtitle": "車行 {fleetPartnerId} · 期別: {period}",
   "dashboard.recruit": "招募司機",
   "dashboard.attention": "需要您處理",
   "dashboard.attentionSub": "文件缺件 → 品質責任 → 訓練落後",
@@ -1605,10 +1616,17 @@ const zh: Dict = {
   "service.airport": "機場接送",
   "service.insurance": "保險代步",
   "service.travel": "旅行社接送",
+  "service.taxiReservation": "計程車預約",
+  "service.enterpriseDispatch": "企業派車",
+  "service.creditCardAirportTransfer": "信用卡機場接送",
+  "service.insuranceReplacementVehicle": "保險代步車",
+  "service.travelAgencyTransfer": "旅行社旅客接送",
+  "service.thirdPartyForwardedOrder": "第三方平台轉派單",
   "table.driver": "司機",
   "table.status": "狀態",
   "table.serviceEligibility": "可接服務",
   "table.vehicleEligibility": "可接服務",
+  "table.noData": "無資料",
   "table.trips30d": "30 天趟次",
   "table.rating": "評分",
   "table.plate": "車牌",
@@ -1958,7 +1976,7 @@ const zh: Dict = {
   // ── 車行人員接受邀請（FLEET-ONB-008） ──
   "invite.title": "接受車行人員邀請",
   "invite.description":
-    "您的車行邀請您加入車行夥伴入口。您可以綁定 Google 帳號，或於下方設定密碼。",
+    "請選擇收到邀請信的 Google 帳號，或在下方設定車行密碼。每份邀請只能使用一次。",
   "invite.cta": "以 Google 帳號接受邀請",
   "invite.invalidLink": "邀請連結無效或缺少參數，請向車行管理者確認。",
   "invite.passwordSectionTitle": "或設定密碼",

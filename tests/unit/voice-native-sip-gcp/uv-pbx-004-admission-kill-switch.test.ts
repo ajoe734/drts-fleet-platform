@@ -328,20 +328,23 @@ describe("UV-PBX-004 shared admission stop", () => {
   );
 
   it.each(["global", "brand", "line"] as const)(
-    "retains the local %s stop even with an authorized shared no-stop",
+    "blocks admission via durable %s kill switch even across separate replica instances",
     async (scope) => {
       const h = harness();
+      const writer = h.createReplica();
       const replica = h.createReplica();
-      replica.policy.activateKillSwitch({
+      const tx = { query: h.query } as unknown as VoiceQueryExecutor;
+      await writer.policy.setKillSwitchDurable(tx, {
         scope,
         scopeId:
           scope === "global"
-            ? "all"
+            ? undefined
             : scope === "brand"
               ? binding.brandId
               : binding.lineBindingId,
+        active: true,
         reason: "fixture-stop",
-        activatedBy: "fixture-operator",
+        actorId: "fixture-operator",
       });
       await expect(
         replica.service.admitCall(identity, call("local-stop")),
@@ -365,11 +368,6 @@ describe("UV-PBX-004 shared admission stop", () => {
       h.authority.failing = !stopped;
       h.query.mockClear();
       const second = h.createReplica();
-      second.policy.activateKillSwitch({
-        scope: "global",
-        reason: "stop new only",
-        activatedBy: "fixture-operator",
-      });
       const replay = await second.service.admitCall(identity, call("existing"));
       expect(replay.sessionId).toBe(admitted.sessionId);
       expect(h.mutations.length).toBe(before);
@@ -518,18 +516,26 @@ describe("UV-PBX-004 shared admission stop", () => {
       .mockImplementation(() => true);
     const h = harness();
     const replica = h.createReplica();
+    const tx = { query: h.query } as unknown as VoiceQueryExecutor;
     const assertedCallerPhone = "+12025550123";
     const admitted = await replica.service.admitCall(identity, {
       ...call("sensitive-call-id"),
       assertedCallerPhone,
     });
-    replica.policy.activateKillSwitch({
+    await replica.policy.setKillSwitchDurable(tx, {
       scope: "line",
       scopeId: "sensitive-line-id",
+      active: true,
       reason: "sensitive-stop-reason",
-      activatedBy: "fixture-operator",
+      actorId: "fixture-operator",
     });
-    replica.policy.deactivateKillSwitch("line", "sensitive-line-id");
+    await replica.policy.setKillSwitchDurable(tx, {
+      scope: "line",
+      scopeId: "sensitive-line-id",
+      active: false,
+      reason: "sensitive-clear-reason",
+      actorId: "fixture-operator",
+    });
     const logs = JSON.stringify([log.mock.calls, warn.mock.calls]);
     expect(logs.includes(assertedCallerPhone)).toBe(false);
     expect(JSON.stringify(admitted).includes(assertedCallerPhone)).toBe(false);
@@ -578,13 +584,17 @@ describe("UV-PBX-004 shared admission stop", () => {
       });
 
       await expect(
+        writer.service.admitCall(identity, call(`writer-${scope}-denied`)),
+      ).rejects.toMatchObject({ code: "VOICE_PBX_ADMISSION_STOPPED" });
+      await expect(
         reader.service.admitCall(identity, call(`durable-${scope}-denied`)),
       ).rejects.toMatchObject({ code: "VOICE_PBX_ADMISSION_STOPPED" });
       expect(reader.issue).not.toHaveBeenCalled();
       expect(h.sessions.size).toBe(0);
       expect(h.mutations).toEqual([]);
 
-      await writer.policy.setKillSwitchDurable(tx, {
+      // Cleared by a DIFFERENT replica (reader) -> original writer recovers immediately without restart
+      await reader.policy.setKillSwitchDurable(tx, {
         scope,
         scopeId,
         active: false,
@@ -593,7 +603,7 @@ describe("UV-PBX-004 shared admission stop", () => {
       });
 
       await expect(
-        reader.service.admitCall(identity, call(`durable-${scope}-allowed`)),
+        writer.service.admitCall(identity, call(`durable-${scope}-allowed`)),
       ).resolves.toMatchObject({ brandId: binding.brandId });
       expect(h.sessions.size).toBe(1);
     },
@@ -663,25 +673,94 @@ describe("UV-PBX-004-BOOKING-COMMAND-STOP shared command-mutation stop", () => {
     },
   );
 
-  it.each(["global", "brand"] as const)(
-    "retains the local %s kill switch even with an authorized shared no-stop",
+  it.each(["global", "brand", "line"] as const)(
+    "activates durable %s stop on replica A and immediately recovers after replica B clears it",
     async (scope) => {
       const h = harness();
-      const policy = new VoicePolicyService();
+      const replicaA = new VoicePolicyService();
+      const replicaB = new VoicePolicyService();
       const tx = { query: h.query } as unknown as VoiceQueryExecutor;
       await h.flags.updateFlag(flagKey, false);
-      policy.activateKillSwitch({
+      const scopeId =
+        scope === "global"
+          ? undefined
+          : scope === "brand"
+            ? binding.brandId
+            : binding.lineBindingId;
+      await replicaA.setKillSwitchDurable(tx, {
         scope,
-        scopeId: scope === "global" ? "all" : binding.brandId,
+        scopeId,
+        active: true,
         reason: "fixture-stop",
-        activatedBy: "fixture-operator",
+        actorId: "fixture-operator",
       });
       await expect(
-        policy.assertCommandMutationAllowed(tx, { brandId: binding.brandId }),
+        replicaA.assertCommandMutationAllowed(tx, {
+          brandId: binding.brandId,
+          lineId: binding.lineBindingId,
+          dnis: binding.dnis,
+        }),
       ).rejects.toMatchObject({ code: "VOICE_COMMAND_MUTATION_STOPPED" });
+      await replicaB.setKillSwitchDurable(tx, {
+        scope,
+        scopeId,
+        active: false,
+        reason: "fixture-clear",
+        actorId: "fixture-operator",
+      });
+      await expect(
+        replicaA.assertCommandMutationAllowed(tx, {
+          brandId: binding.brandId,
+          lineId: binding.lineBindingId,
+          dnis: binding.dnis,
+        }),
+      ).resolves.toBeUndefined();
       expect(h.mutations).toEqual([]);
     },
   );
+
+  it("blocks command mutations when line kill switch is set by DNIS and leaves other lines unaffected", async () => {
+    const h = harness();
+    const replicaA = new VoicePolicyService();
+    const replicaB = new VoicePolicyService();
+    const tx = { query: h.query } as unknown as VoiceQueryExecutor;
+    await h.flags.updateFlag(flagKey, false);
+    await replicaA.setKillSwitchDurable(tx, {
+      scope: "line",
+      scopeId: binding.dnis,
+      active: true,
+      reason: "fixture-dnis-stop",
+      actorId: "fixture-operator",
+    });
+    await expect(
+      replicaA.assertCommandMutationAllowed(tx, {
+        brandId: binding.brandId,
+        lineId: binding.lineBindingId,
+        dnis: binding.dnis,
+      }),
+    ).rejects.toMatchObject({ code: "VOICE_COMMAND_MUTATION_STOPPED" });
+    await expect(
+      replicaA.assertCommandMutationAllowed(tx, {
+        brandId: binding.brandId,
+        lineId: "other-line-id",
+        dnis: "0299990000",
+      }),
+    ).resolves.toBeUndefined();
+    await replicaB.setKillSwitchDurable(tx, {
+      scope: "line",
+      scopeId: binding.dnis,
+      active: false,
+      reason: "fixture-dnis-clear",
+      actorId: "fixture-operator",
+    });
+    await expect(
+      replicaA.assertCommandMutationAllowed(tx, {
+        brandId: binding.brandId,
+        lineId: binding.lineBindingId,
+        dnis: binding.dnis,
+      }),
+    ).resolves.toBeUndefined();
+  });
 
   it("enforces durable brand kill-switch deny, revocation, and fail-closed read on command mutations", async () => {
     const h = harness();

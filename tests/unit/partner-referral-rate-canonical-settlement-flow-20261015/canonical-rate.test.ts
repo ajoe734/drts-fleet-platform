@@ -667,6 +667,40 @@ describe("canonical referral history, callers and original boundaries", () => {
     expect(zero.totals.shareTotal.amountMinor).toBe(0);
   });
 
+  it("a warm portal reads the newly published program on its first statement and export", async () => {
+    const writer = await setup();
+    const reader = await setup(writer.db);
+    const exporter = await setup(writer.db);
+    const previousSession = await setup(writer.db);
+    await previousSession.service.onModuleInit();
+    await reader.service.onModuleInit();
+    await exporter.service.onModuleInit();
+    const slug = command.partnerEntrySlug;
+    const prior = reader.service.getPartnerEntry(slug);
+    const published = (
+      await writer.controller.updatePlatformPartnerEntry(slug, {
+        programId: "current-program",
+        entryPath: "/embed/current-program",
+      })
+    ).data;
+    expect(published.programId).not.toBe(prior.programId);
+    await writer.controller.upsertReferralRevenueShareRule(command);
+    await expect(
+      previousSession.controller.getPartnerReferralStatement(
+        partnerIdentity(prior),
+        "2026-06",
+      ),
+    ).rejects.toMatchObject({ code: "PARTNER_SCOPE_MISMATCH", status: 403 });
+    const identity = partnerIdentity(published);
+    const statement = (
+      await reader.controller.getPartnerReferralStatement(identity, "2026-06")
+    ).data;
+    expect(statement.totals.shareTotal.amountMinor).toBe(30000);
+    const csv = await csvBytes(exporter.controller, identity);
+    expect(csv.toString("utf8")).toContain('"percent","20"');
+    expect(csv.toString("utf8")).toContain(statement.artifactRef.manifestHash);
+  });
+
   it("actual portal controller/client mappers and drained CSV agree with the configured canonical rate", async () => {
     const { controller, db } = await setup();
     await controller.upsertReferralRevenueShareRule(command);

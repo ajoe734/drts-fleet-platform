@@ -19,8 +19,10 @@ import { ServiceAreaService } from "../service-area/service-area.service";
 import { ServiceProductService } from "../service-product/service-product.service";
 import { validateBookingRequirements } from "../vehicle-eligibility/booking-requirements";
 import {
+  scopeOwnerOf,
   VoiceBookingRepository,
   type VoiceQueryExecutor,
+  type VoiceScopeOwner,
 } from "./voice-booking.repository";
 
 export interface QualifyVoiceBookingCommand {
@@ -57,7 +59,17 @@ export interface QualifyResolvedVoiceBookingCommand {
     "policyVersion" | "validationReference"
   >;
   productPreference?: string | null;
+  /** Set only from the order read by the change handler, never from tool arguments. */
+  committedStops?: { pickup: boolean; dropoff: boolean; hadArea: boolean };
   expectedScope?: { resourceScopeId: string; scopeVersion: number };
+}
+
+export interface QualifiedVoiceBooking {
+  bookingRequirements: BookingRequirements;
+  bookingQualification: BookingQualification;
+  /** Whom the scope belonged to at qualification. The scope can be given to
+   * others without a new `scopeVersion`, so the draft has to keep this. */
+  scopeOwner: VoiceScopeOwner;
 }
 
 /** Domain preparation only. The receipt/confirmation writer consumes this
@@ -75,10 +87,7 @@ export class VoiceBookingDraftService {
   async qualify(
     voiceSessionId: string,
     command: QualifyVoiceBookingCommand,
-  ): Promise<{
-    bookingRequirements: BookingRequirements;
-    bookingQualification: BookingQualification;
-  }> {
+  ): Promise<QualifiedVoiceBooking> {
     const pickup = await this.locations.resolve(command.pickup);
     const dropoff = await this.locations.resolve(command.dropoff);
     return this.qualifyResolved(voiceSessionId, {
@@ -108,10 +117,24 @@ export class VoiceBookingDraftService {
     voiceSessionId: string,
     command: QualifyResolvedVoiceBookingCommand,
     executor?: VoiceQueryExecutor,
-  ): Promise<{
-    bookingRequirements: BookingRequirements;
-    bookingQualification: BookingQualification;
-  }> {
+  ): Promise<QualifiedVoiceBooking> {
+    return this.evaluateResolved(voiceSessionId, command, executor);
+  }
+
+  /** Preview has no commit authority. Discard its result and evaluate again
+   * against the locked session when the caller confirms. */
+  async previewChange(
+    voiceSessionId: string,
+    command: QualifyResolvedVoiceBookingCommand,
+  ): Promise<void> {
+    await this.evaluateResolved(voiceSessionId, command);
+  }
+
+  private async evaluateResolved(
+    voiceSessionId: string,
+    command: QualifyResolvedVoiceBookingCommand,
+    executor?: VoiceQueryExecutor,
+  ): Promise<QualifiedVoiceBooking> {
     const session = await this.repository.findSessionById(
       voiceSessionId,
       executor,
@@ -231,9 +254,8 @@ export class VoiceBookingDraftService {
       policyVersion: `voice-v1:${scope.version}:${policy.updatedAt}:${product.updatedAt}`,
       validationReference: randomUUID(),
     });
-    const { pickup, dropoff } = command;
     if (
-      [pickup, dropoff].some(
+      [command.pickup, command.dropoff].some(
         (location) =>
           !location ||
           !Number.isFinite(Date.parse(location.validUntil)) ||
@@ -246,6 +268,19 @@ export class VoiceBookingDraftService {
         "LOCATION_AMBIGUOUS",
         "Resolved location evidence is incomplete.",
       );
+    // Only an unchanged stop from the committed order can be re-resolved.
+    // A stale caller selection must still fail the final freshness check.
+    const stop = (field: "pickup" | "dropoff") => {
+      const location = command[field];
+      return command.committedStops?.[field] &&
+        Date.parse(location.validUntil) <= Date.now()
+        ? this.locations.revalidateCommitted(location)
+        : location;
+    };
+    const [pickup, dropoff] = await Promise.all([
+      stop("pickup"),
+      stop("dropoff"),
+    ]);
     const requestedAt = new Date(requestedMs).toISOString();
     const serviceArea = this.areas.evaluate({
       serviceProductType: serviceProductCode,
@@ -254,6 +289,15 @@ export class VoiceBookingDraftService {
       requestedAt,
     });
     assertAutonomousServiceArea(serviceArea);
+    // The generic area evaluator permits unconfigured products. If the
+    // original trip had coverage, retiring its last area cannot silently
+    // remove that restriction from a change.
+    if (command.committedStops?.hadArea && !serviceArea.serviceAreaCodes.length)
+      throw new ApiRequestError(
+        409,
+        "VOICE_SERVICE_AREA_REVIEW_REQUIRED",
+        "The original route no longer has service area coverage.",
+      );
     const validUntil = new Date(
       Math.min(
         Date.parse(pickup.validUntil),
@@ -300,6 +344,10 @@ export class VoiceBookingDraftService {
       validUntil,
       validatedAt: new Date().toISOString(),
     };
-    return { bookingRequirements, bookingQualification };
+    return {
+      bookingRequirements,
+      bookingQualification,
+      scopeOwner: scopeOwnerOf(scope),
+    };
   }
 }

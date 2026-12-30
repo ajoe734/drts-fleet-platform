@@ -455,3 +455,80 @@ describe("C089 durable reservation ACK loss and legacy partial rows", () => {
     ).toEqual([]);
   });
 });
+
+describe("C076 continuation across published fee plans", () => {
+  const command = { periodMonth: "2026-03", driverId: "drv-demo-001" };
+  it.each(["platform_funded", "mixed"] as const)(
+    "repairs a legacy statement according to its original %s policy",
+    async (reimbursementMode) => {
+      const original = await setup();
+      const plan = await original.service.publishDriverFeePlan({
+        planName: "Historical",
+        version: "v1",
+        serviceFeeBps: 1000,
+        reimbursementMode,
+      });
+      const issued = await original.service.generateDriverStatements(command);
+
+      // The SQL socket returns plans in insertion order. Rehydrate newest
+      // first, with the old statement but no reservation or batch.
+      const socket = databaseSocket();
+      const current = await setup(socket, original.store);
+      await current.service.publishDriverFeePlan({
+        planName: plan.planName,
+        version: "v2",
+        serviceFeeBps: 1500,
+        reimbursementMode:
+          reimbursementMode === "mixed" ? "platform_funded" : "mixed",
+      });
+      await current.repository!.persistChanges({
+        driverFeePlans: [plan],
+        driverStatements: issued.items,
+      });
+      const result = await current.service.generateDriverStatements(command);
+      expect(current.service.listDriverFeePlans()[0]?.version).toBe("v2");
+      expect(result.items).toEqual(issued.items);
+      const expected = reimbursementMode === "mixed" ? 0 : 1;
+      expect(result.reimbursementBatchIds).toHaveLength(expected);
+      expect(current.notifications).toHaveBeenCalledTimes(expected);
+      const restarted = await setup(socket, original.store);
+      expect(await restarted.service.generateDriverStatements(command)).toEqual(
+        result,
+      );
+      expect(restarted.notifications).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["driver_statements", "reimbursement_batches"])(
+    "does not restore a pending %s row opposite a paid record",
+    async (missing) => {
+      const socket = databaseSocket();
+      const writer = await setup(socket);
+      await publish(writer.service);
+      socket.reject(`billing.phase1_${missing}`);
+      await expect(
+        writer.service.generateDriverStatements(command),
+      ).rejects.toThrow("SIM database rejected");
+      socket.reject(null);
+      // Only this synthetic socket has the inconsistent paid history.
+      const batchOnly = missing === "driver_statements";
+      const [committed] = socket.tables
+        .get(
+          batchOnly
+            ? "billing.phase1_reimbursement_batches"
+            : "billing.phase1_driver_statements",
+        )!
+        .values();
+      committed![batchOnly ? "status" : "payoutStatus"] = "paid";
+      const other = await setup(socket, writer.store);
+      await expect(
+        other.service.generateDriverStatements(command),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: "BILLING_STATEMENT_HISTORY_CONFLICT",
+      });
+      expect(socket.tables.get(`billing.phase1_${missing}`)?.size ?? 0).toBe(0);
+      expect(other.notifications).not.toHaveBeenCalled();
+    },
+  );
+});

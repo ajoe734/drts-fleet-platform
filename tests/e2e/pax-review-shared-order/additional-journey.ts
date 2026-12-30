@@ -1,3 +1,4 @@
+import { safeRequest } from "./safe-request";
 import { expect, type Page, type TestInfo } from "@playwright/test";
 import { createJourneyProgress } from "./progress";
 import { bookingResponseDiagnostic } from "./booking-diagnostic";
@@ -24,7 +25,7 @@ export const camel = (value: any): any =>
 // Reuse the established actual UI sequence without importing or changing its
 // 48-stage test registration. These helpers never replace internal APIs/orders.
 export async function authority(page: Page, id: string) {
-  const response = await page.request.get(
+  const response = await safeRequest(page).get(
     `${PAX}/api/passenger-app/rides/${id}`,
   );
   expect(response.status()).toBe(200);
@@ -38,6 +39,7 @@ export async function registerDriver(
   step: JourneyStep,
   driverId = "pax-review-driver-a",
 ) {
+  safeRequest(ops);
   const activationToken = await step("Ops invite driver device", async () => {
     await ops.getByLabel("演練司機", { exact: true }).selectOption(driverId);
     const invitation = ops.waitForResponse(
@@ -281,7 +283,7 @@ export async function readCompletedByOps(ops: Page, orderId: string) {
   await expect(ops.getByTestId("ops-review-order-status")).toHaveText(
     "completed",
   );
-  const response = await ops.request.get(
+  const response = await safeRequest(ops).get(
     `${OPS}/control-plane-proxy/orders/${orderId}`,
   );
   expect(response.status()).toBe(200);
@@ -458,7 +460,7 @@ export async function completeStartedTrip(
         await expect
           .poll(
             async () => {
-              const response = await ops.request.get(
+              const response = await safeRequest(ops).get(
                 `${OPS}/control-plane-proxy/driver/tracking-status?driverId=pax-review-driver-a`,
               );
               expect(response.status()).toBe(200);

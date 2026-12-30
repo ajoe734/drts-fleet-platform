@@ -26,8 +26,11 @@ import {
   normalizeEcpayEnvelopeInput,
 } from "../../../../apps/api/src/modules/passenger-app/payment/ecpay-cipher";
 import {
+  ECPAY_CAPTURE_INVALID_METHOD_CODES,
+  ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES,
   ECPAY_STAGE_BASE_URL,
   ECPAY_STAGE_PAYMENT_BASE_URL,
+  ECPAY_UNAVAILABLE_CODES,
   minorUnitsToWholeTwd,
 } from "../../../../apps/api/src/modules/passenger-app/payment/ecpay-payment-provider";
 import { paymentCapturePolicyFromEnv } from "../../../../apps/api/src/modules/passenger-app/payment/payment-capture.config";
@@ -39,6 +42,7 @@ import { paymentMethodId } from "../../../../apps/api/src/modules/passenger-app/
 import type { PaymentRuntime } from "../../../../apps/api/src/modules/passenger-app/payment/payment-runtime.config";
 import {
   PAYMENT_RECOVERY_ACTIONS,
+  PAYMENT_RECAPTURE_POLICY_NOT_APPROVED,
   type PaymentRecoveryAction,
 } from "../../../../apps/api/src/modules/billing-settlement/payment-recovery.port";
 import type { MoneyResult } from "../../../../apps/api/src/modules/passenger-app/payment/payment-provider.port";
@@ -48,6 +52,12 @@ import {
   EVIDENCE_SCHEMA,
   STAGE_TEST_CARD,
   digest12,
+  extractCaptureResponseAmounts,
+} from "../../pax-psp-sandbox/evidence";
+
+export {
+  extractCaptureResponseAmounts,
+  type CaptureResponseAmounts,
 } from "../../pax-psp-sandbox/evidence";
 
 export const SR_LIVE_FINANCE_PARENT_TASK_ID = "SR-LIVE-FINANCE-001" as const;
@@ -74,11 +84,7 @@ const ECPAY_STAGE_APPROVED_3DS_HOSTS = new Set([
   "cc-stage.ecpay.com.tw",
   ECPAY_STAGE_PAYMENT_HOST,
 ]);
-const ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES = new Set([10300066]);
-const ECPAY_CAPTURE_INVALID_METHOD_CODES = new Set([
-  10100058, 10100252, 10100253, 10100254,
-]);
-const ECPAY_CAPTURE_UNAVAILABLE_CODES = new Set([10100001, 10100002, 99999999]);
+const ECPAY_CAPTURE_UNAVAILABLE_CODES = ECPAY_UNAVAILABLE_CODES;
 const REFUND_CONTROLLER_ENDPOINT =
   "POST /api/passenger-app/platform/rides/:orderId/refund" as const;
 
@@ -377,7 +383,9 @@ export interface SrLiveFinanceEvidenceBundle {
   scenarios: readonly PaymentScenarioReceipt[];
   issuerEligibility: IssuerEligibilityEvidence | null;
   paymentRecovery: PaymentRecoveryEvidence | null;
+  /** Single-order format. Do not submit both forms of evidence. */
   refundRecord: RefundRecordEvidence | null;
+  refundRecords?: readonly RefundRecordEvidence[] | undefined;
   erpReconciliation: ErpReconciliationEvidence | null;
 }
 
@@ -405,6 +413,7 @@ export type PaymentRecoveryClassificationCategory =
   | "missing_payment_recovery_evidence"
   | "payment_recovery_authority_unavailable"
   | "unprovisioned_retry_capture_denial"
+  | "retry_capture_policy_hold"
   | "internal_manual_recovery_handoff"
   | "rejected_fabricated_retry_capture"
   | "external_retry_capture_receipt";
@@ -553,6 +562,7 @@ const KNOWN_FIXED_SCHEMA_KEYS = new Set([
   "issuerEligibility",
   "paymentRecovery",
   "refundRecord",
+  "refundRecords",
   "erpReconciliation",
   "authorized",
   "isolatedSandbox",
@@ -787,8 +797,28 @@ const KNOWN_FIXED_SCHEMA_KEYS = new Set([
   "responseVerified",
   "fields",
   "totalAmount",
+  "tradeAmt",
+  "amount",
+  "responseAmountFieldNames",
   "tradeStatus",
+  "tradeStatusSource",
   "closeStatus",
+  "closeStatusSource",
+  "rtnValuePresent",
+  "statusSource",
+  "rtnValueAmount",
+  "rtnValueAmountSource",
+  "rtnValueCloseDataSource",
+  "rtnValueCloseDataCount",
+  "rtnValueCloseDataStatuses",
+  "rtnValueCloseDataAmounts",
+  "rtnValueCloseDataTruncated",
+  "tradeState",
+  "tradeStateSource",
+  "refundStatus",
+  "refundStatusSource",
+  "refundAmount",
+  "refundAmountSource",
   "threeDUrl_present",
   "merchantToken_present",
   "accepted",
@@ -1311,7 +1341,7 @@ function scanNestedValueForLeaks(
       digitsOnly.includes(STAGE_TEST_CARD.number) ||
       (!skipHashPatterns && PAN_DIGIT_RUN_REGEX.test(withoutUuids)) ||
       TW_NATIONAL_ID_REGEX.test(withoutUuids) ||
-      TW_MOBILE_REGEX.test(withoutUuids) ||
+      (!skipHashPatterns && TW_MOBILE_REGEX.test(withoutUuids)) ||
       (!skipHashPatterns && TW_PHONE_REGEX.test(withoutUuids)) ||
       NON_EXAMPLE_EMAIL_REGEX.test(value)
     ) {
@@ -1597,7 +1627,7 @@ export function scanDeidentifiedPayloadForLeaks(
     }
     if (
       TW_NATIONAL_ID_REGEX.test(withoutUuids) ||
-      TW_MOBILE_REGEX.test(withoutUuids) ||
+      (!skipPanRegex && TW_MOBILE_REGEX.test(withoutUuids)) ||
       (!skipPanRegex && TW_PHONE_REGEX.test(withoutUuids)) ||
       NON_EXAMPLE_EMAIL_REGEX.test(text)
     ) {
@@ -1881,6 +1911,10 @@ export function detectSyntheticIndicators(
       bundle.paymentRecovery.isSynthetic === true) ||
     (isPlainObject(bundle.refundRecord) &&
       bundle.refundRecord.isSynthetic === true) ||
+    (Array.isArray(bundle.refundRecords) &&
+      bundle.refundRecords.some(
+        (record) => isPlainObject(record) && record.isSynthetic === true,
+      )) ||
     (isPlainObject(bundle.erpReconciliation) &&
       bundle.erpReconciliation.isSynthetic === true)
   ) {
@@ -2100,7 +2134,7 @@ type ReadbackCallClassification =
     }
   | {
       kind: "pending";
-      hasValidTradeStatus: true;
+      hasValidTradeStatus: boolean;
       unavailableCode: boolean;
       sourceAmbiguous: boolean;
     }
@@ -2115,6 +2149,12 @@ type ReadbackCallClassification =
       hasValidTradeStatus: boolean;
       unavailableCode: boolean;
       sourceAmbiguous: boolean;
+    }
+  | {
+      kind: "invalid_source";
+      hasValidTradeStatus: false;
+      unavailableCode: false;
+      sourceAmbiguous: false;
     };
 
 interface RefundCallSummary {
@@ -2202,10 +2242,15 @@ function isVerifiedOkEcpayCall(c: {
   );
 }
 
+const ALLOWED_TRADE_STATUS_SOURCES = new Set([
+  "OrderInfo.TradeStatus",
+  "TradeStatus",
+]);
+
 function classifyEcpayReadbackCall(
   q: ParsedReceiptCall,
 ): ReadbackCallClassification {
-  if (!isVerifiedOkEcpayCall(q)) {
+  if (!isVerifiedOkEcpayCall(q) || q.rtnCode === null) {
     return {
       kind: "unknown",
       hasValidTradeStatus: false,
@@ -2213,13 +2258,66 @@ function classifyEcpayReadbackCall(
       sourceAmbiguous: false,
     };
   }
-  const rawTradeStatus = Object.hasOwn(q.fields, "tradeStatus")
+  if (ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(q.rtnCode)) {
+    return {
+      kind: "pending",
+      hasValidTradeStatus: false,
+      unavailableCode: false,
+      sourceAmbiguous: false,
+    };
+  }
+  const hasSourceKey =
+    Object.hasOwn(q.fields, "tradeStatusSource") &&
+    q.fields.tradeStatusSource !== undefined;
+  const hasLowerTradeStatus =
+    Object.hasOwn(q.fields, "tradeStatus") &&
+    q.fields.tradeStatus !== undefined;
+  const hasUpperTradeStatus =
+    Object.hasOwn(q.fields, "TradeStatus") &&
+    q.fields.TradeStatus !== undefined;
+
+  if (hasSourceKey) {
+    if (
+      typeof q.fields.tradeStatusSource !== "string" ||
+      !ALLOWED_TRADE_STATUS_SOURCES.has(q.fields.tradeStatusSource)
+    ) {
+      return {
+        kind: "invalid_source",
+        hasValidTradeStatus: false,
+        unavailableCode: false,
+        sourceAmbiguous: false,
+      };
+    }
+    if (
+      hasLowerTradeStatus &&
+      hasUpperTradeStatus &&
+      String(q.fields.tradeStatus).trim() !==
+        String(q.fields.TradeStatus).trim()
+    ) {
+      return {
+        kind: "invalid_source",
+        hasValidTradeStatus: false,
+        unavailableCode: false,
+        sourceAmbiguous: false,
+      };
+    }
+  }
+
+  const rawTradeStatus = hasLowerTradeStatus
     ? q.fields.tradeStatus
     : q.fields.TradeStatus;
   if (
     typeof rawTradeStatus !== "string" &&
     (typeof rawTradeStatus !== "number" || !Number.isFinite(rawTradeStatus))
   ) {
+    if (hasSourceKey) {
+      return {
+        kind: "invalid_source",
+        hasValidTradeStatus: false,
+        unavailableCode: false,
+        sourceAmbiguous: false,
+      };
+    }
     return {
       kind: "unknown",
       hasValidTradeStatus: false,
@@ -2229,6 +2327,14 @@ function classifyEcpayReadbackCall(
   }
   const trimmedTradeStatus = String(rawTradeStatus).trim();
   if (trimmedTradeStatus === "") {
+    if (hasSourceKey) {
+      return {
+        kind: "invalid_source",
+        hasValidTradeStatus: false,
+        unavailableCode: false,
+        sourceAmbiguous: false,
+      };
+    }
     return {
       kind: "unknown",
       hasValidTradeStatus: false,
@@ -2236,11 +2342,10 @@ function classifyEcpayReadbackCall(
       sourceAmbiguous: false,
     };
   }
-  // EcpayPaymentProvider.readCapture prefers OrderInfo.TradeStatus over
-  // top-level TradeStatus, whereas maskedResponseFields picks top-level
-  // TradeStatus first and omits which scope supplied it. Keep source
-  // ambiguity visible via missingEvidence instead of trusting fields.tradeStatus
-  // alone for terminal/unresolved distinction.
+  // When tradeStatusSource is recorded by maskedResponseFields, it follows
+  // EcpayPaymentProvider.readCapture precedence (OrderInfo.TradeStatus ?? data.TradeStatus),
+  // so sourceAmbiguous is false. Legacy receipts without tradeStatusSource stay ambiguous.
+  const sourceAmbiguous = !hasSourceKey;
   const unavailableCode =
     q.rtnCode !== null &&
     q.rtnCode !== 1 &&
@@ -2248,6 +2353,7 @@ function classifyEcpayReadbackCall(
   const tradeStatus = Number(trimmedTradeStatus);
   if (!Number.isSafeInteger(tradeStatus)) {
     const maskedScalarAmbiguous =
+      sourceAmbiguous &&
       typeof rawTradeStatus === "string" &&
       /^[A-Za-z0-9_一-鿿]{1,24}$/.test(trimmedTradeStatus);
     return {
@@ -2267,7 +2373,16 @@ function classifyEcpayReadbackCall(
       tradeNo_sha12: q.fields.tradeNo_sha12,
       hasValidTradeStatus: true,
       unavailableCode: false,
-      sourceAmbiguous: true,
+      sourceAmbiguous,
+    };
+  }
+  if (tradeStatus === 1) {
+    // Missing TradeNo on RtnCode=1 or contradictory RtnCode!=1 with TradeStatus=1.
+    return {
+      kind: "unknown",
+      hasValidTradeStatus: true,
+      unavailableCode,
+      sourceAmbiguous,
     };
   }
   if (tradeStatus === 0) {
@@ -2275,7 +2390,7 @@ function classifyEcpayReadbackCall(
       kind: "pending",
       hasValidTradeStatus: true,
       unavailableCode,
-      sourceAmbiguous: true,
+      sourceAmbiguous,
     };
   }
   if (unavailableCode) {
@@ -2283,14 +2398,14 @@ function classifyEcpayReadbackCall(
       kind: "unknown",
       hasValidTradeStatus: true,
       unavailableCode: true,
-      sourceAmbiguous: true,
+      sourceAmbiguous,
     };
   }
   return {
     kind: "declined",
     hasValidTradeStatus: true,
     unavailableCode: false,
-    sourceAmbiguous: true,
+    sourceAmbiguous,
   };
 }
 
@@ -2416,9 +2531,544 @@ function parseRefundCloseState(q: ParsedReceiptCall): {
   };
 }
 
+const CREDIT_PROVENANCE_KEYS = [
+  "rtnValuePresent",
+  "statusSource",
+  "rtnValueAmount",
+  "rtnValueAmountSource",
+  "rtnValueCloseDataSource",
+  "rtnValueCloseDataCount",
+  "rtnValueCloseDataStatuses",
+  "rtnValueCloseDataAmounts",
+  "rtnValueCloseDataTruncated",
+  "closeStatusSource",
+  "tradeState",
+  "tradeStateSource",
+  "refundStatus",
+  "refundStatusSource",
+  "refundAmount",
+  "refundAmountSource",
+] as const;
+
+const ALLOWED_CREDIT_STATUS_SOURCES = new Set([
+  "RtnValue.Status",
+  "RtnValue.status",
+  "Status",
+]);
+const ALLOWED_RTN_VALUE_AMOUNT_SOURCES = new Set([
+  "RtnValue.amount",
+  "RtnValue.Amount",
+]);
+const ALLOWED_CLOSE_DATA_SOURCES = new Set([
+  "RtnValue.CloseData",
+  "RtnValue.close_data",
+]);
+const ALLOWED_CLOSE_STATUS_SOURCES = new Set([
+  "CardInfo.CloseStatus",
+  "OrderInfo.CloseStatus",
+  "CloseStatus",
+  "RtnValue.CloseStatus",
+]);
+const ALLOWED_TRADE_STATE_SOURCES = new Set([
+  "OrderInfo.TradeState",
+  "TradeState",
+]);
+const ALLOWED_REFUND_STATUS_SOURCES = new Set([
+  "OrderInfo.RefundStatus",
+  "CardInfo.RefundStatus",
+  "RefundStatus",
+  "OrderInfo.CancelStatus",
+  "CardInfo.CancelStatus",
+  "CancelStatus",
+  "OrderInfo.BackStatus",
+  "CardInfo.BackStatus",
+  "BackStatus",
+]);
+const ALLOWED_REFUND_AMOUNT_SOURCES = new Set([
+  "OrderInfo.RefundAmount",
+  "CardInfo.RefundAmount",
+  "RefundAmount",
+  "OrderInfo.TotalAmount",
+  "TotalAmount",
+]);
+
+function hasAnyCreditProvenanceKey(fields: Record<string, unknown>): boolean {
+  return CREDIT_PROVENANCE_KEYS.some(
+    (key) => Object.hasOwn(fields, key) && fields[key] !== undefined,
+  );
+}
+
+function hasOwnDefined(fields: Record<string, unknown>, key: string): boolean {
+  return Object.hasOwn(fields, key) && fields[key] !== undefined;
+}
+
+function parseMaskedIntStringOrNaN(raw: unknown): number {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? raw : NaN;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : NaN;
+    }
+  }
+  return NaN;
+}
+
+function isValidMaskedAmountScalar(raw: unknown): boolean {
+  return (
+    raw === "invalid" || Number.isSafeInteger(parseMaskedIntStringOrNaN(raw))
+  );
+}
+
+type CreditLifecycleProvenanceResult =
+  | { kind: "legacy" }
+  | { kind: "invalid" }
+  | { kind: "truncated" }
+  | {
+      kind: "resolved";
+      rtnValuePresent: boolean;
+      rtnValueStatus: string | null;
+      closeState: RefundParsedCloseState;
+    };
+
+function parseCreditLifecycleWithProvenance(
+  fields: Record<string, unknown>,
+  expectedTwd: number | null,
+): CreditLifecycleProvenanceResult {
+  if (!hasAnyCreditProvenanceKey(fields)) {
+    return { kind: "legacy" };
+  }
+  if (typeof fields.rtnValuePresent !== "boolean") {
+    return { kind: "invalid" };
+  }
+  const rtnValuePresent = fields.rtnValuePresent;
+
+  // Reject conflicting case-variant scalar keys.
+  if (
+    hasOwnDefined(fields, "status") &&
+    hasOwnDefined(fields, "Status") &&
+    String(fields.status).trim() !== String(fields.Status).trim()
+  ) {
+    return { kind: "invalid" };
+  }
+  if (
+    hasOwnDefined(fields, "closeStatus") &&
+    hasOwnDefined(fields, "CloseStatus") &&
+    String(fields.closeStatus).trim() !== String(fields.CloseStatus).trim()
+  ) {
+    return { kind: "invalid" };
+  }
+
+  // Validate status / statusSource
+  let statusSource: string | null = null;
+  let statusVal: string | null = null;
+  if (hasOwnDefined(fields, "statusSource")) {
+    if (
+      typeof fields.statusSource !== "string" ||
+      !ALLOWED_CREDIT_STATUS_SOURCES.has(fields.statusSource)
+    ) {
+      return { kind: "invalid" };
+    }
+    statusSource = fields.statusSource;
+    if (statusSource.startsWith("RtnValue.") && !rtnValuePresent) {
+      return { kind: "invalid" };
+    }
+    const rawStatus = hasOwnDefined(fields, "status")
+      ? fields.status
+      : fields.Status;
+    if (
+      (typeof rawStatus !== "string" &&
+        (typeof rawStatus !== "number" || !Number.isFinite(rawStatus))) ||
+      String(rawStatus).trim() === ""
+    ) {
+      return { kind: "invalid" };
+    }
+    statusVal = String(rawStatus).trim();
+  } else if (
+    hasOwnDefined(fields, "status") ||
+    hasOwnDefined(fields, "Status")
+  ) {
+    return { kind: "invalid" };
+  }
+
+  // Validate rtnValueAmount / rtnValueCloseData*
+  if (!rtnValuePresent) {
+    if (
+      hasOwnDefined(fields, "rtnValueAmount") ||
+      hasOwnDefined(fields, "rtnValueAmountSource") ||
+      hasOwnDefined(fields, "rtnValueCloseDataSource") ||
+      hasOwnDefined(fields, "rtnValueCloseDataCount") ||
+      hasOwnDefined(fields, "rtnValueCloseDataStatuses") ||
+      hasOwnDefined(fields, "rtnValueCloseDataAmounts") ||
+      hasOwnDefined(fields, "rtnValueCloseDataTruncated")
+    ) {
+      return { kind: "invalid" };
+    }
+  } else {
+    if (hasOwnDefined(fields, "rtnValueAmountSource")) {
+      if (
+        typeof fields.rtnValueAmountSource !== "string" ||
+        !ALLOWED_RTN_VALUE_AMOUNT_SOURCES.has(fields.rtnValueAmountSource) ||
+        !hasOwnDefined(fields, "rtnValueAmount") ||
+        !isValidMaskedAmountScalar(fields.rtnValueAmount)
+      ) {
+        return { kind: "invalid" };
+      }
+    } else if (hasOwnDefined(fields, "rtnValueAmount")) {
+      return { kind: "invalid" };
+    }
+    if (fields.rtnValueCloseDataTruncated === true) {
+      return { kind: "truncated" };
+    }
+    if (
+      hasOwnDefined(fields, "rtnValueCloseDataTruncated") &&
+      typeof fields.rtnValueCloseDataTruncated !== "boolean"
+    ) {
+      return { kind: "invalid" };
+    }
+    if (
+      !isSafeInt(fields.rtnValueCloseDataCount) ||
+      fields.rtnValueCloseDataCount < 0
+    ) {
+      return { kind: "invalid" };
+    }
+    const count = fields.rtnValueCloseDataCount;
+    if (count === 0) {
+      if (
+        hasOwnDefined(fields, "rtnValueCloseDataSource") ||
+        hasOwnDefined(fields, "rtnValueCloseDataStatuses") ||
+        hasOwnDefined(fields, "rtnValueCloseDataAmounts")
+      ) {
+        return { kind: "invalid" };
+      }
+    } else {
+      if (
+        typeof fields.rtnValueCloseDataSource !== "string" ||
+        !ALLOWED_CLOSE_DATA_SOURCES.has(fields.rtnValueCloseDataSource) ||
+        typeof fields.rtnValueCloseDataStatuses !== "string" ||
+        typeof fields.rtnValueCloseDataAmounts !== "string"
+      ) {
+        return { kind: "invalid" };
+      }
+      const statuses = fields.rtnValueCloseDataStatuses.split(",");
+      const amounts = fields.rtnValueCloseDataAmounts.split(",");
+      if (statuses.length !== count || amounts.length !== count) {
+        return { kind: "invalid" };
+      }
+      if (
+        statuses.some((s) => s.trim() === "") ||
+        amounts.some((a) => {
+          const t = a.trim();
+          return t !== "inherit" && !isValidMaskedAmountScalar(t);
+        })
+      ) {
+        return { kind: "invalid" };
+      }
+    }
+  }
+
+  // Validate closeStatus / closeStatusSource
+  let closeStatusSource: string | null = null;
+  let closeStatusVal: string | null = null;
+  if (hasOwnDefined(fields, "closeStatusSource")) {
+    if (
+      typeof fields.closeStatusSource !== "string" ||
+      !ALLOWED_CLOSE_STATUS_SOURCES.has(fields.closeStatusSource)
+    ) {
+      return { kind: "invalid" };
+    }
+    closeStatusSource = fields.closeStatusSource;
+    if (closeStatusSource.startsWith("RtnValue.") && !rtnValuePresent) {
+      return { kind: "invalid" };
+    }
+    const rawClose = hasOwnDefined(fields, "closeStatus")
+      ? fields.closeStatus
+      : fields.CloseStatus;
+    if (
+      (typeof rawClose !== "string" &&
+        (typeof rawClose !== "number" || !Number.isFinite(rawClose))) ||
+      String(rawClose).trim() === ""
+    ) {
+      return { kind: "invalid" };
+    }
+    closeStatusVal = String(rawClose).trim();
+  } else if (
+    hasOwnDefined(fields, "closeStatus") ||
+    hasOwnDefined(fields, "CloseStatus")
+  ) {
+    return { kind: "invalid" };
+  }
+
+  // Validate tradeState / tradeStateSource
+  let tradeStateSource: string | null = null;
+  let tradeStateVal: string | null = null;
+  if (hasOwnDefined(fields, "tradeStateSource")) {
+    if (
+      typeof fields.tradeStateSource !== "string" ||
+      !ALLOWED_TRADE_STATE_SOURCES.has(fields.tradeStateSource)
+    ) {
+      return { kind: "invalid" };
+    }
+    tradeStateSource = fields.tradeStateSource;
+    const rawTs = fields.tradeState;
+    if (
+      (typeof rawTs !== "string" &&
+        (typeof rawTs !== "number" || !Number.isFinite(rawTs))) ||
+      String(rawTs).trim() === ""
+    ) {
+      return { kind: "invalid" };
+    }
+    tradeStateVal = String(rawTs).trim();
+  } else if (hasOwnDefined(fields, "tradeState")) {
+    return { kind: "invalid" };
+  }
+
+  // Product CloseStatus shadows TradeState; only RtnValue.CloseStatus may coexist.
+  if (
+    tradeStateSource !== null &&
+    closeStatusSource !== null &&
+    closeStatusSource !== "RtnValue.CloseStatus"
+  ) {
+    return { kind: "invalid" };
+  }
+
+  // Validate refundStatus / refundStatusSource
+  let refundStatusSource: string | null = null;
+  let refundStatusRaw: unknown = undefined;
+  if (hasOwnDefined(fields, "refundStatusSource")) {
+    if (
+      typeof fields.refundStatusSource !== "string" ||
+      !ALLOWED_REFUND_STATUS_SOURCES.has(fields.refundStatusSource) ||
+      !hasOwnDefined(fields, "refundStatus") ||
+      !(
+        (typeof fields.refundStatus === "string" &&
+          fields.refundStatus.trim() !== "") ||
+        (typeof fields.refundStatus === "number" &&
+          Number.isFinite(fields.refundStatus))
+      )
+    ) {
+      return { kind: "invalid" };
+    }
+    refundStatusSource = fields.refundStatusSource;
+    refundStatusRaw = fields.refundStatus;
+  } else if (hasOwnDefined(fields, "refundStatus")) {
+    return { kind: "invalid" };
+  }
+
+  // Validate refundAmount / refundAmountSource
+  let refundAmountVal = 0;
+  if (hasOwnDefined(fields, "refundAmountSource")) {
+    if (
+      typeof fields.refundAmountSource !== "string" ||
+      !ALLOWED_REFUND_AMOUNT_SOURCES.has(fields.refundAmountSource) ||
+      !hasOwnDefined(fields, "refundAmount") ||
+      !isValidMaskedAmountScalar(fields.refundAmount)
+    ) {
+      return { kind: "invalid" };
+    }
+    refundAmountVal = parseMaskedIntStringOrNaN(fields.refundAmount);
+  } else if (hasOwnDefined(fields, "refundAmount")) {
+    return { kind: "invalid" };
+  }
+
+  const rtnValueStatus =
+    statusSource === "RtnValue.Status" || statusSource === "RtnValue.status"
+      ? statusVal
+      : null;
+
+  // Execute exact EcpayPaymentProvider.parseCreditLifecycle precedence
+  // (apps/api/src/modules/passenger-app/payment/ecpay-payment-provider.ts:1377-1526).
+  if (rtnValuePresent) {
+    const baseAmount = hasOwnDefined(fields, "rtnValueAmount")
+      ? parseMaskedIntStringOrNaN(fields.rtnValueAmount)
+      : NaN;
+    const count = fields.rtnValueCloseDataCount as number;
+    if (count > 0) {
+      const statuses = (fields.rtnValueCloseDataStatuses as string).split(",");
+      const amounts = (fields.rtnValueCloseDataAmounts as string).split(",");
+      for (let i = 0; i < count; i += 1) {
+        const entryStatus = statuses[i]!.trim().toUpperCase();
+        const entryAmountToken = amounts[i]!.trim();
+        const entryAmount =
+          entryAmountToken === "inherit"
+            ? baseAmount
+            : parseMaskedIntStringOrNaN(entryAmountToken);
+        if (
+          [
+            "REFUNDED",
+            "CANCELLED",
+            "UNAUTHORIZED",
+            "BACK",
+            "VOIDED",
+            "R",
+            "N",
+          ].includes(entryStatus) &&
+          Number.isSafeInteger(entryAmount) &&
+          entryAmount > 0 &&
+          (expectedTwd === null || entryAmount >= expectedTwd)
+        ) {
+          return {
+            kind: "resolved",
+            rtnValuePresent: true,
+            rtnValueStatus,
+            closeState: "REFUNDED",
+          };
+        }
+        if (["FAILED", "REFUND_FAILED"].includes(entryStatus)) {
+          return {
+            kind: "resolved",
+            rtnValuePresent: true,
+            rtnValueStatus,
+            closeState: "FAILED",
+          };
+        }
+        if (
+          [
+            "TOBECLOSED",
+            "PENDING_CLOSE",
+            "PENDING",
+            "CLOSING",
+            "要關帳",
+            "2",
+          ].includes(entryStatus)
+        ) {
+          return {
+            kind: "resolved",
+            rtnValuePresent: true,
+            rtnValueStatus,
+            closeState: "PENDING_CLOSE",
+          };
+        }
+        if (["CLOSED", "已關帳", "1"].includes(entryStatus)) {
+          return {
+            kind: "resolved",
+            rtnValuePresent: true,
+            rtnValueStatus,
+            closeState: "CLOSED",
+          };
+        }
+      }
+    }
+
+    if (rtnValueStatus !== null) {
+      const upperRtnStatus = rtnValueStatus.toUpperCase();
+      if (
+        ["CANCELLED", "UNAUTHORIZED", "REFUNDED", "VOIDED"].includes(
+          upperRtnStatus,
+        ) &&
+        Number.isSafeInteger(baseAmount) &&
+        baseAmount > 0 &&
+        (expectedTwd === null || baseAmount >= expectedTwd)
+      ) {
+        return {
+          kind: "resolved",
+          rtnValuePresent: true,
+          rtnValueStatus,
+          closeState: "REFUNDED",
+        };
+      }
+      const parsedRtnState = parseRtnValueStatus(upperRtnStatus);
+      if (parsedRtnState !== null && parsedRtnState !== "REFUNDED") {
+        return {
+          kind: "resolved",
+          rtnValuePresent: true,
+          rtnValueStatus,
+          closeState: parsedRtnState,
+        };
+      }
+    }
+  }
+
+  // Fallback outside RtnValue (ecpay-payment-provider.ts:1462-1526).
+  if (refundStatusSource !== null) {
+    const numRefundStatus = Number(refundStatusRaw);
+    if (numRefundStatus === -1) {
+      return {
+        kind: "resolved",
+        rtnValuePresent,
+        rtnValueStatus,
+        closeState: "FAILED",
+      };
+    }
+    if (
+      numRefundStatus === 1 &&
+      Number.isSafeInteger(refundAmountVal) &&
+      refundAmountVal > 0 &&
+      (expectedTwd === null || refundAmountVal >= expectedTwd)
+    ) {
+      return {
+        kind: "resolved",
+        rtnValuePresent,
+        rtnValueStatus,
+        closeState: "REFUNDED",
+      };
+    }
+  }
+
+  const effectiveCloseStatus =
+    closeStatusSource === "CardInfo.CloseStatus" ||
+    closeStatusSource === "OrderInfo.CloseStatus" ||
+    closeStatusSource === "CloseStatus"
+      ? closeStatusVal
+      : tradeStateSource !== null
+        ? tradeStateVal
+        : null;
+  if (effectiveCloseStatus === null) {
+    return {
+      kind: "resolved",
+      rtnValuePresent,
+      rtnValueStatus,
+      closeState: null,
+    };
+  }
+  const normalizedClose = effectiveCloseStatus.toUpperCase();
+  if (
+    ["REFUNDED", "CANCELLED", "VOIDED"].includes(normalizedClose) &&
+    Number.isSafeInteger(refundAmountVal) &&
+    refundAmountVal > 0 &&
+    (expectedTwd === null || refundAmountVal >= expectedTwd)
+  ) {
+    return {
+      kind: "resolved",
+      rtnValuePresent,
+      rtnValueStatus,
+      closeState: "REFUNDED",
+    };
+  }
+  const parsedClose = parseRawCloseStatus(normalizedClose);
+  return {
+    kind: "resolved",
+    rtnValuePresent,
+    rtnValueStatus,
+    closeState: parsedClose === "REFUNDED" ? null : parsedClose,
+  };
+}
+
+function hasRecordedRefundQueryWithProvenance(calls: unknown): boolean {
+  if (!Array.isArray(calls)) {
+    return false;
+  }
+  const queries = calls.filter(
+    (c): c is Record<string, unknown> =>
+      isPlainObject(c) &&
+      typeof c.step === "string" &&
+      c.step.trim() === "09_refund_attempt" &&
+      typeof c.endpoint === "string" &&
+      c.endpoint.trim() === "/1.0.0/CreditDetail/QueryTrade",
+  );
+  if (queries.length !== 1) {
+    return false;
+  }
+  const q = queries[0]!;
+  return isPlainObject(q.fields) && hasAnyCreditProvenanceKey(q.fields);
+}
+
 function classifyRefundCalls(
   refundQueryCalls: readonly ParsedReceiptCall[],
   refundDoActionCalls: readonly ParsedReceiptCall[],
+  expectedTwd: number | null = null,
 ): RefundCallsOutcome {
   if (refundQueryCalls.length === 0 && refundDoActionCalls.length === 0) {
     return { kind: "none" };
@@ -2510,7 +3160,7 @@ function classifyRefundCalls(
     a: ParsedReceiptCall,
     maskedLifecycleUnrecorded = false,
   ): RefundCallsOutcome => {
-    if (!isVerifiedOkEcpayCall(a)) {
+    if (!isVerifiedOkEcpayCall(a) || a.rtnCode === null) {
       return makeUnknown(maskedLifecycleUnrecorded);
     }
     return a.rtnCode === 1
@@ -2532,6 +3182,70 @@ function classifyRefundCalls(
     return refundDoActionCalls.length > 0
       ? { kind: "invalid_sequence" }
       : makeFailed();
+  }
+
+  const prov = parseCreditLifecycleWithProvenance(q.fields, expectedTwd);
+  if (prov.kind === "invalid") {
+    return { kind: "invalid_sequence" };
+  }
+  if (prov.kind === "resolved") {
+    // Match EcpayPaymentProvider.refund queryRtnCode check
+    // (ecpay-payment-provider.ts:1598-1610).
+    if (
+      q.rtnCode === null &&
+      !(prov.rtnValuePresent && (q.rtnMsg === "" || q.rtnMsg === null))
+    ) {
+      return refundDoActionCalls.length > 0
+        ? { kind: "invalid_sequence" }
+        : makeFailed(false);
+    }
+    if (prov.closeState === "REFUNDED") {
+      return refundDoActionCalls.length > 0
+        ? { kind: "invalid_sequence" }
+        : makeCompleted(false);
+    }
+    if (prov.closeState === "FAILED") {
+      return refundDoActionCalls.length > 0
+        ? { kind: "invalid_sequence" }
+        : makeFailed(false);
+    }
+    if (prov.closeState === null) {
+      return refundDoActionCalls.length > 0
+        ? { kind: "invalid_sequence" }
+        : makeUnknown(false);
+    }
+    if (prov.closeState === "AUTHORIZED" || prov.closeState === "CLOSED") {
+      return refundDoActionCalls.length !== 1
+        ? { kind: "invalid_sequence" }
+        : outcomeFromAction(refundDoActionCalls[0]!, false);
+    }
+    // PENDING_CLOSE requires ["E", "N"] (2 actions, or 1 failed action).
+    if (refundDoActionCalls.length === 0) {
+      return { kind: "invalid_sequence" };
+    }
+    if (
+      refundDoActionCalls.length === 1 &&
+      isVerifiedOkEcpayCall(refundDoActionCalls[0]!) &&
+      refundDoActionCalls[0]!.rtnCode === 1
+    ) {
+      return { kind: "invalid_sequence" };
+    }
+    return outcomeFromAction(
+      refundDoActionCalls[refundDoActionCalls.length - 1]!,
+      false,
+    );
+  }
+  if (prov.kind === "truncated") {
+    return refundDoActionCalls.length > 0
+      ? outcomeFromAction(
+          refundDoActionCalls[refundDoActionCalls.length - 1]!,
+          true,
+        )
+      : {
+          kind: "ambiguous_query_only",
+          maskedSource: "status",
+          ...callSummary,
+        };
   }
 
   const {
@@ -2732,9 +3446,19 @@ function extractReceiptRefundFact(receipt: {
       }
     }
   }
+  const orderObj = isPlainObject(receipt.productOrder)
+    ? receipt.productOrder
+    : null;
+  const refundExpectedTwd =
+    orderObj !== null && isSafeInt(orderObj.amountMinor)
+      ? minorUnitsToWholeTwd(orderObj.amountMinor)
+      : orderObj !== null && isSafeInt(orderObj.amountTwd)
+        ? orderObj.amountTwd
+        : null;
   const callsOutcome = classifyRefundCalls(
     refundQueryCalls,
     refundDoActionCalls,
+    refundExpectedTwd,
   );
   const hasExplicitAcceptanceRefund =
     isPlainObject(receipt.acceptance) &&
@@ -4370,6 +5094,13 @@ function validatePaxReceiptSteps(
         rejectionCodes.push("merchant_trade_no_correlation_mismatch");
       }
       if (
+        Object.hasOwn(stepOutcome, "ledgerErrorCode") &&
+        stepOutcome.ledgerErrorCode !== undefined &&
+        stepOutcome.ledgerErrorCode !== outcome.errorCode
+      ) {
+        rejectionCodes.push("pax_source_step_mismatch");
+      }
+      if (
         Object.hasOwn(stepOutcome, "tradeNo_sha12") &&
         stepOutcome.tradeNo_sha12 !== undefined &&
         stepOutcome.tradeNo_sha12 !== outcome.tradeNo_sha12
@@ -5065,6 +5796,7 @@ function validatePaxReceiptRefund(
       rejectionCodes.push("stage_refund_contract_violation");
     }
     if (
+      !hasRecordedRefundQueryWithProvenance(receipt.calls) &&
       Object.hasOwn(ref, "queryTradeCloseStatus") &&
       ref.queryTradeCloseStatus !== undefined &&
       ref.queryTradeCloseStatus !== null &&
@@ -5259,10 +5991,15 @@ function validatePaxReceiptRefund(
               (rq.transCode === 1 || rq.transCode === null) &&
               rq.responseVerified === true &&
               rq.error === null;
-            if (isQueryVerifiedOk) {
-              // RtnValue.CloseStatus is ignored by EcpayPaymentProvider.parseCreditLifecycle
-              // (returning unknown / 503) while maskedResponseFields merges it with top-level
-              // CloseStatus, so record source ambiguity instead of rejecting.
+            if (
+              isQueryVerifiedOk &&
+              !(
+                isPlainObject(rq.fields) && hasAnyCreditProvenanceKey(rq.fields)
+              )
+            ) {
+              // Legacy receipts only: RtnValue.CloseStatus is ignored by
+              // EcpayPaymentProvider.parseCreditLifecycle while legacy
+              // maskedResponseFields merged it with top-level CloseStatus.
               missingEvidence.push(
                 "refund_query_trade_field_source_unrecorded_by_masker",
                 "refund_query_trade_lifecycle_unrecorded_by_masker",
@@ -5424,83 +6161,6 @@ function parseWholeTwdScalar(value: unknown): number | null {
   return null;
 }
 
-export interface CaptureResponseAmounts {
-  hasPrimaryAmount: boolean;
-  values: unknown[];
-}
-
-function hasPresentField(
-  fields: Record<string, unknown>,
-  key: string,
-): boolean {
-  return (
-    Object.hasOwn(fields, key) &&
-    fields[key] !== undefined &&
-    fields[key] !== null
-  );
-}
-
-function parseResponseAmountFieldNames(raw: unknown): string[] {
-  if (typeof raw !== "string") {
-    return [];
-  }
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.toLowerCase() === "none") {
-    return [];
-  }
-  return trimmed
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
-}
-
-function fieldPathLeaf(fieldPath: string): string {
-  const dot = fieldPath.lastIndexOf(".");
-  return dot === -1 ? fieldPath : fieldPath.slice(dot + 1);
-}
-
-/**
- * Extracts verifiable capture response amount values from masked
- * `08_capture_with_card_id` call fields without renaming raw fields:
- * - `totalAmount` is always accepted as a primary amount (legacy contract).
- * - `tradeAmt` is primary only when `responseAmountFieldNames` uniquely maps
- *   `TradeAmt` to `OrderInfo.TradeAmt`.
- * - `amount` is cross-check only (never primary) when
- *   `responseAmountFieldNames` uniquely maps `Amount` to `CardInfo.Amount`.
- */
-export function extractCaptureResponseAmounts(
-  fields: Record<string, unknown>,
-): CaptureResponseAmounts {
-  const fieldNames = parseResponseAmountFieldNames(
-    fields.responseAmountFieldNames,
-  );
-  const tradeAmtPaths = fieldNames.filter(
-    (name) => fieldPathLeaf(name) === "TradeAmt",
-  );
-  const amountPaths = fieldNames.filter(
-    (name) => fieldPathLeaf(name) === "Amount",
-  );
-  const hasOrderInfoTradeAmt =
-    tradeAmtPaths.length === 1 && tradeAmtPaths[0] === "OrderInfo.TradeAmt";
-  const hasUniqueCardInfoAmount =
-    amountPaths.length === 1 && amountPaths[0] === "CardInfo.Amount";
-
-  const values: unknown[] = [];
-  let hasPrimaryAmount = false;
-  if (hasPresentField(fields, "totalAmount")) {
-    hasPrimaryAmount = true;
-    values.push(fields.totalAmount);
-  }
-  if (hasOrderInfoTradeAmt && hasPresentField(fields, "tradeAmt")) {
-    hasPrimaryAmount = true;
-    values.push(fields.tradeAmt);
-  }
-  if (hasUniqueCardInfoAmount && hasPresentField(fields, "amount")) {
-    values.push(fields.amount);
-  }
-  return { hasPrimaryAmount, values };
-}
-
 function validateBindingCancelAttemptSequence(
   calls: readonly ParsedReceiptCall[],
   maxAttempts: number,
@@ -5576,20 +6236,43 @@ function validateBindingCancelAttemptSequence(
         }
         i += 1;
         if (isVerifiedOkEcpayCall(queryCall)) {
-          const rawStatus = Object.hasOwn(queryCall.fields, "status")
-            ? queryCall.fields.status
-            : queryCall.fields.Status;
-          if (
-            typeof rawStatus === "string" &&
-            ["CANCELLED", "UNAUTHORIZED", "VOIDED"].includes(
-              rawStatus.trim().toUpperCase(),
-            )
-          ) {
-            // maskedResponseFields reads top-level Status before RtnValue.Status,
-            // whereas EcpayPaymentProvider.cancelBindingAuthorization inspects ONLY
-            // RtnValue.Status/status. Preserve source ambiguity as missingEvidence
-            // instead of treating fields.status as deterministic cancel confirmation.
-            ambiguousQueryCancelStatus = true;
+          const prov = parseCreditLifecycleWithProvenance(
+            queryCall.fields,
+            null,
+          );
+          if (prov.kind === "invalid") {
+            return {
+              valid: false,
+              confirmedByDoAction,
+              ambiguousQueryCancelStatus,
+            };
+          }
+          if (prov.kind === "resolved") {
+            // Match EcpayPaymentProvider.cancelBindingAuthorization
+            // (ecpay-payment-provider.ts:611-624): inspect ONLY RtnValue.Status/status.
+            if (
+              prov.rtnValuePresent &&
+              prov.rtnValueStatus !== null &&
+              ["CANCELLED", "UNAUTHORIZED", "VOIDED"].includes(
+                prov.rtnValueStatus.trim().toUpperCase(),
+              )
+            ) {
+              confirmedByDoAction = true;
+            }
+          } else {
+            const rawStatus = Object.hasOwn(queryCall.fields, "status")
+              ? queryCall.fields.status
+              : queryCall.fields.Status;
+            if (
+              typeof rawStatus === "string" &&
+              ["CANCELLED", "UNAUTHORIZED", "VOIDED"].includes(
+                rawStatus.trim().toUpperCase(),
+              )
+            ) {
+              // Legacy receipt without provenance: top-level Status vs RtnValue.Status
+              // is ambiguous. Preserve source ambiguity as missingEvidence.
+              ambiguousQueryCancelStatus = true;
+            }
           }
         }
       }
@@ -6641,7 +7324,7 @@ function validatePaxReceiptCalls(
       }
     }
     const isUnbindCallSucceeded = (c: ParsedReceiptCall): boolean =>
-      isVerifiedOkEcpayCall(c) && (c.rtnCode === 1 || c.rtnCode === 10100252);
+      isVerifiedOkEcpayCall(c) && c.rtnCode === 1;
     if (unbindCalls.length > 2) {
       rejectionCodes.push("pax_source_call_mismatch");
     } else if (unbindCalls.length === 2) {
@@ -6871,6 +7554,7 @@ function validatePaxReceiptCalls(
     const callsOutcome = classifyRefundCalls(
       refundQueryCalls,
       refundDoActionCalls,
+      expectedTwd,
     );
     if (callsOutcome.kind === "invalid_sequence") {
       rejectionCodes.push("pax_source_call_mismatch");
@@ -7178,42 +7862,65 @@ function validatePaxReceiptCalls(
     } else if (receipt.scenario === "declined") {
       if (
         !isVerifiedOkEnvelope ||
-        (c.rtnCode === 1 && isValidDigest12(c.fields.tradeNo_sha12)) ||
-        (c.rtnCode !== null &&
-          ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(c.rtnCode))
+        c.rtnCode === null ||
+        c.rtnCode === 1 ||
+        ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(c.rtnCode)
       ) {
         rejectionCodes.push("pax_source_call_mismatch");
       } else {
-        const mappedError =
-          c.rtnCode !== null &&
-          ECPAY_CAPTURE_INVALID_METHOD_CODES.has(c.rtnCode)
-            ? "invalid_method"
-            : c.rtnCode !== null &&
-                ECPAY_CAPTURE_UNAVAILABLE_CODES.has(c.rtnCode)
-              ? "unavailable"
-              : "card_declined";
+        const mappedError = ECPAY_CAPTURE_INVALID_METHOD_CODES.has(c.rtnCode)
+          ? "invalid_method"
+          : ECPAY_CAPTURE_UNAVAILABLE_CODES.has(c.rtnCode)
+            ? "unavailable"
+            : "card_declined";
         if (mappedError !== outcome.errorCode) {
           rejectionCodes.push("pax_source_call_mismatch");
         }
       }
     } else if (receipt.scenario === "timeout") {
-      const isPendingCode =
+      const isIndeterminateCode =
         isVerifiedOkEnvelope &&
-        c.rtnCode !== null &&
-        ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(c.rtnCode);
+        (c.rtnCode === null ||
+          ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(c.rtnCode) ||
+          (c.rtnCode === 1 && !isValidDigest12(c.fields.tradeNo_sha12)));
       const isDefinitiveCaptureOrDecline =
-        isVerifiedOkEnvelope && !isPendingCode;
+        isVerifiedOkEnvelope && !isIndeterminateCode;
       if (isDefinitiveCaptureOrDecline) {
         rejectionCodes.push("pax_source_call_mismatch");
       } else if (
         receipt.timeoutResolution === "unresolved_readback_pending" &&
         outcome.readbackCount === 0
       ) {
+        const isPendingCode =
+          isVerifiedOkEnvelope &&
+          c.rtnCode !== null &&
+          ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(c.rtnCode);
         if (isPendingCode && outcome.status !== "pending") {
           rejectionCodes.push("pax_source_call_mismatch");
         } else if (!isPendingCode && outcome.status !== "unknown") {
           rejectionCodes.push("pax_source_call_mismatch");
         }
+      }
+    }
+  }
+
+  if (receipt.scenario === "declined") {
+    const rawDecline = (receipt as unknown as Record<string, unknown>).decline;
+    if (isPlainObject(rawDecline)) {
+      if (
+        Object.hasOwn(rawDecline, "ledgerErrorCode") &&
+        rawDecline.ledgerErrorCode !== undefined &&
+        rawDecline.ledgerErrorCode !== outcome.errorCode
+      ) {
+        rejectionCodes.push("pax_source_call_mismatch");
+      }
+      if (
+        Object.hasOwn(rawDecline, "providerRtnCode") &&
+        rawDecline.providerRtnCode !== undefined &&
+        captureCalls.length === 1 &&
+        rawDecline.providerRtnCode !== captureCalls[0]!.rtnCode
+      ) {
+        rejectionCodes.push("pax_source_call_mismatch");
       }
     }
   }
@@ -7237,15 +7944,20 @@ function validatePaxReceiptCalls(
     ) {
       rejectionCodes.push("merchant_trade_no_correlation_mismatch");
     }
+    // A capture whose response was lost is supported by the last
+    // QueryTrade answer. Intermediate pending responses may omit amounts.
+    const amounts = extractCaptureResponseAmounts(q.fields);
+    const confirmsCapture =
+      receipt.timeoutResolution === "resolved_captured_via_readback" &&
+      i === readbackCalls.length - 1;
     if (
-      Object.hasOwn(q.fields, "totalAmount") &&
-      q.fields.totalAmount !== undefined &&
-      q.fields.totalAmount !== null
+      (confirmsCapture && !amounts.hasPrimaryAmount) ||
+      amounts.values.some(
+        (value) =>
+          expectedTwd === null || parseWholeTwdScalar(value) !== expectedTwd,
+      )
     ) {
-      const qTwd = parseWholeTwdScalar(q.fields.totalAmount);
-      if (qTwd === null || expectedTwd === null || qTwd !== expectedTwd) {
-        rejectionCodes.push("ledger_amount_mismatch");
-      }
+      rejectionCodes.push("ledger_amount_mismatch");
     }
     if (
       Object.hasOwn(q.fields, "tradeNo_sha12") &&
@@ -7265,7 +7977,9 @@ function validatePaxReceiptCalls(
     }
     if (i < readbackCalls.length - 1) {
       const qClass = classifyEcpayReadbackCall(q);
-      if (qClass.sourceAmbiguous) {
+      if (qClass.kind === "invalid_source") {
+        rejectionCodes.push("pax_source_call_mismatch");
+      } else if (qClass.sourceAmbiguous) {
         missingEvidence.push(
           "capture_readback_trade_status_source_unrecorded_by_masker",
         );
@@ -7285,40 +7999,79 @@ function validatePaxReceiptCalls(
     } else {
       const lastQ = readbackCalls[readbackCalls.length - 1]!;
       const lastClass = classifyEcpayReadbackCall(lastQ);
-      if (lastClass.sourceAmbiguous) {
+      if (lastClass.kind === "invalid_source") {
+        rejectionCodes.push("pax_source_call_mismatch");
+        if (receipt.timeoutResolution === "resolved_failed_via_readback") {
+          rejectionCodes.push("timeout_readback_failure_contract_violation");
+        } else if (
+          receipt.timeoutResolution === "unresolved_readback_pending"
+        ) {
+          rejectionCodes.push("timeout_unresolved_contract_violation");
+        }
+      } else if (lastClass.sourceAmbiguous) {
         missingEvidence.push(
           "capture_readback_trade_status_source_unrecorded_by_masker",
         );
-      }
-      const canHaveNumericOrderInfoTradeStatus =
-        lastClass.hasValidTradeStatus || lastClass.sourceAmbiguous;
-      if (receipt.timeoutResolution === "resolved_captured_via_readback") {
+        const canHaveNumericOrderInfoTradeStatus = true;
+        if (receipt.timeoutResolution === "resolved_captured_via_readback") {
+          if (
+            !isVerifiedOkEcpayCall(lastQ) ||
+            lastQ.rtnCode !== 1 ||
+            !canHaveNumericOrderInfoTradeStatus ||
+            !isValidDigest12(lastQ.fields.tradeNo_sha12) ||
+            lastQ.fields.tradeNo_sha12 !== outcome.tradeNo_sha12
+          ) {
+            rejectionCodes.push("pax_source_call_mismatch");
+          }
+        } else if (
+          receipt.timeoutResolution === "resolved_failed_via_readback"
+        ) {
+          if (
+            outcome.errorCode !== "card_declined" ||
+            !isVerifiedOkEcpayCall(lastQ) ||
+            lastQ.rtnCode === null ||
+            ECPAY_CAPTURE_PENDING_CONFIRMATION_CODES.has(lastQ.rtnCode) ||
+            !canHaveNumericOrderInfoTradeStatus ||
+            lastClass.unavailableCode
+          ) {
+            rejectionCodes.push("pax_source_call_mismatch");
+            rejectionCodes.push("timeout_readback_failure_contract_violation");
+          }
+        } else {
+          if (outcome.status !== "unknown" && outcome.status !== "pending") {
+            rejectionCodes.push("pax_source_call_mismatch");
+            rejectionCodes.push("timeout_unresolved_contract_violation");
+          }
+        }
+      } else if (
+        receipt.timeoutResolution === "resolved_captured_via_readback"
+      ) {
         if (
-          !isVerifiedOkEcpayCall(lastQ) ||
-          lastQ.rtnCode !== 1 ||
-          !canHaveNumericOrderInfoTradeStatus ||
-          !isValidDigest12(lastQ.fields.tradeNo_sha12) ||
-          lastQ.fields.tradeNo_sha12 !== outcome.tradeNo_sha12
+          lastClass.kind !== "completed" ||
+          lastClass.tradeNo_sha12 !== outcome.tradeNo_sha12
         ) {
           rejectionCodes.push("pax_source_call_mismatch");
         }
       } else if (receipt.timeoutResolution === "resolved_failed_via_readback") {
         if (
           outcome.errorCode !== "card_declined" ||
-          !isVerifiedOkEcpayCall(lastQ) ||
-          !canHaveNumericOrderInfoTradeStatus ||
-          lastClass.unavailableCode
+          lastClass.kind !== "declined"
         ) {
           rejectionCodes.push("pax_source_call_mismatch");
           rejectionCodes.push("timeout_readback_failure_contract_violation");
         }
       } else {
-        const deterministicUnknown =
-          !isVerifiedOkEcpayCall(lastQ) || !canHaveNumericOrderInfoTradeStatus;
-        if (
-          (outcome.status !== "unknown" && outcome.status !== "pending") ||
-          (deterministicUnknown && outcome.status !== "unknown")
-        ) {
+        if (lastClass.kind === "pending") {
+          if (outcome.status !== "pending") {
+            rejectionCodes.push("pax_source_call_mismatch");
+            rejectionCodes.push("timeout_unresolved_contract_violation");
+          }
+        } else if (lastClass.kind === "unknown") {
+          if (outcome.status !== "unknown") {
+            rejectionCodes.push("pax_source_call_mismatch");
+            rejectionCodes.push("timeout_unresolved_contract_violation");
+          }
+        } else {
           rejectionCodes.push("pax_source_call_mismatch");
           rejectionCodes.push("timeout_unresolved_contract_violation");
         }
@@ -9047,6 +9800,27 @@ export function classifyPaymentRecoveryEvidence(
     };
   }
 
+  // The port applies the policy hold before checking eligibility, and
+  // rejects before claiming a command. A denial can never prove a charge.
+  if (record.errorCode === PAYMENT_RECAPTURE_POLICY_NOT_APPROVED) {
+    const denied =
+      record.action === "retry_capture" &&
+      record.providerAdapterName === "PassengerCoreManualPaymentRecoveryPort" &&
+      record.pspContractProvisioned === true &&
+      record.resultStatus === "rejected" &&
+      record.httpStatus === 409 &&
+      record.providerCaptureRef_sha12 === null &&
+      record.resultingLedgerStatus !== null &&
+      record.resultingLedgerStatus === (priorStatus ?? "failed");
+    return {
+      category: denied
+        ? "retry_capture_policy_hold"
+        : "rejected_fabricated_retry_capture",
+      canSatisfyLiveRetryCapture: false,
+      rejectionCodes: denied ? [] : ["invalid_retry_capture_receipt"],
+      missingEvidence: [PAYMENT_RECAPTURE_POLICY_NOT_APPROVED],
+    };
+  }
   if (priorStatus !== null && priorStatus !== "failed") {
     return {
       category: "rejected_fabricated_retry_capture",
@@ -9824,51 +10598,49 @@ export function evaluateSrLiveFinanceEvidence(
   let hasInvalidScenarioEntry = !Array.isArray(bundle.scenarios);
   const scenariosMissingEvidence: string[] = [];
 
-  const bundleRefundRec = isPlainObject(bundle.refundRecord)
-    ? bundle.refundRecord
-    : null;
-  const bundleRefundOrderId = bundleRefundRec
-    ? normalizeOrderId(bundleRefundRec.orderId)
-    : null;
-  const bundleRefundPaymentId = bundleRefundRec
-    ? normalizePrefixedUuidKey(bundleRefundRec.paymentId, "pax-payment:")
-    : null;
-  const bundleRefundClass = bundleRefundRec
-    ? normalizePaxRefundClassification(bundleRefundRec.classification)
-    : null;
-  const bundleRefundActive =
-    bundleRefundRec !== null &&
-    bundleRefundRec.candidateSha === expectedCandidateSha &&
-    (bundleRefundClass === "stage_refund_succeeded_via_product_controller" ||
-      bundleRefundClass ===
-        "stage_refund_not_supported_or_unconfirmed_in_stage");
-  const bundleRefundNotAttempted =
-    bundleRefundRec !== null &&
-    bundleRefundRec.candidateSha === expectedCandidateSha &&
-    bundleRefundClass === "not_attempted";
-  const bundleRefundPrePsp503 =
-    bundleRefundActive &&
-    bundleRefundRec !== null &&
-    bundleRefundRec.controllerHttpStatus === 503 &&
-    bundleRefundRec.errorCode === "payment_provider_unavailable" &&
-    (bundleRefundRec.dbRefundJournalOutcome ?? null) === null;
-  const bundleRefundConfirmed =
-    bundleRefundRec !== null &&
-    bundleRefundRec.candidateSha === expectedCandidateSha &&
-    bundleRefundClass === "stage_refund_succeeded_via_product_controller" &&
-    bundleRefundRec.controllerEndpoint === REFUND_CONTROLLER_ENDPOINT &&
-    bundleRefundOrderId !== null &&
-    normalizePrefixedUuidKey(
-      bundleRefundRec.refundIdempotencyKey,
-      "pax:refund:",
-    ) === `pax:refund:${bundleRefundOrderId}` &&
-    bundleRefundRec.controllerHttpStatus === 201 &&
-    bundleRefundRec.refundReplayHttpStatus === 201 &&
-    bundleRefundRec.dbChargeStatusAfterRefund === "refunded" &&
-    bundleRefundRec.dbBillingStatusAfterRefund === "refunded" &&
-    bundleRefundRec.dbRefundJournalOutcome === "completed" &&
-    isValidDigest12(bundleRefundRec.providerRefundRef_sha12) &&
-    bundleRefundRec.errorCode === null;
+  const byOrder = new Map<string, RefundRecordEvidence>();
+  const refundProblems: string[] = [];
+  const multiple = bundle.refundRecords !== undefined;
+  const refundEntries: readonly RefundRecordEvidence[] = multiple
+    ? Array.isArray(bundle.refundRecords)
+      ? bundle.refundRecords
+      : []
+    : bundle.refundRecord == null
+      ? []
+      : [bundle.refundRecord];
+  if (
+    multiple &&
+    (bundle.refundRecord != null ||
+      refundEntries.length === 0 ||
+      refundEntries.length > SR_LIVE_FINANCE_PAYMENT_SCENARIOS.length)
+  ) {
+    refundProblems.push("invalid_refund_receipt_structure");
+  }
+  const providerRefundRefs = new Set<string>();
+  for (const record of refundEntries) {
+    if (!isPlainObject(record)) {
+      refundProblems.push("invalid_refund_receipt_structure");
+      continue;
+    }
+    const order = normalizeOrderId(record.orderId);
+    if (!order || byOrder.has(order)) {
+      refundProblems.push(
+        "cross_order_correlation_mismatch",
+        "stage_refund_contract_violation",
+      );
+      continue;
+    }
+    const ref = record.providerRefundRef_sha12;
+    if (isValidDigest12(ref)) {
+      if (providerRefundRefs.has(ref))
+        refundProblems.push(
+          "ledger_provider_ref_mismatch",
+          "stage_refund_contract_violation",
+        );
+      providerRefundRefs.add(ref);
+    }
+    byOrder.set(order, record);
+  }
 
   for (const receipt of scenarios) {
     const receiptOrderId =
@@ -9882,6 +10654,52 @@ export function evaluateSrLiveFinanceEvidence(
             "pax-payment:",
           )
         : null;
+    const bundleRefundRec = receiptOrderId
+      ? (byOrder.get(receiptOrderId) ?? null)
+      : null;
+    const bundleRefundOrderId = bundleRefundRec
+      ? normalizeOrderId(bundleRefundRec.orderId)
+      : null;
+    const bundleRefundPaymentId = bundleRefundRec
+      ? normalizePrefixedUuidKey(bundleRefundRec.paymentId, "pax-payment:")
+      : null;
+    const bundleRefundClass = bundleRefundRec
+      ? normalizePaxRefundClassification(bundleRefundRec.classification)
+      : null;
+    const bundleRefundActive =
+      bundleRefundRec !== null &&
+      bundleRefundRec.candidateSha === expectedCandidateSha &&
+      (bundleRefundClass === "stage_refund_succeeded_via_product_controller" ||
+        bundleRefundClass ===
+          "stage_refund_not_supported_or_unconfirmed_in_stage");
+    const bundleRefundNotAttempted =
+      bundleRefundRec !== null &&
+      bundleRefundRec.candidateSha === expectedCandidateSha &&
+      bundleRefundClass === "not_attempted";
+    const bundleRefundPrePsp503 =
+      bundleRefundActive &&
+      bundleRefundRec !== null &&
+      bundleRefundRec.controllerHttpStatus === 503 &&
+      bundleRefundRec.errorCode === "payment_provider_unavailable" &&
+      (bundleRefundRec.dbRefundJournalOutcome ?? null) === null;
+    const bundleRefundConfirmed =
+      bundleRefundRec !== null &&
+      bundleRefundRec.candidateSha === expectedCandidateSha &&
+      bundleRefundClass === "stage_refund_succeeded_via_product_controller" &&
+      bundleRefundRec.controllerEndpoint === REFUND_CONTROLLER_ENDPOINT &&
+      bundleRefundOrderId !== null &&
+      normalizePrefixedUuidKey(
+        bundleRefundRec.refundIdempotencyKey,
+        "pax:refund:",
+      ) === `pax:refund:${bundleRefundOrderId}` &&
+      bundleRefundRec.controllerHttpStatus === 201 &&
+      bundleRefundRec.refundReplayHttpStatus === 201 &&
+      bundleRefundRec.dbChargeStatusAfterRefund === "refunded" &&
+      bundleRefundRec.dbBillingStatusAfterRefund === "refunded" &&
+      bundleRefundRec.dbRefundJournalOutcome === "completed" &&
+      isValidDigest12(bundleRefundRec.providerRefundRef_sha12) &&
+      bundleRefundRec.errorCode === null;
+
     const matchesBundleRefundOrder =
       bundleRefundOrderId !== null &&
       receiptOrderId === bundleRefundOrderId &&
@@ -10237,21 +11055,16 @@ export function evaluateSrLiveFinanceEvidence(
       set.add(sk);
     }
   };
-  if (
-    isPlainObject(bundle.refundRecord) &&
-    isValidDigest12(bundle.refundRecord.providerRefundRef_sha12)
-  ) {
-    const refundRecordOrderId = normalizeOrderId(bundle.refundRecord.orderId);
-    seenRefundRefs.set(bundle.refundRecord.providerRefundRef_sha12, {
-      orderId: refundRecordOrderId,
+  for (const [orderId, record] of byOrder) {
+    if (!isValidDigest12(record.providerRefundRef_sha12)) continue;
+    seenRefundRefs.set(record.providerRefundRef_sha12, {
+      orderId,
       scenarioKeys: [],
     });
-    if (refundRecordOrderId !== null) {
-      seenOrderRefundRefs.set(refundRecordOrderId, {
-        refSha12: bundle.refundRecord.providerRefundRef_sha12,
-        scenarioKeys: [],
-      });
-    }
+    seenOrderRefundRefs.set(orderId, {
+      refSha12: record.providerRefundRef_sha12,
+      scenarioKeys: [],
+    });
   }
   for (const receipt of scenarios) {
     if (
@@ -10891,86 +11704,82 @@ export function evaluateSrLiveFinanceEvidence(
   rejectionCodes.push(...paymentRecoveryClassification.rejectionCodes);
   missingEvidence.push(...paymentRecoveryClassification.missingEvidence);
 
-  const requestedRefundOrderId = isPlainObject(bundle.refundRecord)
-    ? normalizeOrderId(bundle.refundRecord.orderId)
-    : null;
-  const matchedRefundScenario = requestedRefundOrderId
-    ? (scenarios.find(
-        (s) =>
-          isPlainObject(s) &&
-          isPlainObject(s.productOrder) &&
-          normalizeOrderId(s.productOrder.orderId) === requestedRefundOrderId,
-      ) ?? null)
-    : null;
-  const refundTargetOrderId =
-    matchedRefundScenario && isPlainObject(matchedRefundScenario.productOrder)
-      ? normalizeOrderId(matchedRefundScenario.productOrder.orderId)
-      : (primaryOrderId ?? "__no_matching_scenario__");
-  const refundTargetPaymentId =
-    matchedRefundScenario && isPlainObject(matchedRefundScenario.productOrder)
-      ? (normalizePrefixedUuidKey(
-          matchedRefundScenario.productOrder.paymentId,
-          "pax-payment:",
-        ) ?? matchedRefundScenario.productOrder.paymentId)
-      : (primaryPaymentId ?? "__no_matching_scenario__");
-  const refundOptions =
-    matchedRefundScenario &&
-    isPlainObject(matchedRefundScenario.dualLedger) &&
-    isPlainObject(matchedRefundScenario.dualLedger.chargeRecord)
-      ? {
-          priorPaymentStatus:
-            matchedRefundScenario.dualLedger.chargeRecord.status,
-          priorProviderCaptureRef_sha12:
-            matchedRefundScenario.dualLedger.chargeRecord
-              .providerCaptureRef_sha12,
-        }
-      : undefined;
-
-  let refundClassification = classifyRefundEvidence(
-    bundle.refundRecord,
-    expectedCandidateSha,
-    refundTargetOrderId,
-    refundTargetPaymentId,
-    refundOptions,
-  );
-  if (
-    isPlainObject(bundle.refundRecord) &&
-    isValidDigest12(bundle.refundRecord.providerRefundRef_sha12) &&
-    seenCaptureRefs.has(bundle.refundRecord.providerRefundRef_sha12)
-  ) {
-    refundClassification = {
-      category: "rejected_invalid_refund_receipt",
-      canSubstituteForRetryCapture: false,
-      canSubstituteForIssuerEligibility: false,
-      canSubstituteForErpReconciliation: false,
-      rejectionCodes: dedupe([
-        ...refundClassification.rejectionCodes,
-        "stage_refund_contract_violation",
-        "ledger_provider_ref_mismatch",
-        "pax_source_refund_mismatch",
-      ]),
-      missingEvidence: [],
-    };
-    if (
+  const refundResults = new Map<string, RefundClassificationResult>();
+  for (const [requestedRefundOrderId, record] of byOrder) {
+    const matchedRefundScenario = requestedRefundOrderId
+      ? (scenarios.find(
+          (s) =>
+            isPlainObject(s) &&
+            isPlainObject(s.productOrder) &&
+            normalizeOrderId(s.productOrder.orderId) === requestedRefundOrderId,
+        ) ?? null)
+      : null;
+    if (!matchedRefundScenario)
+      refundProblems.push("cross_order_correlation_mismatch");
+    const refundTargetOrderId =
+      matchedRefundScenario && isPlainObject(matchedRefundScenario.productOrder)
+        ? normalizeOrderId(matchedRefundScenario.productOrder.orderId)
+        : (primaryOrderId ?? "__no_matching_scenario__");
+    const refundTargetPaymentId =
+      matchedRefundScenario && isPlainObject(matchedRefundScenario.productOrder)
+        ? (normalizePrefixedUuidKey(
+            matchedRefundScenario.productOrder.paymentId,
+            "pax-payment:",
+          ) ?? matchedRefundScenario.productOrder.paymentId)
+        : (primaryPaymentId ?? "__no_matching_scenario__");
+    const refundOptions =
       matchedRefundScenario &&
-      typeof matchedRefundScenario.scenario === "string"
-    ) {
-      const mSk = (
-        SR_LIVE_FINANCE_PAYMENT_SCENARIOS as readonly string[]
-      ).includes(matchedRefundScenario.scenario)
-        ? (matchedRefundScenario.scenario as SrLiveFinancePaymentScenario)
-        : null;
-      markScenarioViolation(mSk, "ledger_provider_ref_mismatch");
-      markScenarioViolation(mSk, "pax_source_refund_mismatch");
-    }
-  }
-  rejectionCodes.push(...refundClassification.rejectionCodes);
-  if (
-    refundClassification.category === "stage_refund_unconfirmed_or_unsupported"
-  ) {
-    missingEvidence.push(...refundClassification.missingEvidence);
-  }
+      isPlainObject(matchedRefundScenario.dualLedger) &&
+      isPlainObject(matchedRefundScenario.dualLedger.chargeRecord)
+        ? {
+            priorPaymentStatus:
+              matchedRefundScenario.dualLedger.chargeRecord.status,
+            priorProviderCaptureRef_sha12:
+              matchedRefundScenario.dualLedger.chargeRecord
+                .providerCaptureRef_sha12,
+          }
+        : undefined;
 
+    let refundClassification = classifyRefundEvidence(
+      record,
+      expectedCandidateSha,
+      refundTargetOrderId,
+      refundTargetPaymentId,
+      refundOptions,
+    );
+    if (
+      isPlainObject(record) &&
+      isValidDigest12(record.providerRefundRef_sha12) &&
+      seenCaptureRefs.has(record.providerRefundRef_sha12)
+    ) {
+      refundClassification = {
+        category: "rejected_invalid_refund_receipt",
+        canSubstituteForRetryCapture: false,
+        canSubstituteForIssuerEligibility: false,
+        canSubstituteForErpReconciliation: false,
+        rejectionCodes: dedupe([
+          ...refundClassification.rejectionCodes,
+          "stage_refund_contract_violation",
+          "ledger_provider_ref_mismatch",
+          "pax_source_refund_mismatch",
+        ]),
+        missingEvidence: [],
+      };
+      if (
+        matchedRefundScenario &&
+        typeof matchedRefundScenario.scenario === "string"
+      ) {
+        const mSk = (
+          SR_LIVE_FINANCE_PAYMENT_SCENARIOS as readonly string[]
+        ).includes(matchedRefundScenario.scenario)
+          ? (matchedRefundScenario.scenario as SrLiveFinancePaymentScenario)
+          : null;
+        markScenarioViolation(mSk, "ledger_provider_ref_mismatch");
+        markScenarioViolation(mSk, "pax_source_refund_mismatch");
+      }
+    }
+    refundResults.set(requestedRefundOrderId, refundClassification);
+  }
   for (const receipt of scenarios) {
     if (
       !isPlainObject(receipt) ||
@@ -10990,6 +11799,20 @@ export function evaluateSrLiveFinanceEvidence(
         : null;
     const receiptOrderId = normalizeOrderId(receipt.productOrder.orderId);
 
+    const refundRec = receiptOrderId ? byOrder.get(receiptOrderId) : undefined;
+    const result = receiptOrderId
+      ? refundResults.get(receiptOrderId)
+      : undefined;
+    const confirmed =
+      result?.category === "stage_refund_receipt_recorded" &&
+      refundRec !== undefined &&
+      normalizePrefixedUuidKey(refundRec.paymentId, "pax-payment:") !== null &&
+      normalizePrefixedUuidKey(refundRec.paymentId, "pax-payment:") ===
+        normalizePrefixedUuidKey(
+          receipt.productOrder.paymentId,
+          "pax-payment:",
+        );
+
     if (
       receipt.dualLedger.chargeRecord.status === "refunded" ||
       receipt.dualLedger.billingPayment.status === "refunded"
@@ -11001,19 +11824,7 @@ export function evaluateSrLiveFinanceEvidence(
         rejectionCodes.push("stage_refund_ledger_mismatch");
         markScenarioViolation(sk, "stage_refund_ledger_mismatch");
       }
-      const hasMatchingConfirmedRefund =
-        refundClassification.category === "stage_refund_receipt_recorded" &&
-        isPlainObject(bundle.refundRecord) &&
-        normalizeOrderId(bundle.refundRecord.orderId) === receiptOrderId &&
-        normalizePrefixedUuidKey(
-          bundle.refundRecord.paymentId,
-          "pax-payment:",
-        ) ===
-          normalizePrefixedUuidKey(
-            receipt.productOrder.paymentId,
-            "pax-payment:",
-          );
-      if (!hasMatchingConfirmedRefund) {
+      if (!confirmed) {
         rejectionCodes.push("refunded_ledger_missing_refund_receipt");
         markScenarioViolation(sk, "refunded_ledger_missing_refund_receipt");
       }
@@ -11033,30 +11844,13 @@ export function evaluateSrLiveFinanceEvidence(
             step.name.trim() === "09_refund_attempt" &&
             step.status === "passed",
         );
-      const hasMatchingConfirmedRefundRecord =
-        refundClassification.category === "stage_refund_receipt_recorded" &&
-        isPlainObject(bundle.refundRecord) &&
-        normalizeOrderId(bundle.refundRecord.orderId) === receiptOrderId &&
-        normalizePrefixedUuidKey(
-          bundle.refundRecord.paymentId,
-          "pax-payment:",
-        ) ===
-          normalizePrefixedUuidKey(
-            receipt.productOrder.paymentId,
-            "pax-payment:",
-          );
-      if (!hasPassingStep09 && !hasMatchingConfirmedRefundRecord) {
+      if (!hasPassingStep09 && !confirmed) {
         rejectionCodes.push("stage_refund_contract_violation");
         markScenarioViolation(sk, "stage_refund_contract_violation");
       }
     }
 
-    if (
-      isPlainObject(bundle.refundRecord) &&
-      requestedRefundOrderId !== null &&
-      receiptOrderId === requestedRefundOrderId
-    ) {
-      const refundRec = bundle.refundRecord;
+    if (refundRec && result) {
       let hasPaxRefundMismatch = false;
       const extraRefundMismatchCodes: string[] = [];
 
@@ -11323,17 +12117,43 @@ export function evaluateSrLiveFinanceEvidence(
           rejectionCodes.push(code);
           markScenarioViolation(sk, code);
         }
-        refundClassification = {
-          ...refundClassification,
-          category: "rejected_invalid_refund_receipt",
-          rejectionCodes: dedupe([
-            ...refundClassification.rejectionCodes,
-            ...allMismatchCodes,
-          ]),
-        };
+        refundProblems.push(...allMismatchCodes);
       }
     }
   }
+
+  // A successful order never erases an invalid or unconfirmed sibling.
+  const classifications = [...refundResults.values()];
+  const allRefundErrors = dedupe([
+    ...refundProblems,
+    ...classifications.flatMap((r) => r.rejectionCodes),
+  ]);
+  const allRefundGaps = dedupe(
+    classifications.flatMap((r) => r.missingEvidence),
+  );
+  const refundClassification: RefundClassificationResult = {
+    ...(classifications[0] ??
+      classifyRefundEvidence(null, expectedCandidateSha, null, null)),
+    category: allRefundErrors.length
+      ? "rejected_invalid_refund_receipt"
+      : (classifications.find(
+          (r) => r.category !== "stage_refund_receipt_recorded",
+        )?.category ??
+        (classifications.length
+          ? "stage_refund_receipt_recorded"
+          : "not_recorded")),
+    rejectionCodes: allRefundErrors,
+    missingEvidence: classifications.length
+      ? allRefundGaps
+      : ["refund_record_not_provided"],
+  };
+  rejectionCodes.push(...refundClassification.rejectionCodes);
+  if (
+    classifications.some(
+      (r) => r.category === "stage_refund_unconfirmed_or_unsupported",
+    )
+  )
+    missingEvidence.push(...allRefundGaps);
 
   const erpClassification = classifyErpReconciliationEvidence(
     bundle.erpReconciliation,

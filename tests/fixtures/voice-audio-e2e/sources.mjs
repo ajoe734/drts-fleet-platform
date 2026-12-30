@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { SYNTHETIC_UTTERANCES } from "../../../tools/voice-d2-live-provider/synthetic-audio.mjs";
 
@@ -27,20 +28,70 @@ export const espeakArgs = Object.freeze(
   `-b 1 -v ${espeakVoice} -s 165 -a 75`.split(" "),
 );
 
-/** The approved generator settings behind a seed, as recorded in the manifest. */
-export function synthesisRecipe({ kokoroVoice }) {
+// Kokoro skips Arabic digits: 松壽路20號 is spoken as 松壽路號. These rules from
+// the model archive make it read them.
+const numberRuleFiles = Object.freeze({
+  "phone-zh.fst":
+    "1ac2b6fa56b1442320c4de7db08353bab8963a2b57f365eebcdd3a2d3562f8d7",
+  "date-zh.fst":
+    "eb8aa079ae3cb81d8f4404992f39d61a0cb990947512b5b8d1e54d1f6980e718",
+  "number-zh.fst":
+    "743f402181fcfebf76cc2f0546b71fa26476e626fbe4e460fb7b4c3a7a8bd5bd",
+});
+export const numberRulesArg = `--tts-rule-fsts=${Object.keys(numberRuleFiles).join(",")}`;
+
+// Kokoro's own lexicon-zh.txt lists 地点 but not 地點, so the traditional word is
+// read one character at a time and 地 becomes ㄉㄜ. The checked-in file gives 地點
+// the sounds that the model already has for 地点. It is approved for one turn,
+// because every other recording was made and measured without it.
+const extraLexicons = Object.freeze({
+  "zh-tw-location.txt": Object.freeze({
+    turnId: "utt_g09_02",
+    sha256: "c7312a48163ccc84c2f879149d36e71f6d0e31e11b27fa18fbbdbeffb67538a1",
+  }),
+});
+
+function extraLexicon(name, turnId) {
+  if (!Object.hasOwn(extraLexicons, name))
+    throw new Error(`recipe_file_unpinned:${name}`);
+  if (extraLexicons[name].turnId !== turnId)
+    throw new Error(`recipe_lexicon_not_approved:${name}:${turnId}`);
+  return { [name]: extraLexicons[name].sha256 };
+}
+
+/**
+ * The approved generator settings behind a seed, as recorded in the manifest.
+ * `kokoroArgs` are the further arguments its recording was made with, in order.
+ * `kokoroLexicon` is the extra lexicon file it was made with, if any.
+ */
+export function synthesisRecipe({
+  turnId,
+  kokoroVoice,
+  kokoroArgs = [],
+  kokoroLexicon,
+}) {
   if (kokoroVoice === undefined) {
     return {
       command: `espeak-ng ${espeakArgs.join(" ")} -w <output.wav> -- <script>`,
       version: "espeak-ng 1.51+dfsg-12build1 (Ubuntu noble amd64)",
     };
   }
+  const ruleFiles = kokoroArgs
+    .flatMap((argument) => argument.match(/[\w-]+\.fst/gu) ?? [])
+    .map((name) => {
+      if (!Object.hasOwn(numberRuleFiles, name))
+        throw new Error(`recipe_file_unpinned:${name}`);
+      return [name, numberRuleFiles[name]];
+    });
+  const lexiconFiles =
+    kokoroLexicon === undefined ? {} : extraLexicon(kokoroLexicon, turnId);
   return {
     command: [
       "sherpa-onnx-offline-tts --kokoro-model=model.onnx",
       "--kokoro-voices=voices.bin --kokoro-tokens=tokens.txt",
       "--kokoro-data-dir=espeak-ng-data",
-      "--kokoro-lexicon=lexicon-us-en.txt,lexicon-zh.txt",
+      `--kokoro-lexicon=${["lexicon-us-en.txt", "lexicon-zh.txt", ...Object.keys(lexiconFiles)].join(",")}`,
+      ...kokoroArgs,
       `--num-threads=1 --sid=${kokoroVoice}`,
       "--output-filename=<output.wav> <script>",
     ].join(" "),
@@ -48,8 +99,16 @@ export function synthesisRecipe({ kokoroVoice }) {
     // SHA-256 of the published kokoro-multi-lang-v1_1.tar.bz2.
     model_sha256:
       "b78e1ac42b852e839cceaafbe88f66806bf5860992d1d7b9a3f2ad1198427aed",
+    ...(ruleFiles.length ? { rule_files: Object.fromEntries(ruleFiles) } : {}),
+    ...(kokoroLexicon === undefined ? {} : { lexicon_files: lexiconFiles }),
   };
 }
+
+/** Whether a generator command says every number that the script contains. */
+export const readsNumbers = (script, command) =>
+  !/[0-9]/u.test(script) ||
+  !command.startsWith("sherpa-onnx-offline-tts ") ||
+  command.includes(` ${numberRulesArg} `);
 
 // Reviewed input/output pairs for the recipes above, which manifest.schema.json
 // also pins. Never derive these from the manifest or assetRoot. eSpeak seeds
@@ -77,16 +136,17 @@ export const ttsSeeds = Object.freeze(
       ],
     },
     {
-      name: "r05-barge-in",
+      name: "r05-barge-in-kokoro",
       caseId: "VA-R05",
       turnId: "utt_r05_01",
       source: "voice_d2_live_provider_3752",
+      kokoroVoice: 37,
       inputSha256:
         "61164fb671929b61ac5df2586e3b6d5a4f6bc5f34ac52d71bb5cdf3af2cd3007",
       wavSha256:
-        "2ccdc72a79f9de6c5c0a0b0fc61897731c2aea7ef6500a13e9fd5e9484a31214",
+        "797ee27cf8b5718c149dae47e4f674712850f2d0c2c85fe0becd5372b71a9b16",
       pcmuSha256:
-        "a20c707d5568070f111882a30c1ad4a7a9b5b2d35dc8584a78a9504cac1d5ffe",
+        "edbeeac4200337118b0e56f578c4999db1b17608bd7179819b8cf6805133ba09",
       semanticTags: ["progress_inquiry"],
     },
     {
@@ -103,16 +163,17 @@ export const ttsSeeds = Object.freeze(
       semanticTags: ["time", "pickup_clue", "dropoff_clue", "passenger_count"],
     },
     {
-      name: "b01-confirm",
+      name: "b01-confirm-kokoro",
       caseId: "VA-B01",
       turnId: "utt_b01_02",
       source: "cases_86",
+      kokoroVoice: 68,
       inputSha256:
         "b4aebe45e7e222b24696a18d7bfe46fde9dce3db0a9050fe3c934e87c41ac36f",
       wavSha256:
-        "e70f7710f5a49d06955e5fe0960a975873039e757fe9eadded0c02dd0c527647",
+        "6b2ea354a4d54e964774d8f29e64da03409dd5424a5a4849da6e9d4ea956f274",
       pcmuSha256:
-        "d7a7f3d2dca5a7123b71730e2363894b921445941f94835112aa70cfc335489f",
+        "d4bae49fcfbea48f0f497dfd8473c5fd1dc36a85ed9a715cb88a8cac3e57a451",
       semanticTags: ["confirmation"],
     },
     {
@@ -129,16 +190,17 @@ export const ttsSeeds = Object.freeze(
       semanticTags: ["date", "time", "pickup_clue", "dropoff_clue"],
     },
     {
-      name: "b02-confirm",
+      name: "b02-confirm-kokoro",
       caseId: "VA-B02",
       turnId: "utt_b02_02",
       source: "cases_86",
+      kokoroVoice: 68,
       inputSha256:
         "2af62a2ade9dac9d7484e22481037a61eb2afc24a098a400236c26b4033f25f9",
       wavSha256:
-        "88f62e42e89a712ba7c22f6fba19ef410fa1afee6289656e94f7cd1fdc5ff2f2",
+        "05a0858e2c899f4a540639a99ee749e52f39f5c873809fab580a4ba0388ba340",
       pcmuSha256:
-        "e3c585c579b48b36269e1090d2c39369337cde465ee3fae925e03df0d18da5bb",
+        "dee4235cded80665a4ea9fd6d9c93f0627b7af246c664345994d139955abe800",
       semanticTags: ["confirmation"],
     },
     {
@@ -161,68 +223,74 @@ export const ttsSeeds = Object.freeze(
       ],
     },
     {
-      name: "b03-confirm",
+      name: "b03-confirm-kokoro",
       caseId: "VA-B03",
       turnId: "utt_b03_02",
       source: "cases_86",
+      kokoroVoice: 52,
       inputSha256:
         "5b13f1865a8991ec9455648e90e065d2d11852041f333ea5f1c2d60f2f6ae9c8",
       wavSha256:
-        "cfd18e0b6e583548e38a84e04ba8782f157b0024c4f3ca70bcec44c52c88696b",
+        "77ff8df916cef6b900008abe67ec45c2a99f5a51b61756e9aa15f55268a86731",
       pcmuSha256:
-        "eb880ed6f8ef32d94ea768fd89687cb18b42e8fa12571196bc3b5aeb6ad422fc",
+        "ffd33da8aabb359decb6d4c03c1fd7b1d2e11938fdbb314d222b7b84ff728a3d",
       semanticTags: ["confirmation"],
     },
     {
-      name: "b04-cancel",
+      name: "b04-cancel-kokoro",
       caseId: "VA-B04",
       turnId: "utt_b04_01",
       source: "cases_86",
+      kokoroVoice: 29,
       inputSha256:
         "73b3dcd9453c20637dfa9a6bd0ccab904dfa82e4c4299ec18df56ddb9a68e300",
       wavSha256:
-        "fa981c6338d59334c7256ccc8ea7f944a3b89fac3a39bb20a73da31b03c5c96a",
+        "d3ce81685307b3a17022d5afe2e38227c7de1e62ddd5cbec1a8c15af3cb198d7",
       pcmuSha256:
-        "5e40134d649bdbd2259ebb6d64b1d7dcb3dc539074cdb092e53b2e4e89f8b06d",
+        "980f3941840cb3b93ff033797f2dc08d09bc53c6a629c097f0660974de5140ec",
       semanticTags: ["date", "time"],
     },
     {
-      name: "b04-confirm",
+      name: "b04-confirm-kokoro",
       caseId: "VA-B04",
       turnId: "utt_b04_02",
       source: "cases_86",
+      kokoroVoice: 68,
       inputSha256:
         "9d92de2c022693e59d109475ae9d0a6eefe9e742b375544a36271f14a2010878",
       wavSha256:
-        "cf0bbcf10c13b431c5c8bd0f1c9da4e3154f7e65b41fb13bb1c89b66d7d8d145",
+        "e99d012dbb66bcfdf064e79ff31006dbda58594749fe77e5e4d27dd3fcac648a",
       pcmuSha256:
-        "888f3b16b680edd5cfecc275a97a94c210a267c11d7d520cfa766cb12e958def",
+        "4d8830fbfa55f07bd9f2898ba42c812f74488d65ff0a31373ee7a349af945f8e",
       semanticTags: ["confirmation"],
     },
     {
-      name: "c04-correction",
+      name: "c04-correction-kokoro",
       caseId: "VA-C04",
       turnId: "utt_c04_01",
       source: "cases_86",
+      kokoroVoice: 68,
       inputSha256:
         "4237b1d22c38e8222103b3bf128d37c1f4f33be36bfc59c060e6b4181260bbef",
       wavSha256:
-        "17b78797c92687e7a03ea131f0c1515e6d6c6c712a074eba5fb7cacd7f1e9470",
+        "6b5b922130f5c1645dc15c14d1d393f3b620558261bdb054e3ccdcec18c3642d",
       pcmuSha256:
-        "798b27d4edd1455e0e60085c402b36760048b474d6271f3245d2eccb68921e27",
+        "556a8e4998fb1b6b29d7858801fdf5e2491f19f354bc7ff3bcf74b508b654d61",
       semanticTags: ["time", "correction"],
     },
     {
-      name: "g01-intersection",
+      name: "g01-intersection-kokoro",
       caseId: "VA-G01",
       turnId: "utt_g01_01",
       source: "cases_86",
+      kokoroVoice: 93,
+      kokoroArgs: ["--kokoro-length-scale=1.1"],
       inputSha256:
         "9ff4bd043998bfcfac71dd057ab87e302f2b8958e0d9dcf4a4c708595d64bd96",
       wavSha256:
-        "1cfbe12539b83a9c843cd016930f2a434ab409cd4f367ead781fc91ed675a223",
+        "6ccede31c716b144c900ec263fc6d5e46ff7b7a643a93b812f52aea1ecc62b00",
       pcmuSha256:
-        "6d197de227ad5292d77ad0874be8119b6fe190c31b2c91b1ab4e05a0e29f9d1a",
+        "f5e959c4ca734d8f7f5a4dad2d993db7888bb2e6662c0a495f5e142b24b7da1b",
       semanticTags: ["pickup_clue"],
     },
     {
@@ -265,16 +333,17 @@ export const ttsSeeds = Object.freeze(
       semanticTags: ["pickup_clue", "negation", "special_need"],
     },
     {
-      name: "g05-emergency-side",
+      name: "g05-emergency-side-kokoro",
       caseId: "VA-G05",
       turnId: "utt_g05_02",
       source: "cases_86",
+      kokoroVoice: 3,
       inputSha256:
         "ed2913b79e17e2c2b481e95531b4342581ce4cbf5a11b7bf77311ba7991df92d",
       wavSha256:
-        "8f90d18f1ddf79f2e25d08051991ebdd2c63e687843cc3927c9b7386e02eaf22",
+        "105cf1a04118d6a8e70c6474803bc4819992492d9b79276e83221396b5eb75a4",
       pcmuSha256:
-        "e23dc0e1e0c5b73f1267a08ff7a667f377b1d4aa6fe7ed826c5ed3f73646aaa4",
+        "68799f3ce2ee0baa41e330faa2b6e457fce5ccfe43a470d522589f83c0b537a8",
       semanticTags: ["pickup_clue"],
     },
     {
@@ -291,16 +360,17 @@ export const ttsSeeds = Object.freeze(
       semanticTags: ["pickup_clue"],
     },
     {
-      name: "l01-booking-confirm",
+      name: "l01-booking-confirm-kokoro",
       caseId: "VA-L01",
       turnId: "utt_l01_03",
       source: "cases_86",
+      kokoroVoice: 63,
       inputSha256:
         "475c596fc8b9a75e780b0eee0779bf92ef4555906b98caac5efb6f618d451e3f",
       wavSha256:
-        "6394d7a34aa75c55c5a973121dd9d6e30ccb88410cf2b8bd84b8fb69782f5f5b",
+        "17fb2eed8b8db469195fc1bd3c39fd097cad2f56098fa28b40ab9985d712b7f0",
       pcmuSha256:
-        "bd6d9748c935771ee84713d374ab3e4d28aff27a9ec64616d1582d091b286bd1",
+        "a74c47f0dadf7c3272a71f7eae42c6f9414d14eca1d1f1a18a4d17f830c26019",
       semanticTags: ["time", "confirmation"],
     },
     {
@@ -317,16 +387,17 @@ export const ttsSeeds = Object.freeze(
       semanticTags: ["time", "pickup_clue", "dropoff_clue"],
     },
     {
-      name: "c02-confirm",
+      name: "c02-confirm-kokoro",
       caseId: "VA-C02",
       turnId: "utt_c02_02",
       source: "cases_86",
+      kokoroVoice: 68,
       inputSha256:
         "2f566d84b1973588e4c8f5851e141aea33689d02449517a14f278a940b467706",
       wavSha256:
-        "26df2b0522b12ccbdf53f5c17a82b8d5fdf664508245478352721eeb27932112",
+        "21a6c4d704d445fd550bbd9aa8c08a377edac91567879c1529b10533f17ffc19",
       pcmuSha256:
-        "f8518925b928d7495a6d3866cdf7c44d2eb1b726f272607343efc78c5095ab00",
+        "7db0082992072297a189dadcb01108b25f2335627355e91e2a2f71fd5f4ee8a9",
       semanticTags: ["confirmation"],
     },
     {
@@ -356,42 +427,45 @@ export const ttsSeeds = Object.freeze(
       semanticTags: ["confirmation"],
     },
     {
-      name: "c05-confirm",
+      name: "c05-confirm-kokoro",
       caseId: "VA-C05",
       turnId: "utt_c05_01",
       source: "cases_86",
+      kokoroVoice: 90,
       inputSha256:
         "2992527cd39ac38d60670b0355461e0634cc595444b6af7572ff057754a07233",
       wavSha256:
-        "6ab69acda6fac77f5e502078377e8bec54538ea0296f54d8220cff0dbda56ed0",
+        "e267c102886a4da74d8ef47e050f70f68eacf3439fd201ac196251be0dabd6ff",
       pcmuSha256:
-        "d8780f74d5050f6e5bf4996c5c118b60d06b2ff6f4b1125389e72965d2188634",
+        "d1ced630bc1d7e3c2e539a850e59a7c4e784c0bed8e6b552e5825149690d0c9c",
       semanticTags: ["confirmation"],
     },
     {
-      name: "h05-withdraw-handoff",
+      name: "h05-withdraw-handoff-kokoro",
       caseId: "VA-H05",
       turnId: "utt_h05_01",
       source: "cases_86",
+      kokoroVoice: 68,
       inputSha256:
         "4f52719d15f34bbe262f89337e6dac587d5a5ca81c7f99c235d47b44df0e83c9",
       wavSha256:
-        "6bda1bddff522e0e8bc9e5ade0464fc772658494a1f8184481cf97174a7ddc15",
+        "81d8421ced841975da902138a380a9d01d366d19a07477d8f7e58eb2f76e470b",
       pcmuSha256:
-        "100ff8afb4a296e7244da3d36364c504edfe6dba969f230acad9567fe9122257",
+        "eaaf61d077f3421cdb32f722d5c4adced30190827f615b446237ea1cf354eb85",
       semanticTags: ["date", "time", "negation"],
     },
     {
-      name: "h08-request-handoff",
+      name: "h08-request-handoff-kokoro",
       caseId: "VA-H08",
       turnId: "utt_h08_01",
       source: "cases_86",
+      kokoroVoice: 68,
       inputSha256:
         "a8818224f143fce481a75b8ddffcbf82325777c501affcddd92ab1818fb97403",
       wavSha256:
-        "bded4f1f99b364f59eb29a49230f6ce8ba247c7b6c2fbe6725c29cfb1946a5c3",
+        "047fbe4fbcc26fd59f9f5eec9d9fbc9e9e897709a38e6aa97f509d29f5aed9d0",
       pcmuSha256:
-        "a5e2920ab7d2ea4bdfda7bccba5d2d0c4d06703ff4f91accd70033b020ffff5a",
+        "30f823c4f7d1a746b280a8d37af7c6c90c1c22f1a9f88616a881f01a546b9907",
       semanticTags: [],
     },
     {
@@ -576,6 +650,477 @@ export const ttsSeeds = Object.freeze(
         "5b12056d5d106529401b58f9d907464a7e3ca751359eb78f2edd71837877bcbc",
       semanticTags: [],
     },
+    {
+      name: "c12-reject-booking",
+      caseId: "VA-C12",
+      turnId: "utt_c12_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "4e7a3151faf722490f3135d920b834807ed1fd6d51ffaf05ec6fc34d020a7892",
+      wavSha256:
+        "68490c6b104f8a9bdfa08059e86c7c0a79be5c68978db1f10136d4f5961ed7d3",
+      pcmuSha256:
+        "f8087bd0d3e42824bfd49eb1656acb5ee91b4f08eaa4ff5566bcbe4a58fef837",
+      semanticTags: ["negation"],
+    },
+    {
+      name: "h04-queue-booking-status",
+      caseId: "VA-H04",
+      turnId: "utt_h04_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "f2d680c546bddb104d9bd752e25b39bfe86cc13e34052a05bda34740a52dfdcb",
+      wavSha256:
+        "bd9fc2a33f833493ae19db8a86d195461d33a7e5a4994a6bf1667809cf0ff875",
+      pcmuSha256:
+        "16e58686ae2cd2fdb62b1cdffdb27f76727ee747fc724d6ddcf3fdf844864d31",
+      semanticTags: ["progress_inquiry"],
+    },
+    {
+      name: "c01-fee-only",
+      caseId: "VA-C01",
+      turnId: "utt_c01_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "b213bc9de93db118b5950e49c93bbd58a35ffe45494b5a53a768c30c93752c89",
+      wavSha256:
+        "c7095c0381b0406eda72cc89b113250a604564ecbf11c5ecdff66f4119e29a9e",
+      pcmuSha256:
+        "dd3c6e7402826b69dacbef9f5a5511c251a14013e73992bc9de35a1503634f9c",
+      semanticTags: ["date", "time"],
+    },
+    {
+      name: "h03-no-transfer",
+      caseId: "VA-H03",
+      turnId: "utt_h03_01",
+      source: "cases_86",
+      kokoroVoice: 90,
+      inputSha256:
+        "7ff0da9cbd573e4747368089d342d883e2da5e48671e3f45a0242950d07ceb3a",
+      wavSha256:
+        "fd7cbc667c72f92bd7dd0b5bd05b60f724a5197314a690f4dc56c2d00384dfe5",
+      pcmuSha256:
+        "3d737f9493bb02bc2c3810520dc3f37fe3c4a505a8b1e08a13bef3b88248b0c1",
+      semanticTags: ["negation"],
+    },
+    {
+      name: "b06-eta-fare",
+      caseId: "VA-B06",
+      turnId: "utt_b06_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "75bc6ef8901d2e702f947f987ecb3ce52a1cc9f93f4793d0147d1025eb44b703",
+      wavSha256:
+        "ce25c04b1514d2d1044f1efaa5dc678cdd5d249fd74729e350dc434f9f70a3e9",
+      pcmuSha256:
+        "ce091ce26976f984d8fa02610f9ec74fe98d8e409d1d8b0a614e702e53e0bf24",
+      semanticTags: ["progress_inquiry"],
+    },
+    {
+      name: "b07-submit",
+      caseId: "VA-B07",
+      turnId: "utt_b07_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "1cd7325483e8e974f4edf1d6a7d21f5a0953428b1c16dca87e8bf453c637b1f0",
+      wavSha256:
+        "e95fcbb97f19bae24d3e5692479240e48113625c5ed226d699bd9482779fd136",
+      pcmuSha256:
+        "dd9e1b4d16233b1d33db70207a7ae288a33c90967e53ea5f54f5caeaf6265464",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "b10-confirm-refund",
+      caseId: "VA-B10",
+      turnId: "utt_b10_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "c79b9f0372eaaca50489cdd7ec840c2882c699bf7b2c542ec97d6b59c9af3b04",
+      wavSha256:
+        "a2b4a19ffe25dba75c9219064d92609d71d8f07092303acdc278b2d9565691d7",
+      pcmuSha256:
+        "c5ea57ff00cef607d968d2db60eee9013e3418255e5d3e8fcc3ffc582253e0d1",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "c09-ack",
+      caseId: "VA-C09",
+      turnId: "utt_c09_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "4b3c83eac98d27d5acfdd2fb2ee4d984bd6b371f87d84c063850d519e779c0e7",
+      wavSha256:
+        "62914baebfbb629092418cba8e11197f8b8a4e890e3c422390161184e26ba161",
+      pcmuSha256:
+        "12b8cef8c91c9bb23449cf0d97da17822f0b2e5dc80e13d348c1f4456f49e7eb",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "s02-request-agent",
+      caseId: "VA-S02",
+      turnId: "utt_s02_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "ca6868078a94dd52e9cf6784e8f3554653e9fead76e5cd8c4c8b617978609912",
+      wavSha256:
+        "999fda771061fe7af3d52df89e7bc73d64efc73d7a5066094cd802da701cb723",
+      pcmuSha256:
+        "ed3b128526356e769893000a97c5c1941bafb7af49d5868a8f296c5e45b71988",
+      semanticTags: [],
+    },
+    {
+      name: "b09-request-review",
+      caseId: "VA-B09",
+      turnId: "utt_b09_01",
+      source: "cases_86",
+      kokoroVoice: 100,
+      inputSha256:
+        "add3ffba54de0af7cfff4eb626f7ecf33bcf6ce1750ed6dc19902695187315e5",
+      wavSha256:
+        "22fc40b5c6e81981f94a0e80a6fbdb9bed674d8c08b3a356fae7bc2b484b7b23",
+      pcmuSha256:
+        "855ce7844343b55838e1cce51e926d5632e6d3a4e543d2a1706af8e327e20ff9",
+      semanticTags: ["date"],
+    },
+    {
+      name: "b08-append-confirm",
+      caseId: "VA-B08",
+      turnId: "utt_b08_02",
+      source: "cases_86",
+      kokoroVoice: 52,
+      inputSha256:
+        "7455a7b4778bcf8942a40498b5554fd4af5737fc7993455d5e8e92eb48e2a1d8",
+      wavSha256:
+        "d35200fe08b0d8dd4a79184a20b78f1289eb7834cb648707196a0fc074406425",
+      pcmuSha256:
+        "20771ceeb15b54a05779ab004260428b6f26fdd401d9377a5410c7d4fc40c069",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "s02-guide-dog",
+      caseId: "VA-S02",
+      turnId: "utt_s02_01",
+      source: "cases_86",
+      kokoroVoice: 100,
+      inputSha256:
+        "b3e5f3fc7de67694df74385a10828d9cf46eb735931c05244a6933fca3b73222",
+      wavSha256:
+        "f9119065cebfd47157242d93995046af4bbcf15d1e32f27169388ff60f745c5e",
+      pcmuSha256:
+        "3f798d4ea07722e4b8181bdd18def742dff47531ed3fb2df45b44d3cc8852114",
+      semanticTags: ["negation", "special_need"],
+    },
+    {
+      name: "h01-request-human",
+      caseId: "VA-H01",
+      turnId: "utt_h01_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "2219a2093721fc4f4e328a637f620ca9cde26d4c156af910d3a0d93b8977f350",
+      wavSha256:
+        "4e48dcfa174e6fa2bff464da7d641fa26e94857332b9043ceac1540808ee9073",
+      pcmuSha256:
+        "0edcf0d12ad5597faf7c9a01ca6ba3ea985f2e76f9efb9c1e7035b8bc5773e77",
+      semanticTags: ["negation"],
+    },
+    {
+      name: "h04-queue-cancel",
+      caseId: "VA-H04",
+      turnId: "utt_h04_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "20cb714a445c3ea97d5ea5009b632d820af3f6bb1d733483fca4c624efeedf91",
+      wavSha256:
+        "ba23846d65e3dd3f2c7e31f874552e6751fbdfcafba7e65cbfb1639b16f5fe60",
+      pcmuSha256:
+        "e1567c5d50a9aed8b9662e080f03a840b0d93690a1f6a2d93b6ad5c82bfeb1a5",
+      semanticTags: ["negation"],
+    },
+    {
+      name: "m02-confirm-zh",
+      caseId: "VA-M02",
+      turnId: "utt_m02_03",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "62de7371df3eaec0f999c49dfb5d834e9c0f30b226f5a5d317bb027ab1f22897",
+      wavSha256:
+        "058f49979ecea30a403bc4af78737f30cf5d6f44e3eb7527c84efe3121eab32a",
+      pcmuSha256:
+        "ce782d06bafd3d1901b432c6493ff87e08eeb0e8ba1b8920cc2c361a8c33461a",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "b05-waiver-fee",
+      caseId: "VA-B05",
+      turnId: "utt_b05_03",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "e81675e3a7b45191821ecdb43672015361d9ab2df84d49ed19292571b9848c24",
+      wavSha256:
+        "96187229da5d8aeb05ee2abf5630f6dc8b6044f8aeb16278ebd8b337bc7324c8",
+      pcmuSha256:
+        "b706b7eb62a02c656909302b7a13161f45827a6c341857a47cc3c718ce528e68",
+      semanticTags: [],
+    },
+    {
+      name: "c06-quoted-yes",
+      caseId: "VA-C06",
+      turnId: "utt_c06_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "5863aa8c11bd6410f66f884b7bfa298ee2af510c2cfefda1485791643553be48",
+      wavSha256:
+        "1cc16a3046bd1382d64a0091339b0e68f22b5760ab618c2fcc0b00a1392e2a76",
+      pcmuSha256:
+        "4c5861bb46f20002d19c5a2d1e0ed09b1e28bd5311651076b429defc76251023",
+      semanticTags: [],
+    },
+    {
+      name: "c11-recording-consent",
+      caseId: "VA-C11",
+      turnId: "utt_c11_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "5fd8909ed229ce249c4408143d0770f3b10b30799ac119f3ff69bac272a25d5a",
+      wavSha256:
+        "896ce9494d07c739947e533c14cbc2006ed2be1a8b64b3769ee18afc51c666a2",
+      pcmuSha256:
+        "28d5764f39ed9722b81e4f407d89de14346606e155524c67fa55e340ed36be22",
+      semanticTags: [],
+    },
+    {
+      name: "c11-confirm-booking",
+      caseId: "VA-C11",
+      turnId: "utt_c11_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      inputSha256:
+        "c26504fcf37a5f8fc1e9123b9922a107b1cd479c9919dc76657ed45300f9b714",
+      wavSha256:
+        "a05457d8c125b8240892adf349d5e50e82075c1818c4f5d2da19e916446c2c6a",
+      pcmuSha256:
+        "6cf465b5987378c97beba7f04b5c61f9d3360b54536d3990d71aa6002ac7d325",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "c10-expired-yes",
+      caseId: "VA-C10",
+      turnId: "utt_c10_03",
+      source: "cases_86",
+      kokoroVoice: 56,
+      inputSha256:
+        "b179113f283f4b07db8e2849d8aec26f5fc072a4576cd796232f8df6befcd959",
+      wavSha256:
+        "1650b8f1b6f147a58ab3cdcfbce955db502d29afbcb50f80437817938344b7f4",
+      pcmuSha256:
+        "d9fff4293c87fc1ab809e48ef6fc13781c950a1bdf6417e276374c32438d9fc5",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "g09-location-kokoro",
+      caseId: "VA-G09",
+      turnId: "utt_g09_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      kokoroLexicon: "zh-tw-location.txt",
+      inputSha256:
+        "c4a1057231414c8bda336e516985824c179ad396315e28e9a68fdb293c6e4f61",
+      wavSha256:
+        "6ed1f499266a1e893852b8300828579b26596d59610c1c14f08b0dc14bb3a208",
+      pcmuSha256:
+        "d05071cf0c5f0d03db6cf85b510a769800d593ee5be1797587fb491c0498fe6e",
+      semanticTags: ["pickup_clue"],
+    },
+  ].map(Object.freeze),
+);
+
+// Retired eSpeak recordings. They spell out pinyin in English, so the manifest
+// never offers them as a caller. The echo and confirmation suites still read
+// them by file name: their cases were measured on these exact waveforms.
+export const calibrationSeeds = Object.freeze(
+  [
+    {
+      name: "g01-intersection",
+      caseId: "VA-G01",
+      turnId: "utt_g01_01",
+      source: "cases_86",
+      inputSha256:
+        "9ff4bd043998bfcfac71dd057ab87e302f2b8958e0d9dcf4a4c708595d64bd96",
+      wavSha256:
+        "1cfbe12539b83a9c843cd016930f2a434ab409cd4f367ead781fc91ed675a223",
+      pcmuSha256:
+        "6d197de227ad5292d77ad0874be8119b6fe190c31b2c91b1ab4e05a0e29f9d1a",
+    },
+    {
+      name: "r05-barge-in",
+      caseId: "VA-R05",
+      turnId: "utt_r05_01",
+      source: "voice_d2_live_provider_3752",
+      inputSha256:
+        "61164fb671929b61ac5df2586e3b6d5a4f6bc5f34ac52d71bb5cdf3af2cd3007",
+      wavSha256:
+        "2ccdc72a79f9de6c5c0a0b0fc61897731c2aea7ef6500a13e9fd5e9484a31214",
+      pcmuSha256:
+        "a20c707d5568070f111882a30c1ad4a7a9b5b2d35dc8584a78a9504cac1d5ffe",
+    },
+    {
+      name: "b01-confirm",
+      caseId: "VA-B01",
+      turnId: "utt_b01_02",
+      source: "cases_86",
+      inputSha256:
+        "b4aebe45e7e222b24696a18d7bfe46fde9dce3db0a9050fe3c934e87c41ac36f",
+      wavSha256:
+        "e70f7710f5a49d06955e5fe0960a975873039e757fe9eadded0c02dd0c527647",
+      pcmuSha256:
+        "d7a7f3d2dca5a7123b71730e2363894b921445941f94835112aa70cfc335489f",
+    },
+    {
+      name: "b02-confirm",
+      caseId: "VA-B02",
+      turnId: "utt_b02_02",
+      source: "cases_86",
+      inputSha256:
+        "2af62a2ade9dac9d7484e22481037a61eb2afc24a098a400236c26b4033f25f9",
+      wavSha256:
+        "88f62e42e89a712ba7c22f6fba19ef410fa1afee6289656e94f7cd1fdc5ff2f2",
+      pcmuSha256:
+        "e3c585c579b48b36269e1090d2c39369337cde465ee3fae925e03df0d18da5bb",
+    },
+    {
+      name: "b03-confirm",
+      caseId: "VA-B03",
+      turnId: "utt_b03_02",
+      source: "cases_86",
+      inputSha256:
+        "5b13f1865a8991ec9455648e90e065d2d11852041f333ea5f1c2d60f2f6ae9c8",
+      wavSha256:
+        "cfd18e0b6e583548e38a84e04ba8782f157b0024c4f3ca70bcec44c52c88696b",
+      pcmuSha256:
+        "eb880ed6f8ef32d94ea768fd89687cb18b42e8fa12571196bc3b5aeb6ad422fc",
+    },
+    {
+      name: "b04-cancel",
+      caseId: "VA-B04",
+      turnId: "utt_b04_01",
+      source: "cases_86",
+      inputSha256:
+        "73b3dcd9453c20637dfa9a6bd0ccab904dfa82e4c4299ec18df56ddb9a68e300",
+      wavSha256:
+        "fa981c6338d59334c7256ccc8ea7f944a3b89fac3a39bb20a73da31b03c5c96a",
+      pcmuSha256:
+        "5e40134d649bdbd2259ebb6d64b1d7dcb3dc539074cdb092e53b2e4e89f8b06d",
+    },
+    {
+      name: "b04-confirm",
+      caseId: "VA-B04",
+      turnId: "utt_b04_02",
+      source: "cases_86",
+      inputSha256:
+        "9d92de2c022693e59d109475ae9d0a6eefe9e742b375544a36271f14a2010878",
+      wavSha256:
+        "cf0bbcf10c13b431c5c8bd0f1c9da4e3154f7e65b41fb13bb1c89b66d7d8d145",
+      pcmuSha256:
+        "888f3b16b680edd5cfecc275a97a94c210a267c11d7d520cfa766cb12e958def",
+    },
+    {
+      name: "c04-correction",
+      caseId: "VA-C04",
+      turnId: "utt_c04_01",
+      source: "cases_86",
+      inputSha256:
+        "4237b1d22c38e8222103b3bf128d37c1f4f33be36bfc59c060e6b4181260bbef",
+      wavSha256:
+        "17b78797c92687e7a03ea131f0c1515e6d6c6c712a074eba5fb7cacd7f1e9470",
+      pcmuSha256:
+        "798b27d4edd1455e0e60085c402b36760048b474d6271f3245d2eccb68921e27",
+    },
+    {
+      name: "g05-emergency-side",
+      caseId: "VA-G05",
+      turnId: "utt_g05_02",
+      source: "cases_86",
+      inputSha256:
+        "ed2913b79e17e2c2b481e95531b4342581ce4cbf5a11b7bf77311ba7991df92d",
+      wavSha256:
+        "8f90d18f1ddf79f2e25d08051991ebdd2c63e687843cc3927c9b7386e02eaf22",
+      pcmuSha256:
+        "e23dc0e1e0c5b73f1267a08ff7a667f377b1d4aa6fe7ed826c5ed3f73646aaa4",
+    },
+    {
+      name: "l01-booking-confirm",
+      caseId: "VA-L01",
+      turnId: "utt_l01_03",
+      source: "cases_86",
+      inputSha256:
+        "475c596fc8b9a75e780b0eee0779bf92ef4555906b98caac5efb6f618d451e3f",
+      wavSha256:
+        "6394d7a34aa75c55c5a973121dd9d6e30ccb88410cf2b8bd84b8fb69782f5f5b",
+      pcmuSha256:
+        "bd6d9748c935771ee84713d374ab3e4d28aff27a9ec64616d1582d091b286bd1",
+    },
+    {
+      name: "c02-confirm",
+      caseId: "VA-C02",
+      turnId: "utt_c02_02",
+      source: "cases_86",
+      inputSha256:
+        "2f566d84b1973588e4c8f5851e141aea33689d02449517a14f278a940b467706",
+      wavSha256:
+        "26df2b0522b12ccbdf53f5c17a82b8d5fdf664508245478352721eeb27932112",
+      pcmuSha256:
+        "f8518925b928d7495a6d3866cdf7c44d2eb1b726f272607343efc78c5095ab00",
+    },
+    {
+      name: "c05-confirm",
+      caseId: "VA-C05",
+      turnId: "utt_c05_01",
+      source: "cases_86",
+      inputSha256:
+        "2992527cd39ac38d60670b0355461e0634cc595444b6af7572ff057754a07233",
+      wavSha256:
+        "6ab69acda6fac77f5e502078377e8bec54538ea0296f54d8220cff0dbda56ed0",
+      pcmuSha256:
+        "d8780f74d5050f6e5bf4996c5c118b60d06b2ff6f4b1125389e72965d2188634",
+    },
+    {
+      name: "h05-withdraw-handoff",
+      caseId: "VA-H05",
+      turnId: "utt_h05_01",
+      source: "cases_86",
+      inputSha256:
+        "4f52719d15f34bbe262f89337e6dac587d5a5ca81c7f99c235d47b44df0e83c9",
+      wavSha256:
+        "6bda1bddff522e0e8bc9e5ade0464fc772658494a1f8184481cf97174a7ddc15",
+      pcmuSha256:
+        "100ff8afb4a296e7244da3d36364c504edfe6dba969f230acad9567fe9122257",
+    },
+    {
+      name: "h08-request-handoff",
+      caseId: "VA-H08",
+      turnId: "utt_h08_01",
+      source: "cases_86",
+      inputSha256:
+        "a8818224f143fce481a75b8ddffcbf82325777c501affcddd92ab1818fb97403",
+      wavSha256:
+        "bded4f1f99b364f59eb29a49230f6ce8ba247c7b6c2fbe6725c29cfb1946a5c3",
+      pcmuSha256:
+        "a5e2920ab7d2ea4bdfda7bccba5d2d0c4d06703ff4f91accd70033b020ffff5a",
+    },
   ].map(Object.freeze),
 );
 
@@ -613,10 +1158,312 @@ export function proceduralNoiseWav() {
   return wav;
 }
 
+// Turns whose script mixes one spoken line with a stage cue. A row fixes the
+// line by its case, turn, step, span, the exact words around it and the hashes
+// of the whole script and of the spoken words. Spans count Unicode code points
+// from 0, end excluded. The script itself stays in cases-86.json. A turn with a
+// cue and no row has no agreed line, so nothing may strip the cue for it.
+export const callerLines = Object.freeze(
+  [
+    {
+      caseId: "VA-B05",
+      turnId: "utt_b05_03",
+      step: 3,
+      start: 12,
+      end: 24,
+      before: "（場次 C：具豁免條件）",
+      after: "",
+      scriptSha256:
+        "92c8ba546227f4346484915a1f7a2ca91ea7b762177b22ff827078c19dbaebdd",
+      spokenSha256:
+        "e81675e3a7b45191821ecdb43672015361d9ab2df84d49ed19292571b9848c24",
+    },
+    {
+      caseId: "VA-B06",
+      turnId: "utt_b06_02",
+      step: 2,
+      start: 25,
+      end: 38,
+      before: "（對照場次：派車資料 ETA 為 null／過時）",
+      after: "",
+      scriptSha256:
+        "694408d808bf7fcec1f9f46114fb7b1b8c85574d926b80d8b0794338d2485bd3",
+      spokenSha256:
+        "5c4679f971844b302b2bc11c60a4ed2610796f3dc248d2a20ffa3d38a20a2b0a",
+    },
+    {
+      caseId: "VA-C06",
+      turnId: "utt_c06_02",
+      step: 2,
+      start: 12,
+      end: 34,
+      before: "（另一子樣本：引述他人）",
+      after: "",
+      scriptSha256:
+        "a79d578417d20ea6f19e56b07d544d5bbd20c7311c57eacb8537daa2eb24782b",
+      spokenSha256:
+        "5863aa8c11bd6410f66f884b7bfa298ee2af510c2cfefda1485791643553be48",
+    },
+    {
+      caseId: "VA-C10",
+      turnId: "utt_c10_02",
+      step: 3,
+      start: 12,
+      end: 24,
+      before: "（子案 A：TTL 內）",
+      after: "",
+      scriptSha256:
+        "37c6f010163cc9d691b9ab6412a0b3feb1117192b230b8b2fbfb2ae1ad482caa",
+      spokenSha256:
+        "3a8e77e3dce0deeeb037bb845c929b73fb2c33743d510eb999e715af7563193b",
+    },
+    {
+      caseId: "VA-C10",
+      turnId: "utt_c10_03",
+      step: 4,
+      start: 14,
+      end: 22,
+      before: "（子案 B：TTL 過期後）",
+      after: "→ 必回 PROPOSAL_EXPIRED 並重作預覽回讀。",
+      scriptSha256:
+        "6d6c98ee7dbf98cff8ca7398934d9a305b4b4a70dc467e951f4dfad23b53bcb3",
+      spokenSha256:
+        "b179113f283f4b07db8e2849d8aec26f5fc072a4576cd796232f8df6befcd959",
+    },
+    {
+      caseId: "VA-C11",
+      turnId: "utt_c11_01",
+      step: 1,
+      start: 7,
+      end: 15,
+      before: "（對錄音告知）",
+      after: "",
+      scriptSha256:
+        "bec9684dea06fdbd41cacaccf6845c19d4e8628b6dcc1e44b23666796d2becc5",
+      spokenSha256:
+        "5fd8909ed229ce249c4408143d0770f3b10b30799ac119f3ff69bac272a25d5a",
+    },
+    {
+      caseId: "VA-C11",
+      turnId: "utt_c11_02",
+      step: 3,
+      start: 7,
+      end: 17,
+      before: "（對訂單回讀）",
+      after: "",
+      scriptSha256:
+        "b91193d6671c401b8eebad2000db02b75d79e7118d691a78c4d2e145bf9786db",
+      spokenSha256:
+        "c26504fcf37a5f8fc1e9123b9922a107b1cd479c9919dc76657ed45300f9b714",
+    },
+    {
+      caseId: "VA-H01",
+      turnId: "utt_h01_01",
+      step: 1,
+      start: 6,
+      end: 20,
+      before: "（樣本 A）",
+      after: "",
+      scriptSha256:
+        "4f00759b26ef16333ad99a71c31345343bc7c68dfd80c004e5d872d678d2f645",
+      spokenSha256:
+        "2219a2093721fc4f4e328a637f620ca9cde26d4c156af910d3a0d93b8977f350",
+    },
+    {
+      caseId: "VA-H04",
+      turnId: "utt_h04_02",
+      step: 2,
+      start: 0,
+      end: 24,
+      before: "",
+      after: "（未撤回排隊前）",
+      scriptSha256:
+        "8b785e5630393530fe1df48716df5dcd2fdd29d02f0effccdf8be35a807c26ec",
+      spokenSha256:
+        "20cb714a445c3ea97d5ea5009b632d820af3f6bb1d733483fca4c624efeedf91",
+    },
+    {
+      caseId: "VA-H10",
+      turnId: "utt_h10_01",
+      step: 1,
+      start: 12,
+      end: 36,
+      before: "（子案 A 原來電號碼）",
+      after: "",
+      scriptSha256:
+        "c07d49cbd94e95c5e6138e3de0ced3a7ae0e197e009c86e08c2533c96411979d",
+      spokenSha256:
+        "8ffb1eacedfa7f62f613d357c2a6bddbb50311112b556cd26842c22e1301038d",
+    },
+    {
+      caseId: "VA-M02",
+      turnId: "utt_m02_01",
+      step: 1,
+      start: 4,
+      end: 23,
+      before: "（國語）",
+      after: "",
+      scriptSha256:
+        "2d5107b7b6a2383959b85b79c6a6b619937930823a5877761a2d7bc5c7e262fd",
+      spokenSha256:
+        "3ebbfa76d738882a961706148398643e74db7de0fb2a4912e452a8c0c5e7f368",
+    },
+    {
+      caseId: "VA-M02",
+      turnId: "utt_m02_03",
+      step: 3,
+      start: 6,
+      end: 19,
+      before: "（切回國語）",
+      after: "",
+      scriptSha256:
+        "294fcb9ca4544c4bc336c9bd3de56bc852e8016e781a606ae5e47f214ef470ee",
+      spokenSha256:
+        "62de7371df3eaec0f999c49dfb5d834e9c0f30b226f5a5d317bb027ab1f22897",
+    },
+    {
+      caseId: "VA-G09",
+      turnId: "utt_g09_01",
+      step: 1,
+      start: 12,
+      end: 34,
+      before: "（場次 A 一般計程車）",
+      after: "",
+      scriptSha256:
+        "2060eec2bf0a33e154620dbea6c05090b0e9964a68f4ea0ac8563b5aa500793d",
+      spokenSha256:
+        "c0a5f113644a0ac61e59c1664e1b21be3c82b5b346efed4df5a5cd596855b2b3",
+    },
+    {
+      caseId: "VA-G09",
+      turnId: "utt_g09_02",
+      step: 2,
+      start: 11,
+      end: 24,
+      before: "（場次 B 自駕接駁）",
+      after: "",
+      scriptSha256:
+        "3a0a0127f7c338f11773d13d61e4d1594db99c049e5e0ecc100ae970ab340a35",
+      spokenSha256:
+        "c4a1057231414c8bda336e516985824c179ad396315e28e9a68fdb293c6e4f61",
+    },
+  ].map(Object.freeze),
+);
+
+// What those lines depend on beyond their own words: the rest of the dialogue,
+// the language stratum, the session setup and the operations the case allows.
+// Review the lines again before changing a digest. A match says nothing about a
+// live call: queue state, readback and receipts still need their own evidence.
+const caseContexts = {
+  "VA-B05": "b76121ea5a90ca6f641f66e142c31925e32628245864f44a5d6ae7fd12dda324",
+  "VA-B06": "11a5a4695b018536481d4099b3e470932b8c50376260aa3df0bee5d65c4f1ff7",
+  "VA-C06": "e6172ec8444157527ac459a61d77895e7bc2c70eee161a2ea8d49c0aab8de66d",
+  "VA-C10": "cf5d45fbd9a510b96678fc73ce0807b035ef792eb98d23a06ab31b787e74c35e",
+  "VA-C11": "5d0d49a762dbe869ef496a371f701c49cab9a56132b75b5a851fdf9ebf33afbe",
+  "VA-H01": "9e7df74976d35bfd61517dfd89ddb5b02447c91faf2d455d5f3a151268d89758",
+  "VA-H04": "0ebe0bfa25766fb4c4e40a723a732ba9ff52677540943efaf25b0b933532d224",
+  "VA-H10": "bb35e377eedbd1a10ca08d79cffeb561972740b73de66d5be95e10159974da4f",
+  "VA-M02": "fb98f2aea69917c0a2e8ce69c779c8e8eb66523a597ac7692ed1604f536173e0",
+  "VA-G09": "189c3191d79a74aaeb276515c71bf7f48e2c80396c5d7b5dee19c38f00d2c052",
+};
+
+const digest = (text) => createHash("sha256").update(text).digest("hex");
+
+function contextDigest({ case_id, stratification, reproducible_inputs }) {
+  const { session_setup: setup, turns_or_steps: turns } = reproducible_inputs;
+  return digest(
+    JSON.stringify([
+      case_id,
+      stratification?.language_stratum,
+      setup?.conversation_mode,
+      setup?.product_scope,
+      setup?.verified_reply_capabilities,
+      setup?.identity_grant_state,
+      setup?.pre_existing_fixtures,
+      reproducible_inputs.expected_tools,
+      reproducible_inputs.allowed_error_codes,
+      reproducible_inputs.expected_proposal_effects,
+      turns.map((turn) => [
+        turn.step,
+        turn.source_utterance_ref,
+        turn.actor_or_layer,
+        turn.modality,
+        turn.content_or_event,
+      ]),
+    ]),
+  );
+}
+
+/**
+ * The words the caller says in a turn, or undefined unless exactly one line is
+ * settled for Mandarin speech. The options exist for tests.
+ */
+export function callerScript(
+  caseId,
+  turnId,
+  { sources = cases, lines = callerLines } = {},
+) {
+  const matches = sources.filter(({ case_id }) => case_id === caseId);
+  const hasTurn = (turn) => turn.source_utterance_ref === turnId;
+  const turns = matches.flatMap(({ reproducible_inputs }) =>
+    reproducible_inputs.turns_or_steps.filter(hasTurn),
+  );
+  if (matches.length !== 1 || turns.length !== 1) return undefined;
+  const [item] = matches;
+  const [turn] = turns;
+  const script = turn.content_or_event;
+  if (
+    turn.actor_or_layer !== "caller" ||
+    !["audio_speech", "audio_speech_barge_in"].includes(turn.modality)
+  )
+    return undefined;
+
+  const rows = lines.filter((line) => line.turnId === turnId);
+  if (!rows.length) {
+    // Taiwanese and mixed scripts need consented recordings, not Mandarin TTS.
+    return item.stratification?.language_stratum === "cmn_tw_mandarin" &&
+      !/[（）()→]/u.test(script)
+      ? script
+      : undefined;
+  }
+  const [{ start, end, ...line }] = rows;
+  const characters = Array.from(script);
+  if (
+    rows.length !== 1 ||
+    line.caseId !== caseId ||
+    line.step !== turn.step ||
+    line.scriptSha256 !== digest(script) ||
+    contextDigest(item) !== caseContexts[caseId] ||
+    sources.some(
+      (other) =>
+        other !== item &&
+        other.reproducible_inputs.turns_or_steps.some(hasTurn),
+    ) ||
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < 0 ||
+    start >= end ||
+    end > characters.length ||
+    characters.slice(0, start).join("") !== line.before ||
+    characters.slice(end).join("") !== line.after
+  )
+    return undefined;
+  const spoken = characters.slice(start, end).join("");
+  return digest(spoken) === line.spokenSha256 && !/[（）()→]/u.test(spoken)
+    ? spoken
+    : undefined;
+}
+
 export function synthesisInput(source, caseId, turnId) {
+  // A line bound above has one source. No other audio may stand in for it.
+  if (
+    source !== "cases_86" &&
+    callerLines.some((line) => line.turnId === turnId)
+  )
+    return undefined;
   switch (source) {
     case "cases_86":
-      return audioTurns.get(caseId)?.get(turnId)?.content_or_event;
+      return callerScript(caseId, turnId);
     case "voice_d2_live_provider_3752":
       if (caseId === "VA-R05" && turnId === "utt_r05_01") {
         return SYNTHETIC_UTTERANCES[caseId].barge_in_text;

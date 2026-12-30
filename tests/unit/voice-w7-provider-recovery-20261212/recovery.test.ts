@@ -118,6 +118,14 @@ class Wire extends EventEmitter implements NativeVoiceTransportLike {
   }
 }
 
+// One pickup in the two spellings a provider may send. A reservation is made
+// at most 30 days ahead, so the date follows the clock.
+const pickupDay = new Date(Date.now() + 5 * 86_400_000)
+  .toISOString()
+  .slice(0, 10);
+const PICKUP_AT = `${pickupDay}T08:30:00+08:00`;
+const PICKUP_AT_UTC = `${pickupDay}T00:30:00Z`;
+
 const bridges: { close(): void }[] = [];
 afterEach(() => {
   for (const bridge of bridges.splice(0)) bridge.close();
@@ -1656,6 +1664,22 @@ function domain(
           .map((p) => ({ proposal_ref: p.proposalRef })),
       };
     }
+    if (sql.includes("FROM voice.line_binding")) {
+      return {
+        rows: [
+          {
+            line_binding_id: String(args[0] ?? "line"),
+            dnis: "0255501001",
+            brand_id: "brand",
+          },
+        ],
+      };
+    }
+    if (sql.includes("FROM admin.feature_flags")) {
+      return sql.includes("ANY($1")
+        ? { rows: [] }
+        : { rows: [{ enabled: false }] };
+    }
     return { rows: [] };
   });
   const stored = new VoiceBookingRepository({
@@ -1710,6 +1734,7 @@ function domain(
     findSessionById: async () => ({
       ...claims,
       callId: "call",
+      lineBindingId: "line",
       controlOwner: "ai",
       conversationMode: "active",
       sessionVersion: f.session.session_version,
@@ -2967,7 +2992,7 @@ it.each([1, 2])(
           ? { mode: "on_demand" }
           : {
               mode: "scheduled",
-              pickup_at: "2030-12-20T08:30:00+08:00",
+              pickup_at: PICKUP_AT,
               time_zone: "Asia/Taipei",
             },
       luggage_count: n,
@@ -5262,7 +5287,7 @@ it.each([
     wire.start("first");
     const scheduled = {
       mode: "scheduled",
-      pickup_at: "2030-12-20T08:30:00+08:00",
+      pickup_at: PICKUP_AT,
       time_zone: "Asia/Taipei",
     };
     wire.propose("first", "first", "prepare_booking", {
@@ -5297,7 +5322,7 @@ it.each([
     if (scenario === "new destination") args.dropoff_location_ref = "another";
     if (scenario === "new time") args.timing = scheduled;
     if (scenario === "same instant")
-      args.timing = { ...scheduled, pickup_at: "2030-12-20T00:30:00Z" };
+      args.timing = { ...scheduled, pickup_at: PICKUP_AT_UTC };
     const count = f.calls.length;
     next.propose("resumed", "retry", call.name, args);
     await tick();
@@ -5542,7 +5567,7 @@ it.each([
             scenario === "different time"
               ? {
                   mode: "scheduled",
-                  pickup_at: "2030-12-20T08:30:00+08:00",
+                  pickup_at: PICKUP_AT,
                   time_zone: "Asia/Taipei",
                 }
               : { mode: "on_demand" },
@@ -5580,7 +5605,7 @@ async function editTrip(generation: number, field: string, hold = true) {
       ? {
           timing: {
             mode: "scheduled",
-            pickup_at: "2030-12-20T08:30:00+08:00",
+            pickup_at: PICKUP_AT,
             time_zone: "Asia/Taipei",
           },
         }

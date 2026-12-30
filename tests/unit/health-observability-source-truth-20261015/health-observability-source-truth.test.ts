@@ -16,7 +16,10 @@ import { ForwarderService } from "../../../apps/api/src/modules/forwarder/forwar
 import { OperationalObservabilityController } from "../../../apps/api/src/modules/operational-observability/operational-observability.controller";
 import { OperationalObservabilityService } from "../../../apps/api/src/modules/operational-observability/operational-observability.service";
 import * as drtsApiClient from "../../../packages/api-client/src/index";
-import { ApiClient, ApiClientError } from "../../../packages/api-client/src/index";
+import {
+  ApiClient,
+  ApiClientError,
+} from "../../../packages/api-client/src/index";
 import * as drtsContracts from "../../../packages/contracts/src/index";
 import type {
   AdapterHealthRecord,
@@ -1502,9 +1505,7 @@ describe("HEALTH-OBSERVABILITY-SOURCE-TRUTH-20261015", () => {
       // Valid queue 0 lag minutes vs null lag when queue is empty
       const emptyQueueSnapshot = await observabilityService.getSnapshot();
       expect(emptyQueueSnapshot.dispatch.queueDepth).toBe(0);
-      expect(
-        emptyQueueSnapshot.dispatch.oldestReadyOrderLagMinutes,
-      ).toBeNull();
+      expect(emptyQueueSnapshot.dispatch.oldestReadyOrderLagMinutes).toBeNull();
 
       const nowIso = new Date().toISOString();
       ownedOrders.push({
@@ -1583,7 +1584,7 @@ describe("HEALTH-OBSERVABILITY-SOURCE-TRUTH-20261015", () => {
         if (url.pathname === "/api/forwarder/orders") {
           return new Response(
             JSON.stringify(
-              forwarderController.listForwardedOrders("req-orders"),
+              await forwarderController.listForwardedOrders("req-orders"),
             ),
             { status: 200, headers: { "Content-Type": "application/json" } },
           );

@@ -107,10 +107,19 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+// ISO-8601, the only date format in the evidence schema. Date.parse also takes looser text and may
+// read another day than the one written ("2026-02-28 Mar" becomes March 2).
+const ISO_DATE_PATTERN =
+  /^\d{4}(?:-\d{2}(?:-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?)?)?$/i;
+
 function isParsableDate(value) {
-  if (!isNonEmptyString(value)) return false;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed);
+  if (!isNonEmptyString(value) || !ISO_DATE_PATTERN.test(value)) return false;
+  // Date.parse rolls a nonexistent day over (February 30 becomes March 2), so the written day has to
+  // survive a round trip. It is checked without its offset, which may legitimately change the UTC day.
+  const writtenDay = value.slice(0, 10);
+  const parsedDay = Date.parse(writtenDay);
+  if (!Number.isFinite(parsedDay) || !new Date(parsedDay).toISOString().startsWith(writtenDay)) return false;
+  return Number.isFinite(Date.parse(value));
 }
 
 function isCallCount(value) {
