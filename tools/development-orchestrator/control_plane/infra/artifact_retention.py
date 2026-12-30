@@ -31,14 +31,6 @@ RETENTION_TARGETS: tuple[tuple[str, str, str, float], ...] = (
     ("worker-results", "*", "worker_result_retention_days", 14.0),
 )
 
-# Seconds before a release prune is killed. It gets less than that for itself:
-# killed halfway, it leaves a release out of its place until the next one, and no
-# word of the rest.
-RELEASE_PRUNE_TIMEOUT = 300
-# Seconds it then has to put the release back and write its record. The supervisor
-# has 30 to stop in, and needs some of them itself.
-RELEASE_PRUNE_STOP_TIMEOUT = 15
-
 
 def artifact_retention_settings(config: dict[str, Any]) -> dict[str, Any]:
     supervisor = config.get("supervisor") if isinstance(config.get("supervisor"), dict) else {}
@@ -171,33 +163,13 @@ def prune_runtime_artifacts(
     }
 
 
-def _run_release_prune(command: list[str]) -> subprocess.CompletedProcess:
-    """`subprocess.run`, but the command is told to stop before it is killed.
-
-    `run` kills it at once when anything interrupts the wait, and a supervisor
-    that is told to stop raises just there.
-    """
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
-        try:
-            stdout, stderr = process.communicate(timeout=RELEASE_PRUNE_TIMEOUT)
-        except BaseException:
-            process.terminate()
-            try:
-                process.wait(timeout=RELEASE_PRUNE_STOP_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                process.kill()
-            raise
-    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-
-
 def prune_stale_releases(config: dict[str, Any], settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run the release lifecycle's own prune, which nothing was scheduling.
 
     bin/release-lifecycle.py already implements this correctly -- it protects
     every pointed-to release, the manifest's rollback entries, the N most
-    recent, anything with a dirty or nested worktree, anything a process still
-    runs from or someone locked with a reason of their own, and anything inside a
-    grace period, and it appends an audit record either way. It defaults to a
+    recent, anything with a dirty or nested worktree, anything locked or still used
+    by a live process, and anything inside a grace period, and it appends an audit record either way. It defaults to a
     dry run, and no caller ever passed --apply, so 14 releases and 902 MB
     accumulated behind a working tool.
 
@@ -215,7 +187,7 @@ def prune_stale_releases(config: dict[str, Any], settings: dict[str, Any] | None
     except KeyError as exc:
         return {"enabled": True, "ok": False, "error": str(exc)[:240]}
     try:
-        result = _run_release_prune(
+        result = subprocess.run(
             [
                 sys.executable,
                 str(script),
@@ -225,26 +197,27 @@ def prune_stale_releases(config: dict[str, Any], settings: dict[str, Any] | None
                 str(keep),
                 "--min-age-hours",
                 str(min_age_hours),
-                "--time-limit",
-                str(RELEASE_PRUNE_TIMEOUT * 0.9),
                 "--apply",
                 "prune",
             ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=300,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return {"enabled": True, "ok": False, "error": str(exc)[:240]}
+    outcome: dict[str, Any] = {"enabled": True, "ok": result.returncode == 0, "removed": None}
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip().replace("\n", " | ")
+        outcome["error"] = detail[:240]
     try:
         payload = json.loads(result.stdout or "{}")
     except json.JSONDecodeError:
-        payload = None
-    outcome: dict[str, Any] = {"enabled": True, "ok": result.returncode == 0, "removed": None}
-    if payload is not None:
-        removed = [entry["release"] for entry in payload.get("releases", []) if entry.get("removed")]
-        outcome.update({"removed": len(removed), "releases": removed[:10]})
-    if result.returncode != 0:
-        # One release failing no longer stops the rest, so report both halves.
-        detail = (result.stderr or result.stdout or "").strip().replace("\n", " | ")
-        outcome["error"] = detail[:240]
+        return outcome
+    # One failure no longer ends the pass, so a failed one also says what went.
+    removed = [entry["release"] for entry in payload.get("releases", []) if entry.get("removed")]
+    outcome.update(removed=len(removed), releases=removed[:10])
     return outcome
 
 
