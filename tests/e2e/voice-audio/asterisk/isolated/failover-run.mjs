@@ -44,6 +44,11 @@ async function request(port, path, options) {
     signal: AbortSignal.timeout(5000),
     ...options,
   });
+  // The PBX's HTTP listener can precede its ARI modules.
+  if (response.status === 404) {
+    await response.body.cancel();
+    return { status: 404 };
+  }
   return { status: response.status, body: await response.json() };
 }
 
@@ -181,10 +186,11 @@ export async function runFailover(ctx) {
     });
     own(pbx.process);
     const authorization = `Basic ${Buffer.from(`${app}:${password}`).toString("base64")}`;
-    const ari = async (path) => {
+    const ari = async (path, booting = false) => {
       const { status, body } = await request(ports.ari, `/ari${path}`, {
         headers: { authorization },
       });
+      if (booting && status === 404) return;
       check(status === 200, `${role} ARI ${path} HTTP ${status}`);
       return body;
     };
@@ -193,7 +199,7 @@ export async function runFailover(ctx) {
       async () => {
         check(!exited(pbx.process), `${role} PBX exited`);
         try {
-          return await ari("/asterisk/info");
+          return await ari("/asterisk/info", true);
         } catch (error) {
           if (error.cause?.code !== "ECONNREFUSED") throw error;
         }
@@ -202,8 +208,8 @@ export async function runFailover(ctx) {
     );
     const entity = info.system.entity_id;
     check(
-      info.system.version === PINS.asteriskVersion,
-      "unexpected_pbx_version",
+      info.system.version === PINS.asteriskVersion && info.config.name === role,
+      "unexpected_pbx_version_or_name",
     );
     const owner = async (port, protocol, process) => {
       const sockets = await ctx.text("ss", [protocol, `sport = :${port}`]);
@@ -223,8 +229,14 @@ export async function runFailover(ctx) {
       onMediaText: () => {},
     });
     cleanups.push(() => relay.close());
+    const facts = (summary[role] = { entity, version: info.system.version });
     const key = ctx.secret();
-    const worker = own(ctx.startWorker(directory, password, ports, key));
+    const worker = ctx.startWorker(directory, password, ports, key);
+    cleanups.push(async () => {
+      await stop(worker, "SIGTERM", 20000);
+      const outcome = read(`${directory}/worker.log`).match(/Drain complete\. Drained \d+ sessions \(timedOut: (true|false)\)/u);
+      if (outcome) summary[role].timedOut = outcome[1] === "true";
+    });
     let subscribed = false;
     void relay.connected.then(() => {
       subscribed = true;
@@ -256,7 +268,6 @@ export async function runFailover(ctx) {
       );
       return response.status;
     }
-    const facts = (summary[role] = { entity, version: info.system.version });
     cleanups.push(() => {
       facts.ariEvents = events.map((e) => e.type);
       facts.gaps = gaps;

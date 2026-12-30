@@ -60,10 +60,10 @@ if [[ ${VOICE_ISOLATED_USE_CACHE:-0} == 1 ]]; then
   docker image inspect --format '{{.Id}}' drts-voice-asterisk:local >"$evidence/image-id.txt"
 else
   docker build --quiet --tag drts-sip-ua-spike:local - \
-  <"$here/../../sip-ua-spike/Dockerfile.isolated-tools" >"$evidence/spike-image-id.txt"
-# initdb needs an account for the user the container runs as.
-docker build --quiet --tag drts-voice-asterisk:local --build-arg "RUN_UID=$(id -u)" - \
-  >"$evidence/image-id.txt" <<'DOCKERFILE'
+    <"$here/../../sip-ua-spike/Dockerfile.isolated-tools" >"$evidence/spike-image-id.txt"
+  # initdb needs an account for the user the container runs as.
+  docker build --quiet --tag drts-voice-asterisk:local --build-arg "RUN_UID=$(id -u)" - \
+    >"$evidence/image-id.txt" <<'DOCKERFILE'
 FROM drts-sip-ua-spike:local
 RUN apt-get update && apt-get install -y --no-install-recommends postgresql-16 postgresql-16-postgis-3
 ARG RUN_UID
