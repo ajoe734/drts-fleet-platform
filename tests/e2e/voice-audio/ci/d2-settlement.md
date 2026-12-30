@@ -45,11 +45,19 @@ const result = await verifyD2Settlement(
 | `cases[]`       | 依原計畫順序逐案列出 `caseId, attemptIdHash, connections, jobCpuUsdMicros, jobMemoryUsdMicros, ttsUsdMicros, geoUsdMicros`。共用 Job 成本由計費來源分攤一次。未執行案也要列，attempt hash 為 null，連線清單為空，各項明列 0。                          |
 | `connections[]` | 每條連線一列，含 `sessionIdHash, inputAudioMs, outputAudioMs, inputTokens, outputTokens, audioInputUsdMicros, audioOutputUsdMicros, textInputUsdMicros, textOutputUsdMicros`。未收費項明列 0。同一連線多次用量由受控來源彙總，重連和獨立判讀連線分列。 |
 
+**發布前強制中斷時，帳單明填 `runSha256: null`。** 控制端保留缺少發布收據的事實，不從待驗 bundle 計算摘要補值，也不沿用其他 run 的摘要。此時帳單只能用來辨認超額，不能結算。舊帳單若省略該欄也保留可讀的超額。只有取得獨立發布摘要、計費來源重新簽發相符的帳單並補齊其餘證據，才可重新核對結算。
+
+多案共用 Job 時，由計費來源依實際費率分攤並確認沒有漏列或重複計費。已執行的個別案例即使分攤為零，也須列出所有連線、用量與各項零元費用。整批結算為零仍須 GitHub 步驟及所有案例共同證明未執行。
+
 每個已執行案例的 `observed.usage.trace` 引用 `manifestBytes({runId, attempt, jobId, runIdHash, ...row})`，其中 `row` 是該案完整費用列。此原件在核定 run 摘要之前保存。核對器按 provider 事件逐一比對連線，核對各用量計數、逐案費用、總額及正式驗證器的 `casesWithUnverifiedUsage`、`budgetVerified`、`budgetExceeded`。即使案例失敗也不能只查總金額。費用原件、帳本、pin 和各案資料都留在私有存放區。
 
 ### 結果與入帳
 
-只有 `settlementVerified === true` 才可將這一份已核對的 v1 列、原收據與獨立 pin 用於下輪歷史帳本。控制端要以同一快照做一次性更新，禁止核對後換件。失敗時維持原預留列，不能將較低的待驗金額寫入下一輪。遇到超額時，保存異常原件與金額並停止後續執行，既有 v1 帳本會拒絕超額列。
+只有 `settlementVerified === true` 才可將這一份已核對的 v1 列、原收據與獨立 pin 用於下輪歷史帳本。控制端要以同一快照做一次性更新，禁止核對後換件。失敗時維持原預留列，不能將較低的待驗金額寫入下一輪。**控制端須另存異常原件與金額，並在下一次付費前擋下未解的異常。** 既有 v1 帳本會拒絕超額列，但只保留原預留列時，下輪預檢只看得到預留額。
+
+核對器先分別讀取帳單總額、已知案例與連線費用合計、已記錄的逐案用量合計、v1 列及收據中的結算金額。帳單位元組須符合獨立的 `costReceipt`，v1 收據位元組須符合該列的收據引用。這些來源描述同一筆費用，取最高值，不能跨來源相加。即使帳單有未對應的收費、版本不符、取消後缺案或 pin 無法讀取，已辨認的超額仍優先回報 `budget_exceeded`。不完整的資料只能提高拒絕時的保留額，不能用來減記或通過結算。
+
+預留額由控制端的 `budgetReservation` 對照原始 v1 預留列，核准上限由正式預檢重驗。兩者不一致時拒絕結算，保留較大金額，超額依較低上限判斷。只能驗明其中一項時沿用該值，兩者皆無法查證時以政策單次上限保留。
 
 回傳只有固定欄位。`originalConclusion` 保留原 job 結論，無法辨認時為 null。`accountedUsdMicros` 在完整核對後為實際費用，否則至少保留全部預留。連預留額也無法取得時，以政策單次上限保守標示並停止。任何可辨認的超額按較高的回報值保留，`budgetExceeded` 為 true。`liveAuthorized` 永遠是 false，`livePasses` 永遠是 0。函式不回傳任何收據、ID、URI、原始錯誤或上傳物。
 
@@ -72,10 +80,11 @@ sha=$(git rev-parse HEAD)
 mkdir -p .local
 timeout 300s pnpm --filter '@drts/api^...' run build
 timeout 120s node --test "$ci/d2-settlement.test.mjs"
-TMPDIR=/tmp timeout 600s node --test --test-concurrency=2 \
+TMPDIR=/tmp timeout 900s node --test --test-concurrency=1 \
   "$ci"/d2-*.test.mjs "$ci"/upload-*.test.mjs "$ci/hosted-plan.test.mjs" \
   "$voice/compose/entrypoint-integration.test.mjs" "$voice/provider/preflight.test.mjs" \
   "$voice/evidence/evidence.test.mjs"
+timeout 410s python3 -B -m unittest -v tools.ci.test_voice_audio_pr_checks
 timeout 120s node_modules/.bin/eslint --max-warnings=0 "$ci"/d2-settlement*.mjs
 timeout 90s node_modules/.bin/prettier --check "$ci"/d2-settlement*
 timeout 60s python3 tools/ci/git/check_commit_trailers.py --base 7f4598c1eb677f72175f2704894574b3c2584059 --head "$sha"
@@ -88,6 +97,11 @@ TMPDIR=/tmp timeout -k 30s 3400s taskset -c 2-5 node "$ci/run-offline.mjs" \
 ```
 
 合成邊界包含 GitHub、時鐘、儲存、授權、合成 WAV、部署及費用資料。實際使用 v2 驗證器、預檢、上傳及 v1 帳本。程式與測試版 `8838175f998ef9ba551d7146955409e4b5328117` 的 20 案在開發 VM 全過，0 失敗、略過、取消及待辦。逐項記錄在主工作區 `.local/VOICE-E2E-CI-001-DEV-30/`，含文件的候選 SHA、退出碼及完整複驗見該 SHA 子目錄與本卡 handoff。
+
+Claude2 審查 [#5007](https://github.com/ajoe734/drts-fleet-platform/pull/5007) 的 `4726845d45ebf45f2fdec737353af79c5fec17df` 時發現超額會被其他缺件遮住。開發 VM、Node v22.23.2 在相同實作上加回歸後，原 20 案通過，6 案重現漏報或少計。修正版 `abb1dfa4f82345ec13194d01ae85d798360c7761` 共 34 案全過。見主工作區本卡目錄的 `review-claude2-4726845d45/README.md`、`rework-4726845d45/before.log`（退出 1）及 `rework-4726845d45/focused.log`（退出 0）。
+
+- 預留 4,000,000 微美元。帳單多收費欄、綁定錯置、發布前強制中斷或取消缺案時，原本只記預留，修後均回報 4,500,000。控制端缺預留、缺結論或 pin 無法複製時，回報 6,500,000。帳單總額 4,200,000 而已知項目合計 4,300,000 時保留 4,300,000。
+- 分別替換 run 或 job 的 `head_sha`、一起替換上傳兩端的 run 或 attempt、重新封存不同範圍、案例、音源及逾期執行，均拒絕。未執行卻有非零帳單、未開始案例列出零元連線也拒絕。
 
 | 驗收或觸發條件                                             | 修改與結果                                                                                                                                                                               | 證據及限制                                                               |
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
