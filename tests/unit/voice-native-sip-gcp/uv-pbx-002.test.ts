@@ -35349,6 +35349,81 @@ describe("paired carrier media start phase", () => {
     },
   );
 
+  it.each(
+    toldEnds.flatMap((type) =>
+      ([true, false] as const).flatMap((isNamesake) =>
+        eitherTime.map((isTimed) => ({ type, isNamesake, isTimed })),
+      ),
+    ),
+  )(
+    "serves a caller who was created and entered Stasis in the millisecond in which the one before him left, as PBX told first ($type, same name: $isNamesake, his creation time: $isTimed)",
+    async ({ type, isNamesake, isTimed }) => {
+      const pbx = pbxHolds();
+      const c = callersInTurn(pbx, { isTimed: false });
+      const { f } = c;
+      followAtOnce(c, { isNamesake, isTimed });
+      try {
+        await recordFirst(c);
+        pbx.held.delete("chan-1");
+        await c.tell(0, type);
+        await c.start(1);
+        await c.connect();
+        await c.record(1);
+        expect(secondFrameIsSent(f, "session-2")).toBe(true);
+        expect(c.getAdmissions()).toBe(2);
+        expect(c.takeRead()).toEqual(
+          type === "StasisEnd" ? allRead("session-1") : nothingRead,
+        );
+        pbx.held.delete("chan-1");
+        await c.tell(1);
+        expect(c.takeRead()).toEqual(allRead("session-2"));
+        await c.tell(0);
+        expect(c.takeRead()).toEqual(
+          type === "StasisEnd" ? nothingRead : allRead("session-1"),
+        );
+        await settled(f);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it("begins nothing for a caller who entered Stasis and left it in one millisecond, as PBX told in reverse, if nobody had his id before", async () => {
+    const pbx = pbxHolds();
+    const c = callersInTurn(pbx, { isTimed: false });
+    const [caller] = c.callers;
+    caller!.endedAt = caller!.inbound.timestamp;
+    try {
+      await c.tell(0);
+      await c.start(0);
+      await c.f.waitForCondition(() => pbx.held.size === 0);
+      expect(c.getAdmissions()).toBe(0);
+      expect(answersOf(c.f)).toBe(0);
+    } finally {
+      c.f.cleanup();
+    }
+  });
+
+  it("does not answer a caller who entered Stasis and left it in one millisecond, as PBX told in reverse, although one of his name was served before", async () => {
+    const pbx = pbxHolds();
+    const c = callersInTurn(pbx, { isTimed: false });
+    const { f, callers } = c;
+    callers[1]!.endedAt = callers[1]!.inbound.timestamp;
+    try {
+      await recordFirst(c);
+      pbx.held.delete("chan-1");
+      await c.tell(0);
+      await c.tell(1);
+      await f.fireAri(callers[1]!.inbound);
+      await settled(f);
+      expect(answersOf(f)).toBe(1);
+      expect(f.bridgeMembers.size).toBe(0);
+      expect(c.takeRead()).toEqual(allRead("session-1"));
+    } finally {
+      f.cleanup();
+    }
+  });
+
   it.each([
     // The name tells whose end it was, or that he was created before he entered.
     { next: "has another name", isNamesake: false, age: 0, early: 0, reads: 0 },

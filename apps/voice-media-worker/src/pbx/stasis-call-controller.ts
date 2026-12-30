@@ -5410,7 +5410,16 @@ export class StasisCallController extends EventEmitter {
       if (!isSameNode(told, held) || !canBeSame(told, held)) continue;
       const { end, endedAt } = told;
       const leftAt = latest(told.leftAt, told.hangupAskedAt);
-      if (parseAriTime(held.aliveAt) <= parseAriTime(leftAt)) {
+      if (
+        isEarlier(held.aliveAt, leftAt) ||
+        // In the same millisecond, one who was there before can have left. PBX is
+        // asked then.
+        (parseAriTime(held.aliveAt) === parseAriTime(leftAt) &&
+          ![
+            told.servedAt,
+            ...this.heldUnder(held.channelId).map(({ startedAt }) => startedAt),
+          ].some((enteredAt) => isEarlier(enteredAt, leftAt)))
+      ) {
         (held.toldEnds ??= []).push({
           creationtime: told.channel.creationtime,
           timestamp: leftAt,
