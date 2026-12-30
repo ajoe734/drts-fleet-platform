@@ -11,10 +11,17 @@ const { fetch: send } = globalThis;
 const failover = process.env.VOICE_ISOLATED_FAILOVER;
 const admissions = [];
 const closures = [];
+const hangups = [];
 globalThis.fetch = async (input, init) => {
   const route = `${init?.method ?? "GET"} ${new URL(input?.url ?? input).pathname}`;
   try {
     const response = await send(input, init);
+    if (failover && route.startsWith("DELETE /ari/channels/")) {
+      hangups.push({
+        channel: decodeURIComponent(route.split("/").at(-1)),
+        status: response.status,
+      });
+    }
     if (failover && route === "POST /api/callcenter/voice/pbx/admissions") {
       const { data } = await response.clone().json();
       admissions.push({
@@ -52,7 +59,7 @@ process.on("message", (message) => {
   if (message === "provider-stats")
     process.send({
       ...provider.stats(),
-      ...(failover && { admissions, closures }),
+      ...(failover && { admissions, closures, hangups }),
     });
 });
 await main({ nativeVoiceTransportFactory: provider.transportFactory });

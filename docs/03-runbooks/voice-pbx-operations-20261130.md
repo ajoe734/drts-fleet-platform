@@ -61,7 +61,7 @@ jq '{candidateSha, schema, failover, leftovers, failures}' "$dir/summary.json"
 ```
 
 - 執行器檢查容器名稱未被使用，以獨立名稱、唯讀掛載、tmpfs 和 `--network none` 啟動。容器內只允許迴路和空路由表。兩台 PBX 各有自己的設定、通道前綴、ARI、Gateway 和 RTP 範圍，使用同一個 API、PostGIS、合成線路及路由版本。外部身分端點和語音供應商由本機替身提供。
-- 核對兩端 ARI 節點及 `/ready`。A 先通話，新呼入目標切到備機，主機接受 `POST /drain` 後仍保有 A，`/ready` 回 503 和 `draining`。另送主機一通必須收到 SIP 拒絕和 ACK，資料庫不得增加業務紀錄。備機保持 200 並接通 B。
-- 兩端同時持有原橋接時才發出 700／800 Hz 標記，分別從供應商替身及雙向封包確認，UA 也要聽到各自的 950／1050 Hz 回音。A 先掛斷並持久結案，B 仍在原通道，之後才掛斷 B。核對每通各一筆接通、一條來電通道、一筆結案事件與 CRM 終態。
+- 核對兩端 ARI 節點及 `/ready`。A 先通話，新呼入目標切到備機，主機接受 `POST /drain` 後仍保有 A，`/ready` 回 503 和 `draining`。另送主機一通必須看到 Gateway 掛斷該 ARI 通道、SIP 拒絕及 ACK，資料庫不得增加業務紀錄。備機保持 200 並接通 B。
+- 兩端同時持有原橋接時，才在連續的通話音訊中切換成 700／800 Hz 標記，分別從供應商替身及雙向封包確認，UA 也要聽到各自的 950／1050 Hz 回音。A 先掛斷並持久結案，B 仍在原通道，之後才掛斷 B。核對每通各一筆接通、一條來電通道、一筆結案事件與 CRM 終態。
 - 這是無交易、無錄音的語音通話。API 必須回覆 `recordingEligible=false`。V0086 的 `recording_state` 保持未啟用錄音時的初值 `starting`，同時查無錄音、封存工作、意圖、交易或訂單。排空逾時、未取得排空結果、遺失封包、殘留資源或缺少任何必要觀測都會失敗。失敗時保留原始錯誤與 Worker 日誌。只交付去識別摘要，封包、音訊與完整日誌留在私人目錄。
 - 以指令退出碼及本次 SHA 的 `summary.json` 核對 `failover`、`failures`、`leftovers`。單獨指定 `failover` 時，原單通組的 `complete` 和 `seatComplete` 均為 false。省略模式仍執行原四案。可另加 `refusal completed interrupted no-return caller-first seat-first` 跑完整隔離回歸。

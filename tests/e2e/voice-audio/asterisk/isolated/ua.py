@@ -32,7 +32,7 @@ BASIS[STANDBY_HZ] = tuple(
 
 
 class OneClipPort(AudioPort):
-    """Plays the first clip, then silence, and counts every return marker."""
+    """Plays queued PCM frames, then silence, and counts return markers."""
 
     def __init__(self, clip, return_hz):
         self.return_hz = return_hz

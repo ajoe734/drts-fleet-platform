@@ -243,7 +243,7 @@ export async function runFailover(ctx) {
       const outcome = read(`${directory}/worker.log`).match(
         /Drain complete\. Drained \d+ sessions \(timedOut: (true|false)\)/u,
       );
-      if (outcome) summary[role].timedOut = outcome[1] === "true";
+      if (outcome && !facts.drain) facts.timedOut = outcome[1] === "true";
     });
     let subscribed = false;
     void relay.connected.then(() => {
@@ -558,6 +558,16 @@ export async function runFailover(ctx) {
       sip: hash("call", attempt.callId),
       channel: hash("channel", attempt.channel),
     };
+    // A negative SIP reply alone could also be a PBX routing error.
+    // Require the draining Worker's own ARI hangup on that exact channel.
+    const { hangups } = await provider(primary.worker);
+    check(
+      hangups.length === 1 &&
+        hangups[0].channel === attempt.channel &&
+        hangups[0].status === 204,
+      "missing_gateway_refusal",
+    );
+    summary.rejected.ariHangup = hangups[0].status;
     await live(primary, a, [a, attempt]);
     await snapshot("afterRefusal", 1, 0);
     const b = await dial(target, target.role);
@@ -582,6 +592,7 @@ export async function runFailover(ctx) {
       standby: b.frames - initial[1],
     };
     const first = await finish(primary, a, [a, attempt]);
+    await ready(standby, "afterA", 1);
     await live(standby, b, [b]);
     await snapshot("onlyB", 2, 1);
     const last = await finish(standby, b, [b]);
@@ -594,6 +605,8 @@ export async function runFailover(ctx) {
     );
     checkReceipt(await receipt(ctx, a.channel, a.caller), a.bound, true);
     await snapshot("closed", 2, 2);
+    checkEvents(primary, [a, attempt], true);
+    checkEvents(standby, [b], true);
   } catch (error) {
     summary.error = error.message;
     throw error;
