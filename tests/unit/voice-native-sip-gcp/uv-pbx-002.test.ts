@@ -35864,12 +35864,12 @@ describe("paired carrier media start phase", () => {
     media: n,
     active,
   });
-  const inEitherMode = (
+  const inEitherMode = async (
     run: (paired: boolean, type: (typeof toldEnds)[number]) => Promise<void>,
-  ) =>
-    Promise.all(
-      eitherTime.flatMap((paired) => toldEnds.map((type) => run(paired, type))),
-    );
+  ) => {
+    for (const paired of eitherTime)
+      await Promise.all(toldEnds.map((type) => run(paired, type)));
+  };
   /** What is still there afterwards is what the case compares. There can be
    * nothing yet, too. */
   const untilOver = async (f: ReturnType<typeof createReusedEmHttpFixture>) => {
