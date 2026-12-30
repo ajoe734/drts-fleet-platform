@@ -274,6 +274,9 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         signal: AbortSignal;
         transcript: Promise<string | undefined>;
         onUnresolved: (() => void) | undefined;
+        createEvent: OpenAiRealtimeGaClientEvent;
+        pendingCreate?: OpenAiRealtimeGaClientEvent | undefined;
+        retriedActiveResponse?: boolean;
       }
     | undefined;
   /** The last decision handed out. Kept in memory for this one answer only. */
@@ -843,34 +846,7 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
     }
     this.transcription?.abort();
     const transcription = (this.transcription = new AbortController());
-    const request = {
-      generation: this.connectGeneration,
-      requestId: input.requestId,
-      signal,
-      ambiguous: false,
-      onUnresolved,
-      // The model below hears the same audio, but its arguments cannot vouch
-      // for what was said in it.
-      transcript: transcribeAnswer(
-        () => {
-          const transport = this.transportFactory(
-            this.url,
-            this.buildHeaders(),
-          );
-          if (transport === main)
-            throw new Error("Expected a separate transcription connection");
-          return transport;
-        },
-        input.audio,
-        this.sessionConfig.audio.input.transcription ?? ANSWER_TRANSCRIPTION,
-        AbortSignal.any([signal, transcription.signal]),
-      ),
-    };
-    this.confirmation = request;
-    signal.addEventListener("abort", () => this.unresolved(request), {
-      once: true,
-    });
-    this.sendClientEvent({
+    const createEvent: OpenAiRealtimeGaClientEvent = {
       type: "response.create",
       event_id: confirmationEventId(input.requestId),
       response: {
@@ -894,7 +870,45 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
         ),
         tool_choice: "required",
       },
+    };
+    const request: NonNullable<OpenAiRealtimeDuplexSession["confirmation"]> = {
+      generation: this.connectGeneration,
+      requestId: input.requestId,
+      signal,
+      ambiguous: false,
+      onUnresolved,
+      createEvent,
+      // The model below hears the same audio, but its arguments cannot vouch
+      // for what was said in it.
+      transcript: transcribeAnswer(
+        () => {
+          const transport = this.transportFactory(
+            this.url,
+            this.buildHeaders(),
+          );
+          if (transport === main)
+            throw new Error("Expected a separate transcription connection");
+          return transport;
+        },
+        input.audio,
+        this.sessionConfig.audio.input.transcription ?? ANSWER_TRANSCRIPTION,
+        AbortSignal.any([signal, transcription.signal]),
+      ),
+    };
+    this.confirmation = request;
+    signal.addEventListener("abort", () => this.unresolved(request), {
+      once: true,
     });
+    if (
+      this.activeResponseId !== null &&
+      this.interruptedResponseId !== this.activeResponseId
+    ) {
+      request.pendingCreate = createEvent;
+      this.interruptedResponseId = this.activeResponseId;
+      this.sendClientEvent({ type: "response.cancel" });
+      return;
+    }
+    this.sendClientEvent(createEvent);
   }
 
   /** Drops a judgment that can no longer produce a decision. */
@@ -1586,6 +1600,21 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
             status: event.response.status,
           });
         }
+        const queuedConfirmation = this.confirmation;
+        if (
+          queuedConfirmation?.pendingCreate &&
+          queuedConfirmation.generation === this.connectGeneration &&
+          !queuedConfirmation.signal.aborted &&
+          this.isConnected()
+        ) {
+          const nextCreate = queuedConfirmation.pendingCreate;
+          queuedConfirmation.pendingCreate = undefined;
+          try {
+            this.sendClientEvent(nextCreate);
+          } catch {
+            this.unresolved(queuedConfirmation);
+          }
+        }
         if (
           event.response.status === "completed" &&
           this.argumentRecovery === "pending" &&
@@ -1615,12 +1644,30 @@ export class OpenAiRealtimeDuplexSession implements VoiceAgentDuplexSession {
           code: event.error.code ?? event.error.type,
           message: event.error.message,
         });
-        // The judgment was never started. Do not wait for its deadline.
+        // The judgment was never started. Do not wait for its deadline, unless
+        // it raced with an active main response that can be cancelled once.
         if (
-          pending?.responseId === undefined &&
-          event.error.event_id === confirmationEventId(pending?.requestId)
-        )
-          this.unresolved(pending);
+          pending &&
+          pending.responseId === undefined &&
+          event.error.event_id === confirmationEventId(pending.requestId)
+        ) {
+          if (
+            event.error.code === "conversation_already_has_active_response" &&
+            !pending.retriedActiveResponse &&
+            this.activeResponseId !== null &&
+            !pending.signal.aborted &&
+            this.isConnected()
+          ) {
+            pending.retriedActiveResponse = true;
+            pending.pendingCreate = pending.createEvent;
+            if (this.interruptedResponseId !== this.activeResponseId) {
+              this.interruptedResponseId = this.activeResponseId;
+              this.sendClientEvent({ type: "response.cancel" });
+            }
+          } else {
+            this.unresolved(pending);
+          }
+        }
         return;
       }
       case "input_audio_buffer.speech_started":

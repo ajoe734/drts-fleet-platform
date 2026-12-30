@@ -4817,10 +4817,13 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
     }
   });
 
-  it("F3(g): preserves OpenAI Realtime route parity and unchanged behavior", async () => {
-    // 1. Uncorrelated automatic main-session confirm on OpenAI is NOT Gemini-short-circuited:
-    //    it still retires confirmation input (restoring create_response: true) and reaches
-    //    executeToolCall with empty evidence -> CONFIRMATION_SOURCE_AMBIGUOUS.
+  it("F3(g): preserves OpenAI Realtime route parity and preempts premature main-session confirm", async () => {
+    // 1. Uncorrelated automatic main-session confirm on OpenAI for the armed
+    //    proposal_ref is preempted (VOICE-OPENAI-CONFIRM-ISOLATION-20261228):
+    //    live gpt-realtime emits premature main-session confirm calls without
+    //    confirmationRequestId, so it must receive CONFIRMATION_NOT_ARMED,
+    //    never reach executeToolCall, and never prematurely restore
+    //    create_response: true while the isolated decision is pending.
     {
       const { route, sockets, confirmCalls } = setupOpenAiConfirmationRoute();
       try {
@@ -4864,9 +4867,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
         await tick();
 
         const autoCall = confirmCalls.find((c) => c.callId === "autoConfirm1");
-        expect(autoCall).toBeDefined();
-        expect(autoCall?.meta?.confirmationUtterance).toBeUndefined();
-        expect(autoCall?.meta?.sourceUtteranceRefs).toEqual([]);
+        expect(autoCall).toBeUndefined();
         expect(
           socket.sent.some(
             (msg) =>
@@ -4875,7 +4876,10 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
                 "autoConfirm1" &&
               (
                 msg.item as { call_id?: string; output?: string }
-              )?.output?.includes("CONFIRMATION_SOURCE_AMBIGUOUS"),
+              )?.output?.includes("CONFIRMATION_NOT_ARMED") &&
+              (
+                msg.item as { call_id?: string; output?: string }
+              )?.output?.includes("Wait for the caller's spoken response"),
           ),
         ).toBe(true);
         expect(
@@ -4890,7 +4894,7 @@ describe("VOICE-GEMINI-CONFIRMATION-PREEMPT-20261217", () => {
                 }
               )?.audio?.input?.turn_detection?.create_response === true,
           ),
-        ).toBe(true);
+        ).toBe(false);
       } finally {
         route.close();
       }
