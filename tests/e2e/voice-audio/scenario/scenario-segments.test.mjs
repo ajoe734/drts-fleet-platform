@@ -2422,7 +2422,14 @@ for (const [name, decide, reasons] of [
   ],
   [
     "the API carried out another operation",
-    (h) => h.decide("p1", "confirm", { operation_ref: "operation-p0" }),
+    async (h) => {
+      await h.decide("p1", "confirm", { operation_ref: "operation-p0" });
+      // Naming the offer in the request does not make it the one carried out.
+      const decided = h.line
+        .recording()
+        .find(({ type }) => type === "confirmation_decided");
+      assert.equal(decided.playbackIdHash, undefined);
+    },
     [OTHER, RESULT, UNDONE],
   ],
   ...Object.entries({
@@ -2765,6 +2772,11 @@ test("the check after the call names what a scenario did not show", () => {
     ),
     // One wrong reply is enough, also next to the right one.
     [events(done(), done(), done({ bookingIdHash: "another" })), RESULT],
+    // Only a reply without a fee may leave it out. A wrong one is wrong.
+    [
+      events(done(), done(), done({ feeMinor: 100 }, { outcome: "replayed" })),
+      RESULT,
+    ],
     [{ scenario: "another" }, "unknown_scenario"],
   ])
     assert.deepEqual(
