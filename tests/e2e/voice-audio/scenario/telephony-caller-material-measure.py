@@ -69,6 +69,10 @@ def write_exclusive_copy(src, dst):
 
 
 def write_attempt_outputs(out_dir, name, record, wav, ulaw, keep_audio):
+    if record.get("origin") in ("candidate", "diagnostic_probe"):
+        take = record.get("take")
+        if isinstance(take, bool) or not isinstance(take, int) or take < 1:
+            raise SystemExit(f"take_invalid: {name}")
     json_path = out_dir / f"{name}.json"
     wav_path = out_dir / f"{name}.wav"
     ulaw_path = out_dir / f"{name}.ulaw"
@@ -303,22 +307,56 @@ def validate_replay_measurements(record, recognisers, positions, record_file):
     return is_complete
 
 
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+EVIDENCE_KIND = "offline_two_recognizers"
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+SHA1_RE = re.compile(r"[0-9a-f]{40}")
+INT_STR_RE = re.compile(r"-?[0-9]+")
+POSITIVE_INT_STR_RE = re.compile(r"[1-9][0-9]*")
+RECORD_KEYS = (
+    "actor_or_layer",
+    "attempt_id",
+    "case_id",
+    "criterion_sha256",
+    "evidence_kind",
+    "input_sha256",
+    "measurements",
+    "modality",
+    "origin",
+    "pcmu_sha256",
+    "recipe",
+    "session_slot",
+    "source_commit",
+    "stopped_early",
+    "synthesis",
+    "take",
+    "turn_id",
+    "voice",
+    "wav_sha256",
+)
 
 
 def validate_replay_identity(record, plan, record_file):
+    if not isinstance(record, dict) or tuple(sorted(record.keys())) != RECORD_KEYS:
+        raise SystemExit(f"record_fields_invalid: {record_file}")
+    if record.get("evidence_kind") != EVIDENCE_KIND:
+        raise SystemExit(f"evidence_kind_invalid: {record_file}")
     attempt_id = record.get("attempt_id")
     if not isinstance(attempt_id, str) or not attempt_id or Path(record_file).name != f"{attempt_id}.json":
         raise SystemExit(f"record_name_invalid: {record_file}")
     wav_sha = record.get("wav_sha256")
     pcmu_sha = record.get("pcmu_sha256")
+    source_commit = record.get("source_commit")
     if (
         not isinstance(wav_sha, str)
-        or not SHA256_RE.match(wav_sha)
+        or not SHA256_RE.fullmatch(wav_sha)
         or not isinstance(pcmu_sha, str)
-        or not SHA256_RE.match(pcmu_sha)
+        or not SHA256_RE.fullmatch(pcmu_sha)
+        or not isinstance(source_commit, str)
+        or not SHA1_RE.fullmatch(source_commit)
     ):
         raise SystemExit(f"record_hash_invalid: {record_file}")
+    if record.get("turn_id") != plan["turn_id"]:
+        raise SystemExit(f"wrong_turn: {record_file}: {record.get('turn_id')}")
     if record.get("case_id") != plan["case_id"]:
         raise SystemExit(f"wrong_case: {record_file}: {record.get('case_id')}")
     if (
@@ -331,6 +369,15 @@ def validate_replay_identity(record, plan, record_file):
     if record.get("input_sha256") != plan["input_sha256"]:
         raise SystemExit(f"input_sha256_mismatch: {record_file}")
     origin = record.get("origin")
+    plan_is_diag = bool(plan.get("diagnostic_only"))
+    if origin == "diagnostic_probe":
+        if not plan_is_diag:
+            raise SystemExit(f"diagnostic_probe_not_allowed: {record_file}")
+    elif origin in ("candidate", "corpus"):
+        if plan_is_diag:
+            raise SystemExit(f"origin_invalid: {record_file}")
+    else:
+        raise SystemExit(f"origin_invalid: {record_file}")
     if origin in ("candidate", "diagnostic_probe"):
         recipe = record.get("recipe")
         voice = record.get("voice")
@@ -341,7 +388,7 @@ def validate_replay_identity(record, plan, record_file):
             raise SystemExit(f"voice_invalid: {record_file}")
         if isinstance(take, bool) or not isinstance(take, int) or take < 1:
             raise SystemExit(f"take_invalid: {record_file}")
-        suffix = ".diag" if origin == "diagnostic_probe" else ""
+        suffix = ".diag" if plan_is_diag else ""
         expected_id = f"{record['turn_id']}.{recipe}.v{voice}.{take}{suffix}"
     elif origin == "corpus":
         if (
@@ -362,7 +409,16 @@ def validate_replay_identity(record, plan, record_file):
 
 def replay(recognisers, manifest, record_file, work):
     record = json.loads(Path(record_file).read_text(encoding="utf-8"))
+    if not isinstance(record, dict) or tuple(sorted(record.keys())) != RECORD_KEYS:
+        raise SystemExit(f"record_fields_invalid: {record_file}")
+    if record.get("evidence_kind") != EVIDENCE_KIND:
+        raise SystemExit(f"evidence_kind_invalid: {record_file}")
     origin = record.get("origin")
+    if origin not in ("candidate", "diagnostic_probe", "corpus"):
+        raise SystemExit(f"origin_invalid: {record_file}")
+    turn_id = record.get("turn_id")
+    if not isinstance(turn_id, str) or not turn_id:
+        raise SystemExit(f"wrong_turn: {record_file}")
     is_diag = origin == "diagnostic_probe"
     if origin in ("candidate", "diagnostic_probe"):
         recipe = record.get("recipe")
@@ -374,12 +430,12 @@ def replay(recognisers, manifest, record_file, work):
             raise SystemExit(f"voice_invalid: {record_file}")
         if isinstance(take, bool) or not isinstance(take, int) or take < 1:
             raise SystemExit(f"take_invalid: {record_file}")
-        plan = describe(record["turn_id"], recipe, str(voice), diagnostic=is_diag)
+        plan = describe(turn_id, recipe, str(voice), diagnostic=is_diag)
         validate_replay_identity(record, plan, record_file)
         if record.get("synthesis") != plan["synthesis"]:
             raise SystemExit(f"synthesis_mismatch: {record_file}")
     elif origin == "corpus":
-        plan = describe(record["turn_id"], diagnostic=False)
+        plan = describe(turn_id, diagnostic=False)
         validate_replay_identity(record, plan, record_file)
     else:
         raise SystemExit(f"origin_invalid: {record_file}")
@@ -504,7 +560,14 @@ def main():
             if len(parts) != 4:
                 raise SystemExit(f"invalid_attempt_format: {attempt}")
             turn, recipe, voice_s, take_s = parts
-            voice, take = int(voice_s), int(take_s)
+            if not INT_STR_RE.fullmatch(voice_s):
+                raise SystemExit(f"voice_invalid: {attempt}")
+            voice = int(voice_s)
+            if voice < 0:
+                raise SystemExit(f"voice_invalid: {attempt}")
+            if not POSITIVE_INT_STR_RE.fullmatch(take_s):
+                raise SystemExit(f"take_invalid: {attempt}")
+            take = int(take_s)
             plan = describe(turn, recipe, str(voice), diagnostic=options.diagnostic)
             kind = "diagnostic_probe" if plan.get("diagnostic_only") else "candidate"
             planned.append((kind, turn, recipe, voice, take, plan))

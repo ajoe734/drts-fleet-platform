@@ -1194,6 +1194,27 @@ function matchesTtsSeed(
   );
 }
 
+function matchesRegisteredTtsSeed(entry) {
+  return (
+    entry?.source_type === "synthetic_tts" &&
+    typeof entry.source_ref === "string" &&
+    entry.synthesis !== null &&
+    typeof entry.synthesis === "object" &&
+    ttsSeeds.some(
+      (seed) =>
+        seed.caseId === entry.case_id &&
+        seed.turnId === entry.turn_id &&
+        seed.source === entry.source_ref &&
+        isDeepStrictEqual(entry.synthesis, {
+          ...synthesisRecipe(seed),
+          input_sha256: seed.inputSha256,
+        }) &&
+        seed.wavSha256 === entry.original?.sha256 &&
+        seed.pcmuSha256 === entry.transcoded?.sha256,
+    )
+  );
+}
+
 /**
  * Generates the pinned Kokoro synthesis command for a turn, refusing blocked
  * turns (dialect / instruction-only / multi-stage non-diagnostic).
@@ -1895,6 +1916,7 @@ export function buildReport({ spec, records, utterances, readAudio }) {
     );
     const corpusRegistered = registered.length > 0;
     let current = null;
+    let registeredTtsSeed = false;
     if (corpusRegistered) {
       for (const u of registered) {
         check(
@@ -1936,6 +1958,13 @@ export function buildReport({ spec, records, utterances, readAudio }) {
           `registered_clip_synthesis_mismatch:${current.attempt_id}`,
         );
       }
+      const hasManifestSourceMeta =
+        reg.source_type !== undefined ||
+        reg.source_ref !== undefined ||
+        reg.synthesis !== undefined;
+      registeredTtsSeed = hasManifestSourceMeta
+        ? matchesRegisteredTtsSeed(reg)
+        : Boolean(current?.tts_seed_registered);
     }
 
     const sortedAttempts = [...attempts].sort(byResult);
@@ -2037,7 +2066,7 @@ export function buildReport({ spec, records, utterances, readAudio }) {
             pcmu_sha256: registered[0].transcoded.sha256,
             manifest_schema_compatible:
               current?.manifest_schema_compatible ?? null,
-            tts_seed_registered: Boolean(current?.tts_seed_registered),
+            tts_seed_registered: registeredTtsSeed,
             measured: current !== null,
             eligible: Boolean(current?.eligible),
             engines: current?.engines ?? null,
