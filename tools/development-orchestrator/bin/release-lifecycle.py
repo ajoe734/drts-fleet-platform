@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import errno
 import fcntl
@@ -43,10 +44,18 @@ POINTER_NAME = "active"
 GIT_DEFAULT_REASON = "added with --lock"
 ROUTINE_LOCK_REASONS = frozenset({GIT_DEFAULT_REASON, "Reviewed tooling release"})
 
-# A release is renamed to this before the last look at it, and its lock to that
-# once nothing speaks for keeping it. `settle` deals with what a killed pass left.
+# A release that is being removed is set aside in a directory with this prefix.
+# It holds the plan for putting everything back, the release as `tree`, and its
+# files as `loose` once they were taken out of it. A lock is renamed before it is read.
 ASIDE = ".removing-"
+PLAN = "plan.json"
+UNFINISHED = "plan.tmp"
 LIFTED = "locked.removing"
+
+# What git itself keeps for every worktree. Anything else holds somebody's work: the
+# repositories of submodules, a merge under way, refs of this worktree alone.
+ORDINARY_GIT_FILES = {"HEAD", "ORIG_HEAD", "FETCH_HEAD", "COMMIT_EDITMSG", "commondir", "gitdir", "index",
+                      "locked", LIFTED, "logs", "logs/HEAD", "refs"}
 
 # Seconds by which the clock may have been set since a process started or the
 # pointer moved. The two times come from different clocks.
@@ -66,13 +75,17 @@ TOOLING = "tools/development-orchestrator/"
 SAYS_NOTHING = (b"_=", b"SSH_AUTH_SOCK=")
 
 # Whoever set `status.showUntrackedFiles` to `no` did not mean that untracked
-# files may be deleted. Git hands this on to the check in `worktree remove`.
-GIT = ("git", "-c", "status.showUntrackedFiles=all")
+# files may be deleted. And a git that only looks leaves no lock when it is killed.
+GIT = ("git", "--no-optional-locks", "-c", "status.showUntrackedFiles=all")
 
 STOP_SIGNALS = {signal.SIGHUP, signal.SIGINT, signal.SIGTERM}
 # Seconds the command that runs may still take once the pass was told to stop. No
 # other one starts then, and systemd waits 30 for everything together.
 STOP_GRACE = 5
+
+# Seconds selecting a release may take to look at it. The lock is held then, and
+# with `reviewed_release.py` no supervisor runs until it is done or has failed.
+SELECTION_LIMIT = 60
 
 
 @contextlib.contextmanager
@@ -169,7 +182,16 @@ def release_dirs(releases_dir: Path) -> list[Path]:
 
 
 def left_aside(releases_dir: Path) -> list[Path]:
-    return sorted(entry for entry in releases_dir.glob(ASIDE + "*") if entry.is_dir() and not entry.is_symlink())
+    """The releases a removal has set aside, by the plan that came with each."""
+    return sorted(plan.parent for plan in releases_dir.glob(f"{ASIDE}*/{PLAN}") if not plan.parent.is_symlink())
+
+
+def registrations_of(repo_root: Path, seconds: float | None = None) -> Path:
+    """The directory where the repository keeps what it knows of its worktrees."""
+    result = run_git("-C", str(repo_root), "rev-parse", "--path-format=absolute", "--git-common-dir", seconds=seconds)
+    if result.returncode != 0:
+        raise RuntimeError(f"git rev-parse --git-common-dir failed: {result.stderr.strip()}")
+    return Path(result.stdout.removesuffix("\n"), "worktrees")
 
 
 def registered_worktrees(repo_root: Path, seconds: float | None = None) -> dict[Path, str | None]:
@@ -178,16 +200,13 @@ def registered_worktrees(repo_root: Path, seconds: float | None = None) -> dict[
     Raises when one may be missing: no complete list is no proof that a release
     has no worktree in it.
     """
-    def git(*command: str) -> str:
-        result = run_git("-C", str(repo_root), *command, seconds=seconds)
-        if result.returncode != 0:
-            raise RuntimeError(f"git {command[0]} {command[1]} failed: {result.stderr.strip()}")
-        return result.stdout
-
+    listed = run_git("-C", str(repo_root), "worktree", "list", "--porcelain", "-z", seconds=seconds)
+    if listed.returncode != 0:
+        raise RuntimeError(f"git worktree list failed: {listed.stderr.strip()}")
     worktrees: dict[Path, str | None] = {}
     current = None
     # A path or a reason may hold a newline, but no NUL.
-    for field in git("worktree", "list", "--porcelain", "-z").split("\0"):
+    for field in listed.stdout.split("\0"):
         if field.startswith("worktree "):
             current = Path(field.removeprefix("worktree ")).resolve()
             worktrees[current] = None
@@ -196,8 +215,7 @@ def registered_worktrees(repo_root: Path, seconds: float | None = None) -> dict[
 
     # Git says nothing about a worktree it cannot find the place of. Compare by
     # place and not by number: others are added and removed all the time.
-    common = git("rev-parse", "--path-format=absolute", "--git-common-dir").removesuffix("\n")
-    with contextlib.suppress(FileNotFoundError), os.scandir(Path(common, "worktrees")) as registrations:
+    with contextlib.suppress(FileNotFoundError), os.scandir(registrations_of(repo_root, seconds)) as registrations:
         for registration in registrations:
             try:
                 place = Path(registration.path, "gitdir").read_bytes().rstrip(b"\n")
@@ -219,15 +237,19 @@ def timestamp(text: str) -> float:
 
 
 def pointer_as_recorded(manifest: dict, pointer: Path) -> bool:
-    """Is the pointer still the one the manifest's activation made?
+    """Is the pointer still the very link the manifest's activation made?
 
-    Someone may have moved it by hand, and may have moved it back.
+    Someone may have moved it by hand, and have moved it back at once.
     """
     try:
-        return (pointer.resolve().name == manifest["active"]
-                and pointer.lstat().st_mtime <= timestamp(manifest["activated_at"]) + 1)
-    except (KeyError, OSError, TypeError, ValueError):
+        return manifest["pointer"] == identity_of(pointer) and pointer.resolve().name == manifest["active"]
+    except (KeyError, OSError):
         return False
+
+
+def identity_of(link: Path) -> list[int]:
+    status = link.lstat()
+    return [status.st_ino, status.st_ctime_ns]
 
 
 def pointer_moves(manifest: dict, audit_log: Path, pointer: Path) -> tuple[list[tuple[float, str]], float]:
@@ -323,16 +345,22 @@ class Ways:
                 ahead += target.split(b"/")[::-1]
         return entries, links
 
-    def _in_text(self, text: bytes, base: bytes | None) -> tuple[set[bytes], set[bytes]]:
-        """For every path in it: the text itself, what an option is set to, or a part of a list or a script."""
-        entries, links = set(), set()
+    def _in_text(self, text: bytes, base: bytes | None) -> tuple[set[bytes], set[bytes], set[bytes]]:
+        """For every path in it: the text itself, what an option is set to, or a part of a list or a script.
+
+        And which entries are no directories, now at least. Not for a word, a text or a pattern, which name none.
+        """
+        entries, links, gone = set(), set(), set()
         if len(text) < PATH_MAX:  # The rest are the instructions agents were given.
             for path in {text, text.partition(b"=")[2], *re.split(SEPARATORS, text)} - {b""}:
                 if base is not None or path.startswith(b"/"):
                     passed, followed = self.of(os.path.join(base or b"/", path))
                     entries |= passed
                     links |= followed
-        return entries, links
+                    if path.startswith(b"/") or re.fullmatch(rb"[^\s/]+/\S*", path):
+                        gone |= {entry for entry in passed if not re.search(rb"[*?$\[{]", entry)
+                                 and not os.path.isdir(os.path.join(self.directory, entry))}
+        return entries, links, gone
 
 
 def script_of(arguments: list[bytes]) -> bytes | None:
@@ -353,8 +381,9 @@ def entries_named_by(process: str, directory: bytes, names: re.Pattern, pointers
                      ways: Ways) -> tuple[set[str], set[bytes], set[bytes]]:
     """Entries of the releases directory a process runs from, holds open or was given.
 
-    With the links elsewhere it was given, and every place its script may be
-    unless it is one of those entries. The kernel reports the working
+    With the links it was given that say no release: those elsewhere, and names
+    in the directory that are neither a release nor a pointer, or are no more.
+    And every place its script may be unless it is an entry. The kernel reports the working
     directory, open files and loaded libraries as full paths. Arguments and
     environment come as they were typed, so relative ones are looked up from the
     working directory. A process may have left the one they were typed for: then
@@ -387,10 +416,13 @@ def entries_named_by(process: str, directory: bytes, names: re.Pattern, pointers
              *(item[len(b"PWD="):] for item in environment if item.startswith(b"PWD="))}
     followed: set[bytes] = set()
     for text, base in (*((text, base) for text in arguments for base in bases), *((item, None) for item in environment)):
-        entries, outside = ways.in_text(text, base)
+        entries, outside, gone = ways.in_text(text, base)
+        entries = {entry.removeprefix(os.fsencode(ASIDE)) for entry in entries}
         found.update(os.fsdecode(entry) for entry in entries if names.fullmatch(entry))
         if not text.startswith(SAYS_NOTHING) and text != typed[0]:
-            followed |= outside
+            # Unless it was a directory, as the kernel says.
+            followed |= outside | {os.path.join(directory, entry) for entry in gone
+                                   if not names.fullmatch(entry) and os.fsdecode(entry) not in found}
     scripts: set[bytes] = set()
     script = script_of(typed)
     with contextlib.suppress(OSError):
@@ -465,9 +497,10 @@ def releases_in_use(args: argparse.Namespace, manifest: dict) -> dict[str, set[i
     Where the record of the moves does not reach back that far, every release
     from before it is kept too: a missing record is no proof that one is unused.
 
-    The same goes for a link elsewhere that was moved since the process started,
-    wherever it leads now, and for a script that is gone or was replaced: it may
-    have been such a link. Those keep every release that was there by then.
+    The same goes for any other link that was moved since the process started,
+    wherever it leads now, for a name in the releases directory that is gone, and
+    for a script that is gone or was replaced: it may have been such a link.
+    Those keep every release that was there by then.
 
     Command lines are readable for every process. The other entries are readable
     only for our own, which is who runs releases.
@@ -479,8 +512,9 @@ def releases_in_use(args: argparse.Namespace, manifest: dict) -> dict[str, set[i
     # Whole path components, so a release is not kept for a longer name.
     names = re.compile(rb"(?<![\w.-])(?:%s)(?![\w.-])" % b"|".join(
         re.escape(os.fsencode(name)) for name in sorted(pointers | releases)))
-    moves, since = pointer_moves(manifest, args.audit_log, args.releases_dir / POINTER_NAME)
     directory = os.fsencode(args.releases_dir.resolve())
+    pointer = os.path.join(directory, os.fsencode(POINTER_NAME))
+    moves, since = pointer_moves(manifest, args.audit_log, args.releases_dir / POINTER_NAME)
     ways = Ways(directory)
     booted = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
     used: dict[str, set[int]] = {}
@@ -501,7 +535,7 @@ def releases_in_use(args: argparse.Namespace, manifest: dict) -> dict[str, set[i
             unknown.append(math.inf)  # Nobody writes down where these led before.
         elif POINTER_NAME in found:
             held |= {left for moved, left in moves if moved >= started - CLOCK_SLACK}
-            if started < since:
+            if started < since and changed_at(pointer) > started - TICK:
                 unknown.append(since)
         if unknown:
             held |= {name for name in releases if args.created.get(name, 0) <= max(unknown) + CLOCK_SLACK}
@@ -610,7 +644,7 @@ def content_of(path: Path):
     return path.stat().st_mode, hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
 
 
-def checkout_state(release: Path) -> tuple[str, str, dict] | None:
+def checkout_state(release: Path, ends: float) -> tuple[str, str, dict] | None:
     """The commit and the branch a release has checked out, and every file that is not as committed.
 
     With what the file holds: a file that already differed looks the same to git
@@ -620,13 +654,13 @@ def checkout_state(release: Path) -> tuple[str, str, dict] | None:
 
     None for a plain directory outside git. Raises for what a removal leaves
     behind when it stops halfway: git has forgotten the worktree, or files are
-    missing from it.
+    missing from it. And when git has not answered by `ends`.
     """
     def git(*command: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            ["git", "-C", str(release), *command],
-            check=False, capture_output=True, encoding="utf-8", errors="surrogateescape",
-        )
+        try:
+            return run_git("-C", str(release), *command, seconds=max(0.0, ends - time.monotonic()))
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"release cannot be read, git did not answer in time: {release.name}") from exc
 
     top = git("rev-parse", "--show-toplevel")
     if top.returncode != 0 and not os.path.lexists(release / ".git"):
@@ -666,14 +700,14 @@ def named_commit(release: Path) -> str | None:
     return name and name[1]
 
 
-def reviewed_state(release: Path) -> tuple[str, str, dict]:
+def reviewed_state(release: Path, ends: float) -> tuple[str, str, dict]:
     """`checkout_state` of a release that has to be as it was reviewed.
 
     `reviewed_release.py` verifies a release itself and hands over no state. It
     accepts only the commit in the name, on no branch, and tooling as committed,
     so that is what has to be there now.
     """
-    checkout = checkout_state(release)
+    checkout = checkout_state(release, ends)
     if (checkout is None or not checkout[0].startswith(named_commit(release) or "") or checkout[1] != "HEAD"
             or any(name.startswith(TOOLING) for name in checkout[2])):
         raise RuntimeError(f"release is not as it was reviewed: {release.name}")
@@ -685,13 +719,16 @@ def activate(args: argparse.Namespace) -> int:
     if not target.is_dir() and args.releases_dir.is_dir():
         with activation_lock(args.releases_dir) as lock:  # A prune may look at it just now, and keep it.
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            settle(args)
+            args.clock = TimeLimit(args.time_limit)
+            for left in settle(args):
+                if "error" in left:
+                    print(f"WARNING: {left['release']}: {left['error']}", file=sys.stderr)
     if not target.is_dir() or not target.name.startswith("orchestrator-"):
         print(f"ERROR: release does not exist: {target}", file=sys.stderr)
         return 2
     try:
         # Before verification, so that what was verified is what gets selected.
-        checkout = checkout_state(target)
+        checkout = checkout_state(target, time.monotonic() + SELECTION_LIMIT)
     except RuntimeError as exc:
         print(f"ERROR: refusing to activate {target.name}: {exc}", file=sys.stderr)
         return 2
@@ -708,17 +745,34 @@ def activate(args: argparse.Namespace) -> int:
     return select_release(args, target, verified=not args.skip_verify, checkout=checkout)
 
 
+def lock_by(lock, ends: float) -> None:
+    while True:
+        try:
+            return fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= ends:
+                raise RuntimeError("release selector is locked by another activation or a prune") from None
+            time.sleep(0.1)
+
+
 def select_release(args, target, *, verified, expected=None, checkout=None):
+    ends = time.monotonic() + SELECTION_LIMIT
     # Not for the way back to the release that ran until just now: a supervisor
     # that is stopped has to get its old release again.
-    if verified and checkout is None:
-        checkout = reviewed_state(target)
+    reviewed = verified and checkout is None
+    if reviewed:
+        checkout = reviewed_state(target, ends)
     with activation_lock(args.releases_dir) as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if reviewed:
+            # The supervisor is stopped. It gets its old release back when this fails.
+            lock_by(lock, ends)
+        else:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            ends = time.monotonic() + SELECTION_LIMIT
         # The caller looked before waiting; a prune may have held the lock.
         if not target.is_dir():
             raise RuntimeError(f"release was removed before it could be selected: {target.name}")
-        if checkout is not None and checkout_state(target) != checkout:
+        if checkout is not None and checkout_state(target, ends) != checkout:
             raise RuntimeError(f"release changed before it could be selected: {target.name}")
         manifest = load_manifest(args.manifest)
         old_active = manifest.get("active")
@@ -738,6 +792,7 @@ def select_release(args, target, *, verified, expected=None, checkout=None):
             temporary.unlink()
         temporary.symlink_to(target.name)
         temporary.replace(pointer)
+        manifest["pointer"] = identity_of(pointer)
         try:
             write_manifest(args.manifest, manifest)
         except OSError:
@@ -782,21 +837,26 @@ def worktree_command(repo_root: Path, *command: str, seconds: float | None = Non
     release. It must not end the pass.
     """
     try:
-        result = run_git("-C", str(repo_root), "worktree", *command, seconds=seconds)
+        return git_error(run_git("-C", str(repo_root), "worktree", *command, seconds=seconds))
     except subprocess.TimeoutExpired as exc:
         return f"git worktree {command[0]} timed out after {exc.timeout:.0f} seconds"
     except (OSError, subprocess.SubprocessError) as exc:
         return f"git worktree {command[0]} did not run: {exc}"
-    return None if result.returncode == 0 else result.stderr.strip() or f"git worktree {command[0]} failed"
 
 
-def registration(release: Path, seconds: float) -> Path:
+def git_error(result: subprocess.CompletedProcess) -> str | None:
+    return None if result.returncode == 0 else result.stderr.strip() or f"git ended with {result.returncode}"
+
+
+def registration(args: argparse.Namespace, release: Path) -> Path:
     """The directory git keeps for this worktree: its HEAD, index, logs and lock."""
-    result = run_git("-C", str(release), "rev-parse", "--absolute-git-dir", seconds=seconds)
-    directory = Path(result.stdout.rstrip("\n"))
-    if result.returncode != 0 or directory.parent.name != "worktrees":
+    result = run_git("-C", str(release), "rev-parse", "--absolute-git-dir", seconds=args.clock.call())
+    entry = Path(result.stdout.removesuffix("\n"))
+    # Each has to name the other, or it is the one of some other worktree.
+    if (result.returncode != 0 or entry.parent.name != "worktrees" or not (entry / "gitdir").is_file()
+            or Path(entry, os.fsdecode((entry / "gitdir").read_bytes()).rstrip("\n")).resolve() != release.resolve() / ".git"):
         raise RuntimeError(f"not a complete worktree: {release}: {result.stderr.strip()}")
-    return directory
+    return entry
 
 
 def undeletable(tree: Path) -> str | None:
@@ -857,29 +917,223 @@ def restore_lock(entry: Path) -> None:
         (entry / LIFTED).unlink()
 
 
-def settle(args: argparse.Namespace) -> list[str]:
-    """Deal with the releases a killed pass left aside; what could not be done.
+def contents(directory: Path) -> dict[str, list[int]]:
+    """Everything below a directory, parents first: mode, inode, size, and the times of the last changes."""
+    found = {}
+    pending = [str(directory)]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                status = entry.stat(follow_symlinks=False)
+                found[entry.path[len(str(directory)) + 1:]] = [
+                    status.st_mode, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns]
+                if stat.S_ISDIR(status.st_mode):
+                    pending.append(entry.path)
+    return found
 
-    As long as git has its entry for the worktree, the release goes back. That
-    entry goes first when a removal was decided, so without it the rest does too.
+
+def write_plan(release: Path, entry: Path) -> Path:
+    """Write down how to put the release back, in the directory it is to be set aside in.
+
+    With what git keeps for the worktree, because git drops that before the files go.
     """
-    errors = []
-    for hidden in left_aside(args.releases_dir):
-        release = hidden.with_name(hidden.name.removeprefix(ASIDE))
+    container = release.with_name(ASIDE + release.name)
+    status = release.stat()
+    kept = {name: [base64.b64encode((entry / name).read_bytes()).decode(), facts[0], facts[3]]
+            for name, facts in contents(entry).items() if stat.S_ISREG(facts[0])}
+    plan = {"release": release.name, "entry": str(entry), "registration": kept, "mode": status.st_mode,
+            "modified": status.st_mtime_ns, "contents": contents(release), ".git": (release / ".git").read_text(encoding="utf-8")}
+    container.mkdir(mode=0o700)
+    try:
+        save_plan(container, plan)
+    except BaseException:
+        clear(container)
+        raise
+    return container
+
+
+def save_plan(container: Path, plan: dict) -> None:
+    (container / UNFINISHED).write_text(json.dumps(plan), encoding="utf-8")
+    (container / UNFINISHED).replace(container / PLAN)
+
+
+def clear(container: Path) -> bool:
+    """Take the directory away if there is nothing in it, or only a plan that was not finished.
+
+    Such a plan is from a removal only if the release has not been moved.
+    """
+    found = os.listdir(container)
+    if found and not (found == [UNFINISHED] and container.with_name(container.name.removeprefix(ASIDE)).is_dir()):
+        return False
+    (container / UNFINISHED).unlink(missing_ok=True)
+    container.rmdir()
+    return True
+
+
+def read_plan(container: Path) -> dict:
+    plan = json.loads((container / PLAN).read_text(encoding="utf-8"))
+    if ASIDE + plan["release"] != container.name:
+        raise ValueError(f"its plan is for {plan['release']}")
+    return plan
+
+
+def take_apart(container: Path, plan: dict) -> None:
+    """Take every file out of the tree and remove its directories.
+
+    That needs whatever deleting them needs. So if anything stands in the way it
+    does so here, while all of it can still be put back.
+    """
+    tree, loose = container / "tree", container / "loose"
+    if contents(tree) != plan["contents"]:
+        raise RuntimeError("it changed while it was looked at")
+    loose.mkdir()
+    for number, (name, facts) in enumerate(plan["contents"].items()):
+        if not stat.S_ISDIR(facts[0]):
+            os.rename(tree / name, loose / str(number))
+    for name, facts in reversed(plan["contents"].items()):
+        if stat.S_ISDIR(facts[0]):
+            os.rmdir(tree / name)
+
+
+def discard(container: Path, plan: dict) -> None:
+    """Delete the files that were taken out. The plan goes last: as long as it is there, `put_back` works.
+
+    And the tree before the directory of the files, which says that it is not whole.
+    """
+    changed = changed_since(container, plan)
+    if changed is not None:
+        raise RuntimeError(f"{changed} changed while git dropped its entry")
+    loose = container / "loose"
+    loose.chmod(0o700)
+    for number, facts in enumerate(plan["contents"].values()):
+        if not stat.S_ISDIR(facts[0]):
+            os.unlink(loose / str(number))
+    (container / "tree").rmdir()
+    loose.rmdir()
+    (container / PLAN).unlink()
+
+
+def restore_registration(entry: Path, files: dict[str, list]) -> None:
+    """Give back to git what it dropped of the worktree. What is there stays, a lock too."""
+    if not entry.parent.parent.is_dir():
+        raise FileNotFoundError(errno.ENOENT, "its repository is not there", str(entry.parent.parent))
+    with contextlib.suppress(FileNotFoundError):
+        if (entry / "gitdir").read_bytes() != base64.b64decode(files["gitdir"][0]):
+            raise FileExistsError(errno.EEXIST, "git has another worktree of this name now", str(entry))
+    restore_lock(entry)
+    # The lock first: with it, git does not take the rest for a leftover.
+    for name in sorted(files, key=lambda name: name != "locked"):
+        content, mode, modified = files[name]
+        if not os.path.lexists(entry / name):
+            (entry / name).parent.mkdir(parents=True, exist_ok=True)
+            temporary = entry / f"{name}.removing"
+            temporary.write_bytes(base64.b64decode(content))
+            make_like(temporary, mode, modified)
+            temporary.rename(entry / name)
+
+
+def make_like(path: Path, mode: int, modified: int) -> None:
+    """What was made again looks as it did. What was not made again may be of another user, and needs less."""
+    status = path.stat()
+    if status.st_mode != mode:
+        path.chmod(stat.S_IMODE(mode))
+    if status.st_mtime_ns != modified:
+        with contextlib.suppress(PermissionError):
+            os.utime(path, ns=(modified, modified))
+
+
+def put_back(args: argparse.Namespace, container: Path, plan: dict) -> None:
+    """Undo a removal, however far it got, so that the release is as it was: files, registration and lock.
+
+    Every step can be repeated, for a pass that is killed here.
+    """
+    tree, release = container / "tree", container.with_name(plan["release"])
+    restore_registration(Path(plan["entry"]), plan["registration"])
+    if tree.exists() or not release.exists():
+        # Somebody has worked in it otherwise, and then it counts as new.
+        untouched = changed_since(container, plan) is None
+        if (container / "loose").exists() or not tree.exists():
+            refill(args, container, plan)
+        make_like(tree, plan["mode"], plan["modified"] if untouched else tree.stat().st_mtime_ns)
+        tree.rename(release)
+    (container / PLAN).unlink()
+    container.rmdir()
+
+
+def refill(args: argparse.Namespace, container: Path, plan: dict) -> None:
+    """Undo `take_apart`, and `discard` as far as that goes.
+
+    What had been deleted already was as committed or ignored. Git gives back the former.
+    """
+    tree, loose, lost = container / "tree", container / "loose", []
+    loose.mkdir(exist_ok=True)  # First and gone last, because it says that the tree is not whole.
+    loose.chmod(0o700)
+    tree.mkdir(exist_ok=True)
+    for number, (name, facts) in enumerate(plan["contents"].items()):
+        if stat.S_ISDIR(facts[0]):
+            (tree / name).mkdir(exist_ok=True)
+        elif not os.path.lexists(tree / name):
+            try:
+                os.rename(loose / str(number), tree / name)
+            except FileNotFoundError:
+                lost.append(name)
+    if lost:
+        save_plan(container, {**plan, "lost": plan.get("lost", []) + lost})  # They will be other files than these were.
+        if not (tree / ".git").exists():
+            (tree / ".git").write_text(plan[".git"], encoding="utf-8")
+        place = (f"--git-dir={plan['entry']}", f"--work-tree={tree}", "-C", str(tree))
+        # It says that the rest is there already, and leaves it alone.
+        run_git(*place, "checkout-index", "--all", "--quiet", seconds=args.clock.call())
+        missing = run_git(*place, "ls-files", "--deleted", seconds=args.clock.call())
+        if missing.returncode != 0 or missing.stdout:
+            raise RuntimeError(f"files are missing that git did not give back: {missing.stderr or missing.stdout}"[:300])
+    for name, facts in reversed(plan["contents"].items()):
+        if stat.S_ISDIR(facts[0]):
+            make_like(tree / name, facts[0], facts[3])
+    loose.rmdir()
+
+
+def changed_since(container: Path, plan: dict) -> str | None:
+    """Something in there that the removal did not put there, or that is not as it was left; None if there is nothing."""
+    known = {PLAN: None, UNFINISHED: None, "tree": None, "loose": None}
+    for number, (name, facts) in enumerate(plan["contents"].items()):
+        known[f"tree/{name}"] = known[f"loose/{number}"] = facts
+    # Git gave these back. It left alone what was there already.
+    known.update((f"tree/{name}", None) for name in plan.get("lost", []))
+    for name, facts in contents(container).items():
+        # Moving a file changes the last of its times, and one in a directory all of the directory's.
+        if name not in known or (not stat.S_ISDIR(facts[0]) and known[name] and facts[:4] != known[name][:4]):
+            return name
+    return None
+
+
+def settle(args: argparse.Namespace) -> list[dict]:
+    """Put back the releases a killed pass left aside, for this pass to judge as any other; what stays aside.
+
+    No file of a release is deleted here. A directory that only has such a name, or
+    that somebody has worked in since, is not ours to move either.
+    """
+    stays = []
+    for container in sorted(path for path in args.releases_dir.glob(ASIDE + "*") if path.is_dir() and not path.is_symlink()):
+        left = {"release": container.name, "path": str(container), "eligible": False, "reason": "left_aside",
+                "cleanup_action": "none"}
         try:
-            entry = None
-            with contextlib.suppress(FileNotFoundError):
-                entry = hidden / os.fsdecode((hidden / ".git").read_bytes()).removeprefix("gitdir: ").rstrip("\n")
-            if entry is not None and not entry.parent.parent.is_dir():
-                raise OSError(errno.ENOENT, "its repository is not there", str(entry.parent.parent))
-            if entry is not None and entry.is_dir():
-                restore_lock(entry)
-                hidden.rename(release)
-            else:
-                shutil.rmtree(hidden)
-        except OSError as exc:
-            errors.append(f"{release.name}: left aside at {hidden}: {exc}")
-    return errors
+            if clear(container):
+                continue
+            if not (container / PLAN).exists():
+                stays.append({**left, "reason": "not_from_a_removal"})
+                continue
+            plan = read_plan(container)
+            restore_registration(Path(plan["entry"]), plan["registration"])  # In any case, or git forgets it.
+            changed = changed_since(container, plan)
+            if changed is None:
+                put_back(args, container, plan)
+                continue
+            left["error"] = f"left aside, {changed} in it is not from the removal"
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+            left["error"] = f"left aside: {type(exc).__name__}: {exc}"
+        stays.append(left)
+    return stays
 
 
 def keep(candidate: dict, reason: str) -> None:
@@ -899,17 +1153,15 @@ def remove_release(args: argparse.Namespace, candidate: dict) -> None:
     The list is from before the earlier removals, which take their time, and the
     activation lock binds neither a person at git nor a process that starts now.
     Whatever is checked in place can change before it is acted upon. So a release
-    that may still go is renamed first: nobody finds it by the path they know any
-    more, and what the last look says stays true. It keeps its routine lock until
-    then. Renaming it back takes no git, so nothing can keep it from its place.
+    that may still go is set aside first: nobody finds it by the path they know any
+    more, and what the last look says stays true. All that can fail comes next and
+    can be undone. Git has the last word, and only then a file is deleted.
     """
     release = Path(candidate["path"])
-    reason, error = unclean(args, release), None
-    if reason is None:
-        entry = registration(release, args.clock.call())
-        error = undeletable(release) or undeletable(entry)
-    facts = survey(args)
-    reason, lock_reason = protection(args, release, facts) or reason, facts[1].get(release.resolve())
+    entry = registration(args, release)
+    reason = unclean(args, release, release, entry)
+    error = None if reason else undeletable(release) or undeletable(entry)
+    reason = protection(args, release, survey(args)) or reason
     if reason is not None:
         keep(candidate, reason)
         return
@@ -918,46 +1170,36 @@ def remove_release(args: argparse.Namespace, candidate: dict) -> None:
         candidate["error"] = error
         return
 
-    hidden = release.with_name(ASIDE + release.name)
-    release.rename(hidden)
-    decided = False
+    container = write_plan(release, entry)
+    plan, tree = read_plan(container), container / "tree"
+    removed = False
     try:
-        if lock_reason is None:
-            # Git may forget a worktree that is not in its place, unless it is locked.
-            try:
-                (entry / LIFTED).write_text(GIT_DEFAULT_REASON, encoding="utf-8")
-            except OSError:  # A full disk is what this is there for.
-                (entry / LIFTED).unlink(missing_ok=True)
-            restore_lock(entry)
+        release.rename(tree)
         # Processes first: when none is inside, none gets in, and nothing in it changes.
-        reason = protection(args, release, survey(args), hidden) or unclean(args, hidden)
-        error = None if reason else undeletable(hidden) or undeletable(entry)
-        if reason is None and error is None:
+        reason = protection(args, release, survey(args), tree) or unclean(args, release, tree, entry)
+        if reason is None:
+            take_apart(container, plan)
             if lift_lock(entry) not in {None, *ROUTINE_LOCK_REASONS}:
                 reason = "held_by_lock"
             else:
-                # Never --force: git refuses if someone locked the worktree just
-                # now. The files are elsewhere, so only its entry for them goes.
-                decided = True
+                # Never --force: git refuses if someone locked the worktree just now.
+                # The files are elsewhere, so only its entry for them goes.
                 error = worktree_command(args.repo_root, "remove", str(release), seconds=args.clock.call())
+                if entry.is_dir():
+                    error = error or "git kept its entry for the worktree"
+                else:
+                    discard(container, plan)
+                    removed = True
+                    container.rmdir()
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     finally:
         try:
-            if decided and not entry.is_dir():
-                shutil.rmtree(hidden)
-            else:
-                try:
-                    restore_lock(entry)
-                finally:
-                    hidden.rename(release)
-                if lock_reason is None:
-                    if lift_lock(entry) == GIT_DEFAULT_REASON:
-                        (entry / LIFTED).unlink()
-                    restore_lock(entry)  # Unless it was ours.
-        except OSError as exc:
-            error = f"{error}; left aside at {hidden}: {exc}" if error else f"left aside at {hidden}: {exc}"
-        candidate["removed"] = not release.is_dir() and not hidden.is_dir()
+            if not removed:
+                put_back(args, container, plan)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            error = f"{f'{error}; ' if error else ''}left aside at {container}: {exc}"
+        candidate["removed"] = removed
         if reason is not None:
             keep(candidate, reason)
         if error is not None:
@@ -989,13 +1231,13 @@ def age_of(release: Path) -> float:
     return max(0, datetime.now(timezone.utc).timestamp() - release.stat().st_mtime)
 
 
-def protection(args: argparse.Namespace, release: Path, facts: tuple, hidden: Path | None = None) -> str | None:
-    """Why a release stays whatever its files look like, or None. They may be at `hidden` now."""
+def protection(args: argparse.Namespace, release: Path, facts: tuple, aside: Path | None = None) -> str | None:
+    """Why a release stays whatever its files look like, or None. They may be at `aside` now."""
     protected, worktrees, in_use = facts
     path = release.resolve()
     if release.name in protected:
         return "retained_by_policy"
-    if age_of(hidden or release) < args.min_age_hours * 3600:
+    if age_of(aside or release) < args.min_age_hours * 3600:
         return "grace_period"
     if release.name in in_use:
         return "in_use"
@@ -1008,25 +1250,37 @@ def protection(args: argparse.Namespace, release: Path, facts: tuple, hidden: Pa
     return None
 
 
-def unclean(args: argparse.Namespace, release: Path) -> str | None:
-    """Why a release stays because of what is in it, or None."""
+def unclean(args: argparse.Namespace, release: Path, aside: Path | None = None, entry: Path | None = None) -> str | None:
+    """Why a release stays because of what is in it, or None. When it is at `aside`, git has to be told its `entry`."""
+    place = aside or release
+    told = (f"--git-dir={entry}", f"--work-tree={place}") if entry else ()
+
     def git(*command: str) -> str:
-        result = run_git("-C", str(release), *command, seconds=args.clock.call())
+        result = run_git(*told, "-C", str(place), *command, seconds=args.clock.call())
         result.check_returncode()
         return result.stdout
 
     try:
+        entry = entry or registration(args, release)
         # The second lists the files git was told not to compare any more.
-        if git("status", "--porcelain") or any(
-                not line.startswith("H ") for line in git("ls-files", "-v").splitlines()):
+        tracked = [] if git("status", "--porcelain") else git("ls-files", "-v", "-s").splitlines()
+        if not tracked or any(not line.startswith("H ") for line in tracked):
             return "dirty_git_worktree"
-        # Nothing else leads to a commit made here on no branch.
-        if (git("rev-list", "--max-count=1", "HEAD", "--not", "--branches", "--remotes", "--tags")
-                and not git("rev-parse", "HEAD").startswith(named_commit(release) or "no commit")):
+        # `git worktree remove` refuses these, but it does not get to see the files.
+        if any(line.startswith("H 160000 ") for line in tracked):
+            return "holds_submodules"
+        if contents(entry).keys() - ORDINARY_GIT_FILES:
+            return "holds_git_data"
+        # Nothing else leads to a commit made here on no branch, or left again since.
+        made = {name for file in ("HEAD", "ORIG_HEAD", "logs/HEAD") if (entry / file).is_file()
+                for name in re.findall(rb"\b[0-9a-f]{40,64}\b", (entry / file).read_bytes())}
+        reviewed = named_commit(release)
+        if git("rev-list", "--ignore-missing", "--max-count=1", "HEAD", *map(os.fsdecode, sorted(made)), "--not",
+               *([reviewed] if reviewed else []), "--branches", "--remotes", "--tags", "--"):
             return "commits_on_no_branch"
-    except subprocess.CalledProcessError:
+    except (RuntimeError, subprocess.CalledProcessError):
         return "unreadable_git_worktree"
-    return "nested_git_worktree" if holds_a_repository(release) else None
+    return "nested_git_worktree" if holds_a_repository(place) else None
 
 
 def judge(args: argparse.Namespace, release: Path, facts: tuple) -> dict:
@@ -1063,18 +1317,18 @@ def remove_eligible(args: argparse.Namespace, payload: dict) -> None:
 
 
 def _prune(args: argparse.Namespace) -> int:
-    errors = []
+    candidates = []
     if args.apply:
         with stop_signals_held():
-            errors = settle(args)
+            candidates = settle(args)
     try:
         # Once and before anything is touched. A release that comes later has no time, which counts as long ago.
         args.created = created_at(release_dirs(args.releases_dir), args.clock.call())
         facts = survey(args)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        report_errors(candidates)
         print(f"ERROR: nothing was removed: {exc}", file=sys.stderr)
         return 1
-    candidates = []
     for release in release_dirs(args.releases_dir):
         try:
             candidates.append(judge(args, release, facts))
@@ -1088,11 +1342,16 @@ def _prune(args: argparse.Namespace) -> int:
             remove_eligible(args, payload)
     else:
         _audit(args, payload)
-    errors += [f"{candidate['release']}: {candidate['error']}" for candidate in candidates if "error" in candidate]
-    for error in errors:
-        print(f"ERROR: {error}", file=sys.stderr)
+    failed = report_errors(candidates)
     print(json.dumps(payload, indent=2, sort_keys=True))
-    return 1 if errors else 0
+    return 1 if failed else 0
+
+
+def report_errors(candidates: list[dict]) -> bool:
+    failed = [candidate for candidate in candidates if "error" in candidate]
+    for candidate in failed:
+        print(f"ERROR: {candidate['release']}: {candidate['error']}", file=sys.stderr)
+    return bool(failed)
 
 
 def main() -> int:
