@@ -8,6 +8,8 @@ import {
   packetProfile,
   checkBridge,
   bookingReadback,
+  waitForTriggerArchive,
+  checkTriggerRelease,
   carrierEnded,
 } from "./drive-call.mjs";
 
@@ -1342,4 +1344,182 @@ test("the refused batch line still needs its own stable recording and zero dispa
   b.counts.orders = 0;
   b.journal.length = 0;
   await assert.rejects(read(), /lost_recording/);
+});
+
+function triggerArchiveFixture() {
+  const { store, journal, settlement } = exampleBooking();
+  const trace = {};
+  const stop = new AbortController();
+  const { call, events } = captureForBooking({});
+  const [first, last] = call.packets;
+  last.atUs = first.atUs + 24243;
+  call.packets.push(
+    { ...first, direction: "callee" },
+    { ...last, direction: "callee", atUs: first.atUs + 22756 },
+  );
+  call.byeUs = 48000;
+  call.afterBye = 0;
+  const input = {
+    modules: store,
+    run: {},
+    trace,
+    signal: stop.signal,
+    recording: {
+      leg: "leg",
+      asteriskId: "switch",
+      origin: Date.parse("2026-12-25T23:59:35.000Z"),
+      through: 1500,
+    },
+    channel: "channel",
+    callId: call.callId,
+    capture: () => call,
+    events: events(),
+    session: "session",
+    brandId: "brand",
+    apiCallId: "call",
+    async wait(read, code, limit) {
+      assert.equal(limit, 8000);
+      const result = await read();
+      if (!result) throw Object.assign(new Error(code), { code });
+      return result;
+    },
+  };
+  return { input, call, trace, stop, journal, settlement };
+}
+
+for (const seen of [false, true]) {
+  test(
+    "trigger with BYE and zero empty slots still requires an archive (closure " +
+      seen +
+      ")",
+    async () => {
+      const { input, call, trace, journal, settlement } =
+        triggerArchiveFixture();
+      if (!seen) journal.length = 0;
+      else {
+        call.packets[1].atUs = 24103;
+        call.packets[3].atUs = 24611;
+      }
+      settlement.report = { recording: "pending", order_bound: null };
+      settlement.evidenceRef = null;
+      await assert.rejects(waitForTriggerArchive(input), {
+        code: "missing_trigger_archive",
+      });
+      const facts = trace.pairedObservation;
+      assert.deepEqual(
+        [facts.caller.emptySlots, facts.callee.emptySlots],
+        [0, 0],
+      );
+      assert.deepEqual(
+        [facts.caller.peakUs, facts.callee.peakUs],
+        seen ? [24093, 24601] : [24243, 22756],
+      );
+      assert.deepEqual(
+        [
+          facts.sameCarrierEnds,
+          facts.closureSeen,
+          facts.completed,
+          facts.orderBound,
+          facts.evidenceSeen,
+        ],
+        [1, seen, false, null, false],
+      );
+      assert.equal(trace.recording, undefined);
+    },
+  );
+}
+
+test("trigger missing media, ambiguous journal or another session never invents an empty journal", async () => {
+  for (const change of [
+    (b) => b.journal.push(b.journal[0]),
+    (b) => {
+      b.journal[0].scope.callId = "elsewhere";
+    },
+    (b) => {
+      b.input.modules.VoiceBookingRepository = class {
+        async readRecordingContinuation() {
+          throw Error("private");
+        }
+      };
+    },
+    (b) => {
+      b.settlement.legId = "other";
+    },
+  ]) {
+    const b = triggerArchiveFixture();
+    b.settlement.report.recording = "pending";
+    b.input.capture = () => {
+      throw Error("private");
+    };
+    change(b);
+    await assert.rejects(waitForTriggerArchive(b.input), {
+      code: "missing_trigger_archive",
+    });
+    assert.equal(b.trace.pairedObservation.closureSeen, null);
+    assert.equal(b.trace.pairedObservation.caller, null);
+    assert.doesNotMatch(
+      JSON.stringify(b.trace),
+      /private|elsewhere|manifest|isolated-sip-call/u,
+    );
+  }
+});
+
+test("only a timely, uncancelled trigger read may reach archive validation", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  for (const mode of ["early", "deadline", "aborted", "late journal"]) {
+    const { input, stop, settlement, trace, journal } = triggerArchiveFixture();
+    input.modules.readSettlement = async () => {
+      if (mode === "deadline") now += 8000;
+      if (mode === "aborted") stop.abort();
+      if (mode === "late journal") settlement.report.recording = "pending";
+      return settlement;
+    };
+    input.modules.VoiceBookingRepository = class {
+      async readRecordingContinuation() {
+        now += 8001;
+        return journal;
+      }
+    };
+    const result = waitForTriggerArchive(input);
+    if (mode === "early") assert.equal(await result, settlement);
+    else if (mode === "aborted")
+      await assert.rejects(result, { name: "AbortError" });
+    else {
+      await assert.rejects(result, { code: "missing_trigger_archive" });
+      assert.equal(trace.pairedObservation.closureSeen, null);
+      assert.equal(trace.pairedObservation.completed, null);
+    }
+    if (mode === "early" || mode === "aborted")
+      assert.equal(trace.pairedObservation, undefined);
+    assert.equal(trace.recording, undefined);
+  }
+});
+
+test("cleanup failure is visible and cannot replace the first trigger rejection", () => {
+  const rejected = [{ status: "fulfilled" }, { status: "rejected" }];
+  for (const reason of [
+    "trigger_partial_callback_readback",
+    "missing_trigger_archive",
+  ]) {
+    const trace = {};
+    const first = Error(reason);
+    assert.throws(
+      () => {
+        try {
+          throw first;
+        } finally {
+          checkTriggerRelease(trace, rejected, first);
+        }
+      },
+      (e) => e === first,
+    );
+    assert.deepEqual(trace, { released: false });
+  }
+  assert.throws(() => checkTriggerRelease({}, rejected), {
+    code: "trigger_release",
+  });
+  const trace = {};
+  checkTriggerRelease(trace, [{ status: "fulfilled" }]);
+  assert.deepEqual(trace, { released: true });
 });

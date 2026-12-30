@@ -1,3 +1,6 @@
+import { voice } from "../faults/isolated/provider-peer.mjs";
+import { contiguousPlayback, readbackLimitMs } from "./booking-integration.mjs";
+
 // Arrival gaps on the UA side do not establish whether the PBX lost a frame.
 const FRAME_US = 20_000;
 const FRAME_SAMPLES = 160;
@@ -143,5 +146,44 @@ export function pairedObservation(
     completed: flag("completed"),
     orderBound: flag("orderBound"),
     evidenceSeen: flag("evidenceSeen"),
+  };
+}
+
+// Only the original completed dialog can supply this transport interval.
+// A marker in RTP does not prove UA playback, authorisation or a DB change.
+export function readbackTimeoutObservation(capture, callId, timing) {
+  const elapsed = (key) =>
+    observe(() => {
+      const value = timing?.[key];
+      return unsigned(value, readbackLimitMs - 1) && Object.hasOwn(timing, key)
+        ? value
+        : null;
+    });
+  return {
+    readbackLastToByeUs: observe(() => {
+      const call = capture();
+      if (
+        !identity(callId) ||
+        call.callId !== callId ||
+        call.afterBye !== 0 ||
+        !unsigned(call.byeUs, Number.MAX_SAFE_INTEGER)
+      )
+        return null;
+      const played = contiguousPlayback(
+        call.packets.filter(
+          (p) => p.direction === "callee" && p.payloadType === 0,
+        ),
+        voice("readback"),
+      );
+      if (
+        played.length !== timing?.prefixFrames ||
+        !played.every((p) => pcmu(p, callId) && p.atUs < call.byeUs)
+      )
+        return null;
+      return call.byeUs - played.at(-1).atUs;
+    }),
+    speechEndedMs: elapsed("speechEndedMs"),
+    ackMs: elapsed("ackMs"),
+    awaitingMs: elapsed("awaitingMs"),
   };
 }

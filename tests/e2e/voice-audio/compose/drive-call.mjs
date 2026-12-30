@@ -18,7 +18,10 @@ import {
   observeDuplexReadback,
   replyComplete,
 } from "./booking-integration.mjs";
-import { pairedObservation } from "./paired-observation.mjs";
+import {
+  pairedObservation,
+  readbackTimeoutObservation,
+} from "./paired-observation.mjs";
 import {
   useRefusal,
   rejectionClip,
@@ -346,6 +349,59 @@ function pinRecording(channel, session, { events, proof } = {}) {
   };
 }
 
+function recordingClosure(
+  journal,
+  session,
+  legId,
+  brandId,
+  apiCallId,
+  recording,
+  previous,
+) {
+  const [closure, ...others] = journal.filter((e) => e.kind === "closure");
+  if (!closure) {
+    requireCheck(!previous, "lost_recording");
+    return;
+  }
+  const { endedAt, endMs } = closure.payload;
+  const close = {
+    voiceSessionId: session,
+    pbxCarrierLegId: legId,
+    endedAt,
+    endMs,
+  };
+  requireCheck(
+    !others.length &&
+      closure.eventKey === "closure" &&
+      closure.scope.brandId === brandId &&
+      closure.scope.callId === apiCallId &&
+      closure.scope.legId === legId &&
+      closure.scope.recordingId ===
+        digestBytes(JSON.stringify([session, legId])) &&
+      Number.isSafeInteger(endMs) &&
+      endMs >= recording.through &&
+      Date.parse(endedAt) - recording.origin === endMs &&
+      (!previous || isDeepStrictEqual(previous, close)),
+    "unbound_recording",
+  );
+  return close;
+}
+
+function recordingSnapshot(closureSeen, report, evidenceRef) {
+  return {
+    closureSeen,
+    completed:
+      report.recording == null ? null : report.recording === "completed",
+    orderBound: report.order_bound,
+    evidenceSeen:
+      evidenceRef === null
+        ? false
+        : typeof evidenceRef === "string"
+          ? Boolean(evidenceRef.trim())
+          : null,
+  };
+}
+
 // The C04 store reads the current run's database. Keep the original
 // presentation in memory. Never reconstruct one from a consumed row.
 export function bookingReadback(run, fixture, store, tools) {
@@ -387,33 +443,15 @@ export function bookingReadback(run, fixture, store, tools) {
     const journal = await new store.VoiceBookingRepository(
       run.database,
     ).readRecordingContinuation(armed.session);
-    const [closure, ...others] = journal.filter((e) => e.kind === "closure");
-    if (!closure) {
-      requireCheck(!pinned.close, "lost_recording");
-      return;
-    }
-    const { endedAt, endMs } = closure.payload;
-    const close = {
-      voiceSessionId: armed.session,
-      pbxCarrierLegId: legId,
-      endedAt,
-      endMs,
-    };
-    requireCheck(
-      !others.length &&
-        closure.eventKey === "closure" &&
-        closure.scope.brandId === fixture.brandId &&
-        closure.scope.callId === presentation.callId &&
-        closure.scope.legId === legId &&
-        closure.scope.recordingId ===
-          digestBytes(JSON.stringify([armed.session, legId])) &&
-        Number.isSafeInteger(endMs) &&
-        endMs >= pinned.recording.through &&
-        Date.parse(endedAt) - pinned.recording.origin === endMs &&
-        (!pinned.close || isDeepStrictEqual(pinned.close, close)),
-      "unbound_recording",
+    return recordingClosure(
+      journal,
+      armed.session,
+      legId,
+      fixture.brandId,
+      presentation.callId,
+      pinned.recording,
+      pinned.close,
     );
-    return close;
   }
 
   async function settlement(trace, attempt) {
@@ -621,20 +659,7 @@ export function bookingReadback(run, fixture, store, tools) {
         }
         const { close, report, evidenceRef } = await settlement(trace, attempt);
         attempt.updates.push(() => {
-          snapshot = {
-            closureSeen: Boolean(close),
-            completed:
-              report.recording == null
-                ? null
-                : report.recording === "completed",
-            orderBound: report.order_bound,
-            evidenceSeen:
-              evidenceRef === null
-                ? false
-                : typeof evidenceRef === "string"
-                  ? Boolean(evidenceRef.trim())
-                  : null,
-          };
+          snapshot = recordingSnapshot(Boolean(close), report, evidenceRef);
         });
         // Closure records the cutoff. Finalization and the order binding
         // commit later. Keep the existing deadline while waiting for both.
@@ -2055,6 +2080,15 @@ async function runBooking({
     ]);
     if (trace.readbackTiming && trace.receivedFrames === undefined)
       trace.readbackTiming.prefixFrames = failedReadbackFrames(pcap, rtp);
+    if (trace.failedGate === "readback_timeout" && trace.readbackTiming)
+      Object.assign(
+        trace.readbackTiming,
+        readbackTimeoutObservation(
+          () => readCall(readFileSync(pcap), leg ? (leg.slot ?? -1) : 0),
+          callId,
+          trace.readbackTiming,
+        ),
+      );
     if (leg) {
       trace.lifecycle = leg.caller.map(({ at_us, type, status }) => ({
         at_us,
@@ -2538,6 +2572,102 @@ async function observeTransfer({
   requireCheck(!seat.seen("answered"), "unexpected_trigger_takeover");
 }
 
+// Keep the trigger's existing 25 ms poll and health checks. The extra journal
+// read is diagnostic only. Sample at most once a second while still pending.
+export async function waitForTriggerArchive({
+  wait,
+  signal,
+  trace,
+  modules,
+  run,
+  session,
+  brandId,
+  apiCallId,
+  recording,
+  events,
+  channel,
+  callId,
+  capture,
+}) {
+  const limit = 8000;
+  const deadline = performance.now() + limit;
+  let nextSample = 0,
+    closureSeen,
+    snapshot,
+    observedEvents;
+  try {
+    return await wait(
+      async () => {
+        if (performance.now() >= deadline) return false;
+        observedEvents = Array.isArray(events) ? events.slice() : undefined;
+        const s = await modules.readSettlement(run, session);
+        signal.throwIfAborted();
+        if (performance.now() >= deadline) return false;
+        if (s.report.recording === "completed") return s;
+        if (s.legId !== recording.leg) {
+          snapshot = undefined;
+          closureSeen = undefined;
+          return false;
+        }
+        if (performance.now() >= nextSample) {
+          nextSample = performance.now() + 1000;
+          try {
+            const journal = await new modules.VoiceBookingRepository(
+              run.database,
+            ).readRecordingContinuation(session);
+            closureSeen = Boolean(
+              recordingClosure(
+                journal,
+                session,
+                recording.leg,
+                brandId,
+                apiCallId,
+                recording,
+              ),
+            );
+          } catch {
+            // A failed query or a foreign/ambiguous cutoff is not an empty journal.
+            closureSeen = undefined;
+          }
+        }
+        signal.throwIfAborted();
+        if (performance.now() < deadline)
+          snapshot = recordingSnapshot(closureSeen, s.report, s.evidenceRef);
+        return false;
+      },
+      "missing_trigger_archive",
+      limit,
+    );
+  } catch (error) {
+    if (error?.code === "missing_trigger_archive" && !signal.aborted) {
+      let call;
+      try {
+        const c = capture();
+        if (c?.callId === callId) call = c;
+      } catch {
+        // Keep the first failure even if the closed capture cannot be read.
+      }
+      trace.pairedObservation = pairedObservation(
+        call,
+        observedEvents,
+        channel,
+        recording.asteriskId,
+        snapshot,
+        {
+          createdAt: recording.createdAt,
+          protocolId: recording.protocolId ?? callId,
+        },
+      );
+    }
+    throw error;
+  }
+}
+
+export function checkTriggerRelease(trace, closed, primaryError) {
+  trace.released = closed.every((r) => r.status === "fulfilled");
+  if (!primaryError) requireCheck(trace.released, "trigger_release");
+}
+
 async function runTriggerDialog({
   context,
   run,
@@ -2586,6 +2716,7 @@ async function runTriggerDialog({
     connected,
     detach,
     detachDisclosure,
+    primaryError,
     failed;
   const fail = (error) => {
     failed ??= error;
@@ -2845,7 +2976,7 @@ async function runTriggerDialog({
       "trigger_session_ready",
     );
     const session = proof.disclosure.voiceSessionId;
-    pinRecording(links.caller, session, { events, proof });
+    const recording = pinRecording(links.caller, session, { events, proof });
     const initial = await readRow();
     requireCheck(
       initial.sessionId === session &&
@@ -2918,10 +3049,21 @@ async function runTriggerDialog({
     trace.byeMs = captured.endedMs - captured.inviteMs;
     dialog.played(result);
     async function readRecording() {
-      const state = await wait(async () => {
-        const s = await modules.readSettlement(run, session);
-        return s.report.recording === "completed" && s;
-      }, "missing_trigger_archive");
+      const state = await waitForTriggerArchive({
+        wait,
+        signal: active,
+        trace,
+        modules,
+        run,
+        session,
+        brandId: fixture.brandId,
+        apiCallId: proof.disclosure.callId,
+        recording,
+        events,
+        channel: links.caller,
+        callId,
+        capture: () => readCall(bytes, 0),
+      });
       requireCheck(
         state.legId === proof.disclosure.carrierLegId &&
           state.evidenceRef &&
@@ -2982,6 +3124,7 @@ async function runTriggerDialog({
         "trigger_unexpected_effect",
       );
   } catch (error) {
+    primaryError = failed ?? error;
     trace.events = line
       .recording()
       .map(({ type, atMs, name, outcome, status }) => ({
@@ -2998,7 +3141,7 @@ async function runTriggerDialog({
     }));
     trace.frames = frames.map(({ type, atMs }) => ({ type, atMs }));
     trace.source = line.diagnostics().failure;
-    throw failed ?? error;
+    throw primaryError;
   } finally {
     controller.abort();
     dialog.hangup();
@@ -3017,7 +3160,6 @@ async function runTriggerDialog({
     detach?.();
     detachDisclosure?.();
     current.triggerAri = undefined;
-    trace.released = closed.every((r) => r.status === "fulfilled");
-    requireCheck(trace.released, "trigger_release");
+    checkTriggerRelease(trace, closed, primaryError);
   }
 }

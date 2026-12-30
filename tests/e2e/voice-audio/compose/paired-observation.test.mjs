@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { pairedObservation } from "./paired-observation.mjs";
+import { voice } from "../faults/isolated/provider-peer.mjs";
+import {
+  pairedObservation,
+  readbackTimeoutObservation,
+} from "./paired-observation.mjs";
 
 function packet(i, atUs, overrides = {}) {
   return {
@@ -249,4 +253,120 @@ test("only counts and booleans survive, with no audio, identifiers or error text
     sameCarrierEnds: 1,
     closureSeen: false,
   });
+});
+
+const noTiming = {
+  readbackLastToByeUs: null,
+  speechEndedMs: null,
+  ackMs: null,
+  awaitingMs: null,
+};
+
+function timeoutCall() {
+  const marker = voice("readback");
+  const packets = Array.from({ length: marker.length / 160 }, (_, i) =>
+    packet(i, 5000 + i * 20000, {
+      direction: "callee",
+      payload: marker.subarray(i * 160, (i + 1) * 160),
+    }),
+  );
+  return {
+    callId: "test-dialog",
+    packets,
+    afterBye: 0,
+    byeUs: packets.at(-1).atUs + 47216,
+  };
+}
+
+test("a complete return marker before BYE proves no UA, ACK or DB time", () => {
+  const call = timeoutCall();
+  const result = readbackTimeoutObservation(() => call, call.callId, {
+    prefixFrames: 100,
+  });
+  assert.deepEqual(result, { ...noTiming, readbackLastToByeUs: 47216 });
+});
+
+test("unavailable capture preserves independent in-window observations only", () => {
+  const timing = {
+    prefixFrames: 100,
+    speechEndedMs: 0,
+    ackMs: 17499,
+    awaitingMs: 17500,
+  };
+  const result = readbackTimeoutObservation(
+    () => {
+      throw Error("private");
+    },
+    "test-dialog",
+    timing,
+  );
+  assert.deepEqual(result, { ...noTiming, speechEndedMs: 0, ackMs: 17499 });
+  assert.deepEqual(
+    readbackTimeoutObservation(null, null, {
+      speechEndedMs: "0",
+      ackMs: -1,
+      get awaitingMs() {
+        throw Error("private");
+      },
+    }),
+    noTiming,
+  );
+});
+
+test("wrong, partial, replayed or unbound return media has no interval", () => {
+  for (const alter of [
+    (c) => {
+      c.callId = "other";
+    },
+    (c) => {
+      c.packets[5].direction = "caller";
+    },
+    (c) => {
+      c.packets[5].ssrc++;
+    },
+    (c) => {
+      c.packets[5].sequenceNumber++;
+    },
+    (c) => {
+      c.packets[5].timestamp++;
+    },
+    (c) => {
+      c.packets[5].payloadType = 101;
+    },
+    (c) => {
+      c.packets[5].payload = Buffer.alloc(160);
+    },
+    (c) => {
+      c.packets[5].callId = "other";
+    },
+    (c) => {
+      c.packets.pop();
+    },
+    (c) => {
+      c.packets.push(...c.packets);
+    },
+    (c) => {
+      c.afterBye = 1;
+    },
+    (c) => {
+      c.byeUs = c.packets.at(-1).atUs;
+    },
+    (c) => {
+      c.byeUs = null;
+    },
+  ]) {
+    const call = timeoutCall();
+    alter(call);
+    assert.deepEqual(
+      readbackTimeoutObservation(() => call, "test-dialog", {
+        prefixFrames: 100,
+      }),
+      noTiming,
+    );
+  }
+  const call = timeoutCall();
+  assert.deepEqual(
+    readbackTimeoutObservation(() => call, call.callId, { prefixFrames: 90 }),
+    noTiming,
+  );
 });
