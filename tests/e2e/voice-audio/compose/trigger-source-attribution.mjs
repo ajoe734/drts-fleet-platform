@@ -1,19 +1,23 @@
 // De-identified observer of the createScenarioCall / triggerApi boundary.
 // Fails closed before observation on unverifiable or contradictory `sessions`
-// POSTs (missing session segment, before carrier StasisStart, pending or
-// ambiguous binding, or another session/leg) via
-// line.diagnostics().foreign.voiceApi without altering valid same-session
-// forwarding, timing, or admission logic.
+// POST/GET, top-level `capabilities` POST, and
+// `recording-confirmation-evidence/query` POST requests (missing session
+// segment, before carrier StasisStart, pending or ambiguous binding, or
+// another session/leg) via line.diagnostics().foreign.voiceApi without
+// altering valid same-session forwarding, timing, or admission logic.
 // Each library carries at most the preceding call's unambiguously bound
-// session token, so no raw identifier is retained across calls or emitted.
-// Before forwarding or tool observation, `sessions` POSTs also verify
+// session, optional carrier_leg_id, and optional brand_id tokens, so no raw
+// identifier is retained across calls or emitted.
+// Before forwarding or tool observation, requests also verify
 // contract-defined same-call body identity (`trustedContext.voiceSessionId`
-// for `tool-executions`, optional admitted `carrier_leg_id`/`brand_id`
-// contradictions on recording and PBX routes without comparing SIP Call-ID
-// to recording `scope.callId`, and `carrierChannelId` contradictions on PBX
-// routes), normalize trailing empty route segments to stay aligned with
-// `call-source.mjs`, and reject cross-call reuse of the preceding call's
-// bound session.
+// and optional `trustedContext.confirmationUtterance.callerLegId` as
+// voiceSessionId for `tool-executions`, optional `payload.callerLegId` as
+// admitted `carrier_leg_id` for `pbx-recording-events`, optional admitted
+// `carrier_leg_id`/`brand_id` contradictions on recording and PBX routes
+// without comparing SIP Call-ID to recording `scope.callId`, and
+// `carrierChannelId` contradictions on PBX routes), normalize trailing empty
+// route segments to stay aligned with `call-source.mjs`, and reject
+// cross-call reuse of the preceding call's bound session or carrier leg.
 
 export const VOICE_API_SOURCE_CATEGORIES = Object.freeze([
   "bound_other_session",
@@ -48,6 +52,7 @@ export const VOICE_API_REQUEST_KINDS = Object.freeze([
   "tool_executions",
   "recorded_disclosure",
   "recording_events",
+  "recording_confirmation_query",
   "confirmation_readback",
   "handoff",
   "dialogue_snapshot",
@@ -55,6 +60,7 @@ export const VOICE_API_REQUEST_KINDS = Object.freeze([
   "recovery",
   "input_resolutions",
   "capability_issue",
+  "session_read",
   "other_session_post",
 ]);
 
@@ -281,6 +287,7 @@ function inspectSessionBody(
   carrierObserved,
   request,
   hashId,
+  matchesPriorCarrierLeg,
 ) {
   if (rest[0] === "tool-executions") {
     const parsed = parseJsonBody(request);
@@ -288,28 +295,111 @@ function inspectSessionBody(
       return { bodyOk: false, bodyContradictsRoute: false };
     }
     const tc = parsed.value.trustedContext;
-    const bodySessionId = isPlainObject(tc) ? tc.voiceSessionId : undefined;
-    if (!nonEmptyString(bodySessionId)) {
+    if (!isPlainObject(tc)) {
       return { bodyOk: false, bodyContradictsRoute: false };
     }
-    const bodySessionToken = diagnostic(() =>
-      hashId("session", bodySessionId),
-    );
-    if (
-      !bodySessionToken ||
-      !token ||
-      bodySessionId !== id ||
-      bodySessionToken !== token
-    ) {
-      const bodyContradictsRoute = Boolean(
-        bound &&
+    let bodyOk = rest.length === 1;
+    let bodyContradictsRoute = false;
+    const bodySessionId = tc.voiceSessionId;
+    if (!nonEmptyString(bodySessionId)) {
+      bodyOk = false;
+    } else {
+      const bodySessionToken = diagnostic(() =>
+        hashId("session", bodySessionId),
+      );
+      if (
+        !bodySessionToken ||
+        !token ||
+        bodySessionId !== id ||
+        bodySessionToken !== token
+      ) {
+        bodyOk = false;
+        if (
+          bound &&
           bound !== token &&
           bodySessionToken &&
-          bodySessionToken === bound,
-      );
-      return { bodyOk: false, bodyContradictsRoute };
+          bodySessionToken === bound
+        ) {
+          bodyContradictsRoute = true;
+        }
+      }
     }
-    return { bodyOk: rest.length === 1, bodyContradictsRoute: false };
+    if (
+      Object.hasOwn(tc, "confirmationUtterance") &&
+      tc.confirmationUtterance !== undefined
+    ) {
+      const cu = tc.confirmationUtterance;
+      if (!isPlainObject(cu) || !nonEmptyString(cu.callerLegId)) {
+        bodyOk = false;
+      } else {
+        const cuSessionToken = diagnostic(() =>
+          hashId("session", cu.callerLegId),
+        );
+        if (
+          !cuSessionToken ||
+          !token ||
+          cu.callerLegId !== id ||
+          cuSessionToken !== token
+        ) {
+          bodyOk = false;
+          if (
+            bound &&
+            bound !== token &&
+            cuSessionToken &&
+            cuSessionToken === bound
+          ) {
+            bodyContradictsRoute = true;
+          }
+        }
+      }
+    }
+    return { bodyOk, bodyContradictsRoute };
+  }
+  if (rest[0] === "pbx-recording-events") {
+    const parsed = parseJsonBody(request);
+    if (
+      request?.body !== undefined &&
+      (!parsed.ok || !isPlainObject(parsed.value))
+    ) {
+      return { bodyOk: false, bodyContradictsRoute: false };
+    }
+    let bodyOk = rest.length === 1;
+    let bodyContradictsRoute = false;
+    if (
+      parsed.ok &&
+      isPlainObject(parsed.value) &&
+      isPlainObject(parsed.value.payload)
+    ) {
+      const payload = parsed.value.payload;
+      if (
+        Object.hasOwn(payload, "callerLegId") &&
+        payload.callerLegId !== undefined
+      ) {
+        if (!nonEmptyString(payload.callerLegId)) {
+          bodyOk = false;
+        } else {
+          const legKey = diagnostic(() =>
+            hashId("carrier_leg", payload.callerLegId),
+          );
+          if (
+            !legKey ||
+            (boundCarrierLeg && legKey !== boundCarrierLeg) ||
+            (!boundCarrierLeg && matchesPriorCarrierLeg(payload.callerLegId))
+          ) {
+            bodyOk = false;
+          }
+          if (
+            bound &&
+            bound !== token &&
+            boundCarrierLeg &&
+            legKey === boundCarrierLeg
+          ) {
+            bodyContradictsRoute = true;
+          }
+        }
+      }
+    }
+    return { bodyOk, bodyContradictsRoute };
   }
   if (rest[0] === "recording-events") {
     const parsed = parseJsonBody(request);
@@ -364,7 +454,11 @@ function inspectSessionBody(
             const legKey = diagnostic(() =>
               hashId("carrier_leg", container.legId),
             );
-            if (!legKey || (boundCarrierLeg && legKey !== boundCarrierLeg)) {
+            if (
+              !legKey ||
+              (boundCarrierLeg && legKey !== boundCarrierLeg) ||
+              (!boundCarrierLeg && matchesPriorCarrierLeg(container.legId))
+            ) {
               bodyOk = false;
             }
             if (
@@ -448,7 +542,12 @@ function inspectSessionBody(
             const legKey = diagnostic(() =>
               hashId("carrier_leg", container.carrierLegId),
             );
-            if (!legKey || (boundCarrierLeg && legKey !== boundCarrierLeg)) {
+            if (
+              !legKey ||
+              (boundCarrierLeg && legKey !== boundCarrierLeg) ||
+              (!boundCarrierLeg &&
+                matchesPriorCarrierLeg(container.carrierLegId))
+            ) {
               bodyOk = false;
             }
             if (
@@ -555,16 +654,58 @@ function classifySessionRequest(rest) {
   return "other_session_post";
 }
 
+function inspectSessionGetRoute(rest) {
+  if (rest.length === 0) return true;
+  if (
+    rest[0] === "recording-events" ||
+    rest[0] === "dialogue-snapshot" ||
+    rest[0] === "pbx-booking-receipt" ||
+    rest[0] === "contacts"
+  ) {
+    return rest.length === 1;
+  }
+  if (rest[0] === "pbx-booking-receipts") {
+    return rest.length === 2;
+  }
+  return true;
+}
+
+function classifyRequest(method, scope, rest) {
+  if (scope === "capabilities") return "capability_issue";
+  if (scope === "recording-confirmation-evidence")
+    return "recording_confirmation_query";
+  if (method === "GET") {
+    if (rest.length === 0) return "session_read";
+    if (rest[0] === "recording-events" && rest.length === 1)
+      return "recording_events";
+    if (rest[0] === "dialogue-snapshot" && rest.length === 1)
+      return "dialogue_snapshot";
+    if (
+      (rest[0] === "pbx-booking-receipt" && rest.length === 1) ||
+      (rest[0] === "pbx-booking-receipts" && rest.length === 2)
+    )
+      return "booking_control";
+    return "session_read";
+  }
+  return classifySessionRequest(rest);
+}
+
 function parseVoiceApiRoute(url, request) {
-  if (request?.method !== "POST") return undefined;
+  const method =
+    typeof request?.method === "string"
+      ? request.method.toUpperCase()
+      : undefined;
+  if (method !== "POST" && method !== "GET") return undefined;
   return diagnostic(() => {
     const match = VOICE_API_ROUTE.exec(new URL(String(url)).pathname);
     if (!match) return undefined;
     const parts = match[1].split("/").map(decodeURIComponent);
     return {
+      method,
       scope: parts[0],
       id: parts[1],
       rest: trimTrailingEmpty(parts.slice(2)),
+      tail: trimTrailingEmpty(parts.slice(1)),
     };
   });
 }
@@ -573,6 +714,7 @@ export function isToolExecutionRoute(url, request) {
   const parsed = parseVoiceApiRoute(url, request);
   return Boolean(
     parsed &&
+      parsed.method === "POST" &&
       parsed.scope === "sessions" &&
       parsed.rest[0] === "tool-executions",
   );
@@ -603,6 +745,16 @@ export function trackTriggerSource(
     return (
       diagnostic(() => prev.hashId("session", rawSessionId) === prev.token) ===
       true
+    );
+  }
+
+  function matchesPriorCarrierLeg(rawCarrierLegId) {
+    const prev = priorEntry?.known;
+    if (!prev?.carrierLeg || !nonEmptyString(rawCarrierLegId)) return false;
+    return (
+      diagnostic(
+        () => prev.hashId("carrier_leg", rawCarrierLegId) === prev.carrierLeg,
+      ) === true
     );
   }
 
@@ -637,7 +789,14 @@ export function trackTriggerSource(
       uncertainBinding();
       return;
     }
-    current.known = triggerApiObserved ? { hashId, token } : undefined;
+    current.known = triggerApiObserved
+      ? {
+          hashId,
+          token,
+          carrierLeg: binding.carrierLeg,
+          brand: binding.brand,
+        }
+      : undefined;
   }
 
   const rawDiagnostics = line.diagnostics;
@@ -756,7 +915,12 @@ export function trackTriggerSource(
               carrierLeg: carrierLeg ?? prevBinding?.carrierLeg,
               brand: brand ?? prevBinding?.brand,
             });
-            if (matchesPriorSession(sessionId)) reusedPriorChannels.add(key);
+            if (
+              matchesPriorSession(sessionId) ||
+              matchesPriorCarrierLeg(admissionData?.carrier_leg_id)
+            ) {
+              reusedPriorChannels.add(key);
+            }
             updateKnown();
           }
         });
@@ -789,7 +953,12 @@ export function trackTriggerSource(
     const wrapped = rawObserveFetch(fetchImpl);
     return async (url, init = {}) => {
       const parsed = parseVoiceApiRoute(url, init);
-      if (parsed?.scope !== "pbx" || parsed.id !== "admissions") {
+      if (
+        parsed?.method !== "POST" ||
+        parsed.scope !== "pbx" ||
+        parsed.tail.length !== 1 ||
+        parsed.tail[0] !== "admissions"
+      ) {
         return wrapped(url, init);
       }
       const admission = startAdmission(init);
@@ -811,16 +980,30 @@ export function trackTriggerSource(
   startByLine.set(line, (url, request) => {
     const parsed = parseVoiceApiRoute(url, request);
     if (!parsed) return undefined;
-    const { scope, id, rest } = parsed;
+    const { method, scope, id, rest, tail } = parsed;
     const ordinal = ++order;
 
-    if (scope === "pbx" && id === "admissions") {
+    if (
+      method === "POST" &&
+      scope === "pbx" &&
+      tail.length === 1 &&
+      tail[0] === "admissions"
+    ) {
       triggerApiObserved = true;
       updateKnown();
       return undefined;
     }
 
-    if (scope !== "sessions") return undefined;
+    const isSessionRoute = scope === "sessions";
+    const isCapabilityRoute = method === "POST" && scope === "capabilities";
+    const isRecordingQueryRoute =
+      method === "POST" &&
+      scope === "recording-confirmation-evidence" &&
+      tail[0] === "query";
+
+    if (!isSessionRoute && !isCapabilityRoute && !isRecordingQueryRoute) {
+      return undefined;
+    }
 
     const snapshot = diagnostic(() => {
       const at = safeNonNegInt(diagnostic(() => clock?.now?.()));
@@ -838,11 +1021,7 @@ export function trackTriggerSource(
       const lastFrameAtMs = safeNonNegInt(
         diagnostic(() => frames.at(-1)?.atMs),
       );
-      const requestKind = classifySessionRequest(rest);
-      const hasSessionId = nonEmptyString(id);
-      const token = hasSessionId
-        ? diagnostic(() => hashId("session", id))
-        : undefined;
+      const requestKind = classifyRequest(method, scope, rest);
       const carrierObserved = Boolean(carrier);
       const boundBinding = carrierObserved ? admitted.get(carrier) : undefined;
       const bound = boundBinding?.session;
@@ -852,91 +1031,249 @@ export function trackTriggerSource(
         ? Boolean(pending.get(carrier))
         : false;
       const anyPending = [...pending.values()].some((n) => n > 0);
-      const elsewhere =
-        carrierObserved && token
-          ? [...admitted].some(([k, b]) => k !== carrier && b.session === token)
-          : false;
       const prior = priorEntry?.known;
-      const matchedPrior =
-        prior && hasSessionId
-          ? diagnostic(() => prior.hashId("session", id) === prior.token)
-          : undefined;
-      const reusedPriorSession = Boolean(
-        carrierObserved &&
-          bound &&
-          token &&
-          bound === token &&
-          matchedPrior === true,
-      );
-      const { bodyOk, bodyContradictsRoute } = inspectSessionBody(
-        rest,
-        id,
-        token,
-        bound,
-        boundCarrierLeg,
-        boundBrand,
-        carrier,
-        carrierObserved,
-        request,
-        hashId,
-      );
-      const verifiedSameSession =
-        !ambiguous &&
-        !reusedPriorSession &&
-        Boolean(token) &&
-        carrierObserved &&
-        !carrierPending &&
-        bound === token &&
-        !elsewhere &&
-        bodyOk;
 
+      let verifiedSameSession = false;
+      let reusedPriorSession = false;
+      let token;
+      let elsewhere = false;
       let category = "unknown";
       let admissionState = "unknown";
-      if (!ambiguous && !reusedPriorSession && token) {
-        if (!carrierObserved) {
-          category = "awaiting_stasis";
-          admissionState =
-            admitted.size > 0
-              ? "unverified_channel"
-              : anyPending
-                ? "pending"
-                : "not_observed";
-        } else if (
-          (carrierPending && bound) ||
-          (bound === token && elsewhere) ||
-          (carrierPending && elsewhere) ||
-          bodyContradictsRoute
-        ) {
-          category = "unknown";
-          admissionState = "unknown";
-        } else if (bound && bound !== token) {
-          category = "bound_other_session";
-          admissionState = "bound";
-        } else if (!bound && carrierPending) {
-          category = "admission_pending";
-          admissionState = "pending";
-        } else if (!bound && elsewhere) {
-          category = "bound_other_leg";
-          admissionState = "other_leg_only";
-        } else if (!bound && !elsewhere) {
-          category = "admission_not_observed";
-          admissionState = "not_observed";
-        }
-      }
-
-      const sameSessionVerifiable = category === "bound_other_session";
-      const sameSession = sameSessionVerifiable ? false : null;
+      let sameSessionVerifiable = false;
+      let sameSession = null;
       let previousSessionMatch = null;
-      if (
-        prior &&
-        !ambiguous &&
-        !reusedPriorSession &&
-        token &&
-        category !== "unknown" &&
-        typeof matchedPrior === "boolean" &&
-        !(matchedPrior && elsewhere)
-      ) {
-        previousSessionMatch = matchedPrior;
+
+      if (isRecordingQueryRoute) {
+        const parsedBody = parseJsonBody(request);
+        const scopeObj =
+          tail.length === 1 &&
+          parsedBody.ok &&
+          isPlainObject(parsedBody.value) &&
+          isPlainObject(parsedBody.value.scope)
+            ? parsedBody.value.scope
+            : undefined;
+        const queryLegId = scopeObj?.legId;
+        const queryBrandId = scopeObj?.brandId;
+        const hasValidScope =
+          nonEmptyString(queryLegId) && nonEmptyString(queryBrandId);
+        const legKey = hasValidScope
+          ? diagnostic(() => hashId("carrier_leg", queryLegId))
+          : undefined;
+        const brandKey = hasValidScope
+          ? diagnostic(() => hashId("brand", queryBrandId))
+          : undefined;
+        const reusedPriorCurrent = Boolean(
+          carrierObserved && bound && reusedPriorChannels.has(carrier),
+        );
+        const elsewhereByLeg =
+          carrierObserved && legKey
+            ? [...admitted].some(
+                ([k, b]) => k !== carrier && b.carrierLeg === legKey,
+              )
+            : false;
+        const sharedBoundSession =
+          carrierObserved && bound
+            ? [...admitted].some(([k, b]) => k !== carrier && b.session === bound)
+            : false;
+        const matchedPriorLeg =
+          prior?.carrierLeg && hasValidScope
+            ? diagnostic(
+                () =>
+                  prior.hashId("carrier_leg", queryLegId) === prior.carrierLeg,
+              )
+            : undefined;
+        const priorBrandConflict =
+          matchedPriorLeg === true &&
+          prior?.brand &&
+          hasValidScope &&
+          diagnostic(() => prior.hashId("brand", queryBrandId) !== prior.brand) ===
+            true;
+        const legMatches = boundCarrierLeg
+          ? legKey === boundCarrierLeg
+          : matchedPriorLeg !== true;
+        const brandMatches = boundBrand ? brandKey === boundBrand : true;
+
+        reusedPriorSession = reusedPriorCurrent;
+        elsewhere = elsewhereByLeg;
+        verifiedSameSession =
+          !ambiguous &&
+          !reusedPriorCurrent &&
+          carrierObserved &&
+          !carrierPending &&
+          Boolean(bound) &&
+          !sharedBoundSession &&
+          !elsewhereByLeg &&
+          hasValidScope &&
+          Boolean(legKey) &&
+          Boolean(brandKey) &&
+          legMatches &&
+          brandMatches;
+
+        if (
+          !ambiguous &&
+          !reusedPriorCurrent &&
+          hasValidScope &&
+          legKey &&
+          brandKey
+        ) {
+          if (!carrierObserved) {
+            category = "awaiting_stasis";
+            admissionState =
+              admitted.size > 0
+                ? "unverified_channel"
+                : anyPending
+                  ? "pending"
+                  : "not_observed";
+          } else if (
+            (carrierPending && bound) ||
+            sharedBoundSession ||
+            (carrierPending && elsewhereByLeg)
+          ) {
+            category = "unknown";
+            admissionState = "unknown";
+          } else if (bound && boundCarrierLeg && legKey !== boundCarrierLeg) {
+            category = "bound_other_session";
+            admissionState = "bound";
+          } else if (bound) {
+            category = "unknown";
+            admissionState = "unknown";
+          } else if (!bound && carrierPending) {
+            category = "admission_pending";
+            admissionState = "pending";
+          } else if (!bound && elsewhereByLeg) {
+            category = "bound_other_leg";
+            admissionState = "other_leg_only";
+          } else if (!bound && !elsewhereByLeg) {
+            category = "admission_not_observed";
+            admissionState = "not_observed";
+          }
+        }
+
+        sameSessionVerifiable = category === "bound_other_session";
+        sameSession = sameSessionVerifiable ? false : null;
+        if (
+          prior?.carrierLeg &&
+          !ambiguous &&
+          !reusedPriorCurrent &&
+          hasValidScope &&
+          legKey &&
+          brandKey &&
+          category !== "unknown" &&
+          typeof matchedPriorLeg === "boolean" &&
+          !priorBrandConflict &&
+          !elsewhereByLeg
+        ) {
+          previousSessionMatch = matchedPriorLeg;
+        }
+      } else {
+        let routeSessionId = id;
+        let bodyOk = true;
+        let bodyContradictsRoute = false;
+        if (isCapabilityRoute) {
+          const parsedBody = parseJsonBody(request);
+          routeSessionId =
+            tail.length === 0 && parsedBody.ok && isPlainObject(parsedBody.value)
+              ? parsedBody.value.voiceSessionId
+              : undefined;
+          bodyOk = tail.length === 0 && nonEmptyString(routeSessionId);
+        }
+        const hasSessionId = nonEmptyString(routeSessionId);
+        token = hasSessionId
+          ? diagnostic(() => hashId("session", routeSessionId))
+          : undefined;
+        elsewhere =
+          carrierObserved && token
+            ? [...admitted].some(
+                ([k, b]) => k !== carrier && b.session === token,
+              )
+            : false;
+        const matchedPrior =
+          prior && hasSessionId
+            ? diagnostic(
+                () => prior.hashId("session", routeSessionId) === prior.token,
+              )
+            : undefined;
+        reusedPriorSession = Boolean(
+          carrierObserved &&
+            bound &&
+            token &&
+            bound === token &&
+            matchedPrior === true,
+        );
+        if (isSessionRoute) {
+          if (method === "GET") {
+            bodyOk = inspectSessionGetRoute(rest);
+          } else {
+            ({ bodyOk, bodyContradictsRoute } = inspectSessionBody(
+              rest,
+              routeSessionId,
+              token,
+              bound,
+              boundCarrierLeg,
+              boundBrand,
+              carrier,
+              carrierObserved,
+              request,
+              hashId,
+              matchesPriorCarrierLeg,
+            ));
+          }
+        }
+        verifiedSameSession =
+          !ambiguous &&
+          !reusedPriorSession &&
+          Boolean(token) &&
+          carrierObserved &&
+          !carrierPending &&
+          bound === token &&
+          !elsewhere &&
+          bodyOk;
+
+        if (!ambiguous && !reusedPriorSession && token) {
+          if (!carrierObserved) {
+            category = "awaiting_stasis";
+            admissionState =
+              admitted.size > 0
+                ? "unverified_channel"
+                : anyPending
+                  ? "pending"
+                  : "not_observed";
+          } else if (
+            (carrierPending && bound) ||
+            (bound === token && elsewhere) ||
+            (carrierPending && elsewhere) ||
+            bodyContradictsRoute
+          ) {
+            category = "unknown";
+            admissionState = "unknown";
+          } else if (bound && bound !== token) {
+            category = "bound_other_session";
+            admissionState = "bound";
+          } else if (!bound && carrierPending) {
+            category = "admission_pending";
+            admissionState = "pending";
+          } else if (!bound && elsewhere) {
+            category = "bound_other_leg";
+            admissionState = "other_leg_only";
+          } else if (!bound && !elsewhere) {
+            category = "admission_not_observed";
+            admissionState = "not_observed";
+          }
+        }
+
+        sameSessionVerifiable = category === "bound_other_session";
+        sameSession = sameSessionVerifiable ? false : null;
+        if (
+          prior &&
+          !ambiguous &&
+          !reusedPriorSession &&
+          token &&
+          category !== "unknown" &&
+          typeof matchedPrior === "boolean" &&
+          !(matchedPrior && elsewhere)
+        ) {
+          previousSessionMatch = matchedPrior;
+        }
       }
 
       return {
