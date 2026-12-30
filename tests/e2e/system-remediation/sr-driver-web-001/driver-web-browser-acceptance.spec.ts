@@ -106,6 +106,34 @@ async function waitForSqliteWasmLoaded(
   }
 }
 
+test("an incomplete link leads to a single registration form that requires a phone and a code", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const requests: string[] = [];
+  await page.route("**/api/auth/driver/device/register", async (route) => {
+    requests.push(route.request().method());
+    await route.abort();
+  });
+  await page.goto(`${BASE_URL}/driver-activate`);
+  await expect(
+    page.getByText(/啟用連結無效。.*車隊登記的手機號碼和六位數註冊碼/),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "手動輸入註冊碼" }).click();
+  await expect(page).toHaveURL(/\/onboarding\/?$/);
+  await expect(
+    page.getByText(/啟用連結，或輸入車隊登記的手機號碼和六位數註冊碼/),
+  ).toBeVisible();
+  await expect(page.getByText("使用舊版註冊碼")).toHaveCount(0);
+  await expect(page.getByLabel("登記手機號碼")).toBeVisible();
+  const code = page.getByLabel("裝置註冊碼");
+  await expect(code).toHaveAttribute("maxlength", "6");
+  await code.fill("012345");
+  await page.getByRole("button", { name: "註冊此裝置" }).click();
+  await expect(page.getByText("請輸入在車隊登記的手機號碼。")).toBeVisible();
+  expect(requests).toEqual([]);
+});
+
 for (const route of ["/", "/onboarding", "/sos"] as const) {
   test(`route ${route} renders the real unprovisioned auth boundary with a working SQLite offline queue`, async ({
     page,

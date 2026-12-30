@@ -79,7 +79,8 @@ export const driverIncidentSituations = [
 export const driverActivationSteps = [
   {
     title: "裝置註冊",
-    description: "輸入車隊給的註冊碼",
+    description:
+      "點選核可簡訊或 Email 裡的啟用連結，或輸入車隊登記的手機號碼和六位數註冊碼。",
     state: "active",
   },
   {
@@ -134,8 +135,11 @@ export const driverStrings = {
     deviceNamePlaceholder: "例如：我的手機",
     registerDevice: "註冊此裝置",
     registerDeviceLoading: "配置中…",
-    provisioningWarning:
-      "未啟用裝置無法接收派單。請使用車隊發放的代碼，避免使用個人帳號註冊。",
+    activating: "正在驗證並啟用此裝置…",
+    invalidLink:
+      "啟用連結無效。請重新點選原簡訊或 Email 裡的連結，或手動輸入車隊登記的手機號碼和六位數註冊碼。",
+    alreadySignedIn: "此裝置已有司機登入。如需綁定其他帳號，請先在設定登出。",
+    manualRegistration: "手動輸入註冊碼",
     workspaceGreetingTitle: "工作台",
     platformSectionEyebrow: "平台連線",
     platformSectionTitle: "平台就緒狀態",
@@ -387,14 +391,14 @@ export const driverAuthStrings = {
     session_expired: {
       title: "裝置憑證已過期",
       badge: "憑證失效",
-      description: "登入已過期。請向車隊拿新的註冊碼，重新綁定這支手機。",
+      description: "登入已過期。請向車隊索取新的啟用通知，重新綁定這支手機。",
       action: "重新綁定裝置",
     },
     device_revoked: {
       title: "裝置綁定已撤銷",
       badge: "憑證撤銷",
       description:
-        "這支手機已被登出。請向車隊拿新的註冊碼，未上傳的完單照片不會遺失。",
+        "這支手機已登出。請向車隊索取新的啟用通知。未上傳的完單照片仍會保留。",
       action: "重新註冊裝置",
     },
     driver_suspended: {
@@ -407,13 +411,11 @@ export const driverAuthStrings = {
   },
   devices: {
     title: "裝置與身份綁定",
-    subtitle: "登出後，要用車隊給的新註冊碼才能再登入。",
+    subtitle: "登出後，請向車隊索取新的啟用通知，再重新綁定這支手機。",
     statusLabel: "綁定狀態",
     issuedAtLabel: "核發時間",
     rebindAction: "重新綁定裝置",
     revokeAction: "登出並撤銷裝置",
-    rebindModalTitle: "重新綁定裝置",
-    rebindModalDesc: "請輸入車隊發放的新註冊代碼，以更換裝置連線憑證。",
     offlineProofNotice: "登出不會刪除還沒上傳的完單照片。",
   },
 } as const;
@@ -514,7 +516,8 @@ const driverStringResourcesEn = {
   driverActivationSteps: [
     {
       title: "Register device",
-      description: "Enter the registration code from your fleet",
+      description:
+        "Tap the activation link in your approval text or email, or enter the phone number registered with your fleet and the six-digit code.",
       state: "active",
     },
     {
@@ -553,8 +556,12 @@ const driverStringResourcesEn = {
       deviceNamePlaceholder: "For example: My phone",
       registerDevice: "Register this device",
       registerDeviceLoading: "Provisioning…",
-      provisioningWarning:
-        "An inactive device cannot receive dispatches. Use the code issued by your fleet instead of registering with a personal account.",
+      activating: "Verifying and activating this device…",
+      invalidLink:
+        "This activation link is invalid. Reopen the link in the original text or email, or enter the phone number registered with your fleet and the six-digit code.",
+      alreadySignedIn:
+        "A driver is already signed in on this device. To switch accounts, sign out in Settings first.",
+      manualRegistration: "Enter registration code manually",
       workspaceGreetingTitle: "Workspace",
       platformSectionEyebrow: "Platform connections",
       platformSectionTitle: "Platform readiness",
@@ -822,14 +829,14 @@ const driverStringResourcesEn = {
         title: "Device credentials expired",
         badge: "Credentials expired",
         description:
-          "Your sign-in has expired. Request a new registration code from your fleet to rebind this phone.",
+          "Your sign-in has expired. Ask your fleet for a new activation message to register this phone again.",
         action: "Rebind device",
       },
       device_revoked: {
         title: "Device binding revoked",
         badge: "Credentials revoked",
         description:
-          "This phone has been logged out. Request a new registration code from your fleet; unsent completion photos will not be lost.",
+          "This phone has been signed out. Ask your fleet for a new activation message. Your unsent completion photos are saved on this phone.",
         action: "Register device again",
       },
       driver_suspended: {
@@ -843,14 +850,11 @@ const driverStringResourcesEn = {
     devices: {
       title: "Device and identity binding",
       subtitle:
-        "After logging out, you will need a new registration code from your fleet to sign in again.",
+        "After signing out, ask your fleet for a new activation message to register this phone again.",
       statusLabel: "Binding status",
       issuedAtLabel: "Issued at",
       rebindAction: "Rebind device",
       revokeAction: "Log out and revoke device",
-      rebindModalTitle: "Rebind device",
-      rebindModalDesc:
-        "Enter a new registration code issued by your fleet to replace this device's connection credentials.",
       offlineProofNotice:
         "Logging out will not delete unsent completion photos.",
     },

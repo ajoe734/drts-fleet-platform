@@ -3,6 +3,7 @@ import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import DriverActivationScreen from "../../app/driver-activate";
+import { commitDriverLocale, resetDriverLocale } from "../../lib/driver-locale";
 import {
   routeDriverActivationLink,
   takeDriverActivationToken,
@@ -79,6 +80,23 @@ describe("Driver App activation screen", () => {
 
   afterEach(async () => {
     await act(async () => renderer.unmount());
+    resetDriverLocale();
+  });
+
+  it("explains both manual fields on an incomplete link without attempting redemption", async () => {
+    await render();
+    expect(mocks.errorBanner).toHaveBeenLastCalledWith(
+      expect.stringContaining("車隊登記的手機號碼和六位數註冊碼"),
+    );
+    await act(async () => commitDriverLocale("en", "test-driver"));
+    expect(mocks.errorBanner).toHaveBeenLastCalledWith(
+      expect.stringContaining(
+        "phone number registered with your fleet and the six-digit code",
+      ),
+    );
+    expect(mocks.activate).not.toHaveBeenCalled();
+    await act(async () => mocks.actionButton.mock.lastCall?.[1]());
+    expect(mocks.replace).toHaveBeenCalledExactlyOnceWith("/onboarding");
   });
 
   it("consumes the link once on cold launch and opens the workspace automatically", async () => {

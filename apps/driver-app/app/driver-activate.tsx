@@ -11,15 +11,17 @@ import {
   subscribeToDriverActivation,
   takeDriverActivationToken,
 } from "@/lib/driver-activation-link";
+import { useDriverStringResources } from "@/lib/driver-locale-context";
+import { driverMessage, localizeDriverText } from "@/lib/locale-presentation";
 
 export default function DriverActivationScreen() {
   const router = useRouter();
+  const { onboarding } = useDriverStringResources().driverStrings;
   const focused = useRef(false);
   const redeeming = useRef(false);
-  const [problem, setProblem] = useState<{
-    message: string;
-    alreadySignedIn?: true;
-  } | null>(null);
+  const [problem, setProblem] = useState<
+    "invalidLink" | "alreadySignedIn" | { message: string } | null
+  >(null);
 
   useFocusEffect(
     useCallback(() => {
@@ -29,10 +31,7 @@ export default function DriverActivationScreen() {
         const token = takeDriverActivationToken();
         if (redeeming.current) return;
         if (!token) {
-          setProblem({
-            message:
-              "啟用連結無效。請從原簡訊或 Email 再開啟一次，或手動輸入註冊碼。",
-          });
+          setProblem("invalidLink");
           return;
         }
 
@@ -42,10 +41,7 @@ export default function DriverActivationScreen() {
           const result = await activateDriverDevice(token);
           if (!focused.current) return;
           if (result === "already_signed_in") {
-            setProblem({
-              message: "此裝置已有司機登入。如需綁定其他帳號，請先在設定登出。",
-              alreadySignedIn: true,
-            });
+            setProblem("alreadySignedIn");
             return;
           }
           router.replace("/");
@@ -72,11 +68,21 @@ export default function DriverActivationScreen() {
     <AppScreen contentContainerStyle={styles.content}>
       {problem ? (
         <>
-          <ErrorBanner message={problem.message} />
+          <ErrorBanner
+            message={
+              typeof problem === "string"
+                ? onboarding[problem]
+                : localizeDriverText(problem.message)
+            }
+          />
           <ActionButton
-            title={problem.alreadySignedIn ? "返回工作台" : "手動輸入註冊碼"}
+            title={
+              problem === "alreadySignedIn"
+                ? driverMessage("m0907")
+                : onboarding.manualRegistration
+            }
             onPress={() =>
-              router.replace(problem.alreadySignedIn ? "/" : "/onboarding")
+              router.replace(problem === "alreadySignedIn" ? "/" : "/onboarding")
             }
           />
         </>
@@ -84,7 +90,7 @@ export default function DriverActivationScreen() {
         <>
           <ActivityIndicator color={tokens.colors.primary} size="large" />
           <Text accessibilityLiveRegion="polite" style={styles.status}>
-            正在驗證並啟用此裝置…
+            {onboarding.activating}
           </Text>
         </>
       )}

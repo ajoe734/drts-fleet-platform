@@ -1694,13 +1694,8 @@ export default function OnboardingScreen() {
           />
         </View>
 
-        {isRevoked ? null : (
-          <WarningCallout
-            message={
-              isExpired ? driverMessage("m1857") : driverMessage("m1858")
-            }
-            tone={isExpired ? "warning" : "info"}
-          />
+        {isExpired && (
+          <WarningCallout message={driverMessage("m1857")} tone="warning" />
         )}
       </AppScreen>
     );
