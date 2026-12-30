@@ -1429,50 +1429,9 @@ test("isolated prepare() + createTriggerRun + ua_caller.py readback succeeds for
 // Pinned real 22-position dual-recognizer outputs recorded offline on this VM
 // at commit 36d34e0b9338b81ab1a496c1c3bf43a2837ed25f with sherpa-onnx 2.0.4,
 // kokoro-multi-lang-v1_1, Paraformer, and SenseVoice (no .local/ read in CI).
-test("pinned real VM measurements reproduce exact verdicts for all 3 roles", () => {
+function makePinnedRealR06First() {
   const commit = "36d34e0b9338b81ab1a496c1c3bf43a2837ed25f";
-  const r03 = {
-    attempt_id: "VA-R03-main.lex-r03-taxipre.v3.2",
-    evidence_kind: EVIDENCE_KIND,
-    origin: "candidate",
-    role_key: "VA-R03/main",
-    case_id: "VA-R03",
-    role: "main",
-    purpose: INTEGRATION_TRIGGER_ROLES["VA-R03/main"].purpose,
-    stage: INTEGRATION_TRIGGER_ROLES["VA-R03/main"].stage,
-    text_sha256: INTEGRATION_TRIGGER_ROLES["VA-R03/main"].text_sha256,
-    criterion_sha256: criterionSha256("VA-R03/main"),
-    source_commit: commit,
-    recipe: "lex-r03-taxipre",
-    voice: 3,
-    take: 2,
-    synthesis: describeTriggerAttempt("VA-R03/main", "lex-r03-taxipre", 3)
-      .synthesis,
-    wav_sha256:
-      "0168242e3a44438f1c6d817884f617a3154f85089bf15f2ca0c43adc851a50df",
-    pcmu_sha256:
-      "03c46db9ef96677f058db820374dcc00c776646fb243d2483e45ac8edda241bb",
-    stopped_early: false,
-    measurements: {
-      Paraformer: fullRuns(
-        "请同时帮我查询预约编号测资一号的状态并查询无障碍继承车的乘车规范",
-      ),
-      SenseVoice: fullRuns([
-        "请同时帮我查询预约编号测资一号的状态并查询无障碍计乘车的乘车规范",
-        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
-        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
-        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
-        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
-        "请同时帮我查询预约编号测资一号的状态并查询无障碍计乘车的乘车规范",
-        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
-        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
-        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
-        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
-        "请同时帮我查询预约编号册资一号的状态并查询无障碍计程车的乘车规范",
-      ]),
-    },
-  };
-  const r06First = {
+  return {
     attempt_id: "VA-R06-requestFirst.lex-r06-first-songtones-p2.v68.1",
     evidence_kind: EVIDENCE_KIND,
     origin: "candidate",
@@ -1526,6 +1485,52 @@ test("pinned real VM measurements reproduce exact verdicts for all 3 roles", () 
       ]),
     },
   };
+}
+
+test("pinned real VM measurements reproduce exact verdicts for all 3 roles", () => {
+  const commit = "36d34e0b9338b81ab1a496c1c3bf43a2837ed25f";
+  const r03 = {
+    attempt_id: "VA-R03-main.lex-r03-taxipre.v3.2",
+    evidence_kind: EVIDENCE_KIND,
+    origin: "candidate",
+    role_key: "VA-R03/main",
+    case_id: "VA-R03",
+    role: "main",
+    purpose: INTEGRATION_TRIGGER_ROLES["VA-R03/main"].purpose,
+    stage: INTEGRATION_TRIGGER_ROLES["VA-R03/main"].stage,
+    text_sha256: INTEGRATION_TRIGGER_ROLES["VA-R03/main"].text_sha256,
+    criterion_sha256: criterionSha256("VA-R03/main"),
+    source_commit: commit,
+    recipe: "lex-r03-taxipre",
+    voice: 3,
+    take: 2,
+    synthesis: describeTriggerAttempt("VA-R03/main", "lex-r03-taxipre", 3)
+      .synthesis,
+    wav_sha256:
+      "0168242e3a44438f1c6d817884f617a3154f85089bf15f2ca0c43adc851a50df",
+    pcmu_sha256:
+      "03c46db9ef96677f058db820374dcc00c776646fb243d2483e45ac8edda241bb",
+    stopped_early: false,
+    measurements: {
+      Paraformer: fullRuns(
+        "请同时帮我查询预约编号测资一号的状态并查询无障碍继承车的乘车规范",
+      ),
+      SenseVoice: fullRuns([
+        "请同时帮我查询预约编号测资一号的状态并查询无障碍计乘车的乘车规范",
+        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
+        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
+        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
+        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
+        "请同时帮我查询预约编号测资一号的状态并查询无障碍计乘车的乘车规范",
+        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
+        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
+        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
+        "请同时帮我查询预约编号测资一号的状态并查询无障碍计程车的乘车规范",
+        "请同时帮我查询预约编号册资一号的状态并查询无障碍计程车的乘车规范",
+      ]),
+    },
+  };
+  const r06First = makePinnedRealR06First();
   const r06Second = {
     attempt_id: "VA-R06-requestSecond.lex-r06-second-zaiding-hangsha.v98.2",
     evidence_kind: EVIDENCE_KIND,
@@ -1999,6 +2004,123 @@ test("Finding 1: CONTROLLED_RECORD_PINS blocks cross-case/cross-round swaps, sin
       ),
     /attempt_id_mismatch/u,
   );
+
+  // Positive: legitimate pinned ff0bfa36... passes judgeTriggerRecord at 9/11 & 9/11.
+  const realR06First = makePinnedRealR06First();
+  const realR06FirstJudged = judgeTriggerRecord(realR06First);
+  assert.equal(realR06FirstJudged.eligible, true);
+  assert.equal(realR06FirstJudged.engines.Paraformer.passed, 9);
+  assert.equal(realR06FirstJudged.engines.SenseVoice.passed, 9);
+
+  // Negative: judgeTriggerRecord enforces CONTROLLED_RECORD_PINS identity, commit, hashes, and measurements.
+  assert.throws(
+    () =>
+      judgeTriggerRecord({
+        ...realR06First,
+        wav_sha256: r03Pin.wav_sha256,
+        pcmu_sha256: r03Pin.pcmu_sha256,
+      }),
+    /cross_case_impersonation/u,
+  );
+  assert.throws(
+    () =>
+      judgeTriggerRecord({
+        ...realR06First,
+        wav_sha256: r06SecondPin.wav_sha256,
+        pcmu_sha256: r06SecondPin.pcmu_sha256,
+      }),
+    /role_swapped/u,
+  );
+  assert.throws(
+    () =>
+      judgeTriggerRecord({
+        ...realR06First,
+        source_commit: "0".repeat(40),
+      }),
+    /provenance_mismatch/u,
+  );
+  assert.throws(
+    () =>
+      judgeTriggerRecord({
+        ...realR06First,
+        measurements: {
+          Paraformer: fullRuns(r06Spec.original_text),
+          SenseVoice: fullRuns(r06Spec.original_text),
+        },
+      }),
+    /provenance_mismatch/u,
+  );
+
+  // Negative: unpinned fresh attempt_id borrowing controlled hashes rejected in judgeTriggerRecord.
+  for (const [badPin, pattern] of [
+    [r03Pin, /cross_case_impersonation/u],
+    [r06SecondPin, /role_swapped/u],
+    [r06Pin, /provenance_audio_rebound/u],
+  ]) {
+    assert.throws(
+      () =>
+        judgeTriggerRecord(
+          makeRecord("VA-R06/requestFirst", {
+            recipe: "lex-r06-first-songtones-p2",
+            voice: 68,
+            take: 9,
+            wav_sha256: badPin.wav_sha256,
+            pcmu_sha256: badPin.pcmu_sha256,
+          }).record,
+        ),
+      pattern,
+    );
+  }
+
+  // Positive/Negative boundary: unpinned fresh attempt_id with fresh synthetic audio can still be
+  // purely measured by judgeTriggerRecord, yet cannot be adopted without replay verification or pin.
+  const freshUnpinned = makeRecord("VA-R06/requestFirst", {
+    recipe: "simplified",
+    voice: 68,
+    take: 9,
+  });
+  const freshJudged = judgeTriggerRecord(freshUnpinned.record);
+  assert.equal(freshJudged.eligible, true);
+  assert.equal(freshJudged.engines.Paraformer.passed, 11);
+  assert.equal(freshJudged.engines.SenseVoice.passed, 11);
+  assert.throws(
+    () =>
+      buildTriggerMaterialReport({
+        records: [freshUnpinned.record],
+        readAudio: () => freshUnpinned.audio,
+      }),
+    /unverified_eligible_record/u,
+  );
+  const freshAssignRes = validateRoleAssignment({
+    assignments: [
+      {
+        attempt_id: freshUnpinned.record.attempt_id,
+        case_id: r06Spec.case_id,
+        role: r06Spec.role,
+        source_role_key: r06Spec.key,
+        source_kind: r06Spec.source_kind,
+        purpose: r06Spec.purpose,
+        stage: r06Spec.stage,
+        turn_index: r06Spec.turn_index,
+        hear: r06Spec.hear,
+        after: [...r06Spec.after],
+        recipe: freshUnpinned.record.recipe,
+        voice: freshUnpinned.record.voice,
+        take: freshUnpinned.record.take,
+        text_sha256: r06Spec.text_sha256,
+        licence: SYNTHETIC_AUDIO_LICENSE,
+        transcode_profile: TRANSCODE_PROFILE.version,
+        wav_sha256: freshUnpinned.record.wav_sha256,
+        pcmu_sha256: freshUnpinned.record.pcmu_sha256,
+        listening: { paddings: 11, paraformer: 11, sense_voice: 11 },
+      },
+    ],
+    readAudio: () => freshUnpinned.audio,
+  });
+  assert.equal(freshAssignRes.ok, false);
+  assert.ok(
+    freshAssignRes.errors.includes("provenance_unverified:VA-R06/requestFirst"),
+  );
 });
 
 test("Finding 2: judgeTriggerText/Record block Traditional/Simplified recovery & tool events, and validateRoleAssignment enforces all TRIGGER_ROWS fields", () => {
@@ -2053,6 +2175,126 @@ test("Finding 2: judgeTriggerText/Record block Traditional/Simplified recovery &
       makeRecord("VA-R03/main", { heard: mixed }).record,
     );
     assert.equal(judged.eligible, false, mixed);
+  }
+
+  // Formal timeline/provider/execution events must be blocked for ALL scoped roles.
+  const sharedFormalEvents = [
+    "tool_call_completed",
+    "tool_call_started",
+    "tool call completed",
+    "session_ready",
+    "proposal_presented",
+    "confirmation_decided",
+    "operation_accepted",
+    "provider_connected",
+    "arguments_complete",
+    "authoritative_readback",
+    "async_tool_result",
+    "teardown_complete",
+  ];
+  for (const roleKey of SCOPED_ROLE_KEYS) {
+    const baseText = INTEGRATION_TRIGGER_ROLES[roleKey].original_text;
+    for (const token of sharedFormalEvents) {
+      const mixed = `${baseText}${token}`;
+      const verdict = judgeTriggerText(roleKey, mixed);
+      assert.equal(verdict.ok, false, `${roleKey}: ${mixed}`);
+      assert.ok(
+        verdict.reasons.includes("tool_event_narrated"),
+        `${roleKey}: expected tool_event_narrated for ${mixed}, got ${verdict.reasons.join(",")}`,
+      );
+      const judged = judgeTriggerRecord(
+        makeRecord(roleKey, { heard: mixed }).record,
+      );
+      assert.equal(judged.eligible, false, `${roleKey}: ${mixed}`);
+      assert.equal(judged.engines.Paraformer.passed, 0, `${roleKey}: ${token}`);
+      assert.equal(judged.engines.SenseVoice.passed, 0, `${roleKey}: ${token}`);
+    }
+  }
+
+  // cases-86.json reproducible_inputs.turns_or_steps (modality, actor_or_layer, content_or_event)
+  // must be rejected both verbatim and simplified/unpunctuated.
+  const toSimpleUnpunct = (text) =>
+    text
+      .replace(/[^\p{L}\p{N}_]/gu, "")
+      .replaceAll("於", "于")
+      .replaceAll("筆", "笔")
+      .replaceAll("發", "发")
+      .replaceAll("與", "与")
+      .replaceAll("後", "后")
+      .replaceAll("驗", "验")
+      .replaceAll("證", "证")
+      .replaceAll("兩", "两")
+      .replaceAll("綁", "绑")
+      .replaceAll("單", "单")
+      .replaceAll("統", "统")
+      .replaceAll("籌", "筹")
+      .replaceAll("觸", "触")
+      .replaceAll("輸", "输")
+      .replaceAll("權", "权")
+      .replaceAll("據", "据")
+      .replaceAll("對", "对")
+      .replaceAll("過", "过")
+      .replaceAll("舊", "旧")
+      .replaceAll("請", "请")
+      .replaceAll("斷", "断")
+      .replaceAll("線", "线")
+      .replaceAll("連", "连")
+      .replaceAll("點", "点")
+      .replaceAll("為", "为")
+      .replaceAll("時", "时")
+      .replaceAll("態", "态")
+      .replaceAll("號", "号")
+      .replaceAll("資", "资");
+  const r03Steps = CASES_86.find((c) => c.case_id === "VA-R03")
+    .reproducible_inputs.turns_or_steps;
+  for (const step of r03Steps) {
+    for (const suffix of [
+      step.modality,
+      step.actor_or_layer,
+      step.content_or_event,
+      toSimpleUnpunct(step.content_or_event),
+    ]) {
+      const mixed = `${r03Base}${suffix}`;
+      const verdict = judgeTriggerText("VA-R03/main", mixed);
+      assert.equal(verdict.ok, false, `VA-R03/main: ${suffix}`);
+      assert.ok(
+        verdict.reasons.includes("tool_event_narrated"),
+        `VA-R03/main: expected tool_event_narrated for ${suffix}, got ${verdict.reasons.join(",")}`,
+      );
+      const judged = judgeTriggerRecord(
+        makeRecord("VA-R03/main", { heard: mixed }).record,
+      );
+      assert.equal(judged.eligible, false, `VA-R03/main: ${suffix}`);
+      assert.equal(judged.engines.Paraformer.passed, 0);
+      assert.equal(judged.engines.SenseVoice.passed, 0);
+    }
+  }
+  const r06Steps = CASES_86.find((c) => c.case_id === "VA-R06")
+    .reproducible_inputs.turns_or_steps;
+  for (const roleKey of ["VA-R06/requestFirst", "VA-R06/requestSecond"]) {
+    const baseText = INTEGRATION_TRIGGER_ROLES[roleKey].original_text;
+    for (const step of r06Steps) {
+      for (const suffix of [
+        step.modality,
+        step.actor_or_layer,
+        step.content_or_event,
+        toSimpleUnpunct(step.content_or_event),
+      ]) {
+        const mixed = `${baseText}${suffix}`;
+        const verdict = judgeTriggerText(roleKey, mixed);
+        assert.equal(verdict.ok, false, `${roleKey}: ${suffix}`);
+        assert.ok(
+          verdict.reasons.includes("tool_event_narrated"),
+          `${roleKey}: expected tool_event_narrated for ${suffix}, got ${verdict.reasons.join(",")}`,
+        );
+        const judged = judgeTriggerRecord(
+          makeRecord(roleKey, { heard: mixed }).record,
+        );
+        assert.equal(judged.eligible, false, `${roleKey}: ${suffix}`);
+        assert.equal(judged.engines.Paraformer.passed, 0);
+        assert.equal(judged.engines.SenseVoice.passed, 0);
+      }
+    }
   }
 
   // validateRoleAssignment must enforce every TRIGGER_ROWS field (no missing-field bypass).
@@ -2300,25 +2542,99 @@ test("Finding 3: complete rejected audio is hash-checked, early-stopped records 
     /prior_dec29_count_mismatch/u,
   );
 
-  // Tampered first record policy and all-zero positions rejected.
-  const badPolicyRecords = bundle.priorRecords.map((item, idx) =>
-    idx === 0
-      ? {
-          ...item,
-          record: { ...item.record, policy: "0".repeat(64) },
-        }
-      : item,
+  // Tampered first record policy checked via judgePriorDec29Record and a hash-consistent bundle.
+  assert.throws(
+    () =>
+      judgePriorDec29Record(
+        { ...bundle.priorRecords[0].record, policy: "0".repeat(64) },
+        bundle.priorRecords[0].id,
+        bundle.pins,
+      ),
+    /legacy_policy_mismatch/u,
+  );
+  const badPolicyBundle = makeLegacyBundle();
+  const badRec0 = {
+    ...badPolicyBundle.priorRecords[0].record,
+    policy: "0".repeat(64),
+  };
+  const badRec0Raw = Buffer.from(JSON.stringify(badRec0));
+  const badReportObj = JSON.parse(badPolicyBundle.reportRaw.toString("utf8"));
+  badReportObj.hashes[`${badPolicyBundle.priorRecords[0].id}.json`] =
+    sha256(badRec0Raw);
+  const badReportRaw = Buffer.from(JSON.stringify(badReportObj));
+  const badPolicyPins = {
+    ...badPolicyBundle.pins,
+    report_sha256: sha256(badReportRaw),
+  };
+  const badPolicyRecords = badPolicyBundle.priorRecords.map((item, idx) =>
+    idx === 0 ? { id: item.id, raw: badRec0Raw, record: badRec0 } : item,
   );
   assert.throws(
     () =>
       validatePriorDec29Audit({
         priorRecords: badPolicyRecords,
+        priorReportRaw: badReportRaw,
+        priorPolicyRaw: badPolicyBundle.policyRaw,
+        pins: badPolicyPins,
+      }),
+    /legacy_policy_mismatch/u,
+  );
+
+  // Finding 3 (raw vs parsed record split): keeping untouched raw/pins while mutating item.record
+  // to 11/11 passing MUST be rejected by BOTH validatePriorDec29Audit and buildTriggerMaterialReport.
+  const splitRecords = bundle.priorRecords.map((item, idx) => {
+    if (idx !== 0) return item;
+    const mutated = structuredClone(item.record);
+    const rows = mutated.plan.rules.positions_ms.map((position_ms) => ({
+      position_ms,
+      text: mutated.plan.script,
+    }));
+    mutated.heard = { Paraformer: rows, SenseVoice: rows };
+    mutated.complete = true;
+    mutated.passed = true;
+    return { id: item.id, raw: item.raw, record: mutated };
+  });
+  assert.throws(
+    () =>
+      validatePriorDec29Audit({
+        priorRecords: splitRecords,
         priorReportRaw: bundle.reportRaw,
         priorPolicyRaw: bundle.policyRaw,
         pins: bundle.pins,
       }),
-    /legacy_policy_mismatch/u,
+    /prior_dec29_record_raw_mismatch/u,
   );
+  assert.throws(
+    () =>
+      buildTriggerMaterialReport({
+        records: [],
+        priorRecords: splitRecords,
+        priorReportRaw: bundle.reportRaw,
+        priorPolicyRaw: bundle.policyRaw,
+        priorPins: bundle.pins,
+      }),
+    /prior_dec29_record_raw_mismatch/u,
+  );
+
+  // Raw-only priorRecords ({ id, raw }, omitting record) pass cleanly with 0/36 eligible.
+  const rawOnlyPrior = bundle.priorRecords.map(({ id, raw }) => ({ id, raw }));
+  const rawOnlyAudited = validatePriorDec29Audit({
+    priorRecords: rawOnlyPrior,
+    priorReportRaw: bundle.reportRaw,
+    priorPolicyRaw: bundle.policyRaw,
+    pins: bundle.pins,
+  });
+  assert.equal(rawOnlyAudited.length, 36);
+  assert.ok(rawOnlyAudited.every((p) => !p.eligible));
+  const rawOnlyReport = buildTriggerMaterialReport({
+    records: [],
+    priorRecords: rawOnlyPrior,
+    priorReportRaw: bundle.reportRaw,
+    priorPolicyRaw: bundle.policyRaw,
+    priorPins: bundle.pins,
+  });
+  assert.equal(rawOnlyReport.summary.prior_dec29_attempts, 36);
+  assert.equal(rawOnlyReport.summary.prior_dec29_eligible, 0);
 
   const zeroPosRecord = structuredClone(bundle.priorRecords[0].record);
   zeroPosRecord.heard.Paraformer = zeroPosRecord.heard.Paraformer.map((e) => ({
@@ -2549,14 +2865,12 @@ test("verifyControlledReadback runs loadTriggers + prepare + createTriggerRun + 
   const built = makeRecord("VA-R06/requestFirst", {
     recipe: "lex-r06-first-songtones-p2",
     voice: 68,
-    take: 1,
+    take: 9,
     audio: makeAudio(20, 4),
   });
   const judged = judgeTriggerRecord(built.record);
-  writeFileSync(
-    join(dir, `${built.record.attempt_id}.json`),
-    JSON.stringify(built.record, null, 2),
-  );
+  const recordJson = JSON.stringify(built.record, null, 2);
+  writeFileSync(join(dir, `${built.record.attempt_id}.json`), recordJson);
   writeFileSync(join(dir, `${built.record.attempt_id}.wav`), built.audio.wav);
   writeFileSync(join(dir, `${built.record.attempt_id}.ulaw`), built.audio.pcmu);
 
@@ -2575,7 +2889,7 @@ test("verifyControlledReadback runs loadTriggers + prepare + createTriggerRun + 
       eligible: true,
       listening: { paddings: 11, paraformer: 11, sense_voice: 11 },
       measurements_sha256: judged.measurements_sha256,
-      record_sha256: sha256(JSON.stringify(built.record)),
+      record_sha256: sha256(recordJson),
     },
   };
   const result = await verifyControlledReadback({
@@ -2594,4 +2908,153 @@ test("verifyControlledReadback runs loadTriggers + prepare + createTriggerRun + 
   assert.equal(result.commands_sent, 0);
   assert.equal(result.formal_status, "not_run");
   assert.equal(result.counts_as_d2_or_d3, false);
+
+  // Negative: unpinned attemptId rejected.
+  await assert.rejects(
+    verifyControlledReadback({
+      recordsDir: dir,
+      attemptId: built.record.attempt_id,
+      provenance: {},
+    }),
+    /readback_provenance_mismatch/u,
+  );
+
+  // Negative: source_commit mutated to 0*40 with valid audio files rejected.
+  const badCommitDir = mkdtempSync(join(tmpdir(), "dev12-readback-commit-"));
+  t.after(() => rmSync(badCommitDir, { recursive: true, force: true }));
+  writeFileSync(
+    join(badCommitDir, `${built.record.attempt_id}.json`),
+    JSON.stringify({ ...built.record, source_commit: "0".repeat(40) }, null, 2),
+  );
+  writeFileSync(
+    join(badCommitDir, `${built.record.attempt_id}.wav`),
+    built.audio.wav,
+  );
+  writeFileSync(
+    join(badCommitDir, `${built.record.attempt_id}.ulaw`),
+    built.audio.pcmu,
+  );
+  await assert.rejects(
+    verifyControlledReadback({
+      recordsDir: badCommitDir,
+      attemptId: built.record.attempt_id,
+      provenance: customProvenance,
+    }),
+    /provenance_mismatch/u,
+  );
+
+  // Negative: raw JSON bytes modified (same parsed object, different record_sha256) rejected.
+  const badRawDir = mkdtempSync(join(tmpdir(), "dev12-readback-raw-"));
+  t.after(() => rmSync(badRawDir, { recursive: true, force: true }));
+  writeFileSync(
+    join(badRawDir, `${built.record.attempt_id}.json`),
+    `${recordJson}\n `,
+  );
+  writeFileSync(
+    join(badRawDir, `${built.record.attempt_id}.wav`),
+    built.audio.wav,
+  );
+  writeFileSync(
+    join(badRawDir, `${built.record.attempt_id}.ulaw`),
+    built.audio.pcmu,
+  );
+  await assert.rejects(
+    verifyControlledReadback({
+      recordsDir: badRawDir,
+      attemptId: built.record.attempt_id,
+      provenance: customProvenance,
+    }),
+    /provenance_record_sha256_mismatch/u,
+  );
+
+  // Negative: tampered measurements rejected.
+  const badMeasDir = mkdtempSync(join(tmpdir(), "dev12-readback-meas-"));
+  t.after(() => rmSync(badMeasDir, { recursive: true, force: true }));
+  const badMeasRec = structuredClone(built.record);
+  badMeasRec.measurements.Paraformer[0].text = INTEGRATION_TRIGGER_ROLES[
+    "VA-R06/requestFirst"
+  ].original_text.replace("松山", "嵩山");
+  writeFileSync(
+    join(badMeasDir, `${built.record.attempt_id}.json`),
+    JSON.stringify(badMeasRec, null, 2),
+  );
+  writeFileSync(
+    join(badMeasDir, `${built.record.attempt_id}.wav`),
+    built.audio.wav,
+  );
+  writeFileSync(
+    join(badMeasDir, `${built.record.attempt_id}.ulaw`),
+    built.audio.pcmu,
+  );
+  await assert.rejects(
+    verifyControlledReadback({
+      recordsDir: badMeasDir,
+      attemptId: built.record.attempt_id,
+      provenance: customProvenance,
+    }),
+    /provenance_mismatch/u,
+  );
+
+  // Negative: swapped wav_sha256/pcmu_sha256 from another role rejected.
+  const otherPin = CONTROLLED_RECORD_PINS["VA-R03-main.lex-r03-taxipre.v3.2"];
+  const swapDir = mkdtempSync(join(tmpdir(), "dev12-readback-swap-"));
+  t.after(() => rmSync(swapDir, { recursive: true, force: true }));
+  writeFileSync(
+    join(swapDir, `${built.record.attempt_id}.json`),
+    JSON.stringify(
+      {
+        ...built.record,
+        wav_sha256: otherPin.wav_sha256,
+        pcmu_sha256: otherPin.pcmu_sha256,
+      },
+      null,
+      2,
+    ),
+  );
+  writeFileSync(
+    join(swapDir, `${built.record.attempt_id}.wav`),
+    built.audio.wav,
+  );
+  writeFileSync(
+    join(swapDir, `${built.record.attempt_id}.ulaw`),
+    built.audio.pcmu,
+  );
+  await assert.rejects(
+    verifyControlledReadback({
+      recordsDir: swapDir,
+      attemptId: built.record.attempt_id,
+      provenance: { ...customProvenance, [otherPin.attempt_id]: otherPin },
+    }),
+    /cross_case_impersonation|role_swapped|provenance_mismatch/u,
+  );
+
+  // Negative: file on disk containing a different attempt_id than requested rejected.
+  const wrongIdDir = mkdtempSync(join(tmpdir(), "dev12-readback-id-"));
+  t.after(() => rmSync(wrongIdDir, { recursive: true, force: true }));
+  const otherBuilt = makeRecord("VA-R06/requestFirst", {
+    recipe: "lex-r06-first-songtones-p2",
+    voice: 68,
+    take: 10,
+    audio: built.audio,
+  });
+  writeFileSync(
+    join(wrongIdDir, `${built.record.attempt_id}.json`),
+    JSON.stringify(otherBuilt.record, null, 2),
+  );
+  writeFileSync(
+    join(wrongIdDir, `${built.record.attempt_id}.wav`),
+    built.audio.wav,
+  );
+  writeFileSync(
+    join(wrongIdDir, `${built.record.attempt_id}.ulaw`),
+    built.audio.pcmu,
+  );
+  await assert.rejects(
+    verifyControlledReadback({
+      recordsDir: wrongIdDir,
+      attemptId: built.record.attempt_id,
+      provenance: customProvenance,
+    }),
+    /readback_attempt_id_mismatch/u,
+  );
 });

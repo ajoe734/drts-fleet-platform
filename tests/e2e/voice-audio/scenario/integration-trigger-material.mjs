@@ -31,8 +31,12 @@ import {
   loadTriggers,
   triggerText,
 } from "./audio-triggers.mjs";
+import { eventTypes } from "./execution.mjs";
 import { readCriteria } from "./speech-eligibility.mjs";
-import { createTriggerRun } from "./trigger-execution.mjs";
+import {
+  EXTERNAL_OBSERVATIONS,
+  createTriggerRun,
+} from "./trigger-execution.mjs";
 import { createUaCaller } from "./ua-caller.mjs";
 
 // Scoped development helper for VCS-INTEGRATION-001-DEV-12.
@@ -655,7 +659,10 @@ function indexProvenance(provenance) {
     check(
       pin &&
         pin.attempt_id === id &&
-        id === expectedAttemptId(pin.role_key, pin.recipe, pin.voice, pin.take),
+        id ===
+          expectedAttemptId(pin.role_key, pin.recipe, pin.voice, pin.take) &&
+        /^[0-9a-f]{40}$/u.test(pin.source_commit ?? "") &&
+        /^[0-9a-f]{64}$/u.test(pin.record_sha256 ?? ""),
       `provenance_entry_invalid:${id}`,
     );
     check(!byId.has(id), `provenance_id_duplicated:${id}`);
@@ -666,6 +673,69 @@ function indexProvenance(provenance) {
     byWav.set(pin.wav_sha256, pin);
   }
   return { byId, byPcmu, byWav };
+}
+
+const CONTROLLED_PROVENANCE_INDEX = indexProvenance(CONTROLLED_RECORD_PINS);
+
+function getProvenanceIndex(provenance) {
+  return provenance === CONTROLLED_RECORD_PINS
+    ? CONTROLLED_PROVENANCE_INDEX
+    : indexProvenance(provenance);
+}
+
+function assertControlledRecordProvenance(
+  judged,
+  { provenanceIndex, recordRaw = null } = {},
+) {
+  const pinByPcmu = provenanceIndex.byPcmu.get(judged.pcmu_sha256) ?? null;
+  const pinByWav = provenanceIndex.byWav.get(judged.wav_sha256) ?? null;
+  for (const pin of new Set([pinByPcmu, pinByWav].filter(Boolean))) {
+    if (pin.role_key !== judged.role_key) {
+      const pinCase = pin.role_key.split("/")[0];
+      throw new Error(
+        pinCase === judged.case_id
+          ? `role_swapped:${judged.role_key}<-${pin.role_key}`
+          : `cross_case_impersonation:${judged.role_key}<-${pin.role_key}`,
+      );
+    }
+    if (pin.attempt_id !== judged.attempt_id) {
+      throw new Error(
+        `provenance_audio_rebound:${judged.attempt_id}<-${pin.attempt_id}`,
+      );
+    }
+  }
+
+  const pinById = provenanceIndex.byId.get(judged.attempt_id) ?? null;
+  if (pinById) {
+    const listeningMatch =
+      pinById.listening !== null
+        ? judged.complete &&
+          pinById.listening.paddings === FROZEN_RULES.positions_ms.length &&
+          pinById.listening.paraformer === judged.engines.Paraformer.passed &&
+          pinById.listening.sense_voice === judged.engines.SenseVoice.passed
+        : !judged.complete;
+    check(
+      pinById.role_key === judged.role_key &&
+        pinById.recipe === judged.recipe &&
+        pinById.voice === judged.voice &&
+        pinById.take === judged.take &&
+        pinById.source_commit === judged.source_commit &&
+        pinById.stopped_early === !judged.complete &&
+        pinById.wav_sha256 === judged.wav_sha256 &&
+        pinById.pcmu_sha256 === judged.pcmu_sha256 &&
+        pinById.measurements_sha256 === judged.measurements_sha256 &&
+        pinById.eligible === judged.eligible &&
+        listeningMatch,
+      `provenance_mismatch:${judged.attempt_id}`,
+    );
+    if (recordRaw != null) {
+      check(
+        sha256(recordRaw) === pinById.record_sha256,
+        `provenance_record_sha256_mismatch:${judged.attempt_id}`,
+      );
+    }
+  }
+  return pinById;
 }
 
 const TRIGGER_MANIFEST_URL = new URL(
@@ -718,7 +788,7 @@ const EXTRA_T2S_PAIRS =
 // Additional Traditional -> Simplified pairs for contamination and recovery
 // phrase matching (kept separate from EXTRA_T2S_PAIRS so criterionSha256 stays frozen).
 const CONTAMINATION_T2S_PAIRS =
-  "確确認认準准備备選选個个進进話话為为衛卫偉伟冊册側侧斷断線线連连復复複复開开關关轉转撥拨語语銷销";
+  "確确認认準准備备選选個个進进話话為为衛卫偉伟冊册側侧斷断線线連连復复複复開开關关轉转撥拨語语銷销於于筆笔發发與与後后驗验證证兩两綁绑單单統统籌筹觸触輸输權权據据對对過过舊旧";
 
 function check(condition, message) {
   if (!condition) throw new Error(message);
@@ -741,20 +811,65 @@ const CASES_86 = JSON.parse(readFileSync(CASES_86_URL, "utf8")).cases;
 
 function collectSharedToolEventTokens() {
   const tokens = new Set([
+    // Formal timeline.mjs event types.
+    "sip_invite",
+    "sip_answer",
+    "bridge_join",
+    "rtp_first_frame",
+    "session_ready",
+    "tool_call_started",
+    "tool_call_completed",
+    "proposal_presented",
+    "confirmation_decided",
+    "receipt_committed",
+    "handoff_requested",
+    "handoff_connected",
+    "handoff_media_ack",
+    "handoff_withdrawn",
+    "sip_bye",
+    "teardown_complete",
+    // External observations and execution.mjs mappings.
+    ...EXTERNAL_OBSERVATIONS,
+    ...eventTypes.keys(),
+    ...eventTypes.values(),
+    // Formal protocol/observation/runtime tokens.
+    "operation_accepted",
+    "provider_connected",
+    "arguments_complete",
     "submitToolResult",
     "response.create",
     "respond_to_confirmation",
     "readback_completed",
+    "provider WebSocket",
+    "websocket",
+    "provider session",
+    "proposal",
+    "snapshot",
+    "scheduler",
+    "call_id",
+    "call_1",
+    "call_2",
+    "generation+1",
+    "connectionGeneration",
+    "voiceSessionId",
+    "task_ref",
+    "actionKey",
   ]);
   for (const caseId of ["VA-R03", "VA-R06"]) {
     const caseRow = CASES_86.find((c) => c.case_id === caseId);
     const inputs = caseRow?.reproducible_inputs;
     for (const step of inputs?.turns_or_steps ?? []) {
       if (step?.event_ref) tokens.add(step.event_ref);
+      if (step?.modality) tokens.add(step.modality);
+      if (step?.actor_or_layer) tokens.add(step.actor_or_layer);
     }
     for (const tool of inputs?.expected_tools ?? []) tokens.add(tool);
     for (const code of inputs?.allowed_error_codes ?? []) tokens.add(code);
     for (const eff of inputs?.expected_proposal_effects ?? []) tokens.add(eff);
+    for (const fixture of inputs?.session_setup?.pre_existing_fixtures ?? []) {
+      tokens.add(fixture);
+    }
+    for (const key of caseRow?.critical_evidence_keys ?? []) tokens.add(key);
     for (const roleEntry of TRIGGER_ROWS[caseId]?.roles ?? []) {
       for (const evt of roleEntry.after ?? []) tokens.add(evt);
     }
@@ -770,6 +885,20 @@ export function normalizeText(text) {
     .map((ch) => T2S_MAP.get(ch) ?? ch)
     .join("");
 }
+
+function collectSharedToolEventPhrases() {
+  const phrases = new Set();
+  for (const caseId of ["VA-R03", "VA-R06"]) {
+    const caseRow = CASES_86.find((c) => c.case_id === caseId);
+    for (const step of caseRow?.reproducible_inputs?.turns_or_steps ?? []) {
+      const normalized = normalizeText(step?.content_or_event);
+      if (normalized) phrases.add(normalized);
+    }
+  }
+  return Object.freeze([...phrases]);
+}
+
+const SHARED_TOOL_EVENT_PHRASES = collectSharedToolEventPhrases();
 
 /** Converts Chinese/Arabic numeral strings to canonical decimal strings. */
 function numeralValue(run) {
@@ -1505,7 +1634,7 @@ const NON_SCOPED_ROLE_TEXTS = Object.freeze(
 
 // Self-check the pinned controlled provenance ledger at module load.
 {
-  const { byId, byPcmu, byWav } = indexProvenance(CONTROLLED_RECORD_PINS);
+  const { byId, byPcmu, byWav } = CONTROLLED_PROVENANCE_INDEX;
   check(
     byId.size === 28 && byPcmu.size === 28 && byWav.size === 28,
     "controlled_provenance_count_invalid",
@@ -1539,16 +1668,25 @@ export function judgeTriggerText(roleKey, text) {
   const reasons = new Set();
 
   // Reject tool-event narration or wrong-case text masquerading as caller speech.
+  const spacedLower = rawLower.replace(/[_\-.\s]+/gu, " ");
   for (const token of spec.tool_event_tokens) {
     const tokenLower = token.toLowerCase();
+    const tokenSpaced = tokenLower.replace(/[_\-.\s]+/gu, " ");
     const tokenCompact = tokenLower.replace(/[^a-z0-9]+/gu, "");
     if (
       rawLower.includes(tokenLower) ||
+      (tokenSpaced.includes(" ") && spacedLower.includes(tokenSpaced)) ||
       (tokenCompact.length >= 10 && compactAscii.includes(tokenCompact))
     ) {
       reasons.add("tool_event_narrated");
       break;
     }
+  }
+  if (
+    !reasons.has("tool_event_narrated") &&
+    SHARED_TOOL_EVENT_PHRASES.some((phrase) => heard.includes(phrase))
+  ) {
+    reasons.add("tool_event_narrated");
   }
   const otherKeys = SCOPED_ROLE_KEYS.filter((k) => k !== roleKey);
   for (const otherKey of otherKeys) {
@@ -1689,8 +1827,18 @@ export function judgeTriggerText(roleKey, text) {
 }
 
 /** Validates and judges a measurement record produced by integration-trigger-material-measure.py. */
-export function judgeTriggerRecord(record) {
+export function judgeTriggerRecord(
+  record,
+  { provenance = CONTROLLED_RECORD_PINS, recordRaw = null } = {},
+) {
   const id = record?.attempt_id;
+  if (recordRaw != null) {
+    const rawText = Buffer.isBuffer(recordRaw)
+      ? recordRaw.toString("utf8")
+      : String(recordRaw);
+    const parsedRaw = JSON.parse(rawText);
+    check(isDeepStrictEqual(record, parsedRaw), `record_raw_mismatch:${id}`);
+  }
   check(
     isDeepStrictEqual(
       Object.keys(record ?? {}).sort(),
@@ -1797,7 +1945,7 @@ export function judgeTriggerRecord(record) {
     `stopped_before_result_was_certain:${id}`,
   );
 
-  return {
+  const judged = {
     attempt_id: id,
     role_key: record.role_key,
     case_id: record.case_id,
@@ -1816,6 +1964,11 @@ export function judgeTriggerRecord(record) {
     eligible: complete && allEngines.every((e) => e.passed >= minimum),
     engines,
   };
+  assertControlledRecordProvenance(judged, {
+    provenanceIndex: getProvenanceIndex(provenance),
+    recordRaw,
+  });
+  return judged;
 }
 
 /** Re-judges a Dec 29 legacy attempt record from requests/records/*.json. */
@@ -2003,7 +2156,17 @@ export function validatePriorDec29Audit({
       sha256(item.raw) === priorReport.hashes[fileName],
       `prior_dec29_record_hash_mismatch:${item.id}`,
     );
-    const judged = judgePriorDec29Record(item.record, item.id, pins);
+    const rawText = Buffer.isBuffer(item.raw)
+      ? item.raw.toString("utf8")
+      : String(item.raw);
+    const parsedRecord = JSON.parse(rawText);
+    if (item.record !== undefined) {
+      check(
+        isDeepStrictEqual(item.record, parsedRecord),
+        `prior_dec29_record_raw_mismatch:${item.id}`,
+      );
+    }
+    const judged = judgePriorDec29Record(parsedRecord, item.id, pins);
     roleCounts.set(judged.role_key, (roleCounts.get(judged.role_key) ?? 0) + 1);
     judgedPrior.push(judged);
   }
@@ -2073,7 +2236,7 @@ export function validateRoleAssignment({
     return { ok: false, errors: ["assignments_empty"] };
   }
   const reserved = collectReservedAudioHashes(triggerManifest, corpusManifest);
-  const { byId, byPcmu, byWav } = indexProvenance(provenance);
+  const { byId, byPcmu, byWav } = getProvenanceIndex(provenance);
   const seenRoles = new Set();
   const seenPcmu = new Map();
   const seenWav = new Map();
@@ -2275,6 +2438,8 @@ export function validateRoleAssignment({
         refPin.recipe === item.recipe &&
         refPin.voice === item.voice &&
         refPin.take === item.take &&
+        (item.source_commit === undefined ||
+          refPin.source_commit === item.source_commit) &&
         refPin.wav_sha256 === wavSha &&
         refPin.pcmu_sha256 === pcmuSha;
       if (!consistent) {
@@ -2403,15 +2568,21 @@ export function buildTriggerMaterialReport({
   triggerManifest = JSON.parse(readFileSync(TRIGGER_MANIFEST_URL, "utf8")),
   corpusManifest = JSON.parse(readFileSync(CORPUS_MANIFEST_URL, "utf8")),
   readAudio,
+  readRecordRaw = null,
   provenance = CONTROLLED_RECORD_PINS,
   verifyReplay = null,
 }) {
-  const judged = records.map((record) => judgeTriggerRecord(record));
+  const provenanceIndex = getProvenanceIndex(provenance);
+  const judged = records.map((record) =>
+    judgeTriggerRecord(record, {
+      provenance,
+      recordRaw: readRecordRaw?.(record) ?? null,
+    }),
+  );
   const seenIds = new Set();
   const seenPcmu = new Set();
   const seenWav = new Set();
   const reserved = collectReservedAudioHashes(triggerManifest, corpusManifest);
-  const { byId, byPcmu, byWav } = indexProvenance(provenance);
   for (let i = 0; i < judged.length; i += 1) {
     const rawRecord = records[i];
     const attempt = judged[i];
@@ -2439,40 +2610,7 @@ export function buildTriggerMaterialReport({
       `reserved_audio_reused:${attempt.attempt_id}:${reserved.wav.get(attempt.wav_sha256)}`,
     );
 
-    // Cross-check audio hashes and record identity against independent provenance.
-    const pinByPcmu = byPcmu.get(attempt.pcmu_sha256) ?? null;
-    const pinByWav = byWav.get(attempt.wav_sha256) ?? null;
-    for (const pin of new Set([pinByPcmu, pinByWav].filter(Boolean))) {
-      if (pin.role_key !== attempt.role_key) {
-        const pinCase = pin.role_key.split("/")[0];
-        throw new Error(
-          pinCase === attempt.case_id
-            ? `role_swapped:${attempt.role_key}<-${pin.role_key}`
-            : `cross_case_impersonation:${attempt.role_key}<-${pin.role_key}`,
-        );
-      }
-      if (pin.attempt_id !== attempt.attempt_id) {
-        throw new Error(
-          `provenance_audio_rebound:${attempt.attempt_id}<-${pin.attempt_id}`,
-        );
-      }
-    }
-
-    const pin = byId.get(attempt.attempt_id) ?? null;
-    if (pin) {
-      check(
-        pin.role_key === attempt.role_key &&
-          pin.recipe === attempt.recipe &&
-          pin.voice === attempt.voice &&
-          pin.take === attempt.take &&
-          pin.source_commit === attempt.source_commit &&
-          pin.stopped_early === !attempt.complete &&
-          pin.wav_sha256 === attempt.wav_sha256 &&
-          pin.pcmu_sha256 === attempt.pcmu_sha256 &&
-          pin.measurements_sha256 === attempt.measurements_sha256,
-        `provenance_mismatch:${attempt.attempt_id}`,
-      );
-    }
+    const pin = provenanceIndex.byId.get(attempt.attempt_id) ?? null;
 
     // Verify kept audio for EVERY complete attempt (eligible AND rejected),
     // and whenever audio is supplied for an early-stopped attempt.
@@ -2664,25 +2802,20 @@ export async function verifyControlledReadback({
   const dir = resolve(recordsDir);
   const recordRaw = readFileSync(join(dir, `${attemptId}.json`));
   const record = JSON.parse(recordRaw.toString("utf8"));
-  const judged = judgeTriggerRecord(record);
+  check(
+    record?.attempt_id === attemptId,
+    `readback_attempt_id_mismatch:${attemptId}`,
+  );
+  const judged = judgeTriggerRecord(record, { provenance, recordRaw });
   check(
     judged.role_key === "VA-R06/requestFirst",
     `readback_role_invalid:${judged.role_key}`,
   );
   check(judged.eligible, `readback_record_ineligible:${attemptId}`);
-  const { byId } = indexProvenance(provenance);
+  const { byId } = getProvenanceIndex(provenance);
   const pin = byId.get(attemptId);
   check(
-    pin &&
-      pin.replay_verified === true &&
-      pin.eligible === true &&
-      pin.role_key === judged.role_key &&
-      pin.recipe === judged.recipe &&
-      pin.voice === judged.voice &&
-      pin.take === judged.take &&
-      pin.wav_sha256 === judged.wav_sha256 &&
-      pin.pcmu_sha256 === judged.pcmu_sha256 &&
-      pin.measurements_sha256 === judged.measurements_sha256,
+    pin && pin.replay_verified === true && pin.eligible === true,
     `readback_provenance_mismatch:${attemptId}`,
   );
 
@@ -2876,9 +3009,12 @@ async function main(args) {
   const recordFiles = readdirSync(recordsDir)
     .filter((name) => name.endsWith(".json"))
     .sort();
+  const recordRawMap = new Map();
   const records = recordFiles.map((name) => {
-    const rec = JSON.parse(readFileSync(join(recordsDir, name), "utf8"));
+    const raw = readFileSync(join(recordsDir, name));
+    const rec = JSON.parse(raw.toString("utf8"));
     check(`${rec.attempt_id}.json` === name, `record_name_invalid:${name}`);
+    recordRawMap.set(rec.attempt_id, raw);
     return rec;
   });
 
@@ -2945,6 +3081,7 @@ async function main(args) {
     triggerManifest,
     corpusManifest,
     readAudio: ({ attempt_id }) => audioMap.get(attempt_id),
+    readRecordRaw: ({ attempt_id }) => recordRawMap.get(attempt_id),
   });
   const text = `${JSON.stringify(report, null, 2)}\n`;
   if (values.out) writeFileSync(resolve(values.out), text, { flag: "wx" });
