@@ -2592,9 +2592,43 @@ export async function waitForTriggerArchive({
   const limit = 8000;
   const deadline = performance.now() + limit;
   let nextSample = 0,
+    sampling = false,
+    generation = 0,
     closureSeen,
     snapshot,
     observedEvents;
+  // Do not wait for the diagnostic query on the settlement path. Only one
+  // probe may be in flight. Invalidate it on a leg mismatch or on exit.
+  async function sample(generationAtStart) {
+    sampling = true;
+    let seen;
+    try {
+      const journal = await new modules.VoiceBookingRepository(
+        run.database,
+      ).readRecordingContinuation(session);
+      seen = Boolean(
+        recordingClosure(
+          journal,
+          session,
+          recording.leg,
+          brandId,
+          apiCallId,
+          recording,
+        ),
+      );
+    } catch {
+      // A failed query or foreign cutoff is not an empty journal.
+      seen = undefined;
+    } finally {
+      sampling = false;
+    }
+    if (
+      generation === generationAtStart &&
+      !signal.aborted &&
+      performance.now() < deadline
+    )
+      closureSeen = seen;
+  }
   try {
     return await wait(
       async () => {
@@ -2605,34 +2639,18 @@ export async function waitForTriggerArchive({
         if (performance.now() >= deadline) return false;
         if (s.report.recording === "completed") return s;
         if (s.legId !== recording.leg) {
+          generation++;
           snapshot = undefined;
           closureSeen = undefined;
           return false;
         }
-        if (performance.now() >= nextSample) {
+        if (!sampling && performance.now() >= nextSample) {
           nextSample = performance.now() + 1000;
-          try {
-            const journal = await new modules.VoiceBookingRepository(
-              run.database,
-            ).readRecordingContinuation(session);
-            closureSeen = Boolean(
-              recordingClosure(
-                journal,
-                session,
-                recording.leg,
-                brandId,
-                apiCallId,
-                recording,
-              ),
-            );
-          } catch {
-            // A failed query or a foreign/ambiguous cutoff is not an empty journal.
-            closureSeen = undefined;
-          }
+          void sample(generation);
         }
         signal.throwIfAborted();
         if (performance.now() < deadline)
-          snapshot = recordingSnapshot(closureSeen, s.report, s.evidenceRef);
+          snapshot = recordingSnapshot(undefined, s.report, s.evidenceRef);
         return false;
       },
       "missing_trigger_archive",
@@ -2652,7 +2670,7 @@ export async function waitForTriggerArchive({
         observedEvents,
         channel,
         recording.asteriskId,
-        snapshot,
+        snapshot && { ...snapshot, closureSeen },
         {
           createdAt: recording.createdAt,
           protocolId: recording.protocolId ?? callId,
@@ -2660,6 +2678,8 @@ export async function waitForTriggerArchive({
       );
     }
     throw error;
+  } finally {
+    generation++;
   }
 }
 

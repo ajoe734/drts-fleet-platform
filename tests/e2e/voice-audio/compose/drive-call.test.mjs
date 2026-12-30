@@ -1523,3 +1523,87 @@ test("cleanup failure is visible and cannot replace the first trigger rejection"
   checkTriggerRelease(trace, [{ status: "fulfilled" }]);
   assert.deepEqual(trace, { released: true });
 });
+
+test("a pending diagnostic cannot hold up settlement or publish after the trigger exits", async () => {
+  for (const mode of ["completed", "aborted", "timed out"]) {
+    const { input, trace, stop, settlement, journal } = triggerArchiveFixture();
+    const probe = Promise.withResolvers();
+    let attempts = 0,
+      samples = 0;
+    input.modules.VoiceBookingRepository = class {
+      readRecordingContinuation() {
+        samples++;
+        return probe.promise;
+      }
+    };
+    input.modules.readSettlement = async () => {
+      if (++attempts === 2 && mode === "completed") return settlement;
+      return {
+        ...settlement,
+        report: { recording: "pending" },
+        evidenceRef: null,
+      };
+    };
+    input.wait = async (read, code) => {
+      assert.equal(await read(), false);
+      if (mode === "aborted") stop.abort();
+      const next = await read();
+      if (next) return next;
+      throw Object.assign(Error(code), { code });
+    };
+    const outcome = waitForTriggerArchive(input);
+    outcome.catch(() => {});
+    // Give the two immediate settlement calls the entire microtask turn.
+    await new Promise((resolve) => setImmediate(resolve));
+    const readsWhileBlocked = attempts;
+    const before = structuredClone(trace);
+    probe.resolve(journal);
+    if (mode === "completed") assert.equal(await outcome, settlement);
+    if (mode === "aborted")
+      await assert.rejects(outcome, { name: "AbortError" });
+    if (mode === "timed out") {
+      await assert.rejects(outcome, { code: "missing_trigger_archive" });
+      assert.equal(trace.pairedObservation.closureSeen, null);
+    }
+    assert.equal(samples, 1);
+    assert.equal(readsWhileBlocked, 2);
+    assert.deepEqual(trace, before);
+  }
+});
+
+test("a slow journal sample stays single and cannot cross a mismatched leg", async (t) => {
+  const { input, trace, journal, settlement } = triggerArchiveFixture();
+  let now = 0,
+    samples = 0,
+    reads = 0;
+  t.mock.method(performance, "now", () => now);
+  const probe = Promise.withResolvers();
+  input.modules.VoiceBookingRepository = class {
+    readRecordingContinuation() {
+      samples++;
+      return probe.promise;
+    }
+  };
+  input.modules.readSettlement = async () => ({
+    ...settlement,
+    legId: ++reads === 3 ? "other" : "leg",
+    report: { recording: "pending" },
+    evidenceRef: null,
+  });
+  input.wait = async (read, code) => {
+    await read();
+    now += 1050;
+    await read();
+    await read();
+    await read();
+    assert.equal(samples, 1);
+    probe.resolve(journal);
+    await new Promise((resolve) => setImmediate(resolve));
+    throw Object.assign(Error(code), { code });
+  };
+  await assert.rejects(waitForTriggerArchive(input), {
+    code: "missing_trigger_archive",
+  });
+  assert.equal(trace.pairedObservation.closureSeen, null);
+  assert.equal(trace.pairedObservation.completed, false);
+});

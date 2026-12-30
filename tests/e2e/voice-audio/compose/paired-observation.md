@@ -36,7 +36,8 @@ timeout 240s node --test --test-concurrency=1 tests/e2e/voice-audio/compose/{pai
 
 - 觸發通話已掛斷且媒體歸屬通過，才會等候封存。若為
   `missing_trigger_archive`，在原來的 8 秒內每秒至多抽查一次同通
-  journal，使用相同的來電腿和截止檢查。最後一筆期限內的抽查只供
+  journal，使用相同的來電腿和截止檢查。一次只送出一筆查詢，封存檢查
+  不等待診斷。換腿、中止、逾期或離開後的結果一律捨棄。期限內的抽查只供
   `pairedObservation` 顯示，不替代成功路徑的完整錄音讀回。
   查詢出錯、來源不符或重複的結案一律為未知。若首個失敗早於封存，
   即使清場也失敗，仍保留首個錯誤，清場結果記在 `released`。
