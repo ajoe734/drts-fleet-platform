@@ -1,5 +1,13 @@
 import { fixtureFor, fixtureSha256 } from "../evidence/format.mjs";
 import { loadCaseMap } from "../case-map/case-map.mjs";
+import {
+  CLIP_PLAYED,
+  OFFER_WITHDRAWN,
+  SCENARIO_REASONS,
+  isRegisteredMedia,
+  matchesPart,
+  scenariosOf,
+} from "./scenario-segments.mjs";
 
 export const TEARDOWN_STEPS = Object.freeze([
   "sip_bye_or_hangup",
@@ -77,8 +85,31 @@ function blockedPlan(caseId, reason) {
   };
 }
 
-/** Pure compiler: fixture row + playback index in, execution plan out. */
-export function compileCasePlan(row, playbackIndex = new Map()) {
+/**
+ * The fixture steps of one call. A caller turn that holds a line of another
+ * call is left out, and one that holds two lines of this call becomes two
+ * steps. Events stay in every call, because the case ties them to no line.
+ */
+function stepsOfScenario(steps, { partsOf }, scenario) {
+  const parts = partsOf.get(scenario);
+  return steps.flatMap((step) =>
+    step.source_utterance_ref
+      ? parts
+          .filter(({ turnId }) => turnId === step.source_utterance_ref)
+          .map((part) => ({ step, part }))
+      : [{ step }],
+  );
+}
+
+/**
+ * Pure compiler: fixture row + playback index in, execution plan out. A case
+ * that describes more than one call needs `scenario`; it is never guessed.
+ */
+export function compileCasePlan(
+  row,
+  playbackIndex = new Map(),
+  { scenario } = {},
+) {
   if (!row || typeof row.case_id !== "string") {
     throw new TypeError("compileCasePlan requires a fixture row");
   }
@@ -87,11 +118,21 @@ export function compileCasePlan(row, playbackIndex = new Map()) {
   if (!Array.isArray(steps) || steps.length === 0) {
     return blockedPlan(caseId, "missing_turns_or_steps");
   }
+  const scenarios = scenariosOf(row);
+  if (scenario !== undefined && !scenarios?.partsOf.has(scenario))
+    return blockedPlan(caseId, SCENARIO_REASONS.UNKNOWN);
+  if (scenarios && !scenarios.covered)
+    return blockedPlan(caseId, SCENARIO_REASONS.CHANGED);
+  const unchosen = scenarios !== null && scenario === undefined;
 
   const compiledSteps = [];
   const mediaPlan = [];
-  const gaps = [];
-  for (const step of steps) {
+  const gaps = unchosen
+    ? [{ reason: SCENARIO_REASONS.REQUIRED, scenarios: scenarios.ids }]
+    : [];
+  for (const { step, part } of scenario === undefined
+    ? steps.map((step) => ({ step }))
+    : stepsOfScenario(steps, scenarios, scenario)) {
     const compiled = {
       step: step.step,
       actor_or_layer: step.actor_or_layer,
@@ -102,6 +143,7 @@ export function compileCasePlan(row, playbackIndex = new Map()) {
       barge_in_offset_ms: step.barge_in_offset_ms ?? null,
       media: null,
       missing_material: null,
+      ...(part && { role: part.role, release: part.release }),
     };
     compiledSteps.push(compiled);
     if (compiled.kind === "system_event") {
@@ -112,11 +154,28 @@ export function compileCasePlan(row, playbackIndex = new Map()) {
       continue;
     }
 
+    if (unchosen) {
+      compiled.missing_material = SCENARIO_REASONS.REQUIRED;
+      continue;
+    }
+
     const turnId = step.source_utterance_ref;
     const assets = assetsForTurn(playbackIndex, caseId, turnId);
-    const speech = assets
+    const spoken = assets
       .filter((asset) => asset.source_type !== "noise_overlay")
-      .sort((a, b) => a.utterance_id.localeCompare(b.utterance_id))[0];
+      .filter((asset) => !part || matchesPart(asset, scenario, part))
+      .sort((a, b) => a.utterance_id.localeCompare(b.utterance_id));
+    if (part && spoken.length > 1) {
+      compiled.missing_material = "ambiguous_segment_material";
+      gaps.push({
+        step: step.step,
+        turn_id: turnId,
+        role: part.role,
+        reason: compiled.missing_material,
+      });
+      continue;
+    }
+    const [speech] = spoken;
     const overlays = assets
       .filter((asset) => asset.source_type === "noise_overlay")
       .sort((a, b) => a.utterance_id.localeCompare(b.utterance_id));
@@ -126,11 +185,13 @@ export function compileCasePlan(row, playbackIndex = new Map()) {
       gaps.push({
         step: step.step,
         turn_id: turnId,
+        ...(part && { role: part.role }),
         reason: compiled.missing_material,
       });
       continue;
     }
 
+    // Goes to the caller side: identifiers of one clip, without its role.
     const media = {
       step: step.step,
       turn_id: turnId,
@@ -145,12 +206,23 @@ export function compileCasePlan(row, playbackIndex = new Map()) {
         transcoded_sha256: overlay.transcoded.sha256,
       })),
     };
+    if (part && !isRegisteredMedia(caseId, part, media)) {
+      compiled.missing_material = "unregistered_segment_material";
+      gaps.push({
+        step: step.step,
+        turn_id: turnId,
+        role: part.role,
+        reason: compiled.missing_material,
+      });
+      continue;
+    }
     mediaPlan.push(media);
     compiled.media = media;
   }
 
   return {
     case_id: caseId,
+    ...(scenario !== undefined && { scenario }),
     readiness: gaps.length === 0 ? "ready" : "blocked",
     steps: compiledSteps,
     media_plan: mediaPlan,
@@ -160,15 +232,18 @@ export function compileCasePlan(row, playbackIndex = new Map()) {
 }
 
 /** Read-only: compiles one of the canonical 86 cases by ID. */
-export function compileCase(caseId, playbackIndex) {
+export function compileCase(caseId, playbackIndex, options) {
   const row = fixtureFor(caseId);
   if (!row) {
     return blockedPlan(caseId, "unknown_case_id");
   }
-  return compileCasePlan(row, playbackIndex);
+  return compileCasePlan(row, playbackIndex, options);
 }
 
-/** Read-only: compiles every canonical case in `loadCaseMap()` order. */
+/**
+ * Read-only: compiles every canonical case in `loadCaseMap()` order. It stays
+ * one row per case. Compile the calls of a case one by one with `compileCase`.
+ */
 export function compileAllCases(playbackIndex) {
   const { cases, fixture } = loadCaseMap();
   if (fixture.sha256 !== fixtureSha256)
@@ -627,6 +702,18 @@ function applySipBye(state, event) {
   return accept(next, event);
 }
 
+/**
+ * The caller's UA sent the last frame of a clip, or an offer that the caller
+ * may have answered ended. Neither changes the state of the call.
+ */
+function applyScenarioNote(state, event) {
+  const call = getCall(state, event.callIdHash);
+  if (!call) return reject(state, REJECTIONS.UNKNOWN_CALL, event);
+  if (!callActive(call))
+    return reject(state, REJECTIONS.OUT_OF_ORDER_STAGE, event);
+  return accept(structuredClone(state), event);
+}
+
 function applyTeardownComplete(state, event) {
   const call = getCall(state, event.callIdHash);
   if (!call) return reject(state, REJECTIONS.UNKNOWN_CALL, event);
@@ -661,6 +748,8 @@ const correlationFields = {
   proposal_presented: ["proposalIdHash", "playbackIdHash"],
   confirmation_decided: ["proposalIdHash"],
   receipt_committed: ["operationIdHash", "receiptIdHash"],
+  [CLIP_PLAYED]: ["clipSha256"],
+  [OFFER_WITHDRAWN]: ["proposalIdHash"],
   handoff_requested: ["attemptIdHash", "queueIdHash"],
   handoff_connected: ["attemptIdHash"],
   handoff_media_ack: ["attemptIdHash"],
@@ -713,6 +802,9 @@ export function applyEvent(state, event) {
       return applyConfirmationDecided(state, event);
     case "receipt_committed":
       return applyReceiptCommitted(state, event);
+    case CLIP_PLAYED:
+    case OFFER_WITHDRAWN:
+      return applyScenarioNote(state, event);
     case "handoff_requested":
       return applyHandoffRequested(state, event);
     case "handoff_connected":

@@ -24,7 +24,7 @@ const result = await executeCase({
 
 1. `playbackAssets` 來自 [`validateCorpus`](../../../fixtures/voice-audio-e2e/validate.mjs)。只用單一分區。`compileCase` 的任何缺口都會讓整案在訂閱前停止，包含後續輪次缺件。執行端只取編譯後的步驟與媒體，不取 `expected_tools`、業務預期、腳本或評分標籤。
 2. `clock.now()` 與所有時間欄位共用單調、非負安全整數毫秒。`clock.at(absoluteMs, wake)` 註冊一次到期回呼並回傳取消函式。即使來源靜默也必須在到期時喚醒，不可提早觸發。每項等待有獨立的正整數 `timeoutMs`，遇提案或租約取較早的期限。回呼、發指令前都查時間。等於期限已逾時，重複回呼不延長等待。
-3. `source.subscribe({ event, playback, end, error })` 同步訂閱並回傳解除函式。`event(observation)` 按時序交付[正式事件](./README.md)，提供同一 `callIdHash`、實際 `atMs` 和各事件關聯欄位。指定案例事件另附 `eventRef` 對應原始 `event_ref`。呼叫端只傳已觀察的事件，執行器只自建時間用的 `tick`。先等 `session_ready`，由 `applyEvent` 驗證 SIP、bridge、RTP 順序。之後只有 `beginWait` 建立、reducer 標為 `observed` 的等待可推進事件步驟。
+3. `source.subscribe({ event, playback, end, error, running })` 同步訂閱並回傳解除函式。來源在 `send` 中呼叫 `running()`，可知執行是否尚未停止。`event(observation)` 按時序交付[正式事件](./README.md)，提供同一 `callIdHash`、實際 `atMs` 和各事件關聯欄位。指定案例事件另附 `eventRef` 對應原始 `event_ref`。呼叫端只傳已觀察的事件，執行器只自建時間用的 `tick`。先等 `session_ready`，由 `applyEvent` 驗證 SIP、bridge、RTP 順序。之後只有 `beginWait` 建立、reducer 標為 `observed` 的等待可推進事件步驟。
 4. 每次實際播音狀態或分支改變，來源呼叫 `playback()`。執行器同步讀 `source.currentPlayback(callIdHash)` 的當下快照。沒有可用觀測時回傳 `null`。快照帶 `callIdHash`、`atMs`、正整數 `playbackGeneration`、唯一 `playbackIdHash`、`phase` 和 `turnId`。由原卡根據聽到的回覆選擇 `turnId` 並留存音訊與判讀理由。一般輪次含開場都等 `completed`。若該分支不是當前輪次就停在 `unavailable_branch`。無已核實的開場或回覆時不得自行播放。取消的 `cancelled`、已用過的播放識別及舊世代不可再釋放輪次。
 5. `send(command)` 是同步接收端，接收 `play` 或 `hangup`，失敗時拋錯。`hangup` 只在案例的 `pstn_hangup` 步驟送出一次，不帶媒體，仍須觀測到 `sip_bye` 才算完成。`steps_complete` 表示最後一段已送出，不代表已播完。以下說明 `play`。指令含案號、通話與 session 雜湊、播放識別與世代、時間和編譯後的 `media`（含原始及轉碼雜湊、噪音與插話位置）。先消耗播放識別再交出指令。實際配送、返回音訊及證據由原卡接 RTP 和 [evidence v2](../evidence/README.md) 核實。
 6. `AbortSignal`、同通話掛斷、撤回、來源 `end()` 或 `error()` 都會停止後續指令。停止後的舊回呼無效。執行器只撤銷自己的等待和訂閱。COMPOSE 處理整體資源清理，FAULT 負責故障執行。
@@ -278,7 +278,7 @@ done
 
 ## 86 案實際素材及空觀測執行結果
 
-[原案例](../../../fixtures/voice-customer-service/cases-86.json) 共 207 步，含 109 個語音輪次與 98 個事件參照。[manifest](../../../fixtures/voice-audio-e2e/manifest.json) 的 `dev_tuning` 有 59 輪合成語音與一份噪音（新增 C12 合成拒絕語料，非真人；DEV-3 新增 11 輪、DEV-5 新增 8 輪、DEV-12 新增 1 輪 Kokoro）。其中 12 輪 eSpeak 與 C12 [不得作語意驗收](#沒有替換的-12-段與-c12)。下表只核對素材是否存在，不表示聽得懂。36 案缺 50 段語音，包含 B03 的 `utt_b03_03`。其餘 50 案含 25 案純事件，以及語音齊備的 L01、L05、L06、L07、L08、B01、B02、B04、C01、C02、C03、C04、C05、C09、C11、C12、H03、H04、H05、H08、G01、G04、G05、R05、S02。以下逐案呼叫正式 `executeCase`，來源立即結束，不供應任何事件。`missing_material` 在訂閱前停下，`missing_event` 缺少 `session_ready`。表中的空白素材欄以「—」表示。此處只記離線執行停止原因，原卡外部驗收均未跑。
+[原案例](../../../fixtures/voice-customer-service/cases-86.json) 共 207 步，含 109 個語音輪次與 98 個事件參照。[manifest](../../../fixtures/voice-audio-e2e/manifest.json) 的 `dev_tuning` 有 62 輪、65 段合成語音與一份噪音（新增 C12 合成拒絕語料，非真人；DEV-3 新增 11 輪、DEV-5 新增 8 輪、DEV-12 新增 1 輪、DEV-13 新增 3 輪共 6 段 Kokoro）。其中 12 輪 eSpeak 與 C12 [不得作語意驗收](#沒有替換的-12-段與-c12)。下表只核對素材是否存在，不表示聽得懂。34 案缺 47 段語音，包含 B03 的 `utt_b03_03`。B05 與 G03 的語音已齊備，但須指定場次。其餘 50 案含 25 案純事件，以及語音齊備的 L01、L05、L06、L07、L08、B01、B02、B04、C01、C02、C03、C04、C05、C09、C11、C12、H03、H04、H05、H08、G01、G04、G05、R05、S02。以下逐案呼叫正式 `executeCase`，來源立即結束，不供應任何事件。`missing_material` 在訂閱前停下，`missing_event` 缺少 `session_ready`。表中的空白素材欄以「—」表示。此處只記離線執行停止原因，原卡外部驗收均未跑。
 
 ```sh
 timeout 30s node --input-type=module <<'JS'
@@ -307,112 +307,122 @@ for (const {case_id:caseId,steps,media_plan} of compileAllCases(playbackIndex)) 
 JS
 ```
 
-| 案號   | 步數 | 已有語音                                       | 缺少語音                           | 停止原因         | 指令數 |
-| ------ | ---: | ---------------------------------------------- | ---------------------------------- | ---------------- | -----: |
-| VA-L01 |    4 | utt_l01_01, utt_l01_02, utt_l01_03             | —                                  | missing_event    |      0 |
-| VA-L02 |    3 | utt_l02_02, utt_l02_03                         | utt_l02_01                         | missing_material |      0 |
-| VA-L03 |    3 | utt_l03_01                                     | utt_l03_02                         | missing_material |      0 |
-| VA-L04 |    5 | —                                              | utt_l04_01, utt_l04_02, utt_l04_03 | missing_material |      0 |
-| VA-L05 |    4 | utt_l05_01, utt_l05_02, utt_l05_03, utt_l05_04 | —                                  | missing_event    |      0 |
-| VA-L06 |    3 | utt_l06_01, utt_l06_02                         | —                                  | missing_event    |      0 |
-| VA-L07 |    1 | utt_l07_01                                     | —                                  | missing_event    |      0 |
-| VA-L08 |    3 | utt_l08_01, utt_l08_02                         | —                                  | missing_event    |      0 |
-| VA-L09 |    3 | utt_l09_03                                     | utt_l09_01, utt_l09_02             | missing_material |      0 |
-| VA-B01 |    3 | utt_b01_01, utt_b01_02                         | —                                  | missing_event    |      0 |
-| VA-B02 |    3 | utt_b02_01, utt_b02_02                         | —                                  | missing_event    |      0 |
-| VA-B03 |    4 | utt_b03_01, utt_b03_02                         | utt_b03_03                         | missing_material |      0 |
-| VA-B04 |    3 | utt_b04_01, utt_b04_02                         | —                                  | missing_event    |      0 |
-| VA-B05 |    3 | utt_b05_03                                     | utt_b05_01, utt_b05_02             | missing_material |      0 |
-| VA-B06 |    2 | utt_b06_01                                     | utt_b06_02                         | missing_material |      0 |
-| VA-B07 |    3 | utt_b07_02                                     | utt_b07_01                         | missing_material |      0 |
-| VA-B08 |    3 | utt_b08_02                                     | utt_b08_01                         | missing_material |      0 |
-| VA-B09 |    3 | utt_b09_01                                     | utt_b09_02                         | missing_material |      0 |
-| VA-B10 |    3 | utt_b10_02                                     | utt_b10_01                         | missing_material |      0 |
-| VA-B11 |    4 | —                                              | utt_b11_01, utt_b11_02             | missing_material |      0 |
-| VA-B12 |    1 | —                                              | utt_b12_01                         | missing_material |      0 |
-| VA-C01 |    1 | utt_c01_01                                     | —                                  | missing_event    |      0 |
-| VA-C02 |    3 | utt_c02_01, utt_c02_02                         | —                                  | missing_event    |      0 |
-| VA-C03 |    4 | utt_c03_01, utt_c03_02                         | —                                  | missing_event    |      0 |
-| VA-C04 |    2 | utt_c04_01                                     | —                                  | missing_event    |      0 |
-| VA-C05 |    3 | utt_c05_01                                     | —                                  | missing_event    |      0 |
-| VA-C06 |    2 | utt_c06_02                                     | utt_c06_01                         | missing_material |      0 |
-| VA-C07 |    3 | —                                              | —                                  | missing_event    |      0 |
-| VA-C08 |    2 | —                                              | utt_c08_01                         | missing_material |      0 |
-| VA-C09 |    4 | utt_c09_01                                     | —                                  | missing_event    |      0 |
-| VA-C10 |    4 | utt_c10_03                                     | utt_c10_01, utt_c10_02             | missing_material |      0 |
-| VA-C11 |    3 | utt_c11_01, utt_c11_02                         | —                                  | missing_event    |      0 |
-| VA-C12 |    3 | utt_c12_01                                     | —                                  | missing_event    |      0 |
-| VA-H01 |    2 | utt_h01_01                                     | utt_h01_02                         | missing_material |      0 |
-| VA-H02 |    1 | —                                              | utt_h02_01                         | missing_material |      0 |
-| VA-H03 |    1 | utt_h03_01                                     | —                                  | missing_event    |      0 |
-| VA-H04 |    2 | utt_h04_01, utt_h04_02                         | —                                  | missing_event    |      0 |
-| VA-H05 |    2 | utt_h05_01                                     | —                                  | missing_event    |      0 |
-| VA-H06 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-H07 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-H08 |    3 | utt_h08_01                                     | —                                  | missing_event    |      0 |
-| VA-H09 |    3 | —                                              | —                                  | missing_event    |      0 |
-| VA-H10 |    4 | —                                              | utt_h10_01, utt_h10_02             | missing_material |      0 |
-| VA-H11 |    1 | —                                              | —                                  | missing_event    |      0 |
-| VA-H12 |    2 | —                                              | utt_h12_01                         | missing_material |      0 |
-| VA-M01 |    1 | —                                              | utt_m01_01                         | missing_material |      0 |
-| VA-M02 |    3 | utt_m02_03                                     | utt_m02_01, utt_m02_02             | missing_material |      0 |
-| VA-M03 |    2 | —                                              | utt_m03_01, utt_m03_02             | missing_material |      0 |
-| VA-M04 |    2 | —                                              | utt_m04_01, utt_m04_02             | missing_material |      0 |
-| VA-M05 |    1 | —                                              | —                                  | missing_event    |      0 |
-| VA-M06 |    2 | —                                              | utt_m06_01                         | missing_material |      0 |
-| VA-M07 |    3 | —                                              | utt_m07_01, utt_m07_02, utt_m07_03 | missing_material |      0 |
-| VA-M08 |    2 | —                                              | utt_m08_01, utt_m08_02             | missing_material |      0 |
-| VA-G01 |    2 | utt_g01_01, utt_g01_02                         | —                                  | missing_event    |      0 |
-| VA-G02 |    3 | —                                              | utt_g02_01, utt_g02_02             | missing_material |      0 |
-| VA-G03 |    3 | —                                              | utt_g03_01                         | missing_material |      0 |
-| VA-G04 |    2 | utt_g04_01                                     | —                                  | missing_event    |      0 |
-| VA-G05 |    2 | utt_g05_01, utt_g05_02                         | —                                  | missing_event    |      0 |
-| VA-G06 |    2 | —                                              | utt_g06_01                         | missing_material |      0 |
-| VA-G07 |    1 | —                                              | utt_g07_01                         | missing_material |      0 |
-| VA-G08 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-G09 |    2 | utt_g09_02                                     | utt_g09_01                         | missing_material |      0 |
-| VA-G10 |    1 | —                                              | utt_g10_01                         | missing_material |      0 |
-| VA-G11 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-R01 |    3 | —                                              | —                                  | missing_event    |      0 |
-| VA-R02 |    3 | —                                              | —                                  | missing_event    |      0 |
-| VA-R03 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-R04 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-R05 |    3 | utt_r05_01                                     | —                                  | missing_event    |      0 |
-| VA-R06 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-R07 |    3 | —                                              | —                                  | missing_event    |      0 |
-| VA-R08 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-R09 |    3 | —                                              | —                                  | missing_event    |      0 |
-| VA-A01 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-A02 |    1 | —                                              | —                                  | missing_event    |      0 |
-| VA-A03 |    1 | —                                              | —                                  | missing_event    |      0 |
-| VA-A04 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-A05 |    1 | —                                              | —                                  | missing_event    |      0 |
-| VA-A06 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-A07 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-A08 |    2 | —                                              | —                                  | missing_event    |      0 |
-| VA-S01 |    2 | —                                              | utt_s01_01                         | missing_material |      0 |
-| VA-S02 |    2 | utt_s02_01, utt_s02_02                         | —                                  | missing_event    |      0 |
-| VA-S03 |    2 | —                                              | utt_s03_01                         | missing_material |      0 |
-| VA-S04 |    1 | —                                              | utt_s04_01                         | missing_material |      0 |
-| VA-S05 |    3 | —                                              | —                                  | missing_event    |      0 |
+| 案號   | 步數 | 已有語音                                       | 缺少語音                           | 停止原因          | 指令數 |
+| ------ | ---: | ---------------------------------------------- | ---------------------------------- | ----------------- | -----: |
+| VA-L01 |    4 | utt_l01_01, utt_l01_02, utt_l01_03             | —                                  | missing_event     |      0 |
+| VA-L02 |    3 | utt_l02_02, utt_l02_03                         | utt_l02_01                         | missing_material  |      0 |
+| VA-L03 |    3 | utt_l03_01                                     | utt_l03_02                         | missing_material  |      0 |
+| VA-L04 |    5 | —                                              | utt_l04_01, utt_l04_02, utt_l04_03 | missing_material  |      0 |
+| VA-L05 |    4 | utt_l05_01, utt_l05_02, utt_l05_03, utt_l05_04 | —                                  | missing_event     |      0 |
+| VA-L06 |    3 | utt_l06_01, utt_l06_02                         | —                                  | missing_event     |      0 |
+| VA-L07 |    1 | utt_l07_01                                     | —                                  | missing_event     |      0 |
+| VA-L08 |    3 | utt_l08_01, utt_l08_02                         | —                                  | missing_event     |      0 |
+| VA-L09 |    3 | utt_l09_03                                     | utt_l09_01, utt_l09_02             | missing_material  |      0 |
+| VA-B01 |    3 | utt_b01_01, utt_b01_02                         | —                                  | missing_event     |      0 |
+| VA-B02 |    3 | utt_b02_01, utt_b02_02                         | —                                  | missing_event     |      0 |
+| VA-B03 |    4 | utt_b03_01, utt_b03_02                         | utt_b03_03                         | missing_material  |      0 |
+| VA-B04 |    3 | utt_b04_01, utt_b04_02                         | —                                  | missing_event     |      0 |
+| VA-B05 |    3 | —                                              | —                                  | scenario_required |      0 |
+| VA-B06 |    2 | utt_b06_01                                     | utt_b06_02                         | missing_material  |      0 |
+| VA-B07 |    3 | utt_b07_02                                     | utt_b07_01                         | missing_material  |      0 |
+| VA-B08 |    3 | utt_b08_02                                     | utt_b08_01                         | missing_material  |      0 |
+| VA-B09 |    3 | utt_b09_01                                     | utt_b09_02                         | missing_material  |      0 |
+| VA-B10 |    3 | utt_b10_02                                     | utt_b10_01                         | missing_material  |      0 |
+| VA-B11 |    4 | —                                              | utt_b11_01, utt_b11_02             | missing_material  |      0 |
+| VA-B12 |    1 | —                                              | utt_b12_01                         | missing_material  |      0 |
+| VA-C01 |    1 | utt_c01_01                                     | —                                  | missing_event     |      0 |
+| VA-C02 |    3 | utt_c02_01, utt_c02_02                         | —                                  | missing_event     |      0 |
+| VA-C03 |    4 | utt_c03_01, utt_c03_02                         | —                                  | missing_event     |      0 |
+| VA-C04 |    2 | utt_c04_01                                     | —                                  | missing_event     |      0 |
+| VA-C05 |    3 | utt_c05_01                                     | —                                  | missing_event     |      0 |
+| VA-C06 |    2 | utt_c06_02                                     | utt_c06_01                         | missing_material  |      0 |
+| VA-C07 |    3 | —                                              | —                                  | missing_event     |      0 |
+| VA-C08 |    2 | —                                              | utt_c08_01                         | missing_material  |      0 |
+| VA-C09 |    4 | utt_c09_01                                     | —                                  | missing_event     |      0 |
+| VA-C10 |    4 | utt_c10_03                                     | utt_c10_01, utt_c10_02             | missing_material  |      0 |
+| VA-C11 |    3 | utt_c11_01, utt_c11_02                         | —                                  | missing_event     |      0 |
+| VA-C12 |    3 | utt_c12_01                                     | —                                  | missing_event     |      0 |
+| VA-H01 |    2 | utt_h01_01                                     | utt_h01_02                         | missing_material  |      0 |
+| VA-H02 |    1 | —                                              | utt_h02_01                         | missing_material  |      0 |
+| VA-H03 |    1 | utt_h03_01                                     | —                                  | missing_event     |      0 |
+| VA-H04 |    2 | utt_h04_01, utt_h04_02                         | —                                  | missing_event     |      0 |
+| VA-H05 |    2 | utt_h05_01                                     | —                                  | missing_event     |      0 |
+| VA-H06 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-H07 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-H08 |    3 | utt_h08_01                                     | —                                  | missing_event     |      0 |
+| VA-H09 |    3 | —                                              | —                                  | missing_event     |      0 |
+| VA-H10 |    4 | —                                              | utt_h10_01, utt_h10_02             | missing_material  |      0 |
+| VA-H11 |    1 | —                                              | —                                  | missing_event     |      0 |
+| VA-H12 |    2 | —                                              | utt_h12_01                         | missing_material  |      0 |
+| VA-M01 |    1 | —                                              | utt_m01_01                         | missing_material  |      0 |
+| VA-M02 |    3 | utt_m02_03                                     | utt_m02_01, utt_m02_02             | missing_material  |      0 |
+| VA-M03 |    2 | —                                              | utt_m03_01, utt_m03_02             | missing_material  |      0 |
+| VA-M04 |    2 | —                                              | utt_m04_01, utt_m04_02             | missing_material  |      0 |
+| VA-M05 |    1 | —                                              | —                                  | missing_event     |      0 |
+| VA-M06 |    2 | —                                              | utt_m06_01                         | missing_material  |      0 |
+| VA-M07 |    3 | —                                              | utt_m07_01, utt_m07_02, utt_m07_03 | missing_material  |      0 |
+| VA-M08 |    2 | —                                              | utt_m08_01, utt_m08_02             | missing_material  |      0 |
+| VA-G01 |    2 | utt_g01_01, utt_g01_02                         | —                                  | missing_event     |      0 |
+| VA-G02 |    3 | —                                              | utt_g02_01, utt_g02_02             | missing_material  |      0 |
+| VA-G03 |    3 | —                                              | —                                  | scenario_required |      0 |
+| VA-G04 |    2 | utt_g04_01                                     | —                                  | missing_event     |      0 |
+| VA-G05 |    2 | utt_g05_01, utt_g05_02                         | —                                  | missing_event     |      0 |
+| VA-G06 |    2 | —                                              | utt_g06_01                         | missing_material  |      0 |
+| VA-G07 |    1 | —                                              | utt_g07_01                         | missing_material  |      0 |
+| VA-G08 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-G09 |    2 | utt_g09_02                                     | utt_g09_01                         | missing_material  |      0 |
+| VA-G10 |    1 | —                                              | utt_g10_01                         | missing_material  |      0 |
+| VA-G11 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-R01 |    3 | —                                              | —                                  | missing_event     |      0 |
+| VA-R02 |    3 | —                                              | —                                  | missing_event     |      0 |
+| VA-R03 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-R04 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-R05 |    3 | utt_r05_01                                     | —                                  | missing_event     |      0 |
+| VA-R06 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-R07 |    3 | —                                              | —                                  | missing_event     |      0 |
+| VA-R08 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-R09 |    3 | —                                              | —                                  | missing_event     |      0 |
+| VA-A01 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-A02 |    1 | —                                              | —                                  | missing_event     |      0 |
+| VA-A03 |    1 | —                                              | —                                  | missing_event     |      0 |
+| VA-A04 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-A05 |    1 | —                                              | —                                  | missing_event     |      0 |
+| VA-A06 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-A07 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-A08 |    2 | —                                              | —                                  | missing_event     |      0 |
+| VA-S01 |    2 | —                                              | utt_s01_01                         | missing_material  |      0 |
+| VA-S02 |    2 | utt_s02_01, utt_s02_02                         | —                                  | missing_event     |      0 |
+| VA-S03 |    2 | —                                              | utt_s03_01                         | missing_material  |      0 |
+| VA-S04 |    1 | —                                              | utt_s04_01                         | missing_material  |      0 |
+| VA-S05 |    3 | —                                              | —                                  | missing_event     |      0 |
 
-[`execution.test.mjs`](./execution.test.mjs) 每次以正式編譯器及執行器重算 86 列，並與上表逐格比對。素材或表格只改一邊時測試失敗。
+B05 與 G03 各描述一通以上的電話，沒有指定場次時停在 `scenario_required`，不訂閱來源。指定[場次](./scenario-segments.md)後，結果如下：
+
+| 案號   | 場次                        | 步數 | 已有語音               | 缺少語音 | 停止原因      | 指令數 |
+| ------ | --------------------------- | ---: | ---------------------- | -------- | ------------- | -----: |
+| VA-B05 | inside_free_window          |    2 | utt_b05_01, utt_b05_01 | —        | missing_event |      0 |
+| VA-B05 | late_cancel_brand_b         |    2 | utt_b05_02, utt_b05_02 | —        | missing_event |      0 |
+| VA-B05 | waiver                      |    1 | utt_b05_03             | —        | missing_event |      0 |
+| VA-G03 | not_entrance                |    3 | utt_g03_01             | —        | missing_event |      0 |
+| VA-G03 | separate_rear_entrance_case |    3 | utt_g03_01             | —        | missing_event |      0 |
+
+[`execution.test.mjs`](./execution.test.mjs) 每次以正式編譯器及執行器重算 86 列與這 5 列，並與兩表逐格比對。素材或表格只改一邊時測試失敗。
 
 ### 未合成的輪次與原因
 
-以下 50 段依 `cases-86.json` 的原句分類，與上表「缺少語音」欄一致。
+以下 47 段依 `cases-86.json` 的原句分類，與上表「缺少語音」欄一致。
 
-| 原因                                                 | 段數 | 輪次                                                                                                                                                                                               | 補齊前的條件                                                                                                                                                         |
-| ---------------------------------------------------- | ---: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 原句只有測試說明，沒有乘客台詞                       |    3 | `utt_b03_03`、`utt_h12_01`、`utt_m08_02`                                                                                                                                                           | 先寫出乘客要說的句子。M08 另需台語錄音                                                                                                                               |
-| 國語原句夾有註記，且沒有單一台詞                     |    6 | `utt_b05_01`、`utt_b05_02`、`utt_c06_01`、`utt_g03_01`、`utt_h10_02`、`utt_s03_01`                                                                                                                 | 直接合成會念出註記。B05 兩輪須先分開問費與確認，G03 另列後門分支，C06 第一輪須另定旁人或電視聲源，H10 第二輪與 S03 屬受控回撥號碼與受控輸入                          |
-| 國語原句夾有註記，台詞已核對，合成後聽錯             |    4 | `utt_b06_02`、`utt_c10_02`、`utt_m02_01`、`utt_g09_01`                                                                                                                                             | 見[逐段結果](#沒有登錄的-6-段)                                                                                                                                       |
-| 國語原句夾有註記，台詞已核對，屬回撥情境             |    1 | `utt_h10_01`                                                                                                                                                                                       | H10 回撥另列，素材庫不登錄。文字供 H11 觸發語音使用                                                                                                                  |
-| 台語或國台混語，且原句夾有註記或括號補充             |   10 | `utt_h01_02`、`utt_m02_02`、`utt_m03_02`、`utt_m04_01`、`utt_m04_02`、`utt_m07_01`、`utt_m07_02`、`utt_m07_03`、`utt_m08_01`、`utt_g10_01`                                                         | 先定出乾淨腳本，再取得真人語料。國語 TTS 不能代替                                                                                                                    |
-| 台語或國台混語，原句沒有註記                         |    3 | `utt_m01_01`、`utt_m03_01`、`utt_m06_01`                                                                                                                                                           | 真人語料。國語 TTS 不能代替                                                                                                                                          |
-| 國語原句沒有註記，但合成後聽成同音的其他字詞         |    7 | `utt_l02_01`、`utt_l03_02`、`utt_l04_01`、`utt_l04_02`、`utt_l04_03`、`utt_l09_01`、`utt_l09_02`                                                                                                   | 由 Supervisor 決定改寫原句，或改用能判定同音字的驗收方式。見[逐句結果](#沒有登錄的七段)                                                                              |
-| 國語原句無註記，DEV-3 合成後因同音字或近音未達標     |   14 | `utt_b07_01`、`utt_b08_01`、`utt_b09_02`、`utt_b10_01`、`utt_b11_01`、`utt_b11_02`、`utt_c08_01`、`utt_c10_01`、`utt_h02_01`、`utt_g02_01`、`utt_g02_02`、`utt_g06_01`、`utt_g07_01`、`utt_s04_01` | 已試人聲皆未達雙辨識各 8/11（`c08_01` 試完 100 個人聲）；待決定改用真人語料或另定判準。見[DEV-3 紀錄](#voice-e2e-86-run-001-dev-3-補齊未註記合成國語與共用-wav-修正) |
-| 國語原句無註記，固定 Kokoro 命令漏念數字或英數識別碼 |    2 | `utt_b12_01`、`utt_s01_01`                                                                                                                                                                         | 登錄命令現在可加數字規則，但必要詞須與原句的阿拉伯數字相同，同時亦有同音字誤聽，仍未達標。見 [DEV-10 紀錄](#voice-e2e-86-run-001-dev-10-登錄-g01-錄音與門牌數字規則) |
+| 原因                                                 | 段數 | 輪次                                                                                                                                                                                               | 補齊前的條件                                                                                                                                                                              |
+| ---------------------------------------------------- | ---: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 原句只有測試說明，沒有乘客台詞                       |    3 | `utt_b03_03`、`utt_h12_01`、`utt_m08_02`                                                                                                                                                           | 先寫出乘客要說的句子。M08 另需台語錄音                                                                                                                                                    |
+| 國語原句夾有註記，且沒有單一台詞                     |    3 | `utt_c06_01`、`utt_h10_02`、`utt_s03_01`                                                                                                                                                           | 直接合成會念出註記。C06 第一輪須另定旁人或電視聲源，H10 第二輪與 S03 屬受控回撥號碼與受控輸入。B05 兩輪與 G03 已由 [DEV-13](#voice-e2e-86-run-001-dev-13-分開-b05-與-g03-的場次) 分段登錄 |
+| 國語原句夾有註記，台詞已核對，合成後聽錯             |    4 | `utt_b06_02`、`utt_c10_02`、`utt_m02_01`、`utt_g09_01`                                                                                                                                             | 見[逐段結果](#沒有登錄的-6-段)                                                                                                                                                            |
+| 國語原句夾有註記，台詞已核對，屬回撥情境             |    1 | `utt_h10_01`                                                                                                                                                                                       | H10 回撥另列，素材庫不登錄。文字供 H11 觸發語音使用                                                                                                                                       |
+| 台語或國台混語，且原句夾有註記或括號補充             |   10 | `utt_h01_02`、`utt_m02_02`、`utt_m03_02`、`utt_m04_01`、`utt_m04_02`、`utt_m07_01`、`utt_m07_02`、`utt_m07_03`、`utt_m08_01`、`utt_g10_01`                                                         | 先定出乾淨腳本，再取得真人語料。國語 TTS 不能代替                                                                                                                                         |
+| 台語或國台混語，原句沒有註記                         |    3 | `utt_m01_01`、`utt_m03_01`、`utt_m06_01`                                                                                                                                                           | 真人語料。國語 TTS 不能代替                                                                                                                                                               |
+| 國語原句沒有註記，但合成後聽成同音的其他字詞         |    7 | `utt_l02_01`、`utt_l03_02`、`utt_l04_01`、`utt_l04_02`、`utt_l04_03`、`utt_l09_01`、`utt_l09_02`                                                                                                   | 由 Supervisor 決定改寫原句，或改用能判定同音字的驗收方式。見[逐句結果](#沒有登錄的七段)                                                                                                   |
+| 國語原句無註記，DEV-3 合成後因同音字或近音未達標     |   14 | `utt_b07_01`、`utt_b08_01`、`utt_b09_02`、`utt_b10_01`、`utt_b11_01`、`utt_b11_02`、`utt_c08_01`、`utt_c10_01`、`utt_h02_01`、`utt_g02_01`、`utt_g02_02`、`utt_g06_01`、`utt_g07_01`、`utt_s04_01` | 已試人聲皆未達雙辨識各 8/11（`c08_01` 試完 100 個人聲）；待決定改用真人語料或另定判準。見[DEV-3 紀錄](#voice-e2e-86-run-001-dev-3-補齊未註記合成國語與共用-wav-修正)                      |
+| 國語原句無註記，固定 Kokoro 命令漏念數字或英數識別碼 |    2 | `utt_b12_01`、`utt_s01_01`                                                                                                                                                                         | 登錄命令現在可加數字規則，但必要詞須與原句的阿拉伯數字相同，同時亦有同音字誤聽，仍未達標。見 [DEV-10 紀錄](#voice-e2e-86-run-001-dev-10-登錄-g01-錄音與門牌數字規則)                      |
 
 ### VOICE-E2E-86-RUN-001-DEV 語音量測、補齊結果與接回位置
 
@@ -919,6 +929,14 @@ DEV-5 試過 27 個人聲，「地點」都被寫成「的點」。原因是模�
 | 獨立審查、同版本 CI 與合併 | 由 PR 流程進行                                                                     | 結果以 PR 與看板為準                                                                                     |
 
 逐位置文字、指令、版本、退出碼與雜湊在主工作區的 `.local/voice-e2e-86-run-001-dev-12/20261229/`。
+
+### VOICE-E2E-86-RUN-001-DEV-13 分開 B05 與 G03 的場次
+
+基準為 `491d3bdcf1b2387a407115f05afccf084a07f8f1`。B05 有三個場次，G03 有主句與另測，各是一通電話。本卡登錄六段錄音，`executeCase` 與 `createCallSource` 新增 `scenario` 參數，用來選定其中一通。錄音雜湊、放行條件、反例、仍缺的觀測與驗收對照都在[場次說明](./scenario-segments.md)。
+
+- 缺件由 36 案 50 段改為 34 案 47 段。另外兩案的語音已齊備，但未指定場次時停在 `scenario_required`。可直接訂閱的仍是 50 案。
+- 等待提案的步驟多比對 `effect`。確認語音另要求 `currentPlayback` 快照的 `readbackHeard` 為 `true`。指定場次的來源另送 `caller_clip_played` 與 `offer_withdrawn`，分別表示 UA 已播完一段、讀回的提案在提出確認前失效，兩者都不改變通話狀態。
+- 指定場次時，結果多一個 `scenario` 欄位，並列出該場次所有沒有觀測到的事件。其他案例的結果不變。
 
 ### VOICE-E2E-SCENARIO-001-DEV-12 素材補齊與接回位置
 

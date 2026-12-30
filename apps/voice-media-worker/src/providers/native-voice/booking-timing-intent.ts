@@ -31,10 +31,10 @@ export const TIMING_MODE_MISMATCH_CLARIFICATION_ACTION =
 export const TIMING_MODE_MISMATCH_ESCALATION_ACTION =
   "同一通已澄清三次仍未確認出發時間，請來電者說出確切日期與時間，或提供轉接真人客服；仍不得以 on_demand 呼叫 prepare_booking。";
 
-const TIMING_MODE_MISMATCH_ERROR_MESSAGE =
+export const TIMING_MODE_MISMATCH_ERROR_MESSAGE =
   "Caller mentioned a reservation or future time clue, which requires clarification before timing.mode=on_demand. Do not create an on-demand proposal and do not retry prepare_booking with on_demand before the caller explicitly confirms they want a car right now. Ask the caller once whether they want a car right now or a scheduled reservation at a specific date and time.";
 
-const TIMING_MODE_MISMATCH_ESCALATION_ERROR_MESSAGE =
+export const TIMING_MODE_MISMATCH_ESCALATION_ERROR_MESSAGE =
   "Caller timing has been clarified three times without an explicit request to depart right now. Do not call prepare_booking with timing.mode=on_demand. Ask the caller to state a specific date and time, or offer to transfer to a human agent (request_handoff).";
 
 const MAX_UTTERANCE_BUFFER_CHARS = 4096;

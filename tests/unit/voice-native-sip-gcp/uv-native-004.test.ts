@@ -1297,6 +1297,79 @@ function geminiAudio(socket: FixtureGeminiSocket, samples: number[]) {
   });
 }
 
+const CALLER_SPEECH_ULAW = pcm16ToMuLaw(
+  Int16Array.from({ length: 160 }, (_, i) => (i % 2 === 0 ? 4_000 : -4_000)),
+);
+
+function unlockImmediateBooking(
+  session: ReturnType<typeof createGeminiSession>["session"],
+  socket: FixtureGeminiSocket,
+  events: NativeVoiceDuplexEvent[],
+  args: object,
+  prefix: string,
+) {
+  const beforeProposals = events.filter(
+    (event) => event.kind === "tool_proposal",
+  ).length;
+  const beforeErrors = events.filter((event) => event.kind === "error").length;
+  socket.message({
+    toolCall: {
+      functionCalls: [{ id: `${prefix}-ask`, name: "prepare_booking", args }],
+    },
+  });
+  expect(events.filter((event) => event.kind === "tool_proposal")).toHaveLength(
+    beforeProposals,
+  );
+  expect(events.filter((event) => event.kind === "error")).toHaveLength(
+    beforeErrors,
+  );
+  expect(socket.sent.at(-1)).toMatchObject({
+    toolResponse: {
+      functionResponses: [
+        {
+          id: `${prefix}-ask`,
+          name: "prepare_booking",
+          response: {
+            tool: "prepare_booking",
+            outcome: "needs_input",
+            data: { reason: "timing_mode_mismatch" },
+          },
+        },
+      ],
+    },
+  });
+
+  geminiAudio(socket, [150, 150, 150]);
+  socket.message({
+    toolCall: {
+      functionCalls: [
+        { id: `${prefix}-no-caller`, name: "prepare_booking", args },
+      ],
+    },
+  });
+  expect(events.filter((event) => event.kind === "tool_proposal")).toHaveLength(
+    beforeProposals,
+  );
+  expect(socket.sent.at(-1)).toMatchObject({
+    toolResponse: {
+      functionResponses: [
+        {
+          id: `${prefix}-no-caller`,
+          name: "prepare_booking",
+          response: {
+            tool: "prepare_booking",
+            outcome: "needs_input",
+            data: { reason: "timing_mode_mismatch" },
+          },
+        },
+      ],
+    },
+  });
+
+  geminiAudio(socket, [150, 150, 150]);
+  session.sendAudioFrame(CALLER_SPEECH_ULAW);
+}
+
 describe("UV-NATIVE-004 Gemini Live BidiGenerateContent replay", () => {
   it("waits for provider setup, bridges both sample rates, and tracks the exact turn", async () => {
     const { session, sockets, events } = createGeminiSession();
@@ -1380,6 +1453,20 @@ describe("UV-NATIVE-004 Gemini Live BidiGenerateContent replay", () => {
       socket.message({ setupComplete: {} });
       await ready;
 
+      const onDemandArgs = {
+        pickup_location_ref: "loc-1",
+        dropoff_location_ref: "loc-2",
+        timing: { mode: "on_demand" },
+        passenger_count: 1,
+      };
+      unlockImmediateBooking(
+        session,
+        socket,
+        events,
+        onDemandArgs,
+        "eligibility",
+      );
+
       const call = {
         id: "readback-1",
         name: "present_confirmation",
@@ -1394,12 +1481,7 @@ describe("UV-NATIVE-004 Gemini Live BidiGenerateContent replay", () => {
             {
               id: "eligibility-1",
               name: "prepare_booking",
-              args: {
-                pickup_location_ref: "loc-1",
-                dropoff_location_ref: "loc-2",
-                timing: { mode: "on_demand" },
-                passenger_count: 1,
-              },
+              args: onDemandArgs,
             },
           ],
         },
@@ -1474,18 +1556,26 @@ describe("UV-NATIVE-004 Gemini Live BidiGenerateContent replay", () => {
       fresh.message({ setupComplete: {} });
       await reconnected;
       expect(events).toContainEqual({ kind: "reconnected", attempt: 1 });
+      const onDemandArgs = {
+        pickup_location_ref: "loc-1",
+        dropoff_location_ref: "loc-2",
+        timing: { mode: "on_demand" },
+        passenger_count: 1,
+      };
+      unlockImmediateBooking(
+        session,
+        fresh,
+        events,
+        onDemandArgs,
+        "eligibility",
+      );
       fresh.message({
         toolCall: {
           functionCalls: [
             {
               id: "eligibility-1",
               name: "prepare_booking",
-              args: {
-                pickup_location_ref: "loc-1",
-                dropoff_location_ref: "loc-2",
-                timing: { mode: "on_demand" },
-                passenger_count: 1,
-              },
+              args: onDemandArgs,
             },
           ],
         },
@@ -1507,12 +1597,21 @@ describe("UV-NATIVE-004 Gemini Live BidiGenerateContent replay", () => {
       });
       geminiAudio(fresh, [800, 800, 800]);
       const output = events.filter((event) => event.kind === "audio_output");
-      expect(output).toHaveLength(2);
-      expect(output[1]).toMatchObject({
-        sequence: 2,
+      expect(output).toHaveLength(4);
+      expect(output.at(-1)).toMatchObject({
+        sequence: 4,
         audio: pcm16ToMuLaw(Int16Array.of(800)),
       });
-      expect(output[1]?.responseId).not.toBe(old.responseId);
+      expect(output.at(-1)?.responseId).not.toBe(old.responseId);
+      for (const staleSample of [200, 300, 500]) {
+        expect(
+          output.some((chunk) =>
+            Buffer.from(chunk.audio).equals(
+              Buffer.from(pcm16ToMuLaw(Int16Array.of(staleSample))),
+            ),
+          ),
+        ).toBe(false);
+      }
     } finally {
       session.terminate();
     }
@@ -2098,6 +2197,7 @@ function makeGeminiCollectorRunner(
       const fault = config.faultForContext?.(context) ?? "none";
       const revoke = new AbortController();
       let connectionCount = 0;
+      const sessionRef: { current?: GeminiLiveDuplexSession } = {};
 
       const sendJsonBuffer = (socket: OfflineHostedSocket, payload: object) => {
         const bytes = new TextEncoder().encode(JSON.stringify(payload));
@@ -2113,6 +2213,9 @@ function makeGeminiCollectorRunner(
         private readonly connIndex = ++connectionCount;
         private bargeInAudioSent = false;
         private bargeInInterrupted = false;
+        private scenarioPendingTurn = false;
+        private timingClarificationAsked = false;
+        private timingClarificationAnswered = false;
 
         constructor(
           url: string,
@@ -2159,6 +2262,39 @@ function makeGeminiCollectorRunner(
               audioStreamEnd?: boolean;
             };
             if (rt.audio) {
+              if (
+                this.timingClarificationAsked &&
+                !this.timingClarificationAnswered
+              ) {
+                this.timingClarificationAnswered = true;
+                queueMicrotask(() => {
+                  sendJsonBuffer(this, {
+                    toolCall: {
+                      functionCalls: [
+                        {
+                          id: "elig-1",
+                          name: "prepare_booking",
+                          args: {
+                            pickup_location_ref: "loc-1",
+                            dropoff_location_ref: "loc-2",
+                            timing: { mode: "on_demand" },
+                            passenger_count: 1,
+                          },
+                        },
+                      ],
+                    },
+                  });
+                  sendJsonBuffer(this, {
+                    usageMetadata: {
+                      totalTokenCount: 165,
+                      promptTokenCount: 110,
+                      candidatesTokenCount: 55,
+                    },
+                    serverContent: { turnComplete: true },
+                  });
+                });
+                return;
+              }
               if (
                 context.phase === "scenario" &&
                 this.connIndex === 1 &&
@@ -2301,6 +2437,7 @@ function makeGeminiCollectorRunner(
                   const landmark =
                     config.landmarkByScenario?.[context.scenarioId] ??
                     "台北車站";
+                  this.scenarioPendingTurn = true;
                   sendJsonBuffer(this, {
                     serverContent: {
                       modelTurn: {
@@ -2321,7 +2458,7 @@ function makeGeminiCollectorRunner(
                           },
                         },
                         {
-                          id: "elig-1",
+                          id: "elig-ask",
                           name: "prepare_booking",
                           args: {
                             pickup_location_ref: "loc-1",
@@ -2338,15 +2475,40 @@ function makeGeminiCollectorRunner(
                       ],
                     },
                   });
-                  sendJsonBuffer(this, {
-                    usageMetadata: {
-                      totalTokenCount: 165,
-                      promptTokenCount: 110,
-                      candidatesTokenCount: 55,
-                    },
-                    serverContent: { turnComplete: true },
-                  });
                 }
+              });
+            }
+            return;
+          }
+          if ("toolResponse" in frame && this.scenarioPendingTurn) {
+            const responses = (
+              frame.toolResponse as {
+                functionResponses?: Array<{
+                  id?: string;
+                  response?: {
+                    outcome?: string;
+                    data?: { reason?: string };
+                  };
+                }>;
+              }
+            ).functionResponses;
+            const askReply = responses?.find((r) => r.id === "elig-ask");
+            if (
+              askReply &&
+              !this.timingClarificationAsked &&
+              askReply.response?.outcome === "needs_input" &&
+              askReply.response?.data?.reason === "timing_mode_mismatch"
+            ) {
+              this.timingClarificationAsked = true;
+              queueMicrotask(() => {
+                sendJsonBuffer(this, {
+                  serverContent: {
+                    modelTurn: {
+                      parts: [audioPart([120, 120, 120])],
+                    },
+                  },
+                });
+                sessionRef.current?.sendAudioFrame(CALLER_SPEECH_ULAW);
               });
             }
           }
@@ -2362,12 +2524,14 @@ function makeGeminiCollectorRunner(
         },
         SocketClass,
       );
-      return new GeminiLiveDuplexSession(factory, {
+      const session = new GeminiLiveDuplexSession(factory, {
         url: endpoint,
         headers: OFFLINE_HEADERS,
         model: fullVertexModel,
         voice: "Aoede",
       });
+      sessionRef.current = session;
+      return session;
     },
   };
 }

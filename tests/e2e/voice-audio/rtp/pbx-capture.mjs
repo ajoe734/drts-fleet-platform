@@ -80,7 +80,17 @@ export function readUdpDatagrams(bytes) {
  * later are counted, never analyzed. One that only arrived late, after a packet
  * that follows it, still belongs to the call.
  */
-export function readCall(bytes, callerSlot) {
+export function readCall(bytes, callerSlot, node) {
+  // The existing slot-only path stays pinned to the original PBX.
+  if (node !== undefined) {
+    requireValue(
+      (node === "primary" && callerSlot === 0) ||
+        (node === "standby" && callerSlot === 1),
+      "wrong_pbx_slot",
+    );
+  }
+  const pbxSip = node === "standby" ? 15080 : PBX_SIP_PORT;
+  const firstRtp = node === "standby" ? 16020 : 16010;
   const { sip: sipPort, rtp } = loopbackCallerPorts(
     callerSlot === undefined ? 0 : callerSlot,
   );
@@ -89,7 +99,12 @@ export function readCall(bytes, callerSlot) {
   const media = [];
   for (const datagram of datagrams) {
     const ports = [datagram.from, datagram.to];
-    if (ports.includes(PBX_SIP_PORT) || ports.includes(sipPort)) {
+    if (ports.includes(pbxSip) || ports.includes(sipPort)) {
+      if (node)
+        requireValue(
+          ports.includes(pbxSip) && ports.includes(sipPort),
+          "wrong_sip_source",
+        );
       signalling.push({ ...datagram, sip: parseSipMessage(datagram.payload) });
     } else {
       media.push(datagram);
@@ -100,9 +115,7 @@ export function readCall(bytes, callerSlot) {
 
   let position = 0;
   function step(name, fromUa, matches) {
-    const [from, to] = fromUa
-      ? [sipPort, PBX_SIP_PORT]
-      : [PBX_SIP_PORT, sipPort];
+    const [from, to] = fromUa ? [sipPort, pbxSip] : [pbxSip, sipPort];
     for (; position < signalling.length; position += 1) {
       const message = signalling[position];
       if (
@@ -125,13 +138,38 @@ export function readCall(bytes, callerSlot) {
   const bye = step("bye", true, request("BYE"));
   const byeOk = step("bye_ok", false, accepted("BYE"));
 
+  if (node) {
+    const cseq = invite.sip.headers.cseq;
+    requireValue(
+      /^\d+ INVITE$/u.test(cseq) &&
+        answer.sip.headers.cseq === cseq &&
+        ack.sip.headers.cseq === cseq.replace("INVITE", "ACK") &&
+        /^\d+ BYE$/u.test(bye.sip.headers.cseq) &&
+        byeOk.sip.headers.cseq === bye.sip.headers.cseq &&
+        signalling.filter(
+          ({ sip }) => !(sip.statusCode >= 100 && sip.statusCode < 200),
+        ).length === 5,
+      "unexpected_sip_transaction",
+    );
+    for (const message of [invite, answer]) {
+      const addresses = message.sip.body
+        .split(/\r?\n/u)
+        .filter((line) => line.startsWith("c="));
+      requireValue(
+        addresses.length > 0 &&
+          addresses.every((line) => line === "c=IN IP4 127.0.0.1"),
+        "wrong_sdp_source",
+      );
+    }
+    requireValue(Boolean(invite.sip.headers["call-id"]), "missing_call_id");
+  }
   const uaPort = extractSdpRtpTarget(invite.sip.body)?.port;
   const pbxPort = extractSdpRtpTarget(answer.sip.body)?.port;
   requireValue(uaPort && pbxPort && uaPort !== pbxPort, "missing_sdp_audio");
   if (callerSlot !== undefined) {
     requireValue(uaPort === rtp, "wrong_caller_rtp_port");
     requireValue(
-      pbxPort >= 16010 && pbxPort <= 16018 && pbxPort % 2 === 0,
+      pbxPort >= firstRtp && pbxPort <= firstRtp + 8 && pbxPort % 2 === 0,
       "wrong_pbx_rtp_port",
     );
   }
@@ -158,6 +196,7 @@ export function readCall(bytes, callerSlot) {
     const { sequenceNumber } = packet;
     const ahead = (sequenceNumber - latest[direction]) & 0xffff;
     const follows = latest[direction] === undefined || ahead < 0x8000;
+    if (node) requireValue(atUs <= byeOk.atUs, "rtp_after_bye_ok");
     if (follows && atUs >= bye.atUs) {
       afterBye += 1;
       continue;

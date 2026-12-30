@@ -1582,6 +1582,31 @@ export class VoiceBookingRepository {
     return row ? mapConfirmationRow(row) : null;
   }
 
+  // Read the last slot first. A later presentation, even one without an
+  // answer, supersedes the caller's earlier decision. Called under the
+  // session lock shared with present, respond and proposal replacement.
+  async findDeclinedBooking(
+    session: VoiceSessionRecord,
+    tx: VoiceQueryExecutor,
+  ): Promise<VoiceProposalRecord | null> {
+    const { rows } = await tx.query(
+      `SELECT p.* FROM (
+         SELECT * FROM voice.confirmation
+         WHERE voice_session_id = $1 ORDER BY created_at DESC LIMIT 1
+       ) c
+       JOIN voice.proposal p ON p.proposal_id = c.proposal_id
+         AND p.voice_session_id = c.voice_session_id AND p.intent_id = c.intent_id
+         AND p.effect = c.action AND p.confirmation_purpose = c.confirmation_purpose
+         AND p.payload_hash = c.snapshot_hash
+       WHERE c.lease_epoch = $2 AND c.state = 'invalidated'
+         AND c.decision IN ('reject', 'correct') AND c.armed_after_playback_seq IS NOT NULL
+         AND c.confirmed_at IS NULL AND c.consumed_command_id IS NULL
+         AND p.effect = 'create_booking' AND p.confirmation_purpose = 'create_booking'`,
+      [session.voiceSessionId, session.leaseEpoch],
+    );
+    return rows[0] ? mapProposalRow(rows[0]) : null;
+  }
+
   async upsertCallResourceLink(
     input: {
       voiceSessionId: string;

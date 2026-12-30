@@ -29,6 +29,10 @@ const { playbackAssets } = await validateCorpus(manifest, {
   assetRoot: new URL("../../../fixtures/voice-audio-e2e/", import.meta.url),
 });
 const realPlaybackIndex = indexPlaybackAssets(playbackAssets);
+const CALLS = {
+  "VA-B05": ["inside_free_window", "late_cancel_brand_b", "waiver"],
+  "VA-G03": ["not_entrance", "separate_rear_entrance_case"],
+};
 
 // ---------------------------------------------------------------------------
 // Compiler: read-only load of the real 86 cases, honest gap reporting.
@@ -49,6 +53,15 @@ test("compiles all 86 canonical cases without throwing and without inventing med
       assert.ok(plan.gaps.length > 0, plan.case_id);
     } else {
       assert.deepEqual(plan.gaps, [], plan.case_id);
+    }
+    // Two cases describe more than one call. Neither may pick one by itself.
+    if (Object.hasOwn(CALLS, plan.case_id)) {
+      assert.deepEqual(plan.gaps, [
+        { reason: "scenario_required", scenarios: CALLS[plan.case_id] },
+      ]);
+      assert.deepEqual(plan.media_plan, []);
+      assert.ok(plan.steps.every(({ media }) => media === null));
+      continue;
     }
     const missing = [];
     for (const step of plan.steps) {
@@ -197,7 +210,6 @@ for (const [caseId, gaps, ...turns] of [
   ["VA-B10", { utt_b10_01: 1 }, "utt_b10_02"],
   // Reviewed lines of scripts that also hold a stage cue. The other turns are
   // two lines in one, background sound, Taiwanese or not yet understandable.
-  ["VA-B05", { utt_b05_01: 1, utt_b05_02: 2 }, "utt_b05_03"],
   ["VA-C06", { utt_c06_01: 1 }, "utt_c06_02"],
   ["VA-C10", { utt_c10_01: 2, utt_c10_02: 3 }, "utt_c10_03"],
   ["VA-H01", { utt_h01_02: 2 }, "utt_h01_01"],
@@ -222,6 +234,43 @@ for (const [caseId, gaps, ...turns] of [
     );
   });
 }
+
+test("each of the 86 cases has a plan per call, and only two cases have more", () => {
+  const runs = compileAllCases(realPlaybackIndex).flatMap(({ case_id }) =>
+    (CALLS[case_id] ?? [undefined]).map((scenario) =>
+      compileCase(case_id, realPlaybackIndex, { scenario }),
+    ),
+  );
+  assert.equal(runs.length, 89);
+  assert.equal(runs.filter(({ gaps }) => gaps.length === 0).length, 55);
+  for (const plan of runs) {
+    // The other 84 plans are what they were, without any field about calls.
+    const calls = Object.hasOwn(CALLS, plan.case_id);
+    assert.equal(Object.hasOwn(plan, "scenario"), calls, plan.case_id);
+    for (const step of plan.steps)
+      for (const key of ["role", "release"])
+        assert.equal(
+          Object.hasOwn(step, key),
+          calls && step.kind === "caller_audio",
+          plan.case_id,
+        );
+  }
+});
+
+test("expected results of a case never change the plan of one of its calls", () => {
+  for (const [caseId, scenarios] of Object.entries(CALLS))
+    for (const scenario of scenarios) {
+      const row = structuredClone(fixtureFor(caseId));
+      const inputs = row.reproducible_inputs;
+      inputs.expected_tools = ["a_totally_different_tool"];
+      inputs.allowed_error_codes = ["unexpected_error"];
+      inputs.expected_proposal_effects = ["create_booking"];
+      assert.deepEqual(
+        compileCasePlan(row, realPlaybackIndex, { scenario }),
+        compileCase(caseId, realPlaybackIndex, { scenario }),
+      );
+    }
+});
 
 test("a case without corpus speech reports every caller turn as a real gap", () => {
   const plan = compileCase("VA-M07", realPlaybackIndex);
