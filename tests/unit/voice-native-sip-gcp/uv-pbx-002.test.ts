@@ -22996,6 +22996,9 @@ describe("paired carrier media start phase", () => {
       const pbx = scriptedPbx();
       const { script } = pbx;
       const isGone = pbxHas === "next_caller" || pbxHas === "nobody";
+      // PBX confirms the next caller, so the news about him begins his call.
+      const isNextServed =
+        asks === "later_start_untimed" && pbxHas === "next_caller";
       const handOver = () => {
         if (pbxHas === "next_caller") pbx.held.set("chan-1", second.channel);
         if (pbxHas === "nobody") pbx.held.delete("chan-1");
@@ -23109,8 +23112,9 @@ describe("paired carrier media start phase", () => {
         await pause();
         expect(isCurrent()).toBe(!isGone);
         expect(f.native.bridge.get("session-1") !== undefined).toBe(!isGone);
-        expect(f.gateway.controller.activeCarrierCalls).toBe(isGone ? 0 : 1);
-        expect(f.bridgeMembers.size).toBe(isGone ? 0 : 1);
+        const live = isGone && !isNextServed ? 0 : 1;
+        expect(f.gateway.controller.activeCarrierCalls).toBe(live);
+        expect(f.bridgeMembers.size).toBe(live);
         expect(f.endedEvents).toHaveLength(isGone ? 1 : 0);
         expect(deletesOf(f, "em-1")).toBe(isGone ? 1 : 0);
         expect(deletesOf(f, "chan-1")).toBe(0);
@@ -32803,4 +32807,608 @@ describe("paired carrier media start phase", () => {
       }
     },
   );
+
+  // Codex2 reopen on f3e4b521a1: PBX's own times tell who can be this caller, and whose end it told
+  const later = (time: string, ms: number) =>
+    new Date(Date.parse(time) + ms).toISOString();
+  type Inbound = ReturnType<
+    ReturnType<typeof createReusedEmHttpFixture>["makeInbound"]
+  >;
+  /** `inbound` as PBX sent it at `startedAt`, for a channel it had created
+   * `age` ms before. */
+  const enteredAt = (inbound: Inbound, startedAt: string, age: number) => ({
+    ...inbound,
+    timestamp: startedAt,
+    channel: { ...inbound.channel, creationtime: later(startedAt, -age) },
+  });
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (
+        [
+          "he is admitted",
+          "he is refused",
+          "PBX tells the StasisStart of the next one",
+          "PBX tells the StasisStart of the next one, then his StasisEnd",
+          "PBX tells his StasisEnd",
+          "PBX tells his ChannelHangupRequest",
+          "PBX tells his ChannelDestroyed",
+        ] as const
+      ).map((then) => ({ paired, then })),
+    ),
+  )(
+    "does nothing for a caller whose id PBX gave to one of his name before it was asked about him, and serves that one (paired=$paired, then $then)",
+    async ({ paired, then }) => {
+      const run = async (times: {
+        first: boolean;
+        end: boolean;
+        next: boolean;
+      }) => {
+        const pbx = pbxHolds();
+        const admission = deferredWithReject<void>();
+        let admissions = 0;
+        const f = patient(
+          createReusedEmHttpFixture({
+            paired,
+            ...pbx.options,
+            beforeAdmit: () =>
+              ++admissions === 1 ? admission.promise : undefined,
+            sessionOf: () => `session-${admissions}`,
+          }),
+        );
+        try {
+          const startedAt = later(new Date().toISOString(), -3_000);
+          const first = enteredAt(f.makeInbound("chan-1"), startedAt, 20);
+          const next = enteredAt(
+            f.makeInbound("chan-1"),
+            later(startedAt, 110),
+            10,
+          );
+          expect(next.channel.name).toBe(first.channel.name);
+          const tellNext = () =>
+            f.fireAri({ ...next, channel: timedOrNot(next.channel, times.next) });
+          pbx.held.set("chan-1", first.channel);
+          await f.fireAri({
+            ...first,
+            channel: timedOrNot(first.channel, times.first),
+          });
+          expect(f.requests).toEqual([]);
+          pbx.held.set("chan-1", next.channel);
+          const isNextTold = then.includes("the next one");
+          if (isNextTold) await tellNext();
+          const told = toldEnds.find((type) => then.includes(type));
+          if (told)
+            await f.fireAri({
+              type: told,
+              application: "drts-voice",
+              channel: {
+                ...timedOrNot(first.channel, times.end),
+                state: "Down",
+              },
+              cause: 16,
+              asterisk_id: "node-1",
+              timestamp: later(startedAt, 50),
+            });
+          if (then === "he is refused") admission.reject(new Error("refused"));
+          else admission.resolve();
+          await pause();
+          if (!isNextTold) {
+            expect(doneFor(f)).toEqual({
+              answers: 0,
+              media: 0,
+              hangups: 0,
+              active: 0,
+              bridges: 0,
+            });
+            await tellNext();
+          }
+          await connect(f, pbx, 1, "session-2");
+          const served = { admissions, ...doneFor(f) };
+          const isHeld = pbx.held.get("chan-1") === next.channel;
+          await f.fireAri({
+            type: "StasisEnd",
+            application: "drts-voice",
+            channel: timedOrNot(next.channel, times.next),
+            asterisk_id: "node-1",
+            timestamp: f.nextIso(1),
+          });
+          await settled(f);
+          return { ...served, isHeld, left: [...pbx.held.keys()] };
+        } finally {
+          f.cleanup();
+        }
+      };
+      const cases = eitherTime.flatMap((first) =>
+        eitherTime.flatMap((end) =>
+          eitherTime.map((next) => ({ first, end, next })),
+        ),
+      );
+      expect(await Promise.all(cases.map(run))).toEqual(
+        cases.map(() => ({
+          admissions: 2,
+          answers: 1,
+          media: 1,
+          hangups: 0,
+          active: 1,
+          bridges: 1,
+          isHeld: true,
+          left: [],
+        })),
+      );
+    },
+  );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      (["unknown_peer", "missing_dnis", "worker_draining"] as const).map(
+        (reason) => ({ paired, reason }),
+      ),
+    ),
+  )(
+    "does not hang up the next one of his name in place of a refused caller without a creation time (paired=$paired, $reason)",
+    async ({ paired, reason }) => {
+      const pbx = pbxHolds();
+      const f = createReusedEmHttpFixture({ paired, ...pbx.options });
+      try {
+        const startedAt = later(new Date().toISOString(), -3_000);
+        const first = enteredAt(f.makeInbound("chan-1"), startedAt, 20);
+        if (reason === "unknown_peer")
+          first.channel.name = "PJSIP/other-trunk-00000009";
+        if (reason === "missing_dnis") first.args = ["", ""];
+        if (reason === "worker_draining") f.gateway.controller.beginDrain();
+        // An event about his id, so PBX is asked before he is hung up.
+        await f.fireAri({
+          type: "StasisEnd",
+          application: "drts-voice",
+          channel: timedOrNot(first.channel, false),
+          asterisk_id: "node-1",
+          timestamp: later(startedAt, 50),
+        });
+        const next = {
+          ...first.channel,
+          creationtime: later(startedAt, 100),
+        };
+        pbx.held.set("chan-1", next);
+        await f.fireAri({ ...first, channel: timedOrNot(first.channel, false) });
+        await pause();
+        expect(f.rejectedEvents).toEqual([
+          expect.objectContaining({ channelId: "chan-1" }),
+        ]);
+        expect(deletesOf(f, "chan-1")).toBe(0);
+        expect(pbx.held.get("chan-1")).toBe(next);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  /** Ends that PBX sent before this caller entered Stasis. `own`: with his
+   * creation time, so that was an earlier stay of his. */
+  const earlierEnds = toldEnds.flatMap((type) => [
+    { type, sent: "before he was created" as const },
+    // PBX destroys him only once.
+    ...(type === "ChannelDestroyed"
+      ? []
+      : [{ type, sent: "before he entered Stasis again" as const }]),
+  ]);
+  const earlierEnd = (
+    { channel, timestamp }: Inbound,
+    { type, sent }: (typeof earlierEnds)[number],
+    isTimed: boolean,
+  ) => {
+    const isOwn = sent === "before he entered Stasis again";
+    const createdAt = channel.creationtime!;
+    return {
+      type,
+      application: "drts-voice",
+      channel: {
+        ...timedOrNot(
+          {
+            ...channel,
+            creationtime: isOwn ? createdAt : later(createdAt, -2_000),
+          },
+          isTimed,
+        ),
+        state: "Down",
+      },
+      cause: 16,
+      asterisk_id: "node-1",
+      timestamp: isOwn ? later(timestamp, -1) : later(createdAt, -1_000),
+    };
+  };
+
+  it.each(
+    earlierEnds.flatMap((end) =>
+      [0, 4, 12, 19].map((offset) => ({ ...end, offset })),
+    ),
+  )(
+    "asks for the media of a caller once although PBX tells an end that it sent $sent while the paired start waits ($type, $offset ms into the period)",
+    async ({ type, sent, offset }) => {
+      const run = async (times: (typeof allTimes)[number]) => {
+        vi.useFakeTimers({
+          now: Date.parse("2026-12-30T00:00:00.000Z") + offset,
+          toFake: ["Date", "setTimeout", "clearTimeout"],
+        });
+        const pbx = pbxHolds();
+        const f = createReusedEmHttpFixture({ paired: true, ...pbx.options });
+        try {
+          const inbound = enteredAt(f.makeInbound("chan-1"), f.nextIso(1), 20);
+          pbx.held.set("chan-1", timedOrNot(inbound.channel, times.answer));
+          await f.fireAri({
+            ...inbound,
+            channel: timedOrNot(inbound.channel, times.start),
+          });
+          await vi.advanceTimersByTimeAsync(3);
+          expect(vi.getTimerCount()).toBeGreaterThan(0);
+          const waiting = doneFor(f);
+          await f.fireAri(earlierEnd(inbound, { type, sent }, times.end));
+          await vi.advanceTimersByTimeAsync(30);
+          await flushAsync();
+          return { waiting: waiting.media, ...doneFor(f) };
+        } finally {
+          f.cleanup();
+          vi.useRealTimers();
+        }
+      };
+      for (const times of allTimes)
+        expect([times, await run(times)]).toEqual([
+          times,
+          {
+            waiting: 0,
+            answers: 1,
+            media: 1,
+            hangups: 0,
+            active: 1,
+            bridges: 1,
+          },
+        ]);
+    },
+  );
+
+  it.each(
+    ([true, false] as const).flatMap((paired) =>
+      earlierEnds.flatMap((end) =>
+        (
+          [
+            "he is admitted",
+            "PBX is asked for media",
+            "PBX answered that",
+            "his media is bridged",
+            "he is served",
+          ] as const
+        ).map((when) => ({ paired, ...end, when })),
+      ),
+    ),
+  )(
+    "serves a caller although PBX tells an end that it sent $sent, until it tells his own (paired=$paired, $type while $when)",
+    async ({ paired, type, sent, when }) => {
+      const run = async (times: (typeof allTimes)[number]) => {
+        const pbx = pbxHolds();
+        const admission = deferred<void>();
+        const f = patient(
+          createReusedEmHttpFixture({
+            paired,
+            ...pbx.options,
+            beforeAdmit: () => admission.promise,
+          }),
+        );
+        try {
+          const inbound = enteredAt(f.makeInbound("chan-1"), f.nextIso(1), 20);
+          const tell = async (at: typeof when) => {
+            if (at === when)
+              await f.fireAri(earlierEnd(inbound, { type, sent }, times.end));
+          };
+          pbx.held.set("chan-1", timedOrNot(inbound.channel, times.answer));
+          await f.fireAri({
+            ...inbound,
+            channel: timedOrNot(inbound.channel, times.start),
+          });
+          await tell("he is admitted");
+          admission.resolve();
+          await f.waitForCreateCount(1);
+          const em1 = emLeg(1, f.getCall1EmTime());
+          pbx.held.set("em-1", em1);
+          await tell("PBX is asked for media");
+          respondEm(f, 1, "em-1", em1.creationtime);
+          await f.waitForMediaSocket(1);
+          await tell("PBX answered that");
+          await f.fireAri(
+            f.makeEmStart("em-1", "conn-em-1", "session-1", em1.creationtime!),
+          );
+          await f.waitForCondition(() => f.mediaAttachedEvents.length === 1);
+          await tell("his media is bridged");
+          f.sendMediaStart(0, "conn-em-1");
+          await f.waitForCondition(
+            () => f.native.bridge.get("session-1") !== undefined,
+          );
+          await tell("he is served");
+          await pause();
+          const served = {
+            isHeard: secondFrameIsSent(f, "session-1"),
+            held: pbx.held.size,
+            ...doneFor(f),
+          };
+          await endLeg(f, timedOrNot(inbound.channel, times.start));
+          const isOver = f.gateway.controller.activeCarrierCalls === 0;
+          await settled(f);
+          return {
+            ...served,
+            isOver,
+            isHungUp: deletesOf(f, "chan-1") === 1 && pbx.held.size === 0,
+          };
+        } finally {
+          f.cleanup();
+        }
+      };
+      expect(await Promise.all(allTimes.map(run))).toEqual(
+        allTimes.map(() => ({
+          isHeard: true,
+          held: 2,
+          answers: 1,
+          media: 1,
+          hangups: 0,
+          active: 1,
+          bridges: 1,
+          isOver: true,
+          isHungUp: true,
+        })),
+      );
+    },
+  );
+
+  /** What PBX publishes when it ended the recording of `captureId` with a
+   * `StasisEnd` sent at `stasisEndAt`: 40 ms from `sampleZeroUtc` on. */
+  const finalCapture = (
+    captureId: string,
+    sampleZeroUtc: string,
+    stasisEndAt: string,
+  ) => {
+    const samples = 320;
+    const pcm = Uint8Array.from(
+      { length: samples * 4 },
+      (_, i) => (17 * i + 3) % 251,
+    );
+    const files: Record<string, string | Uint8Array> = {
+      [captureId]: pcm,
+      [`${captureId}-final`]: JSON.stringify({
+        captureId,
+        carrierChannelId: "chan-1",
+        rateHz: 8_000,
+        sampleZeroUtc,
+        committedSamples: samples,
+        prefixSha256: createHash("sha256").update(pcm).digest("hex"),
+        gapFree: true,
+        terminal: true,
+        terminalCutoff: { carrierEndSample: samples, stasisEndAt },
+      }),
+    };
+    return files;
+  };
+  /** A fixture whose client reads final recordings like the real one. */
+  const recordingFixture = (
+    options: Partial<Parameters<typeof createReusedEmHttpFixture>[0]>,
+  ) => {
+    const stored: Record<string, string | Uint8Array> = {};
+    const reads: string[] = [];
+    const f = patient(
+      createReusedEmHttpFixture({
+        paired: true,
+        withPairedRecordingMethods: true,
+        ...options,
+        handleRequest: (_method, url) => {
+          const name = /^\/ari\/recordings\/stored\/([^/]+)\/file$/.exec(
+            url.pathname,
+          )?.[1];
+          if (!name) return undefined;
+          reads.push(name);
+          const file = stored[name];
+          return Promise.resolve(
+            file === undefined
+              ? Response.json({}, { status: 404 })
+              : new Response(file as BodyInit),
+          );
+        },
+      }),
+    );
+    delete (f.ari as { readFinalPairedRecording?: unknown })
+      .readFinalPairedRecording;
+    const segments: Record<string, unknown>[] = [];
+    f.gateway.on(
+      "call.recording_segment_ready",
+      ({ sessionId, channel, bytes }) =>
+        segments.push({ sessionId, channel, bytes: bytes.byteLength }),
+    );
+    f.gateway.on("call.recording_segment_failed", ({ sessionId, reason }) =>
+      segments.push({ sessionId, reason }),
+    );
+    return { f, stored, reads, segments };
+  };
+  const bothTracks = (sessionId: string) => [
+    { sessionId, channel: "in", bytes: 640 },
+    { sessionId, channel: "out", bytes: 640 },
+  ];
+
+  it.each(
+    (["nothing", "ChannelHangupRequest", "StasisEnd"] as const).flatMap(
+      (before) =>
+        (
+          [
+            "none",
+            "before he was created",
+            "before he entered Stasis again",
+          ] as const
+        ).map((sent) => ({ before, sent })),
+    ),
+  )(
+    "reads the recording of a caller once PBX tells his own StasisEnd (told before: $before, then a StasisEnd sent $sent)",
+    async ({ before, sent }) => {
+      const run = async (times: (typeof allTimes)[number]) => {
+        const pbx = pbxHolds();
+        const { f, stored, reads, segments } = recordingFixture(pbx.options);
+        try {
+          const inbound = enteredAt(f.makeInbound("chan-1"), f.nextIso(1), 20);
+          const { channel } = inbound;
+          pbx.held.set("chan-1", timedOrNot(channel, times.answer));
+          await f.fireAri({
+            ...inbound,
+            channel: timedOrNot(channel, times.start),
+          });
+          await connect(f, pbx, 1, "session-1");
+          await f.gateway.activateAuthorizedRecording("session-1", "token-1");
+          const captureId = f.getArmedCaptureId();
+          expect(captureId).toBeTruthy();
+          const sampleZero = f.nextIso(1);
+          const endedAt = later(sampleZero, 55);
+          Object.assign(stored, finalCapture(captureId, sampleZero, endedAt));
+          const tell = (
+            type: "StasisEnd" | "ChannelHangupRequest",
+            named: AriChannel,
+            timestamp: string,
+          ) =>
+            f.fireAri({
+              type,
+              application: "drts-voice",
+              channel: { ...named, state: "Down" },
+              cause: 16,
+              asterisk_id: "node-1",
+              timestamp,
+            });
+          // Not named as his `StasisStart` did, so it only ends his call.
+          if (before !== "nothing")
+            await tell(
+              before,
+              timedOrNot(channel, before === "StasisEnd" || times.start),
+              later(sampleZero, 40),
+            );
+          if (sent !== "none")
+            await f.fireAri(
+              earlierEnd(inbound, { type: "StasisEnd", sent }, times.end),
+            );
+          await pause();
+          expect({ reads, segments }).toEqual({ reads: [], segments: [] });
+          expect(f.gateway.controller.activeCarrierCalls).toBe(
+            before === "nothing" ? 1 : 0,
+          );
+          await tell("StasisEnd", timedOrNot(channel, times.start), endedAt);
+          await f.waitForCondition(() => segments.length > 0);
+          await settled(f);
+          return { reads: reads.length, segments };
+        } finally {
+          f.cleanup();
+        }
+      };
+      const cases = allTimes.filter(
+        // That one would name him as his `StasisStart` did.
+        ({ start, answer }) => before !== "StasisEnd" || (!start && answer),
+      );
+      expect(await Promise.all(cases.map(run))).toEqual(
+        cases.map(() => ({ reads: 3, segments: bothTracks("session-1") })),
+      );
+    },
+  );
+
+  it.each([true, false])(
+    "reads the recording of each caller who had chan-1 and one name, although the StasisEnd of the first follows the StasisStart of the next (creation times in events: %s)",
+    async (isTimed) => {
+      const pbx = pbxHolds();
+      let admissions = 0;
+      const { f, stored, reads, segments } = recordingFixture({
+        ...pbx.options,
+        beforeAdmit: () => void (admissions += 1),
+        sessionOf: () => `session-${admissions}`,
+      });
+      try {
+        const record = async (inbound: Inbound, n: number) => {
+          pbx.held.set("chan-1", inbound.channel);
+          await f.fireAri({
+            ...inbound,
+            channel: timedOrNot(inbound.channel, isTimed),
+          });
+          await connect(f, pbx, n, `session-${n}`);
+          await f.gateway.activateAuthorizedRecording(
+            `session-${n}`,
+            `token-${n}`,
+          );
+          const captureId = f.getArmedCaptureId();
+          const sampleZero = later(inbound.timestamp, 100);
+          const endedAt = later(sampleZero, 45);
+          Object.assign(stored, finalCapture(captureId, sampleZero, endedAt));
+          return { captureId, endedAt, inbound };
+        };
+        const tell = (
+          type: "StasisEnd" | "ChannelHangupRequest",
+          { inbound, endedAt }: Awaited<ReturnType<typeof record>>,
+        ) =>
+          f.fireAri({
+            type,
+            application: "drts-voice",
+            channel: timedOrNot(inbound.channel, isTimed),
+            cause: 16,
+            asterisk_id: "node-1",
+            timestamp: endedAt,
+          });
+        // Both callers were there before the media that is made for them now.
+        const startedAt = later(new Date().toISOString(), -3_000);
+        const first = await record(
+          enteredAt(f.makeInbound("chan-1"), startedAt, 20),
+          1,
+        );
+        await tell("ChannelHangupRequest", first);
+        await f.waitForCondition(
+          () => f.gateway.controller.activeCarrierCalls === 0,
+        );
+        const second = await record(
+          enteredAt(f.makeInbound("chan-1"), later(first.endedAt, 20), 10),
+          2,
+        );
+        expect(second.captureId).not.toBe(first.captureId);
+        await tell("StasisEnd", first);
+        await f.waitForCondition(() => segments.length === 2);
+        expect(segments).toEqual(bothTracks("session-1"));
+        expect(secondFrameIsSent(f, "session-2")).toBe(true);
+        await tell("ChannelHangupRequest", second);
+        await tell("StasisEnd", second);
+        await f.waitForCondition(() => segments.length === 4);
+        await settled(f);
+        expect(segments.slice(2)).toEqual(bothTracks("session-2"));
+        expect(reads).toHaveLength(6);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it("passes on no key that an earlier caller of his name pressed", async () => {
+    const pbx = pbxHolds();
+    const f = patient(
+      createReusedEmHttpFixture({ paired: false, ...pbx.options }),
+    );
+    const keys: string[] = [];
+    f.gateway.controller.on("call.dtmf", ({ digit }) => keys.push(digit));
+    try {
+      const inbound = enteredAt(f.makeInbound("chan-1"), f.nextIso(1), 20);
+      const channel = timedOrNot(inbound.channel, false);
+      pbx.held.set("chan-1", inbound.channel);
+      await f.fireAri({ ...inbound, channel });
+      await connect(f, pbx, 1, "session-1");
+      for (const [digit, timestamp] of [
+        ["1", later(inbound.timestamp, -1_000)],
+        ["2", f.nextIso(1)],
+      ])
+        await f.fireAri({
+          type: "ChannelDtmfReceived",
+          application: "drts-voice",
+          channel,
+          digit,
+          duration_ms: 100,
+          asterisk_id: "node-1",
+          timestamp,
+        });
+      expect(keys).toEqual(["2"]);
+      await endLeg(f, channel);
+      await settled(f);
+    } finally {
+      f.cleanup();
+    }
+  });
 });
