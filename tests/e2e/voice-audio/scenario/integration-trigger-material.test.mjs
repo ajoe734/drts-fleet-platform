@@ -3058,3 +3058,445 @@ test("verifyControlledReadback runs loadTriggers + prepare + createTriggerRun + 
     /readback_attempt_id_mismatch/u,
   );
 });
+
+test("Round 3 Finding 1: Traditional and Simplified negations (including 別/别) are rejected while preserving original scripts and 無障礙", () => {
+  // Exact frozen criterionSha256 invariants.
+  assert.equal(
+    criterionSha256("VA-R03/main"),
+    "a99fc27413637394a6b0d488aef979919f6f31ef186082d46fe88e19ab3b5334",
+  );
+  assert.equal(
+    criterionSha256("VA-R06/requestFirst"),
+    "2caf56c17de48253e5463fcb27aebef63dcb0ec5cd5ac0870052eeb0003db490",
+  );
+  assert.equal(
+    criterionSha256("VA-R06/requestSecond"),
+    "4bad917564297567673858211a75308cece0a9fbebe11f4a5902cc3978ba9b92",
+  );
+
+  // Positive controls: all 3 original scripts pass, R03 keeps its single 無/无 negation count.
+  for (const key of SCOPED_ROLE_KEYS) {
+    const orig = INTEGRATION_TRIGGER_ROLES[key].original_text;
+    const verdict = judgeTriggerText(key, orig);
+    assert.equal(verdict.ok, true, key);
+    assert.equal(verdict.exact, true, key);
+    assert.deepEqual(verdict.reasons, [], key);
+  }
+  const r03Orig = INTEGRATION_TRIGGER_ROLES["VA-R03/main"].original_text;
+  assert.equal(
+    judgeTriggerText("VA-R03/main", r03Orig.replace("無障礙", "无障碍")).ok,
+    true,
+  );
+  const r03Lost = judgeTriggerText(
+    "VA-R03/main",
+    r03Orig.replace("無障礙", "障礙"),
+  );
+  assert.equal(r03Lost.ok, false);
+  assert.ok(r03Lost.reasons.includes("negation_lost"));
+  const r03LostSimp = judgeTriggerText(
+    "VA-R03/main",
+    r03Orig.replace("無障礙", "障碍"),
+  );
+  assert.equal(r03LostSimp.ok, false);
+  assert.ok(r03LostSimp.reasons.includes("negation_lost"));
+  const r03ExtraWu = judgeTriggerText("VA-R03/main", `無${r03Orig}`);
+  assert.equal(r03ExtraWu.ok, false);
+  assert.ok(r03ExtraWu.reasons.includes("negation_added"));
+
+  // All Traditional and Simplified negation chars prepended to all 3 roles must be rejected.
+  const negationChars = ["不", "沒", "没", "別", "别", "未", "無", "无", "免"];
+  for (const key of SCOPED_ROLE_KEYS) {
+    const orig = INTEGRATION_TRIGGER_ROLES[key].original_text;
+    for (const neg of negationChars) {
+      const heard = `${neg}${orig}`;
+      const verdict = judgeTriggerText(key, heard);
+      assert.equal(verdict.ok, false, `${key}: ${neg} should be rejected`);
+      assert.ok(
+        verdict.reasons.includes("negation_added"),
+        `${key}: ${neg} expected negation_added, got ${verdict.reasons.join(",")}`,
+      );
+    }
+    const judged = judgeTriggerRecord(
+      makeRecord(key, { take: 99, heard: `別${orig}` }).record,
+    );
+    assert.equal(judged.eligible, false, `${key}: 別+orig must be ineligible`);
+    assert.equal(judged.engines.Paraformer.passed, 0, key);
+    assert.equal(judged.engines.SenseVoice.passed, 0, key);
+  }
+});
+
+test("Round 3 Finding 2: numeric boundaries reject 兩/两 and fullwidth digits without treating wrong numerals as equivalents", () => {
+  for (const roleKey of ["VA-R06/requestFirst", "VA-R06/requestSecond"]) {
+    const orig = INTEGRATION_TRIGGER_ROLES[roleKey].original_text;
+
+    // Time boundary corruptions with 兩/两 and fullwidth digits.
+    for (const suffix of ["點兩分", "點两分", "點１５分", "點２分"]) {
+      const heard = orig.replace("點", suffix);
+      const verdict = judgeTriggerText(roleKey, heard);
+      assert.equal(verdict.ok, false, `${roleKey}: ${suffix}`);
+      assert.ok(
+        verdict.reasons.includes("time_boundary_corrupted"),
+        `${roleKey}: ${suffix} expected time_boundary_corrupted, got ${verdict.reasons.join(",")}`,
+      );
+      assert.ok(
+        verdict.reasons.includes("term_missing"),
+        `${roleKey}: ${suffix} expected term_missing, got ${verdict.reasons.join(",")}`,
+      );
+      const judged = judgeTriggerRecord(
+        makeRecord(roleKey, { take: 99, heard }).record,
+      );
+      assert.equal(judged.eligible, false, `${roleKey}: ${suffix}`);
+      assert.equal(
+        judged.engines.Paraformer.passed,
+        0,
+        `${roleKey}: ${suffix}`,
+      );
+      assert.equal(
+        judged.engines.SenseVoice.passed,
+        0,
+        `${roleKey}: ${suffix}`,
+      );
+    }
+
+    // Passenger count appended or replaced with 兩/两 and fullwidth digits.
+    for (const replacement of [
+      "一位改兩位",
+      "一位改两位",
+      "一位改２位",
+      "一位改１０位",
+      "兩位",
+      "两位",
+      "２位",
+      "１一位",
+      "兩一位",
+    ]) {
+      const heard = orig.replace("一位", replacement);
+      const verdict = judgeTriggerText(roleKey, heard);
+      assert.equal(verdict.ok, false, `${roleKey}: ${replacement}`);
+      assert.ok(
+        verdict.reasons.includes("number_wrong"),
+        `${roleKey}: ${replacement} expected number_wrong, got ${verdict.reasons.join(",")}`,
+      );
+      const judged = judgeTriggerRecord(
+        makeRecord(roleKey, { take: 99, heard }).record,
+      );
+      assert.equal(judged.eligible, false, `${roleKey}: ${replacement}`);
+      assert.equal(
+        judged.engines.Paraformer.passed,
+        0,
+        `${roleKey}: ${replacement}`,
+      );
+      assert.equal(
+        judged.engines.SenseVoice.passed,
+        0,
+        `${roleKey}: ${replacement}`,
+      );
+    }
+
+    // Strict required-term non-equivalence: fullwidth/Arabic digits must NOT pass.
+    for (const replacement of ["１位", "1位"]) {
+      const heard = orig.replace("一位", replacement);
+      const verdict = judgeTriggerText(roleKey, heard);
+      assert.equal(verdict.ok, false, `${roleKey}: ${replacement}`);
+      assert.ok(
+        verdict.reasons.includes("term_missing"),
+        `${roleKey}: ${replacement} expected term_missing, got ${verdict.reasons.join(",")}`,
+      );
+    }
+  }
+
+  // Gate number (R06/requestFirst) and terminal number (R06/requestSecond).
+  const firstOrig =
+    INTEGRATION_TRIGGER_ROLES["VA-R06/requestFirst"].original_text;
+  for (const replacement of ["東兩門", "東２門"]) {
+    const verdict = judgeTriggerText(
+      "VA-R06/requestFirst",
+      firstOrig.replace("東三門", replacement),
+    );
+    assert.equal(verdict.ok, false, replacement);
+    assert.ok(
+      verdict.reasons.includes("number_wrong"),
+      `${replacement}: ${verdict.reasons.join(",")}`,
+    );
+  }
+  const firstFullwidthTime = judgeTriggerText(
+    "VA-R06/requestFirst",
+    firstOrig.replace("上午九點", "上午９點"),
+  );
+  assert.equal(firstFullwidthTime.ok, false);
+  assert.ok(firstFullwidthTime.reasons.includes("term_missing"));
+
+  const secondOrig =
+    INTEGRATION_TRIGGER_ROLES["VA-R06/requestSecond"].original_text;
+  for (const replacement of ["第兩航廈", "第２航廈"]) {
+    const verdict = judgeTriggerText(
+      "VA-R06/requestSecond",
+      secondOrig.replace("第一航廈", replacement),
+    );
+    assert.equal(verdict.ok, false, replacement);
+    assert.ok(
+      verdict.reasons.includes("number_wrong"),
+      `${replacement}: ${verdict.reasons.join(",")}`,
+    );
+  }
+  const secondFullwidthTime = judgeTriggerText(
+    "VA-R06/requestSecond",
+    secondOrig.replace("下午三點", "下午３點"),
+  );
+  assert.equal(secondFullwidthTime.ok, false);
+  assert.ok(secondFullwidthTime.reasons.includes("term_missing"));
+
+  // Order ID boundaries for VA-R03/main.
+  const r03Orig = INTEGRATION_TRIGGER_ROLES["VA-R03/main"].original_text;
+  for (const replacement of [
+    "測資一號２",
+    "測資一號兩",
+    "測資一號两",
+    "測資一號１",
+    "測資兩號",
+    "測資２號",
+    "測資一號改測資兩號",
+  ]) {
+    const heard = r03Orig.replace("測資一號", replacement);
+    const verdict = judgeTriggerText("VA-R03/main", heard);
+    assert.equal(verdict.ok, false, replacement);
+    assert.ok(
+      verdict.reasons.includes("order_id_wrong"),
+      `${replacement} expected order_id_wrong, got ${verdict.reasons.join(",")}`,
+    );
+    const judged = judgeTriggerRecord(
+      makeRecord("VA-R03/main", { take: 99, heard }).record,
+    );
+    assert.equal(judged.eligible, false, replacement);
+    assert.equal(judged.engines.Paraformer.passed, 0, replacement);
+    assert.equal(judged.engines.SenseVoice.passed, 0, replacement);
+  }
+  for (const replacement of ["測資１號", "測資1號"]) {
+    const verdict = judgeTriggerText(
+      "VA-R03/main",
+      r03Orig.replace("測資一號", replacement),
+    );
+    assert.equal(verdict.ok, false, replacement);
+    assert.ok(
+      verdict.reasons.includes("term_missing"),
+      `${replacement} expected term_missing, got ${verdict.reasons.join(",")}`,
+    );
+  }
+});
+
+test("Round 3 Finding 3: measure.py marks full 22-position rejections complete and retains audio while early-stopping before last cell", (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), "dev12-measure-complete-"));
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+  const scriptPath = fileURLToPath(
+    new URL("./integration-trigger-material-measure.py", import.meta.url),
+  );
+  const cliScriptPath = fileURLToPath(
+    new URL("./integration-trigger-material.mjs", import.meta.url),
+  );
+  const wavPath = join(workDir, "sample.wav");
+  const wavBytes = toneWav(20, 4);
+  writeFileSync(wavPath, wavBytes);
+  const orig = INTEGRATION_TRIGGER_ROLES["VA-R06/requestFirst"].original_text;
+  const bad = orig.replace("松山", "嵩山");
+
+  const pyCode = `
+import importlib.util, json, shutil, sys, types
+from pathlib import Path
+
+# Provide a minimal OpenCC shim only when opencc is absent from system python3.
+try:
+    import opencc  # noqa: F401
+except ModuleNotFoundError:
+    t2s_map = str.maketrans("預約點臺車東門機場約訂編號測資號狀態無障礙計程乘規範橋桃園廈", "预约点台车东门机场约订编号测资号状态无障碍计程乘规范桥桃园厦")
+    fake_opencc = types.ModuleType("opencc")
+    class OpenCC:
+        def __init__(self, config):
+            self.config = config
+        def convert(self, text):
+            return text.translate(t2s_map)
+    fake_opencc.OpenCC = OpenCC
+    sys.modules["opencc"] = fake_opencc
+
+# Provide a minimal audioop shim only on Python 3.13+ where stdlib audioop is removed.
+try:
+    import audioop  # noqa: F401
+except ModuleNotFoundError:
+    fake_audioop = types.ModuleType("audioop")
+    fake_audioop.ulaw2lin = lambda data, width: bytes(len(data) * width)
+    fake_audioop.ratecv = lambda frag, width, nch, inr, outr, state: (frag * 2, None)
+    sys.modules["audioop"] = fake_audioop
+
+spec = importlib.util.spec_from_file_location("measure_mod", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+work = Path(sys.argv[2])
+sample_wav = Path(sys.argv[3])
+out_dir = Path(sys.argv[4])
+attempt = sys.argv[5]
+script_map = json.loads(sys.argv[6])
+
+shutil.disk_usage = lambda p: types.SimpleNamespace(total=100 * 1024**3, used=0, free=50 * 1024**3)
+mod.check_mem_available = lambda: None
+mod.pin = lambda path, expected: None
+mod.load_recognisers = lambda options, engines, w: {"Paraformer": "Paraformer", "SenseVoice": "SenseVoice"}
+mod.load_tts = lambda options, synthesis, w: object()
+mod.synthesise_python = lambda tts_model, plan, wav: shutil.copyfile(sample_wav, wav)
+mod.hear = lambda recogniser, pcm, position: script_map[recogniser][str(position)]
+
+sys.argv = [
+    sys.argv[1],
+    "--out", str(out_dir),
+    "--cli", str(work),
+    "--wheel", str(work),
+    "--paraformer", str(work),
+    attempt,
+]
+mod.main()
+`;
+
+  const buildScriptMap = (paraFailMs, senseFailMs) => ({
+    Paraformer: Object.fromEntries(
+      POSITIONS.map((ms) => [String(ms), paraFailMs.includes(ms) ? bad : orig]),
+    ),
+    SenseVoice: Object.fromEntries(
+      POSITIONS.map((ms) => [
+        String(ms),
+        senseFailMs.includes(ms) ? bad : orig,
+      ]),
+    ),
+  });
+
+  const runScenario = (tag, take, paraFailMs, senseFailMs) => {
+    const outDir = join(workDir, `out-${tag}`);
+    const attempt = `VA-R06/requestFirst:lex-r06-first-songtones-p2:68:${take}`;
+    const name = expectedAttemptId(
+      "VA-R06/requestFirst",
+      "lex-r06-first-songtones-p2",
+      68,
+      take,
+    );
+    const py = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        pyCode,
+        scriptPath,
+        workDir,
+        wavPath,
+        outDir,
+        attempt,
+        JSON.stringify(buildScriptMap(paraFailMs, senseFailMs)),
+      ],
+      { encoding: "utf8", timeout: 60_000 },
+    );
+    assert.equal(py.status, 0, `${tag} py failed: ${py.stderr}`);
+    const jsonPath = join(outDir, `${name}.json`);
+    const wavOut = join(outDir, `${name}.wav`);
+    const ulawOut = join(outDir, `${name}.ulaw`);
+    assert.equal(existsSync(jsonPath), true, `${tag} json missing`);
+    const record = JSON.parse(readFileSync(jsonPath, "utf8"));
+    const reportCli = spawnSync(
+      process.execPath,
+      [cliScriptPath, "--records", outDir],
+      { encoding: "utf8", timeout: 60_000 },
+    );
+    return {
+      stdout: py.stdout,
+      record,
+      hasWav: existsSync(wavOut),
+      hasUlaw: existsSync(ulawOut),
+      wavBuf: existsSync(wavOut) ? readFileSync(wavOut) : null,
+      ulawBuf: existsSync(ulawOut) ? readFileSync(ulawOut) : null,
+      reportCli,
+    };
+  };
+
+  // Case 1: 4th failure on SenseVoice happens at 1000 ms (last engine, last position).
+  // Must record all 22 positions, stopped_early=false, keep .wav/.ulaw, and report gap 11/11, 7/11.
+  const lastCell = runScenario("last-pos", 99, [], [0, 100, 200, 1000]);
+  assert.match(lastCell.stdout, /full\s*$/u);
+  assert.equal(lastCell.record.stopped_early, false);
+  assert.equal(lastCell.record.measurements.Paraformer.length, 11);
+  assert.equal(lastCell.record.measurements.SenseVoice.length, 11);
+  assert.equal(lastCell.hasWav, true);
+  assert.equal(lastCell.hasUlaw, true);
+  assert.equal(
+    lastCell.reportCli.status,
+    0,
+    `lastCell reportCli failed: ${lastCell.reportCli.stderr}`,
+  );
+  assert.match(lastCell.reportCli.stdout, /VA-R06\/requestFirst\tgap\t/u);
+  assert.match(
+    lastCell.reportCli.stdout,
+    /Paraformer=11\/11 SenseVoice=7\/11/u,
+  );
+
+  // Case 2: 4th failure on SenseVoice happens at 900 ms (not last position).
+  // Must still stop early, keep JSON only, and report gap 11/11, 6/10.
+  const early900 = runScenario("early-900", 98, [], [0, 100, 200, 900]);
+  assert.match(early900.stdout, /stopped\s*$/u);
+  assert.equal(early900.record.stopped_early, true);
+  assert.equal(early900.record.measurements.Paraformer.length, 11);
+  assert.equal(early900.record.measurements.SenseVoice.length, 10);
+  assert.equal(early900.hasWav, false);
+  assert.equal(early900.hasUlaw, false);
+  assert.equal(
+    early900.reportCli.status,
+    0,
+    `early900 reportCli failed: ${early900.reportCli.stderr}`,
+  );
+  assert.match(early900.reportCli.stdout, /VA-R06\/requestFirst\tgap\t/u);
+  assert.match(
+    early900.reportCli.stdout,
+    /Paraformer=11\/11 SenseVoice=6\/10/u,
+  );
+
+  // Case 3: 4th failure on first engine (Paraformer) happens at 1000 ms.
+  // SenseVoice has not run, so it must still stop early with JSON only.
+  const earlyFirstEngine = runScenario(
+    "early-first-engine",
+    97,
+    [0, 100, 200, 1000],
+    [],
+  );
+  assert.match(earlyFirstEngine.stdout, /stopped\s*$/u);
+  assert.equal(earlyFirstEngine.record.stopped_early, true);
+  assert.equal(earlyFirstEngine.record.measurements.Paraformer.length, 11);
+  assert.equal(earlyFirstEngine.record.measurements.SenseVoice.length, 0);
+  assert.equal(earlyFirstEngine.hasWav, false);
+  assert.equal(earlyFirstEngine.hasUlaw, false);
+  assert.equal(
+    earlyFirstEngine.reportCli.status,
+    0,
+    `earlyFirstEngine reportCli failed: ${earlyFirstEngine.reportCli.stderr}`,
+  );
+  assert.match(
+    earlyFirstEngine.reportCli.stdout,
+    /Paraformer=7\/11 SenseVoice=0\/0/u,
+  );
+
+  // Case 4: Only 3 failures on SenseVoice (8/11 pass) completes with all 3 files;
+  // pure judgeTriggerRecord reports eligible=true, while unpinned --records refuses adoption.
+  const threeFails = runScenario("three-fails", 96, [], [0, 100, 1000]);
+  assert.match(threeFails.stdout, /full\s*$/u);
+  assert.equal(threeFails.record.stopped_early, false);
+  assert.equal(threeFails.record.measurements.Paraformer.length, 11);
+  assert.equal(threeFails.record.measurements.SenseVoice.length, 11);
+  assert.equal(threeFails.hasWav, true);
+  assert.equal(threeFails.hasUlaw, true);
+  const judgedPass = judgeTriggerRecord(threeFails.record);
+  assert.equal(judgedPass.complete, true);
+  assert.equal(judgedPass.eligible, true);
+  assert.equal(judgedPass.engines.Paraformer.passed, 11);
+  assert.equal(judgedPass.engines.SenseVoice.passed, 8);
+  assert.equal(threeFails.reportCli.status, 1);
+  assert.match(threeFails.reportCli.stderr, /unverified_eligible_record/u);
+  const verifiedReport = buildTriggerMaterialReport({
+    records: [threeFails.record],
+    readAudio: () => ({ wav: threeFails.wavBuf, pcmu: threeFails.ulawBuf }),
+    verifyReplay: () => threeFails.record.measurements,
+  });
+  assert.equal(verifiedReport.summary.candidate_eligible, 1);
+});

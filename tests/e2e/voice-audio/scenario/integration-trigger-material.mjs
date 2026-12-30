@@ -776,8 +776,12 @@ const RECORD_KEYS = Object.freeze([
 const NEGATION_CHARS = "不没别未无免";
 const DIGITS = "零一二三四五六七八九";
 const UNITS = { 十: 10, 百: 100, 千: 1000 };
+// Frozen numeral class stored inside spec.number_guards (contributes to criterionSha256).
 const NUMERALS = "0-9零〇一二三四五六七八九十百千";
-const isNumeral = (ch) => new RegExp(`^[${NUMERALS}]$`, "u").test(ch);
+// Extended numeral class used at judgment time for boundary detection
+// (includes 两/兩 and fullwidth ０-９ without mutating frozen number_guards / criterionSha256).
+const BOUNDARY_NUMERALS = `${NUMERALS}０-９两兩`;
+const isNumeral = (ch) => new RegExp(`^[${BOUNDARY_NUMERALS}]$`, "u").test(ch);
 
 // Extra Traditional -> Simplified pairs required for the 3 R03/R06 scripts and
 // known ASR homophones, combined with speech-eligibility-criteria.json.
@@ -788,7 +792,7 @@ const EXTRA_T2S_PAIRS =
 // Additional Traditional -> Simplified pairs for contamination and recovery
 // phrase matching (kept separate from EXTRA_T2S_PAIRS so criterionSha256 stays frozen).
 const CONTAMINATION_T2S_PAIRS =
-  "確确認认準准備备選选個个進进話话為为衛卫偉伟冊册側侧斷断線线連连復复複复開开關关轉转撥拨語语銷销於于筆笔發发與与後后驗验證证兩两綁绑單单統统籌筹觸触輸输權权據据對对過过舊旧";
+  "確确認认準准備备選选個个進进話话為为衛卫偉伟冊册側侧斷断線线連连復复複复開开關关轉转撥拨語语銷销於于筆笔發发與与後后驗验證证兩两綁绑單单統统籌筹觸触輸输權权據据對对過过舊旧別别彆别";
 
 function check(condition, message) {
   if (!condition) throw new Error(message);
@@ -900,7 +904,16 @@ function collectSharedToolEventPhrases() {
 
 const SHARED_TOOL_EVENT_PHRASES = collectSharedToolEventPhrases();
 
-/** Converts Chinese/Arabic numeral strings to canonical decimal strings. */
+function digitValue(ch) {
+  if (ch === "〇") return 0;
+  if (ch === "两" || ch === "兩") return 2;
+  const code = ch.codePointAt(0);
+  if (code >= 0xff10 && code <= 0xff19) return code - 0xff10;
+  if (code >= 0x30 && code <= 0x39) return code - 0x30;
+  return DIGITS.indexOf(ch);
+}
+
+/** Converts Chinese/Arabic/fullwidth numeral strings to canonical decimal strings. */
 function numeralValue(run) {
   let total = 0;
   let current;
@@ -909,7 +922,7 @@ function numeralValue(run) {
       total += (current ?? 1) * UNITS[c];
       current = undefined;
     } else {
-      const digit = c === "〇" ? 0 : DIGITS.indexOf(c);
+      const digit = digitValue(c);
       current = (current ?? 0) * 10 + (digit === -1 ? Number(c) : digit);
     }
   }
@@ -1749,7 +1762,11 @@ export function judgeTriggerText(roleKey, text) {
 
   // Numeric/identifier/time boundary checks.
   for (const guard of spec.number_guards) {
-    const matches = [...heard.matchAll(new RegExp(guard.pattern, "gu"))];
+    const boundaryPattern = guard.pattern.replaceAll(
+      `[${NUMERALS}]`,
+      `[${BOUNDARY_NUMERALS}]`,
+    );
+    const matches = [...heard.matchAll(new RegExp(boundaryPattern, "gu"))];
     if (!matches.length) {
       reasons.add(
         guard.kind === "order_id" ? "order_id_missing" : "number_missing",

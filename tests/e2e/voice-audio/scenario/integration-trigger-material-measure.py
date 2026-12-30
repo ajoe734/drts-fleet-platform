@@ -288,6 +288,8 @@ def measure(recognisers, ulaw, plan, full):
     positions = plan["rules"]["positions_ms"]
     allowed = len(positions) - plan["rules"]["minimum_positions"]
     pcm, _ = audioop.ratecv(audioop.ulaw2lin(ulaw, 2), 2, 1, 8000, 16000, None)
+    last_recogniser = list(recognisers)[-1]
+    last_position = positions[-1]
     heard = {name: [] for name in recognisers}
     for name, recogniser in recognisers.items():
         failed = 0
@@ -306,7 +308,7 @@ def measure(recognisers, ulaw, plan, full):
             # Only decides when to stop early. The JS judge enforces full rules.
             failed += 0 if ok else 1
             if failed > allowed and not full:
-                return heard, False
+                return heard, name == last_recogniser and position == last_position
     return heard, True
 
 
