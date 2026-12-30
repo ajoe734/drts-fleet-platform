@@ -138,3 +138,91 @@ test("a retry never lands on the first phone of another spec in the same run", (
     }
   }
 });
+
+function unverifiedPassenger() {
+  const post = vi.fn(async () => ({
+    status: (): number => 201,
+    json: async () => ({
+      data: { challenge: "test-challenge", code: "test-code" },
+    }),
+  }));
+  const get = vi.fn(async (url: string) => {
+    // Readiness and /me consume part of the cooldown.
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    return {
+      status: () => 200,
+      json: async () => ({
+        data: url.endsWith("/me")
+          ? { account: { contact_phone_verified: false } }
+          : { can_book: true },
+      }),
+    };
+  });
+  return { page: { request: { get, post } } as never, post };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+test("shared-dev login waits out the same-phone cooldown before requesting and verifying one contact OTP", async () => {
+  vi.useFakeTimers();
+  const { page, post } = unverifiedPassenger();
+  const signedIn = signInBookablePassenger(page, 77, signInStub());
+  await vi.advanceTimersByTimeAsync(59_999);
+  expect(post).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  const phone = await signedIn;
+  expect(post).toHaveBeenCalledTimes(2);
+  expect(post).toHaveBeenNthCalledWith(
+    1,
+    expect.stringMatching(/\/review-demo\/otp$/),
+    expect.objectContaining({
+      data: { target: phone, purpose: "verify_contact_phone" },
+    }),
+  );
+  expect(post).toHaveBeenNthCalledWith(
+    2,
+    expect.stringMatching(/\/auth\/otp\/verify$/),
+    expect.objectContaining({
+      data: {
+        target: reviewPhoneTarget(phone),
+        provider: "phone",
+        code: "test-code",
+        challenge: "test-challenge",
+      },
+    }),
+  );
+});
+
+test("a contact OTP POST with an unknown outcome is never replayed", async () => {
+  vi.useFakeTimers();
+  const { page, post } = unverifiedPassenger();
+  post.mockRejectedValueOnce(new Error("Timeout 15000ms exceeded"));
+  const failure = expect(
+    signInBookablePassenger(page, 77, signInStub()),
+  ).rejects.toThrow("POST: Request timed out");
+  await vi.advanceTimersByTimeAsync(125_000);
+  await failure;
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
+test("a real 429 still fails the rehearsal when the polling budget expires", async () => {
+  vi.useFakeTimers();
+  const { page, post } = unverifiedPassenger();
+  post.mockImplementation(async () => ({
+    status: () => 429,
+    json: async () => {
+      throw new Error("no challenge");
+    },
+  }));
+  const failure = expect(
+    signInBookablePassenger(page, 77, signInStub()),
+  ).rejects.toThrow(/429/);
+  await vi.advanceTimersByTimeAsync(130_000);
+  await failure;
+  expect(post).not.toHaveBeenCalledWith(
+    expect.stringContaining("/auth/otp/verify"),
+    expect.anything(),
+  );
+});
