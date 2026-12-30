@@ -51,7 +51,8 @@ def registered_worktrees(repo_root: Path) -> dict[Path, bool]:
     """Every registered worktree, and whether it is locked."""
     result = subprocess.run(
         ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
-        check=False, capture_output=True, text=True,
+        # A path need not be UTF-8; this is how Python spells one that is not.
+        check=False, capture_output=True, text=True, errors="surrogateescape",
     )
     worktrees: dict[Path, bool] = {}
     for line in result.stdout.splitlines():
@@ -65,9 +66,40 @@ def registered_worktrees(repo_root: Path) -> dict[Path, bool]:
 
 def started_at(process: Path) -> float:
     """When a process started, as a wall-clock timestamp."""
-    # The command name may hold spaces and brackets, so count from its end.
-    ticks = int((process / "stat").read_text().rpartition(")")[2].split()[19])
+    # The command name may hold spaces and brackets, so count from its end. The
+    # kernel cuts it at 15 bytes, which can be the middle of a character.
+    ticks = int((process / "stat").read_bytes().rpartition(b")")[2].split()[19])
     return time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) + ticks / os.sysconf("SC_CLK_TCK")
+
+
+def names_pointer(words: bytes, cwd: Path, releases_dir: Path) -> bool:
+    """Whether an argument or variable holds a path through the release pointer.
+
+    A relative one is read from the process's working directory. When it leads
+    nowhere the process has moved since, or its directory cannot be read, so
+    the path counts if it is spelled like the end of the pointer's own path.
+    """
+    here = os.fsencode(cwd)
+    releases = os.fsencode(releases_dir)
+    pointer = os.fsencode(POINTER_NAME)
+    for word in words.split(b"\0"):
+        # A worker's prompt is one argument of many lines, not a path.
+        if pointer not in word or b"\n" in word:
+            continue
+        for path in re.split(rb"[=:]", word):
+            for found in re.finditer(rb"(?<![^/])" + re.escape(pointer) + rb"(?![^/])", path):
+                parent = path[:found.start()]
+                try:
+                    if os.path.realpath(os.path.join(here, parent)) == releases:
+                        return True
+                except OSError:
+                    pass
+                if path.startswith(b"/") or b"/" not in path or os.path.lexists(os.path.join(here, parent, pointer)):
+                    continue
+                parts = [part for part in os.path.normpath(parent).split(b"/") if part not in (b"", b".", b"..")]
+                if releases.split(b"/")[-len(parts):] == parts or not parts:
+                    return True
+    return False
 
 
 def releases_in_use(releases_dir: Path, releases: list[Path], manifest: dict) -> set[str]:
@@ -77,15 +109,18 @@ def releases_in_use(releases_dir: Path, releases: list[Path], manifest: dict) ->
     2026-12-30 the dashboard was still serving from a release several
     activations old when retention deleted it, and every page became a 404.
     """
-    # As a path component, absolute or relative. A worker's prompt is part of its
-    # command line, and prose that names a release is not a use of it. A release
-    # restored under a running process still shows as deleted in its links.
+    # As a path component, absolute or relative, alone or in a list of paths. A
+    # worker's prompt is part of its command line, and prose that names a release
+    # is not a use of it; its full path is, even inside quotes. A release restored
+    # under a running process still shows as deleted in its links.
     patterns = {
         release.name: re.compile(rb"(?:^|[\0/=:])" + re.escape(os.fsencode(release.name))
-                                 + rb"(?: \(deleted\))?(?:[\0/]|$)")
+                                 + rb"(?: \(deleted\))?(?:[\0/:]|$)|"
+                                 + re.escape(os.fsencode(release.resolve())) + rb"(?![\w.-])")
         for release in releases
     }
-    pointer = os.fsencode(releases_dir.resolve() / POINTER_NAME)
+    releases_dir = releases_dir.resolve()
+    pointer = os.fsencode(releases_dir / POINTER_NAME)
     activated = manifest.get("activated_at")
     activated_at = datetime.fromisoformat(activated).timestamp() if activated else float("inf")
     used: set[str] = set()
@@ -97,7 +132,8 @@ def releases_in_use(releases_dir: Path, releases: list[Path], manifest: dict) ->
             try:
                 seen.append((process / name).read_bytes())
             except OSError:
-                pass
+                seen.append(b"")
+        words = b"\0".join(seen[:2])
         try:
             links = [process / "cwd", process / "exe", *(process / "fd").iterdir()]
         except OSError:
@@ -112,11 +148,14 @@ def releases_in_use(releases_dir: Path, releases: list[Path], manifest: dict) ->
         # Services are started through the pointer, which does not say which
         # release that was. After the last activation it is the active one,
         # already kept. Before it, it may be any release that existed then.
-        if pointer in text:
+        if pointer in text or names_pointer(words, process / "cwd", releases_dir):
             try:
                 started = started_at(process)
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # It has exited.
             except (OSError, ValueError, IndexError):
-                continue  # It has exited; stat is readable for every live process.
+                used.update(patterns)  # Alive, and it may use any of them.
+                continue
             if started < activated_at:
                 used.update(release.name for release in releases if created_at(release) <= started)
     return used
@@ -315,7 +354,7 @@ def prune(args: argparse.Namespace) -> int:
             is_worktree = release_path in worktrees
             status = subprocess.run(
                 ["git", "-C", str(release), "status", "--porcelain"],
-                check=False, capture_output=True, text=True,
+                check=False, capture_output=True, text=True, errors="backslashreplace",
             )
             if nested_worktrees:
                 reason = "nested_git_worktree"
@@ -337,11 +376,12 @@ def prune(args: argparse.Namespace) -> int:
             if not candidate["eligible"]:
                 continue
             # One release that cannot be removed must not shield the ones after
-            # it: a single refusal used to end the pass, every pass.
+            # it: a single refusal used to end the pass, every pass. Nor may a
+            # message that is not valid text, whether git then removed it or not.
             try:
                 result = subprocess.run(
                     ["git", "-C", str(args.repo_root), "worktree", "remove", candidate["path"]],
-                    check=False, capture_output=True, text=True,
+                    check=False, capture_output=True, text=True, errors="backslashreplace",
                 )
                 error = None if result.returncode == 0 else result.stderr.strip() or f"exit {result.returncode}"
             except OSError as exc:

@@ -178,6 +178,16 @@ class ArtifactRetentionTests(unittest.TestCase):
         self.assertEqual(result["removed"], 1)
         self.assertIn("refused", result["error"])
 
+    def test_release_prune_without_a_report_does_not_claim_that_nothing_went(self) -> None:
+        completed = subprocess.CompletedProcess([], 1, stdout="", stderr="Traceback\n" + "  File x\n" * 60 + "OSError: why\n")
+        with mock.patch.object(artifact_retention.subprocess, "run", return_value=completed):
+            result = artifact_retention.prune_stale_releases(self.config)
+
+        self.assertFalse(result["ok"])
+        self.assertIsNone(result["removed"])
+        self.assertNotIn("releases", result)
+        self.assertIn("OSError: why", result["error"])
+
     def test_release_prune_can_be_switched_off(self) -> None:
         self.assertFalse(
             artifact_retention.prune_stale_releases(self.config, {"prune_releases": False})["enabled"]

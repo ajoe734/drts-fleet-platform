@@ -202,19 +202,22 @@ def prune_stale_releases(config: dict[str, Any], settings: dict[str, Any] | None
             ],
             capture_output=True,
             text=True,
+            errors="backslashreplace",
             check=False,
             timeout=300,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return {"enabled": True, "ok": False, "error": str(exc)[:240]}
     outcome: dict[str, Any] = {"enabled": True, "ok": result.returncode == 0, "removed": None}
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip().replace("\n", " | ")
-        outcome["error"] = detail[:240]
+    detail = (result.stderr or result.stdout or "").strip().replace("\n", " | ")
     try:
-        payload = json.loads(result.stdout or "{}")
+        payload = json.loads(result.stdout)
     except json.JSONDecodeError:
-        return outcome
+        # Without a report, what went is unknown rather than zero. A traceback
+        # names its cause at the end.
+        return outcome if outcome["ok"] else {**outcome, "error": detail[-240:]}
+    if not outcome["ok"]:
+        outcome["error"] = detail[:240]
     # One failure no longer ends the pass, so a failed one also says what went.
     removed = [entry["release"] for entry in payload.get("releases", []) if entry.get("removed")]
     outcome.update(removed=len(removed), releases=removed[:10])
