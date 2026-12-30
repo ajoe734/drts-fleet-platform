@@ -372,6 +372,11 @@ export function PassengerAccountScreen({
       {!terminal && (
         <>
           {accountActions}
+          {!policy && mode === "configured" && (
+            <Text testID="account-policy-unavailable" accessibilityRole="alert">
+              服務條款與隱私權政策尚未設定完成，目前無法顯示連結或記錄同意版本，請聯絡服務提供者。
+            </Text>
+          )}
           {action("account-reload", "重新讀取資料", reload)}
           {account && (
             <View>
@@ -471,13 +476,6 @@ export function PassengerAccountScreen({
                     </View>
                   );
                 })()
-              ) : mode === "configured" ? (
-                <Text
-                  testID="account-policy-unavailable"
-                  accessibilityRole="alert"
-                >
-                  服務條款與隱私權政策尚未設定完成，目前無法顯示連結或記錄同意版本，請聯絡服務提供者。
-                </Text>
               ) : null}
               {!!providerError && (
                 <Text testID="account-provider-error">{providerError}</Text>

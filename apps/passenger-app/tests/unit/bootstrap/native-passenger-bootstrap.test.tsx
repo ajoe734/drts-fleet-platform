@@ -6,6 +6,7 @@ const external = vi.hoisted(() => ({
   write: vi.fn(async () => {}),
   clear: vi.fn(async () => {}),
   initialURL: null as string | null,
+  openURL: vi.fn(async (_url: string) => {}),
 }));
 vi.mock("react-native-safe-area-context", () => ({
   SafeAreaView: "SafeAreaView",
@@ -42,7 +43,7 @@ vi.mock("expo-web-browser", () => ({
   openAuthSessionAsync: vi.fn(async () => ({ type: "cancel" })),
 }));
 vi.mock("expo-linking", () => ({
-  openURL: vi.fn(async () => {}),
+  openURL: external.openURL,
   getLinkingURL: vi.fn(() => external.initialURL),
 }));
 vi.mock("expo-modules-core", () => ({
@@ -95,6 +96,7 @@ beforeEach(() => {
   external.write.mockClear();
   external.clear.mockClear();
   external.initialURL = null;
+  external.openURL.mockClear();
 });
 afterEach(async () => {
   await act(() => {
@@ -146,6 +148,19 @@ describe("Expo bootstrap with the actual Native Application and Runtime", () => 
     expect(start).not.toHaveBeenCalled();
     expect(external.read).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
+  });
+  it("offers telephone support on a broken build and keeps the number readable if dialing fails", async () => {
+    vi.stubEnv("EXPO_PUBLIC_PASSENGER_MODE", "configured");
+    const tree = await mount();
+    expect(external.openURL).not.toHaveBeenCalled();
+    external.openURL.mockRejectedValueOnce(new Error("No telephone app"));
+    await press(tree, "passenger-bootstrap-support");
+    expect(external.openURL).toHaveBeenCalledWith("tel:02-2944-0985");
+    const alert = tree.root.findByProps({
+      testID: "passenger-bootstrap-call-error",
+    });
+    expect(alert.children.join("")).toContain("02-2944-0985");
+    expect(alert.props.selectable).toBe(true);
   });
   it("uses the explicit API/callback, restores once, and disposes the same actual runtime on unmount", async () => {
     vi.stubEnv("EXPO_PUBLIC_PASSENGER_MODE", "configured");
