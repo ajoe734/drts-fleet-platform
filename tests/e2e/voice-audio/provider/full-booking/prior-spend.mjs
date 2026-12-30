@@ -153,12 +153,12 @@ export const dev5PinnedRuns = Object.freeze([
   dev5PinnedRun37,
   dev5PinnedRun38,
 ]);
-// Run #38 is closed and pinned above. Run #39 remains unauthorized pending
-// PR #4983 merge, 2-round isolated walkthrough, Codex2 same-SHA review, and
-// explicit Supervisor ruling. number: null revokes Run #38 and blocks every
-// run number before cloud auth.
+// Run #38 is closed and pinned above. PR #4980 merged the Gemini Live 1011
+// main-dialogue inputAudioTranscription fix into origin/dev (6712b870cc).
+// Owner explicitly authorized Run #39 (2026-12-30) inside the original US$5
+// DEV-5 cap (1,384,427 + 2,250,000 = 3,634,427 <= 4,500,000).
 export const dev5Authorized = Object.freeze({
-  number: null,
+  number: 39,
   branch: "gemini2/voice-e2e-live-provider-001-dev-5",
   micros: 1_384_427,
 });

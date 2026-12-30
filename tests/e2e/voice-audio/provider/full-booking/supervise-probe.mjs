@@ -826,7 +826,7 @@ test("process-tree, postmaster, and temp-dir cleanup succeed on both deadline ab
 
 test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collect.py bad sources", async () => {
   assert.deepEqual(dev5Authorized, {
-    number: null,
+    number: 39,
     branch: "gemini2/voice-e2e-live-provider-001-dev-5",
     micros: 1_384_427,
   });
@@ -982,7 +982,14 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     1_384_427,
   );
   assert.equal(
-    rawPriorSpend(env39, prior38, missing, () => ctx.job35, undefined, run39Opts()),
+    rawPriorSpend(
+      env39,
+      prior38,
+      missing,
+      () => ctx.job35,
+      undefined,
+      run39Opts(),
+    ),
     1_384_427,
   );
   // Tampered Run #35, #36, #37, or #38 metadata/bytes fail closed.
@@ -1306,7 +1313,11 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
         () => ctx.job35,
         undefined,
         {
-          dev5Auth: { branch: dev5Authorized.branch, number: 40, micros: 1_384_427 },
+          dev5Auth: {
+            branch: dev5Authorized.branch,
+            number: 40,
+            micros: 1_384_427,
+          },
           dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
           dev5PinnedReceiptRuns: dev5PinnedRuns,
         },
@@ -1326,7 +1337,8 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
       ),
     "budget_history_invalid",
   );
-  // Closed Runs #36/#37/#38 and prohibited Run #39 are ALL unauthorized by default.
+  // Closed Runs #36/#37/#38 and next Run #40 are ALL unauthorized by default.
+  // Authorized Run #39 resolves to 1,384,427 micros by default.
   reject(
     "old_run_36",
     () => rawPriorSpend(ctx.env36, ctx.prior35, missing, () => ctx.job35),
@@ -1342,11 +1354,15 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     () => rawPriorSpend(env38, prior37, missing, () => ctx.job35),
     "budget_run_unauthorized",
   );
+  assert.equal(
+    rawPriorSpend(env39, prior38, missing, () => ctx.job35),
+    1_384_427,
+  );
   reject(
-    "unapproved_next_39",
+    "unapproved_next_40",
     () =>
       priorSpend(
-        env39,
+        env40,
         prior38,
         () => assert.fail(),
         () => assert.fail(),
@@ -1389,7 +1405,11 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
         () => ctx.job35,
         undefined,
         {
-          dev5Auth: { branch: dev5Authorized.branch, number: 40, micros: 1_384_427 },
+          dev5Auth: {
+            branch: dev5Authorized.branch,
+            number: 40,
+            micros: 1_384_427,
+          },
           dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
           dev5PinnedReceiptRuns: dev5PinnedRuns,
         },
@@ -1414,7 +1434,11 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
         () => [],
         undefined,
         {
-          dev5Auth: { branch: dev5Authorized.branch, number: 40, micros: 1_384_427 },
+          dev5Auth: {
+            branch: dev5Authorized.branch,
+            number: 40,
+            micros: 1_384_427,
+          },
           dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
           dev5PinnedReceiptRuns: dev5PinnedRuns,
         },

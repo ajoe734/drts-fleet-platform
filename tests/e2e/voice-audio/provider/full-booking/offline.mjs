@@ -5902,7 +5902,7 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     })),
   };
   assert.deepEqual(dev5Authorized, {
-    number: null,
+    number: 39,
     branch: "gemini2/voice-e2e-live-provider-001-dev-5",
     micros: 1_384_427,
   });
@@ -5981,7 +5981,14 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   // #36 (184,427 exact receipt), #37 (200,000 upper bound), and #38
   // (200,000 upper bound, cumulative 1,384,427).
   assert.equal(
-    priceHistory(env39, prior38, () => null, () => null, undefined, run39Opts()),
+    priceHistory(
+      env39,
+      prior38,
+      () => null,
+      () => null,
+      undefined,
+      run39Opts(),
+    ),
     1_384_427,
   );
   // Tampered Run #35 SHA or databaseId still fails closed.
@@ -6105,15 +6112,16 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     () =>
       priceHistory(
         env40,
-        [
-          ...prior38,
-          { ...pinnedRun38, number: 39 },
-        ],
+        [...prior38, { ...pinnedRun38, number: 39 }],
         () => null,
         () => null,
         undefined,
         {
-          dev5Auth: { number: 40, branch: dev5Authorized.branch, micros: 1_384_427 },
+          dev5Auth: {
+            number: 40,
+            branch: dev5Authorized.branch,
+            micros: 1_384_427,
+          },
           dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
           dev5PinnedReceiptRuns: dev5PinnedRuns,
         },
@@ -6155,14 +6163,23 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
       ),
     /budget_spend_mismatch/,
   );
-  // Default single-run gate (number: null) rejects runs 35/36/37/38 (closed)
-  // AND run 39 (prohibited) BEFORE cloud authentication.
+  // Default single-run gate (number: 39) accepts Run #39 at 1,384,427 micros
+  // and rejects runs 35/36/37/38 (closed) AND run 40 (next) BEFORE cloud auth.
+  assert.equal(
+    priceHistory(
+      env39,
+      prior38,
+      () => null,
+      () => null,
+    ),
+    1_384_427,
+  );
   for (const [envRun, hist] of [
     [env35, archiveEntries],
     [env36, [...archiveEntries, pinnedRun35]],
     [env37, [...archiveEntries, pinnedRun35, pinnedRun36]],
     [env38, [...archiveEntries, pinnedRun35, pinnedRun36, pinnedRun37]],
-    [env39, prior38],
+    [env40, prior38],
   ]) {
     assert.throws(
       () =>
