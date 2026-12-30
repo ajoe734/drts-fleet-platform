@@ -110,5 +110,32 @@ appId: com.cctechsupport.drts.passenger
     id: app-nav-history
 - assertVisible:
     id: app-nav-payment
+- extendedWaitUntil:
+    visible:
+      id: account-phone
+      enabled: true
+    timeout: 15000
+- assertVisible:
+    id: account-name
 - takeScreenshot: 08-account
+- scrollUntilVisible:
+    element:
+      id: account-email
+    direction: DOWN
+    visibilityPercentage: 100
+- assertVisible: 要綁定的 Email
+- takeScreenshot: 08-email-empty
+- tapOn:
+    id: account-email
+- inputText: contact@example.invalid
+- assertVisible: contact@example.invalid
+- takeScreenshot: 08-email-keyboard
+- tapOn:
+    id: app-nav-home
+- extendedWaitUntil:
+    visible:
+      id: booking-origin-query
+    timeout: 15000
+- assertVisible:
+    id: booking-destination-query
 - stopApp

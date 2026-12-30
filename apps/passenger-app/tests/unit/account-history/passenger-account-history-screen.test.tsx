@@ -495,7 +495,7 @@ describe("Native account rendered actions through actual account/raw-session cli
   it("visibly skips unavailable SMS, while retaining profile and available Email actions", async () => {
     const f = fixture(undefined, ["email"]);
     const r = await mountAccount(f);
-    expect(text(r, "account-sms-skipped")).toContain("已略過此外部步驟");
+    expect(text(r, "account-sms-skipped")).toContain("仍可儲存聯絡手機");
     expect(present(r, "account-request-phone")).toBe(false);
     expect(present(r, "account-request-email")).toBe(true);
     expect(f.calls.some((call) => call.url.includes("/otp/"))).toBe(false);
@@ -898,5 +898,117 @@ describe("Native history rendered actions through actual owned list/detail SDK",
     expect(text(r, "history-demo-banner")).toContain("並非真實乘車紀錄");
     const normal = await mountHistory(f);
     expect(present(normal.r, "history-demo-banner")).toBe(false);
+  });
+});
+
+describe("Account contact details and recovery", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  it("keeps empty fields visibly labelled and editable when the keyboard opens", async () => {
+    const f = fixture();
+    const r = await mountAccount(f);
+    await enter(r, "account-name", "");
+    await enter(r, "account-phone", "");
+    expect(
+      r.root.findByType("ScrollView").props.keyboardShouldPersistTaps,
+    ).toBe("handled");
+    await enter(r, "account-phone", "0900000000");
+    await press(r, "account-request-phone");
+    for (const id of [
+      "account-name",
+      "account-phone",
+      "account-email",
+      "account-code",
+    ]) {
+      const { style, placeholder, accessibilityLabel } = r.root.findByProps({
+        testID: id,
+      }).props;
+      expect(placeholder).toBeTruthy();
+      expect(style.borderWidth).toBeGreaterThan(0);
+      expect(style.minHeight).toBeGreaterThanOrEqual(44);
+      expect(
+        r.root
+          .findAllByType("Text")
+          .some((t: any) => t.children.join("") === accessibilityLabel),
+      ).toBe(true);
+    }
+  });
+  it.each([
+    ["/me", "account-reload", "account-error"],
+    ["/auth/providers", "account-retry-providers", "account-provider-error"],
+    ["/me/identities", "account-reload-identities", "account-identity-error"],
+  ])(
+    "recovers from a stalled %s without applying its late result",
+    async (path, retry, failure) => {
+      vi.useFakeTimers();
+      let n = 0;
+      const old = deferred();
+      const f = fixture(async (url) => {
+        if (!url.endsWith(path)) return;
+        if (++n === 1) {
+          await old.promise;
+          if (path === "/me")
+            return reply(200, {
+              data: { account: { ...account, displayName: "舊資料" } },
+            });
+          if (path === "/auth/providers")
+            return reply(200, { data: { providers: [] } });
+          return reply(503, { error: { code: "unavailable" } });
+        }
+        if (path === "/me/identities")
+          return reply(200, { data: { identities: [] } });
+      });
+      const r = await mountAccount(f);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(14999);
+      });
+      expect(present(r, "account-loading")).toBe(true);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(present(r, "account-loading")).toBe(false);
+      expect(text(r, failure)).toContain("重試");
+      expect(r.root.findByProps({ testID: retry }).props.disabled).toBe(false);
+      if (path !== "/me") await enter(r, "account-name", "保留編輯");
+      await press(r, retry);
+      await act(async () => {
+        old.resolve();
+      });
+      expect(n).toBe(2);
+      expect(present(r, failure)).toBe(false);
+      expect(present(r, "account-request-email")).toBe(true);
+      expect(r.root.findByProps({ testID: "account-name" }).props.value).toBe(
+        path === "/me" ? account.displayName : "保留編輯",
+      );
+      expect(f.calls.some((c) => c.url.includes("/otp/"))).toBe(false);
+    },
+  );
+  it("never resubmits a consumed code when the account read after verification hangs", async () => {
+    vi.useFakeTimers();
+    let reads = 0;
+    const old = deferred();
+    const f = fixture(async (url) => {
+      if (url.endsWith("/me") && ++reads === 2) await old.promise;
+      return undefined;
+    });
+    const r = await mountAccount(f);
+    await press(r, "account-request-phone");
+    await enter(r, "account-code", "123456");
+    await act(async () => {
+      void r.root.findByProps({ testID: "account-verify" }).props.onPress();
+      await vi.advanceTimersByTimeAsync(15000);
+    });
+    expect(present(r, "account-loading")).toBe(false);
+    expect(present(r, "account-proof")).toBe(false);
+    expect(text(r, "account-notice")).toContain("驗證已完成");
+    await press(r, "account-reload");
+    await act(async () => {
+      old.resolve();
+    });
+    expect(reads).toBe(3);
+    expect(f.calls.filter((c) => c.url.endsWith("/otp/verify"))).toHaveLength(
+      1,
+    );
   });
 });
