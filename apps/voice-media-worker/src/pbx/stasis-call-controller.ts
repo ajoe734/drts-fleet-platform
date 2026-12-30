@@ -270,9 +270,10 @@ interface ExternalMediaRef {
   endedAt?: string | undefined;
 }
 
-/** PBX told that a channel left Stasis, is being ended or is destroyed. */
+/** An event told that a channel left Stasis, is being ended or is destroyed. */
 interface ToldEnd {
-  /** When PBX sent the last event that told it. */
+  /** As the event gave it. */
+  creationtime: string | undefined;
   timestamp: string | undefined;
   /** PBX's answer that it still has the channel does not refute this: it was told
    * before the `StasisStart` that PBX had sent earlier, or it is that a caller
@@ -289,9 +290,8 @@ interface HeldChannel extends ExternalMediaRef {
    * either. Events can leave it out like the one that told of this channel, so
    * `channel` stays what that one said. */
   answeredTime?: string | null;
-  /** Ends that PBX told under its id and name, by the creation time that the
-   * event gave. */
-  toldEnds?: Map<string | undefined, ToldEnd>;
+  /** Ends that PBX told under its id and name. */
+  toldEnds?: ToldEnd[];
   /** It left Stasis or PBX is ending it. */
   ended?: true;
   /** PBX told that end, or did not answer a request to hang it up, since it
@@ -354,9 +354,9 @@ interface AnsweredChannel extends ExternalMediaRef {
   /** When PBX last told that it was asked to hang it up, unless it confirmed the
    * channel since. */
   hangupAskedAt?: string | undefined;
-  /** A call of it ended. No `StasisStart` that PBX sent until then begins
-   * another. */
-  servedUntil?: string | undefined;
+  /** When PBX sent the last `StasisStart` of it whose call is over. Neither that
+   * one nor an earlier one begins another call. */
+  servedAt?: string | undefined;
   expiresAt: number;
 }
 
@@ -2938,7 +2938,7 @@ export class StasisCallController extends EventEmitter {
       !isSameCarrierChannel(call.carrierChannel, channel) ||
       precedesCarrierCreation(call.carrierChannel, timestamp)
     ) {
-      if (this.isLeftBy(call, event))
+      if (this.hasLeft(call.caller))
         await this.endLeftCall(call, "carrier_channel_destroyed");
       return;
     }
@@ -3204,7 +3204,7 @@ export class StasisCallController extends EventEmitter {
       if (carrierEnd) this.emit("call.handoff_carrier_ended", carrierEnd);
       return;
     }
-    if (call && this.isLeftBy(call, event)) {
+    if (call && this.hasLeft(call.caller)) {
       await this.endLeftCall(call, "inbound_stasis_end");
       return;
     }
@@ -3341,7 +3341,7 @@ export class StasisCallController extends EventEmitter {
       !isSameCarrierChannel(call.carrierChannel, event.channel) ||
       precedesCarrierCreation(call.carrierChannel, event.timestamp)
     ) {
-      if (this.isLeftBy(call, event))
+      if (this.hasLeft(call.caller))
         await this.endLeftCall(call, "hangup_request");
       return;
     }
@@ -4525,8 +4525,8 @@ export class StasisCallController extends EventEmitter {
     const sentAt = parseAriTime(event.timestamp);
     if (
       this.answeredUnder(event.channel.id).some(
-        ({ servedUntil, ...served }) =>
-          sentAt <= parseAriTime(servedUntil) &&
+        ({ servedAt, ...served }) =>
+          sentAt <= parseAriTime(servedAt) &&
           isSameNode(served, eventNode(event)) &&
           isSameChannel(served.channel, event.channel),
       )
@@ -4543,26 +4543,17 @@ export class StasisCallController extends EventEmitter {
     return isSameNode(ended, eventNode(event));
   }
 
-  /** `endedCarrierChannels` tells a replay by the creation time alone. If one
-   * of the events had none, the time at which PBX sent it does. `servedUntil`:
-   * his call hangs him up. `leftAt`: he had none, so each replay does. */
+  /** What the `StasisStart` of this caller began is over, or it began nothing.
+   * `endedCarrierChannels` tells a replay by the creation time alone; without
+   * one, the time at which PBX sent it does. `servedAt`: his call hangs him up,
+   * so a replay is ignored. `leftAt`: he had none, so each replay does it. */
   private recordOver(
     caller: HeldChannel,
-    at: "servedUntil" | "leftAt",
+    at: "servedAt" | "leftAt",
   ): void {
-    const { channel, ...ref } = asAnswered(caller);
-    let overAt = caller.aliveAt;
-    for (const [creationtime, { timestamp }] of caller.toldEnds ?? []) {
-      if (
-        creationtime === undefined ||
-        channel.creationtime === undefined ||
-        creationtime === channel.creationtime
-      )
-        overAt = latest(overAt, timestamp);
-    }
-    if (overAt === undefined) return;
-    const told = this.recordAnswer({ ...ref, channel }, false)!;
-    told[at] = latest(told[at], overAt);
+    if (caller.aliveAt === undefined) return;
+    const told = this.recordAnswer(caller, false)!;
+    told[at] = latest(told[at], caller.aliveAt);
   }
 
   private recordDestroyedCarrierChannel(call: CallState): void {
@@ -5128,8 +5119,13 @@ export class StasisCallController extends EventEmitter {
         continue;
       const { end, endedAt } = told;
       const leftAt = latest(told.leftAt, told.hangupAskedAt);
-      if (parseAriTime(held.aliveAt) <= parseAriTime(leftAt))
-        this.noteEnd(held, told.channel, leftAt, true);
+      if (parseAriTime(held.aliveAt) <= parseAriTime(leftAt)) {
+        (held.toldEnds ??= []).push({
+          creationtime: told.channel.creationtime,
+          timestamp: leftAt,
+          isFinal: true,
+        });
+      }
       if (
         !end ||
         // That was an earlier channel. One that left can enter Stasis again, but
@@ -5220,34 +5216,26 @@ export class StasisCallController extends EventEmitter {
       if (externalMediaLeg) this.noteMediaLegNews(externalMediaLeg, news);
     }
     const call = this.calls.get(channel.id);
-    const isLeftInSetup =
-      event?.type === "StasisEnd" &&
-      (call?.phase === "admitting" || call?.phase === "bridging");
+    const isInSetup = call?.phase === "admitting" || call?.phase === "bridging";
     for (const held of this.heldUnder(channel.id)) {
-      const { channel: own } = asAnswered(held);
       if (this.isAboutLaterHolder(news, held)) {
         held.claimed = true;
       } else if (
         ended &&
         isSameNode(held, news) &&
-        isSameChannel(own, channel) &&
-        !precedesCarrierCreation(own, timestamp)
+        isSameChannel(held.channel, channel) &&
+        !precedesCarrierCreation(held.channel, timestamp)
       ) {
         held.ended = true;
         held.endUnanswered = true;
-        this.noteEnd(
-          held,
-          news.channel,
+        (held.toldEnds ??= []).push({
+          creationtime: channel.creationtime,
           timestamp,
-          isLeftInSetup && held === call?.caller,
-        );
+          isFinal: event.type === "StasisEnd" && isInSetup,
+        });
         if (event.type === "ChannelDestroyed") {
           // Without a creation time this can be about an earlier channel.
-          if (
-            isSameCarrierChannel(held.channel, channel) ||
-            isSameCarrierChannel(own, channel)
-          )
-            held.gone = true;
+          if (isSameCarrierChannel(held.channel, channel)) held.gone = true;
           else held.claimed = true;
         }
       } else {
@@ -5267,22 +5255,6 @@ export class StasisCallController extends EventEmitter {
     return this.canHaveIdOf({ ...other, endedAt: timestamp }, asAnswered(held));
   }
 
-  private noteEnd(
-    held: HeldChannel,
-    { creationtime }: CarrierChannelIdentity,
-    timestamp: string | undefined,
-    isFinal = false,
-  ): void {
-    const ends = (held.toldEnds ??= new Map<string | undefined, ToldEnd>());
-    const told = ends.get(creationtime);
-    ends.set(creationtime, {
-      timestamp: isEarlier(timestamp, told?.timestamp)
-        ? told?.timestamp
-        : timestamp,
-      isFinal: isFinal || told?.isFinal === true,
-    });
-  }
-
   /** What the `StasisStart` of `held` began is over. PBX can still have the
    * channel then, to be hung up, but nothing is begun for it. The creation time
    * tells whose end it was. If either is unknown, the order in which PBX sent the
@@ -5290,37 +5262,18 @@ export class StasisCallController extends EventEmitter {
    * channel or came after it. But PBX's answer who has the id goes first if it
    * can still tell the creation time, or refute an end without one. */
   private hasLeft(held: HeldChannel): boolean {
-    const isTimed = held.channel.creationtime !== undefined;
     const own = asAnswered(held).channel.creationtime;
-    return [...(held.toldEnds ?? [])].some(
-      ([creationtime, { timestamp, isFinal }]) => {
-        if (own !== undefined && creationtime === own)
-          return !isEarlier(timestamp, held.aliveAt);
-        return (
-          parseAriTime(held.aliveAt) <= parseAriTime(timestamp) &&
-          (creationtime === undefined
-            ? !isTimed || isFinal
-            : held.answeredTime === null)
-        );
-      },
-    );
-  }
-
-  /** This event told that the caller left, although it does not name him as his
-   * `StasisStart` did. */
-  private isLeftBy({ caller }: CallState, event: AriChannelEvent): boolean {
-    return (
-      isSameNode(caller, eventNode(event)) &&
-      isSameChannel(asAnswered(caller).channel, event.channel) &&
-      this.hasLeft(caller)
+    return (held.toldEnds ?? []).some(({ creationtime, timestamp, isFinal }) =>
+      creationtime === own
+        ? !isEarlier(timestamp, held.aliveAt)
+        : parseAriTime(held.aliveAt) <= parseAriTime(timestamp) &&
+          (creationtime === undefined ? isFinal : held.answeredTime === null),
     );
   }
 
   /** Ends the call of a caller who left. A recording ends only with an event that
    * names him as his `StasisStart` did, and that can still come. */
   private async endLeftCall(call: CallState, reason: string): Promise<void> {
-    if (call.caller.gone) return this.endLostCall(call);
-    if (this.calls.get(call.channelId) !== call) return;
     this.savePendingRecordingEnd(call);
     await this.endCall(call, reason);
   }
@@ -5475,7 +5428,7 @@ export class StasisCallController extends EventEmitter {
     this.calls.delete(call.channelId);
     this.recordEndedCarrierChannel(call);
     this.recordDestroyedCarrierChannel(call);
-    this.recordOver(call.caller, "servedUntil");
+    this.recordOver(call.caller, "servedAt");
     const media = call.externalMediaChannelId
       ? this.externalMediaRef(call, call.externalMediaChannelId)
       : undefined;
@@ -5957,10 +5910,7 @@ export class StasisCallController extends EventEmitter {
       // Nothing more is done for that call while PBX is asked again.
       holder.bridgeLegDestroyed = true;
       // Unreadable: serve a caller like any other.
-      const isThere =
-        (await this.lookUp(later)) !== "gone" &&
-        !later.ended &&
-        !this.hasLeft(later);
+      const isThere = (await this.lookUp(later)) !== "gone" && !later.ended;
       if (this.stopped) return isThere;
       if (isThere) {
         if (this.calls.get(channelId) === holder) this.markCallLost(holder);
