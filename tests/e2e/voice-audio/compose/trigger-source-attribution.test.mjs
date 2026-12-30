@@ -2831,6 +2831,8 @@ const f5aBrand1 = "brand-sentinel-1111";
 const f5aOtherBrand = "brand-sentinel-9999";
 const f5aLegA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const f5aLegB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const f5aLegC = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const f5aLegD = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 
 function f5aAdmitReply(request) {
   return {
@@ -2851,6 +2853,8 @@ function assertNoF5aSecrets(source) {
     f5aOtherBrand,
     f5aLegA,
     f5aLegB,
+    f5aLegC,
+    f5aLegD,
   ]) {
     assert.equal(serialized.includes(secret), false, `leaked ${secret}`);
   }
@@ -4369,5 +4373,406 @@ test("F7: POST recording-confirmation-evidence/query checks carrier_leg_id and b
     assert.equal(r3.statusCode, 201);
     assert.equal(h.stats().forwarded, 3);
     assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 0 });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Round 8 — F7 (recording query requires positive current carrier_leg_id) and
+// F5 (events.legId and other-channel admitted carrier_leg_id checks).
+// ---------------------------------------------------------------------------
+
+function makeControlEventCommand(legId) {
+  const base = {
+    source: "voice_media_worker",
+    sourceEventId: "event-local-test",
+    occurredAt: "2026-12-30T10:00:00.000Z",
+    sequence: 1,
+    mediaEpoch: 0,
+    eventType: "speech_start",
+  };
+  return legId === undefined ? base : { ...base, legId };
+}
+
+test("F7 (Round 8): recording-confirmation-evidence/query requires positive current carrier_leg_id", async (t) => {
+  const missingLegAdmit = () => ({
+    sessionId: current,
+    brandId: f5aBrand1,
+    recordingEligible: false,
+  });
+  for (const path of [
+    "recording-confirmation-evidence/query",
+    "recording-confirmation-evidence/query/",
+  ]) {
+    const h = await runBindingIntegrityScenario(t, {
+      admitReply: missingLegAdmit,
+    });
+    h.stasis();
+    h.bridge();
+    await h.admit("current-leg");
+    await assert.rejects(
+      h.send(path, makeRecordingQueryBody(f5aBrand1, f5aLegC)),
+      (err) => err.code === "trigger_source_error",
+      path,
+    );
+    const s = h.stats();
+    assertCleanRejectionNoToolEffects(
+      s,
+      EXPECTED_F5_SESSION_READY_UNKNOWN("recording_confirmation_query"),
+    );
+    assertNoF5aSecrets(s.voiceApiSource);
+  }
+  {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: (req) =>
+        req.providerCallId === "old-leg"
+          ? { sessionId: previous, brandId: f5aBrand1, carrierLegId: f5aLegA }
+          : { sessionId: current, brandId: f5aBrand1, recordingEligible: false },
+    });
+    await assert.rejects(
+      h.send(
+        "recording-confirmation-evidence/query",
+        makeRecordingQueryBody(f5aBrand1, f5aLegC),
+      ),
+      (err) => err.code === "trigger_source_error",
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 0);
+    assert.equal(s.played, 0);
+    assert.equal(s.commands, 0);
+    assert.equal(s.rejectionCount, 1);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+    assert.deepEqual(
+      s.voiceApiSource,
+      EXPECTED_F5_SESSION_READY_UNKNOWN("recording_confirmation_query"),
+    );
+    assertNoF5aSecrets(s.voiceApiSource);
+  }
+  {
+    // Positive control: carrierLegId present without brandId still forwards matching leg.
+    const h = await runBindingIntegrityScenario(t, {
+      admitReply: () => ({ sessionId: current, carrierLegId: f5aLegB }),
+    });
+    h.stasis();
+    h.bridge();
+    await h.admit("current-leg");
+    const res = await h.send(
+      "recording-confirmation-evidence/query",
+      makeRecordingQueryBody(f5aBrand1, f5aLegB),
+    );
+    assert.equal(res.statusCode, 201);
+    assert.equal(h.stats().forwarded, 1);
+    assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 0 });
+    assert.equal(h.stats().voiceApiSource, undefined);
+  }
+});
+
+test("F5 (Round 8): events rejects prior legId, malformed body, and extra segment while preserving multi-leg controls", async (t) => {
+  const cmdA = makeControlEventCommand(f5aLegA);
+  for (const path of ["events", "events/"]) {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+      priorPost: (post) => post(previous, "events", cmdA),
+    });
+    await assert.rejects(
+      h.post(current, path, cmdA),
+      (err) => err.code === "trigger_source_error",
+      path,
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 0, path);
+    assert.equal(s.played, 0, path);
+    assert.equal(s.commands, 0, path);
+    assert.equal(s.rejectionCount, 1, path);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 }, path);
+    assert.deepEqual(
+      s.voiceApiSource,
+      EXPECTED_F5_SESSION_READY_UNKNOWN("events"),
+      path,
+    );
+    assertNoF5aSecrets(s.voiceApiSource);
+  }
+  for (const spec of [
+    {
+      name: "empty legId",
+      path: "events",
+      body: makeControlEventCommand(""),
+      requestKind: "events",
+    },
+    {
+      name: "non-string legId",
+      path: "events",
+      body: makeControlEventCommand(123),
+      requestKind: "events",
+    },
+    {
+      name: "null body",
+      path: "events",
+      body: null,
+      requestKind: "events",
+    },
+    {
+      name: "extra segment",
+      path: "events/extra",
+      body: makeControlEventCommand(f5aLegB),
+      requestKind: "other_session_post",
+    },
+  ]) {
+    const h = await runBindingIntegrityScenario(t, {
+      admitReply: f5aAdmitReply,
+    });
+    h.stasis();
+    h.bridge();
+    await h.admit("current-leg");
+    await assert.rejects(
+      h.post(current, spec.path, spec.body),
+      (err) => err.code === "trigger_source_error",
+      spec.name,
+    );
+    const s = h.stats();
+    assertCleanRejectionNoToolEffects(
+      s,
+      EXPECTED_F5_SESSION_READY_UNKNOWN(spec.requestKind),
+    );
+    assertNoF5aSecrets(s.voiceApiSource);
+  }
+  {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+      priorPost: (post) => post(previous, "events", cmdA),
+    });
+    await assert.rejects(
+      h.post(previous, "events", makeControlEventCommand(f5aLegB)),
+      (err) => err.code === "trigger_source_error",
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 0);
+    assert.equal(s.rejectionCount, 1);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+    assert.equal(s.voiceApiSource.category, "unknown");
+    assert.equal(s.voiceApiSource.previousSessionMatch, null);
+    assertNoF5aSecrets(s.voiceApiSource);
+  }
+  {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+      priorPost: (post) => post(previous, "events", cmdA),
+    });
+    assert.equal(
+      (await h.post(current, "events", makeControlEventCommand(f5aLegB)))
+        .statusCode,
+      201,
+    );
+    assert.equal(
+      (await h.post(current, "events/", makeControlEventCommand(f5aLegB)))
+        .statusCode,
+      201,
+    );
+    assert.equal(
+      (await h.post(current, "events", makeControlEventCommand(undefined)))
+        .statusCode,
+      201,
+    );
+    assert.equal(
+      (await h.post(current, "events", makeControlEventCommand(null)))
+        .statusCode,
+      201,
+    );
+    assert.equal(
+      (await h.post(current, "events", makeControlEventCommand(f5aLegD)))
+        .statusCode,
+      201,
+    );
+    assert.equal(h.stats().forwarded, 5);
+    assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 0 });
+    await assert.rejects(
+      h.post(previous, "events", cmdA),
+      (err) => err.code === "trigger_source_error",
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 5);
+    assert.equal(s.voiceApiSource.category, "bound_other_session");
+    assert.equal(s.voiceApiSource.previousSessionMatch, true);
+    assert.equal(s.voiceApiSource.sameSession, false);
+    assertNoF5aSecrets(s.voiceApiSource);
+  }
+});
+
+test("F5 (Round 8): rejects carrier_leg_id bound to another admitted channel when current omits carrierLegId", async (t) => {
+  const admitMissingCurrentWithOldLeg = (req) =>
+    req.providerCallId === "old-leg"
+      ? f5aAdmitReply(req)
+      : { sessionId: current, brandId: f5aBrand1, recordingEligible: false };
+  const cmdA = makeControlEventCommand(f5aLegA);
+  for (const spec of [
+    {
+      name: "pbx-recording-events",
+      path: "pbx-recording-events",
+      body: makeSpeechConsentPayload(f5aLegA),
+      requestKind: "recording_events",
+    },
+    {
+      name: "pbx-recording-events/",
+      path: "pbx-recording-events/",
+      body: makeSpeechConsentPayload(f5aLegA),
+      requestKind: "recording_events",
+    },
+    {
+      name: "recording-events",
+      path: "recording-events",
+      body: schemaShapedClosure({ brandId: f5aBrand1, legId: f5aLegA }),
+      requestKind: "recording_events",
+    },
+    {
+      name: "recording-events/",
+      path: "recording-events/",
+      body: schemaShapedClosure({ brandId: f5aBrand1, legId: f5aLegA }),
+      requestKind: "recording_events",
+    },
+    {
+      name: "pbx-recorded-disclosure",
+      path: "pbx-recorded-disclosure",
+      body: schemaShapedDisclosure("current-leg", f5aLegA),
+      requestKind: "recorded_disclosure",
+    },
+    {
+      name: "pbx-recorded-disclosure/",
+      path: "pbx-recorded-disclosure/",
+      body: schemaShapedDisclosure("current-leg", f5aLegA),
+      requestKind: "recorded_disclosure",
+    },
+    {
+      name: "events",
+      path: "events",
+      body: cmdA,
+      requestKind: "events",
+    },
+    {
+      name: "events/",
+      path: "events/",
+      body: cmdA,
+      requestKind: "events",
+    },
+    {
+      name: "pbx-booking-readback-evidence",
+      path: "pbx-booking-readback-evidence",
+      body: { carrierChannelId: "current-leg", carrierLegId: f5aLegA },
+      requestKind: "booking_control",
+    },
+    {
+      name: "pbx-handoff-carrier-close",
+      path: "pbx-handoff-carrier-close",
+      body: { carrierChannelId: "current-leg", carrierLegId: f5aLegA },
+      requestKind: "handoff",
+    },
+    {
+      name: "reverse admit order events",
+      path: "events",
+      body: cmdA,
+      requestKind: "events",
+      reverseAdmit: true,
+    },
+  ]) {
+    const h = await runBindingIntegrityScenario(t, {
+      admitReply: admitMissingCurrentWithOldLeg,
+    });
+    h.stasis();
+    h.bridge();
+    if (spec.reverseAdmit) {
+      await h.admit("old-leg");
+      await h.admit("current-leg");
+    } else {
+      await h.admit("current-leg");
+      await h.admit("old-leg");
+    }
+    await assert.rejects(
+      h.post(current, spec.path, spec.body),
+      (err) => err.code === "trigger_source_error",
+      spec.name,
+    );
+    const s = h.stats();
+    assertCleanRejectionNoToolEffects(s, {
+      ...EXPECTED_F5_SESSION_READY_UNKNOWN(spec.requestKind),
+      ordinal: 3,
+    });
+    assertNoF5aSecrets(s.voiceApiSource);
+  }
+  {
+    const h = await runBindingIntegrityScenario(t, {
+      admitReply: admitMissingCurrentWithOldLeg,
+    });
+    h.stasis();
+    h.bridge();
+    await h.admit("current-leg");
+    await h.admit("old-leg");
+    assert.equal(
+      (
+        await h.post(
+          current,
+          "pbx-recording-events",
+          makeSpeechConsentPayload(f5aLegB),
+        )
+      ).statusCode,
+      201,
+    );
+    assert.equal(
+      (
+        await h.post(
+          current,
+          "recording-events",
+          schemaShapedClosure({ brandId: f5aBrand1, legId: f5aLegB }),
+        )
+      ).statusCode,
+      201,
+    );
+    assert.equal(
+      (
+        await h.post(
+          current,
+          "pbx-recorded-disclosure",
+          schemaShapedDisclosure("current-leg", f5aLegB),
+        )
+      ).statusCode,
+      201,
+    );
+    assert.equal(
+      (await h.post(current, "events", makeControlEventCommand(f5aLegB)))
+        .statusCode,
+      201,
+    );
+    assert.equal(
+      (await h.post(current, "events", makeControlEventCommand(undefined)))
+        .statusCode,
+      201,
+    );
+    assert.equal(h.stats().forwarded, 5);
+    assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 0 });
+    for (const [idx, leg] of [
+      [8, f5aLegA],
+      [9, f5aLegC],
+    ]) {
+      await assert.rejects(
+        h.send(
+          "recording-confirmation-evidence/query",
+          makeRecordingQueryBody(f5aBrand1, leg),
+        ),
+        (err) => err.code === "trigger_source_error",
+      );
+      if (idx === 8) {
+        const s = h.stats();
+        assert.equal(s.voiceApiSource.category, "unknown");
+        assert.equal(
+          s.voiceApiSource.requestKind,
+          "recording_confirmation_query",
+        );
+        assert.equal(s.voiceApiSource.ordinal, idx);
+        assertNoF5aSecrets(s.voiceApiSource);
+      }
+    }
+    assert.equal(h.stats().forwarded, 5);
+    assert.deepEqual(h.stats().foreign, { ari: 0, voiceApi: 2 });
   }
 });

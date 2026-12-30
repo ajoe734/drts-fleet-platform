@@ -1,23 +1,30 @@
 // De-identified observer of the createScenarioCall / triggerApi boundary.
 // Fails closed before observation on unverifiable or contradictory `sessions`
 // POST/GET, top-level `capabilities` POST, and
-// `recording-confirmation-evidence/query` POST requests (missing session
-// segment, before carrier StasisStart, pending or ambiguous binding, or
-// another session/leg) via line.diagnostics().foreign.voiceApi without
-// altering valid same-session forwarding, timing, or admission logic.
+// `recording-confirmation-evidence/query` POST requests (requiring positive
+// admitted `carrier_leg_id` evidence on the current call; brand alone is
+// insufficient while `carrier_leg_id` remains optional for admissions and
+// session-routed calls), missing session segment, before carrier StasisStart,
+// pending or ambiguous binding, or another session/leg via
+// line.diagnostics().foreign.voiceApi without altering valid same-session
+// forwarding, timing, or admission logic.
 // Each library carries at most the preceding call's unambiguously bound
 // session, optional carrier_leg_id, and optional brand_id tokens, so no raw
 // identifier is retained across calls or emitted.
 // Before forwarding or tool observation, requests also verify
 // contract-defined same-call body identity (`trustedContext.voiceSessionId`
 // and optional `trustedContext.confirmationUtterance.callerLegId` as
-// voiceSessionId for `tool-executions`, optional `payload.callerLegId` as
-// admitted `carrier_leg_id` for `pbx-recording-events`, optional admitted
+// voiceSessionId for `tool-executions`, optional `events.legId` rejecting legs
+// known to belong to the prior call or another admitted channel without
+// assuming a single leg role, optional `payload.callerLegId` as admitted
+// `carrier_leg_id` for `pbx-recording-events`, optional admitted
 // `carrier_leg_id`/`brand_id` contradictions on recording and PBX routes
-// without comparing SIP Call-ID to recording `scope.callId`, and
-// `carrierChannelId` contradictions on PBX routes), normalize trailing empty
-// route segments to stay aligned with `call-source.mjs`, and reject
-// cross-call reuse of the preceding call's bound session or carrier leg.
+// including legs bound to another admitted channel even when the current call
+// omitted `carrier_leg_id`, without comparing SIP Call-ID to recording
+// `scope.callId`, and `carrierChannelId` contradictions on PBX routes),
+// normalize trailing empty route segments to stay aligned with
+// `call-source.mjs`, and reject cross-call reuse of the preceding call's
+// bound session or carrier leg.
 
 export const VOICE_API_SOURCE_CATEGORIES = Object.freeze([
   "bound_other_session",
@@ -288,7 +295,50 @@ function inspectSessionBody(
   request,
   hashId,
   matchesPriorCarrierLeg,
+  matchesOtherChannelCarrierLeg,
 ) {
+  if (rest[0] === "events") {
+    const parsed = parseJsonBody(request);
+    if (
+      request?.body !== undefined &&
+      (!parsed.ok || !isPlainObject(parsed.value))
+    ) {
+      return { bodyOk: false, bodyContradictsRoute: false };
+    }
+    let bodyOk = rest.length === 1;
+    let bodyContradictsRoute = false;
+    if (
+      parsed.ok &&
+      isPlainObject(parsed.value) &&
+      Object.hasOwn(parsed.value, "legId") &&
+      parsed.value.legId !== undefined &&
+      parsed.value.legId !== null
+    ) {
+      if (!nonEmptyString(parsed.value.legId)) {
+        bodyOk = false;
+      } else {
+        const legKey = diagnostic(() =>
+          hashId("carrier_leg", parsed.value.legId),
+        );
+        if (
+          !legKey ||
+          matchesPriorCarrierLeg(parsed.value.legId) ||
+          matchesOtherChannelCarrierLeg(legKey)
+        ) {
+          bodyOk = false;
+        }
+        if (
+          bound &&
+          bound !== token &&
+          boundCarrierLeg &&
+          legKey === boundCarrierLeg
+        ) {
+          bodyContradictsRoute = true;
+        }
+      }
+    }
+    return { bodyOk, bodyContradictsRoute };
+  }
   if (rest[0] === "tool-executions") {
     const parsed = parseJsonBody(request);
     if (!parsed.ok || !isPlainObject(parsed.value)) {
@@ -384,7 +434,8 @@ function inspectSessionBody(
           if (
             !legKey ||
             (boundCarrierLeg && legKey !== boundCarrierLeg) ||
-            (!boundCarrierLeg && matchesPriorCarrierLeg(payload.callerLegId))
+            matchesPriorCarrierLeg(payload.callerLegId) ||
+            matchesOtherChannelCarrierLeg(legKey)
           ) {
             bodyOk = false;
           }
@@ -457,7 +508,8 @@ function inspectSessionBody(
             if (
               !legKey ||
               (boundCarrierLeg && legKey !== boundCarrierLeg) ||
-              (!boundCarrierLeg && matchesPriorCarrierLeg(container.legId))
+              matchesPriorCarrierLeg(container.legId) ||
+              matchesOtherChannelCarrierLeg(legKey)
             ) {
               bodyOk = false;
             }
@@ -545,8 +597,8 @@ function inspectSessionBody(
             if (
               !legKey ||
               (boundCarrierLeg && legKey !== boundCarrierLeg) ||
-              (!boundCarrierLeg &&
-                matchesPriorCarrierLeg(container.carrierLegId))
+              matchesPriorCarrierLeg(container.carrierLegId) ||
+              matchesOtherChannelCarrierLeg(legKey)
             ) {
               bodyOk = false;
             }
@@ -755,6 +807,13 @@ export function trackTriggerSource(
       diagnostic(
         () => prev.hashId("carrier_leg", rawCarrierLegId) === prev.carrierLeg,
       ) === true
+    );
+  }
+
+  function matchesOtherChannelCarrierLeg(legKey) {
+    if (!carrier || !legKey) return false;
+    return [...admitted].some(
+      ([k, b]) => k !== carrier && b.carrierLeg === legKey,
     );
   }
 
@@ -1065,12 +1124,7 @@ export function trackTriggerSource(
         const reusedPriorCurrent = Boolean(
           carrierObserved && bound && reusedPriorChannels.has(carrier),
         );
-        const elsewhereByLeg =
-          carrierObserved && legKey
-            ? [...admitted].some(
-                ([k, b]) => k !== carrier && b.carrierLeg === legKey,
-              )
-            : false;
+        const elsewhereByLeg = matchesOtherChannelCarrierLeg(legKey);
         const sharedBoundSession =
           carrierObserved && bound
             ? [...admitted].some(([k, b]) => k !== carrier && b.session === bound)
@@ -1088,9 +1142,8 @@ export function trackTriggerSource(
           hasValidScope &&
           diagnostic(() => prior.hashId("brand", queryBrandId) !== prior.brand) ===
             true;
-        const legMatches = boundCarrierLeg
-          ? legKey === boundCarrierLeg
-          : matchedPriorLeg !== true;
+        const legMatches =
+          Boolean(boundCarrierLeg) && legKey === boundCarrierLeg;
         const brandMatches = boundBrand ? brandKey === boundBrand : true;
 
         reusedPriorSession = reusedPriorCurrent;
@@ -1216,6 +1269,7 @@ export function trackTriggerSource(
               request,
               hashId,
               matchesPriorCarrierLeg,
+              matchesOtherChannelCarrierLeg,
             ));
           }
         }
