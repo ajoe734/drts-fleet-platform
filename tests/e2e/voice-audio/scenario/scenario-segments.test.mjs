@@ -6633,6 +6633,43 @@ test("the source keeps the sound back when its readback counts no more", async (
   }
 });
 
+test("an offer of any kind may be prepared on the call before the sound", async (t) => {
+  for (const [name, args, effect] of [
+    ["prepare_booking", {}, "create_booking"],
+    ["prepare_booking_cancellation", { booking_ref: ORDER }, "cancel_booking"],
+    ["prepare_booking_change", { booking_ref: ORDER }, "change_booking"],
+  ]) {
+    const h = await call(t, C06, BYSTANDER);
+    await h.asked();
+    h.latest = "p1";
+    await h.tool(name, args, {
+      task_ref: "task-p1",
+      operation_ref: "operation-p1",
+      proposal_ref: "p1",
+      proposal_version: 1,
+      effect,
+      booking_ref: ORDER,
+      authoritative_readback: ORDER_READBACK,
+      expires_at: new Date(Date.now() + 180_000).toISOString(),
+    });
+    await h.present("p1", { ...PLACED, effect });
+    await h.assistant(ORDER_READBACK);
+    await h.arm("p1");
+    await h.played(1);
+    const run = await h.done;
+    await h.says("p1");
+    await h.decide("p1", "unclear", { decision_status: "unclear" });
+    assert.deepEqual(
+      (await h.left()).clips,
+      locations(...SPOKEN[BYSTANDER]),
+      name,
+    );
+    const { reasons, scenario } = judgeSound(h, run);
+    assert.deepEqual([reasons, scenario.reasons], [[], []], name);
+    assert.equal(scenario.formal_status, "not_run");
+  }
+});
+
 test("a readback that does not count leaves the sound for the next one", async (t) => {
   const h = await call(t, C06, BYSTANDER);
   await openReadback(h, { present: { effect: undefined } });
