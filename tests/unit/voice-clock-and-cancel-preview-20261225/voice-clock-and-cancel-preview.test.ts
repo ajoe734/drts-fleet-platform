@@ -110,7 +110,9 @@ function findGeminiToolResponses(
 }
 
 function findLastOpenAiSessionUpdateInstructions(socket: MockSocket): string {
-  const updates = socket.sent.filter((m) => m.type === "session.update") as Array<{
+  const updates = socket.sent.filter(
+    (m) => m.type === "session.update",
+  ) as Array<{
     session?: { instructions?: string };
   }>;
   return updates.at(-1)?.session?.instructions ?? "";
@@ -251,9 +253,7 @@ describe("VOICE-CLOCK-AND-CANCEL-PREVIEW-20261225: Taipei time context", () => {
       const context = formatTaipeiCurrentTimeContext(now);
       expect(context, c.label).toContain("Asia/Taipei");
       expect(context, c.label).toContain(`${c.date}（${c.weekday}）${c.time}`);
-      expect(context, c.label).toContain(
-        `今天是 ${c.date}（${c.weekday}）`,
-      );
+      expect(context, c.label).toContain(`今天是 ${c.date}（${c.weekday}）`);
       expect(context, c.label).toContain(
         `明天是 ${c.tomorrow.date}（${c.tomorrow.weekday}）`,
       );
@@ -559,6 +559,16 @@ describe("VOICE-CLOCK-AND-CANCEL-PREVIEW-20261225: cancel preview vs booking/cha
   it("keeps prepare_booking and prepare_booking_change readback_instruction verbatim while omitting instruction on rejected cancellation", async () => {
     const sockets: MockSocket[] = [];
     const expiresAt = new Date(Date.now() + 180_000).toISOString();
+    let prepareBookingCalls = 0;
+    const onDemandArgs = {
+      pickup_location_ref: "loc_1",
+      dropoff_location_ref: "loc_2",
+      timing: { mode: "on_demand" },
+      passenger_count: 1,
+    };
+    const nonEmptyModelPcm = Buffer.from(
+      Int16Array.from([4_000, -4_000, 4_000, -4_000, 4_000, -4_000]).buffer,
+    ).toString("base64");
     const route = new NativeVoiceCallRoute({
       sessionId: "sess-preserve-1",
       scopeId: "scope-1",
@@ -581,6 +591,7 @@ describe("VOICE-CLOCK-AND-CANCEL-PREVIEW-20261225: cancel preview vs booking/cha
         ),
       executeToolCall: async (proposal, callId) => {
         if (proposal.name === "prepare_booking") {
+          prepareBookingCalls += 1;
           return {
             tool: "prepare_booking",
             outcome: "ok",
@@ -634,18 +645,77 @@ describe("VOICE-CLOCK-AND-CANCEL-PREVIEW-20261225: cancel preview vs booking/cha
       socket.message({ setupComplete: { sessionId: "g-preserve" } });
       await tick();
 
+      const emitModelAudio = () =>
+        socket.message({
+          serverContent: {
+            modelTurn: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: "audio/pcm;rate=24000",
+                    data: nonEmptyModelPcm,
+                  },
+                },
+              ],
+            },
+            turnComplete: true,
+          },
+        });
+
+      socket.message({
+        toolCall: {
+          functionCalls: [
+            { id: "fc-book-ask", name: "prepare_booking", args: onDemandArgs },
+          ],
+        },
+      });
+      await tick(40);
+      expect(prepareBookingCalls).toBe(0);
+      expect(
+        findGeminiToolResponses(socket).find((r) => r.id === "fc-book-ask")
+          ?.response,
+      ).toMatchObject({
+        tool: "prepare_booking",
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+
+      emitModelAudio();
+      socket.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "fc-book-no-caller",
+              name: "prepare_booking",
+              args: onDemandArgs,
+            },
+          ],
+        },
+      });
+      await tick(40);
+      expect(prepareBookingCalls).toBe(0);
+      expect(
+        findGeminiToolResponses(socket).find(
+          (r) => r.id === "fc-book-no-caller",
+        )?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+
+      emitModelAudio();
+      route.handleInboundAudio(makeSpeechMuLawFrame());
+      for (let i = 0; i < 4; i += 1) {
+        route.handleInboundAudio(makeSilenceMuLawFrame());
+      }
+
       socket.message({
         toolCall: {
           functionCalls: [
             {
               id: "fc-book",
               name: "prepare_booking",
-              args: {
-                pickup_location_ref: "loc_1",
-                dropoff_location_ref: "loc_2",
-                timing: { mode: "on_demand" },
-                passenger_count: 1,
-              },
+              args: onDemandArgs,
             },
             {
               id: "fc-change",
@@ -665,8 +735,9 @@ describe("VOICE-CLOCK-AND-CANCEL-PREVIEW-20261225: cancel preview vs booking/cha
       });
       await tick(60);
 
+      expect(prepareBookingCalls).toBe(1);
       const responses = findGeminiToolResponses(socket);
-      const bookResp = responses.find((r) => r.name === "prepare_booking")!.response;
+      const bookResp = responses.find((r) => r.id === "fc-book")!.response;
       const changeResp = responses.find(
         (r) => r.name === "prepare_booking_change",
       )!.response;
