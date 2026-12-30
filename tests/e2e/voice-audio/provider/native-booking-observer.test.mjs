@@ -4589,7 +4589,12 @@ test("F1b round-4: NativeVoiceCallRoute pre-connect queued audio passes both con
         sessionId,
         scopeId: "test-scope",
         principalId: "test-principal",
-        pbx: { sendAudio() {}, flush() {} },
+        pbx: {
+          sendAudio(_s, _c, onTransmitted) {
+            onTransmitted?.();
+          },
+          flush() {},
+        },
         createDuplexSession: () => call,
         outputSampleRateHz: 8000,
       });
@@ -5598,7 +5603,12 @@ test("F6 round-5: local barge-in and direct cancelResponse record session_cancel
               sessionId,
               scopeId: "test-scope",
               principalId: "test-principal",
-              pbx: { sendAudio() {}, flush() {} },
+              pbx: {
+                sendAudio(_s, _c, onTransmitted) {
+                  onTransmitted?.();
+                },
+                flush() {},
+              },
               createDuplexSession: () => call,
               outputSampleRateHz: 8000,
             })

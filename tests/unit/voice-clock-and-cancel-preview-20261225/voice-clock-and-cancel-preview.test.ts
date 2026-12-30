@@ -573,7 +573,12 @@ describe("VOICE-CLOCK-AND-CANCEL-PREVIEW-20261225: cancel preview vs booking/cha
       sessionId: "sess-preserve-1",
       scopeId: "scope-1",
       principalId: "native_voice_provider",
-      pbx: { sendAudio: () => undefined, flush: () => undefined },
+      pbx: {
+        sendAudio: (_sessionId, _chunk, onTransmitted) => {
+          onTransmitted?.();
+        },
+        flush: () => undefined,
+      },
       outputSampleRateHz: 8_000,
       createDuplexSession: () =>
         new GeminiLiveDuplexSession(

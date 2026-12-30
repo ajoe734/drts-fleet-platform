@@ -1,0 +1,1102 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { VoiceToolExecutionResult } from "@drts/contracts";
+import { VoiceMediaOutputFence } from "../../../apps/voice-media-worker/src/media/output-fence";
+import { ExternalMediaSocket } from "../../../apps/voice-media-worker/src/pbx/external-media-socket";
+import type { PbxWebSocketEvent } from "../../../apps/voice-media-worker/src/pbx/pbx-websocket-transport";
+import type {
+  NativeVoiceDuplexEvent,
+  NativeVoiceTransportEvent,
+  NativeVoiceTransportLike,
+} from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
+import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session";
+import { createNativeToolCallExecutor } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
+import { NativeVoiceCallRoute } from "../../../apps/voice-media-worker/src/server/native-voice-route";
+import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
+import { makeSpeechMuLawFrame } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
+
+const FRAME_BYTES = 160;
+const SILENCE_FRAME = new Uint8Array(FRAME_BYTES).fill(0xff);
+const SPEECH_FRAME = makeSpeechMuLawFrame();
+
+const ON_DEMAND_ARGS = {
+  pickup_location_ref: "loc_pickup_verified",
+  dropoff_location_ref: "loc_dropoff_verified",
+  timing: { mode: "on_demand" as const },
+  passenger_count: 1,
+};
+
+const SCHEDULED_ARGS = {
+  pickup_location_ref: "loc_pickup_verified",
+  dropoff_location_ref: "loc_dropoff_verified",
+  timing: {
+    mode: "scheduled" as const,
+    pickup_at: "2026-12-31T06:30:00+08:00",
+    time_zone: "Asia/Taipei",
+  },
+  passenger_count: 1,
+};
+
+// 20ms at 24 kHz = 480 PCM16 samples (encodes to 160 μ-law bytes = 1 carrier frame).
+const MODEL_20MS_NON_SILENT_PCM = Buffer.from(
+  Int16Array.from({ length: 480 }, (_, i) => (i % 2 === 0 ? 4_000 : -4_000))
+    .buffer,
+).toString("base64");
+
+// 10ms at 24 kHz = 240 PCM16 samples (encodes to 80 μ-law bytes = unsent sub-frame tail).
+const MODEL_10MS_NON_SILENT_PCM = Buffer.from(
+  Int16Array.from({ length: 240 }, (_, i) => (i % 2 === 0 ? 4_000 : -4_000))
+    .buffer,
+).toString("base64");
+
+// 20ms silent (480 zeros -> 160 μ-law 0xff) + 10ms non-silent (240 samples -> 80 μ-law tail).
+const MODEL_SILENT_160_PLUS_TAIL_80_PCM = Buffer.from(
+  Int16Array.from({ length: 720 }, (_, i) =>
+    i < 480 ? 0 : i % 2 === 0 ? 4_000 : -4_000,
+  ).buffer,
+).toString("base64");
+
+// 20ms silent (160B) + 20ms non-silent (160B) = two full carrier frames.
+const MODEL_SILENT_160_PLUS_LOUD_160_PCM = Buffer.from(
+  Int16Array.from({ length: 960 }, (_, i) =>
+    i < 480 ? 0 : i % 2 === 0 ? 4_000 : -4_000,
+  ).buffer,
+).toString("base64");
+
+const MODEL_20MS_SILENT_PCM = Buffer.from(new Int16Array(480).buffer).toString(
+  "base64",
+);
+
+// 480 PCM16 samples all equal to 1: encodes to μ-law 0xff, decodes to all 0.
+const MODEL_20MS_SUB_ULAW_PCM = Buffer.from(
+  Int16Array.from({ length: 480 }, () => 1).buffer,
+).toString("base64");
+
+type WireListener = (event: NativeVoiceTransportEvent) => void;
+
+class RealisticGeminiWire implements NativeVoiceTransportLike {
+  readonly sent: Record<string, unknown>[] = [];
+  private readonly listeners = new Map<string, WireListener[]>();
+  private transcriptionRequested = false;
+
+  addEventListener(type: string, listener: WireListener) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(listener);
+    this.listeners.set(type, list);
+  }
+
+  send(data: string | Uint8Array) {
+    if (typeof data !== "string") return;
+    const parsed = JSON.parse(data) as Record<string, unknown>;
+    this.sent.push(parsed);
+    const setup = parsed.setup as Record<string, unknown> | undefined;
+    if (setup) {
+      this.transcriptionRequested = setup.inputAudioTranscription !== undefined;
+    }
+  }
+
+  close() {
+    this.emit("close");
+  }
+
+  open(sessionId = "probe-wire") {
+    this.emit("open");
+    this.message({ setupComplete: { sessionId } });
+  }
+
+  message(payload: Record<string, unknown>) {
+    this.emit("message", { data: JSON.stringify(payload) });
+  }
+
+  isTranscriptionRequested(): boolean {
+    return this.transcriptionRequested;
+  }
+
+  private emit(type: string, event: NativeVoiceTransportEvent = {}) {
+    for (const listener of this.listeners.get(type) ?? []) listener(event);
+  }
+}
+
+class CarrierWire {
+  private readonly listeners = new Map<
+    string,
+    Array<(event: PbxWebSocketEvent) => void>
+  >();
+  private playedUntil = 0;
+  private queueGeneration = 0;
+  readonly transmittedChunks: Uint8Array[] = [];
+  flushes = 0;
+
+  addEventListener(type: string, listener: (event: PbxWebSocketEvent) => void) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(listener);
+    this.listeners.set(type, list);
+  }
+
+  send(data: string | Uint8Array) {
+    if (typeof data !== "string") {
+      this.transmittedChunks.push(data.slice());
+      this.playedUntil =
+        Math.max(this.playedUntil, performance.now()) + data.byteLength / 8;
+      return;
+    }
+    if (data.startsWith("FLUSH_MEDIA")) {
+      this.flushes += 1;
+      this.queueGeneration += 1;
+      this.playedUntil = performance.now();
+      return;
+    }
+    const marker = /^STOP_MEDIA_BUFFERING (\S+)/.exec(data)?.[1];
+    if (!marker) return;
+    const generation = this.queueGeneration;
+    setTimeout(
+      () => {
+        if (generation !== this.queueGeneration) return;
+        this.receive(`MEDIA_BUFFERING_COMPLETED ${marker}`);
+      },
+      Math.max(0, this.playedUntil - performance.now()),
+    );
+  }
+
+  close() {}
+
+  receive(data: string) {
+    for (const listener of this.listeners.get("message") ?? []) {
+      listener({ data });
+    }
+  }
+}
+
+function toolResponses(wire: RealisticGeminiWire) {
+  return wire.sent
+    .filter((frame) => "toolResponse" in frame)
+    .flatMap(
+      (frame) =>
+        (
+          frame.toolResponse as {
+            functionResponses: Array<{
+              id: string;
+              name: string;
+              response: Record<string, unknown>;
+            }>;
+          }
+        ).functionResponses,
+    );
+}
+
+function createProbeCall(sessionId: string) {
+  const carrier = new CarrierWire();
+  const media = new ExternalMediaSocket(
+    `conn-${sessionId}`,
+    carrier as never,
+    {
+      handleExternalMediaTextFrame: (_connectionId: string, text: string) => {
+        if (text === "MEDIA_START") {
+          return {
+            kind: "media_start",
+            sessionId,
+            optimalFrameSize: FRAME_BYTES,
+          };
+        }
+        if (text === "MEDIA_XOFF") return { kind: "xoff" };
+        if (text === "MEDIA_XON") return { kind: "xon" };
+        if (text.startsWith("MEDIA_BUFFERING_COMPLETED ")) {
+          return {
+            kind: "media_buffering_completed",
+            sessionId,
+            markerId: text.split(" ")[1],
+          };
+        }
+        return { kind: "rejected", reason: "unexpected_frame" };
+      },
+    } as never,
+  );
+  carrier.receive("MEDIA_START");
+
+  let tx = 0;
+  let drop = 0;
+  const pbx = {
+    sendAudio: (
+      _session: string,
+      chunk: Uint8Array,
+      sent?: () => void,
+      dropped?: () => void,
+    ) =>
+      media.sendAudio(
+        chunk,
+        () => {
+          tx += 1;
+          sent?.();
+        },
+        () => {
+          drop += 1;
+          dropped?.();
+        },
+      ),
+    flush: () => media.flush(),
+    endAudioSegment: (_session: string, mode: "complete" | "discard") =>
+      media.endAudioSegment(mode),
+    getOutboundFrameLayout: () => media.getReframingState(),
+    capturePlaybackFence: () => media.capturePlaybackFence(),
+    awaitPlaybackBoundary: (
+      _session: string,
+      fence: Parameters<typeof media.awaitPlaybackBoundary>[0],
+      signal: AbortSignal,
+    ) => media.awaitPlaybackBoundary(fence, signal),
+    isRecordingNoticeCurrent: (
+      _session: string,
+      fence: Parameters<typeof media.isPlaybackFenceCurrent>[0],
+    ) => media.isPlaybackFenceCurrent(fence),
+  };
+
+  const executed: string[] = [];
+  const client = {
+    getSession: async () => ({
+      session: {
+        voiceSessionId: sessionId,
+        resourceScopeId: "scope",
+        routeProfileVersion: 1,
+        leaseEpoch: 1,
+        sessionVersion: 1,
+        controlOwner: "ai",
+        conversationMode: "active",
+      },
+    }),
+    issueCapability: async () => ({ token: "capability" }),
+    executeToolCall: async (
+      _session: string,
+      _token: string,
+      request: { toolCall: { name: string } },
+    ): Promise<VoiceToolExecutionResult> => {
+      executed.push(request.toolCall.name);
+      return {
+        tool: request.toolCall.name,
+        outcome: "ok",
+        data: {},
+        correlation_ref: `exec_${executed.length}`,
+      } as VoiceToolExecutionResult;
+    },
+    markConfirmationReadbackCompleted: vi.fn(),
+  } as unknown as VoiceApiClient;
+
+  const execute = createNativeToolCallExecutor(client);
+  const wires: RealisticGeminiWire[] = [];
+  const events: NativeVoiceDuplexEvent[] = [];
+  let session!: GeminiLiveDuplexSession;
+  const route = new NativeVoiceCallRoute({
+    sessionId,
+    scopeId: "scope",
+    principalId: "native_voice_provider",
+    pbx,
+    outputSampleRateHz: 8_000,
+    createDuplexSession: () => {
+      session = new GeminiLiveDuplexSession(
+        () => {
+          const wire = new RealisticGeminiWire();
+          wires.push(wire);
+          return wire;
+        },
+        {
+          url: "wss://example.invalid/gemini",
+          headers: {},
+          model: "gemini-live-2.5-flash-native-audio",
+          voice: "Aoede",
+          now: () => new Date("2026-12-30T05:00:00Z"),
+        },
+      );
+      session.onEvent((event) => events.push(event));
+      return session;
+    },
+    executeToolCall: (proposal, callId, signal, meta) =>
+      execute(sessionId, proposal, callId, signal, meta),
+    playConfirmationReadback: async () => true,
+  });
+
+  const primary = wires[0]!;
+  primary.open(`gem-${sessionId}`);
+
+  const sendToolCall = (id: string, args = ON_DEMAND_ARGS) =>
+    primary.message({
+      toolCall: {
+        functionCalls: [{ id, name: "prepare_booking", args }],
+      },
+    });
+  const sendModelAudio = (data = MODEL_20MS_NON_SILENT_PCM, endTurn = true) =>
+    primary.message({
+      serverContent: {
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data } }],
+        },
+        ...(endTurn ? { turnComplete: true } : {}),
+      },
+    });
+  const sendSpeech = (count = 12) => {
+    for (let i = 0; i < count; i += 1) route.handleInboundAudio(SPEECH_FRAME);
+  };
+  const sendSilence = (count = 40) => {
+    for (let i = 0; i < count; i += 1) route.handleInboundAudio(SILENCE_FRAME);
+  };
+  const proposalCount = () =>
+    events.filter((e) => e.kind === "tool_proposal").length;
+  const responseFor = (id: string) =>
+    toolResponses(primary).find((r) => r.id === id)?.response;
+  const flushAsync = async (ms = 20) => {
+    await vi.advanceTimersByTimeAsync(ms);
+  };
+
+  return {
+    carrier,
+    media,
+    route,
+    session,
+    primary,
+    executed,
+    stats: () => ({
+      tx,
+      drop,
+      proposals: proposalCount(),
+      executions: executed.length,
+      flushes: carrier.flushes,
+    }),
+    sendToolCall,
+    sendModelAudio,
+    sendSpeech,
+    sendSilence,
+    responseFor,
+    flushAsync,
+    wires,
+  };
+}
+
+describe("Codex 9-case formal ExternalMediaSocket N2 probe", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("Case 1: continuous caller speech across model audio without silence gap stays blocked (0/0)", async () => {
+    const c = createProbeCall("case-1");
+    try {
+      await c.flushAsync();
+      expect(c.primary.isTranscriptionRequested()).toBe(false);
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      expect(c.responseFor("ask")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+      c.sendSpeech(12);
+      c.sendModelAudio();
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("od");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("od")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Case 2 (control): intervening silence before model audio allows new onset once (1/1)", async () => {
+    const c = createProbeCall("case-2");
+    try {
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendModelAudio();
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("od");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({
+        tx: 1,
+        drop: 0,
+        proposals: 1,
+        executions: 1,
+      });
+      expect(c.responseFor("od")).toMatchObject({ outcome: "ok" });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Case 3: same functionCalls array [now, retry] allows only the first (1/1, retry needs_input)", async () => {
+    const c = createProbeCall("case-3");
+    try {
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.sendModelAudio();
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "now", name: "prepare_booking", args: ON_DEMAND_ARGS },
+            { id: "retry", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 1, executions: 1 });
+      expect(c.responseFor("now")).toMatchObject({ outcome: "ok" });
+      expect(c.responseFor("retry")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Case 4: sequential retry after first ok stays blocked (1/1, retry needs_input)", async () => {
+    const c = createProbeCall("case-4");
+    try {
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.sendModelAudio();
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.responseFor("now")).toMatchObject({ outcome: "ok" });
+      c.sendToolCall("retry");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 1, executions: 1 });
+      expect(c.responseFor("retry")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Case 5 (Finding #3a): MEDIA_XOFF -> queued 20ms audio + turnComplete -> barge-in flush (tx=0, drop=1) -> MEDIA_XON -> silence -> on_demand stays blocked (0/0)", async () => {
+    const c = createProbeCall("case-5");
+    try {
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.carrier.receive("MEDIA_XOFF");
+      c.sendModelAudio();
+      expect(c.stats()).toMatchObject({ tx: 0, drop: 0 });
+      c.sendSpeech(12);
+      c.carrier.receive("MEDIA_XON");
+      c.sendSilence(40);
+      c.sendToolCall("od");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({
+        tx: 0,
+        drop: 1,
+        proposals: 0,
+        executions: 0,
+      });
+      expect(c.responseFor("od")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Case 6 (Finding #3b): 480 PCM16 samples all equal to 1 (u-law decodes to all 0) stays blocked (0/0)", async () => {
+    const c = createProbeCall("case-6");
+    try {
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.sendModelAudio(MODEL_20MS_SUB_ULAW_PCM);
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("od");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("od")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Case 7 (control for #3a): MEDIA_XOFF -> queued 20ms audio + turnComplete -> MEDIA_XON (tx=1, drop=0) -> new speech onset allows once (1/1)", async () => {
+    const c = createProbeCall("case-7");
+    try {
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.carrier.receive("MEDIA_XOFF");
+      c.sendModelAudio();
+      expect(c.stats()).toMatchObject({ tx: 0, drop: 0 });
+      c.carrier.receive("MEDIA_XON");
+      expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("od");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({
+        tx: 1,
+        drop: 0,
+        proposals: 1,
+        executions: 1,
+      });
+      expect(c.responseFor("od")).toMatchObject({ outcome: "ok" });
+      c.sendToolCall("od2");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 1, executions: 1 });
+      expect(c.responseFor("od2")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Case 8: no model audio stays blocked (0/0)", async () => {
+    const c = createProbeCall("case-8");
+    try {
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("od");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({
+        tx: 0,
+        drop: 0,
+        proposals: 0,
+        executions: 0,
+      });
+      expect(c.responseFor("od")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Case 9: transmitted model audio without caller speech stays blocked (0/0)", async () => {
+    const c = createProbeCall("case-9");
+    try {
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.sendModelAudio();
+      c.sendToolCall("od");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({
+        tx: 1,
+        drop: 0,
+        proposals: 0,
+        executions: 0,
+      });
+      expect(c.responseFor("od")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+});
+
+describe("N2 wire-confirmed transmission negative & isolation regressions", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("unknown delivery (bare mock sendAudio never invoking onTransmitted) stays blocked (0/0)", async () => {
+    const wires: RealisticGeminiWire[] = [];
+    const executed: string[] = [];
+    const route = new NativeVoiceCallRoute({
+      sessionId: "unknown-delivery",
+      scopeId: "scope",
+      principalId: "native_voice_provider",
+      pbx: { sendAudio: () => undefined, flush: () => undefined },
+      outputSampleRateHz: 8_000,
+      createDuplexSession: () =>
+        new GeminiLiveDuplexSession(
+          () => {
+            const w = new RealisticGeminiWire();
+            wires.push(w);
+            return w;
+          },
+          {
+            url: "wss://example.invalid/gemini",
+            headers: {},
+            model: "gemini-live-2.5-flash-native-audio",
+            voice: "Aoede",
+          },
+        ),
+      executeToolCall: async (proposal) => {
+        executed.push(proposal.name);
+        return {
+          tool: proposal.name,
+          outcome: "ok",
+          data: {},
+          correlation_ref: "exec_1",
+        } as VoiceToolExecutionResult;
+      },
+      playConfirmationReadback: async () => true,
+    });
+    try {
+      const wire = wires[0]!;
+      wire.open("gem-unknown");
+      await vi.advanceTimersByTimeAsync(20);
+      wire.message({
+        toolCall: {
+          functionCalls: [
+            { id: "ask", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      wire.message({
+        serverContent: {
+          modelTurn: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: "audio/pcm;rate=24000",
+                  data: MODEL_20MS_NON_SILENT_PCM,
+                },
+              },
+            ],
+          },
+          turnComplete: true,
+        },
+      });
+      for (let i = 0; i < 12; i += 1) route.handleInboundAudio(SPEECH_FRAME);
+      for (let i = 0; i < 40; i += 1) route.handleInboundAudio(SILENCE_FRAME);
+      wire.message({
+        toolCall: {
+          functionCalls: [
+            { id: "od", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(executed).toEqual([]);
+      expect(
+        toolResponses(wire).find((r) => r.id === "od")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      route.close();
+    }
+  });
+
+  it("stale onTransmitted callback after localClear, transfer, or reconnect never unlocks", async () => {
+    const scenarios = ["localClear", "transfer", "reconnect"] as const;
+    for (const mode of scenarios) {
+      const queuedCallbacks: Array<{ tx?: () => void; drop?: () => void }> = [];
+      const wires: RealisticGeminiWire[] = [];
+      const executed: string[] = [];
+      const route = new NativeVoiceCallRoute({
+        sessionId: `stale-${mode}`,
+        scopeId: "scope",
+        principalId: "native_voice_provider",
+        pbx: {
+          sendAudio: (_sid, _chunk, onTransmitted, onDiscarded) => {
+            queuedCallbacks.push({ tx: onTransmitted, drop: onDiscarded });
+            return "queued";
+          },
+          flush: () => undefined,
+        },
+        outputSampleRateHz: 8_000,
+        createDuplexSession: () =>
+          new GeminiLiveDuplexSession(
+            () => {
+              const w = new RealisticGeminiWire();
+              wires.push(w);
+              return w;
+            },
+            {
+              url: "wss://example.invalid/gemini",
+              headers: {},
+              model: "gemini-live-2.5-flash-native-audio",
+              voice: "Aoede",
+            },
+          ),
+        executeToolCall: async (proposal) => {
+          executed.push(proposal.name);
+          return {
+            tool: proposal.name,
+            outcome: "ok",
+            data: {},
+            correlation_ref: "exec_1",
+          } as VoiceToolExecutionResult;
+        },
+        playConfirmationReadback: async () => true,
+      });
+      try {
+        const w1 = wires[0]!;
+        w1.open("gem-stale-1");
+        await vi.advanceTimersByTimeAsync(20);
+        w1.message({
+          toolCall: {
+            functionCalls: [
+              { id: "ask", name: "prepare_booking", args: ON_DEMAND_ARGS },
+            ],
+          },
+        });
+        await vi.advanceTimersByTimeAsync(20);
+        w1.message({
+          serverContent: {
+            modelTurn: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: "audio/pcm;rate=24000",
+                    data: MODEL_20MS_NON_SILENT_PCM,
+                  },
+                },
+              ],
+            },
+            turnComplete: true,
+          },
+        });
+        expect(queuedCallbacks).toHaveLength(1);
+        const fence = (route as unknown as { fence: VoiceMediaOutputFence })
+          .fence;
+        if (mode === "localClear") {
+          fence.localClear();
+        } else if (mode === "transfer") {
+          const access = fence.issueAccess("native_voice_provider")!;
+          expect(fence.transfer(access, "human", "agent-1")).toBe(true);
+        } else {
+          const session = (
+            route as unknown as { duplexSession: GeminiLiveDuplexSession }
+          ).duplexSession;
+          const reconnecting = session.reconnect();
+          const w2 = wires[1]!;
+          w2.open("gem-stale-2");
+          await reconnecting;
+          w2.message({
+            toolCall: {
+              functionCalls: [
+                { id: "ask2", name: "prepare_booking", args: ON_DEMAND_ARGS },
+              ],
+            },
+          });
+          await vi.advanceTimersByTimeAsync(20);
+        }
+        // Late transmission callback for the stale frame fires after invalidation.
+        queuedCallbacks[0]!.tx?.();
+        for (let i = 0; i < 12; i += 1) route.handleInboundAudio(SPEECH_FRAME);
+        for (let i = 0; i < 40; i += 1) route.handleInboundAudio(SILENCE_FRAME);
+        const activeWire = wires.at(-1)!;
+        activeWire.message({
+          toolCall: {
+            functionCalls: [
+              { id: "od", name: "prepare_booking", args: ON_DEMAND_ARGS },
+            ],
+          },
+        });
+        await vi.advanceTimersByTimeAsync(20);
+        expect(executed).toEqual([]);
+        expect(
+          toolResponses(activeWire).find((r) => r.id === "od")?.response,
+        ).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+      } finally {
+        route.close();
+      }
+    }
+  });
+
+  it("cross-call isolation: Call B transmitting gemini-response-1 never unlocks Call A behind MEDIA_XOFF", async () => {
+    const callA = createProbeCall("iso-a");
+    const callB = createProbeCall("iso-b");
+    try {
+      await callA.flushAsync();
+      await callB.flushAsync();
+      callA.sendToolCall("askA");
+      callB.sendToolCall("askB");
+      await callA.flushAsync();
+      await callB.flushAsync();
+
+      callA.carrier.receive("MEDIA_XOFF");
+      callA.sendModelAudio();
+      // Call B transmits its own gemini-response-1 freely.
+      callB.sendModelAudio();
+      expect(callA.stats()).toMatchObject({ tx: 0, drop: 0 });
+      expect(callB.stats()).toMatchObject({ tx: 1, drop: 0 });
+
+      callA.sendSpeech(12);
+      callA.carrier.receive("MEDIA_XON");
+      callA.sendSilence(40);
+      callA.sendToolCall("odA");
+      await callA.flushAsync();
+      expect(callA.stats()).toMatchObject({
+        tx: 0,
+        drop: 1,
+        proposals: 0,
+        executions: 0,
+      });
+      expect(callA.responseFor("odA")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+
+      // Call B itself still unlocks once from its own transmitted audio.
+      callB.sendSpeech(12);
+      callB.sendSilence(40);
+      callB.sendToolCall("odB");
+      await callB.flushAsync();
+      expect(callB.stats()).toMatchObject({
+        tx: 1,
+        drop: 0,
+        proposals: 1,
+        executions: 1,
+      });
+    } finally {
+      callA.route.close();
+      callB.route.close();
+    }
+  });
+
+  it("stale question: audio queued under ask1 drained after ask2 (or scheduled/rejected clear + ask2) never unlocks ask2", async () => {
+    for (const resetMode of ["reask", "scheduled", "rejected"] as const) {
+      const c = createProbeCall(`stale-q-${resetMode}`);
+      try {
+        await c.flushAsync();
+        c.sendToolCall("ask1");
+        await c.flushAsync();
+        c.carrier.receive("MEDIA_XOFF");
+        c.sendModelAudio();
+        expect(c.stats()).toMatchObject({ tx: 0, drop: 0 });
+
+        if (resetMode === "scheduled") {
+          c.sendToolCall("sched", SCHEDULED_ARGS);
+          await c.flushAsync();
+          c.primary.message({ serverContent: { turnComplete: true } });
+          expect(c.executed).toEqual(["prepare_booking"]);
+        } else if (resetMode === "rejected") {
+          c.session.relayConfirmationResult({
+            tool: "respond_to_confirmation",
+            outcome: "ok",
+            data: {
+              decision_status: "rejected",
+              proposal_ref: "prop_stale",
+              confirmation_id: "conf_stale",
+            },
+            correlation_ref: "corr_stale",
+          });
+        }
+
+        c.sendToolCall("ask2");
+        await c.flushAsync();
+        expect(c.responseFor("ask2")).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+
+        // Now ask1's queued audio finally transmits!
+        c.carrier.receive("MEDIA_XON");
+        expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+        c.sendSpeech(12);
+        c.sendSilence(40);
+        c.sendToolCall("od");
+        await c.flushAsync();
+        const expectedExecs = resetMode === "scheduled" ? 1 : 0;
+        expect(c.stats()).toMatchObject({
+          proposals: expectedExecs,
+          executions: expectedExecs,
+        });
+        expect(c.responseFor("od")).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+      } finally {
+        c.route.close();
+      }
+    }
+  });
+
+  it("unsent sub-frame tail and per-piece non-silence: only a transmitted non-silent slice unlocks", async () => {
+    // 1. Sub-frame non-silent tail (80B) held in frameCarry (turn still open) never unlocks.
+    const tailOnly = createProbeCall("tail-only");
+    tailOnly.media.startPairedPlayout("ulaw", () => true);
+    try {
+      await tailOnly.flushAsync();
+      tailOnly.sendToolCall("ask");
+      await tailOnly.flushAsync();
+      tailOnly.sendModelAudio(MODEL_10MS_NON_SILENT_PCM, false);
+      expect(tailOnly.stats()).toMatchObject({ tx: 0, drop: 0 });
+      tailOnly.sendSpeech(12);
+      tailOnly.primary.message({ serverContent: { turnComplete: true } });
+      tailOnly.sendSilence(40);
+      tailOnly.sendToolCall("od");
+      await tailOnly.flushAsync();
+      expect(tailOnly.stats()).toMatchObject({
+        tx: 0,
+        drop: 1,
+        proposals: 0,
+        executions: 0,
+      });
+      expect(tailOnly.responseFor("od")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      tailOnly.route.close();
+      tailOnly.media.close();
+    }
+
+    // 2. Silent 160B transmitted + non-silent 80B tail held in frameCarry (turn still open) -> stays blocked.
+    const silentPlusTail = createProbeCall("silent-plus-tail");
+    silentPlusTail.media.startPairedPlayout("ulaw", () => true);
+    try {
+      await silentPlusTail.flushAsync();
+      silentPlusTail.sendToolCall("ask");
+      await silentPlusTail.flushAsync();
+      silentPlusTail.sendModelAudio(MODEL_SILENT_160_PLUS_TAIL_80_PCM, false);
+      expect(silentPlusTail.stats()).toMatchObject({ tx: 1, drop: 0 });
+      silentPlusTail.sendSpeech(12);
+      await silentPlusTail.flushAsync();
+      silentPlusTail.primary.message({ serverContent: { turnComplete: true } });
+      silentPlusTail.sendSilence(40);
+      silentPlusTail.sendToolCall("od");
+      await silentPlusTail.flushAsync();
+      expect(silentPlusTail.stats()).toMatchObject({
+        tx: 1,
+        drop: 1,
+        proposals: 0,
+        executions: 0,
+      });
+      expect(silentPlusTail.responseFor("od")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      silentPlusTail.route.close();
+      silentPlusTail.media.close();
+    }
+
+    // 3. Silent 160B transmitted synchronously, then non-silent 160B dropped under XOFF/flush -> stays blocked.
+    const silentTxLoudDrop = createProbeCall("silent-tx-loud-drop");
+    try {
+      await silentTxLoudDrop.flushAsync();
+      silentTxLoudDrop.sendToolCall("ask");
+      await silentTxLoudDrop.flushAsync();
+      silentTxLoudDrop.sendModelAudio(MODEL_20MS_SILENT_PCM);
+      expect(silentTxLoudDrop.stats()).toMatchObject({ tx: 1, drop: 0 });
+      silentTxLoudDrop.carrier.receive("MEDIA_XOFF");
+      silentTxLoudDrop.sendModelAudio(MODEL_20MS_NON_SILENT_PCM);
+      expect(silentTxLoudDrop.stats()).toMatchObject({ tx: 1, drop: 0 });
+      silentTxLoudDrop.sendSpeech(12);
+      silentTxLoudDrop.carrier.receive("MEDIA_XON");
+      silentTxLoudDrop.sendSilence(40);
+      silentTxLoudDrop.sendToolCall("od");
+      await silentTxLoudDrop.flushAsync();
+      expect(silentTxLoudDrop.stats()).toMatchObject({
+        tx: 1,
+        drop: 1,
+        proposals: 0,
+        executions: 0,
+      });
+      expect(silentTxLoudDrop.responseFor("od")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      silentTxLoudDrop.route.close();
+    }
+
+    // 4. Control: silent 160B + loud 160B BOTH transmitted (reframing enabled) -> unlocks once.
+    const bothTx = createProbeCall("silent-plus-loud-tx");
+    bothTx.media.startPairedPlayout("ulaw", () => true);
+    try {
+      await bothTx.flushAsync();
+      bothTx.sendToolCall("ask");
+      await bothTx.flushAsync();
+      bothTx.sendModelAudio(MODEL_SILENT_160_PLUS_LOUD_160_PCM);
+      expect(bothTx.stats()).toMatchObject({ tx: 2, drop: 0 });
+      bothTx.sendSpeech(12);
+      bothTx.sendSilence(40);
+      bothTx.sendToolCall("od");
+      await bothTx.flushAsync();
+      expect(bothTx.stats()).toMatchObject({
+        tx: 2,
+        drop: 0,
+        proposals: 1,
+        executions: 1,
+      });
+      expect(bothTx.responseFor("od")).toMatchObject({ outcome: "ok" });
+    } finally {
+      bothTx.route.close();
+      bothTx.media.close();
+    }
+  });
+
+  it("echo-rejected speech frame followed by fence.localClear() never unlocks; subsequent genuine onset unlocks once", async () => {
+    const c = createProbeCall("echo-then-clear");
+    try {
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.sendModelAudio();
+      expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+
+      // Simulate an echo-rejected speech frame: sendAudioFrame runs before route VAD marks it likelyEcho.
+      const routeInternal = c.route as unknown as {
+        fence: VoiceMediaOutputFence;
+        echoReference:
+          | { isLikelyEcho: () => boolean; dispose: () => void }
+          | undefined;
+      };
+      routeInternal.echoReference = {
+        isLikelyEcho: () => true,
+        dispose: () => undefined,
+      };
+      c.route.handleInboundAudio(SPEECH_FRAME);
+      // Now localClear() invokes sink.clear() -> holdEmptyTurnNudge() inside localClear depth.
+      routeInternal.fence.localClear();
+      c.sendSilence(40);
+      c.sendToolCall("od_echo");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("od_echo")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+
+      // Now genuine non-echo model audio + caller speech onset unlocks once.
+      routeInternal.echoReference = {
+        isLikelyEcho: () => false,
+        dispose: () => undefined,
+      };
+      c.sendModelAudio();
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("od_real");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 1, executions: 1 });
+      expect(c.responseFor("od_real")).toMatchObject({ outcome: "ok" });
+    } finally {
+      c.route.close();
+    }
+  });
+});

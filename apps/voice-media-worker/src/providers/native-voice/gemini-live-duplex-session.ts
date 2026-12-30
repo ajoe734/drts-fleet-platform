@@ -7,6 +7,10 @@ import {
 } from "@drts/contracts";
 
 import { muLawToPcm16, pcm16ToMuLaw } from "../../media/audio-codec";
+import {
+  isInLocalOutputClear,
+  watchOutboundAudioTransmission,
+} from "../../media/output-fence";
 import { BookingTimingIntentTracker } from "./booking-timing-intent";
 import { ImmediateBookingQuestionGuard } from "./immediate-booking-question";
 import {
@@ -349,6 +353,14 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   // settle it. Only model output or another prompt does.
   holdEmptyTurnNudge(): void {
     this.holdNudgeInternal();
+    if (isInLocalOutputClear()) {
+      if (this.pendingRouteSpeechFrame) {
+        // Prior speech-level frame was echo-gated (never confirmed before sink.clear()).
+        this.pendingRouteSpeechFrame = false;
+        this.routeCallerInSpeech = false;
+      }
+      return;
+    }
     if (!this.isolatedInstructions && this.pendingRouteSpeechFrame) {
       this.pendingRouteSpeechFrame = false;
       if (!this.routeCallerInSpeech) {
@@ -1010,20 +1022,79 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       const muLaw = pcm16ToMuLaw(Int16Array.from(samples));
       if (!this.isolatedInstructions) {
         this.bookingTimingIntent.noteModelAudio();
-        if (!skipImmediateAudioNotice && hasEffectiveMuLawAudio(muLaw)) {
-          this.pendingRouteSpeechFrame = false;
-          this.immediateBookingQuestion.noteModelAudio();
-        }
       }
-      this.emit({
-        kind: "audio_output",
-        responseId,
-        itemId: responseId,
-        outputIndex: 0,
-        contentIndex: 0,
-        sequence: ++this.sequence,
-        audio: muLaw,
-      });
+      const routeAttached = Boolean(this.canNudge);
+      const shouldObserveImmediateAudio =
+        !this.isolatedInstructions &&
+        !this.options.enableMainDialogueInputTranscription &&
+        !skipImmediateAudioNotice;
+      if (!routeAttached) {
+        if (shouldObserveImmediateAudio && hasEffectiveMuLawAudio(muLaw)) {
+          const questionGeneration =
+            this.immediateBookingQuestion.getAwaitingAudioGeneration();
+          if (questionGeneration !== null) {
+            this.immediateBookingQuestion.noteModelAudio(questionGeneration);
+          }
+        }
+        this.emit({
+          kind: "audio_output",
+          responseId,
+          itemId: responseId,
+          outputIndex: 0,
+          contentIndex: 0,
+          sequence: ++this.sequence,
+          audio: muLaw,
+        });
+        continue;
+      }
+      const questionGeneration = shouldObserveImmediateAudio
+        ? this.immediateBookingQuestion.getAwaitingAudioGeneration()
+        : null;
+      if (questionGeneration !== null) {
+        const unwatch = watchOutboundAudioTransmission({
+          buffer: muLaw.buffer,
+          byteOffset: muLaw.byteOffset,
+          byteLength: muLaw.byteLength,
+          onTransmitted: (piece) => {
+            if (
+              this.terminated ||
+              this.connection !== connection ||
+              !connection.sessionReady ||
+              !hasEffectiveMuLawAudio(piece)
+            ) {
+              return;
+            }
+            if (
+              this.immediateBookingQuestion.noteModelAudio(questionGeneration)
+            ) {
+              this.pendingRouteSpeechFrame = false;
+            }
+          },
+        });
+        try {
+          this.emit({
+            kind: "audio_output",
+            responseId,
+            itemId: responseId,
+            outputIndex: 0,
+            contentIndex: 0,
+            sequence: ++this.sequence,
+            audio: muLaw,
+          });
+        } finally {
+          unwatch();
+        }
+      } else {
+        this.emit({
+          kind: "audio_output",
+          responseId,
+          itemId: responseId,
+          outputIndex: 0,
+          contentIndex: 0,
+          sequence: ++this.sequence,
+          audio: muLaw,
+        });
+      }
     }
   }
 

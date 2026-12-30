@@ -44,6 +44,7 @@ export class ImmediateBookingQuestionGuard {
   private phase: ImmediateBookingQuestionPhase = "idle";
   private clarificationCount = 0;
   private modelSpokeSincePrompt = true;
+  private questionGeneration = 0;
 
   getSnapshot(): ImmediateBookingQuestionSnapshot {
     return {
@@ -52,6 +53,10 @@ export class ImmediateBookingQuestionGuard {
       escalationRequired:
         this.clarificationCount >= CLARIFICATION_ESCALATION_THRESHOLD,
     };
+  }
+
+  getAwaitingAudioGeneration(): number | null {
+    return this.phase === "awaiting_audio" ? this.questionGeneration : null;
   }
 
   checkToolCall(
@@ -75,6 +80,7 @@ export class ImmediateBookingQuestionGuard {
       this.modelSpokeSincePrompt = false;
     }
     this.phase = "awaiting_audio";
+    this.questionGeneration += 1;
     const escalated =
       this.clarificationCount >= CLARIFICATION_ESCALATION_THRESHOLD;
 
@@ -102,11 +108,24 @@ export class ImmediateBookingQuestionGuard {
     };
   }
 
-  noteModelAudio(): void {
+  noteModelAudio(expectedQuestionGeneration?: number): boolean {
+    if (expectedQuestionGeneration !== undefined) {
+      if (
+        this.phase !== "awaiting_audio" ||
+        this.questionGeneration !== expectedQuestionGeneration
+      ) {
+        return false;
+      }
+      this.modelSpokeSincePrompt = true;
+      this.phase = "awaiting_caller";
+      return true;
+    }
     this.modelSpokeSincePrompt = true;
     if (this.phase === "awaiting_audio") {
       this.phase = "awaiting_caller";
+      return true;
     }
+    return false;
   }
 
   noteCallerSpeech(): void {
@@ -118,11 +137,13 @@ export class ImmediateBookingQuestionGuard {
   /** Clears the ask cycle while keeping the call-wide clarification count (N3/N4). */
   clearRecord(): void {
     this.phase = "idle";
+    this.questionGeneration += 1;
   }
 
   reset(): void {
     this.phase = "idle";
     this.clarificationCount = 0;
     this.modelSpokeSincePrompt = true;
+    this.questionGeneration += 1;
   }
 }

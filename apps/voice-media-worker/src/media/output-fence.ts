@@ -99,6 +99,40 @@ interface TrackedOutput extends VoicePlaybackTiming {
   aborter?: VoiceSynthesisAborter;
 }
 
+export interface OutboundAudioTransmissionWatch {
+  readonly buffer: ArrayBufferLike;
+  readonly byteOffset: number;
+  readonly byteLength: number;
+  readonly onTransmitted: (piece: Uint8Array) => void;
+}
+
+const activeTransmissionWatches: OutboundAudioTransmissionWatch[] = [];
+let localClearDepth = 0;
+
+/**
+ * Registers a synchronous dispatch-scoped observer for outbound audio slices
+ * backed by the specified buffer range. Slices admitted inside `admitChunk`
+ * capture the callback onto their own `markTransmitted` settlement closure.
+ * Call the returned unregister function immediately after synchronous dispatch.
+ */
+export function watchOutboundAudioTransmission(
+  watch: OutboundAudioTransmissionWatch,
+): () => void {
+  activeTransmissionWatches.push(watch);
+  let removed = false;
+  return () => {
+    if (removed) return;
+    removed = true;
+    const index = activeTransmissionWatches.lastIndexOf(watch);
+    if (index !== -1) activeTransmissionWatches.splice(index, 1);
+  };
+}
+
+/** True while any `VoiceMediaOutputFence.localClear()` is invoking `sink.clear()`. */
+export function isInLocalOutputClear(): boolean {
+  return localClearDepth > 0;
+}
+
 export interface VoiceMediaOutputFenceOptions {
   sessionId: string;
   scopeId: string;
@@ -178,6 +212,7 @@ export class VoiceMediaOutputFence {
     }
     this.bufferedAudioMs = 0;
     let result: "cleared" | "unknown";
+    localClearDepth += 1;
     try {
       this.options.sink.clear();
       result = "cleared";
@@ -188,6 +223,8 @@ export class VoiceMediaOutputFence {
         if (playback) playback.outcome = "unknown";
       }
       result = "unknown";
+    } finally {
+      localClearDepth -= 1;
     }
     // Only after the CTI/PBX clear above has been attempted: do not await an
     // HTTP cancellation ACK. Attach a rejection handler so a best-effort
@@ -302,6 +339,21 @@ export class VoiceMediaOutputFence {
       return false;
     }
     const trackedPlayback = playback;
+    let onObservedTransmitted: ((piece: Uint8Array) => void) | undefined;
+    if (bytes.byteLength > 0 && activeTransmissionWatches.length > 0) {
+      const byteEnd = bytes.byteOffset + bytes.byteLength;
+      for (let i = activeTransmissionWatches.length - 1; i >= 0; i -= 1) {
+        const watch = activeTransmissionWatches[i]!;
+        if (
+          watch.buffer === bytes.buffer &&
+          bytes.byteOffset >= watch.byteOffset &&
+          byteEnd <= watch.byteOffset + watch.byteLength
+        ) {
+          onObservedTransmitted = watch.onTransmitted;
+          break;
+        }
+      }
+    }
     let settled = false;
     // Fires at most once, later, only if the sink reports this exact chunk
     // "queued" below -- moves its own `durationMs` out of `queuedAudioMs`
@@ -336,6 +388,17 @@ export class VoiceMediaOutputFence {
         this.bufferedAudioMs = Math.max(0, this.bufferedAudioMs - durationMs);
       }
       onWireSettlement?.(true);
+      if (
+        onObservedTransmitted &&
+        trackedPlayback.generation === this.generation &&
+        trackedPlayback.access.outputEpoch === this.outputEpoch &&
+        this.owner === trackedPlayback.access.owner &&
+        this.principalId === trackedPlayback.access.principalId &&
+        trackedPlayback.outcome !== "cleared" &&
+        trackedPlayback.outcome !== "unknown"
+      ) {
+        onObservedTransmitted(bytes);
+      }
     };
     // The discard counterpart: fires at most once, later, if the sink
     // instead drops this exact queued chunk without ever transmitting it
