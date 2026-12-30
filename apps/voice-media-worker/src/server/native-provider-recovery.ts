@@ -1103,15 +1103,26 @@ class NativeTasks {
     if (call.name === "respond_to_confirmation" && this.bookingReadback) {
       const { decision } = call.args;
       const readback = this.bookingReadback;
+      const matchesReadback =
+        call.args.proposal_ref === readback.proposalRef &&
+        result.tool === call.name &&
+        result.correlation_ref === executionRef;
+      // The main session can repeat an answer already recorded by the
+      // isolated session. With no active confirmation the API wrote nothing.
+      if (
+        matchesReadback &&
+        decision !== "confirm" &&
+        result.outcome === "rejected" &&
+        result.error_code === "CONFIRMATION_NOT_ARMED"
+      )
+        return;
       // A replacement abandonment or a repeated receipt carries additional
       // fields. Only the ordinary API decision can open a count correction.
       readback.declined =
+        matchesReadback &&
         (decision === "reject" || decision === "correct") &&
-        call.args.proposal_ref === readback.proposalRef &&
         result.outcome === "ok" &&
         !result.error_code &&
-        result.tool === call.name &&
-        result.correlation_ref === executionRef &&
         isDeepStrictEqual(result.data, {
           proposal_ref: readback.proposalRef,
           confirmation_id: readback.confirmationId,
