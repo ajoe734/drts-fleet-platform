@@ -13,6 +13,8 @@ const mockClient = {
   getFleetPortalQualityMetrics: vi.fn(),
   listFleetPortalStatements: vi.fn(),
   listFleetPortalSupplySubmissions: vi.fn(),
+  getFleetPortalSupplySubmission: vi.fn(),
+  listFleetPortalReadiness: vi.fn(),
 };
 
 vi.mock("../../lib/api-client.server", () => ({
@@ -31,6 +33,7 @@ import {
   loadStatementDetail,
   loadStatements,
 } from "../../lib/fleet-portal-data.server";
+import { loadSupplySubmissionDetail } from "../../lib/fleet-portal-supply.server";
 import { buildFleetPortalNav } from "../../lib/fleet-portal-nav";
 
 describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live document badge, and demo nav gating", () => {
@@ -227,6 +230,67 @@ describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live d
 
       const badges = await loadNavBadges();
       expect(badges).toEqual({ drivers: 0, documents: 0, cases: 0 });
+    });
+  });
+
+  describe("loadSupplySubmissionDetail uses single-item endpoint with no fixture fallback", () => {
+    it("reads only getFleetPortalSupplySubmission without calling list or readiness", async () => {
+      const detail = {
+        submission: {
+          submissionId: "sub_single_1",
+          fleetPartnerId: "fleet-unit-test",
+          submissionType: "profile_correction",
+          status: "draft",
+        },
+        driverDraft: { name: "單筆司機" },
+        vehicleDraft: null,
+        documents: [{ documentId: "doc_1" }],
+        reviewEvents: [{ eventId: "evt_1" }],
+      };
+      mockClient.getFleetPortalSupplySubmission.mockResolvedValue(detail);
+
+      const result = await loadSupplySubmissionDetail("sub_single_1");
+
+      expect(result).toEqual({ detail, source: "live" });
+      expect(mockClient.getFleetPortalSupplySubmission).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(mockClient.getFleetPortalSupplySubmission).toHaveBeenCalledWith(
+        "sub_single_1",
+      );
+      expect(
+        mockClient.listFleetPortalSupplySubmissions,
+      ).not.toHaveBeenCalled();
+      expect(mockClient.listFleetPortalReadiness).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["empty-message error", new Error("")],
+      ["503 service failure", Object.assign(new Error("API_503"), { statusCode: 503, code: "INTERNAL_ERROR" })],
+    ])(
+      "rejects %s instead of returning fallback fixture sub_s38 or null",
+      async (_label, error) => {
+        mockClient.getFleetPortalSupplySubmission.mockRejectedValue(error);
+
+        await expect(loadSupplySubmissionDetail("sub_s38")).rejects.toBe(error);
+        expect(
+          mockClient.listFleetPortalSupplySubmissions,
+        ).not.toHaveBeenCalled();
+        expect(mockClient.listFleetPortalReadiness).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ["404 NOT_FOUND", Object.assign(new Error("missing"), { statusCode: 404, code: "NOT_FOUND" })],
+      ["403 FLEET_SCOPE_DENIED", Object.assign(new Error("denied"), { statusCode: 403, code: "FLEET_SCOPE_DENIED" })],
+    ])("returns null for %s without fixture fallback", async (_label, error) => {
+      mockClient.getFleetPortalSupplySubmission.mockRejectedValue(error);
+
+      await expect(loadSupplySubmissionDetail("sub_s38")).resolves.toBeNull();
+      expect(
+        mockClient.listFleetPortalSupplySubmissions,
+      ).not.toHaveBeenCalled();
+      expect(mockClient.listFleetPortalReadiness).not.toHaveBeenCalled();
     });
   });
 

@@ -18,11 +18,14 @@ const CanvasBanner = () => null;
 const CanvasEmptyState = () => null;
 const FleetPortalShell = () => null;
 const DataSourceNotice = () => null;
+const SupplySubmissionDetailView = () => null;
 const client = {
   get: vi.fn(),
   getList: vi.fn(),
   listFleetPortalDrivers: vi.fn(),
   listFleetPortalSupplySubmissions: vi.fn(),
+  getFleetPortalSupplySubmission: vi.fn(),
+  listFleetPortalReadiness: vi.fn(),
   listFleetPortalStatements: vi.fn(),
   getFleetPortalQualityMetrics: vi.fn(),
 };
@@ -40,6 +43,16 @@ function createLoader() {
       notFound: () => {
         throw new Error("NEXT_NOT_FOUND");
       },
+      redirect: (url: string) => {
+        const err = new Error(`NEXT_REDIRECT:${url}`) as Error & {
+          digest?: string;
+        };
+        err.digest = `NEXT_REDIRECT;replace;${url};307;`;
+        throw err;
+      },
+    },
+    "@drts/control-plane-auth": {
+      CONTROL_PLANE_IAP_EMAIL_HEADER: "x-goog-authenticated-user-email",
     },
     "@drts/ui-web": {
       normalizeServerRuntimeEnv,
@@ -48,6 +61,7 @@ function createLoader() {
       CanvasEmptyState,
     },
     "@/components/fleet-portal-shell": { FleetPortalShell },
+    "@/components/fleet-supply-workspace": { SupplySubmissionDetailView },
     "@/components/portal-tables": { CasesTable: () => null },
     "@/components/fleet-statement-actions": {
       StatementDecisionNote: () => null,
@@ -63,6 +77,25 @@ function createLoader() {
         client,
         fleetPartnerId: "fleet-unit-test",
       }),
+    },
+    "./fleet-session-gate.server": {
+      fleetPortalAuthRequired: () =>
+        process.env.DRTS_FLEET_PORTAL_AUTH_REQUIRED === "true",
+      redirectToLoginIfSessionRejected: (
+        error: unknown,
+        requestHeaders: Headers,
+      ) => {
+        if (process.env.DRTS_FLEET_PORTAL_AUTH_REQUIRED !== "true") return;
+        const statusCode = (error as { statusCode?: unknown })?.statusCode;
+        if (statusCode !== 401) return;
+        const pathname =
+          requestHeaders.get("x-drts-fleet-pathname") || "/";
+        const err = new Error(`NEXT_REDIRECT:/login`) as Error & {
+          digest?: string;
+        };
+        err.digest = `NEXT_REDIRECT;replace;/login?redirect_uri=${encodeURIComponent(pathname)}&session=expired;307;`;
+        throw err;
+      },
     },
   };
   function load<T>(target: string): T {
@@ -127,6 +160,9 @@ const FleetCaseDetailPage = load<
 const StatementDetailPage = load<
   typeof import("../../app/statements/[id]/page")
 >(resolve(appRoot, "app/statements/[id]/page.tsx")).default;
+const FleetSupplySubmissionDetailPage = load<
+  typeof import("../../app/supply/submissions/[submissionId]/page")
+>(resolve(appRoot, "app/supply/submissions/[submissionId]/page.tsx")).default;
 
 function elements(
   node: ReactNode,
@@ -246,5 +282,115 @@ describe("Empty-message API errors reach the real page error branches", () => {
         params: Promise.resolve({ caseId: "missing-case" }),
       }),
     ).rejects.toThrow("NEXT_NOT_FOUND");
+  });
+});
+
+describe("FleetSupplySubmissionDetailPage single-item loading and access control", () => {
+  it.each([
+    [
+      "driver renewal (profile_correction)",
+      {
+        submission: {
+          submissionId: "sub-drv-page-1",
+          fleetPartnerId: "fleet-unit-test",
+          submissionType: "profile_correction",
+          status: "draft",
+        },
+        driverDraft: { name: "陳志明" },
+        vehicleDraft: null,
+        documents: [{ documentId: "doc-drv-1" }],
+        reviewEvents: [{ eventId: "evt-drv-1" }],
+      },
+    ],
+    [
+      "vehicle renewal (contract_update)",
+      {
+        submission: {
+          submissionId: "sub-veh-page-1",
+          fleetPartnerId: "fleet-unit-test",
+          submissionType: "contract_update",
+          status: "draft",
+        },
+        driverDraft: null,
+        vehicleDraft: { plateNo: "TDA-8899" },
+        documents: [{ documentId: "doc-veh-1" }],
+        reviewEvents: [{ eventId: "evt-veh-1" }],
+      },
+    ],
+  ])(
+    "renders %s from getFleetPortalSupplySubmission with zero list/readiness calls",
+    async (_label, detail) => {
+      client.getFleetPortalSupplySubmission.mockResolvedValue(detail);
+
+      const tree = elements(
+        await FleetSupplySubmissionDetailPage({
+          params: Promise.resolve({
+            submissionId: detail.submission.submissionId,
+          }),
+        }),
+      );
+      const view = tree.find(
+        (element) => element.type === SupplySubmissionDetailView,
+      );
+      expect(view).toBeDefined();
+      expect(view?.props.source).toBe("live");
+      expect(view?.props.initialDetail).toEqual(detail);
+      expect(client.getFleetPortalSupplySubmission).toHaveBeenCalledTimes(1);
+      expect(client.getFleetPortalSupplySubmission).toHaveBeenCalledWith(
+        detail.submission.submissionId,
+      );
+      expect(client.listFleetPortalSupplySubmissions).not.toHaveBeenCalled();
+      expect(client.listFleetPortalReadiness).not.toHaveBeenCalled();
+    },
+  );
+
+  it("throws NEXT_NOT_FOUND on missing submission 404 including demo fixture ID sub_s38", async () => {
+    client.getFleetPortalSupplySubmission.mockRejectedValue(
+      Object.assign(new Error("missing"), {
+        statusCode: 404,
+        code: "NOT_FOUND",
+      }),
+    );
+
+    await expect(
+      FleetSupplySubmissionDetailPage({
+        params: Promise.resolve({ submissionId: "sub_s38" }),
+      }),
+    ).rejects.toThrow("NEXT_NOT_FOUND");
+    expect(client.listFleetPortalSupplySubmissions).not.toHaveBeenCalled();
+    expect(client.listFleetPortalReadiness).not.toHaveBeenCalled();
+  });
+
+  it("throws NEXT_NOT_FOUND on cross-fleet 403 FLEET_SCOPE_DENIED", async () => {
+    client.getFleetPortalSupplySubmission.mockRejectedValue(
+      Object.assign(new Error("denied"), {
+        statusCode: 403,
+        code: "FLEET_SCOPE_DENIED",
+      }),
+    );
+
+    await expect(
+      FleetSupplySubmissionDetailPage({
+        params: Promise.resolve({ submissionId: "sub-other-fleet" }),
+      }),
+    ).rejects.toThrow("NEXT_NOT_FOUND");
+    expect(client.listFleetPortalSupplySubmissions).not.toHaveBeenCalled();
+    expect(client.listFleetPortalReadiness).not.toHaveBeenCalled();
+  });
+
+  it("propagates live API 503 failure instead of fixture fallback or false 404", async () => {
+    const error = Object.assign(new Error("SUPPLY_API_503"), {
+      statusCode: 503,
+      code: "INTERNAL_ERROR",
+    });
+    client.getFleetPortalSupplySubmission.mockRejectedValue(error);
+
+    await expect(
+      FleetSupplySubmissionDetailPage({
+        params: Promise.resolve({ submissionId: "sub_s38" }),
+      }),
+    ).rejects.toBe(error);
+    expect(client.listFleetPortalSupplySubmissions).not.toHaveBeenCalled();
+    expect(client.listFleetPortalReadiness).not.toHaveBeenCalled();
   });
 });
