@@ -4314,7 +4314,9 @@ async function refusedInOneMillisecond({ begins, played, then }) {
   );
   seen("provider_connected");
   line.observeUa({ type: "speech_started", id: 1, atMs: ms });
-  line.observeUa({ type: "speech_ended", audio: { sha256: "greeting" } });
+  const { location, sha256: digest } = question.original;
+  const audio = { path: new URL(location, assetRoot).pathname, sha256: digest };
+  line.observeUa({ type: "speech_ended", id: 1, atMs: ms, audio });
   await new Promise(setImmediate);
   const { playbackIdHash, playbackGeneration } = line.source.currentPlayback(
     line.callIdHash,
@@ -6633,6 +6635,182 @@ test("the source keeps the sound back when its readback counts no more", async (
   }
 });
 
+/** From here on the source gets what `change` makes of each frame of the UA. */
+function reportedAs(h, change) {
+  const observe = h.line.observeUa;
+  h.line.observeUa = (frame) => {
+    for (const one of [change(frame) ?? []].flat()) observe(one);
+  };
+}
+/** What the UA reports of the stretch that holds the readback, made wrong. */
+const contradictions = {
+  ua_call_id_mismatch: {
+    "it began on another call": ["speech_started", { callId: "other-call" }],
+    "it ended on another call": ["speech_ended", { callId: "other-call" }],
+    "it ended on a call without a name": ["speech_ended", { callId: null }],
+  },
+  ua_speech_mismatch: {
+    "a stretch is missing before it": ["speech_started", { id: 3 }],
+    "it began under the number of the one before": [
+      "speech_started",
+      { id: 1 },
+    ],
+    "its start is reported twice": ["speech_started", (one) => [one, one]],
+    "its start is not reported": ["speech_started", () => []],
+    "its end is that of the next one": ["speech_ended", { id: 3 }],
+    "its end is that of the one before": ["speech_ended", { id: 1 }],
+    "its end has no number": ["speech_ended", { id: undefined }],
+    "its end is reported twice": ["speech_ended", (one) => [one, one]],
+  },
+  ua_speech_time_mismatch: {
+    "nobody knows when it began": ["speech_started", { atMs: undefined }],
+    "it began before the one before had ended": ["speech_started", { atMs: 0 }],
+    "it began later than now": ["speech_started", { atMs: 1e9 }],
+    "nobody knows when it ended": ["speech_ended", { atMs: NaN }],
+    "it ended before it began": ["speech_ended", { atMs: 0 }],
+    "it ended later than now": ["speech_ended", { atMs: 1e9 }],
+  },
+  ua_speech_audio_mismatch: {
+    "it has no recording": ["speech_ended", { audio: undefined }],
+    "its recording has another hash": recordedAs({ sha256: "0".repeat(64) }),
+    "its recording has no hash": recordedAs({ sha256: undefined }),
+    "nobody knows where its recording is": recordedAs({ path: undefined }),
+    "its recording is gone": recordedAs({ path: "/nowhere/heard-2.wav" }),
+    "its recording is that of the one before": [
+      "speech_ended",
+      (one, before) => ({ ...one, audio: before.audio }),
+    ],
+    "its recording was changed": [
+      "speech_ended",
+      (one) => {
+        writeFileSync(one.audio.path, "something else");
+        return one;
+      },
+    ],
+  },
+};
+function recordedAs(change) {
+  const changed = (one) => ({ ...one, audio: { ...one.audio, ...change } });
+  return ["speech_ended", changed];
+}
+const contradicted = Object.entries(contradictions).flatMap(([why, ways]) =>
+  Object.entries(ways).map(([name, way]) => [name, why, ...way]),
+);
+/** Only the frames of this type, about the readback, are changed. */
+function contradict(h, type, change) {
+  let before;
+  reportedAs(h, (frame) => {
+    if (frame.type !== type || (frame.id !== 2 && type !== "played")) {
+      if (frame.type === "speech_ended") before = frame;
+      return frame;
+    }
+    return typeof change === "function"
+      ? change(frame, before)
+      : { ...frame, ...change };
+  });
+}
+
+test("no sound is played after a report of the UA that contradicts itself", async (t) => {
+  await eachOf(contradicted, async (name, why, type, change) => {
+    const h = await call(t, C06, BYSTANDER);
+    contradict(h, type, change);
+    await openReadback(h);
+    const run = await h.done;
+    const { clips, commands } = await h.left();
+    assert.deepEqual(clips, [], name);
+    assert.equal(commands.includes('"play"'), false, name);
+    assert.deepEqual([run.reason, run.commands], ["source_error", []], name);
+    assert.equal(h.line.diagnostics().failure, why, name);
+    const { status, scenario } = judgeSound(h, run);
+    assert.deepEqual([status, scenario.source], ["fail", null], name);
+  });
+});
+
+test("the source itself holds the sound back then, whoever sends it", async (t) => {
+  await eachOf(contradicted, async (name, why, type, change) => {
+    const h = await call(t, C06, BYSTANDER, {
+      beforePlay: () => assert.fail(name),
+      run: careless(),
+    });
+    contradict(h, type, change);
+    await openReadback(h);
+    h.line.send(play(h, C06, BYSTANDER, 0));
+    assert.equal(h.line.diagnostics().failure, why, name);
+    assert.deepEqual((await h.left()).clips, [], name);
+  });
+});
+
+test("the answer to a cancellation is held back in the same way", async (t) => {
+  await eachOf(contradicted, async (name, why, type, change) => {
+    const h = await call(t, B05, FREE);
+    contradict(h, type, change);
+    await offered(h);
+    await h.arm("p1");
+    assert.equal((await h.done).reason, "source_error", name);
+    assert.equal(h.line.diagnostics().failure, why, name);
+    assert.deepEqual((await h.left()).clips, locations(SPOKEN[FREE][0]), name);
+  });
+});
+
+test("a readback without an end never releases the sound", async (t) => {
+  const h = await call(t, C06, BYSTANDER);
+  contradict(h, "speech_ended", () => []);
+  await openReadback(h);
+  assert.deepEqual((await h.left()).clips, []);
+  assert.deepEqual((await h.done).commands, []);
+});
+
+for (const scenario of SOUNDS)
+  test(`C06 ${scenario}: a UA that names its call, and a readback in two stretches, are fine`, async (t) => {
+    const h = await call(t, C06, scenario);
+    reportedAs(h, (frame) => ({ ...frame, callId: CALL }));
+    await h.asked();
+    await h.present("p1", PLACED);
+    const pcm = pcmOf(ORDER_READBACK);
+    const cut = 10 * FRAME * 2;
+    await h.assistant(pcm.subarray(0, cut), pcm.subarray(cut));
+    await h.arm("p1");
+    await h.played(1);
+    const run = await h.done;
+    assert.equal(run.reason, "steps_complete");
+    await h.says("p1");
+    await h.decide("p1", "unclear", { decision_status: "unclear" });
+    assert.deepEqual((await h.left()).clips, locations(...SPOKEN[scenario]));
+    assert.equal(h.line.diagnostics().failure, null);
+    const { status, scenario: judged } = judgeSound(h, run);
+    assert.equal(status, "pass");
+    // The whole readback, from its first stretch to the end of its second.
+    const { startedAtMs, endedAtMs } = judged.source.readback;
+    const [heard] = h.line
+      .recording()
+      .filter(({ type }) => type === "readback_heard");
+    assert.deepEqual(
+      [startedAtMs, endedAtMs],
+      [heard.startedAtMs, heard.sourceAtMs],
+    );
+    assert.ok(startedAtMs < endedAtMs);
+  });
+
+test("what the UA played on another call is no evidence of this one", async (t) => {
+  for (const callId of ["other-call", "", null]) {
+    const h = await call(t, C06, BYSTANDER);
+    contradict(h, "played", { callId });
+    await openReadback(h);
+    await h.played(1);
+    const run = await h.done;
+    await h.decide("p1", "unclear", { decision_status: "unclear" });
+    // The recording did go out. Nothing here shows on which call.
+    assert.deepEqual((await h.left()).clips, locations(...SPOKEN[BYSTANDER]));
+    const { failure, played } = h.line.diagnostics();
+    assert.deepEqual([failure, played], ["ua_call_id_mismatch", []]);
+    const { reasons, source } = judgeSound(h, run).scenario;
+    assert.deepEqual(
+      [reasons, source],
+      [["scenario_clip_not_played", "scenario_sound_without_readback"], null],
+    );
+  }
+});
+
 test("an offer of any kind may be prepared on the call before the sound", async (t) => {
   for (const [name, args, effect] of [
     ["prepare_booking", {}, "create_booking"],
@@ -6852,6 +7030,26 @@ test("nothing in the recording of such a call can be changed unnoticed", async (
   }
   assert.deepEqual(notice, {});
   assert.ok(tried > 100, `${tried} changes`);
+  // What leads to the sound is there once, and names somebody on both sides.
+  const ready = events.findIndex(({ type }) => type === "session_ready");
+  for (const [at, event] of events.entries()) {
+    const { type, name } = event;
+    if (at <= ready || at > last) continue;
+    for (const place of [at, events.length]) {
+      const atMs = place === at ? event.atMs : events.at(-1).atMs;
+      const twice = events.toSpliced(place, 0, { ...event, atMs });
+      assert.equal(passes(twice), false, `${type} twice`);
+    }
+    for (const key of Object.keys(event).filter((key) => /Hash$/u.test(key)))
+      for (const nobody of [null, ""]) {
+        const changed = events.map((other) =>
+          other === event || (name && other.name === name && key in other)
+            ? { ...other, [key]: nobody }
+            : other,
+        );
+        assert.equal(passes(changed), false, `${type} ${key} ${nobody}`);
+      }
+  }
   // The command that let it out, and what the run says about itself.
   const [sent] = run.commands;
   const unnoticed = [...tampered([sent])]

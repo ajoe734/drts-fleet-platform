@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { inspect } from "node:util";
+import { inspect, isDeepStrictEqual } from "node:util";
 import {
   environmentLines,
   ttsSeeds,
@@ -47,7 +47,12 @@ const ENDED_AT = 2_800;
 
 /** A tool request with its reply, as the source writes them. */
 const asked = (name, id, atMs, started = {}, completed = {}) => {
-  const both = { ...ON_THE_LINE, name, toolCallIdHash: `tool_call#${id}` };
+  const both = {
+    ...ON_THE_LINE,
+    name,
+    toolCallIdHash: `tool_call#${id}`,
+    requestIdHash: `request#${id}`,
+  };
   return [
     { type: "tool_call_started", atMs, askedAtMs: atMs, ...both, ...started },
     {
@@ -181,6 +186,13 @@ const adding = (...added) => {
   }
   return call;
 };
+/** The good call, or this one, with both events of one request changed. */
+const changingBoth = (name, change, call = goodCall()) => ({
+  ...call,
+  events: call.events.map((event) =>
+    event.name === name ? { ...event, ...change } : event,
+  ),
+});
 const UNREAD = [SOUND_REASONS.WITHOUT_READBACK];
 const CHANGED = [SOUND_REASONS.CHANGE];
 const WITHDRAWN = [SOUND_REASONS.WITHDRAWN];
@@ -302,7 +314,7 @@ test("a sound counts only after the whole readback of the same open offer", () =
           { atMs: 905 },
         );
         const heard = call.events.find(({ type }) => type === "readback_heard");
-        heard.sourceAtMs = 910;
+        Object.assign(heard, { startedAtMs: 906, sourceAtMs: 910 });
         return call;
       })(),
     ],
@@ -398,6 +410,98 @@ test("a sound counts only after the whole readback of the same open offer", () =
   ]) {
     const { reasons, source } = judge(call).scenario;
     assert.deepEqual([reasons, source], [expected, null], name);
+  }
+});
+
+test("one readback is named by everything it came from, and is there once", () => {
+  const PRESENT = "present_confirmation";
+  const found = (type, name) =>
+    goodCall().events.find(
+      (event) => event.type === type && (!name || event.name === name),
+    );
+  const again = (type, atMs, change, name) =>
+    adding({ ...found(type, name), atMs, ...change });
+  for (const [name, call, expected = UNREAD] of [
+    ...["readback_heard", "proposal_presented"].flatMap((type) => [
+      [`${type} is there twice`, again(type, 955)],
+      [`${type} is there again at the end`, again(type, 9_000)],
+      [
+        `the same confirmation has another playback in ${type}`,
+        again(type, 955, { playbackIdHash: "playback#2" }),
+      ],
+      [
+        `the same playback has another confirmation in ${type}`,
+        again(type, 955, { confirmationIdHash: "confirmation#2" }),
+      ],
+    ]),
+    [
+      "another readback was heard as well",
+      again("readback_heard", 120, {
+        playbackIdHash: "playback#0",
+        confirmationIdHash: "confirmation#0",
+      }),
+      [],
+    ],
+    ...["tool_call_started", "tool_call_completed"].map((type) => [
+      `${type} of the presentation is there twice`,
+      again(type, 107, {}, PRESENT),
+    ]),
+    // Neither side says who it was. That they say the same proves nothing.
+    ...[undefined, null, ""].flatMap((nobody) =>
+      [
+        "toolCallIdHash",
+        "authorityIdHash",
+        "providerSessionIdHash",
+        "workerSessionIdHash",
+      ].map((key) => [
+        `${key} is ${inspect(nobody)} in the request and its reply`,
+        changingBoth(PRESENT, { [key]: nobody }),
+      ]),
+    ),
+    [
+      "the reply is to another request",
+      changing(
+        "tool_call_completed",
+        { requestIdHash: "request#2" },
+        { name: PRESENT },
+      ),
+    ],
+    // The API replied at 105, and the UA reported the end of the sound at 2810.
+    [
+      "it began before the clock of the run",
+      changing("readback_heard", { startedAtMs: -1 }),
+    ],
+    [
+      "it began before the API had presented it",
+      changing("readback_heard", { startedAtMs: 104 }),
+    ],
+    [
+      "it began as the API presented it",
+      changing("readback_heard", { startedAtMs: 105 }),
+      [],
+    ],
+    [
+      "nobody knows when it began",
+      changing("readback_heard", { startedAtMs: undefined }),
+    ],
+    [
+      "the sound ended after the UA had reported its end",
+      changing("caller_clip_played", { sourceAtMs: ENDED_AT + 11 }),
+    ],
+    [
+      "the sound ended as the UA reported it",
+      changing("caller_clip_played", { sourceAtMs: ENDED_AT + 10 }),
+      [],
+    ],
+    [
+      "the model asked for it before the clock of the run",
+      changing("tool_call_started", { askedAtMs: -1 }, { name: PRESENT }),
+    ],
+  ]) {
+    const { reasons, source } = judge(call).scenario;
+    assert.deepEqual(reasons, expected, name);
+    assert.equal(source === null, expected.length > 0, name);
+    assert.ok(source === null || source.watchedForMs >= 0, name);
   }
 });
 
@@ -659,4 +763,89 @@ test("nothing may change on such a call, whenever it was and whatever it is call
     reasonsOf(adding({ ...events["a receipt"], atMs: 60 })),
     CHANGED,
   );
+});
+
+test("a refusal counts only as the reply of the formal API to that very request", () => {
+  const [code] = fixtureFor(CASE).reproducible_inputs.allowed_error_codes;
+  const events = answer("confirm", 4_000, refused(code));
+  const [request, reply] = events;
+  const reasons = (...changed) => reasonsOf(adding(...changed));
+  assert.deepEqual(reasons(request, reply), []);
+  const without = (event, key) =>
+    Object.fromEntries(Object.entries(event).filter(([name]) => name !== key));
+  // Each field on its own and in both events, left out, emptied and changed.
+  const open = [];
+  let tried = 0;
+  for (const key of new Set(events.flatMap(Object.keys))) {
+    if (["type", "atMs"].includes(key)) continue;
+    const isNumber = typeof (request[key] ?? reply[key]) === "number";
+    const others = isNumber
+      ? [null, -1, NaN, `${request[key] ?? reply[key]}`, 200.5]
+      : [null, "", "other"];
+    const ways = [
+      ["left out", (event) => without(event, key)],
+      ...others.map((value) => [
+        inspect(value),
+        (event) => (key in event ? { ...event, [key]: value } : event),
+      ]),
+    ];
+    for (const [how, change] of ways)
+      for (const [which, changed] of [
+        ["request", [change(request), reply]],
+        ["reply", [request, change(reply)]],
+        ["both", events.map(change)],
+      ]) {
+        if (events.every((event, i) => isDeepStrictEqual(event, changed[i])))
+          continue;
+        tried += 1;
+        const found = reasons(...changed);
+        if (!found.length) open.push(`${key} ${how} in ${which}`);
+        else assert.ok(found.includes(CHANGED[0]), `${key} ${how}: ${found}`);
+      }
+  }
+  assert.ok(tried > 100, `${tried} changes`);
+  assert.deepEqual(open.sort(), [
+    // Nothing else on the call has these, so another one is as good. All that
+    // counts of the proposal is that the refused request named one.
+    "authorityIdHash 'other' in both",
+    "proposalIdHash 'other' in both",
+    "proposalIdHash 'other' in request",
+    "providerSessionIdHash 'other' in both",
+    "requestIdHash '' in both",
+    "requestIdHash 'other' in both",
+    "requestIdHash left out in both",
+    "requestIdHash null in both",
+    "toolCallIdHash 'other' in both",
+  ]);
+  // Gemini passes the answer on over a line of its own, which shows none of it.
+  const unseen = (event) =>
+    ["origin", "providerSessionIdHash", "askedAtMs"].reduce(without, event);
+  assert.deepEqual(reasons(...events.map(unseen)), []);
+  for (const [name, ...changed] of [
+    ["the request is there twice", request, { ...request, atMs: 4_002 }, reply],
+    ["the reply is there twice", request, reply, { ...reply, atMs: 4_006 }],
+    [
+      "a second reply says something else",
+      request,
+      reply,
+      { ...answer("unclear", 4_000)[1], atMs: 4_006 },
+    ],
+    // Only what the timeline took can prove anything.
+    [
+      "the call was already over",
+      { type: "sip_bye", atMs: 3_990, status: 200 },
+      request,
+      reply,
+    ],
+    ["the reply came before the request", { ...reply, atMs: 3_990 }, request],
+    ["the reply is of another call", request, { ...reply, callIdHash: "x" }],
+    ["the request is of another call", { ...request, callIdHash: "x" }, reply],
+    [
+      "one more request has no reply",
+      request,
+      reply,
+      { ...request, toolCallIdHash: "tool_call#more", atMs: 4_010 },
+    ],
+  ])
+    assert.ok(reasons(...changed).includes(CHANGED[0]), name);
 });

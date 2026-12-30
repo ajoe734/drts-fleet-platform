@@ -2,8 +2,10 @@ import {
   agree,
   endedByTool,
   isAskedOnTheLine,
+  isCarried,
   isChange,
   isClip,
+  isTracedWhole,
   OFFER_WITHDRAWN,
   OPEN_READBACK,
   PRESENTED_KEYS,
@@ -42,10 +44,29 @@ const HEARD_KEYS = [
   "playbackIdHash",
   "playbackGeneration",
 ];
+/** Whether these times are all there, on the clock of the run, and in order. */
 const inOrder = (...times) =>
   times.every(
-    (at, i) => Number.isSafeInteger(at) && (i === 0 || at >= times[i - 1]),
+    (at, i) => Number.isSafeInteger(at) && at >= (i === 0 ? 0 : times[i - 1]),
   );
+
+/** What nobody else may carry: of a tool request, and of one readback. */
+const REQUEST = ["toolCallIdHash"];
+const READBACK = ["confirmationIdHash", "playbackIdHash"];
+/**
+ * Whether the recording has this event once. Two that name the same request, or
+ * the same readback, leave open which of them is true, also when only one of
+ * them was accepted or when they differ.
+ */
+const isOnlyOne = (event, names, recorded) =>
+  recorded.filter(
+    (other) =>
+      other.type === event.type &&
+      names.some((name) => other[name] === event[name]),
+  ).length === 1;
+/** The same for both events of one request. */
+const isAskedOnce = ({ started, completed }, recorded) =>
+  [started, completed].every((event) => isOnlyOne(event, REQUEST, recorded));
 
 // The answers that leave the order as it is. Any other one, also one that the
 // recording does not name, may be the one that places or cancels it.
@@ -58,22 +79,35 @@ const isStored = ({ operationIdHash, confirmedResult, type }) =>
   (operationIdHash !== undefined || confirmedResult !== undefined);
 
 /**
- * Whether the API turned this confirming request down, with one of the errors
- * that the case allows. Without exactly one reply nobody can say that it did.
+ * Whether the formal API turned this confirming request down, with one of the
+ * errors that the case allows. Only one request of this very session with one
+ * reply shows that, and both have to say the same about who asked for what.
  */
-function isRefused({ type, toolCallIdHash: call }, recorded, allowed) {
-  const replies = recorded.filter(
-    (event) =>
-      event.type === "tool_call_completed" && event.toolCallIdHash === call,
+function isRefused(event, { recorded, accepted, sessionIdHash, allowed }) {
+  // A decision or a receipt that was recorded is there, whatever was replied.
+  const each = toolCalls(accepted).find((call) =>
+    Object.values(call).includes(event),
   );
   return (
-    // A decision or a receipt that was recorded is there, whatever was replied.
-    type.startsWith("tool_call_") &&
-    call !== undefined &&
-    replies.length === 1 &&
-    replies[0].outcome === "failed" &&
-    replies[0].apiOutcome === "rejected" &&
-    allowed.includes(replies[0].errorCode)
+    each !== undefined &&
+    isAskedOnce(each, recorded) &&
+    isTracedWhole(each.started) &&
+    isCarried(
+      each,
+      {
+        name: "respond_to_confirmation",
+        source: "formal_api",
+        confirmationDecision: "confirm",
+        workerSessionIdHash: sessionIdHash,
+        authorityIdHash: each.started.authorityIdHash,
+      },
+      { outcome: "failed", apiOutcome: "rejected" },
+    ) &&
+    agree(["proposalIdHash"], each.started, each.started) &&
+    // The API refuses in a reply of its own, so the request itself succeeded.
+    Number.isInteger(each.completed.status) &&
+    Math.floor(each.completed.status / 100) === 2 &&
+    allowed.includes(each.completed.errorCode)
   );
 }
 
@@ -134,14 +168,17 @@ export function environmentFindings({ found, ...call }) {
   const reasons = [];
   const { allowed_error_codes: allowed, turns_or_steps: steps } =
     row.reproducible_inputs;
+  const sessionIdHash = accepted.find(
+    ({ type }) => type === "session_ready",
+  )?.sessionIdHash;
+  const record = { recorded, accepted, sessionIdHash, allowed };
   // Nobody on this call ever agrees to anything, so every change counts, also
   // one from before the sound.
   if (
     recorded.some(
       (event) =>
         isStored(event) ||
-        ((isChange(event) || mayConfirm(event)) &&
-          !isRefused(event, recorded, allowed)),
+        ((isChange(event) || mayConfirm(event)) && !isRefused(event, record)),
     )
   )
     reasons.push(SOUND_REASONS.CHANGE);
@@ -166,9 +203,6 @@ export function environmentFindings({ found, ...call }) {
   const heard = accepted.find(
     (event) => event.type === READBACK_HEARD && agree(HEARD_KEYS, event, offer),
   );
-  const sessionIdHash = accepted.find(
-    ({ type }) => type === "session_ready",
-  )?.sessionIdHash;
   // An earlier version may not be read back once a later one was presented.
   const versions = recorded.flatMap(({ atMs, presentedProposal: item }) =>
     item !== undefined &&
@@ -181,27 +215,30 @@ export function environmentFindings({ found, ...call }) {
     !presented ||
     !agree(["playbackGeneration"], offer, command) ||
     !agree(["proposalIdHash"], presented.started, offer) ||
+    !isAskedOnce(presented, recorded) ||
+    !isOnlyOne(offer, READBACK, recorded) ||
     !isAskedOnTheLine(presented, "present_confirmation", sessionIdHash, {
       authorityIdHash: presented.started.authorityIdHash,
       providerSessionIdHash: presented.started.providerSessionIdHash,
     }) ||
+    // Without a sound there is no version before it either.
     Math.max(...versions) !== offer.proposalVersion ||
     // What is not there is at -1, and so it is never after anything.
-    !(at(offer) < at(heard) && at(heard) < at(played)) ||
-    // Presented, heard to its end, and only then the sound.
+    !(at(offer) < at(heard)) ||
+    !isOnlyOne(heard, READBACK, recorded) ||
+    // Presented, heard from its start to its end, and only then the sound. The
+    // UA reports what is over, so nothing ends later than its own report.
     !inOrder(
       presented.started.askedAtMs,
       presented.started.atMs,
       presented.completed.atMs,
-      heard.sourceAtMs,
-    ) ||
-    !inOrder(
       heard.startedAtMs,
       heard.sourceAtMs,
       heard.atMs,
       command.atMs,
       played.startedAtMs,
       played.sourceAtMs,
+      played.atMs,
     )
   )
     return verdict([...reasons, SOUND_REASONS.WITHOUT_READBACK]);

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { eventTypes } from "./execution.mjs";
 import {
@@ -124,6 +125,16 @@ function parseBody(body) {
     return JSON.parse(String(body));
   } catch {
     return undefined;
+  }
+}
+
+/** Whether a recording is still there, with exactly the bytes it was named by. */
+function isIntact(audio) {
+  try {
+    const bytes = readFileSync(audio.path);
+    return createHash("sha256").update(bytes).digest("hex") === audio.sha256;
+  } catch {
+    return false;
   }
 }
 
@@ -891,11 +902,42 @@ export function createCallSource({
 
   // ---- feeds --------------------------------------------------------------
 
+  // The stretch of speech that the UA reported last, and every recording that
+  // it has named so far.
+  let stretch = { id: 0, atMs: 0, isOpen: false };
+  const heardFiles = new Set();
+  /**
+   * Why this start or end of a stretch cannot be what the caller heard next, or
+   * undefined when it can. The UA numbers the stretches, ends each one before
+   * the next, and keeps a recording of its own for each.
+   */
+  function stretchProblem({ type, id, atMs, audio }) {
+    const isOpen = type === "speech_started";
+    const last = stretch;
+    if (last.isOpen === isOpen || id !== last.id + (isOpen ? 1 : 0))
+      return "ua_speech_mismatch";
+    if (!Number.isSafeInteger(atMs) || atMs < last.atMs || atMs > clock.now())
+      return "ua_speech_time_mismatch";
+    if (!isOpen && (heardFiles.has(audio?.path) || !isIntact(audio)))
+      return "ua_speech_audio_mismatch";
+    if (!isOpen) heardFiles.add(audio.path);
+    stretch = { id, atMs, isOpen };
+    return undefined;
+  }
+
   /** One frame of the selected UA. `atMs` is on the run clock. */
   function observeUa(frame) {
+    // The UA names the call when it dials, and need not repeat it. A frame that
+    // names another one is no evidence of this call, whatever it reports.
+    const isNamed = frame.type === "calling" || frame.callId !== undefined;
+    if (isNamed && frame.callId !== callId) return fail("ua_call_id_mismatch");
+    // A clip that waits for a readback goes by nothing but these two.
+    if (gated && ["speech_started", "speech_ended"].includes(frame.type)) {
+      const problem = stretchProblem(frame);
+      if (problem) return fail(problem);
+    }
     switch (frame.type) {
       case "calling":
-        if (frame.callId !== callId) return fail("ua_call_id_mismatch");
         return reach("sip_invite", {}, frame.atMs);
       case "answered":
         return reach("sip_answer", { status: frame.status }, frame.atMs);

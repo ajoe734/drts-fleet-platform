@@ -513,6 +513,40 @@ test("no feed accepts a claimed two-way observation", async () => {
   assert.equal(h.line.diagnostics().failure, "ua_unknown_frame");
 });
 
+test("a frame that names another call stops any case, and is not recorded", async () => {
+  for (const [type, fields] of [
+    ["answered", { status: 200 }],
+    ["rtp", { direction: "pbx_to_ua_rtp" }],
+    ["speech_started", { id: 1 }],
+    ["speech_ended", { id: 1, audio: {} }],
+    ["played", { sha256: "0".repeat(64), startedAtMs: 0 }],
+    ["ended", { status: 200 }],
+  ])
+    for (const callId of ["another-call", null, ""]) {
+      const h = harness("VA-B01");
+      await h.session();
+      const before = h.line.recording();
+      h.uaFrame(type, { ...fields, callId });
+      assert.equal((await h.done).reason, "source_error", type);
+      const { failure, played } = h.line.diagnostics();
+      assert.deepEqual([failure, played], ["ua_call_id_mismatch", []], type);
+      assert.deepEqual(h.line.recording(), before, type);
+    }
+  // Whoever dials has to say which call it is.
+  for (const callId of ["another-call", undefined]) {
+    const h = harness("VA-B01");
+    h.uaFrame("calling", { callId });
+    assert.equal((await h.done).reason, "source_error");
+    assert.equal(h.line.diagnostics().failure, "ua_call_id_mismatch");
+  }
+  // The call may be named once, or in each frame.
+  const h = harness("VA-B01");
+  await h.session();
+  h.uaFrame("ended", { status: 200, callId: CALL });
+  assert.equal(h.line.diagnostics().failure, null);
+  assert.equal(h.line.recording().at(-1).type, "sip_bye");
+});
+
 test("VA-B01 runs on observed frames only and its full recording verifies", async () => {
   const h = harness("VA-B01", { verify: {} });
   assert.deepEqual(h.ua.dialed, [CALL]);

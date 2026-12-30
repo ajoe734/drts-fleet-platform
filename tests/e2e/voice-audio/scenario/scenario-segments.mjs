@@ -611,8 +611,12 @@ export const PRESENTED_KEYS = [
   "playbackIdHash",
   "confirmationIdHash",
 ];
+/** Two records that both leave a field empty do not agree on anything. */
 export const agree = (keys, one, other) =>
-  keys.every((key) => one?.[key] !== undefined && one[key] === other?.[key]);
+  keys.every(
+    (key) =>
+      ![undefined, null, ""].includes(one?.[key]) && one[key] === other?.[key],
+  );
 /** What each request says that the assistant made on its own provider line. */
 const ON_THE_LINE = { source: "formal_api", origin: "provider_wire" };
 /** Which provider call a request passes on. Both of its events say the same. */
@@ -621,10 +625,12 @@ const ORIGIN_KEYS = ["origin", "providerSessionIdHash"];
 export const isAskedOnTheLine = (each, name, workerSessionIdHash, asker) =>
   isCarried(each, { name, ...ON_THE_LINE, workerSessionIdHash, ...asker });
 /** Whether both events of one request, and its reply, are what they should be. */
-const isCarried = ({ started, completed } = {}, asked, replied = {}) =>
+export const isCarried = ({ started, completed } = {}, asked, replied = {}) =>
   agree(Object.keys(asked), started, asked) &&
   agree(Object.keys(asked), completed, asked) &&
-  ORIGIN_KEYS.every((key) => completed[key] === started[key]) &&
+  [...ORIGIN_KEYS, "requestIdHash"].every(
+    (key) => completed[key] === started[key],
+  ) &&
   Object.entries({
     apiOutcome: "ok",
     authorization: "allowed",
@@ -640,6 +646,16 @@ const isResult = ({ confirmedResult }) => confirmedResult !== undefined;
  */
 const isAskedSince = ({ askedAtMs, atMs }, sinceMs) =>
   Number.isSafeInteger(askedAtMs) && askedAtMs >= sinceMs && askedAtMs <= atMs;
+/**
+ * Gemini passes the answer on through a connection of its own, which leaves no
+ * trace on the provider line. A request that did leave one names its connection
+ * and the time when the model asked. Anything in between is in doubt.
+ */
+export const isTracedWhole = (started) =>
+  [...ORIGIN_KEYS, "askedAtMs"].every((key) => started[key] === undefined) ||
+  (started.origin === ON_THE_LINE.origin &&
+    agree(["providerSessionIdHash"], started, started) &&
+    isAskedSince(started, 0));
 export const isChange = ({ type, decision, confirmationDecision }) =>
   type === "receipt_committed" ||
   (type === "confirmation_decided" && decision === "confirm") ||
@@ -859,16 +875,14 @@ export function scenarioFindings({ row, callIdHash, run, recorded, accepted }) {
     workerSessionIdHash: sessionIdHash,
     authorityIdHash,
   };
-  // Gemini passes the answer on through a connection of its own, which leaves
-  // no trace on the provider line. One that did leave a trace is the same one,
-  // and then the time when the model asked is known as well.
+  // One that did leave a trace is from the connection of the offer.
   const isOfOffer = (change) =>
     agree(OFFER_KEYS[change.type], change, expected) &&
     (change.type !== "tool_call_started" ||
-      [...ORIGIN_KEYS, "askedAtMs"].every((key) => change[key] === undefined) ||
-      (change.origin === ON_THE_LINE.origin &&
-        change.providerSessionIdHash === providerSessionIdHash &&
-        isAskedSince(change, 0)));
+      (isTracedWhole(change) &&
+        [undefined, providerSessionIdHash].includes(
+          change.providerSessionIdHash,
+        )));
   if (!changes.every(isOfOffer))
     reasons.push("scenario_change_of_another_offer");
   // One answer allows one decision, and that makes one stored change.
