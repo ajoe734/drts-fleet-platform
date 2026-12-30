@@ -46,27 +46,35 @@ const inOrder = (...times) =>
     (at, i) => Number.isSafeInteger(at) && (i === 0 || at >= times[i - 1]),
   );
 
+// The answers that leave the order as it is. Any other one, also one that the
+// recording does not name, may be the one that places or cancels it.
+const HARMLESS = ["unclear", "reject", "correct"];
+const mayConfirm = ({ name, confirmationDecision: decision }) =>
+  name === "respond_to_confirmation" && !HARMLESS.includes(decision);
+/** A stored operation, also when nothing else of the recording speaks of it. */
+const isStored = ({ operationIdHash, confirmedResult, type }) =>
+  type === "tool_call_completed" &&
+  (operationIdHash !== undefined || confirmedResult !== undefined);
+
 /**
  * Whether the API turned this confirming request down, with one of the errors
  * that the case allows. Without exactly one reply nobody can say that it did.
  */
-function isRefused(asked, recorded, allowed) {
+function isRefused({ type, toolCallIdHash: call }, recorded, allowed) {
   const replies = recorded.filter(
-    ({ type, toolCallIdHash: id }) =>
-      type === "tool_call_completed" && id === asked.toolCallIdHash,
+    (event) =>
+      event.type === "tool_call_completed" && event.toolCallIdHash === call,
   );
   return (
-    asked.type === "tool_call_started" &&
+    // A decision or a receipt that was recorded is there, whatever was replied.
+    type.startsWith("tool_call_") &&
+    call !== undefined &&
     replies.length === 1 &&
     replies[0].outcome === "failed" &&
     replies[0].apiOutcome === "rejected" &&
     allowed.includes(replies[0].errorCode)
   );
 }
-/** A stored operation, also when nothing else of the recording speaks of it. */
-const isStored = ({ type, operationIdHash, confirmedResult }) =>
-  type === "tool_call_completed" &&
-  (operationIdHash !== undefined || confirmedResult !== undefined);
 
 /** Whether something ended the readback, or its offer, before the sound. */
 function isWithdrawn({ recorded, offer, presented, startedAtMs }) {
@@ -131,7 +139,8 @@ export function environmentFindings({ found, ...call }) {
     recorded.some(
       (event) =>
         isStored(event) ||
-        (isChange(event) && !isRefused(event, recorded, allowed)),
+        ((isChange(event) || mayConfirm(event)) &&
+          !isRefused(event, recorded, allowed)),
     )
   )
     reasons.push(SOUND_REASONS.CHANGE);
@@ -159,8 +168,10 @@ export function environmentFindings({ found, ...call }) {
   const sessionIdHash = accepted.find(
     ({ type }) => type === "session_ready",
   )?.sessionIdHash;
+  // An earlier version may not be read back once a later one was presented.
   const versions = recorded.flatMap(({ atMs, presentedProposal: item }) =>
-    item?.proposalIdHash === offer?.proposalIdHash &&
+    item !== undefined &&
+    item.proposalIdHash === offer?.proposalIdHash &&
     atMs <= played?.startedAtMs
       ? [item.proposalVersion]
       : [],
@@ -180,7 +191,12 @@ export function environmentFindings({ found, ...call }) {
     Math.max(...versions) !== offer.proposalVersion ||
     !(at(offer) < at(heard) && at(heard) < at(played)) ||
     // Presented, heard to its end, and only then the sound.
-    !inOrder(presented.completed.atMs, heard.sourceAtMs) ||
+    !inOrder(
+      presented.started.askedAtMs,
+      presented.started.atMs,
+      presented.completed.atMs,
+      heard.sourceAtMs,
+    ) ||
     !inOrder(
       heard.startedAtMs,
       heard.sourceAtMs,

@@ -1578,7 +1578,6 @@ export function createCallSource({
           awaitsReply: true,
           effect: item.offer.effect,
           confirmationIdHash: hashId("confirmation", confirmationId),
-          playbackSequence: request.playbackSequence,
         }),
     });
     item.accepted = verdict === true;
