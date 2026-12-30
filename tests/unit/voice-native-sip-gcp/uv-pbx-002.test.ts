@@ -32203,11 +32203,11 @@ describe("paired carrier media start phase", () => {
             ...(!but.endsWith("that end") && { timestamp: f.nextIso(1) }),
           });
           if (but.startsWith("he entered")) inbound.timestamp = f.nextIso(1);
-          if (but.endsWith("his StasisStart")) delete inbound.timestamp;
           pbx.held.set("chan-1", timedOrNot(channel, times.answer));
           await f.fireAri({
             ...inbound,
             channel: timedOrNot(channel, times.start),
+            ...(but.endsWith("his StasisStart") && { timestamp: undefined }),
           });
           await connect(f, pbx, 1, "session-1");
           await endLeg(f, timedOrNot(channel, times.start), "StasisEnd");
