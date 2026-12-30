@@ -1610,7 +1610,10 @@ test("interleaved unbound /sessions then unrelated events during pending admissi
   assert.equal(s.played, 0);
   assert.equal(s.commands, 0);
   assert.deepEqual(s.foreign, { ari: 0, voiceApi: 2 });
-  assert.deepEqual(s.sourceError, EXPECTED_SOURCE_ERROR);
+  assert.deepEqual(s.sourceError, {
+    ...EXPECTED_SOURCE_ERROR,
+    foreign: { ari: 0, voiceApi: 2 },
+  });
   assert.deepEqual(s.voiceApiSource, {
     category: "unknown",
     requestKind: "other_session_post",
