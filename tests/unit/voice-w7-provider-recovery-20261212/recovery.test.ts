@@ -1667,6 +1667,31 @@ it.each(["saved task", "receipt only"] as const)(
   },
 );
 
+it("pre-snapshot recovery rejects a tool result returned before dispatch", async () => {
+  const f = await setup("openai_realtime", beforeFirstSnapshot(3));
+  const first = f.wires[0]!;
+  first.ready();
+  const issue = vi
+    .spyOn(f.api, "issueCapability")
+    .mockRejectedValueOnce(new Error("capability unavailable"));
+  first.start("initial");
+  first.propose("initial", "denied");
+  await tick();
+  expect(issue).toHaveBeenCalledOnce();
+  expect(first.outputs()).toEqual([["denied", "unavailable"]]);
+  expect(f.calls).toEqual([]);
+  first.close();
+  await tick(250);
+  const next = f.wires[1]!;
+  next.ready();
+  await tick();
+  expect(f.store.reads).toBe(1);
+  expect(f.adapter.isTerminated()).toBe(true);
+  expect(next.sent).toHaveLength(1);
+  expect(f.calls).toEqual([]);
+  expect(f.store.writes).toEqual([]);
+});
+
 it("pre-snapshot recovery fences both retired wires and saves only the new search", async () => {
   const f = await setup("openai_realtime", beforeFirstSnapshot());
   const d = domain(f);
