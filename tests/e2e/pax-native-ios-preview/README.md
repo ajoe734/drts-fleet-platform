@@ -25,7 +25,7 @@ OpenSSL 只檢查內嵌佈建內容的簽署完整性。Apple 信任鏈、App �
 
 ## 逾時與重試
 
-在隔離的 iOS 模擬器執行第三組測試。它使用同一份 App 程式與 `configured-preview` 設定，將 API 改為模擬器所在主機的 `https://127.0.0.1:39443`。此設定僅供本機建置與模擬器使用，不可上傳 EAS 或變更共用環境。完整建置、憑證初始化、測試及截圖步驟見[隔離模擬器工作流程](https://github.com/ajoe734/drts-fleet-platform/blob/66a9a2703ba0fb48167080153f908bc85646ba7d/.github/workflows/build-passenger-native.yml)。
+在隔離的 iOS 模擬器執行第三組測試。它使用同一份 App 程式與 `configured-preview` 設定，將 API 改為模擬器所在主機的 `https://127.0.0.1:39443`。此設定僅供本機建置與模擬器使用，不可上傳 EAS 或變更共用環境。完整建置、憑證初始化、測試及截圖步驟見[隔離模擬器工作流程](https://github.com/ajoe734/drts-fleet-platform/blob/8b32c14ce10f8269d22102f131469df02adf128b/.github/workflows/build-passenger-native.yml)。
 
 完成模擬器版編譯並安裝後，以 `SIM_ID` 指定此次建立的測試模擬器，在專案根目錄用 Bash 執行以下命令。此處的測試 CA 只加入該模擬器。驗收後移除該次專用模擬器。
 
