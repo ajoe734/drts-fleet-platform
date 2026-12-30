@@ -227,6 +227,9 @@ interface PendingRecordingEnd {
   caller: HeldChannel;
   expiresAt: number;
   pairedCaptureId?: string;
+  /** When PBX sent the `StasisEnd` that was taken for his. If it tells one that
+   * it sent earlier, that one was of a later caller of whom nothing was known. */
+  endedAt?: string | undefined;
 }
 
 interface PendingExternalMediaStart {
@@ -293,6 +296,10 @@ interface HeldChannel extends ExternalMediaRef {
   answeredTime?: string | null;
   /** Ends that PBX told under its id and name. */
   toldEnds?: ToldEnd[];
+  /** When PBX first had a later channel, or a later stay, under this id: what it
+   * sent from then on is not about this one, because two channels never have one
+   * id at a time. Only noted while its events do not tell the creation time. */
+  nextSince?: string | undefined;
   /** It left Stasis or PBX is ending it. */
   ended?: true;
   /** PBX told that end, or did not answer a request to hang it up, since it
@@ -480,6 +487,11 @@ function precedesStay(
     isEarlier(timestamp, channel?.creationtime) ||
     isEarlier(timestamp, startedAt)
   );
+}
+
+/** Whether PBX sent this when `held` had left and a later one had its id. */
+function followsStay(held: HeldChannel, timestamp: string | undefined): boolean {
+  return parseAriTime(held.nextSince) <= parseAriTime(timestamp);
 }
 
 /** Channel ids are unique within one Asterisk node only. */
@@ -840,8 +852,8 @@ export class StasisCallController extends EventEmitter {
   get hasPendingDrainWork(): boolean {
     if (this.calls.size > 0 || this.pendingDrainOperations > 0) return true;
     const now = Date.now();
-    for (const pending of this.pendingRecordingEnds.values()) {
-      if (pending.expiresAt > now) return true;
+    for (const { expiresAt, endedAt } of this.pendingRecordingEnds.values()) {
+      if (expiresAt > now && endedAt === undefined) return true;
     }
     for (const recording of this.recordingNameToCall.values()) {
       if (recording.drainUntil !== undefined && recording.drainUntil > now)
@@ -943,13 +955,22 @@ export class StasisCallController extends EventEmitter {
         !this.ariClient.getChannel) return false;
     try {
       const channel = await this.ariClient.getChannel(carrierChannelId, signal);
-      if (!canBeSame(asAnswered(call.caller), { channelId: carrierChannelId, channel })) void this.endLostCall(call);
+      this.endIfReplaced(call, channel);
       return !signal.aborted && this.calls.get(carrierChannelId) === call && call.phase === "media_attached" &&
         channel.id === carrierChannelId && channel.state === "Up" && isSameCarrierChannel(call.carrierChannel, channel);
     } catch (error) {
       if (error instanceof AriHttpError && error.status === 404) void this.endLostCall(call);
       return false;
     }
+  }
+
+  /** Ends this call if PBX answered that another channel has the caller's id. */
+  private endIfReplaced(call: CallState, holder: AriChannel): void {
+    const { channelId, asteriskId } = call;
+    const channel = this.channelIdentity(holder);
+    if (canBeSame(asAnswered(call.caller), { channelId, channel })) return;
+    this.noteNextHolder({ channelId, channel, asteriskId }, false);
+    void this.endLostCall(call);
   }
 
   verifyHumanHandoffLeg(leg: PbxAnsweredAgentLeg, signal: AbortSignal): Promise<boolean> {
@@ -989,7 +1010,7 @@ export class StasisCallController extends EventEmitter {
     const call = this.calls.get(channelId);
     try {
       const channel = await this.ariClient.getChannel(channelId, signal);
-      if (call && !canBeSame(asAnswered(call.caller), { channelId, channel })) void this.endLostCall(call);
+      if (call) this.endIfReplaced(call, channel);
       return false;
     } catch (error) {
       const isGone = error instanceof AriHttpError && error.status === 404;
@@ -1160,8 +1181,9 @@ export class StasisCallController extends EventEmitter {
     }
 
     if (
-      this.pendingRecordingEndsOf(event).some(([, { caller: recorded }]) =>
-        isReplayOf(recorded, event),
+      this.pendingRecordingEndsOf(event).some(
+        ({ caller, endedAt }) =>
+          endedAt === undefined && isReplayOf(caller, event),
       )
     ) {
       this.emit("call.replay_ignored", { channelId });
@@ -2982,10 +3004,8 @@ export class StasisCallController extends EventEmitter {
         "ExternalMedia channel destroyed before media handshake",
       );
       return;
-    } else if (
-      !isSameCarrierChannel(call.carrierChannel, channel) ||
-      precedesStay(call.caller, timestamp)
-    ) {
+    }
+    if (!this.isAboutCaller(call, event)) {
       if (this.hasLeft(call.caller))
         await this.endLeftCall(call, "carrier_channel_destroyed");
       return;
@@ -3230,50 +3250,29 @@ export class StasisCallController extends EventEmitter {
   private async handleStasisEnd(event: AriStasisEndEvent): Promise<void> {
     const channelId = event.channel.id;
     const call = this.calls.get(channelId);
-    const node = eventNode(event);
-    if (
-      call &&
-      isSameNode(call, node) &&
-      isSameCarrierChannel(call.carrierChannel, event.channel) &&
-      !precedesStay(call.caller, event.timestamp)
-    ) {
-      if (
-        call.sessionId &&
-        (call.directionalRecording || call.pairedCaptureId)
-      ) {
-        this.emitTrustedRecordingEnd(
-          call.sessionId,
-          event,
-          call.pairedCaptureId,
-        );
-      }
+    if (call && this.isAboutCaller(call, event)) {
+      const recording = this.savePendingRecordingEnd(call);
+      if (recording) this.endRecording(recording, event);
       const carrierEnd = this.carrierEndEvidence(call, event);
       await this.endCall(call, "inbound_stasis_end");
       if (carrierEnd) this.emit("call.handoff_carrier_ended", carrierEnd);
       return;
     }
-    if (call && this.hasLeft(call.caller)) {
-      await this.endLeftCall(call, "inbound_stasis_end");
-      return;
-    }
+    // The end of another one can show that this caller left, too.
+    const leaving =
+      call && this.hasLeft(call.caller)
+        ? this.endLeftCall(call, "inbound_stasis_end")
+        : undefined;
     this.noteLostCarrierEnd(event);
-    const lastStart = this.lastStartBefore(event);
-    const [pendingKey, pending] =
-      this.pendingRecordingEndsOf(event).find(
-        ([, { caller }]) =>
-          !precedesStay(caller, event.timestamp) &&
-          !isEarlier(caller.startedAt, lastStart),
-      ) ?? [];
-    if (pendingKey !== undefined && pending) {
-      if (
-        this.emitTrustedRecordingEnd(
-          pending.sessionId,
-          event,
-          pending.pairedCaptureId,
-        )
-      ) {
-        this.pendingRecordingEnds.delete(pendingKey);
-      }
+    const recording = this.pendingRecordingEndsOf(event).find(
+      ({ caller, endedAt }) =>
+        !precedesStay(caller, event.timestamp) &&
+        !followsStay(caller, event.timestamp) &&
+        (endedAt === undefined || isEarlier(event.timestamp, endedAt)),
+    );
+    if (recording) this.endRecording(recording, event);
+    if (leaving || recording) {
+      await leaving;
       return;
     }
     const inboundChannelId = this.externalMediaOwner(
@@ -3385,11 +3384,7 @@ export class StasisCallController extends EventEmitter {
       }
       return;
     }
-    if (
-      !isSameNode(call, eventNode(event)) ||
-      !isSameCarrierChannel(call.carrierChannel, event.channel) ||
-      precedesStay(call.caller, event.timestamp)
-    ) {
+    if (!this.isAboutCaller(call, event)) {
       if (this.hasLeft(call.caller))
         await this.endLeftCall(call, "hangup_request");
       return;
@@ -3400,40 +3395,49 @@ export class StasisCallController extends EventEmitter {
     if (carrierEnd) this.emit("call.handoff_carrier_ended", carrierEnd);
   }
 
-  private savePendingRecordingEnd(call: CallState): void {
+  private savePendingRecordingEnd(
+    call: CallState,
+  ): PendingRecordingEnd | undefined {
     if (
       !call.sessionId ||
       (!call.directionalRecording && !call.pairedCaptureId)
     ) {
-      return;
+      return undefined;
     }
     // Media teardown deletes the live call before its first await. Keep
     // only the caller and session needed for a later StasisEnd.
     const { caller } = call;
     const key = `${this.nodeChannelKey(caller)}\u0000${caller.startedAt ?? ""}`;
-    this.pendingRecordingEnds.delete(key);
-    this.pendingRecordingEnds.set(key, {
+    const pending: PendingRecordingEnd = {
       sessionId: call.sessionId,
       caller,
       expiresAt: Date.now() + RECORDING_END_GRACE_MS,
       ...(call.pairedCaptureId
         ? { pairedCaptureId: call.pairedCaptureId }
         : {}),
-    });
-    if (this.pendingRecordingEnds.size > MAX_PENDING_RECORDING_ENDS) {
-      const oldest = this.pendingRecordingEnds.keys().next().value;
-      if (oldest !== undefined) this.pendingRecordingEnds.delete(oldest);
+    };
+    this.pendingRecordingEnds.delete(key);
+    this.pendingRecordingEnds.set(key, pending);
+    const now = Date.now();
+    for (const [oldKey, { expiresAt }] of this.pendingRecordingEnds) {
+      if (
+        expiresAt > now &&
+        this.pendingRecordingEnds.size <= MAX_PENDING_RECORDING_ENDS
+      )
+        break;
+      this.pendingRecordingEnds.delete(oldKey);
     }
+    return pending;
   }
 
   /** The callers of this id, name and creation time whose recording still waits
    * for their `StasisEnd`. */
   private pendingRecordingEndsOf(
     event: AriStasisStartEnvelope | AriStasisEndEvent,
-  ): [string, PendingRecordingEnd][] {
+  ): PendingRecordingEnd[] {
     const now = Date.now();
-    return [...this.pendingRecordingEnds].filter(
-      ([, { caller, expiresAt }]) =>
+    return [...this.pendingRecordingEnds.values()].filter(
+      ({ caller, expiresAt }) =>
         expiresAt > now &&
         caller.channelId === event.channel.id &&
         isSameNode(caller, eventNode(event)) &&
@@ -3441,28 +3445,30 @@ export class StasisCallController extends EventEmitter {
     );
   }
 
-  /** When the last one whom `event` can mean entered Stasis before PBX sent it.
-   * Without a creation time that is the last one under this id: two channels never
-   * have one id at a time. */
-  private lastStartBefore({
-    channel,
-    timestamp,
-    ...event
-  }: AriStasisEndEvent): string | undefined {
-    const canBeMeant = (ref: AnsweredChannel | HeldChannel) =>
-      isSameNode(ref, eventNode(event)) &&
-      (channel.creationtime === undefined ||
-        isSameCarrierChannel(ref.channel, channel));
-    return [
-      ...this.heldUnder(channel.id)
-        .filter(canBeMeant)
-        .map(({ startedAt }) => startedAt),
-      ...this.answeredUnder(channel.id)
-        .filter(canBeMeant)
-        .flatMap(({ servedAt, lostBy }) => [servedAt, lostBy]),
-    ]
-      .filter((startedAt) => !isEarlier(timestamp, startedAt))
-      .reduce(latest, undefined);
+  /** Whether this end is that of the caller of `call`, and not of one who had
+   * his id and name before or after him. */
+  private isAboutCaller(
+    { caller }: CallState,
+    event:
+      | AriStasisEndEvent
+      | AriChannelHangupRequestEvent
+      | AriChannelDestroyedEnvelope,
+  ): boolean {
+    return (
+      isSameNode(caller, eventNode(event)) &&
+      isSameCarrierChannel(caller.channel, event.channel) &&
+      !precedesStay(caller, event.timestamp) &&
+      !followsStay(caller, event.timestamp)
+    );
+  }
+
+  private endRecording(
+    recording: PendingRecordingEnd,
+    event: AriStasisEndEvent,
+  ): void {
+    const { sessionId, pairedCaptureId } = recording;
+    if (this.emitTrustedRecordingEnd(sessionId, event, pairedCaptureId))
+      recording.endedAt = event.timestamp;
   }
 
   private isTrustedCarrierReentry(
@@ -3825,7 +3831,9 @@ export class StasisCallController extends EventEmitter {
       call.bridgeLegDestroyed ||
       !isSameNode(call, eventNode(event)) ||
       !isSameChannel(call.carrierChannel, event.channel) ||
-      precedesStay(call.caller, event.timestamp)
+      precedesStay(call.caller, event.timestamp) ||
+      // Unless PBX confirmed him since.
+      (call.caller.claimed && followsStay(call.caller, event.timestamp))
     ) {
       // DTMF for a channel this controller never admitted (or has since
       // ended) -- never forwarded.
@@ -5321,6 +5329,7 @@ export class StasisCallController extends EventEmitter {
     for (const { externalMediaLeg } of this.calls.values()) {
       if (externalMediaLeg) this.noteMediaLegNews(externalMediaLeg, news);
     }
+    this.noteNextHolder(news, event?.type === "StasisStart");
     const call = this.calls.get(channel.id);
     const isInSetup = call?.phase === "admitting" || call?.phase === "bridging";
     for (const held of this.heldUnder(channel.id)) {
@@ -5352,6 +5361,33 @@ export class StasisCallController extends EventEmitter {
     if (this.ariClient.getChannel) this.recheckLiveCalls(news, event);
   }
 
+  /** Whoever had this id before the channel that PBX named was gone when PBX
+   * created that one, and had left Stasis when somebody entered it later. */
+  private noteNextHolder(
+    { channelId, channel, timestamp, asteriskId }: ChannelNews,
+    isStart: boolean,
+  ): void {
+    for (const held of [
+      ...this.heldUnder(channelId),
+      ...[...this.pendingRecordingEnds.values()].map(({ caller }) => caller),
+    ]) {
+      if (
+        held.channelId !== channelId ||
+        held.channel.creationtime !== undefined ||
+        !isSameNode(held, { asteriskId })
+      )
+        continue;
+      for (const since of [channel.creationtime, isStart && timestamp]) {
+        if (
+          since &&
+          isEarlier(held.startedAt, since) &&
+          !isEarlier(held.nextSince, since)
+        )
+          held.nextSince = since;
+      }
+    }
+  }
+
   /** Another channel had the id of this one. Unless it is known to be an older
    * one, PBX gave it the id after this one ended. */
   private isAboutLaterHolder(
@@ -5369,11 +5405,15 @@ export class StasisCallController extends EventEmitter {
    * can still tell the creation time, or refute an end without one. */
   private hasLeft(held: HeldChannel): boolean {
     const own = asAnswered(held).channel.creationtime;
-    return (held.toldEnds ?? []).some(({ creationtime, timestamp, isFinal }) =>
-      creationtime === own
-        ? !isEarlier(timestamp, held.aliveAt)
-        : parseAriTime(held.aliveAt) <= parseAriTime(timestamp) &&
-          (creationtime === undefined ? isFinal : held.answeredTime === null),
+    return (held.toldEnds ?? []).some(
+      ({ creationtime, timestamp, isFinal }) =>
+        followsStay(held, timestamp) ||
+        (creationtime === own
+          ? !isEarlier(timestamp, held.aliveAt)
+          : parseAriTime(held.aliveAt) <= parseAriTime(timestamp) &&
+            (creationtime === undefined
+              ? isFinal
+              : held.answeredTime === null)),
     );
   }
 
