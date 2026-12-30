@@ -35232,7 +35232,7 @@ describe("paired carrier media start phase", () => {
         };
         for (let n = 1; n < 1_024; n++) kept.set(`other ${n}`, { ...other });
         pbx.setReadable(true);
-        next.held = timedOrNot(next.held, false);
+        Object.assign(next, { held: timedOrNot(next.held, false) });
         await c.start(1);
         await c.connect();
         await c.record(0);
@@ -35545,6 +35545,7 @@ describe("paired carrier media start phase", () => {
         const { channels } = await source.ingress.authorize(credential, scope);
         forked.push(...channels);
       },
+      checkpoint: async () => {},
       closed: async (credential) => {
         closed.push((await source.closure.resolve(credential, scope))?.endMs);
       },
