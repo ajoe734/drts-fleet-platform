@@ -540,14 +540,18 @@ export function judgeLine(turn, text) {
   const script = normalize(criteria, callerScript(turn.case_id, turn.turn_id));
   const heard = normalize(criteria, text);
   const reasons = new Set(result.reasons);
+  // The list was frozen in another order than the sentence for one turn.
+  const terms = (turn.terms ?? [])
+    .map((term) => normalize(criteria, term))
+    .sort((a, b) => script.indexOf(a) - script.indexOf(b));
   let at = 0;
-  for (const term of turn.terms ?? []) {
-    const found = heard.indexOf(normalize(criteria, term), at);
+  for (const term of terms) {
+    const found = heard.indexOf(term, at);
     if (found === -1) {
       if (result.ok) reasons.add("terms_out_of_order");
       break;
     }
-    at = found + 1;
+    at = found + term.length;
   }
   if (numerals(heard) !== numerals(script)) reasons.add("number_changed");
   if (count(heard, /[不没别]/gu) < count(script, /[不没别]/gu))
@@ -840,7 +844,11 @@ function readRecords(directory) {
  * Reads the measured files again. Every record kept here has to be among them,
  * unchanged. The folder may hold more failed attempts.
  */
-export async function reportFromFiles({ records: directory, manifest }) {
+export async function reportFromFiles({
+  records: directory,
+  manifest,
+  kept = RECORDS,
+}) {
   const manifestUrl = manifest
     ? pathToFileURL(realpathSync(manifest))
     : MANIFEST;
@@ -851,13 +859,13 @@ export async function reportFromFiles({ records: directory, manifest }) {
   const { utterances } = corpus;
   if (!directory) return buildReport({ utterances });
   const records = readRecords(directory);
-  for (const kept of RECORDS)
+  for (const record of kept)
     check(
       isDeepStrictEqual(
-        records.find(({ attempt_id }) => attempt_id === kept.attempt_id),
-        kept,
+        records.find(({ attempt_id }) => attempt_id === record.attempt_id),
+        record,
       ),
-      `record_differs_from_repository:${kept.attempt_id}`,
+      `record_differs_from_repository:${record.attempt_id}`,
     );
   return buildReport({
     records,

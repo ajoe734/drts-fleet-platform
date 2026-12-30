@@ -6,8 +6,9 @@ journey-caller-material.mjs judges the raw text. No network, call, provider or
 corpus write, and the model folder is never changed.
 
 A plan is a JSON list of {"label", "turn_id", "voice", "args", "lexicon"}. A
-label ends with the number of the take, for example "pause.2". Each lexicon entry is {"word", "from", "phonemes"}. "from" says where the sounds come
-from, and the phonemes have to be exactly those: "|" is the model's own pause,
+label ends with the number of the take, for example "pause.2". Each lexicon
+entry is {"word", "from", "phonemes"}. "from" says where the sounds come from,
+and the phonemes have to be exactly those: "|" is the model's own pause,
 "重复:1" the first syllable of that word in the pinned lexicon, "en:o" an
 English entry, and any other text is read from the pinned lexicon.
 """
