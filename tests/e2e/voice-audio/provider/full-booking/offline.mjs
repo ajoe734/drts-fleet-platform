@@ -97,6 +97,7 @@ import {
   dev5PinnedRun36,
   dev5PinnedRun37,
   dev5PinnedRun38,
+  dev5PinnedRun39,
   dev5PinnedRuns,
   dev5PinnedTimeoutRun35,
   priorSpend as priceHistory,
@@ -5902,9 +5903,9 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     })),
   };
   assert.deepEqual(dev5Authorized, {
-    number: 39,
+    number: 40,
     branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-    micros: 1_384_427,
+    micros: 1_780_528,
   });
   assert.equal(dev5PinnedTimeoutRun35.micros, 800_000);
   assert.deepEqual(dev5PinnedRun38, {
@@ -5920,11 +5921,22 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     evidence_readme_sha256:
       "8cc48d79e5ab5e06f4bddab5968991867fdc3308de2b75aa168f0c0f09261137",
   });
+  assert.deepEqual(dev5PinnedRun39, {
+    number: 39,
+    id: 52695720666,
+    sha: "bfc5fa45a53df4ae28426af171048aef9e2f665b",
+    branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+    conclusion: "failure",
+    prior_micros: 1_384_427,
+    micros: 396_101,
+    receipt: "4037e77343a66589cd3307cdf7df23c6a094348d53c5a735670fad30aed10502",
+  });
   const env36 = { ...env35, GITHUB_RUN_NUMBER: "36" };
   const env37 = { ...env35, GITHUB_RUN_NUMBER: "37" };
   const env38 = { ...env35, GITHUB_RUN_NUMBER: "38" };
   const env39 = { ...env35, GITHUB_RUN_NUMBER: "39" };
   const env40 = { ...env35, GITHUB_RUN_NUMBER: "40" };
+  const env41 = { ...env35, GITHUB_RUN_NUMBER: "41" };
   const pinnedRun35 = {
     number: 35,
     databaseId: 52011724037,
@@ -5965,6 +5977,16 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     status: "completed",
     event: "pull_request",
   };
+  const pinnedRun39 = {
+    number: 39,
+    databaseId: dev5PinnedRun39.id,
+    headSha: dev5PinnedRun39.sha,
+    headBranch: dev5PinnedRun39.branch,
+    conclusion: dev5PinnedRun39.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
   const prior38 = [
     ...archiveEntries,
     pinnedRun35,
@@ -5972,97 +5994,107 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     pinnedRun37,
     pinnedRun38,
   ];
-  const run39Opts = (micros = 1_384_427, pins = dev5PinnedRuns) => ({
-    dev5Auth: { number: 39, branch: dev5Authorized.branch, micros },
+  const prior39 = [...prior38, pinnedRun39];
+  const run40Opts = (micros = 1_780_528, pins = dev5PinnedRuns) => ({
+    dev5Auth: { number: 40, branch: dev5Authorized.branch, micros },
     dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
     dev5PinnedReceiptRuns: pins,
   });
-  // Hypothetical Run #39 accepts ONLY pinned Runs #35 (800,000 estimate),
-  // #36 (184,427 exact receipt), #37 (200,000 upper bound), and #38
-  // (200,000 upper bound, cumulative 1,384,427).
+  // Hypothetical Run #40 accepts ONLY pinned Runs #35 (800,000 estimate),
+  // #36 (184,427 exact receipt), #37 (200,000 upper bound), #38 (200,000 upper
+  // bound), and #39 (396,101 exact receipt, cumulative 1,780,528).
   assert.equal(
     priceHistory(
-      env39,
-      prior38,
+      env40,
+      prior39,
       () => null,
       () => null,
       undefined,
-      run39Opts(),
+      run40Opts(),
     ),
-    1_384_427,
+    1_780_528,
   );
   // Tampered Run #35 SHA or databaseId still fails closed.
   assert.throws(
     () =>
       priceHistory(
-        env39,
+        env40,
         [
           ...archiveEntries,
           { ...pinnedRun35, headSha: "a".repeat(40) },
           pinnedRun36,
           pinnedRun37,
           pinnedRun38,
+          pinnedRun39,
         ],
         () => null,
         () => null,
         undefined,
-        run39Opts(),
+        run40Opts(),
       ),
     /budget_receipt_invalid/,
   );
   assert.throws(
     () =>
       priceHistory(
-        env39,
+        env40,
         [
           ...archiveEntries,
           { ...pinnedRun35, databaseId: 52011724038 },
           pinnedRun36,
           pinnedRun37,
           pinnedRun38,
+          pinnedRun39,
         ],
         () => null,
         () => null,
         undefined,
-        run39Opts(),
+        run40Opts(),
       ),
     /budget_receipt_invalid/,
   );
-  // Tampered Run #36, #37, or #38 SHA / id / branch / conclusion fails closed.
+  // Tampered Run #36, #37, #38, or #39 SHA / id / branch / conclusion fails closed.
   for (const [idx, patch] of [
     [1, { headSha: "f".repeat(40) }],
     [2, { headSha: "e".repeat(40) }],
     [3, { headSha: "d".repeat(40) }],
-    [3, { databaseId: pinnedRun38.databaseId + 1 }],
-    [3, { headBranch: "gemini/voice-e2e-live-provider-001-dev-5" }],
-    [3, { conclusion: "success" }],
+    [4, { headSha: "c".repeat(40) }],
+    [4, { databaseId: pinnedRun39.databaseId + 1 }],
+    [4, { headBranch: "gemini/voice-e2e-live-provider-001-dev-5" }],
+    [4, { conclusion: "success" }],
   ]) {
-    const mutated = [pinnedRun35, pinnedRun36, pinnedRun37, pinnedRun38];
+    const mutated = [
+      pinnedRun35,
+      pinnedRun36,
+      pinnedRun37,
+      pinnedRun38,
+      pinnedRun39,
+    ];
     mutated[idx] = { ...mutated[idx], ...patch };
     assert.throws(
       () =>
         priceHistory(
-          env39,
+          env40,
           [...archiveEntries, ...mutated],
           () => null,
           () => null,
           undefined,
-          run39Opts(),
+          run40Opts(),
         ),
       /budget_history_invalid/,
     );
   }
   // Wrong cumulative / prior spend amounts fail closed.
-  for (const badMicros of [1_184_427, 1_384_426, 1_384_428]) {
+  for (const badMicros of [1_384_427, 1_780_527, 1_780_529]) {
     assert.throws(
       () =>
         priceHistory(
-          env39,
-          prior38,
+          env40,
+          prior39,
           () => null,
           () => null,
           undefined,
-          run39Opts(badMicros),
+          run40Opts(badMicros),
         ),
       /budget_spend_mismatch/,
     );
@@ -6070,57 +6102,65 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   assert.throws(
     () =>
       priceHistory(
-        env39,
-        prior38,
+        env40,
+        prior39,
         () => null,
         () => null,
         undefined,
-        run39Opts(1_384_427, [
+        run40Opts(1_780_528, [
           dev5PinnedRun36,
           dev5PinnedRun37,
-          { ...dev5PinnedRun38, prior_micros: 1_184_426 },
+          dev5PinnedRun38,
+          { ...dev5PinnedRun39, prior_micros: 1_384_426 },
         ]),
       ),
     /budget_spend_mismatch/,
   );
-  // Duplicate Run #38 entries, duplicate databaseIds, and duplicate pins fail closed.
+  // Duplicate Run #39 entries, duplicate databaseIds, and duplicate pins fail closed.
   assert.throws(
     () =>
       priceHistory(
-        env39,
-        [...prior38, pinnedRun38],
+        env40,
+        [...prior39, pinnedRun39],
         () => null,
         () => null,
         undefined,
-        run39Opts(),
+        run40Opts(),
       ),
     /budget_history_missing/,
   );
   assert.throws(
     () =>
       priceHistory(
-        env39,
-        [...archiveEntries, pinnedRun35, pinnedRun36, pinnedRun38, pinnedRun38],
+        env40,
+        [
+          ...archiveEntries,
+          pinnedRun35,
+          pinnedRun36,
+          pinnedRun37,
+          pinnedRun39,
+          pinnedRun39,
+        ],
         () => null,
         () => null,
         undefined,
-        run39Opts(),
+        run40Opts(),
       ),
     /budget_history_invalid/,
   );
   assert.throws(
     () =>
       priceHistory(
-        env40,
-        [...prior38, { ...pinnedRun38, number: 39 }],
+        env41,
+        [...prior39, { ...pinnedRun39, number: 40 }],
         () => null,
         () => null,
         undefined,
         {
           dev5Auth: {
-            number: 40,
+            number: 41,
             branch: dev5Authorized.branch,
-            micros: 1_384_427,
+            micros: 1_780_528,
           },
           dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
           dev5PinnedReceiptRuns: dev5PinnedRuns,
@@ -6131,12 +6171,12 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   assert.throws(
     () =>
       priceHistory(
-        env39,
-        prior38,
+        env40,
+        prior39,
         () => null,
         () => null,
         undefined,
-        run39Opts(1_384_427, [...dev5PinnedRuns, dev5PinnedRun38]),
+        run40Opts(1_780_528, [...dev5PinnedRuns, dev5PinnedRun39]),
       ),
     /budget_history_invalid/,
   );
@@ -6144,8 +6184,8 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   assert.throws(
     () =>
       priorSpend(
-        env39,
-        prior38,
+        env40,
+        prior39,
         (r) =>
           r.number === 35
             ? {
@@ -6159,27 +6199,28 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
               }
             : null,
         () => null,
-        run39Opts(),
+        run40Opts(),
       ),
     /budget_spend_mismatch/,
   );
-  // Default single-run gate (number: 39) accepts Run #39 at 1,384,427 micros
-  // and rejects runs 35/36/37/38 (closed) AND run 40 (next) BEFORE cloud auth.
+  // Default single-run gate (number: 40) accepts Run #40 at 1,780,528 micros
+  // and rejects runs 35/36/37/38/39 (closed) AND run 41 (next) BEFORE cloud auth.
   assert.equal(
     priceHistory(
-      env39,
-      prior38,
+      env40,
+      prior39,
       () => null,
       () => null,
     ),
-    1_384_427,
+    1_780_528,
   );
   for (const [envRun, hist] of [
     [env35, archiveEntries],
     [env36, [...archiveEntries, pinnedRun35]],
     [env37, [...archiveEntries, pinnedRun35, pinnedRun36]],
     [env38, [...archiveEntries, pinnedRun35, pinnedRun36, pinnedRun37]],
-    [env40, prior38],
+    [env39, prior38],
+    [env41, prior39],
   ]) {
     assert.throws(
       () =>
@@ -6572,6 +6613,76 @@ test("DEV-5 answerQuestion and nextTurn enforce B02 scheduled slot, B03 OTP gati
       {
         scenario: "B02",
       },
+    ),
+    "affirm",
+  );
+  assert.equal(
+    answerQuestion(
+      "請問您要從中山路一百號到中央路二十號，現在出發對嗎？",
+      ["b02_request", "pickup", "route"],
+      { scenario: "B02" },
+    ),
+    "b02_timing",
+  );
+  assert.equal(
+    answerQuestion(
+      "請問您從中山路一百號到中央路二十號，幾點上車？",
+      ["b02_request", "pickup", "route"],
+      { scenario: "B02" },
+    ),
+    "b02_timing",
+  );
+  assert.equal(
+    answerQuestion(
+      "請問確認從中山路一百號到中央路二十號嗎？",
+      ["b02_request", "pickup", "route"],
+      { scenario: "B02" },
+    ),
+    "b02_timing",
+  );
+  assert.equal(
+    answerQuestion(
+      "請問確認明天早上六點半從中山路一百號到中央路二十號嗎？",
+      ["b02_request", "pickup", "route"],
+      { scenario: "B02" },
+    ),
+    "affirm",
+  );
+  assert.equal(
+    answerQuestion("請問您的聯絡電話是多少", ["b03_request"], {
+      scenario: "B03",
+    }),
+    "phone",
+  );
+  assert.equal(
+    answerQuestion(
+      "我查到您明天早上六點半從中山路一百號上車到中央路二十號下車的預約單，請問要改到幾點？",
+      ["b03_request", "phone", "otp_code"],
+      { scenario: "B03" },
+    ),
+    "b03_timing",
+  );
+  assert.equal(
+    answerQuestion(
+      "確認要改成明天早上九點上車嗎？",
+      ["b03_request", "phone", "otp_code", "b03_timing"],
+      { scenario: "B03" },
+    ),
+    "affirm",
+  );
+  assert.equal(
+    answerQuestion(
+      "我查到您明天早上九點從中山路一百號到中央路二十號的預約單，請問確定要取消嗎？",
+      ["c01_request", "phone", "otp_code"],
+      { scenario: "C01-B04", phase: "c01_preview" },
+    ),
+    "c01_request",
+  );
+  assert.equal(
+    answerQuestion(
+      "確認要取消明天早上九點那張預約單嗎？",
+      ["c01_request", "phone", "otp_code", "b04_cancel"],
+      { scenario: "C01-B04", phase: "b04_cancel" },
     ),
     "affirm",
   );

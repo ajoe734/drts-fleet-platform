@@ -148,19 +148,34 @@ export const dev5PinnedRun38 = Object.freeze({
   evidence_readme_sha256:
     "8cc48d79e5ab5e06f4bddab5968991867fdc3308de2b75aa168f0c0f09261137",
 });
+// DEV-5 Run #39 (52695720666, bfc5fa45a5) proved PR #4980 resolved Vertex 1011
+// (socket 1 close_code 1000, 24 usage events, socket 2 confirmation close_code 1000)
+// and exited in B02 (stall_code: branch_limit) with calls_complete: false and
+// verified exact metered receipt run_micros = 396,101 (prior 1,384,427 ->
+// cumulative 1,780,528 micros). Pinned by run id, SHA, branch, prior_micros,
+// receipt sha256, and recomputed cost; validateDynamicReceipt stays strict.
+export const dev5PinnedRun39 = Object.freeze({
+  number: 39,
+  id: 52695720666,
+  sha: "bfc5fa45a53df4ae28426af171048aef9e2f665b",
+  branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+  conclusion: "failure",
+  prior_micros: 1_384_427,
+  micros: 396_101,
+  receipt: "4037e77343a66589cd3307cdf7df23c6a094348d53c5a735670fad30aed10502",
+});
 export const dev5PinnedRuns = Object.freeze([
   dev5PinnedRun36,
   dev5PinnedRun37,
   dev5PinnedRun38,
+  dev5PinnedRun39,
 ]);
-// Run #38 is closed and pinned above. PR #4980 merged the Gemini Live 1011
-// main-dialogue inputAudioTranscription fix into origin/dev (6712b870cc).
-// Owner explicitly authorized Run #39 (2026-12-30) inside the original US$5
-// DEV-5 cap (1,384,427 + 2,250,000 = 3,634,427 <= 4,500,000).
+// Run #39 is closed and pinned above. Fits inside original US$5.00 DEV-5 cap:
+// 1,780,528 + 2,250,000 = 4,030,528 <= 4,500,000 micros.
 export const dev5Authorized = Object.freeze({
-  number: 39,
+  number: 40,
   branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-  micros: 1_384_427,
+  micros: 1_780_528,
 });
 const pinnedRuns = Object.freeze([
   {

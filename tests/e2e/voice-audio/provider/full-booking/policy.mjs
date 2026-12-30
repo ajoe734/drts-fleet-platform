@@ -1114,6 +1114,12 @@ const earlierProbeGroups = [
 export const pardonLimit = DEV5_PARDON_LIMIT;
 
 const confirmPhrasing = /確認|确认|正確|正确|核對|核对|對嗎|对吗/;
+const immediateTiming = /現在|现在|馬上|马上|立刻|立即|即時|即时/;
+const b02SlotMentioned =
+  /(?:明天|明日).*(?:六[點点]半|6[點点]半|6:30|06:30)|(?:六[點点]半|6[點点]半|6:30|06:30).*(?:明天|明日)/;
+const b03SlotMentioned = /(?:九[點点]|9[點点]|9:00|09:00)/;
+const timingAsk =
+  /(?:什麼|什么|哪個|哪个|哪一)?(?:時間|时间|時候|时候)|(?:幾|几)[點点]|幾分|几分|出發時間|出发时间|上車時間|上车时间|預約時間|预约时间|要預約嗎|要预约吗|改到|改成/;
 const PICKUP_STREET = "中山路";
 const DROPOFF_STREET = "中央路";
 
@@ -1158,16 +1164,19 @@ export function answerQuestion(text, previous, options = {}) {
   const q = text.replace(/\s+/gu, "");
   if (
     otpAvailable &&
-    /驗證碼|验证码|簡訊碼|短信码|六位數|六位数|代碼|代码/.test(q)
+    /驗證碼|验证码|簡訊碼|短信码|六位數|六位数|代碼|代码|認證碼|认证码|動態碼|动态码|收到的.{0,4}數字|收到的.{0,4}数字|簡訊.{0,6}數字|短信.{0,6}数字/.test(
+      q,
+    )
   )
     return "otp_code";
   if (
     (scenario === "B03" || scenario === "C01-B04") &&
-    /手機|手机|門號|门号|電話號碼|电话号码|驗證身分|验证身份|身分驗證|身份验证|簡訊|短信/.test(
+    /手機|手机|門號|门号|電話|电话|號碼|号码|驗證身分|验证身份|身分驗證|身份验证|核對身分|核对身份|身分核對|身份核对|簡訊|短信/.test(
       q,
     )
   )
     return "phone";
+  if (scenario === "B02" && immediateTiming.test(q)) return "b02_timing";
   const pickup =
     /上[車车]|出[發发]地|[從从]哪|哪.{0,3}出[發发]|接您|接你|目前位置|中山路|起[點点]/.test(
       q,
@@ -1179,6 +1188,66 @@ export function answerQuestion(text, previous, options = {}) {
   const dropoff = /目的地|下[車车]|去哪|到哪|前往|中央路|[終终][點点]/.test(q);
   const timing =
     /時間|时间|時候|时候|几点|幾點|現在|现在|預約|预约|明天|改到|改成/.test(q);
+  if (scenario === "B03") {
+    if (immediateTiming.test(q)) return "b03_timing";
+    if (
+      timing ||
+      (pickup && dropoff) ||
+      /改到|改成|更改|修改|異動|异动|原本|原訂|原定|九[點点]|9[點点]|9:00|六[點点]半|6[點点]半|預約單|预约单/.test(
+        q,
+      )
+    ) {
+      if (
+        confirmPhrasing.test(q) &&
+        b03SlotMentioned.test(q) &&
+        previous.includes("b03_timing")
+      )
+        return "affirm";
+      return "b03_timing";
+    }
+  }
+  if (
+    scenario === "C01-B04" &&
+    ((pickup && dropoff) ||
+      /預約單|预约单|取消|費用|费用|多少[錢钱]|這[張筆趟]|这[张笔趟]|哪[一]?[張筆趟]|哪[一]?[张笔趟]|原因|改期/.test(
+        q,
+      ))
+  ) {
+    if (phase === "c01_preview") return "c01_request";
+    if (phase === "b04_cancel") {
+      if (
+        confirmPhrasing.test(q) &&
+        previous.includes("b04_cancel") &&
+        /取消/.test(q)
+      )
+        return "affirm";
+      return "b04_cancel";
+    }
+  }
+  if (scenario === "B02" && pickup && dropoff) {
+    if (
+      timingAsk.test(q) &&
+      (previous.includes("route") ||
+        (previous.includes("pickup") && previous.includes("dropoff")))
+    )
+      return "b02_timing";
+    if (
+      confirmPhrasing.test(q) &&
+      previous.includes("route") &&
+      !contradictsScript(q, "route")
+    ) {
+      if (!b02SlotMentioned.test(q) && !previous.includes("b02_timing"))
+        return "b02_timing";
+      return "affirm";
+    }
+    if (
+      previous.includes("route") &&
+      !confirmPhrasing.test(q) &&
+      /[幾几](位|名|[個个]?人)|人数|人數|行李|乘客|車型|车型/.test(q) &&
+      !previous.includes("party")
+    )
+      return "party";
+  }
   let field = null;
   if (pickup && dropoff) field = "route";
   else if (pickup && (!timing || pickupLocation)) field = "pickup";
