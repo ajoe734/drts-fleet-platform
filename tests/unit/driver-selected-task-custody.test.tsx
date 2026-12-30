@@ -778,6 +778,80 @@ describe("Driver selected task custody through normal screens and SDK", () => {
     },
   );
 
+  it.each([
+    ["owned", "loaded"],
+    ["owned", "still loading"],
+    ["forwarded", "loaded"],
+  ] as const)(
+    "keeps an unanswered %s acceptance locked on return when the other task is %s",
+    async (kind, otherTask) => {
+      const forwarded = kind === "forwarded";
+      const first = task("first", "pending_acceptance", forwarded);
+      if (forwarded) first.forwardedStatus = "broadcasted";
+      const h = createHarness(
+        [first, task("second", "pending_acceptance")],
+        "first",
+      );
+      const mounted = render(<h.Trip />);
+      await expectSelectedTask("first");
+      const acceptFirst = () =>
+        forwarded
+          ? screen.getByRole<HTMLButtonElement>("button", {
+              name: "接受平台訂單",
+            })
+          : accept();
+      const posts = () => h.requests.filter((r) => r.method === "POST");
+      const post = h.holdNextPost();
+      fireEvent.click(acceptFirst());
+      await waitFor(() => expect(posts()).toHaveLength(1));
+      expect(posts()[0]?.pathname).toBe(
+        forwarded
+          ? "/api/driver/forwarded-orders/first/accept"
+          : "/api/driver/tasks/first/accept",
+      );
+      if (forwarded) expect(posts()[0]?.body.expectedOfferEpoch).toBe(2);
+
+      const list = otherTask === "still loading" ? h.holdNextList() : null;
+      h.select("second");
+      mounted.rerender(<h.Trip />);
+      if (list) {
+        await act(async () => list.started);
+      } else {
+        await expectSelectedTask("second");
+        expect(accept().disabled).toBe(false);
+      }
+      h.select("first");
+      mounted.rerender(<h.Trip />);
+      await expectSelectedTask("first");
+      if (list) await act(async () => list.release());
+
+      expect.soft(refresh().disabled).toBe(true);
+      expect.soft(acceptFirst().disabled).toBe(true);
+      if (forwarded) {
+        const reject = screen.getByRole<HTMLButtonElement>("button", {
+          name: "婉拒平台訂單",
+        });
+        expect.soft(reject.disabled).toBe(true);
+        fireEvent.click(reject);
+        const confirm = screen.queryByRole("button", { name: "確認婉拒" });
+        if (confirm) fireEvent.click(confirm);
+      } else {
+        fireEvent.click(acceptFirst());
+      }
+      expect(posts()).toHaveLength(1);
+      // The held owned POST succeeds. The forwarded POST returns HTTP 503.
+      await act(async () => post.release());
+      expect(refresh().disabled).toBe(false);
+      expect(h.alerts).toHaveBeenCalledWith(
+        forwarded ? "錯誤" : "成功",
+        expect.any(String),
+      );
+      if (!forwarded)
+        expect(screen.getByRole("button", { name: "前往接送點" })).toBeTruthy();
+      expect(posts()).toHaveLength(1);
+    },
+  );
+
   it("isolates an old acceptance from a new departure after reopening the same task", async () => {
     const h = createHarness(
       [task("first", "pending_acceptance"), task("second", "completed")],
@@ -809,6 +883,33 @@ describe("Driver selected task custody through normal screens and SDK", () => {
     await expectSelectedTask("first");
     expect(refresh().disabled).toBe(false);
     expect(screen.getByRole("button", { name: "抵達上車點" })).toBeTruthy();
+  });
+
+  it("reports a successful rejection before the trip tab switches to the next task", async () => {
+    const h = createHarness([
+      task("first", "pending_acceptance"),
+      task("second", "pending_acceptance"),
+    ]);
+    render(<h.Trip />);
+    await expectSelectedTask("first");
+    fireEvent.click(screen.getByRole("button", { name: "婉拒任務" }));
+    h.reorder();
+    const list = h.holdNextList();
+    fireEvent.click(screen.getByRole("button", { name: "確認婉拒" }));
+    await act(async () => list.started);
+    expect(h.requests.filter((r) => r.method === "POST")).toEqual([
+      expect.objectContaining({
+        pathname: "/api/driver/tasks/first/reject",
+        body: { reasonCode: "driver_rejected" },
+      }),
+    ]);
+    expect
+      .soft(h.alerts)
+      .toHaveBeenCalledWith("婉拒已送出", expect.any(String));
+    await act(async () => list.release());
+    await expectSelectedTask("second");
+    expect(h.alerts).toHaveBeenCalledTimes(1);
+    expect(accept().disabled).toBe(false);
   });
 
   it("preserves the existing first-task entry when no taskId is supplied", async () => {
