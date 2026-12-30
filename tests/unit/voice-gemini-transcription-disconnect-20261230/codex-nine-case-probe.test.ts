@@ -1473,3 +1473,770 @@ describe("Round 4 Codex regressions: pre-connect replay and custom vadRmsThresho
     }
   });
 });
+
+describe("Round 5 Codex regressions: N3 invalid_input scheduled prepare_booking clears ask record", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const MISSING_TZ_SCHEDULED_ARGS = {
+    ...SCHEDULED_ARGS,
+    timing: {
+      mode: "scheduled" as const,
+      pickup_at: SCHEDULED_ARGS.timing.pickup_at,
+    },
+  };
+  const MISSING_OFFSET_SCHEDULED_ARGS = {
+    ...SCHEDULED_ARGS,
+    timing: {
+      mode: "scheduled" as const,
+      pickup_at: "2026-12-31T06:30:00",
+      time_zone: "Asia/Taipei",
+    },
+  };
+  const BAD_PASSENGERS_SCHEDULED_ARGS = {
+    ...SCHEDULED_ARGS,
+    passenger_count: 9,
+  };
+  const BAD_PASSENGERS_ON_DEMAND_ARGS = {
+    ...ON_DEMAND_ARGS,
+    passenger_count: 9,
+  };
+
+  const sendRawFunctionCalls = (
+    c: ReturnType<typeof createProbeCall>,
+    functionCalls: Array<{
+      id: string;
+      name: string;
+      args: Record<string, unknown>;
+    }>,
+    cancelledIds?: string[],
+  ) =>
+    c.primary.message({
+      ...(cancelledIds ? { toolCallCancellation: { ids: cancelledIds } } : {}),
+      toolCall: { functionCalls },
+    });
+
+  const advanceToReady = async (c: ReturnType<typeof createProbeCall>) => {
+    await c.flushAsync();
+    expect(c.primary.isTranscriptionRequested()).toBe(false);
+    c.sendToolCall("ask");
+    await c.flushAsync();
+    expect(c.responseFor("ask")).toMatchObject({
+      outcome: "needs_input",
+      data: { reason: "timing_mode_mismatch" },
+    });
+    c.sendModelAudio();
+    expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+    c.sendSpeech(12);
+    c.sendSilence(40);
+  };
+
+  it("missing timing.time_zone after ready returns invalid_input and clears ready so now is blocked (0/0)", async () => {
+    const c = createProbeCall("r5-n3-missing-tz");
+    try {
+      await advanceToReady(c);
+      sendRawFunctionCalls(c, [
+        {
+          id: "sched",
+          name: "prepare_booking",
+          args: MISSING_TZ_SCHEDULED_ARGS,
+        },
+      ]);
+      await c.flushAsync();
+      expect(c.responseFor("sched")).toMatchObject({
+        tool: "prepare_booking",
+        outcome: "invalid_input",
+        error_code: "INVALID_TOOL_ARGUMENTS",
+      });
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("pickup_at missing timezone offset after ready returns invalid_input and clears ready (0/0)", async () => {
+    const c = createProbeCall("r5-n3-missing-offset");
+    try {
+      await advanceToReady(c);
+      sendRawFunctionCalls(c, [
+        {
+          id: "sched",
+          name: "prepare_booking",
+          args: MISSING_OFFSET_SCHEDULED_ARGS,
+        },
+      ]);
+      await c.flushAsync();
+      expect(c.responseFor("sched")).toMatchObject({
+        tool: "prepare_booking",
+        outcome: "invalid_input",
+        error_code: "INVALID_TOOL_ARGUMENTS",
+      });
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("full scheduled timing with passenger_count=9 after ready returns invalid_input and clears ready (0/0)", async () => {
+    const c = createProbeCall("r5-n3-bad-passengers");
+    try {
+      await advanceToReady(c);
+      sendRawFunctionCalls(c, [
+        {
+          id: "sched",
+          name: "prepare_booking",
+          args: BAD_PASSENGERS_SCHEDULED_ARGS,
+        },
+      ]);
+      await c.flushAsync();
+      expect(c.responseFor("sched")).toMatchObject({
+        tool: "prepare_booking",
+        outcome: "invalid_input",
+        error_code: "INVALID_TOOL_ARGUMENTS",
+      });
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("same functionCalls batch [invalid scheduled, now] after ready clears ready before now (0/0)", async () => {
+    const c = createProbeCall("r5-n3-same-batch");
+    try {
+      await advanceToReady(c);
+      sendRawFunctionCalls(c, [
+        {
+          id: "sched",
+          name: "prepare_booking",
+          args: MISSING_TZ_SCHEDULED_ARGS,
+        },
+        { id: "now", name: "prepare_booking", args: ON_DEMAND_ARGS },
+      ]);
+      await c.flushAsync();
+      expect(c.responseFor("sched")).toMatchObject({
+        tool: "prepare_booking",
+        outcome: "invalid_input",
+        error_code: "INVALID_TOOL_ARGUMENTS",
+      });
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("missing time_zone scheduled during awaiting_audio (before audio plays and while queued behind XOFF) clears ask record (0/0)", async () => {
+    // Before model audio plays.
+    const beforeAudio = createProbeCall("r5-n3-awaiting-audio");
+    try {
+      await beforeAudio.flushAsync();
+      beforeAudio.sendToolCall("ask");
+      await beforeAudio.flushAsync();
+      sendRawFunctionCalls(beforeAudio, [
+        {
+          id: "sched",
+          name: "prepare_booking",
+          args: MISSING_TZ_SCHEDULED_ARGS,
+        },
+      ]);
+      await beforeAudio.flushAsync();
+      expect(beforeAudio.responseFor("sched")).toMatchObject({
+        outcome: "invalid_input",
+        error_code: "INVALID_TOOL_ARGUMENTS",
+      });
+      beforeAudio.sendModelAudio();
+      beforeAudio.sendSpeech(12);
+      beforeAudio.sendSilence(40);
+      beforeAudio.sendToolCall("now");
+      await beforeAudio.flushAsync();
+      expect(beforeAudio.stats()).toMatchObject({
+        proposals: 0,
+        executions: 0,
+      });
+      expect(beforeAudio.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      beforeAudio.route.close();
+    }
+
+    // While ask's model audio is queued behind MEDIA_XOFF.
+    const behindXoff = createProbeCall("r5-n3-awaiting-audio-xoff");
+    try {
+      await behindXoff.flushAsync();
+      behindXoff.sendToolCall("ask");
+      await behindXoff.flushAsync();
+      behindXoff.carrier.receive("MEDIA_XOFF");
+      behindXoff.sendModelAudio();
+      expect(behindXoff.stats()).toMatchObject({ tx: 0, drop: 0 });
+      sendRawFunctionCalls(behindXoff, [
+        {
+          id: "sched",
+          name: "prepare_booking",
+          args: MISSING_TZ_SCHEDULED_ARGS,
+        },
+      ]);
+      await behindXoff.flushAsync();
+      expect(behindXoff.responseFor("sched")).toMatchObject({
+        outcome: "invalid_input",
+        error_code: "INVALID_TOOL_ARGUMENTS",
+      });
+      behindXoff.carrier.receive("MEDIA_XON");
+      expect(behindXoff.stats()).toMatchObject({ tx: 1, drop: 0 });
+      behindXoff.sendSpeech(12);
+      behindXoff.sendSilence(40);
+      behindXoff.sendToolCall("now");
+      await behindXoff.flushAsync();
+      expect(behindXoff.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(behindXoff.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      behindXoff.route.close();
+    }
+  });
+
+  it("missing time_zone scheduled during awaiting_caller clears ask record so subsequent speech cannot unlock now (0/0)", async () => {
+    const c = createProbeCall("r5-n3-awaiting-caller");
+    try {
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.sendModelAudio();
+      expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+      sendRawFunctionCalls(c, [
+        {
+          id: "sched",
+          name: "prepare_booking",
+          args: MISSING_TZ_SCHEDULED_ARGS,
+        },
+      ]);
+      await c.flushAsync();
+      expect(c.responseFor("sched")).toMatchObject({
+        outcome: "invalid_input",
+        error_code: "INVALID_TOOL_ARGUMENTS",
+      });
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("controls: valid scheduled, no scheduled, cancelled invalid sched, replayed invalid sched ID, invalid on_demand, and N4 escalation count", async () => {
+    // Valid full SCHEDULED_ARGS -> ok (1/1), subsequent now blocked.
+    const validSched = createProbeCall("r5-n3-ctrl-valid-sched");
+    try {
+      await advanceToReady(validSched);
+      validSched.sendToolCall("sched", SCHEDULED_ARGS);
+      await validSched.flushAsync();
+      expect(validSched.responseFor("sched")).toMatchObject({ outcome: "ok" });
+      validSched.sendToolCall("now");
+      await validSched.flushAsync();
+      expect(validSched.stats()).toMatchObject({ proposals: 1, executions: 1 });
+      expect(validSched.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      validSched.route.close();
+    }
+
+    // No sched -> now ok (1/1).
+    const noSched = createProbeCall("r5-n3-ctrl-no-sched");
+    try {
+      await advanceToReady(noSched);
+      noSched.sendToolCall("now");
+      await noSched.flushAsync();
+      expect(noSched.stats()).toMatchObject({ proposals: 1, executions: 1 });
+      expect(noSched.responseFor("now")).toMatchObject({ outcome: "ok" });
+    } finally {
+      noSched.route.close();
+    }
+
+    // Cancelled invalid sched -> no toolResponse for sched, ready preserved -> now ok (1/1).
+    const cancelled = createProbeCall("r5-n3-ctrl-cancelled");
+    try {
+      await advanceToReady(cancelled);
+      sendRawFunctionCalls(
+        cancelled,
+        [
+          {
+            id: "sched",
+            name: "prepare_booking",
+            args: MISSING_TZ_SCHEDULED_ARGS,
+          },
+        ],
+        ["sched"],
+      );
+      await cancelled.flushAsync();
+      expect(cancelled.responseFor("sched")).toBeUndefined();
+      cancelled.sendToolCall("now");
+      await cancelled.flushAsync();
+      expect(cancelled.stats()).toMatchObject({ proposals: 1, executions: 1 });
+      expect(cancelled.responseFor("now")).toMatchObject({ outcome: "ok" });
+    } finally {
+      cancelled.route.close();
+    }
+
+    // Replayed duplicate invalid sched ID -> ignored, ready preserved -> now ok (1/1).
+    const replayed = createProbeCall("r5-n3-ctrl-replayed");
+    try {
+      await replayed.flushAsync();
+      sendRawFunctionCalls(replayed, [
+        {
+          id: "sched",
+          name: "prepare_booking",
+          args: MISSING_TZ_SCHEDULED_ARGS,
+        },
+      ]);
+      await replayed.flushAsync();
+      expect(replayed.responseFor("sched")).toMatchObject({
+        outcome: "invalid_input",
+      });
+      await advanceToReady(replayed);
+      sendRawFunctionCalls(replayed, [
+        {
+          id: "sched",
+          name: "prepare_booking",
+          args: MISSING_TZ_SCHEDULED_ARGS,
+        },
+      ]);
+      await replayed.flushAsync();
+      replayed.sendToolCall("now");
+      await replayed.flushAsync();
+      expect(replayed.stats()).toMatchObject({ proposals: 1, executions: 1 });
+      expect(replayed.responseFor("now")).toMatchObject({ outcome: "ok" });
+    } finally {
+      replayed.route.close();
+    }
+
+    // Invalid on_demand (passenger_count=9) -> invalid_input, ready preserved -> now ok (1/1).
+    const badOnDemand = createProbeCall("r5-n3-ctrl-bad-od");
+    try {
+      await advanceToReady(badOnDemand);
+      sendRawFunctionCalls(badOnDemand, [
+        {
+          id: "bad_od",
+          name: "prepare_booking",
+          args: BAD_PASSENGERS_ON_DEMAND_ARGS,
+        },
+      ]);
+      await badOnDemand.flushAsync();
+      expect(badOnDemand.responseFor("bad_od")).toMatchObject({
+        outcome: "invalid_input",
+        error_code: "INVALID_TOOL_ARGUMENTS",
+      });
+      badOnDemand.sendToolCall("now");
+      await badOnDemand.flushAsync();
+      expect(badOnDemand.stats()).toMatchObject({
+        proposals: 1,
+        executions: 1,
+      });
+      expect(badOnDemand.responseFor("now")).toMatchObject({ outcome: "ok" });
+    } finally {
+      badOnDemand.route.close();
+    }
+
+    // N4 escalation count preserved across invalid_input scheduled clears.
+    const escalation = createProbeCall("r5-n3-ctrl-n4");
+    try {
+      await escalation.flushAsync();
+      escalation.sendToolCall("ask1");
+      await escalation.flushAsync();
+      expect(escalation.responseFor("ask1")).toMatchObject({
+        outcome: "needs_input",
+        data: { clarification_count: 1, escalation_recommended: false },
+      });
+      escalation.sendModelAudio();
+      sendRawFunctionCalls(escalation, [
+        {
+          id: "sched1",
+          name: "prepare_booking",
+          args: MISSING_TZ_SCHEDULED_ARGS,
+        },
+      ]);
+      escalation.sendToolCall("ask2");
+      await escalation.flushAsync();
+      expect(escalation.responseFor("ask2")).toMatchObject({
+        outcome: "needs_input",
+        data: { clarification_count: 2, escalation_recommended: false },
+      });
+      escalation.sendModelAudio();
+      escalation.sendSpeech(12);
+      escalation.sendSilence(40);
+      sendRawFunctionCalls(escalation, [
+        {
+          id: "sched2",
+          name: "prepare_booking",
+          args: MISSING_TZ_SCHEDULED_ARGS,
+        },
+      ]);
+      escalation.sendToolCall("ask3");
+      await escalation.flushAsync();
+      expect(escalation.responseFor("ask3")).toMatchObject({
+        outcome: "needs_input",
+        data: { clarification_count: 3, escalation_recommended: true },
+      });
+      expect(escalation.stats()).toMatchObject({ proposals: 0, executions: 0 });
+    } finally {
+      escalation.route.close();
+    }
+  });
+});
+
+describe("Round 5 Codex regressions: N2 route onset after >200 pre-connect queue eviction", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const routeState = (c: ReturnType<typeof createProbeCall>) =>
+    c.route as unknown as {
+      inSpeech: boolean;
+      callerUtteranceSeq: number;
+      fence: VoiceMediaOutputFence;
+    };
+
+  const sendPaced = async (
+    c: ReturnType<typeof createProbeCall>,
+    sequence: Array<{ frame: Uint8Array; count: number }>,
+  ) => {
+    for (const { frame, count } of sequence) {
+      for (let i = 0; i < count; i += 1) {
+        c.route.handleInboundAudio(frame);
+        await vi.advanceTimersByTimeAsync(20);
+      }
+    }
+  };
+
+  const runEvictionUnlockProbe = async (
+    id: string,
+    opts: { paired?: boolean; paced?: boolean; firstSilence?: boolean },
+  ) => {
+    const c = createProbeCall(id, { deferSetupComplete: true });
+    if (opts.paired) c.media.startPairedPlayout("ulaw", () => true);
+    try {
+      const seq = [
+        {
+          frame: opts.firstSilence ? SILENCE_FRAME : SPEECH_FRAME,
+          count: 1,
+        },
+        { frame: SILENCE_FRAME, count: 187 },
+        { frame: SPEECH_FRAME, count: 12 },
+        { frame: QUIET_SPEECH_FRAME, count: 1 },
+      ];
+      if (opts.paced) {
+        await sendPaced(c, seq);
+      } else {
+        for (const step of seq) c.sendFrames(step.frame, step.count);
+      }
+      c.completeSetup();
+      await c.flushAsync();
+      expect(routeState(c).inSpeech).toBe(false);
+      const seqAfterSetup = routeState(c).callerUtteranceSeq;
+      expect(seqAfterSetup).toBe(opts.firstSilence ? 1 : 2);
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      expect(c.responseFor("ask")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+      c.sendModelAudio();
+      expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+      const flushesBefore = c.stats().flushes;
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      expect(c.stats().flushes - flushesBefore).toBe(1);
+      expect(routeState(c).callerUtteranceSeq).toBe(seqAfterSetup + 1);
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({
+        tx: 1,
+        drop: 0,
+        proposals: 1,
+        executions: 1,
+      });
+      expect(c.responseFor("now")).toMatchObject({ outcome: "ok" });
+      c.sendToolCall("now2");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 1, executions: 1 });
+      expect(c.responseFor("now2")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+      if (opts.paired) c.media.close();
+    }
+  };
+
+  const runThreshold200ContinuationProbe = async (
+    id: string,
+    opts: { paired?: boolean; paced?: boolean },
+  ) => {
+    const c = createProbeCall(id, {
+      deferSetupComplete: true,
+      vadRmsThreshold: 200,
+    });
+    if (opts.paired) c.media.startPairedPlayout("ulaw", () => true);
+    try {
+      const seq = [
+        { frame: SILENCE_FRAME, count: 188 },
+        { frame: SPEECH_FRAME, count: 12 },
+        { frame: QUIET_SPEECH_FRAME, count: 1 },
+      ];
+      if (opts.paced) {
+        await sendPaced(c, seq);
+      } else {
+        for (const step of seq) c.sendFrames(step.frame, step.count);
+      }
+      c.completeSetup();
+      await c.flushAsync();
+      expect(routeState(c).inSpeech).toBe(true);
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.sendModelAudio();
+      expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+      const flushesBefore = c.stats().flushes;
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      expect(c.stats().flushes - flushesBefore).toBe(0);
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+      if (opts.paired) c.media.close();
+    }
+  };
+
+  it("exact Codex repro (normal mode, threshold 400, 201 pre-connect frames): new onset unlocks once (1/1)", async () => {
+    await runEvictionUnlockProbe("r5-n2-evict-normal", {});
+  });
+
+  it("exact Codex repro (paired playout mode, threshold 400, 201 pre-connect frames): new onset unlocks once (1/1)", async () => {
+    await runEvictionUnlockProbe("r5-n2-evict-paired", { paired: true });
+  });
+
+  it("control (threshold 400, first frame silence): new onset unlocks once (1/1)", async () => {
+    await runEvictionUnlockProbe("r5-n2-ctrl-400-silence", {
+      firstSilence: true,
+    });
+  });
+
+  it("continuation control (threshold 200, identical 200-frame replay sequence): stays blocked (0/0) in normal and paired modes", async () => {
+    await runThreshold200ContinuationProbe("r5-n2-ctrl-200-normal", {});
+    await runThreshold200ContinuationProbe("r5-n2-ctrl-200-paired", {
+      paired: true,
+    });
+  });
+
+  it("additional >200-frame boundaries, mid-response truncate branch, and continuing-speech localClear", async () => {
+    // 1. 5 speech + 184 silence + 12 speech (default 400) -> inSpeech=true -> blocked (0/0).
+    const endsSpeech = createProbeCall("r5-n2-bound-ends-speech", {
+      deferSetupComplete: true,
+    });
+    try {
+      endsSpeech.sendSpeech(5);
+      endsSpeech.sendSilence(184);
+      endsSpeech.sendSpeech(12);
+      endsSpeech.completeSetup();
+      await endsSpeech.flushAsync();
+      expect(routeState(endsSpeech).inSpeech).toBe(true);
+      endsSpeech.sendToolCall("ask");
+      await endsSpeech.flushAsync();
+      endsSpeech.sendModelAudio();
+      const flushesBefore = endsSpeech.stats().flushes;
+      endsSpeech.sendSpeech(12);
+      endsSpeech.sendSilence(40);
+      expect(endsSpeech.stats().flushes - flushesBefore).toBe(0);
+      endsSpeech.sendToolCall("now");
+      await endsSpeech.flushAsync();
+      expect(endsSpeech.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(endsSpeech.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      endsSpeech.route.close();
+    }
+
+    // 2. 5 speech + 183 silence + 12 speech + 1 quiet (default 400) -> inSpeech=false -> unlocks once (1/1).
+    const endsQuiet400 = createProbeCall("r5-n2-bound-ends-quiet-400", {
+      deferSetupComplete: true,
+    });
+    try {
+      endsQuiet400.sendSpeech(5);
+      endsQuiet400.sendSilence(183);
+      endsQuiet400.sendSpeech(12);
+      endsQuiet400.sendFrames(QUIET_SPEECH_FRAME, 1);
+      endsQuiet400.completeSetup();
+      await endsQuiet400.flushAsync();
+      expect(routeState(endsQuiet400).inSpeech).toBe(false);
+      endsQuiet400.sendToolCall("ask");
+      await endsQuiet400.flushAsync();
+      endsQuiet400.sendModelAudio();
+      const flushesBefore = endsQuiet400.stats().flushes;
+      endsQuiet400.sendSpeech(12);
+      endsQuiet400.sendSilence(40);
+      expect(endsQuiet400.stats().flushes - flushesBefore).toBe(1);
+      endsQuiet400.sendToolCall("now");
+      await endsQuiet400.flushAsync();
+      expect(endsQuiet400.stats()).toMatchObject({
+        proposals: 1,
+        executions: 1,
+      });
+      expect(endsQuiet400.responseFor("now")).toMatchObject({ outcome: "ok" });
+    } finally {
+      endsQuiet400.route.close();
+    }
+
+    // 3. 5 speech + 183 silence + 12 speech + 1 quiet (threshold 200) -> inSpeech=true -> blocked (0/0).
+    const endsQuiet200 = createProbeCall("r5-n2-bound-ends-quiet-200", {
+      deferSetupComplete: true,
+      vadRmsThreshold: 200,
+    });
+    try {
+      endsQuiet200.sendSpeech(5);
+      endsQuiet200.sendSilence(183);
+      endsQuiet200.sendSpeech(12);
+      endsQuiet200.sendFrames(QUIET_SPEECH_FRAME, 1);
+      endsQuiet200.completeSetup();
+      await endsQuiet200.flushAsync();
+      expect(routeState(endsQuiet200).inSpeech).toBe(true);
+      endsQuiet200.sendToolCall("ask");
+      await endsQuiet200.flushAsync();
+      endsQuiet200.sendModelAudio();
+      const flushesBefore = endsQuiet200.stats().flushes;
+      endsQuiet200.sendSpeech(12);
+      endsQuiet200.sendSilence(40);
+      expect(endsQuiet200.stats().flushes - flushesBefore).toBe(0);
+      endsQuiet200.sendToolCall("now");
+      await endsQuiet200.flushAsync();
+      expect(endsQuiet200.stats()).toMatchObject({
+        proposals: 0,
+        executions: 0,
+      });
+      expect(endsQuiet200.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      endsQuiet200.route.close();
+    }
+
+    // 4. Mid-response barge-in (endTurn=false so handleBargeIn takes truncate() branch).
+    const midResponse = createProbeCall("r5-n2-mid-response-truncate", {
+      deferSetupComplete: true,
+    });
+    try {
+      midResponse.sendSpeech(1);
+      midResponse.sendSilence(187);
+      midResponse.sendSpeech(12);
+      midResponse.sendFrames(QUIET_SPEECH_FRAME, 1);
+      midResponse.completeSetup();
+      await midResponse.flushAsync();
+      midResponse.sendToolCall("ask");
+      await midResponse.flushAsync();
+      const truncateSpy = vi.spyOn(midResponse.session, "truncate");
+      midResponse.sendModelAudio(MODEL_20MS_NON_SILENT_PCM, false);
+      expect(midResponse.stats()).toMatchObject({ tx: 1, drop: 0 });
+      midResponse.sendSpeech(12);
+      midResponse.sendSilence(40);
+      expect(truncateSpy).toHaveBeenCalledTimes(1);
+      await midResponse.flushAsync();
+      midResponse.primary.message({ serverContent: { turnComplete: true } });
+      midResponse.sendToolCall("now");
+      await midResponse.flushAsync();
+      expect(midResponse.stats()).toMatchObject({
+        proposals: 1,
+        executions: 1,
+      });
+      expect(midResponse.responseFor("now")).toMatchObject({ outcome: "ok" });
+    } finally {
+      midResponse.route.close();
+    }
+
+    // 5. Continuing speech followed synchronously by fence.localClear() stays blocked (0/0).
+    const contClear = createProbeCall("r5-n2-continuing-localclear", {
+      deferSetupComplete: true,
+    });
+    try {
+      contClear.sendSpeech(12);
+      contClear.completeSetup();
+      await contClear.flushAsync();
+      expect(routeState(contClear).inSpeech).toBe(true);
+      contClear.sendToolCall("ask");
+      await contClear.flushAsync();
+      contClear.sendModelAudio();
+      contClear.sendSpeech(1);
+      routeState(contClear).fence.localClear();
+      contClear.sendSilence(40);
+      contClear.sendToolCall("now");
+      await contClear.flushAsync();
+      expect(contClear.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(contClear.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      contClear.route.close();
+    }
+  });
+
+  it("real 20ms-per-frame pacing (~4s, 201 pre-connect frames): default 400 unlocks once, threshold 200 stays blocked", async () => {
+    await runEvictionUnlockProbe("r5-n2-paced-400-normal", { paced: true });
+    await runEvictionUnlockProbe("r5-n2-paced-400-paired", {
+      paired: true,
+      paced: true,
+    });
+    await runThreshold200ContinuationProbe("r5-n2-paced-200-normal", {
+      paced: true,
+    });
+    await runThreshold200ContinuationProbe("r5-n2-paced-200-paired", {
+      paired: true,
+      paced: true,
+    });
+  });
+});

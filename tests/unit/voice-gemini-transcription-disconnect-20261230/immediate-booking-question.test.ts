@@ -1413,3 +1413,270 @@ describe("NativeVoiceCallRoute integration: default Gemini (N1-N4) vs transcript
     }
   });
 });
+
+describe("Round 5 Codex regressions: direct GeminiLiveDuplexSession N3 invalid_input scheduled clear", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const MISSING_TZ_SCHEDULED_ARGS = {
+    ...SCHEDULED_ARGS,
+    timing: {
+      mode: "scheduled" as const,
+      pickup_at: SCHEDULED_ARGS.timing.pickup_at,
+    },
+  };
+  const MISSING_OFFSET_SCHEDULED_ARGS = {
+    ...SCHEDULED_ARGS,
+    timing: {
+      mode: "scheduled" as const,
+      pickup_at: "2026-12-31T06:30:00",
+      time_zone: "Asia/Taipei",
+    },
+  };
+  const BAD_PASSENGERS_SCHEDULED_ARGS = {
+    ...SCHEDULED_ARGS,
+    passenger_count: 9,
+  };
+
+  const advanceDirectToReady = async (
+    rig: ReturnType<typeof createGeminiSessionRig>,
+    wire: RealisticGeminiWire,
+  ) => {
+    rig.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+    expect(geminiToolResponses(wire).at(-1)).toMatchObject({
+      id: "ask",
+      response: {
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      },
+    });
+    rig.playModelAudio(wire);
+    rig.session.sendAudioFrame(SPEECH_FRAME);
+    rig.session.sendAudioFrame(SILENCE_FRAME);
+  };
+
+  it("missing timing.time_zone after ready returns invalid_input and clears ready (0 proposals)", async () => {
+    const rig = createGeminiSessionRig();
+    try {
+      const wire = await rig.connect("gem-r5-missing-tz");
+      await advanceDirectToReady(rig, wire);
+      rig.callTool(wire, "sched", "prepare_booking", MISSING_TZ_SCHEDULED_ARGS);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "sched")?.response,
+      ).toMatchObject({
+        tool: "prepare_booking",
+        outcome: "invalid_input",
+        error_code: "INVALID_TOOL_ARGUMENTS",
+      });
+      rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("pickup_at missing timezone offset after ready clears ready (0 proposals)", async () => {
+    const rig = createGeminiSessionRig();
+    try {
+      const wire = await rig.connect("gem-r5-missing-offset");
+      await advanceDirectToReady(rig, wire);
+      rig.callTool(
+        wire,
+        "sched",
+        "prepare_booking",
+        MISSING_OFFSET_SCHEDULED_ARGS,
+      );
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "sched")?.response,
+      ).toMatchObject({ outcome: "invalid_input" });
+      rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("full scheduled timing with passenger_count=9 after ready clears ready (0 proposals)", async () => {
+    const rig = createGeminiSessionRig();
+    try {
+      const wire = await rig.connect("gem-r5-bad-passengers");
+      await advanceDirectToReady(rig, wire);
+      rig.callTool(
+        wire,
+        "sched",
+        "prepare_booking",
+        BAD_PASSENGERS_SCHEDULED_ARGS,
+      );
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "sched")?.response,
+      ).toMatchObject({ outcome: "invalid_input" });
+      rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("same functionCalls batch [invalid scheduled, now] after ready clears ready before now (0 proposals)", async () => {
+    const rig = createGeminiSessionRig();
+    try {
+      const wire = await rig.connect("gem-r5-batch");
+      await advanceDirectToReady(rig, wire);
+      wire.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "sched",
+              name: "prepare_booking",
+              args: MISSING_TZ_SCHEDULED_ARGS,
+            },
+            { id: "now", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "sched")?.response,
+      ).toMatchObject({ outcome: "invalid_input" });
+      expect(rig.proposals()).toHaveLength(0);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("missing timing.time_zone during awaiting_audio clears ask record (0 proposals)", async () => {
+    const rig = createGeminiSessionRig();
+    try {
+      const wire = await rig.connect("gem-r5-awaiting-audio");
+      rig.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+      rig.callTool(wire, "sched", "prepare_booking", MISSING_TZ_SCHEDULED_ARGS);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "sched")?.response,
+      ).toMatchObject({ outcome: "invalid_input" });
+      rig.playModelAudio(wire);
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
+      rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("missing timing.time_zone during awaiting_caller clears ask record (0 proposals)", async () => {
+    const rig = createGeminiSessionRig();
+    try {
+      const wire = await rig.connect("gem-r5-awaiting-caller");
+      rig.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+      rig.playModelAudio(wire);
+      rig.callTool(wire, "sched", "prepare_booking", MISSING_TZ_SCHEDULED_ARGS);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "sched")?.response,
+      ).toMatchObject({ outcome: "invalid_input" });
+      rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
+      rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      expect(rig.proposals()).toHaveLength(0);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("controls: valid scheduled, no scheduled, and transcript-enabled Gemini (N5/R1-R4)", async () => {
+    const validSched = createGeminiSessionRig();
+    try {
+      const wire = await validSched.connect("gem-r5-ctrl-valid-sched");
+      await advanceDirectToReady(validSched, wire);
+      validSched.callTool(wire, "sched", "prepare_booking", SCHEDULED_ARGS);
+      expect(validSched.proposals()).toHaveLength(1);
+      validSched.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      expect(validSched.proposals()).toHaveLength(1);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      validSched.session.terminate();
+    }
+
+    const noSched = createGeminiSessionRig();
+    try {
+      const wire = await noSched.connect("gem-r5-ctrl-no-sched");
+      await advanceDirectToReady(noSched, wire);
+      noSched.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      expect(noSched.proposals()).toHaveLength(1);
+    } finally {
+      noSched.session.terminate();
+    }
+
+    const transcriptEnabled = createGeminiSessionRig(true);
+    try {
+      const wire = await transcriptEnabled.connect("gem-r5-ctrl-n5");
+      expect(wire.isTranscriptionRequested()).toBe(true);
+      wire.message({
+        serverContent: {
+          inputTranscription: { text: "我要現在叫車", finished: true },
+        },
+      });
+      transcriptEnabled.callTool(
+        wire,
+        "sched",
+        "prepare_booking",
+        MISSING_TZ_SCHEDULED_ARGS,
+      );
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "sched")?.response,
+      ).toMatchObject({ outcome: "invalid_input" });
+      transcriptEnabled.callTool(
+        wire,
+        "now",
+        "prepare_booking",
+        ON_DEMAND_ARGS,
+      );
+      expect(transcriptEnabled.proposals()).toHaveLength(1);
+    } finally {
+      transcriptEnabled.session.terminate();
+    }
+  });
+});
