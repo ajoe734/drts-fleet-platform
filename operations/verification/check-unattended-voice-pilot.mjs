@@ -261,7 +261,8 @@ export function validateCohort(evidence, enabledLanguages) {
   }
 
   const total = cohort.total_incoming_calls;
-  if (!Number.isFinite(total) || total <= 0) {
+  // Even safe per-language counts can add up to a rounded, unsafe total.
+  if (!isCallCount(total) || total === 0) {
     failures.push('COHORT_TOTAL_INVALID');
     return failures;
   }
@@ -318,7 +319,8 @@ export function validateCohort(evidence, enabledLanguages) {
   }
 
   const humanExceptionCount = cohort.human_exception_count;
-  if (!Number.isFinite(humanExceptionCount) || humanExceptionCount < 0) {
+  const hasValidExceptionCount = isCallCount(humanExceptionCount);
+  if (!hasValidExceptionCount) {
     failures.push('COHORT_HUMAN_EXCEPTION_COUNT_INVALID');
   } else if (countsValid && humanExceptionCount !== languageExceptionSum) {
     failures.push(
@@ -329,9 +331,9 @@ export function validateCohort(evidence, enabledLanguages) {
   const reportedRate = cohort.human_exception_rate;
   if (!Number.isFinite(reportedRate)) {
     failures.push('COHORT_HUMAN_EXCEPTION_RATE_MISSING');
-  } else if (Number.isFinite(humanExceptionCount) && total > 0) {
+  } else if (hasValidExceptionCount) {
     const expectedRate = humanExceptionCount / total;
-    if (Math.abs(expectedRate - reportedRate) > RATE_EPSILON) {
+    if (reportedRate < 0 || reportedRate > 1 || Math.abs(expectedRate - reportedRate) > RATE_EPSILON) {
       failures.push(
         `COHORT_HUMAN_EXCEPTION_RATE_NOT_FULL_COHORT:expected=${expectedRate.toFixed(4)}:reported=${reportedRate}`,
       );
