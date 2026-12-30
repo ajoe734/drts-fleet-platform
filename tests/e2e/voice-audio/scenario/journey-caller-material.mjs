@@ -710,7 +710,7 @@ export function buildReport({ records = RECORDS, utterances, readAudio }) {
       seen.add(key);
     }
     const result = judgeRecord(record);
-    if (!result.recognised || !readAudio) return result;
+    if (!readAudio) return result;
     const audio = readAudio(record);
     check(audio, `audio_missing:${record.attempt_id}`);
     const { reasons } = reviewClip({
@@ -719,7 +719,11 @@ export function buildReport({ records = RECORDS, utterances, readAudio }) {
       ...audio,
       utterances,
     });
-    check(!reasons.length, `clip_refused:${record.attempt_id}:${reasons}`);
+    // A refused recording is evidence, so only its files have to be right.
+    const problems = result.recognised
+      ? reasons
+      : reasons.filter((reason) => /^(?:wav|pcmu|transcode)_/u.test(reason));
+    check(!problems.length, `clip_refused:${record.attempt_id}:${problems}`);
     return result;
   });
   const turns = JOURNEY_TURNS.map((turn) => {

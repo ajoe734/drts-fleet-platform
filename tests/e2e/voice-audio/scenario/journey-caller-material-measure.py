@@ -1,7 +1,7 @@
 """Records what two offline recognisers hear in new clips of the 20 journey turns.
 
 It reuses speech-eligibility-measure.py for the pinned tools, the synthesis and
-the 11 positions, and always measures all 22. It gives no verdict:
+the 11 positions. A record always has all 22 texts. It gives no verdict:
 journey-caller-material.mjs judges the raw text. No network, call, provider or
 corpus write, and the model folder is never changed.
 
@@ -129,6 +129,8 @@ def main():
     parser.add_argument("files", nargs="*", type=Path, help="records, with --replay")
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--out", type=Path, help="folder for new records")
+    parser.add_argument("--drop-hopeless", action="store_true",
+                        help="keep no record once a clip cannot reach the threshold")
     parser.add_argument("--replay", action="store_true")
     parser.add_argument("--cli", type=Path, required=True, help="unpacked sherpa-onnx 2.0.4")
     parser.add_argument("--wheel", type=Path, required=True, help="sherpa-onnx 2.0.4 wheel")
@@ -175,7 +177,12 @@ def main():
             wav, ulaw = work / f"{number}.wav", work / f"{number}.ulaw"
             shared.synthesise(options, plan, wav)
             transcode(shared, wav, ulaw)
-            heard, _ = shared.measure(recognisers, ulaw.read_bytes(), plan, True)
+            heard, complete = shared.measure(
+                recognisers, ulaw.read_bytes(), plan, not options.drop_hopeless
+            )
+            if not complete:
+                print(name, "dropped", heard["Paraformer"][-1]["text"], flush=True)
+                continue
             record = {
                 "attempt_id": name,
                 "evidence_kind": "offline_two_recognizers",

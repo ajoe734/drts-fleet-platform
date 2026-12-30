@@ -694,6 +694,12 @@ test("a folder of files is checked against the audio and the kept records", asyn
   writeFileSync(file(right, "ulaw"), wrong.pcmu);
   await assert.rejects(run([]), /clip_refused:.*pcmu_sha256_mismatch/);
   writeFileSync(file(right, "ulaw"), right.pcmu);
+  // The refused recording is evidence too.
+  await assert.rejects(run([]), /audio_missing:utt_l04_02/);
+  writeFileSync(file(wrong, "wav"), right.wav);
+  writeFileSync(file(wrong, "ulaw"), wrong.pcmu);
+  await assert.rejects(run([]), /clip_refused:utt_l04_02.*wav_sha256_mismatch/);
+  writeFileSync(file(wrong, "wav"), wrong.wav);
 
   const report = await run([right.record, wrong.record]);
   assert.equal(report.audio_files_checked, true);
