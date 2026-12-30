@@ -347,8 +347,9 @@ interface AnsweredChannel extends ExternalMediaRef {
    * before PBX was asked. Otherwise PBX named it as the holder, or did not say
    * whether it hung it up. */
   lost: boolean;
-  /** Without a creation time, `lost` holds for whoever had this id and name up to
-   * then. Unknown: for all of them. */
+  /** When PBX sent the last `StasisStart` of those who are known to be lost.
+   * Without a creation time, `lost` holds for whoever had this id and name up to
+   * then. PBX has to be asked about a later one. */
   lostBy?: string | undefined;
   /** PBX, when asked about it, named it as the holder. */
   confirmed: boolean;
@@ -3257,13 +3258,13 @@ export class StasisCallController extends EventEmitter {
       return;
     }
     this.noteLostCarrierEnd(event);
-    // The last one who was in Stasis when PBX sent this.
+    const lastStart = this.lastStartBefore(event);
     const [pendingKey, pending] =
-      this.pendingRecordingEndsOf(event)
-        .filter(([, { caller }]) => !precedesStay(caller, event.timestamp))
-        .sort(([, a], [, b]) =>
-          isEarlier(a.caller.startedAt, b.caller.startedAt) ? 1 : -1,
-        )[0] ?? [];
+      this.pendingRecordingEndsOf(event).find(
+        ([, { caller }]) =>
+          !precedesStay(caller, event.timestamp) &&
+          !isEarlier(caller.startedAt, lastStart),
+      ) ?? [];
     if (pendingKey !== undefined && pending) {
       if (
         this.emitTrustedRecordingEnd(
@@ -3439,6 +3440,30 @@ export class StasisCallController extends EventEmitter {
         isSameNode(caller, eventNode(event)) &&
         isSameCarrierChannel(caller.channel, event.channel),
     );
+  }
+
+  /** When the last one whom `event` can mean entered Stasis before PBX sent it.
+   * Without a creation time that is the last one under this id: two channels never
+   * have one id at a time. */
+  private lastStartBefore({
+    channel,
+    timestamp,
+    ...event
+  }: AriStasisEndEvent): string | undefined {
+    const canBeMeant = (ref: AnsweredChannel | HeldChannel) =>
+      isSameNode(ref, eventNode(event)) &&
+      (channel.creationtime === undefined ||
+        isSameCarrierChannel(ref.channel, channel));
+    return [
+      ...this.heldUnder(channel.id)
+        .filter(canBeMeant)
+        .map(({ startedAt }) => startedAt),
+      ...this.answeredUnder(channel.id)
+        .filter(canBeMeant)
+        .flatMap(({ servedAt, lostBy }) => [servedAt, lostBy]),
+    ]
+      .filter((startedAt) => !isEarlier(timestamp, startedAt))
+      .reduce(latest, undefined);
   }
 
   private isTrustedCarrierReentry(
@@ -5097,15 +5122,10 @@ export class StasisCallController extends EventEmitter {
   }
 
   private recordAnswer(
-    ref: ExternalMediaRef &
-      Pick<
-        AnsweredChannel,
-        "leftAt" | "hangupAskedAt" | "servedAt" | "lostBy"
-      >,
+    { startedAt, channelId, channel, asteriskId }: ExternalMediaRef,
     lost: boolean,
     confirmed = false,
   ): AnsweredChannel | undefined {
-    const { channelId, channel, asteriskId } = ref;
     if (!channel) return undefined;
     const now = Date.now();
     const key = this.nodeChannelKey({ channelId, channel, asteriskId });
@@ -5120,20 +5140,7 @@ export class StasisCallController extends EventEmitter {
       confirmed: confirmed || earlier?.confirmed === true,
       expiresAt: now + ENDED_CARRIER_CHANNEL_TTL_MS,
     };
-    if (lost) {
-      const knownAt = [
-        ref.endedAt,
-        ref.leftAt,
-        ref.hangupAskedAt,
-        ref.servedAt,
-        ref.lostBy,
-      ];
-      const until = ref.startedAt ?? knownAt.reduce(latest, undefined);
-      answered.lostBy =
-        !until || (earlier?.lost && !earlier.lostBy)
-          ? undefined
-          : latest(until, earlier?.lostBy);
-    }
+    if (lost) answered.lostBy = latest(startedAt, earlier?.lostBy);
     this.answeredChannels.delete(key);
     this.answeredChannels.set(key, answered);
     for (const [oldKey, { expiresAt }] of this.answeredChannels) {
@@ -5180,10 +5187,11 @@ export class StasisCallController extends EventEmitter {
         answered.channel.name === ref.channel?.name,
     );
     const createdAt = asAnswered(ref).channel?.creationtime;
+    const since = createdAt ?? ref.startedAt;
     if (
       lost.some(({ channel, lostBy }) =>
         channel.creationtime === undefined
-          ? !isEarlier(lostBy, createdAt ?? ref.startedAt)
+          ? since === undefined || parseAriTime(since) <= parseAriTime(lostBy)
           : channel.creationtime === createdAt,
       )
     )
@@ -5973,8 +5981,7 @@ export class StasisCallController extends EventEmitter {
     if (
       !lost ||
       lost.expiresAt <= Date.now() ||
-      !isSameNode(lost.call, eventNode(event)) ||
-      precedesStay(lost.call.caller, event.timestamp)
+      !isSameNode(lost.call, eventNode(event))
     )
       return;
     const carrierEnd = this.carrierEndEvidence(lost.call, event);
