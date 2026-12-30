@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import shutil
@@ -227,6 +228,27 @@ class ReleaseLifecycleTests(unittest.TestCase):
                                     capture_output=True, text=True, check=True).stdout
             self.assertTrue("lock not restored" in entries["orchestrator-stuck"]["error"]
                             or "locked Reviewed tooling release" in listed, entries["orchestrator-stuck"])
+
+    def test_activation_does_not_select_a_release_removed_while_it_waited(self) -> None:
+        """A prune holds the activation lock; its target can be gone afterwards."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(tmpdir, {"orchestrator-old": None})
+            releases = artifact_root / "releases"
+            with (releases / ".activation.lock").open("a+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                activation = subprocess.Popen(
+                    [str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root),
+                     "activate", "--skip-verify", "orchestrator-old"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                # Printed after the first look at the release, before the lock.
+                self.assertIn("skipping release verification", activation.stderr.readline())
+                subprocess.run(["git", "-C", str(repo), "worktree", "remove", str(releases / "orchestrator-old")],
+                               check=True)
+            _, stderr = activation.communicate(timeout=60)
+
+            self.assertNotEqual(activation.returncode, 0)
+            self.assertIn("removed before it could be selected: orchestrator-old", stderr)
+            self.assertEqual((releases / "active").resolve().name, "orchestrator-live")
 
     def test_one_release_that_cannot_be_removed_does_not_stop_the_rest(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

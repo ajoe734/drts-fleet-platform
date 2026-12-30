@@ -263,6 +263,9 @@ def activate(args: argparse.Namespace) -> int:
 def select_release(args, target, *, verified, expected=None):
     with activation_lock(args.releases_dir) as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        # The caller looked before waiting; a prune may have held the lock.
+        if not target.is_dir():
+            raise RuntimeError(f"release was removed before it could be selected: {target.name}")
         manifest = load_manifest(args.manifest)
         old_active = manifest.get("active")
         if expected and (old_active != expected or (args.releases_dir / POINTER_NAME).resolve().name != expected):
@@ -340,8 +343,8 @@ def remove_release(repo_root: Path, path: str, lock_reason: str | None) -> str |
 def prune(args: argparse.Namespace) -> int:
     if not args.apply:
         return _prune(args)
-    # Activation takes the same lock, so a rollback cannot select a release
-    # between the moment it is judged unused and the moment it is removed.
+    # Activation takes the same lock and looks again once it has it, so it
+    # cannot select a release that was judged unused and is being removed.
     with activation_lock(args.releases_dir) as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         return _prune(args)
