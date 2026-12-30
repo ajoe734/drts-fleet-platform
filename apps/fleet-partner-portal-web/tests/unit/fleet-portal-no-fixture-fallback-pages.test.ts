@@ -289,13 +289,19 @@ describe("Empty-message API errors reach the real page error branches", () => {
   });
 });
 
+const DRIVER_PAGE_SUBMISSION_ID = "11111111-1111-4111-8111-111111111111";
+const VEHICLE_PAGE_SUBMISSION_ID = "22222222-2222-4222-8222-222222222222";
+const OTHER_FLEET_PAGE_SUBMISSION_ID = "33333333-3333-4333-8333-333333333333";
+const MISSING_PAGE_SUBMISSION_ID = "44444444-4444-4444-8444-444444444444";
+const TRUNCATED_PAGE_SUBMISSION_ID = "11111111-1111-4111-8111";
+
 describe("FleetSupplySubmissionDetailPage single-item loading and access control", () => {
   it.each([
     [
       "driver renewal (profile_correction)",
       {
         submission: {
-          submissionId: "sub-drv-page-1",
+          submissionId: DRIVER_PAGE_SUBMISSION_ID,
           fleetPartnerId: "fleet-unit-test",
           submissionType: "profile_correction",
           status: "draft",
@@ -310,7 +316,7 @@ describe("FleetSupplySubmissionDetailPage single-item loading and access control
       "vehicle renewal (contract_update)",
       {
         submission: {
-          submissionId: "sub-veh-page-1",
+          submissionId: VEHICLE_PAGE_SUBMISSION_ID,
           fleetPartnerId: "fleet-unit-test",
           submissionType: "contract_update",
           status: "draft",
@@ -348,7 +354,29 @@ describe("FleetSupplySubmissionDetailPage single-item loading and access control
     },
   );
 
-  it("throws NEXT_NOT_FOUND on missing submission 404 including demo fixture ID sub_s38", async () => {
+  it.each(["sub_s38", TRUNCATED_PAGE_SUBMISSION_ID])(
+    "throws NEXT_NOT_FOUND for non-UUID submission id %s without calling the single-item API",
+    async (badId) => {
+      // Mirror the live PostgreSQL uuid cast failure if the endpoint were called.
+      client.getFleetPortalSupplySubmission.mockRejectedValue(
+        Object.assign(new Error("invalid input syntax for type uuid"), {
+          statusCode: 500,
+          code: "INTERNAL_SERVER_ERROR",
+        }),
+      );
+
+      await expect(
+        FleetSupplySubmissionDetailPage({
+          params: Promise.resolve({ submissionId: badId }),
+        }),
+      ).rejects.toThrow("NEXT_NOT_FOUND");
+      expect(client.getFleetPortalSupplySubmission).not.toHaveBeenCalled();
+      expect(client.listFleetPortalSupplySubmissions).not.toHaveBeenCalled();
+      expect(client.listFleetPortalReadiness).not.toHaveBeenCalled();
+    },
+  );
+
+  it("throws NEXT_NOT_FOUND on missing submission 404 for a valid UUID", async () => {
     client.getFleetPortalSupplySubmission.mockRejectedValue(
       Object.assign(new Error("missing"), {
         statusCode: 404,
@@ -358,9 +386,12 @@ describe("FleetSupplySubmissionDetailPage single-item loading and access control
 
     await expect(
       FleetSupplySubmissionDetailPage({
-        params: Promise.resolve({ submissionId: "sub_s38" }),
+        params: Promise.resolve({ submissionId: MISSING_PAGE_SUBMISSION_ID }),
       }),
     ).rejects.toThrow("NEXT_NOT_FOUND");
+    expect(client.getFleetPortalSupplySubmission).toHaveBeenCalledWith(
+      MISSING_PAGE_SUBMISSION_ID,
+    );
     expect(client.listFleetPortalSupplySubmissions).not.toHaveBeenCalled();
     expect(client.listFleetPortalReadiness).not.toHaveBeenCalled();
   });
@@ -375,9 +406,14 @@ describe("FleetSupplySubmissionDetailPage single-item loading and access control
 
     await expect(
       FleetSupplySubmissionDetailPage({
-        params: Promise.resolve({ submissionId: "sub-other-fleet" }),
+        params: Promise.resolve({
+          submissionId: OTHER_FLEET_PAGE_SUBMISSION_ID,
+        }),
       }),
     ).rejects.toThrow("NEXT_NOT_FOUND");
+    expect(client.getFleetPortalSupplySubmission).toHaveBeenCalledWith(
+      OTHER_FLEET_PAGE_SUBMISSION_ID,
+    );
     expect(client.listFleetPortalSupplySubmissions).not.toHaveBeenCalled();
     expect(client.listFleetPortalReadiness).not.toHaveBeenCalled();
   });
@@ -391,9 +427,12 @@ describe("FleetSupplySubmissionDetailPage single-item loading and access control
 
     await expect(
       FleetSupplySubmissionDetailPage({
-        params: Promise.resolve({ submissionId: "sub_s38" }),
+        params: Promise.resolve({ submissionId: DRIVER_PAGE_SUBMISSION_ID }),
       }),
     ).rejects.toBe(error);
+    expect(client.getFleetPortalSupplySubmission).toHaveBeenCalledWith(
+      DRIVER_PAGE_SUBMISSION_ID,
+    );
     expect(client.listFleetPortalSupplySubmissions).not.toHaveBeenCalled();
     expect(client.listFleetPortalReadiness).not.toHaveBeenCalled();
   });
@@ -401,7 +440,7 @@ describe("FleetSupplySubmissionDetailPage single-item loading and access control
 
 describe("RootLayout supply submission detail badge skip and route boundaries", () => {
   it.each([
-    "/supply/submissions/sub-drv-page-1",
+    `/supply/submissions/${DRIVER_PAGE_SUBMISSION_ID}`,
     "/supply/submissions/17a70d0b-0129-45a7-8080-05f7a74684cd",
   ])(
     "skips loadNavBadges on detail route %s while preserving full portal navigation",
@@ -451,7 +490,7 @@ describe("RootLayout supply submission detail badge skip and route boundaries", 
     "preserves demo nav gating on detail route when DRTS_ENV=%s FLEET_DOCUMENT_DEMO_ENABLED=%s",
     async (env, flag, visible) => {
       mockRequestHeaders = new Headers({
-        "x-drts-fleet-pathname": "/supply/submissions/sub-drv-page-1",
+        "x-drts-fleet-pathname": `/supply/submissions/${DRIVER_PAGE_SUBMISSION_ID}`,
       });
       vi.stubEnv("DRTS_ENV", env);
       vi.stubEnv("FLEET_DOCUMENT_DEMO_ENABLED", flag);

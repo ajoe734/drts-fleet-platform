@@ -234,10 +234,14 @@ describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live d
   });
 
   describe("loadSupplySubmissionDetail uses single-item endpoint with no fixture fallback", () => {
+    const SINGLE_SUBMISSION_ID = "11111111-1111-4111-8111-111111111111";
+    const MISSING_SUBMISSION_ID = "44444444-4444-4444-8444-444444444444";
+    const TRUNCATED_SUBMISSION_ID = "11111111-1111-4111-8111";
+
     it("reads only getFleetPortalSupplySubmission without calling list or readiness", async () => {
       const detail = {
         submission: {
-          submissionId: "sub_single_1",
+          submissionId: SINGLE_SUBMISSION_ID,
           fleetPartnerId: "fleet-unit-test",
           submissionType: "profile_correction",
           status: "draft",
@@ -249,14 +253,14 @@ describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live d
       };
       mockClient.getFleetPortalSupplySubmission.mockResolvedValue(detail);
 
-      const result = await loadSupplySubmissionDetail("sub_single_1");
+      const result = await loadSupplySubmissionDetail(SINGLE_SUBMISSION_ID);
 
       expect(result).toEqual({ detail, source: "live" });
       expect(mockClient.getFleetPortalSupplySubmission).toHaveBeenCalledTimes(
         1,
       );
       expect(mockClient.getFleetPortalSupplySubmission).toHaveBeenCalledWith(
-        "sub_single_1",
+        SINGLE_SUBMISSION_ID,
       );
       expect(
         mockClient.listFleetPortalSupplySubmissions,
@@ -264,15 +268,34 @@ describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live d
       expect(mockClient.listFleetPortalReadiness).not.toHaveBeenCalled();
     });
 
+    it.each(["sub_s38", TRUNCATED_SUBMISSION_ID])(
+      "returns null for non-UUID submission id %s without calling single-item, list, or readiness",
+      async (badId) => {
+        await expect(loadSupplySubmissionDetail(badId)).resolves.toBeNull();
+        expect(
+          mockClient.getFleetPortalSupplySubmission,
+        ).not.toHaveBeenCalled();
+        expect(
+          mockClient.listFleetPortalSupplySubmissions,
+        ).not.toHaveBeenCalled();
+        expect(mockClient.listFleetPortalReadiness).not.toHaveBeenCalled();
+      },
+    );
+
     it.each([
       ["empty-message error", new Error("")],
       ["503 service failure", Object.assign(new Error("API_503"), { statusCode: 503, code: "INTERNAL_ERROR" })],
     ])(
-      "rejects %s instead of returning fallback fixture sub_s38 or null",
+      "rejects %s instead of returning fallback fixture or null",
       async (_label, error) => {
         mockClient.getFleetPortalSupplySubmission.mockRejectedValue(error);
 
-        await expect(loadSupplySubmissionDetail("sub_s38")).rejects.toBe(error);
+        await expect(
+          loadSupplySubmissionDetail(SINGLE_SUBMISSION_ID),
+        ).rejects.toBe(error);
+        expect(mockClient.getFleetPortalSupplySubmission).toHaveBeenCalledWith(
+          SINGLE_SUBMISSION_ID,
+        );
         expect(
           mockClient.listFleetPortalSupplySubmissions,
         ).not.toHaveBeenCalled();
@@ -286,7 +309,12 @@ describe("FLEET-PORTAL-NO-FIXTURE-FALLBACK-20261209: no fixture fallback, live d
     ])("returns null for %s without fixture fallback", async (_label, error) => {
       mockClient.getFleetPortalSupplySubmission.mockRejectedValue(error);
 
-      await expect(loadSupplySubmissionDetail("sub_s38")).resolves.toBeNull();
+      await expect(
+        loadSupplySubmissionDetail(MISSING_SUBMISSION_ID),
+      ).resolves.toBeNull();
+      expect(mockClient.getFleetPortalSupplySubmission).toHaveBeenCalledWith(
+        MISSING_SUBMISSION_ID,
+      );
       expect(
         mockClient.listFleetPortalSupplySubmissions,
       ).not.toHaveBeenCalled();

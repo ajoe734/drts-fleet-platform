@@ -516,6 +516,9 @@ export async function loadSupplySubmissions(filters?: {
   return { rows, source: bundle.source };
 }
 
+const UUID_SUBMISSION_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function loadSupplySubmissionDetail(
   submissionId: string,
 ): Promise<{ detail: SupplySubmissionDetail; source: SupplyDataSource } | null> {
@@ -536,6 +539,10 @@ export async function loadSupplySubmissionDetail(
       return null;
     }
     return { detail: cloneDetail(fallback), source: "fallback" };
+  }
+
+  if (!UUID_SUBMISSION_ID_PATTERN.test(submissionId)) {
+    return null;
   }
 
   try {
