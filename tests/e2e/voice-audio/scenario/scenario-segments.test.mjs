@@ -1354,6 +1354,11 @@ for (const [name, change, refusals] of [
     ["unexpected_reply", "other_offer_presented"],
   ],
   [
+    "the offer does not name its operation",
+    { prepare: { operation_ref: undefined } },
+    ["unexpected_reply", "other_offer_presented"],
+  ],
+  [
     "the offer also prepares another order",
     { prepare: { replacement_proposal_ref: "p2" } },
     ["unexpected_reply", "other_offer_presented"],
@@ -2692,6 +2697,7 @@ test("the check after the call names what a scenario did not show", () => {
       command(1, { media: { ...media[1], overlays: [late[1]] } }),
       "scenario_other_clip",
     ],
+    [command(1, { atMs: 29 }), UNREAD],
     [command(1, { playbackIdHash: "greeting" }), UNREAD],
     [command(1, { playbackGeneration: 1 }), UNREAD],
     // ---- the decision

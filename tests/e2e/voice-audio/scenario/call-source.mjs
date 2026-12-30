@@ -309,11 +309,8 @@ export function createCallSource({
     } else if (ours && !read) {
       const [resource] = rest;
       const name = body?.toolCall?.name;
-      if (resource !== "tool-executions")
-        withdraw(endedByRoute(resource, body), resource);
-      // Once the caller has answered, a decision is theirs.
-      else if (name !== "respond_to_confirmation" || clipsSent < clips.length)
-        withdraw(endedByTool(name), name);
+      if (resource === "tool-executions") withdraw(endedByTool(name), name);
+      else withdraw(endedByRoute(resource, body), resource);
     }
   }
 
@@ -843,7 +840,7 @@ export function createCallSource({
           : undefined;
       if (answer && !offered)
         quoteRefusals.push(overtaken ? "superseded" : "other_offer_presented");
-      const item = {
+      confirmation = {
         quote: offered,
         audio: [],
         booking:
@@ -877,9 +874,8 @@ export function createCallSource({
         armed: false,
         accepted: false,
       };
-      confirmations.set(data.confirmation_id, item);
-      if (!overtaken) confirmation = item;
-      const { proposalIdHash, proposalVersion, playbackIdHash } = item;
+      confirmations.set(data.confirmation_id, confirmation);
+      const { proposalIdHash, proposalVersion, playbackIdHash } = confirmation;
       extra = {
         presentedProposal: { proposalIdHash, proposalVersion, playbackIdHash },
       };
@@ -1214,7 +1210,7 @@ export function createCallSource({
         return fail("clip_not_allowed");
       const release = clips[clipsSent]?.release;
       clipsSent += 1;
-      // The answer uses the offer up. Nothing that comes later can end it.
+      // The answer uses the offer up, so the caller's decision cannot end it.
       if (release) {
         quote = undefined;
         withdrawReadback();
