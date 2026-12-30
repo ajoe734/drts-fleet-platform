@@ -585,7 +585,9 @@ async function call(t, caseId, scenario, options = {}) {
     `#!/bin/sh\nexport PYTHONDONTWRITEBYTECODE=1 PYTHONPATH='${directory}/library' FAKE_LINE='${directory}'\nexec python3 "$@"\n`,
     { mode: 0o700 },
   );
-  const clock = createRunClock();
+  const running = createRunClock();
+  let stoppedAt;
+  const clock = { ...running, now: () => stoppedAt ?? running.now() };
   const controller = new AbortController();
   const frames = [];
   const waiting = [];
@@ -704,6 +706,9 @@ async function call(t, caseId, scenario, options = {}) {
     controller,
     done,
     judged: Promise.withResolvers(),
+    /** What happens until `goOn` happens in one millisecond. */
+    standStill: () => (stoppedAt = running.now()),
+    goOn: () => (stoppedAt = undefined),
     dialed: () => dialed,
     /** Every promise of the adapter and the executor has run by then. */
     async settle() {
@@ -744,13 +749,24 @@ async function call(t, caseId, scenario, options = {}) {
       await h.until(() => h.count("speech_ended") === ended);
     },
     played: (count) => h.until(() => h.count("played") === count),
-    /** The model asks for a tool. Nobody has passed that on yet. */
+    /**
+     * The model asks for a tool, in a response that ends with it. Nobody has
+     * passed that on yet. Gemini names no response, and shows no part of one.
+     */
     model(name, id, wire) {
-      provider("arguments_complete", {
-        call_id_sha256: sha256(id),
-        tool_name: name,
-        ...wire,
-      });
+      const call = { call_id_sha256: sha256(id), ...wire };
+      const named = { ...call, tool_name: name };
+      if (vendor !== "openai") return provider("arguments_complete", named);
+      const { connection_sha256, provider_turn_sha256 = `turn-of-${id}` } =
+        call;
+      const turn = {
+        provider_turn_sha256,
+        ...(connection_sha256 && { connection_sha256 }),
+      };
+      provider("response_created", turn);
+      provider("argument_delta", { ...turn, ...call });
+      provider("arguments_complete", { ...turn, ...named });
+      provider("response_done", turn);
     },
     /**
      * Without `wire` the provider line shows nothing of this request. With
@@ -4115,6 +4131,11 @@ test("an offer that the model asked for before the whole question is none", asyn
       asked: "slow",
       after: (h, id) => h.model(PREPARE, id, turn),
     },
+    "the Worker had asked for the response with the call": {
+      before: (h) => h.begins("response_create"),
+      asked: "slow",
+      after: (h, id) => h.model(PREPARE, id),
+    },
   };
   await eachOf(inBothCalls(ways), async (name, scenario, way) => {
     const h = await call(t, B05, scenario, heldAt(scenario, 0));
@@ -4150,7 +4171,7 @@ test("an offer that the model asked for before the whole question is none", asyn
 const TURN = { provider_turn_sha256: "turn-1" };
 const CALL_ID = { call_id_sha256: sha256("wire-1") };
 /** Why the offer counts for nothing when `begins` came before `played`. */
-async function refusedInOneMillisecond({ begins, played }) {
+async function refusedInOneMillisecond({ begins, played, then }) {
   let ms = 0;
   const [question] = SPOKEN[FREE];
   const line = createCallSource({
@@ -4215,6 +4236,7 @@ async function refusedInOneMillisecond({ begins, played }) {
     startedAtMs: 1,
     atMs: ms,
   });
+  if (then) seen(...then);
   seen("arguments_complete", { ...TURN, ...CALL_ID, tool_name: PREPARE });
   await post(
     `sessions/${SESSION}/tool-executions`,
@@ -4264,6 +4286,10 @@ test("the order counts, also when everything happens in one millisecond", async 
     // The model begins to write the call, and ends after the question.
     [{ begins: ["argument_delta", CALL_ID] }, early],
     [{ begins: ["response_created", TURN] }, early],
+    // It has not begun, but it does not hear more than the Worker waited for.
+    [{ begins: ["response_create"] }, early],
+    [{ begins: ["response_create"], then: ["response_create"] }, early],
+    [{ then: ["response_create"] }, []],
     // The UA played something, but not the question.
     [{ played: "another-clip" }, early],
   ])
@@ -4326,6 +4352,12 @@ test("a decision made while the answer was still on its way fails the run", asyn
         h.begins("response_created", { provider_turn_sha256: "turn-1" }),
       asked: "slow",
       after: (h, id) => h.model(DECIDE, id, { provider_turn_sha256: "turn-1" }),
+      reasons: [TOO_EARLY, WITHDRAWN],
+    },
+    "the Worker had asked for the response with the decision": {
+      before: (h) => h.begins("response_create"),
+      asked: "slow",
+      after: (h, id) => h.model(DECIDE, id),
       reasons: [TOO_EARLY, WITHDRAWN],
     },
     // Another call of the model decided, and only a later one was passed on.
@@ -4426,6 +4458,14 @@ test("a model that asked too early may ask again, and what it repeats counts onc
       await h.prepare("p1");
       await readsBackTo(h);
     },
+    "the offer, after a response that the Worker asked for": async (h) => {
+      h.begins("response_create");
+      h.begins("response_created", { provider_turn_sha256: "turn-0" });
+      h.begins("response_done", { provider_turn_sha256: "turn-0" });
+      await h.played(1);
+      await h.prepare("p1");
+      await readsBackTo(h);
+    },
     "on a new connection, which uses the same ID": async (h) => {
       h.model(PREPARE, "early", { connection_sha256: "connection-9" });
       await h.connect("connection-9", "provider_disconnected");
@@ -4507,6 +4547,335 @@ test("the answer waits for what the model asked, until the Worker dealt with it"
     await h.played(2);
     await h.decide("p1", "confirm");
     assert.deepEqual(await judged(h), [], name);
+    await h.left();
+  });
+});
+
+// The provider names the tool last. Until then nobody knows what the model is
+// about to ask for, so the answer has to wait for the end of its response.
+const inTurn = (turn) => ({ provider_turn_sha256: turn });
+const callIn = (id, turn = "turn-x") => ({
+  ...(turn && inTurn(turn)),
+  call_id_sha256: sha256(id),
+});
+const asksIn = (name, id, turn) => [
+  "arguments_complete",
+  { ...callIn(id, turn), tool_name: name },
+];
+const X_BEGINS = ["response_created", inTurn("turn-x")];
+const X_ENDS = ["response_done", inTurn("turn-x")];
+const ANOTHER_LINE = { connection_sha256: "connection-9" };
+/** The response of the first request of each call. It ended long ago. */
+const ENDED = "turn-of-wire-1";
+/** After each of these the answer still waits. After `ends` it goes out. */
+const UNFINISHED = {
+  "it only speaks": { steps: [X_BEGINS], ends: X_ENDS },
+  "the Worker asked for it": {
+    steps: [
+      ["response_create"],
+      ["response_create"],
+      ["response_created", inTurn(ENDED)],
+      X_BEGINS,
+    ],
+    ends: X_ENDS,
+  },
+  "the start of the call was not seen": {
+    steps: [["argument_delta", callIn("x")], asksIn("get_booking", "x")],
+    ends: X_ENDS,
+  },
+  "it reads": {
+    steps: [
+      X_BEGINS,
+      ["argument_delta", callIn("x")],
+      asksIn("get_booking", "x"),
+      ["argument_delta", callIn("x")],
+    ],
+    ends: X_ENDS,
+  },
+  "it reads twice": {
+    steps: [
+      X_BEGINS,
+      ["argument_delta", callIn("x")],
+      asksIn("get_booking", "x"),
+      ["tool_result_sent", callIn("x")],
+      ["argument_delta", callIn("y")],
+      asksIn("list_bookings", "y"),
+      ["tool_result_sent", callIn("y")],
+    ],
+    ends: X_ENDS,
+  },
+  "it is cut off while it writes a call": {
+    steps: [X_BEGINS, ["argument_delta", callIn("x")]],
+    ends: X_ENDS,
+  },
+  "it asks for a tool that does not exist": {
+    steps: [
+      X_BEGINS,
+      ["argument_delta", callIn("x")],
+      ["tool_result_sent", callIn("x")],
+    ],
+    ends: X_ENDS,
+  },
+  "another one ends": {
+    steps: [
+      X_BEGINS,
+      ["response_created", inTurn("turn-y")],
+      ["response_done", inTurn("turn-y")],
+    ],
+    ends: X_ENDS,
+  },
+  "its call names no response": {
+    steps: [
+      ["argument_delta", callIn("x", null)],
+      ["response_done", {}],
+    ],
+    ends: asksIn("get_booking", "x", null),
+  },
+  "its call names no response, and the Worker answers it": {
+    steps: [["argument_delta", callIn("x", null)]],
+    ends: ["tool_result_sent", callIn("x", null)],
+  },
+  "the call comes after the end of its response": {
+    steps: [["argument_delta", callIn("x", ENDED)]],
+    ends: asksIn("get_booking", "x", ENDED),
+  },
+  "its connection ends": {
+    steps: [
+      ["response_created", { ...inTurn("turn-x"), ...ANOTHER_LINE }],
+      ["response_done", inTurn("turn-x")],
+    ],
+    ends: ["provider_disconnected", ANOTHER_LINE],
+  },
+  "another connection ends": {
+    steps: [
+      ["response_create"],
+      ["provider_disconnected", ANOTHER_LINE],
+      X_BEGINS,
+      ["provider_disconnected", ANOTHER_LINE],
+    ],
+    ends: X_ENDS,
+  },
+  "the connection of a response that never began ends": {
+    steps: [["response_create", ANOTHER_LINE], X_BEGINS, X_ENDS],
+    ends: ["provider_disconnected", ANOTHER_LINE],
+  },
+};
+/** The offer was read back, and only the judgement of that is missing. */
+const judgedLast = async (t, scenario, options) => {
+  const h = await call(t, B05, scenario, { slowCheck: true, ...options });
+  await offered(h);
+  await h.arm("p1");
+  return h;
+};
+const hearsIt = async (h) => {
+  h.judged.resolve(true);
+  await h.settle();
+};
+
+test("each event that the provider line can show is one that the source knows", () => {
+  // An earlier sign of what the model does would have to hold the answer too.
+  const [, events] = readFileSync(
+    new URL(
+      "../../../../apps/voice-media-worker/src/providers/native-voice/native-provider-observation.ts",
+      import.meta.url,
+    ),
+    "utf8",
+  ).match(/^ {2}readonly event_type:$([^;]+);$/mu);
+  assert.deepEqual(
+    Array.from(events.matchAll(/"(\w+)"/gu), ([, name]) => name),
+    [
+      "provider_connected",
+      "provider_disconnected",
+      "response_created",
+      "response_done",
+      "argument_delta",
+      "arguments_complete",
+      "tool_result_sent",
+      "response_create",
+    ],
+  );
+});
+
+test("the answer waits for the end of what the model has begun", async (t) => {
+  await eachOf(inBothCalls(UNFINISHED), async (name, scenario, way) => {
+    const h = await judgedLast(t, scenario);
+    // The order counts. All of it happens in one millisecond.
+    h.standStill();
+    const [first, ...later] = way.steps;
+    h.begins(...first);
+    await hearsIt(h);
+    for (const step of [undefined, ...later]) {
+      if (step) h.begins(...step);
+      await h.settle();
+      assert.equal(
+        h.line.source.currentPlayback(h.line.callIdHash).readbackHeard,
+        false,
+        name,
+      );
+    }
+    await h.ua.spoken();
+    assert.equal(h.count("played"), 1, name);
+    h.begins(...way.ends);
+    h.goOn();
+    await h.played(2);
+    await h.decide("p1", "confirm");
+    assert.deepEqual(await judged(h), [], name);
+    const { clips } = await h.left();
+    assert.deepEqual(clips, locations(...SPOKEN[scenario]), name);
+  });
+});
+
+test("the answer waits for nothing that the provider only reports again", async (t) => {
+  const gemini = { provider: "gemini_vertex" };
+  const known = sha256("wire-1");
+  const ways = {
+    "the start of a response that ended": {
+      again: [["response_created", inTurn(ENDED)]],
+    },
+    "a whole response that ended": {
+      again: [
+        ["response_created", inTurn(ENDED)],
+        ["argument_delta", callIn("wire-1", ENDED)],
+        ["response_done", inTurn(ENDED)],
+      ],
+    },
+    "a part of a call that is known": {
+      again: [["argument_delta", { call_id_sha256: known }]],
+    },
+    // Gemini shows a call when it is complete, and names no response.
+    "a call of Gemini that reads": {
+      options: gemini,
+      again: [asksIn("get_booking", "x", null)],
+    },
+  };
+  await eachOf(inBothCalls(ways), async (name, scenario, way) => {
+    const h = await judgedLast(t, scenario, way.options);
+    for (const event of way.again) h.begins(...event);
+    await hearsIt(h);
+    await h.played(2);
+    await h.decide("p1", "confirm");
+    assert.deepEqual(await judged(h), [], name);
+    await h.left();
+  });
+});
+
+test("no answer is played when what the model had begun ends the offer", async (t) => {
+  const starts = {
+    "the Worker had asked for the response": [["response_create"]],
+    "the response had begun": [X_BEGINS],
+    "the call had begun": [X_BEGINS, ["argument_delta", callIn("x")]],
+    "the call had begun, in no response": [["argument_delta", callIn("x")]],
+    "another call of the response was answered": [
+      X_BEGINS,
+      ["argument_delta", callIn("read")],
+      asksIn("get_booking", "read"),
+      ["tool_result_sent", callIn("read")],
+    ],
+  };
+  const ways = Object.entries(starts).flatMap(([name, begun]) =>
+    [DECIDE, "request_handoff", PREPARE].map((tool) => [
+      `${name}, ${tool}`,
+      { begun, tool },
+    ]),
+  );
+  await eachOf(
+    inBothCalls(Object.fromEntries(ways)),
+    async (name, scenario, { begun, tool }) => {
+      const h = await judgedLast(t, scenario);
+      h.standStill();
+      for (const event of begun) h.begins(...event);
+      await hearsIt(h);
+      h.goOn();
+      await h.ua.spoken();
+      assert.equal(h.count("played"), 1, name);
+      h.begins("argument_delta", callIn("x"));
+      h.begins(...asksIn(tool, "x"));
+      h.begins(...X_ENDS);
+      // The Worker passes the decision on, and turns the others down.
+      const isPassedOn = tool === DECIDE;
+      if (!isPassedOn) await h.turnsDown("x");
+      await h.ua.spoken();
+      assert.equal(h.count("played"), 1, name);
+      await h.decide("p1", "confirm", {}, isPassedOn ? { asked: "x" } : {});
+      assert.ok(
+        h.line.diagnostics().quoteRefusals.includes(`withdrawn_by_${tool}`),
+        name,
+      );
+      const { clips } = await h.left();
+      assert.deepEqual(clips, locations(SPOKEN[scenario][0]), name);
+      const { status, reasons } = verifyScenarioRun({
+        caseId: B05,
+        callIdHash: h.line.callIdHash,
+        events: h.line.recording(),
+        scenarioRun: await h.done,
+      });
+      assert.equal(status, "fail", name);
+      assert.ok(reasons.includes(TOO_EARLY), name);
+    },
+  );
+});
+
+test("no answer is played when a response never ends, or takes its connection along", async (t) => {
+  const ways = {
+    "it never ends": [],
+    "its connection ends": [["provider_disconnected"]],
+    "its connection ends, and comes back": [
+      ["provider_disconnected"],
+      ["provider_connected"],
+      X_ENDS,
+    ],
+  };
+  await eachOf(inBothCalls(ways), async (name, scenario, events) => {
+    const h = await judgedLast(t, scenario);
+    h.begins(...X_BEGINS);
+    await hearsIt(h);
+    for (const event of events) h.begins(...event);
+    await h.settle();
+    await h.ua.spoken();
+    const { clips } = await h.left();
+    assert.deepEqual(clips, locations(SPOKEN[scenario][0]), name);
+    assert.equal((await h.done).reason, "call_ended", name);
+  });
+});
+
+test("an answer sent past the executor waits for the model as well", async (t) => {
+  await eachOf(inBothCalls(UNFINISHED), async (name, scenario, way) => {
+    const h = await call(t, B05, scenario, {
+      beforePlay: (h) => h.beforePlay?.(),
+      run: careless(),
+    });
+    await h.asked();
+    h.line.send(play(h, B05, scenario, 0));
+    await h.played(1);
+    await h.prepare("p1");
+    await readsBackTo(h);
+    for (const step of way.steps) {
+      h.begins(...step);
+      refuses(h, [[name, play(h, B05, scenario, 1)]]);
+    }
+    h.begins(...way.ends);
+    h.line.send(play(h, B05, scenario, 1));
+    await h.played(2);
+    const { clips } = await h.left();
+    assert.deepEqual(clips, locations(...SPOKEN[scenario]), name);
+  });
+});
+
+test("a call that belongs to a response from before the answer still ends the offer", async (t) => {
+  // The answer is out, so this can only be told afterwards.
+  const ways = {
+    "of a response that had ended": [ENDED, [WITHDRAWN]],
+    "of a new one": ["turn-new", []],
+  };
+  await eachOf(inBothCalls(ways), async (name, scenario, [turn, reasons]) => {
+    const h = await call(t, B05, scenario);
+    await offered(h);
+    await h.arm("p1");
+    await h.played(2);
+    h.begins(...asksIn("request_handoff", "late", turn));
+    await h.turnsDown("late");
+    await h.decide("p1", "confirm");
+    assert.deepEqual(await judged(h), reasons, name);
     await h.left();
   });
 });

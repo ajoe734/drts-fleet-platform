@@ -253,7 +253,14 @@ export function createCallSource({
   let callerBridgeId;
   // What the provider asked for, one entry for each connection, call and tool.
   const wireCalls = [];
+  // When each response and each call was first seen, and in which order.
   const firstSigns = new Map();
+  let signs = 0;
+  // What may still turn out to ask for a tool: a response that has not ended, a
+  // call that nobody can name yet, and a response that the Worker asked for.
+  const unfinished = new Map();
+  const dueResponses = new Map();
+  const endedResponses = new Set();
   const admissions = new Map();
   const sessionId = () => admissions.get(callerChannelId);
   const sessionIdHash = () => hashId("session", sessionId());
@@ -416,32 +423,99 @@ export function createCallSource({
       : undefined;
   };
 
+  const signNow = () => ({
+    // One millisecond can hold several, so the order is counted.
+    sign: ++signs,
+    askedAtMs: clock.now(),
+    clipsPlayed: clipsPlayed(),
+    quote,
+    wasAnswered: confirmation?.answered === true,
+  });
+  /** Each provider numbers its responses and calls for one connection only. */
+  const wireKeys = ({
+    connection_sha256: connection,
+    provider_turn_sha256: turn,
+    call_id_sha256: call,
+  }) => ({
+    turn: present(turn) ? `${connection}/turn/${turn}` : undefined,
+    call: present(call) ? `${connection}/call/${call}` : undefined,
+  });
   /**
    * How far the call was when this provider response, or this call in it, was
-   * first seen. The model answers what it had heard by then, however late the
-   * rest of its request comes, and however often the provider repeats it.
+   * first seen, or when the Worker asked for that response. The model answers
+   * what it had heard by then, however late the rest of its request comes, and
+   * however often the provider repeats it.
    */
   function firstSignOf(observation) {
     const { connection_sha256: connection } = observation;
-    const now = { askedAtMs: clock.now(), clipsPlayed: clipsPlayed(), quote };
-    const keys = [observation.provider_turn_sha256, observation.call_id_sha256]
-      .filter(present)
-      .map((ref) => `${connection}/${ref}`);
-    for (const key of keys) if (!firstSigns.has(key)) firstSigns.set(key, now);
-    // In the order in which they were seen. One millisecond can hold several.
-    return [...firstSigns].find(([key]) => keys.includes(key))?.[1] ?? now;
+    const { turn, call } = wireKeys(observation);
+    const now = signNow();
+    if (turn && !firstSigns.has(turn)) {
+      firstSigns.set(turn, dueResponses.get(connection) ?? now);
+      dueResponses.delete(connection);
+    }
+    if (call && !firstSigns.has(call)) firstSigns.set(call, now);
+    return [turn, call]
+      .flatMap((key) => firstSigns.get(key) ?? [])
+      .reduce((first, one) => (one.sign < first.sign ? one : first), now);
   }
+  /**
+   * Keeps what the model has begun, until the provider ended it. The name of a
+   * tool comes last, and one response can hold several calls, so before its end
+   * nobody can say that a response asks for nothing.
+   */
+  function noteProgress(type, observation) {
+    const { connection_sha256: connection } = observation;
+    const { turn, call } = wireKeys(observation);
+    const endAll = (isEnded) => {
+      for (const [key, begun] of unfinished)
+        if (isEnded(begun)) unfinished.delete(key);
+    };
+    switch (type) {
+      case "response_create":
+        if (!dueResponses.has(connection))
+          dueResponses.set(connection, signNow());
+        return;
+      case "response_created":
+      case "argument_delta":
+      case "arguments_complete": {
+        const isNamed = wireCalls.some((one) => wireKeys(one).call === call);
+        // The Worker takes nothing of a response that has ended, so its start
+        // counts once. A call that nobody has seen the end of still counts.
+        if (turn && !endedResponses.has(turn))
+          unfinished.set(turn, { connection, turn });
+        if (call && !isNamed) unfinished.set(call, { connection, turn });
+        if (type === "arguments_complete") unfinished.delete(call);
+        return;
+      }
+      // Whatever it had begun to write and did not finish was never asked for.
+      case "response_done":
+        if (!turn) return;
+        endedResponses.add(turn);
+        return endAll((begun) => begun.turn === turn);
+      case "tool_result_sent":
+        return unfinished.delete(call);
+      case "provider_disconnected":
+        dueResponses.delete(connection);
+        return endAll((begun) => begun.connection === connection);
+    }
+  }
+  /** Whether the model may have asked for something that nobody knows yet. */
+  const isModelBusy = () =>
+    unfinished.size > 0 ||
+    dueResponses.size > 0 ||
+    wireCalls.some(({ isWaiting }) => isWaiting);
   /**
    * The model asked for a tool. The Worker may pass that on much later, so what
    * it ends is over from here on, and nothing is certain before the Worker sent
-   * the request or turned the model down. After the answer it is up to the API,
-   * except for a decision that did not wait for the whole answer.
+   * the request or turned the model down. What was first seen after the answer
+   * is up to the API, except for a decision that did not wait for all of it.
    */
   function toolAsked(call) {
     const { tool_name: name } = call;
     call.isWaiting = endedByTool(name) !== undefined;
     if (
-      !confirmation?.answered ||
+      !call.wasAnswered ||
       (name === "respond_to_confirmation" && !isAnswerSaid(call.clipsPlayed))
     )
       withdraw(endedByTool(name), name);
@@ -623,7 +697,7 @@ export function createCallSource({
       item.heardInFull === true &&
       live?.bound === item &&
       undecided.size === 0 &&
-      !wireCalls.some(({ isWaiting }) => isWaiting) &&
+      !isModelBusy() &&
       isShownOpen() &&
       clock.now() < item.expiresMs
     );
@@ -896,6 +970,7 @@ export function createCallSource({
   function observeCalls(type, observation) {
     const { connection_sha256: connection, call_id_sha256: id } = observation;
     const sign = scenario === undefined ? {} : firstSignOf(observation);
+    if (scenario !== undefined) noteProgress(type, observation);
     const known = wireCalls.filter(
       (call) => call.connection_sha256 === connection,
     );
