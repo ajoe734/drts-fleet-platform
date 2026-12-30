@@ -32,6 +32,9 @@ POINTER_NAME = "active"
 # someone who wanted that release kept.
 ROUTINE_LOCK_REASONS = frozenset({"", "added with --lock", "Reviewed tooling release"})
 
+# Seconds. Boot time, which process start times count from, is whole seconds.
+POINTER_CLOCK_SLACK = 5
+
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -70,33 +73,80 @@ def registered_worktrees(repo_root: Path) -> dict[Path, str | None]:
     return worktrees
 
 
-def releases_in_use(names: set[str], proc: Path = Path("/proc")) -> set[str]:
+def pointer_moves(audit_log: Path) -> list[tuple[float, str]]:
+    """When the pointer moved, and the release it left, oldest first."""
+    try:
+        lines = audit_log.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    moves = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+            if entry["mode"] == "activate" and entry["previous_active"]:
+                moves.append((datetime.fromisoformat(entry["ts"]).timestamp(), entry["previous_active"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return moves
+
+
+def pointed_to(started: float, moves: list[tuple[float, str]]) -> set[str]:
+    """What the pointer named when a process started: what the next move left.
+
+    A restart follows its activation within the second, and process start times
+    are only that exact, so moves that close count on both sides. The cost is
+    one more release kept.
+    """
+    names = set()
+    for moved, left in moves:
+        if moved >= started - POINTER_CLOCK_SLACK:
+            names.add(left)
+            if moved > started + POINTER_CLOCK_SLACK:
+                break
+    return names
+
+
+def releases_in_use(releases_dir: Path, audit_log: Path, proc: Path = Path("/proc")) -> set[str]:
     """Releases some live process still runs from.
 
     The pointer moves on activation but running processes do not: on 2026-12-30
-    the dashboard was still serving from a release four activations old. Command lines are readable for every process. The other
-    entries are readable only for our own, which is who runs releases.
+    the dashboard was still serving from a release activated twelve days before.
+    Its working directory gave it away. The supervisor shows only the pointer it
+    was started through, so its release is worked out from when it started.
+
+    Command lines are readable for every process. The other entries are readable
+    only for our own, which is who runs releases.
     """
     # The whole path component, so a release is not kept for a longer name.
     needles = {
-        name: re.compile(rb"/releases/" + re.escape(os.fsencode(name)) + rb"(?![\w.-])") for name in names
+        release.name: re.compile(rb"/releases/" + re.escape(os.fsencode(release.name)) + rb"(?![\w.-])")
+        for release in release_dirs(releases_dir)
     }
+    pointer = os.fsencode(releases_dir / POINTER_NAME) + b"/"
+    moves = pointer_moves(audit_log)
+    booted = int(re.search(rb"^btime (\d+)", (proc / "stat").read_bytes(), re.MULTILINE)[1])
     used: set[str] = set()
     for process in proc.iterdir():
-        if not process.name.isdigit() or int(process.name) == os.getpid():
+        if not process.name.isdigit():
             continue
-        seen = []
+        seen = {}
         for entry in ("cwd", "exe"):
             try:
-                seen.append(os.fsencode(os.readlink(process / entry)))
+                seen[entry] = os.fsencode(os.readlink(process / entry))
             except OSError:
                 pass
-        for entry in ("cmdline", "environ", "maps"):
+        for entry in ("cmdline", "environ", "maps", "stat"):
             try:
-                seen.append((process / entry).read_bytes())
+                seen[entry] = (process / entry).read_bytes()
             except OSError:
                 pass
-        used.update(name for name, needle in needles.items() if any(needle.search(text) for text in seen))
+        used.update(name for name, needle in needles.items() if any(needle.search(text) for text in seen.values()))
+        arguments = (os.path.normpath(os.path.join(seen.get("cwd", b""), argument))
+                     for argument in seen.get("cmdline", b"").split(b"\0"))
+        if "stat" in seen and any(pointer in argument for argument in arguments):
+            # Counted from the end of the name, which may hold spaces itself.
+            ticks = int(seen["stat"].rpartition(b")")[2].split()[19])
+            used |= pointed_to(booted + ticks / os.sysconf("SC_CLK_TCK"), moves)
     return used
 
 
@@ -276,9 +326,15 @@ def remove_release(repo_root: Path, path: str, lock_reason: str | None) -> str |
     removed = git("remove", path)
     if removed.returncode == 0:
         return None
+    error = removed.stderr.strip() or "remove failed"
     if lock_reason is not None:
-        git("lock", "--reason", lock_reason, path)
-    return removed.stderr.strip() or "remove failed"
+        # Git drops the registration even when it could not delete every file,
+        # and then there is nothing left to lock. Say so: later passes only see
+        # an unregistered directory, which they leave alone.
+        locked = git("lock", "--reason", lock_reason, path)
+        if locked.returncode != 0:
+            error += f"; lock not restored: {locked.stderr.strip() or 'lock failed'}"
+    return error
 
 
 def prune(args: argparse.Namespace) -> int:
@@ -295,7 +351,7 @@ def _prune(args: argparse.Namespace) -> int:
     manifest = load_manifest(args.manifest)
     protected = protected_names(manifest, args.releases_dir, args.keep)
     worktrees = registered_worktrees(args.repo_root)
-    in_use = releases_in_use({release.name for release in release_dirs(args.releases_dir)})
+    in_use = releases_in_use(args.releases_dir, args.audit_log)
     candidates = []
     for release in release_dirs(args.releases_dir):
         reason = None

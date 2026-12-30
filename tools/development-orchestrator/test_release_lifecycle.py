@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -164,6 +165,68 @@ class ReleaseLifecycleTests(unittest.TestCase):
 
             _, entries = self._prune(repo, artifact_root)
             self.assertTrue(entries["orchestrator-served"]["removed"])
+
+    def test_prune_keeps_the_release_a_process_was_started_from_through_the_pointer(self) -> None:
+        """How systemd starts the supervisor: `active` in argv, cwd elsewhere.
+
+        Nothing in /proc names the release then, and three activations without
+        a restart used to be enough to delete it under the running process.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            old = [f"orchestrator-{letter}" for letter in "abcd"]
+            repo, artifact_root = self._repo_with_old_releases(tmpdir, dict.fromkeys(old, "Reviewed tooling release"))
+            releases = artifact_root.resolve() / "releases"
+
+            def activate(name: str) -> None:
+                subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root),
+                                "activate", "--skip-verify", name], capture_output=True, text=True, check=True)
+
+            activate("orchestrator-a")
+            process = subprocess.Popen(["tail", "-f", str(releases / "active" / "README")], cwd=repo,
+                                       stdout=subprocess.DEVNULL)
+            try:
+                for name in (*old[1:], "orchestrator-live"):
+                    activate(name)
+                # Put hours between the later activations, as in real use: only
+                # the release the process started from is kept, not each one since.
+                audit_log = artifact_root / ".orchestrator" / "release-lifecycle.jsonl"
+                entries = [json.loads(line) for line in audit_log.read_text(encoding="utf-8").splitlines()]
+                for hours, entry in enumerate(entries[2:], start=1):
+                    entry["ts"] = (datetime.fromisoformat(entry["ts"]) + timedelta(hours=hours)).isoformat()
+                audit_log.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
+
+                result, entries = self._prune(repo, artifact_root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(entries["orchestrator-a"]["reason"], "in_use")
+                self.assertTrue((releases / "orchestrator-a").is_dir())
+                self.assertTrue(entries["orchestrator-b"]["removed"])
+            finally:
+                process.kill()
+                process.wait()
+
+            _, entries = self._prune(repo, artifact_root)
+            self.assertTrue(entries["orchestrator-a"]["removed"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root can delete from a read-only directory")
+    def test_a_lock_that_cannot_be_put_back_is_reported(self) -> None:
+        """Git forgets a worktree even when it could not delete all of it."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(
+                tmpdir, {"orchestrator-stuck": "Reviewed tooling release", "orchestrator-old": None})
+            stuck = artifact_root / "releases" / "orchestrator-stuck"
+            stuck.chmod(0o555)
+            try:
+                result, entries = self._prune(repo, artifact_root)
+            finally:
+                stuck.chmod(0o755)
+
+            self.assertEqual(result.returncode, 1)
+            self.assertFalse(entries["orchestrator-stuck"]["removed"])
+            self.assertTrue(entries["orchestrator-old"]["removed"])
+            listed = subprocess.run(["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+                                    capture_output=True, text=True, check=True).stdout
+            self.assertTrue("lock not restored" in entries["orchestrator-stuck"]["error"]
+                            or "locked Reviewed tooling release" in listed, entries["orchestrator-stuck"])
 
     def test_one_release_that_cannot_be_removed_does_not_stop_the_rest(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
