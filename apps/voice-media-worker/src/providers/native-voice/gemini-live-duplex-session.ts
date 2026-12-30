@@ -110,7 +110,12 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     new ImmediateBookingQuestionGuard();
   private directCallerInSpeech = false;
   private routeCallerInSpeech = false;
-  private pendingRouteSpeechFrame = false;
+  private awaitingRouteVadDecision = false;
+  private emittingSessionReady = false;
+  private hasReachedSessionReady = false;
+  private preConnectSpeechHoldCount = 0;
+  private preConnectSpeechAfterLastResume = false;
+  private replayedPreConnectRms: number[] = [];
   private connection: Connection | null = null;
   private pendingConnect: Promise<void> | null = null;
   private connectAbort: AbortController | null = null;
@@ -272,7 +277,17 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   }
 
   sendAudioFrame(frame: Uint8Array): void {
-    if (!frame.length) return;
+    if (!frame.length) {
+      if (!this.isolatedInstructions && this.canNudge) {
+        if (this.emittingSessionReady) {
+          this.replayedPreConnectRms.push(0);
+        } else {
+          this.awaitingRouteVadDecision = false;
+          this.routeCallerInSpeech = false;
+        }
+      }
+      return;
+    }
     const samples = muLawToPcm16(frame);
     const data = Buffer.alloc(samples.length * 4);
     let offset = 0;
@@ -295,10 +310,11 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     if (this.connection === connection) {
       this.previousInput = previousInput;
       if (!this.isolatedInstructions) {
-        const isSpeech =
-          samples.some((sample) => sample !== 0) &&
-          audibleLevel(samples) >= CALLER_SPEECH_RMS_THRESHOLD;
+        const hasNonZeroSample = samples.some((sample) => sample !== 0);
         if (!this.canNudge) {
+          const isSpeech =
+            hasNonZeroSample &&
+            audibleLevel(samples) >= CALLER_SPEECH_RMS_THRESHOLD;
           if (isSpeech) {
             if (!this.directCallerInSpeech) {
               this.directCallerInSpeech = true;
@@ -307,15 +323,15 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
           } else {
             this.directCallerInSpeech = false;
           }
+        } else if (this.emittingSessionReady) {
+          this.replayedPreConnectRms.push(
+            hasNonZeroSample ? audibleLevel(samples) : 0,
+          );
         } else {
-          if (this.pendingRouteSpeechFrame) {
-            // Prior speech-level frame was echo-gated by the route (no holdEmptyTurnNudge).
-            this.routeCallerInSpeech = false;
-          }
-          if (isSpeech) {
-            this.pendingRouteSpeechFrame = true;
+          this.settleUnconfirmedRouteFrame();
+          if (hasNonZeroSample) {
+            this.awaitingRouteVadDecision = true;
           } else {
-            this.pendingRouteSpeechFrame = false;
             this.routeCallerInSpeech = false;
           }
         }
@@ -328,7 +344,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     this.previousInput = undefined;
     this.directCallerInSpeech = false;
     this.routeCallerInSpeech = false;
-    this.pendingRouteSpeechFrame = false;
+    this.awaitingRouteVadDecision = false;
   }
 
   clearInput(): void {
@@ -354,20 +370,28 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   holdEmptyTurnNudge(): void {
     this.holdNudgeInternal();
     if (isInLocalOutputClear()) {
-      if (this.pendingRouteSpeechFrame) {
-        // Prior speech-level frame was echo-gated (never confirmed before sink.clear()).
-        this.pendingRouteSpeechFrame = false;
-        this.routeCallerInSpeech = false;
-      }
+      this.settleUnconfirmedRouteFrame();
       return;
     }
-    if (!this.isolatedInstructions && this.pendingRouteSpeechFrame) {
-      this.pendingRouteSpeechFrame = false;
+    if (this.isolatedInstructions) return;
+    if (!this.connection?.sessionReady) {
+      this.preConnectSpeechHoldCount += 1;
+      this.preConnectSpeechAfterLastResume = true;
+      return;
+    }
+    if (this.awaitingRouteVadDecision) {
+      this.awaitingRouteVadDecision = false;
       if (!this.routeCallerInSpeech) {
         this.routeCallerInSpeech = true;
         this.immediateBookingQuestion.noteCallerSpeech();
       }
     }
+  }
+
+  private settleUnconfirmedRouteFrame(): void {
+    if (!this.awaitingRouteVadDecision) return;
+    this.awaitingRouteVadDecision = false;
+    this.routeCallerInSpeech = false;
   }
 
   private holdNudgeInternal(): void {
@@ -379,7 +403,8 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   /** The caller's utterance has ended. Restart the full grace period. */
   resumeEmptyTurnNudge(): void {
     this.routeCallerInSpeech = false;
-    this.pendingRouteSpeechFrame = false;
+    this.awaitingRouteVadDecision = false;
+    this.preConnectSpeechAfterLastResume = false;
     if (!this.nudgeHeld) return;
     this.nudgeHeld = false;
     this.scheduleEmptyTurnNudge();
@@ -669,7 +694,12 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     this.terminated = true;
     this.directCallerInSpeech = false;
     this.routeCallerInSpeech = false;
-    this.pendingRouteSpeechFrame = false;
+    this.awaitingRouteVadDecision = false;
+    this.emittingSessionReady = false;
+    this.hasReachedSessionReady = false;
+    this.preConnectSpeechHoldCount = 0;
+    this.preConnectSpeechAfterLastResume = false;
+    this.replayedPreConnectRms = [];
     this.bookingTimingIntent.reset();
     this.immediateBookingQuestion.reset();
     this.disconnect(reason);
@@ -762,14 +792,43 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         connection.sessionReady = true;
         clearTimeout(connection.deadline);
         connection.resolveReady();
-        this.emit({
-          kind: "session_ready",
-          sessionId:
-            typeof setup.sessionId === "string"
-              ? setup.sessionId
-              : `gemini-live-${this.reconnects}`,
-        });
+        const isFirstSessionReady = !this.hasReachedSessionReady;
+        this.hasReachedSessionReady = true;
+        this.replayedPreConnectRms = [];
+        this.emittingSessionReady = true;
+        try {
+          this.emit({
+            kind: "session_ready",
+            sessionId:
+              typeof setup.sessionId === "string"
+                ? setup.sessionId
+                : `gemini-live-${this.reconnects}`,
+          });
+        } finally {
+          this.emittingSessionReady = false;
+          if (
+            !this.isolatedInstructions &&
+            this.canNudge &&
+            this.connection === connection
+          ) {
+            this.routeCallerInSpeech = isFirstSessionReady
+              ? inferPreConnectInSpeech(
+                  this.replayedPreConnectRms,
+                  this.preConnectSpeechHoldCount,
+                  this.preConnectSpeechAfterLastResume,
+                )
+              : false;
+          }
+          this.awaitingRouteVadDecision = false;
+          this.preConnectSpeechHoldCount = 0;
+          this.preConnectSpeechAfterLastResume = false;
+          this.replayedPreConnectRms = [];
+        }
         return;
+      }
+
+      if (!this.isolatedInstructions) {
+        this.settleUnconfirmedRouteFrame();
       }
 
       if (
@@ -1064,11 +1123,8 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
             ) {
               return;
             }
-            if (
-              this.immediateBookingQuestion.noteModelAudio(questionGeneration)
-            ) {
-              this.pendingRouteSpeechFrame = false;
-            }
+            this.settleUnconfirmedRouteFrame();
+            this.immediateBookingQuestion.noteModelAudio(questionGeneration);
           },
         });
         try {
@@ -1122,6 +1178,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
 
   private muteCurrentTurn(): void {
     if (this.mutedTurn) return;
+    if (!this.isolatedInstructions) this.settleUnconfirmedRouteFrame();
     this.holdNudgeInternal();
     this.mutedTurn = true;
     this.turnToolCallIds.clear();
@@ -1184,7 +1241,12 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     this.cancelEmptyTurnNudge();
     this.directCallerInSpeech = false;
     this.routeCallerInSpeech = false;
-    this.pendingRouteSpeechFrame = false;
+    this.awaitingRouteVadDecision = false;
+    if (reason || this.hasReachedSessionReady) {
+      this.preConnectSpeechHoldCount = 0;
+      this.preConnectSpeechAfterLastResume = false;
+      this.replayedPreConnectRms = [];
+    }
     if (!this.isolatedInstructions) {
       this.immediateBookingQuestion.clearRecord();
     }
@@ -1239,6 +1301,21 @@ function asObject(value: unknown): JsonObject | null {
 
 function isTokenCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function inferPreConnectInSpeech(
+  replayedRms: readonly number[],
+  speechHoldCount: number,
+  speechAfterLastResume: boolean,
+): boolean {
+  if (!speechAfterLastResume || speechHoldCount <= 0) return false;
+  const n = replayedRms.length;
+  if (n === 0) return false;
+  const lastRms = replayedRms[n - 1]!;
+  if (lastRms === 0) return false;
+  if (speechHoldCount >= n) return true;
+  const sortedDesc = [...replayedRms].sort((a, b) => b - a);
+  return lastRms >= sortedDesc[speechHoldCount - 1]!;
 }
 
 function audibleLevel(pcm: Int16Array): number {

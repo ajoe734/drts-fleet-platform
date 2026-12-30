@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { VoiceToolExecutionResult } from "@drts/contracts";
+import {
+  muLawToPcm16,
+  pcm16ToMuLaw,
+} from "../../../apps/voice-media-worker/src/media/audio-codec";
 import { VoiceMediaOutputFence } from "../../../apps/voice-media-worker/src/media/output-fence";
 import { ExternalMediaSocket } from "../../../apps/voice-media-worker/src/pbx/external-media-socket";
 import type { PbxWebSocketEvent } from "../../../apps/voice-media-worker/src/pbx/pbx-websocket-transport";
@@ -17,6 +21,10 @@ import { makeSpeechMuLawFrame } from "../voice-r03-confirm-utterance-evidence-20
 const FRAME_BYTES = 160;
 const SILENCE_FRAME = new Uint8Array(FRAME_BYTES).fill(0xff);
 const SPEECH_FRAME = makeSpeechMuLawFrame();
+// Decoded RMS ~313: below default 400 threshold, above custom vadRmsThreshold=200.
+const QUIET_SPEECH_FRAME = pcm16ToMuLaw(
+  Int16Array.from(muLawToPcm16(SPEECH_FRAME), (v) => Math.round(v * 0.06)),
+);
 
 const ON_DEMAND_ARGS = {
   pickup_location_ref: "loc_pickup_verified",
@@ -99,7 +107,15 @@ class RealisticGeminiWire implements NativeVoiceTransportLike {
   }
 
   open(sessionId = "probe-wire") {
+    this.openSocket();
+    this.completeSetup(sessionId);
+  }
+
+  openSocket() {
     this.emit("open");
+  }
+
+  completeSetup(sessionId = "probe-wire") {
     this.message({ setupComplete: { sessionId } });
   }
 
@@ -183,7 +199,10 @@ function toolResponses(wire: RealisticGeminiWire) {
     );
 }
 
-function createProbeCall(sessionId: string) {
+function createProbeCall(
+  sessionId: string,
+  options?: { deferSetupComplete?: boolean; vadRmsThreshold?: number },
+) {
   const carrier = new CarrierWire();
   const media = new ExternalMediaSocket(
     `conn-${sessionId}`,
@@ -288,6 +307,9 @@ function createProbeCall(sessionId: string) {
     principalId: "native_voice_provider",
     pbx,
     outputSampleRateHz: 8_000,
+    ...(options?.vadRmsThreshold !== undefined
+      ? { vadRmsThreshold: options.vadRmsThreshold }
+      : {}),
     createDuplexSession: () => {
       session = new GeminiLiveDuplexSession(
         () => {
@@ -312,7 +334,11 @@ function createProbeCall(sessionId: string) {
   });
 
   const primary = wires[0]!;
-  primary.open(`gem-${sessionId}`);
+  if (options?.deferSetupComplete) {
+    primary.openSocket();
+  } else {
+    primary.open(`gem-${sessionId}`);
+  }
 
   const sendToolCall = (id: string, args = ON_DEMAND_ARGS) =>
     primary.message({
@@ -329,11 +355,14 @@ function createProbeCall(sessionId: string) {
         ...(endTurn ? { turnComplete: true } : {}),
       },
     });
+  const sendFrames = (frame: Uint8Array, count = 12) => {
+    for (let i = 0; i < count; i += 1) route.handleInboundAudio(frame);
+  };
   const sendSpeech = (count = 12) => {
-    for (let i = 0; i < count; i += 1) route.handleInboundAudio(SPEECH_FRAME);
+    sendFrames(SPEECH_FRAME, count);
   };
   const sendSilence = (count = 40) => {
-    for (let i = 0; i < count; i += 1) route.handleInboundAudio(SILENCE_FRAME);
+    sendFrames(SILENCE_FRAME, count);
   };
   const proposalCount = () =>
     events.filter((e) => e.kind === "tool_proposal").length;
@@ -359,8 +388,10 @@ function createProbeCall(sessionId: string) {
     }),
     sendToolCall,
     sendModelAudio,
+    sendFrames,
     sendSpeech,
     sendSilence,
+    completeSetup: () => primary.completeSetup(`gem-${sessionId}`),
     responseFor,
     flushAsync,
     wires,
@@ -1097,6 +1128,348 @@ describe("N2 wire-confirmed transmission negative & isolation regressions", () =
       expect(c.responseFor("od_real")).toMatchObject({ outcome: "ok" });
     } finally {
       c.route.close();
+    }
+  });
+});
+
+describe("Round 4 Codex regressions: pre-connect replay and custom vadRmsThreshold N2 alignment", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("Finding 1 (default threshold, normal mode): pre-connect speech continuing across model audio stays blocked (0/0)", async () => {
+    const c = createProbeCall("r4-f1-normal", { deferSetupComplete: true });
+    try {
+      c.sendSpeech(12);
+      c.completeSetup();
+      await c.flushAsync();
+      expect(c.primary.isTranscriptionRequested()).toBe(false);
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      expect(c.responseFor("ask")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+      expect((c.route as unknown as { inSpeech: boolean }).inSpeech).toBe(true);
+      const flushesBefore = c.stats().flushes;
+      c.sendModelAudio();
+      expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats().flushes - flushesBefore).toBe(0);
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Finding 1 (paired playout mode): pre-connect speech continuing across model audio stays blocked (0/0)", async () => {
+    const c = createProbeCall("r4-f1-paired", { deferSetupComplete: true });
+    c.media.startPairedPlayout("ulaw", () => true);
+    try {
+      c.sendSpeech(12);
+      c.completeSetup();
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      expect(c.responseFor("ask")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+      expect((c.route as unknown as { inSpeech: boolean }).inSpeech).toBe(true);
+      const flushesBefore = c.stats().flushes;
+      c.sendModelAudio();
+      expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats().flushes - flushesBefore).toBe(0);
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+      c.media.close();
+    }
+  });
+
+  it("Finding 1 control A: silence before model audio allows new onset once (1/1)", async () => {
+    const c = createProbeCall("r4-f1-ctrl-silence", {
+      deferSetupComplete: true,
+    });
+    try {
+      c.sendSpeech(12);
+      c.completeSetup();
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.sendSilence(40);
+      c.sendModelAudio();
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({
+        tx: 1,
+        drop: 0,
+        proposals: 1,
+        executions: 1,
+      });
+      expect(c.responseFor("now")).toMatchObject({ outcome: "ok" });
+      c.sendToolCall("now2");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 1, executions: 1 });
+      expect(c.responseFor("now2")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Finding 1 control B: extra speech frame before model audio without silence stays blocked (0/0)", async () => {
+    const c = createProbeCall("r4-f1-ctrl-extra-speech", {
+      deferSetupComplete: true,
+    });
+    try {
+      c.sendSpeech(12);
+      c.completeSetup();
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.sendSpeech(1);
+      c.sendModelAudio();
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Finding 1 edge A: pre-connect [12 speech, 1 silence] leaves route.inSpeech=false so post-audio speech unlocks once (1/1)", async () => {
+    const c = createProbeCall("r4-f1-edge-ends-silence", {
+      deferSetupComplete: true,
+    });
+    try {
+      c.sendSpeech(12);
+      c.sendSilence(1);
+      c.completeSetup();
+      await c.flushAsync();
+      expect((c.route as unknown as { inSpeech: boolean }).inSpeech).toBe(
+        false,
+      );
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.sendModelAudio();
+      expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({
+        tx: 1,
+        drop: 0,
+        proposals: 1,
+        executions: 1,
+      });
+      expect(c.responseFor("now")).toMatchObject({ outcome: "ok" });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Finding 1 edge B: pre-connect [1 silence, 12 speech] leaves route.inSpeech=true so post-audio continuation stays blocked (0/0)", async () => {
+    const c = createProbeCall("r4-f1-edge-ends-speech", {
+      deferSetupComplete: true,
+    });
+    try {
+      c.sendSilence(1);
+      c.sendSpeech(12);
+      c.completeSetup();
+      await c.flushAsync();
+      expect((c.route as unknown as { inSpeech: boolean }).inSpeech).toBe(true);
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      const flushesBefore = c.stats().flushes;
+      c.sendModelAudio();
+      expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats().flushes - flushesBefore).toBe(0);
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Finding 2a (vadRmsThreshold=200): ask -> 12 quiet -> modelAudio -> 12 speech stays blocked (0/0)", async () => {
+    const c = createProbeCall("r4-f2a", { vadRmsThreshold: 200 });
+    try {
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.sendFrames(QUIET_SPEECH_FRAME, 12);
+      const flushesBefore = c.stats().flushes;
+      c.sendModelAudio();
+      expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats().flushes - flushesBefore).toBe(0);
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Finding 2b (vadRmsThreshold=200): ask -> 12 speech -> modelAudio -> 1 quiet -> 12 speech stays blocked (0/0)", async () => {
+    const c = createProbeCall("r4-f2b", { vadRmsThreshold: 200 });
+    try {
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.sendSpeech(12);
+      const flushesBefore = c.stats().flushes;
+      c.sendModelAudio();
+      expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+      c.sendFrames(QUIET_SPEECH_FRAME, 1);
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats().flushes - flushesBefore).toBe(0);
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Finding 2c control (vadRmsThreshold=200): ask -> modelAudio -> 12 quiet unlocks once (1/1)", async () => {
+    const c = createProbeCall("r4-f2c", { vadRmsThreshold: 200 });
+    try {
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      const flushesBefore = c.stats().flushes;
+      c.sendModelAudio();
+      expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+      c.sendFrames(QUIET_SPEECH_FRAME, 12);
+      c.sendSilence(40);
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats().flushes - flushesBefore).toBeGreaterThanOrEqual(1);
+      expect(c.stats()).toMatchObject({
+        tx: 1,
+        drop: 0,
+        proposals: 1,
+        executions: 1,
+      });
+      expect(c.responseFor("now")).toMatchObject({ outcome: "ok" });
+      c.sendToolCall("now2");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({ proposals: 1, executions: 1 });
+      expect(c.responseFor("now2")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Finding 2d control (default threshold 400): ask -> 12 speech -> modelAudio -> 1 quiet -> 12 speech unlocks once (1/1)", async () => {
+    const c = createProbeCall("r4-f2d");
+    try {
+      await c.flushAsync();
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      c.sendSpeech(12);
+      c.sendModelAudio();
+      expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+      c.sendFrames(QUIET_SPEECH_FRAME, 1);
+      expect((c.route as unknown as { inSpeech: boolean }).inSpeech).toBe(
+        false,
+      );
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats()).toMatchObject({
+        tx: 1,
+        drop: 0,
+        proposals: 1,
+        executions: 1,
+      });
+      expect(c.responseFor("now")).toMatchObject({ outcome: "ok" });
+    } finally {
+      c.route.close();
+    }
+  });
+
+  it("Finding 2e (combined pre-connect + vadRmsThreshold=200 + paired playout): 12 quiet before setupComplete stays blocked (0/0)", async () => {
+    const c = createProbeCall("r4-f2e", {
+      deferSetupComplete: true,
+      vadRmsThreshold: 200,
+    });
+    c.media.startPairedPlayout("ulaw", () => true);
+    try {
+      c.sendFrames(QUIET_SPEECH_FRAME, 12);
+      c.completeSetup();
+      await c.flushAsync();
+      expect((c.route as unknown as { inSpeech: boolean }).inSpeech).toBe(true);
+      c.sendToolCall("ask");
+      await c.flushAsync();
+      const flushesBefore = c.stats().flushes;
+      c.sendModelAudio();
+      expect(c.stats()).toMatchObject({ tx: 1, drop: 0 });
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      c.sendToolCall("now");
+      await c.flushAsync();
+      expect(c.stats().flushes - flushesBefore).toBe(0);
+      expect(c.stats()).toMatchObject({ proposals: 0, executions: 0 });
+      expect(c.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      c.route.close();
+      c.media.close();
     }
   });
 });
