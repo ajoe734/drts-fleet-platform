@@ -35845,6 +35845,7 @@ describe("paired carrier media start phase", () => {
         stopsAt = step;
         if (step === "PBX is asked who has the id")
           script.next.push((held) => stop(step)!.then(() => held));
+        return goOn.resolve;
       },
       reached: () => f.waitForCondition(() => isReached),
       goOn: () => goOn.resolve(),
@@ -36893,6 +36894,723 @@ describe("paired carrier media start phase", () => {
       expect([...stasisNotes.keys()]).toEqual(["other-1050"]);
     } finally {
       now.mockRestore();
+      f.cleanup();
+    }
+  });
+
+  // Codex2 reopen on 052071c156: one who is asked about has no place yet, and is work of the shutdown
+  const waits = [
+    "it is asked about him",
+    "it is asked about the one before him, who then leaves",
+  ] as const;
+  /** The first of `twoInTurn` left when the next one entered Stasis, and PBX is
+   * asked who has the id. `lateStart`: another channel had the id before the
+   * first one, but PBX tells his `StasisStart` only now. */
+  const untilAsked = async ({
+    wait,
+    answer = asHeld,
+    isRefused = false,
+    ...options
+  }: Parameters<typeof twoInTurn>[0] & {
+    wait: (typeof waits)[number];
+    answer?: Answer;
+    isRefused?: boolean;
+  }) => {
+    const c = twoInTurn(options);
+    const { f, pbx, first, next } = c;
+    const gate = deferred<void>();
+    const isAskedAboutHim = wait === "it is asked about him";
+    c.atOnce();
+    // Otherwise nothing tells his end from that of an untimed namesake.
+    if (!isAskedAboutHim) first.endedAt = later(first.endedAt, -1);
+    await c.start(0);
+    await c.connect();
+    pbx.held.delete("chan-1");
+    if (isAskedAboutHim) {
+      await c.tell(0);
+      await settled(f);
+    }
+    pbx.script.next.push(once(gate.promise, answer));
+    const asked = pbx.script.reads + 1;
+    await c.start(1, isRefused);
+    await f.waitForCondition(() => pbx.script.reads === asked);
+    if (!isAskedAboutHim) {
+      await c.tell(0);
+      await f.waitForCondition(() => c.done().active === 0);
+    }
+    const lateStart = (isTimed: boolean, isNamesake = false) => {
+      const late = enteredAt(
+        f.makeInbound("chan-1"),
+        later(first.inbound.timestamp, -100),
+        20,
+      );
+      if (!isNamesake) late.channel.name = `${next.held.name}9`;
+      return { ...late, channel: timedOrNot(late.channel, isTimed) };
+    };
+    return { ...c, gate, lateStart };
+  };
+
+  /** PBX tells this StasisStart. Returns what goes on with his admission, and
+   * how often callers were admitted by then: he can begin nothing, too. */
+  const admitLate = async (
+    c: Awaited<ReturnType<typeof untilAsked>>,
+    start: Inbound,
+  ) => {
+    const goOn = c.stopAt("he is admitted");
+    await c.f.fireAri(start);
+    await pause();
+    const admissions = c.getAdmissions();
+    if (admissions === 1) goOn();
+    return { goOn, admissions };
+  };
+  /** With both creation times nothing has to be asked before he is admitted. */
+  const askedTimes = (wait: (typeof waits)[number]) =>
+    everyTimes.filter(
+      ({ first, next }) => wait !== "it is asked about him" || !first || !next,
+    );
+  const endOf = ({ channel, timestamp }: Inbound, after = 40) => ({
+    type: "StasisEnd",
+    application: "drts-voice",
+    channel,
+    asterisk_id: "node-1",
+    timestamp: later(timestamp, after),
+  });
+  const eachWay = <T>(run: (paired: boolean, other: boolean) => Promise<T>) =>
+    Promise.all(
+      eitherTime.flatMap((paired) =>
+        eitherTime.map((other) => run(paired, other)),
+      ),
+    );
+
+  it.each(
+    waits.flatMap((wait) =>
+      (
+        [
+          "is still there",
+          "ends before PBX answers",
+          "ends afterwards",
+          "is refused before PBX answers",
+        ] as const
+      ).flatMap((late) =>
+        (["one session", "three sessions"] as const).flatMap((sessions) =>
+          eitherTime.flatMap((isNamesake) =>
+            askedTimes(wait).map((times) => ({
+              wait,
+              late,
+              sessions,
+              isNamesake,
+              times,
+            })),
+          ),
+        ),
+      ),
+    ),
+  )(
+    "serves a caller although one who had the id before both takes his place while PBX is asked ($wait; that one $late, $sessions, same name: $isNamesake, creation times: $times)",
+    async ({ wait, late, sessions, isNamesake, times }) => {
+      const run = async (paired: boolean, isLateTimed: boolean) => {
+        const c = await untilAsked({
+          wait,
+          paired,
+          isNamesake: true,
+          times,
+          sessions: [1, 2, 3].map((n) =>
+            sessions === "one session" ? "session-1" : `session-${n}`,
+          ),
+        });
+        const { f, pbx, next } = c;
+        try {
+          const start = c.lateStart(isLateTimed, isNamesake);
+          const { goOn, admissions } = await admitLate(c, start);
+          if (late === "is refused before PBX answers") {
+            goOn();
+            await f.waitForCondition(() => c.done().active === 0);
+          }
+          if (late === "ends before PBX answers") await f.fireAri(endOf(start));
+          c.gate.resolve();
+          await pause();
+          if (late === "ends afterwards") await f.fireAri(endOf(start));
+          goOn();
+          await f.waitForCondition(() => c.getAdmissions() > admissions);
+          await c.connect();
+          await pause();
+          expect({
+            paired,
+            isLateTimed,
+            ...c.done(),
+            hangups: deletesOf(f, "chan-1"),
+            isHis: pbx.held.get("chan-1") === next.held,
+          }).toEqual({
+            paired,
+            isLateTimed,
+            ...doneTimes(2, 1),
+            admissions: admissions + 1,
+            hangups: 0,
+            isHis: true,
+          });
+          // One of another name is told from both.
+          if (!isNamesake) expect(admissions).toBe(2);
+        } finally {
+          f.cleanup();
+        }
+      };
+      await eachWay(run);
+    },
+  );
+
+  it.each(
+    waits.flatMap((wait) =>
+      (["takes his place", "is not told of"] as const).flatMap((before) =>
+        // PBX is asked about him at once only if a namesake's end was told.
+        (wait === "it is asked about him" ? [true] : eitherTime).flatMap(
+          (isNamesake) =>
+            askedTimes(wait).map((times) => ({
+              wait,
+              before,
+              isNamesake,
+              times,
+            })),
+        ),
+      ),
+    ),
+  )(
+    "serves a caller of whom PBX could not tell when it was asked ($wait; one who had the id before both $before, same name: $isNamesake, creation times: $times)",
+    async ({ wait, before, isNamesake, times }) => {
+      const run = async (paired: boolean, isLateTimed: boolean) => {
+        const c = await untilAsked({
+          wait,
+          paired,
+          isNamesake,
+          times,
+          sessions: ["session-1", "session-2", "session-3"],
+          answer: isBusy,
+        });
+        const { f, pbx, next } = c;
+        const isLate = before === "takes his place";
+        pbx.script.rest = isBusy;
+        try {
+          const late = isLate && (await admitLate(c, c.lateStart(isLateTimed)));
+          const admissions = isLate ? 3 : 2;
+          const goOn = c.stopAt("he is admitted");
+          c.gate.resolve();
+          await f.waitForCondition(() => c.getAdmissions() === admissions);
+          pbx.script.rest = asHeld;
+          if (late) late.goOn();
+          await pause();
+          goOn();
+          await c.connect();
+          await pause();
+          expect({
+            paired,
+            isLateTimed,
+            ...c.done(),
+            hangups: deletesOf(f, "chan-1"),
+            isHis: pbx.held.get("chan-1") === next.held,
+          }).toEqual({
+            paired,
+            isLateTimed,
+            ...doneTimes(2, 1),
+            admissions,
+            hangups: 0,
+            isHis: true,
+          });
+        } finally {
+          f.cleanup();
+        }
+      };
+      await eachWay(run);
+    },
+  );
+
+  it.each(
+    waits.flatMap((wait) =>
+      toldEnds.flatMap((type) =>
+        askedTimes(wait).map((times) => ({ wait, type, times })),
+      ),
+    ),
+  )(
+    "begins nothing for a caller who leaves while PBX is asked, nor for one who had the id before both and takes his place ($wait, $type, creation times: $times)",
+    async ({ wait, type, times }) => {
+      const run = async (paired: boolean, isLeft: boolean) => {
+        const isStillThere = isLeft && type !== "ChannelDestroyed";
+        const c = await untilAsked({
+          wait,
+          paired,
+          isNamesake: true,
+          times,
+          sessions: ["session-1", "session-2", "session-3"],
+        });
+        const { f, pbx, next } = c;
+        try {
+          const { goOn, admissions } = await admitLate(c, c.lateStart(true));
+          if (!isStillThere) pbx.held.delete("chan-1");
+          await c.tell(1, type);
+          c.gate.resolve();
+          await pause();
+          goOn();
+          await untilOver(f);
+          expect({
+            paired,
+            isStillThere,
+            ...c.done(),
+            hangups: deletesOf(f, "chan-1"),
+            isThere: pbx.held.has("chan-1"),
+          }).toEqual({
+            paired,
+            isStillThere,
+            ...doneTimes(1),
+            admissions,
+            hangups: isStillThere ? 1 : 0,
+            isThere: false,
+          });
+          expect(next.endedAt > next.inbound.timestamp).toBe(true);
+        } finally {
+          f.cleanup();
+        }
+      };
+      await eachWay(run);
+    },
+  );
+
+  it.each(
+    waits.flatMap((wait) =>
+      eitherTime.flatMap((isNamesake) =>
+        askedTimes(wait).map((times) => ({ wait, isNamesake, times })),
+      ),
+    ),
+  )(
+    "serves the next caller, and not the one before him, who got the id while PBX is asked about that one ($wait, same name: $isNamesake, creation times: $times)",
+    async ({ wait, isNamesake, times }) => {
+      const run = async (paired: boolean, isNextTimed: boolean) => {
+        const c = await untilAsked({
+          wait,
+          paired,
+          isNamesake: true,
+          times,
+          sessions: ["session-1", "session-2"],
+        });
+        const { f, pbx, next } = c;
+        try {
+          const last = enteredAt(
+            f.makeInbound("chan-1"),
+            later(next.inbound.timestamp, 100),
+            20,
+          );
+          if (!isNamesake) last.channel.name = `${next.held.name}9`;
+          pbx.held.set("chan-1", last.channel);
+          const { goOn } = await admitLate(c, {
+            ...last,
+            channel: timedOrNot(last.channel, isNextTimed),
+          });
+          c.gate.resolve();
+          await pause();
+          goOn();
+          await c.connect();
+          await pause();
+          expect({
+            paired,
+            isNextTimed,
+            ...c.done(),
+            hangups: deletesOf(f, "chan-1"),
+            isHis: pbx.held.get("chan-1") === last.channel,
+          }).toEqual({
+            paired,
+            isNextTimed,
+            ...doneTimes(2, 1),
+            hangups: 0,
+            isHis: true,
+          });
+        } finally {
+          f.cleanup();
+        }
+      };
+      await eachWay(run);
+    },
+  );
+
+  it.each(
+    waits.flatMap((wait) =>
+      ([asHeld, isBusy] as const).flatMap((answer) =>
+        askedTimes(wait).map((times) => ({
+          wait,
+          answer,
+          can: answer === asHeld ? "answers" : "cannot tell",
+          times,
+        })),
+      ),
+    ),
+  )(
+    "begins one call for a caller whose StasisStart PBX sends again while it is asked ($wait; PBX $can, creation times: $times)",
+    async ({ wait, answer, times }) => {
+      const run = async (paired: boolean, isAgainTimed: boolean) => {
+        const c = await untilAsked({
+          wait,
+          paired,
+          isNamesake: true,
+          times,
+          answer,
+        });
+        const { f, pbx, next } = c;
+        try {
+          const again = {
+            ...next.inbound,
+            channel: timedOrNot(next.held, isAgainTimed),
+          };
+          await f.fireAri(again);
+          c.gate.resolve();
+          await f.waitForCondition(() => c.getAdmissions() === 2);
+          await c.connect();
+          await f.fireAri(again);
+          await pause();
+          expect({
+            paired,
+            isAgainTimed,
+            ...c.done(),
+            hangups: deletesOf(f, "chan-1"),
+            isHis: pbx.held.get("chan-1") === next.held,
+          }).toEqual({
+            paired,
+            isAgainTimed,
+            ...doneTimes(2, 1),
+            hangups: 0,
+            isHis: true,
+          });
+        } finally {
+          f.cleanup();
+        }
+      };
+      await eachWay(run);
+    },
+  );
+
+  it.each(
+    eitherTime.flatMap((isLateTimed) =>
+      (
+        [
+          "his admission is denied",
+          "no media is created for him",
+          "he leaves",
+          "he has no DNIS, and the call of the one before him is cleaned up",
+        ] as const
+      ).map((why) => ({ why, isLateTimed })),
+    ),
+  )(
+    "hangs up a caller whom it does not serve although one who had the id before him takes his place meanwhile ($why, creation time of that one: $isLateTimed)",
+    async ({ why, isLateTimed }) => {
+      const run = async (paired: boolean, isTimed: boolean) => {
+        const pbx = scriptedPbx();
+        const [denied, late, cleanup] = [
+          deferred<void>(),
+          deferred<void>(),
+          deferred<void>(),
+        ];
+        const hasOneBefore = why.startsWith("he has no DNIS");
+        const c = callersInTurn(pbx, {
+          paired,
+          recordingEligible: true,
+          isTimed: false,
+          whileAdmitting: () =>
+            c.getAdmissions() === 2
+              ? late.promise
+              : why === "his admission is denied"
+                ? denied.promise.then(() => {
+                    throw new Error("denied");
+                  })
+                : undefined,
+          handleRequest: (method, { pathname }) =>
+            why === "no media is created for him" &&
+            method === "POST" &&
+            pathname === "/ari/channels/externalMedia"
+              ? denied.promise.then(() => new Response(null, { status: 500 }))
+              : undefined,
+          beforeRemoveChannel: () =>
+            hasOneBefore ? cleanup.promise : undefined,
+        });
+        const { f } = c;
+        const [older, before, he] = [
+          c.callers[0]!,
+          c.callers[1]!,
+          c.callers[2]!,
+        ];
+        older.held.name = `${older.held.name}9`;
+        older.inbound.channel = timedOrNot(older.held, isLateTimed);
+        he.inbound.channel = timedOrNot(he.held, isTimed);
+        try {
+          const gate = deferred<void>();
+          if (hasOneBefore) {
+            await c.start(1);
+            await c.connect();
+            await c.tell(1, "ChannelDestroyed");
+            await c.start(2, true);
+          } else {
+            await c.start(2);
+            if (why === "he leaves") await c.connect();
+            await pause();
+            pbx.script.next.push(once(gate.promise));
+            const asked = pbx.script.reads + 1;
+            denied.resolve();
+            if (why === "he leaves") await c.tell(2);
+            await f.waitForCondition(() => pbx.script.reads === asked);
+          }
+          expect(before.endedAt < he.inbound.timestamp).toBe(true);
+          await f.fireAri(older.inbound);
+          // The creation time tells that he was gone before the destroyed one.
+          if (hasOneBefore && isLateTimed) await pause();
+          else await f.waitForCondition(() => c.getAdmissions() === 2);
+          gate.resolve();
+          cleanup.resolve();
+          await pause();
+          expect({
+            paired,
+            isTimed,
+            hangups: deletesOf(f, "chan-1"),
+            isThere: pbx.held.has("chan-1"),
+          }).toEqual({ paired, isTimed, hangups: 1, isThere: false });
+          late.resolve();
+          await untilOver(f);
+          expect(f.gateway.status).toMatchObject({
+            activeCarrierCalls: 0,
+            pendingCarrierWork: false,
+          });
+          expect(answersOf(f)).toBe(why === "his admission is denied" ? 0 : 1);
+        } finally {
+          f.cleanup();
+        }
+      };
+      await eachWay(run);
+    },
+  );
+
+  /** The Worker shuts its PBX down as in `server.ts`. */
+  const shutDown = (
+    { gateway }: ReturnType<typeof createReusedEmHttpFixture>,
+    ms = 250,
+  ) =>
+    new MediaWorkerServer({
+      voiceRuntimeProductionCapable: true,
+      internalKey: "fixture-worker-key",
+      pbxStatus: () => gateway.status,
+      drainPbx: async (timeoutMs) => {
+        try {
+          return await gateway.drain(timeoutMs, () => false);
+        } finally {
+          gateway.stop();
+        }
+      },
+    }).drain(ms);
+
+  it.each(
+    waits.flatMap((wait) =>
+      (["nobody", "one who had the id before both"] as const).flatMap(
+        (inHisPlace) =>
+          (
+            [
+              "he is there",
+              "he left, but is still there",
+              "PBX gave the id to another one",
+              "no channel has the id",
+              "PBX cannot tell",
+            ] as const
+          ).flatMap((answer) =>
+            eitherTime.map((isRefused) => ({
+              wait,
+              inHisPlace,
+              answer,
+              isRefused,
+            })),
+          ),
+      ),
+    ),
+  )(
+    "shuts down only when a caller of whom PBX was asked is hung up, and nobody else is ($wait; in his place: $inHisPlace; $answer; no DNIS: $isRefused)",
+    async ({ wait, inHisPlace, answer, isRefused }) => {
+      const run = async (paired: boolean, isTimed: boolean) => {
+        const c = await untilAsked({
+          wait,
+          paired,
+          isNamesake: true,
+          times: { first: !isTimed, next: isTimed },
+          sessions: ["session-1", "session-2", "session-3"],
+          answer: answer === "PBX cannot tell" ? isBusy : asHeld,
+          isRefused,
+        });
+        const { f, pbx } = c;
+        try {
+          const late =
+            inHisPlace !== "nobody" &&
+            (await admitLate(c, c.lateStart(true, false)));
+          const admissions = c.getAdmissions();
+          if (answer === "he left, but is still there") await c.tell(1);
+          const other = {
+            ...callerUnder(f, "chan-1").channel,
+            name: "PJSIP/agent-00000001",
+          };
+          if (answer === "PBX gave the id to another one")
+            pbx.held.set("chan-1", other);
+          if (answer === "no channel has the id") pbx.held.delete("chan-1");
+          const { pendingCarrierWork } = f.gateway.status;
+          const down = shutDown(f);
+          await pause();
+          c.gate.resolve();
+          if (late) {
+            await pause();
+            late.goOn();
+          }
+          const { timedOut } = await down;
+          const isThere = answer.includes("there");
+          expect({
+            paired,
+            isTimed,
+            pendingCarrierWork,
+            timedOut,
+            stopped: f.gateway.controller.isStopped,
+            hangups: deletesOf(f, "chan-1"),
+            held: pbx.held.get("chan-1"),
+            ...c.done(),
+          }).toEqual({
+            paired,
+            isTimed,
+            pendingCarrierWork: true,
+            timedOut: false,
+            stopped: true,
+            hangups: isThere || answer === "PBX cannot tell" ? 1 : 0,
+            held:
+              answer === "PBX gave the id to another one" ? other : undefined,
+            ...doneTimes(1),
+            admissions,
+          });
+        } finally {
+          f.cleanup();
+        }
+      };
+      await eachWay(run);
+    },
+  );
+
+  it.each(
+    waits.flatMap((wait) =>
+      (["is served", "has no DNIS", "is refused in a shutdown"] as const).map(
+        (then) => ({ wait, then }),
+      ),
+    ),
+  )(
+    "counts a caller of whom PBX is asked as work at every moment until he $then ($wait)",
+    async ({ wait, then }) => {
+      const run = async (paired: boolean, isTimed: boolean) => {
+        const c = await untilAsked({
+          wait,
+          paired,
+          isNamesake: true,
+          times: { first: !isTimed, next: isTimed },
+          isRefused: then === "has no DNIS",
+        });
+        const { f, pbx } = c;
+        try {
+          if (then === "is refused in a shutdown")
+            f.gateway.controller.beginDrain();
+          const isOver = () =>
+            then === "is served"
+              ? c.done().active === 1
+              : !pbx.held.has("chan-1");
+          const gaps: number[] = [];
+          c.gate.resolve();
+          let steps = 0;
+          for (; !isOver() && steps < 20_000; steps += 1) {
+            if (!f.gateway.controller.hasPendingDrainWork) gaps.push(steps);
+            await (steps % 100 === 99 ? pause() : Promise.resolve());
+          }
+          expect({ paired, isTimed, isOver: isOver(), gaps }).toEqual({
+            paired,
+            isTimed,
+            isOver: true,
+            gaps: [],
+          });
+          if (then === "is served") {
+            expect(f.gateway.controller.hasPendingDrainWork).toBe(true);
+            await c.connect();
+          }
+        } finally {
+          f.cleanup();
+        }
+      };
+      await eachWay(run);
+    },
+  );
+
+  it.each(
+    waits.flatMap((wait) =>
+      (
+        [
+          "it was stopped at once",
+          "PBX answers only after the shutdown had to end",
+        ] as const
+      ).map((when) => ({ wait, when })),
+    ),
+  )(
+    "asks nothing more of PBX for a caller of whom it was asked once the Worker is stopped ($wait; $when)",
+    async ({ wait, when }) => {
+      const run = async (paired: boolean, isTimed: boolean) => {
+        const c = await untilAsked({
+          wait,
+          paired,
+          isNamesake: true,
+          times: { first: !isTimed, next: isTimed },
+        });
+        const { f, pbx, next } = c;
+        try {
+          let timedOut: boolean | undefined;
+          if (when === "it was stopped at once") f.gateway.stop();
+          else ({ timedOut } = await shutDown(f, 40));
+          await pause();
+          const requests = f.requests.length;
+          c.gate.resolve();
+          await pause();
+          expect({
+            timedOut,
+            // It can still have to ask about him, or once more.
+            asked: f.requests
+              .slice(requests)
+              .filter((request) => request !== "GET /ari/channels/chan-1"),
+            isHis: pbx.held.get("chan-1") === next.held,
+            ...c.done(),
+          }).toEqual({
+            timedOut: when === "it was stopped at once" ? undefined : true,
+            asked: [],
+            isHis: true,
+            ...doneTimes(1),
+          });
+        } finally {
+          f.cleanup();
+        }
+      };
+      await eachWay(run);
+    },
+  );
+
+  it("shuts down only when a channel of another trunk is hung up", async () => {
+    const pbx = pbxHolds();
+    const hangup = deferred<void>();
+    const f = createReusedEmHttpFixture({
+      paired: false,
+      ...pbx.options,
+      handleDeleteChannel: async (id) => {
+        await hangup.promise;
+        pbx.held.delete(id);
+        return new Response(null, { status: 204 });
+      },
+    });
+    try {
+      const inbound = f.makeInbound("chan-1");
+      inbound.channel.name = "PJSIP/other-trunk-00000001";
+      pbx.held.set("chan-1", inbound.channel);
+      await f.fireAri(inbound);
+      expect(f.gateway.status.pendingCarrierWork).toBe(true);
+      const down = shutDown(f);
+      await pause();
+      hangup.resolve();
+      expect(await down).toMatchObject({ timedOut: false });
+      expect(pbx.held.size).toBe(0);
+    } finally {
       f.cleanup();
     }
   });

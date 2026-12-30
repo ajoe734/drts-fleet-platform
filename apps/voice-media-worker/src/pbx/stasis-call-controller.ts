@@ -951,10 +951,10 @@ export class StasisCallController extends EventEmitter {
     return false;
   }
 
-  private async trackDrainOperation(run: () => Promise<void>): Promise<void> {
+  private async trackDrainOperation<T>(run: () => Promise<T>): Promise<T> {
     this.pendingDrainOperations++;
     try {
-      await run();
+      return await run();
     } finally {
       this.pendingDrainOperations--;
     }
@@ -1231,35 +1231,66 @@ export class StasisCallController extends EventEmitter {
       // trunk endpoint at all. Fail closed WITHOUT ever calling admission
       // -- there is no trunk/DID fact here worth resolving.
       this.emit("call.rejected", { channelId, reason: "unknown_peer" });
-      await this.hangupRefused(this.startedChannelRef(event));
+      await this.trackDrainOperation(() =>
+        this.hangupRefused(this.startedChannelRef(event)),
+      );
       return;
     }
 
-    const caller = this.startedChannelRef(event);
+    // No call lists him while PBX is asked who has the id. A shutdown waits for
+    // him all the same, up to the step in which one does or he is refused.
+    const begun = await this.trackDrainOperation(() =>
+      this.beginCarrierCall(event, this.startedChannelRef(event)),
+    );
+    await begun?.setup;
+  }
+
+  /** Lists the call of this caller, unless he is refused or ignored. The setup
+   * goes on by itself: it is wrapped so that nobody waits for it here. */
+  private async beginCarrierCall(
+    event: AriStasisStartEnvelope,
+    caller: HeldChannel,
+  ): Promise<{ setup: Promise<void> } | undefined> {
+    const { channelId } = caller;
+    const lastArrival = this.callArrivalSeq;
+    let isAsked = false;
     let isGone = false;
-    let holder = this.calls.get(channelId);
-    if (holder) {
-      // While PBX is asked, one who had the id in between can become the holder.
-      for (
-        let asked: CallState | undefined;
-        holder &&
-        holder !== asked &&
-        this.canClaimIdOfLiveCaller(holder, event);
-        holder = this.calls.get(channelId)
+    // While PBX is asked, the one who has his place can leave it, and another one
+    // of whom PBX told only then can take it.
+    for (let asked: CallState | undefined; ; ) {
+      const holder = this.calls.get(channelId);
+      if (!holder) {
+        // PBX told an end first that can be his. When it created him tells whose.
+        if (
+          isAsked ||
+          !caller.toldEnds?.some((end) => this.isOfAnother(caller, end))
+        )
+          break;
+        isAsked = true;
+        isGone =
+          (await this.whileHeld(caller, () => this.lookUp(caller))) ===
+            "gone" || caller.ended === true;
+      } else if (
+        holder === asked ||
+        !this.canClaimIdOfLiveCaller(holder, event)
       ) {
+        break;
+      } else if (
+        holder.arrivalSeq > lastArrival &&
+        this.hadIdBefore(holder.caller, caller)
+      ) {
+        this.markCallLost(holder);
+        break;
+      } else {
         asked = holder;
         if (!(await this.replacesLostCaller(holder, caller))) {
           this.emit("call.replay_ignored", { channelId });
           return;
         }
+        isAsked = true;
       }
-    } else if (caller.toldEnds?.some((end) => this.isOfAnother(caller, end))) {
-      // PBX told an end first that can be his. When it created him tells whose.
-      isGone =
-        (await this.whileHeld(caller, () => this.lookUp(caller))) === "gone" ||
-        caller.ended === true;
+      if (this.stopped) return;
     }
-    if (this.stopped) return;
     const existing = this.calls.get(channelId);
     let destroyedCarrierToEvict: CallState | undefined;
     if (existing) {
@@ -1296,7 +1327,7 @@ export class StasisCallController extends EventEmitter {
       return;
     }
 
-    this.supersedePendingCarrierRejections(channelId);
+    this.supersedePendingCarrierRejections(caller);
 
     if (this.draining) {
       await this.rejectPreAdmissionCarrierStart(
@@ -1308,7 +1339,6 @@ export class StasisCallController extends EventEmitter {
     }
 
     const dnis = event.args[0];
-    const ani = event.args[1];
     if (!dnis) {
       await this.rejectPreAdmissionCarrierStart(
         caller,
@@ -1347,8 +1377,19 @@ export class StasisCallController extends EventEmitter {
     this.destroyedCarrierChannels.delete(channelId);
     this.calls.set(channelId, call);
     for (const oldCall of this.tearingDownByChannel.get(channelId) ?? []) {
-      oldCall.channelReused = true;
+      if (!this.hadIdBefore(caller, oldCall.caller))
+        oldCall.channelReused = true;
     }
+    return { setup: this.setUpCarrierCall(call, event, priorDestroyedEnd) };
+  }
+
+  private async setUpCarrierCall(
+    call: CallState,
+    event: AriStasisStartEnvelope,
+    priorDestroyedEnd: Promise<void> | undefined,
+  ): Promise<void> {
+    const { channelId, dnis } = call;
+    const ani = event.args[1];
     if (priorDestroyedEnd) {
       await priorDestroyedEnd;
       if (
@@ -3779,11 +3820,11 @@ export class StasisCallController extends EventEmitter {
     return false;
   }
 
-  private supersedePendingCarrierRejections(channelId: string): void {
-    const set = this.pendingCarrierRejections.get(channelId);
+  private supersedePendingCarrierRejections(caller: HeldChannel): void {
+    const set = this.pendingCarrierRejections.get(caller.channelId);
     if (!set) return;
     for (const entry of set) {
-      entry.superseded = true;
+      if (!this.hadIdBefore(caller, entry.refused)) entry.superseded = true;
     }
   }
 
@@ -3806,14 +3847,14 @@ export class StasisCallController extends EventEmitter {
     this.heldChannels.add(refused);
     try {
       await this.beginEvictDestroyedCarrierCall(destroyedCarrierToEvict);
-      if (this.stopped || guard.superseded || this.calls.has(channelId)) {
+      if (this.stopped || guard.superseded || this.isIdTaken(refused)) {
         return;
       }
       this.emit("call.rejected", { channelId, reason });
       await this.trackDrainOperation(() =>
         this.hangupIfPresent(
           refused,
-          () => guard.superseded || this.calls.has(channelId),
+          () => guard.superseded || this.isIdTaken(refused),
         ),
       );
     } finally {
@@ -6078,7 +6119,7 @@ export class StasisCallController extends EventEmitter {
       }
       await this.hangupIfPresent(
         call.caller,
-        () => call.channelReused === true || this.calls.has(call.channelId),
+        () => call.channelReused === true || this.isIdTaken(call.caller),
       );
       await Promise.all([...recordingCleanup, agentCleanup]);
     } finally {
@@ -6455,6 +6496,22 @@ export class StasisCallController extends EventEmitter {
     );
   }
 
+  /** Whether `earlier` entered Stasis before `caller` did, and is another
+   * channel. Two never have one id at a time, so that one is gone. */
+  private hadIdBefore(earlier: HeldChannel, caller: HeldChannel): boolean {
+    return (
+      isEarlier(earlier.startedAt, caller.startedAt) &&
+      !canBeSame(asAnswered(earlier), asAnswered(caller))
+    );
+  }
+
+  /** Whether a call lists somebody who can have got the id of `held` after him.
+   * One who had it before him cannot: PBX told his `StasisStart` too late. */
+  private isIdTaken(held: HeldChannel): boolean {
+    const holder = this.calls.get(held.channelId);
+    return holder !== undefined && !this.hadIdBefore(holder.caller, held);
+  }
+
   /** PBX gives an id away only after its channel ended, but the event that said
    * so can be lost with the ARI socket. So read back who holds the id. If that
    * is no longer the caller of `holder`, its call ends. Returns whether the
@@ -6464,23 +6521,25 @@ export class StasisCallController extends EventEmitter {
     later: HeldChannel,
   ): Promise<boolean> {
     const { channelId } = holder;
+    const isListed = () => this.calls.get(channelId) === holder;
     return this.whileHeld(later, async () => {
-      // Unreadable: keep the call.
-      if ((await this.lookUp(holder.caller)) !== "gone") return false;
+      const isLost = (await this.lookUp(holder.caller)) === "gone";
+      // Unreadable: keep the call, unless it ended meanwhile.
+      if (!isLost && isListed()) return false;
       // Nothing more is done for that call while PBX is asked again.
-      holder.bridgeLegDestroyed = true;
+      if (isLost) holder.bridgeLegDestroyed = true;
       // Unreadable: serve a caller like any other.
       const isThere = (await this.lookUp(later)) !== "gone" && !later.ended;
       if (this.stopped) return isThere;
       if (isThere) {
-        if (this.calls.get(channelId) === holder) this.markCallLost(holder);
+        if (isListed()) this.markCallLost(holder);
         return true;
       }
       this.recordOver(later, "refusedAt");
-      await this.endLostCall(holder);
+      if (isLost) await this.endLostCall(holder);
       // It left Stasis, but PBX may still have it.
       await this.trackDrainOperation(() =>
-        this.hangupIfPresent(later, () => this.calls.has(channelId)),
+        this.hangupIfPresent(later, () => this.isIdTaken(later)),
       );
       return false;
     });
@@ -6514,9 +6573,7 @@ export class StasisCallController extends EventEmitter {
       error,
     });
     await this.trackDrainOperation(() =>
-      this.hangupIfPresent(call.caller, () =>
-        this.calls.has(channelId),
-      ),
+      this.hangupIfPresent(call.caller, () => this.isIdTaken(call.caller)),
     );
   }
 
