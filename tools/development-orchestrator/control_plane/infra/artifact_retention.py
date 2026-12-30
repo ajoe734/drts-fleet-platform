@@ -31,6 +31,10 @@ RETENTION_TARGETS: tuple[tuple[str, str, str, float], ...] = (
     ("worker-results", "*", "worker_result_retention_days", 14.0),
 )
 
+# Seconds before a release prune is killed. It gets less than that for itself:
+# killed halfway, it leaves a release without its lock and no word of the rest.
+RELEASE_PRUNE_TIMEOUT = 300
+
 
 def artifact_retention_settings(config: dict[str, Any]) -> dict[str, Any]:
     supervisor = config.get("supervisor") if isinstance(config.get("supervisor"), dict) else {}
@@ -198,13 +202,15 @@ def prune_stale_releases(config: dict[str, Any], settings: dict[str, Any] | None
                 str(keep),
                 "--min-age-hours",
                 str(min_age_hours),
+                "--time-limit",
+                str(RELEASE_PRUNE_TIMEOUT * 0.9),
                 "--apply",
                 "prune",
             ],
             capture_output=True,
             text=True,
             check=False,
-            timeout=300,
+            timeout=RELEASE_PRUNE_TIMEOUT,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return {"enabled": True, "ok": False, "error": str(exc)[:240]}

@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -16,6 +17,8 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
+
+from control_plane.infra import artifact_retention
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -122,15 +125,16 @@ class ReleaseLifecycleTests(unittest.TestCase):
                             str(releases / name), "HEAD"], check=True)
             stamp = (releases / name).stat().st_mtime - age * 2 * 86400
             os.utime(releases / name, (stamp, stamp))
-        activated = subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root),
-                                    "activate", "--skip-verify", "orchestrator-live"],
-                                   capture_output=True, text=True, check=False)
-        self.assertEqual(activated.returncode, 0, activated.stderr)
+        self._activate(repo, artifact_root, "orchestrator-live")
         return repo, artifact_root
 
     def _prune(self, repo: Path, artifact_root: Path) -> tuple[subprocess.CompletedProcess, dict[str, dict]]:
-        result = subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root),
-                                 "--keep", "1", "--apply", "prune"], capture_output=True, text=True, check=False)
+        """What the command does, without the time a new Python takes to start."""
+        words = [str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root), "--keep", "1", "--apply", "prune"]
+        with (mock.patch.object(sys, "argv", words), mock.patch.object(lifecycle.signal, "signal"),
+              contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err):
+            result = subprocess.CompletedProcess(words, lifecycle.main())
+        result.stdout, result.stderr = out.getvalue(), err.getvalue()
         return result, {item["release"]: item for item in json.loads(result.stdout)["releases"]}
 
     def test_prune_removes_releases_locked_when_they_were_prepared(self) -> None:
@@ -314,13 +318,16 @@ class ReleaseLifecycleTests(unittest.TestCase):
             "repo_root": repo.resolve(), "releases_dir": artifact_root / "releases",
             "manifest": artifact_root / "orchestrator-release.json",
             "audit_log": artifact_root / ".orchestrator" / "release-lifecycle.jsonl",
-            "keep": 1, "min_age_hours": 24, "apply": True, **options})
+            "keep": 1, "min_age_hours": 24, "apply": True, "time_limit": 270, **options})
 
     def _prune_in_process(self, args: argparse.Namespace) -> tuple[int, dict[str, dict]]:
         printed = io.StringIO()
         with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(io.StringIO()):
             code = lifecycle.prune(args)
         return code, {item["release"]: item for item in json.loads(printed.getvalue())["releases"]}
+
+    # For a git shim: does not return while the pass that called it runs, or half a minute.
+    HANG = "for i in $(seq 300); do kill -0 $PPID 2>/dev/null || break; sleep 0.1; done"
 
     def _git_shim(self, tmpdir: str, script: str):
         """A git on PATH that runs `script` first; `$GIT` there is the real one."""
@@ -461,6 +468,89 @@ class ReleaseLifecycleTests(unittest.TestCase):
             for name in names[:-1]:
                 self.assertTrue(entries[f"orchestrator-{name}"]["removed"], name)
 
+    def test_prune_finds_a_process_that_left_the_directory_its_relative_path_starts_from(self) -> None:
+        """Started as `../orchestrator-up/run.py`, it works elsewhere and still reads there."""
+        # Only the name is left to go by, and another run of this test may be at it too.
+        up, bare = f"orchestrator-up{os.getpid()}", f"orchestrator-bare{os.getpid()}"
+        names = (up, bare, "orchestrator-free")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(tmpdir, dict.fromkeys(names, "Reviewed tooling release"))
+            (repo / ".git" / "info" / "exclude").write_text("run.py\n", encoding="utf-8")
+            releases = artifact_root.resolve() / "releases"
+            (releases / up / "run.py").write_text(
+                "import os, pathlib, sys\n"
+                "readme = pathlib.Path(__file__).resolve().parent / 'README'\n"
+                f"os.chdir({str(repo)!r})\n"
+                "for _ in 'ab':\n    print(readme.read_text(), end='', flush=True)\n    sys.stdin.readline()\n",
+                encoding="utf-8")
+            os.utime(releases / up, (time.time() - 6 * 86400,) * 2)
+            quiet = {key: value for key, value in os.environ.items() if key not in ("PWD", "OLDPWD")}
+            reader = subprocess.Popen([sys.executable, f"../{up}/run.py"], cwd=releases / "orchestrator-live",
+                                      env=quiet, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            self.addCleanup(reader.wait)
+            self.addCleanup(reader.kill)
+            # A name alone counts where the shell said which directory it was for.
+            other = self._start([sys.executable, "-c", "import os, time; os.chdir('/'); time.sleep(300)", bare],
+                                cwd=releases, env={**quiet, "PWD": str(releases)})
+            self.assertEqual(reader.stdout.readline(), "release test\n")
+            while os.readlink(f"/proc/{other.pid}/cwd") != "/":
+                time.sleep(0.05)
+
+            result, entries = self._prune(repo, artifact_root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([entries[name]["reason"] for name in (up, bare)], ["in_use", "in_use"])
+            self.assertTrue(entries["orchestrator-free"]["removed"])
+            self.assertEqual(reader.communicate("\n\n", timeout=30)[0], "release test\n")
+            self.assertEqual(reader.returncode, 0)
+
+            self.doCleanups()
+            _, entries = self._prune(repo, artifact_root)
+            self.assertTrue(entries[up]["removed"] and entries[bare]["removed"])
+
+    def test_what_a_process_tells_about_the_release_it_uses(self) -> None:
+        """Mostly by relative paths that lead nowhere from where it is now.
+
+        Written down as /proc has it. A real process would tell the same to
+        every other run of these tests on this host.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            releases = Path(tmpdir).resolve() / "releases"
+            (releases / "orchestrator-a").mkdir(parents=True)
+            (releases / "active").symlink_to("orchestrator-a")
+            (Path(tmpdir) / "other" / "orchestrator-a").mkdir(parents=True)
+            names = re.compile(rb"(?<![\w.-])(?:active|orchestrator\-a)(?![\w.-])")
+
+            def told(argument: str = "", cwd: str = "/", environ: str = "", maps: str = "", opened: str = "/dev/null") -> set[str]:
+                with tempfile.TemporaryDirectory(dir=tmpdir) as process:
+                    for name, text in {"cmdline": f"python3\0{argument}\0", "environ": environ, "maps": maps}.items():
+                        Path(process, name).write_text(text, encoding="utf-8")
+                    Path(process, "fd").mkdir()
+                    for name, target in {"cwd": cwd, "exe": "/usr/bin/python3", "fd/0": opened}.items():
+                        Path(process, name).symlink_to(target)
+                    return lifecycle.entries_named_by(process, os.fsencode(releases), names, {"active"})
+
+            release, pointer = {"orchestrator-a"}, {"active"}
+            for argument, expected in {
+                "../orchestrator-a/run.py": release, "../orchestrator-a": release, "./orchestrator-a/run.py": release,
+                "../../orchestrator-a/run.py": release, "tools/../../orchestrator-a/run.py": release,
+                "../.artifacts/releases/orchestrator-a/run.py": release, "--config=../orchestrator-a/README": release,
+                "../active/run.py": pointer, "tools/../../active": pointer, "releases/active/run.py": pointer,
+                "active/run.py": pointer, "../releases/active": pointer, "--config=../active/README": pointer,
+                f"{releases}/active/run.py": pointer, f"cd {releases}/orchestrator-a && true": release,
+                # Common words, a text about it, and paths of somebody else.
+                "Look at ../orchestrator-a/run.py and active/README": set(), "orchestrator-a": set(),
+                "active": set(), "--state=active,failed": set(), "src/active/view.ts": set(),
+                "/elsewhere/releases/active/run.py": set(), "/elsewhere/releases/orchestrator-a/run.py": set(),
+                f"..{tmpdir}/other/orchestrator-a/run.py": set(),
+            }.items():
+                self.assertEqual(told(argument), expected, argument)
+            for told_otherwise in ({"cwd": f"{releases}/orchestrator-a/tools"}, {"opened": f"{releases}/orchestrator-a/README"},
+                                   {"maps": f"7f00-7f01 r-xp 0 08:01 9 {releases}/orchestrator-a/lib.so\n"},
+                                   {"cwd": f"{releases}/orchestrator-a (deleted)"},  # Removed and made again.
+                                   {"argument": "orchestrator-a", "cwd": str(releases)},
+                                   {"argument": "orchestrator-a", "environ": f"PWD={releases}\0"}):
+                self.assertEqual(told(**told_otherwise), release, told_otherwise)
+
     def test_prune_keeps_a_release_locked_without_a_reason(self) -> None:
         """`git worktree add --lock` states a reason. A bare lock was typed by someone."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -538,6 +628,99 @@ class ReleaseLifecycleTests(unittest.TestCase):
             self.assertEqual(entries["orchestrator-old"]["reason"], "nested_git_worktree")
             self.assertTrue((nested / "README").is_file())
             self.assertEqual(self._locks(repo)["orchestrator-old"], "Reviewed tooling release")
+
+    def test_prune_sees_a_worktree_or_a_pointer_that_came_during_its_last_look(self) -> None:
+        """At the second `git status` of the release, or only once its lock is off."""
+        for when in ("while looking again", "after unlocking"):
+            for what in ("worktree", "pointer"):
+                with self.subTest(when=when, what=what), tempfile.TemporaryDirectory() as tmpdir:
+                    names = ("orchestrator-old", "orchestrator-other")
+                    repo, artifact_root = self._repo_with_old_releases(tmpdir, dict.fromkeys(names, "Reviewed tooling release"))
+                    (repo / ".git" / "info" / "exclude").write_text("scratch/\n", encoding="utf-8")
+                    releases = artifact_root.resolve() / "releases"
+                    old, seen, done = releases / "orchestrator-old", Path(tmpdir) / "seen", Path(tmpdir) / "done"
+                    nested = old / "scratch" / "tree"
+                    nested.parent.mkdir()
+                    os.utime(old, (time.time() - 5 * 86400,) * 2)
+                    arrive = (f"$GIT -C {repo} worktree add -q --detach --lock --reason 'manual preserve' {nested} HEAD "
+                              f">/dev/null 2>&1; echo mine >{nested}/local-only") if what == "worktree" else (
+                              f"ln -s orchestrator-old {releases}/current")
+                    if when == "after unlocking":
+                        script = f"case \"$*\" in *'worktree unlock {old}') $GIT \"$@\"; {arrive}; exit 0;; esac"
+                    else:
+                        script = (f"case \"$*\" in *'{old} status --porcelain') if [ ! -e {seen} ]; then touch {seen}\n"
+                                  f"elif [ ! -e {done} ]; then touch {done}; {arrive}; fi;; esac")
+                    with self._git_shim(tmpdir, script):
+                        result, entries = self._prune(repo, artifact_root)
+
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(entries["orchestrator-old"]["reason"],
+                                     "nested_git_worktree" if what == "worktree" else "retained_by_policy")
+                    self.assertTrue((old / "README").is_file())
+                    self.assertEqual(self._locks(repo)["orchestrator-old"], "Reviewed tooling release")
+                    if what == "worktree":
+                        self.assertEqual((nested / "local-only").read_text(encoding="utf-8"), "mine\n")
+                        self.assertEqual(self._locks(repo)["tree"], "manual preserve")
+                    else:
+                        self.assertTrue((releases / "current" / "README").is_file())
+                    self.assertTrue(entries["orchestrator-other"]["removed"])
+
+    def test_prune_does_not_go_on_without_the_list_of_worktrees(self) -> None:
+        """An empty list would say that nothing is nested in the release."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(
+                tmpdir, {"orchestrator-old": "Reviewed tooling release", "orchestrator-other": None})
+            old, unlocked = artifact_root.resolve() / "releases" / "orchestrator-old", Path(tmpdir) / "unlocked"
+            script = (f"case \"$*\" in *'worktree unlock {old}') touch {unlocked};;\n"
+                      f"*'worktree list --porcelain') if [ -e {unlocked} ]; then rm {unlocked}; echo broken >&2; exit 128; fi;; esac")
+            with self._git_shim(tmpdir, script):
+                result, entries = self._prune(repo, artifact_root)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("broken", entries["orchestrator-old"]["error"])
+            self.assertTrue((old / "README").is_file())
+            self.assertEqual(self._locks(repo)["orchestrator-old"], "Reviewed tooling release")
+            self.assertTrue(entries["orchestrator-other"]["removed"])
+
+            with self._git_shim(str(Path(tmpdir) / "bin"), "echo broken >&2; exit 128"):
+                result = subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root),
+                                         "--keep", "1", "--apply", "prune"], capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertRegex(result.stderr, "^ERROR: nothing was removed: .*broken")
+
+    @unittest.skipIf(os.geteuid() == 0, "root can delete from a read-only directory")
+    def test_a_release_whose_registration_cannot_be_deleted_is_left_whole_and_locked(self) -> None:
+        """Git deletes the files first and its own entry for the worktree after them."""
+        for label in ("logs of one", "all registrations"):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmpdir:
+                names = ("orchestrator-stuck", "orchestrator-old")
+                repo, artifact_root = self._repo_with_old_releases(tmpdir, dict.fromkeys(names, "Reviewed tooling release"))
+                stuck = artifact_root / "releases" / "orchestrator-stuck"
+                entry = Path(subprocess.run(["git", "-C", str(stuck), "rev-parse", "--absolute-git-dir"],
+                                            capture_output=True, text=True, check=True).stdout.strip())
+                blocked, kept = (entry / "logs", names[:1]) if label == "logs of one" else (entry.parent, names)
+                blocked.chmod(0o555)
+                self.addCleanup(lambda path=blocked: path.exists() and path.chmod(0o755))
+                heads = {name: self._head(artifact_root, name) for name in kept}
+                result, entries = self._prune(repo, artifact_root)
+
+                self.assertEqual(result.returncode, 1)
+                for name in kept:
+                    self.assertFalse(entries[name]["removed"])
+                    self.assertIn(f"no permission to delete from {blocked}", entries[name]["error"])
+                    self.assertTrue((artifact_root / "releases" / name / "README").is_file())
+                    self.assertEqual(self._head(artifact_root, name), heads[name])
+                    self.assertEqual(self._locks(repo)[name], "Reviewed tooling release")
+                self.assertEqual(entries["orchestrator-old"]["removed"], label == "logs of one")
+
+                blocked.chmod(0o755)
+                result, entries = self._prune(repo, artifact_root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(entries["orchestrator-stuck"]["removed"])
+                self.assertNotIn("orchestrator-stuck", self._locks(repo))
+
+    def _head(self, artifact_root: Path, name: str) -> str:
+        return subprocess.run(["git", "-C", str(artifact_root / "releases" / name), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, check=True).stdout.strip()
 
     @unittest.skipIf(os.geteuid() == 0, "root can delete from a read-only directory")
     def test_a_release_that_cannot_be_deleted_whole_is_left_whole_and_locked(self) -> None:
@@ -682,6 +865,160 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 last = json.loads(args.audit_log.read_text(encoding="utf-8").splitlines()[-1])
                 self.assertEqual(last["mode"], "apply")
                 self.assertEqual({item["release"]: item for item in last["releases"]}, entries)
+
+    def test_a_git_that_hangs_costs_its_own_release_only(self) -> None:
+        """The caller kills a pass that takes too long, and with it whoever would lock again."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(
+                tmpdir, dict.fromkeys(("orchestrator-stuck", "orchestrator-old"), "Reviewed tooling release"))
+            config = {"paths": {"state_file": str(repo / ".orchestrator" / "state.json")}}
+            with (self._git_shim(tmpdir, f"case \"$*\" in *'worktree remove'*orchestrator-stuck) {self.HANG}; exit 128;; esac"),
+                  mock.patch.object(artifact_retention, "RELEASE_PRUNE_TIMEOUT", 20)):
+                outcome = artifact_retention.prune_stale_releases(config, {"release_keep": 1})
+
+            self.assertFalse(outcome["ok"])
+            self.assertRegex(outcome["error"], "orchestrator-stuck: git worktree remove timed out after 4 seconds")
+            self.assertEqual(outcome["releases"], ["orchestrator-old"])
+            self.assertFalse((artifact_root / "releases" / "orchestrator-old").exists())
+            self.assertTrue((artifact_root / "releases" / "orchestrator-stuck" / "README").is_file())
+            self.assertEqual(self._locks(repo)["orchestrator-stuck"], "Reviewed tooling release")
+            last = json.loads((artifact_root / ".orchestrator" / "release-lifecycle.jsonl").read_text(
+                encoding="utf-8").splitlines()[-1])
+            self.assertEqual({item["release"]: item.get("removed") for item in last["releases"]},
+                             {"orchestrator-live": None, "orchestrator-stuck": False, "orchestrator-old": True})
+
+    def test_a_git_that_hangs_after_doing_its_work_is_reported_as_it_left_things(self) -> None:
+        real_command = lifecycle.worktree_command
+        for hanging in ("unlock", "remove"):
+            with self.subTest(hanging), tempfile.TemporaryDirectory() as tmpdir:
+                repo, artifact_root = self._repo_with_old_releases(tmpdir, {"orchestrator-stuck": "Reviewed tooling release"})
+
+                def command(root, *words, seconds):
+                    self.assertLessEqual(seconds, 270 / 5)
+                    return real_command(root, *words, seconds=1 if words[0] == hanging else seconds)
+
+                with (self._git_shim(tmpdir, f"case \"$*\" in *'worktree {hanging}'*) $GIT \"$@\"; {self.HANG}; exit 128;; esac"),
+                      mock.patch.object(lifecycle, "worktree_command", side_effect=command)):
+                    code, entries = self._prune_in_process(self._in_process(repo, artifact_root))
+                self.assertEqual(code, 1)
+                self.assertIn("timed out", entries["orchestrator-stuck"]["error"])
+                self.assertNotIn("lock not restored", entries["orchestrator-stuck"]["error"])
+                gone = hanging == "remove"
+                self.assertEqual(entries["orchestrator-stuck"]["removed"], gone)
+                self.assertNotEqual((artifact_root / "releases" / "orchestrator-stuck" / "README").exists(), gone)
+                self.assertEqual(self._locks(repo).get("orchestrator-stuck"), None if gone else "Reviewed tooling release")
+
+    def test_the_time_limit_leaves_enough_to_lock_again_whatever_hangs(self) -> None:
+        with mock.patch.object(lifecycle.time, "monotonic", return_value=100.0) as clock:
+            limit = lifecycle.TimeLimit(270)
+            while limit.allows_a_removal():  # The last one starts as late as it can.
+                clock.return_value += 0.1
+            while limit.call() > 0:
+                clock.return_value += limit.call()
+            for _ in range(3):  # As in `put_lock_back`, with every git at its limit.
+                clock.return_value += 0.5 + limit.closing_call()
+                clock.return_value += limit.closing_call()
+            self.assertLess(clock.return_value - 100, 270)
+
+    def test_prune_starts_no_removal_it_may_have_to_break_off(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(
+                tmpdir, dict.fromkeys(("orchestrator-first", "orchestrator-second"), "Reviewed tooling release"))
+            args = self._in_process(repo, artifact_root)
+            real_command, late = lifecycle.worktree_command, []
+
+            def command(root, *words, **options):
+                if words[0] == "remove" and not late:
+                    late.append(words)
+                    args.clock.work_ends = time.monotonic() + args.clock.share - 1
+                return real_command(root, *words, **options)
+
+            with mock.patch.object(lifecycle, "worktree_command", side_effect=command):
+                code, entries = self._prune_in_process(args)
+            self.assertEqual(code, 1)
+            self.assertTrue(entries["orchestrator-first"]["removed"])
+            self.assertFalse(entries["orchestrator-second"]["removed"])
+            self.assertIn("no time left", entries["orchestrator-second"]["error"])
+            self.assertEqual(self._locks(repo)["orchestrator-second"], "Reviewed tooling release")
+            self.assertTrue(self._prune_in_process(args)[1]["orchestrator-second"]["removed"])
+
+    def test_a_pass_that_is_told_to_stop_locks_the_release_again(self) -> None:
+        """Restarting the supervisor ends whatever it runs, and a restart follows every activation."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(
+                tmpdir, dict.fromkeys(("orchestrator-stuck", "orchestrator-old"), "Reviewed tooling release"))
+            begun = Path(tmpdir) / "begun"
+            with self._git_shim(tmpdir, f"case \"$*\" in *'worktree remove'*) touch {begun}; {self.HANG}; exit 128;; esac"):
+                process = self._start([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root),
+                                       "--keep", "1", "--apply", "prune"])
+                for _ in range(300):
+                    if begun.exists():
+                        break
+                    time.sleep(0.1)
+                self.assertIsNone(self._locks(repo)["orchestrator-stuck"])
+                process.terminate()
+                self.assertEqual(process.wait(timeout=30), 143)
+            for name in ("orchestrator-stuck", "orchestrator-old"):
+                self.assertEqual(self._locks(repo)[name], "Reviewed tooling release")
+                self.assertTrue((artifact_root / "releases" / name / "README").is_file())
+            last = json.loads((artifact_root / ".orchestrator" / "release-lifecycle.jsonl").read_text(
+                encoding="utf-8").splitlines()[-1])
+            self.assertEqual(last["mode"], "apply")
+            errors = {item["release"]: item["error"] for item in last["releases"] if "error" in item}
+            self.assertEqual(errors, {"orchestrator-stuck": "SystemExit: 143"})
+
+    def test_activation_compares_what_changed_files_hold(self) -> None:
+        """A file that already differed from its commit looks the same to `git status`."""
+        def write(name: str, text: str):
+            return lambda release: (release / name).write_text(text, encoding="utf-8")
+
+        stub = "tools/development-orchestrator/test_stub.py"
+        # What was there to verify, and what became of it while activation waited.
+        cases = {
+            "tracked": (write("README", "v1\n"), write("README", "v2\n"), False),
+            "back to the commit": (write("README", "v1\n"), write("README", "base\n"), False),
+            "mode": (write("README", "v1\n"), lambda release: (release / "README").chmod(0o755), False),
+            "untracked": (write(os.fsdecode(b"\xe9xtra"), "v1\n"), write(os.fsdecode(b"\xe9xtra"), "v2\n"), False),
+            "renamed": (lambda release: subprocess.run(["git", "-C", str(release), "mv", "README", "READ"], check=True),
+                        write("READ", "v2\n"), False),
+            "link": (lambda release: (release / "link").symlink_to("README"),
+                     lambda release: ((release / "link").unlink(), (release / "link").symlink_to("tools")), False),
+            "repository inside": (lambda release: subprocess.run(["git", "init", "-q", str(release / "inner")], check=True)
+                                  and write("inner/file", "v1\n")(release), write("inner/file", "v2\n"), False),
+            "new": (lambda release: None, write("extra", "v1\n"), False),
+            "ignored tooling": (lambda release: None, write(stub, "raise SystemExit('not this one')\n"), False),
+            "same": (write("README", "v1\n"), write("README", "v1\n"), True),
+            "same repository inside": (lambda release: subprocess.run(["git", "init", "-q", str(release / "inner")], check=True),
+                                       write("inner/.git/description", "of no matter\n"), True),
+            # The tests write these two themselves.
+            "ignored elsewhere": (lambda release: None, write("ai-status.json", "{}\n"), True),
+            "bytecode": (lambda release: None, lambda release: next(
+                (release / "tools").rglob("*.pyc")).write_bytes(b"new"), True),
+        }
+        for label, (prepare, change, selected) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmpdir:
+                repo, artifact_root = self._repo_with_release(tmpdir, "orchestrator-old")
+                (repo / ".git" / "info" / "exclude").write_text("tools/\nai-status.json\n", encoding="utf-8")
+                args = self._in_process(repo, artifact_root, release="orchestrator-old",
+                                        skip_verify=False, integration_ref="dev")
+                subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--detach",
+                                str(args.releases_dir / "orchestrator-live"), "HEAD"], check=True)
+                self._activate(repo, artifact_root, "orchestrator-live")
+                before = args.manifest.read_bytes(), args.audit_log.read_bytes()
+                release = args.releases_dir / "orchestrator-old"
+                prepare(release)
+                with (mock.patch.object(lifecycle.fcntl, "flock", side_effect=lambda *_: change(release)),
+                      contextlib.redirect_stdout(io.StringIO()) as printed):
+                    if selected:
+                        self.assertEqual(lifecycle.activate(args), 0)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "changed before it could be selected"):
+                            lifecycle.activate(args)
+                self.assertIn("verified orchestrator-old: Ran 1 test", printed.getvalue())
+                self.assertEqual((args.releases_dir / "active").resolve().name,
+                                 "orchestrator-old" if selected else "orchestrator-live")
+                if not selected:
+                    self.assertEqual((args.manifest.read_bytes(), args.audit_log.read_bytes()), before)
 
     def _repo_with_release(self, tmpdir: str, name: str, *, on_integration_branch: bool = True,
                            tests_pass: bool = True) -> tuple[Path, Path]:

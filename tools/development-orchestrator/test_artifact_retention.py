@@ -178,6 +178,15 @@ class ArtifactRetentionTests(unittest.TestCase):
         self.assertEqual(result["removed"], 1)
         self.assertIn("refused", result["error"])
 
+    def test_release_prune_is_told_to_finish_before_it_is_killed(self) -> None:
+        """Killed halfway, it leaves the release it was at without its lock."""
+        with mock.patch.object(artifact_retention.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, stdout="{}", stderr="")) as run:
+            artifact_retention.prune_stale_releases(self.config)
+        command = run.call_args.args[0]
+        own_limit = float(command[command.index("--time-limit") + 1])
+        self.assertLessEqual(own_limit, run.call_args.kwargs["timeout"] - 20)
+
     def test_release_prune_can_be_switched_off(self) -> None:
         self.assertFalse(
             artifact_retention.prune_stale_releases(self.config, {"prune_releases": False})["enabled"]
