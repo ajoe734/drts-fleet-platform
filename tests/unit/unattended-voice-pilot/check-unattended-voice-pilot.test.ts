@@ -366,6 +366,8 @@ describe("UV-EXEC-029-PILOT-RUNNER: focused validators", () => {
 
 type RequiredKey =
   | "pilot_operational_authorization"
+  | "dev_deploy_run_url"
+  | "operational_acceptance_run_url"
   | "all_applicable_ac_evidence"
   | "human_exception_rate_full_cohort"
   | "language_route_model_profile_signoff";
@@ -417,12 +419,95 @@ const perLanguage = (zh: [unknown, unknown], en: [unknown, unknown]) => (evidenc
   };
 };
 
+const allExceptions = (zh: number, en: number) => (evidence: any) => {
+  perLanguage([zh, zh], [en, en])(evidence);
+  evidence.cohort.total_incoming_calls = zh + en;
+  evidence.cohort.human_exception_count = zh + en;
+  evidence.cohort.human_exception_rate = 1;
+};
+
+const RUN_URL_FIELDS = [
+  { field: "dev_deploy", failure: "DEV_DEPLOY_RUN_URL_MISSING" },
+  { field: "operational_acceptance", failure: "OPERATIONAL_ACCEPTANCE_RUN_URL_MISSING" },
+] as const;
+
+const INVALID_RUN_URLS = [
+  "https://",
+  "http:// ",
+  "https://?job=1",
+  "http://:8080/run",
+  "https:///ci.example/run",
+  "https://\\ci.example/run",
+  "https://ci.example\\run",
+  "https://ci.example/run 1",
+  "https://ci.example/run ",
+  "https://ci.\nexample/run",
+  "https://ci.example/\tjob",
+  "https://ci.example/\u0000",
+  "https://ci.example/\u007f",
+  "https://ci.example:/run",
+  "https://ci.example:x/run",
+  "https://ci.example:65536/run",
+  "ftp://ci.example/run",
+];
+
 const COHORT: RequiredKey[] = ["human_exception_rate_full_cohort"];
 const AC: RequiredKey[] = ["all_applicable_ac_evidence"];
 const SIGNOFF: RequiredKey[] = ["language_route_model_profile_signoff"];
 const AUTHORIZATION: RequiredKey[] = ["pilot_operational_authorization"];
 
 const COUNTEREXAMPLES: Counterexample[] = [
+  {
+    name: "a negative rate within rounding tolerance of 0/100",
+    baseline: withoutExceptions,
+    change: (e) => (e.cohort.human_exception_rate = -0.004),
+    failures: ["COHORT_HUMAN_EXCEPTION_RATE_NOT_FULL_COHORT:expected=0.0000:reported=-0.004"],
+    failedKeys: COHORT,
+  },
+  {
+    name: "a rate above one within rounding tolerance of 100/100",
+    baseline: allExceptions(60, 40),
+    change: (e) => (e.cohort.human_exception_rate = 1.004),
+    failures: ["COHORT_HUMAN_EXCEPTION_RATE_NOT_FULL_COHORT:expected=1.0000:reported=1.004"],
+    failedKeys: COHORT,
+  },
+  {
+    name: "the rate for zh-TW alone (3/60) instead of both languages (4/100)",
+    change: (e) => (e.cohort.human_exception_rate = 0.05),
+    failures: ["COHORT_HUMAN_EXCEPTION_RATE_NOT_FULL_COHORT:expected=0.0400:reported=0.05"],
+    failedKeys: COHORT,
+  },
+  {
+    name: "a fractional incoming call total",
+    change: (e) => (e.cohort.total_incoming_calls = 100.1),
+    failures: ["COHORT_TOTAL_INVALID"],
+    failedKeys: COHORT,
+  },
+  {
+    name: "an unsafe incoming call total even when both language counts are safe",
+    baseline: withoutExceptions,
+    change: (e) => {
+      perLanguage([Number.MAX_SAFE_INTEGER, 0], [2, 0])(e);
+      // MAX_SAFE_INTEGER + 2 rounds down to the same number as MAX_SAFE_INTEGER + 1.
+      e.cohort.total_incoming_calls = 2 ** 53;
+    },
+    failures: ["COHORT_TOTAL_INVALID"],
+    failedKeys: COHORT,
+  },
+  ...[4.1, 2 ** 53].map((count): Counterexample => ({
+    name: `an invalid human exception count of ${count}`,
+    change: (e) => (e.cohort.human_exception_count = count),
+    failures: ["COHORT_HUMAN_EXCEPTION_COUNT_INVALID"],
+    failedKeys: COHORT,
+  })),
+  ...RUN_URL_FIELDS.flatMap(({ field, failure }) =>
+    INVALID_RUN_URLS.map((url): Counterexample => ({
+      name: `${field}.run_url = ${JSON.stringify(url)}`,
+      change: (e) => (e[field].run_url = url),
+      failures: [failure],
+      failedKeys: [`${field}_run_url`],
+    })),
+  ),
   {
     name: "a language without human_exceptions",
     baseline: withoutExceptions,
@@ -701,6 +786,37 @@ describe("UV-EXEC-029-DEV: single-field counterexamples through both entry point
 
   const failedKeysOf = (report: any) =>
     Object.keys(report.required_acceptance).filter((key) => !report.required_acceptance[key]);
+
+  it.each([
+    { name: "exactly 0/100", prepare: withoutExceptions },
+    { name: "exactly 100/100", prepare: allExceptions(60, 40) },
+    { name: "the largest safe call and exception totals", prepare: allExceptions(Number.MAX_SAFE_INTEGER - 2, 2) },
+    {
+      name: "4/90 rounded to 0.04 across both languages",
+      prepare: (e: any) => {
+        e.cohort.per_language["en-mixed"].total = 30;
+        e.cohort.total_incoming_calls = 90;
+      },
+    },
+    {
+      name: "HTTP and HTTPS run URLs with ports, IPv6, encoded spaces, query and fragment",
+      prepare: (e: any) => {
+        e.dev_deploy.run_url = "http://[::1]:8080/run/1";
+        e.operational_acceptance.run_url = "https://other.example:443/run%201?job=2#log";
+      },
+    },
+  ])("accepts $name through both entry points", ({ prepare }) => {
+    const evidence = buildCohortEvidence();
+    prepare(evidence);
+    const cli = runCli(evidence);
+    expect(cli.status).toBe(0);
+    expect(cli.stdout).toContain(PASS_LINE);
+    for (const result of [runGate(evidence), cli.output]) {
+      expect(result.ok).toBe(true);
+      expect(result.failures).toEqual([]);
+      expect(failedKeysOf(result.report)).toEqual([]);
+    }
+  });
 
   it.each(COUNTEREXAMPLES)("rejects $name", ({ baseline, change, failures, failedKeys }) => {
     const evidence = buildCohortEvidence();
