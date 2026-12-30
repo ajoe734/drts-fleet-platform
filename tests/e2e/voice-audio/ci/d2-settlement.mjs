@@ -209,8 +209,10 @@ const chargeShape = shape({
 // or malformed field cannot offset a charge, nor prove a zero settlement.
 const amount = (value) =>
   Number.isSafeInteger(value) && value > 0 ? value : 0;
-const sumRows = (rows, cost) =>
-  Array.isArray(rows) ? rows.reduce((sum, row) => sum + cost(row), 0) : 0;
+function sumRows(rows, cost) {
+  if (!Array.isArray(rows)) return 0;
+  return Array.prototype.reduce.call(rows, (sum, row) => sum + cost(row), 0);
+}
 
 function caseCost(row) {
   return (
@@ -293,6 +295,7 @@ function readReceipt(reference, bytes) {
 // The cost source pins the bytes independently. Only a canonical, fully
 // bound bill can settle, even if its amount was already visible.
 function checkBill(control, bytes, bill) {
+  need(bill);
   const { cases, billedUsdMicros } = bill;
   nat(billedUsdMicros, "billed");
   const expected = {
@@ -344,6 +347,13 @@ function readCosts(control, evidence) {
   return { bill, total, reported };
 }
 
+function readReservation(control) {
+  const row = reservation(control);
+  positive(row.reservedUsdMicros, "hold");
+  verifyArtifactBytes(control.budgetReservation, manifestBytes(row));
+  return row.reservedUsdMicros;
+}
+
 /**
  * Compare private, independently obtained snapshots after teardown. This
  * function never writes a ledger, generates a pin, or releases a reservation.
@@ -357,23 +367,21 @@ export async function verifyD2Settlement(control, evidence, pin) {
     locked ?? control,
     snapshot ?? evidence,
   );
+  const reserved = reading(() => readReservation(locked ?? control));
+  const approved = reading(() =>
+    preflightApprovedD2(locked.request, locked.preflight),
+  );
+  const authorized = approved?.ok ? approved.holdUsdMicros : null;
+  // Disagreement must neither release a larger hold nor raise a lower cap.
+  const hold =
+    Math.max(reserved ?? 0, authorized ?? 0) || policy.perRunUsdMicros;
+  const ceiling = Math.min(
+    reserved ?? policy.perRunUsdMicros,
+    authorized ?? policy.perRunUsdMicros,
+  );
   let originalConclusion = null;
-  let hold = policy.perRunUsdMicros;
   let reason = "invalid_control";
   try {
-    const approved = preflightApprovedD2(locked.request, locked.preflight);
-    if (approved.ok) hold = approved.holdUsdMicros;
-    else if (
-      reading(() => {
-        positive(locked.holdUsdMicros, "hold");
-        verifyArtifactBytes(
-          locked.budgetReservation,
-          manifestBytes(reservation(locked)),
-        );
-        return true;
-      })
-    )
-      hold = locked.holdUsdMicros;
     const { uploadControl } = locked;
     conclusion(uploadControl.conclusion, "conclusion");
     originalConclusion = uploadControl.conclusion;
@@ -459,13 +467,13 @@ export async function verifyD2Settlement(control, evidence, pin) {
   } catch {
     // Never propagate arbitrary fields, identifiers or diagnostic text.
   }
-  const budgetExceeded = reported > hold;
+  const budgetExceeded = reported > ceiling;
   if (budgetExceeded) reason = "budget_exceeded";
   return Object.freeze({
     settlementVerified: reason === null,
     reason,
     originalConclusion,
-    accountedUsdMicros: reason === null ? reported : Math.max(hold, reported),
+    accountedUsdMicros: reason === null ? total : Math.max(hold, reported),
     budgetExceeded,
     liveAuthorized: false,
     livePasses: 0,

@@ -925,6 +925,17 @@ test("a cancelled partial batch retains observed usage before billing arrives", 
   await refused(f, "budget_exceeded", 4_500_000);
 });
 
+test("partial usage is summed across cases without subtracting an invalid entry", async () => {
+  const f = await fixture("cancelled", { cost: 2_500_000, mixed: true });
+  delete f.evidence.costBytes;
+  const { cases } = f.evidence.source.bundle;
+  cases[1].execution = { observed: { usage: { billedUsdMicros: 2_000_000 } } };
+  cases.push({
+    execution: { observed: { usage: { billedUsdMicros: -500_000 } } },
+  });
+  await refused(f, "budget_exceeded", 4_500_000);
+});
+
 test("a missing hold, invalid conclusion or uncloneable pin cannot mask an overrun", async () => {
   const original = await fixture("cancelled", { cost: 6_500_000 });
   for (const change of [
@@ -978,6 +989,23 @@ test("failed approval or cloning cannot lower the reservation or conceal excess 
   delete missing.control.preflight;
   missing.control.holdUsdMicros = 1;
   await refused(missing, "invalid_control", policy.perRunUsdMicros);
+});
+
+test("conflicting reservation and approval retain the larger hold and enforce the lower limit", async () => {
+  const f = await fixture("failure", { cost: hold + 1 });
+  const { version, taskId, runId, attempt, candidateSha } = f.evidence.record;
+  f.control.holdUsdMicros = 4_500_000;
+  f.control.budgetReservation = stage(
+    manifestBytes({
+      version,
+      taskId,
+      runId,
+      attempt,
+      candidateSha,
+      reservedUsdMicros: 4_500_000,
+    }),
+  );
+  await refused(f, "budget_exceeded", 4_500_000);
 });
 
 test("cleanup, publication, all staged bytes and the exact envelope are mandatory", async () => {
