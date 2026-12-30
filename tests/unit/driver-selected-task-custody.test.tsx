@@ -205,6 +205,13 @@ function createHarness(
   onTripTiming: "immediate" | "delayed" = "immediate",
 ) {
   let records = structuredClone(initial);
+  let reassignedOrderId: string | undefined;
+  const readOrder = (record: DriverTaskRecord) => {
+    const current = order(record);
+    // A's task is cancelled while the order is still assigned to B.
+    if (record.orderId === reassignedOrderId) current.status = "assigned";
+    return current;
+  };
   let routeParams: { taskId?: string } = requestedTaskId
     ? { taskId: requestedTaskId }
     : {};
@@ -243,13 +250,15 @@ function createHarness(
           { status, headers: { "Content-Type": "application/json" } },
         );
       if (pathname === "/api/driver/tasks") {
+        // A delayed response can already contain the pre-reassignment list.
+        const snapshot = response({ items: records });
         const hold = nextListHold;
         nextListHold = null;
         if (hold) {
           hold.started();
           await hold.wait;
         }
-        return failList ? response(null, 503) : response({ items: records });
+        return failList ? response(null, 503) : snapshot;
       }
       if (pathname === "/api/driver/task-views")
         return response({ items: records.map(view) });
@@ -260,17 +269,17 @@ function createHarness(
         const selected = records.find(
           (row) => row.taskId === decodeURIComponent(detail[1]!),
         );
-        return selected ? response(order(selected)) : response(null, 404);
+        return selected ? response(readOrder(selected)) : response(null, 404);
       }
       const orderDetail = pathname.match(/^\/api\/orders\/(.+)$/);
       if (orderDetail) {
         const selected = records.find(
           (row) => row.orderId === decodeURIComponent(orderDetail[1]!),
         );
-        return selected ? response(order(selected)) : response(null, 404);
+        return selected ? response(readOrder(selected)) : response(null, 404);
       }
       const action = pathname.match(
-        /^\/api\/driver\/tasks\/([^/]+)\/(arrived_pickup|start|complete)$/,
+        /^\/api\/driver\/tasks\/([^/]+)\/(accept|arrived_pickup|start|complete)$/,
       );
       if (method === "POST" && action) {
         const selected = records.find(
@@ -278,11 +287,15 @@ function createHarness(
         );
         if (!selected) return response(null, 404);
         selected.status =
-          action[2] === "start"
-            ? "on_trip"
-            : action[2] === "complete"
-              ? "completed"
-              : "arrived_pickup";
+          action[2] === "accept"
+            ? "accepted"
+            : action[2] === "start"
+              ? "on_trip"
+              : action[2] === "complete"
+                ? "completed"
+                : "arrived_pickup";
+        if (selected.status === "accepted")
+          selected.acceptedAt = body.acceptedAt;
         if (selected.status === "on_trip") selected.startedAt = body.startedAt;
         return response(selected);
       }
@@ -447,6 +460,12 @@ function createHarness(
     reorder: () => {
       records = [...records].reverse();
     },
+    reassign: (taskId: string) => {
+      const selected = records.find((record) => record.taskId === taskId);
+      if (!selected) throw new Error("Unknown task");
+      reassignedOrderId = selected.orderId;
+      selected.status = "cancelled";
+    },
     failList: () => {
       failList = true;
     },
@@ -561,6 +580,43 @@ describe("Driver selected task custody through normal screens and SDK", () => {
       ).toBe(true);
     },
   );
+
+  it("observes reassignment on the original trip after a slow acceptance readback without a refresh click", async () => {
+    const offered = task("original", "pending_acceptance");
+    offered.acceptedAt = null;
+    const h = createHarness([offered, task("other", "completed")], "original");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      render(<h.Trip />);
+      await expectSelectedTask("original");
+      const held = h.holdNextList();
+      fireEvent.click(screen.getByRole("button", { name: "接受任務" }));
+      await act(async () => held.started);
+      h.reassign("original");
+      h.reorder();
+      const refresh = () =>
+        screen.getByRole<HTMLButtonElement>("button", { name: "重新整理" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(16_000);
+      });
+      expect(refresh().disabled).toBe(true);
+      await act(async () => held.release());
+      await screen.findByRole("button", { name: "前往接送點" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_000);
+      });
+      await screen.findAllByText("任務已取消");
+      await expectSelectedTask("original");
+      expect(shownTrip("other")).toBeNull();
+      expect(screen.queryByRole("button", { name: "接受任務" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "前往接送點" })).toBeNull();
+      expect(
+        h.requests.filter((r) => r.method === "POST").map((r) => r.pathname),
+      ).toEqual(["/api/driver/tasks/original/accept"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("preserves the existing first-task entry when no taskId is supplied", async () => {
     const h = createHarness([
