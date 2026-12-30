@@ -81,6 +81,10 @@ def run(directory, caller, role="single"):
         account.create(config)
         call = Call(account)
         port = OneClipPort(clip, STANDBY_HZ if role == "standby" else RETURN_HZ)
+        if role in ("primary", "standby"):
+            # One continuous caller turn. Silence followed by a new speech
+            # onset correctly cancels the reply in NativeVoiceRoute.
+            port.first.extend([tone(FIRST_HZ)] * (CALL_SECONDS * 50))
         options = pj.CallOpParam(True)
         options.opt.audioCount = 1
         options.opt.videoCount = options.opt.textCount = 0
@@ -111,7 +115,9 @@ def run(directory, caller, role="single"):
             order = command() or ("abort" if time.monotonic() > deadline else None)
             if order == "overlap" and role in ("primary", "standby"):
                 hz = 700 if role == "primary" else 800
+                port.first.clear()
                 port.first.extend([tone(hz)] * 25)
+                port.first.extend([tone(FIRST_HZ)] * (CALL_SECONDS * 50))
                 order = None
             if order == "say-after-ack":
                 # The initial 450 Hz clip ends while AI still owns the call.
