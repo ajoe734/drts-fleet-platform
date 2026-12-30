@@ -3775,9 +3775,8 @@ export default function TripScreen() {
         });
       }
       setOwnedRejectionOpen(false);
+      Alert.alert(driverMessage("m1144"), driverMessage("m0565"));
       await loadTrip(false);
-      if (isCurrentAction())
-        Alert.alert(driverMessage("m1144"), driverMessage("m0565"));
     } catch (actionError) {
       submission.endWrite();
       if (getDriverIdentityIssue()) {
