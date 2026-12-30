@@ -1,5 +1,7 @@
 # VCS-CLEANUP-001：53 項盤點逐項處置確認與全 repo reference 證據
 
+> **後續複驗（ChatGPT，2026-12-09 R03）：**[R03](../04-uat/voice-llm-redesign-progress-reverification-20261209-r03.md#8-清理與候選整併是否符合重用可用功能維持單一入口)承認本清理清單、具名舊分類器移除與F2交付，同時指出正式caller仍有待整合的語意。第6節所記OTP跨request問題已有後續修復；F02標準main仍有renderer依賴缺口。以下保留原owner/reviewer證據，不把歷史項原文當新缺陷，也不由本註記代改VA-A03簽核。
+
 - 日期：2026-12-08，Asia/Taipei。
 - 任務：`VCS-CLEANUP-001`（owner `Claude`，reviewer `Claude2`）。
 - 查核基準：此 worktree `claude/vcs-cleanup-001`，fork 自 `origin/dev@687ba218a0818f748295f8ad65c7fec053dddefe`（含 `VCS-COMPOSE-001` #3684）。本文件所有「已確認」結論均以此 SHA 的實際原始碼為準；凍結候選 F 已合併，merge SHA `527724b19293821ee38ed7005c2158102cbfa33c`（PR #3686），第 7 節記錄其與交審 SHA 的樹狀一致性複核，完整 manifest 見 [release-candidate.md](../04-uat/voice-customer-service-release-candidate.md)。
