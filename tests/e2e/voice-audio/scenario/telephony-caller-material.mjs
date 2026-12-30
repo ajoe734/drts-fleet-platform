@@ -6,6 +6,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import {
@@ -277,9 +278,17 @@ const EXTRA_T2S_PAIRS = [
   "區区",
   "域域",
   "碼码",
+  "別别",
 ];
 
-function buildT2SPairs(sharedT2S) {
+const codePointCompare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+// Frozen Round-1 C.UTF-8 148-character key order so prior measured records
+// remain verifiable across all locales without calling localeCompare.
+const ROUND1_T2S_KEY_ORDER =
+  "並來係個們備傳內兩剛動區另只台員問單國園域執報場壞壽夾媽實寫專對島幫廈廣後從復怎愛應撥擇據支啟數時條業極構標樣機歸沒測準漏為無爭現異當發確碼積筆節範約結絡給經網線總續義聲聽臺與處號裡覆見規訂記試話該認語誤說請講證讀讓負責質購車軟輪輸轉辦這進過選還邊醫量錄錯長門開間關隨雖雙離難電音項預類馬驗體麼點";
+
+function buildT2SMap(sharedT2S) {
   const map = new Map();
   const addPairs = (str) => {
     const chars = [...str];
@@ -291,10 +300,24 @@ function buildT2SPairs(sharedT2S) {
   for (const pair of EXTRA_T2S_PAIRS) {
     addPairs(pair);
   }
+  return map;
+}
+
+function buildT2SPairs(sharedT2S) {
+  const map = buildT2SMap(sharedT2S);
   return [...map.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(([a], [b]) => codePointCompare(a, b))
     .map(([k, v]) => `${k}${v}`)
     .join("");
+}
+
+function buildRound1LegacyT2SPairs(sharedT2S) {
+  const map = buildT2SMap(sharedT2S);
+  const keys = [...ROUND1_T2S_KEY_ORDER];
+  for (const k of keys) {
+    check(map.has(k), `round1_t2s_key_missing:${k}`);
+  }
+  return keys.map((k) => `${k}${map.get(k)}`).join("");
 }
 
 const RECORD_KEYS = Object.freeze(
@@ -321,8 +344,9 @@ const RECORD_KEYS = Object.freeze(
   ].sort(),
 );
 
-const NEGATION_RE = /[不没别未无免]/gu;
-const NUMERALS = "0-9零〇一二三四五六七八九十百千";
+const NEGATION_RE = /[不没沒别別未无無免勿]/gu;
+const NUMERALS = "0-9零〇一二两兩三四五六七八九十百千";
+const TIME_NEXT_RE = /^(?:半|刻|多|[0-9零〇一二两兩三四五六七八九十百千])/u;
 const isNumeral = (character) =>
   new RegExp(`^[${NUMERALS}]$`, "u").test(character);
 
@@ -619,59 +643,75 @@ function digitByDigitToArabic(text) {
   return [...text].map((c) => map[c] ?? c).join("");
 }
 
-// A phrase inside a longer number or time says something else: 兩點半, 十二點.
-function says(heard, term) {
+// A phrase inside a longer number or time says something else: 兩點半, 十二點, 四點兩分.
+function findTerm(heard, term) {
   for (
     let at = heard.indexOf(term);
     at !== -1;
     at = heard.indexOf(term, at + 1)
   ) {
     const longerNumber = isNumeral(term[0]) && isNumeral(heard[at - 1] ?? "");
+    const twoOffset = term.indexOf("两点");
     const longerTime =
-      (term.includes("点") &&
-        /(?:点)(?:半|[0-9零〇一二三四五六七八九十百千])/u.test(
-          heard.slice(at, at + term.length + 2),
-        ) &&
-        term.endsWith("点")) ||
-      (term.includes("两点") &&
-        heard.slice(
-          at + term.indexOf("两点"),
-          at + term.indexOf("两点") + 3,
-        ) === "两点半") ||
-      (term.includes("两点") && isNumeral(heard[at - 1] ?? ""));
-    if (!longerNumber && !longerTime) return true;
+      (term.endsWith("点") &&
+        TIME_NEXT_RE.test(heard.slice(at + term.length))) ||
+      (twoOffset !== -1 &&
+        (TIME_NEXT_RE.test(heard.slice(at + twoOffset + 2)) ||
+          isNumeral(heard[at + twoOffset - 1] ?? "")));
+    if (!longerNumber && !longerTime) return at;
   }
-  return false;
+  return -1;
 }
+
+const says = (heard, term) => findTerm(heard, term) !== -1;
 
 const count = (text, part) => text.split(part).length - 1;
 const negations = (text) => text.match(NEGATION_RE)?.length ?? 0;
 
+function stripBenign(text, n) {
+  let out = text;
+  for (let i = 0; i < n; i += 1) {
+    out = out.replace("没关系", "");
+  }
+  return out;
+}
+
+function locatePhoneNumber(heardRaw, expectedDigits) {
+  const cleaned = heardRaw.replace(/[^\p{L}\p{N}]/gu, "");
+  const rawMatches = [
+    ...cleaned.matchAll(/[0-9零〇一二两兩三四五六七八九十百千]+/gu),
+  ];
+  if (!rawMatches.length) {
+    return { status: "missing", runs: [], spans: [] };
+  }
+  // Compound place-value markers or 两/兩 inside a phone number run mean the
+  // TTS did not speak digits strictly one by one (e.g., 零九百 / 二百二十二 / 0900000222百).
+  if (rawMatches.some((m) => /[十百千两兩]/u.test(m[0]))) {
+    return {
+      status: "not_digit_by_digit",
+      runs: rawMatches.map((m) => m[0]),
+      spans: [],
+    };
+  }
+  const spans = rawMatches.map((m) => ({
+    start: m.index,
+    end: m.index + m[0].length,
+    digits: digitByDigitToArabic(m[0]),
+  }));
+  if (spans.every((span) => span.digits === expectedDigits)) {
+    return { status: "right", runs: spans.map((s) => s.digits), spans };
+  }
+  return { status: "wrong", runs: spans.map((s) => s.digits), spans };
+}
+
 /**
  * Checks exact digit-by-digit phone number reading against `expectedDigits`.
  * Rejects missing numbers, wrong digits, truncated/extended numbers, and
- * compound Chinese numeral readings such as 零九百...二百二十二.
+ * compound Chinese numeral readings such as 零九百...二百二十二 or trailing 百.
  */
 export function readPhoneNumber(heardRaw, expectedDigits) {
-  const cleaned = heardRaw.replace(/[^\p{L}\p{N}]/gu, "");
-  // Compound place-value markers inside a phone number run mean the TTS did not
-  // speak digits one by one (e.g., 零九百一十二 / 二百二十二).
-  const hasCompoundUnits = new RegExp(
-    `[0-9零〇一二三四五六七八九]+[十百千][0-9零〇一二三四五六七八九十百千]*`,
-    "u",
-  ).test(cleaned);
-  const directRuns = cleaned.match(/[0-9零〇一二三四五六七八九]{4,}/gu) ?? [];
-  const normalizedRuns = directRuns.map(digitByDigitToArabic);
-  if (hasCompoundUnits && !normalizedRuns.includes(expectedDigits)) {
-    return { status: "not_digit_by_digit", runs: directRuns };
-  }
-  if (!normalizedRuns.length) {
-    return { status: "missing", runs: [] };
-  }
-  if (normalizedRuns.every((run) => run === expectedDigits)) {
-    return { status: "right", runs: normalizedRuns };
-  }
-  return { status: "wrong", runs: normalizedRuns };
+  const { status, runs } = locatePhoneNumber(heardRaw, expectedDigits);
+  return { status, runs };
 }
 
 function scriptForTurn(turnSpec, { diagnostic = false } = {}) {
@@ -733,6 +773,16 @@ export function readSpecification({
       stepMatches.length === 1,
       `turn_missing_or_duplicated:${turnSpec.turn_id}`,
     );
+    const globalStepMatches = cases.flatMap((c) =>
+      (c.reproducible_inputs?.turns_or_steps ?? [])
+        .filter((s) => s.source_utterance_ref === turnSpec.turn_id)
+        .map((s) => ({ case_id: c.case_id, step: s })),
+    );
+    check(
+      globalStepMatches.length === 1 &&
+        globalStepMatches[0].case_id === turnSpec.case_id,
+      `turn_duplicated_across_cases:${turnSpec.turn_id}`,
+    );
     const [step] = stepMatches;
     check(step.step === turnSpec.step, `step_mismatch:${turnSpec.turn_id}`);
     check(
@@ -787,6 +837,12 @@ export function readSpecification({
     const registeredEntries = (manifestData.utterances ?? []).filter(
       (u) => u.turn_id === turnSpec.turn_id,
     );
+    for (const u of registeredEntries) {
+      check(
+        u.case_id === turnSpec.case_id,
+        `registered_clip_case_mismatch:${turnSpec.turn_id}:${u.case_id}`,
+      );
+    }
     return {
       ...turnSpec,
       raw_text: step.content_or_event,
@@ -838,6 +894,9 @@ export function readSpecification({
         sharedCriteriaData.rules.traditional_to_simplified,
       ),
     },
+    round1_legacy_traditional_to_simplified: buildRound1LegacyT2SPairs(
+      sharedCriteriaData.rules.traditional_to_simplified,
+    ),
     engines: sharedCriteriaData.engines,
     recognizer_runtime: sharedCriteriaData.recognizer_runtime,
     recipes: sharedCriteriaData.recipes,
@@ -864,14 +923,14 @@ export function turnOf(spec, turnId) {
   return turn;
 }
 
-export function criterionSha256(spec, turnSpec) {
+function criterionSha256WithT2S(spec, turnSpec, traditionalToSimplified) {
   const { rules, engines, recognizer_runtime: runtime } = spec;
   return sha256(
     JSON.stringify([
       rules.positions_ms,
       rules.minimum_positions,
       rules.whole_sentence_max_characters,
-      rules.traditional_to_simplified,
+      traditionalToSimplified,
       Object.keys(engines)
         .sort()
         .map((name) => [
@@ -893,6 +952,28 @@ export function criterionSha256(spec, turnSpec) {
       turnSpec.forbidden_reuse ?? null,
     ]),
   );
+}
+
+export function criterionSha256(spec, turnSpec) {
+  return criterionSha256WithT2S(
+    spec,
+    turnSpec,
+    spec.rules.traditional_to_simplified,
+  );
+}
+
+export function acceptedCriterionSha256s(spec, turnSpec) {
+  const current = criterionSha256(spec, turnSpec);
+  const out = [current];
+  if (spec.round1_legacy_traditional_to_simplified) {
+    const legacy = criterionSha256WithT2S(
+      spec,
+      turnSpec,
+      spec.round1_legacy_traditional_to_simplified,
+    );
+    if (!out.includes(legacy)) out.push(legacy);
+  }
+  return out;
 }
 
 /**
@@ -952,6 +1033,7 @@ export function describeAttempt(
     engines: spec.engines,
     input_sha256: inputSha,
     criterion_sha256: criterionSha256(spec, turnSpec),
+    accepted_criterion_sha256s: acceptedCriterionSha256s(spec, turnSpec),
     synthesis,
     numbers_read_by_recipe: synthesis
       ? readsNumbers(script, synthesis.command)
@@ -974,44 +1056,56 @@ export function judgeText(spec, turnSpec, text, { diagnostic = false } = {}) {
 
   // Check phone number strictly if required (utt_h10_02 diagnostic).
   let phoneNumber = null;
+  let numResult = null;
   if (turnSpec.phone_digits) {
-    const numResult = readPhoneNumber(
-      normalize(spec, text),
-      turnSpec.phone_digits,
-    );
+    numResult = locatePhoneNumber(heard, turnSpec.phone_digits);
     phoneNumber = numResult.status;
     if (phoneNumber !== "right") {
       reasons.add(`number_${phoneNumber}`);
     }
   }
 
-  // Exact negation count rejects both added negations (e.g. 不要回撥) and
-  // dropped negations (e.g. 沒關係 -> 關係, 發生爭執 -> 沒發生爭執).
-  const expectedNeg = negations(script);
-  const actualNeg = negations(heard);
+  // Exact negation count distinguishing benign "沒關係" from callback/action
+  // negations (e.g. 不要回撥, 別回撥, 沒發生爭執).
+  const benignExpected = count(script, "没关系");
+  const benignActual = count(heard, "没关系");
+  if (benignExpected > 0 && benignActual < benignExpected) {
+    reasons.add("negation_lost");
+  }
+  const expectedNeg = negations(stripBenign(script, benignExpected));
+  const actualNeg = negations(stripBenign(heard, benignExpected));
   if (actualNeg > expectedNeg) reasons.add("negation_added");
   if (actualNeg < expectedNeg) reasons.add("negation_lost");
 
-  // Ordered matching for required terms.
+  // Ordered matching for required terms (including positional phone number check).
   const missing = [];
   if (terms) {
     let cursor = 0;
     for (let i = 0; i < terms.length; i += 1) {
       const term = terms[i];
       if (turnSpec.phone_digits && term === turnSpec.phone_digits) {
-        if (phoneNumber !== "right") missing.push(term);
+        if (phoneNumber !== "right") {
+          missing.push(term);
+          continue;
+        }
+        const span = numResult.spans.find((s) => s.start >= cursor);
+        if (!span) {
+          reasons.add("term_out_of_order");
+          missing.push(term);
+        } else {
+          cursor = span.end;
+        }
         continue;
       }
       const slice = heard.slice(cursor);
-      const found = says(slice, term);
-      if (!found) {
+      const at = findTerm(slice, term);
+      if (at === -1) {
         // Distinguish out-of-order from completely absent.
         if (says(heard, term)) {
           reasons.add("term_out_of_order");
         }
         missing.push(term);
       } else {
-        const at = slice.indexOf(term);
         cursor += at + term.length;
       }
     }
@@ -1054,10 +1148,28 @@ export function judgeText(spec, turnSpec, text, { diagnostic = false } = {}) {
     }
   }
 
-  // Reject time-range drift such as 兩點半 or 十二點 for 兩點.
+  // Reject time-range drift (兩點半, 十二點, 四點兩分) and cross-session / alternate-number content.
   if (turnSpec.turn_id === "utt_h10_01") {
-    if (/下午两点半|下午十二点|下午12点|下午2点半/u.test(heard)) {
+    if (
+      /下午(?:[0-9零〇一二两兩三四五六七八九十]+)?(?:两点|2点)(?:半|刻|多|[0-9零〇一二两兩三四五六七八九十])/u.test(
+        heard,
+      ) ||
+      /下午[0-9零〇一二两兩三四五六七八九十]+(?:两点|2点)/u.test(heard) ||
+      /下午(?:十二点|12点)/u.test(heard) ||
+      /(?:到|至)(?:[0-9零〇一二两兩三四五六七八九十]+)?(?:四点|4点)(?:半|刻|多|[0-9零〇一二两兩三四五六七八九十])/u.test(
+        heard,
+      ) ||
+      /(?:到|至)[0-9零〇一二两兩三四五六七八九十]+(?:四点|4点)/u.test(heard)
+    ) {
       reasons.add("time_boundary_mismatch");
+    }
+    if (
+      /(?:改打|另(?:外|一|指)|备用|门号|换(?:支|只|个|打)|新号码|别的号码|其他号码)/u.test(
+        heard,
+      ) ||
+      /[0-9零〇一二三四五六七八九]{3,}|09|零九/u.test(heard)
+    ) {
+      reasons.add("cross_session_content");
     }
   }
 
@@ -1066,6 +1178,7 @@ export function judgeText(spec, turnSpec, text, { diagnostic = false } = {}) {
     reasons.has("negation_lost") ||
     reasons.has("term_out_of_order") ||
     reasons.has("time_boundary_mismatch") ||
+    reasons.has("cross_session_content") ||
     (phoneNumber !== null && phoneNumber !== "right");
 
   return {
@@ -1152,7 +1265,7 @@ export function judgeRecord(spec, record) {
   const expectedScript = scriptForTurn(turnSpec, { diagnostic: isDiagnostic });
   check(expectedScript, `script_unavailable:${turnSpec.turn_id}`);
   check(
-    record.criterion_sha256 === criterionSha256(spec, turnSpec),
+    acceptedCriterionSha256s(spec, turnSpec).includes(record.criterion_sha256),
     `criterion_mismatch:${id}`,
   );
   check(
@@ -1290,7 +1403,7 @@ const byResult = (a, b) =>
   lowest(b) - lowest(a) ||
   total(b) - total(a) ||
   termShare(b) - termShare(a) ||
-  a.attempt_id.localeCompare(b.attempt_id);
+  codePointCompare(a.attempt_id, b.attempt_id);
 
 /**
  * Builds the 5-turn report comparing live sources, offline measurements,
@@ -1303,6 +1416,29 @@ export function buildReport({ spec, records, utterances, readAudio }) {
     for (const attempt of judged) {
       check(!seen.has(attempt[field]), `${field}_duplicated:${attempt[field]}`);
       seen.add(attempt[field]);
+    }
+  }
+  const allUtterances = utterances ?? [];
+  for (const attempt of judged) {
+    const borrowed = allUtterances.find(
+      (u) =>
+        (u.original?.sha256 === attempt.wav_sha256 ||
+          u.transcoded?.sha256 === attempt.pcmu_sha256) &&
+        (u.case_id !== attempt.case_id || u.turn_id !== attempt.turn_id),
+    );
+    check(
+      !borrowed,
+      `cross_case_audio_borrowed:${attempt.attempt_id}:${borrowed?.case_id}/${borrowed?.turn_id}`,
+    );
+    if (attempt.origin === "corpus") {
+      const owned = allUtterances.find(
+        (u) =>
+          u.case_id === attempt.case_id &&
+          u.turn_id === attempt.turn_id &&
+          u.original?.sha256 === attempt.wav_sha256 &&
+          u.transcoded?.sha256 === attempt.pcmu_sha256,
+      );
+      check(owned, `corpus_record_unmatched:${attempt.attempt_id}`);
     }
   }
   for (const attempt of judged.filter((a) => a.eligible)) {
@@ -1339,12 +1475,25 @@ export function buildReport({ spec, records, utterances, readAudio }) {
     const corpusRegistered = registered.length > 0;
     let current = null;
     if (corpusRegistered) {
+      for (const u of registered) {
+        check(
+          u.case_id === turnSpec.case_id,
+          `registered_clip_case_mismatch:${turnSpec.turn_id}:${u.case_id}`,
+        );
+      }
       check(
         registered.length === 1,
         `registered_clip_duplicated:${turnSpec.turn_id}`,
       );
-      const pcmu = registered[0].transcoded.sha256;
-      current = attempts.find((a) => a.pcmu_sha256 === pcmu) ?? null;
+      const reg = registered[0];
+      current =
+        attempts.find(
+          (a) =>
+            a.case_id === reg.case_id &&
+            a.turn_id === reg.turn_id &&
+            a.wav_sha256 === reg.original?.sha256 &&
+            a.pcmu_sha256 === reg.transcoded?.sha256,
+        ) ?? null;
     }
 
     const adoptable = attempts.filter((a) => a.adoptable).sort(byResult);
@@ -1376,11 +1525,19 @@ export function buildReport({ spec, records, utterances, readAudio }) {
     }
 
     const ready = status === "registered_clip_eligible";
-    const missingItems = [...turnSpec.missing_items];
+    const UNREGISTERED_LABEL =
+      "尚未登錄進 tests/fixtures/voice-audio-e2e/manifest.json";
+    const missingItems = corpusRegistered
+      ? turnSpec.missing_items.filter((m) => m !== UNREGISTERED_LABEL)
+      : [...turnSpec.missing_items];
     if (!turnSpec.synthesizable) {
       // keep frozen missing items
-    } else if (!corpusRegistered && adoptable.length > 0) {
-      // still not registered in manifest.json
+    } else if (status === "registered_clip_eligible") {
+      missingItems.length = 0;
+    } else if (corpusRegistered && !current) {
+      missingItems.push("已登錄音檔尚未完成本規格雙辨識量測");
+    } else if (corpusRegistered && current && !current.eligible) {
+      missingItems.push("已登錄音檔未通過雙辨識各 ≥8/11 門檻");
     } else if (!corpusRegistered && adoptable.length === 0) {
       missingItems.push("本輪尚無通過雙辨識各 ≥8/11 的合成候選");
     }
@@ -1517,9 +1674,13 @@ export async function reportFromFiles({ records: directory, manifest }) {
     spec,
     records,
     utterances: manifestObj.utterances,
-    readAudio: ({ attempt_id, pcmu_sha256 }) => {
+    readAudio: ({ attempt_id, case_id, turn_id, wav_sha256, pcmu_sha256 }) => {
       const clip = manifestObj.utterances.find(
-        (u) => u.transcoded.sha256 === pcmu_sha256,
+        (u) =>
+          u.case_id === case_id &&
+          u.turn_id === turn_id &&
+          u.original?.sha256 === wav_sha256 &&
+          u.transcoded?.sha256 === pcmu_sha256,
       );
       return clip
         ? read(
@@ -1567,6 +1728,49 @@ async function main(args) {
       })),
     };
     console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (args[0] === "--judge-text") {
+    const { values, positionals } = parseArgs({
+      args: args.slice(1),
+      allowPositionals: true,
+      options: {
+        diagnostic: { type: "boolean", default: false },
+        stdio: { type: "boolean", default: false },
+      },
+    });
+    const spec = readSpecification();
+    if (values.stdio) {
+      const rl = createInterface({
+        input: process.stdin,
+        crlfDelay: Infinity,
+      });
+      for await (const line of rl) {
+        if (!line.trim()) continue;
+        const { turn_id: turnId, text, diagnostic = false } = JSON.parse(line);
+        const turnSpec = turnOf(spec, turnId);
+        process.stdout.write(
+          `${JSON.stringify(
+            judgeText(spec, turnSpec, text, {
+              diagnostic: Boolean(diagnostic),
+            }),
+          )}\n`,
+        );
+      }
+      return;
+    }
+    const [turnId, text] = positionals;
+    check(
+      turnId && typeof text === "string",
+      "usage: telephony-caller-material.mjs --judge-text [--diagnostic] -- <turnId> <text>",
+    );
+    const turnSpec = turnOf(spec, turnId);
+    console.log(
+      JSON.stringify(
+        judgeText(spec, turnSpec, text, { diagnostic: values.diagnostic }),
+      ),
+    );
     return;
   }
 

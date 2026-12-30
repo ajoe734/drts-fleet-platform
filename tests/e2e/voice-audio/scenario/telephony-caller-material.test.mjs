@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -18,6 +19,7 @@ import {
 import { sha256 } from "../../../fixtures/voice-audio-e2e/validate.mjs";
 import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import {
+  acceptedCriterionSha256s,
   buildReport,
   criterionSha256,
   describeAttempt,
@@ -28,6 +30,7 @@ import {
   PREVIOUS_ROUND_BASELINE,
   readPhoneNumber,
   readSpecification,
+  reportFromFiles,
   TARGET_TURN_IDS,
   turnOf,
 } from "./telephony-caller-material.mjs";
@@ -43,9 +46,18 @@ const manifestUrl = new URL(
 const scriptPath = fileURLToPath(
   new URL("telephony-caller-material.mjs", import.meta.url),
 );
+const measureScriptPath = fileURLToPath(
+  new URL("telephony-caller-material-measure.py", import.meta.url),
+);
+const manifestDir = fileURLToPath(
+  new URL("../../../fixtures/voice-audio-e2e", import.meta.url),
+);
 
 const casesData = JSON.parse(readFileSync(casesUrl, "utf8"));
 const manifest = JSON.parse(readFileSync(manifestUrl, "utf8"));
+const unregisteredUtterances = manifest.utterances.filter(
+  (u) => !TARGET_TURN_IDS.includes(u.turn_id),
+);
 const spec = readSpecification();
 const { positions_ms: positions, minimum_positions: minimum } = spec.rules;
 
@@ -132,7 +144,7 @@ function buildFullReport(attempts = [], options = {}) {
   return buildReport({
     spec,
     records: all.map((x) => x.record),
-    utterances: options.utterances ?? manifest.utterances,
+    utterances: options.utterances ?? unregisteredUtterances,
     readAudio:
       options.readAudio ?? (({ attempt_id }) => audioMap.get(attempt_id)),
   });
@@ -632,8 +644,9 @@ test("unregistered passing candidates never become ready; simulated manifest adv
   // Forward-progress check: if manifest already registered utt_h02_01 with a different PCMU,
   // the old candidate's score is NOT carried over (registered_clip_unmeasured, ready=false).
   const fakeUtterances = [
-    ...manifest.utterances,
+    ...unregisteredUtterances,
     {
+      case_id: "VA-H02",
       turn_id: "utt_h02_01",
       original: { sha256: "1".repeat(64) },
       transcoded: { sha256: "2".repeat(64) },
@@ -646,11 +659,75 @@ test("unregistered passing candidates never become ready; simulated manifest adv
   assert.equal(h02Row.corpus_registered, true);
   assert.equal(h02Row.status, "registered_clip_unmeasured");
   assert.equal(h02Row.ready, false);
+  assert.ok(
+    !h02Row.missing_items.some((item) => item.includes("尚未登錄")),
+    "registered turn must not report unregistered missing item",
+  );
 
-  // If manifest registered the exact measured PCMU, it flips to registered_clip_eligible.
-  const matchedUtterances = [
-    ...manifest.utterances,
+  // Wrong case_id with same turn_id/pcmu_sha256 is refused (caught as cross_case_audio_borrowed),
+  // and wrong case_id with distinct hashes is refused as registered_clip_case_mismatch.
+  const wrongCaseUtterances = [
+    ...unregisteredUtterances,
     {
+      case_id: "VA-H01",
+      turn_id: "utt_h02_01",
+      original: { sha256: h02Good.record.wav_sha256 },
+      transcoded: { sha256: h02Good.record.pcmu_sha256 },
+    },
+  ];
+  assert.throws(
+    () =>
+      buildFullReport([h02Good, h10Good], {
+        utterances: wrongCaseUtterances,
+      }),
+    /cross_case_audio_borrowed/,
+  );
+
+  const wrongCaseDistinctAudio = [
+    ...unregisteredUtterances,
+    {
+      case_id: "VA-H01",
+      turn_id: "utt_h02_01",
+      original: { sha256: "4".repeat(64) },
+      transcoded: { sha256: "5".repeat(64) },
+    },
+  ];
+  assert.throws(
+    () =>
+      buildFullReport([h02Good, h10Good], {
+        utterances: wrongCaseDistinctAudio,
+      }),
+    /registered_clip_case_mismatch/,
+  );
+
+  // Same case_id/turn_id/pcmu_sha256 but mismatched wav_sha256 must NOT become ready.
+  const wrongWavUtterances = [
+    ...unregisteredUtterances,
+    {
+      case_id: "VA-H02",
+      turn_id: "utt_h02_01",
+      original: { sha256: "3".repeat(64) },
+      transcoded: { sha256: h02Good.record.pcmu_sha256 },
+    },
+  ];
+  const wrongWav = buildFullReport([h02Good, h10Good], {
+    utterances: wrongWavUtterances,
+  });
+  const h02WrongWav = wrongWav.turns.find((t) => t.turn_id === "utt_h02_01");
+  assert.equal(h02WrongWav.corpus_registered, true);
+  assert.equal(h02WrongWav.status, "registered_clip_unmeasured");
+  assert.equal(h02WrongWav.ready, false);
+  assert.ok(
+    !h02WrongWav.missing_items.some((item) => item.includes("尚未登錄")),
+    "registered turn with mismatched wav must not report unregistered missing item",
+  );
+
+  // If manifest registered the exact case_id, turn_id, wav_sha256, and pcmu_sha256,
+  // it flips to registered_clip_eligible and clears the unregistered missing item.
+  const matchedUtterances = [
+    ...unregisteredUtterances,
+    {
+      case_id: "VA-H02",
       turn_id: "utt_h02_01",
       original: { sha256: h02Good.record.wav_sha256 },
       transcoded: { sha256: h02Good.record.pcmu_sha256 },
@@ -662,6 +739,7 @@ test("unregistered passing candidates never become ready; simulated manifest adv
   const h02Matched = matched.turns.find((t) => t.turn_id === "utt_h02_01");
   assert.equal(h02Matched.status, "registered_clip_eligible");
   assert.equal(h02Matched.ready, true);
+  assert.deepEqual(h02Matched.missing_items, []);
   assert.equal(h02Matched.counts_as_d2_or_d3, false);
   assert.equal(h02Matched.formal_call_pass, false);
 });
@@ -711,6 +789,31 @@ test("CLI enforces --check-source, refusals, and --require-ready exit code 2", (
         a.audio.pcmu,
       );
     }
+    // Build an isolated manifest containing only VA-H01/utt_h01_01 (copying
+    // real seed files so validateCorpus passes without symlinks) so this test
+    // stays independent even after the writer registers target turns.
+    const h01Clip = manifest.utterances.find(
+      (u) => u.case_id === "VA-H01" && u.turn_id === "utt_h01_01",
+    );
+    assert.ok(h01Clip);
+    mkdirSync(join(dir, "seeds"), { recursive: true });
+    copyFileSync(
+      join(manifestDir, h01Clip.original.location),
+      join(dir, h01Clip.original.location),
+    );
+    copyFileSync(
+      join(manifestDir, h01Clip.transcoded.location),
+      join(dir, h01Clip.transcoded.location),
+    );
+    const isoManifestPath = join(dir, "manifest.json");
+    writeFileSync(
+      isoManifestPath,
+      JSON.stringify({
+        schema_version: manifest.schema_version,
+        utterances: [h01Clip],
+      }),
+    );
+
     const outReport = join(dir, "report.json");
     const run = spawnSync(
       "node",
@@ -718,6 +821,8 @@ test("CLI enforces --check-source, refusals, and --require-ready exit code 2", (
         scriptPath,
         "--records",
         recordsDir,
+        "--manifest",
+        isoManifestPath,
         "--out",
         outReport,
         "--require-ready",
@@ -921,4 +1026,307 @@ test("pinned real-VM transcripts reproduce utt_h02_01 pass, near-hit negation re
   assert.deepEqual(jDiagRules.engines.Paraformer.reasons, {
     number_not_digit_by_digit: 11,
   });
+});
+
+test("reportFromFiles rejects cross-case borrowed manifest audio and readSpecification enforces global turn uniqueness", async () => {
+  // Exact Codex2 repro: swap utt_h02_01's wav/pcmu hashes to real manifest VA-H01/utt_h01_01.
+  const h01Clip = manifest.utterances.find(
+    (u) => u.case_id === "VA-H01" && u.turn_id === "utt_h01_01",
+  );
+  assert.ok(h01Clip);
+  const dir = mkdtempSync(join(tmpdir(), "telephony-caller-borrow-"));
+  try {
+    const forgedH02 = makeAttempt(
+      "utt_h02_01",
+      {},
+      {
+        attempt_id: "utt_h02_01.slow-1.15.v90.1",
+        recipe: "slow-1.15",
+        voice: 90,
+        wav_sha256: h01Clip.original.sha256,
+        pcmu_sha256: h01Clip.transcoded.sha256,
+      },
+    );
+    const h10Fallback = makeAttempt("utt_h10_01", "聽不懂");
+    for (const item of [forgedH02, h10Fallback]) {
+      writeFileSync(
+        join(dir, `${item.record.attempt_id}.json`),
+        JSON.stringify(item.record),
+      );
+    }
+    await assert.rejects(
+      () => reportFromFiles({ records: dir }),
+      /cross_case_audio_borrowed:utt_h02_01\.slow-1\.15\.v90\.1:VA-H01\/utt_h01_01/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Global turn uniqueness: adding utt_h02_01's step onto VA-H01 must fail.
+  const dupGlobal = structuredClone(casesData);
+  const h02Step = structuredClone(
+    dupGlobal.cases
+      .find((c) => c.case_id === "VA-H02")
+      .reproducible_inputs.turns_or_steps.find(
+        (s) => s.source_utterance_ref === "utt_h02_01",
+      ),
+  );
+  dupGlobal.cases
+    .find((c) => c.case_id === "VA-H01")
+    .reproducible_inputs.turns_or_steps.push(h02Step);
+  assert.throws(
+    () => readSpecification({ casesData: dupGlobal }),
+    /turn_duplicated_across_cases:utt_h02_01/,
+  );
+});
+
+test("H10 A and B reject reversed callback commands, cross-session content, extended times, compound trailing units, and out-of-order phone numbers", () => {
+  const h10a = turnOf(spec, "utt_h10_01");
+  const h10aBase = callerScript("VA-H10", "utt_h10_01");
+  const h10b = turnOf(spec, "utt_h10_02");
+
+  const aNegatives = [
+    ["那你們下午兩點到四點不要回撥我這支電話就好。", "negation_added"],
+    ["沒關係，那你們下午兩點到四點別回撥我這支電話就好。", "negation_added"],
+    ["没关系，那你们下午两点到四点别回拨我这支电话就好。", "negation_added"],
+    [h10aBase + h10b.diagnostic_span.text, "cross_session_content"],
+    [h10aBase.replace("四點", "四點兩分"), "time_boundary_mismatch"],
+  ];
+  for (const [bad, reason] of aNegatives) {
+    const v = judgeText(spec, h10a, bad);
+    assert.equal(v.ok, false, bad);
+    assert.ok(
+      v.reasons.includes(reason),
+      `${bad} expected ${reason}, got ${v.reasons}`,
+    );
+  }
+  const negRecord = makeAttempt(
+    "utt_h10_01",
+    "那你們下午兩點到四點不要回撥我這支電話就好。",
+  );
+  const jNegRecord = judgeRecord(spec, negRecord.record);
+  assert.equal(jNegRecord.eligible, false);
+  assert.equal(jNegRecord.adoptable, false);
+  assert.equal(jNegRecord.engines.Paraformer.passed, 0);
+  assert.equal(jNegRecord.engines.SenseVoice.passed, 0);
+
+  assert.equal(
+    readPhoneNumber("請改打0900000222百這是我的備用門號", "0900000222").status,
+    "not_digit_by_digit",
+  );
+  const bNegatives = [
+    ["請改打0900000222百，這是我的備用門號", "number_not_digit_by_digit"],
+    ["0900000222請改打，這是我的備用門號", "term_out_of_order"],
+    ["請改打，這是我的備用門號0900000222", "term_out_of_order"],
+  ];
+  for (const [bad, reason] of bNegatives) {
+    const v = judgeText(spec, h10b, bad, { diagnostic: true });
+    assert.equal(v.ok, false, bad);
+    assert.ok(
+      v.reasons.includes(reason),
+      `${bad} expected ${reason}, got ${v.reasons}`,
+    );
+  }
+
+  const bGoodText = "請改打0900000222，這是我的備用門號";
+  assert.equal(judgeText(spec, h10b, bGoodText, { diagnostic: true }).ok, true);
+  const bGoodRec = judgeRecord(
+    spec,
+    makeAttempt(
+      "utt_h10_02",
+      bGoodText,
+      { recipe: "rules" },
+      { diagnostic: true },
+    ).record,
+  );
+  assert.equal(bGoodRec.diagnostic_only, true);
+  assert.equal(bGoodRec.eligible, false);
+  assert.equal(bGoodRec.adoptable, false);
+  assert.equal(bGoodRec.ready, false);
+
+  // Verify Python measure.py delegates to formal judgeText so hints match exactly.
+  const pyCheck = spawnSync(
+    "python3",
+    [
+      "-B",
+      "-c",
+      `
+import importlib.util, json, sys, wave, struct
+spec = importlib.util.spec_from_file_location("m", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+import io
+buf = io.BytesIO()
+with wave.open(buf, "wb") as w:
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+    w.writeframes(b"\\x00\\x00" * 160)
+ulaw = b"\\xff" * 160
+cases = json.loads(sys.argv[2])
+for turn, diag, text, expected_text_ok, expected_pass in cases:
+    plan = mod.describe(turn, diagnostic=diag)
+    mod.hear = lambda _r, _p, _pos, t=text: t
+    heard, complete, passed_both = mod.measure({"Paraformer": object(), "SenseVoice": object()}, ulaw, plan, False)
+    assert passed_both == expected_pass, (turn, text, passed_both, expected_pass)
+    if expected_text_ok:
+        assert complete, (turn, text, "expected full run on valid diagnostic text")
+    else:
+        assert not complete, (turn, text, "expected early stop")
+        assert len(heard["Paraformer"]) == 4, (turn, text, len(heard["Paraformer"]))
+print("OK")
+`,
+      measureScriptPath,
+      JSON.stringify([
+        ...aNegatives.map(([t]) => ["utt_h10_01", false, t, false, false]),
+        ...bNegatives.map(([t]) => ["utt_h10_02", true, t, false, false]),
+        ["utt_h10_02", true, bGoodText, true, false],
+      ]),
+    ],
+    { encoding: "utf8", timeout: 120000 },
+  );
+  assert.equal(pyCheck.status, 0, pyCheck.stderr || pyCheck.stdout);
+  assert.equal(pyCheck.stdout.trim(), "OK");
+});
+
+test("measure.py protects existing wav/ulaw/json artifacts from overwrite and accepts non-existent --out directory", () => {
+  const dir = mkdtempSync(join(tmpdir(), "telephony-caller-measure-py-"));
+  try {
+    const pyCheck = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `
+import hashlib, importlib.util, math, pathlib, shutil, struct, sys, wave
+
+base = pathlib.Path(sys.argv[2])
+spec = importlib.util.spec_from_file_location("m", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# Verify ancestor disk lookup works on a brand-new nested directory.
+nested = base / "nested" / "brand-new-dir"
+assert not nested.exists()
+ancestor = mod.existing_ancestor(nested)
+assert ancestor.exists()
+mod.require_disk(nested, 0)
+
+def fake_require_disk(path, min_gib=20):
+    anc = mod.existing_ancestor(path)
+    shutil.disk_usage(anc)
+
+def fake_synthesise(_options, _plan, wav_path):
+    with wave.open(str(wav_path), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+        samples = [int(9000 * math.sin(i * 3 / 40)) for i in range(1600)]
+        w.writeframes(struct.pack("<" + "h" * len(samples), *samples))
+
+mod.require_disk = fake_require_disk
+mod.pin = lambda _p, _e: None
+mod.load_recognisers = lambda _o, _e, _w: {"Paraformer": object(), "SenseVoice": object()}
+mod.synthesise = fake_synthesise
+mod.hear = lambda _r, _p, _pos: "沒關係，那你們下午兩點到四點回撥我這支電話就好。"
+
+# 1. Non-existent --out directory succeeds and creates all 3 files.
+sys.argv = [
+    sys.argv[1], "--out", str(nested), "--full", "--keep-audio",
+    "--cli", str(base), "--wheel", str(base), "--paraformer", str(base),
+    "utt_h10_01:registered:93:4",
+]
+mod.main()
+prefix = nested / "utt_h10_01.registered.v93.4"
+orig_bytes = {ext: pathlib.Path(f"{prefix}.{ext}").read_bytes() for ext in ("json", "wav", "ulaw")}
+assert all(orig_bytes.values())
+
+# 2. Re-running same attempt fails before overwriting any of the 3 files.
+try:
+    mod.main()
+    raise AssertionError("expected SystemExit on existing outputs")
+except SystemExit as exc:
+    assert "output_already_exists" in str(exc), str(exc)
+for ext, expected in orig_bytes.items():
+    assert pathlib.Path(f"{prefix}.{ext}").read_bytes() == expected, ext
+
+# 3. Pre-existing .wav alone (no .json) also refuses without overwriting .wav.
+wav_only_dir = base / "wav-only"
+wav_only_dir.mkdir()
+wav_only = wav_only_dir / "utt_h10_01.registered.v93.4.wav"
+sentinel = b"SENTINEL_WAV_BYTES"
+wav_only.write_bytes(sentinel)
+sys.argv = [
+    sys.argv[1], "--out", str(wav_only_dir), "--full", "--keep-audio",
+    "--cli", str(base), "--wheel", str(base), "--paraformer", str(base),
+    "utt_h10_01:registered:93:4",
+]
+try:
+    mod.main()
+    raise AssertionError("expected SystemExit on existing wav")
+except SystemExit as exc:
+    assert "output_already_exists" in str(exc), str(exc)
+assert wav_only.read_bytes() == sentinel
+assert not (wav_only_dir / "utt_h10_01.registered.v93.4.json").exists()
+assert not (wav_only_dir / "utt_h10_01.registered.v93.4.ulaw").exists()
+print("OK")
+`,
+        measureScriptPath,
+        dir,
+      ],
+      { encoding: "utf8", timeout: 60000 },
+    );
+    assert.equal(pyCheck.status, 0, pyCheck.stderr || pyCheck.stdout);
+    assert.equal(pyCheck.stdout.trim().split("\n").at(-1), "OK");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("criterion_sha256 and --check-source are locale-independent and preserve Round-1 evidence verifiability", () => {
+  const cRun = spawnSync("node", [scriptPath, "--check-source"], {
+    encoding: "utf8",
+    timeout: 30000,
+    env: { ...process.env, LC_ALL: "C.UTF-8" },
+  });
+  const zhRun = spawnSync("node", [scriptPath, "--check-source"], {
+    encoding: "utf8",
+    timeout: 30000,
+    env: { ...process.env, LC_ALL: "zh_TW.UTF-8" },
+  });
+  assert.equal(cRun.status, 0, cRun.stderr);
+  assert.equal(zhRun.status, 0, zhRun.stderr);
+  assert.equal(cRun.stdout, zhRun.stdout);
+
+  const round1Hashes = {
+    utt_h02_01:
+      "2eafcf4f39dbf5d1f44783eb85c37e178a482e45caa331244b9ee7920ee26561",
+    utt_h10_01:
+      "6706ed3e75878663790e63d79c785899874a261877a974fa9be0529d83e2ebdb",
+    utt_h10_02:
+      "26f2d156871db3d2df436263361fb0d82ecdd58212697d6a0f83f3e29e566a6f",
+  };
+  for (const [turnId, legacyHash] of Object.entries(round1Hashes)) {
+    const turnSpec = turnOf(spec, turnId);
+    assert.ok(
+      acceptedCriterionSha256s(spec, turnSpec).includes(legacyHash),
+      `${turnId} missing Round-1 hash ${legacyHash}`,
+    );
+    const diag = turnId === "utt_h10_02";
+    const attempt = makeAttempt(
+      turnId,
+      {},
+      { criterion_sha256: legacyHash },
+      { diagnostic: diag },
+    );
+    assert.doesNotThrow(() => judgeRecord(spec, attempt.record));
+  }
+
+  // Buggy Round-1 zh_TW hash must still be rejected.
+  const buggyZhHash =
+    "29bbfce6366f44cd84f615b6cd1b62dc7d7e1cfefbb327bf507992f243e5efab";
+  assert.throws(
+    () =>
+      judgeRecord(
+        spec,
+        makeAttempt("utt_h02_01", {}, { criterion_sha256: buggyZhHash }).record,
+      ),
+    /criterion_mismatch/,
+  );
 });

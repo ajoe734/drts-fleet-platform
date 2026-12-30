@@ -9,11 +9,11 @@ non-diagnostic utt_h10_02) are refused by calling --describe.
 No network, no outbound call, no cloud provider, no human voice, no corpus write.
 """
 import argparse
+import atexit
 import ctypes
 import hashlib
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -47,9 +47,48 @@ def pin(path, expected):
         raise SystemExit(f"file_sha256_mismatch: {path}")
 
 
+def existing_ancestor(path):
+    current = Path(path).resolve()
+    while not current.exists():
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return current
+
+
 def require_disk(path, min_gib=20):
-    if shutil.disk_usage(path).free < min_gib * 1024**3:
+    if shutil.disk_usage(existing_ancestor(path)).free < min_gib * 1024**3:
         raise SystemExit(f"less_than_{min_gib}_gib_free")
+
+
+def write_exclusive_copy(src, dst):
+    with open(src, "rb") as reader, open(dst, "xb") as writer:
+        shutil.copyfileobj(reader, writer)
+
+
+def write_attempt_outputs(out_dir, name, record, wav, ulaw, keep_audio):
+    json_path = out_dir / f"{name}.json"
+    wav_path = out_dir / f"{name}.wav"
+    ulaw_path = out_dir / f"{name}.ulaw"
+    existing = [p for p in (json_path, wav_path, ulaw_path) if p.exists()]
+    if existing:
+        raise SystemExit(f"output_already_exists: {', '.join(str(p) for p in existing)}")
+    created = []
+    try:
+        if keep_audio:
+            write_exclusive_copy(wav, wav_path)
+            created.append(wav_path)
+            write_exclusive_copy(ulaw, ulaw_path)
+            created.append(ulaw_path)
+        with open(json_path, "x", encoding="utf-8") as file:
+            json.dump(record, file, ensure_ascii=False, indent=2)
+            file.write("\n")
+        created.append(json_path)
+    except BaseException:
+        for p in reversed(created):
+            p.unlink(missing_ok=True)
+        raise
 
 
 def describe(turn, *rest, diagnostic=False):
@@ -132,18 +171,63 @@ def hear(recogniser, pcm, position):
     return stream.result.text
 
 
-def build_simplifier(t2s_pairs):
-    chars = list(t2s_pairs)
-    table = str.maketrans({chars[i]: chars[i + 1] for i in range(0, len(chars) - 1, 2)})
-    return lambda text: re.sub(r"\W", "", text.translate(table))
+_JUDGE_PROC = None
+
+
+def _close_judge_proc():
+    global _JUDGE_PROC
+    proc = _JUDGE_PROC
+    _JUDGE_PROC = None
+    if proc is None:
+        return
+    try:
+        if proc.stdin:
+            proc.stdin.close()
+    except OSError:
+        pass
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+atexit.register(_close_judge_proc)
+
+
+def judge_text(turn, text, diagnostic=False):
+    global _JUDGE_PROC
+    if _JUDGE_PROC is None or _JUDGE_PROC.poll() is not None:
+        script = HERE / "telephony-caller-material.mjs"
+        _JUDGE_PROC = subprocess.Popen(
+            ["node", str(script), "--judge-text", "--stdio"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+        )
+    payload = json.dumps(
+        {"turn_id": turn, "text": text, "diagnostic": bool(diagnostic)},
+        ensure_ascii=False,
+    )
+    _JUDGE_PROC.stdin.write(payload + "\n")
+    _JUDGE_PROC.stdin.flush()
+    line = _JUDGE_PROC.stdout.readline()
+    if not line:
+        rc = _JUDGE_PROC.poll()
+        _close_judge_proc()
+        raise SystemExit(f"judge_text_eof:{turn}:exit={rc}")
+    return json.loads(line)
 
 
 def measure(recognisers, ulaw, plan, full):
     import audioop
 
-    clean = build_simplifier(plan["rules"]["traditional_to_simplified"])
-    terms = plan["turn"]["required_terms"]
-    phone_digits = plan["turn"].get("phone_digits")
+    is_diag = bool(plan.get("diagnostic_only"))
+    numbers_ok = plan.get("numbers_read_by_recipe") is not False
     positions = plan["rules"]["positions_ms"]
     allowed = len(positions) - plan["rules"]["minimum_positions"]
     pcm, _ = audioop.ratecv(audioop.ulaw2lin(ulaw, 2), 2, 1, 8000, 16000, None)
@@ -155,28 +239,8 @@ def measure(recognisers, ulaw, plan, full):
         for position in positions:
             text = hear(recogniser, pcm, position)
             heard[name].append({"position_ms": position, "text": text})
-            cleaned = clean(text)
-            if terms is None:
-                ok = cleaned == clean(plan["script"])
-            else:
-                cursor = 0
-                ok = True
-                for term in terms:
-                    t = clean(term)
-                    if phone_digits and t == phone_digits:
-                        continue
-                    pos = cleaned.find(t, cursor)
-                    if pos < 0:
-                        ok = False
-                        break
-                    cursor = pos + len(t)
-                if ok and phone_digits:
-                    dmap = str.maketrans("零〇一二三四五六七八九", "00123456789")
-                    dtext = cleaned.translate(dmap)
-                    ok = phone_digits in dtext
-                if ok:
-                    neg_re = re.compile(r"[不没别未无免]")
-                    ok = len(neg_re.findall(cleaned)) == len(neg_re.findall(clean(plan["script"])))
+            verdict = judge_text(plan["turn_id"], text, diagnostic=is_diag)
+            ok = bool(verdict["ok"]) and numbers_ok
             if ok:
                 engine_passed[name] += 1
             else:
@@ -184,7 +248,11 @@ def measure(recognisers, ulaw, plan, full):
             if failed > allowed and not full:
                 complete = name == list(recognisers)[-1] and position == positions[-1]
                 return heard, complete, False
-    passed_both = all(count >= plan["rules"]["minimum_positions"] for count in engine_passed.values())
+    passed_both = (
+        not is_diag
+        and numbers_ok
+        and all(count >= plan["rules"]["minimum_positions"] for count in engine_passed.values())
+    )
     return heard, True, passed_both
 
 
@@ -192,7 +260,8 @@ def replay(recognisers, manifest, record_file, work):
     record = json.loads(Path(record_file).read_text(encoding="utf-8"))
     is_diag = record["origin"] == "diagnostic_probe"
     plan = describe(record["turn_id"], diagnostic=is_diag)
-    if record["criterion_sha256"] != plan["criterion_sha256"]:
+    accepted = plan.get("accepted_criterion_sha256s", [plan["criterion_sha256"]])
+    if record["criterion_sha256"] not in accepted:
         raise SystemExit(f"criterion_mismatch: {record_file}")
     wav = Path(record_file).with_suffix(".wav")
     if record["origin"] == "corpus":
@@ -200,7 +269,10 @@ def replay(recognisers, manifest, record_file, work):
             (
                 CORPUS / entry["original"]["location"]
                 for entry in manifest
-                if entry["transcoded"]["sha256"] == record["pcmu_sha256"]
+                if entry["case_id"] == record["case_id"]
+                and entry["turn_id"] == record["turn_id"]
+                and entry["original"]["sha256"] == record["wav_sha256"]
+                and entry["transcoded"]["sha256"] == record["pcmu_sha256"]
             ),
             wav,
         )
@@ -299,9 +371,16 @@ def main():
                 name = f"{turn}.{recipe}.v{voice}.{take}{suffix}"
 
             json_path = options.out / f"{name}.json"
+            wav_out = options.out / f"{name}.wav"
+            ulaw_out = options.out / f"{name}.ulaw"
             if options.skip_existing and json_path.exists():
                 print(f"EXISTS {name}", flush=True)
                 continue
+            existing = [p for p in (json_path, wav_out, ulaw_out) if p.exists()]
+            if existing:
+                raise SystemExit(
+                    f"output_already_exists: {', '.join(str(p) for p in existing)}"
+                )
 
             wav, ulaw = work / f"{number}.wav", work / f"{number}.ulaw"
             if kind == "corpus":
@@ -338,12 +417,14 @@ def main():
                 "stopped_early": not complete,
                 "measurements": heard,
             }
-            if kind != "corpus" and (complete or options.keep_audio):
-                shutil.copyfile(wav, options.out / f"{name}.wav")
-                shutil.copyfile(ulaw, options.out / f"{name}.ulaw")
-            with open(json_path, "x", encoding="utf-8") as file:
-                json.dump(record, file, ensure_ascii=False, indent=2)
-                file.write("\n")
+            write_attempt_outputs(
+                options.out,
+                name,
+                record,
+                wav,
+                ulaw,
+                keep_audio=(kind != "corpus" and (complete or options.keep_audio)),
+            )
             counts = {k: len(v) for k, v in heard.items()}
             print(f"{name} {counts} complete={complete} passed_hint={passed_both}", flush=True)
             if passed_both and kind == "candidate":
