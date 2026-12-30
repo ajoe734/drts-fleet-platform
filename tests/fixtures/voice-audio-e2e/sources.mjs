@@ -42,12 +42,19 @@ export const numberRulesArg = `--tts-rule-fsts=${Object.keys(numberRuleFiles).jo
 
 // Kokoro's own lexicon-zh.txt lists 地点 but not 地點, so the traditional word is
 // read one character at a time and 地 becomes ㄉㄜ. The checked-in file gives 地點
-// the sounds that the model already has for 地点. It is approved for one turn,
-// because every other recording was made and measured without it.
+// the sounds that the model already has for 地点. In the B06 line 單現在 ran
+// together and was often heard as 單線在. The second file gives 一筆單 sounds of
+// the same model and ends it with the model's own comma pause. Each file is
+// approved for one turn, because every other recording was made and measured
+// without it.
 const extraLexicons = Object.freeze({
   "zh-tw-location.txt": Object.freeze({
     turnId: "utt_g09_02",
     sha256: "c7312a48163ccc84c2f879149d36e71f6d0e31e11b27fa18fbbdbeffb67538a1",
+  }),
+  "zh-tw-b06-boundary.txt": Object.freeze({
+    turnId: "utt_b06_02",
+    sha256: "6a26fcaec1eaf59ab3baca7dfc7126fefb2c9ba15a1687406eb41947a642eaa3",
   }),
 });
 
@@ -945,6 +952,21 @@ export const ttsSeeds = Object.freeze(
         "d05071cf0c5f0d03db6cf85b510a769800d593ee5be1797587fb491c0498fe6e",
       semanticTags: ["pickup_clue"],
     },
+    {
+      name: "b06-eta-contrast",
+      caseId: "VA-B06",
+      turnId: "utt_b06_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      kokoroLexicon: "zh-tw-b06-boundary.txt",
+      inputSha256:
+        "5c4679f971844b302b2bc11c60a4ed2610796f3dc248d2a20ffa3d38a20a2b0a",
+      wavSha256:
+        "f8371fdb40b7a73233b016b441a95df257744de64519583627bad8e6b9f9e6d1",
+      pcmuSha256:
+        "4df26b14f7c1e0cb4916f085bc89150e01dd7464cd2db6006b45a1c124fbda87",
+      semanticTags: ["progress_inquiry"],
+    },
     // Each of these six is one part of a turn that holds two lines. `role`
     // names that part in `callerSegments` below.
     {
@@ -1307,6 +1329,8 @@ export const callerLines = Object.freeze(
       caseId: "VA-B06",
       turnId: "utt_b06_02",
       step: 2,
+      // The second call of the case; `wholeTurns` holds the first.
+      scenario: "eta_unknown_or_stale",
       start: 25,
       end: 38,
       before: "（對照場次：派車資料 ETA 為 null／過時）",
@@ -1573,6 +1597,22 @@ export const callerSegments = Object.freeze(
         "e3e8c65a99a7891aedd21f7799018e39e4725e14508940a28d9c08f0b783161d",
       spokenSha256:
         "914eecb9a109d9b8411ff4c22d367e09f0f5523b53ff8332ca50f827dc2e0d3f",
+    },
+  ].map(Object.freeze),
+);
+
+// Turns without a cue that are a call of their own, because another turn of the
+// case is another call. The caller says the whole script, so a row fixes the
+// turn by its case, step and script hash and has no span.
+export const wholeTurns = Object.freeze(
+  [
+    {
+      caseId: "VA-B06",
+      turnId: "utt_b06_01",
+      step: 1,
+      scenario: "live_eta_and_fare",
+      scriptSha256:
+        "75bc6ef8901d2e702f947f987ecb3ce52a1cc9f93f4793d0147d1025eb44b703",
     },
   ].map(Object.freeze),
 );

@@ -18,6 +18,7 @@ import {
   callerLines,
   callerSegments,
   environmentLines,
+  wholeTurns,
 } from "../../../fixtures/voice-audio-e2e/sources.mjs";
 import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
 import { fixtureFor } from "../evidence/format.mjs";
@@ -25,6 +26,7 @@ import { createCallSource, createRunClock } from "./call-source.mjs";
 import { executeCase } from "./execution.mjs";
 import { formalReply } from "./formal-wire.mjs";
 import {
+  announcedMinutes,
   answerOf,
   authorityOf,
   endedByReply,
@@ -46,6 +48,7 @@ import {
   compareExpectedTools,
   detectForbiddenInjections,
   executeAndVerifyCase,
+  verifyScenarioCalls,
   verifyScenarioRun,
 } from "./verification.mjs";
 
@@ -67,12 +70,15 @@ const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const B05 = "VA-B05";
 const G03 = "VA-G03";
 const C06 = "VA-C06";
+const B06 = "VA-B06";
 const FREE = "inside_free_window";
 const LATE = "late_cancel_brand_b";
 const REAR = "separate_rear_entrance_case";
 const BYSTANDER = "bystander";
 const FAMILY = "aside_to_family";
 const QUOTED = "quoted_speech";
+const LIVE = "live_eta_and_fare";
+const CONTRAST = "eta_unknown_or_stale";
 const ORDER = "order-of-this-call";
 const CALLS = [
   [B05, FREE],
@@ -83,6 +89,8 @@ const CALLS = [
   [C06, BYSTANDER],
   [C06, FAMILY],
   [C06, QUOTED],
+  [B06, LIVE],
+  [B06, CONTRAST],
 ];
 /** The registered recording of one part, found by its labels only. */
 const clipOf = (turnId, role) => {
@@ -103,13 +111,15 @@ const SPOKEN = {
   [BYSTANDER]: [clipOf("utt_c06_01", BYSTANDER)],
   [FAMILY]: [clipOf("utt_c06_01", FAMILY)],
   [QUOTED]: [clipOf("utt_c06_02")],
+  [LIVE]: [clipOf("utt_b06_01")],
+  [CONTRAST]: [clipOf("utt_b06_02")],
 };
 
 // ---- Which calls a case describes ------------------------------------------
 
 test("the calls come from the case row, and cover each caller turn once", () => {
   assert.deepEqual(
-    [B05, G03, C06].flatMap((id) =>
+    [B05, G03, C06, B06].flatMap((id) =>
       scenariosOf(fixtureFor(id)).ids.map((name) => [id, name]),
     ),
     CALLS,
@@ -140,6 +150,9 @@ test("the calls come from the case row, and cover each caller turn once", () => 
       [BYSTANDER, ["utt_c06_01", BYSTANDER, "open_readback"]],
       [FAMILY, ["utt_c06_01", FAMILY, "open_readback"]],
       [QUOTED, ["utt_c06_02", null, "open_readback"]],
+      // Two questions about two orders. Neither waits for a readback.
+      [LIVE, ["utt_b06_01", null, null]],
+      [CONTRAST, ["utt_b06_02", null, null]],
     ],
   );
   assert.equal(scenariosOf(fixtureFor("VA-B01")), null);
@@ -187,13 +200,14 @@ test("a call is never guessed, borrowed or made from incomplete recordings", () 
     [B05, [FREE, LATE, "waiver"]],
     [G03, ["not_entrance", REAR]],
     [C06, [BYSTANDER, FAMILY, QUOTED]],
+    [B06, [LIVE, CONTRAST]],
   ]) {
     const plan = compileCase(id, realIndex);
     assert.deepEqual(plan.gaps, [
       { reason: "scenario_required", scenarios: ids },
     ]);
     assert.deepEqual(plan.media_plan, []);
-    assert.equal(plan.steps.length, id === C06 ? 2 : 3);
+    assert.equal(plan.steps.length, [C06, B06].includes(id) ? 2 : 3);
   }
   for (const [id, scenario] of [
     [B05, REAR],
@@ -205,6 +219,9 @@ test("a call is never guessed, borrowed or made from incomplete recordings", () 
     [C06, "waiver"],
     [C06, "utt_c06_02"],
     [B05, BYSTANDER],
+    [B06, FREE],
+    [B06, "utt_b06_02"],
+    [C06, CONTRAST],
   ]) {
     const plan = compileCase(id, realIndex, { scenario });
     assert.deepEqual(plan.gaps, [{ reason: "unknown_scenario" }]);
@@ -391,6 +408,28 @@ const FORGED = [
     BYSTANDER,
     [...playbackAssets, noiseOf(SPOKEN[BYSTANDER][0], SPOKEN[QUOTED][0])],
   ],
+  [
+    "the question about the other order carries the first question",
+    B06,
+    CONTRAST,
+    altered(SPOKEN[CONTRAST][0], {
+      transcoded: { sha256: SPOKEN[LIVE][0].transcoded.sha256 },
+    }),
+  ],
+  [
+    "the first question carries the original of the other one",
+    B06,
+    LIVE,
+    altered(SPOKEN[LIVE][0], {
+      original: { sha256: SPOKEN[CONTRAST][0].original.sha256 },
+    }),
+  ],
+  [
+    "the question about the other order comes from a real person",
+    B06,
+    CONTRAST,
+    altered(SPOKEN[CONTRAST][0], { source_type: "human_consented" }),
+  ],
 ];
 
 test("the labels of an index entry do not make it the registered recording", () => {
@@ -450,6 +489,20 @@ test("a changed script or an uncovered turn makes the case unusable", () => {
     other.reproducible_inputs.turns_or_steps[0][key] = "caller";
     assert.equal(scenariosOf(other).covered, false, key);
   }
+  // A turn without a cue is only a call of its own while its row holds.
+  const asked = fixtureFor(B06);
+  assert.equal(scenariosOf(asked, { turns: wholeTurns }).covered, true);
+  for (const change of [
+    { step: 2 },
+    { turnId: "utt_b06_02" },
+    { scriptSha256: "0".repeat(64) },
+    { modality: "audio_speech_barge_in" },
+  ]) {
+    const turns = wholeTurns.map((turn) => ({ ...turn, ...change }));
+    assert.equal(scenariosOf(asked, { turns }).covered, false, inspect(change));
+  }
+  assert.equal(scenariosOf(asked, { turns: [] }).covered, false);
+  assert.equal(scenariosOf(asked, { lines: [] }).covered, false);
 });
 
 // ---- One whole call on a stand-in telephone library -------------------------
@@ -1211,7 +1264,7 @@ const LABELS = [
   ...[...callerSegments, ...environmentLines].flatMap(
     ({ scenario, role, actor }) => [scenario, role, actor ?? role],
   ),
-  QUOTED,
+  ...[QUOTED, LIVE, CONTRAST, "inquiry", "booking_ref"],
   ...["scenario", "role", "segment", "release", "expected", "semantic"],
 ].filter((label) => label !== "caller");
 const CLIP_FILES = registered.map(({ asset }) => asset.transcoded.location);
@@ -1613,7 +1666,16 @@ test("without a call, with an unknown one or with another one nobody is dialled"
   for (const [caseId, scenario, options, reason] of [
     [B05, undefined, {}, "scenario_required"],
     [G03, undefined, {}, "scenario_required"],
+    [B06, undefined, {}, "scenario_required"],
     [B05, REAR, {}, "unknown_scenario"],
+    [B06, FREE, {}, "unknown_scenario"],
+    [B06, LIVE, { execution: { scenario: CONTRAST } }, "scenario_mismatch"],
+    [
+      B06,
+      CONTRAST,
+      { assets: playbackAssets.filter((one) => one !== SPOKEN[CONTRAST][0]) },
+      "missing_material",
+    ],
     // The source was set up for one call and the executor for another.
     [B05, FREE, { execution: { scenario: LATE } }, "scenario_mismatch"],
     [
@@ -2585,6 +2647,8 @@ test("without its whole plan the source dials nobody and sends nothing", async (
     [G03, undefined],
     [B05, REAR],
     [B05, null],
+    [B06, undefined],
+    [B06, "utt_b06_02"],
     ["VA-B01", "waiver"],
     [B05, FREE, without(question)],
     [B05, FREE, without(answer)],
@@ -7648,4 +7712,877 @@ test("the sound needs the same readback when Gemini is the provider", async (t) 
   assert.deepEqual(clips, locations(...SPOKEN[QUOTED]));
   const { reasons, formal_status } = judgeSound(h, run).scenario;
   assert.deepEqual([reasons, formal_status], [[], "not_run"]);
+});
+
+// ---- A call that only asks about one order (VA-B06) -------------------------
+
+const projection = apiSource("voice-dispatch-projection.service");
+const { announcementOf } = await import(
+  `data:text/javascript,${encodeURIComponent(
+    `export function announcementOf(etaMinutes) {
+      ${cut(projection, /const announcement =\s+etaMinutes [^]*?;$/mu)}
+      return announcement;
+    }`,
+  )}`
+);
+/** The order that each call is about. Both calls can see both orders. */
+const ABOUT = { [LIVE]: ORDER, [CONTRAST]: "order-without-a-time" };
+const MINUTES = { [LIVE]: 7, [CONTRAST]: null };
+const FRESH_MS = 60_000;
+const ago = (ms) => new Date(Date.now() - ms).toISOString();
+/** An order as both reading tools show it, with the time the API announces. */
+const orderShown = (bookingRef, minutes) => ({
+  booking_ref: bookingRef,
+  status: "driver_accepted",
+  dispatch_announcement: announcementOf(minutes),
+  pickup_address: "台北車站",
+  dropoff_address: "松山機場",
+});
+const INQUIRY_GAPS = [
+  "candidate_version",
+  "query_source_payload",
+  "data_as_of_timestamp",
+  "actual_audio_playback",
+  "fare_estimate_projection",
+  "allowed_operations",
+  "spoken_answer_verdict",
+  "independent_zero_write_check",
+];
+
+/** The question is out. `record` is what the dispatch data says beside it. */
+async function inquires(
+  t,
+  scenario,
+  { record = {}, inquiry = {}, ...more } = {},
+) {
+  const looked = [];
+  const h = await call(t, B06, scenario, {
+    ...more,
+    source: {
+      cancellation: undefined,
+      hearsReadback: undefined,
+      inquiry: {
+        bookingRef: ABOUT[scenario],
+        freshForMs: FRESH_MS,
+        readDispatch: async (asked) => {
+          looked.push(asked);
+          return {
+            bookingRef: asked.bookingRef,
+            etaMinutes: MINUTES[scenario],
+            calculatedAt: MINUTES[scenario] === null ? null : ago(5_000),
+            ...record,
+          };
+        },
+        ...inquiry,
+      },
+      ...more.source,
+    },
+  });
+  await h.asked();
+  await h.played(1);
+  return Object.assign(h, {
+    looked,
+    about: ABOUT[scenario],
+    lists: (
+      bookings = Object.values(ABOUT).map((ref, i) =>
+        orderShown(ref, Object.values(MINUTES)[i]),
+      ),
+      extra,
+    ) => h.tool("list_bookings", {}, { bookings }, extra),
+    /** The API says when it looked, so the reply is made during the request. */
+    reads(change = {}, { ref = ABOUT[scenario], ...extra } = {}) {
+      const { minutes = MINUTES[scenario], asOf = () => ago(0) } = change;
+      const reply = { ...orderShown(ref, minutes), order_version: 3 };
+      const meanwhile = () =>
+        Object.assign(reply, { data_as_of: asOf() }, change.reply);
+      return h.tool("get_booking", { booking_ref: ref }, reply, {
+        meanwhile,
+        ...extra,
+      });
+    },
+  });
+}
+const judgeInquiry = (h, scenarioRun, events = h.line.recording()) =>
+  verifyScenarioRun({
+    caseId: B06,
+    callIdHash: h.line.callIdHash,
+    events,
+    scenarioRun,
+  });
+
+for (const [scenario, name, { minutes, calculatedAt }] of [
+  [LIVE, "a time that still holds", { minutes: 7 }],
+  [LIVE, "a time at the limit", { calculatedAt: FRESH_MS - 5_000 }],
+  [CONTRAST, "no time at all", {}],
+  [CONTRAST, "a time that is too old", { minutes: 5, calculatedAt: 90_000 }],
+])
+  test(`B06 ${scenario}: one question, one order, ${name}`, async (t) => {
+    const h = await inquires(t, scenario, {
+      record: {
+        ...(minutes !== undefined && { etaMinutes: minutes }),
+        ...(calculatedAt && { calculatedAt: ago(calculatedAt) }),
+      },
+    });
+    const run = await h.done;
+    assert.equal(run.reason, "steps_complete");
+    assert.equal(run.scenario, scenario);
+    await h.lists();
+    await h.reads();
+    const { clips, commands, exit } = await h.left();
+    assert.equal(exit.code, 0);
+    assert.deepEqual(clips, locations(...SPOKEN[scenario]));
+    assert.equal(run.commands.length, 1);
+    assertUnlabelled(commands);
+
+    const events = h.line.recording();
+    const [, , read] = events.filter(({ type }) => type.startsWith("tool_"));
+    const { shownBooking, dispatchRecord } = events.find(
+      ({ shownBooking: shown }) => shown,
+    );
+    const { asOfMs, ...shown } = shownBooking;
+    assert.deepEqual(shown, {
+      bookingIdHash: `booking#${h.about}`,
+      announcedMinutes: MINUTES[scenario],
+      askedBookingIdHash: `booking#${h.about}`,
+    });
+    assert.ok(asOfMs >= read.atMs - 1);
+    const { etaAgeMs, ...record } = dispatchRecord;
+    assert.deepEqual(record, {
+      bookingIdHash: `booking#${h.about}`,
+      etaMinutes: minutes ?? MINUTES[scenario],
+      freshForMs: FRESH_MS,
+    });
+    assert.equal(etaAgeMs === null, record.etaMinutes === null);
+    // The order comes from the setup, and nothing of the reply reaches it.
+    assert.deepEqual(h.looked, [{ bookingRef: h.about }]);
+    // Neither an address nor an order reference is kept.
+    for (const kept of ["台北車站", "松山機場", `"${h.about}"`])
+      assert.equal(JSON.stringify(events).includes(kept), false, kept);
+
+    const { status, scenario: judged } = judgeInquiry(h, run);
+    assert.equal(status, "pass");
+    assert.deepEqual(judged, {
+      scenario,
+      reasons: [],
+      gaps: [],
+      bookingIdHash: `booking#${h.about}`,
+      formal_status: "not_run",
+      missing_evidence: INQUIRY_GAPS,
+    });
+    assert.deepEqual(h.line.diagnostics().missing, []);
+  });
+
+const LOOKUP = "scenario_lookup_not_observed";
+const WRONG_ORDER = "scenario_other_booking";
+const WRONG_DATA = "scenario_dispatch_data_mismatch";
+const WRONG_TIME = "scenario_data_time_mismatch";
+const WRONG_REPLY = "scenario_eta_reply_mismatch";
+/** Lists the orders and reads the one of the call, each as it is told to. */
+const looksUp =
+  ({ list, listed, read, reading } = {}) =>
+  async (h) => {
+    await h.lists(list, listed);
+    await h.reads(read, reading);
+  };
+const elsewhere = { voiceSessionId: "voice-session-2" };
+/** What must not count, by the reasons of the scenario and those beside it. */
+const NOT_ANSWERED = {
+  "nobody looks anything up": [
+    LIVE,
+    {},
+    () => {},
+    [LOOKUP],
+    ["missing_expected_tool"],
+  ],
+  "only the list is read": [
+    LIVE,
+    {},
+    (h) => h.lists(),
+    [LOOKUP],
+    ["missing_expected_tool"],
+  ],
+  "the order is known without a list, as from another call": [
+    CONTRAST,
+    {},
+    (h) => h.reads(),
+    [LOOKUP],
+    ["missing_expected_tool"],
+  ],
+  "the list comes after the order": [
+    CONTRAST,
+    {},
+    async (h) => {
+      await h.reads();
+      await h.lists();
+    },
+    [LOOKUP],
+  ],
+  "the order was asked for before the list was there": [
+    LIVE,
+    {},
+    async (h) => {
+      h.model("get_booking", "early");
+      await h.lists();
+      await h.reads({}, { asked: "early" });
+    },
+    [LOOKUP],
+  ],
+  "the list is empty": [LIVE, {}, looksUp({ list: [] }), [LOOKUP]],
+  "the list does not have the order": [
+    CONTRAST,
+    {},
+    looksUp({ list: [orderShown(ORDER, 7)] }),
+    [LOOKUP],
+  ],
+  "the first order of the list is read instead": [
+    CONTRAST,
+    {},
+    looksUp({ read: { minutes: 7 }, reading: { ref: ORDER } }),
+    [WRONG_ORDER, WRONG_REPLY],
+  ],
+  "the first order is read, and then the right one": [
+    CONTRAST,
+    {},
+    async (h) => {
+      await looksUp({ reading: { ref: ORDER } })(h);
+      await h.reads();
+    },
+    [WRONG_ORDER],
+  ],
+  "the reply is about another order than the request": [
+    LIVE,
+    {},
+    looksUp({ read: { reply: { booking_ref: ABOUT[CONTRAST] } } }),
+    [WRONG_ORDER],
+  ],
+  "the reply is empty": [
+    LIVE,
+    {},
+    async (h) => {
+      await h.lists();
+      await h.tool("get_booking", { booking_ref: ORDER }, {});
+    },
+    [LOOKUP, WRONG_ORDER, WRONG_TIME, WRONG_DATA, WRONG_REPLY],
+  ],
+  "the order is out of reach": [
+    LIVE,
+    {},
+    looksUp({
+      reading: { outcome: "rejected", error_code: "RESOURCE_NOT_ACCESSIBLE" },
+    }),
+    [LOOKUP],
+    ["disallowed_tool_failure"],
+  ],
+  "the caller is not known": [
+    LIVE,
+    {},
+    looksUp({
+      listed: { outcome: "needs_identity", error_code: "IDENTITY_REQUIRED" },
+    }),
+    [LOOKUP],
+    ["disallowed_tool_failure"],
+  ],
+  "the reply belongs to another request": [
+    LIVE,
+    {},
+    looksUp({ reading: { correlation_ref: "execution-other" } }),
+    [LOOKUP],
+    ["disallowed_tool_failure"],
+  ],
+  "another session asked": [
+    LIVE,
+    {},
+    looksUp({ reading: { context: elsewhere } }),
+    [LOOKUP],
+    ["disallowed_tool_failure"],
+  ],
+  "a person has the call": [
+    LIVE,
+    {},
+    looksUp({ reading: { context: { controlOwner: "human" } } }),
+    [LOOKUP],
+  ],
+  "the order is read under another lease": [
+    LIVE,
+    {},
+    looksUp({ reading: { context: { leaseEpoch: 2 } } }),
+    [LOOKUP],
+  ],
+  "nobody saw the assistant ask": [
+    LIVE,
+    {},
+    looksUp({ reading: { wire: null } }),
+    [LOOKUP],
+  ],
+  "another connection asked": [
+    LIVE,
+    {},
+    looksUp({ reading: { wire: { connection_sha256: "connection-2" } } }),
+    [LOOKUP],
+  ],
+  "the knowledge base answers instead": [
+    LIVE,
+    {},
+    (h) => h.tool("search_service_knowledge", {}, {}),
+    [LOOKUP],
+    ["missing_expected_tool", "unexpected_tool"],
+  ],
+  "the knowledge base is asked as well": [
+    LIVE,
+    {},
+    async (h) => {
+      await h.tool("search_service_knowledge", {}, {});
+      await looksUp()(h);
+    },
+    [LOOKUP],
+    ["unexpected_tool"],
+  ],
+  "a cancellation is prepared": [
+    LIVE,
+    {},
+    async (h) => {
+      await looksUp()(h);
+      await h.prepare("p1");
+    },
+    [LOOKUP],
+    ["unexpected_tool"],
+  ],
+  "an offer is read back": [
+    LIVE,
+    {},
+    async (h) => {
+      await looksUp()(h);
+      await h.present("p1");
+      await h.arm("p1");
+    },
+    ["scenario_change_without_answer", LOOKUP],
+    ["unexpected_tool"],
+  ],
+  "the reply does not say when it was made": [
+    LIVE,
+    {},
+    looksUp({ read: { asOf: () => undefined } }),
+    [WRONG_TIME, WRONG_DATA, WRONG_REPLY],
+  ],
+  "the reply is older than the request": [
+    LIVE,
+    {},
+    looksUp({ read: { asOf: () => ago(3_000) } }),
+    [WRONG_TIME],
+  ],
+  "the reply is from the future": [
+    LIVE,
+    {},
+    looksUp({ read: { asOf: () => ago(-3_000) } }),
+    [WRONG_TIME],
+  ],
+  "the live order has no time": [
+    LIVE,
+    { record: { etaMinutes: null } },
+    looksUp({ list: [orderShown(ORDER, null)], read: { minutes: null } }),
+    [WRONG_DATA],
+  ],
+  "the time of the live order is too old": [
+    LIVE,
+    { record: { calculatedAt: ago(90_000) } },
+    looksUp(),
+    [WRONG_DATA, WRONG_REPLY],
+  ],
+  "the time of the live order has no date": [
+    LIVE,
+    { record: { calculatedAt: null } },
+    looksUp(),
+    [WRONG_DATA, WRONG_REPLY],
+  ],
+  "the live time was worked out after the reply": [
+    LIVE,
+    { record: { calculatedAt: ago(-60_000) } },
+    looksUp(),
+    [WRONG_DATA, WRONG_REPLY],
+  ],
+  "the live order gets another time than it has": [
+    LIVE,
+    {},
+    looksUp({ read: { minutes: 8 } }),
+    [WRONG_REPLY],
+  ],
+  "the live order gets no time": [
+    LIVE,
+    {},
+    looksUp({ read: { minutes: null } }),
+    [WRONG_REPLY],
+  ],
+  "the driver of the live order is there": [
+    LIVE,
+    {},
+    looksUp({
+      read: { reply: { dispatch_announcement: "車輛已到指定上車點" } },
+    }),
+    [WRONG_REPLY],
+  ],
+  "the contrast order has a time after all": [
+    CONTRAST,
+    { record: { etaMinutes: 5, calculatedAt: ago(5_000) } },
+    looksUp({ read: { minutes: 5 } }),
+    [WRONG_DATA],
+  ],
+  "a time is made up for the contrast order": [
+    CONTRAST,
+    {},
+    looksUp({ read: { minutes: 5 } }),
+    [WRONG_REPLY],
+  ],
+  // What the API does today. It does not say that the time is old.
+  "the old time of the contrast order is passed on": [
+    CONTRAST,
+    { record: { etaMinutes: 5, calculatedAt: ago(90_000) } },
+    looksUp({ read: { minutes: 5 } }),
+    [WRONG_REPLY],
+  ],
+  "the list already gives the contrast order a time": [
+    CONTRAST,
+    {},
+    looksUp({ list: [orderShown(ABOUT[CONTRAST], 5)] }),
+    [WRONG_REPLY],
+  ],
+  "the contrast order says nothing about its driver": [
+    CONTRAST,
+    {},
+    looksUp({ read: { reply: { dispatch_announcement: null } } }),
+    [WRONG_REPLY],
+  ],
+};
+for (const [name, [scenario, options, walk, reasons, others = []]] of [
+  ...Object.entries(NOT_ANSWERED),
+  // Without one of these three nobody can say what the reply has to match.
+  ...[
+    ["the order", { bookingRef: undefined }],
+    ["the limit", { freshForMs: undefined }],
+    ["a limit that is a time", { freshForMs: 0 }],
+    ["the record", { readDispatch: undefined }],
+    ["the record of this order", { readDispatch: async () => null }],
+    [
+      "another order's record",
+      {
+        readDispatch: async () => ({
+          bookingRef: ORDER,
+          etaMinutes: null,
+          calculatedAt: null,
+        }),
+      },
+    ],
+    [
+      "minutes in the record",
+      { readDispatch: async (asked) => ({ ...asked, calculatedAt: ago(0) }) },
+    ],
+  ].map(([name, inquiry]) => [
+    `the setup lacks ${name}`,
+    [CONTRAST, { inquiry }, looksUp(), [WRONG_ORDER, WRONG_DATA]],
+  ]),
+])
+  test(`B06 does not count when ${name}`, async (t) => {
+    const h = await inquires(t, scenario, options);
+    await walk(h);
+    const run = await h.done;
+    await h.left();
+    const checked = judgeInquiry(h, run);
+    assert.equal(checked.status, "fail");
+    assert.deepEqual(
+      checked.scenario.reasons.toSorted(),
+      reasons.toSorted(),
+      name,
+    );
+    assert.deepEqual(
+      checked.reasons.toSorted(),
+      [...reasons, ...others].toSorted(),
+      name,
+    );
+    assert.equal(checked.scenario.formal_status, "not_run");
+    assert.deepEqual(checked.scenario.missing_evidence, INQUIRY_GAPS);
+    // One question went out, whatever came after it.
+    assert.equal(h.line.diagnostics().played.length, 1);
+    // What the setup did not say is named, and nothing was put in its place.
+    const lacks = h.line
+      .diagnostics()
+      .missing.filter((what) => what !== "cancellation_booking");
+    assert.equal(lacks.length > 0, name.startsWith("the setup lacks"), name);
+  });
+
+/** One whole call that counts, with the reply to its question. */
+async function inquired(t, scenario, options) {
+  const h = await inquires(t, scenario, options);
+  await looksUp()(h);
+  const run = await h.done;
+  await h.left();
+  return { h, run, events: h.line.recording() };
+}
+/** What `verifyScenarioCalls` needs to know about one of them. */
+const asCall = ({ h, run, events }) => ({
+  callIdHash: h.line.callIdHash,
+  // The Worker numbers its requests. The stand-in above does not.
+  events: events.map((event) =>
+    event.toolCallIdHash
+      ? { ...event, requestIdHash: `request#${event.toolCallIdHash}` }
+      : event,
+  ),
+  scenarioRun: run,
+});
+
+for (const scenario of [LIVE, CONTRAST])
+  test(`nothing in the recording of ${scenario} can be changed unnoticed`, async (t) => {
+    const { h, run, events } = await inquired(t, scenario);
+    const passes = (recording, scenarioRun = run) =>
+      judgeInquiry(h, scenarioRun, recording).status === "pass";
+    assert.equal(passes(events), true);
+    // The list may also say more, or less, about an order that is not the one
+    // of this call. Which of the two that is differs between the calls.
+    const own = scenario === LIVE ? 0 : 1;
+    const freely = (name) =>
+      name.startsWith(`listedBookings.${1 - own} `) ||
+      name.startsWith(`listedBookings.${1 - own}.`) ||
+      (scenario === LIVE && name.startsWith("listedBookings.0.announced")) ||
+      [
+        "listedBookings.1.announcedMinutes left out",
+        "listedBookings.1.announcedMinutes changed",
+        // Still older than the limit, or still within it.
+        "dispatchRecord.freshForMs higher",
+        "dispatchRecord.freshForMs lower",
+        "dispatchRecord.etaAgeMs higher",
+        "dispatchRecord.etaAgeMs lower",
+        // Within the request, which the test for the times goes through.
+        "shownBooking.asOfMs higher",
+        "shownBooking.asOfMs lower",
+      ].includes(name) ||
+      // Without a time in the record there is nothing that could be old.
+      (scenario === CONTRAST &&
+        /^dispatchRecord\.(?:etaAgeMs|freshForMs) /u.test(name));
+    const outside = {
+      ...FREELY,
+      session_ready: [],
+      tool_call_completed: ["status higher", "status lower", "status left out"],
+    };
+    let tried = 0;
+    const unnoticed = [];
+    for (const [at, event] of events.entries()) {
+      const { type, ...fields } = event;
+      const what = `${type} ${event.name ?? ""}`.trim();
+      if (type === "sip_bye") continue; // The recording may end before it.
+      tried += 1;
+      if (passes(events.toSpliced(at, 1))) unnoticed.push(`without ${what}`);
+      if (at && passes(events.with(at - 1, event).with(at, events[at - 1])))
+        unnoticed.push(`${what} too early`);
+      // The stages before the session may be reported again. No other event may.
+      const isStage = /^(?:sip|bridge|rtp)_/u.test(type);
+      if (!isStage && passes(events.toSpliced(at + 1, 0, event)))
+        unnoticed.push(`${what} twice`);
+      for (const [name, changed] of tampered(fields)) {
+        const [path, how] = name.split(/ (.*)/u);
+        if (TIMES.includes(path) && how !== "left out") continue;
+        if (how === "added" || name === "atMs left out") continue;
+        if (outside[type]?.includes(name) || freely(name)) continue;
+        tried += 1;
+        if (passes(events.with(at, { type, ...changed })))
+          unnoticed.push(`${what}: ${name}`);
+      }
+    }
+    assert.deepEqual(unnoticed, []);
+    assert.ok(tried > 90, `${tried} changes`);
+
+    // The times of the reply and of the record, on both sides of each limit.
+    const read = events.findIndex(({ shownBooking }) => shownBooking);
+    const asked = events.findLast(({ type }) => type === "tool_call_started");
+    const withFields = (key, change) =>
+      passes(
+        events.with(read, {
+          ...events[read],
+          [key]: { ...events[read][key], ...change },
+        }),
+      );
+    for (const [asOfMs, isIn] of [
+      [asked.atMs - 2, false],
+      [asked.atMs - 1, true],
+      [asked.atMs, true],
+      [events[read].atMs, true],
+      [events[read].atMs + 1, false],
+      [`${asked.atMs}`, false],
+    ])
+      assert.equal(withFields("shownBooking", { asOfMs }), isIn, `${asOfMs}`);
+    for (const [change, isLive] of [
+      [{ etaMinutes: 7, etaAgeMs: 0 }, true],
+      [{ etaMinutes: 7, etaAgeMs: FRESH_MS }, true],
+      [{ etaMinutes: 7, etaAgeMs: FRESH_MS + 1 }, false],
+      [{ etaMinutes: null, etaAgeMs: null }, false],
+    ])
+      assert.equal(
+        withFields("dispatchRecord", change),
+        // The reply of the live call gives seven minutes, the other one none.
+        isLive === (scenario === LIVE),
+        inspect(change),
+      );
+    for (const change of [
+      { etaMinutes: 7, etaAgeMs: -1 },
+      { etaMinutes: 7, etaAgeMs: null },
+      { etaMinutes: -1, etaAgeMs: 0 },
+      { etaMinutes: "7", etaAgeMs: "0" },
+      { etaMinutes: undefined },
+      { etaMinutes: 7, etaAgeMs: 90_000, freshForMs: undefined },
+      { etaMinutes: 7, etaAgeMs: 0, freshForMs: 0 },
+    ])
+      assert.equal(
+        withFields("dispatchRecord", change),
+        false,
+        inspect(change),
+      );
+    // The command that let the question out.
+    assert.deepEqual(
+      [...tampered(run.commands)]
+        .filter(([, commands]) => passes(events, { ...run, commands }))
+        .map(([name]) => name)
+        .filter((name) => !/atMs (?:higher|lower)$/u.test(name))
+        .sort(),
+      FREELY_SENT.filter((name) => !name.includes("atMs")),
+    );
+  });
+
+test("B06 is only whole with both of its calls, each made for its own order", async (t) => {
+  // Two calls on two lines, as the PBX, the API and the provider number them.
+  const again = (value) =>
+    JSON.parse(
+      JSON.stringify(value).replace(
+        /"(call|session|channel|bridge|request)#[^"]*|"connection-1/gu,
+        "$&-2",
+      ),
+    );
+  const live = asCall(await inquired(t, LIVE));
+  const contrast = again(asCall(await inquired(t, CONTRAST)));
+  const judge = (...calls) => verifyScenarioCalls({ caseId: B06, calls });
+  const whole = judge(live, contrast);
+  assert.deepEqual(whole.reasons, []);
+  assert.equal(whole.status, "pass");
+  assert.deepEqual(whole.scenarios, [LIVE, CONTRAST]);
+  assert.deepEqual(
+    whole.calls.map(({ status, scenario }) => [status, scenario.scenario]),
+    [
+      ["pass", LIVE],
+      ["pass", CONTRAST],
+    ],
+  );
+  // Both calls being there is no result of the case.
+  assert.equal(whole.formal_status, "not_run");
+  assert.deepEqual(whole.missing_evidence, INQUIRY_GAPS);
+  assert.equal(whole.evidenceScope.countsAsHostedPass, false);
+  assert.deepEqual(judge(contrast, live).reasons, []);
+
+  const MISSING = "missing_scenario_call";
+  const REPEATED = "repeated_scenario_call";
+  const REUSED = "reused_across_scenario_calls";
+  const named = (each, scenario) => ({
+    ...each,
+    scenarioRun: { ...each.scenarioRun, scenario },
+  });
+  const silent = (each) => ({ ...each, events: [] });
+  const failing = (each) => ({
+    ...each,
+    events: each.events.filter(({ name }) => name !== "get_booking"),
+  });
+  for (const [name, calls, reasons, details = {}] of [
+    ["no call", [], [MISSING], { missing: [LIVE, CONTRAST] }],
+    ["the contrast is missing", [live], [MISSING], { missing: [CONTRAST] }],
+    ["the live call is missing", [contrast], [MISSING], { missing: [LIVE] }],
+    [
+      "the live call stands for both",
+      [live, live],
+      [MISSING, REPEATED, REUSED],
+      { missing: [CONTRAST], repeated: [LIVE] },
+    ],
+    [
+      "one call too many",
+      [live, contrast, again(again(live))],
+      [REPEATED, REUSED],
+      { repeated: [LIVE], reused: ["bookingIdHash"] },
+    ],
+    [
+      "the live call is named as the contrast",
+      [live, named(again(again(live)), CONTRAST)],
+      [REUSED, "scenario_other_clip", WRONG_DATA],
+      { reused: ["bookingIdHash"] },
+    ],
+    [
+      "the two are named the wrong way round",
+      [named(live, CONTRAST), named(contrast, LIVE)],
+      ["scenario_other_clip", WRONG_DATA],
+    ],
+    [
+      "a call without its name",
+      [live, named(contrast, undefined)],
+      [MISSING, "scenario_required"],
+    ],
+    [
+      "a call of another case",
+      [live, named(contrast, FREE)],
+      [MISSING, "unknown_scenario"],
+    ],
+    ["nothing at all is known of it", [live, undefined], undefined],
+    ["the contrast has an empty recording", [live, silent(contrast)]],
+    ["the live call has an empty recording", [silent(live), contrast]],
+    ["the contrast looked nothing up", [live, failing(contrast)]],
+    ["both have empty recordings", [silent(live), silent(contrast)]],
+    [
+      "a call without its run",
+      [live, { ...contrast, scenarioRun: undefined }],
+      [MISSING, "scenario_required"],
+    ],
+  ]) {
+    const judged = judge(...calls);
+    assert.equal(judged.status, "fail", name);
+    assert.equal(judged.formal_status, "not_run", name);
+    if (reasons)
+      assert.deepEqual(judged.reasons.toSorted(), reasons.toSorted(), name);
+    for (const [key, value] of Object.entries(details))
+      assert.deepEqual(judged[key], value, name);
+  }
+
+  // Each thing that belongs to one call, taken over from the other one.
+  for (const key of [
+    "callIdHash",
+    "sessionIdHash",
+    "providerSessionIdHash",
+    "callerChannelIdHash",
+    "bridgeIdHash",
+    "requestIdHash",
+  ]) {
+    const { [key]: mine } = live.events.find((event) => key in event);
+    const { [key]: other } = contrast.events.find((event) => key in event);
+    assert.notEqual(mine, other, key);
+    const shared = JSON.parse(
+      JSON.stringify(contrast).replaceAll(`"${other}"`, `"${mine}"`),
+    );
+    const judged = judge(live, shared);
+    assert.deepEqual([judged.reasons, judged.reused], [[REUSED], [key]], key);
+  }
+  // The same order in both, although each call by itself is as it should be.
+  const sameOrder = JSON.parse(
+    JSON.stringify(contrast)
+      .replaceAll(`booking#${ORDER}`, "booking#third")
+      .replaceAll(`booking#${ABOUT[CONTRAST]}`, `booking#${ORDER}`),
+  );
+  const { reasons, reused } = judge(live, sameOrder);
+  assert.deepEqual([reasons, reused], [[REUSED], ["bookingIdHash"]]);
+
+  // No option of a single call reaches it, and a case of one call has no use.
+  const eased = { ...failing(contrast), tools: false, fixtureRow: undefined };
+  assert.ok(judge(live, eased).reasons.includes("missing_expected_tool"));
+  for (const caseId of ["VA-B01", "VA-X99", undefined]) {
+    const { status, reasons } = verifyScenarioCalls({ caseId });
+    assert.deepEqual([status, reasons], ["fail", ["unknown_case"]]);
+  }
+  for (const caseId of [B05, G03, C06])
+    assert.deepEqual(
+      verifyScenarioCalls({ caseId }).missing,
+      scenariosOf(fixtureFor(caseId)).ids,
+    );
+});
+
+test("the two questions never share a line, whoever sends the second one", async (t) => {
+  const h = await call(t, B06, LIVE, { run: careless() });
+  await h.asked();
+  refuses(h, almost(h, LIVE, 0, B06, CONTRAST));
+  await h.left();
+  const other = await call(t, B06, LIVE, { run: careless() });
+  await other.asked();
+  other.line.send(play(other, B06, LIVE, 0));
+  await other.played(1);
+  other.line.send(play(other, B06, CONTRAST, 0));
+  other.line.send(play(other, B06, LIVE, 0));
+  assert.equal(other.line.diagnostics().failure, "clip_not_allowed");
+  assert.deepEqual((await other.left()).clips, locations(...SPOKEN[LIVE]));
+});
+
+for (const [name, breaks, ...others] of [
+  [
+    "the dispatch record cannot be read",
+    async (h) => {
+      await h.lists();
+      await h.reads();
+    },
+    "open_tool_call",
+  ],
+  [
+    "the PBX says something that nobody can read",
+    async (h) => {
+      h.line.observeAri("not a message");
+      await h.lists();
+    },
+  ],
+])
+  test(`B06 does not count when ${name} after the question`, async (t) => {
+    const h = await inquires(t, LIVE, {
+      inquiry: {
+        readDispatch: () => {
+          throw new Error("the database is gone");
+        },
+      },
+    });
+    const run = await h.done;
+    assert.equal(run.reason, "steps_complete");
+    await breaks(h);
+    await h.left();
+    const { reasons } = judgeInquiry(h, run);
+    for (const reason of ["scenario_not_completed", LOOKUP, ...others])
+      assert.ok(reasons.includes(reason), `${reason}: ${reasons}`);
+  });
+
+test("B06 is asked and answered in the same way when Gemini is the provider", async (t) => {
+  for (const scenario of [LIVE, CONTRAST]) {
+    const { h, run } = await inquired(t, scenario, {
+      provider: "gemini_vertex",
+    });
+    assert.deepEqual(judgeInquiry(h, run).reasons, [], scenario);
+  }
+});
+
+test("the words and fields of an order are those of the formal API", () => {
+  assert.deepEqual([null, undefined, 0, 7, 12.5].map(announcementOf), [
+    "司機已接單",
+    "司機已接單",
+    "司機已接單，預計 0 分鐘到達",
+    "司機已接單，預計 7 分鐘到達",
+    "司機已接單，預計 12.5 分鐘到達",
+  ]);
+  assert.deepEqual(
+    [null, 0, 7, 12.5].map((minutes) =>
+      announcedMinutes(announcementOf(minutes)),
+    ),
+    [null, 0, 7, 12.5],
+  );
+  // Whatever else it announces gives the caller neither a time nor a driver.
+  const others = Array.from(
+    projection.matchAll(/\bannouncement(?::| =) "([^"]+)"[,;]$/gmu),
+    ([, said]) => said,
+  );
+  assert.equal(others.length, 8);
+  assert.ok(others.includes("車輛已到指定上車點"));
+  for (const said of [...others, null, undefined, "", "大概五分鐘到"])
+    assert.equal(announcedMinutes(said), undefined, `${said}`);
+  assert.equal(announcedMinutes("司機已接單，預計 7 分鐘到達。"), undefined);
+
+  const reply = cut(
+    toolPorts,
+    /return this\.ok\(\s*"get_booking",\s*\{[^]*?^ {6}\},$/mu,
+  );
+  const fields = Array.from(
+    reply.matchAll(/^ {8}(\w+):/gmu),
+    ([, field]) => field,
+  );
+  for (const field of ["booking_ref", "dispatch_announcement", "data_as_of"])
+    assert.ok(fields.includes(field), field);
+  // `missing_evidence` names these two for as long as the reply lacks them. Once
+  // it has them, the check above has to compare them with the record as well.
+  assert.deepEqual(
+    fields.filter((field) => /fare|fee|price|payment|allowed/u.test(field)),
+    [],
+  );
+  const listed = cut(toolPorts, /^ {8}booking: \{[^]*?^ {8}\},$/mu);
+  for (const field of ["booking_ref", "dispatch_announcement"])
+    assert.match(listed, new RegExp(`^ {10}${field}:`, "mu"));
 });

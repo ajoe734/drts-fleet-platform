@@ -5,6 +5,7 @@ import {
   callerSegments,
   environmentLines,
   ttsSeeds,
+  wholeTurns,
 } from "../../../fixtures/voice-audio-e2e/sources.mjs";
 
 // Some of the 86 cases describe more than one call. This module says which
@@ -45,11 +46,13 @@ export function scenariosOf(
     segments = callerSegments,
     sounds = environmentLines,
     lines = callerLines,
+    turns = wholeTurns,
   } = {},
 ) {
   const rows = [
     ...segments,
     ...sounds,
+    ...turns,
     ...lines.filter(({ scenario }) => scenario !== undefined),
   ].filter((row) => row.caseId === caseId);
   if (!rows.length) return null;
@@ -968,4 +971,178 @@ export function scenarioFindings({ row, callIdHash, run, recorded, accepted }) {
   };
   if (!calls.some(isProven)) reasons.push("scenario_cancellation_not_observed");
   return { reasons, gaps };
+}
+
+// ---- A call that only asks about one order (VA-B06) -------------------------
+
+// What the dispatch record has to say about the arrival in each of these calls.
+const ARRIVAL_DATA = Object.freeze({
+  live_eta_and_fare: ["live"],
+  eta_unknown_or_stale: ["unknown", "stale"],
+});
+export const isInquiry = (scenario) => Object.hasOwn(ARRIVAL_DATA, scenario);
+
+// The API's own words once a driver has accepted. It names a time in one
+// sentence only. A test compares both with its source.
+const ACCEPTED = "司機已接單";
+const ARRIVES_IN = /^司機已接單，預計 (\d+(?:\.\d+)?) 分鐘到達$/u;
+/**
+ * The minutes that a dispatch announcement gives the caller, null when it says
+ * that a driver is coming but not when, and undefined for any other one.
+ */
+export function announcedMinutes(announcement) {
+  if (announcement === ACCEPTED) return null;
+  const [, minutes] = ARRIVES_IN.exec(announcement) ?? [];
+  return minutes === undefined ? undefined : Number(minutes);
+}
+
+/**
+ * Whether a record says when the driver arrives, or undefined when nobody can
+ * tell. The limit comes from the setup of the run: the API has none, so its
+ * reply does not show that a time is old.
+ */
+function arrivalData({ etaMinutes, etaAgeMs, freshForMs } = {}) {
+  if (etaMinutes === null) return "unknown";
+  if (!(etaMinutes >= 0 && isCount(etaAgeMs) && isPositive(freshForMs)))
+    return undefined;
+  return etaAgeMs <= freshForMs ? "live" : "stale";
+}
+
+export const INQUIRY_REASONS = Object.freeze({
+  LOOKUP: "scenario_lookup_not_observed",
+  BOOKING: "scenario_other_booking",
+  RECORD: "scenario_dispatch_data_mismatch",
+  TIME: "scenario_data_time_mismatch",
+  REPLY: "scenario_eta_reply_mismatch",
+  CHANGE: "scenario_change_without_answer",
+});
+/** All that happens on such a call. Any other event is more than a question. */
+const INQUIRY_EVENTS = new Set([
+  "sip_invite",
+  "sip_answer",
+  "bridge_join",
+  "rtp_first_frame",
+  "session_ready",
+  CLIP_PLAYED,
+  "tool_call_started",
+  "tool_call_completed",
+  "sip_bye",
+  // It has a reason of its own.
+  SOURCE_FAILED,
+]);
+/**
+ * What the case asks for and nothing here can show. The formal reply has no
+ * fare and no list of allowed operations, nobody judges what the assistant said
+ * to the caller, and a recording does not show that the database is unchanged.
+ */
+const NOT_SHOWN_OF_INQUIRY = [
+  "fare_estimate_projection",
+  "allowed_operations",
+  "spoken_answer_verdict",
+  "independent_zero_write_check",
+];
+/** Two clocks that both count whole milliseconds can be one apart. */
+const CLOCK_GRAIN_MS = 1;
+
+/**
+ * Judges a call that asks when the driver of one order arrives, next to
+ * `scenarioFindings`. Null for every other case. `found` is what that function
+ * returned. Everything the assistant looked up has to be asked on this very
+ * call after the question: the list first, then the order that this call is
+ * about. The dispatch record that was read beside the reply says which of the
+ * two calls it was, whatever the run was named. The formal result stays
+ * `not_run`, and a caller of this module has no way to change that.
+ */
+export function inquiryFindings({ found, ...call }) {
+  const { row, run, recorded, accepted } = call;
+  if (![...(scenariosOf(row)?.ids ?? [])].some(isInquiry)) return null;
+  const verdict = (reasons, bookingIdHash = null) => ({
+    reasons: [...found.reasons, ...reasons],
+    bookingIdHash,
+    formal_status: "not_run",
+    missing_evidence: [...row.critical_evidence_keys, ...NOT_SHOWN_OF_INQUIRY],
+  });
+  if (!isInquiry(run?.scenario)) return verdict([]);
+  const { LOOKUP, BOOKING, RECORD, TIME, REPLY, CHANGE } = INQUIRY_REASONS;
+  const reasons = new Set();
+  if (recorded.some(({ type }) => !INQUIRY_EVENTS.has(type)))
+    reasons.add(CHANGE);
+
+  const at = (event) => accepted.indexOf(event);
+  // A recording that names two sessions says nothing about either of them.
+  const [ready, ...others] = recorded.filter(
+    ({ type }) => type === "session_ready",
+  );
+  const question = accepted.find(isClip);
+  const calls = toolCalls(accepted);
+  // One session, one provider connection and one lease for all of them.
+  const asker = {
+    providerSessionIdHash: ready?.providerSessionIdHash,
+    authorityIdHash: calls[0]?.started.authorityIdHash,
+  };
+  const lookups = calls.filter(
+    (each) =>
+      !others.length &&
+      ["list_bookings", "get_booking"].includes(each.started.name) &&
+      isAskedOnTheLine(each, each.started.name, ready?.sessionIdHash, asker) &&
+      isAskedSince(each.started, question?.sourceAtMs) &&
+      at(question) < at(each.started),
+  );
+  const named = (name) =>
+    lookups.filter(({ started }) => started.name === name);
+  const lists = named("list_bookings").map(({ completed }) => completed);
+  const reads = named("get_booking").map(({ started, completed }) => ({
+    started,
+    completed,
+    shown: completed.shownBooking ?? {},
+    record: completed.dispatchRecord,
+  }));
+  const isListedBefore = ({ started, shown }) =>
+    lists.some(
+      (list) =>
+        at(list) < at(started) &&
+        isAskedSince(started, list.atMs) &&
+        list.listedBookings?.some((item) =>
+          agree(["bookingIdHash"], item, shown),
+        ),
+    );
+  const requests = recorded.filter(({ type }) => type.startsWith("tool_call_"));
+  if (
+    !reads.length ||
+    requests.length !== 2 * lookups.length ||
+    !reads.every(isListedBefore)
+  )
+    reasons.add(LOOKUP);
+
+  const bookingIdHash = reads[0]?.record?.bookingIdHash;
+  for (const { started, completed, shown, record } of reads) {
+    if (
+      !agree(["bookingIdHash"], shown, record) ||
+      shown.askedBookingIdHash !== shown.bookingIdHash ||
+      record.bookingIdHash !== bookingIdHash
+    )
+      reasons.add(BOOKING);
+    if (
+      !Number.isSafeInteger(shown.asOfMs) ||
+      shown.asOfMs < started.atMs - CLOCK_GRAIN_MS ||
+      shown.asOfMs > completed.atMs
+    )
+      reasons.add(TIME);
+    const data = arrivalData(record);
+    if (!ARRIVAL_DATA[run.scenario].includes(data)) reasons.add(RECORD);
+    // An old time is no time. Only one that still holds may reach the caller.
+    if (
+      shown.announcedMinutes !== (data === "live" ? record.etaMinutes : null) ||
+      (data !== "live" &&
+        lists.some(({ listedBookings }) =>
+          listedBookings?.some(
+            (item) =>
+              item.bookingIdHash === bookingIdHash &&
+              Number.isFinite(item.announcedMinutes),
+          ),
+        ))
+    )
+      reasons.add(REPLY);
+  }
+  return verdict([...reasons], bookingIdHash);
 }

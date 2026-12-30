@@ -385,7 +385,7 @@
       "properties": {
         "command": {
           "type": "string",
-          "pattern": "^sherpa-onnx-offline-tts --kokoro-model=model\\.onnx --kokoro-voices=voices\\.bin --kokoro-tokens=tokens\\.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en\\.txt,lexicon-zh\\.txt(,zh-tw-location\\.txt)?( --tts-rule-fsts=phone-zh\\.fst,date-zh\\.fst,number-zh\\.fst)?( --kokoro-length-scale=1\\.1)? --num-threads=1 --sid=([3-9]|[1-9][0-9]|10[0-2]) --output-filename=<output\\.wav> <script>$"
+          "pattern": "^sherpa-onnx-offline-tts --kokoro-model=model\\.onnx --kokoro-voices=voices\\.bin --kokoro-tokens=tokens\\.txt --kokoro-data-dir=espeak-ng-data --kokoro-lexicon=lexicon-us-en\\.txt,lexicon-zh\\.txt(,zh-tw-(location|b06-boundary)\\.txt)?( --tts-rule-fsts=phone-zh\\.fst,date-zh\\.fst,number-zh\\.fst)?( --kokoro-length-scale=1\\.1)? --num-threads=1 --sid=([3-9]|[1-9][0-9]|10[0-2]) --output-filename=<output\\.wav> <script>$"
         },
         "version": {
           "const": "sherpa-onnx 2.0.4 with kokoro-multi-lang-v1_1"
@@ -410,14 +410,28 @@
           }
         },
         "lexicon_files": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["zh-tw-location.txt"],
-          "properties": {
-            "zh-tw-location.txt": {
-              "const": "c7312a48163ccc84c2f879149d36e71f6d0e31e11b27fa18fbbdbeffb67538a1"
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["zh-tw-location.txt"],
+              "properties": {
+                "zh-tw-location.txt": {
+                  "const": "c7312a48163ccc84c2f879149d36e71f6d0e31e11b27fa18fbbdbeffb67538a1"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["zh-tw-b06-boundary.txt"],
+              "properties": {
+                "zh-tw-b06-boundary.txt": {
+                  "const": "6a26fcaec1eaf59ab3baca7dfc7126fefb2c9ba15a1687406eb41947a642eaa3"
+                }
+              }
             }
-          }
+          ]
         },
         "input_sha256": {
           "$ref": "#/$defs/sha256"
