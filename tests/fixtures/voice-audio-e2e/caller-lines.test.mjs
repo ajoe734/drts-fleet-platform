@@ -271,6 +271,24 @@ test("a sound that is not the caller's is never one of the caller's lines", () =
   for (const { caseId, turnId, role } of [...callerLines, ...callerSegments])
     for (const other of [role, ...roles])
       assert.equal(environmentScript(caseId, turnId, other), undefined);
+  // A row has to name who the case says is making the sound, and that is never
+  // the caller, also when the row and the case agree on it.
+  const caller = { actor: "caller", modality: "audio_speech" };
+  const lines = callerSegments.map((row) => ({ ...row, ...caller }));
+  for (const { caseId, turnId, role } of lines) {
+    const turn = audioTurns.get(caseId).get(turnId);
+    assert.deepEqual(
+      [turn.actor_or_layer, turn.modality],
+      [caller.actor, caller.modality],
+    );
+    assert.equal(environmentScript(caseId, turnId, role, { lines }), undefined);
+  }
+  for (const line of environmentLines)
+    for (const edit of [
+      ({ row }) => (row.actor = caller.actor),
+      ({ row }) => (row.modality = caller.modality),
+    ])
+      assert.equal(withEdit(line, edit), undefined, line.role);
   // The quoted words are the caller's own, in the third call of the case.
   assert.equal(callerScript("VA-C06", "utt_c06_02"), expected.utt_c06_02[1]);
   assert.deepEqual(

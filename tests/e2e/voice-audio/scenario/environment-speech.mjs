@@ -26,8 +26,9 @@ export const SOUND_REASONS = Object.freeze({
 
 /**
  * The formal result of these calls. It is the same whatever the recording
- * shows, because nothing here can take in what the case asks for: `missing`
- * lists it, and a caller of this module has no way to say that it is there.
+ * shows, because nothing here can take in what the case asks for:
+ * `missing_evidence` lists it, and a caller of this module has no way to say
+ * that it is there.
  */
 const NOT_RUN = "not_run";
 const missingEvidence = ({ critical_evidence_keys: keys }) => [
@@ -177,18 +178,15 @@ export function environmentFindings({ found, ...call }) {
       : [],
   );
   if (
-    !played ||
-    !offer ||
     !presented ||
-    !heard ||
     !agree(["playbackGeneration"], offer, command) ||
     !agree(["proposalIdHash"], presented.started, offer) ||
-    presented.started.authorityIdHash === undefined ||
     !isAskedOnTheLine(presented, "present_confirmation", sessionIdHash, {
       authorityIdHash: presented.started.authorityIdHash,
       providerSessionIdHash: presented.started.providerSessionIdHash,
     }) ||
     Math.max(...versions) !== offer.proposalVersion ||
+    // What is not there is at -1, and so it is never after anything.
     !(at(offer) < at(heard) && at(heard) < at(played)) ||
     // Presented, heard to its end, and only then the sound.
     !inOrder(

@@ -269,9 +269,43 @@ test("a sound counts only after the whole readback of the same open offer", () =
     Object.assign(call.run.commands[0], change);
     return call;
   };
+  /** The good call with one event changed and recorded in another place. */
+  const moving = (type, name, to, change) => {
+    const call = changing(type, change, { name });
+    const { events } = call;
+    const [event] = events.splice(
+      events.findIndex((one) => one.type === type && one.name === name),
+      1,
+    );
+    const at = events.findIndex((one) => one.type === to);
+    events.splice(event.atMs < events[at].atMs ? at : at + 1, 0, event);
+    return call;
+  };
   for (const [name, call, expected = UNREAD] of [
     ["no offer was open", without("proposal_presented")],
     ["nobody heard it", without("readback_heard")],
+    [
+      "it was heard before the offer was open",
+      moving("readback_heard", undefined, "proposal_presented", { atMs: 895 }),
+    ],
+    [
+      "the sound was over before it was heard",
+      moving("caller_clip_played", undefined, "readback_heard", { atMs: 945 }),
+    ],
+    [
+      "the API presented the offer after it was open",
+      (() => {
+        const call = moving(
+          "tool_call_completed",
+          started.name,
+          "proposal_presented",
+          { atMs: 905 },
+        );
+        const heard = call.events.find(({ type }) => type === "readback_heard");
+        heard.sourceAtMs = 910;
+        return call;
+      })(),
+    ],
     [
       "nobody asked for it",
       (() => {

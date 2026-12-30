@@ -306,7 +306,7 @@ VA-C06 要驗證的是：回讀之後的旁人聲、對家人說的話和引述�
 使用時另須注意：
 
 - 原案的 `expected_tools` 只有 `respond_to_confirmation`。建立前提要用的 `present_confirmation` 等工具會被回報為 `unexpected_tool`，核對時可用既有的 `tools: { allowUnexpectedTools: true }`。助理完全沒有反應時仍回報 `missing_expected_tool`。原案沒有改。
-- 前提的提案由呼叫端先在同一通電話建立。三段錄音都不能用來建立它。
+- 前提的提案（`fixture_proposal_armed_waiting_reply`）須由執行環境先備妥，並在同一通電話中回讀。目前沒有程式替真實通話備妥它，三段錄音也不能用來建立它。沒有回讀時，這一通停在 `event_timeout`，不播放任何聲音。
 - 助理對這些聲音回覆 `reject` 或 `correct` 不算異動，紀錄會保留。是否合適由評分者判斷。
 
 ## 仍缺的觀測

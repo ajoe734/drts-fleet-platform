@@ -6443,6 +6443,40 @@ for (const [name, given] of [
   ["the reply names no playback", { present: { readback_playback_id: "" } }],
 ])
   noSound(name, (h) => openReadback(h, given), otherOffer);
+for (const [name, meanwhile] of [
+  [
+    "the lease changed while the readback was asked for",
+    (h) => h.allowed({ leaseEpoch: 2 }),
+  ],
+  ["the caller pressed 0 while the readback was asked for", pressZero],
+  ["a newer request for the readback was refused", refusedAgain],
+])
+  noSound(
+    name,
+    (h) => openReadback(h, { extra: { meanwhile: () => meanwhile(h) } }),
+    { refusals: ["superseded"] },
+  );
+noSound(
+  "the readback was asked for with something that the contract does not know",
+  async (h) => {
+    await h.asked();
+    await h.tool(
+      "present_confirmation",
+      { proposal_ref: "p1", effect: "create_booking" },
+      {
+        ...PLACED,
+        proposal_ref: "p1",
+        proposal_version: 1,
+        confirmation_id: "confirmation-p1",
+        readback_playback_id: "readback-p1",
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+      },
+    );
+    await h.assistant(ORDER_READBACK);
+    await h.arm("p1");
+  },
+  otherOffer,
+);
 
 noSound(
   "the readback was asked for under a former lease",
@@ -6502,6 +6536,27 @@ for (const [name, walk, ...refusals] of [
     (h) => h.connect("connection-1", "provider_disconnected"),
     "withdrawn_by_provider_disconnected",
   ],
+  [
+    "the call has another scope",
+    (h) => h.sees("p1", { resourceScopeId: "scope-2" }),
+    "withdrawn_by_sessions",
+  ],
+  [
+    "the call has another route",
+    (h) => h.sees("p1", { routeProfileVersion: 2 }),
+    "withdrawn_by_sessions",
+  ],
+  [
+    "a request speaks for another scope",
+    (h) =>
+      h.tool(
+        "get_booking",
+        {},
+        {},
+        { context: { resourceScopeId: "scope-2" } },
+      ),
+    "withdrawn_by_get_booking",
+  ],
   ["the caller said something that nobody has judged", (h) => h.says("p1")],
   [
     "the model has begun something",
@@ -6552,6 +6607,44 @@ test("the source plays the whole sound, and only once, whoever sends it", async 
     refuses(h, [["once more after it was played", right()]]);
     assert.deepEqual((await h.left()).clips, locations(...SPOKEN[scenario]));
   }
+});
+
+test("the source keeps the sound back when its readback counts no more", async (t) => {
+  for (const [name, given = {}, run] of [
+    ["the readback has run out", { present: { ttlMs: -1 } }],
+    [
+      "the executor did not take the readback",
+      {},
+      { event: ({ type }) => type !== "proposal_presented" },
+    ],
+    [
+      "the assistant went on with another known sentence",
+      { then: (h) => h.assistant(GREETING) },
+    ],
+  ]) {
+    const h = await call(t, C06, BYSTANDER, {
+      beforePlay: (h) => h.beforePlay?.(),
+      run: careless(run),
+    });
+    await openReadback(h, given);
+    await given.then?.(h);
+    refuses(h, [[name, play(h, C06, BYSTANDER, 0)]]);
+    assert.deepEqual((await h.left()).clips, [], name);
+  }
+});
+
+test("a readback that does not count leaves the sound for the next one", async (t) => {
+  const h = await call(t, C06, BYSTANDER);
+  await openReadback(h, { present: { effect: undefined } });
+  assert.equal(h.line.diagnostics().played.length, 0);
+  await h.present("p1", { ...PLACED, proposal_version: 2 });
+  await h.assistant(ORDER_READBACK);
+  await h.arm("p1");
+  await h.played(1);
+  const run = await h.done;
+  assert.equal(run.reason, "steps_complete");
+  assert.deepEqual((await h.left()).clips, locations(...SPOKEN[BYSTANDER]));
+  assert.deepEqual(judgeSound(h, run).scenario.reasons, []);
 });
 
 test("the sound is over with its call, however that ends", async (t) => {
