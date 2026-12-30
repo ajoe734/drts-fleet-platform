@@ -549,6 +549,13 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
           close();
         }
       };
+      if (
+        !this.options.enableMainDialogueInputTranscription &&
+        (event.proposal.args.decision === "reject" ||
+          event.proposal.args.decision === "correct")
+      ) {
+        this.immediateBookingQuestion.clearRecord();
+      }
       this.emit({
         ...event,
         callId,

@@ -13,10 +13,17 @@ import type {
   NativeVoiceTransportLike,
 } from "../../../apps/voice-media-worker/src/providers/native-voice/duplex-transport";
 import { GeminiLiveDuplexSession } from "../../../apps/voice-media-worker/src/providers/native-voice/gemini-live-duplex-session";
-import { createNativeToolCallExecutor } from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
+import {
+  createNativeConfirmationReadbackPlayer,
+  createNativeToolCallExecutor,
+  createPbxConfirmationReadbackAudioPlayer,
+} from "../../../apps/voice-media-worker/src/server/native-confirmation-wiring";
 import { NativeVoiceCallRoute } from "../../../apps/voice-media-worker/src/server/native-voice-route";
 import type { VoiceApiClient } from "../../../apps/voice-media-worker/src/server/voice-api-client";
-import { makeSpeechMuLawFrame } from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
+import {
+  makeSpeechMuLawFrame,
+  makeValidAsteriskWav,
+} from "../voice-r03-confirm-utterance-evidence-20261210/bridge-fixture";
 
 const FRAME_BYTES = 160;
 const SILENCE_FRAME = new Uint8Array(FRAME_BYTES).fill(0xff);
@@ -2238,5 +2245,652 @@ describe("Round 5 Codex regressions: N2 route onset after >200 pre-connect queue
       paired: true,
       paced: true,
     });
+  });
+});
+
+describe("Round 6 Codex regressions: N3 route-level in-flight reject/correct (main & isolated child)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function createConfirmationProbeCall(
+    sessionId: string,
+    options?: { respondDelayMs?: number },
+  ) {
+    const respondDelayMs = options?.respondDelayMs ?? 80;
+    const carrier = new CarrierWire();
+    const media = new ExternalMediaSocket(
+      `conn-${sessionId}`,
+      carrier as never,
+      {
+        handleExternalMediaTextFrame: (_connectionId: string, text: string) => {
+          if (text === "MEDIA_START") {
+            return {
+              kind: "media_start",
+              sessionId,
+              optimalFrameSize: FRAME_BYTES,
+            };
+          }
+          if (text === "MEDIA_XOFF") return { kind: "xoff" };
+          if (text === "MEDIA_XON") return { kind: "xon" };
+          if (text.startsWith("MEDIA_BUFFERING_COMPLETED ")) {
+            return {
+              kind: "media_buffering_completed",
+              sessionId,
+              markerId: text.split(" ")[1],
+            };
+          }
+          return { kind: "rejected", reason: "unexpected_frame" };
+        },
+      } as never,
+    );
+    carrier.receive("MEDIA_START");
+
+    let tx = 0;
+    let drop = 0;
+    const pbx = {
+      sendAudio: (
+        _session: string,
+        chunk: Uint8Array,
+        sent?: () => void,
+        dropped?: () => void,
+        fence?: Parameters<typeof media.sendAudio>[3],
+      ) =>
+        media.sendAudio(
+          chunk,
+          () => {
+            tx += 1;
+            sent?.();
+          },
+          () => {
+            drop += 1;
+            dropped?.();
+          },
+          fence,
+        ),
+      flush: () => media.flush(),
+      endAudioSegment: (_session: string, mode: "complete" | "discard") =>
+        media.endAudioSegment(mode),
+      getOutboundFrameLayout: () => media.getReframingState(),
+      capturePlaybackFence: () => media.capturePlaybackFence(),
+      releasePlaybackFence: (
+        _session: string,
+        fence: Parameters<typeof media.releasePlaybackFence>[0],
+      ) => media.releasePlaybackFence(fence),
+      awaitPlaybackBoundary: (
+        _session: string,
+        fence: Parameters<typeof media.awaitPlaybackBoundary>[0],
+        signal: AbortSignal,
+      ) => media.awaitPlaybackBoundary(fence, signal),
+      isRecordingNoticeCurrent: (
+        _session: string,
+        fence: Parameters<typeof media.isPlaybackFenceCurrent>[0],
+      ) => media.isPlaybackFenceCurrent(fence),
+    };
+
+    const executed: Array<{
+      name: string;
+      args: Record<string, unknown>;
+      result: VoiceToolExecutionResult;
+    }> = [];
+    let prepareSeq = 0;
+    let confirmSeq = 0;
+    const markReadback = vi.fn(
+      async (
+        _sessionId: string,
+        _token: string,
+        confirmationId: string,
+        input: { playbackSequence: number; playbackGeneration: number },
+      ) => ({
+        armed: true,
+        confirmationId,
+        playbackSequence: input.playbackSequence,
+        playbackGeneration: input.playbackGeneration,
+      }),
+    );
+    const client = {
+      getSession: async () => ({
+        session: {
+          voiceSessionId: sessionId,
+          resourceScopeId: "scope",
+          routeProfileVersion: 1,
+          leaseEpoch: 1,
+          sessionVersion: 1,
+          controlOwner: "ai",
+          conversationMode: "active",
+        },
+      }),
+      issueCapability: async () => ({ token: "capability" }),
+      executeToolCall: async (
+        _session: string,
+        _token: string,
+        request: { toolCall: { name: string; args: Record<string, unknown> } },
+      ): Promise<VoiceToolExecutionResult> => {
+        const { name, args } = request.toolCall;
+        const corr = `exec_${executed.length + 1}`;
+        let result: VoiceToolExecutionResult;
+        if (name === "prepare_booking") {
+          const proposalRef = ++prepareSeq === 1 ? "prop_one" : "prop_two";
+          result = {
+            tool: "prepare_booking",
+            outcome: "ok",
+            data: {
+              proposal_ref: proposalRef,
+              effect: "create_booking",
+            },
+            correlation_ref: corr,
+          };
+        } else if (name === "present_confirmation") {
+          const confirmationId =
+            ++confirmSeq === 1 ? "conf_first" : `conf_${confirmSeq}`;
+          result = {
+            tool: "present_confirmation",
+            outcome: "ok",
+            data: {
+              confirmation_id: confirmationId,
+              proposal_ref: String(args.proposal_ref ?? "prop_one"),
+              authoritative_readback: "請確認預約行程",
+            },
+            correlation_ref: corr,
+          };
+        } else if (name === "respond_to_confirmation") {
+          if (respondDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, respondDelayMs));
+          }
+          const decision = args.decision;
+          const decisionStatus =
+            decision === "correct"
+              ? "corrected"
+              : decision === "reject"
+                ? "rejected"
+                : decision === "confirm"
+                  ? "accepted"
+                  : "unclear";
+          result = {
+            tool: "respond_to_confirmation",
+            outcome: "ok",
+            data: {
+              decision_status: decisionStatus,
+              proposal_ref: String(args.proposal_ref ?? "prop_one"),
+              confirmation_id: "conf_first",
+            },
+            correlation_ref: corr,
+          };
+        } else {
+          result = {
+            tool: name,
+            outcome: "ok",
+            data: {},
+            correlation_ref: corr,
+          } as VoiceToolExecutionResult;
+        }
+        executed.push({ name, args, result });
+        return result;
+      },
+      markConfirmationReadbackCompleted: markReadback,
+    } as unknown as VoiceApiClient;
+
+    const execute = createNativeToolCallExecutor(client);
+    const readbackWav = makeValidAsteriskWav(320);
+    const playConfirmationReadback = createNativeConfirmationReadbackPlayer({
+      voiceApiClient: client,
+      playAudio: createPbxConfirmationReadbackAudioPlayer(
+        pbx,
+        async () => readbackWav,
+      ),
+    });
+
+    const wires: RealisticGeminiWire[] = [];
+    const events: NativeVoiceDuplexEvent[] = [];
+    let session!: GeminiLiveDuplexSession;
+    const route = new NativeVoiceCallRoute({
+      sessionId,
+      scopeId: "scope",
+      principalId: "native_voice_provider",
+      pbx,
+      outputSampleRateHz: 8_000,
+      createDuplexSession: () => {
+        session = new GeminiLiveDuplexSession(
+          () => {
+            const wire = new RealisticGeminiWire();
+            wires.push(wire);
+            return wire;
+          },
+          {
+            url: "wss://example.invalid/gemini",
+            headers: {},
+            model: "gemini-live-2.5-flash-native-audio",
+            voice: "Aoede",
+            now: () => new Date("2026-12-30T05:00:00Z"),
+          },
+        );
+        session.onEvent((event) => events.push(event));
+        return session;
+      },
+      executeToolCall: (proposal, callId, signal, meta) =>
+        execute(sessionId, proposal, callId, signal, meta),
+      playConfirmationReadback: (result, signal, meta) =>
+        playConfirmationReadback(sessionId, result, signal, meta),
+    });
+
+    const primary = wires[0]!;
+    primary.open(`gem-${sessionId}`);
+
+    const sendCall = (
+      id: string,
+      name: string,
+      args: Record<string, unknown>,
+    ) =>
+      primary.message({
+        toolCall: { functionCalls: [{ id, name, args }] },
+      });
+    const sendBatch = (
+      calls: Array<{ id: string; name: string; args: Record<string, unknown> }>,
+    ) => primary.message({ toolCall: { functionCalls: calls } });
+    const sendModelAudio = (data = MODEL_20MS_NON_SILENT_PCM) =>
+      primary.message({
+        serverContent: {
+          modelTurn: {
+            parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data } }],
+          },
+          turnComplete: true,
+        },
+      });
+    const sendSpeech = (count = 12) => {
+      for (let i = 0; i < count; i += 1) route.handleInboundAudio(SPEECH_FRAME);
+    };
+    const sendSilence = (count = 40) => {
+      for (let i = 0; i < count; i += 1) {
+        route.handleInboundAudio(SILENCE_FRAME);
+      }
+    };
+    const flushAsync = async (ms = 20) => {
+      await vi.advanceTimersByTimeAsync(ms);
+    };
+    const responseFor = (id: string) =>
+      toolResponses(primary).find((r) => r.id === id)?.response;
+    const onDemandExecutions = () =>
+      executed.filter(
+        (e) =>
+          e.name === "prepare_booking" &&
+          (e.args.timing as { mode?: string } | undefined)?.mode ===
+            "on_demand",
+      );
+    const onDemandProposals = () =>
+      events.filter(
+        (e) =>
+          e.kind === "tool_proposal" &&
+          e.proposal.name === "prepare_booking" &&
+          e.proposal.args.timing.mode === "on_demand",
+      );
+    const doAskCycle = async (askId: string) => {
+      sendCall(askId, "prepare_booking", ON_DEMAND_ARGS);
+      await flushAsync();
+      expect(responseFor(askId)).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+      primary.message({ serverContent: { turnComplete: true } });
+      sendModelAudio();
+      sendSpeech(12);
+      sendSilence(40);
+      await flushAsync();
+    };
+    const hasActivityEnd = (wire: RealisticGeminiWire) =>
+      wire.sent.some(
+        (frame) =>
+          (frame.realtimeInput as { activityEnd?: unknown } | undefined)
+            ?.activityEnd !== undefined,
+      );
+
+    return {
+      carrier,
+      media,
+      route,
+      session,
+      primary,
+      wires,
+      executed,
+      events,
+      markReadback,
+      stats: () => ({ tx, drop }),
+      sendCall,
+      sendBatch,
+      sendModelAudio,
+      sendSpeech,
+      sendSilence,
+      flushAsync,
+      responseFor,
+      onDemandExecutions,
+      onDemandProposals,
+      doAskCycle,
+      hasActivityEnd,
+    };
+  }
+
+  const startConfirmedScheduledCall = async (
+    sessionId: string,
+    opts: { askBeforePresent: boolean; respondDelayMs: number },
+  ) => {
+    const c = createConfirmationProbeCall(sessionId, {
+      respondDelayMs: opts.respondDelayMs,
+    });
+    await c.flushAsync();
+    c.sendCall("sched", "prepare_booking", SCHEDULED_ARGS);
+    await c.flushAsync();
+    expect(c.responseFor("sched")).toMatchObject({
+      outcome: "ok",
+      data: { proposal_ref: "prop_one" },
+    });
+    if (opts.askBeforePresent) {
+      await c.doAskCycle("ask");
+    }
+    c.sendCall("present", "present_confirmation", { proposal_ref: "prop_one" });
+    await c.flushAsync(1_200);
+    expect(c.markReadback).toHaveBeenCalledTimes(1);
+    expect(c.responseFor("present")).toMatchObject({
+      outcome: "ok",
+      data: { confirmation_id: "conf_first" },
+    });
+    c.primary.message({ serverContent: { turnComplete: true } });
+    if (!opts.askBeforePresent) {
+      await c.doAskCycle("ask");
+    } else {
+      c.sendSpeech(12);
+      c.sendSilence(40);
+      await c.flushAsync();
+    }
+    return c;
+  };
+
+  it.each([
+    {
+      askBeforePresent: false,
+      respondDelayMs: 80,
+      source: "main_batch",
+      decision: "reject",
+      status: "rejected",
+    },
+    {
+      askBeforePresent: false,
+      respondDelayMs: 80,
+      source: "main_batch",
+      decision: "correct",
+      status: "corrected",
+    },
+    {
+      askBeforePresent: false,
+      respondDelayMs: 80,
+      source: "main_staggered",
+      decision: "reject",
+      status: "rejected",
+    },
+    {
+      askBeforePresent: false,
+      respondDelayMs: 80,
+      source: "main_staggered",
+      decision: "correct",
+      status: "corrected",
+    },
+    {
+      askBeforePresent: false,
+      respondDelayMs: 80,
+      source: "child",
+      decision: "reject",
+      status: "rejected",
+    },
+    {
+      askBeforePresent: false,
+      respondDelayMs: 80,
+      source: "child",
+      decision: "correct",
+      status: "corrected",
+    },
+    {
+      askBeforePresent: true,
+      respondDelayMs: 180,
+      source: "main_batch",
+      decision: "reject",
+      status: "rejected",
+    },
+    {
+      askBeforePresent: true,
+      respondDelayMs: 180,
+      source: "main_batch",
+      decision: "correct",
+      status: "corrected",
+    },
+    {
+      askBeforePresent: true,
+      respondDelayMs: 180,
+      source: "main_staggered",
+      decision: "reject",
+      status: "rejected",
+    },
+    {
+      askBeforePresent: true,
+      respondDelayMs: 180,
+      source: "main_staggered",
+      decision: "correct",
+      status: "corrected",
+    },
+    {
+      askBeforePresent: true,
+      respondDelayMs: 180,
+      source: "child",
+      decision: "reject",
+      status: "rejected",
+    },
+    {
+      askBeforePresent: true,
+      respondDelayMs: 180,
+      source: "child",
+      decision: "correct",
+      status: "corrected",
+    },
+  ] as const)(
+    "blocks queued on_demand during in-flight $source $decision (askBeforePresent=$askBeforePresent, delay=$respondDelayMs ms)",
+    async ({ askBeforePresent, respondDelayMs, source, decision, status }) => {
+      const c = await startConfirmedScheduledCall(
+        `r6-${source}-${decision}-${askBeforePresent ? "pre" : "post"}`,
+        { askBeforePresent, respondDelayMs },
+      );
+      try {
+        if (source === "main_batch") {
+          c.sendBatch([
+            {
+              id: "respond",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_one", decision },
+            },
+            { id: "now", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ]);
+        } else if (source === "main_staggered") {
+          c.sendCall("respond", "respond_to_confirmation", {
+            proposal_ref: "prop_one",
+            decision,
+          });
+          await c.flushAsync(20);
+          c.sendCall("now", "prepare_booking", ON_DEMAND_ARGS);
+        } else {
+          const child = c.wires.at(-1)!;
+          expect(child).not.toBe(c.primary);
+          child.open("gem-iso-child");
+          await c.flushAsync(20);
+          expect(c.hasActivityEnd(child)).toBe(true);
+          child.message({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: "child_resp",
+                  name: "respond_to_confirmation",
+                  args: { proposal_ref: "prop_one", decision },
+                },
+              ],
+            },
+          });
+          child.message({ serverContent: { turnComplete: true } });
+          await c.flushAsync(20);
+          c.sendCall("now", "prepare_booking", ON_DEMAND_ARGS);
+        }
+
+        await c.flushAsync(respondDelayMs + 200);
+
+        const respondExec = c.executed.find(
+          (e) => e.name === "respond_to_confirmation",
+        );
+        expect(respondExec?.result).toMatchObject({
+          outcome: "ok",
+          data: { decision_status: status, proposal_ref: "prop_one" },
+        });
+        expect(c.responseFor("now")).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+        expect(c.onDemandProposals()).toHaveLength(0);
+        expect(c.onDemandExecutions()).toHaveLength(0);
+      } finally {
+        c.route.close();
+      }
+    },
+  );
+
+  it("controls: waiting for respond result blocks now, and fresh ask unlocks now2", async () => {
+    // 1. Wait for main reject result -> now blocked -> re-ask -> now2 ok (1/1)
+    const waitMain = await startConfirmedScheduledCall("r6-ctrl-wait-main", {
+      askBeforePresent: false,
+      respondDelayMs: 80,
+    });
+    try {
+      waitMain.sendCall("respond", "respond_to_confirmation", {
+        proposal_ref: "prop_one",
+        decision: "reject",
+      });
+      await waitMain.flushAsync(200);
+      expect(waitMain.responseFor("respond")).toMatchObject({
+        outcome: "ok",
+        data: { decision_status: "rejected" },
+      });
+      waitMain.sendCall("now1", "prepare_booking", ON_DEMAND_ARGS);
+      await waitMain.flushAsync();
+      expect(waitMain.responseFor("now1")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+      expect(waitMain.onDemandExecutions()).toHaveLength(0);
+      await waitMain.doAskCycle("ask2");
+      waitMain.sendCall("now2", "prepare_booking", ON_DEMAND_ARGS);
+      await waitMain.flushAsync();
+      expect(waitMain.responseFor("now2")).toMatchObject({ outcome: "ok" });
+      expect(waitMain.onDemandProposals()).toHaveLength(1);
+      expect(waitMain.onDemandExecutions()).toHaveLength(1);
+    } finally {
+      waitMain.route.close();
+    }
+
+    // 2. Wait for isolated child reject result -> now blocked -> re-ask -> now2 ok (1/1)
+    const waitChild = await startConfirmedScheduledCall("r6-ctrl-wait-child", {
+      askBeforePresent: true,
+      respondDelayMs: 180,
+    });
+    try {
+      const child = waitChild.wires.at(-1)!;
+      expect(child).not.toBe(waitChild.primary);
+      child.open("gem-iso-ctrl");
+      await waitChild.flushAsync(20);
+      expect(waitChild.hasActivityEnd(child)).toBe(true);
+      child.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "child_resp",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_one", decision: "reject" },
+            },
+          ],
+        },
+      });
+      child.message({ serverContent: { turnComplete: true } });
+      await waitChild.flushAsync(350);
+      expect(
+        waitChild.executed.find((e) => e.name === "respond_to_confirmation")
+          ?.result,
+      ).toMatchObject({
+        outcome: "ok",
+        data: { decision_status: "rejected" },
+      });
+      waitChild.sendCall("now1", "prepare_booking", ON_DEMAND_ARGS);
+      await waitChild.flushAsync();
+      expect(waitChild.responseFor("now1")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+      expect(waitChild.onDemandExecutions()).toHaveLength(0);
+      await waitChild.doAskCycle("ask2");
+      waitChild.sendCall("now2", "prepare_booking", ON_DEMAND_ARGS);
+      await waitChild.flushAsync();
+      expect(waitChild.responseFor("now2")).toMatchObject({ outcome: "ok" });
+      expect(waitChild.onDemandProposals()).toHaveLength(1);
+      expect(waitChild.onDemandExecutions()).toHaveLength(1);
+    } finally {
+      waitChild.route.close();
+    }
+
+    // 3. Queued MEDIA_XOFF model audio invalidated when proposal-time respond(reject) runs before MEDIA_XON
+  });
+
+  it("queued MEDIA_XOFF model audio is invalidated when respond(reject) is proposed before MEDIA_XON drains while API is still in flight", async () => {
+    const xoff = createConfirmationProbeCall("r6-ctrl-xoff-reject", {
+      respondDelayMs: 500,
+    });
+    try {
+      await xoff.flushAsync();
+      xoff.sendCall("sched", "prepare_booking", SCHEDULED_ARGS);
+      await xoff.flushAsync();
+      xoff.sendCall("present", "present_confirmation", {
+        proposal_ref: "prop_one",
+      });
+      await xoff.flushAsync(1_200);
+      expect(xoff.markReadback).toHaveBeenCalledTimes(1);
+      xoff.primary.message({ serverContent: { turnComplete: true } });
+      xoff.sendCall("ask", "prepare_booking", ON_DEMAND_ARGS);
+      await xoff.flushAsync();
+      expect(xoff.responseFor("ask")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+      const txBefore = xoff.stats().tx;
+      xoff.carrier.receive("MEDIA_XOFF");
+      xoff.sendModelAudio();
+      expect(xoff.stats().tx).toBe(txBefore);
+      xoff.sendCall("respond", "respond_to_confirmation", {
+        proposal_ref: "prop_one",
+        decision: "reject",
+      });
+      xoff.primary.message({ serverContent: { turnComplete: true } });
+      xoff.carrier.receive("MEDIA_XON");
+      expect(xoff.stats().tx).toBe(txBefore + 1);
+      xoff.sendSpeech(12);
+      xoff.sendSilence(40);
+      xoff.sendCall("now", "prepare_booking", ON_DEMAND_ARGS);
+      await xoff.flushAsync(700);
+      expect(
+        xoff.executed.find((e) => e.name === "respond_to_confirmation")?.result,
+      ).toMatchObject({
+        outcome: "ok",
+        data: { decision_status: "rejected", proposal_ref: "prop_one" },
+      });
+      expect(xoff.responseFor("now")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+      expect(xoff.onDemandProposals()).toHaveLength(0);
+      expect(xoff.onDemandExecutions()).toHaveLength(0);
+    } finally {
+      xoff.route.close();
+    }
   });
 });

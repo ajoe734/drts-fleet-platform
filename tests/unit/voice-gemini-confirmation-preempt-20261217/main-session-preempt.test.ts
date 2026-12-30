@@ -5487,13 +5487,23 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex R2 counterexample reg
     return backend;
   };
 
+  const SCHEDULED_TIMING = {
+    mode: "scheduled" as const,
+    pickup_at: "2026-12-31T06:30:00+08:00",
+    time_zone: "Asia/Taipei",
+  };
+
   async function startR2BookingCall(
     recovery: boolean,
     opts?: {
       onPrepare?: (count: number) => Promise<void> | void;
       preUnlockNext?: boolean;
+      timing?:
+        | { mode: "on_demand" }
+        | { mode: "scheduled"; pickup_at: string; time_zone: string };
     },
   ) {
+    const timing = opts?.timing ?? { mode: "on_demand" as const };
     const backend = makeVersionedPrepareApi(opts);
     call = await startCall(backend.api, {
       recovery,
@@ -5502,13 +5512,16 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex R2 counterexample reg
     });
     call.model = "mute";
     const activeCall = call;
-    const prepare = async (passengerCount: number, unlock = true) => {
+    const prepare = async (
+      passengerCount: number,
+      unlock = timing.mode === "on_demand",
+    ) => {
       if (unlock) await unlockImmediateBookingCall(activeCall);
       activeCall.tool("prepare_booking", {
         task_ref: "task_1",
         pickup_location_ref: "loc-1",
         dropoff_location_ref: "loc-2",
-        timing: { mode: "on_demand" },
+        timing,
         passenger_count: passengerCount,
       });
       await activeCall.caller(200);
@@ -5657,6 +5670,33 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex R2 counterexample reg
       "completes second prepare when P(1) immediately follows queued main-session reject(A) (recovery=%s)",
       async (recovery) => {
         const { backend, activeCall, prepare, speak, presents } =
+          await startR2BookingCall(recovery, { timing: SCHEDULED_TIMING });
+        await speak();
+        activeCall.tool("respond_to_confirmation", {
+          proposal_ref: "prop_prep_1",
+          decision: "reject",
+        });
+        await prepare(1, false);
+
+        expect(
+          backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
+        ).toHaveLength(2);
+
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_2",
+        });
+        await activeCall.caller(2_500);
+        expect(presents()).toEqual(["prop_prep_1", "prop_prep_2"]);
+        expect(
+          activeCall.readbacks().filter((r) => r === "completed"),
+        ).toHaveLength(2);
+      },
+    );
+
+    it.each([false, true])(
+      "blocks pre-unlocked on_demand immediately following queued main-session reject(A) until re-asked (recovery=%s)",
+      async (recovery) => {
+        const { backend, activeCall, prepare, speak, presents } =
           await startR2BookingCall(recovery, { preUnlockNext: true });
         await speak();
         activeCall.tool("respond_to_confirmation", {
@@ -5665,6 +5705,30 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex R2 counterexample reg
         });
         await prepare(1, false);
 
+        expect(
+          backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
+        ).toHaveLength(1);
+        const latestPrepare = activeCall.main.sent
+          .flatMap((frame) => {
+            const toolResponse = frame.toolResponse as
+              | {
+                  functionResponses?: Array<{
+                    name?: string;
+                    response?: VoiceToolExecutionResult;
+                  }>;
+                }
+              | undefined;
+            return (toolResponse?.functionResponses ?? []).flatMap((r) =>
+              r.name === "prepare_booking" && r.response ? [r.response] : [],
+            );
+          })
+          .at(-1);
+        expect(latestPrepare).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+
+        await prepare(1, true);
         expect(
           backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
         ).toHaveLength(2);
@@ -9069,13 +9133,20 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
       passengerCount: number,
       taskRef = "task_1",
       unlock = true,
+      timing:
+        | { mode: "on_demand" }
+        | { mode: "scheduled"; pickup_at: string; time_zone: string } = {
+        mode: "on_demand",
+      },
     ) => {
-      if (unlock) await unlockImmediateBookingCall(activeCall);
+      if (unlock && timing.mode === "on_demand") {
+        await unlockImmediateBookingCall(activeCall);
+      }
       activeCall.tool("prepare_booking", {
         task_ref: taskRef,
         pickup_location_ref: "loc-1",
         dropoff_location_ref: "loc-2",
-        timing: { mode: "on_demand" },
+        timing,
         passenger_count: passengerCount,
       });
       await activeCall.caller(200);
@@ -9466,6 +9537,57 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
       });
 
       it("2c-2 (control): defers identical prepare_booking during in-flight reject(A) and creates prop_prep_2", async () => {
+        const scheduledTiming = {
+          mode: "scheduled" as const,
+          pickup_at: "2026-12-31T06:30:00+08:00",
+          time_zone: "Asia/Taipei",
+        };
+        const {
+          backend,
+          activeCall,
+          prepare,
+          speakTurn,
+          presents,
+          confirmWith,
+        } = await startR7Call(recovery, {
+          onRespond: async (decision) => {
+            if (decision === "reject") {
+              await new Promise((resolve) => setTimeout(resolve, 1_000));
+            }
+          },
+        });
+        await prepare(1, "task_1", false, scheduledTiming);
+        activeCall.present();
+        await activeCall.caller(2_500);
+        await speakTurn();
+        activeCall.tool("respond_to_confirmation", {
+          proposal_ref: "prop_prep_1",
+          decision: "reject",
+        });
+        await activeCall.caller(100);
+        activeCall.tool("prepare_booking", {
+          task_ref: "task_1",
+          pickup_location_ref: "loc-1",
+          dropoff_location_ref: "loc-2",
+          timing: scheduledTiming,
+          passenger_count: 1,
+        });
+        await activeCall.caller(1_500);
+
+        expect(
+          backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
+        ).toHaveLength(2);
+
+        activeCall.tool("present_confirmation", {
+          proposal_ref: "prop_prep_2",
+        });
+        await activeCall.caller(2_500);
+        expect(presents()).toEqual(["prop_prep_1", "prop_prep_2"]);
+        await confirmWith("prop_prep_2");
+        expect(backend.state.effects).toBe(1);
+      });
+
+      it("2c-2b (N3): blocks pre-unlocked on_demand during in-flight reject(A) until re-asked", async () => {
         const {
           backend,
           activeCall,
@@ -9499,6 +9621,31 @@ describe("VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226 Codex2 R7 counterexample re
         });
         await activeCall.caller(1_500);
 
+        expect(
+          backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
+        ).toHaveLength(1);
+        expect(backend.state.confirmations.get("conf_1")).toBe("invalidated");
+        const latestPrepare = activeCall.main.sent
+          .flatMap((frame) => {
+            const toolResponse = frame.toolResponse as
+              | {
+                  functionResponses?: Array<{
+                    name?: string;
+                    response?: VoiceToolExecutionResult;
+                  }>;
+                }
+              | undefined;
+            return (toolResponse?.functionResponses ?? []).flatMap((r) =>
+              r.name === "prepare_booking" && r.response ? [r.response] : [],
+            );
+          })
+          .at(-1);
+        expect(latestPrepare).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+
+        await prepare(1);
         expect(
           backend.calls.filter((c) => c.toolCall.name === "prepare_booking"),
         ).toHaveLength(2);

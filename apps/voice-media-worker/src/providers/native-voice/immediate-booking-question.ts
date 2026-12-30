@@ -63,6 +63,14 @@ export class ImmediateBookingQuestionGuard {
     call: VoiceAgentToolCall,
     correlationRef: string,
   ): VoiceToolExecutionResult | null {
+    if (
+      call.name === "respond_to_confirmation" &&
+      (call.args.decision === "reject" || call.args.decision === "correct")
+    ) {
+      this.clearRecord();
+      return null;
+    }
+
     if (call.name !== "prepare_booking") return null;
 
     if (call.args.timing.mode === "scheduled") {

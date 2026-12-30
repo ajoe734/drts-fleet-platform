@@ -1680,3 +1680,430 @@ describe("Round 5 Codex regressions: direct GeminiLiveDuplexSession N3 invalid_i
     }
   });
 });
+
+describe("Round 6 Codex regressions: N3 proposal-time reject/correct invalidation", () => {
+  const advanceDirectToReadyLocal = (
+    rig: ReturnType<typeof createGeminiSessionRig>,
+    wire: RealisticGeminiWire,
+    askId = "ask",
+  ) => {
+    rig.callTool(wire, askId, "prepare_booking", ON_DEMAND_ARGS);
+    expect(
+      geminiToolResponses(wire).find((r) => r.id === askId)?.response,
+    ).toMatchObject({
+      outcome: "needs_input",
+      data: { reason: "timing_mode_mismatch" },
+    });
+    rig.playModelAudio(wire);
+    rig.session.sendAudioFrame(SPEECH_FRAME);
+    rig.session.sendAudioFrame(SILENCE_FRAME);
+  };
+
+  it("unit guard: respond_to_confirmation reject/correct clears ready, awaiting_caller, and awaiting_audio while preserving N4 count", () => {
+    const onDemand = {
+      name: "prepare_booking" as const,
+      args: ON_DEMAND_ARGS,
+    };
+    for (const decision of ["reject", "correct"] as const) {
+      const respond = {
+        name: "respond_to_confirmation" as const,
+        args: { proposal_ref: "prop_one", decision },
+      };
+
+      // ready -> respond(reject|correct) -> idle (N4 count preserved)
+      const gReady = new ImmediateBookingQuestionGuard();
+      expect(gReady.checkToolCall(onDemand, "c1")?.outcome).toBe("needs_input");
+      expect(gReady.noteModelAudio()).toBe(true);
+      gReady.noteCallerSpeech();
+      expect(gReady.getSnapshot()).toMatchObject({
+        phase: "ready",
+        clarificationCount: 1,
+      });
+      expect(gReady.checkToolCall(respond, "c_resp")).toBeNull();
+      expect(gReady.getSnapshot()).toMatchObject({
+        phase: "idle",
+        clarificationCount: 1,
+      });
+      expect(gReady.checkToolCall(onDemand, "c2")?.data).toMatchObject({
+        reason: "timing_mode_mismatch",
+        clarification_count: 2,
+      });
+
+      // awaiting_caller -> respond(reject|correct) -> idle
+      const gCaller = new ImmediateBookingQuestionGuard();
+      expect(gCaller.checkToolCall(onDemand, "c1")?.outcome).toBe(
+        "needs_input",
+      );
+      expect(gCaller.noteModelAudio()).toBe(true);
+      expect(gCaller.getSnapshot().phase).toBe("awaiting_caller");
+      expect(gCaller.checkToolCall(respond, "c_resp")).toBeNull();
+      expect(gCaller.getSnapshot()).toMatchObject({
+        phase: "idle",
+        clarificationCount: 1,
+      });
+      gCaller.noteCallerSpeech();
+      expect(gCaller.getSnapshot().phase).toBe("idle");
+
+      // awaiting_audio -> respond(reject|correct) -> idle & invalidates old audio generation
+      const gAudio = new ImmediateBookingQuestionGuard();
+      expect(gAudio.checkToolCall(onDemand, "c1")?.outcome).toBe("needs_input");
+      const oldGen = gAudio.getAwaitingAudioGeneration()!;
+      expect(oldGen).toBeGreaterThan(0);
+      expect(gAudio.checkToolCall(respond, "c_resp")).toBeNull();
+      expect(gAudio.getSnapshot()).toMatchObject({
+        phase: "idle",
+        clarificationCount: 1,
+      });
+      expect(gAudio.noteModelAudio(oldGen)).toBe(false);
+      gAudio.noteCallerSpeech();
+      expect(gAudio.getSnapshot().phase).toBe("idle");
+    }
+
+    // confirm / unclear do NOT clear ready
+    for (const decision of ["confirm", "unclear"] as const) {
+      const g = new ImmediateBookingQuestionGuard();
+      expect(g.checkToolCall(onDemand, "c1")?.outcome).toBe("needs_input");
+      expect(g.noteModelAudio()).toBe(true);
+      g.noteCallerSpeech();
+      expect(
+        g.checkToolCall(
+          {
+            name: "respond_to_confirmation",
+            args: { proposal_ref: "prop_one", decision },
+          },
+          "c_keep",
+        ),
+      ).toBeNull();
+      expect(g.getSnapshot().phase).toBe("ready");
+      expect(g.checkToolCall(onDemand, "c2")).toBeNull();
+    }
+  });
+
+  it.each([
+    { decision: "reject", status: "rejected", mode: "batch" },
+    { decision: "reject", status: "rejected", mode: "back_to_back" },
+    { decision: "correct", status: "corrected", mode: "batch" },
+    { decision: "correct", status: "corrected", mode: "back_to_back" },
+  ] as const)(
+    "direct session ($mode): respond($decision) before submitToolResult blocks now (0 proposals)",
+    async ({ decision, status, mode }) => {
+      const rig = createGeminiSessionRig(false);
+      try {
+        const wire = await rig.connect(`gem-r6-${decision}-${mode}`);
+        advanceDirectToReadyLocal(rig, wire);
+        if (mode === "batch") {
+          wire.message({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: "respond",
+                  name: "respond_to_confirmation",
+                  args: { proposal_ref: "prop_one", decision },
+                },
+                { id: "now", name: "prepare_booking", args: ON_DEMAND_ARGS },
+              ],
+            },
+          });
+        } else {
+          rig.callTool(wire, "respond", "respond_to_confirmation", {
+            proposal_ref: "prop_one",
+            decision,
+          });
+          rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+        }
+
+        rig.session.submitToolResult("1:respond", {
+          tool: "respond_to_confirmation",
+          outcome: "ok",
+          data: {
+            decision_status: status,
+            proposal_ref: "prop_one",
+            confirmation_id: "conf_first",
+          },
+          correlation_ref: "exec_1:respond",
+        });
+
+        expect(
+          geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+        ).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+        expect(
+          rig.proposals().filter((e) => e.callId === "1:now"),
+        ).toHaveLength(0);
+        expect(rig.proposals().map((e) => e.callId)).toEqual(["1:respond"]);
+      } finally {
+        rig.session.terminate();
+      }
+    },
+  );
+
+  it("direct session: respond(reject) during awaiting_audio and respond(correct) during awaiting_caller clear ask cycle", async () => {
+    const audioRig = createGeminiSessionRig(false);
+    try {
+      const wire = await audioRig.connect("gem-r6-awaiting-audio");
+      audioRig.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+      audioRig.callTool(wire, "respond", "respond_to_confirmation", {
+        proposal_ref: "prop_one",
+        decision: "reject",
+      });
+      audioRig.playModelAudio(wire);
+      audioRig.session.sendAudioFrame(SPEECH_FRAME);
+      audioRig.session.sendAudioFrame(SILENCE_FRAME);
+      audioRig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        audioRig.proposals().filter((e) => e.callId === "1:now"),
+      ).toHaveLength(0);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      audioRig.session.terminate();
+    }
+
+    const callerRig = createGeminiSessionRig(false);
+    try {
+      const wire = await callerRig.connect("gem-r6-awaiting-caller");
+      callerRig.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+      callerRig.playModelAudio(wire);
+      callerRig.callTool(wire, "respond", "respond_to_confirmation", {
+        proposal_ref: "prop_one",
+        decision: "correct",
+      });
+      callerRig.session.sendAudioFrame(SPEECH_FRAME);
+      callerRig.session.sendAudioFrame(SILENCE_FRAME);
+      callerRig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        callerRig.proposals().filter((e) => e.callId === "1:now"),
+      ).toHaveLength(0);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      callerRig.session.terminate();
+    }
+  });
+
+  it("direct session: N4 escalation count is preserved across proposal-time reject/correct", async () => {
+    const rig = createGeminiSessionRig(false);
+    try {
+      const wire = await rig.connect("gem-r6-n4");
+      advanceDirectToReadyLocal(rig, wire, "ask1");
+      rig.callTool(wire, "resp1", "respond_to_confirmation", {
+        proposal_ref: "prop_one",
+        decision: "reject",
+      });
+      advanceDirectToReadyLocal(rig, wire, "ask2");
+      rig.callTool(wire, "resp2", "respond_to_confirmation", {
+        proposal_ref: "prop_one",
+        decision: "correct",
+      });
+      rig.callTool(wire, "ask3", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "ask3")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: {
+          reason: "timing_mode_mismatch",
+          clarification_count: 3,
+          escalation_recommended: true,
+          action_required: TIMING_MODE_MISMATCH_ESCALATION_ACTION,
+        },
+      });
+    } finally {
+      rig.session.terminate();
+    }
+  });
+
+  it("direct session controls: result-first re-ask, confirm/unclear, cancelled/duplicate respond, invalid respond, and N5/R1-R4", async () => {
+    // 1. submitToolResult before now blocks now; fresh full ask unlocks now2.
+    const reaskRig = createGeminiSessionRig(false);
+    try {
+      const wire = await reaskRig.connect("gem-r6-ctrl-reask");
+      advanceDirectToReadyLocal(reaskRig, wire, "ask1");
+      reaskRig.callTool(wire, "respond", "respond_to_confirmation", {
+        proposal_ref: "prop_one",
+        decision: "reject",
+      });
+      reaskRig.session.submitToolResult("1:respond", {
+        tool: "respond_to_confirmation",
+        outcome: "ok",
+        data: {
+          decision_status: "rejected",
+          proposal_ref: "prop_one",
+          confirmation_id: "conf_first",
+        },
+        correlation_ref: "exec_1:respond",
+      });
+      reaskRig.callTool(wire, "now1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "now1")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+      advanceDirectToReadyLocal(reaskRig, wire, "ask2");
+      reaskRig.callTool(wire, "now2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        reaskRig.proposals().filter((e) => e.callId === "1:now2"),
+      ).toHaveLength(1);
+    } finally {
+      reaskRig.session.terminate();
+    }
+
+    // 2. confirm and unclear do NOT clear ready.
+    for (const decision of ["confirm", "unclear"] as const) {
+      const keepRig = createGeminiSessionRig(false);
+      try {
+        const wire = await keepRig.connect(`gem-r6-ctrl-${decision}`);
+        advanceDirectToReadyLocal(keepRig, wire);
+        wire.message({
+          toolCall: {
+            functionCalls: [
+              {
+                id: "respond",
+                name: "respond_to_confirmation",
+                args: { proposal_ref: "prop_one", decision },
+              },
+              { id: "now", name: "prepare_booking", args: ON_DEMAND_ARGS },
+            ],
+          },
+        });
+        expect(
+          keepRig.proposals().filter((e) => e.callId === "1:now"),
+        ).toHaveLength(1);
+      } finally {
+        keepRig.session.terminate();
+      }
+    }
+
+    // 3. Cancelled respond(reject) and duplicate wire ID replay do NOT clear ready.
+    const cancelDupRig = createGeminiSessionRig(false);
+    try {
+      const wire = await cancelDupRig.connect("gem-r6-ctrl-cancel-dup");
+      advanceDirectToReadyLocal(cancelDupRig, wire, "ask1");
+      wire.message({
+        toolCallCancellation: { ids: ["resp_cancel"] },
+        toolCall: {
+          functionCalls: [
+            {
+              id: "resp_cancel",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_one", decision: "reject" },
+            },
+          ],
+        },
+      });
+      cancelDupRig.callTool(wire, "now1", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        cancelDupRig.proposals().filter((e) => e.callId === "1:now1"),
+      ).toHaveLength(1);
+
+      // Register resp_dup once, then re-ask to ready, then replay resp_dup.
+      cancelDupRig.callTool(wire, "resp_dup", "respond_to_confirmation", {
+        proposal_ref: "prop_one",
+        decision: "reject",
+      });
+      advanceDirectToReadyLocal(cancelDupRig, wire, "ask2");
+      cancelDupRig.callTool(wire, "resp_dup", "respond_to_confirmation", {
+        proposal_ref: "prop_one",
+        decision: "reject",
+      });
+      cancelDupRig.callTool(wire, "now2", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        cancelDupRig.proposals().filter((e) => e.callId === "1:now2"),
+      ).toHaveLength(1);
+    } finally {
+      cancelDupRig.session.terminate();
+    }
+
+    // 4. Invalid respond_to_confirmation (missing proposal_ref) does NOT clear ready.
+    const invalidRig = createGeminiSessionRig(false);
+    try {
+      const wire = await invalidRig.connect("gem-r6-ctrl-invalid");
+      advanceDirectToReadyLocal(invalidRig, wire);
+      invalidRig.callTool(wire, "resp_bad", "respond_to_confirmation", {
+        decision: "reject",
+      });
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "resp_bad")?.response,
+      ).toMatchObject({ outcome: "invalid_input" });
+      invalidRig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+      expect(
+        invalidRig.proposals().filter((e) => e.callId === "1:now"),
+      ).toHaveLength(1);
+    } finally {
+      invalidRig.session.terminate();
+    }
+
+    // 5. Transcript-enabled Gemini (N5/R1-R4): obeys R1-R4 regardless of respond(reject).
+    const n5AllowRig = createGeminiSessionRig(true);
+    try {
+      const wire = await n5AllowRig.connect("gem-r6-ctrl-n5-allow");
+      expect(wire.isTranscriptionRequested()).toBe(true);
+      wire.message({
+        serverContent: {
+          inputTranscription: { text: IMMEDIATE_TEXT, finished: true },
+        },
+      });
+      wire.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "respond",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_one", decision: "reject" },
+            },
+            { id: "now", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      expect(
+        n5AllowRig.proposals().filter((e) => e.callId === "1:now"),
+      ).toHaveLength(1);
+    } finally {
+      n5AllowRig.session.terminate();
+    }
+
+    const n5BlockRig = createGeminiSessionRig(true);
+    try {
+      const wire = await n5BlockRig.connect("gem-r6-ctrl-n5-block");
+      expect(wire.isTranscriptionRequested()).toBe(true);
+      wire.message({
+        serverContent: {
+          inputTranscription: { text: RESERVATION_TEXT, finished: true },
+        },
+      });
+      wire.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "respond",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_one", decision: "reject" },
+            },
+            { id: "now", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      expect(
+        n5BlockRig.proposals().filter((e) => e.callId === "1:now"),
+      ).toHaveLength(0);
+      expect(
+        geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      n5BlockRig.session.terminate();
+    }
+  });
+});
