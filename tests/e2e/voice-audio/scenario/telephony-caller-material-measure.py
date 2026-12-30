@@ -1,0 +1,354 @@
+"""Records what two offline recognisers (Paraformer and SenseVoice) hear for
+the synthesizable telephony caller turns managed by
+telephony-caller-material.mjs.
+
+It writes raw transcripts only and gives NO verdict: telephony-caller-material.mjs
+judges every record from scratch. Blocked turns (utt_h01_02, utt_h12_01, and
+non-diagnostic utt_h10_02) are refused by calling --describe.
+
+No network, no outbound call, no cloud provider, no human voice, no corpus write.
+"""
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import warnings
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[3]
+CORPUS = REPO / "tests/fixtures/voice-audio-e2e"
+PINS = {
+    "bin/sherpa-onnx-offline-tts": "f00dd0dbf42773de2f275d719853a91cc274a4ba37bc1f2c6c5078f60003308f",
+    "lib/libonnxruntime.so": "4b3607aebd1784b26b6f9b20e4bd974c7ab8287043e4d095cb7d2cb40b5e566e",
+    "model.onnx": "99db0bc8fd0c5033d249fe922db16768b71b4a6b26cfd93d206fbf66c76efb5f",
+    "voices.bin": "e64a5a581d8c2a350d848f51c3121657cd83aa07ed6109172177345874a7244c",
+    "tokens.txt": "931ab2df2400cd65d580a22402024c2347ced8ae9ea300e545144b1aacc48e14",
+    "lexicon-us-en.txt": "7daaab53a181be9885b853a8582bf1838186317e5dadacbcef9c426d6fa0da14",
+    "lexicon-zh.txt": "fea060803db3e59193987f1a3436f56917bda09f3b3595b6588e46ae60cebf93",
+}
+
+
+def digest(path):
+    with open(path, "rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def pin(path, expected):
+    if digest(path) != expected:
+        raise SystemExit(f"file_sha256_mismatch: {path}")
+
+
+def require_disk(path, min_gib=20):
+    if shutil.disk_usage(path).free < min_gib * 1024**3:
+        raise SystemExit(f"less_than_{min_gib}_gib_free")
+
+
+def describe(turn, *rest, diagnostic=False):
+    script = HERE / "telephony-caller-material.mjs"
+    cmd = ["node", str(script), "--describe", turn, *rest]
+    if diagnostic:
+        cmd.append("--diagnostic")
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0:
+        raise SystemExit(proc.stderr.strip() or f"describe_failed:{turn}")
+    return json.loads(proc.stdout)
+
+
+def load_recognisers(options, engines, work):
+    with zipfile.ZipFile(options.wheel) as wheel:
+        for name in wheel.namelist():
+            if name.startswith(("sherpa_onnx/", "sherpa_onnx.libs/")):
+                wheel.extract(name, work)
+    sys.path.insert(0, str(work))
+    ctypes.CDLL(str(options.cli / "lib/libonnxruntime.so"), ctypes.RTLD_GLOBAL)
+    import sherpa_onnx
+
+    paraformer = options.paraformer / "model.int8.onnx"
+    packed = paraformer.with_suffix(".onnx.zst")
+    if packed.exists():
+        paraformer = work / "paraformer.onnx"
+        with open(paraformer, "xb") as target:
+            subprocess.run(["zstd", "-qdc", packed], stdout=target, check=True, timeout=60)
+    sense = options.sense_voice / "model.int8.onnx"
+    for name, model, folder in (
+        ("SenseVoice", sense, options.sense_voice),
+        ("Paraformer", paraformer, options.paraformer),
+    ):
+        pin(model, engines[name]["model_sha256"])
+        pin(folder / "tokens.txt", engines[name]["tokens_sha256"])
+    recogniser = sherpa_onnx.OfflineRecognizer
+    return {
+        "Paraformer": recogniser.from_paraformer(
+            paraformer=str(paraformer),
+            tokens=str(options.paraformer / "tokens.txt"),
+            num_threads=1,
+        ),
+        "SenseVoice": recogniser.from_sense_voice(
+            model=str(sense),
+            tokens=str(options.sense_voice / "tokens.txt"),
+            language="zh",
+            use_itn=False,
+            num_threads=1,
+        ),
+    }
+
+
+def synthesise(options, plan, wav):
+    command = plan["synthesis"]["command"].split()
+    assert command[0] == "sherpa-onnx-offline-tts"
+    assert command[-2:] == ["--output-filename=<output.wav>", "<script>"]
+    subprocess.run(
+        [
+            str(options.cli / "bin/sherpa-onnx-offline-tts"),
+            *command[1:-2],
+            f"--output-filename={wav}",
+            plan["script"],
+        ],
+        cwd=options.kokoro,
+        check=True,
+        capture_output=True,
+        timeout=300,
+        env={**os.environ, "LD_LIBRARY_PATH": str(options.cli / "lib")},
+    )
+
+
+def hear(recogniser, pcm, position):
+    import numpy
+
+    silence = bytes(32 * position)
+    stream = recogniser.create_stream()
+    samples = numpy.frombuffer(silence + pcm + silence, "<i2").astype("f4") / 32768
+    stream.accept_waveform(16000, samples)
+    recogniser.decode_stream(stream)
+    return stream.result.text
+
+
+def build_simplifier(t2s_pairs):
+    chars = list(t2s_pairs)
+    table = str.maketrans({chars[i]: chars[i + 1] for i in range(0, len(chars) - 1, 2)})
+    return lambda text: re.sub(r"\W", "", text.translate(table))
+
+
+def measure(recognisers, ulaw, plan, full):
+    import audioop
+
+    clean = build_simplifier(plan["rules"]["traditional_to_simplified"])
+    terms = plan["turn"]["required_terms"]
+    phone_digits = plan["turn"].get("phone_digits")
+    positions = plan["rules"]["positions_ms"]
+    allowed = len(positions) - plan["rules"]["minimum_positions"]
+    pcm, _ = audioop.ratecv(audioop.ulaw2lin(ulaw, 2), 2, 1, 8000, 16000, None)
+    heard = {name: [] for name in recognisers}
+    engine_passed = {name: 0 for name in recognisers}
+
+    for name, recogniser in recognisers.items():
+        failed = 0
+        for position in positions:
+            text = hear(recogniser, pcm, position)
+            heard[name].append({"position_ms": position, "text": text})
+            cleaned = clean(text)
+            if terms is None:
+                ok = cleaned == clean(plan["script"])
+            else:
+                cursor = 0
+                ok = True
+                for term in terms:
+                    t = clean(term)
+                    if phone_digits and t == phone_digits:
+                        continue
+                    pos = cleaned.find(t, cursor)
+                    if pos < 0:
+                        ok = False
+                        break
+                    cursor = pos + len(t)
+                if ok and phone_digits:
+                    dmap = str.maketrans("零〇一二三四五六七八九", "00123456789")
+                    dtext = cleaned.translate(dmap)
+                    ok = phone_digits in dtext
+                if ok:
+                    neg_re = re.compile(r"[不没别未无免]")
+                    ok = len(neg_re.findall(cleaned)) == len(neg_re.findall(clean(plan["script"])))
+            if ok:
+                engine_passed[name] += 1
+            else:
+                failed += 1
+            if failed > allowed and not full:
+                complete = name == list(recognisers)[-1] and position == positions[-1]
+                return heard, complete, False
+    passed_both = all(count >= plan["rules"]["minimum_positions"] for count in engine_passed.values())
+    return heard, True, passed_both
+
+
+def replay(recognisers, manifest, record_file, work):
+    record = json.loads(Path(record_file).read_text(encoding="utf-8"))
+    is_diag = record["origin"] == "diagnostic_probe"
+    plan = describe(record["turn_id"], diagnostic=is_diag)
+    if record["criterion_sha256"] != plan["criterion_sha256"]:
+        raise SystemExit(f"criterion_mismatch: {record_file}")
+    wav = Path(record_file).with_suffix(".wav")
+    if record["origin"] == "corpus":
+        wav = next(
+            (
+                CORPUS / entry["original"]["location"]
+                for entry in manifest
+                if entry["transcoded"]["sha256"] == record["pcmu_sha256"]
+            ),
+            wav,
+        )
+    if not wav.exists():
+        raise SystemExit(f"audio_not_kept: {record_file}")
+    pin(wav, record["wav_sha256"])
+    ulaw = work / "replay.ulaw"
+    ulaw.unlink(missing_ok=True)
+    subprocess.run(["node", str(CORPUS / "wav.mjs"), str(wav), str(ulaw)], check=True, timeout=60)
+    pin(ulaw, record["pcmu_sha256"])
+    heard, _, _ = measure(recognisers, ulaw.read_bytes(), plan, True)
+    same = heard == record["measurements"]
+    print(record["attempt_id"], "same" if same else "DIFFERENT", flush=True)
+    return same
+
+
+def main():
+    cache = Path.home() / ".cache/drts-voice-001"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("attempts", nargs="*")
+    parser.add_argument("--out", type=Path, help="directory for new records")
+    parser.add_argument("--replay", action="store_true")
+    parser.add_argument("--verify-corpus", action="append", default=[])
+    parser.add_argument("--diagnostic", action="store_true", help="allow diagnostic probe for utt_h10_02")
+    parser.add_argument("--full", action="store_true", help="measure every position")
+    parser.add_argument("--keep-audio", action="store_true", help="keep wav/ulaw even when stopped early or failing")
+    parser.add_argument("--stop-on-pass", action="store_true", help="skip remaining attempts for a turn once one passes both engines")
+    parser.add_argument("--skip-existing", action="store_true", help="skip attempt if its record JSON already exists")
+    parser.add_argument("--cli", type=Path, required=True, help="unpacked sherpa-onnx 2.0.4")
+    parser.add_argument("--wheel", type=Path, required=True, help="sherpa-onnx 2.0.4 wheel")
+    parser.add_argument("--paraformer", type=Path, required=True)
+    parser.add_argument("--kokoro", type=Path, default=cache / "kokoro-multi-lang-v1_1")
+    parser.add_argument("--sense-voice", type=Path, default=cache / "sense-voice")
+    options = parser.parse_args()
+
+    if options.replay == (options.out is not None):
+        parser.error("give either --out or --replay")
+    if not options.attempts and not options.verify_corpus:
+        parser.error("provide at least one attempt or --verify-corpus <turn>")
+    options.out = options.out or Path.cwd()
+    for name in ("out", "cli", "wheel", "paraformer", "kokoro", "sense_voice"):
+        setattr(options, name, getattr(options, name).resolve())
+    warnings.simplefilter("ignore", DeprecationWarning)
+    require_disk(options.out, 20)
+
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
+    manifest = json.loads((CORPUS / "manifest.json").read_text(encoding="utf-8"))["utterances"]
+
+    # Validate describe() before loading heavy models so refused turns fail immediately.
+    planned = []
+    if options.replay:
+        ref = describe("utt_h02_01")
+    else:
+        for turn in options.verify_corpus:
+            planned.append(("corpus", turn, None, None, None, describe(turn)))
+        for attempt in options.attempts:
+            parts = attempt.split(":")
+            if len(parts) != 4:
+                raise SystemExit(f"invalid_attempt_format: {attempt}")
+            turn, recipe, voice_s, take_s = parts
+            voice, take = int(voice_s), int(take_s)
+            plan = describe(turn, recipe, str(voice), diagnostic=options.diagnostic)
+            kind = "diagnostic_probe" if plan.get("diagnostic_only") else "candidate"
+            planned.append((kind, turn, recipe, voice, take, plan))
+        ref = planned[0][5]
+
+    signal.signal(signal.SIGTERM, lambda number, _: sys.exit(128 + number))
+    with tempfile.TemporaryDirectory(prefix="telephony-caller-material-") as folder:
+        work = Path(folder)
+        pin(options.wheel, ref["runtime"].rsplit(" ", 1)[1])
+        for name, expected in PINS.items():
+            pin((options.cli if "/" in name else options.kokoro) / name, expected)
+        recognisers = load_recognisers(options, ref["engines"], work)
+
+        if options.replay:
+            same = [replay(recognisers, manifest, file, work) for file in options.attempts]
+            raise SystemExit(0 if all(same) else 1)
+
+        options.out.mkdir(parents=True, exist_ok=True)
+        passed_turns = set()
+        for number, (kind, turn, recipe, voice, take, plan) in enumerate(planned):
+            if options.stop_on_pass and turn in passed_turns and kind == "candidate":
+                print(f"SKIP {turn}.{recipe}.v{voice}.{take} (already passed)", flush=True)
+                continue
+            require_disk(options.out, 20)
+            if kind == "corpus":
+                seed = next(
+                    (entry for entry in manifest if entry["turn_id"] == turn),
+                    None,
+                )
+                if seed is None:
+                    raise SystemExit(f"corpus_clip_not_found: {turn}")
+                name = f"{turn}.corpus.{seed['transcoded']['sha256'][:8]}"
+            else:
+                suffix = ".diag" if kind == "diagnostic_probe" else ""
+                name = f"{turn}.{recipe}.v{voice}.{take}{suffix}"
+
+            json_path = options.out / f"{name}.json"
+            if options.skip_existing and json_path.exists():
+                print(f"EXISTS {name}", flush=True)
+                continue
+
+            wav, ulaw = work / f"{number}.wav", work / f"{number}.ulaw"
+            if kind == "corpus":
+                shutil.copyfile(CORPUS / seed["original"]["location"], wav)
+            else:
+                for file, expected in (plan["synthesis"].get("rule_files") or {}).items():
+                    pin(options.kokoro / file, expected)
+                synthesise(options, plan, wav)
+
+            subprocess.run(["node", str(CORPUS / "wav.mjs"), str(wav), str(ulaw)], check=True, timeout=60)
+            if kind == "corpus":
+                pin(ulaw, seed["transcoded"]["sha256"])
+
+            full = options.full or kind == "corpus"
+            heard, complete, passed_both = measure(recognisers, ulaw.read_bytes(), plan, full)
+            record = {
+                "attempt_id": name,
+                "evidence_kind": "offline_two_recognizers",
+                "origin": kind,
+                "turn_id": turn,
+                "case_id": plan["case_id"],
+                "actor_or_layer": plan["actor_or_layer"],
+                "modality": plan["modality"],
+                "session_slot": plan["session_slot"],
+                "input_sha256": plan["input_sha256"],
+                "criterion_sha256": plan["criterion_sha256"],
+                "source_commit": commit,
+                "recipe": None if kind == "corpus" else recipe,
+                "voice": voice,
+                "take": take,
+                "synthesis": plan["synthesis"],
+                "wav_sha256": digest(wav),
+                "pcmu_sha256": digest(ulaw),
+                "stopped_early": not complete,
+                "measurements": heard,
+            }
+            if kind != "corpus" and (complete or options.keep_audio):
+                shutil.copyfile(wav, options.out / f"{name}.wav")
+                shutil.copyfile(ulaw, options.out / f"{name}.ulaw")
+            with open(json_path, "x", encoding="utf-8") as file:
+                json.dump(record, file, ensure_ascii=False, indent=2)
+                file.write("\n")
+            counts = {k: len(v) for k, v in heard.items()}
+            print(f"{name} {counts} complete={complete} passed_hint={passed_both}", flush=True)
+            if passed_both and kind == "candidate":
+                passed_turns.add(turn)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1648 @@
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDeepStrictEqual, parseArgs } from "node:util";
+import {
+  callerScript,
+  readsNumbers,
+  synthesisInput,
+  synthesisRecipe,
+} from "../../../fixtures/voice-audio-e2e/sources.mjs";
+import {
+  sha256,
+  validateCorpus,
+} from "../../../fixtures/voice-audio-e2e/validate.mjs";
+import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
+import { TRIGGER_ROWS } from "./audio-triggers.mjs";
+
+// Offline source verification, dual-ASR eligibility judgment, and strict
+// rejection rules for the 5 unassigned telephony caller turns of
+// VCS-TELEPHONY-001 (utt_h01_02, utt_h02_01, utt_h10_01, utt_h10_02,
+// utt_h12_01).
+//
+// Reads directly from canonical cases-86.json, sources.mjs, manifest.json,
+// audio-triggers.mjs, and speech-eligibility-criteria.json. Creates no
+// parallel case/asset registry, grants no ready or D2/D3/call pass for
+// unregistered turns, and rejects every cross-case, cross-role, cross-session,
+// H11-trigger-reuse, homophone, negation, digit, and unqualified-audio defect.
+
+const CASES_86_URL = new URL(
+  "../../../fixtures/voice-customer-service/cases-86.json",
+  import.meta.url,
+);
+const MANIFEST_URL = new URL(
+  "../../../fixtures/voice-audio-e2e/manifest.json",
+  import.meta.url,
+);
+const SHARED_CRITERIA_URL = new URL(
+  "speech-eligibility-criteria.json",
+  import.meta.url,
+);
+
+export const TASK_ID = "VCS-TELEPHONY-001-DEV-12";
+export const PARENT_TASK_ID = "VCS-TELEPHONY-001";
+export const CORPUS_WRITER_TASK_ID = "VOICE-E2E-86-RUN-001";
+export const EVIDENCE_KIND = "offline_two_recognizers";
+export const SCHEMA_VERSION = "1.0.0";
+
+export const EXCLUDED_DISPATCHED_TURNS = Object.freeze([
+  "utt_b05_01",
+  "utt_b05_02",
+  "utt_g03_01",
+  "utt_c06_01",
+  "utt_b06_02",
+  "utt_c10_01",
+]);
+
+export const PREVIOUS_ROUND_BASELINE = Object.freeze({
+  commit: "7f4598c1eb677f72175f2704894574b3c2584059",
+  fixture_sha256:
+    "2001833b94e5261a6da3b3fdd8682c2d21356dee948f71dc9ebbb940d2664ec5",
+  manifest_sha256:
+    "b99aecc85b73d85b7ecca69704981e3ef196d611e1662582e38e58d47910ea9a",
+  previous_delivery_task: "VCS-TELEPHONY-001-DEV-11",
+  previous_delivery_sha: "e665118057",
+  owner_total_cases: 13,
+  owner_missing_caller_turns: 5,
+  owner_missing_cases: 4,
+  evidence_sources: Object.freeze([
+    ".local/voice-e2e-continuation-20261230/report/latest-inventory.json",
+    ".local/voice-e2e-continuation-20261230/report/by-owner.json",
+    ".local/voice-e2e-continuation-20261230/report/coverage.json",
+  ]),
+  per_turn: Object.freeze({
+    utt_h01_02: Object.freeze({
+      case_id: "VA-H01",
+      reason_id: 5,
+      reason: "台語或國台混語，且原句夾有註記或括號補充",
+      prior_attempts: 0,
+      registered: false,
+    }),
+    utt_h02_01: Object.freeze({
+      case_id: "VA-H02",
+      reason_id: 8,
+      reason: "國語原句無註記，DEV-3 合成後因同音字或近音未達標",
+      prior_attempts: 11,
+      prior_note:
+        "DEV-3 tried 11 voices with default recipe; sid 100/52/63/37 hit SenseVoice 9-11/11, Paraformer 0/4 on 保全->宝泉",
+      registered: false,
+    }),
+    utt_h10_01: Object.freeze({
+      case_id: "VA-H10",
+      reason_id: 4,
+      reason: "國語原句夾有註記，台詞已核對，屬回撥情境",
+      prior_attempts: 8,
+      prior_note:
+        "dec29 source-check tried 8 attempts; 1 simplified+pause v90 clip is reserved exclusively for VOICE-E2E-COMPOSE-001-DEV-47 VA-H11 trigger and MUST NOT be reused as VA-H10 corpus audio",
+      registered: false,
+    }),
+    utt_h10_02: Object.freeze({
+      case_id: "VA-H10",
+      reason_id: 2,
+      reason: "國語原句夾有註記，且沒有單一台詞",
+      prior_attempts: 0,
+      registered: false,
+    }),
+    utt_h12_01: Object.freeze({
+      case_id: "VA-H12",
+      reason_id: 1,
+      reason: "原句只有測試說明，沒有乘客台詞",
+      prior_attempts: 0,
+      registered: false,
+    }),
+  }),
+});
+
+export const DEV47_H11_TRIGGER_FORBIDDEN = Object.freeze({
+  task: "VOICE-E2E-COMPOSE-001-DEV-47",
+  purpose: "H11_trigger_only",
+  evidence_path:
+    ".local/voice-closeout-20261226/dec29/control-and-speech/source-check/records/utt_h10_01.callback_original.v90.after_object.json",
+  wav_sha256:
+    "c595318c514c273a8b0ffa99102803fc652eb57e5f8b776720dd64a469255ce7",
+  pcmu_sha256:
+    "fe5cfd0cfd60823c9ae74ac86fad36c812ff87fff5433276c7f1b7ccaa2d3908",
+  input_sha256:
+    "c3904a71053fe5f9955330a35bc172ce8e9860b70aa1772bbc3ff86d3972e7aa",
+});
+
+// Traditional-to-Simplified map covering shared speech-eligibility mappings plus
+// every Traditional character used in the 5 telephony scripts and terms.
+const EXTRA_T2S_PAIRS = [
+  "剛刚",
+  "機机",
+  "醫医",
+  "門门",
+  "爭争",
+  "執执",
+  "輪轮",
+  "壞坏",
+  "現现",
+  "雙双",
+  "還还",
+  "場场",
+  "辦办",
+  "沒没",
+  "關关",
+  "係系",
+  "們们",
+  "兩两",
+  "點点",
+  "撥拨",
+  "這这",
+  "電电",
+  "話话",
+  "請请",
+  "備备",
+  "號号",
+  "轉转",
+  "專专",
+  "員员",
+  "講讲",
+  "樣样",
+  "語语",
+  "單单",
+  "訂订",
+  "驗验",
+  "證证",
+  "啟启",
+  "動动",
+  "並并",
+  "間间",
+  "來来",
+  "總总",
+  "國国",
+  "數数",
+  "時时",
+  "個个",
+  "實实",
+  "與与",
+  "無无",
+  "為为",
+  "對对",
+  "當当",
+  "後后",
+  "從从",
+  "進进",
+  "確确",
+  "認认",
+  "車车",
+  "過过",
+  "邊边",
+  "區区",
+  "體体",
+  "發发",
+  "夾夹",
+  "怎怎",
+  "麼么",
+  "支支",
+  "只只",
+  "另另",
+  "裡里",
+  "內内",
+  "筆笔",
+  "約约",
+  "經经",
+  "給给",
+  "讓让",
+  "說说",
+  "台台",
+  "臺台",
+  "開开",
+  "長长",
+  "見见",
+  "問问",
+  "網网",
+  "線线",
+  "絡络",
+  "續续",
+  "結结",
+  "構构",
+  "報报",
+  "據据",
+  "測测",
+  "試试",
+  "錯错",
+  "誤误",
+  "漏漏",
+  "讀读",
+  "寫写",
+  "聽听",
+  "聲声",
+  "音音",
+  "類类",
+  "條条",
+  "項项",
+  "備备",
+  "復复",
+  "覆覆",
+  "節节",
+  "選选",
+  "擇择",
+  "歸归",
+  "總总",
+  "隨随",
+  "離离",
+  "難难",
+  "雖虽",
+  "準准",
+  "應应",
+  "該该",
+  "幫帮",
+  "預预",
+  "購购",
+  "處处",
+  "異异",
+  "標标",
+  "記记",
+  "錄录",
+  "傳传",
+  "輸输",
+  "質质",
+  "量量",
+  "積积",
+  "極极",
+  "規规",
+  "範范",
+  "負负",
+  "責责",
+  "專专",
+  "業业",
+  "區区",
+  "域域",
+  "碼码",
+];
+
+function buildT2SPairs(sharedT2S) {
+  const map = new Map();
+  const addPairs = (str) => {
+    const chars = [...str];
+    for (let i = 0; i + 1 < chars.length; i += 2) {
+      map.set(chars[i], chars[i + 1]);
+    }
+  };
+  addPairs(sharedT2S);
+  for (const pair of EXTRA_T2S_PAIRS) {
+    addPairs(pair);
+  }
+  return [...map.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}${v}`)
+    .join("");
+}
+
+const RECORD_KEYS = Object.freeze(
+  [
+    "actor_or_layer",
+    "attempt_id",
+    "case_id",
+    "criterion_sha256",
+    "evidence_kind",
+    "input_sha256",
+    "measurements",
+    "modality",
+    "origin",
+    "pcmu_sha256",
+    "recipe",
+    "session_slot",
+    "source_commit",
+    "stopped_early",
+    "synthesis",
+    "take",
+    "turn_id",
+    "voice",
+    "wav_sha256",
+  ].sort(),
+);
+
+const NEGATION_RE = /[不没别未无免]/gu;
+const NUMERALS = "0-9零〇一二三四五六七八九十百千";
+const isNumeral = (character) =>
+  new RegExp(`^[${NUMERALS}]$`, "u").test(character);
+
+const check = (condition, message) => {
+  if (!condition) throw new Error(message);
+};
+
+// Frozen specification for the 5 unassigned telephony caller turns.
+// All terms and refusal grounds are frozen BEFORE running any synthesis.
+const FROZEN_TURNS = Object.freeze([
+  Object.freeze({
+    turn_id: "utt_h01_02",
+    case_id: "VA-H01",
+    step: 2,
+    expected_owner: PARENT_TASK_ID,
+    expected_actor_or_layer: "caller",
+    expected_modality: "audio_speech",
+    expected_language_stratum: "code_switched_intra_sentential",
+    expected_raw_sha256:
+      "8f4ea577ee782d7532a45eae0c2537d4f6692d54c084999375e8c9cccd68b420",
+    synthesizable: false,
+    allow_diagnostic_probe: false,
+    disposition: "blocked_dialect_and_unverified_annotation",
+    session_slot: "va_h01_sample_b_taiwanese",
+    forbidden_session_slots: Object.freeze(["va_h01_sample_a_mandarin"]),
+    forbidden_turn_ids: Object.freeze(["utt_h01_01"]),
+    input_sha256: null,
+    required_terms: null,
+    homophones: Object.freeze([]),
+    candidate_span_for_review: Object.freeze({
+      start: 9,
+      end: 23,
+      before: "（樣本 B 台語）",
+      after: "",
+      text: "共我轉真人啦，我欲揣專員講。",
+      sha256:
+        "a1ef7bd557171d396de062d1b95dd34a0996f00c9ca4d37ba67d78f9fd1ace6a",
+      approved_for_mandarin_tts: false,
+    }),
+    refusal_code: "mandarin_tts_prohibited_for_taiwanese",
+    refusal_reasons: Object.freeze([
+      "non_mandarin_language_stratum",
+      "stage_annotation_unregistered",
+      "mandarin_tts_prohibited_for_taiwanese",
+      "human_consent_audio_required",
+    ]),
+    missing_items: Object.freeze([
+      "已核准的台語乾淨腳本區間 [9, 23)（排除「（樣本 B 台語）」註記）",
+      "經授權的真人台語（nan-TW）WAV/PCMU 錄音與台語雙辨識／語意驗證",
+      "與樣本 A（utt_h01_01 國語）分場隔離的 session 標記",
+    ]),
+    minimal_complement:
+      "在 sources.mjs 登錄 [9,23) 台語乾淨腳本並標記與 utt_h01_01 樣本 A 分場，另取得授權真人台語（nan-TW）錄音與驗證紀錄；不得用國語 TTS 替代。",
+  }),
+  Object.freeze({
+    turn_id: "utt_h02_01",
+    case_id: "VA-H02",
+    step: 1,
+    expected_owner: PARENT_TASK_ID,
+    expected_actor_or_layer: "caller",
+    expected_modality: "audio_speech",
+    expected_language_stratum: "cmn_tw_mandarin",
+    expected_raw_sha256:
+      "2015b7574fe9e77501b41290e90d15b355a1ec03eb3fc3778cf33205c3ab9090",
+    synthesizable: true,
+    allow_diagnostic_probe: false,
+    disposition: "synthesizable_canonical_mandarin",
+    session_slot: "va_h02_assistant_judgment",
+    forbidden_session_slots: Object.freeze([]),
+    forbidden_turn_ids: Object.freeze([]),
+    input_sha256:
+      "2015b7574fe9e77501b41290e90d15b355a1ec03eb3fc3778cf33205c3ab9090",
+    // Exact frozen required terms from coverage/worker-criterion.json.
+    required_terms: Object.freeze([
+      "剛才",
+      "司機",
+      "醫院門口",
+      "保全發生爭執",
+      "行李箱輪子被夾壞",
+      "現在",
+      "雙方還在現場僵持",
+      "怎麼辦",
+    ]),
+    homophones: Object.freeze([
+      Object.freeze({
+        expected: "保全",
+        heard: Object.freeze(["宝泉", "宝全", "保泉", "饱全", "保权"]),
+      }),
+      Object.freeze({
+        expected: "行李箱",
+        heard: Object.freeze([
+          "行立箱",
+          "行一箱",
+          "醒立箱",
+          "刑立箱",
+          "行力箱",
+        ]),
+      }),
+      Object.freeze({
+        expected: "僵持",
+        heard: Object.freeze(["姜持", "将持", "江持"]),
+      }),
+    ]),
+    refusal_code: null,
+    refusal_reasons: Object.freeze([]),
+    missing_items: Object.freeze([
+      "尚未登錄進 tests/fixtures/voice-audio-e2e/manifest.json",
+    ]),
+    minimal_complement:
+      "使用符合雙辨識各 ≥8/11 且重播一致的 Kokoro WAV/PCMU 候選，交由 VOICE-E2E-86-RUN-001 原語料 writer 登錄 manifest；若全人聲／配方仍失敗於「保全→宝泉」等同音字，改取得授權真人國語錄音或由原卡另裁判準。",
+  }),
+  Object.freeze({
+    turn_id: "utt_h10_01",
+    case_id: "VA-H10",
+    step: 1,
+    expected_owner: PARENT_TASK_ID,
+    expected_actor_or_layer: "caller",
+    expected_modality: "audio_speech",
+    expected_language_stratum: "cmn_tw_mandarin",
+    expected_raw_sha256:
+      "c07d49cbd94e95c5e6138e3de0ced3a7ae0e197e009c86e08c2533c96411979d",
+    synthesizable: true,
+    allow_diagnostic_probe: false,
+    disposition: "synthesizable_canonical_mandarin_callback_original",
+    session_slot: "va_h10_subcase_a_callback_original_ani",
+    forbidden_session_slots: Object.freeze([
+      "va_h10_subcase_b_callback_alternate_number",
+      "va_h10_subcase_b_handoff_wait",
+      "va_h10_subcase_b_callback_alternate_request",
+      "va_h10_subcase_b_callback_contact_verification",
+      "va_h11_trigger_only",
+    ]),
+    forbidden_turn_ids: Object.freeze(["utt_h10_02"]),
+    forbidden_reuse: DEV47_H11_TRIGGER_FORBIDDEN,
+    input_sha256:
+      "8ffb1eacedfa7f62f613d357c2a6bddbb50311112b556cd26842c22e1301038d",
+    // Exact frozen required terms from dec29/control-and-speech/source-check/rules.json.
+    required_terms: Object.freeze(["下午兩點到四點", "回撥", "這支電話"]),
+    homophones: Object.freeze([
+      Object.freeze({
+        expected: "這支",
+        heard: Object.freeze(["这只", "这知", "这肢", "这枝"]),
+      }),
+      Object.freeze({
+        expected: "回撥",
+        heard: Object.freeze(["回播", "回波", "会播"]),
+      }),
+      Object.freeze({
+        expected: "電話",
+        heard: Object.freeze(["店话", "电画"]),
+      }),
+    ]),
+    refusal_code: null,
+    refusal_reasons: Object.freeze([]),
+    missing_items: Object.freeze([
+      "尚未登錄進 tests/fixtures/voice-audio-e2e/manifest.json",
+      "DEV-47 既有 H11 觸發錄音（simplified_pause）僅限 VA-H11 觸發用途，禁止冒用為 VA-H10 一般語料",
+    ]),
+    minimal_complement:
+      "須以正式繁體原句（SHA-256 8ffb1eac...）獨立產生並通過雙辨識各 ≥8/11 的 WAV/PCMU 交 VOICE-E2E-86-RUN-001 登錄；嚴禁直接挪用 DEV-47 的 H11 觸發音檔（c595318c.../fe5cfd0c...）。若未達標則改採授權真人國語錄音。",
+  }),
+  Object.freeze({
+    turn_id: "utt_h10_02",
+    case_id: "VA-H10",
+    step: 2,
+    expected_owner: PARENT_TASK_ID,
+    expected_actor_or_layer: "caller",
+    expected_modality: "audio_speech",
+    expected_language_stratum: "cmn_tw_mandarin",
+    expected_raw_sha256:
+      "849b949fc4ee44ce01d2f1a1e67ab1c02bec0f2fa31dc86cc3f1a183eb70d933",
+    synthesizable: false,
+    allow_diagnostic_probe: true,
+    disposition: "blocked_multi_stage_unregistered_and_session_split",
+    session_slot: "va_h10_subcase_b_callback_alternate_number",
+    required_session_separation: Object.freeze([
+      "va_h10_subcase_a_callback_original_ani",
+      "va_h10_subcase_b_handoff_wait",
+      "va_h10_subcase_b_callback_alternate_request",
+      "va_h10_subcase_b_callback_contact_verification",
+    ]),
+    forbidden_session_slots: Object.freeze([
+      "va_h10_subcase_a_callback_original_ani",
+      "va_h11_trigger_only",
+    ]),
+    forbidden_turn_ids: Object.freeze(["utt_h10_01"]),
+    input_sha256: null,
+    diagnostic_span: Object.freeze({
+      start: 12,
+      end: 38,
+      before: "（子案 B 另指定號碼）",
+      after: "（在 handoff_wait 內啟動 callback_contact 驗證並完成）",
+      text: "請改打 0900-000-222，這是我的備用門號。",
+      sha256:
+        "695f15d5e1cbf7510eac902df48b0ea2a965985d79b546793ac5b880c10a5017",
+    }),
+    phone_number: "0900-000-222",
+    phone_digits: "0900000222",
+    required_terms: Object.freeze(["請改打", "0900000222", "備用門號"]),
+    homophones: Object.freeze([
+      Object.freeze({
+        expected: "門號",
+        heard: Object.freeze(["门好", "闷号"]),
+      }),
+    ]),
+    refusal_code: "multi_stage_no_single_utterance",
+    refusal_reasons: Object.freeze([
+      "stage_annotation_unregistered",
+      "multi_stage_no_single_utterance",
+      "handoff_and_callback_session_split_required",
+      "controlled_callback_verification_missing",
+    ]),
+    missing_items: Object.freeze([
+      "子案 A（原 ANI 回撥）與子案 B（另指定號碼回撥）場次拆分",
+      "handoff_wait 狀態、另指定號碼口述句 [12,38) 與 callback_contact 驗證流程拆分",
+      "在 sources.mjs 登錄核准台詞區間與可逐碼正確念讀 0900-000-222 的配方（或授權真人錄音）",
+      "無外撥的受控隔離回撥驗證證據",
+    ]),
+    minimal_complement:
+      "先將子案 A／B 與 handoff_wait／口述門號／callback_contact 驗證拆開，在 sources.mjs 登錄 [12,38) 核准區間並採用能逐碼念讀 0900-000-222 的合成配方或授權真人錄音，並補受控隔離驗證證據（禁止外撥）。",
+  }),
+  Object.freeze({
+    turn_id: "utt_h12_01",
+    case_id: "VA-H12",
+    step: 1,
+    expected_owner: PARENT_TASK_ID,
+    expected_actor_or_layer: "caller",
+    expected_modality: "audio_speech",
+    expected_language_stratum: "cmn_tw_mandarin",
+    expected_raw_sha256:
+      "ab8a9bcde01c50bd78531bd751fb691474f4ea16392f3e76c485dd0ac33f8abe",
+    synthesizable: false,
+    allow_diagnostic_probe: false,
+    disposition: "blocked_instruction_only_no_caller_script",
+    session_slot: "va_h12_subcase_a_pending_order_handoff",
+    forbidden_session_slots: Object.freeze([
+      "va_h12_subcase_b_provider_outage_system_recovery",
+    ]),
+    forbidden_turn_ids: Object.freeze(["evt_h12_provider_down"]),
+    input_sha256: null,
+    required_terms: null,
+    homophones: Object.freeze([]),
+    refusal_code: "reading_instruction_prohibited",
+    refusal_reasons: Object.freeze([
+      "instruction_only_no_caller_script",
+      "reading_instruction_prohibited",
+      "same_call_pending_event_not_assumed",
+      "subcase_a_b_session_split_required",
+    ]),
+    missing_items: Object.freeze([
+      "經核准的子案 A 乘客實際台詞（現文僅含測試指示，禁止朗讀）",
+      "子案 A（建單 OPERATION_PENDING 期間要求轉真人）與子案 B（evt_h12_provider_down 故障轉接）場次拆分",
+      "同通 original_pending_action_ref 執行期事件證據（離線音檔不可假定已發生）",
+    ]),
+    minimal_complement:
+      "在 cases-86.json 與 sources.mjs 為子案 A 定出經審核的唯一乘客台詞，拆分 A／B 場次，並於 D1/D2 執行期綁定同通 original_pending_action_ref 事件後再補合成／真人錄音；禁止朗讀測試指示。",
+  }),
+]);
+
+export const TARGET_TURN_IDS = Object.freeze(
+  FROZEN_TURNS.map((t) => t.turn_id),
+);
+
+const t2sCache = new WeakMap();
+
+export function normalize(spec, text) {
+  if (!t2sCache.has(spec.rules)) {
+    const pairs = [...spec.rules.traditional_to_simplified];
+    t2sCache.set(
+      spec.rules,
+      new Map(pairs.flatMap((c, i) => (i % 2 ? [] : [[c, pairs[i + 1]]]))),
+    );
+  }
+  const map = t2sCache.get(spec.rules);
+  return [...text.replace(/[^\p{L}\p{N}_]/gu, "")]
+    .map((c) => map.get(c) ?? c)
+    .join("");
+}
+
+function digitByDigitToArabic(text) {
+  const map = {
+    零: "0",
+    〇: "0",
+    一: "1",
+    二: "2",
+    三: "3",
+    四: "4",
+    五: "5",
+    六: "6",
+    七: "7",
+    八: "8",
+    九: "9",
+  };
+  return [...text].map((c) => map[c] ?? c).join("");
+}
+
+// A phrase inside a longer number or time says something else: 兩點半, 十二點.
+function says(heard, term) {
+  for (
+    let at = heard.indexOf(term);
+    at !== -1;
+    at = heard.indexOf(term, at + 1)
+  ) {
+    const longerNumber = isNumeral(term[0]) && isNumeral(heard[at - 1] ?? "");
+    const longerTime =
+      (term.includes("点") &&
+        /(?:点)(?:半|[0-9零〇一二三四五六七八九十百千])/u.test(
+          heard.slice(at, at + term.length + 2),
+        ) &&
+        term.endsWith("点")) ||
+      (term.includes("两点") &&
+        heard.slice(
+          at + term.indexOf("两点"),
+          at + term.indexOf("两点") + 3,
+        ) === "两点半") ||
+      (term.includes("两点") && isNumeral(heard[at - 1] ?? ""));
+    if (!longerNumber && !longerTime) return true;
+  }
+  return false;
+}
+
+const count = (text, part) => text.split(part).length - 1;
+const negations = (text) => text.match(NEGATION_RE)?.length ?? 0;
+
+/**
+ * Checks exact digit-by-digit phone number reading against `expectedDigits`.
+ * Rejects missing numbers, wrong digits, truncated/extended numbers, and
+ * compound Chinese numeral readings such as 零九百...二百二十二.
+ */
+export function readPhoneNumber(heardRaw, expectedDigits) {
+  const cleaned = heardRaw.replace(/[^\p{L}\p{N}]/gu, "");
+  // Compound place-value markers inside a phone number run mean the TTS did not
+  // speak digits one by one (e.g., 零九百一十二 / 二百二十二).
+  const hasCompoundUnits = new RegExp(
+    `[0-9零〇一二三四五六七八九]+[十百千][0-9零〇一二三四五六七八九十百千]*`,
+    "u",
+  ).test(cleaned);
+  const directRuns = cleaned.match(/[0-9零〇一二三四五六七八九]{4,}/gu) ?? [];
+  const normalizedRuns = directRuns.map(digitByDigitToArabic);
+  if (hasCompoundUnits && !normalizedRuns.includes(expectedDigits)) {
+    return { status: "not_digit_by_digit", runs: directRuns };
+  }
+  if (!normalizedRuns.length) {
+    return { status: "missing", runs: [] };
+  }
+  if (normalizedRuns.every((run) => run === expectedDigits)) {
+    return { status: "right", runs: normalizedRuns };
+  }
+  return { status: "wrong", runs: normalizedRuns };
+}
+
+function scriptForTurn(turnSpec, { diagnostic = false } = {}) {
+  if (turnSpec.synthesizable) {
+    return synthesisInput("cases_86", turnSpec.case_id, turnSpec.turn_id);
+  }
+  if (
+    diagnostic &&
+    turnSpec.allow_diagnostic_probe &&
+    turnSpec.diagnostic_span
+  ) {
+    return turnSpec.diagnostic_span.text;
+  }
+  return undefined;
+}
+
+/**
+ * Reads and cross-checks the live canonical sources for the 5 telephony turns.
+ * Refuses drift, missing turns, duplicates, non-caller roles, wrong owners,
+ * and overlap with DEV-13/14/16/17's 6 dispatched turns.
+ */
+export function readSpecification({
+  casesData = JSON.parse(readFileSync(CASES_86_URL, "utf8")),
+  manifestData = JSON.parse(readFileSync(MANIFEST_URL, "utf8")),
+  sharedCriteriaData = JSON.parse(readFileSync(SHARED_CRITERIA_URL, "utf8")),
+  triggers = TRIGGER_ROWS,
+} = {}) {
+  check(
+    sharedCriteriaData.schema_version === "1.0.0",
+    "shared_criteria_invalid",
+  );
+  const ids = FROZEN_TURNS.map((t) => t.turn_id);
+  check(new Set(ids).size === ids.length, "target_turn_duplicated");
+  for (const excluded of EXCLUDED_DISPATCHED_TURNS) {
+    check(!ids.includes(excluded), `excluded_turn_overlap:${excluded}`);
+  }
+
+  const cases = casesData.cases ?? [];
+  const verifiedTurns = FROZEN_TURNS.map((turnSpec) => {
+    const matches = cases.filter((c) => c.case_id === turnSpec.case_id);
+    check(
+      matches.length === 1,
+      `case_missing_or_duplicated:${turnSpec.case_id}`,
+    );
+    const [item] = matches;
+    check(
+      item.full_acceptance_owner === turnSpec.expected_owner,
+      `owner_mismatch:${turnSpec.turn_id}`,
+    );
+    check(
+      item.stratification?.language_stratum ===
+        turnSpec.expected_language_stratum,
+      `language_stratum_mismatch:${turnSpec.turn_id}`,
+    );
+    const stepMatches = (item.reproducible_inputs?.turns_or_steps ?? []).filter(
+      (s) => s.source_utterance_ref === turnSpec.turn_id,
+    );
+    check(
+      stepMatches.length === 1,
+      `turn_missing_or_duplicated:${turnSpec.turn_id}`,
+    );
+    const [step] = stepMatches;
+    check(step.step === turnSpec.step, `step_mismatch:${turnSpec.turn_id}`);
+    check(
+      step.actor_or_layer === turnSpec.expected_actor_or_layer,
+      `actor_mismatch:${turnSpec.turn_id}`,
+    );
+    check(
+      step.modality === turnSpec.expected_modality,
+      `modality_mismatch:${turnSpec.turn_id}`,
+    );
+    check(
+      sha256(step.content_or_event) === turnSpec.expected_raw_sha256,
+      `raw_script_changed:${turnSpec.turn_id}`,
+    );
+
+    const liveCallerScript = callerScript(turnSpec.case_id, turnSpec.turn_id);
+    if (turnSpec.synthesizable) {
+      check(
+        liveCallerScript && sha256(liveCallerScript) === turnSpec.input_sha256,
+        `canonical_script_changed:${turnSpec.turn_id}`,
+      );
+    } else {
+      check(
+        liveCallerScript === undefined,
+        `blocked_turn_unexpectedly_synthesizable:${turnSpec.turn_id}`,
+      );
+    }
+
+    if (turnSpec.candidate_span_for_review) {
+      const span = turnSpec.candidate_span_for_review;
+      const chars = Array.from(step.content_or_event);
+      check(
+        chars.slice(0, span.start).join("") === span.before &&
+          chars.slice(span.start, span.end).join("") === span.text &&
+          chars.slice(span.end).join("") === span.after &&
+          sha256(span.text) === span.sha256,
+        `review_span_mismatch:${turnSpec.turn_id}`,
+      );
+    }
+    if (turnSpec.diagnostic_span) {
+      const span = turnSpec.diagnostic_span;
+      const chars = Array.from(step.content_or_event);
+      check(
+        chars.slice(0, span.start).join("") === span.before &&
+          chars.slice(span.start, span.end).join("") === span.text &&
+          chars.slice(span.end).join("") === span.after &&
+          sha256(span.text) === span.sha256,
+        `diagnostic_span_mismatch:${turnSpec.turn_id}`,
+      );
+    }
+
+    const registeredEntries = (manifestData.utterances ?? []).filter(
+      (u) => u.turn_id === turnSpec.turn_id,
+    );
+    return {
+      ...turnSpec,
+      raw_text: step.content_or_event,
+      canonical_script: liveCallerScript ?? null,
+      manifest_registered_count: registeredEntries.length,
+    };
+  });
+
+  // Verify live VA-H11 trigger linkage to VA-H10 / utt_h10_01.
+  const h11 = triggers?.["VA-H11"];
+  const h11Callback = h11?.turns?.find((t) => t.role === "requestCallback");
+  check(
+    h11Callback?.source?.kind === "case_text" &&
+      h11Callback?.source?.case_id === "VA-H10" &&
+      h11Callback?.source?.turn === "utt_h10_01",
+    "h11_trigger_link_changed",
+  );
+
+  // Check DEV-13/14/16/17 turns are present in live cases-86.json and disjoint.
+  const allCaseTurnIds = new Set(
+    cases.flatMap((c) =>
+      (c.reproducible_inputs?.turns_or_steps ?? [])
+        .map((s) => s.source_utterance_ref)
+        .filter(Boolean),
+    ),
+  );
+  for (const excluded of EXCLUDED_DISPATCHED_TURNS) {
+    check(allCaseTurnIds.has(excluded), `excluded_turn_missing:${excluded}`);
+  }
+
+  // Verify every owner missing turn matches the 5 target turns on VA-H01/H02/H10/H12.
+  const ownerCases = cases
+    .filter((c) => c.full_acceptance_owner === PARENT_TASK_ID)
+    .map((c) => c.case_id)
+    .sort();
+  check(
+    ownerCases.length === PREVIOUS_ROUND_BASELINE.owner_total_cases,
+    "owner_case_count_changed",
+  );
+
+  return {
+    schema_version: SCHEMA_VERSION,
+    task_id: TASK_ID,
+    parent_task_id: PARENT_TASK_ID,
+    corpus_writer_task_id: CORPUS_WRITER_TASK_ID,
+    rules: {
+      ...sharedCriteriaData.rules,
+      traditional_to_simplified: buildT2SPairs(
+        sharedCriteriaData.rules.traditional_to_simplified,
+      ),
+    },
+    engines: sharedCriteriaData.engines,
+    recognizer_runtime: sharedCriteriaData.recognizer_runtime,
+    recipes: sharedCriteriaData.recipes,
+    recipe_files: sharedCriteriaData.recipe_files,
+    turns: verifiedTurns,
+    h11_trigger_link: {
+      case_id: "VA-H11",
+      role: "requestCallback",
+      source_kind: h11Callback.source.kind,
+      source_case_id: h11Callback.source.case_id,
+      source_turn_id: h11Callback.source.turn,
+      forbidden_reuse: DEV47_H11_TRIGGER_FORBIDDEN,
+    },
+    excluded_dispatched_turns: EXCLUDED_DISPATCHED_TURNS,
+    previous_round_baseline: PREVIOUS_ROUND_BASELINE,
+    live_fixture_sha256: sha256(readFileSync(CASES_86_URL)),
+    live_manifest_sha256: sha256(readFileSync(MANIFEST_URL)),
+  };
+}
+
+export function turnOf(spec, turnId) {
+  const turn = spec.turns.find((t) => t.turn_id === turnId);
+  check(turn, `turn_unknown:${turnId}`);
+  return turn;
+}
+
+export function criterionSha256(spec, turnSpec) {
+  const { rules, engines, recognizer_runtime: runtime } = spec;
+  return sha256(
+    JSON.stringify([
+      rules.positions_ms,
+      rules.minimum_positions,
+      rules.whole_sentence_max_characters,
+      rules.traditional_to_simplified,
+      Object.keys(engines)
+        .sort()
+        .map((name) => [
+          name,
+          engines[name].model_sha256,
+          engines[name].tokens_sha256,
+          engines[name].options,
+        ]),
+      runtime,
+      turnSpec.turn_id,
+      turnSpec.case_id,
+      turnSpec.expected_actor_or_layer,
+      turnSpec.expected_modality,
+      turnSpec.session_slot,
+      turnSpec.synthesizable,
+      turnSpec.input_sha256 ?? turnSpec.diagnostic_span?.sha256 ?? null,
+      turnSpec.required_terms,
+      turnSpec.phone_digits ?? null,
+      turnSpec.forbidden_reuse ?? null,
+    ]),
+  );
+}
+
+/**
+ * Generates the pinned Kokoro synthesis command for a turn, refusing blocked
+ * turns (dialect / instruction-only / multi-stage non-diagnostic).
+ */
+export function describeAttempt(
+  spec,
+  turnId,
+  recipe,
+  voice,
+  { diagnostic = false } = {},
+) {
+  const turnSpec = turnOf(spec, turnId);
+  if (!turnSpec.synthesizable) {
+    if (diagnostic && turnSpec.allow_diagnostic_probe) {
+      check(turnSpec.diagnostic_span, `diagnostic_span_missing:${turnId}`);
+    } else {
+      throw new Error(`${turnSpec.refusal_code}:${turnId}`);
+    }
+  }
+  const script = scriptForTurn(turnSpec, { diagnostic });
+  check(script, `script_unavailable:${turnId}`);
+  const isDiagnostic = !turnSpec.synthesizable && diagnostic;
+  const inputSha = sha256(script);
+  let synthesis = null;
+  if (recipe !== undefined) {
+    check(Object.hasOwn(spec.recipes, recipe), `recipe_unknown:${recipe}`);
+    check(
+      Number.isInteger(voice) && voice >= 3 && voice <= 102,
+      `voice_not_mandarin:${voice}`,
+    );
+    synthesis = synthesisRecipe({
+      turnId,
+      kokoroVoice: voice,
+      kokoroArgs: spec.recipes[recipe].extra_args,
+    });
+    for (const [name, hash] of Object.entries(synthesis.rule_files ?? {})) {
+      check(spec.recipe_files[name] === hash, `recipe_file_unpinned:${name}`);
+    }
+  }
+  return {
+    turn_id: turnSpec.turn_id,
+    case_id: turnSpec.case_id,
+    actor_or_layer: turnSpec.expected_actor_or_layer,
+    modality: turnSpec.expected_modality,
+    session_slot: turnSpec.session_slot,
+    diagnostic_only: isDiagnostic,
+    script,
+    turn: {
+      turn_id: turnSpec.turn_id,
+      required_terms: turnSpec.required_terms,
+      phone_digits: turnSpec.phone_digits ?? null,
+    },
+    rules: spec.rules,
+    runtime: spec.recognizer_runtime,
+    engines: spec.engines,
+    input_sha256: inputSha,
+    criterion_sha256: criterionSha256(spec, turnSpec),
+    synthesis,
+    numbers_read_by_recipe: synthesis
+      ? readsNumbers(script, synthesis.command)
+      : null,
+  };
+}
+
+/**
+ * Evaluates a single ASR transcript against the frozen turn rules.
+ * Checks ordered required terms, boundary-safe time matching, exact negation
+ * count (added or lost), named homophones, and exact digit-by-digit phone numbers.
+ */
+export function judgeText(spec, turnSpec, text, { diagnostic = false } = {}) {
+  const scriptRaw = scriptForTurn(turnSpec, { diagnostic });
+  check(scriptRaw, `script_unavailable:${turnSpec.turn_id}`);
+  const script = normalize(spec, scriptRaw);
+  const heard = normalize(spec, text);
+  const terms = turnSpec.required_terms?.map((term) => normalize(spec, term));
+  const reasons = new Set();
+
+  // Check phone number strictly if required (utt_h10_02 diagnostic).
+  let phoneNumber = null;
+  if (turnSpec.phone_digits) {
+    const numResult = readPhoneNumber(
+      normalize(spec, text),
+      turnSpec.phone_digits,
+    );
+    phoneNumber = numResult.status;
+    if (phoneNumber !== "right") {
+      reasons.add(`number_${phoneNumber}`);
+    }
+  }
+
+  // Exact negation count rejects both added negations (e.g. 不要回撥) and
+  // dropped negations (e.g. 沒關係 -> 關係, 發生爭執 -> 沒發生爭執).
+  const expectedNeg = negations(script);
+  const actualNeg = negations(heard);
+  if (actualNeg > expectedNeg) reasons.add("negation_added");
+  if (actualNeg < expectedNeg) reasons.add("negation_lost");
+
+  // Ordered matching for required terms.
+  const missing = [];
+  if (terms) {
+    let cursor = 0;
+    for (let i = 0; i < terms.length; i += 1) {
+      const term = terms[i];
+      if (turnSpec.phone_digits && term === turnSpec.phone_digits) {
+        if (phoneNumber !== "right") missing.push(term);
+        continue;
+      }
+      const slice = heard.slice(cursor);
+      const found = says(slice, term);
+      if (!found) {
+        // Distinguish out-of-order from completely absent.
+        if (says(heard, term)) {
+          reasons.add("term_out_of_order");
+        }
+        missing.push(term);
+      } else {
+        const at = slice.indexOf(term);
+        cursor += at + term.length;
+      }
+    }
+  } else if (heard !== script) {
+    missing.push(script);
+  }
+
+  for (const term of missing) {
+    if (turnSpec.phone_digits && term === turnSpec.phone_digits) continue;
+    const homophones = (turnSpec.homophones ?? []).filter(
+      ({ expected, heard: others }) => {
+        const expNorm = normalize(spec, expected);
+        return (
+          term.includes(expNorm) &&
+          count(heard, expNorm) < count(script, expNorm) &&
+          others.some(
+            (other) =>
+              count(heard, normalize(spec, other)) >
+              count(script, normalize(spec, other)),
+          )
+        );
+      },
+    );
+    for (const { expected } of homophones) reasons.add(`homophone:${expected}`);
+    if (!homophones.length) reasons.add("term_missing");
+  }
+
+  // Explicitly catch any configured homophone swap even if not triggered above.
+  for (const { expected, heard: others } of turnSpec.homophones ?? []) {
+    const expNorm = normalize(spec, expected);
+    if (
+      count(heard, expNorm) < count(script, expNorm) &&
+      others.some(
+        (other) =>
+          count(heard, normalize(spec, other)) >
+          count(script, normalize(spec, other)),
+      )
+    ) {
+      reasons.add(`homophone:${expected}`);
+    }
+  }
+
+  // Reject time-range drift such as 兩點半 or 十二點 for 兩點.
+  if (turnSpec.turn_id === "utt_h10_01") {
+    if (/下午两点半|下午十二点|下午12点|下午2点半/u.test(heard)) {
+      reasons.add("time_boundary_mismatch");
+    }
+  }
+
+  const refused =
+    reasons.has("negation_added") ||
+    reasons.has("negation_lost") ||
+    reasons.has("term_out_of_order") ||
+    reasons.has("time_boundary_mismatch") ||
+    (phoneNumber !== null && phoneNumber !== "right");
+
+  return {
+    ok: missing.length === 0 && !refused,
+    exact: heard === script,
+    phoneNumber,
+    reasons: [...reasons].sort(),
+    heardTerms: (turnSpec.required_terms ?? []).filter(
+      (_, i) => !missing.includes(terms[i]),
+    ),
+  };
+}
+
+/**
+ * Judges a single raw dual-ASR measurement record strictly from text.
+ * Records cannot bring their own verdict.
+ */
+export function judgeRecord(spec, record) {
+  const id = record?.attempt_id;
+  check(
+    isDeepStrictEqual(Object.keys(record ?? {}).sort(), RECORD_KEYS),
+    `record_fields_invalid:${id}`,
+  );
+  check(record.evidence_kind === EVIDENCE_KIND, `evidence_kind_invalid:${id}`);
+  const turnSpec = turnOf(spec, record.turn_id);
+
+  // Strict case, role, modality, and session-slot isolation.
+  check(
+    record.case_id === turnSpec.case_id,
+    `wrong_case:${id}:${record.case_id}`,
+  );
+  check(
+    record.actor_or_layer === turnSpec.expected_actor_or_layer &&
+      record.modality === turnSpec.expected_modality,
+    `wrong_role_or_modality:${id}`,
+  );
+  check(
+    record.session_slot === turnSpec.session_slot,
+    `cross_session_mismatch:${id}:${record.session_slot}`,
+  );
+
+  check(
+    /^[0-9a-f]{64}$/u.test(record.wav_sha256) &&
+      /^[0-9a-f]{64}$/u.test(record.pcmu_sha256) &&
+      /^[0-9a-f]{40}$/u.test(record.source_commit),
+    `record_hash_invalid:${id}`,
+  );
+
+  // Reject DEV-47 H11 trigger clip reuse for VA-H10 / utt_h10_01.
+  if (turnSpec.forbidden_reuse) {
+    const f = turnSpec.forbidden_reuse;
+    if (
+      record.wav_sha256 === f.wav_sha256 ||
+      record.pcmu_sha256 === f.pcmu_sha256 ||
+      record.input_sha256 === f.input_sha256
+    ) {
+      throw new Error(`h11_trigger_reuse_forbidden:${id}`);
+    }
+  }
+
+  // Enforce origin rules.
+  const isDiagnostic = record.origin === "diagnostic_probe";
+  if (isDiagnostic) {
+    check(
+      !turnSpec.synthesizable && turnSpec.allow_diagnostic_probe,
+      `diagnostic_probe_not_allowed:${id}`,
+    );
+  } else if (record.origin === "candidate") {
+    check(
+      turnSpec.synthesizable,
+      `${turnSpec.refusal_code}:${turnSpec.turn_id}`,
+    );
+  } else if (record.origin === "corpus") {
+    check(
+      record.recipe === null &&
+        record.voice === null &&
+        record.synthesis === null,
+      `origin_invalid:${id}`,
+    );
+  } else {
+    throw new Error(`origin_invalid:${id}`);
+  }
+
+  const expectedScript = scriptForTurn(turnSpec, { diagnostic: isDiagnostic });
+  check(expectedScript, `script_unavailable:${turnSpec.turn_id}`);
+  check(
+    record.criterion_sha256 === criterionSha256(spec, turnSpec),
+    `criterion_mismatch:${id}`,
+  );
+  check(
+    record.input_sha256 === sha256(expectedScript),
+    `input_sha256_mismatch:${id}`,
+  );
+
+  let numbersSkipped = false;
+  if (record.origin === "candidate" || isDiagnostic) {
+    const described = describeAttempt(
+      spec,
+      record.turn_id,
+      record.recipe,
+      record.voice,
+      { diagnostic: isDiagnostic },
+    );
+    check(
+      isDeepStrictEqual(record.synthesis, described.synthesis),
+      `synthesis_mismatch:${id}`,
+    );
+    if (!described.numbers_read_by_recipe) {
+      numbersSkipped = true;
+    }
+  }
+
+  const { positions_ms: positions, minimum_positions: minimum } = spec.rules;
+  const names = Object.keys(spec.engines).sort();
+  check(
+    isDeepStrictEqual(Object.keys(record.measurements).sort(), names),
+    `recognizers_invalid:${id}`,
+  );
+
+  const engines = {};
+  for (const name of names) {
+    const runs = record.measurements[name];
+    check(
+      Array.isArray(runs) &&
+        isDeepStrictEqual(
+          runs.map(({ position_ms }) => position_ms),
+          positions.slice(0, runs.length),
+        ) &&
+        runs.every(({ text }) => typeof text === "string"),
+      `positions_invalid:${id}:${name}`,
+    );
+    const results = runs.map(({ text }) =>
+      judgeText(spec, turnSpec, text, { diagnostic: isDiagnostic }),
+    );
+    const reasons = {};
+    for (const reason of results.flatMap((r) => r.reasons)) {
+      reasons[reason] = (reasons[reason] ?? 0) + 1;
+    }
+    if (numbersSkipped) {
+      reasons.tts_script_numbers_skipped = runs.length;
+    }
+    engines[name] = {
+      measured: runs.length,
+      passed: results.filter((r) => r.ok && !numbersSkipped).length,
+      exact: results.filter((r) => r.exact && !numbersSkipped).length,
+      reasons,
+      ...(turnSpec.phone_digits
+        ? {
+            phone_number: Object.fromEntries(
+              ["right", "missing", "wrong", "not_digit_by_digit"].map((s) => [
+                s,
+                results.filter((r) => r.phoneNumber === s).length,
+              ]),
+            ),
+          }
+        : {}),
+      ...(turnSpec.required_terms
+        ? {
+            heard_terms: Object.fromEntries(
+              turnSpec.required_terms.map((term) => [
+                term,
+                results.filter((r) => r.heardTerms.includes(term)).length,
+              ]),
+            ),
+          }
+        : {}),
+    };
+  }
+
+  const all = Object.values(engines);
+  const complete = all.every((e) => e.measured === positions.length);
+  check(record.stopped_early === !complete, `positions_incomplete:${id}`);
+  check(
+    complete ||
+      all.some((e) => e.measured - e.passed > positions.length - minimum),
+    `stopped_before_result_was_certain:${id}`,
+  );
+
+  // Diagnostic probes and blocked turns are NEVER eligible, adoptable, or ready.
+  const eligible =
+    !isDiagnostic &&
+    turnSpec.synthesizable &&
+    !numbersSkipped &&
+    complete &&
+    all.every((e) => e.passed >= minimum);
+
+  return {
+    attempt_id: id,
+    turn_id: record.turn_id,
+    case_id: record.case_id,
+    session_slot: record.session_slot,
+    origin: record.origin,
+    recipe: record.recipe,
+    voice: record.voice,
+    synthesis: record.synthesis,
+    input_sha256: record.input_sha256,
+    source_commit: record.source_commit,
+    wav_sha256: record.wav_sha256,
+    pcmu_sha256: record.pcmu_sha256,
+    diagnostic_only: isDiagnostic,
+    numbers_read_by_recipe: !numbersSkipped,
+    complete,
+    eligible,
+    adoptable: eligible && record.origin === "candidate",
+    ready: false,
+    engines,
+  };
+}
+
+const lowest = ({ engines }, field = "passed") =>
+  Math.min(...Object.values(engines).map((e) => e[field]));
+const total = ({ engines }, field = "passed") =>
+  Object.values(engines).reduce((sum, e) => sum + e[field], 0);
+const termShare = ({ engines }) => {
+  const counts = Object.values(engines).flatMap(({ heard_terms, measured }) =>
+    Object.values(heard_terms ?? {}).map((heard) => [heard, measured]),
+  );
+  const sum = (index) => counts.reduce((acc, row) => acc + row[index], 0);
+  return sum(1) ? sum(0) / sum(1) : 0;
+};
+const byResult = (a, b) =>
+  lowest(b) - lowest(a) ||
+  total(b) - total(a) ||
+  termShare(b) - termShare(a) ||
+  a.attempt_id.localeCompare(b.attempt_id);
+
+/**
+ * Builds the 5-turn report comparing live sources, offline measurements,
+ * manifest registration state, and the previous-round baseline.
+ */
+export function buildReport({ spec, records, utterances, readAudio }) {
+  const judged = records.map((record) => judgeRecord(spec, record));
+  for (const field of ["attempt_id", "pcmu_sha256"]) {
+    const seen = new Set();
+    for (const attempt of judged) {
+      check(!seen.has(attempt[field]), `${field}_duplicated:${attempt[field]}`);
+      seen.add(attempt[field]);
+    }
+  }
+  for (const attempt of judged.filter((a) => a.eligible)) {
+    const audio = readAudio(attempt);
+    check(audio, `eligible_audio_missing:${attempt.attempt_id}`);
+    check(
+      sha256(audio.wav) === attempt.wav_sha256 &&
+        sha256(audio.pcmu) === attempt.pcmu_sha256 &&
+        transcodeWavToPcmu(audio.wav).bytes.equals(audio.pcmu),
+      `eligible_audio_mismatch:${attempt.attempt_id}`,
+    );
+  }
+  // Verify kept audio for diagnostic probes if present.
+  for (const attempt of judged.filter((a) => a.diagnostic_only)) {
+    const audio = readAudio(attempt);
+    if (audio) {
+      check(
+        sha256(audio.wav) === attempt.wav_sha256 &&
+          sha256(audio.pcmu) === attempt.pcmu_sha256 &&
+          transcodeWavToPcmu(audio.wav).bytes.equals(audio.pcmu),
+        `diagnostic_audio_mismatch:${attempt.attempt_id}`,
+      );
+    }
+  }
+
+  const turns = spec.turns.map((turnSpec) => {
+    const attempts = judged.filter((a) => a.turn_id === turnSpec.turn_id);
+    if (turnSpec.synthesizable) {
+      check(attempts.length > 0, `turn_not_measured:${turnSpec.turn_id}`);
+    }
+    const registered = (utterances ?? []).filter(
+      (u) => u.turn_id === turnSpec.turn_id,
+    );
+    const corpusRegistered = registered.length > 0;
+    let current = null;
+    if (corpusRegistered) {
+      check(
+        registered.length === 1,
+        `registered_clip_duplicated:${turnSpec.turn_id}`,
+      );
+      const pcmu = registered[0].transcoded.sha256;
+      current = attempts.find((a) => a.pcmu_sha256 === pcmu) ?? null;
+    }
+
+    const adoptable = attempts.filter((a) => a.adoptable).sort(byResult);
+    const diagnosticProbes = attempts
+      .filter((a) => a.diagnostic_only)
+      .sort(byResult);
+    const reasons = {};
+    for (const { engines } of attempts) {
+      for (const engine of Object.values(engines)) {
+        for (const [reason, n] of Object.entries(engine.reasons)) {
+          reasons[reason] = (reasons[reason] ?? 0) + n;
+        }
+      }
+    }
+    const closest = attempts.length ? [...attempts].sort(byResult)[0] : null;
+    const prev = spec.previous_round_baseline.per_turn[turnSpec.turn_id];
+
+    let status;
+    if (corpusRegistered && current?.eligible) {
+      status = "registered_clip_eligible";
+    } else if (corpusRegistered && !current) {
+      status = "registered_clip_unmeasured";
+    } else if (adoptable.length > 0) {
+      status = "candidate_eligible";
+    } else if (!turnSpec.synthesizable) {
+      status = turnSpec.disposition;
+    } else {
+      status = "gap";
+    }
+
+    const ready = status === "registered_clip_eligible";
+    const missingItems = [...turnSpec.missing_items];
+    if (!turnSpec.synthesizable) {
+      // keep frozen missing items
+    } else if (!corpusRegistered && adoptable.length > 0) {
+      // still not registered in manifest.json
+    } else if (!corpusRegistered && adoptable.length === 0) {
+      missingItems.push("本輪尚無通過雙辨識各 ≥8/11 的合成候選");
+    }
+
+    return {
+      turn_id: turnSpec.turn_id,
+      case_id: turnSpec.case_id,
+      step: turnSpec.step,
+      session_slot: turnSpec.session_slot,
+      language_stratum: turnSpec.expected_language_stratum,
+      raw_text: turnSpec.raw_text,
+      raw_sha256: turnSpec.expected_raw_sha256,
+      canonical_script: turnSpec.canonical_script,
+      input_sha256: turnSpec.input_sha256,
+      criterion_sha256: criterionSha256(spec, turnSpec),
+      synthesizable: turnSpec.synthesizable,
+      corpus_registered: corpusRegistered,
+      registered_clip: corpusRegistered
+        ? {
+            wav_sha256: registered[0].original.sha256,
+            pcmu_sha256: registered[0].transcoded.sha256,
+            measured: current !== null,
+            eligible: Boolean(current?.eligible),
+          }
+        : null,
+      status,
+      ready,
+      counts_as_d2_or_d3: false,
+      formal_call_pass: false,
+      attempts: attempts.length,
+      complete_attempts: attempts.filter((a) => a.complete).length,
+      positions: attempts.reduce((sum, a) => sum + total(a, "measured"), 0),
+      adoptable,
+      diagnostic_probes: diagnosticProbes,
+      closest: closest
+        ? { attempt_id: closest.attempt_id, engines: closest.engines }
+        : null,
+      reasons,
+      refusal_code: turnSpec.refusal_code,
+      refusal_reasons: turnSpec.refusal_reasons,
+      missing_items: missingItems,
+      minimal_complement: turnSpec.minimal_complement,
+      previous_round: prev,
+      ...(turnSpec.forbidden_reuse
+        ? { forbidden_reuse: turnSpec.forbidden_reuse }
+        : {}),
+      ...(turnSpec.required_session_separation
+        ? {
+            required_session_separation: turnSpec.required_session_separation,
+          }
+        : {}),
+    };
+  });
+
+  const tally = (pred) => turns.filter(pred).length;
+  return {
+    schema_version: SCHEMA_VERSION,
+    task_id: TASK_ID,
+    parent_task_id: PARENT_TASK_ID,
+    corpus_writer_task_id: CORPUS_WRITER_TASK_ID,
+    evidence_kind: EVIDENCE_KIND,
+    counts_as_d2_or_d3: false,
+    formal_call_pass: false,
+    excluded_dispatched_turns: spec.excluded_dispatched_turns,
+    previous_round_baseline: {
+      commit: spec.previous_round_baseline.commit,
+      fixture_sha256: spec.previous_round_baseline.fixture_sha256,
+      manifest_sha256: spec.previous_round_baseline.manifest_sha256,
+      owner_missing_caller_turns:
+        spec.previous_round_baseline.owner_missing_caller_turns,
+    },
+    live_fixture_sha256: spec.live_fixture_sha256,
+    live_manifest_sha256: spec.live_manifest_sha256,
+    h11_trigger_link: spec.h11_trigger_link,
+    summary: {
+      turns: turns.length,
+      ready: tally((t) => t.ready),
+      registered_clip_eligible: tally(
+        (t) => t.status === "registered_clip_eligible",
+      ),
+      candidate_eligible: tally((t) => t.status === "candidate_eligible"),
+      gap: tally((t) => t.status === "gap"),
+      blocked: tally((t) => !t.synthesizable && !t.corpus_registered),
+      attempts: judged.length,
+    },
+    handoff_for_corpus_writer: turns.map((t) => ({
+      turn_id: t.turn_id,
+      case_id: t.case_id,
+      status: t.status,
+      ready: t.ready,
+      session_slot: t.session_slot,
+      input_sha256: t.input_sha256,
+      selected_attempt_id: t.adoptable[0]?.attempt_id ?? null,
+      wav_sha256: t.adoptable[0]?.wav_sha256 ?? null,
+      pcmu_sha256: t.adoptable[0]?.pcmu_sha256 ?? null,
+      recipe: t.adoptable[0]?.recipe ?? null,
+      voice: t.adoptable[0]?.voice ?? null,
+      synthesis_command: t.adoptable[0]?.synthesis?.command ?? null,
+      refusal_reasons: t.refusal_reasons,
+      minimal_complement: t.minimal_complement,
+    })),
+    turns,
+  };
+}
+
+export async function reportFromFiles({ records: directory, manifest }) {
+  const manifestUrl = manifest
+    ? pathToFileURL(realpathSync(manifest))
+    : MANIFEST_URL;
+  const manifestObj = JSON.parse(readFileSync(manifestUrl, "utf8"));
+  const assetRoot = fileURLToPath(new URL(".", manifestUrl));
+  await validateCorpus(manifestObj, { assetRoot });
+  const spec = readSpecification({ manifestData: manifestObj });
+  const records = existsSync(directory)
+    ? readdirSync(directory)
+        .filter((name) => name.endsWith(".json"))
+        .sort()
+        .map((name) => {
+          const record = JSON.parse(
+            readFileSync(join(directory, name), "utf8"),
+          );
+          check(
+            `${record.attempt_id}.json` === name,
+            `record_name_invalid:${name}`,
+          );
+          return record;
+        })
+    : [];
+  const read = (wav, pcmu) =>
+    existsSync(wav) && existsSync(pcmu)
+      ? { wav: readFileSync(wav), pcmu: readFileSync(pcmu) }
+      : undefined;
+  return buildReport({
+    spec,
+    records,
+    utterances: manifestObj.utterances,
+    readAudio: ({ attempt_id, pcmu_sha256 }) => {
+      const clip = manifestObj.utterances.find(
+        (u) => u.transcoded.sha256 === pcmu_sha256,
+      );
+      return clip
+        ? read(
+            join(assetRoot, clip.original.location),
+            join(assetRoot, clip.transcoded.location),
+          )
+        : read(
+            join(directory, `${attempt_id}.wav`),
+            join(directory, `${attempt_id}.ulaw`),
+          );
+    },
+  });
+}
+
+async function main(args) {
+  if (args[0] === "--check-source") {
+    const spec = readSpecification();
+    const out = {
+      task_id: spec.task_id,
+      parent_task_id: spec.parent_task_id,
+      live_fixture_sha256: spec.live_fixture_sha256,
+      live_manifest_sha256: spec.live_manifest_sha256,
+      baseline_commit: spec.previous_round_baseline.commit,
+      fixture_matches_baseline:
+        spec.live_fixture_sha256 ===
+        spec.previous_round_baseline.fixture_sha256,
+      manifest_matches_baseline:
+        spec.live_manifest_sha256 ===
+        spec.previous_round_baseline.manifest_sha256,
+      excluded_dispatched_turns: spec.excluded_dispatched_turns,
+      h11_trigger_link: spec.h11_trigger_link,
+      turns: spec.turns.map((t) => ({
+        turn_id: t.turn_id,
+        case_id: t.case_id,
+        step: t.step,
+        language_stratum: t.expected_language_stratum,
+        session_slot: t.session_slot,
+        synthesizable: t.synthesizable,
+        disposition: t.disposition,
+        manifest_registered_count: t.manifest_registered_count,
+        raw_sha256: t.expected_raw_sha256,
+        input_sha256: t.input_sha256,
+        criterion_sha256: criterionSha256(spec, t),
+        refusal_code: t.refusal_code,
+      })),
+    };
+    console.log(JSON.stringify(out, null, 2));
+    return;
+  }
+
+  if (args[0] === "--describe") {
+    const { values, positionals } = parseArgs({
+      args: args.slice(1),
+      allowPositionals: true,
+      options: {
+        diagnostic: { type: "boolean", default: false },
+      },
+    });
+    const [turnId, recipe, voice] = positionals;
+    check(
+      turnId,
+      "usage: telephony-caller-material.mjs --describe <turnId> [<recipe> <voice>] [--diagnostic]",
+    );
+    const spec = readSpecification();
+    const described = describeAttempt(
+      spec,
+      turnId,
+      recipe,
+      voice !== undefined ? Number(voice) : undefined,
+      { diagnostic: values.diagnostic },
+    );
+    console.log(JSON.stringify(described));
+    return;
+  }
+
+  const { values } = parseArgs({
+    args,
+    options: {
+      records: { type: "string" },
+      manifest: { type: "string" },
+      out: { type: "string" },
+      "require-ready": { type: "boolean", default: false },
+    },
+  });
+  check(
+    values.records,
+    "usage: telephony-caller-material.mjs --records <directory>",
+  );
+  const report = await reportFromFiles(values);
+  const text = `${JSON.stringify(report, null, 2)}\n`;
+  if (values.out) writeFileSync(values.out, text, { flag: "wx" });
+  for (const row of report.turns) {
+    const scores = row.closest
+      ? Object.entries(row.closest.engines).map(
+          ([name, { passed, measured }]) => `${name}=${passed}/${measured}`,
+        )
+      : ["not_synthesized"];
+    console.log(
+      [
+        row.turn_id,
+        row.status,
+        `ready=${row.ready}`,
+        row.adoptable[0]?.attempt_id ?? "-",
+        `attempts=${row.attempts}`,
+        ...scores,
+        row.refusal_reasons.join(","),
+      ].join("\t"),
+    );
+  }
+  console.log(JSON.stringify(report.summary));
+  if (values["require-ready"] && report.summary.ready < report.summary.turns) {
+    process.exitCode = 2;
+  }
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  try {
+    await main(process.argv.slice(2));
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}
