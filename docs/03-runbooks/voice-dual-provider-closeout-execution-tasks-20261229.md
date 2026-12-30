@@ -6,9 +6,16 @@
   - [PR #3631](https://github.com/ajoe734/drts-fleet-platform/pull/3631)：原始交付與規格調整回覆。
   - [PR #4902](https://github.com/ajoe734/drts-fleet-platform/pull/4902)（`VOICE-GEMINI-PRESENT-CONFIRM-GATE-20261226`）：Gemini `present_confirmation` gate 與讀回逾時修正。
   - [PR #4827](https://github.com/ajoe734/drts-fleet-platform/pull/4827)（`VOICE-OPENAI-GEMINI-SAME-CONDITION-COMPARE-20261226`）：雙供應商同條件比較框架。
-- **待合併修正 PR**：
-  - [PR #4931](https://github.com/ajoe734/drts-fleet-platform/pull/4931)（`fix/voice-openai-confirmation-isolation-20261228`，HEAD `1084c2bcec0941a9dbd92632caf5dbd58c26b887`）：OpenAI Realtime 確認隔離修正。`CI`（`52458001271`）14/14 通過、`Voice audio E2E`（`52458001270`）通過、`ci-integ`（`52458001286`）23 項通過，唯一失敗為全倉 `tar@8.0.4` 低風險通報（`1255020` / `1255021`）。
-  - [PR #4975](https://github.com/ajoe734/drts-fleet-platform/pull/4975)（`DEPSEC-TAR-823-OVERRIDE-20261229`，HEAD `c0ddbfd4153ace0409ef94502622f313050c7e6b`）：升版 `tar@8.2.3`，本機 `pnpm install --frozen-lockfile` 與 `python3 tools/ci/dependency_security.py` 皆已通過。
+  - [PR #4975](https://github.com/ajoe734/drts-fleet-platform/pull/4975)（`DEPSEC-TAR-823-OVERRIDE-20261229`，merge SHA `98a3b445e7`）：升版 `tar@8.2.3`，解除 `1255020` / `1255021`。
+  - [PR #4985](https://github.com/ajoe734/drts-fleet-platform/pull/4985)（`DEPSEC-GRPC-UAPARSER-OVERRIDE-20261230`，merge SHA `6a695f493f`）：升版 `@grpc/grpc-js@1.13.7`、`ua-parser-js@1.0.42`。
+  - [PR #4989](https://github.com/ajoe734/drts-fleet-platform/pull/4989)（`DEPSEC-MINIMATCH-11025-OVERRIDE-20261230`，merge SHA `351b69cb59`）：升版 `minimatch@11.0.25`，解除 `1255162`。
+  - [PR #4977](https://github.com/ajoe734/drts-fleet-platform/pull/4977)（`VOICE-COMPARE-GEMINI-USAGE-REPORT-20261230`，merge SHA `d5930ff026`）：記錄 Gemini 用量拒絕原因並保守計入可核對中途回報。
+  - [PR #4979](https://github.com/ajoe734/drts-fleet-platform/pull/4979)（`VOICE-GEMINI-LOCATION-REF-RECOVERY-20261229`，merge SHA `a19d580187`）：無效地點拒絕後引導重新定位，未取得提案前禁止確認。
+  - [PR #4982](https://github.com/ajoe734/drts-fleet-platform/pull/4982)（`VOICE-CONSENT-CANCEL-PHRASE-20261229`，merge SHA `a000dc7442`）：取消摘要接受「確認取消」，建單與改單仍拒絕。
+  - [PR #4980](https://github.com/ajoe734/drts-fleet-platform/pull/4980)（`VOICE-GEMINI-LIVE-1011-20261229`，merge SHA `6712b870cc`）：Gemini Live 主對話預設省略 `inputAudioTranscription`，避免第二輪 `1011` 斷線。
+  - [PR #4990](https://github.com/ajoe734/drts-fleet-platform/pull/4990)（`DEV-FIX-CF26192ED62D2208`，merge SHA `222ce04213`）：對齊 `native-booking-observer` 與正式地點重查回應契約，解除 `F11 round-7` 離線失敗。
+- **待合併修正 PR（2026-12-30 更新）**：
+  - [PR #4931](https://github.com/ajoe734/drts-fleet-platform/pull/4931)（`fix/voice-openai-confirmation-isolation-20261228`，draft，原 `5bed2c0936`）：OpenAI Realtime 確認隔離修正。Claude 第四輪審查確認四檔無必修項（原唯一失敗為 #4990 前的 `F11 round-7` 回歸）；#4990 合併後已解除阻礙，待併入最新 `origin/dev` 複驗並完成完整 `ci-integ` 合併與共享 `drts-dev` 部署驗證。
 - **本機 VM 同條件雙供應商 S1–S7 實測（`1084c2bcec`，2026-12-29）**：
   - 環境：本機 VM 隔離 worktree + 臨時 PostGIS 16（150 migrations + 啟用 `ordinary_taxi` 產品與政策 + camelCase `runtime_mapping`）+ 真實 Google Maps + Cloud TTS `cmn-TW-Standard-B` + 連續 20ms ARI loopback。
   - OpenAI Realtime (`gpt-realtime`)：**7/7 PASS**（建立 `VOICE-ord_v_6bd3c29b-53e` 並於 S2 取消、建立 `VOICE-ord_v_81270015-b43` 並於 S4 保留 `created -> created`，`ev=true ok: 3`、`ev=false rejected: 0`）。
@@ -23,7 +30,7 @@
 
 | Task ID | 用途／現況 |
 |---|---|
-| `VOICE-COMPARE-GEMINI-USAGE-REPORT-20261230` | `in_progress`（`Codex2`）：修正 `parseGeminiUsagePayload` / `invalid_usage_report` 診斷與解析。 |
+| `VOICE-COMPARE-GEMINI-USAGE-REPORT-20261230` | `done`（`Codex2` / PR [#4977](https://github.com/ajoe734/drts-fleet-platform/pull/4977)，`d5930ff026`）：已修正並合併。 |
 | `VOICE-OPENAI-GEMINI-SAME-CONDITION-COMPARE-20261226` | `blocked`（`Gemini`）：付費同條件比較總卡，待工具修正與使用者重新核准付費補跑。 |
 | `VOICE-E2E-LIVE-PROVIDER-001` | `backlog`：隔離環境 live provider 驗證母卡。 |
 | `VOICE-E2E-COMPOSE-001` | `backlog`：PBX 媒體與橋接組合驗證母卡（子卡 `DEV-42` `in_progress`）。 |
@@ -33,17 +40,21 @@
 | `VCS-TELEPHONY-001` | `blocked`：真實 PSTN / 電信閘道驗收。 |
 | `UV-LIVE-002` | `blocked`：真實環境上線驗收。 |
 
-## 3. 全倉解除卡關前置 PR（已送出）
+## 3. 全倉解除卡關前置 PR（已合併）
 
 | ID / PR | 狀態 | 說明 |
 |---|---|---|
-| `DEPSEC-TAR-823-OVERRIDE-20261229` / [PR #4975](https://github.com/ajoe734/drts-fleet-platform/pull/4975) | `OPEN`（`--auto --squash` + 同 SHA CI 核准已送出） | 升版 `tar` `8.0.4 -> 8.2.3`（`package.json` + 最小 `pnpm-lock.yaml` diff，保留 `deepmerge` patch 綁定），解除 `1255020` / `1255021` 造成的全倉 `dependency-security` 失敗。 |
+| `DEPSEC-TAR-823-OVERRIDE-20261229` / [PR #4975](https://github.com/ajoe734/drts-fleet-platform/pull/4975) | `MERGED`（`98a3b445e7`） | 升版 `tar` `8.0.4 -> 8.2.3`（保留 `deepmerge` patch 綁定），解除 `1255020` / `1255021`。 |
+| `DEPSEC-GRPC-UAPARSER-OVERRIDE-20261230` / [PR #4985](https://github.com/ajoe734/drts-fleet-platform/pull/4985) | `MERGED`（`6a695f493f`） | 升版 `@grpc/grpc-js@1.13.7`、`ua-parser-js@1.0.42`。 |
+| `DEPSEC-MINIMATCH-11025-OVERRIDE-20261230` / [PR #4989](https://github.com/ajoe734/drts-fleet-platform/pull/4989) | `MERGED`（`351b69cb59`） | 升版 `minimatch@11.0.25`，解除 `1255162`。 |
+| `DEV-FIX-CF26192ED62D2208` / [PR #4990](https://github.com/ajoe734/drts-fleet-platform/pull/4990) | `MERGED`（`222ce04213`） | 對齊 `native-booking-observer` 與正式地點重查回應契約，解除 `F11 round-7` 離線 CI 失敗。 |
 
 ## 4. 本次新登記給 Supervisor 的 Execution Tasks
 
 所有任務均符合 `AGENTS.md`：可自動化部分先完成與驗證，僅實體裝置、付費授權或本人身分核驗設定 `external_gate`。
 
-### 4.1 `VOICE-CONSENT-CANCEL-PHRASE-20261229`（P1 / `implementation`）
+### 4.1 `VOICE-CONSENT-CANCEL-PHRASE-20261229`（P1 / `implementation` — 已合併）
+- **狀態**：`done`（PR [#4982](https://github.com/ajoe734/drts-fleet-platform/pull/4982)，merge SHA `a000dc7442`）。
 - **標題**：取消確認口語同意白名單按 proposal effect 分流，支援「確認取消」同時禁止建單誤認
 - **建議指派**：owner `Claude` / reviewer `Codex2`（可由 Supervisor 依負載調整）
 - **Write Scopes**：
@@ -57,7 +68,8 @@
   2. 當 proposal effect 為 `create_booking` 或 `change_booking` 時，「取消」、「確認取消」、「不要訂，取消」仍必須回傳 `false`（嚴禁誤認同意建單或改單）。
   3. 通過 `eslint --max-warnings=0`、`tsc --noEmit` 與相關單元測試（正例與負例），獨立審查與 CI 通過後合併至 `dev`。
 
-### 4.2 `VOICE-GEMINI-LOCATION-REF-RECOVERY-20261229`（P1 / `implementation`）
+### 4.2 `VOICE-GEMINI-LOCATION-REF-RECOVERY-20261229`（P1 / `implementation` — 已合併）
+- **狀態**：`done`（PR [#4979](https://github.com/ajoe734/drts-fleet-platform/pull/4979)，merge SHA `a19d580187`）。
 - **標題**：修正 Gemini Live 偶發重複使用過期/無效 location_ref 與捏造 proposal_ref 未重呼 resolve_location
 - **建議指派**：owner `Codex` / reviewer `Claude2`
 - **Write Scopes**：
@@ -69,7 +81,8 @@
   2. 保留 API fail-closed 安全邊界（無效 `location_ref` 與捏造 `proposal_ref` 仍一律拒絕）。
   3. 新增回歸單元測試（`tests/unit/voice-gemini-location-ref-recovery-20261229/`），通過 `eslint --max-warnings=0`、`tsc --noEmit`、獨立審查與 CI 後合併至 `dev`。
 
-### 4.3 `VOICE-OPENAI-PR4931-LAND-AND-DEV-DEPLOY-20261229`（P1 / `implementation`）
+### 4.3 `VOICE-OPENAI-PR4931-LAND-AND-DEV-DEPLOY-20261229`（P1 / `implementation` — 進行中，上游已解除）
+- **狀態**：`in_progress`（`Gemini2` / reviewer `Claude`）。PR #4975/#4985/#4989/#4990 皆已合併至 `dev`，待併入最新 `origin/dev` 複驗並完成完整 `ci-integ` 合併與共享 `drts-dev` 部署驗證（共享部署須與 `BUREAU-APPROVED-SUPPLY-RENEWAL-WORKFLOW-20261025` A/B 視窗錯開，不重複觸發）。
 - **標題**：合併 PR #4931（OpenAI 確認隔離修正）至 dev 並驗證共享 drts-dev 部署就緒
 - **建議指派**：owner `Gemini2` / reviewer `Claude`
 - **Write Scopes**：

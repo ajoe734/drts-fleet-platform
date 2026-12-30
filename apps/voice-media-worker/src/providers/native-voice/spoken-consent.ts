@@ -19,6 +19,9 @@ const TRADITIONAL: Readonly<Record<string, string>> = {
   单: "單",
   请: "請",
   么: "麼",
+  笔: "筆",
+  张: "張",
+  个: "個",
 };
 // Words must not combine freely: 好 also means "very" (好麻煩), and 是 between
 // two equal words concedes a point before an objection (好是好). So 麻煩 needs
@@ -26,9 +29,26 @@ const TRADITIONAL: Readonly<Record<string, string>> = {
 const PARTICLES = "(?:啊|喔|哦|呀|啦)*";
 const AGREEMENT = `(?:(?:好的|好|對的|對|是的|可以的|可以|沒錯|沒有錯|沒問題|沒有問題|正確|我?(?:確認|確定)(?:送出)?|我?同意|就照這樣|照這樣|就這樣|ok|okay|yes)${PARTICLES})+`;
 const YES = `(?:是${PARTICLES}(?:,?是${PARTICLES})*|行${PARTICLES}(?:,?行${PARTICLES})*)`;
-const COURTESY = `(?:(?:麻煩你|麻煩您|拜託|謝謝你|謝謝您|謝謝|(?:麻煩|請)?幫我(?:預約|訂車|叫車|安排|送出|下單))${PARTICLES})`;
+const POLITE = "麻煩你|麻煩您|拜託|謝謝你|謝謝您|謝謝";
+const courtesy = (requests: string) =>
+  `(?:(?:${POLITE}|(?:麻煩|請)?幫我(?:${requests}))${PARTICLES})`;
+const COURTESY = courtesy("預約|訂車|叫車|安排|送出|下單");
+const FILLERS = "(?:(?:嗯|恩|啊|喔|哦),?)*";
 const EXPLICIT_CONSENT = new RegExp(
-  `^(?:(?:嗯|恩|啊|喔|哦),?)*(?:${AGREEMENT}|${YES})${COURTESY}*(?:,(?:${AGREEMENT}${COURTESY}*|${COURTESY}+))*$`,
+  `^${FILLERS}(?:${AGREEMENT}|${YES})${COURTESY}*(?:,(?:${AGREEMENT}${COURTESY}*|${COURTESY}+))*$`,
+  "u",
+);
+
+// The answer to a cancellation summary has its own list, used instead of the
+// one above. Only there may the caller name the cancellation. A bare 取消 or
+// 我要取消 can be what is left of 不要取消, or an echo of our own summary, so
+// it needs an agreement before it. Asking for a ride, as in 好，幫我叫車, is
+// consent to a booking but never to cancelling one.
+const CANCELLED = `取消(?:這[筆張個趟](?:訂單|預約|行程|單)?|原?訂單|原單|預約|行程)?${PARTICLES}`;
+const CANCEL_REQUEST = `(?:(?:${AGREEMENT})?(?:我?(?:確認|確定|同意)要?|(?:麻煩|請)?幫我|麻煩[你您](?:幫我)?)|${AGREEMENT}我要)${CANCELLED}`;
+const CANCEL_COURTESY = courtesy("送出");
+const CANCEL_CONSENT = new RegExp(
+  `^${FILLERS}(?:${CANCEL_REQUEST}|${AGREEMENT}|${YES})${CANCEL_COURTESY}*(?:,(?:(?:${CANCEL_REQUEST}|${AGREEMENT}|(?:我要)?${CANCELLED})${CANCEL_COURTESY}*|${CANCEL_COURTESY}+))*$`,
   "u",
 );
 
@@ -40,8 +60,16 @@ const PLAIN_PAUSE_PUNCT = /[,，、.。!！]+/gu;
 /** True only if everything the caller was heard to say is plain agreement.
  * An allowlist: a negation, correction, question, hedge, unknown word or
  * missing transcript is never consent. In particular 要 alone may be the end
- * of 不要, and 對了 changes the subject. */
-export function isExplicitConsent(transcript: string | undefined): boolean {
+ * of 不要, and 對了 changes the subject.
+ *
+ * `effect` is that of the proposal whose summary the caller just answered. For
+ * `cancel_booking` alone, naming the cancellation (確認取消) agrees to it, and
+ * asking for a ride (好，幫我叫車) does not. For any other or an unknown effect
+ * it is the other way round. */
+export function isExplicitConsent(
+  transcript: string | undefined,
+  effect?: string,
+): boolean {
   if (!transcript) return false;
   if (
     QUOTE_OR_BRACKET.test(transcript) ||
@@ -60,9 +88,11 @@ export function isExplicitConsent(transcript: string | undefined): boolean {
     .replace(/[\p{Z}\s]/gu, "")
     // A pause separates statements: 是，沒錯 agrees, 是沒錯 only concedes.
     // Only plain statement pauses/terminators are normalized; any other
-    // punctuation stays intact and is rejected by EXPLICIT_CONSENT.
+    // punctuation stays intact and is rejected by both lists.
     .replace(PLAIN_PAUSE_PUNCT, ",")
     .replace(/^,+|,+$/gu, "")
     .replace(/./gu, (char) => TRADITIONAL[char] ?? char);
-  return text.length <= 40 && EXPLICIT_CONSENT.test(text);
+  const consent =
+    effect === "cancel_booking" ? CANCEL_CONSENT : EXPLICIT_CONSENT;
+  return text.length <= 40 && consent.test(text);
 }

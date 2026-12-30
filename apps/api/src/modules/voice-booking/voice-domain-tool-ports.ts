@@ -1963,23 +1963,49 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
 
   private unusableLocation(
     tool: "prepare_booking" | "prepare_booking_change",
-    message: string,
     locations: Partial<Record<StopField, Record<string, unknown>>>,
     corr: string,
     errorCode: VoiceToolErrorCode = "LOCATION_AMBIGUOUS",
   ) {
     const steps = Object.values(locations);
+    const hasStatus = (status: string) =>
+      steps.some((step) => step.status === status);
+    const resolveBeforeRetry = Object.entries(locations)
+      .filter(([, step]) => !step.location_ref)
+      .map(([field]) => field);
+    // Gemini Live receives this result as its function response. Keep the
+    // instructions in sync with next_call, including a search with no ID yet.
+    const guidance = [
+      "location_ref 無效或已過期。這次未產生提案，不可用原參數重試、捏造或沿用 proposal_ref，也不可呼叫 present_confirmation。",
+      resolveBeforeRetry.length > 0 &&
+        `下一步對 ${resolveBeforeRetry.join("、")} 逐一呼叫 resolve_location。照 data.locations 各自的 next_call.args 傳送，只補 fill 列出的欄位。沒有 fill 就直接執行，不要重問。`,
+      hasStatus("search_required") &&
+        "search_required 請用來電者已說的地點填入 description，先用 mode=search 重新查詢。",
+      hasStatus("candidate_choice_required") &&
+        "candidate_choice_required 請先問清楚候選地點或接送點，不要自行挑選。",
+      hasStatus("details_required") &&
+        "details_required 請先問缺少的線索，再用 mode=refine 更新。",
+      hasStatus("caller_confirmation_required") &&
+        "caller_confirmation_required 表示來電者曾否決此地，須先取得明確肯定才能選取，否則依回答用 mode=refine 修正。",
+      resolveBeforeRetry.length > 0 &&
+        "候選明確後用 mode=select，帶入最新的 candidate_ref、location_task_ref，並將 resolution_version 填入 expected_resolution_version。只用選取成功回傳的 data.location_ref。",
+      hasStatus("already_selected") &&
+        "already_selected 只用該地點在本次回應中的 location_ref。",
+      `取得所需的有效 location_ref 後才重試 ${tool}。只有成功回傳 proposal_ref 並指示確認時，才能用該值呼叫 present_confirmation。`,
+    ]
+      .filter(Boolean)
+      .join("");
     return this.rejected(
       tool,
       errorCode,
-      steps.length
-        ? `${message} Follow data.locations for each stop: send next_call.args as given, adding only what fill lists, or reuse its location_ref. Do not ask the caller to repeat a location they already gave. Ask only when status is candidate_choice_required, details_required or caller_confirmation_required. The last one means the caller turned this place down earlier in the call: select it only after they say it is right, otherwise refine with their answer.`
-        : message,
+      guidance,
       corr,
-      steps.length ? { locations } : {},
-      steps.length && steps.every((step) => step.location_ref)
-        ? [tool]
-        : ["resolve_location"],
+      {
+        proposal_created: false,
+        resolve_before_retry: resolveBeforeRetry,
+        locations,
+      },
+      resolveBeforeRetry.length ? ["resolve_location"] : [tool],
     );
   }
 
@@ -2019,17 +2045,15 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
       failed: Partial<Record<StopField, VoiceToolExecutionResult>> = {},
     ) => {
       const locations: Partial<Record<StopField, Record<string, unknown>>> = {};
-      if (this.booking!.repository.isEnabled?.())
-        for (const field of missing)
-          locations[field] = this.nextLocationStep(
-            field,
-            await this.currentLocationTask(sid, field),
-            refs[field],
-            failed[field],
-          );
+      for (const field of missing)
+        locations[field] = this.nextLocationStep(
+          field,
+          await this.currentLocationTask(sid, field),
+          refs[field],
+          failed[field],
+        );
       return this.unusableLocation(
         "prepare_booking",
-        "Pickup or dropoff location_ref is invalid or expired. Call resolve_location with mode=select to obtain a valid location_ref, then retry.",
         locations,
         corr,
         Object.values(failed).find(
@@ -5543,26 +5567,20 @@ export class VoiceDomainToolPorts implements VoiceToolDomainPorts {
         // call here.
         const locations: Partial<Record<StopField, Record<string, unknown>>> =
           {};
-        if (repo.isEnabled?.())
-          for (const [field, ref, found] of [
-            ["pickup", args.changes.pickup_location_ref, updatedPickup],
-            ["dropoff", args.changes.dropoff_location_ref, updatedDropoff],
-          ] as const)
-            if (ref && !found)
-              locations[field] = this.nextLocationStep(
+        for (const [field, ref, found] of [
+          ["pickup", args.changes.pickup_location_ref, updatedPickup],
+          ["dropoff", args.changes.dropoff_location_ref, updatedDropoff],
+        ] as const)
+          if (ref && !found)
+            locations[field] = this.nextLocationStep(
+              field,
+              await this.currentLocationTask(
+                context.claims.voiceSessionId,
                 field,
-                await this.currentLocationTask(
-                  context.claims.voiceSessionId,
-                  field,
-                ),
-                ref,
-              );
-        return this.unusableLocation(
-          "prepare_booking_change",
-          "Updated pickup or dropoff location_ref is invalid or expired. Call resolve_location with mode=select to obtain a valid location_ref, then retry.",
-          locations,
-          corr,
-        );
+              ),
+              ref,
+            );
+        return this.unusableLocation("prepare_booking_change", locations, corr);
       }
     }
 
