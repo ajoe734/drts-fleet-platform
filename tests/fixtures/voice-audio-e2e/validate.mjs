@@ -8,6 +8,7 @@ import {
   audioTurns,
   calibrationSeeds,
   callerSegments,
+  environmentLines,
   proceduralNoiseWav,
   readsNumbers,
   synthesisInput,
@@ -136,9 +137,12 @@ function checkReference(asset, extension, bucket) {
 }
 
 // A turn with two lines needs both labels, and they must belong together. This
-// holds for human recordings too, so none of them can stand for the whole turn.
+// holds for human recordings too, so none of them can stand for the whole turn,
+// and none of a sound beside the caller can pass as something the caller said.
 function checkSegment({ turn_id, segment }) {
-  const rows = callerSegments.filter(({ turnId }) => turnId === turn_id);
+  const rows = [...callerSegments, ...environmentLines].filter(
+    ({ turnId }) => turnId === turn_id,
+  );
   check(rows.length === 0 || segment, "segment_required");
   check(
     !segment ||

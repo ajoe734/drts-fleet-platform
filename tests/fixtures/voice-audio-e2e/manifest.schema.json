@@ -231,7 +231,9 @@
                 "inside_free_window",
                 "late_cancel_brand_b",
                 "not_entrance",
-                "separate_rear_entrance_case"
+                "separate_rear_entrance_case",
+                "bystander",
+                "aside_to_family"
               ]
             },
             "role": {
@@ -239,7 +241,9 @@
                 "fee_question_no_commit",
                 "after_verified_playout",
                 "caller",
-                "separate_rear_entrance_case"
+                "separate_rear_entrance_case",
+                "bystander",
+                "aside_to_family"
               ]
             }
           }

@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { REJECTIONS, createTimelineState, runTimeline } from "./timeline.mjs";
 import { executeCase } from "./execution.mjs";
+import { environmentFindings } from "./environment-speech.mjs";
 import { scenarioFindings, scenariosOf } from "./scenario-segments.mjs";
 import { fixtureFor } from "../evidence/format.mjs";
 
@@ -3951,18 +3952,17 @@ function checkScenario({ row, run, callIdHash, events }) {
   // Judged on what was recorded alone. What the run itself took of it ends
   // with the last clip, before the caller's decision.
   const { acceptedEvents } = resolveTimeline({ events, callIdHash });
-  return {
-    scenario,
-    ...scenarioFindings({
-      row,
-      callIdHash,
-      run,
-      recorded: (events ?? []).filter(
-        (event) => event?.callIdHash === callIdHash,
-      ),
-      accepted: acceptedEvents,
-    }),
+  const call = {
+    row,
+    callIdHash,
+    run,
+    recorded: (events ?? []).filter(
+      (event) => event?.callIdHash === callIdHash,
+    ),
+    accepted: acceptedEvents,
   };
+  const found = scenarioFindings(call);
+  return { scenario, ...found, ...environmentFindings({ ...call, found }) };
 }
 
 /**

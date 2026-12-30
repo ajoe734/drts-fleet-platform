@@ -32,6 +32,7 @@ const realPlaybackIndex = indexPlaybackAssets(playbackAssets);
 const CALLS = {
   "VA-B05": ["inside_free_window", "late_cancel_brand_b", "waiver"],
   "VA-G03": ["not_entrance", "separate_rear_entrance_case"],
+  "VA-C06": ["bystander", "aside_to_family", "quoted_speech"],
 };
 
 // ---------------------------------------------------------------------------
@@ -54,7 +55,7 @@ test("compiles all 86 canonical cases without throwing and without inventing med
     } else {
       assert.deepEqual(plan.gaps, [], plan.case_id);
     }
-    // Two cases describe more than one call. Neither may pick one by itself.
+    // Three cases describe more than one call. None may pick one by itself.
     if (Object.hasOwn(CALLS, plan.case_id)) {
       assert.deepEqual(plan.gaps, [
         { reason: "scenario_required", scenarios: CALLS[plan.case_id] },
@@ -209,8 +210,7 @@ for (const [caseId, gaps, ...turns] of [
   ["VA-B09", { utt_b09_02: 3 }, "utt_b09_01"],
   ["VA-B10", { utt_b10_01: 1 }, "utt_b10_02"],
   // Reviewed lines of scripts that also hold a stage cue. The other turns are
-  // two lines in one, background sound, Taiwanese or not yet understandable.
-  ["VA-C06", { utt_c06_01: 1 }, "utt_c06_02"],
+  // two lines in one, Taiwanese or not yet understandable.
   ["VA-C10", { utt_c10_01: 2, utt_c10_02: 3 }, "utt_c10_03"],
   ["VA-H01", { utt_h01_02: 2 }, "utt_h01_01"],
   ["VA-M02", { utt_m02_01: 1, utt_m02_02: 2 }, "utt_m02_03"],
@@ -235,16 +235,16 @@ for (const [caseId, gaps, ...turns] of [
   });
 }
 
-test("each of the 86 cases has a plan per call, and only two cases have more", () => {
+test("each of the 86 cases has a plan per call, and only three cases have more", () => {
   const runs = compileAllCases(realPlaybackIndex).flatMap(({ case_id }) =>
     (CALLS[case_id] ?? [undefined]).map((scenario) =>
       compileCase(case_id, realPlaybackIndex, { scenario }),
     ),
   );
-  assert.equal(runs.length, 89);
-  assert.equal(runs.filter(({ gaps }) => gaps.length === 0).length, 55);
+  assert.equal(runs.length, 91);
+  assert.equal(runs.filter(({ gaps }) => gaps.length === 0).length, 58);
   for (const plan of runs) {
-    // The other 84 plans are what they were, without any field about calls.
+    // The other 83 plans are what they were, without any field about calls.
     const calls = Object.hasOwn(CALLS, plan.case_id);
     assert.equal(Object.hasOwn(plan, "scenario"), calls, plan.case_id);
     for (const step of plan.steps)
