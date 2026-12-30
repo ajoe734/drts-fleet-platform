@@ -37,7 +37,7 @@ const ROLLING_MOD3 = 67_108_913;
 const ROLLING_BASE1 = 131_071;
 const ROLLING_BASE2 = 131_101;
 const ROLLING_BASE3 = 131_111;
-const AUDIO_BLOOM_BYTES = 1_048_576;
+const AUDIO_BLOOM_BYTES = 4_194_304;
 const AUDIO_BLOOM_MASK = AUDIO_BLOOM_BYTES * 8 - 1;
 const TRANSCRIPT_BLOOM_BYTES = 65_536;
 const TRANSCRIPT_BLOOM_MASK = TRANSCRIPT_BLOOM_BYTES * 8 - 1;
@@ -46,8 +46,29 @@ const PREFIX16_BLOOM_MASK = PREFIX16_BLOOM_BYTES * 8 - 1;
 const BLOOM_HASH_COUNT = 7;
 const MAX_SUBSTRING_INDEX_LEN = 2048;
 const MAX_EXACT_SENSITIVE_LEN = 131_072;
-const AUDIO_CHUNK_INDEX_LEN = 16;
-const MAX_AUDIO_INDEX_CHARS = 65_536;
+const AUDIO_CHUNK_INDEX_LEN = 8;
+const AUDIO_CHUNK_INDEX_STRIDE = 4;
+const MAX_AUDIO_INDEX_CHARS = 524_288;
+const computeRollingPow = (base, mod, exp) => {
+  let pow = 1;
+  for (let i = 0; i < exp; i += 1) pow = (pow * base) % mod;
+  return pow;
+};
+const AUDIO_ROLL_POW1 = computeRollingPow(
+  ROLLING_BASE1,
+  ROLLING_MOD1,
+  AUDIO_CHUNK_INDEX_LEN - 1,
+);
+const AUDIO_ROLL_POW2 = computeRollingPow(
+  ROLLING_BASE2,
+  ROLLING_MOD2,
+  AUDIO_CHUNK_INDEX_LEN - 1,
+);
+const AUDIO_ROLL_POW3 = computeRollingPow(
+  ROLLING_BASE3,
+  ROLLING_MOD3,
+  AUDIO_CHUNK_INDEX_LEN - 1,
+);
 const LONG_TRANSCRIPT_PREFIX_LEN = 16;
 const MIN_EXACT_AUDIO_LEN = 4;
 const MIN_SUBSTRING_AUDIO_LEN = 8;
@@ -84,14 +105,19 @@ const FORMAL_GOOGLE_ENTRANCE_ID_RE =
 const FORMAL_GOOGLE_FALLBACK_ENTRANCE_LABEL_RE = /^入口 [1-9][0-9]{0,4}$/u;
 const FORMAL_LOCATION_TASK_REF_RE =
   /^loc_(pickup|dropoff)_([0-9a-f]{8}-[0-9a-f]{3})$/iu;
-const FORMAL_TASK_REF_RE = /^task_([0-9a-f]{8}-[0-9a-f]{3})$/iu;
+const FORMAL_TASK_REF_RE =
+  /^(?:task(?:_(?:chg|cancel|case|refund|cb))?_([0-9a-f]{12}|[0-9a-f]{8}-[0-9a-f]{3})|task_rebook_([0-9a-f]{32}))$/iu;
+const FORMAL_OPERATION_REF_RE =
+  /^op_(?:book|chg|cancel|case|refund|cb|new)_(?:rebook_)?([0-9a-f]{12}|[0-9a-f]{8}-[0-9a-f]{3}|[0-9a-f]{16,32})$/iu;
+const FORMAL_PROPOSAL_REF_RE =
+  /^prop_(?:(?:new|cancel)_(?:rebook_)?)?([0-9a-f]{12}|[0-9a-f]{8}-[0-9a-f]{3}|[0-9a-f]{16,32})$/iu;
 const FORMAL_LOCATION_REF_RE = /^locref_([0-9a-f]{8}-[0-9a-f]{3})$/iu;
 const FORMAL_CANDIDATE_REF_RE = /^cand_([0-9a-f]{8}-[0-9a-f])$/iu;
 const FORMAL_CLUE_REF_RE =
   /^clue_(relation|locality|landmark|road_names|mobility_constraints)_([0-9a-f]{8})$/iu;
 const FORMAL_EXEC_CORRELATION_REF_RE =
   /^(?:geo_)?exec_(?:0|[1-9][0-9]{0,5}):(.+)$/u;
-const FORMAL_ORDER_ID_RE = /^ord_v_([0-9a-f]{8}-[0-9a-f]{3})$/iu;
+const FORMAL_ORDER_ID_RE = /^ord_v_([0-9a-f]{12}|[0-9a-f]{8}-[0-9a-f]{3})$/iu;
 
 const extractGooglePickupPointDynamic = (value) => {
   const m = FORMAL_GOOGLE_PICKUP_POINT_REF_RE.exec(value);
@@ -109,6 +135,14 @@ const extractLocationTaskRefDynamic = (expectedField) => (value) => {
 };
 const extractTaskRefDynamic = (value) => {
   const m = FORMAL_TASK_REF_RE.exec(value);
+  return m ? (m[1] ?? m[2]) : null;
+};
+const extractOperationRefDynamic = (value) => {
+  const m = FORMAL_OPERATION_REF_RE.exec(value);
+  return m ? m[1] : null;
+};
+const extractProposalRefDynamic = (value) => {
+  const m = FORMAL_PROPOSAL_REF_RE.exec(value);
   return m ? m[1] : null;
 };
 const extractLocationRefDynamic = (value) => {
@@ -510,6 +544,34 @@ function createObservedSensitiveTracker() {
     }
   };
 
+  const snapshotStream = (streamKey) => {
+    if (!streamKey) return;
+    const st = streamStates.get(streamKey);
+    if (!st || st.len < MIN_UNFINISHED_CHUNK_INDEX_LEN) return;
+    indexTranscriptHash(
+      st.len,
+      st.h1,
+      st.h2,
+      st.h3,
+      st.p16h1,
+      st.p16h2,
+      st.p16h3,
+      st.nonAsciiLetters,
+    );
+    if (st.trimLen >= MIN_UNFINISHED_CHUNK_INDEX_LEN && st.trimLen !== st.len) {
+      indexTranscriptHash(
+        st.trimLen,
+        st.trimH1,
+        st.trimH2,
+        st.trimH3,
+        st.trimP16h1,
+        st.trimP16h2,
+        st.trimP16h3,
+        st.nonAsciiLetters,
+      );
+    }
+  };
+
   const finishConnectionStreams = (connectionSha256) => {
     if (typeof connectionSha256 !== "string" || connectionSha256.length === 0) {
       return;
@@ -524,22 +586,58 @@ function createObservedSensitiveTracker() {
     const ab = ensureAudioBloom();
     if (data.length >= AUDIO_CHUNK_INDEX_LEN) {
       const scanLimit = Math.min(data.length, MAX_AUDIO_INDEX_CHARS);
-      for (
-        let offset = 0;
-        offset + AUDIO_CHUNK_INDEX_LEN <= scanLimit;
-        offset += AUDIO_CHUNK_INDEX_LEN
-      ) {
-        const { h1, h2, h3 } = computeRollingTriplet(
-          data,
-          offset,
-          offset + AUDIO_CHUNK_INDEX_LEN,
-        );
+      let { h1, h2, h3 } = computeRollingTriplet(data, 0, AUDIO_CHUNK_INDEX_LEN);
+      bloomAdd(ab, AUDIO_BLOOM_MASK, TAG_AUDIO_SUB, AUDIO_CHUNK_INDEX_LEN, h1, h2, h3);
+      const maxOffset = scanLimit - AUDIO_CHUNK_INDEX_LEN;
+      for (let offset = 1; offset <= maxOffset; offset += 1) {
+        const outC = data.charCodeAt(offset - 1);
+        const inC = data.charCodeAt(offset + AUDIO_CHUNK_INDEX_LEN - 1);
+        h1 =
+          (((h1 - ((outC * AUDIO_ROLL_POW1) % ROLLING_MOD1) + ROLLING_MOD1) %
+            ROLLING_MOD1) *
+            ROLLING_BASE1 +
+            inC) %
+          ROLLING_MOD1;
+        h2 =
+          (((h2 - ((outC * AUDIO_ROLL_POW2) % ROLLING_MOD2) + ROLLING_MOD2) %
+            ROLLING_MOD2) *
+            ROLLING_BASE2 +
+            inC) %
+          ROLLING_MOD2;
+        h3 =
+          (((h3 - ((outC * AUDIO_ROLL_POW3) % ROLLING_MOD3) + ROLLING_MOD3) %
+            ROLLING_MOD3) *
+            ROLLING_BASE3 +
+            inC) %
+          ROLLING_MOD3;
+        if (offset % AUDIO_CHUNK_INDEX_STRIDE === 0) {
+          bloomAdd(ab, AUDIO_BLOOM_MASK, TAG_AUDIO_SUB, AUDIO_CHUNK_INDEX_LEN, h1, h2, h3);
+        }
+      }
+      if (maxOffset % AUDIO_CHUNK_INDEX_STRIDE !== 0) {
         bloomAdd(ab, AUDIO_BLOOM_MASK, TAG_AUDIO_SUB, AUDIO_CHUNK_INDEX_LEN, h1, h2, h3);
       }
-      if (data.length % AUDIO_CHUNK_INDEX_LEN !== 0 || data.length > MAX_AUDIO_INDEX_CHARS) {
-        const tailStart = data.length - AUDIO_CHUNK_INDEX_LEN;
-        const { h1, h2, h3 } = computeRollingTriplet(data, tailStart, data.length);
-        bloomAdd(ab, AUDIO_BLOOM_MASK, TAG_AUDIO_SUB, AUDIO_CHUNK_INDEX_LEN, h1, h2, h3);
+      if (data.length > MAX_AUDIO_INDEX_CHARS && data.length >= 16) {
+        for (
+          let tailOffset = data.length - 16;
+          tailOffset + AUDIO_CHUNK_INDEX_LEN <= data.length;
+          tailOffset += AUDIO_CHUNK_INDEX_STRIDE
+        ) {
+          const tail = computeRollingTriplet(
+            data,
+            tailOffset,
+            tailOffset + AUDIO_CHUNK_INDEX_LEN,
+          );
+          bloomAdd(
+            ab,
+            AUDIO_BLOOM_MASK,
+            TAG_AUDIO_SUB,
+            AUDIO_CHUNK_INDEX_LEN,
+            tail.h1,
+            tail.h2,
+            tail.h3,
+          );
+        }
       }
       setAudioSubLength(AUDIO_CHUNK_INDEX_LEN);
       return;
@@ -547,10 +645,6 @@ function createObservedSensitiveTracker() {
     const { h1, h2, h3 } = computeRollingTriplet(data);
     bloomAdd(ab, AUDIO_BLOOM_MASK, TAG_AUDIO_EXACT, data.length, h1, h2, h3);
     hasAudioExactShort = true;
-    if (data.length >= MIN_SUBSTRING_AUDIO_LEN) {
-      bloomAdd(ab, AUDIO_BLOOM_MASK, TAG_AUDIO_SUB, data.length, h1, h2, h3);
-      setAudioSubLength(data.length);
-    }
   };
 
   const recordTranscript = (text, finished, streamKey) => {
@@ -1043,6 +1137,7 @@ function createObservedSensitiveTracker() {
   return {
     recordAudio,
     recordTranscript,
+    snapshotStream,
     finishStream,
     finishConnectionStreams,
     clearConnection,
@@ -1129,7 +1224,10 @@ function indexObservedSensitiveContent(
       }
     }
     if (content?.turnComplete === true || content?.interrupted === true) {
-      sensitiveTracker.finishConnectionStreams(connectionSha256);
+      if (connectionSha256) {
+        sensitiveTracker.finishStream(`${connectionSha256}:out`);
+        sensitiveTracker.snapshotStream(`${connectionSha256}:in`);
+      }
     } else if (content?.generationComplete === true && connectionSha256) {
       sensitiveTracker.finishStream(`${connectionSha256}:out`);
     }
@@ -1412,6 +1510,55 @@ const ALLOWED_KNOWLEDGE_NO_ANSWER_REASONS = new Set([
   "no_candidates_in_scope",
   "no_lexical_match",
   "no_bounded_evidence",
+]);
+
+const ALLOWED_PICKUP_POINT_USAGES = new Set([
+  "PICKUP",
+  "DROPOFF",
+  "PARKING",
+  "TAXI",
+  "RIDE_SHARE",
+  "DELIVERY",
+  "TRANSIT",
+  "EMERGENCY",
+  "OTHER",
+  "USAGE_UNSPECIFIED",
+]);
+
+const ALLOWED_UNRESOLVED_CONSTRAINTS = new Set([
+  "locality_or_landmark",
+  "landmark_or_road",
+  "landmark_selection",
+  "pickup_point_selection",
+  "candidate_expired_research_required",
+  "resolution_expired",
+  "candidate_identity_changed",
+  "autonomous_approved_pickup_zone_required",
+  "curbside_stopping_prohibited",
+  "entrance_selection_required",
+  "entrance_description_unverified",
+  "poi_pickup_point_unverified",
+  "mobility_access_unverified",
+  "relative_position_near_unverified",
+  "relative_position_beside_unverified",
+  "relative_position_opposite_unverified",
+  "relative_position_behind_unverified",
+  "relative_position_at_entrance_unverified",
+]);
+
+const ALLOWED_KNOWLEDGE_MISSING_FIELDS = new Set([
+  "query",
+  "pickup",
+  "dropoff",
+  "timing",
+  "passenger_count",
+]);
+
+const ALLOWED_CURRENCIES = new Set(["TWD"]);
+
+const ALLOWED_SERVICE_PRODUCT_CODES = new Set([
+  "taxi_realtime",
+  "taxi_reservation",
 ]);
 
 const READBACK_INSTRUCTION_PRESENT =
@@ -1819,9 +1966,6 @@ const ALLOWED_LOCATION_RECOVERY_STEP_KEYS_BY_STATUS = new Map([
   ["select_required", new Set(["status", "label", "next_call", "fill"])],
 ]);
 
-const SNAKE_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/u;
-const UPPER_CODE_RE = /^[A-Z][A-Z0-9_]{0,63}$/u;
-const CURRENCY_CODE_RE = /^[A-Z]{3}$/u;
 const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
 const ISO_DATETIME_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/u;
@@ -2217,7 +2361,11 @@ function projectSetup(setup, sensitiveTracker, expectedInstructionsSha256 = null
           return { status: "prohibited" };
         }
         if (
-          classifyWireId(parsed.proposal_ref, sensitiveTracker) !== "ok" ||
+          classifyWireId(
+            parsed.proposal_ref,
+            sensitiveTracker,
+            extractProposalRefDynamic,
+          ) !== "ok" ||
           hasProhibitedWireContent(parsed.summary) ||
           sensitiveTracker.matches(parsed.summary)
         ) {
@@ -2334,7 +2482,13 @@ function projectFunctionCall(fc, sensitiveTracker) {
       if (typeof fc.args.proposal_ref !== "string") {
         return { status: "malformed" };
       }
-      if (classifyWireId(fc.args.proposal_ref, sensitiveTracker) !== "ok") {
+      if (
+        classifyWireId(
+          fc.args.proposal_ref,
+          sensitiveTracker,
+          extractProposalRefDynamic,
+        ) !== "ok"
+      ) {
         return { status: "prohibited" };
       }
       args.proposal_ref = fc.args.proposal_ref;
@@ -2455,11 +2609,19 @@ function copyPickupPointOptions(value, sensitiveTracker) {
             : INVALID_FIELD;
         }
         if (key === "usages") {
-          return copyStringArray(
+          const usages = copyStringArray(
             raw,
             16,
-            (entry) => typeof entry === "string" && UPPER_CODE_RE.test(entry),
+            (entry) =>
+              typeof entry === "string" && ALLOWED_PICKUP_POINT_USAGES.has(entry),
           );
+          if (
+            usages === INVALID_FIELD ||
+            !usages.some((entry) => entry === "PICKUP" || entry === "DROPOFF")
+          ) {
+            return INVALID_FIELD;
+          }
+          return usages;
         }
         return INVALID_FIELD;
       },
@@ -2579,7 +2741,8 @@ function copyLocationRecoverySteps(value, sensitiveTracker) {
         return copyStringArray(
           raw,
           12,
-          (entry) => typeof entry === "string" && SNAKE_CODE_RE.test(entry),
+          (entry) =>
+            typeof entry === "string" && ALLOWED_UNRESOLVED_CONSTRAINTS.has(entry),
         );
       }
       if (key === "label") {
@@ -2905,17 +3068,20 @@ function copyToolResponseData(
           ? raw
           : INVALID_FIELD;
       }
-      if (key === "order_id") {
+      if (key === "order_id" || key === "booking_ref") {
         return isOpaqueRef(raw, sensitiveTracker, extractOrderIdDynamic)
           ? raw
           : INVALID_FIELD;
       }
-      if (
-        key === "proposal_ref" ||
-        key === "booking_ref" ||
-        key === "operation_ref"
-      ) {
-        return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
+      if (key === "proposal_ref") {
+        return isOpaqueRef(raw, sensitiveTracker, extractProposalRefDynamic)
+          ? raw
+          : INVALID_FIELD;
+      }
+      if (key === "operation_ref") {
+        return isOpaqueRef(raw, sensitiveTracker, extractOperationRefDynamic)
+          ? raw
+          : INVALID_FIELD;
       }
       if (key === "effect") {
         return typeof raw === "string" && ALLOWED_PROPOSAL_EFFECTS.has(raw)
@@ -3038,7 +3204,8 @@ function copyToolResponseData(
         return copyStringArray(
           raw,
           12,
-          (entry) => typeof entry === "string" && SNAKE_CODE_RE.test(entry),
+          (entry) =>
+            typeof entry === "string" && ALLOWED_UNRESOLVED_CONSTRAINTS.has(entry),
         );
       }
       if (key === "expires_at") {
@@ -3091,13 +3258,34 @@ function copyToolResponseData(
                 ? raw
                 : INVALID_FIELD;
             }
-            if (
-              key === "proposal_ref" ||
-              key === "operation_ref" ||
-              key === "booking_ref" ||
-              key === "service_product_code"
-            ) {
-              return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
+            if (key === "proposal_ref") {
+              return isOpaqueRef(
+                raw,
+                sensitiveTracker,
+                extractProposalRefDynamic,
+              )
+                ? raw
+                : INVALID_FIELD;
+            }
+            if (key === "operation_ref") {
+              return isOpaqueRef(
+                raw,
+                sensitiveTracker,
+                extractOperationRefDynamic,
+              )
+                ? raw
+                : INVALID_FIELD;
+            }
+            if (key === "booking_ref") {
+              return isOpaqueRef(raw, sensitiveTracker, extractOrderIdDynamic)
+                ? raw
+                : INVALID_FIELD;
+            }
+            if (key === "service_product_code") {
+              return typeof raw === "string" &&
+                ALLOWED_SERVICE_PRODUCT_CODES.has(raw)
+                ? raw
+                : INVALID_FIELD;
             }
             if (key === "effect") {
               return raw === "create_booking" ? raw : INVALID_FIELD;
@@ -3235,12 +3423,28 @@ function copyToolResponseData(
                 ? raw
                 : INVALID_FIELD;
             }
-            if (
-              key === "proposal_ref" ||
-              key === "operation_ref" ||
-              key === "booking_ref"
-            ) {
-              return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
+            if (key === "proposal_ref") {
+              return isOpaqueRef(
+                raw,
+                sensitiveTracker,
+                extractProposalRefDynamic,
+              )
+                ? raw
+                : INVALID_FIELD;
+            }
+            if (key === "operation_ref") {
+              return isOpaqueRef(
+                raw,
+                sensitiveTracker,
+                extractOperationRefDynamic,
+              )
+                ? raw
+                : INVALID_FIELD;
+            }
+            if (key === "booking_ref") {
+              return isOpaqueRef(raw, sensitiveTracker, extractOrderIdDynamic)
+                ? raw
+                : INVALID_FIELD;
             }
             if (key === "effect") {
               return raw === "change_booking" ? raw : INVALID_FIELD;
@@ -3315,7 +3519,9 @@ function copyToolResponseData(
               : INVALID_FIELD;
           }
           if (key === "booking_ref") {
-            return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
+            return isOpaqueRef(raw, sensitiveTracker, extractOrderIdDynamic)
+              ? raw
+              : INVALID_FIELD;
           }
           if (key === "status") {
             return typeof raw === "string" &&
@@ -3358,11 +3564,29 @@ function copyToolResponseData(
             }
             if (
               key === "proposal_ref" ||
-              key === "operation_ref" ||
-              key === "booking_ref" ||
               key === "replacement_proposal_ref"
             ) {
-              return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
+              return isOpaqueRef(
+                raw,
+                sensitiveTracker,
+                extractProposalRefDynamic,
+              )
+                ? raw
+                : INVALID_FIELD;
+            }
+            if (key === "operation_ref") {
+              return isOpaqueRef(
+                raw,
+                sensitiveTracker,
+                extractOperationRefDynamic,
+              )
+                ? raw
+                : INVALID_FIELD;
+            }
+            if (key === "booking_ref") {
+              return isOpaqueRef(raw, sensitiveTracker, extractOrderIdDynamic)
+                ? raw
+                : INVALID_FIELD;
             }
             if (key === "effect") {
               return raw === "cancel_booking" ? raw : INVALID_FIELD;
@@ -3374,7 +3598,7 @@ function copyToolResponseData(
               return typeof raw === "boolean" ? raw : INVALID_FIELD;
             }
             if (key === "currency") {
-              return typeof raw === "string" && CURRENCY_CODE_RE.test(raw)
+              return typeof raw === "string" && ALLOWED_CURRENCIES.has(raw)
                 ? raw
                 : INVALID_FIELD;
             }
@@ -3409,7 +3633,9 @@ function copyToolResponseData(
           (key, raw) => {
             if (raw === undefined) return OMIT_FIELD;
             if (key === "booking_ref") {
-              return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
+              return isOpaqueRef(raw, sensitiveTracker, extractOrderIdDynamic)
+                ? raw
+                : INVALID_FIELD;
             }
             if (key === "status") {
               return typeof raw === "string" &&
@@ -3447,11 +3673,17 @@ function copyToolResponseData(
                 ? raw
                 : INVALID_FIELD;
             }
-            if (
-              key === "readback_playback_id" ||
-              key === "proposal_ref"
-            ) {
+            if (key === "readback_playback_id") {
               return isOpaqueRef(raw, sensitiveTracker) ? raw : INVALID_FIELD;
+            }
+            if (key === "proposal_ref") {
+              return isOpaqueRef(
+                raw,
+                sensitiveTracker,
+                extractProposalRefDynamic,
+              )
+                ? raw
+                : INVALID_FIELD;
             }
             if (key === "proposal_version") {
               return isSafePositiveInt(raw) ? raw : INVALID_FIELD;
@@ -3506,7 +3738,10 @@ function copyToolResponseData(
           return copyStringArray(
             raw,
             8,
-            (entry) => typeof entry === "string" && SNAKE_CODE_RE.test(entry),
+            (entry) =>
+              typeof entry === "string" &&
+              ALLOWED_KNOWLEDGE_MISSING_FIELDS.has(entry) &&
+              !sensitiveTracker?.matches(entry),
           );
         }
         return INVALID_FIELD;
