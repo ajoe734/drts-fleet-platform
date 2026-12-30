@@ -1257,7 +1257,7 @@ export class StasisCallController extends EventEmitter {
     let isGone = false;
     // While PBX is asked, the one who has his place can leave it, and another one
     // of whom PBX told only then can take it.
-    for (let asked: CallState | undefined; ; ) {
+    for (;;) {
       const holder = this.calls.get(channelId);
       if (!holder) {
         // PBX told an end first that can be his. When it created him tells whose.
@@ -1270,10 +1270,7 @@ export class StasisCallController extends EventEmitter {
         isGone =
           (await this.whileHeld(caller, () => this.lookUp(caller))) ===
             "gone" || this.isToldToEnd(caller);
-      } else if (
-        holder === asked ||
-        !this.canClaimIdOfLiveCaller(holder, event)
-      ) {
+      } else if (!this.canClaimIdOfLiveCaller(holder, event)) {
         break;
       } else if (
         holder.arrivalSeq > lastArrival &&
@@ -1282,7 +1279,6 @@ export class StasisCallController extends EventEmitter {
         this.markCallLost(holder);
         break;
       } else {
-        asked = holder;
         if (!(await this.replacesLostCaller(holder, caller))) {
           this.emit("call.replay_ignored", { channelId });
           return;
@@ -3847,15 +3843,12 @@ export class StasisCallController extends EventEmitter {
     this.heldChannels.add(refused);
     try {
       await this.beginEvictDestroyedCarrierCall(destroyedCarrierToEvict);
-      if (this.stopped || guard.superseded || this.isIdTaken(refused)) {
+      if (this.stopped || guard.superseded) {
         return;
       }
       this.emit("call.rejected", { channelId, reason });
       await this.trackDrainOperation(() =>
-        this.hangupIfPresent(
-          refused,
-          () => guard.superseded || this.isIdTaken(refused),
-        ),
+        this.hangupIfPresent(refused, () => guard.superseded),
       );
     } finally {
       this.heldChannels.delete(refused);
@@ -5732,12 +5725,10 @@ export class StasisCallController extends EventEmitter {
     });
   }
 
-  /** Whether PBX told an end since he was held that was his own as far as is
-   * known by now. `ended` is what it looked like when that was told. */
+  /** Whether PBX told an end that was his own as far as is known by now. `ended`
+   * is what it looked like when that was told. */
   private isToldToEnd(held: HeldChannel): boolean {
-    return (held.toldEnds ?? []).some(
-      (end) => !end.isToldFirst && !this.isOfAnother(held, end),
-    );
+    return (held.toldEnds ?? []).some((end) => !this.isOfAnother(held, end));
   }
 
   private noteToldEnd(
@@ -6128,7 +6119,7 @@ export class StasisCallController extends EventEmitter {
       }
       await this.hangupIfPresent(
         call.caller,
-        () => call.channelReused === true || this.isIdTaken(call.caller),
+        () => call.channelReused === true,
       );
       await Promise.all([...recordingCleanup, agentCleanup]);
     } finally {
