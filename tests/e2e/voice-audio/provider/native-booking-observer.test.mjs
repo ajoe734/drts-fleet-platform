@@ -7355,8 +7355,29 @@ test("F11 round-7: GoogleGeoProvider.destinationOptions and VoiceDomainToolPorts
               signal: new AbortController().signal,
             },
           );
+          assert.equal(expResult.outcome, "rejected");
           assert.equal(expResult.error_code, "LOCATION_AMBIGUOUS");
-          assert.equal(expResult.error_message.length, 575);
+          assert.equal(expResult.data.proposal_created, false);
+          assert.equal(Object.hasOwn(expResult.data, "proposal_ref"), false);
+          assert.deepEqual(expResult.data.resolve_before_retry, [
+            "pickup",
+            "dropoff",
+          ]);
+          assert.deepEqual(expResult.suggested_next_actions, [
+            "resolve_location",
+          ]);
+          assert.equal(
+            expResult.data.locations.pickup.status,
+            "search_required",
+          );
+          assert.equal(
+            expResult.data.locations.dropoff.status,
+            "search_required",
+          );
+          assert.match(
+            expResult.error_message,
+            /resolve_location.*search_required.*mode=search.*mode=select.*prepare_booking/u,
+          );
           assert.equal(
             voiceToolExecutionResultSchema.safeParse(expResult).success,
             true,
@@ -7686,6 +7707,11 @@ test("F11 round-7: GoogleGeoProvider.destinationOptions and VoiceDomainToolPorts
           assert.equal(sum.counts.connections, 2);
           assert.equal(sum.counts.events, includeExpiredPrepare ? 20 : 18);
           assert.equal(sum.calls.length, includeExpiredPrepare ? 8 : 7);
+          assert.equal(
+            sum.calls.filter((c) => c.outcome === "rejected").length,
+            includeExpiredPrepare ? 1 : 0,
+          );
+          assert.equal(sum.calls.filter((c) => c.role === "judge").length, 1);
         }
       } finally {
         unsubPin();
@@ -16639,6 +16665,2245 @@ test("round13 F4b & F11: closed geo code allowlists reject dynamic echoes while 
     }
   } finally {
     require.extensions[".ts"] = prevTsExt;
+  }
+  assert.equal(
+    projection.createNativeProviderProjection,
+    ORIGINAL_CREATE_PROJECTION,
+  );
+});
+
+test("DEV-FIX-CF26192ED62D2208: formal unusableLocation positive matrix for prepare_booking and prepare_booking_change across all statuses, stops, PICKUP_NOT_SERVICEABLE, and dynamic tokens", async () => {
+  const prevTsExt = require.extensions[".ts"];
+  require.extensions[".ts"] = (module, p) =>
+    module._compile(
+      ts.transpileModule(readFileSync(p, "utf8"), {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.CommonJS,
+          esModuleInterop: true,
+          experimentalDecorators: true,
+        },
+      }).outputText,
+      p,
+    );
+  try {
+    const { VoiceDomainToolPorts } = require(
+      "../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
+    );
+    const { VoiceLocationService } = require(
+      "../../../../apps/api/src/modules/geo/voice-location.service.ts",
+    );
+    const { GoogleGeoProvider } = require(
+      "../../../../apps/api/src/modules/geo/google-geo.provider.ts",
+    );
+    const forbidFetch = async () => {
+      throw new Error("network_forbidden_in_unit_test");
+    };
+    const googleGeo = new GoogleGeoProvider(forbidFetch, {});
+    const multiPoints = googleGeo.destinationOptions(
+      {
+        entrances: [
+          {
+            displayName: { text: "East" },
+            location: { latitude: 25.0478, longitude: 121.517 },
+            tags: ["PREFERRED"],
+          },
+          {
+            displayName: { text: "West" },
+            location: { latitude: 25.0479, longitude: 121.5168 },
+          },
+        ],
+      },
+      "place_pickup_multi",
+    );
+    assert.equal(multiPoints.length, 2);
+
+    const makeFutureIso = (offsetMs = 300_000) =>
+      new Date(Date.now() + offsetMs).toISOString();
+
+    const makeCandidate = (field, idx = 1, extra = {}) => ({
+      candidate_ref: `cand_${field === "pickup" ? "aaaa111" : "bbbb222"}${idx}-${idx.toString(16)}`,
+      candidateId: `cand_${field}_${idx}`,
+      providerCandidateId: `pc_${field}_${idx}`,
+      placeId: `place_${field}_${idx}`,
+      label:
+        field === "pickup"
+          ? `Taipei Main Station Gate ${idx}`
+          : `Taipei 101 Plaza ${idx}`,
+      region: field === "pickup" ? "Zhongzheng Taipei" : "Xinyi Taipei",
+      location_kind: "street_address",
+      verified_features: [],
+      ...extra,
+    });
+
+    const makeTaskRow = (sessionId, field, kind) => {
+      const refSuffix = field === "pickup" ? "11111111-111" : "22222222-222";
+      const locationTaskRef = `loc_${field}_${refSuffix}`;
+      const base = {
+        locationTaskRef,
+        voiceSessionId: sessionId,
+        taskRef: "task_11111111-111",
+        field,
+        resolutionVersion: 2,
+        resolutionState: "candidates",
+        currentClues: [],
+        rejectedCandidateRefs: [],
+        candidates: [],
+        selectedCandidateRef: null,
+        locationRef: null,
+        locationKind: "street_address",
+        resolvedLocation: null,
+        pickupPlan: null,
+        operationalStatus: "not_checked",
+        expiresAt: makeFutureIso(),
+      };
+      if (kind === "missing") return null;
+      if (kind === "select_required") {
+        return {
+          ...base,
+          candidates: [makeCandidate(field, 1)],
+        };
+      }
+      if (kind === "select_required_unserviceable") {
+        return {
+          ...base,
+          candidates: [
+            makeCandidate(field, 1, {
+              curbsideStopAllowed: false,
+            }),
+          ],
+        };
+      }
+      if (kind === "candidate_choice_multi") {
+        return {
+          ...base,
+          candidates: [makeCandidate(field, 1), makeCandidate(field, 2)],
+        };
+      }
+      if (kind === "candidate_choice_points") {
+        return {
+          ...base,
+          candidates: [
+            makeCandidate(field, 1, {
+              placeId: "place_pickup_multi",
+              pickup_point_options: multiPoints,
+            }),
+          ],
+        };
+      }
+      if (kind === "details_required") {
+        return {
+          ...base,
+          resolutionState: "collecting_clues",
+          operationalStatus: "needs_input",
+          pickupPlan: {
+            unresolvedConstraints: ["pickup_point_selection"],
+          },
+          candidates: [makeCandidate(field, 1)],
+        };
+      }
+      if (kind === "details_ineligible") {
+        return {
+          ...base,
+          resolutionState: "candidates",
+          operationalStatus: "ineligible",
+          pickupPlan: {
+            unresolvedConstraints: ["curbside_stopping_prohibited"],
+          },
+          candidates: [makeCandidate(field, 1)],
+        };
+      }
+      if (kind === "caller_confirm") {
+        const cand = makeCandidate(field, 1);
+        return {
+          ...base,
+          candidates: [cand],
+          rejectedCandidateRefs: [`turned_down:${cand.placeId}`],
+        };
+      }
+      if (kind === "caller_confirm_points") {
+        const cand = makeCandidate(field, 1, {
+          placeId: "place_pickup_multi",
+          pickup_point_options: multiPoints,
+        });
+        return {
+          ...base,
+          candidates: [cand],
+          rejectedCandidateRefs: [`turned_down:${cand.placeId}`],
+        };
+      }
+      if (kind === "already_selected") {
+        const cand = makeCandidate(field, 1);
+        const locationRef = `locref_${refSuffix}`;
+        const expiresAt = makeFutureIso(600_000);
+        return {
+          ...base,
+          resolutionVersion: 3,
+          resolutionState: "operationally_validated",
+          operationalStatus: "eligible",
+          candidates: [cand],
+          selectedCandidateRef: cand.candidate_ref,
+          locationRef,
+          expiresAt,
+          resolvedLocation: {
+            locationRef,
+            selectedCandidateId: cand.candidateId,
+            validUntil: expiresAt,
+            address: {
+              address: cand.label,
+              normalizedAddress: cand.label,
+              lat: 25.0478,
+              lng: 121.517,
+            },
+          },
+        };
+      }
+      throw new Error(`unknown task kind: ${kind}`);
+    };
+
+    const makePorts = ({
+      tasksByField,
+      resolvedRefs = new Set(),
+      orderId = "ord_v_7daeadf3-abc",
+      pickupServiceable = true,
+      proposalsCreated = { count: 0 },
+    }) => {
+      const taskMap = new Map();
+      for (const [, row] of Object.entries(tasksByField)) {
+        if (row) taskMap.set(row.locationTaskRef, row);
+      }
+      const repo = {
+        isEnabled: () => true,
+        async findSessionById(id) {
+          return {
+            voiceSessionId: id,
+            callId: `call_${id}`,
+            resourceScopeId: "synthetic-scope",
+            routeProfileVersion: 1,
+            controlOwner: "ai",
+            leaseEpoch: 0,
+            sessionVersion: 1,
+            inputEpoch: 0,
+            dialogState: "active",
+          };
+        },
+        async findResourceScopeById(scopeId) {
+          return {
+            scopeId,
+            brandId: "brand_syn",
+            status: "active",
+          };
+        },
+        async listSessionIntents() {
+          return [
+            {
+              intentId: "intent_1",
+              action: "create_owned_order",
+              boundOrderId: orderId,
+            },
+          ];
+        },
+        async findReceiptByActionKey() {
+          return { status: "succeeded", orderId };
+        },
+        async listCallResourceLinks() {
+          return [];
+        },
+        async listActiveIdentityGrants() {
+          return [];
+        },
+        async findOrdersInSessionScope(_sid, orderIds) {
+          return new Set(orderIds);
+        },
+        async findLocationTaskByRef(ref) {
+          return taskMap.get(ref) ?? null;
+        },
+        async upsertLocationTask(input) {
+          const existing = taskMap.get(input.locationTaskRef);
+          const row = {
+            ...existing,
+            ...input,
+            resolutionVersion: existing ? existing.resolutionVersion + 1 : 1,
+          };
+          taskMap.set(row.locationTaskRef, row);
+          return row;
+        },
+        async findResolvedLocationByRef(_sid, ref) {
+          if (!resolvedRefs.has(ref)) return null;
+          return {
+            locationRef: ref,
+            selectedCandidateId: "cand_valid",
+            validUntil: makeFutureIso(600_000),
+            address: {
+              address: "Taipei Main Station",
+              normalizedAddress: "Taipei Main Station",
+              lat: 25.0478,
+              lng: 121.517,
+            },
+          };
+        },
+        async createProposal() {
+          proposalsCreated.count += 1;
+          throw new Error("proposal_must_not_be_created");
+        },
+        async withTransaction(fn) {
+          return fn({
+            async query(sql, params) {
+              if (
+                sql.includes("SELECT location_task_ref FROM voice.location_task")
+              ) {
+                const row = tasksByField[params[1]];
+                return {
+                  rows: row ? [{ location_task_ref: row.locationTaskRef }] : [],
+                };
+              }
+              return { rows: [] };
+            },
+          });
+        },
+      };
+      const geo = new VoiceLocationService({
+        health: () => ({
+          status: "healthy",
+          failClosed: false,
+          mode: "external",
+        }),
+        async search() {
+          return { provider: "google_maps", degraded: false, candidates: [] };
+        },
+        async resolve({
+          candidateId,
+          placeId,
+          providerCandidateId,
+          addressText,
+        }) {
+          if (!pickupServiceable) {
+            return {
+              provider: "google_maps",
+              resolvedAt: new Date(sessionTimeMs).toISOString(),
+              address: {
+                candidateId,
+                placeId,
+                providerCandidateId,
+                address: addressText,
+                normalizedAddress: addressText,
+                lat: 25.0478,
+                lng: 121.517,
+                coordinateSource: "provider_candidate",
+                geocodeConfidence: "approximate",
+                provider: "google_maps",
+                serviceable: false,
+                metadata: { curbsideStopAllowed: false },
+              },
+            };
+          }
+          return {
+            provider: "google_maps",
+            resolvedAt: new Date(sessionTimeMs).toISOString(),
+            address: {
+              candidateId,
+              placeId,
+              providerCandidateId,
+              address: addressText,
+              normalizedAddress: addressText,
+              lat: 25.0478,
+              lng: 121.517,
+              coordinateSource: "provider_candidate",
+              geocodeConfidence: "exact",
+              provider: "google_maps",
+            },
+          };
+        },
+      });
+      return new VoiceDomainToolPorts(
+        null,
+        undefined,
+        undefined,
+        { repository: repo },
+        undefined,
+        undefined,
+        {
+          locationService: geo,
+          ownedMobility: {
+            async getOrderForRead(id) {
+              if (id !== orderId) return null;
+              return {
+                orderId: id,
+                status: "confirmed",
+                aggregateVersion: 1,
+                reservationHoldStatus: null,
+              };
+            },
+          },
+        },
+      );
+    };
+
+    const scenarios = [
+      {
+        label: "book_search_both",
+        tool: "prepare_booking",
+        pickup: "missing",
+        dropoff: "missing",
+        args: {
+          pickup_location_ref: "locref_expired_p",
+          dropoff_location_ref: "locref_expired_d",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+        expectedStatuses: {
+          pickup: "search_required",
+          dropoff: "search_required",
+        },
+        expectedResolve: ["pickup", "dropoff"],
+        expectedNext: ["resolve_location"],
+      },
+      {
+        label: "book_pickup_select_only",
+        tool: "prepare_booking",
+        pickup: "select_required",
+        dropoff: "valid",
+        args: {
+          pickup_location_ref: "locref_expired_p",
+          dropoff_location_ref: "locref_valid_d",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+        expectedStatuses: { pickup: "select_required" },
+        expectedResolve: ["pickup"],
+        expectedNext: ["resolve_location"],
+      },
+      {
+        label: "book_dropoff_multi_cand_only",
+        tool: "prepare_booking",
+        pickup: "valid",
+        dropoff: "candidate_choice_multi",
+        args: {
+          pickup_location_ref: "locref_valid_p",
+          dropoff_location_ref: "locref_expired_d",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+        expectedStatuses: { dropoff: "candidate_choice_required" },
+        expectedResolve: ["dropoff"],
+        expectedNext: ["resolve_location"],
+      },
+      {
+        label: "book_pickup_multi_points_dropoff_details",
+        tool: "prepare_booking",
+        pickup: "candidate_choice_points",
+        dropoff: "details_required",
+        args: {
+          pickup_location_ref: "locref_expired_p",
+          dropoff_location_ref: "locref_expired_d",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+        expectedStatuses: {
+          pickup: "candidate_choice_required",
+          dropoff: "details_required",
+        },
+        expectedResolve: ["pickup", "dropoff"],
+        expectedNext: ["resolve_location"],
+      },
+      {
+        label: "book_caller_confirm_and_already_selected",
+        tool: "prepare_booking",
+        pickup: "caller_confirm",
+        dropoff: "already_selected",
+        args: {
+          pickup_location_ref: "locref_expired_p",
+          dropoff_location_ref: "locref_expired_d",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+        expectedStatuses: {
+          pickup: "caller_confirmation_required",
+          dropoff: "already_selected",
+        },
+        expectedResolve: ["pickup"],
+        expectedNext: ["resolve_location"],
+      },
+      {
+        label: "book_caller_confirm_points",
+        tool: "prepare_booking",
+        pickup: "caller_confirm_points",
+        dropoff: "valid",
+        args: {
+          pickup_location_ref: "locref_expired_p",
+          dropoff_location_ref: "locref_valid_d",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+        expectedStatuses: { pickup: "caller_confirmation_required" },
+        expectedResolve: ["pickup"],
+        expectedNext: ["resolve_location"],
+      },
+      {
+        label: "book_all_already_selected",
+        tool: "prepare_booking",
+        pickup: "already_selected",
+        dropoff: "already_selected",
+        args: {
+          pickup_location_ref: "locref_expired_p",
+          dropoff_location_ref: "locref_expired_d",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+        expectedStatuses: {
+          pickup: "already_selected",
+          dropoff: "already_selected",
+        },
+        expectedResolve: [],
+        expectedNext: ["prepare_booking"],
+      },
+      {
+        label: "book_details_ineligible_with_spoken_tokens",
+        tool: "prepare_booking",
+        pickup: "details_ineligible",
+        dropoff: "valid",
+        spokenTokens:
+          "pickup dropoff resolve_location prepare_booking prepare_booking_change loc locref cand 好 不要",
+        args: {
+          pickup_location_ref: "locref_expired_p",
+          dropoff_location_ref: "locref_valid_d",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+        expectedStatuses: { pickup: "details_required" },
+        expectedResolve: ["pickup"],
+        expectedNext: ["resolve_location"],
+      },
+      {
+        label: "change_search_both",
+        tool: "prepare_booking_change",
+        pickup: "missing",
+        dropoff: "missing",
+        args: {
+          booking_ref: "ord_v_7daeadf3-abc",
+          changes: {
+            pickup_location_ref: "locref_expired_p",
+            dropoff_location_ref: "locref_expired_d",
+          },
+        },
+        expectedStatuses: {
+          pickup: "search_required",
+          dropoff: "search_required",
+        },
+        expectedResolve: ["pickup", "dropoff"],
+        expectedNext: ["resolve_location"],
+      },
+      {
+        label: "change_pickup_points_dropoff_already_selected",
+        tool: "prepare_booking_change",
+        pickup: "candidate_choice_points",
+        dropoff: "already_selected",
+        args: {
+          booking_ref: "ord_v_7daeadf3-abc",
+          changes: {
+            pickup_location_ref: "locref_expired_p",
+            dropoff_location_ref: "locref_expired_d",
+          },
+        },
+        expectedStatuses: {
+          pickup: "candidate_choice_required",
+          dropoff: "already_selected",
+        },
+        expectedResolve: ["pickup"],
+        expectedNext: ["resolve_location"],
+      },
+      {
+        label: "change_dropoff_caller_confirm_only",
+        tool: "prepare_booking_change",
+        pickup: "valid",
+        dropoff: "caller_confirm",
+        args: {
+          booking_ref: "ord_v_7daeadf3-abc",
+          changes: {
+            dropoff_location_ref: "locref_expired_d",
+          },
+        },
+        expectedStatuses: { dropoff: "caller_confirmation_required" },
+        expectedResolve: ["dropoff"],
+        expectedNext: ["resolve_location"],
+      },
+      {
+        label: "change_all_already_selected_with_spoken_tokens",
+        tool: "prepare_booking_change",
+        pickup: "already_selected",
+        dropoff: "already_selected",
+        spokenTokens:
+          "pickup dropoff resolve_location prepare_booking prepare_booking_change loc locref cand 好 不要",
+        args: {
+          booking_ref: "ord_v_7daeadf3-abc",
+          changes: {
+            pickup_location_ref: "locref_expired_p",
+            dropoff_location_ref: "locref_expired_d",
+          },
+        },
+        expectedStatuses: {
+          pickup: "already_selected",
+          dropoff: "already_selected",
+        },
+        expectedResolve: [],
+        expectedNext: ["prepare_booking_change"],
+      },
+      {
+        label: "change_pickup_select_required_only",
+        tool: "prepare_booking_change",
+        pickup: "select_required",
+        dropoff: "valid",
+        args: {
+          booking_ref: "ord_v_7daeadf3-abc",
+          changes: {
+            pickup_location_ref: "locref_expired_p",
+          },
+        },
+        expectedStatuses: { pickup: "select_required" },
+        expectedResolve: ["pickup"],
+        expectedNext: ["resolve_location"],
+      },
+      {
+        label: "change_pickup_details_required_only",
+        tool: "prepare_booking_change",
+        pickup: "details_required",
+        dropoff: "valid",
+        args: {
+          booking_ref: "ord_v_7daeadf3-abc",
+          changes: {
+            pickup_location_ref: "locref_expired_p",
+          },
+        },
+        expectedStatuses: { pickup: "details_required" },
+        expectedResolve: ["pickup"],
+        expectedNext: ["resolve_location"],
+      },
+      {
+        label: "book_pickup_not_serviceable_recovery",
+        tool: "prepare_booking",
+        pickup: "select_required_unserviceable",
+        dropoff: "valid",
+        useCandidateRefAsPickup: true,
+        expectedErrorCode: "PICKUP_NOT_SERVICEABLE",
+        args: {
+          pickup_location_ref: "WILL_BE_SET",
+          dropoff_location_ref: "locref_valid_d",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+        expectedStatuses: { pickup: "details_required" },
+        expectedResolve: ["pickup"],
+        expectedNext: ["resolve_location"],
+      },
+    ];
+
+    for (const decision of ["confirm", "reject"]) {
+      for (const sc of scenarios) {
+        const sessionId = `test-session-f20-pos-${sc.label}-${decision}`;
+        const requestId = "6ec71ea7-ca2f-4bce-9127-e5f155151143";
+        const proposalRef = `prop_f20_${decision}`;
+        const confirmation = `conf_f20_${decision}`;
+        const source = `utt_f20_${decision}`;
+        const judgePrompt = `Synthetic judge for ${proposalRef}`;
+        const sockets = [];
+        const proposals = [];
+        const proposalsCreated = { count: 0 };
+        let mainToolSchemaSha256;
+        const unsubPin = transport.subscribeNativeProviderObservation(
+          () => {},
+          (s) => {
+            if (
+              s.instructions_kind === "main_dialogue" &&
+              sockets.length === 1 &&
+              !mainToolSchemaSha256
+            ) {
+              mainToolSchemaSha256 = s.tool_schema_sha256;
+            }
+          },
+        );
+        const resolvedRefs = new Set();
+        const tasksByField = {};
+        if (sc.pickup === "valid") resolvedRefs.add("locref_valid_p");
+        else tasksByField.pickup = makeTaskRow(sessionId, "pickup", sc.pickup);
+        if (sc.dropoff === "valid") resolvedRefs.add("locref_valid_d");
+        else
+          tasksByField.dropoff = makeTaskRow(sessionId, "dropoff", sc.dropoff);
+        const callArgs = structuredClone(sc.args);
+        if (sc.useCandidateRefAsPickup) {
+          callArgs.pickup_location_ref =
+            tasksByField.pickup.candidates[0].candidate_ref;
+        }
+        const ports = makePorts({
+          tasksByField,
+          resolvedRefs,
+          pickupServiceable: sc.pickupServiceable ?? true,
+          proposalsCreated,
+        });
+        const obs = createNativeBookingObserver({
+          projection,
+          transport,
+          nowMs: () => sessionTimeMs,
+        });
+        const rawFactory = transport.createHostedNativeVoiceTransportFactory(
+          target,
+          {
+            expiresAt: Date.now() + 60_000,
+            signal: new AbortController().signal,
+            allowsTarget: () => true,
+          },
+          makeSocketClass(sockets),
+          async () => "us-central1",
+        );
+        const call = new GeminiLiveDuplexSession(
+          obs.wrapTransportFactory(rawFactory),
+          {
+            url: transport.hostedNativeVoiceEndpoint(target),
+            voice: "Aoede",
+            headers: { Authorization: "Bearer synthetic" },
+            model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
+            now: fixedNow,
+          },
+        );
+        call.onEvent((e) => {
+          if (e.kind === "tool_proposal") proposals.push(e);
+        });
+        const waitForNewSocket = async (beforeCount) => {
+          const deadline = Date.now() + 2000;
+          while (sockets.length === beforeCount && Date.now() < deadline) {
+            await sleep(1);
+          }
+          return sockets.at(-1);
+        };
+        try {
+          const conn = call.connect();
+          const parent = await waitForNewSocket(0);
+          parent.open();
+          await next();
+          parent.frame({ setupComplete: {} });
+          await next();
+          await conn;
+
+          if (sc.spokenTokens) {
+            parent.frame({
+              serverContent: {
+                inputTranscription: { text: sc.spokenTokens, finished: true },
+              },
+            });
+            await next();
+          }
+
+          const recWireId = "f20-recovery-0";
+          parent.frame({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: recWireId,
+                  name: sc.tool,
+                  args: callArgs,
+                },
+              ],
+            },
+          });
+          await next();
+          const recProposal = proposals.find(
+            (e) => e.callId === `1:${recWireId}`,
+          );
+          const recCtx = makeContext({
+            sessionId,
+            callId: recProposal.callId,
+            source,
+          });
+          const recResult = await ports.executeToolCall(recProposal.proposal, {
+            claims: {
+              voiceSessionId: sessionId,
+              resourceScopeId: "synthetic-scope",
+              routeProfileVersion: 1,
+              servicePrincipalId: "sp-1",
+              leaseEpoch: 0,
+            },
+            trustedContext: recCtx,
+            authorizedOrderIds: ["ord_v_7daeadf3-abc"],
+            signal: new AbortController().signal,
+          });
+          assert.equal(
+            recResult.outcome,
+            "rejected",
+            `${sc.label}_${decision} outcome`,
+          );
+          assert.equal(
+            recResult.error_code,
+            sc.expectedErrorCode ?? "LOCATION_AMBIGUOUS",
+            `${sc.label}_${decision} error_code`,
+          );
+          assert.equal(
+            recResult.data.proposal_created,
+            false,
+            `${sc.label}_${decision} proposal_created`,
+          );
+          assert.equal(
+            Object.hasOwn(recResult.data, "proposal_ref"),
+            false,
+            `${sc.label}_${decision} no proposal_ref`,
+          );
+          assert.equal(
+            proposalsCreated.count,
+            0,
+            `${sc.label}_${decision} repo proposals`,
+          );
+          assert.deepEqual(
+            recResult.data.resolve_before_retry,
+            sc.expectedResolve,
+            `${sc.label}_${decision} resolve_before_retry`,
+          );
+          assert.deepEqual(
+            recResult.suggested_next_actions,
+            sc.expectedNext,
+            `${sc.label}_${decision} suggested_next_actions`,
+          );
+          assert.deepEqual(
+            Object.fromEntries(
+              Object.entries(recResult.data.locations).map(([k, v]) => [
+                k,
+                v.status,
+              ]),
+            ),
+            sc.expectedStatuses,
+            `${sc.label}_${decision} locations statuses`,
+          );
+          assert.equal(
+            voiceToolExecutionResultSchema.safeParse(recResult).success,
+            true,
+            `${sc.label}_${decision} schema`,
+          );
+          if (sc.expectedResolve.length === 0) {
+            assert.equal(
+              recResult.error_message.includes("mode=select"),
+              false,
+              `${sc.label}_${decision} omits mode=select when all selected`,
+            );
+            assert.equal(
+              recResult.error_message.includes("already_selected"),
+              true,
+              `${sc.label}_${decision} mentions already_selected`,
+            );
+          }
+          call.submitToolResult(recProposal.callId, recResult);
+          await next();
+          const mainExchanges = [
+            {
+              kind: "tool_execution",
+              session_id: sessionId,
+              name: sc.tool,
+              statusCode: 200,
+              requestIdHash: h("http-f20-rec-0"),
+              context: recCtx,
+              data: structuredClone(recResult),
+            },
+          ];
+
+          for (const [i, name] of [
+            "prepare_booking",
+            "present_confirmation",
+          ].entries()) {
+            const wireId = `f20-main-${i}`;
+            parent.frame({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: wireId,
+                    name,
+                    args:
+                      name === "present_confirmation"
+                        ? { proposal_ref: proposalRef }
+                        : {
+                            pickup_location_ref: "locref_valid_p",
+                            dropoff_location_ref: "locref_valid_d",
+                            timing: { mode: "on_demand" },
+                            passenger_count: 1,
+                          },
+                  },
+                ],
+              },
+            });
+            await next();
+            const main = proposals.find((e) => e.callId === `1:${wireId}`);
+            const result = {
+              tool: name,
+              outcome: "ok",
+              data: {
+                proposal_ref: proposalRef,
+                authoritative_readback: "synthetic audio",
+                readback_summary: "synthetic summary",
+              },
+              correlation_ref: `exec_${main.callId}`,
+            };
+            call.submitToolResult(main.callId, projectMainResult(name, result));
+            await next();
+            mainExchanges.push({
+              kind: "tool_execution",
+              session_id: sessionId,
+              name,
+              statusCode: 200,
+              requestIdHash: h(`http-f20-main-${i}`),
+              context: makeContext({ sessionId, callId: main.callId, source }),
+              data: result,
+            });
+          }
+
+          const beforeChild = sockets.length;
+          call.requestConfirmationDecision(
+            {
+              requestId,
+              audio: new Uint8Array(160).fill(255),
+              instructions: judgePrompt,
+            },
+            new AbortController().signal,
+          );
+          const child = await waitForNewSocket(beforeChild);
+          child.open();
+          await next();
+          child.frame({ setupComplete: {} });
+          await next();
+          child.frame({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: `wire-f20-${decision}`,
+                  name: "respond_to_confirmation",
+                  args: { proposal_ref: proposalRef, decision },
+                },
+              ],
+            },
+          });
+          await next();
+          const p = proposals.find(
+            (e) => e.confirmationRequestId === requestId,
+          );
+          const appId = `confirmation_${requestId}`;
+          const confResult = {
+            tool: "respond_to_confirmation",
+            outcome: "ok",
+            data: { decision_status: decision },
+            correlation_ref: `exec_${appId}`,
+          };
+          call.submitToolResult(p.callId, confResult, false);
+          await next();
+          parent.close();
+          await next();
+
+          const utterance = {
+            requestId,
+            providerCallId: appId,
+            providerResponseId: p.responseId,
+            providerItemId: p.itemId,
+            sourceUtteranceRef: source,
+            callerLegId: sessionId,
+            confirmationId: confirmation,
+            startedAfterPlaybackSeq: 3,
+            playbackGeneration: 2,
+            echoFiltered: true,
+          };
+          const exchange = {
+            kind: "tool_execution",
+            session_id: sessionId,
+            name: confResult.tool,
+            statusCode: 200,
+            requestIdHash: h("http-f20-conf"),
+            context: makeContext({
+              sessionId,
+              callId: appId,
+              responseId:
+                decision === "confirm" ? utterance.providerResponseId : undefined,
+              utterance: decision === "confirm" ? utterance : undefined,
+              source,
+            }),
+            decision,
+            data: structuredClone(confResult),
+          };
+          const readback = {
+            kind: "confirmation_readback",
+            session_id: sessionId,
+            confirmation_id: confirmation,
+            statusCode: 200,
+            requestIdHash: h("rb-f20"),
+            data: { armed: true, playback_sequence: 3, playback_generation: 2 },
+          };
+          const allToolExchanges = [...mainExchanges, exchange];
+          const allExchanges = [...mainExchanges, readback, exchange];
+          assert.equal(obs.stats().failures, 0, `${sc.label}_${decision} failures`);
+          const sum = await obs.judge({
+            approved: makeApproved(mainToolSchemaSha256),
+            buildInstructions: buildMainDialogueSystemInstructions,
+            voiceSessionId: sessionId,
+            observeApi: async () => ({
+              api: {
+                sha: {
+                  sha_mismatch_detected: false,
+                  last_observed_api_sha: CANDIDATE_SHA,
+                },
+                admissions: [
+                  {
+                    kind: "pbx_admission",
+                    status_code: 200,
+                    admitted_session_sha256: h(sessionId),
+                  },
+                ],
+                requests: allToolExchanges.map(() => 1),
+                executions: allToolExchanges.map((ex) =>
+                  makeExecution({ sessionId, exchange: ex }),
+                ),
+              },
+              exchanges: allExchanges,
+            }),
+            observeReadback: async () => ({
+              judgePromptSha256: h(judgePrompt),
+              armed: {
+                session: sessionId,
+                callerLegId: sessionId,
+                proposalRef,
+                confirmation,
+                requestId,
+                sourceUtteranceRef: source,
+                generation: 2,
+                sequence: 3,
+                ack: { ...readback, data: { ...readback.data } },
+              },
+              judgment: { ...utterance, decision, confirmationId: confirmation },
+            }),
+            observeSlot: async () => ({
+              voice_session_id: sessionId,
+              proposal_ref: proposalRef,
+              confirmation_id: confirmation,
+              playback_generation: 2,
+              armed_after_playback_seq: "3",
+              decision,
+              state: decision === "confirm" ? "consumed" : "invalidated",
+              receipt_status: decision === "confirm" ? "succeeded" : null,
+              order_id: decision === "confirm" ? "order-f20" : null,
+            }),
+          });
+          assert.equal(sum.counts.connections, 2);
+          assert.equal(sum.counts.events, 12);
+          assert.equal(sum.calls.length, 4);
+          assert.equal(
+            sum.calls.filter((c) => c.outcome === "rejected").length,
+            1,
+          );
+          assert.equal(sum.calls.filter((c) => c.role === "judge").length, 1);
+        } finally {
+          unsubPin();
+          call.terminate();
+          obs.dispose();
+        }
+      }
+    }
+  } finally {
+    require.extensions[".ts"] = prevTsExt;
+  }
+  assert.equal(
+    projection.createNativeProviderProjection,
+    ORIGINAL_CREATE_PROJECTION,
+  );
+});
+
+test("DEV-FIX-CF26192ED62D2208: unusableLocation rejects missing fields, legacy/tampered guidance, unknown keys, cross-call, and sensitive leaks with 0 bytes retained", async () => {
+  const buildGuidance = (tool, locations, resolveBeforeRetry) => {
+    const steps = Object.values(locations);
+    const hasStatus = (s) => steps.some((step) => step.status === s);
+    return [
+      "location_ref 無效或已過期。這次未產生提案，不可用原參數重試、捏造或沿用 proposal_ref，也不可呼叫 present_confirmation。",
+      resolveBeforeRetry.length > 0 &&
+        `下一步對 ${resolveBeforeRetry.join("、")} 逐一呼叫 resolve_location。照 data.locations 各自的 next_call.args 傳送，只補 fill 列出的欄位。沒有 fill 就直接執行，不要重問。`,
+      hasStatus("search_required") &&
+        "search_required 請用來電者已說的地點填入 description，先用 mode=search 重新查詢。",
+      hasStatus("candidate_choice_required") &&
+        "candidate_choice_required 請先問清楚候選地點或接送點，不要自行挑選。",
+      hasStatus("details_required") &&
+        "details_required 請先問缺少的線索，再用 mode=refine 更新。",
+      hasStatus("caller_confirmation_required") &&
+        "caller_confirmation_required 表示來電者曾否決此地，須先取得明確肯定才能選取，否則依回答用 mode=refine 修正。",
+      resolveBeforeRetry.length > 0 &&
+        "候選明確後用 mode=select，帶入最新的 candidate_ref、location_task_ref，並將 resolution_version 填入 expected_resolution_version。只用選取成功回傳的 data.location_ref。",
+      hasStatus("already_selected") &&
+        "already_selected 只用該地點在本次回應中的 location_ref。",
+      `取得所需的有效 location_ref 後才重試 ${tool}。只有成功回傳 proposal_ref 並指示確認時，才能用該值呼叫 present_confirmation。`,
+    ]
+      .filter(Boolean)
+      .join("");
+  };
+
+  const makeSearchPayload = (tool, corr) => {
+    const locations = {
+      pickup: {
+        status: "search_required",
+        next_call: {
+          name: "resolve_location",
+          args: { field: "pickup", mode: "search" },
+        },
+        fill: ["description"],
+      },
+      dropoff: {
+        status: "search_required",
+        next_call: {
+          name: "resolve_location",
+          args: { field: "dropoff", mode: "search" },
+        },
+        fill: ["description"],
+      },
+    };
+    const resolve_before_retry = ["pickup", "dropoff"];
+    return {
+      tool,
+      outcome: "rejected",
+      error_code: "LOCATION_AMBIGUOUS",
+      error_message: buildGuidance(tool, locations, resolve_before_retry),
+      data: { proposal_created: false, resolve_before_retry, locations },
+      suggested_next_actions: ["resolve_location"],
+      correlation_ref: corr,
+    };
+  };
+
+  const makeSelectStep = (field, override = {}) => ({
+    status: "select_required",
+    label: "Taipei Main Station",
+    next_call: {
+      name: "resolve_location",
+      args: {
+        field,
+        mode: "select",
+        location_task_ref: `loc_${field}_11111111-111`,
+        expected_resolution_version: 2,
+        candidate_ref: "cand_aaaa1111-1",
+      },
+    },
+    ...override,
+  });
+
+  const makeAlreadySelectedStep = (field, override = {}) => ({
+    status: "already_selected",
+    location_task_ref: `loc_${field}_11111111-111`,
+    resolution_version: 3,
+    location_ref: "locref_11111111-111",
+    expires_at: "2026-12-30T12:00:00.000Z",
+    ...override,
+  });
+
+  const legacyBase = (tool) =>
+    tool === "prepare_booking"
+      ? "Pickup or dropoff location_ref is invalid or expired. Call resolve_location with mode=select to obtain a valid location_ref, then retry."
+      : "Updated pickup or dropoff location_ref is invalid or expired. Call resolve_location with mode=select to obtain a valid location_ref, then retry.";
+  const legacySuffix =
+    " Follow data.locations for each stop: send next_call.args as given, adding only what fill lists, or reuse its location_ref. Do not ask the caller to repeat a location they already gave. Ask only when status is candidate_choice_required, details_required or caller_confirmation_required. The last one means the caller turned this place down earlier in the call: select it only after they say it is right, otherwise refine with their answer.";
+
+  const wireNegatives = [
+    // Missing fields (缺件)
+    ["missing_proposal_created", (p) => delete p.data.proposal_created],
+    ["missing_resolve_before_retry", (p) => delete p.data.resolve_before_retry],
+    ["missing_locations", (p) => delete p.data.locations],
+    ["missing_error_message", (p) => delete p.error_message],
+    ["missing_suggested_next_actions", (p) => delete p.suggested_next_actions],
+    [
+      "search_missing_fill",
+      (p) => {
+        delete p.data.locations.pickup.fill;
+      },
+    ],
+    [
+      "search_missing_next_call",
+      (p) => {
+        delete p.data.locations.pickup.next_call;
+      },
+    ],
+    [
+      "already_selected_missing_location_ref",
+      (p) => {
+        const locations = {
+          pickup: makeAlreadySelectedStep("pickup"),
+        };
+        delete locations.pickup.location_ref;
+        p.data = { proposal_created: false, resolve_before_retry: [], locations };
+        p.suggested_next_actions = [p.tool];
+        p.error_message = buildGuidance(p.tool, locations, []);
+      },
+    ],
+    [
+      "already_selected_null_expires_at",
+      (p) => {
+        const locations = {
+          pickup: makeAlreadySelectedStep("pickup", { expires_at: null }),
+        };
+        p.data = { proposal_created: false, resolve_before_retry: [], locations };
+        p.suggested_next_actions = [p.tool];
+        p.error_message = buildGuidance(p.tool, locations, []);
+      },
+    ],
+    [
+      "details_missing_operational_status",
+      (p) => {
+        const locations = {
+          pickup: {
+            status: "details_required",
+            unresolved_constraints: [],
+            next_call: {
+              name: "resolve_location",
+              args: {
+                field: "pickup",
+                mode: "refine",
+                location_task_ref: "loc_pickup_11111111-111",
+                expected_resolution_version: 2,
+              },
+            },
+            fill: ["description", "clue_updates"],
+          },
+        };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    [
+      "details_missing_unresolved_constraints",
+      (p) => {
+        const locations = {
+          pickup: {
+            status: "details_required",
+            operational_status: "needs_input",
+            next_call: {
+              name: "resolve_location",
+              args: {
+                field: "pickup",
+                mode: "refine",
+                location_task_ref: "loc_pickup_11111111-111",
+                expected_resolution_version: 2,
+              },
+            },
+            fill: ["description", "clue_updates"],
+          },
+        };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    [
+      "select_missing_label",
+      (p) => {
+        const step = makeSelectStep("pickup");
+        delete step.label;
+        const locations = { pickup: step };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    [
+      "select_missing_candidate_ref",
+      (p) => {
+        const step = makeSelectStep("pickup");
+        delete step.next_call.args.candidate_ref;
+        const locations = { pickup: step };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    [
+      "candidate_choice_single_candidate",
+      (p) => {
+        const locations = {
+          pickup: {
+            status: "candidate_choice_required",
+            candidates: [
+              {
+                candidate_ref: "cand_aaaa1111-1",
+                label: "Station A",
+                region: "Taipei",
+              },
+            ],
+            next_call: {
+              name: "resolve_location",
+              args: {
+                field: "pickup",
+                mode: "select",
+                location_task_ref: "loc_pickup_11111111-111",
+                expected_resolution_version: 2,
+              },
+            },
+            fill: ["candidate_ref"],
+          },
+        };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    [
+      "candidate_choice_single_pickup_point",
+      (p) => {
+        const locations = {
+          pickup: {
+            status: "candidate_choice_required",
+            label: "Station A",
+            pickup_point_options: [
+              {
+                pickup_point_ref: "pp_google:place1:entrance:0",
+                label: "East",
+              },
+            ],
+            next_call: {
+              name: "resolve_location",
+              args: {
+                field: "pickup",
+                mode: "select",
+                location_task_ref: "loc_pickup_11111111-111",
+                expected_resolution_version: 2,
+                candidate_ref: "cand_aaaa1111-1",
+              },
+            },
+            fill: ["pickup_point_ref"],
+          },
+        };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    [
+      "caller_confirm_missing_turned_down_earlier",
+      (p) => {
+        const locations = {
+          pickup: {
+            status: "caller_confirmation_required",
+            candidates: [
+              {
+                candidate_ref: "cand_aaaa1111-1",
+                label: "Station A",
+                region: "Taipei",
+              },
+            ],
+            next_call: {
+              name: "resolve_location",
+              args: {
+                field: "pickup",
+                mode: "select",
+                location_task_ref: "loc_pickup_11111111-111",
+                expected_resolution_version: 2,
+              },
+            },
+            fill: ["candidate_ref"],
+          },
+        };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    // Legacy & tampered guidance / fields (竄改 & 未知欄位)
+    [
+      "legacy_575_with_locations",
+      (p) => {
+        p.error_message = `${legacyBase(p.tool)}${legacySuffix}`;
+      },
+    ],
+    [
+      "legacy_base_empty_data",
+      (p) => {
+        p.error_message = legacyBase(p.tool);
+        p.data = {};
+      },
+    ],
+    [
+      "arbitrary_494_char_string",
+      (p) => {
+        p.error_message = "x".repeat(494);
+      },
+    ],
+    [
+      "guidance_extra_status_clause",
+      (p) => {
+        p.error_message = buildGuidance(
+          p.tool,
+          {
+            ...p.data.locations,
+            extra: { status: "details_required" },
+          },
+          p.data.resolve_before_retry,
+        );
+      },
+    ],
+    [
+      "guidance_wrong_tool",
+      (p) => {
+        const other =
+          p.tool === "prepare_booking"
+            ? "prepare_booking_change"
+            : "prepare_booking";
+        p.error_message = buildGuidance(
+          other,
+          p.data.locations,
+          p.data.resolve_before_retry,
+        );
+      },
+    ],
+    [
+      "guidance_wrong_stop_list",
+      (p) => {
+        p.error_message = buildGuidance(p.tool, p.data.locations, ["dropoff"]);
+      },
+    ],
+    [
+      "proposal_created_true",
+      (p) => {
+        p.data.proposal_created = true;
+      },
+    ],
+    [
+      "resolve_before_retry_reversed",
+      (p) => {
+        p.data.resolve_before_retry = ["dropoff", "pickup"];
+      },
+    ],
+    [
+      "resolve_before_retry_empty_when_search_required",
+      (p) => {
+        p.data.resolve_before_retry = [];
+      },
+    ],
+    [
+      "resolve_before_retry_nonempty_when_already_selected",
+      (p) => {
+        const locations = { pickup: makeAlreadySelectedStep("pickup") };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.suggested_next_actions = ["resolve_location"];
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    [
+      "locations_reversed_key_order",
+      (p) => {
+        const { pickup, dropoff } = p.data.locations;
+        p.data.locations = { dropoff, pickup };
+      },
+    ],
+    [
+      "suggested_next_present_confirmation",
+      (p) => {
+        p.suggested_next_actions = ["present_confirmation"];
+      },
+    ],
+    [
+      "suggested_next_tool_when_unresolved",
+      (p) => {
+        p.suggested_next_actions = [p.tool];
+      },
+    ],
+    [
+      "suggested_next_resolve_when_all_selected",
+      (p) => {
+        const locations = { pickup: makeAlreadySelectedStep("pickup") };
+        p.data = { proposal_created: false, resolve_before_retry: [], locations };
+        p.suggested_next_actions = ["resolve_location"];
+        p.error_message = buildGuidance(p.tool, locations, []);
+      },
+    ],
+    [
+      "suggested_next_wrong_tool_when_all_selected",
+      (p) => {
+        const locations = { pickup: makeAlreadySelectedStep("pickup") };
+        p.data = { proposal_created: false, resolve_before_retry: [], locations };
+        p.suggested_next_actions = [
+          p.tool === "prepare_booking"
+            ? "prepare_booking_change"
+            : "prepare_booking",
+        ];
+        p.error_message = buildGuidance(p.tool, locations, []);
+      },
+    ],
+    [
+      "extra_proposal_ref_in_data",
+      (p) => {
+        p.data.proposal_ref = "prop_invented";
+      },
+    ],
+    [
+      "extra_unknown_key_in_data",
+      (p) => {
+        p.data.extra = "nope";
+      },
+    ],
+    [
+      "extra_raw_transcript_in_data",
+      (p, spoken) => {
+        p.data.rawTranscript = spoken;
+      },
+    ],
+    [
+      "extra_via_in_locations",
+      (p) => {
+        p.data.locations.via = p.data.locations.pickup;
+      },
+    ],
+    [
+      "extra_fill_on_select_required",
+      (p) => {
+        const locations = {
+          pickup: makeSelectStep("pickup", { fill: [] }),
+        };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    [
+      "wrong_next_call_field",
+      (p) => {
+        p.data.locations.pickup.next_call.args.field = "dropoff";
+      },
+    ],
+    [
+      "wrong_next_call_mode_on_select_required",
+      (p) => {
+        const step = makeSelectStep("pickup");
+        step.next_call.args.mode = "search";
+        const locations = { pickup: step };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    [
+      "pickup_time_out_of_range_wrong_tool_msg",
+      (p) => {
+        const other =
+          p.tool === "prepare_booking"
+            ? "prepare_booking_change"
+            : "prepare_booking";
+        p.error_code = "PICKUP_NOT_SERVICEABLE";
+        p.error_message = `上車時間 2026-12-30T10:00:00+08:00 無法預約，須在 5 分鐘後到 30 天內。現在是台北時間 2026-12-30T09:00:00+08:00。請重新詢問乘客上車的日期與時間，再用新的 pickup_at 呼叫 ${other}。這不是地點或服務範圍的問題。`;
+        p.data = {
+          reason: "pickup_time_out_of_range",
+          current_time: "2026-12-30T09:00:00+08:00",
+        };
+        delete p.suggested_next_actions;
+      },
+    ],
+    [
+      "change_pickup_not_serviceable_with_locations",
+      (p) => {
+        if (p.tool === "prepare_booking_change") {
+          p.error_code = "PICKUP_NOT_SERVICEABLE";
+        } else {
+          p.error_code = "PICKUP_NOT_SERVICEABLE";
+          p.error_message = buildGuidance(
+            "prepare_booking_change",
+            p.data.locations,
+            p.data.resolve_before_retry,
+          );
+        }
+      },
+    ],
+    // Sensitive / observed media / PII leaks (嚴格遮蔽)
+    [
+      "leak_spoken_in_error_message",
+      (p, spoken) => {
+        p.error_message = `${p.error_message}${spoken}`;
+      },
+    ],
+    [
+      "leak_chunk48_in_error_message",
+      (p, _spoken, chunk48) => {
+        p.error_message = `${p.error_message}${chunk48}`;
+      },
+    ],
+    [
+      "leak_phone_in_label",
+      (p) => {
+        const locations = {
+          pickup: makeSelectStep("pickup", { label: "0912-345-678" }),
+        };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    [
+      "leak_email_in_candidate_region",
+      (p) => {
+        const locations = {
+          pickup: {
+            status: "candidate_choice_required",
+            candidates: [
+              {
+                candidate_ref: "cand_aaaa1111-1",
+                label: "Station A",
+                region: "user@example.com",
+              },
+              {
+                candidate_ref: "cand_aaaa1112-2",
+                label: "Station B",
+                region: "Taipei",
+              },
+            ],
+            next_call: {
+              name: "resolve_location",
+              args: {
+                field: "pickup",
+                mode: "select",
+                location_task_ref: "loc_pickup_11111111-111",
+                expected_resolution_version: 2,
+              },
+            },
+            fill: ["candidate_ref"],
+          },
+        };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    [
+      "leak_spoken_in_candidate_label",
+      (p, spoken) => {
+        const locations = {
+          pickup: {
+            status: "candidate_choice_required",
+            candidates: [
+              {
+                candidate_ref: "cand_aaaa1111-1",
+                label: spoken,
+                region: "Taipei",
+              },
+              {
+                candidate_ref: "cand_aaaa1112-2",
+                label: "Station B",
+                region: "Taipei",
+              },
+            ],
+            next_call: {
+              name: "resolve_location",
+              args: {
+                field: "pickup",
+                mode: "select",
+                location_task_ref: "loc_pickup_11111111-111",
+                expected_resolution_version: 2,
+              },
+            },
+            fill: ["candidate_ref"],
+          },
+        };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    [
+      "leak_chunk48_in_pickup_displayName",
+      (p, _spoken, chunk48) => {
+        const locations = {
+          pickup: {
+            status: "candidate_choice_required",
+            label: "Station A",
+            pickup_point_options: [
+              {
+                pickup_point_ref: "pp_google:place1:entrance:0",
+                displayName: chunk48,
+              },
+              {
+                pickup_point_ref: "pp_google:place1:entrance:1",
+                displayName: "West",
+              },
+            ],
+            next_call: {
+              name: "resolve_location",
+              args: {
+                field: "pickup",
+                mode: "select",
+                location_task_ref: "loc_pickup_11111111-111",
+                expected_resolution_version: 2,
+                candidate_ref: "cand_aaaa1111-1",
+              },
+            },
+            fill: ["pickup_point_ref"],
+          },
+        };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    [
+      "leak_spoken_in_location_ref",
+      (p, spoken) => {
+        const locations = {
+          pickup: makeAlreadySelectedStep("pickup", {
+            location_ref: `locref_${spoken.replace(/\s+/gu, "_")}`,
+          }),
+        };
+        p.data = { proposal_created: false, resolve_before_retry: [], locations };
+        p.suggested_next_actions = [p.tool];
+        p.error_message = buildGuidance(p.tool, locations, []);
+      },
+    ],
+    [
+      "leak_chunk48_in_location_task_ref",
+      (p, _spoken, chunk48) => {
+        const locations = {
+          pickup: makeSelectStep("pickup", {
+            next_call: {
+              name: "resolve_location",
+              args: {
+                field: "pickup",
+                mode: "select",
+                location_task_ref: `loc_pickup_${chunk48}`,
+                expected_resolution_version: 2,
+                candidate_ref: "cand_aaaa1111-1",
+              },
+            },
+          }),
+        };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    [
+      "leak_spoken_in_candidate_ref",
+      (p, spoken) => {
+        const locations = {
+          pickup: makeSelectStep("pickup", {
+            next_call: {
+              name: "resolve_location",
+              args: {
+                field: "pickup",
+                mode: "select",
+                location_task_ref: "loc_pickup_11111111-111",
+                expected_resolution_version: 2,
+                candidate_ref: spoken.replace(/\s+/gu, "_"),
+              },
+            },
+          }),
+        };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+    [
+      "leak_base64_in_label",
+      (p, _spoken, _chunk48, chunkFull) => {
+        const locations = {
+          pickup: makeSelectStep("pickup", { label: chunkFull }),
+        };
+        p.data = {
+          proposal_created: false,
+          resolve_before_retry: ["pickup"],
+          locations,
+        };
+        p.error_message = buildGuidance(p.tool, locations, ["pickup"]);
+      },
+    ],
+  ];
+
+  for (const decision of ["confirm", "reject"]) {
+    const spoken =
+      decision === "confirm" ? "secretcallertextone" : "secretcallertexttwo";
+    for (const tool of ["prepare_booking", "prepare_booking_change"]) {
+      for (const [label, mutate] of wireNegatives) {
+        const sockets = [];
+        const proposals = [];
+        const obs = createNativeBookingObserver({
+          projection,
+          transport,
+          nowMs: () => sessionTimeMs,
+        });
+        const rawFactory = transport.createHostedNativeVoiceTransportFactory(
+          target,
+          {
+            expiresAt: Date.now() + 60_000,
+            signal: new AbortController().signal,
+            allowsTarget: () => true,
+          },
+          makeSocketClass(sockets),
+          async () => "us-central1",
+        );
+        const call = new GeminiLiveDuplexSession(
+          obs.wrapTransportFactory(rawFactory),
+          {
+            url: transport.hostedNativeVoiceEndpoint(target),
+            voice: "Aoede",
+            headers: { Authorization: "Bearer synthetic" },
+            model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
+            now: fixedNow,
+          },
+        );
+        call.onEvent((e) => {
+          if (e.kind === "tool_proposal") proposals.push(e);
+        });
+        try {
+          const conn = call.connect();
+          await sleep(1);
+          const parent = sockets[0];
+          parent.open();
+          await next();
+          parent.frame({ setupComplete: {} });
+          await next();
+          await conn;
+
+          parent.frame({
+            serverContent: {
+              inputTranscription: { text: spoken, finished: true },
+            },
+          });
+          call.sendAudioFrame(new Uint8Array(48).fill(255));
+          await next();
+          const chunkFull = parent.sent.find((x) => x.realtimeInput?.audio)
+            .realtimeInput.audio.data;
+          const chunk48 = chunkFull.slice(0, 48);
+
+          const wireId = "f20-neg";
+          parent.frame({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: wireId,
+                  name: tool,
+                  args:
+                    tool === "prepare_booking"
+                      ? {
+                          pickup_location_ref: "expired-p",
+                          dropoff_location_ref: "expired-d",
+                          timing: { mode: "on_demand" },
+                          passenger_count: 1,
+                        }
+                      : {
+                          booking_ref: "ord_v_7daeadf3-abc",
+                          changes: { pickup_location_ref: "expired-p" },
+                        },
+                },
+              ],
+            },
+          });
+          await next();
+          const prop = proposals.find((e) => e.callId === `1:${wireId}`);
+          const payload = makeSearchPayload(tool, `exec_${prop.callId}`);
+          mutate(payload, spoken, chunk48, chunkFull);
+
+          const bytesBefore = obs.stats().retainedBytes;
+          call.submitToolResult(prop.callId, payload);
+          await next();
+          const delta = obs.stats().retainedBytes - bytesBefore;
+          assert.equal(delta, 0, `${tool}_${label}_${decision} retainedBytes`);
+          assert.ok(
+            obs.stats().failureCodes.includes("prohibited_wire_content"),
+            `${tool}_${label}_${decision} failureCodes=${obs.stats().failureCodes}`,
+          );
+          await assertRejectsCode(
+            () =>
+              obs.judge({
+                approved: makeApproved(h("unused")),
+                buildInstructions: buildMainDialogueSystemInstructions,
+                voiceSessionId: `neg-${tool}-${label}-${decision}`,
+                observeApi: async () => ({
+                  api: {
+                    sha: {
+                      sha_mismatch_detected: false,
+                      last_observed_api_sha: CANDIDATE_SHA,
+                    },
+                    admissions: [
+                      {
+                        kind: "pbx_admission",
+                        status_code: 200,
+                        admitted_session_sha256: h(
+                          `neg-${tool}-${label}-${decision}`,
+                        ),
+                      },
+                    ],
+                    requests: [1],
+                    executions: [],
+                  },
+                  exchanges: [],
+                }),
+                observeReadback: async () => ({
+                  judgePromptSha256: h("unused"),
+                  armed: {},
+                  judgment: {},
+                }),
+                observeSlot: async () => ({}),
+              }),
+            "incomplete_observation",
+          );
+        } finally {
+          call.terminate();
+          obs.dispose();
+        }
+      }
+    }
+  }
+
+  // Wire-vs-API tampering & cross-call rejection controls
+  for (const decision of ["confirm", "reject"]) {
+    for (const mode of [
+      "tamper_api_error_message",
+      "tamper_api_resolve_before_retry",
+      "cross_call_session",
+    ]) {
+      const sessionId = `test-session-f20-xcall-${mode}-${decision}`;
+      const requestId = "6ec71ea7-ca2f-4bce-9127-e5f155151143";
+      const proposalRef = `prop_f20_xc_${decision}`;
+      const confirmation = `conf_f20_xc_${decision}`;
+      const source = `utt_f20_xc_${decision}`;
+      const judgePrompt = `Synthetic judge for ${proposalRef}`;
+      const sockets = [];
+      const proposals = [];
+      let mainToolSchemaSha256;
+      const unsubPin = transport.subscribeNativeProviderObservation(
+        () => {},
+        (s) => {
+          if (
+            s.instructions_kind === "main_dialogue" &&
+            sockets.length === 1 &&
+            !mainToolSchemaSha256
+          ) {
+            mainToolSchemaSha256 = s.tool_schema_sha256;
+          }
+        },
+      );
+      const obs = createNativeBookingObserver({
+        projection,
+        transport,
+        nowMs: () => sessionTimeMs,
+      });
+      const rawFactory = transport.createHostedNativeVoiceTransportFactory(
+        target,
+        {
+          expiresAt: Date.now() + 60_000,
+          signal: new AbortController().signal,
+          allowsTarget: () => true,
+        },
+        makeSocketClass(sockets),
+        async () => "us-central1",
+      );
+      const call = new GeminiLiveDuplexSession(
+        obs.wrapTransportFactory(rawFactory),
+        {
+          url: transport.hostedNativeVoiceEndpoint(target),
+          voice: "Aoede",
+          headers: { Authorization: "Bearer synthetic" },
+          model: `projects/synthetic-project/locations/us-central1/publishers/google/models/${target.modelId}`,
+          now: fixedNow,
+        },
+      );
+      call.onEvent((e) => {
+        if (e.kind === "tool_proposal") proposals.push(e);
+      });
+      const waitForNewSocket = async (beforeCount) => {
+        const deadline = Date.now() + 2000;
+        while (sockets.length === beforeCount && Date.now() < deadline) {
+          await sleep(1);
+        }
+        return sockets.at(-1);
+      };
+      try {
+        const conn = call.connect();
+        const parent = await waitForNewSocket(0);
+        parent.open();
+        await next();
+        parent.frame({ setupComplete: {} });
+        await next();
+        await conn;
+
+        const recWireId = "f20-xc-rec";
+        parent.frame({
+          toolCall: {
+            functionCalls: [
+              {
+                id: recWireId,
+                name: "prepare_booking",
+                args: {
+                  pickup_location_ref: "expired-p",
+                  dropoff_location_ref: "expired-d",
+                  timing: { mode: "on_demand" },
+                  passenger_count: 1,
+                },
+              },
+            ],
+          },
+        });
+        await next();
+        const recProp = proposals.find((e) => e.callId === `1:${recWireId}`);
+        const recPayload = makeSearchPayload(
+          "prepare_booking",
+          `exec_${recProp.callId}`,
+        );
+        call.submitToolResult(recProp.callId, recPayload);
+        await next();
+
+        const apiRecPayload = structuredClone(recPayload);
+        let apiRecSession = sessionId;
+        if (mode === "tamper_api_error_message") {
+          apiRecPayload.error_message += " ";
+        } else if (mode === "tamper_api_resolve_before_retry") {
+          apiRecPayload.data.resolve_before_retry = ["dropoff", "pickup"];
+        } else if (mode === "cross_call_session") {
+          apiRecSession = "other-foreign-session";
+        }
+        const mainExchanges = [
+          {
+            kind: "tool_execution",
+            session_id: apiRecSession,
+            name: "prepare_booking",
+            statusCode: 200,
+            requestIdHash: h("http-f20-xc-rec"),
+            context: makeContext({
+              sessionId: apiRecSession,
+              callId: recProp.callId,
+              source,
+            }),
+            data: apiRecPayload,
+          },
+        ];
+
+        for (const [i, name] of [
+          "prepare_booking",
+          "present_confirmation",
+        ].entries()) {
+          const wireId = `f20-xc-main-${i}`;
+          parent.frame({
+            toolCall: {
+              functionCalls: [
+                {
+                  id: wireId,
+                  name,
+                  args:
+                    name === "present_confirmation"
+                      ? { proposal_ref: proposalRef }
+                      : {
+                          pickup_location_ref: "locref_valid_p",
+                          dropoff_location_ref: "locref_valid_d",
+                          timing: { mode: "on_demand" },
+                          passenger_count: 1,
+                        },
+                },
+              ],
+            },
+          });
+          await next();
+          const main = proposals.find((e) => e.callId === `1:${wireId}`);
+          const result = {
+            tool: name,
+            outcome: "ok",
+            data: {
+              proposal_ref: proposalRef,
+              authoritative_readback: "synthetic audio",
+              readback_summary: "synthetic summary",
+            },
+            correlation_ref: `exec_${main.callId}`,
+          };
+          call.submitToolResult(main.callId, projectMainResult(name, result));
+          await next();
+          mainExchanges.push({
+            kind: "tool_execution",
+            session_id: sessionId,
+            name,
+            statusCode: 200,
+            requestIdHash: h(`http-f20-xc-main-${i}`),
+            context: makeContext({ sessionId, callId: main.callId, source }),
+            data: result,
+          });
+        }
+
+        const beforeChild = sockets.length;
+        call.requestConfirmationDecision(
+          {
+            requestId,
+            audio: new Uint8Array(160).fill(255),
+            instructions: judgePrompt,
+          },
+          new AbortController().signal,
+        );
+        const child = await waitForNewSocket(beforeChild);
+        child.open();
+        await next();
+        child.frame({ setupComplete: {} });
+        await next();
+        child.frame({
+          toolCall: {
+            functionCalls: [
+              {
+                id: `wire-f20-xc-${decision}`,
+                name: "respond_to_confirmation",
+                args: { proposal_ref: proposalRef, decision },
+              },
+            ],
+          },
+        });
+        await next();
+        const p = proposals.find((e) => e.confirmationRequestId === requestId);
+        const appId = `confirmation_${requestId}`;
+        const confResult = {
+          tool: "respond_to_confirmation",
+          outcome: "ok",
+          data: { decision_status: decision },
+          correlation_ref: `exec_${appId}`,
+        };
+        call.submitToolResult(p.callId, confResult, false);
+        await next();
+        parent.close();
+        await next();
+
+        const utterance = {
+          requestId,
+          providerCallId: appId,
+          providerResponseId: p.responseId,
+          providerItemId: p.itemId,
+          sourceUtteranceRef: source,
+          callerLegId: sessionId,
+          confirmationId: confirmation,
+          startedAfterPlaybackSeq: 3,
+          playbackGeneration: 2,
+          echoFiltered: true,
+        };
+        const exchange = {
+          kind: "tool_execution",
+          session_id: sessionId,
+          name: confResult.tool,
+          statusCode: 200,
+          requestIdHash: h("http-f20-xc-conf"),
+          context: makeContext({
+            sessionId,
+            callId: appId,
+            responseId:
+              decision === "confirm" ? utterance.providerResponseId : undefined,
+            utterance: decision === "confirm" ? utterance : undefined,
+            source,
+          }),
+          decision,
+          data: structuredClone(confResult),
+        };
+        const readback = {
+          kind: "confirmation_readback",
+          session_id: sessionId,
+          confirmation_id: confirmation,
+          statusCode: 200,
+          requestIdHash: h("rb-f20-xc"),
+          data: { armed: true, playback_sequence: 3, playback_generation: 2 },
+        };
+        const allToolExchanges = [...mainExchanges, exchange];
+        const allExchanges = [...mainExchanges, readback, exchange];
+        await assertRejectsCode(
+          () =>
+            obs.judge({
+              approved: makeApproved(mainToolSchemaSha256),
+              buildInstructions: buildMainDialogueSystemInstructions,
+              voiceSessionId: sessionId,
+              observeApi: async () => ({
+                api: {
+                  sha: {
+                    sha_mismatch_detected: false,
+                    last_observed_api_sha: CANDIDATE_SHA,
+                  },
+                  admissions: [
+                    {
+                      kind: "pbx_admission",
+                      status_code: 200,
+                      admitted_session_sha256: h(sessionId),
+                    },
+                  ],
+                  requests: allToolExchanges.map(() => 1),
+                  executions: allToolExchanges.map((ex) =>
+                    makeExecution({ sessionId, exchange: ex }),
+                  ),
+                },
+                exchanges: allExchanges,
+              }),
+              observeReadback: async () => ({
+                judgePromptSha256: h(judgePrompt),
+                armed: {
+                  session: sessionId,
+                  callerLegId: sessionId,
+                  proposalRef,
+                  confirmation,
+                  requestId,
+                  sourceUtteranceRef: source,
+                  generation: 2,
+                  sequence: 3,
+                  ack: { ...readback, data: { ...readback.data } },
+                },
+                judgment: {
+                  ...utterance,
+                  decision,
+                  confirmationId: confirmation,
+                },
+              }),
+              observeSlot: async () => ({
+                voice_session_id: sessionId,
+                proposal_ref: proposalRef,
+                confirmation_id: confirmation,
+                playback_generation: 2,
+                armed_after_playback_seq: "3",
+                decision,
+                state: decision === "confirm" ? "consumed" : "invalidated",
+                receipt_status: decision === "confirm" ? "succeeded" : null,
+                order_id: decision === "confirm" ? "order-f20-xc" : null,
+              }),
+            }),
+          "foreign_api_result",
+        );
+      } finally {
+        unsubPin();
+        call.terminate();
+        obs.dispose();
+      }
+    }
   }
   assert.equal(
     projection.createNativeProviderProjection,
