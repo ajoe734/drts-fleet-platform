@@ -347,7 +347,10 @@ function createProbeCall(
     primary.open(`gem-${sessionId}`);
   }
 
-  const sendToolCall = (id: string, args = ON_DEMAND_ARGS) =>
+  const sendToolCall = (
+    id: string,
+    args: Record<string, unknown> = ON_DEMAND_ARGS,
+  ) =>
     primary.message({
       toolCall: {
         functionCalls: [{ id, name: "prepare_booking", args }],
@@ -746,7 +749,10 @@ describe("N2 wire-confirmed transmission negative & isolation regressions", () =
   it("stale onTransmitted callback after localClear, transfer, or reconnect never unlocks", async () => {
     const scenarios = ["localClear", "transfer", "reconnect"] as const;
     for (const mode of scenarios) {
-      const queuedCallbacks: Array<{ tx?: () => void; drop?: () => void }> = [];
+      const queuedCallbacks: Array<{
+        tx?: (() => void) | undefined;
+        drop?: (() => void) | undefined;
+      }> = [];
       const wires: RealisticGeminiWire[] = [];
       const executed: string[] = [];
       const route = new NativeVoiceCallRoute({

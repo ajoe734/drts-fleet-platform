@@ -2559,6 +2559,7 @@ describe("Round 8 Codex regressions: PCM remainder isolation & confirmation map 
       ? {
           tool: "respond_to_confirmation",
           outcome: "rejected",
+          data: {},
           error_code: "CONFIRMATION_NOT_ARMED",
           error_message: "Confirmation is no longer armed.",
           retryable: false,
