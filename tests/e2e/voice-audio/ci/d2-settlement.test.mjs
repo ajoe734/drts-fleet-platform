@@ -532,6 +532,7 @@ test("only a complete guard stop and independent zero bill agree with next-run a
   for (const breakProof of [
     (job) => delete job.steps,
     (job) => job.steps.splice(0, 6),
+    (job) => (job.steps[0].conclusion = "failure"),
     (job) => (job.steps[6].completed_at = now),
     (job) => (job.steps[5].started_at = now),
     (job) => (job.steps[1].conclusion = "success"),
@@ -544,6 +545,19 @@ test("only a complete guard stop and independent zero bill agree with next-run a
   }
   delete f.evidence.costBytes;
   await refused(f, "cost_receipt_unverified");
+});
+
+test("a stopped job cannot incur charges and an unstarted case cannot have a free connection", async () => {
+  const f = await fixture("cancelled", { mixed: true });
+  f.evidence.job.steps = stopped();
+  await refused(f, "zero_unverified");
+  f.evidence.job.steps = [];
+  const unused = connection(id("unstarted"));
+  for (const key of Object.keys(unused))
+    if (key !== "sessionIdHash") unused[key] = 0;
+  f.bill.cases[1].connections.push(unused);
+  sealBill(f);
+  await refused(f, "charges_unverified");
 });
 
 test("the upload alone still verifies with a swapped job or a missing reconnect charge", async () => {
@@ -585,11 +599,13 @@ test("a different run, attempt, job, checkout or controller cannot replace a pin
     ({ run }) => run.id++,
     ({ run }) => run.run_attempt++,
     ({ run }) => (run.head_branch = "dev"),
+    ({ run, source }) => (run.head_sha = source.candidateSha),
     ({ run }) => (run.event = "pull_request"),
     ({ run }) => (run.path = ".github/workflows/another.yml"),
     ({ run }) => (run.repository.full_name = "another/repository"),
     ({ job }) => job.run_id++,
     ({ job }) => job.run_attempt++,
+    ({ job, source }) => (job.head_sha = source.candidateSha),
     ({ job }) => (job.name = "another job"),
     ({ job }) => (job.status = "in_progress"),
     ({ job }) => (job.conclusion = "success"),
@@ -612,6 +628,52 @@ test("a different run, attempt, job, checkout or controller cannot replace a pin
     const f = structuredClone(original);
     f.evidence.source[key] = key.endsWith("Sha") ? controllerSha : "2";
     await refused(f, "upload_unverified");
+  }
+});
+
+test("a matching upload and source cannot switch the GitHub run or attempt", async () => {
+  for (const key of ["workflowRunId", "workflowRunAttempt"]) {
+    const f = await fixture();
+    f.control.uploadControl[key] = f.evidence.source[key] = "2";
+    await publish(f);
+    await refused(f, "github_mismatch");
+  }
+});
+
+test("resealing the bundle cannot change the approved scope, cases or audio source", async () => {
+  const original = await fixture("failure", { mixed: true });
+  for (const change of [
+    ({ run }) => (run.scope.promptSha256 = id("another prompt")),
+    ({ plan }) => (plan.cases[0].audioSource = "human_consented"),
+    ({ plan, cases }, bill) => {
+      plan.cases[1] = example({ caseKey: "VA-B01" }).bundle.plan.cases[0];
+      cases[1].caseId = bill.cases[1].caseId = "VA-B01";
+    },
+  ]) {
+    const f = structuredClone(original);
+    const { bundle } = f.evidence.source;
+    change(bundle, f.bill);
+    bundle.run.planSha256 = f.control.uploadControl.pins.planSha256 =
+      manifestSha256(bundle.plan);
+    await publish(f);
+    await refused(f, "approval_mismatch");
+  }
+});
+
+test("a resealed execution must end within both approval and pricing windows", async () => {
+  for (const [pricingEnd, endedAt] of [
+    ["2026-12-29T13:00:00.002Z", "2026-12-29T13:00:00.001Z"],
+    ["2026-12-29T12:59:59.999Z", validUntil],
+  ]) {
+    const f = await fixture();
+    f.control.preflight.hosted.pricing.validUntil = pricingEnd;
+    assert.equal(
+      preflightApprovedD2(f.control.request, f.control.preflight).ok,
+      true,
+    );
+    f.evidence.source.bundle.cases[0].execution.endedAt = endedAt;
+    await publish(f);
+    await refused(f, "approval_mismatch");
   }
 });
 
@@ -846,6 +908,12 @@ test("a forced stop before publication preserves the bill without a run digest",
   f.bill.runSha256 = null;
   sealBill(f);
   await refused(f, "budget_exceeded", 4_500_000);
+
+  const under = await fixture("timed_out");
+  delete under.control.uploadControl.runSha256;
+  under.bill.runSha256 = null;
+  sealBill(under);
+  await refused(under, "usage_unverified");
 });
 
 test("a cancelled partial batch retains observed usage before billing arrives", async () => {
@@ -887,6 +955,29 @@ test("the highest reported amount survives conflicting totals and damaged rows",
   f.evidence.record.settledUsdMicros = 4_400_000;
   f.pin = () => {};
   await refused(f, "budget_exceeded", 4_400_000);
+});
+
+test("an intact v1 receipt can flag a higher cost but cannot settle a conflicting record", async () => {
+  const f = await fixture("cancelled", { cost: 4_500_000 });
+  delete f.evidence.source;
+  delete f.evidence.costBytes;
+  f.evidence.record.settledUsdMicros = 1000;
+  await refused(f, "budget_exceeded", 4_500_000);
+  f.evidence.receiptBytes[0]++;
+  await refused(f, "approval_mismatch");
+});
+
+test("failed approval or cloning cannot lower the reservation or conceal excess usage", async () => {
+  const f = await fixture("cancelled", { cost: 4_500_000 });
+  f.control.holdUsdMicros = 9_000_000;
+  await refused(f, "budget_exceeded", 4_500_000);
+  f.control.holdUsdMicros = hold;
+  f.control.preflight = () => {};
+  assert.deepEqual(await verify(f), result(null, 4_500_000, "budget_exceeded"));
+  const missing = await fixture();
+  delete missing.control.preflight;
+  missing.control.holdUsdMicros = 1;
+  await refused(missing, "invalid_control", policy.perRunUsdMicros);
 });
 
 test("cleanup, publication, all staged bytes and the exact envelope are mandatory", async () => {
