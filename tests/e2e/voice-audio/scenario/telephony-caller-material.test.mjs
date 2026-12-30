@@ -24,6 +24,7 @@ import {
 import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
 import {
   acceptedCriterionSha256s,
+  assertKnownAudioAttribution,
   buildReport,
   checkManifestSynthesisSchema,
   criterionSha256,
@@ -4017,6 +4018,728 @@ console.log("OK");
     );
     assert.equal(negRun.status, 0, negRun.stderr || negRun.stdout);
     assert.equal(negRun.stdout.trim(), "OK");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("measure.py replay enforces canonical known-audio attribution (H11 trigger, wrong-case, wrong-role, noise) while preserving valid replays", () => {
+  const h10Ok = "没关系那你们下午两点到四点回拨我这支电话就好";
+  const h10Fail = "没关系那你们下午两点到四点回拨我这只电话就好";
+  const h02Text =
+    "刚才司机在医院门口跟保全发生争执而且我行李箱轮子被夹坏现在双方还在现场僵持怎么办";
+  const h10bText = "请改打这是我的备用门号";
+
+  const firstPositions = (okCount, okText, failText) =>
+    positions.map((_, i) => (i < okCount ? okText : failText));
+
+  // Known foreign repo assets pulled directly from canonical manifests.
+  const h01Clip = manifest.utterances.find((u) => u.turn_id === "utt_h01_01");
+  assert.ok(h01Clip, "canonical utt_h01_01 clip must exist");
+  const bookingClip = bookingResponsesManifest.clips.find(
+    (c) => c.original?.location === "booking-responses/b01-pickup.wav",
+  );
+  assert.ok(bookingClip, "booking-responses b01-pickup clip must exist");
+  const triggerClip = triggerAudioManifest.clips.find(
+    (c) => c.wav?.location === "a01.wav",
+  );
+  assert.ok(triggerClip, "trigger-audio a01 clip must exist");
+  const noiseWav = proceduralNoiseWav();
+  const noisePcmu = transcodeWavToPcmu(noiseWav).bytes;
+  const noiseWavSha = sha256(noiseWav);
+  const noisePcmuSha = sha256(noisePcmu);
+
+  // Positive control records.
+  const h10Pos6 = makeAttempt("utt_h10_01", {
+    Paraformer: firstPositions(6, h10Ok, h10Fail),
+    SenseVoice: firstPositions(6, h10Ok, h10Fail),
+  });
+  const h10bReg = makeAttempt(
+    "utt_h10_02",
+    h10bText,
+    { recipe: "registered", voice: 68, take: 1 },
+    { diagnostic: true },
+  );
+  const h10bRules = makeAttempt(
+    "utt_h10_02",
+    h10bText,
+    { recipe: "rules", voice: 68, take: 1 },
+    { diagnostic: true },
+  );
+  const h02Pos = makeAttempt("utt_h02_01", h02Text, {
+    recipe: "slow-1.15",
+    voice: 90,
+    take: 1,
+  });
+  const h02CorpusAudio = tone(7701);
+  const h02CorpusPcmuSha = sha256(h02CorpusAudio.pcmu);
+  const h02Corpus = makeAttempt("utt_h02_01", h02Text, {
+    attempt_id: `utt_h02_01.corpus.${h02CorpusPcmuSha.slice(0, 8)}`,
+    origin: "corpus",
+    recipe: null,
+    voice: null,
+    take: null,
+    synthesis: null,
+    wav_sha256: sha256(h02CorpusAudio.wav),
+    pcmu_sha256: h02CorpusPcmuSha,
+  });
+  h02Corpus.audio = h02CorpusAudio;
+  const h10Early = makeAttempt("utt_h10_01", h10Fail, {
+    stopped_early: true,
+    recipe: "registered",
+    voice: 93,
+    take: 2,
+    measurements: {
+      Paraformer: positions.slice(0, 4).map((position_ms) => ({
+        position_ms,
+        text: h10Fail,
+      })),
+      SenseVoice: [],
+    },
+  });
+
+  const negativeCases = [
+    {
+      label: "h11_as_h10a_both_hashes",
+      record: makeAttempt("utt_h10_01", h10Ok, {
+        attempt_id: "utt_h10_01.registered.v90.1",
+        recipe: "registered",
+        voice: 90,
+        take: 1,
+        wav_sha256: DEV47_H11_TRIGGER_FORBIDDEN.wav_sha256,
+        pcmu_sha256: DEV47_H11_TRIGGER_FORBIDDEN.pcmu_sha256,
+      }).record,
+      expected: "h11_trigger_reuse_forbidden",
+      audio: tone(9101),
+    },
+    {
+      label: "h11_as_h10a_wav_only",
+      record: makeAttempt("utt_h10_01", h10Ok, {
+        wav_sha256: DEV47_H11_TRIGGER_FORBIDDEN.wav_sha256,
+      }).record,
+      expected: "h11_trigger_reuse_forbidden",
+      audio: tone(9102),
+    },
+    {
+      label: "h11_as_h10a_pcmu_only",
+      record: makeAttempt("utt_h10_01", h10Ok, {
+        pcmu_sha256: DEV47_H11_TRIGGER_FORBIDDEN.pcmu_sha256,
+      }).record,
+      expected: "h11_trigger_reuse_forbidden",
+      audio: tone(9103),
+    },
+    {
+      label: "h11_as_h10a_input_only",
+      record: makeAttempt("utt_h10_01", h10Ok, {
+        input_sha256: DEV47_H11_TRIGGER_FORBIDDEN.input_sha256,
+      }).record,
+      expected: "h11_trigger_reuse_forbidden",
+      audio: tone(9104),
+    },
+    {
+      label: "h11_on_h02",
+      record: makeAttempt("utt_h02_01", h02Text, {
+        wav_sha256: DEV47_H11_TRIGGER_FORBIDDEN.wav_sha256,
+        pcmu_sha256: DEV47_H11_TRIGGER_FORBIDDEN.pcmu_sha256,
+      }).record,
+      expected: "h11_trigger_reuse_forbidden",
+      audio: tone(9105),
+    },
+    {
+      label: "wrong_case_h01_both",
+      record: makeAttempt("utt_h02_01", h02Text, {
+        wav_sha256: h01Clip.original.sha256,
+        pcmu_sha256: h01Clip.transcoded.sha256,
+      }).record,
+      expected: "cross_case_audio_borrowed",
+      audio: tone(9106),
+    },
+    {
+      label: "wrong_case_h01_wav_only",
+      record: makeAttempt("utt_h02_01", h02Text, {
+        wav_sha256: h01Clip.original.sha256,
+      }).record,
+      expected: "cross_case_audio_borrowed",
+      audio: tone(9107),
+    },
+    {
+      label: "wrong_case_h01_pcmu_only",
+      record: makeAttempt("utt_h02_01", h02Text, {
+        pcmu_sha256: h01Clip.transcoded.sha256,
+      }).record,
+      expected: "cross_case_audio_borrowed",
+      audio: tone(9108),
+    },
+    {
+      label: "booking_response_b01_pickup",
+      record: makeAttempt("utt_h02_01", h02Text, {
+        wav_sha256: bookingClip.original.sha256,
+        pcmu_sha256: bookingClip.transcoded.sha256,
+      }).record,
+      expected: "cross_case_audio_borrowed",
+      audio: tone(9109),
+    },
+    {
+      label: "trigger_audio_a01",
+      record: makeAttempt("utt_h10_01", h10Ok, {
+        wav_sha256: triggerClip.wav.sha256,
+        pcmu_sha256: triggerClip.pcmu.sha256,
+      }).record,
+      expected: "cross_case_audio_borrowed",
+      audio: tone(9110),
+    },
+    {
+      label: "procedural_white_noise",
+      record: makeAttempt("utt_h02_01", h02Text, {
+        wav_sha256: noiseWavSha,
+        pcmu_sha256: noisePcmuSha,
+      }).record,
+      expected: "cross_case_audio_borrowed",
+      audio: { wav: noiseWav, pcmu: noisePcmu },
+    },
+  ];
+
+  for (const c of negativeCases) {
+    assert.throws(
+      () => assertKnownAudioAttribution(c.record),
+      new RegExp(c.expected),
+      `assertKnownAudioAttribution:${c.label}`,
+    );
+    assert.throws(
+      () => judgeRecord(spec, c.record),
+      new RegExp(c.expected),
+      `judgeRecord:${c.label}`,
+    );
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "telephony-caller-r6-1-"));
+  try {
+    const writeTriplet = (subdir, rec, audio) => {
+      const target = join(dir, subdir);
+      mkdirSync(target, { recursive: true });
+      const jp = join(target, `${rec.attempt_id}.json`);
+      writeFileSync(jp, JSON.stringify(rec));
+      writeFileSync(join(target, `${rec.attempt_id}.wav`), audio.wav);
+      writeFileSync(join(target, `${rec.attempt_id}.ulaw`), audio.pcmu);
+      return jp;
+    };
+
+    const negSpecs = negativeCases.map((c) => [
+      c.label,
+      writeTriplet(c.label, c.record, c.audio),
+      c.expected,
+    ]);
+    const h10CustomForeign = makeAttempt("utt_h10_01", {
+      Paraformer: firstPositions(6, h10Ok, h10Fail),
+      SenseVoice: firstPositions(6, h10Ok, h10Fail),
+    });
+    const h10CustomForeignPath = writeTriplet(
+      "custom_foreign",
+      h10CustomForeign.record,
+      h10CustomForeign.audio,
+    );
+    const h10CustomNoise = makeAttempt("utt_h10_01", {
+      Paraformer: firstPositions(6, h10Ok, h10Fail),
+      SenseVoice: firstPositions(6, h10Ok, h10Fail),
+    });
+    const h10CustomNoisePath = writeTriplet(
+      "custom_noise",
+      h10CustomNoise.record,
+      h10CustomNoise.audio,
+    );
+    const posSpecs = [
+      [
+        "h10_6of11_fail",
+        writeTriplet("pos_h10_6", h10Pos6.record, h10Pos6.audio),
+        "h10_6of11",
+        false,
+        [],
+      ],
+      [
+        "h10b_reg_diag",
+        writeTriplet("pos_h10b_reg", h10bReg.record, h10bReg.audio),
+        h10bText,
+        false,
+        [],
+      ],
+      [
+        "h10b_rules_diag",
+        writeTriplet("pos_h10b_rules", h10bRules.record, h10bRules.audio),
+        h10bText,
+        false,
+        [],
+      ],
+      [
+        "h02_cand",
+        writeTriplet("pos_h02", h02Pos.record, h02Pos.audio),
+        h02Text,
+        false,
+        [],
+      ],
+      [
+        "h02_corpus_empty_manifest",
+        writeTriplet("pos_h02_corpus", h02Corpus.record, h02Corpus.audio),
+        h02Text,
+        false,
+        [],
+      ],
+      [
+        "h02_corpus_same_manifest",
+        writeTriplet("pos_h02_corpus_m", h02Corpus.record, h02Corpus.audio),
+        h02Text,
+        false,
+        [
+          {
+            case_id: h02Corpus.record.case_id,
+            turn_id: h02Corpus.record.turn_id,
+            source_type: "human_consented",
+            original: {
+              location: join(
+                dir,
+                "pos_h02_corpus_m",
+                `${h02Corpus.record.attempt_id}.wav`,
+              ),
+              sha256: h02Corpus.record.wav_sha256,
+            },
+            transcoded: {
+              location: join(
+                dir,
+                "pos_h02_corpus_m",
+                `${h02Corpus.record.attempt_id}.ulaw`,
+              ),
+              sha256: h02Corpus.record.pcmu_sha256,
+            },
+          },
+        ],
+      ],
+      [
+        "h10_early",
+        writeTriplet("pos_h10_early", h10Early.record, h10Early.audio),
+        h10Fail,
+        true,
+        [],
+      ],
+    ];
+
+    const customCases = [
+      [
+        "custom_manifest_wrong_case",
+        h10CustomForeignPath,
+        [
+          {
+            case_id: "VA-H99",
+            turn_id: "utt_h99_01",
+            source_type: "synthetic_tts",
+            original: { sha256: h10CustomForeign.record.wav_sha256 },
+            transcoded: { sha256: "0".repeat(64) },
+          },
+        ],
+      ],
+      [
+        "custom_manifest_noise_overlay",
+        h10CustomNoisePath,
+        [
+          {
+            case_id: h10CustomNoise.record.case_id,
+            turn_id: h10CustomNoise.record.turn_id,
+            source_type: "noise_overlay",
+            original: { sha256: "0".repeat(64) },
+            transcoded: { sha256: h10CustomNoise.record.pcmu_sha256 },
+          },
+        ],
+      ],
+    ];
+
+    const pyCheck = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `
+import contextlib, importlib.util, io, json, pathlib, sys
+spec = importlib.util.spec_from_file_location("m", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+work = pathlib.Path(sys.argv[2])
+neg = json.loads(sys.argv[3])
+custom = json.loads(sys.argv[4])
+pos = json.loads(sys.argv[5])
+recs = {"Paraformer": object(), "SenseVoice": object()}
+h10_ok = ${JSON.stringify(h10Ok)}
+h10_fail = ${JSON.stringify(h10Fail)}
+
+for label, path, expected in neg:
+    mod.hear = lambda _r, _p, _pos: h10_ok
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            mod.replay(recs, [], path, work)
+        raise AssertionError(f"expected failure for {label}")
+    except SystemExit as exc:
+        assert expected in str(exc), (label, str(exc), expected)
+    assert "same" not in buf.getvalue(), (label, buf.getvalue())
+
+    # Direct validate_replay_identity check as well (for non-input-only cases).
+    rec = json.loads(pathlib.Path(path).read_text())
+    plan = mod.describe(rec["turn_id"], rec["recipe"], str(rec["voice"]), diagnostic=(rec["origin"] == "diagnostic_probe"))
+    try:
+        mod.validate_replay_identity(rec, plan, path)
+        raise AssertionError(f"expected validate_replay_identity failure for {label}")
+    except SystemExit as exc:
+        assert expected in str(exc), (f"validate:{label}", str(exc), expected)
+
+for label, path, manifest_entries in custom:
+    mod.hear = lambda _r, _p, _pos: h10_ok
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            mod.replay(recs, manifest_entries, path, work)
+        raise AssertionError(f"expected failure for {label}")
+    except SystemExit as exc:
+        assert "cross_case_audio_borrowed" in str(exc), (label, str(exc))
+    assert "same" not in buf.getvalue(), (label, buf.getvalue())
+
+for label, path, text, early, manifest_entries in pos:
+    if text == "h10_6of11":
+        mod.hear = lambda _r, _p, pos_ms: h10_ok if pos_ms < 600 else h10_fail
+    else:
+        mod.hear = lambda _r, _p, _pos, t=text: t
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert mod.replay(recs, manifest_entries, path, work) is True, label
+    out = buf.getvalue().strip()
+    if early:
+        assert "same stopped_early=true complete=false adoptable=false" in out, (label, out)
+    else:
+        assert out.endswith(" same") and "stopped_early=true" not in out, (label, out)
+print("OK")
+`,
+        measureScriptPath,
+        dir,
+        JSON.stringify(negSpecs),
+        JSON.stringify(customCases),
+        JSON.stringify(posSpecs),
+      ],
+      { encoding: "utf8", timeout: 60000 },
+    );
+    assert.equal(pyCheck.status, 0, pyCheck.stderr || pyCheck.stdout);
+    assert.equal(pyCheck.stdout.trim().split("\n").at(-1), "OK");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("judgeRecord and reportFromFiles strictly enforce string types for wav_sha256, pcmu_sha256, and source_commit", async () => {
+  const h02Fail = "聽不懂";
+  const h10Ok = "没关系那你们下午两点到四点回拨我这支电话就好";
+  const h10Fail = "没关系那你们下午两点到四点回拨我这只电话就好";
+  const h01Clip = manifest.utterances.find((u) => u.turn_id === "utt_h01_01");
+  const bookingClip = bookingResponsesManifest.clips.find(
+    (c) => c.original?.location === "booking-responses/b01-pickup.wav",
+  );
+  assert.ok(h01Clip && bookingClip);
+
+  const validRec = makeAttempt("utt_h02_01", h02Fail, {
+    recipe: "registered",
+    voice: 90,
+    take: 1,
+    source_commit: "c4107e74da2569029ade4746036358f913601b6f",
+  }).record;
+
+  // 1. Direct judgeRecord & assertKnownAudioAttribution strict type checks.
+  const badFieldValues = [
+    ["wav_array", "wav_sha256", [validRec.wav_sha256]],
+    ["pcmu_array", "pcmu_sha256", [validRec.pcmu_sha256]],
+    ["commit_array", "source_commit", [validRec.source_commit]],
+    ["wav_obj", "wav_sha256", { toString: () => validRec.wav_sha256 }],
+    ["pcmu_obj", "pcmu_sha256", { toString: () => validRec.pcmu_sha256 }],
+    ["commit_obj", "source_commit", { toString: () => validRec.source_commit }],
+    ["wav_num", "wav_sha256", 123],
+    ["pcmu_null", "pcmu_sha256", null],
+    ["commit_upper", "source_commit", validRec.source_commit.toUpperCase()],
+    ["wav_short", "wav_sha256", validRec.wav_sha256.slice(0, 63)],
+    ["commit_short", "source_commit", validRec.source_commit.slice(0, 39)],
+  ];
+  for (const [label, field, value] of badFieldValues) {
+    const mutated = { ...validRec, [field]: value };
+    assert.throws(
+      () => judgeRecord(spec, mutated),
+      /record_hash_invalid/,
+      `judgeRecord:${label}`,
+    );
+    if (field !== "source_commit") {
+      assert.throws(
+        () => assertKnownAudioAttribution(mutated),
+        /record_hash_invalid/,
+        `assertKnownAudioAttribution:${label}`,
+      );
+    }
+  }
+
+  // Positive control: historical valid lowercase hex string SHAs still pass.
+  for (const sha of [
+    "c4107e74da2569029ade4746036358f913601b6f",
+    "064bccb1ccf58fe8b7653a30065f4773b45d9540",
+  ]) {
+    const res = judgeRecord(spec, { ...validRec, source_commit: sha });
+    assert.equal(res.source_commit, sha);
+  }
+
+  // 2. Non-object measurements throws recognizers_invalid cleanly instead of TypeError.
+  for (const badMeas of [null, []]) {
+    assert.throws(
+      () => judgeRecord(spec, { ...validRec, measurements: badMeas }),
+      /recognizers_invalid/,
+    );
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "telephony-caller-r6-2-"));
+  try {
+    const writeJsonOnly = (subdir, rec) => {
+      const target = join(dir, subdir);
+      mkdirSync(target, { recursive: true });
+      writeFileSync(
+        join(target, `${rec.attempt_id}.json`),
+        JSON.stringify(rec),
+      );
+      return target;
+    };
+
+    const earlyBase = (take, extra = {}) =>
+      makeAttempt("utt_h02_01", h02Fail, {
+        stopped_early: true,
+        recipe: "registered",
+        voice: 90,
+        take,
+        measurements: {
+          Paraformer: positions.slice(0, 4).map((position_ms) => ({
+            position_ms,
+            text: h02Fail,
+          })),
+          SenseVoice: [],
+        },
+        ...extra,
+      }).record;
+    const v902 = earlyBase(2);
+
+    // Early-stopped duplicate bypass repro (no audio on disk).
+    const dupStrDir = writeJsonOnly("dup_str", v902);
+    writeFileSync(
+      join(dupStrDir, "utt_h02_01.registered.v90.1.json"),
+      JSON.stringify(earlyBase(1, { pcmu_sha256: v902.pcmu_sha256 })),
+    );
+    await assert.rejects(
+      () => reportFromFiles({ records: dupStrDir }),
+      /pcmu_sha256_duplicated/,
+    );
+
+    const dupArrDir = writeJsonOnly("dup_arr", v902);
+    writeFileSync(
+      join(dupArrDir, "utt_h02_01.registered.v90.1.json"),
+      JSON.stringify(earlyBase(1, { pcmu_sha256: [v902.pcmu_sha256] })),
+    );
+    await assert.rejects(
+      () => reportFromFiles({ records: dupArrDir }),
+      /record_hash_invalid/,
+    );
+
+    // Early-stopped known-borrow bypass repro (string vs single-element array).
+    for (const [label, override, strErr] of [
+      [
+        "h11",
+        {
+          wav_sha256: DEV47_H11_TRIGGER_FORBIDDEN.wav_sha256,
+          pcmu_sha256: DEV47_H11_TRIGGER_FORBIDDEN.pcmu_sha256,
+        },
+        /h11_trigger_reuse_forbidden/,
+      ],
+      [
+        "other_case",
+        { wav_sha256: h01Clip.original.sha256 },
+        /cross_case_audio_borrowed/,
+      ],
+      [
+        "booking_resp",
+        { pcmu_sha256: bookingClip.transcoded.sha256 },
+        /cross_case_audio_borrowed/,
+      ],
+    ]) {
+      const strDir = writeJsonOnly(
+        `borrow_str_${label}`,
+        earlyBase(1, override),
+      );
+      await assert.rejects(() => reportFromFiles({ records: strDir }), strErr);
+
+      const arrOverride = Object.fromEntries(
+        Object.entries(override).map(([k, v]) => [k, [v]]),
+      );
+      const arrDir = writeJsonOnly(
+        `borrow_arr_${label}`,
+        earlyBase(1, arrOverride),
+      );
+      await assert.rejects(
+        () => reportFromFiles({ records: arrDir }),
+        /record_hash_invalid/,
+      );
+    }
+
+    // 3. Simulated registered 8/11 H10 A through real validateCorpus + reportFromFiles:
+    // source_commit=[sha] must throw record_hash_invalid, valid string sha yields ready=true.
+    const h10Desc = describeAttempt(spec, "utt_h10_01", "registered", 93);
+    const h10Audio = tone(9340);
+    const h10Format = transcodeWavToPcmu(h10Audio.wav);
+    const corpDir = join(dir, "corp");
+    mkdirSync(join(corpDir, "seeds"), { recursive: true });
+    writeFileSync(join(corpDir, "seeds/h10.wav"), h10Audio.wav);
+    writeFileSync(join(corpDir, "seeds/h10.ulaw"), h10Audio.pcmu);
+    const h10ManifestPath = join(corpDir, "manifest.json");
+    writeFileSync(
+      h10ManifestPath,
+      JSON.stringify({
+        schema_version: "1.0.0",
+        utterances: [
+          {
+            utterance_id: `utt_${"e".repeat(32)}`,
+            case_id: "VA-H10",
+            turn_id: "utt_h10_01",
+            speaker_id: `spk_${"b".repeat(32)}`,
+            script_family_id: `script_${"e".repeat(32)}`,
+            recording_session_id: `rec_${"e".repeat(32)}`,
+            partition: "dev_tuning",
+            source_type: "synthetic_tts",
+            source_ref: "cases_86",
+            synthesis: {
+              ...h10Desc.synthesis,
+              input_sha256: h10Desc.input_sha256,
+            },
+            rights: {
+              status: "synthetic_test_only",
+              license: "internal_repo_synthetic_test_only_no_pii",
+              consent_evidence: null,
+            },
+            language_stratum: "cmn_tw_mandarin",
+            accent: "synthetic_mandarin_unspecified",
+            speech_rate: "normal",
+            noise_profile: "quiet_indoor",
+            original: {
+              location: "seeds/h10.wav",
+              sha256: sha256(h10Audio.wav),
+              ...h10Format.originalFormat,
+            },
+            transcoded: {
+              location: "seeds/h10.ulaw",
+              sha256: sha256(h10Audio.pcmu),
+              ...h10Format.transcodedFormat,
+            },
+            scoring_only: { semantic_tags: ["time"] },
+          },
+        ],
+      }),
+    );
+    const h02Gap = makeAttempt("utt_h02_01", h02Fail);
+    const h10Pass8Base = makeAttempt(
+      "utt_h10_01",
+      {
+        Paraformer: positions.map((_, i) => (i < 8 ? h10Ok : h10Fail)),
+        SenseVoice: positions.map((_, i) => (i < 8 ? h10Ok : h10Fail)),
+      },
+      {
+        attempt_id: "utt_h10_01.registered.v93.4",
+        recipe: "registered",
+        voice: 93,
+        take: 4,
+        wav_sha256: sha256(h10Audio.wav),
+        pcmu_sha256: sha256(h10Audio.pcmu),
+        source_commit: "c4107e74da2569029ade4746036358f913601b6f",
+      },
+    );
+    h10Pass8Base.audio = h10Audio;
+
+    const writeFullRecDir = (subdir, h10RecObj) => {
+      const target = join(dir, subdir);
+      mkdirSync(target, { recursive: true });
+      for (const [rec, audio] of [
+        [h02Gap.record, h02Gap.audio],
+        [h10RecObj, h10Audio],
+      ]) {
+        writeFileSync(
+          join(target, `${rec.attempt_id}.json`),
+          JSON.stringify(rec),
+        );
+        writeFileSync(join(target, `${rec.attempt_id}.wav`), audio.wav);
+        writeFileSync(join(target, `${rec.attempt_id}.ulaw`), audio.pcmu);
+      }
+      return target;
+    };
+    const arrCommitDir = writeFullRecDir("h10_arr_commit", {
+      ...h10Pass8Base.record,
+      source_commit: [h10Pass8Base.record.source_commit],
+    });
+    const okCommitDir = writeFullRecDir("h10_ok_commit", h10Pass8Base.record);
+
+    const extraSeeds = [
+      {
+        name: "r6-test-h10-v93",
+        caseId: "VA-H10",
+        turnId: "utt_h10_01",
+        source: "cases_86",
+        kokoroVoice: 93,
+        inputSha256: h10Desc.input_sha256,
+        wavSha256: sha256(h10Audio.wav),
+        pcmuSha256: sha256(h10Audio.pcmu),
+        semanticTags: ["time"],
+      },
+    ];
+    const loaderPath = join(dir, "r6-seed-loader.mjs");
+    writeFileSync(
+      loaderPath,
+      `
+import { registerHooks } from "node:module";
+const extra = ${JSON.stringify(extraSeeds)};
+registerHooks({
+  load(url, context, nextLoad) {
+    if (url.endsWith("/tests/fixtures/voice-audio-e2e/sources.mjs")) {
+      const res = nextLoad(url, context);
+      const orig = res.source.toString();
+      const target = "export const ttsSeeds = Object.freeze(\\n  [";
+      if (!orig.includes(target)) throw new Error("ttsSeeds marker missing");
+      const source = "const __extraR6 = " + JSON.stringify(extra) + ";\\n" +
+        orig.replace(target, "export const ttsSeeds = Object.freeze(\\n  [...__extraR6,");
+      return { format: "module", source, shortCircuit: true };
+    }
+    return nextLoad(url, context);
+  },
+});
+`,
+    );
+    const run = spawnSync(
+      "node",
+      [
+        "--import",
+        pathToFileURL(loaderPath).href,
+        "--input-type=module",
+        "-e",
+        `
+import assert from "node:assert/strict";
+import { reportFromFiles } from ${JSON.stringify(pathToFileURL(scriptPath).href)};
+await assert.rejects(
+  () => reportFromFiles({ records: process.argv[1], manifest: process.argv[3] }),
+  /record_hash_invalid/,
+);
+const rep = await reportFromFiles({ records: process.argv[2], manifest: process.argv[3] });
+const h10 = rep.turns.find((t) => t.turn_id === "utt_h10_01");
+assert.equal(h10.status, "registered_clip_eligible");
+assert.equal(h10.ready, true);
+console.log("OK");
+`,
+        arrCommitDir,
+        okCommitDir,
+        h10ManifestPath,
+      ],
+      { encoding: "utf8", timeout: 60000 },
+    );
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+    assert.equal(run.stdout.trim(), "OK");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

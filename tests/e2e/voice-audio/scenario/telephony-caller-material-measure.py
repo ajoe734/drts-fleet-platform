@@ -107,6 +107,33 @@ def describe(turn, *rest, diagnostic=False):
     return json.loads(proc.stdout)
 
 
+def check_audio_attribution(record):
+    script = HERE / "telephony-caller-material.mjs"
+    payload = json.dumps(
+        {
+            "attempt_id": record.get("attempt_id"),
+            "case_id": record.get("case_id"),
+            "turn_id": record.get("turn_id"),
+            "wav_sha256": record.get("wav_sha256"),
+            "pcmu_sha256": record.get("pcmu_sha256"),
+            "input_sha256": record.get("input_sha256"),
+        },
+        ensure_ascii=False,
+    )
+    proc = subprocess.run(
+        ["node", str(script), "--check-audio-attribution"],
+        input=payload,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise SystemExit(
+            proc.stderr.strip()
+            or f"audio_attribution_check_failed:{record.get('attempt_id')}"
+        )
+
+
 def load_recognisers(options, engines, work):
     with zipfile.ZipFile(options.wheel) as wheel:
         for name in wheel.namelist():
@@ -366,6 +393,7 @@ def validate_replay_identity(record, plan, record_file):
         raise SystemExit(f"wrong_role_or_modality: {record_file}")
     if record.get("session_slot") != plan["session_slot"]:
         raise SystemExit(f"cross_session_mismatch: {record_file}: {record.get('session_slot')}")
+    check_audio_attribution(record)
     if record.get("input_sha256") != plan["input_sha256"]:
         raise SystemExit(f"input_sha256_mismatch: {record_file}")
     origin = record.get("origin")
@@ -442,6 +470,26 @@ def replay(recognisers, manifest, record_file, work):
     accepted = plan.get("accepted_criterion_sha256s", [plan["criterion_sha256"]])
     if record["criterion_sha256"] not in accepted:
         raise SystemExit(f"criterion_mismatch: {record_file}")
+    borrowed = next(
+        (
+            e
+            for e in manifest
+            if (
+                (e.get("original") or {}).get("sha256") == record["wav_sha256"]
+                or (e.get("transcoded") or {}).get("sha256") == record["pcmu_sha256"]
+            )
+            and (
+                e.get("source_type") == "noise_overlay"
+                or e.get("case_id") != record["case_id"]
+                or e.get("turn_id") != record["turn_id"]
+            )
+        ),
+        None,
+    )
+    if borrowed is not None:
+        raise SystemExit(
+            f"cross_case_audio_borrowed: {record_file}: {borrowed.get('case_id')}/{borrowed.get('turn_id')}"
+        )
     is_complete = validate_replay_measurements(
         record, recognisers, plan["rules"]["positions_ms"], record_file
     )

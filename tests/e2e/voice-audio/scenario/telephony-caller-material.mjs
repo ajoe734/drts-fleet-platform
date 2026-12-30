@@ -1525,6 +1525,52 @@ export function judgeText(spec, turnSpec, text, { diagnostic = false } = {}) {
   };
 }
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/u;
+const SHA1_HEX_RE = /^[0-9a-f]{40}$/u;
+
+const isSha256Hex = (value) =>
+  typeof value === "string" && SHA256_HEX_RE.test(value);
+const isSha1Hex = (value) =>
+  typeof value === "string" && SHA1_HEX_RE.test(value);
+
+/**
+ * Enforces repo-wide known audio attribution (H11 trigger exclusion and
+ * cross-case / cross-role / auxiliary / trigger / procedural-noise checks).
+ * Shared by `judgeRecord` and `--check-audio-attribution` (used by measure.py replay).
+ */
+export function assertKnownAudioAttribution(record) {
+  const id = record?.attempt_id;
+  check(
+    isSha256Hex(record?.wav_sha256) && isSha256Hex(record?.pcmu_sha256),
+    `record_hash_invalid:${id}`,
+  );
+
+  // Reject DEV-47 H11 trigger clip reuse across the entire 5-turn group.
+  if (
+    record.wav_sha256 === DEV47_H11_TRIGGER_FORBIDDEN.wav_sha256 ||
+    record.pcmu_sha256 === DEV47_H11_TRIGGER_FORBIDDEN.pcmu_sha256 ||
+    record.input_sha256 === DEV47_H11_TRIGGER_FORBIDDEN.input_sha256
+  ) {
+    throw new Error(`h11_trigger_reuse_forbidden:${id}`);
+  }
+
+  // Reject borrowing any known repo audio asset belonging to another case,
+  // turn, auxiliary catalog, trigger audio, or procedural white noise — even
+  // when reportFromFiles is given a subset manifest omitting that turn.
+  const knownAsset = KNOWN_REPO_AUDIO_ASSETS.find(
+    (asset) =>
+      (asset.wavSha256 === record.wav_sha256 ||
+        asset.pcmuSha256 === record.pcmu_sha256) &&
+      (asset.alwaysForeign ||
+        asset.caseId !== record.case_id ||
+        asset.turnId !== record.turn_id),
+  );
+  check(
+    !knownAsset,
+    `cross_case_audio_borrowed:${id}:${knownAsset?.caseId}/${knownAsset?.turnId}`,
+  );
+}
+
 /**
  * Computes the canonical `attempt_id` implied by a record's origin, turn,
  * recipe, voice, take, and (for corpus clips) PCMU hash prefix.
@@ -1539,11 +1585,7 @@ export function expectedAttemptId(record) {
         record.synthesis === null,
       `origin_invalid:${id}`,
     );
-    check(
-      typeof record.pcmu_sha256 === "string" &&
-        /^[0-9a-f]{64}$/u.test(record.pcmu_sha256),
-      `record_hash_invalid:${id}`,
-    );
+    check(isSha256Hex(record.pcmu_sha256), `record_hash_invalid:${id}`);
     return `${record.turn_id}.corpus.${record.pcmu_sha256.slice(0, 8)}`;
   }
   if (record?.origin === "candidate" || record?.origin === "diagnostic_probe") {
@@ -1594,36 +1636,13 @@ export function judgeRecord(spec, record) {
   );
 
   check(
-    /^[0-9a-f]{64}$/u.test(record.wav_sha256) &&
-      /^[0-9a-f]{64}$/u.test(record.pcmu_sha256) &&
-      /^[0-9a-f]{40}$/u.test(record.source_commit),
+    isSha256Hex(record.wav_sha256) &&
+      isSha256Hex(record.pcmu_sha256) &&
+      isSha1Hex(record.source_commit),
     `record_hash_invalid:${id}`,
   );
 
-  // Reject DEV-47 H11 trigger clip reuse across the entire 5-turn group.
-  if (
-    record.wav_sha256 === DEV47_H11_TRIGGER_FORBIDDEN.wav_sha256 ||
-    record.pcmu_sha256 === DEV47_H11_TRIGGER_FORBIDDEN.pcmu_sha256 ||
-    record.input_sha256 === DEV47_H11_TRIGGER_FORBIDDEN.input_sha256
-  ) {
-    throw new Error(`h11_trigger_reuse_forbidden:${id}`);
-  }
-
-  // Reject borrowing any known repo audio asset belonging to another case,
-  // turn, auxiliary catalog, trigger audio, or procedural white noise — even
-  // when reportFromFiles is given a subset manifest omitting that turn.
-  const knownAsset = KNOWN_REPO_AUDIO_ASSETS.find(
-    (asset) =>
-      (asset.wavSha256 === record.wav_sha256 ||
-        asset.pcmuSha256 === record.pcmu_sha256) &&
-      (asset.alwaysForeign ||
-        asset.caseId !== record.case_id ||
-        asset.turnId !== record.turn_id),
-  );
-  check(
-    !knownAsset,
-    `cross_case_audio_borrowed:${id}:${knownAsset?.caseId}/${knownAsset?.turnId}`,
-  );
+  assertKnownAudioAttribution(record);
 
   // Enforce origin rules.
   const isDiagnostic = record.origin === "diagnostic_probe";
@@ -1713,7 +1732,10 @@ export function judgeRecord(spec, record) {
   const { positions_ms: positions, minimum_positions: minimum } = spec.rules;
   const names = Object.keys(spec.engines).sort();
   check(
-    isDeepStrictEqual(Object.keys(record.measurements).sort(), names),
+    record.measurements !== null &&
+      typeof record.measurements === "object" &&
+      !Array.isArray(record.measurements) &&
+      isDeepStrictEqual(Object.keys(record.measurements).sort(), names),
     `recognizers_invalid:${id}`,
   );
 
@@ -2375,6 +2397,13 @@ export async function reportFromFiles({ records: directory, manifest }) {
 }
 
 async function main(args) {
+  if (args[0] === "--check-audio-attribution") {
+    const payload = JSON.parse(readFileSync(0, "utf8"));
+    assertKnownAudioAttribution(payload);
+    console.log(JSON.stringify({ ok: true }));
+    return;
+  }
+
   if (args[0] === "--check-source") {
     const spec = readSpecification();
     const out = {
