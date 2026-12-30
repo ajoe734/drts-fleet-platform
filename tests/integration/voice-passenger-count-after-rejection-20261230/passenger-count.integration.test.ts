@@ -1,9 +1,12 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type {
-  VoiceAgentToolCall,
-  VoiceCapabilityTokenClaims,
-  VoiceToolExecutionResult,
+import {
+  VoiceControlOwnerSchema,
+  VoiceDialogStateSchema,
+  VoiceMediaStateSchema,
+  type VoiceAgentToolCall,
+  type VoiceCapabilityTokenClaims,
+  type VoiceToolExecutionResult,
 } from "@drts/contracts";
 import type { VoiceCapabilityGuard } from "../../../apps/api/src/common/auth/voice-capability.guard";
 import { VoiceLocationService } from "../../../apps/api/src/modules/geo/voice-location.service";
@@ -58,9 +61,20 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
     // the worker's actual scopes, trusted context and tool arguments unchanged.
     function client(dispatched: VoiceAgentToolCall[]): Api {
       const tokens = new Map<string, VoiceCapabilityTokenClaims>();
+      // The repository returns strings for these three worker enums.
+      function workerSession(
+        row: Awaited<ReturnType<typeof sessions.getSession>>,
+      ) {
+        return {
+          ...row,
+          controlOwner: VoiceControlOwnerSchema.parse(row.controlOwner),
+          dialogState: VoiceDialogStateSchema.parse(row.dialogState),
+          mediaState: VoiceMediaStateSchema.parse(row.mediaState),
+        };
+      }
       return {
         getSession: async (sid) => ({
-          session: await sessions.getSession(sid),
+          session: workerSession(await sessions.getSession(sid)),
         }),
         issueCapability: async (request) => {
           const token = randomUUID();
@@ -75,14 +89,19 @@ describe.skipIf(!process.env.UV_BOOKING_TEST_DATABASE_URL)(
           tokens.set(token, claims);
           return { token, claims, tokenType: "Bearer", expiresIn: 300 };
         },
-        getDialogueSnapshotRestoration: (sid) =>
-          sessions.getDialogueSnapshotRestoration(sid),
+        getDialogueSnapshotRestoration: async (sid) => {
+          const { session, snapshot } =
+            await sessions.getDialogueSnapshotRestoration(sid);
+          return { session: workerSession(session), snapshot };
+        },
         resolveInput: async (sid, _token, c) => ({
-          session: await sessions.resolveInput(
-            sid,
-            c.expectedSessionVersion,
-            c.inputEpoch,
-            c.resolution,
+          session: workerSession(
+            await sessions.resolveInput(
+              sid,
+              c.expectedSessionVersion,
+              c.inputEpoch,
+              c.resolution,
+            ),
           ),
         }),
         persistDialogueSnapshot: (sid, token, c) => {
