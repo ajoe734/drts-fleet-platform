@@ -37903,4 +37903,78 @@ describe("paired carrier media start phase", () => {
       await eachWay(run);
     },
   );
+
+  it.each(
+    (
+      [
+        "before his StasisStart",
+        "while the holder is looked up",
+        "while he is looked up",
+      ] as const
+    ).flatMap((when) =>
+      toldEnds.flatMap((type) =>
+        eitherTime.map((isStartTold) => ({ when, type, isStartTold })),
+      ),
+    ),
+  )(
+    "serves a caller although PBX tells $when the $type of one created before him, of whom it told nothing else (that one's StasisStart follows: $isStartTold)",
+    async ({ when, type, isStartTold }) => {
+      const run = async (paired: boolean, isBeforeEnded: boolean) => {
+        const pbx = scriptedPbx();
+        const gate = deferred<void>();
+        const c = callersInTurn(pbx, { paired, isTimed: false });
+        const { f } = c;
+        const [before, he] = [c.callers[1]!, c.callers[2]!];
+        before.endedAt = he.inbound.timestamp;
+        he.held.creationtime = he.inbound.timestamp;
+        const tellIt = () =>
+          f.fireAri({
+            ...endOf(before.inbound),
+            type,
+            channel: before.held,
+            cause: 16,
+            timestamp: before.endedAt,
+          });
+        try {
+          await c.start(0);
+          await c.connect();
+          if (when === "before his StasisStart") await tellIt();
+          else
+            pbx.script.next.push(
+              ...(when === "while he is looked up" ? [asHeld] : []),
+              once(gate.promise),
+            );
+          const asked =
+            pbx.script.reads + (when === "while he is looked up" ? 2 : 1);
+          await c.start(2);
+          await until(f, () => pbx.script.reads >= asked);
+          if (when !== "before his StasisStart") await tellIt();
+          if (isBeforeEnded) await c.tell(0);
+          gate.resolve();
+          await until(f, () => c.getAdmissions() === 2);
+          if (isStartTold) await f.fireAri(before.inbound);
+          await c.connect();
+          await pause();
+          expect({
+            paired,
+            isBeforeEnded,
+            admissions: c.getAdmissions(),
+            active: f.gateway.controller.activeCarrierCalls,
+            hangups: deletesOf(f, "chan-1"),
+            isHis: pbx.held.get("chan-1") === he.held,
+          }).toEqual({
+            paired,
+            isBeforeEnded,
+            admissions: 2,
+            active: 1,
+            hangups: 0,
+            isHis: true,
+          });
+        } finally {
+          f.cleanup();
+        }
+      };
+      await eachWay(run);
+    },
+  );
 });

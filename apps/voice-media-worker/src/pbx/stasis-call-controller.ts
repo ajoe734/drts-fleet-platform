@@ -5725,10 +5725,12 @@ export class StasisCallController extends EventEmitter {
     });
   }
 
-  /** Whether PBX told an end that was his own as far as is known by now. `ended`
-   * is what it looked like when that was told. */
+  /** Whether PBX told an end since he was held that was his own as far as is
+   * known by now. `ended` is what it looked like when that was told. */
   private isToldToEnd(held: HeldChannel): boolean {
-    return (held.toldEnds ?? []).some((end) => !this.isOfAnother(held, end));
+    return (held.toldEnds ?? []).some(
+      (end) => !end.isToldFirst && !this.isOfAnother(held, end),
+    );
   }
 
   private noteToldEnd(
@@ -5848,13 +5850,15 @@ export class StasisCallController extends EventEmitter {
 
   /** Whether this end is that of another one than `held`, as far as anything
    * tells the two apart. Whoever had the id before was gone when PBX created
-   * `held`. Otherwise the creation time tells, or that the events of a channel
-   * leave it out always or never. If both fit alike, PBX is asked about `held`:
-   * at once, unless he had entered when this was told. */
+   * `held`. Otherwise the creation time tells, also the one that PBX answered,
+   * or that the events of a channel leave it out always or never. If both fit
+   * alike, PBX is asked about `held`: at once, unless he had entered when this
+   * was told. */
   private isOfAnother(held: HeldChannel, end: ToldEnd): boolean {
     const { creationtime, timestamp, type, isToldFirst, others } = end;
     if (!type) return false;
-    const createdAt = parseAriTime(asAnswered(held).channel.creationtime);
+    const answered = asAnswered(held);
+    const createdAt = parseAriTime(answered.channel.creationtime);
     const at = parseAriTime(timestamp);
     const { name } = held.channel;
     const told: EndOf = {
@@ -5862,6 +5866,7 @@ export class StasisCallController extends EventEmitter {
       channel: { name, ...(creationtime !== undefined && { creationtime }) },
       timestamp,
     };
+    if (fitOfEnd(answered, told) === 0) return true;
     const his = fitOfEnd(held, told);
     return this.othersAt(held, told, others).some((other) => {
       const fit = fitOfEnd(other, told);
