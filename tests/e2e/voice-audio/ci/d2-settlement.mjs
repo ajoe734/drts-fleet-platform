@@ -22,20 +22,35 @@ import { verifyUploadSummary } from "./upload-summary.mjs";
 const need = (ok) => check(ok, "settlement", "unverified");
 const supplied = (value) => need(value !== undefined);
 const identity = { runId: positive, attempt: oneOf(1), jobId: positive };
-const controlShape = shape({
-  ...identity,
-  controllerSha: commitSha,
-  candidateSha: commitSha,
-  approvalSha256: hash,
-  authorizationSha256: hash,
-  pricingSha256: hash,
-  holdUsdMicros: positive,
-  budgetReservation: controlledArtifact,
-  costReceipt: supplied,
-  request: supplied,
-  preflight: supplied,
-  uploadControl: supplied,
-});
+const controlShape = shape(
+  {
+    ...identity,
+    controllerSha: commitSha,
+    candidateSha: commitSha,
+    approvalSha256: hash,
+    authorizationSha256: hash,
+    pricingSha256: hash,
+    holdUsdMicros: positive,
+    budgetReservation: controlledArtifact,
+    request: supplied,
+    preflight: supplied,
+    uploadControl: supplied,
+  },
+  { costReceipt: supplied },
+);
+const evidenceShape = shape(
+  {},
+  {
+    run: supplied,
+    job: supplied,
+    source: supplied,
+    artifacts: supplied,
+    upload: supplied,
+    costBytes: supplied,
+    record: supplied,
+    receiptBytes: supplied,
+  },
+);
 const pinShape = shape({ ...identity, recordSha256: hash });
 const conclusion = oneOf(
   "success",
@@ -47,6 +62,7 @@ const conclusion = oneOf(
 
 function githubMatches(control, run, job) {
   const { runId, attempt, jobId, controllerSha, uploadControl } = control;
+  positive(run.workflow_id, "workflow");
   return (
     controllerSha !== "0".repeat(40) &&
     run.repository.full_name === "ajoe734/drts-fleet-platform" &&
@@ -203,7 +219,7 @@ function caseCost(row) {
   return cost;
 }
 
-function checkCase(row, record, artifacts) {
+function checkCase(row, record, artifacts, { runId, attempt, jobId }) {
   const { execution } = record;
   need(row.caseId === record.caseId);
   if (!execution) {
@@ -221,6 +237,12 @@ function checkCase(row, record, artifacts) {
   const sessions = new Set(
     provider?.events.map((event) => event.sessionIdHash),
   );
+  const opened = new Set();
+  for (const { kind, sessionIdHash } of provider?.events ?? []) {
+    if (kind !== "session_created") continue;
+    need(!opened.has(sessionIdHash));
+    opened.add(sessionIdHash);
+  }
   for (const tool of tools ?? [])
     need(sessions.has(tool.providerSessionIdHash));
   if (media?.assistantOutput)
@@ -243,9 +265,13 @@ function checkCase(row, record, artifacts) {
   }
   need(usage.billedUsdMicros === caseCost(row));
   need(
-    manifestBytes({ runIdHash: record.runIdHash, ...row }).equals(
-      artifacts.get(usage.trace.uri),
-    ),
+    manifestBytes({
+      runId,
+      attempt,
+      jobId,
+      runIdHash: record.runIdHash,
+      ...row,
+    }).equals(artifacts.get(usage.trace.uri)),
   );
 }
 
@@ -283,6 +309,21 @@ function reading(read) {
   }
 }
 
+// validateBundle rejects an overrun with no COST_BUDGET failure marker.
+// Retain that observed amount even if both external receipts are missing.
+function readUsage(bundle, pins) {
+  try {
+    return validateBundle(bundle, pins);
+  } catch (error) {
+    if (error.code !== "cost_ceiling_exceeded") return null;
+    const billedUsdMicros = bundle.cases.reduce(
+      (sum, row) => sum + (row.execution?.observed.usage?.billedUsdMicros ?? 0),
+      0,
+    );
+    return { billedUsdMicros, budgetExceeded: true, budgetVerified: false };
+  }
+}
+
 /**
  * Compare private, independently obtained snapshots after teardown. This
  * function never writes a ledger, generates a pin, or releases a reservation.
@@ -300,6 +341,7 @@ export async function verifyD2Settlement(control, evidence, pin) {
     const locked = structuredClone(control);
     const approved = preflightApprovedD2(locked.request, locked.preflight);
     if (approved.ok) hold = Math.max(hold, approved.holdUsdMicros);
+    const snapshot = structuredClone(evidence);
     const {
       run,
       job,
@@ -309,12 +351,12 @@ export async function verifyD2Settlement(control, evidence, pin) {
       costBytes,
       record,
       receiptBytes,
-    } = structuredClone(evidence);
+    } = snapshot;
     const independent = structuredClone(pin);
     const { uploadControl } = locked;
     const bundle = source?.bundle;
     const bill = reading(() => readCosts(locked, costBytes));
-    const summary = reading(() => validateBundle(bundle, uploadControl.pins));
+    const summary = readUsage(bundle, uploadControl.pins);
     const total = reading(() => {
       list(chargeShape, 1)(bill.cases, "charges");
       const cost = bill.cases.reduce((sum, row) => sum + caseCost(row), 0);
@@ -330,10 +372,8 @@ export async function verifyD2Settlement(control, evidence, pin) {
         : 0,
     );
 
-    reason = "cost_receipt_unverified";
-    need(locked.costReceipt);
-    reason = "invalid_control";
     controlShape(locked, "control");
+    evidenceShape(snapshot, "evidence");
     reason = "github_mismatch";
     need(githubMatches(locked, run, job));
     reason = "approval_mismatch";
@@ -352,7 +392,7 @@ export async function verifyD2Settlement(control, evidence, pin) {
     reason = "charges_unverified";
     need(total !== null && bill.cases.length === bundle.cases.length);
     for (const [i, row] of bill.cases.entries())
-      checkCase(row, bundle.cases[i], artifacts);
+      checkCase(row, bundle.cases[i], artifacts, locked);
     need(total === bill.billedUsdMicros && total === summary.billedUsdMicros);
     reason = "zero_unverified";
     need(
@@ -371,6 +411,11 @@ export async function verifyD2Settlement(control, evidence, pin) {
     reason = "receipt_unverified";
     verifyArtifactBytes(settlementReceipt, receiptBytes);
     need(expected.equals(receiptBytes));
+    need(
+      !locked.preflight.spend.records.some(
+        (prior) => prior.settlementReceipt?.uri === settlementReceipt.uri,
+      ),
+    );
     reason = "pin_mismatch";
     pinShape(independent, "pin");
     need(

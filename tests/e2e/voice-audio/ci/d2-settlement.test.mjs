@@ -43,9 +43,9 @@ const { example, artifactBytes, resealCases } = await import(
   ).toString("base64")}`
 );
 
-const now = "2026-12-12T11:59:59.000Z";
-const validFrom = "2026-12-12T11:00:00.000Z";
-const validUntil = "2026-12-12T13:00:00.000Z";
+const now = "2026-12-29T11:59:59.000Z";
+const validFrom = "2026-12-29T11:00:00.000Z";
+const validUntil = "2026-12-29T13:00:00.000Z";
 const controllerSha = "cd".repeat(20);
 const hold = 4_000_000;
 const name = "D2 approval and budget preflight";
@@ -217,7 +217,7 @@ async function publish(f) {
 
 async function fixture(
   conclusion = "failure",
-  { runId = 31, zero = false, cost = zero ? 0 : 1000 } = {},
+  { runId = 31, zero = false, cost = zero ? 0 : 1000, mixed = false } = {},
 ) {
   const jobId = runId * 10;
   const run = { runId, attempt: 1 };
@@ -225,8 +225,22 @@ async function fixture(
   const caseId = success ? "VA-R03" : "VA-R06";
   const { bundle, pins } = example({ caseKey: caseId });
   const { execution } = bundle.cases[0];
+  execution.startedAt = "2026-12-29T12:00:00.000Z";
+  execution.endedAt = "2026-12-29T12:00:01.000Z";
   const { observed, correlation } = execution;
   const { scope } = bundle.run;
+  bundle.cases[0].runIdHash = bundle.run.runIdHash = id("run-" + runId);
+  scope.runNamespaceHash = observed.db.namespaceHash = id("namespace-" + runId);
+  if (mixed) {
+    bundle.plan.cases.push(example({ caseKey: "VA-R03" }).bundle.plan.cases[0]);
+    bundle.cases.push({
+      caseId: "VA-R03",
+      runIdHash: bundle.run.runIdHash,
+      version: 2,
+      status: "not_run",
+    });
+    bundle.run.planSha256 = pins.planSha256 = manifestSha256(bundle.plan);
+  }
   const { candidateSha } = scope;
   const profile = PINNED_PRICED_PROFILES[0];
   Object.assign(observed.provider, profile);
@@ -238,7 +252,12 @@ async function fixture(
   const planned = { ...scope };
   delete planned.executionAuthorization;
   delete planned.budgetReservation;
-  const snapshot = grant(run, candidateSha, planned, [caseId]);
+  const snapshot = grant(
+    run,
+    candidateSha,
+    planned,
+    bundle.plan.cases.map((entry) => entry.caseId),
+  );
   const reservation = {
     version: 1,
     taskId: policy.taskId,
@@ -296,7 +315,14 @@ async function fixture(
       inputTokens: n * 10,
       outputTokens: n * 8,
       billedUsdMicros: cost,
-      trace: stage(manifestBytes({ runIdHash: bundle.run.runIdHash, ...row })),
+      trace: stage(
+        manifestBytes({
+          ...run,
+          jobId,
+          runIdHash: bundle.run.runIdHash,
+          ...row,
+        }),
+      ),
     });
   }
   const identity = {
@@ -360,6 +386,16 @@ async function fixture(
     billedUsdMicros: cost,
     cases: [row],
   };
+  if (mixed)
+    bill.cases.push({
+      caseId: "VA-R03",
+      attemptIdHash: null,
+      connections: [],
+      jobCpuUsdMicros: 0,
+      jobMemoryUsdMicros: 0,
+      ttsUsdMicros: 0,
+      geoUsdMicros: 0,
+    });
   const f = { control, evidence, pin, bill };
   await publish(f);
   return f;
@@ -392,6 +428,23 @@ test("a passing v2 bundle and a completed job settle only the actual cost", asyn
 test("a failed two-connection call still settles its cost", async () => {
   const f = await fixture();
   assert.deepEqual(await verify(f), result("failure", 1000));
+});
+
+test("a cancelled batch still needs a distinct bill entry for the unstarted case", async () => {
+  const original = await fixture("cancelled", { mixed: true });
+  assert.deepEqual(await verify(original), result("cancelled", 1000));
+  for (const change of [
+    (rows) => rows.pop(),
+    (rows) => rows.reverse(),
+    (rows) => (rows[1].caseId = rows[0].caseId),
+    (rows) => (rows[1].attemptIdHash = rows[0].attemptIdHash),
+    (rows) => rows[1].connections.push(rows[0].connections[0]),
+  ]) {
+    const f = structuredClone(original);
+    change(f.bill.cases);
+    sealBill(f);
+    await refused(f, "charges_unverified");
+  }
 });
 
 // Only the transport and the three stores are simulated. Pass the original
@@ -566,6 +619,7 @@ test("replay the real approval with its receipt, rates, environment and reservat
   const original = await fixture();
   for (const change of [
     (c) => (c.approvalSha256 = id("other")),
+    (c) => c.holdUsdMicros--,
     (c) => (c.authorizationSha256 = id("other")),
     (c) => (c.pricingSha256 = id("other")),
     (c) => (c.preflight.approval.history[0].state = "rejected"),
@@ -745,7 +799,11 @@ test("a one-micro overrun is never truncated, even without settlement bytes", as
   await refused(f, "budget_exceeded", hold + 1);
   delete f.evidence.receiptBytes;
   await refused(f, "budget_exceeded", hold + 1);
+  delete f.evidence.record;
+  delete f.evidence.costBytes;
+  await refused(f, "budget_exceeded", hold + 1);
   exact.evidence.record.settledUsdMicros = hold + 1;
+  delete exact.evidence.costBytes;
   await refused(exact, "budget_exceeded", hold + 1);
 });
 
@@ -787,4 +845,73 @@ test("mutation during async artifact verification cannot swap the settlement or 
     await verifyD2Settlement(null, null, null),
     result(null, policy.perRunUsdMicros, "invalid_control"),
   );
+});
+
+test("an earlier unsettled row cannot already reference this receipt", async () => {
+  const f = await fixture();
+  const { record } = f.evidence;
+  const { spend } = f.control.preflight;
+  const prior = { ...record, runId: 1 };
+  delete prior.settledUsdMicros;
+  spend.records.push(prior);
+  spend.runs.push({
+    runId: 1,
+    attempt: 1,
+    recordSha256: manifestSha256(prior),
+  });
+  assert.equal(
+    preflightApprovedD2(f.control.request, f.control.preflight).ok,
+    true,
+  );
+  await refused(f, "receipt_unverified");
+});
+
+test("a complete replacement with a cheaper total cannot replace the independent pin", async () => {
+  const original = await fixture();
+  const lower = await fixture("failure", { cost: 999 });
+  lower.pin = original.pin;
+  await refused(lower, "pin_mismatch");
+  delete lower.pin;
+  await refused(lower, "pin_mismatch");
+  lower.evidence.pin = {
+    ...original.pin,
+    recordSha256: manifestSha256(lower.evidence.record),
+  };
+  await refused(lower, "invalid_control");
+});
+
+test("the final bill alone preserves an overrun when the usage or record is absent", async () => {
+  const f = await fixture("cancelled", { cost: hold + 1 });
+  delete f.evidence.record;
+  delete f.evidence.source.bundle.cases[0].execution.observed.usage;
+  await publish(f);
+  await refused(f, "budget_exceeded", hold + 1);
+});
+
+test("an altered usage original or a different session count cannot be hidden by a matching upload", async () => {
+  const original = await fixture();
+  for (const change of [
+    (observed) => (observed.usage.trace = observed.provider.timeline),
+    (observed) => observed.usage.providerSessions--,
+    (observed) => observed.provider.events.splice(-2),
+    (observed) => observed.provider.events.push(observed.provider.events[0]),
+    (observed) => observed.usage.billedUsdMicros++,
+    (observed) => (observed.usage.billedUsdMicros = 0),
+  ]) {
+    const f = structuredClone(original);
+    change(f.evidence.source.bundle.cases[0].execution.observed);
+    await publish(f);
+    await refused(f, "charges_unverified");
+  }
+});
+
+test("over-budget usage cannot hide behind a successful job lacking the required failure marker", async () => {
+  const f = await fixture("success");
+  const { bundle } = f.evidence.source;
+  bundle.cases[0].execution.observed.usage.billedUsdMicros = hold + 1;
+  resealCases(bundle);
+  f.control.uploadControl.runSha256 = manifestSha256(bundle.run);
+  delete f.evidence.costBytes;
+  delete f.evidence.record;
+  await refused(f, "budget_exceeded", hold + 1);
 });
