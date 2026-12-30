@@ -32,9 +32,10 @@ RETENTION_TARGETS: tuple[tuple[str, str, str, float], ...] = (
 )
 
 # Seconds before a release prune is killed. It gets less than that for itself:
-# killed halfway, it leaves a release without its lock and no word of the rest.
+# killed halfway, it leaves a release out of its place until the next one, and no
+# word of the rest.
 RELEASE_PRUNE_TIMEOUT = 300
-# Seconds it then has to put the lock back and write its record. The supervisor
+# Seconds it then has to put the release back and write its record. The supervisor
 # has 30 to stop in, and needs some of them itself.
 RELEASE_PRUNE_STOP_TIMEOUT = 15
 
