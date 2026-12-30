@@ -59,6 +59,10 @@ export class ImmediateBookingQuestionGuard {
     return this.phase === "awaiting_audio" ? this.questionGeneration : null;
   }
 
+  getGeneration(): number {
+    return this.questionGeneration;
+  }
+
   checkToolCall(
     call: VoiceAgentToolCall,
     correlationRef: string,
@@ -142,8 +146,16 @@ export class ImmediateBookingQuestionGuard {
     }
   }
 
-  /** Clears the ask cycle while keeping the call-wide clarification count (N3/N4). */
-  clearRecord(): void {
+  /** Clears the ask cycle while keeping the call-wide clarification count (N3/N4).
+   * When `throughGeneration` is provided, preserves any newer ask cycle issued
+   * after that generation. */
+  clearRecord(throughGeneration?: number): void {
+    if (
+      throughGeneration !== undefined &&
+      this.questionGeneration > throughGeneration
+    ) {
+      return;
+    }
     this.phase = "idle";
     this.questionGeneration += 1;
   }

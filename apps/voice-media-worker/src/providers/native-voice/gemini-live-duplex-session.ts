@@ -108,6 +108,15 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   private readonly bookingTimingIntent = new BookingTimingIntentTracker();
   private readonly immediateBookingQuestion =
     new ImmediateBookingQuestionGuard();
+  private readonly proposalClearedConfirmationCallIds = new Map<
+    string,
+    number
+  >();
+  private clearedFallbackRelay: {
+    result: VoiceToolExecutionResult;
+    throughGeneration: number;
+  } | null = null;
+  private clearedFallbackRelayToken = 0;
   private directCallerInSpeech = false;
   private emittingSessionReady = false;
   private routeFrameStage:
@@ -544,7 +553,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
           submitted = true;
           child.submitToolResult(event.callId, result);
           if (relay && this.connection === parent)
-            this.relayConfirmationResult(result);
+            this.relayConfirmationResultInternal(result, true);
         } finally {
           close();
         }
@@ -555,6 +564,10 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
           event.proposal.args.decision === "correct")
       ) {
         this.immediateBookingQuestion.clearRecord();
+        this.recordProposalClearedConfirmation(
+          callId,
+          this.immediateBookingQuestion.getGeneration(),
+        );
       }
       this.emit({
         ...event,
@@ -621,15 +634,56 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     });
   }
 
+  private recordProposalClearedConfirmation(
+    callId: string,
+    generation: number,
+  ): void {
+    this.proposalClearedConfirmationCallIds.set(callId, generation);
+    if (this.proposalClearedConfirmationCallIds.size > 64) {
+      const oldest = this.proposalClearedConfirmationCallIds
+        .keys()
+        .next().value;
+      if (oldest !== undefined) {
+        this.proposalClearedConfirmationCallIds.delete(oldest);
+      }
+    }
+  }
+
+  private armClearedFallbackRelay(
+    result: VoiceToolExecutionResult,
+    throughGeneration: number,
+  ): void {
+    const token = ++this.clearedFallbackRelayToken;
+    this.clearedFallbackRelay = { result, throughGeneration };
+    queueMicrotask(() => {
+      if (this.clearedFallbackRelayToken === token) {
+        this.clearedFallbackRelay = null;
+      }
+    });
+  }
+
   /** Give the continuing call the actual result as context, never as a
    * response to an unrelated function on that socket. */
   relayConfirmationResult(result: VoiceToolExecutionResult): void {
+    this.relayConfirmationResultInternal(result, false);
+  }
+
+  private relayConfirmationResultInternal(
+    result: VoiceToolExecutionResult,
+    skipImmediateClear: boolean,
+  ): void {
+    let throughGeneration: number | undefined;
+    if (this.clearedFallbackRelay?.result === result) {
+      throughGeneration = this.clearedFallbackRelay.throughGeneration;
+      this.clearedFallbackRelay = null;
+    }
     if (
+      !skipImmediateClear &&
       !this.isolatedInstructions &&
       result.tool === "respond_to_confirmation" &&
       isConfirmationRejectedOrCorrected(result)
     ) {
-      this.immediateBookingQuestion.clearRecord();
+      this.immediateBookingQuestion.clearRecord(throughGeneration);
     }
     this.sendClientText(
       `[CONFIRMATION_RESULT] ${JSON.stringify(result)}`,
@@ -653,6 +707,14 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   }
 
   sendToolResponse(callId: string, response: JsonObject): void {
+    this.sendToolResponseInternal(callId, response, false);
+  }
+
+  private sendToolResponseInternal(
+    callId: string,
+    response: JsonObject,
+    skipImmediateClear: boolean,
+  ): void {
     const prefix = `${this.connection?.generation}:`;
     if (!this.connection?.sessionReady || !callId.startsWith(prefix)) {
       throw new Error("Gemini Live tool call is no longer active");
@@ -660,12 +722,16 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     const wireId = callId.slice(prefix.length);
     const name = this.toolCalls.get(wireId);
     if (!name) throw new Error("Gemini Live tool call is no longer active");
+    const clearedAtGeneration =
+      this.proposalClearedConfirmationCallIds.get(callId);
+    this.proposalClearedConfirmationCallIds.delete(callId);
     if (
+      !skipImmediateClear &&
       !this.isolatedInstructions &&
       name === "respond_to_confirmation" &&
       isConfirmationRejectedOrCorrected(response)
     ) {
-      this.immediateBookingQuestion.clearRecord();
+      this.immediateBookingQuestion.clearRecord(clearedAtGeneration);
     }
     this.toolCalls.set(wireId, null);
     this.send({
@@ -680,18 +746,41 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     result: VoiceToolExecutionResult,
     relay = true,
   ): void {
-    if (
+    const clearedAtGeneration =
+      this.proposalClearedConfirmationCallIds.get(callId);
+    this.proposalClearedConfirmationCallIds.delete(callId);
+    const isRejectedOrCorrected =
       !this.isolatedInstructions &&
       result.tool === "respond_to_confirmation" &&
-      isConfirmationRejectedOrCorrected(result)
-    ) {
-      this.immediateBookingQuestion.clearRecord();
+      isConfirmationRejectedOrCorrected(result);
+    if (isRejectedOrCorrected) {
+      this.immediateBookingQuestion.clearRecord(clearedAtGeneration);
     }
+    const fallbackGeneration =
+      clearedAtGeneration ?? this.immediateBookingQuestion.getGeneration();
     if (callId === this.evaluation?.callId) {
-      this.evaluation.submit?.(result, relay);
+      try {
+        this.evaluation.submit?.(result, relay);
+      } catch (error) {
+        if (relay && isRejectedOrCorrected) {
+          this.armClearedFallbackRelay(result, fallbackGeneration);
+        }
+        throw error;
+      }
       return;
     }
-    this.sendToolResponse(callId, result as unknown as JsonObject);
+    try {
+      this.sendToolResponseInternal(
+        callId,
+        result as unknown as JsonObject,
+        true,
+      );
+    } catch (error) {
+      if (relay && isRejectedOrCorrected) {
+        this.armClearedFallbackRelay(result, fallbackGeneration);
+      }
+      throw error;
+    }
   }
 
   appendApplicationEvent(event: DurableApplicationEvent): void {
@@ -720,6 +809,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     this.directCallerInSpeech = false;
     this.emittingSessionReady = false;
     this.clearRouteFrameObservation();
+    this.proposalClearedConfirmationCallIds.clear();
+    this.clearedFallbackRelay = null;
+    this.clearedFallbackRelayToken += 1;
     this.bookingTimingIntent.reset();
     this.immediateBookingQuestion.reset();
     this.disconnect(reason);
@@ -1034,6 +1126,17 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
           });
           continue;
         }
+        if (
+          !useTranscriptGuard &&
+          result.data.name === "respond_to_confirmation" &&
+          (result.data.args.decision === "reject" ||
+            result.data.args.decision === "correct")
+        ) {
+          this.recordProposalClearedConfirmation(
+            callId,
+            this.immediateBookingQuestion.getGeneration(),
+          );
+        }
       }
       this.toolCalls.set(id, result.data.name);
       this.turnToolCallIds.add(id);
@@ -1248,6 +1351,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     this.cancelEmptyTurnNudge();
     this.directCallerInSpeech = false;
     this.clearRouteFrameObservation();
+    this.proposalClearedConfirmationCallIds.clear();
+    this.clearedFallbackRelay = null;
+    this.clearedFallbackRelayToken += 1;
     if (!this.isolatedInstructions) {
       this.immediateBookingQuestion.clearRecord();
     }

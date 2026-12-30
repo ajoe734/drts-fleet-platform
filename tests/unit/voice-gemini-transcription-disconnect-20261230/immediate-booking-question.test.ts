@@ -2107,3 +2107,424 @@ describe("Round 6 Codex regressions: N3 proposal-time reject/correct invalidatio
     }
   });
 });
+
+describe("Round 7 Codex regressions: same-decision confirmation settlement preserves post-decision needs_input (N2/N4)", () => {
+  it("unit guard: clearRecord(throughGeneration) preserves newer ask cycles while unconditional clearRecord() clears", () => {
+    const onDemand = {
+      name: "prepare_booking" as const,
+      args: ON_DEMAND_ARGS,
+    };
+
+    // awaiting_audio preserved
+    const gAudio = new ImmediateBookingQuestionGuard();
+    const genBeforeAudioAsk = gAudio.getGeneration();
+    expect(gAudio.checkToolCall(onDemand, "c1")?.outcome).toBe("needs_input");
+    gAudio.clearRecord(genBeforeAudioAsk);
+    expect(gAudio.getSnapshot()).toMatchObject({
+      phase: "awaiting_audio",
+      clarificationCount: 1,
+    });
+    gAudio.clearRecord();
+    expect(gAudio.getSnapshot().phase).toBe("idle");
+
+    // awaiting_caller preserved
+    const gCaller = new ImmediateBookingQuestionGuard();
+    const genBeforeCallerAsk = gCaller.getGeneration();
+    expect(gCaller.checkToolCall(onDemand, "c1")?.outcome).toBe("needs_input");
+    expect(gCaller.noteModelAudio()).toBe(true);
+    gCaller.clearRecord(genBeforeCallerAsk);
+    expect(gCaller.getSnapshot().phase).toBe("awaiting_caller");
+    gCaller.clearRecord(gCaller.getGeneration());
+    expect(gCaller.getSnapshot().phase).toBe("idle");
+
+    // ready preserved
+    const gReady = new ImmediateBookingQuestionGuard();
+    const genBeforeReadyAsk = gReady.getGeneration();
+    expect(gReady.checkToolCall(onDemand, "c1")?.outcome).toBe("needs_input");
+    expect(gReady.noteModelAudio()).toBe(true);
+    gReady.noteCallerSpeech();
+    gReady.clearRecord(genBeforeReadyAsk);
+    expect(gReady.getSnapshot().phase).toBe("ready");
+    gReady.clearRecord();
+    expect(gReady.getSnapshot().phase).toBe("idle");
+  });
+
+  const sendRespondAndAsk = (
+    rig: ReturnType<typeof createGeminiSessionRig>,
+    wire: RealisticGeminiWire,
+    decision: "reject" | "correct",
+    mode: "batch" | "back_to_back",
+    askId = "ask",
+  ) => {
+    if (mode === "batch") {
+      wire.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "respond",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_one", decision },
+            },
+            { id: askId, name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+    } else {
+      rig.callTool(wire, "respond", "respond_to_confirmation", {
+        proposal_ref: "prop_one",
+        decision,
+      });
+      rig.callTool(wire, askId, "prepare_booking", ON_DEMAND_ARGS);
+    }
+  };
+
+  const makeRespondResult = (
+    status: "rejected" | "corrected",
+    corr = "exec_1:respond",
+  ): VoiceToolExecutionResult => ({
+    tool: "respond_to_confirmation",
+    outcome: "ok",
+    data: {
+      decision_status: status,
+      proposal_ref: "prop_one",
+      confirmation_id: "conf_first",
+    },
+    correlation_ref: corr,
+  });
+
+  const MODEL_20MS_PCM = Buffer.from(
+    Int16Array.from({ length: 480 }, (_, i) => (i % 2 === 0 ? 4_000 : -4_000))
+      .buffer,
+  ).toString("base64");
+
+  it.each([
+    { decision: "reject", status: "rejected", mode: "batch" },
+    { decision: "reject", status: "rejected", mode: "back_to_back" },
+    { decision: "correct", status: "corrected", mode: "batch" },
+    { decision: "correct", status: "corrected", mode: "back_to_back" },
+  ] as const)(
+    "direct session ($mode): submitToolResult for $decision preserves post-decision ask so N2 unlocks now once and blocks retry",
+    async ({ decision, status, mode }) => {
+      const rig = createGeminiSessionRig(false);
+      try {
+        const wire = await rig.connect(`gem-r7-n2-${decision}-${mode}`);
+        sendRespondAndAsk(rig, wire, decision, mode, "ask");
+        expect(
+          geminiToolResponses(wire).find((r) => r.id === "ask")?.response,
+        ).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch", clarification_count: 1 },
+        });
+
+        rig.session.submitToolResult("1:respond", makeRespondResult(status));
+        rig.playModelAudio(wire, MODEL_20MS_PCM);
+        rig.session.sendAudioFrame(SPEECH_FRAME);
+        rig.session.sendAudioFrame(SILENCE_FRAME);
+        rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+        rig.callTool(wire, "retry", "prepare_booking", ON_DEMAND_ARGS);
+
+        expect(
+          rig.proposals().filter((e) => e.callId === "1:now"),
+        ).toHaveLength(1);
+        expect(
+          rig.proposals().filter((e) => e.callId === "1:retry"),
+        ).toHaveLength(0);
+        expect(
+          geminiToolResponses(wire).find((r) => r.id === "retry")?.response,
+        ).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch", clarification_count: 2 },
+        });
+      } finally {
+        rig.session.terminate();
+      }
+    },
+  );
+
+  it("direct session: sendToolResponse for same reject/correct also preserves post-decision ask", async () => {
+    for (const [decision, status] of [
+      ["reject", "rejected"],
+      ["correct", "corrected"],
+    ] as const) {
+      const rig = createGeminiSessionRig(false);
+      try {
+        const wire = await rig.connect(`gem-r7-sendresp-${decision}`);
+        sendRespondAndAsk(rig, wire, decision, "batch", "ask");
+        expect(
+          geminiToolResponses(wire).find((r) => r.id === "ask")?.response,
+        ).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch", clarification_count: 1 },
+        });
+        rig.session.sendToolResponse(
+          "1:respond",
+          makeRespondResult(status) as unknown as Record<string, unknown>,
+        );
+        rig.playModelAudio(wire, MODEL_20MS_PCM);
+        rig.session.sendAudioFrame(SPEECH_FRAME);
+        rig.session.sendAudioFrame(SILENCE_FRAME);
+        rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+        rig.callTool(wire, "retry", "prepare_booking", ON_DEMAND_ARGS);
+        expect(
+          rig.proposals().filter((e) => e.callId === "1:now"),
+        ).toHaveLength(1);
+        expect(
+          rig.proposals().filter((e) => e.callId === "1:retry"),
+        ).toHaveLength(0);
+      } finally {
+        rig.session.terminate();
+      }
+    }
+  });
+
+  it.each([
+    { decision: "reject", status: "rejected" },
+    { decision: "correct", status: "corrected" },
+  ] as const)(
+    "direct session controls ($decision): ask after result allows once; missing audio, missing speech, second rejection, scheduled, and result-only reject still block",
+    async ({ decision, status }) => {
+      // 1. Control: ask after submitToolResult
+      const afterRig = createGeminiSessionRig(false);
+      try {
+        const wire = await afterRig.connect(`gem-r7-ctrl-after-${decision}`);
+        afterRig.callTool(wire, "respond", "respond_to_confirmation", {
+          proposal_ref: "prop_one",
+          decision,
+        });
+        afterRig.session.submitToolResult(
+          "1:respond",
+          makeRespondResult(status),
+        );
+        afterRig.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+        afterRig.playModelAudio(wire, MODEL_20MS_PCM);
+        afterRig.session.sendAudioFrame(SPEECH_FRAME);
+        afterRig.session.sendAudioFrame(SILENCE_FRAME);
+        afterRig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+        afterRig.callTool(wire, "retry", "prepare_booking", ON_DEMAND_ARGS);
+        expect(
+          afterRig.proposals().filter((e) => e.callId === "1:now"),
+        ).toHaveLength(1);
+        expect(
+          afterRig.proposals().filter((e) => e.callId === "1:retry"),
+        ).toHaveLength(0);
+      } finally {
+        afterRig.session.terminate();
+      }
+
+      // 2. Missing model audio still blocks
+      const noAudioRig = createGeminiSessionRig(false);
+      try {
+        const wire = await noAudioRig.connect(
+          `gem-r7-ctrl-noaudio-${decision}`,
+        );
+        sendRespondAndAsk(noAudioRig, wire, decision, "batch", "ask");
+        noAudioRig.session.submitToolResult(
+          "1:respond",
+          makeRespondResult(status),
+        );
+        noAudioRig.session.sendAudioFrame(SPEECH_FRAME);
+        noAudioRig.session.sendAudioFrame(SILENCE_FRAME);
+        noAudioRig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+        expect(
+          noAudioRig.proposals().filter((e) => e.callId === "1:now"),
+        ).toHaveLength(0);
+      } finally {
+        noAudioRig.session.terminate();
+      }
+
+      // 3. Missing caller speech still blocks
+      const noSpeechRig = createGeminiSessionRig(false);
+      try {
+        const wire = await noSpeechRig.connect(
+          `gem-r7-ctrl-nospeech-${decision}`,
+        );
+        sendRespondAndAsk(noSpeechRig, wire, decision, "batch", "ask");
+        noSpeechRig.session.submitToolResult(
+          "1:respond",
+          makeRespondResult(status),
+        );
+        noSpeechRig.playModelAudio(wire, MODEL_20MS_PCM);
+        noSpeechRig.session.sendAudioFrame(SILENCE_FRAME);
+        noSpeechRig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+        expect(
+          noSpeechRig.proposals().filter((e) => e.callId === "1:now"),
+        ).toHaveLength(0);
+      } finally {
+        noSpeechRig.session.terminate();
+      }
+
+      // 4. Another rejection (proposal and relay) after ask clears again
+      const secondRejRig = createGeminiSessionRig(false);
+      try {
+        const wire = await secondRejRig.connect(`gem-r7-ctrl-rej2-${decision}`);
+        sendRespondAndAsk(secondRejRig, wire, decision, "batch", "ask");
+        secondRejRig.session.submitToolResult(
+          "1:respond",
+          makeRespondResult(status),
+        );
+        secondRejRig.playModelAudio(wire, MODEL_20MS_PCM);
+        secondRejRig.session.sendAudioFrame(SPEECH_FRAME);
+        secondRejRig.session.sendAudioFrame(SILENCE_FRAME);
+        secondRejRig.session.relayConfirmationResult(
+          makeRespondResult(status, "exec_2:relay"),
+        );
+        secondRejRig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+        expect(
+          secondRejRig.proposals().filter((e) => e.callId === "1:now"),
+        ).toHaveLength(0);
+      } finally {
+        secondRejRig.session.terminate();
+      }
+
+      // 5. Scheduled after post-decision ask clears and blocks subsequent now
+      const schedRig = createGeminiSessionRig(false);
+      try {
+        const wire = await schedRig.connect(`gem-r7-ctrl-sched-${decision}`);
+        sendRespondAndAsk(schedRig, wire, decision, "batch", "ask");
+        schedRig.session.submitToolResult(
+          "1:respond",
+          makeRespondResult(status),
+        );
+        schedRig.playModelAudio(wire, MODEL_20MS_PCM);
+        schedRig.session.sendAudioFrame(SPEECH_FRAME);
+        schedRig.session.sendAudioFrame(SILENCE_FRAME);
+        schedRig.callTool(wire, "sched", "prepare_booking", SCHEDULED_ARGS);
+        schedRig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+        expect(
+          schedRig.proposals().filter((e) => e.callId === "1:sched"),
+        ).toHaveLength(1);
+        expect(
+          schedRig.proposals().filter((e) => e.callId === "1:now"),
+        ).toHaveLength(0);
+      } finally {
+        schedRig.session.terminate();
+      }
+    },
+  );
+
+  it("direct session result-only clear: respond(confirm) whose submitToolResult returns rejected/corrected still clears ready", async () => {
+    for (const status of ["rejected", "corrected"] as const) {
+      const rig = createGeminiSessionRig(false);
+      try {
+        const wire = await rig.connect(`gem-r7-result-only-${status}`);
+        rig.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+        rig.playModelAudio(wire, MODEL_20MS_PCM);
+        rig.session.sendAudioFrame(SPEECH_FRAME);
+        rig.session.sendAudioFrame(SILENCE_FRAME);
+        rig.callTool(wire, "respond", "respond_to_confirmation", {
+          proposal_ref: "prop_one",
+          decision: "confirm",
+        });
+        rig.session.submitToolResult("1:respond", makeRespondResult(status));
+        rig.callTool(wire, "now", "prepare_booking", ON_DEMAND_ARGS);
+        expect(
+          rig.proposals().filter((e) => e.callId === "1:now"),
+        ).toHaveLength(0);
+        expect(
+          geminiToolResponses(wire).find((r) => r.id === "now")?.response,
+        ).toMatchObject({
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        });
+      } finally {
+        rig.session.terminate();
+      }
+    }
+  });
+
+  it.each([
+    { decision: "reject", status: "rejected", mode: "batch" },
+    { decision: "reject", status: "rejected", mode: "back_to_back" },
+    { decision: "correct", status: "corrected", mode: "batch" },
+    { decision: "correct", status: "corrected", mode: "back_to_back" },
+  ] as const)(
+    "direct session N4 ($mode/$decision): clarification counts advance 1,2,3,4 with request_handoff on 3rd ask",
+    async ({ decision, status, mode }) => {
+      const rig = createGeminiSessionRig(false);
+      try {
+        const wire = await rig.connect(`gem-r7-n4-${decision}-${mode}`);
+        sendRespondAndAsk(rig, wire, decision, mode, "ask1");
+        rig.session.submitToolResult("1:respond", makeRespondResult(status));
+
+        for (const askId of ["ask2", "ask3", "ask4"]) {
+          rig.playModelAudio(wire, MODEL_20MS_PCM);
+          rig.session.sendAudioFrame(SILENCE_FRAME);
+          rig.callTool(wire, askId, "prepare_booking", ON_DEMAND_ARGS);
+        }
+
+        const responses = ["ask1", "ask2", "ask3", "ask4"].map(
+          (id) => geminiToolResponses(wire).find((r) => r.id === id)!.response,
+        );
+        expect(
+          responses.map(
+            (r) =>
+              (r.data as { clarification_count: number }).clarification_count,
+          ),
+        ).toEqual([1, 2, 3, 4]);
+        expect(responses[0]?.suggested_next_actions).toEqual([
+          "prepare_booking",
+        ]);
+        expect(responses[1]?.suggested_next_actions).toEqual([
+          "prepare_booking",
+        ]);
+        expect(responses[2]).toMatchObject({
+          suggested_next_actions: ["prepare_booking", "request_handoff"],
+          data: {
+            clarification_count: 3,
+            escalation_recommended: true,
+            action_required: TIMING_MODE_MISMATCH_ESCALATION_ACTION,
+          },
+        });
+        expect(responses[3]).toMatchObject({
+          suggested_next_actions: ["prepare_booking", "request_handoff"],
+          data: {
+            clarification_count: 4,
+            escalation_recommended: true,
+            action_required: TIMING_MODE_MISMATCH_ESCALATION_ACTION,
+          },
+        });
+      } finally {
+        rig.session.terminate();
+      }
+    },
+  );
+
+  it.each([
+    { decision: "reject", status: "rejected" },
+    { decision: "correct", status: "corrected" },
+  ] as const)(
+    "direct session N4 control ($decision): ask1 after submitToolResult counts 1,2,3,4 with request_handoff on 3rd ask",
+    async ({ decision, status }) => {
+      const rig = createGeminiSessionRig(false);
+      try {
+        const wire = await rig.connect(`gem-r7-n4-ctrl-${decision}`);
+        rig.callTool(wire, "respond", "respond_to_confirmation", {
+          proposal_ref: "prop_one",
+          decision,
+        });
+        rig.session.submitToolResult("1:respond", makeRespondResult(status));
+        rig.callTool(wire, "ask1", "prepare_booking", ON_DEMAND_ARGS);
+        for (const askId of ["ask2", "ask3", "ask4"]) {
+          rig.playModelAudio(wire, MODEL_20MS_PCM);
+          rig.session.sendAudioFrame(SILENCE_FRAME);
+          rig.callTool(wire, askId, "prepare_booking", ON_DEMAND_ARGS);
+        }
+        const responses = ["ask1", "ask2", "ask3", "ask4"].map(
+          (id) => geminiToolResponses(wire).find((r) => r.id === id)!.response,
+        );
+        expect(
+          responses.map(
+            (r) =>
+              (r.data as { clarification_count: number }).clarification_count,
+          ),
+        ).toEqual([1, 2, 3, 4]);
+        expect(responses[2]?.suggested_next_actions).toEqual([
+          "prepare_booking",
+          "request_handoff",
+        ]);
+      } finally {
+        rig.session.terminate();
+      }
+    },
+  );
+});

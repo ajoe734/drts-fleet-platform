@@ -2893,4 +2893,476 @@ describe("Round 6 Codex regressions: N3 route-level in-flight reject/correct (ma
       xoff.route.close();
     }
   });
+
+  const startArmedScheduledNoPriorAsk = async (
+    sessionId: string,
+    respondDelayMs = 300,
+  ) => {
+    const c = createConfirmationProbeCall(sessionId, { respondDelayMs });
+    await c.flushAsync();
+    c.sendCall("sched", "prepare_booking", SCHEDULED_ARGS);
+    await c.flushAsync();
+    expect(c.responseFor("sched")).toMatchObject({
+      outcome: "ok",
+      data: { proposal_ref: "prop_one" },
+    });
+    c.sendCall("present", "present_confirmation", { proposal_ref: "prop_one" });
+    await c.flushAsync(1_200);
+    expect(c.markReadback).toHaveBeenCalledTimes(1);
+    expect(c.responseFor("present")).toMatchObject({
+      outcome: "ok",
+      data: { confirmation_id: "conf_first" },
+    });
+    c.primary.message({ serverContent: { turnComplete: true } });
+    for (let i = 0; i < 12; i += 1) {
+      c.route.handleInboundAudio(SPEECH_FRAME);
+      await c.flushAsync(20);
+    }
+    for (let i = 0; i < 40; i += 1) {
+      c.route.handleInboundAudio(SILENCE_FRAME);
+      await c.flushAsync(20);
+    }
+    return c;
+  };
+
+  const playPacedAudioAndCallerSpeech = async (
+    c: ReturnType<typeof createConfirmationProbeCall>,
+    audioFrames: number,
+  ) => {
+    c.primary.message({ serverContent: { turnComplete: true } });
+    const { tx: txBefore, drop: dropBefore } = c.stats();
+    for (let i = 0; i < audioFrames; i += 1) {
+      c.primary.message({
+        serverContent: {
+          modelTurn: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: "audio/pcm;rate=24000",
+                  data: MODEL_20MS_NON_SILENT_PCM,
+                },
+              },
+            ],
+          },
+        },
+      });
+      await c.flushAsync(20);
+    }
+    c.primary.message({ serverContent: { turnComplete: true } });
+    await c.flushAsync(180);
+    for (let i = 0; i < 12; i += 1) {
+      c.route.handleInboundAudio(SPEECH_FRAME);
+      await c.flushAsync(20);
+    }
+    for (let i = 0; i < 40; i += 1) {
+      c.route.handleInboundAudio(SILENCE_FRAME);
+      await c.flushAsync(20);
+    }
+    const { tx: txAfter, drop: dropAfter } = c.stats();
+    expect(txAfter - txBefore).toBe(audioFrames);
+    expect(dropAfter - dropBefore).toBe(0);
+  };
+
+  describe.each([30, 1] as const)(
+    "Round 7 Codex regressions: route-level N2 continuation without prior ask (audioFrames=%i)",
+    (audioFrames) => {
+      it.each([
+        { source: "main_batch", decision: "reject", status: "rejected" },
+        { source: "main_batch", decision: "correct", status: "corrected" },
+        { source: "main_staggered", decision: "reject", status: "rejected" },
+        { source: "main_staggered", decision: "correct", status: "corrected" },
+        { source: "child", decision: "reject", status: "rejected" },
+        { source: "child", decision: "correct", status: "corrected" },
+      ] as const)(
+        "continues first needs_input ask across in-flight $source $decision settlement",
+        async ({ source, decision, status }) => {
+          const c = await startArmedScheduledNoPriorAsk(
+            `r7-${audioFrames}-${source}-${decision}`,
+            300,
+          );
+          try {
+            if (source === "main_batch") {
+              c.sendBatch([
+                {
+                  id: "respond",
+                  name: "respond_to_confirmation",
+                  args: { proposal_ref: "prop_one", decision },
+                },
+                { id: "ask", name: "prepare_booking", args: ON_DEMAND_ARGS },
+              ]);
+              await c.flushAsync(20);
+            } else if (source === "main_staggered") {
+              c.sendCall("respond", "respond_to_confirmation", {
+                proposal_ref: "prop_one",
+                decision,
+              });
+              await c.flushAsync(40);
+              c.sendCall("ask", "prepare_booking", ON_DEMAND_ARGS);
+              await c.flushAsync(20);
+            } else {
+              const child = c.wires.at(-1)!;
+              expect(child).not.toBe(c.primary);
+              child.open("gem-r7-child");
+              await c.flushAsync(20);
+              expect(c.hasActivityEnd(child)).toBe(true);
+              child.message({
+                toolCall: {
+                  functionCalls: [
+                    {
+                      id: "child_resp",
+                      name: "respond_to_confirmation",
+                      args: { proposal_ref: "prop_one", decision },
+                    },
+                  ],
+                },
+              });
+              child.message({ serverContent: { turnComplete: true } });
+              await c.flushAsync(40);
+              c.sendCall("ask", "prepare_booking", ON_DEMAND_ARGS);
+              await c.flushAsync(20);
+            }
+
+            expect(c.responseFor("ask")).toMatchObject({
+              outcome: "needs_input",
+              data: { reason: "timing_mode_mismatch" },
+            });
+            expect(c.onDemandProposals()).toHaveLength(0);
+            expect(c.onDemandExecutions()).toHaveLength(0);
+
+            await c.flushAsync(450);
+            const respondExec = c.executed.find(
+              (e) => e.name === "respond_to_confirmation",
+            );
+            expect(respondExec?.result).toMatchObject({
+              outcome: "ok",
+              data: { decision_status: status, proposal_ref: "prop_one" },
+            });
+
+            await playPacedAudioAndCallerSpeech(c, audioFrames);
+            c.sendCall("now", "prepare_booking", ON_DEMAND_ARGS);
+            await c.flushAsync();
+            expect(c.responseFor("now")).toMatchObject({ outcome: "ok" });
+            expect(c.onDemandProposals()).toHaveLength(1);
+            expect(c.onDemandExecutions()).toHaveLength(1);
+
+            c.sendCall("retry", "prepare_booking", ON_DEMAND_ARGS);
+            await c.flushAsync();
+            expect(c.responseFor("retry")).toMatchObject({
+              outcome: "needs_input",
+              data: { reason: "timing_mode_mismatch" },
+            });
+            expect(c.onDemandProposals()).toHaveLength(1);
+            expect(c.onDemandExecutions()).toHaveLength(1);
+          } finally {
+            c.route.close();
+          }
+        },
+      );
+
+      it.each([
+        { source: "main", decision: "reject", status: "rejected" },
+        { source: "main", decision: "correct", status: "corrected" },
+        { source: "child", decision: "reject", status: "rejected" },
+        { source: "child", decision: "correct", status: "corrected" },
+      ] as const)(
+        "control: ask sent after $source $decision settles at 490ms unlocks now once",
+        async ({ source, decision, status }) => {
+          const c = await startArmedScheduledNoPriorAsk(
+            `r7-ctrl-${audioFrames}-${source}-${decision}`,
+            300,
+          );
+          try {
+            if (source === "main") {
+              c.sendCall("respond", "respond_to_confirmation", {
+                proposal_ref: "prop_one",
+                decision,
+              });
+            } else {
+              const child = c.wires.at(-1)!;
+              expect(child).not.toBe(c.primary);
+              child.open("gem-r7-ctrl-child");
+              await c.flushAsync(20);
+              expect(c.hasActivityEnd(child)).toBe(true);
+              child.message({
+                toolCall: {
+                  functionCalls: [
+                    {
+                      id: "child_resp",
+                      name: "respond_to_confirmation",
+                      args: { proposal_ref: "prop_one", decision },
+                    },
+                  ],
+                },
+              });
+              child.message({ serverContent: { turnComplete: true } });
+            }
+            await c.flushAsync(490);
+            expect(
+              c.executed.find((e) => e.name === "respond_to_confirmation")
+                ?.result,
+            ).toMatchObject({
+              outcome: "ok",
+              data: { decision_status: status, proposal_ref: "prop_one" },
+            });
+            c.sendCall("ask", "prepare_booking", ON_DEMAND_ARGS);
+            await c.flushAsync(20);
+            expect(c.responseFor("ask")).toMatchObject({
+              outcome: "needs_input",
+              data: { reason: "timing_mode_mismatch" },
+            });
+            await playPacedAudioAndCallerSpeech(c, audioFrames);
+            c.sendCall("now", "prepare_booking", ON_DEMAND_ARGS);
+            await c.flushAsync();
+            expect(c.responseFor("now")).toMatchObject({ outcome: "ok" });
+            expect(c.onDemandProposals()).toHaveLength(1);
+            expect(c.onDemandExecutions()).toHaveLength(1);
+            c.sendCall("retry", "prepare_booking", ON_DEMAND_ARGS);
+            await c.flushAsync();
+            expect(c.responseFor("retry")).toMatchObject({
+              outcome: "needs_input",
+              data: { reason: "timing_mode_mismatch" },
+            });
+          } finally {
+            c.route.close();
+          }
+        },
+      );
+    },
+  );
+
+  describe("Round 7 Codex regressions: route-level N2 continuation with prior ask (startConfirmedScheduledCall)", () => {
+    it.each([
+      {
+        askBeforePresent: false,
+        source: "main_batch",
+        decision: "reject",
+        status: "rejected",
+      },
+      {
+        askBeforePresent: false,
+        source: "main_batch",
+        decision: "correct",
+        status: "corrected",
+      },
+      {
+        askBeforePresent: false,
+        source: "main_staggered",
+        decision: "reject",
+        status: "rejected",
+      },
+      {
+        askBeforePresent: false,
+        source: "main_staggered",
+        decision: "correct",
+        status: "corrected",
+      },
+      {
+        askBeforePresent: false,
+        source: "child",
+        decision: "reject",
+        status: "rejected",
+      },
+      {
+        askBeforePresent: false,
+        source: "child",
+        decision: "correct",
+        status: "corrected",
+      },
+      {
+        askBeforePresent: true,
+        source: "main_batch",
+        decision: "reject",
+        status: "rejected",
+      },
+      {
+        askBeforePresent: true,
+        source: "main_batch",
+        decision: "correct",
+        status: "corrected",
+      },
+      {
+        askBeforePresent: true,
+        source: "main_staggered",
+        decision: "reject",
+        status: "rejected",
+      },
+      {
+        askBeforePresent: true,
+        source: "main_staggered",
+        decision: "correct",
+        status: "corrected",
+      },
+      {
+        askBeforePresent: true,
+        source: "child",
+        decision: "reject",
+        status: "rejected",
+      },
+      {
+        askBeforePresent: true,
+        source: "child",
+        decision: "correct",
+        status: "corrected",
+      },
+    ] as const)(
+      "continues first needs_input ask across $source $decision (askBeforePresent=$askBeforePresent)",
+      async ({ askBeforePresent, source, decision, status }) => {
+        const c = await startConfirmedScheduledCall(
+          `r7-prior-${source}-${decision}-${askBeforePresent ? "pre" : "post"}`,
+          { askBeforePresent, respondDelayMs: 300 },
+        );
+        try {
+          if (source === "main_batch") {
+            c.sendBatch([
+              {
+                id: "respond",
+                name: "respond_to_confirmation",
+                args: { proposal_ref: "prop_one", decision },
+              },
+              { id: "ask_new", name: "prepare_booking", args: ON_DEMAND_ARGS },
+            ]);
+            await c.flushAsync(20);
+          } else if (source === "main_staggered") {
+            c.sendCall("respond", "respond_to_confirmation", {
+              proposal_ref: "prop_one",
+              decision,
+            });
+            await c.flushAsync(40);
+            c.sendCall("ask_new", "prepare_booking", ON_DEMAND_ARGS);
+            await c.flushAsync(20);
+          } else {
+            const child = c.wires.at(-1)!;
+            expect(child).not.toBe(c.primary);
+            child.open("gem-r7-prior-child");
+            await c.flushAsync(20);
+            expect(c.hasActivityEnd(child)).toBe(true);
+            child.message({
+              toolCall: {
+                functionCalls: [
+                  {
+                    id: "child_resp",
+                    name: "respond_to_confirmation",
+                    args: { proposal_ref: "prop_one", decision },
+                  },
+                ],
+              },
+            });
+            child.message({ serverContent: { turnComplete: true } });
+            await c.flushAsync(40);
+            c.sendCall("ask_new", "prepare_booking", ON_DEMAND_ARGS);
+            await c.flushAsync(20);
+          }
+
+          expect(c.responseFor("ask_new")).toMatchObject({
+            outcome: "needs_input",
+            data: { reason: "timing_mode_mismatch", clarification_count: 2 },
+          });
+          await c.flushAsync(450);
+          expect(
+            c.executed.find((e) => e.name === "respond_to_confirmation")
+              ?.result,
+          ).toMatchObject({
+            outcome: "ok",
+            data: { decision_status: status, proposal_ref: "prop_one" },
+          });
+
+          await playPacedAudioAndCallerSpeech(c, 1);
+          c.sendCall("now", "prepare_booking", ON_DEMAND_ARGS);
+          await c.flushAsync();
+          expect(c.responseFor("now")).toMatchObject({ outcome: "ok" });
+          expect(c.onDemandProposals()).toHaveLength(1);
+          expect(c.onDemandExecutions()).toHaveLength(1);
+
+          c.sendCall("retry", "prepare_booking", ON_DEMAND_ARGS);
+          await c.flushAsync();
+          expect(c.responseFor("retry")).toMatchObject({
+            outcome: "needs_input",
+            suggested_next_actions: ["prepare_booking", "request_handoff"],
+            data: {
+              reason: "timing_mode_mismatch",
+              clarification_count: 3,
+              escalation_recommended: true,
+            },
+          });
+          expect(c.onDemandProposals()).toHaveLength(1);
+          expect(c.onDemandExecutions()).toHaveLength(1);
+        } finally {
+          c.route.close();
+        }
+      },
+    );
+  });
+
+  it("Round 7 Codex regression: isolated child disconnect fallback relayConfirmationResult preserves post-decision ask, while subsequent relay still clears", async () => {
+    const c = await startArmedScheduledNoPriorAsk("r7-child-disconnect", 300);
+    try {
+      const child = c.wires.at(-1)!;
+      expect(child).not.toBe(c.primary);
+      child.open("gem-r7-child-dc");
+      await c.flushAsync(20);
+      expect(c.hasActivityEnd(child)).toBe(true);
+      child.message({
+        toolCall: {
+          functionCalls: [
+            {
+              id: "child_resp",
+              name: "respond_to_confirmation",
+              args: { proposal_ref: "prop_one", decision: "reject" },
+            },
+          ],
+        },
+      });
+      child.message({ serverContent: { turnComplete: true } });
+      await c.flushAsync(40);
+      c.sendCall("ask", "prepare_booking", ON_DEMAND_ARGS);
+      await c.flushAsync(20);
+      expect(c.responseFor("ask")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+
+      // Disconnect child before API settles so route hits catch -> relayConfirmationResult fallback.
+      child.close();
+      await c.flushAsync(450);
+      expect(
+        c.executed.find((e) => e.name === "respond_to_confirmation")?.result,
+      ).toMatchObject({
+        outcome: "ok",
+        data: { decision_status: "rejected", proposal_ref: "prop_one" },
+      });
+
+      await playPacedAudioAndCallerSpeech(c, 1);
+      c.sendCall("now", "prepare_booking", ON_DEMAND_ARGS);
+      await c.flushAsync();
+      expect(c.responseFor("now")).toMatchObject({ outcome: "ok" });
+      expect(c.onDemandProposals()).toHaveLength(1);
+      expect(c.onDemandExecutions()).toHaveLength(1);
+
+      // Control: a later direct relayConfirmationResult(rejected) still clears ready.
+      c.primary.message({ serverContent: { turnComplete: true } });
+      c.sendCall("ask2", "prepare_booking", ON_DEMAND_ARGS);
+      await c.flushAsync(20);
+      await playPacedAudioAndCallerSpeech(c, 1);
+      c.session.relayConfirmationResult({
+        tool: "respond_to_confirmation",
+        outcome: "ok",
+        data: {
+          decision_status: "rejected",
+          proposal_ref: "prop_one",
+          confirmation_id: "conf_first",
+        },
+        correlation_ref: "exec_late_relay",
+      });
+      c.sendCall("now_blocked", "prepare_booking", ON_DEMAND_ARGS);
+      await c.flushAsync();
+      expect(c.responseFor("now_blocked")).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+      expect(c.onDemandProposals()).toHaveLength(1);
+      expect(c.onDemandExecutions()).toHaveLength(1);
+    } finally {
+      c.route.close();
+    }
+  });
 });
