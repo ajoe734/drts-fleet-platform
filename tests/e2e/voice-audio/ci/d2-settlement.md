@@ -13,3 +13,86 @@
 ## COMPOSE 接回位置
 
 由 `VOICE-E2E-COMPOSE-001` 在唯一入口的 teardown 結束、已停止收費、確認清理、保全並讀回私有證據後核對。原 job 已結束才能採用結論，強制中斷時由受保護控制端接手。保留第一個失敗或取消。缺證維持完整預留並擋下後續執行。超額保留異常金額並拒絕結算。核對成功也沒有執行權或 live 通過數。
+
+控制程式只載入已審查的受保護版本。以 [D2 控制端](d2-control.md) 查驗過的私有快照和 GitHub 的獨立讀回呼叫下列函式。禁止候選提供讀取函式、核准資料、鎖定值或費用原件。
+
+```js
+import { verifyD2Settlement } from "./ci/d2-settlement.mjs";
+
+const result = await verifyD2Settlement(
+  control,
+  { run, job, source, artifacts, upload, costBytes, record, receiptBytes },
+  pin,
+);
+```
+
+- `control` 包含 `runId, attempt, jobId, controllerSha, candidateSha, approvalSha256, authorizationSha256, pricingSha256, holdUsdMicros, budgetReservation, request, preflight, uploadControl, costReceipt`。三個數字 ID 取受保護控制端原先鎖定的 GitHub 身分，僅允許 attempt 1。工作流程版本與候選版本分開量測。核准政策摘要取自可信政策，授權摘要取自該次授權索引，費率摘要取自獨立費率來源。預留金額取實際核准上限，禁止以較低的預估費用代填。
+- `request, preflight` 是 [preflightApprovedD2](d2-approval.md) 的兩個完整輸入，保留當時的時鐘、核准歷史、環境設定、授權原件、原始費率時窗及前次費用快照。由主控端按該次 run 取件並驗明來源、權限與撤銷狀態。不可拿公開預檢摘要替代。核對器會重跑正式預檢，核對環境 ID、核准與授權摘要、案例次序、合成音源、執行時間與費率。最終 scope 扣除 `executionAuthorization`、`budgetReservation` 兩個受控引用後須與獲准的 scope 完全相同。
+- `budgetReservation` 是預留時獨立保存的受控引用。原件採既有 v1 未結算列 `{version: 1, taskId: "VOICE-E2E-CI-001", runId, attempt, candidateSha, reservedUsdMicros}` 的 `manifestBytes`。實際授權原件和預留原件均須出現在 bundle 引用的物件中。
+- `uploadControl` 是 [verifyUploadSummary](upload-summary.md) 的完整第一參數。提供獨立的五個版本、字串 run 與 attempt、原 job 結論、清理結論、留存期、scope、plan 及私有發布的 run 摘要。第二參數中的 `source, artifacts, upload` 沿用該函式後三個參數，含 v2 bundle、受控原件 Map 及實際讀回的完整封套。不得從待驗的封套回填控制端。驗證時會經 `verifyBundleArtifacts` 核對引用的全部位元組。
+- `run, job` 是從指定 repository 及 workflow 取得的手動 run 和該次 attempt 的 D2 job。核對 main、兩個 `head_sha`、三項身分、job 名稱、已完成狀態及原結論。只有 job 的 guard 失敗或取消，後續預檢等步驟依序明列未執行，且整個 bundle 無已執行案例、完整帳單明列各項為零，才可能結算零元。規則與 [歷史帳本](d2-ledger.md) 的 `stoppedBeforePreflight` 對齊。該函式未匯出，測試將同一份 job 正反例再交給正式帳本。現行 workflow 只做預檢，若將來步驟改變，須同步核對這兩處。
+- `record` 是 v1 預留列加 `settledUsdMicros` 和 `settlementReceipt`。後者引用的 `receiptBytes` 必須逐位元組等於移除該引用後的 `manifestBytes`，且先前紀錄沒有引用過同一收據。`pin` 單獨取自 [PINS](d2-sources.md) 的分權儲存，為寫入時保存的 `{runId, attempt, jobId, recordSha256}`。核對器只把 `manifestSha256(record)` 用於比對，缺少原 pin 就拒絕。禁止讀回時重算並傳入。雜湊本身無法證明存放區的寫入權限已隔離。
+
+### 受控費用原件
+
+`costReceipt` 是獨立計費來源結清後交付的 [controlledArtifact](../evidence/format.mjs)。`costBytes` 為從該來源讀回的帳單原始位元組。這是供 `VOICE-E2E-LIVE-PROVIDER-001` 與 COMPOSE 接回的合成資料契約。真正的來源須涵蓋全部計費項目、每條連線和最終收費，並與適用費率相符。若有未映射的收費或仍在等用量，就維持全額預留。不能用預估上限反推實際單價、從案例自報費用簽發帳單或借用其他卡的付費額度。
+
+帳單採 `manifestBytes` 標準排序與末尾 LF，金額均為非負安全整數微美元。欄位封閉，少欄、多欄或重複 JSON 鍵均拒絕。
+
+| 層級            | 必填內容                                                                                                                                                                                                                                               |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 帳單            | v1 未結算列的六欄，加上 `jobId, controllerSha, approvalSha256, authorizationSha256, pricingSha256, runSha256, conclusion, billedUsdMicros, cases`。以發布後的 run 摘要綁定完整 bundle。                                                                |
+| `cases[]`       | 依原計畫順序逐案列出 `caseId, attemptIdHash, connections, jobCpuUsdMicros, jobMemoryUsdMicros, ttsUsdMicros, geoUsdMicros`。共用 Job 成本由計費來源分攤一次。未執行案也要列，attempt hash 為 null，連線清單為空，各項明列 0。                          |
+| `connections[]` | 每條連線一列，含 `sessionIdHash, inputAudioMs, outputAudioMs, inputTokens, outputTokens, audioInputUsdMicros, audioOutputUsdMicros, textInputUsdMicros, textOutputUsdMicros`。未收費項明列 0。同一連線多次用量由受控來源彙總，重連和獨立判讀連線分列。 |
+
+每個已執行案例的 `observed.usage.trace` 引用 `manifestBytes({runId, attempt, jobId, runIdHash, ...row})`，其中 `row` 是該案完整費用列。此原件在核定 run 摘要之前保存。核對器按 provider 事件逐一比對連線，核對各用量計數、逐案費用、總額及正式驗證器的 `casesWithUnverifiedUsage`、`budgetVerified`、`budgetExceeded`。即使案例失敗也不能只查總金額。費用原件、帳本、pin 和各案資料都留在私有存放區。
+
+### 結果與入帳
+
+只有 `settlementVerified === true` 才可將這一份已核對的 v1 列、原收據與獨立 pin 用於下輪歷史帳本。控制端要以同一快照做一次性更新，禁止核對後換件。失敗時維持原預留列，不能將較低的待驗金額寫入下一輪。遇到超額時，保存異常原件與金額並停止後續執行，既有 v1 帳本會拒絕超額列。
+
+回傳只有固定欄位。`originalConclusion` 保留原 job 結論，無法辨認時為 null。`accountedUsdMicros` 在完整核對後為實際費用，否則至少保留全部預留。連預留額也無法取得時，以政策單次上限保守標示並停止。任何可辨認的超額按較高的回報值保留，`budgetExceeded` 為 true。`liveAuthorized` 永遠是 false，`livePasses` 永遠是 0。函式不回傳任何收據、ID、URI、原始錯誤或上傳物。
+
+| `reason`                                                                     | 判讀                                                                   |
+| ---------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| null                                                                         | 結算一致。原執行結論不變。                                             |
+| `invalid_control`、`github_mismatch`、`approval_mismatch`                    | 輸入不符、工作身分或版本錯置、核准或預留無法證實。                     |
+| `usage_unverified`、`cost_receipt_unverified`、`charges_unverified`          | bundle 或用量未核實、缺少可信帳單、漏列或錯列案例／連線／費用。        |
+| `zero_unverified`、`budget_exceeded`                                         | 無法證明未執行、非零費用與未執行證明矛盾，或已超過預留。超額優先報告。 |
+| `record_mismatch`、`receipt_unverified`、`pin_mismatch`、`upload_unverified` | v1 列、結算原件、獨立 pin 或清理與上傳證據無法核對。                   |
+
+## 重跑及驗收
+
+在乾淨的候選工作樹與已備妥的 Node 相依套件上執行。以 [CI 清單](README.md) 原入口量測四個來源，保留現行 `COMPOSE` 缺件標記。VM 的整體時限預留共用 CPU 的等候時間，未修改工作流程或測試本身的限制。
+
+```bash
+voice=tests/e2e/voice-audio
+ci="$voice/ci"
+sha=$(git rev-parse HEAD)
+mkdir -p .local
+timeout 300s pnpm --filter '@drts/api^...' run build
+timeout 120s node --test "$ci/d2-settlement.test.mjs"
+TMPDIR=/tmp timeout 600s node --test --test-concurrency=2 \
+  "$ci"/d2-*.test.mjs "$ci"/upload-*.test.mjs "$ci/hosted-plan.test.mjs" \
+  "$voice/compose/entrypoint-integration.test.mjs" "$voice/provider/preflight.test.mjs" \
+  "$voice/evidence/evidence.test.mjs"
+timeout 120s node_modules/.bin/eslint --max-warnings=0 "$ci"/d2-settlement*.mjs
+timeout 90s node_modules/.bin/prettier --check "$ci"/d2-settlement*
+timeout 60s python3 tools/ci/git/check_commit_trailers.py --base 7f4598c1eb677f72175f2704894574b3c2584059 --head "$sha"
+git diff --check 7f4598c1eb677f72175f2704894574b3c2584059 "$sha"
+TMPDIR=/tmp timeout -k 30s 3400s taskset -c 2-5 node "$ci/run-offline.mjs" \
+  --candidate "$sha" --worker-source apps/voice-media-worker --api-source apps/api \
+  --schema-source infra/migrations --missing-modules COMPOSE \
+  --collect-timeout-seconds 900 --run-timeout-seconds 2400 \
+  --out "$(mktemp -d .local/voice-d2-offline-XXXXXX)"
+```
+
+合成邊界包含 GitHub、時鐘、儲存、授權、合成 WAV、部署及費用資料。實際使用 v2 驗證器、預檢、上傳及 v1 帳本。程式與測試版 `8838175f998ef9ba551d7146955409e4b5328117` 的 20 案在開發 VM 全過，0 失敗、略過、取消及待辦。逐項記錄在主工作區 `.local/VOICE-E2E-CI-001-DEV-30/`，含文件的候選 SHA、退出碼及完整複驗見該 SHA 子目錄與本卡 handoff。
+
+| 驗收或觸發條件                                             | 修改與結果                                                                                                                                                                               | 證據及限制                                                               |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| 同版成功、失敗、取消、可信零元與下一輪累計                 | `verifyD2Settlement` 和測試的 `nextLedger` 將 1,200、2,500、3,500 微美元送入正式帳本，已花 7,200。抽掉第二筆收據改以 4,000,000 預留計，累計 4,004,700。完整 guard 停止與零元原件才結零。 | `focus4.log` 退出 0。實際儲存權限與收據簽發未驗。                        |
+| 只換 job、漏第二連線、串版、變造或重用收據、無證零元、超額 | 基線摘要不能區分的情境由 `githubMatches`、`checkApproval`、`checkCase`、`readCosts` 和獨立 pin 比對拒絕。多一微美元按 4,000,001 記。所有結果零授權、零 live 通過。                       | `baseline.log`、`focus4.log` 均退出 0。合成邊界未連真 provider，未上傳。 |
+| 既有回歸、同版獨審、完整 CI 與 dev 合併                    | 以候選重跑上述指令，完整離線結果按 `summary.json` 和收據核對。                                                                                                                           | 本卡交接鎖定候選，Claude2 獨審、正式 CI 與 dev 合併由既有流程另行收證。  |
+
+本卡沒有更動原卡、入口、工作流程或環境，也沒有真實付費、D2 live 或 D3 通過證據。86 案和 77 項 D2 義務均不變。
