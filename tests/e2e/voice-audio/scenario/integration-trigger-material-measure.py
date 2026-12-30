@@ -35,6 +35,56 @@ PINS = {
     "lexicon-zh.txt": "fea060803db3e59193987f1a3436f56917bda09f3b3595b6588e46ae60cebf93",
 }
 MIN_FREE_MEM_MIB = 4096
+MIN_FREE_DISK_BYTES = 20 * 1024**3
+
+
+def nearest_existing_ancestor(path):
+    current = Path(path).resolve()
+    while not current.exists():
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return current
+
+
+def check_disk_space(path):
+    if shutil.disk_usage(nearest_existing_ancestor(path)).free < MIN_FREE_DISK_BYTES:
+        raise SystemExit("less than 20 GiB free")
+
+
+def ensure_no_existing_outputs(out_dir, name):
+    out_path = Path(out_dir)
+    for ext in ("json", "wav", "ulaw"):
+        candidate = out_path / f"{name}.{ext}"
+        if candidate.exists() or candidate.is_symlink():
+            raise SystemExit(f"output_already_exists: {candidate}")
+
+
+def write_attempt_outputs(out_dir, name, record, wav, ulaw, keep_audio):
+    out_path = Path(out_dir)
+    ensure_no_existing_outputs(out_path, name)
+    created = []
+    try:
+        if keep_audio:
+            for src, ext in ((wav, "wav"), (ulaw, "ulaw")):
+                dest = out_path / f"{name}.{ext}"
+                with open(src, "rb") as source, open(dest, "xb") as target:
+                    created.append(dest)
+                    shutil.copyfileobj(source, target)
+        json_path = out_path / f"{name}.json"
+        with open(json_path, "x", encoding="utf-8") as file:
+            created.append(json_path)
+            json.dump(record, file, ensure_ascii=False, indent=2)
+            file.write("\n")
+    except FileExistsError as error:
+        for path in created:
+            path.unlink(missing_ok=True)
+        raise SystemExit(f"output_already_exists: {error.filename}") from error
+    except BaseException:
+        for path in created:
+            path.unlink(missing_ok=True)
+        raise
 
 
 def check_mem_available():
@@ -315,10 +365,10 @@ def main():
     for name in ("out", "cli", "wheel", "paraformer", "kokoro", "sense_voice"):
         setattr(options, name, getattr(options, name).resolve())
     warnings.simplefilter("ignore", DeprecationWarning)
-    if shutil.disk_usage(options.out).free < 20 * 1024**3:
-        raise SystemExit("less than 20 GiB free")
+    check_disk_space(options.out)
     check_mem_available()
-    options.out.mkdir(parents=True, exist_ok=True)
+    if not options.replay:
+        options.out.mkdir(parents=True, exist_ok=True)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
 
     signal.signal(signal.SIGTERM, lambda number, _: sys.exit(128 + number))
@@ -333,12 +383,17 @@ def main():
             same = [replay(recognisers, file, work) for file in options.attempts]
             raise SystemExit(0 if all(same) else 1)
 
-        # Describe all attempts upfront and group by TTS config so Kokoro loads once per group.
+        # Describe all attempts upfront, reject duplicates/existing outputs, and group by TTS config.
         planned = []
+        seen_names = set()
         for number, attempt in enumerate(options.attempts):
             role_key, recipe, voice_s, take_s = attempt.split(":")
             voice, take = int(voice_s), int(take_s)
             name = safe_attempt_name(role_key, recipe, voice, take)
+            if name in seen_names:
+                raise SystemExit(f"duplicate_attempt_name: {name}")
+            seen_names.add(name)
+            ensure_no_existing_outputs(options.out, name)
             plan = describe(role_key, recipe, voice)
             group_key = (
                 plan["synthesis"]["lexicon_file"],
@@ -356,8 +411,8 @@ def main():
                 print(f"[load-tts] {group_key}", flush=True)
                 tts_model = load_tts(options, items[0][6]["synthesis"], work)
             for number, role_key, recipe, voice, take, name, plan, _ in items:
-                if shutil.disk_usage(options.out).free < 20 * 1024**3:
-                    raise SystemExit("less than 20 GiB free")
+                check_disk_space(options.out)
+                ensure_no_existing_outputs(options.out, name)
                 wav, ulaw = work / f"{number}.wav", work / f"{number}.ulaw"
                 if options.tts_mode == "python":
                     synthesise_python(tts_model, plan, wav)
@@ -389,12 +444,14 @@ def main():
                     "stopped_early": not complete,
                     "measurements": heard,
                 }
-                if complete or options.keep_audio:
-                    shutil.copyfile(wav, options.out / f"{name}.wav")
-                    shutil.copyfile(ulaw, options.out / f"{name}.ulaw")
-                with open(options.out / f"{name}.json", "x", encoding="utf-8") as file:
-                    json.dump(record, file, ensure_ascii=False, indent=2)
-                    file.write("\n")
+                write_attempt_outputs(
+                    options.out,
+                    name,
+                    record,
+                    wav,
+                    ulaw,
+                    complete or options.keep_audio,
+                )
                 print(
                     name,
                     {key: len(runs) for key, runs in heard.items()},

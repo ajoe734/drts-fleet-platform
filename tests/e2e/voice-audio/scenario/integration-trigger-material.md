@@ -68,7 +68,7 @@
 
 ## 實測結果總覽（28 筆新試驗）
 
-機讀報告：`.local/vcs-integration-001-dev-12/20261230/gemini2/report.json`  
+機讀報告：`.local/vcs-integration-001-dev-12/20261230/gemini2/report.json`
 摘要：`{"roles":3,"candidate_eligible":1,"gap":2,"attempts":28,"prior_dec29_attempts":36,"prior_dec29_eligible":0}`
 
 ### 各角色結論
@@ -136,15 +136,16 @@
 
 ```bash
 timeout 60s node --unhandled-rejections=strict --test --test-reporter=spec tests/e2e/voice-audio/scenario/integration-trigger-material.test.mjs
-timeout 480s node --unhandled-rejections=strict --test --test-concurrency=4 tests/e2e/voice-audio/scenario/*.test.mjs
+timeout 600s node --unhandled-rejections=strict --test --test-concurrency=3 tests/e2e/voice-audio/scenario/*.test.mjs
 timeout 15s node --check tests/e2e/voice-audio/scenario/integration-trigger-material.mjs
 timeout 15s node --check tests/e2e/voice-audio/scenario/integration-trigger-material.test.mjs
 timeout 15s python3 -m py_compile tests/e2e/voice-audio/scenario/integration-trigger-material-measure.py
 timeout 120s node_modules/.bin/eslint tests/e2e/voice-audio/scenario/integration-trigger-material.mjs tests/e2e/voice-audio/scenario/integration-trigger-material.test.mjs --max-warnings=0
 timeout 30s node_modules/.bin/prettier --check tests/e2e/voice-audio/scenario/integration-trigger-material.mjs tests/e2e/voice-audio/scenario/integration-trigger-material.test.mjs tests/e2e/voice-audio/scenario/integration-trigger-material.md
+git diff --check
 ```
 
-離線合成、重播與報告產生（需本機快取之固定版工具與模型；磁碟餘量須 ≥ 20 GiB）：
+離線合成、重播、受控讀回與報告比對（需本機快取之固定版工具與模型；磁碟餘量須 ≥ 20 GiB；重算輸出須寫入新路徑以免衝突 `wx`）：
 
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 RAYON_NUM_THREADS=1
@@ -161,17 +162,40 @@ timeout -k 10s 300s nice -n 5 "$PY" -B -u tests/e2e/voice-audio/scenario/integra
   --sense-voice /home/lupin/.cache/drts-voice-001/sense-voice \
   "$BASE/records/VA-R06-requestFirst.lex-r06-first-songtones-p2.v68.1.json"
 
-# 產出報告（含 36 筆 Dec 29 重判）
+# 新目錄試製（mkdir 前檢查最近既有祖先磁碟餘量，並拒絕覆寫任何既有 .wav/.ulaw/.json）
+TRIAL_DIR="$(mktemp -d /tmp/dev12-trial-XXXXXX)/records"
+timeout -k 10s 300s nice -n 5 "$PY" -B -u tests/e2e/voice-audio/scenario/integration-trigger-material-measure.py \
+  --out "$TRIAL_DIR" \
+  --cli /tmp/voice-dev10-tools/cli/sherpa-onnx-v2.0.4-linux-x64-shared \
+  --wheel /tmp/voice-dev10-tools/wheel.whl \
+  --paraformer /home/lupin/workspace/drts-fleet-platform/.local/voice-closeout-20261226/coverage/cache/paraformer \
+  --kokoro /home/lupin/.cache/drts-voice-001/kokoro-multi-lang-v1_1 \
+  --sense-voice /home/lupin/.cache/drts-voice-001/sense-voice \
+  VA-R06/requestFirst:lex-r06-first-songtones-p2:68:1
+
+# 受控原件讀回驗證（隔離暫存清單 + 真實 loadTriggers/prepare/createTriggerRun/ua_caller.py load_clip，維持 not_run）
+timeout 60s node tests/e2e/voice-audio/scenario/integration-trigger-material.mjs \
+  --verify-readback "$BASE/records"
+# 預期：pcmu_sha256=ff0bfa3657297fed69415f7c3ae16ee9ee18e02d3df67c6dd447bc9b90f1975c、packets=348、samples=55680、
+#       prepare_missing=[{"case_id":"VA-R06","role":"requestSecond","reason":"clip_missing"}]、
+#       run_reason="missing_material"、commands_sent=0、formal_status="not_run"、counts_as_d2_or_d3=false
+
+# 重算報告並比對現有 report.json（寫入新路徑，不覆寫原件）
+OUT_DIR="$(mktemp -d /tmp/dev12-report-XXXXXX)"
+OUT_TMP="$OUT_DIR/report.json"
 timeout 30s node tests/e2e/voice-audio/scenario/integration-trigger-material.mjs \
   --records "$BASE/records" \
   --prior /home/lupin/workspace/drts-fleet-platform/.local/voice-closeout-20261226/dec29/control-and-speech/requests/records \
-  --out "$BASE/report.json"
+  --out "$OUT_TMP" && diff -u "$BASE/report.json" "$OUT_TMP" && rm -rf "$OUT_DIR"
 ```
 
 ## 驗收對照（§0.7）
 
-| Finding／驗收項                                       | 原始碼依據與修改位置                                                                                                                                                | 舊版重現 → 修正版結果                                                                                                                                                                                    | 命令、退出碼、執行版本與證據位置                                                                                                                                                                              | 未驗項與具體限制                                                        |
-| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| 對回兩案三個觸發角色與 36 筆既有試驗，拒收錯置與冒用  | `integration-trigger-material.mjs`（`INTEGRATION_TRIGGER_ROLES`, `PRIOR_DEC29_PINS`, `FORBIDDEN_CONTAMINATION`, `judgePriorDec29Record`, `validateRoleAssignment`） | 現行 `prepare()` 報 3 角色 `clip_missing`；36 筆 Dec 29 全拒收 → 錯置 R06 兩輪、R03 冒用、局部跨案／錯角色詞、單筆缺 `after`/`turn_index`/錯 `wav_sha256`、借用共用／語料音訊、重複 PCMU、篡改雜湊皆拒絕 | 專項測試 `12/12 pass, 0 fail, 0 skip`（exit 0）；`integration-trigger-material.mjs` 重算與 `report.json` `diff -u` 零差異（exit 0）；Node v22.23.2 / `e6a6264020`                                             | 僅離線契約與替身 UA 觀察器；無真 SIP 或 provider                        |
-| 原素材與新候選逐段雙辨識對照、重製與重播              | `integration-trigger-material-measure.py`（含 `MemAvailable >= 4096 MiB` 防護）、`integration-trigger-material.mjs`                                                 | 基線 3 段皆 0/11 → 28 筆新試驗：`R06/requestFirst` **9/11 & 9/11（eligible）**；`R03/main` **0/11 & 8/11（gap）**；`R06/requestSecond` **0/11 & 0/11（gap）**；6 對 WAV/PCMU 原 `--replay` 全 `same`     | `.../gemini2/records/`、`report.json`、`replay.log`、`checksums.sha256`（`sha256sum -c` 全 OK）；新版 `measure.py --replay` 單筆抽驗 `R06/requestFirst` 回 `same`（51s, exit 0）；固定 `sherpa-onnx 2.0.4`    | `R03/main` 與 `R06/requestSecond` 仍為缺口；非 D2/D3                    |
-| 隔離 `prepare()` 與實際讀回、完整離線回歸零跳過、交付 | `integration-trigger-material.test.mjs`（真實 `ua_caller.py` `load_clip()`、磁碟篡改、錯提案 `receipt_committed`、`standInAudio` 拒收、固定 22 格實測）             | 無獨立驗證 → `VA-R03` 正例讀回、`VA-R06` 嚴格時序與錯提案／重連後禁重開新單、僅 `requestFirst` 合格仍拒撥、磁碟單 byte 篡改與 symlink 拒收；完整回歸 **686/686 pass, 0 fail, 0 skip**                    | `.local/vcs-integration-001-dev-12/20261230/gemini-scenario-regression.log`（`tests 686`, `suites 3`, `pass 686`, `fail 0`, `cancelled 0`, `skipped 0`, `todo 0`, `194088.38 ms`, exit 0）；靜態檢查全 exit 0 | 獨立審查（`Claude2`）、CI、合併 `dev` 與 `86-RUN` 登錄待 handoff 後追蹤 |
+| Finding／驗收項                                                          | 原始碼依據與修改位置                                                                                                                                                                   | 舊版重現 → 修正版結果                                                                                                                                                                                                                                                            | 命令、退出碼、執行版本與證據位置                                                                                                                                                                                                                                 | 未驗項與具體限制                                                         |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Codex2 #1：錯案／錯輪冒用、28 筆互換與未釘選採用（自 `413c1a37d1`）      | `integration-trigger-material.mjs`（`CONTROLLED_RECORD_PINS`、`expectedAttemptId`、`indexProvenance`、`judgeTriggerRecord`、`validateRoleAssignment`、`buildTriggerMaterialReport`）   | 舊版僅核同筆自報 hash/分數，R03 `03c46db9…` 或 `requestSecond` `afb77fe4…` 混入與互換仍回 `candidate_eligible` / `ok` → 新版釘選 28 筆受控校驗碼與量測雜湊，全部冒用／互換／虛報分數與未釘選採用皆拒收，`ff0bfa36…` 正例通過                                                     | `integration-trigger-material.test.mjs`（Finding 1 專項 100% pass）＋真原件唯讀探針（repro 1a–1e 全 PASS）；`verify-readback` 回 `ff0bfa36…` / 348 包 / 55680 樣本 / `missing_material` / 0 指令（exit 0）；Node v22.23.2                                        | 離線契約與替代 `pjsua2` 之真實 `ua_caller.py`；無真 SIP 或 provider      |
+| Codex2 #2：繁簡恢復詞與工具事件混入、缺欄繞過（自 `413c1a37d1`）         | `integration-trigger-material.mjs`（`CONTAMINATION_T2S_PAIRS`、`SHARED_TOOL_EVENT_TOKENS`、`NON_SCOPED_ROLE_TEXTS`、`judgeTriggerText`、`validateRoleAssignment`）                     | 舊版漏擋繁體 `請重新準備。`/`確認送出。`/`我確認。`、簡體 `我确认`、`get_operation_status`、`response.create`，且允許 `after` 缺欄或錯值 → 新版全數拒收，並依 `TRIGGER_ROWS` 強制驗證 `source_role_key`、`source_kind`、`purpose`、`stage`、`turn_index`、`hear`、`after` 等全欄 | `integration-trigger-material.test.mjs`（Finding 2 專項，11/11 填入後仍拒收，全部欄位缺漏／錯值均拒絕，exit 0）；保留 `EXTRA_T2S_PAIRS` 不變以維持 `criterionSha256` 凍結                                                                                        | 同上                                                                     |
+| Codex2 #3：重判輸入失真仍出報告與完整拒收檔核對（自 `413c1a37d1`）       | `integration-trigger-material.mjs`（`judgePriorDec29Record`、`validatePriorDec29Audit`、`buildTriggerMaterialReport`、`main`）                                                         | 舊版未核 Dec 29 `report.json`/`policy.json` 雜湊、36 筆與每角色 12 筆及 `position_ms`，完整拒收原件 `pcmu_sha256` 改 64 個 0 仍輸出 → 新版強制驗證完整 Dec 29 pins 與每筆位置，所有完整量測（含拒收）皆核 WAV/PCMU，保留明示早停                                                 | 新路徑重算 `diff -u "$BASE/report.json" "$OUT_TMP"` 零差異（exit 0，SHA-256 `88e30a48f82f42dba801d01af9d770a7aefa68e992afc2a629eacfc38da3586c`）；真原件探針 repro 3a–3b 全 PASS；Finding 3 專項 pass                                                            | 同上                                                                     |
+| Codex2 #4：`measure.py` 覆寫原件、新目錄與 `.md` 衝突（自 `413c1a37d1`） | `integration-trigger-material-measure.py`（`nearest_existing_ancestor`、`check_disk_space`、`ensure_no_existing_outputs`、`write_attempt_outputs`）、`integration-trigger-material.md` | 舊版先 `copyfile` 覆寫 `.wav`/`.ulaw` 才擋 `.json`，新目錄於 `mkdir` 前 `disk_usage` 拋錯，`.md` 指向既有 `report.json` → 新版事前與寫入皆採獨佔 `x`/`xb`（絕不用 `wb`/`copyfile`），新目錄檢查最近既有祖先磁碟餘量，`.md` 改用新路徑比對與新增新目錄試製命令                    | `integration-trigger-material.test.mjs`（Finding 4 Python 子行程測試：`rerun_existing` 零 `wb` 且三檔不變、`write_partial_exists`、`new_dir_low_disk` 未建目錄、`new_dir_ok` 成功，exit 0）；`py_compile` exit 0                                                 | 本輪未重新合成新 WAV（既有 28 筆受控原件 `checksums.sha256` 43 項全 OK） |
+| 原素材與新候選逐段雙辨識對照、重製與重播                                 | `integration-trigger-material-measure.py`、`integration-trigger-material.mjs`                                                                                                          | 基線 3 段皆 0/11 → 28 筆新試驗：`R06/requestFirst` **9/11 & 9/11（eligible）**；`R03/main` **0/11 & 8/11（gap）**；`R06/requestSecond` **0/11 & 0/11（gap）**；6 對 WAV/PCMU 原 `--replay` 全 `same`                                                                             | `.../gemini2/records/`、`report.json`、`replay.log`、`checksums.sha256`（`sha256sum -c` 43 項 OK，零改動）；固定 `sherpa-onnx 2.0.4`                                                                                                                             | `R03/main` 與 `R06/requestSecond` 仍為缺口；非 D2/D3                     |
+| 隔離讀回、完整離線回歸零跳過與靜態檢查                                   | `integration-trigger-material.test.mjs`、`integration-trigger-material.mjs`（`--verify-readback`）                                                                                     | 補齊 Finding 1–4 與受控讀回專項（共 17 項）並移除 `.md:71` 行尾空白 → 全部通過、零跳過                                                                                                                                                                                           | 專項 `17/17 pass, 0 fail, 0 skip`（exit 0）；完整回歸 `tests 691, suites 3, pass 691, fail 0, cancelled 0, skipped 0, todo 0, 180837.41 ms`（exit 0）；`node --check`、`py_compile`、`eslint --max-warnings=0`、`prettier --check`、`git diff --check` 全 exit 0 | 獨立審查（`Codex2`）、CI、合併 `dev` 與 `86-RUN` 登錄待 handoff 後追蹤   |

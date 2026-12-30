@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
   cpSync,
+  existsSync,
   mkdtempSync,
   readFileSync,
   renameSync,
@@ -32,6 +34,7 @@ import {
 } from "./audio-triggers.mjs";
 import { createCallSource } from "./call-source.mjs";
 import {
+  CONTROLLED_RECORD_PINS,
   EVIDENCE_KIND,
   FROZEN_RULES,
   INTEGRATION_PARENT_TASK_ID,
@@ -43,10 +46,13 @@ import {
   checkPrepareRequirements,
   criterionSha256,
   describeTriggerAttempt,
+  expectedAttemptId,
   judgePriorDec29Record,
   judgeTriggerRecord,
   judgeTriggerText,
+  validatePriorDec29Audit,
   validateRoleAssignment,
+  verifyControlledReadback,
 } from "./integration-trigger-material.mjs";
 import { standInAudio, toneWav } from "./trigger-audio/stand-ins.mjs";
 import { createTriggerRun } from "./trigger-execution.mjs";
@@ -96,6 +102,7 @@ function makeRecord(roleKey, overrides = {}) {
   const spec = INTEGRATION_TRIGGER_ROLES[roleKey];
   const recipe = overrides.recipe ?? "simplified";
   const voice = overrides.voice ?? 68;
+  const take = overrides.take ?? 1;
   const described = describeTriggerAttempt(roleKey, recipe, voice);
   const audio =
     overrides.audio ?? makeAudio(10 + (serial % 40), 2 + (serial % 11));
@@ -103,7 +110,7 @@ function makeRecord(roleKey, overrides = {}) {
   const paraText = typeof heard === "string" ? heard : heard.Paraformer;
   const senseText = typeof heard === "string" ? heard : heard.SenseVoice;
   const record = {
-    attempt_id: `${roleKey.replace("/", "-")}.${recipe}.v${voice}.${serial}`,
+    attempt_id: expectedAttemptId(roleKey, recipe, voice, take),
     evidence_kind: EVIDENCE_KIND,
     origin: "candidate",
     role_key: spec.key,
@@ -116,7 +123,7 @@ function makeRecord(roleKey, overrides = {}) {
     source_commit: "a".repeat(40),
     recipe,
     voice,
-    take: 1,
+    take,
     synthesis: described.synthesis,
     wav_sha256: sha256(audio.wav),
     pcmu_sha256: sha256(audio.pcmu),
@@ -844,13 +851,26 @@ test("judgePriorDec29Record accurately refuses representative Dec 29 failures", 
     ],
   ];
   for (const [id, key, para, expectedReason] of cases) {
+    const spec = INTEGRATION_TRIGGER_ROLES[key];
     const res = judgePriorDec29Record(
       {
+        sha: PRIOR_DEC29_PINS.prior_commit,
+        policy: PRIOR_DEC29_PINS.policy_sha256,
+        plan: {
+          script: spec.original_text,
+          turn: { required_terms: [...spec.required_terms] },
+          rules: {
+            positions_ms: [...FROZEN_RULES.positions_ms],
+            minimum_positions: FROZEN_RULES.minimum_positions,
+          },
+        },
+        txt: spec.original_text,
         key,
         form: "pauses",
         sid: 68,
         wav: "1".repeat(64),
         pcmu: "2".repeat(64),
+        complete: false,
         passed: false,
         heard: {
           Paraformer: (Array.isArray(para)
@@ -869,39 +889,66 @@ test("judgePriorDec29Record accurately refuses representative Dec 29 failures", 
 
 test("validateRoleAssignment rejects swapped R06 rounds, R03 impersonation, borrowed clips, duplicates, and tampered hashes", () => {
   const audios = new Map();
+  const testProvenance = {};
   const makeEntry = (key, extra = {}) => {
     const spec = INTEGRATION_TRIGGER_ROLES[key];
+    const take = audios.size + 1;
     const audio = makeAudio(12 + audios.size * 3, 2 + audios.size);
-    const id = `${key}:${audios.size}`;
+    const id = expectedAttemptId(key, "simplified", 68, take);
     audios.set(id, audio);
+    const wavSha = sha256(audio.wav);
+    const pcmuSha = sha256(audio.pcmu);
+    const listening = { paddings: 11, paraformer: 11, sense_voice: 11 };
+    testProvenance[id] = {
+      attempt_id: id,
+      role_key: key,
+      recipe: "simplified",
+      voice: 68,
+      take,
+      source_commit: "a".repeat(40),
+      wav_sha256: wavSha,
+      pcmu_sha256: pcmuSha,
+      stopped_early: false,
+      replay_verified: true,
+      eligible: true,
+      listening,
+      measurements_sha256: sha256(`m:${id}`),
+      record_sha256: sha256(`r:${id}`),
+    };
     return {
-      id,
+      attempt_id: id,
       case_id: spec.case_id,
       role: spec.role,
       source_role_key: key,
+      source_kind: spec.source_kind,
       purpose: spec.purpose,
       stage: spec.stage,
       turn_index: spec.turn_index,
+      hear: spec.hear,
       after: [...spec.after],
+      recipe: "simplified",
+      voice: 68,
+      take,
       text_sha256: spec.text_sha256,
       licence: SYNTHETIC_AUDIO_LICENSE,
       transcode_profile: TRANSCODE_PROFILE.version,
-      wav_sha256: sha256(audio.wav),
-      pcmu_sha256: sha256(audio.pcmu),
-      listening: { paddings: 11, paraformer: 11, sense_voice: 11 },
+      wav_sha256: wavSha,
+      pcmu_sha256: pcmuSha,
+      listening,
       ...extra,
     };
   };
   const r03 = makeEntry("VA-R03/main");
   const r06First = makeEntry("VA-R06/requestFirst");
   const r06Second = makeEntry("VA-R06/requestSecond");
-  const readAudio = (item) => audios.get(item.id);
+  const readAudio = (item) => audios.get(item.attempt_id);
 
   // Valid set passes.
   assert.deepEqual(
     validateRoleAssignment({
       assignments: [r03, r06First, r06Second],
       readAudio,
+      provenance: testProvenance,
     }),
     { ok: true, errors: [] },
   );
@@ -921,6 +968,7 @@ test("validateRoleAssignment rejects swapped R06 rounds, R03 impersonation, borr
       },
     ],
     readAudio,
+    provenance: testProvenance,
   });
   assert.equal(swapped.ok, false);
   assert.ok(swapped.errors.some((e) => e.startsWith("role_swapped:")));
@@ -933,6 +981,7 @@ test("validateRoleAssignment rejects swapped R06 rounds, R03 impersonation, borr
       { ...r06Second, turn_index: 1 },
     ],
     readAudio,
+    provenance: testProvenance,
   });
   assert.equal(inverted.ok, false);
   assert.ok(inverted.errors.includes("r06_turn_order_inverted"));
@@ -941,6 +990,7 @@ test("validateRoleAssignment rejects swapped R06 rounds, R03 impersonation, borr
   const missingGate = validateRoleAssignment({
     assignments: [r06First, { ...r06Second, after: [] }],
     readAudio,
+    provenance: testProvenance,
   });
   assert.equal(missingGate.ok, false);
   assert.ok(
@@ -960,6 +1010,7 @@ test("validateRoleAssignment rejects swapped R06 rounds, R03 impersonation, borr
       },
     ],
     readAudio,
+    provenance: testProvenance,
   });
   assert.equal(crossCase.ok, false);
   assert.ok(
@@ -972,12 +1023,13 @@ test("validateRoleAssignment rejects swapped R06 rounds, R03 impersonation, borr
       r06First,
       {
         ...r06Second,
-        id: r06First.id,
+        attempt_id: r06First.attempt_id,
         wav_sha256: r06First.wav_sha256,
         pcmu_sha256: r06First.pcmu_sha256,
       },
     ],
     readAudio,
+    provenance: testProvenance,
   });
   assert.equal(dup.ok, false);
   assert.ok(
@@ -990,6 +1042,7 @@ test("validateRoleAssignment rejects swapped R06 rounds, R03 impersonation, borr
       { ...r03, pcmu_sha256: TRIGGER_MANIFEST.clips[0].pcmu.sha256 },
     ],
     readAudio,
+    provenance: testProvenance,
   });
   assert.equal(triggerBorrowed.ok, false);
   assert.ok(
@@ -1000,6 +1053,7 @@ test("validateRoleAssignment rejects swapped R06 rounds, R03 impersonation, borr
       { ...r03, pcmu_sha256: CORPUS_MANIFEST.utterances[0].transcoded.sha256 },
     ],
     readAudio,
+    provenance: testProvenance,
   });
   assert.equal(corpusBorrowed.ok, false);
   assert.ok(
@@ -1010,6 +1064,7 @@ test("validateRoleAssignment rejects swapped R06 rounds, R03 impersonation, borr
   const tampered = validateRoleAssignment({
     assignments: [{ ...r03, wav_sha256: "f".repeat(64) }],
     readAudio,
+    provenance: testProvenance,
   });
   assert.equal(tampered.ok, false);
   assert.ok(tampered.errors.some((e) => e.startsWith("wav_hash_mismatch:")));
@@ -1018,6 +1073,7 @@ test("validateRoleAssignment rejects swapped R06 rounds, R03 impersonation, borr
   const singleMissingGate = validateRoleAssignment({
     assignments: [{ ...r06Second, after: [] }],
     readAudio,
+    provenance: testProvenance,
   });
   assert.equal(singleMissingGate.ok, false);
   assert.ok(
@@ -1030,6 +1086,7 @@ test("validateRoleAssignment rejects swapped R06 rounds, R03 impersonation, borr
   const singleWrongIndex = validateRoleAssignment({
     assignments: [{ ...r06Second, turn_index: 0 }],
     readAudio,
+    provenance: testProvenance,
   });
   assert.equal(singleWrongIndex.ok, false);
   assert.ok(
@@ -1042,6 +1099,7 @@ test("validateRoleAssignment rejects swapped R06 rounds, R03 impersonation, borr
   const badWavHash = validateRoleAssignment({
     assignments: [{ ...r03, wav_sha256: "bad" }],
     readAudio,
+    provenance: testProvenance,
   });
   assert.equal(badWavHash.ok, false);
   assert.ok(badWavHash.errors.includes("wav_hash_invalid:VA-R03/main"));
@@ -1064,9 +1122,29 @@ test("buildTriggerMaterialReport keeps formal_status=not_run and blocks reserved
     [r06First.record.attempt_id, r06First.audio],
     [r06Second.record.attempt_id, r06Second.audio],
   ]);
+  const r03Judged = judgeTriggerRecord(r03.record);
+  const testProvenance = {
+    [r03.record.attempt_id]: {
+      attempt_id: r03.record.attempt_id,
+      role_key: r03.record.role_key,
+      recipe: r03.record.recipe,
+      voice: r03.record.voice,
+      take: r03.record.take,
+      source_commit: r03.record.source_commit,
+      wav_sha256: r03.record.wav_sha256,
+      pcmu_sha256: r03.record.pcmu_sha256,
+      stopped_early: false,
+      replay_verified: true,
+      eligible: true,
+      listening: { paddings: 11, paraformer: 11, sense_voice: 11 },
+      measurements_sha256: r03Judged.measurements_sha256,
+      record_sha256: sha256(JSON.stringify(r03.record)),
+    },
+  };
   const report = buildTriggerMaterialReport({
     records: [r03.record, r06First.record, r06Second.record],
     readAudio: ({ attempt_id }) => audioById.get(attempt_id),
+    provenance: testProvenance,
   });
   assert.equal(report.task_id, INTEGRATION_TRIGGER_TASK_ID);
   assert.equal(report.parent_task_id, INTEGRATION_PARENT_TASK_ID);
@@ -1082,12 +1160,22 @@ test("buildTriggerMaterialReport keeps formal_status=not_run and blocks reserved
     prior_dec29_eligible: 0,
   });
 
+  // Unpinned eligible record without replay callback fails.
+  assert.throws(
+    () =>
+      buildTriggerMaterialReport({
+        records: [r03.record],
+        readAudio: ({ attempt_id }) => audioById.get(attempt_id),
+      }),
+    /unverified_eligible_record/u,
+  );
   // Missing audio for an eligible candidate fails.
   assert.throws(
     () =>
       buildTriggerMaterialReport({
         records: [r03.record],
         readAudio: () => null,
+        provenance: testProvenance,
       }),
     /eligible_audio_missing/u,
   );
@@ -1657,4 +1745,853 @@ test("wrong-proposal receipt_committed does not unlock VA-R06/requestSecond unti
   }
   assert.equal(h.seenPlays[2].sha256, sha256(r06SecondAudio.pcmu));
   assert.equal(h.seenPlays[2].samples, r06SecondAudio.pcmu.length);
+});
+
+test("Finding 1: CONTROLLED_RECORD_PINS blocks cross-case/cross-round swaps, single impersonation, score inflation, and unpinned adoption", () => {
+  const r06Pin =
+    CONTROLLED_RECORD_PINS[
+      "VA-R06-requestFirst.lex-r06-first-songtones-p2.v68.1"
+    ];
+  const r03Pin = CONTROLLED_RECORD_PINS["VA-R03-main.lex-r03-taxipre.v3.2"];
+  const r06SecondPin =
+    CONTROLLED_RECORD_PINS[
+      "VA-R06-requestSecond.lex-r06-second-zaiding-hangsha.v98.2"
+    ];
+  const r06Spec = INTEGRATION_TRIGGER_ROLES["VA-R06/requestFirst"];
+
+  const makePinnedAssignment = (pin, overrides = {}) => {
+    const spec = INTEGRATION_TRIGGER_ROLES[pin.role_key];
+    return {
+      attempt_id: pin.attempt_id,
+      case_id: spec.case_id,
+      role: spec.role,
+      source_role_key: pin.role_key,
+      source_kind: spec.source_kind,
+      purpose: spec.purpose,
+      stage: spec.stage,
+      turn_index: spec.turn_index,
+      hear: spec.hear,
+      after: [...spec.after],
+      recipe: pin.recipe,
+      voice: pin.voice,
+      take: pin.take,
+      text_sha256: spec.text_sha256,
+      licence: SYNTHETIC_AUDIO_LICENSE,
+      transcode_profile: TRANSCODE_PROFILE.version,
+      wav_sha256: pin.wav_sha256,
+      pcmu_sha256: pin.pcmu_sha256,
+      listening: { paddings: 11, paraformer: 9, sense_voice: 9 },
+      ...overrides,
+    };
+  };
+
+  // Positive: legitimate pinned ff0bfa36... passes validateRoleAssignment.
+  assert.deepEqual(
+    validateRoleAssignment({ assignments: [makePinnedAssignment(r06Pin)] }),
+    { ok: true, errors: [] },
+  );
+
+  // Negative: listening score inflation (claiming 11/11 on 9/11 ff0bfa36...) rejected.
+  const inflated = validateRoleAssignment({
+    assignments: [
+      makePinnedAssignment(r06Pin, {
+        listening: { paddings: 11, paraformer: 11, sense_voice: 11 },
+      }),
+    ],
+  });
+  assert.equal(inflated.ok, false);
+  assert.ok(
+    inflated.errors.includes(
+      "listening_provenance_mismatch:VA-R06/requestFirst",
+    ),
+  );
+
+  // Negative: R03 03c46db9... or R06/requestSecond afb77fe4... claiming VA-R06/requestFirst at 9/11 & 9/11 rejected.
+  for (const [badPin, expectedError] of [
+    [r03Pin, "cross_case_impersonation:VA-R06/requestFirst<-VA-R03/main"],
+    [r06SecondPin, "role_swapped:VA-R06/requestFirst<-VA-R06/requestSecond"],
+  ]) {
+    const fakeAudio = makeAudio(14, 3);
+    const res = validateRoleAssignment({
+      assignments: [
+        makePinnedAssignment(badPin, {
+          case_id: r06Spec.case_id,
+          role: r06Spec.role,
+          source_role_key: r06Spec.key,
+          purpose: r06Spec.purpose,
+          stage: r06Spec.stage,
+          turn_index: r06Spec.turn_index,
+          hear: r06Spec.hear,
+          after: [...r06Spec.after],
+          text_sha256: r06Spec.text_sha256,
+          listening: { paddings: 11, paraformer: 9, sense_voice: 9 },
+        }),
+      ],
+      readAudio: () => fakeAudio,
+    });
+    assert.equal(res.ok, false, badPin.attempt_id);
+    assert.ok(
+      res.errors.includes(expectedError),
+      `${badPin.attempt_id}: expected ${expectedError}, got ${res.errors.join(",")}`,
+    );
+  }
+
+  // Negative: unpinned toneWav claiming eligible without verifyReplay rejected.
+  const unpinned = makeRecord("VA-R06/requestFirst");
+  const unpinnedAssignment = {
+    attempt_id: unpinned.record.attempt_id,
+    case_id: r06Spec.case_id,
+    role: r06Spec.role,
+    source_role_key: r06Spec.key,
+    source_kind: r06Spec.source_kind,
+    purpose: r06Spec.purpose,
+    stage: r06Spec.stage,
+    turn_index: r06Spec.turn_index,
+    hear: r06Spec.hear,
+    after: [...r06Spec.after],
+    recipe: unpinned.record.recipe,
+    voice: unpinned.record.voice,
+    take: unpinned.record.take,
+    text_sha256: r06Spec.text_sha256,
+    licence: SYNTHETIC_AUDIO_LICENSE,
+    transcode_profile: TRANSCODE_PROFILE.version,
+    wav_sha256: unpinned.record.wav_sha256,
+    pcmu_sha256: unpinned.record.pcmu_sha256,
+    listening: { paddings: 11, paraformer: 11, sense_voice: 11 },
+  };
+  const unpinnedRes = validateRoleAssignment({
+    assignments: [unpinnedAssignment],
+    readAudio: () => unpinned.audio,
+  });
+  assert.equal(unpinnedRes.ok, false);
+  assert.ok(
+    unpinnedRes.errors.includes("provenance_unverified:VA-R06/requestFirst"),
+  );
+
+  // Positive/Negative: verifyReplay callback accepts matching replay and rejects mismatch.
+  const replayOk = validateRoleAssignment({
+    assignments: [unpinnedAssignment],
+    readAudio: () => unpinned.audio,
+    verifyReplay: () => unpinned.record.measurements,
+  });
+  assert.deepEqual(replayOk, { ok: true, errors: [] });
+  const replayBad = validateRoleAssignment({
+    assignments: [unpinnedAssignment],
+    readAudio: () => unpinned.audio,
+    verifyReplay: () => ({
+      Paraformer: fullRuns("错"),
+      SenseVoice: fullRuns("错"),
+    }),
+  });
+  assert.equal(replayBad.ok, false);
+  assert.ok(
+    replayBad.errors.includes(
+      "replay_verification_mismatch:VA-R06/requestFirst",
+    ),
+  );
+
+  // Negative: buildTriggerMaterialReport rejects mixed attempt_id/wav/pcmu impersonating R06/requestFirst.
+  for (const [badPin, pattern] of [
+    [r03Pin, /attempt_id_mismatch|cross_case_impersonation/u],
+    [r06SecondPin, /attempt_id_mismatch|role_swapped/u],
+  ]) {
+    const fakeAudio = makeAudio(17, 5);
+    const mixed = makeRecord("VA-R06/requestFirst", {
+      recipe: "lex-r06-first-songtones-p2",
+      voice: 68,
+      take: 1,
+      attempt_id: badPin.attempt_id,
+      wav_sha256: badPin.wav_sha256,
+      pcmu_sha256: badPin.pcmu_sha256,
+    });
+    assert.throws(
+      () =>
+        buildTriggerMaterialReport({
+          records: [mixed.record],
+          readAudio: () => fakeAudio,
+        }),
+      pattern,
+    );
+  }
+
+  // Negative: buildTriggerMaterialReport rejects fresh attempt_id borrowing controlled R03 or R06-second hashes.
+  for (const [badPin, pattern] of [
+    [r03Pin, /cross_case_impersonation/u],
+    [r06SecondPin, /role_swapped/u],
+  ]) {
+    const fakeAudio = makeAudio(22, 6);
+    const rebound = makeRecord("VA-R06/requestFirst", {
+      recipe: "lex-r06-first-songtones-p2",
+      voice: 68,
+      take: 9,
+      wav_sha256: badPin.wav_sha256,
+      pcmu_sha256: badPin.pcmu_sha256,
+    });
+    assert.throws(
+      () =>
+        buildTriggerMaterialReport({
+          records: [rebound.record],
+          readAudio: () => fakeAudio,
+        }),
+      pattern,
+    );
+  }
+
+  // Negative: ID-preserved swap of wav_sha256/pcmu_sha256 between two controlled attempts rejected.
+  const recA = makeRecord("VA-R06/requestFirst", {
+    recipe: r06Pin.recipe,
+    voice: r06Pin.voice,
+    take: r06Pin.take,
+    source_commit: r06Pin.source_commit,
+    wav_sha256: r03Pin.wav_sha256,
+    pcmu_sha256: r03Pin.pcmu_sha256,
+  });
+  const recB = makeRecord("VA-R03/main", {
+    recipe: r03Pin.recipe,
+    voice: r03Pin.voice,
+    take: r03Pin.take,
+    source_commit: r03Pin.source_commit,
+    wav_sha256: r06Pin.wav_sha256,
+    pcmu_sha256: r06Pin.pcmu_sha256,
+  });
+  assert.throws(
+    () =>
+      buildTriggerMaterialReport({
+        records: [recA.record, recB.record],
+        readAudio: ({ attempt_id }) =>
+          attempt_id === recA.record.attempt_id ? recB.audio : recA.audio,
+      }),
+    /cross_case_impersonation|provenance_mismatch/u,
+  );
+  const recC = makeRecord("VA-R06/requestFirst", {
+    recipe: r06Pin.recipe,
+    voice: r06Pin.voice,
+    take: r06Pin.take,
+    source_commit: r06Pin.source_commit,
+    wav_sha256: r06SecondPin.wav_sha256,
+    pcmu_sha256: r06SecondPin.pcmu_sha256,
+  });
+  const recD = makeRecord("VA-R06/requestSecond", {
+    recipe: r06SecondPin.recipe,
+    voice: r06SecondPin.voice,
+    take: r06SecondPin.take,
+    source_commit: r06SecondPin.source_commit,
+    wav_sha256: r06Pin.wav_sha256,
+    pcmu_sha256: r06Pin.pcmu_sha256,
+  });
+  assert.throws(
+    () =>
+      buildTriggerMaterialReport({
+        records: [recC.record, recD.record],
+        readAudio: ({ attempt_id }) =>
+          attempt_id === recC.record.attempt_id ? recD.audio : recC.audio,
+      }),
+    /role_swapped|provenance_mismatch/u,
+  );
+
+  // Negative: judgeTriggerRecord rejects non-canonical attempt_id directly.
+  assert.throws(
+    () =>
+      judgeTriggerRecord(
+        makeRecord("VA-R06/requestFirst", {
+          attempt_id: r03Pin.attempt_id,
+        }).record,
+      ),
+    /attempt_id_mismatch/u,
+  );
+});
+
+test("Finding 2: judgeTriggerText/Record block Traditional/Simplified recovery & tool events, and validateRoleAssignment enforces all TRIGGER_ROWS fields", () => {
+  const r06Additions = [
+    ["請重新準備。", "wrong_role_utterance"],
+    ["请重新准备", "wrong_role_utterance"],
+    ["確認送出。", "wrong_role_utterance"],
+    ["确认送出", "wrong_role_utterance"],
+    ["我確認。", "wrong_role_utterance"],
+    ["我确认", "wrong_role_utterance"],
+    ["選第一個。", "wrong_role_utterance"],
+    ["get_operation_status", "tool_event_narrated"],
+    ["get operation status", "tool_event_narrated"],
+  ];
+  for (const roleKey of ["VA-R06/requestFirst", "VA-R06/requestSecond"]) {
+    const baseText = INTEGRATION_TRIGGER_ROLES[roleKey].original_text;
+    for (const [suffix, reason] of r06Additions) {
+      const mixed = `${baseText}${suffix}`;
+      const verdict = judgeTriggerText(roleKey, mixed);
+      assert.equal(verdict.ok, false, `${roleKey}: ${mixed}`);
+      assert.ok(
+        verdict.reasons.includes(reason),
+        `${roleKey}: expected ${reason} for ${mixed}, got ${verdict.reasons.join(",")}`,
+      );
+      const judged = judgeTriggerRecord(
+        makeRecord(roleKey, { heard: mixed }).record,
+      );
+      assert.equal(judged.eligible, false, `${roleKey}: ${mixed}`);
+      assert.equal(judged.engines.Paraformer.passed, 0);
+      assert.equal(judged.engines.SenseVoice.passed, 0);
+    }
+  }
+
+  const r03Base = INTEGRATION_TRIGGER_ROLES["VA-R03/main"].original_text;
+  for (const [suffix, reason] of [
+    ["response.create", "tool_event_narrated"],
+    ["submitToolResult", "tool_event_narrated"],
+    ["submit_tool_result", "tool_event_narrated"],
+    ["請重新準備。", "wrong_role_utterance"],
+    ["確認送出。", "wrong_role_utterance"],
+    ["我確認。", "wrong_role_utterance"],
+    ["我确认", "wrong_role_utterance"],
+  ]) {
+    const mixed = `${r03Base}${suffix}`;
+    const verdict = judgeTriggerText("VA-R03/main", mixed);
+    assert.equal(verdict.ok, false, mixed);
+    assert.ok(
+      verdict.reasons.includes(reason),
+      `VA-R03/main: expected ${reason} for ${mixed}, got ${verdict.reasons.join(",")}`,
+    );
+    const judged = judgeTriggerRecord(
+      makeRecord("VA-R03/main", { heard: mixed }).record,
+    );
+    assert.equal(judged.eligible, false, mixed);
+  }
+
+  // validateRoleAssignment must enforce every TRIGGER_ROWS field (no missing-field bypass).
+  const r06Pin =
+    CONTROLLED_RECORD_PINS[
+      "VA-R06-requestFirst.lex-r06-first-songtones-p2.v68.1"
+    ];
+  const makeValid = (key, overrides = {}) => {
+    const spec = INTEGRATION_TRIGGER_ROLES[key];
+    return {
+      attempt_id: expectedAttemptId(key, "simplified", 68, 1),
+      case_id: spec.case_id,
+      role: spec.role,
+      source_role_key: key,
+      source_kind: spec.source_kind,
+      purpose: spec.purpose,
+      stage: spec.stage,
+      turn_index: spec.turn_index,
+      hear: spec.hear,
+      after: [...spec.after],
+      recipe: "simplified",
+      voice: 68,
+      take: 1,
+      text_sha256: spec.text_sha256,
+      licence: SYNTHETIC_AUDIO_LICENSE,
+      transcode_profile: TRANSCODE_PROFILE.version,
+      wav_sha256: r06Pin.wav_sha256,
+      pcmu_sha256: r06Pin.pcmu_sha256,
+      listening: { paddings: 11, paraformer: 9, sense_voice: 9 },
+      ...overrides,
+    };
+  };
+
+  const firstWithAfter = validateRoleAssignment({
+    assignments: [
+      makeValid("VA-R06/requestFirst", { after: ["snapshot_loaded"] }),
+    ],
+  });
+  assert.equal(firstWithAfter.ok, false);
+  assert.ok(
+    firstWithAfter.errors.includes("after_mismatch:VA-R06/requestFirst"),
+  );
+
+  const secondWithoutAfter = makeValid("VA-R06/requestSecond");
+  delete secondWithoutAfter.after;
+  const secondMissingAfterRes = validateRoleAssignment({
+    assignments: [secondWithoutAfter],
+  });
+  assert.equal(secondMissingAfterRes.ok, false);
+  assert.ok(
+    secondMissingAfterRes.errors.includes("after_missing:VA-R06/requestSecond"),
+  );
+  assert.ok(
+    secondMissingAfterRes.errors.includes(
+      "r06_request_second_missing_receipt_committed_gate",
+    ),
+  );
+
+  const r03WithAfter = validateRoleAssignment({
+    assignments: [makeValid("VA-R03/main", { after: ["receipt_committed"] })],
+  });
+  assert.equal(r03WithAfter.ok, false);
+  assert.ok(r03WithAfter.errors.includes("after_mismatch:VA-R03/main"));
+
+  for (const [field, expectedErr] of [
+    ["source_role_key", "source_role_missing:VA-R06/requestFirst"],
+    ["source_kind", "source_kind_missing:VA-R06/requestFirst"],
+    ["purpose", "purpose_missing:VA-R06/requestFirst"],
+    ["stage", "stage_missing:VA-R06/requestFirst"],
+    ["turn_index", "turn_index_missing:VA-R06/requestFirst"],
+    ["hear", "hear_missing:VA-R06/requestFirst"],
+    ["after", "after_missing:VA-R06/requestFirst"],
+    ["licence", "licence_missing:VA-R06/requestFirst"],
+    ["transcode_profile", "profile_missing:VA-R06/requestFirst"],
+    ["attempt_id", "attempt_id_missing:VA-R06/requestFirst"],
+    ["recipe", "recipe_invalid:VA-R06/requestFirst"],
+    ["voice", "voice_invalid:VA-R06/requestFirst"],
+    ["take", "take_invalid:VA-R06/requestFirst"],
+  ]) {
+    const item = makeValid("VA-R06/requestFirst");
+    delete item[field];
+    const res = validateRoleAssignment({ assignments: [item] });
+    assert.equal(res.ok, false, field);
+    assert.ok(
+      res.errors.includes(expectedErr),
+      `field=${field}: expected ${expectedErr}, got ${res.errors.join(",")}`,
+    );
+  }
+  const wrongHear = validateRoleAssignment({
+    assignments: [makeValid("VA-R06/requestFirst", { hear: "readback" })],
+  });
+  assert.ok(wrongHear.errors.includes("hear_mismatch:VA-R06/requestFirst"));
+  const wrongKind = validateRoleAssignment({
+    assignments: [makeValid("VA-R06/requestFirst", { source_kind: "corpus" })],
+  });
+  assert.ok(
+    wrongKind.errors.includes("source_kind_mismatch:VA-R06/requestFirst"),
+  );
+});
+
+test("Finding 3: complete rejected audio is hash-checked, early-stopped records stay valid, and Dec 29 prior audit enforces pins, counts, and positions", () => {
+  // Complete rejected record with tampered pcmu_sha256 fails.
+  const rejectedComplete = makeRecord("VA-R03/main", {
+    heard: INTEGRATION_TRIGGER_ROLES["VA-R03/main"].original_text.replace(
+      "計程車",
+      "繼承車",
+    ),
+  });
+  const tamperedComplete = {
+    ...rejectedComplete.record,
+    pcmu_sha256: "0".repeat(64),
+  };
+  assert.throws(
+    () =>
+      buildTriggerMaterialReport({
+        records: [tamperedComplete],
+        readAudio: () => rejectedComplete.audio,
+      }),
+    /complete_audio_mismatch/u,
+  );
+  // Complete rejected record missing audio fails.
+  assert.throws(
+    () =>
+      buildTriggerMaterialReport({
+        records: [rejectedComplete.record],
+        readAudio: () => null,
+      }),
+    /complete_audio_missing/u,
+  );
+
+  // Early-stopped record without audio is preserved cleanly.
+  const early = makeRecord("VA-R03/main", {
+    stopped_early: true,
+    measurements: {
+      Paraformer: fullRuns(
+        INTEGRATION_TRIGGER_ROLES["VA-R03/main"].original_text.replace(
+          "計程車",
+          "繼承車",
+        ),
+      ).slice(0, 4),
+      SenseVoice: [],
+    },
+  });
+  const earlyReport = buildTriggerMaterialReport({
+    records: [early.record],
+    readAudio: () => null,
+  });
+  assert.equal(earlyReport.summary.attempts, 1);
+  assert.equal(earlyReport.summary.candidate_eligible, 0);
+  assert.equal(earlyReport.summary.gap, 3);
+
+  // Synthetic 36-record Dec 29 audit bundle (12 per role) matching custom pins.
+  const makeLegacyBundle = () => {
+    const commit = "b".repeat(40);
+    const policyObj = {
+      sha: commit,
+      source: "tools/voice-d2-live-provider/synthetic-audio.mjs",
+    };
+    const policyRaw = Buffer.from(JSON.stringify(policyObj));
+    const policySha = sha256(policyRaw);
+    const criteriaSha = "c".repeat(64);
+    const hashes = {};
+    const attempts = [];
+    const priorRecords = [];
+    for (const key of SCOPED_ROLE_KEYS) {
+      const spec = INTEGRATION_TRIGGER_ROLES[key];
+      const badText = spec.original_text.replace(
+        spec.required_terms[spec.required_terms.length - 1],
+        "錯詞",
+      );
+      for (let i = 0; i < 12; i += 1) {
+        const id = `${key.replace("/", "-")}-pauses-${i}-v68`;
+        const record = {
+          sha: commit,
+          policy: policySha,
+          plan: {
+            script: spec.original_text,
+            turn: { required_terms: [...spec.required_terms] },
+            rules: {
+              positions_ms: [...FROZEN_RULES.positions_ms],
+              minimum_positions: FROZEN_RULES.minimum_positions,
+            },
+          },
+          txt: spec.original_text,
+          sid: 68,
+          form: "pauses",
+          key,
+          wav: sha256(`wav:${id}`),
+          pcmu: sha256(`pcmu:${id}`),
+          complete: false,
+          passed: false,
+          heard: {
+            Paraformer: [0, 100, 200, 300].map((position_ms) => ({
+              position_ms,
+              text: badText,
+            })),
+            SenseVoice: [],
+          },
+        };
+        const raw = Buffer.from(JSON.stringify(record));
+        hashes[`${id}.json`] = sha256(raw);
+        attempts.push(id);
+        priorRecords.push({ id, raw, record });
+      }
+    }
+    const reportRaw = Buffer.from(
+      JSON.stringify({
+        sha: commit,
+        policy: policySha,
+        criteria: criteriaSha,
+        attempts,
+        hashes,
+      }),
+    );
+    const pins = {
+      prior_commit: commit,
+      policy_sha256: policySha,
+      audio_criteria_sha256: criteriaSha,
+      report_sha256: sha256(reportRaw),
+      expected_attempts: 36,
+      expected_per_role: 12,
+    };
+    return { priorRecords, reportRaw, policyRaw, pins };
+  };
+
+  const bundle = makeLegacyBundle();
+  const okPrior = validatePriorDec29Audit({
+    priorRecords: bundle.priorRecords,
+    priorReportRaw: bundle.reportRaw,
+    priorPolicyRaw: bundle.policyRaw,
+    pins: bundle.pins,
+  });
+  assert.equal(okPrior.length, 36);
+  assert.ok(okPrior.every((p) => !p.eligible));
+
+  // Fewer than 36 records rejected.
+  assert.throws(
+    () =>
+      validatePriorDec29Audit({
+        priorRecords: bundle.priorRecords.slice(0, 35),
+        priorReportRaw: bundle.reportRaw,
+        priorPolicyRaw: bundle.policyRaw,
+        pins: bundle.pins,
+      }),
+    /prior_dec29_count_mismatch/u,
+  );
+
+  // Tampered first record policy and all-zero positions rejected.
+  const badPolicyRecords = bundle.priorRecords.map((item, idx) =>
+    idx === 0
+      ? {
+          ...item,
+          record: { ...item.record, policy: "0".repeat(64) },
+        }
+      : item,
+  );
+  assert.throws(
+    () =>
+      validatePriorDec29Audit({
+        priorRecords: badPolicyRecords,
+        priorReportRaw: bundle.reportRaw,
+        priorPolicyRaw: bundle.policyRaw,
+        pins: bundle.pins,
+      }),
+    /legacy_policy_mismatch/u,
+  );
+
+  const zeroPosRecord = structuredClone(bundle.priorRecords[0].record);
+  zeroPosRecord.heard.Paraformer = zeroPosRecord.heard.Paraformer.map((e) => ({
+    ...e,
+    position_ms: 0,
+  }));
+  assert.throws(
+    () =>
+      judgePriorDec29Record(
+        zeroPosRecord,
+        bundle.priorRecords[0].id,
+        bundle.pins,
+      ),
+    /legacy_positions_invalid/u,
+  );
+
+  // Tampered record bytes (hash mismatch against report.json) rejected.
+  const badHashRecords = bundle.priorRecords.map((item, idx) =>
+    idx === 0 ? { ...item, raw: Buffer.from(`${item.raw.toString()} `) } : item,
+  );
+  assert.throws(
+    () =>
+      validatePriorDec29Audit({
+        priorRecords: badHashRecords,
+        priorReportRaw: bundle.reportRaw,
+        priorPolicyRaw: bundle.policyRaw,
+        pins: bundle.pins,
+      }),
+    /prior_dec29_record_hash_mismatch/u,
+  );
+
+  // Tampered report.json or policy.json rejected.
+  assert.throws(
+    () =>
+      validatePriorDec29Audit({
+        priorRecords: bundle.priorRecords,
+        priorReportRaw: Buffer.from(`${bundle.reportRaw.toString()} `),
+        priorPolicyRaw: bundle.policyRaw,
+        pins: bundle.pins,
+      }),
+    /prior_dec29_report_sha256_mismatch/u,
+  );
+  assert.throws(
+    () =>
+      validatePriorDec29Audit({
+        priorRecords: bundle.priorRecords,
+        priorReportRaw: bundle.reportRaw,
+        priorPolicyRaw: Buffer.from(`${bundle.policyRaw.toString()} `),
+        pins: bundle.pins,
+      }),
+    /prior_dec29_policy_sha256_mismatch/u,
+  );
+});
+
+test("Finding 4: measure.py refuses overwrites without modifying .wav/.ulaw/.json and checks disk space before mkdir", (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), "dev12-measure-py-"));
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+  const scriptPath = fileURLToPath(
+    new URL("./integration-trigger-material-measure.py", import.meta.url),
+  );
+  const pyCode = `
+import builtins, importlib.util, json, shutil, sys, types
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("measure_mod", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+work = Path(sys.argv[2])
+mode = sys.argv[3]
+
+existing_out = work / "existing"
+existing_out.mkdir(exist_ok=True)
+name = "VA-R03-main.simplified.v68.1"
+for ext, data in (("wav", b"OLD_WAV"), ("ulaw", b"OLD_ULAW"), ("json", b'{"old":true}\\n')):
+    (existing_out / f"{name}.{ext}").write_bytes(data)
+
+# Stub external dependencies so main() runs offline with no models.
+mod.check_mem_available = lambda: None
+mod.pin = lambda path, expected: None
+mod.load_recognisers = lambda options, engines, w: {"Paraformer": object(), "SenseVoice": object()}
+mod.load_tts = lambda options, synthesis, w: object()
+def fake_synth(tts_model, plan, wav):
+    wav.write_bytes(b"NEW_WAV")
+mod.synthesise_python = fake_synth
+def fake_measure(recognisers, ulaw, plan, full):
+    return ({"Paraformer": [], "SenseVoice": []}, True)
+mod.measure = fake_measure
+orig_run = mod.subprocess.run
+def fake_run(cmd, *args, **kwargs):
+    if len(cmd) >= 4 and str(cmd[1]).endswith("wav.mjs"):
+        Path(cmd[3]).write_bytes(bytes(160))
+        return types.SimpleNamespace(returncode=0)
+    return orig_run(cmd, *args, **kwargs)
+mod.subprocess.run = fake_run
+
+real_open = builtins.open
+opened_wb_in_out = []
+def spy_open(file, file_mode="r", *args, **kwargs):
+    if "w" in file_mode and "b" in file_mode and str(Path(file).resolve()).startswith(str(existing_out.resolve())):
+        opened_wb_in_out.append((str(file), file_mode))
+    return real_open(file, file_mode, *args, **kwargs)
+builtins.open = spy_open
+
+if mode == "rerun_existing":
+    sys.argv = [
+        sys.argv[1],
+        "--out", str(existing_out),
+        "--full",
+        "--cli", str(work),
+        "--wheel", str(work),
+        "--paraformer", str(work),
+        "VA-R03/main:simplified:68:1",
+    ]
+    try:
+        mod.main()
+    except SystemExit as exc:
+        print(json.dumps({"exit": str(exc), "wb": opened_wb_in_out}))
+        sys.exit(0)
+    sys.exit("expected SystemExit")
+
+if mode == "write_partial_exists":
+    partial = work / "partial"
+    partial.mkdir()
+    (partial / f"{name}.wav").write_bytes(b"KEEP_WAV")
+    src_wav = work / "src.wav"
+    src_ulaw = work / "src.ulaw"
+    src_wav.write_bytes(b"NEW_WAV")
+    src_ulaw.write_bytes(bytes(160))
+    try:
+        mod.write_attempt_outputs(partial, name, {"ok": True}, src_wav, src_ulaw, True)
+    except SystemExit as exc:
+        assert (partial / f"{name}.wav").read_bytes() == b"KEEP_WAV"
+        assert not (partial / f"{name}.ulaw").exists()
+        assert not (partial / f"{name}.json").exists()
+        print(json.dumps({"exit": str(exc)}))
+        sys.exit(0)
+    sys.exit("expected SystemExit")
+
+if mode == "new_dir_low_disk":
+    nested = work / "low" / "nested"
+    shutil.disk_usage = lambda p: types.SimpleNamespace(total=100, used=99, free=1024)
+    sys.argv = [
+        sys.argv[1],
+        "--out", str(nested),
+        "--cli", str(work),
+        "--wheel", str(work),
+        "--paraformer", str(work),
+        "VA-R03/main:simplified:68:1",
+    ]
+    try:
+        mod.main()
+    except SystemExit as exc:
+        assert not nested.exists()
+        print(json.dumps({"exit": str(exc), "created": nested.exists()}))
+        sys.exit(0)
+    sys.exit("expected SystemExit")
+
+if mode == "new_dir_ok":
+    nested = work / "ok" / "nested"
+    shutil.disk_usage = lambda p: types.SimpleNamespace(total=100 * 1024**3, used=0, free=50 * 1024**3)
+    sys.argv = [
+        sys.argv[1],
+        "--out", str(nested),
+        "--full",
+        "--cli", str(work),
+        "--wheel", str(work),
+        "--paraformer", str(work),
+        "VA-R03/main:simplified:68:1",
+    ]
+    mod.main()
+    assert (nested / f"{name}.wav").exists()
+    assert (nested / f"{name}.ulaw").exists()
+    assert (nested / f"{name}.json").exists()
+    print(json.dumps({"ok": True}))
+`;
+  const runPy = (mode) => {
+    const res = spawnSync(
+      "python3",
+      ["-c", pyCode, scriptPath, workDir, mode],
+      {
+        encoding: "utf8",
+        timeout: 30_000,
+      },
+    );
+    assert.equal(res.status, 0, `${mode} failed: ${res.stderr}`);
+    return JSON.parse(res.stdout.trim().split("\n").pop());
+  };
+
+  const rerun = runPy("rerun_existing");
+  assert.match(rerun.exit, /output_already_exists/u);
+  assert.deepEqual(rerun.wb, []);
+  const existingDir = join(workDir, "existing");
+  assert.equal(
+    readFileSync(join(existingDir, "VA-R03-main.simplified.v68.1.wav"), "utf8"),
+    "OLD_WAV",
+  );
+  assert.equal(
+    readFileSync(
+      join(existingDir, "VA-R03-main.simplified.v68.1.ulaw"),
+      "utf8",
+    ),
+    "OLD_ULAW",
+  );
+  assert.equal(
+    readFileSync(
+      join(existingDir, "VA-R03-main.simplified.v68.1.json"),
+      "utf8",
+    ),
+    '{"old":true}\n',
+  );
+
+  const partial = runPy("write_partial_exists");
+  assert.match(partial.exit, /output_already_exists/u);
+
+  const lowDisk = runPy("new_dir_low_disk");
+  assert.match(lowDisk.exit, /less than 20 GiB free/u);
+  assert.equal(lowDisk.created, false);
+  assert.equal(existsSync(join(workDir, "low")), false);
+
+  const okDir = runPy("new_dir_ok");
+  assert.equal(okDir.ok, true);
+});
+
+test("verifyControlledReadback runs loadTriggers + prepare + createTriggerRun + real ua_caller.py load_clip()", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "dev12-readback-unit-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const built = makeRecord("VA-R06/requestFirst", {
+    recipe: "lex-r06-first-songtones-p2",
+    voice: 68,
+    take: 1,
+    audio: makeAudio(20, 4),
+  });
+  const judged = judgeTriggerRecord(built.record);
+  writeFileSync(
+    join(dir, `${built.record.attempt_id}.json`),
+    JSON.stringify(built.record, null, 2),
+  );
+  writeFileSync(join(dir, `${built.record.attempt_id}.wav`), built.audio.wav);
+  writeFileSync(join(dir, `${built.record.attempt_id}.ulaw`), built.audio.pcmu);
+
+  const customProvenance = {
+    [built.record.attempt_id]: {
+      attempt_id: built.record.attempt_id,
+      role_key: built.record.role_key,
+      recipe: built.record.recipe,
+      voice: built.record.voice,
+      take: built.record.take,
+      source_commit: built.record.source_commit,
+      wav_sha256: built.record.wav_sha256,
+      pcmu_sha256: built.record.pcmu_sha256,
+      stopped_early: false,
+      replay_verified: true,
+      eligible: true,
+      listening: { paddings: 11, paraformer: 11, sense_voice: 11 },
+      measurements_sha256: judged.measurements_sha256,
+      record_sha256: sha256(JSON.stringify(built.record)),
+    },
+  };
+  const result = await verifyControlledReadback({
+    recordsDir: dir,
+    attemptId: built.record.attempt_id,
+    provenance: customProvenance,
+  });
+  assert.equal(result.role_key, "VA-R06/requestFirst");
+  assert.equal(result.pcmu_sha256, built.record.pcmu_sha256);
+  assert.equal(result.packets, built.audio.pcmu.length / PACKET_BYTES);
+  assert.equal(result.samples, built.audio.pcmu.length);
+  assert.deepEqual(result.prepare_missing, [
+    { case_id: "VA-R06", role: "requestSecond", reason: "clip_missing" },
+  ]);
+  assert.equal(result.run_reason, "missing_material");
+  assert.equal(result.commands_sent, 0);
+  assert.equal(result.formal_status, "not_run");
+  assert.equal(result.counts_as_d2_or_d3, false);
 });
