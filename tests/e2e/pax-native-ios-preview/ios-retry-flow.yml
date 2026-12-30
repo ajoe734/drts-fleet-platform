@@ -27,6 +27,19 @@ appId: com.cctechsupport.drts.passenger
     id: auth-verify-otp
 - extendedWaitUntil:
     visible:
+      id: auth-error
+    timeout: 30000
+- assertVisible: 暫時無法讀取帳號，請重試。
+- assertNotVisible:
+    id: auth-verify-otp
+- assertVisible:
+    id: auth-retry-account
+    enabled: true
+- takeScreenshot: 01-account-retry
+- tapOn:
+    id: auth-retry-account
+- extendedWaitUntil:
+    visible:
       id: booking-loading
     timeout: 15000
 - assertNotVisible:
@@ -98,3 +111,4 @@ appId: com.cctechsupport.drts.passenger
 - assertVisible:
     id: app-nav-payment
 - takeScreenshot: 08-account
+- stopApp

@@ -1,5 +1,5 @@
 // Simulator-only HTTPS fixture. The process binds to loopback and never proxies requests.
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { setTimeout as wait } from "node:timers/promises";
 import { createRequire } from "node:module";
@@ -10,6 +10,8 @@ const { createNativePassengerDemoScenario, NATIVE_DEMO_BASE_URL } =
 
 const fixture = createNativePassengerDemoScenario();
 let settingsReads = 0;
+let firstAccount = true;
+let restoredAccount = false;
 const tls = process.argv[2];
 if (!tls) throw new Error("Missing test TLS directory");
 const server = createServer(
@@ -33,6 +35,15 @@ const server = createServer(
         headers: { authorization: req.headers.authorization ?? "" },
         body,
       });
+      if (path === "/api/passenger-app/me" && req.method === "GET") {
+        // The second Maestro flow keeps the same Keychain and fixture session.
+        const restoring = existsSync(tls + "/restore");
+        if (firstAccount || (restoring && !restoredAccount)) {
+          firstAccount = false;
+          restoredAccount = restoring;
+          await wait(22000);
+        }
+      }
       if (path === "/api/passenger-app/settings" && ++settingsReads === 1) {
         // A late response must leave the retried booking form usable.
         await wait(22000);

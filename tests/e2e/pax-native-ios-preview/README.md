@@ -37,10 +37,14 @@ bash "$dir/make-fixture-tls.sh" "$tls"
 xcrun simctl keychain "$SIM_ID" add-root-cert "$tls/ca.pem"
 node --import tsx "$dir/fixture.mts" "$tls" &
 pid=$!
-trap 'kill "$pid" || true; wait "$pid" || true; rm -f "$tls"/{ca.pem,ca.srl,server.pem,server.key,openssl.cnf}; rmdir "$tls"' EXIT
+trap 'kill "$pid" || true; wait "$pid" || true; rm -f "$tls"/{ca.pem,ca.srl,server.pem,server.key,openssl.cnf,restore}; rmdir "$tls"' EXIT
 curl --cacert "$tls/ca.pem" --fail --retry 5 --retry-connrefused --max-time 10 \
   https://127.0.0.1:39443/api/passenger-app/auth/providers
 maestro --device "$SIM_ID" test "$dir/ios-retry-flow.yml"
+touch "$tls/restore"
+maestro --device "$SIM_ID" test "$dir/ios-restore-flow.yml"
 ```
 
-`fixture.mts` 使用既有的本機示意資料，只在迴路介面提供服務。第一筆預約設定回應延遲 22 秒，畫面應在 15 秒後開放重新載入。重試後應可進入費用告知、地址填寫、日期時間與帳號畫面。每次測試須使用全新啟動的服務，才能重現第一筆回應延遲。
+`fixture.mts` 使用本機示意資料，只在迴路介面提供服務。第一組流程先模擬驗證成功後帳號查詢延遲，再模擬預約設定延遲。兩次回應均延遲 22 秒，畫面應在 15 秒後開放重試。重讀帳號後，乘客應可接著閱讀費用告知、填寫上下車地址、選擇日期及開啟帳號頁。
+
+第一組流程最後會關閉 App。保留同一個模擬器、服務程序與登入狀態，建立 `restore` 標記，再開始第二組流程。服務會延遲重開 App 後的第一筆帳號查詢。預期點選「重新讀取帳號」後可直接進入預約頁，無須重填驗證碼。重跑整組測試時需重啟服務並使用新的測試憑證目錄。

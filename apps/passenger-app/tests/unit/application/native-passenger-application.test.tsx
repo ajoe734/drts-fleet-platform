@@ -628,6 +628,53 @@ async function login(r: any) {
 }
 
 describe("Native application composition through production components/SDK and only external fixtures", () => {
+  it("retries a stalled saved-session account read at 15 seconds and ignores its late result", async () => {
+    vi.useFakeTimers();
+    try {
+      const first = deferred();
+      let reads = 0;
+      const f = fixture(async (url) => {
+        if (!url.endsWith("/me") || ++reads !== 1) return undefined;
+        await first.promise;
+        return success({
+          account: { ...f.state.account, displayName: "舊名稱" },
+        });
+      });
+      const { r, runtime } = await mount(f, { mode: "configured" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(14_999);
+      });
+      expect(reads).toBe(1);
+      expect(present(r, "app-restoring")).toBe(true);
+      expect(present(r, "app-retry-start")).toBe(false);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(present(r, "app-start-error")).toBe(true);
+      expect(present(r, "app-restoring")).toBe(false);
+      expect(present(r, "app-retry-start")).toBe(true);
+      expect(f.stored()).toEqual(PAIR);
+      await press(r, "app-retry-start");
+      const retry = f.calls.filter((call) => call.url.endsWith("/me"))[1];
+      expect(retry?.options?.headers?.Authorization).toBe(
+        `Bearer ${PAIR.accessToken}`,
+      );
+      expect(present(r, "booking-reservation-only")).toBe(true);
+      expect(runtime.getSnapshot().account?.displayName).toBe("示意甲");
+      const version = runtime.getSnapshot().identityVersion;
+      await act(async () => {
+        first.resolve();
+        await flush();
+      });
+      expect(runtime.getSnapshot().identityVersion).toBe(version);
+      expect(runtime.getSnapshot().account?.displayName).toBe("示意甲");
+      expect(present(r, "booking-reservation-only")).toBe(true);
+      expect(f.store.clear).not.toHaveBeenCalled();
+      expect(f.stored()).toEqual(PAIR);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("restores once, navigates home/history/P5/payment/account, signs out then replaces clients for the next account", async () => {
     const f = fixture();
     const { r, runtime } = await mount(f);

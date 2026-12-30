@@ -52,6 +52,7 @@ import type {
   NativeP5ScreenProps,
 } from "../components/ride/native-p5-screen";
 import type { PassengerAccountScreenProps } from "../components/account/passenger-account-screen";
+import { readWithTimeout } from "./native/read-with-timeout";
 
 export type NativePassengerRoute =
   | { kind: "login" | "home" | "history" | "payment" | "account" }
@@ -724,7 +725,7 @@ export class NativePassengerRuntime {
         this.publish({ phase: "signed_out" });
         return;
       }
-      const account = await this.passenger.getAccount();
+      const account = await readWithTimeout(this.passenger.getAccount());
       if (epoch !== this.epoch || this.disposed) return;
       if (account.status !== "active") {
         await this.sessionUnavailable(epoch);

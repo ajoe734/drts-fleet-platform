@@ -1,0 +1,34 @@
+appId: com.cctechsupport.drts.passenger
+---
+# Run after ios-retry-flow.yml with the same simulator and fixture process.
+- launchApp:
+    clearState: false
+- extendedWaitUntil:
+    visible:
+      id: app-restoring
+    timeout: 15000
+- takeScreenshot: 09-restoring
+- extendedWaitUntil:
+    visible:
+      id: app-start-error
+    timeout: 30000
+- assertVisible: 暫時無法讀取帳號，請重試。
+- assertVisible:
+    id: app-retry-start
+    enabled: true
+- assertNotVisible:
+    id: auth-channel-phone
+- takeScreenshot: 10-restore-retry
+- tapOn:
+    id: app-retry-start
+- extendedWaitUntil:
+    visible:
+      id: booking-current-fare
+    timeout: 15000
+- assertNotVisible:
+    id: app-start-error
+- assertNotVisible:
+    id: auth-code
+- assertNotVisible:
+    id: booking-error
+- takeScreenshot: 11-restored
