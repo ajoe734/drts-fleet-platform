@@ -110,6 +110,9 @@ export interface NativeVoiceToolCallMeta {
    * Resolves to undefined if that is unknown or part of the answer was lost.
    * A decision without it can never confirm. */
   readonly confirmationTranscript?: () => Promise<string | undefined>;
+  /** Effect of the proposal whose summary the caller answered, as the API
+   * presented it and never as the model claims it. Unknown if undefined. */
+  readonly confirmationEffect?: string;
   /** Aborted synchronously if a newer onset, handoff, replay, or disconnect supersedes this decision. */
   readonly confirmationSignal?: AbortSignal;
   readonly providerConnectionGeneration?: number;
@@ -488,6 +491,8 @@ const PREEMPTED_CONFIRMATION_MESSAGES = {
 interface CompletedReadback {
   confirmationId: string;
   proposalRef: string;
+  /** What the played summary does, as reported by the API. */
+  effect?: string;
   summary: string;
   leaseEpoch: number;
   sequence: number;
@@ -3956,6 +3961,9 @@ export class NativeVoiceCallRoute {
                   // The caller may have gone on quietly meanwhile.
                   return decision.uncertain ? undefined : heard;
                 },
+                ...(decision?.readback.effect !== undefined
+                  ? { confirmationEffect: decision.readback.effect }
+                  : {}),
               }
             : {}),
           playbackGeneration: this.fence.getGeneration(),
@@ -4518,6 +4526,10 @@ export class NativeVoiceCallRoute {
                 summary,
                 leaseEpoch: armedLease,
                 proposalRef: event.proposal.args.proposal_ref,
+                ...(typeof result.data.effect === "string" &&
+                result.data.proposal_ref === event.proposal.args.proposal_ref
+                  ? { effect: result.data.effect }
+                  : {}),
                 sequence: readbackSequence,
                 generation: readbackGeneration,
                 currentGeneration: readbackGeneration,
