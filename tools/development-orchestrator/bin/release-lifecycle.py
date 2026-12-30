@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import json
 import os
@@ -72,34 +73,74 @@ def started_at(process: Path) -> float:
     return time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) + ticks / os.sysconf("SC_CLK_TCK")
 
 
-def names_pointer(words: bytes, cwd: Path, releases_dir: Path) -> bool:
-    """Whether an argument or variable holds a path through the release pointer.
+def names_followed(path: bytes, here: bytes, releases_dir: bytes, links: dict[bytes, bytes | None]) -> tuple[set[bytes], bool]:
+    """The names in the releases directory a path leads through, and whether it leads anywhere.
 
-    A relative one is read from the process's working directory. When it leads
-    nowhere the process has moved since, or its directory cannot be read, so
-    the path counts if it is spelled like the end of the pointer's own path.
+    Goes link by link, as the kernel does. Resolving the path at once would only
+    tell where it leads today, and not that it went through the pointer.
     """
-    here = os.fsencode(cwd)
-    releases = os.fsencode(releases_dir)
-    pointer = os.fsencode(POINTER_NAME)
-    for word in words.split(b"\0"):
-        # A worker's prompt is one argument of many lines, not a path.
-        if pointer not in word or b"\n" in word:
+    at, left, names, followed = b"/" if path.startswith(b"/") else here, path.split(b"/")[::-1], set(), 0
+    while left:
+        part = left.pop()
+        if part in (b"", b"."):
             continue
-        for path in re.split(rb"[=:]", word):
-            for found in re.finditer(rb"(?<![^/])" + re.escape(pointer) + rb"(?![^/])", path):
-                parent = path[:found.start()]
-                try:
-                    if os.path.realpath(os.path.join(here, parent)) == releases:
-                        return True
-                except OSError:
-                    pass
-                if path.startswith(b"/") or b"/" not in path or os.path.lexists(os.path.join(here, parent, pointer)):
-                    continue
-                parts = [part for part in os.path.normpath(parent).split(b"/") if part not in (b"", b".", b"..")]
-                if releases.split(b"/")[-len(parts):] == parts or not parts:
-                    return True
-    return False
+        if part == b"..":
+            at = os.path.dirname(at)
+            continue
+        if at == releases_dir:
+            names.add(part)
+        folder, at = at, os.path.join(at, part)
+        if at not in links:
+            try:
+                links[at] = os.readlink(at)
+            except OSError as exc:
+                links[at] = None if exc.errno == errno.EINVAL else b""  # Not a link, or not there.
+        target = links[at]
+        if target is None:
+            continue
+        followed += 1
+        if not target or followed > 40:
+            return names, False
+        at = b"/" if target.startswith(b"/") else folder
+        left.extend(target.split(b"/")[::-1])
+    return names, True
+
+
+def names_used(words: bytes, cwd: Path, releases_dir: Path, known: set[bytes], links: dict[bytes, bytes | None]) -> set[bytes]:
+    """The known names in the releases directory that arguments or variables lead to.
+
+    A relative path is read from the process's working directory. When it leads
+    nowhere the process has moved since, or its directory cannot be read, so it
+    counts if it is spelled like the end of the path to that name.
+    """
+    try:
+        here = os.fsencode(os.readlink(cwd))
+    except OSError:
+        here = os.fsencode(cwd)
+    folder = os.fsencode(releases_dir)
+    used: set[bytes] = set()
+    before = b""
+    for word in words.split(b"\0"):
+        # A worker's prompt is one argument of many lines, and what it quotes is
+        # not a use. In a program given on the command line, after -c or -e, it is.
+        program, before = re.fullmatch(rb"-\w*[ce]|--eval", before), word
+        if b"\n" in word and not program:
+            continue
+        # The path may be the whole word, the value of an option or a variable,
+        # one entry in a list, or a quoted part of a program.
+        paths = {word, word.partition(b"=")[2]}
+        paths.update(*(re.split(cut, text) for text in tuple(paths) for cut in (rb":", rb"['\"]", rb"[=:'\"]")))
+        for path in paths:
+            names, arrived = names_followed(path, here, folder, links)
+            used |= names & known
+            if arrived or names & known or path.startswith(b"/") or b"/" not in path:
+                continue
+            parts = os.path.normpath(path).split(b"/")
+            for index, part in enumerate(parts):
+                parents = b"".join(b"/" + parent for parent in parts[:index] if parent != b"..")
+                if part in known and folder.endswith(parents) and not os.path.lexists(os.path.join(here, *parts[:index + 1])):
+                    used.add(part)
+    return used
 
 
 def releases_in_use(releases_dir: Path, releases: list[Path], manifest: dict) -> set[str]:
@@ -121,6 +162,8 @@ def releases_in_use(releases_dir: Path, releases: list[Path], manifest: dict) ->
     }
     releases_dir = releases_dir.resolve()
     pointer = os.fsencode(releases_dir / POINTER_NAME)
+    known = {os.fsencode(name) for name in (POINTER_NAME, *patterns)}
+    followed: dict[bytes, bytes | None] = {}
     activated = manifest.get("activated_at")
     activated_at = datetime.fromisoformat(activated).timestamp() if activated else float("inf")
     used: set[str] = set()
@@ -133,7 +176,7 @@ def releases_in_use(releases_dir: Path, releases: list[Path], manifest: dict) ->
                 seen.append((process / name).read_bytes())
             except OSError:
                 seen.append(b"")
-        words = b"\0".join(seen[:2])
+        names = names_used(b"\0".join(seen[:2]), process / "cwd", releases_dir, known, followed)
         try:
             links = [process / "cwd", process / "exe", *(process / "fd").iterdir()]
         except OSError:
@@ -144,11 +187,11 @@ def releases_in_use(releases_dir: Path, releases: list[Path], manifest: dict) ->
             except OSError:
                 pass
         text = b"\0".join(seen)
-        used.update(name for name, pattern in patterns.items() if pattern.search(text))
+        used.update(name for name, pattern in patterns.items() if os.fsencode(name) in names or pattern.search(text))
         # Services are started through the pointer, which does not say which
         # release that was. After the last activation it is the active one,
         # already kept. Before it, it may be any release that existed then.
-        if pointer in text or names_pointer(words, process / "cwd", releases_dir):
+        if pointer in text or os.fsencode(POINTER_NAME) in names:
             try:
                 started = started_at(process)
             except (FileNotFoundError, ProcessLookupError):

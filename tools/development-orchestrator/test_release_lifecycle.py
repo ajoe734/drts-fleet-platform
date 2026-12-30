@@ -2,11 +2,14 @@ import importlib.util
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -202,7 +205,8 @@ class ReleaseLifecycleTests(unittest.TestCase):
         """Each of these served pages until retention took the release away.
 
         Only the text a process was started with tells them apart: a path relative
-        to somewhere, one entry in a list, or a command name the kernel cut short.
+        to somewhere, through a link kept elsewhere, one entry in a list, in quotes
+        inside a program, or a command name the kernel cut short.
         """
         spec = importlib.util.spec_from_file_location("release_lifecycle", SCRIPT)
         lifecycle = importlib.util.module_from_spec(spec)
@@ -216,21 +220,35 @@ class ReleaseLifecycleTests(unittest.TestCase):
             alias.symlink_to(releases)
             other = Path(tmpdir) / "other"
             (other / "active").mkdir(parents=True)
+            links = Path(tmpdir) / "links"
+            links.mkdir()
+            for name, target in {"old": releases / old, "it's a:b=c": releases / old, "a=b": releases / old, "file": releases / old / "README",
+                                 "active": "../repo/.artifacts/releases/active", "again": "active",
+                                 "elsewhere": repo, "loop": "loop"}.items():
+                (links / name).symlink_to(target)
             odd_name = Path(tmpdir) / "python3-儀表板"  # Cut at 15 bytes, inside the last character.
             odd_name.symlink_to(shutil.which("sh"))
 
             def in_use(argument: str = "", cwd: Path = Path("/"), paths: str = "", shell: str = "sh",
-                       moved: bool = False) -> set[str]:
+                       moved: bool = False, program: str = "") -> set[str]:
                 process = subprocess.Popen(
-                    [shell, "-c", ("cd /; " if moved else "") + "echo ready; read _", "sh", argument],
+                    [shell, "-c", program + "echo ready; read _", "sh", argument],
                     cwd=cwd, env={"PATH": os.environ["PATH"], "PYTHONPATH": paths},
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
+                shown = Path("/proc") / str(process.pid)
+
                 def only_this_one(path: Path):  # The other tests look at the whole host.
-                    return iter([path / str(process.pid)]) if path == Path("/proc") else real_iterdir(path)
+                    return iter([shown]) if path == Path("/proc") else real_iterdir(path)
 
                 try:
                     process.stdout.readline()
+                    if moved:  # One that really moved would count as a user of every other run's releases.
+                        real, shown = shown, Path(tmpdir) / "moved" / shown.name
+                        shown.mkdir(parents=True)
+                        (shown / "cwd").symlink_to("/")
+                        for name in ("cmdline", "environ", "stat"):
+                            (shown / name).symlink_to(real / name)
                     with mock.patch.object(Path, "iterdir", only_this_one):
                         used = lifecycle.releases_in_use(releases, lifecycle.release_dirs(releases), manifest)
                     return used & {old, spare}
@@ -251,10 +269,32 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("a list of paths, last", {old}, {"paths": f"{repo}:{releases / old}"}),
                 ("a list of paths, relative to a release", {old}, {"paths": f"releases/{old}:/also", "cwd": artifact_root}),
                 ("inside quotes", {old}, {"argument": f"sys.path.insert(0, '{releases / old}')"}),
+                ("a link to a release", {old}, {"argument": f"{links}/old/{service}"}),
+                ("a link to a release, relative", {old}, {"argument": f"links/old/{service}", "cwd": Path(tmpdir)}),
+                ("a link to a release, in a list", {old}, {"paths": f"/nowhere:{links}/a=b"}),
+                ("a link into a release, as an option", {old}, {"argument": f"--directory={links}/file"}),
+                ("a link into a release, as part of an option", {old}, {"argument": f"--set=pages={links}/file"}),
+                ("a link with an odd name", {old}, {"argument": f"--directory={links}/it's a:b=c"}),
+                ("a link to the pointer", either, {"argument": f"{links}/active/{service}"}),
+                ("a link to a link to the pointer", either, {"argument": f"{links}/again"}),
+                ("a link in quotes", either, {"argument": f"sys.path.insert(0, '{links}/active')"}),
+                ("a link with an odd name, in quotes", {old}, {"argument": f"open('{links}/a=b')"}),
+                ("relative, in quotes", either, {"argument": f"run_path('.artifacts/releases/active/{service}')", "cwd": repo}),
+                ("relative to a release, in quotes", {old}, {"argument": f'sys.path.insert(0, ".artifacts/releases/{old}")', "cwd": repo}),
+                ("relative to the releases, in quotes", {old}, {"argument": f"sys.path.insert(0, '{old}')", "cwd": releases}),
+                ("relative, in quotes, and has left since", either, {"argument": "sys.path.insert(0, 'releases/active')", "cwd": artifact_root, "moved": True}),
+                ("a release in quotes, and has left since", {old}, {"argument": f"sys.path.insert(0, 'releases/{old}')", "cwd": artifact_root, "moved": True}),
+                ("a list of paths, in quotes", either, {"argument": "path = '/nowhere:.artifacts/releases/active'", "cwd": repo}),
+                ("in a program of many lines", either, {"program": f"# it's\n: '.artifacts/releases/active/{service}'\n", "cwd": repo}),
+                ("a link elsewhere", set(), {"argument": f"{links}/elsewhere/{service}"}),
+                ("a link that leads nowhere", set(), {"argument": f"{links}/loop/{service}"}),
+                ("a sentence", set(), {"argument": "note='see .artifacts/releases/active first'", "cwd": repo}),
                 ("a command name that is not UTF-8", either, {"argument": f"{releases}/active/{service}", "shell": str(odd_name)}),
                 ("a pointer elsewhere", set(), {"argument": f"active/{service}", "cwd": other}),
+                ("another folder, and has left since", set(), {"argument": f"jobs/active/{service}", "cwd": Path(tmpdir), "moved": True}),
                 ("the word alone", set(), {"argument": "active"}),
                 ("a prompt", set(), {"argument": f"argv=active/{service}\nplease check"}),
+                ("a prompt with quotes", set(), {"argument": f"run_path('.artifacts/releases/active/{service}')\nfails", "cwd": repo}),
             ]:
                 with self.subTest(label):
                     self.assertEqual(in_use(**start), expected)
@@ -266,6 +306,54 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 self.assertEqual(in_use(**through_pointer), set(), "it has exited")
             manifest["activated_at"] = "2020-01-01T00:00:00+00:00"
             self.assertEqual(in_use(**through_pointer, shell=str(odd_name)), set(), "started after the last activation")
+
+    def test_a_dashboard_keeps_serving_until_it_stops(self) -> None:
+        """It finds its folder once, at the start, so a removed release is a 404 for every page."""
+        dashboard = str(ROOT / "tools" / "development-orchestrator" / "bin" / "dashboard_server.py")
+        linked, quoted, spare = release_name("linked"), release_name("quoted"), release_name("spare")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(tmpdir, {linked: None, quoted: None, spare: None})
+            link = Path(tmpdir) / "pages"
+            link.symlink_to(artifact_root / "releases" / linked)
+            program = (f"import runpy, sys; sys.argv += ['--directory', '.artifacts/releases/{quoted}']; "
+                       f"runpy.run_path({dashboard!r}, run_name='__main__')")
+            servers = {}
+            try:
+                for name, start in {linked: [dashboard, "--directory", str(link)], quoted: ["-c", program]}.items():
+                    with socket.socket() as free:
+                        free.bind(("127.0.0.1", 0))
+                        port = free.getsockname()[1]
+                    server = subprocess.Popen([sys.executable, "-B", *start, "--port", str(port)],
+                                              cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    servers[name] = (server, f"http://127.0.0.1:{port}/README")
+
+                def page(name: str) -> bytes:
+                    for _ in range(200):
+                        try:
+                            with urllib.request.urlopen(servers[name][1], timeout=5) as response:
+                                return response.read()
+                        except urllib.error.HTTPError as error:
+                            return str(error).encode()
+                        except OSError:
+                            time.sleep(0.05)  # Not listening yet.
+                    return b"no answer"
+
+                for name in servers:
+                    self.assertEqual(page(name), b"release test\n", name)
+                _, entries = self._prune(repo, artifact_root)
+                for name, (server, _) in servers.items():
+                    self.assertEqual(entries[name]["reason"], "in_use", name)
+                    self.assertIsNone(server.poll(), name)
+                    self.assertEqual(page(name), b"release test\n", name)
+                self.assertTrue(entries[spare]["removed"])
+            finally:
+                for server, _ in servers.values():
+                    server.kill()
+                    server.wait()
+
+            _, entries = self._prune(repo, artifact_root)
+            self.assertTrue(entries[linked]["removed"])
+            self.assertTrue(entries[quoted]["removed"])
 
     def test_one_release_that_cannot_be_removed_does_not_stop_the_rest(self) -> None:
         """Git's messages quote paths and hooks, so they need not be valid text."""
