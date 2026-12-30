@@ -3540,7 +3540,6 @@ export class StasisCallController extends EventEmitter {
         // He was recorded after he entered. Who left by then had the id before.
         endedAt <= parseAriTime(caller.startedAt) ||
         precedesStay(caller, event.timestamp) ||
-        followsStay(caller, endedAt) ||
         endedAt >= firstEnd
       )
         continue;
@@ -3558,7 +3557,6 @@ export class StasisCallController extends EventEmitter {
     if (firstEnd === undefined || firstEnd >= usedEnd) return;
     if (followsStay(caller, firstEnd)) {
       this.cancelLastCall(recording);
-      delete recording.firstEnd;
       return;
     }
     if (!isLast && !this.isOwnEnd(recording, firstEnd)) {
@@ -3582,8 +3580,8 @@ export class StasisCallController extends EventEmitter {
   /** Whether the caller of this recording, and not one who had his id and name
    * after him, left at `endedAt`. For a paired recording PBX itself refutes the
    * end of another one. Nothing does for two separate ones, which cannot be ended
-   * again. But each lasts as long as his channel at most: what PBX sent within
-   * that time was about him. A client that cannot ask who has an id takes whoever
+   * again. But each lasts as long as his channel at most: what PBX sent while one
+   * of them ran was about him. A client that cannot ask who has an id takes whoever
    * has this one and his name for him. */
   private isOwnEnd(
     { caller, directional }: PendingRecordingEnd,
@@ -3598,7 +3596,7 @@ export class StasisCallController extends EventEmitter {
     )
       return !mayFollowStay(caller, endedAt);
     const lasted = endedAt - parseAriTime(directional!.startedAt);
-    return [inbound, outbound].every((ms) => ms !== null && lasted <= ms);
+    return [inbound, outbound].some((ms) => ms !== null && lasted <= ms);
   }
 
   /** Something was learned of these callers, or of what PBX recorded of them. */

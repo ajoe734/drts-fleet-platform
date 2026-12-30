@@ -34947,6 +34947,105 @@ describe("paired carrier media start phase", () => {
     },
   );
 
+  it("does not take the next one of his name for a caller who entered again when PBX names that caller, but was asked before the next one entered", async () => {
+    const pbx = scriptedPbx();
+    const { script } = pbx;
+    const answer = deferred<void>();
+    const c = callersInTurn(pbx, { isTimed: false });
+    const { f } = c;
+    try {
+      await recordFirst(c);
+      script.next.push(once(answer.promise));
+      script.rest = isBusy;
+      const asked = script.reads + 1;
+      await enterAgain(c);
+      await f.waitForCondition(() => script.reads === asked);
+      await c.start(1, true);
+      pbx.held.set("chan-1", c.callers[0]!.held);
+      answer.resolve();
+      await pause();
+      pbx.held.delete("chan-1");
+      for (const n of [1, 0]) {
+        await c.tell(n);
+        expect(c.takeRead()).toEqual(
+          n === 0 ? allRead("session-1") : nothingRead,
+        );
+      }
+      await settled(f);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("reads the recording of a caller whose StasisStart came twice more although PBX could confirm him only after the first time", async () => {
+    const pbx = pbxHolds();
+    const c = callersInTurn(pbx, { isTimed: false });
+    try {
+      await recordFirst(c);
+      await enterAgain(c);
+      await pause();
+      pbx.setReadable(false);
+      await enterAgain(c);
+      await pause();
+      pbx.held.delete("chan-1");
+      await c.tell(0);
+      expect(c.takeRead()).toEqual(allRead("session-1"));
+      pbx.setReadable(true);
+      await settled(c.f);
+    } finally {
+      c.f.cleanup();
+    }
+  });
+
+  it("does not end the recording of a caller with the StasisEnd of the next one who left before PBX created another one", async () => {
+    const pbx = pbxHolds();
+    const c = callersInTurn(pbx, { isTimed: false });
+    const { f, callers } = c;
+    try {
+      await recordFirst(c);
+      await c.tell(0, "ChannelHangupRequest", 10);
+      await f.waitForCondition(() => pbx.held.size === 0);
+      for (const { inbound, held } of callers.slice(1)) {
+        await f.fireAri({ ...inbound, channel: held, args: ["", ""] });
+        await pause();
+      }
+      for (const n of [2, 1, 0]) {
+        await c.tell(n);
+        expect(c.takeRead()).toEqual(
+          n === 0 ? allRead("session-1") : nothingRead,
+        );
+      }
+      await settled(f);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("reads the recording of a caller although another one entered Stasis under his id on another PBX before he left", async () => {
+    const pbx = pbxHolds();
+    const c = callersInTurn(pbx, { isTimed: false });
+    const { f, callers } = c;
+    const { inbound, held } = callers[0]!;
+    try {
+      await recordFirst(c);
+      await c.tell(0, "ChannelHangupRequest", 10);
+      await f.waitForCondition(() => pbx.held.size === 0);
+      await f.fireAri({
+        ...inbound,
+        channel: { ...held, name: `${held.name}1`, creationtime: undefined },
+        args: ["", ""],
+        asterisk_id: "node-2",
+        timestamp: later(inbound.timestamp, 50),
+      });
+      await pause();
+      await c.tell(0);
+      expect(c.takeRead()).toEqual(allRead("session-1"));
+      await settled(f);
+    } finally {
+      f.cleanup();
+    }
+  });
+
   describe("a StasisEnd of which PBX never tells whose it was", () => {
     const answers = [
       "nobody has the id",
@@ -35018,6 +35117,135 @@ describe("paired carrier media start phase", () => {
       },
     );
 
+    it.each(answers)(
+      "is the caller's if his StasisStart told once more when he was created (PBX: %s)",
+      async (pbxSays) => {
+        const { pbx, c } = await inDoubt(pbxSays);
+        try {
+          await enterAgain(c, true);
+          await pause();
+          pbx.held.delete("chan-1");
+          await c.tell(0);
+          expect(c.takeRead()).toEqual(allRead("session-1"));
+        } finally {
+          c.f.cleanup();
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it.each(answers)(
+      "is the caller's if the next one, who entered Stasis in that millisecond, has another name (PBX: %s)",
+      async (pbxSays) => {
+        const { pbx, c } = await inDoubt(pbxSays);
+        const { inbound, held } = c.callers[1]!;
+        try {
+          await c.f.fireAri({
+            ...inbound,
+            channel: {
+              ...timedOrNot(held, false),
+              name: `${held.name}1`,
+            },
+            args: ["", ""],
+            timestamp: c.callers[0]!.endedAt,
+          });
+          await pause();
+          pbx.held.delete("chan-1");
+          await c.tell(0);
+          expect(c.takeRead()).toEqual(allRead("session-1"));
+        } finally {
+          c.f.cleanup();
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it("does not cost a caller his keys if PBX names one like him", async () => {
+      const { c, controller } = await inDoubt("one of that name has it");
+      const { inbound } = c.callers[0]!;
+      const keys: string[] = [];
+      controller.on("call.dtmf", ({ digit }) => keys.push(digit));
+      try {
+        await enterAgain(c);
+        await pause();
+        await c.f.fireAri({
+          type: "ChannelDtmfReceived",
+          application: "drts-voice",
+          channel: inbound.channel,
+          digit: "1",
+          duration_ms: 100,
+          asterisk_id: "node-1",
+          timestamp: later(inbound.timestamp, 60),
+        });
+        expect(keys).toEqual(["1"]);
+      } finally {
+        c.f.cleanup();
+        vi.useRealTimers();
+      }
+    });
+
+    it("is waited for until it is used, but no longer once it proves to be the next one's", async () => {
+      const { pbx, c, controller } = await inDoubt("it is busy");
+      const { inbound, held } = c.callers[1]!;
+      try {
+        await c.f.fireAri(inbound);
+        await pause();
+        await c.tell(1);
+        // The clock is there, the timer is not yet.
+        vi.setSystemTime(Date.now() + 30_000);
+        expect(controller.hasPendingDrainWork).toBe(true);
+        pbx.setReadable(true);
+        pbx.held.set("chan-1", held);
+        await controller.verifyHandoffChannelGone(
+          "chan-1",
+          AbortSignal.timeout(1_000),
+        );
+        expect(controller.hasPendingDrainWork).toBe(false);
+        await over();
+        await pause();
+        expect(c.takeRead()).toEqual(nothingRead);
+      } finally {
+        c.f.cleanup();
+        vi.useRealTimers();
+      }
+    });
+
+    it("is used at once when more than 1,024 recordings wait", async () => {
+      const { pbx, c, controller } = await inDoubt("it is busy");
+      const { pendingRecordingEnds: kept } = controller as unknown as {
+        pendingRecordingEnds: Map<string, object>;
+      };
+      const next = c.callers[1]!;
+      try {
+        await enterAgain(c);
+        await pause();
+        await c.tell(0);
+        expect(c.takeRead()).toEqual(nothingRead);
+        const [{ caller, expiresAt }] = [...kept.values()] as [
+          { caller: object; expiresAt: number },
+        ];
+        const other = {
+          sessionId: "session-9",
+          caller: { ...caller, channelId: "chan-9" },
+          expiresAt,
+          pairedCaptureId: "capture-9",
+        };
+        for (let n = 1; n < 1_024; n++) kept.set(`other ${n}`, { ...other });
+        pbx.setReadable(true);
+        next.held = timedOrNot(next.held, false);
+        await c.start(1);
+        await c.connect();
+        await c.record(0);
+        expect(c.takeRead()).toEqual(nothingRead);
+        await c.tell(1, "ChannelHangupRequest");
+        await vi.waitFor(() => expect(c.takeRead().reads).toBeGreaterThan(0));
+        expect(kept.size).toBe(1_024);
+      } finally {
+        c.f.cleanup();
+        vi.useRealTimers();
+      }
+    });
+
     it("is dropped when the Worker stops", async () => {
       const { pbx, c, controller } = await inDoubt("it is busy");
       try {
@@ -35026,6 +35254,13 @@ describe("paired carrier media start phase", () => {
         pbx.held.delete("chan-1");
         await c.tell(0);
         controller.stop();
+        // An answer that is still to come begins no other wait.
+        pbx.setReadable(true);
+        pbx.held.set("chan-1", timedOrNot(c.callers[0]!.held, false));
+        await controller.verifyHandoffChannelGone(
+          "chan-1",
+          AbortSignal.timeout(1_000),
+        );
         await over();
         await pause();
         expect(c.takeRead()).toEqual(nothingRead);
@@ -35164,7 +35399,12 @@ describe("paired carrier media start phase", () => {
     {
       endsAfter = 20,
       isEntryTimed = true,
-    }: { endsAfter?: number; isEntryTimed?: boolean } = {},
+      refused,
+    }: {
+      endsAfter?: number;
+      isEntryTimed?: boolean;
+      refused?: "in" | "out";
+    } = {},
   ) => {
     const pbx = pbxHolds();
     const taps: AriChannel[] = [];
@@ -35180,7 +35420,9 @@ describe("paired carrier media start phase", () => {
         if (method !== "POST" || kind !== "channels") return undefined;
         if (action === "record")
           return Promise.resolve(
-            Response.json({ name: url.searchParams.get("name") }),
+            url.searchParams.get("name")!.startsWith(`rec-${refused}-`)
+              ? Response.json({ message: "refused" }, { status: 422 })
+              : Response.json({ name: url.searchParams.get("name") }),
           );
         if (action !== "snoop") return undefined;
         const tap = {
@@ -35333,6 +35575,75 @@ describe("paired carrier media start phase", () => {
       }
     },
   );
+
+  it.each(["in", "out"] as const)(
+    "waits for no better end of separate recordings if PBX refused to record the %s direction",
+    async (refused) => {
+      const c = await separatelyRecorded(false, { refused });
+      try {
+        await pause();
+        c.hangUp();
+        await c.tell(0);
+        expect(c.f.recordingEndedEvents).toEqual([c.ownEnd]);
+      } finally {
+        c.cleanup();
+      }
+    },
+  );
+
+  it.each(["in", "out"] as const)(
+    "ends separate recordings as soon as the %s direction shows that the caller had not left before",
+    async (direction) => {
+      const c = await separatelyRecorded(false);
+      const { recordingEndedEvents: ends } = c.f;
+      try {
+        c.hangUp();
+        await c.tell(0);
+        expect(ends).toEqual([]);
+        await c.finish(direction);
+        expect(ends).toEqual([c.ownEnd]);
+        await c.finish(direction === "in" ? "out" : "in");
+        expect(ends).toEqual([c.ownEnd]);
+        expect(c.closed).toEqual([20]);
+      } finally {
+        c.cleanup();
+      }
+    },
+  );
+
+  it("ends separate recordings at once with a StasisEnd of the caller's creation time", async () => {
+    const c = await separatelyRecorded(true);
+    try {
+      c.hangUp();
+      await c.tell(0);
+      expect(c.f.recordingEndedEvents).toEqual([c.ownEnd]);
+    } finally {
+      c.cleanup();
+    }
+  });
+
+  it("does not end the separate recordings of a caller with a StasisEnd that PBX sent before it created him, as only its answer told", async () => {
+    const c = await separatelyRecorded(false, { isEntryTimed: false });
+    const { f, callers, ownEnd } = c;
+    const { inbound, held } = callers[0]!;
+    try {
+      c.hangUp();
+      await c.tell(0, "ChannelHangupRequest", 2);
+      await f.fireAri({
+        type: "StasisEnd",
+        application: "drts-voice",
+        channel: { ...inbound.channel, state: "Down" },
+        asterisk_id: "node-1",
+        timestamp: later(held.creationtime!, -1),
+      });
+      await pause();
+      await c.tell(0);
+      await c.finish("in");
+      expect(f.recordingEndedEvents).toEqual([ownEnd]);
+    } finally {
+      c.cleanup();
+    }
+  });
 
   it("admits the next one of his name after a separately recorded caller although PBX has not told yet what it recorded, or when either entered Stasis", async () => {
     const c = await separatelyRecorded(false, { isEntryTimed: false });
