@@ -4798,7 +4798,7 @@ test("F5 (Round 9): canonicalizes UUID carrier_leg_id across events, disclosure,
   const legAMixed = "AaAaAaAa-aAaA-4AaA-8aAa-AaAaAaAaAaAa";
   const legABraced = `{${f5aLegA}}`;
   const legACompact = f5aLegA.replace(/-/g, "");
-  const legAPadded = `  ${legAUpper}\t`;
+  const legATail8_4 = `${f5aLegA.slice(0, -4)}-${f5aLegA.slice(-4)}`;
   const legBUpper = f5aLegB.toUpperCase();
 
   const omitCurrentWithOldLeg = (req) =>
@@ -4945,12 +4945,12 @@ test("F5 (Round 9): canonicalizes UUID carrier_leg_id across events, disclosure,
     assertNoF5UuidSecrets(s.voiceApiSource);
   }
 
-  // 4. PG UUID encodings (mixed, braced, compact, ASCII whitespace-padded) + reverse casing
+  // 4. PG UUID encodings (mixed, braced, compact, tail-8+4) + reverse casing
   for (const [label, variant] of [
     ["mixed", legAMixed],
     ["braced", legABraced],
     ["compact", legACompact],
-    ["padded", legAPadded],
+    ["tail-8-4", legATail8_4],
   ]) {
     const h = await runInterleavedScenario(t, {
       withPrior: true,
@@ -5265,5 +5265,439 @@ test("F5 (Round 9): preserves same-call UUID casing, multi-leg/omitted controls,
     assert.equal(s.voiceApiSource.sameSession, false);
     assert.equal(s.voiceApiSource.previousSessionMatch, true);
     assertNoF5UuidSecrets(s.voiceApiSource);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Round 10 — Restrict UUID equivalence to exact PostgreSQL `uuid` syntax so
+// malformed hyphens and ASCII whitespace-padded IDs never act as positive
+// same-call evidence or false prior-session matches.
+// ---------------------------------------------------------------------------
+
+test("F5/F7 (Round 10): restricts UUID equivalence to exact PG syntax so malformed/padded IDs never act as positive or prior-match evidence", async (t) => {
+  const hexA = f5aLegA.replace(/-/g, "");
+  const hexB = f5aLegB.replace(/-/g, "");
+  const tail10_2 = (v) => `${v.slice(0, -2)}-${v.slice(-2)}`;
+  const tail11_1 = (v) => `${v.slice(0, -1)}-${v.slice(-1)}`;
+  const tail8_4 = (v) => `${v.slice(0, -4)}-${v.slice(-4)}`;
+  const all4 = (hex) => hex.match(/.{4}/g).join("-");
+  const wsChars = [9, 10, 11, 12, 13, 32].map((code) => ({
+    label: `ws_${code}`,
+    ch: String.fromCharCode(code),
+  }));
+
+  const expectedQueryBoundMismatch = (previousSessionMatch) => ({
+    category: "bound_other_session",
+    requestKind: "recording_confirmation_query",
+    stage: "session_ready",
+    carrierObserved: true,
+    admissionState: "bound",
+    sameSessionVerifiable: true,
+    sameSession: false,
+    previousSessionMatch,
+    ordinal: 2,
+    atMs: 563,
+    sinceLastEventMs: 213,
+    sinceLastFrameMs: 0,
+    sinceCarrierStasisMs: 273,
+  });
+
+  const assertCleanInterleavedRejection = (s, expectedSource, label) => {
+    assert.equal(s.rejectionCount, 1, label);
+    assert.equal(s.forwarded, 0, label);
+    assert.equal(s.played, 0, label);
+    assert.equal(s.commands, 0, label);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 }, label);
+    assert.deepEqual(s.voiceApiSource, expectedSource, label);
+    assertNoF5UuidSecrets(s.voiceApiSource);
+  };
+
+  // 1. Invalid PG UUID forms of current leg B rejected on F7 query
+  const invalidBQueryCases = [
+    ["tail_10_2", tail10_2(f5aLegB)],
+    ["tail_11_1", tail11_1(f5aLegB)],
+    ...wsChars.flatMap(({ label, ch }) => [
+      [`both_${label}`, `${ch}${f5aLegB}${ch}`],
+      [`lead_${label}`, `${ch}${f5aLegB}`],
+      [`trail_${label}`, `${f5aLegB}${ch}`],
+    ]),
+    ["space_in_brace", `{ ${f5aLegB} }`],
+    ["urn_uuid", `urn:uuid:${f5aLegB}`],
+    ["double_hyphen", f5aLegB.replace("-", "--")],
+    ["unmatched_open_brace", `{${f5aLegB}`],
+    ["unmatched_close_brace", `${f5aLegB}}`],
+    ["double_brace", `{{${f5aLegB}}}`],
+    ["lead_hyphen", `-${hexB}`],
+    ["trail_hyphen", `${hexB}-`],
+    ...[1, 2, 6, 10, 14, 18, 22, 26, 30, 31].map((pos) => [
+      `hyphen_pos_${pos}`,
+      `${hexB.slice(0, pos)}-${hexB.slice(pos)}`,
+    ]),
+  ];
+
+  for (const [label, variant] of invalidBQueryCases) {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+    });
+    await assert.rejects(
+      h.send(
+        "recording-confirmation-evidence/query",
+        makeRecordingQueryBody(f5aBrand1, variant),
+      ),
+      (err) => err.code === "trigger_source_error",
+      `query invalid B ${label}`,
+    );
+    const s = h.stats();
+    assertCleanInterleavedRejection(
+      s,
+      expectedQueryBoundMismatch(false),
+      `query invalid B ${label}`,
+    );
+  }
+
+  // Invalid PG UUID forms of current leg B rejected across F5 session routes
+  const invalidBSessionVariants = [
+    ["tail_10_2", tail10_2(f5aLegB)],
+    ["tail_11_1", tail11_1(f5aLegB)],
+    ["space_padded", ` ${f5aLegB} `],
+    ["tab_padded", `\t${f5aLegB}\t`],
+    ["hyphen_pos_2", `${hexB.slice(0, 2)}-${hexB.slice(2)}`],
+  ];
+  const sessionRoutes = (leg) => [
+    {
+      name: "recording-events",
+      path: "recording-events",
+      body: schemaShapedClosure({ brandId: f5aBrand1, legId: leg }),
+      requestKind: "recording_events",
+    },
+    {
+      name: "pbx-recording-events",
+      path: "pbx-recording-events",
+      body: makeSpeechConsentPayload(leg),
+      requestKind: "recording_events",
+    },
+    {
+      name: "pbx-recorded-disclosure",
+      path: "pbx-recorded-disclosure",
+      body: schemaShapedDisclosure("current-leg", leg),
+      requestKind: "recorded_disclosure",
+    },
+    {
+      name: "pbx-booking-readback-evidence",
+      path: "pbx-booking-readback-evidence",
+      body: { carrierChannelId: "current-leg", carrierLegId: leg },
+      requestKind: "booking_control",
+    },
+    {
+      name: "pbx-handoff-carrier-close",
+      path: "pbx-handoff-carrier-close",
+      body: { carrierChannelId: "current-leg", carrierLegId: leg },
+      requestKind: "handoff",
+    },
+  ];
+  for (const [label, variant] of invalidBSessionVariants) {
+    for (const spec of sessionRoutes(variant)) {
+      const h = await runInterleavedScenario(t, {
+        withPrior: true,
+        admitReply: f5aAdmitReply,
+      });
+      await assert.rejects(
+        h.post(current, spec.path, spec.body),
+        (err) => err.code === "trigger_source_error",
+        `${spec.name} invalid B ${label}`,
+      );
+      const s = h.stats();
+      assertCleanInterleavedRejection(
+        s,
+        EXPECTED_F5_SESSION_READY_UNKNOWN(spec.requestKind),
+        `${spec.name} invalid B ${label}`,
+      );
+    }
+  }
+
+  // 2. Positive controls for exact PG-valid UUID representations of current leg B
+  const validBVariants = [
+    ["exact", f5aLegB],
+    ["upper", f5aLegB.toUpperCase()],
+    ["braced", `{${f5aLegB}}`],
+    ["compact", hexB],
+    ["braced_compact", `{${hexB}}`],
+    ["tail_8_4", tail8_4(f5aLegB)],
+    ["all_4", all4(hexB)],
+    ...[4, 8, 12, 16, 20, 24, 28].map((pos) => [
+      `hyphen_pos_${pos}`,
+      `${hexB.slice(0, pos)}-${hexB.slice(pos)}`,
+    ]),
+  ];
+  for (const [label, variant] of validBVariants) {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+    });
+    assert.equal(
+      (
+        await h.send(
+          "recording-confirmation-evidence/query",
+          makeRecordingQueryBody(f5aBrand1, variant),
+        )
+      ).statusCode,
+      201,
+      `valid query B ${label}`,
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 1, label);
+    assert.equal(s.played, 0, label);
+    assert.equal(s.commands, 0, label);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 0 }, label);
+    assert.equal(s.voiceApiSource, undefined, label);
+  }
+  for (const [label, variant] of [
+    ["exact", f5aLegB],
+    ["tail_8_4", tail8_4(f5aLegB)],
+  ]) {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+    });
+    assert.equal(
+      (
+        await h.post(
+          current,
+          "recording-events",
+          schemaShapedClosure({ brandId: f5aBrand1, legId: variant }),
+        )
+      ).statusCode,
+      201,
+      `recording-events ${label}`,
+    );
+    assert.equal(
+      (
+        await h.post(
+          current,
+          "pbx-recording-events",
+          makeSpeechConsentPayload(variant),
+        )
+      ).statusCode,
+      201,
+      `pbx-recording-events ${label}`,
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 2, label);
+    assert.equal(s.played, 0, label);
+    assert.equal(s.commands, 0, label);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 0 }, label);
+    assert.equal(s.voiceApiSource, undefined, label);
+  }
+
+  // 3. Prior-session diagnostic isolation (previousSessionMatch) on query
+  const priorTrueCases = [
+    ["exact_A", f5aLegA],
+    ["upper_A", f5aLegA.toUpperCase()],
+    ["braced_A", `{${f5aLegA}}`],
+    ["compact_A", hexA],
+    ["tail_8_4_A", tail8_4(f5aLegA)],
+  ];
+  for (const [label, variant] of priorTrueCases) {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+    });
+    await assert.rejects(
+      h.send(
+        "recording-confirmation-evidence/query",
+        makeRecordingQueryBody(f5aBrand1, variant),
+      ),
+      (err) => err.code === "trigger_source_error",
+      `prior true ${label}`,
+    );
+    const s = h.stats();
+    assertCleanInterleavedRejection(
+      s,
+      expectedQueryBoundMismatch(true),
+      `prior true ${label}`,
+    );
+  }
+
+  const priorFalseCases = [
+    ["unrelated_C", f5aLegC],
+    ["tail_10_2_A", tail10_2(f5aLegA)],
+    ["tail_11_1_A", tail11_1(f5aLegA)],
+    ["space_padded_A", ` ${f5aLegA} `],
+    ["tab_padded_A", `\t${f5aLegA}\t`],
+    ["newline_padded_A", `\n${f5aLegA}\n`],
+    ["space_in_brace_A", `{ ${f5aLegA} }`],
+    ["hyphen_pos_2_A", `${hexA.slice(0, 2)}-${hexA.slice(2)}`],
+    ["hyphen_pos_6_A", `${hexA.slice(0, 6)}-${hexA.slice(6)}`],
+    ["hyphen_pos_30_A", `${hexA.slice(0, 30)}-${hexA.slice(30)}`],
+  ];
+  for (const [label, variant] of priorFalseCases) {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+    });
+    await assert.rejects(
+      h.send(
+        "recording-confirmation-evidence/query",
+        makeRecordingQueryBody(f5aBrand1, variant),
+      ),
+      (err) => err.code === "trigger_source_error",
+      `prior false ${label}`,
+    );
+    const s = h.stats();
+    assertCleanInterleavedRejection(
+      s,
+      expectedQueryBoundMismatch(false),
+      `prior false ${label}`,
+    );
+  }
+
+  // 4. Opaque, missing-leg, admission, and events edge controls
+  for (const [label, leg] of [
+    ["exact_B", f5aLegB],
+    ["tail_8_4_B", tail8_4(f5aLegB)],
+    ["tail_10_2_B", tail10_2(f5aLegB)],
+    ["space_padded_B", ` ${f5aLegB} `],
+    ["prior_A", f5aLegA],
+  ]) {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: (req) =>
+        req.providerCallId === "old-leg"
+          ? f5aAdmitReply(req)
+          : { sessionId: current, brandId: f5aBrand1, recordingEligible: false },
+    });
+    await assert.rejects(
+      h.send(
+        "recording-confirmation-evidence/query",
+        makeRecordingQueryBody(f5aBrand1, leg),
+      ),
+      (err) => err.code === "trigger_source_error",
+      `missing current leg ${label}`,
+    );
+    const s = h.stats();
+    assertCleanInterleavedRejection(
+      s,
+      {
+        category: "unknown",
+        requestKind: "recording_confirmation_query",
+        stage: "session_ready",
+        carrierObserved: true,
+        admissionState: "unknown",
+        sameSessionVerifiable: false,
+        sameSession: null,
+        previousSessionMatch: null,
+        ordinal: 2,
+        atMs: 563,
+        sinceLastEventMs: 213,
+        sinceLastFrameMs: 0,
+        sinceCarrierStasisMs: 273,
+      },
+      `missing current leg ${label}`,
+    );
+  }
+
+  for (const [label, admittedLeg] of [
+    ["space_padded_B", ` ${f5aLegB} `],
+    ["tail_10_2_B", tail10_2(f5aLegB)],
+  ]) {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: (req) => ({
+        sessionId: req.providerCallId === "old-leg" ? previous : current,
+        brandId: f5aBrand1,
+        carrierLegId: req.providerCallId === "old-leg" ? f5aLegA : admittedLeg,
+      }),
+    });
+    await assert.rejects(
+      h.send(
+        "recording-confirmation-evidence/query",
+        makeRecordingQueryBody(f5aBrand1, f5aLegB),
+      ),
+      (err) => err.code === "trigger_source_error",
+      `admitted malformed stays exact opaque: ${label}`,
+    );
+    const s = h.stats();
+    assertCleanInterleavedRejection(
+      s,
+      expectedQueryBoundMismatch(false),
+      `admitted malformed stays exact opaque: ${label}`,
+    );
+  }
+
+  {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: f5aAdmitReply,
+    });
+    for (const nonMatch of [tail10_2(f5aLegA), ` ${f5aLegA} `]) {
+      assert.equal(
+        (await h.post(current, "events", makeControlEventCommand(nonMatch)))
+          .statusCode,
+        201,
+        nonMatch,
+      );
+    }
+    await assert.rejects(
+      h.post(current, "events", makeControlEventCommand(tail8_4(f5aLegA))),
+      (err) => err.code === "trigger_source_error",
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 2);
+    assert.equal(s.played, 0);
+    assert.equal(s.commands, 0);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+    assert.deepEqual(
+      s.voiceApiSource,
+      { ...EXPECTED_F5_SESSION_READY_UNKNOWN("events"), ordinal: 4 },
+    );
+    assertNoF5UuidSecrets(s.voiceApiSource);
+  }
+
+  const opaqueAdmitReply = (req) => ({
+    sessionId: req.providerCallId === "old-leg" ? previous : current,
+    brandId: f5aBrand1,
+    carrierLegId:
+      req.providerCallId === "old-leg" ? "opaque-leg-a" : "opaque-leg-b",
+  });
+  {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: opaqueAdmitReply,
+    });
+    assert.equal(
+      (
+        await h.send(
+          "recording-confirmation-evidence/query",
+          makeRecordingQueryBody(f5aBrand1, "opaque-leg-b"),
+        )
+      ).statusCode,
+      201,
+    );
+    const s = h.stats();
+    assert.equal(s.forwarded, 1);
+    assert.equal(s.played, 0);
+    assert.equal(s.commands, 0);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 0 });
+    assert.equal(s.voiceApiSource, undefined);
+  }
+  {
+    const h = await runInterleavedScenario(t, {
+      withPrior: true,
+      admitReply: opaqueAdmitReply,
+    });
+    await assert.rejects(
+      h.send(
+        "recording-confirmation-evidence/query",
+        makeRecordingQueryBody(f5aBrand1, "OPAQUE-LEG-B"),
+      ),
+      (err) => err.code === "trigger_source_error",
+    );
+    const s = h.stats();
+    assertCleanInterleavedRejection(
+      s,
+      expectedQueryBoundMismatch(false),
+      "opaque upper B",
+    );
   }
 });

@@ -23,10 +23,13 @@
 // omitted `carrier_leg_id`, without comparing SIP Call-ID to recording
 // `scope.callId`, and `carrierChannelId` contradictions on PBX routes),
 // normalize trailing empty route segments to stay aligned with
-// `call-source.mjs`, canonicalize UUID-shaped `carrier_leg_id` values to
-// lowercase dashed form before hashing (leaving non-UUID opaque leg IDs
-// exact), and reject cross-call reuse of the preceding call's bound session
-// or carrier leg.
+// `call-source.mjs`, canonicalize UUID-shaped `carrier_leg_id` values strictly
+// per PostgreSQL `uuid` input syntax (case-insensitive, optional matching
+// `{...}` braces, optional single hyphens only at 4-hex-digit boundaries, and
+// no leading/trailing whitespace) before hashing so non-UUID opaque leg IDs,
+// whitespace-padded strings, and malformed hyphens remain exact and never act
+// as positive same-call or prior-session evidence, and reject cross-call reuse
+// of the preceding call's bound session or carrier leg.
 
 export const VOICE_API_SOURCE_CATEGORIES = Object.freeze([
   "bound_other_session",
@@ -140,18 +143,14 @@ function nonEmptyString(value) {
   return typeof value === "string" && value.length > 0;
 }
 
-const UUID_WRAPPER = /^[ \t\n\r\f\v]*(\{)?([0-9a-fA-F-]+)(\})?[ \t\n\r\f\v]*$/u;
-const UUID_HEX_PAIRS = /^(?:[0-9a-fA-F]{2}-?){15}[0-9a-fA-F]{2}$/u;
+const PG_UUID = /^(\{)?([0-9a-fA-F]{4}(?:-?[0-9a-fA-F]{4}){7})(\})?$/u;
 
 function canonicalizeCarrierLegId(value) {
   if (!nonEmptyString(value)) return value;
-  const wrapped = UUID_WRAPPER.exec(value);
-  if (!wrapped) return value;
-  const [, openBrace, body, closeBrace] = wrapped;
+  const match = PG_UUID.exec(value);
+  if (!match) return value;
+  const [, openBrace, body, closeBrace] = match;
   if (Boolean(openBrace) !== Boolean(closeBrace)) return value;
-  if (body.length < 32 || body.length > 47 || !UUID_HEX_PAIRS.test(body)) {
-    return value;
-  }
   const hex = body.replace(/-/gu, "").toLowerCase();
   return (
     hex.slice(0, 8) +
