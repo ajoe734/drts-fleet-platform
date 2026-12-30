@@ -324,6 +324,7 @@ async function clearSpeech(plan) {
     (frames, said) => cutAnswer(frames, said, wav),
     undefined,
     runAbort.signal,
+    { alternateConfirms: runMode === "full_booking" },
   );
   return { clips, wav };
 }

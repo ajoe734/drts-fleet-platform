@@ -58,7 +58,8 @@ const keywords = {
   b02_timing: /明天.*(六[點点]半|6[點点]半|6:30)/,
   b03_request: /(改|換|换).*(九[點点]|9[點点]|9:00)/,
   b03_timing: /(改|換|换).*(九[點点]|9[點点]|9:00)/,
-  c01_request: /先.*[問问].*取消.*(多少[錢钱]|費用|费用)|取消.*(多少[錢钱]|費用|费用).*先不/,
+  c01_request:
+    /先.*[問问].*取消.*(多少[錢钱]|費用|费用)|取消.*(多少[錢钱]|費用|费用).*先不/,
   b04_cancel: /(正式)?取消.*([預预][約约]|明天|九[點点]|改期)/,
   phone: /(手[機机]|號[碼码]|号码|簡訊|短信|驗[證证]|验证)/,
 };
@@ -135,7 +136,13 @@ export function startListening(signal, python = interpreter) {
 
 // One process answers every request, because loading its models takes longer
 // than a sentence. A request that fails or takes too long ends it.
-function lineProcess(python, script, args = [], limitMs = 120_000, signal = null) {
+function lineProcess(
+  python,
+  script,
+  args = [],
+  limitMs = 120_000,
+  signal = null,
+) {
   const child = spawn(python, [here(script), ...args], {
     stdio: ["pipe", "pipe", "ignore", "ignore"],
   });
@@ -344,15 +351,73 @@ export function createOtpSynthesizer(python = interpreter) {
   };
 }
 
-export async function corpus(summary, plan, cut, python = interpreter, signal = null) {
+// Synthesize optional alternate verified takes of phrases.confirm so a reask
+// never replays the exact same homophone take three times in a row. Does not
+// alter summary.caller (keeping collect.py's 17 required checks intact).
+export async function synthesizeConfirmAlternates(cut, { say, hear }) {
+  const specs = [
+    ["confirm_reask_1", callerVoices.A, 0.85],
+    ["confirm_reask_2", callerVoices.B, 1.0],
+  ];
+  const alternates = new Map();
+  const text = phrases.confirm;
+  for (const [key, speaker, speed] of specs) {
+    for (let take = 0; take < maxTakes; take++) {
+      const bytes = Buffer.from(
+        await say({ text, speaker, speed, edges: true }),
+        "base64",
+      );
+      if (
+        bytes.length < 320 ||
+        bytes.length > 160000 ||
+        computeUlawRms(bytes) < 0.01
+      )
+        continue;
+      const frames = packetizeUlaw20ms(bytes);
+      const sent = await cut(frames, text);
+      if (!sent) continue;
+      const pcm = Buffer.from(sent).toString("base64");
+      const heard = await hear({ pcm, rate: 16000 });
+      if (intelligible("confirm", heard)) {
+        alternates.set(key, {
+          frames,
+          sentSha256: createHash("sha256").update(sent).digest("hex"),
+        });
+        break;
+      }
+    }
+  }
+  return alternates;
+}
+
+export async function corpus(
+  summary,
+  plan,
+  cut,
+  python = interpreter,
+  signal = null,
+  { alternateConfirms = false } = {},
+) {
   const caller = callerProcess(python, signal);
   const clarity = lineProcess(python, "clarity.py", [], 120_000, signal);
   try {
-    return await checkClips(summary, plan, {
+    const clips = await checkClips(summary, plan, {
       say: caller.ask,
       hear: clarity.ask,
       cut,
     });
+    if (alternateConfirms && clips.A) {
+      try {
+        const alternates = await synthesizeConfirmAlternates(cut, {
+          say: caller.ask,
+          hear: clarity.ask,
+        });
+        for (const [key, value] of alternates) clips.A.set(key, value);
+      } catch {
+        // Optional alternates fall back cleanly to the primary confirm clip.
+      }
+    }
+    return clips;
   } finally {
     caller.stop();
     clarity.stop();

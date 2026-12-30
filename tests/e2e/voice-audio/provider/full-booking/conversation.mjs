@@ -320,16 +320,20 @@ export async function converse({
   }
 
   async function say(branch, after) {
+    const altKey = `confirm_reask_${live.answers.length}`;
     const clip =
       branch === "otp_code"
         ? await synthesizeOtp(live.otpCode)
-        : clips.get(branch);
+        : branch === "confirm" && after === "reask" && clips.has?.(altKey)
+          ? clips.get(altKey)
+          : clips.get(branch);
     if (!clip) throw Error("missing_clip");
     baseline = rx.count;
     completed = live.completed;
     report.stage = "transmit";
     queue.push(...clip);
     if (presented) {
+      live.lastAnswerFrames = clip;
       const firstSpeech = clip.findIndex(
         (frame) => computeUlawRms(frame) >= 0.01,
       );

@@ -98,6 +98,7 @@ import {
   dev5PinnedRun37,
   dev5PinnedRun38,
   dev5PinnedRun39,
+  dev5PinnedRun40,
   dev5PinnedRuns,
   dev5PinnedTimeoutRun35,
   priorSpend as priceHistory,
@@ -128,6 +129,7 @@ import { heartbeatMs, startDriverApp } from "./driver-app.mjs";
 import {
   checkClips,
   intelligible,
+  synthesizeConfirmAlternates,
   spokenReviewPhone,
   startListening,
   synthesizeOtpClip,
@@ -822,11 +824,11 @@ test("all DEV-5 calls fit the authorized duration and existing budget gate", () 
   assert.equal(maxCallMs, 355_000);
   assert.ok(maxCallMs < 6 * 60_000);
   assert.deepEqual(cases, ["B02", "B03", "C01-B04"]);
-  assert.equal(TASK_MAX_BUDGET_USD, 5.0);
+  assert.equal(TASK_MAX_BUDGET_USD, 6.0);
   assert.equal(authorizeBudget(35, 1, 0), 0);
-  assert.equal(authorizeBudget(35, 1, 2_250_000), 2_250_000);
+  assert.equal(authorizeBudget(35, 1, 3_250_000), 3_250_000);
   assert.throws(() => authorizeBudget(35, 2, 0), /budget_exhausted/);
-  assert.throws(() => authorizeBudget(35, 1, 2_250_001), /budget_exhausted/);
+  assert.throws(() => authorizeBudget(35, 1, 3_250_001), /budget_exhausted/);
   assert.equal(
     authorizeBudget(19, 1, 2_510_598, {
       maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD,
@@ -2735,6 +2737,38 @@ test("caller synthesis or recognition errors stop before any corpus is returned"
     const { checks } = summary.caller.voices.A;
     assert(Object.values(checks).every((passed) => !passed));
   }
+});
+
+test("synthesizeConfirmAlternates collects verified reask takes with speaker A (0.85) and B (1.0)", async () => {
+  const calls = [];
+  const sample = Buffer.alloc(640, 0x10).toString("base64");
+  const alternates = await synthesizeConfirmAlternates(
+    async (frames) => Buffer.concat(frames),
+    {
+      say: async ({ text, speaker, speed, edges }) => {
+        calls.push({ text, speaker, speed, edges });
+        return sample;
+      },
+      hear: async () => ["好，照這樣", "好，照這樣"],
+    },
+  );
+  assert.deepEqual(
+    calls.map(({ speaker, speed, edges }) => ({ speaker, speed, edges })),
+    [
+      { speaker: callerVoices.A, speed: 0.85, edges: true },
+      { speaker: callerVoices.B, speed: 1.0, edges: true },
+    ],
+  );
+  assert.equal(alternates.has("confirm_reask_1"), true);
+  assert.equal(alternates.has("confirm_reask_2"), true);
+  const empty = await synthesizeConfirmAlternates(
+    async (frames) => Buffer.concat(frames),
+    {
+      say: async () => sample,
+      hear: async () => ["不清楚", "不清楚"],
+    },
+  );
+  assert.equal(empty.size, 0);
 });
 
 test("stalls distinguish missing responses, ASR, unmapped questions, and handoff", () => {
@@ -5903,9 +5937,9 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     })),
   };
   assert.deepEqual(dev5Authorized, {
-    number: 40,
+    number: 41,
     branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-    micros: 1_780_528,
+    micros: 2_530_528,
   });
   assert.equal(dev5PinnedTimeoutRun35.micros, 800_000);
   assert.deepEqual(dev5PinnedRun38, {
@@ -5931,12 +5965,27 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     micros: 396_101,
     receipt: "4037e77343a66589cd3307cdf7df23c6a094348d53c5a735670fad30aed10502",
   });
+  assert.deepEqual(dev5PinnedRun40, {
+    number: 40,
+    id: 52702183794,
+    sha: "1f9ed9683260d43b1427f77b9136d0fe763cc881",
+    branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+    conclusion: "failure",
+    prior_micros: 1_780_528,
+    micros: 750_000,
+    receipt: "bd3488880f4780276bd38cd8d836c709b459991c1fe10879e8120eb1ac9a161d",
+    unmetered_upper_bound: true,
+    expected_stall_code: null,
+    evidence_readme_sha256:
+      "36a2be46f150c62774f3c7caefa45b4811cf07295d9913f6a546baa2f600ffa3",
+  });
   const env36 = { ...env35, GITHUB_RUN_NUMBER: "36" };
   const env37 = { ...env35, GITHUB_RUN_NUMBER: "37" };
   const env38 = { ...env35, GITHUB_RUN_NUMBER: "38" };
   const env39 = { ...env35, GITHUB_RUN_NUMBER: "39" };
   const env40 = { ...env35, GITHUB_RUN_NUMBER: "40" };
   const env41 = { ...env35, GITHUB_RUN_NUMBER: "41" };
+  const env42 = { ...env35, GITHUB_RUN_NUMBER: "42" };
   const pinnedRun35 = {
     number: 35,
     databaseId: 52011724037,
@@ -5987,6 +6036,16 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     status: "completed",
     event: "pull_request",
   };
+  const pinnedRun40 = {
+    number: 40,
+    databaseId: dev5PinnedRun40.id,
+    headSha: dev5PinnedRun40.sha,
+    headBranch: dev5PinnedRun40.branch,
+    conclusion: dev5PinnedRun40.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
   const prior38 = [
     ...archiveEntries,
     pinnedRun35,
@@ -5995,30 +6054,30 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     pinnedRun38,
   ];
   const prior39 = [...prior38, pinnedRun39];
-  const run40Opts = (micros = 1_780_528, pins = dev5PinnedRuns) => ({
-    dev5Auth: { number: 40, branch: dev5Authorized.branch, micros },
+  const prior40 = [...prior39, pinnedRun40];
+  const run41Opts = (micros = 2_530_528, pins = dev5PinnedRuns) => ({
+    dev5Auth: { number: 41, branch: dev5Authorized.branch, micros },
     dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
     dev5PinnedReceiptRuns: pins,
   });
-  // Hypothetical Run #40 accepts ONLY pinned Runs #35 (800,000 estimate),
-  // #36 (184,427 exact receipt), #37 (200,000 upper bound), #38 (200,000 upper
-  // bound), and #39 (396,101 exact receipt, cumulative 1,780,528).
+  // Run #41 accepts ONLY pinned Runs #35 (800,000), #36 (184,427), #37 (200,000),
+  // #38 (200,000), #39 (396,101), and #40 (750,000 upper bound -> 2,530,528).
   assert.equal(
     priceHistory(
-      env40,
-      prior39,
+      env41,
+      prior40,
       () => null,
       () => null,
       undefined,
-      run40Opts(),
+      run41Opts(),
     ),
-    1_780_528,
+    2_530_528,
   );
   // Tampered Run #35 SHA or databaseId still fails closed.
   assert.throws(
     () =>
       priceHistory(
-        env40,
+        env41,
         [
           ...archiveEntries,
           { ...pinnedRun35, headSha: "a".repeat(40) },
@@ -6026,18 +6085,19 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
           pinnedRun37,
           pinnedRun38,
           pinnedRun39,
+          pinnedRun40,
         ],
         () => null,
         () => null,
         undefined,
-        run40Opts(),
+        run41Opts(),
       ),
     /budget_receipt_invalid/,
   );
   assert.throws(
     () =>
       priceHistory(
-        env40,
+        env41,
         [
           ...archiveEntries,
           { ...pinnedRun35, databaseId: 52011724038 },
@@ -6045,23 +6105,25 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
           pinnedRun37,
           pinnedRun38,
           pinnedRun39,
+          pinnedRun40,
         ],
         () => null,
         () => null,
         undefined,
-        run40Opts(),
+        run41Opts(),
       ),
     /budget_receipt_invalid/,
   );
-  // Tampered Run #36, #37, #38, or #39 SHA / id / branch / conclusion fails closed.
+  // Tampered Run #36..#40 SHA / id / branch / conclusion fails closed.
   for (const [idx, patch] of [
     [1, { headSha: "f".repeat(40) }],
     [2, { headSha: "e".repeat(40) }],
     [3, { headSha: "d".repeat(40) }],
     [4, { headSha: "c".repeat(40) }],
-    [4, { databaseId: pinnedRun39.databaseId + 1 }],
-    [4, { headBranch: "gemini/voice-e2e-live-provider-001-dev-5" }],
-    [4, { conclusion: "success" }],
+    [5, { headSha: "b".repeat(40) }],
+    [5, { databaseId: pinnedRun40.databaseId + 1 }],
+    [5, { headBranch: "gemini/voice-e2e-live-provider-001-dev-5" }],
+    [5, { conclusion: "success" }],
   ]) {
     const mutated = [
       pinnedRun35,
@@ -6069,32 +6131,33 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
       pinnedRun37,
       pinnedRun38,
       pinnedRun39,
+      pinnedRun40,
     ];
     mutated[idx] = { ...mutated[idx], ...patch };
     assert.throws(
       () =>
         priceHistory(
-          env40,
+          env41,
           [...archiveEntries, ...mutated],
           () => null,
           () => null,
           undefined,
-          run40Opts(),
+          run41Opts(),
         ),
       /budget_history_invalid/,
     );
   }
   // Wrong cumulative / prior spend amounts fail closed.
-  for (const badMicros of [1_384_427, 1_780_527, 1_780_529]) {
+  for (const badMicros of [1_780_528, 2_530_527, 2_530_529]) {
     assert.throws(
       () =>
         priceHistory(
-          env40,
-          prior39,
+          env41,
+          prior40,
           () => null,
           () => null,
           undefined,
-          run40Opts(badMicros),
+          run41Opts(badMicros),
         ),
       /budget_spend_mismatch/,
     );
@@ -6102,65 +6165,67 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   assert.throws(
     () =>
       priceHistory(
-        env40,
-        prior39,
+        env41,
+        prior40,
         () => null,
         () => null,
         undefined,
-        run40Opts(1_780_528, [
+        run41Opts(2_530_528, [
           dev5PinnedRun36,
           dev5PinnedRun37,
           dev5PinnedRun38,
-          { ...dev5PinnedRun39, prior_micros: 1_384_426 },
+          dev5PinnedRun39,
+          { ...dev5PinnedRun40, prior_micros: 1_780_527 },
         ]),
       ),
     /budget_spend_mismatch/,
   );
-  // Duplicate Run #39 entries, duplicate databaseIds, and duplicate pins fail closed.
+  // Duplicate Run #40 entries, duplicate databaseIds, and duplicate pins fail closed.
   assert.throws(
     () =>
       priceHistory(
-        env40,
-        [...prior39, pinnedRun39],
+        env41,
+        [...prior40, pinnedRun40],
         () => null,
         () => null,
         undefined,
-        run40Opts(),
+        run41Opts(),
       ),
     /budget_history_missing/,
   );
   assert.throws(
     () =>
       priceHistory(
-        env40,
+        env41,
         [
           ...archiveEntries,
           pinnedRun35,
           pinnedRun36,
           pinnedRun37,
-          pinnedRun39,
-          pinnedRun39,
+          pinnedRun38,
+          pinnedRun40,
+          pinnedRun40,
         ],
         () => null,
         () => null,
         undefined,
-        run40Opts(),
+        run41Opts(),
       ),
     /budget_history_invalid/,
   );
   assert.throws(
     () =>
       priceHistory(
-        env41,
-        [...prior39, { ...pinnedRun39, number: 40 }],
+        env42,
+        [...prior40, { ...pinnedRun40, number: 41 }],
         () => null,
         () => null,
         undefined,
         {
           dev5Auth: {
-            number: 41,
+            number: 42,
             branch: dev5Authorized.branch,
-            micros: 1_780_528,
+            micros: 2_530_528,
           },
           dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
           dev5PinnedReceiptRuns: dev5PinnedRuns,
@@ -6171,12 +6236,12 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   assert.throws(
     () =>
       priceHistory(
-        env40,
-        prior39,
+        env41,
+        prior40,
         () => null,
         () => null,
         undefined,
-        run40Opts(1_780_528, [...dev5PinnedRuns, dev5PinnedRun39]),
+        run41Opts(2_530_528, [...dev5PinnedRuns, dev5PinnedRun40]),
       ),
     /budget_history_invalid/,
   );
@@ -6184,8 +6249,8 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
   assert.throws(
     () =>
       priorSpend(
-        env40,
-        prior39,
+        env41,
+        prior40,
         (r) =>
           r.number === 35
             ? {
@@ -6199,20 +6264,20 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
               }
             : null,
         () => null,
-        run40Opts(),
+        run41Opts(),
       ),
     /budget_spend_mismatch/,
   );
-  // Default single-run gate (number: 40) accepts Run #40 at 1,780,528 micros
-  // and rejects runs 35/36/37/38/39 (closed) AND run 41 (next) BEFORE cloud auth.
+  // Default single-run gate (number: 41) accepts Run #41 at 2,530,528 micros
+  // and rejects runs 35/36/37/38/39/40 (closed) AND run 42 (next) BEFORE cloud auth.
   assert.equal(
     priceHistory(
-      env40,
-      prior39,
+      env41,
+      prior40,
       () => null,
       () => null,
     ),
-    1_780_528,
+    2_530_528,
   );
   for (const [envRun, hist] of [
     [env35, archiveEntries],
@@ -6220,7 +6285,8 @@ test("DEV-5 starts an independent US$5 ledger from 0 at run 35 while leaving DEV
     [env37, [...archiveEntries, pinnedRun35, pinnedRun36]],
     [env38, [...archiveEntries, pinnedRun35, pinnedRun36, pinnedRun37]],
     [env39, prior38],
-    [env41, prior39],
+    [env40, prior39],
+    [env42, prior40],
   ]) {
     assert.throws(
       () =>
@@ -8785,7 +8851,7 @@ test("cross-scenario policies strictly separate B01, B01-reject, and DEV-5 limit
     assert.equal(p.transferableToSip, false);
   }
   assert.equal(DEV4_POLICY.taskMaxBudgetUsdMicros, 8_000_000);
-  assert.equal(DEV5_POLICY.taskMaxBudgetUsdMicros, 5_000_000);
+  assert.equal(DEV5_POLICY.taskMaxBudgetUsdMicros, 6_000_000);
   assert.equal(DEV5_POLICY.maxCallsPerRun, 6);
   assert.equal(DEV5_POLICY.maxTurns, 14);
   assert.equal(DEV5_POLICY.maxCallMs, 355_000);
@@ -9026,15 +9092,15 @@ test("cross-scenario policies strictly separate B01, B01-reject, and DEV-5 limit
     /budget_exhausted/,
   );
   assert.equal(
-    authorizeBudget(37, 1, 2_250_000, { policy: DEV5_POLICY, callCount: 3 }),
-    2_250_000,
+    authorizeBudget(37, 1, 3_250_000, { policy: DEV5_POLICY, callCount: 3 }),
+    3_250_000,
   );
   assert.equal(
     authorizeBudget(37, 1, 0, { policy: DEV5_POLICY, callCount: 6 }),
     0,
   );
   assert.throws(
-    () => authorizeBudget(37, 1, 0, { policy: DEV5_POLICY, callCount: 7 }),
+    () => authorizeBudget(37, 1, 0, { policy: DEV5_POLICY, callCount: 8 }),
     /budget_exhausted/,
   );
 

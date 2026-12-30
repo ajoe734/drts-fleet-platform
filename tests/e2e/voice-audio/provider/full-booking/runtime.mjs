@@ -958,7 +958,9 @@ export async function exercise({
       recorder,
       objects: objectStore.objects,
       notice,
-      answer: Buffer.concat(clips.get(answerFor(report.scenario))),
+      answer: Buffer.concat(
+        live.lastAnswerFrames ?? clips.get(answerFor(report.scenario)),
+      ),
       signal,
       store: db,
       lifecycle: activeLifecycle,

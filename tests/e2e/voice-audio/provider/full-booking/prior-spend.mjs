@@ -164,18 +164,42 @@ export const dev5PinnedRun39 = Object.freeze({
   micros: 396_101,
   receipt: "4037e77343a66589cd3307cdf7df23c6a094348d53c5a735670fad30aed10502",
 });
+// DEV-5 Run #40 (52702183794, 1f9ed96832) reached B02 first_readback_correct:
+// true / timing_mode: "scheduled" / pickup_slot_match: true in 2 turns, then
+// lowered the single cached confirm take ("好，照這樣") 3/3 times and exited on
+// stopMicros (exit 78: budget_stop: true, usage_flush_failed: true, run_micros:
+// null, cumulative_micros: null, unclosed: ["bridge"]). Pinned conservatively at
+// 750,000 micros upper bound (615,180 observed + 20,000 consent + compute/TTS;
+// not a metered bill/invoice). Cumulative: 2,530,528 micros.
+// Evidence: .local/voice-e2e-live-provider-001-dev-5/run40-rootcause-20261230/README.md
+export const dev5PinnedRun40 = Object.freeze({
+  number: 40,
+  id: 52702183794,
+  sha: "1f9ed9683260d43b1427f77b9136d0fe763cc881",
+  branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+  conclusion: "failure",
+  prior_micros: 1_780_528,
+  micros: 750_000,
+  receipt: "bd3488880f4780276bd38cd8d836c709b459991c1fe10879e8120eb1ac9a161d",
+  unmetered_upper_bound: true,
+  expected_stall_code: null,
+  evidence_readme_sha256:
+    "36a2be46f150c62774f3c7caefa45b4811cf07295d9913f6a546baa2f600ffa3",
+});
 export const dev5PinnedRuns = Object.freeze([
   dev5PinnedRun36,
   dev5PinnedRun37,
   dev5PinnedRun38,
   dev5PinnedRun39,
+  dev5PinnedRun40,
 ]);
-// Run #39 is closed and pinned above. Fits inside original US$5.00 DEV-5 cap:
-// 1,780,528 + 2,250,000 = 4,030,528 <= 4,500,000 micros.
+// Run #40 is closed and pinned above. User explicitly approved raising DEV-5
+// cap from US$5.00 to US$6.00 on 2026-12-30T21:33Z (usable ceiling 5,500,000):
+// 2,530,528 + 2,250,000 = 4,780,528 <= 5,500,000 micros.
 export const dev5Authorized = Object.freeze({
-  number: 40,
+  number: 41,
   branch: "gemini2/voice-e2e-live-provider-001-dev-5",
-  micros: 1_780_528,
+  micros: 2_530_528,
 });
 const pinnedRuns = Object.freeze([
   {
@@ -668,12 +692,21 @@ function verifyPinnedDev5Receipt(run, pin, spent, { receiptFor, savedFor }) {
   )
     throw Error("budget_receipt_invalid");
   if (pin.unmetered_upper_bound === true) {
+    const expectedStall =
+      pin.expected_stall_code === undefined
+        ? "handoff_wait"
+        : pin.expected_stall_code;
+    const stallValid =
+      expectedStall === null
+        ? receipt.calls[0]?.stall_code === undefined &&
+          receipt.calls[0]?.diagnostics?.usage_flush_failed === true
+        : receipt.calls[0]?.stall_code === expectedStall;
     if (
       receipt.run_micros !== null ||
       receipt.cumulative_micros !== null ||
       receipt.calls[0]?.cost_micros !== null ||
       receipt.calls[0]?.budget_stop !== true ||
-      receipt.calls[0]?.stall_code !== "handoff_wait" ||
+      !stallValid ||
       typeof pin.evidence_readme_sha256 !== "string" ||
       !/^[a-f0-9]{64}$/.test(pin.evidence_readme_sha256)
     )

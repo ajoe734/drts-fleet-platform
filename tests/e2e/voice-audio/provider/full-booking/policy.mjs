@@ -20,10 +20,11 @@ export const DEV4_PER_CALL_CONNECTIONS =
 export const DEV4_PAIR_CONNECTIONS =
   DEV4_PER_CALL_CONNECTIONS * DEV4_CASES.length;
 
-// DEV-5's own provider+Geo spend cap (US$5, counted independently from 0).
+// DEV-5's own provider+Geo spend cap (raised from US$5 to US$6 with explicit
+// user approval on 2026-12-30T21:33Z so Run #41 fits inside the reserve gate).
 // Deliberately independent of DEV-4's US$8 ledger and the shared
 // MAX_DISPATCH_BUDGET_USD in budget-and-privacy.mjs.
-export const DEV5_TASK_MAX_BUDGET_USD = 5.0;
+export const DEV5_TASK_MAX_BUDGET_USD = 6.0;
 export const TASK_MAX_BUDGET_USD = DEV5_TASK_MAX_BUDGET_USD;
 export const DEV5_CASES = Object.freeze(["B02", "B03", "C01-B04"]);
 export const DEV5_MAX_CALLS_PER_RUN = 6;
