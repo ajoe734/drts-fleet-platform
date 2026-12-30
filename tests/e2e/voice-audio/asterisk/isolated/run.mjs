@@ -1,7 +1,7 @@
 // Runs real calls through the pinned PBX inside run-isolated.sh's container:
 // PJSUA2 -> Asterisk -> formal Worker -> formal API and PostgreSQL. Only the
 // provider socket and Google's two identity URLs are stand-ins. Each call gets a
-// fresh PBX and Worker.
+// fresh PBX and Worker. The opt-in failover drill runs two pairs concurrently.
 
 import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -34,8 +34,9 @@ import {
 } from "./api-seat.mjs";
 import { startAriRelay } from "./ari-relay.mjs";
 import { readCapture } from "./capture.mjs";
+import { runFailover } from "./failover-run.mjs";
 import { startIdentityServer } from "./google-identity.mjs";
-import { ENTITY_ID, prepareStaging } from "./staging.mjs";
+import { ENTITY_ID, nodes, prepareStaging } from "./staging.mjs";
 
 const run = promisify(execFile);
 const here = import.meta.dirname;
@@ -310,7 +311,16 @@ async function identityControl() {
   }
 }
 
-function startWorker(directory, password, identityOrigin, reply, apiPort) {
+function startWorker(
+  directory,
+  password,
+  identityOrigin,
+  reply,
+  apiPort,
+  role,
+  key = secret(),
+) {
+  const ports = role ? nodes[role] : PORTS;
   const output = log(`${directory}/worker.log`);
   return spawn(
     process.execPath,
@@ -322,16 +332,17 @@ function startWorker(directory, password, identityOrigin, reply, apiPort) {
         PATH: process.env.PATH,
         HOME: process.env.HOME,
         NODE_ENV: "test",
-        VOICE_MEDIA_PORT: String(PORTS.worker),
-        VOICE_MEDIA_INTERNAL_KEY: secret(),
+        VOICE_MEDIA_PORT: String(ports.worker),
+        VOICE_MEDIA_INTERNAL_KEY: key,
+        VOICE_ISOLATED_FAILOVER: role ?? "",
         // The API serves its routes under /api, and the Worker does not add it.
         VOICE_API_BASE_URL: `http://127.0.0.1:${apiPort}/api`,
         VOICE_API_WORKLOAD_AUDIENCE: api,
         VOICE_NATIVE_ROUTE_ENABLED: "true",
         VOICE_NATIVE_PROVIDER: "openai_realtime",
         VOICE_NATIVE_REALTIME_API_KEY: "deterministic-double-no-provider",
-        VOICE_PBX_ARI_HTTP_BASE_URL: `http://127.0.0.1:${PORTS.ari}`,
-        VOICE_PBX_ARI_WS_BASE_URL: `ws://127.0.0.1:${PORTS.relay}`,
+        VOICE_PBX_ARI_HTTP_BASE_URL: `http://127.0.0.1:${ports.ari}`,
+        VOICE_PBX_ARI_WS_BASE_URL: `ws://127.0.0.1:${ports.relay}`,
         VOICE_PBX_ARI_USERNAME: APP,
         VOICE_PBX_ARI_PASSWORD: password,
         VOICE_PBX_STASIS_APP_NAME: APP,
@@ -947,7 +958,7 @@ function judgeCall(mode, { result, facts }) {
   );
 }
 
-const allowed = [...ALL, ...seatCases];
+const allowed = [...ALL, ...seatCases, "failover"];
 if (
   new Set(selected).size !== selected.length ||
   !selected.every((name) => allowed.includes(name))
@@ -1020,7 +1031,40 @@ try {
         runKey: randomBytes(32),
         priorSeats: [],
       };
-      for (const mode of modes) {
+      // Inspect all effects in the fresh database, before any single-call runs.
+      if (modes.includes("failover")) {
+        summary.failover = {};
+        await attempt("failover", () =>
+          runFailover({
+            ...context,
+            evidence,
+            candidateSha,
+            here,
+            summary: summary.failover,
+            stagePbx,
+            pbxDriver,
+            secret,
+            text,
+            log,
+            stop,
+            exited,
+            until,
+            startWorker: (directory, password, role, key) =>
+              startWorker(
+                directory,
+                password,
+                identity.origin,
+                true,
+                PORTS.api,
+                role,
+                key,
+              ),
+            app: APP,
+            endpoint: ENDPOINT,
+          }),
+        );
+      }
+      for (const mode of modes.filter((name) => name !== "failover")) {
         await attempt(mode, async () => {
           const call = await runCall(mode, context);
           const { result, facts } = call;
