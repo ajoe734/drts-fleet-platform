@@ -1,13 +1,25 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import {
   callerScript,
   readsNumbers,
   synthesisInput,
+  ttsSeeds,
 } from "../../../fixtures/voice-audio-e2e/sources.mjs";
-import { sha256 } from "../../../fixtures/voice-audio-e2e/validate.mjs";
-import { describeAttempt, readCriteria } from "./speech-eligibility.mjs";
+import {
+  sha256,
+  validateCorpus,
+} from "../../../fixtures/voice-audio-e2e/validate.mjs";
+import { transcodeWavToPcmu } from "../../../fixtures/voice-audio-e2e/wav.mjs";
+import { compileAllCases, indexPlaybackAssets } from "./timeline.mjs";
+import {
+  describeAttempt,
+  judgeRecord,
+  readCriteria,
+} from "./speech-eligibility.mjs";
 
 const casesFile = new URL(
   "../../../fixtures/voice-customer-service/cases-86.json",
@@ -167,18 +179,236 @@ export function planAttempt(attempt) {
   };
 }
 
+// Judge raw observations, never a submitted verdict. Keep the shared term
+// score and the stricter full-line check distinct so omissions remain visible.
+export function scoreTake(record) {
+  const { turn_id, recipe, voice, take } = record;
+  const plan = planAttempt([turn_id, recipe, voice, take].join(":"));
+  const result = judgeRecord(criteria, record);
+  assert.equal(record.attempt_id, plan.record.attempt_id, "attempt_mismatch");
+  assert.ok(result.complete, "incomplete_measurement");
+  const faithful = Object.values(result.engines).every(
+    (engine) => engine.exact >= criteria.rules.minimum_positions,
+  );
+  return { ...result, faithful: result.eligible && faithful };
+}
+
+export function verifyAudio(record, wav, pcmu) {
+  assert.equal(sha256(wav), record.wav_sha256, "wav_mismatch");
+  assert.equal(sha256(pcmu), record.pcmu_sha256, "pcmu_mismatch");
+  const { bytes, originalFormat, transcodedFormat } = transcodeWavToPcmu(wav);
+  assert.ok(bytes.equals(pcmu), "transcode_mismatch");
+  assert.ok(
+    !ttsSeeds.some(
+      (seed) =>
+        (seed.wavSha256 === record.wav_sha256 ||
+          seed.pcmuSha256 === record.pcmu_sha256) &&
+        (seed.turnId !== record.turn_id || seed.caseId !== record.case_id),
+    ),
+    "other_turn_audio",
+  );
+  return { originalFormat, transcodedFormat };
+}
+
+function readTakes(dir) {
+  const files = readdirSync(dir).sort();
+  const attempts = files
+    .filter((f) => f.endsWith(".json"))
+    .map((file) => {
+      const raw = readFileSync(join(dir, file));
+      const record = JSON.parse(raw);
+      const score = scoreTake(record);
+      const stem = score.attempt_id;
+      assert.equal(file, stem + ".json", "wrong_filename");
+      const audio = verifyAudio(
+        record,
+        readFileSync(join(dir, stem + ".wav")),
+        readFileSync(join(dir, stem + ".ulaw")),
+      );
+      return { ...score, ...audio, record_sha256: sha256(raw) };
+    });
+  assert.deepEqual(
+    files,
+    attempts
+      .flatMap(({ attempt_id: id }) => [
+        id + ".json",
+        id + ".wav",
+        id + ".ulaw",
+      ])
+      .sort(),
+    "unpaired_recording",
+  );
+  for (const key of ["wav_sha256", "pcmu_sha256"]) {
+    assert.equal(
+      new Set(attempts.map((a) => a[key])).size,
+      attempts.length,
+      "duplicate_audio",
+    );
+  }
+  for (const { turn_id } of criteria.turns) {
+    assert.ok(
+      attempts.some((a) => a.turn_id === turn_id),
+      "missing_measurement:" + turn_id,
+    );
+  }
+  return attempts;
+}
+
+// Optional VM evidence. These two files describe the same pre-dispatch run.
+function previousReasons(directory) {
+  const read = (file, digest) => {
+    const raw = readFileSync(join(directory, file));
+    assert.equal(sha256(raw), digest, "previous_report_changed:" + file);
+    return JSON.parse(raw);
+  };
+  const prior = read(
+    "latest-inventory.json",
+    "4664e8418cf002b2e7dc0d60fa75a7af15956f4344e2dbe14ac5543349110e8d",
+  );
+  const groups = read(
+    "by-owner.json",
+    "098716fe81947c56c940600f31913edc193772beaaee8d8f0a610d15d3474e6d",
+  );
+  assert.equal(groups.sha, prior.sha);
+  const reasons = {};
+  for (const { turn_id, case_id, required_evidence_levels } of rows) {
+    const old = prior.rows.find((row) => row.id === case_id);
+    assert.equal(old.owner, owner);
+    assert.deepEqual(old.requirements, required_evidence_levels);
+    assert.ok(old.missing.includes(turn_id));
+    const reason = groups.owners[owner].rows.find((row) => row.case === case_id)
+      .missingCallerInputs[turn_id];
+    assert.ok(
+      reason &&
+        prior.reasons.some(
+          (r) => r.reason === reason && r.missing.includes(turn_id),
+        ),
+    );
+    reasons[turn_id] = reason;
+  }
+  return { sha: prior.sha, reasons };
+}
+
+// Offline boundary check for two executeCase play commands. No media is sent.
+// The shared compiler currently schedules the two steps on one call.
+export function checkG09Calls(commands) {
+  assert.equal(commands.length, 2, "two_g09_calls_required");
+  const [a, b] = commands;
+  for (const [index, command] of commands.entries()) {
+    assert.equal(command.type, "play");
+    assert.equal(command.case_id, "VA-G09");
+    assert.equal(
+      command.media.turn_id,
+      index === 0 ? "utt_g09_01" : "utt_g09_02",
+    );
+    assert.equal(command.media.step, index + 1);
+    for (const key of ["callIdHash", "sessionIdHash"]) {
+      assert.ok(
+        typeof command[key] === "string" &&
+          command[key].trim() === command[key] &&
+          command[key],
+      );
+      assert.notEqual(a[key], b[key], "shared_g09_" + key);
+    }
+  }
+}
+
+const manifestFile = new URL(
+  "../../../fixtures/voice-audio-e2e/manifest.json",
+  import.meta.url,
+);
+const manifestBytes = readFileSync(manifestFile);
+const manifest = JSON.parse(manifestBytes);
+
+export async function inventory({ previous, records, expected } = {}) {
+  const { playbackAssets, sourceCounts } = await validateCorpus(manifest);
+  const plans = compileAllCases(indexPlaybackAssets(playbackAssets));
+  const prior = previous ? previousReasons(previous) : null;
+  const takes = records ? readTakes(records) : [];
+  const fingerprint = records
+    ? sha256(JSON.stringify(takes.map((a) => a.record_sha256)))
+    : null;
+  if (expected !== undefined)
+    assert.equal(fingerprint, expected, "measurements_changed");
+  const turns = rows.map((row) => {
+    const { case_id, turn_id, script } = row;
+    const plan = plans.find((p) => p.case_id === case_id);
+    const registered =
+      plan.media_plan.find((m) => m.turn_id === turn_id) ?? null;
+    const missing = plan.gaps.some((g) => g.turn_id === turn_id);
+    assert.equal(missing, !registered);
+    const attempts = takes.filter((t) => t.turn_id === turn_id);
+    const faithful = attempts.some((a) => a.faithful);
+    let reason;
+    if (registered) reason = "registered_recheck_original";
+    else if (turn_id === "utt_m08_02") reason = "no_caller_line";
+    else if (!script) reason = "consented_language_source_required";
+    else if (!attempts.length) reason = "measurement_required";
+    else if (!faithful) reason = "speech_rejected";
+    else reason = "unregistered_candidate";
+    return {
+      ...row,
+      previous_reason: prior?.reasons[turn_id] ?? null,
+      registered,
+      missing,
+      reason,
+      attempts,
+      formal_status: "not_run",
+      required_terms: script ? required[turn_id] : undefined,
+      // Expose already registered adjacent turns for the writer, never splice them in.
+      adjacent: plan.media_plan.filter((m) => m.turn_id !== turn_id),
+    };
+  });
+  return {
+    scope: owner,
+    environment: "offline_synthetic_dev_tuning",
+    counts_as_d2_or_d3: false,
+    cases_sha256: sha256(readFileSync(casesFile)),
+    manifest_sha256: sha256(manifestBytes),
+    previous_sha: prior?.sha ?? null,
+    records_sha256: fingerprint,
+    sourceCounts,
+    cases: plans.length,
+    missing_total: plans.flatMap((p) => p.gaps).length,
+    missing_in_scope: turns.filter((t) => t.missing).length,
+    turns,
+  };
+}
+
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
-  const [mode, ...attempts] = process.argv.slice(2);
-  assert.equal(mode, "--plan");
-  const { engines, recognizer_runtime } = criteria;
-  console.log(
-    JSON.stringify(
-      { engines, recognizer_runtime, plans: attempts.map(planAttempt) },
-      null,
-      2,
-    ),
-  );
+  const { values, positionals } = parseArgs({
+    options: {
+      plan: { type: "boolean" },
+      previous: { type: "string" },
+      records: { type: "string" },
+      expected: { type: "string" },
+    },
+    allowPositionals: true,
+  });
+  let output;
+  if (values.plan) {
+    assert.ok(
+      positionals.length && Object.keys(values).length === 1,
+      "expected_attempts",
+    );
+    const { engines, recognizer_runtime } = criteria;
+    const plans = positionals.map(planAttempt);
+    for (const { turn } of plans) {
+      assert.ok(
+        !manifest.utterances.some(
+          (u) =>
+            u.turn_id === turn.turn_id && u.source_type !== "noise_overlay",
+        ),
+        "use_registered_original",
+      );
+    }
+    output = { engines, recognizer_runtime, plans };
+  } else {
+    assert.equal(positionals.length, 0);
+    output = await inventory(values);
+  }
+  console.log(JSON.stringify(output, null, 2));
 }
