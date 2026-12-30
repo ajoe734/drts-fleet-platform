@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import fcntl
+import functools
 import hashlib
 import json
 import math
@@ -37,11 +40,67 @@ POINTER_NAME = "active"
 # git records that one with no reason at all.
 ROUTINE_LOCK_REASONS = frozenset({"added with --lock", "Reviewed tooling release"})
 
-# Seconds. A process opens the pointer some time after it starts: systemd runs a
-# shell script first, and a loaded host makes that slow.
-POINTER_START_SLACK = 60
+# Seconds by which the clock may have been set since a process started or the
+# pointer moved. The two times come from different clocks.
+CLOCK_SLACK = 60
 
 PATH_MAX = 4096
+# What stands around a path in an option, a list or a script.
+SEPARATORS = rb"""[\s'"=:;,()<>|&]"""
+
+TOOLING = "tools/development-orchestrator/"
+
+# Whoever set `status.showUntrackedFiles` to `no` did not mean that untracked
+# files may be deleted. Git hands this on to the check in `worktree remove`.
+GIT = ("git", "-c", "status.showUntrackedFiles=all")
+
+STOP_SIGNALS = {signal.SIGHUP, signal.SIGINT, signal.SIGTERM}
+# Seconds a git call may still take once the pass was told to stop. Enough for a
+# removal that is under way, and systemd waits 30 for everything together.
+STOP_GRACE = 5
+
+
+@contextlib.contextmanager
+def stop_signals_held():
+    """Keep a request to stop for the end, where it still ends the program.
+
+    The git calls inherit this, because systemd sends its signal to them too.
+    """
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        yield
+    finally:
+        received = [signal.sigwait({number}) for number in signal.sigpending() & STOP_SIGNALS]
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+        if received:
+            sys.exit(128 + received[0])
+
+
+def told_to_stop() -> bool:
+    return bool(signal.sigpending() & STOP_SIGNALS)
+
+
+def run_git(*command: str, seconds: float | None = None) -> subprocess.CompletedProcess:
+    """`subprocess.run` for git, which also ends soon after the pass was told to stop."""
+    words = [*GIT, *command]
+    started = time.monotonic()
+    ends = math.inf if seconds is None else started + seconds
+    stop_noticed = False
+    with subprocess.Popen(words, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          encoding="utf-8", errors="surrogateescape") as process:
+        try:
+            while True:
+                try:
+                    output, errors = process.communicate(timeout=max(0.0, min(0.2, ends - time.monotonic())))
+                    return subprocess.CompletedProcess(words, process.returncode, output, errors)
+                except subprocess.TimeoutExpired:
+                    if told_to_stop() and not stop_noticed:
+                        stop_noticed, ends = True, min(ends, time.monotonic() + STOP_GRACE)
+                    if time.monotonic() >= ends:
+                        raise subprocess.TimeoutExpired(words, time.monotonic() - started) from None
+        except BaseException:
+            process.kill()
+            raise
 
 
 class TimeLimit:
@@ -91,22 +150,44 @@ def release_dirs(releases_dir: Path) -> list[Path]:
 
 
 def registered_worktrees(repo_root: Path, seconds: float | None = None) -> dict[Path, str | None]:
-    """Every registered worktree with its lock reason, or None when unlocked."""
-    result = subprocess.run(
-        ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
-        check=False, capture_output=True, text=True, timeout=seconds,
-    )
-    if result.returncode != 0:
-        # No list is no proof that a release has no worktree in it.
-        raise RuntimeError(f"git worktree list failed: {result.stderr.strip()}")
+    """Every registered worktree with its lock reason, or None when unlocked.
+
+    Raises when one may be missing: no complete list is no proof that a release
+    has no worktree in it.
+    """
+    def git(*command: str) -> str:
+        result = run_git("-C", str(repo_root), *command, seconds=seconds)
+        if result.returncode != 0:
+            raise RuntimeError(f"git {command[0]} {command[1]} failed: {result.stderr.strip()}")
+        return result.stdout
+
     worktrees: dict[Path, str | None] = {}
     current = None
-    for line in result.stdout.splitlines():
-        if line.startswith("worktree "):
-            current = Path(line.removeprefix("worktree ")).resolve()
+    # A path or a reason may hold a newline, but no NUL.
+    for field in git("worktree", "list", "--porcelain", "-z").split("\0"):
+        if field.startswith("worktree "):
+            current = Path(field.removeprefix("worktree ")).resolve()
             worktrees[current] = None
-        elif current is not None and (line == "locked" or line.startswith("locked ")):
-            worktrees[current] = line[len("locked "):]
+        elif current is not None and (field == "locked" or field.startswith("locked ")):
+            worktrees[current] = field[len("locked "):]
+
+    # Git says nothing about a worktree it cannot find the place of. Compare by
+    # place and not by number: others are added and removed all the time.
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir").removesuffix("\n")
+    with contextlib.suppress(FileNotFoundError), os.scandir(Path(common, "worktrees")) as registrations:
+        for registration in registrations:
+            try:
+                place = Path(registration.path, "gitdir").read_bytes().rstrip(b"\n")
+                if not place:
+                    raise OSError(errno.EIO, "its gitdir file is empty")
+                path = Path(registration.path, os.fsdecode(place)).parent.resolve()
+                if path not in worktrees:  # It has come since.
+                    lock = Path(registration.path, "locked")
+                    worktrees[path] = os.fsdecode(lock.read_bytes()).rstrip("\n") if lock.exists() else None
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # Being added or removed just now, or a leftover that belongs to no place.
+            except OSError as exc:
+                raise RuntimeError(f"git worktree list leaves out {registration.path}: {exc}") from exc
     return worktrees
 
 
@@ -165,22 +246,6 @@ def pointer_moves(manifest: dict, audit_log: Path, pointer: Path) -> tuple[list[
     return moves, since
 
 
-def pointed_to(started: float, moves: list[tuple[float, str]]) -> set[str]:
-    """What the pointer named when a process started: what the next move left.
-
-    Moves close to the start count on both sides, because the process looked at
-    the pointer at some moment after it started. The cost is one more release
-    kept.
-    """
-    names = set()
-    for moved, left in moves:
-        if moved >= started - POINTER_START_SLACK:
-            names.add(left)
-            if moved > started + POINTER_START_SLACK:
-                break
-    return names
-
-
 def created_at(releases: list[Path], seconds: float | None = None) -> dict[str, float]:
     """When each release was put on disk; 0 where the filesystem does not say."""
     result = subprocess.run(
@@ -193,14 +258,71 @@ def created_at(releases: list[Path], seconds: float | None = None) -> dict[str, 
     return {release.name: float(stamp) for release, stamp in zip(releases, times)}
 
 
-def entries_named_by(process: str, directory: bytes, names: re.Pattern, pointers: set[str]) -> set[str]:
+class Ways:
+    """Where paths lead into a directory, `..` and links followed as the kernel does.
+
+    Each answer is the entries of the directory a path passes through, and the
+    links it followed elsewhere. A script can be started by a link that says
+    nothing about releases. Answers are kept for one look at all processes: they
+    were given the same paths for the most part.
+    """
+
+    def __init__(self, directory: bytes) -> None:
+        self.directory = directory
+        self.target_of = functools.lru_cache(maxsize=None)(self._target_of)
+        self.of = functools.lru_cache(maxsize=None)(self._of)
+        self.in_text = functools.lru_cache(maxsize=None)(self._in_text)
+
+    @staticmethod
+    def _target_of(path: bytes) -> bytes | None:
+        try:
+            return os.readlink(path)
+        except OSError:
+            return None
+
+    def _of(self, path: bytes) -> tuple[set[bytes], set[bytes]]:
+        entries, links, followed, current = set(), set(), 0, b"/"
+        ahead = path.split(b"/")[::-1]
+        while ahead and followed < 40:  # The kernel gives up there too.
+            part = ahead.pop()
+            if part in (b"", b"."):
+                continue
+            if part == b"..":
+                current = os.path.dirname(current)
+                continue
+            if current == self.directory:
+                entries.add(part)
+            current = os.path.join(current, part)
+            target = self.target_of(current)
+            if target is not None:
+                followed += 1
+                if not current.startswith(self.directory + b"/"):
+                    links.add(current)
+                current = b"/" if target.startswith(b"/") else os.path.dirname(current)
+                ahead += target.split(b"/")[::-1]
+        return entries, links
+
+    def _in_text(self, text: bytes, base: bytes | None) -> tuple[set[bytes], set[bytes]]:
+        """For every path in it: the text itself, what an option is set to, or a part of a list or a script."""
+        entries, links = set(), set()
+        if len(text) < PATH_MAX:  # The rest are the instructions agents were given.
+            for path in {text, text.partition(b"=")[2], *re.split(SEPARATORS, text)} - {b""}:
+                if base is not None or path.startswith(b"/"):
+                    passed, followed = self.of(os.path.join(base or b"/", path))
+                    if passed:
+                        entries |= passed
+                        links |= followed
+        return entries, links
+
+
+def entries_named_by(process: str, directory: bytes, names: re.Pattern, pointers: set[str], ways: Ways) -> tuple[set[str], set[bytes]]:
     """Entries of the releases directory a process runs from, holds open or was given.
 
-    The kernel reports the working directory, open files and loaded libraries as
-    full paths. Arguments and environment come as they were typed, so relative
-    ones are looked up from the working directory. A process may have left the
-    one they were typed for: then the path leads nowhere, and what it says is
-    all there is to go by.
+    With the links elsewhere that led there. The kernel reports the working
+    directory, open files and loaded libraries as full paths. Arguments and
+    environment come as they were typed, so relative ones are looked up from the
+    working directory. A process may have left the one they were typed for: then
+    the path leads nowhere, and what it says is all there is to go by.
     """
     raw = {}
     for entry in ("cmdline", "environ", "maps"):
@@ -222,21 +344,27 @@ def entries_named_by(process: str, directory: bytes, names: re.Pattern, pointers
     # A directory that was removed and made again is still the one it was started from.
     found = {os.fsdecode(name.removesuffix(b" (deleted)")) for name in re.findall(
         re.escape(directory) + rb"/([^/\n]+)", b"\n".join([raw["maps"], *links.values()]))}
+    arguments, environment = set(raw["cmdline"].split(b"\0")), raw["environ"].split(b"\0")
+    # A shell says in PWD where it started the process.
+    bases = {links.get("cwd", b"/").removesuffix(b" (deleted)"),
+             *(item[len(b"PWD="):] for item in environment if item.startswith(b"PWD="))}
+    followed: set[bytes] = set()
+    for entries, outside in (*(ways.in_text(text, base) for text in arguments for base in bases),
+                             *(ways.in_text(item, None) for item in environment)):
+        found.update(os.fsdecode(entry) for entry in entries if names.fullmatch(entry))
+        followed |= outside
     # Nearly every process is done here.
     if not names.search(raw["cmdline"]) and not names.search(raw["environ"]):
-        return found
-    environment = [item.partition(b"=") for item in raw["environ"].split(b"\0")]
-    # A shell says in PWD where it started the process.
-    bases = {links.get("cwd", b"/"), *(value for name, _, value in environment if name == b"PWD")}
+        return found, followed
 
-    for text in {*raw["cmdline"].split(b"\0"), *(value for _, _, value in environment)}:
+    for text in {*arguments, *(item.partition(b"=")[2] for item in environment)}:
         for match in names.finditer(text):
             name, before = os.fsdecode(match[0]), text[:match.start()]
-            # The text may be the path itself, or hold it: an option, a list, a script.
-            parent = re.split(rb"""[\s'"=:;,()<>|&]""", before[-PATH_MAX:])[-1]
+            # The text may be the path itself, or hold it.
+            parent = re.split(SEPARATORS, before[-PATH_MAX:])[-1]
             leading = [parent, before] if len(before) < PATH_MAX else [parent]
             paths = [os.path.join(base, path) for path in leading for base in bases]
-            if any(os.path.realpath(path) == directory for path in paths):
+            if any(match[0] in ways.of(path + match[0])[0] for path in paths):
                 found.add(name)
             elif parent.startswith(b"/") or any(os.path.lexists(path + match[0]) for path in paths):
                 continue  # Of some other directory.
@@ -247,25 +375,39 @@ def entries_named_by(process: str, directory: bytes, names: re.Pattern, pointers
                 if name not in pointers or os.path.basename(os.path.normpath(parent or b".")) in (
                         b".", b"..", os.path.basename(directory)):
                     found.add(name)
-    return found
+    return found, followed
 
 
-def releases_in_use(args: argparse.Namespace, manifest: dict) -> set[str]:
-    """Releases some live process still runs from, or may.
+def process_ids() -> list[str]:
+    return [entry for entry in os.listdir("/proc") if entry.isdigit()]
+
+
+def changed_at(link: bytes) -> float:
+    try:
+        return os.lstat(link).st_ctime
+    except OSError:
+        return math.inf
+
+
+def releases_in_use(args: argparse.Namespace, manifest: dict) -> dict[str, set[int]]:
+    """Releases some live process still runs from, or may, and those processes.
 
     The pointer moves on activation but running processes do not: on 2026-12-30
     the dashboard was still serving from a release activated twelve days before.
-    The supervisor shows only the pointer it was started through, so its release
-    is worked out from when it started. Where the record does not reach back
-    that far, every release that existed by then is kept until the process ends:
-    a missing record is no proof that a release is unused.
+    The supervisor shows only the pointer it was started through. When it looked
+    there is written down nowhere: a shell can turn into the program much later,
+    and a program can look again at any time. So everything the pointer has named
+    since the process started is kept until it ends. A service that is never
+    restarted holds every release activated since, and `used_by` says which one.
+    Where the record of the moves does not reach back that far, every release
+    from before it is kept too: a missing record is no proof that one is unused.
 
     Command lines are readable for every process. The other entries are readable
     only for our own, which is who runs releases.
     """
     releases = release_dirs(args.releases_dir)
     if not releases:
-        return set()
+        return {}
     pointers = {POINTER_NAME, *(entry.name for entry in args.releases_dir.iterdir() if entry.is_symlink())}
     # Whole path components, so a release is not kept for a longer name.
     names = re.compile(rb"(?<![\w.-])(?:%s)(?![\w.-])" % b"|".join(
@@ -273,23 +415,27 @@ def releases_in_use(args: argparse.Namespace, manifest: dict) -> set[str]:
     moves, since = pointer_moves(manifest, args.audit_log, args.releases_dir / POINTER_NAME)
     created = created_at(releases, args.clock.call())
     directory = os.fsencode(args.releases_dir.resolve())
+    ways = Ways(directory)
     booted = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
-    used: set[str] = set()
-    for process in (f"/proc/{entry}" for entry in os.listdir("/proc") if entry.isdigit()):
-        found = entries_named_by(process, directory, names, pointers)
-        used |= found - pointers
-        if not found & pointers:
-            continue
-        try:
-            # Counted from the end of the name, which may hold spaces itself.
-            ticks = int(Path(process, "stat").read_bytes().rpartition(b")")[2].split()[19])
-        except (IndexError, OSError):
-            continue  # It has just ended.
-        started = booted + ticks / os.sysconf("SC_CLK_TCK")
-        if found & pointers == {POINTER_NAME} and started >= since:
-            used |= pointed_to(started, moves)
-        else:
-            used |= {name for name, stamp in created.items() if stamp <= started + POINTER_START_SLACK}
+    used: dict[str, set[int]] = {}
+    for pid in process_ids():
+        found, links = entries_named_by(f"/proc/{pid}", directory, names, pointers, ways)
+        held = found - pointers
+        if found & pointers or links:
+            try:
+                # Counted from the end of the name, which may hold spaces itself.
+                ticks = int(Path("/proc", pid, "stat").read_bytes().rpartition(b")")[2].split()[19])
+            except (IndexError, OSError):
+                continue  # It has just ended.
+            started = booted + ticks / os.sysconf("SC_CLK_TCK")
+            if found & pointers - {POINTER_NAME} or any(changed_at(link) > started + 0.1 for link in links):
+                held.update(created)  # Nobody writes down where these led before.
+            elif POINTER_NAME in found:
+                held |= {left for moved, left in moves if moved >= started - CLOCK_SLACK}
+                if started < since:
+                    held |= {name for name, stamp in created.items() if stamp <= since + CLOCK_SLACK}
+        for name in held:
+            used.setdefault(name, set()).add(int(pid))
     return used
 
 
@@ -428,7 +574,7 @@ def checkout_state(release: Path) -> tuple[str, dict] | None:
             next(entries)  # The name it had before.
         if "D" in state:
             missing += 1
-        elif "__pycache__" not in name and (state != "!!" or name.startswith("tools/development-orchestrator/")):
+        elif "__pycache__" not in name and (state != "!!" or name.startswith(TOOLING)):
             try:
                 contents[name] = content_of(release / name)
             except OSError as exc:
@@ -436,6 +582,26 @@ def checkout_state(release: Path) -> tuple[str, dict] | None:
     if missing:
         raise RuntimeError(f"release is missing {missing} of its files, restore them first: {release.name}")
     return head.stdout.strip(), contents
+
+
+def named_commit(release: Path) -> str | None:
+    """The commit a release was made for, where its name says so."""
+    name = re.fullmatch(r"orchestrator-([0-9a-f]{12,40})", release.name)
+    return name and name[1]
+
+
+def reviewed_state(release: Path) -> tuple[str, dict]:
+    """`checkout_state` of a release that has to be as it was reviewed.
+
+    `reviewed_release.py` verifies a release itself and hands over no state. It
+    accepts only the commit in the name and tooling as committed, so that is
+    what has to be there now.
+    """
+    checkout = checkout_state(release)
+    if (checkout is None or not checkout[0].startswith(named_commit(release) or "")
+            or any(name.startswith(TOOLING) for name in checkout[1])):
+        raise RuntimeError(f"release is not as it was reviewed: {release.name}")
+    return checkout
 
 
 def activate(args: argparse.Namespace) -> int:
@@ -463,17 +629,17 @@ def activate(args: argparse.Namespace) -> int:
 
 
 def select_release(args, target, *, verified, expected=None, checkout=None):
+    # Not for the way back to the release that ran until just now: a supervisor
+    # that is stopped has to get its old release again.
+    if verified and checkout is None:
+        checkout = reviewed_state(target)
     with activation_lock(args.releases_dir) as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         # The caller looked before waiting; a prune may have held the lock.
         if not target.is_dir():
             raise RuntimeError(f"release was removed before it could be selected: {target.name}")
-        # Not for the way back to the release that ran until just now: a
-        # supervisor that is stopped has to get its old release again.
-        if verified or checkout is not None:
-            found = checkout_state(target)
-            if checkout is not None and found != checkout:
-                raise RuntimeError(f"release changed before it could be selected: {target.name}")
+        if checkout is not None and checkout_state(target) != checkout:
+            raise RuntimeError(f"release changed before it could be selected: {target.name}")
         manifest = load_manifest(args.manifest)
         old_active = manifest.get("active")
         pointer = args.releases_dir / POINTER_NAME
@@ -537,12 +703,9 @@ def worktree_command(repo_root: Path, *command: str, seconds: float | None = Non
     matching lock.
     """
     try:
-        result = subprocess.run(
-            ["git", "-C", str(repo_root), "worktree", *command],
-            check=False, capture_output=True, text=True, timeout=seconds,
-        )
-    except subprocess.TimeoutExpired:
-        return f"git worktree {command[0]} timed out after {seconds:.0f} seconds"
+        result = run_git("-C", str(repo_root), "worktree", *command, seconds=seconds)
+    except subprocess.TimeoutExpired as exc:
+        return f"git worktree {command[0]} timed out after {exc.timeout:.0f} seconds"
     except (OSError, subprocess.SubprocessError) as exc:
         return f"git worktree {command[0]} did not run: {exc}"
     return None if result.returncode == 0 else result.stderr.strip() or f"git worktree {command[0]} failed"
@@ -550,10 +713,7 @@ def worktree_command(repo_root: Path, *command: str, seconds: float | None = Non
 
 def registration(release: Path, seconds: float) -> Path:
     """The directory git keeps for this worktree: its HEAD, index, logs and lock."""
-    result = subprocess.run(
-        ["git", "-C", str(release), "rev-parse", "--absolute-git-dir"],
-        check=False, capture_output=True, text=True, timeout=seconds,
-    )
+    result = run_git("-C", str(release), "rev-parse", "--absolute-git-dir", seconds=seconds)
     directory = Path(result.stdout.rstrip("\n"))
     if result.returncode != 0 or directory.parent.name != "worktrees":
         raise RuntimeError(f"not a complete worktree: {release}: {result.stderr.strip()}")
@@ -582,6 +742,22 @@ def undeletable(tree: Path) -> str | None:
     return None
 
 
+def holds_a_repository(release: Path) -> bool:
+    """Is there another checkout below the release, of whatever repository?
+
+    Git deletes one in an ignored directory along with the rest, and the list of
+    worktrees does not know those of other repositories.
+    """
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    for directory, folders, files in os.walk(release, onerror=fail):
+        names = {*folders, *files}
+        if (".git" in names and directory != str(release)) or {"HEAD", "objects", "refs"} <= names:
+            return True
+    return False
+
+
 def put_lock_back(args: argparse.Namespace, release: Path, reason: str) -> str | None:
     """Lock a release that stays after all; the error text, or None once it is locked."""
     error = None
@@ -604,6 +780,13 @@ def keep(candidate: dict, reason: str) -> None:
     candidate.update({"eligible": False, "reason": reason, "cleanup_action": "none"})
 
 
+def too_late(args: argparse.Namespace) -> str | None:
+    """Why no more removal may start in this pass, or None."""
+    if told_to_stop():
+        return "not started, the pass was told to stop"
+    return None if args.clock.allows_a_removal() else "not started, no time left in this pass"
+
+
 def remove_release(args: argparse.Namespace, candidate: dict) -> None:
     """Remove one release worktree, or leave it as it was and record why.
 
@@ -611,11 +794,10 @@ def remove_release(args: argparse.Namespace, candidate: dict) -> None:
     activation lock binds neither a person at git nor a process that starts now.
     So look again at everything here: before the lock is lifted, and once more
     right before the removal. The files come first, because that takes longest
-    and git looks at them again itself.
+    and git looks at them again itself, but not for other repositories.
     """
     release = Path(candidate["path"])
     path = release.resolve()
-    candidate["removed"] = False
     reason = unclean(args, release)
     error = None
     if reason is None:
@@ -628,25 +810,27 @@ def remove_release(args: argparse.Namespace, candidate: dict) -> None:
     if error is not None:
         candidate["error"] = error
         return
-    if not args.clock.allows_a_removal():
-        candidate["error"] = "not started, no time left in this pass"
+    error = too_late(args)
+    if error is not None:
+        candidate["error"] = error
         return
     try:
         if lock_reason is not None:
             error = worktree_command(args.repo_root, "unlock", str(release), seconds=args.clock.call())
         if error is None:
+            nested = holds_a_repository(release)
             facts = survey(args)
             facts[1][path] = None  # Git refuses by itself if someone locked it just now.
-            reason = protection(args, release, facts)
+            reason = protection(args, release, facts) or ("nested_git_worktree" if nested else None)
             if reason is not None:
                 keep(candidate, reason)
+            elif told_to_stop():
+                error = "not removed, the pass was told to stop"
             else:
                 # Never --force: git's own refusal of a modified tree is the last check.
                 error = worktree_command(args.repo_root, "remove", str(release), seconds=args.clock.call())
-    except BaseException as exc:
+    except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
-        if not isinstance(exc, Exception):
-            raise  # The pass was told to stop.
     finally:  # Whatever it was, the lock goes back on.
         candidate["removed"] = not os.path.lexists(release)
         if lock_reason is not None and not candidate["removed"]:
@@ -668,7 +852,7 @@ def prune(args: argparse.Namespace) -> int:
         return _prune(args)
 
 
-def survey(args: argparse.Namespace) -> tuple[set[str], dict[Path, str | None], set[str]]:
+def survey(args: argparse.Namespace) -> tuple[set[str], dict[Path, str | None], dict[str, set[int]]]:
     """What decides about every release: kept by policy, registered with git, in use.
 
     Git is asked last, because its answer includes the lock that is lifted next.
@@ -706,22 +890,57 @@ def protection(args: argparse.Namespace, release: Path, facts: tuple) -> str | N
 
 
 def unclean(args: argparse.Namespace, release: Path) -> str | None:
-    """Why a release stays because of its files, or None."""
-    status = subprocess.run(
-        ["git", "-C", str(release), "status", "--porcelain"],
-        check=False, capture_output=True, text=True, timeout=args.clock.call(),
-    )
-    if status.returncode != 0:
+    """Why a release stays because of what is in it, or None."""
+    def git(*command: str) -> str:
+        result = run_git("-C", str(release), *command, seconds=args.clock.call())
+        result.check_returncode()
+        return result.stdout
+
+    try:
+        # The second lists the files git was told not to compare any more.
+        if git("status", "--porcelain") or any(
+                not line.startswith("H ") for line in git("ls-files", "-v").splitlines()):
+            return "dirty_git_worktree"
+        # Nothing else leads to a commit made here on no branch.
+        if (git("rev-list", "--max-count=1", "HEAD", "--not", "--branches", "--remotes", "--tags")
+                and not git("rev-parse", "HEAD").startswith(named_commit(release) or "no commit")):
+            return "commits_on_no_branch"
+    except subprocess.CalledProcessError:
         return "unreadable_git_worktree"
-    return "dirty_git_worktree" if status.stdout.strip() else None
+    return "nested_git_worktree" if holds_a_repository(release) else None
 
 
 def judge(args: argparse.Namespace, release: Path, facts: tuple) -> dict:
     """Whether retention may remove a release, and why not."""
     reason = protection(args, release, facts) or unclean(args, release)
-    return {"release": release.name, "path": str(release), "age_seconds": int(age_of(release)),
-            "eligible": reason is None, "reason": reason,
-            "cleanup_action": "git_worktree_remove" if reason is None else "none"}
+    entry = {"release": release.name, "path": str(release), "age_seconds": int(age_of(release)),
+             "eligible": reason is None, "reason": reason,
+             "cleanup_action": "git_worktree_remove" if reason is None else "none"}
+    if reason == "in_use":
+        entry["used_by"] = sorted(facts[2][release.name])
+    return entry
+
+
+def remove_eligible(args: argparse.Namespace, payload: dict) -> None:
+    """Remove what may go, and record it."""
+    eligible = [candidate for candidate in payload["releases"] if candidate["eligible"]]
+    # Written first as well, so a pass killed halfway still leaves a trace.
+    _audit(args, {"ts": payload["ts"], "mode": "apply_started", "eligible": [item["release"] for item in eligible]})
+    try:
+        for candidate in eligible:
+            candidate["removed"] = False
+            error = too_late(args)
+            # A release that cannot be removed must not shield the ones after
+            # it: one locked worktree used to end the pass, every pass.
+            try:
+                if error is None:
+                    remove_release(args, candidate)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                error = str(exc)
+            if error is not None:
+                candidate["error"] = error
+    finally:
+        _audit(args, payload)
 
 
 def _prune(args: argparse.Namespace) -> int:
@@ -740,20 +959,9 @@ def _prune(args: argparse.Namespace) -> int:
 
     payload = {"ts": now(), "mode": "apply" if args.apply else "dry_run", "protected": sorted(facts[0]), "releases": candidates}
     if args.apply:
-        # Written first as well, so a pass killed halfway still leaves a trace.
-        _audit(args, {"ts": payload["ts"], "mode": "apply_started",
-                      "eligible": [item["release"] for item in candidates if item["eligible"]]})
-    try:
-        for candidate in candidates:
-            if not (args.apply and candidate["eligible"]):
-                continue
-            # A release that cannot be removed must not shield the ones after
-            # it: one locked worktree used to end the pass, every pass.
-            try:
-                remove_release(args, candidate)
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                candidate["error"] = str(exc)
-    finally:
+        with stop_signals_held():
+            remove_eligible(args, payload)
+    else:
         _audit(args, payload)
     failed = [candidate for candidate in candidates if "error" in candidate]
     for candidate in failed:
@@ -809,12 +1017,7 @@ def main() -> int:
                           "reason": type(exc).__name__, "detail": str(exc)[:350]})
             raise
         return 0
-    if args.command == "activate":
-        return activate(args)
-    # Stopping the supervisor also stops a prune it runs, which may be between
-    # an unlock and the matching lock.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    return prune(args)
+    return activate(args) if args.command == "activate" else prune(args)
 
 
 if __name__ == "__main__":

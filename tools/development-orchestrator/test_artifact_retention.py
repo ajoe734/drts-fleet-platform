@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import time
 import unittest
 from pathlib import Path
@@ -170,7 +171,7 @@ class ArtifactRetentionTests(unittest.TestCase):
             {"release": "orchestrator-c", "eligible": False},
         ]}
         completed = subprocess.CompletedProcess([], 1, stdout=json.dumps(payload), stderr="ERROR: b: refused\n")
-        with mock.patch.object(artifact_retention.subprocess, "run", return_value=completed):
+        with mock.patch.object(artifact_retention, "_run_release_prune", return_value=completed):
             result = artifact_retention.prune_stale_releases(self.config)
 
         self.assertFalse(result["ok"])
@@ -180,12 +181,26 @@ class ArtifactRetentionTests(unittest.TestCase):
 
     def test_release_prune_is_told_to_finish_before_it_is_killed(self) -> None:
         """Killed halfway, it leaves the release it was at without its lock."""
-        with mock.patch.object(artifact_retention.subprocess, "run",
+        with mock.patch.object(artifact_retention, "_run_release_prune",
                                return_value=subprocess.CompletedProcess([], 0, stdout="{}", stderr="")) as run:
             artifact_retention.prune_stale_releases(self.config)
         command = run.call_args.args[0]
         own_limit = float(command[command.index("--time-limit") + 1])
-        self.assertLessEqual(own_limit, run.call_args.kwargs["timeout"] - 20)
+        self.assertLessEqual(own_limit, artifact_retention.RELEASE_PRUNE_TIMEOUT - 20)
+
+    def test_a_request_to_stop_the_supervisor_is_not_lost_to_a_prune_that_does_not_end(self) -> None:
+        """A time-out is an error this module reports; the supervisor would go on with its tick."""
+        class Stop(BaseException):
+            pass
+
+        deaf = [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"]
+        with (mock.patch.object(artifact_retention, "RELEASE_PRUNE_STOP_TIMEOUT", 0.5),
+              mock.patch.object(subprocess.Popen, "communicate", side_effect=lambda **_: time.sleep(0.5) or self.fail_with(Stop)),
+              self.assertRaises(Stop)):
+            artifact_retention._run_release_prune(deaf)
+
+    def fail_with(self, error: type[BaseException]) -> None:
+        raise error
 
     def test_release_prune_can_be_switched_off(self) -> None:
         self.assertFalse(

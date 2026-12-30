@@ -34,6 +34,9 @@ RETENTION_TARGETS: tuple[tuple[str, str, str, float], ...] = (
 # Seconds before a release prune is killed. It gets less than that for itself:
 # killed halfway, it leaves a release without its lock and no word of the rest.
 RELEASE_PRUNE_TIMEOUT = 300
+# Seconds it then has to put the lock back and write its record. The supervisor
+# has 30 to stop in, and needs some of them itself.
+RELEASE_PRUNE_STOP_TIMEOUT = 15
 
 
 def artifact_retention_settings(config: dict[str, Any]) -> dict[str, Any]:
@@ -167,6 +170,25 @@ def prune_runtime_artifacts(
     }
 
 
+def _run_release_prune(command: list[str]) -> subprocess.CompletedProcess:
+    """`subprocess.run`, but the command is told to stop before it is killed.
+
+    `run` kills it at once when anything interrupts the wait, and a supervisor
+    that is told to stop raises just there.
+    """
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=RELEASE_PRUNE_TIMEOUT)
+        except BaseException:
+            process.terminate()
+            try:
+                process.wait(timeout=RELEASE_PRUNE_STOP_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                process.kill()
+            raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
 def prune_stale_releases(config: dict[str, Any], settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run the release lifecycle's own prune, which nothing was scheduling.
 
@@ -192,7 +214,7 @@ def prune_stale_releases(config: dict[str, Any], settings: dict[str, Any] | None
     except KeyError as exc:
         return {"enabled": True, "ok": False, "error": str(exc)[:240]}
     try:
-        result = subprocess.run(
+        result = _run_release_prune(
             [
                 sys.executable,
                 str(script),
@@ -207,10 +229,6 @@ def prune_stale_releases(config: dict[str, Any], settings: dict[str, Any] | None
                 "--apply",
                 "prune",
             ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=RELEASE_PRUNE_TIMEOUT,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return {"enabled": True, "ok": False, "error": str(exc)[:240]}
