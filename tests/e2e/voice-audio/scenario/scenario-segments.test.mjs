@@ -524,6 +524,9 @@ class Endpoint:
         call.onCallState(None)
         # A line that has been silent for a while needs no busy machine.
         time.sleep(0.0002 if quiet < 100 else 0.002)
+        if (line / "gone").exists():
+            sent.flush()
+            os._exit(1)
         if not call.isActive() or not getattr(ports[0], "started", False): return
         # Nothing gets through while the line is held.
         if (line / "held").exists(): return
@@ -712,6 +715,7 @@ async function call(t, caseId, scenario, options = {}) {
         options.beforePlay?.(h, media);
         ua.play(media);
       },
+      ...options.ua,
     },
     selectTurn: ({ audio }) => ({
       turnId: readFileSync(audio.path).subarray(44).equals(pcmOf(GREETING))
@@ -795,9 +799,9 @@ async function call(t, caseId, scenario, options = {}) {
     hears: ({ audio, readback }) =>
       options.slowCheck
         ? h.judged.promise
-        : Buffer.concat(
-            audio.map(({ path }) => readFileSync(path).subarray(44)),
-          ).includes(pcmOf(readback)),
+        : Buffer.concat(audio.map(({ wav }) => wav.subarray(44))).includes(
+            pcmOf(readback),
+          ),
     /** What happens until `goOn` happens in one millisecond. */
     standStill: () => (stoppedAt = running.now()),
     goOn: () => (stoppedAt = undefined),
@@ -823,6 +827,8 @@ async function call(t, caseId, scenario, options = {}) {
     count: (type) => frames.filter((frame) => frame.type === type).length,
     hold: () => writeFileSync(join(directory, "held"), ""),
     release: () => rmSync(join(directory, "held")),
+    /** The caller process ends in the middle of the call, and says nothing. */
+    crash: () => writeFileSync(join(directory, "gone"), ""),
     /** The assistant says this, and the caller has heard the end of it. */
     async assistant(...parts) {
       const pause = Buffer.alloc(40 * FRAME * 2);
@@ -867,7 +873,7 @@ async function call(t, caseId, scenario, options = {}) {
     async tool(
       name,
       args,
-      data,
+      data = {},
       { asked, wire = {}, between, context = {}, meanwhile, ...result } = {},
     ) {
       const wireId = asked ?? `wire-${++requests}`;
@@ -899,7 +905,14 @@ async function call(t, caseId, scenario, options = {}) {
             ...(typeof context === "function" ? context(id) : context),
           },
         },
-        { tool: name, outcome: "ok", data, ...result },
+        // The API names the execution of the request, also when it refuses.
+        {
+          tool: name,
+          outcome: "ok",
+          data,
+          correlation_ref: `execution-${id}`,
+          ...result,
+        },
         meanwhile,
       );
       await h.settle();
@@ -1677,6 +1690,16 @@ const heardThen =
     await h.arm("p1");
   };
 const pinned = { bookingRef: ORDER };
+/** A reply that is not the one to the request it came back to. */
+const OTHER_REPLIES = {
+  "names another execution": { correlation_ref: "execution-other" },
+  "names no execution": { correlation_ref: undefined },
+  "is about another tool": { tool: "get_booking" },
+  "names no tool": { tool: undefined },
+  "says ok and gives an error": { error_code: "CAPABILITY_UNAVAILABLE" },
+  "has no data": { data: null },
+  "has something else than data": { data: ["p1"] },
+};
 /** The executor may have stopped by now. The source has to refuse by itself. */
 const forceAnswer = async (h) => {
   await h.settle();
@@ -1731,6 +1754,11 @@ for (const [name, change, refusals] of [
     { extra: { outcome: "failed" } },
     ["not_prepared", "other_offer_presented"],
   ],
+  ...Object.entries(OTHER_REPLIES).map(([what, extra]) => [
+    `the reply to the offer ${what}`,
+    { extra },
+    ["reply_of_another_request", "other_offer_presented"],
+  ]),
   [
     "the offer would do something else",
     { prepare: { effect: "change_booking" } },
@@ -1967,6 +1995,19 @@ keepsSilent(
   },
   { refusals: ["other_offer_presented"] },
 );
+for (const [what, extra] of Object.entries(OTHER_REPLIES))
+  keepsSilent(
+    `the reply to the presentation ${what}`,
+    async (h) => {
+      await h.asked();
+      await h.played(1);
+      await h.prepare("p1");
+      await h.present("p1", {}, extra);
+      await h.assistant(h.readbackText());
+      await h.arm("p1");
+    },
+    { refusals: ["reply_of_another_request"] },
+  );
 keepsSilent("the readback began before its offer was presented", async (h) => {
   await h.asked();
   await h.played(1);
@@ -3353,7 +3394,6 @@ test("each column of the API's record is known, and the others stop nothing", as
  * reply may have more than this. A column that is left out keeps its value.
  */
 const freelyAsked = [
-  "executionRef changed",
   "inputEpoch higher",
   "inputEpoch lower",
   "lastProcessedInputSequence higher",
@@ -3921,7 +3961,13 @@ for (const [name, decide, reasons] of [
   [
     "the reply is about another tool",
     (h) => h.decide("p1", "confirm", {}, { tool: "get_booking" }),
-    [UNDONE],
+    ["disallowed_tool_failure", UNDONE],
+  ],
+  [
+    "the reply is about another request",
+    (h) =>
+      h.decide("p1", "confirm", {}, { correlation_ref: "execution-other" }),
+    ["disallowed_tool_failure", UNDONE],
   ],
   [
     "another provider connection asked for the decision",
@@ -4075,8 +4121,11 @@ test("a caller who hung up is asked nothing, and decides nothing any more", asyn
       h.ua.hangup();
       await h.until(() => h.count("ended") === 1);
     },
-    "the caller process ends": async (h) =>
-      h.line.observeUa({ type: "closed", atMs: h.clock.now() }),
+    "the caller process ends": async (h) => {
+      h.crash();
+      await h.until(() => h.count("closed") === 1);
+      assert.equal(h.count("ended"), 0);
+    },
   };
   for (const [name, ends] of Object.entries(ways)) {
     const before = await call(t, B05, FREE, {
@@ -4275,6 +4324,7 @@ const CALL_ID = { call_id_sha256: sha256("wire-1") };
 async function refusedInOneMillisecond({ begins, played, then }) {
   let ms = 0;
   const [question] = SPOKEN[FREE];
+  const reports = [];
   const line = createCallSource({
     caseId: B05,
     scenario: FREE,
@@ -4282,7 +4332,7 @@ async function refusedInOneMillisecond({ begins, played, then }) {
     callId: CALL,
     hashId,
     clock: { now: () => ms, at: () => () => {} },
-    ua: { dial() {}, play() {}, hangup() {} },
+    ua: { dial() {}, play() {}, hangup() {}, report: (n) => reports[n] },
     selectTurn: () => ({ turnId: question.turn_id }),
     cancellation: { bookingRef: ORDER, hearsReadback: () => true },
   });
@@ -4305,6 +4355,10 @@ async function refusedInOneMillisecond({ begins, played, then }) {
       connection_sha256: "connection-1",
       ...fields,
     });
+  const reported = (frame) => {
+    reports.push(structuredClone(frame));
+    line.observeUa(frame);
+  };
   const channel = { id: CHANNEL, protocol_id: CALL };
   line.observeAri(JSON.stringify({ type: "StasisStart", channel }));
   await post(
@@ -4313,10 +4367,10 @@ async function refusedInOneMillisecond({ begins, played, then }) {
     { sessionId: SESSION },
   );
   seen("provider_connected");
-  line.observeUa({ type: "speech_started", id: 1, atMs: ms });
+  reported({ type: "speech_started", id: 1, atMs: ms });
   const { location, sha256: digest } = question.original;
   const audio = { path: new URL(location, assetRoot).pathname, sha256: digest };
-  line.observeUa({ type: "speech_ended", id: 1, atMs: ms, audio });
+  reported({ type: "speech_ended", id: 1, atMs: ms, audio });
   await new Promise(setImmediate);
   const { playbackIdHash, playbackGeneration } = line.source.currentPlayback(
     line.callIdHash,
@@ -4333,7 +4387,7 @@ async function refusedInOneMillisecond({ begins, played, then }) {
   });
   ms = 7;
   if (begins) seen(...begins);
-  line.observeUa({
+  reported({
     type: "played",
     sha256: played ?? question.transcoded.sha256,
     startedAtMs: 1,
@@ -4364,6 +4418,7 @@ async function refusedInOneMillisecond({ begins, played, then }) {
     {
       tool: PREPARE,
       outcome: "ok",
+      correlation_ref: "execution-1",
       data: {
         operation_ref: "operation-p1",
         proposal_ref: "p1",
@@ -5439,7 +5494,21 @@ test("the check after the call names what a scenario did not show", () => {
     origin: "provider_wire",
   };
   const replied = { apiOutcome: "ok", authorization: "allowed" };
-  const on = (type, atMs, fields) => ({ type, callIdHash, atMs, ...fields });
+  const on = (type, atMs, fields = {}) => {
+    const { name, toolCallIdHash: id } = fields;
+    const executionIdHash = `execution of ${id}`;
+    return {
+      type,
+      callIdHash,
+      atMs,
+      ...(name && { executionIdHash }),
+      // The reply names the tool and the execution once more.
+      ...(type === "tool_call_completed" && {
+        reply: { tool: name, executionIdHash },
+      }),
+      ...fields,
+    };
+  };
   const connected = [
     on("sip_invite", 1),
     on("sip_answer", 2, { status: 200 }),
@@ -6198,6 +6267,86 @@ test("the stand-in replies have the keys that the formal API sends", () => {
   assert.match(termsOf(undefined), /不能預先宣稱免費/u);
 });
 
+test("the formal API names the request in each reply, and refuses with nothing", () => {
+  const contract = readFileSync(
+    new URL(
+      "../../../../packages/contracts/src/voice-agent-tools.ts",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const schema = cut(
+    contract,
+    /^export const voiceToolExecutionResultSchema = z[^]*?^ {2}\.strict\(\);$/mu,
+  );
+  // All four have to be there. The others may be left out.
+  assert.deepEqual(
+    Array.from(
+      schema.matchAll(/^ {4}(\w+): ([^]*?),(?=\n {4}\w|\n {2}\})/gmu),
+      ([, key, type]) => [key, type.includes(".optional()")],
+    ).flatMap(([key, isOptional]) => (isOptional ? [] : [key])),
+    ["tool", "outcome", "data", "correlation_ref"],
+  );
+  const reply = (name) =>
+    cut(toolPorts, new RegExp(`^  private ${name}\\([^]*?^  \\}$`, "mu"));
+  for (const name of ["ok", "rejected"]) {
+    assert.match(reply(name), /^ {6}tool,$/mu);
+    assert.match(reply(name), /^ {6}correlation_ref: corr,$/mu);
+  }
+  assert.doesNotMatch(reply("ok"), /error/u);
+  assert.match(reply("rejected"), /data: Record<string, unknown> = \{\}/u);
+  for (const name of ["PresentConfirmation", "RespondToConfirmation"])
+    assert.match(
+      cut(
+        toolPorts,
+        new RegExp(`private async handle${name}\\([^]*?if \\(`, "u"),
+      ),
+      /const corr = context\.trustedContext\.executionRef;/u,
+    );
+  // The confirmation service gives nothing along with the two that C06 allows,
+  // so the refusal has the empty `data` of above.
+  const service = apiSource("voice-confirmation.service");
+  const { allowed_error_codes: codes } = fixtureFor(C06).reproducible_inputs;
+  assert.equal(codes.length, 2);
+  for (const code of codes) {
+    const refusals = Array.from(
+      service.matchAll(
+        new RegExp(
+          `^( *)\\{?[^\\n]*\\{\\n *ok: false,\\n *errorCode: "${code}"[^]*?^\\1\\}`,
+          "gmu",
+        ),
+      ),
+      ([text]) => text,
+    );
+    assert.equal(
+      refusals.length,
+      service.split(`errorCode: "${code}"`).length - 1,
+    );
+    assert.ok(refusals.length > 1);
+    for (const refusal of refusals)
+      assert.deepEqual(
+        Array.from(refusal.matchAll(/^ *(\w+):/gmu), ([, key]) => key),
+        ["ok", "errorCode", "message"],
+        refusal,
+      );
+  }
+  // And this is all it says about an answer that leaves the order as it is.
+  // The last one is only there when an order is booked again.
+  const leftOpen = cut(
+    toolPorts,
+    /if \(res\.status !== "accepted"\) \{\s*return this\.ok\(\s*"respond_to_confirmation",\s*\{[^]*?\n {8}\}/u,
+  );
+  assert.deepEqual(
+    Array.from(leftOpen.matchAll(/^ {10}(\S+?)[:,]/gmu), ([, key]) => key),
+    [
+      "decision_status",
+      "proposal_ref",
+      "confirmation_id",
+      "...res.unsubmitted",
+    ],
+  );
+});
+
 // ---- Sounds that answer nothing (VA-C06) ------------------------------------
 
 const SOUNDS = [BYSTANDER, FAMILY, QUOTED];
@@ -6445,6 +6594,30 @@ for (const [name, given] of [
   ["the reply names no playback", { present: { readback_playback_id: "" } }],
 ])
   noSound(name, (h) => openReadback(h, given), otherOffer);
+for (const [what, extra] of Object.entries(OTHER_REPLIES))
+  noSound(
+    `the reply to the presentation ${what}`,
+    (h) => openReadback(h, { extra }),
+    { refusals: ["reply_of_another_request"] },
+  );
+noSound(
+  "only the reply to another request shows that the readback is still open",
+  async (h) => {
+    await readBack(h);
+    await h.says("p1");
+    await h.arm("p1", 1, {}, null);
+    await h.tool(
+      "get_booking",
+      {},
+      {},
+      {
+        correlation_ref: "execution-other",
+        ...h.view("p1", { lastAppliedControlSequence: h.sequence }),
+      },
+    );
+  },
+  { refusals: ["reply_of_another_request"] },
+);
 for (const [name, meanwhile] of [
   [
     "the lease changed while the readback was asked for",
@@ -6688,6 +6861,27 @@ const contradictions = {
       },
     ],
   },
+  // Nothing of these is wrong in itself. Only the UA knows that it said
+  // something else.
+  ua_report_mismatch: {
+    "it began a moment earlier": [
+      "speech_started",
+      (one) => ({ ...one, atMs: one.atMs - 1 }),
+    ],
+    "it ended a moment earlier": [
+      "speech_ended",
+      (one) => ({ ...one, atMs: one.atMs - 1 }),
+    ],
+    "its recording is longer": recordedAs({ duration_ms: 60_000 }),
+    "its recording is a copy at another place": [
+      "speech_ended",
+      ({ audio, ...one }) => {
+        const path = audio.path.replace(".wav", "-copy.wav");
+        writeFileSync(path, readFileSync(audio.path));
+        return { ...one, audio: { ...audio, path } };
+      },
+    ],
+  },
 };
 function recordedAs(change) {
   const changed = (one) => ({ ...one, audio: { ...one.audio, ...change } });
@@ -6750,6 +6944,136 @@ test("the answer to a cancellation is held back in the same way", async (t) => {
     assert.equal(h.line.diagnostics().failure, why, name);
     assert.deepEqual((await h.left()).clips, locations(SPOKEN[FREE][0]), name);
   });
+});
+
+/** What the UA of another call reported of this readback. That call is over. */
+async function readElsewhere(t, words = ORDER_READBACK) {
+  const h = await call(t, C06, BYSTANDER);
+  let heard;
+  reportedAs(h, (frame) => {
+    if (frame.type === "speech_ended") heard = structuredClone(frame);
+    return frame;
+  });
+  await readBack(h, { readback: words });
+  await h.left();
+  await h.done;
+  return heard;
+}
+
+test("a whole recording of another call is no readback of this one", async (t) => {
+  const SAID = "不同的內容";
+  const { audio: other } = await readElsewhere(t);
+  const words = (audio) => readFileSync(audio.path).subarray(44);
+  assert.deepEqual(words(other), pcmOf(ORDER_READBACK));
+  await eachOf(
+    [
+      // Put in on the way to the source.
+      [
+        "instead of its own",
+        (one, pass) => pass({ ...one, audio: { ...other } }),
+        "source_error",
+        "ua_report_mismatch",
+      ],
+      // Put in after the source has taken the report.
+      [
+        "into the report afterwards",
+        (one, pass) => {
+          pass(one);
+          Object.assign(one.audio, other);
+        },
+      ],
+      [
+        "into the file afterwards",
+        (one, pass) => {
+          pass(one);
+          writeFileSync(one.audio.path, readFileSync(other.path));
+        },
+      ],
+      // Its own path, with the other content under both of its names.
+      [
+        "into the file and the report before",
+        ({ audio, ...one }, pass) => {
+          writeFileSync(audio.path, readFileSync(other.path));
+          pass({ ...one, audio: { ...other, path: audio.path } });
+        },
+        "source_error",
+        "ua_report_mismatch",
+      ],
+    ].flatMap((way) => SOUNDS.map((scenario) => [scenario, ...way])),
+    async (scenario, name, change, reason = "call_ended", failure = null) => {
+      const h = await call(t, C06, scenario);
+      const pass = h.line.observeUa;
+      let ends = 0;
+      h.line.observeUa = (frame) =>
+        frame.type === "speech_ended" && ++ends === 2
+          ? change(frame, pass)
+          : pass(frame);
+      await openReadback(h, { readback: SAID });
+      const { clips, commands } = await h.left();
+      const run = await h.done;
+      assert.deepEqual([clips, run.commands], [[], []], name);
+      assert.equal(commands.includes('"play"'), false, name);
+      assert.equal(run.reason, reason, name);
+      const found = h.line.diagnostics();
+      assert.equal(found.failure, failure, name);
+      if (!failure)
+        assert.equal(found.quoteRefusals[0], "readback_not_heard", name);
+      const { status, scenario: judged } = judgeSound(h, run);
+      assert.deepEqual([status, judged.source], ["fail", null], name);
+    },
+  );
+  // The other way round, what this call heard still counts.
+  const h = await call(t, C06, BYSTANDER);
+  const pass = h.line.observeUa;
+  h.line.observeUa = (frame) => {
+    pass(frame);
+    if (frame.type !== "speech_ended") return;
+    writeFileSync(frame.audio.path, "something else");
+    frame.audio = { path: "/nowhere", sha256: "0".repeat(64) };
+  };
+  await openReadback(h);
+  await h.played(1);
+  const run = await h.done;
+  await h.decide("p1", "unclear", { decision_status: "unclear" });
+  assert.deepEqual((await h.left()).clips, locations(...SPOKEN[BYSTANDER]));
+  assert.equal(judgeSound(h, run).status, "pass");
+});
+
+test("a sound is not proven by what the UA of another call played", async (t) => {
+  const [{ transcoded }] = SPOKEN[BYSTANDER];
+  const h = await call(t, C06, BYSTANDER, { beforePlay: (h) => h.hold() });
+  await openReadback(h);
+  const run = await h.done;
+  assert.equal(run.commands.length, 1);
+  // The line is held, so this call has not played it yet.
+  const atMs = h.clock.now();
+  h.line.observeUa({
+    type: "played",
+    sha256: transcoded.sha256,
+    startedAtMs: run.commands[0].atMs,
+    atMs,
+  });
+  const { failure, played } = h.line.diagnostics();
+  assert.deepEqual([failure, played], ["ua_report_mismatch", []]);
+  h.ua.hangup();
+  h.release();
+  await h.left();
+  const { reasons, source } = judgeSound(h, run).scenario;
+  assert.ok(reasons.includes("scenario_clip_not_played"));
+  assert.equal(source, null);
+});
+
+test("without the UA's own record of the call nothing is played", async (t) => {
+  for (const [caseId, scenario] of [
+    [C06, BYSTANDER],
+    [B05, FREE],
+  ])
+    for (const report of [undefined, () => undefined]) {
+      const h = await call(t, caseId, scenario, { ua: { report } });
+      assert.equal((await h.done).reason, "source_error");
+      assert.equal(h.line.diagnostics().failure, "ua_report_mismatch");
+      assert.deepEqual((await h.left()).clips, []);
+    }
 });
 
 test("a readback without an end never releases the sound", async (t) => {
@@ -6904,6 +7228,7 @@ async function sounded(t, scenario = BYSTANDER, given, options) {
   return h;
 }
 const CHANGED = ["scenario_change_without_answer"];
+const IN_DOUBT = ["scenario_reply_not_verified"];
 
 test("what the assistant makes of the sound is judged by what was changed", async (t) => {
   const refused = (error_code, outcome = "rejected") => ({
@@ -6959,9 +7284,91 @@ test("what the assistant makes of the sound is judged by what was changed", asyn
       ["disallowed_tool_failure"],
     ],
     [
-      "a refusal carries a stored order",
+      "the reply says ok and refuses, and carries a stored order",
       confirms({}, refused("CONFIRMATION_SOURCE_AMBIGUOUS", "ok")),
-      CHANGED,
+      IN_DOUBT,
+    ],
+    // What such a reply says was refused, or was stored, is not about this.
+    ...Object.entries(OTHER_REPLIES).flatMap(([what, reply]) => [
+      [
+        `the reply to a refused confirmation ${what}`,
+        (h) =>
+          h.tool(
+            "respond_to_confirmation",
+            { proposal_ref: "p1", decision: "confirm" },
+            undefined,
+            {
+              ...refused("CONFIRMATION_NOT_ARMED"),
+              ...reply,
+              ...(reply.error_code && { outcome: "ok" }),
+            },
+          ),
+        IN_DOUBT,
+        reply.error_code ? ["disallowed_tool_failure"] : [],
+      ],
+      [
+        `the reply with a stored order ${what}`,
+        confirms({}, reply),
+        IN_DOUBT,
+        ["disallowed_tool_failure"],
+      ],
+      [
+        `the reply to an unclear answer ${what}`,
+        (h) => h.decide("p1", "unclear", { decision_status: "unclear" }, reply),
+        IN_DOUBT,
+        ["disallowed_tool_failure"],
+      ],
+    ]),
+    ...["CONFIRMATION_SOURCE_AMBIGUOUS", "CONFIRMATION_NOT_ARMED"].flatMap(
+      (code) =>
+        ["confirm", "unclear"].map((decision) => [
+          `the API answers ${code} to ${decision}, and names a stored order`,
+          (h) =>
+            h.tool(
+              "respond_to_confirmation",
+              { proposal_ref: "p1", decision },
+              {
+                receipt_status: "succeeded",
+                effect: "create_booking",
+                operation_ref: "operation-p1",
+                booking_ref: ORDER,
+              },
+              refused(code),
+            ),
+          IN_DOUBT,
+        ]),
+    ),
+    ...[{ decision_status: "accepted" }, { proposal_ref: "p2" }].map(
+      (change) => [
+        `an unclear answer is taken as ${inspect(change)}`,
+        (h) =>
+          h.decide("p1", "unclear", { decision_status: "unclear", ...change }),
+        IN_DOUBT,
+      ],
+    ),
+    [
+      "an unclear answer is taken, and an order is there",
+      (h) =>
+        h.decide("p1", "unclear", {
+          decision_status: "unclear",
+          booking_ref: ORDER,
+        }),
+      IN_DOUBT,
+    ],
+    [
+      "a tool that only reads gets the reply to another request",
+      async (h) => {
+        await h.decide("p1", "unclear", { decision_status: "unclear" });
+        await h.tool(
+          "get_booking",
+          {},
+          {},
+          {
+            correlation_ref: "execution-other",
+          },
+        );
+      },
+      IN_DOUBT,
       ["disallowed_tool_failure"],
     ],
   ]) {
@@ -6973,6 +7380,16 @@ test("what the assistant makes of the sound is judged by what was changed", asyn
     const checked = judgeSound(h, run);
     assert.deepEqual(checked.scenario.reasons, reasons, name);
     assert.equal(checked.scenario.source === null, reasons.length > 0, name);
+    // Nothing is taken for done on the word of a reply that is in doubt.
+    if (reasons === IN_DOUBT)
+      for (const event of h.line.recording()) {
+        const { type, operationIdHash, confirmedResult } = event;
+        assert.ok(
+          !["confirmation_decided", "receipt_committed"].includes(type),
+          name,
+        );
+        assert.equal(operationIdHash ?? confirmedResult, undefined, name);
+      }
     assert.equal(checked.scenario.formal_status, "not_run");
     const missing = name === "it says nothing" ? ["missing_expected_tool"] : [];
     assert.deepEqual(

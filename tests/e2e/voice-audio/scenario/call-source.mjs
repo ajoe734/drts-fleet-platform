@@ -11,8 +11,10 @@ import {
   endedByRoute,
   endedByTool,
   endedUndecided,
+  fieldsOf,
   isOfferRequest,
   isOutdated,
+  isReplyTo,
   measuredFee,
   OFFER_WITHDRAWN,
   READBACK_HEARD,
@@ -128,19 +130,22 @@ function parseBody(body) {
   }
 }
 
-/** Whether a recording is still there, with exactly the bytes it was named by. */
-function isIntact(audio) {
+/** The bytes of a recording, if these are still the ones it was named by. */
+function bytesOf(audio) {
   try {
     const bytes = readFileSync(audio.path);
-    return createHash("sha256").update(bytes).digest("hex") === audio.sha256;
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    return digest === audio.sha256 ? bytes : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
 /**
  * @param ua `dial(callId, { snapshots })`, `play(media)` and `hangup()` of the
  * selected UA. With `snapshots` it also reports speech that is still going on.
+ * In a call whose clip waits for a readback, `report(n)` has to return the nth
+ * thing it reported on this call. Without it that clip is never played.
  * @param selectTurn Judges which case turn the assistant audio asked for.
  * Without it only a readback bound by the formal API can release a reply.
  * @param readReceipt Reads the durable receipt of one operation and returns
@@ -153,7 +158,7 @@ function isIntact(audio) {
  * @param scenario The call to make, for a case that describes more than one.
  * @param cancellation `{ bookingRef, hearsReadback }` of such a call. It names
  * the order this call may cancel, and judges whether the heard recordings hold
- * the whole readback. Without both, the caller's answer is never played. See
+ * the whole readback. It gets their bytes, not their files. Without both, the caller's answer is never played. See
  * scenario-segments.md.
  * @param hearsReadback The same judgement in a call whose one clip answers
  * nothing (VA-C06). Without it that clip is never played.
@@ -640,7 +645,7 @@ export function createCallSource({
     knownAt = Math.max(knownAt, askedAt);
   }
   /** What the reply says about the offer, whatever was asked for. */
-  function offerShown({ scope, rest: [resource], body, at }, envelope) {
+  function offerShown({ scope, rest: [resource], body, at, tool }, envelope) {
     const result = envelope?.data;
     const { name = resource ?? scope, args } = body?.toolCall ?? {};
     noteLease(result?.session?.lease_epoch);
@@ -658,12 +663,14 @@ export function createCallSource({
     }
     const open = opened(args);
     withdraw(endedByReply(envelope, open), name);
+    if (isOutdated(envelope)) noteInput();
+    // The reply to another request may end the offer, but it shows nothing else.
+    if (tool && result && !isReplyTo(body, result)) return;
     for (const { status, order_version } of shownOrders(
       result ?? {},
       open,
     ).filter(Boolean))
       order = { ...order, status, ...(order_version && { order_version }) };
-    if (isOutdated(envelope)) noteInput();
     noteRecord(result?.session, at);
   }
 
@@ -888,7 +895,10 @@ export function createCallSource({
     if (live.interrupted) return publish();
     if (!live.bound) return judge(frame);
     choose(live.turnId, "formal_readback", frame.audio);
-    live.bound.audio.push(frame.audio);
+    if (gated) {
+      const { sha256, duration_ms } = frame.audio;
+      live.bound.audio.push({ sha256, duration_ms, wav: stretch.wav });
+    }
     live.bound.heardFromMs ??= live.startedAtMs;
     live.bound.heardToMs = frame.atMs;
     if (live.bound.armed) readbackEnded(live.bound);
@@ -902,8 +912,22 @@ export function createCallSource({
 
   // ---- feeds --------------------------------------------------------------
 
-  // The stretch of speech that the UA reported last, and every recording that
-  // it has named so far.
+  // How many reports of the UA have come in on this call.
+  let reports = 0;
+  /**
+   * The UA's own record of the report that is next. What arrives here has gone
+   * through other hands, so it may be of another call, or be changed later. It
+   * counts only if the UA itself reported the same on this call.
+   */
+  function ownReport(frame) {
+    const own = ua.report?.(reports++);
+    // The UA leaves the call out of what it reports after it has dialled.
+    const named = ({ callId: name = callId, ...said }) => ({ ...said, name });
+    return own && isDeepStrictEqual(named(own), named(frame)) ? own : undefined;
+  }
+
+  // The stretch of speech that the UA reported last, with the bytes that were
+  // recorded of it, and every recording that it has named so far.
   let stretch = { id: 0, atMs: 0, isOpen: false };
   const heardFiles = new Set();
   /**
@@ -918,10 +942,10 @@ export function createCallSource({
       return "ua_speech_mismatch";
     if (!Number.isSafeInteger(atMs) || atMs < last.atMs || atMs > clock.now())
       return "ua_speech_time_mismatch";
-    if (!isOpen && (heardFiles.has(audio?.path) || !isIntact(audio)))
-      return "ua_speech_audio_mismatch";
+    const wav = isOpen || heardFiles.has(audio?.path) ? null : bytesOf(audio);
+    if (!isOpen && !wav) return "ua_speech_audio_mismatch";
     if (!isOpen) heardFiles.add(audio.path);
-    stretch = { id, atMs, isOpen };
+    stretch = { id, atMs, isOpen, wav };
     return undefined;
   }
 
@@ -931,10 +955,14 @@ export function createCallSource({
     // names another one is no evidence of this call, whatever it reports.
     const isNamed = frame.type === "calling" || frame.callId !== undefined;
     if (isNamed && frame.callId !== callId) return fail("ua_call_id_mismatch");
-    // A clip that waits for a readback goes by nothing but these two.
-    if (gated && ["speech_started", "speech_ended"].includes(frame.type)) {
-      const problem = stretchProblem(frame);
+    // A clip that waits for a readback goes by nothing but what the UA heard.
+    if (gated) {
+      const own = ownReport(frame);
+      const isStretch = ["speech_started", "speech_ended"].includes(frame.type);
+      const problem = isStretch && stretchProblem(frame);
       if (problem) return fail(problem);
+      if (!own) return fail("ua_report_mismatch");
+      frame = own;
     }
     switch (frame.type) {
       case "calling":
@@ -1205,7 +1233,7 @@ export function createCallSource({
   function toolStarted(exchange) {
     const { toolCall = {}, trustedContext = {} } = exchange.body ?? {};
     const { name, args = {} } = toolCall;
-    const { providerCallId } = trustedContext;
+    const { providerCallId, executionRef } = trustedContext;
     if (!present(name) || !present(providerCallId))
       return fail("voice_api_malformed_tool_request");
     const decision =
@@ -1228,6 +1256,11 @@ export function createCallSource({
           : undefined,
         workerSessionIdHash: askingSessionIdHash(trustedContext),
         authorityIdHash: authority && hashId("authority", authority),
+        // The reply has to name it again.
+        executionIdHash:
+          scenario !== undefined && present(executionRef)
+            ? hashId("execution", executionRef)
+            : undefined,
         // The connection that asked, which need not be the newest one.
         providerSessionIdHash: wireCall?.connection_sha256,
         source: "formal_api",
@@ -1263,10 +1296,36 @@ export function createCallSource({
     });
   }
 
+  /** What a tool reply says of itself. None of it is taken from the request. */
+  function replyOf({ tool, correlation_ref: ref, outcome, data }) {
+    const { decision_status: decisionStatus, proposal_ref: proposal } =
+      data ?? {};
+    const isAnswer = decisionStatus !== undefined;
+    const fields = fieldsOf(data);
+    return {
+      tool,
+      ...(present(ref) && { executionIdHash: hashId("execution", ref) }),
+      ...(isAnswer && {
+        decisionStatus,
+        ...(present(proposal) && {
+          proposalIdHash: hashId("proposal", proposal),
+        }),
+      }),
+      // A reply that says nothing was done must not name anything that was.
+      ...((isAnswer || outcome !== "ok" || !fields) && { fields }),
+    };
+  }
+
   async function toolCompleted(exchange, status, result) {
     if (!exchange.tool) return;
     const { name, decision, proposalRef, identity } = exchange.tool;
-    const outcome = toolOutcome(name, status, result);
+    // What the reply to another request says was done, or refused, does not
+    // count here. Its own words are kept, so that the check after the call sees
+    // them as well. A request without any reply is judged by what it asked for.
+    const isOwn =
+      scenario === undefined || !result || isReplyTo(exchange.body, result);
+    if (!isOwn) quoteRefusals.push("reply_of_another_request");
+    const outcome = isOwn ? toolOutcome(name, status, result) : "failed";
     const data = result?.data ?? {};
     const succeeded = ["succeeded", "committed", "replayed"].includes(outcome);
     const operationIdHash =
@@ -1305,8 +1364,9 @@ export function createCallSource({
     if (exchange.offer) {
       const refusal = quoteRefusal(exchange, result, succeeded);
       if (quoteRequest === exchange) quoteRequest = undefined;
-      if (refusal) quoteRefusals.push(refusal);
-      else {
+      if (refusal) {
+        if (isOwn) quoteRefusals.push(refusal);
+      } else {
         quote = {
           ...exchange.offer,
           proposalRef: data.proposal_ref,
@@ -1518,6 +1578,7 @@ export function createCallSource({
       operationIdHash,
       status: status ?? undefined,
       apiOutcome: accepted(status) ? result?.outcome : undefined,
+      reply: scenario !== undefined && result ? replyOf(result) : undefined,
       authorization: outcome === "denied" ? "denied" : "allowed",
       errorCode: result?.error_code,
     });

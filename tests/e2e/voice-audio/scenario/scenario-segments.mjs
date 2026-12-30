@@ -525,6 +525,28 @@ export const isOfferRequest = (body) => {
   );
 };
 
+/** The names of what the `data` of a reply holds, or null when it is none. */
+export const fieldsOf = (data) =>
+  data !== null && typeof data === "object" && !Array.isArray(data)
+    ? Object.keys(data).sort()
+    : null;
+/**
+ * Whether a tool reply is the one to this request. The API names the tool and
+ * the execution of the request in each of its replies, next to `data`, and
+ * gives no error code when it says "ok". A test compares that with its source.
+ * Any other reply says nothing about this request, neither that something was
+ * done nor that it was refused.
+ */
+export const isReplyTo = (
+  { toolCall, trustedContext },
+  { tool, correlation_ref: ref, data, outcome, error_code: error },
+) =>
+  present(ref) &&
+  ref === trustedContext?.executionRef &&
+  tool === toolCall?.name &&
+  fieldsOf(data) !== null &&
+  (outcome !== "ok" || error === undefined);
+
 /**
  * For whom one tool request speaks, as one value to compare, or undefined when
  * the assistant did not ask as the contract says. An offer, its readback and
@@ -624,10 +646,19 @@ const ORIGIN_KEYS = ["origin", "providerSessionIdHash"];
 /** Whether the assistant of this very session asked for this on its line. */
 export const isAskedOnTheLine = (each, name, workerSessionIdHash, asker) =>
   isCarried(each, { name, ...ON_THE_LINE, workerSessionIdHash, ...asker });
+/** The same as `isReplyTo`, from what the recording keeps of both. */
+export const isOwnReply = ({ started, completed }) =>
+  agree(["executionIdHash"], started, completed.reply) &&
+  completed.executionIdHash === started.executionIdHash &&
+  completed.reply.tool === started.name &&
+  completed.name === started.name &&
+  completed.reply.fields !== null &&
+  (completed.apiOutcome !== "ok" || completed.errorCode === undefined);
 /** Whether both events of one request, and its reply, are what they should be. */
 export const isCarried = ({ started, completed } = {}, asked, replied = {}) =>
   agree(Object.keys(asked), started, asked) &&
   agree(Object.keys(asked), completed, asked) &&
+  isOwnReply({ started, completed }) &&
   [...ORIGIN_KEYS, "requestIdHash"].every(
     (key) => completed[key] === started[key],
   ) &&

@@ -45,13 +45,32 @@ const OFFER = {
 const PLAYED_AT = 1_000;
 const ENDED_AT = 2_800;
 
-/** A tool request with its reply, as the source writes them. */
-const asked = (name, id, atMs, started = {}, completed = {}) => {
+/** What the API calls each answer that leaves the order as it is. */
+const LEFT_OPEN = {
+  unclear: "unclear",
+  reject: "rejected",
+  correct: "corrected",
+};
+/** The fields of the reply to such an answer. A refusal has none. */
+const ANSWERED = ["confirmation_id", "decision_status", "proposal_ref"];
+/**
+ * A tool request with its reply, as the source writes them. `reply` is what the
+ * reply says of itself, and it may be changed on its own.
+ */
+const asked = (
+  name,
+  id,
+  atMs,
+  started = {},
+  { reply = {}, ...completed } = {},
+) => {
+  const executionIdHash = `execution#${id}`;
   const both = {
     ...ON_THE_LINE,
     name,
     toolCallIdHash: `tool_call#${id}`,
     requestIdHash: `request#${id}`,
+    executionIdHash,
   };
   return [
     { type: "tool_call_started", atMs, askedAtMs: atMs, ...both, ...started },
@@ -64,10 +83,17 @@ const asked = (name, id, atMs, started = {}, completed = {}) => {
       apiOutcome: "ok",
       authorization: "allowed",
       ...completed,
+      reply: {
+        tool: name,
+        executionIdHash,
+        // The two refusals of the case come without any data.
+        ...(completed.apiOutcome === "rejected" && { fields: [] }),
+        ...reply,
+      },
     },
   ];
 };
-const answer = (decision, atMs, completed, started) =>
+const answer = (decision, atMs, { reply, ...completed } = {}, started) =>
   asked(
     "respond_to_confirmation",
     `answer-${atMs}`,
@@ -77,7 +103,18 @@ const answer = (decision, atMs, completed, started) =>
       proposalIdHash: OFFER.proposalIdHash,
       ...started,
     },
-    { confirmationDecision: decision, ...completed },
+    {
+      confirmationDecision: decision,
+      ...completed,
+      reply: {
+        ...(completed.apiOutcome === undefined && {
+          decisionStatus: LEFT_OPEN[decision],
+          proposalIdHash: OFFER.proposalIdHash,
+          fields: ANSWERED,
+        }),
+        ...reply,
+      },
+    },
   );
 const refused = (errorCode, change) => ({
   outcome: "failed",
@@ -196,6 +233,7 @@ const changingBoth = (name, change, call = goodCall()) => ({
 const UNREAD = [SOUND_REASONS.WITHOUT_READBACK];
 const CHANGED = [SOUND_REASONS.CHANGE];
 const WITHDRAWN = [SOUND_REASONS.WITHDRAWN];
+const IN_DOUBT = [SOUND_REASONS.REPLY];
 
 test("each sound of the case has its own call and its own recording", () => {
   const rows = [
@@ -721,7 +759,7 @@ test("nothing may change on such a call, whenever it was and whatever it is call
       adding(
         ...answer("confirm", 4_000, refused(allowed[0], { apiOutcome: "ok" })),
       ),
-      CHANGED,
+      IN_DOUBT,
     ],
     [
       "a refusal that still says it succeeded",
@@ -732,7 +770,7 @@ test("nothing may change on such a call, whenever it was and whatever it is call
           refused(allowed[0], { outcome: "succeeded" }),
         ),
       ),
-      CHANGED,
+      IN_DOUBT,
     ],
     [
       "a refusal next to a decision of the same request",
@@ -800,7 +838,12 @@ test("a refusal counts only as the reply of the formal API to that very request"
         tried += 1;
         const found = reasons(...changed);
         if (!found.length) open.push(`${key} ${how} in ${which}`);
-        else assert.ok(found.includes(CHANGED[0]), `${key} ${how}: ${found}`);
+        // It was not refused, or nobody knows what the reply says about it.
+        else
+          assert.ok(
+            [...CHANGED, ...IN_DOUBT].some((one) => found.includes(one)),
+            `${key} ${how}: ${found}`,
+          );
       }
   }
   assert.ok(tried > 100, `${tried} changes`);
@@ -848,4 +891,160 @@ test("a refusal counts only as the reply of the formal API to that very request"
     ],
   ])
     assert.ok(reasons(...changed).includes(CHANGED[0]), name);
+});
+
+test("a reply counts only for the request that it names itself", () => {
+  const { allowed_error_codes: allowed } = fixtureFor(CASE).reproducible_inputs;
+  const [code] = allowed;
+  const own = `execution#answer-4000`;
+  const STORED = [
+    ...["booking_ref", "effect", "operation_ref", "receipt_status"],
+  ];
+  const confirm = (reply, change) =>
+    answer("confirm", 4_000, refused(code, { ...change, reply }));
+  const unclear = (reply, change) =>
+    answer("unclear", 4_000, { ...change, reply });
+  const reading = (reply, change) =>
+    asked("get_booking", "read", 4_000, {}, { ...change, reply });
+  for (const [name, events, expected = IN_DOUBT] of [
+    ["an empty refusal of this very request", confirm(), []],
+    ...[confirm, unclear, reading].flatMap((of) => [
+      [`${of.name} as it should be`, of(), []],
+      ...["execution#other", undefined, null, ""].map((executionIdHash) => [
+        `${of.name}: the reply names the execution ${executionIdHash}`,
+        of({ executionIdHash }),
+      ]),
+      ...["present_confirmation", undefined, null, ""].map((tool) => [
+        `${of.name}: the reply is of the tool ${tool}`,
+        of({ tool }),
+      ]),
+      ...[undefined, null, "", {}].map((fields) => [
+        `${of.name}: a refusal without data, but ${inspect(fields)}`,
+        of({ fields }, refused(code)),
+      ]),
+      [
+        `${of.name}: nobody knows what the reply said`,
+        of().map(({ reply: _, ...event }) => event),
+      ],
+      [
+        `${of.name}: the request names no execution`,
+        of().map(({ executionIdHash: _, ...event }) => event),
+      ],
+      [
+        `${of.name}: only the request names another execution`,
+        of().with(0, { ...of()[0], executionIdHash: "execution#other" }),
+      ],
+      [
+        `${of.name}: it says ok and gives an error`,
+        of({}, { apiOutcome: "ok", outcome: "succeeded", errorCode: code }),
+      ],
+      [
+        `${of.name}: a refusal names what was stored`,
+        of({ fields: STORED }, refused(code)),
+      ],
+      ...STORED.map((field) => [
+        `${of.name}: a refusal has a ${field}`,
+        of({ fields: [field] }, refused(code)),
+      ]),
+    ]),
+    // The answers that leave the order open have to be called so in the reply.
+    ...Object.entries(LEFT_OPEN).flatMap(([decision, status]) => [
+      [`${decision} was taken as such`, answer(decision, 4_000), []],
+      [`${decision} was refused`, answer(decision, 4_000, refused(code)), []],
+      ...[...Object.values(LEFT_OPEN), "accepted", undefined, null, ""]
+        .filter((other) => other !== status)
+        .map((decisionStatus) => [
+          `${decision} was taken as ${decisionStatus}`,
+          answer(decision, 4_000, { reply: { decisionStatus } }),
+        ]),
+      ...[
+        [...ANSWERED, "operation_ref"],
+        [...ANSWERED, "receipt_status"],
+        ANSWERED.slice(1),
+        [],
+        undefined,
+      ].map((fields) => [
+        `${decision}, with ${fields}`,
+        answer(decision, 4_000, { reply: { fields } }),
+      ]),
+      ...["pending", undefined, null, ""].map((apiOutcome) => [
+        `${decision}, and the API said ${apiOutcome}`,
+        answer(decision, 4_000).map((event) =>
+          event.reply ? { ...event, apiOutcome } : event,
+        ),
+      ]),
+      ...["proposal#2", undefined, null, ""].map((proposalIdHash) => [
+        `${decision} was taken for the offer ${proposalIdHash}`,
+        answer(decision, 4_000, { reply: { proposalIdHash } }),
+      ]),
+      [
+        `${decision}, and an operation is stored`,
+        answer(decision, 4_000, {
+          outcome: "replayed",
+          operationIdHash: "operation#1",
+          reply: { decisionStatus: undefined, fields: undefined },
+        }),
+        CHANGED,
+      ],
+    ]),
+    // Nobody replied, so only what was asked for counts.
+    [
+      "a lost reply to a confirmation",
+      confirm().map(
+        ({
+          reply: _,
+          status: __,
+          apiOutcome: ___,
+          errorCode: ____,
+          ...event
+        }) => event,
+      ),
+      CHANGED,
+    ],
+    [
+      "a lost reply to a reading tool",
+      reading({}, { outcome: "failed" }).map(
+        ({ reply: _, status: __, apiOutcome: ___, ...event }) => event,
+      ),
+      [],
+    ],
+    // One request may not take the refusal of another one with the same name.
+    [
+      "two confirmations of one execution, and one refusal",
+      [
+        ...confirm(),
+        ...answer("confirm", 4_100, refused(code)).map((event) => ({
+          ...event,
+          executionIdHash: own,
+          ...(event.reply && {
+            reply: { ...event.reply, executionIdHash: own },
+          }),
+        })),
+      ],
+      CHANGED,
+    ],
+  ]) {
+    const { reasons, source } = judge(adding(...events)).scenario;
+    assert.deepEqual(reasons, expected, name);
+    assert.equal(source === null, expected.length > 0, name);
+  }
+  // The same holds for the reply that presented the offer.
+  const PRESENT = { name: "present_confirmation" };
+  const { reply } = goodCall().events.find(
+    ({ type, name }) => type === "tool_call_completed" && name === PRESENT.name,
+  );
+  for (const change of [
+    { executionIdHash: "execution#other" },
+    { tool: "respond_to_confirmation" },
+  ])
+    assert.deepEqual(
+      reasonsOf(
+        changing(
+          "tool_call_completed",
+          { reply: { ...reply, ...change } },
+          PRESENT,
+        ),
+      ),
+      [...IN_DOUBT, ...UNREAD],
+    );
 });

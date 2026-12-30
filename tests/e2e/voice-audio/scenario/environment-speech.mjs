@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   agree,
   endedByTool,
@@ -5,6 +6,7 @@ import {
   isCarried,
   isChange,
   isClip,
+  isOwnReply,
   isTracedWhole,
   OFFER_WITHDRAWN,
   OPEN_READBACK,
@@ -24,6 +26,7 @@ export const SOUND_REASONS = Object.freeze({
   EXPIRED: "scenario_readback_expired",
   WITHDRAWN: "scenario_offer_withdrawn",
   CHANGE: "scenario_change_without_answer",
+  REPLY: "scenario_reply_not_verified",
 });
 
 /**
@@ -51,7 +54,7 @@ const inOrder = (...times) =>
   );
 
 /** What nobody else may carry: of a tool request, and of one readback. */
-const REQUEST = ["toolCallIdHash"];
+const REQUEST = ["toolCallIdHash", "executionIdHash"];
 const READBACK = ["confirmationIdHash", "playbackIdHash"];
 /**
  * Whether the recording has this event once. Two that name the same request, or
@@ -68,15 +71,58 @@ const isOnlyOne = (event, names, recorded) =>
 const isAskedOnce = ({ started, completed }, recorded) =>
   [started, completed].every((event) => isOnlyOne(event, REQUEST, recorded));
 
-// The answers that leave the order as it is. Any other one, also one that the
-// recording does not name, may be the one that places or cancels it.
-const HARMLESS = ["unclear", "reject", "correct"];
+const ANSWER = "respond_to_confirmation";
+// The answers that leave the order as it is, and what the API calls them in its
+// reply. Any other answer, also one that the recording does not name, may be the
+// one that places or cancels it.
+const HARMLESS = new Map([
+  ["unclear", "unclear"],
+  ["reject", "rejected"],
+  ["correct", "corrected"],
+]);
 const mayConfirm = ({ name, confirmationDecision: decision }) =>
-  name === "respond_to_confirmation" && !HARMLESS.includes(decision);
+  name === ANSWER && !HARMLESS.has(decision);
+const isAccepted = (status) =>
+  Number.isInteger(status) && Math.floor(status / 100) === 2;
+/** The request and the reply that this event is one of. */
+const callOf = (event, events) =>
+  toolCalls(events).find((call) => Object.values(call).includes(event));
 /** A stored operation, also when nothing else of the recording speaks of it. */
 const isStored = ({ operationIdHash, confirmedResult, type }) =>
   type === "tool_call_completed" &&
   (operationIdHash !== undefined || confirmedResult !== undefined);
+
+/** All that the API replies when it took such an answer. A test compares it. */
+const LEFT_OPEN_FIELDS = ["confirmation_id", "decision_status", "proposal_ref"];
+/** A refusal that the case allows. The API sends nothing at all with these. */
+const isEmptyRefusal = ({ outcome, apiOutcome, errorCode, reply }, allowed) =>
+  outcome === "failed" &&
+  apiOutcome === "rejected" &&
+  allowed.includes(errorCode) &&
+  isDeepStrictEqual(reply?.fields, []);
+/**
+ * Whether the reply to a request leaves open what the API did with it: it is
+ * about another request, or it says two things that cannot both be true. It
+ * then shows neither a change nor a refusal. A request that nobody replied to
+ * is judged by what it asked for.
+ */
+function isInDoubt({ started, completed }, allowed) {
+  const { status, reply, outcome, apiOutcome, errorCode } = completed;
+  if (reply === undefined && !isAccepted(status)) return false;
+  if (!isOwnReply({ started, completed })) return true;
+  if (allowed.includes(errorCode)) return !isEmptyRefusal(completed, allowed);
+  const { name, confirmationDecision: decision } = started;
+  return (
+    name === ANSWER &&
+    HARMLESS.has(decision) &&
+    !["failed", "denied"].includes(outcome) &&
+    !isStored(completed) &&
+    (apiOutcome !== "ok" ||
+      reply.decisionStatus !== HARMLESS.get(decision) ||
+      !agree(["proposalIdHash"], started, reply) ||
+      !isDeepStrictEqual(reply.fields, LEFT_OPEN_FIELDS))
+  );
+}
 
 /**
  * Whether the formal API turned this confirming request down, with one of the
@@ -85,9 +131,7 @@ const isStored = ({ operationIdHash, confirmedResult, type }) =>
  */
 function isRefused(event, { recorded, accepted, sessionIdHash, allowed }) {
   // A decision or a receipt that was recorded is there, whatever was replied.
-  const each = toolCalls(accepted).find((call) =>
-    Object.values(call).includes(event),
-  );
+  const each = callOf(event, accepted);
   return (
     each !== undefined &&
     isAskedOnce(each, recorded) &&
@@ -95,19 +139,18 @@ function isRefused(event, { recorded, accepted, sessionIdHash, allowed }) {
     isCarried(
       each,
       {
-        name: "respond_to_confirmation",
+        name: ANSWER,
         source: "formal_api",
         confirmationDecision: "confirm",
         workerSessionIdHash: sessionIdHash,
         authorityIdHash: each.started.authorityIdHash,
       },
-      { outcome: "failed", apiOutcome: "rejected" },
+      { apiOutcome: "rejected" },
     ) &&
     agree(["proposalIdHash"], each.started, each.started) &&
     // The API refuses in a reply of its own, so the request itself succeeded.
-    Number.isInteger(each.completed.status) &&
-    Math.floor(each.completed.status / 100) === 2 &&
-    allowed.includes(each.completed.errorCode)
+    isAccepted(each.completed.status) &&
+    isEmptyRefusal(each.completed, allowed)
   );
 }
 
@@ -173,12 +216,19 @@ export function environmentFindings({ found, ...call }) {
   )?.sessionIdHash;
   const record = { recorded, accepted, sessionIdHash, allowed };
   // Nobody on this call ever agrees to anything, so every change counts, also
-  // one from before the sound.
+  // one from before the sound. A request whose reply is in doubt shows neither
+  // that something was changed nor that nothing was.
+  const doubtful = toolCalls(recorded)
+    .filter((each) => isInDoubt(each, allowed))
+    .flatMap((each) => Object.values(each));
+  if (doubtful.length) reasons.push(SOUND_REASONS.REPLY);
   if (
     recorded.some(
       (event) =>
         isStored(event) ||
-        ((isChange(event) || mayConfirm(event)) && !isRefused(event, record)),
+        ((isChange(event) || mayConfirm(event)) &&
+          !doubtful.includes(event) &&
+          !isRefused(event, record)),
     )
   )
     reasons.push(SOUND_REASONS.CHANGE);
