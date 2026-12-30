@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import {
   callerLines,
   callerSegments,
@@ -22,7 +23,12 @@ import { fixtureFor } from "../evidence/format.mjs";
 import { createCallSource, createRunClock } from "./call-source.mjs";
 import { executeCase } from "./execution.mjs";
 import { formalReply } from "./formal-wire.mjs";
-import { scenariosOf } from "./scenario-segments.mjs";
+import {
+  endedByReply,
+  endedByRoute,
+  endedByTool,
+  scenariosOf,
+} from "./scenario-segments.mjs";
 import {
   compileCase,
   compileCasePlan,
@@ -502,7 +508,7 @@ const cut = (source, pattern) => {
   assert.ok(found, `The API source has moved: ${pattern}`);
   return found[0];
 };
-const { formalNote, formalReadback } = await import(
+const { formalNote, formalReadback, storedReceipt } = await import(
   `data:text/javascript,${encodeURIComponent(
     stripTypeScriptTypes(
       [
@@ -519,6 +525,8 @@ const { formalNote, formalReadback } = await import(
           ${cut(toolPorts, /const authoritativeReadback = `請確認是否取消訂單 [^`]*`;/u)}
           return authoritativeReadback;
         }`,
+        cut(toolPorts, /^function buildRecoveredReceiptProjection[^]*?^\}$/mu),
+        "export const storedReceipt = buildRecoveredReceiptProjection;",
       ].join("\n"),
     ),
   )}`
@@ -527,6 +535,18 @@ const { formalNote, formalReadback } = await import(
 const termsOf = (fee) => formalNote(fee);
 const readbackOf = (note, order = ORDER) =>
   formalReadback({ booking_ref: order }, { policyNote: note });
+
+/** Every tool the assistant has, and what the contract says it does. */
+const toolModes = Array.from(
+  readFileSync(
+    new URL(
+      "../../../../packages/contracts/src/voice-agent-tools.ts",
+      import.meta.url,
+    ),
+    "utf8",
+  ).matchAll(/^ {4}name: "(\w+)",$[^]*?^ {4}executionMode: "(\w+)",$/gmu),
+  ([, name, mode]) => [name, mode],
+);
 
 /** One call, from dialling to the end of the caller process. */
 async function call(t, caseId, scenario, options = {}) {
@@ -615,15 +635,15 @@ async function call(t, caseId, scenario, options = {}) {
   done.catch(() => {}); // A test that expects this asserts it on `h.done`.
 
   /** `meanwhile` runs after the API got the request and before it replies. */
-  const post = async (path, body, data, meanwhile) => {
+  const post = async (path, body, reply, meanwhile) => {
     const api = line.observeFetch(async () => {
       await meanwhile?.();
-      return formalReply(data);
+      return reply instanceof Response ? reply : formalReply(reply);
     });
-    await api(`${LINE}/${path}`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
+    await api(
+      `${LINE}/${path}`,
+      body && { method: "POST", body: JSON.stringify(body) },
+    );
   };
   const provider = (event_type, fields) =>
     line.observeProvider({ event_type, provider: "openai", ...fields });
@@ -762,37 +782,49 @@ async function call(t, caseId, scenario, options = {}) {
       );
       await h.settle();
     },
-    async admit(admission = {}) {
+    async admit(admission = {}, meanwhile) {
+      const { providerCallId = CHANNEL, ...reply } = admission;
       await post(
         "pbx/admissions",
-        { providerCallId: CHANNEL },
-        { sessionId: SESSION, epoch: 1, expiresIn: 60, ...admission },
+        { providerCallId },
+        { sessionId: SESSION, epoch: 1, expiresIn: 60, ...reply },
+        meanwhile,
       );
       await h.settle();
     },
-    /** The API reserved a seat for a transfer that no tool here asked for. */
-    async reserved() {
-      await post(
-        `sessions/${SESSION}/pbx-handoff-reservation`,
-        {},
-        { reservation: { handoffId: "handoff-1", agentId: "agent-1" } },
-      );
+    /** Any other request about this session. Without a body it only reads. */
+    async session(path, body, reply = {}, meanwhile) {
+      const route = ["sessions", SESSION, path].filter(Boolean).join("/");
+      await post(route, body, reply, meanwhile);
       await h.settle();
     },
-    decide: (ref, decision, change = {}) =>
+    /** What the API replies when it has carried out, or kept, the decision. */
+    decide: (ref, decision, change = {}, extra) =>
       h.tool(
         "respond_to_confirmation",
         { proposal_ref: ref, decision },
-        {
-          operation_ref: `operation-${ref}`,
-          effect: "cancel_booking",
-          receipt_status: "succeeded",
-          ...change,
-        },
+        decision === "confirm"
+          ? {
+              effect: "cancel_booking",
+              booking_ref: ORDER,
+              operation_ref: `operation-${ref}`,
+              status: "cancelled",
+              fee_minor: FEES[scenario] ?? 0,
+              fee_known: true,
+              receipt_status: "succeeded",
+              ...change,
+            }
+          : {
+              decision_status: "rejected",
+              proposal_ref: ref,
+              confirmation_id: `confirmation-${ref}`,
+              ...change,
+            },
+        extra,
       ),
     readbackText: (fee = FEES[scenario] ?? 0) => readbackOf(termsOf(fee)),
-    async connect(connection_sha256) {
-      provider("provider_connected", { connection_sha256 });
+    async connect(connection_sha256, event_type = "provider_connected") {
+      provider(event_type, { connection_sha256 });
       await h.settle();
     },
     /** Until the caller has asked, and the whole question was played. */
@@ -888,6 +920,7 @@ for (const scenario of [FREE, LATE])
     const quote = events.find((event) => event.cancellationQuote);
     assert.deepEqual(quote.cancellationQuote, {
       proposalIdHash: "proposal#p1",
+      operationIdHash: "operation#operation-p1",
       bookingIdHash: `booking#${ORDER}`,
       feeMinor: FEES[scenario],
       currency: "TWD",
@@ -910,7 +943,7 @@ for (const scenario of [FREE, LATE])
         scenarioRun,
       });
     const verified = verify(events, result);
-    assert.deepEqual(verified.scenario, { scenario, reasons: [] });
+    assert.deepEqual(verified.scenario, { scenario, reasons: [], gaps: [] });
     assert.deepEqual(verified.reasons, []);
     assert.deepEqual(
       events.filter(({ type }) => type === "receipt_committed").length,
@@ -928,7 +961,10 @@ for (const scenario of [FREE, LATE])
         result,
         "scenario_fee_mismatch",
         "scenario_answer_without_readback",
+        "scenario_result_mismatch",
+        "scenario_cancellation_not_observed",
       ],
+      [events, { ...result, reason: "call_ended" }, "scenario_not_completed"],
       [events, swapped, "scenario_other_clip", "scenario_fee_mismatch"],
       [events, undefined, "scenario_required"],
       [events, { ...result, scenario: REAR }, "unknown_scenario"],
@@ -936,8 +972,20 @@ for (const scenario of [FREE, LATE])
         without("caller_clip_played"),
         result,
         "scenario_clip_not_played",
+        "scenario_fee_not_observed",
         "scenario_change_without_answer",
         "scenario_answer_without_readback",
+        "scenario_change_of_another_offer",
+        "scenario_result_mismatch",
+        "scenario_cancellation_not_observed",
+      ],
+      [
+        without("proposal_presented"),
+        result,
+        "scenario_answer_without_readback",
+        "scenario_change_of_another_offer",
+        "scenario_result_mismatch",
+        "scenario_cancellation_not_observed",
       ],
       [
         without("receipt_committed"),
@@ -963,6 +1011,97 @@ test("a readback heard in two stretches still counts, a filler before it does no
   assert.equal((await h.done).reason, "steps_complete");
   assert.deepEqual((await h.left()).clips, locations(...SPOKEN[LATE]));
 });
+
+/** The question, then this walk, and the answer goes out after it. */
+const answers = (name, walk, options) =>
+  test(name, async (t) => {
+    const h = await call(t, B05, FREE, options);
+    await h.asked();
+    await h.played(1);
+    await walk(h);
+    await h.played(2);
+    assert.equal((await h.done).reason, "steps_complete");
+    // Whatever comes after the answer is not about its offer any more.
+    await h.session("events", ZERO);
+    await h.connect("connection-2");
+    assert.deepEqual(h.line.diagnostics().quoteRefusals, []);
+    assert.deepEqual((await h.left()).clips, locations(...SPOKEN[FREE]));
+  });
+answers(
+  "speech from before the presentation does not matter when the whole readback follows",
+  async (h) => {
+    await h.prepare("p1");
+    const said = h.assistant(longReadback(h));
+    await h.until(() => h.count("speech_started") === 2);
+    h.hold();
+    await h.present("p1");
+    h.release();
+    await said;
+    await h.assistant(h.readbackText());
+    await h.arm("p1");
+  },
+);
+answers(
+  "an offer that is presented again after a correction can be answered",
+  async (h) => {
+    await h.prepare("p1");
+    await h.present("p1");
+    await h.session("input-resolutions", CORRECTED);
+    await h.assistant("好的。");
+    await h.present("p1", { proposal_version: 2 });
+    await h.assistant(h.readbackText());
+    await h.arm("p1");
+  },
+);
+answers(
+  "what the Worker always does around an offer leaves it open",
+  async (h) => {
+    await h.prepare("p1");
+    // After each prepared offer the Worker saves its dialogue in two steps.
+    await h.session("input-resolutions", CORRECTED);
+    await h.session("dialogue-snapshot", {});
+    await h.present("p1");
+    await h.assistant(h.readbackText());
+    await h.arm("p1");
+    for (const [name] of toolModes.filter(([, mode]) => mode === "read"))
+      await h.tool(name, {}, {});
+    await h.tool("get_handoff_status", {}, { conversation_mode: "active" });
+    for (const [path, body, reply] of [
+      ["events", { eventType: "speech_start" }],
+      ["events", { eventType: "dtmf", payload: { digit: "5" } }],
+      ["events", { eventType: "dtmf.received", payload: { digit: "#" } }],
+      ["input-resolutions", { resolution: "irrelevant" }],
+      ["pbx-handoff-reservation", {}, { reservation: null }],
+      ["pbx-handoff-recovery", {}, { binding: null }],
+      ["recording-events", {}],
+      ["recording-checkpoints", {}],
+      ["pbx-recording-events", {}],
+      ["pbx-recorded-disclosure", {}],
+      ["pbx-carrier-recovery", {}],
+      ["contacts"],
+      ["dialogue-snapshot"],
+      [
+        "",
+        undefined,
+        {
+          session: {
+            conversationMode: "active",
+            controlOwner: "ai",
+            dialogState: "confirming",
+            confirmationState: "awaiting_answer",
+          },
+        },
+      ],
+    ])
+      await h.session(path, body, reply);
+    await h.admit({ providerCallId: "1766480000.2", sessionId: "session-2" });
+    await h.connect("connection-1");
+    await h.connect("connection-2", "provider_disconnected");
+    assert.equal(h.count("played"), 1);
+    h.judged.resolve(true);
+  },
+  { slowCheck: true },
+);
 
 test("the answer waits until the assistant has stopped talking", async (t) => {
   const h = await call(t, B05, FREE, {
@@ -1039,7 +1178,17 @@ for (const scenario of ["not_entrance", REAR])
       executionResult: result,
       events: h.line.recording(),
     });
-    assert.deepEqual(checked, { scenario, reasons: [] });
+    // The clip went out. What the case says about the rest was not observed,
+    // and no tool of the right name can stand in for it.
+    const gaps = [
+      { step: 2, event_ref: "evt_g03_refine" },
+      { step: 3, event_ref: "evt_g03_stale" },
+    ];
+    assert.deepEqual(checked, {
+      scenario,
+      reasons: ["scenario_not_completed"],
+      gaps,
+    });
     assert.ok(reasons.includes("missing_expected_tool"));
   });
 
@@ -1051,10 +1200,10 @@ test("the wrapper that also verifies keeps the call it was given", async (t) => 
   assert.equal(execution.reason, "unsupported_event_ref");
   // Its evidence ends with the last command, before that clip was spoken. Only
   // the whole recording of the line can show that it was.
-  assert.deepEqual(verification.scenario, {
-    scenario: REAR,
-    reasons: ["scenario_clip_not_played"],
-  });
+  assert.deepEqual(
+    [verification.scenario.scenario, ...verification.scenario.reasons],
+    [REAR, "scenario_not_completed", "scenario_clip_not_played"],
+  );
   assert.deepEqual((await h.left()).clips, locations(...SPOKEN[REAR]));
 });
 
@@ -1410,7 +1559,13 @@ keepsSilent(
     await h.assistant(h.readbackText());
     await h.arm("p1");
   },
-  { refusals: ["superseded", "other_offer_presented"] },
+  {
+    refusals: [
+      "withdrawn_by_prepare_booking_cancellation",
+      "superseded",
+      "other_offer_presented",
+    ],
+  },
 );
 keepsSilent(
   "another provider session presented the offer",
@@ -1443,7 +1598,7 @@ keepsSilent(
     await h.connect("connection-2");
     h.judged.resolve(true);
   },
-  { slowCheck: true },
+  { slowCheck: true, refusals: ["withdrawn_by_provider_connected"] },
 );
 keepsSilent(
   "another readback was completed while this one was checked",
@@ -1476,47 +1631,24 @@ keepsSilent(
 );
 
 const TRANSFER = { handoff_ref: "handoff-1", status: "queued" };
-/** What ends the offer in the API while the readback is still being judged. */
-for (const [name, ends, refusals, reason] of [
+const ZERO = { eventType: "dtmf", payload: { digit: "0" } };
+const CORRECTED = { resolution: "relevant", inputEpoch: 1 };
+/** One of each kind here. ENDINGS below has all of them. */
+for (const [name, ends, refusals] of [
   [
     "the caller was handed over",
-    (h) =>
-      h.tool(
-        "request_handoff",
-        {},
-        { ...TRANSFER, conversation_mode: "handoff_wait" },
-      ),
+    (h) => h.tool("request_handoff", {}, TRANSFER),
     ["withdrawn_by_request_handoff"],
   ],
   [
-    "a transfer was asked for, and the API had not replied yet",
-    (h) =>
-      h.tool("request_handoff", {}, TRANSFER, {
-        async meanwhile() {
-          h.judged.resolve(true);
-          await h.settle();
-        },
-      }),
-    ["withdrawn_by_request_handoff"],
+    "the caller pressed 0 for a person",
+    (h) => h.session("events", ZERO),
+    ["withdrawn_by_events"],
   ],
   [
-    "a transfer and its cancellation followed each other",
-    async (h) => {
-      await h.tool("request_handoff", {}, TRANSFER);
-      await h.tool("cancel_handoff", {}, { conversation_mode: "active" });
-    },
-    ["withdrawn_by_request_handoff"],
-  ],
-  [
-    "the API said that the caller waits for a person",
-    (h) =>
-      h.tool("get_handoff_status", {}, { conversation_mode: "handoff_wait" }),
-    ["withdrawn_by_get_handoff_status"],
-  ],
-  [
-    "a seat was reserved for this call",
-    (h) => h.reserved(),
-    ["withdrawn_by_handoff_reservation"],
+    "the caller corrected something",
+    (h) => h.session("input-resolutions", CORRECTED),
+    [],
   ],
   [
     "the same offer was refused as expired when it was presented again",
@@ -1528,29 +1660,17 @@ for (const [name, ends, refusals, reason] of [
     [],
   ],
   [
-    "the same offer was being presented again",
-    (h) =>
-      h.present(
-        "p1",
-        {},
-        {
-          async meanwhile() {
-            h.judged.resolve(true);
-            await h.settle();
-          },
-        },
-      ),
-    [],
-  ],
-  [
     "the line was admitted to another session",
     (h) => h.admit({ sessionId: "voice-session-2" }),
-    [],
+    ["withdrawn_by_admissions"],
   ],
   [
-    "the line was admitted again under a new lease",
-    (h) => h.admit({ epoch: 2 }),
-    [],
+    "the provider session was replaced and came back",
+    async (h) => {
+      await h.connect("connection-2");
+      await h.connect("connection-1");
+    },
+    ["withdrawn_by_provider_connected"],
   ],
 ])
   keepsSilent(
@@ -1561,8 +1681,79 @@ for (const [name, ends, refusals, reason] of [
       h.judged.resolve(true);
       await forceAnswer(h);
     },
-    { slowCheck: true, reason: reason ?? "source_error", refusals },
+    { slowCheck: true, reason: "source_error", refusals },
   );
+/** The question, one offer and its readback, with something in between. */
+const during = (prepare, present) => async (h) => {
+  await h.asked();
+  await h.played(1);
+  await h.prepare("p1", {}, { meanwhile: () => prepare?.(h) });
+  await h.present("p1", {}, { meanwhile: () => present?.(h) });
+  await h.assistant(h.readbackText());
+  await h.arm("p1");
+};
+const newLease = (h) => h.admit({ epoch: 2 });
+const pressZero = (h) => h.session("events", ZERO);
+const refusedAgain = (h) =>
+  h.tool("present_confirmation", { proposal_ref: "p1" }, undefined, {
+    outcome: "rejected",
+    errorCode: "PROPOSAL_EXPIRED",
+  });
+for (const [name, walk, refusals] of [
+  [
+    "the lease changed while the offer was being prepared",
+    during(newLease),
+    ["superseded", "other_offer_presented"],
+  ],
+  [
+    "the lease changed while the offer was being presented",
+    during(undefined, newLease),
+    ["withdrawn_by_admissions", "superseded"],
+  ],
+  [
+    "the caller pressed 0 while the offer was being prepared",
+    during(pressZero),
+    ["superseded", "other_offer_presented"],
+  ],
+  [
+    "the caller pressed 0 while the offer was being presented",
+    during(undefined, pressZero),
+    ["withdrawn_by_events", "superseded"],
+  ],
+  [
+    "the caller corrected something while the offer was being presented",
+    during(undefined, (h) => h.session("input-resolutions", CORRECTED)),
+    ["superseded"],
+  ],
+  [
+    "a newer request to present the offer was refused before the older one succeeded",
+    during(undefined, refusedAgain),
+    ["superseded"],
+  ],
+  [
+    "two requests to present the offer overlapped",
+    during(undefined, (h) => h.present("p1")),
+    ["superseded"],
+  ],
+])
+  keepsSilent(name, walk, { refusals });
+keepsSilent(
+  "only the end of speech from before the presentation, and a filler, were heard",
+  async (h) => {
+    await h.asked();
+    await h.played(1);
+    await h.prepare("p1");
+    const said = h.assistant(longReadback(h));
+    await h.until(() => h.count("speech_started") === 2);
+    h.hold();
+    await h.present("p1");
+    h.release();
+    await said;
+    await h.assistant("請稍候。");
+    await h.arm("p1");
+  },
+  { refusals: ["readback_not_heard"] },
+);
 keepsSilent(
   "the line was admitted to another session before the readback",
   async (h) => {
@@ -1574,6 +1765,7 @@ keepsSilent(
     await h.assistant(h.readbackText());
     await h.arm("p1");
   },
+  { refusals: ["withdrawn_by_admissions"] },
 );
 keepsSilent(
   "an offer that was under way came back after a transfer was asked for",
@@ -1644,6 +1836,7 @@ const play = (h, caseId, scenario, position, change = {}) => {
     h.line.source.currentPlayback(h.line.callIdHash) ?? {};
   return {
     type: "play",
+    atMs: h.clock.now(),
     case_id: caseId,
     callIdHash: h.line.callIdHash,
     sessionIdHash: hashId("session", SESSION),
@@ -1718,6 +1911,10 @@ function almost(h, scenario, position) {
     "another case": { case_id: G03 },
     "another session": { sessionIdHash: "session#another" },
     "another playback": { playbackIdHash: "playback#another" },
+    "another generation": { playbackGeneration: right.playbackGeneration + 1 },
+    "no generation": { playbackGeneration: undefined },
+    "another kind of command": { type: "say" },
+    "more than a clip": { text: "確認取消。" },
     "no clip": { media: undefined },
     "a clip of another call of the case": { media: other },
     "an answer mixed in": { media: { ...media, overlays: [answer] } },
@@ -1837,6 +2034,195 @@ for (const [name, given, run] of [
     refuses(h, [[name, play(h, B05, FREE, 1)]]);
     assert.deepEqual((await h.left()).clips, locations(SPOKEN[FREE][0]));
   });
+
+const tool =
+  (name, data = {}, reply = {}) =>
+  (h, meanwhile) =>
+    h.tool(name, {}, data, { ...reply, meanwhile });
+const session =
+  (path, body, reply = {}) =>
+  (h, meanwhile) =>
+    h.session(path, body, reply, meanwhile);
+const shows = (state) => session("", undefined, { session: state });
+const OFFER = "offer"; // It has to be prepared again.
+const READBACK = "readback"; // It is enough to present the offer again.
+/**
+ * What may end an open cancellation in the API, and how much of it. The last
+ * column is there when only the reply tells.
+ */
+const ENDINGS = [
+  ["a transfer", tool("request_handoff", TRANSFER), OFFER],
+  ["the end of a transfer", tool("cancel_handoff"), OFFER],
+  ["another kind of offer", tool("prepare_booking_change"), OFFER],
+  ["a newer offer", (h, meanwhile) => h.prepare("p", {}, { meanwhile }), OFFER],
+  [
+    "a refused newer offer",
+    tool("prepare_booking_cancellation", {}, { outcome: "failed" }),
+    OFFER,
+  ],
+  ...["confirm", "reject", "correct"].map((decision) => [
+    `a decision to ${decision} before the caller spoke`,
+    (h, meanwhile) => h.decide("p", decision, {}, { meanwhile }),
+    OFFER,
+  ]),
+  ["a tool that is not known here", tool("future_tool"), OFFER],
+  ["key 0", session("events", ZERO), OFFER],
+  [
+    "key 0 as the gateway names it",
+    session("events", { ...ZERO, eventType: "dtmf.received" }),
+    OFFER,
+  ],
+  ["another event", session("events", { eventType: "sip_bye" }), OFFER],
+  ["an event without a type", session("events", {}), OFFER],
+  ["a takeover", session("handoffs/handoff-1/pbx-takeover", {}), OFFER],
+  ["a callback", session("callbacks", {}), OFFER],
+  ["a changed contact", session("contacts", {}), OFFER],
+  ["a route that is not known here", session("future-route", {}), OFFER],
+  ["a new lease", (h, meanwhile) => h.admit({ epoch: 2 }, meanwhile), OFFER],
+  ["a correction", session("input-resolutions", CORRECTED), READBACK],
+  ["an unclear correction", session("input-resolutions", {}), READBACK],
+  ["a saved dialogue", session("dialogue-snapshot", {}), READBACK],
+  ["a settled dialogue", session("dialogue-snapshot/resolve", {}), READBACK],
+  [
+    "the same offer again",
+    (h, meanwhile) => h.present("p", {}, { meanwhile }),
+    READBACK,
+  ],
+  [
+    "a caller who waits for a person",
+    tool("get_handoff_status", { conversation_mode: "handoff_wait" }),
+    OFFER,
+    "reply",
+  ],
+  [
+    "a session of another owner",
+    tool("get_booking", {}, { errorCode: "VOICE_SESSION_NOT_OWNER" }),
+    OFFER,
+    "reply",
+  ],
+  [
+    "a request of a former owner",
+    session(
+      "recording-events",
+      {},
+      Response.json({ error: { code: "OWNER_CHANGED" } }, { status: 409 }),
+    ),
+    OFFER,
+    "reply",
+  ],
+  [
+    "a reserved seat",
+    session("pbx-handoff-reservation", {}, { reservation: { agentId: "a" } }),
+    OFFER,
+    "reply",
+  ],
+  [
+    "a transfer that goes on",
+    session("pbx-handoff-recovery", {}, { binding: { agentId: "a" } }),
+    OFFER,
+    "reply",
+  ],
+  ...[
+    [{ conversationMode: "human_active" }, OFFER],
+    [{ controlOwner: "human" }, OFFER],
+    [{ dialogState: "closed" }, OFFER],
+    [{ confirmationState: "invalidated" }, READBACK],
+    [{ confirmationState: "consumed" }, READBACK],
+  ].map(([state, left]) => [
+    `a session with ${JSON.stringify(state)}`,
+    shows(state),
+    left,
+    "reply",
+  ]),
+  [
+    "a provider session that came back",
+    async (h) => {
+      await h.connect("connection-2");
+      await h.connect("connection-1");
+    },
+    OFFER,
+  ],
+  [
+    "a lost provider session",
+    (h) => h.connect("connection-1", "provider_disconnected"),
+    OFFER,
+  ],
+];
+test("what may end an offer keeps the answer back, from the request to the reply", async (t) => {
+  const h = await call(t, B05, FREE, {
+    beforePlay: (h) => h.beforePlay?.(),
+    run: careless(),
+  });
+  await h.asked();
+  h.line.send(play(h, B05, FREE, 0));
+  await h.played(1);
+  let generation = 0;
+  let last;
+  /** Reads an offer back. Then only its answer is missing, if it is open. */
+  const readBack = async () => {
+    await h.present(last);
+    await h.assistant(h.readbackText());
+    await h.arm(last, ++generation);
+    return h.line.source.currentPlayback(h.line.callIdHash).readbackHeard;
+  };
+  const offer = async () => {
+    last = `p${generation}`;
+    await h.prepare(last);
+    return readBack();
+  };
+  for (const [name, ends, left, when] of ENDINGS) {
+    const stops = () => refuses(h, [[name, play(h, B05, FREE, 1)]]);
+    assert.equal(await offer(), true, name);
+    await ends(h, async () => {
+      if (when === undefined) stops();
+      // The API may still end an offer that was made after the request.
+      assert.equal(await offer(), true, `${name}, before its reply`);
+    });
+    stops();
+    assert.equal(await readBack(), left === READBACK, `${name}, once more`);
+  }
+  assert.deepEqual((await h.left()).clips, locations(SPOKEN[FREE][0]));
+});
+
+test("only what the contract and the API know as harmless leaves an offer open", () => {
+  // The contract lists the transfer tools together, also the one that asks.
+  const harmless = ["get_handoff_status"];
+  assert.equal(new Set(toolModes.map(([name]) => name)).size, 20);
+  for (const [name, mode] of toolModes)
+    assert.equal(
+      endedByTool(name),
+      name === "present_confirmation"
+        ? READBACK
+        : mode === "read" || harmless.includes(name)
+          ? undefined
+          : OFFER,
+      name,
+    );
+  // The requests that change something in this session, from its controllers.
+  const routes = new Set(
+    ["voice-booking.controller", "voice-callback.controller"].flatMap((name) =>
+      Array.from(
+        apiSource(name).matchAll(/@Post\("sessions\/:sessionId\/([\w-]+)/gu),
+        ([, route]) => route,
+      ),
+    ),
+  );
+  const left = (what) =>
+    [...routes].filter((route) => endedByRoute(route, {}) === what).sort();
+  assert.deepEqual(left(undefined), [
+    "confirmations",
+    "pbx-carrier-recovery",
+    "pbx-handoff-recovery",
+    "pbx-handoff-reservation",
+    "pbx-recorded-disclosure",
+    "pbx-recording-events",
+    "recording-checkpoints",
+    "recording-events",
+  ]);
+  assert.deepEqual(left(READBACK), ["dialogue-snapshot", "input-resolutions"]);
+  assert.equal(endedByReply(), undefined);
+  assert.equal(endedByReply({ data: null }), undefined);
+});
 
 test("an executor that cannot say whether it still runs gets no clip out", async (t) => {
   const h = await call(t, B05, FREE, {
@@ -1972,12 +2358,33 @@ test("a decision without the spoken answer fails, even with its receipt", async 
 
 const UNDONE = "scenario_cancellation_not_observed";
 const OTHER = "scenario_change_of_another_offer";
+const AGAIN = "scenario_repeated_change";
+const RESULT = "scenario_result_mismatch";
+/** The stored receipt that the API sends for a decision it already has. */
+const REPLAY = {
+  fee_minor: undefined,
+  fee_known: undefined,
+  idempotent_replay: true,
+};
+test("a repeated request that the API answers from its receipt changes nothing", async (t) => {
+  const h = await call(t, B05, FREE);
+  await offered(h);
+  await h.arm("p1");
+  await h.played(2);
+  await h.decide("p1", "confirm");
+  await h.decide("p1", "confirm", REPLAY);
+  assert.deepEqual(await judged(h), []);
+  // It still has to be the receipt of this cancellation.
+  await h.decide("p1", "confirm", { ...REPLAY, booking_ref: "another-order" });
+  assert.deepEqual(await judged(h), [RESULT]);
+  assert.deepEqual((await h.left()).clips, locations(...SPOKEN[FREE]));
+});
 for (const [name, decide, reasons] of [
   ["nothing was decided", () => {}, ["missing_expected_tool", UNDONE]],
   [
     "another offer was confirmed",
     (h) => h.decide("p0", "confirm"),
-    [OTHER, UNDONE],
+    [OTHER, RESULT, UNDONE],
   ],
   [
     "both offers were confirmed",
@@ -1985,17 +2392,48 @@ for (const [name, decide, reasons] of [
       await h.decide("p1", "confirm");
       await h.decide("p0", "confirm");
     },
-    [OTHER],
+    [OTHER, AGAIN, RESULT],
   ],
   [
-    "the offer was turned down",
-    (h) =>
-      h.decide("p1", "reject", {
-        operation_ref: undefined,
-        receipt_status: undefined,
-      }),
+    "the offer was confirmed twice",
+    async (h) => {
+      await h.decide("p1", "confirm");
+      await h.decide("p1", "confirm");
+    },
+    [AGAIN],
+  ],
+  [
+    "two operations have a receipt for the one offer",
+    async (h) => {
+      await h.decide("p1", "confirm");
+      await h.decide("p1", "confirm", { operation_ref: "operation-p0" });
+    },
+    [OTHER, AGAIN, RESULT],
+  ],
+  [
+    "only the stored receipt of an earlier decision was sent",
+    (h) => h.decide("p1", "confirm", REPLAY),
     [UNDONE],
   ],
+  [
+    "the API carried out another operation",
+    (h) => h.decide("p1", "confirm", { operation_ref: "operation-p0" }),
+    [OTHER, RESULT, UNDONE],
+  ],
+  ...Object.entries({
+    "cancelled another order": { booking_ref: "another-order" },
+    "does not say which order": { booking_ref: undefined },
+    "charged another fee": { fee_minor: 100 },
+    "does not know the fee": { fee_minor: null, fee_known: false },
+    "names no fee": { fee_minor: undefined, fee_known: undefined },
+    "did something else": { effect: "create_booking" },
+    "did not cancel the order": { status: "active" },
+  }).map(([what, reply]) => [
+    `the API ${what}`,
+    (h) => h.decide("p1", "confirm", reply),
+    [RESULT, UNDONE],
+  ]),
+  ["the offer was turned down", (h) => h.decide("p1", "reject"), [UNDONE]],
   [
     "the cancellation is still under way",
     (h) => h.decide("p1", "confirm", { receipt_status: "pending" }),
@@ -2015,106 +2453,158 @@ for (const [name, decide, reasons] of [
 test("the check after the call names what a scenario did not show", () => {
   const callIdHash = "call-a";
   const sessionIdHash = "session-a";
-  const bound = { proposalIdHash: "offer", proposalVersion: 1 };
-  const readback = { playbackIdHash: "readback", playbackGeneration: 1 };
-  const offer = {
-    type: "proposal_presented",
-    callIdHash,
-    atMs: 30,
+  const bound = {
+    proposalIdHash: "offer",
+    proposalVersion: 1,
+    operationIdHash: "operation",
+  };
+  const readback = { playbackIdHash: "readback", playbackGeneration: 2 };
+  const on = (type, atMs, fields) => ({ type, callIdHash, atMs, ...fields });
+  const connected = [
+    on("sip_invite", 1),
+    on("sip_answer", 2, { status: 200 }),
+    on("bridge_join", 3, { bridgeIdHash: "bridge" }),
+    on("rtp_first_frame", 4, { direction: "pbx_to_ua_rtp" }),
+    on("session_ready", 5, { sessionIdHash }),
+  ];
+  const runs = (name, atMs, change) =>
+    on("tool_call_started", atMs, {
+      name,
+      toolCallIdHash: `${name} at ${atMs}`,
+      ...change,
+    });
+  const prepares = runs("prepare_booking_cancellation", 19);
+  const quote = {
+    ...bound,
+    bookingIdHash: "order",
+    feeMinor: 0,
+    currency: "TWD",
+  };
+  delete quote.proposalVersion;
+  const fee = (change, event) =>
+    on("tool_call_completed", 20, {
+      name: prepares.name,
+      toolCallIdHash: prepares.toolCallIdHash,
+      outcome: "succeeded",
+      cancellationQuote: { ...quote, ...change },
+      ...event,
+    });
+  const offer = on("proposal_presented", 30, {
     effect: "cancel_booking",
     feeMinor: 0,
-    ...bound,
+    proposalIdHash: "offer",
+    proposalVersion: 1,
     ...readback,
-  };
-  const fee = (feeMinor, change) => ({
-    type: "tool_call_completed",
-    callIdHash,
-    atMs: 20,
-    cancellationQuote: { proposalIdHash: "offer", feeMinor },
-    ...change,
+    expiresMs: 60,
   });
   const { media_plan: media } = compileCase(B05, realIndex, { scenario: FREE });
   const { media_plan: late } = compileCase(B05, realIndex, { scenario: LATE });
-  const clip = (atMs, playbackIdHash, change) => ({
+  const clip = (atMs, position, change) => ({
     type: "play",
     callIdHash,
     sessionIdHash,
     atMs,
-    playbackIdHash,
-    media: media[playbackIdHash === "readback" ? 1 : 0],
+    ...(position
+      ? readback
+      : { playbackIdHash: "greeting", playbackGeneration: 1 }),
+    media: media[position],
     ...change,
   });
   // Read a moment after the caller process saw the end of the clip.
-  const spoken = (startedAtMs, sourceAtMs, { transcoded_sha256 }, change) => ({
-    type: "caller_clip_played",
-    callIdHash,
-    atMs: sourceAtMs + 2,
-    sourceAtMs,
-    startedAtMs,
-    clipSha256: transcoded_sha256,
-    ...change,
-  });
-  const question = spoken(11, 18, media[0]);
+  const spoken = (startedAtMs, sourceAtMs, { transcoded_sha256 }, change) =>
+    on("caller_clip_played", sourceAtMs + 2, {
+      sourceAtMs,
+      startedAtMs,
+      clipSha256: transcoded_sha256,
+      ...change,
+    });
+  const question = spoken(11, 16, media[0]);
   const answer = spoken(41, 45, media[1]);
-  const asks = (change) => ({
-    type: "tool_call_started",
-    callIdHash,
-    atMs: 46,
-    confirmationDecision: "confirm",
-    proposalIdHash: "offer",
-    workerSessionIdHash: sessionIdHash,
-    ...change,
-  });
-  const decided = (change) => ({
-    type: "confirmation_decided",
-    callIdHash,
-    atMs: 48,
-    decision: "confirm",
-    ...bound,
-    ...readback,
-    workerSessionIdHash: sessionIdHash,
-    ...change,
-  });
-  const receipt = (change) => ({
-    type: "receipt_committed",
-    callIdHash,
-    atMs: 50,
-    ...bound,
-    ...change,
-  });
+  const asks = (change) =>
+    on("tool_call_started", 48, {
+      name: "respond_to_confirmation",
+      toolCallIdHash: "decision",
+      confirmationDecision: "confirm",
+      proposalIdHash: "offer",
+      workerSessionIdHash: sessionIdHash,
+      ...change,
+    });
+  const decided = (change) =>
+    on("confirmation_decided", 49, {
+      decision: "confirm",
+      proposalIdHash: "offer",
+      proposalVersion: 1,
+      ...readback,
+      workerSessionIdHash: sessionIdHash,
+      ...change,
+    });
+  const receipt = (change) =>
+    on("receipt_committed", 50, {
+      ...bound,
+      receiptIdHash: "receipt",
+      ...change,
+    });
+  const carriedOut = {
+    effect: "cancel_booking",
+    status: "cancelled",
+    operationIdHash: "operation",
+    bookingIdHash: "order",
+    feeMinor: 0,
+  };
+  const done = (change, event) =>
+    on("tool_call_completed", 50, {
+      name: "respond_to_confirmation",
+      toolCallIdHash: "decision",
+      outcome: "committed",
+      confirmedResult: { ...carriedOut, ...change },
+      ...event,
+    });
   const good = {
     scenario: FREE,
-    commands: [clip(10, "greeting"), clip(40, "readback")],
-    offers: [offer],
-    events: [question, fee(0), offer, answer, asks(), decided(), receipt()],
+    reason: "steps_complete",
+    commands: [clip(10, 0), clip(40, 1)],
+    released: offer,
+    events: [
+      ...connected,
+      question,
+      prepares,
+      fee(),
+      offer,
+      answer,
+      asks(),
+      decided(),
+      receipt(),
+      done(),
+    ],
   };
-  const reasonsOf = ({ scenario, commands, offers, events }) =>
+  const reasonsOf = ({ scenario, reason, commands, released, events }) =>
     verifyScenarioRun({
       caseId: B05,
       callIdHash,
       events,
-      executionResult: {
+      scenarioRun: {
         scenario,
+        reason,
+        gaps: [],
         commands,
         state: {
-          atMs: 60,
-          calls: {},
-          handoffs: {},
-          waits: offers.map((lastObserved) => ({
-            status: "observed",
-            target: { type: "proposal_presented" },
-            lastObserved,
-          })),
+          waits: [
+            {
+              status: "observed",
+              target: { type: "proposal_presented" },
+              lastObserved: released,
+            },
+          ],
         },
       },
     }).scenario.reasons;
   /** The good call with one of its events replaced, or left out. */
   const events = (event, ...changed) => {
-    const at = good.events.findIndex(({ type }) => type === event.type);
-    const found = good.events.indexOf(event);
-    return {
-      events: good.events.toSpliced(found < 0 ? at : found, 1, ...changed),
-    };
+    const at = good.events.findIndex((known) =>
+      isDeepStrictEqual(known, event),
+    );
+    assert.ok(at >= 0);
+    return { events: good.events.toSpliced(at, 1, ...changed) };
   };
   const command = (position, change) => ({
     commands: good.commands.with(position, {
@@ -2122,53 +2612,74 @@ test("the check after the call names what a scenario did not show", () => {
       ...change,
     }),
   });
+  /** The offer, both where the run saw it and in the recording. */
+  const presented = (change) => {
+    const released = { ...offer, ...change };
+    return { ...events(offer, released), released };
+  };
   const EARLY = "scenario_change_without_answer";
   const UNREAD = "scenario_answer_without_readback";
   const SILENT = "scenario_clip_not_played";
+  const NO_FEE = "scenario_fee_not_observed";
+  const after = (event, change) => events(event, event, change);
   for (const [change, ...expected] of [
     [{}],
+    // ---- the run
+    [{ reason: "call_ended" }, "scenario_not_completed"],
+    [{ reason: undefined }, "scenario_not_completed"],
     // ---- the fee
-    [events(fee(0)), "scenario_fee_not_observed", UNREAD],
-    [events(fee(0), fee(null)), "scenario_fee_not_observed", UNREAD],
+    [events(fee()), NO_FEE, UNREAD, OTHER, RESULT, UNDONE],
+    [events(fee(), fee({ feeMinor: null })), NO_FEE, UNREAD, RESULT, UNDONE],
     // Every quote counts, so a second one cannot be hidden behind the first.
-    [events(fee(0), fee(0), fee(50)), "scenario_fee_mismatch"],
-    [events(fee(0), fee(0, { atMs: 31 })), UNREAD],
-    [events(fee(0), fee(0, { atMs: 17 })), UNREAD],
+    [events(fee(), fee(), fee({ feeMinor: 50 })), "scenario_fee_mismatch"],
+    // The timeline did not take this one: the tool was never started.
+    [events(prepares), NO_FEE, UNREAD, OTHER, RESULT, UNDONE],
+    [events(fee(), fee({ proposalIdHash: "p0" })), UNREAD],
+    [events(fee(), fee({ operationIdHash: "another" })), OTHER, RESULT, UNDONE],
+    [events(fee(), fee({ bookingIdHash: "another" })), RESULT, UNDONE],
     [
-      events(
-        fee(0),
-        fee(0, { cancellationQuote: { proposalIdHash: "p0", feeMinor: 0 } }),
-      ),
+      { events: events(fee()).events.toSpliced(8, 0, fee({}, { atMs: 31 })) },
       UNREAD,
+      OTHER,
+      RESULT,
+      UNDONE,
     ],
     // ---- the offer that was answered
+    [presented({ effect: "create_booking" }), UNREAD],
+    [presented({ feeMinor: null }), UNREAD],
+    [presented({ playbackIdHash: "greeting" }), UNREAD, OTHER, UNDONE],
+    [presented({ playbackGeneration: 1 }), UNREAD, OTHER, UNDONE],
     ...[
-      [{ effect: "create_booking" }],
-      [{ feeMinor: null }],
-      [{ atMs: 41 }],
-      [{ callIdHash: "call-b" }],
-      [{ playbackIdHash: "greeting" }, OTHER, UNDONE],
-    ].map(([field, ...more]) => [
-      { offers: [{ ...offer, ...field }] },
-      UNREAD,
-      ...more,
-    ]),
-    [{ offers: [] }, UNREAD, OTHER, UNDONE],
+      events(offer),
+      events(offer, { ...offer, callIdHash: "call-b" }),
+      events(offer, { ...offer, expiresMs: 29 }),
+      // The recording has another offer than the one that released the answer.
+      { released: { ...offer, expiresMs: 61 } },
+      { released: undefined },
+    ].map((change) => [change, UNREAD, OTHER, RESULT, UNDONE]),
+    // ---- what the assistant did between the offer and the answer
+    [after(fee(), runs("prepare_booking", 22)), UNREAD],
+    [after(offer, runs("prepare_booking", 32)), UNREAD],
+    [after(offer, runs("request_handoff", 32)), UNREAD],
+    [after(offer, runs("present_confirmation", 32)), UNREAD],
+    [after(fee(), runs("present_confirmation", 22))],
+    [after(offer, runs("get_booking", 32))],
+    // After the answer has begun it is not the caller's offer that changes.
+    [after(offer, runs("request_handoff", 40))],
     // ---- the clips
     [events(answer), SILENT, EARLY],
-    [events(question), SILENT, EARLY, UNREAD],
+    [events(question), SILENT, NO_FEE, EARLY, UNREAD, OTHER, RESULT, UNDONE],
     [{ ...events(answer), commands: good.commands.slice(0, 1) }, SILENT, EARLY],
     [events(answer, spoken(39, 45, media[1])), SILENT, EARLY],
     [events(answer, spoken(41, 45, late[1])), SILENT, EARLY],
     [events(answer, { ...answer, callIdHash: "call-b" }), SILENT, EARLY],
+    // Seen, but too late for the timeline to be the caller's answer.
+    [events(answer, { ...answer, atMs: 29 }), SILENT, EARLY],
     [
-      events(answer, answer, spoken(51, 55, media[1])),
+      events(done(), done(), spoken(51, 55, media[1])),
       "scenario_repeated_clip",
     ],
-    [
-      { commands: [...good.commands, clip(45, "readback")] },
-      "scenario_repeated_clip",
-    ],
+    [{ commands: [...good.commands, clip(45, 1)] }, "scenario_repeated_clip"],
     [command(0, { callIdHash: "call-b" }), "scenario_other_clip"],
     [
       {
@@ -2181,35 +2692,73 @@ test("the check after the call names what a scenario did not show", () => {
       command(1, { media: { ...media[1], overlays: [late[1]] } }),
       "scenario_other_clip",
     ],
+    [command(1, { playbackIdHash: "greeting" }), UNREAD],
+    [command(1, { playbackGeneration: 1 }), UNREAD],
     // ---- the decision
-    ...[asks, decided, receipt].map((make) => [
-      events(make(), make({ atMs: 44 })),
+    [
+      events(answer, asks({ atMs: 44, toolCallIdHash: "early" }), answer),
       EARLY,
-    ]),
+    ],
+    [events(answer, decided({ atMs: 44 }), answer), EARLY, AGAIN],
+    [events(answer, receipt({ atMs: 44 }), answer), EARLY, AGAIN],
     [events(asks(), asks({ proposalIdHash: "p0" })), OTHER],
     [events(asks(), asks({ proposalIdHash: undefined })), OTHER],
     ...[asks, decided].map((make) => [
       events(make(), make({ workerSessionIdHash: "session-b" })),
       OTHER,
+      ...(make === decided ? [UNDONE] : []),
     ]),
     ...Object.entries({
       proposalIdHash: "p0",
       proposalVersion: 2,
       playbackIdHash: "greeting",
-      playbackGeneration: 2,
-    }).flatMap(([key, value]) => [
-      [events(decided(), decided({ [key]: value })), OTHER, UNDONE],
-      ...(key in bound
-        ? [[events(receipt(), receipt({ [key]: value })), OTHER, UNDONE]]
-        : []),
+      playbackGeneration: 1,
+    }).map(([key, value]) => [
+      events(decided(), decided({ [key]: value })),
+      OTHER,
+      UNDONE,
     ]),
-    [events(receipt(), receipt({ proposalIdHash: undefined })), OTHER, UNDONE],
+    ...Object.entries({
+      proposalIdHash: "p0",
+      proposalVersion: 2,
+      operationIdHash: "another",
+    }).flatMap(([key, value]) =>
+      [value, undefined].map((other) => [
+        events(receipt(), receipt({ [key]: other })),
+        OTHER,
+        UNDONE,
+      ]),
+    ),
     [events(decided()), UNDONE],
     [events(decided(), decided({ decision: "reject" })), UNDONE],
+    // The offer had run out, so the timeline did not take the decision.
+    [presented({ expiresMs: 49 }), UNDONE],
     [events(receipt()), UNDONE],
     // Another call's receipt says nothing about this one.
     [events(receipt(), receipt({ callIdHash: "call-b" })), UNDONE],
     [events(receipt(), receipt(), receipt({ callIdHash: "call-b" }))],
+    // The timeline takes only the first of these. Both were seen.
+    [events(decided(), decided(), decided()), AGAIN],
+    [events(receipt(), receipt(), receipt()), AGAIN],
+    [
+      events(receipt(), receipt(), receipt({ operationIdHash: "another" })),
+      OTHER,
+      AGAIN,
+    ],
+    // ---- what the API carried out
+    [events(done()), UNDONE],
+    [events(done(), done({}, { confirmedResult: undefined })), UNDONE],
+    [events(done(), done({}, { outcome: "succeeded" })), UNDONE],
+    [events(done(), done({}, { toolCallIdHash: "unknown" })), UNDONE],
+    ...Object.keys(carriedOut).flatMap((key) =>
+      ["another", undefined].map((value) => [
+        events(done(), done({ [key]: value })),
+        RESULT,
+        UNDONE,
+      ]),
+    ),
+    // One wrong reply is enough, also next to the right one.
+    [events(done(), done(), done({ bookingIdHash: "another" })), RESULT],
     [{ scenario: "another" }, "unknown_scenario"],
   ])
     assert.deepEqual(
@@ -2220,14 +2769,72 @@ test("the check after the call names what a scenario did not show", () => {
   assert.equal(detectForbiddenInjections({ events: good.events }).ok, true);
 });
 
-test("the stand-in offer has the keys that the formal API sends", () => {
-  const source = readFileSync(
-    new URL(
-      "../../../../apps/api/src/modules/voice-booking/voice-domain-tool-ports.ts",
-      import.meta.url,
+test("a G03 run cannot call itself complete while nobody saw its events", () => {
+  const callIdHash = "call-a";
+  const { media_plan } = compileCase(G03, realIndex, { scenario: REAR });
+  const tools = ["resolve_location", "prepare_booking", "present_confirmation"];
+  const connected = [
+    ["sip_invite"],
+    ["sip_answer", { status: 200 }],
+    ["bridge_join", { bridgeIdHash: "bridge" }],
+    ["rtp_first_frame", { direction: "pbx_to_ua_rtp" }],
+    ["session_ready", { sessionIdHash: "session-a" }],
+    [
+      "caller_clip_played",
+      {
+        clipSha256: media_plan[0].transcoded_sha256,
+        startedAtMs: 6,
+        sourceAtMs: 6,
+      },
+    ],
+    ...tools.flatMap((name) =>
+      ["tool_call_started", "tool_call_completed"].map((type) => [
+        type,
+        { name, toolCallIdHash: name, outcome: "succeeded" },
+      ]),
     ),
-    "utf8",
-  );
+  ].map(([type, fields], atMs) => ({ type, callIdHash, atMs, ...fields }));
+  const check = (events) =>
+    verifyScenarioRun({
+      caseId: G03,
+      callIdHash,
+      events,
+      scenarioRun: {
+        scenario: REAR,
+        reason: "steps_complete",
+        gaps: [],
+        commands: [{ type: "play", atMs: 5, callIdHash, media: media_plan[0] }],
+      },
+    });
+  const seen = (...refs) => [
+    ...connected,
+    ...refs.map((eventRef, i) => ({
+      type: "tool_call_started",
+      callIdHash,
+      atMs: 20 + i,
+      name: "resolve_location",
+      toolCallIdHash: eventRef,
+      eventRef,
+    })),
+  ];
+  const [refine, stale] = ["evt_g03_refine", "evt_g03_stale"];
+  for (const [events, ...gaps] of [
+    [connected, [2, refine], [3, stale]],
+    [seen(refine), [3, stale]],
+    [seen(stale), [2, refine]],
+  ]) {
+    const { status, scenario } = check(events);
+    assert.equal(status, "fail");
+    assert.deepEqual(scenario, {
+      scenario: REAR,
+      reasons: ["scenario_not_completed"],
+      gaps: gaps.map(([step, event_ref]) => ({ step, event_ref })),
+    });
+  }
+  assert.deepEqual(check(seen(refine, stale)).scenario.reasons, []);
+});
+
+test("the stand-in replies have the keys that the formal API sends", () => {
   const keys = [
     "task_ref",
     "operation_ref",
@@ -2244,13 +2851,51 @@ test("the stand-in offer has the keys that the formal API sends", () => {
   // The other one belongs to cancelling an order to book it again.
   assert.deepEqual(
     Array.from(
-      source.matchAll(
+      toolPorts.matchAll(
         /return this\.ok\(\s*"prepare_booking_cancellation",\s*\{([^}]*)\}/gu,
       ),
       ([, reply]) =>
         Array.from(reply.matchAll(/^\s*(\w+):/gmu), ([, key]) => key),
     ),
     [keys.toSpliced(9, 0, "replacement_proposal_ref"), keys],
+  );
+  // The reply to a confirmed cancellation names what was carried out.
+  const carriedOut = cut(
+    toolPorts,
+    /^ {8}data: \{\s*effect: "cancel_booking",[^]*?^ {8}\},$/mu,
+  );
+  assert.deepEqual(
+    Array.from(carriedOut.matchAll(/^ {10}(\w+):/gmu), ([, key]) => key),
+    [
+      "effect",
+      "booking_ref",
+      "operation_ref",
+      "status",
+      "fee_minor",
+      "fee_known",
+      "receipt_status",
+    ],
+  );
+  // The reply to a repeated one comes from its receipt, which has no fee.
+  assert.deepEqual(
+    storedReceipt(
+      { effect: "cancel_booking" },
+      {
+        state: "succeeded",
+        operationRef: "operation-p1",
+        taskRef: "task-p1",
+        resourceRef: ORDER,
+      },
+    ),
+    {
+      effect: "cancel_booking",
+      operation_ref: "operation-p1",
+      task_ref: "task-p1",
+      booking_ref: ORDER,
+      status: "cancelled",
+      receipt_status: "succeeded",
+      idempotent_replay: true,
+    },
   );
   // Every readback above was made by that source. These are its own sentences.
   assert.deepEqual(

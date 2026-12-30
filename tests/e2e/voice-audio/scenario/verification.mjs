@@ -2,7 +2,7 @@ import { REJECTIONS, createTimelineState, runTimeline } from "./timeline.mjs";
 import { executeCase } from "./execution.mjs";
 import {
   SCENARIO_REASONS,
-  scenarioReasons,
+  scenarioFindings,
   scenariosOf,
 } from "./scenario-segments.mjs";
 import { fixtureFor } from "../evidence/format.mjs";
@@ -3934,20 +3934,23 @@ function checkCleanTeardown(state, callIdHash) {
 /** Null for a case that is one call. Otherwise the run has to name its call. */
 function checkScenario({ row, run, callIdHash, events }) {
   if (!row || !scenariosOf(row)) return null;
-  const { scenario = null, commands = [], state } = run ?? {};
+  const { scenario = null } = run ?? {};
+  if (scenario === null)
+    return { scenario, reasons: [SCENARIO_REASONS.REQUIRED], gaps: [] };
+  // Judged on what was recorded alone. What the run itself took of it ends
+  // with the last clip, before the caller's decision.
+  const { acceptedEvents } = resolveTimeline({ events, callIdHash });
   return {
     scenario,
-    reasons:
-      scenario === null
-        ? [SCENARIO_REASONS.REQUIRED]
-        : scenarioReasons({
-            row,
-            scenario,
-            callIdHash,
-            commands,
-            waits: state?.waits ?? [],
-            events: events ?? [],
-          }),
+    ...scenarioFindings({
+      row,
+      callIdHash,
+      run,
+      recorded: (events ?? []).filter(
+        (event) => event?.callIdHash === callIdHash,
+      ),
+      accepted: acceptedEvents,
+    }),
   };
 }
 

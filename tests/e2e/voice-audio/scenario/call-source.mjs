@@ -3,6 +3,9 @@ import { isDeepStrictEqual } from "node:util";
 import { eventTypes } from "./execution.mjs";
 import {
   CLIP_PLAYED,
+  endedByReply,
+  endedByRoute,
+  endedByTool,
   measuredFee,
   readbackRefusal,
 } from "./scenario-segments.mjs";
@@ -222,9 +225,7 @@ export function createCallSource({
   let providerSessionIdHash;
   const wireCalls = new Map();
   const admissions = new Map();
-  const sessionId = () => admissions.get(callerChannelId)?.id;
-  /** The session and its lease. A new one of either has no offer of the old. */
-  const sessionLease = () => admissions.get(callerChannelId)?.lease;
+  const sessionId = () => admissions.get(callerChannelId);
   const sessionIdHash = () => hashId("session", sessionId());
   function readyWhenBound() {
     if (sessionId() && providerSessionIdHash)
@@ -269,18 +270,51 @@ export function createCallSource({
   // ---- a call that asks for a cancellation fee ----------------------------
 
   // The one offer the caller may answer: prepared in this session after the
-  // question was heard, for this call's order. Another request to prepare, a
-  // decision before the answer and a transfer each end it for good.
+  // question was heard, for this call's order. `quoteRequest` and
+  // `presentRequest` are the latest requests for it that have no reply yet.
   let quote;
   let quoteRequest;
+  let presentRequest;
   let clipsSent = 0;
   const quoteRefusals = [];
 
+  /** The readback counts no more. Only a new one can ask for the answer. */
+  function withdrawReadback() {
+    confirmation = null;
+    presentRequest = undefined;
+  }
+  /** The whole offer counts no more, and what it was is never restored. */
   function withdrawQuote(name) {
     if (quote) quoteRefusals.push(`withdrawn_by_${name}`);
-    quote = undefined;
     // A reply that is still under way comes too late as well.
+    quote = undefined;
     quoteRequest = undefined;
+    withdrawReadback();
+  }
+  function withdraw(what, name) {
+    if (what === "offer") withdrawQuote(name);
+    if (what === "readback") withdrawReadback();
+  }
+
+  /**
+   * Ends what this request may end in the API. That happens somewhere between
+   * the request and its reply, so both of them count. The latest request for
+   * an offer or for its readback is the exception: nothing came in between.
+   */
+  function endOffer(exchange) {
+    if ([quoteRequest, presentRequest].includes(exchange)) return;
+    const { scope, id, rest, body, ours, read } = exchange;
+    if (scope === "pbx" && id === "admissions") {
+      if (body?.providerCallId === callerChannelId) withdrawQuote(id);
+    } else if (ours && !read) {
+      const [resource] = rest;
+      const name = body?.toolCall?.name;
+      if (resource !== "tool-executions")
+        withdraw(endedByRoute(resource, body), resource);
+      // Once the caller has answered, a decision is theirs.
+      else if (name !== "respond_to_confirmation" || clipsSent < clips.length)
+        withdraw(endedByTool(name), name);
+    }
   }
 
   function quoteRefusal(exchange, result, succeeded) {
@@ -294,6 +328,7 @@ export function createCallSource({
       // Cancelling to book again reads back more than this caller asked for.
       data.replacement_proposal_ref !== undefined ||
       !present(data.proposal_ref) ||
+      !present(data.operation_ref) ||
       !present(data.policy_note)
     )
       return "unexpected_reply";
@@ -308,20 +343,16 @@ export function createCallSource({
   }
 
   // Everything the answer needs, read again whenever it is about to be used.
+  // Whatever ended the offer or its readback has also cleared `confirmation`.
   function mayAnswer() {
     const item = confirmation;
     return (
-      item !== null &&
-      item.quote !== undefined &&
-      item.quote === quote &&
-      item.quote.connection === providerSessionIdHash &&
-      item.quote.lease === sessionLease() &&
+      item?.quote !== undefined &&
       item.quote.feeMinor !== null &&
       item.accepted &&
       item.heardInFull === true &&
       item.playbackGeneration === generation &&
       live?.bound === item &&
-      live.startedAtMs >= item.presentedAtMs &&
       clock.now() < item.expiresMs
     );
   }
@@ -357,12 +388,17 @@ export function createCallSource({
     return (
       step !== undefined &&
       observer?.running?.() === true &&
-      command.callIdHash === callIdHash &&
-      command.case_id === caseId &&
-      command.sessionIdHash === sessionIdHash() &&
-      isDeepStrictEqual(command.media, step.media) &&
       live?.turnId === step.turn_id &&
-      command.playbackIdHash === snapshot?.playbackIdHash &&
+      isDeepStrictEqual(command, {
+        type: "play",
+        case_id: caseId,
+        atMs: command.atMs,
+        callIdHash,
+        sessionIdHash: sessionIdHash(),
+        playbackGeneration: snapshot?.playbackGeneration,
+        playbackIdHash: snapshot?.playbackIdHash,
+        media: step.media,
+      }) &&
       (step.release === null || mayAnswer())
     );
   }
@@ -385,6 +421,9 @@ export function createCallSource({
     // Speech that ended before the presentation cannot have been its readback.
     if (live?.phase !== "playing" || live.bound) return;
     if (!confirmation || confirmation.armed) return;
+    // Neither can speech that was already going on, whatever it still says.
+    if (scenario !== undefined && live.startedAtMs < confirmation.presentedAtMs)
+      return;
     live.bound = confirmation;
     choose(confirmation.turnId, "formal_readback");
     const offset = refs.offsets.get(confirmation.turnId);
@@ -538,8 +577,17 @@ export function createCallSource({
   /** One NativeProviderObservation. It names no call, so run one per Worker. */
   function observeProvider({ event_type: type, ...observation }) {
     provider = observation.provider;
+    const { connection_sha256: connection } = observation;
+    // No offer survives its connection, also when that one comes back.
+    if (
+      scenario !== undefined &&
+      (type === "provider_disconnected"
+        ? connection === providerSessionIdHash
+        : type === "provider_connected" && connection !== providerSessionIdHash)
+    )
+      withdrawQuote(type);
     if (type === "provider_connected") {
-      providerSessionIdHash = observation.connection_sha256;
+      providerSessionIdHash = connection;
       readyWhenBound();
     } else if (type === "arguments_complete") {
       wireCalls.set(observation.call_id_sha256, observation);
@@ -695,19 +743,8 @@ export function createCallSource({
         exchange.heard = heardProposal();
     }
     if (scenario !== undefined) {
-      const prepares = name.startsWith("prepare_");
-      // The API ends an open confirmation together with these, and may have
-      // done so before it replies. A decision that comes before the caller's
-      // answer is not the caller's.
-      if (
-        prepares ||
-        name === "request_handoff" ||
-        (name === "respond_to_confirmation" && clipsSent < clips.length)
-      )
-        withdrawQuote(name);
-      // Only a new readback counts from here on, also if this one is refused.
-      if (name === "present_confirmation") confirmation = null;
-      if (prepares) {
+      if (name === "present_confirmation") presentRequest = exchange;
+      if (name === "prepare_booking_cancellation") {
         quoteRequest = exchange;
         exchange.asked = played.some(
           ({ sha256 }) => sha256 === clips[0]?.media.transcoded_sha256,
@@ -730,12 +767,6 @@ export function createCallSource({
     const outcome = toolOutcome(name, status, result);
     const data = result?.data ?? {};
     const succeeded = ["succeeded", "committed", "replayed"].includes(outcome);
-    // While a person is being called, the API confirms no cancellation.
-    if (
-      scenario !== undefined &&
-      ![undefined, "active"].includes(data.conversation_mode)
-    )
-      withdrawQuote(name);
     const operationIdHash =
       present(data.operation_ref) &&
       !["prepare_booking", "get_operation_status"].includes(name) &&
@@ -771,21 +802,22 @@ export function createCallSource({
       };
     if (scenario !== undefined && name === "prepare_booking_cancellation") {
       const refusal = quoteRefusal(exchange, result, succeeded);
+      if (quoteRequest === exchange) quoteRequest = undefined;
       if (refusal) quoteRefusals.push(refusal);
       else {
         quote = {
           proposalRef: data.proposal_ref,
+          operationRef: data.operation_ref,
           readback: data.authoritative_readback,
           // Null while the fee is unknown. It is never filled in here.
           feeMinor: measuredFee(data),
           currency: data.currency,
           expiresAt: Date.parse(data.expires_at),
-          connection: providerSessionIdHash,
-          lease: sessionLease(),
         };
         extra = {
           cancellationQuote: {
             proposalIdHash: hashId("proposal", quote.proposalRef),
+            operationIdHash: hashId("operation", quote.operationRef),
             bookingIdHash: hashId("booking", data.booking_ref),
             feeMinor: quote.feeMinor,
             currency: quote.currency,
@@ -793,8 +825,13 @@ export function createCallSource({
         };
       }
     }
+    // Which of two overlapping requests the API took last is not known, so an
+    // overtaken one neither counts nor leaves the other one in place.
+    const overtaken = scenario !== undefined && presentRequest !== exchange;
+    if (presentRequest === exchange) presentRequest = undefined;
     if (name === "present_confirmation" && succeeded) {
       const offered =
+        !overtaken &&
         quote !== undefined &&
         currentWire(exchange) &&
         result.tool === name &&
@@ -804,8 +841,9 @@ export function createCallSource({
         data.authoritative_readback === quote.readback
           ? quote
           : undefined;
-      if (answer && !offered) quoteRefusals.push("other_offer_presented");
-      confirmation = {
+      if (answer && !offered)
+        quoteRefusals.push(overtaken ? "superseded" : "other_offer_presented");
+      const item = {
         quote: offered,
         audio: [],
         booking:
@@ -839,15 +877,21 @@ export function createCallSource({
         armed: false,
         accepted: false,
       };
-      confirmations.set(data.confirmation_id, confirmation);
-      const { proposalIdHash, proposalVersion, playbackIdHash } = confirmation;
+      confirmations.set(data.confirmation_id, item);
+      if (!overtaken) confirmation = item;
+      const { proposalIdHash, proposalVersion, playbackIdHash } = item;
       extra = {
         presentedProposal: { proposalIdHash, proposalVersion, playbackIdHash },
       };
     }
     if (name === "respond_to_confirmation") {
+      // The request names a proposal. What was carried out is in the reply.
       const answered = [...confirmations.values()].findLast(
-        (item) => item.proposalRef === proposalRef,
+        (item) =>
+          item.proposalRef === proposalRef &&
+          (decision !== "confirm" ||
+            item.quote === undefined ||
+            item.quote.operationRef === data.operation_ref),
       );
       const decided =
         ["confirm", "reject", "correct"].includes(decision) &&
@@ -866,6 +910,19 @@ export function createCallSource({
       if (decided && decision === "confirm" && operationIdHash)
         confirmedOperations.set(data.operation_ref, answered);
       extra = { confirmationDecision: decision };
+      if (scenario !== undefined && decision === "confirm" && succeeded)
+        extra.confirmedResult = {
+          effect: data.effect,
+          status: data.status,
+          ...(present(data.operation_ref) && {
+            operationIdHash: hashId("operation", data.operation_ref),
+          }),
+          ...(present(data.booking_ref) && {
+            bookingIdHash: hashId("booking", data.booking_ref),
+          }),
+          // Left out when the reply names no fee, null when it is not known.
+          ...("fee_minor" in data && { feeMinor: measuredFee(data) }),
+        };
       if (
         caseId === "VA-R09" &&
         applied &&
@@ -960,11 +1017,10 @@ export function createCallSource({
       expiresMs: item.expiresMs,
       presentRequestIdHash: item.presentRequestIdHash,
       ...(item === confirmation &&
-        item.quote &&
-        item.quote === quote && {
+        item.quote && {
           effect: "cancel_booking",
-          feeMinor: quote.feeMinor,
-          currency: quote.currency,
+          feeMinor: item.quote.feeMinor,
+          currency: item.quote.currency,
         }),
     });
     item.accepted = verdict === true;
@@ -974,9 +1030,6 @@ export function createCallSource({
   // The API responses carry neither the queue nor the ring limit. Both must
   // come from the pinned setup. They are never guessed.
   function handoffReserved({ reservation } = {}) {
-    // However the transfer was asked for, a person is taking the call now.
-    if (scenario !== undefined && reservation)
-      withdrawQuote("handoff_reservation");
     if (!reservation || reservation.handoff_id !== requestedHandoffId) return;
     const {
       handoff_id: handoffId,
@@ -1052,38 +1105,47 @@ export function createCallSource({
 
   function describe(url, init) {
     const [, route] = VOICE_API.exec(new URL(String(url)).pathname) ?? [];
-    if (!route || init.method !== "POST") return null;
+    const read = (init.method ?? "GET") === "GET";
+    // Reading the session can show that an offer has ended.
+    if (!route || !(init.method === "POST" || (read && scenario !== undefined)))
+      return null;
     const [scope, id, ...rest] = route.split("/").map(decodeURIComponent);
     return {
       scope,
       id,
       rest,
+      read,
       body: parseBody(init.body),
       requestId: new Headers(init.headers).get("x-request-id"),
     };
   }
 
   function requested(exchange) {
-    const { scope, id, rest } = exchange;
-    if (scope !== "sessions") return;
-    exchange.ours = id === sessionId();
+    const { scope, id, rest, read } = exchange;
+    exchange.ours = scope === "sessions" && id === sessionId();
+    if (scenario !== undefined) endOffer(exchange);
+    if (scope !== "sessions" || read) return;
     if (!exchange.ours) foreign.voiceApi++;
     else if (rest[0] === "tool-executions") toolStarted(exchange);
   }
 
   async function responded(exchange, status, envelope) {
-    const { scope, id, rest, body, ours } = exchange;
+    const { scope, id, rest, body, ours, read } = exchange;
     const result = envelope?.data;
+    if (scenario !== undefined) endOffer(exchange);
     if (scope === "pbx" && id === "admissions") {
       if (!accepted(status) || !present(result?.session_id)) return;
-      admissions.set(body?.providerCallId, {
-        id: result.session_id,
-        lease: `${result.session_id}/${result.epoch}`,
-      });
+      admissions.set(body?.providerCallId, result.session_id);
       return readyWhenBound();
     }
     if (!ours) return;
     const [resource, resourceId, action] = rest;
+    if (scenario !== undefined)
+      withdraw(
+        endedByReply(envelope ?? undefined),
+        body?.toolCall?.name ?? resource ?? "session",
+      );
+    if (read) return;
     if (resource === "tool-executions")
       return toolCompleted(exchange, status, result);
     if (!accepted(status)) return;
@@ -1150,7 +1212,13 @@ export function createCallSource({
       if (command.type === "hangup") return ua.hangup();
       if (scenario !== undefined && !nextClip(command))
         return fail("clip_not_allowed");
+      const release = clips[clipsSent]?.release;
       clipsSent += 1;
+      // The answer uses the offer up. Nothing that comes later can end it.
+      if (release) {
+        quote = undefined;
+        withdrawReadback();
+      }
       if (live?.phase === "playing") live.interrupted = true;
       return ua.play(command.media);
     },
