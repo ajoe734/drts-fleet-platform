@@ -7,9 +7,8 @@ import { digestBytes } from "../evidence/format.mjs";
 import { canonical } from "../faults/isolated/provider-peer.mjs";
 import { startListening } from "../provider/full-booking/caller.mjs";
 import {
-  maxTurns,
   nextTurn,
-  pardonLimit,
+  policyForScenario,
 } from "../provider/full-booking/policy.mjs";
 import {
   computeUlawRms,
@@ -3459,11 +3458,13 @@ function bind(
     )
       return "pending_confirmation";
     const armed = armedBy(playback.ack);
+    const scenario = answer === "reject" ? "B01-reject" : "B01";
+    const scenarioPolicy = policyForScenario(scenario);
     let branch;
     if (first || summary) {
       try {
         branch = nextTurn({
-          scenario: answer === "reject" ? "B01-reject" : "B01",
+          scenario,
           history,
           session: slot,
           ready: playback.ready,
@@ -3476,7 +3477,7 @@ function bind(
       }
       if (!branch) return "no_branch";
     } else {
-      if (history.length >= maxTurns) return "branch_limit";
+      if (history.length >= scenarioPolicy.maxTurns) return "branch_limit";
       if (
         !slot ||
         slot.control_owner !== "ai" ||
@@ -3492,7 +3493,8 @@ function bind(
       if (!branch) return "no_branch";
       if (
         (branch === "pardon" &&
-          history.filter((t) => t === "pardon").length >= pardonLimit) ||
+          history.filter((t) => t === "pardon").length >=
+            scenarioPolicy.pardonLimit) ||
         history.filter((t) => t === branch).length >= 3
       )
         return "branch_limit";

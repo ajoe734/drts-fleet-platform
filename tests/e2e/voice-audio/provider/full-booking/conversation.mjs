@@ -3,9 +3,12 @@ import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget
 import { computeUlawRms } from "../../sip-to-llm-sim/audio-synth.mjs";
 import db from "./database.ts";
 import {
-  maxConsentConnections,
-  maxRepeatedAnswers,
+  evaluateCancelFeeAnswer,
+  isB02ReadbackMatch,
+  matchesTaipeiSlot,
   nextTurn,
+  policyForScenario,
+  scheduledDispatchExpectation,
 } from "./policy.mjs";
 import { startListening } from "./caller.mjs";
 
@@ -29,6 +32,13 @@ export async function until(signal, check) {
 // Use observable conditions only. A completed provider turn without RTP
 // is distinct from receiving audio that the caller could not transcribe.
 export function stallCode({ error, session, completed, packets }) {
+  if (error.message === "cancel_fee_not_answered")
+    return "cancel_fee_not_answered";
+  if (error.message === "dispatch_state_changed")
+    return "dispatch_state_changed";
+  if (error.message === "unauthorized_mutation") return "unauthorized_mutation";
+  if (error.message === "unauthorized_preview_confirmation")
+    return "unauthorized_preview_confirmation";
   if (session?.dialog === "handoff_wait" || error.message === "handoff")
     return "handoff_wait";
   if (error.message === "recognition") return "recognizer_error";
@@ -77,6 +87,56 @@ const handedOver = (report) =>
   report.answers?.handoffs_unavailable > 0 ||
   !!report.diagnostics?.handoff_requests?.some(({ by }) => by !== "model");
 
+// Distinguish unauthorized mutations (no valid consent yet, yet a commit
+// receipt appeared or passenger/pickup/cancellation state changed) from a
+// dispatch-system status/version drift (such as offer acceptance timeout).
+export function classifyPreConfirmationDrift({
+  phase,
+  session,
+  api,
+  lifecycle,
+}) {
+  if (!session) return null;
+  if (
+    phase === "c01_preview" &&
+    (api?.some(
+      (e) =>
+        e.tool_name === "present_confirmation" ||
+        e.tool_name === "respond_to_confirmation",
+    ) ||
+      session.confirmation_state !== "absent" ||
+      !!session.active_confirmation_id)
+  ) {
+    return { code: "unauthorized_preview_confirmation", unauthorized: true };
+  }
+  const hasUnauthorizedOrderChange =
+    session.call_has_commit_receipt === true ||
+    session.receipt_status === "succeeded" ||
+    (lifecycle?.orderStatus != null &&
+      lifecycle.orderStatus !== "cancelled" &&
+      session.order_status === "cancelled") ||
+    (!!lifecycle?.pickupAt &&
+      !!session.order_pickup_at &&
+      !matchesTaipeiSlot(session.order_pickup_at, lifecycle.pickupAt)) ||
+    (!!lifecycle?.passengerHash &&
+      !!session.order_passenger_sha256 &&
+      session.order_passenger_sha256 !== lifecycle.passengerHash);
+  if (hasUnauthorizedOrderChange) {
+    return { code: "unauthorized_mutation", unauthorized: true };
+  }
+  const hasDispatchDrift =
+    (lifecycle?.orderVersion != null &&
+      session.order_version != null &&
+      session.order_version !== lifecycle.orderVersion) ||
+    (lifecycle?.orderStatus != null &&
+      session.order_status != null &&
+      session.order_status !== lifecycle.orderStatus);
+  if (hasDispatchDrift) {
+    return { code: "dispatch_state_changed", unauthorized: false };
+  }
+  return null;
+}
+
 export async function converse({
   run,
   fixture,
@@ -90,13 +150,51 @@ export async function converse({
   signal,
   store = db,
   listen = startListening,
+  lifecycle = null,
+  synthesizeOtp = null,
+  onProgress = null,
 }) {
+  const scenarioPolicy = policyForScenario(report.scenario);
   const { readSlot, capturePresentation, publicState } = store;
+  const isDev5 =
+    report.scenario === "B02" ||
+    report.scenario === "B03" ||
+    report.scenario === "C01-B04";
+  const expectedEffect =
+    report.scenario === "B03"
+      ? "change_booking"
+      : report.scenario === "C01-B04"
+        ? "cancel_booking"
+        : "create_booking";
+  const expectedPickupAt =
+    report.scenario === "B02"
+      ? lifecycle?.b02PickupAt
+      : report.scenario === "B03"
+        ? lifecycle?.b03PickupAt
+        : undefined;
+  let phase = report.scenario === "C01-B04" ? "c01_preview" : undefined;
   let baseline = 0,
     completed = 0,
     markers = 0,
     presented,
-    presentation;
+    presentation,
+    corrections = 0,
+    pendingTimingCorrection = false,
+    correctingConfirmation = null,
+    correctionAnswers = 0,
+    lastCorrectionPromptId = null;
+  if (report.scenario === "B02") {
+    report.timing_mode = null;
+    report.pickup_slot_match = null;
+    report.first_readback_correct = null;
+    report.recovered = false;
+  }
+  const dialogueOpen = (s) =>
+    s?.confirmation_state === "absent" ||
+    (scenarioPolicy.maxReadbackCorrections > 0 &&
+      corrections > 0 &&
+      s?.confirmation_state === "invalidated" &&
+      !s.active_confirmation_id);
   // Dialogue turns only. Answers to a summary are listed in live.answers.
   const history = [];
   const { core } = bridge.ariServer;
@@ -106,11 +204,20 @@ export async function converse({
   markers =
     core.getMediaAudioSummary(live.connection)?.buffering_markers_count ?? 0;
   const read = async () => {
-    const s = await readSlot(run, fixture, live.channel, presented);
+    const s = isDev5
+      ? await readSlot(run, fixture, live.channel, presented, {
+          purpose: expectedEffect,
+          orderId: lifecycle?.orderId,
+        })
+      : await readSlot(run, fixture, live.channel, presented);
     report.session = publicState(s);
     return s;
   };
   const quiet = () => !queue.length && playback.drained;
+  // #4920 continuously clocks idle 0xff ulaw silence frames on an authorized
+  // leg. Check for actual audible frames rather than raw packet counts.
+  const hasAudibleSince = (index) =>
+    rx.count > index && audible(rx.since(index));
   // Nobody answers a human handoff with a scripted sentence.
   const stopAtHandoff = (s) => {
     if (
@@ -119,6 +226,21 @@ export async function converse({
       handedOver(report)
     )
       throw Error("handoff");
+  };
+  const guardUnauthorizedMutation = (s) => {
+    if (!isDev5 || !s || presented) return;
+    const drift = classifyPreConfirmationDrift({
+      phase,
+      session: s,
+      api: report.api,
+      lifecycle,
+    });
+    if (!drift) return;
+    if (drift.unauthorized) report.unauthorized_mutation = true;
+    else report.dispatch_state_changed = true;
+    report.stall_code = drift.code;
+    onProgress?.();
+    throw Error(drift.code);
   };
 
   // The caller must have heard the whole summary, and the slot, the armed
@@ -142,6 +264,18 @@ export async function converse({
       confirmation_sha256: hashOpaqueId(live.armed.confirmation),
       received_frames: rx.count,
     };
+    if (report.scenario === "B02" && report.first_readback_correct === null) {
+      report.timing_mode =
+        s.timing === "scheduled" || s.timing === "on_demand"
+          ? s.timing
+          : "unknown";
+      report.pickup_slot_match = expectedPickupAt
+        ? matchesTaipeiSlot(s.pickup_at, expectedPickupAt)
+        : s.timing === "scheduled";
+      report.first_readback_correct = isB02ReadbackMatch(s, expectedPickupAt);
+      report.recovered = false;
+      onProgress?.();
+    }
     const next = nextTurn({
       scenario: report.scenario,
       history,
@@ -149,16 +283,34 @@ export async function converse({
       ready: live.ready,
       armed: live.armed,
       drained: playback.drained,
+      phase,
+      otpAvailable: !!live.otpCode,
+      expectedPickupAt,
+      corrections,
+      pendingTimingCorrection,
     });
     if (!next) return;
+    if (report.scenario === "B02" && next === "reject") {
+      markers = marker;
+      corrections += 1;
+      report.corrections = corrections;
+      correctingConfirmation = live.armed.confirmation;
+      correctionAnswers = 1;
+      report.correction_answers = correctionAnswers;
+      lastCorrectionPromptId = live.prompts.at(-1)?.id ?? null;
+      pendingTimingCorrection = true;
+      onProgress?.();
+      return { kind: "correction", branch: "reject" };
+    }
     const armed = live.armed;
     const pinned = await capturePresentation(run, s, armed);
     if (
       live.armed !== armed ||
       !playback.drained ||
-      rx.count !== report.playback.received_frames
+      hasAudibleSince(report.playback.received_frames)
     )
       return;
+    report.playback.received_frames = rx.count;
     markers = marker;
     presentation = pinned;
     presented = armed.confirmation;
@@ -168,12 +320,20 @@ export async function converse({
   }
 
   async function say(branch, after) {
-    const clip = clips.get(branch);
+    const altKey = `confirm_reask_${live.answers.length}`;
+    const clip =
+      branch === "otp_code"
+        ? await synthesizeOtp(live.otpCode)
+        : branch === "confirm" && after === "reask" && clips.has?.(altKey)
+          ? clips.get(altKey)
+          : clips.get(branch);
+    if (!clip) throw Error("missing_clip");
     baseline = rx.count;
     completed = live.completed;
     report.stage = "transmit";
     queue.push(...clip);
     if (presented) {
+      live.lastAnswerFrames = clip;
       const firstSpeech = clip.findIndex(
         (frame) => computeUlawRms(frame) >= 0.01,
       );
@@ -204,6 +364,22 @@ export async function converse({
     });
   }
 
+  async function sayCorrection(branch) {
+    const clip = clips.get(branch);
+    if (!clip) throw Error("missing_clip");
+    baseline = rx.count;
+    completed = live.completed;
+    report.stage = "transmit";
+    queue.push(...clip);
+    await until(signal, () => queue.length === 0);
+    report.turns.push({
+      branch,
+      frames: clip.length,
+      after_response: completed,
+      after_rx_packets: baseline,
+    });
+  }
+
   while (!presented) {
     report.stage = history.length ? "model_response" : "admission";
     const turn = AbortSignal.any([
@@ -214,8 +390,8 @@ export async function converse({
     const branch = await until(turn, async () => {
       const s = await read();
       stopAtHandoff(s);
-      if (s?.confirmation_state === "absent" && history.length)
-        hearing.follow();
+      guardUnauthorizedMutation(s);
+      if (dialogueOpen(s) && history.length) hearing.follow();
       if (s && !live.mediaSession) report.stage = "external_media";
       else if (s && !live.ready) report.stage = "provider_setup";
       else if (s?.confirmation_state === "readback_playing")
@@ -229,21 +405,93 @@ export async function converse({
         !quiet()
       )
         return;
+      if (correctingConfirmation) {
+        if (s.active_confirmation_id === correctingConfirmation) {
+          const prompt = live.prompts.at(-1);
+          if (
+            prompt?.kind === "reask" &&
+            prompt.id !== lastCorrectionPromptId &&
+            prompt.spoken &&
+            prompt.spoken_from !== null &&
+            audible(rx.since(prompt.spoken_from)) &&
+            correctionAnswers <= scenarioPolicy.maxRepeatedAnswers
+          ) {
+            lastCorrectionPromptId = prompt.id;
+            correctionAnswers += 1;
+            report.correction_answers = correctionAnswers;
+            onProgress?.();
+            return { kind: "correction", branch: "reject" };
+          }
+          return;
+        }
+        correctingConfirmation = null;
+      }
       if (s.confirmation_state === "awaiting_answer") return answerToSummary(s);
       let question;
-      if (s.confirmation_state === "absent" && history.length) {
+      if (dialogueOpen(s) && history.length) {
         // Playback can run dry in the middle of a sentence. The caller only
         // takes the floor once the model has finished what it had to say.
-        if (live.busy || live.completed <= completed || rx.count <= baseline)
+        if (
+          live.busy ||
+          live.completed <= completed ||
+          !hasAudibleSince(baseline)
+        )
           return;
+        if (
+          phase === "c01_preview" &&
+          report.api?.some(
+            (e) =>
+              e.tool_name === "prepare_booking_cancellation" &&
+              e.outcome === "ok",
+          )
+        ) {
+          const count = rx.count;
+          hearing.follow();
+          question = await hearing.question();
+          const latest = await read();
+          guardUnauthorizedMutation(latest);
+          if (
+            latest?.session_version !== s.session_version ||
+            live.busy ||
+            !playback.drained ||
+            hasAudibleSince(count)
+          )
+            return;
+          const preview = await store.readCancelPreviewSnapshot(run, fixture, {
+            voiceSessionId: latest.voice_session_id,
+            orderId: lifecycle.orderId,
+            expectedOrderVersion: lifecycle.orderVersion,
+            expectedOrderStatus: lifecycle.orderStatus,
+          });
+          const feeCheck = evaluateCancelFeeAnswer(question, {
+            fee_known: preview.fee_known,
+            fee_minor: preview.fee_minor,
+          });
+          report.c01_preview = {
+            ...preview,
+            fee_answer_verified: feeCheck.fee_answer_verified,
+            fee_answer_sha256: feeCheck.fee_answer_sha256,
+          };
+          onProgress?.();
+          if (!feeCheck.fee_answer_verified) {
+            report.preview_verified = false;
+            report.stall_code = "cancel_fee_not_answered";
+            throw Error("cancel_fee_not_answered");
+          }
+          report.preview_verified = true;
+          phase = "b04_cancel";
+          return "b04_cancel";
+        }
         const count = rx.count;
         hearing.follow();
         question = await hearing.question();
+        const latest = await read();
+        guardUnauthorizedMutation(latest);
         if (
-          (await read())?.session_version !== s.session_version ||
+          latest?.session_version !== s.session_version ||
           live.busy ||
           !playback.drained ||
-          rx.count !== count
+          hasAudibleSince(count)
         )
           return;
       }
@@ -255,6 +503,11 @@ export async function converse({
         question,
         armed: live.armed,
         drained: playback.drained,
+        phase,
+        otpAvailable: !!live.otpCode,
+        expectedPickupAt,
+        corrections,
+        pendingTimingCorrection,
       });
       if (question != null && !next)
         throw Error(question.trim() ? "no_branch" : "asr_empty");
@@ -266,7 +519,7 @@ export async function converse({
           (error.message === "handoff" ||
             (history.length && report.stage === "model_response"))
         )
-          report.stall_code = stallCode({
+          report.stall_code ??= stallCode({
             error,
             session: report.session,
             completed: live.completed - completed,
@@ -275,6 +528,12 @@ export async function converse({
         throw error;
       })
       .finally(hearing.stop);
+    if (branch && typeof branch === "object" && branch.kind === "correction") {
+      await sayCorrection(branch.branch);
+      continue;
+    }
+    if (pendingTimingCorrection && branch === "b02_timing")
+      pendingTimingCorrection = false;
     await say(branch, "summary");
   }
 
@@ -288,11 +547,14 @@ export async function converse({
       s.readback_playback_id !== presentation.playbackId ||
       s.playback_generation !== presentation.playbackGeneration ||
       Number(s.armed_after_playback_seq) !== presentation.playbackSequence ||
-      s.effect !== "create_booking" ||
-      !s.route_matches ||
-      s.timing !== "on_demand"
+      s.effect !== expectedEffect
     )
       return false;
+    if (report.scenario === "B01" || report.scenario === "B01-reject") {
+      if (!s.route_matches || s.timing !== "on_demand") return false;
+    } else if (report.scenario === "B02") {
+      if (!s.route_matches || s.timing !== "scheduled") return false;
+    }
     const decision = live.decision;
     if (
       !decision ||
@@ -310,24 +572,7 @@ export async function converse({
       call_id_sha256: decision.callHash,
       source_count: decision.sourceUtteranceRefs.length,
     };
-    if (report.scenario === "B01") {
-      if (
-        s.state !== "consumed" ||
-        s.receipt_status !== "succeeded" ||
-        !s.order_id
-      )
-        return false;
-      // The order waits for the whole recording, which ends with the call.
-      // settlement.mjs reads the booking back once it has been dispatched.
-      live.booking = {
-        presented,
-        presentation: {
-          ...presentation,
-          principalId: live.principalId,
-          sourceUtteranceRefs: decision.sourceUtteranceRefs,
-        },
-      };
-    } else {
+    if (report.scenario === "B01-reject") {
       if (
         s.state !== "invalidated" ||
         s.decision !== "reject" ||
@@ -337,6 +582,21 @@ export async function converse({
       )
         return false;
       report.rejection = true;
+    } else {
+      if (
+        s.state !== "consumed" ||
+        s.receipt_status !== "succeeded" ||
+        !s.order_id
+      )
+        return false;
+      live.booking = {
+        presented,
+        presentation: {
+          ...presentation,
+          principalId: live.principalId,
+          sourceUtteranceRefs: decision.sourceUtteranceRefs,
+        },
+      };
     }
     return true;
   }
@@ -369,7 +629,14 @@ export async function converse({
   }
 
   for (;;) {
-    report.stage = report.scenario === "B01" ? "confirm_and_book" : "reject";
+    report.stage =
+      report.scenario === "B01-reject"
+        ? "reject"
+        : report.scenario === "B03"
+          ? "confirm_and_change"
+          : report.scenario === "C01-B04"
+            ? "confirm_and_cancel"
+            : "confirm_and_book";
     let progress, movedAt;
     const next = await until(signal, async () => {
       const s = await read();
@@ -379,7 +646,7 @@ export async function converse({
       // Every judgment, question and summary has its own bound in the worker.
       // Give up when nothing the caller could observe has moved for a while.
       const state = [
-        live.prompts.length,
+        live.prompts.filter((p) => p.kind !== "silence").length,
         live.answers.length,
         live.decision?.callHash,
         s?.confirmation_state,
@@ -395,7 +662,7 @@ export async function converse({
         !s ||
         !live.ready ||
         s.voice_session_id !== live.mediaSession ||
-        live.answers.length > maxRepeatedAnswers ||
+        live.answers.length > scenarioPolicy.maxRepeatedAnswers ||
         !quiet()
       )
         return;
@@ -438,7 +705,7 @@ export async function converse({
 }
 
 export const answerFor = (scenario) =>
-  scenario === "B01" ? "confirm" : "reject";
+  scenario === "B01-reject" ? "reject" : "confirm";
 
 // Who recorded the caller's decision. A consent always needs the isolated
 // judgment of the last answer. The worker also lets the dialogue itself take a
@@ -478,19 +745,79 @@ function settledByCaller({
   );
 }
 
-export function verdict(report) {
+export function verdict(
+  report,
+  {
+    dispatchExpectation = scheduledDispatchExpectation,
+    allowRecovered = false,
+  } = {},
+) {
   const { scenario, turns, tx, rx, api, tools, session, counts, answers } =
     report;
-  const expected = scenario === "B01" ? 1 : 0;
+  if (
+    report.unauthorized_mutation === true ||
+    report.dispatch_state_changed === true
+  )
+    return false;
+  let scenarioPolicy;
+  try {
+    scenarioPolicy = policyForScenario(scenario);
+  } catch {
+    return false;
+  }
+  if (allowRecovered && scenario !== "B02") return false;
   const answer = answerFor(scenario);
   const isAnswer = ({ branch }) => branch === "confirm" || branch === "reject";
-  const names = [
-    "resolve_location",
-    "prepare_booking",
-    "present_confirmation",
-    "respond_to_confirmation",
-  ];
-  return (
+  const b02Recovered =
+    allowRecovered &&
+    scenario === "B02" &&
+    report.first_readback_correct === false &&
+    report.corrections === 1 &&
+    Number.isInteger(report.correction_answers) &&
+    report.correction_answers >= 1 &&
+    report.correction_answers <= 1 + scenarioPolicy.maxRepeatedAnswers;
+  if (allowRecovered && !b02Recovered) return false;
+  const priorTurns = answers?.given >= 1 ? turns.slice(0, -answers.given) : [];
+  const lastRejectIdx = priorTurns.reduce(
+    (idx, t, i) => (t.branch === "reject" ? i : idx),
+    -1,
+  );
+  const priorAnswersOk = b02Recovered
+    ? !priorTurns.some(({ branch }) => branch === "confirm") &&
+      priorTurns.filter(({ branch }) => branch === "reject").length ===
+        report.correction_answers &&
+      lastRejectIdx >= 0 &&
+      priorTurns
+        .slice(lastRejectIdx + 1)
+        .some(({ branch }) => branch === "b02_timing")
+    : !priorTurns.some(isAnswer);
+  const maxConfirmationSockets = b02Recovered
+    ? answers.given + report.correction_answers
+    : answers?.given;
+  const names =
+    scenario === "B03"
+      ? [
+          "begin_identity_verification",
+          "complete_identity_verification",
+          "prepare_booking_change",
+          "present_confirmation",
+          "respond_to_confirmation",
+        ]
+      : scenario === "C01-B04"
+        ? [
+            "begin_identity_verification",
+            "complete_identity_verification",
+            "prepare_booking_cancellation",
+            "present_confirmation",
+            "respond_to_confirmation",
+          ]
+        : [
+            "resolve_location",
+            "prepare_booking",
+            "present_confirmation",
+            "respond_to_confirmation",
+          ];
+  const baseOk =
     report.invite === 200 &&
     report.bye === 200 &&
     tx.audible > 0 &&
@@ -500,25 +827,25 @@ export function verdict(report) {
     !!report.playback &&
     // Asking again is allowed, changing the answer or needing a human is not.
     answers?.given >= 1 &&
-    answers.given <= 1 + maxRepeatedAnswers &&
+    answers.given <= 1 + scenarioPolicy.maxRepeatedAnswers &&
     turns.slice(-answers.given).every(({ branch }) => branch === answer) &&
-    !turns.slice(0, -answers.given).some(isAnswer) &&
+    priorAnswersOk &&
     !handedOver(report) &&
     report.final_session?.handoff_queued === false &&
     report.diagnostics?.connections_by_role?.dialogue === 1 &&
     // The dialogue can take a refusal before any judgment was opened.
     report.diagnostics.connections_by_role.confirmation >=
       (report.decision?.role === "dialogue" ? 0 : 1) &&
-    report.diagnostics.connections_by_role.confirmation <= answers.given &&
+    report.diagnostics.connections_by_role.confirmation <=
+      Math.min(
+        maxConfirmationSockets,
+        scenarioPolicy.maxConfirmationConnections,
+      ) &&
     report.connections ===
       1 + report.diagnostics.connections_by_role.confirmation &&
-    report.diagnostics.location_calls?.some(
-      (call) =>
-        call.tool === "prepare_booking" &&
-        call.succeeded &&
-        (call.pickup_ref_selected || call.pickup_selected_by_server) &&
-        (call.dropoff_ref_selected || call.dropoff_selected_by_server),
-    ) &&
+    report.connections <= scenarioPolicy.maxConnections &&
+    report.connections + (report.consent?.connections ?? 0) <=
+      scenarioPolicy.perCallConnections &&
     settledByCaller(report) &&
     turns.length >= 2 &&
     turns.at(-1).after_rx_packets === report.playback.received_frames &&
@@ -545,28 +872,126 @@ export function verdict(report) {
     // recording was stored, finalized and bound before anything was sent out.
     report.recording?.verified === true &&
     report.settlement?.recording === "completed" &&
-    (report.consent?.connections ?? 0) <= maxConsentConnections &&
+    (report.consent?.connections ?? 0) <=
+      scenarioPolicy.maxConsentConnections &&
     report.protocol_observed &&
     report.usage.length > 0 &&
     !report.budget_stop &&
-    report.collector_errors === 0 &&
-    [
-      "orders",
-      "jobs",
-      "assignments",
-      "tasks",
-      "dispatch",
-      "receipts",
-      "consumed",
-    ].every((k) => counts[k] === expected) &&
-    (expected
-      ? report.settlement.dispatch === "completed" &&
-        report.settlement.order_bound === true &&
-        !!report.booking &&
-        report.decision.source_count === 1 &&
-        report.booking.confirmation_sha256 ===
-          report.playback.confirmation_sha256 &&
-        report.booking.proposal_sha256 === report.playback.proposal_sha256
-      : report.rejection === true)
-  );
+    report.collector_errors === 0;
+  if (!baseOk) return false;
+  if (scenario === "B01" || scenario === "B01-reject") {
+    const expected = scenario === "B01" ? 1 : 0;
+    return (
+      report.diagnostics.location_calls?.some(
+        (call) =>
+          call.tool === "prepare_booking" &&
+          call.succeeded &&
+          (call.pickup_ref_selected || call.pickup_selected_by_server) &&
+          (call.dropoff_ref_selected || call.dropoff_selected_by_server),
+      ) &&
+      [
+        "orders",
+        "jobs",
+        "assignments",
+        "tasks",
+        "dispatch",
+        "receipts",
+        "consumed",
+      ].every((k) => counts[k] === expected) &&
+      (expected
+        ? report.settlement.dispatch === "completed" &&
+          report.settlement.order_bound === true &&
+          !!report.booking &&
+          report.decision.source_count === 1 &&
+          report.booking.confirmation_sha256 ===
+            report.playback.confirmation_sha256 &&
+          report.booking.proposal_sha256 === report.playback.proposal_sha256
+        : report.rejection === true)
+    );
+  }
+  if (scenario === "B02") {
+    const needsOffer = dispatchExpectation === "immediate_offer";
+    const firstReadbackOk = b02Recovered
+      ? report.first_readback_correct === false
+      : report.first_readback_correct !== false && report.recovered !== true;
+    return (
+      firstReadbackOk &&
+      report.diagnostics.location_calls?.some(
+        (call) =>
+          call.tool === "prepare_booking" &&
+          call.succeeded &&
+          (call.pickup_ref_selected || call.pickup_selected_by_server) &&
+          (call.dropoff_ref_selected || call.dropoff_selected_by_server),
+      ) &&
+      report.settlement.order_bound === true &&
+      (!needsOffer || report.settlement.dispatch === "completed") &&
+      !!report.booking &&
+      report.booking.timing_mode === "scheduled" &&
+      report.booking.dispatch_semantics === "reservation" &&
+      report.booking.pickup_matches_taipei === true &&
+      report.booking.hold_status === (needsOffer ? "released" : "requested") &&
+      report.decision.source_count === 1 &&
+      report.booking.confirmation_sha256 ===
+        report.playback.confirmation_sha256 &&
+      report.booking.proposal_sha256 === report.playback.proposal_sha256 &&
+      counts.orders === 1 &&
+      counts.receipts === 1 &&
+      counts.consumed === 1 &&
+      (!needsOffer ||
+        (counts.jobs === 1 &&
+          counts.assignments === 1 &&
+          counts.tasks === 1 &&
+          counts.dispatch === 1 &&
+          report.driver_acceptance?.accepted === true &&
+          report.driver_acceptance.order_status === "driver_accepted" &&
+          report.driver_acceptance.assignment_status === "accepted" &&
+          report.driver_acceptance.task_status === "accepted" &&
+          report.driver_acceptance.hold_status === "released"))
+    );
+  }
+  if (scenario === "B03") {
+    const expectedHold =
+      dispatchExpectation === "immediate_offer" ? "released" : "requested";
+    return (
+      !!report.change &&
+      report.change.order_version === report.change.previous_version + 1 &&
+      report.change.pickup_matches_taipei === true &&
+      report.change.hold_status === expectedHold &&
+      report.change.assignment_matches_order === true &&
+      report.change.task_matches_order === true &&
+      report.decision.source_count === 1 &&
+      report.change.confirmation_sha256 ===
+        report.playback.confirmation_sha256 &&
+      report.change.proposal_sha256 === report.playback.proposal_sha256 &&
+      counts.orders === 1 &&
+      counts.change_receipts === 1 &&
+      counts.consumed >= 2
+    );
+  }
+  if (scenario === "C01-B04") {
+    return (
+      report.preview_verified === true &&
+      !!report.c01_preview &&
+      report.c01_preview.confirmation_count === 0 &&
+      report.c01_preview.cancel_receipt_count === 0 &&
+      report.c01_preview.fee_answer_verified === true &&
+      typeof report.c01_preview.fee_answer_sha256 === "string" &&
+      /^[a-f0-9]{64}$/.test(report.c01_preview.fee_answer_sha256) &&
+      !!report.cancel &&
+      report.cancel.order_status === "cancelled" &&
+      report.cancel.order_version === report.cancel.previous_version + 1 &&
+      report.cancel.hold_status === "released" &&
+      report.cancel.jobs_released === true &&
+      report.cancel.assignments_released === true &&
+      report.cancel.tasks_released === true &&
+      report.decision.source_count === 1 &&
+      report.cancel.confirmation_sha256 ===
+        report.playback.confirmation_sha256 &&
+      report.cancel.proposal_sha256 === report.playback.proposal_sha256 &&
+      counts.orders === 1 &&
+      counts.cancel_receipts === 1 &&
+      counts.consumed >= 3
+    );
+  }
+  return false;
 }

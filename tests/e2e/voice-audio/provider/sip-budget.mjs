@@ -51,14 +51,8 @@ import {
   pricingSha256,
 } from "./preflight.mjs";
 import {
-  TASK_MAX_BUDGET_USD as FULL_BOOKING_TASK_MAX_BUDGET_USD,
-  cases as FULL_BOOKING_CASES,
-  maxCallMs as FULL_BOOKING_MAX_CALL_MS,
-  maxConnections as FULL_BOOKING_MAX_CONNECTIONS,
-  maxConsentConnections as FULL_BOOKING_MAX_CONSENT_CONNECTIONS,
-  maxRepeatedAnswers as FULL_BOOKING_MAX_REPEATED_ANSWERS,
-  maxTurns as FULL_BOOKING_MAX_TURNS,
-  profile as FULL_BOOKING_PROFILE,
+  DEV4_POLICY as ARI_LOOPBACK_BOOKING_POLICY,
+  DEV5_POLICY as DEV5_CANCEL_CHANGE_POLICY,
 } from "./full-booking/policy.mjs";
 import {
   CONSERVATIVE_PRICING_SCHEDULE,
@@ -465,8 +459,12 @@ function deepFreeze(value) {
   return value;
 }
 
-const fullBookingPerCallConnections =
-  FULL_BOOKING_MAX_CONNECTIONS + FULL_BOOKING_MAX_CONSENT_CONNECTIONS;
+const ariLoopbackPerCallConnections =
+  ARI_LOOPBACK_BOOKING_POLICY.maxConnections +
+  ARI_LOOPBACK_BOOKING_POLICY.maxConsentConnections;
+const dev5PerCallConnections =
+  DEV5_CANCEL_CHANGE_POLICY.maxConnections +
+  DEV5_CANCEL_CHANGE_POLICY.maxConsentConnections;
 
 export function providerProtocolLimitForCase(caseId, provider) {
   if (caseId === "VA-R01" && provider === "gemini_live") {
@@ -808,25 +806,44 @@ export const SIP_BUDGET_SPEC = deepFreeze({
   },
   nonTransferablePolicies: {
     ariLoopbackBooking: {
-      mediaPath: FULL_BOOKING_PROFILE.media_path,
-      provider: FULL_BOOKING_PROFILE.provider,
-      cases: [...FULL_BOOKING_CASES],
-      maxTurns: FULL_BOOKING_MAX_TURNS,
-      maxCallMs: FULL_BOOKING_MAX_CALL_MS,
-      dialogueConnections: 1,
-      maxConfirmationConnections: 1 + FULL_BOOKING_MAX_REPEATED_ANSWERS,
-      maxConsentConnections: FULL_BOOKING_MAX_CONSENT_CONNECTIONS,
-      perCallConnections: fullBookingPerCallConnections,
+      mediaPath: ARI_LOOPBACK_BOOKING_POLICY.mediaPath,
+      provider: ARI_LOOPBACK_BOOKING_POLICY.provider,
+      cases: [...ARI_LOOPBACK_BOOKING_POLICY.cases],
+      maxCallsPerRun: ARI_LOOPBACK_BOOKING_POLICY.maxCallsPerRun,
+      maxTurns: ARI_LOOPBACK_BOOKING_POLICY.maxTurns,
+      maxCallMs: ARI_LOOPBACK_BOOKING_POLICY.maxCallMs,
+      dialogueConnections: ARI_LOOPBACK_BOOKING_POLICY.dialogueConnections,
+      maxRepeatedAnswers: ARI_LOOPBACK_BOOKING_POLICY.maxRepeatedAnswers,
+      maxReadbackCorrections:
+        ARI_LOOPBACK_BOOKING_POLICY.maxReadbackCorrections,
+      maxConfirmationConnections:
+        ARI_LOOPBACK_BOOKING_POLICY.maxConfirmationConnections,
+      maxConsentConnections: ARI_LOOPBACK_BOOKING_POLICY.maxConsentConnections,
+      perCallConnections: ariLoopbackPerCallConnections,
       pairConnections:
-        fullBookingPerCallConnections * FULL_BOOKING_CASES.length,
-      taskMaxBudgetUsdMicros: Math.round(
-        FULL_BOOKING_TASK_MAX_BUDGET_USD * 1_000_000,
-      ),
-      transferableToSip: false,
+        ariLoopbackPerCallConnections *
+        ARI_LOOPBACK_BOOKING_POLICY.cases.length,
+      taskMaxBudgetUsdMicros:
+        ARI_LOOPBACK_BOOKING_POLICY.taskMaxBudgetUsdMicros,
+      transferableToSip: ARI_LOOPBACK_BOOKING_POLICY.transferableToSip,
     },
     dev5CancelChangePolicy: {
       commitPrefix: "08548de79170",
-      transferableToSip: false,
+      mediaPath: DEV5_CANCEL_CHANGE_POLICY.mediaPath,
+      provider: DEV5_CANCEL_CHANGE_POLICY.provider,
+      cases: [...DEV5_CANCEL_CHANGE_POLICY.cases],
+      maxCallsPerRun: DEV5_CANCEL_CHANGE_POLICY.maxCallsPerRun,
+      maxTurns: DEV5_CANCEL_CHANGE_POLICY.maxTurns,
+      maxCallMs: DEV5_CANCEL_CHANGE_POLICY.maxCallMs,
+      dialogueConnections: DEV5_CANCEL_CHANGE_POLICY.dialogueConnections,
+      maxRepeatedAnswers: DEV5_CANCEL_CHANGE_POLICY.maxRepeatedAnswers,
+      maxReadbackCorrections: DEV5_CANCEL_CHANGE_POLICY.maxReadbackCorrections,
+      maxConfirmationConnections:
+        DEV5_CANCEL_CHANGE_POLICY.maxConfirmationConnections,
+      maxConsentConnections: DEV5_CANCEL_CHANGE_POLICY.maxConsentConnections,
+      perCallConnections: dev5PerCallConnections,
+      taskMaxBudgetUsdMicros: DEV5_CANCEL_CHANGE_POLICY.taskMaxBudgetUsdMicros,
+      transferableToSip: DEV5_CANCEL_CHANGE_POLICY.transferableToSip,
     },
   },
   catalogDenominator: {
