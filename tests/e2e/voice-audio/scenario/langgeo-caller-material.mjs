@@ -126,9 +126,14 @@ export function sourceRows(cases = fixtures) {
 
 const rows = sourceRows();
 const criteria = readCriteria();
-// Additional traditional characters present in these six scripts (OpenCC t2s).
-criteria.rules.traditional_to_simplified +=
-  "來来側侧傳传嬤嬷幾几會会東东發发經经華华計计話话農农郵邮關关別别無无";
+// normalize() caches by rules identity while readCriteria checks its own
+// scripts. Use a fresh key for the additional OpenCC t2s character pairs.
+criteria.rules = {
+  ...criteria.rules,
+  traditional_to_simplified:
+    criteria.rules.traditional_to_simplified +
+    "來来側侧傳传嬤嬷幾几會会東东發发經经華华計计話话農农郵邮關关別别無无",
+};
 criteria.turns = rows
   .filter((row) => row.script)
   .map(({ case_id, turn_id, input_sha256 }) => ({
