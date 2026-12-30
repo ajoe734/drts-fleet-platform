@@ -7170,6 +7170,25 @@ test("what the UA played on another call is no evidence of this one", async (t) 
   }
 });
 
+test("a request that the API turns away is denied, and has no reply to judge", async (t) => {
+  const h = await call(t, C06, BYSTANDER);
+  await readBack(h);
+  await h.arm("p1");
+  await h.played(1);
+  await h.done;
+  h.exchanged = ({ body }) => ({ body, reply: turnedAway(403) });
+  await h.tool("get_booking", { booking_ref: ORDER });
+  await h.left();
+  const { outcome, authorization, reply } = h.line
+    .recording()
+    .findLast(({ type }) => type === "tool_call_completed");
+  assert.deepEqual(
+    [outcome, authorization, reply],
+    ["denied", "denied", undefined],
+  );
+  assert.deepEqual(h.line.diagnostics().quoteRefusals, ["withdrawn_by_denial"]);
+});
+
 test("what goes wrong after the last clip still counts", async (t) => {
   const ways = {
     "the same report once more": [

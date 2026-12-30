@@ -187,10 +187,17 @@ function harness(caseId, options = {}) {
             voiceSessionId: SESSION,
             providerCallId: wireId,
             providerConnectionGeneration: 1,
+            executionRef: `execution-${wireId}`,
             ...extra.call,
           },
         },
-        { tool: name, outcome: "ok", data, ...extra.result },
+        {
+          tool: name,
+          outcome: "ok",
+          data,
+          correlation_ref: `execution-${wireId}`,
+          ...extra.result,
+        },
         extra.status,
       );
     },

@@ -1007,7 +1007,7 @@ test("a reply counts only for the request that it names itself", () => {
     ]),
     [
       "a refusal that the API calls something else",
-      confirm({}, { apiOutcome: "unavailable" }),
+      confirm({ fields: [] }, { apiOutcome: "unavailable" }),
     ],
     [
       "only the event of the reply names another tool",
