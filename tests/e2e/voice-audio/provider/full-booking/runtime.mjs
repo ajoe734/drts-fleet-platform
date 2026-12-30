@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { once } from "node:events";
@@ -15,18 +15,31 @@ import contracts from "../../../../../packages/contracts/src/voice-agent-tools.t
 import auth from "../../../../../apps/api/src/config/auth-startup-config.ts";
 import workerProfile from "../worker-profile.ts";
 import nativeEvents from "../native-tool-events.ts";
-import { profile, maxCallMs, nativeVoiceEnvironment } from "./policy.mjs";
+import {
+  matchesTaipeiSlot,
+  nativeVoiceEnvironment,
+  policyForScenario,
+  profile,
+  scheduledDispatchExpectation,
+} from "./policy.mjs";
 import { readbackClock } from "./readback-ipc.mjs";
 import { validReadbackStats } from "./readback-observation.mjs";
 import {
   connectionCounts,
   judgmentRows,
   providerDiagnostics,
+  socketLifecycle,
 } from "./provider-trace.mjs";
 import db from "./database.ts";
 import { answerFor, converse, until, verdict } from "./conversation.mjs";
+import { closeAll } from "./cleanup.mjs";
 import { startDriverApp } from "./driver-app.mjs";
-import { dial, readbackSpeech } from "./media.mjs";
+import {
+  dial,
+  readbackSpeech,
+  SYNTHETIC_CALLER_NUMBER,
+  SYNTHETIC_REVIEW_CALLER_NUMBER,
+} from "./media.mjs";
 import { startObjectStore } from "./object-store.mjs";
 import { startRecorder } from "./recorder.mjs";
 import { consentToRecording, settle } from "./settlement.mjs";
@@ -75,6 +88,8 @@ export function apiEnvironment({
     DRTS_INTERNAL_KEY: secret(),
     PASSENGER_SUBJECT_PEPPER: secret(),
     PASSENGER_RIDE_TOKEN_PEPPER: secret(),
+    PASSENGER_OTP_PEPPER: secret(),
+    PAX_REVIEW_DEMO_ENABLED: "true",
     VOICE_DIALOGUE_SNAPSHOT_KEY_VERSION: run.runId,
     VOICE_DIALOGUE_SNAPSHOT_ENCRYPTION_KEY: randomBytes(32).toString("base64"),
     VOICE_PBX_ROUTE_PROFILE_ID: fixture.routeProfileId,
@@ -182,9 +197,15 @@ export function watchReadback(proc, diagnostics) {
   proc.once("disconnect", () => proc.off("message", receive));
 }
 
-export async function collectReadback(proc, diagnostics) {
+export async function collectReadback(
+  proc,
+  diagnostics,
+  { requireUsageFlush = false } = {},
+) {
   diagnostics.readback ??= null;
   diagnostics.readback_final ??= 0;
+  // A missing terminal reply or failed drain cannot certify complete billing.
+  if (requireUsageFlush) diagnostics.usage_flush_failed = true;
   if (!proc?.connected) return;
   await new Promise((resolve) => {
     const finish = () => {
@@ -198,6 +219,8 @@ export async function collectReadback(proc, diagnostics) {
       if (validReadbackStats(message.readback_stats)) {
         diagnostics.readback = message.readback_stats;
         diagnostics.readback_final = 1;
+        if (requireUsageFlush && message.usage_flushed === true)
+          delete diagnostics.usage_flush_failed;
       }
       finish();
     };
@@ -264,10 +287,13 @@ export function expireCall(abort, media) {
   media.kill("SIGKILL");
 }
 
+export const CHILD_KILL_TIMEOUT_MS = 20_000;
+
 async function closeChild(proc) {
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
   const exited = once(proc, "exit");
-  const kill = setTimeout(() => proc.kill("SIGKILL"), 11000);
+  // Longer than the worker's own 15 s drain limit, so it can end by itself.
+  const kill = setTimeout(() => proc.kill("SIGKILL"), CHILD_KILL_TIMEOUT_MS);
   proc.kill("SIGTERM");
   try {
     await exited;
@@ -455,6 +481,7 @@ export function workerMessages({
   judged,
   collector,
   abort,
+  onProgress = null,
 }) {
   const started = Date.now();
   const onPrompt = followPrompts(live);
@@ -463,25 +490,34 @@ export function workerMessages({
       const row = (report.consent ??= { connections: 0, usage: [] });
       row.connections = Math.max(row.connections, msg.consent);
       if (msg.usage) row.usage.push(msg.usage);
+      onProgress?.();
       return;
     }
     if (msg.traceError) report.diagnostics.tool_trace_incomplete = true;
     if (msg.trace) trace.push(msg);
     if (msg.judgment) judged.push(msg);
-    if (msg.socket)
+    if (msg.socket) {
       report.connections = Math.max(report.connections, msg.socket);
+      onProgress?.();
+    }
     if (msg.event)
       collector.observe(msg.event, () => Math.max(0, Date.now() - started));
-    if (msg.ready && msg.socket === 1) {
+    const isDialogue =
+      msg.dialogue === true || (msg.dialogue === undefined && msg.socket === 1);
+    if (msg.ready && isDialogue) {
       live.ready = true;
       report.protocol_observed = true;
     }
-    if (msg.socket === 1) onPrompt(msg);
-    if (msg.socket === 1 && msg.busy !== undefined) live.busy = msg.busy;
-    if (msg.complete && msg.socket === 1) live.completed++;
-    if (msg.usage) report.usage.push({ socket: msg.socket, ...msg.usage });
+    if (isDialogue) onPrompt(msg);
+    if (isDialogue && msg.busy !== undefined) live.busy = msg.busy;
+    if (msg.complete && isDialogue) live.completed++;
+    if (msg.usage) {
+      report.usage.push({ socket: msg.socket, ...msg.usage });
+      onProgress?.();
+    }
     if (msg.stop) {
       report.budget_stop = true;
+      onProgress?.();
       abort.abort();
     }
   };
@@ -489,6 +525,7 @@ export function workerMessages({
 
 export function describeCall({ live, report, trace, judged }) {
   report.diagnostics.connections_by_role = connectionCounts(trace);
+  report.diagnostics.socket_lifecycle = socketLifecycle(trace);
   report.diagnostics.tool_calls = providerDiagnostics(trace, report.api);
   report.diagnostics.judgments = judgmentRows(
     judged,
@@ -656,7 +693,19 @@ export async function exercise({
   notice,
   report,
   principal,
+  lifecycle = null,
+  synthesizeOtp = null,
+  externalSignal = null,
+  onProgress = null,
 }) {
+  const scenarioPolicy = policyForScenario(report.scenario);
+  const isDev5 =
+    report.scenario === "B02" ||
+    report.scenario === "B03" ||
+    report.scenario === "C01-B04";
+  const reviewTargetHash = createHash("sha256")
+    .update(SYNTHETIC_REVIEW_CALLER_NUMBER)
+    .digest("hex");
   const abort = new AbortController();
   const { signal } = abort;
   const config = {
@@ -674,8 +723,20 @@ export async function exercise({
   const mediaKey = randomUUID();
   let apiChild, media, bridge, recorder, objectStore, proxy, tts, clock, phone;
   let completed = false;
+  let lifecycleDelta = null;
+  let activeLifecycle = lifecycle;
+  const onExternalAbort = () => {
+    if (media) expireCall(abort, media);
+    else abort.abort();
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) onExternalAbort();
+    else
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
   try {
     report.stage = "api_boot";
+    onProgress?.();
     const apiEnv = apiEnvironment({
       run,
       fixture,
@@ -695,10 +756,56 @@ export async function exercise({
     apiChild.on("message", (message) => {
       if (message?.handoff_failure)
         report.diagnostics.handoff_failure ??= message.handoff_failure;
+      if (
+        message?.otp_inbox?.target_sha256 === reviewTargetHash &&
+        typeof message.otp_inbox.code === "string" &&
+        /^\d{6}$/.test(message.otp_inbox.code)
+      ) {
+        live.otpCode = message.otp_inbox.code;
+        if (synthesizeOtp) void synthesizeOtp(live.otpCode).catch(() => {});
+      }
     });
     await healthy(api + "/api/health", signal, report.candidate_sha);
-    if (Object.values(await effects(run)).some((n) => n !== 0))
+    if (
+      !lifecycle?.orderId &&
+      Object.values(await effects(run)).some((n) => n !== 0)
+    )
       throw Error("dirty_fixture");
+    if (isDev5 && lifecycle?.orderId) {
+      report.stage = "baseline_readback";
+      const baseline = await db.readOrderBaseline(run, lifecycle.orderId);
+      const unauthorizedBaselineDrift =
+        baseline.orderStatus === "cancelled" ||
+        (lifecycle.pickupAt &&
+          (!baseline.pickupAt ||
+            !matchesTaipeiSlot(baseline.pickupAt, lifecycle.pickupAt))) ||
+        (lifecycle.passengerHash &&
+          baseline.passengerHash !== lifecycle.passengerHash);
+      if (unauthorizedBaselineDrift) {
+        report.unauthorized_mutation = true;
+        report.stall_code = "unauthorized_mutation";
+        onProgress?.();
+        throw Error("unauthorized_mutation");
+      }
+      if (
+        (lifecycle.orderVersion != null &&
+          baseline.orderVersion !== lifecycle.orderVersion) ||
+        (lifecycle.orderStatus != null &&
+          baseline.orderStatus !== lifecycle.orderStatus)
+      ) {
+        report.dispatch_state_changed = true;
+        report.stall_code = "dispatch_state_changed";
+        onProgress?.();
+        throw Error("dispatch_state_changed");
+      }
+      activeLifecycle = {
+        ...lifecycle,
+        orderVersion: baseline.orderVersion,
+        orderStatus: baseline.orderStatus,
+        pickupAt: baseline.pickupAt,
+        passengerHash: baseline.passengerHash,
+      };
+    }
     report.stage = "driver_app";
     phone = await startDriverApp({
       api,
@@ -765,6 +872,7 @@ export async function exercise({
     if (!checked.consistent && checked.reason !== "protocol_unconfirmed")
       throw Error("profile");
     report.stage = "worker_boot";
+    env.FULL_BOOKING_SCENARIO = report.scenario;
     env.READBACK_CLOCK_NS = String(process.hrtime.bigint());
     const now = (live.now = readbackClock(env.READBACK_CLOCK_NS));
     const onClipSent = answerStartObserver(live, report.diagnostics, now);
@@ -778,15 +886,24 @@ export async function exercise({
     watchReadback(media, report.diagnostics);
     media.on(
       "message",
-      workerMessages({ live, report, trace, judged, collector, abort }),
+      workerMessages({
+        live,
+        report,
+        trace,
+        judged,
+        collector,
+        abort,
+        onProgress,
+      }),
     );
     await healthy(worker + "/ready", signal);
     await until(AbortSignal.any([signal, AbortSignal.timeout(10000)]), () =>
       bridge.isAriConnected(),
     );
     report.stage = "invite";
+    onProgress?.();
     const callStart = Date.now();
-    clock = setTimeout(expireCall, maxCallMs, abort, media);
+    clock = setTimeout(expireCall, scenarioPolicy.maxCallMs, abort, media);
     try {
       await dial({
         bridge,
@@ -795,6 +912,9 @@ export async function exercise({
         onClipSent,
         onReturned: recorder.sent,
         now,
+        fromUser: isDev5
+          ? SYNTHETIC_REVIEW_CALLER_NUMBER
+          : SYNTHETIC_CALLER_NUMBER,
         dialogue: async ({ rx, queue, playback }) => {
           await consentToRecording({
             rx,
@@ -816,6 +936,9 @@ export async function exercise({
             playback,
             queue,
             signal,
+            lifecycle: activeLifecycle,
+            synthesizeOtp,
+            onProgress,
           });
         },
       });
@@ -825,7 +948,9 @@ export async function exercise({
       // The limit is for the call. Its recording has a bounded wait of its own.
       clearTimeout(clock);
     }
-    await settle({
+    report.stage = "recording_final";
+    onProgress?.();
+    lifecycleDelta = await settle({
       run,
       fixture,
       live,
@@ -833,26 +958,75 @@ export async function exercise({
       recorder,
       objects: objectStore.objects,
       notice,
-      answer: Buffer.concat(clips.get(answerFor(report.scenario))),
+      answer: Buffer.concat(
+        live.lastAnswerFrames ?? clips.get(answerFor(report.scenario)),
+      ),
       signal,
       store: db,
+      lifecycle: activeLifecycle,
     });
+    if (
+      report.scenario === "B02" &&
+      scheduledDispatchExpectation === "immediate_offer"
+    ) {
+      report.stage = "driver_acceptance";
+      onProgress?.();
+      if (!lifecycleDelta?.taskId) throw Error("missing_driver_task");
+      await phone.acceptTask(lifecycleDelta.taskId);
+      const acceptedBaseline = await until(
+        AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+        async () => {
+          const snap = await db.readOrderBaseline(run, lifecycleDelta.orderId);
+          return snap.orderStatus === "driver_accepted" ? snap : null;
+        },
+      );
+      if (
+        acceptedBaseline.orderStatus !== "driver_accepted" ||
+        acceptedBaseline.orderVersion !== lifecycleDelta.orderVersion + 1 ||
+        acceptedBaseline.activeAssignmentStatus !== "accepted" ||
+        acceptedBaseline.activeTaskStatus !== "accepted" ||
+        acceptedBaseline.holdStatus !== "released"
+      )
+        throw Error("driver_acceptance_mismatch");
+      report.driver_acceptance = {
+        accepted: true,
+        order_status: acceptedBaseline.orderStatus,
+        order_version: acceptedBaseline.orderVersion,
+        assignment_status: acceptedBaseline.activeAssignmentStatus,
+        task_status: acceptedBaseline.activeTaskStatus,
+        hold_status: acceptedBaseline.holdStatus,
+      };
+      lifecycleDelta = {
+        ...lifecycleDelta,
+        orderVersion: acceptedBaseline.orderVersion,
+        orderStatus: acceptedBaseline.orderStatus,
+        pickupAt: acceptedBaseline.pickupAt,
+        passengerHash: acceptedBaseline.passengerHash,
+      };
+    }
   } finally {
+    if (externalSignal)
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    onProgress?.();
+    delete live.otpCode;
     try {
-      await collectReadback(media, report.diagnostics);
+      await collectReadback(media, report.diagnostics, {
+        requireUsageFlush: true,
+      });
       await closeChild(media);
       if (media?.exitCode === 78) report.budget_stop = true;
+      report.diagnostics.media_killed = Number(media?.signalCode === "SIGKILL");
     } finally {
       clearTimeout(clock);
       try {
-        await Promise.all([
-          bridge?.close(),
-          recorder?.close(),
-          objectStore?.close(),
-          tts?.close(),
-          proxy?.close(),
-          phone?.stop(),
-        ]);
+        report.diagnostics.unclosed = await closeAll({
+          bridge: () => bridge?.close(),
+          recorder: () => recorder?.close(),
+          object_store: () => objectStore?.close(),
+          tts: () => tts?.close(),
+          proxy: () => proxy?.close(),
+          phone: () => phone?.stop(),
+        });
       } finally {
         await closeChild(apiChild);
       }
@@ -872,7 +1046,21 @@ export async function exercise({
       );
   }
   report.stage = "verdict";
-  if (!completed || !report.api_sha_match || !verdict(report))
-    throw Error("verdict");
+  const passed = completed && report.api_sha_match && verdict(report);
+  const recovered =
+    !passed &&
+    report.scenario === "B02" &&
+    report.first_readback_correct === false &&
+    completed &&
+    report.api_sha_match &&
+    verdict(report, { allowRecovered: true });
+  if (!passed && !recovered) throw Error("verdict");
+  if (recovered) {
+    report.recovered = true;
+    report.passed = false;
+  }
   report.stage = "cleanup";
+  return lifecycleDelta
+    ? { ...(activeLifecycle ?? {}), ...lifecycleDelta }
+    : activeLifecycle;
 }

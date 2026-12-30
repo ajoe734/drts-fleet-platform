@@ -25,7 +25,15 @@ export function paceReturnAudio(bridge, rx, send, now) {
   let connection,
     flight,
     timer,
-    stopped = false;
+    stopped = false,
+    audibleUntil = 0,
+    unreceivedAudible = 0;
+
+  // #4920 keeps an authorized paired-recording leg clocked with continuous
+  // 160-byte ulaw silence (0xff) frames between prompts. Treat those frames as
+  // idle clock rather than active speech so drained() can still settle.
+  const isIdleSilence = (bytes) =>
+    bytes.length === 160 && bytes.every((byte) => byte === 0xff);
 
   // One outstanding packet. Time starts on actual UA receipt, never on
   // send(). A missing packet cannot release this or a subsequent marker.
@@ -39,8 +47,10 @@ export function paceReturnAudio(bridge, rx, send, now) {
     message.offset += payload.length;
     flight = {
       message,
+      audible: message.audible,
       packet: encodeRtpPacket({ sequenceNumber, timestamp, ssrc, payload }),
     };
+    if (message.audible) unreceivedAudible++;
     sequenceNumber = (sequenceNumber + 1) & 0xffff;
     timestamp = (timestamp + payload.length) >>> 0;
     stats.forwarded++;
@@ -73,6 +83,8 @@ export function paceReturnAudio(bridge, rx, send, now) {
     clearTimeout(timer);
     cancel();
     flight = undefined;
+    unreceivedAudible = 0;
+    audibleUntil = 0;
   }
 
   core.on("media_ws_connected", ({ connectionId }) => {
@@ -97,7 +109,7 @@ export function paceReturnAudio(bridge, rx, send, now) {
     } else {
       const bytes = frame instanceof Uint8Array ? frame : new Uint8Array(frame);
       if (!bytes.length) throw Error("empty_media_frame");
-      queue.push({ bytes, offset: 0 });
+      queue.push({ bytes, offset: 0, audible: !isIdleSilence(bytes) });
       pump();
     }
     return reply;
@@ -108,12 +120,19 @@ export function paceReturnAudio(bridge, rx, send, now) {
     receive(packet) {
       if (!flight?.packet || !packet.equals(flight.packet)) return;
       rx.append(packet);
+      if (flight.audible) {
+        unreceivedAudible = Math.max(0, unreceivedAudible - 1);
+        audibleUntil = performance.now() + rx.remainingMs;
+      }
       flight.packet = null;
       timer = setTimeout(finishPacket, Math.ceil(rx.remainingMs));
     },
     get drained() {
       return (
-        !flight && !queue.length && rx.drained && rx.count === stats.forwarded
+        !flight?.audible &&
+        !queue.some((message) => message.audible) &&
+        unreceivedAudible === 0 &&
+        performance.now() >= audibleUntil
       );
     },
   };

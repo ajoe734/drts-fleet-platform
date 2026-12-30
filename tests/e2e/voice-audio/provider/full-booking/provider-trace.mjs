@@ -2,9 +2,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import {
-  maxConnections,
-  maxConsentConnections,
+  DEV5_POLICY,
   phrases,
+  policyForScenario,
   stopMicros,
   usageSample,
 } from "./policy.mjs";
@@ -188,13 +188,50 @@ export const frameOf = async (data) =>
 // the observer waits for a Blob, never a transport listener or send().
 export function observeVertex(
   Socket,
-  { endpoint, contracts, publish, stop, readback, consent = () => false },
+  {
+    endpoint,
+    contracts,
+    publish,
+    stop,
+    readback,
+    consent = () => false,
+    scenario,
+  },
 ) {
+  const scenarioPolicy =
+    scenario !== undefined ? policyForScenario(scenario) : DEV5_POLICY;
   let connections = 0;
   let consents = 0;
+  let dialogueGenerations = 0;
   let spend = 0;
   let promptCount = 0;
+  const pending = new Set();
+  const trackPending = (promise) => {
+    pending.add(promise);
+    const done = () => pending.delete(promise);
+    promise.then(done, done);
+    return promise;
+  };
   return class extends Socket {
+    static async flush(timeoutMs = 500) {
+      const deadline = Date.now() + timeoutMs;
+      while (pending.size > 0) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return false;
+        let timer;
+        const timedOut = new Promise((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), remaining);
+          timer.unref?.();
+        });
+        const outcome = await Promise.race([
+          Promise.allSettled([...pending]),
+          timedOut,
+        ]);
+        clearTimeout(timer);
+        if (outcome === "timeout") return false;
+      }
+      return true;
+    }
     #sent;
     constructor(url, options) {
       const vertex = String(url) === endpoint;
@@ -202,47 +239,63 @@ export function observeVertex(
       // Opened for the recording notice, before the conversation. It is no
       // dialogue and no judgment of a summary, so it is metered by itself.
       const forConsent = vertex && consent();
-      if (forConsent && ++consents > maxConsentConnections) stop();
-      if (vertex && !forConsent && ++connections > maxConnections) stop();
+      if (forConsent && ++consents > scenarioPolicy.maxConsentConnections)
+        stop();
+      if (
+        vertex &&
+        !forConsent &&
+        ++connections > scenarioPolicy.maxConnections
+      )
+        stop();
       super(url, options);
       if (!vertex) return;
       if (forConsent) {
         publish({ consent: consents });
-        this.addEventListener("message", async ({ data }) => {
-          try {
-            const { usageMetadata } = await frameOf(data);
-            if (!usageMetadata) return;
-            const usage = usageSample(usageMetadata);
-            spend += usage.micros;
-            publish({ consent: consents, usage });
-            if (spend >= stopMicros) stop();
-          } catch {
-            stop();
-          }
+        this.addEventListener("message", ({ data }) => {
+          trackPending(
+            (async () => {
+              try {
+                const { usageMetadata } = await frameOf(data);
+                if (!usageMetadata) return;
+                const usage = usageSample(usageMetadata);
+                spend += usage.micros;
+                publish({ consent: consents, usage });
+                if (spend >= stopMicros) stop();
+              } catch {
+                stop();
+              }
+            })(),
+          );
         });
         return;
       }
       const socket = connections;
-      // Only the first Vertex socket carries the continuing conversation.
-      // Capture the boundary before Blob decoding can yield to later events.
-      const dialogue = () =>
-        socket === 1 && readback?.active() ? readback.stats.dialogue : null;
-      publish({ socket });
       let sequence = 0;
       let queue = Promise.resolve();
       let role = "unknown";
+      let socketDialogueGen = 0;
       let watchModel = false;
       let incomplete = false;
+      const isDialogue = () =>
+        role === "dialogue" || (role === "unknown" && socket === 1);
+      // Capture the boundary before Blob decoding can yield to later events.
+      const dialogue = () =>
+        isDialogue() && readback?.active() ? readback.stats.dialogue : null;
+      publish({ socket });
       const enqueue = (fn) => {
-        queue = queue.then(fn).catch(() => {
+        const next = queue.then(fn).catch(() => {
           // Projection failure invalidates the trace, not the transport.
           // Keep metering all later frames on this socket.
           if (!incomplete) publish({ socket, traceError: true });
           incomplete = true;
         });
+        queue = next;
+        trackPending(next);
       };
       const trace = (seq, event) =>
         publish({ socket, trace: { seq, ...event } });
+      const openedMs = readback ? readback.now() : null;
+      enqueue(() => trace(0, { openedMs }));
       // The latest prompt, and the spoken turn that follows it. A turn which
       // was already under way when the prompt left cannot be its answer.
       let prompt;
@@ -252,7 +305,7 @@ export function observeVertex(
       // a turn until a turn ends that left no tool result unanswered.
       const followTurn = (seq, content, audio, called) => {
         if (audio || called || content?.modelTurn) {
-          if (!turn) publish({ socket, busy: true });
+          if (!turn) publish({ socket, dialogue: true, busy: true });
           turn ??= { first: seq };
         }
         if (called) turn.owed = true;
@@ -261,7 +314,7 @@ export function observeVertex(
           turn.audio = true;
           if (prompt && turn.first > prompt.seq) {
             turn.question = prompt.id;
-            publish({ socket, question: prompt.id });
+            publish({ socket, dialogue: true, question: prompt.id });
           }
         }
         if (content?.interrupted === true && turn) turn.interrupted = true;
@@ -271,6 +324,7 @@ export function observeVertex(
         turn = undefined;
         publish({
           socket,
+          dialogue: true,
           complete: true,
           busy,
           ...(heard === undefined ? {} : { question: heard }),
@@ -295,11 +349,19 @@ export function observeVertex(
           let frame;
           try {
             frame = await frameOf(data);
-            if (frame.setupComplete) publish({ socket, ready: true });
+            if (frame.setupComplete) {
+              publish({
+                socket,
+                ...(isDialogue() ? { dialogue: true } : {}),
+                ready: true,
+              });
+              trace(seq, { readyMs: at });
+            }
             if (frame.usageMetadata) {
               const usage = usageSample(frame.usageMetadata);
               spend += usage.micros;
               publish({ socket, usage });
+              trace(seq, { usageEvent: true, atMs: at });
               if (spend >= stopMicros) return stop();
             }
           } catch {
@@ -313,7 +375,10 @@ export function observeVertex(
             parts.some((part) =>
               part?.inlineData?.mimeType?.startsWith?.("audio/"),
             );
-          if (readback && socket === 1)
+          if (frame.goAway) trace(seq, { goAway: true, atMs: at });
+          if (content?.turnComplete === true)
+            trace(seq, { turnComplete: true, atMs: at });
+          if (readback && isDialogue())
             readback.frame({
               seq,
               at,
@@ -339,7 +404,7 @@ export function observeVertex(
               readback.onChange?.();
           }
           const calls = frame.toolCall?.functionCalls;
-          if (socket === 1) followTurn(seq, content, audio, calls?.length > 0);
+          if (isDialogue()) followTurn(seq, content, audio, calls?.length > 0);
           else if (content?.turnComplete) publish({ socket, complete: true });
           if (role === "confirmation") {
             const heard =
@@ -370,11 +435,11 @@ export function observeVertex(
               // NativeVoiceCallRoute sees a generation-prefixed id. The
               // isolated session instead uses a worker-generated request.
               requestHash:
-                socket === 1 &&
                 role === "dialogue" &&
+                socketDialogueGen > 0 &&
                 typeof call?.id === "string" &&
                 call.id
-                  ? hashOpaqueId("1:" + call.id)
+                  ? hashOpaqueId(`${socketDialogueGen}:${call.id}`)
                   : undefined,
               detail: projectCall(call, contracts),
             }));
@@ -398,7 +463,7 @@ export function observeVertex(
         // successful primary socket sends, never a scheduled or cancelled
         // timer, tool response, transcript or isolated decision request.
         if (
-          socket === 1 &&
+          isDialogue() &&
           typeof data === "string" &&
           data.includes('"clientContent"')
         ) {
@@ -409,7 +474,11 @@ export function observeVertex(
             // A nudge asks for the turn that is still missing. Any other
             // prompt replaces what the model was asked to say.
             prompt = { id: ++promptCount, seq: sequence };
-            publish({ socket, prompt: { id: prompt.id, kind, ms: sentAt } });
+            publish({
+              socket,
+              dialogue: true,
+              prompt: { id: prompt.id, kind, ms: sentAt },
+            });
           }
           if (kind) readback?.onChange?.();
         }
@@ -455,7 +524,8 @@ export function observeVertex(
                 : declarations?.length > 1
                   ? "dialogue"
                   : "unknown";
-            trace(seq, { setupRole: role });
+            if (role === "dialogue") socketDialogueGen = ++dialogueGenerations;
+            trace(seq, { setupRole: role, setupMs: sentAt });
             judgment("opened", sentAt);
           }
           for (const item of frame.toolResponse?.functionResponses ?? []) {
@@ -491,15 +561,18 @@ export function observeVertex(
       };
       this.addEventListener("close", (event) => {
         const code = event?.code;
+        const closeCode =
+          Number.isInteger(code) && code >= 1000 && code <= 4999 ? code : null;
+        const closedMs = readback ? readback.now() : null;
         const counts = dialogue();
-        if (counts && Number.isInteger(code) && code >= 1000 && code <= 4999) {
-          counts.close_code = code;
+        if (counts && closeCode !== null) {
+          counts.close_code = closeCode;
           readback.onChange?.();
         }
         const seq = sequence;
-        judgment("closed", readback ? readback.now() : null);
+        judgment("closed", closedMs);
         enqueue(() => {
-          if (!incomplete) trace(seq, { closed: true });
+          if (!incomplete) trace(seq, { closed: true, closedMs, closeCode });
         });
       });
     }
@@ -528,6 +601,65 @@ export function connectionCounts(events) {
     dialogue: values.filter((role) => role === "dialogue").length,
     confirmation: values.filter((role) => role === "confirmation").length,
   };
+}
+
+// Per-socket lifecycle summary containing only integers, booleans, and fixed
+// enum labels. Never copies wire payloads, IDs, text, or addresses.
+export function socketLifecycle(events) {
+  const rows = new Map();
+  for (const { socket, trace } of events) {
+    if (!trace || !Number.isInteger(socket) || socket < 1) continue;
+    let row = rows.get(socket);
+    if (!row) {
+      row = {
+        socket,
+        role: "unknown",
+        opened_ms: null,
+        setup_ms: null,
+        ready_ms: null,
+        closed_ms: null,
+        close_code: null,
+        last_event: null,
+        usage_events: 0,
+        go_away: false,
+      };
+      rows.set(socket, row);
+    }
+    if (trace.openedMs !== undefined) {
+      row.opened_ms ??= trace.openedMs;
+      row.last_event = "opened";
+    }
+    if (trace.setupRole) {
+      row.role =
+        row.role !== "unknown" && row.role !== trace.setupRole
+          ? "unknown"
+          : trace.setupRole;
+      if (trace.setupMs !== undefined) row.setup_ms ??= trace.setupMs;
+      row.last_event = "setup";
+    }
+    if (trace.readyMs !== undefined) {
+      row.ready_ms ??= trace.readyMs;
+      row.last_event = "setup_complete";
+    }
+    if (trace.calls) row.last_event = "tool_call";
+    if (trace.sent) row.last_event = "tool_response";
+    if (trace.model) row.last_event = "model_turn";
+    if (trace.turnComplete) row.last_event = "turn_complete";
+    if (trace.usageEvent) {
+      row.usage_events++;
+      row.last_event = "usage";
+    }
+    if (trace.goAway) {
+      row.go_away = true;
+      row.last_event = "go_away";
+    }
+    if (trace.closed) {
+      if (trace.closedMs !== undefined) row.closed_ms = trace.closedMs;
+      if (trace.closeCode !== undefined) row.close_code = trace.closeCode;
+      row.last_event = "closed";
+    }
+  }
+  return [...rows.values()].sort((a, b) => a.socket - b.socket);
 }
 
 const maxTranscriptRows = 40;
