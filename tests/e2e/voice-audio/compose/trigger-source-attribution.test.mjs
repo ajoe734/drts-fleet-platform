@@ -775,10 +775,7 @@ test("offline discovery collects trigger-source-attribution.test.mjs", () => {
   const tracked = execFileSync("git", ["ls-files"], { encoding: "utf8" })
     .trim()
     .split("\n");
-  const files = discoverOfflineFiles([
-    ...tracked,
-    "tests/e2e/voice-audio/compose/trigger-source-attribution.test.mjs",
-  ]);
+  const files = discoverOfflineFiles(tracked);
   assert.ok(
     files.includes(
       "tests/e2e/voice-audio/compose/trigger-source-attribution.test.mjs",
