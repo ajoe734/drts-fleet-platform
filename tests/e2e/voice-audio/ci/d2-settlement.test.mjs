@@ -807,6 +807,88 @@ test("a one-micro overrun is never truncated, even without settlement bytes", as
   await refused(exact, "budget_exceeded", hold + 1);
 });
 
+test("an unmapped charge on the pinned bill cannot hide an overrun", async () => {
+  const f = await fixture("cancelled", { cost: hold - 100_000 });
+  delete f.evidence.record;
+  f.bill.billedUsdMicros = 4_500_000;
+  f.bill.groundingUsdMicros = 600_000;
+  sealBill(f);
+  await refused(f, "budget_exceeded", 4_500_000);
+  // Without an independent digest match the bytes cannot establish a cost.
+  f.control.costReceipt = artifactRef(id("different bill"));
+  await refused(f, "cost_receipt_unverified");
+});
+
+test("a pinned bill reports its overrun even when its bindings disagree", async () => {
+  const original = await fixture("cancelled");
+  for (const [key, value] of Object.entries({
+    conclusion: "failure",
+    runSha256: id("another run"),
+    controllerSha: "ab".repeat(20),
+    pricingSha256: id("another rate"),
+  })) {
+    const f = structuredClone(original);
+    f.bill.billedUsdMicros = 4_500_000;
+    f.bill[key] = value;
+    sealBill(f);
+    await refused(f, "budget_exceeded", 4_500_000);
+  }
+});
+
+test("a forced stop before publication preserves the bill without a run digest", async () => {
+  const f = await fixture("timed_out", { cost: 4_500_000 });
+  for (const key of ["source", "artifacts", "upload", "record", "receiptBytes"])
+    delete f.evidence[key];
+  delete f.control.uploadControl.runSha256;
+  delete f.bill.runSha256;
+  sealBill(f);
+  await refused(f, "budget_exceeded", 4_500_000);
+  f.bill.runSha256 = null;
+  sealBill(f);
+  await refused(f, "budget_exceeded", 4_500_000);
+});
+
+test("a cancelled partial batch retains observed usage before billing arrives", async () => {
+  const f = await fixture("cancelled", { cost: 4_500_000, mixed: true });
+  f.evidence.source.bundle.cases.pop();
+  delete f.evidence.costBytes;
+  delete f.evidence.record;
+  delete f.evidence.receiptBytes;
+  await refused(f, "budget_exceeded", 4_500_000);
+});
+
+test("a missing hold, invalid conclusion or uncloneable pin cannot mask an overrun", async () => {
+  const original = await fixture("cancelled", { cost: 6_500_000 });
+  for (const change of [
+    (f) => delete f.control.holdUsdMicros,
+    (f) => delete f.control.uploadControl.conclusion,
+    (f) => (f.pin = () => {}),
+  ]) {
+    const f = structuredClone(original);
+    change(f);
+    assert.deepEqual(
+      await verify(f),
+      result(
+        f.control.uploadControl.conclusion ?? null,
+        6_500_000,
+        "budget_exceeded",
+      ),
+    );
+  }
+});
+
+test("the highest reported amount survives conflicting totals and damaged rows", async () => {
+  const f = await fixture("cancelled", { cost: 4_100_000 });
+  f.bill.billedUsdMicros = 4_200_000;
+  f.bill.cases[0].jobCpuUsdMicros += 200_000;
+  f.bill.cases[0].attemptIdHash = "invalid";
+  sealBill(f);
+  await refused(f, "budget_exceeded", 4_300_000);
+  f.evidence.record.settledUsdMicros = 4_400_000;
+  f.pin = () => {};
+  await refused(f, "budget_exceeded", 4_400_000);
+});
+
 test("cleanup, publication, all staged bytes and the exact envelope are mandatory", async () => {
   const original = await fixture("success");
   for (const change of [
