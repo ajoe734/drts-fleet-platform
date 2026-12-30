@@ -538,6 +538,10 @@ export function triggerApi({
       );
     });
     try {
+      if (ingress?.rejectBeforeObserve?.()) {
+        healthy();
+        check(false, "trigger_source_error");
+      }
       const operation = through(url, request);
       ingress?.entered?.();
       await operation;

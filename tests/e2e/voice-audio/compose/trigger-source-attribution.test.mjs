@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { discoverOfflineFiles } from "../ci/discovery.mjs";
+import { digestBytes } from "../evidence/format.mjs";
 import { formalReply } from "../scenario/formal-wire.mjs";
 import { observeBookingApi } from "./drive-call.mjs";
 import {
@@ -1677,4 +1678,519 @@ test("positive control: valid same-session request after pending admission resol
   assert.deepEqual(s.foreign, { ari: 0, voiceApi: 0 });
   assert.equal(s.sourceError, undefined);
   assert.equal(s.voiceApiSource, undefined);
+});
+
+test("F3: conflicting StasisStart targeting current session rejects events before forwarding", async (t) => {
+  const r = await runScenario(t, {
+    kind: "conflictingStasisStart",
+    targetSession: current,
+  });
+  assert.equal(r.rejected, true);
+  assert.equal(r.rejectionCount, 1);
+  assert.equal(r.forwarded, 0);
+  assert.equal(r.played, 0);
+  assert.equal(r.commands, 0);
+  assert.deepEqual(r.foreignAfterReject, { ari: 0, voiceApi: 1 });
+  assert.deepEqual(r.trace.sourceError, EXPECTED_SOURCE_ERROR);
+  assert.deepEqual(r.trace.voiceApiSource, {
+    category: "unknown",
+    requestKind: "events",
+    stage: "session_ready",
+    carrierObserved: true,
+    admissionState: "unknown",
+    sameSessionVerifiable: false,
+    sameSession: null,
+    previousSessionMatch: null,
+    ordinal: 2,
+    atMs: 563,
+    sinceLastEventMs: 213,
+    sinceLastFrameMs: 0,
+    sinceCarrierStasisMs: 273,
+  });
+  assertClosedVocabulary(r.trace.voiceApiSource);
+});
+
+async function runBindingIntegrityScenario(
+  t,
+  {
+    emitCalling = true,
+    initialNow = 290,
+    readCall,
+    admitSession = () => current,
+  } = {},
+) {
+  const library = await loadScenarioTriggers({ candidateSha, env: {} });
+  let forwarded = 0;
+  let rejectionCount = 0;
+  let played = 0;
+  let wire = 0;
+  const connection = digestBytes("connection");
+
+  const proxy = await observeBookingApi({
+    baseUrl: "http://127.0.0.1:1/api",
+    port: 0,
+    candidateSha,
+    inline: true,
+  });
+
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(new URL(url).hostname, "127.0.0.1");
+    const admission = new URL(url).pathname.endsWith("/pbx/admissions");
+    const request = JSON.parse(Buffer.from(init.body).toString());
+    if (!admission) forwarded++;
+    const reply = formalReply(
+      admission ? { sessionId: admitSession(request) } : {},
+    );
+    reply.headers.set("x-drts-candidate-sha", candidateSha);
+    return reply;
+  });
+
+  const send = (path, body = {}) =>
+    proxy.forward(
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        url: "/api/callcenter/voice/" + path,
+      },
+      Buffer.from(JSON.stringify(body)),
+    );
+  const admit = (id) => send("pbx/admissions", { providerCallId: id });
+  const post = (id, path, body = {}) =>
+    send("sessions/" + encodeURIComponent(id) + "/" + path, body);
+
+  const controller = new AbortController();
+  let now = initialNow;
+  let frame;
+  const clock = { now: () => now, at: () => () => {} };
+  const ctx = await prepareScenario({ library, id: "VA-A01", clock });
+  const dialog = createScenarioCall(ctx, {
+    signal: controller.signal,
+    makeUa({ onFrame }) {
+      frame = onFrame;
+      return {
+        dial() {},
+        play() {
+          played++;
+        },
+        hangup() {},
+      };
+    },
+  });
+  const trigger = dialog.start();
+  const api = triggerApi({
+    context: ctx,
+    line: dialog.line,
+    healthy: dialog.healthy,
+    trigger,
+    readCall,
+    onFailure: (error) => {
+      assert.equal(error.code, "trigger_source_error");
+      rejectionCount++;
+    },
+  });
+  const detach = proxy.onVoice((...args) => api.observe(...args));
+  const channel = { id: "current-leg", protocol_id: ctx.callId };
+  const ari = (type, fields = {}) =>
+    dialog.line.observeAri(JSON.stringify({ type, channel, ...fields }));
+  const emit = (type, atMs, fields = {}) => frame({ type, atMs, ...fields });
+  if (emitCalling) {
+    now = 290;
+    emit("calling", 284, { callId: ctx.callId });
+  }
+  const stasis = (overrideId) =>
+    ari(
+      "StasisStart",
+      overrideId
+        ? { channel: { id: overrideId, protocol_id: ctx.callId } }
+        : {},
+    );
+  function bridge() {
+    now = 350;
+    emit("answered", 336, { status: 200 });
+    ari("ChannelEnteredBridge", { bridge: { id: "bridge" } });
+    emit("rtp", 349, { direction: "ua_to_pbx_rtp" });
+    emit("rtp", 349, { direction: "pbx_to_ua_rtp" });
+    now = 563;
+    emit("speech_started", 563, { id: 1 });
+  }
+  function matchedConfirm(sessionId = current, proposalRef = "prop-secret-f3f4") {
+    const providerCallId = String(++wire);
+    dialog.line.observeProvider({
+      event_type: "arguments_complete",
+      provider: "openai",
+      connection_sha256: connection,
+      call_id_sha256: digestBytes(providerCallId),
+      tool_name: "respond_to_confirmation",
+    });
+    return {
+      toolCall: {
+        name: "respond_to_confirmation",
+        args: {
+          decision: "confirm",
+          proposal_ref: proposalRef,
+          phone: secretPhone,
+          transcript: secretTranscript,
+          detail: secretErrorText,
+        },
+      },
+      trustedContext: {
+        voiceSessionId: sessionId,
+        providerCallId,
+        providerConnectionGeneration: 1,
+      },
+    };
+  }
+  function stats() {
+    const diag = dialog.line.diagnostics();
+    return {
+      forwarded,
+      played,
+      rejectionCount,
+      commands: trigger.commands().length,
+      foreign: diag.foreign,
+      unmatchedTools: diag.unmatchedTools,
+      held: diag.held,
+      recordingToolEvents: dialog.line
+        .recording()
+        .filter(
+          (e) =>
+            e.type === "tool_call_started" ||
+            e.type === "tool_call_completed",
+        ).length,
+      sourceError: structuredClone(ctx.trace.sourceError),
+      voiceApiSource: structuredClone(ctx.trace.voiceApiSource),
+    };
+  }
+
+  t.after(async () => {
+    controller.abort();
+    dialog.hangup();
+    await trigger.done;
+    detach();
+    await proxy.close();
+  });
+
+  return {
+    send,
+    admit,
+    post,
+    stasis,
+    bridge,
+    matchedConfirm,
+    healthy: dialog.healthy,
+    stats,
+  };
+}
+
+function assertCleanRejectionNoToolEffects(s, expectedSource) {
+  assert.equal(s.rejectionCount, 1);
+  assert.equal(s.forwarded, 0);
+  assert.equal(s.played, 0);
+  assert.equal(s.commands, 0);
+  assert.deepEqual(s.foreign, { ari: 0, voiceApi: 1 });
+  assert.deepEqual(s.unmatchedTools, []);
+  assert.equal(s.held.includes("tool_call_started"), false);
+  assert.equal(s.held.includes("tool_call_completed"), false);
+  assert.equal(s.recordingToolEvents, 0);
+  assert.deepEqual(s.sourceError, EXPECTED_SOURCE_ERROR);
+  assert.deepEqual(s.voiceApiSource, expectedSource);
+  assertClosedVocabulary(s.voiceApiSource);
+  const serialized = JSON.stringify(s.voiceApiSource);
+  for (const secret of [
+    current,
+    unrelated,
+    secretPhone,
+    secretTranscript,
+    secretErrorText,
+    "prop-secret-f3f4",
+  ]) {
+    assert.equal(serialized.includes(secret), false, `leaked ${secret}`);
+  }
+}
+
+test("F4: malformed admission before StasisStart rejects tool-executions with no unmatched or held tool events (no wire event)", async (t) => {
+  let readCallCount = 0;
+  const h = await runBindingIntegrityScenario(t, {
+    emitCalling: false,
+    initialNow: 118,
+    readCall: async () => {
+      readCallCount++;
+      throw Error("must not read call for malformed admission");
+    },
+  });
+  await h.send("pbx/admissions", {});
+  await assert.rejects(
+    h.post(current, "tool-executions", {
+      toolCall: {
+        name: "respond_to_confirmation",
+        args: { decision: "confirm", proposal_ref: "prop-secret-f3f4" },
+      },
+      trustedContext: { voiceSessionId: current, providerCallId: "fixture" },
+    }),
+    (err) => err.code === "trigger_source_error",
+  );
+  assert.equal(readCallCount, 0);
+  assertCleanRejectionNoToolEffects(h.stats(), {
+    category: "unknown",
+    requestKind: "tool_executions",
+    stage: "sip_invite",
+    carrierObserved: false,
+    admissionState: "unknown",
+    sameSessionVerifiable: false,
+    sameSession: null,
+    previousSessionMatch: null,
+    ordinal: 2,
+    atMs: 118,
+    sinceLastEventMs: null,
+    sinceLastFrameMs: null,
+    sinceCarrierStasisMs: null,
+  });
+});
+
+test("F4: malformed admission before StasisStart rejects matched-wire confirmation tool-executions without tool observation side effects", async (t) => {
+  let readCallCount = 0;
+  const h = await runBindingIntegrityScenario(t, {
+    emitCalling: false,
+    initialNow: 118,
+    readCall: async () => {
+      readCallCount++;
+      throw Error("must not read call for malformed admission");
+    },
+  });
+  await h.send("pbx/admissions", {});
+  await assert.rejects(
+    h.post(current, "tool-executions", h.matchedConfirm(current)),
+    (err) => err.code === "trigger_source_error",
+  );
+  assert.equal(readCallCount, 0);
+  assertCleanRejectionNoToolEffects(h.stats(), {
+    category: "unknown",
+    requestKind: "tool_executions",
+    stage: "sip_invite",
+    carrierObserved: false,
+    admissionState: "unknown",
+    sameSessionVerifiable: false,
+    sameSession: null,
+    previousSessionMatch: null,
+    ordinal: 2,
+    atMs: 118,
+    sinceLastEventMs: null,
+    sinceLastFrameMs: null,
+    sinceCarrierStasisMs: null,
+  });
+});
+
+test("F3: late conflicting StasisStart after admission rejects matched-wire confirmation tool-executions before observation", async (t) => {
+  let readCallCount = 0;
+  const h = await runBindingIntegrityScenario(t, {
+    readCall: async () => {
+      readCallCount++;
+      throw Error("must not read call on conflicting StasisStart");
+    },
+  });
+  h.stasis();
+  h.bridge();
+  await h.admit("current-leg");
+  h.stasis("second-leg");
+  await assert.rejects(
+    h.post(current, "tool-executions", h.matchedConfirm(current)),
+    (err) => err.code === "trigger_source_error",
+  );
+  assert.throws(() => h.healthy(), /trigger_source_error/u);
+  assert.equal(readCallCount, 0);
+  assertCleanRejectionNoToolEffects(h.stats(), {
+    category: "unknown",
+    requestKind: "tool_executions",
+    stage: "session_ready",
+    carrierObserved: true,
+    admissionState: "unknown",
+    sameSessionVerifiable: false,
+    sameSession: null,
+    previousSessionMatch: null,
+    ordinal: 2,
+    atMs: 563,
+    sinceLastEventMs: 213,
+    sinceLastFrameMs: 0,
+    sinceCarrierStasisMs: 273,
+  });
+});
+
+test("F3: second channel admitted to same session rejects matched-wire confirmation tool-executions before observation", async (t) => {
+  let readCallCount = 0;
+  const h = await runBindingIntegrityScenario(t, {
+    readCall: async () => {
+      readCallCount++;
+      throw Error("must not read call when two channels share a session");
+    },
+  });
+  h.stasis();
+  h.bridge();
+  await h.admit("current-leg");
+  await h.admit("other-leg");
+  await assert.rejects(
+    h.post(current, "tool-executions", h.matchedConfirm(current)),
+    (err) => err.code === "trigger_source_error",
+  );
+  assert.equal(readCallCount, 0);
+  assertCleanRejectionNoToolEffects(h.stats(), {
+    category: "unknown",
+    requestKind: "tool_executions",
+    stage: "session_ready",
+    carrierObserved: true,
+    admissionState: "unknown",
+    sameSessionVerifiable: false,
+    sameSession: null,
+    previousSessionMatch: null,
+    ordinal: 3,
+    atMs: 563,
+    sinceLastEventMs: 213,
+    sinceLastFrameMs: 0,
+    sinceCarrierStasisMs: 273,
+  });
+});
+
+test("F3: same channel re-admitted to different session rejects matched-wire confirmation tool-executions before observation", async (t) => {
+  let calls = 0;
+  let readCallCount = 0;
+  const h = await runBindingIntegrityScenario(t, {
+    admitSession: () => (++calls === 1 ? current : unrelated),
+    readCall: async () => {
+      readCallCount++;
+      throw Error("must not read call when channel re-admits to another session");
+    },
+  });
+  h.stasis();
+  h.bridge();
+  await h.admit("current-leg");
+  await h.admit("current-leg");
+  await assert.rejects(
+    h.post(unrelated, "tool-executions", h.matchedConfirm(unrelated)),
+    (err) => err.code === "trigger_source_error",
+  );
+  assert.equal(readCallCount, 0);
+  assertCleanRejectionNoToolEffects(h.stats(), {
+    category: "unknown",
+    requestKind: "tool_executions",
+    stage: "session_ready",
+    carrierObserved: true,
+    admissionState: "unknown",
+    sameSessionVerifiable: false,
+    sameSession: null,
+    previousSessionMatch: null,
+    ordinal: 3,
+    atMs: 563,
+    sinceLastEventMs: 213,
+    sinceLastFrameMs: 0,
+    sinceCarrierStasisMs: 273,
+  });
+});
+
+for (const spec of [
+  {
+    name: "duplicate same-channel StasisStart",
+    setup: async (h) => {
+      h.stasis();
+      h.stasis("current-leg");
+      h.bridge();
+      await h.admit("current-leg");
+    },
+  },
+  {
+    name: "sequential same-channel re-admission returning same session",
+    setup: async (h) => {
+      h.stasis();
+      h.bridge();
+      await h.admit("current-leg");
+      await h.admit("current-leg");
+    },
+  },
+]) {
+  test("positive control: " + spec.name + " forwards matched confirmation tool-executions once", async (t) => {
+    const h = await runBindingIntegrityScenario(t);
+    await spec.setup(h);
+    const res = await h.post(
+      current,
+      "tool-executions",
+      h.matchedConfirm(current),
+    );
+    assert.equal(res.statusCode, 201);
+    const s = h.stats();
+    assert.equal(s.forwarded, 1);
+    assert.equal(s.rejectionCount, 0);
+    assert.deepEqual(s.foreign, { ari: 0, voiceApi: 0 });
+    assert.equal(s.sourceError, undefined);
+    assert.equal(s.voiceApiSource, undefined);
+  });
+}
+
+test("negative controls: true cross-session and normal beforeStasis confirmation tool-executions reject with zero tool side effects", async (t) => {
+  {
+    let readCallCount = 0;
+    const h = await runBindingIntegrityScenario(t, {
+      readCall: async () => {
+        readCallCount++;
+        throw Error("must not read call on cross-session tool");
+      },
+    });
+    h.stasis();
+    h.bridge();
+    await h.admit("current-leg");
+    await assert.rejects(
+      h.post(unrelated, "tool-executions", h.matchedConfirm(unrelated)),
+      (err) => err.code === "trigger_source_error",
+    );
+    assert.equal(readCallCount, 0);
+    assertCleanRejectionNoToolEffects(h.stats(), {
+      category: "bound_other_session",
+      requestKind: "tool_executions",
+      stage: "session_ready",
+      carrierObserved: true,
+      admissionState: "bound",
+      sameSessionVerifiable: true,
+      sameSession: false,
+      previousSessionMatch: null,
+      ordinal: 2,
+      atMs: 563,
+      sinceLastEventMs: 213,
+      sinceLastFrameMs: 0,
+      sinceCarrierStasisMs: 273,
+    });
+  }
+  {
+    let readCallCount = 0;
+    const h = await runBindingIntegrityScenario(t, {
+      emitCalling: false,
+      initialNow: 118,
+      readCall: async () => {
+        readCallCount++;
+        throw Error("must not read call before StasisStart");
+      },
+    });
+    await assert.rejects(
+      h.post(current, "tool-executions", {
+        toolCall: {
+          name: "respond_to_confirmation",
+          args: { decision: "confirm", proposal_ref: "prop-secret-f3f4" },
+        },
+        trustedContext: { voiceSessionId: current, providerCallId: "fixture" },
+      }),
+      (err) => err.code === "trigger_source_error",
+    );
+    assert.equal(readCallCount, 0);
+    assertCleanRejectionNoToolEffects(h.stats(), {
+      category: "awaiting_stasis",
+      requestKind: "tool_executions",
+      stage: "sip_invite",
+      carrierObserved: false,
+      admissionState: "not_observed",
+      sameSessionVerifiable: false,
+      sameSession: null,
+      previousSessionMatch: null,
+      ordinal: 1,
+      atMs: 118,
+      sinceLastEventMs: null,
+      sinceLastFrameMs: null,
+      sinceCarrierStasisMs: null,
+    });
+  }
 });

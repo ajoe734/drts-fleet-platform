@@ -1,7 +1,9 @@
 // De-identified observer of the createScenarioCall / triggerApi boundary.
-// Fails closed on unverifiable `sessions` POSTs (missing session segment or
-// before carrier StasisStart) via line.diagnostics().foreign.voiceApi without
-// altering valid same-session forwarding, timing, or admission logic.
+// Fails closed before observation on unverifiable or contradictory `sessions`
+// POSTs (missing session segment, before carrier StasisStart, pending or
+// ambiguous binding, or another session/leg) via
+// line.diagnostics().foreign.voiceApi without altering valid same-session
+// forwarding, timing, or admission logic.
 // Each library carries at most the preceding call's unambiguously bound
 // session token, so no raw identifier is retained across calls or emitted.
 
@@ -94,6 +96,26 @@ function isObjectLike(value) {
   return (
     (typeof value === "object" && value !== null) || typeof value === "function"
   );
+}
+
+function bodyText(body) {
+  if (typeof body === "string") return body;
+  if (ArrayBuffer.isView(body)) {
+    return Buffer.from(
+      body.buffer,
+      body.byteOffset,
+      body.byteLength,
+    ).toString("utf8");
+  }
+  return String(body);
+}
+
+async function readResponseText(response) {
+  try {
+    return await response.clone().text();
+  } catch {
+    return undefined;
+  }
 }
 
 function classifySessionRequest(rest) {
@@ -214,6 +236,96 @@ export function trackTriggerSource(
     return result;
   };
 
+  function startAdmission(request) {
+    const key = diagnostic(() => {
+      const providerCallId = JSON.parse(bodyText(request?.body))
+        ?.providerCallId;
+      return nonEmptyString(providerCallId)
+        ? hashId("channel", providerCallId)
+        : undefined;
+    });
+    if (!key || pending.get(key)) {
+      uncertainBinding();
+      return undefined;
+    }
+    pending.set(key, (pending.get(key) ?? 0) + 1);
+    let completed = false;
+    return {
+      done(reply) {
+        diagnostic(() => {
+          if (completed) return;
+          completed = true;
+          const remaining = (pending.get(key) ?? 1) - 1;
+          if (remaining > 0) pending.set(key, remaining);
+          else pending.delete(key);
+          const session =
+            reply?.statusCode >= 200 && reply.statusCode < 300
+              ? diagnostic(() => {
+                  const sessionId = JSON.parse(bodyText(reply.body))?.data
+                    ?.session_id;
+                  return nonEmptyString(sessionId)
+                    ? hashId("session", sessionId)
+                    : undefined;
+                })
+              : undefined;
+          if (
+            !session ||
+            (admitted.has(key) && admitted.get(key) !== session)
+          ) {
+            uncertainBinding();
+          } else {
+            admitted.set(key, session);
+            updateKnown();
+          }
+        });
+      },
+    };
+  }
+
+  function recordVoiceApiSource(snapshot, ordinal) {
+    trace.voiceApiSource = {
+      category: snapshot.category,
+      requestKind: snapshot.requestKind,
+      stage: snapshot.stage,
+      carrierObserved: snapshot.carrierObserved,
+      admissionState: snapshot.admissionState,
+      sameSessionVerifiable: snapshot.sameSessionVerifiable,
+      sameSession: snapshot.sameSession,
+      previousSessionMatch: snapshot.previousSessionMatch,
+      ordinal,
+      atMs: snapshot.at,
+      sinceLastEventMs: relativeMs(snapshot.at, snapshot.lastEventAtMs),
+      sinceLastFrameMs: relativeMs(snapshot.at, snapshot.lastFrameAtMs),
+      sinceCarrierStasisMs: snapshot.carrierObserved
+        ? relativeMs(snapshot.at, carrierStasisAtMs)
+        : null,
+    };
+  }
+
+  const rawObserveFetch = line.observeFetch;
+  line.observeFetch = (fetchImpl) => {
+    const wrapped = rawObserveFetch(fetchImpl);
+    return async (url, init = {}) => {
+      const parsed = parseVoiceApiRoute(url, init);
+      if (parsed?.scope !== "pbx" || parsed.id !== "admissions") {
+        return wrapped(url, init);
+      }
+      const admission = startAdmission(init);
+      let response;
+      try {
+        response = await wrapped(url, init);
+        return response;
+      } finally {
+        if (admission) {
+          const body = response ? await readResponseText(response) : undefined;
+          admission.done(
+            response ? { statusCode: response.status, body } : undefined,
+          );
+        }
+      }
+    };
+  };
+
   startByLine.set(line, (url, request) => {
     const parsed = parseVoiceApiRoute(url, request);
     if (!parsed) return undefined;
@@ -221,48 +333,7 @@ export function trackTriggerSource(
     const ordinal = ++order;
 
     if (scope === "pbx" && id === "admissions") {
-      const key = diagnostic(() => {
-        const providerCallId = JSON.parse(String(request.body))?.providerCallId;
-        return nonEmptyString(providerCallId)
-          ? hashId("channel", providerCallId)
-          : undefined;
-      });
-      if (!key || pending.get(key)) {
-        uncertainBinding();
-        return undefined;
-      }
-      pending.set(key, (pending.get(key) ?? 0) + 1);
-      let completed = false;
-      return {
-        done(reply) {
-          diagnostic(() => {
-            if (completed) return;
-            completed = true;
-            const remaining = (pending.get(key) ?? 1) - 1;
-            if (remaining > 0) pending.set(key, remaining);
-            else pending.delete(key);
-            const session =
-              reply?.statusCode >= 200 && reply.statusCode < 300
-                ? diagnostic(() => {
-                    const sessionId = JSON.parse(String(reply.body))?.data
-                      ?.session_id;
-                    return nonEmptyString(sessionId)
-                      ? hashId("session", sessionId)
-                      : undefined;
-                  })
-                : undefined;
-            if (
-              !session ||
-              (admitted.has(key) && admitted.get(key) !== session)
-            ) {
-              uncertainBinding();
-            } else {
-              admitted.set(key, session);
-              updateKnown();
-            }
-          });
-        },
-      };
+      return undefined;
     }
 
     if (scope !== "sessions") return undefined;
@@ -277,15 +348,18 @@ export function trackTriggerSource(
       const stage = VOICE_API_CALL_STAGES.includes(rawStage)
         ? rawStage
         : "unknown";
-      const lastEventAtMs = safeNonNegInt(line.recording().at(-1)?.atMs);
-      const lastFrameAtMs = safeNonNegInt(frames.at(-1)?.atMs);
+      const lastEventAtMs = safeNonNegInt(
+        diagnostic(() => line.recording().at(-1)?.atMs),
+      );
+      const lastFrameAtMs = safeNonNegInt(
+        diagnostic(() => frames.at(-1)?.atMs),
+      );
       const requestKind = classifySessionRequest(rest);
       const hasSessionId = nonEmptyString(id);
       const token = hasSessionId
         ? diagnostic(() => hashId("session", id))
         : undefined;
       const carrierObserved = Boolean(carrier);
-      const unverified = !hasSessionId || !carrierObserved;
       const bound = carrierObserved ? admitted.get(carrier) : undefined;
       const carrierPending = carrierObserved
         ? Boolean(pending.get(carrier))
@@ -295,6 +369,13 @@ export function trackTriggerSource(
         carrierObserved && token
           ? [...admitted].some(([k, s]) => k !== carrier && s === token)
           : false;
+      const verifiedSameSession =
+        !ambiguous &&
+        Boolean(token) &&
+        carrierObserved &&
+        !carrierPending &&
+        bound === token &&
+        !elsewhere;
 
       let category = "unknown";
       let admissionState = "unknown";
@@ -345,7 +426,7 @@ export function trackTriggerSource(
         at,
         rawBeforeForeign,
         beforeForeign,
-        unverified,
+        verifiedSameSession,
         stage,
         lastEventAtMs,
         lastFrameAtMs,
@@ -366,13 +447,31 @@ export function trackTriggerSource(
 
     let settled = false;
     return {
+      rejectBeforeObserve() {
+        if (snapshot.verifiedSameSession) return false;
+        diagnostic(() => {
+          if (settled) return;
+          settled = true;
+          extraForeignVoiceApi += 1;
+          const afterForeign =
+            rawDiagnostics().foreign.voiceApi + extraForeignVoiceApi;
+          if (
+            snapshot.beforeForeign === 0 &&
+            afterForeign === 1 &&
+            !trace.voiceApiSource
+          ) {
+            recordVoiceApiSource(snapshot, ordinal);
+          }
+        });
+        return true;
+      },
       entered() {
         diagnostic(() => {
           if (settled) return;
           settled = true;
           const rawAfterForeign = rawDiagnostics().foreign.voiceApi;
           if (
-            snapshot.unverified &&
+            !snapshot.verifiedSameSession &&
             rawAfterForeign === snapshot.rawBeforeForeign
           ) {
             extraForeignVoiceApi += 1;
@@ -382,11 +481,7 @@ export function trackTriggerSource(
             snapshot.beforeForeign === 0 &&
             afterForeign === 0 &&
             !ambiguous &&
-            snapshot.token &&
-            snapshot.carrierObserved &&
-            !snapshot.carrierPending &&
-            snapshot.bound === snapshot.token &&
-            !snapshot.elsewhere
+            snapshot.verifiedSameSession
           ) {
             current.known = { hashId, token: snapshot.token };
             return;
@@ -396,23 +491,7 @@ export function trackTriggerSource(
             afterForeign === 1 &&
             !trace.voiceApiSource
           ) {
-            trace.voiceApiSource = {
-              category: snapshot.category,
-              requestKind: snapshot.requestKind,
-              stage: snapshot.stage,
-              carrierObserved: snapshot.carrierObserved,
-              admissionState: snapshot.admissionState,
-              sameSessionVerifiable: snapshot.sameSessionVerifiable,
-              sameSession: snapshot.sameSession,
-              previousSessionMatch: snapshot.previousSessionMatch,
-              ordinal,
-              atMs: snapshot.at,
-              sinceLastEventMs: relativeMs(snapshot.at, snapshot.lastEventAtMs),
-              sinceLastFrameMs: relativeMs(snapshot.at, snapshot.lastFrameAtMs),
-              sinceCarrierStasisMs: snapshot.carrierObserved
-                ? relativeMs(snapshot.at, carrierStasisAtMs)
-                : null,
-            };
+            recordVoiceApiSource(snapshot, ordinal);
           }
         });
       },
