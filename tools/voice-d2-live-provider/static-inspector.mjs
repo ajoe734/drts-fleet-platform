@@ -134,10 +134,122 @@ export function inspectVaA01(candidateRoot) {
   };
 }
 
+// The probe image keeps this file at the same relative place (/app/harness and
+// /tests/fixtures), see probe.Containerfile.
+const VA_A02_BASELINE_URL = new URL(
+  "../../tests/fixtures/voice-customer-service/cases-86.json",
+  import.meta.url,
+);
+
 /**
- * VA-A02 static source audit: extracts the exact 19 tool schemas from
+ * The tools VA-A02 requires today: the 19 of the frozen case, which stays as it
+ * is, plus contact_driver, which the product added later. Returns null when the
+ * frozen case cannot be read or no longer lists 19 different tools.
+ */
+function readVaA02RequiredTools() {
+  try {
+    const rows = JSON.parse(
+      readFileSync(VA_A02_BASELINE_URL, "utf8"),
+    ).cases.filter((row) => row.case_id === "VA-A02");
+    const frozen = rows[0].reproducible_inputs.expected_tools;
+    if (rows.length !== 1 || frozen.length !== 19) return null;
+    const required = new Set([...frozen, "contact_driver"]);
+    return required.size === 20 ? required : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Says why a recorded VA-A02 matrix is incomplete, or null when every required
+ * tool has exactly one fully mapped row. The evaluator asks again, so an `ok`
+ * flag or a setup ACK without the matrix behind it cannot pass.
+ */
+export function vaA02MatrixProblem(inspection) {
+  const matrix = inspection?.handler_matrix;
+  if (!Array.isArray(matrix)) return "tool_catalog_matrix_missing";
+  const required = readVaA02RequiredTools();
+  if (!required) return "frozen_tool_baseline_unavailable";
+  const { tool_contract_version: version, tool_registry_sha256: digest } =
+    inspection;
+  const complete =
+    typeof version === "string" &&
+    !["", "unknown"].includes(version) &&
+    typeof digest === "string" &&
+    /^(?!0{64}$)[0-9a-f]{64}$/.test(digest) &&
+    inspection.gemini_uses_shared_catalog === true &&
+    inspection.openai_uses_shared_catalog === true &&
+    inspection.tool_count === required.size &&
+    matrix.length === required.size &&
+    // delete() is false for an unknown tool and for a second row of the same one.
+    matrix.every(
+      (row) =>
+        row?.in_contract_schema === true &&
+        row.in_registry === true &&
+        row.in_api_domain_ports === true &&
+        required.delete(row.tool_name),
+    );
+  return complete ? null : "tool_catalog_matrix_mismatch";
+}
+
+const TOOL_SCHEMAS_RE =
+  /export const voiceAgentToolArgsSchemas\s*=\s*\{([\s\S]*?)\n\}\s*as const;/;
+const TOOL_REGISTRY_RE =
+  /export const VOICE_AGENT_TOOL_REGISTRY[\s\S]*?=\s*\{([\s\S]*?)\n\};/;
+
+// Commented-out code is not part of the candidate.
+function withoutCommentLines(source) {
+  return source
+    .replace(/^[ \t]*\/\*[\s\S]*?\*\//gm, "")
+    .replace(/^[ \t]*\/\/.*$/gm, "");
+}
+
+// First-level keys of an object literal. A spread or quoted key becomes a name
+// that no required tool has, because a source scan cannot see what it adds.
+function firstLevelKeys(body = "") {
+  return [...body.matchAll(/^ {2}(\.{3}[\w.]+|[^\s.)}\]:]+)/gm)].map(
+    (match) => match[1],
+  );
+}
+
+// Providers are sent an entry's `name`, not its key, so the two must agree.
+function selfNamedRegistryKeys(body = "") {
+  return [...body.matchAll(/^ {2}(\w+): \{\n([\s\S]*?)^ {2}\},?$/gm)]
+    .filter(
+      ([, key, entry]) =>
+        new RegExp(`^ {4}name: "${key}",$`, "m").test(entry) &&
+        new RegExp(
+          `^ {4}argSchema: voiceAgentToolArgsSchemas\\.${key},$`,
+          "m",
+        ).test(entry),
+    )
+    .map((match) => match[1]);
+}
+
+// Only the switch that runs a provider's tool call counts. The same file has
+// other switches with the same case labels.
+function dispatchedToolNames(source) {
+  const dispatch = source.match(
+    /^( *)switch \(toolCall\.name\) \{\n([\s\S]*?)^\1\}$/m,
+  );
+  if (!dispatch) return [];
+  const label = new RegExp(`^${dispatch[1]} {2}case "([^"]+)":`, "gm");
+  return [...dispatch[2].matchAll(label)].map((match) => match[1]);
+}
+
+/** True when every `tools:` an adapter sends has an accepted origin. */
+function allToolListsFrom(source, isAccepted) {
+  const values = [...source.matchAll(/^\s*tools:\s*(.+)$/gm)].map(
+    (match) => match[1],
+  );
+  return values.length > 0 && values.every(isAccepted);
+}
+
+/**
+ * VA-A02 static source audit: extracts the candidate's tool schemas from
  * packages/contracts/src/voice-agent-tools.ts, computes canonical registry
- * SHA-256, checks OpenAI/Gemini catalog builders and API domain handler matrix.
+ * SHA-256, checks OpenAI/Gemini catalog builders and API domain handler matrix
+ * against the frozen case plus contact_driver.
  * Requires live provider setup ACK for D2 pass.
  */
 export function inspectVaA02(candidateRoot) {
@@ -191,16 +303,9 @@ export function inspectVaA02(candidateRoot) {
   );
   const toolContractVersion = versionMatch ? versionMatch[1] : "unknown";
 
-  const schemasMatch = contractSrc.match(
-    /export const voiceAgentToolArgsSchemas\s*=\s*\{([\s\S]*?)\n\}\s*as const;/,
-  );
-  const registryMatch = contractSrc.match(
-    /export const VOICE_AGENT_TOOL_REGISTRY[\s\S]*?=\s*\{([\s\S]*?)\n\};/,
-  );
-
-  const toolNames = schemasMatch
-    ? [...schemasMatch[1].matchAll(/^\s{2}([a-z_]+):\s/gm)].map((m) => m[1])
-    : [];
+  // The digest covers the source text as written, comments included.
+  const schemasMatch = contractSrc.match(TOOL_SCHEMAS_RE);
+  const registryMatch = contractSrc.match(TOOL_REGISTRY_RE);
 
   const canonicalRegistryInput = [
     `version:${toolContractVersion}`,
@@ -209,38 +314,60 @@ export function inspectVaA02(candidateRoot) {
   ].join("\n---\n");
   const toolRegistrySha256 = sha256(canonicalRegistryInput);
 
-  const geminiUsesSharedCatalog = geminiSrc.includes(
-    "buildProviderToolCatalog(",
-  );
-  const openaiUsesSharedCatalog =
-    openaiSrc.includes("buildProviderToolCatalog(") ||
-    (openaiSrc.includes("getRealtimeVoiceTools(") &&
-      sharedBridgeSrc.includes("buildProviderToolCatalog("));
+  const contractCode = withoutCommentLines(contractSrc);
+  const registryBody = contractCode.match(TOOL_REGISTRY_RE)?.[1];
+  const schemaNames = firstLevelKeys(contractCode.match(TOOL_SCHEMAS_RE)?.[1]);
+  const registryNames = firstLevelKeys(registryBody);
+  const selfNamed = selfNamedRegistryKeys(registryBody);
+  const handlerNames = dispatchedToolNames(withoutCommentLines(domainPortsSrc));
 
-  const handlerMatrix = toolNames.map((name) => ({
+  const geminiCode = withoutCommentLines(geminiSrc);
+  const geminiUsesSharedCatalog =
+    /\bfunctionDeclarations\s*=\s*buildProviderToolCatalog\(/.test(
+      geminiCode,
+    ) &&
+    allToolListsFrom(
+      geminiCode,
+      (value) => value === "[{ functionDeclarations }],",
+    );
+  const bridgeUsesSharedCatalog = /\breturn buildProviderToolCatalog\(/.test(
+    withoutCommentLines(sharedBridgeSrc),
+  );
+  const openaiUsesSharedCatalog = allToolListsFrom(
+    withoutCommentLines(openaiSrc),
+    (value) =>
+      value.startsWith("buildProviderToolCatalog(") ||
+      (value.startsWith("getRealtimeVoiceTools(") && bridgeUsesSharedCatalog),
+  );
+
+  const once = (names, name) =>
+    names.filter((entry) => entry === name).length === 1;
+  // A name known only to the registry or the API gets its own row, so a leftover
+  // tool is visible in the report instead of being skipped.
+  const extraNames = new Set(
+    [...registryNames, ...handlerNames].filter(
+      (name) => !schemaNames.includes(name),
+    ),
+  );
+  const handlerMatrix = [...schemaNames, ...extraNames].map((name) => ({
     tool_name: name,
-    in_contract_schema: true,
-    in_registry: registryMatch ? registryMatch[1].includes(`${name}:`) : false,
-    in_api_domain_ports: domainPortsSrc.includes(`case "${name}":`),
+    in_contract_schema: once(schemaNames, name),
+    in_registry: once(registryNames, name) && selfNamed.includes(name),
+    in_api_domain_ports: once(handlerNames, name),
   }));
 
-  const allMapped =
-    toolNames.length === 19 &&
-    geminiUsesSharedCatalog &&
-    openaiUsesSharedCatalog &&
-    handlerMatrix.every((m) => m.in_registry && m.in_api_domain_ports);
-
-  return {
-    ok: allMapped,
+  const inspection = {
     static_only_not_d2_pass: true,
     tool_contract_version: toolContractVersion,
     tool_registry_sha256: toolRegistrySha256,
-    tool_count: toolNames.length,
+    tool_count: schemaNames.length,
     gemini_uses_shared_catalog: geminiUsesSharedCatalog,
     openai_uses_shared_catalog: openaiUsesSharedCatalog,
     handler_matrix: handlerMatrix,
     requires_live_provider_setup_ack: true,
   };
+  const reason = vaA02MatrixProblem(inspection);
+  return { ok: reason === null, ...(reason ? { reason } : {}), ...inspection };
 }
 
 /**

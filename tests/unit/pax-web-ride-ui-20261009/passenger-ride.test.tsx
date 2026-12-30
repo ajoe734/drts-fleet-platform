@@ -16,8 +16,6 @@ import {
 } from "../../../apps/passenger-app-web/components/ride/passenger-ride-page";
 import { ComplaintForm } from "../../../apps/passenger-app-web/components/ride/complaint-form";
 
-const originalFetch = global.fetch;
-
 class MockEventSource {
   static instances: MockEventSource[] = [];
   url: string;
@@ -29,7 +27,18 @@ class MockEventSource {
   constructor(url: string) {
     this.url = url;
     MockEventSource.instances.push(this);
-    setTimeout(() => this.onopen?.(), 10);
+  }
+  static get current() {
+    const [source] = this.instances;
+    if (this.instances.length !== 1 || !source) {
+      throw new Error("Expected exactly one ride event stream");
+    }
+    return source;
+  }
+  open() {
+    if (this.closed || !this.onopen)
+      throw new Error("Ride stream is not ready");
+    this.onopen();
   }
   addEventListener(name: string, cb: (...args: any[]) => void) {
     this.listeners[name] = cb;
@@ -52,7 +61,7 @@ describe("Passenger Ride UI Acceptance", () => {
   beforeEach(() => {
     fetchCalls = [];
     MockEventSource.instances = [];
-    global.EventSource = MockEventSource as any;
+    vi.stubGlobal("EventSource", MockEventSource);
 
     const mockFetch = vi
       .fn()
@@ -72,15 +81,12 @@ describe("Passenger Ride UI Acceptance", () => {
         };
       });
     vi.stubGlobal("fetch", mockFetch);
-    if (typeof window !== "undefined") {
-      window.fetch = mockFetch;
-    }
-    global.fetch = mockFetch;
   });
 
   afterEach(() => {
-    global.fetch = originalFetch;
     cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   const cancelledRide: PassengerRideAuthorityView = {
@@ -175,6 +181,24 @@ describe("Passenger Ride UI Acceptance", () => {
     expect(screen.queryByText("客訴與遺失物表單")).toBeNull();
   });
 
+  it.each(["ride", "receipt"] as const)(
+    "keeps a 401 for a shared %s out of personal login, even with a UUID token",
+    async (kind) => {
+      const token = "98dab7a1-352b-4c63-811c-6447cc4e2437";
+      const denied = vi
+        .fn()
+        .mockResolvedValue(
+          Response.json({ error: { code: "UNAUTHORIZED" } }, { status: 401 }),
+        );
+      vi.stubGlobal("fetch", denied);
+      render(<PassengerRidePage token={token} authMode="token" kind={kind} />);
+      await screen.findByText("無法取得行程資料");
+      expect(denied.mock.calls[0]![0]).toBe(`/api/passenger-rides/${token}`);
+      expect(screen.queryByText("前往登入")).toBeNull();
+      expect(MockEventSource.instances).toHaveLength(0);
+    },
+  );
+
   it.each(["id", "token"] as const)(
     "does not expose cancelled ride actions when the %s authority read is forbidden",
     async (authMode) => {
@@ -264,13 +288,18 @@ describe("Passenger Ride UI Acceptance", () => {
       expect(MockEventSource.instances.length).toBe(1);
     });
 
-    const es = MockEventSource.instances[0];
+    const es = MockEventSource.current;
 
     // Test that the reconnect banner appears when disconnected
-    es.triggerError();
+    act(() => es.open());
+    act(() => {
+      es.triggerError();
+    });
     await waitFor(() => {
       expect(screen.getByText("連線中斷")).toBeTruthy();
     });
+    act(() => es.open());
+    expect(screen.queryByText("連線中斷")).toBeNull();
   });
 
   it("pax-web-ride_rating_receipt_history_complaint - E-18 payload and E-04 download", async () => {
@@ -292,7 +321,7 @@ describe("Passenger Ride UI Acceptance", () => {
       expect(screen.getByText("評分已送出")).toBeTruthy();
     });
 
-    expect(fetchCalls[0].body).toMatchObject({
+    expect(fetchCalls[0]?.body).toMatchObject({
       rideId: "order-uuid",
       rating: 2,
       tags: ["車內異味"],
@@ -314,8 +343,8 @@ describe("Passenger Ride UI Acceptance", () => {
       expect(screen.getByText(/表單已送出/)).toBeTruthy();
     });
 
-    expect(fetchCalls[0].body.category).toBe("service");
-    expect(fetchCalls[0].body.contactConsent).toBe(false);
+    expect(fetchCalls[0]?.body.category).toBe("service");
+    expect(fetchCalls[0]?.body.contactConsent).toBe(false);
     expect(screen.getByTestId("passenger-complaint-id").textContent).toBe(
       "complaint-uuid",
     );
@@ -484,12 +513,13 @@ describe("Passenger Ride UI Acceptance", () => {
 
     const now = Date.now();
     await act(async () => {
+      MockEventSource.current.open();
       vi.advanceTimersByTime(2000); // Trigger useEffect intervals
     });
     // Should be stale since calculatedAt was 62s ago
     expect(screen.queryByText(/司機位置更新稍有延遲/)).toBeTruthy();
 
-    const es = MockEventSource.instances[0];
+    const es = MockEventSource.current;
 
     // Simulate a reconnect or relevant SSE event to update freshness
     // The mapper uses eventType and eventVersion.
@@ -519,8 +549,6 @@ describe("Passenger Ride UI Acceptance", () => {
 
     // Verify it says it is fresh
     expect(screen.queryByText(/司機位置更新稍有延遲/)).toBeNull();
-
-    vi.useRealTimers();
   });
 
   it("A04 retry uses supported authority GET only for both account and token", async () => {
@@ -567,8 +595,8 @@ describe("Passenger Ride UI Acceptance", () => {
     });
 
     expect(fetchCalls.length).toBe(1);
-    expect(fetchCalls[0].method).toBe("GET");
-    expect(fetchCalls[0].url).toBe("/api/passenger-app/rides/ride-account");
+    expect(fetchCalls[0]?.method).toBe("GET");
+    expect(fetchCalls[0]?.url).toBe("/api/passenger-app/rides/ride-account");
     // Without valid quote, retains A04
     expect(updatedFixture?.screenId).toBe("A04");
 
@@ -593,8 +621,8 @@ describe("Passenger Ride UI Acceptance", () => {
       expect(fetchCalls.length).toBe(1);
     });
 
-    expect(fetchCalls[0].method).toBe("GET");
-    expect(fetchCalls[0].url).toBe("/api/passenger-rides/ride-token");
+    expect(fetchCalls[0]?.method).toBe("GET");
+    expect(fetchCalls[0]?.url).toBe("/api/passenger-rides/ride-token");
   });
 
   it("A04 recovery starts live SSE subscription and renders vehicle", async () => {
@@ -666,6 +694,8 @@ describe("Passenger Ride UI Acceptance", () => {
       expect(screen.getByText(/ABC-8888/)).toBeTruthy();
     });
     expect(MockEventSource.instances.length).toBe(1);
+    act(() => MockEventSource.current.open());
+    expect(screen.getByText(/ABC-8888/)).toBeTruthy();
   });
 
   it("Unrelated 409 conflict retains honest authority failure rather than A04", async () => {
@@ -761,10 +791,7 @@ describe("Passenger Ride UI Acceptance", () => {
         expect(MockEventSource.instances.length).toBe(1);
       });
 
-      await act(async () => {
-        MockEventSource.instances[0].onopen?.();
-        await Promise.resolve();
-      });
+      act(() => MockEventSource.current.open());
 
       const badge = screen.queryByText(/^位置更新於 .* 秒前$/);
       const stale = screen.queryByText("司機位置更新稍有延遲");

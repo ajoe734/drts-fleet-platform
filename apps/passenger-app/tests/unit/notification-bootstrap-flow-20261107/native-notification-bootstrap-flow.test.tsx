@@ -5,7 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // SIM boundaries: OS/native SDK/storage and HTTP only. Bootstrap, Application,
 // the Firebase adapter, session, push client and lifecycle are actual modules.
 // These tests do not prove APNs/FCM delivery or a built native binary.
-type Message = { data?: Record<string, string> };
+type Message = {
+  notification?: { title?: string; body?: string };
+  data?: Record<string, string>;
+};
 type AlertButton = { text?: string; style?: string; onPress?: () => void };
 const external = vi.hoisted(() => ({
   platform: "ios",
@@ -280,6 +283,9 @@ function httpBoundary(beforeRideResponse?: (id: string) => Promise<void>) {
     deviceSequence: 0,
     unregisterSuccess: true,
     deleteAccountStatus: 200,
+    beforeDeleteAccount: undefined as (() => Promise<void>) | undefined,
+    ridesStatus: 200,
+    refreshInvalidGrant: false,
     unexpected: [] as string[],
   };
   const calls: HttpCall[] = [];
@@ -334,6 +340,11 @@ function httpBoundary(beforeRideResponse?: (id: string) => Promise<void>) {
           });
         if (path === "/api/passenger-app/payment-methods")
           return success({ methods: [] });
+        if (path.startsWith("/api/passenger-app/rides?")) {
+          if (state.ridesStatus === 401)
+            return response({ error: { code: "unauthorized" } }, 401);
+          return success({ rides: [] });
+        }
         if (path.startsWith("/api/passenger-app/rides/")) {
           const id = decodeURIComponent(
             path.slice("/api/passenger-app/rides/".length),
@@ -348,13 +359,39 @@ function httpBoundary(beforeRideResponse?: (id: string) => Promise<void>) {
         return success({ deviceId: `sim-device-${++state.deviceSequence}` });
       if (call.method === "DELETE" && path.startsWith(`${DEVICES}/`))
         return success({ success: state.unregisterSuccess });
-      if (call.method === "DELETE" && path === "/api/passenger-app/me")
+      if (call.method === "DELETE" && path === "/api/passenger-app/me") {
+        if (state.beforeDeleteAccount) await state.beforeDeleteAccount();
         return state.deleteAccountStatus === 200
           ? success({ success: true })
           : response(
               { error: { code: "pending_payment_block" } },
               state.deleteAccountStatus,
             );
+      }
+      if (
+        call.method === "POST" &&
+        path === "/api/passenger-app/auth/refresh"
+      ) {
+        if (state.refreshInvalidGrant)
+          return response({ error: { code: "invalid_grant" } }, 401);
+      }
+      if (
+        call.method === "POST" &&
+        path === "/api/passenger-app/auth/otp/request"
+      )
+        return success({
+          success: true,
+          challenge: "sim-challenge-b",
+          message: "示意驗證碼",
+        });
+      if (
+        call.method === "POST" &&
+        path === "/api/passenger-app/auth/otp/verify"
+      )
+        return success({
+          result: "logged_in",
+          ...PAIR_B,
+        });
       if (call.method === "POST" && path === "/api/passenger-app/auth/logout")
         return success({ success: true });
     }
@@ -1101,6 +1138,294 @@ describe("configured native notifications with actual bootstrap, owner clients a
       accountId: ACCOUNT_A.drtsPassengerId,
       appId: external.appId,
     });
+    expect(f.state.unexpected).toEqual([]);
+  });
+
+  it("clears deleted account push registration even when a 401 signs out before the delete response arrives so a new account can register push", async () => {
+    external.iosStatus = 1;
+    const deleteGate = deferred<void>();
+    const deleteStarted = deferred<void>();
+    const f = httpBoundary();
+    f.state.beforeDeleteAccount = async () => {
+      deleteStarted.resolve();
+      await deleteGate.promise;
+    };
+    const { tree, runtime } = await configured(f);
+    await openNotificationSettings(tree);
+    expect(ack()).toEqual({
+      deviceId: "sim-device-1",
+      accountId: ACCOUNT_A.drtsPassengerId,
+      appId: external.appId,
+    });
+
+    f.state.unregisterSuccess = false;
+    f.state.ridesStatus = 401;
+    f.state.refreshInvalidGrant = true;
+
+    await press(tree, "account-open-delete");
+    let deletePress!: Promise<void>;
+    await nativeWork(async () => {
+      deletePress = (
+        tree.root.findByProps({ testID: "account-confirm-delete" }).props as {
+          onPress(): Promise<void>;
+        }
+      ).onPress();
+      await deleteStarted.promise;
+    });
+
+    // Navigate to history to trigger a concurrent 401 + invalid_grant before DELETE /me returns.
+    await press(tree, "app-nav-history");
+    expect(runtime.getSnapshot().phase).toBe("signed_out");
+    expect(present(tree, "app-login")).toBe(true);
+    expect(ack()).toMatchObject({ accountId: ACCOUNT_A.drtsPassengerId });
+
+    // Release Account A's confirmed DELETE /me response.
+    f.state.ridesStatus = 200;
+    f.state.refreshInvalidGrant = false;
+    await nativeWork(async () => {
+      deleteGate.resolve();
+      await deletePress;
+    });
+
+    expect(runtime.getSnapshot().phase).toBe("signed_out");
+    expect(external.stored.has(ACK_KEY)).toBe(false);
+
+    // Sign in as Account B on the login screen; push registration must succeed cleanly.
+    await press(tree, "auth-channel-email");
+    await act(async () => {
+      (
+        tree.root.findByProps({ testID: "auth-target" }).props as {
+          onChangeText(v: string): void;
+        }
+      ).onChangeText("member-b@example.invalid");
+      await flush();
+    });
+    await press(tree, "auth-request-otp");
+    await act(async () => {
+      (
+        tree.root.findByProps({ testID: "auth-code" }).props as {
+          onChangeText(v: string): void;
+        }
+      ).onChangeText("123456");
+      await flush();
+    });
+    await press(tree, "auth-verify-otp");
+
+    expect(runtime.getSnapshot().phase).toBe("active");
+    expect(runtime.getSnapshot().account?.drtsPassengerId).toBe(
+      ACCOUNT_B.drtsPassengerId,
+    );
+    expect(f.posts()).toHaveLength(2);
+    expect(f.posts()[1]?.authorization).toBe(`Bearer ${PAIR_B.accessToken}`);
+    expect(JSON.parse(f.posts()[1]!.body!).previousDeviceId).toBeUndefined();
+    expect(ack()).toEqual({
+      deviceId: "sim-device-2",
+      accountId: ACCOUNT_B.drtsPassengerId,
+      appId: external.appId,
+    });
+    expect(f.state.unexpected).toEqual([]);
+  });
+
+  it("does not clear Account B's push registration when Account A's delayed deletion confirms after Account B logs in", async () => {
+    external.iosStatus = 1;
+    const deleteGate = deferred<void>();
+    const deleteStarted = deferred<void>();
+    const f = httpBoundary();
+    f.state.beforeDeleteAccount = async () => {
+      deleteStarted.resolve();
+      await deleteGate.promise;
+    };
+    const { tree, runtime } = await configured(f);
+    await openNotificationSettings(tree);
+    expect(ack()).toMatchObject({ accountId: ACCOUNT_A.drtsPassengerId });
+
+    f.state.unregisterSuccess = false;
+    f.state.ridesStatus = 401;
+    f.state.refreshInvalidGrant = true;
+
+    await press(tree, "account-open-delete");
+    let deletePress!: Promise<void>;
+    await nativeWork(async () => {
+      deletePress = (
+        tree.root.findByProps({ testID: "account-confirm-delete" }).props as {
+          onPress(): Promise<void>;
+        }
+      ).onPress();
+      await deleteStarted.promise;
+    });
+
+    await press(tree, "app-nav-history");
+    expect(runtime.getSnapshot().phase).toBe("signed_out");
+
+    // Sign in as Account B and register B's push record BEFORE Account A's DELETE resolves.
+    f.state.ridesStatus = 200;
+    f.state.refreshInvalidGrant = false;
+    await press(tree, "auth-channel-email");
+    await act(async () => {
+      (
+        tree.root.findByProps({ testID: "auth-target" }).props as {
+          onChangeText(v: string): void;
+        }
+      ).onChangeText("member-b@example.invalid");
+      await flush();
+    });
+    await press(tree, "auth-request-otp");
+    await act(async () => {
+      (
+        tree.root.findByProps({ testID: "auth-code" }).props as {
+          onChangeText(v: string): void;
+        }
+      ).onChangeText("123456");
+      await flush();
+    });
+    await press(tree, "auth-verify-otp");
+    expect(runtime.getSnapshot().phase).toBe("active");
+    expect(runtime.getSnapshot().account?.drtsPassengerId).toBe(
+      ACCOUNT_B.drtsPassengerId,
+    );
+    const recordB = {
+      deviceId: "sim-device-B",
+      accountId: ACCOUNT_B.drtsPassengerId,
+      appId: external.appId,
+    };
+    external.stored.set(ACK_KEY, JSON.stringify(recordB));
+
+    // Now release Account A's delayed DELETE /me response.
+    await nativeWork(async () => {
+      deleteGate.resolve();
+      await deletePress;
+    });
+
+    expect(runtime.getSnapshot().phase).toBe("active");
+    expect(runtime.getSnapshot().account?.drtsPassengerId).toBe(
+      ACCOUNT_B.drtsPassengerId,
+    );
+    expect(ack()).toEqual(recordB);
+    expect(f.state.unexpected).toEqual([]);
+  });
+
+  it("shows fixed payment copy only for passenger.payment_recovery_required.v1 and rejects arbitrary pushed text", async () => {
+    const f = httpBoundary();
+    const { tree, runtime } = await configured(f);
+    expect(runtime.getSnapshot().route).toEqual({ kind: "home" });
+
+    const beforePayment = f.rides().length;
+    await nativeWork(() => {
+      for (const listener of [...external.foregroundListeners])
+        listener({
+          notification: { title: "偽造標題", body: "偽造推播內文" },
+          data: {
+            event: "passenger.payment_recovery_required.v1",
+            ride_ref: "sim-owned-payment-recovery",
+            title: "偽造資料標題",
+            body: "偽造資料內文",
+          },
+        });
+    });
+    expect(f.rides()).toHaveLength(beforePayment);
+    expect(runtime.getSnapshot().route).toEqual({ kind: "home" });
+    const paymentAlert = external.alerts.at(-1)!;
+    expect(paymentAlert.title).toBe("付款通知");
+    expect(paymentAlert.message).toBe("此行程付款需要處理，請查看行程");
+    expect(paymentAlert.buttons.map((button) => button.text)).toEqual([
+      "稍後",
+      "查看行程",
+    ]);
+    expect(paymentAlert.buttons[0]!.style).toBe("cancel");
+    for (const untrusted of [
+      "偽造標題",
+      "偽造推播內文",
+      "偽造資料標題",
+      "偽造資料內文",
+    ]) {
+      expect(paymentAlert.title).not.toContain(untrusted);
+      expect(paymentAlert.message).not.toContain(untrusted);
+    }
+    paymentAlert.buttons[0]!.onPress?.();
+    expect(f.rides()).toHaveLength(beforePayment);
+    expect(runtime.getSnapshot().route).toEqual({ kind: "home" });
+    await nativeWork(paymentAlert.buttons[1]!.onPress!);
+    expect(f.rides().at(-1)).toMatchObject({
+      path: "/api/passenger-app/rides/sim-owned-payment-recovery",
+      authorization: `Bearer ${PAIR_A.accessToken}`,
+    });
+    expect(runtime.getSnapshot().route).toEqual({
+      kind: "ride",
+      orderId: "sim-owned-payment-recovery",
+    });
+
+    await press(tree, "app-nav-home");
+
+    const fallbackCases: Array<{
+      message: Message;
+      forbidden: string[];
+      openRideId?: string;
+    }> = [
+      {
+        message: {
+          notification: { title: "任意標題A", body: "任意內文A" },
+          data: {
+            event: "passenger.driver_arrived.v1",
+            ride_ref: "sim-owned-ride-event",
+          },
+        },
+        forbidden: ["任意標題A", "任意內文A"],
+        openRideId: "sim-owned-ride-event",
+      },
+      {
+        message: {
+          notification: { title: "任意標題B", body: "任意內文B" },
+          data: {
+            event: "payment_recovery_required",
+            ride_ref: "sim-owned-internal-name",
+          },
+        },
+        forbidden: ["任意標題B", "任意內文B"],
+      },
+      {
+        message: {
+          notification: { title: "任意標題C", body: "任意內文C" },
+          data: {
+            event: "passenger.unknown.v1",
+            ride_ref: "sim-owned-unknown",
+          },
+        },
+        forbidden: ["任意標題C", "任意內文C"],
+      },
+      {
+        message: {
+          notification: { title: "任意標題D", body: "任意內文D" },
+        },
+        forbidden: ["任意標題D", "任意內文D"],
+      },
+    ];
+
+    for (const fallbackCase of fallbackCases) {
+      await nativeWork(() => {
+        for (const listener of [...external.foregroundListeners])
+          listener(fallbackCase.message);
+      });
+      const alert = external.alerts.at(-1)!;
+      expect(alert.title).toBe("乘車通知");
+      expect(alert.message).toBe("請查看最新乘車資訊");
+      expect(alert.buttons.map((button) => button.text)).toEqual([
+        "稍後",
+        "查看行程",
+      ]);
+      expect(alert.buttons[0]!.style).toBe("cancel");
+      for (const untrusted of fallbackCase.forbidden) {
+        expect(alert.title).not.toContain(untrusted);
+        expect(alert.message).not.toContain(untrusted);
+      }
+      if (fallbackCase.openRideId) {
+        await nativeWork(alert.buttons[1]!.onPress!);
+        expect(runtime.getSnapshot().route).toEqual({
+          kind: "ride",
+          orderId: fallbackCase.openRideId,
+        });
+        await press(tree, "app-nav-home");
+      }
+    }
     expect(f.state.unexpected).toEqual([]);
   });
 });

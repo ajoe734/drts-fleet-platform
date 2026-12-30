@@ -140,14 +140,22 @@ describe("explicit capture retry policy boundary", () => {
   );
 
   it("does not retry a provider's definitive nonretryable refusal", () => {
-    expect(
-      captureDisposition(synthetic(), {
-        result: { status: "failed", error: "invalid_method", retryable: false },
-        attemptCount: 1,
-        readbackCount: 0,
-        now,
-      }).status,
-    ).toBe("manual_recovery");
+    for (const error of ["invalid_method", "unavailable"] as const) {
+      expect(
+        captureDisposition(synthetic(), {
+          result: { status: "failed", error, retryable: false },
+          attemptCount: 1,
+          readbackCount: 0,
+          now,
+        }),
+      ).toMatchObject({
+        status: "manual_recovery",
+        error,
+        nextOperation: null,
+        retryAt: null,
+        requestRecoveryNotice: true,
+      });
+    }
   });
 
   it.each(["unknown", "pending"] as const)(

@@ -1314,6 +1314,8 @@ export class NativeProviderRecovery {
   private readonly admittedLeg: boolean;
   private cancelledWaitVersion: number | undefined;
   private waitingRef: string | undefined;
+  /** The session version at which an operator was seen taking over. */
+  private takeoverVersion = 0;
   // A confirm that replaces the wait with a callback. The API can store it
   // although its reply never arrives, so it stays open until a reply or the
   // API's own records settle it.
@@ -1464,10 +1466,19 @@ export class NativeProviderRecovery {
     // Nothing shows yet why the wait ended. No tool may run on that alone.
     const unexplained =
       !!this.replacement && session.conversationMode === "active";
+    const takeover = this.takeover(session);
     try {
       requireValid(this.live());
-      if (session.conversationMode === "handoff_wait") {
-        this.verifyBinding(session);
+      if (takeover === "pending") {
+        this.verifyCall(session);
+        requireValid(session.dialogState !== "closed");
+        this.takeoverVersion = Math.max(
+          this.takeoverVersion,
+          session.sessionVersion,
+        );
+      } else if (session.conversationMode === "handoff_wait") {
+        if (takeover === "failed") this.verifyCall(session);
+        else this.verifyBinding(session);
         requireValid(
           session.dialogState !== "closed" &&
             (session.mediaState === "active" ||
@@ -1484,9 +1495,41 @@ export class NativeProviderRecovery {
       this.stop();
       throw error;
     }
+    if (takeover === "pending")
+      throw new Error("A human is taking over this call.");
     // recordToolResult has the records checked if the reply was lost.
     if (unexplained)
       throw new Error("The wait just ended. Retry this request.");
+  }
+
+  /** What became of the wait when an operator picked up. The API then moves
+   * the call to a new lease. If their media never starts, it gives the caller
+   * back to this AI under another one (contract §8.3), which this route then
+   * follows. In between no tool may run, but this connection can still be
+   * needed. Any other change of lease or owner ends the route. */
+  private takeover(session: Session): "pending" | "failed" | undefined {
+    const { binding } = this;
+    if (
+      this.cancelledWaitVersion !== undefined ||
+      (!this.waitingRef && binding.conversationMode !== "handoff_wait")
+    )
+      return;
+    // Read before the takeover, but received after it.
+    if (session.sessionVersion < this.takeoverVersion) return "pending";
+    if (
+      !(session.leaseEpoch > binding.leaseEpoch) ||
+      !(session.sessionVersion > binding.sessionVersion)
+    )
+      return;
+    if (session.conversationMode === "connecting")
+      return session.controlOwner === "coordinator" ||
+        session.controlOwner === "human"
+        ? "pending"
+        : undefined;
+    return session.conversationMode === "handoff_wait" &&
+      session.controlOwner === "ai"
+      ? "failed"
+      : undefined;
   }
 
   private noteWaitOver(
@@ -1612,6 +1655,15 @@ export class NativeProviderRecovery {
   }
 
   private verifyBinding(session: Session) {
+    this.verifyCall(session);
+    requireValid(
+      session.leaseEpoch === this.binding.leaseEpoch &&
+        session.controlOwner === "ai",
+    );
+  }
+
+  /** The same call, no older than last seen. Says nothing about who owns it. */
+  private verifyCall(session: Session) {
     const binding = this.binding;
     requireValid(
       session.voiceSessionId === binding.voiceSessionId &&
@@ -1626,11 +1678,9 @@ export class NativeProviderRecovery {
         session.routeProfileVersion === binding.routeProfileVersion &&
         Number.isSafeInteger(session.leaseEpoch) &&
         session.leaseEpoch >= 0 &&
-        session.leaseEpoch === binding.leaseEpoch &&
         Number.isSafeInteger(session.sessionVersion) &&
         session.sessionVersion > 0 &&
-        session.sessionVersion >= binding.sessionVersion &&
-        session.controlOwner === "ai",
+        session.sessionVersion >= binding.sessionVersion,
     );
   }
 

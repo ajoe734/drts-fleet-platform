@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import * as React from "react";
 import * as jsxRuntime from "react/jsx-runtime";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import * as contracts from "@drts/contracts";
 import * as canvas from "../../../packages/ui-web/src/index";
 import * as canvasClient from "../../../packages/ui-web/src/client";
@@ -16,14 +16,7 @@ const same = "2026-12-20T16:10:00+08:00";
 
 // Use the Ops app aliases, real SDK and real tables. Only navigation and
 // transport are replaced. Unrelated map and metrics reads stay offline.
-function mount(page: string, responses: Record<string, unknown>) {
-  vi.useFakeTimers({ now: new Date(now), toFake: ["Date"] });
-  window.__DRTS_RUNTIME_CONFIG__ = { apiBaseUrl: "https://unit.invalid" };
-  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
-    const path = new URL(String(input)).pathname;
-    if (!(path in responses)) return new Response(null, { status: 503 });
-    return Response.json({ data: responses[path] });
-  });
+function loadPage(page: string) {
   const root = resolve("apps/ops-console-web");
   const modules: Record<string, unknown> = {
     react: React,
@@ -41,7 +34,34 @@ function mount(page: string, responses: Record<string, unknown>) {
   const { default: Page } = load<{ default: React.ComponentType }>(
     resolve(root, page),
   );
-  render(<Page />);
+  return Page;
+}
+
+// Each page keeps its own SDK and module cache. Rendering, mocked time and
+// transport remain per test. Only TypeScript compilation happens up front.
+let Callcenter: React.ComponentType;
+let VoiceCallbacks: React.ComponentType;
+beforeAll(() => {
+  Callcenter = loadPage("app/callcenter/page.tsx");
+});
+beforeAll(() => {
+  VoiceCallbacks = loadPage("app/callcenter/voice-callbacks/page.tsx");
+});
+
+async function mount(
+  Page: React.ComponentType,
+  responses: Record<string, unknown>,
+) {
+  vi.useFakeTimers({ now: new Date(now), toFake: ["Date"] });
+  window.__DRTS_RUNTIME_CONFIG__ = { apiBaseUrl: "https://unit.invalid" };
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const path = new URL(String(input)).pathname;
+    if (!(path in responses)) return new Response(null, { status: 503 });
+    return Response.json({ data: responses[path] });
+  });
+  await React.act(async () => {
+    render(<Page />);
+  });
 }
 
 afterEach(() => {
@@ -60,7 +80,7 @@ it("keeps equal instants stable and defensively renders an undated callcenter ro
     callId: "call",
     status: "pending",
   });
-  mount("app/callcenter/page.tsx", {
+  await mount(Callcenter, {
     "/api/callcenter/sessions": { items: [] },
     "/api/callcenter/callbacks": {
       items: [
@@ -106,7 +126,7 @@ it("orders voice rows by priority, deadline, creation and id, distinguishing nul
   });
   const unset = item("unset", null);
   const epoch = item("epoch", new Date(0).toISOString());
-  mount("app/callcenter/voice-callbacks/page.tsx", {
+  await mount(VoiceCallbacks, {
     "/api/voice/callback-scopes": {
       items: [{ resourceScopeId: "scope", brandId: "brand" }],
     },
@@ -138,10 +158,14 @@ it("orders voice rows by priority, deadline, creation and id, distinguishing nul
   const realEpoch = new Date(0).toLocaleString("en");
   expect(button.closest("li")?.textContent).toContain("Normal · —");
   expect(rows[2]?.textContent).toContain(realEpoch);
-  fireEvent.click(button);
+  await React.act(async () => {
+    fireEvent.click(button);
+  });
   const deadline = (await screen.findByText("Due")).nextElementSibling;
   expect(deadline?.textContent).toBe("—");
-  fireEvent.click(screen.getByRole("button", { name: /^epoch/ }));
+  await React.act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /^epoch/ }));
+  });
   await screen.findByText(realEpoch);
   expect(deadline?.textContent).toBe(realEpoch);
 });

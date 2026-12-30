@@ -26,7 +26,7 @@ const CONTRACTS_SRC_DIR = path.resolve(
   "../../../packages/contracts/src",
 );
 
-describe("VCS-CONTRACT-001: single 19-tool registry and typed ports", () => {
+describe("VCS-CONTRACT-001: single 20-tool registry and typed ports", () => {
   it("keeps packages/contracts/src free of node:* built-in imports for browser compatibility", () => {
     const files = readdirSync(CONTRACTS_SRC_DIR).filter((file) =>
       file.endsWith(".ts"),
@@ -38,9 +38,9 @@ describe("VCS-CONTRACT-001: single 19-tool registry and typed ports", () => {
     }
   });
 
-  it("registers all 19 tools with argSchema parity and deterministic browser-safe registry hash", () => {
-    expect(VOICE_AGENT_TOOL_NAMES).toHaveLength(19);
-    expect(Object.keys(VOICE_AGENT_TOOL_REGISTRY)).toHaveLength(19);
+  it("registers all 20 tools with argSchema parity and deterministic browser-safe registry hash", () => {
+    expect(VOICE_AGENT_TOOL_NAMES).toHaveLength(20);
+    expect(Object.keys(VOICE_AGENT_TOOL_REGISTRY)).toHaveLength(20);
 
     for (const name of VOICE_AGENT_TOOL_NAMES) {
       const spec = VOICE_AGENT_TOOL_REGISTRY[name];
@@ -50,8 +50,10 @@ describe("VCS-CONTRACT-001: single 19-tool registry and typed ports", () => {
     }
 
     const catalog = buildProviderToolCatalog();
-    expect(catalog).toHaveLength(19);
-    expect(catalog.map((entry) => entry.name)).toEqual([...VOICE_AGENT_TOOL_NAMES]);
+    expect(catalog).toHaveLength(20);
+    expect(catalog.map((entry) => entry.name)).toEqual([
+      ...VOICE_AGENT_TOOL_NAMES,
+    ]);
 
     const hashA = computeVoiceToolRegistryHash();
     const hashB = computeVoiceToolRegistryHash();

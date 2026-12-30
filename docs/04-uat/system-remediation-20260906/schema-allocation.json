@@ -271,6 +271,12 @@
       "amended_at": "2026-12-21",
       "scope": "Append V0152__driver_push_device_targets.sql to driver_push_allocations and this amendment; preserve all existing reservations, length pins and collision guards.",
       "reason": "Registers the driver push target and idempotency request tables delivered by PR #4277. V0152 follows V0151 on origin/dev bdc5955a34c36902631ab49f0a3843e17495b085; V0078 remains the device-binding authority. Both highest-migration collectors must include this new group without relaxing uniqueness or exact-filename assertions."
+    },
+    {
+      "amended_by_task_id": "F18-FLEET-GOOGLE-LOGIN-20261227",
+      "amended_at": "2026-12-29",
+      "scope": "Append V0153__tenant_fleet_google_identity.sql to portal_password_login_allocations.",
+      "reason": "PR #4847 implements the independent tenant and Fleet invitations approved in SD-DP-20261114-001 §4. V0153 follows V0152 on dev and changes uniqueness on the existing iam.identity_principals table."
     }
   ],
   "voice_application_allocations": [
@@ -1295,6 +1301,19 @@
       ],
       "description": "外部後台帳號密碼登入與 TOTP 二階驗證的 schema 基線（SD-DP-20261113-001 / 01_system_sa_sd.md §2），與既有 Google 登入並存。",
       "downstream_tasks": []
+    },
+    {
+      "task_id": "F18-FLEET-GOOGLE-LOGIN-20261227",
+      "version": "V0153",
+      "migration_filename": "V0153__tenant_fleet_google_identity.sql",
+      "domain": "tenant_fleet_google_identity",
+      "target_schema": "iam",
+      "primary_tables": [],
+      "modifies_existing_tables": ["iam.identity_principals"],
+      "table_invariants": [
+        "Two partial unique indexes allow one verified Google (issuer, subject) to identify at most one tenant user and one Fleet staff member. Each must be a human principal with a verified, nonblank email and the corresponding source_ref.",
+        "All other principals participate in both unique indexes. Existing rows, principal IDs and source_ref uniqueness are preserved."
+      ]
     }
   ],
   "audit_log_actor_ref_allocations": [

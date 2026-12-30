@@ -1468,6 +1468,47 @@ describe("UV-REC-002: RecordingContinuation fork/checkpoint/closure/finalize ove
     }
   });
 
+  it.each([
+    ["inbound", false],
+    ["outbound", false],
+    ["inbound", true],
+    ["outbound", true],
+  ] as const)(
+    "rejects a new %s fork before writing after closure (finalized=%s)",
+    async (channel, finalized) => {
+      const h = makeHarness();
+      h.setAuthorizedChannels(["inbound", "outbound"]);
+      const initial = await h.fork("inbound", 1);
+      await h.fork("outbound", 9);
+      h.setClosureCredential("fixture-verified-close");
+      await h.closeWith("fixture-verified-close");
+      if (finalized) await h.continuation.finalize(h.session, SCOPE);
+      const writes = h.writes();
+      expect(writes).toBe(finalized ? 3 : 2);
+      const history = await h.journal.read(h.session, SCOPE);
+      const calls = h.storage.calls.length;
+      await expect(h.fork(channel, 7, SCOPE.legId, 1000)).rejects.toThrow(
+        "voice_recording_closed_history_immutable",
+      );
+      expect(h.storage.calls).toHaveLength(calls);
+      expect(await h.journal.read(h.session, SCOPE)).toEqual(history);
+      await expect(h.fork("inbound", 1)).resolves.toEqual(initial);
+      await expect(h.fork("inbound", 8)).rejects.toThrow(
+        "Recording segment payload conflict",
+      );
+      h.setAuthorizedChannels(["outbound"]);
+      await expect(h.fork("inbound", 1)).rejects.toThrow(
+        "No authorized recording fork for channel",
+      );
+      h.setAuthorizedChannels(["inbound", "outbound"]);
+      h.storage.forgeNextReadGeneration("fixture-invalid-generation");
+      await expect(h.fork("inbound", 1)).rejects.toThrow();
+      expect(h.writes()).toBe(writes);
+      expect(h.count("segment")).toBe(2);
+      expect(await h.journal.read(h.session, SCOPE)).toEqual(history);
+    },
+  );
+
   it("seals the trusted close once both directions are covered, finalizes with a versioned manifest ref and sha256 checksum, never rewrites on finalize replay, and rejects a substituted readback generation", async () => {
     const h = makeHarness();
     h.setAuthorizedChannels(["inbound", "outbound"]);

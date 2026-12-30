@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -14,6 +15,7 @@ import {
   createApiObserverCore,
   evaluateUpstreamShaMatch,
   projectToolExecutionObservation,
+  projectToolExecutionRequest,
 } from "../../../tools/voice-d2-live-provider/api-observer-proxy.mjs";
 import {
   computeUlawRms,
@@ -790,7 +792,7 @@ test("API observer proxy classifies a path the same with and without the /api pr
       "confirmation_readback",
     ],
     ["GET", `${session}/dialogue-snapshot`, "dialogue_snapshot"],
-    ["POST", `${session}/handoffs`, "handoff"],
+    ["POST", `${session}/handoffs/h/pbx-dial-origin`, "handoff"],
     ["GET", "/health", "health"],
   ]) {
     const plain = classifyVoiceApiEndpoint(method, path);
@@ -799,6 +801,105 @@ test("API observer proxy classifies a path the same with and without the /api pr
     for (const other of [`/apix${path}`, `/api/api${path}`, `/v1${path}`]) {
       assert.equal(classifyVoiceApiEndpoint(method, other).kind, "other");
     }
+  }
+});
+
+test("the observer counts only the controller's handoff POST routes", () => {
+  const controller = readFileSync(
+    resolve(
+      REPO_ROOT,
+      "apps/api/src/modules/voice-booking/voice-booking.controller.ts",
+    ),
+    "utf8",
+  );
+  const paths = Array.from(
+    controller.matchAll(
+      /@Post\(\s*"sessions\/:sessionId\/([^"]*handoff[^"]*)"\s*\)/g,
+    ),
+    ([, path]) => path.replace(":handoffId", "h"),
+  );
+  assert.equal(new Set(paths).size, 15);
+  assert.equal(
+    paths.filter((path) => path.startsWith("pbx-handoff-")).length,
+    3,
+  );
+  assert.equal(
+    paths.filter((path) => path.endsWith("/return-to-ai")).length,
+    1,
+  );
+  for (const prefix of ["", "/api"]) {
+    const session = `${prefix}/callcenter/voice/sessions/s%201`;
+    const other = { kind: "other", session_id: null };
+    for (const path of paths) {
+      const endpoint = `${session}/${path}`;
+      assert.deepEqual(
+        classifyVoiceApiEndpoint("POST", endpoint),
+        {
+          kind: "handoff",
+          session_id: "s 1",
+        },
+        path,
+      );
+      for (const method of ["GET", "PUT", "PATCH", "DELETE", "HEAD"]) {
+        assert.deepEqual(
+          classifyVoiceApiEndpoint(method, endpoint),
+          other,
+          path,
+        );
+      }
+      assert.deepEqual(
+        classifyVoiceApiEndpoint("POST", endpoint.replace("s%201", "")),
+        other,
+        path,
+      );
+      for (const extra of ["/", "/extra", "-extra"]) {
+        assert.deepEqual(
+          classifyVoiceApiEndpoint("POST", endpoint + extra),
+          other,
+          path,
+        );
+      }
+    }
+    for (const invalid of [
+      `${session}/handoffs`,
+      `${session}/handoffs-any`,
+      `${session}/handoffs/h`,
+      `${session}/handoffs//pbx-drop`,
+      `${session}/handoffs//return-to-ai`,
+      `${session}/handoffs/h/pbx-unknown`,
+      `${session}/handoffs/h/pbx-handoff-reservation`,
+      `${session}/pbx-drop`,
+      `${session}/pbx-handoff`,
+      `${session}/pbx-handoff-future`,
+      `${session}/return-to-ai`,
+    ]) {
+      assert.deepEqual(
+        classifyVoiceApiEndpoint("POST", invalid),
+        other,
+        invalid,
+      );
+    }
+  }
+});
+
+test("the observer projects registered tool names without caller arguments", () => {
+  const { handler_matrix: tools } = inspectCandidateSource(REPO_ROOT).va_a02;
+  assert.equal(new Set(tools.map(({ tool_name }) => tool_name)).size, 20);
+  assert.ok(tools.some(({ tool_name }) => tool_name === "contact_driver"));
+  for (const tool of [
+    ...tools.map(({ tool_name }) => tool_name),
+    "contact_driver_extra",
+  ]) {
+    const requestBodyText = JSON.stringify({
+      toolCall: {
+        name: tool,
+        args: { booking_ref: "synthetic-booking", reason: "private-reason" },
+      },
+    });
+    assert.deepEqual(projectToolExecutionRequest({ requestBodyText }), {
+      kind: "tool_execution",
+      tool_name: tool === "contact_driver_extra" ? "unknown" : tool,
+    });
   }
 });
 
@@ -922,14 +1023,14 @@ test("synthetic audio codec round-trips PCM16/u-law, detects silence vs tone, an
   assert.equal(getUtteranceProvenance("VA-A04").synthetic, true);
 });
 
-test("static inspector verifies actual repo candidate 19-tool catalog, VA-A01 sole entry, and VA-A05 A/B/C/D/E matrix", () => {
+test("static inspector verifies actual repo candidate 20-tool catalog, VA-A01 sole entry, and VA-A05 A/B/C/D/E matrix", () => {
   const report = inspectCandidateSource(REPO_ROOT);
   assert.equal(report.va_a01.ok, true);
   assert.equal(report.va_a01.static_only_not_d2_pass, true);
   assert.equal(report.va_a01.legacy_business_router_detected, false);
 
   assert.equal(report.va_a02.ok, true);
-  assert.equal(report.va_a02.tool_count, 19);
+  assert.equal(report.va_a02.tool_count, 20);
   assert.match(report.va_a02.tool_registry_sha256, /^[a-f0-9]{64}$/);
   assert.equal(report.va_a02.gemini_uses_shared_catalog, true);
   assert.equal(report.va_a02.openai_uses_shared_catalog, true);

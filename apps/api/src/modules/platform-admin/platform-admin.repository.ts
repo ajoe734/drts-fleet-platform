@@ -77,67 +77,87 @@ export class PlatformAdminRepository {
     return this.databaseService?.isEnabled() ?? false;
   }
 
-  async loadState(): Promise<PlatformAdminState> {
-    if (!this.isEnabled()) {
-      return {
-        platformTenants: [],
-        publicInfoVersions: [],
-        placardVersions: [],
-        platformAdapters: [],
-      };
-    }
+  async listPublicInfoVersionRecords(
+    executor: PlatformAdminQueryExecutor = this.databaseService!,
+  ) {
+    if (!this.isEnabled()) return [];
+    const result = await executor.query<JsonRecordRow>(
+      `SELECT record FROM admin.phase1_public_info_versions
+       ORDER BY updated_at DESC, created_at DESC, version_id`,
+    );
+    return result.rows.map((row) =>
+      this.parseRecord<PublicInfoVersionRecord>(
+        row.record,
+        "admin.phase1_public_info_versions",
+      ),
+    );
+  }
 
-    const [tenantResult, publicInfoResult, placardResult, adapterResult] =
+  async listPlacardVersionRecords() {
+    if (!this.isEnabled()) return [];
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      `SELECT record FROM admin.phase1_placard_versions
+       ORDER BY updated_at DESC, created_at DESC, placard_version_id`,
+    );
+    return result.rows.map((row) =>
+      this.parseRecord<PlacardVersionRecord>(
+        row.record,
+        "admin.phase1_placard_versions",
+      ),
+    );
+  }
+
+  // One statement gives the list and the publication the same PG snapshot.
+  // A source may go live without any change to its previously issued placards.
+  async readPlacardSnapshot() {
+    if (!this.isEnabled()) {
+      return { items: [], publishedPublicInfoVersionId: null };
+    }
+    const { rows } = await this.databaseService!.query<
+      JsonRecordRow & { published_version_id: string | null }
+    >(
+      `SELECT p.record, live.published_version_id
+       FROM (
+         SELECT CASE WHEN count(*) = 1 THEN min(version_id) END AS published_version_id
+         FROM admin.phase1_public_info_versions WHERE status = 'published'
+       ) live
+       LEFT JOIN admin.phase1_placard_versions p ON true
+       ORDER BY p.updated_at DESC, p.created_at DESC, p.placard_version_id`,
+    );
+    return {
+      publishedPublicInfoVersionId: rows[0]?.published_version_id ?? null,
+      items: rows
+        .filter((row) => row.record !== null)
+        .map((row) =>
+          this.parseRecord<PlacardVersionRecord>(
+            row.record,
+            "admin.phase1_placard_versions",
+          ),
+        ),
+    };
+  }
+
+  async loadState(
+    scope: "all" | "switchboard" = "all",
+  ): Promise<PlatformAdminState> {
+    const includePlatform = scope === "all" && this.isEnabled();
+    const [tenants, publicInfoVersions, placardVersions, adapterResult] =
       await Promise.all([
-        this.databaseService!.query<JsonRecordRow>(
-          `
-          SELECT record
-          FROM admin.phase1_platform_tenants
-          ORDER BY updated_at DESC, created_at DESC
-        `,
-        ),
-        this.databaseService!.query<JsonRecordRow>(
-          `
-          SELECT record
-          FROM admin.phase1_public_info_versions
-          ORDER BY updated_at DESC, created_at DESC
-        `,
-        ),
-        this.databaseService!.query<JsonRecordRow>(
-          `
-          SELECT record
-          FROM admin.phase1_placard_versions
-          ORDER BY updated_at DESC, created_at DESC
-        `,
-        ),
-        this.databaseService!.query<JsonRecordRow>(
-          `
-          SELECT record
-          FROM admin.phase1_platform_adapters
-          ORDER BY updated_at DESC, created_at DESC
-        `,
-        ),
+        includePlatform ? this.readPlatformTenants() : [],
+        this.listPublicInfoVersionRecords(),
+        this.listPlacardVersionRecords(),
+        includePlatform
+          ? this.databaseService!.query<JsonRecordRow>(
+              `SELECT record FROM admin.phase1_platform_adapters
+           ORDER BY updated_at DESC, created_at DESC`,
+            )
+          : { rows: [] },
       ]);
 
     return {
-      platformTenants: tenantResult.rows.map((row) =>
-        this.parseRecord<PlatformAdminTenantRecord>(
-          row.record,
-          "admin.phase1_platform_tenants",
-        ),
-      ),
-      publicInfoVersions: publicInfoResult.rows.map((row) =>
-        this.parseRecord<PublicInfoVersionRecord>(
-          row.record,
-          "admin.phase1_public_info_versions",
-        ),
-      ),
-      placardVersions: placardResult.rows.map((row) =>
-        this.parseRecord<PlacardVersionRecord>(
-          row.record,
-          "admin.phase1_placard_versions",
-        ),
-      ),
+      platformTenants: tenants,
+      publicInfoVersions,
+      placardVersions,
       platformAdapters: adapterResult.rows.map((row) =>
         this.parseRecord<PlatformAdapter>(
           row.record,
@@ -145,6 +165,53 @@ export class PlatformAdminRepository {
         ),
       ),
     };
+  }
+
+  async readPlatformTenants(tenantId?: string) {
+    const result = await this.databaseService!.query<JsonRecordRow>(
+      tenantId === undefined
+        ? "SELECT record FROM admin.phase1_platform_tenants ORDER BY updated_at DESC, created_at DESC"
+        : "SELECT record FROM admin.phase1_platform_tenants WHERE tenant_id = $1",
+      tenantId === undefined ? [] : [tenantId],
+    );
+    return result.rows.map((row) =>
+      this.parseRecord<PlatformAdminTenantRecord>(
+        row.record,
+        "admin.phase1_platform_tenants",
+      ),
+    );
+  }
+
+  // An unchanged timestamp can hide two edits in the same millisecond.
+  // Compare the actual JSONB read for this command in the update statement.
+  async writePlatformTenant(
+    tenant: PlatformAdminTenantRecord,
+    previous: PlatformAdminTenantRecord | null,
+  ): Promise<boolean> {
+    const values = [
+      tenant.id,
+      tenant.code,
+      tenant.status,
+      tenant.createdAt,
+      tenant.updatedAt,
+      JSON.stringify(tenant),
+    ];
+    const saved = previous
+      ? await this.databaseService!.query(
+          `UPDATE admin.phase1_platform_tenants
+              SET tenant_code = $2, tenant_status = $3, created_at = $4,
+                  updated_at = $5, record = $6::jsonb
+            WHERE tenant_id = $1 AND record = $7::jsonb`,
+          [...values, JSON.stringify(previous)],
+        )
+      : await this.databaseService!.query(
+          `INSERT INTO admin.phase1_platform_tenants
+             (tenant_id, tenant_code, tenant_status, created_at, updated_at, record)
+           VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+           ON CONFLICT (tenant_id) DO NOTHING`,
+          values,
+        );
+    return saved.rowCount === 1;
   }
 
   async persistChanges(changes: PersistPlatformAdminChanges) {
@@ -384,18 +451,7 @@ export class PlatformAdminRepository {
       await client.query(
         "LOCK TABLE admin.phase1_public_info_versions IN SHARE ROW EXCLUSIVE MODE",
       );
-      const readVersions = async () => {
-        const current = await client.query<JsonRecordRow>(
-          `SELECT record FROM admin.phase1_public_info_versions
-           ORDER BY updated_at DESC, created_at DESC`,
-        );
-        return current.rows.map((row) =>
-          this.parseRecord<PublicInfoVersionRecord>(
-            row.record,
-            "admin.phase1_public_info_versions",
-          ),
-        );
-      };
+      const readVersions = () => this.listPublicInfoVersionRecords(client);
       const mutation = stage((await readVersions()).map((row) => ({ ...row })));
       for (const version of mutation.upsertedVersions ?? []) {
         const saved = await client.query<JsonRecordRow>(

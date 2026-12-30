@@ -4,12 +4,16 @@ import type { RouteFareDisclosureSnapshot } from "@drts/contracts";
 import { AuditNotificationService } from "../../apps/api/src/modules/audit-notification/audit-notification.service";
 import { BillingSettlementRepository } from "../../apps/api/src/modules/billing-settlement/billing-settlement.repository";
 import { BillingSettlementService } from "../../apps/api/src/modules/billing-settlement/billing-settlement.service";
+import { BillingSettlementModule } from "../../apps/api/src/modules/billing-settlement/billing-settlement.module";
 import {
+  PAYMENT_RECOVERY_PORT,
+  PassengerCoreManualPaymentRecoveryPort,
   PlatformManualPaymentRecoveryPort,
   UnavailablePaymentRecoveryPort,
   type PaymentRecoveryPort,
   type PaymentRecoveryResult,
 } from "../../apps/api/src/modules/billing-settlement/payment-recovery.port";
+import type { PaymentChargeService } from "../../apps/api/src/modules/passenger-app/payment/payment-charge.service";
 import type { BootstrapRequestIdentity } from "../../apps/api/src/common/auth";
 
 import { FareAnomalyRepository } from "../../apps/api/src/modules/product-rule/fare-anomaly.repository";
@@ -19,11 +23,12 @@ import { UnavailableFareQuoteRecoveryPort } from "../../apps/api/src/modules/pro
 /**
  * AUDIT-RECOVERY-PROVIDERS-20261002: confirmed_provider_contracts,
  * real_adapter_or_explicit_blocker and denial_and_idempotency_regressions
- * acceptance keys. No external payment processor or fare-quote vendor is
- * configured anywhere in this repository (see
+ * acceptance keys. The payment processor has been connected since, but charging
+ * a card again on an operator's request still has no approved policy, and no
+ * fare-quote vendor is configured (see
  * docs/04-uat/audit-recovery-providers-20261002.md); these regressions
  * confirm that the one internal-only recovery action is real, that the
- * still-unprovisioned actions genuinely fail closed, and that neither
+ * other actions genuinely fail closed, and that neither
  * attempts an external call twice for the same idempotency key.
  */
 
@@ -96,14 +101,7 @@ function buildPaymentRepositoryDouble(options: {
     amountMinor: 50_000,
     currency: "TWD",
     attemptCount: 1,
-    availableActions: [
-      { action: "retry_capture", enabled: true, riskLevel: "high" as const },
-      {
-        action: "begin_manual_recovery",
-        enabled: true,
-        riskLevel: "medium" as const,
-      },
-    ],
+    pendingOperation: null,
     recoveryState: null,
     lastRecoveryAction: null,
     updatedAt: "2026-10-03T00:00:00.000Z",
@@ -192,7 +190,7 @@ function buildPaymentRepositoryDouble(options: {
 }
 
 describe("BillingSettlementService.executeMultiTaxiPaymentRecovery (denial and idempotency)", () => {
-  it("denies retry_capture without ever claiming a command or calling the port, since no PSP is provisioned", async () => {
+  it("denies retry_capture without ever claiming a command or calling the port when the adapter has no PSP behind it", async () => {
     const audit = new AuditNotificationService();
     const recoverSpy = vi.fn();
     const { repository, claimSpy } = buildPaymentRepositoryDouble({
@@ -222,6 +220,51 @@ describe("BillingSettlementService.executeMultiTaxiPaymentRecovery (denial and i
     });
 
     expect(claimSpy).not.toHaveBeenCalled();
+  });
+
+  it("denies retry_capture on the wired adapter because its policy is not approved, without claiming a command or touching the charge core", async () => {
+    const wired = (
+      Reflect.getMetadata("providers", BillingSettlementModule) as {
+        provide?: unknown;
+        useExisting?: unknown;
+      }[]
+    ).find((provider) => provider.provide === PAYMENT_RECOVERY_PORT);
+    expect(wired?.useExisting).toBe(PassengerCoreManualPaymentRecoveryPort);
+
+    const beginManualRecovery = vi.fn();
+    const { repository, claimSpy } = buildPaymentRepositoryDouble({
+      action: "retry_capture",
+      recoverSpy: vi.fn(),
+    });
+    const port = new PassengerCoreManualPaymentRecoveryPort({
+      isCaptureConfigured: () => true,
+      beginManualRecovery,
+    } as unknown as PaymentChargeService);
+    const recover = vi.spyOn(port, "recover");
+    const service = new BillingSettlementService(
+      new AuditNotificationService(),
+      repository,
+      undefined,
+      port,
+    );
+
+    await expect(
+      service.executeMultiTaxiPaymentRecovery(
+        "order-001",
+        "retry_capture",
+        undefined,
+        PLATFORM_IDENTITY,
+        { idempotencyKey: "idem-deny-policy-001" },
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: {
+        error: { code: "payment_recapture_policy_not_approved" },
+      },
+    });
+    expect(claimSpy).not.toHaveBeenCalled();
+    expect(recover).not.toHaveBeenCalled();
+    expect(beginManualRecovery).not.toHaveBeenCalled();
   });
 
   it("completes begin_manual_recovery once and replays the cached receipt for a repeated idempotency key", async () => {

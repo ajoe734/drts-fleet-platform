@@ -2,6 +2,8 @@ import { defineConfig } from "@playwright/test";
 import base from "./playwright.pax-review-shared-order.config";
 import { resolve } from "node:path";
 
+const sharedDev = process.env.PAX_REVIEW_SHARED_DEV_SMOKE === "true";
+
 // OTP/consent-gate branches only exercise the Passenger entry against the
 // original API; Ops and Driver are not involved there. The on_trip
 // cancellation-rejection branch (UC05) added alongside them does need a real
@@ -13,23 +15,69 @@ import { resolve } from "node:path";
 // cooldown inside the default test timeout; the real five-minute code-expiry
 // case calls test.setTimeout() itself to extend past this default rather
 // than stretching every other test's budget.
+//
+// Shared-dev runs keep workers: 1 and the original two-project serial layout.
+// Isolated hosted runs use workers: 5 with two dependency-ordered waves so
+// Playwright's Wave-0 project barrier never stalls Wave 1 behind the 5-minute
+// OTP expiry wait (which previously left Wave 1 idle for ~127s after
+// matching-timeout finished). Putting otp-cases in Wave 1 overlaps the real
+// 304s OTP expiry wait completely with the 309s on-trip-cancellation journey:
+// - Wave 0: matching-timeout (prepares REVIEW_AUTHORIZATION_ID & supply A/B;
+//   phone 0900000118)
+// - Wave 1 (dependencies: ["matching-timeout"]):
+//   - on-trip-cancellation (shares driver/vehicle A/B; phone 0900000116)
+//   - public-trial (needs auth ID; trial phones 00-99 & pax-trial-driver-1..3)
+//   - reliability (needs auth ID; phones 117/119, no driver)
+//   - otp-cases (disjoint phones 0900000110/111/112/114/115, no supply needed;
+//     fullyParallel: true so 5m expiry overlaps 60s resend & returning waits)
 export default defineConfig({
   ...base,
+  workers: sharedDev ? 1 : 5,
+  fullyParallel: false,
   testMatch: [
     /pax-bureau-acceptance\.spec\.ts$/,
     /pax-bureau-acceptance\/on-trip-cancellation\.spec\.ts$/,
     /pax-bureau-acceptance\/reliability\.spec\.ts$/,
     /pax-bureau-acceptance\/matching-timeout\.spec\.ts$/,
   ],
-  // The genuine trial chooses a random synthetic account. Run it after the
-  // serial OTP cases that require a never-consented account in this database.
-  projects: [
-    {},
-    {
-      name: "public-trial",
-      testMatch: /pax-bureau-acceptance\/public-trial-booking\.spec\.ts$/,
-    },
-  ],
+  // The genuine trial chooses a random synthetic account. On shared-dev runs,
+  // run it after the serial OTP cases that require a never-consented account
+  // in this database.
+  projects: sharedDev
+    ? [
+        {},
+        {
+          name: "public-trial",
+          testMatch: /pax-bureau-acceptance\/public-trial-booking\.spec\.ts$/,
+        },
+      ]
+    : [
+        {
+          name: "matching-timeout",
+          testMatch: /pax-bureau-acceptance\/matching-timeout\.spec\.ts$/,
+        },
+        {
+          name: "on-trip-cancellation",
+          testMatch: /pax-bureau-acceptance\/on-trip-cancellation\.spec\.ts$/,
+          dependencies: ["matching-timeout"],
+        },
+        {
+          name: "public-trial",
+          testMatch: /pax-bureau-acceptance\/public-trial-booking\.spec\.ts$/,
+          dependencies: ["matching-timeout"],
+        },
+        {
+          name: "reliability",
+          testMatch: /pax-bureau-acceptance\/reliability\.spec\.ts$/,
+          dependencies: ["matching-timeout"],
+        },
+        {
+          name: "otp-cases",
+          testMatch: /pax-bureau-acceptance\.spec\.ts$/,
+          fullyParallel: true,
+          dependencies: ["matching-timeout"],
+        },
+      ],
   timeout: 5 * 60_000,
   outputDir: ".artifacts/pax-bureau-acceptance/results",
   reporter: [

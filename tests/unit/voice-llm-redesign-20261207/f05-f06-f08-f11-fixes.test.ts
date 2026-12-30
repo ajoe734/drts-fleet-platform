@@ -198,6 +198,7 @@ function makeHarness(options?: {
   policyAutoMaxMinor?: number;
   complaintsOverride?: Record<string, unknown>;
   invokeOnConfirmed?: boolean;
+  duringQualification?: () => void;
 }) {
   const intents = new Map<string, Record<string, unknown>>();
   const proposals = new Map<string, Record<string, unknown>>();
@@ -509,7 +510,9 @@ function makeHarness(options?: {
           })),
         } as never,
         {
-          prepareRuntimeProfileServiceProduct: vi.fn(async () => undefined),
+          prepareRuntimeProfileServiceProduct: vi.fn(async () =>
+            options?.duringQualification?.(),
+          ),
           getRuntimeServiceProductByType: vi.fn((type: string) => ({
             active: true,
             timing: type === "taxi_reservation" ? "reservation" : "realtime",
@@ -866,6 +869,73 @@ describe("F05/F06/F08/F09/F10/F11 audit fixes", () => {
       expiresAt: new Date(Date.now() + 300_000).toISOString(),
     };
   }
+
+  it.each(["preview", "commit"])(
+    "F09: an input epoch change during %s rejects qualification without writing the order",
+    async (stage) => {
+      let changeEpoch = stage === "preview";
+      const h = makeHarness({
+        extraGrants: [bookingGrant()],
+        duringQualification: () => {
+          if (changeEpoch) {
+            h.repository.findSessionById.mockResolvedValueOnce({
+              voiceSessionId: SID,
+              callId: CALL_ID,
+              resourceScopeId: SCOPE_ID,
+              leaseEpoch: 1,
+              controlOwner: "ai",
+              dialogState: "active",
+              sessionVersion: 1,
+              inputEpoch: 2,
+            });
+          }
+        },
+      });
+      const before = structuredClone(h.orders.get(ORDER_ID));
+      const preview = await h.ports.executeToolCall(
+        {
+          name: "prepare_booking_change",
+          args: {
+            booking_ref: ORDER_ID,
+            changes: { timing: { mode: "on_demand" } },
+          },
+        },
+        h.ctx("epoch_preview"),
+      );
+      if (stage === "preview") {
+        expect(preview).toMatchObject({
+          outcome: "rejected",
+          error_code: "PROPOSAL_EXPIRED",
+        });
+        expect(h.repository.createProposal).not.toHaveBeenCalled();
+      } else {
+        expect(preview.outcome).toBe("ok");
+        changeEpoch = true;
+        const result = await h.ports.executeToolCall(
+          {
+            name: "respond_to_confirmation",
+            args: {
+              proposal_ref: String(preview.data.proposal_ref),
+              decision: "confirm",
+            },
+          },
+          h.ctx("epoch_commit"),
+        );
+        expect(result).toMatchObject({
+          outcome: "rejected",
+          error_code: "PROPOSAL_EXPIRED",
+          data: { receipt_status: "failed" },
+          suggested_next_actions: ["prepare_booking_change"],
+        });
+        expect(h.events).toMatchObject([
+          { eventType: "change_booking_failed" },
+        ]);
+      }
+      expect(h.ownedMobility.commitVoiceOrderMutation).not.toHaveBeenCalled();
+      expect(h.orders.get(ORDER_ID)).toStrictEqual(before);
+      expect(h.links).toHaveLength(0);
+    },
+  );
 
   it("F09: rejects a change confirmed with refund access alone", async () => {
     const refundOnly = makeHarness();

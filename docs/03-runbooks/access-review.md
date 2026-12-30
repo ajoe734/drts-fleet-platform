@@ -67,7 +67,9 @@ Ending a role sets `validTo`; the row stays. Other roles of the same account are
 | `partner` (fleet)        | `iam.identity_role_bindings`     | The binding                                                                      |
 | `tenant`                 | `admin.phase1_tenant_user_roles` | That row and its mirrored binding. `remove` sets the tenant user to `suspended`. |
 
-A fleet account linked to a partner entry keeps the restricted entry sign-in (`partner:read`, `partner:write`) after its fleet role is removed. That access comes from the partner identity link, not from a role, and is not a review item. Deactivate the link to stop it.
+When `remove` leaves an invited fleet staff member without an active fleet role, Google sign-in returns HTTP 403 (`IAM_MEMBERSHIP_NOT_ACTIVE`). The `fleet_staff_invitation` link remains available for re-invitation but cannot grant a restricted session.
+
+An active general partner identity link can still grant restricted access (`partner:read`, `partner:write`) after role removal. The review does not cover the link itself. Deactivate that link to end this access.
 
 **Rules for `reduce`.** `reducedRoleCode` is required; there is no default. The new role must belong to the same realm and its permissions must be a strict subset of the reviewed role's. Send one of the item's `reducibleRoleCodes`. A time limit on the old role also applies to the new one.
 
