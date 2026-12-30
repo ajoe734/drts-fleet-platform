@@ -411,7 +411,7 @@ const withoutExceptions = (evidence: any) => {
 const withIdleLanguage = (evidence: any) => {
   evidence.cohort.per_language["nan-TW"] = { total: 0, human_exceptions: 0 };
 };
-/** Replaces cohort.per_language only; every variant keeps the reported totals (100 calls, 4 exceptions). */
+/** Replaces only cohort.per_language, leaving the reported totals untouched. */
 const perLanguage = (zh: [unknown, unknown], en: [unknown, unknown]) => (evidence: any) => {
   evidence.cohort.per_language = {
     "zh-TW": { total: zh[0], human_exceptions: zh[1] },
@@ -477,12 +477,12 @@ const COUNTEREXAMPLES: Counterexample[] = [
     failures: ["COHORT_HUMAN_EXCEPTION_RATE_NOT_FULL_COHORT:expected=0.0400:reported=0.05"],
     failedKeys: COHORT,
   },
-  {
-    name: "a fractional incoming call total",
-    change: (e) => (e.cohort.total_incoming_calls = 100.1),
+  ...[100.1, 2 ** 53].map((total): Counterexample => ({
+    name: `an invalid incoming call total of ${total}`,
+    change: (e) => (e.cohort.total_incoming_calls = total),
     failures: ["COHORT_TOTAL_INVALID"],
     failedKeys: COHORT,
-  },
+  })),
   {
     name: "an unsafe incoming call total even when both language counts are safe",
     baseline: withoutExceptions,
