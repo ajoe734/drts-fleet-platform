@@ -593,6 +593,7 @@ const C07_ALL_ZERO_MODEL_PCM = Buffer.from(new Int16Array(6).buffer).toString(
   "base64",
 );
 const C07_SPEECH_MULAW_FRAME = new Uint8Array(160).fill(0x20);
+const C07_SILENCE_MULAW_FRAME = new Uint8Array(160).fill(0xff);
 
 function findSentToolResponse(sent, id) {
   return sent
@@ -704,6 +705,7 @@ async function observeNativeSchema(input, fixture, bridge, reuseRejectedId) {
       },
     });
     session.sendAudioFrame(C07_SPEECH_MULAW_FRAME);
+    session.sendAudioFrame(C07_SILENCE_MULAW_FRAME);
     receive({
       toolCall: {
         functionCalls: [
@@ -860,6 +862,7 @@ test("C07 keeps N1 timing blocks distinct from schema rejections until non-empty
           },
         });
         session.sendAudioFrame(C07_SPEECH_MULAW_FRAME);
+        session.sendAudioFrame(C07_SILENCE_MULAW_FRAME);
         sendAsk("n1-after-zero-audio");
         receive({
           serverContent: {
@@ -914,6 +917,7 @@ test("C07 keeps N1 timing blocks distinct from schema rejections until non-empty
           },
         });
         session.sendAudioFrame(C07_SPEECH_MULAW_FRAME);
+        session.sendAudioFrame(C07_SILENCE_MULAW_FRAME);
         sendAsk("prepare_booking");
         assert.equal(published.length, 0);
         assert.deepEqual(

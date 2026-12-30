@@ -55,6 +55,12 @@ const SHORT_MODEL_PCM = Buffer.from(
   Int16Array.of(5_000, -5_000).buffer,
 ).toString("base64");
 
+// 480 PCM16 samples all equal to 1 (20ms at 24 kHz): encodes to μ-law 0xff and
+// decodes back to all zeros on the carrier leg.
+const SUB_ULAW_MODEL_PCM = Buffer.from(
+  Int16Array.from({ length: 480 }, () => 1).buffer,
+).toString("base64");
+
 const RESERVATION_TEXT = "我要預約明天早上六點半的一般計程車 0912345678";
 const IMMEDIATE_TEXT = "我現在就要出發";
 
@@ -532,19 +538,36 @@ describe("ImmediateBookingQuestionGuard unit state machine (N1-N4)", () => {
     guard.noteModelAudio();
     guard.noteCallerSpeech();
     expect(guard.getSnapshot().phase).toBe("ready");
+    // Single-use unlock: first on_demand passes and consumes ready -> idle.
     expect(guard.checkToolCall(onDemand, "c4")).toBeNull();
-
-    // N3: scheduled clears record without blocking.
-    expect(guard.checkToolCall(scheduled, "c5")).toBeNull();
     expect(guard.getSnapshot().phase).toBe("idle");
 
-    // N4: 3rd clarification across the call escalates while still blocking.
-    const r3 = guard.checkToolCall(onDemand, "c6");
+    // Immediate duplicate on_demand is blocked again and increments count.
+    const r3 = guard.checkToolCall(onDemand, "c4_dup");
     expect(r3).toMatchObject({
       outcome: "needs_input",
       suggested_next_actions: ["prepare_booking", "request_handoff"],
       data: {
         clarification_count: 3,
+        escalation_recommended: true,
+        action_required: TIMING_MODE_MISMATCH_ESCALATION_ACTION,
+      },
+    });
+
+    // N3: scheduled still clears a fresh ready state without blocking.
+    guard.noteModelAudio();
+    guard.noteCallerSpeech();
+    expect(guard.getSnapshot().phase).toBe("ready");
+    expect(guard.checkToolCall(scheduled, "c5")).toBeNull();
+    expect(guard.getSnapshot().phase).toBe("idle");
+
+    // N4: subsequent on_demand after scheduled remains blocked and escalated.
+    const r4 = guard.checkToolCall(onDemand, "c6");
+    expect(r4).toMatchObject({
+      outcome: "needs_input",
+      suggested_next_actions: ["prepare_booking", "request_handoff"],
+      data: {
+        clarification_count: 4,
         escalation_recommended: true,
         action_required: TIMING_MODE_MISMATCH_ESCALATION_ACTION,
       },
@@ -656,6 +679,7 @@ describe("GeminiLiveDuplexSession direct N1-N4 enforcement (no transcripts)", ()
       rig.callTool(wire1, "c1", "prepare_booking", ON_DEMAND_ARGS);
       rig.playModelAudio(wire1);
       rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
 
       // Reconnect clears ready record -> next on_demand blocked (count 2).
       const wire2 = await rig.reconnect("g2");
@@ -668,6 +692,7 @@ describe("GeminiLiveDuplexSession direct N1-N4 enforcement (no transcripts)", ()
       // Complete N2 -> ready, then scheduled is unaffected and clears record.
       rig.playModelAudio(wire2);
       rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
       rig.callTool(wire2, "c_sched", "prepare_booking", SCHEDULED_ARGS);
       expect(rig.proposals()).toHaveLength(1);
       expect(rig.proposals()[0]).toMatchObject({ callId: "2:c_sched" });
@@ -687,6 +712,7 @@ describe("GeminiLiveDuplexSession direct N1-N4 enforcement (no transcripts)", ()
       // Complete N2 -> ready, then relayConfirmationResult(rejected) clears record.
       rig.playModelAudio(wire2);
       rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
       rig.session.relayConfirmationResult({
         tool: "respond_to_confirmation",
         outcome: "ok",
@@ -707,6 +733,7 @@ describe("GeminiLiveDuplexSession direct N1-N4 enforcement (no transcripts)", ()
       // Complete N2 -> ready, then relayConfirmationResult(corrected) clears record.
       rig.playModelAudio(wire2);
       rig.session.sendAudioFrame(SPEECH_FRAME);
+      rig.session.sendAudioFrame(SILENCE_FRAME);
       rig.session.relayConfirmationResult({
         tool: "respond_to_confirmation",
         outcome: "ok",
@@ -721,6 +748,97 @@ describe("GeminiLiveDuplexSession direct N1-N4 enforcement (no transcripts)", ()
       expect(rig.proposals()).toHaveLength(1);
     } finally {
       rig.session.terminate();
+    }
+  });
+
+  it("rejects continuous speech without new onset, consumes single-use unlock, and rejects sub-u-law silent PCM", async () => {
+    // Finding #1 (direct session): continuous speech across model audio is NOT a new onset.
+    const continuous = createGeminiSessionRig(false);
+    try {
+      const wire = await continuous.connect("cont");
+      continuous.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+      for (let i = 0; i < 12; i += 1)
+        continuous.session.sendAudioFrame(SPEECH_FRAME);
+      continuous.playModelAudio(wire, NON_EMPTY_MODEL_PCM);
+      for (let i = 0; i < 12; i += 1)
+        continuous.session.sendAudioFrame(SPEECH_FRAME);
+      for (let i = 0; i < 40; i += 1)
+        continuous.session.sendAudioFrame(SILENCE_FRAME);
+      continuous.callTool(wire, "od", "prepare_booking", ON_DEMAND_ARGS);
+      expect(continuous.proposals()).toHaveLength(0);
+      expect(geminiToolResponses(wire).at(-1)?.response).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      continuous.session.terminate();
+    }
+
+    // Control for Finding #1 (direct session): intervening silence before model audio allows once.
+    const separated = createGeminiSessionRig(false);
+    try {
+      const wire = await separated.connect("sep");
+      separated.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+      for (let i = 0; i < 12; i += 1)
+        separated.session.sendAudioFrame(SPEECH_FRAME);
+      for (let i = 0; i < 40; i += 1)
+        separated.session.sendAudioFrame(SILENCE_FRAME);
+      separated.playModelAudio(wire, NON_EMPTY_MODEL_PCM);
+      for (let i = 0; i < 12; i += 1)
+        separated.session.sendAudioFrame(SPEECH_FRAME);
+      for (let i = 0; i < 40; i += 1)
+        separated.session.sendAudioFrame(SILENCE_FRAME);
+      separated.callTool(wire, "od", "prepare_booking", ON_DEMAND_ARGS);
+      expect(separated.proposals()).toHaveLength(1);
+    } finally {
+      separated.session.terminate();
+    }
+
+    // Finding #2 (direct session): same functionCalls array allows only the first on_demand.
+    const dupArray = createGeminiSessionRig(false);
+    try {
+      const wire = await dupArray.connect("dup-arr");
+      dupArray.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+      dupArray.playModelAudio(wire, NON_EMPTY_MODEL_PCM);
+      dupArray.session.sendAudioFrame(SPEECH_FRAME);
+      dupArray.session.sendAudioFrame(SILENCE_FRAME);
+      wire.message({
+        toolCall: {
+          functionCalls: [
+            { id: "now", name: "prepare_booking", args: ON_DEMAND_ARGS },
+            { id: "retry", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      expect(dupArray.proposals()).toHaveLength(1);
+      expect(dupArray.proposals()[0]).toMatchObject({ callId: "1:now" });
+      expect(geminiToolResponses(wire).at(-1)).toMatchObject({
+        id: "retry",
+        response: {
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        },
+      });
+    } finally {
+      dupArray.session.terminate();
+    }
+
+    // Finding #3b (direct session): 480 PCM16 samples of 1 decode to all zeros in μ-law.
+    const subUlaw = createGeminiSessionRig(false);
+    try {
+      const wire = await subUlaw.connect("sub-ulaw");
+      subUlaw.callTool(wire, "ask", "prepare_booking", ON_DEMAND_ARGS);
+      subUlaw.playModelAudio(wire, SUB_ULAW_MODEL_PCM);
+      subUlaw.session.sendAudioFrame(SPEECH_FRAME);
+      subUlaw.session.sendAudioFrame(SILENCE_FRAME);
+      subUlaw.callTool(wire, "od", "prepare_booking", ON_DEMAND_ARGS);
+      expect(subUlaw.proposals()).toHaveLength(0);
+      expect(geminiToolResponses(wire).at(-1)?.response).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      subUlaw.session.terminate();
     }
   });
 });
@@ -1099,6 +1217,199 @@ describe("NativeVoiceCallRoute integration: default Gemini (N1-N4) vs transcript
       expect(h.tools).toEqual(["prepare_booking", "prepare_booking"]);
     } finally {
       h.route.close();
+    }
+  });
+
+  it("route regression: rejects continuous speech without onset, consumes single-use unlock (array & sequential), and rejects sub-u-law silent PCM", async () => {
+    const emitAudio = (wire: RealisticGeminiWire, data = NON_EMPTY_MODEL_PCM) =>
+      wire.message({
+        serverContent: {
+          modelTurn: {
+            parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data } }],
+          },
+          turnComplete: true,
+        },
+      });
+    const emitSpeechBurst = (
+      route: NativeVoiceCallRoute,
+      silenceAfter = 40,
+    ) => {
+      for (let i = 0; i < 12; i += 1) route.handleInboundAudio(SPEECH_FRAME);
+      for (let i = 0; i < silenceAfter; i += 1)
+        route.handleInboundAudio(SILENCE_FRAME);
+    };
+
+    // Finding #1 (route): continuous speech across model audio without silence -> 0/0.
+    const cont = setupGeminiRoute();
+    try {
+      await flushAsync();
+      cont.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "ask", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      emitSpeechBurst(cont.route, 0);
+      emitAudio(cont.primary);
+      emitSpeechBurst(cont.route, 40);
+      cont.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "od", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      expect(cont.tools).toEqual([]);
+      expect(geminiToolResponses(cont.primary).at(-1)?.response).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      cont.route.close();
+    }
+
+    // Control for Finding #1 (route): 40 silence frames before model audio -> allowed once.
+    const sep = setupGeminiRoute();
+    try {
+      await flushAsync();
+      sep.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "ask", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      emitSpeechBurst(sep.route, 40);
+      emitAudio(sep.primary);
+      emitSpeechBurst(sep.route, 40);
+      sep.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "od", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      expect(sep.tools).toEqual(["prepare_booking"]);
+    } finally {
+      sep.route.close();
+    }
+
+    // Finding #2a (route): same functionCalls array [now, retry] -> 1/1 + 2nd needs_input.
+    const dupArr = setupGeminiRoute();
+    try {
+      await flushAsync();
+      dupArr.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "ask", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      emitAudio(dupArr.primary);
+      emitSpeechBurst(dupArr.route, 40);
+      dupArr.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "now", name: "prepare_booking", args: ON_DEMAND_ARGS },
+            { id: "retry", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      expect(dupArr.tools).toEqual(["prepare_booking"]);
+      expect(
+        geminiToolResponses(dupArr.primary).find((r) => r.id === "retry"),
+      ).toMatchObject({
+        id: "retry",
+        response: {
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        },
+      });
+    } finally {
+      dupArr.route.close();
+    }
+
+    // Finding #2b (route): sequential retry after first ok -> 1/1 + 2nd needs_input.
+    const dupSeq = setupGeminiRoute();
+    try {
+      await flushAsync();
+      dupSeq.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "ask", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      emitAudio(dupSeq.primary);
+      emitSpeechBurst(dupSeq.route, 40);
+      dupSeq.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "now", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      expect(dupSeq.tools).toEqual(["prepare_booking"]);
+      dupSeq.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "retry", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      expect(dupSeq.tools).toEqual(["prepare_booking"]);
+      expect(geminiToolResponses(dupSeq.primary).at(-1)).toMatchObject({
+        id: "retry",
+        response: {
+          outcome: "needs_input",
+          data: { reason: "timing_mode_mismatch" },
+        },
+      });
+    } finally {
+      dupSeq.route.close();
+    }
+
+    // Finding #3b (route): 480 PCM16 samples of 1 (μ-law decodes to all 0) -> 0/0.
+    const subUlaw = setupGeminiRoute();
+    try {
+      await flushAsync();
+      subUlaw.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "ask", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      emitAudio(subUlaw.primary, SUB_ULAW_MODEL_PCM);
+      emitSpeechBurst(subUlaw.route, 40);
+      subUlaw.primary.message({
+        toolCall: {
+          functionCalls: [
+            { id: "od", name: "prepare_booking", args: ON_DEMAND_ARGS },
+          ],
+        },
+      });
+      await flushAsync();
+      expect(subUlaw.tools).toEqual([]);
+      expect(
+        geminiToolResponses(subUlaw.primary).at(-1)?.response,
+      ).toMatchObject({
+        outcome: "needs_input",
+        data: { reason: "timing_mode_mismatch" },
+      });
+    } finally {
+      subUlaw.route.close();
     }
   });
 });

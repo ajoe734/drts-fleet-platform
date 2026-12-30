@@ -271,7 +271,9 @@ async function unlockOnDemandBooking({
       route.handleInboundAudio(SILENCE_MULAW_FRAME);
     }
   } else {
+    call.sendAudioFrame(SILENCE_MULAW_FRAME);
     call.sendAudioFrame(SPEECH_MULAW_FRAME);
+    call.sendAudioFrame(SILENCE_MULAW_FRAME);
   }
   await next();
 }
@@ -7706,7 +7708,6 @@ test("F11 round-7: GoogleGeoProvider.destinationOptions and VoiceDomainToolPorts
 
         const mainExchanges = [];
         let stepIdx = 0;
-        let r7F11Unlocked = false;
         if (includeExpiredPrepare) {
           await unlockOnDemandBooking({
             parent,
@@ -7720,7 +7721,6 @@ test("F11 round-7: GoogleGeoProvider.destinationOptions and VoiceDomainToolPorts
               passenger_count: 1,
             },
           });
-          r7F11Unlocked = true;
           const expWireId = "expired-prep-0";
           parent.frame({
             toolCall: {
@@ -7927,7 +7927,7 @@ test("F11 round-7: GoogleGeoProvider.destinationOptions and VoiceDomainToolPorts
           "prepare_booking",
           "present_confirmation",
         ].entries()) {
-          if (name === "prepare_booking" && !r7F11Unlocked) {
+          if (name === "prepare_booking") {
             await unlockOnDemandBooking({
               parent,
               call,
@@ -7940,7 +7940,6 @@ test("F11 round-7: GoogleGeoProvider.destinationOptions and VoiceDomainToolPorts
                 passenger_count: 1,
               },
             });
-            r7F11Unlocked = true;
           }
           const wireId = `synthetic-main-r8-f11-${i}`;
           parent.frame({
@@ -8131,8 +8130,8 @@ test("F11 round-7: GoogleGeoProvider.destinationOptions and VoiceDomainToolPorts
         } else {
           const sum = await obs.judge(judgeInputs);
           assert.equal(sum.counts.connections, 2);
-          assert.equal(sum.counts.events, includeExpiredPrepare ? 22 : 20);
-          assert.equal(sum.calls.length, includeExpiredPrepare ? 9 : 8);
+          assert.equal(sum.counts.events, includeExpiredPrepare ? 24 : 20);
+          assert.equal(sum.calls.length, includeExpiredPrepare ? 10 : 8);
           assert.equal(
             sum.calls.filter((c) => c.outcome === "rejected").length,
             includeExpiredPrepare ? 1 : 0,
@@ -9863,7 +9862,6 @@ test("F11 round-8: formal resolve_location and prepare_booking needs_input retri
             });
           }
 
-          let r9F11Unlocked = false;
           if (
             mode === "readback_too_long" ||
             mode === "tamper_readback_too_long" ||
@@ -9881,7 +9879,6 @@ test("F11 round-8: formal resolve_location and prepare_booking needs_input retri
                 passenger_count: 1,
               },
             });
-            r9F11Unlocked = true;
             const longWireId = "r9-prep-long-0";
             parent.frame({
               toolCall: {
@@ -9965,7 +9962,7 @@ test("F11 round-8: formal resolve_location and prepare_booking needs_input retri
             "prepare_booking",
             "present_confirmation",
           ].entries()) {
-            if (name === "prepare_booking" && !r9F11Unlocked) {
+            if (name === "prepare_booking") {
               await unlockOnDemandBooking({
                 parent,
                 call,
@@ -9978,7 +9975,6 @@ test("F11 round-8: formal resolve_location and prepare_booking needs_input retri
                   passenger_count: 1,
                 },
               });
-              r9F11Unlocked = true;
             }
             const wireId = `r9-f11-main-${i}`;
             parent.frame({
@@ -10184,8 +10180,12 @@ test("F11 round-8: formal resolve_location and prepare_booking needs_input retri
             assert.equal(obs.stats().failures, 0);
             const sum = await obs.judge(judgeInputs);
             assert.equal(sum.counts.connections, 2);
-            assert.equal(sum.counts.events, 22);
-            assert.equal(sum.calls.length, 9);
+            const hasExtraPrep =
+              mode === "readback_too_long" ||
+              mode === "tamper_readback_too_long" ||
+              mode === "spoofed_readback_too_long";
+            assert.equal(sum.counts.events, hasExtraPrep ? 24 : 22);
+            assert.equal(sum.calls.length, hasExtraPrep ? 10 : 9);
           }
         } finally {
           unsubPin();
@@ -18312,7 +18312,6 @@ test("DEV-FIX-CF26192ED62D2208: formal unusableLocation positive matrix for prep
             await next();
           }
 
-          let f20Unlocked = false;
           if (sc.tool === "prepare_booking") {
             await unlockOnDemandBooking({
               parent,
@@ -18321,7 +18320,6 @@ test("DEV-FIX-CF26192ED62D2208: formal unusableLocation positive matrix for prep
               wireIdPrefix: "f20-recovery",
               args: callArgs,
             });
-            f20Unlocked = true;
           }
           const recWireId = "f20-recovery-0";
           parent.frame({
@@ -18436,7 +18434,7 @@ test("DEV-FIX-CF26192ED62D2208: formal unusableLocation positive matrix for prep
             "prepare_booking",
             "present_confirmation",
           ].entries()) {
-            if (name === "prepare_booking" && !f20Unlocked) {
+            if (name === "prepare_booking") {
               await unlockOnDemandBooking({
                 parent,
                 call,
@@ -18449,7 +18447,6 @@ test("DEV-FIX-CF26192ED62D2208: formal unusableLocation positive matrix for prep
                   passenger_count: 1,
                 },
               });
-              f20Unlocked = true;
             }
             const wireId = `f20-main-${i}`;
             parent.frame({
@@ -18639,8 +18636,11 @@ test("DEV-FIX-CF26192ED62D2208: formal unusableLocation positive matrix for prep
             }),
           });
           assert.equal(sum.counts.connections, 2);
-          assert.equal(sum.counts.events, 14);
-          assert.equal(sum.calls.length, 5);
+          assert.equal(
+            sum.counts.events,
+            sc.tool === "prepare_booking" ? 16 : 14,
+          );
+          assert.equal(sum.calls.length, sc.tool === "prepare_booking" ? 6 : 5);
           assert.equal(
             sum.calls.filter((c) => c.outcome === "rejected").length,
             1,
@@ -19718,6 +19718,20 @@ test("DEV-FIX-CF26192ED62D2208: unusableLocation rejects missing fields, legacy/
           "prepare_booking",
           "present_confirmation",
         ].entries()) {
+          if (name === "prepare_booking") {
+            await unlockOnDemandBooking({
+              parent,
+              call,
+              proposals,
+              wireIdPrefix: "f20-xc-main",
+              args: {
+                pickup_location_ref: "locref_valid_p",
+                dropoff_location_ref: "locref_valid_d",
+                timing: { mode: "on_demand" },
+                passenger_count: 1,
+              },
+            });
+          }
           const wireId = `f20-xc-main-${i}`;
           parent.frame({
             toolCall: {
@@ -20193,10 +20207,12 @@ test("VOICE-GEMINI-TRANSCRIPTION-DISCONNECT-20261230: N1-N5 positive matrix thro
       await sendPrep("ask-back-to-back");
       await emitModelTurn(ctxObj.parent, ALL_ZERO_MODEL_PCM);
       ctxObj.call.sendAudioFrame(SPEECH_MULAW_FRAME);
+      ctxObj.call.sendAudioFrame(SILENCE_MULAW_FRAME);
       await next();
       await sendPrep("ask-zero-audio");
       await emitModelTurn(ctxObj.parent, null);
       ctxObj.call.sendAudioFrame(SPEECH_MULAW_FRAME);
+      ctxObj.call.sendAudioFrame(SILENCE_MULAW_FRAME);
       await next();
       await sendPrep("ask-empty-parts");
       await emitModelTurn(ctxObj.parent, NON_EMPTY_MODEL_PCM);
@@ -20237,6 +20253,7 @@ test("VOICE-GEMINI-TRANSCRIPTION-DISCONNECT-20261230: N1-N5 positive matrix thro
 
       await emitModelTurn(ctxObj.parent, NON_EMPTY_MODEL_PCM);
       ctxObj.call.sendAudioFrame(SPEECH_MULAW_FRAME);
+      ctxObj.call.sendAudioFrame(SILENCE_MULAW_FRAME);
       await next();
 
       const mainExchanges = [];

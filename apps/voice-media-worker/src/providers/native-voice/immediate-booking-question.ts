@@ -65,7 +65,10 @@ export class ImmediateBookingQuestionGuard {
       return null;
     }
 
-    if (this.phase === "ready") return null;
+    if (this.phase === "ready") {
+      this.clearRecord();
+      return null;
+    }
 
     if (this.modelSpokeSincePrompt) {
       this.clarificationCount += 1;

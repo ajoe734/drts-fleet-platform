@@ -104,7 +104,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   private readonly bookingTimingIntent = new BookingTimingIntentTracker();
   private readonly immediateBookingQuestion =
     new ImmediateBookingQuestionGuard();
-  private lastInboundFrameNonSilent = false;
+  private directCallerInSpeech = false;
+  private routeCallerInSpeech = false;
+  private pendingRouteSpeechFrame = false;
   private connection: Connection | null = null;
   private pendingConnect: Promise<void> | null = null;
   private connectAbort: AbortController | null = null;
@@ -289,18 +291,29 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     if (this.connection === connection) {
       this.previousInput = previousInput;
       if (!this.isolatedInstructions) {
-        const nonSilent = samples.some((sample) => sample !== 0);
-        this.lastInboundFrameNonSilent = nonSilent;
-        // When no route empty-turn hook is attached (direct session usage),
-        // detect caller speech directly from inbound PCM energy.
-        // When attached to NativeVoiceCallRoute (`this.canNudge` set), defer to
-        // `holdEmptyTurnNudge()` so the route's echo gate filters out model echo.
-        if (
-          !this.canNudge &&
-          nonSilent &&
-          audibleLevel(samples) >= CALLER_SPEECH_RMS_THRESHOLD
-        ) {
-          this.immediateBookingQuestion.noteCallerSpeech();
+        const isSpeech =
+          samples.some((sample) => sample !== 0) &&
+          audibleLevel(samples) >= CALLER_SPEECH_RMS_THRESHOLD;
+        if (!this.canNudge) {
+          if (isSpeech) {
+            if (!this.directCallerInSpeech) {
+              this.directCallerInSpeech = true;
+              this.immediateBookingQuestion.noteCallerSpeech();
+            }
+          } else {
+            this.directCallerInSpeech = false;
+          }
+        } else {
+          if (this.pendingRouteSpeechFrame) {
+            // Prior speech-level frame was echo-gated by the route (no holdEmptyTurnNudge).
+            this.routeCallerInSpeech = false;
+          }
+          if (isSpeech) {
+            this.pendingRouteSpeechFrame = true;
+          } else {
+            this.pendingRouteSpeechFrame = false;
+            this.routeCallerInSpeech = false;
+          }
         }
       }
     }
@@ -309,6 +322,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   commitInput(): void {
     this.send({ realtimeInput: { audioStreamEnd: true } });
     this.previousInput = undefined;
+    this.directCallerInSpeech = false;
+    this.routeCallerInSpeech = false;
+    this.pendingRouteSpeechFrame = false;
   }
 
   clearInput(): void {
@@ -333,9 +349,12 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   // settle it. Only model output or another prompt does.
   holdEmptyTurnNudge(): void {
     this.holdNudgeInternal();
-    if (!this.isolatedInstructions && this.lastInboundFrameNonSilent) {
-      this.lastInboundFrameNonSilent = false;
-      this.immediateBookingQuestion.noteCallerSpeech();
+    if (!this.isolatedInstructions && this.pendingRouteSpeechFrame) {
+      this.pendingRouteSpeechFrame = false;
+      if (!this.routeCallerInSpeech) {
+        this.routeCallerInSpeech = true;
+        this.immediateBookingQuestion.noteCallerSpeech();
+      }
     }
   }
 
@@ -347,6 +366,8 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
 
   /** The caller's utterance has ended. Restart the full grace period. */
   resumeEmptyTurnNudge(): void {
+    this.routeCallerInSpeech = false;
+    this.pendingRouteSpeechFrame = false;
     if (!this.nudgeHeld) return;
     this.nudgeHeld = false;
     this.scheduleEmptyTurnNudge();
@@ -634,7 +655,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
   terminate(reason: NativeVoiceEndedReason = "closed_by_caller"): void {
     if (this.terminated) return;
     this.terminated = true;
-    this.lastInboundFrameNonSilent = false;
+    this.directCallerInSpeech = false;
+    this.routeCallerInSpeech = false;
+    this.pendingRouteSpeechFrame = false;
     this.bookingTimingIntent.reset();
     this.immediateBookingQuestion.reset();
     this.disconnect(reason);
@@ -984,13 +1007,11 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       const responseId = this.startTurn();
       if (this.connection !== connection || this.mutedTurn) return;
       this.emittedAudio = true;
+      const muLaw = pcm16ToMuLaw(Int16Array.from(samples));
       if (!this.isolatedInstructions) {
         this.bookingTimingIntent.noteModelAudio();
-        if (
-          !skipImmediateAudioNotice &&
-          samples.some((sample) => sample !== 0)
-        ) {
-          this.lastInboundFrameNonSilent = false;
+        if (!skipImmediateAudioNotice && hasEffectiveMuLawAudio(muLaw)) {
+          this.pendingRouteSpeechFrame = false;
           this.immediateBookingQuestion.noteModelAudio();
         }
       }
@@ -1001,7 +1022,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         outputIndex: 0,
         contentIndex: 0,
         sequence: ++this.sequence,
-        audio: pcm16ToMuLaw(Int16Array.from(samples)),
+        audio: muLaw,
       });
     }
   }
@@ -1090,7 +1111,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
 
   private disconnect(reason?: NativeVoiceEndedReason): void {
     this.cancelEmptyTurnNudge();
-    this.lastInboundFrameNonSilent = false;
+    this.directCallerInSpeech = false;
+    this.routeCallerInSpeech = false;
+    this.pendingRouteSpeechFrame = false;
     if (!this.isolatedInstructions) {
       this.immediateBookingQuestion.clearRecord();
     }
@@ -1155,6 +1178,10 @@ function audibleLevel(pcm: Int16Array): number {
     sumSq += sample * sample;
   }
   return Math.sqrt(sumSq / pcm.length);
+}
+
+function hasEffectiveMuLawAudio(muLaw: Uint8Array): boolean {
+  return muLawToPcm16(muLaw).some((sample) => sample !== 0);
 }
 
 function isConfirmationRejectedOrCorrected(value: unknown): boolean {
