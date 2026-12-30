@@ -59,6 +59,10 @@ import {
   // @ts-expect-error -- untyped harness module
 } from "../../../tools/voice-provider-comparison/local-fake-servers.mjs";
 import {
+  bookingProtocol,
+  // @ts-expect-error -- untyped harness module
+} from "../../../tools/voice-provider-comparison/offline-booking.mjs";
+import {
   CostMeter,
   GoogleSharedBudgetLedger,
   UNMETERED_RESPONSE_UPPER_BOUND_USD,
@@ -409,6 +413,70 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
             decisions: 2,
             connectionsOpened: 3,
           });
+          expect(s1.metrics.tool_errors).toEqual([]);
+          expect(s2.metrics.tool_errors).toEqual([]);
+          if (provider === "gemini_live") {
+            expect(stats.mainDialogueInputTranscription).toBe(false);
+            expect(stats.timingClarifications).toBe(1);
+            expect(stats.protocolEvents).toEqual([
+              "caller_turn",
+              "resolve_location:needs_input",
+              "resolve_location:needs_input",
+              "resolve_location:ok",
+              "resolve_location:ok",
+              "prepare_booking:timing_mode_mismatch",
+              "model_audio",
+              "caller_turn",
+              "prepare_booking:ok",
+              "present_confirmation:ok",
+              "readback_completed",
+              "model_audio",
+              "caller_turn",
+              "isolated_decision",
+              "isolated_respond_to_confirmation:ok",
+              "respond_to_confirmation:ok",
+              "model_audio",
+              "caller_turn",
+              "prepare_booking_cancellation:ok",
+              "present_confirmation:ok",
+              "readback_completed",
+              "model_audio",
+              "caller_turn",
+              "isolated_decision",
+              "isolated_respond_to_confirmation:ok",
+              "respond_to_confirmation:ok",
+              "model_audio",
+            ]);
+          } else {
+            expect(stats.mainDialogueInputTranscription).toBe(false);
+            expect(stats.timingClarifications).toBe(0);
+            expect(stats.protocolEvents).toEqual([
+              "caller_turn",
+              "resolve_location:needs_input",
+              "resolve_location:needs_input",
+              "model_audio",
+              "caller_turn",
+              "resolve_location:ok",
+              "resolve_location:ok",
+              "prepare_booking:ok",
+              "present_confirmation:ok",
+              "readback_completed",
+              "model_audio",
+              "caller_turn",
+              "isolated_decision",
+              "respond_to_confirmation:ok",
+              "model_audio",
+              "caller_turn",
+              "prepare_booking_cancellation:ok",
+              "present_confirmation:ok",
+              "readback_completed",
+              "model_audio",
+              "caller_turn",
+              "isolated_decision",
+              "respond_to_confirmation:ok",
+              "model_audio",
+            ]);
+          }
           expect(tts.getStats().requestCount).toBe(2);
           expect(s1.status).toBe("pass");
           expect(s1.metrics.orders_created_count).toBe(1);
@@ -452,6 +520,218 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
     },
     70_000,
   );
+
+  it("bookingProtocol gates present_confirmation on timing_mode_mismatch and valid proposal_ref", () => {
+    const replies: Array<{
+      calls: Array<{ name: string; args: Record<string, unknown> }>;
+    }> = [];
+    const stats: Record<string, unknown> = { callerTurns: 0, decisions: 0 };
+    const sent: unknown[] = [];
+    const handle = bookingProtocol({
+      provider: "gemini_live",
+      send: (msg: unknown) => sent.push(msg),
+      reply: (
+        calls: Array<{ name: string; args: Record<string, unknown> }> = [],
+      ) => {
+        replies.push({ calls });
+      },
+      stats,
+      hypothetical: false,
+    });
+    const sendCallerTurn = () => {
+      handle({
+        realtimeInput: {
+          audio: { data: Buffer.from([1, 2]).toString("base64") },
+        },
+      });
+      for (let i = 0; i < 12; i++) {
+        handle({
+          realtimeInput: {
+            audio: { data: Buffer.alloc(4).toString("base64") },
+          },
+        });
+      }
+    };
+
+    handle({ setup: { tools: [] } });
+    expect(stats.mainDialogueInputTranscription).toBe(false);
+    expect(sent).toHaveLength(1);
+
+    // Turn 1: resolve both locations to valid location_refs, triggering prepare_booking.
+    sendCallerTurn();
+    expect(replies.at(-1)?.calls.map((c) => c.name)).toEqual([
+      "resolve_location",
+      "resolve_location",
+    ]);
+    handle({
+      toolResponse: {
+        functionResponses: [
+          {
+            response: {
+              tool: "resolve_location",
+              outcome: "needs_input",
+              data: {
+                field: "pickup",
+                location_task_ref: "geo_pickup",
+                resolution_version: 1,
+                candidates: [{ candidate_ref: "cand_pickup" }],
+              },
+            },
+          },
+          {
+            response: {
+              tool: "resolve_location",
+              outcome: "needs_input",
+              data: {
+                field: "dropoff",
+                location_task_ref: "geo_dropoff",
+                resolution_version: 1,
+                candidates: [{ candidate_ref: "cand_dropoff" }],
+              },
+            },
+          },
+        ],
+      },
+    });
+    expect(replies.at(-1)?.calls.map((c) => c.args.mode)).toEqual([
+      "select",
+      "select",
+    ]);
+    handle({
+      toolResponse: {
+        functionResponses: [
+          {
+            response: {
+              tool: "resolve_location",
+              outcome: "ok",
+              data: { field: "pickup", location_ref: "loc_pickup" },
+            },
+          },
+          {
+            response: {
+              tool: "resolve_location",
+              outcome: "ok",
+              data: { field: "dropoff", location_ref: "loc_dropoff" },
+            },
+          },
+        ],
+      },
+    });
+    expect(replies.at(-1)?.calls).toEqual([
+      {
+        name: "prepare_booking",
+        args: {
+          pickup_location_ref: "loc_pickup",
+          dropoff_location_ref: "loc_dropoff",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+      },
+    ]);
+
+    // N1 timing_mode_mismatch: emits non-empty audio reply, zero present_confirmation.
+    const repliesBeforeMismatch = replies.length;
+    handle({
+      toolResponse: {
+        functionResponses: [
+          {
+            response: {
+              tool: "prepare_booking",
+              outcome: "needs_input",
+              data: { reason: "timing_mode_mismatch" },
+            },
+          },
+        ],
+      },
+    });
+    expect(replies).toHaveLength(repliesBeforeMismatch + 1);
+    expect(replies.at(-1)?.calls).toEqual([]);
+    expect(stats.timingClarifications).toBe(1);
+
+    // Silence alone does not retry prepare_booking.
+    for (let i = 0; i < 12; i++) {
+      handle({
+        realtimeInput: { audio: { data: Buffer.alloc(4).toString("base64") } },
+      });
+    }
+    expect(replies).toHaveLength(repliesBeforeMismatch + 1);
+
+    // timing_mode_mismatch containing a proposal_ref is rejected loudly.
+    expect(() =>
+      handle({
+        toolResponse: {
+          functionResponses: [
+            {
+              response: {
+                tool: "prepare_booking",
+                outcome: "needs_input",
+                data: {
+                  reason: "timing_mode_mismatch",
+                  proposal_ref: "prop_bad",
+                },
+              },
+            },
+          ],
+        },
+      }),
+    ).toThrow(/proposal_ref/);
+
+    // Real new caller utterance retries prepare_booking with the valid location_refs.
+    sendCallerTurn();
+    expect(replies.at(-1)?.calls).toEqual([
+      {
+        name: "prepare_booking",
+        args: {
+          pickup_location_ref: "loc_pickup",
+          dropoff_location_ref: "loc_dropoff",
+          timing: { mode: "on_demand" },
+          passenger_count: 1,
+        },
+      },
+    ]);
+
+    // Rejected or ok-without-proposal_ref never calls present_confirmation.
+    handle({
+      toolResponse: {
+        functionResponses: [
+          {
+            response: {
+              tool: "prepare_booking",
+              outcome: "rejected",
+              data: {},
+            },
+          },
+        ],
+      },
+    });
+    expect(replies.at(-1)?.calls).toEqual([]);
+    handle({
+      toolResponse: {
+        functionResponses: [
+          { response: { tool: "prepare_booking", outcome: "ok", data: {} } },
+        ],
+      },
+    });
+    expect(replies.at(-1)?.calls).toEqual([]);
+
+    // Valid ok with proposal_ref calls present_confirmation.
+    handle({
+      toolResponse: {
+        functionResponses: [
+          {
+            response: {
+              tool: "prepare_booking",
+              outcome: "ok",
+              data: { proposal_ref: "prop_valid_1" },
+            },
+          },
+        ],
+      },
+    });
+    expect(replies.at(-1)?.calls).toEqual([
+      { name: "present_confirmation", args: { proposal_ref: "prop_valid_1" } },
+    ]);
+  });
 
   it("S3 through S6 send idle frames and wait out a burst greeting even when setup has settled", async () => {
     const offline = await startOfflineDriver({ frameIntervalMs: 20 });
