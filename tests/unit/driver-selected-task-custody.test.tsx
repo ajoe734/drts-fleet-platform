@@ -113,7 +113,8 @@ function task(
     routeProvided: true,
     waypoints: [],
     status,
-    acceptedAt: "2026-10-29T08:00:00.000Z",
+    acceptedAt:
+      status === "pending_acceptance" ? null : "2026-10-29T08:00:00.000Z",
     departedAt: null,
     arrivedPickupAt: null,
     startedAt: status === "on_trip" ? "2026-10-29T08:01:00.000Z" : null,
@@ -164,9 +165,11 @@ function view(record: DriverTaskRecord): UnifiedDriverTaskView {
     driverActionState:
       record.status === "completed" ? "completed" : "in_progress",
     allowedActions:
-      record.status === "completed"
-        ? []
-        : ["arrived_pickup", "start", "complete"],
+      record.status === "pending_acceptance"
+        ? ["accept", "reject"]
+        : record.status === "completed"
+          ? []
+          : ["arrived_pickup", "start", "complete"],
     routeLocked: Boolean(record.sourcePlatform),
     fareAuthority: record.sourcePlatform ? "external_platform" : "drts",
     settlementAuthority: record.sourcePlatform ? "external_platform" : "drts",
@@ -279,21 +282,22 @@ function createHarness(
         return selected ? response(readOrder(selected)) : response(null, 404);
       }
       const action = pathname.match(
-        /^\/api\/driver\/tasks\/([^/]+)\/(accept|arrived_pickup|start|complete)$/,
+        /^\/api\/driver\/tasks\/([^/]+)\/(accept|reject|depart|arrived_pickup|start|complete)$/,
       );
       if (method === "POST" && action) {
         const selected = records.find(
           (row) => row.taskId === decodeURIComponent(action[1]!),
         );
         if (!selected) return response(null, 404);
-        selected.status =
-          action[2] === "accept"
-            ? "accepted"
-            : action[2] === "start"
-              ? "on_trip"
-              : action[2] === "complete"
-                ? "completed"
-                : "arrived_pickup";
+        const statuses = {
+          accept: "accepted",
+          reject: "rejected",
+          depart: "enroute_pickup",
+          arrived_pickup: "arrived_pickup",
+          start: "on_trip",
+          complete: "completed",
+        } as const;
+        selected.status = statuses[action[2] as keyof typeof statuses];
         if (selected.status === "accepted")
           selected.acceptedAt = body.acceptedAt;
         if (selected.status === "on_trip") selected.startedAt = body.startedAt;
@@ -311,6 +315,7 @@ function createHarness(
     "@drts/contracts": contracts,
     "react-native": {
       ActivityIndicator: Box,
+      KeyboardAvoidingView: Box,
       Modal: Box,
       Image: Box,
       ScrollView: Box,
@@ -378,9 +383,6 @@ function createHarness(
     },
     "@/components/ui": { AuthorityBanner: visual, PlatformBadge: visual },
     "@/components/driver-trip-map": { __esModule: true, default: Box },
-    "@/components/owned-task-rejection-dialog": {
-      OwnedTaskRejectionDialog: () => null,
-    },
     "@/lib/driver-location-heartbeat": {
       getLatestDriverLocationUpdate: () => null,
       stopDriverLocationHeartbeat: async () => undefined,
@@ -427,6 +429,8 @@ function createHarness(
       },
     }).outputText;
     const requirePort = (specifier: string) => {
+      if (specifier === "./canvas-primitives")
+        return ports["@/components/canvas-primitives"];
       if (specifier in ports) return ports[specifier];
       if (specifier.startsWith("@/"))
         return load(path.join(root, "apps/driver-app", specifier.slice(2)));
@@ -480,6 +484,10 @@ function createHarness(
 // Trip no longer prints internal task/order IDs; it carries them as testIDs.
 const shownTrip = (taskId: string) =>
   screen.queryByTestId(`driver-trip-task-${taskId}`);
+const refresh = () =>
+  screen.getByRole<HTMLButtonElement>("button", { name: "重新整理" });
+const accept = () =>
+  screen.getByRole<HTMLButtonElement>("button", { name: "接受任務" });
 async function expectSelectedTask(taskId: string) {
   await waitFor(() => expect(shownTrip(taskId)).not.toBeNull());
   expect(screen.getByTestId(`driver-trip-order-order-${taskId}`)).toBeTruthy();
@@ -581,41 +589,147 @@ describe("Driver selected task custody through normal screens and SDK", () => {
     },
   );
 
-  it("observes reassignment on the original trip after a slow acceptance readback without a refresh click", async () => {
-    const offered = task("original", "pending_acceptance");
-    offered.acceptedAt = null;
-    const h = createHarness([offered, task("other", "completed")], "original");
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-    try {
-      render(<h.Trip />);
-      await expectSelectedTask("original");
-      const held = h.holdNextList();
-      fireEvent.click(screen.getByRole("button", { name: "接受任務" }));
-      await act(async () => held.started);
-      h.reassign("original");
-      h.reorder();
-      const refresh = () =>
-        screen.getByRole<HTMLButtonElement>("button", { name: "重新整理" });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(16_000);
-      });
-      expect(refresh().disabled).toBe(true);
-      await act(async () => held.release());
-      await screen.findByRole("button", { name: "前往接送點" });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(3_000);
-      });
-      await screen.findAllByText("任務已取消");
-      await expectSelectedTask("original");
-      expect(shownTrip("other")).toBeNull();
-      expect(screen.queryByRole("button", { name: "接受任務" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "前往接送點" })).toBeNull();
-      expect(
-        h.requests.filter((r) => r.method === "POST").map((r) => r.pathname),
-      ).toEqual(["/api/driver/tasks/original/accept"]);
-    } finally {
-      vi.useRealTimers();
+  it.each(["first commit", "after effects"])(
+    "observes reassignment on the original trip after a slow acceptance readback without a refresh click (%s)",
+    async (timing) => {
+      const h = createHarness(
+        [task("original", "pending_acceptance"), task("other", "completed")],
+        "original",
+      );
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      try {
+        let held!: ReturnType<typeof h.holdNextList>;
+        const clickAccept = () => {
+          expect(
+            screen.getByTestId("driver-trip-order-order-original"),
+          ).toBeTruthy();
+          expect(accept().disabled).toBe(false);
+          held = h.holdNextList();
+          accept().click();
+        };
+        // The outer profiler runs after Trip's layout effects and before its
+        // passive effects. A findBy/waitFor here could miss that first commit.
+        await act(async () => {
+          render(
+            <React.Profiler
+              id="trip"
+              onRender={() => {
+                if (timing === "first commit" && !held && shownTrip("original"))
+                  clickAccept();
+              }}
+            >
+              <h.Trip />
+            </React.Profiler>,
+          );
+        });
+        if (timing === "after effects") act(clickAccept);
+        await act(async () => held.started);
+        h.reassign("original");
+        h.reorder();
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(16_000);
+        });
+        expect(refresh().disabled).toBe(true);
+        expect(accept().disabled).toBe(true);
+        fireEvent.click(accept());
+        expect(
+          h.requests.filter((r) => r.pathname === "/api/driver/tasks"),
+        ).toHaveLength(2);
+        await act(async () => held.release());
+        await screen.findByRole("button", { name: "前往接送點" });
+        expect(refresh().disabled).toBe(false);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3_000);
+        });
+        await screen.findAllByText("任務已取消");
+        await expectSelectedTask("original");
+        expect(
+          h.requests
+            .filter((r) => r.pathname.endsWith("/order"))
+            .map((r) => r.pathname),
+        ).toEqual(Array(3).fill("/api/driver/tasks/original/order"));
+        expect(shownTrip("other")).toBeNull();
+        expect(screen.queryByRole("button", { name: "接受任務" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "前往接送點" })).toBeNull();
+        expect(
+          h.requests.filter((r) => r.method === "POST").map((r) => r.pathname),
+        ).toEqual(["/api/driver/tasks/original/accept"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("keeps the new acceptance locked when the previous rejection finishes", async () => {
+    const h = createHarness(
+      [
+        task("first", "pending_acceptance"),
+        task("second", "pending_acceptance"),
+      ],
+      "first",
+    );
+    const mounted = render(<h.Trip />);
+    await expectSelectedTask("first");
+    fireEvent.click(screen.getByRole("button", { name: "婉拒任務" }));
+    const previous = h.holdNextList();
+    fireEvent.click(screen.getByRole("button", { name: "確認婉拒" }));
+    await act(async () => previous.started);
+    expect(refresh().disabled).toBe(true);
+
+    h.select("second");
+    mounted.rerender(<h.Trip />);
+    await expectSelectedTask("second");
+    expect(accept().disabled).toBe(false);
+    const next = h.holdNextList();
+    fireEvent.click(accept());
+    await act(async () => next.started);
+    const alerts = h.alerts.mock.calls.length;
+    await act(async () => previous.release());
+    expect(refresh().disabled).toBe(true);
+    expect(accept().disabled).toBe(true);
+    expect(h.alerts).toHaveBeenCalledTimes(alerts);
+    await act(async () => next.release());
+    await expectSelectedTask("second");
+    expect(refresh().disabled).toBe(false);
+    expect(
+      h.requests.filter((r) => r.method === "POST").map((r) => r.pathname),
+    ).toEqual([
+      "/api/driver/tasks/first/reject",
+      "/api/driver/tasks/second/accept",
+    ]);
+  });
+
+  it("isolates an old acceptance from a new departure after reopening the same task", async () => {
+    const h = createHarness(
+      [task("first", "pending_acceptance"), task("second", "completed")],
+      "first",
+    );
+    const mounted = render(<h.Trip />);
+    await expectSelectedTask("first");
+    const previous = h.holdNextList();
+    fireEvent.click(accept());
+    await act(async () => previous.started);
+    for (const taskId of ["second", "first"]) {
+      h.select(taskId);
+      mounted.rerender(<h.Trip />);
+      await expectSelectedTask(taskId);
+      expect(refresh().disabled).toBe(false);
     }
+    const next = h.holdNextList();
+    fireEvent.click(screen.getByRole("button", { name: "前往接送點" }));
+    expect(
+      h.requests.filter((r) => r.method === "POST").map((r) => r.pathname),
+    ).toEqual([
+      "/api/driver/tasks/first/accept",
+      "/api/driver/tasks/first/depart",
+    ]);
+    await act(async () => next.started);
+    await act(async () => previous.release());
+    expect(refresh().disabled).toBe(true);
+    await act(async () => next.release());
+    await expectSelectedTask("first");
+    expect(refresh().disabled).toBe(false);
+    expect(screen.getByRole("button", { name: "抵達上車點" })).toBeTruthy();
   });
 
   it("preserves the existing first-task entry when no taskId is supplied", async () => {
