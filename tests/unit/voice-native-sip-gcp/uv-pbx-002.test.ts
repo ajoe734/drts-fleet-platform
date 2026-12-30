@@ -34438,6 +34438,102 @@ describe("paired carrier media start phase", () => {
     },
   );
 
+  it.each(
+    (["is served", "hung up"] as const).flatMap((first) =>
+      eitherTime.map((isTimed) => ({ first, isTimed })),
+    ),
+  )(
+    "reads the recording of a caller who left in the millisecond in which PBX created the next one of his name (the first caller $first, creation times: $isTimed)",
+    async ({ first, isTimed }) => {
+      const pbx = pbxHolds();
+      const c = callersInTurn(pbx, { isTimed });
+      const { f, callers } = c;
+      const { endedAt } = callers[0]!;
+      const next = { ...callers[1]!.held, creationtime: endedAt };
+      try {
+        await c.start(0);
+        await c.connect();
+        await c.record(0);
+        if (first === "hung up") await c.tell(0, "ChannelHangupRequest", 10);
+        pbx.held.set("chan-1", next);
+        await f.gateway.controller.verifyHandoffChannelGone(
+          "chan-1",
+          AbortSignal.timeout(1_000),
+        );
+        await f.fireAri({
+          ...callers[1]!.inbound,
+          channel: timedOrNot(next, isTimed),
+          args: ["", ""],
+        });
+        await f.waitForCondition(
+          () => f.gateway.controller.activeCarrierCalls === 0,
+        );
+        pbx.held.delete("chan-1");
+        await c.tell(0);
+        expect(c.takeRead()).toEqual(allRead("session-1"));
+        await settled(f);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
+  it("reads the recording of a caller who entered Stasis in the millisecond in which PBX created his channel", async () => {
+    const pbx = pbxHolds();
+    const c = callersInTurn(pbx, { isTimed: false });
+    const { inbound, held } = c.callers[0]!;
+    held.creationtime = inbound.timestamp;
+    try {
+      await c.start(0);
+      await c.connect();
+      await c.record(0);
+      const { controller } = c.f.gateway;
+      await controller.verifyHandoffCarrierConnected(
+        "session-1",
+        "chan-1",
+        AbortSignal.timeout(1_000),
+      );
+      await pause();
+      expect(controller.activeCarrierCalls).toBe(1);
+      await c.tell(0);
+      expect(c.takeRead()).toEqual(allRead("session-1"));
+      await settled(c.f);
+    } finally {
+      c.f.cleanup();
+    }
+  });
+
+  it("does not wait for the StasisEnd of a caller once more if PBX refutes that of the next one of his name after his own was read", async () => {
+    const pbx = pbxHolds();
+    const c = callersInTurn(pbx, { isTimed: false });
+    const { f } = c;
+    const { ari } = f;
+    const answer = deferred<void>();
+    const read = ari.readFinalPairedRecording!.bind(ari);
+    let asked = 0;
+    try {
+      await c.start(0);
+      await c.connect();
+      await c.record(0);
+      Object.assign(ari, {
+        readFinalPairedRecording: async (...args: Parameters<typeof read>) => {
+          if (++asked === 1) await answer.promise;
+          return read(...args);
+        },
+      });
+      await c.tell(1);
+      await c.tell(0);
+      expect(c.takeRead()).toEqual(allRead("session-1"));
+      expect(f.gateway.controller.hasPendingDrainWork).toBe(true);
+      answer.resolve();
+      await pause();
+      expect(c.takeRead().reads).toBe(1);
+      expect(f.gateway.controller.hasPendingDrainWork).toBe(false);
+    } finally {
+      f.cleanup();
+    }
+  });
+
   it("tells a handoff when a caller ended although his StasisStart came once more and PBX sent it later", async () => {
     const pbx = pbxHolds();
     const c = callersInTurn(pbx, { isTimed: true });

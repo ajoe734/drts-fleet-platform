@@ -298,10 +298,10 @@ interface HeldChannel extends ExternalMediaRef {
   answeredTime?: string | null;
   /** Ends that PBX told under its id and name. */
   toldEnds?: ToldEnd[];
-  /** When PBX first had a later channel, or a later stay, under this id: what it
-   * sent from then on is not about this one, because two channels never have one
-   * id at a time. Only noted while its events do not tell the creation time. */
-  nextSince?: string | undefined;
+  /** From which PBX time on a later channel, or a later stay, had this id: what
+   * PBX sent from then on is not about this one, because two channels never have
+   * one id at a time. Only noted while its events do not tell the creation time. */
+  nextSince?: number;
   /** It left Stasis or PBX is ending it. */
   ended?: true;
   /** PBX told that end, or did not answer a request to hang it up, since it
@@ -493,7 +493,7 @@ function precedesStay(
 
 /** Whether PBX sent this when `held` had left and a later one had its id. */
 function followsStay(held: HeldChannel, timestamp: string | undefined): boolean {
-  return parseAriTime(held.nextSince) <= parseAriTime(timestamp);
+  return (held.nextSince ?? Infinity) <= parseAriTime(timestamp);
 }
 
 /** Channel ids are unique within one Asterisk node only. */
@@ -5385,11 +5385,16 @@ export class StasisCallController extends EventEmitter {
         !isSameNode(held, { asteriskId })
       )
         continue;
-      for (const since of [channel.creationtime, isStart && timestamp]) {
+      const createdAt = parseAriTime(channel.creationtime);
+      const enteredAt = isStart ? parseAriTime(timestamp) : NaN;
+      for (const [at, since] of [
+        // This one could still leave in the millisecond in which that was created.
+        [createdAt, createdAt + 1],
+        [enteredAt, enteredAt],
+      ] as const) {
         if (
-          since &&
-          isEarlier(held.startedAt, since) &&
-          !isEarlier(held.nextSince, since)
+          at > parseAriTime(held.startedAt) &&
+          since < (held.nextSince ?? Infinity)
         )
           held.nextSince = since;
       }
