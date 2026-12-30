@@ -1,0 +1,67 @@
+# 觸發通話 Voice API 來源歸因診斷
+
+[trigger-source-attribution.mjs](./trigger-source-attribution.mjs) 在
+`createScenarioCall` 與 `triggerApi` 的既有觀測邊界上，對首筆
+`foreign.voiceApi` 由 `0` 增至 `1` 的拒絕事件寫入最小去識別診斷
+`trace.voiceApiSource`。此診斷不參與 admission、轉送、工具計數、確認、
+重撥、逾時或任何通過判定；真跨通與無法核實的請求一律維持
+`trigger_source_error`，在轉送上游前停止。
+
+## 為什麼既有 A01 收據無法判定來源
+
+2026-12-30 開發 VM `930729729bfcd74b90059c99296c14f6ceb0c8ba` 的
+`dev49/isolated-r2` 收據顯示：`VA-R01` 觸發完成後，`VA-A01` 在最後一筆
+`speech_started`（`563 ms`）的時段觸發 `trigger_source_error`、
+`foreign.voiceApi = 1`、`foreign.ari = 0`，並已取消且釋放。舊紀錄未保存
+API 請求到達時刻、路由類別、當時的 `StasisStart` 與 admission 狀態，也未
+比對是否與前通已綁定 session 相符。基準重跑（`.local/voice-3502-20261230/a01/baseline.mjs`）
+證明六種拒絕路徑都能產生與原 A01 相同的 `events`、`frames`、`sourceError`；
+三個正常對照組（正常同通、admission 早於 ARI、前通回覆晚於切換）皆正常轉送，
+未觀察到觀測器自身誤歸屬。
+
+原失敗與清場均須保留，不能將原 A01 假定為舊通請求，也不能計為 D2 live
+或 D3 證據。
+
+## `trace.voiceApiSource` 固定欄位
+
+僅於首筆 `foreign.voiceApi`（`0 -> 1`）發生時記錄；正常通話、純 ARI 錯誤
+或未觀測工具錯誤不寫入此欄。所有字串皆來自封閉 allowlist，缺件或矛盾一律記
+`"unknown"` 或 `null`。
+
+| 欄位                    | 意義與允許值                                                                                                                                                                        |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `category`              | `bound_other_session`、`bound_other_leg`、`admission_pending`、`admission_not_observed`、`awaiting_stasis`、`unknown`                                                               |
+| `requestKind`           | `events`、`tool_executions`、`recorded_disclosure`、`recording_events`、`confirmation_readback`、`handoff`、`dialogue_snapshot`、`booking_control`、`recovery`、`input_resolutions`、`capability_issue`、`other_session_post` |
+| `stage`                 | `sip_invite`、`sip_answer`、`bridge_join`、`rtp_first_frame`、`session_ready`、`ready`、`unknown`                                                                                   |
+| `carrierObserved`       | 請求當刻是否已觀測到符合本通 `callId` 的 ARI `StasisStart`（布林值）                                                                                                                |
+| `admissionState`        | `bound`、`pending`、`not_observed`、`other_leg_only`、`unverified_channel`、`unknown`                                                                                               |
+| `sameSessionVerifiable` | 僅在 `bound_other_session` 時為 `true`，其餘皆為 `false`                                                                                                                           |
+| `sameSession`           | 可核實時為 `false`；無法核實時為 `null`                                                                                                                                             |
+| `previousSessionMatch`  | 僅與同一 `library` 上一通已明確綁定且未矛盾的雜湊比對（布林值），缺件或矛盾為 `null`                                                                                                |
+| `ordinal`               | 本通內第幾筆 POST Voice API 請求（從 `1` 起算的正整數）                                                                                                                             |
+| `atMs`                  | 請求到達時的單調時鐘整數毫秒，否則為 `null`                                                                                                                                         |
+| `sinceLastEventMs`      | 與最後一筆已記錄事件的相對毫秒差，無法計算為 `null`                                                                                                                                 |
+| `sinceLastFrameMs`      | 與最後一筆 UA frame 的相對毫秒差，無法計算為 `null`                                                                                                                                 |
+| `sinceCarrierStasisMs`  | 與本通首次 `StasisStart` 的相對毫秒差；未觀測到或無法計算為 `null`                                                                                                                  |
+
+## 去識別與邊界保證
+
+- 不記錄 session ID、原始 URL 路徑、電話號碼、音訊、逐字稿、原始請求／回應內容或例外訊息。
+- 跨通比對只透過模組內 `WeakMap` 保存前通已驗證的單向雜湊與 hasher 參照，不跨 `library` 共用，也不在失敗或矛盾後保留。
+- 不變更 86 案清單、授權範圍、`call-source.mjs`、`drive-call.mjs`、產品程式、工作流或正式分母。
+- 與 DEV-47（`9b85cc04820ecadd2b8a3332695fce4de0872f69`）僅共用 `scenario-triggers.mjs`，匯入置於 `createUaCaller` 之後以維持三方合併無衝突。
+
+## 驗證與證據矩陣
+
+離線執行（已由 `tests/e2e/voice-audio/ci/discovery.mjs` 自動收取）：
+
+```sh
+timeout 90s node --no-warnings --test tests/e2e/voice-audio/compose/trigger-source-attribution.test.mjs
+```
+
+| Finding／驗收項                         | 原始碼依據與修改位置                                                                                                   | 舊版重現 → 修正版結果                                                                                                   | 命令與證據位置                                                                               | 未驗項與具體限制                                   |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| A01 `foreign.voiceApi=1` 無法區分來源   | `scenario-triggers.mjs`（`createScenarioCall`、`triggerApi`）；新增 `trigger-source-attribution.mjs`                 | `930729729b` 基準 9/9（6 種拒絕產生相同 `sourceError`）→ 新增 `trace.voiceApiSource` 精確分類，3 正向與 15 負向全數符合 | `.local/voice-3502-20261230/dev52/baseline-before.json`；`trigger-source-attribution.test.mjs` | 原 A01 歷史收據無到達時刻，歷史來源仍未知          |
+| 真跨通與未知維持拒絕、零轉送、去識別    | `trigger-source-attribution.mjs`（閉合 allowlist、不改變 `healthy()` 判斷）                                            | 所有負向維持 `trigger_source_error`、`forwarded=0`、`played=0`、`commands=0`；敏感字串零外洩                            | `trigger-source-attribution.test.mjs`；`.local/voice-3502-20261230/dev52/verification.md`    | 不構成 D2 live 或 D3 證據                          |
+| DEV-47 三方合併相容（不接手 H11）       | `scenario-triggers.mjs` 僅 3 處最小變更（`import` 置於 `createUaCaller` 後）                                           | `git merge-tree --write-tree HEAD 9b85cc04820ecadd2b8a3332695fce4de0872f69` 驗證無衝突並於暫存合併樹執行測試            | `.local/voice-3502-20261230/dev52/merge-trial-dev47.txt`                                     | 未修改或推送 DEV-47 分支                           |
+| 同 SHA 獨立審查、完整 CI、合併 `dev`    | 草稿 PR 交接至 `Codex2`                                                                                                | 待審查與 GitHub bus 觸發完整 CI                                                                                         | 見 PR 與 `verification.md`                                                                   | 僅依實際 run 結果更新，不預填通過                  |

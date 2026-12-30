@@ -22,6 +22,10 @@ import {
   HANGUP_BASES,
 } from "../scenario/trigger-execution.mjs";
 import { createUaCaller } from "../scenario/ua-caller.mjs";
+import {
+  observeTriggerIngress,
+  trackTriggerSource,
+} from "./trigger-source-attribution.mjs";
 
 function check(ok, code) {
   if (!ok) throw Object.assign(Error(code), { code });
@@ -284,6 +288,7 @@ export function createScenarioCall(
       return { turnId: role.key };
     },
   });
+  trackTriggerSource(line, context, { frames });
   function healthy() {
     const d = line.diagnostics();
     if (
@@ -456,9 +461,11 @@ export function triggerApi({
       tool?.name === "respond_to_confirmation" &&
       tool.args?.decision === "confirm";
     let lost = false;
+    const ingress = observeTriggerIngress(line, url, request);
     const through = line.observeFetch(async () => {
       // observeFetch has already joined the request to ARI admission and
       // the provider wire. A foreign tool must not reach the product API.
+      ingress?.entered?.();
       healthy();
       reply = await forward();
       if (
@@ -532,7 +539,9 @@ export function triggerApi({
       );
     });
     try {
-      await through(url, request);
+      const operation = through(url, request);
+      ingress?.entered?.();
+      await operation;
       if (confirmation && plan.ending === "hangup" && resend) {
         check(
           trigger.commands().at(-1)?.type === "hangup",
@@ -549,6 +558,8 @@ export function triggerApi({
     } catch (error) {
       if (!lost) onFailure(error);
       throw error;
+    } finally {
+      ingress?.done?.(reply);
     }
   }
   return {
