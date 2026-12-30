@@ -37,6 +37,7 @@ concurrency:
 
 jobs:
   build:
+    if: inputs.platform == 'ios' && inputs.profile == 'configured-preview'
     name: Build ${{ inputs.platform }} (${{ inputs.profile }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -198,6 +199,24 @@ jobs:
             exit "$verify_exit"
           fi
 
+      - name: Keep the iPhone handoff private
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          jq -e '.connectionReadback.verified == true and .platform == "IOS" and .distribution == "INTERNAL" and .isForIosSimulator != true' \
+              "$RUNNER_TEMP/passenger-eas-build-receipt.json" > /dev/null
+          jq -erj '.[0] | [.project.ownerAccount.name,.project.slug,.id] | map(select(type=="string" and length > 0)) | select(length==3) | map(@uri) | "https://expo.dev/accounts/\(.[0])/projects/\(.[1])/builds/\(.[2])"' "$RUNNER_TEMP/passenger-eas-build.json" |
+            openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/.github/scripts/passenger-preview-delivery.pub" \
+              -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 \
+              -out "$RUNNER_TEMP/passenger-preview-install.enc"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: passenger-preview-delivery
+          path: ${{ runner.temp }}/passenger-preview-install.enc
+          if-no-files-found: error
+          retention-days: 2
+
       - name: Preserve the redacted configuration and build receipt
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
@@ -207,3 +226,278 @@ jobs:
             ${{ runner.temp }}/passenger-eas-config.log
             ${{ runner.temp }}/passenger-eas-build-receipt.json
           if-no-files-found: ignore
+
+  launch:
+    if: inputs.platform == 'ios' && inputs.profile == 'configured-preview'
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [configured-preview, preview-simulator]
+    runs-on: macos-15
+    timeout-minutes: 55
+    env:
+      EAS_BUILD_PROFILE: ${{ matrix.profile }}
+      EXPO_PUBLIC_PASSENGER_MODE: ${{ matrix.profile == 'preview-simulator' && 'demo' || 'configured' }}
+      EXPO_PUBLIC_PASSENGER_API_BASE_URL: https://drts-dev-api-r6ykdme3wa-uc.a.run.app
+      EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI: drtspassenger://oauth/callback
+      EXPO_NO_TELEMETRY: '1'
+      RCT_NO_LAUNCH_PACKAGER: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.2
+          cache: pnpm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Resolve the preview bundle inputs
+        run: |
+          set -euo pipefail
+          source=d49a4250c64d978be35b8c8571532a13949fc29d
+          git diff --exit-code "$source" -- apps/passenger-app packages/passenger-client packages/contracts packages/ui-tokens pnpm-lock.yaml
+          printf 'iPhone application source %s\n' "$source"
+          node apps/passenger-app/scripts/check-build-connection.mjs
+          if [[ "$EXPO_PUBLIC_PASSENGER_MODE" == configured ]]; then
+            curl --fail --silent --show-error --max-time 20 \
+              "$EXPO_PUBLIC_PASSENGER_API_BASE_URL/api/passenger-app/auth/providers" |
+              jq --exit-status '.data.providers | index("phone") and index("email")'
+          else
+            unset EXPO_PUBLIC_PASSENGER_API_BASE_URL EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI
+            printf 'EXPO_PUBLIC_PASSENGER_API_BASE_URL=\nEXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI=\n' >> "$GITHUB_ENV"
+          fi
+          pnpm --filter '@drts/passenger-app...' install --frozen-lockfile --ignore-scripts
+      - name: Prepare the iOS app without a development server
+        working-directory: apps/passenger-app
+        run: |
+          set -euo pipefail
+          pnpm exec expo prebuild --platform ios --no-install
+          cd ios
+          printf 'export NODE_BINARY=%q\n' "$(command -v node)" > .xcode.env.local
+          pod install
+      - name: Compile the iPhone simulator app
+        timeout-minutes: 40
+        working-directory: apps/passenger-app/ios
+        run: |
+          set -euo pipefail
+          workspace="$(find . -maxdepth 1 -name '*.xcworkspace' -print -quit)"
+          project="$(find . -maxdepth 1 -name '*.xcodeproj' -print -quit)"
+          scheme="$(xcodebuild -list -json -project "$project" | jq -er '.project.schemes[0]')"
+          xcodebuild -workspace "$workspace" -scheme "$scheme" \
+            -configuration Release -destination 'generic/platform=iOS Simulator' ARCHS=arm64 \
+            -derivedDataPath "$RUNNER_TEMP/passenger-derived-data" \
+            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- \
+            -jobs 3 -quiet build
+      - name: Install the app on an iPhone simulator
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          sim_id="$(xcrun simctl list devices available -j | jq -er '
+            [.devices[][] | select(.isAvailable and (.name | startswith("iPhone")))]
+            | (map(select(.name == "iPhone 16")) + .)[0].udid
+          ')"
+          printf 'PASSENGER_SIMULATOR_ID=%s\n' "$sim_id" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/passenger-screens"
+          xcrun simctl list devices available | grep -E -- '^-- iOS |iPhone 16 \(' | cut -d'(' -f1
+          xcrun simctl boot "$sim_id"
+          xcrun simctl bootstatus "$sim_id" -b
+          xcrun simctl ui "$sim_id" appearance light
+          app="$(find "$RUNNER_TEMP/passenger-derived-data/Build/Products/Release-iphonesimulator" \
+            -maxdepth 1 -name '*.app' -print -quit)"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" == com.cctechsupport.drts.passenger ]]
+          test -s "$app/main.jsbundle"
+          codesign --verify "$app"
+          xcrun simctl install "$sim_id" "$app"
+      - name: Verify passenger screens on iPhone
+        timeout-minutes: 14
+        env:
+          MAESTRO_CLI_NO_ANALYTICS: '1'
+          MAESTRO_DRIVER_STARTUP_TIMEOUT: '300000'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 \
+            --output passenger-maestro.zip \
+            https://github.com/mobile-dev-inc/Maestro/releases/download/cli-2.13.0/maestro.zip
+          printf '%s  %s\n' ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff passenger-maestro.zip |
+            shasum -a 256 -c -
+          unzip -q passenger-maestro.zip -d passenger-maestro
+          screen_output="$RUNNER_TEMP/passenger-screens"
+          flow="$GITHUB_WORKSPACE/tests/e2e/pax-native-ios-preview/ios-launch-flow.yml"
+          if [[ "$EXPO_PUBLIC_PASSENGER_MODE" == demo ]]; then
+            flow="$GITHUB_WORKSPACE/tests/e2e/pax-native-ios-preview/ios-booking-flow.yml"
+          fi
+          cd "$screen_output"
+          "$RUNNER_TEMP/passenger-maestro/maestro/bin/maestro" --device "$PASSENGER_SIMULATOR_ID" \
+            test --test-output-dir "$screen_output" --debug-output "$screen_output" "$flow"
+      - name: Capture the final frame for troubleshooting
+        if: always() && env.PASSENGER_SIMULATOR_ID != ''
+        run: |
+          mkdir -p "$RUNNER_TEMP/passenger-screens"
+          xcrun simctl io "$PASSENGER_SIMULATOR_ID" screenshot "$RUNNER_TEMP/passenger-screens/last-frame.png" || true
+      - name: Check for Keychain identity errors
+        if: failure() && env.PASSENGER_SIMULATOR_ID != ''
+        run: |
+          xcrun simctl spawn "$PASSENGER_SIMULATOR_ID" log show --last 5m --style compact \
+            --predicate '(process == "securityd" OR process == "SpringBoard" OR process == "runningboardd") AND (eventMessage CONTAINS "-34018" OR eventMessage CONTAINS[c] "com.cctechsupport.drts.passenger" OR eventMessage CONTAINS[c] "entitlement")' | tail -n 30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: passenger-ios-${{ matrix.profile }}
+          path: ${{ runner.temp }}/passenger-screens/**/*.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.2
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm --filter @drts/passenger-app typecheck
+      - run: pnpm --filter @drts/passenger-app test
+      - run: pnpm --filter @drts/passenger-client test
+
+  account-recovery:
+    if: inputs.platform == 'ios' && inputs.profile == 'configured-preview'
+    runs-on: macos-15
+    timeout-minutes: 55
+    env:
+      EAS_BUILD_PROFILE: ${{ inputs.profile }}
+      EXPO_PUBLIC_PASSENGER_MODE: ${{ inputs.profile == 'preview-simulator' && 'demo' || 'configured' }}
+      EXPO_PUBLIC_PASSENGER_API_BASE_URL: https://127.0.0.1:39443
+      EXPO_PUBLIC_PASSENGER_OAUTH_CALLBACK_URI: drtspassenger://oauth/callback
+      EXPO_NO_TELEMETRY: '1'
+      RCT_NO_LAUNCH_PACKAGER: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.2
+          cache: pnpm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Resolve the preview bundle inputs
+        run: |
+          set -euo pipefail
+          source=d49a4250c64d978be35b8c8571532a13949fc29d
+          git diff --exit-code "$source" -- apps/passenger-app packages/passenger-client packages/contracts packages/ui-tokens pnpm-lock.yaml
+          printf 'Signed iPhone source %s\n' "$source"
+          node apps/passenger-app/scripts/check-build-connection.mjs
+          pnpm install --frozen-lockfile --ignore-scripts
+          bash tests/e2e/pax-native-ios-preview/make-fixture-tls.sh "$RUNNER_TEMP/fixture-tls"
+      - name: Prepare the iOS app without a development server
+        working-directory: apps/passenger-app
+        run: |
+          set -euo pipefail
+          pnpm exec expo prebuild --platform ios --no-install
+          cd ios
+          printf 'export NODE_BINARY=%q\n' "$(command -v node)" > .xcode.env.local
+          pod install
+      - name: Compile the iPhone simulator app
+        timeout-minutes: 40
+        working-directory: apps/passenger-app/ios
+        run: |
+          set -euo pipefail
+          workspace="$(find . -maxdepth 1 -name '*.xcworkspace' -print -quit)"
+          project="$(find . -maxdepth 1 -name '*.xcodeproj' -print -quit)"
+          scheme="$(xcodebuild -list -json -project "$project" | jq -er '.project.schemes[0]')"
+          xcodebuild -workspace "$workspace" -scheme "$scheme" \
+            -configuration Release -destination 'generic/platform=iOS Simulator' ARCHS=arm64 \
+            -derivedDataPath "$RUNNER_TEMP/passenger-derived-data" \
+            CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- \
+            -jobs 3 -quiet build
+      - name: Install the app on an iPhone simulator
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          sim_id="$(xcrun simctl list devices available -j | jq -er '
+            [.devices[][] | select(.isAvailable and (.name | startswith("iPhone")))]
+            | (map(select(.name == "iPhone 16")) + .)[0].udid
+          ')"
+          printf 'PASSENGER_SIMULATOR_ID=%s\n' "$sim_id" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/passenger-screens"
+          xcrun simctl boot "$sim_id"
+          xcrun simctl bootstatus "$sim_id" -b
+          xcrun simctl ui "$sim_id" appearance light
+          xcrun simctl keychain "$sim_id" add-root-cert "$RUNNER_TEMP/fixture-tls/ca.pem"
+          xcrun simctl list devices available | grep -E -- '^-- iOS |iPhone 16 \(' | cut -d'(' -f1
+          app="$(find "$RUNNER_TEMP/passenger-derived-data/Build/Products/Release-iphonesimulator" \
+            -maxdepth 1 -name '*.app' -print -quit)"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" == com.cctechsupport.drts.passenger ]]
+          test -s "$app/main.jsbundle"
+          codesign --verify "$app"
+          xcrun simctl install "$sim_id" "$app"
+      - name: Verify passenger screens on iPhone
+        timeout-minutes: 14
+        env:
+          MAESTRO_CLI_NO_ANALYTICS: '1'
+          MAESTRO_DRIVER_STARTUP_TIMEOUT: '300000'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 \
+            --output passenger-maestro.zip \
+            https://github.com/mobile-dev-inc/Maestro/releases/download/cli-2.13.0/maestro.zip
+          printf '%s  %s\n' ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff passenger-maestro.zip |
+            shasum -a 256 -c -
+          unzip -q passenger-maestro.zip -d passenger-maestro
+          screen_output="$RUNNER_TEMP/passenger-screens"
+          cd "$GITHUB_WORKSPACE"
+          testdir="$GITHUB_WORKSPACE/tests/e2e/pax-native-ios-preview"
+          flow="$testdir/ios-retry-flow.yml"
+          node --import tsx "$testdir/fixture.mts" "$RUNNER_TEMP/fixture-tls" &
+          pid=$!
+          trap 'kill "$pid" || true; wait "$pid" || true' EXIT
+          curl --cacert "$RUNNER_TEMP/fixture-tls/ca.pem" --retry 5 --retry-connrefused \
+            --fail --silent --show-error --max-time 10 "$EXPO_PUBLIC_PASSENGER_API_BASE_URL/api/passenger-app/auth/providers" |
+            jq -e '.data.providers|index("email")'
+          cd "$screen_output"
+          "$RUNNER_TEMP/passenger-maestro/maestro/bin/maestro" --device "$PASSENGER_SIMULATOR_ID" \
+            test --test-output-dir "$screen_output" --debug-output "$screen_output" "$flow"
+          touch "$RUNNER_TEMP/fixture-tls/restore"
+          "$RUNNER_TEMP/passenger-maestro/maestro/bin/maestro" --device "$PASSENGER_SIMULATOR_ID" \
+            test --test-output-dir "$screen_output" --debug-output "$screen_output" "$testdir/ios-restore-flow.yml"
+      - name: Capture the final frame for troubleshooting
+        if: always() && env.PASSENGER_SIMULATOR_ID != ''
+        run: |
+          mkdir -p "$RUNNER_TEMP/passenger-screens"
+          xcrun simctl io "$PASSENGER_SIMULATOR_ID" screenshot "$RUNNER_TEMP/passenger-screens/last-frame.png" || true
+      - name: Check for Keychain identity errors
+        if: failure() && env.PASSENGER_SIMULATOR_ID != ''
+        run: |
+          xcrun simctl spawn "$PASSENGER_SIMULATOR_ID" log show --last 5m --style compact \
+            --predicate '(process == "securityd" OR process == "SpringBoard" OR process == "runningboardd") AND (eventMessage CONTAINS "-34018" OR eventMessage CONTAINS[c] "com.cctechsupport.drts.passenger" OR eventMessage CONTAINS[c] "entitlement")' | tail -n 30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: passenger-ios-retry
+          path: ${{ runner.temp }}/passenger-screens/**/*.png
+          if-no-files-found: ignore
+          retention-days: 7
