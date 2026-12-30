@@ -513,7 +513,13 @@ test("numbers that the voice would skip are refused", () => {
 });
 
 /** What came out of this round. A later registration only replaces a status. */
-const OUTCOME = {};
+const OUTCOME = {
+  utt_l03_02: "candidate",
+  utt_b08_01: "candidate",
+  utt_b10_01: "candidate",
+  utt_b11_02: "candidate",
+  utt_s04_01: "candidate",
+};
 
 test("the kept records give the outcome that was handed over", () => {
   const report = buildReport({ utterances });
@@ -543,12 +549,15 @@ test("each kept record and its result are in the document", () => {
     const { engines } = judgeRecord(record);
     const row = document
       .split("\n")
-      .find((line) => line.includes(`\`${record.attempt_id}\``));
+      .find(
+        (line) =>
+          line.includes(`\`${record.attempt_id}\``) &&
+          line.includes(record.wav_sha256),
+      );
     assert.ok(row, record.attempt_id);
     for (const text of [
       `${engines.Paraformer.passed}/11`,
       `${engines.SenseVoice.passed}/11`,
-      record.wav_sha256,
       record.pcmu_sha256,
     ])
       assert.ok(row.includes(text), `${record.attempt_id} ${text}`);
