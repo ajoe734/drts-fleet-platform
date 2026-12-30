@@ -160,14 +160,27 @@ export function validateShaConsistency(evidence, expectedSha) {
   return failures;
 }
 
+function isRunUrl(value) {
+  // The URL parser can silently strip controls, turn backslashes into slashes,
+  // or read a path as the host in "https:///path". Check the submitted text first.
+  if (typeof value !== 'string' || /[\s\p{Cc}\\]/u.test(value)) return false;
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1];
+  if (!authority || authority.endsWith(':')) return false;
+  try {
+    return new URL(value).hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 export function validateDeployUrls(evidence) {
   const failures = [];
   const devUrl = evidence?.dev_deploy?.run_url;
   const opsUrl = evidence?.operational_acceptance?.run_url;
-  if (!isNonEmptyString(devUrl) || !/^https?:\/\//.test(devUrl)) {
+  if (!isRunUrl(devUrl)) {
     failures.push('DEV_DEPLOY_RUN_URL_MISSING');
   }
-  if (!isNonEmptyString(opsUrl) || !/^https?:\/\//.test(opsUrl)) {
+  if (!isRunUrl(opsUrl)) {
     failures.push('OPERATIONAL_ACCEPTANCE_RUN_URL_MISSING');
   }
   return failures;
