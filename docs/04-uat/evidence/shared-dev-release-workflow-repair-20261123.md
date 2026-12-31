@@ -1338,3 +1338,51 @@
 - **下一輪接續分支**：單次讀回 Run `52947550071` 最終結果（不重送、不輪詢）：
   - **若為結果甲**（部署與營運驗收全部 `success`，且三張審查訂單、其他乘客分支與預約逾時步驟均實際執行；三項必要修正已全數包含）：以 `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` 為本卡唯一收證版本（本卡不再部署），送一次 `ci-integ.yml`（同時開 `readonly_dev_metadata` 與 `readonly_scheduler_restart_export`），並於 `23:00Z` 前以全新受控車／司機與新工具分支啟動續期 A。
   - **若為結果乙**（部署或營運驗收失敗）：不重跑、不採用此版收證；記下第一個失敗步驟、錯誤、成品編號與 SHA-256（若屬指派後才啟用司機裝置逾時，註明與 `52920803233` 同因），並查核 `DEV-FIX-A078FBD48770D2DF`（截至 `2026-12-31T10:52Z` 為 `in_progress`，PR `#5032` `OPEN`／`claude/dev-fix-a078fbd48770d2df`，尚未合併）。
+
+### 10.10 2026-12-31 部署 Run `52947550071` 最終失敗查證（結果乙）、兩項新失敗最小重現與 `DEV-FIX-A078FBD48770D2DF` 核對（2026-12-31 11:10Z 補記）
+
+本小節接續 §10.9，依單次唯讀讀回結果補記 `deploy-dev.yml` Run `52947550071` Attempt `1` 之終態（**結果乙：`completed / failure`**）。舊節（第一至九節與 10.1–10.9）零改動。本輪**未重送或重跑任何部署或工作流程**（未送 `ci-integ.yml` 唯讀／排程匯出、未啟動續期 A）、**未修改產品或測試碼**、**未推送分支或開 PR**、**未登錄原卡 `gap_g1_g8_evidence`**、亦**未把大型 zip／raw log 複製進 `.local/`**（僅記 ID、位元組數與 SHA-256）。查核時（`2026-12-31T11:10:27Z`）GitHub 上無其他 `in_progress` 或 `queued` 執行。
+
+#### 10.10.1 Run `52947550071` 最終結果、成品與日誌雜湊
+
+- **基本資訊**：`Deploy — Dev` Run `52947550071` Attempt `1`，事件 `push`，`head_branch=publish/v2026.12.31.0`，完整 SHA **`684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`**（含 `#5017`、`#5028`、`#5027`），建立於 `2026-12-31T10:24:14Z`，更新／完成於 `2026-12-31T11:04:14Z`，終態 **`completed / failure`**（共 22 個 jobs：**`20` `success`**、**`2` `failure`**）。
+  - 成功關鍵 jobs：`Prepare dev deploy`（`163928787361`）、14 × `Build & push images`（`163929086983`–`163929087093`）、`DB migration`（`163930830542`）、`Deploy services`（`163931957737`）、`Dev health check`（`163935456171`）、`Fail-closed retired service cleanup`（`163936274151`）、`Deploy outcome`（`163947091289`，`11:04:11Z → 11:04:13Z`）。
+  - 失敗 job 1：**`Candidate SHA quote-expiry acceptance`**（Job `163936743616`，`10:41:26Z → 10:59:35Z`；步驟 9 `Exercise real shared-dev quote expiry and recovery` `10:42:24Z → 10:59:29Z` 失敗）。
+  - 失敗 job 2：**`Candidate SHA operational acceptance`**（Job `163936743709`，`10:41:29Z → 11:04:05Z`；步驟 27 `Exercise three new shared-dev review orders` `10:47:02Z → 11:03:55Z` 失敗，步驟 28、31、33 略過）。
+
+| 項目 | 類型 | 大小（bytes） | SHA-256 | 摘要 |
+| --- | --- | --- | --- | --- |
+| Artifact `18324886993`（`shared-dev-pax-real-quote-expiry-684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`） | zip（API digest／實算相符） | `389,864` | `9e05dc75d72a676069471a6f4053836a3df00b428d915ccde8b8c9fe0dec2ba4` | Stage `30/30` 敗於 `GET: Request timed out` |
+| Artifact `18324773140`（`shared-dev-pax-review-684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`） | zip（API digest／實算相符） | `7,326,535` | `020f2fce0c55fbf7e2486e801cbd5bfddb24ff7581475d9b885f6d26d97d56c4` | 測試 1/3 過；測試 2 Stage `45/45` 敗於 `UC11` |
+| Artifact `18323409118`（`operational-browser-evidence-684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`） | zip（API digest） | `34,953` | `fd7417eb3f82e4b56057030052d539568c0cd3a6a36a522940c1c6ec3303d08e` | `operational-browser` **`17/17` 通過**；`role-sessions-cleanup-evidence.json` **`status: "passed"`**、7 項撤銷／停用旗標全 `true` |
+| Job `163936743616`（`Candidate SHA quote-expiry acceptance`）日誌 | job log | `125,388` | `dfa8a28ff64b533f06742687c1832b5b007267151afadbec199d97f137343c92` | 步驟 9 exit 1 |
+| Job `163936743709`（`Candidate SHA operational acceptance`）日誌 | job log | `360,687` | `863ea55899ea8549d7f14d46f01cca2dff6c1c920eaacb4019be250fa9c8cf2c` | 步驟 27 exit 1；步驟 28/31/33 略過；`DRTS_OPERATIONAL_ROLE_SESSIONS_CLEANUP_STATUS: passed` |
+
+#### 10.10.2 失敗一：`Candidate SHA quote-expiry acceptance`（Job `163936743616`，Stage `30/30`）
+
+- **測試與錯誤**：`tests/e2e/pax-real-quote-expiry.spec.ts:682:5`（耗時 `1,022,461 ms` = `17.0m`），Stage **`30/30` `Passenger cancels the recovered order and Ops reads the same UUID`**，拋出 **`Error: GET: Request timed out`**。
+- **呼叫鏈與逾時端點**：`tests/e2e/pax-review-shared-order/safe-request.ts:66:29` ← `recordOrderEvidence`（`tests/e2e/pax-review-shared-order/evidence.ts:20:22`）← `tests/e2e/pax-real-quote-expiry.spec.ts:1083:22`，端點為 `GET /api/passenger-app/review-demo/rides/a902c040-6dbb-4993-9365-951354ffa9ed/record`（Playwright `APIRequestContext` 預設 30 秒逾時）。
+- **取消狀態與原因判讀**：恢復訂單 `a902c040-6dbb-4993-9365-951354ffa9ed` **已完成取消** — `#53 POST /api/passenger-app/rides/a902c040-.../cancel -> 201`（`10:58:55.113Z → 10:59:06.984Z`，單次延遲 **`11.871 s`**）；Ops `#61 GET /control-plane-proxy/orders/a902c040-... -> 200` 已確認 `cancelled`；回應 `#53–#62` 全為 `200`/`201`（無 `401`）。判讀為 `quote-expiry` 與 `operational acceptance` 並行期間（`10:58:40Z–10:59:30Z`）之共享開發環境延遲尖峰，**非 `#5028` 續期 `401` 問題**。
+
+#### 10.10.3 失敗二：`Candidate SHA operational acceptance`（Job `163936743709`，Test 2 Stage `45/45`）
+
+- **各測試結果**：測試 1（`L1534`）`passed`（`1,464 ms`）；測試 3 輪椅單（`L2380`）`passed`（`308,786 ms`）；**測試 2（`tests/e2e/pax-review-shared-order-demo.spec.ts:1557:5`，`10:47:06.336Z → 10:58:45.634Z`，`699,226 ms` = `11.7m`）於 Stage `45/45` `B failed payment, same-payment retry, low-rating CRM and document` 失敗**。
+- **確切錯誤與呼叫鏈**：**`Error: UC11: payment not confirmed with the rating`**，位置 `tests/e2e/pax-bureau-acceptance/uc11-rating-evidence.ts:196`（`verifyRatingEvidence`）← `tests/e2e/pax-review-shared-order-demo.spec.ts:2023:29`。
+- **成品證據（`B-rating-submission` 與後端讀回）**：
+  - 訂單 `bac7885e-0f34-4813-a340-5266f9dc6509`：`click.text: "付款完成"`、`POST /api/passenger-app/rides/bac7885e-0f34-4813-a340-5266f9dc6509/ratings -> 201`（`count=1`, `otherRidePost=false`）、**`confirmation.text: "正在確認付款狀態"`**（斷言預期 `"付款完成"`）。
+  - 後端讀回確認交易已成立：`payment_status: "captured"`、`attempt_count: 2`、`score: 1`、`complaint_case_no: "PAX-ae088c24-a753-46ae-b8d2-29ddd51bc136"`。
+- **與前兩次部署失敗之同因判定（皆不同因）**：
+  - 與 `52916115292`（`#5028` 同時續期 `401`）：**不同因** — 全部 `609` 筆回應中 **`0` 筆 `401`**，`#5028` 修復已生效。
+  - 與 `52920803233`（`DEV-FIX-A078FBD48770D2DF` Order B 指派後啟用裝置導致 `60 s` `dispatch_timeout`）：**不同因** — 本次 Order B 司機已成功接單並於 `10:57:30.868Z` 完單，無 `dispatch_timeout`。
+- **程式根因與最小重現條件**：
+  - 位置：`apps/passenger-app-web/components/review-demo/ride-controls.tsx` L23（`REVIEW_RATING_CONFIRM_SYNC_TIMEOUT_MS = 5_000`）與 L150–208（`syncPaymentAuthority("confirmation")`）。
+  - 機制：送出評分時呼叫 `readAuthority({ showChecking: true, invalidateCapturedOnFailure: true })`，先把 `<p role="status">` 切成 `"正在確認付款狀態"`；在共享開發環境延遲下，`GET /api/passenger-app/review-demo/rides/<orderId>/record` 若耗時超過 `5,000 ms`，`setTimeout(finish, 5_000)` 會先解除等待，使畫面在 `checking === true` 時渲染 `"評分已送出"`，`observeRatingClick` 的 `MutationObserver` 即鎖定 `confirmation.text = "正在確認付款狀態"`，導致 `verifyRatingEvidence` 拋錯。
+  - 最小重現：在已 `captured` 訂單點擊「送出評分」時，對 `GET /api/passenger-app/review-demo/rides/<orderId>/record` 施加 `> 5,000 ms` 延遲即可重現。
+  - 候選修正檔案（本卡依規定**未修改**）：`apps/passenger-app-web/components/review-demo/ride-controls.tsx`、`apps/passenger-app-web/components/ride/passenger-ride-page.tsx`、`tests/unit/pax-bureau-journey-coverage-20261018/ride-controls-payment-feedback.test.tsx`。
+- **未完成訂單清冊**：**`0` 筆未完成** — Order A `62f0cc4a-6054-413f-b631-d44645ba1f77` `completed`（`already_terminal`）、Order B `bac7885e-0f34-4813-a340-5266f9dc6509` `completed`（`already_terminal`）、輪椅單 `completed`（測試 3 通過）、`quote-expiry` 恢復單 `a902c040-6dbb-4993-9365-951354ffa9ed` `cancelled`；`startedTripsNotCreatedByThisJourney: []`。
+
+#### 10.10.4 `DEV-FIX-A078FBD48770D2DF` 核對、處置決定與本機證據索引
+
+- **`DEV-FIX-A078FBD48770D2DF` 最新狀態**：**`review`**（Owner `Claude`／Reviewer `Gemini2`），草稿 PR **`#5032`**（`OPEN`），候選 SHA **`607f4da98e1ab58e0cc1fcb387b4e41e854f4d45`**；`ci-integ` Run **`52949382723`** 已 **`completed / success`**（`37/37` jobs 通過，`updatedAt: 2026-12-31T11:10:26Z`）；**尚未合併至 `dev`**（`origin/dev` 仍為 `d8cb3d57cae7afd56890c15a7fa01833a627afe1`）。
+- **處置與接回**：共享 dev 當前雖已部署 `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`，但兩個驗收工作皆失敗，依 §10.9.3 結果乙與任務限制**不採用 `684f24d8be` 收證、不重跑、不另送 `ci-integ` 唯讀／排程匯出或續期 A**；已以 `blocker` 交回 `Supervisor` 裁定新修正卡（`ride-controls.tsx` `5 s` 確認同步逾時／並行驗收延遲與 `quote-expiry` `30 s` `recordOrderEvidence` 讀取逾時）及等待 `DEV-FIX-A078FBD48770D2DF`（PR `#5032`）合併後之下一版部署。
+- **本機增量證據**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/round8-deploy-52947550071-failure-audit.json`（雜湊已登錄於同目錄 `SHA256SUMS`）。
