@@ -284,6 +284,14 @@ const MIN_AUDIBLE_LEVEL = 64;
 /** How long after our last audio its echo may still arrive. ITU-T G.114 plans
  * for at most 400 ms one way. The rest covers jitter buffers and clock error. */
 const ECHO_RETURN_MS = 1_000;
+/** Minimum elapsed time past the last estimated outbound playout end before
+ * non-echo speech can verify a Gemini missing-transcript fallback turn. Every
+ * turn requires this elapsed margin rather than relying on single-frame
+ * `assessment.echoChecked`, because `checkAnswerPacket` returns `false` for
+ * the first two packets before accumulating correlation evidence. Blocks
+ * residual acoustic echoes up to 300 ms after flush/outputEnd while preserving
+ * genuine >=400 ms caller barge-in. */
+const GEMINI_SPEECH_ECHO_GUARD_MS = 300;
 /** During that time the caller must exceed twice the 95th percentile of what
  * the leg returned during playback. One click must not hide the caller, and
  * the loudest packet of a prompt stays within twice its own 95th percentile. */
@@ -838,6 +846,14 @@ export class NativeVoiceCallRoute {
   private pendingNativeOutput: PendingNativeOutput | undefined;
   private inSpeech = false;
   private silentSinceSpeechMs = 0;
+  private geminiCallerSpeechActive = false;
+  private geminiCallerSilenceMs = Infinity;
+  private previousNonEchoSpeech = false;
+  private geminiSpeechVerified = false;
+  /** Estimated end of outbound audio handed to the carrier on `arrivedAt`'s
+   * `performance.now()` clock, tracked independently of `playConfirmationReadback`
+   * so the echo guard still holds when readback history is not configured. */
+  private geminiOutputEnd = 0;
   // Barge-in can resume after one quiet frame and ignores echo. Confirmation
   // needs a whole utterance. Only consecutive quiet frames reopen this gate,
   // even across playback, cancellation or loss of the captured segment.
@@ -1063,6 +1079,15 @@ export class NativeVoiceCallRoute {
         return;
       }
       if (
+        !this.closed &&
+        access.owner === "ai" &&
+        access.generation === this.fence.getGeneration() &&
+        access.outputEpoch === this.fence.getOutputEpoch()
+      ) {
+        this.geminiOutputEnd =
+          Math.max(performance.now(), this.geminiOutputEnd) + chunk.length / 8;
+      }
+      if (
         this.closed ||
         !responseId ||
         history !== this.recentOutput ||
@@ -1112,6 +1137,17 @@ export class NativeVoiceCallRoute {
       // leaves the actual output unknown, so require a fresh readback.
       if (!settled && result !== "queued") {
         count(true);
+        if (
+          !this.closed &&
+          !connection.aborted &&
+          access.owner === "ai" &&
+          access.generation === this.fence.getGeneration() &&
+          access.outputEpoch === this.fence.getOutputEpoch()
+        ) {
+          this.geminiOutputEnd =
+            Math.max(performance.now(), this.geminiOutputEnd) +
+            chunk.length / 8;
+        }
         this.clearConfirmationReadback();
       }
       return result;
@@ -1145,6 +1181,10 @@ export class NativeVoiceCallRoute {
           if (flushed) {
             this.recentOutput?.resetPlayoutClock();
             this.outputEnd = Math.min(this.outputEnd, performance.now());
+            this.geminiOutputEnd = Math.min(
+              this.geminiOutputEnd,
+              performance.now(),
+            );
             this.voiceEnd = Math.min(this.voiceEnd, Date.now());
           }
           // Whatever was still to be played of it is gone.
@@ -1185,6 +1225,7 @@ export class NativeVoiceCallRoute {
           this.silentPrompts++;
         },
       );
+      this.gemini.enableCallerSpeechBoundaries();
     }
     this.guardsSilence = !!this.gemini && !!options.executeToolCall;
     this.vad = new VoiceVadEchoGate({
@@ -1359,6 +1400,16 @@ export class NativeVoiceCallRoute {
       assessment.speechCandidate || trailingPacket
         ? 0
         : this.confirmationSilenceMs + frameDurationMs;
+    const nonEchoSpeech = assessment.speechCandidate && !assessment.likelyEcho;
+    const trailingNonEcho =
+      this.previousNonEchoSpeech &&
+      !assessment.likelyEcho &&
+      assessment.rms >= this.vadThreshold() / 2;
+    this.previousNonEchoSpeech = nonEchoSpeech;
+    this.geminiCallerSilenceMs =
+      nonEchoSpeech || trailingNonEcho
+        ? 0
+        : this.geminiCallerSilenceMs + frameDurationMs;
     if (
       assessment.speechCandidate &&
       (this.confirmationDecision ||
@@ -1389,6 +1440,11 @@ export class NativeVoiceCallRoute {
         // before that clear, retaining the original generation for the API.
         const readback = this.completedReadback;
         this.handleBargeIn(startsUtterance);
+        if (!this.geminiCallerSpeechActive) {
+          this.geminiCallerSpeechActive = true;
+          this.geminiSpeechVerified = false;
+          this.gemini?.noteCallerSpeechStarted();
+        }
         if (readback && readback === this.completedReadback) {
           readback.currentGeneration = this.fence.getGeneration();
         }
@@ -1450,6 +1506,14 @@ export class NativeVoiceCallRoute {
       } else {
         this.silentSinceSpeechMs = 0;
       }
+      if (
+        this.geminiCallerSpeechActive &&
+        arrivedAt >
+          Math.max(this.outputEnd, this.geminiOutputEnd) +
+            GEMINI_SPEECH_ECHO_GUARD_MS
+      ) {
+        this.geminiSpeechVerified = true;
+      }
       if (this.nativeInput && !this.nativeInput.stopped) {
         this.nativeInput.lastSpeechFrameSeq = frameSeq;
       }
@@ -1458,6 +1522,15 @@ export class NativeVoiceCallRoute {
       this.silentSinceSpeechMs += frameDurationMs;
       if (this.confirmationSilenceMs >= turnGapMs)
         this.gemini?.resumeEmptyTurnNudge();
+      if (
+        this.geminiCallerSpeechActive &&
+        this.geminiCallerSilenceMs >= turnGapMs
+      ) {
+        this.geminiCallerSpeechActive = false;
+        const verified = this.geminiSpeechVerified;
+        this.geminiSpeechVerified = false;
+        this.gemini?.noteCallerSpeechEnded(verified);
+      }
       if (this.nativeInput && !this.nativeInput.stopped) {
         delete this.nativeInput.resumedLocalSpeechAt;
       }
@@ -2406,6 +2479,11 @@ export class NativeVoiceCallRoute {
     this.inputCorrelationLost = false;
     this.inSpeech = false;
     this.silentSinceSpeechMs = 0;
+    this.geminiCallerSpeechActive = false;
+    this.geminiCallerSilenceMs = Infinity;
+    this.previousNonEchoSpeech = false;
+    this.geminiSpeechVerified = false;
+    this.geminiOutputEnd = 0;
     this.pendingInboundAudio.length = 0;
     this.abortPendingNativeOutput(flush);
   }
@@ -5530,10 +5608,7 @@ export interface NativeVoiceCallBridgeSource extends NativePbxAudioPort {
     getAvailableVerificationMethods?(
       sessionId: string,
     ): readonly VoiceVerificationMethod[] | undefined;
-    isMediaConnectionCurrent?(
-      sessionId: string,
-      connectionId: string,
-    ): boolean;
+    isMediaConnectionCurrent?(sessionId: string, connectionId: string): boolean;
     getActiveMediaConnectionId?(sessionId: string): string | undefined;
     getActiveMediaLegKey?(sessionId: string): string | undefined;
   };
@@ -6293,7 +6368,10 @@ export function attachNativeVoiceCallBridge(
   function tryCreateRoute(sessionId: string): void {
     const state = pending.get(sessionId);
     if (!state?.mediaReady || !state.bridgeAttached || state.attaching) return;
-    if (!carrierAttached(sessionId) || !mediaConnectionCurrent(sessionId, state))
+    if (
+      !carrierAttached(sessionId) ||
+      !mediaConnectionCurrent(sessionId, state)
+    )
       return discardPending(sessionId);
     state.attaching = true;
     const openingTurn = options.beforeAttach?.(sessionId, (session) => {
@@ -6333,7 +6411,10 @@ export function attachNativeVoiceCallBridge(
     decision?: NativeAttachDecision,
   ): void {
     if (pending.get(sessionId) !== state) return;
-    if (!carrierAttached(sessionId) || !mediaConnectionCurrent(sessionId, state))
+    if (
+      !carrierAttached(sessionId) ||
+      !mediaConnectionCurrent(sessionId, state)
+    )
       return discardPending(sessionId);
     if (
       decision ||

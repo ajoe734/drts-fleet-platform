@@ -366,6 +366,24 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     this.onNudge = onNudge;
   }
 
+  /** Route-facing hook for non-echo caller speech boundaries. Strictly scoped
+   * to `bookingTimingIntent` so `immediateBookingQuestion` and `noteRouteBargeIn`
+   * are never double-counted. */
+  enableCallerSpeechBoundaries(): void {
+    if (this.isolatedInstructions) return;
+    this.bookingTimingIntent.enableExternalSpeechBoundaries();
+  }
+
+  noteCallerSpeechStarted(): void {
+    if (this.isolatedInstructions) return;
+    this.bookingTimingIntent.noteCallerSpeechStarted();
+  }
+
+  noteCallerSpeechEnded(verified = true): void {
+    if (this.isolatedInstructions) return;
+    this.bookingTimingIntent.noteCallerSpeechEnded(verified);
+  }
+
   // The provider can close an empty turn in a mid-sentence pause and then
   // never answer the rest. Caller speech defers the prompt, it does not
   // settle it. Only model output or another prompt does.
@@ -563,15 +581,18 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         }
       };
       if (
-        !this.options.enableMainDialogueInputTranscription &&
-        (event.proposal.args.decision === "reject" ||
-          event.proposal.args.decision === "correct")
+        event.proposal.args.decision === "reject" ||
+        event.proposal.args.decision === "correct"
       ) {
-        this.immediateBookingQuestion.clearRecord();
-        this.recordIsolatedProposalClearedConfirmation(
-          callId,
-          this.immediateBookingQuestion.getGeneration(),
-        );
+        if (this.options.enableMainDialogueInputTranscription) {
+          this.bookingTimingIntent.clearSpeechFallback();
+        } else {
+          this.immediateBookingQuestion.clearRecord();
+          this.recordIsolatedProposalClearedConfirmation(
+            callId,
+            this.immediateBookingQuestion.getGeneration(),
+          );
+        }
       }
       this.emit({
         ...event,
@@ -713,6 +734,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       result.tool === "respond_to_confirmation" &&
       isConfirmationRejectedOrCorrected(result)
     ) {
+      if (this.options.enableMainDialogueInputTranscription) {
+        this.bookingTimingIntent.clearSpeechFallback();
+      }
       this.immediateBookingQuestion.clearRecord(throughGeneration);
     }
     this.sendClientText(
@@ -759,6 +783,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       name === "respond_to_confirmation" &&
       isConfirmationRejectedOrCorrected(response)
     ) {
+      if (this.options.enableMainDialogueInputTranscription) {
+        this.bookingTimingIntent.clearSpeechFallback();
+      }
       this.immediateBookingQuestion.clearRecord(clearedAtGeneration);
     }
     this.toolCalls.set(wireId, null);
@@ -992,12 +1019,20 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         this.muteCurrentTurn();
       }
       const calls = asObject(message.toolCall)?.functionCalls;
-      const blockedImmediateBooking = Array.isArray(calls)
+      const toolBlock = Array.isArray(calls)
         ? this.receiveTools(connection, calls, cancelledIds)
-        : false;
+        : {
+            blockedImmediateBooking: false,
+            blockedTranscriptFallbackBooking: false,
+          };
       const parts = asObject(content?.modelTurn)?.parts;
       if (Array.isArray(parts))
-        this.receiveAudio(connection, parts, blockedImmediateBooking);
+        this.receiveAudio(
+          connection,
+          parts,
+          toolBlock.blockedImmediateBooking,
+          toolBlock.blockedTranscriptFallbackBooking,
+        );
       if (this.connection !== connection) return;
       // turnComplete may wait for the assumed end of the playback.
       if (content?.generationComplete === true) this.finishAudio();
@@ -1054,13 +1089,19 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     connection: Connection,
     calls: unknown[],
     cancelledIds?: ReadonlySet<string>,
-  ): boolean {
+  ): {
+    blockedImmediateBooking: boolean;
+    blockedTranscriptFallbackBooking: boolean;
+  } {
     if (
       this.isolatedInstructions &&
       (calls.length !== 1 || this.toolCalls.size)
     ) {
       this.disconnect("closed_by_provider");
-      return false;
+      return {
+        blockedImmediateBooking: false,
+        blockedTranscriptFallbackBooking: false,
+      };
     }
     // Even a rejected or replayed call is activity. It may never
     // generate a responseId or a tool_proposal event.
@@ -1069,9 +1110,13 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       this.noteModelOutput();
     }
     let blockedImmediateBooking = false;
+    let blockedTranscriptFallbackBooking = false;
     for (const raw of calls) {
       if (this.connection !== connection || this.mutedTurn)
-        return blockedImmediateBooking;
+        return {
+          blockedImmediateBooking,
+          blockedTranscriptFallbackBooking,
+        };
       const call = asObject(raw);
       const id = call?.id;
       // Validate before adding the generation prefix, which would hide
@@ -1140,7 +1185,9 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
           ? this.bookingTimingIntent.checkToolCall(result.data, callId)
           : this.immediateBookingQuestion.checkToolCall(result.data, callId);
         if (timingClarification) {
-          if (!useTranscriptGuard) {
+          if (useTranscriptGuard) {
+            blockedTranscriptFallbackBooking = true;
+          } else {
             blockedImmediateBooking = true;
             this.resetOutputResampler();
           }
@@ -1170,7 +1217,10 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       this.turnToolCallIds.add(id);
       const responseId = this.startTurn();
       if (this.connection !== connection || this.mutedTurn)
-        return blockedImmediateBooking;
+        return {
+          blockedImmediateBooking,
+          blockedTranscriptFallbackBooking,
+        };
       this.emit({
         kind: "tool_proposal",
         responseId,
@@ -1179,13 +1229,17 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         proposal: result.data,
       });
     }
-    return blockedImmediateBooking;
+    return {
+      blockedImmediateBooking,
+      blockedTranscriptFallbackBooking,
+    };
   }
 
   private receiveAudio(
     connection: Connection,
     parts: unknown[],
     skipImmediateAudioNotice = false,
+    skipTranscriptFallbackAudioNotice = false,
   ): void {
     let skippedOutputSum = 0;
     let skippedOutputCount = 0;
@@ -1237,12 +1291,27 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
         !this.isolatedInstructions &&
         !this.options.enableMainDialogueInputTranscription &&
         !skipImmediateAudioNotice;
+      const shouldObserveSpeechFallbackAudio =
+        !this.isolatedInstructions &&
+        Boolean(this.options.enableMainDialogueInputTranscription) &&
+        !skipTranscriptFallbackAudioNotice;
       if (!routeAttached) {
-        if (shouldObserveImmediateAudio && hasEffectiveMuLawAudio(muLaw)) {
-          const questionGeneration =
-            this.immediateBookingQuestion.getAwaitingAudioGeneration();
-          if (questionGeneration !== null) {
-            this.immediateBookingQuestion.noteModelAudio(questionGeneration);
+        if (hasEffectiveMuLawAudio(muLaw)) {
+          if (shouldObserveImmediateAudio) {
+            const questionGeneration =
+              this.immediateBookingQuestion.getAwaitingAudioGeneration();
+            if (questionGeneration !== null) {
+              this.immediateBookingQuestion.noteModelAudio(questionGeneration);
+            }
+          }
+          if (shouldObserveSpeechFallbackAudio) {
+            const speechFallbackGeneration =
+              this.bookingTimingIntent.getAwaitingSpeechFallbackAudioGeneration();
+            if (speechFallbackGeneration !== null) {
+              this.bookingTimingIntent.noteModelAudioForSpeechFallback(
+                speechFallbackGeneration,
+              );
+            }
           }
         }
         this.emit({
@@ -1259,7 +1328,10 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
       const questionGeneration = shouldObserveImmediateAudio
         ? this.immediateBookingQuestion.getAwaitingAudioGeneration()
         : null;
-      if (questionGeneration !== null) {
+      const speechFallbackGeneration = shouldObserveSpeechFallbackAudio
+        ? this.bookingTimingIntent.getAwaitingSpeechFallbackAudioGeneration()
+        : null;
+      if (questionGeneration !== null || speechFallbackGeneration !== null) {
         let admitted = false;
         const unwatch = watchOutboundAudioTransmission({
           buffer: muLaw.buffer,
@@ -1277,8 +1349,15 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
             ) {
               return;
             }
-            this.clearRouteFrameObservation();
-            this.immediateBookingQuestion.noteModelAudio(questionGeneration);
+            if (questionGeneration !== null) {
+              this.clearRouteFrameObservation();
+              this.immediateBookingQuestion.noteModelAudio(questionGeneration);
+            }
+            if (speechFallbackGeneration !== null) {
+              this.bookingTimingIntent.noteModelAudioForSpeechFallback(
+                speechFallbackGeneration,
+              );
+            }
           },
         });
         try {
@@ -1293,7 +1372,8 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
           });
         } finally {
           unwatch();
-          if (!admitted) this.resetOutputResampler();
+          if (!admitted && questionGeneration !== null)
+            this.resetOutputResampler();
         }
       } else {
         this.emit({
@@ -1407,6 +1487,7 @@ export class GeminiLiveDuplexSession implements NativeAudioDuplexSession {
     this.clearedFallbackRelayToken += 1;
     if (!this.isolatedInstructions) {
       this.immediateBookingQuestion.clearRecord();
+      this.bookingTimingIntent.noteCallerSpeechDisconnected();
     }
     this.evaluation?.close(false);
     const connection = this.connection;
