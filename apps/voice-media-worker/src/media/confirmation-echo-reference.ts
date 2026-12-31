@@ -855,6 +855,12 @@ function closestFit(
 const HALF = FRAME / 2;
 const BLOCK = 16;
 const LAGS = MAX_EXTENDED_REFLECTION_DELAY - MAX_REFLECTION_DELAY;
+// Cap synchronous ReflectionBounds indexing per #append call and per
+// background event-loop turn so frame 1 after 3 s of history never stalls
+// the carrier media path. 320 samples (2 frames, 20 blocks) catches up at
+// +1 frame per 20 ms frame even under burst sends.
+export const BOUNDS_STEP_SAMPLES = 2 * FRAME;
+export const BOUNDS_STEP_PRODUCTS = BOUNDS_STEP_SAMPLES * (LAGS + 2);
 
 // Upper bounds on |corr(x,z)| for pairs of transmitted windows. These do
 // not depend on the caller. Maintain them once, as carrier samples arrive.
@@ -868,17 +874,25 @@ class ReflectionBounds {
   #cross = new Float64Array(2 * LAGS);
   #edges = new Float64Array(FRAME * LAGS);
 
+  get indexedSamples(): number {
+    return this.#end;
+  }
+
   // The final, incomplete block and the padded tail are always verified
   // without a bound. A later provider delta can still extend either one.
   completedBlock(index: number): Uint8Array | undefined {
     return (index + 1) * BLOCK <= this.#end ? this.#blocks[index] : undefined;
   }
 
-  extend(pcm: Int16Array, length: number, budget = MAX_SAMPLE_PRODUCTS) {
+  extend(
+    pcm: Int16Array,
+    length: number,
+    budget = BOUNDS_STEP_PRODUCTS,
+  ): number {
     const size = this.#sums.length;
-    // Limit work even if a provider supplies an entire response at once.
-    const stop = Math.min(length, this.#end + Math.floor(budget / (LAGS + 2)));
-    for (; this.#end < stop; ++this.#end) {
+    let remaining = Math.min(budget, MAX_SAMPLE_PRODUCTS);
+    let spent = 0;
+    while (this.#end < length && remaining >= LAGS + 2) {
       const end = this.#end;
       // Advancing two samples slides the projected window by one pair.
       // Maintain both parities to cover odd sample delays and offsets.
@@ -894,13 +908,21 @@ class ReflectionBounds {
       const xx = HALF * power - sum * sum;
       const inverseNorm = xx > 0 ? 1 / Math.sqrt(xx) : 0;
       this.#inverseNorms[at] = inverseNorm;
-      if (!power && !leave) continue;
+      ++this.#end;
+      if (!power && !leave) {
+        remaining -= 2;
+        spent += 2;
+        continue;
+      }
       const block = (this.#blocks[Math.floor(end / BLOCK)] ??= new Uint8Array(
         LAGS,
       ));
       const edge = (end % FRAME) * LAGS;
       const parity = (end % 2) * LAGS;
       const limit = Math.min(end, MAX_EXTENDED_REFLECTION_DELAY);
+      const cost = 2 + Math.max(0, limit - MAX_REFLECTION_DELAY);
+      remaining -= cost;
+      spent += cost;
       for (let d = MAX_REFLECTION_DELAY + 1; d <= limit; d++) {
         const k = d - MAX_REFLECTION_DELAY - 1;
         const term = enter * (pcm[i - d]! + pcm[i - d - 1]!);
@@ -919,6 +941,18 @@ class ReflectionBounds {
         if (bound > block[k]!) block[k] = Math.min(255, bound);
       }
     }
+    return spent;
+  }
+
+  dispose(): void {
+    for (const block of this.#blocks) block?.fill(0);
+    this.#blocks.length = 0;
+    this.#sums.fill(0);
+    this.#powers.fill(0);
+    this.#inverseNorms.fill(0);
+    this.#cross.fill(0);
+    this.#edges.fill(0);
+    this.#end = 0;
   }
 }
 
@@ -2089,6 +2123,10 @@ export class ConfirmationEchoReference {
   // Never evict the beginning of a long readback. Both edges are zero-padded
   // so a replay that includes a prefix or tail of silence can also match.
   #bounds: ReflectionBounds | undefined;
+  #stableLength = 0;
+  #boundsTimer: ReturnType<typeof setImmediate> | undefined;
+  #boundsStepCount = 0;
+  #boundsTotalWork = 0;
   #samples = new Int16Array(MAX_SAMPLES + 2 * FRAME);
   #length = 0;
   #audible = false;
@@ -2122,7 +2160,7 @@ export class ConfirmationEchoReference {
     for (const response of previousResponses) {
       if (!this.#length && clipped && response.length < MIN_INPUT)
         this.#clippedHead = response.length;
-      if (!this.#append(Symbol(), response)) break;
+      if (!this.#append(Symbol(), response, undefined, false)) break;
       if (historyTimes && this.#sentAt)
         this.#sentAt.set(
           historyTimes.subarray(position, position + response.length),
@@ -2131,6 +2169,7 @@ export class ConfirmationEchoReference {
       position += response.length;
     }
     this.#historyLength = this.#length;
+    this.#stableLength = this.#length;
     if (this.#sentAt && !this.#disposed) {
       this.#answer = new AnswerEchoScan(
         this.#samples,
@@ -2139,6 +2178,7 @@ export class ConfirmationEchoReference {
       );
       this.#answer.extend(this.#length);
     }
+    if (!this.#disposed && this.#stableLength > 0) this.#scheduleBounds();
     // Only recordSent on this playback can set #audible. The prefix has
     // no authority and shares the current comparison and storage limits.
   }
@@ -2249,6 +2289,7 @@ export class ConfirmationEchoReference {
     responseId: string | symbol | undefined,
     chunk: Uint8Array,
     sentAt = performance.now(),
+    indexBounds = true,
   ): boolean {
     // The PBX does not measure the pause between responses. Keep both the
     // padded edges and the contiguous transition in the same bounded scan:
@@ -2305,16 +2346,81 @@ export class ConfirmationEchoReference {
     // the next delta. Only index samples that can no longer change.
     const stable =
       headRemaining > chunk.length ? this.#length - 3 * FRAME : this.#length;
+    if (stable > this.#stableLength) this.#stableLength = stable;
     const spent = this.#answer?.extend(stable) ?? 0;
-    // Defer history indexing for the legacy in-playback VAD until the
-    // first actual send. Its budget is shared with the streamed index.
-    if (!this.#sentAt || this.#answer)
-      (this.#bounds ??= new ReflectionBounds()).extend(
-        this.#samples,
-        stable,
-        MAX_SAMPLE_PRODUCTS - spent - FRAME,
+    if (indexBounds) {
+      const budget = Math.min(
+        BOUNDS_STEP_PRODUCTS,
+        Math.max(0, MAX_SAMPLE_PRODUCTS - spent - FRAME),
       );
+      this.#stepBounds(budget);
+      this.#scheduleBounds();
+    }
     return true;
+  }
+
+  #hasPendingBounds(): boolean {
+    return (
+      !this.#disposed &&
+      this.#stableLength > (this.#bounds?.indexedSamples ?? 0)
+    );
+  }
+
+  #stepBounds(budget: number): void {
+    if (!this.#hasPendingBounds() || budget < LAGS + 2) return;
+    const bounds = (this.#bounds ??= new ReflectionBounds());
+    const before = bounds.indexedSamples;
+    const work = bounds.extend(this.#samples, this.#stableLength, budget);
+    if (bounds.indexedSamples > before || work > 0) {
+      this.#boundsStepCount++;
+      this.#boundsTotalWork += work;
+    }
+    if (!this.#hasPendingBounds()) this.#cancelBounds();
+  }
+
+  #scheduleBounds(): void {
+    if (
+      this.#disposed ||
+      this.#boundsTimer !== undefined ||
+      !this.#hasPendingBounds()
+    )
+      return;
+    const handle = setImmediate(() => {
+      this.#boundsTimer = undefined;
+      if (this.#disposed) return;
+      this.#stepBounds(BOUNDS_STEP_PRODUCTS);
+      this.#scheduleBounds();
+    });
+    handle.unref?.();
+    this.#boundsTimer = handle;
+  }
+
+  #cancelBounds(): void {
+    if (this.#boundsTimer === undefined) return;
+    clearImmediate(this.#boundsTimer);
+    this.#boundsTimer = undefined;
+  }
+
+  /** Read-only progress of incremental ReflectionBounds indexing (no audio data). */
+  getBoundsIndexState(): {
+    readonly indexedSamples: number;
+    readonly stableSamples: number;
+    readonly complete: boolean;
+    readonly scheduled: boolean;
+    readonly disposed: boolean;
+    readonly steps: number;
+    readonly totalWork: number;
+  } {
+    const indexedSamples = this.#bounds?.indexedSamples ?? 0;
+    return {
+      indexedSamples,
+      stableSamples: this.#stableLength,
+      complete: !this.#disposed && indexedSamples >= this.#stableLength,
+      scheduled: this.#boundsTimer !== undefined,
+      disposed: this.#disposed,
+      steps: this.#boundsStepCount,
+      totalWork: this.#boundsTotalWork,
+    };
   }
 
   /** Streaming business confirmation only. Consent and in-playback VAD
@@ -2758,12 +2864,15 @@ export class ConfirmationEchoReference {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#cancelBounds();
     this.#queuedByResponse.clear();
     this.#queuedSamples = 0;
     this.#answer?.reset();
     this.#answer = undefined;
     this.#sentAt?.fill(0);
+    this.#bounds?.dispose();
     this.#bounds = undefined;
+    this.#stableLength = 0;
     this.#samples.fill(0);
     this.#samples = new Int16Array(0);
     this.#length = 0;
