@@ -506,11 +506,11 @@ export class OwnedMobilityController {
   /** `recentDays=N` returns open orders plus closed ones created in the last
    * N days; without it every order is returned, as before.
    *
-   * The reply is written batch by batch: only its bytes and one batch of
-   * records are in memory, where returning the list as an object kept every
-   * order as record, clone, snake_case copy, string and bytes at once. All
-   * bytes are ready before the first is sent, so a failed read is still an
-   * ordinary error reply. */
+   * The reply is written order by order: only its bytes and a few records are
+   * in memory, where returning the list as an object kept every order as
+   * record, clone, snake_case copy, string and bytes at once. All bytes are
+   * ready before the first is sent, so a failed read is still an ordinary
+   * error reply. */
   @Get("orders")
   @Throttle(READ_HEAVY_RATE_LIMIT)
   async listOrders(
@@ -518,15 +518,13 @@ export class OwnedMobilityController {
     @Query("recentDays") recentDays?: string,
   ): Promise<StreamableFile> {
     const chunks = [Buffer.from('{"data":{"items":[')];
-    for await (const orders of this.ownedMobilityService.streamOrdersForRead(
+    for await (const order of this.ownedMobilityService.streamOrdersForRead(
       parseRecentDaysWindow(recentDays),
     )) {
-      if (orders.length === 0) continue;
       const separator = chunks.length > 1 ? "," : "";
-      const items = orders.map((order) =>
-        JSON.stringify(deepToSnakeCase(order)),
+      chunks.push(
+        Buffer.from(separator + JSON.stringify(deepToSnakeCase(order))),
       );
-      chunks.push(Buffer.from(separator + items.join(",")));
     }
     const { meta } = toApiSuccessEnvelope(null, requestId);
     chunks.push(

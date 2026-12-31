@@ -3175,19 +3175,19 @@ export class OwnedMobilityService
     return orders.map((order) => this.cloneOrder(order));
   }
 
-  /** What `listOrdersForRead(undefined, window)` returns, one batch at a time,
+  /** What `listOrdersForRead(undefined, window)` returns, one order at a time,
    * for the reply that carries the complete list. */
   async *streamOrdersForRead(
     window?: OpenOrRecentWindow,
-  ): AsyncGenerator<OwnedOrderRecord[], void, undefined> {
+  ): AsyncGenerator<OwnedOrderRecord, void, undefined> {
     if (!this.ownedMobilityRepository?.isEnabled()) {
-      yield await this.listOrdersForRead(undefined, window);
+      yield* await this.listOrdersForRead(undefined, window);
       return;
     }
-    for await (const orders of this.ownedMobilityRepository.streamOrdersForRead(
+    for await (const order of this.ownedMobilityRepository.streamOrdersForRead(
       window,
     )) {
-      yield orders.map((order) => this.cloneOrder(order));
+      yield this.cloneOrder(order);
     }
   }
 

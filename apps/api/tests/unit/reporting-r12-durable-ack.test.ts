@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
-import { ApiRequestError } from "../../src/common/api-envelope";
 import { projectAgencyDailyDispatchRecord } from "../../src/modules/agency-access/agency-projections";
 import { ReportingRepository } from "../../src/modules/reporting/reporting.repository";
 import { ReportingService } from "../../src/modules/reporting/reporting.service";
@@ -153,6 +152,7 @@ function createDurableAckHarness(options: { dbEnabled?: boolean } = {}) {
     },
   });
 
+  const loadDailyDispatchRecordSource = vi.fn(async () => canonicalSource);
   const reportingRepository = {
     isEnabled: vi.fn(() => dbEnabled),
     listDailyDispatchRecords: vi.fn(async () => []),
@@ -162,7 +162,12 @@ function createDurableAckHarness(options: { dbEnabled?: boolean } = {}) {
     upsertDailyDispatchRecords: vi.fn(async () => undefined),
     upsertDispatchableSupplySnapshots: vi.fn(async () => undefined),
     upsertMonthlyOperationsSummaries: vi.fn(async () => undefined),
-    loadDailyDispatchRecordSource: vi.fn(async () => canonicalSource),
+    loadDailyDispatchRecordSource,
+    // The daily report reads its source page by page; here all orders fit one.
+    loadDailyDispatchRecordSourcePage: vi.fn(async () => ({
+      source: await loadDailyDispatchRecordSource(),
+      nextAfterOrderId: null,
+    })),
     loadComplaintStatisticsSource: vi.fn(async () => ({
       closures: [],
       lowRatingCaseNos: [],
@@ -269,7 +274,10 @@ describe("BUREAU-R12 ReportingService durable ACK and shared canonical source er
 
     await expect(
       service.rebuildDailyDispatchRecords({ serviceDate: "2026-06-20" }),
-    ).rejects.toBeInstanceOf(ApiRequestError);
+    ).rejects.toMatchObject({
+      status: 503,
+      code: "REPORT_SOURCE_UNAVAILABLE",
+    });
 
     await expect(
       service.previewSixMonthOperationsSummary({
@@ -331,6 +339,9 @@ describe("BUREAU-R12 ReportingService durable ACK and shared canonical source er
       "list monthly operations summaries",
     );
     expect(
+      reportingRepository.loadDailyDispatchRecordSourcePage,
+    ).not.toHaveBeenCalled();
+    expect(
       reportingRepository.loadDailyDispatchRecordSource,
     ).not.toHaveBeenCalled();
     expect(
@@ -347,8 +358,8 @@ describe("BUREAU-R12 ReportingService durable ACK and shared canonical source er
     });
     expect(emptyDateRecords).toEqual([]);
     expect(
-      dbHarness.reportingRepository.loadDailyDispatchRecordSource,
-    ).toHaveBeenCalledTimes(1);
+      dbHarness.reportingRepository.loadDailyDispatchRecordSourcePage,
+    ).toHaveBeenCalledExactlyOnceWith({ serviceDate: "2026-06-21" }, null);
     expect(
       dbHarness.reportingRepository.upsertDailyDispatchRecords,
     ).toHaveBeenCalledWith([]);
@@ -770,9 +781,7 @@ describe("BUREAU-R12 ReportingService durable ACK and shared canonical source er
           (existing) =>
             existing.order_id === orderIdParam &&
             existing.service_date ===
-              toTaipeiDay(
-                existing.reservation_time ?? existing.requested_at,
-              ) &&
+              toTaipeiDay(existing.reservation_time ?? existing.requested_at) &&
             existing.generated_at > generatedAtParam,
         );
         if (!hasNewerValidRow) {
@@ -1104,9 +1113,7 @@ describe("BUREAU-R12 ReportingService durable ACK and shared canonical source er
           (existing) =>
             existing.order_id === orderIdParam &&
             existing.service_date ===
-              toTaipeiDay(
-                existing.reservation_time ?? existing.requested_at,
-              ) &&
+              toTaipeiDay(existing.reservation_time ?? existing.requested_at) &&
             existing.generated_at > generatedAtParam,
         );
         if (!hasNewerValidRow) {

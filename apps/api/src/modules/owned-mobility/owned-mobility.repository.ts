@@ -70,8 +70,8 @@ type DriverRatingSummaryRow = QueryResultRow & {
   calculated_at: Date | string;
 };
 
-/** Orders of the complete order list that are in memory as records at once. */
-const ORDER_LIST_BATCH_SIZE = 200;
+/** Orders one read of the complete order list fetches at a time. */
+const ORDER_LIST_BATCH_SIZE = 20;
 
 export const DEFAULT_HISTORICAL_ORDER_LOOKBACK_DAYS = 90;
 export const MAX_HISTORICAL_ORDER_LOOKBACK_DAYS = 365;
@@ -720,18 +720,23 @@ export class OwnedMobilityRepository {
       text,
       values,
     );
-    return this.parseOrderRows(result.rows);
+    return result.rows.map((row) => this.parseOrderRow(row));
   }
 
   /**
-   * The rows of `listOrdersForRead` in the same sequence, one batch at a time.
-   * The cursor keeps a single database snapshot, so the batches together are
-   * exactly one committed list. The complete list is about 20 MB of JSON; the
-   * API container cannot hold it as rows, records and a reply at once.
+   * The orders of `listOrdersForRead` in the same sequence, one at a time. The
+   * cursor keeps a single database snapshot, so together they are exactly one
+   * committed list.
+   *
+   * The complete list is about 20 MB of JSON, more than the API container can
+   * hold as rows, records and a reply at once. Small batches, and letting go
+   * of each row as it is handed over, matter as much as the cursor: records
+   * that live for a whole batch reach V8's old generation and left 60-100 MB
+   * of garbage per reply when 200 were fetched at a time.
    */
   async *streamOrdersForRead(
     window?: OpenOrRecentWindow,
-  ): AsyncGenerator<OwnedOrderRecord[], void, undefined> {
+  ): AsyncGenerator<OwnedOrderRecord, void, undefined> {
     if (!this.isEnabled()) return;
     const { text, values } = this.orderListQuery(undefined, window);
     const client = await this.databaseService!.connect();
@@ -747,7 +752,8 @@ export class OwnedMobilityRepository {
           `FETCH ${ORDER_LIST_BATCH_SIZE} FROM owned_order_list`,
         );
         rowCount = rows.length;
-        if (rowCount > 0) yield this.parseOrderRows(rows);
+        for (let row = rows.shift(); row; row = rows.shift())
+          yield this.parseOrderRow(row);
       } while (rowCount === ORDER_LIST_BATCH_SIZE);
     } finally {
       // Read only: ending the transaction closes the cursor, also when the
@@ -781,9 +787,10 @@ export class OwnedMobilityRepository {
     };
   }
 
-  private parseOrderRows(rows: readonly JsonRecordRow[]): OwnedOrderRecord[] {
-    return rows.map((row) =>
-      this.parseRecord<OwnedOrderRecord>(row.record, "ops.phase1_owned_orders"),
+  private parseOrderRow(row: JsonRecordRow): OwnedOrderRecord {
+    return this.parseRecord<OwnedOrderRecord>(
+      row.record,
+      "ops.phase1_owned_orders",
     );
   }
 
