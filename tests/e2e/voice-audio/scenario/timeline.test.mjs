@@ -31,6 +31,7 @@ const { playbackAssets } = await validateCorpus(manifest, {
 const realPlaybackIndex = indexPlaybackAssets(playbackAssets);
 const CALLS = {
   "VA-B05": ["inside_free_window", "late_cancel_brand_b", "waiver"],
+  "VA-B06": ["live_eta_and_fare", "eta_unknown_or_stale"],
   "VA-G03": ["not_entrance", "separate_rear_entrance_case"],
   "VA-C06": ["bystander", "aside_to_family", "quoted_speech"],
 };
@@ -55,7 +56,7 @@ test("compiles all 86 canonical cases without throwing and without inventing med
     } else {
       assert.deepEqual(plan.gaps, [], plan.case_id);
     }
-    // Three cases describe more than one call. None may pick one by itself.
+    // Four cases describe more than one call. None may pick one by itself.
     if (Object.hasOwn(CALLS, plan.case_id)) {
       assert.deepEqual(plan.gaps, [
         { reason: "scenario_required", scenarios: CALLS[plan.case_id] },
@@ -204,7 +205,6 @@ for (const [caseId, gaps, ...turns] of [
 }
 
 for (const [caseId, gaps, ...turns] of [
-  ["VA-B06", { utt_b06_02: 2 }, "utt_b06_01"],
   ["VA-B07", { utt_b07_01: 1 }, "utt_b07_02"],
   ["VA-B08", { utt_b08_01: 1 }, "utt_b08_02"],
   ["VA-B09", { utt_b09_02: 3 }, "utt_b09_01"],
@@ -235,16 +235,16 @@ for (const [caseId, gaps, ...turns] of [
   });
 }
 
-test("each of the 86 cases has a plan per call, and only three cases have more", () => {
+test("each of the 86 cases has a plan per call, and only four cases have more", () => {
   const runs = compileAllCases(realPlaybackIndex).flatMap(({ case_id }) =>
     (CALLS[case_id] ?? [undefined]).map((scenario) =>
       compileCase(case_id, realPlaybackIndex, { scenario }),
     ),
   );
-  assert.equal(runs.length, 91);
-  assert.equal(runs.filter(({ gaps }) => gaps.length === 0).length, 58);
+  assert.equal(runs.length, 92);
+  assert.equal(runs.filter(({ gaps }) => gaps.length === 0).length, 60);
   for (const plan of runs) {
-    // The other 83 plans are what they were, without any field about calls.
+    // The other 82 plans are what they were, without any field about calls.
     const calls = Object.hasOwn(CALLS, plan.case_id);
     assert.equal(Object.hasOwn(plan, "scenario"), calls, plan.case_id);
     for (const step of plan.steps)

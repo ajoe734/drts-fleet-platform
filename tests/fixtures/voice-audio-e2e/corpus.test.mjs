@@ -57,6 +57,7 @@ const lineTurns = [
   "utt_c11_02",
   "utt_c10_03",
   "utt_g09_02",
+  "utt_b06_02",
 ];
 // Turns with two lines, and so with two recordings. `callerSegments` cut them,
 // and `environmentLines` the last one, where nobody answers the assistant.
@@ -107,9 +108,27 @@ const kokoroTurns = [
   ...lineTurns,
   ...splitTurns.flatMap((turn) => [turn, turn]),
 ];
-// The only recording that was made with an extra lexicon, and that file.
-const lexiconTurn = "utt_g09_02";
-const lexiconFile = "zh-tw-location.txt";
+// The only recordings that were made with an extra lexicon, each with its own
+// file. A file has one word with the sounds of the pinned model for it. For 地點
+// these are the ones of 地点, and 一筆單 ends with the pause of a comma.
+const lexicons = [
+  {
+    caseId: "VA-G09",
+    turnId: "utt_g09_02",
+    file: "zh-tw-location.txt",
+    word: "地點",
+    text: "地點 ㄉ ㄧ 4 ㄉ 言 3\n",
+    otherReading: ["ㄧ 4", "ㄜ 5"],
+  },
+  {
+    caseId: "VA-B06",
+    turnId: "utt_b06_02",
+    file: "zh-tw-b06-boundary.txt",
+    word: "一筆單",
+    text: "一筆單 ㄧ 4 ㄅ ㄧ 3 ㄉ ㄢ 1 ,\n",
+    otherReading: [" 1 ,", " 1"],
+  },
+];
 const ttsCount = espeakTurns.length + kokoroTurns.length;
 const segmentIn = ({ turn_id, segment }) =>
   splitRows.find(
@@ -773,7 +792,10 @@ test("a turn with two lines needs both labels of the recorded line", async () =>
       /tts_recipe_audio_mismatch/,
     );
   // No other turn takes a label, not even the third call of the same case.
-  for (const turnId of ["utt_b05_03", "utt_b01_02", "utt_c06_02"])
+  for (const turnId of [
+    ...["utt_b05_03", "utt_b01_02", "utt_c06_02"],
+    ...["utt_b06_01", "utt_b06_02"],
+  ])
     for (const segment of labels)
       await assert.rejects(
         validateCorpus(
@@ -815,7 +837,7 @@ test("consent for a human recording names the line it is, not just the turn", as
 test("rejects the full manifest when either file of a DEV-12 or Kokoro clip is replaced", async (t) => {
   const assetRoot = mkdtempSync(join(tmpdir(), "voice-corpus-test-"));
   t.after(() => rmSync(assetRoot, { recursive: true, force: true }));
-  for (const name of ["seeds", lexiconFile])
+  for (const name of ["seeds", ...lexicons.map(({ file }) => file)])
     cpSync(new URL(name, here), join(assetRoot, name), { recursive: true });
   const { utterances } = checkedIn();
   await validateCorpus(manifestFor(...utterances), { assetRoot });
@@ -975,150 +997,177 @@ test("number rule files are pinned and only count for the command that used them
     );
 });
 
-const lexiconBytes = readFileSync(new URL(lexiconFile, here));
-const lexiconRecipe = ({ command, ...recipe }) => ({
+const lexiconBytes = ({ file }) => readFileSync(new URL(file, here));
+const lexiconRecipe = (lexicon, { command, ...recipe }) => ({
   ...recipe,
-  command: command.replace("lexicon-zh.txt", `lexicon-zh.txt,${lexiconFile}`),
-  lexicon_files: { [lexiconFile]: sha256(lexiconBytes) },
+  command: command.replace(
+    /lexicon-zh\.txt(?:,zh-tw-[\w-]+\.txt)?/u,
+    `lexicon-zh.txt,${lexicon.file}`,
+  ),
+  lexicon_files: { [lexicon.file]: sha256(lexiconBytes(lexicon)) },
+});
+const entryOf = ({ turnId }) =>
+  checkedIn().utterances.find(({ turn_id }) => turn_id === turnId);
+
+test("only the clips with a lexicon of their own were made with one", () => {
+  const used = checkedIn().utterances.filter(
+    ({ synthesis }) =>
+      synthesis.lexicon_files || /zh-tw/u.test(synthesis.command),
+  );
+  assert.deepEqual(
+    used.map(({ case_id, turn_id, synthesis }) => [
+      case_id,
+      turn_id,
+      ...Object.keys(synthesis.lexicon_files),
+    ]),
+    lexicons.map(({ caseId, turnId, file }) => [caseId, turnId, file]),
+  );
 });
 
-test("the extra lexicon holds one word and belongs to the G09 clip alone", async () => {
-  // The sounds that lexicon-zh.txt of the pinned model lists for 地点.
-  assert.equal(lexiconBytes.toString(), "地點 ㄉ ㄧ 4 ㄉ 言 3\n");
-  assert.match(callerScript("VA-G09", lexiconTurn), /地點/u);
-  const speech = checkedIn().utterances.filter(
-    ({ synthesis }) => synthesis.model_sha256,
-  );
-  const [g09, ...more] = speech.filter(
-    ({ synthesis }) =>
-      synthesis.lexicon_files || synthesis.command.includes(lexiconFile),
-  );
-  assert.deepEqual([g09.turn_id, more], [lexiconTurn, []]);
-  assert.deepEqual(g09.synthesis, {
-    ...lexiconRecipe(synthesisRecipe({ kokoroVoice: 68 })),
-    input_sha256: sha256(callerScript("VA-G09", lexiconTurn)),
-  });
+for (const lexicon of lexicons) {
+  const { caseId, turnId, file, word, text, otherReading } = lexicon;
+  const [other] = lexicons.filter((one) => one !== lexicon);
 
-  const claim = (entry, synthesis) =>
-    validateCorpus(
-      manifestFor({
-        ...entry,
-        synthesis: { ...entry.synthesis, ...synthesis },
-      }),
+  test(`${file} holds one word and belongs to the ${caseId} clip alone`, async () => {
+    assert.equal(lexiconBytes(lexicon).toString(), text);
+    assert.ok(text.startsWith(`${word} `));
+    assert.ok(callerScript(caseId, turnId).includes(word));
+    const own = entryOf(lexicon);
+    assert.deepEqual(own.synthesis, {
+      ...lexiconRecipe(lexicon, synthesisRecipe({ kokoroVoice: 68 })),
+      input_sha256: sha256(callerScript(caseId, turnId)),
+    });
+
+    const claim = (entry, synthesis) =>
+      validateCorpus(
+        manifestFor({
+          ...entry,
+          synthesis: { ...entry.synthesis, ...synthesis },
+        }),
+      );
+    await claim(own, {});
+    const speech = checkedIn().utterances.filter(
+      ({ synthesis }) => synthesis.model_sha256,
     );
-  await claim(g09, {});
-  for (const seed of ttsSeeds.filter(({ kokoroVoice }) => kokoroVoice)) {
-    if (seed.turnId === lexiconTurn) continue;
-    assert.throws(
-      () => synthesisRecipe({ ...seed, kokoroLexicon: lexiconFile }),
-      new RegExp(`recipe_lexicon_not_approved:${lexiconFile}:${seed.turnId}`),
-    );
-    const entry = speech.find(({ turn_id }) => turn_id === seed.turnId);
-    await assert.rejects(
-      claim(entry, lexiconRecipe(entry.synthesis)),
-      /tts_recipe_audio_mismatch/,
-      seed.turnId,
-    );
-  }
-  for (const turnId of [undefined, "utt_g09_01"])
+    for (const seed of ttsSeeds.filter(({ kokoroVoice }) => kokoroVoice)) {
+      if (seed.turnId === turnId) continue;
+      assert.throws(
+        () => synthesisRecipe({ ...seed, kokoroLexicon: file }),
+        new RegExp(`recipe_lexicon_not_approved:${file}:${seed.turnId}`),
+      );
+      const entry = speech.find(({ turn_id }) => turn_id === seed.turnId);
+      await assert.rejects(
+        claim(entry, lexiconRecipe(lexicon, entry.synthesis)),
+        /tts_recipe_audio_mismatch/,
+        seed.turnId,
+      );
+    }
+    for (const otherTurn of [undefined, "utt_g09_01", "utt_b06_01"])
+      assert.throws(
+        () =>
+          synthesisRecipe({
+            turnId: otherTurn,
+            kokoroVoice: 68,
+            kokoroLexicon: file,
+          }),
+        /recipe_lexicon_not_approved/,
+      );
     assert.throws(
       () =>
         synthesisRecipe({
           turnId,
           kokoroVoice: 68,
-          kokoroLexicon: lexiconFile,
+          kokoroLexicon: "other.txt",
         }),
-      /recipe_lexicon_not_approved/,
+      /recipe_file_unpinned:other\.txt/,
     );
-  assert.throws(
-    () =>
-      synthesisRecipe({
-        turnId: lexiconTurn,
-        kokoroVoice: 68,
-        kokoroLexicon: "other.txt",
-      }),
-    /recipe_file_unpinned:other\.txt/,
-  );
-});
+  });
 
-test("the G09 clip needs its lexicon command and the fixed lexicon hash together", async () => {
-  const g09 = checkedIn().utterances.find(
-    ({ turn_id }) => turn_id === lexiconTurn,
-  );
-  const { command, lexicon_files, ...rest } = g09.synthesis;
-  const plain = command.replace(`,${lexiconFile}`, "");
-  assert.notEqual(plain, command);
-  const other = { [lexiconFile]: "0".repeat(64) };
-  for (const [synthesis, error] of [
-    [{ ...rest, command }, /tts_recipe_audio_mismatch/],
-    [{ ...rest, command: plain, lexicon_files }, /tts_recipe_audio_mismatch/],
-    [{ ...rest, command: plain }, /tts_recipe_audio_mismatch/],
-    [{ ...rest, command, lexicon_files: {} }, /manifest_schema_invalid/],
-    [{ ...rest, command, lexicon_files: other }, /manifest_schema_invalid/],
-    [
-      {
-        ...rest,
-        command,
-        lexicon_files: { ...lexicon_files, "other.txt": sha256(lexiconBytes) },
-      },
-      /manifest_schema_invalid/,
-    ],
-    ...[
-      ["other.txt", lexiconFile],
-      [`${lexiconFile},${lexiconFile}`, lexiconFile],
-      [`../${lexiconFile}`, lexiconFile],
-      [`${lexiconFile},lexicon-zh.txt`, `lexicon-zh.txt,${lexiconFile}`],
-    ].map(([to, from]) => [
-      { ...rest, command: command.replace(from, to), lexicon_files },
-      /manifest_schema_invalid/,
-    ]),
-  ])
-    await assert.rejects(
-      validateCorpus(manifestFor({ ...g09, synthesis })),
-      error,
-      JSON.stringify(synthesis),
+  test(`the ${caseId} clip needs its lexicon command and the fixed hash of ${file} together`, async () => {
+    const own = entryOf(lexicon);
+    const { command, lexicon_files, ...rest } = own.synthesis;
+    const plain = command.replace(`,${file}`, "");
+    assert.notEqual(plain, command);
+    const swapped = lexiconRecipe(other, own.synthesis);
+    for (const [synthesis, error] of [
+      [{ ...rest, command }, /tts_recipe_audio_mismatch/],
+      [{ ...rest, command: plain, lexicon_files }, /tts_recipe_audio_mismatch/],
+      [{ ...rest, command: plain }, /tts_recipe_audio_mismatch/],
+      // The other approved lexicon, as a whole or in one of the two places.
+      [swapped, /tts_recipe_audio_mismatch/],
+      [{ ...swapped, lexicon_files }, /tts_recipe_audio_mismatch/],
+      [{ ...swapped, command }, /tts_recipe_audio_mismatch/],
+      ...[
+        {},
+        { [file]: "0".repeat(64) },
+        { [file]: swapped.lexicon_files[other.file] },
+        { ...lexicon_files, ...swapped.lexicon_files },
+        { ...lexicon_files, "other.txt": sha256(lexiconBytes(lexicon)) },
+      ].map((files) => [
+        { ...rest, command, lexicon_files: files },
+        /manifest_schema_invalid/,
+      ]),
+      ...[
+        ["other.txt", file],
+        [`${file},${file}`, file],
+        [`${file},${other.file}`, file],
+        [`../${file}`, file],
+        [`${file},lexicon-zh.txt`, `lexicon-zh.txt,${file}`],
+      ].map(([to, from]) => [
+        { ...rest, command: command.replace(from, to), lexicon_files },
+        /manifest_schema_invalid/,
+      ]),
+    ])
+      await assert.rejects(
+        validateCorpus(manifestFor({ ...own, synthesis })),
+        error,
+        JSON.stringify(synthesis),
+      );
+  });
+
+  test(`a missing or replaced ${file} refuses the whole manifest`, async (t) => {
+    const assetRoot = mkdtempSync(join(tmpdir(), "voice-corpus-test-"));
+    t.after(() => rmSync(assetRoot, { recursive: true, force: true }));
+    cpSync(new URL("seeds", here), join(assetRoot, "seeds"), {
+      recursive: true,
+    });
+    writeFileSync(join(assetRoot, other.file), lexiconBytes(other));
+    const { utterances } = checkedIn();
+    const index = utterances.findIndex(({ turn_id }) => turn_id === turnId);
+    const refused = (code, label) =>
+      assert.rejects(
+        validateCorpus(checkedIn(), { assetRoot }),
+        new RegExp(`utterances\\[${index}\\]: ${code}`),
+        label,
+      );
+    await refused("asset_unavailable", "missing");
+    // The other recordings never used it.
+    await validateCorpus(
+      manifestFor(...utterances.filter((_, i) => i !== index)),
+      { assetRoot },
     );
-});
 
-test("a missing or replaced lexicon file refuses the whole manifest", async (t) => {
-  const assetRoot = mkdtempSync(join(tmpdir(), "voice-corpus-test-"));
-  t.after(() => rmSync(assetRoot, { recursive: true, force: true }));
-  cpSync(new URL("seeds", here), join(assetRoot, "seeds"), { recursive: true });
-  const { utterances } = checkedIn();
-  const index = utterances.findIndex(({ turn_id }) => turn_id === lexiconTurn);
-  const refused = (code, label) =>
-    assert.rejects(
-      validateCorpus(checkedIn(), { assetRoot }),
-      new RegExp(`utterances\\[${index}\\]: ${code}`),
-      label,
-    );
-  await refused("asset_unavailable", "missing");
-  // The other recordings never used it.
-  await validateCorpus(
-    manifestFor(...utterances.filter((_, i) => i !== index)),
-    { assetRoot },
-  );
-
-  const path = join(assetRoot, lexiconFile);
-  const entry = lexiconBytes.toString();
-  for (const [label, text] of [
-    ["empty", ""],
-    ["another reading", entry.replace("ㄧ 4", "ㄜ 5")],
-    ["another word", entry.replace("地點", "地址")],
-    ["one more word", `${entry}示例 ㄕ 十 4 ㄌ ㄧ 4\n`],
-    ["no line end", entry.trimEnd()],
-  ]) {
-    assert.notEqual(text, entry, label);
-    writeFileSync(path, text);
-    await refused(text ? "asset_sha256_mismatch" : "empty_asset", label);
-  }
-  rmSync(path);
-  symlinkSync(fileURLToPath(new URL(lexiconFile, here)), path);
-  await refused("asset_unavailable", "link");
-  rmSync(path);
-  writeFileSync(path, lexiconBytes);
-  await validateCorpus(checkedIn(), { assetRoot });
-});
+    const path = join(assetRoot, file);
+    for (const [label, changed] of [
+      ["empty", ""],
+      ["another reading", text.replace(...otherReading)],
+      ["another word", text.replace(word, "地址")],
+      ["one more word", `${text}示例 ㄕ 十 4 ㄌ ㄧ 4\n`],
+      ["no line end", text.trimEnd()],
+      ["the other lexicon", other.text],
+    ]) {
+      assert.notEqual(changed, text, label);
+      writeFileSync(path, changed);
+      await refused(changed ? "asset_sha256_mismatch" : "empty_asset", label);
+    }
+    rmSync(path);
+    symlinkSync(fileURLToPath(new URL(file, here)), path);
+    await refused("asset_unavailable", "link");
+    rmSync(path);
+    writeFileSync(path, lexiconBytes(lexicon));
+    await validateCorpus(checkedIn(), { assetRoot });
+  });
+}
 
 // Kokoro leaves Arabic digits out, so 松壽路20號 would be spoken without its
 // number. A copy of the module registers a stand-in clip for each such turn.

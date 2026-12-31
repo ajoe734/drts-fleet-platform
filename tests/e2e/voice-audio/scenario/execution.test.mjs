@@ -585,9 +585,9 @@ test("all 86 genuine inputs retain material gaps and stop without observations",
       table.push([id, String(plan.steps.length), ...cells]);
     else calls.push([id, scenario, String(plan.steps.length), ...cells]);
   }
-  // 33 cases lack a recording, and three need to be told which call to make.
+  // 32 cases lack a recording, and four need to be told which call to make.
   assert.equal(blocked, 36);
-  assert.equal(missing.size, 46);
+  assert.equal(missing.size, 45);
   // The published per-case table is the gap list the original card consumes.
   const [, section] = readFileSync(
     new URL("execution.md", import.meta.url),

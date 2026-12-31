@@ -2,7 +2,11 @@ import { isDeepStrictEqual } from "node:util";
 import { REJECTIONS, createTimelineState, runTimeline } from "./timeline.mjs";
 import { executeCase } from "./execution.mjs";
 import { environmentFindings } from "./environment-speech.mjs";
-import { scenarioFindings, scenariosOf } from "./scenario-segments.mjs";
+import {
+  inquiryFindings,
+  scenarioFindings,
+  scenariosOf,
+} from "./scenario-segments.mjs";
 import { fixtureFor } from "../evidence/format.mjs";
 
 export const VERIFICATION_STATUSES = Object.freeze(["pass", "fail"]);
@@ -78,6 +82,9 @@ export const VERIFICATION_REASONS = Object.freeze({
   HANDOFF_NOT_WITHDRAWN: "handoff_not_withdrawn",
   SIMULATED_AGENT_CANNOT_COUNT_AS_HUMAN_SERVICE:
     "simulated_agent_cannot_count_as_human_service",
+  MISSING_SCENARIO_CALL: "missing_scenario_call",
+  REPEATED_SCENARIO_CALL: "repeated_scenario_call",
+  REUSED_ACROSS_SCENARIO_CALLS: "reused_across_scenario_calls",
 });
 
 const SYNTHETIC_FORBIDDEN_EVENT_TYPES = new Set([
@@ -3962,7 +3969,12 @@ function checkScenario({ row, run, callIdHash, events }) {
     accepted: acceptedEvents,
   };
   const found = scenarioFindings(call);
-  return { scenario, ...found, ...environmentFindings({ ...call, found }) };
+  return {
+    scenario,
+    ...found,
+    ...environmentFindings({ ...call, found }),
+    ...inquiryFindings({ ...call, found }),
+  };
 }
 
 /**
@@ -4094,6 +4106,91 @@ export function verifyScenarioRun({
       countsAsHumanService: false,
     },
   });
+}
+
+// What a call has to itself. The same value in two calls means that one of them
+// is not a call of its own. IDs that count from the start of each session, like
+// the lease or the number of a tool call, are left out.
+const OWN_TO_ONE_CALL = [
+  "callIdHash",
+  "sessionIdHash",
+  "providerSessionIdHash",
+  "callerChannelIdHash",
+  "bridgeIdHash",
+  "requestIdHash",
+];
+
+/**
+ * Judges all calls of a case that describes more than one. `calls` has the
+ * `verifyScenarioRun` input of each call: `callIdHash`, `events`, `scenarioRun`
+ * or `executionResult`. Every scenario needs one call that passes by itself, and
+ * no two of them may share a call, a session, a provider connection, a caller
+ * channel, a bridge, a request or, where the case is about two orders, an
+ * order. Nothing else is taken from the input, so no check can be left out. The
+ * formal result stays `not_run`, and `missing_evidence` says what is open.
+ */
+export function verifyScenarioCalls({ caseId, calls = [] } = {}) {
+  const row = fixtureFor(caseId);
+  const scenarios = (row && scenariosOf(row)?.ids) ?? [];
+  const results = calls.map((each) => {
+    const { callIdHash, events, executionResult, scenarioRun } = each ?? {};
+    return verifyScenarioRun({
+      caseId,
+      callIdHash,
+      events,
+      executionResult,
+      scenarioRun,
+    });
+  });
+  const madeFor = (id) =>
+    results.filter(({ scenario }) => scenario?.scenario === id).length;
+  const missing = scenarios.filter((id) => madeFor(id) === 0);
+  const repeated = scenarios.filter((id) => madeFor(id) > 1);
+  const isShared = (valuesOf) => {
+    const values = calls.flatMap((each, i) => [
+      ...new Set(valuesOf(each ?? {}, results[i]).filter(Boolean)),
+    ]);
+    return new Set(values).size < values.length;
+  };
+  const reused = [
+    ...OWN_TO_ONE_CALL.filter((key) =>
+      isShared(({ events }) => (events ?? []).map((event) => event?.[key])),
+    ),
+    ...(isShared((_, { scenario }) => [scenario?.bookingIdHash])
+      ? ["bookingIdHash"]
+      : []),
+  ];
+  const { UNKNOWN_CASE, MISSING_SCENARIO_CALL } = VERIFICATION_REASONS;
+  const { REPEATED_SCENARIO_CALL, REUSED_ACROSS_SCENARIO_CALLS } =
+    VERIFICATION_REASONS;
+  return makeOutcome(
+    [
+      ...(scenarios.length ? [] : [UNKNOWN_CASE]),
+      ...(missing.length ? [MISSING_SCENARIO_CALL] : []),
+      ...(repeated.length ? [REPEATED_SCENARIO_CALL] : []),
+      ...(reused.length ? [REUSED_ACROSS_SCENARIO_CALLS] : []),
+      ...results.flatMap(({ reasons }) => reasons),
+    ],
+    {
+      caseId: caseId ?? null,
+      scenarios,
+      missing,
+      repeated,
+      reused,
+      calls: results,
+      formal_status: "not_run",
+      missing_evidence: [
+        ...new Set(
+          results.flatMap(({ scenario }) => scenario?.missing_evidence ?? []),
+        ),
+      ],
+      evidenceScope: {
+        level: "D1_offline_contract",
+        countsAsHostedPass: false,
+        countsAsHumanService: false,
+      },
+    },
+  );
 }
 
 /**
