@@ -352,6 +352,8 @@ interface HeldChannel extends ExternalMediaRef {
    * older, destroyed one of this name, or did not confirm which tap it
    * recorded. Only a newer answer that this channel still has it refutes that. */
   claimed?: true;
+  /** How often PBX was asked who has the id of this one and could not tell. */
+  unansweredLooks?: number;
   /** PBX sent its `StasisStart` before it created a caller whose own came
    * first. So this channel can have ended long ago. */
   late?: true;
@@ -403,8 +405,9 @@ interface AnsweredChannel extends ExternalMediaRef {
   lostBy?: string | undefined;
   /** PBX, when asked about it, named it as the holder. */
   confirmed: boolean;
-  /** PBX named it as the holder when it was asked about another one. */
-  named?: true;
+  /** PBX named it as the holder when it was asked about another one, and has not
+   * told since that it is gone: whoever had the id at this time, had it before. */
+  namedAfter?: number;
   /** When PBX last told that it left Stasis, or is destroyed. Both stay when PBX
    * confirms the channel: that says nothing about Stasis. */
   leftAt?: string | undefined;
@@ -463,6 +466,9 @@ const MAX_STASIS_NOTES = 64;
 const MAX_EXTERNAL_MEDIA_HANGUP_ATTEMPTS = 3;
 const CHANNEL_VERIFY_TIMEOUT_MS = 2_000;
 const MAX_CHANNEL_READBACKS = 3;
+/** While PBX cannot tell, it is asked this often about one caller: as often as
+ * before he is admitted, before he is answered and before he is hung up. */
+const MAX_CALLER_LOOKS = 3;
 const LOST_MEDIA_START_LIMIT_MS = CHANNEL_VERIFY_TIMEOUT_MS;
 const MAX_PENDING_EARLY_MEDIA_TERMINAL_CHANNELS = 64;
 const MAX_PENDING_EARLY_MEDIA_TERMINAL_EVENTS = 16;
@@ -1293,9 +1299,10 @@ export class StasisCallController extends EventEmitter {
     // of whom PBX told only then can take it.
     for (;;) {
       const holder = this.calls.get(channelId);
-      if (!holder) {
+      if (!holder || holder.carrierDestroyed) {
         // PBX told an end first that can be his. When it created him tells whose.
         const hasEndToJudge =
+          !holder &&
           !answer &&
           caller.toldEnds?.some((end) => this.isOfAnother(caller, end));
         // Another one got the id, or can have got it since PBX confirmed him. If he
@@ -1304,7 +1311,7 @@ export class StasisCallController extends EventEmitter {
           dnis &&
           !this.draining &&
           (answer
-            ? answer === "present" && caller.claimed
+            ? this.isStillInDoubt(caller, answer)
             : this.hasNextKnown(caller, true));
         if (!hasEndToJudge && !isInDoubt) break;
         answer = await this.whileHeld(caller, () => this.lookUp(caller));
@@ -1431,7 +1438,24 @@ export class StasisCallController extends EventEmitter {
       ) {
         return;
       }
-      if (this.hasNextKnown(call.caller)) {
+      // While he waited, PBX can have named another one who has the id.
+      let answer: ReadbackAnswer | undefined;
+      while (
+        answer
+          ? this.isStillInDoubt(call.caller, answer)
+          : this.hasNextKnown(call.caller)
+      ) {
+        answer = await this.lookUp(call.caller);
+        if (
+          this.stopped ||
+          this.calls.get(channelId) !== call ||
+          call.bridgeLegDestroyed ||
+          call.sessionSuperseded
+        ) {
+          return;
+        }
+      }
+      if (answer === "gone" || this.hasNextKnown(call.caller)) {
         await this.endLostCall(call);
         return;
       }
@@ -5187,6 +5211,7 @@ export class StasisCallController extends EventEmitter {
       const known = this.knownUnder(channelId).filter((ref) =>
         isSameNode(ref, refs[0]!),
       );
+      const notes = this.stasisNotesOf(refs[0]!);
       const readback = { refs, overtaken: false };
       this.openReadbacks.add(readback);
       const noteHolder = this.beforeAsking(refs[0]!);
@@ -5204,7 +5229,7 @@ export class StasisCallController extends EventEmitter {
         this.openReadbacks.delete(readback);
       }
       noteHolder(observed);
-      this.noteAnswer(refs, known, observed);
+      this.noteAnswer(refs, known, observed, notes);
       const isCurrent = !readback.overtaken && gaps === this.eventGaps;
       for (const told of isCurrent ? this.answeredUnder(channelId) : []) {
         if (isSameNode(told, refs[0]!) && isSameChannel(told.channel, observed))
@@ -5392,6 +5417,7 @@ export class StasisCallController extends EventEmitter {
     asked: ExternalMediaRef[],
     known: ExternalMediaRef[],
     holder?: AriChannel,
+    notes: StasisNote[] = [],
   ): void {
     const { channelId, asteriskId } = asked[0]!;
     if (holder) {
@@ -5405,7 +5431,12 @@ export class StasisCallController extends EventEmitter {
         false,
         isAsked,
       );
-      if (told && !isAsked) told.named = true;
+      if (told && !isAsked) {
+        const others = notes.filter(
+          (note) => !canBeSame(note, { channelId, channel }),
+        );
+        told.namedAfter = Math.max(...others.map(({ at }) => at));
+      }
     }
     this.noteLost(
       asked,
@@ -5475,7 +5506,10 @@ export class StasisCallController extends EventEmitter {
       confirmed: confirmed || earlier?.confirmed === true,
       expiresAt: now + ENDED_CARRIER_CHANNEL_TTL_MS,
     };
-    if (lost) answered.lostBy = latest(startedAt, earlier?.lostBy);
+    if (lost) {
+      answered.lostBy = latest(startedAt, earlier?.lostBy);
+      delete answered.namedAfter;
+    }
     this.answeredChannels.delete(key);
     this.answeredChannels.set(key, answered);
     for (const [oldKey, { expiresAt }] of this.answeredChannels) {
@@ -5557,7 +5591,7 @@ export class StasisCallController extends EventEmitter {
           (other.channel?.creationtime !== undefined ||
             this.toldLost(other) !== true),
       ) ||
-      this.hasNextKnown(held)
+      this.hasNextKnown(held, true)
     ) {
       held.claimed = true;
     }
@@ -5844,7 +5878,9 @@ export class StasisCallController extends EventEmitter {
     }
   }
 
-  private stasisNotesOf(stay: Stay): StasisNote[] {
+  private stasisNotesOf(
+    stay: Pick<Stay, "channelId" | "asteriskId">,
+  ): StasisNote[] {
     return (this.stasisNotes.get(stay.channelId)?.notes ?? []).filter((note) =>
       isSameNode(note, stay),
     );
@@ -6279,6 +6315,7 @@ export class StasisCallController extends EventEmitter {
       held.gone = true;
       return "gone";
     } catch (error) {
+      held.unansweredLooks = (held.unansweredLooks ?? 0) + 1;
       return error instanceof OvertakenReadbackError
         ? "overtaken"
         : "unreadable";
@@ -6427,8 +6464,8 @@ export class StasisCallController extends EventEmitter {
     isReplaced?: () => boolean,
   ): Promise<void> {
     // Unless PBX confirms the refused one, that later one is left alone.
-    if (this.hasNextKnown(refused, !!this.ariClient.getChannel))
-      refused.claimed = true;
+    if (this.hasNextKnown(refused, true)) refused.claimed = true;
+    if (!this.mayLookAgain(refused)) return Promise.resolve();
     return isReplaced ||
       refused.claimed ||
       this.knownUnder(refused.channelId).length > 0
@@ -6586,11 +6623,16 @@ export class StasisCallController extends EventEmitter {
   /** Whether PBX told, or answered, that another channel had this id after
    * `caller`, and did not name him since. Two never have one id at a time, so he
    * is gone. The API must not even be asked to admit him: it keeps the caller
-   * number of the first one whom it admits under an id, for the next one, too. */
-  private hasNextKnown(caller: HeldChannel, orAtOnce = false): boolean {
+   * number of the first one whom it admits under an id, for the next one, too.
+   * In the same millisecond nothing but PBX tells who came first, so that is a
+   * doubt which lasts until PBX settles it. `orNamedBefore`: also if PBX only
+   * named one when it was asked, who can be the one right before `caller`. */
+  private hasNextKnown(caller: HeldChannel, orNamedBefore = false): boolean {
     if (caller.answeredTime !== undefined && !caller.claimed) return false;
     const own = asAnswered(caller);
     const notes = this.stasisNotesOf(caller);
+    // Who cannot be asked again needs proof.
+    const orAtOnce = !!this.ariClient.getChannel;
     return (
       this.knownUnder(caller.channelId).some((other) =>
         isNextOf(own, other, orAtOnce),
@@ -6599,23 +6641,62 @@ export class StasisCallController extends EventEmitter {
         // One who left when the caller entered had the id before him.
         isNextOf(own, note, orAtOnce && !isEnd(note)),
       ) ||
-      // PBX has sent nothing about this one yet, so it can be the later one.
+      // PBX does not tell when it created this one, so it can be the later one.
       this.answeredUnder(caller.channelId).some(
         (other) =>
-          other.named &&
-          !other.lost &&
+          other.namedAfter !== undefined &&
           other.channel.creationtime === undefined &&
           isSameNode(own, other) &&
           !canBeSame(own, other) &&
-          !notes.some((note) => canBeSame(note, other)),
+          (orNamedBefore || !this.wasLastBefore(own, other, notes)),
       )
+    );
+  }
+
+  /** Whether `named`, whom PBX named when it was asked about another one, can be
+   * the one who had the id right before `own`: of all that PBX told of others,
+   * the last is an event about one of that name, who was not at his end. It has
+   * to be later than what was known of others when PBX was asked: whoever had the
+   * id before one of these cannot be the one whom PBX named. */
+  private wasLastBefore(
+    own: HeldChannel,
+    named: AnsweredChannel,
+    notes: StasisNote[],
+  ): boolean {
+    const others = notes.filter((note) => !canBeSame(own, note));
+    const lastAt = Math.max(...others.map(({ at }) => at));
+    return (
+      lastAt > (named.namedAfter ?? NaN) &&
+      others.every(
+        (note) =>
+          note.at < lastAt || (!isEnd(note) && canBeSame(note, named)),
+      )
+    );
+  }
+
+  private mayLookAgain({ unansweredLooks = 0 }: HeldChannel): boolean {
+    return unansweredLooks < MAX_CALLER_LOOKS;
+  }
+
+  /** Whether to ask PBX once more who has the id of `caller` before anything is
+   * done for him: it told of another one after it confirmed him, or could not
+   * tell. He is not asked about any more once he left. */
+  private isStillInDoubt(caller: HeldChannel, answer: ReadbackAnswer): boolean {
+    if (answer === "present") return caller.claimed === true;
+    return (
+      answer !== "gone" &&
+      this.mayLookAgain(caller) &&
+      this.hasNextKnown(caller) &&
+      !this.isToldToEnd(caller) &&
+      !this.hasLeft(caller)
     );
   }
 
   /** Whether PBX told of a later channel of this id with the name of `ref`, and
    * of no end of it. An answer without a creation time can be about that one. It
    * is not about `ref` either if one of another name entered Stasis, or left,
-   * since. */
+   * since, or if whoever had the id was destroyed after `ref` entered and one of
+   * his name was there later. */
   private hasLaterNamesake(ref: ExternalMediaRef): boolean {
     const notes = (this.stasisNotes.get(ref.channelId)?.notes ?? []).filter(
       (note) => isSameNode(note, ref),
@@ -6630,9 +6711,14 @@ export class StasisCallController extends EventEmitter {
     if (
       notes.some(
         (note) =>
-          note.type !== "ChannelNamed" &&
-          !isNamesake(note) &&
-          isNextOf(ref, note),
+          (note.type !== "ChannelNamed" &&
+            !isNamesake(note) &&
+            isNextOf(ref, note)) ||
+          (note.type === "ChannelDestroyed" &&
+            isEarlier(since(ref), note.startedAt) &&
+            notes.some(
+              (one) => !isEnd(one) && isNamesake(one) && one.at > note.at,
+            )),
       )
     )
       return true;
