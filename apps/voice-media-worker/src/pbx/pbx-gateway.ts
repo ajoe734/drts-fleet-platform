@@ -23,7 +23,9 @@ import {
 import { createPbxAdmissionPortFromEnv } from "./pbx-admission-client";
 import {
   createNativePbxWebSocketFactory,
+  type PbxWebSocketEvent,
   type PbxWebSocketFactory,
+  type PbxWebSocketLike,
 } from "./pbx-websocket-transport";
 import {
   StasisCallController,
@@ -161,7 +163,9 @@ export class PbxGateway extends EventEmitter {
   private readonly eventStream: AriEventStreamClient;
   private readonly mediaSockets = new Map<string, ExternalMediaSocket>();
   private readonly sessionToConnection = new Map<string, string>();
+  private readonly unendedSessionChannels = new Map<string, string>();
   private readonly boundCarrierConnections = new Set<string>();
+  private readonly controllerBackedConnections = new Set<string>();
   private readonly startedCarrierMedia = new Map<string, StartedCarrierMedia>();
   private readonly handoffMedia = new Map<string, HandoffRelay>();
   private readonly carrierHandoff = new Map<string, HandoffRelay | null>();
@@ -176,6 +180,7 @@ export class PbxGateway extends EventEmitter {
   private readonly heldDials = new Map<string, ReservedHumanHandoffDial>();
   private readonly pendingCarrierClosures = new Set<string>();
   private readonly activatingPairedRecordings = new Set<string>();
+  private eventSocket: PbxWebSocketLike | undefined;
   private readonly carrierRecoveryTracked = new Set<string>();
   private carrierRecoveryRunning = false;
 
@@ -200,7 +205,29 @@ export class PbxGateway extends EventEmitter {
 
     this.controller.on(
       "media.connection_ready",
-      (payload: { sessionId: string; connectionId: string }) => {
+      (payload: {
+        channelId?: string;
+        sessionId: string;
+        connectionId: string;
+      }) => {
+        const previousChannelId = this.unendedSessionChannels.get(
+          payload.sessionId,
+        );
+        if (
+          this.sessionToConnection.has(payload.sessionId) ||
+          previousChannelId !== undefined
+        ) {
+          this.retireSupersededSessionMedia(
+            payload.sessionId,
+            previousChannelId ?? payload.channelId ?? "",
+          );
+          if (this.controller.isStopped) return;
+        }
+        this.unendedSessionChannels.set(
+          payload.sessionId,
+          payload.channelId ?? "",
+        );
+        this.controllerBackedConnections.add(payload.connectionId);
         this.openMediaSocket(payload.sessionId, payload.connectionId);
       },
     );
@@ -208,7 +235,17 @@ export class PbxGateway extends EventEmitter {
       this.controller.on(
         name,
         (payload: { sessionId?: string; channelId: string; reason: string }) => {
-          if (payload.sessionId) this.closeMediaSocket(payload.sessionId);
+          let detachedMedia = false;
+          if (payload.sessionId) {
+            this.unendedSessionChannels.delete(payload.sessionId);
+            detachedMedia = this.closeMediaSocket(payload.sessionId);
+          }
+          if (name === "call.rejected" && payload.sessionId && detachedMedia) {
+            this.emit("media.closed", {
+              sessionId: payload.sessionId,
+              reason: "socket_closed",
+            });
+          }
           // UV-REC-002: re-emitted verbatim (same convention
           // `call.media_attached`/`media.started` below already use) so a
           // real `RecordingContinuationSource`
@@ -275,6 +312,10 @@ export class PbxGateway extends EventEmitter {
         this.emit("media.started", payload);
       },
     );
+    // A readback can tell this after the event that caused it was handled.
+    this.controller.on("media.leg_ended", () =>
+      this.reconcileInvalidatedMediaSockets(),
+    );
     // UV-REC-002: re-emitted verbatim, same convention as every other
     // `StasisCallController` lifecycle event above, for
     // `../recording/pbx-recording-source.ts`'s own real
@@ -287,6 +328,7 @@ export class PbxGateway extends EventEmitter {
       "call.recording_segment_ready",
       "call.recording_segment_failed",
       "call.recording_call_ended",
+      "call.external_media_cleanup_failed",
     ] as const) {
       this.controller.on(name, (payload: unknown) => {
         if (name === "call.recording_call_ended") {
@@ -296,6 +338,16 @@ export class PbxGateway extends EventEmitter {
       });
     }
 
+    this.controller.on(
+      "call.external_media_cleanup_failed",
+      (failure: { channelId: string; exhausted: boolean; error: string }) => {
+        if (!failure.exhausted) return;
+        console.warn(
+          `[voice-media-worker] ExternalMedia channel ${failure.channelId} could not be hung up: ${failure.error}`,
+        );
+      },
+    );
+
     this.eventStream = new AriEventStreamClient(
       {
         wsBaseUrl: config.ariWsBaseUrl,
@@ -303,7 +355,23 @@ export class PbxGateway extends EventEmitter {
         ariPassword: config.ariPassword,
         appName: config.stasisAppName,
       },
-      eventStreamSocketFactory,
+      (url) => {
+        const socket = eventStreamSocketFactory(url);
+        this.eventSocket = socket;
+        socket.addEventListener("open", () => {
+          void this.controller
+            .endLostCalls()
+            .catch((error: unknown) => this.emit("ari_stream.error", error))
+            .finally(() => this.reconcileInvalidatedMediaSockets());
+        });
+        for (const type of ["error", "close"] as const) {
+          socket.addEventListener(type, () => {
+            // One that was already replaced can still close.
+            if (this.eventSocket === socket) this.controller.noteEventsCutOff();
+          });
+        }
+        return socket;
+      },
       (event) => {
         const pending = this.controller.handleEvent(event);
         this.reconcileInvalidatedMediaSockets();
@@ -313,9 +381,82 @@ export class PbxGateway extends EventEmitter {
     );
   }
 
+  private retireSupersededSessionMedia(
+    sessionId: string,
+    channelId: string,
+  ): void {
+    const previousConnectionId = this.sessionToConnection.get(sessionId);
+    const previousSocket = previousConnectionId
+      ? this.mediaSockets.get(previousConnectionId)
+      : undefined;
+    if (previousConnectionId) {
+      this.closeHandoffMediaForCarrier(previousConnectionId);
+      this.carrierHandoff.delete(previousConnectionId);
+      this.startedCarrierMedia.delete(previousConnectionId);
+      this.boundCarrierConnections.delete(previousConnectionId);
+      this.controllerBackedConnections.delete(previousConnectionId);
+      this.carrierRecoveryTracked.delete(previousConnectionId);
+      if (this.mediaSockets.get(previousConnectionId) === previousSocket) {
+        this.mediaSockets.delete(previousConnectionId);
+      }
+      if (this.sessionToConnection.get(sessionId) === previousConnectionId) {
+        this.sessionToConnection.delete(sessionId);
+        this.heldDials.delete(sessionId);
+        this.retiringAgentChannels.delete(sessionId);
+      }
+    }
+    this.unendedSessionChannels.delete(sessionId);
+    // Close after detaching from mediaSockets/sessionToConnection so onClosed
+    // sees ownsConnection === false and never emits media.closed for the
+    // superseded leg.
+    previousSocket?.close();
+    this.emit("call.ended", {
+      channelId,
+      sessionId,
+      reason: "session_superseded",
+    });
+  }
+
   private reconcileInvalidatedMediaSockets(): void {
     for (const socket of this.mediaSockets.values()) {
       socket.ensureConnectionCurrent();
+    }
+  }
+
+  private handleCurrentMediaSocketDetached(
+    sessionId: string,
+    connectionId: string,
+    mediaSocket: ExternalMediaSocket,
+    reason: string,
+  ): void {
+    const ownsConnection =
+      this.mediaSockets.get(connectionId) === mediaSocket;
+    const ownsSession =
+      ownsConnection &&
+      this.sessionToConnection.get(sessionId) === connectionId;
+    if (ownsConnection) {
+      this.closeHandoffMediaForCarrier(connectionId);
+      this.carrierHandoff.delete(connectionId);
+      this.startedCarrierMedia.delete(connectionId);
+      this.boundCarrierConnections.delete(connectionId);
+      this.controllerBackedConnections.delete(connectionId);
+      this.carrierRecoveryTracked.delete(connectionId);
+      this.mediaSockets.delete(connectionId);
+    }
+    if (ownsSession) {
+      this.sessionToConnection.delete(sessionId);
+      this.heldDials.delete(sessionId);
+      this.retiringAgentChannels.delete(sessionId);
+      const pendingFailure =
+        this.controller.handleExternalMediaSocketClosed(
+          sessionId,
+          connectionId,
+          reason,
+        );
+      this.emit("media.closed", { sessionId, reason });
+      if (pendingFailure) {
+        void pendingFailure();
+      }
     }
   }
 
@@ -326,10 +467,37 @@ export class PbxGateway extends EventEmitter {
       : undefined;
     const url = new URL(`/media/${connectionId}`, this.config.ariWsBaseUrl);
     const socket = this.mediaSocketFactory(url.toString());
+    const mediaController: Pick<
+      StasisCallController,
+      "handleExternalMediaTextFrame"
+    > = {
+      handleExternalMediaTextFrame: (connId, rawText) => {
+        const result = this.controller.handleExternalMediaTextFrame(
+          connId,
+          rawText,
+        );
+        if (result.kind === "rejected") {
+          queueMicrotask(() => {
+            if (
+              this.mediaSockets.get(connectionId) === mediaSocket &&
+              this.sessionToConnection.get(sessionId) === connectionId
+            ) {
+              this.handleCurrentMediaSocketDetached(
+                sessionId,
+                connectionId,
+                mediaSocket,
+                `media_text_frame_rejected:${result.reason}`,
+              );
+            }
+          });
+        }
+        return result;
+      },
+    };
     const mediaSocket = new ExternalMediaSocket(
       connectionId,
-      socket,
-      this.controller,
+      this.withConfirmedHandshake(connectionId, socket),
+      mediaController,
       {
         onReady: (readySessionId) => {
           if (
@@ -343,7 +511,8 @@ export class PbxGateway extends EventEmitter {
         onInboundAudio: (audioSessionId, chunk) => {
           if (
             this.mediaSockets.get(connectionId) !== mediaSocket ||
-            this.sessionToConnection.get(audioSessionId) !== connectionId
+            this.sessionToConnection.get(audioSessionId) !== connectionId ||
+            this.controller.isMediaHeldBack(connectionId)
           ) {
             return;
           }
@@ -355,25 +524,12 @@ export class PbxGateway extends EventEmitter {
           }
         },
         onClosed: (reason) => {
-          const ownsConnection =
-            this.mediaSockets.get(connectionId) === mediaSocket;
-          const ownsSession =
-            ownsConnection &&
-            this.sessionToConnection.get(sessionId) === connectionId;
-          if (ownsConnection) {
-            this.closeHandoffMediaForCarrier(connectionId);
-            this.carrierHandoff.delete(connectionId);
-            this.startedCarrierMedia.delete(connectionId);
-            this.boundCarrierConnections.delete(connectionId);
-            this.carrierRecoveryTracked.delete(connectionId);
-            this.mediaSockets.delete(connectionId);
-          }
-          if (ownsSession) {
-            this.sessionToConnection.delete(sessionId);
-            this.heldDials.delete(sessionId);
-            this.retiringAgentChannels.delete(sessionId);
-            this.emit("media.closed", { sessionId, reason });
-          }
+          this.handleCurrentMediaSocketDetached(
+            sessionId,
+            connectionId,
+            mediaSocket,
+            reason,
+          );
         },
         isConnectionCurrent: () => {
           if (
@@ -387,10 +543,14 @@ export class PbxGateway extends EventEmitter {
               this.boundCarrierConnections.add(connectionId);
               return true;
             }
-            return true;
+            return this.controllerBackedConnections.has(connectionId)
+              ? this.controller.isMediaConnectionLive(sessionId, connectionId)
+              : true;
           }
           if (!this.startedCarrierMedia.has(connectionId)) {
-            return true;
+            return this.controllerBackedConnections.has(connectionId)
+              ? this.controller.isMediaConnectionLive(sessionId, connectionId)
+              : true;
           }
           return this.controller.isMediaConnectionCurrent(sessionId, connectionId);
         },
@@ -408,6 +568,7 @@ export class PbxGateway extends EventEmitter {
         this.carrierHandoff.delete(previousConnectionId);
         this.startedCarrierMedia.delete(previousConnectionId);
         this.boundCarrierConnections.delete(previousConnectionId);
+        this.controllerBackedConnections.delete(previousConnectionId);
         this.carrierRecoveryTracked.delete(previousConnectionId);
         if (this.mediaSockets.get(previousConnectionId) === previousSocket) {
           this.mediaSockets.delete(previousConnectionId);
@@ -417,15 +578,55 @@ export class PbxGateway extends EventEmitter {
     }
   }
 
-  private closeMediaSocket(sessionId: string): void {
+  /** MEDIA_START opens the route of a call. While PBX has to confirm the ends
+   * of that call it waits, and so does every text frame after it. Audio that
+   * arrives meanwhile is dropped: nobody confirmed whose it is. */
+  private withConfirmedHandshake(
+    connectionId: string,
+    socket: PbxWebSocketLike,
+  ): PbxWebSocketLike {
+    let waiting: PbxWebSocketEvent[] | undefined;
+    return {
+      send: (data) => socket.send(data),
+      close: (code, reason) => socket.close(code, reason),
+      addEventListener: (type, listener) => {
+        if (type !== "message") {
+          socket.addEventListener(type, listener);
+          return;
+        }
+        socket.addEventListener(type, (event) => {
+          const { data } = event;
+          if (!waiting) {
+            const confirmed =
+              typeof data === "string" && parseMediaStartFrame(data)
+                ? this.controller.confirmMediaEnds(connectionId)
+                : undefined;
+            if (!confirmed) {
+              listener(event);
+              return;
+            }
+            const frames: PbxWebSocketEvent[] = [];
+            waiting = frames;
+            void confirmed.then((isConfirmed) => {
+              waiting = undefined;
+              if (isConfirmed) frames.forEach(listener);
+            });
+          }
+          if (typeof data === "string") waiting.push(event);
+        });
+      },
+    };
+  }
+
+  private closeMediaSocket(sessionId: string): boolean {
     const connectionId = this.sessionToConnection.get(sessionId);
-    if (!connectionId) return;
+    if (!connectionId) return false;
     const mediaSocket = this.mediaSockets.get(connectionId);
     this.closeHandoffMediaForCarrier(connectionId);
     this.carrierHandoff.delete(connectionId);
     this.startedCarrierMedia.delete(connectionId);
     this.boundCarrierConnections.delete(connectionId);
-    mediaSocket?.close();
+    this.controllerBackedConnections.delete(connectionId);
     this.carrierRecoveryTracked.delete(connectionId);
     if (this.mediaSockets.get(connectionId) === mediaSocket) {
       this.mediaSockets.delete(connectionId);
@@ -435,6 +636,8 @@ export class PbxGateway extends EventEmitter {
       this.heldDials.delete(sessionId);
       this.retiringAgentChannels.delete(sessionId);
     }
+    mediaSocket?.close();
+    return true;
   }
 
   private closeHandoffMediaForCarrier(connectionId: string): void {
@@ -490,7 +693,9 @@ export class PbxGateway extends EventEmitter {
     if (
       !socket ||
       !socket.ensureConnectionCurrent() ||
-      (connectionId !== undefined && this.carrierHandoff.has(connectionId))
+      (connectionId !== undefined &&
+        (this.carrierHandoff.has(connectionId) ||
+          this.controller.isMediaHeldBack(connectionId)))
     ) {
       onDiscarded?.();
       return "queued";
@@ -1703,17 +1908,53 @@ export class PbxGateway extends EventEmitter {
   async drain(timeoutMs: number, hasPendingPersistence: () => boolean): Promise<boolean> {
     this.controller.beginDrain();
     const deadline = performance.now() + timeoutMs;
+    const cleanupReserveMs =
+      timeoutMs > 0 ? Math.min(150, Math.ceil(timeoutMs * 0.65)) : 0;
+    const cleanupAt = deadline - cleanupReserveMs;
+    let forcedSetupAbort = false;
+    let pendingSetupAbort: Promise<void> | undefined;
     while (
       this.controller.hasPendingDrainWork ||
       this.pendingRetiredHandoffs.size > 0 ||
       this.pendingCarrierClosures.size > 0 ||
       hasPendingPersistence()
     ) {
-      const remainingMs = deadline - performance.now();
+      const now = performance.now();
+      const remainingMs = deadline - now;
       if (remainingMs <= 0) return true;
-      await delay(Math.min(25, remainingMs));
+      if (
+        !forcedSetupAbort &&
+        cleanupReserveMs > 0 &&
+        now >= cleanupAt &&
+        this.controller.hasUnattachedSetupCalls
+      ) {
+        forcedSetupAbort = true;
+        pendingSetupAbort = this.controller.abortUnattachedCallsForDrain();
+        this.reconcileInvalidatedMediaSockets();
+      }
+      if (pendingSetupAbort) {
+        let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+        const settled = await Promise.race([
+          pendingSetupAbort.then(() => true),
+          new Promise<false>((resolve) => {
+            deadlineTimer = setTimeout(() => resolve(false), remainingMs);
+          }),
+        ]).finally(() => {
+          if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+        });
+        if (!settled) return true;
+        pendingSetupAbort = undefined;
+        continue;
+      }
+      const waitMs =
+        !forcedSetupAbort &&
+        cleanupReserveMs > 0 &&
+        this.controller.hasUnattachedSetupCalls
+          ? Math.min(25, Math.max(1, cleanupAt - now))
+          : Math.min(25, remainingMs);
+      await delay(waitMs);
     }
-    return false;
+    return forcedSetupAbort;
   }
 
   stop(): void {
@@ -1729,7 +1970,9 @@ export class PbxGateway extends EventEmitter {
     for (const socket of this.mediaSockets.values()) socket.close();
     this.mediaSockets.clear();
     this.sessionToConnection.clear();
+    this.unendedSessionChannels.clear();
     this.startedCarrierMedia.clear();
+    this.controllerBackedConnections.clear();
     this.carrierHandoff.clear();
   }
 }
