@@ -787,11 +787,11 @@ export class PbxGateway extends EventEmitter {
     const connectionId = this.sessionToConnection.get(sessionId);
     const socket = connectionId ? this.mediaSockets.get(connectionId) : undefined;
     if (!connectionId || !socket) return;
-    const current = () =>
+    const sameSocket = () =>
       this.sessionToConnection.get(sessionId) === connectionId &&
-      this.mediaSockets.get(connectionId) === socket &&
-      !this.carrierHandoff.has(connectionId);
-    const eligible = () => !signal?.aborted && current();
+      this.mediaSockets.get(connectionId) === socket;
+    const eligible = () =>
+      !signal?.aborted && sameSocket() && !this.carrierHandoff.has(connectionId);
     if (!this.config.pairedRecording) {
       return this.controller.activateAuthorizedRecording(sessionId, token, eligible);
     }
@@ -817,13 +817,16 @@ export class PbxGateway extends EventEmitter {
     }
     const active = this.controller.bookingPlaybackContext(sessionId);
     if (!active || failed || !eligible()) return;
-    socket.startPairedPlayout(
-      media.format,
-      () =>
-        current() &&
-        this.controller.isMediaConnectionCurrent(sessionId, connectionId) &&
-        this.controller.bookingPlaybackContext(sessionId)?.captureId === active.captureId,
-    );
+    // Only a completed arm can clock this carrier. A change of speaker
+    // fences the AI, but does not end the original recording attachment.
+    socket.startPairedPlayout(media.format, () => {
+      if (!sameSocket() || this.startedCarrierMedia.get(connectionId) !== media ||
+          !this.controller.isMediaConnectionCurrent(sessionId, connectionId)) return false;
+      const live = this.controller.bookingPlaybackContext(sessionId);
+      return live?.captureId === active.captureId &&
+        live.carrierChannelId === active.carrierChannelId &&
+        live.carrierLegId === active.carrierLegId;
+    });
   }
 
   /** Correlates an intact PBX playback tail with a timestamp from this same
@@ -857,14 +860,15 @@ export class PbxGateway extends EventEmitter {
   fencePendingHumanHandoff(sessionId: string): boolean {
     const connectionId = this.sessionToConnection.get(sessionId);
     const carrier = connectionId ? this.mediaSockets.get(connectionId) : undefined;
-    if (!connectionId || !carrier) return false;
+    if (!connectionId || !carrier || carrier.isClearingHandoff || !carrier.ensureConnectionCurrent()) return false;
     if (this.carrierHandoff.has(connectionId)) return true;
     this.carrierHandoff.set(connectionId, null);
     try {
-      carrier.flush();
-      return true;
+      carrier.flushForHandoff();
+      return this.sessionToConnection.get(sessionId) === connectionId &&
+        this.mediaSockets.get(connectionId) === carrier && this.carrierHandoff.has(connectionId);
     } catch {
-      // Keep provider traffic fenced. Completion must confirm its own flush.
+      // A failed transport stays fenced until the carrier is detached.
       return false;
     }
   }
@@ -876,13 +880,11 @@ export class PbxGateway extends EventEmitter {
     const connectionId = this.sessionToConnection.get(sessionId);
     if (connectionId === undefined || !this.carrierHandoff.has(connectionId)) return true;
     if (this.carrierHandoff.get(connectionId) !== null || this.hasLocalHandoffRelay(connectionId)) return false;
-    this.carrierHandoff.delete(connectionId);
-    // The fence stopped the idle clock. Resume it only for the same open leg
-    // whose recording authorisation still holds; nothing is re-armed here.
+    // Discard callbacks can run synchronously inside the physical clear.
+    // Never reopen from those callbacks or restore an invalidated socket.
     const socket = this.mediaSockets.get(connectionId);
-    if (socket?.ensureConnectionCurrent()) {
-      socket.resumePairedPlayout();
-    }
+    if (!socket || socket.isClearingHandoff || !socket.ensureConnectionCurrent()) return false;
+    this.carrierHandoff.delete(connectionId);
     return true;
   }
 
@@ -1184,6 +1186,7 @@ export class PbxGateway extends EventEmitter {
     const carrier = connectionId ? this.startedCarrierMedia.get(connectionId) : undefined;
     const socket = connectionId ? this.mediaSockets.get(connectionId) : undefined;
     if (!carrierLegId || !connectionId || !carrier || !socket || signal.aborted ||
+        socket.isClearingHandoff || !socket.ensureConnectionCurrent() ||
         this.carrierHandoff.get(connectionId) !== null || !this.callbackEligibleAttempts.has(reservation) ||
         !offerId || prompt.format !== carrier.format || prompt.audio.byteLength === 0 ||
         prompt.audio.byteLength > 1024 * 1024 || prompt.audio.byteLength % carrier.optimalFrameSize !== 0) return;
@@ -1336,7 +1339,7 @@ export class PbxGateway extends EventEmitter {
       if (wasActive) {
         this.carrierHandoff.set(carrierConnectionId, null);
         try {
-          carrierSocket.flush();
+          carrierSocket.flushForHandoff();
         } catch {
           // A lost carrier socket has already discarded the transport.
         }
@@ -1437,7 +1440,7 @@ export class PbxGateway extends EventEmitter {
     try {
       if (!await this.controller.verifyPreparedHumanHandoffBridge(leg, prepared, deadline) || !isCurrent()) return;
       this.carrierHandoff.set(carrierId, null);
-      carrier.flush();
+      carrier.flushForHandoff();
       const proof = handoffBridgeProof(leg, prepared, reservation.endpointName);
       const command = {
         expectedBridgeAttempt: reservation.expectedBridgeAttempt,
@@ -1546,7 +1549,7 @@ export class PbxGateway extends EventEmitter {
     relay.activating = true;
     this.carrierHandoff.set(carrierConnectionId, null);
     try {
-      carrier.flush();
+      carrier.flushForHandoff();
       const reservation = this.reservedAnswers.get(leg);
       const owner = await verifier.verifyPbxHandoffOwner(leg.sessionId, binding.handoffId, binding.capabilityToken, {
         agentId: binding.agentId,
