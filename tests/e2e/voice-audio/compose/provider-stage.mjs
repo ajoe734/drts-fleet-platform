@@ -377,7 +377,11 @@ export async function listenBooking({
       first,
       transcription = false,
       main = false;
-    socket.on("error", fail);
+    // The Worker may hang up while replies are still on their way to it.
+    // Writing those fails, but it is the same ordinary close as below.
+    socket.on("error", ({ code }) => {
+      if (code !== "EPIPE") fail();
+    });
     socket.once("close", () => {
       if (main) state.ready = false;
       observe("close");

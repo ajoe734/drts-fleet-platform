@@ -809,7 +809,9 @@ function mediaEvidence(source, pin, bytes, api, window, native) {
       utc(dial) * 1000 <= call.inviteUs + 1000 &&
       call.answeredUs < playedFrom * 1000 &&
       (utc(end) + 1) * 1000 < call.byeUs &&
-      call.byeUs <= (utc(source.frames.at(-2)) + 1) * 1000,
+      // The UA reads the clock after its BYE left. The frame time and the
+      // clock offset are each whole milliseconds and can both be 1 ms low.
+      call.byeUs <= (utc(source.frames.at(-2)) + 2) * 1000,
     "speech_window",
   );
   if (reader)
