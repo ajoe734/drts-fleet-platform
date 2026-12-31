@@ -24,6 +24,7 @@ export function paceReturnAudio(bridge, rx, send, now) {
   };
   let connection,
     flight,
+    late = null,
     timer,
     stopped = false,
     audibleUntil = 0,
@@ -82,6 +83,8 @@ export function paceReturnAudio(bridge, rx, send, now) {
     stopped = true;
     clearTimeout(timer);
     cancel();
+    // Already on the wire when the caller hung up: its receipt still counts.
+    late = flight?.packet ?? late;
     flight = undefined;
     unreceivedAudible = 0;
     audibleUntil = 0;
@@ -118,6 +121,11 @@ export function paceReturnAudio(bridge, rx, send, now) {
     stats,
     stop,
     receive(packet) {
+      if (late && packet.equals(late)) {
+        late = null;
+        rx.append(packet);
+        return;
+      }
       if (!flight?.packet || !packet.equals(flight.packet)) return;
       rx.append(packet);
       if (flight.audible) {

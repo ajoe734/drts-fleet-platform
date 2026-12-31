@@ -4552,6 +4552,71 @@ test("paced RTP treats #4920 idle-clock 0xff silence frames as drained while blo
   assert.equal(rx.count, 2);
 });
 
+test("paced RTP counts a single in-flight packet arriving after hangup stop without double-counting duplicates", (t) => {
+  const { rx, playback, packets, replies, frame, tick } = pacedLeg(t);
+  frame(Buffer.alloc(320, 0xff));
+  mark(frame, markerA);
+  assert.equal(packets.length, 1);
+  assert.equal(playback.stats.forwarded, 1);
+  assert.equal(rx.count, 0);
+  // Repeated stop() calls simulate hangup + closeMediaConnection.
+  playback.stop();
+  playback.stop();
+  const wrong = Buffer.from(packets[0]);
+  wrong[wrong.length - 1] ^= 0xff;
+  playback.receive(wrong);
+  assert.equal(rx.count, 0);
+  playback.receive(packets[0]);
+  assert.equal(rx.count, 1);
+  assert.equal(rx.summary().packets, playback.stats.forwarded);
+  assert.equal(rx.summary().lost, false);
+  assert.equal(playback.drained, true);
+  assert.equal(playback.stats.drained_messages, 0);
+  assert.equal(replies.length, 0);
+  tick(1000);
+  assert.equal(packets.length, 1);
+  assert.equal(playback.stats.forwarded, 1);
+  assert.equal(replies.length, 0);
+  // Duplicate delivery after stop() is not double-counted.
+  playback.receive(packets[0]);
+  assert.equal(rx.count, 1);
+  assert.equal(rx.summary().packets, 1);
+});
+
+test("paced RTP ignores a duplicate packet after hangup stop when already received before stop", (t) => {
+  const { rx, playback, packets, frame } = pacedLeg(t);
+  frame(Buffer.alloc(160, 55));
+  assert.equal(playback.stats.forwarded, 1);
+  playback.receive(packets[0]);
+  assert.equal(rx.count, 1);
+  playback.stop();
+  playback.receive(packets[0]);
+  assert.equal(rx.count, 1);
+  assert.equal(rx.summary().packets, playback.stats.forwarded);
+});
+
+test("paced RTP still reports a mismatch when an in-flight packet at hangup is genuinely lost", (t) => {
+  const { rx, playback, frame } = pacedLeg(t);
+  frame(Buffer.alloc(160, 0xff));
+  assert.equal(playback.stats.forwarded, 1);
+  playback.stop();
+  assert.equal(playback.stats.forwarded, 1);
+  assert.equal(rx.count, 0);
+  assert.notEqual(rx.summary().packets, playback.stats.forwarded);
+});
+
+test("paced RTP counts an in-flight packet arriving after closeMediaConnection without double-counting", (t) => {
+  const { rx, playback, packets, frame, close } = pacedLeg(t);
+  frame(Buffer.alloc(160, 55));
+  assert.equal(playback.stats.forwarded, 1);
+  close();
+  playback.receive(packets[0]);
+  assert.equal(rx.count, 1);
+  assert.equal(rx.summary().packets, playback.stats.forwarded);
+  playback.receive(packets[0]);
+  assert.equal(rx.count, 1);
+});
+
 test("present_confirmation replies separate the busy gate from real presentations, timed against the readback start", async (t) => {
   let ms = 10;
   const readback = observeRoute(() => ms);
