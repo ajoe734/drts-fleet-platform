@@ -1900,6 +1900,15 @@ test(threeRoleJourney, async ({ browser }, info) => {
       bookAndCheckPassengerRide(pax, retryMethod),
     );
     expect(retry).not.toBe(normal);
+    // Exercise the production mount and its real Driver BFF/SQLite/WASM headers.
+    // Shared dev hosts it on private Ops; source CI keeps its private PAX mount.
+    // Activating this device ends A's device session, so A must be finished.
+    // Do it before the assignment: the driver has sixty seconds to accept from
+    // then on, and in deploy run 52920803233 the activation took half of them.
+    const mountedDriver = await newRole("driver");
+    observe("driver", mountedDriver);
+    activeDriver = { page: mountedDriver, base: mountedDriverBase };
+    await registerDriver(ops, mountedDriver, mountedDriverBase, step);
     const retryAssignment = await step(
       "B Ops create dispatch and assign",
       async () => {
@@ -1907,12 +1916,6 @@ test(threeRoleJourney, async ({ browser }, info) => {
         return assign(ops);
       },
     );
-    // Exercise the production mount and its real Driver BFF/SQLite/WASM headers.
-    // Shared dev hosts it on private Ops; source CI keeps its private PAX mount.
-    const mountedDriver = await newRole("driver");
-    observe("driver", mountedDriver);
-    activeDriver = { page: mountedDriver, base: mountedDriverBase };
-    await registerDriver(ops, mountedDriver, mountedDriverBase, step);
     await finish(mountedDriver, mountedDriverBase, pax, retry, ops, step);
     await step(
       "B failed payment, same-payment retry, low-rating CRM and document",
@@ -2132,13 +2135,9 @@ test(threeRoleJourney, async ({ browser }, info) => {
         expect(noCandidates.status()).toBe(200);
         expect(camel(await noCandidates.json()).data.items).toEqual([]);
         await ops.getByRole("button", { name: "恢復演練供給" }).click();
-        await ops.getByRole("button", { name: "依原流程重新派遣" }).click();
-        const cancelledAssignment = await assign(ops);
-        expect(
-          (await authority(pax, cancelled)).assignment?.driver.driverId,
-        ).toBe("pax-review-driver-a");
         // B rebound the driver's account on another device. Open the new
-        // activation link in a fresh context with no cached session.
+        // activation link in a fresh context with no cached session, before
+        // the assignment starts the driver's sixty seconds.
         driver = await newRole("driver");
         observe("driver", driver);
         activeDriver = { page: driver, base: DRIVER };
@@ -2148,6 +2147,11 @@ test(threeRoleJourney, async ({ browser }, info) => {
           DRIVER,
           step,
         );
+        await ops.getByRole("button", { name: "依原流程重新派遣" }).click();
+        const cancelledAssignment = await assign(ops);
+        expect(
+          (await authority(pax, cancelled)).assignment?.driver.driverId,
+        ).toBe("pax-review-driver-a");
         await step("C Driver reads assigned task in jobs", () =>
           observeSharedOrderDriverTasks(
             driver,
