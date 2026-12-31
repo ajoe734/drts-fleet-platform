@@ -838,6 +838,9 @@ export class NativeVoiceCallRoute {
   private pendingNativeOutput: PendingNativeOutput | undefined;
   private inSpeech = false;
   private silentSinceSpeechMs = 0;
+  private geminiCallerSpeechActive = false;
+  private geminiCallerSilenceMs = Infinity;
+  private previousNonEchoSpeech = false;
   // Barge-in can resume after one quiet frame and ignores echo. Confirmation
   // needs a whole utterance. Only consecutive quiet frames reopen this gate,
   // even across playback, cancellation or loss of the captured segment.
@@ -1185,6 +1188,7 @@ export class NativeVoiceCallRoute {
           this.silentPrompts++;
         },
       );
+      this.gemini.enableCallerSpeechBoundaries();
     }
     this.guardsSilence = !!this.gemini && !!options.executeToolCall;
     this.vad = new VoiceVadEchoGate({
@@ -1359,6 +1363,16 @@ export class NativeVoiceCallRoute {
       assessment.speechCandidate || trailingPacket
         ? 0
         : this.confirmationSilenceMs + frameDurationMs;
+    const nonEchoSpeech = assessment.speechCandidate && !assessment.likelyEcho;
+    const trailingNonEcho =
+      this.previousNonEchoSpeech &&
+      !assessment.likelyEcho &&
+      assessment.rms >= this.vadThreshold() / 2;
+    this.previousNonEchoSpeech = nonEchoSpeech;
+    this.geminiCallerSilenceMs =
+      nonEchoSpeech || trailingNonEcho
+        ? 0
+        : this.geminiCallerSilenceMs + frameDurationMs;
     if (
       assessment.speechCandidate &&
       (this.confirmationDecision ||
@@ -1389,6 +1403,10 @@ export class NativeVoiceCallRoute {
         // before that clear, retaining the original generation for the API.
         const readback = this.completedReadback;
         this.handleBargeIn(startsUtterance);
+        if (!this.geminiCallerSpeechActive) {
+          this.geminiCallerSpeechActive = true;
+          this.gemini?.noteCallerSpeechStarted();
+        }
         if (readback && readback === this.completedReadback) {
           readback.currentGeneration = this.fence.getGeneration();
         }
@@ -1458,6 +1476,13 @@ export class NativeVoiceCallRoute {
       this.silentSinceSpeechMs += frameDurationMs;
       if (this.confirmationSilenceMs >= turnGapMs)
         this.gemini?.resumeEmptyTurnNudge();
+      if (
+        this.geminiCallerSpeechActive &&
+        this.geminiCallerSilenceMs >= turnGapMs
+      ) {
+        this.geminiCallerSpeechActive = false;
+        this.gemini?.noteCallerSpeechEnded();
+      }
       if (this.nativeInput && !this.nativeInput.stopped) {
         delete this.nativeInput.resumedLocalSpeechAt;
       }
@@ -2406,6 +2431,9 @@ export class NativeVoiceCallRoute {
     this.inputCorrelationLost = false;
     this.inSpeech = false;
     this.silentSinceSpeechMs = 0;
+    this.geminiCallerSpeechActive = false;
+    this.geminiCallerSilenceMs = Infinity;
+    this.previousNonEchoSpeech = false;
     this.pendingInboundAudio.length = 0;
     this.abortPendingNativeOutput(flush);
   }
@@ -5530,10 +5558,7 @@ export interface NativeVoiceCallBridgeSource extends NativePbxAudioPort {
     getAvailableVerificationMethods?(
       sessionId: string,
     ): readonly VoiceVerificationMethod[] | undefined;
-    isMediaConnectionCurrent?(
-      sessionId: string,
-      connectionId: string,
-    ): boolean;
+    isMediaConnectionCurrent?(sessionId: string, connectionId: string): boolean;
     getActiveMediaConnectionId?(sessionId: string): string | undefined;
     getActiveMediaLegKey?(sessionId: string): string | undefined;
   };
@@ -6293,7 +6318,10 @@ export function attachNativeVoiceCallBridge(
   function tryCreateRoute(sessionId: string): void {
     const state = pending.get(sessionId);
     if (!state?.mediaReady || !state.bridgeAttached || state.attaching) return;
-    if (!carrierAttached(sessionId) || !mediaConnectionCurrent(sessionId, state))
+    if (
+      !carrierAttached(sessionId) ||
+      !mediaConnectionCurrent(sessionId, state)
+    )
       return discardPending(sessionId);
     state.attaching = true;
     const openingTurn = options.beforeAttach?.(sessionId, (session) => {
@@ -6333,7 +6361,10 @@ export function attachNativeVoiceCallBridge(
     decision?: NativeAttachDecision,
   ): void {
     if (pending.get(sessionId) !== state) return;
-    if (!carrierAttached(sessionId) || !mediaConnectionCurrent(sessionId, state))
+    if (
+      !carrierAttached(sessionId) ||
+      !mediaConnectionCurrent(sessionId, state)
+    )
       return discardPending(sessionId);
     if (
       decision ||

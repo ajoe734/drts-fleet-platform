@@ -247,6 +247,17 @@ export class BookingTimingIntentTracker {
   private prefixHadEffectiveClue = false;
   private prefixHadEffectiveNegation = false;
   private prefixHadExplicitImmediate = false;
+  private externalSpeechBoundariesEnabled = false;
+  private speechTurnSeq = 0;
+  private speechInProgress = false;
+  private speechFallbackPhase:
+    | "none"
+    | "awaiting_audio"
+    | "awaiting_speech_start"
+    | "awaiting_speech_end"
+    | "completed_without_transcript" = "none";
+  private speechFallbackGeneration = 0;
+  private speechFallbackTurnSeq = 0;
 
   getSnapshot(): BookingTimingTrackerSnapshot {
     return {
@@ -257,7 +268,97 @@ export class BookingTimingIntentTracker {
     };
   }
 
+  enableExternalSpeechBoundaries(): void {
+    this.externalSpeechBoundariesEnabled = true;
+  }
+
+  getAwaitingSpeechFallbackAudioGeneration(): number | null {
+    return this.externalSpeechBoundariesEnabled &&
+      this.speechFallbackPhase === "awaiting_audio"
+      ? this.speechFallbackGeneration
+      : null;
+  }
+
+  noteModelAudioForSpeechFallback(expectedGeneration?: number): boolean {
+    if (
+      !this.externalSpeechBoundariesEnabled ||
+      this.speechFallbackPhase !== "awaiting_audio"
+    ) {
+      return false;
+    }
+    if (
+      expectedGeneration !== undefined &&
+      expectedGeneration !== this.speechFallbackGeneration
+    ) {
+      return false;
+    }
+    this.speechFallbackPhase = "awaiting_speech_start";
+    return true;
+  }
+
+  noteCallerSpeechStarted(): void {
+    if (!this.externalSpeechBoundariesEnabled || this.speechInProgress) {
+      return;
+    }
+    this.speechInProgress = true;
+    this.speechTurnSeq += 1;
+    if (
+      this.speechFallbackPhase === "awaiting_speech_start" ||
+      this.speechFallbackPhase === "completed_without_transcript"
+    ) {
+      this.speechFallbackPhase = "awaiting_speech_end";
+      this.speechFallbackTurnSeq = this.speechTurnSeq;
+    }
+  }
+
+  noteCallerSpeechEnded(): void {
+    if (!this.externalSpeechBoundariesEnabled || !this.speechInProgress) {
+      return;
+    }
+    this.speechInProgress = false;
+    if (
+      this.speechFallbackPhase === "awaiting_speech_end" &&
+      this.speechFallbackTurnSeq === this.speechTurnSeq
+    ) {
+      this.speechFallbackPhase = "completed_without_transcript";
+    }
+  }
+
+  /** Preserves lock and clarification count across reconnect while dropping any
+   * in-flight or unconsumed missing-transcript speech boundary pass. */
+  noteCallerSpeechDisconnected(): void {
+    this.speechInProgress = false;
+    this.clearSpeechFallback();
+  }
+
+  private clearSpeechFallback(): void {
+    this.speechFallbackPhase = "none";
+    this.speechFallbackTurnSeq = 0;
+    this.speechFallbackGeneration += 1;
+  }
+
+  private canConsumeSpeechBoundaryFallback(): boolean {
+    return (
+      this.externalSpeechBoundariesEnabled &&
+      !this.speechInProgress &&
+      !this.inProgressChunkHasClue &&
+      this.currentUtterance.length === 0 &&
+      this.speechFallbackPhase === "completed_without_transcript"
+    );
+  }
+
   recordChunk(text: string, finished = false): void {
+    const hadPriorUtterance =
+      this.prefixOverflowed || this.currentUtterance.length > 0;
+    const hasNonEmptyText =
+      typeof text === "string" && normalizeText(text).length > 0;
+    if (
+      hasNonEmptyText &&
+      (this.speechFallbackPhase === "awaiting_speech_end" ||
+        this.speechFallbackPhase === "completed_without_transcript")
+    ) {
+      this.clearSpeechFallback();
+    }
     if (typeof text === "string" && text.length > 0) {
       this.currentUtterance += normalizeFragment(text);
       if (this.currentUtterance.length > MAX_UTTERANCE_BUFFER_CHARS) {
@@ -301,6 +402,9 @@ export class BookingTimingIntentTracker {
         this.inProgressChunkHasEffectiveClue = true;
       }
       if (this.inProgressChunkHasClue) {
+        if (!hadPriorUtterance) {
+          this.clearSpeechFallback();
+        }
         this.recomputeNeedsClarification();
       }
     }
@@ -333,6 +437,9 @@ export class BookingTimingIntentTracker {
         const isUnlock =
           !hasEffectiveNegation && !hasEffectiveClue && hasExplicitImmediate;
         if (isUnlock || hasRawClue) {
+          if (!isUnlock && !hadPriorUtterance) {
+            this.clearSpeechFallback();
+          }
           this.highestSeq += 1;
           this.decisiveUtterances.set(
             this.highestSeq,
@@ -872,12 +979,16 @@ export class BookingTimingIntentTracker {
     }
     if (clues.length === 0) {
       this.needsClarification = false;
+      this.clearSpeechFallback();
       return;
     }
     this.needsClarification = clues.some(
       (clueSeq) =>
         !unlocks.some((unlockSeq) => this.isAfter(unlockSeq, clueSeq)),
     );
+    if (!this.needsClarification) {
+      this.clearSpeechFallback();
+    }
   }
 
   private endUtterance(): void {
@@ -905,6 +1016,9 @@ export class BookingTimingIntentTracker {
     this.utteranceClueObserved.clear();
     this.utteranceEffectiveClueObserved.clear();
     this.utteranceFailedParts.clear();
+    this.speechTurnSeq = 0;
+    this.speechInProgress = false;
+    this.clearSpeechFallback();
     this.endUtterance();
   }
 
@@ -912,7 +1026,8 @@ export class BookingTimingIntentTracker {
     return (
       call.name === "prepare_booking" &&
       call.args.timing.mode === "on_demand" &&
-      this.needsClarification
+      this.needsClarification &&
+      !this.canConsumeSpeechBoundaryFallback()
     );
   }
 
@@ -920,11 +1035,39 @@ export class BookingTimingIntentTracker {
     call: VoiceAgentToolCall,
     correlationRef: string,
   ): VoiceToolExecutionResult | null {
+    if (
+      call.name === "respond_to_confirmation" &&
+      (call.args.decision === "reject" || call.args.decision === "correct")
+    ) {
+      this.clearSpeechFallback();
+      return null;
+    }
+    if (
+      call.name === "prepare_booking" &&
+      call.args.timing.mode === "scheduled"
+    ) {
+      this.clearSpeechFallback();
+      return null;
+    }
+    if (
+      call.name === "prepare_booking" &&
+      call.args.timing.mode === "on_demand" &&
+      this.needsClarification &&
+      this.canConsumeSpeechBoundaryFallback()
+    ) {
+      this.clearSpeechFallback();
+      return null;
+    }
     if (!this.wouldBlockToolCall(call)) return null;
 
     if (this.modelSpokeSinceClarification) {
       this.clarificationCount += 1;
       this.modelSpokeSinceClarification = false;
+    }
+    if (this.externalSpeechBoundariesEnabled) {
+      this.speechFallbackPhase = "awaiting_audio";
+      this.speechFallbackTurnSeq = 0;
+      this.speechFallbackGeneration += 1;
     }
     const escalated =
       this.clarificationCount >= CLARIFICATION_ESCALATION_THRESHOLD;
