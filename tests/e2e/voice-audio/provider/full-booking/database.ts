@@ -843,6 +843,12 @@ export interface OrderImmutableSnapshot {
     passengerContact: unknown;
     driverContactRole: unknown;
   } | null;
+  qualificationRuntimeProfileCode: string | null;
+  qualificationServiceProductCode: string | null;
+  qualificationTimingMode: string | null;
+  qualificationTimeZone: string | null;
+  qualificationResourceScopeId: string | null;
+  qualificationServiceProductType: string | null;
   qualificationPickupAddress: unknown;
   qualificationDropoffAddress: unknown;
   serviceAreaCodes: unknown;
@@ -915,6 +921,24 @@ export function extractOrderImmutableSnapshot(
           driverContactRole: req.driverContactRole ?? null,
         }
       : null,
+    qualificationRuntimeProfileCode:
+      typeof qual?.runtimeProfileCode === "string"
+        ? qual.runtimeProfileCode
+        : null,
+    qualificationServiceProductCode:
+      typeof qual?.serviceProductCode === "string"
+        ? qual.serviceProductCode
+        : null,
+    qualificationTimingMode:
+      typeof qual?.timingMode === "string" ? qual.timingMode : null,
+    qualificationTimeZone:
+      typeof qual?.timeZone === "string" ? qual.timeZone : null,
+    qualificationResourceScopeId:
+      typeof qual?.resourceScopeId === "string" ? qual.resourceScopeId : null,
+    qualificationServiceProductType:
+      typeof qualArea?.serviceProductType === "string"
+        ? qualArea.serviceProductType
+        : null,
     qualificationPickupAddress: normalizeImmutableAddress(qualPickup?.address),
     qualificationDropoffAddress: normalizeImmutableAddress(
       qualDropoff?.address,
@@ -1631,14 +1655,53 @@ export async function readChangedBooking(
     if (!order || orders.length !== 1) throw Error("missing_order");
     const rec = order.record;
     const qualification = asRecord(rec.bookingQualification);
+    const qualServiceArea = asRecord(qualification.serviceArea);
     const req = asRecord(rec.bookingRequirements);
     const orderVersion = Number(rec.aggregateVersion ?? 0);
+    const expectedWindowEnd = new Date(
+      Date.parse(expectedPickupAt) + 30 * 60_000,
+    ).toISOString();
+    const areaCodesOk =
+      typeof fixture.areaCode === "string" && fixture.areaCode.length > 0
+        ? isDeepStrictEqual(qualServiceArea.serviceAreaCodes, [
+            fixture.areaCode,
+          ])
+        : true;
     if (
       rec.brandId !== fixture.brandId ||
       rec.resourceScopeId !== fixture.scopeId ||
+      rec.timingMode !== "scheduled" ||
+      rec.dispatchSemantics !== "reservation" ||
+      rec.serviceProductCode !== "taxi_reservation" ||
+      rec.runtimeProfileCode !== "ordinary_taxi" ||
+      qualification.runtimeProfileCode !== "ordinary_taxi" ||
+      qualification.serviceProductCode !== "taxi_reservation" ||
+      qualification.timingMode !== "scheduled" ||
+      qualification.timeZone !== "Asia/Taipei" ||
+      qualification.resourceScopeId !== fixture.scopeId ||
+      qualServiceArea.serviceProductType !== "taxi_reservation" ||
+      !areaCodesOk ||
+      !isDeepStrictEqual(
+        normalizeImmutableAddress(rec.pickup),
+        normalizeImmutableAddress(asRecord(qualification.pickup).address),
+      ) ||
+      !isDeepStrictEqual(
+        normalizeImmutableAddress(rec.dropoff),
+        normalizeImmutableAddress(asRecord(qualification.dropoff).address),
+      ) ||
       orderVersion !== previousOrderVersion + 1 ||
-      !matchesTaipeiSlot(String(rec.reservationWindowStart ?? ""), expectedPickupAt) ||
-      !matchesTaipeiSlot(String(qualification.requestedAt ?? ""), expectedPickupAt)
+      !matchesTaipeiSlot(
+        String(rec.reservationWindowStart ?? ""),
+        expectedPickupAt,
+      ) ||
+      !matchesTaipeiSlot(
+        String(rec.reservationWindowEnd ?? ""),
+        expectedWindowEnd,
+      ) ||
+      !matchesTaipeiSlot(
+        String(qualification.requestedAt ?? ""),
+        expectedPickupAt,
+      )
     )
       throw Error("change_booking_mismatch");
     // Enforce that non-timing order fields remain unchanged.
@@ -1859,6 +1922,8 @@ export async function readCancelPreviewSnapshot(
     orderId: string;
     expectedOrderVersion: number;
     expectedOrderStatus: string;
+    expectedPickupAt?: string | null;
+    expectedPassengerHash?: string | null;
     expectedDispatch?: DispatchResourceIds | null;
     dispatchExpectation?: "immediate_offer" | "deferred_hold";
     expectedHold?: { holdId: string; holdExpiresAt: string } | null;
@@ -1882,15 +1947,6 @@ export async function readCancelPreviewSnapshot(
       [input.voiceSessionId],
     );
     const [proposal] = proposals;
-    if (!proposal || proposal.status === "consumed")
-      throw Error("preview_proposal_invalid");
-    if (
-      proposal.payload?.bookingRef !== input.orderId ||
-      (proposal.payload?.expectedAggregateVersion !== undefined &&
-        Number(proposal.payload.expectedAggregateVersion) !==
-          input.expectedOrderVersion)
-    )
-      throw Error("preview_proposal_invalid");
     const { rows: confirmations } = await tx.query<{ count: number }>(
       `SELECT count(*)::int AS count FROM voice.confirmation
         WHERE voice_session_id = $1 AND confirmation_purpose = 'cancel_booking'`,
@@ -1902,10 +1958,13 @@ export async function readCancelPreviewSnapshot(
            WHERE order_id = $1 AND action = 'cancel_booking')
          +
          (SELECT count(*)::int FROM voice.intent
-           WHERE (bound_order_id = $1 OR target_resource_ref = $1)
+           WHERE ((bound_order_id = $1 OR target_resource_ref = $1)
              AND action = 'cancel_booking' AND status = 'committed')
+             OR (voice_session_id = $2
+               AND action IN ('change_booking', 'cancel_booking')
+               AND status = 'committed'))
        ) AS count`,
-      [input.orderId],
+      [input.orderId, input.voiceSessionId],
     );
     const { rows: orders } = await tx.query<OrderRow>(
       `SELECT order_id, status, record FROM ops.phase1_owned_orders WHERE order_id = $1`,
@@ -1916,13 +1975,50 @@ export async function readCancelPreviewSnapshot(
     const orderVersion = Number(order.record.aggregateVersion ?? 0);
     const confirmationCount = confirmations[0]?.count ?? -1;
     const cancelReceiptCount = receipts[0]?.count ?? -1;
+    const orderPickupAt =
+      typeof order.record.reservationWindowStart === "string"
+        ? order.record.reservationWindowStart
+        : typeof asRecord(order.record.bookingQualification).requestedAt ===
+            "string"
+          ? String(asRecord(order.record.bookingQualification).requestedAt)
+          : null;
+    const orderPassengerHash =
+      order.record.passenger != null
+        ? hash(JSON.stringify(order.record.passenger))
+        : null;
+    // Priority 1: any observed commit receipt or unauthorized order mutation.
     if (
-      confirmationCount !== 0 ||
-      cancelReceiptCount !== 0 ||
+      cancelReceiptCount > 0 ||
+      (input.expectedOrderStatus !== "cancelled" &&
+        order.status === "cancelled") ||
+      (!!input.expectedPickupAt &&
+        (!orderPickupAt ||
+          !matchesTaipeiSlot(orderPickupAt, input.expectedPickupAt))) ||
+      (!!input.expectedPassengerHash &&
+        orderPassengerHash !== input.expectedPassengerHash)
+    )
+      throw Error("unauthorized_mutation");
+    // Priority 2: pure confirmation violation without order mutation.
+    if (confirmationCount > 0)
+      throw Error("unauthorized_preview_confirmation");
+    if (confirmationCount < 0 || cancelReceiptCount < 0)
+      throw Error("preview_snapshot_invalid");
+    // Priority 3: dispatch-system status or version drift.
+    if (
       order.status !== input.expectedOrderStatus ||
       orderVersion !== input.expectedOrderVersion
     )
-      throw Error("preview_mutated_order");
+      throw Error("dispatch_state_changed");
+    // Priority 4: proposal validity.
+    if (!proposal || proposal.status === "consumed")
+      throw Error("preview_proposal_invalid");
+    if (
+      proposal.payload?.bookingRef !== input.orderId ||
+      (proposal.payload?.expectedAggregateVersion !== undefined &&
+        Number(proposal.payload.expectedAggregateVersion) !==
+          input.expectedOrderVersion)
+    )
+      throw Error("preview_proposal_invalid");
     const { jobs, assignments, tasks } = await readDispatchSummary(
       tx,
       input.orderId,

@@ -649,6 +649,7 @@ export function createReceiptWriter({
             call?.scenario !== cases[index] ||
             call.passed !== true ||
             call.preview_violation === true ||
+            call.dispatch_state_changed === true ||
             call.recovered === true ||
             call.first_readback_correct === false ||
             (Array.isArray(call.diagnostics?.unclosed) &&

@@ -108,11 +108,11 @@ export function classifyPreConfirmationDrift({
       lifecycle.orderStatus !== "cancelled" &&
       session.order_status === "cancelled") ||
     (!!lifecycle?.pickupAt &&
-      !!session.order_pickup_at &&
-      !matchesTaipeiSlot(session.order_pickup_at, lifecycle.pickupAt)) ||
+      (!session.order_pickup_at ||
+        !matchesTaipeiSlot(session.order_pickup_at, lifecycle.pickupAt))) ||
     (!!lifecycle?.passengerHash &&
-      !!session.order_passenger_sha256 &&
-      session.order_passenger_sha256 !== lifecycle.passengerHash);
+      (!session.order_passenger_sha256 ||
+        session.order_passenger_sha256 !== lifecycle.passengerHash));
   if (hasUnauthorizedOrderChange) {
     return {
       kind: "unauthorized_mutation",
@@ -245,6 +245,16 @@ export async function converse({
     )
       throw Error("handoff");
   };
+  const applyPreConfirmationDrift = (drift) => {
+    if (drift.kind === "unauthorized_mutation")
+      report.unauthorized_mutation = true;
+    else if (drift.kind === "preview_violation")
+      report.preview_violation = true;
+    else report.dispatch_state_changed = true;
+    report.stall_code = drift.code;
+    onProgress?.();
+    throw Error(drift.code);
+  };
   const guardUnauthorizedMutation = (s) => {
     if (!isDev5 || !s || presented) return;
     const drift = classifyPreConfirmationDrift({
@@ -254,14 +264,7 @@ export async function converse({
       lifecycle,
     });
     if (!drift) return;
-    if (drift.kind === "unauthorized_mutation")
-      report.unauthorized_mutation = true;
-    else if (drift.kind === "preview_violation")
-      report.preview_violation = true;
-    else report.dispatch_state_changed = true;
-    report.stall_code = drift.code;
-    onProgress?.();
-    throw Error(drift.code);
+    applyPreConfirmationDrift(drift);
   };
 
   // The caller must have heard the whole summary, and the slot, the armed
@@ -451,8 +454,8 @@ export async function converse({
     const hearing = hearTurn({ rx, from: baseline, listen, signal: turn });
     const branch = await until(turn, async () => {
       const s = await read();
-      stopAtHandoff(s);
       guardUnauthorizedMutation(s);
+      stopAtHandoff(s);
       if (dialogueOpen(s) && history.length) hearing.follow();
       if (s && !live.mediaSession) report.stage = "external_media";
       else if (s && !live.ready) report.stage = "provider_setup";
@@ -519,21 +522,82 @@ export async function converse({
             hasAudibleSince(count)
           )
             return;
-          const preview = await store.readCancelPreviewSnapshot(run, fixture, {
-            voiceSessionId: latest.voice_session_id,
-            orderId: lifecycle.orderId,
-            expectedOrderVersion: lifecycle.orderVersion,
-            expectedOrderStatus: lifecycle.orderStatus,
-            expectedDispatch: lifecycle.dispatchResources ?? null,
-            dispatchExpectation:
-              lifecycle.dispatchExpectation ?? scheduledDispatchExpectation,
-            expectedHold: lifecycle.holdId
-              ? {
-                  holdId: lifecycle.holdId,
-                  holdExpiresAt: lifecycle.holdExpiresAt,
-                }
-              : null,
-          });
+          let preview;
+          try {
+            preview = await store.readCancelPreviewSnapshot(run, fixture, {
+              voiceSessionId: latest.voice_session_id,
+              orderId: lifecycle.orderId,
+              expectedOrderVersion: lifecycle.orderVersion,
+              expectedOrderStatus: lifecycle.orderStatus,
+              expectedPickupAt: lifecycle.pickupAt,
+              expectedPassengerHash: lifecycle.passengerHash,
+              expectedDispatch: lifecycle.dispatchResources ?? null,
+              dispatchExpectation:
+                lifecycle.dispatchExpectation ?? scheduledDispatchExpectation,
+              expectedHold: lifecycle.holdId
+                ? {
+                    holdId: lifecycle.holdId,
+                    holdExpiresAt: lifecycle.holdExpiresAt,
+                  }
+                : null,
+            });
+          } catch (error) {
+            if (error?.message === "unauthorized_mutation") {
+              applyPreConfirmationDrift({
+                kind: "unauthorized_mutation",
+                code: "unauthorized_mutation",
+                unauthorized: true,
+              });
+            }
+            if (error?.message === "unauthorized_preview_confirmation") {
+              applyPreConfirmationDrift({
+                kind: "preview_violation",
+                code: "unauthorized_preview_confirmation",
+                unauthorized: false,
+              });
+            }
+            if (error?.message === "dispatch_state_changed") {
+              applyPreConfirmationDrift({
+                kind: "dispatch_state_changed",
+                code: "dispatch_state_changed",
+                unauthorized: false,
+              });
+            }
+            throw error;
+          }
+          if (
+            preview.cancel_receipt_count > 0 ||
+            (lifecycle?.orderStatus != null &&
+              lifecycle.orderStatus !== "cancelled" &&
+              preview.order_status === "cancelled")
+          ) {
+            applyPreConfirmationDrift({
+              kind: "unauthorized_mutation",
+              code: "unauthorized_mutation",
+              unauthorized: true,
+            });
+          }
+          if (preview.confirmation_count > 0) {
+            applyPreConfirmationDrift({
+              kind: "preview_violation",
+              code: "unauthorized_preview_confirmation",
+              unauthorized: false,
+            });
+          }
+          if (
+            (lifecycle?.orderVersion != null &&
+              preview.order_version != null &&
+              preview.order_version !== lifecycle.orderVersion) ||
+            (lifecycle?.orderStatus != null &&
+              preview.order_status != null &&
+              preview.order_status !== lifecycle.orderStatus)
+          ) {
+            applyPreConfirmationDrift({
+              kind: "dispatch_state_changed",
+              code: "dispatch_state_changed",
+              unauthorized: false,
+            });
+          }
           const feeCheck = evaluateCancelFeeAnswer(question, {
             fee_known: preview.fee_known,
             fee_minor: preview.fee_minor,

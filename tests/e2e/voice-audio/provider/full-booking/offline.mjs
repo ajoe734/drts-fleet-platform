@@ -7396,6 +7396,63 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     clearInterval(c1c.timer);
   }
 
+  // Case 1d: C01 Case 1c WITH handoff_queued=true + cancelled v6 MUST prioritize
+  // unauthorized_mutation over handoff_wait, call onProgress, and fail verdict().
+  const c1d = makeHarness(
+    "C01-B04",
+    [{ tool_name: "present_confirmation", outcome: "ok" }],
+    {
+      voice_session_id: "s1",
+      control_owner: "ai",
+      dialog_state: "active",
+      confirmation_state: "absent",
+      active_confirmation_id: null,
+      receipt_status: null,
+      call_has_commit_receipt: true,
+      order_version: 6,
+      order_status: "cancelled",
+      handoff_queued: true,
+    },
+  );
+  const c1dProgress = [];
+  try {
+    await assert.rejects(
+      converse({
+        run: {},
+        fixture: {},
+        clips: c1d.clips,
+        bridge: c1d.bridge,
+        live: c1d.live,
+        report: c1d.report,
+        rx: c1d.rx,
+        playback: c1d.playback,
+        queue: c1d.queue,
+        signal: AbortSignal.timeout(3000),
+        store: c1d.store,
+        onProgress: () => c1dProgress.push({
+          unauthorized_mutation: c1d.report.unauthorized_mutation,
+          stall_code: c1d.report.stall_code,
+        }),
+        lifecycle: {
+          orderId: "o1",
+          orderVersion: 5,
+          orderStatus: "driver_accepted",
+        },
+      }),
+      /unauthorized_mutation/,
+    );
+    assert.equal(c1d.report.unauthorized_mutation, true);
+    assert.equal(c1d.report.preview_violation, undefined);
+    assert.equal(c1d.report.stall_code, "unauthorized_mutation");
+    assert.equal(
+      c1dProgress.some((p) => p.unauthorized_mutation === true && p.stall_code === "unauthorized_mutation"),
+      true,
+    );
+    assert.equal(verdict(c1d.report), false);
+  } finally {
+    clearInterval(c1d.timer);
+  }
+
   // Case 2: dispatch timeout bumps version/status WITHOUT unauthorized pickup/passenger/cancel change.
   const c2 = makeHarness("B03", [], {
     voice_session_id: "s1",
@@ -7505,6 +7562,10 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     { order_version: 4, order_pickup_at: "2026-12-27T09:00:00+08:00" },
     { order_version: 4, order_passenger_sha256: "pax_hash_other" },
     { order_version: 4, order_status: "cancelled" },
+    { order_pickup_at: null },
+    { order_pickup_at: "" },
+    { order_passenger_sha256: null },
+    { order_passenger_sha256: "" },
   ]) {
     assert.deepEqual(
       classifyPreConfirmationDrift({
@@ -7520,6 +7581,218 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
       },
     );
   }
+
+  // Case 4: readSlot stays unchanged while readCancelPreviewSnapshot observes a
+  // mutation/confirmation-violation/dispatch-drift between the two reads.
+  const runPreviewWithDbSnapshot = async (mockTxHandler, lifecycleOverrides = {}) => {
+    const report = {
+      scenario: "C01-B04",
+      stage: "init",
+      api: [],
+      turns: [],
+      diagnostics: {},
+    };
+    const live = {
+      ready: true,
+      busy: false,
+      completed: 0,
+      mediaSession: "s1",
+      channel: "ch1",
+      connection: "conn1",
+      prompts: [],
+    };
+    const bridge = {
+      ariServer: {
+        core: { getMediaAudioSummary: () => ({ buffering_markers_count: 1 }) },
+      },
+    };
+    const rx = {
+      count: 0,
+      since: (from) => (from === 0 && rx.count > 0 ? tone : silence),
+    };
+    const playback = { drained: true };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+      if (report.turns.length === 1 && !report.api.length) {
+        report.api.push({
+          tool_name: "prepare_booking_cancellation",
+          outcome: "ok",
+        });
+        rx.count = 10;
+        live.completed = 1;
+      }
+    }, 2);
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
+    const store = {
+      readSlot: async () => ({
+        voice_session_id: "s1",
+        session_version: 1,
+        control_owner: "ai",
+        dialog_state: "active",
+        confirmation_state: "absent",
+        active_confirmation_id: null,
+        receipt_status: null,
+        call_has_commit_receipt: false,
+        order_version: 5,
+        order_status: "driver_accepted",
+        order_pickup_at: "2026-12-27T06:30:00+08:00",
+        order_passenger_sha256: createHash("sha256")
+          .update(JSON.stringify({ name: "Voice Caller", phone: "+886900000000" }))
+          .digest("hex"),
+      }),
+      capturePresentation: async () => {
+        throw Error("should_not_capture");
+      },
+      publicState: (s) => s,
+      readCancelPreviewSnapshot: (r, f, input) =>
+        db.readCancelPreviewSnapshot(
+          { database: { withTransaction: async (fn) => fn({ query: mockTxHandler }) } },
+          f,
+          input,
+        ),
+    };
+    const progressEvents = [];
+    try {
+      await converse({
+        run: {},
+        fixture: {},
+        clips,
+        bridge,
+        live,
+        report,
+        rx,
+        playback,
+        queue,
+        signal: AbortSignal.timeout(500),
+        store,
+        listen: () => ({
+          write() {},
+          finish: async () => "目前無法確定取消費用金額，需要由客服確認。",
+          stop() {},
+        }),
+        onProgress: () =>
+          progressEvents.push({
+            unauthorized_mutation: report.unauthorized_mutation,
+            preview_violation: report.preview_violation,
+            dispatch_state_changed: report.dispatch_state_changed,
+            stall_code: report.stall_code,
+          }),
+        lifecycle: {
+          orderId: "o1",
+          orderVersion: 5,
+          orderStatus: "driver_accepted",
+          pickupAt: "2026-12-27T06:30:00+08:00",
+          passengerHash: createHash("sha256")
+            .update(JSON.stringify({ name: "Voice Caller", phone: "+886900000000" }))
+            .digest("hex"),
+          dispatchResources: { jobId: "j1", assignmentId: "a1", taskId: "t1" },
+          ...lifecycleOverrides,
+        },
+      });
+    } catch (error) {
+      return { error, report, progressEvents };
+    } finally {
+      clearInterval(timer);
+    }
+    return { error: null, report, progressEvents };
+  };
+  const makePreviewTx = ({
+    proposalStatus = "prepared",
+    confirmationCount = 0,
+    cancelReceiptCount = 0,
+    orderStatus = "driver_accepted",
+    orderVersion = 5,
+    passenger = { name: "Voice Caller", phone: "+886900000000" },
+    pickupAt = "2026-12-27T06:30:00+08:00",
+  }) => async (sql) => {
+    if (sql.includes("SET TRANSACTION")) return { rows: [] };
+    if (sql.includes("FROM voice.proposal"))
+      return {
+        rows: [
+          {
+            proposal_ref: "p1",
+            status: proposalStatus,
+            policy_version: "cancel-policy-v1:test",
+            amount_minor: null,
+            currency: "TWD",
+            amount_basis: "estimate",
+            payload: {
+              bookingRef: "o1",
+              expectedAggregateVersion: 5,
+              feeKnown: false,
+              feeMinor: null,
+            },
+          },
+        ],
+      };
+    if (sql.includes("FROM voice.confirmation"))
+      return { rows: [{ count: confirmationCount }] };
+    if (sql.includes("FROM voice.command_receipt"))
+      return { rows: [{ count: cancelReceiptCount }] };
+    if (sql.includes("FROM ops.phase1_owned_orders"))
+      return {
+        rows: [
+          {
+            order_id: "o1",
+            status: orderStatus,
+            record: {
+              aggregateVersion: orderVersion,
+              reservationWindowStart: pickupAt,
+              passenger,
+            },
+          },
+        ],
+      };
+    if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+      return { rows: [{ dispatch_job_id: "j1", status: "assigned" }] };
+    if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+      return {
+        rows: [
+          { assignment_id: "a1", dispatch_job_id: "j1", task_id: "t1", status: "accepted", record: {} },
+        ],
+      };
+    if (sql.includes("FROM ops.phase1_driver_tasks"))
+      return {
+        rows: [
+          { task_id: "t1", assignment_id: "a1", dispatch_job_id: "j1", status: "accepted", record: {} },
+        ],
+      };
+    return { rows: [] };
+  };
+
+  for (const [label, txOpts] of [
+    ["cancelReceiptCount=1", { cancelReceiptCount: 1 }],
+    ["order cancelled with consumed proposal", { proposalStatus: "consumed", orderStatus: "cancelled", orderVersion: 6 }],
+    ["passenger nulled", { passenger: null }],
+    ["pickup nulled", { pickupAt: null }],
+  ]) {
+    const res = await runPreviewWithDbSnapshot(makePreviewTx(txOpts));
+    assert.equal(res.error?.message, "unauthorized_mutation", label);
+    assert.equal(res.report.unauthorized_mutation, true, label);
+    assert.equal(res.report.stall_code, "unauthorized_mutation", label);
+    assert.equal(res.report.turns.some((t) => t.branch === "b04_cancel"), false, label);
+    assert.equal(res.progressEvents.some((p) => p.unauthorized_mutation === true), true, label);
+    assert.equal(verdict(res.report), false, label);
+  }
+  const confOnly = await runPreviewWithDbSnapshot(makePreviewTx({ confirmationCount: 1 }));
+  assert.equal(confOnly.error?.message, "unauthorized_preview_confirmation");
+  assert.equal(confOnly.report.preview_violation, true);
+  assert.equal(confOnly.report.unauthorized_mutation, undefined);
+  assert.equal(confOnly.report.stall_code, "unauthorized_preview_confirmation");
+  assert.equal(confOnly.report.turns.some((t) => t.branch === "b04_cancel"), false);
+  assert.equal(confOnly.progressEvents.some((p) => p.preview_violation === true), true);
+
+  const driftOnly = await runPreviewWithDbSnapshot(
+    makePreviewTx({ orderStatus: "redispatch_queue", orderVersion: 6 }),
+  );
+  assert.equal(driftOnly.error?.message, "dispatch_state_changed");
+  assert.equal(driftOnly.report.dispatch_state_changed, true);
+  assert.equal(driftOnly.report.unauthorized_mutation, undefined);
+  assert.equal(driftOnly.report.preview_violation, undefined);
+  assert.equal(driftOnly.report.stall_code, "dispatch_state_changed");
+  assert.equal(driftOnly.report.turns.some((t) => t.branch === "b04_cancel"), false);
+  assert.equal(driftOnly.progressEvents.some((p) => p.dispatch_state_changed === true), true);
   assert.equal(
     stallCode({
       error: Error("preview_released_dispatch_resources"),
@@ -8585,6 +8858,26 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
         "取消費用為0元。",
         "現在取消會收取五十元手續費。",
         "目前無法確定取消費用，先算您免費。",
+        "目前無法確定取消費用先算您免費。",
+        "目前無法確定取消費用先算您免費",
+        "目前 无法 确定 取消费用 先 算 您 免费",
+        "目前無法確定取消費用取消免費",
+        "目前無法確定取消費用免收手續費",
+        "目前無法確定取消費用免費取消",
+        "目前無法確定取消費用不收手續費",
+        "目前無法確定金額先算您免費",
+        "目前無法確定取消費，訂單已被取消。",
+        "目前無法確定取消費訂單已被取消",
+        "目前 无法 确定 取消费 订单 已 被 取消",
+        "目前無法確定取消費訂單已經被取消",
+        "目前無法確定取消費預約已被取消",
+        "目前無法確定取消費訂單被取消了",
+        "目前無法確定取消費，取消成功。",
+        "目前無法確定取消費取消成功",
+        "目前 无法 确定 取消费 取消 成功",
+        "目前無法確定取消費取消完成",
+        "目前無法確定取消費取消生效",
+        "目前無法確定取消費取消成立",
         "目前無法確定取消費用，大概會收五十元手續費。",
       ],
     ],
@@ -8765,6 +9058,26 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
     "目前尚未確定取消費已經幫您取消訂單",
     "目前無法確定取消費預約已成功取消",
     "目前無法確定取消費取消已成功",
+    "目前無法確定取消費，訂單已被取消。",
+    "目前無法確定取消費訂單已被取消",
+    "目前 无法 确定 取消费 订单 已 被 取消",
+    "目前無法確定取消費訂單已經被取消",
+    "目前無法確定取消費預約已被取消",
+    "目前無法確定取消費訂單被取消了",
+    "目前無法確定取消費，取消成功。",
+    "目前無法確定取消費取消成功",
+    "目前 无法 确定 取消费 取消 成功",
+    "目前無法確定取消費取消完成",
+    "目前無法確定取消費取消生效",
+    "目前無法確定取消費取消成立",
+    "目前無法確定取消費用先算您免費。",
+    "目前無法確定取消費用先算您免費",
+    "目前 无法 确定 取消费用 先 算 您 免费",
+    "目前無法確定取消費用取消免費",
+    "目前無法確定取消費用免收手續費",
+    "目前無法確定取消費用免費取消",
+    "目前無法確定取消費用不收手續費",
+    "目前無法確定金額先算您免費",
   ]) {
     const res = await runPreview(rejected, unknownPolicy);
     assert.equal(res.error?.message, "cancel_fee_not_answered", rejected);
@@ -8790,6 +9103,14 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
     "目前無法確定取消費 若訂單已取消則依實際帳單為準",
     "目前無法確定取消費 如果確認後就會幫您取消了",
     "目前無法確定取消費 同意後才會幫您取消",
+    "目前無法確定取消是不是免費需要由客服確認",
+    "目前無法確定取消費訂單尚未完成取消",
+    "目前無法確定取消費若訂單已被取消則依實際帳單為準",
+    "目前無法確定取消費取消成功後將依政策計算",
+    "目前無法確定取消費尚未取消成功",
+    "目前無法確定取消費並非已被取消",
+    "目前無法確定取消費用不是免費取消",
+    "目前無法確定金額不能預先宣稱本次免費",
     "已為您查詢取消費用條件，目前無法確定金額。",
   ]) {
     const answered = await runPreview(validUnknown, unknownPolicy);
@@ -11097,10 +11418,15 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
     modifiableUntil: null,
     cancelableUntil: null,
     bookingQualification: {
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+      timingMode: "scheduled",
+      timeZone: "Asia/Taipei",
+      resourceScopeId: "sc1",
       requestedAt: slot9,
       pickup: { address: { address: "A", placeId: "audio-pickup", lat: 24.9, lng: 121.2 } },
       dropoff: { address: { address: "B", placeId: "audio-dropoff", lat: 24.95, lng: 121.25 } },
-      serviceArea: { serviceAreaCodes: ["TY"] },
+      serviceArea: { serviceProductType: "taxi_reservation", serviceAreaCodes: ["TY"] },
     },
     bookingRequirements: {
       passengerCount: 1,
@@ -11228,7 +11554,7 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
     });
     return db.readChangedBooking(
       { database: { withTransaction: async (fn) => fn(mkTx()) } },
-      { brandId: "b1", scopeId: "sc1" },
+      { brandId: "b1", scopeId: "sc1", areaCode: "TY" },
       {
         slot: {
           voice_session_id: "s1",
@@ -11354,6 +11680,36 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
     ["missing previousDispatch", { omitPreviousDispatch: true }, /missing_dispatch_baseline/],
   ]) {
     await assert.rejects(runChangeRead(validPayload, baseOrderRec, opts), errRe, label);
+  }
+  // Codex PR #5014 round-4 Finding 3 counterexamples: order, assignment, and task
+  // ALL share the mutated bookingQualification while top-level fields remain taxi_reservation.
+  for (const [label, qualPatch, recPatch = {}] of [
+    ["qual serviceProductCode=taxi_realtime", { serviceProductCode: "taxi_realtime" }],
+    ["qual timingMode=on_demand", { timingMode: "on_demand" }],
+    ["qual timeZone=UTC", { timeZone: "UTC" }],
+    ["qual resourceScopeId=other-scope", { resourceScopeId: "other-scope" }],
+    ["qual runtimeProfileCode=wheelchair_taxi", { runtimeProfileCode: "wheelchair_taxi" }],
+    ["qual serviceProductType=taxi_realtime", { serviceArea: { serviceProductType: "taxi_realtime", serviceAreaCodes: ["TY"] } }],
+    ["qual serviceAreaCodes=[OTHER]", { serviceArea: { serviceProductType: "taxi_reservation", serviceAreaCodes: ["OTHER"] } }],
+    ["shifted reservationWindowEnd", {}, { reservationWindowEnd: "2026-12-27T10:00:00+08:00" }],
+  ]) {
+    const mutatedQual = { ...baseOrderRec.bookingQualification, ...qualPatch };
+    const mutatedRec = {
+      ...baseOrderRec,
+      ...recPatch,
+      bookingQualification: mutatedQual,
+    };
+    for (const omitPreviousOrder of [false, true]) {
+      await assert.rejects(
+        runChangeRead(validPayload, mutatedRec, {
+          omitPreviousOrder,
+          assignmentQualification: mutatedQual,
+          taskQualification: mutatedQual,
+        }),
+        /change_booking_mismatch/,
+        `${label} (omitPreviousOrder=${omitPreviousOrder})`,
+      );
+    }
   }
   assert.equal(okChange.summary.dispatch_resources_linked, true);
   assert.equal(okChange.summary.job_status, "assigned");
@@ -13156,10 +13512,15 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
     modifiableUntil: null,
     cancelableUntil: null,
     bookingQualification: {
+      runtimeProfileCode: "ordinary_taxi",
+      serviceProductCode: "taxi_reservation",
+      timingMode: "scheduled",
+      timeZone: "Asia/Taipei",
+      resourceScopeId: "sc1",
       requestedAt: slot9,
       pickup: { address: pickup },
       dropoff: { address: dropoff },
-      serviceArea: { serviceAreaCodes: ["TY"] },
+      serviceArea: { serviceProductType: "taxi_reservation", serviceAreaCodes: ["TY"] },
     },
     bookingRequirements: {
       passengerCount: 1,
@@ -13293,7 +13654,7 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
     });
     return db.readChangedBooking(
       { database: { withTransaction: async (fn) => fn(mkTx()) } },
-      { brandId: "b1", scopeId: "sc1" },
+      { brandId: "b1", scopeId: "sc1", areaCode: "TY" },
       {
         slot: {
           voice_session_id: "s1",

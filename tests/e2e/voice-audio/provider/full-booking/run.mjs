@@ -329,7 +329,8 @@ async function main() {
         call.passed &&
         call.recovered !== true &&
         call.unauthorized_mutation !== true &&
-        call.preview_violation !== true,
+        call.preview_violation !== true &&
+        call.dispatch_state_changed !== true,
     );
   setStage("finished");
 }
