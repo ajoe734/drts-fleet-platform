@@ -827,6 +827,7 @@ test("a C10 order cannot come from the luggage question", async () => {
   for (const decision of ["confirm", "reject", "correct"]) {
     const d = askedC10();
     d.event("confirmation_decided", 20, { ...c10Readback, decision });
+    d.observer.end();
     const result = await d.done;
     assert.equal(result.reason, "stale_generation", decision);
     assert.deepEqual(
@@ -875,13 +876,14 @@ test("a C10 offer that changed after the question needs a new readback", async (
       ...changed,
     };
     d.event("proposal_presented", 20, next);
-    const result = await d.done;
     // Neither the old offer nor the new one can be accepted "like before".
     for (const [at, readback] of [
       [21, answered],
       [22, next],
     ])
       d.audio(at, "utt_c10_02", readback);
+    d.observer.end();
+    const result = await d.done;
     assert.equal(result.reason, "stale_generation");
     assert.equal(d.sent.length, 1, JSON.stringify(changed));
     d.closed();

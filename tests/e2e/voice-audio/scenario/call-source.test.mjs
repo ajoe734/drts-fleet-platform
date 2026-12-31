@@ -788,10 +788,11 @@ test("VA-C10 stops when the luggage question is taken for a confirmation", async
   await lookUpLuggage(h);
   h.step(10_000);
   await h.decide("p1", "confirm", committed("p1"));
+  await h.heard("utt_c10_02");
+  h.uaFrame("ended", { status: 200 });
   const { execution, verification } = await h.done;
   assert.equal(execution.reason, "stale_generation");
   assert.equal(verification.passed, false);
-  await h.heard("utt_c10_02");
   assert.equal(h.ua.played.length, 1);
 });
 
@@ -799,9 +800,10 @@ test("VA-C10 does not reply to an offer that changed after the question", async 
   const h = await askedC10();
   await lookUpLuggage(h);
   await h.readback("p2", 2);
+  await h.heard("utt_c10_02");
+  h.uaFrame("ended", { status: 200 });
   const result = await h.done;
   assert.equal(result.reason, "stale_generation");
-  await h.heard("utt_c10_02");
   assert.equal(h.ua.played.length, 1);
 });
 
