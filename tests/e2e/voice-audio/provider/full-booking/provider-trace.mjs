@@ -706,6 +706,24 @@ export const lettersOf = (text) =>
   text
     .replace(/[^\p{L}\p{N}]/gu, "")
     .replace(/./gu, (char) => traditional[char] ?? char);
+export function editDistance(from, to) {
+  const [a, b] = [[...from], [...to]];
+  let row = b.map((_, i) => i + 1);
+  for (const [i, char] of a.entries()) {
+    let [left, diagonal] = [i + 1, i];
+    row = row.map((above, j) => {
+      const cost = Math.min(
+        left + 1,
+        above + 1,
+        diagonal + (char === b[j] ? 0 : 1),
+      );
+      diagonal = above;
+      left = cost;
+      return cost;
+    });
+  }
+  return row.at(-1) ?? a.length;
+}
 export function transcriptShape(text) {
   const tags = text.match(tag)?.length ?? 0;
   const rest = text.replace(tag, "");

@@ -10,10 +10,12 @@ import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
 import {
+  cpSync,
   existsSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -93,6 +95,7 @@ import {
 import {
   resolveObservedUsageMicros,
   sanitizeCallSnapshot,
+  sanitizeCallerSummary,
 } from "./supervise.mjs";
 import {
   DEV4_ARCHIVED_LAST_RUN,
@@ -130,6 +133,7 @@ import {
 } from "./media.mjs";
 import {
   encodeWavPcm16,
+  packetizeUlaw20ms,
   ulawToPcm16Le,
 } from "../../sip-to-llm-sim/audio-synth.mjs";
 import output from "../../../../../apps/voice-media-worker/src/server/native-booking-output.ts";
@@ -138,8 +142,10 @@ import eligibility from "../../../../../apps/api/src/modules/vehicle-eligibility
 import wire from "../../../../../apps/api/src/common/snake-case.interceptor.ts";
 import { heartbeatMs, startDriverApp } from "./driver-app.mjs";
 import {
+  DEFAULT_FIXED_CLIPS_DIR,
   checkClips,
   intelligible,
+  loadFixedClips,
   synthesizeConfirmAlternates,
   spokenReviewPhone,
   startListening,
@@ -2618,23 +2624,58 @@ function clearCaller() {
 }
 const everything = { A: Object.keys(phrases) };
 
-test("each voice says its own sentences, and answers are checked as the worker cuts them", async () => {
+test("each voice says its own sentences, Voice A decisive answers use fixed clips only, and answers are checked as the worker cuts them", async () => {
   const caller = clearCaller();
   const heard = [];
   const summary = {};
-  const { hear } = caller;
+  const fixed = loadFixedClips(DEFAULT_FIXED_CLIPS_DIR);
+  const fixedMainTextByPcmSha = new Map(
+    [...fixed.clips.entries()]
+      .filter(([branch]) =>
+        branchPlaybackStates[branch].includes(
+          WORKER_PLAYBACK_STATES.MAIN_DIALOGUE,
+        ),
+      )
+      .map(([branch, { bytes }]) => [
+        createHash("sha256")
+          .update(ulawToPcm16Le(Buffer.concat(packetizeUlaw20ms(bytes))))
+          .digest("hex"),
+        phrases[branch],
+      ]),
+  );
+  const { hear, cut } = caller;
+  let currentText = null;
+  caller.say = async ({ text, speaker, edges, speed }) => {
+    currentText = text;
+    caller.asked.push([text, speaker, edges, speed]);
+    return Buffer.alloc(321, 9 + caller.asked.length).toString("base64");
+  };
+  caller.cut = async (frames, text) => {
+    currentText = text;
+    return cut(frames, text);
+  };
   caller.hear = async (request) => {
     heard.push(request);
-    return hear();
+    const pcmSha = createHash("sha256")
+      .update(Buffer.from(request.pcm, "base64"))
+      .digest("hex");
+    const text =
+      request.rate === 8000 && fixedMainTextByPcmSha.has(pcmSha)
+        ? fixedMainTextByPcmSha.get(pcmSha)
+        : currentText;
+    return both(text);
   };
   const plan = { ...everything, B: ["confirm", "reject"] };
   const clips = await checkClips(summary, plan, caller);
   const sentences = Object.entries(plan).flatMap(([voice, branches]) =>
     branches.map((branch) => [voice, branch]),
   );
+  const liveSentences = sentences.filter(
+    ([voice, branch]) => !(voice === "A" && decisiveAnswers.includes(branch)),
+  );
   assert.deepEqual(
     caller.asked,
-    sentences.map(([voice, branch]) => [
+    liveSentences.map(([voice, branch]) => [
       phrases[branch],
       callerVoices[voice],
       branchPlaybackStates[branch].includes(
@@ -2643,20 +2684,32 @@ test("each voice says its own sentences, and answers are checked as the worker c
       decisiveAnswers.includes(branch) ? 1 : 0.8,
     ]),
   );
-  let cut = 0;
+  let cutIdx = 0;
+  let liveIdx = 0;
   let heardIdx = 0;
-  for (const [i, [voice, branch]] of sentences.entries()) {
-    const { frames, sentSha256 } = clips[voice].get(branch);
-    // The padded PCMU frames that go on the wire, and no others.
+  for (const [voice, branch] of sentences) {
+    const { frames, sentSha256, wireSha256 } = clips[voice].get(branch);
     const wire = Buffer.concat(frames);
-    assert.deepEqual(
-      wire,
-      Buffer.concat([Buffer.alloc(321, 10 + i), Buffer.alloc(159, 255)]),
+    if (voice === "A" && decisiveAnswers.includes(branch)) {
+      const expectedWire = Buffer.concat(
+        packetizeUlaw20ms(fixed.clips.get(branch).bytes),
+      );
+      assert.deepEqual(wire, expectedWire);
+    } else {
+      assert.deepEqual(
+        wire,
+        Buffer.concat([Buffer.alloc(321, 10 + liveIdx), Buffer.alloc(159, 255)]),
+      );
+      liveIdx++;
+    }
+    assert.equal(
+      wireSha256,
+      createHash("sha256").update(wire).digest("hex"),
     );
     const states = branchPlaybackStates[branch];
     if (states.includes(WORKER_PLAYBACK_STATES.AWAITING_ANSWER)) {
-      assert.deepEqual(caller.cuts[cut++], [wire, phrases[branch]]);
-      const sent = Buffer.from("cut " + cut);
+      assert.deepEqual(caller.cuts[cutIdx++], [wire, phrases[branch]]);
+      const sent = Buffer.from("cut " + cutIdx);
       const { pcm, rate } = heard[heardIdx++];
       assert.deepEqual([Buffer.from(pcm, "base64"), rate], [sent, 16000]);
       const digest = createHash("sha256").update(sent).digest("hex");
@@ -2675,55 +2728,133 @@ test("each voice says its own sentences, and answers are checked as the worker c
   assert.equal(heard.length, heardIdx);
   const { caller: receipt } = JSON.parse(formatSafeStructuredLog(summary));
   assert.deepEqual(Object.keys(receipt).sort(), [
+    "fixed_clips_manifest_sha256",
     "model_sha256",
     "recognizers",
     "synthesizer",
     "voices",
     "voices_sha256",
   ]);
-  for (const [voice, branches] of Object.entries(plan))
-    assert.deepEqual(receipt.voices[voice], {
-      speaker: callerVoices[voice],
-      checks: Object.fromEntries(branches.map((name) => [name, true])),
-      takes: Object.fromEntries(branches.map((name) => [name, 1])),
-    });
+  assert.equal(receipt.fixed_clips_manifest_sha256, fixed.manifestSha256);
+  for (const [voice, branches] of Object.entries(plan)) {
+    assert.equal(receipt.voices[voice].speaker, callerVoices[voice]);
+    assert.deepEqual(
+      receipt.voices[voice].checks,
+      Object.fromEntries(branches.map((name) => [name, true])),
+    );
+    assert.deepEqual(
+      receipt.voices[voice].takes,
+      Object.fromEntries(branches.map((name) => [name, 1])),
+    );
+    for (const branch of branches) {
+      assert.equal(receipt.voices[voice].diagnostics[branch].length, 1);
+      assert.equal(receipt.voices[voice].diagnostics[branch][0].take, 1);
+      assert.equal(receipt.voices[voice].diagnostics[branch][0].vosk_ed, 0);
+      assert.equal(receipt.voices[voice].diagnostics[branch][0].sense_ed, 0);
+    }
+  }
   // The image holds exactly the voice that is checked again at its start.
   const image = readFileSync(new URL("Containerfile", import.meta.url), "utf8");
   for (const digest of [receipt.model_sha256, receipt.voices_sha256])
     assert.equal(image.split(digest).length, 3);
 });
 
-test("an unclear sentence is said again, at most three times, and stops the job without its words", async () => {
+test("an unclear sentence is tried again, at most three times (re-cutting fixed clips without resynthesis), and stops the job without its words", async () => {
+  const fixed = loadFixedClips(DEFAULT_FIXED_CLIPS_DIR);
+  const liveCount = Object.keys(phrases).filter(
+    (b) => !decisiveAnswers.includes(b),
+  ).length;
+  const fixedMainTextByPcmSha = new Map(
+    [...fixed.clips.entries()]
+      .filter(([branch]) =>
+        branchPlaybackStates[branch].includes(
+          WORKER_PLAYBACK_STATES.MAIN_DIALOGUE,
+        ),
+      )
+      .map(([branch, { bytes }]) => [
+        createHash("sha256")
+          .update(ulawToPcm16Le(Buffer.concat(packetizeUlaw20ms(bytes))))
+          .digest("hex"),
+        phrases[branch],
+      ]),
+  );
   const unclear = async (branch, times, change = {}) => {
     const caller = clearCaller();
     const summary = {};
-    const { hear } = caller;
+    const { cut } = caller;
+    let activeText = null;
     let left = times;
     const result = await checkClips(summary, everything, {
       ...caller,
-      async hear() {
-        const wrong = caller.asked.at(-1)[0] === phrases[branch] && left-- > 0;
-        return wrong ? both("private@example.invalid") : hear();
+      async say(said) {
+        activeText = said.text;
+        caller.asked.push([said.text, said.speaker, said.edges, said.speed]);
+        return Buffer.alloc(321, 9 + caller.asked.length).toString("base64");
+      },
+      async cut(frames, text) {
+        activeText = text;
+        return cut(frames, text);
+      },
+      async hear(request) {
+        const pcmSha = createHash("sha256")
+          .update(Buffer.from(request.pcm, "base64"))
+          .digest("hex");
+        const text =
+          request.rate === 8000 && fixedMainTextByPcmSha.has(pcmSha)
+            ? fixedMainTextByPcmSha.get(pcmSha)
+            : activeText;
+        const wrong = text === phrases[branch] && left-- > 0;
+        return wrong ? both("private@example.invalid") : both(text);
       },
       ...change,
     }).catch(({ message }) => message);
     const { A } = JSON.parse(formatSafeStructuredLog(summary)).caller.voices;
-    return { result, summary, takes: A.takes, passed: A.checks, caller };
+    return {
+      result,
+      summary,
+      takes: A.takes,
+      passed: A.checks,
+      diagnostics: A.diagnostics,
+      caller,
+    };
   };
-  for (const branch of ["reject", "pickup"]) {
-    const { result, takes, caller } = await unclear(branch, 2);
-    assert.equal(takes[branch], 3);
-    assert.equal(caller.asked.length, Object.keys(phrases).length + 2);
-    // The take that was clear, not one before it.
-    const said = caller.asked.findLastIndex(
-      ([text]) => text === phrases[branch],
+  // Fixed decisive clip ("reject"): re-cut 3x on identical fixed bytes, 0 extra say() calls.
+  {
+    const { result, takes, caller, diagnostics } = await unclear("reject", 2);
+    assert.equal(takes.reject, 3);
+    assert.equal(caller.asked.length, liveCount);
+    assert.equal(
+      caller.asked.some(([text]) => text === phrases.reject),
+      false,
     );
-    const [frame] = result.A.get(branch).frames;
+    const expectedWire = Buffer.concat(
+      packetizeUlaw20ms(fixed.clips.get("reject").bytes),
+    );
+    assert.deepEqual(Buffer.concat(result.A.get("reject").frames), expectedWire);
+    assert.equal(diagnostics.reject.length, 3);
+    assert.ok(diagnostics.reject[0].vosk_ed > 0);
+    assert.ok(diagnostics.reject[1].vosk_ed > 0);
+    assert.equal(diagnostics.reject[2].vosk_ed, 0);
+    assert.equal(diagnostics.reject[2].sense_ed, 0);
+  }
+  // Live non-decisive clip ("pickup"): re-synthesized 3x, 3rd take selected.
+  {
+    const { result, takes, caller } = await unclear("pickup", 2);
+    assert.equal(takes.pickup, 3);
+    assert.equal(caller.asked.length, liveCount + 2);
+    const said = caller.asked.findLastIndex(
+      ([text]) => text === phrases.pickup,
+    );
+    const [frame] = result.A.get("pickup").frames;
     assert.equal(frame[0], 10 + said);
   }
-  const { result, summary, takes, passed } = await unclear("reject", 3);
+  const { result, summary, takes, passed, diagnostics } = await unclear(
+    "reject",
+    3,
+  );
   assert.equal(result, "caller_check");
   assert.equal(takes.reject, 3);
+  assert.equal(diagnostics.reject.length, 3);
   // The others are still checked, so the receipt shows all that is unclear.
   assert.deepEqual(
     passed,
@@ -2736,6 +2867,11 @@ test("an unclear sentence is said again, at most three times, and stops the job 
   const untaken = await unclear("reject", 0, { cut: async () => null });
   assert.equal(untaken.result, "caller_check");
   assert.equal(untaken.takes.confirm, 3);
+  assert.deepEqual(untaken.diagnostics.confirm, [
+    { take: 1, cut_bytes: 0, vosk_ed: null, sense_ed: null },
+    { take: 2, cut_bytes: 0, vosk_ed: null, sense_ed: null },
+    { take: 3, cut_bytes: 0, vosk_ed: null, sense_ed: null },
+  ]);
 });
 
 test("caller synthesis or recognition errors stop before any corpus is returned", async () => {
@@ -11633,28 +11769,46 @@ test("DEV-5 round-1 rework F6: state-driven speech check enforces <8s cut on awa
   }
 
   // Counterexample 2: main_dialogue clip > 8s (8160ms = 65,280 bytes ulaw) MUST NOT be
-  // falsely rejected by confirmation cutoff.
+  // falsely rejected by confirmation cutoff. Use a temp fixed-clips directory whose
+  // manifest matches the 65,280-byte synthetic b04_cancel clip.
   const longUlaw = Buffer.alloc(65_280, 0x10);
+  const longDir = mkdtempSync(join(tmpdir(), "dev5-long-fixed-"));
   let longCuts = 0;
-  const longClips = await checkClips(
-    {},
-    { A: ["b04_cancel"] },
-    {
-      playbackStatesFor: () => [WORKER_PLAYBACK_STATES.MAIN_DIALOGUE],
-      say: async () => longUlaw.toString("base64"),
-      cut: async () => {
-        longCuts += 1;
-        return null;
+  try {
+    cpSync(DEFAULT_FIXED_CLIPS_DIR, longDir, { recursive: true });
+    const manifestPath = join(longDir, "manifest.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    writeFileSync(join(longDir, "A.b04_cancel.ulaw"), longUlaw);
+    manifest.clips.b04_cancel.bytes = longUlaw.length;
+    manifest.clips.b04_cancel.sha256 = createHash("sha256")
+      .update(longUlaw)
+      .digest("hex");
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    const longClips = await checkClips(
+      {},
+      { A: ["b04_cancel"] },
+      {
+        fixedClipsDir: longDir,
+        playbackStatesFor: () => [WORKER_PLAYBACK_STATES.MAIN_DIALOGUE],
+        say: async () => {
+          throw Error("must_not_synthesize_fixed_clip");
+        },
+        cut: async () => {
+          longCuts += 1;
+          return null;
+        },
+        hear: async ({ pcm, rate }) => {
+          assert.equal(rate, 8000);
+          assert.equal(Buffer.from(pcm, "base64").length, longUlaw.length * 2);
+          return [simplified.b04_cancel, phrases.b04_cancel];
+        },
       },
-      hear: async ({ pcm, rate }) => {
-        assert.equal(rate, 8000);
-        assert.equal(Buffer.from(pcm, "base64").length, longUlaw.length * 2);
-        return [simplified.b04_cancel, phrases.b04_cancel];
-      },
-    },
-  );
-  assert.equal(longCuts, 0);
-  assert.equal(longClips.A.get("b04_cancel").sentSha256, null);
+    );
+    assert.equal(longCuts, 0);
+    assert.equal(longClips.A.get("b04_cancel").sentSha256, null);
+  } finally {
+    rmSync(longDir, { recursive: true, force: true });
+  }
 
   // Dual-state (affirm): fails if either awaiting_answer or main_dialogue fails.
   for (const failRate of [16000, 8000]) {
@@ -12079,4 +12233,402 @@ test("DEV-5 2026-12-31 ruling item 5: new DB readback fields survive sanitizeCal
   assert.equal(sanitized.c01_preview.fee_matches_order_policy, true);
   assert.equal(sanitized.cancel.fee_matches_order_policy, true);
   assert.doesNotMatch(formatSafeStructuredLog(sanitized), /\p{Script=Han}/u);
+});
+
+test("DEV-5 2026-12-31 Option 3: fixed decisive clips fail closed on tamper, mismatch, missing file, extra/missing branch, empty cut, and 1-char ASR error", async () => {
+  const makeTempClips = (mutate) => {
+    const dir = mkdtempSync(join(tmpdir(), "dev5-fixed-test-"));
+    cpSync(DEFAULT_FIXED_CLIPS_DIR, dir, { recursive: true });
+    const manifestPath = join(dir, "manifest.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    mutate(dir, manifest);
+    if (existsSync(manifestPath))
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    return dir;
+  };
+  const mustNotSay = async () => {
+    throw Error("must_not_synthesize_fixed_clip");
+  };
+
+  // 1. Committed fixed-clips/ loads cleanly and never invokes live synthesis for Voice A decisiveAnswers.
+  const fixed = loadFixedClips(DEFAULT_FIXED_CLIPS_DIR);
+  assert.deepEqual(
+    [...fixed.clips.keys()].sort(),
+    [...decisiveAnswers].sort(),
+  );
+  const fixedMainTextByPcmSha = new Map(
+    [...fixed.clips.entries()]
+      .filter(([branch]) =>
+        branchPlaybackStates[branch].includes(
+          WORKER_PLAYBACK_STATES.MAIN_DIALOGUE,
+        ),
+      )
+      .map(([branch, { bytes }]) => [
+        createHash("sha256")
+          .update(ulawToPcm16Le(Buffer.concat(packetizeUlaw20ms(bytes))))
+          .digest("hex"),
+        phrases[branch],
+      ]),
+  );
+  let activeText = null;
+  const passSummary = {};
+  const passed = await checkClips(
+    passSummary,
+    { A: [...decisiveAnswers] },
+    {
+      say: mustNotSay,
+      cut: async (frames, text) => {
+        activeText = text;
+        return Buffer.concat(frames).subarray(0, 1000);
+      },
+      hear: async ({ pcm, rate }) => {
+        const pcmSha = createHash("sha256")
+          .update(Buffer.from(pcm, "base64"))
+          .digest("hex");
+        const text =
+          rate === 8000 && fixedMainTextByPcmSha.has(pcmSha)
+            ? fixedMainTextByPcmSha.get(pcmSha)
+            : activeText;
+        return [text, text];
+      },
+    },
+  );
+  assert.equal(
+    passSummary.caller.fixed_clips_manifest_sha256,
+    fixed.manifestSha256,
+  );
+  assert.equal(passed.A.size, decisiveAnswers.length);
+
+  // 2. 1-byte tamper in .ulaw file fails closed with fixed_clip_digest_mismatch.
+  const tamperedDir = makeTempClips((dir) => {
+    const filePath = join(dir, "A.affirm.ulaw");
+    const bytes = readFileSync(filePath);
+    bytes[100] ^= 0x01;
+    writeFileSync(filePath, bytes);
+  });
+  try {
+    await assert.rejects(
+      checkClips(
+        {},
+        { A: ["affirm"] },
+        {
+          fixedClipsDir: tamperedDir,
+          say: mustNotSay,
+          cut: async (frames) => Buffer.concat(frames),
+          hear: async () => [phrases.affirm, phrases.affirm],
+        },
+      ),
+      /fixed_clip_digest_mismatch/,
+    );
+  } finally {
+    rmSync(tamperedDir, { recursive: true, force: true });
+  }
+
+  // 3. Phrase, voice, speaker, speed, edges, model_sha256, and voices_sha256 mismatches fail closed.
+  const mismatches = [
+    (_d, m) => {
+      m.clips.affirm.text = "對，不錯";
+    },
+    (_d, m) => {
+      m.clips.affirm.voice = "B";
+    },
+    (_d, m) => {
+      m.clips.affirm.speaker = 46;
+    },
+    (_d, m) => {
+      m.voice = "B";
+    },
+    (_d, m) => {
+      m.speaker = 46;
+    },
+    (_d, m) => {
+      m.clips.affirm.speed = 0.8;
+    },
+    (_d, m) => {
+      m.clips.b02_timing.edges = true;
+    },
+    (_d, m) => {
+      m.model_sha256 = "0".repeat(64);
+    },
+    (_d, m) => {
+      m.voices_sha256 = "0".repeat(64);
+    },
+  ];
+  for (const mutate of mismatches) {
+    const dir = makeTempClips(mutate);
+    try {
+      assert.throws(
+        () => loadFixedClips(dir),
+        /fixed_clip_manifest_mismatch/,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 4. Missing .ulaw file and missing manifest.json fail closed.
+  const missingClipDir = makeTempClips((dir) => {
+    unlinkSync(join(dir, "A.confirm.ulaw"));
+  });
+  try {
+    assert.throws(() => loadFixedClips(missingClipDir), /fixed_clip_missing/);
+  } finally {
+    rmSync(missingClipDir, { recursive: true, force: true });
+  }
+  const missingManifestDir = mkdtempSync(join(tmpdir(), "dev5-no-manifest-"));
+  try {
+    assert.throws(
+      () => loadFixedClips(missingManifestDir),
+      /fixed_clip_manifest_invalid/,
+    );
+  } finally {
+    rmSync(missingManifestDir, { recursive: true, force: true });
+  }
+
+  // 5. Extra branch or missing branch in manifest fails closed.
+  const extraBranchDir = makeTempClips((_d, m) => {
+    m.clips.pickup = { ...m.clips.confirm, file: "A.confirm.ulaw" };
+  });
+  try {
+    assert.throws(
+      () => loadFixedClips(extraBranchDir),
+      /fixed_clip_manifest_branches_mismatch/,
+    );
+  } finally {
+    rmSync(extraBranchDir, { recursive: true, force: true });
+  }
+  const missingBranchDir = makeTempClips((_d, m) => {
+    delete m.clips.b04_cancel;
+  });
+  try {
+    assert.throws(
+      () => loadFixedClips(missingBranchDir),
+      /fixed_clip_manifest_branches_mismatch/,
+    );
+  } finally {
+    rmSync(missingBranchDir, { recursive: true, force: true });
+  }
+
+  // 6. Empty cut (null and 0-byte Buffer) fails closed and logs cut_bytes=0 with null edit distances.
+  for (const emptyCut of [null, Buffer.alloc(0)]) {
+    const summary = {};
+    let cuts = 0;
+    let hears = 0;
+    await assert.rejects(
+      checkClips(
+        summary,
+        { A: ["confirm"] },
+        {
+          say: mustNotSay,
+          cut: async () => {
+            cuts++;
+            return emptyCut;
+          },
+          hear: async () => {
+            hears++;
+            return [phrases.confirm, phrases.confirm];
+          },
+        },
+      ),
+      /caller_check/,
+    );
+    assert.equal(cuts, 3);
+    assert.equal(hears, 0);
+    assert.deepEqual(summary.caller.voices.A.diagnostics.confirm, [
+      { take: 1, cut_bytes: 0, vosk_ed: null, sense_ed: null },
+      { take: 2, cut_bytes: 0, vosk_ed: null, sense_ed: null },
+      { take: 3, cut_bytes: 0, vosk_ed: null, sense_ed: null },
+    ]);
+  }
+
+  // 7. Either recognizer off by 1 character fails closed and logs exact numeric edit distances (no Han text).
+  const oneCharCases = [
+    ["affirm", ["對，沒錯啊", phrases.affirm], 1, 0],
+    ["affirm", [phrases.affirm, "對，沒錯啊"], 0, 1],
+    ["confirm", ["好，照這樣啊", phrases.confirm], 1, 0],
+    ["confirm", [phrases.confirm, "好，照這樣啊"], 0, 1],
+  ];
+  for (const [branch, heard, expectedVosk, expectedSense] of oneCharCases) {
+    const summary = {};
+    await assert.rejects(
+      checkClips(
+        summary,
+        { A: [branch] },
+        {
+          say: mustNotSay,
+          cut: async (frames) => Buffer.concat(frames).subarray(0, 1280),
+          hear: async () => heard,
+        },
+      ),
+      /caller_check/,
+    );
+    const diag = summary.caller.voices.A.diagnostics[branch];
+    assert.equal(diag.length, 3);
+    assert.equal(diag[0].cut_bytes, 1280);
+    assert.equal(diag[0].vosk_ed, expectedVosk);
+    assert.equal(diag[0].sense_ed, expectedSense);
+    assert.doesNotMatch(formatSafeStructuredLog(summary), /\p{Script=Han}/u);
+  }
+
+  // 8. sanitizeCallerSummary keeps numeric diagnostics & manifest sha256 while stripping any injected text.
+  const sanitizedCaller = sanitizeCallerSummary({
+    synthesizer: "sherpa-onnx-kokoro-multi-lang-v1_1",
+    model_sha256: "a".repeat(64),
+    voices_sha256: "b".repeat(64),
+    fixed_clips_manifest_sha256: "c".repeat(64),
+    recognizers: ["vosk-small-cn-0.22", "sense-voice-small-int8-2024-07-17"],
+    voices: {
+      A: {
+        speaker: 93,
+        checks: { affirm: false },
+        takes: { affirm: 3 },
+        diagnostics: {
+          affirm: [
+            {
+              take: 1,
+              cut_bytes: 38400,
+              vosk_ed: 1,
+              sense_ed: 0,
+              cut_vosk_ed: 0,
+              cut_sense_ed: 0,
+              main_vosk_ed: 1,
+              main_sense_ed: 0,
+              raw_text: "對，沒錯",
+            },
+          ],
+        },
+      },
+    },
+  });
+  assert.ok(sanitizedCaller);
+  assert.equal(sanitizedCaller.fixed_clips_manifest_sha256, "c".repeat(64));
+  assert.deepEqual(sanitizedCaller.voices.A.diagnostics.affirm, [
+    {
+      take: 1,
+      cut_bytes: 38400,
+      vosk_ed: 1,
+      sense_ed: 0,
+      cut_vosk_ed: 0,
+      cut_sense_ed: 0,
+      main_vosk_ed: 1,
+      main_sense_ed: 0,
+    },
+  ]);
+  assert.doesNotMatch(
+    formatSafeStructuredLog(sanitizedCaller),
+    /\p{Script=Han}/u,
+  );
+});
+
+test("DEV-5 2026-12-31 Option 3: converse enforces wire byte-equality against checked clip digests", async () => {
+  const frameA = Buffer.alloc(160, 0x22);
+  const frameB = Buffer.alloc(160, 0x33);
+  const goodDigest = createHash("sha256")
+    .update(Buffer.concat([frameA, frameB]))
+    .digest("hex");
+  const runConverseWith = async ({ clip, clipDigest, tamperWire = false }) => {
+    const sent = [];
+    const queue = [];
+    const rx = { count: 0, since: () => Buffer.alloc(0) };
+    const report = {
+      scenario: "B02",
+      api: [],
+      turns: [],
+      diagnostics: { codes: [], issues: [] },
+      stage: "seed",
+    };
+    const txSent = {
+      get count() {
+        return sent.length;
+      },
+      since(idx) {
+        return Buffer.concat(sent.slice(idx));
+      },
+    };
+    const live = {
+      ready: true,
+      mediaSession: "sess-1",
+      channel: "chan-1",
+      completed: 0,
+      answers: [],
+      prompts: [],
+      armed: null,
+      readback: null,
+    };
+    const timer = setInterval(() => {
+      if (queue.length) {
+        const chunk = Buffer.from(queue.shift());
+        if (tamperWire && sent.length === 0) chunk[0] ^= 0x01;
+        sent.push(chunk);
+      }
+    }, 5);
+    const ac = new AbortController();
+    const stopAfterTurn = setTimeout(() => ac.abort(), 300);
+    try {
+      await converse({
+        run: {},
+        fixture: {},
+        clips: new Map([["b02_request", clip]]),
+        clipDigests: new Map([["b02_request", clipDigest]]),
+        txSent,
+        bridge: {
+          ariServer: {
+            core: { getMediaAudioSummary: () => ({ buffering_markers_count: 0 }) },
+          },
+        },
+        live,
+        report,
+        rx,
+        playback: { drained: true },
+        queue,
+        signal: ac.signal,
+        store: {
+          readSlot: async () => ({
+            voice_session_id: "sess-1",
+            control_owner: "ai",
+            dialog_state: "open",
+            confirmation_state: "absent",
+          }),
+          capturePresentation: async () => null,
+          publicState: (s) => s,
+        },
+        lifecycle: {
+          b02PickupAt: "2027-01-01T06:30:00+08:00",
+          b03PickupAt: "2027-01-01T09:00:00+08:00",
+        },
+      });
+    } catch (error) {
+      return { error, sent, report };
+    } finally {
+      clearInterval(timer);
+      clearTimeout(stopAfterTurn);
+    }
+    return { error: null, sent, report };
+  };
+
+  // Mutated clip buffer before sending stops before pushing a single byte.
+  const mutated = [Buffer.from(frameA), Buffer.from(frameB)];
+  mutated[0][5] ^= 0x01;
+  const preSend = await runConverseWith({
+    clip: mutated,
+    clipDigest: goodDigest,
+  });
+  assert.equal(preSend.error?.message, "clip_bytes_mismatch");
+  assert.equal(preSend.sent.length, 0);
+
+  // Tampered wire payload detected immediately after queue drains.
+  const wireTamper = await runConverseWith({
+    clip: [Buffer.from(frameA), Buffer.from(frameB)],
+    clipDigest: goodDigest,
+    tamperWire: true,
+  });
+  assert.equal(wireTamper.error?.message, "clip_bytes_mismatch");
+
+  // Unmutated clip matches digest and records clip_sha256 in report.turns.
+  const clean = await runConverseWith({
+    clip: [Buffer.from(frameA), Buffer.from(frameB)],
+    clipDigest: goodDigest,
+  });
+  assert.equal(clean.report.turns.length, 1);
+  assert.equal(clean.report.turns[0].clip_sha256, goodDigest);
 });

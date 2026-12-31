@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { setTimeout as retry } from "node:timers/promises";
 import { hashOpaqueId } from "../../../../../tools/voice-d2-live-provider/budget-and-privacy.mjs";
 import { computeUlawRms } from "../../sip-to-llm-sim/audio-synth.mjs";
@@ -142,6 +143,8 @@ export async function converse({
   run,
   fixture,
   clips,
+  clipDigests = null,
+  txSent = null,
   bridge,
   live,
   report,
@@ -333,15 +336,32 @@ export async function converse({
     return next;
   }
 
+  function expectedDigestFor(key, clip) {
+    if (!clipDigests) return null;
+    const expected = clipDigests.get(key);
+    if (typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected))
+      throw Error("clip_bytes_mismatch");
+    const actual = createHash("sha256")
+      .update(Buffer.concat(clip))
+      .digest("hex");
+    if (actual !== expected) throw Error("clip_bytes_mismatch");
+    return expected;
+  }
+
   async function say(branch, after) {
     const altKey = `confirm_reask_${live.answers.length}`;
+    const clipKey =
+      branch === "confirm" && after === "reask" && clips.has?.(altKey)
+        ? altKey
+        : branch;
     const clip =
       branch === "otp_code"
         ? await synthesizeOtp(live.otpCode)
-        : branch === "confirm" && after === "reask" && clips.has?.(altKey)
-          ? clips.get(altKey)
-          : clips.get(branch);
+        : clips.get(clipKey);
     if (!clip) throw Error("missing_clip");
+    const clipSha256 =
+      branch === "otp_code" ? null : expectedDigestFor(clipKey, clip);
+    const sentBefore = txSent?.count ?? null;
     baseline = rx.count;
     completed = live.completed;
     report.stage = "transmit";
@@ -370,27 +390,43 @@ export async function converse({
       };
     } else history.push(branch);
     await until(signal, () => queue.length === 0);
+    if (txSent && clipSha256) {
+      const wireSentSha256 = createHash("sha256")
+        .update(txSent.since(sentBefore))
+        .digest("hex");
+      if (wireSentSha256 !== clipSha256) throw Error("clip_bytes_mismatch");
+    }
     report.turns.push({
       branch,
       frames: clip.length,
       after_response: completed,
       after_rx_packets: baseline,
+      ...(clipSha256 ? { clip_sha256: clipSha256 } : {}),
     });
   }
 
   async function sayCorrection(branch) {
     const clip = clips.get(branch);
     if (!clip) throw Error("missing_clip");
+    const clipSha256 = expectedDigestFor(branch, clip);
+    const sentBefore = txSent?.count ?? null;
     baseline = rx.count;
     completed = live.completed;
     report.stage = "transmit";
     queue.push(...clip);
     await until(signal, () => queue.length === 0);
+    if (txSent && clipSha256) {
+      const wireSentSha256 = createHash("sha256")
+        .update(txSent.since(sentBefore))
+        .digest("hex");
+      if (wireSentSha256 !== clipSha256) throw Error("clip_bytes_mismatch");
+    }
     report.turns.push({
       branch,
       frames: clip.length,
       after_response: completed,
       after_rx_packets: baseline,
+      ...(clipSha256 ? { clip_sha256: clipSha256 } : {}),
     });
   }
 

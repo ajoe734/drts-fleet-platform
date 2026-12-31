@@ -25,7 +25,8 @@ import {
   unmeteredJudgmentMicros,
   usageSample,
 } from "./policy.mjs";
-import { frameOf, lettersOf } from "./provider-trace.mjs";
+import { editDistance, frameOf, lettersOf } from "./provider-trace.mjs";
+export { editDistance };
 import { readbackClock } from "./readback-ipc.mjs";
 
 // The summary of both calls of run 28: 67 characters, as in its receipt.
@@ -58,25 +59,6 @@ const anyScript = new RegExp(
   "gu",
 );
 const tag = /<[^<>]{1,40}>|\[[^[\]]{1,40}\]/gu;
-
-export function editDistance(from, to) {
-  const [a, b] = [[...from], [...to]];
-  let row = b.map((_, i) => i + 1);
-  for (const [i, char] of a.entries()) {
-    let [left, diagonal] = [i + 1, i];
-    row = row.map((above, j) => {
-      const cost = Math.min(
-        left + 1,
-        above + 1,
-        diagonal + (char === b[j] ? 0 : 1),
-      );
-      diagonal = above;
-      left = cost;
-      return cost;
-    });
-  }
-  return row.at(-1) ?? a.length;
-}
 
 // Everything the receipt says about a transcription: counts, yes or no, and
 // the distance to the known sentence without marks. Never the text.

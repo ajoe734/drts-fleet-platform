@@ -116,6 +116,17 @@ function sanitizeSafeSubObject(raw) {
   }
 }
 
+const CALLER_DIAGNOSTIC_KEYS = Object.freeze([
+  "take",
+  "cut_bytes",
+  "vosk_ed",
+  "sense_ed",
+  "cut_vosk_ed",
+  "cut_sense_ed",
+  "main_vosk_ed",
+  "main_sense_ed",
+]);
+
 export function sanitizeCallerSummary(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   if (
@@ -130,6 +141,8 @@ export function sanitizeCallerSummary(raw) {
   };
   if (SHA256_RE.test(String(raw.voices_sha256 ?? "")))
     out.voices_sha256 = raw.voices_sha256;
+  if (SHA256_RE.test(String(raw.fixed_clips_manifest_sha256 ?? "")))
+    out.fixed_clips_manifest_sha256 = raw.fixed_clips_manifest_sha256;
   if (Array.isArray(raw.recognizers))
     out.recognizers = raw.recognizers
       .filter((r) => typeof r === "string" && r.length <= 64)
@@ -159,12 +172,37 @@ export function sanitizeCallerSummary(raw) {
           if (SAFE_CODE_RE.test(k) && isNonNegSafeInt(v)) takes[k] = v;
         }
       }
+      let diagnostics;
+      if (
+        voiceVal.diagnostics &&
+        typeof voiceVal.diagnostics === "object" &&
+        !Array.isArray(voiceVal.diagnostics)
+      ) {
+        diagnostics = {};
+        for (const [k, entries] of Object.entries(voiceVal.diagnostics)) {
+          if (!SAFE_CODE_RE.test(k) || !Array.isArray(entries)) continue;
+          const clean = [];
+          for (const item of entries.slice(0, 10)) {
+            if (!item || typeof item !== "object" || Array.isArray(item))
+              continue;
+            const row = {};
+            for (const field of CALLER_DIAGNOSTIC_KEYS) {
+              if (!Object.hasOwn(item, field)) continue;
+              const value = item[field];
+              if (value === null || isNonNegSafeInt(value)) row[field] = value;
+            }
+            if (Object.keys(row).length > 0) clean.push(row);
+          }
+          diagnostics[k] = clean;
+        }
+      }
       voices[voiceKey] = {
         ...(isNonNegSafeInt(voiceVal.speaker)
           ? { speaker: voiceVal.speaker }
           : {}),
         checks,
         takes,
+        ...(diagnostics ? { diagnostics } : {}),
       };
     }
     out.voices = voices;

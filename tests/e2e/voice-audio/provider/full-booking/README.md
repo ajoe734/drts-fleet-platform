@@ -1750,3 +1750,68 @@ GitHub run [51738461453](https://github.com/ajoe734/drts-fleet-platform/actions/
 - `offline.mjs` 驗證新句與原句對 `isExplicitConsent`（`undefined`／`create_booking`／`change_booking`／`cancel_booking`）皆為 `false`，經正式 `createNativeToolCallExecutor` 仍降為 `unclear`，且單獨說出 `b04_cancel` 未經覆誦與明確同意不得成立取消並被 `verdict()` 拒絕。
 - `database.ts`、`runtime.mjs`、`conversation.mjs` 補齊收據去識別資料庫讀回欄位（`hold_expires_matches_release`、`presentation_matches_db`、`requirements_match_proposal`、`qualification_matches_proposal`、`dispatch_qualification_matches_order`、`timing_only_change`、`change_keys`、`immutable_fields_unchanged`、`previous_proposal_consumed`、`order_cancellation_fee_minor`、`fee_matches_order_policy` 等與對應雜湊），並由 `verdict()` 強制要求；`c01_preview` 仍只存布林值與 `fee_answer_sha256`，不含任何原文或漢字。
 - 付費閘門維持鎖定 `dev5Authorized.number = 41`（先前累計 `2_980_813` micros、單通預留 `750_000`、上限 US$5）。
+
+### Supervisor 2026-12-31 裁定第 3 案（人聲 A 決定短句固定音檔、診斷與送出位元組核對）
+
+- 依 Supervisor 2026-12-31 裁定，不提高 `maxTakes`（維持 `3`）、不改語速（決定短句維持 `1.0`）、不改台詞，也不放寬 `lettersOf`、雙辨識器整句比對或 `isExplicitConsent`。
+- 範圍：人聲 A（`speaker=93`）在 `decisiveAnswers` 內的全部 6 句（`confirm`、`reject`、`affirm`、`b02_timing`、`b03_timing`、`b04_cancel`），置於 `fixed-clips/` 與 `fixed-clips/manifest.json`（manifest SHA-256：`1c7022d99b2717a2c2970077a8a27a56d7560749073f53356f7b9292e4e3f09c`）。長句與人聲 B 維持即時合成。
+- 執行時這 6 句只讀固定音檔，核對 `manifest.json` 與 `policy.mjs`（台詞、人聲、語速、`edges`、模型與 voices 雜湊、音檔位元組與 SHA-256），且完全移除它們的即時合成路徑（無備用分支）。每次執行仍對同一份音檔重跑切音與雙辨識，`maxTakes=3` 只用於重新切音；任一句不通過即在連線前以 `caller_check` 停止。
+- 診斷：`checkClips` 每次嘗試皆只記錄數字（`take`、`cut_bytes`，未切出記 `0`；以及雙辨識各自編輯距離 `vosk_ed`、`sense_ed`，雙路徑另記 `cut_*` 與 `main_*`），不記錄任何辨識文字。`supervise.mjs#sanitizeCallerSummary` 僅保留白名單非負整數／`null` 與 `fixed_clips_manifest_sha256`。
+- 送出位元組核對：`run.mjs`、`runtime.mjs`、`conversation.mjs` 與 `media.mjs` 強制核對送入佇列及經 RTP 送出之實際位元組雜湊等於 `checkClips` 檢查過之 `wireSha256`，任一位元組不符即以 `clip_bytes_mismatch` 停止。
+
+#### 固定音檔產生紀錄（快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb`，`--rm --network none --cpus 2 --memory 4g`，每句最多 20 份，取第一份連續 3 次雙辨識整句通過者）
+
+| 分支 | 嘗試份數 | 選出候選 | 語速 / `edges` | 檔名 | 位元組 | 音檔 SHA-256 |
+| --- | ---: | ---: | --- | --- | ---: | --- |
+| `confirm` | 1 | 1 | `1.0` / `true` | `A.confirm.ulaw` | 17940 | `f9759860ebb38fe57b2cd25e903d3d008ddb983bab846553103c2d5fd1b0d039` |
+| `reject` | 1 | 1 | `1.0` / `true` | `A.reject.ulaw` | 19197 | `8d58d72444559b76df973f0dfcf02422f75a93f42327dd9248d92cc80988f99a` |
+| `affirm` | 17 | 17 | `1.0` / `true` | `A.affirm.ulaw` | 14947 | `ed47042bc3b859f4bdec46654faa70ae07ee0e2458910183dbae3442b1a960f6` |
+| `b02_timing` | 1 | 1 | `1.0` / `false` | `A.b02_timing.ulaw` | 47699 | `4b3189ff1bf1e2750ff606c33dbdaafaa437cb7fdd38a4ef6bd3f3d4a01d508b` |
+| `b03_timing` | 1 | 1 | `1.0` / `false` | `A.b03_timing.ulaw` | 47727 | `73128e4d8c1f848102b8a254e7400617783fa689818447d35202af45bfd73a29` |
+| `b04_cancel` | 1 | 1 | `1.0` / `false` | `A.b04_cancel.ulaw` | 30519 | `a4c69eec02d79ece05bba7d4711d4adf744da4e9843afd294042b1465ed2862a` |
+
+各次嘗試之切音長度與雙辨識編輯距離（不存辨識文字；完整 JSON 存於主工作區 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/fixed-clips-generation.json`）：
+
+| 分支 | 候選 | 位元組 | 第 1 次 (`cut`, `cut_ed`, `main_ed`, 結果) | 第 2 次 | 第 3 次 |
+| --- | ---: | ---: | --- | --- | --- |
+| `confirm` | 1 | 17940 | `49920`, `(0,0)`, `(-,-)`, `pass` | `49920`, `(0,0)`, `(-,-)`, `pass` | `49920`, `(0,0)`, `(-,-)`, `pass` |
+| `reject` | 1 | 19197 | `55040`, `(0,0)`, `(-,-)`, `pass` | `55040`, `(0,0)`, `(-,-)`, `pass` | `55040`, `(0,0)`, `(-,-)`, `pass` |
+| `affirm` | 1 | 14947 | `38400`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 2 | 14947 | `38400`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 3 | 14947 | `39040`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 4 | 14947 | `39040`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 5 | 14947 | `39040`, `(0,0)`, `(0,0)`, `pass` | `39040`, `(0,0)`, `(1,0)`, `fail` | — |
+| `affirm` | 6 | 14947 | `38400`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 7 | 14947 | `39040`, `(0,0)`, `(0,0)`, `pass` | `39040`, `(0,0)`, `(0,0)`, `pass` | `39040`, `(0,0)`, `(1,0)`, `fail` |
+| `affirm` | 8 | 14946 | `39040`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 9 | 14947 | `38400`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 10 | 14948 | `38400`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 11 | 14946 | `39040`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 12 | 14947 | `39040`, `(0,0)`, `(0,0)`, `pass` | `39040`, `(0,0)`, `(0,0)`, `pass` | `39040`, `(0,0)`, `(1,0)`, `fail` |
+| `affirm` | 13 | 14948 | `38400`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 14 | 14946 | `39040`, `(1,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 15 | 14947 | `39040`, `(0,0)`, `(1,0)`, `fail` | — | — |
+| `affirm` | 16 | 14946 | `39040`, `(0,0)`, `(0,0)`, `pass` | `39040`, `(0,0)`, `(1,0)`, `fail` | — |
+| `affirm` | 17 | 14947 | `38400`, `(0,0)`, `(0,0)`, `pass` | `38400`, `(0,0)`, `(0,0)`, `pass` | `38400`, `(0,0)`, `(0,0)`, `pass` |
+| `b02_timing` | 1 | 47699 | `0`, `(-,-)`, `(0,0)`, `pass` | `0`, `(-,-)`, `(0,0)`, `pass` | `0`, `(-,-)`, `(0,0)`, `pass` |
+| `b03_timing` | 1 | 47727 | `0`, `(-,-)`, `(0,0)`, `pass` | `0`, `(-,-)`, `(0,0)`, `pass` | `0`, `(-,-)`, `(0,0)`, `pass` |
+| `b04_cancel` | 1 | 30519 | `0`, `(-,-)`, `(0,0)`, `pass` | `0`, `(-,-)`, `(0,0)`, `pass` | `0`, `(-,-)`, `(0,0)`, `pass` |
+
+備註：在 `affirm` 產生期間，候選 5、7、12、16 在同一份音檔重複檢查時曾由 `main_ed=(0,0)` 翻轉為 `(1,0)`（`cut_bytes` 固定不變），查 `/opt/mandarin/conf/mfcc.conf` 未設 `--dither`（Kaldi 預設啟用隨機 dither）；而候選 17 連續 3/3 通過，後續獨立連續 10 次實驗亦 10/10 通過（合計 13/13），未改 `clarity.py`、模型設定或辨識規則。
+
+#### 固定「對，沒錯」（`A.affirm.ulaw`）連續 10 次實驗（主工作區 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/affirm-10x-experiment.json`）
+
+- 結果：**10/10 通過**（`cut_sha256` 10 次皆為 `3388ce3960fae0cf21ba614c76d434fa45c4134fba421bba81cfd6cb44d4aa27`）。
+
+| 次 | `cut_ms` | `cut_bytes` | `cut_ed` (`vosk`, `sense`) | `main_ed` (`vosk`, `sense`) | 通過 |
+| ---: | ---: | ---: | --- | --- | --- |
+| 1 | 17287 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 2 | 17249 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 3 | 17251 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 4 | 17232 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 5 | 17218 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 6 | 17230 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 7 | 17247 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 8 | 17220 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 9 | 17235 | 38400 | `(0, 0)` | `(0, 0)` | `true` |
+| 10 | 17236 | 38400 | `(0, 0)` | `(0, 0)` | `true` |

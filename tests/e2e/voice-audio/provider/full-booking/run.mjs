@@ -133,9 +133,14 @@ async function main() {
     return;
   }
   if (summary.caller) reportProgress({ caller: summary.caller });
-  const clips = new Map(
-    [...speech.clips.A].map(([branch, { frames }]) => [branch, frames]),
-  );
+  const clips = new Map();
+  const clipDigests = new Map();
+  for (const [branch, { frames, wireSha256 }] of speech.clips.A) {
+    if (typeof wireSha256 !== "string" || !/^[a-f0-9]{64}$/.test(wireSha256))
+      throw Error("clip_bytes_mismatch");
+    clips.set(branch, frames);
+    clipDigests.set(branch, wireSha256);
+  }
   const notice = await writeNotice(noticeFolder);
   const otpSpeaker = createOtpSynthesizer();
   const rawInterCallDelayMs = Number(env.WALKTHROUGH_INTER_CALL_DELAY_MS ?? 0);
@@ -224,6 +229,7 @@ async function main() {
             run,
             fixture,
             clips,
+            clipDigests,
             notice,
             report,
             principal: env.RUNTIME_SA,

@@ -294,10 +294,20 @@ export async function dial({
       const ssrc = randomInt(1, 0xffffffff);
       const silence = Buffer.alloc(160, 0xff);
       const queue = [];
+      const queuedSent = [];
+      const txSent = {
+        get count() {
+          return queuedSent.length;
+        },
+        since(index) {
+          return Buffer.concat(queuedSent.slice(index));
+        },
+      };
       // RTP packet clock, independent of ASR, API or provider latency. VAD
       // receives digital silence between turns. No timed conversation script.
       clock = setInterval(() => {
-        const payload = queue.shift() ?? silence;
+        const fromQueue = queue.length > 0;
+        const payload = fromQueue ? queue.shift() : silence;
         const packet = encodeRtpPacket({
           sequenceNumber: seq++,
           timestamp: ts,
@@ -306,10 +316,13 @@ export async function dial({
         });
         ts += payload.length;
         audio.send(packet, target.port, host);
-        if (payload !== silence) onClipSent?.();
+        if (fromQueue) {
+          queuedSent.push(Buffer.from(payload));
+          onClipSent?.(payload);
+        }
         tx.append(packet);
       }, 20);
-      await dialogue({ rx, queue, playback });
+      await dialogue({ rx, queue, playback, txSent });
     } finally {
       clearInterval(clock);
       playback.stop();

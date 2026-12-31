@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
@@ -19,7 +21,7 @@ import {
   phrases,
 } from "./policy.mjs";
 import { SYNTHETIC_REVIEW_CALLER_NUMBER } from "./media.mjs";
-import { lettersOf } from "./provider-trace.mjs";
+import { editDistance, lettersOf } from "./provider-trace.mjs";
 
 const MANDARIN_PHONE_DIGITS = Object.freeze([
   "零",
@@ -93,6 +95,89 @@ const digests = {
   voices_sha256:
     "e64a5a581d8c2a350d848f51c3121657cd83aa07ed6109172177345874a7244c",
 };
+const SYNTHESIZER_ID = "sherpa-onnx-kokoro-multi-lang-v1_1";
+const SHA256_RE = /^[a-f0-9]{64}$/;
+const SAFE_CLIP_FILE_RE = /^[A-Za-z0-9._-]+\.ulaw$/;
+const sha256Hex = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const isPlainObject = (value) =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+export const DEFAULT_FIXED_CLIPS_DIR = fileURLToPath(
+  new URL("./fixed-clips", import.meta.url),
+);
+
+export function loadFixedClips(dir = DEFAULT_FIXED_CLIPS_DIR) {
+  let rawManifest;
+  let manifest;
+  try {
+    rawManifest = readFileSync(join(dir, "manifest.json"));
+    manifest = JSON.parse(rawManifest.toString("utf8"));
+  } catch {
+    throw Error("fixed_clip_manifest_invalid");
+  }
+  if (!isPlainObject(manifest)) throw Error("fixed_clip_manifest_invalid");
+  const manifestSha256 = sha256Hex(rawManifest);
+  if (
+    manifest.version !== 1 ||
+    manifest.synthesizer !== SYNTHESIZER_ID ||
+    manifest.model_sha256 !== digests.model_sha256 ||
+    manifest.voices_sha256 !== digests.voices_sha256 ||
+    manifest.voice !== "A" ||
+    manifest.speaker !== callerVoices.A ||
+    !isPlainObject(manifest.clips)
+  )
+    throw Error("fixed_clip_manifest_mismatch");
+  const manifestKeys = Object.keys(manifest.clips).sort();
+  const expectedKeys = [...decisiveAnswers].sort();
+  if (
+    manifestKeys.length !== expectedKeys.length ||
+    manifestKeys.some((key, idx) => key !== expectedKeys[idx])
+  )
+    throw Error("fixed_clip_manifest_branches_mismatch");
+  const clips = new Map();
+  for (const branch of decisiveAnswers) {
+    const entry = manifest.clips[branch];
+    const expectedEdges = branchPlaybackStates[branch].includes(
+      WORKER_PLAYBACK_STATES.AWAITING_ANSWER,
+    );
+    if (
+      !isPlainObject(entry) ||
+      entry.text !== phrases[branch] ||
+      entry.voice !== "A" ||
+      entry.speaker !== callerVoices.A ||
+      entry.speed !== callerSpeed(branch) ||
+      entry.edges !== expectedEdges ||
+      typeof entry.file !== "string" ||
+      !SAFE_CLIP_FILE_RE.test(entry.file) ||
+      typeof entry.sha256 !== "string" ||
+      !SHA256_RE.test(entry.sha256) ||
+      !Number.isSafeInteger(entry.bytes) ||
+      entry.bytes < 320 ||
+      entry.bytes > 160000 ||
+      (entry.model_sha256 !== undefined &&
+        entry.model_sha256 !== digests.model_sha256) ||
+      (entry.voices_sha256 !== undefined &&
+        entry.voices_sha256 !== digests.voices_sha256)
+    )
+      throw Error("fixed_clip_manifest_mismatch");
+    let bytes;
+    try {
+      bytes = readFileSync(join(dir, entry.file));
+    } catch {
+      throw Error("fixed_clip_missing");
+    }
+    if (sha256Hex(bytes) !== entry.sha256)
+      throw Error("fixed_clip_digest_mismatch");
+    if (
+      bytes.length !== entry.bytes ||
+      bytes.length < 320 ||
+      bytes.length > 160000 ||
+      computeUlawRms(bytes) < 0.01
+    )
+      throw Error("fixed_clip_invalid");
+    clips.set(branch, { bytes, sha256: entry.sha256, entry });
+  }
+  return { manifestSha256, clips };
+}
 const interpreter = "/opt/asr/bin/python";
 const here = (script) => fileURLToPath(new URL(script, import.meta.url));
 
@@ -184,6 +269,24 @@ function lineProcess(
 export const callerProcess = (python = interpreter, signal = null) =>
   lineProcess(python, "caller.py", Object.values(digests), 120_000, signal);
 
+function recognizerDistances(expectedLetters, heard) {
+  const vosk =
+    Array.isArray(heard) && typeof heard[0] === "string"
+      ? editDistance(lettersOf(heard[0]), expectedLetters)
+      : null;
+  const sense =
+    Array.isArray(heard) && typeof heard[1] === "string"
+      ? editDistance(lettersOf(heard[1]), expectedLetters)
+      : null;
+  return { vosk, sense };
+}
+
+function combineEdits(a, b) {
+  if (a === null) return b;
+  if (b === null) return a;
+  return Math.max(a, b);
+}
+
 /** `plan` lists the sentences each voice has to say. `cut` returns the bytes
  * the worker would send while awaiting a confirmation answer, or null when it
  * takes none. Verification path is chosen strictly by the worker playback state
@@ -192,12 +295,19 @@ export const callerProcess = (python = interpreter, signal = null) =>
 export async function checkClips(
   summary,
   plan,
-  { say, hear, cut, playbackStatesFor },
+  { say, hear, cut, playbackStatesFor, fixedClipsDir = DEFAULT_FIXED_CLIPS_DIR },
 ) {
+  const usesFixedClip = (voice, branch) =>
+    voice === "A" && decisiveAnswers.includes(branch);
+  const needsFixedClips = Object.entries(plan).some(([voice, branches]) =>
+    branches.some((branch) => usesFixedClip(voice, branch)),
+  );
+  const fixed = needsFixedClips ? loadFixedClips(fixedClipsDir) : null;
   const clips = {};
   summary.caller = {
-    synthesizer: "sherpa-onnx-kokoro-multi-lang-v1_1",
+    synthesizer: SYNTHESIZER_ID,
     ...digests,
+    ...(fixed ? { fixed_clips_manifest_sha256: fixed.manifestSha256 } : {}),
     recognizers: ["vosk-small-cn-0.22", "sense-voice-small-int8-2024-07-17"],
     voices: Object.fromEntries(
       Object.entries(plan).map(([voice, branches]) => [
@@ -206,15 +316,18 @@ export async function checkClips(
           speaker: callerVoices[voice],
           checks: Object.fromEntries(branches.map((name) => [name, false])),
           takes: {},
+          diagnostics: {},
         },
       ]),
     ),
   };
   let clear = true;
   for (const [voice, branches] of Object.entries(plan)) {
-    const { speaker, checks, takes } = summary.caller.voices[voice];
+    const { speaker, checks, takes, diagnostics } =
+      summary.caller.voices[voice];
     clips[voice] = new Map();
     for (const branch of branches) {
+      diagnostics[branch] = [];
       const states =
         typeof playbackStatesFor === "function"
           ? playbackStatesFor(branch)
@@ -231,31 +344,51 @@ export async function checkClips(
         throw Error("invalid_playback_state");
       const needsCut = states.includes(WORKER_PLAYBACK_STATES.AWAITING_ANSWER);
       const needsMain = states.includes(WORKER_PLAYBACK_STATES.MAIN_DIALOGUE);
+      const text = phraseFor(branch);
+      const expectedLetters = lettersOf(text);
+      const fixedEntry = usesFixedClip(voice, branch)
+        ? fixed.clips.get(branch)
+        : null;
+      const fixedFrames = fixedEntry
+        ? packetizeUlaw20ms(fixedEntry.bytes)
+        : null;
       for (takes[branch] = 0; !checks[branch] && takes[branch] < maxTakes; ) {
         takes[branch]++;
-        summary.stage = "synthesis";
-        const text = phraseFor(branch);
-        const said = {
-          text,
-          speaker,
-          speed: callerSpeed(branch),
-          edges: needsCut,
-        };
-        const bytes = Buffer.from(await say(said), "base64");
-        if (
-          bytes.length < 320 ||
-          bytes.length > 160000 ||
-          computeUlawRms(bytes) < 0.01
-        )
-          throw Error("synthesis");
+        let frames;
+        if (fixedFrames) {
+          // Fixed decisive clips never fall back to live synthesis.
+          // maxTakes only re-runs cutting and dual-ASR on the same bytes.
+          frames = fixedFrames;
+        } else {
+          summary.stage = "synthesis";
+          const said = {
+            text,
+            speaker,
+            speed: callerSpeed(branch),
+            edges: needsCut,
+          };
+          const bytes = Buffer.from(await say(said), "base64");
+          if (
+            bytes.length < 320 ||
+            bytes.length > 160000 ||
+            computeUlawRms(bytes) < 0.01
+          )
+            throw Error("synthesis");
+          frames = packetizeUlaw20ms(bytes);
+        }
         summary.stage = "caller_check";
         // Test the actual padded PCMU frames that will go on the wire, then
         // reuse them unchanged. No grammar or expected text to ASR.
-        const frames = packetizeUlaw20ms(bytes);
         let passed = true;
         let sentSha256 = null;
+        let cutBytes = 0;
+        let cutVoskEd = null;
+        let cutSenseEd = null;
+        let mainVoskEd = null;
+        let mainSenseEd = null;
         if (needsCut) {
           const sent = await cut(frames, text);
+          cutBytes = sent ? sent.length : 0;
           if (
             !sent ||
             !(sent.length > 0 && sent.length < MAX_CONFIRMATION_PCM16_BYTES)
@@ -266,9 +399,12 @@ export async function checkClips(
               pcm: Buffer.from(sent).toString("base64"),
               rate: 16000,
             });
+            ({ vosk: cutVoskEd, sense: cutSenseEd } = recognizerDistances(
+              expectedLetters,
+              heard,
+            ));
             passed = intelligible(branch, heard);
-            if (passed)
-              sentSha256 = createHash("sha256").update(sent).digest("hex");
+            if (passed) sentSha256 = sha256Hex(sent);
           }
         }
         if (passed && needsMain) {
@@ -280,14 +416,38 @@ export async function checkClips(
               pcm: Buffer.from(mainPcm).toString("base64"),
               rate: 8000,
             });
+            ({ vosk: mainVoskEd, sense: mainSenseEd } = recognizerDistances(
+              expectedLetters,
+              heard,
+            ));
             passed = intelligible(branch, heard);
           }
         }
+        const entry =
+          needsCut && needsMain
+            ? {
+                take: takes[branch],
+                cut_bytes: cutBytes,
+                vosk_ed: combineEdits(cutVoskEd, mainVoskEd),
+                sense_ed: combineEdits(cutSenseEd, mainSenseEd),
+                cut_vosk_ed: cutVoskEd,
+                cut_sense_ed: cutSenseEd,
+                main_vosk_ed: mainVoskEd,
+                main_sense_ed: mainSenseEd,
+              }
+            : {
+                take: takes[branch],
+                cut_bytes: cutBytes,
+                vosk_ed: needsCut ? cutVoskEd : mainVoskEd,
+                sense_ed: needsCut ? cutSenseEd : mainSenseEd,
+              };
+        diagnostics[branch].push(entry);
         checks[branch] = passed;
         if (passed)
           clips[voice].set(branch, {
             frames,
             sentSha256,
+            wireSha256: sha256Hex(Buffer.concat(frames)),
           });
       }
       clear &&= checks[branch];
@@ -427,7 +587,8 @@ export async function synthesizeConfirmAlternates(cut, { say, hear }) {
       if (intelligible("confirm", heard)) {
         alternates.set(key, {
           frames,
-          sentSha256: createHash("sha256").update(sent).digest("hex"),
+          sentSha256: sha256Hex(sent),
+          wireSha256: sha256Hex(Buffer.concat(frames)),
         });
         break;
       }
@@ -442,7 +603,7 @@ export async function corpus(
   cut,
   python = interpreter,
   signal = null,
-  { alternateConfirms = false } = {},
+  { alternateConfirms = false, fixedClipsDir = DEFAULT_FIXED_CLIPS_DIR } = {},
 ) {
   const caller = callerProcess(python, signal);
   const clarity = lineProcess(python, "clarity.py", [], 120_000, signal);
@@ -451,6 +612,7 @@ export async function corpus(
       say: caller.ask,
       hear: clarity.ask,
       cut,
+      fixedClipsDir,
     });
     if (alternateConfirms && clips.A) {
       try {

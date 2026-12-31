@@ -690,6 +690,7 @@ export async function exercise({
   run,
   fixture,
   clips,
+  clipDigests = null,
   notice,
   report,
   principal,
@@ -918,7 +919,7 @@ export async function exercise({
         fromUser: isDev5
           ? SYNTHETIC_REVIEW_CALLER_NUMBER
           : SYNTHETIC_CALLER_NUMBER,
-        dialogue: async ({ rx, queue, playback }) => {
+        dialogue: async ({ rx, queue, playback, txSent }) => {
           await consentToRecording({
             rx,
             queue,
@@ -932,6 +933,8 @@ export async function exercise({
             run,
             fixture,
             clips,
+            clipDigests,
+            txSent,
             bridge,
             live,
             report,
