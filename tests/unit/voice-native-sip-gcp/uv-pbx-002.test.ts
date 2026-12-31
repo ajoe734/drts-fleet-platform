@@ -38035,7 +38035,9 @@ describe("paired carrier media start phase", () => {
             identity: systemIdentity("ari-controller-1"),
           };
         },
-        close: async () => vi.unstubAllEnvs(),
+        close: async () => {
+          vi.unstubAllEnvs();
+        },
       };
     },
     PostgreSQL: async () => {
@@ -38099,11 +38101,12 @@ describe("paired carrier media start phase", () => {
   /** The Worker's own client against the API's own admission. `asked`: whom the
    * API was asked to admit. `phoneOf`: the number that a booking would use. */
   const admissionApi = ({ service, sessions, identity }: AdmissionStore) => {
+    // Admission is the 18th of the services that it is given.
     const api = new VoiceBookingController(
-      {} as never,
-      {} as never,
-      ...(Array.from({ length: 15 }) as undefined[] as []),
-      service,
+      ...([
+        ...Array.from({ length: 17 }),
+        service,
+      ] as unknown as ConstructorParameters<typeof VoiceBookingController>),
     );
     const client = new VoiceApiClient(
       {
