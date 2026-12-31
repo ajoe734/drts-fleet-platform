@@ -418,7 +418,15 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
           if (provider === "gemini_live") {
             expect(stats.mainDialogueInputTranscription).toBe(false);
             expect(stats.timingClarifications).toBe(1);
-            expect(stats.protocolEvents).toEqual([
+            // Each decision has its own connection. The worker answers it and
+            // then the main dialogue, but the two replies can arrive in either
+            // order, so each connection is checked in full on its own. The
+            // decision also stays in the main list: it always follows the
+            // caller's answer and precedes the main dialogue's result.
+            const isolatedReply = "isolated_respond_to_confirmation:ok";
+            expect(
+              stats.protocolEvents.filter((e: string) => e !== isolatedReply),
+            ).toEqual([
               "caller_turn",
               "resolve_location:needs_input",
               "resolve_location:needs_input",
@@ -433,7 +441,6 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
               "model_audio",
               "caller_turn",
               "isolated_decision",
-              "isolated_respond_to_confirmation:ok",
               "respond_to_confirmation:ok",
               "model_audio",
               "caller_turn",
@@ -443,9 +450,18 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
               "model_audio",
               "caller_turn",
               "isolated_decision",
-              "isolated_respond_to_confirmation:ok",
               "respond_to_confirmation:ok",
               "model_audio",
+            ]);
+            expect(
+              stats.protocolEvents.filter((e: string) =>
+                e.startsWith("isolated_"),
+              ),
+            ).toEqual([
+              "isolated_decision",
+              isolatedReply,
+              "isolated_decision",
+              isolatedReply,
             ]);
           } else {
             expect(stats.mainDialogueInputTranscription).toBe(false);
@@ -1594,6 +1610,7 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
       "closed_by_driver",
     ] as const) {
       let snapshots = 0;
+      let terminated: Promise<void> | undefined;
       const hook = interceptChildSends(() => undefined);
       const offline = await startOfflineDriver({
         db: {
@@ -1607,6 +1624,12 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
             }
             // Last step of the call, before the disconnect event is emitted.
             if (mode === "at_call_end" && snapshots === 2) worker.disconnect();
+            // A slow worker can outlive the call. Close the channel here at the
+            // latest, so that the call always ends without it.
+            if (mode === "closed_by_driver" && snapshots === 2) {
+              terminated ??= offline.driver.forceTerminate();
+              if (worker.connected) worker.disconnect();
+            }
             return [];
           },
         },
@@ -1623,12 +1646,16 @@ describe("voice provider comparison compiled-worker end-to-end (offline loopback
           expect(first!.exitCode ?? first!.signalCode).not.toBeNull();
           await offline.driver.close();
         } else if (mode === "closed_by_driver") {
+          const exited = new Promise((resolve) => first!.once("exit", resolve));
           first!.on("message", (msg: { kind?: string }) => {
             if (msg.kind === "provider_usage") {
-              void offline.driver.forceTerminate();
+              terminated ??= offline.driver.forceTerminate();
             }
           });
           await offline.runCall("CALL_4_S5");
+          // The call does not wait for this shutdown.
+          await terminated;
+          await exited;
           expect(first!.exitCode ?? first!.signalCode).not.toBeNull();
           await offline.driver.close();
         } else {
