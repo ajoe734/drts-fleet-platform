@@ -16,7 +16,6 @@ import { OwnedMobilityRepository } from "../../../apps/api/src/modules/owned-mob
 import { OwnedMobilityService } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.service";
 import {
   DAILY_DISPATCH_SOURCE_PAGE_SIZE,
-  REPORT_TRACE_EVENTS,
   ReportingRepository,
   type DailyDispatchRecordQuery,
 } from "../../../apps/api/src/modules/reporting/reporting.repository";
@@ -104,7 +103,7 @@ function dispatched(target: Bundle, start: string, legs: Leg[]): Bundle {
   trace("order.ready_for_dispatch", 0);
   legs.forEach((leg, legIndex) => {
     const dispatchJobId = `${orderId}-job-${legIndex}`;
-    if (legIndex > 0) trace(REPORT_TRACE_EVENTS.redispatchRequired, leg.job);
+    if (legIndex > 0) trace("dispatch.redispatch_required", leg.job);
     target.jobs.push({
       dispatchJobId,
       orderId,
@@ -142,10 +141,10 @@ function dispatched(target: Bundle, start: string, legs: Leg[]): Bundle {
       });
       trace("dispatch.assignment_created", offered, { taskId });
       if (!done) return;
-      trace(REPORT_TRACE_EVENTS.arrivedPickup, offered + 8, { taskId });
-      trace(REPORT_TRACE_EVENTS.startedTrip, offered + 10, { taskId });
+      trace("driver.arrived_pickup", offered + 8, { taskId });
+      trace("driver.started_trip", offered + 10, { taskId });
       trace("driver.location_recorded", offered + 12, { taskId });
-      trace(REPORT_TRACE_EVENTS.completedTrip, offered + 30, { taskId });
+      trace("driver.completed_trip", offered + 30, { taskId });
     });
   });
   return target;
@@ -165,6 +164,75 @@ function complaint(target: Bundle, createdAt: string, category: string) {
   return target;
 }
 
+/** Vehicle 1 set off, then vehicle 2 took over and finished. Only vehicle 1's
+ * arrival was traced, and its task was closed after the trip had ended. */
+function handedOver(target: Bundle, start: string): Bundle {
+  dispatched(target, start, [
+    {
+      job: 1,
+      eta: 5,
+      offers: [
+        { vehicle: 1, status: "cancelled" },
+        { vehicle: 2, status: "completed" },
+      ],
+    },
+  ]);
+  const [first] = target.tasks;
+  Object.assign(first!, {
+    acceptedAt: minutesAfter(start, 2),
+    arrivedPickupAt: minutesAfter(start, 3),
+    startedAt: minutesAfter(start, 4),
+    completedAt: minutesAfter(start, 90),
+  });
+  target.traces = target.traces.filter(
+    (row) => !String(row.eventType).startsWith("driver."),
+  );
+  target.traces.push({
+    traceId: `${target.order.orderId}-trace-arrived`,
+    orderId: target.order.orderId,
+    eventType: "driver.arrived_pickup",
+    message: "driver.arrived_pickup",
+    createdAt: minutesAfter(start, 3),
+    details: { taskId: first!.taskId },
+  });
+  return target;
+}
+
+/** Two tasks whose assignment is gone: the latest task decides. */
+function unassigned(target: Bundle, start: string, tasks: Json[]): Bundle {
+  const { orderId } = target.order;
+  target.tasks = tasks.map((task, index) => ({
+    taskId: `${orderId}-task-${index}`,
+    orderId,
+    dispatchJobId: `${orderId}-job-0`,
+    assignmentId: `${orderId}-gone-${index}`,
+    status: "accepted",
+    arrivedPickupAt: null,
+    startedAt: null,
+    completedAt: null,
+    ...task,
+  }));
+  target.traces = [
+    {
+      traceId: `${orderId}-trace-0`,
+      orderId,
+      eventType: "driver.arrived_pickup",
+      message: "driver.arrived_pickup",
+      createdAt: minutesAfter(start, 12),
+      details: { taskId: `${orderId}-task-0` },
+    },
+  ];
+  return target;
+}
+
+/** The trace events the reports calculate with, in alphabetical order. */
+const CALCULATED_EVENTS = [
+  "dispatch.redispatch_required",
+  "driver.arrived_pickup",
+  "driver.completed_trip",
+  "driver.started_trip",
+];
+
 /** The report cases of this change, all around the Taipei day 2031-05-10. */
 function reportCases(run: string) {
   const trip: Leg = {
@@ -173,6 +241,18 @@ function reportCases(run: string) {
     offers: [{ vehicle: 1, status: "completed" }],
   };
   const id = (name: string) => `${run}-${name}`;
+  const reopened = dispatched(
+    bundle(id("reopened"), "2031-05-10T03:00:00.000Z"),
+    "2031-05-10T03:00:00.000Z",
+    [
+      { job: 1, eta: null, offers: [] },
+      { job: 9, eta: 12, offers: [{ vehicle: 2, status: "completed" }] },
+    ],
+  );
+  // The event was written a minute after the arrival the task records.
+  reopened.traces.find(
+    (row) => row.eventType === "driver.arrived_pickup",
+  )!.createdAt = "2031-05-10T03:19:00.000Z";
   const at = (name: string, createdAt: string, order: Json = {}) =>
     dispatched(
       bundle(id(name), createdAt, order),
@@ -195,14 +275,7 @@ function reportCases(run: string) {
     reservedForLater: at("reserved-for-later", "2031-05-10T02:00:00.000Z", {
       reservationWindowStart: "2031-05-14T02:00:00.000Z",
     }),
-    reopened: dispatched(
-      bundle(id("reopened"), "2031-05-10T03:00:00.000Z"),
-      "2031-05-10T03:00:00.000Z",
-      [
-        { job: 1, eta: null, offers: [] },
-        { job: 9, eta: 12, offers: [{ vehicle: 2, status: "completed" }] },
-      ],
-    ),
+    reopened,
     reassigned: dispatched(
       bundle(id("reassigned"), "2031-05-10T04:00:00.000Z"),
       "2031-05-10T04:00:00.000Z",
@@ -224,6 +297,32 @@ function reportCases(run: string) {
       }),
       "2031-05-10T05:00:00.000Z",
       [{ job: 1, eta: 7, offers: [{ vehicle: 1, status: "cancelled" }] }],
+    ),
+    handedOver: handedOver(
+      bundle(id("handed-over"), "2031-05-10T06:00:00.000Z", {
+        serviceBucket: "business_dispatch",
+        businessDispatchSubtype: "airport_transfer",
+      }),
+      "2031-05-10T06:00:00.000Z",
+    ),
+    startedUnassigned: unassigned(
+      bundle(id("started-unassigned"), "2031-05-10T07:00:00.000Z"),
+      "2031-05-10T07:00:00.000Z",
+      [
+        {
+          acceptedAt: "2031-05-10T07:02:00.000Z",
+          startedAt: "2031-05-10T07:20:00.000Z",
+        },
+        { acceptedAt: "2031-05-10T07:10:00.000Z" },
+      ],
+    ),
+    acceptedUnassigned: unassigned(
+      bundle(id("accepted-unassigned"), "2031-05-10T08:00:00.000Z"),
+      "2031-05-10T08:00:00.000Z",
+      [
+        { acceptedAt: "2031-05-10T08:10:00.000Z" },
+        { acceptedAt: "2031-05-10T08:02:00.000Z" },
+      ],
     ),
     // Times JavaScript and PostgreSQL both read, but not in the plain form.
     rfcTime: at("rfc-time", "2031-05-10T02:00:00.000Z", {
@@ -481,14 +580,30 @@ describe.skipIf(!process.env.DATABASE_URL)(
           );
         const tenth = await day("2031-05-10");
         expect([...tenth.keys()].sort()).toEqual([
+          "accepted-unassigned",
           "after-taipei-midnight",
           "cancelled",
+          "handed-over",
           "midnight-24",
           "reassigned",
           "reopened",
           "reserved-for-day",
           "rfc-time",
+          "started-unassigned",
         ]);
+        expect(tenth.get("handed-over")).toMatchObject({
+          serviceProductCode: "airport_transfer",
+          finalDriverId: "brm-driver-2",
+          arrivedPickupAt: null,
+          tripStartedAt: "2031-05-10T06:14:00.000Z",
+          tripCompletedAt: "2031-05-10T06:34:00.000Z",
+        });
+        expect(tenth.get("started-unassigned")).toMatchObject({
+          tripStartedAt: "2031-05-10T07:20:00.000Z",
+        });
+        expect(tenth.get("accepted-unassigned")).toMatchObject({
+          arrivedPickupAt: "2031-05-10T08:12:00.000Z",
+        });
         expect(tenth.get("after-taipei-midnight")).toMatchObject({
           requestedAt: "2031-05-09T16:30:00.000Z",
           complaintCount: 1,
@@ -498,6 +613,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
           firstAssignedAt: "2031-05-10T03:10:00.000Z",
           etaSecondsAtAssignment: 720,
           finalPlateNo: "BRM-1002",
+          arrivedPickupAt: "2031-05-10T03:18:00.000Z",
           redispatchCount: 1,
           tripCompletedAt: "2031-05-10T03:40:00.000Z",
         });
@@ -559,8 +675,10 @@ describe.skipIf(!process.env.DATABASE_URL)(
           // The neighbouring days belong to the one-day margin.
           const tenth = await read({ serviceDate: "2031-05-10" });
           const inRange = [
+            "accepted-unassigned",
             "after-taipei-midnight",
             "cancelled",
+            "handed-over",
             "leap-day",
             "midnight-24",
             "next-taipei-day",
@@ -568,6 +686,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
             "reopened",
             "reserved-for-day",
             "rfc-time",
+            "started-unassigned",
           ];
           expect(ordersOf(tenth, "owned_orders").sort()).toEqual(inRange);
           for (const suffix of [
@@ -578,7 +697,11 @@ describe.skipIf(!process.env.DATABASE_URL)(
             expect(
               [...new Set(ordersOf(tenth, suffix))].sort(),
               suffix,
-            ).toEqual(inRange);
+            ).toEqual(
+              suffix === "driver_tasks"
+                ? inRange
+                : inRange.filter((name) => !name.endsWith("-unassigned")),
+            );
           // The cancelled order has no trip and no redispatch event.
           expect([...new Set(ordersOf(tenth, "trace_logs"))].sort()).toEqual(
             inRange.filter((name) => name !== "cancelled"),
@@ -589,9 +712,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
           const events = tenth
             .filter((entry) => entry.table.endsWith("trace_logs"))
             .flatMap((entry) => entry.records.map((row) => row.eventType));
-          expect([...new Set(events)].sort()).toEqual(
-            Object.values(REPORT_TRACE_EVENTS).sort(),
-          );
+          expect([...new Set(events)].sort()).toEqual(CALCULATED_EVENTS);
 
           const one = await read({ orderId: `${run}-far` });
           expect(one.flatMap((entry) => entry.records).length).toBeGreaterThan(
@@ -614,10 +735,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
           expect(monthly).toHaveLength(1);
           expect(
             monthly[0]!.records.filter(
-              (row) =>
-                !Object.values<unknown>(REPORT_TRACE_EVENTS).includes(
-                  row.eventType,
-                ),
+              (row) => !CALCULATED_EVENTS.includes(String(row.eventType)),
             ),
           ).toEqual([]);
         } finally {
@@ -705,9 +823,15 @@ describe.skipIf(!process.env.DATABASE_URL)(
               String(item.order.reservationWindowStart).startsWith(serviceDate),
             )
             .map((item) => String(item.order.orderId));
-          expect(await selected({ serviceDate }), serviceDate).toEqual(
-            expect.arrayContaining([...needed, ...formerDay]),
-          );
+          for (const query of [
+            { serviceDate },
+            { serviceDateFrom: serviceDate },
+            { serviceDateTo: serviceDate },
+            { serviceDateFrom: serviceDate, serviceDateTo: serviceDate },
+          ])
+            expect(await selected(query), JSON.stringify(query)).toEqual(
+              expect.arrayContaining([...needed, ...formerDay]),
+            );
         }
       });
     });
@@ -771,9 +895,15 @@ describe.skipIf(!process.env.DATABASE_URL)(
 
     it("gives both monthly reports the figures the complete in-memory records give", async () => {
       const run = `brm-${randomUUID().slice(0, 8)}`;
-      const bundles = Object.values(reportCases(run));
+      const cases = reportCases(run);
+      const { order, complaints } = cases.afterTaipeiMidnight;
+      order.referralPassengerLifecycle = {
+        rating: { complaintCaseNo: complaints[0]!.caseNo },
+      };
+      const bundles = Object.values(cases);
       await withSeed(bundles, async () => {
-        const stored = databaseService(new ReportingRepository(database));
+        const repository = new ReportingRepository(database);
+        const stored = databaseService(repository);
         const memory = inMemoryService(bundles);
         for (const [from, to] of [
           ["2031-01", "2031-06"],
@@ -803,6 +933,20 @@ describe.skipIf(!process.env.DATABASE_URL)(
         );
         expect(
           statistics.reduce((sum, item) => sum + item.complaintCount, 0),
+        ).toBe(1);
+
+        // Without the rating tables the link on the order itself decides.
+        vi.spyOn(
+          repository,
+          "loadComplaintStatisticsSource",
+        ).mockRejectedValueOnce(new Error("rating tables unavailable"));
+        expect(
+          withoutClock(await stored.previewComplaintMonthlyStatistics(year)),
+        ).toEqual(withoutClock(statistics));
+        expect(
+          statistics
+            .flatMap((item) => item.drilldown!.complaintMonthlyStatistics)
+            .reduce((sum, month) => sum + month.lowRatingAuto!.createdCount, 0),
         ).toBe(1);
       });
     });
@@ -849,6 +993,12 @@ describe.skipIf(!process.env.DATABASE_URL)(
         const { controller, service } = orderListApi(
           new OwnedMobilityRepository(database),
         );
+        // One closed order from long ago: only `recentDays` may leave it out.
+        await database.query(
+          `UPDATE ops.phase1_owned_orders SET created_at = '2020-01-01'
+           WHERE order_id = $1`,
+          [`${run}-0000`],
+        );
         for (const recentDays of [undefined, "1"]) {
           const window =
             recentDays === undefined
@@ -861,7 +1011,7 @@ describe.skipIf(!process.env.DATABASE_URL)(
           const items = await service.listOrdersForRead(undefined, window);
           expect(
             items.filter((order) => order.orderId.startsWith(run)),
-          ).toHaveLength(count);
+          ).toHaveLength(recentDays === undefined ? count : count - 1);
           // Byte for byte what the ordinary JSON reply would carry.
           expect(
             body === JSON.stringify({ data: deepToSnakeCase({ items }), meta }),

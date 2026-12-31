@@ -6,16 +6,23 @@
 //
 // It builds one API image per commit from `git archive`, fills one synthetic
 // data set (order list over 19.1 MB on the wire, a trace-log sort that spills
-// 3.73-5.25 MB), gives every run its own copy of the database, replays the
-// renewal acceptance order of requests and compares what both versions answer.
+// 3.73-5.25 MB) and gives every run its own copy of that database. Both
+// versions then replay the renewal acceptance order of requests side by side:
 //
-// Every container, network and image it creates is named `brm-*`; containers
-// and the network are removed at the end. Nothing outside this VM is touched.
+//   auto  the deployed settings. Node sees the 512 MiB and caps its own heap.
+//   lazy  Node does not see the limit, so it collects late. Only here does the
+//         old version die the way shared dev did.
+//
+// It exits 1 when the candidate restarts, is killed, answers anything but 200,
+// or answers something else than the base. Everything it creates is named
+// `brm-*` and removed at the end (--keep leaves it). Nothing outside this VM
+// is touched. One run takes about ten minutes once the images are built.
 
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, statfsSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { cpus, loadavg, release } from "node:os";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -27,6 +34,8 @@ const PG_IMAGE = "postgis/postgis:16-3.4";
 const NETWORK = "brm-net";
 const PG = "brm-pg";
 const TEMPLATE = "brm_template";
+const MIN_FREE_DISK_BYTES = 20 * 1000 ** 3;
+const PROFILES = { auto: null, lazy: "--max-old-space-size=2048" };
 
 const SERVICE_DATE = "2026-12-31";
 const EMPTY_DATE = "2027-01-04";
@@ -45,7 +54,13 @@ const ORDER_LIST_MIN_BYTES = 19_100_000;
 const SPILL_BYTES = [3_727_360, 5_251_072];
 
 function parseArgs(argv) {
-  const args = { rounds: 3, base: null, candidate: null, out: null, keep: false };
+  const args = {
+    rounds: 3,
+    base: null,
+    candidate: null,
+    out: null,
+    keep: false,
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const name = argv[i];
     if (name === "--keep") args.keep = true;
@@ -95,8 +110,17 @@ function pipe(command, args, input) {
 const psql = (database, sql) =>
   pipe(
     "docker",
-    ["exec", "-i", PG, "psql", "-h", "127.0.0.1", "-U", "postgres", "-qAt"]
-      .concat(["-v", "ON_ERROR_STOP=1", "-d", database]),
+    [
+      "exec",
+      "-i",
+      PG,
+      "psql",
+      "-h",
+      "127.0.0.1",
+      "-U",
+      "postgres",
+      "-qAt",
+    ].concat(["-v", "ON_ERROR_STOP=1", "-d", database]),
     sql,
   );
 
@@ -144,7 +168,9 @@ function orderBundle(index) {
   const created = day + ((index * 397) % 1440) * 60_000;
   const createdAt = at(created);
   const reservation = index % 3 === 0;
-  const windowStart = reservation ? created + (index % 5) * 6 * 3_600_000 : null;
+  const windowStart = reservation
+    ? created + (index % 5) * 6 * 3_600_000
+    : null;
   const cancelled = index % 11 < 5;
   const assigned = !cancelled || index % 2 === 0;
   const reopened = assigned && index % 10 === 0;
@@ -326,7 +352,8 @@ function orderBundle(index) {
         proof: null,
       });
       trace("dispatch.assigned", start + 1 + offer * 2, { taskId });
-      if (!current) trace("dispatch.redispatch_required", start + 2, { taskId });
+      if (!current)
+        trace("dispatch.redispatch_required", start + 2, { taskId });
       if (finished) {
         trace("driver.arrived_pickup", 30, { taskId });
         trace("driver.started_trip", 34, { taskId });
@@ -712,7 +739,9 @@ async function measureTraceSpill() {
     TEMPLATE,
     "\\o /dev/null\nSELECT record FROM ops.phase1_dispatch_trace_logs ORDER BY created_at DESC;",
   );
-  const { stderr } = await exec("docker", ["logs", PG], { maxBuffer: 64 * MIB });
+  const { stderr } = await exec("docker", ["logs", PG], {
+    maxBuffer: 64 * MIB,
+  });
   const files = [...stderr.matchAll(/temporary file:.*size (\d+)/g)];
   return files.map((match) => Number(match[1]));
 }
@@ -824,16 +853,25 @@ function sampleMemory(id) {
 
 /** `die` and `oom` events of one container; docker clears OOMKilled on restart. */
 function watchEvents(name) {
-  const events = [];
+  let output = "";
   const child = spawn("docker", [
-    ...["events", "--format", "{{.Time}} {{.Action}} {{index .Actor.Attributes \"exitCode\"}}"],
+    ...[
+      "events",
+      "--format",
+      '{{.Time}} {{.Action}} {{index .Actor.Attributes "exitCode"}}',
+    ],
     ...["--filter", `container=${name}`],
     ...["--filter", "event=oom", "--filter", "event=die"],
   ]);
-  child.stdout.on("data", (chunk) =>
-    events.push(...String(chunk).trim().split("\n")),
-  );
-  return { events, stop: () => child.kill() };
+  child.stdout.on("data", (chunk) => (output += chunk));
+  return {
+    events: () =>
+      output
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => line.trim()),
+    stop: () => child.kill(),
+  };
 }
 
 // --------------------------------------------------------------- requests
@@ -900,7 +938,9 @@ const CLOCK_KEYS = new Set([
   "statistics_as_of",
 ]);
 const withoutClock = (value) =>
-  JSON.stringify(value, (key, item) => (CLOCK_KEYS.has(key) ? undefined : item));
+  JSON.stringify(value, (key, item) =>
+    CLOCK_KEYS.has(key) ? undefined : item,
+  );
 
 /** Create one export per format, wait for it and download it. */
 async function exportDaily(base, round) {
@@ -945,7 +985,7 @@ async function exportDaily(base, round) {
   );
   return {
     status: results.every((item) => item.status === 200) ? 200 : 0,
-    detail: results.map(({ rows: _rows, ...item }) => item),
+    detail: results.map((item) => ({ ...item, rows: undefined })),
     // Artifacts carry their creation time; the exported rows are compared.
     body: Buffer.from(JSON.stringify(results.map((item) => item.rows ?? null))),
     ms: null,
@@ -1008,6 +1048,16 @@ const canonical = (body) => {
   }
 };
 
+/** Fingerprints of the two report tables, without the time they were written. */
+async function storedReportTables(database) {
+  const output = await psql(
+    database,
+    `SELECT md5(COALESCE(string_agg((to_jsonb(r) - 'generated_at')::text, '|' ORDER BY r.service_date, r.order_id), '')) || ' ' || count(*) FROM reporting.dispatch_daily_records r;
+     SELECT md5(COALESCE(string_agg((to_jsonb(m) - 'generated_at')::text, '|' ORDER BY m.period_month, m.business_area, m.service_product_code), '')) || ' ' || count(*) FROM reporting.monthly_operations_summaries m;`,
+  );
+  return output.split("\n");
+}
+
 /** The acceptance order, `rounds` times, in one container. */
 async function runRounds({ name, image, rounds, memoryMib, nodeOptions }) {
   const container = await startApi({ name, image, memoryMib, nodeOptions });
@@ -1029,7 +1079,10 @@ async function runRounds({ name, image, rounds, memoryMib, nodeOptions }) {
   for (let round = 1; round <= rounds; round += 1) {
     for (const [step, run] of STEPS) {
       const before = await inspect(name);
-      if (!before.running || before.restartCount !== (steps.at(-1)?.restarts ?? 0))
+      if (
+        !before.running ||
+        before.restartCount !== (steps.at(-1)?.restarts ?? 0)
+      )
         base = await waitHealthy(name);
       sampler.take();
       const answer = await run(base, round);
@@ -1060,11 +1113,7 @@ async function runRounds({ name, image, rounds, memoryMib, nodeOptions }) {
   const tail = sampler.take();
   sampler.stop();
   watcher.stop();
-  const stored = await psql(
-    container.database,
-    `SELECT md5(COALESCE(string_agg((to_jsonb(r) - 'generated_at')::text, '|' ORDER BY r.service_date, r.order_id), '')) || ' ' || count(*) FROM reporting.dispatch_daily_records r;
-     SELECT md5(COALESCE(string_agg((to_jsonb(m) - 'generated_at')::text, '|' ORDER BY m.period_month, m.business_area, m.service_product_code), '')) || ' ' || count(*) FROM reporting.monthly_operations_summaries m;`,
-  );
+  const stored = await storedReportTables(container.database);
   return {
     answers,
     report: {
@@ -1076,35 +1125,351 @@ async function runRounds({ name, image, rounds, memoryMib, nodeOptions }) {
       idleMiB: mib(idle.current),
       idleAnonMiB: mib(idle.anon),
       restartCount: end.restartCount,
-      oomKilled: end.oomKilled,
-      events: watcher.events,
+      // docker clears OOMKilled when it restarts the container.
+      oomKilled:
+        end.oomKilled || watcher.events().some((event) => /\boom$/.test(event)),
+      events: watcher.events(),
       settledMiB: tail.currentMiB,
-      storedTables: stored.split("\n"),
+      storedTables: stored,
       steps,
     },
   };
 }
 
-export {
-  AGENCY_HEADERS,
-  COUNTS,
-  NETWORK,
-  ORDER_LIST_MIN_BYTES,
-  PG,
-  SERVICE_DATE,
-  SPILL_BYTES,
-  TEMPLATE,
-  buildImage,
-  docker,
-  get,
-  measureTraceSpill,
-  orderBundle,
-  psql,
-  runRounds,
-  seedSql,
-  send,
-  startApi,
-  startDatabase,
-  waitHealthy,
-  withoutClock,
+// ------------------------------------------------------------- comparison
+
+/**
+ * Every answer of both versions, step by step. A step the old version died in
+ * has no answer in that round; each step must still have one from each side.
+ */
+function compareRounds(runs) {
+  return STEPS.map(([step]) => step)
+    .filter((step) => step !== "report job list") // Random ids, wall-clock times.
+    .map((step) => {
+      const hashes = (version) =>
+        runs
+          .filter((run) => run.version === version)
+          .flatMap((run) => run.steps)
+          .filter((item) => item.step === step && item.status === 200)
+          .map((item) => item.contentSha256);
+      const base = hashes("base");
+      const candidate = hashes("candidate");
+      return {
+        step,
+        baseAnswers: base.length,
+        candidateAnswers: candidate.length,
+        same:
+          base.length > 0 &&
+          candidate.length > 0 &&
+          new Set([...base, ...candidate]).size === 1,
+        contentSha256: [...new Set([...base, ...candidate])],
+      };
+    });
+}
+
+/** Requests outside the acceptance order, answered with memory to spare. */
+async function compareOtherRequests(images) {
+  const names = {
+    base: "brm-compare-base",
+    candidate: "brm-compare-candidate",
+  };
+  const bases = {};
+  for (const [version, image] of Object.entries(images)) {
+    await startApi({ name: names[version], image, memoryMib: 2048 });
+    bases[version] = await waitHealthy(names[version]);
+  }
+  const day = await send(
+    bases.base,
+    get(`${DAILY}?serviceDate=${SERVICE_DATE}`),
+  );
+  const rows = Object.values(JSON.parse(day.body).data).find(Array.isArray);
+  const filters = ["order_id", "order_source", "tenant_id", "partner_id"]
+    .concat(["service_product_code", "final_status"])
+    .map((field) => [field, rows.find((row) => row[field])?.[field]])
+    .filter(([, value]) => value)
+    .map(([field, value]) => [
+      field.replace(/_(\w)/g, (_, letter) => letter.toUpperCase()),
+      encodeURIComponent(value),
+    ]);
+  const requests = [
+    get(`${DAILY}?serviceDate=2026-12-30`),
+    get(`${DAILY}?serviceDate=2026-11-30`),
+    get(`${DAILY}?serviceDateFrom=2026-12-01&serviceDateTo=2026-12-31`),
+    get(`${DAILY}?serviceDateFrom=2026-12-20`),
+    get(`${DAILY}?serviceDateTo=2026-05-10`),
+    get(DAILY),
+    ...filters.map(([name, value]) => get(`${DAILY}?${name}=${value}`)),
+    ...filters.map(([name, value]) =>
+      get(`${DAILY}?serviceDate=${SERVICE_DATE}&${name}=${value}`),
+    ),
+    post(`${DAILY}/rebuild`, {
+      serviceDateFrom: "2026-12-29",
+      serviceDateTo: "2026-12-31",
+    }),
+    post(`${DAILY}/rebuild`, {}),
+    get(DAILY),
+    get("/api/orders"),
+    get("/api/orders?recentDays=1"),
+    get("/api/orders?recentDays=30"),
+    get("/api/orders?recentDays=0"),
+    get(
+      "/api/reports/operations-summary/preview?periodMonthFrom=2026-04&periodMonthTo=2026-09",
+    ),
+    get(
+      "/api/agency/reports/complaint-monthly-statistics?periodMonthFrom=2026-05&periodMonthTo=2026-10",
+      AGENCY_HEADERS,
+    ),
+  ];
+  const results = [];
+  for (const request of requests) {
+    const [base, candidate] = await Promise.all([
+      send(bases.base, request),
+      send(bases.candidate, request),
+    ]);
+    const texts = [canonical(base.body), canonical(candidate.body)];
+    results.push({
+      request: `${request.method} ${request.path}${request.body ? ` ${request.body}` : ""}`,
+      status: [base.status, candidate.status],
+      contentType: [base.contentType, candidate.contentType],
+      bytes: [base.body.length, candidate.body.length],
+      ms: [base.ms, candidate.ms],
+      contentSha256: sha256(texts[0]),
+      same:
+        base.status !== 0 &&
+        base.status === candidate.status &&
+        base.contentType === candidate.contentType &&
+        texts[0] === texts[1],
+    });
+  }
+  const stored = await Promise.all(
+    Object.values(names).map((name) =>
+      storedReportTables(name.replaceAll("-", "_")),
+    ),
+  );
+  for (const name of Object.values(names)) await docker("rm", "-fv", name);
+  return {
+    requests: results,
+    storedTables: { base: stored[0], candidate: stored[1] },
+    storedSame: stored[0].join() === stored[1].join(),
+  };
+}
+
+// ---------------------------------------------------------- order list stages
+
+/**
+ * Runs inside the image: live heap after a forced collection while each form
+ * of the complete order list is held. The old route held every form for all
+ * orders; the new one holds the finished reply and one small batch.
+ */
+const STAGE_SCRIPT = String.raw`
+require("reflect-metadata");
+const { DatabaseService } = require("/app/dist/common/db");
+const { OwnedMobilityRepository } = require("/app/dist/modules/owned-mobility/owned-mobility.repository.js");
+const { OwnedMobilityService } = require("/app/dist/modules/owned-mobility/owned-mobility.service.js");
+const { OwnedMobilityController } = require("/app/dist/modules/owned-mobility/owned-mobility.controller.js");
+const { deepToSnakeCase } = require("/app/dist/common/snake-case.interceptor.js");
+const live = () => {
+  gc(); gc();
+  const { heapUsed, external } = process.memoryUsage();
+  return heapUsed + external;
 };
+(async () => {
+  const database = new DatabaseService();
+  const repository = new OwnedMobilityRepository(database);
+  const service = new OwnedMobilityService({}, {}, {}, {}, undefined, repository);
+  const stages = {};
+  const mib = (bytes) => Math.round((bytes / 1048576) * 10) / 10;
+  await repository.listOrdersForRead([]);
+  await database.query("SELECT 1");
+  let before = live();
+  if (process.argv[2] === "base") {
+    const held = {};
+    const step = async (name, make) => {
+      held[name] = await make();
+      const now = live();
+      stages[name] = mib(now - before);
+      before = now;
+    };
+    const start = before;
+    await step("read", () => repository.listOrdersForRead());
+    await step("clone", () => held.read.map((order) => service.cloneOrder(order)));
+    await step("snakeCase", () => deepToSnakeCase({ data: { items: held.clone } }));
+    await step("json", () => JSON.stringify(held.snakeCase));
+    await step("body", () => Buffer.from(held.json));
+    stages.allForms = mib(before - start);
+    stages.bytes = held.body.length;
+  } else {
+    const controller = new OwnedMobilityController(service, {});
+    const clone = service.cloneOrder.bind(service);
+    let count = 0;
+    let peak = 0;
+    service.cloneOrder = (order) => {
+      const copy = clone(order);
+      count += 1;
+      if (count % 230 === 0) peak = Math.max(peak, live() - before);
+      return copy;
+    };
+    const reply = await controller.listOrders();
+    stages.reply = mib(live() - before);
+    stages.peakWhileReading = mib(Math.max(peak, live() - before));
+    stages.bytes = reply.options.length;
+    stages.orders = count;
+  }
+  console.log(JSON.stringify(stages));
+  process.exit(0);
+})().catch((error) => { console.error(error); process.exit(1); });
+`;
+
+async function measureStages(version, image) {
+  const output = await pipe(
+    "docker",
+    [
+      ...["run", "--rm", "-i", "--name", `brm-stages-${version}`],
+      ...["--network", NETWORK, "-e", "DATABASE_POOL_MAX=6", "-e"],
+      `DATABASE_URL=postgresql://postgres:postgres@${PG}:5432/${TEMPLATE}`,
+      ...[image, "node", "--expose-gc", "-", version],
+    ],
+    STAGE_SCRIPT,
+  );
+  return JSON.parse(output.split("\n").at(-1));
+}
+
+// ------------------------------------------------------------------- main
+
+const passed = (run) =>
+  run.restartCount === 0 &&
+  !run.oomKilled &&
+  run.steps.every((step) => step.status === 200 || step.status === 201);
+
+function printRuns(runs) {
+  for (const run of runs) {
+    log(
+      `${run.version} ${run.profile}: idle ${run.idleMiB} MiB, restarts ${run.restartCount}, OOMKilled ${run.oomKilled}`,
+    );
+    for (const [step] of STEPS) {
+      const cells = run.steps
+        .filter((item) => item.step === step)
+        .map((item) => `${item.status || item.error}/${item.peakMiB}`);
+      console.log(`  ${step.padEnd(42)} ${cells.join("  ")}`);
+    }
+  }
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const disk = statfsSync("/");
+  const freeBytes = disk.bavail * disk.bsize;
+  if (freeBytes < MIN_FREE_DISK_BYTES)
+    throw new Error(`Only ${mib(freeBytes)} MiB of disk is free; 20 GB needed`);
+  if (await docker("ps", "-aq", "--filter", "name=^brm-"))
+    throw new Error(
+      "brm-* containers exist: another run is active or was kept",
+    );
+  const git = async (...argv) =>
+    (await exec("git", argv, { cwd: ROOT })).stdout.trim();
+  const commits = {
+    base: await git("rev-parse", `${args.base}^{commit}`),
+    candidate: await git("rev-parse", `${args.candidate}^{commit}`),
+  };
+  const startedAt = new Date().toISOString();
+  const images = {};
+  try {
+    for (const [version, sha] of Object.entries(commits))
+      images[version] = await buildImage(sha);
+    await startDatabase();
+    const spill = await measureTraceSpill();
+
+    const runs = [];
+    for (const [profile, nodeOptions] of Object.entries(PROFILES)) {
+      log(`three rounds, both versions, profile ${profile}`);
+      const pair = await Promise.all(
+        Object.entries(images).map(async ([version, image]) => {
+          const { report } = await runRounds({
+            name: `brm-${version}-${profile}`,
+            image,
+            rounds: args.rounds,
+            memoryMib: LIMIT_MIB,
+            nodeOptions,
+          });
+          return { version, profile, commit: commits[version], ...report };
+        }),
+      );
+      runs.push(...pair);
+      for (const { container } of pair) await docker("rm", "-fv", container);
+    }
+
+    log("comparing other requests and measuring the order list stages");
+    const others = await compareOtherRequests(images);
+    const stages = {
+      base: await measureStages("base", images.base),
+      candidate: await measureStages("candidate", images.candidate),
+    };
+
+    const orderListBytes = Math.max(
+      ...runs
+        .flatMap((run) => run.steps)
+        .filter((step) => step.step === "order list")
+        .map((step) => step.bytes),
+    );
+    const rounds = compareRounds(runs);
+    const candidateRuns = runs.filter((run) => run.version === "candidate");
+    const checks = {
+      orderListLargeEnough: orderListBytes >= ORDER_LIST_MIN_BYTES,
+      traceSortSpillInRange:
+        spill.length > 0 &&
+        spill.every((size) => size >= SPILL_BYTES[0] && size <= SPILL_BYTES[1]),
+      candidateSurvivesEveryRound: candidateRuns.every(passed),
+      sameAnswersInRounds: rounds.every((item) => item.same),
+      sameAnswersToOtherRequests: others.requests.every((item) => item.same),
+      sameStoredReportTables:
+        others.storedSame &&
+        new Set(runs.map((run) => run.storedTables.join())).size === 1,
+    };
+    const result = {
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      commits,
+      environment: {
+        docker: await docker("version", "--format", "{{.Server.Version}}"),
+        kernel: release(),
+        cpus: cpus().length,
+        loadAverage: loadavg(),
+        node: await docker(
+          ...["run", "--rm", images.candidate, "node", "--version"],
+        ),
+      },
+      dataSet: { ...COUNTS, orderListBytes, traceSortSpillBytes: spill },
+      checks,
+      baseKilledIn: runs
+        .filter((run) => run.version === "base" && !passed(run))
+        .map((run) => run.profile),
+      runs,
+      rounds,
+      others,
+      orderListStagesMiB: stages,
+    };
+    if (args.out) {
+      mkdirSync(args.out, { recursive: true });
+      writeFileSync(
+        join(args.out, "container-memory.json"),
+        `${JSON.stringify(result, null, 2)}\n`,
+      );
+    }
+    printRuns(runs);
+    for (const item of [...rounds, ...others.requests].filter((x) => !x.same))
+      console.log(`  DIFFERENT ${item.step ?? item.request}`);
+    console.log(JSON.stringify({ dataSet: result.dataSet, stages, checks }));
+    console.log(`base killed in: ${result.baseKilledIn.join(", ") || "none"}`);
+    if (!Object.values(checks).every(Boolean)) process.exitCode = 1;
+  } finally {
+    if (!args.keep) {
+      const left = await docker("ps", "-aq", "--filter", "name=^brm-");
+      if (left) await docker("rm", "-fv", ...left.split("\n"));
+      await docker("network", "rm", NETWORK).catch(() => undefined);
+      for (const image of Object.values(images))
+        await docker("rmi", image).catch(() => undefined);
+    }
+  }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) await main();
