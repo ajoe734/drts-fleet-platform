@@ -27,6 +27,10 @@ SOURCE_ROOT = Path(__file__).resolve().parents[3]
 # which ORCH-HOOK-PATH-001 moved off the pointer entirely.
 POINTER_NAME = "active"
 
+# How long after it was started the dashboard may still look for its folder. It
+# takes seconds, or half a minute while the host boots.
+START_LIMIT = 3600.0
+
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -129,25 +133,42 @@ def shown_by(process: Path) -> dict[str, bytes]:
     return shown
 
 
-def activations(manifest: dict) -> list[list[str]]:
-    """The releases the pointer has named and since when, newest first, as far back as that is known without a gap."""
-    latest = [manifest.get("active"), manifest.get("activated_at")]
-    recorded = manifest.get("activations") or []
-    # An older version of this file moves the pointer without recording it here.
-    return recorded if recorded[:1] == [latest] else [latest] if all(latest) else []
+def pointer_moves(audit_log: Path, active: str | None) -> list[tuple[str, float, bool]]:
+    """What the pointer was moved to, newest first: the release, a time, and whether it was there by then.
+
+    `activate` logs a move before it makes it and once more when it has, because
+    a service may start in between, and the move may be undone. Each made move
+    also says what the pointer named before, and the list ends where one is missing.
+    """
+    moves: list[tuple[str, float, bool]] = []
+    try:
+        with audit_log.open(encoding="utf-8", errors="replace") as log:
+            lines = [line for line in log if '"mode": "activat' in line]
+        for line in reversed(lines):
+            record = json.loads(line)
+            made = record["mode"] == "activate"
+            if made:
+                if record["release"] != active:
+                    break
+                active = record["previous_active"]
+            moves.append((record["release"], datetime.fromisoformat(record["ts"]).timestamp(), made))
+    except (OSError, ValueError, KeyError):
+        pass  # What came before is not known.
+    return moves
 
 
-def named_since(manifest: dict, moment: float) -> set[str] | None:
-    """The releases the pointer has named at that time or later, or None if the record does not go back that far."""
+def named_between(moves: list[tuple[str, float, bool]], start: float, end: float) -> set[str] | None:
+    """The releases the pointer may have named in that time, or None if the log does not go back that far."""
     names = set()
-    for name, since in activations(manifest):
-        names.add(name)
-        if datetime.fromisoformat(since).timestamp() <= moment:
+    for name, moment, made in moves:
+        if moment <= end:
+            names.add(name)
+        if made and moment <= start:
             return names
     return None
 
 
-def releases_in_use(releases_dir: Path, releases: Iterable[Path], manifest: dict) -> tuple[set[str], str | None]:
+def releases_in_use(releases_dir: Path, releases: Iterable[Path], moves: list[tuple[str, float, bool]]) -> tuple[set[str], str | None]:
     """Releases a live process runs from, or may run from; and why that is not known for some process.
 
     Activation moves the pointer, not the processes already running: on
@@ -187,13 +208,16 @@ def releases_in_use(releases_dir: Path, releases: Iterable[Path], manifest: dict
             continue
         # The pointer does not say which release it named when the process went
         # through it. It is one of those it has named since the process began.
-        named = named_since(manifest, started)
-        # run-dashboard.sh enters the directory before it starts the server: PWD
-        # still says `active`, and the kernel says which release that is.
+        named = named_between(moves, started, float("inf"))
+        # The dashboard outlives many activations and looks only while it starts.
+        # run-dashboard.sh shows that it is one: it enters the directory first, so
+        # PWD still says `active` and the kernel says which release that was. The
+        # server may be from a later one, if the pointer moved during the start.
         inside = os.path.dirname(here) == folder and b"PWD=" + pointer in variables.split(b"\0")
-        entered = os.fsdecode(os.path.basename(here))
-        if not inside or (named is not None and entered not in named):
-            used.update(patterns if named is None else named)
+        entered = os.fsdecode(os.path.basename(here)).removesuffix(" (deleted)")
+        if inside and entered in (named or ()):
+            named = named_between(moves, started, started + START_LIMIT)
+        used.update(patterns if named is None else named)
     return used, unread
 
 
@@ -207,11 +231,12 @@ def protected_names(manifest: dict, pointed: Iterable[str], releases: Iterable[P
     return names
 
 
-def write_manifest(path: Path, manifest: dict) -> None:
+def written_manifest(path: Path, manifest: dict) -> Path:
+    """The new manifest, next to the one it is to replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(path.suffix + ".tmp")
     temp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    temp.replace(path)
+    return temp
 
 
 def activation_lock(releases_dir: Path):
@@ -312,18 +337,19 @@ def select_release(args, target, *, verified, expected=None):
         if expected and (old_active != expected or (args.releases_dir / POINTER_NAME).resolve().name != expected):
             raise RuntimeError("release selector changed")
         previous = [name for name in [old_active, *manifest.get("previous", [])] if name and name != target.name]
-        activated_at = now()
-        history = [[target.name, activated_at], *activations(manifest)][:100]
-        manifest.update({"schema_version": 1, "active": target.name, "previous": previous[:2],
-                         "activated_at": activated_at, "activations": history})
+        manifest.update({"schema_version": 1, "active": target.name, "previous": previous[:2], "activated_at": now()})
         pointer = args.releases_dir / POINTER_NAME
         temporary = args.releases_dir / f".{POINTER_NAME}.tmp"
         if temporary.exists() or temporary.is_symlink():
             temporary.unlink()
         temporary.symlink_to(target.name)
+        # A full disk shows here, before anything has moved.
+        written = written_manifest(args.manifest, manifest)
+        # From now on a service may start from this release, even if the move is undone.
+        _audit(args, {"ts": now(), "mode": "activating", "release": target.name, "previous_active": old_active})
         temporary.replace(pointer)
         try:
-            write_manifest(args.manifest, manifest)
+            written.replace(args.manifest)
         except OSError:
             if old_active:
                 temporary.symlink_to(old_active)
@@ -343,6 +369,9 @@ def select_release(args, target, *, verified, expected=None):
         "previous_active": old_active,
         "verified": verified,
     })
+    # The kernel dates a process to a hundredth of a second, rounded down. One that
+    # is started once this returns must not look older than the move.
+    time.sleep(0.02)
     print(json.dumps(manifest, indent=2, sort_keys=True))
     return 0
 
@@ -362,7 +391,8 @@ def prune(args: argparse.Namespace) -> int:
     worktrees = registered_worktrees(args.repo_root)
     releases, pointed, unread = survey(args.releases_dir, worktrees)
     protected = protected_names(manifest, pointed or (), releases, args.keep)
-    in_use, unread_process = releases_in_use(args.releases_dir, releases, manifest)
+    moves = pointer_moves(args.audit_log, manifest.get("active"))
+    in_use, unread_process = releases_in_use(args.releases_dir, releases, moves)
     candidates = []
     # What could not be read or checked stays, and the rest get their turn.
     for release in [*releases, *unread]:

@@ -258,14 +258,12 @@ class ReleaseLifecycleTests(unittest.TestCase):
             pointer.symlink_to(live)
             other = Path(tmpdir) / "other"
             (other / "active").mkdir(parents=True)
+            (other / old).mkdir()
             odd_name = Path(tmpdir) / "python3-儀表板"  # Cut at 15 bytes, inside the last character.
             odd_name.symlink_to(shutil.which("sh"))
 
-            def hours(count: float) -> str:
-                return datetime.fromtimestamp(time.time() + count * 3600, timezone.utc).isoformat()
-
-            history = [[live, hours(2)], [later, hours(1)], [old, hours(-1)], [before, hours(-2)]]
-            manifest = {"active": live, "activated_at": history[0][1], "activations": history}
+            began = time.time()
+            moves = [(name, began + hours * 3600, True) for name, hours in [(live, 2), (later, 0.5), (old, -1), (before, -2)]]
 
             def in_use(argument: object = "", cwd: Path = repo, shell: Path | str = "sh", argv: tuple[str, ...] = (),
                        restored: bool = False, **variables: object) -> set[str]:
@@ -277,7 +275,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
                         cwd.rmdir()
                         cwd.mkdir()
                     with showing(Path("/proc") / (said if said.isdigit() else str(process.pid))):
-                        used, unread = LIFECYCLE.releases_in_use(releases, [releases / name for name in names], manifest)
+                        used, unread = LIFECYCLE.releases_in_use(releases, [releases / name for name in names], moves)
                     self.assertIsNone(unread)
                     return used
                 finally:
@@ -304,10 +302,13 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("the settings of a worker, at the end", {old}, {"argument": json.dumps({"cwd": str(releases / old)})}),
                 ("inside a release", {old}, {"cwd": releases / old}),
                 ("inside a release that was removed and put back", {old}, {"cwd": releases / old, "restored": True}),
-                ("run-dashboard.sh, which enters the pointer first", {old}, {"argument": pointer / service, "cwd": releases / old, "PWD": pointer}),
+                # The pointer moved to `later` within the time that a start may take, and to `live` after it.
+                ("run-dashboard.sh, which enters the pointer first", {old, later}, {"argument": pointer / service, "cwd": releases / old, "PWD": pointer}),
+                ("run-dashboard.sh, after its release was removed and put back", {old, later}, {"argument": pointer / service, "cwd": releases / old, "PWD": pointer, "restored": True}),
                 ("a shell that entered it before the pointer moved", {before, *since}, {"argument": pointer / service, "cwd": releases / before, "PWD": pointer}),
                 ("one that entered a release by its own name", since, {"argument": pointer / service, "cwd": releases / old, "PWD": releases / old}),
                 ("one that has left", since, {"argument": pointer / service, "PWD": pointer}),
+                ("one that has left for a folder of that name", since, {"argument": pointer / service, "cwd": other / old, "PWD": pointer}),
                 ("another pointer of that name", set(), {"argument": f"active/{service}", "cwd": other}),
                 ("a longer name", set(), {"argument": f"{pointer}-not/{service}", "PYTHONPATH": f"{releases / old}-not"}),
                 ("a prompt that quotes a relative path", set(), {"argument": f"please check .artifacts/releases/active/{service}\nand `.artifacts/releases/active`, and {old}"}),
@@ -318,15 +319,16 @@ class ReleaseLifecycleTests(unittest.TestCase):
             fork = "import os, sys\nchild = os.fork()\nif child: print(child, flush=True); os.wait()\nelse: sys.stdin.read()"
             self.assertEqual(in_use(argv=(sys.executable, "-S", "-c", fork, str(pointer / service))), set(names),
                              "a fork that never turned into another program runs what its parent had loaded")
-            manifest["activations"] = history[:2]
-            for variables in ({}, {"PWD": pointer}):
-                self.assertEqual(in_use(pointer / service, **variables), set(names), "it began before the record does")
-            self.assertEqual(in_use(pointer / service, cwd=releases / old, PWD=pointer), {old})
-            manifest["activated_at"] = hours(-0.5)  # An older version of the tool moved the pointer.
-            self.assertEqual(in_use(pointer / service), {live})
-            manifest["activated_at"] = hours(3)
-            self.assertEqual(in_use(pointer / service), set(names))
-            self.assertEqual(LIFECYCLE.activations({"active": None, "previous": []}), [])
+            dashboard = {"argument": pointer / service, "cwd": releases / old, "PWD": pointer}
+            for label, log, expected in [
+                ("it began before the log does", moves[:2], set(names)),
+                ("a move begun before it, and never made", [(later, began - 1, False), *moves[2:]], {later, old}),
+                ("a move begun while it started, and made much later", [(live, began + 7200, True), (live, began + 60, False), *moves[2:]], {live, old}),
+            ]:
+                moves = log
+                with self.subTest(label):
+                    self.assertEqual(in_use(pointer / service), expected)
+                    self.assertEqual(in_use(**dashboard), expected)
 
     def test_a_wait_between_two_clocks_does_not_make_a_process_older(self) -> None:
         """It once put a worker before the activation it came after, and then every release was kept."""
@@ -339,24 +341,75 @@ class ReleaseLifecycleTests(unittest.TestCase):
         with mock.patch.object(time, "time", lambda: clock["now"]), mock.patch.object(time, "clock_gettime", boot_time):
             self.assertAlmostEqual(LIFECYCLE.booted_at(), 900)
 
-    def test_activation_records_when_the_pointer_named_which_release(self) -> None:
+    def test_a_move_of_the_pointer_is_logged_before_it_and_after_it(self) -> None:
+        """A service may start in between, and a move may be undone. Both releases can then be in use."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            manifest = root / "orchestrator-release.json"
-            for name in ("a", "b", "c", "d"):
-                (root / "releases" / f"orchestrator-{name}").mkdir(parents=True)
+            root = Path(tmpdir).resolve()
+            log, pointer = root / ".orchestrator" / "release-lifecycle.jsonl", root / "releases" / "active"
+            a, b, c = names = [f"orchestrator-{name}" for name in "abc"]
+            for name in names:
+                (root / "releases" / name).mkdir(parents=True)
 
-            def activate(name: str) -> dict:
-                result = self.run_script(root, "activate", "--skip-verify", f"orchestrator-{name}")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                return json.loads(manifest.read_text(encoding="utf-8"))
+            def moves(active: str) -> list[tuple[str, bool]]:
+                return [(name, made) for name, _, made in LIFECYCLE.pointer_moves(log, active)]
 
-            first, second = activate("a"), activate("b")
-            self.assertEqual(second["activations"], [["orchestrator-b", second["activated_at"]], ["orchestrator-a", first["activated_at"]]])
-            # An older version of the tool moves the pointer, and leaves the record as it was.
-            manifest.write_text(json.dumps({**second, "active": "orchestrator-c", "activated_at": "2020-01-01T00:00:00+00:00"}), encoding="utf-8")
-            last = activate("d")
-            self.assertEqual(last["activations"], [["orchestrator-d", last["activated_at"]], ["orchestrator-c", "2020-01-01T00:00:00+00:00"]])
+            def activate(name: str, broken: str = "") -> tuple[list, list[float]]:
+                """What the pointer and the log said at each step, and when the pointer moved. One step may fail."""
+                steps, times = [], []
+                real_replace, real_write = Path.replace, Path.write_text
+
+                def replace(path: Path, target: Path) -> Path:
+                    steps.append((target.name, os.path.exists(pointer) and pointer.resolve().name, moves(a)[:1]))
+                    if target.name == broken:
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    times.append(time.time())
+                    return real_replace(path, target)
+
+                def write(path: Path, *args: str, **options: str) -> int:
+                    if broken == "disk full":
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return real_write(path, *args, **options)
+
+                argv = [str(SCRIPT), "--repo-root", str(root), "--artifact-root", str(root), "activate", "--skip-verify", name]
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(Path, "replace", replace), mock.patch.object(Path, "write_text", write), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    if broken:
+                        self.assertRaises(OSError, LIFECYCLE.main)
+                    else:
+                        self.assertEqual(LIFECYCLE.main(), 0)
+                return steps, times
+
+            _, (moved, _) = activate(a)
+            (_, made, _), (_, begun, _) = LIFECYCLE.pointer_moves(log, a)
+            self.assertLessEqual(begun, moved)
+            self.assertLessEqual(moved, made)
+
+            steps, _ = activate(b, "orchestrator-release.json")
+            self.assertEqual(steps, [("active", a, [(b, False)]), ("orchestrator-release.json", b, [(b, False)]), ("active", b, [(b, False)])])
+            self.assertEqual((pointer.resolve().name, moves(a)), (a, [(b, False), (a, True), (a, False)]))
+            self.assertEqual(activate(c, "disk full"), ([], []))
+            self.assertEqual((pointer.resolve().name, len(moves(a))), (a, 3))
+
+            activate(c)
+            service = subprocess.Popen(["sh", "-c", "echo ready; read _"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            try:
+                service.stdout.readline()
+                started = LIFECYCLE.started_at(Path("/proc") / str(service.pid), LIFECYCLE.booted_at())
+                self.assertGreaterEqual(started, LIFECYCLE.pointer_moves(log, c)[0][1], "it was started after the move")
+            finally:
+                service.communicate()
+            known = [(c, True), (c, False), (b, False), (a, True), (a, False)]
+            self.assertEqual(moves(c), known)
+            self.assertEqual(moves(b), [], "a move to b is not in the log")
+            text = log.read_text(encoding="utf-8")
+            for label, broken in [("a move is not in the log", text.replace(f'"previous_active": "{a}", "release": "{c}"', f'"previous_active": "{b}", "release": "{c}"')),
+                                  ("half a line", text.replace('"mode": "activate", "pointer": "active", "previous_active": null', '"mode": "activate"{'))]:
+                with self.subTest(label):
+                    self.assertNotEqual(broken, text)
+                    log.write_text(broken, encoding="utf-8")
+                    self.assertEqual(moves(c), known[:3])
+            log.unlink()
+            self.assertEqual(moves(c), [])
 
     def test_services_keep_their_release_and_do_not_hold_the_others(self) -> None:
         """The dashboard finds its folder once, at the start, so a removed release is a 404 for every page.
@@ -369,11 +422,12 @@ class ReleaseLifecycleTests(unittest.TestCase):
         old, spare = release_name("old"), release_name("spare")
         with tempfile.TemporaryDirectory() as tmpdir:
             files = {path: (ROOT / path).read_text(encoding="utf-8") for path in scripts}
-            files[tools / "bin" / "ai-status.sh"] = "exit 0\n"  # Rebuilding the board is not under test.
+            # Rebuilding the board is not under test. It takes as long as this file is there.
+            files[tools / "bin" / "ai-status.sh"] = 'if [ -n "$HOLD" ]; then echo > "$HOLD"; while [ -e "$HOLD" ]; do sleep 0.05; done; fi\n'
             files[tools / "dashboard" / "index.html"] = "the page\n"
             files[tools / "worker_service.py"] = "import sys\nprint('ready', flush=True)\nsys.stdin.read()\n"
             repo, artifact_root = self._repo_with_old_releases(tmpdir, {release_name("next"): None, old: None, spare: None}, files)
-            releases = artifact_root / "releases"
+            releases, hold = artifact_root / "releases", Path(tmpdir) / "hold"
 
             def activate(name: str) -> None:
                 self.assertEqual(subprocess.run([str(SCRIPT), "--repo-root", str(repo), "activate", "--skip-verify", name], capture_output=True).returncode, 0)
@@ -393,33 +447,53 @@ class ReleaseLifecycleTests(unittest.TestCase):
             running, pages = [], []
             environment = {key: value for key, value in os.environ.items() if not key.startswith(("ORCH_", "AI_"))}
             try:
-                for script in scripts[:2]:
+                for script, held in [(scripts[0], ""), (scripts[1], ""), (scripts[0], str(hold))]:
                     with socket.socket() as free:
                         free.bind(("127.0.0.1", 0))
                         port = free.getsockname()[1]
                     pages.append(f"http://127.0.0.1:{port}/index.html")
                     # As the unit does.
                     running.append(subprocess.Popen(["/usr/bin/env", "bash", str(releases / "active" / script)], cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                                    stderr=subprocess.DEVNULL, env={**environment, "PORT": str(port), "PYTHONDONTWRITEBYTECODE": "1"}))
+                                                    stderr=subprocess.DEVNULL, env={**environment, "PORT": str(port), "PYTHONDONTWRITEBYTECODE": "1", "HOLD": held}))
                 running.append(subprocess.Popen([sys.executable, "-B", str(releases / "active" / tools / "worker_service.py")], cwd=tmpdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
                 self.assertEqual(running[-1].stdout.readline(), b"ready\n")
-                self.assertEqual([page(address) for address in pages], [b"the page\n"] * 2)
-                for name in ("next", "live"):
-                    activate(release_name(name))
+                self.assertEqual([page(address) for address in pages[:2]], [b"the page\n"] * 2)
+                while not hold.exists():
+                    self.assertIsNone(running[2].poll())
+                    time.sleep(0.05)
+                activate(release_name("next"))  # The third has entered `old`, and serves the pages of this one.
+                hold.unlink()
+                self.assertEqual(page(pages[2]), b"the page\n")
+                activate(release_name("live"))
                 manifest = artifact_root / "orchestrator-release.json"  # `old` is no longer the one to go back to.
                 manifest.write_text(json.dumps({**json.loads(manifest.read_text(encoding="utf-8")), "previous": []}), encoding="utf-8")
 
                 result, entries = prune(repo, artifact_root, "--apply")
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
-                self.assertEqual(entries[old]["reason"], "in_use")
+                self.assertEqual([entries[name]["reason"] for name in (old, release_name("next"))], ["in_use"] * 2)
                 self.assertTrue(entries[spare]["removed"])
-                self.assertEqual([process.poll() for process in running], [None] * 3)
-                self.assertEqual([page(address) for address in pages], [b"the page\n"] * 2)
+                self.assertEqual([process.poll() for process in running], [None] * 4)
+                self.assertEqual([page(address) for address in pages], [b"the page\n"] * 3)
 
-                for process in running[1:]:  # What is left is the one that shows which release it entered.
-                    process.kill()
-                    process.communicate()
-                _, entries = prune(repo, artifact_root, "--apply")
+                def leave_only(*remaining: subprocess.Popen) -> dict[str, dict]:
+                    for process in running:
+                        if process not in remaining:
+                            process.kill()
+                            process.communicate()
+                    return prune(repo, artifact_root, "--apply")[1]
+
+                entries = leave_only(running[0], running[2])
+                self.assertEqual([entries[name]["reason"] for name in (old, release_name("next"))], ["in_use"] * 2)
+                self.assertEqual([page(pages[0]), page(pages[2])], [b"the page\n"] * 2)
+
+                # The first has run for hours when the pointer moves, so it cannot have found its folder in `next`.
+                log = artifact_root / ".orchestrator" / "release-lifecycle.jsonl"
+                records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+                for record in records:
+                    if record.get("release") in (release_name("next"), release_name("live")):
+                        record["ts"] = datetime.fromtimestamp(time.time() + 7200, timezone.utc).isoformat()
+                log.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+                entries = leave_only(running[0])
                 self.assertEqual(entries[old]["reason"], "in_use")
                 self.assertTrue(entries[release_name("next")]["removed"])
                 self.assertEqual(page(pages[0]), b"the page\n")
