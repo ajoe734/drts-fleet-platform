@@ -38480,7 +38480,7 @@ describe("paired carrier media start phase", () => {
           eitherTime.map((isReadable) => ({ type, isReadable })),
         ),
       )(
-        "is not that of one whose StasisStart PBX tells after the $type of the next one, who has not entered yet (PBX can tell who has the id: $isReadable)",
+        "is not that of one whose StasisStart PBX tells after the $type of the next one, who has not entered yet, unless that one is on another PBX (PBX can tell who has the id: $isReadable)",
         async ({ type, isReadable }) => {
           const run = async (paired: boolean, isTimed: boolean) => {
             const c = inTurn(paired, [numbers.earlier, null, numbers.own]);
@@ -38509,36 +38509,49 @@ describe("paired carrier media start phase", () => {
             }
           };
           await eachWay(run);
+          const c = inTurn(true, [numbers.earlier, null, null]);
+          try {
+            const elsewhere = newsOf(c.callers[2]!.held, type);
+            await c.f.fireAri({ ...elsewhere, asterisk_id: "node-2" });
+            if (!isReadable) c.pbx.script.rest = isBusy;
+            await c.start(0);
+            await until(c.f, () => c.api.asked.length === 1);
+          } finally {
+            c.f.cleanup();
+          }
         },
       );
 
-      it("is not that of one who left in the millisecond in which PBX created the next one, if his StasisStart comes after that one is refused", async () => {
-        const run = async (paired: boolean, isGone: boolean) => {
-          const c = inTurn(paired, [numbers.earlier, null, numbers.own]);
-          const { f, pbx, api } = c;
-          const [left, next, he] = c.callers;
-          try {
-            next!.inbound.timestamp = next!.held.creationtime =
-              left!.inbound.timestamp;
-            await c.start(1, true);
-            await until(f, () => !pbx.held.has("chan-1"));
-            if (!isGone) pbx.held.set("chan-1", he!.held);
-            await c.enterLate(0, true);
-            expect(api.asked).toEqual([]);
-            await c.start(2);
-            expect({ paired, isGone, ...(await c.connect()) }).toEqual({
-              paired,
-              isGone,
-              ...isServedOnce,
-              asked: [numbers.own],
-              kept: numbers.own,
-            });
-          } finally {
-            f.cleanup();
-          }
-        };
-        await eachWay(run);
-      });
+      it.each(eitherTime.map((isTimed) => ({ isTimed })))(
+        "is not that of one who left in the millisecond in which PBX created the next one, if his StasisStart comes after that one is refused (creation time: $isTimed)",
+        async ({ isTimed }) => {
+          const run = async (paired: boolean, isGone: boolean) => {
+            const c = inTurn(paired, [numbers.earlier, null, numbers.own]);
+            const { f, pbx, api } = c;
+            const [left, next, he] = c.callers;
+            try {
+              next!.inbound.timestamp = next!.held.creationtime =
+                left!.inbound.timestamp;
+              await c.start(1, true);
+              await until(f, () => !pbx.held.has("chan-1"));
+              if (!isGone) pbx.held.set("chan-1", he!.held);
+              await c.enterLate(0, isTimed);
+              expect(api.asked).toEqual([]);
+              await c.start(2);
+              expect({ paired, isGone, ...(await c.connect()) }).toEqual({
+                paired,
+                isGone,
+                ...isServedOnce,
+                asked: [numbers.own],
+                kept: numbers.own,
+              });
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
 
       it.each(
         eitherTime.flatMap((isRefused) =>

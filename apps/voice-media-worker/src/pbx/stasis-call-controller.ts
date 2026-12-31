@@ -509,8 +509,13 @@ function canBeSame(a: ExternalMediaRef, b: ExternalMediaRef): boolean {
 }
 
 /** Whether both are different channels of one id, and PBX created `other` later
- * than `held`, or `held` had entered Stasis before. */
-function isNextOf(held: ExternalMediaRef, other: ExternalMediaRef): boolean {
+ * than `held`, or `held` had entered Stasis before. `orAtOnce`: or in the same
+ * millisecond, which does not tell who came first. */
+function isNextOf(
+  held: ExternalMediaRef,
+  other: ExternalMediaRef,
+  orAtOnce = false,
+): boolean {
   const createdAt = other.channel?.creationtime;
   return (
     isSameNode(held, other) &&
@@ -518,7 +523,8 @@ function isNextOf(held: ExternalMediaRef, other: ExternalMediaRef): boolean {
     !isEarlier(createdAt, held.channel?.creationtime) &&
     (isEarlier(held.channel?.creationtime, createdAt) ||
       isEarlier(held.startedAt, createdAt) ||
-      isEarlier(held.startedAt, other.startedAt))
+      isEarlier(held.startedAt, other.startedAt) ||
+      (orAtOnce && parseAriTime(held.startedAt) === parseAriTime(createdAt)))
   );
 }
 
@@ -1289,7 +1295,7 @@ export class StasisCallController extends EventEmitter {
           !this.draining &&
           (answer
             ? answer === "present" && caller.claimed
-            : this.hasNextKnown(caller));
+            : this.hasNextKnown(caller, true));
         if (!hasEndToJudge && !isInDoubt) break;
         answer = await this.whileHeld(caller, () => this.lookUp(caller));
       } else if (!this.canClaimIdOfLiveCaller(holder, event)) {
@@ -6547,14 +6553,12 @@ export class StasisCallController extends EventEmitter {
    * `caller`, and did not name him since. Two never have one id at a time, so he
    * is gone. The API must not even be asked to admit him: it keeps the caller
    * number of the first one whom it admits under an id, for the next one, too. */
-  private hasNextKnown(caller: HeldChannel): boolean {
+  private hasNextKnown(caller: HeldChannel, orAtOnce = false): boolean {
     if (caller.answeredTime !== undefined && !caller.claimed) return false;
     return [
       ...this.knownUnder(caller.channelId),
-      ...this.stasisNotesOf(caller).filter(
-        ({ type }) => type === "StasisStart" || type === "ChannelCreated",
-      ),
-    ].some((other) => isNextOf(asAnswered(caller), asAnswered(other)));
+      ...this.stasisNotesOf(caller),
+    ].some((other) => isNextOf(asAnswered(caller), other, orAtOnce));
   }
 
   /** Whether `earlier` entered Stasis before `caller` did, and is another
