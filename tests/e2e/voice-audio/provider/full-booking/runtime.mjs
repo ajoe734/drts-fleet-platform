@@ -777,6 +777,7 @@ export async function exercise({
       const baseline = await db.readOrderBaseline(run, lifecycle.orderId);
       const unauthorizedBaselineDrift =
         baseline.orderStatus === "cancelled" ||
+        baseline.orderRecordStatus === "cancelled" ||
         (lifecycle.pickupAt &&
           (!baseline.reservationWindowStart ||
             !matchesTaipeiSlot(
@@ -799,14 +800,18 @@ export async function exercise({
         throw Error("unauthorized_mutation");
       }
       const dispatchBaselineDrift =
-        !!lifecycle.dispatchResources &&
-        (baseline.dispatchLinked !== true ||
-          baseline.jobId !== lifecycle.dispatchResources.jobId ||
-          baseline.jobStatus !== "assigned" ||
-          baseline.assignmentId !== lifecycle.dispatchResources.assignmentId ||
-          baseline.activeAssignmentStatus !== "accepted" ||
-          baseline.taskId !== lifecycle.dispatchResources.taskId ||
-          baseline.activeTaskStatus !== "accepted");
+        baseline.orderStatusConsistent !== true ||
+        (lifecycle.orderStatus != null &&
+          baseline.orderRecordStatus !== lifecycle.orderStatus) ||
+        (!!lifecycle.dispatchResources &&
+          (baseline.dispatchLinked !== true ||
+            baseline.jobId !== lifecycle.dispatchResources.jobId ||
+            baseline.jobStatus !== "assigned" ||
+            baseline.assignmentId !==
+              lifecycle.dispatchResources.assignmentId ||
+            baseline.activeAssignmentStatus !== "accepted" ||
+            baseline.taskId !== lifecycle.dispatchResources.taskId ||
+            baseline.activeTaskStatus !== "accepted"));
       if (
         (lifecycle.orderVersion != null &&
           baseline.orderVersion !== lifecycle.orderVersion) ||
@@ -1006,11 +1011,17 @@ export async function exercise({
         AbortSignal.any([signal, AbortSignal.timeout(5000)]),
         async () => {
           const snap = await db.readOrderBaseline(run, lifecycleDelta.orderId);
-          return snap.orderStatus === "driver_accepted" ? snap : null;
+          return snap.orderStatus === "driver_accepted" &&
+            snap.orderRecordStatus === "driver_accepted" &&
+            snap.orderStatusConsistent === true
+            ? snap
+            : null;
         },
       );
       if (
         !lifecycleDelta?.dispatchResources ||
+        acceptedBaseline.orderStatusConsistent !== true ||
+        acceptedBaseline.orderRecordStatus !== "driver_accepted" ||
         acceptedBaseline.dispatchLinked !== true ||
         acceptedBaseline.jobId !== lifecycleDelta.dispatchResources.jobId ||
         acceptedBaseline.jobStatus !== "assigned" ||

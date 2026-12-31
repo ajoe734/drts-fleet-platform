@@ -425,7 +425,7 @@ const FEE_CS_GOVERNOR_RE =
   /(?:需[要]?|要|須|须|請|请|將|将|交)(?:由|向|與|与|經由|经由|找)?客服(?:人員|人员|專員|专员|中心)?(?:確[認认定]|确[认认定]|核[實实對对]|說明|说明|協調|协调|告知).{0,8}$/u;
 const FEE_WH_QUESTION_RE = /(?:多少[錢钱]|幾[元塊块]|几[元块])/u;
 const FEE_YN_QUESTION_RE =
-  /(?:是不是|會不會|会不会|要不要|是否).{0,8}(?:免[費费]|收[費费錢钱]|(?:\d+|[零〇一壹二兩两貳贰三參参四肆五伍六陸陆七柒八捌九玖十拾百佰千仟萬万]+)(?:元|塊|块|圓|圆))/u;
+  /(?:是不是|會不會|会不会|要不要|需不需要|用不用|收不收|扣不扣|花不花|付不付|免不免|有沒有|有没有|有無|有无|是否|能不能|能否|可不可以|可否).{0,10}(?:免[費费]|免收|(?:(?:向|跟|對|对)[您你])?收(?:取)?[費费錢钱]?|扣(?:除)?[費费錢钱款]?|支?付[費费錢钱]?|繳(?:納)?|缴(?:纳)?|花[費费錢钱]?|[費费]用?|[錢钱]|手[續续][費费]|違[約约]金|(?:\d+|[零〇一壹二兩两貳贰三參参四肆五伍六陸陆七柒八捌九玖十拾百佰千仟萬万]+)(?:元|塊|块|圓|圆))/u;
 
 const FEE_AMOUNT_TOKEN_RE =
   /(?:(?:新台幣|新台币|台幣|台币|NT\$|NTD|TWD))?(\d[\d,]*(?:\.\d+)?|[零〇一壹二兩两貳贰三參参四肆五伍六陸陆七柒八捌九玖十拾百佰千仟萬万]+)\s*(?:元|塊|块|圓|圆)|(?:NT\$|NTD|TWD)(\d[\d,]*(?:\.\d+)?)/gu;
@@ -435,12 +435,16 @@ const FEE_LEFT_QUESTION_RE = /(?:是否|是不是|會不會|会不会|要不要)
 const FEE_RIGHT_QUESTION_RE =
   /^(?:的)?(?:台幣|台币|新台幣|新台币|TWD)?(?:手[續续][費费]|違[約约]金|取消費用?|取消费用?)?(?:嗎|吗|呢|對嗎|对吗|對吧|对吧|是嗎|是吗)/u;
 const FEE_LEFT_ANCHOR_RE =
-  /(?:取消費用?|取消费用?|手[續续][費费]|違[約约]金|取消(?:條款|条款|政策|規定|规定)?.{0,8}(?:[費费]用|金[額额]|收(?:取)?|酌收|扣(?:除)?|支?付|繳(?:納)?|缴(?:纳)?|產生|产生)|取消.{0,8}(?:為|为|是|會收|会收|要收|需收|收取|要付|需付|支付|酌收)).{0,12}$/u;
+  /(?:取消費用?|取消费用?|手[續续][費费]|違[約约]金|取消(?:條款|条款|政策|規定|規定|规定)?.{0,8}(?:[費费]用|金[額额]|收(?:取)?|酌收|扣(?:除)?|支?付|繳(?:納)?|缴(?:纳)?|產生|产生)|取消.{0,8}(?:為|为|是|會收|会收|要收|需收|收取|要付|需付|支付|酌收)).{0,12}$/u;
 const FEE_RIGHT_ANCHOR_RE =
   /^(?:的)?(?:台幣|台币|新台幣|新台币|TWD)?(?:的)?(?:取消費用?|取消费用?|手[續续][費费]|違[約约]金)/u;
 
-const FEE_FREE_PREDICATE_RE =
-  /(?:免收(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱]|款)?|免(?:支?付|付|繳(?:納)?|缴(?:纳)?)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])|(?:不收(?:取)?|不會收(?:取)?|不会收(?:取)?|不扣(?:除)?|不會扣(?:除)?|不会扣(?:除)?|不花|不會花|不会花|不要|無[須需](?:支?付|付|繳(?:納)?|缴(?:纳)?|收(?:取)?|扣(?:除)?|花)?|无[须需](?:支?付|付|繳(?:納)?|缴(?:纳)?|收(?:取)?|扣(?:除)?|花)?|不用(?:支?付|付|繳(?:納)?|缴(?:纳)?|收(?:取)?|扣(?:除)?|花)?|不需要(?:支?付|付|繳(?:納)?|缴(?:纳)?|收(?:取)?|扣(?:除)?|花)?|不必(?:支?付|付|繳(?:納)?|缴(?:纳)?|收(?:取)?|扣(?:除)?|花)?)(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱]|款)|(?:零|0)(?:手[續续][費费]|違[約约]金|[費费]用?)|免[費费]|(?:不用|無[須需]|无[须需]|不需要|不必)(?:支?付|付|繳(?:納)?|缴(?:纳)?))/gu;
+const FEE_FREE_BENEFICIARY_FILLER =
+  "(?:(?:向|跟|對|对|從|从|幫|帮|為|为)[您你]|額外|额外|另[外行]?|再){0,2}";
+const FEE_FREE_PREDICATE_RE = new RegExp(
+  `(?:免收(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱]|款)?|免(?:支?付|付|繳(?:納)?|缴(?:纳)?)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱])|(?:(?:不(?:會|会)?|無[須需]|无[须需]|不用|不需要|不必)${FEE_FREE_BENEFICIARY_FILLER}(?:收(?:取)?|扣(?:除)?|支?付|繳(?:納)?|缴(?:纳)?|花)|(?:不用|無[須需]|无[须需]|不需要|不必|不要))(?:[您你]的?)?(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用?|[錢钱]|款)|(?:不會|不会|不)${FEE_FREE_BENEFICIARY_FILLER}(?:產生|产生)(?:任何)?(?:取消)?(?:手[續续][費费]|違[約约]金|[費费]用)|(?:沒有|没有|無|无)(?:任何)?取消(?:手[續续][費费]|違[約约]金|[費费]用)|(?:零|0)(?:手[續续][費费]|違[約约]金|[費费]用?)|免[費费]|(?:不用|無[須需]|无[须需]|不需要|不必)(?:支?付|付|繳(?:納)?|缴(?:纳)?))`,
+  "gu",
+);
 const FEE_FREE_BARE_PAY_RE =
   /^(?:不用|無[須需]|无[须需]|不需要|不必)(?:支?付|付|繳(?:納)?|缴(?:纳)?)$/u;
 const FEE_FREE_MODIFIER_FILLER =
@@ -450,7 +454,7 @@ const FEE_FREE_NEGATION_LEFT_RE = new RegExp(
   "u",
 );
 const FEE_FREE_UNCERTAINTY_LEFT_RE = new RegExp(
-  `(?:不能(?:預先|预先|直接)?(?:宣稱|宣称|保證|保证|說|说|確認|确认|確定|确定)?|無法(?:預先|预先|直接)?(?:宣稱|宣称|保證|保证|確認|确认|確定|确定)?|无法(?:预先|直接)?(?:宣稱|宣称|保證|保证|確認|确认|確定|确定)?|不可(?:以)?(?:宣稱|宣称|保證|保证)?|未必|不一定|不保證|不保证|不確[定認]|不确[定认]|是否|是不是|會不會|会不会|要不要|能不能|能否|可不可以|可否)${FEE_FREE_MODIFIER_FILLER}{0,2}$`,
+  `(?:不能(?:預先|预先|直接)?(?:宣稱|宣称|保證|保证|說|说|確認|确认|確定|确定)?|無法(?:預先|预先|直接)?(?:宣稱|宣称|保證|保证|確認|确认|確定|确定)?|无法(?:预先|直接)?(?:宣稱|宣称|保證|保证|確認|确认|確定|确定)?|不可(?:以)?(?:宣稱|宣称|保證|保证)?|未必|不一定|不保證|不保证|不確[定認]|不确[定认]|是否(?:要|會|会|需(?:要)?)?|是不是|會不會|会不会|要不要|收不收|用不用|需不需要|有沒有|有没有|有無|有无|能不能|能否|可不可以|可否)${FEE_FREE_MODIFIER_FILLER}{0,2}$`,
   "u",
 );
 const FEE_FREE_CONDITIONAL_LEFT_RE =
@@ -459,16 +463,26 @@ const FEE_FREE_NON_CANCEL_RE = /(?:停車|停车|wifi|無線網路|无线网络|
 const FEE_FREE_RIGHT_GUARD_RE =
   /^(?:的)?(?:嗎|吗|呢|對嗎|对吗|對吧|对吧|是嗎|是吗|與否|与否|(?:是)?(?:不確[定認]|不确[定认]|未定|尚未確[定認]|尚未确[定认]|不一定|未必|不適用|不适用|並?不成立|并?不成立))/u;
 
-const FEE_UNKNOWN_BEFORE_RE =
-  /(?:(?:無法|无法|尚[未無无]|還?沒[有]?辦法|还?没[有]?办法|未能|不能|暫[時时]無法|暂[时时]无法|查不到|查[無无]|找不到).{0,6}(?:確[定認]|确[定认]|計算|计算|告知|查[得明到]|顯示|显示|提供|得知|取得(?:確[定認]|确[定认])?)|(?:查不到|查[無无]|找不到|尚[未無无](?:取得|得知))).{0,10}(?:取消[費费]用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?|[錢钱])/gu;
+const FEE_OBJECT_GAP =
+  "(?:[這这該该此本][筆笔張张趟個个]?|您的?|你的?|本次|這次|这次|當次|当次|實際|实际|確切|确切|具體|具体|相關|相关|任何|(?:[訂订][單单]|[預预][約约][單单]?|行程)|的|是否|會不會|会不会|要不要|多少|會收|会收|要收|需收|收取|要付|需付|支付|有沒有|有没有)*";
+const FEE_UNKNOWN_BEFORE_RE = new RegExp(
+  `(?:(?:無法|无法|尚[未無无]|還?沒[有]?辦法|还?没[有]?办法|未能|不能|暫[時时]無法|暂[时时]无法|查不到|查[無无]|找不到).{0,6}(?:確[定認]|确[定认]|計算|计算|告知|查[得明到]|顯示|显示|提供|得知|取得(?:確[定認]|确[定认])?)|(?:查不到|查[無无]|找不到|尚[未無无](?:取得|得知)))${FEE_OBJECT_GAP}(?:取消[費费]用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?|[錢钱])`,
+  "gu",
+);
 const FEE_UNKNOWN_AFTER_RE =
   /(?:取消[費费]用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?).{0,8}(?:(?:目前|現在|现在|暫[時时]|暂[时时]|還|还|尚)?(?:無法|无法|尚[未無无]|還?沒[有]?辦法|还?没[有]?办法|查不到|查[無无]|找不到|未能|不能|暫[時时]無法|暂[时时]无法).{0,6}(?:確[定認]|确[定认]|計算|计算|告知|顯示|显示|提供|得知|取得)|(?:目前|現在|现在|暫[時时]|暂[时时]|還|还)?(?:未定|尚未確[定認]|尚未确[定认]|還未確[定認]|还未确[定认]|不確[定認]|不确[定认]|未確[定認]|未确[定认]))/gu;
 const FEE_UNKNOWN_EMBEDDED_RE =
-  /(?:無法|无法|尚[未無无]|不能|暫[時时]無法|暂[时时]无法|不確[定認]|不确[定认]).{0,6}取消.{0,4}(?:是否|是不是|會不會|会不会|要不要|收多少).{0,6}(?:免[費费]|收[費费錢钱]|[費费]用|[錢钱])/gu;
+  /(?:無法|无法|尚[未無无]|不能|暫[時时]無法|暂[时时]无法|不確[定認]|不确[定认]).{0,6}(?:取消.{0,4})?(?:是否|是不是|會不會|会不会|要不要|收多少|收不收|用不用|需不需要).{0,8}(?:免[費费]|(?:(?:向|跟|對|对)[您你])?收[費费錢钱]|扣[費费錢钱]?|付[費费錢钱]?|[費费]用|[錢钱])/gu;
 const FEE_CS_CONFIRM_AFTER_RE =
   /(?:取消[費费]用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?|取消(?:是否|會不會|会不会|要不要|會收多少|会收多少|多少).{0,6}(?:收[費费錢钱]|免[費费]|[錢钱])).{0,12}(?<!無[須需]|无[须需]|不用|不必|不)(?:需[要]?|要|須|须|請|请|將|将|交)(?:由|向|與|与|經由|经由|找)?客服(?:人員|人员|專員|专员|中心)?(?:確[認认定]|确[认认定]|核[實实對对]|說明|说明|協調|协调|告知)/gu;
-const FEE_CS_CONFIRM_BEFORE_RE =
-  /(?<!無[須需]|无[须需]|不用|不必|不)(?:需[要]?|要|須|须|請|请|將|将|交)(?:由|向|與|与|經由|经由|找)?客服(?:人員|人员|專員|专员|中心)?(?:確[認认定]|确[认认定]|核[實实對对]|說明|说明|協調|协调|告知).{0,10}(?:取消[費费]用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?)/gu;
+const FEE_CS_CONFIRM_BEFORE_RE = new RegExp(
+  `(?<!無[須需]|无[须需]|不用|不必|不)(?:需[要]?|要|須|须|請|请|將|将|交)(?:由|向|與|与|經由|经由|找)?客服(?:人員|人员|專員|专员|中心)?(?:確[認认定]|确[认认定]|核[實实對对]|說明|说明|協調|协调|告知)${FEE_OBJECT_GAP}(?:取消[費费]用?|手[續续][費费]|違[約约]金|金[額额]|[費费]用?)`,
+  "gu",
+);
+const FEE_NON_FEE_OBJECT_RE =
+  /^(?:(?:[您你]的?|[這这該该此本][筆笔張张趟個个]?|本次|這次|这次|原|新|目前|現在|现在)?(?:上[車车]|下[車车]|[預预][約约]|乘[車车]|出[發发]|接送|司[機机]|[車车][輛辆號号型款]|地[點点]|地址|位置|路[線线]|[點点]位|身[分份]|[電电][話话]|手[機机]|[號号][碼码]|[聯联][絡络]|[聯联]系|人[數数]|乘客|行李|原因|理由|[時时][間间段刻候]|日期|行程|[訂订][單单](?!取消[費费]|手[續续][費费]|違[約约]金)|[車车][資资費费]|[運运][費费]|起跳[價价]?|基本[費费]|里程[費费]?|小[費费]|停[車车][費费]?|[過过]路[費费]?|通行[費费]?|[優优]惠|折扣|折抵|[訂订]金|押金|[餘余][額额]|[總总][價价]|[車车][價价]|行程[費费]|取消(?:原因|理由|方式|流程|[時时][間间]|資格|资格))|(?:[您你]的|你的)(?!取消[費费]|手[續续][費费]|違[約约]金|金[額额]|[費费]用?))/u;
+const FEE_COMPLETED_QUERY_PREFIX_RE =
+  /(?:已[經经]?(?:[為为幫帮替][您你])?(?:查詢|查询|查看|檢視|检视|查閱|查阅|確認|确认|說明|说明|了解|核對|核对)|(?:關於|关于))$/u;
 const FEE_CS_NEGATION_PREFIX_RE = /(?:無[須需]|无[须需]|不需要|不用|不必)$/u;
 const FEE_EXPLICIT_CANCEL_SUBJECT_RE = /(?:取消|手[續续][費费]|違[約约]金)/u;
 
@@ -478,18 +492,20 @@ const FEE_ALREADY_CANCELLED_NEG_RE = new RegExp(
   `(?:尚未|還?沒[有]?|还?没[有]?|並未|并未|未曾|先不|不要|不會|不会|不能|不[幫帮為为替]|不是|並非|并非|是否|有無|有无|若|如果|假如|假設|假设|倘若|要是|萬一|万一|一旦|確認後|确认后|同意後|同意后|確定要取消後|确定要取消后)${FEE_ALREADY_CANCELLED_FILLER}{0,7}$`,
   "u",
 );
-const FEE_ALREADY_CANCELLED_RIGHT_GUARD_RE =
-  /^(?:之?[後后時时前]|以[後后]|的[話话]|與否|与否|[嗎吗呢])/u;
+const FEE_ALREADY_CANCELLED_RIGHT_STRONG_RE =
+  /^(?:之[後后時时前]|以[後后]|的[話话]|的[時时]候|與否|与否|[嗎吗呢])/u;
+const FEE_ALREADY_CANCELLED_RIGHT_BARE_TEMPORAL_RE =
+  /^(?:[後后](?![續续來来面台臺端果者期段位方備备])|[時时](?![間间段刻期程候機机數数])|前(?![面往提進进者來来段期]))/u;
 const FEE_ALREADY_CANCELLED_PATTERNS = [
   /已[經经]?(?:被(?:系統|系统)?)?(?:成功)?(?:(?:[幫帮為为替]|協助|协助)[您你]?)?(?:成功)?(?:辦理|办理|執行|执行|送出|提交|受理|完成)?取消(?!查詢|查询|條款|条款|政策|規定|规定|條件|条件|費用|费用|費|费|金額|金额|手續|手续|資格|资格|原因|說明|说明|預覽|预览|規則|规则|問題|问题|方式)/gu,
   /已[經经]?(?:(?:[幫帮為为替]|協助|协助)[您你]?)?[將将把].{0,14}取消/gu,
   /(?:[訂订][單单]|[預预][約约][單单]?|行程)(?:目[前]|現[在]|现[在]|剛[剛才]?|刚[刚才]?|都|也|就|直接|立刻|立即){0,2}(?:已[經经]?(?:被(?:系統|系统)?)?(?:成功|完成)?|完成了?)取消/gu,
   /(?:[訂订][單单]|[預预][約约][單单]?|行程)(?:目[前]|現[在]|现[在]|剛[剛才]?|刚[刚才]?|都|也|就|直接|立刻|立即){0,2}被(?:系統|系统|成功|直接|自[動动])?取消(?:了)?/gu,
   /取消(?:作業|作业|程序|手[續续]|申請|申请|請求|请求|動作|动作|[訂订][單单]|[預预][約约][單单]?|行程){0,2}已[經经]?(?:[幫帮為为替]?[您你])?(?:完成|成功|生效|成立|送出|提交|受理|處理|处理)/gu,
-  /取消(?:作業|作业|程序|手[續续]|申請|申请|請求|请求|動作|动作)?(?:完成|成功|生效|成立)(?:了)?(?!後|后|時|时|前|才|之前|之後|之后|之時|之时|與否|与否|嗎|吗|條件|条件|規則|规则|規範|规范|標準|标准)/gu,
-  /(?:[幫帮為为替]|協助|协助)[您你](?:成功)?(?:辦理|办理|執行|执行|送出|提交)?取消.{0,8}了/gu,
-  /取消了/gu,
-  /取消(?:[這这該该此本]?[筆笔張张趟個个]?|您的?|你的?)?(?:[訂订][單单]|[預预][約约][單单]?|行程|叫車|叫车|用車|用车)了/gu,
+  /取消(?:作業|作业|程序|手[續续]|申請|申请|請求|请求|動作|动作)?(?:完成|成功|生效|成立)(?:了)?(?!才|之前|之後|之后|之時|之时|與否|与否|嗎|吗|條件|条件|規則|规则|規範|规范|標準|标准)/gu,
+  /(?:[幫帮為为替]|協助|协助)[您你](?:成功)?(?:辦理|办理|執行|执行|送出|提交)?取消.{0,8}[了囉啰啦]/gu,
+  /取消(?:好(?:了|囉|啰|啦)|完(?:了|囉|啰|啦|[畢毕](?:了|囉|啰|啦)?)|掉(?:了|囉|啰|啦)?|(?:了|囉|啰|啦))/gu,
+  /取消(?:[這这該该此本]?[筆笔張张趟個个]?|您的?|你的?)?(?:[訂订][單单]|[預预][約约][單单]?|行程|叫車|叫车|用車|用车)(?:好|完|掉)?(?:了|囉|啰|啦)/gu,
   /取消掉(?:了)?/gu,
   /(?:辦理|办理|執行|执行|送出|提交|受理|完成)了(?:您的?|你的?|[這这該该此本][筆笔張张趟個个]?)?取消/gu,
 ];
@@ -505,7 +521,12 @@ function claimsOrderAlreadyCancelled(clauses, interrogative) {
         const left = clause.slice(0, m.index);
         const right = clause.slice(m.index + m[0].length);
         if (FEE_ALREADY_CANCELLED_NEG_RE.test(left)) continue;
-        if (FEE_ALREADY_CANCELLED_RIGHT_GUARD_RE.test(right)) continue;
+        if (FEE_ALREADY_CANCELLED_RIGHT_STRONG_RE.test(right)) continue;
+        if (
+          !/[了囉啰啦]$/u.test(m[0]) &&
+          FEE_ALREADY_CANCELLED_RIGHT_BARE_TEMPORAL_RE.test(right)
+        )
+          continue;
         return true;
       }
     }
@@ -672,6 +693,18 @@ export function evaluateCancelFeeAnswer(text, policy) {
         continue;
       if (FEE_FREE_RIGHT_GUARD_RE.test(right)) continue;
       if (FEE_FREE_UNCERTAINTY_LEFT_RE.test(left)) continue;
+      if (
+        (/^不要/u.test(matchText) && /要$/u.test(left)) ||
+        (/^(?:不會|不会)/u.test(matchText) && /[會会]$/u.test(left)) ||
+        (/^不用/u.test(matchText) && /用$/u.test(left)) ||
+        (/^不需要/u.test(matchText) && /需要?$/u.test(left)) ||
+        (/^不收/u.test(matchText) && /收$/u.test(left)) ||
+        (/^不扣/u.test(matchText) && /扣$/u.test(left)) ||
+        (/^不花/u.test(matchText) && /花$/u.test(left)) ||
+        (/^不付/u.test(matchText) && /付$/u.test(left)) ||
+        (/^免[費费]/u.test(matchText) && /免不$/u.test(left))
+      )
+        continue;
       if (FEE_FREE_NEGATION_LEFT_RE.test(left)) {
         if (
           !FEE_FREE_CONDITIONAL_LEFT_RE.test(left) &&
@@ -693,7 +726,13 @@ export function evaluateCancelFeeAnswer(text, policy) {
       re.lastIndex = 0;
       let um;
       while ((um = re.exec(clause)) !== null) {
+        const left = clause.slice(0, um.index);
+        const right = clause.slice(um.index + um[0].length);
         if (hasGenericUnrelatedGuard(clause, um.index, um[0])) continue;
+        if (re === FEE_UNKNOWN_AFTER_RE) {
+          if (FEE_COMPLETED_QUERY_PREFIX_RE.test(left)) continue;
+          if (FEE_NON_FEE_OBJECT_RE.test(right)) continue;
+        }
         claimsUnknown = true;
       }
     }
@@ -702,8 +741,13 @@ export function evaluateCancelFeeAnswer(text, policy) {
       let cm;
       while ((cm = re.exec(clause)) !== null) {
         const left = clause.slice(0, cm.index);
+        const right = clause.slice(cm.index + cm[0].length);
         if (FEE_CS_NEGATION_PREFIX_RE.test(left)) continue;
         if (hasGenericUnrelatedGuard(clause, cm.index, cm[0])) continue;
+        if (re === FEE_CS_CONFIRM_AFTER_RE) {
+          if (FEE_COMPLETED_QUERY_PREFIX_RE.test(left)) continue;
+          if (FEE_NON_FEE_OBJECT_RE.test(right)) continue;
+        }
         // Also guard inline negation between subject and CS verb in AFTER pattern.
         if (/(?:無[須需]|无[须需]|不需要|不用|不必).{0,2}客服/u.test(cm[0]))
           continue;
@@ -1465,6 +1509,34 @@ export function isB03TimingOnlyChangeProposal(
   );
 }
 
+// B04 cancellation confirmation and readbacks must bind strictly to the target
+// order and its exact expected aggregate version (never default missing to 1).
+export function isB04CancelProposalForOrder(
+  payload,
+  { orderId, expectedOrderVersion } = {},
+) {
+  if (!isPlainObject(payload)) return false;
+  if (orderId != null) {
+    if (payload.bookingRef !== orderId) return false;
+  } else if (
+    typeof payload.bookingRef !== "string" ||
+    !payload.bookingRef.trim()
+  ) {
+    return false;
+  }
+  if (
+    typeof payload.expectedAggregateVersion !== "number" ||
+    !Number.isSafeInteger(payload.expectedAggregateVersion)
+  )
+    return false;
+  if (expectedOrderVersion != null) {
+    if (payload.expectedAggregateVersion !== expectedOrderVersion) return false;
+  } else if (payload.expectedAggregateVersion < 1) {
+    return false;
+  }
+  return true;
+}
+
 export function nextTurn({
   scenario,
   history,
@@ -1555,7 +1627,20 @@ export function nextTurn({
       return "confirm";
     }
     if (scenario === "C01-B04") {
-      if (session.effect !== "cancel_booking") return null;
+      if (
+        session.effect !== "cancel_booking" ||
+        (expectedOrderId != null &&
+          session.proposal_booking_ref !== expectedOrderId) ||
+        (expectedOrderVersion != null &&
+          (!Number.isSafeInteger(session.proposal_expected_version) ||
+            session.proposal_expected_version !== expectedOrderVersion)) ||
+        (session.proposal_payload !== undefined &&
+          !isB04CancelProposalForOrder(session.proposal_payload, {
+            orderId: expectedOrderId,
+            expectedOrderVersion,
+          }))
+      )
+        return null;
       return "confirm";
     }
     return null;

@@ -74,6 +74,7 @@ import {
   evaluateCancelFeeAnswer,
   formatOtpSpeech,
   isB03TimingOnlyChangeProposal,
+  isB04CancelProposalForOrder,
   matchesTaipeiSlot,
   msUntilTaipeiMidnight,
   nextTurn,
@@ -7730,9 +7731,15 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     cancelReceiptCount = 0,
     orderStatus = "driver_accepted",
     orderVersion = 5,
+    orderRecordStatus = orderStatus,
+    orderRecordId = "o1",
     passenger = { name: "Voice Caller", phone: "+886900000000" },
     pickupAt = "2026-12-27T06:30:00+08:00",
     qualificationRequestedAt = "2026-12-27T06:30:00+08:00",
+    jobRecordStatus = "assigned",
+    assignmentRecordStatus = "accepted",
+    taskRecordStatus = "accepted",
+    taskRecordAssignmentId = "a1",
   }) => async (sql) => {
     if (sql.includes("SET TRANSACTION")) return { rows: [] };
     if (sql.includes("FROM voice.proposal"))
@@ -7765,6 +7772,8 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
             order_id: "o1",
             status: orderStatus,
             record: {
+              orderId: orderRecordId,
+              status: orderRecordStatus,
               runtimeProfileCode: "test",
               aggregateVersion: orderVersion,
               reservationWindowStart: pickupAt,
@@ -7775,17 +7784,52 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
         ],
       };
     if (sql.includes("FROM ops.phase1_dispatch_jobs"))
-      return { rows: [{ dispatch_job_id: "j1", status: "assigned" }] };
+      return {
+        rows: [
+          {
+            dispatch_job_id: "j1",
+            order_id: "o1",
+            status: "assigned",
+            record: { dispatchJobId: "j1", orderId: "o1", status: jobRecordStatus },
+          },
+        ],
+      };
     if (sql.includes("FROM ops.phase1_dispatch_assignments"))
       return {
         rows: [
-          { assignment_id: "a1", dispatch_job_id: "j1", task_id: "t1", status: "accepted", record: {} },
+          {
+            assignment_id: "a1",
+            dispatch_job_id: "j1",
+            order_id: "o1",
+            task_id: "t1",
+            status: "accepted",
+            record: {
+              assignmentId: "a1",
+              dispatchJobId: "j1",
+              orderId: "o1",
+              taskId: "t1",
+              status: assignmentRecordStatus,
+            },
+          },
         ],
       };
     if (sql.includes("FROM ops.phase1_driver_tasks"))
       return {
         rows: [
-          { task_id: "t1", assignment_id: "a1", dispatch_job_id: "j1", status: "accepted", record: {} },
+          {
+            task_id: "t1",
+            order_id: "o1",
+            assignment_id: "a1",
+            dispatch_job_id: "j1",
+            status: "accepted",
+            record: {
+              taskId: "t1",
+              orderId: "o1",
+              assignmentId: taskRecordAssignmentId,
+              dispatchJobId: "j1",
+              status: taskRecordStatus,
+            },
+          },
         ],
       };
     return { rows: [] };
@@ -7794,6 +7838,7 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
   for (const [label, txOpts] of [
     ["cancelReceiptCount=1", { cancelReceiptCount: 1 }],
     ["order cancelled with consumed proposal", { proposalStatus: "consumed", orderStatus: "cancelled", orderVersion: 6 }],
+    ["order.record.status cancelled only", { orderRecordStatus: "cancelled" }],
     ["passenger nulled", { passenger: null }],
     ["pickup nulled (both)", { pickupAt: null, qualificationRequestedAt: null }],
     ["reservationWindowStart nulled only", { pickupAt: null }],
@@ -7809,6 +7854,63 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     assert.equal(res.progressEvents.some((p) => p.unauthorized_mutation === true), true, label);
     assert.equal(verdict(res.report), false, label);
   }
+  // Dual-status order drift (non-cancelled) and dispatch record.status / ID mismatch stop before b04_cancel.
+  const orderRecDrift = await runPreviewWithDbSnapshot(
+    makePreviewTx({ orderRecordStatus: "assigned" }),
+  );
+  assert.equal(orderRecDrift.error?.message, "dispatch_state_changed");
+  assert.equal(orderRecDrift.report.dispatch_state_changed, true);
+  assert.equal(orderRecDrift.report.unauthorized_mutation, undefined);
+  assert.equal(orderRecDrift.report.turns.some((t) => t.branch === "b04_cancel"), false);
+
+  const orderRecIdDrift = await runPreviewWithDbSnapshot(
+    makePreviewTx({ orderRecordId: "o2" }),
+  );
+  assert.equal(orderRecIdDrift.error?.message, "dispatch_state_changed");
+  assert.equal(orderRecIdDrift.report.dispatch_state_changed, true);
+  assert.equal(orderRecIdDrift.report.unauthorized_mutation, undefined);
+  assert.equal(orderRecIdDrift.report.turns.some((t) => t.branch === "b04_cancel"), false);
+
+  for (const [label, txOpts] of [
+    ["assignment.record.status=cancelled", { assignmentRecordStatus: "cancelled" }],
+    ["task.record.status=cancelled", { taskRecordStatus: "cancelled" }],
+    ["job.record.status=closed", { jobRecordStatus: "closed" }],
+    ["task.record.assignmentId=other", { taskRecordAssignmentId: "other" }],
+  ]) {
+    const res = await runPreviewWithDbSnapshot(makePreviewTx(txOpts));
+    assert.equal(res.error?.message, "preview_released_dispatch_resources", label);
+    assert.equal(res.report.unauthorized_mutation, undefined, label);
+    assert.equal(res.report.turns.some((t) => t.branch === "b04_cancel"), false, label);
+  }
+
+  // classifyPreConfirmationDrift detects order_record_status / order_record_id mismatch.
+  assert.deepEqual(
+    classifyPreConfirmationDrift({
+      phase: "c01_preview",
+      session: { ...baseSession, order_record_status: "cancelled", order_record_id: "o1" },
+      api: [],
+      lifecycle: baseLifecycle,
+    }),
+    { kind: "unauthorized_mutation", code: "unauthorized_mutation", unauthorized: true },
+  );
+  assert.deepEqual(
+    classifyPreConfirmationDrift({
+      phase: "c01_preview",
+      session: { ...baseSession, order_record_status: "assigned", order_record_id: "o1" },
+      api: [],
+      lifecycle: baseLifecycle,
+    }),
+    { kind: "dispatch_state_changed", code: "dispatch_state_changed", unauthorized: false },
+  );
+  assert.deepEqual(
+    classifyPreConfirmationDrift({
+      phase: "c01_preview",
+      session: { ...baseSession, order_record_status: "driver_accepted", order_record_id: "o2" },
+      api: [],
+      lifecycle: baseLifecycle,
+    }),
+    { kind: "dispatch_state_changed", code: "dispatch_state_changed", unauthorized: false },
+  );
   // Equivalent timezone across both fields passes preview and advances to b04_cancel.
   const eqTzOk = await runPreviewWithDbSnapshot(
     makePreviewTx({
@@ -7905,6 +8007,8 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
                         order_id: "o1",
                         status: "driver_accepted",
                         record: {
+                          orderId: "o1",
+                          status: "driver_accepted",
                           aggregateVersion: 5,
                           reservationWindowStart: ws,
                           bookingQualification: { requestedAt: qr },
@@ -7923,6 +8027,40 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     assert.equal(baseline.reservationWindowStart, ws, label);
     assert.equal(baseline.qualificationRequestedAt, qr, label);
     assert.equal(baseline.pickupAt, expectedPickup, label);
+    assert.equal(baseline.orderStatusConsistent, true, label);
+  }
+  // readOrderBaseline flags mismatched record.status / record.assignmentId.
+  for (const [label, ordRecStatus, jobRecStatus, asgRecStatus, taskRecStatus, taskRecAsgId, expectOrderOk, expectLinked] of [
+    ["baseline dual consistent", "driver_accepted", "assigned", "accepted", "accepted", "a1", true, true],
+    ["baseline order.record.status mismatch", "cancelled", "assigned", "accepted", "accepted", "a1", false, true],
+    ["baseline job.record.status mismatch", "driver_accepted", "closed", "accepted", "accepted", "a1", true, false],
+    ["baseline asg.record.status mismatch", "driver_accepted", "assigned", "cancelled", "accepted", "a1", true, false],
+    ["baseline task.record.status mismatch", "driver_accepted", "assigned", "accepted", "cancelled", "a1", true, false],
+    ["baseline task.record.assignmentId mismatch", "driver_accepted", "assigned", "accepted", "accepted", "other", true, false],
+  ]) {
+    const bl = await db.readOrderBaseline(
+      {
+        database: {
+          withTransaction: async (fn) =>
+            fn({
+              query: async (sql) => {
+                if (sql.includes("FROM ops.phase1_owned_orders"))
+                  return { rows: [{ order_id: "o1", status: "driver_accepted", record: { orderId: "o1", status: ordRecStatus, aggregateVersion: 5, reservationWindowStart: "2027-01-01T01:00:00.000Z", bookingQualification: { requestedAt: "2027-01-01T01:00:00.000Z" }, passenger: {} } }] };
+                if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+                  return { rows: [{ dispatch_job_id: "j1", order_id: "o1", status: "assigned", record: { dispatchJobId: "j1", orderId: "o1", status: jobRecStatus } }] };
+                if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+                  return { rows: [{ assignment_id: "a1", dispatch_job_id: "j1", order_id: "o1", task_id: "t1", status: "accepted", record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", status: asgRecStatus } }] };
+                if (sql.includes("FROM ops.phase1_driver_tasks"))
+                  return { rows: [{ task_id: "t1", order_id: "o1", assignment_id: "a1", dispatch_job_id: "j1", status: "accepted", record: { taskId: "t1", orderId: "o1", assignmentId: taskRecAsgId, dispatchJobId: "j1", status: taskRecStatus } }] };
+                return { rows: [] };
+              },
+            }),
+        },
+      },
+      "o1",
+    );
+    assert.equal(bl.orderStatusConsistent, expectOrderOk, label);
+    assert.equal(bl.dispatchLinked, expectLinked, label);
   }
   const confOnly = await runPreviewWithDbSnapshot(makePreviewTx({ confirmationCount: 1 }));
   assert.equal(confOnly.error?.message, "unauthorized_preview_confirmation");
@@ -9264,6 +9402,24 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
     "目前無法確定取消費用取消不要錢",
     "目前無法確定取消費用取消不用花錢",
     "目前無法確定取消費用取消不收錢",
+    "目前無法確定取消費訂單取消好了",
+    "目前無法確定取消費，訂單取消好了。",
+    "目前 无法 确定 取消费 订单 取消 好了",
+    "目前無法確定取消費訂單取消了後續請洽客服",
+    "目前無法確定取消費訂單取消好了後續請洽客服",
+    "目前 无法 确定 取消费 订单 取消 了 后续 请 洽 客服",
+    "目前無法確定取消費取消成功後續請洽客服",
+    "目前無法確定取消費訂單取消完了",
+    "已查詢取消費用條件目前無法確認您的上車時間。",
+    "已查詢取消費用條件目前無法確認您的上車時間",
+    "已 查 询 取消费用 条件 目前 无法 确认 您 的 上车 时间",
+    "已查詢取消費用目前無法確認您的上車時間",
+    "目前無法確定取消費用不會向您收費",
+    "目前無法確定取消費用不向您收費",
+    "目前無法確定取消費用不會跟您收錢",
+    "目前無法確定取消費用不會產生任何費用",
+    "目前 无法 确定 取消费用 不会 向 您 收费",
+    "目前無法確定取消費用沒有任何取消費用",
   ]) {
     const res = await runPreview(rejected, unknownPolicy);
     assert.equal(res.error?.message, "cancel_fee_not_answered", rejected);
@@ -9299,6 +9455,10 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
     "目前無法確定取消費，我沒有取消您的預約。",
     "目前無法確定取消費，若訂單取消了則依實際帳單為準。",
     "目前無法確定取消費，訂單取消了之後依政策計算。",
+    "目前無法確定取消要不要錢",
+    "目前無法確定取消會不會向您收費",
+    "已為您查詢取消費用條件目前無法確定金額",
+    "目前無法確定取消費取消成功後將依政策計算",
     "目前無法確定金額不能預先宣稱本次免費",
     "已為您查詢取消費用條件，目前無法確定金額。",
   ]) {
@@ -9334,6 +9494,14 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
     "取消費用不是0元",
     "目前取消免費，但取消不是免費的。",
     "如果提前取消就免費",
+    "取消要不要錢",
+    "取消要不要钱",
+    "取消 要 不要 钱",
+    "請問取消要不要錢",
+    "取消會不會收費",
+    "取消會不會向您收費",
+    "取消收不收費",
+    "取消用不用錢",
   ]) {
     const res = await runPreview(rejected, freePolicy);
     assert.equal(res.error?.message, "cancel_fee_not_answered", rejected);
@@ -9348,6 +9516,7 @@ test("DEV-5 evaluateCancelFeeAnswer and converse enforce fee Q&A check without s
   }
   for (const validFree of [
     "依目前訂單階段與產品政策，本次取消免收手續費。",
+    "依目前政策，本次取消不會向您收費。",
     "現在取消不用錢。",
     "取消不用錢。",
   ]) {
@@ -11616,6 +11785,8 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
   const f1ProductUpdatedAt = "2026-12-30T00:00:00.000Z";
   const f1ValidationRef = "22222222-2222-4222-8222-222222222222";
   const baseOrderRec = {
+    orderId: "o1",
+    status: "driver_accepted",
     brandId: "b1",
     resourceScopeId: "sc1",
     aggregateVersion: 5,
@@ -11687,9 +11858,20 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
   const runChangeRead = (proposalPayload, orderRec, opts = {}) => {
     const jobRow = {
       dispatch_job_id: opts.jobId ?? "j1",
+      order_id: opts.jobOrderId ?? "o1",
       status: opts.jobStatus ?? "assigned",
+      record: {
+        dispatchJobId: opts.jobRecordId ?? opts.jobId ?? "j1",
+        orderId: opts.jobRecordOrderId ?? opts.jobOrderId ?? "o1",
+        status: opts.jobRecordStatus ?? opts.jobStatus ?? "assigned",
+      },
     };
     const assignmentRecord = {
+      assignmentId: opts.assignmentRecordId ?? opts.assignmentId ?? "a1",
+      dispatchJobId: opts.assignmentRecordJobId ?? opts.assignmentJobId ?? "j1",
+      orderId: opts.assignmentRecordOrderId ?? "o1",
+      taskId: opts.assignmentRecordTaskId ?? opts.assignmentTaskId ?? "t1",
+      status: opts.assignmentRecordStatus ?? opts.assignmentStatus ?? "accepted",
       createdAt: releasedAt,
       serviceProductCode:
         opts.assignmentProductCode ?? orderRec.serviceProductCode,
@@ -11707,11 +11889,17 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
     const assignmentRow = {
       assignment_id: opts.assignmentId ?? "a1",
       dispatch_job_id: opts.assignmentJobId ?? "j1",
+      order_id: opts.assignmentOrderId ?? "o1",
       task_id: opts.assignmentTaskId ?? "t1",
       status: opts.assignmentStatus ?? "accepted",
       record: assignmentRecord,
     };
     const taskRecord = {
+      taskId: opts.taskRecordId ?? opts.taskId ?? "t1",
+      orderId: opts.taskRecordOrderId ?? "o1",
+      assignmentId: opts.taskRecordAssignmentId ?? opts.taskAssignmentId ?? "a1",
+      dispatchJobId: opts.taskRecordJobId ?? opts.taskJobId ?? "j1",
+      status: opts.taskRecordStatus ?? opts.taskStatus ?? "accepted",
       serviceProductCode: opts.taskProductCode ?? orderRec.serviceProductCode,
       bookingQualification: opts.taskQualification ?? {
         ...orderRec.bookingQualification,
@@ -11726,6 +11914,7 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
     };
     const taskRow = {
       task_id: opts.taskId ?? "t1",
+      order_id: opts.taskOrderId ?? "o1",
       assignment_id: opts.taskAssignmentId ?? "a1",
       dispatch_job_id: opts.taskJobId ?? "j1",
       status: opts.taskStatus ?? "accepted",
@@ -11927,9 +12116,23 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
     ["swapped assignment_id", { assignmentId: "a2" }, /dispatch_link/],
     ["swapped task_id", { taskId: "t2" }, /dispatch_link/],
     ["missing previousDispatch", { omitPreviousDispatch: true }, /missing_dispatch_baseline/],
+    ["task.record.status=cancelled", { taskRecordStatus: "cancelled" }, /dispatch_link/],
+    ["assignment.record.status=cancelled", { assignmentRecordStatus: "cancelled" }, /dispatch_link/],
+    ["job.record.status=closed", { jobRecordStatus: "closed" }, /dispatch_link/],
+    ["task.record.assignmentId=other", { taskRecordAssignmentId: "other" }, /dispatch_link/],
   ]) {
     await assert.rejects(runChangeRead(validPayload, baseOrderRec, opts), errRe, label);
   }
+  await assert.rejects(
+    runChangeRead(validPayload, { ...baseOrderRec, status: "cancelled" }),
+    /change_booking_mismatch/,
+    "order.record.status=cancelled",
+  );
+  await assert.rejects(
+    runChangeRead(validPayload, { ...baseOrderRec, orderId: "o2" }),
+    /change_booking_mismatch/,
+    "order.record.orderId=o2",
+  );
   // Codex PR #5014 round-4 Finding 3 counterexamples: order, assignment, and task
   // ALL share the mutated bookingQualification while top-level fields remain taxi_reservation.
   for (const [label, qualPatch, recPatch = {}] of [
@@ -12088,6 +12291,8 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
     validationReference: validationRef,
   };
   const baseOrderRec = {
+    orderId: "o1",
+    status: "assigned",
     callId: "call1",
     voiceIntentId: "i1",
     customerConfirmationId: "c1",
@@ -12236,16 +12441,35 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
         if (sql.includes("FROM ops.phase1_owned_orders"))
           return { rows: [{ order_id: "o1", status: "assigned", record: orderRec }] };
         if (sql.includes("FROM ops.phase1_dispatch_jobs"))
-          return { rows: [{ dispatch_job_id: "j1", status: "assigned" }] };
+          return {
+            rows: [
+              {
+                dispatch_job_id: "j1",
+                order_id: "o1",
+                status: "assigned",
+                record: {
+                  dispatchJobId: "j1",
+                  orderId: "o1",
+                  status: overrides.jobRecordStatus ?? "assigned",
+                },
+              },
+            ],
+          };
         if (sql.includes("FROM ops.phase1_dispatch_assignments"))
           return {
             rows: [
               {
                 assignment_id: "a1",
                 dispatch_job_id: "j1",
+                order_id: "o1",
                 task_id: "t1",
                 status: "assigned",
                 record: {
+                  assignmentId: "a1",
+                  dispatchJobId: "j1",
+                  orderId: "o1",
+                  taskId: "t1",
+                  status: overrides.assignmentRecordStatus ?? "assigned",
                   createdAt: releasedAt,
                   serviceProductCode: "taxi_reservation",
                   bookingQualification: overrides.assignmentQualification ?? qualification,
@@ -12260,10 +12484,16 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
             rows: [
               {
                 task_id: "t1",
+                order_id: "o1",
                 assignment_id: "a1",
                 dispatch_job_id: "j1",
                 status: "pending_acceptance",
                 record: {
+                  taskId: "t1",
+                  orderId: "o1",
+                  assignmentId: overrides.taskRecordAssignmentId ?? "a1",
+                  dispatchJobId: "j1",
+                  status: overrides.taskRecordStatus ?? "pending_acceptance",
                   serviceProductCode: "taxi_reservation",
                   bookingQualification: overrides.taskQualification ?? qualification,
                   bookingRequirements: overrides.taskRequirements ?? requirements,
@@ -12356,6 +12586,23 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
     }),
     /invalid_reservation_hold_expiry/,
   );
+  // Dual-state & JSON ID links on B02 readScheduledBooking
+  await assert.rejects(
+    runScheduled({ orderRec: { ...baseOrderRec, status: "cancelled" } }),
+    /scheduled_booking_mismatch/,
+  );
+  await assert.rejects(
+    runScheduled({ orderRec: { ...baseOrderRec, orderId: "o2" } }),
+    /scheduled_booking_mismatch/,
+  );
+  for (const [label, ov] of [
+    ["job.record.status", { jobRecordStatus: "closed" }],
+    ["assignment.record.status", { assignmentRecordStatus: "cancelled" }],
+    ["task.record.status", { taskRecordStatus: "cancelled" }],
+    ["task.record.assignmentId", { taskRecordAssignmentId: "other" }],
+  ]) {
+    await assert.rejects(runScheduled(ov), /dispatch_link/, label);
+  }
   // Codex PR #5014 round-5 Finding 3: B02 rejects non-serviceable/manual_review
   // serviceArea decisions even when order, assignment, and task agree, and always
   // checks bookingRequirements.policyVersion against DB catalog.
@@ -12587,12 +12834,33 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
   }
 
   // readCancelPreviewSnapshot end-to-end check with mocked tx
-  const defaultActiveJobs = [{ dispatch_job_id: "j1", status: "assigned" }];
+  const defaultActiveJobs = [
+    {
+      dispatch_job_id: "j1",
+      order_id: "o1",
+      status: "assigned",
+      record: { dispatchJobId: "j1", orderId: "o1", status: "assigned" },
+    },
+  ];
   const defaultActiveAsgs = [
-    { assignment_id: "a1", dispatch_job_id: "j1", task_id: "t1", status: "accepted", record: {} },
+    {
+      assignment_id: "a1",
+      dispatch_job_id: "j1",
+      order_id: "o1",
+      task_id: "t1",
+      status: "accepted",
+      record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", status: "accepted" },
+    },
   ];
   const defaultActiveTasks = [
-    { task_id: "t1", assignment_id: "a1", dispatch_job_id: "j1", status: "accepted", record: {} },
+    {
+      task_id: "t1",
+      order_id: "o1",
+      assignment_id: "a1",
+      dispatch_job_id: "j1",
+      status: "accepted",
+      record: { taskId: "t1", orderId: "o1", assignmentId: "a1", dispatchJobId: "j1", status: "accepted" },
+    },
   ];
   const runPreviewSnap = (proposal, orderRecord, opts = {}) =>
     db.readCancelPreviewSnapshot(
@@ -12605,8 +12873,10 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                 if (sql.includes("FROM voice.proposal")) return { rows: [proposal] };
                 if (sql.includes("FROM voice.confirmation")) return { rows: [{ count: 0 }] };
                 if (sql.includes("FROM voice.command_receipt")) return { rows: [{ count: 0 }] };
-                if (sql.includes("FROM ops.phase1_owned_orders"))
-                  return { rows: [{ order_id: "o1", status: opts.orderStatus ?? "driver_accepted", record: orderRecord }] };
+                if (sql.includes("FROM ops.phase1_owned_orders")) {
+                  const st = opts.orderStatus ?? "driver_accepted";
+                  return { rows: [{ order_id: "o1", status: st, record: { status: st, ...orderRecord } }] };
+                }
                 if (sql.includes("FROM ops.phase1_dispatch_jobs"))
                   return { rows: opts.jobs ?? defaultActiveJobs };
                 if (sql.includes("FROM ops.phase1_dispatch_assignments"))
@@ -12646,14 +12916,35 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
     runPreviewSnap(mkProposal(true, 55, 0, "fixed"), mkOrder(55)),
     /cancel_fee_inconsistent/,
   );
+  // Codex PR #5014 round-6 Finding 3: missing/non-integer/mismatched expectedAggregateVersion or bookingRef MUST fail preview.
+  for (const [label, payloadPatch] of [
+    ["deleted expectedAggregateVersion", { expectedAggregateVersion: undefined }],
+    ["null expectedAggregateVersion", { expectedAggregateVersion: null }],
+    ["string expectedAggregateVersion", { expectedAggregateVersion: "5" }],
+    ["wrong expectedAggregateVersion", { expectedAggregateVersion: 4 }],
+    ["wrong bookingRef", { bookingRef: "o2" }],
+  ]) {
+    const base = mkProposal(true, 55, 55, "fixed");
+    const payload = { ...base.payload, ...payloadPatch };
+    if (payloadPatch.expectedAggregateVersion === undefined) delete payload.expectedAggregateVersion;
+    await assert.rejects(
+      runPreviewSnap({ ...base, payload }, mkOrder(55)),
+      /preview_proposal_invalid/,
+      label,
+    );
+  }
   // Codex PR #5014 Finding 4: preview MUST reject prematurely released/missing/swapped resources
   for (const [label, opts, errRe] of [
-    ["job closed", { jobs: [{ dispatch_job_id: "j1", status: "closed" }] }, /preview_released_dispatch_resources/],
-    ["assignment cancelled", { assignments: [{ ...defaultActiveAsgs[0], status: "cancelled" }] }, /preview_released_dispatch_resources/],
-    ["task cancelled", { tasks: [{ ...defaultActiveTasks[0], status: "cancelled" }] }, /preview_released_dispatch_resources/],
+    ["job closed", { jobs: [{ dispatch_job_id: "j1", order_id: "o1", status: "closed", record: { dispatchJobId: "j1", orderId: "o1", status: "closed" } }] }, /preview_released_dispatch_resources/],
+    ["assignment cancelled", { assignments: [{ ...defaultActiveAsgs[0], status: "cancelled", record: { ...defaultActiveAsgs[0].record, status: "cancelled" } }] }, /preview_released_dispatch_resources/],
+    ["task cancelled", { tasks: [{ ...defaultActiveTasks[0], status: "cancelled", record: { ...defaultActiveTasks[0].record, status: "cancelled" } }] }, /preview_released_dispatch_resources/],
+    ["job record.status mismatch", { jobs: [{ ...defaultActiveJobs[0], record: { ...defaultActiveJobs[0].record, status: "closed" } }] }, /preview_released_dispatch_resources/],
+    ["assignment record.status mismatch", { assignments: [{ ...defaultActiveAsgs[0], record: { ...defaultActiveAsgs[0].record, status: "cancelled" } }] }, /preview_released_dispatch_resources/],
+    ["task record.status mismatch", { tasks: [{ ...defaultActiveTasks[0], record: { ...defaultActiveTasks[0].record, status: "cancelled" } }] }, /preview_released_dispatch_resources/],
     ["empty dispatch 0/0/0", { jobs: [], assignments: [], tasks: [] }, /preview_released_dispatch_resources/],
     ["broken task.assignment_id", { tasks: [{ ...defaultActiveTasks[0], assignment_id: "other" }] }, /preview_released_dispatch_resources/],
-    ["swapped jobId", { jobs: [{ dispatch_job_id: "j2", status: "assigned" }] }, /preview_released_dispatch_resources/],
+    ["broken task.record.assignmentId", { tasks: [{ ...defaultActiveTasks[0], record: { ...defaultActiveTasks[0].record, assignmentId: "other" } }] }, /preview_released_dispatch_resources/],
+    ["swapped jobId", { jobs: [{ dispatch_job_id: "j2", order_id: "o1", status: "assigned", record: { dispatchJobId: "j2", orderId: "o1", status: "assigned" } }] }, /preview_released_dispatch_resources/],
     ["missing expectedDispatch", { omitExpectedDispatch: true }, /missing_dispatch_baseline/],
     ["deferred_hold released early", { dispatchExpectation: "deferred_hold", jobs: [], assignments: [], tasks: [], expectedHold: null }, /preview_released_dispatch_resources/],
   ]) {
@@ -12671,12 +12962,33 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
   }
 
   // readCancelledBooking commit-readback check with mocked tx
-  const defaultClosedJobs = [{ dispatch_job_id: "j1", status: "closed" }];
+  const defaultClosedJobs = [
+    {
+      dispatch_job_id: "j1",
+      order_id: "o1",
+      status: "closed",
+      record: { dispatchJobId: "j1", orderId: "o1", status: "closed" },
+    },
+  ];
   const defaultCancelledAsgs = [
-    { assignment_id: "a1", dispatch_job_id: "j1", task_id: "t1", status: "cancelled", record: {} },
+    {
+      assignment_id: "a1",
+      dispatch_job_id: "j1",
+      order_id: "o1",
+      task_id: "t1",
+      status: "cancelled",
+      record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", status: "cancelled" },
+    },
   ];
   const defaultCancelledTasks = [
-    { task_id: "t1", assignment_id: "a1", dispatch_job_id: "j1", status: "cancelled", record: {} },
+    {
+      task_id: "t1",
+      order_id: "o1",
+      assignment_id: "a1",
+      dispatch_job_id: "j1",
+      status: "cancelled",
+      record: { taskId: "t1", orderId: "o1", assignmentId: "a1", dispatchJobId: "j1", status: "cancelled" },
+    },
   ];
   const runCancelledRead = (proposal, orderRecord, opts = {}) =>
     db.readCancelledBooking(
@@ -12739,6 +13051,7 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                         status: "cancelled",
                         record: {
                           ...orderRecord,
+                          status: opts.orderRecordStatus ?? "cancelled",
                           brandId: "b1",
                           resourceScopeId: "sc1",
                           aggregateVersion: 6,
@@ -12794,6 +13107,23 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
   assert.equal(cancelUnknown.summary.fee_known, false);
   assert.equal(cancelUnknown.summary.fee_minor, null);
   assert.equal(cancelUnknown.summary.amount_basis, "estimate");
+  // Codex PR #5014 round-6 Finding 3: missing/non-integer/mismatched expectedAggregateVersion or bookingRef MUST fail cancel readback.
+  for (const [label, payloadPatch] of [
+    ["deleted expectedAggregateVersion", { expectedAggregateVersion: undefined }],
+    ["null expectedAggregateVersion", { expectedAggregateVersion: null }],
+    ["string expectedAggregateVersion", { expectedAggregateVersion: "5" }],
+    ["wrong expectedAggregateVersion", { expectedAggregateVersion: 4 }],
+    ["wrong bookingRef", { bookingRef: "o2" }],
+  ]) {
+    const base = mkProposal(true, 55, 55, "fixed");
+    const payload = { ...base.payload, ...payloadPatch };
+    if (payloadPatch.expectedAggregateVersion === undefined) delete payload.expectedAggregateVersion;
+    await assert.rejects(
+      runCancelledRead({ ...base, payload }, mkOrder(55)),
+      /cancel_proposal_mismatch/,
+      label,
+    );
+  }
   await assert.rejects(
     runCancelledRead(mkProposal(true, 0, 0, "fixed"), mkOrder(55)),
     /cancel_fee_inconsistent/,
@@ -12802,17 +13132,22 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
     runCancelledRead(mkProposal(true, 0, 0, "fixed"), mkOrder(undefined)),
     /cancel_policy_mismatch/,
   );
-  // Codex PR #5014 Finding 4: empty 0/0/0, missing rows, swapped IDs, unreleased MUST fail
+  // Codex PR #5014 Finding 4 + round-6 Finding 2: empty, missing, swapped IDs, unreleased, or dual-status JSON mismatch MUST fail
   for (const [label, opts, errRe] of [
     ["empty 0/0/0", { jobs: [], assignments: [], tasks: [] }, /cancel_booking_mismatch/],
     ["missing job", { jobs: [] }, /cancel_booking_mismatch/],
     ["missing assignment", { assignments: [] }, /cancel_booking_mismatch/],
     ["missing task", { tasks: [] }, /cancel_booking_mismatch/],
-    ["swapped job_id", { jobs: [{ dispatch_job_id: "j2", status: "closed" }] }, /cancel_booking_mismatch/],
+    ["swapped job_id", { jobs: [{ dispatch_job_id: "j2", order_id: "o1", status: "closed", record: { dispatchJobId: "j2", orderId: "o1", status: "closed" } }] }, /cancel_booking_mismatch/],
     ["broken task.assignment_id", { tasks: [{ ...defaultCancelledTasks[0], assignment_id: "other" }] }, /cancel_booking_mismatch/],
-    ["job still assigned", { jobs: [{ dispatch_job_id: "j1", status: "assigned" }] }, /cancel_booking_mismatch/],
-    ["assignment still accepted", { assignments: [{ ...defaultCancelledAsgs[0], status: "accepted" }] }, /cancel_booking_mismatch/],
-    ["task still accepted", { tasks: [{ ...defaultCancelledTasks[0], status: "accepted" }] }, /cancel_booking_mismatch/],
+    ["broken task.record.assignmentId", { tasks: [{ ...defaultCancelledTasks[0], record: { ...defaultCancelledTasks[0].record, assignmentId: "other" } }] }, /cancel_booking_mismatch/],
+    ["job still assigned", { jobs: [{ dispatch_job_id: "j1", order_id: "o1", status: "assigned", record: { dispatchJobId: "j1", orderId: "o1", status: "assigned" } }] }, /cancel_booking_mismatch/],
+    ["assignment still accepted", { assignments: [{ ...defaultCancelledAsgs[0], status: "accepted", record: { ...defaultCancelledAsgs[0].record, status: "accepted" } }] }, /cancel_booking_mismatch/],
+    ["task still accepted", { tasks: [{ ...defaultCancelledTasks[0], status: "accepted", record: { ...defaultCancelledTasks[0].record, status: "accepted" } }] }, /cancel_booking_mismatch/],
+    ["job.record.status=assigned", { jobs: [{ ...defaultClosedJobs[0], record: { ...defaultClosedJobs[0].record, status: "assigned" } }] }, /cancel_booking_mismatch/],
+    ["assignment.record.status=accepted", { assignments: [{ ...defaultCancelledAsgs[0], record: { ...defaultCancelledAsgs[0].record, status: "accepted" } }] }, /cancel_booking_mismatch/],
+    ["task.record.status=accepted", { tasks: [{ ...defaultCancelledTasks[0], record: { ...defaultCancelledTasks[0].record, status: "accepted" } }] }, /cancel_booking_mismatch/],
+    ["order.record.status=driver_accepted", { orderRecordStatus: "driver_accepted" }, /cancel_booking_mismatch/],
     ["missing previousDispatch", { omitPreviousDispatch: true }, /missing_dispatch_baseline/],
   ]) {
     await assert.rejects(
@@ -13811,6 +14146,7 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
   });
   const makeOrder = (pickup, dropoff) => ({
     orderId: "o1",
+    status: "driver_accepted",
     brandId: "b1",
     resourceScopeId: "sc1",
     aggregateVersion: 5,
@@ -13960,16 +14296,31 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
             rows: [{ order_id: "o1", status: "driver_accepted", record: orderRec }],
           };
         if (sql.includes("FROM ops.phase1_dispatch_jobs"))
-          return { rows: [{ dispatch_job_id: "j1", status: "assigned" }] };
+          return {
+            rows: [
+              {
+                dispatch_job_id: "j1",
+                order_id: "o1",
+                status: "assigned",
+                record: { dispatchJobId: "j1", orderId: "o1", status: "assigned" },
+              },
+            ],
+          };
         if (sql.includes("FROM ops.phase1_dispatch_assignments"))
           return {
             rows: [
               {
                 assignment_id: "a1",
                 dispatch_job_id: "j1",
+                order_id: "o1",
                 task_id: "t1",
                 status: "accepted",
                 record: {
+                  assignmentId: "a1",
+                  dispatchJobId: "j1",
+                  orderId: "o1",
+                  taskId: "t1",
+                  status: "accepted",
                   createdAt: releasedAt,
                   serviceProductCode: orderRec.serviceProductCode,
                   bookingQualification: orderRec.bookingQualification,
@@ -13983,10 +14334,16 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
             rows: [
               {
                 task_id: "t1",
+                order_id: "o1",
                 assignment_id: "a1",
                 dispatch_job_id: "j1",
                 status: "accepted",
                 record: {
+                  taskId: "t1",
+                  orderId: "o1",
+                  assignmentId: "a1",
+                  dispatchJobId: "j1",
+                  status: "accepted",
                   serviceProductCode: orderRec.serviceProductCode,
                   bookingQualification: orderRec.bookingQualification,
                   bookingRequirements: orderRec.bookingRequirements,
@@ -14048,4 +14405,249 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
       /change_mutated_non_timing_field/,
     );
   }
+});
+
+test("Codex PR #5014 round-6 Finding 3: B04 consent and reask bind strictly to target order and expectedAggregateVersion", async () => {
+  const validPayload = { bookingRef: "o1", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null };
+  assert.equal(isB04CancelProposalForOrder(validPayload, { orderId: "o1", expectedOrderVersion: 5 }), true);
+  for (const bad of [
+    null,
+    {},
+    { bookingRef: "o2", expectedAggregateVersion: 5 },
+    { bookingRef: "o1", expectedAggregateVersion: 4 },
+    { bookingRef: "o1" },
+    { bookingRef: "o1", expectedAggregateVersion: null },
+    { bookingRef: "o1", expectedAggregateVersion: "5" },
+    { bookingRef: "o1", expectedAggregateVersion: 5.5 },
+  ]) {
+    assert.equal(isB04CancelProposalForOrder(bad, { orderId: "o1", expectedOrderVersion: 5 }), false);
+  }
+
+  const armed = { session: "s1", confirmation: "cf2", sequence: 2, generation: 1 };
+  const baseAwaiting = {
+    voice_session_id: "s1",
+    control_owner: "ai",
+    dialog_state: "active",
+    confirmation_state: "awaiting_answer",
+    active_confirmation_id: "cf2",
+    armed_after_playback_seq: 2,
+    playback_generation: 1,
+    state: "awaiting_answer",
+    effect: "cancel_booking",
+    timing: null,
+  };
+  assert.equal(
+    nextTurn({
+      scenario: "C01-B04",
+      phase: "b04_cancel",
+      history: ["c01_request", "b04_cancel"],
+      session: {
+        ...baseAwaiting,
+        proposal_payload: validPayload,
+        proposal_booking_ref: "o1",
+        proposal_expected_version: 5,
+      },
+      ready: true,
+      armed,
+      drained: true,
+      expectedOrderId: "o1",
+      expectedOrderVersion: 5,
+    }),
+    "confirm",
+  );
+  for (const [label, payload] of [
+    ["wrong bookingRef o2", { bookingRef: "o2", expectedAggregateVersion: 5 }],
+    ["wrong version 4", { bookingRef: "o1", expectedAggregateVersion: 4 }],
+    ["missing version", { bookingRef: "o1" }],
+    ["string version", { bookingRef: "o1", expectedAggregateVersion: "5" }],
+  ]) {
+    assert.equal(
+      nextTurn({
+        scenario: "C01-B04",
+        phase: "b04_cancel",
+        history: ["c01_request", "b04_cancel"],
+        session: {
+          ...baseAwaiting,
+          proposal_payload: payload,
+          proposal_booking_ref: payload.bookingRef,
+          proposal_expected_version: Number.isSafeInteger(payload.expectedAggregateVersion)
+            ? payload.expectedAggregateVersion
+            : null,
+        },
+        ready: true,
+        armed,
+        drained: true,
+        expectedOrderId: "o1",
+        expectedOrderVersion: 5,
+      }),
+      null,
+      label,
+    );
+  }
+
+  // Full converse() C01 preview -> b04_cancel -> armed cancel_booking readback (initial + reask)
+  const runB04Consent = async (pinnedPayload, { slotPayload = pinnedPayload, reaskSlotPayload = undefined, testReask = false } = {}) => {
+    const silence = Buffer.alloc(160, 0xff);
+    const tone = Buffer.alloc(160, 0x10);
+    const readback = Buffer.from(tone);
+    const report = { scenario: "C01-B04", stage: "init", api: [], turns: [], diagnostics: {} };
+    const live = {
+      ready: true,
+      busy: false,
+      completed: 0,
+      mediaSession: "s1",
+      channel: "ch1",
+      connection: "conn1",
+      prompts: [],
+      readback: null,
+      armed: null,
+    };
+    let marker = 1;
+    let slotPhase = "dialogue";
+    let reaskTriggered = false;
+    const bridge = { ariServer: { core: { getMediaAudioSummary: () => ({ buffering_markers_count: marker }) } } };
+    const rx = {
+      count: 0,
+      since: (from) => {
+        if (from === 0 && rx.count > 0) return tone;
+        if (live.readback && rx.count >= 20) return readback;
+        return silence;
+      },
+    };
+    const playback = { drained: true };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+      if (report.turns.length === 1 && !report.api.length) {
+        report.api.push({ tool_name: "prepare_booking_cancellation", outcome: "ok" });
+        rx.count = 10;
+        live.completed = 1;
+      }
+      if (report.turns.length === 2 && slotPhase === "dialogue") {
+        slotPhase = "armed";
+        live.readback = readback;
+        live.armed = { session: "s1", confirmation: "cf2", sequence: 2, generation: 1 };
+        marker = 2;
+        rx.count = 25;
+      }
+      if (testReask && live.answers.length === 1 && !reaskTriggered) {
+        reaskTriggered = true;
+        live.prompts.push({ id: "reask-1", kind: "reask", spoken: true, spoken_from: 20 });
+        rx.count = 30;
+      }
+    }, 2);
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
+    const store = {
+      readSlot: async () => {
+        const activePayload =
+          reaskTriggered && reaskSlotPayload !== undefined ? reaskSlotPayload : slotPayload;
+        return {
+          voice_session_id: "s1",
+          session_version: slotPhase === "armed" ? 2 : 1,
+          control_owner: "ai",
+          dialog_state: "active",
+          confirmation_state: slotPhase === "armed" ? "awaiting_answer" : "absent",
+          active_confirmation_id: slotPhase === "armed" ? "cf2" : null,
+          confirmation_id: slotPhase === "armed" ? "cf2" : null,
+          state: slotPhase === "armed" ? "awaiting_answer" : null,
+          armed_after_playback_seq: slotPhase === "armed" ? 2 : null,
+          playback_generation: slotPhase === "armed" ? 1 : null,
+          effect: slotPhase === "armed" ? "cancel_booking" : null,
+          proposal_current: slotPhase === "armed" ? true : null,
+          proposal_payload: slotPhase === "armed" ? activePayload : null,
+          proposal_booking_ref:
+            slotPhase === "armed" && typeof activePayload?.bookingRef === "string"
+              ? activePayload.bookingRef
+              : null,
+          proposal_expected_version:
+            slotPhase === "armed" && Number.isSafeInteger(activePayload?.expectedAggregateVersion)
+              ? activePayload.expectedAggregateVersion
+              : null,
+          receipt_status: null,
+          call_has_commit_receipt: false,
+          order_version: 5,
+          order_status: "driver_accepted",
+        };
+      },
+      capturePresentation: async () => ({
+        proposal: { proposalRef: "p2", payload: pinnedPayload },
+        armedAtInputEpoch: 0,
+      }),
+      publicState: (s) => s,
+      readCancelPreviewSnapshot: async () => ({
+        confirmation_count: 0,
+        cancel_receipt_count: 0,
+        order_status: "driver_accepted",
+        order_version: 5,
+        dispatch_resources_active: true,
+        fee_known: false,
+        fee_minor: null,
+      }),
+    };
+    try {
+      await converse({
+        run: {},
+        fixture: {},
+        clips,
+        bridge,
+        live,
+        report,
+        rx,
+        playback,
+        queue,
+        signal: AbortSignal.timeout(400),
+        store,
+        listen: () => ({
+          write() {},
+          finish: async () => "目前無法確定取消費用金額，需要由客服確認。",
+          stop() {},
+        }),
+        lifecycle: { orderId: "o1", orderVersion: 5, orderStatus: "driver_accepted" },
+      });
+    } catch {
+      // expected timeout since no commit receipt is mocked
+    } finally {
+      clearInterval(timer);
+    }
+    return {
+      confirmCount: report.turns.filter((t) => t.branch === "confirm").length,
+      previewVerified: report.preview_verified,
+    };
+  };
+
+  // Legitimate o1 v5 cancel proposal confirms (initial and on reask).
+  const okInitial = await runB04Consent(validPayload);
+  assert.equal(okInitial.previewVerified, true);
+  assert.equal(okInitial.confirmCount, 1);
+  const okReask = await runB04Consent(validPayload, { testReask: true });
+  assert.equal(okReask.previewVerified, true);
+  assert.equal(okReask.confirmCount, 2);
+
+  // Reask negatives: initial valid o1 v5 confirms once, then live slot mutates on reask -> MUST NOT confirm a second time.
+  for (const [label, mutatedSlot] of [
+    ["reask wrong bookingRef o2", { bookingRef: "o2", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null }],
+    ["reask wrong version 4", { bookingRef: "o1", expectedAggregateVersion: 4, feeKnown: false, feeMinor: null }],
+    ["reask missing version", { bookingRef: "o1", feeKnown: false, feeMinor: null }],
+  ]) {
+    const res = await runB04Consent(validPayload, { testReask: true, reaskSlotPayload: mutatedSlot });
+    assert.equal(res.previewVerified, true, label);
+    assert.equal(res.confirmCount, 1, label);
+  }
+
+  // Wrong order, wrong version, deleted version MUST NOT confirm (neither via pinned payload nor slot payload).
+  for (const [label, pinned, slot] of [
+    ["wrong bookingRef o2", { bookingRef: "o2", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null }, undefined],
+    ["wrong version 4", { bookingRef: "o1", expectedAggregateVersion: 4, feeKnown: false, feeMinor: null }, undefined],
+    ["missing version", { bookingRef: "o1", feeKnown: false, feeMinor: null }, undefined],
+    ["pinned ok but slot missing version", validPayload, { bookingRef: "o1", feeKnown: false, feeMinor: null }],
+  ]) {
+    const res = await runB04Consent(pinned, slot ? { slotPayload: slot } : {});
+    assert.equal(res.previewVerified, true, label);
+    assert.equal(res.confirmCount, 0, label);
+  }
+  const pinnedMismatch = await runB04Consent(
+    { bookingRef: "o2", expectedAggregateVersion: 5, feeKnown: false, feeMinor: null },
+    { slotPayload: validPayload },
+  );
+  assert.equal(pinnedMismatch.confirmCount, 0, "pinned bookingRef mismatch even when slot matches");
 });

@@ -7,6 +7,7 @@ import {
   evaluateCancelFeeAnswer,
   isB02ReadbackMatch,
   isB03TimingOnlyChangeProposal,
+  isB04CancelProposalForOrder,
   matchesTaipeiSlot,
   nextTurn,
   policyForScenario,
@@ -121,7 +122,8 @@ export function classifyPreConfirmationDrift({
     session.receipt_status === "succeeded" ||
     (lifecycle?.orderStatus != null &&
       lifecycle.orderStatus !== "cancelled" &&
-      session.order_status === "cancelled") ||
+      (session.order_status === "cancelled" ||
+        session.order_record_status === "cancelled")) ||
     hasPickupMutation ||
     (!!lifecycle?.passengerHash &&
       (!session.order_passenger_sha256 ||
@@ -155,7 +157,14 @@ export function classifyPreConfirmationDrift({
       session.order_version !== lifecycle.orderVersion) ||
     (lifecycle?.orderStatus != null &&
       session.order_status != null &&
-      session.order_status !== lifecycle.orderStatus);
+      session.order_status !== lifecycle.orderStatus) ||
+    (session.order_record_status !== undefined &&
+      (session.order_record_status !== session.order_status ||
+        (lifecycle?.orderStatus != null &&
+          session.order_record_status !== lifecycle.orderStatus))) ||
+    (session.order_record_id !== undefined &&
+      lifecycle?.orderId != null &&
+      session.order_record_id !== lifecycle.orderId);
   if (hasDispatchDrift) {
     return {
       kind: "dispatch_state_changed",
@@ -352,6 +361,14 @@ export async function converse({
       }) ||
         (Array.isArray(pinned?.proposal?.locationEvidenceRefs) &&
           pinned.proposal.locationEvidenceRefs.length > 0))
+    )
+      return;
+    if (
+      report.scenario === "C01-B04" &&
+      !isB04CancelProposalForOrder(pinned?.proposal?.payload, {
+        orderId: lifecycle?.orderId,
+        expectedOrderVersion: lifecycle?.orderVersion,
+      })
     )
       return;
     if (
@@ -776,6 +793,27 @@ export async function converse({
       expectedOrderId: lifecycle?.orderId,
       expectedOrderVersion: lifecycle?.orderVersion,
     });
+    if (
+      next &&
+      report.scenario === "B03" &&
+      (!isB03TimingOnlyChangeProposal(presentation?.proposal?.payload, {
+        orderId: lifecycle?.orderId,
+        expectedOrderVersion: lifecycle?.orderVersion,
+        expectedPickupAt,
+      }) ||
+        (Array.isArray(presentation?.proposal?.locationEvidenceRefs) &&
+          presentation.proposal.locationEvidenceRefs.length > 0))
+    )
+      return;
+    if (
+      next &&
+      report.scenario === "C01-B04" &&
+      !isB04CancelProposalForOrder(presentation?.proposal?.payload, {
+        orderId: lifecycle?.orderId,
+        expectedOrderVersion: lifecycle?.orderVersion,
+      })
+    )
+      return;
     if (next && report.playback) report.playback.received_frames = rx.count;
     return next;
   }
