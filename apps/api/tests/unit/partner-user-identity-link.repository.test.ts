@@ -106,6 +106,103 @@ describe("partner user identity link repository", () => {
     );
   });
 
+  it("falls back to find when the initial insert-or-read query returns no rows after a concurrent insert", async () => {
+    const persistedRecord = {
+      entrySlug: "referral-demo-community",
+      partnerUserRef: "partner-user-001",
+      drtsPassengerId: "passenger_existing_winner",
+      status: "active",
+      consentScope: "passenger_identity_link",
+      linkedAt: "2026-06-13T09:59:00.000Z",
+      lastSeenAt: "2026-06-13T09:59:00.000Z",
+      createdAt: "2026-06-13T09:59:00.000Z",
+      updatedAt: "2026-06-13T09:59:00.000Z",
+    };
+    const query = vi
+      .fn()
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ record: persistedRecord }] });
+    const repository = new PartnerUserIdentityLinkRepository({
+      isEnabled: () => true,
+      query,
+    } as never);
+
+    const resolved = await repository.resolveOrCreate({
+      entrySlug: "referral-demo-community",
+      partnerUserRef: "partner-user-001",
+      now: "2026-06-13T10:00:00.000Z",
+    });
+
+    expect(resolved).toEqual(persistedRecord);
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(query).toHaveBeenNthCalledWith(
+      1,
+      expect.stringContaining(
+        "ON CONFLICT (entry_slug, partner_user_ref) DO NOTHING",
+      ),
+      expect.arrayContaining(["referral-demo-community", "partner-user-001"]),
+    );
+    expect(query).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining("FROM admin.phase1_partner_user_identity_links"),
+      ["referral-demo-community", "partner-user-001"],
+    );
+  });
+
+  it("returns a revoked link verbatim when the fallback find reads a revoked record", async () => {
+    const revokedRecord = {
+      entrySlug: "referral-demo-community",
+      partnerUserRef: "partner-user-revoked",
+      drtsPassengerId: "passenger_revoked_001",
+      status: "revoked",
+      consentScope: "passenger_identity_link",
+      linkedAt: "2026-06-13T09:00:00.000Z",
+      lastSeenAt: "2026-06-13T09:30:00.000Z",
+      createdAt: "2026-06-13T09:00:00.000Z",
+      updatedAt: "2026-06-13T09:30:00.000Z",
+    };
+    const query = vi
+      .fn()
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ record: revokedRecord }] });
+    const repository = new PartnerUserIdentityLinkRepository({
+      isEnabled: () => true,
+      query,
+    } as never);
+
+    const resolved = await repository.resolveOrCreate({
+      entrySlug: "referral-demo-community",
+      partnerUserRef: "partner-user-revoked",
+      now: "2026-06-13T10:00:00.000Z",
+    });
+
+    expect(resolved.status).toBe("revoked");
+    expect(resolved.drtsPassengerId).toBe(revokedRecord.drtsPassengerId);
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+
+  it("throws without returning an unpersisted passenger id when both the initial query and fallback find return no rows", async () => {
+    const query = vi
+      .fn()
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] });
+    const repository = new PartnerUserIdentityLinkRepository({
+      isEnabled: () => true,
+      query,
+    } as never);
+
+    await expect(
+      repository.resolveOrCreate({
+        entrySlug: "referral-demo-community",
+        partnerUserRef: "partner-user-missing",
+        now: "2026-06-13T10:00:00.000Z",
+      }),
+    ).rejects.toThrow(
+      "Partner user identity link persistence returned no record.",
+    );
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+
   // FLEET-ONB-002 SA/SD §2: createForInvitedPrincipal, unlike
   // resolveOrCreate, takes the already-created invited principal's id and
   // must never overwrite an existing (entrySlug, partnerUserRef) row.

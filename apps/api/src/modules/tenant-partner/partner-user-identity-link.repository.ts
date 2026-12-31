@@ -140,13 +140,18 @@ export class PartnerUserIdentityLinkRepository {
     );
 
     const row = result.rows[0];
-    if (!row) {
+    if (row) {
+      return this.parseRecord(row.record);
+    }
+
+    const existing = await this.find(entrySlug, partnerUserRef);
+    if (!existing) {
       throw new Error(
         "Partner user identity link persistence returned no record.",
       );
     }
 
-    return this.parseRecord(row.record);
+    return existing;
   }
 
   /**
