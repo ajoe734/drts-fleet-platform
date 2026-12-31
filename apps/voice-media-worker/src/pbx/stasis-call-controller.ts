@@ -403,6 +403,8 @@ interface AnsweredChannel extends ExternalMediaRef {
   lostBy?: string | undefined;
   /** PBX, when asked about it, named it as the holder. */
   confirmed: boolean;
+  /** PBX named it as the holder when it was asked about another one. */
+  named?: true;
   /** When PBX last told that it left Stasis, or is destroyed. Both stay when PBX
    * confirms the channel: that says nothing about Stasis. */
   leftAt?: string | undefined;
@@ -632,6 +634,10 @@ function asAnswered<T extends ExternalMediaRef & Pick<HeldChannel, "answeredTime
 /** The earliest time at which this channel can have ended. */
 function earliestEnd(media: ExternalMediaRef): string | undefined {
   return media.channel?.creationtime ?? media.aliveAt;
+}
+
+function isEnd({ type }: StasisNote): boolean {
+  return type !== "StasisStart" && type !== "ChannelNamed";
 }
 
 /** A copy without anything else that is known of it. */
@@ -5387,12 +5393,16 @@ export class StasisCallController extends EventEmitter {
     const { channelId, asteriskId } = asked[0]!;
     if (holder) {
       const channel = this.channelIdentity(holder);
-      this.recordAnswer(
+      // Another one can be on another node than those that were asked about.
+      const isAsked = asked.some((ref) =>
+        canBeSame(ref, { channelId, channel }),
+      );
+      const told = this.recordAnswer(
         { channelId, asteriskId, channel },
         false,
-        // Another one can be on another node than those that were asked about.
-        asked.some((ref) => canBeSame(ref, { channelId, channel })),
+        isAsked,
       );
+      if (told && !isAsked) told.named = true;
     }
     this.noteLost(
       asked,
@@ -6577,56 +6587,57 @@ export class StasisCallController extends EventEmitter {
   private hasNextKnown(caller: HeldChannel, orAtOnce = false): boolean {
     if (caller.answeredTime !== undefined && !caller.claimed) return false;
     const own = asAnswered(caller);
-    const enteredAt = parseAriTime(caller.startedAt);
+    const { channelId, startedAt } = caller;
     const notes = this.stasisNotesOf(caller);
-    return [...this.knownUnder(caller.channelId), ...notes].some((other) => {
-      if (isNextOf(own, other, orAtOnce)) return true;
-      if (
-        Number.isNaN(enteredAt) ||
-        !other.channel ||
-        other.channel.creationtime !== undefined ||
-        !isSameNode(own, other) ||
-        canBeSame(own, other) ||
-        this.toldLost(other) === true
-      )
-        return false;
-      // PBX did not tell when it created this one. If it only answered that it
-      // has the id, and sent nothing about it, that can be the later one. So can
-      // one that it named, and did not end, in the millisecond in which he entered.
-      const told = notes.filter((note) => canBeSame(note, other));
-      if (told.length === 0)
-        return (other.startedAt ?? other.endedAt) === undefined;
-      return (
-        orAtOnce &&
-        told.some(({ at }) => at === enteredAt) &&
-        told.every(
-          ({ type }) => type === "ChannelNamed" || type === "StasisStart",
-        )
-      );
-    });
+    const isUntimedOther = (other: Stay) =>
+      other.channel.creationtime === undefined && !canBeSame(own, other);
+    return (
+      [...this.knownUnder(channelId), ...notes].some((other) =>
+        isNextOf(own, other, orAtOnce),
+      ) ||
+      // PBX has sent nothing about this one yet, so it can be the later one.
+      this.answeredUnder(channelId).some(
+        (other) =>
+          other.named &&
+          !other.lost &&
+          isSameNode(own, other) &&
+          isUntimedOther(other) &&
+          !notes.some((note) => canBeSame(note, other)),
+      ) ||
+      // Nor does the same millisecond tell who came first, unless one ended then.
+      (orAtOnce &&
+        notes.some(
+          (other) =>
+            other.at === parseAriTime(startedAt) &&
+            isUntimedOther(other) &&
+            !notes.some((note) => isEnd(note) && canBeSame(note, other)),
+        ))
+    );
   }
 
-  /** Whether PBX told of a later channel that has this id and the name of `ref`,
-   * too. An answer without a creation time can be about that one. */
+  /** Whether PBX told of a later channel of this id with the name of `ref`, and
+   * of no end of it. An answer without a creation time can be about that one. */
   private hasLaterNamesake(ref: ExternalMediaRef): boolean {
     const notes = (this.stasisNotes.get(ref.channelId)?.notes ?? []).filter(
       (note) => isSameNode(note, ref),
     );
-    const isNamesake = (other: ExternalMediaRef) =>
-      other.channel?.name === ref.channel?.name;
-    return [...this.knownUnder(ref.channelId), ...notes].some(
-      (other) =>
-        isNextOf(ref, other) &&
-        (isNamesake(other) ||
-          // No channel gets its id back after another one had it.
-          notes.some(
-            (note) =>
-              isNamesake(note) &&
-              isEarlier(
-                other.startedAt ?? other.channel?.creationtime,
-                note.startedAt,
-              ),
-          )),
+    const since = (one: ExternalMediaRef) =>
+      one.startedAt ?? one.channel?.creationtime;
+    const next = [...this.knownUnder(ref.channelId), ...notes].filter((other) =>
+      isNextOf(ref, other),
+    );
+    return [...next, ...notes].some(
+      (one) =>
+        one.channel?.name === ref.channel?.name &&
+        // No channel gets its id back after another one had it.
+        next.some((other) => other === one || isEarlier(since(other), since(one))) &&
+        this.toldLost(one) !== true &&
+        !notes.some(
+          (note) =>
+            isEnd(note) &&
+            canBeSame(note, one) &&
+            !isEarlier(note.startedAt, since(one)),
+        ),
     );
   }
 

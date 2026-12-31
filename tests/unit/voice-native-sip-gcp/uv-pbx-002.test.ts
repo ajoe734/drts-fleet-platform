@@ -36894,6 +36894,75 @@ describe("paired carrier media start phase", () => {
     }
   });
 
+  // Codex reopen on 076483f0c7: any event names the one who has the id
+  it("notes a channel that many events name once, as of the last one that PBX sent", async () => {
+    const f = createReusedEmHttpFixture({ paired: false });
+    try {
+      const { stasisNotes } = f.gateway.controller as unknown as {
+        stasisNotes: Map<string, { notes: { startedAt: string }[] }>;
+      };
+      const begin = new Date().toISOString();
+      const { channel } = callerUnder(f, "chan-1");
+      for (const at of [...Array.from({ length: 70 }, (_, n) => n), 5])
+        await f.fireAri({
+          type: "ChannelVarset",
+          application: "drts-voice",
+          asterisk_id: "node-1",
+          channel: timedOrNot(channel, false),
+          variable: "fixture",
+          value: "1",
+          timestamp: later(begin, at),
+        });
+      expect(
+        stasisNotes.get("chan-1")!.notes.map(({ startedAt }) => startedAt),
+      ).toEqual([later(begin, 69)]);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it.each([
+    { created: "later", hangups: 0 },
+    { created: "in the millisecond in which he entered", hangups: 1 },
+  ])(
+    "leaves the next one alone when it refuses a caller, if the client cannot ask PBX, only if that one was created later for certain ($created)",
+    async ({ created, hangups }) => {
+      const f = createReusedEmHttpFixture({ paired: true });
+      try {
+        Object.assign(f.ari, { getChannel: undefined });
+        const refused = enteredAt(
+          f.makeInbound("chan-1"),
+          new Date().toISOString(),
+          20,
+        );
+        const createdAt = later(refused.timestamp, created === "later" ? 1 : 0);
+        const next = callerUnder(f, "chan-1").channel;
+        await f.fireAri({
+          type: "ChannelVarset",
+          application: "drts-voice",
+          asterisk_id: "node-1",
+          channel: {
+            ...next,
+            name: `${refused.channel.name}9`,
+            creationtime: createdAt,
+          },
+          variable: "fixture",
+          value: "1",
+          timestamp: createdAt,
+        });
+        await f.fireAri({
+          ...refused,
+          channel: timedOrNot(refused.channel, false),
+          args: ["", ""],
+        });
+        await pause();
+        expect(deletesOf(f, "chan-1")).toBe(hangups);
+      } finally {
+        f.cleanup();
+      }
+    },
+  );
+
   // Codex2 reopen on 052071c156: one who is asked about has no place yet, and is work of the shutdown
   /** As `waitForCondition`, but a busy host can take longer. */
   const until = (
