@@ -38874,6 +38874,30 @@ describe("paired carrier media start phase", () => {
         await eachWay(run);
       });
 
+      it("is not that of one whose StasisStart PBX tells after it named the next one by an event that does not say when it sent that", async () => {
+        const run = async (paired: boolean, isTimed: boolean) => {
+          const c = inTurn(paired, [numbers.earlier, null, numbers.own]);
+          const { f, pbx } = c;
+          const he = c.callers[2]!;
+          try {
+            pbx.held.set("chan-1", he.held);
+            await f.fireAri({ ...newsOf(he.held), timestamp: undefined });
+            await c.enterLate(0, isTimed);
+            await c.start(2);
+            expect({ paired, isTimed, ...(await c.connect()) }).toEqual({
+              paired,
+              isTimed,
+              ...isServedOnce,
+              asked: [numbers.own],
+              kept: numbers.own,
+            });
+          } finally {
+            f.cleanup();
+          }
+        };
+        await eachWay(run);
+      });
+
       // Codex reopen on 076483f0c7: whoever has the id was named, but not when PBX created that one
       const refusals = [
         "has no DNIS",
@@ -39029,14 +39053,16 @@ describe("paired carrier media start phase", () => {
               "named one before him",
               "named one of another PBX",
               "named one who does not have the id",
-            ] as const
-          ).flatMap((named) =>
-            eitherTime.map((isNamedTimed) => ({
-              refused,
-              named,
-              isNamedTimed,
-            })),
-          ),
+            ] as string[]
+          )
+            .flatMap((named) =>
+              eitherTime.map((isNamedTimed) => ({ named, isNamedTimed })),
+            )
+            .concat({
+              named: "named one before him when he entered",
+              isNamedTimed: true,
+            })
+            .map((one) => ({ refused, ...one })),
         ),
       )(
         "is not asked for one who $refused, and he is hung up once, if PBX $named (creation time: $isNamedTimed)",
@@ -39047,12 +39073,16 @@ describe("paired carrier media start phase", () => {
             const { controller } = f.gateway;
             const [before, he, next] = c.callers;
             try {
-              const other = named === "named one before him" ? before! : next!;
+              const other = named.startsWith("named one before him")
+                ? before!
+                : next!;
               if (named !== "names nobody else")
                 await f.fireAri({
                   ...sentAt(
                     other.held,
-                    later(other.inbound.timestamp, -10),
+                    named.endsWith("when he entered")
+                      ? he!.inbound.timestamp
+                      : later(other.inbound.timestamp, -10),
                     isNamedTimed,
                   ),
                   ...(named === "named one of another PBX" && {
@@ -39277,6 +39307,7 @@ describe("paired carrier media start phase", () => {
               "by an event",
               "by its answer",
               "that another one had the id in between",
+              "that another one had the id in between and left",
             ] as const
           ).map((told) => ({ late, told })),
         ),
@@ -39310,10 +39341,13 @@ describe("paired carrier media start phase", () => {
               } else if (told === "by an event")
                 await f.fireAri(newsOf(he!.held));
               else
-                for (const { held, inbound } of [before!, he!])
+                for (const { held, inbound } of [before!, he!]) {
                   await f.fireAri(
                     sentAt(held, later(inbound.timestamp, -10), false),
                   );
+                  if (held === before!.held && told.endsWith("and left"))
+                    await c.tell(1);
+                }
               pbx.held.set("chan-1", timedOrNot(he!.held, false));
               if (isDown) f.gateway.controller.beginDrain();
               if (how === "has no DNIS") late!.inbound.args = ["", ""];
@@ -39408,6 +39442,8 @@ describe("paired carrier media start phase", () => {
         (
           [
             "when PBX created that one, before him",
+            "when PBX created that one, before him, and named that one again in the millisecond in which he entered",
+            "nothing else, but it was this one himself",
             "nothing about that one but an event sent before he entered",
             "that nobody has the id any more",
             "nothing else, but he is on another PBX",
@@ -39426,11 +39462,18 @@ describe("paired carrier media start phase", () => {
               await c.start(0);
               pbx.held.set(
                 "chan-1",
-                timedOrNot(before!.held, told.startsWith("when")),
+                timedOrNot(
+                  (told.endsWith("himself") ? he! : before!).held,
+                  told.startsWith("when"),
+                ),
               );
               deny();
               await until(f, () => pbx.script.reads === 1);
               await pause();
+              if (told.endsWith("he entered") && told.startsWith("when"))
+                await f.fireAri(
+                  sentAt(before!.held, he!.inbound.timestamp, true),
+                );
               if (told.startsWith("nothing about"))
                 await f.fireAri(
                   sentAt(before!.held, before!.inbound.timestamp, false),
@@ -39454,6 +39497,8 @@ describe("paired carrier media start phase", () => {
                 ...he!.inbound,
                 channel: timedOrNot(he!.held, isTimed),
                 ...(told.endsWith("another PBX") && { asterisk_id: "node-2" }),
+                // Nothing is noted of an event that does not say when it was.
+                ...(told.endsWith("himself") && { timestamp: undefined }),
               });
               await until(f, () => api.asked.length === 1);
               expect(api.asked[0]!.phone).toBe(numbers.own);
