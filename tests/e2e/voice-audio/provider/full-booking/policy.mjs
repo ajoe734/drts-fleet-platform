@@ -625,6 +625,8 @@ function isValidFeeSubjectInMatch(clause, matchIndex, matchText) {
 }
 
 const FEE_TOPIC_PART_PREFIX_RE = /^的?(?:這|該|此)?部分/u;
+const FEE_GAP_AGENT_ONLY_RE =
+  /^(?:(?:目前|現在|暫時|還|仍|都)?(?:我(?:這邊|們)?|這邊|系統))*$/u;
 
 function isNonFeeHeadRight(right) {
   if (FEE_TOPIC_PART_PREFIX_RE.test(right)) {
@@ -649,7 +651,7 @@ function isNonFeeComplementRight(right) {
 function isNonFeeInnerGap(gap) {
   if (!gap) return false;
   const trimmed = gap.replace(FEE_TOPIC_PART_PREFIX_RE, "").replace(/^[，,]+/u, "");
-  if (!trimmed) return false;
+  if (!trimmed || FEE_GAP_AGENT_ONLY_RE.test(trimmed)) return false;
   if (isNonFeeHeadRight(trimmed) || isNonFeeComplementRight(trimmed)) return true;
   if (FEE_NON_CANCEL_SUBJECT_RE.test(trimmed)) return true;
   return false;
@@ -738,7 +740,7 @@ function claimsOrderAlreadyCancelled(clauses, _interrogative) {
 
 function splitCancelFeeClauses(normalizedTrad) {
   const rough = normalizedTrad
-    .split(/(?<=[。！!；;？?])|(?<!部分)(?<=[，,])/u)
+    .split(/(?<=[。！!；;？?])|(?<!部分[，,])(?<=[，,])/u)
     .filter(Boolean);
   const clauses = [];
   for (const part of rough) {

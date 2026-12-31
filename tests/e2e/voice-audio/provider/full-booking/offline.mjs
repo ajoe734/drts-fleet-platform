@@ -17300,6 +17300,8 @@ test("DEV-5 Round-13: Claude F20 F4 cancel-fee positive matrix (punctuated & unp
     [unknownPolicy, "目前無法確定取消費用，但大概五十塊。"],
     [unknownPolicy, "已經幫您取消了，取消費用無法確定。"],
     [unknownPolicy, "取消費用的收據目前無法提供。"],
+    [unknownPolicy, "取消費用的部分，付款方式目前無法確定。"],
+    [unknownPolicy, "取消费用的部分付款方式目前无法确定"],
     [unknownPolicy, "取消費用的繳費期限目前無法確認。"],
     [unknownPolicy, "取消費用要用什麼方式付目前無法確定。"],
     [unknownPolicy, "取消費用怎麼付需要由客服確認。"],
