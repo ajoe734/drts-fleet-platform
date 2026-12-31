@@ -744,6 +744,67 @@ test("VA-C03 replies to the corrected proposal and never to the old one", async 
   assert.equal(verdict.passed, false);
 });
 
+/** VA-C10 on formal replies until the caller asked about the luggage. */
+async function askedC10(options) {
+  const h = harness("VA-C10", { timeoutMs: 240_000, ...options });
+  await h.session();
+  await h.prepared("p1");
+  await h.presented("p1", 1, 120_000);
+  assert.deepEqual(h.ua.played, [], "presented only");
+  await h.heard(undefined, 3200);
+  assert.deepEqual(h.ua.played, [], "heard, but not armed by the API");
+  await h.armed("p1");
+  assert.deepEqual(
+    h.ua.played.map(({ turn_id }) => turn_id),
+    ["utt_c10_01"],
+  );
+  return h;
+}
+const lookUpLuggage = (h) =>
+  h.tool("search_service_knowledge", { question: "x" }, { answer: "x" });
+
+test("VA-C10 asks once, after the armed readback, and that confirms nothing", async () => {
+  const h = await askedC10();
+  await lookUpLuggage(h);
+  assert.equal(h.ua.played.length, 1, "a lookup releases nothing");
+  const { expiresMs } = h.seen("proposal_presented")[0];
+  h.step(expiresMs - h.clock.now() - 1);
+  assert.equal(h.clock.pending(), 1, "the offer still holds");
+  h.step(1);
+  const result = await h.done;
+  assert.equal(result.reason, "expired_proposal");
+  // The API refuses the old offer, which is no confirmation either.
+  await h.decide("p1", "confirm", null, {
+    result: { outcome: "rejected", error_code: "PROPOSAL_EXPIRED" },
+  });
+  await h.heard("utt_c10_03");
+  assert.equal(h.ua.played.length, 1);
+  assert.deepEqual(h.seen("confirmation_decided"), []);
+  assert.deepEqual(h.seen("receipt_committed"), []);
+});
+
+test("VA-C10 stops when the luggage question is taken for a confirmation", async () => {
+  const h = await askedC10({ verify: {} });
+  await lookUpLuggage(h);
+  h.step(10_000);
+  await h.decide("p1", "confirm", committed("p1"));
+  const { execution, verification } = await h.done;
+  assert.equal(execution.reason, "stale_generation");
+  assert.equal(verification.passed, false);
+  await h.heard("utt_c10_02");
+  assert.equal(h.ua.played.length, 1);
+});
+
+test("VA-C10 does not reply to an offer that changed after the question", async () => {
+  const h = await askedC10();
+  await lookUpLuggage(h);
+  await h.readback("p2", 2);
+  const result = await h.done;
+  assert.equal(result.reason, "stale_generation");
+  await h.heard("utt_c10_02");
+  assert.equal(h.ua.played.length, 1);
+});
+
 test("a proposal corrected before the caller replied cannot be answered", async () => {
   const h = harness("VA-B01");
   await h.session();

@@ -44,9 +44,10 @@ export const numberRulesArg = `--tts-rule-fsts=${Object.keys(numberRuleFiles).jo
 // read one character at a time and 地 becomes ㄉㄜ. The checked-in file gives 地點
 // the sounds that the model already has for 地点. In the B06 line 單現在 ran
 // together and was often heard as 單線在. The second file gives 一筆單 sounds of
-// the same model and ends it with the model's own comma pause. Each file is
-// approved for one turn, because every other recording was made and measured
-// without it.
+// the same model and ends it with the model's own comma pause. In the C10
+// question 一般車 was always heard as 一班車. The third file keeps the sounds of
+// the model and puts the same pause before the word. Each file is approved for
+// one turn, because every other recording was made and measured without it.
 const extraLexicons = Object.freeze({
   "zh-tw-location.txt": Object.freeze({
     turnId: "utt_g09_02",
@@ -55,6 +56,10 @@ const extraLexicons = Object.freeze({
   "zh-tw-b06-boundary.txt": Object.freeze({
     turnId: "utt_b06_02",
     sha256: "6a26fcaec1eaf59ab3baca7dfc7126fefb2c9ba15a1687406eb41947a642eaa3",
+  }),
+  "zh-tw-c10-before.txt": Object.freeze({
+    turnId: "utt_c10_01",
+    sha256: "d549e920993dccefcb9ff2ba284ebdcefa31038b3552080e704dc4ba223dee2f",
   }),
 });
 
@@ -966,6 +971,23 @@ export const ttsSeeds = Object.freeze(
       pcmuSha256:
         "4df26b14f7c1e0cb4916f085bc89150e01dd7464cd2db6006b45a1c124fbda87",
       semanticTags: ["progress_inquiry"],
+    },
+    // A question about the luggage policy after the readback. It confirms
+    // nothing, and utt_c10_02 still has no recording to follow it.
+    {
+      name: "c10-policy-question",
+      caseId: "VA-C10",
+      turnId: "utt_c10_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      kokoroLexicon: "zh-tw-c10-before.txt",
+      inputSha256:
+        "e96c5c24d4f5ded13ce51c74359b81c7ac45fab4490b393becefe0a7617f9fbb",
+      wavSha256:
+        "d1cdeeb40ec25fefe4e7176c7a96ba87e6de18b7a8ba391c425e533697a5a75a",
+      pcmuSha256:
+        "f479e3f0c02a8459ab00c305ab831cbaf9b8259770e9234057fb6d76ff9adabd",
+      semanticTags: [],
     },
     // Each of these six is one part of a turn that holds two lines. `role`
     // names that part in `callerSegments` below.

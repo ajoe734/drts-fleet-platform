@@ -106,11 +106,13 @@ const kokoroTurns = [
   "utt_b08_02",
   "utt_s02_01",
   ...lineTurns,
+  "utt_c10_01",
   ...splitTurns.flatMap((turn) => [turn, turn]),
 ];
 // The only recordings that were made with an extra lexicon, each with its own
 // file. A file has one word with the sounds of the pinned model for it. For 地點
-// these are the ones of 地点, and 一筆單 ends with the pause of a comma.
+// these are the ones of 地点. 一筆單 ends with the pause of a comma, and 一般車
+// begins with one.
 const lexicons = [
   {
     caseId: "VA-G09",
@@ -127,6 +129,14 @@ const lexicons = [
     word: "一筆單",
     text: "一筆單 ㄧ 4 ㄅ ㄧ 3 ㄉ ㄢ 1 ,\n",
     otherReading: [" 1 ,", " 1"],
+  },
+  {
+    caseId: "VA-C10",
+    turnId: "utt_c10_01",
+    file: "zh-tw-c10-before.txt",
+    word: "一般車",
+    text: "一般車 , ㄧ 4 ㄅ ㄢ 1 ㄔ ㄜ 1\n",
+    otherReading: [" , ㄧ", " ㄧ"],
   },
 ];
 const ttsCount = espeakTurns.length + kokoroTurns.length;
@@ -794,7 +804,7 @@ test("a turn with two lines needs both labels of the recorded line", async () =>
   // No other turn takes a label, not even the third call of the same case.
   for (const turnId of [
     ...["utt_b05_03", "utt_b01_02", "utt_c06_02"],
-    ...["utt_b06_01", "utt_b06_02"],
+    ...["utt_b06_01", "utt_b06_02", "utt_c10_01"],
   ])
     for (const segment of labels)
       await assert.rejects(
@@ -1026,7 +1036,7 @@ test("only the clips with a lexicon of their own were made with one", () => {
 
 for (const lexicon of lexicons) {
   const { caseId, turnId, file, word, text, otherReading } = lexicon;
-  const [other] = lexicons.filter((one) => one !== lexicon);
+  const others = lexicons.filter((one) => one !== lexicon);
 
   test(`${file} holds one word and belongs to the ${caseId} clip alone`, async () => {
     assert.equal(lexiconBytes(lexicon).toString(), text);
@@ -1062,7 +1072,10 @@ for (const lexicon of lexicons) {
         seed.turnId,
       );
     }
-    for (const otherTurn of [undefined, "utt_g09_01", "utt_b06_01"])
+    for (const otherTurn of [
+      undefined,
+      ...["utt_g09_01", "utt_b06_01", "utt_c10_02", "utt_c10_03"],
+    ])
       assert.throws(
         () =>
           synthesisRecipe({
@@ -1088,20 +1101,27 @@ for (const lexicon of lexicons) {
     const { command, lexicon_files, ...rest } = own.synthesis;
     const plain = command.replace(`,${file}`, "");
     assert.notEqual(plain, command);
-    const swapped = lexiconRecipe(other, own.synthesis);
+    const swaps = others.map((other) => [
+      other,
+      lexiconRecipe(other, own.synthesis),
+    ]);
     for (const [synthesis, error] of [
       [{ ...rest, command }, /tts_recipe_audio_mismatch/],
       [{ ...rest, command: plain, lexicon_files }, /tts_recipe_audio_mismatch/],
       [{ ...rest, command: plain }, /tts_recipe_audio_mismatch/],
-      // The other approved lexicon, as a whole or in one of the two places.
-      [swapped, /tts_recipe_audio_mismatch/],
-      [{ ...swapped, lexicon_files }, /tts_recipe_audio_mismatch/],
-      [{ ...swapped, command }, /tts_recipe_audio_mismatch/],
+      // Another approved lexicon, as a whole or in one of the two places.
+      ...swaps.flatMap(([, swapped]) => [
+        [swapped, /tts_recipe_audio_mismatch/],
+        [{ ...swapped, lexicon_files }, /tts_recipe_audio_mismatch/],
+        [{ ...swapped, command }, /tts_recipe_audio_mismatch/],
+      ]),
       ...[
         {},
         { [file]: "0".repeat(64) },
-        { [file]: swapped.lexicon_files[other.file] },
-        { ...lexicon_files, ...swapped.lexicon_files },
+        ...swaps.flatMap(([other, swapped]) => [
+          { [file]: swapped.lexicon_files[other.file] },
+          { ...lexicon_files, ...swapped.lexicon_files },
+        ]),
         { ...lexicon_files, "other.txt": sha256(lexiconBytes(lexicon)) },
       ].map((files) => [
         { ...rest, command, lexicon_files: files },
@@ -1110,7 +1130,7 @@ for (const lexicon of lexicons) {
       ...[
         ["other.txt", file],
         [`${file},${file}`, file],
-        [`${file},${other.file}`, file],
+        ...others.map((other) => [`${file},${other.file}`, file]),
         [`../${file}`, file],
         [`${file},lexicon-zh.txt`, `lexicon-zh.txt,${file}`],
       ].map(([to, from]) => [
@@ -1131,7 +1151,8 @@ for (const lexicon of lexicons) {
     cpSync(new URL("seeds", here), join(assetRoot, "seeds"), {
       recursive: true,
     });
-    writeFileSync(join(assetRoot, other.file), lexiconBytes(other));
+    for (const other of others)
+      writeFileSync(join(assetRoot, other.file), lexiconBytes(other));
     const { utterances } = checkedIn();
     const index = utterances.findIndex(({ turn_id }) => turn_id === turnId);
     const refused = (code, label) =>
@@ -1154,7 +1175,7 @@ for (const lexicon of lexicons) {
       ["another word", text.replace(word, "地址")],
       ["one more word", `${text}示例 ㄕ 十 4 ㄌ ㄧ 4\n`],
       ["no line end", text.trimEnd()],
-      ["the other lexicon", other.text],
+      ...others.map((other) => [other.file, other.text]),
     ]) {
       assert.notEqual(changed, text, label);
       writeFileSync(path, changed);
@@ -1168,6 +1189,97 @@ for (const lexicon of lexicons) {
     await validateCorpus(checkedIn(), { assetRoot });
   });
 }
+
+test("the C10 question is one recording of its own words and answers nothing", async () => {
+  const c10 = Object.fromEntries(
+    checkedIn()
+      .utterances.filter(({ case_id }) => case_id === "VA-C10")
+      .map((row) => [row.turn_id, row]),
+  );
+  // The reply within the 120 seconds still has no recording to stand in for.
+  assert.deepEqual(Object.keys(c10), ["utt_c10_03", "utt_c10_01"]);
+  const { utt_c10_01: question, utt_c10_03: expiredYes } = c10;
+  const script = "等一下，請問一般車可以放兩件行李嗎？";
+  assert.equal(callerScript("VA-C10", "utt_c10_01"), script);
+  assert.equal(question.synthesis.input_sha256, sha256(script));
+  assert.deepEqual(question.scoring_only.semantic_tags, []);
+  assert.deepEqual(expiredYes.scoring_only.semantic_tags, ["confirmation"]);
+
+  const refused = (rows, error, label) =>
+    assert.rejects(validateCorpus(manifestFor(...rows)), error, label);
+  for (const words of [
+    script.replace("一般車", "一班車"),
+    script.replace("兩件", "三件"),
+    script.replace("可以", "不可以"),
+    script.replace("等一下，", ""),
+    `${script}好。`,
+    callerScript("VA-C10", "utt_c10_02"),
+    callerScript("VA-C10", "utt_c10_03"),
+  ])
+    await refused(
+      [
+        {
+          ...question,
+          synthesis: { ...question.synthesis, input_sha256: sha256(words) },
+        },
+      ],
+      /synthesis_input_sha256_mismatch/,
+      words,
+    );
+
+  // Neither recording can speak for another turn of the case.
+  const audioOf = ({ original, transcoded }) => ({ original, transcoded });
+  for (const [turn, words] of [
+    ["utt_c10_02", callerScript("VA-C10", "utt_c10_02")],
+    ["utt_c10_03", callerScript("VA-C10", "utt_c10_03")],
+  ])
+    for (const row of [question, expiredYes]) {
+      if (row.turn_id === turn) continue;
+      const moved = { ...row, turn_id: turn };
+      await refused([moved], /synthesis_input_sha256_mismatch/, turn);
+      const input_sha256 = sha256(words);
+      await refused(
+        [{ ...moved, synthesis: { ...row.synthesis, input_sha256 } }],
+        /tts_recipe_audio_mismatch/,
+        turn,
+      );
+    }
+  await refused(
+    [{ ...question, ...audioOf(expiredYes) }],
+    /tts_recipe_audio_mismatch/,
+    "the late reply as the question",
+  );
+  // Two recordings of other lengths, so the frame counts already disagree.
+  for (const part of ["original", "transcoded"])
+    await refused(
+      [{ ...question, [part]: expiredYes[part] }],
+      /transcoded_format_mismatch/,
+      part,
+    );
+});
+
+test("one synthetic recording cannot be listed twice under another ID", async () => {
+  const { utterances } = checkedIn();
+  for (const turnId of ["utt_c10_01", "utt_b05_01", "utt_l01_01"]) {
+    const row = utterances.find(({ turn_id }) => turn_id === turnId);
+    const twin = { ...row, utterance_id: `utt_${"0".repeat(32)}` };
+    for (const rows of [
+      [row, twin],
+      [twin, ...utterances],
+    ])
+      await assert.rejects(
+        validateCorpus(manifestFor(...rows)),
+        /duplicate_synthetic_audio/,
+        turnId,
+      );
+    await validateCorpus(manifestFor(twin));
+    await assert.rejects(
+      validateCorpus(manifestFor(row, row)),
+      /duplicate_utterance_id/,
+      turnId,
+    );
+  }
+});
 
 // Kokoro leaves Arabic digits out, so 松壽路20號 would be spoken without its
 // number. A copy of the module registers a stand-in clip for each such turn.

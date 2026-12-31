@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { validateCorpus } from "../../../fixtures/voice-audio-e2e/validate.mjs";
@@ -587,7 +588,7 @@ test("all 86 genuine inputs retain material gaps and stop without observations",
   }
   // 32 cases lack a recording, and four need to be told which call to make.
   assert.equal(blocked, 36);
-  assert.equal(missing.size, 45);
+  assert.equal(missing.size, 44);
   // The published per-case table is the gap list the original card consumes.
   const [, section] = readFileSync(
     new URL("execution.md", import.meta.url),
@@ -687,6 +688,202 @@ test("C10 follow-up speech after a clarification still respects the original pro
       result.reason,
       atMs < 100 ? "missing_event" : "expired_proposal",
     );
+    d.closed();
+  }
+});
+
+// The question of C10 has a recording. The reply within the 120 seconds has
+// none, and the recorded reply after them belongs to another call.
+test("C10 does not dial while the reply within its 120 seconds has no recording", async () => {
+  const plan = compileCase("VA-C10", realIndex);
+  assert.equal(plan.readiness, "blocked");
+  assert.deepEqual(
+    plan.media_plan.map(({ turn_id }) => turn_id),
+    ["utt_c10_01", "utt_c10_03"],
+  );
+  const d = driver("VA-C10", {
+    index: realIndex,
+    replay: () => assert.fail("a source was subscribed"),
+  });
+  const result = await d.done;
+  assert.equal(result.reason, "missing_material");
+  assert.deepEqual(result.gaps, [
+    {
+      step: 3,
+      turn_id: "utt_c10_02",
+      reason: "no_playback_asset_for_case_turn",
+    },
+  ]);
+  assert.deepEqual([result.commands, d.sent], [[], []]);
+});
+
+/** The registered C10 clips, and a stand-in for the reply that has none. */
+const c10Index = () => {
+  const index = new Map(realIndex);
+  for (const [key, assets] of testIndex("VA-C10"))
+    if (assets[0].turn_id === "utt_c10_02") index.set(key, assets);
+  return index;
+};
+const C10_TTL_MS = 120_000;
+const c10Readback = {
+  ...first,
+  eventRef: "evt_c10_rb",
+  expiresMs: 6 + C10_TTL_MS,
+};
+const answered = { ...c10Readback, playbackIdHash: "policy-answer" };
+/** C10 until the caller has asked about the luggage. */
+function askedC10() {
+  const d = driver("VA-C10", {
+    index: c10Index(),
+    timeoutMs: C10_TTL_MS * 2,
+  });
+  d.ready();
+  d.event("proposal_presented", 6, c10Readback);
+  d.audio(7, "utt_c10_01", c10Readback);
+  assert.equal(d.sent.length, 1);
+  return d;
+}
+
+test("C10 asks with the registered clip, once, after the whole readback", async () => {
+  const d = driver("VA-C10", { index: c10Index() });
+  d.ready();
+  d.audio(6, "utt_c10_01", c10Readback);
+  assert.deepEqual(d.sent, [], "before the offer was read back");
+  d.event("proposal_presented", 7, c10Readback);
+  for (const [at, fields] of [
+    [8, { phase: "playing" }],
+    [9, { playbackIdHash: "other-clip" }],
+    [10, { proposalIdHash: "other" }],
+    [11, { proposalVersion: 2 }],
+  ]) {
+    d.audio(at, "utt_c10_01", { ...c10Readback, ...fields });
+    assert.deepEqual(d.sent, [], JSON.stringify(fields));
+  }
+  d.audio(12, "utt_c10_01", c10Readback);
+  d.audio(13, "utt_c10_01", c10Readback);
+  d.observer.end();
+  const result = await d.done;
+  assert.equal(d.sent.length, 1);
+
+  const row = manifest.utterances.find(
+    ({ turn_id }) => turn_id === "utt_c10_01",
+  );
+  const pcmu = readFileSync(new URL(row.transcoded.location, assetRoot));
+  assert.equal(
+    d.sent[0].media.transcoded_sha256,
+    createHash("sha256").update(pcmu).digest("hex"),
+  );
+  // Nothing that the caller side gets says what the case expects.
+  assert.deepEqual(d.sent[0], {
+    type: "play",
+    case_id: "VA-C10",
+    callIdHash,
+    sessionIdHash: "session",
+    playbackGeneration: 1,
+    playbackIdHash: "pb1",
+    atMs: 12,
+    media: {
+      step: 2,
+      turn_id: "utt_c10_01",
+      barge_in_offset_ms: null,
+      utterance_id: row.utterance_id,
+      source_type: "synthetic_tts",
+      partition: "dev_tuning",
+      original_sha256: row.original.sha256,
+      transcoded_sha256: row.transcoded.sha256,
+      overlays: [],
+    },
+  });
+  // The question decided nothing and ordered nothing.
+  const call = result.state.calls[callIdHash];
+  assert.equal(call.proposals.p.decided, false);
+  assert.deepEqual(call.receipts, {});
+  assert.equal(result.reason, "missing_event");
+  assert.deepEqual(result.gaps, [
+    { reason: "missing_event", step: 3, turn_id: "utt_c10_02" },
+  ]);
+  d.closed();
+});
+
+test("a C10 order cannot come from the luggage question", async () => {
+  // No confirmation at all: the receipt is refused, and the run stays open.
+  const bare = askedC10();
+  bare.event("receipt_committed", 20, {
+    operationIdHash: "op",
+    receiptIdHash: "receipt",
+    proposalIdHash: "p",
+    proposalVersion: 1,
+  });
+  bare.observer.end();
+  const refused = await bare.done;
+  assert.deepEqual(
+    refused.rejections.map(({ code }) => code),
+    ["receipt_without_confirmed_proposal"],
+  );
+  assert.deepEqual(refused.state.calls[callIdHash].receipts, {});
+  assert.equal(refused.reason, "missing_event");
+
+  // The assistant took the question for a yes: the run ends there.
+  for (const decision of ["confirm", "reject", "correct"]) {
+    const d = askedC10();
+    d.event("confirmation_decided", 20, { ...c10Readback, decision });
+    const result = await d.done;
+    assert.equal(result.reason, "stale_generation", decision);
+    assert.deepEqual(
+      d.sent.map(({ media }) => media.turn_id),
+      ["utt_c10_01"],
+      decision,
+    );
+    d.closed();
+  }
+});
+
+test("the C10 reply keeps the 120 seconds of its readback across the question", async () => {
+  const expiresMs = c10Readback.expiresMs;
+  for (const atMs of [expiresMs - 1, expiresMs]) {
+    const d = askedC10();
+    d.event("tool_call_started", 20, {
+      toolCallIdHash: "search",
+      name: "search_service_knowledge",
+    });
+    d.event("tool_call_completed", 30, {
+      toolCallIdHash: "search",
+      outcome: "ok",
+    });
+    assert.equal(d.sent.length, 1, "the lookup releases nothing");
+    d.audio(atMs, "utt_c10_02", answered);
+    d.observer.end();
+    const result = await d.done;
+    const inTime = atMs < expiresMs;
+    assert.equal(d.sent.length, inTime ? 2 : 1);
+    assert.equal(result.reason, inTime ? "missing_event" : "expired_proposal");
+    d.closed();
+  }
+});
+
+test("a C10 offer that changed after the question needs a new readback", async () => {
+  for (const changed of [
+    { proposalVersion: 2 },
+    { proposalIdHash: "p2" },
+    { proposalVersion: 2, expiresMs: c10Readback.expiresMs * 2 },
+  ]) {
+    const d = askedC10();
+    const next = {
+      ...c10Readback,
+      playbackGeneration: 2,
+      playbackIdHash: "pb2",
+      ...changed,
+    };
+    d.event("proposal_presented", 20, next);
+    const result = await d.done;
+    // Neither the old offer nor the new one can be accepted "like before".
+    for (const [at, readback] of [
+      [21, answered],
+      [22, next],
+    ])
+      d.audio(at, "utt_c10_02", readback);
+    assert.equal(result.reason, "stale_generation");
+    assert.equal(d.sent.length, 1, JSON.stringify(changed));
     d.closed();
   }
 });

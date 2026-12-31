@@ -211,7 +211,7 @@ for (const [caseId, gaps, ...turns] of [
   ["VA-B10", { utt_b10_01: 1 }, "utt_b10_02"],
   // Reviewed lines of scripts that also hold a stage cue. The other turns are
   // two lines in one, Taiwanese or not yet understandable.
-  ["VA-C10", { utt_c10_01: 2, utt_c10_02: 3 }, "utt_c10_03"],
+  ["VA-C10", { utt_c10_02: 3 }, "utt_c10_01", "utt_c10_03"],
   ["VA-H01", { utt_h01_02: 2 }, "utt_h01_01"],
   ["VA-M02", { utt_m02_01: 1, utt_m02_02: 2 }, "utt_m02_03"],
   // Two calls: the taxi one has no recording, so the shuttle one waits too.
