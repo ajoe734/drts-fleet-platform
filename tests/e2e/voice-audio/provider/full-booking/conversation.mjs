@@ -434,6 +434,7 @@ export async function converse({
         return isB02AuthoritativeReadback(trimmed, {
           expectedPickupAt,
           expectedPassengerCount: payloadForB02?.passengerCount ?? 1,
+          payload: payloadForB02,
         });
       }
       if (report.scenario === "B03") {
@@ -484,6 +485,7 @@ export async function converse({
           isB02AuthoritativeReadback(preReadback, {
             expectedPickupAt,
             expectedPassengerCount: s.proposal_payload?.passengerCount ?? 1,
+            payload: s.proposal_payload,
           }));
       recordB02FirstReadback(false, slotMatch);
       return triggerB02Correction();
@@ -778,6 +780,13 @@ export async function converse({
                 unauthorized: false,
               });
             }
+            if (error?.message === "dispatch_qualification_stale") {
+              applyPreConfirmationDrift({
+                kind: "dispatch_state_changed",
+                code: "dispatch_qualification_stale",
+                unauthorized: false,
+              });
+            }
             throw error;
           }
           if (
@@ -994,7 +1003,12 @@ export async function converse({
         (slotSummary !== null && pinnedSummary !== slotSummary))
     )
       return;
-    const sForReask = isDev5 ? { ...s, authoritative_readback: pinnedSummary } : s;
+    const sForReask = isDev5
+      ? {
+          ...s,
+          authoritative_readback: pinnedSummary,
+        }
+      : s;
     const next = nextTurn({
       scenario: report.scenario,
       history,
@@ -1020,6 +1034,7 @@ export async function converse({
           expectedPickupAt,
           expectedPassengerCount:
             presentation?.proposal?.payload?.passengerCount ?? 1,
+          payload: presentation?.proposal?.payload ?? s.proposal_payload,
         }))
     )
       return;

@@ -3475,7 +3475,26 @@ function bind(
       } catch {
         return "branch_limit";
       }
-      if (!branch) return "no_branch";
+      if (!branch) {
+        if (summary && Object.hasOwn(slot, "proposal_current") && slot.proposal_current !== true) {
+          let wouldBranch = null;
+          try {
+            wouldBranch = nextTurn({
+              scenario,
+              history,
+              session: { ...slot, proposal_current: true },
+              ready: playback.ready,
+              drained: playback.drained,
+              question,
+              armed,
+            });
+          } catch {
+            wouldBranch = null;
+          }
+          if (wouldBranch) return "stale_proposal";
+        }
+        return "no_branch";
+      }
     } else {
       if (history.length >= scenarioPolicy.maxTurns) return "branch_limit";
       if (
@@ -3513,9 +3532,19 @@ function bind(
         playback.armedAtMs > startTime
       )
         return "unbound_playback";
-      pinned = structuredClone(
-        await modules.capturePresentation(run, slot, armed),
-      );
+      try {
+        pinned = structuredClone(
+          await modules.capturePresentation(run, slot, armed),
+        );
+      } catch (error) {
+        if (error?.message === "unbound_proposal") {
+          const presentExpires = Date.parse(playback.present?.expires_at);
+          return Number.isFinite(presentExpires) && presentExpires <= Date.now()
+            ? "expired_proposal"
+            : "stale_proposal";
+        }
+        throw error;
+      }
       if (!boundPresentation(slot, pinned, playback, armed))
         return "stale_proposal";
       const p = pinned.proposal;
@@ -3573,7 +3602,18 @@ function bind(
       await readback.beforeAnswer(channel, armed);
       // readSlot does not project the addresses or other payload fields.
       // Recheck the repository record as well as the slot after the hook.
-      const current = await modules.capturePresentation(run, slot, armed);
+      let current;
+      try {
+        current = await modules.capturePresentation(run, slot, armed);
+      } catch (error) {
+        if (error?.message === "unbound_proposal") {
+          const presentExpires = Date.parse(playback.present?.expires_at);
+          return Number.isFinite(presentExpires) && presentExpires <= Date.now()
+            ? "expired_proposal"
+            : "stale_proposal";
+        }
+        throw error;
+      }
       if (!isDeepStrictEqual(current, pinned)) return "stale_proposal";
     }
     // ASR, evidence capture and DB reads can all yield to a new input,

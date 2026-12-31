@@ -68,9 +68,9 @@ function formatSpokenOrderCode(orderId: string): string {
 }
 
 const B02_FULL_READBACK_RE =
-  /^請確認本次預約時間 ([^\s()]+) \(Asia\/Taipei\)：上車地點 .+?，下車地點 .+?，乘客 (\d+) 位(?:，[^。]+)?。(?:其他描述會交給司機。)?如果資料正確請告訴我確認。$/u;
+  /^請確認本次預約時間 ([^\s()]+) \(Asia\/Taipei\)：上車地點 (.+?)，下車地點 (.+?)，乘客 (\d+) 位([^。]*)。(其他描述會交給司機。)?如果資料正確請告訴我確認。$/u;
 const B02_BRIEF_READBACK_RE =
-  /^預約(\d{1,2}月\d{1,2}日(?:凌晨|上午|中午|下午|晚上)\d{1,2}點(?:\d{1,2}分)?)，上車 .+?，下車 .+?，乘客 (\d+) 位(?:，[^。]+)?。(?:其他描述會交給司機。)?請問正確嗎？$/u;
+  /^預約(\d{1,2}月\d{1,2}日(?:凌晨|上午|中午|下午|晚上)\d{1,2}點(?:\d{1,2}分)?)，上車 (.+?)，下車 (.+?)，乘客 (\d+) 位([^。]*)。(其他描述會交給司機。)?請問正確嗎？$/u;
 const B03_FULL_READBACK_RE =
   /^請確認修改訂單 ([A-Z0-9](?: [A-Z0-9]){0,7})：乘車時間改為 (\d{1,2}月\d{1,2}日(?:凌晨|上午|中午|下午|晚上)\d{1,2}點(?:\d{1,2}分)?)。確認後才會送出變更。$/u;
 const B03_BRIEF_READBACK_RE =
@@ -81,11 +81,175 @@ const B04_UNKNOWN_FEE_NOTE =
   "尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。";
 const B04_FREE_FEE_NOTE = "依目前訂單階段與產品政策，本次取消免收手續費。";
 
+const B02_NEED_LABELS: Record<string, string> = {
+  wheelchair: "輪椅",
+  child_seat: "兒童座椅",
+};
+const B02_LUGGAGE_SIZES: Record<string, string> = {
+  standard: "標準",
+  oversized: "超規",
+};
+
+function b02SayInstructions(text: unknown): string {
+  return String(text ?? "")
+    .split(/[，,。；;\n]+/u)
+    .map((clause) => clause.trim())
+    .filter(Boolean)
+    .join("，");
+}
+
+function b02SayNeeds(needs: readonly string[], brief: boolean): string {
+  return needs
+    .map((need) => (brief && B02_NEED_LABELS[need]) || need)
+    .join("、");
+}
+
+function b02IsMeterOnlyFare(basis: unknown): boolean {
+  if (!basis || typeof basis !== "object" || Array.isArray(basis)) return false;
+  const b = basis as Record<string, unknown>;
+  return (
+    b.defaultBillingMode === "meter" &&
+    b.meterRequired === true &&
+    !b.fixedFareAllowed &&
+    !b.priced
+  );
+}
+
+interface B02ExpectedStop {
+  address: string;
+  notes: Array<{ text: string; must: string }>;
+  rawNotes: Array<{ text?: unknown }>;
+}
+
+function b02ExtractStop(
+  location: unknown,
+  fallback: string,
+  needs: readonly string[],
+  instructions: string,
+): B02ExpectedStop {
+  const loc =
+    location && typeof location === "object" && !Array.isArray(location)
+      ? (location as Record<string, unknown>)
+      : null;
+  const plan =
+    loc?.pickupPlan && typeof loc.pickupPlan === "object" && !Array.isArray(loc.pickupPlan)
+      ? (loc.pickupPlan as Record<string, unknown>)
+      : null;
+  const planReadback =
+    plan?.readback && typeof plan.readback === "object" && !Array.isArray(plan.readback)
+      ? (plan.readback as Record<string, unknown>)
+      : null;
+  if (planReadback && typeof planReadback.address === "string") {
+    const rawNotes = Array.isArray(planReadback.notes)
+      ? (planReadback.notes as Array<{ text?: unknown; must?: unknown }>)
+      : [];
+    const notes = rawNotes
+      .filter(
+        (note): note is { text: string; must?: unknown } =>
+          !!note &&
+          typeof note.text === "string" &&
+          !needs.includes(note.text),
+      )
+      .map((note) => ({
+        text: note.text,
+        must:
+          note.text === instructions
+            ? note.text
+            : typeof note.must === "string"
+              ? note.must
+              : note.text,
+      }));
+    return { address: planReadback.address, notes, rawNotes };
+  }
+  const addr =
+    loc?.address && typeof loc.address === "object" && !Array.isArray(loc.address)
+      ? (loc.address as Record<string, unknown>)
+      : null;
+  const text =
+    (typeof addr?.address === "string" && addr.address) ||
+    (typeof addr?.normalizedAddress === "string" && addr.normalizedAddress) ||
+    fallback;
+  return { address: text, notes: [], rawNotes: [] };
+}
+
+function b02NoteMatchesOption(
+  actual: string,
+  note: { text: string; must: string },
+): { ok: boolean; shortened: boolean } {
+  if (actual === note.text) return { ok: true, shortened: false };
+  if (actual === note.must && note.must !== note.text) {
+    return { ok: true, shortened: true };
+  }
+  const fullClauses = note.text.split("，").filter(Boolean);
+  const actualClauses = actual.split("，").filter(Boolean);
+  if (actualClauses.length > 0 && actualClauses.length < fullClauses.length) {
+    let idx = 0;
+    for (const c of actualClauses) {
+      while (idx < fullClauses.length && fullClauses[idx] !== c) idx++;
+      if (idx >= fullClauses.length) return { ok: false, shortened: false };
+      idx++;
+    }
+    return { ok: true, shortened: true };
+  }
+  return { ok: false, shortened: false };
+}
+
+function b02MatchSpokenStop(
+  actualText: string,
+  expectedStop: B02ExpectedStop,
+): { ok: boolean; mustShorten: boolean } {
+  if (expectedStop.notes.length === 0) {
+    return actualText === expectedStop.address
+      ? { ok: true, mustShorten: false }
+      : { ok: false, mustShorten: false };
+  }
+  if (actualText === expectedStop.address) {
+    const canDropAll = expectedStop.notes.every((n) => n.must !== n.text);
+    return canDropAll
+      ? { ok: true, mustShorten: true }
+      : { ok: false, mustShorten: false };
+  }
+  const prefix = `${expectedStop.address}（乘客描述：`;
+  if (!actualText.startsWith(prefix) || !actualText.endsWith("）")) {
+    return { ok: false, mustShorten: false };
+  }
+  const inner = actualText.slice(prefix.length, -1);
+  const parts = inner.split("、");
+  let pIdx = 0;
+  let shortened = false;
+  for (const note of expectedStop.notes) {
+    if (!note.text) continue;
+    const part = parts[pIdx];
+    if (part === undefined) {
+      if (note.must === "") {
+        shortened = true;
+        continue;
+      }
+      return { ok: false, mustShorten: false };
+    }
+    const m = b02NoteMatchesOption(part, note);
+    if (!m.ok) {
+      if (note.must === "") {
+        shortened = true;
+        continue;
+      }
+      return { ok: false, mustShorten: false };
+    }
+    shortened = shortened || m.shortened;
+    pIdx++;
+  }
+  if (pIdx !== parts.length) {
+    return { ok: false, mustShorten: false };
+  }
+  return { ok: true, mustShorten: shortened };
+}
+
 function isB02AuthoritativeReadback(
   text: unknown,
   options: {
     expectedPickupAt?: string | undefined;
     expectedPassengerCount?: number | undefined;
+    payload?: Record<string, unknown> | undefined;
   } = {},
 ): boolean {
   if (typeof text !== "string") return false;
@@ -93,23 +257,102 @@ function isB02AuthoritativeReadback(
   if (!t || t.includes("即時叫車")) return false;
   const expectedPax = options.expectedPassengerCount ?? 1;
   const full = B02_FULL_READBACK_RE.exec(t);
+  const brief = full ? null : B02_BRIEF_READBACK_RE.exec(t);
+  const match = full ?? brief;
+  if (!match) return false;
+  const isBrief = !full;
+  const timingText = match[1] ?? "";
+  const pickupText = match[2] ?? "";
+  const dropoffText = match[3] ?? "";
+  const passengerCount = Number(match[4]);
+  const actualTail = match[5] ?? "";
+  const shortenedNote = !!match[6];
+
+  if (passengerCount !== expectedPax) return false;
   if (full) {
-    if (Number(full[2]) !== expectedPax) return false;
-    if (options.expectedPickupAt)
-      return matchesTaipeiSlot(full[1] ?? "", options.expectedPickupAt);
-    return (
-      /(?:Z|[+-]\d{2}:\d{2})$/.test(full[1] ?? "") &&
-      Number.isFinite(Date.parse(full[1] ?? ""))
-    );
-  }
-  const brief = B02_BRIEF_READBACK_RE.exec(t);
-  if (brief) {
-    if (Number(brief[2]) !== expectedPax) return false;
-    if (!options.expectedPickupAt) return true;
+    if (options.expectedPickupAt) {
+      if (!matchesTaipeiSlot(timingText, options.expectedPickupAt)) return false;
+    } else if (
+      !/(?:Z|[+-]\d{2}:\d{2})$/.test(timingText) ||
+      !Number.isFinite(Date.parse(timingText))
+    ) {
+      return false;
+    }
+  } else if (options.expectedPickupAt) {
     const expectedSpoken = formatSpokenTaipeiTime(options.expectedPickupAt);
-    return !!expectedSpoken && brief[1] === expectedSpoken;
+    if (!expectedSpoken || timingText !== expectedSpoken) return false;
   }
-  return false;
+
+  const payload = options.payload;
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const needsRaw =
+      payload.requiredCapabilities === undefined
+        ? []
+        : payload.requiredCapabilities;
+    if (
+      !Array.isArray(needsRaw) ||
+      !needsRaw.every((item): item is string => typeof item === "string" && item.length > 0)
+    )
+      return false;
+    const luggageCount =
+      payload.luggageCount === undefined ? 0 : payload.luggageCount;
+    const luggageSize =
+      payload.luggageSize === undefined ? "standard" : payload.luggageSize;
+    if (
+      typeof luggageCount !== "number" ||
+      !Number.isSafeInteger(luggageCount) ||
+      luggageCount < 0 ||
+      typeof luggageSize !== "string" ||
+      !(luggageSize in B02_LUGGAGE_SIZES)
+    )
+      return false;
+    const instructions = b02SayInstructions(payload.passengerInstructions ?? "");
+    const pickupStop = payload.pickupLocation
+      ? b02ExtractStop(payload.pickupLocation, "已驗證上車點", needsRaw, instructions)
+      : null;
+    const dropoffStop = payload.dropoffLocation
+      ? b02ExtractStop(payload.dropoffLocation, "已驗證下車點", needsRaw, instructions)
+      : null;
+    let pickupMatch = { ok: true, mustShorten: false };
+    let dropoffMatch = { ok: true, mustShorten: false };
+    if (pickupStop) {
+      pickupMatch = b02MatchSpokenStop(pickupText, pickupStop);
+      if (!pickupMatch.ok) return false;
+    }
+    if (dropoffStop) {
+      dropoffMatch = b02MatchSpokenStop(dropoffText, dropoffStop);
+      if (!dropoffMatch.ok) return false;
+    }
+    if (!pickupStop && !dropoffStop && pickupText === dropoffText) return false;
+    const repeated = [pickupStop, dropoffStop].some(
+      (stop) =>
+        !!stop && stop.rawNotes.some((note) => note?.text === instructions),
+    );
+    const expectedConditions = [
+      needsRaw.length > 0 && `，需求 ${b02SayNeeds(needsRaw, isBrief)}`,
+      (luggageCount > 0 || luggageSize !== "standard") &&
+        `，${B02_LUGGAGE_SIZES[luggageSize]}行李 ${luggageCount} 件`,
+      instructions && !repeated && `，接送指示：${instructions}`,
+    ]
+      .filter(Boolean)
+      .join("");
+    const expectedFare = b02IsMeterOnlyFare(payload.fareBasis)
+      ? "，預估費率依跳表計費"
+      : "";
+    if (actualTail !== `${expectedConditions}${expectedFare}`) return false;
+    const anyNotes =
+      (pickupStop?.notes.length ?? 0) > 0 ||
+      (dropoffStop?.notes.length ?? 0) > 0;
+    if (!anyNotes && shortenedNote) return false;
+    if (
+      (pickupMatch.mustShorten || dropoffMatch.mustShorten) &&
+      !shortenedNote
+    )
+      return false;
+    return true;
+  }
+
+  return actualTail === "" && !shortenedNote && pickupText !== dropoffText;
 }
 
 function isB03AuthoritativeReadback(
@@ -1681,6 +1924,156 @@ function parseTimestampMs(value: unknown): number {
   return NaN;
 }
 
+function assertConfirmedBeforeExecution(
+  confirmation: PersistedConfirmationRow,
+  timestamps: unknown[],
+) {
+  const confirmedAtMs = parseTimestampMs(confirmation.confirmed_at);
+  if (!Number.isFinite(confirmedAtMs)) {
+    throw Error("confirmation_state_mismatch");
+  }
+  for (const value of timestamps) {
+    if (!isExplicitIsoInstant(value) || confirmedAtMs > Date.parse(value)) {
+      throw Error("confirmation_state_mismatch");
+    }
+  }
+}
+
+function parseResolutionVersion(
+  resolutionVersion: unknown,
+  address: Record<string, unknown>,
+  errorCode: string,
+): { provider: string; resolvedAt: string; resolvedMs: number } {
+  if (
+    typeof resolutionVersion !== "string" ||
+    !resolutionVersion.trim() ||
+    !isExplicitIsoInstant(address.resolvedAt)
+  ) {
+    throw Error(errorCode);
+  }
+  const colonIdx = resolutionVersion.indexOf(":");
+  if (colonIdx <= 0) throw Error(errorCode);
+  const provider = resolutionVersion.slice(0, colonIdx).trim();
+  const resTs = resolutionVersion.slice(colonIdx + 1);
+  if (!provider || resTs !== address.resolvedAt) throw Error(errorCode);
+  if (
+    nonEmptyString(address.geocodeProvider) &&
+    provider !== address.geocodeProvider
+  ) {
+    throw Error(errorCode);
+  }
+  return {
+    provider,
+    resolvedAt: address.resolvedAt,
+    resolvedMs: Date.parse(address.resolvedAt),
+  };
+}
+
+function assertBookingQualificationValidity(
+  qualification: Record<string, unknown>,
+  options: {
+    confirmedAtMs: number;
+    previousQualification?: Record<string, unknown> | undefined;
+    errorCode: string;
+  },
+) {
+  const { confirmedAtMs, previousQualification, errorCode } = options;
+  const serviceArea = asRecord(qualification.serviceArea);
+  if (
+    !Number.isFinite(confirmedAtMs) ||
+    !isExplicitIsoInstant(qualification.validatedAt) ||
+    !isExplicitIsoInstant(qualification.validUntil) ||
+    !isExplicitIsoInstant(serviceArea.evaluatedAt)
+  ) {
+    throw Error(errorCode);
+  }
+  const validatedAtMs = Date.parse(qualification.validatedAt);
+  const validUntilMs = Date.parse(qualification.validUntil);
+  const evaluatedAtMs = Date.parse(serviceArea.evaluatedAt);
+  if (
+    confirmedAtMs > validatedAtMs ||
+    confirmedAtMs > evaluatedAtMs ||
+    evaluatedAtMs > validatedAtMs ||
+    validUntilMs <= validatedAtMs ||
+    validUntilMs > validatedAtMs + 120_000 ||
+    validUntilMs <= confirmedAtMs
+  ) {
+    throw Error(errorCode);
+  }
+  const stopValidUntilMs: number[] = [];
+  for (const stopKey of ["pickup", "dropoff"] as const) {
+    const stop = asRecord(qualification[stopKey]);
+    const addr = asRecord(stop.address);
+    if (!isExplicitIsoInstant(stop.validUntil)) throw Error(errorCode);
+    const sValidUntilMs = Date.parse(stop.validUntil);
+    const parsed = parseResolutionVersion(
+      stop.resolutionVersion,
+      addr,
+      errorCode,
+    );
+    if (
+      parsed.resolvedMs > validatedAtMs ||
+      sValidUntilMs <= parsed.resolvedMs ||
+      sValidUntilMs > parsed.resolvedMs + 240_000
+    ) {
+      throw Error(errorCode);
+    }
+    stopValidUntilMs.push(sValidUntilMs);
+
+    if (previousQualification) {
+      const prevStop = asRecord(previousQualification[stopKey]);
+      const prevAddr = asRecord(prevStop.address);
+      if (
+        typeof prevStop.resolutionVersion !== "string" ||
+        !prevStop.resolutionVersion.trim() ||
+        !prevStop.resolutionVersion.startsWith(`${parsed.provider}:`)
+      ) {
+        throw Error(errorCode);
+      }
+      if (
+        isExplicitIsoInstant(prevAddr.resolvedAt) &&
+        parsed.resolvedMs < Date.parse(prevAddr.resolvedAt)
+      ) {
+        throw Error(errorCode);
+      }
+      if (
+        isExplicitIsoInstant(prevStop.validUntil) &&
+        sValidUntilMs < Date.parse(prevStop.validUntil)
+      ) {
+        throw Error(errorCode);
+      }
+      const refreshed =
+        stop.resolutionVersion !== prevStop.resolutionVersion ||
+        stop.validUntil !== prevStop.validUntil ||
+        addr.resolvedAt !== prevAddr.resolvedAt;
+      if (refreshed) {
+        if (
+          sValidUntilMs !== parsed.resolvedMs + 120_000 ||
+          validatedAtMs - parsed.resolvedMs >= 120_000
+        ) {
+          throw Error(errorCode);
+        }
+      }
+    }
+  }
+  if (validUntilMs > Math.min(stopValidUntilMs[0]!, stopValidUntilMs[1]!)) {
+    throw Error(errorCode);
+  }
+  if (previousQualification) {
+    const prevServiceArea = asRecord(previousQualification.serviceArea);
+    if (
+      (isExplicitIsoInstant(previousQualification.validatedAt) &&
+        validatedAtMs < Date.parse(previousQualification.validatedAt)) ||
+      (isExplicitIsoInstant(previousQualification.validUntil) &&
+        validUntilMs < Date.parse(previousQualification.validUntil)) ||
+      (isExplicitIsoInstant(prevServiceArea.evaluatedAt) &&
+        evaluatedAtMs < Date.parse(prevServiceArea.evaluatedAt))
+    ) {
+      throw Error(errorCode);
+    }
+  }
+}
+
 function assertConfirmationValidityAndEvidence(
   proposal: PersistedProposalRow,
   confirmation: PersistedConfirmationRow,
@@ -2554,9 +2947,19 @@ export async function readScheduledBooking(
       !isB02AuthoritativeReadback(proposal.authoritative_readback, {
         expectedPickupAt,
         expectedPassengerCount: Number(expectedPassengerCount),
+        payload,
       })
     )
       throw Error("readback_content_mismatch");
+    assertConfirmedBeforeExecution(confirmation, [
+      rec.createdAt,
+      qualification.validatedAt,
+      serviceArea.evaluatedAt,
+    ]);
+    assertBookingQualificationValidity(qualification, {
+      confirmedAtMs: parseTimestampMs(confirmation.confirmed_at),
+      errorCode: "booking_qualification_mismatch",
+    });
     assertAutonomousServiceAreaQualification(
       serviceArea,
       qualPickupAddr,
@@ -2947,6 +3350,17 @@ export async function readChangedBooking(
       )
     )
       throw Error("change_booking_mismatch");
+    assertConfirmedBeforeExecution(confirmations[0]!, [
+      qualification.validatedAt,
+      qualServiceArea.evaluatedAt,
+    ]);
+    assertBookingQualificationValidity(qualification, {
+      confirmedAtMs,
+      previousQualification: previousOrder
+        ? asRecord(previousOrder.bookingQualification)
+        : undefined,
+      errorCode: "change_booking_mismatch",
+    });
     assertAutonomousServiceAreaQualification(
       qualServiceArea,
       qualPickupAddr,
@@ -3547,6 +3961,44 @@ export async function readCancelPreviewSnapshot(
         })
       )
         throw Error("preview_released_dispatch_resources");
+      const orderQualNorm = normalizeQualificationForCompare(qualObj);
+      const assignmentQualNorm = normalizeQualificationForCompare(
+        assignment.record.bookingQualification,
+      );
+      const taskQualNorm = normalizeQualificationForCompare(
+        task.record.bookingQualification,
+      );
+      const assignmentMatches =
+        !!orderQualNorm &&
+        assignment.record.serviceProductCode === rec.serviceProductCode &&
+        (!input.expectedPickupAt ||
+          matchesTaipeiSlot(
+            String(
+              asRecord(assignment.record.bookingQualification).requestedAt ??
+                "",
+            ),
+            input.expectedPickupAt,
+          )) &&
+        isDeepStrictEqual(assignmentQualNorm, orderQualNorm) &&
+        reqObj !== null &&
+        assignment.record.bookingRequirements !== undefined &&
+        isDeepStrictEqual(assignment.record.bookingRequirements, reqObj);
+      const taskMatches =
+        !!orderQualNorm &&
+        task.record.serviceProductCode === rec.serviceProductCode &&
+        (!input.expectedPickupAt ||
+          matchesTaipeiSlot(
+            String(
+              asRecord(task.record.bookingQualification).requestedAt ?? "",
+            ),
+            input.expectedPickupAt,
+          )) &&
+        isDeepStrictEqual(taskQualNorm, orderQualNorm) &&
+        reqObj !== null &&
+        task.record.bookingRequirements !== undefined &&
+        isDeepStrictEqual(task.record.bookingRequirements, reqObj);
+      if (!assignmentMatches || !taskMatches)
+        throw Error("dispatch_qualification_stale");
       resourceReservationsStatus = expectedResStatus;
     } else if (
       jobs.length > 0 ||
@@ -3724,6 +4176,7 @@ export async function readCancelledBooking(
       !isExplicitIsoInstant(rec.cancelledAt)
     )
       throw Error("cancel_booking_mismatch");
+    assertConfirmedBeforeExecution(confirmations[0]!, [rec.cancelledAt]);
     const deadlinesNull =
       rec.modifiableUntil === null && rec.cancelableUntil === null;
     if (!deadlinesNull) throw Error("unexpected_reservation_deadlines");

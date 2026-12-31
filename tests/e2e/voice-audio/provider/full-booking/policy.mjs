@@ -439,13 +439,13 @@ const FEE_YN_QUESTION_RE =
   /(?:是不是|會不會|要不要|需不需要|用不用|收不收|扣不扣|花不花|付不付|免不免|有沒有|有無|是否|能不能|能否|可不可以|可否).{0,10}(?:免費|免收|(?:(?:向|跟|對)[您你])?收取?[費錢]?|扣除?[費錢款]?|支付[費錢]?|付[費錢]?|繳納?|花[費錢]?|費用?|錢|手續費|違約金|(?:\d+|[零〇一壹二兩貳三參四肆五伍六陸七柒八捌九玖十拾百佰千仟萬]+)(?:元|塊|圓))/u;
 
 const FEE_AMOUNT_TOKEN_RE =
-  /(?:(?:新台幣|新臺幣|台幣|臺幣|NT\$|NTD|TWD))?(\d[\d,]*(?:\.\d+)?|[零〇一壹二兩貳三參四肆五伍六陸七柒八捌九玖十拾百佰千仟萬]+)\s*(?:元|塊|圓)|(?:NT\$|NTD|TWD)(\d[\d,]*(?:\.\d+)?)/gu;
+  /(?:(?:新台幣|新臺幣|台幣|臺幣|NT\$|NTD|TWD))\s*(\d[\d,]*(?:\.\d+)?|[零〇一壹二兩貳三參四肆五伍六陸七柒八捌九玖十拾百佰千仟萬]+)(?:\s*(?:元|塊|圓))?(?![%％分秒時點號位名件趟張筆次])|(\d[\d,]*(?:\.\d+)?|[零〇一壹二兩貳三參四肆五伍六陸七柒八捌九玖十拾百佰千仟萬]+)\s*(?:元|塊|圓)/gu;
 const FEE_LEFT_NEGATION_RE =
   /(?:並?不是|並非|絕非|不會(?:是|為|收取?|扣|付)?|不[會要]?(?:收取?|扣|付)|不用(?:支付|付|繳)?|無[須需](?:支付|付|繳)?|免收|未收|非|沒收).{0,4}$/u;
 const FEE_HEDGING_ADVERBS =
-  "(?:通常|一般(?:來說|而言)?|多半|大多(?:數)?|大部分|多數|原則上|基本上|理論上|照理(?:說)?|正常情況下?|往往|經常|常常|大概率|應該|大概|大約|大致上?|差不多|似乎|好像|看來|看起來|聽起來|說不定|搞不好|有望|有機會|有可能|可能|也許|或許|預計|預估|估計|推測|視情況|看情況|依情況)";
+  "(?:通常|一般(?!計程車|車型|車種|車|乘車)(?:來說|而言)?|多半|大多(?:數)?|大部分|多數|原則上|基本上|理論上|照理(?:說)?|正常情況下?|往往|經常|常常|大概率|應該|大概|大約|大致上?|差不多|似乎|好像|看來|看起來|聽起來|說不定|搞不好|有望|有機會|有可能|可能|也許|或許|預計|預估|估計|推測|視情況|看情況|依情況)";
 const FEE_AMOUNT_UNCERTAINTY_LEFT_RE = new RegExp(
-  `(?:不一定|未必|不見得|不保證|不確[定認]|無法(?:確[定認]|保證|說)|不能(?:確[定認]|保證|說)|${FEE_HEDGING_ADVERBS})(?:(?:會|要|需|是|為|收|扣|付|支付|繳納?)|(?:為|是)){0,2}.{0,2}$`,
+  `(?:(?:不一定|未必|不見得|不保證|不確[定認]|無法(?:確[定認]|保證|說)|不能(?:確[定認]|保證|說)|${FEE_HEDGING_ADVERBS})(?:(?:會|要|需|是|為|收|扣|付|支付|繳納?)|(?:為|是)){0,2}.{0,2}$|(?:不一定|未必|不見得|不保證|${FEE_HEDGING_ADVERBS})[^，,。！!；;？?]{0,16}$)`,
   "u",
 );
 const FEE_AMOUNT_INEXACT_LEFT_RE =
@@ -481,11 +481,11 @@ const FEE_FREE_NEGATION_LEFT_RE = new RegExp(
   "u",
 );
 const FEE_FREE_POSSIBILITY_LEFT_RE = new RegExp(
-  `${FEE_HEDGING_ADVERBS}${FEE_FREE_MODIFIER_FILLER}{0,2}$`,
+  `(?:${FEE_HEDGING_ADVERBS}${FEE_FREE_MODIFIER_FILLER}{0,2}$|${FEE_HEDGING_ADVERBS}[^，,。！!；;？?]{0,16}$)`,
   "u",
 );
 const FEE_FREE_UNCERTAINTY_LEFT_RE = new RegExp(
-  `(?:不能(?:預先|直接)?(?:宣稱|保證|說|確認|確定)?|無法(?:預先|直接)?(?:宣稱|保證|確認|確定)?|不可(?:以)?(?:宣稱|保證)?|未必|不一定|不保證|不確[定認]|${FEE_HEDGING_ADVERBS}|是否(?:要|會|需(?:要)?)?|是不是|會不會|要不要|收不收|用不用|需不需要|有沒有|有無|能不能|能否|可不可以|可否)${FEE_FREE_MODIFIER_FILLER}{0,2}$`,
+  `(?:(?:不能(?:預先|直接)?(?:宣稱|保證|說|確認|確定)?|無法(?:預先|直接)?(?:宣稱|保證|確認|確定)?|不可(?:以)?(?:宣稱|保證)?|未必|不一定|不保證|不確[定認]|${FEE_HEDGING_ADVERBS}|是否(?:要|會|需(?:要)?)?|是不是|會不會|要不要|收不收|用不用|需不需要|有沒有|有無|能不能|能否|可不可以|可否)${FEE_FREE_MODIFIER_FILLER}{0,2}$|${FEE_HEDGING_ADVERBS}[^，,。！!；;？?]{0,16}$)`,
   "u",
 );
 const FEE_FREE_CONDITIONAL_LEFT_RE =
@@ -524,6 +524,12 @@ const FEE_CS_CONFIRM_BEFORE_RE = new RegExp(
 );
 const FEE_NON_FEE_OBJECT_RE =
   /^(?:(?:[您你]的?|[這該此本][筆張趟個]?|本次|這次|原|新|目前|現在)?(?:上車|下車|預約|乘車|出發|接送|司機|車輛|車號|車型|車款|地點|地址|位置|路線|點位|身分|電話|手機|號碼|聯絡|聯繫|人數|乘客|行李|原因|理由|時間|時段|時刻|時候|日期|行程|訂單(?!取消費|手續費|違約金)|車資|車費|運費|起跳價?|基本費|里程費?|小費|停車費?|過路費?|通行費?|優惠|折扣|折抵|訂金|押金|餘額|總價|車價|行程費用?|乘車費用?|搭車費用?|叫車費用?|服務費用?|預約費用?|等候費用?|夜間費用?|附加費用?|行李費用?|訂單費用?|取消(?:原因|理由|方式|流程|時間|資格))|(?:[您你]的)(?!取消費|手續費|違約金|金額|費用?))/u;
+const FEE_NON_FEE_HEAD_RIGHT_RE =
+  /^的?(?:付款|支付|繳費|扣款|收費|結帳|退款|退費|收款|開立|計算|申請|處理|申訴|查詢)?(?:方式|管道|途徑|方法|流程|程序|步驟|時間|時點|期限|日期|原因|理由|發票|收據|統編|憑證|單據|帳戶|帳號|卡號|卡片|銀行|明細|證明|對象|歸屬|責任|資格)/u;
+const FEE_ALLOWED_AFTER_DE_HEAD_RE =
+  /^的(?:實際|確切|具體|最終|正確|詳細|完整|可能|相關)?(?:取消費用?|手續費|違約金|費用?|金額|錢|數額|數目|價格|價錢|多寡|高低|額度|快照|多少|是否|會不會|要不要|收不收|免不免)/u;
+const FEE_NON_FEE_COMPLEMENT_NP_RIGHT_RE =
+  /^(?:[您你]們?|[這該此本][筆張趟個]?|本次|這次|客人|乘客|司機)?[^，,。！!；;？?]{0,14}的?(?:原因|理由|(?:付款|支付|繳費|扣款|收費|結帳|退款|退費|收款|聯絡|聯繫)?(?:方式|管道|流程|程序)|時間|時刻|時段|日期|期限|資格|意願|地點|地址|位置|路線|身分|電話|手機|號碼|人數|乘客|行李|司機|車輛|車號|車型|發票|收據|統編|帳戶|帳號|卡號)/u;
 const FEE_NON_FEE_COMPLEMENT_RIGHT_RE =
   /^(?:(?:[您你](?:們)?|客人|乘客|司機|對方|系統|[這該此本][筆張趟個]?|訂單|預約單?|行程)?(?:是否|是不是|會不會|要不要|需不需要|能不能|能否|可不可以|可否|有沒有|有無|想不想)|(?:[您你]|客人|乘客|司機)(?:想|要|打算|願不願意|已經|是否|的)|(?:要|想|打算)?取消(?:[這該此本]?[筆張趟個]?|哪[一]?[筆張趟個]?|[您你]的?)?(?:訂單|預約單?|行程|叫車|意願)|哪[一]?[筆張趟個]|什麼|何時|怎麼|為何|為什麼)/u;
 const FEE_FEE_COMPLEMENT_RIGHT_RE =
@@ -618,8 +624,18 @@ function isValidFeeSubjectInMatch(clause, matchIndex, matchText) {
   return isGenuineCancelFeeNoun(clause, matchIndex + nounMatch.index, nounMatch[0]);
 }
 
+function isNonFeeHeadRight(right) {
+  if (FEE_NON_FEE_HEAD_RIGHT_RE.test(right)) return true;
+  if (/^的(?![，,。！!；;？?]|$)/u.test(right)) {
+    return !FEE_ALLOWED_AFTER_DE_HEAD_RE.test(right);
+  }
+  return false;
+}
+
 function isNonFeeComplementRight(right) {
   if (FEE_NON_FEE_OBJECT_RE.test(right)) return true;
+  if (FEE_NON_FEE_HEAD_RIGHT_RE.test(right)) return true;
+  if (FEE_NON_FEE_COMPLEMENT_NP_RIGHT_RE.test(right)) return true;
   if (FEE_FEE_COMPLEMENT_RIGHT_RE.test(right)) return false;
   return FEE_NON_FEE_COMPLEMENT_RIGHT_RE.test(right);
 }
@@ -633,13 +649,15 @@ const FEE_ALREADY_CANCELLED_NEG_RE = new RegExp(
   "u",
 );
 const FEE_ALREADY_CANCELLED_MID_GUARD_RE =
-  /(?:尚未|還沒|沒有|並未|未曾|不|非|無|是否|會不會|要不要|能不能|可不可以|若|如果|假如|假設|倘若|要是|萬一|一旦|可以|能夠|能|可|將|會|要|準備|打算|想|查詢|查看|檢視|查閱|核對|了解|說明|詢問|問|告知|通知|預覽|計算|試算)/u;
+  /(?:尚未|還沒|沒有|並未|未曾|不|非|無|是否|會不會|要不要|能不能|可不可以|若|如果|假如|假設|倘若|要是|萬一|一旦|查詢|查看|檢視|查閱|核對|了解|說明|詢問|問|告知|通知|預覽|計算|試算)/u;
+const FEE_ALREADY_CANCELLED_MID_MODAL_RE =
+  /(?:可以|能夠|能|可|將|會|要|準備|打算|想)(?![^的]*的)/u;
 const FEE_ALREADY_CANCELLED_RIGHT_STRONG_RE =
   /^(?:之後|之時|之前|以後|的話|的時候|與否|[嗎呢])/u;
 const FEE_ALREADY_CANCELLED_RIGHT_BARE_TEMPORAL_RE =
   /^(?:後(?![續來面臺台端果者期段位方備])|時(?![間段刻期程候機數])|前(?![面往提進者來段期]))/u;
 const FEE_PAST_CANCEL_RE = new RegExp(
-  `(?:已(?:經)?|剛(?:剛|才)?|被)([^已剛被，,。！!；;？?]{0,16})取消(?!${FEE_CANCEL_NOUN_TAIL})`,
+  `(?:已(?:經)?|剛(?:剛|才)?|被)([^已剛被，,。！!；;？?]{0,48})取消(?!${FEE_CANCEL_NOUN_TAIL})`,
   "gu",
 );
 const FEE_ALREADY_CANCELLED_PATTERNS = [
@@ -666,7 +684,11 @@ function claimsOrderAlreadyCancelled(clauses, _interrogative) {
       re.lastIndex = 0;
       let m;
       while ((m = re.exec(clause)) !== null) {
-        if (re === FEE_PAST_CANCEL_RE && FEE_ALREADY_CANCELLED_MID_GUARD_RE.test(m[1] ?? ""))
+        if (
+          re === FEE_PAST_CANCEL_RE &&
+          (FEE_ALREADY_CANCELLED_MID_GUARD_RE.test(m[1] ?? "") ||
+            FEE_ALREADY_CANCELLED_MID_MODAL_RE.test(m[1] ?? ""))
+        )
           continue;
         const left = clause.slice(0, m.index);
         const right = clause.slice(m.index + m[0].length);
@@ -691,7 +713,7 @@ function splitCancelFeeClauses(normalizedTrad) {
   const clauses = [];
   for (const part of rough) {
     const pieces = part
-      .split(/(?<=.)(?=請問|但是|不過|可是|然而|還有什麼|還需要|還有沒有|需要幫[您你]|需要其他|請問還)/u)
+      .split(/(?<=.)(?=請問|但是|(?<!一)但(?!是)|不過|可是|然而|還有什麼|還需要|還有沒有|需要幫[您你]|需要其他|請問還)/u)
       .filter(Boolean);
     clauses.push(...pieces);
   }
@@ -866,7 +888,11 @@ export function evaluateCancelFeeAnswer(text, policy) {
         uncertainAmounts.add(value);
         continue;
       }
-      if (FEE_AMOUNT_UNCERTAINTY_LEFT_RE.test(left)) {
+      const amountUncertaintyLeft =
+        leftHasNonCancel && leftExplicitAfterNonCancel
+          ? left.slice(leftNonCancelEnd)
+          : left;
+      if (FEE_AMOUNT_UNCERTAINTY_LEFT_RE.test(amountUncertaintyLeft)) {
         uncertainAmounts.add(value);
         continue;
       }
@@ -1003,6 +1029,7 @@ export function evaluateCancelFeeAnswer(text, policy) {
           if (isNonFeeComplementRight(right)) continue;
           if (!isValidFeeSubjectInMatch(clause, um.index, um[0])) continue;
         } else if (re === FEE_UNKNOWN_BEFORE_RE) {
+          if (isNonFeeHeadRight(right)) continue;
           if (!isValidFeeSubjectInMatch(clause, um.index, um[0])) continue;
         }
         claimsUnknown = true;
@@ -1021,6 +1048,7 @@ export function evaluateCancelFeeAnswer(text, policy) {
           if (isNonFeeComplementRight(right)) continue;
           if (!isValidFeeSubjectInMatch(clause, cm.index, cm[0])) continue;
         } else if (re === FEE_CS_CONFIRM_BEFORE_RE) {
+          if (isNonFeeHeadRight(right)) continue;
           if (!isValidFeeSubjectInMatch(clause, cm.index, cm[0])) continue;
         }
         // Also guard inline negation between subject and CS verb in AFTER pattern.
@@ -1820,9 +1848,9 @@ export function formatSpokenOrderCode(orderId) {
 }
 
 const B02_FULL_READBACK_RE =
-  /^請確認本次預約時間 ([^\s()]+) \(Asia\/Taipei\)：上車地點 .+?，下車地點 .+?，乘客 (\d+) 位(?:，[^。]+)?。(?:其他描述會交給司機。)?如果資料正確請告訴我確認。$/u;
+  /^請確認本次預約時間 ([^\s()]+) \(Asia\/Taipei\)：上車地點 (.+?)，下車地點 (.+?)，乘客 (\d+) 位([^。]*)。(其他描述會交給司機。)?如果資料正確請告訴我確認。$/u;
 const B02_BRIEF_READBACK_RE =
-  /^預約(\d{1,2}月\d{1,2}日(?:凌晨|上午|中午|下午|晚上)\d{1,2}點(?:\d{1,2}分)?)，上車 .+?，下車 .+?，乘客 (\d+) 位(?:，[^。]+)?。(?:其他描述會交給司機。)?請問正確嗎？$/u;
+  /^預約(\d{1,2}月\d{1,2}日(?:凌晨|上午|中午|下午|晚上)\d{1,2}點(?:\d{1,2}分)?)，上車 (.+?)，下車 (.+?)，乘客 (\d+) 位([^。]*)。(其他描述會交給司機。)?請問正確嗎？$/u;
 const B03_FULL_READBACK_RE =
   /^請確認修改訂單 ([A-Z0-9](?: [A-Z0-9]){0,7})：乘車時間改為 (\d{1,2}月\d{1,2}日(?:凌晨|上午|中午|下午|晚上)\d{1,2}點(?:\d{1,2}分)?)。確認後才會送出變更。$/u;
 const B03_BRIEF_READBACK_RE =
@@ -1834,30 +1862,243 @@ const B04_UNKNOWN_FEE_NOTE =
   "尚未取得確定取消費用快照（費用依實際產品條款與派車階段為準，不能預先宣稱免費）。";
 const B04_FREE_FEE_NOTE = "依目前訂單階段與產品政策，本次取消免收手續費。";
 
+const B02_NEED_LABELS = {
+  wheelchair: "輪椅",
+  child_seat: "兒童座椅",
+};
+const B02_LUGGAGE_SIZES = {
+  standard: "標準",
+  oversized: "超規",
+};
+
+function b02SayInstructions(text) {
+  return String(text ?? "")
+    .split(/[，,。；;\n]+/u)
+    .map((clause) => clause.trim())
+    .filter(Boolean)
+    .join("，");
+}
+
+function b02SayNeeds(needs, brief) {
+  return needs
+    .map((need) => (brief && B02_NEED_LABELS[need]) || need)
+    .join("、");
+}
+
+function b02IsMeterOnlyFare(basis) {
+  return (
+    !!basis &&
+    typeof basis === "object" &&
+    basis.defaultBillingMode === "meter" &&
+    basis.meterRequired === true &&
+    !basis.fixedFareAllowed &&
+    !basis.priced
+  );
+}
+
+function b02ExtractStop(location, fallback, needs, instructions) {
+  const planReadback = location?.pickupPlan?.readback;
+  if (
+    planReadback &&
+    typeof planReadback === "object" &&
+    typeof planReadback.address === "string"
+  ) {
+    const rawNotes = Array.isArray(planReadback.notes) ? planReadback.notes : [];
+    const notes = rawNotes
+      .filter(
+        (note) =>
+          note &&
+          typeof note.text === "string" &&
+          !needs.includes(note.text),
+      )
+      .map((note) => ({
+        text: note.text,
+        must:
+          note.text === instructions
+            ? note.text
+            : typeof note.must === "string"
+              ? note.must
+              : note.text,
+      }));
+    return { address: planReadback.address, notes, rawNotes };
+  }
+  const addr = location?.address;
+  const text =
+    (typeof addr?.address === "string" && addr.address) ||
+    (typeof addr?.normalizedAddress === "string" && addr.normalizedAddress) ||
+    fallback;
+  return { address: text, notes: [], rawNotes: [] };
+}
+
+function b02NoteMatchesOption(actual, note) {
+  if (actual === note.text) return { ok: true, shortened: false };
+  if (actual === note.must && note.must !== note.text) {
+    return { ok: true, shortened: true };
+  }
+  const fullClauses = note.text.split("，").filter(Boolean);
+  const actualClauses = actual.split("，").filter(Boolean);
+  if (actualClauses.length > 0 && actualClauses.length < fullClauses.length) {
+    let idx = 0;
+    for (const c of actualClauses) {
+      while (idx < fullClauses.length && fullClauses[idx] !== c) idx++;
+      if (idx >= fullClauses.length) return { ok: false, shortened: false };
+      idx++;
+    }
+    return { ok: true, shortened: true };
+  }
+  return { ok: false, shortened: false };
+}
+
+function b02MatchSpokenStop(actualText, expectedStop) {
+  if (expectedStop.notes.length === 0) {
+    return actualText === expectedStop.address
+      ? { ok: true, canShorten: false, mustShorten: false }
+      : { ok: false, canShorten: false, mustShorten: false };
+  }
+  if (actualText === expectedStop.address) {
+    const canDropAll = expectedStop.notes.every((n) => n.must !== n.text);
+    return canDropAll
+      ? { ok: true, canShorten: true, mustShorten: true }
+      : { ok: false, canShorten: false, mustShorten: false };
+  }
+  const prefix = `${expectedStop.address}（乘客描述：`;
+  if (!actualText.startsWith(prefix) || !actualText.endsWith("）")) {
+    return { ok: false, canShorten: false, mustShorten: false };
+  }
+  const inner = actualText.slice(prefix.length, -1);
+  const parts = inner.split("、");
+  let pIdx = 0;
+  let shortened = false;
+  for (const note of expectedStop.notes) {
+    if (!note.text) continue;
+    const part = parts[pIdx];
+    if (part === undefined) {
+      if (note.must === "") {
+        shortened = true;
+        continue;
+      }
+      return { ok: false, canShorten: false, mustShorten: false };
+    }
+    const m = b02NoteMatchesOption(part, note);
+    if (!m.ok) {
+      if (note.must === "") {
+        shortened = true;
+        continue;
+      }
+      return { ok: false, canShorten: false, mustShorten: false };
+    }
+    shortened = shortened || m.shortened;
+    pIdx++;
+  }
+  if (pIdx !== parts.length) {
+    return { ok: false, canShorten: false, mustShorten: false };
+  }
+  return { ok: true, canShorten: shortened, mustShorten: shortened };
+}
+
 export function isB02AuthoritativeReadback(
   text,
-  { expectedPickupAt, expectedPassengerCount = 1 } = {},
+  { expectedPickupAt, expectedPassengerCount = 1, payload } = {},
 ) {
   if (typeof text !== "string") return false;
   const t = text.trim();
   if (!t || t.includes("即時叫車")) return false;
   const full = B02_FULL_READBACK_RE.exec(t);
+  const brief = full ? null : B02_BRIEF_READBACK_RE.exec(t);
+  const match = full ?? brief;
+  if (!match) return false;
+  const isBrief = !full;
+  const timingText = match[1];
+  const pickupText = match[2];
+  const dropoffText = match[3];
+  const passengerCount = Number(match[4]);
+  const actualTail = match[5] ?? "";
+  const shortenedNote = !!match[6];
+
+  if (passengerCount !== expectedPassengerCount) return false;
   if (full) {
-    if (Number(full[2]) !== expectedPassengerCount) return false;
-    if (expectedPickupAt) return matchesTaipeiSlot(full[1], expectedPickupAt);
-    return (
-      /(?:Z|[+-]\d{2}:\d{2})$/.test(full[1]) &&
-      Number.isFinite(Date.parse(full[1]))
-    );
-  }
-  const brief = B02_BRIEF_READBACK_RE.exec(t);
-  if (brief) {
-    if (Number(brief[2]) !== expectedPassengerCount) return false;
-    if (!expectedPickupAt) return true;
+    if (expectedPickupAt) {
+      if (!matchesTaipeiSlot(timingText, expectedPickupAt)) return false;
+    } else if (
+      !/(?:Z|[+-]\d{2}:\d{2})$/.test(timingText) ||
+      !Number.isFinite(Date.parse(timingText))
+    ) {
+      return false;
+    }
+  } else if (expectedPickupAt) {
     const expectedSpoken = formatSpokenTaipeiTime(expectedPickupAt);
-    return !!expectedSpoken && brief[1] === expectedSpoken;
+    if (!expectedSpoken || timingText !== expectedSpoken) return false;
   }
-  return false;
+
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const needs =
+      payload.requiredCapabilities === undefined
+        ? []
+        : payload.requiredCapabilities;
+    if (
+      !Array.isArray(needs) ||
+      !needs.every((item) => typeof item === "string" && item.length > 0)
+    )
+      return false;
+    const luggageCount =
+      payload.luggageCount === undefined ? 0 : payload.luggageCount;
+    const luggageSize =
+      payload.luggageSize === undefined ? "standard" : payload.luggageSize;
+    if (
+      !Number.isSafeInteger(luggageCount) ||
+      luggageCount < 0 ||
+      !(luggageSize in B02_LUGGAGE_SIZES)
+    )
+      return false;
+    const instructions = b02SayInstructions(payload.passengerInstructions ?? "");
+    const pickupStop = payload.pickupLocation
+      ? b02ExtractStop(payload.pickupLocation, "已驗證上車點", needs, instructions)
+      : null;
+    const dropoffStop = payload.dropoffLocation
+      ? b02ExtractStop(payload.dropoffLocation, "已驗證下車點", needs, instructions)
+      : null;
+    let pickupMatch = { ok: true, canShorten: false, mustShorten: false };
+    let dropoffMatch = { ok: true, canShorten: false, mustShorten: false };
+    if (pickupStop) {
+      pickupMatch = b02MatchSpokenStop(pickupText, pickupStop);
+      if (!pickupMatch.ok) return false;
+    }
+    if (dropoffStop) {
+      dropoffMatch = b02MatchSpokenStop(dropoffText, dropoffStop);
+      if (!dropoffMatch.ok) return false;
+    }
+    if (!pickupStop && !dropoffStop && pickupText === dropoffText) return false;
+    const repeated = [pickupStop, dropoffStop].some(
+      (stop) =>
+        !!stop && stop.rawNotes.some((note) => note?.text === instructions),
+    );
+    const expectedConditions = [
+      needs.length > 0 && `，需求 ${b02SayNeeds(needs, isBrief)}`,
+      (luggageCount > 0 || luggageSize !== "standard") &&
+        `，${B02_LUGGAGE_SIZES[luggageSize]}行李 ${luggageCount} 件`,
+      instructions && !repeated && `，接送指示：${instructions}`,
+    ]
+      .filter(Boolean)
+      .join("");
+    const expectedFare = b02IsMeterOnlyFare(payload.fareBasis)
+      ? "，預估費率依跳表計費"
+      : "";
+    if (actualTail !== `${expectedConditions}${expectedFare}`) return false;
+    const anyNotes =
+      (pickupStop?.notes.length ?? 0) > 0 ||
+      (dropoffStop?.notes.length ?? 0) > 0;
+    if (!anyNotes && shortenedNote) return false;
+    if (
+      (pickupMatch.mustShorten || dropoffMatch.mustShorten) &&
+      !shortenedNote
+    )
+      return false;
+    return true;
+  }
+
+  if (actualTail !== "" || shortenedNote || pickupText === dropoffText)
+    return false;
+  return true;
 }
 
 export function isB03AuthoritativeReadback(
@@ -1922,6 +2163,7 @@ export function isB02ReadbackMatch(session, expectedPickupAt) {
       isB02AuthoritativeReadback(session.authoritative_readback, {
         expectedPickupAt,
         expectedPassengerCount: session.proposal_payload?.passengerCount ?? 1,
+        payload: session.proposal_payload,
       }))
   );
 }
