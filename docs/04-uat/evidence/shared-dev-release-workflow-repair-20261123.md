@@ -1290,3 +1290,51 @@
 | 第二套 | `G6` | 同版機關 `foreignExportJob` 拒絕與雙語（補舊版 38 語系／4 行程 pending）+ 四入口機關頁 + 全角色多語矩陣                                      | `SR-LIVE-GLOBAL-UX-20261007`、`SR-LIVE-INVOICE-MAIL-20261007`、`SR-LIVE-MAIL-001`、`SR-ACCEPT-001`                       |
 | 第二套 | `G7` | 同版四入口 + 續期 A/B + 正式文件五案 + 車隊本人 Google 重邀（外部條件）                                                                      | `ENTRY-FLEET-OIDC-WIRE-AND-CANONICAL-SESSION-20261026`、`DOC-LIVE-RUNNER-UPGRADE-20261005`、`SR-LIVE-DOC-001`            |
 | 第二套 | `G8` | 同版機場與旅行社旅程（`shared-dev-noncore-journey-acceptance.yml`）                                                                          | `DEV-FIX-3D094BAA964D6B1E`、`SHARED-DEV-RELEASE-WORKFLOW-REPAIR-20261123`、`SR-ACCEPT-001`                               |
+
+### 10.9 2026-12-31 夜間發布（`52947484565`／`v2026.12.31.0`）與部署 Run `52947550071` 唯讀追蹤（進行中，不輪詢、不另送）
+
+本小節依 `[Supervisor 2026-12-31]` 裁定補記，沿用原分支 `gemini/shared-dev-release-workflow-repair-20261123-dev-12` 自本機提交 `e67339e09486a5dcd64994669a4207bc8cca2eb1` 接續，並正常併入最新 `origin/dev`（`d8cb3d57cae7afd56890c15a7fa01833a627afe1`，合併提交 `f1c325153f40579e98604f9dd98057ea01c522b5`）。舊節（第一至九節與 10.1–10.8）未更動。本輪僅執行第一步「只讀不送」：**不另送部署或任何工作流程**、**不輪詢**、**不取消任何訂單或執行**、**不推送分支或開 PR**、**不登錄原卡 `gap_g1_g8_evidence`**。所有 GitHub API 狀態於 `2026-12-31T10:52:55Z` 單次讀取。
+
+#### 10.9.1 Nightly Publish Run `52947484565`（Job `163928565136`）摘要核對
+
+- **執行結果**：`Nightly publish (cut snapshot)` Run `52947484565`（Job `163928565136` `cut`），事件 `schedule`、`head_branch=main`、`head_sha=90dee3b4fe9bb95b72b8e1be9429b745d5bb35f3`，建立於 `2026-12-31T10:23:45Z`，開始於 `10:23:52Z`，完成於 `10:24:15Z`，終態 **`completed / success`**。
+- **是否已發布（以日誌與 `Summarise` 環境變數為準）**：**`published=yes`**（notice：`published=yes; v2026.12.31.0 cut and Deploy — Dev dispatched`；`GREEN_SKIP=false`、`DELTA_SKIP=false`、`PUBLISH_TOKEN_SET=true`）。
+- **版本名稱與完整 SHA**：
+  - 版本名稱：**`v2026.12.31.0`**
+  - 不可變分支：`refs/heads/publish/v2026.12.31.0`
+  - 註記標籤：`refs/tags/release/v2026.12.31.0`（tag object `5c774ed2d11e655623d4e31da1417d2b41b6a5a3`）
+  - 完整 SHA：**`684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`**
+  - 選版依據：發布當下 `dev` HEAD 為 `e0150d03340ffff43dc20fac0efa37d8f11247a2`（`ci-integ = missing`），因此往前取最近一個 `ci-integ` 綠燈提交 `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`（`BEHIND=1`）。
+- **觸發部署方式**：步驟 8 `Explicitly dispatch Deploy — Dev for the new snapshot` 顯示 `skipped`，因 `PUBLISH_TOKEN_SET=true`，由推送 `publish/v2026.12.31.0` 自動觸發 `deploy-dev.yml`。
+
+#### 10.9.2 目標 SHA `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` 三項必要修正 `git merge-base --is-ancestor` 逐項核對
+
+| 必要修正提交 | 提交摘要 | 核對命令 | 退出碼 | 結果 |
+| --- | --- | --- | --- | --- |
+| `7fd27e2a888e781340f209a93becb75718246f7d` | `fix(DEV-FIX-85296C42375ED1CF): 日報指派 ETA 改取首次指派所屬的派車工作 (#5017)` | `git merge-base --is-ancestor 7fd27e2a888e781340f209a93becb75718246f7d 684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `0` | **包含** |
+| `7caa6a7ba8fb577feab36cf78d0f7ac7d16383e9` | `[ReviewBus] DEV-FIX-E1567CD6E69F070D F01、F02 修復乘客網頁多個請求同時續期時被登出，並排除部署驗收的偶發 401 (#5028)` | `git merge-base --is-ancestor 7caa6a7ba8fb577feab36cf78d0f7ac7d16383e9 684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `0` | **包含** |
+| `b7a31b5f2704947fd37657c3828a6928b5c8e96e` | `fix(DEV-FIX-DC89659D1BCA4920): 修復夥伴使用者首次同時連結讀不到資料的 500 競態 (#5027)` | `git merge-base --is-ancestor b7a31b5f2704947fd37657c3828a6928b5c8e96e 684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` | `0` | **包含** |
+
+（三項必要修正全數包含於 `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`。）
+
+#### 10.9.3 `deploy-dev.yml` Run `52947550071` Attempt `1` 單次快照（進行中）
+
+- **基本資訊**：`Deploy — Dev` Run `52947550071` Attempt `1`，事件 `push`，`head_branch=publish/v2026.12.31.0`，完整 SHA **`684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f`**，建立於 `2026-12-31T10:24:14Z`，`updated_at=2026-12-31T10:41:30Z`，單次快照時間 **`2026-12-31T10:52:55Z`**，狀態 **`in_progress`**（`conclusion=null`）。
+- **目前各工作狀態（已出現 21 個 jobs：`19` `completed/success`、`2` `in_progress`；`Deploy outcome` 尚未啟動）**：
+
+| 工作名稱 | Job ID | 狀態／結論 | 時間（UTC） | 目前執行中步驟 |
+| --- | --- | --- | --- | --- |
+| `Prepare dev deploy` | `163928787361` | `completed / success` | `10:24:21Z → 10:24:52Z` | — |
+| `Build & push images`（14 個映像：`api`、`migrate`、`voice-media-worker` 及 11 個 web） | `163929086983`–`163929087093` | `14/14 completed / success` | `10:24:58Z → 10:28:37Z` | — |
+| `DB migration` | `163930830542` | `completed / success` | `10:28:43Z → 10:31:02Z` | — |
+| `Deploy services` | `163931957737` | `completed / success` | `10:31:09Z → 10:38:33Z` | — |
+| `Dev health check` | `163935456171` | `completed / success` | `10:38:40Z → 10:40:19Z` | — |
+| `Fail-closed retired service cleanup` | `163936274151` | `completed / success` | `10:40:49Z → 10:41:19Z` | — |
+| `Candidate SHA quote-expiry acceptance` | `163936743616` | **`in_progress`** | `10:41:26Z → …` | `Exercise real shared-dev quote expiry and recovery` |
+| `Candidate SHA operational acceptance` | `163936743709` | **`in_progress`** | `10:41:29Z → …` | `Exercise three new shared-dev review orders` |
+| `Deploy outcome` | — | 尚未啟動 | — | — |
+
+- **本機增量證據**：`/home/lupin/workspace/drts-fleet-platform/.local/shared-dev-release-workflow-repair-20261123-dev-12/round7-nightly-52947484565-deploy-52947550071-check.json`（含 `SHA256SUMS` 登錄；雜湊值見 `SHA256SUMS` 與進度紀錄）。
+- **下一輪接續分支**：單次讀回 Run `52947550071` 最終結果（不重送、不輪詢）：
+  - **若為結果甲**（部署與營運驗收全部 `success`，且三張審查訂單、其他乘客分支與預約逾時步驟均實際執行；三項必要修正已全數包含）：以 `684f24d8beb60ec9b6a6d594da0d1f9fdb2e185f` 為本卡唯一收證版本（本卡不再部署），送一次 `ci-integ.yml`（同時開 `readonly_dev_metadata` 與 `readonly_scheduler_restart_export`），並於 `23:00Z` 前以全新受控車／司機與新工具分支啟動續期 A。
+  - **若為結果乙**（部署或營運驗收失敗）：不重跑、不採用此版收證；記下第一個失敗步驟、錯誤、成品編號與 SHA-256（若屬指派後才啟用司機裝置逾時，註明與 `52920803233` 同因），並查核 `DEV-FIX-A078FBD48770D2DF`（截至 `2026-12-31T10:52Z` 為 `in_progress`，PR `#5032` `OPEN`／`claude/dev-fix-a078fbd48770d2df`，尚未合併）。
