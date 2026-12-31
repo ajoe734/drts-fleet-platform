@@ -40313,6 +40313,7 @@ describe("paired carrier media start phase", () => {
         },
       );
 
+      type Held = ReturnType<typeof inTurn>["callers"][number]["held"];
       const lateOnes = ["is like him", ...refusals] as const;
       /** PBX tells the StasisStart of the first one last, and could not tell
        * `failed` times who has the id. Nothing is done for him, and the last one,
@@ -40556,7 +40557,7 @@ describe("paired carrier media start phase", () => {
               if (how === "has no DNIS") he!.inbound.args = ["", ""];
               he!.inbound.channel = timedOrNot(he!.held, isTimed);
               // Only that time proves then that it is him.
-              he!.held = timedOrNot(he!.held, isTold) as typeof he.held;
+              he!.held = timedOrNot(he!.held, isTold) as Held;
               await c.start(1);
               if (how === "is like him") {
                 expect({
@@ -40919,7 +40920,7 @@ describe("paired carrier media start phase", () => {
                 sentAt(he!.held, later(he!.inbound.timestamp, 10), true),
               );
               he!.inbound.channel = timedOrNot(he!.held, true);
-              he!.held = timedOrNot(he!.held, false) as typeof he.held;
+              he!.held = timedOrNot(he!.held, false) as Held;
               await c.start(1);
               expect({
                 ...(await c.connect()),
@@ -40961,7 +40962,7 @@ describe("paired carrier media start phase", () => {
                 f.gateway.controller.beginDrain();
               if (how === "has no DNIS") he.inbound.args = ["", ""];
               he.inbound.channel = timedOrNot(he.held, isTimed);
-              he.held = timedOrNot(he.held, false) as typeof he.held;
+              he.held = timedOrNot(he.held, false) as Held;
               await c.start(1);
               await until(f, () => !pbx.held.has("chan-1"));
               await settled(f);
@@ -41087,7 +41088,7 @@ describe("paired carrier media start phase", () => {
                 sentAt(other!.held, other!.inbound.timestamp, false),
               );
               he!.inbound.channel = timedOrNot(he!.held, isTimed);
-              he!.held = timedOrNot(he!.held, false) as typeof he.held;
+              he!.held = timedOrNot(he!.held, false) as Held;
               await c.start(2);
               expect({
                 ...(await c.connect()),
@@ -41118,7 +41119,7 @@ describe("paired carrier media start phase", () => {
               type: "StasisEnd",
             } as never);
             he.inbound.channel = timedOrNot(he.held, true);
-            he.held = timedOrNot(he.held, false) as typeof he.held;
+            he.held = timedOrNot(he.held, false) as Held;
             await c.start(1);
             expect({
               ...(await c.connect()),
