@@ -38510,6 +38510,48 @@ describe("paired carrier media start phase", () => {
         },
       );
 
+      it("is that of one whom PBX still has when it is asked again because it named a later one before he is admitted, however closely that follows", async () => {
+        const run = async (paired: boolean, between: number) => {
+          const c = inTurn(paired, [null, numbers.earlier, numbers.own]);
+          const { f } = c;
+          const [first, second, he] = c.callers;
+          try {
+            // Its end can be that of the next one, of whom PBX is asked.
+            first!.held.name = second!.held.name;
+            first!.inbound.channel = timedOrNot(first!.held, false);
+            first!.endedAt = second!.held.creationtime =
+              second!.inbound.timestamp;
+            await c.start(0, true);
+            await until(f, () => !c.pbx.held.has("chan-1"));
+            await c.tell(0);
+            const answer = await c.askedOnStart(1);
+            answer();
+            for (let n = 0; n < between; n++) await Promise.resolve();
+            const isAdmitted = c.getAdmissions() > 0;
+            f.ariSockets.at(-1)!.fire("message", {
+              data: JSON.stringify(newsOf(he!.held)),
+            });
+            await pause();
+            expect({ paired, between, ...(await c.connect()) }).toEqual({
+              paired,
+              between,
+              ...isServedOnce,
+              asked: [numbers.earlier],
+              kept: numbers.earlier,
+            });
+            return isAdmitted;
+          } finally {
+            f.cleanup();
+          }
+        };
+        for (const paired of eitherTime)
+          expect(
+            new Set(
+              await Promise.all(closeGaps.map((gap) => run(paired, gap))),
+            ),
+          ).toContain(false);
+      });
+
       it.each(
         (["ChannelStateChange", "ChannelVarset"] as const).flatMap((type) =>
           eitherTime.map((isReadable) => ({ type, isReadable })),
