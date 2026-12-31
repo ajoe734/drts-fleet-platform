@@ -258,7 +258,8 @@ test("only G02 step 3 can use the pinned 同一側 reading at default speed", ()
   const row = observation("utt_g02_02", () => "跟超商同一侧那家", "tongyice");
   const score = scoreTake(row);
   assert.equal(score.faithful, true);
-  assert.equal(score.command_supported, false);
+  // Registered for this turn since VOICE-E2E-86-RUN-001-DEV-18.
+  assert.equal(score.command_supported, true);
   assert.deepEqual(score.synthesis, synthesis);
   for (const invalid of [
     base.record.synthesis,
@@ -308,13 +309,13 @@ test("records distinguish rejected speech, unsupported recipes and unregistered 
   }
   // A failed standard command and a faithful extended command must not
   // jointly qualify as one faithful standard recording.
-  const stem = save(observation("utt_g02_02", undefined, "tongyice"));
+  const stem = save(observation("utt_g09_01", undefined, "rules-slow-1.3"));
   const report = await inventory({ records });
   assert.equal(report.counts_as_d2_or_d3, false);
   const byId = new Map(report.turns.map((row) => [row.turn_id, row]));
   for (const [id, reason] of [
     ["utt_g02_01", "speech_rejected"],
-    ["utt_g02_02", "unsupported_recipe"],
+    ["utt_g09_01", "unsupported_recipe"],
     ["utt_g06_01", "unregistered_candidate"],
   ]) {
     const row = byId.get(id);
@@ -323,6 +324,11 @@ test("records distinguish rejected speech, unsupported recipes and unregistered 
     assert.equal(row.missing, true);
     assert.equal(row.formal_status, "not_run");
   }
+  // The registered recording is judged by its own take, not by this one.
+  const g02 = byId.get("utt_g02_02");
+  assert.equal(g02.reason, "registered_recheck_original");
+  assert.equal(g02.missing, false);
+  assert.equal(g02.formal_status, "not_run");
   writeFileSync(stem + ".ulaw", Buffer.alloc(160));
   await assert.rejects(inventory({ records }), /pcmu_mismatch/u);
 });
@@ -508,7 +514,7 @@ test("fixed pre-measurement criteria bind terms, thresholds, normalization and b
     assert.equal(observation(id).criterion_sha256, hash);
 });
 
-test("measured G02 short line at 1.15 is diagnostic only", () => {
+test("measured G02 short line at 1.15 stays refused although its speed is allowed", () => {
   // Measured text on PCMU ea38e3fd... at the 11 positions, in order.
   const full = "跟超商同一侧那家";
   const heard = [
@@ -538,6 +544,10 @@ test("measured G02 short line at 1.15 is diagnostic only", () => {
   assert.equal(result.engines.Paraformer.passed, 11);
   assert.equal(result.engines.SenseVoice.passed, 5);
   assert.equal(result.faithful, false);
-  assert.equal(result.command_supported, false);
-  assert.equal(scoreTake(observation("utt_g09_01")).command_supported, true);
+  for (const [take, supported] of [
+    [record, true],
+    [observation("utt_g09_01"), true],
+    [observation("utt_g09_01", undefined, "rules-slow-1.3"), false],
+  ])
+    assert.equal(scoreTake(take).command_supported, supported, take.recipe);
 });
