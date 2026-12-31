@@ -513,7 +513,8 @@ function canBeSame(a: ExternalMediaRef, b: ExternalMediaRef): boolean {
 
 /** Whether both are different channels of one id, and PBX created `other` later
  * than `held`, or `held` had entered Stasis before. `orAtOnce`: or in the same
- * millisecond, which does not tell who came first. */
+ * millisecond, which does not tell who came first. If PBX did not tell when it
+ * created `other`, that goes by the event that named it. */
 function isNextOf(
   held: ExternalMediaRef,
   other: ExternalMediaRef,
@@ -527,7 +528,9 @@ function isNextOf(
     (isEarlier(held.channel?.creationtime, createdAt) ||
       isEarlier(held.startedAt, createdAt) ||
       isEarlier(held.startedAt, other.startedAt) ||
-      (orAtOnce && parseAriTime(held.startedAt) === parseAriTime(createdAt)))
+      (orAtOnce &&
+        parseAriTime(held.startedAt) ===
+          parseAriTime(createdAt ?? other.startedAt)))
   );
 }
 
@@ -6587,31 +6590,21 @@ export class StasisCallController extends EventEmitter {
   private hasNextKnown(caller: HeldChannel, orAtOnce = false): boolean {
     if (caller.answeredTime !== undefined && !caller.claimed) return false;
     const own = asAnswered(caller);
-    const { channelId, startedAt } = caller;
     const notes = this.stasisNotesOf(caller);
-    const isUntimedOther = (other: Stay) =>
-      other.channel.creationtime === undefined && !canBeSame(own, other);
     return (
-      [...this.knownUnder(channelId), ...notes].some((other) =>
+      [...this.knownUnder(caller.channelId), ...notes].some((other) =>
         isNextOf(own, other, orAtOnce),
       ) ||
       // PBX has sent nothing about this one yet, so it can be the later one.
-      this.answeredUnder(channelId).some(
+      this.answeredUnder(caller.channelId).some(
         (other) =>
           other.named &&
           !other.lost &&
+          other.channel.creationtime === undefined &&
           isSameNode(own, other) &&
-          isUntimedOther(other) &&
+          !canBeSame(own, other) &&
           !notes.some((note) => canBeSame(note, other)),
-      ) ||
-      // Nor does the same millisecond tell who came first, unless one ended then.
-      (orAtOnce &&
-        notes.some(
-          (other) =>
-            other.at === parseAriTime(startedAt) &&
-            isUntimedOther(other) &&
-            !notes.some((note) => isEnd(note) && canBeSame(note, other)),
-        ))
+      )
     );
   }
 
@@ -6630,13 +6623,13 @@ export class StasisCallController extends EventEmitter {
       (one) =>
         one.channel?.name === ref.channel?.name &&
         // No channel gets its id back after another one had it.
-        next.some((other) => other === one || isEarlier(since(other), since(one))) &&
-        this.toldLost(one) !== true &&
+        next.some(
+          (other) => other === one || isEarlier(since(other), since(one)),
+        ) &&
         !notes.some(
           (note) =>
-            isEnd(note) &&
-            canBeSame(note, one) &&
-            !isEarlier(note.startedAt, since(one)),
+            // His, or that of one who had the id after him.
+            isEnd(note) && !isEarlier(note.startedAt, since(one)),
         ),
     );
   }
