@@ -39167,7 +39167,7 @@ describe("paired carrier media start phase", () => {
         async ({ named, isAnswerTimed }) => {
           const run = async (paired: boolean, isTimed: boolean) => {
             const c = inTurn(paired, [null, numbers.own, null]);
-            const { f, pbx } = c;
+            const { f } = c;
             const [before, he, next] = c.callers;
             try {
               const other = named === "named one before him" ? before! : next!;
