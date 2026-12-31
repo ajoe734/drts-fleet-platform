@@ -1,5 +1,150 @@
 # SR-LIVE-DOC-001 銀行對帳單下載與獨立驗簽
 
+## SR-LIVE-DOC-001-DEV-11 修正後正式五案重跑收據與四項驗收判定（2026-12-31）
+
+> **離線準備框架（尚未送出 `live-document-acceptance.yml`）**：目前已完成 `#5023`（`c79c9d109b`）修正核對、輸入與案例名稱鎖定及本節框架；待 `deploy-dev.yml` run `52916115292` 結束、四項送出前唯讀條件成立且取得四服務執行前版本快照後，再送出一次正式執行並據實回填。所有標示「待正式執行後填入」之欄位均無結果，不得引用為通過證據。
+
+- Owner：`Gemini`
+- Reviewer：`Claude2`
+- 分支：`gemini/sr-live-doc-001-dev-11`（起點 `origin/dev` 完整 SHA：`4ab4ea9198258ddec63f9ae706e40b9a2ccd6fba`，已包含 `#5023` 合併提交 `c79c9d109b29ac7b75a3e6edaaf0b336b4ba12ad`）
+- 範圍：完成清單 `F16`；只在 `SR-LIVE-DOC-001.md` 新增本節，舊節不改；不修改原卡 `SR-LIVE-DOC-001` 或其候選，不自行登錄原卡任何 `required_acceptance` 鍵。
+
+### 核對 `#5023`（`c79c9d109b`）對 run `52902652342` 三項失敗之修正
+
+| run `52902652342` 失敗案例與原因 | `#5023`（`c79c9d109b29ac7b75a3e6edaaf0b336b4ba12ad`）修正位置 | 修正內容核實 |
+| --- | --- | --- |
+| 案例 2：`Test timed out in 5000ms`（實際 `5003.90 ms`，驗簽結果未知） | `live-document-runner.ts`、`live-document-acceptance.test.ts` | 新增並匯出 `LIVE_CASE_TIMEOUT_MS = 90_000`，套用至四個會連線的正式案例（4 × 90 s = 360 s ≤ `SECOND_TENANT_TIME_LIMIT_SECONDS=480`） |
+| 案例 4（連帶案例 5）：`AssertionError: expected 401 to be 410`；Google ID token 誤放 `authorization: Bearer`，被 `BootstrapAuthGuard.populateOpenRouteIdentity` 回 `401 JWT_INVALID` | `live-document-runner.ts`、`live-document-acceptance.test.ts` | 新增 `buildControlledDownloadHeaders(apiIdToken)`，僅將 Google ID token 放入 `x-serverless-authorization`、絕不放入 `authorization`；套用至案例 4、案例 5 及 `verifyPlacardAndReportRejections` 預設標頭 |
+| 案例 5：`report-validator.ts:58` 的 `six_month_operations_summary`（`JOB-b4793d57-74f5-4ee5-8b8d-896a03e5ffb1`）PDF 文字不符；`deepToCamelCase` 改寫 `complaints_by_category` 原始鍵名 | `live-document-runner.ts` | 在 `decodeReportJobDetailWire` 內改用 `decodeReportWireValue`，遇到 `complaintsByCategory` 純物件時淺拷貝保留原始鍵名與鍵序；`deepToCamelCase` 本身維持不變 |
+
+### 送出前四項唯讀確認與預計輸入
+
+| 檢查項 | 狀態 | 紀錄值 |
+| --- | --- | --- |
+| 1. `deploy-dev.yml` run `52916115292` 已結束，`Deploy services` 與 `Dev health check` 成功 | 待正式執行後填入 | 目標部署版 `4958a54c5736816d2e9c362e1885a9f45980a284`；整體結論照實記錄 |
+| 2. 共享 dev 四個服務回報部署版皆為 `4958a54c5736816d2e9c362e1885a9f45980a284` | 待正式執行後填入 | 以 `ci-integ.yml` `readonly_dev_metadata=true` 執行前快照核對（含不開放匿名的 `platform-admin-web` 與 `bank-console-web`） |
+| 3. 無部署、夜間發布、續期、機關、九身分、機場旅行社、密碼旅程或另一筆文件驗收在執行或排隊 | 待正式執行後填入 | 衝突執行清單待送出當下紀錄 |
+| 4. 送出時間早於 `09:15Z`（工作上限 48 分鐘，須在夜間發布前結束） | 待正式執行後填入 | 實際查核 UTC 時間待填 |
+
+預計送出 `live-document-acceptance.yml`（`ref: dev`，須含 `c79c9d109b`），輸入沿用 `52902652342` 並僅將 `candidate_sha` 換為 `4958a54c5736816d2e9c362e1885a9f45980a284`：
+
+- `candidate_sha`: `4958a54c5736816d2e9c362e1885a9f45980a284`
+- `bank_login_source`: `shared_dev_demo_login`
+- `live_bank_code`: `acme`
+- `live_statement_path`: `/artifacts/statements/settlement-statement-tenant-demo-001-2026-03.pdf`
+- `live_target_origin`: `https://drts-dev-bank-console-web-r6ykdme3wa-uc.a.run.app`
+- `live_api_origin`: `https://drts-dev-api-r6ykdme3wa-uc.a.run.app`
+- `live_tenant_console_origin`: `https://drts-dev-tenant-console-web-r6ykdme3wa-uc.a.run.app`
+- `live_platform_admin_origin`: `https://drts-dev-platform-admin-web-r6ykdme3wa-uc.a.run.app`
+
+### 正式執行版本、成品雜湊與樣本紀錄
+
+| 項目 | 紀錄值 |
+| --- | --- |
+| Workflow / Ref | `live-document-acceptance.yml` / `dev` |
+| Run / Attempt / Job | 待正式執行後填入 |
+| 時間（UTC） | 待正式執行後填入 |
+| 結論 | 待正式執行後填入 |
+| 工具版本（`workflow_sha` / `tool_sha`） | 待正式執行後填入（須包含 `c79c9d109b29ac7b75a3e6edaaf0b336b4ba12ad`） |
+| 部署版本（`candidate_sha`） | `4958a54c5736816d2e9c362e1885a9f45980a284`（待回應標頭核實） |
+| 成品 ID / 名稱 / 大小 | 待正式執行後填入 |
+| 成品 zip SHA-256 | 待正式執行後填入 |
+| `verify_artifact.py` SHA-256 | 待正式執行後填入 |
+| 沿用既有發票 / 標章 / 報表樣本 | 待正式執行後填入（沿用既有合格發票，不改日期、不換租戶、不造資料、不重發車行邀請、不另寄郵件） |
+
+### 執行前後四服務版本快照
+
+| 快照 | `ci-integ` run / job | 觀測時間（UTC） | 成品 ID | zip SHA-256 | `snapshot.json` SHA-256 |
+| --- | --- | --- | --- | --- | --- |
+| 執行前 | 待正式執行後填入 | 待正式執行後填入 | 待正式執行後填入 | 待正式執行後填入 | 待正式執行後填入 |
+| 執行後 | 待正式執行後填入 | 待正式執行後填入 | 待正式執行後填入 | 待正式執行後填入 | 待正式執行後填入 |
+
+| 服務 | 執行前版次 / SHA | 執行後版次 / SHA | 前後一致 |
+| --- | --- | --- | --- |
+| `drts-dev-api` | 待正式執行後填入 | 待正式執行後填入 | 待正式執行後填入 |
+| `drts-dev-tenant-console-web` | 待正式執行後填入 | 待正式執行後填入 | 待正式執行後填入 |
+| `drts-dev-platform-admin-web` | 待正式執行後填入 | 待正式執行後填入 | 待正式執行後填入 |
+| `drts-dev-bank-console-web` | 待正式執行後填入 | 待正式執行後填入 | 待正式執行後填入 |
+
+> 判定規則：執行前後任一服務版本不同即整筆不計入。
+
+### 五個正式案例逐案結果
+
+| # | 正式案例名稱（不可更名） | 狀態 | 耗時 | 實際結果／略過或第一個錯誤 |
+| --- | --- | --- | --- | --- |
+| 1 | `checks for missing evidence sessions and requires non-zero exit if any are missing without injecting identity` | 待執行 | 待填 | 待正式執行後填入 |
+| 2 | `downloads a real bank statement and requires SIGNED status and candidate SHA match` | 待執行 | 待填 | 待正式執行後填入 |
+| 3 | `rejects bank_ops_viewer from accessing bank statements with business denial and rejects forged sessions` | 待執行 | 待填 | 待正式執行後填入 |
+| 4 | `tenant invoice download/reissue via authorized metadata` | 待執行 | 待填 | 待正式執行後填入 |
+| 5 | `placard and report download via authorized metadata` | 待執行 | 待填 | 待正式執行後填入 |
+
+> 判定規則：略過與未執行均不算通過；任一案失敗就保留收據、第一個錯誤與最小重現，不重送。
+
+### 角色下載與拒絕、檔案摘要、獨立公鑰驗簽分列
+
+#### 1. 角色下載與應拒絕結果
+
+| 目標文件／端點 | 身分／情境 | 預期 | 實際狀態與錯誤碼 | `x-drts-candidate-sha` | 備註／限制 |
+| --- | --- | --- | --- | --- | --- |
+| 銀行對帳單 | `bank_finance`（`shared_dev_demo_login`） | 200 PDF | 待正式執行後填入 | 待填 | 示範登入不核對身分，限制同 DEV-8/DEV-10 |
+| 銀行對帳單 | `bank_ops_viewer` | 403 `FORBIDDEN` | 待正式執行後填入 | 待填 | 含 `?role=bank_finance` 竄改參數檢查 |
+| 銀行對帳單 | 偽造簽章／空白登入 | 403 `FORBIDDEN` | 待正式執行後填入 | 待填 | — |
+| 租戶發票 | 過期連結 → 授權租戶重發下載 | 410 → 200 PDF | 待正式執行後填入 | 待填 | 須含 P09 金額／發票編號／租戶文字 |
+| 租戶發票 | 第二租戶（`tenant_viewer`）跨租戶讀取 | 404 `NOT_FOUND` | 待正式執行後填入 | 待填 | 走工作流程內建第二租戶步驟 |
+| 標章 | 過期連結 → 平台管理員重發下載 | 410 → 200 PDF | 待正式執行後填入 | 待填 | — |
+| 標章受控下載 | 竄改 `subjectId`／竄改 `sig` | 403 `CONTROLLED_DOWNLOAD_SIGNATURE_INVALID` | 待正式執行後填入 | 待填 | — |
+| 報表 | 平台管理員／授權租戶／第二租戶／未登入 | 200 / 403 / 403 / 401 | 待正式執行後填入 | 待填 | 平台層級報表範圍限制照實記錄 |
+
+#### 2. 檔案摘要（SHA-256 / 內容）
+
+| 文件 | 編號／路徑 | 位元組數 | `manifest_hash` / 實測 SHA-256 | 一致 |
+| --- | --- | --- | --- | --- |
+| 銀行對帳單 | 待填 | 待填 | 待正式執行後填入 | 待填 |
+| 租戶發票 PDF | 待填 | 待填 | 待正式執行後填入 | 待填 |
+| 標章 PDF | 待填 | 待填 | 待正式執行後填入 | 待填 |
+| 報表 PDF | 待填 | 待填 | 待正式執行後填入 | 待填 |
+
+#### 3. 獨立公鑰驗簽
+
+| 項目 | 紀錄值 |
+| --- | --- |
+| 驗簽工具與 SHA-256 | `tests/unit/system-remediation/sr-bank-003/verify_artifact.py`（SHA-256 待填） |
+| 簽章金鑰代號 / 公鑰指紋 | 待正式執行後填入 |
+| 驗簽結束碼 / 狀態 | 待正式執行後填入（**`UNSIGNED` 與下載連結 HMAC 均不算驗簽通過**） |
+
+### 工作階段撤銷、測試租戶清理與機密掃描
+
+| 項目 | 結果與收據 |
+| --- | --- |
+| 租戶驗收登入（`tenant-session.json`） | 待正式執行後填入 |
+| 第二租戶臨時成員與登入（`receipt.json` / `cleanup.json`） | 待正式執行後填入（未完成則照實記為缺項） |
+| 銀行示範登入兩份（`bank_finance`、`bank_ops_viewer`） | 產品無撤銷機制（依已知限制照實記錄） |
+| 檔案往返步驟 | 待正式執行後填入 |
+| 解壓成品與日誌機密掃描 | 待正式執行後填入 |
+
+### 對照原卡 `SR-LIVE-DOC-001` 四個 `required_acceptance` 與 P09 PDF 涵蓋
+
+> **本卡不自行登錄原卡任何驗收鍵。** 待正式執行完成後據實填入足以登錄或仍缺項目。
+
+| 原卡驗收鍵 | 本次實際證據（待填） | 判定（足以登錄／仍缺）與原因 |
+| --- | --- | --- |
+| `authorized_storage_and_signer` | 待正式執行後填入 | 待填 |
+| `role_scoped_artifact_download` | 待正式執行後填入 | 待填 |
+| `independent_signature_verification` | 待正式執行後填入 | 待填 |
+| `live_candidate_sha` | 待正式執行後填入 | 待填 |
+| P09 PDF 實際取回與權限（另列） | 待正式執行後填入 | 待填（帳單郵件寄達與收件另由 `SR-LIVE-INVOICE-MAIL-20261007` 處理） |
+
+### 交付驗證對照（`§0.7`）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| `#5023` 三項工具修正核對 | `c79c9d109b`：`live-document-runner.ts`、`live-document-acceptance.test.ts` | 本輪已唯讀核對 `git show c79c9d109b` 與 `origin/dev` 祖先關係 | `git merge-base --is-ancestor c79c9d109b29ac7b75a3e6edaaf0b336b4ba12ad HEAD` exit `0`；主工作區 `.local/sr-live-doc-001-dev-11/offline-prep.json` | 共享 dev 正式重跑待執行 |
+| 正式五案單一部署版實跑 | `live-document-acceptance.yml`（`ref: dev`） | 待正式執行後填入 | 待填 | 尚未送出 |
+
+### 接回位置
+
+本 PR 經 `Claude2` 獨立審查與同版必要 CI 通過並合併 `dev` 後，把本次 run、成品雜湊與四項判定交回原卡 `SR-LIVE-DOC-001`，並供 `DOC-LIVE-RUNNER-UPGRADE-20261005` 共用同一份收據，不重複執行。
+
 ## SR-LIVE-DOC-001-DEV-10 首次正式五案實跑收據與驗收工具三項修正（2026-12-31）
 
 **本卡唯一一次共享 dev 正式模式送出為 run `52902652342`（無重跑、無部署、無額外寄信），首次實跑五個正式案例結果為 2 過、3 敗、0 略過。** 三項失敗皆源自驗收工具自身缺陷，而非已確認的產品缺陷；本 PR 已在同一分支一併修正該三項缺陷，並在本機以正式條件重現修正前失敗、驗證修正後五案全過（`local_dev_vm`，不計入正式驗收）。**原卡 `SR-LIVE-DOC-001` 的四項 `required_acceptance` 皆仍缺完整共享 dev 證據，本卡不登錄任何原卡驗收鍵，也不以舊執行或本機結果補缺項。**
