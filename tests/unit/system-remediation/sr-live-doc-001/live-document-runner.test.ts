@@ -42,6 +42,9 @@ import { AuthController } from "../../../../apps/api/src/modules/auth/auth.contr
 import { GoogleWorkloadIdentityAdapter } from "../../../../apps/api/src/modules/auth/google-workload-identity.adapter";
 import { BillingSettlementController } from "../../../../apps/api/src/modules/billing-settlement/billing-settlement.controller";
 import { BillingSettlementService } from "../../../../apps/api/src/modules/billing-settlement/billing-settlement.service";
+import { ControlledDownloadController } from "../../../../apps/api/src/modules/controlled-download/controlled-download.controller";
+import { InMemoryDocumentArtifactStore } from "../../../../apps/api/src/common/document-artifacts";
+import { createControlledDownloadMetadata } from "../../../../apps/api/src/common/controlled-download";
 import { IdentityRepository } from "../../../../apps/api/src/modules/identity/identity.repository";
 import {
   buildArtifactText,
@@ -68,11 +71,13 @@ import {
   BANK_LOGIN_ROLES,
   BANK_LOGIN_SOURCES,
   BANK_SESSION_COOKIE,
+  buildControlledDownloadHeaders,
   buildDirectApiSessionHeaders,
   downloadArtifact,
   extractReportJobId,
   issueTenantSession,
   listMissingLiveInputs,
+  LIVE_CASE_TIMEOUT_MS,
   liveSigningGatePassed,
   resolveRuntimeShaBinding,
   revokeTenantSession,
@@ -2167,9 +2172,7 @@ describe("SR-LIVE-DOC-001-DEV-4: placard and report rejection checks", () => {
   describe("verifyPlacardAndReportRejections", () => {
     it("executes all 6 rejection checks with exact URLs and separated headers", async () => {
       const { fetchImpl, calls } = makeDefaultMockFetch();
-      const placardDownloadHeaders = {
-        authorization: `Bearer ${apiIdToken}`,
-      };
+      const placardDownloadHeaders = buildControlledDownloadHeaders(apiIdToken);
 
       const results = await verifyPlacardAndReportRejections({
         apiOrigin,
@@ -2232,7 +2235,8 @@ describe("SR-LIVE-DOC-001-DEV-4: placard and report rejection checks", () => {
         "/api/downloads/placard/placard-ver-001-other",
       );
       expect(tamperedSubject.search).toBe(originalPlacard.search);
-      expect(calls[4]!.headers.get("authorization")).toBe(
+      expect(calls[4]!.headers.get("authorization")).toBeNull();
+      expect(calls[4]!.headers.get("x-serverless-authorization")).toBe(
         `Bearer ${apiIdToken}`,
       );
 
@@ -2241,9 +2245,35 @@ describe("SR-LIVE-DOC-001-DEV-4: placard and report rejection checks", () => {
       expect(tamperedSig.searchParams.get("sig")).not.toBe(
         originalPlacard.searchParams.get("sig"),
       );
-      expect(calls[5]!.headers.get("authorization")).toBe(
+      expect(calls[5]!.headers.get("authorization")).toBeNull();
+      expect(calls[5]!.headers.get("x-serverless-authorization")).toBe(
         `Bearer ${apiIdToken}`,
       );
+    });
+
+    it("defaults tampered placard download checks to buildControlledDownloadHeaders(apiIdToken)", async () => {
+      const { fetchImpl, calls } = makeDefaultMockFetch();
+
+      await verifyPlacardAndReportRejections({
+        apiOrigin,
+        tenantConsoleOrigin,
+        reportPath,
+        validPlacardDownloadUrl: validPlacardUrl,
+        tenantSession,
+        crossTenantSession,
+        apiIdToken,
+        tenantIdToken,
+        candidateSha,
+        fetchImpl,
+      });
+
+      expect(calls).toHaveLength(6);
+      for (const idx of [4, 5]) {
+        expect(calls[idx]!.headers.get("authorization")).toBeNull();
+        expect(calls[idx]!.headers.get("x-serverless-authorization")).toBe(
+          `Bearer ${apiIdToken}`,
+        );
+      }
     });
 
     it.each([
@@ -2365,7 +2395,7 @@ describe("SR-LIVE-DOC-001-DEV-4: placard and report rejection checks", () => {
           tenantConsoleOrigin,
           reportPath,
           validPlacardDownloadUrl: validPlacardUrl,
-          placardDownloadHeaders: { authorization: `Bearer ${apiIdToken}` },
+          placardDownloadHeaders: buildControlledDownloadHeaders(apiIdToken),
           tenantSession,
           crossTenantSession,
           apiIdToken,
@@ -3388,6 +3418,104 @@ describe("SR-LIVE-DOC-001-DEV-7: second-tenant temporary login in live mode", ()
       });
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("SR-LIVE-DOC-001-DEV-10: live case timeout & controlled-download identity header", () => {
+  const liveTestPath = join(
+    repoRoot,
+    "tests/e2e/system-remediation/sr-live-doc-001/live-document-acceptance.test.ts",
+  );
+  const liveTestSource = readFileSync(liveTestPath, "utf8");
+
+  it("exports LIVE_CASE_TIMEOUT_MS=90_000 within the 480s second-tenant budget", () => {
+    expect(LIVE_CASE_TIMEOUT_MS).toBe(90_000);
+    expect(LIVE_CASE_TIMEOUT_MS * 4).toBeLessThanOrEqual(480_000);
+
+    const networkedCaseTitles = [
+      "downloads a real bank statement and requires SIGNED status and candidate SHA match",
+      "rejects bank_ops_viewer from accessing bank statements with business denial and rejects forged sessions",
+      "tenant invoice download/reissue via authorized metadata",
+      "placard and report download via authorized metadata",
+    ];
+    for (const title of networkedCaseTitles) {
+      expect(liveTestSource, title).toContain(JSON.stringify(title));
+    }
+    const timeoutMatches =
+      liveTestSource.match(/,\s*LIVE_CASE_TIMEOUT_MS,?\s*\);/g) ?? [];
+    expect(timeoutMatches).toHaveLength(4);
+  });
+
+  it("buildControlledDownloadHeaders places Google ID token only in x-serverless-authorization", () => {
+    expect(buildControlledDownloadHeaders("google-id.tok.sig")).toEqual({
+      "x-serverless-authorization": "Bearer google-id.tok.sig",
+    });
+    expect(buildControlledDownloadHeaders("  trimmed.tok.sig  ")).toEqual({
+      "x-serverless-authorization": "Bearer trimmed.tok.sig",
+    });
+    expect(buildControlledDownloadHeaders(null)).toEqual({});
+    expect(buildControlledDownloadHeaders(undefined)).toEqual({});
+    expect(buildControlledDownloadHeaders("   ")).toEqual({});
+
+    expect(liveTestSource).not.toContain('apiHeaders["authorization"]');
+    expect(
+      liveTestSource.match(/buildControlledDownloadHeaders\(apiIdToken\)/g) ??
+        [],
+    ).toHaveLength(2);
+  });
+
+  it("passes BootstrapAuthGuard on @OpenRoute() /api/downloads with x-serverless-authorization while authorization Bearer triggers 401 JWT_INVALID", async () => {
+    vi.stubEnv("JWT_SECRET", "offline-jwt-secret");
+    vi.stubEnv("JWT_ISSUER", "offline-issuer");
+    vi.stubEnv("JWT_AUDIENCE", "offline-audience");
+    try {
+      const store = new InMemoryDocumentArtifactStore();
+      const record = await store.put({
+        kind: "tenant-invoice",
+        subjectId: "inv-guard-check",
+        mimeType: "application/pdf",
+        bytes: Buffer.from("%PDF-1.4 guard-check"),
+      });
+      const expired = createControlledDownloadMetadata({
+        kind: "tenant-invoice",
+        subjectId: "inv-guard-check",
+        manifestHash: record.sha256,
+        createdAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      });
+      const { Reflector } = createRequire(
+        join(repoRoot, "apps/api/package.json"),
+      )("@nestjs/core") as { Reflector: new () => never };
+      const jwtAuth = new JwtAuthService(
+        new IdentityRepository(),
+        undefined as never,
+      );
+      const guard = new BootstrapAuthGuard(new Reflector(), jwtAuth);
+      const invokeGuard = (headers: Record<string, string>) => {
+        const request: any = {
+          headers,
+          method: "GET",
+          originalUrl: `/api${expired.downloadUrl}`,
+          url: `/api${expired.downloadUrl}`,
+        };
+        return guard.canActivate({
+          switchToHttp: () => ({ getRequest: () => request }),
+          getHandler: () => ControlledDownloadController.prototype.resolve,
+          getClass: () => ControlledDownloadController,
+        } as never);
+      };
+
+      await expect(
+        invokeGuard({ authorization: "Bearer invalid.google.id.token" }),
+      ).rejects.toMatchObject({
+        code: "JWT_INVALID",
+      });
+
+      expect(
+        invokeGuard(buildControlledDownloadHeaders("invalid.google.id.token")),
+      ).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 });

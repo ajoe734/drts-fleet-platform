@@ -1,5 +1,7 @@
+import { json } from "node:stream/consumers";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { TenantApprovalRuleCondition } from "@drts/contracts";
+import { deepToSnakeCase } from "../../../apps/api/src/common/snake-case.interceptor";
 import { OwnedMobilityController } from "../../../apps/api/src/modules/owned-mobility/owned-mobility.controller";
 import {
   admin,
@@ -19,6 +21,17 @@ const inside = {
   queueFamily: "reservation_confirmation_queue",
   queueEntryReason: "reservation_confirmation_window_open",
 };
+
+/** The order list is written as the JSON reply itself. */
+async function listed(api: OwnedMobilityController, recentDays?: string) {
+  const reply = await api.listOrders(undefined, recentDays);
+  const body = (await json(reply.getStream())) as {
+    data: { items: Record<string, unknown>[] };
+  };
+  return body.data.items;
+}
+const onWire = (value: unknown) =>
+  JSON.parse(JSON.stringify(deepToSnakeCase(value)));
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -78,12 +91,12 @@ async function setup(
     );
   }
   async function read() {
-    const rows = (await api.listOrders(undefined, "30")).data.items.filter(
-      (row) => row.orderId === orderId,
+    const rows = (await listed(api, "30")).filter(
+      (row) => row.order_id === orderId,
     );
     const detail = (await api.getOrder(orderId)).data;
     expect(detail).toMatchObject({ orderId, bookingId });
-    expect(rows).toEqual([detail]);
+    expect(rows).toEqual([onWire(detail)]);
     return detail;
   }
   return { api, mobility, orderId, bookingId, approve, read };
@@ -292,7 +305,9 @@ it.each([
     Object.assign(mobility, {
       ownedMobilityRepository: {
         isEnabled: () => true,
-        listOrdersForRead: async () => [structuredClone(row)],
+        streamOrdersForRead: async function* () {
+          yield structuredClone(row);
+        },
         findOrderById: async (id: string) =>
           id === orderId ? structuredClone(row) : null,
       },
@@ -304,7 +319,7 @@ it.each([
     vi.setSystemTime(opens);
     const detail = (await api.getOrder(orderId)).data;
     expect(detail).toMatchObject({ orderId, ...expected });
-    expect((await api.listOrders()).data.items).toEqual([detail]);
+    expect(await listed(api)).toEqual([onWire(detail)]);
     expect(mobility.listDispatchJobs()).toHaveLength(0);
     expect(mobility.listDriverTasks()).toHaveLength(0);
     expect(mobility.getDispatchAssignmentsForOrder(orderId)).toHaveLength(0);

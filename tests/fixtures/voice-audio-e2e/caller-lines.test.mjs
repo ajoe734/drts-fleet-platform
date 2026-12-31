@@ -11,6 +11,7 @@ import {
   environmentScript,
   segmentScript,
   synthesisInput,
+  wholeTurns,
 } from "./sources.mjs";
 import { validateCorpus } from "./validate.mjs";
 
@@ -632,5 +633,31 @@ test("a manifest row needs the spoken line, not the script or a Taiwanese label"
       /tts_recipe_stratum_mismatch/,
       turnId,
     );
+  }
+});
+
+test("a turn that is a call of its own is spoken whole and holds no cue", () => {
+  assert.deepEqual(
+    wholeTurns.map(({ caseId, turnId, scenario }) => [
+      caseId,
+      turnId,
+      scenario,
+    ]),
+    [["VA-B06", "utt_b06_01", "live_eta_and_fare"]],
+  );
+  for (const { caseId, turnId, step, scenario, scriptSha256 } of wholeTurns) {
+    const item = cases.find(({ case_id }) => case_id === caseId);
+    const turn = turnsOf(item).find((one) => one.step === step);
+    const script = turn.content_or_event;
+    assert.equal(turn.source_utterance_ref, turnId);
+    assert.equal(sha256(script), scriptSha256);
+    assert.doesNotMatch(script, /[（）()→]/u);
+    assert.equal(synthesisInput("cases_86", caseId, turnId), script);
+    // Its case has another call, and no other row speaks for this turn.
+    const others = callerLines.filter((line) => line.caseId === caseId);
+    assert.ok(others.length > 0);
+    for (const line of others) assert.notEqual(line.scenario, scenario);
+    for (const row of [...callerLines, ...callerSegments, ...environmentLines])
+      assert.notEqual(row.turnId, turnId);
   }
 });

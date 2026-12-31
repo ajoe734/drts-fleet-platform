@@ -688,7 +688,7 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: NativeVoiceCallRoute (R1-R4)
     }
   });
 
-  it("blocks reiterated reservation chunk splits and all non-unlocking follow-ups (including missing transcript)", async () => {
+  it("blocks reiterated reservation chunk splits, non-unlocking follow-ups, and missing transcript without new caller speech; allows single fallback after genuine post-clarification speech", async () => {
     for (const [u1, chunk1, chunk2] of [
       ["我要預約明天早上六點半", "我要預約明天早上六點半", "的一般計程車"],
       ["明天", "明天", "才要出發"],
@@ -720,7 +720,7 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: NativeVoiceCallRoute (R1-R4)
       call = undefined;
     }
 
-    for (const followup of [...NON_UNLOCK_FOLLOWUPS, null]) {
+    for (const followup of NON_UNLOCK_FOLLOWUPS) {
       call = setup();
       await caller(call.route, 400, true);
       await caller(call.route, 1040, false);
@@ -737,20 +737,87 @@ describe("VOICE-RESERVATION-MODE-MISMATCH-20261229: NativeVoiceCallRoute (R1-R4)
       call.primary.message({ serverContent: { turnComplete: true } });
       await caller(call.route, 400, true);
       await caller(call.route, 1040, false);
-      if (followup !== null) {
-        call.primary.message({
-          serverContent: {
-            inputTranscription: { text: followup, finished: true },
-          },
-        });
-      }
+      call.primary.message({
+        serverContent: {
+          inputTranscription: { text: followup, finished: true },
+        },
+      });
       callTool(call.primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
       callTool(call.primary, "c3", "prepare_booking", ON_DEMAND_ARGS);
       await vi.advanceTimersByTimeAsync(100);
-      expect(call.tools, String(followup)).toEqual([]);
+      expect(call.tools, followup).toEqual([]);
       call.route.close();
       call = undefined;
     }
+
+    // Missing transcript without new post-clarification caller speech stays blocked.
+    call = setup();
+    await caller(call.route, 400, true);
+    await caller(call.route, 1040, false);
+    call.primary.message({
+      serverContent: {
+        inputTranscription: {
+          text: "我要預約明天早上六點半",
+          finished: true,
+        },
+      },
+    });
+    callTool(call.primary, "c1", "prepare_booking", ON_DEMAND_ARGS);
+    speakAudioOnly(call.primary);
+    call.primary.message({ serverContent: { turnComplete: true } });
+    callTool(call.primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
+    callTool(call.primary, "c3", "prepare_booking", ON_DEMAND_ARGS);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(call.tools, "null without new caller speech").toEqual([]);
+    expect(toolResponses(call.primary)).toHaveLength(3);
+    call.route.close();
+    call = undefined;
+
+    // Missing transcript after genuine post-clarification caller speech consumes one fallback pass; immediate retry stays blocked.
+    call = setup();
+    await caller(call.route, 400, true);
+    await caller(call.route, 1040, false);
+    call.primary.message({
+      serverContent: {
+        inputTranscription: {
+          text: "我要預約明天早上六點半",
+          finished: true,
+        },
+      },
+    });
+    callTool(call.primary, "c1", "prepare_booking", ON_DEMAND_ARGS);
+    speakAudioOnly(call.primary);
+    call.primary.message({ serverContent: { turnComplete: true } });
+    await caller(call.route, 400, true);
+    await caller(call.route, 1040, false);
+    callTool(call.primary, "c2", "prepare_booking", ON_DEMAND_ARGS);
+    await vi.advanceTimersByTimeAsync(100);
+    callTool(call.primary, "c3", "prepare_booking", ON_DEMAND_ARGS);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(
+      call.tools,
+      "null after genuine post-clarification caller speech",
+    ).toEqual(["prepare_booking"]);
+    const fallbackResponses = toolResponses(call.primary);
+    expect(fallbackResponses).toHaveLength(3);
+    expectTimingMismatchClarification(
+      fallbackResponses.find((r) => r.id === "c1")!,
+      "c1",
+      1,
+    );
+    expect(
+      fallbackResponses.find((r) => r.id === "c2")?.response,
+    ).toMatchObject({
+      tool: "prepare_booking",
+      outcome: "ok",
+    });
+    expectTimingMismatchClarification(
+      fallbackResponses.find((r) => r.id === "c3")!,
+      "c3",
+      2,
+    );
+    call.route.close();
+    call = undefined;
   });
 
   it("allows direct immediate, exception, clue-then-immediate, POI/inquiry recovery, and re-locks on new clue", async () => {

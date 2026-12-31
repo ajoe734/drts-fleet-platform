@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { json } from "node:stream/consumers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveRouteAuthPolicy } from "../../../apps/api/src/common/auth/auth.policy";
 import { computePayloadHash } from "../../../apps/api/src/common/idempotency";
@@ -101,9 +102,12 @@ describe("POST /api/orders on independent PostgreSQL pools", () => {
         },
       ],
     });
-    expect((await reader.controller.listOrders()).data.items).toMatchObject([
-      { orderId, orderNo, status },
-    ]);
+    const listed = await json(
+      (await reader.controller.listOrders()).getStream(),
+    );
+    expect(listed).toMatchObject({
+      data: { items: [{ ...identity, status }] },
+    });
     expect((await reader.controller.getOrder(orderId)).data).toMatchObject({
       orderId,
       orderNo,

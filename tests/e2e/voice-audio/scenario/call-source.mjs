@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { eventTypes } from "./execution.mjs";
 import {
+  announcedMinutes,
   answerOf,
   authorityOf,
   CANCELLATION_READBACK,
@@ -12,6 +13,7 @@ import {
   endedByTool,
   endedUndecided,
   fieldsOf,
+  isInquiry,
   isOfferRequest,
   isOutdated,
   isReplyTo,
@@ -163,6 +165,12 @@ function bytesOf(audio) {
  * caller's answer is never played. See scenario-segments.md.
  * @param hearsReadback The same judgement in a call whose one clip answers
  * nothing (VA-C06). Without it that clip is never played.
+ * @param inquiry `{ bookingRef, freshForMs, readDispatch }` of a call that only
+ * asks about one order (VA-B06). It names that order and says how old an
+ * arrival time may be, both from the pinned setup and never guessed.
+ * `readDispatch` reads the dispatch record of the order past the assistant and
+ * returns `{ bookingRef, etaMinutes, calculatedAt }`, with null for minutes that
+ * the record does not have. It must be bounded, like `readReceipt`.
  */
 export function createCallSource({
   caseId,
@@ -178,6 +186,7 @@ export function createCallSource({
   handoff,
   cancellation,
   hearsReadback,
+  inquiry,
   maxBargeInDelayMs = 20,
   wallNow = Date.now,
 }) {
@@ -218,7 +227,8 @@ export function createCallSource({
     observer?.error();
     // Once the last clip is sent, nobody waits for that error any more. The
     // check after the call has the recording only.
-    if (gated && isFirst) during(SOURCE_FAILED, { reason });
+    if ((gated || isInquiry(scenario)) && isFirst)
+      during(SOURCE_FAILED, { reason });
   }
 
   // ---- events -------------------------------------------------------------
@@ -1327,6 +1337,54 @@ export function createCallSource({
     };
   }
 
+  /** One order as a reading tool showed it. No address and no name is kept. */
+  const bookingShown = (booking) => ({
+    ...(present(booking?.booking_ref) && {
+      bookingIdHash: hashId("booking", booking.booking_ref),
+    }),
+    announcedMinutes: announcedMinutes(booking?.dispatch_announcement),
+  });
+  /** What the dispatch record says about the one order this call asks about. */
+  async function dispatchRecord(asOf) {
+    const { bookingRef, freshForMs, readDispatch } = inquiry ?? {};
+    const isLimit = Number.isSafeInteger(freshForMs) && freshForMs > 0;
+    if (!present(bookingRef)) missing.add("inquiry_booking");
+    if (!isLimit) missing.add("arrival_freshness_limit");
+    if (!readDispatch) missing.add("dispatch_record");
+    if (!present(bookingRef) || !isLimit || !readDispatch) return undefined;
+    const found = await readDispatch({ bookingRef });
+    const { etaMinutes, calculatedAt } = found ?? {};
+    if (
+      found?.bookingRef !== bookingRef ||
+      !(etaMinutes === null || (Number.isFinite(etaMinutes) && etaMinutes >= 0))
+    ) {
+      missing.add("dispatch_record");
+      return undefined;
+    }
+    const ageMs = asOf - Date.parse(calculatedAt);
+    return {
+      bookingIdHash: hashId("booking", bookingRef),
+      etaMinutes,
+      etaAgeMs: Number.isFinite(ageMs) ? ageMs : null,
+      freshForMs,
+    };
+  }
+  /** What the caller of such a call may be told, and what it has to match. */
+  async function inquiryShown({ tool, body }, data) {
+    if (tool.name === "list_bookings" && Array.isArray(data.bookings))
+      return { listedBookings: data.bookings.map(bookingShown) };
+    if (tool.name !== "get_booking") return {};
+    const { booking_ref: asked } = body.toolCall.args ?? {};
+    const asOf = Date.parse(data.data_as_of);
+    const shownBooking = {
+      ...bookingShown(data),
+      ...(present(asked) && { askedBookingIdHash: hashId("booking", asked) }),
+      // The API says when it looked, by the clock on the wall.
+      ...(Number.isFinite(asOf) && { asOfMs: clock.now() + asOf - wallNow() }),
+    };
+    return { shownBooking, dispatchRecord: await dispatchRecord(asOf) };
+  }
+
   async function toolCompleted(exchange, status, result) {
     if (!exchange.tool) return;
     const { name, decision, proposalRef, identity } = exchange.tool;
@@ -1579,6 +1637,8 @@ export function createCallSource({
         if (command) extra.pendingCommandIdHash = command;
       }
     }
+    if (isInquiry(scenario) && succeeded)
+      extra = await inquiryShown(exchange, data);
     if (succeeded && outcome !== "replayed")
       await receiptCommitted(name, data, identity);
     during("tool_call_completed", {
