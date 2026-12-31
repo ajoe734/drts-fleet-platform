@@ -1059,9 +1059,10 @@ async function exportDaily(base, round) {
           { "idempotency-key": `brm-${round}-${format}` },
         ),
       );
-      if (created.status !== 201) return { format, status: created.status };
+      if (created.status !== 201)
+        return { format, status: created.status, error: created.error };
       const jobId = JSON.parse(created.body).data.job_id;
-      for (let attempt = 0; attempt < 120; attempt += 1) {
+      for (let attempt = 0; attempt < 30; attempt += 1) {
         const job = await send(base, get(`/api/reports/${jobId}`));
         const status =
           job.status === 200 ? JSON.parse(job.body).data.status : job.status;
@@ -1077,8 +1078,11 @@ async function exportDaily(base, round) {
             rows: withoutClock(JSON.parse(job.body).data.rows),
           };
         }
-        if (status === "failed" || status === 0) return { format, status };
-        await sleep(250);
+        if (job.status !== 200 || status === "failed")
+          return { format, status, error: job.error };
+        // The API refuses a caller for five minutes after 60 reads of a route
+        // within one minute, and all three formats share that budget.
+        await sleep(2000);
       }
       return { format, status: "timeout" };
     }),
@@ -1213,6 +1217,11 @@ async function runRounds({ rounds, ...options }) {
   const events = watcher.events();
   watcher.stop();
   const stored = await storedReportTables(container.database);
+  const { stdout, stderr } = await exec(
+    "docker",
+    ["logs", "--tail", "40", name],
+    { maxBuffer: 64 * MIB },
+  );
   const { stdout: heapMessages } = await exec("bash", [
     "-c",
     'docker logs "$0" 2>&1 | grep -c "JavaScript heap out of memory" || true',
@@ -1242,6 +1251,9 @@ async function runRounds({ rounds, ...options }) {
         .filter(Boolean)
         .map(Number),
       stopExitCode: stopped.exitCode,
+      ...(steps.every(answered)
+        ? {}
+        : { logTail: `${stdout}${stderr}`.split("\n") }),
       events,
       settledMiB: tail.currentMiB,
       storedTables: stored,
