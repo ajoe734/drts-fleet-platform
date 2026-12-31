@@ -850,12 +850,18 @@ async function inspect(name) {
   };
 }
 
+// Making an export file keeps the API busy for up to seven seconds here. It
+// then drops connections that were idle for six, with the request already sent
+// on them, and that looks like a crash. So no connection is used twice.
+const ONCE = { connection: "close" };
+
 async function waitHealthy(name, timeoutMs = 90_000) {
   const startedAt = Date.now();
   while (Date.now() - startedAt < timeoutMs) {
     const { port } = await inspect(name);
     if (port) {
       const ok = await fetch(`http://127.0.0.1:${port}/health`, {
+        headers: ONCE,
         signal: AbortSignal.timeout(2000),
       })
         .then((response) => response.ok)
@@ -1006,7 +1012,7 @@ async function send(base, request, timeoutMs = 60_000) {
   try {
     const response = await fetch(base + request.path, {
       method: request.method,
-      headers: request.headers,
+      headers: { ...request.headers, ...ONCE },
       ...(request.body === undefined ? {} : { body: request.body }),
       signal: AbortSignal.timeout(timeoutMs),
     });
