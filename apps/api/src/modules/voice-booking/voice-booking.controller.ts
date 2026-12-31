@@ -10,6 +10,7 @@ import {
   Req,
   Res,
 } from "@nestjs/common";
+import { Throttle } from "@nestjs/throttler";
 import {
   VoiceCapabilityScopeSchema,
   VoiceContactCorrectionSchema,
@@ -32,6 +33,10 @@ import {
   CurrentIdentity,
 } from "../../common/auth";
 import type { BootstrapRequestIdentity } from "../../common/auth";
+import {
+  VOICE_INTERNAL_RATE_LIMIT,
+  VOICE_OPS_RATE_LIMIT,
+} from "../../common/throttling/rate-limit.constants";
 import { IdempotencyService } from "../../common/idempotency";
 import {
   VoiceCapabilityService,
@@ -453,6 +458,7 @@ function readPbxCallbackEvidence(
 }
 
 @Controller("callcenter/voice")
+@Throttle(VOICE_INTERNAL_RATE_LIMIT)
 export class VoiceBookingController {
   constructor(
     private readonly voiceBookingMetricsService: VoiceBookingMetricsService,
@@ -550,6 +556,7 @@ export class VoiceBookingController {
 
   @Get("metrics/cohort")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   async getCohortMetrics(
     @Query("windowStart") windowStart?: string,
     @Query("windowEnd") windowEnd?: string,
@@ -586,6 +593,7 @@ export class VoiceBookingController {
 
   @Get("usage/records")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   listUsageRecords(
     @Query("voiceSessionId") voiceSessionId?: string,
     @Query("admissionId") admissionId?: string,
@@ -615,6 +623,7 @@ export class VoiceBookingController {
 
   @Get("usage/rate-cards")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   listRateCards(@Headers("x-request-id") requestId?: string) {
     const cards = this.voiceUsageService.listRateCards();
     return toApiSuccessEnvelope({ items: cards }, requestId);
@@ -622,6 +631,7 @@ export class VoiceBookingController {
 
   @Post("usage/reconcile")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   reconcileInvoice(
     @Body()
     body: {
@@ -643,6 +653,7 @@ export class VoiceBookingController {
 
   @Post("work-items/:workId/repair")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   async repairWorkItem(
     @Param("workId") workId: string,
     @Body()
@@ -894,6 +905,7 @@ export class VoiceBookingController {
    */
   @Post("sessions/:sessionId/handoffs/:handoffId/return-to-ai")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   async returnHandoffToAi(
     @Param("sessionId") sessionId: string,
     @Param("handoffId") handoffId: string,
@@ -1974,6 +1986,7 @@ export class VoiceBookingController {
 
   @Get("sessions/:sessionId/contacts")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   async getContacts(
     @Param("sessionId") sessionId: string,
     @Headers("x-request-id") requestId?: string,
@@ -1990,6 +2003,7 @@ export class VoiceBookingController {
 
   @Post("sessions/:sessionId/contacts")
   @RequireRealms("ops", "platform")
+  @Throttle(VOICE_OPS_RATE_LIMIT)
   async writeContacts(
     @Param("sessionId") sessionId: string,
     @Body() body: unknown,
