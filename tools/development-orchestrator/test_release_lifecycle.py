@@ -258,6 +258,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
                                  "active": "../repo/.artifacts/releases/active", "again": "active",
                                  "elsewhere": repo, "loop": "loop"}.items():
                 (links / name).symlink_to(target)
+            (links / "no where\nconfig=1").mkdir()
             shut = Path(tmpdir) / "shut"
             shut.mkdir()
             (shut / "old").symlink_to(releases / old)
@@ -319,6 +320,11 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("a list with a line break, and has left since", either, {"argument": "no where\n:releases/active", "cwd": artifact_root, "moved": True}),
                 ("a list with a line break, in a short option, and has left since", either, {"argument": "-Ireleases/active:no where\n", "cwd": artifact_root, "moved": True}),
                 ("a short option, and has left since", either, {"argument": "-Ireleases/active", "cwd": artifact_root, "moved": True}),
+                ("a list with a line break, in a name like a value", {old}, {"argument": "no where\nconfig=1:old", "cwd": links}),
+                ("a list with a line break, in a name like a value, further on", {old}, {"argument": "nowhere\nkey=v,old,./no where\nconfig=1", "cwd": links}),
+                ("a list with a line break, below a name like a value", {old}, {"argument": "no where\nconfig=1/gone:old", "cwd": links}),
+                ("a list with a line break, after a path", either, {"argument": "--directories=old:no\nkey=v:active", "cwd": links}),
+                ("a list with a line break, after a path in a short option", either, {"argument": "-Iold:no\nkey=v:active", "cwd": links}),
                 ("a link with a line break", {old}, {"argument": f"{links}/line\nbreak"}),
                 ("a link with a line break, on the way", {old}, {"argument": f"--set=script={links}/line\nbreak/{service}"}),
                 ("a link with a line break, in a short option", {old}, {"argument": f"-d{links}/line\nbreak"}),
@@ -365,6 +371,8 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("a prompt that begins with a path", set(), {"argument": f".artifacts/releases/active/{service} fails\nplease check", "cwd": repo}),
                 ("a prompt that quotes a list", set(), {"argument": "please check\nPATH=/nowhere:.artifacts/releases/active:/also\nthanks", "cwd": repo}),
                 ("a prompt that quotes an option", set(), {"argument": "please run\n  --path=/nowhere:.artifacts/releases/active:/also\nthanks", "cwd": repo}),
+                ("a prompt that quotes a variable", set(), {"argument": "see no where\nconfig=1:old", "cwd": links}),
+                ("a prompt that names a path, then quotes a list", set(), {"argument": "fails at:elsewhere:12\nPATH=/nowhere:old", "cwd": links}),
                 ("a prompt with a path among words", set(), {"argument": "two things, please: see .artifacts/releases/active, then\nsay why", "cwd": repo}),
                 ("a prompt with a path to a line", set(), {"argument": "--prompt=see .artifacts/releases/active:12,\n.artifacts/releases/active, and so on", "cwd": repo}),
                 ("a variable with quotes", set(), {"paths": f"run_path('.artifacts/releases/active/{service}')\nfails", "cwd": repo}),
@@ -390,7 +398,8 @@ class ReleaseLifecycleTests(unittest.TestCase):
         linked, quoted, spare = release_name("linked"), release_name("quoted"), release_name("spare")
         with tempfile.TemporaryDirectory() as tmpdir:
             repo, artifact_root = self._repo_with_old_releases(tmpdir, {linked: None, quoted: None, spare: None})
-            link = Path(tmpdir) / "pages"
+            link = Path(tmpdir) / "pages" / "link"
+            link.parent.mkdir()
             link.symlink_to(artifact_root / "releases" / linked)
             program = (f"import runpy, sys; sys.argv += ['--directory', '.artifacts/releases/{quoted}']; "
                        f"runpy.run_path({dashboard!r}, run_name='__main__')")
@@ -417,6 +426,14 @@ class ReleaseLifecycleTests(unittest.TestCase):
 
                 for name in servers:
                     self.assertEqual(page(name), b"release test\n", name)
+                if os.geteuid():  # Nothing is closed to root.
+                    for mode in (0o400, 0):
+                        link.parent.chmod(mode)
+                        result, entries = prune(repo, artifact_root, "--apply")
+                        self.assertEqual((result.returncode, entries[quoted]["reason"]), (1, "in_use"))
+                        self.assertEqual([entries[name]["reason"] for name in (linked, spare)], ["process_unreadable"] * 2)
+                        self.assertEqual(page(linked), b"release test\n")
+                link.parent.chmod(0o100)  # It cannot be listed, but the link can be read.
                 _, entries = prune(repo, artifact_root, "--apply")
                 for name, (server, _) in servers.items():
                     self.assertEqual(entries[name]["reason"], "in_use", name)
@@ -435,8 +452,8 @@ class ReleaseLifecycleTests(unittest.TestCase):
     def test_a_failed_read_does_not_show_that_a_release_is_unused(self) -> None:
         """Each of these processes shows its release in one place only, and that read fails.
 
-        A process that has exited, or is not ours to read, has nothing to show;
-        some of this user's own never can be read, and must not hold every release.
+        Being refused is a failure too, unless the process and its parent refuse
+        everything: login sessions do, and must not hold every release.
         """
         dashboard = str(ROOT / "tools" / "development-orchestrator" / "bin" / "dashboard_server.py")
         named, listed, linked, opened, inside, spare = names = [
@@ -496,21 +513,30 @@ class ReleaseLifecycleTests(unittest.TestCase):
 
                 evidence = [("read_bytes", proc[named] / "cmdline"), ("read_bytes", proc[listed] / "environ"), ("lstat", link), ("readlink", link),
                             ("iterdir", proc[opened] / "fd"), ("readlink", proc[opened] / "fd" / "0"), ("readlink", proc[inside] / "cwd")]
-                for fault in evidence:
-                    with self.subTest(fault[0], path=fault[1].name):
-                        result, entries = judge([fault], 99, errno.EIO, "--apply")
+                for fault, code in [*((fault, errno.EIO) for fault in evidence), *((fault, errno.EACCES) for fault in evidence)]:
+                    with self.subTest(fault[0], path=fault[1].name, code=errno.errorcode[code]):
+                        result, entries = judge([fault], 99, code, "--apply")
                         self.assertEqual(result.returncode, 1)
                         self.assertIn(f"failed to check {spare}: what process ", result.stderr)
-                        self.assertIn("[Errno 5]", entries[spare]["error"])
+                        self.assertIn(f"[Errno {code}]", entries[spare]["error"])
                         self.assertLessEqual({entries[name]["reason"] for name in names}, {"in_use", "process_unreadable"})
                         self.assertEqual(entries[spare]["reason"], "process_unreadable")
                         self.assertTrue(all((releases / name / "README").is_file() for name in names))
 
-                unreadable = [("read_bytes", proc["other"] / name) for name in ("cmdline", "environ", "maps")]
-                unreadable += [("iterdir", proc["other"] / "fd"), ("readlink", proc["other"] / "cwd"), ("readlink", proc["other"] / "exe")]
-                for code in (errno.EACCES, errno.ESRCH):
-                    result, entries = judge(unreadable, 99, code)
+                def guarded(process: Path) -> list[tuple]:
+                    return [("readlink", process / "cwd"), ("readlink", process / "exe"), ("read_bytes", process / "environ")]
+
+                gone = [("read_bytes", proc["other"] / name) for name in ("cmdline", "maps")] + [("iterdir", proc["other"] / "fd"), *guarded(proc["other"])]
+                session = guarded(proc["other"]) + guarded(Path("/proc") / str(os.getpid()))
+                for faults, code in [(gone, errno.ESRCH), (session, errno.EACCES), (session, errno.EPERM)]:
+                    result, entries = judge(faults, 99, code)
                     self.assertEqual((result.returncode, entries[spare]["eligible"]), (0, True), errno.errorcode[code])
+                result, entries = judge(guarded(proc["other"]), 99, errno.EACCES)
+                self.assertEqual((result.returncode, entries[spare]["reason"]), (1, "process_unreadable"))
+                for code in (errno.EACCES, errno.EPERM):
+                    result, entries = judge(evidence, 1, code)
+                    self.assertEqual((result.returncode, entries[spare]["eligible"]), (0, True), errno.errorcode[code])
+                    self.assertEqual({name for name in names if entries[name]["reason"] == "in_use"}, set(names) - {spare})
 
                 result, entries = judge(evidence, 1, errno.EIO, "--apply")
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
@@ -528,6 +554,65 @@ class ReleaseLifecycleTests(unittest.TestCase):
 
             _, entries = prune(repo, artifact_root, "--apply")
             self.assertTrue(all(entries[name]["removed"] for name in names if name != spare))
+
+    @unittest.skipIf(os.geteuid() == 0, "nothing is closed to root")
+    def test_a_process_that_refuses_us_may_use_any_release_if_one_of_ours_started_it(self) -> None:
+        """The kernel itself refuses here, as it does for a login session, whose parent refuses as well."""
+        named, inside, spare = names = [release_name(name) for name in ("named", "inside", "spare")]
+        code = ("import ctypes, os, sys\nctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\npid = os.fork()\n"  # PR_SET_DUMPABLE
+                "if pid: print(pid, flush=True)\nsys.stdin.read()")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(tmpdir, dict.fromkeys(names))
+            releases, link = artifact_root / "releases", Path(tmpdir) / "link"
+            link.symlink_to(releases / named)
+            closed = Path("/proc/1/cwd")  # In another user's folder: it leads nowhere for a process of ours.
+
+            def judge(process: int) -> tuple[set[str], str | None]:
+                with showing(Path("/proc") / str(process)):
+                    return LIFECYCLE.releases_in_use(releases, LIFECYCLE.survey(releases, {})[0], {})
+
+            parent = subprocess.Popen([sys.executable, "-S", "-c", code, str(link), str(closed)],
+                                      cwd=releases / inside, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            try:
+                child = int(parent.stdout.readline())
+                self.assertEqual(judge(child), ({named}, None), "its parent refuses too")
+                used, unread = judge(parent.pid)
+                self.assertEqual(used, {named})
+                self.assertIn(f"what process {parent.pid} uses could not be read", unread)
+                result, entries = prune(repo, artifact_root, "--apply")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual([entries[name]["reason"] for name in names], ["in_use", "process_unreadable", "process_unreadable"])
+            finally:
+                parent.kill()
+                self.assertEqual(self._state_after(parent, b"Z"), b"Z")
+                self.assertEqual(judge(parent.pid), (set(), None), "it is still listed and still refuses, but uses nothing")
+                parent.communicate()
+
+            threads = ("import ctypes, sys, threading\nthreading.Thread(target=sys.stdin.read).start()\n"
+                       "print('ready', flush=True)\nctypes.CDLL(None).pthread_exit(None)")
+            for label, argv in {"threads": [sys.executable, "-S", "-c", threads], "one": ["sh", "-c", "echo ready; read _"]}.items():
+                process = subprocess.Popen([*argv, "sh", str(closed)], cwd=releases / inside, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                try:
+                    self.assertEqual(process.stdout.readline(), b"ready\n")
+                    if label == "threads":  # Its first thread has ended, and only that one answers for it.
+                        self.assertEqual(self._state_after(process, b"Z"), b"Z")
+                        self.assertIsNotNone(judge(process.pid)[1])
+                    else:
+                        self.assertEqual(judge(process.pid), ({inside}, None))
+                finally:
+                    process.kill()
+                    self.assertEqual(self._state_after(process, b"Z", threads=1), b"Z")
+                    self.assertEqual(judge(process.pid), (set(), None), label)
+                    process.communicate()
+
+    def _state_after(self, process: subprocess.Popen, state: bytes, threads: int | None = None) -> bytes:
+        """The state of a process nobody has waited for, once it is the one expected."""
+        for _ in range(200):
+            fields = LIFECYCLE.stat_fields(Path("/proc") / str(process.pid))
+            if fields[0] == state and threads in (None, int(fields[17])):
+                break
+            time.sleep(0.05)
+        return fields[0]
 
     def test_one_release_that_cannot_be_removed_does_not_stop_the_rest(self) -> None:
         """Git's messages quote paths and hooks, so they need not be valid text."""

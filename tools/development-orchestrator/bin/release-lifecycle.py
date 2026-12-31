@@ -87,15 +87,20 @@ def registered_worktrees(repo_root: Path) -> dict[Path, bool]:
     return worktrees
 
 
+def stat_fields(process: Path) -> list[bytes]:
+    """The fields of a process's status, from its state on."""
+    # The command name may hold spaces and brackets, so count from its end. The
+    # kernel cuts it at 15 bytes, which can be the middle of a character.
+    return (process / "stat").read_bytes().rpartition(b")")[2].split()
+
+
 def loaded_since(process: Path) -> float:
     """The earliest a process can have loaded the program it runs, as a wall-clock timestamp.
 
     Only a lower limit: a process keeps the time it was born when it turns into
     another program, so it may be older than the release it runs from.
     """
-    # The command name may hold spaces and brackets, so count from its end. The
-    # kernel cuts it at 15 bytes, which can be the middle of a character.
-    fields = (process / "stat").read_bytes().rpartition(b")")[2].split()
+    fields = stat_fields(process)
     if int(fields[6]) & 0x40:  # PF_FORKNOEXEC: it still runs what its parent had loaded, whenever that was.
         return 0.0
     return time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) + int(fields[19]) / os.sysconf("SC_CLK_TCK")
@@ -113,9 +118,9 @@ SHORT_OPTION = re.compile(rb"-\w")  # Its value may follow it directly.
 # quotes one: `PATH=/one:/two` below the first line is part of a prompt.
 LIST_MARKS, QUOTED_LIST = re.compile(rb"[:,]"), re.compile(rb"\s*-*[\w.-]+=")
 
-# Reading that fails like this has found nothing, or nothing that is ours: the
-# process has exited, the path leads nowhere, it belongs to another user.
-NOTHING = {errno.ENOENT, errno.ENOTDIR, errno.ESRCH, errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENAMETOOLONG}
+# Reading that fails like this has found nothing: the process has exited, or the
+# path leads nowhere. Being refused is no such answer: it may well lead somewhere.
+NOTHING = {errno.ENOENT, errno.ENOTDIR, errno.ESRCH, errno.ELOOP, errno.ENAMETOOLONG}
 
 
 def look(read: Callable, *args):
@@ -132,6 +137,54 @@ def look(read: Callable, *args):
                 return None
             if exc.errno == errno.EINVAL or not tries_left:  # EINVAL: it is not a link.
                 raise
+
+
+def look_along(read: Callable, path: bytes):
+    """What reading a path that a process names gives, or None if it leads nowhere.
+
+    A folder of another user that is closed to us is closed to our processes too.
+    One of our own may have been open when the process went through it.
+    """
+    try:
+        return look(read, path)
+    except PermissionError:
+        folder = os.path.dirname(path)
+        while not os.path.exists(folder):  # Closed above it.
+            folder = os.path.dirname(folder)
+        if os.stat(folder).st_uid == os.geteuid():
+            raise
+        return None
+
+
+def refuses(process: Path) -> bool:
+    """Whether a process shows us its command line and nothing else.
+
+    The kernel decides once for its variables, its memory and all its links, so
+    another user's process or a login session refuses every one of them. If one
+    can be read, we may look, and any other that is refused is a failed read.
+    """
+    for read, name in ((os.readlink, "cwd"), (os.readlink, "exe"), (Path.read_bytes, "environ")):
+        try:
+            look(read, process / name)
+            return False
+        except PermissionError:
+            pass
+    return True
+
+
+def has_exited(process: Path) -> bool:
+    """Whether a process uses nothing any more. One that nobody has waited for yet still refuses some reads."""
+    try:
+        fields = look(stat_fields, process)
+        return not fields or bool(int(fields[6]) & 0x4) and int(fields[17]) < 2  # PF_EXITING, and no other thread.
+    except OSError:
+        return False
+
+
+def started_by_ours(process: Path) -> bool:
+    """Whether the parent of a process lets us look: that of a login session, a service or a container does not."""
+    parent = (look(stat_fields, process) or [b"", b"0"])[1].decode()
+    return parent != "0" and not refuses(Path("/proc") / parent)
 
 
 @functools.lru_cache(maxsize=None)
@@ -168,7 +221,7 @@ def names_followed(text: bytes, here: bytes, releases_dir: bytes, links: dict[by
         folder, at = at, os.path.join(at, part)
         if at not in links:
             try:
-                links[at] = look(os.readlink, at) or b""  # Empty when it is not there.
+                links[at] = look_along(os.readlink, at) or b""  # Empty when it is not there.
             except OSError as exc:
                 if exc.errno != errno.EINVAL:
                     raise
@@ -189,14 +242,20 @@ def names_followed(text: bytes, here: bytes, releases_dir: bytes, links: dict[by
     return names
 
 
-def paths_in_lines(text: bytes, starts: set[int], here: bytes, variable: bool) -> tuple[set[int], set[bytes]]:
+def paths_in_lines(text: bytes, starts: set[int], here: bytes | None, variable: bool) -> tuple[set[int], set[bytes]]:
     """Where paths start in an argument or a variable of many lines, and those that are entries in a list.
 
     A worker's prompt is one argument of many lines, and what it quotes is not a
     use. A path whose own name has a line break is there under that name. In a
     list of paths the break is in one entry, and the others are paths as usual,
-    whatever that one looks like: nothing else tells a list from a prompt.
+    whatever that one looks like. Only a line that begins like a variable may be
+    a prompt that quotes one, unless the text begins with a path that is there,
+    or holds a name with a line break that is: then it is a list to its end.
     """
+    def there(start: int, end: int) -> bool:
+        path = text[start:end]
+        return (path.startswith(b"/") or here is not None) and look_along(os.lstat, os.path.join(here or b"/", path)) is not None
+
     found, listed = set(), set()
     for start in starts:
         line = text.find(b"\n", start, start + 4096)
@@ -204,31 +263,33 @@ def paths_in_lines(text: bytes, starts: set[int], here: bytes, variable: bool) -
             continue
         end = re.compile(rb"[^/]{,256}").match(text, line).end()  # No name is longer.
         ends = [end, *(mark.start() for mark in MARKS.finditer(text, line, end))]
-        if any(look(os.lstat, os.path.join(here, text[start:end])) for end in ends):
+        if any(there(start, end) for end in ends):
             found.add(start)
-    at, quoted = 0, None
+    at, quoted, is_list = 0, None, variable or bool(found)
     for entry in LIST_MARKS.split(text):
         if b"\n" in entry:
-            quoted = None if variable else QUOTED_LIST.match(entry, entry.rindex(b"\n") + 1)
+            quoted = None if is_list else QUOTED_LIST.match(entry, entry.rindex(b"\n") + 1)
         elif not quoted:
             values = {at, *(at + mark.end() for mark in re.finditer(b"=", entry))}
             if at == 0 and SHORT_OPTION.match(text):
                 values.add(2)
+            is_list |= at == 0 and any(there(value, len(entry)) for value in values)
             found |= values
             listed |= {entry, *(entry[value - at:] for value in values)}
         at += len(entry) + 1
     return found, listed
 
 
-def names_used(arguments: bytes, variables: bytes, cwd: Path, releases_dir: Path, known: set[bytes], links: dict[bytes, bytes | None]) -> set[bytes]:
+def names_used(arguments: bytes, variables: bytes, cwd: Path | None, releases_dir: Path, known: set[bytes], links: dict[bytes, bytes | None]) -> set[bytes]:
     """The known names in the releases directory that arguments or variables lead to.
 
     A relative path is read from the process's working directory. When it leads
-    nowhere the process has moved since, or its directory cannot be read, so it
+    nowhere the process has moved since, or its directory is not known, so it
     counts if it is spelled like the end of the path to that name.
     """
-    here = os.fsencode(look(os.readlink, cwd) or cwd)
-    folder = os.fsencode(releases_dir)
+    here = cwd and look(os.readlink, cwd)
+    here = os.fsencode(here) if here else None
+    target = os.fsencode(releases_dir)
     used: set[bytes] = set()
     words, before = arguments.split(b"\0"), b""
     for number, word in enumerate([*words, *variables.split(b"\0")]):
@@ -244,18 +305,21 @@ def names_used(arguments: bytes, variables: bytes, cwd: Path, releases_dir: Path
             if b"\n" in text and not program:
                 starts, paths = paths_in_lines(text, starts, here, number >= len(words))
             for start in starts:
-                begins = entries(b"/" if text.startswith(b"/", start) else here, head)
+                folder = b"/" if text.startswith(b"/", start) else here
+                if folder is None:
+                    continue
+                begins = entries(folder, head)
                 if begins is not None and head.match(text, start)[1] not in begins:
                     continue
-                used |= known & names_followed(text[start:start + 4096], here, folder, links, marks)
+                used |= known & names_followed(text[start:start + 4096], folder, target, links, marks)
             for path in paths:
                 if path.startswith(b"/") or b"/" not in path:
                     continue
                 parts = os.path.normpath(path).split(b"/")
                 for index, part in enumerate(parts):
-                    if part not in known or os.path.lexists(os.path.join(here, *parts[:index + 1])):
+                    if part not in known or here is not None and os.path.lexists(os.path.join(here, *parts[:index + 1])):
                         continue
-                    if folder.endswith(b"".join(b"/" + parent for parent in parts[:index] if parent != b"..")):
+                    if target.endswith(b"".join(b"/" + parent for parent in parts[:index] if parent != b"..")):
                         used.add(part)
     return used
 
@@ -290,12 +354,19 @@ def releases_in_use(releases_dir: Path, releases: Iterable[Path], manifest: dict
         if not process.name.isdigit() or int(process.name) == os.getpid():
             continue
         try:
-            seen = [look((process / name).read_bytes) or b"" for name in ("cmdline", "environ", "maps")]
-            names = names_used(*seen[:2], process / "cwd", releases_dir, known, followed)
-            links = [process / "cwd", process / "exe", *(look(lambda: list((process / "fd").iterdir())) or ())]
+            # Of one that refuses, only the command line can be judged. Most are
+            # the system's own and always there, so they must not end every pass;
+            # but one of our programs may have handed it a release.
+            shut = refuses(process)
+            seen = [look((process / name).read_bytes) or b"" for name in (("cmdline",) if shut else ("cmdline", "environ", "maps"))]
+            names = names_used(seen[0], b"" if shut else seen[1], None if shut else process / "cwd", releases_dir, known, followed)
+            links = [] if shut else [process / "cwd", process / "exe", *(look(lambda: list((process / "fd").iterdir())) or ())]
             seen.extend(os.fsencode(look(os.readlink, link) or b"") for link in links)
+            if shut and started_by_ours(process) and not has_exited(process):
+                unread = unread or f"what process {process.name} uses could not be read: it refuses, and its parent does not"
         except OSError as exc:
-            unread = unread or f"what process {process.name} uses could not be read: {exc}"
+            if not has_exited(process):
+                unread = unread or f"what process {process.name} uses could not be read: {exc}"
             continue
         text = b"\0".join(seen)
         used.update(name for name, pattern in patterns.items() if os.fsencode(name) in names or pattern.search(text))
