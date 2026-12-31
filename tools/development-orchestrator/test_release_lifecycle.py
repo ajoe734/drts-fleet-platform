@@ -1,4 +1,7 @@
+import contextlib
+import errno
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -16,11 +19,42 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools" / "development-orchestrator" / "bin" / "release-lifecycle.py"
+_spec = importlib.util.spec_from_file_location("release_lifecycle", SCRIPT)
+LIFECYCLE = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(LIFECYCLE)
 
 
 def release_name(name: str) -> str:
     """Retention looks for names host-wide, and other runs of this suite share the host."""
     return f"orchestrator-{name}-{os.getpid()}"
+
+
+def showing(*processes: Path):
+    """Let retention see only these: a command anyone runs on the host may quote `releases/active`."""
+    real = Path.iterdir
+    return mock.patch.object(Path, "iterdir", lambda path: iter(processes) if path == Path("/proc") else real(path))
+
+
+def children() -> list[Path]:
+    found = []
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            if int(stat.read_bytes().rpartition(b")")[2].split()[1]) == os.getpid():
+                found.append(stat.parent)
+        except OSError:
+            pass
+    return found
+
+
+def prune(repo: Path, artifact_root: Path, *options: str) -> tuple[subprocess.CompletedProcess, dict[str, dict]]:
+    """The command itself, run here so that `showing` applies."""
+    argv = [str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root), "--keep", "1", *options, "prune"]
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(sys, "argv", argv), showing(*children()), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = LIFECYCLE.main()
+    result = subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
+    return result, {item["release"]: item for item in json.loads(result.stdout)["releases"]}
 
 
 class ReleaseLifecycleTests(unittest.TestCase):
@@ -95,9 +129,9 @@ class ReleaseLifecycleTests(unittest.TestCase):
             old_timestamp = release.stat().st_mtime - 2 * 86400
             os.utime(release, (old_timestamp, old_timestamp))
             subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root), "activate", "--skip-verify", release_name("new")], check=True)
-            result = subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root), "--keep", "1", "prune"], capture_output=True, text=True, check=False)
+            result, entries = prune(repo, artifact_root)
             self.assertEqual(result.returncode, 0, result.stderr)
-            entry = next(item for item in json.loads(result.stdout)["releases"] if item["release"] == release_name("old"))
+            entry = entries[release_name("old")]
             self.assertTrue(entry["eligible"])
             self.assertEqual(entry["cleanup_action"], "git_worktree_remove")
 
@@ -124,11 +158,6 @@ class ReleaseLifecycleTests(unittest.TestCase):
         self.assertEqual(activated.returncode, 0, activated.stderr)
         return repo, artifact_root
 
-    def _prune(self, repo: Path, artifact_root: Path, *options: str) -> tuple[subprocess.CompletedProcess, dict[str, dict]]:
-        result = subprocess.run([str(SCRIPT), "--repo-root", str(repo), "--artifact-root", str(artifact_root),
-                                 "--keep", "1", *options, "--apply", "prune"], capture_output=True, text=True, check=False)
-        return result, {item["release"]: item for item in json.loads(result.stdout)["releases"]}
-
     def test_prune_keeps_every_locked_release_and_still_removes_the_rest(self) -> None:
         """`git worktree remove` refuses a locked tree.
 
@@ -138,7 +167,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             locks = {release_name("a"): "Reviewed tooling release", release_name("b"): "", release_name("c"): "keep"}
             repo, artifact_root = self._repo_with_old_releases(tmpdir, {**locks, release_name("old"): None})
-            result, entries = self._prune(repo, artifact_root)
+            result, entries = prune(repo, artifact_root, "--apply")
 
             self.assertEqual(result.returncode, 0, result.stderr)
             for name in locks:
@@ -158,7 +187,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
             served = artifact_root / "releases" / release_name("served")
             process = subprocess.Popen(["sleep", "60"], cwd=served)
             try:
-                result, entries = self._prune(repo, artifact_root)
+                result, entries = prune(repo, artifact_root, "--apply")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(entries[release_name("served")]["reason"], "in_use")
                 self.assertTrue(served.is_dir())
@@ -166,18 +195,28 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 process.kill()
                 process.wait()
 
-            _, entries = self._prune(repo, artifact_root)
+            _, entries = prune(repo, artifact_root, "--apply")
             self.assertTrue(entries[release_name("served")]["removed"])
 
     def test_prune_keeps_what_a_process_started_through_the_pointer_may_use(self) -> None:
-        """Both services name only `releases/active`, which has moved on since."""
+        """Both services name only `releases/active`, which has moved on since.
+
+        They come up through scripts that end in `exec`, so the pid tells when
+        the script began and not which release was there when the service did.
+        """
         with tempfile.TemporaryDirectory() as tmpdir:
-            repo, artifact_root = self._repo_with_old_releases(tmpdir, {release_name("old"): None})
-            releases = artifact_root / "releases"
-            process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)",
-                                        str(releases / "active" / "service.py")], cwd="/")
+            service = Path(tmpdir) / "repo" / ".artifacts" / "releases" / "active" / "service.py"
+            process = subprocess.Popen(
+                ["sh", "-c", 'echo ready; read _; exec "$@"', "sh", sys.executable, "-c",
+                 "import sys; print('up', flush=True); sys.stdin.read()", str(service)],
+                cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             try:
-                time.sleep(0.1)
+                process.stdout.readline()
+                repo, artifact_root = self._repo_with_old_releases(tmpdir, {release_name("old"): None})
+                releases = artifact_root / "releases"
+                process.stdin.write(b"\n")
+                process.stdin.flush()
+                self.assertEqual(process.stdout.readline(), b"up\n")
                 for name in (release_name("later"), release_name("new")):
                     subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--detach",
                                     str(releases / name), "HEAD"], check=True)
@@ -188,18 +227,15 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 manifest = artifact_root / "orchestrator-release.json"
                 state = json.loads(manifest.read_text(encoding="utf-8"))
                 manifest.write_text(json.dumps({**state, "previous": []}), encoding="utf-8")
-                _, entries = self._prune(repo, artifact_root, "--min-age-hours", "0")
-
-                self.assertEqual(entries[release_name("live")]["reason"], "in_use")
-                self.assertEqual(entries[release_name("old")]["reason"], "in_use")
-                self.assertTrue(entries[release_name("later")]["removed"], "created after the process started")
+                unused = [release_name("live"), release_name("old"), release_name("later")]
+                _, entries = prune(repo, artifact_root, "--min-age-hours", "0", "--apply")
+                self.assertEqual([entries[name]["reason"] for name in unused], ["in_use"] * 3)
             finally:
                 process.kill()
-                process.wait()
+                process.communicate()
 
-            _, entries = self._prune(repo, artifact_root, "--min-age-hours", "0")
-            self.assertTrue(entries[release_name("live")]["removed"])
-            self.assertTrue(entries[release_name("old")]["removed"])
+            _, entries = prune(repo, artifact_root, "--min-age-hours", "0", "--apply")
+            self.assertTrue(all(entries[name]["removed"] for name in unused))
 
     def test_every_way_to_start_from_a_release_counts_as_using_it(self) -> None:
         """Each of these served pages until retention took the release away.
@@ -208,11 +244,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
         to somewhere, through a link kept elsewhere, one entry in a list, in quotes
         inside a program, or a command name the kernel cut short.
         """
-        spec = importlib.util.spec_from_file_location("release_lifecycle", SCRIPT)
-        lifecycle = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(lifecycle)
         old, spare = release_name("old"), release_name("spare")
-        real_iterdir = Path.iterdir
         with tempfile.TemporaryDirectory() as tmpdir:
             repo, artifact_root = self._repo_with_old_releases(tmpdir, {old: None, spare: None})
             releases = artifact_root / "releases"
@@ -226,36 +258,39 @@ class ReleaseLifecycleTests(unittest.TestCase):
                                  "active": "../repo/.artifacts/releases/active", "again": "active",
                                  "elsewhere": repo, "loop": "loop"}.items():
                 (links / name).symlink_to(target)
+            shut = Path(tmpdir) / "shut"
+            shut.mkdir()
+            (shut / "old").symlink_to(releases / old)
+            shut.chmod(0o111)  # Its names lead on, but nobody can list them.
             odd_name = Path(tmpdir) / "python3-儀表板"  # Cut at 15 bytes, inside the last character.
             odd_name.symlink_to(shutil.which("sh"))
 
             def in_use(argument: str = "", cwd: Path = Path("/"), paths: str = "", shell: str = "sh",
-                       moved: bool = False, program: str = "") -> set[str]:
+                       moved: bool = False, program: str = "", argv: tuple[str, ...] = ()) -> set[str]:
                 process = subprocess.Popen(
-                    [shell, "-c", program + "echo ready; read _", "sh", argument],
+                    argv or [shell, "-c", program + "echo ready; read _", "sh", argument],
                     cwd=cwd, env={"PATH": os.environ["PATH"], "PYTHONPATH": paths},
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
                 shown = Path("/proc") / str(process.pid)
-
-                def only_this_one(path: Path):  # The other tests look at the whole host.
-                    return iter([shown]) if path == Path("/proc") else real_iterdir(path)
-
                 try:
-                    process.stdout.readline()
+                    said = process.stdout.readline().decode().strip()
+                    if said.isdigit():
+                        shown = shown.parent / said
                     if moved:  # One that really moved would count as a user of every other run's releases.
                         real, shown = shown, Path(tmpdir) / "moved" / shown.name
                         shown.mkdir(parents=True)
                         (shown / "cwd").symlink_to("/")
                         for name in ("cmdline", "environ", "stat"):
                             (shown / name).symlink_to(real / name)
-                    with mock.patch.object(Path, "iterdir", only_this_one):
-                        used = lifecycle.releases_in_use(releases, lifecycle.release_dirs(releases), manifest)
+                    with showing(shown):
+                        used = LIFECYCLE.releases_in_use(releases, LIFECYCLE.release_dirs(releases), manifest)
                     return used & {old, spare}
                 finally:
                     process.communicate()
 
-            either, service = {old, spare}, "tools/service.py"
+            either, service, odd = {old, spare}, "tools/service.py", f"{links}/it's a:b=c"
+            attached = "-cimport sys; print('ready', flush=True); sys.stdin.read()\n"
             manifest: dict = {}  # The last activation is later than any start.
             for label, expected, start in [
                 ("relative to the repository", either, {"argument": f".artifacts/releases/active/{service}", "cwd": repo}),
@@ -286,6 +321,15 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("a release in quotes, and has left since", {old}, {"argument": f"sys.path.insert(0, 'releases/{old}')", "cwd": artifact_root, "moved": True}),
                 ("a list of paths, in quotes", either, {"argument": "path = '/nowhere:.artifacts/releases/active'", "cwd": repo}),
                 ("in a program of many lines", either, {"program": f"# it's\n: '.artifacts/releases/active/{service}'\n", "cwd": repo}),
+                ("in a program that is part of the option", either, {"argv": (sys.executable, "-S", attached + f"'.artifacts/releases/active/{service}'"), "cwd": repo}),
+                ("an apostrophe between double quotes", {old}, {"program": f': "{odd}/{service}"\n'}),
+                ("an apostrophe between double quotes, at the end", {old}, {"argument": f'sys.path.insert(0, "{odd}")'}),
+                ("an apostrophe after a backslash", {old}, {"program": ': "' + odd.replace("'", "\\'") + '"\n'}),
+                ("without quotes, in a program", {old}, {"program": f": {links}/file; "}),
+                ("a link by its name alone, in a program", {old}, {"program": ": old; ", "cwd": links}),
+                ("in a directory that cannot be listed", {old}, {"argument": f"sys.path.insert(0, '{shut}/old')"}),
+                ("a list with commas", {old}, {"argument": f"--directories=/nowhere,{links}/old,/also"}),
+                ("the value of a short option", {old}, {"argument": f"-d{links}/old"}),
                 ("a link elsewhere", set(), {"argument": f"{links}/elsewhere/{service}"}),
                 ("a link that leads nowhere", set(), {"argument": f"{links}/loop/{service}"}),
                 ("a sentence", set(), {"argument": "note='see .artifacts/releases/active first'", "cwd": repo}),
@@ -294,18 +338,22 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("another folder, and has left since", set(), {"argument": f"jobs/active/{service}", "cwd": Path(tmpdir), "moved": True}),
                 ("the word alone", set(), {"argument": "active"}),
                 ("a prompt", set(), {"argument": f"argv=active/{service}\nplease check"}),
+                ("a prompt that begins with a list", set(), {"argument": f"- run_path('.artifacts/releases/active/{service}')\n- fails", "cwd": repo}),
                 ("a prompt with quotes", set(), {"argument": f"run_path('.artifacts/releases/active/{service}')\nfails", "cwd": repo}),
             ]:
                 with self.subTest(label):
                     self.assertEqual(in_use(**start), expected)
 
             through_pointer = {"argument": f"{releases}/active/{service}"}
-            with mock.patch.object(lifecycle, "started_at", side_effect=ValueError):
+            with mock.patch.object(LIFECYCLE, "loaded_since", side_effect=ValueError):
                 self.assertEqual(in_use(**through_pointer), either, "alive, but its start is unknown")
-            with mock.patch.object(lifecycle, "started_at", side_effect=ProcessLookupError):
+            with mock.patch.object(LIFECYCLE, "loaded_since", side_effect=ProcessLookupError):
                 self.assertEqual(in_use(**through_pointer), set(), "it has exited")
             manifest["activated_at"] = "2020-01-01T00:00:00+00:00"
             self.assertEqual(in_use(**through_pointer, shell=str(odd_name)), set(), "started after the last activation")
+            fork = "import os, sys\nchild = os.fork()\nif child: print(child, flush=True); os.wait()\nelse: sys.stdin.read()"
+            self.assertEqual(in_use(argv=(sys.executable, "-S", "-c", fork, through_pointer["argument"])), either,
+                             "a fork that never turned into another program runs what its parent had loaded")
 
     def test_a_dashboard_keeps_serving_until_it_stops(self) -> None:
         """It finds its folder once, at the start, so a removed release is a 404 for every page."""
@@ -340,7 +388,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
 
                 for name in servers:
                     self.assertEqual(page(name), b"release test\n", name)
-                _, entries = self._prune(repo, artifact_root)
+                _, entries = prune(repo, artifact_root, "--apply")
                 for name, (server, _) in servers.items():
                     self.assertEqual(entries[name]["reason"], "in_use", name)
                     self.assertIsNone(server.poll(), name)
@@ -351,7 +399,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
                     server.kill()
                     server.wait()
 
-            _, entries = self._prune(repo, artifact_root)
+            _, entries = prune(repo, artifact_root, "--apply")
             self.assertTrue(entries[linked]["removed"])
             self.assertTrue(entries[quoted]["removed"])
 
@@ -368,7 +416,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 f"exec {shutil.which('git')} \"$@\"\n", encoding="utf-8")
             shim.chmod(0o755)
             with mock.patch.dict(os.environ, {"PATH": f"{shim.parent}{os.pathsep}{os.environ['PATH']}"}):
-                result, entries = self._prune(repo, artifact_root)
+                result, entries = prune(repo, artifact_root, "--apply")
 
             self.assertEqual(result.returncode, 1)
             self.assertIn(release_name("stuck") + ": refused \\xff", result.stderr)
@@ -383,6 +431,34 @@ class ReleaseLifecycleTests(unittest.TestCase):
             self.assertEqual(results[-1]["mode"], "apply_result")
             self.assertEqual({item["release"]: item["removed"] for item in results[-1]["releases"]},
                              {release_name("first"): True, release_name("stuck"): False, release_name("old"): True})
+
+    def test_one_release_that_cannot_be_checked_does_not_stop_the_rest(self) -> None:
+        """Starting git fails for a moment when the host is out of processes."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(
+                tmpdir, {release_name("first"): None, release_name("stuck"): None, release_name("old"): None})
+            stuck, real = artifact_root / "releases" / release_name("stuck"), subprocess.run
+
+            def run(argv, *args, **options):
+                if argv[2:4] == [str(stuck), "status"]:
+                    raise BlockingIOError(errno.EAGAIN, "no more processes")
+                return real(argv, *args, **options)
+
+            with mock.patch.object(subprocess, "run", run):
+                result, entries = prune(repo, artifact_root, "--apply")
+
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(f"failed to check {stuck.name}: [Errno 11] no more processes", result.stderr)
+            self.assertEqual(entries[stuck.name]["reason"], "check_failed")
+            self.assertIn("no more processes", entries[stuck.name]["error"])
+            self.assertNotIn("removed", entries[stuck.name])
+            self.assertTrue((stuck / "README").is_file())
+            for name in (release_name("first"), release_name("old")):
+                self.assertTrue(entries[name]["removed"])
+                self.assertFalse((artifact_root / "releases" / name).exists())
+            last = json.loads((artifact_root / ".orchestrator" / "release-lifecycle.jsonl").read_text().splitlines()[-1])
+            self.assertEqual({item["release"]: item.get("removed") for item in last["releases"]},
+                             {release_name("first"): True, stuck.name: None, release_name("old"): True})
 
     def _repo_with_release(self, tmpdir: str, name: str, *, on_integration_branch: bool = True,
                            tests_pass: bool = True) -> tuple[Path, Path]:
