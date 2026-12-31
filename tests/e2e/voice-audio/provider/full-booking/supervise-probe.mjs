@@ -42,8 +42,11 @@ import {
   dev5PinnedRun38,
   dev5PinnedRun39,
   dev5PinnedRun40,
+  dev5PinnedRun41,
   dev5PinnedRuns,
   dev5PinnedTimeoutRun35,
+  dev5PinnedZeroSpendRun42,
+  dev5PinnedZeroSpendRuns,
   priorSpend as rawPriorSpend,
 } from "./prior-spend.mjs";
 
@@ -1029,6 +1032,7 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
     dev5Auth: { branch: dev5Authorized.branch, number: 41, micros },
     dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
     dev5PinnedReceiptRuns: pins,
+    dev5PinnedZeroSpend: dev5PinnedZeroSpendRuns,
   });
   const reject = (label, fn, expected) => {
     assert.throws(fn, (err) => err.message === expected, label);
@@ -1828,7 +1832,13 @@ test("all 8 gate35 ledger rejection cases + incomplete finished cases + 4 collec
             micros: 2_530_528,
           },
           dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
-          dev5PinnedReceiptRuns: dev5PinnedRuns,
+          dev5PinnedReceiptRuns: [
+            dev5PinnedRun36,
+            dev5PinnedRun37,
+            dev5PinnedRun38,
+            dev5PinnedRun39,
+            dev5PinnedRun40,
+          ],
         },
       ),
     "budget_receipt_invalid",
@@ -2754,6 +2764,8 @@ process.exit(0);
       dispatch_semantics: "reservation",
       pickup_matches_taipei: true,
       hold_status: "released",
+      hold_expires_matches_release: true,
+      hold_expires_matches_window_end: false,
       confirmation_sha256: "cf",
       proposal_sha256: "pr",
     },

@@ -567,7 +567,7 @@ test("SIP_BUDGET_SPEC pins limits, runtime bounds, protocol limits, and marks AR
       DEV5_CANCEL_CHANGE_POLICY.maxConsentConnections,
   );
   assert.equal(dev5.perCallConnections, 6);
-  assert.equal(dev5.taskMaxBudgetUsdMicros, 6_000_000);
+  assert.equal(dev5.taskMaxBudgetUsdMicros, 5_000_000);
   assert.equal(dev5.transferableToSip, false);
 
   // Explicit cross-scenario separation: DEV-4 B01 pair and DEV-5 never share limits or caps.

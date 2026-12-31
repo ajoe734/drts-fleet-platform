@@ -948,6 +948,9 @@ export function verdict(
       report.booking.dispatch_semantics === "reservation" &&
       report.booking.pickup_matches_taipei === true &&
       report.booking.hold_status === (needsOffer ? "released" : "requested") &&
+      (needsOffer
+        ? report.booking.hold_expires_matches_release === true
+        : report.booking.hold_expires_matches_window_end === true) &&
       report.decision.source_count === 1 &&
       report.booking.confirmation_sha256 ===
         report.playback.confirmation_sha256 &&
@@ -975,6 +978,9 @@ export function verdict(
       report.change.order_version === report.change.previous_version + 1 &&
       report.change.pickup_matches_taipei === true &&
       report.change.hold_status === expectedHold &&
+      (dispatchExpectation === "immediate_offer"
+        ? report.change.hold_expires_matches_release === true
+        : report.change.hold_expires_matches_window_end === true) &&
       report.change.assignment_matches_order === true &&
       report.change.task_matches_order === true &&
       report.decision.source_count === 1 &&

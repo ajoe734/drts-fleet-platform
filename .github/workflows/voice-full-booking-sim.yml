@@ -21,8 +21,79 @@ env:
   CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
 
 jobs:
-  isolated-call:
+  gate:
     if: github.event.pull_request.head.repo.full_name == github.repository && endsWith(github.head_ref, '/voice-e2e-live-provider-001-dev-5')
+    name: Check paid-run authorization and cumulative budget (read-only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run_paid: ${{ steps.gate.outputs.run_paid }}
+      prior_micros: ${{ steps.gate.outputs.prior_micros }}
+      gate_outcome: ${{ steps.gate.outputs.gate_outcome }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Determine whether this push changes more than the README
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_ACTION: ${{ github.event.action }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          node --input-type=module -e '
+            import { appendFileSync } from "node:fs";
+            const { checkChangeScope } = await import("./"+process.env.FOLDER+"/change-scope.mjs");
+            const needsRun = checkChangeScope(process.env);
+            appendFileSync(process.env.GITHUB_OUTPUT, "needs_run=" + needsRun + "\n");
+          '
+      - name: Check immutable head, run authorization and cumulative budget (read-only)
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS_RUN: ${{ steps.scope.outputs.needs_run }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          node --input-type=module -e '
+            import { appendFileSync } from "node:fs";
+            const { evaluatePaidGate } = await import("./"+process.env.FOLDER+"/prior-spend.mjs");
+            const known = new Set([
+              "budget_exhausted",
+              "budget_run_unauthorized",
+              "budget_spend_mismatch",
+              "taipei_midnight_window_too_close",
+            ]);
+            try {
+              const result = evaluatePaidGate(process.env);
+              appendFileSync(process.env.GITHUB_OUTPUT, "run_paid=" + result.allowPaid + "\n");
+              appendFileSync(process.env.GITHUB_OUTPUT, "gate_outcome=" + result.outcome + "\n");
+              if (result.allowPaid) {
+                appendFileSync(process.env.GITHUB_OUTPUT, "prior_micros=" + result.priorMicros + "\n");
+              } else {
+                console.log(result.message);
+                if (process.env.GITHUB_STEP_SUMMARY) {
+                  appendFileSync(process.env.GITHUB_STEP_SUMMARY, "未撥打、未花費（" + result.outcome + "）\n");
+                }
+              }
+            } catch (error) {
+              console.error(known.has(error.message) ? error.message : "budget_unverified");
+              process.exitCode = 1;
+            }
+          '
+
+  isolated-call:
+    needs: gate
+    if: needs.gate.result == 'success' && needs.gate.outputs.run_paid == 'true' && github.event.pull_request.head.repo.full_name == github.repository && endsWith(github.head_ref, '/voice-e2e-live-provider-001-dev-5')
     name: B02, B03 and C01+B04 (ARI loopback, Vertex and private PostGIS)
     runs-on: ubuntu-24.04
     environment: dev
@@ -46,25 +117,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Determine whether this push changes more than the README
-        id: scope
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_EVENT_ACTION: ${{ github.event.action }}
-          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          node --input-type=module -e '
-            import { appendFileSync } from "node:fs";
-            const { checkChangeScope } = await import("./"+process.env.FOLDER+"/change-scope.mjs");
-            const needsRun = checkChangeScope(process.env);
-            appendFileSync(process.env.GITHUB_OUTPUT, "needs_run=" + needsRun + "\n");
-          '
-      - name: Check immutable head, approved target and cumulative budget before authentication
-        id: budget
-        if: steps.scope.outputs.needs_run == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Verify immutable head, approved target and gate outputs before authentication
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
@@ -73,41 +126,19 @@ jobs:
           test "$REGISTRY_PROJECT" = "$PROJECT"
           test "$REGISTRY_REGION" = "$REGION"
           test "$REPOSITORY" = drts
-          node --input-type=module -e '
-            import { appendFileSync } from "node:fs";
-            const { checkHistory } = await import("./"+process.env.FOLDER+"/prior-spend.mjs");
-            const { assertTaipeiMidnightMargin } = await import("./"+process.env.FOLDER+"/policy.mjs");
-            const known = new Set([
-              "budget_exhausted",
-              "budget_run_unauthorized",
-              "budget_spend_mismatch",
-              "taipei_midnight_window_too_close",
-            ]);
-            try {
-              const spent = checkHistory(process.env);
-              assertTaipeiMidnightMargin();
-              appendFileSync(process.env.GITHUB_OUTPUT, "prior_micros=" + spent + "\n");
-            } catch (error) {
-              console.error(known.has(error.message) ? error.message : "budget_unverified");
-              process.exitCode = 1;
-            }
-          '
+          test "${{ needs.gate.outputs.run_paid }}" = "true"
+          [[ "${{ needs.gate.outputs.prior_micros }}" =~ ^(0|[1-9][0-9]*)$ ]]
       - uses: docker/setup-buildx-action@v3
-        if: steps.scope.outputs.needs_run == 'true'
       - uses: google-github-actions/auth@v2
-        if: steps.scope.outputs.needs_run == 'true'
         with:
           workload_identity_provider: ${{ secrets.DEV_WIF_PROVIDER }}
           service_account: ${{ secrets.DEV_WIF_SERVICE_ACCOUNT }}
           project_id: ${{ env.PROJECT }}
       - uses: google-github-actions/setup-gcloud@v2
-        if: steps.scope.outputs.needs_run == 'true'
       - name: Configure dev artifact registry
-        if: steps.scope.outputs.needs_run == 'true'
         run: gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
       - uses: docker/build-push-action@v5
         id: image
-        if: steps.scope.outputs.needs_run == 'true'
         with:
           context: .
           file: tests/e2e/voice-audio/provider/full-booking/Containerfile
@@ -120,9 +151,8 @@ jobs:
       # A job that is cut off loses its receipt, the proof of what was spent.
       - name: Create a private one-task job from the image digest
         id: create
-        if: steps.scope.outputs.needs_run == 'true'
         env:
-          PRIOR_MICROS: ${{ steps.budget.outputs.prior_micros }}
+          PRIOR_MICROS: ${{ needs.gate.outputs.prior_micros }}
           DIGEST: ${{ steps.image.outputs.digest }}
           RUNTIME_SA: ${{ vars.DEV_GCP_RUNTIME_SERVICE_ACCOUNT }}
         run: |
@@ -136,7 +166,6 @@ jobs:
             --set-env-vars "PROJECT=$PROJECT,REGION=$REGION,RUNTIME_SA=$RUNTIME_SA,CANDIDATE_SHA=$CANDIDATE_SHA,RUN_ID=$GITHUB_RUN_ID,RUN_NUMBER=$GITHUB_RUN_NUMBER,RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT,PRIOR_MICROS=$PRIOR_MICROS"
       - name: Run scheduled booking, change and cancellation calls without retry
         id: execute
-        if: steps.scope.outputs.needs_run == 'true'
         run: gcloud run jobs execute "$JOB" --project "$PROJECT" --region "$REGION" --wait --quiet
       - name: Collect only the structured receipt, including on failure
         if: always() && steps.create.outcome == 'success'

@@ -51,14 +51,18 @@ import {
   DEV4_POLICY,
   DEV4_TASK_MAX_BUDGET_USD,
   DEV5_POLICY,
+  MAX_CONFIRMATION_PCM16_BYTES,
   MIN_TAIPEI_MIDNIGHT_MARGIN_MS,
   SCHEDULED_DISPATCH_EXPECTATIONS,
   SCENARIO_POLICIES,
   TASK_MAX_BUDGET_USD,
+  WORKER_PLAYBACK_STATES,
+  branchPlaybackStates,
   profile,
   phrases,
   assertTaipeiMidnightMargin,
   authorizeBudget,
+  authorizeCallBudget,
   callCost,
   callLimitMicros,
   callerVoices,
@@ -101,8 +105,13 @@ import {
   dev5PinnedRun38,
   dev5PinnedRun39,
   dev5PinnedRun40,
+  dev5PinnedRun41,
   dev5PinnedRuns,
   dev5PinnedTimeoutRun35,
+  dev5PinnedZeroSpendRun42,
+  dev5PinnedZeroSpendRuns,
+  evaluatePaidGate,
+  hasNoSpendEvidence,
   priorSpend as priceHistory,
 } from "./prior-spend.mjs";
 import { heardText, scriptsFrom } from "./walkthrough/receipt-script.mjs";
@@ -827,11 +836,26 @@ test("all DEV-5 calls fit the authorized duration and existing budget gate", () 
   assert.equal(maxCallMs, 355_000);
   assert.ok(maxCallMs < 6 * 60_000);
   assert.deepEqual(cases, ["B02", "B03", "C01-B04"]);
-  assert.equal(TASK_MAX_BUDGET_USD, 6.0);
+  assert.equal(TASK_MAX_BUDGET_USD, 5.0);
+  // DEV-5 per-call reservation: spent + 750_000 <= 4_500_000 (max prior 3_750_000).
   assert.equal(authorizeBudget(35, 1, 0), 0);
-  assert.equal(authorizeBudget(35, 1, 3_250_000), 3_250_000);
+  assert.equal(authorizeBudget(35, 1, 3_750_000), 3_750_000);
   assert.throws(() => authorizeBudget(35, 2, 0), /budget_exhausted/);
-  assert.throws(() => authorizeBudget(35, 1, 3_250_001), /budget_exhausted/);
+  assert.throws(() => authorizeBudget(35, 1, 3_750_001), /budget_exhausted/);
+  // Per-call gate stops Call 2 or Call 3 before dialing when adding 750_000 exceeds 4_500_000.
+  assert.equal(authorizeCallBudget(3_600_000), 3_600_000);
+  assert.throws(
+    () => authorizeCallBudget(3_600_000 + 200_000),
+    /budget_exhausted/,
+  );
+  assert.equal(authorizeCallBudget(3_400_000), 3_400_000);
+  assert.equal(authorizeCallBudget(3_400_000 + 200_000), 3_600_000);
+  assert.throws(
+    () => authorizeCallBudget(3_400_000 + 400_000),
+    /budget_exhausted/,
+  );
+  assert.throws(() => authorizeCallBudget(-1), /budget_exhausted/);
+  assert.throws(() => authorizeCallBudget("01"), /budget_exhausted/);
   assert.equal(
     authorizeBudget(19, 1, 2_510_598, {
       maxBudgetUsd: DEV4_TASK_MAX_BUDGET_USD,
@@ -2612,11 +2636,14 @@ test("each voice says its own sentences, and answers are checked as the worker c
     sentences.map(([voice, branch]) => [
       phrases[branch],
       callerVoices[voice],
-      decisiveAnswers.includes(branch),
-      ["confirm", "reject", "affirm"].includes(branch) ? 1 : 0.8,
+      branchPlaybackStates[branch].includes(
+        WORKER_PLAYBACK_STATES.AWAITING_ANSWER,
+      ),
+      decisiveAnswers.includes(branch) ? 1 : 0.8,
     ]),
   );
   let cut = 0;
+  let heardIdx = 0;
   for (const [i, [voice, branch]] of sentences.entries()) {
     const { frames, sentSha256 } = clips[voice].get(branch);
     // The padded PCMU frames that go on the wire, and no others.
@@ -2625,22 +2652,26 @@ test("each voice says its own sentences, and answers are checked as the worker c
       wire,
       Buffer.concat([Buffer.alloc(321, 10 + i), Buffer.alloc(159, 255)]),
     );
-    const { pcm, rate } = heard[i];
-    if (caller.asked[i][2]) {
+    const states = branchPlaybackStates[branch];
+    if (states.includes(WORKER_PLAYBACK_STATES.AWAITING_ANSWER)) {
       assert.deepEqual(caller.cuts[cut++], [wire, phrases[branch]]);
       const sent = Buffer.from("cut " + cut);
+      const { pcm, rate } = heard[heardIdx++];
       assert.deepEqual([Buffer.from(pcm, "base64"), rate], [sent, 16000]);
       const digest = createHash("sha256").update(sent).digest("hex");
       assert.equal(sentSha256, digest);
     } else {
+      assert.equal(sentSha256, null);
+    }
+    if (states.includes(WORKER_PLAYBACK_STATES.MAIN_DIALOGUE)) {
+      const { pcm, rate } = heard[heardIdx++];
       assert.deepEqual(
         [Buffer.from(pcm, "base64"), rate],
         [Buffer.from(ulawToPcm16Le(wire)), 8000],
       );
-      assert.equal(sentSha256, null);
     }
   }
-  assert.equal(heard.length, sentences.length);
+  assert.equal(heard.length, heardIdx);
   const { caller: receipt } = JSON.parse(formatSafeStructuredLog(summary));
   assert.deepEqual(Object.keys(receipt).sort(), [
     "model_sha256",
@@ -7204,6 +7235,8 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       dispatch_semantics: "reservation",
       pickup_matches_taipei: true,
       hold_status: "released",
+      hold_expires_matches_release: true,
+      hold_expires_matches_window_end: false,
       confirmation_sha256: "cf",
       proposal_sha256: "pr",
     },
@@ -7217,6 +7250,26 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
     },
   };
   assert.equal(verdict(b02, { dispatchExpectation: "immediate_offer" }), true);
+  assert.equal(
+    verdict(
+      {
+        ...b02,
+        booking: { ...b02.booking, hold_expires_matches_release: false },
+      },
+      { dispatchExpectation: "immediate_offer" },
+    ),
+    false,
+  );
+  assert.equal(
+    verdict(
+      {
+        ...b02,
+        booking: { ...b02.booking, hold_expires_matches_release: undefined },
+      },
+      { dispatchExpectation: "immediate_offer" },
+    ),
+    false,
+  );
   assert.equal(verdict({ ...b02, unauthorized_mutation: true }), false);
   assert.equal(verdict({ ...b02, dispatch_state_changed: true }), false);
   assert.equal(
@@ -7245,7 +7298,12 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       receipts: 1,
       consumed: 1,
     },
-    booking: { ...b02.booking, hold_status: "requested" },
+    booking: {
+      ...b02.booking,
+      hold_status: "requested",
+      hold_expires_matches_release: false,
+      hold_expires_matches_window_end: true,
+    },
     driver_acceptance: undefined,
   };
   assert.equal(
@@ -7272,6 +7330,8 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
       order_version: 4,
       pickup_matches_taipei: true,
       hold_status: "released",
+      hold_expires_matches_release: true,
+      hold_expires_matches_window_end: false,
       assignment_matches_order: true,
       task_matches_order: true,
       confirmation_sha256: "cf",
@@ -7279,6 +7339,20 @@ test("DEV-5 verdict checks cross-call OTP tools, preview snapshot, unauthorized_
     },
   };
   assert.equal(verdict(b03), true);
+  assert.equal(
+    verdict({
+      ...b03,
+      change: { ...b03.change, hold_expires_matches_release: false },
+    }),
+    false,
+  );
+  assert.equal(
+    verdict({
+      ...b03,
+      change: { ...b03.change, hold_expires_matches_release: undefined },
+    }),
+    false,
+  );
   assert.equal(
     verdict({ ...b03, change: { ...b03.change, hold_status: "requested" } }),
     false,
@@ -7489,7 +7563,7 @@ test("collect.py and workflow YAML enforce DEV-5 branch, scenario list, and unau
   );
 });
 
-test("DEV-5 workflow runs paid gate and Taipei midnight guard before cloud authentication", () => {
+test("DEV-5 workflow splits read-only gate job from paid job and keeps Require a full booking run inside paid job", () => {
   const workflow = readFileSync(
     new URL(
       "../../../../../.github/workflows/voice-full-booking-sim.yml",
@@ -7497,19 +7571,155 @@ test("DEV-5 workflow runs paid gate and Taipei midnight guard before cloud authe
     ),
     "utf8",
   );
-  const checkHistoryIdx = workflow.indexOf("checkHistory(process.env)");
-  const midnightIdx = workflow.indexOf("assertTaipeiMidnightMargin()");
-  const authIdx = workflow.indexOf("google-github-actions/auth@v2");
-  const buildIdx = workflow.indexOf("docker/build-push-action@v5");
+  const gateIdx = workflow.indexOf("  gate:");
+  const paidIdx = workflow.indexOf("  isolated-call:");
+  assert.ok(gateIdx > 0 && paidIdx > gateIdx);
+  const gateJob = workflow.slice(gateIdx, paidIdx);
+  const paidJob = workflow.slice(paidIdx);
+
+  // Read-only gate job must never authenticate to cloud or hold id-token: write.
+  assert.match(gateJob, /contents:\s*read/);
+  assert.match(gateJob, /actions:\s*read/);
+  assert.doesNotMatch(gateJob, /id-token:\s*write/);
+  assert.doesNotMatch(gateJob, /environment:\s*dev/);
+  assert.doesNotMatch(gateJob, /google-github-actions\/auth@v2/);
+  assert.match(gateJob, /evaluatePaidGate\(process\.env\)/);
+  assert.match(gateJob, /未撥打、未花費/);
+  assert.match(gateJob, /budget_run_unauthorized/);
+  assert.match(gateJob, /budget_spend_mismatch/);
+  assert.match(gateJob, /taipei_midnight_window_too_close/);
+  assert.doesNotMatch(gateJob, /Require a full booking run/);
+
+  // Paid job requires gate success + run_paid == 'true' before auth and keeps final check.
+  assert.match(paidJob, /needs:\s*gate/);
+  assert.match(paidJob, /needs\.gate\.result == 'success'/);
+  assert.match(paidJob, /needs\.gate\.outputs\.run_paid == 'true'/);
+  assert.match(paidJob, /id-token:\s*write/);
+  const verifyIdx = paidJob.indexOf("Verify immutable head");
+  const authIdx = paidJob.indexOf("google-github-actions/auth@v2");
+  const buildIdx = paidJob.indexOf("docker/build-push-action@v5");
+  const reqIdx = paidJob.indexOf("Require a full booking run");
   assert.ok(
-    checkHistoryIdx > 0 && midnightIdx > 0 && authIdx > 0 && buildIdx > 0,
+    verifyIdx > 0 &&
+      authIdx > verifyIdx &&
+      buildIdx > authIdx &&
+      reqIdx > buildIdx,
   );
-  assert.ok(checkHistoryIdx < authIdx);
-  assert.ok(midnightIdx < authIdx);
-  assert.ok(authIdx < buildIdx);
-  assert.match(workflow, /budget_run_unauthorized/);
-  assert.match(workflow, /budget_spend_mismatch/);
-  assert.match(workflow, /taipei_midnight_window_too_close/);
+});
+
+test("DEV-5 evaluatePaidGate enforces draft skip, non-draft fail, branch/spend mismatch fail, and next run number", () => {
+  const baseEnv = {
+    NEEDS_RUN: "true",
+    PR_DRAFT: "true",
+    GITHUB_RUN_NUMBER: "43",
+    GITHUB_HEAD_REF: "gemini2/voice-e2e-live-provider-001-dev-5",
+  };
+  let checked = 0;
+  let midnight = 0;
+  const noopCheck = () => {
+    checked += 1;
+    return 2_530_528;
+  };
+  const noopMidnight = () => {
+    midnight += 1;
+  };
+
+  // 1. 草稿未放行 -> skip with 未撥打、未花費, zero history/cloud calls
+  const draftUnauth = evaluatePaidGate(baseEnv, {
+    checkHistoryFn: noopCheck,
+    assertMidnightFn: noopMidnight,
+  });
+  assert.equal(draftUnauth.allowPaid, false);
+  assert.equal(draftUnauth.outcome, "skipped_draft_unauthorized");
+  assert.equal(draftUnauth.priorMicros, null);
+  assert.match(draftUnauth.message, /未撥打、未花費/);
+  assert.equal(checked, 0);
+  assert.equal(midnight, 0);
+
+  // 2. 非草稿未放行 (both false and missing PR_DRAFT) -> fail closed
+  for (const draftVal of ["false", "", undefined]) {
+    assert.throws(
+      () =>
+        evaluatePaidGate(
+          { ...baseEnv, PR_DRAFT: draftVal },
+          { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+        ),
+      /budget_run_unauthorized/,
+    );
+  }
+  assert.equal(checked, 0);
+
+  // 3. 已放行但金額不符 -> fail closed even on draft PR
+  for (const draftVal of ["true", "false"]) {
+    assert.throws(
+      () =>
+        evaluatePaidGate(
+          { ...baseEnv, PR_DRAFT: draftVal, GITHUB_RUN_NUMBER: "41" },
+          {
+            checkHistoryFn: () => {
+              throw Error("budget_spend_mismatch");
+            },
+            assertMidnightFn: noopMidnight,
+          },
+        ),
+      /budget_spend_mismatch/,
+    );
+  }
+
+  // 4. 已放行但分支不符 -> fail closed even on draft PR
+  for (const draftVal of ["true", "false"]) {
+    assert.throws(
+      () =>
+        evaluatePaidGate(
+          {
+            ...baseEnv,
+            PR_DRAFT: draftVal,
+            GITHUB_RUN_NUMBER: "41",
+            GITHUB_HEAD_REF: "other/voice-e2e-live-provider-001-dev-5",
+          },
+          { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+        ),
+      /budget_run_unauthorized/,
+    );
+  }
+
+  // 5. 下一個流水號 (42, 43 when dev5Authorized.number === 41)
+  for (const nextNum of ["42", "43"]) {
+    const skipped = evaluatePaidGate(
+      { ...baseEnv, PR_DRAFT: "true", GITHUB_RUN_NUMBER: nextNum },
+      { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+    );
+    assert.equal(skipped.allowPaid, false);
+    assert.throws(
+      () =>
+        evaluatePaidGate(
+          { ...baseEnv, PR_DRAFT: "false", GITHUB_RUN_NUMBER: nextNum },
+          { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+        ),
+      /budget_run_unauthorized/,
+    );
+  }
+
+  // Positive: authorized run 41 on exact branch passes checkHistory and midnight guard.
+  const ok = evaluatePaidGate(
+    { ...baseEnv, PR_DRAFT: "false", GITHUB_RUN_NUMBER: "41" },
+    { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+  );
+  assert.equal(ok.allowPaid, true);
+  assert.equal(ok.outcome, "authorized");
+  assert.equal(ok.priorMicros, 2_530_528);
+  assert.equal(checked, 1);
+  assert.equal(midnight, 1);
+
+  // README-only push always skips without calling history check.
+  const readme = evaluatePaidGate(
+    { ...baseEnv, NEEDS_RUN: "false", PR_DRAFT: "false" },
+    { checkHistoryFn: noopCheck, assertMidnightFn: noopMidnight },
+  );
+  assert.equal(readme.allowPaid, false);
+  assert.equal(readme.outcome, "skipped_readme_only");
+  assert.match(readme.message, /未撥打、未花費/);
+  assert.equal(checked, 1);
 });
 
 test("DEV-5 driverApp.acceptTask calls the formal accept endpoint without changing driver_app shape", async (t) => {
@@ -8876,6 +9086,8 @@ test("DEV-5 B02 readback mismatch rejects once, restates b02_timing, and stays f
       dispatch_semantics: "reservation",
       pickup_matches_taipei: true,
       hold_status: "released",
+      hold_expires_matches_release: true,
+      hold_expires_matches_window_end: false,
       confirmation_sha256: "cf",
       proposal_sha256: "pr",
     },
@@ -8947,7 +9159,7 @@ test("cross-scenario policies strictly separate B01, B01-reject, and DEV-5 limit
     assert.equal(p.transferableToSip, false);
   }
   assert.equal(DEV4_POLICY.taskMaxBudgetUsdMicros, 8_000_000);
-  assert.equal(DEV5_POLICY.taskMaxBudgetUsdMicros, 6_000_000);
+  assert.equal(DEV5_POLICY.taskMaxBudgetUsdMicros, 5_000_000);
   assert.equal(DEV5_POLICY.maxCallsPerRun, 6);
   assert.equal(DEV5_POLICY.maxTurns, 14);
   assert.equal(DEV5_POLICY.maxCallMs, 355_000);
@@ -9188,8 +9400,13 @@ test("cross-scenario policies strictly separate B01, B01-reject, and DEV-5 limit
     /budget_exhausted/,
   );
   assert.equal(
-    authorizeBudget(37, 1, 3_250_000, { policy: DEV5_POLICY, callCount: 3 }),
-    3_250_000,
+    authorizeBudget(37, 1, 2_250_000, { policy: DEV5_POLICY, callCount: 3 }),
+    2_250_000,
+  );
+  assert.throws(
+    () =>
+      authorizeBudget(37, 1, 2_250_001, { policy: DEV5_POLICY, callCount: 3 }),
+    /budget_exhausted/,
   );
   assert.equal(
     authorizeBudget(37, 1, 0, { policy: DEV5_POLICY, callCount: 6 }),
@@ -11200,10 +11417,20 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
   );
 });
 
-test("DEV-5 round-1 rework F6: decisiveAnswers includes b02_timing/b03_timing/b04_cancel with worker cut and dual-ASR exact match", async () => {
+test("DEV-5 round-1 rework F6: state-driven speech check enforces <8s cut on awaiting_answer and full dual-ASR on main_dialogue", async () => {
   for (const branch of ["b02_timing", "b03_timing", "b04_cancel"]) {
     assert.equal(decisiveAnswers.includes(branch), true, branch);
+    assert.deepEqual(branchPlaybackStates[branch], [
+      WORKER_PLAYBACK_STATES.MAIN_DIALOGUE,
+    ]);
   }
+  assert.deepEqual(branchPlaybackStates.affirm, [
+    WORKER_PLAYBACK_STATES.MAIN_DIALOGUE,
+    WORKER_PLAYBACK_STATES.AWAITING_ANSWER,
+  ]);
+
+  // Main-dialogue decisive branches never invoke cutAnswer, check full 8kHz audio,
+  // and reject any single-ASR mismatch.
   const cases = [
     ["b04_cancel", ["我不要取消明天的預約單", ""]],
     ["b02_timing", ["不是明天六點半", ""]],
@@ -11216,20 +11443,27 @@ test("DEV-5 round-1 rework F6: decisiveAnswers includes b02_timing/b03_timing/b0
     let cuts = 0;
     const summary = {};
     await assert.rejects(
-      checkClips(summary, { A: [branch] }, {
-        say: async () => Buffer.alloc(640, 0x10).toString("base64"),
-        cut: async (frames) => {
-          cuts += 1;
-          return Buffer.concat(frames);
+      checkClips(
+        summary,
+        { A: [branch] },
+        {
+          say: async () => Buffer.alloc(640, 0x10).toString("base64"),
+          cut: async () => {
+            cuts += 1;
+            throw Error("must_not_cut_main_dialogue");
+          },
+          hear: async ({ rate }) => {
+            assert.equal(rate, 8000);
+            return heard;
+          },
         },
-        hear: async () => heard,
-      }),
+      ),
       /caller_check/,
     );
-    assert.equal(cuts, 3, branch);
+    assert.equal(cuts, 0, branch);
     assert.equal(summary.caller.voices.A.checks[branch], false);
   }
-  // Simplified/Traditional exact whole-sentence matches pass both recognizers after cut.
+  // Simplified/Traditional exact whole-sentence matches pass both recognizers on main dialogue.
   const simplified = {
     b02_timing: "明天早上六点半出发预约明天早上六点半",
     b03_timing: "我要改到明天早上九点上车其他资料都不变",
@@ -11237,18 +11471,280 @@ test("DEV-5 round-1 rework F6: decisiveAnswers includes b02_timing/b03_timing/b0
   };
   for (const [branch, simp] of Object.entries(simplified)) {
     let cuts = 0;
-    const clips = await checkClips({}, { A: [branch] }, {
-      say: async () => Buffer.alloc(640, 0x10).toString("base64"),
-      cut: async (frames) => {
-        cuts += 1;
-        return Buffer.concat(frames);
+    const clips = await checkClips(
+      {},
+      { A: [branch] },
+      {
+        say: async () => Buffer.alloc(640, 0x10).toString("base64"),
+        cut: async () => {
+          cuts += 1;
+          throw Error("must_not_cut_main_dialogue");
+        },
+        hear: async ({ rate }) => {
+          assert.equal(rate, 8000);
+          return [simp, phrases[branch]];
+        },
       },
-      hear: async ({ rate }) => {
-        assert.equal(rate, 16000);
-        return [simp, phrases[branch]];
-      },
-    });
-    assert.equal(cuts, 1, branch);
-    assert.match(clips.A.get(branch).sentSha256, /^[a-f0-9]{64}$/);
+    );
+    assert.equal(cuts, 0, branch);
+    assert.equal(clips.A.get(branch).sentSha256, null);
   }
+
+  // Counterexample 1: awaiting_answer rejects cut audio >= 8s (256,000 bytes PCM16) or null.
+  for (const badSent of [
+    null,
+    Buffer.alloc(0),
+    Buffer.alloc(MAX_CONFIRMATION_PCM16_BYTES),
+    Buffer.alloc(MAX_CONFIRMATION_PCM16_BYTES + 320),
+  ]) {
+    let cuts = 0;
+    let hears = 0;
+    await assert.rejects(
+      checkClips(
+        {},
+        { A: ["b02_timing"] },
+        {
+          playbackStatesFor: () => [WORKER_PLAYBACK_STATES.AWAITING_ANSWER],
+          say: async () => Buffer.alloc(640, 0x10).toString("base64"),
+          cut: async () => {
+            cuts += 1;
+            return badSent;
+          },
+          hear: async () => {
+            hears += 1;
+            return [phrases.b02_timing, phrases.b02_timing];
+          },
+        },
+      ),
+      /caller_check/,
+    );
+    assert.equal(cuts, 3);
+    assert.equal(hears, 0);
+  }
+
+  // Counterexample 2: main_dialogue clip > 8s (8160ms = 65,280 bytes ulaw) MUST NOT be
+  // falsely rejected by confirmation cutoff.
+  const longUlaw = Buffer.alloc(65_280, 0x10);
+  let longCuts = 0;
+  const longClips = await checkClips(
+    {},
+    { A: ["b04_cancel"] },
+    {
+      playbackStatesFor: () => [WORKER_PLAYBACK_STATES.MAIN_DIALOGUE],
+      say: async () => longUlaw.toString("base64"),
+      cut: async () => {
+        longCuts += 1;
+        return null;
+      },
+      hear: async ({ pcm, rate }) => {
+        assert.equal(rate, 8000);
+        assert.equal(Buffer.from(pcm, "base64").length, longUlaw.length * 2);
+        return [simplified.b04_cancel, phrases.b04_cancel];
+      },
+    },
+  );
+  assert.equal(longCuts, 0);
+  assert.equal(longClips.A.get("b04_cancel").sentSha256, null);
+
+  // Dual-state (affirm): fails if either awaiting_answer or main_dialogue fails.
+  for (const failRate of [16000, 8000]) {
+    await assert.rejects(
+      checkClips(
+        {},
+        { A: ["affirm"] },
+        {
+          say: async () => Buffer.alloc(640, 0x10).toString("base64"),
+          cut: async (frames) => Buffer.concat(frames),
+          hear: async ({ rate }) =>
+            rate === failRate
+              ? ["錯誤", "錯誤"]
+              : [phrases.affirm, phrases.affirm],
+        },
+      ),
+      /caller_check/,
+    );
+  }
+  const dualRates = [];
+  const dualOk = await checkClips(
+    {},
+    { A: ["affirm"] },
+    {
+      say: async () => Buffer.alloc(640, 0x10).toString("base64"),
+      cut: async (frames) => Buffer.concat(frames),
+      hear: async ({ rate }) => {
+        dualRates.push(rate);
+        return ["对 没错", phrases.affirm];
+      },
+    },
+  );
+  assert.deepEqual(dualRates, [16000, 8000]);
+  assert.match(dualOk.A.get("affirm").sentSha256, /^[a-f0-9]{64}$/);
+});
+
+test("DEV-5 pins Run #41 receipt and zero-spend Run #42, and requires job-list proof for skipped paid jobs", () => {
+  assert.equal(dev5PinnedRun41.id, 52846159590);
+  assert.equal(
+    dev5PinnedRun41.sha,
+    "f7b4d14184847db4c8d2a9b541f74ea9ca10ae14",
+  );
+  assert.equal(dev5PinnedRun41.prior_micros, 2_530_528);
+  assert.equal(dev5PinnedRun41.micros, 450_285);
+  assert.equal(dev5PinnedRun41.cumulative_micros, 2_980_813);
+  assert.equal(
+    dev5PinnedRun41.receipt,
+    "c5779405fc53a823c6f5ef7175f487f6ce250949a9d522e3420508d159c51938",
+  );
+  const run41Bytes = gunzipSync(
+    readFileSync(new URL("receipts/52846159590.json.gz", import.meta.url)),
+  );
+  assert.equal(
+    createHash("sha256").update(run41Bytes).digest("hex"),
+    dev5PinnedRun41.receipt,
+  );
+  assert.deepEqual(dev5PinnedZeroSpendRun42, {
+    number: 42,
+    id: 52862520152,
+    sha: "661c8ce9fe24de17dd2170dc46fa326b31ba541a",
+    branch: "gemini2/voice-e2e-live-provider-001-dev-5",
+    conclusion: "failure",
+    micros: 0,
+  });
+
+  const archiveEntries = dev4ArchivedRuns.map((pin) => ({
+    number: pin.number,
+    databaseId: pin.id,
+    headSha: pin.sha,
+    headBranch: `${pin.owner}/voice-e2e-live-provider-001-dev-4`,
+    conclusion: pin.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  }));
+  const asRun = (pin) => ({
+    number: pin.number,
+    databaseId: pin.id,
+    headSha: pin.sha,
+    headBranch: pin.branch,
+    conclusion: pin.conclusion,
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  });
+  const history42 = [
+    ...archiveEntries,
+    asRun(dev5PinnedTimeoutRun35),
+    ...dev5PinnedRuns.map(asRun),
+    asRun(dev5PinnedZeroSpendRun42),
+  ];
+  const skippedSteps42 = [
+    {
+      name: "B02, B03 and C01+B04 (ARI loopback, Vertex and private PostGIS)",
+      conclusion: "failure",
+      steps: [
+        {
+          name: "Create a private one-task job from the image digest",
+          conclusion: "skipped",
+        },
+        {
+          name: "Run scheduled booking, change and cancellation calls without retry",
+          conclusion: "skipped",
+        },
+      ],
+    },
+  ];
+  const skippedTwoJob43 = [
+    {
+      name: "Check paid-run authorization and cumulative budget (read-only)",
+      conclusion: "success",
+      steps: [],
+    },
+    {
+      name: "B02, B03 and C01+B04 (ARI loopback, Vertex and private PostGIS)",
+      conclusion: "skipped",
+      steps: [],
+    },
+  ];
+  const run43 = {
+    number: 43,
+    databaseId: 52900000043,
+    headSha: "a".repeat(40),
+    headBranch: "gemini2/voice-e2e-live-provider-001-dev-5",
+    conclusion: "success",
+    attempt: 1,
+    status: "completed",
+    event: "pull_request",
+  };
+
+  // Run #44 after pinned #41 (450,285) + zero-spend #42 + skipped two-job #43 = 2,980,813.
+  const opts44 = {
+    dev5Auth: {
+      number: 44,
+      branch: dev5Authorized.branch,
+      micros: 2_980_813,
+    },
+    dev5PinnedTimeoutRun: dev5PinnedTimeoutRun35,
+    dev5PinnedReceiptRuns: dev5PinnedRuns,
+    dev5PinnedZeroSpend: dev5PinnedZeroSpendRuns,
+  };
+  assert.equal(
+    priceHistory(
+      {
+        GITHUB_RUN_NUMBER: "44",
+        GITHUB_RUN_ATTEMPT: "1",
+        GITHUB_HEAD_REF: dev5Authorized.branch,
+      },
+      [...history42, run43],
+      () => null,
+      (run) =>
+        run.number === 42
+          ? skippedSteps42
+          : run.number === 43
+            ? skippedTwoJob43
+            : null,
+      undefined,
+      opts44,
+    ),
+    2_980_813,
+  );
+
+  // Missing job list on #42 or #43 fails closed (cannot assume 0).
+  assert.throws(
+    () =>
+      priceHistory(
+        {
+          GITHUB_RUN_NUMBER: "44",
+          GITHUB_RUN_ATTEMPT: "1",
+          GITHUB_HEAD_REF: dev5Authorized.branch,
+        },
+        [...history42, run43],
+        () => null,
+        (run) => (run.number === 43 ? skippedTwoJob43 : []),
+        undefined,
+        opts44,
+      ),
+    /budget_receipt_invalid/,
+  );
+  assert.throws(
+    () =>
+      priceHistory(
+        {
+          GITHUB_RUN_NUMBER: "44",
+          GITHUB_RUN_ATTEMPT: "1",
+          GITHUB_HEAD_REF: dev5Authorized.branch,
+        },
+        [...history42, run43],
+        () => null,
+        (run) =>
+          run.number === 42
+            ? skippedSteps42
+            : run.number === 43
+              ? [skippedTwoJob43[0]]
+              : [],
+        undefined,
+        opts44,
+      ),
+    /budget_receipt_invalid/,
+  );
+  assert.equal(hasNoSpendEvidence(skippedTwoJob43), true);
+  assert.equal(hasNoSpendEvidence([skippedTwoJob43[0]]), false);
 });

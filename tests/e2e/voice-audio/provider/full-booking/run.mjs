@@ -13,6 +13,7 @@ import {
   DEV5_POLICY,
   assertTaipeiMidnightMargin,
   authorizeBudget,
+  authorizeCallBudget,
   callCost,
   cases,
   coarseStageFor,
@@ -167,6 +168,16 @@ async function main() {
         if (deadlineExceeded()) {
           triggerDeadline();
           break;
+        }
+        try {
+          authorizeCallBudget(summary.cumulative_micros, {
+            policy: DEV5_POLICY,
+          });
+        } catch {
+          summary.calls_complete = false;
+          summary.passed = false;
+          setStage("budget_stop");
+          return;
         }
         const report = {
           ...profile,

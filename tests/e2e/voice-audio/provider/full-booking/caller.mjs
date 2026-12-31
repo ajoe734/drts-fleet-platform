@@ -8,6 +8,9 @@ import {
   ulawToPcm16Le,
 } from "../../sip-to-llm-sim/audio-synth.mjs";
 import {
+  MAX_CONFIRMATION_PCM16_BYTES,
+  WORKER_PLAYBACK_STATES,
+  branchPlaybackStates,
   callerSpeed,
   callerVoices,
   decisiveAnswers,
@@ -182,9 +185,15 @@ export const callerProcess = (python = interpreter, signal = null) =>
   lineProcess(python, "caller.py", Object.values(digests), 120_000, signal);
 
 /** `plan` lists the sentences each voice has to say. `cut` returns the bytes
- * the worker would send for an answer, or null when it takes none. Resolves to
- * the frames of each clear take and the digest of its cut, by voice. */
-export async function checkClips(summary, plan, { say, hear, cut }) {
+ * the worker would send while awaiting a confirmation answer, or null when it
+ * takes none. Verification path is chosen strictly by the worker playback state
+ * (`main_dialogue` vs `awaiting_answer`), never by branch name. Resolves to the
+ * frames of each clear take and the digest of its confirmation cut, by voice. */
+export async function checkClips(
+  summary,
+  plan,
+  { say, hear, cut, playbackStatesFor },
+) {
   const clips = {};
   summary.caller = {
     synthesizer: "sherpa-onnx-kokoro-multi-lang-v1_1",
@@ -206,7 +215,22 @@ export async function checkClips(summary, plan, { say, hear, cut }) {
     const { speaker, checks, takes } = summary.caller.voices[voice];
     clips[voice] = new Map();
     for (const branch of branches) {
-      const decides = decisiveAnswers.includes(branch);
+      const states =
+        typeof playbackStatesFor === "function"
+          ? playbackStatesFor(branch)
+          : branchPlaybackStates[branch];
+      if (
+        !Array.isArray(states) ||
+        states.length === 0 ||
+        !states.every(
+          (s) =>
+            s === WORKER_PLAYBACK_STATES.MAIN_DIALOGUE ||
+            s === WORKER_PLAYBACK_STATES.AWAITING_ANSWER,
+        )
+      )
+        throw Error("invalid_playback_state");
+      const needsCut = states.includes(WORKER_PLAYBACK_STATES.AWAITING_ANSWER);
+      const needsMain = states.includes(WORKER_PLAYBACK_STATES.MAIN_DIALOGUE);
       for (takes[branch] = 0; !checks[branch] && takes[branch] < maxTakes; ) {
         takes[branch]++;
         summary.stage = "synthesis";
@@ -215,7 +239,7 @@ export async function checkClips(summary, plan, { say, hear, cut }) {
           text,
           speaker,
           speed: callerSpeed(branch),
-          edges: decides,
+          edges: needsCut,
         };
         const bytes = Buffer.from(await say(said), "base64");
         if (
@@ -228,21 +252,42 @@ export async function checkClips(summary, plan, { say, hear, cut }) {
         // Test the actual padded PCMU frames that will go on the wire, then
         // reuse them unchanged. No grammar or expected text to ASR.
         const frames = packetizeUlaw20ms(bytes);
-        const sent = decides
-          ? await cut(frames, text)
-          : ulawToPcm16Le(Buffer.concat(frames));
-        if (!sent) continue;
-        const rate = decides ? 16000 : 8000;
-        const pcm = Buffer.from(sent).toString("base64");
-        const heard = await hear({ pcm, rate });
-        checks[branch] = intelligible(branch, heard);
-        if (checks[branch])
+        let passed = true;
+        let sentSha256 = null;
+        if (needsCut) {
+          const sent = await cut(frames, text);
+          if (
+            !sent ||
+            !(sent.length > 0 && sent.length < MAX_CONFIRMATION_PCM16_BYTES)
+          ) {
+            passed = false;
+          } else {
+            const heard = await hear({
+              pcm: Buffer.from(sent).toString("base64"),
+              rate: 16000,
+            });
+            passed = intelligible(branch, heard);
+            if (passed)
+              sentSha256 = createHash("sha256").update(sent).digest("hex");
+          }
+        }
+        if (passed && needsMain) {
+          const mainPcm = ulawToPcm16Le(Buffer.concat(frames));
+          if (!(mainPcm.length > 0)) {
+            passed = false;
+          } else {
+            const heard = await hear({
+              pcm: Buffer.from(mainPcm).toString("base64"),
+              rate: 8000,
+            });
+            passed = intelligible(branch, heard);
+          }
+        }
+        checks[branch] = passed;
+        if (passed)
           clips[voice].set(branch, {
             frames,
-            // Only an answer is cut, and sent in one piece.
-            sentSha256: decides
-              ? createHash("sha256").update(sent).digest("hex")
-              : null,
+            sentSha256,
           });
       }
       clear &&= checks[branch];
@@ -372,7 +417,11 @@ export async function synthesizeConfirmAlternates(cut, { say, hear }) {
         continue;
       const frames = packetizeUlaw20ms(bytes);
       const sent = await cut(frames, text);
-      if (!sent) continue;
+      if (
+        !sent ||
+        !(sent.length > 0 && sent.length < MAX_CONFIRMATION_PCM16_BYTES)
+      )
+        continue;
       const pcm = Buffer.from(sent).toString("base64");
       const heard = await hear({ pcm, rate: 16000 });
       if (intelligible("confirm", heard)) {

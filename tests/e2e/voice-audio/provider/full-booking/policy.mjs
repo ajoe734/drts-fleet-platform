@@ -20,11 +20,11 @@ export const DEV4_PER_CALL_CONNECTIONS =
 export const DEV4_PAIR_CONNECTIONS =
   DEV4_PER_CALL_CONNECTIONS * DEV4_CASES.length;
 
-// DEV-5's own provider+Geo spend cap (raised from US$5 to US$6 with explicit
-// user approval on 2026-12-30T21:33Z so Run #41 fits inside the reserve gate).
+// DEV-5's own provider+Geo spend cap matches the US$5.00 acceptance ceiling.
+// Per-call reservation enforces spent + callLimitMicros <= 4,500,000 micros.
 // Deliberately independent of DEV-4's US$8 ledger and the shared
 // MAX_DISPATCH_BUDGET_USD in budget-and-privacy.mjs.
-export const DEV5_TASK_MAX_BUDGET_USD = 6.0;
+export const DEV5_TASK_MAX_BUDGET_USD = 5.0;
 export const TASK_MAX_BUDGET_USD = DEV5_TASK_MAX_BUDGET_USD;
 export const DEV5_CASES = Object.freeze(["B02", "B03", "C01-B04"]);
 export const DEV5_MAX_CALLS_PER_RUN = 6;
@@ -773,10 +773,25 @@ export const maxConnections = DEV5_MAX_CONNECTIONS;
 // spoken consent on one connection of its own, and closes it with the key.
 export const maxConsentConnections = DEV5_MAX_CONSENT_CONNECTIONS;
 
-// Leave room for all calls and delayed usage. This is a gate on a new
-// attempt, never a charge against the next attempt.
+// Leave room for pending call(s) and delayed usage. This is a gate on a new
+// attempt or call, never a charge against the next attempt.
 export const callLimitMicros = 750_000;
 export const stopMicros = callLimitMicros * 0.8;
+export function authorizeCallBudget(
+  spentMicros,
+  { policy = DEV5_POLICY, maxBudgetUsd = policy.taskMaxBudgetUsd } = {},
+) {
+  const spent = Number(spentMicros);
+  if (
+    !/^(0|[1-9]\d*)$/.test(String(spentMicros)) ||
+    !Number.isSafeInteger(spent) ||
+    spent < 0 ||
+    profile.region !== PRICED_JOB_REGION ||
+    spent + callLimitMicros > maxBudgetUsd * 1e6 - 500_000
+  )
+    throw Error("budget_exhausted");
+  return spent;
+}
 export function authorizeBudget(
   number,
   attempt,
@@ -784,7 +799,7 @@ export function authorizeBudget(
   {
     policy = DEV5_POLICY,
     maxBudgetUsd = policy.taskMaxBudgetUsd,
-    callCount = policy.cases.length,
+    callCount = policy.suite === "dev5" ? 1 : policy.cases.length,
     maxCalls = policy.maxCallsPerRun,
   } = {},
 ) {
@@ -1084,9 +1099,41 @@ export const callerVoices = Object.freeze({ A: 93, B: 46 });
 // The synthesizer never says a sentence twice alike, so an unclear one is said
 // again. The first clear take is used, at most this many are made.
 export const maxTakes = 3;
-// The answers a decision rests on. They have to be heard whole by both
-// recognizers after the worker's own cut.
+// The answers a decision rests on. They must pass exact whole-sentence
+// dual-ASR matching (Vosk + SenseVoiceSmall). Verification path (cutAnswer vs
+// main dialogue) is determined by the worker playback state below, not by name.
 const shortAnswers = Object.freeze(["confirm", "reject", "affirm"]);
+export const MAX_CONFIRMATION_INPUT_MS = 8_000;
+// 16 kHz mono 16-bit PCM emitted by the worker's confirmation cutoff: 32 bytes/ms.
+export const MAX_CONFIRMATION_PCM16_BYTES = MAX_CONFIRMATION_INPUT_MS * 32;
+export const WORKER_PLAYBACK_STATES = Object.freeze({
+  MAIN_DIALOGUE: "main_dialogue",
+  AWAITING_ANSWER: "awaiting_answer",
+});
+export const branchPlaybackStates = Object.freeze({
+  request: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+  pickup: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+  dropoff: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+  route: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+  party: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+  timing: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+  contact: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+  repeat: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+  pardon: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+  affirm: Object.freeze([
+    WORKER_PLAYBACK_STATES.MAIN_DIALOGUE,
+    WORKER_PLAYBACK_STATES.AWAITING_ANSWER,
+  ]),
+  confirm: Object.freeze([WORKER_PLAYBACK_STATES.AWAITING_ANSWER]),
+  reject: Object.freeze([WORKER_PLAYBACK_STATES.AWAITING_ANSWER]),
+  b02_request: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+  b02_timing: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+  b03_request: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+  b03_timing: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+  c01_request: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+  b04_cancel: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+  phone: Object.freeze([WORKER_PLAYBACK_STATES.MAIN_DIALOGUE]),
+});
 export const decisiveAnswers = Object.freeze([
   "confirm",
   "reject",
@@ -1096,10 +1143,9 @@ export const decisiveAnswers = Object.freeze([
   "b04_cancel",
 ]);
 // Vosk writes 中央六 for 中央路 when Kokoro speaks at its normal speed, whoever
-// speaks. Slower, it hears every address. The short answers stay as they were
-// checked and asked in run 32.
+// speaks. Slower, it hears every address. Decisive sentences use speed 1.0.
 export const callerSpeed = (branch) =>
-  shortAnswers.includes(branch) ? 1 : 0.8;
+  decisiveAnswers.includes(branch) ? 1 : 0.8;
 // What each speaker says in a probe. The calls need every sentence from A.
 export const probeSpeech = Object.freeze({
   A: shortAnswers,

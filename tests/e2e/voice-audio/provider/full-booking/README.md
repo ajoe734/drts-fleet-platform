@@ -1697,3 +1697,48 @@ GitHub run [51738461453](https://github.com/ajoe734/drts-fleet-platform/actions/
 - `timeout 120 pnpm exec tsc --noEmit -p tests/e2e/voice-audio/provider/full-booking/tsconfig.json`：exit 0
 - `git diff --check`：exit 0
 - 合計：263 pass、0 fail、0 skip。
+
+### Supervisor 2026-12-31 裁定落實（`661c8ce9fe` → 本機候選，未推送）
+
+- 基準：`origin/dev` 為 `df54c318428655c2f26889e6021d668b4f48ebb`（已由 `ba0811c13b` 併入），從 `661c8ce9fe24de17dd2170dc46fa326b31ba541a` 往前加提交，未改寫歷史、未推送。
+- 未發現未經明確同意成立、更改或取消的訂單（`unauthorized_mutation_observed=false`）。
+
+#### 一、兩段式付費閘門與費用上限
+
+- `.github/workflows/voice-full-booking-sim.yml` 拆為兩工作：
+  - `gate`（唯讀 `contents: read` / `actions: read`，無 `id-token: write`、無 `environment: dev`、無雲端登入）：呼叫 `prior-spend.mjs#evaluatePaidGate`。草稿 PR 且流水號未放行時略過後段並輸出「未撥打、未花費」；非草稿未放行、或已放行但分支／金額／歷史不符，皆在登入前失敗。
+  - `isolated-call`（`needs: gate` 且 `run_paid == 'true'`）：保留 `Require a full booking run` 在付費工作內。
+- `policy.mjs`：`DEV5_TASK_MAX_BUDGET_USD` 改回 `5.0`（`DEV5_POLICY.taskMaxBudgetUsdMicros = 5_000_000`），`authorizeBudget` 預設單通預留、`authorizeCallBudget` 在 `run.mjs` 每通開始前檢查 `spent + 750_000 <= 4_500_000`（`sip-budget.test.mjs` 同步改為 `5_000_000`）。
+- `prior-spend.mjs`：釘選 Run #41（`52846159590`、`f7b4d14184847db4c8d2a9b541f74ea9ca10ae14`、`450_285` micros、累計 `2_980_813`、收據 sha256 `c5779405fc53a823c6f5ef7175f487f6ce250949a9d522e3420508d159c51938`、`receipts/52846159590.json.gz`）；釘選 Run #42（`52862520152`、`661c8ce9fe24de17dd2170dc46fa326b31ba541a`）依 `hasNoSpendEvidence(jobsFor(run))` 步驟略過證明記 0，缺紀錄即失敗。後續被略過執行同樣須讀回工作清單才可記 0。`dev5Authorized.number` 維持鎖定 `41`。
+
+#### 二、F1–F6 完整對照與第 41 次收據離線重放
+
+| Finding | 修正位置與關鍵 symbol | 拒絕反例（含改時間加改人數） | 第 41 次收據離線重放結果與缺欄 |
+| --- | --- | --- | --- |
+| F1：B03 只改時間 | `policy.mjs#isB03TimingOnlyChangeProposal`、`nextTurn`；`conversation.mjs#answerToSummary`、`answerAgain`；`database.ts#readChangedBooking`、`extractOrderImmutableSnapshot`；`runtime.mjs` | 正確 09:00 加 `passenger_count=2`（原 1 位）、加 `passenger_instructions`、非空 `locationEvidenceRefs`、錯時段 `10:00`、錯版本 v6、舊提案未消費、派單資格過期 | 缺 `DB.prepare_booking_change.payload.changes`、`DB.previous_order_immutable_snapshot`（無法由去識別收據重驗） |
+| F2：B02 單一快照一致性 | `database.ts#readSlotInExecutor`、`readScheduledBooking`（`REPEATABLE READ READ ONLY`）；`settlement.mjs` 移除交易外 `readSlot` | 提案 1 人 vs 訂單 2 人（`booking_requirements_mismatch`）、缺 `presentation`、`payload` 不符（`presentation_mismatch`）、派單需求不符（`dispatch_qualification_mismatch`） | 缺 `DB.bookingRequirements`／`proposal_payload`／`qualification_details`（無法由收據重驗） |
+| F3：保留編號與到期時刻 | `database.ts#assertHoldForDispatchExpectation`；`conversation.mjs#verdict` 要求 `hold_expires_matches_release`（`immediate_offer`）或 `hold_expires_matches_window_end`（`deferred_hold`） | `2099-01-01T00:00:00Z` 假到期、缺 `releasedAt`、B03 換 `holdId`／改 `holdExpiresAt`、`verdict()` 缺或 false `hold_expires_matches_release` | **`B02` `verdict=false`、`B03` `verdict=false`**（缺 `booking.hold_expires_matches_release`、`change.hold_expires_matches_release`、`DB.assignment.createdAt`、`DB.reservationHoldId/ExpiresAt`） |
+| F4：VA-C01 回答費用且不得宣稱已取消 | `policy.mjs#evaluateCancelFeeAnswer`、`claimsOrderAlreadyCancelled` | 「我還無法確認您的取消原因。」、「目前無法確定取消費，已經幫您取消訂單。」皆回 `false` 且未送 `b04_cancel` | `C01-B04` 結構 `verdict=true`；依隱私規則未存原文（缺 `raw_c01_ai_answer_text`，僅存 `fee_answer_sha256`） |
+| F5：B04／B05 費用政策 | `database.ts#assertCancelPolicyFields`、`readCancelPreviewSnapshot`、`readCancelledBooking` | 訂單 55 元 vs 提案 `0/0/fixed`（`cancel_fee_inconsistent`）、未知 vs `0/0/fixed`（`cancel_policy_mismatch`） | `C01-B04` 結構 `verdict=true`；收據缺 `DB.order.cancellationFeeMinor`（無法由收據重驗） |
+| F6：狀態驅動語音檢查與全程人聲 A | `policy.mjs#branchPlaybackStates`、`callerSpeed`；`caller.mjs#checkClips`、`synthesizeConfirmAlternates` | `awaiting_answer` 裁切 `>= 8s`（`256_000` bytes PCM16）／0／`null` 被擋；`main_dialogue` 超過 8s 不被誤切但仍須雙辨識整句相符；`affirm` 雙路徑任一失敗即拒；單辨識器不符即拒 | 費用重算符合（`118895 + 139181 + 192209 = 450285` micros）；缺 `caller.dual_asr_edit_distance` 與 `caller.take_audio_bytes` |
+
+#### 三、播放狀態走查與實機容器 F6 驗證（不存逐字稿）
+
+- 狀態稽核（既有 `run41-prep-20261230-gemini2` 替身走查與 Run #41 收據）：
+  - `b02_timing`：全數 `main_dialogue`（`round3` turn 3 7640ms；`round4` turn 3、5 7640ms；Run #41 turn 3 7680ms）。
+  - `b03_timing`：全數 `main_dialogue`（Run #41 turn 3 7760ms）。
+  - `b04_cancel`：全數 `main_dialogue`（`round1`–`round6` turn 3 10640–10680ms；Run #41 turn 4 10640ms）。
+  - `confirm` / `reject`：`awaiting_answer`；`affirm`：`main_dialogue` 與 `awaiting_answer`（雙路徑）。
+- 實機容器 `checkClips`（快取映像 `drts-voice-full-booking:bf0b703c9e5a9b8967fee2b26df5ca5bc2111ffb`，`--rm --network none`）：**16/17 通過**（`b02_timing`、`b03_timing` 於 `speed=1.0` 第 1 take 通過；`affirm` 雙路徑第 1 take 通過；`confirm`、`reject` 第 1 take 通過），僅 `b04_cancel` 3 take 失敗（`caller_check`）。
+- `b04_cancel` 原句（27 字）12 組參數實測（`speed 1.00–1.15`、標點停頓、`caller-lexicon.txt`）：**0/12 通過**。SenseVoiceSmall 11/12 整句相符（`s_ed=0`），但 `vosk-small-cn-0.22` 全部 `v_ed=4..6`（主要集中在第 15、19–23 字，單句隔離實測同樣因同音詞語言模型解碼而不相符；且 `sherpa-onnx` 會忽略與 `lexicon-zh.txt` 重複的詞條）。依裁定不自行縮短台詞、不放寬雙辨識，故兩輪 VM 走查與推送暫停，詳見 `.local/voice-e2e-live-provider-001-dev-5/rework-20261231/report.md`。
+
+#### 四、本輪本機回歸（Node `v22.23.2`，全 exit 0、0 fail、0 skip）
+
+- `offline.mjs`：112/112 pass
+- `supervise-probe`、`guard-probe`、`recorder-probe`、`handoff-probe`、`durability-probe`：47/47 pass
+- `sip-budget.test`、`preflight.test`、`preflight-sip-budget.test`：69/69 pass
+- `answer-probe.mjs`：8/8 pass
+- `transcript-probe-offline.mjs`（單獨執行，189.1s）：29/29 pass
+- `tsc --noEmit -p tests/e2e/voice-audio/provider/full-booking/tsconfig.json`：exit 0
+- `git diff --check`：exit 0
+- 合計：**265 pass、0 fail、0 skip**。

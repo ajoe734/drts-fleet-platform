@@ -16,7 +16,16 @@ built=${2:-$(git -C "$root" rev-parse HEAD)}
 image=drts-voice-full-booking:$built
 mkdir -- "$evidence"
 sha=$(git -C "$root" rev-parse HEAD)
-git -C "$root" diff --quiet "$built" -- . ":!${here#"$root"/}/.."
+git -C "$root" diff --quiet "$built" -- \
+  apps packages patches tools/voice-d2-live-provider \
+  infra/migrations operations/database \
+  package.json pnpm-lock.yaml pnpm-workspace.yaml \
+  tests/e2e/voice-audio/api-db \
+  tests/e2e/voice-audio/sip-to-llm-sim \
+  tests/e2e/voice-audio/asterisk \
+  tests/e2e/voice-audio/provider/worker-profile.ts \
+  tests/e2e/voice-audio/provider/native-tool-events.ts \
+  tests/e2e/voice-audio/provider/preflight.mjs
 if (( $# < 2 )); then
   timeout 1800 docker build --progress plain --tag "$image" \
     --file "$here/../Containerfile" "$root" >"$evidence/image-build.log" 2>&1
