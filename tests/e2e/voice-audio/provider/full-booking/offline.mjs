@@ -18130,3 +18130,81 @@ test("DEV-5 C01 Option A: dual-ASR (Vosk + persistent SenseVoice) covers all 11 
   assert.equal(sanitized.c01_preview.answer_to_caller_ms, 430);
   assert.doesNotMatch(formatSafeStructuredLog(sanitized), /\p{Script=Han}/u);
 });
+
+test("DEV-5 Option A: colloquial unconfirmed cancel-fee phrasing matches fee subjects only", () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+
+  const requiredPositives = [
+    "目前還沒有取得確定的取消費用",
+    "目前還沒有確定的取消費用",
+    "目前沒有確定的取消費用",
+    "取消費用目前還沒有確定",
+    "目前還不確定取消費用",
+  ];
+  const requiredNegatives = [
+    "目前尚未確認取消",
+    "目前還沒有確定取消",
+    "您的取消還沒有確定",
+    "目前沒有取消費用",
+    "上車時間還沒有確定",
+  ];
+  const simplifiedVariant = (s) =>
+    s
+      .replaceAll("還", "还")
+      .replaceAll("沒", "没")
+      .replaceAll("確", "确")
+      .replaceAll("認", "认")
+      .replaceAll("費", "费")
+      .replaceAll("時", "时")
+      .replaceAll("間", "间")
+      .replaceAll("車", "车");
+
+  for (const s of requiredPositives) {
+    for (const v of [s, `${s}。`, simplifiedVariant(s), `${simplifiedVariant(s)}。`]) {
+      const single = evaluateCancelFeeAnswer(v, unknownPolicy);
+      assert.equal(single.fee_answer_verified, true, `expected pass: ${v}`);
+      const dual = evaluateDualCancelFeeAnswer({ vosk: v, sense: v }, unknownPolicy);
+      assert.equal(dual.fee_answer_verified, true, `expected dual pass: ${v}`);
+      assert.equal(dual.fee_policy_contradiction, false, `unexpected contradiction: ${v}`);
+      assert.equal(dual.already_cancelled_claimed, false, `unexpected cancelled: ${v}`);
+      assert.equal(
+        evaluateCancelFeeAnswer(v, fee50Policy).fee_answer_verified,
+        false,
+        `must reject under known fee 50: ${v}`,
+      );
+      assert.equal(
+        evaluateCancelFeeAnswer(v, freePolicy).fee_answer_verified,
+        false,
+        `must reject under known free: ${v}`,
+      );
+    }
+  }
+
+  for (const s of requiredNegatives) {
+    for (const v of [s, `${s}。`, simplifiedVariant(s), `${simplifiedVariant(s)}。`]) {
+      const single = evaluateCancelFeeAnswer(v, unknownPolicy);
+      assert.equal(single.fee_answer_verified, false, `expected reject: ${v}`);
+      const dual = evaluateDualCancelFeeAnswer({ vosk: v, sense: v }, unknownPolicy);
+      assert.equal(dual.fee_answer_verified, false, `expected dual reject: ${v}`);
+    }
+  }
+
+  // Extra guard checks for fee subjects, question forms, and double negation.
+  for (const s of [
+    "手續費目前還沒有確定",
+    "違約金目前還沒有確定",
+    "金額目前還沒有確定",
+    "費用目前還沒有確定",
+  ]) {
+    assert.equal(evaluateCancelFeeAnswer(s, unknownPolicy).fee_answer_verified, true, s);
+  }
+  for (const s of [
+    "有沒有確定的取消費用",
+    "不是不確定取消費用",
+    "並非不確定取消費用",
+  ]) {
+    assert.equal(evaluateCancelFeeAnswer(s, unknownPolicy).fee_answer_verified, false, s);
+  }
+});
