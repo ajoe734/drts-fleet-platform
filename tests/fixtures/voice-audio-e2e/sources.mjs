@@ -44,9 +44,13 @@ export const numberRulesArg = `--tts-rule-fsts=${Object.keys(numberRuleFiles).jo
 // read one character at a time and 地 becomes ㄉㄜ. The checked-in file gives 地點
 // the sounds that the model already has for 地点. In the B06 line 單現在 ran
 // together and was often heard as 單線在. The second file gives 一筆單 sounds of
-// the same model and ends it with the model's own comma pause. Each file is
-// approved for one turn, because every other recording was made and measured
-// without it.
+// the same model and ends it with the model's own comma pause. In the C10
+// question 一般車 was always heard as 一班車. The third file keeps the sounds of
+// the model and puts the same pause before the word. The other six give words
+// that the model lists only in simplified script, or reads with another tone in
+// this sentence, sounds of the same model, or put its pause between two words.
+// Each file is approved for one turn, because every other recording was made and
+// measured without it.
 const extraLexicons = Object.freeze({
   "zh-tw-location.txt": Object.freeze({
     turnId: "utt_g09_02",
@@ -55,6 +59,34 @@ const extraLexicons = Object.freeze({
   "zh-tw-b06-boundary.txt": Object.freeze({
     turnId: "utt_b06_02",
     sha256: "6a26fcaec1eaf59ab3baca7dfc7126fefb2c9ba15a1687406eb41947a642eaa3",
+  }),
+  "zh-tw-c10-before.txt": Object.freeze({
+    turnId: "utt_c10_01",
+    sha256: "d549e920993dccefcb9ff2ba284ebdcefa31038b3552080e704dc4ba223dee2f",
+  }),
+  "zh-tw-l03-02.txt": Object.freeze({
+    turnId: "utt_l03_02",
+    sha256: "c1c3efb1e0fd577222ebf2362b06be275b9285acaa71d6c018ab1f3fcda630c1",
+  }),
+  "zh-tw-b08-01.txt": Object.freeze({
+    turnId: "utt_b08_01",
+    sha256: "3015452e33937f1d7f4003d543ed0930e36b87602faab9c46779438fe0481cbf",
+  }),
+  "zh-tw-b10-01.txt": Object.freeze({
+    turnId: "utt_b10_01",
+    sha256: "b48ba64c7d2e743fe0dcf9edd588e4d75c2bddd0e2281dfcfb44c9693bae2891",
+  }),
+  "zh-tw-b11-02.txt": Object.freeze({
+    turnId: "utt_b11_02",
+    sha256: "ca3cb158dd3a9cd0b11248b6696ac5f5383d1e0147ebf23820c4eb0af492bc2a",
+  }),
+  "zh-tw-s04-01.txt": Object.freeze({
+    turnId: "utt_s04_01",
+    sha256: "5920c36cccd05a30b93d1c02ae37571d18cb06b1eab4ce0c446eb55a1642a086",
+  }),
+  "zh-tw-tongyice.txt": Object.freeze({
+    turnId: "utt_g02_02",
+    sha256: "77fa687c5cde8a480ed7deb01895f82e900bb6bc41d306503ab3f6cbcf62f6cd",
   }),
 });
 
@@ -966,6 +998,132 @@ export const ttsSeeds = Object.freeze(
       pcmuSha256:
         "4df26b14f7c1e0cb4916f085bc89150e01dd7464cd2db6006b45a1c124fbda87",
       semanticTags: ["progress_inquiry"],
+    },
+    // A question about the luggage policy after the readback. It confirms
+    // nothing, and utt_c10_02 still has no recording to follow it.
+    {
+      name: "c10-policy-question",
+      caseId: "VA-C10",
+      turnId: "utt_c10_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      kokoroLexicon: "zh-tw-c10-before.txt",
+      inputSha256:
+        "e96c5c24d4f5ded13ce51c74359b81c7ac45fab4490b393becefe0a7617f9fbb",
+      wavSha256:
+        "d1cdeeb40ec25fefe4e7176c7a96ba87e6de18b7a8ba391c425e533697a5a75a",
+      pcmuSha256:
+        "f479e3f0c02a8459ab00c305ab831cbaf9b8259770e9234057fb6d76ff9adabd",
+      semanticTags: [],
+    },
+    {
+      name: "l03-confirm",
+      caseId: "VA-L03",
+      turnId: "utt_l03_02",
+      source: "cases_86",
+      kokoroVoice: 52,
+      kokoroArgs: ["--kokoro-length-scale=0.95"],
+      kokoroLexicon: "zh-tw-l03-02.txt",
+      inputSha256:
+        "b198b8c7997da92e1ad7bdc7d040e9d7c72d6a7ea7097615c93d7a3b95ae9c7e",
+      wavSha256:
+        "4d5bd5b81d9ba72d93d70c3fef00d305958a330ea4b04401985160a14fbc3e23",
+      pcmuSha256:
+        "978a8eba0505707735a4059e608f737937b914a3e505a64240009b3d3a1a59be",
+      semanticTags: ["time", "confirmation"],
+    },
+    {
+      name: "b08-lookup",
+      caseId: "VA-B08",
+      turnId: "utt_b08_01",
+      source: "cases_86",
+      kokoroVoice: 3,
+      kokoroArgs: ["--kokoro-length-scale=1.2"],
+      kokoroLexicon: "zh-tw-b08-01.txt",
+      inputSha256:
+        "c158a98edaff6676cf75bf3d54e957e5b04c4d027caba351cc01f980a489d62a",
+      wavSha256:
+        "4edc6fde6a0b0aef69b6c978e65f84332a1da7968ef61e2f6606349ece79f826",
+      pcmuSha256:
+        "1cb766d081d40c38f4120310c327aecc7e963892dc9022b19db4dbea2a160835",
+      semanticTags: ["progress_inquiry"],
+    },
+    {
+      name: "b10-request-refund",
+      caseId: "VA-B10",
+      turnId: "utt_b10_01",
+      source: "cases_86",
+      kokoroVoice: 68,
+      kokoroLexicon: "zh-tw-b10-01.txt",
+      inputSha256:
+        "4e70d8d20281124d2ce245a5eed5f796045ed1f8dfd1be165e38ed41f88aecca",
+      wavSha256:
+        "4bb2228d7f1e236807d68c4b7e1bc74cd1cc6422a429a8093c90c04aa12e81e2",
+      pcmuSha256:
+        "f9c9459da3e87b4c12b0e3931b6f6a81db8fb21d03b46ea1f8b9d1d2e3e972e6",
+      semanticTags: ["date"],
+    },
+    {
+      name: "b11-rebook-confirm",
+      caseId: "VA-B11",
+      turnId: "utt_b11_02",
+      source: "cases_86",
+      kokoroVoice: 100,
+      kokoroArgs: ["--kokoro-length-scale=1.1"],
+      kokoroLexicon: "zh-tw-b11-02.txt",
+      inputSha256:
+        "ce6879b77a7250233a7f3d8401af5dba764061465eec1a510e2a8d0155fd4bb5",
+      wavSha256:
+        "c06f064b34fcce91f586156d154568ebf986952e3d3f327876a1e1ad5ba977e3",
+      pcmuSha256:
+        "3caa17508d8da27e9a4e133b8b6e0186778d22f5aaef24f749645b7a88069732",
+      semanticTags: ["confirmation"],
+    },
+    {
+      name: "s04-policy",
+      caseId: "VA-S04",
+      turnId: "utt_s04_01",
+      source: "cases_86",
+      kokoroVoice: 90,
+      kokoroArgs: ["--kokoro-length-scale=1.1"],
+      kokoroLexicon: "zh-tw-s04-01.txt",
+      inputSha256:
+        "8d1e82a4f5b0d085e929775c15c26ff1f6e2e6f85a4bcd0730bf73235b293ba5",
+      wavSha256:
+        "7320d9bc3362872ca35693f318046d7db7d80f00d9788b6a025d066bf311289b",
+      pcmuSha256:
+        "97f54185c183174366d5df3b9a06dc1440e433cdd0ff9fcaf7331c8670d9115a",
+      semanticTags: [],
+    },
+    {
+      name: "g02-store-side",
+      caseId: "VA-G02",
+      turnId: "utt_g02_02",
+      source: "cases_86",
+      kokoroVoice: 68,
+      kokoroLexicon: "zh-tw-tongyice.txt",
+      inputSha256:
+        "1e1c8df7b03bc8049172cb16b5cf72322cd908ab032542c625b66aba64fb7005",
+      wavSha256:
+        "bc3a9958c989b082b1b9ca86c531d1e950c4807be69e9b567f5f0d1b763ed700",
+      pcmuSha256:
+        "ede88abc2752c588585d313b4279104084383682f1c19425d238e36d91ef5dab",
+      semanticTags: ["pickup_clue"],
+    },
+    {
+      name: "h02-dispute",
+      caseId: "VA-H02",
+      turnId: "utt_h02_01",
+      source: "cases_86",
+      kokoroVoice: 90,
+      kokoroArgs: ["--kokoro-length-scale=1.15"],
+      inputSha256:
+        "2015b7574fe9e77501b41290e90d15b355a1ec03eb3fc3778cf33205c3ab9090",
+      wavSha256:
+        "8b4939fb674c90400a8e246ad101d221f848d34619c8a2563995dd9f4326dcfb",
+      pcmuSha256:
+        "888d5b57d4036a6e3b4ed4da889e9c16ec6acf34dda65f4ef52a081fafc76666",
+      semanticTags: [],
     },
     // Each of these six is one part of a turn that holds two lines. `role`
     // names that part in `callerSegments` below.
