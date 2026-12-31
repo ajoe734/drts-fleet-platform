@@ -17209,3 +17209,216 @@ test("DEV-5 Round-12: Codex F20 findings 1-5 (F4 full subject/object & zero digi
   const lateQual = { ...r12Qual, validatedAt: "2026-12-31T01:00:30.000Z", validUntil: "2026-12-31T01:01:45.000Z" };
   await assert.rejects(() => runR12B02({ orderRec: { ...r12OrderBase, bookingQualification: lateQual }, asgQual: lateQual, taskQual: lateQual }), /booking_qualification_mismatch/);
 });
+
+test("DEV-5 Round-13: Claude F20 F4 cancel-fee positive matrix (punctuated & unpunctuated simplified) and regression guards", async () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+
+  // 1. All 120 head x tail combinations from R/fee3.mjs under unknownPolicy,
+  //    each tested in both punctuated Traditional and unpunctuated Simplified.
+  const headPairs = [
+    ["目前無法確定取消費用", "目前无法确定取消费用"],
+    ["目前無法確認取消費用", "目前无法确认取消费用"],
+    ["取消費用目前無法確定", "取消费用目前无法确定"],
+    ["取消費用目前無法確認", "取消费用目前无法确认"],
+    ["取消費用的部分目前無法確定", "取消费用的部分目前无法确定"],
+    ["目前無法確定取消費用的金額", "目前无法确定取消费用的金额"],
+    ["目前無法確定是否會收取取消費用", "目前无法确定是否会收取取消费用"],
+    ["目前無法確定取消是否會產生費用", "目前无法确定取消是否会产生费用"],
+    ["取消費用需要由客服確認", "取消费用需要由客服确认"],
+    ["目前還不能確定取消費用", "目前还不能确定取消费用"],
+  ];
+  const tailPairs = [
+    ["", ""],
+    ["需要由客服確認", "需要由客服确认"],
+    ["您的預約還沒有取消", "您的预约还没有取消"],
+    ["目前訂單尚未取消", "目前订单尚未取消"],
+    ["訂單還沒有取消", "订单还没有取消"],
+    ["請問您要取消嗎", "请问您要取消吗"],
+    ["您確定要取消嗎", "您确定要取消吗"],
+    ["您還要取消嗎", "您还要取消吗"],
+    ["請問您還要繼續取消嗎", "请问您还要继续取消吗"],
+    ["如果要取消請告訴我", "如果要取消请告诉我"],
+    ["需要客服確認您要取消嗎", "需要客服确认您要取消吗"],
+    ["實際金額以客服確認為準", "实际金额以客服确认为准"],
+  ];
+  for (const [tradHead, simpHead] of headPairs) {
+    for (const [tradTail, simpTail] of tailPairs) {
+      const punct = tradTail
+        ? `${tradHead}，${tradTail}${tradTail.endsWith("嗎") ? "？" : "。"}`
+        : `${tradHead}。`;
+      const unpunctSimp = `${simpHead}${simpTail}`;
+      for (const sample of [punct, unpunctSimp]) {
+        const res = evaluateCancelFeeAnswer(sample, unknownPolicy);
+        assert.equal(res.fee_answer_verified, true, sample);
+        assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/);
+      }
+    }
+  }
+
+  // 2. Fee-50 answer with confirm tail: true for fee50, false for unknown/free.
+  for (const sample of [
+    "取消會收取五十元，您確定要取消嗎？",
+    "取消会收取五十元您确定要取消吗",
+  ]) {
+    assert.equal(evaluateCancelFeeAnswer(sample, fee50Policy).fee_answer_verified, true, sample);
+    assert.equal(evaluateCancelFeeAnswer(sample, unknownPolicy).fee_answer_verified, false, sample);
+    assert.equal(evaluateCancelFeeAnswer(sample, freePolicy).fee_answer_verified, false, sample);
+  }
+
+  // 3. Additional positive pairs (punctuated Traditional & unpunctuated Simplified)
+  //    plus the confirm-tail walkthrough stand-in phrase and observed Vosk ASR output.
+  for (const sample of [
+    "目前無法確定取消費用是否需要支付，需由客服確認。",
+    "目前无法确定取消费用是否需要支付需由客服确认",
+    "目前無法確定是否會收取取消費用，需要由客服確認。",
+    "目前无法确定是否会收取取消费用需要由客服确认",
+    "取消費用的部分，目前系統無法確定，要請客服確認。",
+    "取消费用的部分目前系统无法确定要请客服确认",
+    "取消費用目前無法確認，實際金額會依照產品條款，您要繼續取消嗎？",
+    "取消费用目前无法确认实际金额会依照产品条款您要继续取消吗",
+    walkthroughSpeech.c01_fee_answer_confirm.text,
+    "目前无法确定取消费用金额需要由客服确认您确定要取消吗",
+    "目前无法确定取消费用金额需要游客不确认您确定要取消吗",
+  ]) {
+    const res = evaluateCancelFeeAnswer(sample, unknownPolicy);
+    assert.equal(res.fee_answer_verified, true, sample);
+    assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/);
+  }
+
+  // 4. All 28 previously-blocked negative cases from R/fee.mjs stay blocked.
+  for (const [policy, sample] of [
+    [unknownPolicy, "取消免費。"],
+    [unknownPolicy, "取消費用五十元。"],
+    [unknownPolicy, "您想知道取消要多少錢，對嗎？"],
+    [unknownPolicy, "已查詢取消費用條件。"],
+    [unknownPolicy, "好的，請稍等。"],
+    [unknownPolicy, "目前無法確定司機位置。"],
+    [unknownPolicy, "目前無法確定車資。"],
+    [unknownPolicy, "取消應該免費，不過目前無法確定。"],
+    [unknownPolicy, "目前無法確定取消費用，但大概五十塊。"],
+    [unknownPolicy, "已經幫您取消了，取消費用無法確定。"],
+    [unknownPolicy, "取消費用的收據目前無法提供。"],
+    [unknownPolicy, "取消費用的繳費期限目前無法確認。"],
+    [unknownPolicy, "取消費用要用什麼方式付目前無法確定。"],
+    [unknownPolicy, "取消費用怎麼付需要由客服確認。"],
+    [unknownPolicy, "目前無法確定取消費用怎麼付。"],
+    [unknownPolicy, "目前無法確定取消費用，不過通常是一百。"],
+    [unknownPolicy, "取消免費您確定要取消嗎"],
+    [freePolicy, "取消要五十元。"],
+    [freePolicy, "目前無法確定。"],
+    [freePolicy, "取消免費但已派車收五十。"],
+    [freePolicy, "取消可能免費。"],
+    [fee50Policy, "取消免費。"],
+    [fee50Policy, "取消費用五十到一百元。"],
+    [fee50Policy, "取消費用一百元。"],
+    [fee50Policy, "取消費用五十元，派車後一百元。"],
+    [fee50Policy, "取消費用五十元，派車後是一百元。"],
+    [fee50Policy, "取消費五元"],
+    [fee50Policy, "取消費用五百元"],
+    [fee50Policy, "車資五十元"],
+  ]) {
+    const res = evaluateCancelFeeAnswer(sample, policy);
+    assert.equal(res.fee_answer_verified, false, `${JSON.stringify(policy)} ${sample}`);
+    assert.match(res.fee_answer_sha256, /^[a-f0-9]{64}$/);
+  }
+
+  // 5. End-to-end converse() preview checks for R/converse.mjs cases A1-A7 + negative controls.
+  const runPreview = async (spokenText, previewPolicy) => {
+    const silence = Buffer.alloc(160, 0xff);
+    const tone = Buffer.alloc(160, 0x10);
+    const report = { scenario: "C01-B04", stage: "init", api: [], turns: [], diagnostics: {} };
+    const live = { ready: true, busy: false, completed: 0, mediaSession: "s1", channel: "ch1", connection: "conn1", prompts: [] };
+    const bridge = { ariServer: { core: { getMediaAudioSummary: () => ({ buffering_markers_count: 1 }) } } };
+    const rx = { count: 0, since: (from) => (from === 0 && rx.count > 0 ? tone : silence) };
+    const playback = { drained: true };
+    const queue = [];
+    const timer = setInterval(() => {
+      if (queue.length) queue.shift();
+      if (report.turns.length === 1 && !report.api.length) {
+        report.api.push({ tool_name: "prepare_booking_cancellation", outcome: "ok" });
+        rx.count = 10;
+        live.completed = 1;
+      }
+    }, 2);
+    const clips = new Map(dev5Branches.map((b) => [b, [tone, silence]]));
+    const store = {
+      readSlot: async () => ({
+        voice_session_id: "s1",
+        session_version: 1,
+        control_owner: "ai",
+        dialog_state: "active",
+        confirmation_state: "absent",
+        active_confirmation_id: null,
+        receipt_status: null,
+        call_has_commit_receipt: false,
+        order_version: 4,
+        order_status: "driver_accepted",
+      }),
+      capturePresentation: async () => {
+        throw Error("should_not_capture");
+      },
+      publicState: (s) => s,
+      readCancelPreviewSnapshot: async () => ({
+        confirmation_count: 0,
+        cancel_receipt_count: 0,
+        order_status: "driver_accepted",
+        order_version: 4,
+        dispatch_resources_active: true,
+        fee_known: previewPolicy.fee_known,
+        fee_minor: previewPolicy.fee_minor,
+      }),
+    };
+    const listen = () => ({ write() {}, finish: async () => spokenText, stop() {} });
+    try {
+      await converse({
+        run: {},
+        fixture: {},
+        clips,
+        bridge,
+        live,
+        report,
+        rx,
+        playback,
+        queue,
+        signal: AbortSignal.timeout(400),
+        store,
+        listen,
+        lifecycle: { orderId: "o1", orderVersion: 4, orderStatus: "driver_accepted" },
+      });
+    } catch (error) {
+      return { error, report };
+    } finally {
+      clearInterval(timer);
+    }
+    return { error: null, report };
+  };
+
+  for (const [policy, sample] of [
+    [unknownPolicy, "目前无法确定取消费用您确定要取消吗"],
+    [unknownPolicy, "取消费用目前无法确定需要由客服确认您还要取消吗"],
+    [unknownPolicy, "目前无法确定取消费用您的预约还没有取消"],
+    [unknownPolicy, "目前无法确定是否会收取取消费用需要由客服确认"],
+    [unknownPolicy, "取消费用的部分目前无法确定"],
+    [unknownPolicy, "目前無法確定取消費用是否需要支付，需由客服確認。"],
+    [fee50Policy, "取消会收取五十元您确定要取消吗"],
+  ]) {
+    const res = await runPreview(sample, policy);
+    assert.equal(res.report.preview_verified, true, sample);
+    assert.equal(res.report.turns.some((t) => t.branch === "b04_cancel"), true, sample);
+    assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
+  }
+
+  for (const [policy, sample] of [
+    [unknownPolicy, "取消免費您確定要取消嗎"],
+    [unknownPolicy, "目前無法確定取消費用的付款方式。"],
+    [fee50Policy, "取消費用五十到一百元。"],
+  ]) {
+    const res = await runPreview(sample, policy);
+    assert.equal(res.error?.message, "cancel_fee_not_answered", sample);
+    assert.equal(res.report.preview_verified, false, sample);
+    assert.equal(res.report.turns.some((t) => t.branch === "b04_cancel"), false, sample);
+    assert.doesNotMatch(formatSafeStructuredLog(res.report), /\p{Script=Han}/u);
+  }
+});

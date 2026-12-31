@@ -16,6 +16,7 @@ import {
 } from "../policy.mjs";
 import {
   b02OnDemandGuardFile,
+  c01ConfirmTailFile,
   eventsFile,
   receiptFile,
   speech,
@@ -217,6 +218,7 @@ class Dialogue {
     this.explicitCancel = false;
     this.sense = null;
     this.b02OnDemandGuard = existsSync(b02OnDemandGuardFile);
+    this.c01ConfirmTail = existsSync(c01ConfirmTailFile);
     this.mismatchAttempts = 0;
     this.mismatchClarified = false;
   }
@@ -381,7 +383,9 @@ class Dialogue {
         });
       if (!this.previewAnswered) {
         this.previewAnswered = true;
-        return this.say("c01_fee_answer");
+        return this.say(
+          this.c01ConfirmTail ? "c01_fee_answer_confirm" : "c01_fee_answer",
+        );
       }
       if (!this.explicitCancel) return;
       this.presented = true;
