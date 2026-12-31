@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -108,10 +108,30 @@ MARKS, HEAD = re.compile(rb"[:=,'\"]"), re.compile(rb"/*([^/:=,'\"]*)")
 PROGRAM_MARKS, PROGRAM_HEAD = re.compile(rb"[^\w./-]"), re.compile(rb"/*([\w.-]*)")
 # The option that the text of a program follows, or is part of.
 PROGRAM_OPTION = re.compile(rb"-\w*[ceE]|--eval\b")
-# A list of paths may be the value of an option or a variable. Unlike the parts of
-# a sentence, an entry that does not begin as a path does is one word.
-LIST_NAME, LIST_MARKS = re.compile(rb"(?:-*[\w.-]+=|-\w)?"), re.compile(rb"[:,]")
-LIST_ENTRY = re.compile(rb"[/.~].*|\S*\s*", re.DOTALL)
+SHORT_OPTION = re.compile(rb"-\w")  # Its value may follow it directly.
+# What separates the entries in a list of paths, and how a line begins that
+# quotes one: `PATH=/one:/two` below the first line is part of a prompt.
+LIST_MARKS, QUOTED_LIST = re.compile(rb"[:,]"), re.compile(rb"\s*-*[\w.-]+=")
+
+# Reading that fails like this has found nothing, or nothing that is ours: the
+# process has exited, the path leads nowhere, it belongs to another user.
+NOTHING = {errno.ENOENT, errno.ENOTDIR, errno.ESRCH, errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENAMETOOLONG}
+
+
+def look(read: Callable, *args):
+    """What a read gives, or None if there is nothing to read.
+
+    Any other failure is not an answer. It is tried again, and then raised: a
+    release is unused only when all that could say otherwise has been read.
+    """
+    for tries_left in (2, 1, 0):
+        try:
+            return read(*args)
+        except OSError as exc:
+            if exc.errno in NOTHING:
+                return None
+            if exc.errno == errno.EINVAL or not tries_left:  # EINVAL: it is not a link.
+                raise
 
 
 @functools.lru_cache(maxsize=None)
@@ -148,9 +168,11 @@ def names_followed(text: bytes, here: bytes, releases_dir: bytes, links: dict[by
         folder, at = at, os.path.join(at, part)
         if at not in links:
             try:
-                links[at] = os.readlink(at)
+                links[at] = look(os.readlink, at) or b""  # Empty when it is not there.
             except OSError as exc:
-                links[at] = None if exc.errno == errno.EINVAL else b""  # Not a link, or not there.
+                if exc.errno != errno.EINVAL:
+                    raise
+                links[at] = None
         target = links[at]
         if target is None:
             continue
@@ -172,7 +194,8 @@ def paths_in_lines(text: bytes, starts: set[int], here: bytes, variable: bool) -
 
     A worker's prompt is one argument of many lines, and what it quotes is not a
     use. A path whose own name has a line break is there under that name. In a
-    list of paths the break is in one entry, and the others are paths as usual.
+    list of paths the break is in one entry, and the others are paths as usual,
+    whatever that one looks like: nothing else tells a list from a prompt.
     """
     found, listed = set(), set()
     for start in starts:
@@ -181,16 +204,19 @@ def paths_in_lines(text: bytes, starts: set[int], here: bytes, variable: bool) -
             continue
         end = re.compile(rb"[^/]{,256}").match(text, line).end()  # No name is longer.
         ends = [end, *(mark.start() for mark in MARKS.finditer(text, line, end))]
-        if any(os.path.lexists(os.path.join(here, text[start:end])) for end in ends):
+        if any(look(os.lstat, os.path.join(here, text[start:end])) for end in ends):
             found.add(start)
-    start = LIST_NAME.match(text).end()
-    parts = LIST_MARKS.split(text[start:])
-    if variable or all(map(LIST_ENTRY.fullmatch, parts)):
-        for part in parts:
-            if b"\n" not in part:
-                found.add(start)
-                listed.add(part)
-            start += len(part) + 1
+    at, quoted = 0, None
+    for entry in LIST_MARKS.split(text):
+        if b"\n" in entry:
+            quoted = None if variable else QUOTED_LIST.match(entry, entry.rindex(b"\n") + 1)
+        elif not quoted:
+            values = {at, *(at + mark.end() for mark in re.finditer(b"=", entry))}
+            if at == 0 and SHORT_OPTION.match(text):
+                values.add(2)
+            found |= values
+            listed |= {entry, *(entry[value - at:] for value in values)}
+        at += len(entry) + 1
     return found, listed
 
 
@@ -201,10 +227,7 @@ def names_used(arguments: bytes, variables: bytes, cwd: Path, releases_dir: Path
     nowhere the process has moved since, or its directory cannot be read, so it
     counts if it is spelled like the end of the path to that name.
     """
-    try:
-        here = os.fsencode(os.readlink(cwd))
-    except OSError:
-        here = os.fsencode(cwd)
+    here = os.fsencode(look(os.readlink, cwd) or cwd)
     folder = os.fsencode(releases_dir)
     used: set[bytes] = set()
     words, before = arguments.split(b"\0"), b""
@@ -215,8 +238,9 @@ def names_used(arguments: bytes, variables: bytes, cwd: Path, releases_dir: Path
         # In a program a backslash may keep the next character from being a mark.
         for text in {word, re.sub(rb"\\(.)", rb"\1", word)} if program else {word}:
             starts, paths = {0, *(mark.end() for mark in marks.finditer(text))}, {text, *MARKS.split(text)}
-            if re.match(rb"-\w", text):
-                starts.add(2)  # The value of an option may follow it directly.
+            if SHORT_OPTION.match(text):
+                starts.add(2)
+                paths.add(MARKS.split(text[2:], 1)[0])
             if b"\n" in text and not program:
                 starts, paths = paths_in_lines(text, starts, here, number >= len(words))
             for start in starts:
@@ -236,8 +260,8 @@ def names_used(arguments: bytes, variables: bytes, cwd: Path, releases_dir: Path
     return used
 
 
-def releases_in_use(releases_dir: Path, releases: Iterable[Path], manifest: dict) -> set[str]:
-    """Releases a live process runs from, or may run from.
+def releases_in_use(releases_dir: Path, releases: Iterable[Path], manifest: dict) -> tuple[set[str], str | None]:
+    """Releases a live process runs from, or may run from; and why that is not known for some process.
 
     Activation moves the pointer, not the processes already running: on
     2026-12-30 the dashboard was still serving from a release several
@@ -261,25 +285,18 @@ def releases_in_use(releases_dir: Path, releases: Iterable[Path], manifest: dict
     activated = manifest.get("activated_at")
     activated_at = datetime.fromisoformat(activated).timestamp() if activated else float("inf")
     used: set[str] = set()
+    unread = None
     for process in Path("/proc").iterdir():
         if not process.name.isdigit() or int(process.name) == os.getpid():
             continue
-        seen = []
-        for name in ("cmdline", "environ", "maps"):
-            try:
-                seen.append((process / name).read_bytes())
-            except OSError:
-                seen.append(b"")
-        names = names_used(*seen[:2], process / "cwd", releases_dir, known, followed)
         try:
-            links = [process / "cwd", process / "exe", *(process / "fd").iterdir()]
-        except OSError:
-            links = [process / "cwd", process / "exe"]
-        for link in links:
-            try:
-                seen.append(os.fsencode(os.readlink(link)))
-            except OSError:
-                pass
+            seen = [look((process / name).read_bytes) or b"" for name in ("cmdline", "environ", "maps")]
+            names = names_used(*seen[:2], process / "cwd", releases_dir, known, followed)
+            links = [process / "cwd", process / "exe", *(look(lambda: list((process / "fd").iterdir())) or ())]
+            seen.extend(os.fsencode(look(os.readlink, link) or b"") for link in links)
+        except OSError as exc:
+            unread = unread or f"what process {process.name} uses could not be read: {exc}"
+            continue
         text = b"\0".join(seen)
         used.update(name for name, pattern in patterns.items() if os.fsencode(name) in names or pattern.search(text))
         # Services are started through the pointer, which does not say which
@@ -294,7 +311,7 @@ def releases_in_use(releases_dir: Path, releases: Iterable[Path], manifest: dict
                 since = 0.0  # Alive, and it may use any of them.
             if since < activated_at:
                 used.update(patterns)
-    return used
+    return used, unread
 
 
 def protected_names(manifest: dict, pointed: Iterable[str], releases: Iterable[Path], keep: int) -> set[str]:
@@ -459,7 +476,7 @@ def prune(args: argparse.Namespace) -> int:
     worktrees = registered_worktrees(args.repo_root)
     releases, pointed, unread = survey(args.releases_dir, worktrees)
     protected = protected_names(manifest, pointed or (), releases, args.keep)
-    in_use = releases_in_use(args.releases_dir, releases, manifest)
+    in_use, unread_process = releases_in_use(args.releases_dir, releases, manifest)
     candidates = []
     # What could not be read or checked stays, and the rest get their turn.
     for release in [*releases, *unread]:
@@ -479,6 +496,8 @@ def prune(args: argparse.Namespace) -> int:
                 reason = "in_use"
             elif pointed is None:
                 reason = "pointer_unreadable"
+            elif unread_process:
+                reason, error = "process_unreadable", unread_process
             else:
                 release_path = release.resolve()
                 nested_worktrees = [path for path in worktrees if release_path in path.parents]

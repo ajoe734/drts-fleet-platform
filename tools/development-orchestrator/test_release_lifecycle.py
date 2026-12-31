@@ -254,7 +254,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
             (other / "active").mkdir(parents=True)
             links = Path(tmpdir) / "links"
             links.mkdir()
-            for name, target in {"old": releases / old, "it's a:b=c": releases / old, "a=b": releases / old, "file": releases / old / "README", "line\nbreak": releases / old,
+            for name, target in {"old": releases / old, "it's a:b=c": releases / old, "a=b": releases / old, "file": releases / old / "README", "line\nbreak": releases / old, "two words": releases / old,
                                  "active": "../repo/.artifacts/releases/active", "again": "active",
                                  "elsewhere": repo, "loop": "loop"}.items():
                 (links / name).symlink_to(target)
@@ -284,7 +284,8 @@ class ReleaseLifecycleTests(unittest.TestCase):
                         for name in ("cmdline", "environ", "stat"):
                             (shown / name).symlink_to(real / name)
                     with showing(shown):
-                        used = LIFECYCLE.releases_in_use(releases, LIFECYCLE.survey(releases, {})[0], manifest)
+                        used, unread = LIFECYCLE.releases_in_use(releases, LIFECYCLE.survey(releases, {})[0], manifest)
+                    self.assertIsNone(unread)
                     return used & {old, spare}
                 finally:
                     process.communicate()
@@ -307,9 +308,17 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("a list of paths, after a line break", either, {"paths": "no where\n:.artifacts/releases/active", "cwd": repo}),
                 ("a list of paths with a line break, a link", {old}, {"paths": f"{links}/it's a:/nowhere\n:{links}/a=b"}),
                 ("a list of paths with a line break, and has left since", either, {"paths": "releases/active:/nowhere\n", "cwd": artifact_root, "moved": True}),
+                ("a list of paths with a line break, below a name", either, {"paths": "/no where\nold=/nowhere:.artifacts/releases/active", "cwd": repo}),
                 ("a list with a line break, as an option", either, {"argument": "--directories=/no where\n,.artifacts/releases/active", "cwd": repo}),
                 ("a list with a line break, of plain names", {old}, {"argument": "links/old:nowhere\n", "cwd": Path(tmpdir)}),
                 ("a list with a line break, in a short option", {old}, {"argument": f"-I{links}/old:/nowhere\n"}),
+                ("a list with a line break, beside words", either, {"argument": "no where\n:.artifacts/releases/active", "cwd": repo}),
+                ("a list with a line break, between words", either, {"argument": "see\nhere:.artifacts/releases/active:or\nthere", "cwd": repo}),
+                ("a list with a line break, a link of two words", {old}, {"argument": "/nowhere\n:links/two words", "cwd": Path(tmpdir)}),
+                ("a list with a line break, of named values", either, {"argument": "name=our pages\n,source=.artifacts/releases/active", "cwd": repo}),
+                ("a list with a line break, and has left since", either, {"argument": "no where\n:releases/active", "cwd": artifact_root, "moved": True}),
+                ("a list with a line break, in a short option, and has left since", either, {"argument": "-Ireleases/active:no where\n", "cwd": artifact_root, "moved": True}),
+                ("a short option, and has left since", either, {"argument": "-Ireleases/active", "cwd": artifact_root, "moved": True}),
                 ("a link with a line break", {old}, {"argument": f"{links}/line\nbreak"}),
                 ("a link with a line break, on the way", {old}, {"argument": f"--set=script={links}/line\nbreak/{service}"}),
                 ("a link with a line break, in a short option", {old}, {"argument": f"-d{links}/line\nbreak"}),
@@ -343,6 +352,9 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("the value of a short option", {old}, {"argument": f"-d{links}/old"}),
                 ("a link elsewhere", set(), {"argument": f"{links}/elsewhere/{service}"}),
                 ("a link that leads nowhere", set(), {"argument": f"{links}/loop/{service}"}),
+                ("a path below a file", set(), {"argument": f"{repo}/README/{service}"}),
+                ("a name that is too long", set(), {"argument": f"{repo}/{'long' * 100}/{service}"}),
+                ("a link that leads nowhere, before a line break", set(), {"argument": f"{links}/loop/line\nbreak"}),
                 ("a sentence", set(), {"argument": "note='see .artifacts/releases/active first'", "cwd": repo}),
                 ("a command name that is not UTF-8", either, {"argument": f"{releases}/active/{service}", "shell": str(odd_name)}),
                 ("a pointer elsewhere", set(), {"argument": f"active/{service}", "cwd": other}),
@@ -352,6 +364,8 @@ class ReleaseLifecycleTests(unittest.TestCase):
                 ("a prompt that begins with a list", set(), {"argument": f"- run_path('.artifacts/releases/active/{service}')\n- fails", "cwd": repo}),
                 ("a prompt that begins with a path", set(), {"argument": f".artifacts/releases/active/{service} fails\nplease check", "cwd": repo}),
                 ("a prompt that quotes a list", set(), {"argument": "please check\nPATH=/nowhere:.artifacts/releases/active:/also\nthanks", "cwd": repo}),
+                ("a prompt that quotes an option", set(), {"argument": "please run\n  --path=/nowhere:.artifacts/releases/active:/also\nthanks", "cwd": repo}),
+                ("a prompt with a path among words", set(), {"argument": "two things, please: see .artifacts/releases/active, then\nsay why", "cwd": repo}),
                 ("a prompt with a path to a line", set(), {"argument": "--prompt=see .artifacts/releases/active:12,\n.artifacts/releases/active, and so on", "cwd": repo}),
                 ("a variable with quotes", set(), {"paths": f"run_path('.artifacts/releases/active/{service}')\nfails", "cwd": repo}),
                 ("a prompt with quotes", set(), {"argument": f"run_path('.artifacts/releases/active/{service}')\nfails", "cwd": repo}),
@@ -417,6 +431,103 @@ class ReleaseLifecycleTests(unittest.TestCase):
             _, entries = prune(repo, artifact_root, "--apply")
             self.assertTrue(entries[linked]["removed"])
             self.assertTrue(entries[quoted]["removed"])
+
+    def test_a_failed_read_does_not_show_that_a_release_is_unused(self) -> None:
+        """Each of these processes shows its release in one place only, and that read fails.
+
+        A process that has exited, or is not ours to read, has nothing to show;
+        some of this user's own never can be read, and must not hold every release.
+        """
+        dashboard = str(ROOT / "tools" / "development-orchestrator" / "bin" / "dashboard_server.py")
+        named, listed, linked, opened, inside, spare = names = [
+            release_name(name) for name in ("named", "listed", "linked", "opened", "inside", "spare")]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo, artifact_root = self._repo_with_old_releases(tmpdir, dict.fromkeys(names))
+            releases, link = artifact_root / "releases", Path(tmpdir) / "line\nbreak"
+            link.symlink_to(releases / linked)
+            pages = f"import os, runpy, sys; sys.argv += ['--directory', os.environ['PAGES'].split(':')[0]]; runpy.run_path({dashboard!r}, run_name='__main__')"
+            ports, running = {}, {}
+
+            def page(name: str) -> bytes:
+                for _ in range(200):
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{ports[name]}/README", timeout=5) as response:
+                            return response.read()
+                    except urllib.error.HTTPError as error:
+                        return str(error).encode()
+                    except OSError:
+                        time.sleep(0.05)  # Not listening yet.
+                return b"no answer"
+
+            try:
+                for name, start, paths in [
+                    (named, [dashboard, "--directory", f".artifacts/releases/{named}"], ""),
+                    (listed, ["-c", pages], f".artifacts/releases/{listed}:/nowhere\n"),
+                    (linked, [dashboard, "--directory", str(link)], ""),
+                ]:
+                    with socket.socket() as free:
+                        free.bind(("127.0.0.1", 0))
+                        ports[name] = free.getsockname()[1]
+                    running[name] = subprocess.Popen([sys.executable, "-B", *start, "--port", str(ports[name])], cwd=repo,
+                                                     env={**os.environ, "PAGES": paths}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                with open(releases / opened / "README", encoding="utf-8") as text:
+                    running[opened] = subprocess.Popen(["sleep", "120"], cwd=repo, stdin=text)
+                running[inside] = subprocess.Popen(["sleep", "120"], cwd=releases / inside)
+                running["other"] = subprocess.Popen(["sleep", "120"], cwd="/")
+                proc = {name: Path("/proc") / str(process.pid) for name, process in running.items()}
+                for name in ports:
+                    self.assertEqual(page(name), b"release test\n", name)
+
+                def judge(faults: list[tuple], times: int, code: int = errno.EIO, *options: str) -> tuple[subprocess.CompletedProcess, dict]:
+                    """Retention, while reading these fails so many times."""
+                    failed: dict[tuple, int] = {}
+                    with contextlib.ExitStack() as patches:
+                        for owner, method in ((Path, "read_bytes"), (Path, "iterdir"), (os, "readlink"), (os, "lstat")):
+                            def read(path, *args, real=getattr(owner, method), method=method, **options):
+                                fault = (method, Path(os.fsdecode(path)))
+                                if fault in faults and failed.get(fault, 0) < times:
+                                    failed[fault] = failed.get(fault, 0) + 1
+                                    raise OSError(code, os.strerror(code), str(path))
+                                return real(path, *args, **options)
+                            patches.enter_context(mock.patch.object(owner, method, read))
+                        judged = prune(repo, artifact_root, *options)
+                    self.assertEqual(set(failed), set(faults))
+                    return judged
+
+                evidence = [("read_bytes", proc[named] / "cmdline"), ("read_bytes", proc[listed] / "environ"), ("lstat", link), ("readlink", link),
+                            ("iterdir", proc[opened] / "fd"), ("readlink", proc[opened] / "fd" / "0"), ("readlink", proc[inside] / "cwd")]
+                for fault in evidence:
+                    with self.subTest(fault[0], path=fault[1].name):
+                        result, entries = judge([fault], 99, errno.EIO, "--apply")
+                        self.assertEqual(result.returncode, 1)
+                        self.assertIn(f"failed to check {spare}: what process ", result.stderr)
+                        self.assertIn("[Errno 5]", entries[spare]["error"])
+                        self.assertLessEqual({entries[name]["reason"] for name in names}, {"in_use", "process_unreadable"})
+                        self.assertEqual(entries[spare]["reason"], "process_unreadable")
+                        self.assertTrue(all((releases / name / "README").is_file() for name in names))
+
+                unreadable = [("read_bytes", proc["other"] / name) for name in ("cmdline", "environ", "maps")]
+                unreadable += [("iterdir", proc["other"] / "fd"), ("readlink", proc["other"] / "cwd"), ("readlink", proc["other"] / "exe")]
+                for code in (errno.EACCES, errno.ESRCH):
+                    result, entries = judge(unreadable, 99, code)
+                    self.assertEqual((result.returncode, entries[spare]["eligible"]), (0, True), errno.errorcode[code])
+
+                result, entries = judge(evidence, 1, errno.EIO, "--apply")
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual({name for name in names if entries[name]["reason"] == "in_use"}, set(names) - {spare})
+                self.assertTrue(entries[spare]["removed"])
+                for name, process in running.items():
+                    self.assertIsNone(process.poll(), name)
+                for name in ports:
+                    self.assertEqual(page(name), b"release test\n", name)
+                self.assertEqual(os.readlink(proc[opened] / "fd" / "0"), str(releases / opened / "README"))
+            finally:
+                for process in running.values():
+                    process.kill()
+                    process.wait()
+
+            _, entries = prune(repo, artifact_root, "--apply")
+            self.assertTrue(all(entries[name]["removed"] for name in names if name != spare))
 
     def test_one_release_that_cannot_be_removed_does_not_stop_the_rest(self) -> None:
         """Git's messages quote paths and hooks, so they need not be valid text."""
