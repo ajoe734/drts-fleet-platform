@@ -121,12 +121,201 @@ interface B02ExpectedStop {
   rawNotes: Array<{ text?: unknown }>;
 }
 
+// Mirrors voice-domain-tool-ports.ts:281-361 (withRequiredWords),
+// voice-confirmation.service.ts:103-140 (sayStop/fitReadback), and maps.mjs:8-18.
+const B02_WEARS = "(?:身?穿|戴|背|撐)著?";
+const B02_GARMENT =
+  "(?:一[件頂副個把條雙])?(?:[深淺]?(?:紅|粉紅|橘|黃|綠|藍|紫|黑|白|灰|棕|咖啡)色?的?)?" +
+  "(?:外套|上衣|襯衫|衣服|長褲|短褲|褲子|裙子|洋裝|帽子|眼鏡|圍巾|鞋子|背包|雨傘)";
+const B02_APPEARANCE = new RegExp(
+  `^(?:我|乘客)?${B02_WEARS}${B02_GARMENT}(?:[和跟、]?(?:${B02_WEARS})?${B02_GARMENT})*$`,
+  "u",
+);
+const B02_SHARED_ROAD =
+  /^(?:中[正山華央興]|民[生權族主]|自[由強]|三民|大同|仁愛|信義|光復|成功|和平|忠孝|建國|文化|博愛|復興)[東西南北]?[一二三四五六]?(?:路|街|大道)(?:[一二三四五六七八九十]段)?(?:[\d一二三四五六七八九十百]+號(?:之\d+)?)?$/u;
+const B02_NO_STOP = "(?:不要|不能|不可以?|別|勿|請勿|禁止)";
+const B02_CROWD = "[很太好有多人車排隊擠塞窄]+";
+const B02_NEAR_LANDMARK =
+  "[^\\s，、的停等請到在去來往走開進改換要是我你他她它那這該此其另前後左右上下東西南北正側門口邊面]{2,4}(?:門口|旁邊|對面|附近)(?:那[邊裡條])?";
+const B02_REJECTS_ROAD = new RegExp(
+  `^(?:我|請)?(?:${B02_NO_STOP}|不是|避[開免])(?:停車?|開|走)?(?:在|到|進)?` +
+    `(?:(?:${B02_NEAR_LANDMARK}(?:、?${B02_CROWD})?|${B02_CROWD})的)?(?<places>[^的]+)$`,
+  "u",
+);
+const B02_ROAD_REJECTED = new RegExp(
+  `^(?<places>.+?)(?:[那這]邊)?(?:${B02_CROWD})?(?:(?:${B02_NO_STOP}|無法)停車?|不對|錯了?)$`,
+  "u",
+);
+
+function b02NamesRoads(places: string | undefined, address: string): boolean {
+  return !!places?.split("、").every((place) => {
+    if (B02_SHARED_ROAD.test(place)) return true;
+    const at = address.indexOf(place);
+    return (
+      /..(?:路|街|大道)(?:\d+號)?$/u.test(place) &&
+      (at === 0 || /[市縣區鄉鎮里村]/u.test(address[at - 1] ?? ""))
+    );
+  });
+}
+
+function b02StandsAlone(clause: string, address: string): boolean {
+  if (clause.startsWith("道路：")) return true;
+  const said = clause.replace(/^地標：/u, "");
+  const rejected = B02_REJECTS_ROAD.exec(said) ?? B02_ROAD_REJECTED.exec(said);
+  return b02NamesRoads(
+    rejected
+      ? rejected.groups?.places
+      : said.replace(/^在?(?:\p{Script=Han}{1,3}[市縣區鄉鎮])*/u, ""),
+    address,
+  );
+}
+
+function b02WithRequiredWords(stop: {
+  address: string;
+  notes: Array<{ text: string; must: string }>;
+}) {
+  const clausesOf = (text: string) => text.split("，");
+  const decided = stop.notes
+    .flatMap(({ text }) => clausesOf(text))
+    .every(
+      (clause) =>
+        B02_APPEARANCE.test(clause) || b02StandsAlone(clause, stop.address),
+    );
+  return {
+    ...stop,
+    notes: stop.notes.map((note) => ({
+      text: note.text,
+      must: decided
+        ? clausesOf(note.text)
+            .filter((clause) => !B02_APPEARANCE.test(clause))
+            .join("，")
+        : note.text,
+    })),
+  };
+}
+
+const B02_PICKUP_STOP_RE =
+  /中山路(?:100|一百|一〇〇|一零零)(?![0-9一二三四五六七八九十])號?/u;
+const B02_DROPOFF_STOP_RE =
+  /中央路(?:20|二十|二零)(?![0-9一二三四五六七八九十])號?/u;
+
+function b02StopBaseAddress(text: unknown): string {
+  return String(text ?? "")
+    .trim()
+    .replace(/(?:（選定接送點：[^）]*）|（乘客描述：[^）]*）)+$/u, "")
+    .trim();
+}
+
+function b02PlanAddressSuffixOk(planAddress: string): boolean {
+  const trimmed = planAddress.trim();
+  const base = b02StopBaseAddress(trimmed);
+  if (!base) return false;
+  const suffix = trimmed.slice(base.length);
+  return suffix === "" || /^（選定接送點：[^）]+）$/u.test(suffix);
+}
+
+function b02NormalizeStopForCompare(text: string): string {
+  return text
+    .replace(/\s+/gu, "")
+    .replace(/臺/gu, "台")
+    .replace(/中山路(?:一百|一〇〇|一零零)/gu, "中山路100")
+    .replace(/中央路(?:二十|二零)/gu, "中央路20");
+}
+
+function b02MatchesStopRole(text: unknown, role: "pickup" | "dropoff"): boolean {
+  const compact = b02StopBaseAddress(text).replace(/\s+/gu, "");
+  if (!compact) return false;
+  if (role === "pickup") {
+    return (
+      B02_PICKUP_STOP_RE.test(compact) && !B02_DROPOFF_STOP_RE.test(compact)
+    );
+  }
+  return (
+    B02_DROPOFF_STOP_RE.test(compact) && !B02_PICKUP_STOP_RE.test(compact)
+  );
+}
+
+function b02AdminBoundaryMatch(a: string, b: string): boolean {
+  if (a === b) return true;
+  const [shortStr, longStr] = a.length <= b.length ? [a, b] : [b, a];
+  const idx = longStr.indexOf(shortStr);
+  if (idx < 0) return false;
+  if (idx > 0 && !/[市縣區鄉鎮里村]/u.test(longStr[idx - 1] ?? "")) return false;
+  return idx + shortStr.length === longStr.length;
+}
+
+function b02AddressMatchesResolved(
+  planAddress: string,
+  addrObj: Record<string, unknown> | null,
+  role: "pickup" | "dropoff",
+): boolean {
+  if (!b02PlanAddressSuffixOk(planAddress)) return false;
+  const planBase = b02StopBaseAddress(planAddress);
+  if (!b02MatchesStopRole(planBase, role)) return false;
+  const candidates = [addrObj?.address, addrObj?.normalizedAddress]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => b02StopBaseAddress(v));
+  for (const cand of candidates) {
+    if (!b02MatchesStopRole(cand, role)) return false;
+  }
+  if (candidates.length === 0) return true;
+  const normPlan = b02NormalizeStopForCompare(planBase);
+  return candidates.some((cand) =>
+    b02AdminBoundaryMatch(normPlan, b02NormalizeStopForCompare(cand)),
+  );
+}
+
+function b02ValidateLocationStop(
+  location: unknown,
+  role: "pickup" | "dropoff",
+): boolean {
+  if (!location || typeof location !== "object" || Array.isArray(location)) {
+    return false;
+  }
+  const loc = location as Record<string, unknown>;
+  const addr =
+    loc.address && typeof loc.address === "object" && !Array.isArray(loc.address)
+      ? (loc.address as Record<string, unknown>)
+      : null;
+  const expectedPlaceId = role === "pickup" ? "audio-pickup" : "audio-dropoff";
+  const placeIds = [loc.placeId, addr?.placeId].filter(
+    (v) => v !== undefined && v !== null,
+  );
+  if (placeIds.some((id) => id !== expectedPlaceId)) return false;
+  const addrCandidates = [addr?.address, addr?.normalizedAddress].filter(
+    (v): v is string => typeof v === "string" && v.trim().length > 0,
+  );
+  const plan =
+    loc.pickupPlan && typeof loc.pickupPlan === "object" && !Array.isArray(loc.pickupPlan)
+      ? (loc.pickupPlan as Record<string, unknown>)
+      : null;
+  const planReadback =
+    plan?.readback && typeof plan.readback === "object" && !Array.isArray(plan.readback)
+      ? (plan.readback as Record<string, unknown>)
+      : null;
+  if (addrCandidates.length === 0 && !planReadback?.address) {
+    return false;
+  }
+  for (const cand of addrCandidates) {
+    if (!b02MatchesStopRole(cand, role)) return false;
+  }
+  if (planReadback) {
+    if (typeof planReadback.address !== "string") return false;
+    if (!b02AddressMatchesResolved(planReadback.address, addr, role)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function b02ExtractStop(
   location: unknown,
   fallback: string,
   needs: readonly string[],
   instructions: string,
-): B02ExpectedStop {
+  role: "pickup" | "dropoff",
+): B02ExpectedStop | null {
+  if (!b02ValidateLocationStop(location, role)) return null;
   const loc =
     location && typeof location === "object" && !Array.isArray(location)
       ? (location as Record<string, unknown>)
@@ -141,25 +330,22 @@ function b02ExtractStop(
       : null;
   if (planReadback && typeof planReadback.address === "string") {
     const rawNotes = Array.isArray(planReadback.notes)
-      ? (planReadback.notes as Array<{ text?: unknown; must?: unknown }>)
+      ? (planReadback.notes as Array<{ text?: unknown }>).filter(
+          (note): note is { text: string } =>
+            !!note && typeof note.text === "string",
+        )
       : [];
-    const notes = rawNotes
-      .filter(
-        (note): note is { text: string; must?: unknown } =>
-          !!note &&
-          typeof note.text === "string" &&
-          !needs.includes(note.text),
-      )
+    const required = b02WithRequiredWords({
+      address: planReadback.address,
+      notes: rawNotes.map((note) => ({ text: note.text, must: note.text })),
+    });
+    const notes = required.notes
+      .filter((note) => !needs.includes(note.text))
       .map((note) => ({
         text: note.text,
-        must:
-          note.text === instructions
-            ? note.text
-            : typeof note.must === "string"
-              ? note.must
-              : note.text,
+        must: note.text === instructions ? note.text : note.must,
       }));
-    return { address: planReadback.address, notes, rawNotes };
+    return { address: required.address, notes, rawNotes };
   }
   const addr =
     loc?.address && typeof loc.address === "object" && !Array.isArray(loc.address)
@@ -172,76 +358,22 @@ function b02ExtractStop(
   return { address: text, notes: [], rawNotes: [] };
 }
 
-function b02NoteMatchesOption(
-  actual: string,
-  note: { text: string; must: string },
-): { ok: boolean; shortened: boolean } {
-  if (actual === note.text) return { ok: true, shortened: false };
-  if (actual === note.must && note.must !== note.text) {
-    return { ok: true, shortened: true };
-  }
-  const fullClauses = note.text.split("，").filter(Boolean);
-  const actualClauses = actual.split("，").filter(Boolean);
-  if (actualClauses.length > 0 && actualClauses.length < fullClauses.length) {
-    let idx = 0;
-    for (const c of actualClauses) {
-      while (idx < fullClauses.length && fullClauses[idx] !== c) idx++;
-      if (idx >= fullClauses.length) return { ok: false, shortened: false };
-      idx++;
-    }
-    return { ok: true, shortened: true };
-  }
-  return { ok: false, shortened: false };
-}
-
-function b02MatchSpokenStop(
-  actualText: string,
-  expectedStop: B02ExpectedStop,
-): { ok: boolean; mustShorten: boolean } {
-  if (expectedStop.notes.length === 0) {
-    return actualText === expectedStop.address
-      ? { ok: true, mustShorten: false }
-      : { ok: false, mustShorten: false };
-  }
-  if (actualText === expectedStop.address) {
-    const canDropAll = expectedStop.notes.every((n) => n.must !== n.text);
-    return canDropAll
-      ? { ok: true, mustShorten: true }
-      : { ok: false, mustShorten: false };
-  }
-  const prefix = `${expectedStop.address}（乘客描述：`;
-  if (!actualText.startsWith(prefix) || !actualText.endsWith("）")) {
-    return { ok: false, mustShorten: false };
-  }
-  const inner = actualText.slice(prefix.length, -1);
-  const parts = inner.split("、");
-  let pIdx = 0;
+function b02RenderStop(
+  stop: B02ExpectedStop,
+  max: number | undefined,
+): { spoken: string; shortened: boolean } {
   let shortened = false;
-  for (const note of expectedStop.notes) {
-    if (!note.text) continue;
-    const part = parts[pIdx];
-    if (part === undefined) {
-      if (note.must === "") {
-        shortened = true;
-        continue;
-      }
-      return { ok: false, mustShorten: false };
-    }
-    const m = b02NoteMatchesOption(part, note);
-    if (!m.ok) {
-      if (note.must === "") {
-        shortened = true;
-        continue;
-      }
-      return { ok: false, mustShorten: false };
-    }
-    shortened = shortened || m.shortened;
-    pIdx++;
-  }
-  if (pIdx !== parts.length) {
-    return { ok: false, mustShorten: false };
-  }
-  return { ok: true, mustShorten: shortened };
+  const heard = stop.notes
+    .map((note) => {
+      if (max === undefined || note.text.length <= max) return note.text;
+      shortened ||= note.must !== note.text;
+      return note.must;
+    })
+    .filter(Boolean);
+  const spoken = heard.length
+    ? `${stop.address}（乘客描述：${heard.join("、")}）`
+    : stop.address;
+  return { spoken, shortened };
 }
 
 function isB02AuthoritativeReadback(
@@ -308,22 +440,52 @@ function isB02AuthoritativeReadback(
       return false;
     const instructions = b02SayInstructions(payload.passengerInstructions ?? "");
     const pickupStop = payload.pickupLocation
-      ? b02ExtractStop(payload.pickupLocation, "已驗證上車點", needsRaw, instructions)
+      ? b02ExtractStop(
+          payload.pickupLocation,
+          "已驗證上車點",
+          needsRaw,
+          instructions,
+          "pickup",
+        )
       : null;
     const dropoffStop = payload.dropoffLocation
-      ? b02ExtractStop(payload.dropoffLocation, "已驗證下車點", needsRaw, instructions)
+      ? b02ExtractStop(
+          payload.dropoffLocation,
+          "已驗證下車點",
+          needsRaw,
+          instructions,
+          "dropoff",
+        )
       : null;
-    let pickupMatch = { ok: true, mustShorten: false };
-    let dropoffMatch = { ok: true, mustShorten: false };
-    if (pickupStop) {
-      pickupMatch = b02MatchSpokenStop(pickupText, pickupStop);
-      if (!pickupMatch.ok) return false;
+    if (payload.pickupLocation && !pickupStop) return false;
+    if (payload.dropoffLocation && !dropoffStop) return false;
+    if (
+      (!pickupStop && !b02MatchesStopRole(pickupText, "pickup")) ||
+      (!dropoffStop && !b02MatchesStopRole(dropoffText, "dropoff"))
+    ) {
+      return false;
     }
-    if (dropoffStop) {
-      dropoffMatch = b02MatchSpokenStop(dropoffText, dropoffStop);
-      if (!dropoffMatch.ok) return false;
+    const maxCandidates: Array<number | undefined> = !isBrief
+      ? [undefined]
+      : [Infinity, 15, 8, 0];
+    let stopsMatched = false;
+    for (const max of maxCandidates) {
+      const pu = pickupStop
+        ? b02RenderStop(pickupStop, max)
+        : { spoken: pickupText, shortened: false };
+      const dr = dropoffStop
+        ? b02RenderStop(dropoffStop, max)
+        : { spoken: dropoffText, shortened: false };
+      if (
+        pu.spoken === pickupText &&
+        dr.spoken === dropoffText &&
+        (pu.shortened || dr.shortened) === shortenedNote
+      ) {
+        stopsMatched = true;
+        break;
+      }
     }
-    if (!pickupStop && !dropoffStop && pickupText === dropoffText) return false;
+    if (!stopsMatched) return false;
     const repeated = [pickupStop, dropoffStop].some(
       (stop) =>
         !!stop && stop.rawNotes.some((note) => note?.text === instructions),
@@ -340,19 +502,15 @@ function isB02AuthoritativeReadback(
       ? "，預估費率依跳表計費"
       : "";
     if (actualTail !== `${expectedConditions}${expectedFare}`) return false;
-    const anyNotes =
-      (pickupStop?.notes.length ?? 0) > 0 ||
-      (dropoffStop?.notes.length ?? 0) > 0;
-    if (!anyNotes && shortenedNote) return false;
-    if (
-      (pickupMatch.mustShorten || dropoffMatch.mustShorten) &&
-      !shortenedNote
-    )
-      return false;
     return true;
   }
 
-  return actualTail === "" && !shortenedNote && pickupText !== dropoffText;
+  return (
+    actualTail === "" &&
+    !shortenedNote &&
+    b02MatchesStopRole(pickupText, "pickup") &&
+    b02MatchesStopRole(dropoffText, "dropoff")
+  );
 }
 
 function isB03AuthoritativeReadback(
@@ -677,6 +835,9 @@ type RawSlotRow = Omit<
   | "change_timing_only"
 > & {
   order_aggregate_version: number | string | null;
+  order_source?: string | null;
+  order_service_bucket?: string | null;
+  order_created_at?: string | Date | null;
   order_timing_mode: string | null;
   order_dispatch_semantics: string | null;
   order_service_product_code: string | null;
@@ -764,6 +925,9 @@ export async function readSlotInExecutor(
                 END AS order_id,
            target_o.status AS order_status,
            target_o.aggregate_version AS order_aggregate_version,
+           target_o.order_source AS order_source,
+           target_o.service_bucket AS order_service_bucket,
+           target_o.created_at AS order_created_at,
            target_o.timing_mode AS order_timing_mode,
            target_o.dispatch_semantics AS order_dispatch_semantics,
            target_o.service_product_code AS order_service_product_code,
@@ -812,6 +976,9 @@ export async function readSlotInExecutor(
   if (!row) return undefined;
   const {
     order_aggregate_version,
+    order_source,
+    order_service_bucket,
+    order_created_at,
     order_timing_mode,
     order_dispatch_semantics,
     order_service_product_code,
@@ -923,6 +1090,9 @@ export async function readSlotInExecutor(
             order_id: options.orderId,
             status: row.order_status,
             aggregate_version: order_aggregate_version,
+            order_source,
+            service_bucket: order_service_bucket,
+            created_at: order_created_at,
             timing_mode: order_timing_mode,
             dispatch_semantics: order_dispatch_semantics,
             service_product_code: order_service_product_code,
@@ -976,8 +1146,14 @@ export async function readSlotInExecutor(
           fixture,
         })
       : undefined;
+  const resolvedRouteMatches =
+    row.effect === "create_booking" && rest.route_matches === true && payload !== null
+      ? b02ValidateLocationStop(payload.pickupLocation, "pickup") &&
+        b02ValidateLocationStop(payload.dropoffLocation, "dropoff")
+      : rest.route_matches;
   return {
     ...rest,
+    route_matches: resolvedRouteMatches,
     time_zone: resolvedTimeZone,
     order_record_status: orderRecordStatus,
     order_record_id: orderRecordId,
@@ -1263,16 +1439,19 @@ export async function offered(
   };
 }
 
-const ORDER_COLUMNS = `order_id, status, aggregate_version, timing_mode, dispatch_semantics, service_product_code, runtime_profile_code, record`;
+const ORDER_COLUMNS = `order_id, status, aggregate_version, order_source, service_bucket, timing_mode, dispatch_semantics, service_product_code, runtime_profile_code, created_at, record`;
 
 type OrderRow = {
   order_id: string;
   status: string;
-  aggregate_version?: number | string | null;
-  timing_mode?: string | null;
-  dispatch_semantics?: string | null;
-  service_product_code?: string | null;
-  runtime_profile_code?: string | null;
+  aggregate_version?: number | string | null | undefined;
+  order_source?: string | null | undefined;
+  service_bucket?: string | null | undefined;
+  timing_mode?: string | null | undefined;
+  dispatch_semantics?: string | null | undefined;
+  service_product_code?: string | null | undefined;
+  runtime_profile_code?: string | null | undefined;
+  created_at?: string | Date | null | undefined;
   record: Record<string, unknown>;
 };
 
@@ -1933,7 +2112,13 @@ function assertConfirmedBeforeExecution(
     throw Error("confirmation_state_mismatch");
   }
   for (const value of timestamps) {
-    if (!isExplicitIsoInstant(value) || confirmedAtMs > Date.parse(value)) {
+    const tsMs =
+      value instanceof Date
+        ? value.getTime()
+        : isExplicitIsoInstant(value)
+          ? Date.parse(value)
+          : NaN;
+    if (!Number.isFinite(tsMs) || confirmedAtMs > tsMs) {
       throw Error("confirmation_state_mismatch");
     }
   }
@@ -1996,6 +2181,7 @@ function assertBookingQualificationValidity(
     evaluatedAtMs > validatedAtMs ||
     validUntilMs <= validatedAtMs ||
     validUntilMs > validatedAtMs + 120_000 ||
+    validUntilMs > evaluatedAtMs + 120_000 ||
     validUntilMs <= confirmedAtMs
   ) {
     throw Error(errorCode);
@@ -2012,7 +2198,7 @@ function assertBookingQualificationValidity(
       errorCode,
     );
     if (
-      parsed.resolvedMs > validatedAtMs ||
+      parsed.resolvedMs > evaluatedAtMs ||
       sValidUntilMs <= parsed.resolvedMs ||
       sValidUntilMs > parsed.resolvedMs + 240_000
     ) {
@@ -2048,6 +2234,7 @@ function assertBookingQualificationValidity(
         addr.resolvedAt !== prevAddr.resolvedAt;
       if (refreshed) {
         if (
+          parsed.resolvedMs < confirmedAtMs ||
           sValidUntilMs !== parsed.resolvedMs + 120_000 ||
           validatedAtMs - parsed.resolvedMs >= 120_000
         ) {
@@ -2402,6 +2589,7 @@ function isOrderDualConsistent(
         ? Number(rawColVer)
         : NaN;
   const recVer = Number(rec.aggregateVersion ?? NaN);
+  const sqlCreatedMs = parseTimestampMs(order.created_at);
   return (
     order.order_id === expectedOrderId &&
     rec.orderId === expectedOrderId &&
@@ -2410,6 +2598,13 @@ function isOrderDualConsistent(
     Number.isSafeInteger(colVer) &&
     Number.isSafeInteger(recVer) &&
     colVer === recVer &&
+    typeof rec.orderSource === "string" &&
+    order.order_source === rec.orderSource &&
+    typeof rec.serviceBucket === "string" &&
+    order.service_bucket === rec.serviceBucket &&
+    isExplicitIsoInstant(rec.createdAt) &&
+    Number.isFinite(sqlCreatedMs) &&
+    sqlCreatedMs === Date.parse(rec.createdAt) &&
     typeof rec.timingMode === "string" &&
     order.timing_mode === rec.timingMode &&
     typeof rec.dispatchSemantics === "string" &&
@@ -2809,12 +3004,18 @@ export async function readScheduledBooking(
       receipt.call_id !== presentation.callId
     )
       throw Error("booking_receipt_mismatch");
-    const { rows: crmRows } = await tx.query<{ caller_phone: string | null }>(
-      `SELECT nullif(record->>'callerPhone', '') AS caller_phone
+    const { rows: crmRows } = await tx.query<{ caller_phone: unknown }>(
+      `SELECT record->'callerPhone' AS caller_phone
          FROM crm.phase1_call_sessions WHERE call_id = $1`,
       [slot.call_id],
     );
-    const callerPhone = crmRows[0]?.caller_phone ?? null;
+    const rawCallerPhone = crmRows.length === 1 ? crmRows[0]?.caller_phone : null;
+    const callerPhone =
+      typeof rawCallerPhone === "string" &&
+      rawCallerPhone.trim().length > 0 &&
+      rawCallerPhone.trim() !== "unknown"
+        ? rawCallerPhone.trim()
+        : null;
     const { rows: orders } = await tx.query<OrderRow>(
       `SELECT ${ORDER_COLUMNS} FROM ops.phase1_owned_orders WHERE order_id = $1`,
       [slot.order_id],
@@ -2822,9 +3023,17 @@ export async function readScheduledBooking(
     const [order] = orders;
     if (!order || orders.length !== 1) throw Error("missing_order");
     const rec = order.record;
+    assertConfirmedBeforeExecution(confirmation, [
+      rec.createdAt,
+      order.created_at,
+    ]);
     const bookingActor = asRecord(rec.bookingActor);
     if (
       !isOrderDualConsistent(order, slot.order_id) ||
+      order.order_source !== "phone" ||
+      rec.orderSource !== "phone" ||
+      order.service_bucket !== "standard_taxi" ||
+      rec.serviceBucket !== "standard_taxi" ||
       order.timing_mode !== "scheduled" ||
       order.dispatch_semantics !== "reservation" ||
       order.service_product_code !== "taxi_reservation" ||
@@ -2915,10 +3124,11 @@ export async function readScheduledBooking(
       !UUID_V4_RE.test(validationReference) ||
       req.policyVersion !==
         `voice-v1:${scopeVersion}:${catalog.runtimePolicyUpdatedAt}:${catalog.serviceProductUpdatedAt}` ||
-      (callerPhone &&
-        (passengerContact.phone !== callerPhone ||
-          bookerContact.phone !== callerPhone ||
-          !isDeepStrictEqual(rec.passenger, req.passengerContact)))
+      !callerPhone ||
+      passengerContact.phone !== callerPhone ||
+      bookerContact.phone !== callerPhone ||
+      !nonEmptyString(asRecord(rec.passenger).phone) ||
+      !isDeepStrictEqual(rec.passenger, req.passengerContact)
     )
       throw Error("booking_requirements_mismatch");
     // Proposal <-> Qualification <-> Order location & service area consistency
@@ -2940,7 +3150,11 @@ export async function readScheduledBooking(
       !isDeepStrictEqual(qualPickup, payload.pickupLocation) ||
       !isDeepStrictEqual(qualDropoff, payload.dropoffLocation) ||
       !isDeepStrictEqual(rec.pickup, qualPickup.address) ||
-      !isDeepStrictEqual(rec.dropoff, qualDropoff.address)
+      !isDeepStrictEqual(rec.dropoff, qualDropoff.address) ||
+      !b02ValidateLocationStop(payload.pickupLocation, "pickup") ||
+      !b02ValidateLocationStop(payload.dropoffLocation, "dropoff") ||
+      !b02ValidateLocationStop(qualPickup, "pickup") ||
+      !b02ValidateLocationStop(qualDropoff, "dropoff")
     )
       throw Error("booking_qualification_mismatch");
     if (
@@ -2953,6 +3167,7 @@ export async function readScheduledBooking(
       throw Error("readback_content_mismatch");
     assertConfirmedBeforeExecution(confirmation, [
       rec.createdAt,
+      order.created_at,
       qualification.validatedAt,
       serviceArea.evaluatedAt,
     ]);
@@ -2960,6 +3175,9 @@ export async function readScheduledBooking(
       confirmedAtMs: parseTimestampMs(confirmation.confirmed_at),
       errorCode: "booking_qualification_mismatch",
     });
+    if (Date.parse(String(rec.createdAt)) > Date.parse(String(serviceArea.evaluatedAt))) {
+      throw Error("booking_qualification_mismatch");
+    }
     assertAutonomousServiceAreaQualification(
       serviceArea,
       qualPickupAddr,
@@ -3034,6 +3252,14 @@ export async function readScheduledBooking(
       );
       if (
         !orderQualNorm ||
+        !isExplicitIsoInstant(assignment.record.createdAt) ||
+        Date.parse(String(qualification.validatedAt)) >
+          Date.parse(String(assignment.record.createdAt)) ||
+        Date.parse(String(rec.createdAt)) >
+          Date.parse(String(assignment.record.createdAt))
+      )
+        throw Error("booking_qualification_mismatch");
+      if (
         assignment.record.serviceProductCode !== rec.serviceProductCode ||
         task.record.serviceProductCode !== rec.serviceProductCode ||
         !isDeepStrictEqual(assignmentQualNorm, orderQualNorm) ||
@@ -3286,6 +3512,10 @@ export async function readChangedBooking(
     const changeTimingRec = asRecord(asRecord(newProposal.payload?.changes).timing);
     if (
       !isOrderDualConsistent(order, previousOrderId) ||
+      order.order_source !== "phone" ||
+      rec.orderSource !== "phone" ||
+      order.service_bucket !== "standard_taxi" ||
+      rec.serviceBucket !== "standard_taxi" ||
       order.timing_mode !== "scheduled" ||
       order.dispatch_semantics !== "reservation" ||
       order.service_product_code !== "taxi_reservation" ||
@@ -3331,6 +3561,15 @@ export async function readChangedBooking(
       !UUID_V4_RE.test(validationReference) ||
       validationReference === newProposal.proposal_ref ||
       validationReference === previousProposalRef ||
+      (previousOrder &&
+        (!nonEmptyString(
+          asRecord(previousOrder.bookingRequirements).validationReference,
+        ) ||
+          validationReference ===
+            nonEmptyString(
+              asRecord(previousOrder.bookingRequirements).validationReference,
+            ))) ||
+      !isDeepStrictEqual(rec.passenger, req.passengerContact) ||
       qualPickup.operationalStatus !== "eligible" ||
       qualDropoff.operationalStatus !== "eligible" ||
       !isDeepStrictEqual(rec.pickup, qualPickupAddr) ||
@@ -3787,7 +4026,8 @@ export async function readCancelPreviewSnapshot(
       (typeof asRecord(reqObj.passengerContact).phone !== "string" ||
         !String(asRecord(reqObj.passengerContact).phone).trim() ||
         typeof asRecord(reqObj.bookerContact).phone !== "string" ||
-        !String(asRecord(reqObj.bookerContact).phone).trim());
+        !String(asRecord(reqObj.bookerContact).phone).trim() ||
+        !isDeepStrictEqual(rec.passenger, reqObj.passengerContact));
     const cancelableUntilPast =
       typeof rec.cancelableUntil === "string" &&
       rec.cancelableUntil.length > 0 &&
@@ -3844,6 +4084,10 @@ export async function readCancelPreviewSnapshot(
     // Priority 3: dispatch-system status or version drift (incl. dual-state mismatch).
     if (
       !isOrderDualConsistent(order, input.orderId) ||
+      order.order_source !== "phone" ||
+      rec.orderSource !== "phone" ||
+      order.service_bucket !== "standard_taxi" ||
+      rec.serviceBucket !== "standard_taxi" ||
       order.status !== input.expectedOrderStatus ||
       orderVersion !== input.expectedOrderVersion
     )
@@ -4163,6 +4407,10 @@ export async function readCancelledBooking(
     );
     if (
       !isOrderDualConsistent(order, previousOrderId) ||
+      order.order_source !== "phone" ||
+      rec.orderSource !== "phone" ||
+      order.service_bucket !== "standard_taxi" ||
+      rec.serviceBucket !== "standard_taxi" ||
       order.timing_mode !== "scheduled" ||
       order.dispatch_semantics !== "reservation" ||
       order.service_product_code !== "taxi_reservation" ||
@@ -4205,6 +4453,7 @@ export async function readCancelledBooking(
       !nonEmptyString(passengerObj.phone) ||
       !nonEmptyString(asRecord(reqObj.passengerContact).phone) ||
       !nonEmptyString(asRecord(reqObj.bookerContact).phone) ||
+      !isDeepStrictEqual(rec.passenger, reqObj.passengerContact) ||
       (qual.scopeVersion !== undefined &&
         (!Number.isSafeInteger(Number(qual.scopeVersion)) ||
           Number(qual.scopeVersion) <= 0)) ||

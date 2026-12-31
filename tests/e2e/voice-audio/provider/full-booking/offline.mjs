@@ -7821,6 +7821,9 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
     const basePreviewOrderRecord = {
       orderId: orderRecordId,
       status: orderRecordStatus,
+      orderSource: "phone",
+      serviceBucket: "standard_taxi",
+      createdAt: "2026-12-26T22:00:00.000Z",
       brandId: "b1",
       resourceScopeId: "sc1",
       operatingUnitId: null,
@@ -7850,6 +7853,9 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
             order_id: "o1",
             status: orderStatus,
             aggregate_version: orderVersion,
+            order_source: "phone",
+            service_bucket: "standard_taxi",
+            created_at: "2026-12-26T22:00:00.000Z",
             timing_mode: "scheduled",
             dispatch_semantics: "reservation",
             service_product_code: "taxi_reservation",
@@ -8137,6 +8143,9 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
                         order_id: "o1",
                         status: "driver_accepted",
                         aggregate_version: 5,
+                        order_source: "phone",
+                        service_bucket: "standard_taxi",
+                        created_at: "2026-12-31T01:00:00.000Z",
                         timing_mode: "scheduled",
                         dispatch_semantics: "reservation",
                         service_product_code: "taxi_reservation",
@@ -8145,6 +8154,9 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
                           orderId: "o1",
                           status: "driver_accepted",
                           aggregateVersion: 5,
+                          orderSource: "phone",
+                          serviceBucket: "standard_taxi",
+                          createdAt: "2026-12-31T01:00:00.000Z",
                           timingMode: "scheduled",
                           dispatchSemantics: "reservation",
                           serviceProductCode: "taxi_reservation",
@@ -8184,7 +8196,7 @@ test("DEV-5 converse aborts immediately on C01 preview confirmation or unauthori
             fn({
               query: async (sql) => {
                 if (sql.includes("FROM ops.phase1_owned_orders"))
-                  return { rows: [{ order_id: "o1", status: "driver_accepted", aggregate_version: 5, timing_mode: "scheduled", dispatch_semantics: "reservation", service_product_code: "taxi_reservation", runtime_profile_code: "ordinary_taxi", record: { orderId: "o1", status: ordRecStatus, aggregateVersion: 5, timingMode: "scheduled", dispatchSemantics: "reservation", serviceProductCode: "taxi_reservation", runtimeProfileCode: "ordinary_taxi", reservationWindowStart: "2027-01-01T01:00:00.000Z", bookingQualification: { requestedAt: "2027-01-01T01:00:00.000Z" }, passenger: {} } }] };
+                  return { rows: [{ order_id: "o1", status: "driver_accepted", aggregate_version: 5, order_source: "phone", service_bucket: "standard_taxi", created_at: "2026-12-31T01:00:00.000Z", timing_mode: "scheduled", dispatch_semantics: "reservation", service_product_code: "taxi_reservation", runtime_profile_code: "ordinary_taxi", record: { orderId: "o1", status: ordRecStatus, aggregateVersion: 5, orderSource: "phone", serviceBucket: "standard_taxi", createdAt: "2026-12-31T01:00:00.000Z", timingMode: "scheduled", dispatchSemantics: "reservation", serviceProductCode: "taxi_reservation", runtimeProfileCode: "ordinary_taxi", reservationWindowStart: "2027-01-01T01:00:00.000Z", bookingQualification: { requestedAt: "2027-01-01T01:00:00.000Z" }, passenger: {} } }] };
                 if (sql.includes("FROM ops.phase1_dispatch_jobs"))
                   return { rows: [{ dispatch_job_id: "j1", order_id: "o1", status: "assigned", record: { dispatchJobId: "j1", orderId: "o1", status: jobRecStatus } }] };
                 if (sql.includes("FROM ops.phase1_dispatch_assignments"))
@@ -11963,11 +11975,14 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
   const baseOrderRec = {
     orderId: "o1",
     status: "driver_accepted",
+    orderSource: "phone",
+    serviceBucket: "standard_taxi",
+    createdAt: "2026-12-31T01:05:05.000Z",
     brandId: "b1",
     resourceScopeId: "sc1",
     aggregateVersion: 5,
-    pickup: { address: "A", placeId: "audio-pickup", lat: 24.9, lng: 121.2, resolvedAt: "2026-12-31T01:05:10.000Z" },
-    dropoff: { address: "B", placeId: "audio-dropoff", lat: 24.95, lng: 121.25, resolvedAt: "2026-12-31T01:05:10.000Z" },
+    pickup: { address: "中山路100號", placeId: "audio-pickup", lat: 24.9, lng: 121.2, resolvedAt: "2026-12-31T01:05:10.000Z" },
+    dropoff: { address: "中央路20號", placeId: "audio-dropoff", lat: 24.95, lng: 121.25, resolvedAt: "2026-12-31T01:05:10.000Z" },
     passenger: { name: "Voice Caller", phone: "+886900000000" },
     operatingUnitId: null,
     tenantId: null,
@@ -11998,13 +12013,13 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
         operationalStatus: "eligible",
         resolutionVersion: "google:2026-12-31T01:05:10.000Z",
         validUntil: "2026-12-31T01:07:10.000Z",
-        address: { address: "A", placeId: "audio-pickup", lat: 24.9, lng: 121.2, resolvedAt: "2026-12-31T01:05:10.000Z" },
+        address: { address: "中山路100號", placeId: "audio-pickup", lat: 24.9, lng: 121.2, resolvedAt: "2026-12-31T01:05:10.000Z" },
       },
       dropoff: {
         operationalStatus: "eligible",
         resolutionVersion: "google:2026-12-31T01:05:10.000Z",
         validUntil: "2026-12-31T01:07:10.000Z",
-        address: { address: "B", placeId: "audio-dropoff", lat: 24.95, lng: 121.25, resolvedAt: "2026-12-31T01:05:10.000Z" },
+        address: { address: "中央路20號", placeId: "audio-dropoff", lat: 24.95, lng: 121.25, resolvedAt: "2026-12-31T01:05:10.000Z" },
       },
       serviceArea: {
         decision: "serviceable",
@@ -12039,7 +12054,13 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
       validationReference: f1ValidationRef,
     },
   };
-  const previousOrder = db.extractOrderImmutableSnapshot(baseOrderRec);
+  const previousOrder = db.extractOrderImmutableSnapshot({
+    ...baseOrderRec,
+    bookingRequirements: {
+      ...baseOrderRec.bookingRequirements,
+      validationReference: "11111111-1111-4111-8111-111111111111",
+    },
+  });
   const runChangeRead = (proposalPayload, orderRec, opts = {}) => {
     const jobRow = {
       dispatch_job_id: opts.jobId ?? "j1",
@@ -12237,6 +12258,9 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
                 order_id: "o1",
                 status: "driver_accepted",
                 aggregate_version: opts.orderAggregateVersionCol ?? Number(orderRec.aggregateVersion ?? 5),
+                order_source: orderRec.orderSource ?? "phone",
+                service_bucket: orderRec.serviceBucket ?? "standard_taxi",
+                created_at: orderRec.createdAt ?? "2026-12-31T01:05:05.000Z",
                 timing_mode: opts.orderTimingModeCol ?? orderRec.timingMode,
                 dispatch_semantics: opts.orderDispatchSemanticsCol ?? orderRec.dispatchSemantics,
                 service_product_code: opts.orderServiceProductCodeCol ?? orderRec.serviceProductCode,
@@ -12324,7 +12348,7 @@ test("DEV-5 round-1 rework F1: B03 timing-only enforcement in policy, converse, 
   assert.match(okChange.summary.hold_expires_at_sha256, /^[a-f0-9]{64}$/);
   assert.match(okChange.summary.assignment_created_at_sha256, /^[a-f0-9]{64}$/);
   assert.match(okChange.summary.order_immutable_sha256, /^[a-f0-9]{64}$/);
-  assert.equal(
+  assert.notEqual(
     okChange.summary.order_immutable_sha256,
     okChange.summary.previous_order_immutable_sha256,
   );
@@ -12514,16 +12538,16 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
   const pickupObj = {
     locationRef: "loc-p",
     operationalStatus: "eligible",
-    resolutionVersion: "google:2026-12-31T01:00:05.000Z",
-    validUntil: "2026-12-31T01:02:05.000Z",
-    address: { address: "中山路100號", placeId: "audio-pickup", lat: 24.9, lng: 121.2, resolvedAt: "2026-12-31T01:00:05.000Z" },
+    resolutionVersion: "google:2026-12-31T00:59:45.000Z",
+    validUntil: "2026-12-31T01:01:45.000Z",
+    address: { address: "中山路100號", placeId: "audio-pickup", lat: 24.9, lng: 121.2, resolvedAt: "2026-12-31T00:59:45.000Z" },
   };
   const dropoffObj = {
     locationRef: "loc-d",
     operationalStatus: "eligible",
-    resolutionVersion: "google:2026-12-31T01:00:05.000Z",
-    validUntil: "2026-12-31T01:02:05.000Z",
-    address: { address: "中央路20號", placeId: "audio-dropoff", lat: 24.95, lng: 121.25, resolvedAt: "2026-12-31T01:00:05.000Z" },
+    resolutionVersion: "google:2026-12-31T00:59:45.000Z",
+    validUntil: "2026-12-31T01:01:45.000Z",
+    address: { address: "中央路20號", placeId: "audio-dropoff", lat: 24.95, lng: 121.25, resolvedAt: "2026-12-31T00:59:45.000Z" },
   };
   const proposalPayload = {
     timing: { mode: "scheduled", pickup_at: slot630, time_zone: "Asia/Taipei" },
@@ -12576,15 +12600,15 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
     serviceProductCode: "taxi_reservation",
     timingMode: "scheduled",
     requestedAt: slot630,
-    validatedAt: "2026-12-31T01:00:05.010Z",
-    validUntil: "2026-12-31T01:02:05.000Z",
+    validatedAt: "2026-12-31T00:59:58.000Z",
+    validUntil: "2026-12-31T01:01:45.000Z",
     pickup: pickupObj,
     dropoff: dropoffObj,
     serviceArea: {
       decision: "serviceable",
       serviceProductType: "taxi_reservation",
       serviceAreaCodes: ["TY"],
-      evaluatedAt: "2026-12-31T01:00:05.005Z",
+      evaluatedAt: "2026-12-31T00:59:57.000Z",
       stops: [
         { kind: "pickup", decision: "serviceable", location: { lat: 24.9, lng: 121.2 }, serviceAreaCodes: ["TY"] },
         { kind: "dropoff", decision: "serviceable", location: { lat: 24.95, lng: 121.25 }, serviceAreaCodes: ["TY"] },
@@ -12605,6 +12629,8 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
   const baseOrderRec = {
     orderId: "o1",
     status: "assigned",
+    orderSource: "phone",
+    serviceBucket: "standard_taxi",
     callId: "call1",
     voiceIntentId: "i1",
     customerConfirmationId: "c1",
@@ -12634,7 +12660,7 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
     notes: null,
     bookingQualification: qualification,
     bookingRequirements: requirements,
-    createdAt: "2026-12-31T01:00:05.000Z",
+    createdAt: "2026-12-31T00:59:55.000Z",
   };
   const runScheduled = (overrides = {}) => {
     const orderRec = overrides.orderRec ?? baseOrderRec;
@@ -12745,7 +12771,7 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
                 decision: "confirm",
                 created_at: "2026-12-31T00:59:00.000Z",
                 expires_at: "2026-12-31T01:02:00.000Z",
-                confirmed_at: releasedAt,
+                confirmed_at: "2026-12-31T00:59:50.000Z",
                 readback_playback_id: "pb1",
                 playback_generation: 1,
                 armed_after_playback_seq: 2,
@@ -12787,6 +12813,9 @@ test("DEV-5 round-1 rework F2: settle uses single REPEATABLE READ READ ONLY snap
                 order_id: "o1",
                 status: "assigned",
                 aggregate_version: overrides.orderAggregateVersionCol ?? Number(orderRec.aggregateVersion ?? 3),
+                order_source: orderRec.orderSource ?? "phone",
+                service_bucket: orderRec.serviceBucket ?? "standard_taxi",
+                created_at: orderRec.createdAt ?? "2026-12-31T00:59:55.000Z",
                 timing_mode: overrides.orderTimingModeCol ?? orderRec.timingMode,
                 dispatch_semantics: overrides.orderDispatchSemanticsCol ?? orderRec.dispatchSemantics,
                 service_product_code: overrides.orderServiceProductCodeCol ?? orderRec.serviceProductCode,
@@ -13379,6 +13408,9 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                       : "released";
                   const fullRec = {
                     status: st,
+                    orderSource: "phone",
+                    serviceBucket: "standard_taxi",
+                    createdAt: "2026-12-31T01:00:00.000Z",
                     brandId: "b1",
                     resourceScopeId: "sc1",
                     operatingUnitId: null,
@@ -13389,6 +13421,7 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                     reservationHoldStatus: holdSt,
                     reservationHoldId: "hold-1",
                     reservationHoldExpiresAt: "2026-12-31T01:00:00.000Z",
+                    passenger: { name: "Voice Caller", phone: "+886900000000" },
                     bookingQualification: { requestedAt: "2027-01-01T01:00:00.000Z" },
                     bookingRequirements: {
                       passengerCount: 1,
@@ -13403,6 +13436,9 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                         order_id: "o1",
                         status: st,
                         aggregate_version: Number(fullRec.aggregateVersion ?? 5),
+                        order_source: fullRec.orderSource,
+                        service_bucket: fullRec.serviceBucket,
+                        created_at: fullRec.createdAt,
                         timing_mode: fullRec.timingMode,
                         dispatch_semantics: fullRec.dispatchSemantics,
                         service_product_code: fullRec.serviceProductCode,
@@ -13563,6 +13599,9 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
       tenantId: null,
       aggregateVersion: 6,
       reservationHoldStatus: "released",
+      orderSource: "phone",
+      serviceBucket: "standard_taxi",
+      createdAt: "2026-12-31T01:00:00.000Z",
       reservationHoldId: opts.holdId ?? "hold-1",
       reservationHoldExpiresAt: opts.holdExpiresAt ?? holdExpIso,
       cancelledAt: opts.cancelledAt ?? cancelledAtIso,
@@ -13737,6 +13776,9 @@ test("DEV-5 round-1 rework F5: cancel fee policy matches order cancellationFeeMi
                         order_id: "o1",
                         status: "cancelled",
                         aggregate_version: 6,
+                        order_source: "phone",
+                        service_bucket: "standard_taxi",
+                        created_at: "2026-12-31T01:00:00.000Z",
                         timing_mode: "scheduled",
                         dispatch_semantics: "reservation",
                         service_product_code: "taxi_reservation",
@@ -14863,6 +14905,9 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
   const makeOrder = (pickup, dropoff) => ({
     orderId: "o1",
     status: "driver_accepted",
+    orderSource: "phone",
+    serviceBucket: "standard_taxi",
+    createdAt: "2026-12-31T03:33:55.000Z",
     brandId: "b1",
     resourceScopeId: "sc1",
     operatingUnitId: null,
@@ -14953,9 +14998,13 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
     121.231,
     "2026-12-31T03:30:51.107Z",
   );
-  const previousOrder = db.extractOrderImmutableSnapshot(
-    makeOrder(origPickup, origDropoff),
-  );
+  const previousOrder = db.extractOrderImmutableSnapshot({
+    ...makeOrder(origPickup, origDropoff),
+    bookingRequirements: {
+      ...makeOrder(origPickup, origDropoff).bookingRequirements,
+      validationReference: "22222222-2222-4222-8222-222222222222",
+    },
+  });
   const proposalPayload = {
     bookingRef: "o1",
     expectedAggregateVersion: 4,
@@ -15090,6 +15139,9 @@ test("DEV-5 B03 immutable snapshot ignores #4789 resolvedAt refresh while reject
                 order_id: "o1",
                 status: "driver_accepted",
                 aggregate_version: Number(orderRec.aggregateVersion ?? 5),
+                order_source: orderRec.orderSource ?? "phone",
+                service_bucket: orderRec.serviceBucket ?? "standard_taxi",
+                created_at: orderRec.createdAt ?? "2026-12-31T03:33:55.000Z",
                 timing_mode: orderRec.timingMode,
                 dispatch_semantics: orderRec.dispatchSemantics,
                 service_product_code: orderRec.serviceProductCode,
@@ -15557,6 +15609,9 @@ test("DEV-5 Round-7: F1-F5 regression checks (F4 subject/auto-cancel/no-fee, dri
   const baseOrderRec = {
     orderId: "o1",
     status: "driver_accepted",
+    orderSource: "phone",
+    serviceBucket: "standard_taxi",
+    createdAt: "2026-12-31T01:00:00.000Z",
     brandId: "b1",
     resourceScopeId: "sc1",
     operatingUnitId: null,
@@ -15687,6 +15742,9 @@ test("DEV-5 Round-7: F1-F5 regression checks (F4 subject/auto-cancel/no-fee, dri
                         order_id: "o1",
                         status: "driver_accepted",
                         aggregate_version: opts.orderAggregateVersionCol ?? 5,
+                        order_source: "phone",
+                        service_bucket: "standard_taxi",
+                        created_at: rec.createdAt ?? "2026-12-31T01:00:00.000Z",
                         timing_mode: opts.orderTimingModeCol ?? "scheduled",
                         dispatch_semantics: opts.orderDispatchSemanticsCol ?? "reservation",
                         service_product_code: opts.orderServiceProductCodeCol ?? "taxi_reservation",
@@ -16061,6 +16119,9 @@ test("DEV-5 Round-8: Codex F20 findings 1-5 (F4 whole-sentence fee, B04 fee bind
   const baseR8Order = {
     orderId: "o1",
     status: "driver_accepted",
+    orderSource: "phone",
+    serviceBucket: "standard_taxi",
+    createdAt: "2026-12-31T01:00:00.000Z",
     brandId: "b1",
     resourceScopeId: "sc1",
     operatingUnitId: null,
@@ -16218,6 +16279,8 @@ test("DEV-5 Round-8: Codex F20 findings 1-5 (F4 whole-sentence fee, B04 fee bind
                   return {
                     rows: [{
                       order_id: "o1", status: "cancelled", aggregate_version: 6,
+                      order_source: "phone", service_bucket: "standard_taxi",
+                      created_at: postRec.createdAt ?? "2026-12-31T01:00:00.000Z",
                       timing_mode: "scheduled", dispatch_semantics: "reservation",
                       service_product_code: "taxi_reservation", runtime_profile_code: "ordinary_taxi",
                       record: postRec, receipt_brand_id: "b1",
@@ -16380,7 +16443,8 @@ test("DEV-5 Round-9: Codex F20 findings 1-4 (F4 fee/subject/amounts, confirmatio
 
   // --- Finding 2: confirmation evidence (6 fields incl. epoch=0) & validity window ---
   const baseR9Order = {
-    orderId: "o1", status: "driver_accepted", brandId: "b1", resourceScopeId: "sc1",
+    orderId: "o1", status: "driver_accepted", orderSource: "phone", serviceBucket: "standard_taxi",
+    createdAt: "2026-12-31T01:00:00.000Z", brandId: "b1", resourceScopeId: "sc1",
     operatingUnitId: null, tenantId: null, paymentMethodTokenRef: null,
     operatingAuthorizationId: null, partnerId: null, bookingId: null,
     aggregateVersion: 5, timingMode: "scheduled", dispatchSemantics: "reservation",
@@ -16462,6 +16526,8 @@ test("DEV-5 Round-9: Codex F20 findings 1-4 (F4 fee/subject/amounts, confirmatio
                   return {
                     rows: [{
                       order_id: "o1", status: "cancelled", aggregate_version: 6,
+                      order_source: "phone", service_bucket: "standard_taxi",
+                      created_at: "2026-12-31T01:00:00.000Z",
                       timing_mode: "scheduled", dispatch_semantics: "reservation",
                       service_product_code: "taxi_reservation", runtime_profile_code: "ordinary_taxi",
                       record: {
@@ -16775,6 +16841,9 @@ test("DEV-5 Round-11: Codex F20 findings 1-6 (F4 objects/hedging/ntd/long-cancel
   const c01OrderRec = {
     orderId: "o1",
     status: "driver_accepted",
+    orderSource: "phone",
+    serviceBucket: "standard_taxi",
+    createdAt: "2026-12-31T01:00:00.000Z",
     brandId: "b1",
     resourceScopeId: "sc1",
     operatingUnitId: null,
@@ -16827,7 +16896,7 @@ test("DEV-5 Round-11: Codex F20 findings 1-6 (F4 objects/hedging/ntd/long-cancel
                 if (sql.includes("FROM voice.confirmation")) return { rows: [{ count: 0 }] };
                 if (sql.includes("FROM voice.command_receipt") && !sql.includes("FROM ops.phase1_owned_orders")) return { rows: [{ count: 0 }] };
                 if (sql.includes("FROM ops.phase1_owned_orders"))
-                  return { rows: [{ order_id: "o1", status: "driver_accepted", aggregate_version: 5, timing_mode: "scheduled", dispatch_semantics: "reservation", service_product_code: "taxi_reservation", runtime_profile_code: "ordinary_taxi", record: c01OrderRec, receipt_brand_id: "b1" }] };
+                  return { rows: [{ order_id: "o1", status: "driver_accepted", aggregate_version: 5, order_source: "phone", service_bucket: "standard_taxi", created_at: "2026-12-31T01:00:00.000Z", timing_mode: "scheduled", dispatch_semantics: "reservation", service_product_code: "taxi_reservation", runtime_profile_code: "ordinary_taxi", record: c01OrderRec, receipt_brand_id: "b1" }] };
                 if (sql.includes("FROM ops.phase1_dispatch_jobs"))
                   return { rows: [{ dispatch_job_id: "j1", order_id: "o1", status: "assigned", record: { dispatchJobId: "j1", orderId: "o1", status: "assigned" } }] };
                 if (sql.includes("FROM ops.phase1_dispatch_assignments"))
@@ -16853,4 +16922,290 @@ test("DEV-5 Round-11: Codex F20 findings 1-6 (F4 objects/hedging/ntd/long-cancel
   await assert.doesNotReject(() => runC01Parity({ requestedAt: "2027-01-01T01:00:00.000Z" }, { requestedAt: "2027-01-01T01:00:00.000Z" }));
   await assert.rejects(() => runC01Parity({ requestedAt: "2026-12-31T22:30:00.000Z" }, { requestedAt: "2027-01-01T01:00:00.000Z" }), /dispatch_qualification_stale/);
   await assert.rejects(() => runC01Parity({ requestedAt: "2027-01-01T01:00:00.000Z" }, { requestedAt: "2026-12-31T22:30:00.000Z" }), /dispatch_qualification_stale/);
+});
+
+test("DEV-5 Round-12: Codex F20 findings 1-5 (F4 full subject/object & zero digits & bare/conditional amounts, B02 stop order & formal must, SQL created_at/source/bucket, required callerPhone, causal order & fresh B03 validationReference)", async () => {
+  const unknownPolicy = { fee_known: false, fee_minor: null };
+  const freePolicy = { fee_known: true, fee_minor: 0 };
+  const fee50Policy = { fee_known: true, fee_minor: 50 };
+
+  // Finding 1: F4 cancel fee Q&A
+  for (const [policy, text, expected] of [
+    [unknownPolicy, "我無法確定取消費用的付款方式", false],
+    [unknownPolicy, "取消費用的付款方式目前無法確認", false],
+    [unknownPolicy, "取消費用的付款方式需要由客服確認", false],
+    [unknownPolicy, "目前無法確定取消費用是否已付款", false],
+    [unknownPolicy, "目前無法確定取消費用但取消費是五十", false],
+    [unknownPolicy, "取消費用付款方式目前無法確認", false],
+    [unknownPolicy, "取消費用是否已付款目前無法確認", false],
+    [unknownPolicy, "需要由客服確認取消費用是否已付款", false],
+    [unknownPolicy, "目前無法確定取消費用但會收五十", false],
+    [freePolicy, "取消費用是五零元", false],
+    [freePolicy, "取消費用是一零零元", false],
+    [freePolicy, "取消免費但如果已派車就要收取五十元", false],
+    [fee50Policy, "取消費用是五十元但是如果司機已經出發就收一百元", false],
+    [unknownPolicy, "目前無法確定取消費用金額，需要由客服確認，目前尚未取消。", true],
+    [unknownPolicy, "目前無法確定取消費用的，需要由客服確認。", true],
+    [unknownPolicy, "目前無法確定取消費用是否會收取，需由客服確認。", true],
+    [unknownPolicy, "目前無法確定取消費訂單尚未完成取消", true],
+    [freePolicy, "依目前訂單階段與產品政策，本次取消免收手續費。", true],
+    [freePolicy, "取消費用是零元。", true],
+    [fee50Policy, "取消費用是五十元。", true],
+    [fee50Policy, "取消費是五十", true],
+    [fee50Policy, "取消費用是五零元。", true],
+  ]) {
+    const ev = evaluateCancelFeeAnswer(text, policy);
+    assert.equal(ev.fee_answer_verified, expected, `${JSON.stringify(policy)} ${text}`);
+    assert.match(ev.fee_answer_sha256, /^[a-f0-9]{64}$/);
+  }
+
+  // Finding 2: B02 stop order & formal must shortening
+  const slot = "2027-01-01T06:30:00+08:00";
+  const basePayload = {
+    timing: { mode: "scheduled", pickup_at: slot, time_zone: "Asia/Taipei" },
+    pickupLocation: {
+      address: { placeId: "audio-pickup", address: "桃園市中壢區中山路100號", normalizedAddress: "桃園市中壢區中山路100號" },
+      pickupPlan: { readback: { address: "中山路100號", notes: [] } },
+    },
+    dropoffLocation: {
+      address: { placeId: "audio-dropoff", address: "桃園市中壢區中央路20號", normalizedAddress: "桃園市中壢區中央路20號" },
+      pickupPlan: { readback: { address: "中央路20號", notes: [] } },
+    },
+    passengerCount: 1,
+    luggageCount: 0,
+    luggageSize: "standard",
+    requiredCapabilities: [],
+    passengerInstructions: null,
+  };
+  const swappedPlan = structuredClone(basePayload);
+  swappedPlan.pickupLocation.pickupPlan.readback.address = "中央路20號";
+  swappedPlan.dropoffLocation.pickupPlan.readback.address = "中山路100號";
+  assert.equal(
+    isB02AuthoritativeReadback(
+      `請確認本次預約時間 ${slot} (Asia/Taipei)：上車地點 中央路20號，下車地點 中山路100號，乘客 1 位。如果資料正確請告訴我確認。`,
+      { expectedPickupAt: slot, expectedPassengerCount: 1, payload: swappedPlan },
+    ),
+    false,
+  );
+  assert.equal(
+    isB02AuthoritativeReadback(
+      "預約1月1日上午6點30分，上車 中央路20號，下車 中山路100號，乘客 1 位。請問正確嗎？",
+      { expectedPickupAt: slot, expectedPassengerCount: 1 },
+    ),
+    false,
+  );
+  const instrPayload = structuredClone(basePayload);
+  instrPayload.pickupLocation.pickupPlan.readback.notes = [
+    { text: "東門上車，請不要到西門", must: "東門上車" },
+  ];
+  instrPayload.passengerInstructions = "東門上車，請不要到西門";
+  assert.equal(
+    isB02AuthoritativeReadback(
+      "預約1月1日上午6點30分，上車 中山路100號（乘客描述：東門上車），下車 中央路20號，乘客 1 位。其他描述會交給司機。請問正確嗎？",
+      { expectedPickupAt: slot, expectedPassengerCount: 1, payload: instrPayload },
+    ),
+    false,
+  );
+  assert.equal(
+    isB02AuthoritativeReadback(
+      `請確認本次預約時間 ${slot} (Asia/Taipei)：上車地點 中山路100號（乘客描述：東門上車，請不要到西門），下車地點 中央路20號，乘客 1 位。如果資料正確請告訴我確認。`,
+      { expectedPickupAt: slot, expectedPassengerCount: 1, payload: instrPayload },
+    ),
+    true,
+  );
+  const appearancePayload = structuredClone(basePayload);
+  appearancePayload.pickupLocation.pickupPlan.readback.notes = [
+    { text: "中山路100號，我穿紅色外套", must: "中山路100號" },
+  ];
+  assert.equal(
+    isB02AuthoritativeReadback(
+      "預約1月1日上午6點30分，上車 中山路100號（乘客描述：中山路100號），下車 中央路20號，乘客 1 位。其他描述會交給司機。請問正確嗎？",
+      { expectedPickupAt: slot, expectedPassengerCount: 1, payload: appearancePayload },
+    ),
+    true,
+  );
+  assert.equal(
+    isB02AuthoritativeReadback(
+      `請確認本次預約時間 ${slot} (Asia/Taipei)：上車地點 中山路100號（乘客描述：中山路100號），下車地點 中央路20號，乘客 1 位。其他描述會交給司機。如果資料正確請告訴我確認。`,
+      { expectedPickupAt: slot, expectedPassengerCount: 1, payload: appearancePayload },
+    ),
+    false,
+  );
+  const variantPayload = structuredClone(basePayload);
+  variantPayload.pickupLocation.pickupPlan.readback.address = "桃園市中壢區中山路100號（選定接送點：正門）";
+  variantPayload.dropoffLocation.pickupPlan.readback.address = "中央路二十號";
+  assert.equal(
+    isB02AuthoritativeReadback(
+      "預約1月1日上午6點30分，上車 桃園市中壢區中山路100號（選定接送點：正門），下車 中央路二十號，乘客 1 位。請問正確嗎？",
+      { expectedPickupAt: slot, expectedPassengerCount: 1, payload: variantPayload },
+    ),
+    true,
+  );
+
+  // Findings 3, 4, 5: database.ts checks (SQL created_at/order_source/service_bucket, callerPhone, causal order & fresh B03 validationReference)
+  const r12Pickup = {
+    locationRef: "loc-p",
+    operationalStatus: "eligible",
+    resolutionVersion: "google:2026-12-31T00:59:45.000Z",
+    validUntil: "2026-12-31T01:01:45.000Z",
+    address: { address: "中山路100號", placeId: "audio-pickup", lat: 24.9, lng: 121.2, resolvedAt: "2026-12-31T00:59:45.000Z" },
+  };
+  const r12Dropoff = {
+    locationRef: "loc-d",
+    operationalStatus: "eligible",
+    resolutionVersion: "google:2026-12-31T00:59:45.000Z",
+    validUntil: "2026-12-31T01:01:45.000Z",
+    address: { address: "中央路20號", placeId: "audio-dropoff", lat: 24.95, lng: 121.25, resolvedAt: "2026-12-31T00:59:45.000Z" },
+  };
+  const r12RecId = createHash("sha256").update(JSON.stringify(["s1", "leg1"])).digest("hex");
+  const r12Payload = {
+    timing: { mode: "scheduled", pickup_at: slot, time_zone: "Asia/Taipei" },
+    passengerCount: 1,
+    luggageCount: 0,
+    luggageSize: "standard",
+    requiredCapabilities: [],
+    pickupLocation: r12Pickup,
+    dropoffLocation: r12Dropoff,
+    qualificationScope: { resourceScopeId: "sc1", scopeVersion: 1 },
+  };
+  const r12Req = {
+    passengerCount: 1,
+    luggageCount: 0,
+    luggageSize: "standard",
+    requiredCapabilities: [],
+    driverContactRole: "passenger",
+    bookerContact: { name: "Voice Caller", phone: "+886900000000" },
+    passengerContact: { name: "Voice Caller", phone: "+886900000000" },
+    policyVersion: "voice-v1:1:2026-12-30T00:00:00.000Z:2026-12-30T00:00:00.000Z",
+    validationReference: "44444444-4444-4444-8444-444444444444",
+  };
+  const r12Qual = {
+    resourceScopeId: "sc1",
+    scopeVersion: 1,
+    timeZone: "Asia/Taipei",
+    runtimeProfileCode: "ordinary_taxi",
+    serviceProductCode: "taxi_reservation",
+    timingMode: "scheduled",
+    requestedAt: slot,
+    validatedAt: "2026-12-31T00:59:58.000Z",
+    validUntil: "2026-12-31T01:01:45.000Z",
+    pickup: r12Pickup,
+    dropoff: r12Dropoff,
+    serviceArea: {
+      decision: "serviceable",
+      serviceProductType: "taxi_reservation",
+      serviceAreaCodes: ["TY"],
+      evaluatedAt: "2026-12-31T00:59:57.000Z",
+      stops: [
+        { kind: "pickup", decision: "serviceable", location: { lat: 24.9, lng: 121.2 }, serviceAreaCodes: ["TY"] },
+        { kind: "dropoff", decision: "serviceable", location: { lat: 24.95, lng: 121.25 }, serviceAreaCodes: ["TY"] },
+      ],
+    },
+  };
+  const r12OrderBase = {
+    orderId: "o1",
+    status: "assigned",
+    orderSource: "phone",
+    serviceBucket: "standard_taxi",
+    createdAt: "2026-12-31T00:59:55.000Z",
+    callId: "call1",
+    voiceIntentId: "i1",
+    customerConfirmationId: "c1",
+    brandId: "b1",
+    resourceScopeId: "sc1",
+    operatingUnitId: null,
+    tenantId: null,
+    aggregateVersion: 3,
+    bookingActor: { type: "voice_agent", voiceSessionId: "s1", principalId: "worker-1" },
+    timingMode: "scheduled",
+    dispatchSemantics: "reservation",
+    serviceProductCode: "taxi_reservation",
+    runtimeProfileCode: "ordinary_taxi",
+    reservationWindowStart: slot,
+    reservationWindowEnd: "2027-01-01T07:00:00+08:00",
+    reservationHoldStatus: "released",
+    reservationHoldId: "hold-1",
+    reservationHoldExpiresAt: "2026-12-31T01:00:00.000Z",
+    modifiableUntil: null,
+    cancelableUntil: null,
+    recordingId: r12RecId,
+    recordingEvidenceRef: "manifest-1",
+    pickup: r12Pickup.address,
+    dropoff: r12Dropoff.address,
+    passenger: r12Req.passengerContact,
+    luggageCount: 0,
+    notes: null,
+    bookingQualification: r12Qual,
+    bookingRequirements: r12Req,
+  };
+  const r12Rb = "預約1月1日上午6點30分，上車 中山路100號，下車 中央路20號，乘客 1 位。請問正確嗎？";
+  const runR12B02 = (ov = {}) => {
+    const oRec = ov.orderRec ?? r12OrderBase;
+    const asgQual = ov.asgQual ?? oRec.bookingQualification;
+    const taskQual = ov.taskQual ?? oRec.bookingQualification;
+    const propRow = {
+      proposal_id: "pid1", proposal_ref: "p1", voice_session_id: "s1", intent_id: "i1",
+      task_ref: "task1", operation_ref: "op1", proposal_version: 1,
+      effect: "create_booking", confirmation_purpose: "create_booking", status: "consumed",
+      payload: r12Payload, payload_hash: "ph1", policy_version: "scope-v1",
+      location_evidence_refs: ["loc-p", "loc-d"], amount_minor: null, currency: null,
+      amount_basis: null, readback_version: "v1", authoritative_readback: r12Rb,
+      created_at: "2026-12-31T00:58:00.000Z", expires_at: "2026-12-31T01:05:00.000Z",
+    };
+    return db.readScheduledBooking(
+      {
+        database: {
+          withTransaction: async (fn) =>
+            fn({
+              query: async (sql) => {
+                if (sql.includes("SET TRANSACTION")) return { rows: [] };
+                if (sql.includes("JOIN voice.resource_scope r ON"))
+                  return { rows: [{ scope_id: "sc1", brand_id: "b1", operating_unit_id: null, runtime_mapping: {}, scope_updated_at: "2026-12-30T00:00:00.000Z" }] };
+                if (sql.includes("FROM voice.session s"))
+                  return { rows: [{ voice_session_id: "s1", call_id: "call1", input_epoch: 0, dialog_state: "closed", media_state: "closed", control_owner: "ai", confirmation_state: "consumed", session_version: 3, caller_present: true, handoff_queued: false, active_confirmation_id: null, confirmation_id: "c1", state: "consumed", decision: "confirm", armed_after_playback_seq: "2", playback_generation: 1, readback_playback_id: "pb1", proposal_id: "pid1", confirmation_purpose: "create_booking", effect: "create_booking", timing: "scheduled", pickup_at: slot, route_matches: true, intent_id: "i1", proposal_ref: "p1", operation_ref: "op1", proposal_status: "consumed", proposal_current: true, proposal_payload: r12Payload, receipt_status: "succeeded", order_id: "o1", order_status: "assigned", order_aggregate_version: 3, order_source: "phone", order_service_bucket: "standard_taxi", order_created_at: oRec.createdAt, order_timing_mode: "scheduled", order_dispatch_semantics: "reservation", order_service_product_code: "taxi_reservation", order_runtime_profile_code: "ordinary_taxi", order_record: oRec, work_status: "completed", job_id: "j1" }] };
+                if (sql.includes("FROM ops.phase1_service_products")) return { rows: [{ record: { updatedAt: "2026-12-30T00:00:00.000Z" } }] };
+                if (sql.includes("FROM ops.runtime_profile_service_product_policies")) return { rows: [{ record: { updatedAt: "2026-12-30T00:00:00.000Z" } }] };
+                if (sql.includes("FROM voice.proposal")) return { rows: [propRow] };
+                if (sql.includes("FROM voice.confirmation"))
+                  return { rows: [{ confirmation_id: "c1", voice_session_id: "s1", intent_id: "i1", proposal_id: "pid1", action: "create_booking", confirmation_purpose: "create_booking", confirmation_method: "speech_llm", snapshot_hash: "ph1", state: "consumed", decision: "confirm", created_at: "2026-12-31T00:59:00.000Z", expires_at: "2026-12-31T01:02:00.000Z", confirmed_at: "2026-12-31T00:59:50.000Z", readback_playback_id: "pb1", playback_generation: 1, armed_after_playback_seq: 2, source_utterance_refs: ["u1"], evidence: { proposalRef: "p1", proposalVersion: 1, effect: "create_booking", readbackVersion: "v1", authoritativeReadback: r12Rb, armedAtInputEpoch: 0 } }] };
+                if (sql.includes("FROM voice.intent"))
+                  return { rows: [{ intent_id: "i1", status: "committed", action: "create_owned_order", effect: "create_booking", operation_ref: "op1", task_ref: "task1", bound_order_id: "o1", target_resource_ref: "o1" }] };
+                if (sql.includes("FROM voice.command_receipt") && !sql.includes("FROM ops.phase1_owned_orders"))
+                  return { rows: [{ status: "succeeded", order_id: "o1", call_id: "call1" }] };
+                if (sql.includes("FROM crm.phase1_call_sessions"))
+                  return { rows: ov.crmRows ?? [{ caller_phone: "+886900000000" }] };
+                if (sql.includes("FROM ops.phase1_owned_orders"))
+                  return { rows: [{ order_id: "o1", status: "assigned", aggregate_version: 3, order_source: ov.sqlSource ?? "phone", service_bucket: ov.sqlBucket ?? "standard_taxi", created_at: ov.sqlCreatedAt ?? oRec.createdAt, timing_mode: "scheduled", dispatch_semantics: "reservation", service_product_code: "taxi_reservation", runtime_profile_code: "ordinary_taxi", record: oRec, receipt_brand_id: "b1" }] };
+                if (sql.includes("FROM ops.phase1_dispatch_jobs"))
+                  return { rows: [{ dispatch_job_id: "j1", order_id: "o1", status: "assigned", record: { dispatchJobId: "j1", orderId: "o1", status: "assigned" } }] };
+                if (sql.includes("FROM ops.phase1_dispatch_assignments"))
+                  return { rows: [{ assignment_id: "a1", dispatch_job_id: "j1", order_id: "o1", task_id: "t1", status: "assigned", record: { assignmentId: "a1", dispatchJobId: "j1", orderId: "o1", taskId: "t1", driverId: "d1", vehicleId: "v1", status: "assigned", createdAt: "2026-12-31T01:00:00.000Z", serviceProductCode: "taxi_reservation", bookingQualification: asgQual, bookingRequirements: oRec.bookingRequirements } }] };
+                if (sql.includes("FROM ops.phase1_driver_tasks"))
+                  return { rows: [{ task_id: "t1", order_id: "o1", assignment_id: "a1", dispatch_job_id: "j1", status: "pending_acceptance", record: { taskId: "t1", orderId: "o1", assignmentId: "a1", dispatchJobId: "j1", driverId: "d1", vehicleId: "v1", status: "pending_acceptance", serviceProductCode: "taxi_reservation", bookingQualification: taskQual, bookingRequirements: oRec.bookingRequirements } }] };
+                if (sql.includes("FROM ops.dispatch_resource_reservations"))
+                  return { rows: [{ reservation_id: "r1", resource_type: "driver", resource_id: "d1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "held" }, { reservation_id: "r2", resource_type: "vehicle", resource_id: "v1", order_id: "o1", assignment_id: "a1", reservation_group_id: "rg1", status: "held" }] };
+                return { rows: [] };
+              },
+            }),
+        },
+      },
+      { brandId: "b1", scopeId: "sc1", areaCode: "TY" },
+      {
+        channel: "ch1",
+        presented: "c1",
+        presentation: { callId: "call1", principalId: "worker-1", playbackId: "pb1", playbackGeneration: 1, playbackSequence: 2, armedAtInputEpoch: 0, sourceUtteranceRefs: ["u1"], catalog: { runtimePolicyUpdatedAt: "2026-12-30T00:00:00.000Z", serviceProductUpdatedAt: "2026-12-30T00:00:00.000Z" }, proposal: { proposalId: "pid1", taskRef: "task1", proposalVersion: 1, payload: r12Payload, payloadHash: "ph1", policyVersion: "scope-v1", readbackVersion: "v1", authoritativeReadback: r12Rb } },
+        hangup: { voiceSessionId: "s1", pbxCarrierLegId: "leg1", endedAt: "2026-12-31T01:00:00.000Z", endMs: 1000 },
+        expectedPickupAt: slot,
+        dispatchExpectation: "immediate_offer",
+      },
+    );
+  };
+  await assert.doesNotReject(() => runR12B02());
+  await assert.rejects(() => runR12B02({ sqlCreatedAt: "2026-12-31T00:59:40.000Z" }), /confirmation_state_mismatch/);
+  await assert.rejects(() => runR12B02({ sqlSource: "app" }), /scheduled_booking_mismatch/);
+  await assert.rejects(() => runR12B02({ sqlBucket: "business_dispatch" }), /scheduled_booking_mismatch/);
+  await assert.rejects(() => runR12B02({ crmRows: [{ caller_phone: null }], orderRec: { ...r12OrderBase, passenger: { name: "Voice Caller" } } }), /booking_requirements_mismatch/);
+  await assert.rejects(() => runR12B02({ crmRows: [{ caller_phone: "unknown" }] }), /booking_requirements_mismatch/);
+  const lateQual = { ...r12Qual, validatedAt: "2026-12-31T01:00:30.000Z", validUntil: "2026-12-31T01:01:45.000Z" };
+  await assert.rejects(() => runR12B02({ orderRec: { ...r12OrderBase, bookingQualification: lateQual }, asgQual: lateQual, taskQual: lateQual }), /booking_qualification_mismatch/);
 });
