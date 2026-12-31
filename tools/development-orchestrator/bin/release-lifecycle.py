@@ -173,12 +173,22 @@ def refuses(process: Path) -> bool:
 
 
 def has_exited(process: Path) -> bool:
-    """Whether a process uses nothing any more. One that nobody has waited for yet still refuses some reads."""
+    """Whether a process uses nothing any more. While it ends, and until somebody has waited for it, it still refuses some reads.
+
+    Its first thread answers for all of them. When that one has ended, the others
+    mostly are about to, so they get half a second; if they stay, it is alive.
+    """
     try:
-        fields = look(stat_fields, process)
-        return not fields or bool(int(fields[6]) & 0x4) and int(fields[17]) < 2  # PF_EXITING, and no other thread.
+        for _ in range(10):
+            fields = look(stat_fields, process)
+            if not fields or not int(fields[6]) & 0x4:  # PF_EXITING
+                return not fields
+            if int(fields[17]) < 2:
+                return True
+            time.sleep(0.05)
     except OSError:
-        return False
+        pass
+    return False
 
 
 def started_by_ours(process: Path) -> bool:

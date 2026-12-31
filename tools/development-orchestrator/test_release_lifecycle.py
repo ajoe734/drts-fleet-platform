@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -597,10 +598,17 @@ class ReleaseLifecycleTests(unittest.TestCase):
                     if label == "threads":  # Its first thread has ended, and only that one answers for it.
                         self.assertEqual(self._state_after(process, b"Z"), b"Z")
                         self.assertIsNotNone(judge(process.pid)[1])
+
+                        def ending(seconds: float, wait=time.sleep) -> None:
+                            os.kill(process.pid, signal.SIGKILL)
+                            wait(seconds)
+
+                        with mock.patch.object(time, "sleep", ending):  # The others follow while it is being judged.
+                            self.assertEqual(judge(process.pid), (set(), None))
                     else:
                         self.assertEqual(judge(process.pid), ({inside}, None))
                 finally:
-                    process.kill()
+                    os.kill(process.pid, signal.SIGKILL)  # Popen.kill would wait for it.
                     self.assertEqual(self._state_after(process, b"Z", threads=1), b"Z")
                     self.assertEqual(judge(process.pid), (set(), None), label)
                     process.communicate()
