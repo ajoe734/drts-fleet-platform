@@ -32153,15 +32153,10 @@ describe("paired carrier media start phase", () => {
           f.cleanup();
         }
       };
-      // The answer that names him is needed then, so he had a call. That hangs
-      // him up once.
-      const hadCall = ({ start, end }: (typeof allTimes)[number]) =>
-        !start && end;
-      const cases = allTimes.filter((times) => !isRefused || !hadCall(times));
-      expect(await Promise.all(cases.map(run))).toEqual(
-        cases.map((times) => ({
+      expect(await Promise.all(allTimes.map(run))).toEqual(
+        allTimes.map(() => ({
           isLeft: false,
-          admissions: hadCall(times) ? 1 : 0,
+          admissions: 0,
           answers: 0,
           media: 0,
           hangups: type === "ChannelDestroyed" ? 0 : isRefused ? 2 : 1,
@@ -40315,6 +40310,657 @@ describe("paired carrier media start phase", () => {
           if (holder === "one who left")
             await Promise.all(eitherTime.map((paired) => run(paired, false)));
           else await eachWay(run);
+        },
+      );
+
+      const lateOnes = ["is like him", ...refusals] as const;
+      /** PBX tells the StasisStart of the first one last, and could not tell
+       * `failed` times who has the id. Nothing is done for him, and the last one,
+       * whom PBX has, is served with his own number. */
+      const isTooLate = async (
+        c: ReturnType<typeof inTurn>,
+        {
+          how = "is like him",
+          own,
+          failed = 0,
+          isTimed,
+        }: {
+          how?: (typeof lateOnes)[number];
+          own: string | null;
+          failed?: number;
+          isTimed: boolean;
+        },
+      ) => {
+        const { f, pbx, api } = c;
+        const [late, , he] = c.callers;
+        const isDown = how === "comes during a shutdown";
+        if (isDown) f.gateway.controller.beginDrain();
+        if (how === "has no DNIS") late!.inbound.args = ["", ""];
+        cannotTell(c, failed);
+        await c.enterLate(0, isTimed);
+        await until(f, () => isIdle(c));
+        expect({ isTimed, asked: api.asked, hangups: deletesOf(f, "chan-1") })
+          // Nobody else is there to be hung up.
+          .toEqual({ isTimed, asked: [], hangups: 0 });
+        if (isDown || how === "is not of the carrier") return;
+        pbx.script.next.length = 0;
+        pbx.script.rest = asHeld;
+        await c.start(2);
+        expect({
+          isTimed,
+          ...(await c.connect()),
+          hangups: deletesOf(f, "chan-1"),
+          isHis: pbx.held.get("chan-1") === he!.held,
+        }).toEqual({
+          isTimed,
+          ...isServedOnce,
+          asked: [own],
+          kept: own,
+          hangups: 0,
+          isHis: true,
+        });
+      };
+      /** Lets all three have names of one kind, the first and the last the same. */
+      const shareName = (
+        { callers }: ReturnType<typeof inTurn>,
+        how: (typeof lateOnes)[number] = "is like him",
+      ) => {
+        const [late, other, he] = callers;
+        const kind =
+          how === "is not of the carrier" ? "other" : "carrier-trunk";
+        late!.held.name = he!.held.name = `PJSIP/${kind}-00000003`;
+        other!.held.name = `PJSIP/${kind}-00000002`;
+      };
+
+      it.each(
+        toldEnds.flatMap((type) =>
+          (
+            [
+              "nobody has the id",
+              "nobody has the id, and it had named him before",
+              "another one has the id",
+              "one of his name has the id, whom it named",
+              "it leaves that out for the next one, whom it named",
+              "it cannot tell who has the id, but named the next one",
+            ] as const
+          ).map((then) => ({ type, then })),
+        ),
+      )(
+        "is not that of one whose $type PBX told with his creation time before his StasisStart ($then)",
+        async ({ type, then }) => {
+          for (const own of [numbers.own, null]) {
+            const run = async (paired: boolean, isTimed: boolean) => {
+              const c = inTurn(paired, [numbers.earlier, null, own]);
+              const { f, pbx } = c;
+              const [late, , he] = c.callers;
+              const isNamed = then.includes("whom") || then.includes("cannot");
+              try {
+                if (isNamed) shareName(c);
+                if (then.endsWith("named him before"))
+                  await f.fireAri(newsOf(late!.held));
+                await f.fireAri({
+                  ...destroyedAt(late!.held, late!.endedAt),
+                  type,
+                } as never);
+                if (isNamed)
+                  await f.fireAri(
+                    sentAt(he!.held, later(he!.inbound.timestamp, -10), false),
+                  );
+                if (!then.startsWith("nobody"))
+                  pbx.held.set(
+                    "chan-1",
+                    timedOrNot(he!.held, !then.startsWith("it leaves")),
+                  );
+                await isTooLate(c, {
+                  own,
+                  failed: then.startsWith("it cannot") ? 99 : 0,
+                  isTimed,
+                });
+              } finally {
+                f.cleanup();
+              }
+            };
+            await eachWay(run);
+          }
+        },
+      );
+
+      it.each(
+        toldEnds.flatMap((type) =>
+          [0, 3, 99].map((failed) => ({ type, failed })),
+        ),
+      )(
+        "is that of one in whose millisecond PBX sent the $type of one of his name, if it tells in time that it created him later (it could not tell $failed times who has the id)",
+        async ({ type, failed }) => {
+          const run = async (paired: boolean, isHidden: boolean) => {
+            const own = isHidden ? null : numbers.own;
+            const c = inTurn(paired, [null, own, null]);
+            const { f, api } = c;
+            const [before, he] = c.callers;
+            try {
+              before!.held.name = he!.held.name;
+              await f.fireAri({
+                ...destroyedAt(before!.held, he!.inbound.timestamp),
+                type,
+              } as never);
+              cannotTell(c, failed);
+              he!.inbound.channel = timedOrNot(he!.held, false);
+              await c.start(1);
+              if (failed > mostLooks) {
+                await until(f, () => isIdle(c));
+                expect(api.asked).toEqual([]);
+                return;
+              }
+              expect({
+                ...(await c.connect()),
+                hangups: deletesOf(f, "chan-1"),
+              }).toEqual({
+                ...isServedOnce,
+                asked: [own],
+                kept: own,
+                hangups: 0,
+              });
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it.each(
+        (["ChannelVarset", "ChannelStateChange"] as const).flatMap((type) =>
+          lateOnes.flatMap((late) =>
+            (
+              [
+                "at once",
+                "at once, without that time",
+                "after three failures, without that time",
+                "never",
+              ] as const
+            ).map((tells) => ({ type, late, tells })),
+          ),
+        ),
+      )(
+        "is not that of one who $late, after whom PBX created another one, whom it named by a $type before his StasisStart, although the next one has his name (it tells who has the id $tells)",
+        async ({ type, late: how, tells }) => {
+          for (const own of [numbers.own, null]) {
+            const run = async (paired: boolean, isTimed: boolean) => {
+              const c = inTurn(paired, [numbers.earlier, null, own]);
+              const { f, pbx } = c;
+              const [, other, he] = c.callers;
+              try {
+                shareName(c, how);
+                await f.fireAri(
+                  sentAt(other!.held, other!.inbound.timestamp, true, type),
+                );
+                pbx.held.set(
+                  "chan-1",
+                  timedOrNot(he!.held, !tells.endsWith("without that time")),
+                );
+                await isTooLate(c, {
+                  how,
+                  own,
+                  failed:
+                    tells === "never" ? 99 : tells.startsWith("after") ? 3 : 0,
+                  isTimed,
+                });
+                expect(pbx.held.has("chan-1")).toBe(true);
+              } finally {
+                f.cleanup();
+              }
+            };
+            await eachWay(run);
+          }
+        },
+      );
+
+      it.each(
+        [
+          "it created that one",
+          "that one is on another PBX",
+          "it did not tell when it created that one",
+        ].flatMap((but) =>
+          (
+            ["is like him", "has no DNIS", "comes during a shutdown"] as const
+          ).map((late) => ({ but, late })),
+        ),
+      )(
+        "is kept for the caller whom PBX has, or he is hung up once if he $late, although it named another one after he entered ($but)",
+        async ({ but, late: how }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            const c = inTurn(paired, [null, numbers.own, null]);
+            const { f, pbx } = c;
+            const [, he, other] = c.callers;
+            const isTold = but === "it created that one";
+            try {
+              await f.fireAri({
+                ...sentAt(
+                  other!.held,
+                  later(other!.inbound.timestamp, -10),
+                  !but.startsWith("it did not"),
+                ),
+                ...(but.endsWith("another PBX") && { asterisk_id: "node-2" }),
+              });
+              if (how === "comes during a shutdown")
+                f.gateway.controller.beginDrain();
+              if (how === "has no DNIS") he!.inbound.args = ["", ""];
+              he!.inbound.channel = timedOrNot(he!.held, isTimed);
+              // Only that time proves then that it is him.
+              he!.held = timedOrNot(he!.held, isTold) as typeof he.held;
+              await c.start(1);
+              if (how === "is like him") {
+                expect({
+                  ...(await c.connect()),
+                  hangups: deletesOf(f, "chan-1"),
+                }).toEqual({
+                  ...isServedOnce,
+                  asked: [numbers.own],
+                  kept: numbers.own,
+                  hangups: 0,
+                });
+                return;
+              }
+              await until(f, () => !pbx.held.has("chan-1"));
+              await settled(f);
+              expect(deletesOf(f, "chan-1")).toBe(1);
+              expect(c.api.asked).toEqual([]);
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it.each(
+        (["ChannelVarset", "ChannelStateChange"] as const).flatMap((type) =>
+          lateOnes.flatMap((late) =>
+            (["at once", "never"] as const).flatMap((tells) =>
+              [0, 1, 150].flatMap((ms) =>
+                eitherTime.map((isEndTimed) => ({
+                  type,
+                  late,
+                  tells,
+                  ms,
+                  isEndTimed,
+                })),
+              ),
+            ),
+          ),
+        ),
+      )(
+        "is not lost with the next one, whom PBX named by a $type after it had destroyed the one before him, who had the same name, $ms ms after that one entered (its StasisStart of that one comes last, and he $late; it tells who has the id $tells; his creation time at his end: $isEndTimed)",
+        async ({ type, late: how, tells, ms, isEndTimed }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            const c = inTurn(paired, [numbers.earlier, null, numbers.own]);
+            const { f, pbx } = c;
+            const [late, , he] = c.callers;
+            try {
+              shareName(c, how);
+              await f.fireAri(
+                destroyedAt(
+                  late!.held,
+                  later(late!.inbound.timestamp, ms),
+                  isEndTimed,
+                ),
+              );
+              await f.fireAri(
+                sentAt(
+                  he!.held,
+                  later(he!.inbound.timestamp, -10),
+                  false,
+                  type,
+                ),
+              );
+              pbx.held.set("chan-1", timedOrNot(he!.held, false));
+              await isTooLate(c, {
+                how,
+                own: numbers.own,
+                failed: tells === "never" ? 99 : 0,
+                isTimed,
+              });
+              expect(pbx.held.has("chan-1")).toBe(true);
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it.each(
+        (
+          [
+            "PBX is asked who has the id",
+            "the API is asked to admit him",
+            "PBX is asked before he is answered",
+          ] as const
+        ).flatMap((meanwhile) =>
+          (
+            [
+              "another one, whom it created after him",
+              "that one and his own StasisEnd",
+              "his own ChannelDestroyed",
+            ] as const
+          ).map((told) => ({ meanwhile, told })),
+        ),
+      )(
+        "connects or hangs up nobody for one of whose end PBX told nothing until $meanwhile, although the next one has his name (then it told of $told)",
+        async ({ meanwhile, told }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            let tell: () => Promise<void> = async () => undefined;
+            const isInApi = meanwhile.startsWith("the API");
+            const c = inTurn(paired, [numbers.earlier, null, numbers.own], {
+              whileAdmitting: () => (isInApi ? tell() : undefined),
+            });
+            const { f, pbx, api } = c;
+            const [late, other, he] = c.callers;
+            const isBefore = meanwhile.endsWith("has the id");
+            try {
+              shareName(c);
+              late!.inbound.channel = timedOrNot(late!.held, isTimed);
+              const next = timedOrNot(he!.held, false);
+              tell = async () => {
+                tell = async () => undefined;
+                pbx.held.set("chan-1", next);
+                if (told === "his own ChannelDestroyed") {
+                  // One of both events tells when it created him.
+                  void f.fireAri(
+                    destroyedAt(late!.held, late!.endedAt, !isTimed),
+                  );
+                  return;
+                }
+                await f.fireAri(
+                  sentAt(other!.held, other!.inbound.timestamp, true),
+                );
+                // PBX sent that one before it created the other one.
+                if (told === "that one and his own StasisEnd")
+                  void f.fireAri({
+                    ...destroyedAt(late!.held, late!.endedAt),
+                    type: "StasisEnd",
+                  } as never);
+              };
+              // So his StasisStart comes late, and PBX is asked at once.
+              if (isBefore)
+                await f.fireAri(
+                  sentAt(late!.held, later(late!.inbound.timestamp, 10), true),
+                );
+              const answer = deferred<void>();
+              if (!isInApi) pbx.script.next.push(once(answer.promise));
+              pbx.held.set("chan-1", late!.held);
+              void f.fireAri(late!.inbound);
+              if (!isInApi) {
+                await until(f, () => pbx.script.reads === 1);
+                await tell();
+                answer.resolve();
+              }
+              await until(f, () => isIdle(c));
+              await pause();
+              expect({
+                paired,
+                isTimed,
+                asked: api.asked.length,
+                media: f.getCreateSeq(),
+                hangups: deletesOf(f, "chan-1"),
+                isHis: pbx.held.get("chan-1") === next,
+              }).toEqual({
+                paired,
+                isTimed,
+                asked: isBefore ? 0 : 1,
+                media: 0,
+                hangups: 0,
+                isHis: true,
+              });
+              const answers = answersOf(f);
+              await c.start(2);
+              const done = await c.connect();
+              expect({ ...done, answers: done.answers - answers }).toEqual({
+                ...isServedOnce,
+                asked: isBefore
+                  ? [numbers.own]
+                  : [numbers.earlier, numbers.own],
+                // The API keeps the first number that it was given.
+                kept: isBefore ? numbers.own : numbers.earlier,
+              });
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it.each(
+        toldEnds.flatMap((type) =>
+          (["himself", "the next one", "nobody"] as const)
+            .filter(
+              (holder) => type !== "ChannelDestroyed" || holder !== "himself",
+            )
+            .map((holder) => ({ type, holder })),
+        ),
+      )(
+        "is not asked for one who waits for the cleanup of the one before him once PBX told his $type, whatever it tells of his creation time (it has $holder)",
+        async ({ type, holder }) => {
+          for (const isEndTimed of eitherTime) {
+            const run = async (paired: boolean, isTimed: boolean) => {
+              const cleanup = deferred<void>();
+              const c = inTurn(
+                paired,
+                [numbers.another, numbers.earlier, null],
+                {
+                  beforeRemoveChannel: (_bridgeId, id) =>
+                    id === "chan-1" ? cleanup.promise : undefined,
+                },
+              );
+              const { f, pbx, api } = c;
+              const [, waiting, he] = c.callers;
+              const isHis = holder === "himself";
+              try {
+                await c.start(0);
+                await until(f, () => f.getCreateSeq() === 1);
+                await connect(f, pbx, 1, api.asked[0]!.sessionId!);
+                pbx.held.delete("chan-1");
+                await c.tell(0, "ChannelDestroyed");
+                if (holder !== "nobody")
+                  pbx.held.set("chan-1", (isHis ? waiting! : he!).held);
+                waiting!.inbound.channel = timedOrNot(waiting!.held, isTimed);
+                void f.fireAri(waiting!.inbound);
+                await pause();
+                void f.fireAri({
+                  ...destroyedAt(waiting!.held, waiting!.endedAt, isEndTimed),
+                  type,
+                } as never);
+                await pause();
+                cleanup.resolve();
+                await until(f, () => isIdle(c));
+                await pause();
+                expect({
+                  paired,
+                  isTimed,
+                  isEndTimed,
+                  asked: api.asked.map(({ phone }) => phone),
+                  answers: answersOf(f),
+                  hangups: deletesOf(f, "chan-1"),
+                  isLeft: pbx.held.has("chan-1"),
+                }).toEqual({
+                  paired,
+                  isTimed,
+                  isEndTimed,
+                  asked: [numbers.another],
+                  answers: 1,
+                  hangups: isHis ? 1 : 0,
+                  isLeft: holder === "the next one",
+                });
+              } finally {
+                cleanup.resolve();
+                f.cleanup();
+              }
+            };
+            await eachWay(run);
+          }
+        },
+      );
+
+      it.each(
+        lateOnes.flatMap((late) =>
+          [0, 1, 150].flatMap((ms) =>
+            (["his StasisStart", "his end", "both"] as const).map((times) => ({
+              late,
+              ms,
+              times,
+            })),
+          ),
+        ),
+      )(
+        "is not lost with the next one, whom PBX never named, after it had destroyed the one before him, who had the same name, $ms ms after that one entered (its StasisStart of that one comes last, and he $late; $times tells when it created him)",
+        async ({ late: how, ms, times }) => {
+          for (const paired of eitherTime) {
+            const c = inTurn(paired, [numbers.earlier, null, numbers.own]);
+            const { f, pbx } = c;
+            const [late, , he] = c.callers;
+            try {
+              shareName(c, how);
+              await f.fireAri(
+                destroyedAt(
+                  late!.held,
+                  later(late!.inbound.timestamp, ms),
+                  times !== "his StasisStart",
+                ),
+              );
+              pbx.held.set("chan-1", timedOrNot(he!.held, false));
+              await isTooLate(c, {
+                how,
+                own: numbers.own,
+                isTimed: times !== "his end",
+              });
+              expect(pbx.held.has("chan-1")).toBe(true);
+            } finally {
+              f.cleanup();
+            }
+          }
+        },
+      );
+
+      it.each(
+        [0, 3, 99].flatMap((failed) =>
+          eitherTime.map((isEventTimed) => ({ failed, isEventTimed })),
+        ),
+      )(
+        "is that of the caller of whom PBX told a later event before his StasisStart, if it was his or PBX tells in time that it has him (it could not tell $failed times who has the id; that event told when it created him: $isEventTimed)",
+        async ({ failed, isEventTimed }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            const c = inTurn(paired, [null, numbers.own, null]);
+            const { f, api } = c;
+            const he = c.callers[1]!;
+            try {
+              await f.fireAri(
+                sentAt(he.held, later(he.inbound.timestamp, 10), isEventTimed),
+              );
+              he.inbound.channel = timedOrNot(he.held, isTimed);
+              cannotTell(c, failed);
+              await c.start(1);
+              if (failed > mostLooks) {
+                await until(f, () => isIdle(c));
+                expect({
+                  asked: api.asked.map(({ phone }) => phone),
+                  hangups: deletesOf(f, "chan-1"),
+                }).toEqual({
+                  // Two never have one id at a time. So he is admitted, but PBX
+                  // has to tell before he is answered.
+                  asked: isEventTimed ? [numbers.own] : [],
+                  hangups: isEventTimed ? 1 : 0,
+                });
+                return;
+              }
+              expect({
+                ...(await c.connect()),
+                hangups: deletesOf(f, "chan-1"),
+              }).toEqual({
+                ...isServedOnce,
+                asked: [numbers.own],
+                kept: numbers.own,
+                hangups: 0,
+              });
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it.each(toldEnds.map((type) => ({ type })))(
+        "is that of one whom PBX created in the millisecond in which he entered and in which it sent the $type of one of his name",
+        async ({ type }) => {
+          const run = async (paired: boolean, isHidden: boolean) => {
+            const own = isHidden ? null : numbers.own;
+            const c = inTurn(paired, [null, own, null]);
+            const { f } = c;
+            const [before, he] = c.callers;
+            try {
+              before!.held.name = he!.held.name;
+              he!.held.creationtime = he!.inbound.timestamp;
+              await f.fireAri({
+                ...destroyedAt(before!.held, he!.inbound.timestamp),
+                type,
+              } as never);
+              he!.inbound.channel = timedOrNot(he!.held, true);
+              he!.held = timedOrNot(he!.held, false) as typeof he.held;
+              await c.start(1);
+              expect({
+                ...(await c.connect()),
+                hangups: deletesOf(f, "chan-1"),
+              }).toEqual({
+                ...isServedOnce,
+                asked: [own],
+                kept: own,
+                hangups: 0,
+              });
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
+        },
+      );
+
+      it.each(
+        (["StasisEnd", "ChannelHangupRequest"] as const).flatMap((type) =>
+          (
+            ["is like him", "has no DNIS", "comes during a shutdown"] as const
+          ).map((late) => ({ type, late })),
+        ),
+      )(
+        "is not kept for one whom PBX still has, and he is hung up once, if it told his $type before his StasisStart and an event of him after that (he $late)",
+        async ({ type, late: how }) => {
+          const run = async (paired: boolean, isTimed: boolean) => {
+            const c = inTurn(paired, [null, numbers.own, null]);
+            const { f, pbx, api } = c;
+            const he = c.callers[1]!;
+            try {
+              await f.fireAri({
+                ...destroyedAt(he.held, he.endedAt),
+                type,
+              } as never);
+              await f.fireAri(sentAt(he.held, later(he.endedAt, 10), true));
+              if (how === "comes during a shutdown")
+                f.gateway.controller.beginDrain();
+              if (how === "has no DNIS") he.inbound.args = ["", ""];
+              he.inbound.channel = timedOrNot(he.held, isTimed);
+              he.held = timedOrNot(he.held, false) as typeof he.held;
+              await c.start(1);
+              await until(f, () => !pbx.held.has("chan-1"));
+              await settled(f);
+              expect({
+                asked: api.asked,
+                hangups: deletesOf(f, "chan-1"),
+              }).toEqual({ asked: [], hangups: 1 });
+            } finally {
+              f.cleanup();
+            }
+          };
+          await eachWay(run);
         },
       );
     });
