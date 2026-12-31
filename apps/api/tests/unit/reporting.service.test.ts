@@ -133,6 +133,7 @@ function createSource(overrides: Record<string, unknown> = {}) {
 
 function createService(sourceOverrides: Record<string, unknown> = {}) {
   const source = createSource(sourceOverrides);
+  const loadDailyDispatchRecordSource = vi.fn(async () => source);
   const reportingRepository = {
     isEnabled: vi.fn(() => true),
     listDailyDispatchRecords: vi.fn(async () => []),
@@ -141,7 +142,12 @@ function createService(sourceOverrides: Record<string, unknown> = {}) {
     upsertDailyDispatchRecords: vi.fn(async () => undefined),
     upsertDispatchableSupplySnapshots: vi.fn(async () => undefined),
     upsertMonthlyOperationsSummaries: vi.fn(async () => undefined),
-    loadDailyDispatchRecordSource: vi.fn(async () => source),
+    loadDailyDispatchRecordSource,
+    // The daily report reads its source page by page; here all orders fit one.
+    loadDailyDispatchRecordSourcePage: vi.fn(async () => ({
+      source: await loadDailyDispatchRecordSource(),
+      nextAfterOrderId: null,
+    })),
     reportPersistenceFailure: vi.fn(),
   };
   const ownedMobilityService = {
@@ -616,8 +622,8 @@ describe("ReportingService", () => {
       tripCompletedAt: "2026-06-20T01:40:00.000Z",
     });
     expect(
-      reportingRepository.loadDailyDispatchRecordSource,
-    ).toHaveBeenCalledTimes(1);
+      reportingRepository.loadDailyDispatchRecordSourcePage,
+    ).toHaveBeenCalledExactlyOnceWith({ serviceDate: "2026-06-20" }, null);
     expect(reportingRepository.upsertDailyDispatchRecords).toHaveBeenCalledWith(
       [expect.objectContaining({ orderId: "order-report-001" })],
     );
